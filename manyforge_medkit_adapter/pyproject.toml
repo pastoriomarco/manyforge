@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "manyforge_medkit_adapter"
-version = "0.4.2"
-description = "Forward ManyForge core traceability/observability to ros2_medkit"
+version = "0.5.0"
+description = "ManyForge's read-only bridge to ros2_medkit"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Marco Pastorio" }]
 requires-python = ">=3.12"

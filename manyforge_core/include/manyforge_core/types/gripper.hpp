@@ -55,19 +55,6 @@ enum class GripperProjectionState {
   kFailed,
 };
 
-inline constexpr const char* gripper_projection_state_name(GripperProjectionState state) noexcept {
-  switch (state) {
-    case GripperProjectionState::kNotRequired:
-      return "not_required";
-    case GripperProjectionState::kPending:
-      return "pending";
-    case GripperProjectionState::kApplied:
-      return "applied";
-    case GripperProjectionState::kFailed:
-      return "failed";
-  }
-  return "failed";
-}
 
 enum class GripperInvalidationReason {
   kReset,

@@ -67,33 +67,25 @@ def fallback_sequence_error(primary: str, value: Any) -> str | None:
     return None
 
 
-LEGACY_SUBSTITUTION_FIELD = "recoverable_substitution_mode"
+# Deleted (OD-497 (24)); a document that still carries it is refused, as Core
+# refuses it at Load.
+DELETED_SUBSTITUTION_FIELD = "recoverable_substitution_mode"
 
 
 def recorded_fallback_stop_modes(parameters: Mapping[str, Any] | None) -> list[str]:
     """Read one compiled ``default_contract_parameters`` fallback sequence.
 
-    Canonical documents carry ``fallback_stop_modes``.  A compiled v1 / legacy
-    ``recoverable_substitution_mode: spring_back_hold`` alone (soft_on_path
-    only) reads as ``[spring_back_hold]``.  Carrying both is ambiguous and
-    raises ``ValueError``.  Writers emit only the new field (non-empty).
+    Documents carry ``fallback_stop_modes``.  The deleted
+    ``recoverable_substitution_mode`` is not read or converted: carrying it
+    raises ``ValueError`` (the caller's typed refusal).
     """
 
     if not isinstance(parameters, Mapping):
         return []
-    has_new = FALLBACK_STOP_MODES_FIELD in parameters
-    has_legacy = LEGACY_SUBSTITUTION_FIELD in parameters
-    if has_new and has_legacy:
+    if DELETED_SUBSTITUTION_FIELD in parameters:
         raise ValueError(
-            f"Controlled Stop carries both {FALLBACK_STOP_MODES_FIELD} and the "
-            f"older {LEGACY_SUBSTITUTION_FIELD}; keep only {FALLBACK_STOP_MODES_FIELD}"
+            f"Controlled Stop carries the deleted {DELETED_SUBSTITUTION_FIELD}; "
+            f"use {FALLBACK_STOP_MODES_FIELD}"
         )
-    if has_new:
-        value = parameters[FALLBACK_STOP_MODES_FIELD]
-        return list(value) if type(value) is list else []
-    if (
-        parameters.get("stop_mode") == "soft_on_path"
-        and parameters.get(LEGACY_SUBSTITUTION_FIELD) == "spring_back_hold"
-    ):
-        return ["spring_back_hold"]
-    return []
+    value = parameters.get(FALLBACK_STOP_MODES_FIELD)
+    return list(value) if type(value) is list else []

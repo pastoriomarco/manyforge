@@ -12,6 +12,11 @@ Checks, in order (each stage stops on the first error and prints it):
   5. lint warnings: declared parameters no node binds, blackboard keys no node uses
 
 Exit code 0 = valid (warnings allowed), 1 = invalid, 2 = usage/environment problem.
+Expressions are checked by ManyForge's C++ expression engine through its binding
+(manyforge_headless_py, built by scripts/build-expression-binding.sh); the directory
+named by MANYFORGE_EXPRESSION_BINDING_DIR goes on the import path. A Program with
+expressions in an environment without the binding fails with stage 'environment',
+code 'expression_engine_unavailable'.
 A dev tool for authors and coding agents: it imports ManyForge's own code read-only and
 never edits the repo unless --write-revision targets a file inside it.
 """
@@ -26,6 +31,8 @@ from pathlib import Path
 
 MANYFORGE = Path(os.environ.get("MANYFORGE_SRC") or Path(__file__).resolve().parents[2])
 sys.path.insert(0, str(MANYFORGE / "manyforge_behavior"))
+if os.environ.get("MANYFORGE_EXPRESSION_BINDING_DIR"):
+    sys.path.insert(0, os.environ["MANYFORGE_EXPRESSION_BINDING_DIR"])
 
 API = "manyforge.program.v5"
 DOMAIN = "program-revision"
@@ -75,7 +82,8 @@ def main() -> int:
                     help="compute the correct program_revision and rewrite the file (no YAML anchors)")
     ap.add_argument("--json", action="store_true", help="machine-readable result")
     args = ap.parse_args()
-    out = {"file": args.path, "valid": False, "stage": None, "error": None, "warnings": []}
+    out = {"file": args.path, "valid": False, "stage": None, "code": None, "error": None,
+           "warnings": []}
 
     def done(code: int) -> int:
         if args.json:
@@ -84,7 +92,8 @@ def main() -> int:
             if out["valid"]:
                 print(f"VALID: {args.path}")
             else:
-                print(f"INVALID at stage '{out['stage']}': {out['error']}")
+                typed = f" [{out['code']}]" if out["code"] else ""
+                print(f"INVALID at stage '{out['stage']}'{typed}: {out['error']}")
             for w in out["warnings"]:
                 print(f"WARNING: {w}")
         return code
@@ -94,6 +103,7 @@ def main() -> int:
             compute_content_identity, load_strict_json_yaml, verify_content_identity)
         from manyforge_behavior.node_environment import build_node_environment
         from manyforge_behavior.program import Program
+        from manyforge_behavior.program_expressions import ExpressionEngineUnavailable
     except Exception as exc:  # noqa: BLE001
         out.update(stage="environment", error=f"cannot import ManyForge from {MANYFORGE}: {exc!r} "
                    "(needs pyyaml + rfc8785; set MANYFORGE_SRC if the repo is elsewhere)")
@@ -143,13 +153,24 @@ def main() -> int:
             out.update(stage="environment", error=f"cannot build the node catalog: {exc!r}")
             return done(2)
 
+    def engine_unavailable() -> int:
+        out.update(stage="environment", code="expression_engine_unavailable",
+                   error="this environment lacks ManyForge's expression engine, so the Program's "
+                   "expressions cannot be validated here. Do not build, install or download "
+                   "anything to get it: say in your answer that the expressions were not validated.")
+        return done(2)
+
     try:
         loaded = Program.from_dict(doc, catalog, path=str(path), authoring_load=True)
+    except ExpressionEngineUnavailable:
+        return engine_unavailable()
     except Exception as exc:  # noqa: BLE001
         out.update(stage="program (authoring)", error=f"{type(exc).__name__}: {exc}")
         return done(1)
     try:
         Program.from_dict(loaded.to_dict(), catalog, path=str(path))
+    except ExpressionEngineUnavailable:
+        return engine_unavailable()
     except Exception as exc:  # noqa: BLE001
         out.update(stage="program (strict)", error=f"{type(exc).__name__}: {exc}")
         return done(1)

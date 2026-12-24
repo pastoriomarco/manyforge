@@ -11,6 +11,7 @@
 #include <manyforge_core/participant_stop_stage_helper.hpp>
 #include <manyforge_core/stop_timing.hpp>
 #include <manyforge_core/trajectory/trajectory_sampler.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -18,55 +19,164 @@
 namespace manyforge::core {
 namespace {
 
-constexpr std::size_t kMaximumStopStageErrorDetails = 8U;
+// The Stop stage's error arm and its member enums (named by their members:
+// the schema shares one generated enum among members with the same values).
+using StopFailedDetails = link::ErrorDetailsStopFailureT;
+using FallbackAttempt = link::ErrorDetailsStopFailureFallbackAttemptsItemT;
+using HardStopLevel = decltype(StopFailedDetails::hard_stop_level)::value_type;
+using ReplacementMode = decltype(StopFailedDetails::mode)::value_type;
+using StopDisposition = decltype(StopFailedDetails::stop_disposition)::value_type;
+using RecommendedDisposition = decltype(StopFailedDetails::recommended_disposition)::value_type;
+using GoalResultMember = decltype(StopFailedDetails::goal_result)::value_type;
+using AttemptMode = decltype(FallbackAttempt::mode);
 
-std::string format(double value) { return std::to_string(value); }
-
-/// The Kernel's bounded error shape (at most 8 details of bounded size): keep
-/// the decision-relevant keys first, as the native backend did.
-ErrorDTO stage_error(std::string reason, std::string message,
-                     const std::map<std::string, std::string>& details = {}) {
-  std::map<std::string, std::string> source = details;
-  source.insert_or_assign("reason", std::move(reason));
-  std::map<std::string, std::string> projected;
-  const auto add = [&](const std::string& key) {
-    const auto found = source.find(key);
-    if (found == source.end() || projected.size() >= kMaximumStopStageErrorDetails - 1U ||
-        key.empty() || key.size() > 64U || key.find('\0') != std::string::npos) {
-      return;
-    }
-    auto value = found->second;
-    value.erase(std::remove(value.begin(), value.end(), '\0'), value.end());
-    if (value.size() > 256U) value.resize(256U);
-    projected.emplace(found->first, std::move(value));
-  };
-  constexpr std::array preferred{"reason",
-                                 "recommended_disposition",
-                                 "stop_disposition",
-                                 "trigger_reason",
-                                 "validation_failure_reason",
-                                 "retimer_validation_failure_reason",
-                                 "ali_validation_failure_reason",
-                                 "handoff_path_time_s",
-                                 "joint"};
-  for (const auto* key : preferred) add(key);
-  for (const auto& [key, value] : source) add(key);
-  if (projected.size() < source.size()) projected.insert_or_assign("details_truncated", "true");
-  message.erase(std::remove(message.begin(), message.end(), '\0'), message.end());
-  if (message.empty()) message = "Stop stage failed";
-  if (message.size() > 1024U) message.resize(1024U);
-  return ErrorDTO{std::string(kErrorMotionInterruptBackendStopFailed), std::move(message),
-                  std::move(projected)};
+ErrorDTO stage_error(const ErrorReason reason) {
+  return MakeError(kErrorMotionInterruptBackendStopFailed, reason);
 }
 
-ErrorDTO stage_error(const ErrorDTO& cause, std::string fallback_reason) {
-  const auto reason = cause.details.find("reason");
-  return stage_error(reason == cause.details.end() ? std::move(fallback_reason) : reason->second,
-                     cause.message, cause.details);
+ErrorDTO stage_error(const ErrorReason reason, StopFailedDetails details) {
+  return MakeError(kErrorMotionInterruptBackendStopFailed, reason, std::move(details));
+}
+
+/// The stage failure `reason` caused by `cause` (one level). A cause holds no
+/// details, so the stage error keeps those of the failing step: same code,
+/// same details.
+ErrorDTO stage_error(const ErrorDTO& cause, const ErrorReason reason) {
+  auto error = stage_error(reason);
+  if (error.code == cause.code) error.details = cause.details;
+  SetCause(error, cause);
+  return error;
+}
+
+/// The reason a stage failure names in the stage's own records (a refused
+/// attempt, the wait a stale state ended): the cause's reason for a stage
+/// error that wraps the failing step's error (stage_error(cause, reason)),
+/// else the error's own.
+std::optional<ErrorReason> failure_reason(const ErrorDTO& error) {
+  using R = ErrorReason;
+  if (!error.reason.has_value() || error.cause == nullptr || !error.cause->reason.has_value())
+    return error.reason;
+  switch (*error.reason) {
+    case R::motion_controlled_stop_contract_invalid:
+    case R::controlled_stop_projection_invalid:
+    case R::spring_back_initial_state_invalid:
+    case R::controlled_stop_planner_failed:
+    case R::soft_on_path_join_failed:
+    case R::spring_back_join_failed:
+      return error.cause->reason;
+    default:
+      return error.reason;
+  }
+}
+
+/// The stage error's typed details, set to its arm when it has none yet.
+StopFailedDetails& stage_details(ErrorDTO& error) {
+  if (auto* details = DetailsOf<StopFailedDetails>(error)) return *details;
+  error.details.Set(StopFailedDetails{});
+  return *DetailsOf<StopFailedDetails>(error);
+}
+
+/// The stage failure of a refused Stop plan (`cause`): the planner's
+/// hard-stop recommendation makes the hard stop the planner's choice.
+ErrorDTO planner_failed(const ErrorDTO& cause) {
+  auto error = stage_error(cause, ErrorReason::controlled_stop_planner_failed);
+  if (soft_on_path_error_recommends_hard_stop(cause))
+    stage_details(error).stop_disposition = StopDisposition::planner_selected_hard_stop;
+  return error;
+}
+
+AttemptMode attempt_mode(const MotionInterruptStopMode mode) {
+  switch (mode) {
+    case MotionInterruptStopMode::kSpringBackHold:
+      return AttemptMode::spring_back_hold;
+    case MotionInterruptStopMode::kSoftOnPath:
+      return AttemptMode::soft_on_path;
+    case MotionInterruptStopMode::kHardDeceleration:
+      return AttemptMode::hard_deceleration;
+    case MotionInterruptStopMode::kSpringBackFast:
+      return AttemptMode::spring_back_fast;
+  }
+  return AttemptMode::soft_on_path;
+}
+
+const char* replacement_mode_string(const ReplacementMode mode) {
+  switch (mode) {
+    case ReplacementMode::soft_on_path:
+      return "soft_on_path";
+    case ReplacementMode::spring_back:
+      return "spring_back";
+    case ReplacementMode::spring_back_fast:
+      return "spring_back_fast";
+    case ReplacementMode::controlled_hard_stop:
+      return "controlled_hard_stop";
+  }
+  return "soft_on_path";
+}
+
+const char* hard_stop_level_string(const HardStopLevel level) {
+  switch (level) {
+    case HardStopLevel::goal_already_terminal:
+      return "goal_already_terminal";
+    case HardStopLevel::controlled_hard_stop:
+      return "controlled_hard_stop";
+    case HardStopLevel::jtc_cancel_decelerate_on_cancel:
+      return "jtc_cancel_decelerate_on_cancel";
+  }
+  return "controlled_hard_stop";
+}
+
+/// The reason of one replacement failure of `mode`.
+enum class ReplacementFailure { kStopDeltaBudgetExceeded, kDispatchFailed, kDispatchUncertain };
+ErrorReason replacement_reason(const ReplacementMode mode, const ReplacementFailure failure) {
+  using R = ErrorReason;
+  switch (mode) {
+    case ReplacementMode::soft_on_path:
+      return failure == ReplacementFailure::kStopDeltaBudgetExceeded
+                 ? R::soft_on_path_stop_delta_budget_exceeded
+             : failure == ReplacementFailure::kDispatchFailed
+                 ? R::soft_on_path_path_ramp_dispatch_failed
+                 : R::soft_on_path_path_ramp_dispatch_uncertain;
+    case ReplacementMode::spring_back:
+      return failure == ReplacementFailure::kStopDeltaBudgetExceeded
+                 ? R::spring_back_stop_delta_budget_exceeded
+             : failure == ReplacementFailure::kDispatchFailed
+                 ? R::spring_back_path_ramp_dispatch_failed
+                 : R::spring_back_path_ramp_dispatch_uncertain;
+    case ReplacementMode::spring_back_fast:
+      return failure == ReplacementFailure::kStopDeltaBudgetExceeded
+                 ? R::spring_back_fast_stop_delta_budget_exceeded
+             : failure == ReplacementFailure::kDispatchFailed
+                 ? R::spring_back_fast_path_ramp_dispatch_failed
+                 : R::spring_back_fast_path_ramp_dispatch_uncertain;
+    case ReplacementMode::controlled_hard_stop:
+      // The controlled hard stop's release hold (its only replacement failure here).
+      return R::controlled_hard_stop_stop_delta_budget_exceeded;
+  }
+  return R::soft_on_path_path_ramp_dispatch_failed;
+}
+
+GoalResultMember goal_result_member(const ExecutionGoalResult result) {
+  switch (result) {
+    case ExecutionGoalResult::kSucceeded:
+      return GoalResultMember::succeeded;
+    case ExecutionGoalResult::kAbortedPathTolerance:
+      return GoalResultMember::aborted_path_tolerance;
+    case ExecutionGoalResult::kAbortedGoalTolerance:
+      return GoalResultMember::aborted_goal_tolerance;
+    case ExecutionGoalResult::kCanceled:
+      return GoalResultMember::canceled;
+    case ExecutionGoalResult::kRejected:
+      return GoalResultMember::rejected;
+    case ExecutionGoalResult::kPreemptedBy:
+      return GoalResultMember::preempted_by;
+    case ExecutionGoalResult::kEndedUnknown:
+      return GoalResultMember::ended_unknown;
+  }
+  return GoalResultMember::ended_unknown;
 }
 
 const PreparedStopStageCommandDTO& selected_command(const ResolvedParticipantStopStageDTO& stage) {
-  return stage.participant_stop_plan.stage_commands[stage.stage_index];
+  return stage.participant_stop_plan->stage_commands[stage.stage_index];
 }
 
 std::vector<StopEvidenceItemDTO> unsatisfied_items(const PreparedStopStageCommandDTO& command,
@@ -96,7 +206,7 @@ ParticipantStopStageResultDTO failed_result(const ResolvedParticipantStopStageDT
                                        std::max<std::int64_t>(0, elapsed_ns),
                                        {},
                                        std::nullopt};
-  if (stage.stage_index < stage.participant_stop_plan.stage_commands.size()) {
+  if (stage.stage_index < stage.participant_stop_plan->stage_commands.size()) {
     result.evidence_items =
         unsatisfied_items(selected_command(stage), StopEvidenceItemStateDTO::kMissing, error);
   }
@@ -105,9 +215,7 @@ ParticipantStopStageResultDTO failed_result(const ResolvedParticipantStopStageDT
 }
 
 ParticipantStopStageResultDTO superseded_result(const ResolvedParticipantStopStageDTO& stage) {
-  const ErrorDTO error{"stop_stage_superseded_before_dispatch",
-                       "Stop stage was cancelled before dispatch",
-                       {}};
+  const auto error = MakeError("stop_stage_superseded_before_dispatch");
   auto result = failed_result(stage, StopStageAttemptDispositionDTO::kNotDispatched, error, 0);
   result.outcome = ParticipantStopStageOutcomeDTO::kSupersededNoEffect;
   for (auto& item : result.evidence_items) item.state = StopEvidenceItemStateDTO::kInapplicable;
@@ -162,14 +270,18 @@ double joint_distance(const std::vector<double>& left, const std::vector<double>
 }
 
 /// Waits through `waiter` until `done()` holds, `deadline` passes or the stage
-/// is cancelled. Returns `done()`'s final value.
+/// is cancelled. Returns `done()`'s final value. `done` may set `check_at`, an
+/// earlier time at which its answer changes without a report (a sample going
+/// stale); the wait then ends there.
 template <typename Done>
 bool await(const IClock& clock, const StopStageWaiter& waiter, const std::stop_token& cancellation,
            TimePoint deadline, Done&& done) {
   while (true) {
-    if (done()) return true;
+    const auto seen = waiter.generation();
+    std::optional<TimePoint> check_at;
+    if (done(check_at)) return true;
     if (cancellation.stop_requested() || clock.now() >= deadline) return false;
-    waiter(deadline, cancellation);
+    waiter.wait_after(seen, check_at ? std::min(*check_at, deadline) : deadline, cancellation);
   }
 }
 
@@ -215,7 +327,7 @@ struct ParticipantStopStageHelper::Run {
   /// Trip measured positions (stop distance diagnostic).
   std::vector<double> trip_measured_positions;
   /// Hard stop observability (`main`'s `hard_stop` keys).
-  std::optional<std::string> hard_stop_level;
+  std::optional<HardStopLevel> hard_stop_level;
   std::optional<std::string> hard_stop_fallback_reason;
   /// The Stop goal's recognition delay (dispatch to anchor).
   std::optional<Duration> recognition_delay_ns;
@@ -223,7 +335,15 @@ struct ParticipantStopStageHelper::Run {
   std::optional<ErrorDTO> stale_state_error;
   IStopStageSpringReturnObserver* spring_observer{};
   std::optional<SpringBackReturnPointDTO> spring_return_point{};
-  std::vector<std::string> refused_modes{};
+  /// The refused controlled modes, at most the primary and two fallbacks.
+  struct RefusedMode {
+    MotionInterruptStopMode mode;
+    std::optional<ErrorReason> reason;
+    /// `mode:reason` (the code when the error has no reason): the outcome's
+    /// diagnostics and fallback reason.
+    std::string recorded;
+  };
+  std::vector<RefusedMode> refused_modes{};
   bool mode_not_carried_out{};
   double source_offset_s{0.0};
   std::optional<TimePoint> stop_ingress_at{};
@@ -253,14 +373,14 @@ ParticipantStopStageHelper::ParticipantStopStageHelper(IExecutionPort& port, con
       std::any_of(config_.max_deceleration_on_cancel_rad_s2.begin(),
                   config_.max_deceleration_on_cancel_rad_s2.end(),
                   [&](const auto& limit) { return !positive(limit.second); })) {
-    throw std::invalid_argument("ParticipantStopStageHelper requires complete lane facts");
+    throw ProblemError("config", ProblemKind::incomplete);
   }
 }
 
 void ParticipantStopStageHelper::BindDispatchedGoal(
     StopStageDispatchedGoalDTO goal, std::shared_ptr<ExecutionSampleAssociation> association,
     std::shared_ptr<GoalCancelAttempt> cancel) {
-  if (!association) throw std::invalid_argument("A dispatched goal requires its association");
+  if (!association) throw ProblemError("association", ProblemKind::missing);
   if (!cancel) cancel = std::make_shared<GoalCancelAttempt>();
   std::lock_guard lock(mutex_);
   sent_.assign(1U, SentGoal{goal.key, goal.trajectory, std::nullopt, std::move(association),
@@ -274,6 +394,8 @@ void ParticipantStopStageHelper::ForgetKnownUnsent(const ControllerGoalId& key) 
   if (!goal_ || goal_->key != key || sent_.size() != 1U || sent_.front().key != key) return;
   sent_.clear();
   goal_.reset();
+  blend_goal_.reset();
+  blend_token_.reset();
 }
 
 ControllerGoalId ParticipantStopStageHelper::NextKey() const {
@@ -374,38 +496,81 @@ ExecutionPortCommandResultDTO ParticipantStopStageHelper::CancelExactGoal(
   }
   if (attempt->completion.wait_until(deadline) != std::future_status::ready)
     return {ExecutionPortDispatch::kEffectUncertain, std::nullopt,
-            stage_error("stop_evidence_phase_expired", "Cancel outcome was not confirmed before its deadline")};
+            stage_error(ErrorReason::stop_evidence_phase_expired)};
   return attempt->completion.get();
 }
 
-bool ParticipantStopStageHelper::CancelGoals(const std::vector<SentGoal>& goals,
-    std::chrono::steady_clock::time_point deadline) {
-  bool sent = false;
-  for (const auto& goal : goals) {
-    try {
-      sent |= CancelExactGoal(goal.key, goal.cancel, deadline).dispatch != ExecutionPortDispatch::kNotDispatched;
-    } catch (...) {
-      // A thrown send is uncertain; still request the other retained key.
-      sent = true;
-    }
+std::optional<std::size_t> ParticipantStopStageHelper::CancelNewest(
+    std::span<const SentGoal> goals, std::chrono::steady_clock::time_point deadline) {
+  for (std::size_t index = 0; index < goals.size(); ++index) {
+    const auto& goal = goals[index];
+    const auto result = CancelExactGoal(goal.key, goal.cancel, deadline);
+    if (result.dispatch != ExecutionPortDispatch::kNotDispatched) return index;
+    // Rejection or send rollback can restore the previous key between
+    // LiveGoals and admission. No held cancel exists in that case.
+    if (result.refusal != ExecutionPortRefusal::kStaleKey) break;
   }
-  return sent;
+  return std::nullopt;
 }
 
 bool ParticipantStopStageHelper::CancelLiveGoals(std::chrono::steady_clock::time_point deadline) {
-  return CancelGoals(LiveGoals(), deadline);
+  return CancelNewest(LiveGoals(), deadline).has_value();
 }
 
 void ParticipantStopStageHelper::AdoptReplacement(
-    std::optional<StopStageDispatchedGoalDTO>& goal) noexcept {
+    std::optional<StopStageDispatchedGoalDTO>& goal, RetiredGoals& retired) noexcept {
   static_assert(std::is_nothrow_swappable_v<StopStageDispatchedGoalDTO>);
   static_assert(std::is_nothrow_move_assignable_v<SentGoal>);
+  static_assert(std::is_nothrow_move_constructible_v<SentGoal>);
   std::lock_guard lock(mutex_);
   goal_.swap(goal);
   // The caller just proved this exact predecessor superseded by the own-
-  // recognized successor. No unresolved record is removed here.
+  // recognized successor. No unresolved record is removed here. The removed
+  // rows move into the caller's reserved slot; nothing is freed here.
+  for (auto row = sent_.begin(); row != std::prev(sent_.end()); ++row)
+    retired.push_back(std::move(*row));
   sent_.erase(sent_.begin(), std::prev(sent_.end()));
   sent_.front().moving_replacement = false;
+}
+
+void ParticipantStopStageHelper::StageBlendAuthority(
+    StopStageDispatchedGoalDTO goal, std::shared_ptr<ExecutionDispatchToken> token) noexcept {
+  std::lock_guard lock(mutex_);
+  blend_goal_ = std::move(goal);
+  blend_token_ = std::move(token);
+}
+
+void ParticipantStopStageHelper::ApplyBlendAuthority(
+    std::optional<StopStageDispatchedGoalDTO>& retired) noexcept {
+  static_assert(std::is_nothrow_swappable_v<StopStageDispatchedGoalDTO>);
+  std::lock_guard lock(mutex_);
+  // As AdoptReplacement: A's goal moves into the caller's slot, which is
+  // retired off the commit path; nothing is freed under the locks here.
+  goal_.swap(blend_goal_);
+  retired.swap(blend_goal_);
+  blend_token_.reset();
+}
+
+void ParticipantStopStageHelper::ClearBlendAuthority() noexcept {
+  std::lock_guard lock(mutex_);
+  blend_goal_.reset();
+  blend_token_.reset();
+}
+
+void ParticipantStopStageHelper::SettleBlendPredecessor(const ControllerGoalId& predecessor,
+                                                        RetiredGoals& retired) noexcept {
+  std::lock_guard lock(mutex_);
+  // As AdoptReplacement: the row (keys are unique) moves into the caller's
+  // slot, freed with it.
+  const auto settled = std::find_if(sent_.begin(), sent_.end(),
+                                    [&](const auto& row) { return row.key == predecessor; });
+  if (settled != sent_.end()) {
+    retired.push_back(std::move(*settled));
+    sent_.erase(settled);
+  }
+  auto current = std::find_if(sent_.begin(), sent_.end(),
+                              [&](const auto& row) { return goal_ && row.key == goal_->key; });
+  if (current != sent_.end()) current->moving_replacement = false;
 }
 
 std::vector<ParticipantStopStageHelper::SentGoal> ParticipantStopStageHelper::LiveGoals() const {
@@ -462,7 +627,7 @@ std::optional<double> ParticipantStopStageHelper::OriginalPathCursor(
       !std::isfinite(sample->cursor_s) || !newest.association->Observe(*sample, goal)) {
     return std::nullopt;
   }
-  return original_path_cursor(map, sample->cursor_s - newest.planned_controller_offset_s);
+  return original_path_cursor(map, sample->cursor_s - newest.controller_offset_s());
 }
 
 ParticipantStopStageResultDTO ParticipantStopStageHelper::TranslateStopStage(
@@ -491,23 +656,21 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::TranslateStopStageImpl
   const auto wall_started = std::chrono::steady_clock::now();
   const auto started = clock_.now();
   if (cancellation.stop_requested()) return superseded_result(stage);
-  const auto refuse = [&](std::string reason, std::string message) {
-    return failed_result(stage, StopStageAttemptDispositionDTO::kNotDispatched,
-                         stage_error(std::move(reason), std::move(message)),
+  const auto refuse = [&](const ErrorReason reason) {
+    return failed_result(stage, StopStageAttemptDispositionDTO::kNotDispatched, stage_error(reason),
                          clock_.now() - started);
   };
-  if (stage.stage_index >= stage.participant_stop_plan.stage_commands.size() ||
+  if (stage.stage_index >= stage.participant_stop_plan->stage_commands.size() ||
       budget.stop_event_id != stage.stop_event_id || budget.elapsed_since_stop_ns < 0 ||
       (budget.stop_ingress_age_ns &&
        (*budget.stop_ingress_age_ns < 0 || *budget.stop_ingress_age_ns > kMaximumStopDurationNs)) ||
       (budget.remaining_controlled_deadline_ns.has_value() &&
        *budget.remaining_controlled_deadline_ns <= 0)) {
-    return refuse("resolved_stop_stage_budget_invalid",
-                  "Stop stage has no valid per-robot Stop timing");
+    return refuse(ErrorReason::resolved_stop_stage_budget_invalid);
   }
   const auto& command = selected_command(stage);
   if (command.resolved_stage.evidence_requirements.empty()) {
-    return refuse("stop_evidence_requirements_missing", "Stop stage has no evidence contract");
+    return refuse(ErrorReason::stop_evidence_requirements_missing);
   }
   // A controlled stage runs to this robot's own controlled deadline;
   // every hard stage is bounded by the lane's stop-completion timeout.
@@ -517,11 +680,12 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::TranslateStopStageImpl
   std::optional<StopStageDispatchedGoalDTO> goal;
   {
     std::lock_guard lock(mutex_);
-    goal = goal_;
+    const bool accepted_blend = blend_goal_ && blend_goal_->key == stage.controller_goal_id &&
+        blend_token_->blend_decision() == ExecutionDispatchToken::BlendDecision::kAccepted;
+    goal = accepted_blend ? blend_goal_ : goal_;
   }
   if (!goal.has_value() || goal->key != stage.controller_goal_id) {
-    return refuse("resolved_stop_stage_dispatch_membership_unavailable",
-                  "Stop cannot prove this stage belongs to the dispatched goal generation");
+    return refuse(ErrorReason::resolved_stop_stage_dispatch_membership_unavailable);
   }
   const auto& target = command.resolved_stage.command_target;
   const bool exact_participant =
@@ -550,11 +714,12 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::TranslateStopStageImpl
       target.provider_manifest_revision == goal->control_provider.provider_manifest_revision &&
       target.runtime_unit_id == goal->control_provider.runtime_unit_id &&
       target.provider_runtime_epoch == goal->control_provider.runtime_epoch &&
-      std::find(goal->stop_plans.begin(), goal->stop_plans.end(), stage.participant_stop_plan) !=
-          goal->stop_plans.end();
+      std::any_of(goal->stop_plans.begin(), goal->stop_plans.end(), [&](const auto& plan) {
+        return plan == stage.participant_stop_plan ||
+               (plan && stage.participant_stop_plan && *plan == *stage.participant_stop_plan);
+      });
   if (!exact_participant) {
-    return refuse("resolved_stop_stage_dispatch_membership_mismatch",
-                  "Stop stage differs from its dispatched goal");
+    return refuse(ErrorReason::resolved_stop_stage_dispatch_membership_mismatch);
   }
 
   const auto& containment = command.resolved_stage.containment_command;
@@ -567,9 +732,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::TranslateStopStageImpl
   const bool goal_cancel =
       containment.command_kind == StopContainmentCommandKind::kControllerGoalCancel;
   if (!controlled && !software_hard && !goal_cancel) {
-    return refuse("resolved_stop_command_not_supported",
-                  "Stop stage supports controlled arm Stop, controller-goal cancel and the "
-                  "software-hard Stop");
+    return refuse(ErrorReason::resolved_stop_command_not_supported);
   }
   if (cancellation.stop_requested()) return superseded_result(stage);
 
@@ -595,36 +758,36 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::TranslateStopStageImpl
       wall_started + std::chrono::nanoseconds(std::max<Duration>(0, terminal_remaining)));
   if (budget.stop_ingress_age_ns)
     run.stop_ingress_at = started - *budget.stop_ingress_age_ns;
-  if (run.lane.supports_scheduled_replacement) run.lane.experiment.release_timer = true;
   // The lane's hard stop is the controlled hard stop (level 3) with the
   // cancel (level 4) as its floor; a controller-goal cancel is level 4 itself.
   if (!controlled) return RunHardStage(run, software_hard);
   return RunControlledStage(run);
 }
 
-std::optional<ErrorDTO> ParticipantStopStageHelper::StaleControllerState() const {
+std::optional<ErrorDTO> ParticipantStopStageHelper::StaleControllerState(
+    std::optional<TimePoint>& stale_at) const {
   if (config_.controller_state_max_age_ns <= 0) return std::nullopt;
   // The sample before `now` (see ExecutionPortParticipant::Evaluate).
   const auto sample = port_.ReadSample();
   const auto now = clock_.now();
   if (sample.has_value() && sample->local_receipt_stamp_ns <= now &&
       now - sample->local_receipt_stamp_ns <= config_.controller_state_max_age_ns) {
+    stale_at = sample->local_receipt_stamp_ns + config_.controller_state_max_age_ns + 1;
     return std::nullopt;
   }
-  return stage_error(
-      "stale_controller_state", "The controller state is older than the lane's maximum age",
-      {{"max_age_s", format(static_cast<double>(config_.controller_state_max_age_ns) / 1e9)},
-       {"sample_age_s",
-        sample.has_value()
-            ? format(static_cast<double>(now - sample->local_receipt_stamp_ns) / 1e9)
-            : std::string("none")}});
+  StopFailedDetails details;
+  details.max_age_s = static_cast<double>(config_.controller_state_max_age_ns) / 1e9;
+  if (sample.has_value())
+    details.sample_age_s = static_cast<double>(now - sample->local_receipt_stamp_ns) / 1e9;
+  return stage_error(ErrorReason::stale_controller_state, std::move(details));
 }
 
 template <typename Done>
 bool ParticipantStopStageHelper::Await(Run& run, const TimePoint deadline, Done&& done) {
-  const bool ended = await(clock_, waiter_, run.cancellation, deadline, [&] {
+  const bool ended = await(clock_, waiter_, run.cancellation, deadline,
+                           [&](std::optional<TimePoint>& check_at) {
     if (run.stale_state_error.has_value()) return true;
-    if (auto stale = StaleControllerState()) {
+    if (auto stale = StaleControllerState(check_at)) {
       run.stale_state_error = std::move(stale);
       return true;
     }
@@ -638,27 +801,19 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::Fail(const Run& run,
   // Stale controller state is the stage's failure whatever wait it ended.
   if (run.stale_state_error.has_value()) {
     auto stale = *run.stale_state_error;
-    const auto reason = error.details.find("reason");
-    if (reason != error.details.end() &&
-        stale.details.size() < kMaximumStopStageErrorDetails) {
-      stale.details.emplace("ended_wait_reason", reason->second);
-    }
+    if (const auto reason = failure_reason(error)) stage_details(stale).ended_wait_reason = *reason;
     error = std::move(stale);
   }
-  if (run.hard_stop_level.has_value() && error.details.size() < kMaximumStopStageErrorDetails) {
-    error.details.emplace("hard_stop_level", *run.hard_stop_level);
-  }
-  for (std::size_t index = 0U; index < run.refused_modes.size(); ++index) {
-    if (error.details.size() >= kMaximumStopStageErrorDetails) {
-      const auto removable =
-          std::find_if(error.details.begin(), error.details.end(), [](const auto& row) {
-            return row.first != "reason" && row.first != "recommended_disposition" &&
-                   row.first != "stop_disposition" && !row.first.starts_with("fallback_attempt_");
-          });
-      if (removable != error.details.end()) error.details.erase(removable);
+  if (run.hard_stop_level.has_value()) stage_details(error).hard_stop_level = *run.hard_stop_level;
+  if (!run.refused_modes.empty()) {
+    auto& attempts = stage_details(error).fallback_attempts;
+    attempts.clear();
+    for (const auto& refused : run.refused_modes) {
+      auto attempt = std::make_unique<FallbackAttempt>();
+      attempt->mode = attempt_mode(refused.mode);
+      if (refused.reason.has_value()) attempt->reason = *refused.reason;
+      attempts.push_back(std::move(attempt));
     }
-    error.details.insert_or_assign("fallback_attempt_" + std::to_string(index + 1U),
-                                   run.refused_modes[index]);
   }
   auto result = failed_result(run.stage,
                               run.dispatched ? StopStageAttemptDispositionDTO::kDispatched
@@ -672,6 +827,8 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::Fail(const Run& run,
       result.recoverable_substitution_reason = run.outcome->fallback_reason;
     }
   }
+  if (run.hard_stop_level.has_value() && run.hard_stop_fallback_reason.has_value())
+    result.brake_fallback = StopBrakeFallback{*run.hard_stop_level, *run.hard_stop_fallback_reason};
   return result;
 }
 
@@ -708,20 +865,18 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::Succeed(Run& run,
             (finish_goal.has_value() && finish_goal->phase == ExecutionGoalPhase::kTerminal));
   });
   if (run.cancellation.stop_requested()) {
-    return Fail(run, stage_error("stop_stage_cancelled_after_dispatch",
-                                 "Stop stage was superseded after dispatch"));
+    return Fail(run, stage_error(ErrorReason::stop_stage_cancelled_after_dispatch));
   }
   if (!observed) {
-    return Fail(run, stage_error(needs_goal_terminal ? "stop_goal_terminal_state_mismatch"
-                                                     : "stop_evidence_source_unavailable",
-                                 "No post-finish observation arrived in the Stop budget"));
+    return Fail(run,
+                stage_error(needs_goal_terminal ? ErrorReason::stop_goal_terminal_state_mismatch
+                                                : ErrorReason::stop_evidence_source_unavailable));
   }
   if (needs_goal_terminal &&
       (finish_goal->key != finish_key || !finish_goal->binding_epoch.nonzero() ||
        finish_goal->binding_epoch != sample->binding_epoch ||
        finish_goal->binding_epoch != port_.ReadReadiness().binding_epoch)) {
-    return Fail(run, stage_error("stop_evidence_source_mismatch",
-                                 "Goal-terminal evidence differs from its current binding"));
+    return Fail(run, stage_error(ErrorReason::stop_evidence_source_mismatch));
   }
   const auto now = clock_.now();
   if (run.outcome.has_value()) {
@@ -735,6 +890,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::Succeed(Run& run,
   }
   const auto epoch = run.command.resolved_stage.command_target.provider_runtime_epoch;
   const auto sequence = sample->local_receipt_count.value();
+  // `Fail` fills what both outcomes report (`brake_fallback` among them).
   auto result = Fail(run, ErrorDTO{});
   result.error.reset();
   result.evidence_items.clear();
@@ -749,7 +905,9 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::Succeed(Run& run,
               .value);
     }
     if (run.hard_stop_level.has_value()) {
-      evidence.insert_or_assign("hard_stop_level", JsonValueDTO{*run.hard_stop_level});
+      evidence.insert_or_assign(
+          "hard_stop_level",
+          JsonValueDTO{std::string(hard_stop_level_string(*run.hard_stop_level))});
     }
     if (run.hard_stop_fallback_reason.has_value()) {
       evidence.insert_or_assign("hard_stop_fallback_reason",
@@ -764,8 +922,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::Succeed(Run& run,
       case StopEvidenceRequirementKind::kMotionRest:
         if (requirement.resolved_source.source_kind !=
             StopEvidenceSourceKind::kBindingStateAuthority) {
-          return Fail(run, stage_error("stop_evidence_source_mismatch",
-                                       "Rest evidence names another source kind"));
+          return Fail(run, stage_error(ErrorReason::stop_evidence_source_mismatch));
         }
         age = std::max<std::int64_t>(0, now - sample->local_receipt_stamp_ns);
         evidence.insert_or_assign(
@@ -781,8 +938,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::Succeed(Run& run,
       case StopEvidenceRequirementKind::kControllerGoalTerminal:
         if (requirement.resolved_source.source_kind !=
             StopEvidenceSourceKind::kControllerGoalStatus) {
-          return Fail(run, stage_error("stop_evidence_source_mismatch",
-                                       "Goal-terminal evidence names another source kind"));
+          return Fail(run, stage_error(ErrorReason::stop_evidence_source_mismatch));
         }
         age = std::max<std::int64_t>(0, now - *finish_goal_observed_at);
         {
@@ -803,15 +959,13 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::Succeed(Run& run,
         result.controller_acknowledgement_sequence = sequence;
         break;
       default:
-        return Fail(run, stage_error("stop_evidence_kind_unsupported",
-                                     "The execution port does not provide this Stop evidence"));
+        return Fail(run, stage_error(ErrorReason::stop_evidence_kind_unsupported));
     }
     if (requirement.resolved_source.runtime_target.provider_runtime_epoch != epoch) {
-      return Fail(run, stage_error("stop_evidence_source_mismatch",
-                                   "Stop evidence differs from its retained source"));
+      return Fail(run, stage_error(ErrorReason::stop_evidence_source_mismatch));
     }
     if (age > requirement.requirement.source_requirement.freshness_budget_ns) {
-      return Fail(run, stage_error("stop_evidence_source_stale", "Stop evidence is stale"));
+      return Fail(run, stage_error(ErrorReason::stop_evidence_source_stale));
     }
     result.evidence_items.push_back(StopEvidenceItemDTO{
         requirement.requirement.evidence_item_id, requirement.requirement.evidence_kind,
@@ -819,6 +973,12 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::Succeed(Run& run,
         JsonValueDTO{std::move(evidence)}, std::nullopt});
   }
   result.outcome = ParticipantStopStageOutcomeDTO::kSucceeded;
+  if (!run.refused_modes.empty() && run.outcome.has_value()) {
+    result.refused_modes.reserve(run.refused_modes.size());
+    for (const auto& refused : run.refused_modes)
+      result.refused_modes.push_back(StopRefusedMode{refused.mode, refused.reason});
+    result.executed_mode = run.outcome->executed_stop_mode;
+  }
   result.source_epoch = epoch;
   result.source_sequence = sequence;
   return result;
@@ -832,21 +992,20 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
       contract->contract_schema_revision.value() != kMotionControlledStopContractSchemaRevision ||
       !command.validated_contract_parameters.has_value() ||
       !command.parameter_source.has_value()) {
-    return Fail(run, stage_error("motion_controlled_stop_contract_invalid",
-                                 "Controlled Stop has no exact prepared provider contract"));
+    return Fail(run, stage_error(ErrorReason::motion_controlled_stop_contract_invalid));
   }
   std::string profile_id = "operator_soft_on_path";
   if (*command.parameter_source == StopStageParameterSourceDTO::kParticipantProfileMapping) {
-    if (!run.stage.participant_stop_plan.participant_stop_profile.has_value()) {
-      return Fail(run, stage_error("motion_controlled_stop_profile_missing",
-                                   "Controlled Stop has no prepared participant profile"));
+    if (!run.stage.participant_stop_plan->participant_stop_profile.has_value()) {
+      return Fail(run, stage_error(ErrorReason::motion_controlled_stop_profile_missing));
     }
-    profile_id = run.stage.participant_stop_plan.participant_stop_profile->profile_id;
+    profile_id = run.stage.participant_stop_plan->participant_stop_profile->profile_id;
   }
   auto decoded = map_motion_controlled_stop_contract_parameters_to_profile(
       *command.validated_contract_parameters, config_.resources, profile_id);
   if (!decoded.ok()) {
-    return Fail(run, stage_error(decoded.error(), "motion_controlled_stop_contract_invalid"));
+    return Fail(run,
+                stage_error(decoded.error(), ErrorReason::motion_controlled_stop_contract_invalid));
   }
   run.profile = std::move(decoded.value());
   const auto& requested = *run.profile;
@@ -860,21 +1019,18 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
                   [](const auto& row) {
                     return !std::holds_alternative<AngularJerkDTO>(row.second);
                   })) {
-    return Fail(run, stage_error("controlled_stop_jerk_profile_not_prepared",
-                                 "Controlled Stop requires an explicit jerk choice and angular "
-                                 "jerk limits"));
+    return Fail(run, stage_error(ErrorReason::controlled_stop_jerk_profile_not_prepared));
   }
   auto projected = project_motion_interrupt_stop_profile_to_compiled_resources(requested,
                                                                                config_.resources);
   if (!projected.ok()) {
-    return Fail(run, stage_error(projected.error(), "controlled_stop_projection_invalid"));
+    return Fail(run,
+                stage_error(projected.error(), ErrorReason::controlled_stop_projection_invalid));
   }
   auto profile = std::move(projected.value());
 
   if (HasPendingReplacement() && !CanCompleteNaturally(run.goal.key))
-    return Fail(run,
-                stage_error("pending_replacement_has_no_controlled_source",
-                            "The pending replacement leaves no qualified source or goal slot"));
+    return Fail(run, stage_error(ErrorReason::pending_replacement_has_no_controlled_source));
 
   // This robot's Stop deadline from its own profile, measured from the
   // Stop request; the Kernel's per-robot value is the same bound (never
@@ -890,8 +1046,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
       std::chrono::steady_clock::now() + std::chrono::nanoseconds(remaining));
   run.leaf_deadline = deadline;
   const auto frozen = freeze_speed_factor_(deadline);
-  if (!frozen) return Fail(run, stage_error("stop_evidence_phase_expired",
-                                            "Stop scale freeze was not confirmed before its deadline"));
+  if (!frozen) return Fail(run, stage_error(ErrorReason::stop_evidence_phase_expired));
   const double factor = run.lane.supports_scale ? *frozen : 1.0;
 
   const auto original = port_.ReadGoal(run.goal.key);
@@ -900,14 +1055,17 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
         requested.allow_natural_completion_on_short_path) {
       return RunNaturalCompletion(run, stop_deadline, "goal_completed_before_stop_stage");
     }
-    return Fail(run, stage_error("prepared_goal_not_active",
-                                 "The dispatched goal no longer owns the active execution"));
+    return Fail(run, stage_error(ErrorReason::prepared_goal_not_active));
   }
   const auto joints = run.lane.joint_names.size();
+  // The dispatched goal's own association (after an accepted blend the
+  // unsettled predecessor's row is still first).
   std::shared_ptr<ExecutionSampleAssociation> association;
   {
     std::lock_guard lock(mutex_);
-    association = sent_.front().association;
+    const auto own = std::find_if(sent_.begin(), sent_.end(),
+                                  [&](const auto& row) { return row.key == run.goal.key; });
+    association = (own != sent_.end() ? *own : sent_.front()).association;
   }
   if (run.lane.supports_scale) {
     // The factor the controller reports as applied, from the latest
@@ -920,16 +1078,17 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
     if (sample.has_value() && usable_sample(*sample, joints, original->binding_epoch) &&
         association->Observe(*sample, original) && sample->applied_factor.has_value() &&
         *sample->applied_factor == 0.0) {
-      return Fail(run, stage_error("controlled_stop_applied_factor_zero",
-                                   "The controller reports an applied speed factor of 0: the Stop "
-                                   "is the controller cancel",
-                                   {{"stop_disposition", "applied_factor_zero_hard_stop"}}));
+      StopFailedDetails details;
+      details.stop_disposition = StopDisposition::applied_factor_zero_hard_stop;
+      return Fail(
+          run, stage_error(ErrorReason::controlled_stop_applied_factor_zero, std::move(details)));
     }
   }
   if (!std::isfinite(factor) || factor <= 0.0 || factor > 1.0) {
-    return Fail(run, stage_error("controlled_stop_frozen_factor_unusable",
-                                 "A Stop ramp cannot be expressed in path time at this factor",
-                                 {{"frozen_factor", format(factor)}}));
+    StopFailedDetails details;
+    details.frozen_factor = factor;
+    return Fail(
+        run, stage_error(ErrorReason::controlled_stop_frozen_factor_unusable, std::move(details)));
   }
 
   // Trip evidence: the latest sample associated with the dispatched goal that
@@ -951,14 +1110,13 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
   });
   if (run.cancellation.stop_requested()) return superseded_result(run.stage);
   if (!tripped) {
-    return Fail(run, stage_error("controlled_stop_no_observed_state",
-                                 "No controller sample of the dispatched goal confirmed the "
-                                 "frozen factor before the Stop deadline"));
+    return Fail(run, stage_error(ErrorReason::controlled_stop_no_observed_state));
   }
   run.trip_measured_positions = trip->measured_positions_rad;
   if (run.lane.supports_scheduled_replacement)
     run.source_offset_s = trip->cursor_s - estimate_stop_source_cursor(
-        run.goal.trajectory, *trip, run.lane, run.goal.planned_controller_offset_s);
+        run.goal.trajectory, *trip, run.lane,
+        run.goal.planned_controller_offset_s + association->reanchor_s());
 
   // Trip evidence per authority.
   SoftOnPathInitialStateDTO initial;
@@ -990,38 +1148,38 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
     if (spring != modes.end()) first = static_cast<std::size_t>(spring - modes.begin());
   }
   const auto cannot_carry_out = [](const ErrorDTO& error) {
-    const auto reason = error.details.find("reason");
-    if (reason == error.details.end()) return false;
+    if (!error.reason.has_value()) return false;
     // Existing planner feasibility refusals only. Its hard-stop recommendation
     // also covers drift, invalid source/cursor and configuration faults; those
     // and any new/unrecognised reason retain immediate hard escalation.
-    constexpr std::array<std::string_view, 17U> refusals{
-        "deceleration_time_not_larger_than_handoff",
-        "soft_on_path_remaining_time_short",
-        "soft_on_path_cannot_stop_on_path_within_budget",
-        "soft_on_path_deceleration_time_infeasible",
-        "soft_on_path_jerk_limit_exceeded",
-        "soft_on_path_acceleration_limit_exceeded",
-        "soft_on_path_interpolation_invalid",
-        "soft_on_path_retimer_not_dispatchable",
-        "soft_on_path_coordinate_kind_unsupported",
-        "spring_back_phase_time_not_larger_than_handoff",
-        "spring_back_stop_deadline_exceeded",
-        "spring_back_return_rate_cap_infeasible",
-        "spring_back_forward_interpolation_invalid",
-        "spring_back_return_jerk_limit_exceeded",
-        "spring_back_return_acceleration_limit_exceeded",
-        "spring_back_return_interpolation_invalid",
-        "spring_back_coordinate_kind_unsupported"};
-    return std::find(refusals.begin(), refusals.end(), reason->second) != refusals.end();
+    using R = ErrorReason;
+    constexpr std::array<ErrorReason, 17U> refusals{
+        R::deceleration_time_not_larger_than_handoff,
+        R::soft_on_path_remaining_time_short,
+        R::soft_on_path_cannot_stop_on_path_within_budget,
+        R::soft_on_path_deceleration_time_infeasible,
+        R::soft_on_path_jerk_limit_exceeded,
+        R::soft_on_path_acceleration_limit_exceeded,
+        R::soft_on_path_interpolation_invalid,
+        R::soft_on_path_retimer_not_dispatchable,
+        R::soft_on_path_coordinate_kind_unsupported,
+        R::spring_back_phase_time_not_larger_than_handoff,
+        R::spring_back_stop_deadline_exceeded,
+        R::spring_back_return_rate_cap_infeasible,
+        R::spring_back_forward_interpolation_invalid,
+        R::spring_back_return_jerk_limit_exceeded,
+        R::spring_back_return_acceleration_limit_exceeded,
+        R::spring_back_return_interpolation_invalid,
+        R::spring_back_coordinate_kind_unsupported};
+    return std::find(refusals.begin(), refusals.end(), *error.reason) != refusals.end();
   };
   const auto remember = [&](const MotionInterruptStopMode mode, const ErrorDTO& error) {
-    const auto reason = error.details.find("reason");
-    // Three controlled attempts, each within the existing error-string bound.
+    // The attempt's own failure: a stage error that wraps the planner's or
+    // join's error (stage_error(cause, reason)) names the cause's reason.
+    const auto reason = failure_reason(error);
     auto recorded = std::string(stop_mode_string(mode)) + ":" +
-                    (reason == error.details.end() ? error.code : reason->second);
-    if (recorded.size() > 256U) recorded.resize(256U);
-    run.refused_modes.push_back(std::move(recorded));
+                    (reason.has_value() ? link::EnumNameErrorReason(*reason) : error.code);
+    run.refused_modes.push_back({mode, reason, std::move(recorded)});
   };
   const auto make_outcome = [&](const MotionInterruptStopMode mode) {
     ControlledStopResultDTO outcome;
@@ -1029,10 +1187,10 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
     outcome.executed_stop_mode = mode;
     outcome.stop_command_source = MotionInterruptStopCommandSource::kFjtPreemptPathRamp;
     if (mode != requested.stop_mode) {
-      outcome.fallback_reason =
-          run.refused_modes.empty()
-              ? "takeover_spring_return"
-              : run.refused_modes.back().substr(run.refused_modes.back().find(':') + 1U);
+      outcome.fallback_reason = run.refused_modes.empty()
+                                    ? "takeover_spring_return"
+                                    : run.refused_modes.back().recorded.substr(
+                                          run.refused_modes.back().recorded.find(':') + 1U);
       put(outcome.diagnostics, "requested_stop_mode",
           interrupt_structured_string(std::string(stop_mode_string(requested.stop_mode))));
       put(outcome.diagnostics, "recoverable_substitution_reason",
@@ -1043,7 +1201,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
     }
     for (std::size_t index = 0U; index < run.refused_modes.size(); ++index) {
       put(outcome.diagnostics, "fallback_attempt_" + std::to_string(index + 1U),
-          interrupt_structured_string(run.refused_modes[index]));
+          interrupt_structured_string(run.refused_modes[index].recorded));
     }
     return outcome;
   };
@@ -1051,8 +1209,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
   for (std::size_t index = first; index < modes.size(); ++index) {
     if (run.cancellation.stop_requested()) return superseded_result(run.stage);
     if (clock_.now() >= stop_deadline) {
-      return Fail(run, stage_error("controlled_stop_deadline_exceeded",
-                                   "No remaining time for another controlled Stop mode"));
+      return Fail(run, stage_error(ErrorReason::controlled_stop_deadline_exceeded));
     }
     auto attempt = profile;
     attempt.stop_mode = modes[index];
@@ -1076,8 +1233,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
             period_s;
         const auto target = sample_trajectory(run.goal.trajectory, cursor);
         if (!target.ok() || run.goal.trajectory.waypoints.empty())
-          return Fail(run, stage_error("spring_back_return_target_invalid",
-                                       "The Stop arrival target cannot be sampled"));
+          return Fail(run, stage_error(ErrorReason::spring_back_return_target_invalid));
         run.spring_return_cursor = std::clamp(cursor,
             run.goal.trajectory.waypoints.front().time_from_start_s,
             run.goal.trajectory.waypoints.back().time_from_start_s);
@@ -1086,8 +1242,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
           const auto found = std::find(run.lane.joint_names.begin(),
               run.lane.joint_names.end(), run.goal.trajectory.joint_names[j]);
           if (found == run.lane.joint_names.end())
-            return Fail(run, stage_error("spring_back_fast_joint_mapping_invalid",
-                                         "The return target does not cover the active joints"));
+            return Fail(run, stage_error(ErrorReason::spring_back_fast_joint_mapping_invalid));
           run.spring_return_positions.at(found - run.lane.joint_names.begin()) =
               target.value().positions_rad.at(j);
         }
@@ -1139,7 +1294,8 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
         if (!resolved.ok()) {
           remember(attempt.stop_mode, resolved.error());
           if (!cannot_carry_out(resolved.error()) || index + 1U == modes.size())
-            return Fail(run, stage_error(resolved.error(), "spring_back_initial_state_invalid"));
+            return Fail(
+                run, stage_error(resolved.error(), ErrorReason::spring_back_initial_state_invalid));
           continue;
         }
         run.spring_return_point = SpringBackReturnPointDTO{run.goal.key, trip->binding_epoch, *trip,
@@ -1154,12 +1310,10 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
         return RunNaturalCompletion(run, stop_deadline, "planner_remaining_path_short");
       }
       if (!planned.ok()) {
-        auto cause = planned.error();
+        const auto& cause = planned.error();
         remember(attempt.stop_mode, cause);
-        if (soft_on_path_error_recommends_hard_stop(cause))
-          cause.details.insert_or_assign("stop_disposition", "planner_selected_hard_stop");
         if (!cannot_carry_out(cause) || index + 1U == modes.size())
-          return Fail(run, stage_error(cause, "controlled_stop_planner_failed"));
+          return Fail(run, planner_failed(cause));
         continue;
       }
       for (const auto& [key, value] : planned.value().diagnostics)
@@ -1193,21 +1347,21 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
     // may have reached the controller, its execution faults go directly hard.
     if (index + 1U == modes.size()) {
       auto exhausted = *result->error;
-      exhausted.details.insert_or_assign("recommended_disposition", "hard_stop");
+      stage_details(exhausted).recommended_disposition = RecommendedDisposition::hard_stop;
       return Fail(run, std::move(exhausted));
     }
   }
-  return Fail(run,
-              stage_error("controlled_stop_modes_exhausted", "No controlled Stop mode remains"));
+  return Fail(run, stage_error(ErrorReason::controlled_stop_modes_exhausted));
 }
 
 ParticipantStopStageResultDTO ParticipantStopStageHelper::RunReplacement(
     Run& run, const SoftOnPathStopPlanDTO& plan, const ExecutionControllerSampleDTO& trip,
     const double frozen_factor, const TimePoint stop_deadline,
     const std::function<Result<SoftOnPathStopPlanDTO>(double)>& replan) {
-  const std::string mode =
-      run.outcome->executed_stop_mode == MotionInterruptStopMode::kSoftOnPath ? "soft_on_path"
-                                                                              : "spring_back";
+  const bool soft = run.outcome->executed_stop_mode == MotionInterruptStopMode::kSoftOnPath;
+  const auto mode = soft ? ReplacementMode::soft_on_path : ReplacementMode::spring_back;
+  const auto join_failed =
+      soft ? ErrorReason::soft_on_path_join_failed : ErrorReason::spring_back_join_failed;
   // The original trajectory's own points up to the
   // trip point (the lead-in end), then the checked ramp in path time at the
   // frozen factor.
@@ -1215,7 +1369,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunReplacement(
       stop_trip_path_s(plan.command_path_time_s, frozen_factor, plan.stop_traj_delta_s);
   auto continuation = convert_stop_trajectory_to_path_time(plan.replacement_trajectory,
                                                            frozen_factor);
-  if (!continuation.ok()) return Fail(run, stage_error(continuation.error(), mode + "_join_failed"));
+  if (!continuation.ok()) return Fail(run, stage_error(continuation.error(), join_failed));
   if (run.cancellation.stop_requested()) return superseded_result(run.stage);
   const auto next = NextKey();
   const auto baseline = port_.ReadSample();
@@ -1238,11 +1392,11 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunReplacement(
     if (!eligible.ok()) start = Result<StopReplacementStartDTO>::Err(eligible.error());
   }
   if (!start.ok()) {
-    const auto reason = start.error().details.find("reason");
-    run.mode_not_carried_out =
-        reason != start.error().details.end() && reason->second == "stop_delta_budget_exceeded";
-    return Fail(run, stage_error(mode + "_stop_delta_budget_exceeded", start.error().message,
-                                 start.error().details));
+    run.mode_not_carried_out = HasReason(start.error(), ErrorReason::stop_delta_budget_exceeded);
+    // The start's own error (its details), named as this mode's budget failure.
+    auto error = start.error();
+    error.reason = replacement_reason(mode, ReplacementFailure::kStopDeltaBudgetExceeded);
+    return Fail(run, std::move(error));
   }
   // Actual C: a takeover cursor C at or past the trip point re-plans the law
   // from the command state source(C), with its lead-in ending at C; C, the
@@ -1252,12 +1406,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunReplacement(
     const double lead_in_s =
         (start.value().elapsed_path_s + first_time_s - plan.command_path_time_s) / frozen_factor;
     auto law = replan(lead_in_s);
-    if (!law.ok()) {
-      auto cause = law.error();
-      if (soft_on_path_error_recommends_hard_stop(cause))
-        cause.details.insert_or_assign("stop_disposition", "planner_selected_hard_stop");
-      return Fail(run, stage_error(cause, "controlled_stop_planner_failed"));
-    }
+    if (!law.ok()) return Fail(run, planner_failed(law.error()));
     // The law runs its remaining time from the takeover tick T (local clock
     // through the trip sample's receipt); it must end by the Stop deadline.
     const auto takeover_ns =
@@ -1268,14 +1417,15 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunReplacement(
         (law.value().replacement_trajectory.waypoints.back().time_from_start_s - lead_in_s) * 1e9);
     if (end_ns > std::min(stop_deadline, run.terminal_deadline)) {
       run.mode_not_carried_out = true;
-      return Fail(run, stage_error(mode + "_stop_delta_budget_exceeded",
-                                   "The re-planned Stop law ends past the Stop deadline",
-                                   {{"recommended_disposition", "hard_stop"}}));
+      StopFailedDetails details;
+      details.recommended_disposition = RecommendedDisposition::hard_stop;
+      return Fail(
+          run, stage_error(replacement_reason(mode, ReplacementFailure::kStopDeltaBudgetExceeded),
+                           std::move(details)));
     }
     continuation =
         convert_stop_trajectory_to_path_time(law.value().replacement_trajectory, frozen_factor);
-    if (!continuation.ok())
-      return Fail(run, stage_error(continuation.error(), mode + "_join_failed"));
+    if (!continuation.ok()) return Fail(run, stage_error(continuation.error(), join_failed));
     lead_in_end = stop_trip_path_s(plan.command_path_time_s, frozen_factor, lead_in_s);
     for (const auto& [key, value] : law.value().diagnostics)
       put(run.outcome->diagnostics, key, value);
@@ -1288,20 +1438,21 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunReplacement(
                                             lead_in_end);
   if (joined.ok() && start.value().scheduled)
     joined = stop_replacement_v0_payload(joined.value(), first_time_s);
-  if (!joined.ok()) return Fail(run, stage_error(joined.error(), mode + "_join_failed"));
+  if (!joined.ok()) return Fail(run, stage_error(joined.error(), join_failed));
   if (const auto held = HoldForRelease(run, start.value(), dispatched_at, stop_deadline, mode)) {
     return *held;
   }
   const auto cancel_slot = std::make_shared<GoalCancelAttempt>();
   cancel_slot->execution_id = SourceExecutionId(run.goal.key);
   if (!cancel_slot->execution_id || *cancel_slot->execution_id == 0U)
-    return Fail(run, stage_error("stop_execution_identity_missing",
-                                 "Stop replacement has no owning execution identity"));
+    return Fail(run, stage_error(ErrorReason::stop_execution_identity_missing));
   auto dispatch_token = std::make_shared<ExecutionDispatchToken>(cancel_slot->execution_id);
   const auto sent = start.value().scheduled
                         ? port_.ReplaceScheduled(run.goal.key, next, joined.value(),
-                                                 *start.value().scheduled, dispatch_token)
-                        : port_.Replace(run.goal.key, next, joined.value(), dispatch_token);
+                                                 *start.value().scheduled,
+                                                 ExecutionReplacementPurpose::kStop, dispatch_token)
+                        : port_.Replace(run.goal.key, next, joined.value(),
+                                        ExecutionReplacementPurpose::kStop, dispatch_token);
   std::optional<StopReplacementCursorMapDTO> cursor_map;
   if (sent.dispatch != ExecutionPortDispatch::kNotDispatched &&
       law.replacement_path_time_s.size() == continuation.value().waypoints.size()) {
@@ -1345,8 +1496,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunFastSpringBack(
                                  active.joint_names[index]);
     if (found == run.lane.joint_names.end() ||
         static_cast<std::size_t>(found - run.lane.joint_names.begin()) >= trip_positions.size()) {
-      return Fail(run, stage_error("spring_back_fast_joint_mapping_invalid",
-                                   "The trip position does not cover the active trajectory"));
+      return Fail(run, stage_error(ErrorReason::spring_back_fast_joint_mapping_invalid));
     }
     stop_positions[index] =
         trip_positions[static_cast<std::size_t>(found - run.lane.joint_names.begin())];
@@ -1360,8 +1510,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunFastSpringBack(
       frozen_factor * static_cast<double>(dispatched_at - trip.local_receipt_stamp_ns) / 1e9;
   if (!std::isfinite(stop_path_s) || stop_path_s <= 0.0 || !std::isfinite(elapsed) ||
       active.waypoints.empty()) {
-    return Fail(run, stage_error("spring_back_fast_input_invalid",
-                                 "The fast spring-back has no usable trip or duration"));
+    return Fail(run, stage_error(ErrorReason::spring_back_fast_input_invalid));
   }
   if (profile.stop_mode == MotionInterruptStopMode::kSpringBackFast &&
       profile.allow_natural_completion_on_short_path &&
@@ -1387,14 +1536,16 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunFastSpringBack(
                                                                entry + stop_path_s)
                             : Result<TrajectoryDTO>::Err(start.error());
     if (!built.ok()) {
-      return Fail(run, stage_error("spring_back_fast_input_invalid", built.error().message,
-                                   built.error().details));
+      // The builder's (or the start's) own error, named as the fast spring-back's input failure.
+      auto error = built.error();
+      error.reason = ErrorReason::spring_back_fast_input_invalid;
+      return Fail(run, std::move(error));
     }
     for (auto& point : built.value().waypoints)
       point.time_from_start_s += first_time_s;
     start.value().scheduled->experiment->spring_back_fast = true;
     if (const auto held = HoldForRelease(run, start.value(), dispatched_at, stop_deadline,
-                                         "spring_back_fast")) {
+                                         ReplacementMode::spring_back_fast)) {
       return *held;
     }
     stop = std::move(built.value());
@@ -1454,47 +1605,54 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunFastSpringBack(
   const auto cancel_slot = std::make_shared<GoalCancelAttempt>();
   cancel_slot->execution_id = SourceExecutionId(run.goal.key);
   if (!cancel_slot->execution_id || *cancel_slot->execution_id == 0U)
-    return Fail(run, stage_error("stop_execution_identity_missing",
-                                 "Stop replacement has no owning execution identity"));
+    return Fail(run, stage_error(ErrorReason::stop_execution_identity_missing));
   auto dispatch_token = std::make_shared<ExecutionDispatchToken>(cancel_slot->execution_id);
-  const auto sent = scheduled ? port_.ReplaceScheduled(run.goal.key, next, stop, *scheduled, dispatch_token)
-                              : port_.Replace(run.goal.key, next, stop, dispatch_token);
-  return FinishReplacement(run, sent, next, std::move(stop), std::nullopt, baseline,
-                           dispatched_at, trip, "spring_back_fast", 0.0, stop_deadline,
+  const auto sent = scheduled ? port_.ReplaceScheduled(run.goal.key, next, stop, *scheduled,
+                                                       ExecutionReplacementPurpose::kStop,
+                                                       dispatch_token)
+                              : port_.Replace(run.goal.key, next, stop,
+                                              ExecutionReplacementPurpose::kStop, dispatch_token);
+  return FinishReplacement(run, sent, next, std::move(stop), std::nullopt, baseline, dispatched_at,
+                           trip, ReplacementMode::spring_back_fast, 0.0, stop_deadline,
                            scheduled_start.controller_offset_s, frozen_factor, cancel_slot);
 }
 
-// EXPERIMENTAL release timer: hold before the send through the stage's own
-// cancellable wait (no lock held, no port call). The ceiling is the existing
-// Stop deadline, terminal deadline and lead-in acceptance window
-// (`FinishReplacement`), all from the same `dispatched_at`. A release beyond it
-// is not held; cancellation or stale state during the hold ends the stage as
-// in any other wait; a wake past the ceiling (oversleep) sends nothing and is
-// refused as the existing lead-in budget refusal, before any effect.
+// The release timer: hold before the send through the stage's own cancellable
+// wait (no lock held, no port call). The last send is the one of every scheduled
+// replacement (`scheduled_replacement_times`), within the existing Stop
+// deadline, terminal deadline and lead-in acceptance window
+// (`FinishReplacement`), all from the same `dispatched_at`. A release already
+// passed is sent at once. Cancellation or stale state during the hold ends the
+// stage as in any other wait; past the last send nothing is sent, refused as
+// the existing lead-in budget refusal, before any effect.
 std::optional<ParticipantStopStageResultDTO> ParticipantStopStageHelper::HoldForRelease(
     Run& run, StopReplacementStartDTO& start, const TimePoint dispatched_at,
-    const TimePoint stop_deadline, const std::string& mode) {
-  if (!start.scheduled) return std::nullopt;
+    const TimePoint stop_deadline, const ReplacementMode mode) {
+  const auto scheduled = scheduled_replacement_times(start, run.lane);
+  if (!scheduled) return std::nullopt;
   const auto period_ns = static_cast<Duration>(1e9 / run.lane.controller_update_rate_hz);
-  const auto ceiling = std::min({stop_deadline, run.terminal_deadline, dispatched_at +
+  const auto latest_send_ns = std::min({scheduled->latest_send_ns, stop_deadline,
+      run.terminal_deadline, dispatched_at +
       static_cast<Duration>(*config_.replacement_start_allowance_s * 1e9) + period_ns});
-  const auto until = plan_replacement_release(start, clock_, ceiling);
-  if (!until) {
+  if (const auto until = plan_replacement_release(start, clock_, latest_send_ns)) {
+    (void)Await(run, *until, [] { return false; });
+  } else if (start.scheduled->experiment->release_hold == ExecutionReleaseHold::kDeadline) {
     run.mode_not_carried_out = true;
-    return Fail(run, stage_error(mode + "_stop_delta_budget_exceeded",
-                                 "The scheduled Stop release is no longer available"));
+    return Fail(
+        run, stage_error(replacement_reason(mode, ReplacementFailure::kStopDeltaBudgetExceeded)));
   }
-  (void)Await(run, *until, [] { return false; });
   if (run.cancellation.stop_requested()) return superseded_result(run.stage);
   if (run.stale_state_error) {
-    return Fail(run, stage_error("release_hold_ended", "Stale controller state during the hold"));
+    return Fail(run, stage_error(ErrorReason::release_hold_ended));
   }
-  if (const auto woke = clock_.now(); woke > std::min(ceiling, *until + period_ns / 2)) {
+  if (const auto now = clock_.now(); now > latest_send_ns) {
     run.mode_not_carried_out = true;
-    return Fail(run, stage_error(mode + "_stop_delta_budget_exceeded",
-                                 "The release hold ended past the Stop's existing ceiling",
-                                 {{"recommended_disposition", "hard_stop"},
-                                  {"release_overslept_ns", std::to_string(woke - *until)}}));
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    details.release_overslept_ns = now - *start.scheduled->experiment->release_local_ns;
+    return Fail(run,
+                stage_error(replacement_reason(mode, ReplacementFailure::kStopDeltaBudgetExceeded),
+                            std::move(details)));
   }
   return std::nullopt;
 }
@@ -1503,9 +1661,10 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::FinishReplacement(
     Run& run, const ExecutionPortCommandResultDTO& sent, const ControllerGoalId& next,
     TrajectoryDTO sent_trajectory, std::optional<StopReplacementCursorMapDTO> cursor_map,
     const std::optional<ExecutionControllerSampleDTO>& baseline, const TimePoint dispatched_at,
-    const ExecutionControllerSampleDTO& trip, const std::string& mode,
-    const double initial_path_deviation_rad, const TimePoint stop_deadline, double controller_offset_s,
-    const double frozen_factor, std::shared_ptr<GoalCancelAttempt> cancel_slot) {
+    const ExecutionControllerSampleDTO& trip, const ReplacementMode mode,
+    const double initial_path_deviation_rad, const TimePoint stop_deadline,
+    double controller_offset_s, const double frozen_factor,
+    std::shared_ptr<GoalCancelAttempt> cancel_slot) {
   if (sent.dispatch == ExecutionPortDispatch::kNotDispatched) {
     const auto original = port_.ReadGoal(run.goal.key);
     if (original.has_value() && original->result == ExecutionGoalResult::kSucceeded &&
@@ -1518,9 +1677,9 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::FinishReplacement(
     run.outcome.reset();
     run.mode_not_carried_out = original.has_value() && !terminal(original) &&
                                sent.refusal != ExecutionPortRefusal::kStaleKey;
-    return Fail(run, stage_error(mode + "_path_ramp_dispatch_failed",
-                                 sent.error.has_value() ? sent.error->message
-                                                        : "The Stop replacement was refused"));
+    auto error = stage_error(replacement_reason(mode, ReplacementFailure::kDispatchFailed));
+    if (sent.error.has_value()) SetCause(error, *sent.error);
+    return Fail(run, std::move(error));
   }
   run.dispatched = true;
   run.finish_goal = next;
@@ -1542,8 +1701,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::FinishReplacement(
   Record(SentGoal{next, std::move(sent_trajectory), std::move(cursor_map), association,
                   false, {}, controller_offset_s, std::move(cancel_slot)});
   if (sent.dispatch == ExecutionPortDispatch::kEffectUncertain) {
-    return Fail(run, stage_error(mode + "_path_ramp_dispatch_uncertain",
-                                 "The Stop replacement may already affect the controller"));
+    return Fail(run, stage_error(replacement_reason(mode, ReplacementFailure::kDispatchUncertain)));
   }
 
   // `main`'s replacement-within-lead-in check, with a proof: the
@@ -1569,12 +1727,10 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::FinishReplacement(
   const bool accepted =
       anchored && recognition.has_value() && *recognition <= accept_deadline - dispatched_at;
   if (run.cancellation.stop_requested()) {
-    return Fail(run, stage_error("stop_stage_cancelled_after_dispatch",
-                                 "Stop stage was superseded after dispatch"));
+    return Fail(run, stage_error(ErrorReason::stop_stage_cancelled_after_dispatch));
   }
   if (rejected) {
-    return Fail(run, stage_error(mode + "_path_ramp_dispatch_failed",
-                                 "The controller rejected the Stop replacement"));
+    return Fail(run, stage_error(replacement_reason(mode, ReplacementFailure::kDispatchFailed)));
   }
   if (!accepted) {
     for (const auto& goal : LiveGoals()) {
@@ -1583,10 +1739,11 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::FinishReplacement(
         break;
       }
     }
-    return Fail(run, stage_error(mode + "_stop_delta_budget_exceeded",
-                                 "The Stop replacement showed no own feedback or result within "
-                                 "the lead-in",
-                                 {{"recommended_disposition", "hard_stop"}}));
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    return Fail(run,
+                stage_error(replacement_reason(mode, ReplacementFailure::kStopDeltaBudgetExceeded),
+                            std::move(details)));
   }
 
   if (sent.dispatch == ExecutionPortDispatch::kDispatched && run.spring_observer &&
@@ -1636,43 +1793,41 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::FinishReplacement(
       interrupt_structured_string("controller_state_measured_positions"));
   if (deviation_error.has_value()) {
     put(run.outcome->diagnostics, "path_deviation_error_reason",
-        interrupt_structured_string(deviation_error->details.contains("reason")
-                                        ? deviation_error->details.at("reason")
+        interrupt_structured_string(deviation_error->reason.has_value()
+                                        ? link::EnumNameErrorReason(*deviation_error->reason)
                                         : deviation_error->code));
   }
   if (run.cancellation.stop_requested()) {
-    return Fail(run, stage_error("stop_stage_cancelled_after_dispatch",
-                                 "Stop stage was superseded after dispatch"));
+    return Fail(run, stage_error(ErrorReason::stop_stage_cancelled_after_dispatch));
   }
   if (!done) {
-    return Fail(run, stage_error("backend_stop_not_confirmed",
-                                 "The controller did not report the Stop replacement's result "
-                                 "within a normal motion's bound",
-                                 {{"mode", mode}}));
+    StopFailedDetails details;
+    details.mode = mode;
+    return Fail(run, stage_error(ErrorReason::backend_stop_not_confirmed, std::move(details)));
   }
   if (finished->result == ExecutionGoalResult::kSucceeded) {
     return Succeed(run, finished->terminal_local_receipt_stamp.value_or(clock_.now()),
-                   mode + "_replacement_succeeded");
+                   std::string(replacement_mode_string(mode)) + "_replacement_succeeded");
   }
   if (finished->result == ExecutionGoalResult::kAbortedGoalTolerance &&
       run.lane.goal_tolerance_policy == ExecutionGoalTolerancePolicy::kKept) {
     // `main`'s confirmed-but-not-settled case; the Kernel ends the
     // participant InterventionRequired without a second Stop command.
-    return Fail(run, stage_error("stop_goal_tolerance_violated",
-                                 "The Stop ramp ended outside the controller's goal tolerance",
-                                 {{"mode", mode}}));
+    StopFailedDetails details;
+    details.mode = mode;
+    return Fail(run, stage_error(ErrorReason::stop_goal_tolerance_violated, std::move(details)));
   }
-  return Fail(run, stage_error("controller_terminal_result_unsuccessful",
-                               "The Stop replacement terminated unsuccessfully",
-                               {{"mode", mode},
-                                {"goal_result", to_string(finished->result.value())}}));
+  StopFailedDetails details;
+  details.mode = mode;
+  details.goal_result = goal_result_member(finished->result.value());
+  return Fail(
+      run, stage_error(ErrorReason::controller_terminal_result_unsuccessful, std::move(details)));
 }
 
 ParticipantStopStageResultDTO ParticipantStopStageHelper::RunNaturalCompletion(
     Run& run, const TimePoint stop_deadline, std::string basis) {
   if (!CanCompleteNaturally(run.goal.key))
-    return Fail(run, stage_error("pending_replacement_not_settled",
-                                 "A newer possibly sent motion still requires containment"));
+    return Fail(run, stage_error(ErrorReason::pending_replacement_not_settled));
   ControlledStopResultDTO outcome;
   outcome.accepted = true;
   outcome.completed_by_natural_completion = true;
@@ -1691,12 +1846,10 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunNaturalCompletion(
     return terminal(goal) && CanCompleteNaturally(run.goal.key);
   });
   if (run.cancellation.stop_requested()) {
-    return Fail(run, stage_error("stop_stage_cancelled_after_dispatch",
-                                 "Stop stage was superseded after dispatch"));
+    return Fail(run, stage_error(ErrorReason::stop_stage_cancelled_after_dispatch));
   }
   if (!ended || !goal.has_value() || goal->result != ExecutionGoalResult::kSucceeded) {
-    return Fail(run, stage_error("soft_on_path_natural_completion_timeout",
-                                 "The original motion did not complete within the Stop deadline"));
+    return Fail(run, stage_error(ErrorReason::soft_on_path_natural_completion_timeout));
   }
   return Succeed(run, goal->terminal_local_receipt_stamp.value_or(clock_.now()), basis);
 }
@@ -1707,7 +1860,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunEndedGoalHold(Run& 
   // velocity shows.
   run.dispatched = true;
   run.finish_goal = run.goal.key;
-  run.hard_stop_level = "goal_already_terminal";
+  run.hard_stop_level = HardStopLevel::goal_already_terminal;
   TimePoint ended_at = run.started;
   std::optional<ControllerGoalId> newest;
   std::shared_ptr<ExecutionSampleAssociation> association;
@@ -1743,12 +1896,10 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunEndedGoalHold(Run& 
     return true;
   });
   if (run.cancellation.stop_requested()) {
-    return Fail(run, stage_error("stop_stage_cancelled_after_dispatch",
-                                 "Stop stage was superseded after dispatch"));
+    return Fail(run, stage_error(ErrorReason::stop_stage_cancelled_after_dispatch));
   }
   if (!held) {
-    return Fail(run, stage_error("stop_evidence_phase_expired",
-                                 "The ended goal showed no hold in the Stop budget"));
+    return Fail(run, stage_error(ErrorReason::stop_evidence_phase_expired));
   }
   return Succeed(run, finish_receipt, "goal_already_terminal");
 }
@@ -1767,8 +1918,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunHardStage(
       std::chrono::steady_clock::now() + std::chrono::nanoseconds(hard_remaining));
   run.leaf_deadline = deadline;
   if (!freeze_speed_factor_(deadline))
-    return Fail(run, stage_error("stop_evidence_phase_expired",
-                                 "Stop scale freeze was not confirmed before its deadline"));
+    return Fail(run, stage_error(ErrorReason::stop_evidence_phase_expired));
   if (run.profile.has_value()) {
     ControlledStopResultDTO outcome;
     outcome.accepted = true;
@@ -1834,7 +1984,7 @@ std::optional<ParticipantStopStageResultDTO> ParticipantStopStageHelper::TryCont
   if (run.lane.supports_scheduled_replacement) {
     auto planned = compute_stop_replacement_start(
         {estimate_stop_source_cursor(live.trajectory, sample, run.lane,
-                                     live.planned_controller_offset_s), factor,
+                                     live.controller_offset_s()), factor,
          static_cast<double>(join_started_at - sample.local_receipt_stamp_ns) / 1e9,
          *config_.replacement_start_allowance_s, std::nullopt}, sample, run.lane);
     if (!planned.ok()) {
@@ -1883,7 +2033,7 @@ std::optional<ParticipantStopStageResultDTO> ParticipantStopStageHelper::TryCont
       point.time_from_start_s += first_time_s;
     run.mode_not_carried_out = false;
     if (const auto held = HoldForRelease(run, *start, dispatched_at, run.terminal_deadline,
-                                         "controlled_hard_stop")) {
+                                         ReplacementMode::controlled_hard_stop)) {
       if (!run.mode_not_carried_out) return held;
       fallback_reason = "controlled_hard_stop_release_expired";
       return std::nullopt;
@@ -1896,12 +2046,13 @@ std::optional<ParticipantStopStageResultDTO> ParticipantStopStageHelper::TryCont
   const auto cancel_slot = std::make_shared<GoalCancelAttempt>();
   cancel_slot->execution_id = SourceExecutionId(live.key);
   if (!cancel_slot->execution_id || *cancel_slot->execution_id == 0U)
-    return Fail(run, stage_error("stop_execution_identity_missing",
-                                 "Stop replacement has no owning execution identity"));
+    return Fail(run, stage_error(ErrorReason::stop_execution_identity_missing));
   auto dispatch_token = std::make_shared<ExecutionDispatchToken>(cancel_slot->execution_id);
   const auto sent = start ? port_.ReplaceScheduled(live.key, next, joined.value(),
-                                                   *start->scheduled, dispatch_token)
-                          : port_.Replace(live.key, next, joined.value(), dispatch_token);
+                                                   *start->scheduled,
+                                                   ExecutionReplacementPurpose::kStop, dispatch_token)
+                          : port_.Replace(live.key, next, joined.value(),
+                                          ExecutionReplacementPurpose::kStop, dispatch_token);
   if (sent.dispatch == ExecutionPortDispatch::kNotDispatched) {
     fallback_reason = "controlled_hard_stop_refused";
     return std::nullopt;
@@ -1944,15 +2095,14 @@ std::optional<ParticipantStopStageResultDTO> ParticipantStopStageHelper::TryCont
   const bool started =
       anchored && recognition.has_value() && *recognition <= install_deadline - dispatched_at;
   if (run.cancellation.stop_requested()) {
-    return Fail(run, stage_error("stop_stage_cancelled_after_dispatch",
-                                 "Stop stage was superseded after dispatch"));
+    return Fail(run, stage_error(ErrorReason::stop_stage_cancelled_after_dispatch));
   }
   if (rejected || !started) {
     fallback_reason =
         rejected ? "controlled_hard_stop_rejected" : "controlled_hard_stop_not_installed";
     return std::nullopt;
   }
-  run.hard_stop_level = "controlled_hard_stop";
+  run.hard_stop_level = HardStopLevel::controlled_hard_stop;
   run.recognition_delay_ns = association->recognition_delay_ns();
   // The installed brake is a trajectory with the
   // arrival check, so it finishes like a normal motion: on the controller's
@@ -2005,8 +2155,7 @@ std::optional<ParticipantStopStageResultDTO> ParticipantStopStageHelper::TryCont
     return false;
   });
   if (run.cancellation.stop_requested()) {
-    return Fail(run, stage_error("stop_stage_cancelled_after_dispatch",
-                                 "Stop stage was superseded after dispatch"));
+    return Fail(run, stage_error(ErrorReason::stop_stage_cancelled_after_dispatch));
   }
   if (ended_unsuccessfully.has_value()) {
     fallback_reason = std::string("controlled_hard_stop_ended_") + to_string(*ended_unsuccessfully);
@@ -2015,20 +2164,15 @@ std::optional<ParticipantStopStageResultDTO> ParticipantStopStageHelper::TryCont
     return std::nullopt;
   }
   if (!finished) {
-    // F3: the brake never reported its finish. Send the cancel of every goal
-    // that may still run before failing, so the stage fails with the cancel
-    // sent; the failure still escalates.
-    const auto live = LiveGoals();
-    if (!live.empty()) (void)CancelGoals(live, run.leaf_deadline);
-    return Fail(run, stage_error("stop_evidence_phase_expired",
-                                 "The controlled hard stop got no finishing report within a "
-                                 "normal motion's bound"));
+    // F3: request cancellation before escalating the missing brake evidence.
+    (void)CancelLiveGoals(run.leaf_deadline);
+    return Fail(run, stage_error(ErrorReason::stop_evidence_phase_expired));
   }
   return Succeed(run, finish_receipt, "controlled_hard_stop_succeeded_then_hold");
 }
 
 ParticipantStopStageResultDTO ParticipantStopStageHelper::RunCancel(Run& run) {
-  run.hard_stop_level = "jtc_cancel_decelerate_on_cancel";
+  run.hard_stop_level = HardStopLevel::jtc_cancel_decelerate_on_cancel;
   const auto live = LiveGoals();
   // Nothing left to cancel (e.g. a brake that ended unsuccessfully): the
   // controller holds; the floor observes that hold.
@@ -2050,16 +2194,14 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunCancel(Run& run) {
       }
     }
   }
-  // Always cancel, also at factor 0; every goal that may still run.
+  // Always cancel, also at factor 0. Only the port can transfer a held
+  // cancellation when the goal response arrives after this call returns.
   const bool pending_replacement = HasPendingReplacement();
-  bool any_sent = CancelGoals(live, run.leaf_deadline);
-  if (live.empty() || !any_sent) {
-    return Fail(run, stage_error("hard_stop_cancel_not_dispatched",
-                                 "The controller cancel was not dispatched"));
-  }
+  const auto sent = CancelNewest(live, run.leaf_deadline);
+  if (!sent) return Fail(run, stage_error(ErrorReason::hard_stop_cancel_not_dispatched));
   run.dispatched = true;
-  auto newest = live.front().key;
-  std::array<bool, kExecutionGoalRecordCapacity> restoration_attempted{};
+  auto index = *sent;
+  auto newest = live[index].key;
   run.finish_goal = newest;
   // Cancel finish and sample ordering. Every counted sample is received after
   // this cancel was sent and is newer (controller source stamp, same epoch)
@@ -2076,58 +2218,16 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunCancel(Run& run) {
   bool completed_naturally = false;
   const bool finished = Await(run, run.terminal_deadline, [&] {
     auto goal = port_.ReadGoal(newest);
-    // A pending successor can reject after its cancel was latched. The old
-    // key may then be current again; its first cancel could have been stale.
-    // Retry each retained predecessor once, inside the original deadline.
-    if (pending_replacement && newest == live.front().key && goal &&
-        goal->phase == ExecutionGoalPhase::kTerminal &&
-        goal->result == ExecutionGoalResult::kRejected) {
-      const auto readiness = port_.ReadReadiness();
-      for (std::size_t index = 1U; index < live.size() && index < restoration_attempted.size();
-           ++index) {
-        if (restoration_attempted[index]) continue;
-        const auto predecessor = port_.ReadGoal(live[index].key);
-        if (!predecessor || predecessor->phase == ExecutionGoalPhase::kTerminal ||
-            predecessor->binding_epoch != readiness.binding_epoch || !readiness.controller_active ||
-            !readiness.controller_bound || !readiness.hardware_active)
-          continue;
-        restoration_attempted[index] = true;
-        auto fresh_baseline = port_.ReadSample();
-        std::optional<ExecutionControllerSampleDTO> fresh_switch_baseline;
-        if (fresh_baseline && live[index].association &&
-            live[index].association->Observe(*fresh_baseline, predecessor))
-          fresh_switch_baseline = fresh_baseline;
-        // The key's one cancel slot is one-shot. If its first attempt sent
-        // nothing (stale while superseded), this retry gets a fresh slot;
-        // otherwise it joins the existing one.
-        auto slot = live[index].cancel;
-        if (slot && slot->completion.wait_for(std::chrono::seconds(0)) == std::future_status::ready &&
-            slot->completion.get().dispatch == ExecutionPortDispatch::kNotDispatched) {
-          auto fresh = std::make_shared<GoalCancelAttempt>();
-          fresh->execution_id = slot->execution_id;
-          {
-            std::lock_guard lock(mutex_);
-            for (auto& sent : sent_)
-              if (sent.key == live[index].key && sent.cancel == slot) sent.cancel = fresh;
-          }
-          slot = std::move(fresh);
-        }
-        bool possibly_sent = true;
-        try {
-          possibly_sent =
-              CancelExactGoal(live[index].key, slot, run.leaf_deadline).dispatch != ExecutionPortDispatch::kNotDispatched;
-        } catch (...) {
-          // Keep uncertainty and let only this key's actual evidence finish.
-        }
-        if (!possibly_sent) continue;
-        newest = live[index].key;
-        run.finish_goal = newest;
-        baseline = std::move(fresh_baseline);
-        switch_baseline = std::move(fresh_switch_baseline);
-        switched_source.reset();
-        goal = port_.ReadGoal(newest);
-        break;
-      }
+    // Follow evidence only. Keep the pre-dispatch baseline: the port may
+    // have already sent the restored goal's cancel before this observation.
+    while (index + 1U < live.size() && goal && goal->key == newest &&
+           goal->phase == ExecutionGoalPhase::kTerminal &&
+           goal->result == ExecutionGoalResult::kRejected &&
+           goal->binding_epoch == port_.ReadReadiness().binding_epoch) {
+      newest = live[++index].key;
+      run.finish_goal = newest;
+      switched_source.reset();
+      goal = port_.ReadGoal(newest);
     }
     if (goal.has_value() && goal->phase == ExecutionGoalPhase::kTerminal &&
         goal->result == ExecutionGoalResult::kSucceeded &&
@@ -2169,13 +2269,11 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunCancel(Run& run) {
     return true;
   });
   if (run.cancellation.stop_requested()) {
-    return Fail(run, stage_error("stop_stage_cancelled_after_dispatch",
-                                 "Stop stage was superseded after dispatch"));
+    return Fail(run, stage_error(ErrorReason::stop_stage_cancelled_after_dispatch));
   }
   if (completed_naturally) return RunEndedGoalHold(run);
   if (!finished) {
-    return Fail(run, stage_error("stop_evidence_phase_expired",
-                                 "The controller cancel did not finish braking in the Stop budget"));
+    return Fail(run, stage_error(ErrorReason::stop_evidence_phase_expired));
   }
   return Succeed(run, finish_receipt, basis);
 }

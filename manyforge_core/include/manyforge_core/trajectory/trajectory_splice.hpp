@@ -37,11 +37,13 @@ namespace manyforge::core {
 /// time zero, then retain later knots with their times translated only. The
 /// cut must be inside the curve with a nonempty future interval. No negative
 /// history is retained; this does not modify the physical delivery curve.
-/// Preserve/rebase all milestones or refuse if the cut would skip one. Derived
+/// Preserve/rebase all milestones or refuse if the cut would skip one; without
+/// `keep_milestones` the view has none and the cut is free. Derived
 /// scaling/fidelity certificates are absent. In particular, do not fabricate a
 /// Cartesian milestone at zero: the owner must retain authored obligations and
 /// reconcile their semantic mapping before ordinary prepared serialization.
 [[nodiscard]] Result<TrajectoryDTO> slice_future_trajectory(const TrajectoryDTO& trajectory,
-                                                            double start_path_s);
+                                                            double start_path_s,
+                                                            bool keep_milestones = true);
 
 }  // namespace manyforge::core

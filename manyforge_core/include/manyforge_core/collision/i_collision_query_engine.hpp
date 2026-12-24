@@ -183,6 +183,12 @@ struct RuntimeCollisionQueryResultView {
   std::int64_t query_duration_ns = 0;
   std::span<const RuntimeCollisionPairObservation> collision_pairs;
   std::span<const RuntimeCollisionPairObservation> clearance_pairs;
+  /// The occupancy map revision this query read (OD-649): the newest map
+  /// when the query ran. Absent for a world without a map.
+  std::optional<std::uint64_t> occupancy_map_revision;
+  /// kSnapshotSyncFailed: what in the snapshot the engine could not take.
+  /// Valid until the next runtime query on the same engine instance.
+  std::string_view failure_text;
 };
 
 /// Cancellation token observed by collision engines and by the

@@ -10,6 +10,7 @@
 #include <manyforge_core/ports/imanager_kernel_apply_fence_port.hpp>
 #include <manyforge_core/ports/ikernel_cell_admission_port.hpp>
 #include <manyforge_core/ports/iplanner_scene_projection.hpp>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_core/types/active_bundle_publication.hpp>
 #include <manyforge_core/types/application_identity.hpp>
 #include <memory>
@@ -27,32 +28,37 @@ class IVerifiedRetainedProductArtifactSource;
 
 namespace manyforge::component_manager {
 
-class RetainedExecutionHostUnitAdapterError final : public std::runtime_error {
+/// A launch, exchange or observation failure of this adapter: its typed
+/// problem (path, kind), the reason where the code has one, and the operating
+/// system's text where that text entered. The adapter's own boundary names
+/// the code it has always reported (ManagerCauseOf).
+class RetainedExecutionHostUnitAdapterError final : public ManagerProblemError {
 public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 /// Error code of the typed busy answer: a call met the execution host while it
 /// is being launched, while its projection bindings are being prepared, while
 /// its component processes are being read or while a projection is being
-/// rebuilt (B13, OD-122 (16); contract 1.3; OD-270). Details: `phase`
-/// (`launching`, `preparing`, `inspecting` or `rebuilding`) and
-/// `runtime_unit_id`; on a native projection call also `effect: none` (it was
-/// refused before it was sent). The caller retries by its own action.
+/// rebuilt (B13, OD-122 (16); contract 1.3; OD-270). Details (`peer_transport`,
+/// OD-528): `operation` (`launching`, `preparing`, `inspecting`, `rebuilding`
+/// or `stopping`) and `runtime_unit_id`; on a native projection call also
+/// `effect: none` (it was refused before it was sent).
+/// The caller retries by its own action.
 inline constexpr std::string_view kRuntimeUnitLaunchInProgressCode =
     "runtime_unit_launch_in_progress";
 
 /// Error code of an exchange with the execution host (none has a time limit,
 /// OD-270, OD-290 (a)) that ended because the execution host exited. HostExit() is set when it is answered; the Manager
-/// then ends the application. Details: `exchange`; `effect: none` when the
-/// exit was seen before the request was sent.
+/// then ends the application. Details: `operation` (the exchange);
+/// `effect: none` when the exit was seen before the request was sent.
 inline constexpr std::string_view kExecutionHostExitedCode =
     "execution_host_exited";
 
 /// Error code of an exchange with the execution host that ended because the
 /// application is stopping (AbandonExchanges, OD-270). Its outcome is
 /// unknown; one that was refused before it was sent carries `effect: none`.
-/// Details: `exchange`.
+/// Details: `operation` (the exchange).
 inline constexpr std::string_view kApplicationStoppingCode =
     "application_stopping";
 
@@ -60,7 +66,7 @@ inline constexpr std::string_view kApplicationStoppingCode =
 /// the same channel (OD-290 (a)): the execution host has not answered an
 /// earlier request yet, so this one was refused before it was sent
 /// (`effect: none`). Nothing is halted and the host does not count as
-/// faulted. Details: `exchange` (the outstanding exchange kind),
+/// faulted. Details: `operation` (the outstanding exchange kind),
 /// `waited_ms` and `effect`.
 inline constexpr std::string_view kExecutionHostLateCode =
     "execution_host_late";
@@ -164,11 +170,15 @@ public:
   EnsureRunning(const RuntimeUnitConvergenceQueryDTO &query) override;
   [[nodiscard]] ProcessPresenceObservation
   EnsureStopped(const RuntimeUnitConvergenceQueryDTO &query) override;
+  /// The host's current source report, with no exchange (audit R2): the
+  /// admitted identity, numbered and carrying the notice-drop counters its
+  /// event stream last delivered (RecordHostNoticeDrops). None when the
+  /// host is absent or exited.
   [[nodiscard]] std::optional<RuntimeUnitSourceReport>
   ObserveProgress(const RuntimeUnitConvergenceQueryDTO &query,
-                  const manyforge::core::RuntimeEpoch &runtime_epoch,
-                  std::uint64_t answering_after) override;
-  [[nodiscard]] std::uint64_t ProgressRequestMark() override;
+                  const manyforge::core::RuntimeEpoch &runtime_epoch) override;
+  [[nodiscard]] std::optional<RuntimeUnitSourceReport>
+  EnsuredReadiness(const RuntimeUnitConvergenceQueryDTO &query) override;
   [[nodiscard]] manyforge::core::ConfigurationFenceAdmissionSnapshotDTO
   ObserveAdmission(const manyforge::core::ConfigurationFenceAdmissionQueryDTO
                        &query) const override;
@@ -239,10 +249,40 @@ public:
       const std::vector<ManagerLivenessTransportRequestDTO>& requests)
       override;
 
+  /// OD-541 (1): the host's ends of the three urgent-control socketpairs
+  /// (the Manager, Headless and Program engine links), which the Manager
+  /// creates before it starts any child.
+  struct UrgentControlHostEnds final {
+    int manager_fd{-1};
+    int headless_fd{-1};
+    int engine_fd{-1};
+  };
+  /// Takes ownership of `ends` (each close-on-exec). The one host launch
+  /// passes each end to the host only, at fds 10, 11 and 12, the only
+  /// descriptors besides its channels and roots whose close-on-exec it
+  /// clears; the adapter closes its copies right after the fork, or when the
+  /// launch fails before it. A host is never launched again (OD-122 (1)), so
+  /// a launch without them fails (`urgent_control`, missing). Ends handed
+  /// over again replace (close) ends not yet used.
+  void HandOverUrgentControl(UrgentControlHostEnds ends) noexcept;
+
   /// The execution host's exit, once any observation or call has seen it.
   /// Lock-free: read by the Manager's observation tick, which ends the
   /// application on it (OD-122 (1)).
   [[nodiscard]] std::optional<ExecutionHostExitDTO> HostExit() const noexcept;
+
+  /// Audit R2: the host's notice-drop counters as its event stream carries
+  /// them (execution_events.fbs ExecutionEventState). True when they
+  /// differ from the last delivery: the host's status changed and the
+  /// Manager observes again. Memory only, under a leaf lock of its own:
+  /// never the child table's lock, which a reap holds; no child is read.
+  [[nodiscard]] bool RecordHostNoticeDrops(std::uint64_t lines, std::uint64_t bytes);
+
+  /// OD-470 (bj) 127: whether the host child has exited, now, without
+  /// waiting: its pidfd is readable once it exited, even before it was
+  /// reaped; a readable one is reaped here (waitpid WNOHANG) so HostExit()
+  /// carries its exit. Non-blocking calls under the adapter's lock only.
+  [[nodiscard]] std::optional<ExecutionHostExitDTO> ObserveHostExit();
 
   /// The oldest management exchange whose reply has not arrived yet
   /// (OD-290 (a)); none when every reply is in. A failed management channel

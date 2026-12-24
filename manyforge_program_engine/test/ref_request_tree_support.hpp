@@ -27,7 +27,7 @@ class TestHolds final : public HoldGate {
 
 [[nodiscard]] inline CanonicalValue::Object RefMoveParameters(const std::string &component = "arm") {
   return {{"target", Target(component)},
-          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"base_frame", Obj({{"component_id", Text(component)}, {"frame_id", Text("base")}})},
           {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target(component)}})},
           {"goal", Pose()},
           {"preempted_result", Text("failure")}};
@@ -74,8 +74,8 @@ struct RequestTree {
   ::manyforge::program_engine::Run &Open(NodeSpec root, const bool settle = true) {
     RunSetup setup;
     setup.program_run_id = 7U;
+    setup.leaves = &rig.Root(root);  // the factory over the run's branches
     setup.root = std::move(root);
-    setup.leaves = rig.factory.get();
     setup.observer = &observer;
     setup.holds = &holds;
     auto opened = engine.loop.OpenRun(std::move(setup));
@@ -86,30 +86,31 @@ struct RequestTree {
     return *run;
   }
 
+  /// The result of request `request_id` (its arm's `value`).
   void Answer(const std::uint64_t request_id, CanonicalValue::Object value) {
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = request_id;
-    result.outcome = std::move(value);
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    Deliver(engine.loop, ResultFrame(LinkId::kExecutionHost, request_id, ArmOf(request_id), std::move(value)));
     engine.Settle();
   }
 
   void Refuse(const std::uint64_t request_id, std::string code) {
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = request_id;
-    result.outcome = el::LinkError{std::move(code), "refused", {}, "kernel"};
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, request_id, std::move(code)));
     engine.Settle();
   }
 
-  void Accept(const std::uint64_t request_id) {
-    el::Accepted accepted;
-    accepted.seq = ++engine.seq;
-    accepted.request_id = request_id;
-    engine.inbox.PostFrame(LinkId::kExecutionHost, accepted);
+  /// The `accepted` frame of request `request_id` (its arm's `value`).
+  void Accept(const std::uint64_t request_id, CanonicalValue::Object value = {}) {
+    Deliver(engine.loop, AcceptedOf(RequestRef{LinkId::kExecutionHost, request_id}, ArmOf(request_id), std::move(value)));
     engine.Settle();
+  }
+
+  /// The union arm of host request `request_id`.
+  [[nodiscard]] std::string ArmOf(const std::uint64_t request_id) const {
+    const SentRequest *sent = engine.host.Find(request_id);
+    if (sent == nullptr) {
+      ADD_FAILURE() << "no host request " << request_id;
+      return {};
+    }
+    return sent->arm;
   }
 
   /// The commands the host received, in send order.

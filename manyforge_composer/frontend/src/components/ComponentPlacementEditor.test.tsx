@@ -34,7 +34,7 @@ const gripperMount = {
 
 async function mount(componentId: 'gripper' | 'probe', attachments: JsonValue[]) {
   const document = {
-    api_version: 'manyforge.deployment_intent.v3',
+    api_version: 'manyforge.deployment_intent.v4',
     components: [
       modelRow('arm', 'arm_v0', true),
       modelRow('gripper', 'ufactory.lite_gripper', false),

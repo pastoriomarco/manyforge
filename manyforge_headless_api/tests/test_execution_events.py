@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 from pathlib import Path
+from queue import Empty, Queue
 from typing import Any
 
 import pytest
@@ -15,6 +16,7 @@ from manyforge_headless_api.tests.paged_event_stream import FollowedEventSource
 from manyforge_headless_api.execution import (
     ExecutionCommandClient,
     ExecutionEventPump,
+    StreamedExecutionEvents,
 )
 from manyforge_headless_api.models import (
     FullStopIntentRequest,
@@ -41,10 +43,14 @@ def test_recover_enable_preflight_and_confirmation_forward_exact_native_values(m
     client = fake_client(_unanswered)
     commands = []
     preflight = {"snapshot_id": "native-snapshot", "components": [
-        {"component_id": "controller", "cause": {"code": "estop", "message": "E-stop",
-         "vendor_code": "C2", "clearable": True, "operator_action": "recover", "concerns": ["arm"]},
-         "stop": {"code": "estop", "message": "E-stop", "since_ns": 1,
-                  "since_utc_ns": "1795122990477663500", "vendor_code": "C2"}, "eligibility": "recover"},
+        # execution_reply.fbs RecoveryCause / shared.fbs ComponentStop: no
+        # text of ManyForge's own (OD-518 D-C4), the controller's text marked.
+        {"component_id": "controller", "cause": {"code": "estop",
+         "vendor_code": "C2", "external_text": {"text": "C2 E-stop", "cut": False},
+         "clearable": True, "operator_action": "recover", "concerns": ["arm"]},
+         "stop": {"code": "estop", "since_ns": 1,
+                  "since_utc_ns": "1795122990477663500", "vendor_code": "C2",
+                  "external_text": {"text": "C2 E-stop", "cut": False}}, "eligibility": "recover"},
         {"component_id": "arm", "owner_id": "controller", "cause": None, "eligibility": "ready"},
     ]}
     def exchange(command):
@@ -61,9 +67,9 @@ def test_recover_enable_preflight_and_confirmation_forward_exact_native_values(m
     assert RecoveryPreflightConfirmation.model_validate(confirmation).model_dump(mode="json") == confirmation
     client.component_recover_enable("arm", confirmation)
     assert commands == [
-        {"api_version": "manyforge.execution_command.v5", "command": "component_recovery_preflight",
+        {"api_version": "manyforge.execution_command.v6", "command": "component_recovery_preflight",
          "request": {"component_id": "arm"}},
-        {"api_version": "manyforge.execution_command.v5", "command": "component_action", "request": {
+        {"api_version": "manyforge.execution_command.v6", "command": "component_action", "request": {
             "component_id": "arm", "action": "enable", "recovery_preflight": confirmation}},
     ]
 
@@ -105,9 +111,9 @@ def test_recovery_preflight_rejects_wrong_or_malformed_native_projection(monkeyp
 def test_recovery_preflight_keeps_simultaneous_fault_and_stop(monkeypatch, tmp_path):
     client = fake_client(_unanswered)
     row = {"component_id": "arm", "eligibility": "recover", "cause": {
-        "code": "communication", "message": "Fault", "clearable": True,
+        "code": "fault_communication", "clearable": True,
         "operator_action": "recover", "concerns": [],
-    }, "stop": {"code": "estop", "message": "Stopped", "since_ns": 3, "vendor_code": "C2"}}
+    }, "stop": {"code": "estop", "since_ns": 3, "since_utc_ns": 4, "vendor_code": "C2"}}
     _answer(client, lambda _command: {
         "ok": True, "command": "component_recovery_preflight",
         "preflight": {"snapshot_id": "native", "components": [row]},
@@ -118,7 +124,7 @@ def test_recovery_preflight_keeps_simultaneous_fault_and_stop(monkeypatch, tmp_p
 def test_recovery_preflight_rejects_stop_cause_without_stop_evidence(monkeypatch, tmp_path):
     client = fake_client(_unanswered)
     row = {"component_id": "arm", "eligibility": "recover", "cause": {
-        "code": "estop", "message": "Stopped", "clearable": True,
+        "code": "estop", "clearable": True,
         "operator_action": "recover", "concerns": [],
     }}
     _answer(client, lambda _command: {
@@ -163,7 +169,7 @@ def _event(sequence: int) -> dict[str, Any]:
     canonical = rfc8785.dumps(payload)
     return {
         "occurred_at_ns": 100 + sequence,
-        "occurred_at_wall": f"2026-08-07T10:00:00.00000000{sequence}Z",
+        "occurred_at_utc_ns": str(1786096800000000000 + sequence),
         "operation_id": 1,
         "operation_revision": 1,
         "payload": payload,
@@ -232,7 +238,7 @@ def _stop_row(sequence: int, payload: dict[str, Any]) -> dict[str, Any]:
     canonical = rfc8785.dumps(payload)
     return {
         "occurred_at_ns": 100 + sequence,
-        "occurred_at_wall": f"2026-08-07T10:00:00.00000000{sequence}Z",
+        "occurred_at_utc_ns": str(1786096800000000000 + sequence),
         "operation_id": None,
         "operation_revision": None,
         "payload": payload,
@@ -297,7 +303,7 @@ def test_execution_client_uses_exact_focused_projection_commands(
     def exchange(command: dict[str, Any]) -> dict[str, Any]:
         commands.append(command)
         return {
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v8",
             "command": command["command"],
             "ok": True,
         }
@@ -309,8 +315,17 @@ def test_execution_client_uses_exact_focused_projection_commands(
     client.observation()
     client.diagnostics()
 
+    no_cursor = {
+        "after_application_start_id": None,
+        "after_source_epoch": None,
+        "after_source_sequence": None,
+    }
     assert commands == [
-        {"api_version": "manyforge.execution_command.v5", "command": command}
+        {
+            "api_version": "manyforge.execution_command.v6",
+            "command": command,
+            **(no_cursor if command == "observation" else {}),
+        }
         for command in (
             "identity",
             "targets",
@@ -380,7 +395,7 @@ def test_execution_client_projects_scoped_and_cell_wide_stop_commands(
     def control_exchange(command: dict[str, Any]) -> dict[str, Any]:
         control_commands.append(command)
         return {
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v8",
             "accepted": {"event_id": len(control_commands)},
             "command": command["command"],
             "ok": True,
@@ -539,7 +554,7 @@ def _preview_response(operation: dict[str, Any]) -> dict[str, Any]:
         "sha256:" + hashlib.sha256(rfc8785.dumps(receipt)).hexdigest()
     )
     return {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "command": "preview_motion",
         "ok": True,
         "preview_receipt": receipt,
@@ -611,7 +626,7 @@ def _command_preview_response(operation: dict[str, Any]) -> dict[str, Any]:
         "sha256:" + hashlib.sha256(rfc8785.dumps(receipt)).hexdigest()
     )
     return {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "command": "preview_capability_command",
         "ok": True,
         "preview_receipt": receipt,
@@ -798,6 +813,7 @@ def test_execution_client_verifies_capability_command_preview_receipt(
 
 class _RecordingCore:
     def __init__(self) -> None:
+        self.committed = 0
         self.ingested: list[dict[str, Any]] = []
         self.completed_calls: list[dict[str, Any]] = []
         self.runtime_fault_snapshots: list[dict[str, Any]] = []
@@ -807,12 +823,16 @@ class _RecordingCore:
         self.alarm_refresh_failure: Exception | None = None
         self.operation_tables: list[dict[str, Any]] = []
         self.component_faults: list[list[dict[str, Any]]] = []
+        self.component_states: list[list[dict[str, Any]]] = []
 
     def refresh_alarm_sources(self) -> dict[str, Any]:
         self.alarm_refreshes += 1
         if self.alarm_refresh_failure is not None:
             raise self.alarm_refresh_failure
         return {"refreshed": True}
+
+    def committed_operation_sequence(self) -> int:
+        return self.committed
 
     def ingest_operation_event(self, **kwargs: Any) -> dict[str, Any]:
         self.ingested.append(kwargs)
@@ -836,8 +856,11 @@ class _RecordingCore:
         return {"changed": False, "fully_read": True,
                 "schema_version": "manyforge.operation_table_observation.v1"}
 
-    def observe_component_faults(self, faults_json: str) -> dict[str, Any]:
+    def observe_component_faults(
+        self, faults_json: str, component_states_json: str = "[]",
+    ) -> dict[str, Any]:
         self.component_faults.append(json.loads(faults_json))
+        self.component_states.append(json.loads(component_states_json))
         return {"status": "observed", "changed": False}
 
 
@@ -853,7 +876,7 @@ class _PagedExecution(FollowedEventSource):
 
     def identity(self) -> dict[str, Any]:
         return {
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v8",
             "command": "identity",
             "ok": True,
             "identity": {"application_start_id": self.application_start_id},
@@ -877,7 +900,7 @@ class _PagedExecution(FollowedEventSource):
             "events": events,
             "has_more": False,
             "next_after_sequence": after_sequence or 1,
-            "schema_version": "manyforge.execution_event_page.v3",
+            "schema_version": "manyforge.execution_event_page.v4",
         }
 
 
@@ -921,8 +944,94 @@ class _StreamingExecution(_PagedExecution):
             "events": events,
             "has_more": len(available) > len(events),
             "next_after_sequence": next_sequence,
-            "schema_version": "manyforge.execution_event_page.v3",
+            "schema_version": "manyforge.execution_event_page.v4",
         }
+
+
+@pytest.mark.parametrize("staged_capacity", [2, StreamedExecutionEvents.MAX_BUFFERED_EVENTS])
+def test_event_pump_resumes_an_ordered_backlog_only_on_history_room(
+    monkeypatch: pytest.MonkeyPatch, staged_capacity: int,
+) -> None:
+    monkeypatch.setattr(StreamedExecutionEvents, "MAX_BUFFERED_EVENTS", staged_capacity)
+
+    class HistoryCore(_RecordingCore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lock = threading.Lock()
+            self.pending: list[int] = []
+            self.receipts: list[int] = []
+            self.waiting: Queue[int] = Queue()
+            self.refreshed_while_waiting = threading.Event()
+            self.caught_up = threading.Event()
+            self.subscription: Any = None
+
+        def refresh_alarm_sources(self) -> dict[str, Any]:
+            if self.receipts and self.receipts[-1] == 3 and self.pending == [1, 2]:
+                self.refreshed_while_waiting.set()
+            return super().refresh_alarm_sources()
+
+        def ingest_operation_event(self, **row: Any) -> dict[str, Any]:
+            with self.lock:
+                sequence = row["source_sequence"]
+                self.receipts.append(sequence)
+                if len(self.pending) == 2:
+                    self.waiting.put(sequence)
+                    return {"status": "awaiting_room"}
+                self.pending.append(sequence)
+                return super().ingest_operation_event(**row)
+
+        def complete_operation_event_snapshot(self, **kwargs: Any) -> dict[str, Any]:
+            if kwargs["through_source_sequence"] == 9:
+                self.caught_up.set()
+            return super().complete_operation_event_snapshot(**kwargs)
+
+        def commit_pending(self) -> None:
+            with self.lock:
+                self.committed = self.pending[-1]
+                self.pending.clear()
+            self.subscription.push({"type": "history_room"})
+
+        def set_subscription(self, subscription: Any) -> None:
+            self.subscription = subscription
+
+    core = HistoryCore()
+    execution = _StreamingExecution()
+    sequences = [1, 2, 3, 5, 7, 9]
+    for sequence in sequences:
+        execution.append(_event(sequence))
+    pump = ExecutionEventPump(
+        core, execution, application_start_id=_APPLICATION_START_ID, poll_seconds=0.01,
+        set_history_room_subscription=core.set_subscription,
+    )  # type: ignore[arg-type]
+    pump.start()
+    try:
+        assert core.waiting.get(timeout=1.0) == 3
+        assert core.refreshed_while_waiting.wait(timeout=1.0)
+        # Neither the ordinary wake cadence nor incoming stream state/buffered
+        # rows can advance the delivery cursor without a History room signal.
+        with pytest.raises(Empty):
+            core.waiting.get(timeout=0.05)
+        assert all(call["through_source_sequence"] <= 2 for call in core.completed_calls)
+        assert [row["source_sequence"] for row in core.ingested] == [1, 2]
+
+        core.commit_pending()
+        assert core.waiting.get(timeout=1.0) == 7
+        core.commit_pending()
+        assert core.caught_up.wait(timeout=1.0)
+
+        # The final writer commit is reported even though no more rows arrive.
+        core.commit_pending()
+        for _ in range(100):
+            if core.subscription.committed == 9:
+                break
+            threading.Event().wait(0.01)
+        assert core.subscription.committed == 9
+        assert core.receipts == [1, 2, 3, 3, 5, 7, 7, 9]
+        assert [row["source_sequence"] for row in core.ingested] == sequences
+        assert not core.unknown.is_set()
+        assert pump.last_error is None
+    finally:
+        pump.shutdown()
 
 
 class _IdleExecution(FollowedEventSource):
@@ -939,7 +1048,7 @@ class _IdleExecution(FollowedEventSource):
         details = {"application_start_id": self.application_start_id}
         return {
             "admission_generation": self.admission_generation,
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v8",
             "command": "identity",
             "error": {
                 "code": "execution_owner_not_ready",
@@ -974,7 +1083,7 @@ class _RetiringExecution(_PagedExecution):
             return super().identity()
         return {
             "admission_generation": self.admission_generation,
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v8",
             "command": "identity",
             "error": {
                 "code": "execution_owner_not_ready",
@@ -1012,6 +1121,9 @@ def test_event_pump_delivers_without_frontend_polling_and_stops_cleanly() -> Non
     assert len(core.ingested) == 1
     assert "source_owner_epoch" not in core.ingested[0]
     assert core.ingested[0]["source_sequence"] == 1
+    # The row's UTC nanoseconds reach History as an integer, never as text.
+    assert core.ingested[0]["occurred_at_utc_ns"] == 1786096800000000001
+    assert "occurred_at_wall" not in core.ingested[0]
     assert core.ingested[0]["payload_json"] == rfc8785.dumps(
         _event(1)["payload"]
     ).decode("utf-8")
@@ -1566,7 +1678,7 @@ def _rule_state_event(sequence: int, state: str) -> dict[str, Any]:
     }
     return {
         "occurred_at_ns": 100 + sequence,
-        "occurred_at_wall": f"2026-08-07T10:00:01.00000000{sequence}Z",
+        "occurred_at_utc_ns": str(1786096801000000000 + sequence),
         "operation_id": None,
         "operation_revision": None,
         "payload": payload,
@@ -1633,7 +1745,7 @@ def test_event_pump_projects_global_rules_and_forwards_rule_rows_to_the_historia
         threading.Event().wait(0.01)
     pump.shutdown()
 
-    # Rule rows reach the historian unchanged; snapshots cover them.
+    # Rule rows reach the historian with exact integer timestamps; snapshots cover them.
     assert [row["source_sequence"] for row in core.ingested] == [1, 2, 3]
     tripped = _rule_state_event(2, "tripped")
     assert core.ingested[1] == {
@@ -1643,7 +1755,7 @@ def test_event_pump_projects_global_rules_and_forwards_rule_rows_to_the_historia
         "operation_id": None,
         "operation_revision": None,
         "occurred_at_ns": tripped["occurred_at_ns"],
-        "occurred_at_wall": tripped["occurred_at_wall"],
+        "occurred_at_utc_ns": 1786096801000000002,
         "payload_json": rfc8785.dumps(tripped["payload"]).decode("utf-8"),
         "payload_digest": tripped["payload_digest"],
     }
@@ -1967,7 +2079,7 @@ def test_failed_motion_preview_diagnostic_is_optional_and_never_a_receipt(monkey
     client = fake_client(_unanswered)
     request = _direct_motion_request()
     error = {"code": "validation_collision", "message": "collision", "details": {}}
-    response = {"api_version": "manyforge.execution_command_response.v7", "ok": False,
+    response = {"api_version": "manyforge.execution_command_response.v8", "ok": False,
                 "error": error, "diagnostic_preview": _bounded_diagnostic()}
     _answer(client, lambda _command: copy.deepcopy(response))
     assert client.preview_motion(request, trusted_principal_id=None) == response
@@ -1987,7 +2099,7 @@ def test_failed_motion_preview_diagnostic_is_optional_and_never_a_receipt(monkey
 def test_cartesian_diagnostic_failure_details_survive_execution_client(monkeypatch, tmp_path):
     client = fake_client(_unanswered)
     failure = {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "ok": False,
         "error": {
             "code": "cartesian_incomplete",
@@ -2018,7 +2130,7 @@ def test_motion_preview_path_limits_and_oversized_failure_preserves_error(monkey
     request = _direct_motion_request()
     diagnostic = _bounded_diagnostic()
     diagnostic["pairs"][0]["body_b"] = "scene/" + "a" * (48 * 1024) + "/shape/0"
-    failure = {"api_version": "manyforge.execution_command_response.v7", "ok": False,
+    failure = {"api_version": "manyforge.execution_command_response.v8", "ok": False,
                "error": {"code": "validation_collision", "message": "collision", "details": {}},
                "diagnostic_preview": diagnostic}
     _answer(client, lambda _command: copy.deepcopy(failure))
@@ -2085,9 +2197,10 @@ def test_a_core_failure_is_the_same_typed_error_and_one_warning(caplog) -> None:
     from manyforge_headless_api.tests.fake_gateway import GatewayError
 
     def lost(_command: dict[str, Any]) -> dict[str, Any]:
+        # The urgent link ended before the Halt was sent (OD-541 (5)).
         raise GatewayError(
-            "execution_owner_unavailable", "native execution transport failed",
-            {"peer_socket": "execution-control.sock"}, "headless_api",
+            "execution_owner_unavailable", "link_lost",
+            {"peer_socket": "urgent-control"}, "headless_api",
         )
 
     client = fake_client(lost)
@@ -2100,8 +2213,8 @@ def test_a_core_failure_is_the_same_typed_error_and_one_warning(caplog) -> None:
                 trusted_principal_id=None,
             )
     assert failed.value.code == "execution_owner_unavailable"
-    assert str(failed.value) == "native execution transport failed"
-    assert failed.value.details == {"peer_socket": "execution-control.sock"}
+    assert failed.value.reason == "link_lost"
+    assert failed.value.details == {"peer_socket": "urgent-control"}
     assert failed.value.producer == "headless_api"
     warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
     assert len(warnings) == 1

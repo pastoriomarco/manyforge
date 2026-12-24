@@ -29,7 +29,7 @@ TEST(PassiveComponentAdapter, LifecycleActionsSucceedAtOnce) {
   EXPECT_EQ(adapter.State(9).lifecycle, ComponentLifecycle::kPrepared);
   const auto state = adapter.State(10);
   EXPECT_TRUE(state.streams.empty());
-  EXPECT_FALSE(state.fault.has_value());
+  EXPECT_FALSE(state.fault != nullptr);
   EXPECT_TRUE(adapter.capabilities().empty());
 }
 

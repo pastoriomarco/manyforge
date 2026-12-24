@@ -18,13 +18,6 @@ namespace manyforge::deployment {
 inline constexpr std::uint64_t kMaxPreparedActivationBytes =
     128ULL * 1024ULL * 1024ULL;
 
-/// Prepared activations kept in one activation store. Writing a new one (or
-/// re-adopting an existing one, which refreshes it) deletes the least recently
-/// written beyond this count. Only the Apply being prepared, previewed or in
-/// flight and its immediate predecessors read a stored value, so a small count
-/// bounds the store (each value is at most `kMaxPreparedActivationBytes`).
-inline constexpr std::size_t kMaximumRetainedPreparedActivations = 8U;
-
 /// Recompile the prepared Program outcome from the carried Program, authored
 /// role assignment, retained bundle, model map and catalog artifacts, and
 /// require the exact recorded outcome: the same binding identity, or the
@@ -49,7 +42,7 @@ prepared_activation_artifact_rows(std::vector<PreparedActivationArtifact> artifa
 struct PreparedActivationAssemblyInput final {
   PreparedScenarioOrigin origin;
   core::ContentDigest captured_input_digest;
-  /// One of "required", "optional" or "forbidden".
+  /// "required" (the Program has assistant nodes) or "optional" (OD-643).
   std::string assistant_mode;
 };
 
@@ -97,8 +90,8 @@ public:
       std::filesystem::path trusted_root);
 
   /// Publish once; an existing file must hold identical bytes. Either way the
-  /// value becomes the most recent one and the store is then trimmed to
-  /// `kMaximumRetainedPreparedActivations`.
+  /// value becomes the most recently written one. The Manager removes stored
+  /// values (`trim_prepared_activations`, OD-507 (P2)); a write removes none.
   [[nodiscard]] bool put_if_absent(const PreparedActivationInput &prepared) const;
 
   /// The verified stored value, or null when none is stored under this id.

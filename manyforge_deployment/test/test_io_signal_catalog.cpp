@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
+#include <string_view>
 
 #include <limits>
 
 #include "ros2_control_execution_runtime_unit_internal.hpp"
 #include <manyforge_core/io_signal_descriptor.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/closed_schema.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
@@ -14,6 +16,7 @@
 #include <tuple>
 
 namespace {
+namespace core = manyforge::core;
 using namespace manyforge::core;
 using manyforge::deployment::ResolveRetainedIoSignalCatalog;
 using Object = JsonValueDTO::Object;
@@ -83,12 +86,25 @@ Object adapter_input(std::string name, std::string source, double pin) {
   return row;
 }
 
+/// Run `call` and assert it refuses with one typed problem.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path,
+                   const manyforge::core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal at " << path;
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind);
+  }
+}
+
 TEST(IoSignalCatalogTest, AdapterInputKeepsItsProviderOpaqueUnderGenericRules) {
   const auto first = adapter_input("first", "source.bank", 0.0);
   const auto second = adapter_input("second", "source.bank", 7.0);
   auto result = ResolveRetainedIoSignalCatalog(
       io_graph({JsonValueDTO{first}, JsonValueDTO{second}}));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_EQ(result.value().size(), 2U);
   const auto &signal = result.value().front();
   EXPECT_EQ(signal.provider.profile, kAdapterProfile);
@@ -106,7 +122,8 @@ TEST(IoSignalCatalogTest, AdapterInputKeepsItsProviderOpaqueUnderGenericRules) {
   change_only["update_mode"] = JsonValueDTO{std::string("change_only")};
   result = ResolveRetainedIoSignalCatalog(io_graph({JsonValueDTO{change_only}}));
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "io_signal_transition_unsupported");
+  EXPECT_TRUE(core::HasReason(result.error(),
+                              core::ErrorReason::io_signal_transition_unsupported));
   auto other_depth = second;
   provider(other_depth)["ingress_depth"] = JsonValueDTO{8.0};
   EXPECT_FALSE(ResolveRetainedIoSignalCatalog(
@@ -161,7 +178,7 @@ TEST(IoSignalCatalogTest, CompiledCatalogDeclaresOneLostSignalPerGripperTarget) 
   ASSERT_TRUE(authored.ok());
   ASSERT_EQ(authored.value().size(), 1U);
   const auto compiled = ResolveCompiledIoSignalCatalog(graph);
-  ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+  ASSERT_TRUE(compiled.ok()) << compiled.error().code;
   ASSERT_EQ(compiled.value().size(), 3U);
   std::vector<std::pair<std::string, std::string>> system;
   for (const auto &row : compiled.value()) {
@@ -195,7 +212,8 @@ TEST(IoSignalCatalogTest, CompiledCatalogDeclaresOneLostSignalPerGripperTarget) 
   ASSERT_TRUE(ResolveRetainedIoSignalCatalog(graph).ok());
   const auto conflict = ResolveCompiledIoSignalCatalog(graph);
   ASSERT_FALSE(conflict.ok());
-  EXPECT_EQ(conflict.error().details.at("reason"), "io_system_signal_conflict");
+  EXPECT_TRUE(
+      core::HasReason(conflict.error(), core::ErrorReason::io_system_signal_conflict));
   // An authored row on the reserved system source is refused too (the
   // generated rows share that source with each other, never with authored).
   const auto reserved = input_row("authored_name", "system.carried_object_lost");
@@ -204,8 +222,8 @@ TEST(IoSignalCatalogTest, CompiledCatalogDeclaresOneLostSignalPerGripperTarget) 
   ASSERT_TRUE(ResolveRetainedIoSignalCatalog(graph).ok());
   const auto reserved_conflict = ResolveCompiledIoSignalCatalog(graph);
   ASSERT_FALSE(reserved_conflict.ok());
-  EXPECT_EQ(reserved_conflict.error().details.at("reason"),
-            "io_system_signal_conflict");
+  EXPECT_TRUE(core::HasReason(reserved_conflict.error(),
+                              core::ErrorReason::io_system_signal_conflict));
 }
 
 // `controller_owned` is authored per output (default false);
@@ -226,7 +244,7 @@ TEST(IoSignalCatalogTest, OutputControllerOwnedIsAuthoredAndMockOutputsReadBack)
   provider(owned)["channel"] = JsonValueDTO{std::string("owned")};
   const auto result = ResolveRetainedIoSignalCatalog(
       io_graph({JsonValueDTO{valve}, JsonValueDTO{owned}}));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_EQ(result.value().size(), 2U);
   for (const auto &row : result.value()) {
     EXPECT_TRUE(row.descriptor.readback);
@@ -277,7 +295,7 @@ TEST(IoSignalCatalogTest, OutputControllerOwnedIsAuthoredAndMockOutputsReadBack)
       ambiguous, {ControllableComponentId("device.io"), "valve.changed_outside"}).size(), 2U);
   EXPECT_THROW(static_cast<void>(manyforge::deployment::resolve_program_signal_binding(
                    {ControllableComponentId("device.io"), "valve.changed_outside"}, ambiguous)),
-               manyforge::deployment::ProgramBindingCompilerError);
+               manyforge::core::ProblemError);
   EXPECT_EQ(manyforge::deployment::FindChangedOutsideOutput(
                 result.value(), ControllableComponentId("device.io"), "valve"),
             nullptr);
@@ -286,9 +304,46 @@ TEST(IoSignalCatalogTest, OutputControllerOwnedIsAuthoredAndMockOutputsReadBack)
   const auto invalid = ResolveRetainedIoSignalCatalog(
       io_graph({JsonValueDTO{valve}, JsonValueDTO{owned}}));
   ASSERT_FALSE(invalid.ok());
-  EXPECT_EQ(invalid.error().details.at("reason"), "io_signal_configuration_invalid");
+  EXPECT_TRUE(core::HasReason(invalid.error(),
+                              core::ErrorReason::io_signal_configuration_invalid));
   auto input = input_row();
   input["controller_owned"] = JsonValueDTO{false};
+  EXPECT_FALSE(ResolveRetainedIoSignalCatalog(io_graph({JsonValueDTO{input}})).ok());
+}
+
+// `lag_s` is authored per output (OD-607 (2)): default 0, finite, not negative,
+// carried to the retained configuration; an input refuses it.
+TEST(IoSignalCatalogTest, OutputLagIsAuthoredAndCarried) {
+  auto valve = input_row("valve", "source.valve");
+  valve["direction"] = JsonValueDTO{std::string("output")};
+  valve.erase("update_mode");
+  valve.erase("transition_capability");
+  valve.erase("freshness");
+  provider(valve) = {{"profile", JsonValueDTO{std::string("mock_output")}},
+                     {"channel", JsonValueDTO{std::string("valve")}}};
+  auto lagged = valve;
+  lagged["signal_name"] = JsonValueDTO{std::string("lagged")};
+  lagged["resource_role_id"] = JsonValueDTO{std::string("lagged")};
+  lagged["source_id"] = JsonValueDTO{std::string("source.lagged")};
+  lagged["lag_s"] = JsonValueDTO{0.25};
+  provider(lagged)["channel"] = JsonValueDTO{std::string("lagged")};
+  const auto result = ResolveRetainedIoSignalCatalog(
+      io_graph({JsonValueDTO{valve}, JsonValueDTO{lagged}}));
+  ASSERT_TRUE(result.ok()) << result.error().code;
+  ASSERT_EQ(result.value().size(), 2U);
+  for (const auto &row : result.value())
+    EXPECT_EQ(row.lag_s, row.descriptor.signal_id.name == "lagged" ? 0.25 : 0.0);
+
+  for (const auto &bad : {JsonValueDTO{-0.001}, JsonValueDTO{std::string("1")}}) {
+    lagged["lag_s"] = bad;
+    const auto invalid = ResolveRetainedIoSignalCatalog(
+        io_graph({JsonValueDTO{valve}, JsonValueDTO{lagged}}));
+    ASSERT_FALSE(invalid.ok());
+    EXPECT_TRUE(core::HasReason(invalid.error(),
+                                core::ErrorReason::io_signal_configuration_invalid));
+  }
+  auto input = input_row();
+  input["lag_s"] = JsonValueDTO{0.1};
   EXPECT_FALSE(ResolveRetainedIoSignalCatalog(io_graph({JsonValueDTO{input}})).ok());
 }
 
@@ -297,10 +352,12 @@ TEST(IoSignalCatalogTest, AuthoredSignalNamesCannotTakeTheChangedOutsideSuffix) 
   const auto result = ResolveRetainedIoSignalCatalog(
       io_graph({JsonValueDTO{input_row("valve.changed_outside")}}));
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "io_system_signal_conflict");
+  EXPECT_TRUE(
+      core::HasReason(result.error(), core::ErrorReason::io_system_signal_conflict));
 }
 
-TEST(IoSignalCatalogTest, AdapterOutputAliasesShareResourceAndUseAckBudget) {
+// An opaque adapter profile's device has no lost-peer bound (OD-497 (32) B5).
+TEST(IoSignalCatalogTest, AdapterOutputAliasesShareResourceWithoutServiceLostBound) {
   auto output = input_row("valve", "source.valve");
   output["direction"] = JsonValueDTO{std::string("output")};
   output.erase("update_mode");
@@ -322,7 +379,7 @@ TEST(IoSignalCatalogTest, AdapterOutputAliasesShareResourceAndUseAckBudget) {
   const auto devices = manyforge::deployment::ResolveRetainedIoProviderDevices(graph);
   ASSERT_TRUE(devices.ok());
   ASSERT_EQ(devices.value().size(), 1U);
-  EXPECT_EQ(devices.value().front().output_source_ack_timeout_ns, 500'000'000);
+  EXPECT_FALSE(devices.value().front().output_service_lost_after_ns);
   // Another address is another channel; an output has no ingress queue.
   provider(alias)["pin"] = JsonValueDTO{5.0};
   const auto other = ResolveRetainedIoSignalCatalog(io_graph({JsonValueDTO{alias}}));
@@ -337,7 +394,7 @@ TEST(IoSignalCatalogTest,
      ModelFreeHostResolvesSealedSignalsWithoutCoordinateResources) {
   const auto graph = io_graph();
   const auto catalog = ResolveRetainedIoSignalCatalog(graph);
-  ASSERT_TRUE(catalog.ok()) << catalog.error().message;
+  ASSERT_TRUE(catalog.ok()) << catalog.error().code;
   ASSERT_EQ(catalog.value().size(), 1U);
   EXPECT_TRUE(graph.model_instances.empty());
   EXPECT_TRUE(
@@ -395,7 +452,8 @@ TEST(IoSignalCatalogTest, OptionalAbsenceIsInertAndMalformedRowsFailClosed) {
   provider(row)["ingress_depth"] = JsonValueDTO{1025.0};
   const auto above = ResolveRetainedIoSignalCatalog(io_graph({JsonValueDTO{row}}));
   ASSERT_FALSE(above.ok());
-  EXPECT_EQ(above.error().details.at("reason"), "io_signal_configuration_invalid");
+  EXPECT_TRUE(core::HasReason(above.error(),
+                              core::ErrorReason::io_signal_configuration_invalid));
   row = input_row();
   row["unknown"] = JsonValueDTO{true};
   EXPECT_FALSE(
@@ -479,9 +537,9 @@ TEST(IoSignalCatalogTest,
   const auto &registry = build_qualified_closed_schema_registry();
   const auto *schema = registry.find_qualified_value_schema(
       SchemaId(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
       SchemaRevision(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
   ASSERT_NE(schema, nullptr);
   const auto ordinary =
       ros2_control_execution_runtime_contract::empty_host_configuration();
@@ -555,9 +613,10 @@ TEST(IoSignalCatalogTest,
     invalid_configuration.emplace_back(
         "io_signals", CanonicalValue(CanonicalValue::Array{
                           CanonicalValue(std::move(invalid_row))}));
-    EXPECT_THROW((void)validate_and_normalize_build_qualified_value(
-                     *schema, CanonicalValue(std::move(invalid_configuration))),
-                 ClosedSchemaError) << field;
+    SCOPED_TRACE(field);
+    ExpectProblem([&] { (void)validate_and_normalize_build_qualified_value(
+                     *schema, CanonicalValue(std::move(invalid_configuration))); },
+                  "manyforge.value_schema.runtime.ros2_control_execution.v1.io_signals[0].provider." + std::string(field), core::ProblemKind::unknown_member);
   }
   EXPECT_EQ(rows.as_array()
                 .front()
@@ -626,18 +685,14 @@ Object output_row(std::string name = "lamp",
                       {"service", JsonValueDTO{std::move(service)}}}}}};
 }
 
-TEST(IoSignalCatalogTest,
-     OutputChannelIsDerivedAndIndependentOfRoleOrComponentAliases) {
+// Two components on one SetBool service are refused (OD-497 (32) B10,
+// `OneSetBoolServiceServesOneComponentOnly`).
+TEST(IoSignalCatalogTest, OutputChannelIsDerivedAndIndependentOfRoleAliases) {
   auto first = output_row();
   auto alias = output_row("alias");
-  alias["controllable_component_id"] =
-      JsonValueDTO{std::string("device.alias")};
   auto graph = io_graph({JsonValueDTO{first}, JsonValueDTO{alias}});
-  auto component = graph.controllable_components.front();
-  component.controllable_component_id = ControllableComponentId("device.alias");
-  graph.controllable_components.push_back(component);
   const auto catalog = ResolveRetainedIoSignalCatalog(graph);
-  ASSERT_TRUE(catalog.ok()) << catalog.error().message;
+  ASSERT_TRUE(catalog.ok()) << catalog.error().code;
   ASSERT_EQ(catalog.value().size(), 2U);
   EXPECT_EQ(catalog.value()[0].descriptor.output_resource,
             catalog.value()[1].descriptor.output_resource);
@@ -717,9 +772,9 @@ TEST(IoSignalCatalogTest,
   const auto &registry = build_qualified_closed_schema_registry();
   const auto *schema = registry.find_qualified_value_schema(
       SchemaId(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
       SchemaRevision(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
   ASSERT_NE(schema, nullptr);
   auto configuration =
       ros2_control_execution_runtime_contract::empty_host_configuration()
@@ -757,9 +812,9 @@ TEST(IoSignalCatalogTest,
   const auto &registry = build_qualified_closed_schema_registry();
   const auto *schema = registry.find_qualified_value_schema(
       SchemaId(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
       SchemaRevision(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
   ASSERT_NE(schema, nullptr);
   for (const auto *profile : {"ros_bool", "ros2_control_gpio"}) {
     auto configuration =
@@ -809,7 +864,7 @@ TEST(IoSignalCatalogTest,
   alias["signal_name"] = JsonValueDTO{std::string("alias")};
   const auto result = ResolveRetainedIoSignalCatalog(
       io_graph({JsonValueDTO{first}, JsonValueDTO{alias}}));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_EQ(result.value().size(), 2U);
   EXPECT_EQ(result.value()[0].descriptor.output_resource,
             result.value()[1].descriptor.output_resource);
@@ -855,7 +910,7 @@ TEST(IoSignalCatalogTest,
       JsonValueDTO{Array{JsonValueDTO{device_row(0.25)}}};
   const auto configured =
       manyforge::deployment::ResolveRetainedIoProviderDevices(graph);
-  ASSERT_TRUE(configured.ok()) << configured.error().message;
+  ASSERT_TRUE(configured.ok()) << configured.error().code;
   ASSERT_EQ(configured.value().size(), 1U);
   EXPECT_EQ(configured.value().front().runtime_unit_id,
             RuntimeUnitId("host.io"));
@@ -929,7 +984,7 @@ TEST(IoSignalCatalogTest,
 }
 
 TEST(IoSignalCatalogTest,
-     OutputSourceAckBudgetMaterializesOnlyForActualRosOutputs) {
+     OutputServiceLostBoundMaterializesOnlyForActualRosOutputs) {
   using namespace manyforge::deployment;
   auto synthetic = output_row("synthetic");
   provider(synthetic) = {{"profile", JsonValueDTO{std::string("mock_output")}},
@@ -937,9 +992,9 @@ TEST(IoSignalCatalogTest,
   auto mixed = io_graph({JsonValueDTO{output_row()}, JsonValueDTO{synthetic}});
   ASSERT_TRUE(MaterializeRetainedIoProviderDevices(mixed).ok());
   const auto devices = ResolveRetainedIoProviderDevices(mixed);
-  ASSERT_TRUE(devices.ok()) << devices.error().message;
+  ASSERT_TRUE(devices.ok()) << devices.error().code;
   ASSERT_EQ(devices.value().size(), 1U);
-  EXPECT_EQ(devices.value().front().output_source_ack_timeout_ns, 500000000);
+  EXPECT_EQ(devices.value().front().output_service_lost_after_ns, 10000000000LL);
   EXPECT_EQ(devices.value().front().lifecycle_command_timeout_ns,
             10000000000LL);
   const auto frozen = mixed.runtime_units.front().configuration;
@@ -950,18 +1005,18 @@ TEST(IoSignalCatalogTest,
     const auto retained = ResolveRetainedIoProviderDevices(graph);
     ASSERT_TRUE(retained.ok());
     ASSERT_EQ(retained.value().size(), 1U);
-    EXPECT_FALSE(retained.value().front().output_source_ack_timeout_ns);
+    EXPECT_FALSE(retained.value().front().output_service_lost_after_ns);
     const auto &rows =
         std::get<Array>(graph.runtime_units.front()
                             .configuration.at("io_provider_devices")
                             .value);
     EXPECT_FALSE(std::get<Object>(rows.front().value)
-                     .contains("output_source_ack_timeout_s"));
+                     .contains("output_service_lost_after_s"));
   }
 }
 
 TEST(IoSignalCatalogTest,
-     OutputSourceAckBudgetIsSealedAndNeverDefaultedByReadback) {
+     OutputServiceLostBoundIsSealedAndNeverDefaultedByReadback) {
   using namespace manyforge::deployment;
   auto graph = io_graph({JsonValueDTO{output_row()}});
   graph.runtime_units.front().configuration["io_provider_devices"] =
@@ -972,41 +1027,41 @@ TEST(IoSignalCatalogTest,
                                    .configuration.at("io_provider_devices")
                                    .value);
   auto &device = std::get<Object>(rows.front().value);
-  device["output_source_ack_timeout_s"] = JsonValueDTO{0.0000000001};
+  device["output_service_lost_after_s"] = JsonValueDTO{0.0000000001};
   const auto tiny = ResolveRetainedIoProviderDevices(graph);
   ASSERT_TRUE(tiny.ok());
-  EXPECT_EQ(tiny.value().front().output_source_ack_timeout_ns, 1);
-  device["output_source_ack_timeout_s"] = JsonValueDTO{1.25};
+  EXPECT_EQ(tiny.value().front().output_service_lost_after_ns, 1);
+  device["output_service_lost_after_s"] = JsonValueDTO{1.25};
   const auto configured = ResolveRetainedIoProviderDevices(graph);
   ASSERT_TRUE(configured.ok());
-  EXPECT_EQ(configured.value().front().output_source_ack_timeout_ns,
+  EXPECT_EQ(configured.value().front().output_service_lost_after_ns,
             1250000000);
   EXPECT_EQ(configured.value().front().lifecycle_command_timeout_ns,
             2000000000);
-  device["output_source_ack_timeout_s"] = JsonValueDTO{3600.0001};
+  device["output_service_lost_after_s"] = JsonValueDTO{3600.0001};
   EXPECT_TRUE(ResolveRetainedIoProviderDevices(graph).ok());
-  device["output_source_ack_timeout_s"] = JsonValueDTO{9223372036.0};
+  device["output_service_lost_after_s"] = JsonValueDTO{9223372036.0};
   const auto wide = ResolveRetainedIoProviderDevices(graph);
   ASSERT_TRUE(wide.ok());
-  EXPECT_EQ(wide.value().front().output_source_ack_timeout_ns,
+  EXPECT_EQ(wide.value().front().output_service_lost_after_ns,
             9223372036000000000LL);
   for (const double invalid :
        {0.0, -1.0, 9223372037.0, std::numeric_limits<double>::infinity(),
         std::numeric_limits<double>::quiet_NaN()}) {
-    device["output_source_ack_timeout_s"] = JsonValueDTO{invalid};
+    device["output_service_lost_after_s"] = JsonValueDTO{invalid};
     EXPECT_FALSE(ResolveRetainedIoProviderDevices(graph).ok());
   }
 }
 
 TEST(IoSignalCatalogTest,
-     OutputSourceAckBudgetCannotConfigureInputOrImmediateMockDevices) {
+     OutputServiceLostBoundCannotConfigureInputOrImmediateMockDevices) {
   using namespace manyforge::deployment;
   auto synthetic = output_row();
   provider(synthetic) = {{"profile", JsonValueDTO{std::string("mock_output")}},
                          {"channel", JsonValueDTO{std::string("lamp")}}};
   for (auto graph : {io_graph(), io_graph({JsonValueDTO{synthetic}})}) {
     auto device = device_row(30.0);
-    device["output_source_ack_timeout_s"] = JsonValueDTO{0.5};
+    device["output_service_lost_after_s"] = JsonValueDTO{0.5};
     graph.runtime_units.front().configuration["io_provider_devices"] =
         JsonValueDTO{Array{JsonValueDTO{device}}};
     EXPECT_FALSE(MaterializeRetainedIoProviderDevices(graph).ok());
@@ -1070,7 +1125,7 @@ TEST(IoSignalCatalogTest, GeometricContactBetweenTwoSelectionsWithATripDepth) {
       selection({{"kind", "scene_object"}, {"scene_resource_id", "endplate"}})}};
   provider(row)["trip_depth_m"] = JsonValueDTO{0.004};
   auto result = ResolveRetainedIoSignalCatalog(io_graph({JsonValueDTO{row}}));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   const auto &address = result.value().front().provider;
   EXPECT_FALSE(address.target_scene_resource_id);
   ASSERT_EQ(address.contact_a.size(), 1U);
@@ -1087,7 +1142,7 @@ TEST(IoSignalCatalogTest, GeometricContactBetweenTwoSelectionsWithATripDepth) {
   auto hysteresis = row;
   provider(hysteresis)["release_depth_m"] = JsonValueDTO{0.003};
   const auto with_release = ResolveRetainedIoSignalCatalog(io_graph({JsonValueDTO{hysteresis}}));
-  ASSERT_TRUE(with_release.ok()) << with_release.error().message;
+  ASSERT_TRUE(with_release.ok()) << with_release.error().code;
   EXPECT_EQ(with_release.value().front().provider.release_depth_m, 0.003);
   // Not below the trip depth, not above 0, or without a trip depth: refused.
   for (const double release : {0.004, 0.005, 0.0, -0.001}) {
@@ -1095,7 +1150,9 @@ TEST(IoSignalCatalogTest, GeometricContactBetweenTwoSelectionsWithATripDepth) {
     provider(refused)["release_depth_m"] = JsonValueDTO{release};
     const auto refusal = ResolveRetainedIoSignalCatalog(io_graph({JsonValueDTO{refused}}));
     ASSERT_FALSE(refusal.ok()) << release;
-    EXPECT_EQ(refusal.error().details.at("reason"), "io_signal_configuration_invalid") << release;
+    EXPECT_TRUE(core::HasReason(refusal.error(),
+                                core::ErrorReason::io_signal_configuration_invalid))
+        << release;
   }
   auto untripped = row;
   provider(untripped).erase("trip_depth_m");
@@ -1142,7 +1199,7 @@ TEST(IoSignalCatalogTest, GeometricContactSelectsASpringSliderAndWhatItCarries) 
   provider(row)["trip_depth_m"] = JsonValueDTO{0.0095};
   provider(row)["release_depth_m"] = JsonValueDTO{0.009};
   auto result = ResolveRetainedIoSignalCatalog(io_graph({JsonValueDTO{row}}));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   const auto &a = result.value().front().provider.contact_a;
   ASSERT_EQ(a.size(), 2U);
   const auto &body = std::get<CollisionRuleCollisionBodySelection>(a[0]).body;
@@ -1170,7 +1227,7 @@ TEST(IoSignalCatalogTest,
   auto second = geometric_contact_input("contact_copy");
   auto result = ResolveRetainedIoSignalCatalog(
       io_graph({JsonValueDTO{first}, JsonValueDTO{second}}));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_EQ(result.value().size(), 2U);
   for (const auto &signal : result.value()) {
     EXPECT_EQ(signal.descriptor.liveness, IoSignalLivenessMode::kPeriodic);
@@ -1188,7 +1245,7 @@ TEST(IoSignalCatalogTest,
   second = geometric_contact_input("contact_copy", "source.contact", 42.0);
   result = ResolveRetainedIoSignalCatalog(
       io_graph({JsonValueDTO{first}, JsonValueDTO{second}}));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_EQ(result.value().size(), 2U);
   EXPECT_EQ(result.value()[0].descriptor.freshness.maximum_age_ns, 17);
   EXPECT_EQ(result.value()[1].descriptor.freshness.maximum_age_ns, 42);
@@ -1339,7 +1396,7 @@ TEST(IoSignalCatalogTest,
     }
     auto result = ResolveRetainedIoSignalCatalog(
         io_graph({JsonValueDTO{first}, JsonValueDTO{second}}));
-    ASSERT_TRUE(result.ok()) << profile << ": " << result.error().message;
+    ASSERT_TRUE(result.ok()) << profile << ": " << result.error().code;
     ASSERT_EQ(result.value().size(), 2U);
     EXPECT_EQ(result.value()[0].descriptor.source_id,
               result.value()[1].descriptor.source_id);
@@ -1409,39 +1466,227 @@ TEST(IoSignalCatalogTest,
   }
 }
 
-TEST(IoSignalCatalogTest,
-     AdapterSourceAcknowledgementUsesDevicePolicyAndGpioHasNoAckBudget) {
+// OD-497 (32) B5: only SetBool outputs carry the lost-peer bound; an opaque
+// adapter profile's device and a GPIO device have none and refuse one.
+TEST(IoSignalCatalogTest, OnlySetBoolOutputsCarryTheServiceLostBound) {
   using namespace manyforge::deployment;
-  auto graph = io_graph({JsonValueDTO{typed_output(kAdapterProfile)}});
+  for (const auto *profile : {kAdapterProfile, "ros2_control_gpio"}) {
+    auto graph = io_graph({JsonValueDTO{typed_output(profile)}});
+    ASSERT_TRUE(MaterializeRetainedIoProviderDevices(graph).ok()) << profile;
+    const auto devices = ResolveRetainedIoProviderDevices(graph);
+    ASSERT_TRUE(devices.ok()) << profile;
+    ASSERT_EQ(devices.value().size(), 1U);
+    EXPECT_FALSE(devices.value().front().output_service_lost_after_ns) << profile;
+    auto &device = std::get<Object>(
+        std::get<Array>(graph.runtime_units.front()
+                            .configuration.at("io_provider_devices")
+                            .value)
+            .front()
+            .value);
+    EXPECT_FALSE(device.contains("output_service_lost_after_s")) << profile;
+    device["output_service_lost_after_s"] = JsonValueDTO{0.5};
+    EXPECT_FALSE(MaterializeRetainedIoProviderDevices(graph).ok()) << profile;
+    EXPECT_FALSE(ResolveRetainedIoProviderDevices(graph).ok()) << profile;
+  }
+}
+
+// OD-497 (32) B10: one SetBool service serves one component; two outputs of
+// one component on it stay one channel with two aliases.
+TEST(IoSignalCatalogTest, OneSetBoolServiceServesOneComponentOnly) {
+  using namespace manyforge::deployment;
+  auto same = io_graph({JsonValueDTO{output_row("lamp", "/gpio/set")},
+                        JsonValueDTO{output_row("horn", "/gpio/set")}});
+  EXPECT_TRUE(ResolveRetainedIoSignalCatalog(same).ok());
+  auto other = output_row("horn", "/gpio/set");
+  other["controllable_component_id"] = JsonValueDTO{std::string("device.other")};
+  auto shared = io_graph({JsonValueDTO{output_row("lamp", "/gpio/set")}, JsonValueDTO{other}});
+  auto component = shared.controllable_components.front();
+  component.controllable_component_id = ControllableComponentId("device.other");
+  shared.controllable_components.push_back(component);
+  const auto refused = ResolveRetainedIoSignalCatalog(shared);
+  ASSERT_FALSE(refused.ok());
+  EXPECT_EQ(refused.error().reason, manyforge::core::ErrorReason::io_output_service_shared);
+  std::get<Object>(std::get<Array>(shared.runtime_units.front().configuration.at("io_signals").value)
+                       .back()
+                       .value)["provider"] =
+      JsonValueDTO{Object{{"profile", JsonValueDTO{std::string("ros_set_bool")}},
+                          {"service", JsonValueDTO{std::string("/gpio/set_horn")}}}};
+  EXPECT_TRUE(ResolveRetainedIoSignalCatalog(shared).ok());
+}
+
+// OD-214, OD-495 (7): a SetBool output's device materializes the lost-peer
+// bound of its output service, 10 s, under its new name only.
+TEST(IoSignalCatalogTest, OutputServiceLostBoundDefaultsToTenSeconds) {
+  using namespace manyforge::deployment;
+  auto graph = io_graph({JsonValueDTO{output_row()}});
   ASSERT_TRUE(MaterializeRetainedIoProviderDevices(graph).ok());
-  auto devices = ResolveRetainedIoProviderDevices(graph);
-  ASSERT_TRUE(devices.ok());
-  ASSERT_EQ(devices.value().size(), 1U);
-  EXPECT_EQ(devices.value().front().output_source_ack_timeout_ns, 500000000);
-  auto &device = std::get<Object>(
+  const auto &device = std::get<Object>(
       std::get<Array>(graph.runtime_units.front()
                           .configuration.at("io_provider_devices")
                           .value)
           .front()
           .value);
-  device["output_source_ack_timeout_s"] = JsonValueDTO{0.75};
-  devices = ResolveRetainedIoProviderDevices(graph);
+  EXPECT_EQ(device.at("output_service_lost_after_s"), JsonValueDTO{10.0});
+  EXPECT_FALSE(device.contains("output_source_ack_timeout_s"));
+  const auto devices = ResolveRetainedIoProviderDevices(graph);
   ASSERT_TRUE(devices.ok());
-  EXPECT_EQ(devices.value().front().output_source_ack_timeout_ns, 750000000);
-  auto gpio = io_graph({JsonValueDTO{typed_output("ros2_control_gpio")}});
-  ASSERT_TRUE(MaterializeRetainedIoProviderDevices(gpio).ok());
-  const auto gpio_devices = ResolveRetainedIoProviderDevices(gpio);
-  ASSERT_TRUE(gpio_devices.ok());
-  EXPECT_FALSE(gpio_devices.value().front().output_source_ack_timeout_ns);
-  auto &gpio_device = std::get<Object>(
-      std::get<Array>(gpio.runtime_units.front()
+  EXPECT_EQ(devices.value().front().output_service_lost_after_ns,
+            std::optional<Duration>(10'000'000'000LL));
+  // The old name is gone, not an alias.
+  auto old = graph;
+  auto &old_device = std::get<Object>(
+      std::get<Array>(old.runtime_units.front()
                           .configuration.at("io_provider_devices")
                           .value)
           .front()
           .value);
-  gpio_device["output_source_ack_timeout_s"] = JsonValueDTO{0.5};
-  EXPECT_FALSE(MaterializeRetainedIoProviderDevices(gpio).ok());
-  EXPECT_FALSE(ResolveRetainedIoProviderDevices(gpio).ok());
+  old_device.erase("output_service_lost_after_s");
+  old_device["output_source_ack_timeout_s"] = JsonValueDTO{10.0};
+  EXPECT_FALSE(ResolveRetainedIoProviderDevices(old).ok());
+}
+
+// OD-494 (9): the device settings and the real lane row of a device row are
+// kept opaque for its adapter family; a real lane row names its adapter.
+TEST(IoSignalCatalogTest, DeviceSettingsAndRealLaneRowAreKeptForTheAdapterFamily) {
+  using namespace manyforge::deployment;
+  auto synthetic = output_row();
+  provider(synthetic) = {{"profile", JsonValueDTO{std::string("mock_output")}},
+                         {"channel", JsonValueDTO{std::string("lamp")}}};
+  auto graph = io_graph({JsonValueDTO{synthetic}});
+  auto device = device_row(10.0);
+  device["device_settings"] = JsonValueDTO{Object{
+      {"send_period_factor", JsonValueDTO{2.0}},
+      {"anomaly_reactions",
+       JsonValueDTO{Object{{"output_overwritten", JsonValueDTO{std::string("alarm")}}}}}}};
+  device["real_lane_row"] = JsonValueDTO{Object{
+      {"adapter", JsonValueDTO{std::string("ros_io_bank")}}, {"rate_hz", JsonValueDTO{200.0}}}};
+  graph.runtime_units.front().configuration["io_provider_devices"] =
+      JsonValueDTO{Array{JsonValueDTO{device}}};
+  ASSERT_TRUE(MaterializeRetainedIoProviderDevices(graph).ok());
+  const auto devices = ResolveRetainedIoProviderDevices(graph);
+  ASSERT_TRUE(devices.ok()) << devices.error().code;
+  const auto &retained = devices.value().front();
+  ASSERT_TRUE(retained.device_settings.has_value());
+  ASSERT_NE(retained.device_settings->find_object_member("send_period_factor"), nullptr);
+  EXPECT_EQ(retained.device_settings->find_object_member("send_period_factor")->as_number(), 2.0);
+  ASSERT_TRUE(retained.real_lane_row.has_value());
+  EXPECT_EQ(retained.real_lane_row->find_object_member("adapter")->as_string(), "ros_io_bank");
+  // A real lane row without its adapter, or a settings value that is not an
+  // object, is refused.
+  for (const auto &[key, bad] :
+       {std::pair{"real_lane_row", JsonValueDTO{Object{{"rate_hz", JsonValueDTO{200.0}}}}},
+        std::pair{"device_settings", JsonValueDTO{2.0}}}) {
+    auto refused = device;
+    refused[key] = bad;
+    graph.runtime_units.front().configuration["io_provider_devices"] =
+        JsonValueDTO{Array{JsonValueDTO{refused}}};
+    const auto result = ResolveRetainedIoProviderDevices(graph);
+    ASSERT_FALSE(result.ok()) << key;
+    EXPECT_EQ(result.error().reason,
+              key == std::string_view("real_lane_row")
+                  ? manyforge::core::ErrorReason::io_provider_device_configuration_invalid
+                  : manyforge::core::ErrorReason::io_signal_configuration_invalid);
+  }
+}
+
+Object gpio_state(std::string topic = "/device/gpio_states", double rate_hz = 100.0,
+                  std::string interface_name = "digital.0/value") {
+  return {{"topic", JsonValueDTO{std::move(topic)}},
+          {"group", JsonValueDTO{std::string("module/1")}},
+          {"interface_name", JsonValueDTO{std::move(interface_name)}},
+          {"rate_hz", JsonValueDTO{rate_hz}}};
+}
+
+// OD-495 (7): a ros2_control GPIO output linked to the state interface that
+// shows it has read-back; the link is part of its output resource.
+TEST(IoSignalCatalogTest, GpioOutputStateLinkGivesReadBackAndIsPartOfItsResource) {
+  using namespace manyforge::deployment;
+  auto plain = typed_output("ros2_control_gpio");
+  auto linked = plain;
+  provider(linked)["state"] = JsonValueDTO{gpio_state()};
+  const auto without = ResolveRetainedIoSignalCatalog(io_graph({JsonValueDTO{plain}}));
+  const auto with = ResolveRetainedIoSignalCatalog(io_graph({JsonValueDTO{linked}}));
+  ASSERT_TRUE(without.ok());
+  ASSERT_TRUE(with.ok()) << with.error().code;
+  EXPECT_FALSE(without.value().front().descriptor.readback);
+  EXPECT_FALSE(without.value().front().provider.state);
+  const auto &row = with.value().front();
+  EXPECT_TRUE(row.descriptor.readback);
+  EXPECT_TRUE(HoldsChangedOutside(row.descriptor));
+  EXPECT_EQ(row.provider.state,
+            std::optional(IoGpioOutputState{"/device/gpio_states", "module/1",
+                                            "digital.0/value", 100.0}));
+  EXPECT_NE(row.descriptor.output_resource,
+            without.value().front().descriptor.output_resource);
+  auto other_rate = linked;
+  provider(other_rate)["state"] = JsonValueDTO{gpio_state("/device/gpio_states", 50.0)};
+  const auto rate = ResolveRetainedIoSignalCatalog(io_graph({JsonValueDTO{other_rate}}));
+  ASSERT_TRUE(rate.ok());
+  EXPECT_NE(rate.value().front().descriptor.output_resource, row.descriptor.output_resource);
+  // Still no service bound: a GPIO output is not acknowledged.
+  auto graph = io_graph({JsonValueDTO{linked}});
+  ASSERT_TRUE(MaterializeRetainedIoProviderDevices(graph).ok());
+  const auto devices = ResolveRetainedIoProviderDevices(graph);
+  ASSERT_TRUE(devices.ok());
+  EXPECT_FALSE(devices.value().front().output_service_lost_after_ns);
+}
+
+TEST(IoSignalCatalogTest, GpioOutputStateLinkIsCheckedAndSharedPerCommandTopic) {
+  const auto reason = [](const Array &rows) -> std::string {
+    const auto result = ResolveRetainedIoSignalCatalog(io_graph(rows));
+    if (result.ok()) return std::string("ok");
+    EXPECT_TRUE(result.error().reason.has_value());
+    return result.error().reason
+               ? std::string(manyforge::link::EnumNameErrorReason(*result.error().reason))
+               : std::string("no reason");
+  };
+  const auto output = [](std::string name, Object state) {
+    auto row = typed_output("ros2_control_gpio", std::move(name));
+    row["resource_role_id"] = row["signal_name"];
+    provider(row)["interface_name"] =
+        JsonValueDTO{std::get<std::string>(state.at("interface_name").value)};
+    provider(row)["state"] = JsonValueDTO{std::move(state)};
+    return JsonValueDTO{std::move(row)};
+  };
+  // Two outputs of one device on one command topic: same state topic and rate.
+  EXPECT_EQ(reason({output("a", gpio_state()),
+                    output("b", gpio_state("/device/gpio_states", 100.0, "digital.1/value"))}),
+            "ok");
+  EXPECT_EQ(reason({output("a", gpio_state()),
+                    output("b", gpio_state("/other/gpio_states", 100.0, "digital.1/value"))}),
+            "io_signal_configuration_invalid");
+  EXPECT_EQ(reason({output("a", gpio_state()),
+                    output("b", gpio_state("/device/gpio_states", 50.0, "digital.1/value"))}),
+            "io_signal_configuration_invalid");
+  // An output without a link does not take part.
+  auto unlinked = typed_output("ros2_control_gpio", "c");
+  unlinked["resource_role_id"] = JsonValueDTO{std::string("c")};
+  provider(unlinked)["interface_name"] = JsonValueDTO{std::string("digital.2/value")};
+  EXPECT_EQ(reason({output("a", gpio_state()), JsonValueDTO{unlinked}}), "ok");
+  // The rate is above 0 and at most 1000 Hz.
+  for (const double rate : {0.0, -1.0, 1000.5, std::numeric_limits<double>::infinity(),
+                            std::numeric_limits<double>::quiet_NaN()})
+    EXPECT_EQ(reason({output("a", gpio_state("/device/gpio_states", rate))}),
+              "io_signal_configuration_invalid")
+        << rate;
+  EXPECT_EQ(reason({output("a", gpio_state("/device/gpio_states", 1000.0))}), "ok");
+  // The state topic is an absolute address; every field is required; no others.
+  EXPECT_EQ(reason({output("a", gpio_state("gpio_states"))}),
+            "io_signal_provider_address_invalid");
+  for (const char *key : {"topic", "group", "interface_name", "rate_hz"}) {
+    auto state = gpio_state();
+    state.erase(key);
+    auto row = typed_output("ros2_control_gpio");
+    provider(row)["state"] = JsonValueDTO{std::move(state)};
+    EXPECT_EQ(reason({JsonValueDTO{row}}), "io_signal_configuration_invalid") << key;
+  }
+  auto extra = gpio_state();
+  extra["qos"] = JsonValueDTO{std::string("reliable")};
+  EXPECT_EQ(reason({output("a", extra)}), "io_signal_configuration_invalid");
+  // An input has no state link.
+  auto input = cyclic_input("ros2_control_gpio");
+  provider(input)["state"] = JsonValueDTO{gpio_state()};
+  EXPECT_EQ(reason({JsonValueDTO{input}}), "io_signal_configuration_invalid");
 }
 
 TEST(IoSignalCatalogTest,
@@ -1450,9 +1695,9 @@ TEST(IoSignalCatalogTest,
   const auto &registry = build_qualified_closed_schema_registry();
   const auto *schema = registry.find_qualified_value_schema(
       SchemaId(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
       SchemaRevision(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
   ASSERT_NE(schema, nullptr);
   auto configuration =
       ros2_control_execution_runtime_contract::empty_host_configuration()
@@ -1588,8 +1833,8 @@ TEST(IoSignalCatalogTest, RobotControllerIoBankRowsReadBackWithOneChannelPerOutp
     const auto refused =
         ResolveRetainedIoSignalCatalog(io_graph({JsonValueDTO{unbudgeted}}));
     ASSERT_FALSE(refused.ok());
-    EXPECT_EQ(refused.error().details.at("reason"),
-              "io_signal_liveness_freshness_mismatch");
+    EXPECT_TRUE(core::HasReason(
+        refused.error(), core::ErrorReason::io_signal_liveness_freshness_mismatch));
   }
   const auto output = [&](std::string name) {
     auto row = output_row(name);
@@ -1602,7 +1847,7 @@ TEST(IoSignalCatalogTest, RobotControllerIoBankRowsReadBackWithOneChannelPerOutp
                          JsonValueDTO{output("CO1")}});
   ASSERT_TRUE(MaterializeRetainedIoProviderDevices(graph).ok());
   const auto signals = ResolveRetainedIoSignalCatalog(graph);
-  ASSERT_TRUE(signals.ok()) << signals.error().message;
+  ASSERT_TRUE(signals.ok()) << signals.error().code;
   ASSERT_EQ(signals.value().size(), 3U);
   std::set<std::string> resources;
   for (const auto &row : signals.value()) {
@@ -1624,7 +1869,7 @@ TEST(IoSignalCatalogTest, RobotControllerIoBankRowsReadBackWithOneChannelPerOutp
   const auto devices = ResolveRetainedIoProviderDevices(graph);
   ASSERT_TRUE(devices.ok());
   ASSERT_EQ(devices.value().size(), 1U);
-  EXPECT_FALSE(devices.value().front().output_source_ack_timeout_ns);
+  EXPECT_FALSE(devices.value().front().output_service_lost_after_ns);
 }
 
 // An I/O member's device row names its owner and role.
@@ -1638,7 +1883,7 @@ TEST(IoSignalCatalogTest, MemberDeviceRowsCarryOwnerAndRole) {
           {"member_role", JsonValueDTO{std::string("controller_io")}}}}}};
   ASSERT_TRUE(MaterializeRetainedIoProviderDevices(graph).ok());
   const auto devices = ResolveRetainedIoProviderDevices(graph);
-  ASSERT_TRUE(devices.ok()) << devices.error().message;
+  ASSERT_TRUE(devices.ok()) << devices.error().code;
   ASSERT_EQ(devices.value().size(), 1U);
   EXPECT_EQ(devices.value().front().owner_component_id, "lite6");
   EXPECT_EQ(devices.value().front().member_role, "controller_io");

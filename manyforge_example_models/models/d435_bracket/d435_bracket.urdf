@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  UFACTORY's camera bracket for the Lite 6 / xArm (OD-474, OD-477 N4), as
+  xarm_ros2 xarm_description urdf/camera/realsense_d435i.urdf.xacro and
+  xarm_device_macro.xacro (add_realsense_d435i) model it (BSD-3-Clause,
+  Copyright (c) 2018, UFACTORY Inc.): the bracket sits on the arm's end link
+  at identity and the gripper attaches to that same frame. Here:
+  - `d435_bracket_mount` (root) is the bracket on the robot flange;
+  - `d435_bracket_flange` (identity) is the pass-through flange the gripper
+    mounts on, so arm flange -> bracket -> gripper;
+  - `d435_bracket_camera_seat` is the RealSense D435's `camera_link` at the
+    bracket's designed offset: the camera component mounts there, and its
+    attachment pose (identity by default) is what hand-eye calibration measures.
+  The visual mesh is UFACTORY's d435_with_cam_stand.stl: the plate and the
+  camera body in one file. The collision is the plate only (the camera model
+  carries the body's): a box around the plate in that mesh, 92.7 x 75.8 x
+  3 mm (x -37.9 to 54.8 mm, y +-37.9 mm, z 0 to 3 mm in this frame: the
+  disc of radius 37.9 mm on the flange and its arm to the camera, whose body
+  starts at x 55.0 mm).
+  Inertial (OD-477 N5): about 9 g (maintainer: 8 to 10 g, the printed plate
+  is reinforced compared with the STL), at the centroid of the plate's
+  closed shell in the visual mesh (uniform density); approximate.
+-->
+<robot name="d435_bracket">
+  <link name="d435_bracket_mount">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://d435_bracket/meshes/visual/d435_with_cam_stand.stl"/>
+      </geometry>
+    </visual>
+    <collision>
+      <origin xyz="0.00845 0 0.0015" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.0927 0.0758 0.003"/>
+      </geometry>
+    </collision>
+    <inertial>
+      <origin xyz="0.0220 0.0001 0.0015" rpy="0 0 0"/>
+      <mass value="0.009"/>
+      <inertia ixx="4.23e-06" ixy="0" ixz="0" iyy="9.54e-06" iyz="0" izz="1.377e-05"/>
+    </inertial>
+  </link>
+  <joint name="d435_bracket_flange_joint" type="fixed">
+    <parent link="d435_bracket_mount"/>
+    <child link="d435_bracket_flange"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+  <link name="d435_bracket_flange"/>
+  <joint name="d435_bracket_camera_seat_joint" type="fixed">
+    <parent link="d435_bracket_mount"/>
+    <child link="d435_bracket_camera_seat"/>
+    <origin xyz="0.06746 -0.0175 0.0237" rpy="3.141592653589793 -1.5707963267948966 0"/>
+  </joint>
+  <link name="d435_bracket_camera_seat"/>
+</robot>

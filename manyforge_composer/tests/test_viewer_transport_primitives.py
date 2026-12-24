@@ -1,4 +1,4 @@
-"""Retained payload-neutral viewer transport and value coverage."""
+"""The payload-neutral viewer fanout (the point-cloud stream's)."""
 
 from __future__ import annotations
 
@@ -8,18 +8,7 @@ import pytest
 
 from manyforge_composer.backend.viewer_data_plane import (
     BoundedViewerFanout,
-    ViewerDemandRegistry,
     ViewerTransportItem,
-)
-from manyforge_composer.backend.viewer_worker import (
-    ViewerWorkerError,
-    _decode_envelope,
-    _encode_envelope,
-)
-from manyforge_composer.backend.visual_state import (
-    VisualPose,
-    compose_pose_in_world,
-    relative_pose_from_world,
 )
 
 
@@ -44,20 +33,6 @@ class _BlockingSocket:
 
     async def send_bytes(self, _payload: bytes) -> None:
         await self.release.wait()
-
-
-def test_demand_registry_clamps_rate_and_rejects_wire_specific_layer_shapes() -> None:
-    registry = ViewerDemandRegistry(max_rate_hz=20.0)
-
-    summary = registry.attach(
-        "observer-a",
-        requested_rate_hz=50.0,
-        layers=("geometry", "telemetry"),
-    )
-
-    assert summary.active is True
-    assert summary.requested_rate_hz == 20.0
-    assert summary.layers == frozenset({"geometry", "telemetry"})
 
 
 def test_fanout_keeps_only_latest_opaque_payload_per_client() -> None:
@@ -172,59 +147,3 @@ def test_fanout_bounds_a_socket_send_that_never_completes() -> None:
         await fanout.detach("blocked")
 
     asyncio.run(scenario())
-
-
-def test_worker_envelope_is_bounded_and_digest_checked_without_old_schema() -> None:
-    envelope = _encode_envelope(
-        schema="observer.job",
-        request_id=7,
-        payload={"value": 3},
-        max_bytes=64,
-    )
-    assert _decode_envelope(
-        envelope,
-        expected_schema="observer.job",
-        max_bytes=64,
-    ) == (7, {"value": 3})
-
-    length_tampered = dict(
-        envelope,
-        payload=envelope["payload"] + b" ",
-    )
-    with pytest.raises(ViewerWorkerError, match="payload length"):
-        _decode_envelope(
-            length_tampered,
-            expected_schema="observer.job",
-            max_bytes=64,
-        )
-
-    digest_tampered = dict(envelope, payload_sha256="0" * 64)
-    with pytest.raises(ViewerWorkerError, match="checksum"):
-        _decode_envelope(
-            digest_tampered,
-            expected_schema="observer.job",
-            max_bytes=64,
-        )
-
-
-def test_visual_pose_composition_round_trips_without_runtime_or_fk_owner() -> None:
-    parent = VisualPose(
-        position_m=(1.0, 2.0, 3.0),
-        orientation_xyzw=(0.0, 0.0, 0.0, 1.0),
-    )
-    child_in_parent = VisualPose(
-        position_m=(0.5, -0.25, 0.75),
-        orientation_xyzw=(0.0, 0.0, 0.0, 1.0),
-    )
-    child_world = compose_pose_in_world(
-        parent_pose=parent,
-        child_pose=child_in_parent,
-    )
-
-    assert (
-        relative_pose_from_world(
-            child_pose=child_world,
-            parent_pose=parent,
-        )
-        == child_in_parent
-    )

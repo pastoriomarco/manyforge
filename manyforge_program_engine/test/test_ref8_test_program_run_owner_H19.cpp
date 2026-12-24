@@ -60,7 +60,7 @@ TEST(ProgramRunOwnerRef8, ARunForAllGroupsWhileTheyRunSucceedsAndOneGroupStaysGa
 
   rig.Command(3U, "resume_motion", {{"group_id", Text("arm")}, {"expected_hold_revision", IntegerValue(1)}});
   ASSERT_TRUE(rig.progress.ended[3U].has_value());
-  EXPECT_EQ(rig.progress.ended[3U]->code, "selection_not_held");
+  EXPECT_EQ(rig.progress.ended[3U]->code(), "selection_not_held");
   EXPECT_TRUE(rig.Sent("release_program_selection").empty());
 }
 

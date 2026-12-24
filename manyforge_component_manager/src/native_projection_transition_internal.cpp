@@ -8,6 +8,7 @@
 #include <utility>
 
 #include <manyforge_core/types/native_projection_capability.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::component_manager::detail {
 namespace {
@@ -27,8 +28,9 @@ struct ProviderRequirement final {
   RuntimeUnitId runtime_unit_id;
 };
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw std::invalid_argument("native projection transition: " + detail);
+[[noreturn]] void Fail(const std::string_view path,
+                       const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
 }
 
 [[nodiscard]] bool
@@ -42,7 +44,7 @@ Requirements(const RetainedBundleDTO &bundle) {
   std::set<RuntimeUnitId> declared_runtime_units;
   for (const auto &runtime_unit : bundle.cell_graph.runtime_units) {
     if (!declared_runtime_units.insert(runtime_unit.runtime_unit_id).second) {
-      Fail("bundle repeats a runtime-unit identity");
+      Fail("cell_graph.runtime_units", core::ProblemKind::duplicate);
     }
   }
 
@@ -59,17 +61,19 @@ Requirements(const RetainedBundleDTO &bundle) {
       const auto *runtime_unit =
           std::get_if<RuntimeUnitId>(&endpoint.source_id);
       if (runtime_unit == nullptr || runtime_unit->empty()) {
-        Fail("runtime endpoint has a mismatched source union");
+        Fail("capability_provider_bindings.endpoint_bindings.source_id",
+           core::ProblemKind::mismatch);
       }
       runtime_sources.insert(*runtime_unit);
     }
     if (runtime_sources.size() != 1U) {
-      Fail("each native provider binding must resolve one exact runtime "
-           "unit through its compiled endpoint closure");
+      Fail("capability_provider_bindings.endpoint_bindings",
+           core::ProblemKind::cardinality);
     }
     const auto runtime_unit_id = *runtime_sources.begin();
     if (!declared_runtime_units.contains(runtime_unit_id)) {
-      Fail("native provider endpoint names an undeclared runtime unit");
+      Fail("capability_provider_bindings.endpoint_bindings.source_id",
+           core::ProblemKind::unknown_reference);
     }
     result.push_back({binding.capability_provider_binding_id,
                       binding.capability_provider_binding_revision,
@@ -89,7 +93,7 @@ Requirements(const RetainedBundleDTO &bundle) {
                                   left.provider_binding_revision ==
                                       right.provider_binding_revision;
                          }) != result.end()) {
-    Fail("bundle repeats a native provider-binding identity");
+    Fail("capability_provider_bindings", core::ProblemKind::duplicate);
   }
   return result;
 }
@@ -98,7 +102,7 @@ Requirements(const RetainedBundleDTO &bundle) {
 CandidateBindings(const std::vector<ProviderRequirement> &requirements,
                   const ManagerApplyRuntimeStagedReadyDTO &staged_ready) {
   if (!staged_ready.valid()) {
-    Fail("candidate staged-ready evidence is invalid");
+    Fail("staged_ready", core::ProblemKind::invalid_value);
   }
   std::vector<ProjectionExecutionHostBindingDTO> result;
   result.reserve(requirements.size());
@@ -112,7 +116,7 @@ CandidateBindings(const std::vector<ProviderRequirement> &requirements,
     if (evidence == staged_ready.runtime_units.end() ||
         evidence->runtime_unit_id != requirement.runtime_unit_id ||
         !evidence->valid()) {
-      Fail("candidate staged-ready evidence omits a native provider runtime");
+      Fail("staged_ready.runtime_units", core::ProblemKind::missing);
     }
     result.push_back({requirement.provider_binding_id,
                       requirement.provider_binding_revision,

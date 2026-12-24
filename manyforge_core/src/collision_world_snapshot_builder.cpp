@@ -4,6 +4,7 @@
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/collision/collision_world_snapshot_builder.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -60,6 +61,8 @@ bool body_id_matches_owner_kind(const CollisionWorldBody& body) {
     case CollisionOwnerKind::kRuntimeObject:
       return parts.size() == 4U && all_non_empty(parts) && parts[0] == "runtime_object" &&
              parts[2] == "shape" && canonical_index(parts[3]);
+    case CollisionOwnerKind::kOccupancyMap:
+      return parts.size() == 2U && all_non_empty(parts) && parts[0] == "occupancy";
   }
   return false;
 }
@@ -102,65 +105,86 @@ bool has_unrelated_dimensions(const CollisionGeometryDescriptor& geom, bool allo
   return false;
 }
 
-std::optional<std::string> validate_geometry_shape_fields(const CollisionGeometryDescriptor& geom) {
+/// The geometry's first shape problem (a path relative to the geometry).
+std::optional<ValidationProblem> validate_geometry_shape_fields(
+    const CollisionGeometryDescriptor& geom) {
+  const auto problem = [](const char* path, const ProblemKind kind) {
+    return std::optional<ValidationProblem>(ProblemError::Problem(path, kind));
+  };
   const bool mesh_like = geom.geometry_kind == CollisionGeometryKind::kConvexMesh ||
                          geom.geometry_kind == CollisionGeometryKind::kTriangleMesh ||
                          geom.geometry_kind == CollisionGeometryKind::kCompound;
   if (!mesh_like && geom.mesh_scale.has_value()) {
-    return "primitive geometry carries mesh_scale";
+    return problem("mesh_scale", ProblemKind::not_allowed);
   }
   switch (geom.geometry_kind) {
     case CollisionGeometryKind::kBox:
       if (has_unrelated_dimensions(geom, true, false, false, false)) {
-        return "box geometry carries unrelated primitive dimensions";
+        return problem("geometry_kind", ProblemKind::mismatch);
       }
       if (!geom.box_dimensions_m.has_value() ||
           !valid_positive_dimensions(*geom.box_dimensions_m)) {
-        return "box geometry requires positive finite box_dimensions_m";
+        return problem("box_dimensions_m", ProblemKind::out_of_range);
       }
       return std::nullopt;
     case CollisionGeometryKind::kSphere:
       if (has_unrelated_dimensions(geom, false, true, false, false)) {
-        return "sphere geometry carries unrelated primitive dimensions";
+        return problem("geometry_kind", ProblemKind::mismatch);
       }
       if (!geom.sphere_radius_m.has_value() || !positive_finite(*geom.sphere_radius_m)) {
-        return "sphere geometry requires positive finite sphere_radius_m";
+        return problem("sphere_radius_m", ProblemKind::out_of_range);
       }
       return std::nullopt;
     case CollisionGeometryKind::kCylinder:
       if (has_unrelated_dimensions(geom, false, false, true, false)) {
-        return "cylinder geometry carries unrelated primitive dimensions";
+        return problem("geometry_kind", ProblemKind::mismatch);
       }
-      if (!geom.cylinder_radius_m.has_value() || !positive_finite(*geom.cylinder_radius_m) ||
-          !geom.cylinder_height_m.has_value() || !positive_finite(*geom.cylinder_height_m)) {
-        return "cylinder geometry requires positive finite radius and height";
+      if (!geom.cylinder_radius_m.has_value() || !positive_finite(*geom.cylinder_radius_m)) {
+        return problem("cylinder_radius_m", ProblemKind::out_of_range);
+      }
+      if (!geom.cylinder_height_m.has_value() || !positive_finite(*geom.cylinder_height_m)) {
+        return problem("cylinder_height_m", ProblemKind::out_of_range);
       }
       return std::nullopt;
     case CollisionGeometryKind::kCapsule:
       if (has_unrelated_dimensions(geom, false, false, false, true)) {
-        return "capsule geometry carries unrelated primitive dimensions";
+        return problem("geometry_kind", ProblemKind::mismatch);
       }
-      if (!geom.capsule_radius_m.has_value() || !positive_finite(*geom.capsule_radius_m) ||
-          !geom.capsule_height_m.has_value() || !positive_finite(*geom.capsule_height_m)) {
-        return "capsule geometry requires positive finite radius and height";
+      if (!geom.capsule_radius_m.has_value() || !positive_finite(*geom.capsule_radius_m)) {
+        return problem("capsule_radius_m", ProblemKind::out_of_range);
+      }
+      if (!geom.capsule_height_m.has_value() || !positive_finite(*geom.capsule_height_m)) {
+        return problem("capsule_height_m", ProblemKind::out_of_range);
       }
       return std::nullopt;
     case CollisionGeometryKind::kConvexMesh:
     case CollisionGeometryKind::kTriangleMesh:
     case CollisionGeometryKind::kCompound:
       if (has_unrelated_dimensions(geom, false, false, false, false)) {
-        return "mesh/compound geometry carries primitive dimensions";
+        return problem("geometry_kind", ProblemKind::mismatch);
       }
       if (geom.mesh_scale.has_value() && !valid_mesh_scale(*geom.mesh_scale)) {
-        return "mesh/compound geometry requires positive finite mesh_scale";
+        return problem("mesh_scale", ProblemKind::out_of_range);
       }
       if ((!geom.source_uri.has_value() || geom.source_uri->empty()) &&
           (!geom.source_hash.has_value() || geom.source_hash->empty())) {
-        return "mesh/compound geometry requires source_uri or source_hash";
+        return problem("source_uri", ProblemKind::missing);
+      }
+      return std::nullopt;
+    case CollisionGeometryKind::kOcTree:
+      // The map's content is bound per query, never part of the world.
+      if (has_unrelated_dimensions(geom, false, false, false, false)) {
+        return problem("geometry_kind", ProblemKind::mismatch);
+      }
+      if (geom.source_uri.has_value()) {
+        return problem("source_uri", ProblemKind::not_allowed);
+      }
+      if (geom.source_hash.has_value()) {
+        return problem("source_hash", ProblemKind::not_allowed);
       }
       return std::nullopt;
   }
-  return "unknown geometry kind";
+  return problem("geometry_kind", ProblemKind::invalid_value);
 }
 
 using content_identity::CanonicalValue;
@@ -188,6 +212,8 @@ std::string_view owner_kind_token(const CollisionOwnerKind kind) {
       return "scene_resource";
     case CollisionOwnerKind::kRuntimeObject:
       return "runtime_object";
+    case CollisionOwnerKind::kOccupancyMap:
+      return "occupancy_map";
   }
   throw content_identity::CanonicalValueError("unknown collision owner kind");
 }
@@ -208,6 +234,8 @@ std::string_view geometry_kind_token(const CollisionGeometryKind kind) {
       return "triangle_mesh";
     case CollisionGeometryKind::kCompound:
       return "compound";
+    case CollisionGeometryKind::kOcTree:
+      return "octree";
   }
   throw content_identity::CanonicalValueError("unknown collision geometry kind");
 }
@@ -356,11 +384,19 @@ std::string compute_world_content_hash(const CollisionWorldSnapshot& snapshot,
                                          CanonicalValue(std::move(payload)));
 }
 
-Result<CollisionWorldSnapshot> err(std::string detail) {
-  ErrorDTO e;
-  e.code = std::string(to_string(ErrorCode::kInvariantViolation));
-  e.message = std::move(detail);
-  return Result<CollisionWorldSnapshot>::Err(std::move(e));
+/// The builder's refusal: `invariant_violation` with the typed problem
+/// (path with the body id where one is at hand).
+Result<CollisionWorldSnapshot> err(ValidationProblem problem) {
+  return Result<CollisionWorldSnapshot>::Err(
+      ProblemError(std::move(problem)).AsError(kErrorInvariantViolation));
+}
+
+Result<CollisionWorldSnapshot> err(std::string path, const ProblemKind kind) {
+  return err(ProblemError::Problem(std::move(path), kind));
+}
+
+std::string body_path(const CollisionWorldBody& body, const std::string_view field) {
+  return "bodies[" + body.body_id + "]" + (field.empty() ? "" : ".") + std::string(field);
 }
 
 }  // namespace
@@ -411,20 +447,20 @@ CollisionWorldSnapshotBuilder& CollisionWorldSnapshotBuilder::add_body(Collision
 
 Result<CollisionWorldSnapshot> CollisionWorldSnapshotBuilder::build() {
   if (publisher_id_.empty()) {
-    return err("publisher_id must be non-empty");
+    return err("publisher_id", ProblemKind::empty);
   }
   if (revision_id_ == 0) {
-    return err("revision_id must be non-zero (0 is reserved for unset)");
+    return err("revision_id", ProblemKind::out_of_range);
   }
   if (snapshot_format_version_ == 0) {
-    return err("snapshot_format_version must be non-zero");
+    return err("snapshot_format_version", ProblemKind::out_of_range);
   }
   if (emitted_at_ns_ < 0) {
-    return err("emitted_at_ns must be non-negative");
+    return err("emitted_at_ns", ProblemKind::out_of_range);
   }
   if (!policy_overlay_content_hash_.empty() &&
       !content_identity::is_sha256_digest(policy_overlay_content_hash_)) {
-    return err("policy_overlay_content_hash must be exact lowercase sha256");
+    return err("policy_overlay_content_hash", ProblemKind::not_canonical);
   }
 
   CollisionWorldSnapshot snapshot;
@@ -443,15 +479,15 @@ Result<CollisionWorldSnapshot> CollisionWorldSnapshotBuilder::build() {
     if (frame.controllable_component_id.empty() || frame.model_instance_id.empty() ||
         frame.frame_role_id.empty() || frame.compiled_frame_name.empty() ||
         frame.model_revision.empty()) {
-      return err("component_model_frame identity must be complete");
+      return err("component_model_frames", ProblemKind::incomplete);
     }
     if (!finite_pose(frame.world_pose)) {
-      return err("component_model_frame world_pose must be finite");
+      return err("component_model_frames.world_pose", ProblemKind::not_finite);
     }
     const ComponentFrameKey key{frame.controllable_component_id, frame.model_instance_id,
                                 frame.frame_role_id};
     if (!seen_component_frames.insert(key).second) {
-      return err("duplicate component_model_frame");
+      return err("component_model_frames", ProblemKind::duplicate);
     }
   }
 
@@ -462,53 +498,38 @@ Result<CollisionWorldSnapshot> CollisionWorldSnapshotBuilder::build() {
             });
 
   std::set<CollisionBodyId> seen_ids;
+  bool seen_occupancy_map = false;
   for (const auto& body : snapshot.bodies) {
     if (body.body_id.empty()) {
-      return err("body_id must be non-empty");
+      return err("bodies.body_id", ProblemKind::empty);
     }
     if (!body_id_matches_owner_kind(body)) {
-      std::ostringstream oss;
-      oss << "body_id does not match owner_kind: " << body.body_id;
-      return err(oss.str());
+      return err(body_path(body, "owner_kind"), ProblemKind::mismatch);
     }
     if (body.frame_id.empty()) {
-      std::ostringstream oss;
-      oss << "frame_id must be non-empty for body: " << body.body_id;
-      return err(oss.str());
+      return err(body_path(body, "frame_id"), ProblemKind::empty);
     }
     if (!seen_ids.insert(body.body_id).second) {
-      std::ostringstream oss;
-      oss << "duplicate body_id: " << body.body_id;
-      return err(oss.str());
+      return err(body_path(body, "body_id"), ProblemKind::duplicate);
     }
     if (body.geometries.empty()) {
-      std::ostringstream oss;
-      oss << "body has no geometries: " << body.body_id;
-      return err(oss.str());
+      return err(body_path(body, "geometries"), ProblemKind::empty);
     }
     for (const auto& geom : body.geometries) {
       if (geom.body_id != body.body_id) {
-        std::ostringstream oss;
-        oss << "geometry body_id mismatch: body=" << body.body_id << " geometry=" << geom.body_id;
-        return err(oss.str());
+        return err(body_path(body, "geometries.body_id"), ProblemKind::mismatch);
       }
       if (geom.owner_kind != body.owner_kind) {
-        std::ostringstream oss;
-        oss << "geometry owner_kind mismatch: body=" << body.body_id;
-        return err(oss.str());
+        return err(body_path(body, "geometries.owner_kind"), ProblemKind::mismatch);
       }
       if (auto shape_error = validate_geometry_shape_fields(geom); shape_error.has_value()) {
-        std::ostringstream oss;
-        oss << *shape_error << " body=" << body.body_id;
-        return err(oss.str());
+        return err(
+            ProblemError(std::move(*shape_error)).Within(body_path(body, "geometries")).problem());
       }
       const std::set<std::string> unique_labels(geom.quality_labels.begin(),
                                                 geom.quality_labels.end());
       if (unique_labels.size() != geom.quality_labels.size() || unique_labels.contains("")) {
-        return err(
-            "geometry quality_labels must be nonempty and unique for "
-            "body: " +
-            body.body_id);
+        return err(body_path(body, "geometries.quality_labels"), ProblemKind::duplicate);
       }
       const auto valid_optional_count = [](const auto& value) {
         return !value.has_value() || (*value >= 0 && *value <= kMaximumSafeInteger);
@@ -516,17 +537,34 @@ Result<CollisionWorldSnapshot> CollisionWorldSnapshotBuilder::build() {
       if (!valid_optional_count(geom.triangle_count) ||
           !valid_optional_count(geom.convex_part_count) ||
           !valid_optional_count(geom.memory_estimate_bytes)) {
-        return err(
-            "geometry counts must be nonnegative RFC 8785 safe "
-            "integers for body: " +
-            body.body_id);
+        return err(body_path(body, "geometries"), ProblemKind::out_of_range);
       }
     }
     if (body.parent_body_id.has_value() && (body.owner_kind != CollisionOwnerKind::kSceneResource ||
                                             !component_model_body_id(*body.parent_body_id))) {
-      std::ostringstream oss;
-      oss << "body has an invalid parent_body_id: " << body.body_id;
-      return err(oss.str());
+      return err(body_path(body, "parent_body_id"), ProblemKind::not_allowed);
+    }
+    // An occupancy body is exactly its one octree; an octree belongs to
+    // nothing else. One map per cell (MoveIt's one tree).
+    const bool occupancy = body.owner_kind == CollisionOwnerKind::kOccupancyMap;
+    for (const auto& geom : body.geometries) {
+      if ((geom.geometry_kind == CollisionGeometryKind::kOcTree) != occupancy) {
+        return err(body_path(body, "geometries.geometry_kind"), ProblemKind::mismatch);
+      }
+    }
+    if (occupancy) {
+      if (body.geometries.size() != 1U) {
+        return err(body_path(body, "geometries"), ProblemKind::too_large);
+      }
+      // The tree is in its body's frame (the collision engine and the
+      // planner place it by the body pose alone).
+      if (!(body.geometries.front().local_pose == Pose3DTO{})) {
+        return err(body_path(body, "geometries.local_pose"), ProblemKind::not_allowed);
+      }
+      if (seen_occupancy_map) {
+        return err(body_path(body, "owner_kind"), ProblemKind::duplicate);
+      }
+      seen_occupancy_map = true;
     }
   }
 
@@ -540,7 +578,7 @@ Result<CollisionWorldSnapshot> CollisionWorldSnapshotBuilder::build() {
                  candidate.owner_kind == CollisionOwnerKind::kComponentModelBody;
         });
     if (parent == snapshot.bodies.end()) {
-      return err("parent_body_id does not name a component-model body: " + body.body_id);
+      return err(body_path(body, "parent_body_id"), ProblemKind::unknown_reference);
     }
   }
 
@@ -556,6 +594,7 @@ Result<CollisionWorldSnapshot> CollisionWorldSnapshotBuilder::build() {
   snapshot.component_model_body_count = 0;
   snapshot.scene_resource_count = 0;
   snapshot.runtime_object_count = 0;
+  snapshot.occupancy_map_count = 0;
   snapshot.contains_mesh_geometry = false;
   snapshot.all_bodies_have_geometry = true;
 
@@ -563,8 +602,9 @@ Result<CollisionWorldSnapshot> CollisionWorldSnapshotBuilder::build() {
     try {
       body.body_content_hash = compute_collision_world_body_content_hash(body);
     } catch (const std::exception& exception) {
-      return err("collision body content identity is invalid for body " + body.body_id + ": " +
-                 exception.what());
+      auto error = err(body_path(body, "body_content_hash"), ProblemKind::invalid_value);
+      SetCause(error.error(), CauseOf(exception, kErrorInvariantViolation, {}));
+      return error;
     }
     snapshot.geometry_count += static_cast<std::int64_t>(body.geometries.size());
     switch (body.owner_kind) {
@@ -576,6 +616,9 @@ Result<CollisionWorldSnapshot> CollisionWorldSnapshotBuilder::build() {
         break;
       case CollisionOwnerKind::kRuntimeObject:
         snapshot.runtime_object_count++;
+        break;
+      case CollisionOwnerKind::kOccupancyMap:
+        snapshot.occupancy_map_count++;
         break;
     }
     for (const auto& geom : body.geometries) {
@@ -593,7 +636,9 @@ Result<CollisionWorldSnapshot> CollisionWorldSnapshotBuilder::build() {
     snapshot.revision.content_hash =
         compute_world_content_hash(snapshot, policy_overlay_content_hash_);
   } catch (const std::exception& exception) {
-    return err("collision-world content identity is invalid: " + std::string(exception.what()));
+    auto error = err("revision.content_hash", ProblemKind::invalid_value);
+    SetCause(error.error(), CauseOf(exception, kErrorInvariantViolation, {}));
+    return error;
   }
 
   return Result<CollisionWorldSnapshot>::Ok(std::move(snapshot));

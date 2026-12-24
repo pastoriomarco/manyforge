@@ -1,10 +1,9 @@
 import { act } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 
-import { HISTORY_FOLLOW_INTERVAL_MS, useHistoryFollow } from './ExecutionHistoryPanel';
+import { useHistoryFollow } from './ExecutionHistoryPanel';
 
 afterEach(() => {
-  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -35,41 +34,42 @@ function stubDom() {
   return { host: node('div'), document };
 }
 
-it('reads now, then 2 s after each read ends, never two at once, and stops when inactive', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+it('follows new marks, coalesces bursts during reads and skips hidden or inactive views', async () => {
   const { host, document } = stubDom();
+  let visible = () => {};
+  document.addEventListener = (name: string, handler: () => void) => {
+    if (name === 'visibilitychange') visible = handler;
+  };
   let finish = () => {};
-  const read = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
-  function Probe({ active }: { active: boolean }) {
-    useHistoryFollow(active, read);
+  const read = vi.fn((_query: unknown, mark: { lastSequence: number }, _signal: AbortSignal) =>
+    new Promise<void>((resolve) => { finish = resolve; void mark; }));
+  function Probe({ sequence, active }: { sequence: number; active: boolean }) {
+    useHistoryFollow(active ? { limit: 32 } : null,
+      { applicationStartId: '0123456789abcdef', lastSequence: sequence }, read);
     return null;
   }
   const { createRoot } = await import('react-dom/client');
   const root = createRoot(host as unknown as Element);
-  const render = (active: boolean) => act(() => { root.render(<Probe active={active} />); });
-  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-
-  await render(true);
-  expect(read).toHaveBeenCalledTimes(1);
-  // A slow read is never overlapped.
-  await advance(10 * HISTORY_FOLLOW_INTERVAL_MS);
+  const render = (sequence: number, active = true) => act(() => {
+    root.render(<Probe sequence={sequence} active={active} />);
+  });
+  await render(1);
+  await render(5);
+  await render(12);
   expect(read).toHaveBeenCalledTimes(1);
   await act(async () => { finish(); });
-  await advance(HISTORY_FOLLOW_INTERVAL_MS - 1);
-  expect(read).toHaveBeenCalledTimes(1);
-  await advance(1);
-  expect(read).toHaveBeenCalledTimes(2);
+  expect(read.mock.calls.map(call => call[1].lastSequence)).toEqual([1, 12]);
   await act(async () => { finish(); });
-  // A hidden browser page is not read.
+  await render(12);
   document.hidden = true;
-  await advance(3 * HISTORY_FOLLOW_INTERVAL_MS);
+  await render(17);
   expect(read).toHaveBeenCalledTimes(2);
   document.hidden = false;
-  await advance(HISTORY_FOLLOW_INTERVAL_MS);
+  await act(async () => { visible(); });
   expect(read).toHaveBeenCalledTimes(3);
+  await render(19, false);
+  expect(read.mock.calls[2]?.[2].aborted).toBe(true);
   await act(async () => { finish(); });
-  await render(false);
-  await advance(5 * HISTORY_FOLLOW_INTERVAL_MS);
   expect(read).toHaveBeenCalledTimes(3);
   await act(async () => { root.unmount(); });
 });

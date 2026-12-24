@@ -47,6 +47,11 @@ void RegisterGatewayEvents(py::module_ &module) {
             return ToPython(*message);
           },
           py::arg("timeout_s"))
+      .def("history_committed", &EventSubscription::HistoryCommitted, py::arg("cursor"))
+      .def("wait_history_room", [](EventSubscription &self, double timeout_s) {
+        py::gil_scoped_release release;
+        return self.WaitForHistoryRoom(Seconds(timeout_s));
+      }, py::arg("timeout_s"))
       .def("resync",
            [](EventSubscription &self) {
              py::gil_scoped_release release;
@@ -58,15 +63,17 @@ void RegisterGatewayEvents(py::module_ &module) {
       });
 
   py::class_<ExecutionEvents>(module, "ExecutionEvents")
-      .def(py::init([](const std::string &execution_run_root) {
+      .def(py::init([](const std::string &execution_run_root,
+                       const std::string &application_start_id) {
              try {
-               return std::make_unique<ExecutionEvents>(execution_run_root);
+               return std::make_unique<ExecutionEvents>(execution_run_root,
+                                                        application_start_id);
              } catch (const GatewayError &error) {
                RaiseGatewayError(error);
              }
            }),
-           py::arg("execution_run_root"))
-      .def("start", &ExecutionEvents::Start)
+           py::arg("execution_run_root"), py::arg("application_start_id"))
+      .def("start", &ExecutionEvents::Start, py::arg("after_cursor") = 0)
       .def("close",
            [](ExecutionEvents &self) {
              py::gil_scoped_release release;

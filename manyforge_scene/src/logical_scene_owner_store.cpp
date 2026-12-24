@@ -3,12 +3,14 @@
 namespace manyforge::scene::logical_scene_owner_detail {
 
 [[noreturn]] void ThrowCellAdmissionFailure(
-    const std::string_view context, const core::ErrorDTO &error) {
-  const auto message = std::string(context) + ": " + error.message;
+    const std::string_view, const core::ErrorDTO &error) {
   if (error.code == "kernel_owner_unavailable") {
-    throw CellAdmissionTemporarilyUnavailable(message);
+    throw CellAdmissionTemporarilyUnavailable(error);
   }
-  throw LogicalSceneOwnerConflictError(message);
+  auto conflict = core::MakeError("scene_object_state_conflict",
+                                  core::ErrorReason::scene_admission_owner_refused);
+  core::SetCause(conflict, error);
+  throw core::TypedError(std::move(conflict));
 }
 
 } // namespace manyforge::scene::logical_scene_owner_detail
@@ -22,8 +24,8 @@ void ValidateBoundedIdentity(const std::string_view value,
         const auto byte = static_cast<unsigned char>(character);
         return byte < 0x21U || byte > 0x7EU;
       })) {
-    throw std::invalid_argument(std::string(label) +
-                                " must be bounded non-empty printable ASCII");
+    throw core::ProblemError(std::string(label),
+                             core::ProblemKind::invalid_identifier);
   }
 }
 
@@ -35,8 +37,8 @@ namespace {
 void ValidateDigest(const std::string_view value,
                     const std::string_view label) {
   if (!core::IsExactLowercaseSha256Digest(value)) {
-    throw std::invalid_argument(std::string(label) +
-                                " must be an exact lowercase SHA-256 digest");
+    throw core::ProblemError(std::string(label),
+                             core::ProblemKind::invalid_identifier);
   }
 }
 
@@ -48,17 +50,16 @@ namespace manyforge::scene::logical_scene_owner_detail {
 std::int64_t CheckedSafeCounter(const std::uint64_t value,
                                 const std::string_view label) {
   if (value == 0U || value > kMaximumSafeIntegral) {
-    throw std::invalid_argument(
-        std::string(label) +
-        " must fit the nonzero RFC-8785 safe-integral range");
+    throw core::ProblemError(std::string(label),
+                             core::ProblemKind::out_of_range);
   }
   return static_cast<std::int64_t>(value);
 }
 
 void ValidateFixedQuery(const ProjectionBootstrapPrerequisiteQueryDTO &query) {
   if (!query.valid()) {
-    throw std::invalid_argument(
-        "canonical-empty scene prerequisite query is invalid");
+    throw core::ProblemError("canonical_empty_prerequisite_query",
+                             core::ProblemKind::invalid_value);
   }
   ValidateBoundedIdentity(query.cell_id.value(), "cell_id");
   ValidateDigest(query.canonical_empty_retained_bundle_id.value(),
@@ -81,9 +82,8 @@ AdmittedBootstrapAuthority AuthorityFromAdmission(
       bundle.retained_bundle_id != admission.retained_bundle_id() ||
       bundle.cell_graph.cell_id != admission.cell_id() ||
       bundle.cell_graph.graph_revision != admission.graph_revision()) {
-    throw std::invalid_argument(
-        "scene owner requires one complete sealed canonical-empty "
-        "admission");
+    throw core::ProblemError("canonical_empty_admission",
+                             core::ProblemKind::invalid_value);
   }
   ValidateDigest(admission.admission_digest().value(),
                  "canonical-empty admission digest");
@@ -166,8 +166,7 @@ ReadProjectionEvidenceState(const SceneTransactionRecord &record) {
       evidence.any_result_uncertain = true;
       break;
     case core::ProjectionCommitResultStateDTO::kAccepted:
-      throw LogicalSceneOwnerIntegrityError(
-          "stored projection result state is invalid");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_stored_projection_result_state_is_invalid);
     }
     ++evidence.result_count;
   }
@@ -200,8 +199,7 @@ DeriveSceneCandidate(const LogicalSceneSnapshotDTO &predecessor,
   if (!candidate.ok() ||
       core::logical_scene_identity::ComputeLogicalSceneContentHash(
           candidate.value()) != intent.proposed.scene_revision.content_hash) {
-    throw LogicalSceneOwnerIntegrityError(
-        "recorded scene delta does not yield its proposed revision");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_recorded_scene_delta_does_not_yield_its_proposed_revision);
   }
   return std::move(candidate.value());
 }
@@ -214,8 +212,7 @@ ReadSceneTransactionStoreState(const SceneStoreMemory &memory,
                                const DurableState &durable_state) {
   if (!durable_state.accepted.has_value() ||
       !durable_state.finalization_receipt.has_value()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "logical-scene transaction history requires finalized bootstrap");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_logical_scene_transaction_history_requires_finalized_bootstrap);
   }
   const auto &bootstrap_projection = durable_state.accepted->target;
   const auto &bootstrap_snapshot = durable_state.accepted->snapshot;
@@ -229,8 +226,7 @@ ReadSceneTransactionStoreState(const SceneStoreMemory &memory,
   }
   if (history.compacted_maintenance_completion_count >
       completed_maintenance.size()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "logical-scene checkpoint names absent maintenance history");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_logical_scene_checkpoint_names_absent_maintenance_history);
   }
   ProjectionRevisionDTO replay_projection = bootstrap_projection;
   const LogicalSceneSnapshotDTO *replay_snapshot = &bootstrap_snapshot;
@@ -242,14 +238,12 @@ ReadSceneTransactionStoreState(const SceneStoreMemory &memory,
             bootstrap_snapshot.revision.scene_id ||
         replay_snapshot->transaction_sequence >
             history.compacted_through_transaction_sequence) {
-      throw LogicalSceneOwnerIntegrityError(
-          "logical-scene checkpoint is outside the accepted lineage");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_logical_scene_checkpoint_is_outside_the_accepted_lineage);
     }
   }
   if (history.compacted_through_transaction_sequence >= kMaximumSafeIntegral ||
       history.compacted_through_owner_event_sequence >= kMaximumSafeIntegral) {
-    throw LogicalSceneOwnerIntegrityError(
-        "logical-scene history watermarks cannot admit another record");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_logical_scene_history_watermarks_cannot_admit_another_record);
   }
   SceneTransactionStoreState state{
       replay_projection,
@@ -301,9 +295,7 @@ ReadSceneTransactionStoreState(const SceneStoreMemory &memory,
                   head_sequence ||
               (initialization.initial_baseline_request_digest.has_value() &&
                !initialization.initial_baseline_installed)) {
-            throw LogicalSceneOwnerIntegrityError(
-                "maintenance completion does not follow the authoritative "
-                "Scene head");
+            throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_maintenance_completion_does_not_follow_the_authoritative_scene_head);
           }
           state.active_projection = initialization.target;
           head = &initialization.authoritative_snapshot;
@@ -329,13 +321,10 @@ ReadSceneTransactionStoreState(const SceneStoreMemory &memory,
               SceneProjectionCommitStatusDTO::kFailedProjectionUncertain &&
           records.back().intent->transaction_sequence >
               history.recovered_through_transaction_sequence))) {
-      throw LogicalSceneOwnerIntegrityError(
-          "logical-scene history continues after an unresolved or "
-          "desynchronized transaction");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_logical_scene_history_continues_after_an_unresolved_or_desynchronized_transaction);
     }
     if (intent.transaction_sequence != expected_sequence) {
-      throw LogicalSceneOwnerIntegrityError(
-          "logical-scene transaction sequence is not contiguous");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_logical_scene_transaction_sequence_is_not_contiguous);
     }
     if (intent.required_projection_count > 256U ||
         intent.proposed.retained_bundle_id != intent.prior.retained_bundle_id ||
@@ -344,15 +333,13 @@ ReadSceneTransactionStoreState(const SceneStoreMemory &memory,
             intent.prior.scene_revision.scene_id ||
         intent.prior.scene_revision.scene_id !=
             bootstrap_snapshot.revision.scene_id) {
-      throw LogicalSceneOwnerIntegrityError(
-          "durable logical-scene transaction intent is invalid");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_durable_logical_scene_transaction_intent_is_invalid);
     }
     const auto projection_evidence = ReadProjectionEvidenceState(intent);
     const auto attempts = projection_evidence.attempt_count;
     const auto results = projection_evidence.result_count;
     if (attempts > intent.required_projection_count || results > attempts) {
-      throw LogicalSceneOwnerIntegrityError(
-          "logical-scene projection evidence cardinality is invalid");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_logical_scene_projection_evidence_cardinality_is_invalid);
     }
     const auto outcome = ReadOutcomeForRequest(memory, intent.request_key);
     if (!outcome.has_value()) {
@@ -369,12 +356,10 @@ ReadSceneTransactionStoreState(const SceneStoreMemory &memory,
           (outcome->projection_status !=
                SceneProjectionCommitStatusDTO::kFailedProjectionUncertain &&
            results != attempts)) {
-        throw LogicalSceneOwnerIntegrityError(
-            "logical-scene outcome does not match its durable intent");
+        throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_logical_scene_outcome_does_not_match_its_durable_intent);
       }
       if (outcome->success && attempts != intent.required_projection_count) {
-        throw LogicalSceneOwnerIntegrityError(
-            "successful scene outcome lacks complete projection evidence");
+        throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_successful_scene_outcome_lacks_complete_projection_evidence);
       }
       if ((outcome->success && !projection_evidence.all_results_committed &&
            attempts != 0U) ||
@@ -385,8 +370,7 @@ ReadSceneTransactionStoreState(const SceneStoreMemory &memory,
                SceneProjectionCommitStatusDTO::kFailedProjectionUncertain &&
            !projection_evidence.any_result_uncertain &&
            !projection_evidence.any_result_committed && results == attempts)) {
-        throw LogicalSceneOwnerIntegrityError(
-            "scene outcome contradicts its native projection evidence");
+        throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_outcome_contradicts_its_native_projection_evidence);
       }
       if (outcome->projection_status ==
           SceneProjectionCommitStatusDTO::kFailedProjectionUncertain) {
@@ -408,9 +392,7 @@ ReadSceneTransactionStoreState(const SceneStoreMemory &memory,
   }
   if (history.recovered_through_transaction_sequence >=
       state.next_transaction_sequence) {
-    throw LogicalSceneOwnerIntegrityError(
-        "logical-scene recovery watermark exceeds durable transaction "
-        "history");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_logical_scene_recovery_watermark_exceeds_durable_transaction_history);
   }
 
   std::vector<bool> transaction_event_seen(records.size(), false);
@@ -423,28 +405,23 @@ ReadSceneTransactionStoreState(const SceneStoreMemory &memory,
       continue;
     }
     if (history_sealed) {
-      throw LogicalSceneOwnerIntegrityError(
-          "logical-scene owner history continues after an unresolved or "
-          "desynchronized event");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_logical_scene_owner_history_continues_after_an_unresolved_or_desynchronized);
     }
     if (++resident_event_count > kMaximumLogicalSceneOwnerEvents ||
         expected_event_sequence > kMaximumSafeIntegral ||
         event.owner_event_sequence != expected_event_sequence) {
-      throw LogicalSceneOwnerIntegrityError(
-          "logical-scene owner event sequence is invalid");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_logical_scene_owner_event_sequence_is_invalid);
     }
     const auto sequence = event.transaction_sequence;
     if (sequence == 0U ||
         sequence <= history.compacted_through_transaction_sequence ||
         sequence >= expected_sequence) {
-      throw LogicalSceneOwnerIntegrityError(
-          "scene transaction owner event references an absent intent");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_transaction_owner_event_references_an_absent_intent);
     }
     const auto index = static_cast<std::size_t>(
         sequence - history.compacted_through_transaction_sequence - 1U);
     if (index >= records.size()) {
-      throw LogicalSceneOwnerIntegrityError(
-          "scene transaction owner event exceeds resident history");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_transaction_owner_event_exceeds_resident_history);
     }
     auto &record = records[index];
     const std::uint64_t committed_sequence =
@@ -453,8 +430,7 @@ ReadSceneTransactionStoreState(const SceneStoreMemory &memory,
             : 0U;
     if (transaction_event_seen[index] ||
         !apply_maintenance_until(record.intent->prior, committed_sequence)) {
-      throw LogicalSceneOwnerIntegrityError(
-          "scene transaction event does not follow the active composite");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_transaction_event_does_not_follow_the_active_composite);
     }
     transaction_event_seen[index] = true;
     if (!record.outcome.has_value()) {
@@ -465,8 +441,7 @@ ReadSceneTransactionStoreState(const SceneStoreMemory &memory,
       if (settled.has_value() &&
           intent.transaction_sequence == settled->transaction_sequence) {
         if (settled->snapshot.revision != intent.proposed.scene_revision) {
-          throw LogicalSceneOwnerIntegrityError(
-              "settled Scene head differs from its transaction");
+          throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_settled_scene_head_differs_from_its_transaction);
         }
         head = &settled->snapshot;
       } else if (settled.has_value() &&
@@ -474,8 +449,7 @@ ReadSceneTransactionStoreState(const SceneStoreMemory &memory,
         head = nullptr;
       } else {
         if (head == nullptr) {
-          throw LogicalSceneOwnerIntegrityError(
-              "recorded scene success has no known predecessor");
+          throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_recorded_scene_success_has_no_known_predecessor);
         }
         auto candidate = DeriveSceneCandidate(*head, intent);
         derived = std::move(candidate);
@@ -496,14 +470,12 @@ ReadSceneTransactionStoreState(const SceneStoreMemory &memory,
 
   for (std::size_t index = 0U; index < records.size(); ++index) {
     if (!transaction_event_seen[index]) {
-      throw LogicalSceneOwnerIntegrityError(
-          "logical-scene intent lacks its owner-order event");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_logical_scene_intent_lacks_its_owner_order_event);
     }
   }
   static_cast<void>(apply_maintenance_until(std::nullopt, 0U));
   if (head == nullptr) {
-    throw LogicalSceneOwnerIntegrityError(
-        "replayed Scene head is not the settled head");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_replayed_scene_head_is_not_the_settled_head);
   }
   if (head != replay_snapshot) {
     state.active_snapshot = *head;
@@ -521,8 +493,7 @@ ReadSceneTransactionStoreState(const SceneStoreMemory &memory,
            state.active_projection.scene_revision.revision_id &&
        durable_state.active_projection->scene_revision.content_hash !=
            state.active_projection.scene_revision.content_hash)) {
-    throw LogicalSceneOwnerIntegrityError(
-        "typed structural head disagrees with owner-event replay");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_typed_structural_head_disagrees_with_owner_event_replay);
   }
   return state;
 }
@@ -561,8 +532,7 @@ ResultFromStoredOutcome(const SceneStoreMemory &memory,
         return record.transaction_sequence == sequence;
       });
   if (intent == memory.transactions.end()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "scene result references an absent transaction intent");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_result_references_an_absent_transaction_intent);
   }
   SceneCommitResultDTO result{
       outcome.request_key,
@@ -575,8 +545,7 @@ ResultFromStoredOutcome(const SceneStoreMemory &memory,
       intent->update_status,
   };
   if (!result.presence_valid()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "stored scene outcome cannot form a valid public result");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_stored_scene_outcome_cannot_form_a_valid_public_result);
   }
   return result;
 }
@@ -646,8 +615,7 @@ FinalizationReceipt(const FinalizationColumns &row,
           accepted->target.scene_revision.content_hash.value() ||
       request_retained_bundle_id != candidate_retained_bundle_id ||
       request_graph_revision != candidate_graph_revision) {
-    throw LogicalSceneOwnerIntegrityError(
-        "stored finalization receipt does not match its accepted target");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_stored_finalization_receipt_does_not_match_its_accepted_target);
   }
   ValidateDigest(private_materialization_digest,
                  "stored private materialization digest");
@@ -676,8 +644,7 @@ FinalizationReceipt(const FinalizationColumns &row,
   if (!receipt.matches_bootstrap(accepted->bootstrap_id,
                                  accepted->bootstrap_generation,
                                  accepted->target)) {
-    throw LogicalSceneOwnerIntegrityError(
-        "stored finalization receipt is structurally invalid");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_stored_finalization_receipt_is_structurally_invalid);
   }
   return receipt;
 }
@@ -747,11 +714,11 @@ void ValidateCanonicalEmptyIntent(
   // execution-host process is infrastructure, not a native scene projection;
   // the structurally empty predecessor still has zero native bindings.
   if (!intent.execution_host_bindings.empty()) {
-    throw LogicalSceneOwnerConflictError(
-        "canonical-empty owner does not implement nonzero native bindings");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_canonical_empty_owner_does_not_implement_nonzero_native_bindings);
   }
   if (!intent.valid()) {
-    throw std::invalid_argument("projection bootstrap intent is invalid");
+    throw core::ProblemError("bootstrap_intent",
+                             core::ProblemKind::invalid_value);
   }
   ValidateBoundedIdentity(intent.bootstrap_id.value(), "bootstrap_id");
   static_cast<void>(CheckedSafeCounter(intent.bootstrap_generation.value(),
@@ -780,14 +747,11 @@ void ValidateCanonicalEmptyIntent(
           core::RetainedProductKind::kPlanningCollisionModel ||
       bundle.compiled_products.planning_collision_model.product_contract_id
           .empty()) {
-    throw LogicalSceneOwnerConflictError(
-        "bootstrap intent does not match the admitted canonical-empty "
-        "cell/bundle/graph envelope");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_bootstrap_intent_does_not_match_the_admitted_canonical_empty_cell);
   }
   if (graph.runtime_units.empty() !=
       bundle.compiled_products.runtime_unit_products.empty()) {
-    throw LogicalSceneOwnerConflictError(
-        "canonical-empty execution host declaration and product disagree");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_canonical_empty_execution_host_declaration_and_product_disagree);
   }
   if (!graph.runtime_units.empty()) {
     const auto &runtime = graph.runtime_units.front();
@@ -799,17 +763,14 @@ void ValidateCanonicalEmptyIntent(
         products.products.front().product_kind !=
             core::RetainedProductKind::kRuntimeUnitConfiguration ||
         products.products.front().product_contract_id.empty()) {
-      throw LogicalSceneOwnerConflictError(
-          "canonical-empty execution host envelope is incomplete");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_canonical_empty_execution_host_envelope_is_incomplete);
     }
   }
   const auto &viewer_model = *bundle.compiled_products.viewer_model;
   if (viewer_model.product_id.empty() ||
       viewer_model.product_kind != core::RetainedProductKind::kViewerModel ||
       viewer_model.product_contract_id.empty()) {
-    throw LogicalSceneOwnerConflictError(
-        "bootstrap intent does not match the fixed canonical-empty viewer "
-        "product envelope");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_bootstrap_intent_does_not_match_the_fixed_canonical_empty_viewer);
   }
   ValidateDigest(bundle.compiled_products.planning_collision_model
                      .product_contract_revision.value(),
@@ -855,8 +816,7 @@ MintAcceptedState(const ProjectionBootstrapIntentDTO &intent,
     if (!snapshot.canonical_empty_for(
             {target.scene_revision, fixed_query.cell_id}) ||
         !target.valid()) {
-      throw LogicalSceneOwnerIntegrityError(
-          "qualified codec did not produce an exact canonical-empty target");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_qualified_codec_did_not_produce_an_exact_canonical_empty_target);
     }
     return {
         intent.bootstrap_id,
@@ -868,7 +828,7 @@ MintAcceptedState(const ProjectionBootstrapIntentDTO &intent,
     throw;
   } catch (const std::exception &error) {
     throw LogicalSceneOwnerIntegrityError(
-        "cannot mint canonical-empty logical-scene identity: " +
+        core::ErrorReason::scene_cannot_mint_canonical_empty_logical_scene_identity,
         std::string(error.what()));
   }
 }
@@ -885,9 +845,7 @@ void ValidateFinalizeRequest(const ProjectionBootstrapFinalizeDTO &request,
       !request.publication_receipt.matches_bootstrap(
           accepted.bootstrap_id, accepted.bootstrap_generation,
           accepted.target)) {
-    throw LogicalSceneOwnerConflictError(
-        "Finalize does not carry the exact generation-one canonical-empty "
-        "publication receipt");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_finalize_does_not_carry_the_exact_generation_one_canonical_empty);
   }
   ValidateDigest(request.publication_receipt.request
                      .private_materialization_content_digest.value(),
@@ -903,8 +861,7 @@ FinalizationRow(const ProjectionBootstrapFinalizeDTO &finalize) {
   const auto *transaction = std::get_if<BootstrapPublicationTransactionDTO>(
       &finalize.publication_receipt.request.transaction_ref);
   if (transaction == nullptr) {
-    throw LogicalSceneOwnerConflictError(
-        "canonical-empty Finalize receipt is not bootstrap-tagged");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_canonical_empty_finalize_receipt_is_not_bootstrap_tagged);
   }
   const auto &receipt = finalize.publication_receipt;
   const auto &publication_request = receipt.request;
@@ -1072,7 +1029,7 @@ ProjectionBootstrapFinalizeResultDTO
 FailedFinalizeResult(const ProjectionBootstrapFinalizeDTO &request,
                      const AcceptedState &accepted,
                      const ProjectionBootstrapFinalizeResultState state,
-                     std::string code, std::string message) {
+                     ErrorDTO error) {
   ProjectionBootstrapFinalizeResultDTO result{
       request.bootstrap_id,
       request.bootstrap_generation,
@@ -1081,11 +1038,10 @@ FailedFinalizeResult(const ProjectionBootstrapFinalizeDTO &request,
       state,
       NoProjectionEvidence(accepted),
       std::nullopt,
-      ErrorDTO{std::move(code), std::move(message), {}},
+      std::move(error),
   };
   if (!result.presence_valid()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "cannot represent failed canonical-empty Finalize result");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_cannot_represent_failed_canonical_empty_finalize_result);
   }
   return result;
 }
@@ -1118,8 +1074,8 @@ ProjectionBootstrapPrerequisiteStatusDTO
 LogicalSceneOwner::ObserveProjectionBootstrapPrerequisites(
     const ProjectionBootstrapPrerequisiteQueryDTO &query) const {
   if (!query.valid()) {
-    throw std::invalid_argument(
-        "bootstrap prerequisite observation query is invalid");
+    throw core::ProblemError("bootstrap_prerequisite_query",
+                             core::ProblemKind::invalid_value);
   }
   std::lock_guard lock(impl_->mutex_);
   const auto state = impl_->ReadStateTransaction();
@@ -1131,11 +1087,7 @@ LogicalSceneOwner::ObserveProjectionBootstrapPrerequisites(
         !access.scene_writes_open,
         !access.projection_leases_open,
         std::nullopt,
-        ErrorDTO{
-            "projection_bootstrap_prerequisite_mismatch",
-            "query does not match this scene owner's fixed admitted cell",
-            {},
-        },
+        core::MakeError("projection_bootstrap_prerequisite_mismatch"),
     };
   }
   if (access.active_projection.has_value()) {
@@ -1145,11 +1097,7 @@ LogicalSceneOwner::ObserveProjectionBootstrapPrerequisites(
         !access.scene_writes_open,
         !access.projection_leases_open,
         access.active_projection,
-        ErrorDTO{
-            "conflicting_active_projection",
-            "the canonical-empty scene has already been finalized",
-            {},
-        },
+        core::MakeError("conflicting_active_projection"),
     };
   }
   ProjectionBootstrapPrerequisiteStatusDTO ready{
@@ -1158,8 +1106,7 @@ LogicalSceneOwner::ObserveProjectionBootstrapPrerequisites(
       std::nullopt, std::nullopt,
   };
   if (!ready.ready_for(query)) {
-    throw LogicalSceneOwnerIntegrityError(
-        "cannot represent command-fenced bootstrap prerequisites");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_cannot_represent_command_fenced_bootstrap_prerequisites);
   }
   return ready;
 }
@@ -1175,9 +1122,7 @@ LogicalSceneOwner::BeginProjectionBootstrap(
   if (state.accepted.has_value()) {
     if (state.accepted->bootstrap_id != intent.bootstrap_id ||
         state.accepted->bootstrap_generation != intent.bootstrap_generation) {
-      throw LogicalSceneOwnerConflictError(
-          "a different canonical-empty bootstrap already owns this scene "
-          "lineage");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_a_different_canonical_empty_bootstrap_already_owns_this_scene_lineage);
     }
     return AcceptedResult(*state.accepted);
   }
@@ -1186,8 +1131,7 @@ LogicalSceneOwner::BeginProjectionBootstrap(
       AccessStatus(state).scene_writes_open ||
       AccessStatus(state).projection_leases_open ||
       AccessStatus(state).active_projection.has_value()) {
-    throw LogicalSceneOwnerConflictError(
-        "Begin atomic prerequisite recheck is not command-fenced empty");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_begin_atomic_prerequisite_recheck_is_not_command_fenced_empty);
   }
   const auto accepted = MintAcceptedState(intent, impl_->fixed_query_);
   impl_->memory_.accepted = accepted;
@@ -1198,7 +1142,8 @@ ProjectionBootstrapRebuildResultDTO
 LogicalSceneOwner::RebuildProjectionBootstrap(
     const ProjectionBootstrapRebuildRequestDTO &request) {
   if (!request.valid()) {
-    throw std::invalid_argument("bootstrap Rebuild request is invalid");
+    throw core::ProblemError("bootstrap_rebuild_request",
+                             core::ProblemKind::invalid_value);
   }
   std::lock_guard lock(impl_->mutex_);
   impl_->InvalidateSceneCommitState();
@@ -1207,8 +1152,7 @@ LogicalSceneOwner::RebuildProjectionBootstrap(
       request.bootstrap_id != state.accepted->bootstrap_id ||
       request.bootstrap_generation != state.accepted->bootstrap_generation ||
       request.canonical_empty_target != state.accepted->target) {
-    throw LogicalSceneOwnerConflictError(
-        "Rebuild does not match the exact durable Begin acceptance");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_rebuild_does_not_match_the_exact_durable_begin_acceptance);
   }
   const auto evidence = NoProjectionEvidence(*state.accepted);
   ProjectionBootstrapRebuildResultDTO result{
@@ -1221,8 +1165,7 @@ LogicalSceneOwner::RebuildProjectionBootstrap(
   };
   if (!result.presence_valid() || !evidence.rebuild_results.empty() ||
       !evidence.candidate_aggregate_health.native_projection_health.empty()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "cannot represent exact healthy zero-native Rebuild evidence");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_cannot_represent_exact_healthy_zero_native_rebuild_evidence);
   }
   impl_->memory_.rebuilt = true;
   return result;
@@ -1232,7 +1175,8 @@ ProjectionBootstrapStatusDTO
 LogicalSceneOwner::ProjectionBootstrapStatus(
     const ProjectionBootstrapStatusQueryDTO &query) const {
   if (!query.valid()) {
-    throw std::invalid_argument("bootstrap status query is invalid");
+    throw core::ProblemError("bootstrap_status_query",
+                             core::ProblemKind::invalid_value);
   }
   ValidateBoundedIdentity(query.bootstrap_id.value(), "bootstrap_id");
   static_cast<void>(CheckedSafeCounter(query.bootstrap_generation.value(),
@@ -1241,8 +1185,7 @@ LogicalSceneOwner::ProjectionBootstrapStatus(
   auto result =
       StatusResult(impl_->ReadSceneCommitState().durable_state, query);
   if (!result.presence_valid()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "durable state cannot form a valid bootstrap status");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_durable_state_cannot_form_a_valid_bootstrap_status);
   }
   return result;
 }
@@ -1251,20 +1194,19 @@ ProjectionBootstrapFinalizeResultDTO
 LogicalSceneOwner::FinalizeProjectionBootstrap(
     const ProjectionBootstrapFinalizeDTO &request) {
   if (!request.valid()) {
-    throw std::invalid_argument("bootstrap Finalize request is invalid");
+    throw core::ProblemError("bootstrap_finalize_request",
+                             core::ProblemKind::invalid_value);
   }
   std::lock_guard lock(impl_->mutex_);
   impl_->InvalidateSceneCommitState();
   auto state = impl_->ReadStateTransaction();
   if (!state.accepted.has_value() || !state.rebuilt) {
-    throw LogicalSceneOwnerConflictError(
-        "Finalize requires the exact durable zero-native Rebuild evidence");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_finalize_requires_the_exact_durable_zero_native_rebuild_evidence);
   }
   ValidateFinalizeRequest(request, *state.accepted);
   if (state.finalization_receipt.has_value()) {
     if (*state.finalization_receipt != request.publication_receipt) {
-      throw LogicalSceneOwnerConflictError(
-          "Finalize replay carries a different publication receipt");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_finalize_replay_carries_a_different_publication_receipt);
     }
     ProjectionBootstrapFinalizeResultDTO replay{
         state.accepted->bootstrap_id,
@@ -1277,8 +1219,7 @@ LogicalSceneOwner::FinalizeProjectionBootstrap(
         std::nullopt,
     };
     if (!replay.presence_valid()) {
-      throw LogicalSceneOwnerIntegrityError(
-          "durable Finalize replay is invalid");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_durable_finalize_replay_is_invalid);
     }
     return replay;
   }
@@ -1288,17 +1229,11 @@ LogicalSceneOwner::FinalizeProjectionBootstrap(
       return impl_->publication_reader_.ReadActiveBundlePublication(
           request.publication_receipt.publication_generation);
     } catch (const std::exception &error) {
-      return core::Result<ActiveBundlePublicationReceiptDTO>::Err(ErrorDTO{
-          "active_bundle_publication_read_uncertain",
-          error.what(),
-          {},
-      });
+      return core::Result<ActiveBundlePublicationReceiptDTO>::Err(core::CauseOf(
+          error, "active_bundle_publication_read_uncertain", "scene"));
     } catch (...) {
-      return core::Result<ActiveBundlePublicationReceiptDTO>::Err(ErrorDTO{
-          "active_bundle_publication_read_uncertain",
-          "publication reader threw a non-standard exception",
-          {},
-      });
+      return core::Result<ActiveBundlePublicationReceiptDTO>::Err(
+          core::MakeError("active_bundle_publication_read_uncertain"));
     }
   }();
   if (!durable.ok()) {
@@ -1318,25 +1253,19 @@ LogicalSceneOwner::FinalizeProjectionBootstrap(
         uncertain
             ? ProjectionBootstrapFinalizeResultState::kFailedProjectionUncertain
             : ProjectionBootstrapFinalizeResultState::kStale,
-        uncertain ? "active_bundle_publication_read_uncertain"
-                  : "active_bundle_publication_not_current",
-        uncertain ? "the current publication head could not be read "
-                    "authoritatively"
-                  : "the requested publication generation is not the current "
-                    "durable head");
+        uncertain ? core::MakeError("active_bundle_publication_read_uncertain")
+                  : core::MakeError("active_bundle_publication_not_current"));
   }
   if (durable.value() != request.publication_receipt) {
     return FailedFinalizeResult(
         request, *state.accepted,
         ProjectionBootstrapFinalizeResultState::kStale,
-        "active_bundle_publication_receipt_mismatch",
-        "the independently reread current receipt is not byte-equivalent");
+        core::MakeError("active_bundle_publication_receipt_mismatch"));
   }
 
   state = ReadCompleteDurableState(impl_->memory_);
   if (!state.accepted.has_value() || !state.rebuilt) {
-    throw LogicalSceneOwnerIntegrityError(
-        "durable bootstrap state changed before Finalize commit");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_durable_bootstrap_state_changed_before_finalize_commit);
   }
   ValidateFinalizeRequest(request, *state.accepted);
   const bool recorded = state.finalization_receipt.has_value();
@@ -1346,8 +1275,7 @@ LogicalSceneOwner::FinalizeProjectionBootstrap(
         FinalizationRow(request), state.accepted, state.rebuilt);
   }
   if (*state.finalization_receipt != request.publication_receipt) {
-    throw LogicalSceneOwnerIntegrityError(
-        "Finalize receipt was not recorded exactly");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_finalize_receipt_was_not_recorded_exactly);
   }
   if (!recorded) {
     impl_->memory_.finalization_receipt = state.finalization_receipt;
@@ -1364,8 +1292,7 @@ LogicalSceneOwner::FinalizeProjectionBootstrap(
       std::nullopt,
   };
   if (!result.presence_valid()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "durable Finalize state cannot form a valid result");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_durable_finalize_state_cannot_form_a_valid_result);
   }
   return result;
 }
@@ -1380,8 +1307,7 @@ std::optional<SceneCommitResultDTO> LogicalSceneOwner::ReadCommitResult(
   if (!result.has_value())
     return std::nullopt;
   if (result->request_digest != digest)
-    throw LogicalSceneOwnerConflictError(
-        "scene result lookup changed the exact request");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_result_lookup_changed_the_exact_request);
   return ResultFromStoredOutcome(impl_->memory_, *result,
                                  core::RequestReplayStatusDTO::kReplayedExact);
 }
@@ -1430,8 +1356,7 @@ LogicalSceneOwner::VerifyIntegrity() const {
       report.owner_event_count < 0 ||
       report.owner_event_count >
           static_cast<std::int64_t>(kMaximumLogicalSceneOwnerEvents)) {
-    throw LogicalSceneOwnerIntegrityError(
-        "logical-scene integrity report violates fixed row bounds");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_logical_scene_integrity_report_violates_fixed_row_bounds);
   }
   return report;
 }

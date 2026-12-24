@@ -54,6 +54,7 @@ export function ScenarioActionControls({
   authoringAdmissionAllowed = null,
   authoringCause = null,
   initialScene = null,
+  carriedParts = [],
 }: {
   program: ProgramWorkspaceController;
   deployment: DeploymentWorkspaceController;
@@ -67,6 +68,8 @@ export function ScenarioActionControls({
   authoringCause?: AuthoringUnavailableCause | null;
   /** Offers Reload initial scene with an Apply or Revert. */
   initialScene?: InitialSceneReloadController | null;
+  /** Parts attached in the live Scene, named where an Apply removes them. */
+  carriedParts?: readonly CarriedPart[];
 }) {
   const authoringAdmissionTooltip = useAuthoringAdmissionTooltip();
   const [action, setAction] = useState<ScenarioAction | null>(null);
@@ -118,8 +121,9 @@ export function ScenarioActionControls({
   const deploymentApplyCommon = deploymentBusyReason ?? (resetApply === null || !resetApply.runExists
     ? deployment.documentUnavailableReason
     : deploymentResetsRun ? resetApply.unavailableReason('deployment') : deployment.mutationUnavailableReason);
-  // A Deployment Apply carries the Program Draft, which must be complete.
-  const programIncomplete = programWorkspace?.draft.program === null
+  // A Deployment Apply carries the Program Draft, which must be empty or
+  // complete; the backend reports which Drafts it can apply.
+  const programIncomplete = programWorkspace?.applicability.applyReady === false
     ? programWorkspace.draft.diagnostics[0]?.message ?? 'Complete the Program Draft before Apply.'
     : null;
   const deploymentReasons = {
@@ -184,6 +188,8 @@ export function ScenarioActionControls({
   };
   const appliedProgram = runtime.state.applied?.program ?? null;
   const draftProgram = programWorkspace?.draft.program ?? null;
+  // Applying an empty Program leaves the cell without one.
+  const emptyProgram = draftProgram === null && programWorkspace?.applicability.applyReady === true;
   const reloadOffered = initialScene !== null && initialSceneReloadOffered({
     action,
     target: action === null ? null : routes[action].target,
@@ -233,7 +239,9 @@ export function ScenarioActionControls({
     deployment.cancelApplyConfirmation();
   };
   const previewAction = reverting ? 'revert' : 'apply';
-  const previewReloadOffered = initialScene !== null && initialSceneReloadOffered({
+  // An Apply without a Program empties the Scene itself: nothing to reload.
+  const clearsScene = !reverting && emptyProgram;
+  const previewReloadOffered = !clearsScene && initialScene !== null && initialSceneReloadOffered({
     action: previewAction,
     target: 'deployment',
     draftProgram,
@@ -353,6 +361,7 @@ export function ScenarioActionControls({
                 <span>{programWorkspace?.applicability.unavailableReason?.message}</span>
               </div>
             )}
+            {routes.apply.target === 'program' && emptyProgram && <EmptyProgramWarning />}
             {reloadOffered && (
               <ReloadInitialSceneOption
                 action="apply" resetsRun={resetsRun} checked={reloadScene} onChange={setReloadScene}
@@ -385,6 +394,7 @@ export function ScenarioActionControls({
             {preview === null
               ? <p className="inline-message severity-info" role="status">Previewing impact…</p>
               : <ApplyImpact preview={preview} />}
+            {preview !== null && clearsScene && <EmptyProgramWarning clearsScene carriedParts={carriedParts} />}
             {previewReloadOffered && (
               <ReloadInitialSceneOption
                 action={previewAction} resetsRun={previewResetsRun} checked={reloadScene} onChange={setReloadScene}
@@ -410,6 +420,41 @@ export function ScenarioActionControls({
         </OverlayPanel>
       )}
     </>
+  );
+}
+
+/** A part attached in the live Scene, and the component carrying it. */
+export interface CarriedPart {
+  sceneResourceId: string;
+  componentId: string;
+}
+
+/**
+ * What applying an empty Program removes. A Deployment Apply also empties the
+ * Scene, as New does; a Program-only Apply keeps it.
+ */
+export function EmptyProgramWarning({
+  clearsScene = false,
+  carriedParts = [],
+}: {
+  clearsScene?: boolean;
+  carriedParts?: readonly CarriedPart[];
+}) {
+  return (
+    <div className="inline-message severity-warning" role="alert">
+      <p>
+        The Program Draft is empty: the applied Program is removed, and Execute
+        is unavailable until a Program is applied.
+        {clearsScene ? ' Every object is removed from the Scene.' : ' The Scene does not change.'}
+      </p>
+      {clearsScene && carriedParts.length > 0 && (
+        <p>
+          Attached parts are detached and removed:{' '}
+          {carriedParts.map((part) => `${part.sceneResourceId} (on ${part.componentId})`).join(', ')}.
+          {' '}Physically held parts may remain; account for them.
+        </p>
+      )}
+    </div>
   );
 }
 

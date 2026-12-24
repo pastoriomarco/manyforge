@@ -86,6 +86,7 @@ from .cell_layout import (
     CellLayoutError,
     portable_path_identity,
 )
+from manyforge_headless_api.error_render import render_token
 from . import run_session
 
 # Kept top-level entries of a cell root besides the session entries.
@@ -158,6 +159,9 @@ class NativeLauncherConfig:
     # The disk limits (their starting values): pruning, the start floor and
     # the floor passed to the Headless API.
     disk_limits: run_session.DiskLimits = run_session.DiskLimits()
+    # Additional browser client origins (site setting `client_origins`); none
+    # by default.
+    client_origins: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         path_fields = (
@@ -304,10 +308,6 @@ class NativeLauncherConfig:
         return self.current_root / "application-processes.json"
 
     @property
-    def program_cycle_journal(self) -> Path:
-        return self.current_root / "program-cycle.sqlite3"
-
-    @property
     def artifact_root(self) -> Path:
         return self.current_root / "artifacts"
 
@@ -450,12 +450,6 @@ def native_commands(
             # assistant's bridge reads Headless and calls back into Composer.
             "MANYFORGE_COMPOSER_URL": f"http://127.0.0.1:{SERVICE_PORTS['composer']}",
             "MANYFORGE_HEADLESS_API_URL": config.headless_url.rstrip("/"),
-            # Motion-trace snapshots for the debug export, in the execution
-            # host's capped store (5 MiB each, 64 MiB in total, oldest first)
-            # below this run's folder, as the development workbench keeps
-            # them; set it empty for traces inline. Headless reads it too.
-            "MANYFORGE_MOTION_TRACE_DIR": os.environ.get(
-                "MANYFORGE_MOTION_TRACE_DIR", str(config.current_root / "motion-traces")),
         },
         config.source_root,
     )
@@ -525,8 +519,6 @@ def native_commands(
         str(config.manager_run_root),
         "--execution-run-root",
         str(config.execution_run_root),
-        "--cycle-journal-path",
-        str(config.program_cycle_journal),
         "--persistent-key-register-directory",
         str(config.persistent_key_register_directory),
         "--manager-liveness-socket",
@@ -577,6 +569,8 @@ def native_commands(
         # Composer installation settings are saved data: data/composer/ (F1).
         "MANYFORGE_STATE_DIR": str(config.data_root),
     }
+    if config.client_origins:
+        composer_environment["MANYFORGE_CLIENT_ORIGINS"] = ",".join(config.client_origins)
 
     def journaled(component_id: str, argv: Sequence[str]) -> tuple[str, ...]:
         return tuple(_journal_command(config.instance_id, component_id, argv)[0])
@@ -1546,9 +1540,10 @@ class NativeLauncher:
             raise ValueError("owner response must be a JSON object")
         return value
 
-    def _program_runner_health(self) -> dict[str, Any]:
+    def _program_runner_health(self, application_start_id: str) -> dict[str, Any]:
         """The runner's health over its command socket in the Manager run
-        root (through ``manyforge_headless_py``, as Headless reaches it)."""
+        root (through ``manyforge_headless_py``, as Headless reaches it); its
+        Hello names ``application_start_id``, the one Headless reports."""
 
         try:
             from manyforge_headless_api.program_runner_client import (
@@ -1557,7 +1552,9 @@ class NativeLauncher:
             )
 
             return ProgramRunnerClient(
-                self.config.manager_run_root, timeout_seconds=2.0
+                self.config.manager_run_root,
+                application_start_id=application_start_id,
+                timeout_seconds=2.0,
             ).health()
         except ImportError as error:
             raise ValueError(f"Program runner link is unavailable: {error}") from error
@@ -1582,9 +1579,19 @@ class NativeLauncher:
             }
         headless_url = f"{endpoint_urls.get(ServiceKind.HEADLESS, self.config.headless_url)}api/health"
         composer_url = f"{endpoint_urls.get(ServiceKind.COMPOSER, self.config.composer_url)}api/health"
+        # Headless first: its health names the application start, which the
+        # Program runner's Hello carries (OD-516 (1)); the runner is probed
+        # only after Headless answered with it.
+        application_start_id: str | None = None
+
+        def runner() -> dict[str, Any]:
+            if application_start_id is None:
+                raise ValueError("Headless has not reported the application start yet")
+            return self._program_runner_health(application_start_id)
+
         endpoints: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
             ("headless", lambda: self._response(headless_url)),
-            ("program_runner", self._program_runner_health),
+            ("program_runner", runner),
             ("composer", lambda: self._response(composer_url)),
         )
         rows: list[ReadinessObservation] = []
@@ -1595,6 +1602,8 @@ class NativeLauncher:
             try:
                 payload = read()
                 if component == "headless":
+                    if isinstance(payload.get("application_start_id"), str):
+                        application_start_id = payload["application_start_id"]
                     ready = payload.get("status") == "ready" and payload.get("headless_projection_ready") is True
                     schema = "manyforge.headless_health.v1"
                 elif component == "program_runner":
@@ -1911,7 +1920,8 @@ class NativeLauncher:
         configuration: LaunchConfiguration,
         on_ready: Callable[[LaunchInstanceStatus], None] | None,
     ) -> LaunchInstanceStatus:
-        self._prepare_disk()
+        removed = run_session.RemovedFiles()
+        self._prepare_disk(removed)
         self._prepare_program_workspace()
         existing = self.store.read()
         if existing is not None:
@@ -2048,6 +2058,7 @@ class NativeLauncher:
             try:
                 marker = run_session.claim_selected(root, run_session.prepare_session(
                     root, uuid.uuid4().hex, lock_fd=root_fd, stable_entries=_CELL_ROOT_ENTRIES,
+                    removed=removed,
                 ))
             except (OSError, ValueError) as error:
                 # The instance folder names the disk; an OS text alone may not.
@@ -2068,6 +2079,8 @@ class NativeLauncher:
             )
             write_application_processes(self.config.application_processes_document, processes)
             exit_status: int | None = None
+            start_failure: dict[str, Any] | None = None
+            removed = run_session.RemovedFiles()
             try:
                 self._write_live(configuration, LaunchInstanceState.STARTING)
                 try:
@@ -2098,14 +2111,18 @@ class NativeLauncher:
                         exit_code=70,
                         status=stopped,
                     ) from error
-                exit_status = self._wait_on_manager(configuration, on_ready, root_fd)
+                exit_status = self._wait_on_manager(configuration, on_ready, root_fd, removed)
+            except LauncherError as error:
+                start_failure = run_session.launch_failure(error.code, str(error))
+                raise
             finally:
                 # The session marker closes on every end, failed starts too.
                 # A failed write leaves the run "started": the next start
                 # treats it as ended uncleanly (OD-229).
                 try:
                     run_session.record_stopped(root, root_fd, marker, verified=exit_status == MANAGER_STOPPED,
-                                               manager_returncode=exit_status)
+                                               manager_returncode=exit_status,
+                                               failure=start_failure, removed=removed)
                 except OSError as error:
                     raise LauncherError(
                         "run_end_not_recorded", f"{root}: {error}"[:1024], exit_code=71,
@@ -2133,13 +2150,13 @@ class NativeLauncher:
             raise LauncherError(failure.reason_code, str(failure.detail), exit_code=73, status=stopped)
         return stopped
 
-    def _prepare_disk(self) -> None:
+    def _prepare_disk(self, removed: run_session.RemovedFiles) -> None:
         """Before anything is written: prune ManyForge's own obsolete files, check the floor."""
 
         root = self.config.instance_root
         root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
         try:
-            run_session.prepare_disk(root, root_fd, self.config.disk_limits)
+            run_session.prepare_disk(root, root_fd, self.config.disk_limits, removed=removed)
         except run_session.DiskBelowFloor as error:
             raise LauncherError(error.code, str(error), exit_code=71) from error
         finally:
@@ -2150,6 +2167,7 @@ class NativeLauncher:
         configuration: LaunchConfiguration,
         on_ready: Callable[[LaunchInstanceStatus], None] | None,
         root_fd: int,
+        removed: run_session.RemovedFiles,
     ) -> int:
         """Wait on the Manager for its whole life; return its exit status.
 
@@ -2185,7 +2203,7 @@ class NativeLauncher:
                 if time.monotonic() >= next_prune:
                     next_prune = time.monotonic() + run_session.DISK_PRUNE_PERIOD_SECONDS
                     run_session.prune_while_running(
-                        self.config.instance_root, root_fd, self.config.disk_limits)
+                        self.config.instance_root, root_fd, self.config.disk_limits, removed=removed)
                 while signalled < stop_requests:
                     manager.send_signal(signal.SIGTERM)
                     signalled += 1
@@ -2295,13 +2313,7 @@ class NativeLauncher:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             return False
-        print(
-            f"stop: asked the Manager (pid {pid}) to stop the application; waiting "
-            "for it to end. Its log shows each step; a second stop request forces "
-            "the stop.",
-            file=sys.stderr,
-            flush=True,
-        )
+        print(render_token("stop_requested", pid=pid), file=sys.stderr, flush=True)
         return True
 
     def stop(self) -> LaunchInstanceStatus | None:

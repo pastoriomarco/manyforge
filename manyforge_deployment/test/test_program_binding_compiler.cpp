@@ -19,6 +19,7 @@
 #include <manyforge_core/types/capability_definition.hpp>
 #include <manyforge_core/types/component_type.hpp>
 #include <manyforge_core/types/program_contract.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/content_identity.hpp>
 #include <manyforge_deployment/initial_scene_projection.hpp>
 #include <manyforge_deployment/prepared_activation_repository.hpp>
@@ -59,7 +60,6 @@ using manyforge::deployment::ProgramBindingUnresolvedReason;
 using manyforge::deployment::FilesystemCatalogArtifactStore;
 using manyforge::deployment::FilesystemVerifiedRetainedBundleSource;
 using manyforge::deployment::FilesystemVerifiedRetainedModelMapSource;
-using manyforge::deployment::ProgramBindingCompilerError;
 using manyforge::deployment::resolve_runtime_program_target;
 using manyforge::deployment::RetainedBundle;
 using manyforge::deployment::RetainedModelMapQuery;
@@ -110,6 +110,19 @@ private:
   inline static std::atomic<std::uint64_t> sequence_{0U};
   std::filesystem::path path_;
 };
+
+/// Run `call` and assert it refuses with one typed problem.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path,
+                   const manyforge::core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal at " << path;
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind);
+  }
+}
 
 struct BindingCompilerContext final {
   std::shared_ptr<const RetainedBundle> bundle;
@@ -467,6 +480,152 @@ TEST(ProgramBindingCompilerTest, PlanningCapabilityAndTcpInventoryRemainAvailabl
   EXPECT_EQ(row.robot_tcps->back().entry.frame.frame_id.value(), "tcp");
 }
 
+TEST(ProgramBindingCompilerTest, ExchangeUsesRetainedOperationAndFieldIndices) {
+  namespace d = manyforge::deployment;
+  using Kind = manyforge::core::ProblemKind;
+  ScopedTrustedRoot root;
+  const auto add_device = [](CanonicalValue::Object &intent) {
+    auto components = std::find_if(intent.begin(), intent.end(),
+                                   [](const auto &row) { return row.first == "components"; });
+    if (components == intent.end()) throw std::logic_error("maintained deployment has no components");
+    auto rows = components->second.as_array();
+    constexpr std::string_view exchange_id = "inspection";
+    const auto position = std::lower_bound(rows.begin(), rows.end(), exchange_id,
+        [](const auto &row, std::string_view id) {
+          return row.find_object_member("component_id")->as_string() < id;
+        });
+    rows.insert(position, d::parse_strict_json_model_yaml(R"({
+      "active":true,"component_id":"inspection","component_profile_id":"data_exchange_v0",
+      "target_settings":{},"lane":"mock","lanes":{"mock":{"mock_results":{
+        "reset":[{"outcome":"completed","outputs":{}}],
+        "inspect":[{"outcome":"completed","outputs":{"ok":false}}],
+        "label":[{"outcome":"completed","outputs":{}}]}}},
+      "configuration":{"runtime_kind":"data_exchange","runtime_configuration":{"description":{
+        "interface":"manyforge.data_exchange.v1",
+        "device":{"vendor":"Example","model":"Inspection","adapter_version":"1.0.0"},
+        "operations":[
+          {"name":"reset","stop":"atomic","inputs":[],"outputs":[],"errors":[]},
+          {"name":"inspect","stop":"cancellable","errors":[],
+           "inputs":[{"key":"trigger","type":"bool","presence":"required"},
+                     {"key":"light-mode","type":"bool","presence":"omittable"}],
+           "outputs":[{"key":"serial","type":"int64","presence":"omittable"},
+                      {"key":"ok","type":"bool","presence":"required"},
+                      {"key":"vendor.position","type":"int64","presence":"omittable",
+                       "min":-9007199254740991,"max":9007199254740991}]},
+          {"name":"label","stop":"atomic","errors":[],
+           "inputs":[{"key":"tag","type":"string","presence":"omittable","max_length":4096}],
+           "outputs":[{"key":"text","type":"string","presence":"omittable","max_length":4097}]}
+        ]}}}})").root());
+    components->second = CanonicalValue(std::move(rows));
+  };
+  const auto product = d::test::MaterializeMaintainedInterruptDeployment(
+      root.path(), d::parse_strict_json_model_yaml(R"({"interrupt_rules":[]})").root(),
+      "examples/mock_lite6_pick_and_place.scenario", add_device);
+  ASSERT_TRUE(product.bundle);
+  ASSERT_TRUE(product.model_map);
+  FilesystemCatalogArtifactStore catalog(root.path());
+  const auto program_for = [&](std::string_view parameters, std::string_view value_sources) {
+    d::test::ProgramOptions options;
+    options.catalog_content_version = product.bundle->value().catalogs.node_environment.content_version;
+    auto fields = d::test::make_program_root(options).as_object();
+    for (auto &[key, value] : fields) {
+      if (key != "tree") continue;
+      auto node = CanonicalValue::Object{
+          {"instance_id", CanonicalValue("check")}, {"node_id", CanonicalValue("data.exchange")},
+          {"children", CanonicalValue(CanonicalValue::Array{})},
+          {"parameters", d::parse_strict_json_model_yaml(parameters).root()}};
+      if (!value_sources.empty())
+        node.emplace_back("value_sources", d::parse_strict_json_model_yaml(value_sources).root());
+      value = CanonicalValue(std::move(node));
+    }
+    fields.emplace_back("blackboard", d::parse_strict_json_model_yaml(R"({"namespaces":[],"keys":[
+      {"key":"count","type":"int64","access":"read_write","persistence":"run"},
+      {"key":"pass","type":"bool","access":"read_write","persistence":"run","initial":true},
+      {"key":"writeonly","type":"bool","access":"write","persistence":"run"},
+      {"key":"readonly","type":"bool","access":"read","persistence":"run","initial":false}]})").root());
+    return d::test::with_program_revision(d::normalize_program_authoring(CanonicalValue(std::move(fields))));
+  };
+  const auto compile = [&](std::string_view parameters, std::string_view value_sources = {}) {
+    const auto bytes = canonical_json(program_for(parameters, value_sources));
+    const auto contract = verify_program_binding_contract(bytes, *product.bundle, *product.model_map, catalog);
+    return compile_program_binding(*contract, *product.bundle, *product.model_map, catalog);
+  };
+  const auto check_draft = [&](std::string_view parameters, std::string_view value_sources = {}) {
+    auto fields = program_for(parameters, value_sources).as_object();
+    for (auto &[key, value] : fields) {
+      if (key != "tree") continue;
+      key = "forest";
+      value = CanonicalValue(CanonicalValue::Array{value});
+      break;
+    }
+    return d::validate_program_references(CanonicalValue(std::move(fields)), true,
+        *product.bundle, product.model_map, catalog, nullptr, /*check_exchange_bindings=*/true);
+  };
+  const auto binding = compile(
+      R"({"target":"inspection","operation":"inspect","inputs":{"trigger":false},"outputs":{"ok":"pass"}})");
+  ASSERT_TRUE(binding);
+  // The device is bound by its operation, without a robot command target.
+  EXPECT_TRUE(binding->value().target_bindings.empty());
+  const auto &rows = binding->value().data_exchange_bindings;
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows.front(), (manyforge::core::ProgramDataExchangeBindingDTO{
+      "check", "inspection", "inspect", 1U, true, {{"trigger", 0U, "bool"}},
+      {{1U, "pass", "bool"}}, 3U, 0U}));
+  constexpr std::string_view write_only =
+      R"({"target":"inspection","operation":"inspect","inputs":{"trigger":false},"outputs":{"ok":"writeonly"}})";
+  const auto write_only_binding = compile(write_only);
+  ASSERT_TRUE(write_only_binding);
+  ASSERT_EQ(write_only_binding->value().data_exchange_bindings.size(), 1U);
+  EXPECT_EQ(write_only_binding->value().data_exchange_bindings.front().outputs,
+            (std::vector<manyforge::core::ProgramDataExchangeOutputDTO>{{1U, "writeonly", "bool"}}));
+  EXPECT_TRUE(check_draft(write_only).empty());
+  const auto mapped = compile(
+      R"({"target":"inspection","operation":"inspect","inputs":{"trigger":true},"outputs":{"vendor.position":"count"}})",
+      R"({"inputs.light-mode":{"kind":"blackboard_key","reference":"pass"}})");
+  ASSERT_TRUE(mapped);
+  const auto& mapped_rows = mapped->value().data_exchange_bindings;
+  ASSERT_EQ(mapped_rows.size(), 1U);
+  EXPECT_EQ(mapped_rows.front().inputs, (std::vector<manyforge::core::ProgramDataExchangeInputDTO>{
+      {"trigger", 0U, "bool"}, {"light-mode", 1U, "bool"}}));
+  EXPECT_EQ(mapped_rows.front().outputs, (std::vector<manyforge::core::ProgramDataExchangeOutputDTO>{
+      {2U, "count", "int64"}}));
+  auto unbounded = mapped->value();
+  unbounded.data_exchange_bindings.front().outputs.front().index = 0U;
+  const auto sealed_unbounded =
+      d::detail::ProgramBindingConstructionAuthority::seal(std::move(unbounded));
+  ExpectProblem([&] {
+    (void)d::reload_verified_program_binding(sealed_unbounded->canonical_bytes(), *product.bundle,
+                                             *product.model_map, catalog);
+  }, "program_binding.data_exchange_bindings.outputs", Kind::out_of_range);
+  const auto refuses = [&](std::string_view parameters, std::string_view path, Kind kind,
+                           std::string_view value_sources = {}) {
+    ExpectProblem([&] { (void)compile(parameters, value_sources); }, path, kind);
+    ExpectProblem([&] { (void)check_draft(parameters, value_sources); }, path, kind);
+  };
+  refuses(R"({"target":"missing_device","operation":"inspect","inputs":{},"outputs":{}})",
+          "program.tree.check.parameters.target", Kind::unknown_reference);
+  refuses(R"({"target":"inspection","operation":"unknown","inputs":{},"outputs":{}})",
+          "program.tree.check.parameters.operation", Kind::unknown_reference);
+  refuses(R"({"target":"inspection","operation":"inspect","inputs":{},"outputs":{"ok":"pass"}})",
+          "program.tree.check.parameters.inputs.trigger", Kind::missing);
+  refuses(R"({"target":"inspection","operation":"inspect","inputs":{"trigger":true},"outputs":{"serial":"pass"}})",
+          "program.tree.check.parameters.outputs.serial", Kind::wrong_type);
+  refuses(R"({"target":"inspection","operation":"inspect","inputs":{"trigger":true},"outputs":{"serial":"count"}})",
+          "program.tree.check.parameters.outputs.serial", Kind::out_of_range);
+  refuses(R"({"target":"inspection","operation":"inspect","inputs":{"trigger":true,"other":false},"outputs":{}})",
+          "program.tree.check.parameters.inputs", Kind::unknown_member);
+  refuses(R"({"target":"inspection","operation":"inspect","inputs":{"trigger":true,"light-mode":false},"outputs":{}})",
+          "program.tree.check.parameters.inputs.light-mode", Kind::duplicate,
+          R"({"inputs.light-mode":{"kind":"blackboard_key","reference":"pass"}})");
+  refuses(R"({"target":"inspection","operation":"inspect","inputs":{"trigger":true},"outputs":{"ok":"readonly"}})",
+          "program.tree.check.parameters.outputs.ok", Kind::not_allowed);
+  // OD-642: a string field travels as a Program value text, at most 16 KiB
+  // (four bytes counted per character): `tag` (4096 characters, 16384 bytes)
+  // fits, `text` (4097, 16388) does not, mapped or not.
+  refuses(R"({"target":"inspection","operation":"label","inputs":{},"outputs":{}})",
+          "program.tree.check.parameters.outputs.text", Kind::too_large);
+}
+
 TEST(ProgramBindingCompilerTest, CopiesVerifiedNodePoliciesAndLeavesDirectControlEmpty) {
   ScopedTrustedRoot root;
   const auto context = make_maintained_motion_context(root.path());
@@ -484,6 +643,7 @@ TEST(ProgramBindingCompilerTest, CopiesVerifiedNodePoliciesAndLeavesDirectContro
       *context.bundle, context.model_map, catalog);
   ASSERT_NE(direct, nullptr);
   EXPECT_TRUE(direct->value().node_policies.empty());
+  EXPECT_TRUE(direct->value().data_exchange_bindings.empty());
 }
 
 TEST(ProgramBindingCompilerTest,
@@ -598,9 +758,16 @@ TEST(ProgramBindingCompilerTest, TargetFrameRolesBindTheTargetsOwnRow) {
       "foreign_tcp_frame";
   const auto resealed = manyforge::deployment::detail::
       ProgramBindingConstructionAuthority::seal(std::move(forged));
-  EXPECT_THROW(static_cast<void>(manyforge::deployment::reload_verified_program_binding(
-                   resealed->canonical_bytes(), *context.bundle, context.model_map, catalog_store)),
-               manyforge::deployment::ProgramBindingError);
+  try {
+    static_cast<void>(manyforge::deployment::reload_verified_program_binding(
+        resealed->canonical_bytes(), *context.bundle, context.model_map,
+        catalog_store));
+    ADD_FAILURE() << "a forged robot TCP was accepted";
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "target_bindings.robot_tcps");
+    EXPECT_EQ(error.problem().problem,
+              manyforge::core::ProblemKind::mismatch);
+  }
   const auto &frames = direct->value().target_bindings.front().frame_references;
   std::vector<std::string> roles;
   for (const auto &frame : frames) {
@@ -933,18 +1100,29 @@ TEST(ProgramBindingCompilerTest,
       make_ros_motion_context(root.path());
   FilesystemCatalogArtifactStore catalog_store(root.path());
 
-  EXPECT_THROW(
-      static_cast<void>(compile_direct_control_motion_program_binding(
-          manyforge::core::ControllableComponentId("missing_component"),
-          manyforge::core::CommandTargetId(std::string(kLite6ArmTargetId)),
-          *context.bundle, context.model_map, catalog_store)),
-      ProgramBindingCompilerError);
-  EXPECT_THROW(static_cast<void>(compile_direct_control_motion_program_binding(
-                   manyforge::core::ControllableComponentId(
-                       std::string(kLite6ControllableComponentId)),
-                   manyforge::core::CommandTargetId("missing_target"),
-                   *context.bundle, context.model_map, catalog_store)),
-               ProgramBindingCompilerError);
+  try {
+    static_cast<void>(compile_direct_control_motion_program_binding(
+        manyforge::core::ControllableComponentId("missing_component"),
+        manyforge::core::CommandTargetId(std::string(kLite6ArmTargetId)),
+        *context.bundle, context.model_map, catalog_store));
+    ADD_FAILURE() << "a missing component was accepted";
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "program_binding");
+    EXPECT_EQ(error.problem().problem, manyforge::core::ProblemKind::syntax);
+    EXPECT_FALSE(error.external_text().empty());
+  }
+  try {
+    static_cast<void>(compile_direct_control_motion_program_binding(
+        manyforge::core::ControllableComponentId(
+            std::string(kLite6ControllableComponentId)),
+        manyforge::core::CommandTargetId("missing_target"),
+        *context.bundle, context.model_map, catalog_store));
+    ADD_FAILURE() << "a missing command target was accepted";
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "program_binding");
+    EXPECT_EQ(error.problem().problem, manyforge::core::ProblemKind::syntax);
+    EXPECT_FALSE(error.external_text().empty());
+  }
 }
 
 TEST(ProgramBindingCompilerTest,
@@ -999,13 +1177,17 @@ TEST(ProgramBindingCompilerTest,
   const BindingCompilerContext context = make_context(root.path());
   FilesystemCatalogArtifactStore catalog_store(root.path());
 
-  EXPECT_THROW(
-      static_cast<void>(compile_direct_control_gripper_program_binding(
-          manyforge::core::ControllableComponentId(
-              std::string(kLite6ControllableComponentId)),
-          manyforge::core::CommandTargetId(std::string(kLite6ArmTargetId)),
-          *context.bundle, context.model_map, catalog_store)),
-      ProgramBindingCompilerError);
+  try {
+    static_cast<void>(compile_direct_control_gripper_program_binding(
+        manyforge::core::ControllableComponentId(
+            std::string(kLite6ControllableComponentId)),
+        manyforge::core::CommandTargetId(std::string(kLite6ArmTargetId)),
+        *context.bundle, context.model_map, catalog_store));
+    ADD_FAILURE() << "a non-gripper target was accepted";
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "capability_bindings");
+    EXPECT_EQ(error.problem().problem, manyforge::core::ProblemKind::missing);
+  }
 }
 
 TEST(ProgramBindingCompilerTest,
@@ -1047,13 +1229,17 @@ TEST(ProgramBindingCompilerTest, RejectsLegacyProgramBeforeBinding) {
   ScopedTrustedRoot root;
   const BindingCompilerContext context = make_context(root.path());
   try {
-    (void)verify_program_binding_contract(make_program_bytes(*context.bundle), *context.bundle);
+    (void)verify_program_binding_contract(make_program_bytes(*context.bundle),
+                                          *context.bundle);
     FAIL() << "v2 role-based Program must be refused before binding";
-  } catch (const manyforge::deployment::ProgramContractError &error) {
+  } catch (const manyforge::core::TypedError &error) {
     EXPECT_EQ(error.code(), "program_format_unsupported");
-    ASSERT_TRUE(error.unsupported_format());
-    EXPECT_EQ(error.unsupported_format()->actual_api_version, "manyforge.program.v2");
-    EXPECT_EQ(error.unsupported_format()->supported_api_version, "manyforge.program.v5");
+    const auto *details =
+        manyforge::core::DetailsOf<manyforge::link::ErrorDetailsLinkVersionT>(
+            error.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->actual_api_version, "manyforge.program.v2");
+    EXPECT_EQ(details->supported_api_version, "manyforge.program.v5");
   }
 }
 
@@ -1087,10 +1273,15 @@ TEST(ProgramBindingCompilerTest,
       manyforge::deployment::normalize_program_authoring(root_program));
   FilesystemCatalogArtifactStore catalog_store(root.path());
   const auto contract = verify_program_binding_contract(canonical_json(authored), *context.bundle, context.model_map, catalog_store);
-  EXPECT_THROW(static_cast<void>(compile_program_binding_outcome(
-                   *contract, *context.bundle,
-                   std::optional<VerifiedRetainedModelMap>{}, catalog_store)),
-               ProgramBindingCompilerError);
+  try {
+    static_cast<void>(compile_program_binding_outcome(
+        *contract, *context.bundle,
+        std::optional<VerifiedRetainedModelMap>{}, catalog_store));
+    ADD_FAILURE() << "a missing candidate model map was accepted";
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "retained_model_map");
+    EXPECT_EQ(error.problem().problem, manyforge::core::ProblemKind::mismatch);
+  }
 }
 
 TEST(ProgramBindingCompilerTest, DirectCapabilityProbeUsesTheBindingResolver) {
@@ -1139,9 +1330,14 @@ TEST(ProgramBindingCompilerTest, ReferenceCatalogRequiresRetainedIdentity) {
   EXPECT_TRUE(catalog.schema_types.is_object());
   EXPECT_FALSE(catalog.entries.empty());
   environment.catalog_id = "other_catalog";
-  EXPECT_THROW(static_cast<void>(
-                   manyforge::deployment::qualified_program_catalog(environment)),
-               manyforge::deployment::ProgramContractError);
+  try {
+    static_cast<void>(
+        manyforge::deployment::qualified_program_catalog(environment));
+    ADD_FAILURE() << "a foreign node catalog was accepted";
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "program.catalog");
+    EXPECT_EQ(error.problem().problem, manyforge::core::ProblemKind::mismatch);
+  }
 }
 
 TEST(ProgramBindingCompilerTest, MissingCandidateTargetIsRefusedBeforeCapture) {
@@ -1296,6 +1492,53 @@ TEST(ProgramBindingCompilerTest, AttachOnArmTargetAcceptsAMountedToolFrame) {
   EXPECT_EQ(unmounted.count("collision_body_not_mounted@attach"), 1U);
 }
 
+// OD-608: Check object lists each state once and names a carrier only when
+// carried is one of its states (as program.py).
+TEST(ProgramBindingCompilerTest, SceneCheckObjectStatesAreDistinctAndTargetNeedsCarried) {
+  namespace d = manyforge::deployment;
+  using Kind = manyforge::core::ProblemKind;
+  ScopedTrustedRoot root;
+  const auto product = d::test::MaterializeMaintainedInterruptDeployment(
+      root.path(), d::parse_strict_json_model_yaml(R"({"interrupt_rules":[]})").root(),
+      "examples/mock_lite6_pick_and_place.scenario");
+  ASSERT_TRUE(product.bundle);
+  ASSERT_TRUE(product.model_map);
+  FilesystemCatalogArtifactStore catalog(root.path());
+  const auto contract = [&](std::string_view parameters) {
+    d::test::ProgramOptions options;
+    options.catalog_content_version = product.bundle->value().catalogs.node_environment.content_version;
+    auto fields = d::test::make_program_root(options).as_object();
+    for (auto &[key, value] : fields) {
+      if (key != "tree") continue;
+      value = CanonicalValue(CanonicalValue::Object{
+          {"instance_id", CanonicalValue("check")}, {"node_id", CanonicalValue("scene.check_object")},
+          {"children", CanonicalValue(CanonicalValue::Array{})},
+          {"parameters", d::parse_strict_json_model_yaml(parameters).root()}});
+    }
+    // The checked resource is one the Program declares (a scene_resource
+    // reference to an undeclared id is scene_resource_missing).
+    fields.emplace_back("scene", d::parse_strict_json_model_yaml(
+        R"([{"scene_resource_id":"graspable","shape":{"type":"box","box_dimensions_m":[0.06,0.015,0.015]},)"
+        R"("pose":{"frame_ref":{"kind":"cell_frame"},"position_m":[0.18,-0.25,0.08],)"
+        R"("orientation":{"rpy_deg":[0.0,0.0,0.0]}}}])").root());
+    const auto bytes = canonical_json(d::test::with_program_revision(
+        d::normalize_program_authoring(CanonicalValue(std::move(fields)))));
+    return verify_program_binding_contract(bytes, *product.bundle, *product.model_map, catalog);
+  };
+  constexpr std::string_view carrier =
+      R"("target":{"component_id":"lite_gripper","command_target_id":"gripper"})";
+  EXPECT_NO_THROW((void)contract(R"({"scene_resource_id":"graspable","succeed_when":["absent","free"]})"));
+  EXPECT_NO_THROW((void)contract(
+      R"({"scene_resource_id":"graspable","succeed_when":["carried"],)" + std::string(carrier) + "}"));
+  ExpectProblem([&] {
+    (void)contract(R"({"scene_resource_id":"graspable","succeed_when":["free","free"]})");
+  }, "program.tree.check.parameters.succeed_when", Kind::duplicate);
+  ExpectProblem([&] {
+    (void)contract(
+        R"({"scene_resource_id":"graspable","succeed_when":["absent","free"],)" + std::string(carrier) + "}");
+  }, "program.tree.check.parameters.target", Kind::invalid_value);
+}
+
 // Gripper status reads the owner's command state: a valve-only pneumatic
 // gripper has one; one whose valves are mapped I/O writes has none.
 TEST(ProgramBindingCompilerTest, GripperStatusNeedsAnOwnerCommandState) {
@@ -1318,8 +1561,10 @@ TEST(ProgramBindingCompilerTest, MaintainedSignalAndProbeUseBuiltinInterruptCapa
       manyforge::deployment::test::maintained_activation_fixture_detail::Read(
           std::filesystem::path(MANYFORGE_WORKSPACE_ROOT) / std::filesystem::path(scenario) / "program.yaml")).root();
   FilesystemCatalogArtifactStore catalog(root.path());
+  std::vector<manyforge::deployment::ProgramReferenceNotice> notices;
   const auto diagnostics = manyforge::deployment::validate_program_references(
-      program, false, *product.bundle, product.model_map, catalog);
+      program, false, *product.bundle, product.model_map, catalog, &notices);
+  EXPECT_TRUE(notices.empty());
   for (const auto &diagnostic : diagnostics) {
     EXPECT_NE(diagnostic.code, "cell_capability_missing")
         << diagnostic.location.path << " " << canonical_json(diagnostic.payload);
@@ -1404,9 +1649,8 @@ TEST(ProgramBindingCompilerTest,
   try {
     (void)manyforge::deployment::test::make_pneumatic_program_contract(product, root.path(), 1U, 0U, "");
     FAIL() << "an empty direct target must be refused";
-  } catch (const manyforge::deployment::ProgramContractError &error) {
-    EXPECT_EQ(std::string(error.what()).find("reference-use collection is not yet available"),
-              std::string::npos);
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_FALSE(error.problem().path.empty());
   }
 }
 
@@ -1489,58 +1733,35 @@ TEST(ProgramBindingCompilerTest, ReadbackRejectsForgedNonExecutableOutcome) {
       "program_outcome", CanonicalValue(CanonicalValue::Object{
           {"kind", CanonicalValue("non_executable")}, {"outcome", value}}));
   const auto forged = manyforge::deployment::parse_prepared_activation_input(reidentify(forged_root));
-  EXPECT_THROW(manyforge::deployment::verify_prepared_program_outcome(forged),
-               manyforge::deployment::PreparedActivationInputError);
+  ExpectProblem([&] { (void)manyforge::deployment::verify_prepared_program_outcome(forged); },
+                "program_outcome", manyforge::core::ProblemKind::mismatch);
   ScopedTrustedRoot store;
   const manyforge::deployment::FilesystemPreparedActivationRepository repository(store.path());
   ASSERT_TRUE(repository.put_if_absent(honest));
   ASSERT_TRUE(repository.put_if_absent(forged));
   EXPECT_NE(repository.get_verified(honest.prepared_activation_id()), nullptr);
-  EXPECT_THROW(static_cast<void>(repository.get_verified(forged.prepared_activation_id())),
-               manyforge::deployment::PreparedActivationInputError);
+  ExpectProblem([&] { (void)repository.get_verified(forged.prepared_activation_id()); },
+                "program_outcome", manyforge::core::ProblemKind::mismatch);
 }
 
-TEST(ProgramBindingCompilerTest,
-     PreparedActivationStoreKeepsOnlyTheMostRecentlyWrittenValues) {
+TEST(ProgramBindingCompilerTest, PreparedActivationStoreWritesRemoveNoValue) {
+  // OD-507 (P2): only the Manager's trim removes a stored value; a write
+  // (or a re-adoption) never does.
   namespace d = manyforge::deployment;
   ScopedTrustedRoot root;
   const auto product = make_pneumatic_product(root.path());
   ScopedTrustedRoot store;
   const d::FilesystemPreparedActivationRepository repository(store.path());
-  const auto stored_count = [&] {
-    std::size_t count = 0U;
-    for (const auto &entry : std::filesystem::directory_iterator(
-             store.path() / "prepared-activations"))
-      count += entry.path().extension() == ".json" ? 1U : 0U;
-    return count;
-  };
-  constexpr std::size_t kExtra = 4U;
   std::vector<d::PreparedActivationInput> values;
-  for (std::size_t index = 0U;
-       index < d::kMaximumRetainedPreparedActivations + kExtra; ++index) {
+  for (std::size_t index = 0U; index < 10U; ++index) {
     values.push_back(prepare_v3(root.path(), product, "gripper",
                              "/fixtures/scenario-" + std::to_string(index) +
                                  ".readback.scenario"));
     ASSERT_TRUE(repository.put_if_absent(values.back()));
-    EXPECT_LE(stored_count(), d::kMaximumRetainedPreparedActivations);
   }
-  EXPECT_EQ(stored_count(), d::kMaximumRetainedPreparedActivations);
-  for (std::size_t index = 0U; index < values.size(); ++index)
-    EXPECT_EQ(repository.get_verified(values[index].prepared_activation_id()) !=
-                  nullptr,
-              index >= kExtra)
-        << index;
-
-  // Re-adopting the oldest retained value makes it the most recent: the next
-  // write removes the one after it instead.
-  EXPECT_FALSE(repository.put_if_absent(values[kExtra]));
-  ASSERT_TRUE(repository.put_if_absent(prepare_v3(
-      root.path(), product, "gripper", "/fixtures/scenario-new.readback.scenario")));
-  EXPECT_EQ(stored_count(), d::kMaximumRetainedPreparedActivations);
-  EXPECT_NE(repository.get_verified(values[kExtra].prepared_activation_id()),
-            nullptr);
-  EXPECT_EQ(repository.get_verified(values[kExtra + 1U].prepared_activation_id()),
-            nullptr);
+  EXPECT_FALSE(repository.put_if_absent(values.front()));
+  for (const auto &value : values)
+    EXPECT_NE(repository.get_verified(value.prepared_activation_id()), nullptr);
 }
 
 TEST(ProgramBindingCompilerTest, NoProgramReadbackProvesAbsenceWithoutInventingABinding) {
@@ -1582,9 +1803,13 @@ TEST(ProgramBindingCompilerTest, NoProgramReadbackProvesAbsenceWithoutInventingA
   for (const auto field : {"program", "program_binding"}) {
     const auto forged_payload = with_member(payload, field,
         *bound.normalized_root().find_object_member("activation_payload")->find_object_member(field));
-    EXPECT_THROW(static_cast<void>(manyforge::deployment::parse_prepared_activation_input(
-        reidentify(with_member(value, "activation_payload", forged_payload)))),
-        manyforge::deployment::PreparedActivationInputError);
+    ExpectProblem(
+        [&] {
+          (void)manyforge::deployment::parse_prepared_activation_input(
+              reidentify(with_member(value, "activation_payload", forged_payload)));
+        },
+        std::string("activation_payload.") + field,
+        manyforge::core::ProblemKind::not_allowed);
   }
   // A removed role-assignment field cannot be smuggled into a current
   // no-Program payload, even with a freshly computed envelope identity.
@@ -1593,16 +1818,28 @@ TEST(ProgramBindingCompilerTest, NoProgramReadbackProvesAbsenceWithoutInventingA
       {"component_roles", CanonicalValue(CanonicalValue::Array{})},
       {"target_roles", CanonicalValue(CanonicalValue::Array{})}}));
   const CanonicalValue legacy_payload(std::move(legacy_fields));
-  EXPECT_THROW(static_cast<void>(manyforge::deployment::parse_prepared_activation_input(
-      reidentify(with_member(value, "activation_payload", legacy_payload)))),
-      manyforge::deployment::PreparedActivationInputError);
-  EXPECT_THROW(static_cast<void>(manyforge::deployment::parse_prepared_activation_input(
-      reidentify(with_member(value, "program_revision",
-                             *bound.normalized_root().find_object_member("program_revision"))))),
-      manyforge::deployment::PreparedActivationInputError);
-  EXPECT_THROW(static_cast<void>(manyforge::deployment::parse_prepared_activation_input(
-      reidentify(with_member(value, "schema_version", CanonicalValue("manyforge.prepared_activation_input.v3"))))),
-      manyforge::deployment::PreparedActivationInputError);
+  ExpectProblem(
+      [&] {
+        (void)manyforge::deployment::parse_prepared_activation_input(
+            reidentify(with_member(value, "activation_payload", legacy_payload)));
+      },
+      "activation_payload.program_role_assignment",
+      manyforge::core::ProblemKind::unknown_member);
+  ExpectProblem(
+      [&] {
+        (void)manyforge::deployment::parse_prepared_activation_input(
+            reidentify(with_member(
+                value, "program_revision",
+                *bound.normalized_root().find_object_member("program_revision"))));
+      },
+      "program_revision", manyforge::core::ProblemKind::not_allowed);
+  ExpectProblem(
+      [&] {
+        (void)manyforge::deployment::parse_prepared_activation_input(reidentify(
+            with_member(value, "schema_version",
+                        CanonicalValue("manyforge.prepared_activation_input.v3"))));
+      },
+      "schema_version", manyforge::core::ProblemKind::version_unsupported);
 }
 
 TEST(ProgramBindingCompilerTest, AssemblesANoProgramActivationWithoutAProgramClosure) {
@@ -1635,10 +1872,12 @@ TEST(ProgramBindingCompilerTest, AssemblesANoProgramActivationWithoutAProgramClo
   // no_program admits only the optional assistant mode.
   auto required = input;
   required.assistant_mode = "required";
-  EXPECT_THROW(static_cast<void>(
-                   manyforge::deployment::assemble_prepared_activation_without_program(
-                       required, *product.bundle, product.model_map, raw)),
-               manyforge::deployment::PreparedActivationInputError);
+  ExpectProblem(
+      [&] {
+        (void)manyforge::deployment::assemble_prepared_activation_without_program(
+            required, *product.bundle, product.model_map, raw);
+      },
+      "activation_payload.program", manyforge::core::ProblemKind::not_allowed);
 }
 
 TEST(ProgramBindingCompilerTest,
@@ -1651,22 +1890,24 @@ TEST(ProgramBindingCompilerTest,
   auto removed = bound.normalized_root().as_object();
   removed.emplace_back("typed_parameter_overrides",
                        CanonicalValue(CanonicalValue::Object{}));
-  try {
-    static_cast<void>(manyforge::deployment::parse_prepared_activation_input(
-        reidentify(with_member(CanonicalValue(std::move(removed)), "schema_version",
-                               CanonicalValue("manyforge.prepared_activation_input.v4")))));
-    FAIL() << "the removed v4 prepared activation form was accepted";
-  } catch (const manyforge::deployment::PreparedActivationInputError &error) {
-    EXPECT_NE(std::string(error.what()).find("parameter overrides were removed"),
-              std::string::npos);
-  }
+  ExpectProblem(
+      [&] {
+        (void)manyforge::deployment::parse_prepared_activation_input(reidentify(
+            with_member(CanonicalValue(std::move(removed)), "schema_version",
+                        CanonicalValue("manyforge.prepared_activation_input.v4"))));
+      },
+      "schema_version", manyforge::core::ProblemKind::version_unsupported);
   // The current version cannot smuggle the removed field either.
   auto smuggled = bound.normalized_root().as_object();
   smuggled.emplace_back("typed_parameter_overrides",
                         CanonicalValue(CanonicalValue::Object{}));
-  EXPECT_THROW(static_cast<void>(manyforge::deployment::parse_prepared_activation_input(
-                   reidentify(CanonicalValue(std::move(smuggled))))),
-               manyforge::deployment::PreparedActivationInputError);
+  ExpectProblem(
+      [&] {
+        (void)manyforge::deployment::parse_prepared_activation_input(
+            reidentify(CanonicalValue(std::move(smuggled))));
+      },
+      "typed_parameter_overrides",
+      manyforge::core::ProblemKind::unknown_member);
 }
 
 TEST(ProgramBindingCompilerTest, ProgramSceneMeshUrisAreEveryMeshShapeOfTheProgram) {
@@ -1707,15 +1948,22 @@ TEST(ProgramBindingCompilerTest,
     });
   };
   const auto refused = [&](CanonicalValue::Array rows, std::string_view reason) {
-    try {
-      static_cast<void>(d::parse_prepared_activation_input(reidentify(
-          with_member(bound.normalized_root(), "scene_meshes",
-                      CanonicalValue(std::move(rows))))));
-      ADD_FAILURE() << "scene_meshes accepted; expected: " << reason;
-    } catch (const d::PreparedActivationInputError &error) {
-      EXPECT_NE(std::string(error.what()).find(reason), std::string::npos)
-          << error.what();
-    }
+    const auto expected = [&] {
+      if (reason == "not uniquely sorted by resource_uri")
+        return std::pair{"scene_meshes[1].resource_uri",
+                         manyforge::core::ProblemKind::not_canonical};
+      if (reason == "names no carried raw artifact")
+        return std::pair{"scene_meshes[0].content_digest",
+                         manyforge::core::ProblemKind::unknown_reference};
+      return std::pair{"scene_meshes", manyforge::core::ProblemKind::mismatch};
+    }();
+    ExpectProblem(
+        [&] {
+          (void)d::parse_prepared_activation_input(reidentify(
+              with_member(bound.normalized_root(), "scene_meshes",
+                          CanonicalValue(std::move(rows)))));
+        },
+        expected.first, expected.second);
   };
   refused({row("b.obj", digest, size), row("a.obj", digest, size)},
           "not uniquely sorted by resource_uri");
@@ -1732,9 +1980,12 @@ TEST(ProgramBindingCompilerTest,
   std::erase_if(without, [](const auto &member) {
     return member.first == "scene_meshes";
   });
-  EXPECT_THROW(static_cast<void>(d::parse_prepared_activation_input(
-                   reidentify(CanonicalValue(std::move(without))))),
-               d::PreparedActivationInputError);
+  ExpectProblem(
+      [&] {
+        (void)d::parse_prepared_activation_input(
+            reidentify(CanonicalValue(std::move(without))));
+      },
+      "scene_meshes", manyforge::core::ProblemKind::missing);
 }
 
 TEST(ProgramBindingCompilerTest,
@@ -1766,8 +2017,8 @@ TEST(ProgramBindingCompilerTest,
           {"kind", CanonicalValue("non_executable")}, {"outcome", forged_outcome}}));
   const auto forged =
       manyforge::deployment::parse_prepared_activation_input(reidentify(forged_root));
-  EXPECT_THROW(manyforge::deployment::verify_prepared_program_outcome(forged),
-               manyforge::deployment::PreparedActivationInputError);
+  ExpectProblem([&] { (void)manyforge::deployment::verify_prepared_program_outcome(forged); },
+                "program_outcome", manyforge::core::ProblemKind::mismatch);
 }
 
 [[nodiscard]] CanonicalValue scene_box(std::string id, CanonicalValue frame_ref) {
@@ -2035,9 +2286,13 @@ TEST(ProgramBindingCompilerTest,
   EXPECT_EQ(reloaded->value(), binding->value());
   ScopedTrustedRoot missing_catalog_root;
   FilesystemCatalogArtifactStore missing_catalog(missing_catalog_root.path());
-  EXPECT_THROW(static_cast<void>(manyforge::deployment::reload_verified_program_binding(
-                   binding->canonical_bytes(), *context.bundle, context.model_map, missing_catalog)),
-               manyforge::deployment::ProgramBindingError);
+  ExpectProblem(
+      [&] {
+        (void)manyforge::deployment::reload_verified_program_binding(
+            binding->canonical_bytes(), *context.bundle, context.model_map,
+            missing_catalog);
+      },
+      "capability_definition", manyforge::core::ProblemKind::unavailable);
 
   auto altered_association = binding->value();
   auto &associations = altered_association.target_bindings.front().frame_associations;
@@ -2047,9 +2302,14 @@ TEST(ProgramBindingCompilerTest,
   association->contact_body_role_ids.clear();
   const auto sealed_association = manyforge::deployment::detail::ProgramBindingConstructionAuthority::seal(
       std::move(altered_association));
-  EXPECT_THROW(static_cast<void>(manyforge::deployment::reload_verified_program_binding(
-                   sealed_association->canonical_bytes(), *context.bundle, context.model_map, catalog)),
-               manyforge::deployment::ProgramBindingError);
+  ExpectProblem(
+      [&] {
+        (void)manyforge::deployment::reload_verified_program_binding(
+            sealed_association->canonical_bytes(), *context.bundle,
+            context.model_map, catalog);
+      },
+      "target_bindings.frame_associations",
+      manyforge::core::ProblemKind::mismatch);
 
   auto omitted_tcp = binding->value();
   ASSERT_TRUE(omitted_tcp.target_bindings.front().robot_tcps);
@@ -2057,9 +2317,13 @@ TEST(ProgramBindingCompilerTest,
   omitted_tcp.target_bindings.front().robot_tcps->pop_back();
   const auto sealed_omission = manyforge::deployment::detail::ProgramBindingConstructionAuthority::seal(
       std::move(omitted_tcp));
-  EXPECT_THROW(static_cast<void>(manyforge::deployment::reload_verified_program_binding(
-                   sealed_omission->canonical_bytes(), *context.bundle, context.model_map, catalog)),
-               manyforge::deployment::ProgramBindingError);
+  ExpectProblem(
+      [&] {
+        (void)manyforge::deployment::reload_verified_program_binding(
+            sealed_omission->canonical_bytes(), *context.bundle,
+            context.model_map, catalog);
+      },
+      "target_bindings.robot_tcps", manyforge::core::ProblemKind::mismatch);
 
   auto altered_tcp = binding->value();
   ASSERT_TRUE(altered_tcp.target_bindings.front().robot_tcps);
@@ -2070,9 +2334,13 @@ TEST(ProgramBindingCompilerTest,
   tcp_with_contacts->contact_body_role_ids.clear();
   const auto sealed_tcp = manyforge::deployment::detail::ProgramBindingConstructionAuthority::seal(
       std::move(altered_tcp));
-  EXPECT_THROW(static_cast<void>(manyforge::deployment::reload_verified_program_binding(
-                   sealed_tcp->canonical_bytes(), *context.bundle, context.model_map, catalog)),
-               manyforge::deployment::ProgramBindingError);
+  ExpectProblem(
+      [&] {
+        (void)manyforge::deployment::reload_verified_program_binding(
+            sealed_tcp->canonical_bytes(), *context.bundle, context.model_map,
+            catalog);
+      },
+      "target_bindings.robot_tcps", manyforge::core::ProblemKind::mismatch);
 }
 
 TEST(ProgramBindingCompilerTest,
@@ -2286,18 +2554,28 @@ TEST(ProgramBindingCompilerTest, PreparedOriginIsClosedAndScenarioAccessIsChecke
   EXPECT_EQ(prepared.normalized_root().find_object_member("source_document_digest"), nullptr);
   auto origin = prepared.normalized_root().find_object_member("origin")->as_object();
   origin.emplace_back("cell_id", CanonicalValue("foreign"));
-  EXPECT_THROW(static_cast<void>(d::parse_prepared_activation_input(reidentify(
-      with_member(prepared.normalized_root(), "origin", CanonicalValue(origin))))),
-      d::PreparedActivationInputError);
-  EXPECT_THROW(static_cast<void>(d::parse_prepared_activation_input(reidentify(
-      with_member(prepared.normalized_root(), "schema_version",
-                  CanonicalValue("manyforge.prepared_activation_input.v5"))))),
-      d::PreparedActivationInputError);
+  ExpectProblem(
+      [&] {
+        (void)d::parse_prepared_activation_input(reidentify(
+            with_member(prepared.normalized_root(), "origin",
+                        CanonicalValue(origin))));
+      },
+      "origin.cell_id", manyforge::core::ProblemKind::unknown_member);
+  ExpectProblem(
+      [&] {
+        (void)d::parse_prepared_activation_input(reidentify(with_member(
+            prepared.normalized_root(), "schema_version",
+            CanonicalValue("manyforge.prepared_activation_input.v5"))));
+      },
+      "schema_version", manyforge::core::ProblemKind::version_unsupported);
   // Every preparation, the empty cell included, has a Scenario origin.
-  EXPECT_THROW(static_cast<void>(d::parse_prepared_activation_origin(with_member(
-                   d::prepared_activation_origin_value(prepared.origin()), "kind",
-                   CanonicalValue("sealed_canonical_empty")))),
-               d::PreparedActivationInputError);
+  ExpectProblem(
+      [&] {
+        (void)d::parse_prepared_activation_origin(with_member(
+            d::prepared_activation_origin_value(prepared.origin()), "kind",
+            CanonicalValue("sealed_canonical_empty")));
+      },
+      "origin.kind", manyforge::core::ProblemKind::unsupported);
 }
 
 TEST(ProgramBindingCompilerTest,
@@ -2327,19 +2605,25 @@ TEST(ProgramBindingCompilerTest,
   auto missing = first_origin.as_object();
   std::erase_if(missing,
                 [](const auto &row) { return row.first == "project_path"; });
-  EXPECT_THROW(static_cast<void>(d::parse_prepared_activation_origin(
-                   CanonicalValue(missing))),
-               d::PreparedActivationInputError);
+  ExpectProblem(
+      [&] {
+        (void)d::parse_prepared_activation_origin(CanonicalValue(missing));
+      },
+      "origin.project_path", manyforge::core::ProblemKind::missing);
   for (const auto &invalid : std::vector<std::string>{
            "", "same.scenario", "/fixtures/../same.scenario",
            "/fixtures//same.scenario", "/fixtures/same.scenario/",
            "/" + std::string(4096U, 'x'),
            std::string("/fixtures/a") + '\0' + "b.scenario"}) {
-    EXPECT_THROW(
-        static_cast<void>(d::parse_prepared_activation_origin(with_member(
-            first_origin, "project_path", CanonicalValue(invalid)))),
-        d::PreparedActivationInputError)
-        << invalid;
+    SCOPED_TRACE(invalid);
+    ExpectProblem(
+        [&] {
+          (void)d::parse_prepared_activation_origin(with_member(
+              first_origin, "project_path", CanonicalValue(invalid)));
+        },
+        "origin.project_path",
+        invalid.empty() ? manyforge::core::ProblemKind::empty
+                        : manyforge::core::ProblemKind::invalid_value);
   }
 }
 
@@ -2491,10 +2775,12 @@ TEST(ProgramBindingCompilerTest,
   const auto resealed =
       manyforge::deployment::detail::ProgramBindingConstructionAuthority::seal(
           forged);
-  EXPECT_THROW(
-      static_cast<void>(manyforge::deployment::reload_verified_program_binding(
-          resealed->canonical_bytes(), bundle, *map, catalog)),
-      manyforge::deployment::ProgramBindingError);
+  ExpectProblem(
+      [&] {
+        (void)manyforge::deployment::reload_verified_program_binding(
+            resealed->canonical_bytes(), bundle, *map, catalog);
+      },
+      "signal_bindings", manyforge::core::ProblemKind::mismatch);
   try {
     (void)verify_program_binding_contract(io_binding_program(bundle, "rising"), bundle, *map, catalog);
     FAIL() << "unsupported input edge must be refused before effect capture";

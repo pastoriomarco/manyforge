@@ -168,7 +168,8 @@ def forensic_bundle(
         schema = payload.get("schema_version")
         journal = (
             payload.get("journal_payload", {})
-            if schema == "manyforge.operation_history_event.v2"
+            if schema
+            in ("manyforge.operation_history_event.v2", "manyforge.operation_history_event.v3")
             else {}
         )
         if not isinstance(journal, dict):

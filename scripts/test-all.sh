@@ -9,6 +9,11 @@
 #   ./scripts/test-all.sh headless # headless owner and client surfaces
 #   ./scripts/test-all.sh python   # retained Python only
 #   ./scripts/test-all.sh bindings # ROS-free core compiler bindings
+#   ./scripts/test-all.sh contract # generated link stand-ins, digest golden vectors
+#   ./scripts/test-all.sh e2e      # example Scenarios, link contracts, edge failures (ROS image)
+#   ./scripts/test-all.sh stress   # the long stress loops (ROS image)
+# MANYFORGE_TEST_SCOPE=push (default) runs the per-push subset of `e2e` and a
+# short `stress`; MANYFORGE_TEST_SCOPE=nightly runs all of them (OD-470 (ab), (aj)).
 
 set -euo pipefail
 
@@ -21,6 +26,8 @@ if [[ "$SCRIPT_DIR" == "${BASH_SOURCE[0]}" ]]; then
 fi
 # shellcheck source=lib/runtime-availability.sh
 source "$SCRIPT_DIR/lib/runtime-availability.sh"
+# shellcheck source=lib/expression-binding.sh
+source "$SCRIPT_DIR/lib/expression-binding.sh"
 
 # No argument and literal `all` selected the historical product-wide matrix,
 # including bindings, integration, runtime qualification, and native lanes.
@@ -106,6 +113,31 @@ run_rmw_isolated() {
 
 setup_pythonpath() {
     export PYTHONPATH="$WORKSPACE:$WORKSPACE/manyforge_behavior:${PYTHONPATH:-}"
+    setup_link_schema_python
+}
+
+# The link schemas' generated Python package (OD-470 (p), (bb): generated at
+# build time, never checked in), as the link_schema build makes it (target
+# manyforge_link_schema_python): the Python processes and their tests import
+# it, and the tests that generate their own copy take this one.
+setup_link_schema_python() {
+    local out="$BUILD_DIR/link-schema-python"
+    if [[ ! -f "$out/manyforge_link_schema/__init__.py" ]] ||
+       [[ -n "$(find "$WORKSPACE/manyforge_link_schema/schema" "$WORKSPACE/manyforge_link_schema/tools" \
+                  "$WORKSPACE/manyforge_link_schema/python" -newer "$out/manyforge_link_schema/__init__.py" \
+                  -type f -print -quit)" ]]; then
+        python3 -B "$WORKSPACE/manyforge_link_schema/tools/generate_link_bindings.py" --python-out "$out"
+    fi
+    export MANYFORGE_LINK_SCHEMA_PYTHON_DIR="$out"
+    export PYTHONPATH="$out:${PYTHONPATH:-}"
+}
+
+# The per-push subset or every case (OD-470 (ab), (aj)).
+test_scope() {
+    case "${MANYFORGE_TEST_SCOPE:-push}" in
+        push|nightly) echo "${MANYFORGE_TEST_SCOPE:-push}" ;;
+        *) echo "MANYFORGE_TEST_SCOPE must be push or nightly" >&2; return 1 ;;
+    esac
 }
 
 python_has_modules() {
@@ -165,6 +197,19 @@ build_manyforge_private_stream() {
     cmake "$WORKSPACE/manyforge_private_stream" -G "$BUILD_GENERATOR" \
         -DCMAKE_BUILD_TYPE=Release \
         -DMANYFORGE_PRIVATE_STREAM_BUILD_TESTING="$build_testing" 2>&1 | tail -3
+    cmake --build "$build" --parallel "$BUILD_PARALLEL_LEVEL" 2>&1 | tail -5
+}
+
+# The link schemas (OD-470): flatc's readers, the generated encoders and
+# catalogs, and their tests (the images install the pinned FlatBuffers).
+build_manyforge_link_schema() {
+    local build="$1"
+    local build_testing="$2"
+    mkdir -p "$build"
+    cd "$build"
+    cmake "$WORKSPACE/manyforge_link_schema" -G "$BUILD_GENERATOR" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DMANYFORGE_LINK_SCHEMA_BUILD_TESTING="$build_testing" 2>&1 | tail -3
     cmake --build "$build" --parallel "$BUILD_PARALLEL_LEVEL" 2>&1 | tail -5
 }
 
@@ -246,21 +291,8 @@ build_manyforge_headless() {
         -DMANYFORGE_HEADLESS_BUILD_PYTHON=ON \
         -Dpybind11_DIR="$pybind11_cmake_dir" \
         -DMANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST="$ros_execution_host" \
-        -DMANYFORGE_HEADLESS_TEST_ROS_SETUP="$BUILD_DIR/isaac/ros-overlay/install/setup.bash" \
+        -DMANYFORGE_HEADLESS_TEST_ROS_SETUP="$(ros_overlay_root "$BUILD_DIR/isaac")/install/setup.bash" \
         -DMANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS="$CTEST_TEST_TIMEOUT_S" 2>&1 | tail -3
-    cmake --build "$build" --parallel "$BUILD_PARALLEL_LEVEL" 2>&1 | tail -5
-}
-
-# The engine's tests build only with the engine as the top-level project;
-# the Headless graph adds it as a subdirectory with them off.
-build_manyforge_program_engine() {
-    local build="$1"
-    mkdir -p "$build"
-    cd "$build"
-    cmake "$WORKSPACE/manyforge_program_engine" -G "$BUILD_GENERATOR" \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DMANYFORGE_PROGRAM_ENGINE_BUILD_TESTING=ON \
-        -DMANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS="$CTEST_TEST_TIMEOUT_S" 2>&1 | tail -3
     cmake --build "$build" --parallel "$BUILD_PARALLEL_LEVEL" 2>&1 | tail -5
 }
 
@@ -269,19 +301,11 @@ build_manyforge_program_engine() {
 # has not built the headless tree yet, and put it on PYTHONPATH.
 setup_expression_binding() {
     local build="$BUILD_DIR/headless"
-    local pybind11_cmake_dir
     if [[ ! -f "$build/CMakeCache.txt" ]]; then
-        pybind11_cmake_dir="$(
-            python3 -c 'import pybind11; print(pybind11.get_cmake_dir())'
-        )"
-        cmake -S "$WORKSPACE/manyforge_headless" -B "$build" -G "$BUILD_GENERATOR" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DMANYFORGE_CORE_BUILD_SQLITE_OPERATION_JOURNAL=ON \
-            -DMANYFORGE_HEADLESS_BUILD_PYTHON=ON \
-            -Dpybind11_DIR="$pybind11_cmake_dir" 2>&1 | tail -3
+        manyforge_expression_binding_configure "$WORKSPACE" "$build" "$BUILD_GENERATOR" \
+            2>&1 | tail -3
     fi
-    cmake --build "$build" --parallel "$BUILD_PARALLEL_LEVEL" \
-        --target manyforge_headless_py 2>&1 | tail -3
+    manyforge_expression_binding_build "$build" "$BUILD_PARALLEL_LEVEL" 2>&1 | tail -3
     export PYTHONPATH="$build:${PYTHONPATH:-}"
     python_has_modules manyforge_headless_py
 }
@@ -304,6 +328,18 @@ run_cpp_tests() {
     build_manyforge_private_stream "$private_stream_build" ON
     cd "$private_stream_build"
     if ! require_ctest_tests "manyforge_private_stream"; then
+        FAIL=$((FAIL + 1))
+    elif ctest --output-on-failure --timeout "$CTEST_TEST_TIMEOUT_S"; then
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
+    fi
+
+    section "C++ manyforge_link_schema tests"
+    local link_schema_build="$BUILD_DIR/link-schema"
+    build_manyforge_link_schema "$link_schema_build" ON
+    cd "$link_schema_build"
+    if ! require_ctest_tests "manyforge_link_schema"; then
         FAIL=$((FAIL + 1))
     elif ctest --output-on-failure --timeout "$CTEST_TEST_TIMEOUT_S"; then
         PASS=$((PASS + 1))
@@ -392,20 +428,6 @@ run_cpp_tests() {
     fi
 }
 
-run_engine_tests() {
-    section "C++ manyforge_program_engine tests"
-    local engine_build="$BUILD_DIR/program-engine"
-    build_manyforge_program_engine "$engine_build"
-    cd "$engine_build"
-    if ! require_ctest_tests "manyforge_program_engine"; then
-        FAIL=$((FAIL + 1))
-    elif ctest --output-on-failure --timeout "$CTEST_TEST_TIMEOUT_S"; then
-        PASS=$((PASS + 1))
-    else
-        FAIL=$((FAIL + 1))
-    fi
-}
-
 ROBOPLAN_CONFIGURED_BUILD=""
 ROBOPLAN_HEADLESS_PRODUCER_BUILD=""
 
@@ -415,7 +437,15 @@ configure_roboplan_build() {
         return
     fi
 
-    source_ros_integration_environment
+    # With the ROS overlay of the producer closure present, this tree finds its
+    # interface packages (io, perception) and links tests against them; their
+    # message libraries must load at build-time test discovery, so the overlay
+    # joins the environment here too.
+    local overlay_build_root=""
+    if [[ -f "$(ros_overlay_root "$BUILD_DIR/isaac")/install/setup.bash" ]]; then
+        overlay_build_root="$BUILD_DIR/isaac"
+    fi
+    source_ros_integration_environment "$overlay_build_root" || return 1
     local pinocchio_cmake_dir
     pinocchio_cmake_dir="$(
         python3 - <<'PY'
@@ -491,11 +521,7 @@ build_headless_roboplan_producer_closure() {
         return 1
     fi
     ROBOPLAN_CONFIGURED_BUILD="$build"
-    source_ros_integration_environment
-    set +u
-    # shellcheck disable=SC1090
-    source "$BUILD_DIR/isaac/ros-overlay/install/setup.bash"
-    set -u
+    source_ros_integration_environment "$BUILD_DIR/isaac" || return 1
 
     local producer_input
     for producer_input in \
@@ -587,7 +613,11 @@ run_headless_cpp_tests() {
         FAIL=$((FAIL + 1))
     elif ! require_headless_runtime_packages "$build"; then
         FAIL=$((FAIL + 1))
+    # The Manager's launched pose sources import the engine binding
+    # (manyforge_headless_py) from this build, as in the ros-e2e lane and the
+    # workbench.
     elif AMENT_PREFIX_PATH="$BUILD_DIR/roboplan/ament_cmake_index:${AMENT_PREFIX_PATH:-}" \
+        PYTHONPATH="$build:${PYTHONPATH:-}" \
         ctest --output-on-failure --timeout "$CTEST_TEST_TIMEOUT_S"; then
         PASS=$((PASS + 1))
     else
@@ -619,6 +649,7 @@ run_headless_python_tests() {
     # ROS image and run in the `ros-e2e` suite, never here. The run gets its own
     # ROS domain, as in that suite (Fast DDS #6599).
     if AMENT_PREFIX_PATH="$BUILD_DIR/roboplan/ament_cmake_index:${AMENT_PREFIX_PATH:-}" \
+        MANYFORGE_PROCESS_TEST_LANE=1 \
         MANYFORGE_MANAGER_DAEMON="$build/manyforge_manager_daemon" \
         MANYFORGE_CANONICAL_EMPTY_PACKAGE_ROOT="$build/canonical-empty-test-package" \
         MANYFORGE_ASSISTANT_NATIVE_PACKAGE_ROOT="$build/assistant-native-test-fixture/retained-package" \
@@ -641,6 +672,7 @@ run_headless_python_tests() {
             manyforge_headless_api/tests/ \
             manyforge_headless_api/process_tests/ \
             "${MOCK_CELL_ROS_PROCESS_TESTS[@]/#/--ignore=}" \
+            "${E2E_PROCESS_TESTS[@]/#/--ignore=}" \
             -p no:cacheprovider \
             -p no:launch_testing -p no:launch_ros \
             -v; then
@@ -709,15 +741,15 @@ run_python_tests() {
 }
 
 run_observability_client_tests() {
-    section "Retained diagnostics and Medkit client tests"
+    section "Medkit client tests"
     cd "$WORKSPACE"
     setup_pythonpath
     export PYTHONPATH="$WORKSPACE/manyforge_ros:$WORKSPACE/manyforge_medkit_adapter:$PYTHONPATH"
     if pytest \
-        manyforge_ros/tests/test_diagnostics_bridge.py \
-        manyforge_medkit_adapter/tests/test_forwarder.py \
-        -k 'not statuses_to_msg_builds_diagnostic_array' \
-        -v; then
+        manyforge_medkit_adapter/tests/test_faults.py \
+        manyforge_medkit_adapter/tests/test_manifest_topics.py \
+        manyforge_medkit_adapter/tests/test_gateway.py \
+        -p no:launch_testing -p no:launch_ros -v; then
         PASS=$((PASS + 1))
     else
         FAIL=$((FAIL + 1))
@@ -771,40 +803,11 @@ run_composer_backend_tests() {
     fi
 }
 
-run_composer_frontend_build() {
-    section "Composer frontend build"
-    local frontend_dir="$WORKSPACE/manyforge_composer/frontend"
-    if ! command -v npm >/dev/null 2>&1; then
-        skip "npm not available"
-        return
-    fi
-    if [ ! -f "$frontend_dir/package.json" ]; then
-        skip "Composer frontend package.json not found"
-        return
-    fi
-    cd "$frontend_dir"
-    if npm run build; then
-        PASS=$((PASS + 1))
-    else
-        FAIL=$((FAIL + 1))
-    fi
-}
-
-run_composer_frontend_tests() {
-    section "Composer structural frontend unit tests"
-    local frontend_dir="$WORKSPACE/manyforge_composer/frontend"
-    if ! command -v npm >/dev/null 2>&1; then
-        echo -e "${RED}  FAIL: npm is required for the retained structural frontend tests${NC}"
-        FAIL=$((FAIL + 1))
-        return
-    fi
-    if [ ! -f "$frontend_dir/package.json" ]; then
-        echo -e "${RED}  FAIL: Composer frontend package.json not found${NC}"
-        FAIL=$((FAIL + 1))
-        return
-    fi
-    cd "$frontend_dir"
-    if npm test; then
+run_composer_frontend() {
+    section "Composer frontend: generate, install, type-check, tests, bundle"
+    # The one frontend build entry (OD-562 (2)); it needs the Lyrical image's
+    # flatc and FlatBuffers TypeScript runtime.
+    if bash "$WORKSPACE/scripts/frontend-check.sh"; then
         PASS=$((PASS + 1))
     else
         FAIL=$((FAIL + 1))
@@ -833,31 +836,126 @@ run_deployment_composition_tests() {
 }
 
 # The ROS image's environment the ROS build helper selects: ROS, the pinned
-# stock topic_based_ros2_control install, the xarm_description data overlay and
-# the application venv. Re-entering a configured tree needs the same one.
+# stock topic_based_ros2_control install, the xarm_description data overlay,
+# the application venv and, given its build root, last the ROS overlay the
+# helper built there (the interface packages: their message libraries load at
+# build-time test discovery and at test run; the bringup package). Re-entering
+# a configured tree needs the same one. The one place that sources an overlay.
+# A setup that does not load fails the helper (non-zero); every caller stops
+# on it, also where errexit is suppressed (conditions, `||` lists).
 ROS_INTEGRATION_TOPIC_INSTALL=/opt/manyforge/topic_based_ros2_control/install
 ROS_INTEGRATION_DATA_OVERLAY=/opt/manyforge/xarm_description/install
 
+# The ROS overlay of the helper build under a build root, selected as
+# scripts/ros/build-ros2-control-runtime.sh selects it: MANYFORGE_ISAAC_ROS_OVERLAY
+# when set, else <build_root>/ros-overlay. The tests use the overlay the build used.
+ros_overlay_root() {
+    printf '%s\n' "${MANYFORGE_ISAAC_ROS_OVERLAY:-$1/ros-overlay}"
+}
+
 source_ros_integration_environment() {
+    local build_root="${1:-}"
+    local mf_ros_setup_status=0
     set +u
-    # shellcheck disable=SC1090
-    source "/opt/ros/${ROS_DISTRO:-lyrical}/setup.bash"
-    # shellcheck disable=SC1091
-    source "$ROS_INTEGRATION_TOPIC_INSTALL/setup.bash"
-    # shellcheck disable=SC1091
-    source "$ROS_INTEGRATION_DATA_OVERLAY/setup.bash"
-    if [[ -d "${MANYFORGE_VENV:-/opt/manyforge/venv}" ]]; then
-        # shellcheck disable=SC1091
-        source "${MANYFORGE_VENV:-/opt/manyforge/venv}/bin/activate"
-    fi
+    # shellcheck disable=SC1090,SC1091
+    source "/opt/ros/${ROS_DISTRO:-lyrical}/setup.bash" &&
+        source "$ROS_INTEGRATION_TOPIC_INSTALL/setup.bash" &&
+        source "$ROS_INTEGRATION_DATA_OVERLAY/setup.bash" &&
+        { [[ ! -d "${MANYFORGE_VENV:-/opt/manyforge/venv}" ]] ||
+            source "${MANYFORGE_VENV:-/opt/manyforge/venv}/bin/activate"; } &&
+        { [[ -z "$build_root" ]] ||
+            source "$(ros_overlay_root "$build_root")/install/setup.bash"; } ||
+        mf_ros_setup_status=$?
     set -u
+    if (( mf_ros_setup_status != 0 )); then
+        echo -e "${RED}  FAIL: the ROS integration environment did not load${NC}" >&2
+    fi
+    return "$mf_ros_setup_status"
+}
+
+# The contract tests that need no ROS (OD-470 (ab), (aj)): the stand-ins
+# (their tables generated from the link schemas at build time) against each
+# other, the Python stand-ins through the generated bindings, and the five
+# cross-language digests' golden vectors (C++ and Python halves).
+# The Program engine's own tests: the standalone engine build (engine library,
+# its tests and the link schemas' test view), ROS-free.
+run_engine_tests() {
+    section "C++ manyforge_program_engine tests"
+    local build="$BUILD_DIR/program-engine"
+    mkdir -p "$build"
+    cd "$build"
+    if ! cmake "$WORKSPACE/manyforge_program_engine" -G "$BUILD_GENERATOR" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMANYFORGE_PROGRAM_ENGINE_BUILD_TESTING=ON \
+            -DMANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS="$CTEST_TEST_TIMEOUT_S" 2>&1 | tail -3 ||
+       ! cmake --build "$build" --parallel "$BUILD_PARALLEL_LEVEL" 2>&1 | tail -5; then
+        echo -e "${RED}  FAIL: Program engine test build failed${NC}"
+        FAIL=$((FAIL + 1))
+        cd "$WORKSPACE"
+        return
+    fi
+    if ! require_ctest_tests "manyforge_program_engine" "EngineLinkPort" "ProgramCommandPort"; then
+        FAIL=$((FAIL + 1))
+    elif ctest --output-on-failure --timeout "$CTEST_TEST_TIMEOUT_S"; then
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
+    fi
+    cd "$WORKSPACE"
+}
+
+run_contract_tests() {
+    section "Contract: generated link stand-ins and digest golden vectors"
+    cd "$WORKSPACE"
+    local build="$BUILD_DIR/contract"
+    mkdir -p "$build"
+    if ! cmake -S "$WORKSPACE/tests/contract" -B "$build" -G "$BUILD_GENERATOR" \
+            -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -3 ||
+       ! cmake --build "$build" --parallel "$BUILD_PARALLEL_LEVEL" 2>&1 | tail -5; then
+        echo -e "${RED}  FAIL: contract test build failed${NC}"
+        FAIL=$((FAIL + 1))
+        return
+    fi
+    cd "$build"
+    if ! require_ctest_tests "contract" "LinkStandIns" "DigestGoldenVectors"; then
+        FAIL=$((FAIL + 1))
+    elif ctest --output-on-failure --timeout "$CTEST_TEST_TIMEOUT_S"; then
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
+    fi
+    cd "$WORKSPACE"
+    setup_pythonpath
+    if ! setup_expression_binding; then
+        echo -e "${RED}  FAIL: the expression engine binding (manyforge_headless_py) is unavailable${NC}"
+        FAIL=$((FAIL + 1))
+    elif pytest tests/contract/ -p no:cacheprovider -p no:launch_testing -p no:launch_ros -v; then
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
+    fi
 }
 
 # One ROS integration graph (Core, deployment, the JTC adapter and gripper,
 # the ROS execution host) built by the ROS image's helper, then its CTest.
 # The same graph supplies the expression engine binding (manyforge_headless_py).
+# `ros`: every test of the graph but the long stress loops; `stress`: only
+# those, short per push and their full 1 000 iterations nightly (OD-470 (aj)).
+OD55_STRESS_TESTS='^od55_.*1000$'
 run_ros_tests() {
-    section "ROS integration graph (Core, deployment, JTC adapter, ROS host)"
+    local mode="${1:-ros}"
+    local ctest_selection=(-E "$OD55_STRESS_TESTS")
+    if [[ "$mode" == stress ]]; then
+        local scope
+        scope="$(test_scope)" || { FAIL=$((FAIL + 1)); return; }
+        ctest_selection=(-R "$OD55_STRESS_TESTS")
+        if [[ "$scope" == push ]]; then
+            export MANYFORGE_LEAF_ITERATIONS=50
+        else
+            unset MANYFORGE_LEAF_ITERATIONS
+        fi
+    fi
+    section "ROS integration graph (Core, deployment, JTC adapter, ROS host): $mode"
     local build_root="$BUILD_DIR/ros-integration"
     local build="$build_root/roboplan"
     local helper_status=0
@@ -876,7 +974,7 @@ run_ros_tests() {
     if (( helper_status != 0 )); then
         # Report every failing target of the configured tree, not only the first.
         if [[ -f "$build/CMakeCache.txt" ]] && set_build_keep_going_args "$build"; then
-            ( source_ros_integration_environment
+            ( source_ros_integration_environment "$build_root" || exit 1
               cmake --build "$build" --parallel "$BUILD_PARALLEL_LEVEL" \
                   -- "${BUILD_KEEP_GOING_ARGS[@]}" ) || true
         fi
@@ -894,7 +992,7 @@ run_ros_tests() {
     if ! python_has_modules manyforge_headless_py; then
         echo -e "${RED}  FAIL: the expression engine binding (manyforge_headless_py) is unavailable${NC}"
         FAIL=$((FAIL + 1))
-    elif ! ( source_ros_integration_environment
+    elif ! ( source_ros_integration_environment "$build_root" || exit 1
            require_ctest_tests "ROS integration graph" \
                "JtcExecutionPort" "Ros2GripperCommandBackendTest" \
                "RetainedRos2ControlBackendFactoryTest" \
@@ -902,8 +1000,8 @@ run_ros_tests() {
                "test_xarm_robot_states_transport" "test_xarm_driver_services" \
                "Ros2ControlKernelStopIntegrationTest" ); then
         FAIL=$((FAIL + 1))
-    elif ( source_ros_integration_environment
-           ctest "${ctest_args[@]}" ); then
+    elif ( source_ros_integration_environment "$build_root" || exit 1
+           ctest "${ctest_args[@]}" "${ctest_selection[@]}" ); then
         PASS=$((PASS + 1))
     else
         FAIL=$((FAIL + 1))
@@ -913,18 +1011,39 @@ run_ros_tests() {
 # Process tests whose cell is the ros2_control mock lane. They need the
 # ROS image: Manager beside the real ROS execution host, which starts its
 # Manager-owned mock controller launches from the sourced bringup overlay.
+# The lane builds the ROS integration graph's named targets, among them the
+# Mock perception provider (test_perception_process.py), and indexes it in
+# the build's ament prefix.
 MOCK_CELL_ROS_PROCESS_TESTS=(
     manyforge_headless_api/process_tests/test_dual_robot_grouped_execution.py
     manyforge_headless_api/process_tests/test_dual_robot_stop_resume_process.py
+    manyforge_headless_api/process_tests/test_program_stop_process.py
     manyforge_headless_api/process_tests/test_operator_alarm_motion_attention.py
     manyforge_headless_api/process_tests/test_interrupt_signal_nodes_process.py
+    manyforge_headless_api/process_tests/test_geometric_contact_retained_apply.py
+    manyforge_headless_api/process_tests/test_perception_process.py
+)
+# The 0.4.2 Mock-lane suites (OD-470 (ab)): every example Scenario end to end,
+# a contract test per pair of real processes, realistic edge failures.
+E2E_PROCESS_TESTS=(
+    manyforge_headless_api/process_tests/test_example_scenarios_end_to_end.py
+    manyforge_headless_api/process_tests/test_link_contracts_process.py
+    manyforge_headless_api/process_tests/test_edge_failures_process.py
 )
 
+# $1: `ros-e2e` (the Mock-cell process tests and the empty ROS Apply case) or
+# `e2e` (E2E_PROCESS_TESTS, MANYFORGE_TEST_SCOPE's subset).
 run_ros_e2e_tests() {
-    section "Dual-robot mock cell: Manager, ROS execution host, mock ros2_control"
+    local mode="${1:-ros-e2e}"
+    local tests=("${MOCK_CELL_ROS_PROCESS_TESTS[@]}")
+    local scope
+    scope="$(test_scope)" || { FAIL=$((FAIL + 1)); return; }
+    [[ "$mode" == ros-e2e ]] || tests=("${E2E_PROCESS_TESTS[@]}")
+    section "Dual-robot mock cell: Manager, ROS execution host, mock ros2_control: $mode ($scope)"
     local build_root="$BUILD_DIR/ros-e2e"
     local ros_build="$build_root/roboplan"
-    local overlay="$build_root/ros-overlay/install/setup.bash"
+    local overlay
+    overlay="$(ros_overlay_root "$build_root")/install/setup.bash"
     local headless="$BUILD_DIR/headless"
     local helper_status=0
     # One ROS graph supplies Manager's host, planner worker and the real ROS
@@ -933,10 +1052,12 @@ run_ros_e2e_tests() {
     MANYFORGE_ROS2_CONTROL_BUILD_ROOT="$build_root" \
     CMAKE_BUILD_PARALLEL_LEVEL="$BUILD_PARALLEL_LEVEL" \
         bash "$WORKSPACE/scripts/ros/build-ros2-control-runtime.sh" \
+            --source-dir "$WORKSPACE/scripts/ros/ros-integration" \
             --target manyforge_ros2_control_execution_host \
             --target manyforge_roboplan_candidate_worker \
             --target manyforge_ros2_control_execution_host_pick_place_planning_fixture \
             --target manyforge_ros2_control_execution_host_projection_fixture \
+            --target perception_mock_provider \
             --topic-install "$ROS_INTEGRATION_TOPIC_INSTALL" \
             --data-overlay "$ROS_INTEGRATION_DATA_OVERLAY" || helper_status=$?
     if (( helper_status != 0 )); then
@@ -970,15 +1091,35 @@ run_ros_e2e_tests() {
     evidence="$BUILD_DIR/ros-e2e-evidence/$(date -u +%Y%m%dT%H%M%SZ)-$$"
     mkdir -p "$evidence"
     cd "$WORKSPACE"
-    local run_empty_ros_apply=1
-    if [[ -n "$TEST_SHARD_COUNT" ]] && (( TEST_SHARD_COUNT > 1 )) && (( TEST_SHARD_INDEX != TEST_SHARD_COUNT )); then
-        run_empty_ros_apply=0
+    # The empty ROS Apply case belongs to `ros-e2e`, in its last shard only.
+    local run_empty_ros_apply=0
+    if [[ "$mode" == ros-e2e ]]; then
+        run_empty_ros_apply=1
+        if [[ -n "$TEST_SHARD_COUNT" ]] && (( TEST_SHARD_COUNT > 1 )) && (( TEST_SHARD_INDEX != TEST_SHARD_COUNT )); then
+            run_empty_ros_apply=0
+        fi
     fi
-    if ( source_ros_integration_environment
-         set +u
-         # shellcheck disable=SC1090
-         source "$overlay"
-         set -u
+    if ( source_ros_integration_environment "$build_root" || exit 1
+         # The workbench's Fast DDS service reply wait (OD-624,
+         # scripts/lib/ros_discovery.py), so the stack runs as the product
+         # runs it: without it a controller-manager reply sent before the
+         # reply writer matches the client's reader is dropped after 100 ms
+         # (rmw_fastrtps `__rmw_send_response`, "client will not receive
+         # response") and the controller load ends at its call cap.
+         # A profile the caller set stays theirs.
+         if [[ -z "${FASTRTPS_DEFAULT_PROFILES_FILE:-}${FASTDDS_DEFAULT_PROFILES_FILE:-}" ]]; then
+             dds_profile="$(python3 - "$WORKSPACE" "$evidence/ros-discovery" <<'PY_DDS'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from scripts.lib import ros_discovery
+found = ros_discovery.configure(
+    ros_discovery.run_session.RosSetting(), {"ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST"}, Path(sys.argv[2]))
+print(found.environment["FASTDDS_DEFAULT_PROFILES_FILE"])
+PY_DDS
+)" || exit 1
+             export FASTDDS_DEFAULT_PROFILES_FILE="$dds_profile"
+         fi
          # Resolve using the actual sourced ament environment inherited by
          # Manager/host/ros2 launch; keep exact input path/hash in this run.
          python3 - "$WORKSPACE" "$evidence/controller-launch-input.json" <<'PY_LAUNCH' || exit 1
@@ -1007,12 +1148,16 @@ PY_LAUNCH
          export PYTHONPATH="$headless:$PYTHONPATH"
          export MANYFORGE_MANAGER_DAEMON="$headless/manyforge_manager_daemon" \
          MANYFORGE_CANONICAL_EMPTY_PACKAGE_ROOT="$headless/canonical-empty-test-package" \
+         MANYFORGE_MANAGER_APPLY_PACKAGE_ROOT="$headless/manager-apply-test-fixture/retained-package" \
+         MANYFORGE_MANAGER_APPLY_METADATA="$headless/manager-apply-test-fixture/metadata.json" \
          MANYFORGE_DUAL_ROBOT_CELL_BOOTSTRAP_ROOT="$BUILD_DIR/deployment/dual-robot-scenario-fixture/retained-package" \
          MANYFORGE_ACTIVATION_PREPARER="$BUILD_DIR/deployment/manyforge_prepare_activation" \
          MANYFORGE_EXAMPLE_SCENARIO_ROOT="$WORKSPACE/examples" \
          MANYFORGE_ROBOPLAN_CANDIDATE_WORKER="$ros_build/manyforge_roboplan_candidate_worker" \
          MANYFORGE_ROS2_CONTROL_EXECUTION_HOST="$ros_build/manyforge_ros2_control_execution_host" \
-         MANYFORGE_PROCESS_TEST_EVIDENCE_ROOT="$evidence"
+         MANYFORGE_PROCESS_TEST_EVIDENCE_ROOT="$evidence" \
+         MANYFORGE_PROCESS_TEST_LANE=1 \
+         MANYFORGE_TEST_SCOPE="$scope"
          if (( run_empty_ros_apply )); then
              local manager_apply_status=0
              ctest --test-dir "$headless" --output-on-failure --no-tests=error \
@@ -1051,11 +1196,11 @@ class _ShardPlugin:
 raise SystemExit(
     pytest.main([*tests, "-p", "no:cacheprovider", "-v"], plugins=[_ShardPlugin()])
 )
-' "$TEST_SHARD_INDEX" "$TEST_SHARD_COUNT" "${MOCK_CELL_ROS_PROCESS_TESTS[@]}"
+' "$TEST_SHARD_INDEX" "$TEST_SHARD_COUNT" "${tests[@]}"
          else
              ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
                  run_rmw_isolated \
-                 pytest "${MOCK_CELL_ROS_PROCESS_TESTS[@]}" -p no:cacheprovider -v
+                 pytest "${tests[@]}" -p no:cacheprovider -v
          fi ); then
         PASS=$((PASS + 1))
     else
@@ -1076,11 +1221,11 @@ case "$FILTER" in
         run_cpp_tests
         run_headless_cpp_tests
         ;;
-    engine)
-        run_engine_tests
-        ;;
     headless)
         run_headless_tests
+        ;;
+    engine)
+        run_engine_tests
         ;;
     roboplan)
         run_roboplan_tests
@@ -1094,8 +1239,7 @@ case "$FILTER" in
         ;;
     composer)
         run_composer_backend_tests
-        run_composer_frontend_build
-        run_composer_frontend_tests
+        run_composer_frontend
         ;;
     bridge)
         run_bridge_tests
@@ -1104,10 +1248,19 @@ case "$FILTER" in
         run_deployment_composition_tests
         ;;
     ros)
-        run_ros_tests
+        run_ros_tests ros
         ;;
     ros-e2e)
-        run_ros_e2e_tests
+        run_ros_e2e_tests ros-e2e
+        ;;
+    contract)
+        run_contract_tests
+        ;;
+    e2e)
+        run_ros_e2e_tests e2e
+        ;;
+    stress)
+        run_ros_tests stress
         ;;
     integration)
         run_integration_tests
@@ -1117,16 +1270,16 @@ case "$FILTER" in
         # covers only the currently retained structural/offline surfaces.
         run_cpp_tests
         run_headless_tests
+        run_engine_tests
         run_roboplan_tests
         run_python_tests
         run_observability_client_tests
         run_bridge_tests
         run_composer_backend_tests
-        run_composer_frontend_build
-        run_composer_frontend_tests
+        run_composer_frontend
         ;;
     *)
-        echo "Usage: $0 [retained|cpp|engine|headless|roboplan|bindings|python|composer|bridge|deployment-composition|integration|ros|ros-e2e]"
+        echo "Usage: $0 [retained|cpp|headless|engine|roboplan|bindings|python|composer|bridge|deployment-composition|integration|ros|ros-e2e|contract|e2e|stress]"
         exit 1
         ;;
 esac

@@ -1,0 +1,1 @@
+{"api_version":"manyforge.engine_link.v2","ok":true,"request_id":14,"type":"result","value":{"error":{"code":"operation_reset_failed","details":{},"producer":"kernel"},"outcome":"failed"}}

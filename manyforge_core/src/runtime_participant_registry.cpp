@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <manyforge_core/resource_slot_table.hpp>
 #include <manyforge_core/runtime_participant_registry.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -10,11 +11,8 @@
 namespace manyforge::core {
 namespace {
 
-[[nodiscard]] Result<RuntimeParticipantBinding> reject(std::string message, std::string reason) {
-  return Result<RuntimeParticipantBinding>::Err(
-      ErrorDTO{std::string(to_string(ErrorCode::kExecutionRejected)),
-               std::move(message),
-               {{"reason", std::move(reason)}}});
+[[nodiscard]] Result<RuntimeParticipantBinding> reject(ErrorReason reason) {
+  return Result<RuntimeParticipantBinding>::Err(MakeError(ErrorCode::kExecutionRejected, reason));
 }
 
 [[nodiscard]] bool same_registration_key(const RuntimeParticipantBindingDTO& lhs,
@@ -44,15 +42,13 @@ namespace {
               find_frame(runtime, payload.base_frame) == nullptr ||
               !runtime.motion_endpoint ||
               !tcp_selector_admits(payload.tcp_endpoint, *runtime.motion_endpoint, std::nullopt)) {
-            return reject("motion participant lacks an exact runtime mapping",
-                          "runtime_motion_mapping_incomplete");
+            return reject(ErrorReason::runtime_motion_mapping_incomplete);
           }
           if (std::any_of(runtime.resources.begin(), runtime.resources.end(),
                           [](const RuntimeResourceBindingDTO& resource) {
                             return resource.coordinate_kind != CoordinateKind::kAngular;
                           })) {
-            return reject("motion participant selects a non-angular trajectory resource",
-                          "runtime_motion_resource_not_angular");
+            return reject(ErrorReason::runtime_motion_resource_not_angular);
           }
           return Result<RuntimeParticipantBinding>::Ok(binding);
         } else if constexpr (std::is_same_v<Payload, SetTcpParticipantIntentDTO>) {
@@ -61,8 +57,7 @@ namespace {
           if (!runtime.control_path.has_value() || runtime.resources.empty() ||
               !runtime.motion_endpoint ||
               !tcp_selector_admits(payload.tcp, *runtime.motion_endpoint, std::nullopt)) {
-            return reject("Set TCP lacks the robot's exact runtime mapping",
-                          "runtime_motion_mapping_incomplete");
+            return reject(ErrorReason::runtime_motion_mapping_incomplete);
           }
           return Result<RuntimeParticipantBinding>::Ok(binding);
         } else {
@@ -70,8 +65,7 @@ namespace {
               runtime.command_schema->command_schema_id != payload.command_schema_id ||
               runtime.command_schema->command_schema_revision != payload.command_schema_revision ||
               runtime.resources.empty()) {
-            return reject("capability command lacks its exact runtime schema or path",
-                          "runtime_command_mapping_incomplete");
+            return reject(ErrorReason::runtime_command_mapping_incomplete);
           }
           const auto& command = payload.command_value;
           const auto kind = coordinate_kind(command.position);
@@ -79,8 +73,7 @@ namespace {
                           [&](const RuntimeResourceBindingDTO& resource) {
                             return resource.coordinate_kind != kind;
                           })) {
-            return reject("capability command coordinate unit differs from its resources",
-                          "runtime_command_resource_unit_mismatch");
+            return reject(ErrorReason::runtime_command_resource_unit_mismatch);
           }
           return Result<RuntimeParticipantBinding>::Ok(binding);
         }
@@ -94,13 +87,13 @@ RuntimeParticipantRegistry::RuntimeParticipantRegistry(
     std::vector<RuntimeParticipantBinding> bindings)
     : bindings_(std::move(bindings)) {
   if (bindings_.size() > kMaxOperationParticipants) {
-    throw std::invalid_argument("runtime participant registry exceeds its fixed bound");
+    throw ProblemError("bindings", ProblemKind::too_large);
   }
   for (std::size_t index = 0; index < bindings_.size(); ++index) {
     const auto& value = bindings_[index].value();
     for (std::size_t other = index + 1U; other < bindings_.size(); ++other) {
       if (same_registration_key(value, bindings_[other].value())) {
-        throw std::invalid_argument("runtime participant registry contains an ambiguous exact key");
+        throw ProblemError("bindings[" + std::to_string(other) + "]", ProblemKind::duplicate);
       }
     }
     for (const auto& resource : value.resources) {
@@ -111,8 +104,7 @@ RuntimeParticipantRegistry::RuntimeParticipantRegistry(
   resource_inventory_.erase(std::unique(resource_inventory_.begin(), resource_inventory_.end()),
                             resource_inventory_.end());
   if (resource_inventory_.size() > kMaxKernelResourceSlots) {
-    throw std::invalid_argument(
-        "runtime participant registry exceeds its bounded resource inventory");
+    throw ProblemError("bindings.resources", ProblemKind::too_large);
   }
 }
 
@@ -123,8 +115,7 @@ Result<RuntimeParticipantBinding> RuntimeParticipantRegistry::resolve(
     return Result<RuntimeParticipantBinding>::Err(operation_validation.error());
   }
   if (participant_index >= operation.participants.size()) {
-    return reject("operation participant index is outside the request",
-                  "operation_participant_index_invalid");
+    return reject(ErrorReason::operation_participant_index_invalid);
   }
   const auto& participant = operation.participants[participant_index];
   const RuntimeParticipantBinding* match = nullptr;
@@ -140,14 +131,12 @@ Result<RuntimeParticipantBinding> RuntimeParticipantRegistry::resolve(
       continue;
     }
     if (match != nullptr) {
-      return reject("operation participant resolution is ambiguous",
-                    "runtime_participant_ambiguous");
+      return reject(ErrorReason::runtime_participant_ambiguous);
     }
     match = &binding;
   }
   if (match == nullptr) {
-    return reject("operation participant has no exact active runtime binding",
-                  "runtime_participant_unavailable");
+    return reject(ErrorReason::runtime_participant_unavailable);
   }
   return validate_resolved(operation, participant_index, *match);
 }
@@ -160,8 +149,7 @@ Result<RuntimeParticipantBinding> RuntimeParticipantRegistry::validate_resolved(
     return Result<RuntimeParticipantBinding>::Err(operation_validation.error());
   }
   if (participant_index >= operation.participants.size()) {
-    return reject("operation participant index is outside the request",
-                  "operation_participant_index_invalid");
+    return reject(ErrorReason::operation_participant_index_invalid);
   }
   const auto& participant = operation.participants[participant_index];
   const auto& value = binding.value();
@@ -172,8 +160,7 @@ Result<RuntimeParticipantBinding> RuntimeParticipantRegistry::validate_resolved(
       value.controllable_component_id != participant.target.component_id ||
       value.command_target_id != participant.target.command_target_id ||
       value.capability_id != participant.required_capability_id) {
-    return reject("resolved participant differs from the exact operation address",
-                  "runtime_participant_address_mismatch");
+    return reject(ErrorReason::runtime_participant_address_mismatch);
   }
   return validate_payload_binding(participant, binding);
 }

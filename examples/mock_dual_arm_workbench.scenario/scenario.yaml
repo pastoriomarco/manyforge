@@ -6,14 +6,14 @@
   },
   "description": "Mock UR5e and Lite6 on a wall-separated bench, as an editable workbench. Started as a copy of mock_dual_arm_shared_group; edit it freely.",
   "members": {
-    "deployment.yaml": "sha256:032b5043ee8995cd5d8d38705f5c1f4b6694c37e9e42acd7c8af583d1bec001c",
-    "program.yaml": "sha256:896ed8015e0dd7167328f8389b02a00f4f885d75e4f88a17b000fff902d70046"
+    "deployment.yaml": "sha256:741e0091c2604c2add8d6a5eb33c95a92fcdb27b8f9083eafbee33a88abd2400",
+    "program.yaml": "sha256:e309c6ff20b5e70e5a6497fb9c36fb7cf6ba1428518efd47248f634f84f47762"
   },
   "name": "mock_dual_arm_workbench",
   "saved_status": {
-    "checked_content_digest": "sha256:f08b0f20f4fd4d3c481d0fb6262ad4a4c282a813c8521fd934376c59a22a94b2",
+    "checked_content_digest": "sha256:b51f9b04fc8c1fa64be8b7ac74237f13ec49318b143a259d5a45c065feae130f",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "mock_dual_arm_workbench",
   "source_snapshot": {
@@ -183,7 +183,7 @@
         "source_id": "component:robotiq_2f_85:srdf"
       },
       {
-        "content_digest": "sha256:c88964f9467edd60ee1f16d87d4f9848e4b6b93dccb2275ab77cb45c259cc3ff",
+        "content_digest": "sha256:ff089f68bcd4de2e8fbcde91c5e67de5346130cde61a7716d0050ea375f69502",
         "source_id": "component:robotiq_2f_85:urdf"
       },
       {
@@ -247,7 +247,7 @@
         "source_id": "component:ur5e_robot:srdf"
       },
       {
-        "content_digest": "sha256:01457461c22185342757cd6be9df8c9e6d83003e15167924794c0b77cb5cb9b6",
+        "content_digest": "sha256:f6507d2886b8c300fd5adec043f6f1a511c407ef0d24fd6d3755f5829991b057",
         "source_id": "component:ur5e_robot:urdf"
       }
     ],

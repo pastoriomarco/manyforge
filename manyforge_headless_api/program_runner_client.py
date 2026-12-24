@@ -12,36 +12,28 @@ run start against the applied Program before it relays it.
 A command, and the cycle status read that decides whether a command is
 forwarded, wait for the runner's answer with only the connect limited; every
 other read ends within ``timeout_seconds`` as a whole
-(``program_runner_unavailable``, ``transport_error`` ``read_timeout``).
+(``program_runner_unavailable``, reason ``read_timeout``).
+
+The frames are binary (p1.fbs, p1_reply.fbs, p2.fbs); the core decodes and
+encodes them once and gives this adapter today's JSON (OD-470 (br)).
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from copy import deepcopy
 from pathlib import Path
 from typing import Any, Protocol
 
 from pydantic import ValidationError
 
+from .error_render import TypedFailure
 from .program_cycle import ProgramCommandReplyDTO
 
 
-class ProgramRunnerClientError(RuntimeError):
+class ProgramRunnerClientError(TypedFailure):
     """The configured Program runner is unavailable or rejected a request."""
 
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        *,
-        details: Mapping[str, Any] | None = None,
-        producer: str = "program_runner",
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.details = deepcopy(dict(details or {}))
-        self.producer = producer
+    default_producer = "program_runner"
 
 
 _PERSISTENT_VALUE_ACTION_SUFFIXES = {"set": "", "reset": "/reset", "clear": "/clear"}
@@ -134,12 +126,7 @@ class ProgramRunnerPort(Protocol):
 def _client_error(error: Any) -> ProgramRunnerClientError:
     """The core's GatewayError as the client error."""
 
-    return ProgramRunnerClientError(
-        error.code,
-        error.message,
-        details=error.details,
-        producer=error.producer or "program_runner",
-    )
+    return ProgramRunnerClientError.from_typed(error)
 
 
 class _StatusSubscription:
@@ -180,6 +167,7 @@ class ProgramRunnerClient:
         self,
         socket_root: Path | str,
         *,
+        application_start_id: str | None = None,
         timeout_seconds: float = 30.0,
         link: Any | None = None,
     ) -> None:
@@ -196,8 +184,11 @@ class ProgramRunnerClient:
         self._read_limit_seconds = timeout_seconds
         if link is None:
             try:
+                # The Hello of each M1 exchange and M2 subscription names
+                # this application start (common.fbs Hello).
                 link = core.ProgramRunnerLink(
                     str(socket_root),
+                    application_start_id,
                     timeout_seconds,
                     command_socket=core.MANAGER_RUN_SOCKET,
                     status_socket=core.MANAGER_RUN_STATUS_SOCKET,
@@ -229,13 +220,7 @@ class ProgramRunnerClient:
         except self._gateway_error as error:
             raise _client_error(error) from error
         if not reply["ok"]:
-            error = reply["error"]
-            raise ProgramRunnerClientError(
-                error["code"],
-                error["message"] or "Program runner refused the request",
-                details=error["details"],
-                producer=error["producer"],
-            )
+            raise ProgramRunnerClientError.from_typed(reply["error"])
         value = reply["value"]
         if not isinstance(value, dict):
             raise ProgramRunnerClientError(

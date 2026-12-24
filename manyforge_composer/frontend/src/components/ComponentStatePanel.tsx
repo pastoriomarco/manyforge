@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { api, apiErrorCode } from '../api/client';
 import type { ApplicationStartId } from '../api/applicationIdentity';
@@ -27,7 +27,7 @@ import {
   streamLabel,
   type ComponentTreeNode,
 } from '../state/componentPresentation';
-import type { ComponentState } from '../types/components';
+import type { ComponentAction, ComponentState, HandeyeAction } from '../types/components';
 import { withErrorCode } from '../state/structuralResource';
 import { OverlayPanel } from './OverlayPanel';
 import { RecoverEnableDialog } from './RecoverEnableDialog';
@@ -56,7 +56,11 @@ function useRequest(states: readonly ComponentState[]) {
     ?.last_action?.started_at_ns ?? null;
   const shown = sent === null || Object.entries(sent).some(([id, before]) => {
     const state = states.find((candidate) => candidate.component_id === id);
-    return state === undefined || state.action !== undefined || lastStarted(id) !== before;
+    if (state === undefined) return true;
+    if (operation?.command === 'end_handeye_calibration')
+      return state.action?.action === operation.command
+        || (state.last_action?.action === operation.command && lastStarted(id) !== before);
+    return state.action !== undefined || lastStarted(id) !== before;
   });
   const busy = pending || !shown;
   const run = async (
@@ -88,28 +92,63 @@ function useRequest(states: readonly ComponentState[]) {
  * only an action in progress or this request in flight
  * disables them. A refused request shows under them.
  */
-export function ComponentActions({ state, enabled, states = [], className = 'dactions', applicationStartId = null }: {
+export function ComponentActions({
+  state, enabled, states = [], className = 'dactions', applicationStartId = null, onHandeyeSession,
+}: {
   state: ComponentState;
   enabled: boolean;
   /** The current application start; recover-enable names it (null: unknown). */
   applicationStartId?: ApplicationStartId | null;
   states?: readonly ComponentState[];
   className?: string;
+  onHandeyeSession?: (cameraId: string, active: boolean) => void;
 }) {
   const request = useRequest([state]);
   const id = state.component_id;
   const busy = !enabled || request.pending || state.action !== undefined;
+  const startingHandeye = state.action?.action === 'start_handeye_calibration'
+    || (state.action === undefined
+      && state.details?.some(({ name, value }) => name === 'handeye_session' && value === 'starting'));
+  const disabled = (action: ComponentAction) => {
+    if (action === 'end_handeye_calibration' && startingHandeye)
+      return !enabled || request.pending;
+    if (action === 'start_handeye_calibration' && state.lifecycle !== 'enabled') return true;
+    return busy;
+  };
   // Power off and Reboot ask first, like Reset and Halt.
-  const [confirming, setConfirming] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState<ComponentAction | null>(null);
   // Enable on a faulted or e-stopped component recovers first, after the operator confirms the causes.
   const [recovering, setRecovering] = useState(false);
   const recover = needsRecovery(state, states);
   const confirmButton = useRef<HTMLButtonElement | null>(null);
   const owner = ownerIds(states).has(id);
-  const send = (action: string) => {
-    // A robot controller's Recover runs as a group so its unprepared members prepare after it.
-    void request.run([id], () => (owner && action === 'recover'
-      ? api.components.groupAction('recover', [id]) : api.components.action(id, action)), {
+  const [handeye, setHandeye] = useState<{
+    action: HandeyeAction;
+    before: number | undefined;
+    applicationStartId: ApplicationStartId | null;
+  } | null>(null);
+  const last = state.last_action;
+  useEffect(() => {
+    if (handeye === null) return;
+    if (handeye.applicationStartId !== applicationStartId) {
+      setHandeye(null);
+      return;
+    }
+    if (last?.action !== handeye.action || last.started_at_ns === handeye.before) return;
+    setHandeye(null);
+    if (last.outcome === 'succeeded') onHandeyeSession?.(id, last.action === 'start_handeye_calibration');
+  }, [applicationStartId, handeye, id, last, onHandeyeSession]);
+
+  const send = (action: ComponentAction) => {
+    void request.run([id], async () => {
+      // Recover runs as a group so the controller's unprepared members prepare after it.
+      if (owner && action === 'recover') return api.components.groupAction('recover', [id]);
+      const accepted = await api.components.action(id, action);
+      if (action === 'start_handeye_calibration' || action === 'end_handeye_calibration') {
+        setHandeye({ action, before: last?.started_at_ns, applicationStartId });
+      }
+      return accepted;
+    }, {
       command: action, label: actionBusyLabel(action), name: `${actionLabel(action)} ${id}`,
     });
   };
@@ -118,7 +157,7 @@ export function ComponentActions({ state, enabled, states = [], className = 'dac
     <>
       <div className={className}>
         {offeredActions(state, owner).map((action) => (
-          <button key={action} type="button" disabled={busy}
+          <button key={action} type="button" disabled={disabled(action)}
             title={busyReason(request.operation) ?? undefined}
             onClick={(event) => {
               confirmButton.current = event?.currentTarget ?? null;
@@ -193,13 +232,16 @@ export function concernedOwnerFault(state: ComponentState, states: readonly Comp
  * and, as a banner, an owner fault that concerns it. `embedded`: the rows
  * only, for a card that shows the state itself (the robot controller card's header).
  */
-export function ComponentStatePanel({ state, enabled, states = [], embedded = false, applicationStartId = null }: {
+export function ComponentStatePanel({
+  state, enabled, states = [], embedded = false, applicationStartId = null, onHandeyeSession,
+}: {
   state: ComponentState;
   enabled: boolean;
   /** The current application start; recover-enable names it (null: unknown). */
   applicationStartId?: ApplicationStartId | null;
   states?: readonly ComponentState[];
   embedded?: boolean;
+  onHandeyeSession?: (cameraId: string, active: boolean) => void;
 }) {
   const id = state.component_id;
   const fault = state.fault === undefined ? null : faultPresentation(state.fault);
@@ -250,6 +292,8 @@ export function ComponentStatePanel({ state, enabled, states = [], embedded = fa
           {fault.since !== null && <small className="muted" title={fault.sinceUtc ?? undefined}> {fault.since}</small>}
           <p>{fault.detail}</p>
           {fault.vendor !== null && <p className="muted">{fault.vendor}</p>}
+          {fault.cause !== null && <p className="muted">{fault.cause}</p>}
+          {fault.externalText !== null && <p className="muted">{fault.externalText}</p>}
           {fault.operatorAction !== null && <p>Operator action: {fault.operatorAction}</p>}
           {fault.outputTail !== null && <ProcessOutputTail text={fault.outputTail} />}
         </div>
@@ -264,7 +308,8 @@ export function ComponentStatePanel({ state, enabled, states = [], embedded = fa
           ))}
         </dl>
       )}
-      <ComponentActions state={state} enabled={enabled} states={states} applicationStartId={applicationStartId} />
+      <ComponentActions state={state} enabled={enabled} states={states} applicationStartId={applicationStartId}
+        onHandeyeSession={onHandeyeSession} />
     </Root>
   );
 }

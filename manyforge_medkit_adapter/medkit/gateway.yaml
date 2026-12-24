@@ -1,0 +1,16 @@
+# ManyForge's ros2_medkit gateway configuration (0.7.2 parameter names,
+# src/ros2_medkit_gateway/src/gateway_node.cpp). The entrypoint adds the bind
+# address, the port, the manifest path and a per-start JWT secret.
+#
+# Authentication is on for every write (POST, PUT, DELETE) and no client is
+# configured, so the gateway refuses every write. Out of the box the gateway exposes every ROS service and action
+# it finds as an operation; nothing may command the cell around ManyForge
+# (OD-522 (6)).
+ros2_medkit_gateway:
+  ros__parameters:
+    discovery:
+      mode: "hybrid"
+      manifest_strict_validation: true
+    auth:
+      enabled: true
+      require_auth_for: "write"

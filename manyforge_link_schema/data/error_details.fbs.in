@@ -1,0 +1,217 @@
+// Hand-written (the one owner of these declarations); copied verbatim into the
+// generated schema/error_details.fbs by tools/generate_history_schema.py,
+// after ErrorReason and the ErrorDetails union it generates from
+// data/error_details.yaml.
+//
+// The one typed error of every link (OD-516 (3.4)): the execution links
+// (shared.fbs includes this file) and the engine, Manager, Headless and
+// receiver links carry the same LinkError. An error is code + reason +
+// typed details + typed cause + external text + producer (C18, C19,
+// OD-516 (3.3), (3.5)); it carries no rendered text: readers render the
+// catalog's text for the code and reason (C19).
+// One route for every error (OD-547): its producer's process records it
+// once, whole, through its existing writer; every carrier passes the code,
+// the reason, the lean details (lean_cut, common.fbs) and one `reference`
+// to that record. The bounds of one LinkError are constants
+// (link_catalog.generated.hpp kLinkErrorMaxWireBytes, kLinkErrorMaxJsonBytes).
+// The tables an arm refers to live here too (this file includes only
+// common.fbs, so no include cycle): SignalReference and
+// OperationPreemptionActor (moved from shared.fbs), P2RecoveryOfferReference
+// (the offer reference of a refused recovery release, OD-511 (d)).
+
+/// Text that entered ManyForge from outside it: a controller's, a library's,
+/// a parser's or the operating system's (C19, OD-516 (3.1), (3.5)). At most
+/// one per error, bounded at 1 KiB; a robot controller's text is cut at
+/// 256 B by its producer. `cut` marks a text cut at its bound; the whole
+/// text then stays in the record the error's `reference` names (OD-501 (3),
+/// OD-547 (1)). ManyForge's own text is never here: it is a code, a reason
+/// and typed details.
+table ExternalText {
+  text:string (required, capacity: "message");
+  cut:bool;
+}
+
+/// The record that holds an error whole (OD-547 (1), (4)): its writer
+/// process's epoch (a nonzero 64-bit value the writer draws at its start)
+/// and the writer's record sequence in that epoch (from 1). One form for
+/// every writer: the Manager historian, the host's History record, the
+/// Kernel journal writer (the journal row's identity) and the engine. On a
+/// hot path it is two integers: no digest, no allocation (C2, C6). History
+/// resolves it: the holding record names it at its top level as
+/// `error_reference` (ErrorReferenceText, "<16 hex epoch>-<decimal
+/// sequence>"), an indexed History key (sqlite_event_history_store.cpp
+/// kCorrelationNames), read by the History query's `error_reference` filter.
+table ErrorReference {
+  writer_epoch:ulong;
+  sequence:ulong;
+}
+
+/// A typed error's cause (C18): the peer's error, one level deep
+/// (OD-511 (d)): its code, reason, producer, external text and the
+/// reference to the peer's own whole record (OD-547 (3)); no details (the
+/// peer's record holds them) and no cause of its own.
+table ErrorCause (error_shape) {
+  code:string (required, capacity: "identity");
+  reason:ErrorReason = null (omittable);
+  producer:string (required, capacity: "identity");
+  external_text:ExternalText (omittable);
+  reference:ErrorReference (omittable);
+}
+
+/// A typed failure on any link: a refused request's result, an owner's error,
+/// or an error frame. `reason` is one of the values its code allows (the
+/// ErrorReason value's `error_codes`); `details` is the arm whose json lists
+/// the code, `none` for a code without members. The encoders refuse any other
+/// combination (error_shape, generate_link_schema.py). `details` are lean
+/// (lean_cut); `reference` names the record that holds this error whole
+/// (OD-547 (1)): absent only when no record was written.
+table LinkError (error_shape) {
+  code:string (required, capacity: "identity");
+  reason:ErrorReason = null (omittable);
+  details:ErrorDetails (required, json_tag: "", json_discriminator: "code");
+  producer:string (required, capacity: "identity");
+  cause:ErrorCause (omittable);
+  external_text:ExternalText (omittable);
+  reference:ErrorReference (omittable);
+}
+
+/// An I/O rule row's, sample's or evaluation's error: its code and reason only
+/// (OD-511 (a)). The whole error stays once in the participant's
+/// `terminal_error` or `terminal_fact.error`; the text is the catalog's,
+/// rendered at presentation (C19).
+table ErrorCodeReason (error_shape) {
+  code:string (required, capacity: "identity");
+  reason:ErrorReason = null (omittable);
+}
+
+/// The last frame of a side that found a defect; it closes after it.
+table ErrorFrame {
+  error:LinkError (required);
+}
+
+/// A typed problem's expected value (OD-516 (3.1), OD-518 D2): one of five
+/// small forms, chosen by `kind`.
+enum ProblemJsonKind : ubyte { object, array, string, number, integer, boolean, null }
+/// The JSON kind the value must have (problem `wrong_type`).
+table ExpectedJsonKind {
+  json_kind:ProblemJsonKind;
+}
+/// The bound the value must not pass: a count or a byte size (`too_large`).
+table ExpectedLimit {
+  limit:ulong;
+}
+/// The range the value must lie in (`out_of_range`); a side without a bound
+/// is absent.
+table ExpectedRange {
+  minimum:double = null (omittable);
+  maximum:double = null (omittable);
+}
+/// The token the value must be: a version, an enum value (`version_unsupported`).
+table ExpectedToken {
+  token:string (required, capacity: "identity");
+}
+/// The path of the value this one must match (`mismatch`), with instance ids
+/// filled in (OD-518 D1).
+table ExpectedPath {
+  path:string (required, capacity: "text");
+}
+union ProblemExpectedForm { json_kind: ExpectedJsonKind, limit: ExpectedLimit, range: ExpectedRange,
+                            token: ExpectedToken, path: ExpectedPath }
+/// What is wrong with a value (OD-516 (3.1); DEPLOY census §3), append-only.
+enum ProblemKind : ubyte { missing, mismatch, duplicate, not_canonical, too_large, unknown_reference,
+                           cardinality, stale, not_allowed, invalid_identifier, out_of_range, wrong_type,
+                           graph_shape, version_unsupported, incomplete, ambiguous_reference, empty,
+                           unsupported, unknown_member, integrity_failed, syntax, not_finite, invalid_value,
+                           unavailable }
+
+/// The offending value a problem found (OD-549 (2)): an identifier-capacity
+/// text or a number, chosen by `kind`.
+table ActualText {
+  value:string (required, capacity: "identity");
+}
+table ActualNumber {
+  value:double;
+}
+union ProblemActualForm { text: ActualText, number: ActualNumber }
+
+/// ManyForge's own validator or codec finding, as typed details of the
+/// boundary's wrapper code (OD-516 (3.1)): where (`path`: the schema path with
+/// instance ids filled in, OD-518 D1), what (`problem`), when one form says
+/// it, what was expected (OD-518 D2), and the offending value (`actual`,
+/// OD-549 (2)). It replaces the prose of the validator's exception. The
+/// conversion rule (OD-549 (2), OD-491): an identifier of the item at the
+/// path is a path key, the offending value is `actual`, outside text is the
+/// error's `external_text`, a peer's or an inner error is its `cause`.
+table ValidationProblem {
+  path:string (required, capacity: "text");
+  problem:ProblemKind;
+  expected:ProblemExpectedForm (omittable, json_tag: "kind");
+  actual:ProblemActualForm (omittable, json_tag: "kind");
+}
+
+/// {component_id, signal_name} (ProgramSignalReferenceDTO).
+table SignalReference {
+  component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  signal_name:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+/// EncodeOperationState R:1820.
+table OperationPreemptionActor {
+  operation_id:ulong;
+  node_instance_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  node_attempt_id:ulong;
+}
+
+/// The offer a refused recovery release came from (OD-498 (a) A4): a
+/// reference, not a copy; the whole offer is in the status (P2) and History.
+/// RunOwner::RecoveryOffer's typed members (run_owner.hpp).
+table P2RecoveryOfferReference {
+  offer_id:string (required, capacity: "identity");  // the offer id (sha256 hex, P2RecoveryOffer.offer_id)
+  offer_revision:ulong;
+  node_instance_id:string (required, capacity: "identity");  // OD-487 item 27: identity
+  node_attempt_id:ulong;
+}
+
+/// A collision query's diagnostics, typed (OD-518 D8, DEPLOY census STOP-D8):
+/// replaces the 24-key string map `raw_diagnostics` of the collision result
+/// (manyforge_core/include/manyforge_core/types/collision.hpp:402, :791,
+/// :884). CORE owns the type, DEPLOY writes it
+/// (manyforge_collision/src/manyforge_collision_engine.cpp, lines below).
+/// Every member is set only by the path that names it. The pair lists hold
+/// one entry per geometry pair (today appended as "<pair>;" text); on the
+/// carriers each keeps its first pair plus `<list>_total` (lean_cut,
+/// OD-547 (2)).
+table CollisionDiagnostics {
+  timeout_budget_ns:ulong = null (omittable);  // :254
+  timeout_includes_snapshot_sync:bool = null (omittable);  // :263
+  timeout_observed_duration_ns:ulong = null (omittable);  // :266
+  cancel_reason:string (omittable, capacity: "identity");  // :2134, :2206, :2396, :2577, :2673 (cancel.reason() token)
+  snapshot_format_version:ulong = null (omittable);  // :2141 (a number as text today)
+  query_revision_id:ulong = null (omittable);  // :2150 (a number as text today)
+  snapshot_revision_id:ulong = null (omittable);  // :2152 (a number as text today)
+  required_capability:string (omittable, capacity: "identity");  // :2161, :2328
+  robot_state_error:string (omittable, capacity: "identity");  // :2183, the configuration error's code
+  robot_state_error_reason:string (omittable, capacity: "identity");  // :2185, its reason token
+  snapshot_sync_error:string (omittable, capacity: "identity");  // :2196, :2350, :2368, a token (today sync_snapshot_locked's text)
+  snapshot_sync_duration_ns:ulong = null (omittable);  // :2197, :2207, :2214, :2227
+  total_call_duration_ns:ulong = null (omittable);  // :2216, :2229
+  distance_scope_error:string (omittable, capacity: "identity");  // :2307 (selected_distance_pairs_validation_reason), :2317 (today prose: a token)
+  snapshot_required:bool = null (omittable);  // :2388 (today a constant sentence)
+  unknown_collision_pairs:[string] (omittable, string_capacity: "text", capacity: "1", lean_cut);  // :2444
+  unknown_collision_pairs_total:ulong = null (omittable);
+  collision_diagnostics_available:bool = null (omittable);  // :2484 ("false" today)
+  unknown_distance_pairs:[string] (omittable, string_capacity: "text", capacity: "1", lean_cut);  // :2530
+  unknown_distance_pairs_total:ulong = null (omittable);
+  nonfinite_distance_pairs:[string] (omittable, string_capacity: "text", capacity: "1", lean_cut);  // :2538, :2617
+  nonfinite_distance_pairs_total:ulong = null (omittable);
+  mesh_depth_inconclusive:string (omittable, capacity: "identity");  // :2608 (mesh_depth_failure_code)
+  mesh_depth_inconclusive_pairs:[string] (omittable, string_capacity: "text", capacity: "1", lean_cut);  // :2610
+  mesh_depth_inconclusive_pairs_total:ulong = null (omittable);
+  missing_selected_distance_pairs:[string] (omittable, string_capacity: "text", capacity: "1", lean_cut);  // :2649 ("<body_a> <-> <body_b>")
+  missing_selected_distance_pairs_total:ulong = null (omittable);
+  contradictory_selected_distance_pairs:[string] (omittable, string_capacity: "text", capacity: "1", lean_cut);  // :2653
+  contradictory_selected_distance_pairs_total:ulong = null (omittable);
+  /// `engine_exception` (:2256, :2686, the collision library's exc.what()):
+  /// outside text (OD-516 (3.5)).
+  external_text:ExternalText (omittable);
+}

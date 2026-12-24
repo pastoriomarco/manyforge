@@ -1,12 +1,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include "roboplan_planner_backend_test_access.hpp"
+
+#include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
 #include <manyforge_roboplan/roboplan_planner_backend.hpp>
-#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -17,12 +21,35 @@ namespace {
 using core::ErrorCode;
 using core::ErrorDTO;
 
-[[nodiscard]] ErrorDTO error(ErrorCode code, std::string message,
-                             std::string reason,
-                             std::map<std::string, std::string> details = {}) {
-  details["reason"] = std::move(reason);
-  return ErrorDTO{std::string(core::to_string(code)), std::move(message),
-                  std::move(details)};
+// Declared before the projection lock: what admission's offer restore left
+// is released, and its refusal reported, after the lock.
+struct AfterProjectionLock final {
+  OccupancyMapRestore restore{};
+  ~AfterProjectionLock() {
+    if (restore.refusal) restore.condition->Raise(std::move(*restore.refusal));
+    if (restore.refusal_ended) restore.condition->Clear();
+  }
+};
+
+[[nodiscard]] ErrorDTO error(const ErrorCode code,
+                             const core::ErrorReason reason) {
+  return core::MakeError(core::to_string(code), reason);
+}
+
+// A caught transport failure: a ManyForge typed error becomes the cause, any
+// other (outside) exception's text becomes external_text.
+[[nodiscard]] ErrorDTO transport_error(const ErrorCode code,
+                                       const core::ErrorReason reason,
+                                       const std::exception &exception) {
+  auto carrier = core::MakeError(core::to_string(code), reason);
+  if (dynamic_cast<const core::TypedError *>(&exception) != nullptr ||
+      dynamic_cast<const core::ProblemError *>(&exception) != nullptr) {
+    core::SetCause(carrier,
+                   core::CauseOf(exception, carrier.code, "kernel"));
+  } else {
+    core::SetExternalText(carrier, exception.what());
+  }
+  return carrier;
 }
 
 [[nodiscard]] core::PlanResultDTO plan_error(ErrorDTO value) {
@@ -42,9 +69,7 @@ using core::ErrorDTO;
       !core::IsExactLowercaseSha256Digest(world->revision.content_hash) ||
       policy->revision.revision_id == 0U ||
       !core::IsExactLowercaseSha256Digest(policy->revision.content_hash)) {
-    return error(ErrorCode::kInvalidRequest,
-                 "RoboPlan requires one exact retained world and policy",
-                 "native_planner_projection_inventory_invalid");
+    return error(ErrorCode::kInvalidRequest, core::ErrorReason::native_planner_projection_inventory_invalid);
   }
   return std::nullopt;
 }
@@ -177,9 +202,7 @@ validate_plan_binding(const core::PlanRequestDTO &request,
       requested_revision.graph_revision != anchored_revision.graph_revision ||
       requested_revision.scene_revision.scene_id !=
           anchored_revision.scene_revision.scene_id) {
-    return error(ErrorCode::kInvalidRequest,
-                 "Planning request crosses the retained projection lineage",
-                 "native_planner_projection_binding_mismatch");
+    return error(ErrorCode::kInvalidRequest, core::ErrorReason::native_planner_projection_binding_mismatch);
   }
   if (!request.operation_id.nonzero() || !request.participant_id.nonzero() ||
       request.program_revision.empty() ||
@@ -204,10 +227,7 @@ validate_plan_binding(const core::PlanRequestDTO &request,
       request.provider_manifest_revision.empty() ||
       request.provider_runtime_epoch.empty() ||
       !runtime_units_valid(request.runtime_unit_bindings)) {
-    return error(
-        ErrorCode::kInvalidRequest,
-        "Planning request lacks complete owner-issued runtime identity",
-        "native_planner_runtime_identity_incomplete");
+    return error(ErrorCode::kInvalidRequest, core::ErrorReason::native_planner_runtime_identity_incomplete);
   }
   if (request.controllable_component_id != binding.controllable_component_id ||
       request.command_target_id != binding.command_target_id ||
@@ -223,15 +243,11 @@ validate_plan_binding(const core::PlanRequestDTO &request,
       request.resources != binding.resources ||
       !contains_frame(binding, request.base_frame) ||
       !contains_frame(binding, request.tcp_frame)) {
-    return error(ErrorCode::kInvalidRequest,
-                 "Planning request crosses its exact participant binding",
-                 "native_planner_participant_binding_mismatch");
+    return error(ErrorCode::kInvalidRequest, core::ErrorReason::native_planner_participant_binding_mismatch);
   }
   const auto state = core::validate_controlled_state(request.start_state);
   if (!state.ok() || !state_matches_request(request)) {
-    return error(ErrorCode::kStartStateMismatch,
-                 "Planning start state crosses its active control binding",
-                 "native_planner_start_state_binding_mismatch");
+    return error(ErrorCode::kStartStateMismatch, core::ErrorReason::native_planner_start_state_binding_mismatch);
   }
   return std::nullopt;
 }
@@ -256,9 +272,7 @@ validate_ik_binding(const core::IkRequestDTO &request,
       requested_revision.graph_revision != anchored_revision.graph_revision ||
       requested_revision.scene_revision.scene_id !=
           anchored_revision.scene_revision.scene_id) {
-    return error(ErrorCode::kInvalidRequest,
-                 "IK request crosses the retained projection lineage",
-                 "native_ik_projection_binding_mismatch");
+    return error(ErrorCode::kInvalidRequest, core::ErrorReason::native_ik_projection_binding_mismatch);
   }
   if (request.controllable_component_id != binding.controllable_component_id ||
       request.command_target_id != binding.command_target_id ||
@@ -267,19 +281,14 @@ validate_ik_binding(const core::IkRequestDTO &request,
       !contains_frame(binding, request.base_frame) ||
       !contains_frame(binding, request.tcp_frame) ||
       request.seed_state.joint_names != binding.compiled_joint_names) {
-    return error(ErrorCode::kInvalidRequest,
-                 "IK request crosses its exact participant binding",
-                 "native_ik_participant_binding_mismatch");
+    return error(ErrorCode::kInvalidRequest, core::ErrorReason::native_ik_participant_binding_mismatch);
   }
   const auto state = core::validate_controlled_state(request.seed_state);
   if (!state.ok() || !ik_state_matches_request(request)) {
-    return error(ErrorCode::kStartStateMismatch,
-                 "IK seed crosses its exact participant binding",
-                 "native_ik_seed_binding_mismatch");
+    return error(ErrorCode::kStartStateMismatch, core::ErrorReason::native_ik_seed_binding_mismatch);
   }
   if (!std::isfinite(request.timeout_s)) {
-    return error(ErrorCode::kInvalidRequest, "IK timeout must be finite",
-                 "native_ik_timeout_invalid");
+    return error(ErrorCode::kInvalidRequest, core::ErrorReason::native_ik_timeout_invalid);
   }
   return std::nullopt;
 }
@@ -343,16 +352,15 @@ core::Result<void> RoboPlanPlannerBackend::RebindProjection(
     const core::ProjectionLeaseBindingDTO& expected_predecessor,
     core::ProjectionLeaseBindingDTO candidate) {
   if (!expected_predecessor.valid() || !candidate.valid()) {
-    return core::Result<void>::Err(error(
-        ErrorCode::kInvalidRequest, "planner product rebind has an invalid lease",
-        "native_planner_product_rebind_invalid"));
+    return core::Result<void>::Err(
+        error(ErrorCode::kInvalidRequest,
+              core::ErrorReason::native_planner_product_rebind_invalid));
   }
   std::unique_lock lock(projection_mutex_);
   if (projection_binding_ != expected_predecessor) {
-    return core::Result<void>::Err(error(
-        ErrorCode::kInvalidStateTransition,
-        "planner product rebind crossed its exact predecessor",
-        "native_planner_product_rebind_stale_predecessor"));
+    return core::Result<void>::Err(
+        error(ErrorCode::kInvalidStateTransition,
+              core::ErrorReason::native_planner_product_rebind_stale_predecessor));
   }
   // The candidate client selects the exact retained Scene lease per request.
   // Re-anchor the unchanged worker without replacing its engine or model.
@@ -361,17 +369,31 @@ core::Result<void> RoboPlanPlannerBackend::RebindProjection(
 }
 
 core::Result<void> IRoboPlanCandidateClient::replace_retained_model(
-    const RoboPlanWorkerModelDTO &) {
-  return core::Result<void>::Err(error(
-      ErrorCode::kInvalidStateTransition,
-      "Fixed RoboPlan candidate client cannot replace its planning model",
-      "native_planner_model_replacement_unavailable"));
+    const RoboPlanWorkerModelDTO &, std::shared_ptr<const void> &) {
+  return core::Result<void>::Err(
+      error(ErrorCode::kInvalidStateTransition,
+            core::ErrorReason::native_planner_model_replacement_unavailable));
 }
 
 core::Result<void>
 RoboPlanPlannerBackend::ReplaceRetainedModel(const RoboPlanWorkerModelDTO &model) {
+  // Declared before the lock: the retired map offer is released after it.
+  std::shared_ptr<const void> retired;
   std::unique_lock lock(projection_mutex_);
-  return candidate_client_->replace_retained_model(model);
+  return candidate_client_->replace_retained_model(model, retired);
+}
+
+bool RoboPlanPlannerBackendTestAccess::projection_lock_free(
+    const RoboPlanPlannerBackend &backend) {
+  bool free = false;
+  std::thread probe([&] {
+    if (backend.projection_mutex_.try_lock()) {
+      free = true;
+      backend.projection_mutex_.unlock();
+    }
+  });
+  probe.join();
+  return free;
 }
 
 core::Result<void> RoboPlanPlannerBackend::ReplaceRetainedSettings(
@@ -380,12 +402,35 @@ core::Result<void> RoboPlanPlannerBackend::ReplaceRetainedSettings(
   return candidate_client_->replace_retained_settings(settings);
 }
 
+OccupancyMapRestore RoboPlanPlannerBackend::admit_occupancy_map(
+    const std::uint64_t prepared, std::unique_lock<std::shared_mutex> &projection_lock) {
+  // OD-649 admission, the ordering point with a Load's map binding: a
+  // binding installed after it counts as after this request. One installed
+  // since the preparation is prepared for now, with the projection lock
+  // left (preparation encodes and offers, never under it), once: the
+  // request then plans with that binding's map, or a later one.
+  if (candidate_client_->installed_occupancy_map_generation() > prepared) {
+    projection_lock.unlock();
+    static_cast<void>(candidate_client_->before_request());
+    projection_lock.lock();
+  }
+  // A model replacement (under this lock) since the preparation retired the
+  // worker's offer: restored here, in memory only, before the computation.
+  return candidate_client_->restore_occupancy_map_offer();
+}
+
 core::PlanResultDTO
-RoboPlanPlannerBackend::plan(const core::PlanRequestDTO &request) {
+RoboPlanPlannerBackend::plan(const core::PlanRequestDTO &request,
+                             std::stop_token stop) {
   const auto setup_started = std::chrono::steady_clock::now();
+  // With no lock held (the client is never replaced): e.g. the cell's newest
+  // occupancy map, encoded and offered (OD-649). Part of the setup time.
+  const auto prepared = candidate_client_->before_request();
+  AfterProjectionLock after_lock;
   // Select and consume one operation's worker allowances atomically. Another
   // plan or IK request must not replace them between selection and computation.
   std::unique_lock projection_lock(projection_mutex_);
+  after_lock.restore = admit_occupancy_map(prepared, projection_lock);
   if (auto invalid = validate_plan_binding(request, projection_binding_,
                                            candidate_binding_);
       invalid.has_value()) {
@@ -427,12 +472,14 @@ RoboPlanPlannerBackend::plan(const core::PlanRequestDTO &request) {
                                         request.action_span,
                                         request.moving_replacement};
   candidate.collision_mode = request.collision_mode;
+  candidate.blend = request.blend;
   candidate.diagnostic_qualified_target = request.diagnostic_qualified_target;
-  if (candidate.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled) {
+  if (candidate.blend ||
+      candidate.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled) {
     candidate.planning_timeout_s -= std::chrono::duration<double>(
         std::chrono::steady_clock::now() - setup_started).count();
     if (!std::isfinite(candidate.planning_timeout_s) || candidate.planning_timeout_s <= 0.0)
-      return plan_error(error(ErrorCode::kPlanningTimeout, "Diagnostic planning timed out", "planning_timeout"));
+      return plan_error(error(ErrorCode::kPlanningTimeout, core::ErrorReason::planning_timeout));
   }
   if (candidate.moving_replacement) {
     const auto setup_elapsed = std::chrono::duration<double>(
@@ -445,48 +492,58 @@ RoboPlanPlannerBackend::plan(const core::PlanRequestDTO &request) {
     if (planning) *planning -= setup_elapsed;
     if ((std::isfinite(remaining) && remaining <= 0.0) ||
         (planning && std::isfinite(*planning) && *planning <= 0.0)) {
-      return plan_error(error(ErrorCode::kPlanningTimeout,
-                              "Moving replacement preparation timed out",
-                              "planning_timeout"));
+      return plan_error(error(ErrorCode::kPlanningTimeout, core::ErrorReason::planning_timeout));
     }
   }
   try {
     std::optional<core::ControlledStateDTO> qualified_target;
-    auto result = candidate_client_->compute_with_target(candidate, &qualified_target);
+    std::optional<core::BlendSplitDTO> blend_split;
+    std::optional<std::uint64_t> occupancy_map_revision;
+    auto result = candidate_client_->compute_with_target(
+        candidate, std::move(stop), &qualified_target, &blend_split,
+        &occupancy_map_revision);
     if (!result.ok()) {
       auto failure = plan_error(result.error());
       failure.target_qualified = qualified_target.has_value();
       failure.qualified_target = std::move(qualified_target);
+      failure.occupancy_map_revision = occupancy_map_revision;
       return failure;
     }
-    if (!trajectory_shape_valid(result.value(), candidate_binding_)) {
+    const bool cut_valid = !blend_split || (candidate.blend &&
+        blend_split->valid() &&
+        blend_split->cut_s > candidate.blend->minimum_cut_s &&
+        !candidate.blend->active.waypoints.empty() &&
+        blend_split->cut_s < candidate.blend->active.waypoints.back().time_from_start_s &&
+        !result.value().waypoints.empty() &&
+        blend_split->rejoin_s <= result.value().waypoints.back().time_from_start_s);
+    if (!trajectory_shape_valid(result.value(), candidate_binding_) ||
+        candidate.blend.has_value() != blend_split.has_value() || !cut_valid) {
       return plan_error(
-          error(ErrorCode::kInvariantViolation,
-                "RoboPlan candidate returned a malformed portable trajectory",
-                "native_planner_result_invalid"));
+          error(ErrorCode::kInvariantViolation, core::ErrorReason::native_planner_result_invalid));
     }
     return {std::move(result.value()), std::nullopt,
-            request.projection_binding.projection_revision};
+            request.projection_binding.projection_revision, false, {}, blend_split,
+            occupancy_map_revision};
   } catch (const std::exception &exception) {
-    return plan_error(error(ErrorCode::kPlanningFailed,
-                            "RoboPlan candidate transport failed: " +
-                                std::string(exception.what()),
-                            "native_planner_transport_failure"));
+    return plan_error(transport_error(ErrorCode::kPlanningFailed,
+                                      core::ErrorReason::native_planner_transport_failure,
+                                      exception));
   } catch (...) {
     return plan_error(error(ErrorCode::kPlanningFailed,
-                            "RoboPlan candidate transport failed",
-                            "native_planner_transport_failure"));
+                            core::ErrorReason::native_planner_transport_failure));
   }
 }
 
-void RoboPlanPlannerBackend::request_cancel() {
-  candidate_client_->request_cancel();
-}
-
 core::IkResultDTO
-RoboPlanPlannerBackend::solve_ik(const core::IkRequestDTO &request) {
+RoboPlanPlannerBackend::solve_ik(const core::IkRequestDTO &request,
+                                 std::stop_token stop) {
   const auto setup_started = std::chrono::steady_clock::now();
+  // As for plan; a diagnostic IK (collision disabled) checks no map.
+  const bool enforced = request.collision_mode != core::PlannerCollisionMode::kDiagnosticDisabled;
+  const auto prepared = enforced ? candidate_client_->before_request() : 0U;
+  AfterProjectionLock after_lock;
   std::unique_lock projection_lock(projection_mutex_);
+  if (enforced) after_lock.restore = admit_occupancy_map(prepared, projection_lock);
   if (auto invalid =
           validate_ik_binding(request, projection_binding_, candidate_binding_);
       invalid.has_value()) {
@@ -509,45 +566,47 @@ RoboPlanPlannerBackend::solve_ik(const core::IkRequestDTO &request) {
   }
   if (request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled &&
       !request.diagnostic_tolerances)
-    return ik_error(error(ErrorCode::kInvalidRequest, "Diagnostic IK tolerances are missing", "native_ik_request_invalid"));
+    return ik_error(error(ErrorCode::kInvalidRequest, core::ErrorReason::native_ik_request_invalid));
   if (request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled &&
       (!std::isfinite(request.timeout_s) || request.timeout_s <= 0.0))
-    return ik_error(error(ErrorCode::kPlanningTimeout, "Diagnostic IK has no remaining budget", "planning_timeout"));
+    return ik_error(error(ErrorCode::kPlanningTimeout, core::ErrorReason::planning_timeout));
   double timeout = request.timeout_s > 0.0
                        ? request.timeout_s : config_.default_single_shot_ik_timeout_s;
   if (request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled) {
     timeout -= std::chrono::duration<double>(std::chrono::steady_clock::now() - setup_started).count();
     if (!std::isfinite(timeout) || timeout <= 0.0)
-      return ik_error(error(ErrorCode::kPlanningTimeout, "Diagnostic IK timed out", "planning_timeout"));
+      return ik_error(error(ErrorCode::kPlanningTimeout, core::ErrorReason::planning_timeout));
   }
+  std::optional<std::uint64_t> occupancy_map_revision;
   try {
     auto result = request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled
         ? candidate_client_->solve_ik_diagnostic(request.goal_pose, request.base_frame,
-              request.tcp_frame, request.seed_state, timeout, request.diagnostic_tolerances)
+              request.tcp_frame, request.seed_state, timeout, request.diagnostic_tolerances,
+              std::move(stop))
         : candidate_client_->solve_ik(request.goal_pose, request.base_frame,
-              request.tcp_frame, request.seed_state, timeout);
+              request.tcp_frame, request.seed_state, timeout, std::move(stop),
+              &occupancy_map_revision);
     if (!result.ok()) {
-      return ik_error(result.error());
+      auto failed = ik_error(result.error());
+      failed.occupancy_map_revision = occupancy_map_revision;
+      return failed;
     }
     if (result.value().size() != candidate_binding_.resources.size() ||
         !std::all_of(result.value().begin(), result.value().end(),
                      [](double value) { return std::isfinite(value); })) {
       return ik_error(
-          error(ErrorCode::kInvariantViolation,
-                "RoboPlan candidate returned a malformed IK solution",
-                "native_ik_result_invalid"));
+          error(ErrorCode::kInvariantViolation, core::ErrorReason::native_ik_result_invalid));
     }
     return {true, candidate_binding_.resources,
             candidate_binding_.compiled_joint_names, std::move(result.value()),
-            std::nullopt};
+            std::nullopt, occupancy_map_revision};
   } catch (const std::exception &exception) {
-    return ik_error(
-        error(ErrorCode::kIkFailed,
-              "RoboPlan IK transport failed: " + std::string(exception.what()),
-              "native_ik_transport_failure"));
+    return ik_error(transport_error(ErrorCode::kIkFailed,
+                                    core::ErrorReason::native_ik_transport_failure,
+                                    exception));
   } catch (...) {
-    return ik_error(error(ErrorCode::kIkFailed, "RoboPlan IK transport failed",
-                          "native_ik_transport_failure"));
+    return ik_error(error(ErrorCode::kIkFailed,
+                          core::ErrorReason::native_ik_transport_failure));
   }
 }
 

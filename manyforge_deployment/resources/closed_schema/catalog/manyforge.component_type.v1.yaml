@@ -1,6 +1,6 @@
 api_version: manyforge.closed_schema.v1
 schema_id: manyforge.component_type.v1
-schema_revision: sha256:4c1a934edc63d9da5eac2d1aef76d86142fcb797950a12306009e028d551c3fa
+schema_revision: sha256:4f7ca918f4e7f2b784e1ae2e1c8c7793ec70f40298d135121392c95ba0528696
 schema_purpose: artifact_document
 root_definition_id: component_type
 definitions:
@@ -364,6 +364,19 @@ definitions:
             constraints:
               - kind: string_format
                 value: portable_id
+        - field_id: max_attached_objects
+          presence: optional
+          default:
+            kind: materialized
+            value: 1
+          value_schema:
+            kind: scalar
+            scalar_type: integer
+            constraints:
+              - kind: minimum
+                value: 1
+              - kind: maximum
+                value: 4096
   - definition_id: command_target_model_group_role
     value_schema:
       kind: object

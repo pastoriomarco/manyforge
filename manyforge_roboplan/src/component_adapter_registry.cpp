@@ -1,6 +1,8 @@
 #include <manyforge_roboplan/component_adapter_registry.hpp>
 #include <manyforge_roboplan/controller_launch_artifacts.hpp>
 
+#include <manyforge_core/types/typed_error.hpp>
+
 #include <ament_index_cpp/get_resource.hpp>
 #include <ament_index_cpp/get_resources.hpp>
 #include <dlfcn.h>
@@ -20,8 +22,13 @@ struct ComponentAdapterRegistry::Library final {
 
 namespace {
 
-core::ErrorDTO load_failed(const std::string &family, std::string message) {
-  return {"component_adapter_load_failed", std::move(message), {{"adapter_family", family}}};
+core::ErrorDTO load_failed(const std::string &family) {
+  link::ErrorDetailsComponentStreamT details;
+  details.adapter_family = family;
+  auto failed = core::MakeError("component_adapter_load_failed", std::move(details));
+  // The host loads the registry before any composition: its own error (C19).
+  failed.producer = "execution_host";
+  return failed;
 }
 
 std::string trimmed(std::string text) {
@@ -47,20 +54,21 @@ core::Result<ComponentAdapterRegistry> ComponentAdapterRegistry::LoadInstalled()
   ComponentAdapterRegistry registry({});
   for (const auto &[name, prefix] : ament_index_cpp::get_resources_by_name(type)) {
     const auto resource = ament_index_cpp::get_resource(type, name);
-    if (!resource.resourcePath.has_value())
-      return Reply::Err(load_failed(name, "The adapter's index entry can't be read"));
+    if (!resource.resourcePath.has_value()) return Reply::Err(load_failed(name));
     const auto library = prefix / "lib" / trimmed(resource.contents);
     auto loaded = std::make_shared<Library>();
     loaded->handle = ::dlopen(library.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (loaded->handle == nullptr)
-      return Reply::Err(load_failed(name, "The adapter library " + library.string() +
-                                              " can't be loaded: " + ::dlerror()));
+    if (loaded->handle == nullptr) {
+      // The dynamic loader's own text (outside, C19).
+      auto failed = load_failed(name);
+      core::SetExternalText(failed, ::dlerror());
+      return Reply::Err(std::move(failed));
+    }
     const auto entry = reinterpret_cast<ComponentAdapterFamilyEntry>(
         ::dlsym(loaded->handle, std::string(kComponentAdapterFamilySymbol).c_str()));
     const auto *family = entry != nullptr ? entry() : nullptr;
     if (family == nullptr || family->make == nullptr || family->family != name)
-      return Reply::Err(load_failed(
-          name, "The adapter library " + library.string() + " doesn't export family " + name));
+      return Reply::Err(load_failed(name));
     registry.families_.emplace(name, *family);
     registry.libraries_.push_back(std::move(loaded));
   }
@@ -72,22 +80,26 @@ core::Result<ComponentAdapters> ComponentAdapterRegistry::Make(
   using Reply = core::Result<ComponentAdapters>;
   const auto &family = context.row.adapter;
   const auto found = families_.find(family);
-  if (found == families_.end())
-    return Reply::Err({"component_adapter_unknown",
-                       "No adapter is installed for '" + family + "'",
-                       {{"component_id", context.component_id.value()},
-                        {"adapter_family", family}}});
+  if (found == families_.end()) {
+    link::ErrorDetailsComponentStreamT details;
+    details.adapter_family = family;
+    return Reply::Err(core::MakeError("component_adapter_unknown", std::move(details)));
+  }
   try {
     auto adapters = found->second.make(context);
     if (adapters.component) return Reply::Ok(std::move(adapters));
-    return Reply::Err({"component_adapter_invalid",
-                       "The " + family + " adapter made no adapter",
-                       {{"component_id", context.component_id.value()},
-                        {"adapter_family", family}}});
+    return Reply::Err(core::MakeError("component_adapter_invalid"));
+  } catch (const core::TypedError &error) {
+    // Only the family's own configuration refusal is a refusal here (it was
+    // the family's invalid_argument before); any other typed error, e.g. an
+    // owner fault, leaves whole as it did.
+    if (error.error().code != "adapter_configuration_invalid") throw;
+    // The family's own typed refusal stays the cause: a refusal, not a crash.
+    auto refused = core::MakeError("component_adapter_invalid");
+    core::SetCause(refused, core::CauseOf(error, refused.code, "execution_host"));
+    return Reply::Err(std::move(refused));
   } catch (const std::invalid_argument &error) {
-    return Reply::Err({"component_adapter_invalid", error.what(),
-                       {{"component_id", context.component_id.value()},
-                        {"adapter_family", family}}});
+    return Reply::Err(core::CauseOf(error, "component_adapter_invalid", "execution_host"));
   }
 }
 
@@ -109,6 +121,11 @@ LaunchContribution ComponentAdapterRegistry::LaunchContributionOf(const ModelLan
     auto lane_row = row;
     lane_row.vendor_controllers_yaml = source->second.controllers(row);
     return found->second.launch_contribution(lane_row, arm);
+  } catch (const core::TypedError &error) {
+    // The adapter's typed refusal stays a refusal at this boundary.
+    auto refused = core::MakeError("component_adapter_invalid");
+    core::SetCause(refused, core::CauseOf(error, refused.code, "execution_host"));
+    throw core::TypedError(std::move(refused));
   } catch (const std::invalid_argument &error) {
     throw ControllerLaunchArtifactError(error.what());
   }

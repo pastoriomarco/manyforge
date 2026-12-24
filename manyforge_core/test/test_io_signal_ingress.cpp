@@ -27,7 +27,7 @@ IoSignalDescriptorDTO descriptor(std::string name, InterruptSourceId source) {
 std::shared_ptr<IoSignalSubsystem> signals(FakeClock& clock, std::size_t capacity = 4) {
   auto created = IoSignalSubsystem::Create(
       {1, {descriptor("a", kA), descriptor("b", kB)}},
-      {2, 4, capacity, 4, 128, 1024}, clock);
+      {2, 4, capacity, 4, 128}, clock);
   if (!created.ok()) return {};
   std::shared_ptr<IoSignalSubsystem> service(std::move(created.value()));
   if (!service->InstallSource(kA, kInstalled, std::nullopt).ok() ||
@@ -84,7 +84,7 @@ TEST(IoSignalIngressTest, MultiSignalEnvelopeUsesOneQueueSlotAndOneSourceRecord)
   FakeClock clock;
   auto created_service = IoSignalSubsystem::Create(
       {1, {descriptor("a", kA), descriptor("other", kA)}},
-      {1, 2, 2, 4, 128, 1024}, clock);
+      {1, 2, 2, 4, 128}, clock);
   ASSERT_TRUE(created_service.ok());
   std::shared_ptr<IoSignalSubsystem> service(std::move(created_service.value()));
   ASSERT_TRUE(service->InstallSource(kA, kInstalled, std::nullopt).ok());
@@ -255,9 +255,8 @@ TEST(IoSignalIngressTest, SourceReplacementBeforeDrainRetiresOldDataAndLossHarml
 
 TEST(IoSignalIngressTest, TypedLossNeedsNoErrorTextBudgetAndObsoleteLossRetiresBeforeShapeCheck) {
   FakeClock clock;
-  auto created_service = IoSignalSubsystem::Create(
-      {1, {descriptor("a", kA)}}, {1, 1, 4, 1, 128, 1},
-      clock);  // a valid one-byte adapter-error budget
+  auto created_service =
+      IoSignalSubsystem::Create({1, {descriptor("a", kA)}}, {1, 1, 4, 1, 128}, clock);
   ASSERT_TRUE(created_service.ok());
   std::shared_ptr<IoSignalSubsystem> service(std::move(created_service.value()));
   ASSERT_TRUE(service->InstallSource(kA, kInstalled, std::nullopt).ok());
@@ -310,7 +309,7 @@ TEST(IoSignalIngressTest, FailedApplicableLossAdmissionRemainsRetainedAndBlocksR
 
 TEST(IoSignalIngressTest, SourceDepthsRemainIndependentForIngressAndRecordRetention) {
   FakeClock clock;
-  IoSignalLimitsDTO bounds{2, 2, 8, 2, 128, 1024, {{kA, 1}, {kB, 3}}};
+  IoSignalLimitsDTO bounds{2, 2, 8, 2, 128, {{kA, 1}, {kB, 3}}};
   const IoSignalCatalogDTO catalog{1, {descriptor("a", kA), descriptor("b", kB)}};
   auto invalid_bounds = bounds;
   invalid_bounds.records_per_source_overrides[kA] = 0;

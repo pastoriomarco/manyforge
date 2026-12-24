@@ -8,23 +8,22 @@ namespace {
 
 namespace core = manyforge::core;
 
-[[noreturn]] void Fail(const std::string& detail) {
-  throw ManagerApplyFenceReleaseCoordinatorError(detail);
-}
-
-[[nodiscard]] std::string ExceptionDetail(const std::string& prefix, const std::exception& error) {
-  return prefix + ": " + error.what();
+[[noreturn]] void Fail(std::string path, const core::ProblemKind kind) {
+  throw ManagerApplyFenceReleaseCoordinatorError(std::move(path), kind);
 }
 
 [[noreturn]] void FailUncertain(
-    std::string detail, const bool release_invoked_in_this_call,
+    std::string path, const core::ProblemKind kind,
+    const bool release_invoked_in_this_call,
     const core::ConfigurationFenceStatusQueryDTO& status_query,
     std::optional<core::ConfigurationFenceReleaseDTO> durable_request = std::nullopt,
     std::optional<core::ConfigurationFenceStatusDTO> observed_status = std::nullopt,
-    std::optional<core::ConfigurationFenceReleasedDTO> observed_release = std::nullopt) {
+    std::optional<core::ConfigurationFenceReleasedDTO> observed_release = std::nullopt,
+    std::optional<core::ErrorDTO> cause = std::nullopt) {
   throw ManagerApplyFenceReleaseEffectUncertainError(
-      std::move(detail), release_invoked_in_this_call, status_query, std::move(durable_request),
-      std::move(observed_status), std::move(observed_release));
+      std::move(path), kind, release_invoked_in_this_call, status_query,
+      std::move(durable_request), std::move(observed_status),
+      std::move(observed_release), std::move(cause));
 }
 
 [[nodiscard]] core::ConfigurationFenceStatusQueryDTO MakeStatusQuery(
@@ -36,24 +35,12 @@ namespace core = manyforge::core;
       acceptance.accepted_fence.captured_scope,
   };
   if (!query.valid()) {
-    Fail("durable fence acceptance cannot form a valid status query");
+    Fail("fence_acceptance", core::ProblemKind::invalid_value);
   }
   return query;
 }
 
-// The evidence's publication facts are the Manager's own, echoed by the host,
-// so only the host's facts are checked.
-[[nodiscard]] std::string CompletedActiveStateMismatch(
-    const core::ConfigurationFenceStatusDTO &status,
-    const core::ConfigurationFenceStatusQueryDTO &query) {
-  const auto &evidence = status.reconciliation_evidence;
-  if (!status.matches(query))
-    return "fence identity/scope";
-  if (evidence.affected_queued_operation_count != 0U ||
-      evidence.affected_active_operation_count != 0U)
-    return "affected operations still present";
-  return {};
-}
+
 
 [[nodiscard]] ManagerApplyTerminalOutcomeWriteResult
 PersistTerminal(SqliteManagerApplyJournal &journal,
@@ -91,12 +78,16 @@ PersistTerminal(SqliteManagerApplyJournal &journal,
 }  // namespace
 
 ManagerApplyFenceReleaseEffectUncertainError::ManagerApplyFenceReleaseEffectUncertainError(
-    std::string detail, const bool release_invoked_in_this_call,
+    std::string path, const core::ProblemKind kind,
+    const bool release_invoked_in_this_call,
     core::ConfigurationFenceStatusQueryDTO status_query,
     std::optional<core::ConfigurationFenceReleaseDTO> durable_release_request,
     std::optional<core::ConfigurationFenceStatusDTO> observed_status,
-    std::optional<core::ConfigurationFenceReleasedDTO> observed_release)
-    : ManagerApplyFenceReleaseCoordinatorError(std::move(detail)),
+    std::optional<core::ConfigurationFenceReleasedDTO> observed_release,
+    std::optional<core::ErrorDTO> cause)
+    : ManagerApplyFenceReleaseCoordinatorError(std::move(path), kind,
+                                               std::nullopt, {},
+                                               std::move(cause)),
       release_invoked_in_this_call_(release_invoked_in_this_call),
       status_query_(std::move(status_query)),
       durable_release_request_(std::move(durable_release_request)),
@@ -149,9 +140,7 @@ ManagerApplyFenceReleaseResult ManagerApplyFenceReleaseCoordinator::ReleaseOrRec
       !publication.has_value() || !acceptance.has_value() ||
       !core::SamePublicationIdentity(completed->publication_receipt,
                                      publication->publication.publication_receipt)) {
-    Fail(
-        "fence release requires exact durable acceptance, publication, and "
-        "Scene completion evidence");
+    Fail("completion_evidence", core::ProblemKind::mismatch);
   }
   const auto query = MakeStatusQuery(*acceptance);
 
@@ -167,7 +156,7 @@ ManagerApplyFenceReleaseResult ManagerApplyFenceReleaseCoordinator::ReleaseOrRec
             publication->publication_receipt_digest ||
         existing_terminal->terminal_outcome.fence_released_digest !=
             existing_release->fence_released_digest) {
-      Fail("durable terminal Apply outcome contradicts its completion chain");
+      Fail("journal.terminal_outcome", core::ProblemKind::mismatch);
     }
     return {
         ManagerApplyFenceReleaseIntentWriteResult{*existing_intent, false},
@@ -178,7 +167,7 @@ ManagerApplyFenceReleaseResult ManagerApplyFenceReleaseCoordinator::ReleaseOrRec
   }
   if (existing_release.has_value()) {
     if (!existing_intent.has_value()) {
-      Fail("durable fence release receipt lacks its exact intent");
+      Fail("journal.fence_release_intent", core::ProblemKind::missing);
     }
     return FinishFromDurableRelease(apply_journal_, *existing_intent, *existing_release, *completed,
                                     *publication,
@@ -189,14 +178,17 @@ ManagerApplyFenceReleaseResult ManagerApplyFenceReleaseCoordinator::ReleaseOrRec
   try {
     status = kernel_fence_.QueryStatus(query);
   } catch (const std::exception& error) {
-    FailUncertain(ExceptionDetail("Kernel fence status query failed", error), false, query,
+    FailUncertain("kernel.fence_status", core::ProblemKind::integrity_failed, false, query,
                   existing_intent.has_value()
                       ? std::optional<core::ConfigurationFenceReleaseDTO>{existing_intent
                                                                               ->fence_release_intent
                                                                               .release_request}
-                      : std::nullopt);
+                      : std::nullopt,
+                  std::nullopt, std::nullopt,
+                  ManagerCauseOf(error, "configuration_settlement_failed",
+                                 "component_manager"));
   } catch (...) {
-    FailUncertain("Kernel fence status query raised a non-standard exception", false, query,
+    FailUncertain("kernel.fence_status", core::ProblemKind::integrity_failed, false, query,
                   existing_intent.has_value()
                       ? std::optional<core::ConfigurationFenceReleaseDTO>{existing_intent
                                                                               ->fence_release_intent
@@ -204,30 +196,31 @@ ManagerApplyFenceReleaseResult ManagerApplyFenceReleaseCoordinator::ReleaseOrRec
                       : std::nullopt);
   }
 
-  const auto mismatch = CompletedActiveStateMismatch(*status, query);
-  if (!mismatch.empty()) {
-    FailUncertain(
-        "Kernel status does not prove the exact completed active projection "
-        "with zero affected operations: " +
-            mismatch,
-        false, query,
-        existing_intent.has_value()
-            ? std::optional<
-                  core::ConfigurationFenceReleaseDTO>{existing_intent
-                                                          ->fence_release_intent
-                                                          .release_request}
-            : std::nullopt,
-        *status);
+  const auto& evidence = status->reconciliation_evidence;
+  if (!status->matches(query)) {
+    FailUncertain("kernel.fence_status", core::ProblemKind::mismatch, false, query,
+                  existing_intent.has_value()
+                      ? std::optional<core::ConfigurationFenceReleaseDTO>{
+                            existing_intent->fence_release_intent.release_request}
+                      : std::nullopt,
+                  *status);
+  }
+  if (evidence.affected_queued_operation_count != 0U ||
+      evidence.affected_active_operation_count != 0U) {
+    FailUncertain("kernel.fence_status", core::ProblemKind::not_allowed, false, query,
+                  existing_intent.has_value()
+                      ? std::optional<core::ConfigurationFenceReleaseDTO>{
+                            existing_intent->fence_release_intent.release_request}
+                      : std::nullopt,
+                  *status);
   }
 
   if (existing_intent.has_value() &&
       status->state == core::ConfigurationFenceState::kReleased) {
     if (!status->release_receipt.has_value() ||
         status->release_receipt->request != existing_intent->fence_release_intent.release_request) {
-      FailUncertain(
-          "Kernel released status does not contain the exact durable release "
-          "receipt",
-          false, query, existing_intent->fence_release_intent.release_request, *status);
+      FailUncertain("kernel.fence_status", core::ProblemKind::mismatch, false, query,
+                    existing_intent->fence_release_intent.release_request, *status);
     }
     std::optional<ManagerApplyFenceReleasedWriteResult> durable_release;
     try {
@@ -236,9 +229,11 @@ ManagerApplyFenceReleaseResult ManagerApplyFenceReleaseCoordinator::ReleaseOrRec
           *status->release_receipt,
       }));
     } catch (const std::exception& error) {
-      FailUncertain(ExceptionDetail("recovered Kernel release could not be persisted", error),
+      FailUncertain("journal.fence_released", core::ProblemKind::integrity_failed,
                     false, query, existing_intent->fence_release_intent.release_request, *status,
-                    *status->release_receipt);
+                    *status->release_receipt,
+                    ManagerCauseOf(error, "configuration_settlement_failed",
+                                   "component_manager"));
     }
     auto terminal =
         PersistTerminal(apply_journal_, *completed, *publication, durable_release->record);
@@ -251,26 +246,20 @@ ManagerApplyFenceReleaseResult ManagerApplyFenceReleaseCoordinator::ReleaseOrRec
   }
 
   if (status->state != core::ConfigurationFenceState::kHeld) {
-    FailUncertain(
-        "Kernel fence is neither exact-held nor exactly released from the "
-        "durable request",
-        false, query,
-        existing_intent.has_value()
-            ? std::optional<core::ConfigurationFenceReleaseDTO>{existing_intent
-                                                                    ->fence_release_intent
-                                                                    .release_request}
-            : std::nullopt,
-        *status);
+    FailUncertain("kernel.fence_status", core::ProblemKind::invalid_value, false, query,
+                  existing_intent.has_value()
+                      ? std::optional<core::ConfigurationFenceReleaseDTO>{
+                            existing_intent->fence_release_intent.release_request}
+                      : std::nullopt,
+                  *status);
   }
 
   std::optional<ManagerApplyFenceReleaseIntentWriteResult> durable_intent;
   if (existing_intent.has_value()) {
     if (existing_intent->fence_release_intent.release_request.reconciliation_evidence !=
         status->reconciliation_evidence) {
-      FailUncertain(
-          "held Kernel reconciliation evidence differs from the durable "
-          "release request",
-          false, query, existing_intent->fence_release_intent.release_request, *status);
+      FailUncertain("kernel.fence_status", core::ProblemKind::mismatch, false, query,
+                    existing_intent->fence_release_intent.release_request, *status);
     }
     durable_intent.emplace(ManagerApplyFenceReleaseIntentWriteResult{*existing_intent, false});
   } else {
@@ -278,7 +267,7 @@ ManagerApplyFenceReleaseResult ManagerApplyFenceReleaseCoordinator::ReleaseOrRec
         status->reconciliation_evidence,
     };
     if (!request.valid()) {
-      FailUncertain("held Kernel status cannot form a valid release request", false, query,
+      FailUncertain("kernel.fence_status", core::ProblemKind::invalid_value, false, query,
                     std::nullopt, *status);
     }
     durable_intent.emplace(apply_journal_.EnsureFenceReleaseIntent({
@@ -292,17 +281,18 @@ ManagerApplyFenceReleaseResult ManagerApplyFenceReleaseCoordinator::ReleaseOrRec
   try {
     released = kernel_fence_.Release(durable_intent->record.fence_release_intent.release_request);
   } catch (const std::exception& error) {
-    FailUncertain(ExceptionDetail("Kernel fence Release outcome is unknown", error), true, query,
-                  durable_intent->record.fence_release_intent.release_request, *status);
+    FailUncertain("kernel.release", core::ProblemKind::integrity_failed, true, query,
+                  durable_intent->record.fence_release_intent.release_request, *status,
+                  std::nullopt,
+                  ManagerCauseOf(error, "configuration_settlement_failed",
+                                 "component_manager"));
   } catch (...) {
-    FailUncertain(
-        "Kernel fence Release raised a non-standard exception; its outcome "
-        "is unknown",
-        true, query, durable_intent->record.fence_release_intent.release_request, *status);
+    FailUncertain("kernel.release", core::ProblemKind::integrity_failed, true, query,
+                  durable_intent->record.fence_release_intent.release_request, *status);
   }
   if (!released->valid() ||
       released->request != durable_intent->record.fence_release_intent.release_request) {
-    FailUncertain("Kernel returned an invalid or mismatched fence release receipt", true, query,
+    FailUncertain("kernel.release", core::ProblemKind::mismatch, true, query,
                   durable_intent->record.fence_release_intent.release_request, *status, *released);
   }
 
@@ -313,10 +303,11 @@ ManagerApplyFenceReleaseResult ManagerApplyFenceReleaseCoordinator::ReleaseOrRec
         *released,
     }));
   } catch (const std::exception& error) {
-    FailUncertain(
-        ExceptionDetail("Kernel fence was released but its receipt could not be persisted", error),
-        true, query, durable_intent->record.fence_release_intent.release_request, *status,
-        *released);
+    FailUncertain("journal.fence_released", core::ProblemKind::integrity_failed,
+                  true, query, durable_intent->record.fence_release_intent.release_request,
+                  *status, *released,
+                  ManagerCauseOf(error, "configuration_settlement_failed",
+                                 "component_manager"));
   }
   auto terminal =
       PersistTerminal(apply_journal_, *completed, *publication, durable_release->record);

@@ -26,6 +26,11 @@ MANAGER_RESPONSE_VERSION = "manyforge.manager_command_response.v3"
 
 
 # Formed keys (class 3 HTTP client keys) of the requests below.
+# A Manager reply is one framed message: each packet starts with its marker,
+# and a one-packet reply is the last packet (packet_framing.hpp kLastPacket,
+# OD-470 (bl) 139), as the Manager daemon sends it.
+_LAST_PACKET = b"\x02"
+
 _APPLY_KEY = "c0" + "01" * 15
 _SCENE_KEY = "c0" + "02" * 15
 _ACK_KEY = "c0" + "03" * 15
@@ -101,6 +106,7 @@ def _request() -> ManagerApplyRequest:
                 "retained_bundle_id": "bundle.1",
             },
             "reject_if_affected_busy": True,
+            "apply_kind": "apply",
             "prepared_activation": _prepared_activation(),
             "expected_admission_generation": 7,
             "candidate_receipt": {
@@ -184,7 +190,8 @@ def test_manager_command_waits_for_its_reply_or_the_closed_connection(
             connection.recv(16 * 1024)
             time.sleep(0.5)
             connection.send(
-                b'{"api_version":"manyforge.manager_command_response.v3",'
+                _LAST_PACKET
+                + b'{"api_version":"manyforge.manager_command_response.v3",'
                 b'"error":{"code":"kernel_owner_unavailable",'
                 b'"message":"Apply is unavailable"},"ok":false,'
                 b'"request_key":"' + _APPLY_KEY.encode() + b'"}'
@@ -197,9 +204,9 @@ def test_manager_command_waits_for_its_reply_or_the_closed_connection(
     worker.start()
     try:
         client = _socket_client(tmp_path, connect_limit_s=0.2)
-        assert client.apply(_request())["ok"] is False
+        assert client.apply(_request(), trusted_principal_id=None)["ok"] is False
         with pytest.raises(HeadlessApiError) as captured:
-            client.apply(_request())
+            client.apply(_request(), trusted_principal_id=None)
         assert captured.value.code == "manager_command_unavailable"
     finally:
         server.close()
@@ -221,7 +228,8 @@ def test_manager_client_uses_one_canonical_bounded_seqpacket(tmp_path: Path) -> 
         with connection:
             received.append(connection.recv(16 * 1024))
             connection.send(
-                b'{"api_version":"manyforge.manager_command_response.v3",'
+                _LAST_PACKET
+                + b'{"api_version":"manyforge.manager_command_response.v3",'
                 b'"error":{"code":"kernel_owner_unavailable",'
                 b'"message":"Apply is unavailable"},"ok":false,'
                 b'"request_key":"' + _APPLY_KEY.encode() + b'"}'
@@ -231,7 +239,7 @@ def test_manager_client_uses_one_canonical_bounded_seqpacket(tmp_path: Path) -> 
     worker = threading.Thread(target=serve)
     worker.start()
     try:
-        response = _socket_client(tmp_path).apply(_request())
+        response = _socket_client(tmp_path).apply(_request(), trusted_principal_id=None)
         assert response["ok"] is False
         assert finished.wait(1.0)
     finally:
@@ -258,10 +266,16 @@ def test_manager_client_uses_one_canonical_bounded_seqpacket(tmp_path: Path) -> 
         "prepared_activation",
         "scene_initialization",
         "reject_if_affected_busy",
+        "apply_kind",
+        "attribution",
         "request_key",
         "source_label",
     }
     assert decoded["source_label"] == "test"
+    # Outside a request: http, unverified, no principal, no address.
+    assert decoded["attribution"] == {
+        "assurance": "unverified", "principal_id": None, "transport": "http",
+    }
     assert decoded["request_key"] == _APPLY_KEY
     assert decoded["prepared_activation"] == _prepared_activation()
     assert decoded["admission_context"] == {
@@ -288,14 +302,15 @@ def test_manager_client_default_wait_covers_a_bounded_durable_mutation(
             # sent, so the production client must wait for the bounded result.
             time.sleep(0.3)
             connection.send(
-                b'{"api_version":"manyforge.manager_command_response.v3",'
+                _LAST_PACKET
+                + b'{"api_version":"manyforge.manager_command_response.v3",'
                 b'"error":null,"ok":true,"request_key":"' + _APPLY_KEY.encode() + b'"}'
             )
 
     worker = threading.Thread(target=serve)
     worker.start()
     try:
-        response = _socket_client(tmp_path).apply(_request())
+        response = _socket_client(tmp_path).apply(_request(), trusted_principal_id=None)
         assert response["ok"] is True
     finally:
         server.close()
@@ -316,7 +331,7 @@ def test_manager_client_does_not_compare_the_response_echo(
     }
     gateway.reply = lambda _command: response
 
-    assert client.apply(_request()) == response
+    assert client.apply(_request(), trusted_principal_id=None) == response
 
 
 def test_manager_client_observes_apply_without_replaying_submission(
@@ -386,14 +401,14 @@ def _failed_status_response(
             "state": "failed",
             "failure_acknowledgement": failure_acknowledgement,
             "failure": {
-                "cause_code": "manager_apply_preflight_refused",
-                "cause_details": {},
-                "code": "manager_apply_preflight_refused",
                 "effect_boundary": "before_effect",
                 "effect_disposition": "known",
-                "message": "Apply was refused before effect.",
+                "error": {
+                    "code": "apply_admission_failed",
+                    "details": {},
+                    "producer": "component_manager",
+                },
                 "phase": "accepted",
-                "producer": "component_manager",
             },
         }
     )
@@ -607,13 +622,13 @@ def test_manager_client_keeps_the_actual_terminal_failure_phase(
             **_status_response(),
             "state": "failed",
             "failure": {
-                "code": "planned_maintenance_refused",
-                "message": "the cell is not idle",
+                "error": {
+                    "code": "planned_maintenance_refused",
+                    "details": {},
+                    "producer": "component_manager",
+                },
                 "phase": "accepted",
                 "effect_disposition": "known",
-                "cause_code": "planned_maintenance_refused",
-                "cause_details": {},
-                "producer": "component_manager",
                 "effect_boundary": "before_effect",
             },
         }
@@ -621,8 +636,8 @@ def test_manager_client_keeps_the_actual_terminal_failure_phase(
     gateway.reply = exchange
     response = client.observe_apply(3, 3)
     assert response["phase"] == "accepted"
-    assert response["failure"]["code"] == "planned_maintenance_refused"
-    assert response["failure"]["producer"] == "component_manager"
+    assert response["failure"]["error"]["code"] == "planned_maintenance_refused"
+    assert response["failure"]["error"]["producer"] == "component_manager"
 
 
 def test_scene_client_stamps_attribution_and_uses_one_canonical_packet(
@@ -641,7 +656,8 @@ def test_scene_client_stamps_attribution_and_uses_one_canonical_packet(
         with connection:
             received.append(connection.recv(132 * 1024))
             connection.send(
-                json.dumps(
+                _LAST_PACKET
+                + json.dumps(
                     {
                         "api_version": "manyforge.manager_command_response.v3",
                         "committed_projection_revision": {
@@ -706,10 +722,12 @@ def test_scene_client_stamps_attribution_and_uses_one_canonical_packet(
     assert received[0] == rfc8785.dumps(command)
     assert set(command) == {"api_version", "command", "transaction"}
     assert command["command"] == "scene_commit"
+    # OD-591 Q-10/Q-11: the attribution carries the served request's own
+    # transport (here mcp, the assistant), no longer http for every caller.
     assert command["transaction"]["attribution"] == {
         "assurance": "externally_authenticated",
         "principal_id": "operator.7",
-        "transport": "http",
+        "transport": "mcp",
     }
     assert "support_contacts" not in command["transaction"]["operation"]
     assert command["transaction"]["request_context"] == {
@@ -764,7 +782,7 @@ def test_scene_client_rejects_an_inconsistent_owner_result(
     valid_failure = {
         "api_version": "manyforge.manager_command_response.v3",
         "committed_projection_revision": None,
-        "error": {"code": "object_not_found", "details": {}, "message": "absent"},
+        "error": {"code": "object_not_found", "details": {}},
         "ok": False,
         "projection_status": "not_attempted",
         "replay_status": "accepted_new",
@@ -881,7 +899,6 @@ def test_scene_pose_client_fences_and_reshapes_the_owner_projection(
         "error": {
             "code": "missing_reference",
             "details": {"reason": "scene_frame_resolution_ambiguous"},
-            "message": "active native projections disagree",
         },
         "ok": False,
     }
@@ -899,7 +916,7 @@ def test_manager_refusal_keeps_its_typed_producer(tmp_path, monkeypatch, produce
     client, gateway = _client(None)
     response = {"api_version": "manyforge.manager_command_response.v3", "ok": False,
                 "error": {"code": "stale_generation", "details": {"reason": "expected_generation_stale"},
-                          "message": "cell-admission request rejected", "producer": producer}}
+                          "producer": producer}}
     gateway.reply = lambda _: response
     with pytest.raises(HeadlessApiError) as caught:
         client.scene_runtime_owner()
@@ -909,9 +926,9 @@ def test_manager_refusal_keeps_its_typed_producer(tmp_path, monkeypatch, produce
 
 
 @pytest.mark.parametrize("error", [
-    {"code": "x_refused", "message": "m", "producer": ""},
-    {"code": "x_refused", "message": "m", "producer": 3},
-    {"code": "x_refused", "message": "m", "extra": "field"},
+    {"code": "x_refused", "producer": ""},
+    {"code": "x_refused", "producer": 3},
+    {"code": "x_refused", "extra": "field"},
 ])
 def test_manager_refusal_with_malformed_producer_is_invalid(tmp_path, monkeypatch, error):
     client, gateway = _client(None)
@@ -931,73 +948,85 @@ def test_manager_transport_sends_explicit_scene_initialization(tmp_path, monkeyp
         commands.append(command)
         return {"ok": True, "request_key": request.request_key}
     gateway.reply = exchange
-    client.apply(request)
+    client.apply(request, trusted_principal_id=None)
     assert commands[0]["scene_initialization"] == purpose
 
 
-def _reference_error() -> dict[str, object]:
-    return {
-        "code": "program_reference_validation_failed",
-        "message": "Program references are invalid for the candidate Deployment",
-        "details": {},
-        "producer": "component_manager",
-        "reference_validation": {
-            "diagnostics": [{
-                "code": "program_reference_missing",
-                "location": {"document": "program", "path": "/nodes/0",
-                             "node_instance_id": "node.1", "parameter": "robot"},
-                "payload": {"component_id": "missing.1"},
-            }],
-            "total_count": 2,
-            "truncated": True,
-        },
+def test_manager_apply_carries_the_request_attribution():
+    # g4-Q1: the Apply's caller as its edge stamped it; the assurance follows
+    # from the trusted principal.
+    from manyforge_headless_api.activity_history import (
+        bind_request_caller,
+        unbind_request_caller,
+    )
+
+    request = _request()
+    commands = []
+    client, gateway = _client(None)
+
+    def exchange(command):
+        commands.append(command)
+        return {"ok": True, "request_key": request.request_key}
+
+    gateway.reply = exchange
+    token = bind_request_caller("request-1", "mcp", "192.0.2.7")
+    try:
+        client.apply(request, trusted_principal_id="operator-7")
+    finally:
+        unbind_request_caller(token)
+    assert commands[0]["attribution"] == {
+        "assurance": "externally_authenticated",
+        "client_address": "192.0.2.7",
+        "principal_id": "operator-7",
+        "transport": "mcp",
     }
 
 
-def test_manager_apply_preserves_reference_diagnostics(tmp_path: Path, monkeypatch) -> None:
+def _reference_error() -> dict[str, object]:
+    # OD-547: the lean refusal (first diagnostic and the total) with the
+    # reference to the Manager's record that keeps it whole.
+    return {
+        "code": "program_reference_validation_failed",
+        "details": {
+            "diagnostics": [{
+                "code": "program_reference_missing",
+                "location": {"path": "/nodes/0", "node_instance_id": "node.1", "parameter": "robot"},
+            }],
+            "diagnostics_total": 2,
+        },
+        "producer": "component_manager",
+        "reference": {"writer_epoch": "12297829382473034410", "sequence": 4},
+    }
+
+
+def test_manager_apply_raises_the_reference_refusal_with_its_reference(tmp_path: Path, monkeypatch) -> None:
     client, gateway = _client(None)
     error = _reference_error()
     gateway.reply = lambda _command: {"ok": False, "error": error}
     with pytest.raises(HeadlessApiError) as raised:
-        client.apply(_request())
+        client.apply(_request(), trusted_principal_id=None)
     assert raised.value.code == error["code"]
     assert raised.value.producer == "component_manager"
-    assert raised.value.details == error["reference_validation"]
+    assert raised.value.details == error["details"]
+    assert raised.value.reference == error["reference"]
 
 
-@pytest.mark.parametrize("mutation", [
-    "wrong_code", "extra_key", "bad_row", "bad_count", "bad_truncation",
-])
-def test_manager_apply_rejects_malformed_reference_diagnostics(
-    tmp_path: Path, monkeypatch, mutation: str
-) -> None:
-    import copy
-    error = copy.deepcopy(_reference_error())
-    reference = error["reference_validation"]
-    if mutation == "wrong_code":
-        error["code"] = "other_error"
-    elif mutation == "extra_key":
-        reference["extra"] = True
-    elif mutation == "bad_row":
-        reference["diagnostics"][0]["location"]["document"] = "deployment"
-    elif mutation == "bad_count":
-        reference["total_count"] = True
-    elif mutation == "bad_truncation":
-        reference["truncated"] = False
+def test_manager_apply_rejects_the_deleted_side_channel(tmp_path: Path, monkeypatch) -> None:
+    error = _reference_error()
+    error["reference_validation"] = {"diagnostics": [], "total_count": 0, "truncated": False}
     client, gateway = _client(None)
     gateway.reply = lambda _command: {"ok": False, "error": error}
     with pytest.raises(HeadlessApiError) as raised:
-        client.apply(_request())
+        client.apply(_request(), trusted_principal_id=None)
     assert raised.value.code == "manager_command_response_invalid"
 
 
-def test_manager_reference_field_is_optional(tmp_path: Path, monkeypatch) -> None:
-    error = _reference_error()
-    del error["reference_validation"]
+def test_manager_apply_returns_other_refusals(tmp_path: Path, monkeypatch) -> None:
+    error = {**_reference_error(), "code": "apply_refused_active_execution", "details": {}}
     response = {"ok": False, "error": error}
     client, gateway = _client(None)
     gateway.reply = lambda _command: response
-    assert client.apply(_request()) == response
+    assert client.apply(_request(), trusted_principal_id=None) == response
 
 
 def test_manager_rejects_the_previous_response_version(tmp_path: Path) -> None:
@@ -1011,7 +1040,7 @@ def test_manager_rejects_the_previous_response_version(tmp_path: Path) -> None:
         connection, _ = server.accept()
         with connection:
             connection.recv(128 * 1024)
-            connection.send(rfc8785.dumps({
+            connection.send(_LAST_PACKET + rfc8785.dumps({
                 "api_version": "manyforge.manager_command_response.v2",
                 "ok": False,
                 "error": {"code": "busy", "message": "busy"},
@@ -1021,7 +1050,7 @@ def test_manager_rejects_the_previous_response_version(tmp_path: Path) -> None:
     worker.start()
     try:
         with pytest.raises(HeadlessApiError) as raised:
-            _socket_client(tmp_path).apply(_request())
+            _socket_client(tmp_path).apply(_request(), trusted_principal_id=None)
         assert raised.value.code == "manager_command_response_invalid"
     finally:
         server.close()
@@ -1030,19 +1059,19 @@ def test_manager_rejects_the_previous_response_version(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("update", "code", "message"),
+    ("update", "code", "reason"),
     [
         ({"expected_admission_generation": None}, "authoring_not_ready",
-         "authored-scene mutation requires exactly one ordinary or Program Reset authorization"),
+         "authored_scene_needs_one_authorization"),
         ({"program_node_evidence": {
             "program_run_id": 1, "parent_program_cycle_claim_generation": 1,
             "node_instance_id": "remove", "node_attempt_id": 1,
             "owner_api": "scene.transaction"}, "expected_admission_generation": None},
-         "invalid_request", "runtime Scene transaction needs exact child admission"),
+         "invalid_request", "runtime_scene_needs_child_admission"),
     ],
 )
 def test_the_core_scene_rules_refuse_before_sending_as_typed_errors(
-    tmp_path: Path, update: dict[str, object], code: str, message: str
+    tmp_path: Path, update: dict[str, object], code: str, reason: str
 ) -> None:
     # No Manager socket exists: the refusal comes before any exchange.
     request = SceneTransactionRequest.model_validate(
@@ -1052,8 +1081,8 @@ def test_the_core_scene_rules_refuse_before_sending_as_typed_errors(
         _socket_client(tmp_path).commit_scene_transaction(
             request, trusted_principal_id=None, mesh_content_digest=None
         )
-    assert (refused.value.code, str(refused.value), refused.value.producer) == (
-        code, message, "headless_api"
+    assert (refused.value.code, refused.value.reason, refused.value.producer) == (
+        code, reason, "headless_api"
     )
 
 
@@ -1072,7 +1101,7 @@ def test_scene_projection_revision_reads_the_owner_or_raises_its_refusal() -> No
 
     client, _gateway = _client({
         "api_version": MANAGER_RESPONSE_VERSION, "ok": False,
-        "error": {"code": "scene_owner_unavailable", "message": "fenced"},
+        "error": {"code": "scene_owner_unavailable"},
     })
     with pytest.raises(HeadlessApiError) as raised:
         client.scene_projection_revision()

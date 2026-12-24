@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stop_token>
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -85,6 +87,18 @@ struct ExecutionPortParticipantConfig final {
   /// Freshness budget of the published progress cursor: positive on measured
   /// lanes; 0 (non-expiring) is admitted only on commanded lanes.
   Duration progress_freshness_budget_ns{0};
+  /// Stock JTC's blending replacement (`allow_trajectory_replacement`)
+  /// re-anchors a stamped replacement at its install cycle
+  /// (`scheduled_reanchor_s`). On, for a lane whose controller does that:
+  /// the successor's first associated sample measures it once (its
+  /// `ExecutionSampleAssociation`, shared with the Stop record) and every
+  /// later use of its controller cursor maps back onto the sent timeline, so
+  /// a chained blend or a Stop after a blend starts from the real path time.
+  /// Off for a controller whose cursor counts from the stamp.
+  /// `scheduled_reanchor_offset_s` (path seconds, may be negative) is added
+  /// to the measured value, for tuning. Lane setting.
+  bool scheduled_reanchor_correction{false};
+  double scheduled_reanchor_offset_s{0.0};
   // Observation only: failures must never change dispatch or authorization.
   std::function<void(const ControllerGoalId&, const PreparedOperationParticipantDTO&,
                      ExecutionBindingEpoch)> observe_goal_context{};
@@ -99,7 +113,12 @@ struct ExecutionPortParticipantConfig final {
   /// motion before effect (`tool_context_not_applied`). Absent: nothing to
   /// apply. A moving replacement never reaches it: the Kernel refuses a
   /// preempt naming another TCP (`tool_context_change_during_motion`).
-  std::function<Result<void>(const PreparedOperationParticipantDTO&)> apply_tool_context{};
+  /// OD-619: the token is requested when a Stop stage enters meanwhile; it
+  /// ends only the action's own wait for the lane's step, which then refuses
+  /// this goal (`execution_port_stop_in_flight`). Anything the lane already
+  /// started (a vendor re-arm) is never cut and completes by itself.
+  std::function<Result<void>(const PreparedOperationParticipantDTO&, std::stop_token)>
+      apply_tool_context{};
 };
 
 /// Host-owned state authority: the addressed observed-state publication the
@@ -139,6 +158,9 @@ class ExecutionPortParticipant final : public IExecutionBackend {
                            ExecutionPortParticipantStateAuthority state_authority,
                            ExecutionPortParticipantConfig config);
   ~ExecutionPortParticipant() override;
+  bool SupportsScheduledReplacement() const noexcept override {
+    return supports_scheduled_replacement_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] Result<void> DetachSchedulerForHostShutdown(
       std::chrono::steady_clock::time_point deadline);
 
@@ -199,7 +221,13 @@ class ExecutionPortParticipant final : public IExecutionBackend {
   PrepareParticipantResultDTO Prepare(const PreparedOperationParticipantDTO& participant,
                                       std::uint64_t execution_id) override;
   Result<void> RetirePreparedExecution(std::uint64_t execution_id) override;
+  void WaitUntilQuiescent(std::stop_token stop) override;
+  void WakeWaiters() noexcept override;
+  [[nodiscard]] WakeGeneration ReadWakeGeneration() const noexcept override;
   Result<PreparedMotionReplacementSourceDTO> CaptureReplacementSource(
+      std::uint64_t execution_id, std::uint64_t execution_generation, const ControllerGoalId& goal,
+      const ContentDigest& digest) const override;
+  [[nodiscard]] bool ReplacementSourceAwaitsReport(
       std::uint64_t execution_id, std::uint64_t execution_generation, const ControllerGoalId& goal,
       const ContentDigest& digest) const override;
   Result<void> BeginReplacementPreparationScaleHold(
@@ -209,6 +237,13 @@ class ExecutionPortParticipant final : public IExecutionBackend {
   PrepareParticipantResultDTO PrepareReplacement(
       const PreparedOperationParticipantDTO& participant, std::uint64_t candidate_id,
       const PreparedMotionReplacementSourceDTO& source) override;
+  bool BlendDue(const PreparedMotionReplacementSourceDTO& source, double cut_s) const noexcept override;
+  PreparedMotionReplacementDispatchDTO DispatchBlend(
+      const PreparedMotionReplacementSourceDTO& source, std::uint64_t candidate_id,
+      const PreparedOperationParticipantDTO& participant, const ControllerGoalId& successor,
+      double cut_s, std::shared_ptr<ExecutionDispatchToken> token,
+      const ReplacementSendRecheck& recheck_before_send) override;
+  void ApplyBlend(std::uint64_t candidate_id) override;
   PreparedMotionReplacementDispatchDTO DispatchReplacement(
       const PreparedMotionReplacementSourceDTO& source, std::uint64_t candidate_id,
       const PreparedOperationParticipantDTO& participant, const ControllerGoalId& successor_goal,
@@ -269,12 +304,24 @@ class ExecutionPortParticipant final : public IExecutionBackend {
   [[nodiscard]] Result<void> RebindPortImpl(std::shared_ptr<IExecutionPort> port,
                                            bool owner_rebuilt);
   struct Replacement;
+  [[nodiscard]] std::optional<double> BlendLeadLocked(
+      const ExecutionGoalObservationDTO& predecessor) const noexcept;
+  /// Waits, without the lock, for a scheduled send's release instant; ends at
+  /// once when `token` is fenced (a Stop fences it and wakes the waiter).
+  void HoldUntil(TimePoint release, const ExecutionDispatchToken& token) const;
+  [[nodiscard]] bool BlendGoalsLiveLocked() const;
+  /// A blend's send is held, in flight or not answered yet: its start is timed
+  /// with the current speed factor, so the speed ramp waits.
+  [[nodiscard]] bool BlendSendOpenLocked() const;
   [[nodiscard]] bool SourceMatchesLocked(const PreparedMotionReplacementSourceDTO& source) const;
+  /// Every CaptureReplacementSource check that precedes its published-sample
+  /// check (OD-662).
+  [[nodiscard]] bool SourceCapturableLocked(const PreparedMotionReplacementSourceDTO& source) const;
   [[nodiscard]] PreparedMotionReplacementObservationDTO ObserveReplacementLocked() const;
   [[nodiscard]] ExecutionPortCommandResultDTO CancelExecution(Execution& execution,
       std::unique_lock<std::mutex>& lock, std::chrono::steady_clock::time_point deadline);
-  [[nodiscard]] bool ReplacementScaleCompatibleLocked(const ExecutionControllerSampleDTO& sample,
-                                                      const TrajectoryDTO& candidate) const;
+  [[nodiscard]] bool ReplacementScaleInputsValidLocked(const ExecutionControllerSampleDTO& sample,
+                                                       const TrajectoryDTO& candidate) const;
   struct PreparedGoalRecord {
     ControllerGoalId goal_id;
     ContentDigest prepared_contract_digest;
@@ -284,7 +331,7 @@ class ExecutionPortParticipant final : public IExecutionBackend {
   [[nodiscard]] ExecutionHandle RejectedHandle(const PreparedOperationParticipantDTO& participant,
                                                const ControllerGoalId& goal_id,
                                                ErrorDTO error) const;
-  [[nodiscard]] std::optional<std::string_view> BindingFieldError(
+  [[nodiscard]] std::optional<ErrorReason> BindingFieldError(
       const PreparedOperationParticipantDTO& participant) const;
   /// Measured authority: waits (outside the participant lock) until the
   /// current port holds a fresh complete sample or the state timeout passes.
@@ -302,14 +349,16 @@ class ExecutionPortParticipant final : public IExecutionBackend {
   void ObserveSample(Execution& execution, const ExecutionControllerSampleDTO& sample,
                      double original_cursor_s, TimePoint now, bool publish_progress = true);
   [[nodiscard]] bool WaitForCompletion(const std::shared_ptr<Execution>& execution,
-                                       std::int64_t timeout_ns);
+                                       const ExecutionWait& wait);
   /// Records one timing window; returns the controller period when it is
   /// beyond the lane margin.
   std::optional<double> ObserveTiming(IExecutionPort& port, ExecutionBindingEpoch epoch);
   void RecordRecognition(Execution& execution);
-  /// Speed ramp: publish one value now and schedule the next tick while
-  /// the ramp runs. Caller holds `scale_mutex_`.
+  /// Speed ramp: schedule the next tick one controller period ahead (or at
+  /// `due`) while the ramp runs. Caller holds `scale_mutex_`.
   void ScheduleRampTickLocked();
+  void ScheduleRampTickAtLocked(TimePoint due);
+  [[nodiscard]] Duration RampPeriodNs() const;
   void RampTick(std::uint64_t ramp_generation);
   /// The Stop-stage helper's speed freeze.
   std::optional<double> FreezeSpeedFactor(IExecutionPort& port,
@@ -355,10 +404,15 @@ class ExecutionPortParticipant final : public IExecutionBackend {
   /// The Stop count when the latest tool-context action started; the
   /// next Dispatch refuses its goal when a Stop started since.
   std::optional<std::uint64_t> tool_context_stops_before_;
+  /// OD-619: the running tool-context action's stop; a Stop stage entry
+  /// requests it after releasing `mutex_` (callbacks never run under it).
+  std::optional<std::stop_source> tool_context_stop_;
   /// The goal a Stop stage found unsent and contained; Dispatch refuses it.
   std::optional<ControllerGoalId> stopped_before_dispatch_;
   ExecutionPortTimingMetrics timing_{};
   ExecutionLaneFactsDTO lane_;
+  // Snapshot of the bound lane's fact for admission reads under owner locks.
+  std::atomic<bool> supports_scheduled_replacement_{false};
 
   mutable std::mutex scale_mutex_;
   double target_scale_{1.0};
@@ -374,6 +428,9 @@ class ExecutionPortParticipant final : public IExecutionBackend {
     bool confirmed{false};
   };
   std::optional<PreparationScaleHold> preparation_scale_hold_;
+  /// A ramp step waited for an open blend send; the first controller sample
+  /// after the blend's answer (or miss) resumes the ramp to `target_scale_`.
+  bool blend_held_ramp_{false};
   /// One `manyforge_moving_scale_hold` line, captured under the locks and
   /// printed after they are released (OD-221).
   struct ScaleHoldTrace {

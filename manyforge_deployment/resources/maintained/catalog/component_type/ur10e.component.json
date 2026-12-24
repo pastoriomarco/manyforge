@@ -3,11 +3,12 @@
   "attachment_interfaces": [
     {
       "accepts_tags": [
+        "camera",
         "tool"
       ],
       "attachment_interface_id": "flange",
       "frame_role_id": "flange",
-      "max_attachments": 1,
+      "max_attachments": 2,
       "model_role_id": "arm_model"
     }
   ],
@@ -102,6 +103,7 @@
           "tcp": true
         }
       ],
+      "max_attached_objects": 1,
       "model_group_roles": [
         {
           "asset_model_group_role_id": "arm",
@@ -124,7 +126,7 @@
     "model_role_id": "arm_model"
   },
   "component_type_id": "ur10e.component",
-  "component_type_revision": "sha256:8d1895b4becaa4d0594d205c3890cb9ab7f81818e5fa5d28ea53f5ff138de8ef",
+  "component_type_revision": "sha256:0664ea40a6f5a8a002c8d3955c09f26c1cf7e711b9ab9300eb51b230690785b5",
   "model_mounts": [],
   "model_roles": [
     {

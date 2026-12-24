@@ -1,0 +1,223 @@
+{
+  "api_version": "manyforge.program.v5",
+  "catalog": {
+    "api_version": "manyforge.node_catalog.v4",
+    "content_version": "5.2.0"
+  },
+  "forest": [
+    {
+      "children": [
+        {
+          "children": [
+
+          ],
+          "instance_id": "move_to_pick_approach",
+          "node_id": "motion.move_to_pose",
+          "parameters": {
+            "base_frame": {
+              "component_id": "lite6_robot",
+              "frame_id": "base"
+            },
+            "execution_timeout_s": 30,
+            "goal": {
+              "orientation": {
+                "rpy_deg": [
+                  180,
+                  0,
+                  0
+                ]
+              },
+              "position_m": [
+                0,
+                0,
+                0.1
+              ]
+            },
+            "offset_reference": {
+              "scene_resource_id": "graspable",
+              "type": "scene_resource"
+            },
+            "planning_timeout_s": 10,
+            "target": {
+              "command_target_id": "arm",
+              "component_id": "lite6_robot"
+            },
+            "target_mode": "relative",
+            "target_reference": {
+              "scene_resource_id": "graspable",
+              "type": "scene_resource"
+            },
+            "tcp_endpoint": {
+              "kind": "current"
+            }
+          },
+          "value_sources": {
+            "acceleration_scale": {
+              "kind": "program_parameter",
+              "reference": "acceleration_scale"
+            },
+            "max_tcp_linear_speed_mps": {
+              "kind": "program_parameter",
+              "reference": "max_tcp_linear_speed_mps"
+            },
+            "translation_tol_m": {
+              "kind": "program_parameter",
+              "reference": "translation_tol_m"
+            },
+            "velocity_scale": {
+              "kind": "program_parameter",
+              "reference": "velocity_scale"
+            }
+          }
+        }
+      ],
+      "instance_id": "qual_d10",
+      "node_id": "sequence",
+      "parameters": {
+      }
+    }
+  ],
+  "parameters": [
+    {
+      "constraints": {
+        "max_inclusive": 1.0,
+        "min_exclusive": 0.0
+      },
+      "default": 1.0,
+      "description": "Acceleration scale for all Lite6 pick-and-place moves.",
+      "parameter_id": "acceleration_scale",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "min_inclusive": 0.0
+      },
+      "default": 0.0,
+      "description": "Default Cartesian corner blend radius (m); 0 keeps exact corners.",
+      "parameter_id": "blend_radius_m",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "min_exclusive": 0.0
+      },
+      "default": 0.15,
+      "description": "Maximum TCP linear speed for all Lite6 pick-and-place moves.",
+      "parameter_id": "max_tcp_linear_speed_mps",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "min_exclusive": 0.0
+      },
+      "default": 0.005,
+      "description": "Default Cartesian translation tolerance for motion nodes.",
+      "parameter_id": "translation_tol_m",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "max_inclusive": 1.0,
+        "min_exclusive": 0.0
+      },
+      "default": 0.4,
+      "description": "Velocity scale for all Lite6 pick-and-place moves.",
+      "parameter_id": "velocity_scale",
+      "type": "float64"
+    }
+  ],
+  "positions": {
+  },
+  "program_profile": "manyforge-cell-v1",
+  "scene": [
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "xyzw": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "position_m": [
+          0.18,
+          -0.25,
+          0.08
+        ]
+      },
+      "resource_roles": [
+        "pick_object"
+      ],
+      "scene_resource_id": "graspable",
+      "shape": {
+        "box_dimensions_m": [
+          0.06,
+          0.015,
+          0.015
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.0,
+          0.0,
+          -0.051
+        ]
+      },
+      "scene_resource_id": "ground",
+      "shape": {
+        "box_dimensions_m": [
+          1.0,
+          1.0,
+          0.1
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.0,
+          -0.15,
+          0.1
+        ]
+      },
+      "scene_resource_id": "wall",
+      "shape": {
+        "box_dimensions_m": [
+          1.0,
+          0.02,
+          0.2
+        ],
+        "type": "box"
+      }
+    }
+  ],
+  "schema_version": "manyforge.composer_authoring_forest.v2"
+}

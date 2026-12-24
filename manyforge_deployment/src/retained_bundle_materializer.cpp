@@ -1,4 +1,5 @@
 #include "manyforge_deployment/retained_bundle.hpp"
+#include "manyforge_deployment/attached_object_limit_codec.hpp"
 #include "manyforge_deployment/scene_pose_source_policy_codec.hpp"
 #include <manyforge_deployment/io_provider_domain.hpp>
 
@@ -25,6 +26,7 @@
 #include "control_domain_control_internal.hpp"
 #include "deployment_catalog_codec_internal.hpp"
 #include "manyforge_core/runtime_contract_manifest_codec.hpp"
+#include "manyforge_core/types/typed_error.hpp"
 #include "manyforge_deployment/capability_definition_codec.hpp"
 #include "manyforge_deployment/closed_schema.hpp"
 #include "manyforge_deployment/command_schema_codec.hpp"
@@ -44,6 +46,35 @@
 
 namespace manyforge::deployment {
 namespace {
+/// A defect in this build's own retention state (never input).
+[[noreturn]] void invariant(std::string path, const core::ProblemKind kind) {
+  throw core::TypedError(
+      core::ProblemError(std::move(path), kind)
+          .AsError("invariant_violation",
+                   core::ErrorReason::deployment_internal_invariant));
+}
+
+/// The invariant that owns a failed verified-output reload: the caught
+/// exception's typed error rides as the cause; an exception from outside
+/// ManyForge keeps its text as external_text (OD-516 (3.1)).
+[[nodiscard]] core::TypedError invariant_reload_failure(
+    std::string path, const core::ProblemKind kind,
+    const std::exception &error) {
+  auto out = core::ProblemError(std::move(path), kind)
+                 .AsError("invariant_violation",
+                          core::ErrorReason::deployment_internal_invariant);
+  if (const auto *typed = dynamic_cast<const core::TypedError *>(&error)) {
+    core::SetCause(out, typed->error());
+  } else if (const auto *problem =
+                 dynamic_cast<const core::ProblemError *>(&error)) {
+    core::SetCause(
+        out, problem->AsError<link::ErrorDetailsInvalidRequestT>(
+                 "invalid_request"));
+  } else {
+    core::SetExternalText(out, error.what());
+  }
+  return core::TypedError(std::move(out));
+}
 
 constexpr std::string_view kZeroDigest =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
@@ -58,9 +89,7 @@ require_flattened_model_contract() {
       contract->product_kind() !=
           core::RetainedProductKind::kPlanningCollisionModel ||
       contract->placement() != ProductPlacement::kCellPlanningCollisionModel) {
-    throw std::logic_error(
-        "build-qualified flattened-model product contract is absent or "
-        "incoherent");
+    invariant("product_contracts[flattened_model]", core::ProblemKind::mismatch);
   }
   return *contract;
 }
@@ -74,9 +103,7 @@ require_viewer_model_contract() {
   if (contract == nullptr ||
       contract->product_kind() != core::RetainedProductKind::kViewerModel ||
       contract->placement() != ProductPlacement::kCellViewerModel) {
-    throw std::logic_error(
-        "build-qualified viewer-model product contract is absent or "
-        "incoherent");
+    invariant("product_contracts[viewer_model]", core::ProblemKind::mismatch);
   }
   return *contract;
 }
@@ -90,9 +117,7 @@ require_composed_model_symbol_role_map_contract() {
   if (contract == nullptr ||
       contract->product_kind() != core::RetainedProductKind::kSymbolRoleMap ||
       contract->placement() != ProductPlacement::kSymbolRoleMap) {
-    throw std::logic_error(
-        "build-qualified composed-model symbol/role-map contract is absent "
-        "or incoherent");
+    invariant("product_contracts[composed_model_symbol_role_map]", core::ProblemKind::mismatch);
   }
   return *contract;
 }
@@ -107,9 +132,7 @@ require_control_domain_control_contract() {
       contract->product_kind() !=
           core::RetainedProductKind::kControlDomainControl ||
       contract->placement() != ProductPlacement::kControlDomain) {
-    throw std::logic_error(
-        "build-qualified control-domain product contract is absent or "
-        "incoherent");
+    invariant("product_contracts[control_domain_control]", core::ProblemKind::mismatch);
   }
   return *contract;
 }
@@ -124,9 +147,7 @@ require_ros2_control_execution_runtime_contract() {
       contract->product_kind() !=
           core::RetainedProductKind::kRuntimeUnitConfiguration ||
       contract->placement() != ProductPlacement::kRuntimeUnit) {
-    throw std::logic_error(
-        "build-qualified ros2_control execution runtime product contract is "
-        "absent or incoherent");
+    invariant("product_contracts[ros2_control_execution_runtime]", core::ProblemKind::mismatch);
   }
   return *contract;
 }
@@ -159,8 +180,7 @@ records_projection(std::span<const core::CatalogRecordRefDTO> records) {
   const CanonicalValue *encoded_records =
       catalogs.find_object_member("records");
   if (encoded_records == nullptr) {
-    throw std::logic_error(
-        "deployment catalog codec omitted its required records member");
+    invariant("catalogs.records", core::ProblemKind::missing);
   }
   return *encoded_records;
 }
@@ -443,6 +463,7 @@ catalogs_projection(std::span<const core::CatalogRecordRefDTO> records,
           .value()
           .motion_takeover_planning_budget_s,
       deployment.applicability_inputs().value().scene_pose_sources,
+      deployment.applicability_inputs().value().attached_object_limits,
   };
 }
 
@@ -490,8 +511,7 @@ catalogs_projection(std::span<const core::CatalogRecordRefDTO> records,
            const auto encoded =
                core::EncodeRuntimeContractRequirement(row.requirement);
            if (!encoded.ok()) {
-             throw std::logic_error(
-                 "runtime requirement encoding failed during retention");
+             invariant("runtime_contract_requirements", core::ProblemKind::mismatch);
            }
            rows.emplace_back(CanonicalValue::Object{
                {"runtime_unit_id", CanonicalValue(row.runtime_unit_id.value())},
@@ -560,6 +580,11 @@ catalogs_projection(std::span<const core::CatalogRecordRefDTO> records,
           deployment.applicability_inputs().value().scene_pose_sources;
       !sources.empty())
     root.emplace_back("scene_pose_sources", EncodeScenePoseSources(sources));
+  if (const auto &limits =
+          deployment.applicability_inputs().value().attached_object_limits;
+      !limits.empty())
+    root.emplace_back("attached_object_limits",
+                      EncodeAttachedObjectLimits(limits));
   // Stream parameter overrides travel only from the revision-verified
   // deployment projection; the normalized policies omit an empty table.
   if (const auto &policies =
@@ -832,44 +857,20 @@ void require_qualified_structural_subset_before_store(
       graph, inputs.capability_provider_bindings,
       applicability.runtime_profiles(), applicability.provider_manifests());
   if (!provider_domains.ok())
-    detail::fail_retained_bundle(provider_domains.error().details.at("reason"));
+    throw core::TypedError(provider_domains.error());
   const auto controller_domain_count = static_cast<std::size_t>(std::count_if(
       graph.control_domains.begin(), graph.control_domains.end(),
       [](const auto &domain) { return domain.provider() == nullptr; }));
-  // A lane-free adapter component (a sensor, the assistant) has no domain:
-  // its execution unit lists it under `sensors`.
-  std::set<std::string> lane_free;
-  for (const auto &unit : graph.runtime_units) {
-    const auto listed = unit.configuration.find("sensors");
-    if (listed == unit.configuration.end()) continue;
-    const auto *rows = std::get_if<core::JsonValueDTO::Array>(&listed->second.value);
-    if (rows == nullptr) continue;
-    for (const auto &row : *rows) {
-      const auto *object = std::get_if<core::JsonObjectDTO>(&row.value);
-      if (object == nullptr) continue;
-      const auto id = object->find("controllable_component_id");
-      if (id == object->end()) continue;
-      if (const auto *text = std::get_if<std::string>(&id->second.value))
-        lane_free.insert(*text);
-    }
-  }
-  const bool provider_only_subset =
-      graph.model_instances.empty() && !graph.controllable_components.empty() &&
-      !graph.control_domains.empty() && controller_domain_count == 0U &&
+  // A cell without a robot controller (OD-625): I/O provider domains,
+  // lane-free components (a sensor, the assistant, a data exchange device, a
+  // camera with its model), or both; lane_free_cell_shape states the rule load
+  // checks too. A robot is never admitted without its domain.
+  const bool controller_free_subset =
+      !graph.controllable_components.empty() &&
+      controller_domain_count == 0U &&
       graph.control_bindings.empty() &&
       inputs.desired_control_configurations.empty() &&
-      std::all_of(
-          graph.controllable_components.begin(),
-          graph.controllable_components.end(), [&](const auto &component) {
-            return component.model_role_bindings.empty() &&
-                   (lane_free.contains(component.controllable_component_id.value()) ||
-                    std::any_of(
-                        graph.control_domains.begin(),
-                        graph.control_domains.end(), [&](const auto &domain) {
-                          return domain.provider()->controllable_component_id ==
-                                 component.controllable_component_id;
-                        }));
-          });
+      detail::lane_free_cell_shape(graph);
   const bool passive_subset =
       graph.runtime_units.empty() && graph.controllable_components.empty() &&
       graph.control_domains.empty() && graph.control_bindings.empty() &&
@@ -884,11 +885,12 @@ void require_qualified_structural_subset_before_store(
       graph.controllable_components.empty() && graph.control_domains.empty() &&
       graph.control_bindings.empty() &&
       inputs.desired_control_configurations.empty();
-  if (!passive_subset && !controllable_subset && !provider_only_subset &&
+  if (!passive_subset && !controllable_subset && !controller_free_subset &&
       !infrastructure_runtime_subset) {
     detail::fail_retained_bundle(
         "retention accepts passive models, a bounded controllable "
-        "cell, or one exact infrastructure runtime unit");
+        "cell, a cell of I/O devices and lane-free components, or one exact "
+        "infrastructure runtime unit");
   }
 
   if (passive_subset) {
@@ -913,7 +915,7 @@ void require_qualified_structural_subset_before_store(
           "passive structural retention contains component/control "
           "semantics or an unplaced model");
     }
-  } else if (controllable_subset || provider_only_subset) {
+  } else if (controllable_subset || controller_free_subset) {
     const bool has_runtime_units = !graph.runtime_units.empty();
     const bool exact_execution_runtime_units = std::all_of(
         graph.runtime_units.begin(), graph.runtime_units.end(),
@@ -928,11 +930,15 @@ void require_qualified_structural_subset_before_store(
           return ros2_control_execution &&
                  unit.dependency_runtime_unit_ids.empty();
         });
+    // A domain's component offers command targets and capabilities; a
+    // lane-free component (a sensor, the assistant, a data exchange device)
+    // may offer none.
+    const bool has_domain = !graph.control_domains.empty();
     if (!has_runtime_units || !exact_execution_runtime_units ||
         composition.component_types().empty() ||
         composition.control_binding_coordinate_maps().size() !=
             graph.control_bindings.size() ||
-        composition.targets().empty() ||
+        (has_domain && composition.targets().empty()) ||
         applicability.binding_interfaces().size() !=
             graph.control_bindings.size() ||
         (controller_domain_count != 0U &&
@@ -944,7 +950,7 @@ void require_qualified_structural_subset_before_store(
           !applicability.control_interface_contracts().empty() ||
           !applicability.controller_topologies().empty() ||
           !applicability.stop_evidence_policies().empty())) ||
-        applicability.capabilities().empty() ||
+        (has_domain && applicability.capabilities().empty()) ||
         applicability.stop_applicability().size() !=
             applicability.routes().size()) {
       detail::fail_retained_bundle(
@@ -1551,9 +1557,7 @@ prepare_planning_collision_product_before_store(
       if (launchable.empty() ||
           launchable.size() >
               detail::kMaxRos2ControlExecutionLaunchDescriptorBytes) {
-        throw std::logic_error(
-            "build-owned ros2_control execution launch descriptor exceeds "
-            "its bound");
+        invariant("runtime_unit_artifacts.launchable", core::ProblemKind::too_large);
       }
       manifest_role = detail::kRos2ControlExecutionRuntimeManifestArtifactRole;
       manifest_media_type =
@@ -1643,9 +1647,7 @@ void require_verified_product_artifact_readback(
         artifact.content_addressed_store_key.value() !=
             detail::retained_store_key_for_digest(
                 artifact.content_digest.value())) {
-      throw std::runtime_error(
-          "production retention could not re-verify a referenced raw "
-          "artifact");
+      invariant("raw_artifacts", core::ProblemKind::mismatch);
     }
   }
 }
@@ -1664,16 +1666,12 @@ void retain_prepared_inputs(
     if (stored.content_digest != input.digest ||
         stored.content_addressed_store_key != input.key ||
         stored.byte_size != input.byte_size) {
-      throw std::runtime_error(
-          "production catalog insertion returned incoherent content "
-          "identity metadata");
+      invariant("catalog_artifacts", core::ProblemKind::mismatch);
     }
     const auto readback = catalog_artifact_store.get_verified(
         input.key, input.digest, input.byte_size);
     if (!readback.has_value() || *readback != bytes) {
-      throw std::runtime_error(
-          "production retention could not re-verify an exact retained "
-          "catalog artifact");
+      invariant("catalog_artifacts", core::ProblemKind::mismatch);
     }
   }
 
@@ -1685,24 +1683,19 @@ void retain_prepared_inputs(
     if (stored.content_digest != input.digest ||
         stored.content_addressed_store_key != input.key ||
         stored.byte_size != input.byte_size) {
-      throw std::runtime_error(
-          "production retention input insertion returned incoherent "
-          "content identity metadata");
+      invariant("model_source_artifacts", core::ProblemKind::mismatch);
     }
     const auto readback =
         artifact_store.get_verified(input.key, input.digest, input.byte_size);
     if (!readback.has_value() || *readback != bytes) {
-      throw std::runtime_error(
-          "production retention could not re-verify an exact retained "
-          "model-source artifact");
+      invariant("model_source_artifacts", core::ProblemKind::mismatch);
     }
   }
 
   const auto &registry = build_qualified_closed_schema_registry();
   if (prepared.schema_artifact_kinds.size() !=
       prepared.schema_artifacts.size()) {
-    throw std::logic_error(
-        "prepared retained schema kind/reference closure is incoherent");
+    invariant("schema_artifacts", core::ProblemKind::mismatch);
   }
   for (std::size_t index = 0U; index < prepared.schema_artifacts.size();
        ++index) {
@@ -1711,33 +1704,27 @@ void retain_prepared_inputs(
         prepared.schema_artifact_kinds[index], schema_ref.schema_id,
         schema_ref.schema_revision);
     if (schema == nullptr || schema->compiled_schema() == nullptr) {
-      throw std::logic_error(
-          "prepared retained schema artifact is no longer build-qualified");
+      invariant("schema_artifacts", core::ProblemKind::mismatch);
     }
     const std::string bytes(schema->descriptor_bytes());
     if (sha256_digest(bytes) != schema_ref.content_digest.value() ||
         detail::retained_store_key_for_digest(
             schema_ref.content_digest.value()) !=
             schema_ref.content_addressed_store_key.value()) {
-      throw std::logic_error(
-          "prepared retained schema artifact changed before publication");
+      invariant("schema_artifacts", core::ProblemKind::mismatch);
     }
     const StoredRawArtifact stored = artifact_store.put_if_absent(bytes);
     if (stored.content_digest != schema_ref.content_digest ||
         stored.content_addressed_store_key !=
             schema_ref.content_addressed_store_key ||
         stored.byte_size != bytes.size()) {
-      throw std::runtime_error(
-          "production schema insertion returned incoherent content "
-          "identity metadata");
+      invariant("schema_artifacts", core::ProblemKind::mismatch);
     }
     const auto readback = artifact_store.get_verified(
         schema_ref.content_addressed_store_key, schema_ref.content_digest,
         static_cast<std::uint64_t>(bytes.size()));
     if (!readback.has_value() || *readback != bytes) {
-      throw std::runtime_error(
-          "production retention could not re-verify an exact retained "
-          "schema artifact");
+      invariant("schema_artifacts", core::ProblemKind::mismatch);
     }
   }
 }
@@ -1752,32 +1739,25 @@ void require_verified_current_bundle_artifacts(
   if (value.catalogs.schema_artifacts != prepared.schema_artifacts ||
       value.provenance.source_records != prepared.source_records ||
       value.provenance.generator_records != prepared.generator_records) {
-    throw std::logic_error(
-        "reloaded retained bundle changed its prepared catalog/source "
-        "closure");
+    invariant("retained_bundle.catalogs", core::ProblemKind::mismatch);
   }
   for (const auto &input : prepared.catalog_artifacts) {
     const auto bytes = catalog_artifact_store.get_verified(
         input.key, input.digest, input.byte_size);
     if (!bytes.has_value()) {
-      throw std::runtime_error(
-          "production retention could not re-verify a retained catalog "
-          "artifact after semantic reload");
+      invariant("catalog_artifacts", core::ProblemKind::mismatch);
     }
   }
   for (const auto &input : prepared.source_artifacts) {
     const auto bytes =
         artifact_store.get_verified(input.key, input.digest, input.byte_size);
     if (!bytes.has_value()) {
-      throw std::runtime_error(
-          "production retention could not re-verify a retained model-source "
-          "artifact after semantic reload");
+      invariant("model_source_artifacts", core::ProblemKind::mismatch);
     }
   }
   if (prepared.schema_artifact_kinds.size() !=
       prepared.schema_artifacts.size()) {
-    throw std::logic_error(
-        "reloaded retained schema kind/reference closure is incoherent");
+    invariant("schema_artifacts", core::ProblemKind::mismatch);
   }
   for (std::size_t index = 0U; index < prepared.schema_artifacts.size();
        ++index) {
@@ -1787,17 +1767,14 @@ void require_verified_current_bundle_artifacts(
             prepared.schema_artifact_kinds[index], schema_ref.schema_id,
             schema_ref.schema_revision);
     if (schema == nullptr || schema->compiled_schema() == nullptr) {
-      throw std::logic_error(
-          "reloaded retained bundle names an unavailable schema artifact");
+      invariant("schema_artifacts", core::ProblemKind::mismatch);
     }
     const std::string expected(schema->descriptor_bytes());
     const auto bytes = artifact_store.get_verified(
         schema_ref.content_addressed_store_key, schema_ref.content_digest,
         static_cast<std::uint64_t>(expected.size()));
     if (!bytes.has_value() || *bytes != expected) {
-      throw std::runtime_error(
-          "production retention could not re-verify a retained schema "
-          "artifact after semantic reload");
+      invariant("schema_artifacts", core::ProblemKind::mismatch);
     }
   }
 
@@ -1813,8 +1790,7 @@ void require_verified_current_bundle_artifacts(
     if (product.artifact_refs.size() != 1U ||
         product.artifact_refs.front().artifact_role_id.value() !=
             detail::kComposedModelSymbolRoleMapArtifactRole) {
-      throw std::logic_error(
-          "reloaded symbol/role-map product has an incoherent artifact set");
+      invariant("symbol_role_maps", core::ProblemKind::mismatch);
     }
     const auto bytes = artifact_store.get_verified(
         product.artifact_refs.front().content_addressed_store_key,
@@ -1822,8 +1798,7 @@ void require_verified_current_bundle_artifacts(
         product.artifact_refs.front().byte_size);
     if (!bytes.has_value() || !prepared.symbol_role_map.has_value() ||
         *bytes != *prepared.symbol_role_map) {
-      throw std::runtime_error(
-          "reloaded symbol/role-map product differs from its prepared bytes");
+      invariant("symbol_role_maps", core::ProblemKind::mismatch);
     }
     // A model-free bundle may carry its empty candidate map; see
     // parse_and_verify_composed_model_symbol_role_map.
@@ -1832,13 +1807,11 @@ void require_verified_current_bundle_artifacts(
   }
   if (products.symbol_role_maps.empty() !=
       !prepared.symbol_role_map.has_value()) {
-    throw std::logic_error(
-        "reloaded bundle changed symbol/role-map product presence");
+    invariant("symbol_role_maps", core::ProblemKind::mismatch);
   }
   if (products.control_domain_products.size() !=
       prepared.control_domain_artifacts.size()) {
-    throw std::logic_error(
-        "reloaded bundle changed control-domain product presence");
+    invariant("control_domain_products", core::ProblemKind::mismatch);
   }
   for (std::size_t index = 0U; index < products.control_domain_products.size();
        ++index) {
@@ -1848,9 +1821,7 @@ void require_verified_current_bundle_artifacts(
         group.products.size() != 1U ||
         group.products.front().artifact_refs.size() !=
             expected.artifacts.size()) {
-      throw std::logic_error(
-          "reloaded control-domain product has an incoherent subject or "
-          "artifact set");
+      invariant("control_domain_products", core::ProblemKind::mismatch);
     }
     const auto &product = group.products.front();
     require_verified_product_artifact_readback(product, artifact_store);
@@ -1863,15 +1834,13 @@ void require_verified_current_bundle_artifacts(
                                 expected_artifact.artifact_role_id;
                        });
       if (artifact == product.artifact_refs.end()) {
-        throw std::logic_error(
-            "reloaded control-domain product omitted a prepared artifact");
+        invariant("control_domain_products", core::ProblemKind::mismatch);
       }
       const auto bytes = artifact_store.get_verified(
           artifact->content_addressed_store_key, artifact->content_digest,
           artifact->byte_size);
       if (!bytes.has_value() || *bytes != expected_artifact.bytes) {
-        throw std::runtime_error(
-            "reloaded control-domain product differs from its prepared bytes");
+        invariant("control_domain_products", core::ProblemKind::mismatch);
       }
       if (artifact->artifact_role_id.value() ==
           detail::kControlDomainControlArtifactRole) {
@@ -1881,14 +1850,12 @@ void require_verified_current_bundle_artifacts(
       }
     }
     if (!saw_control) {
-      throw std::logic_error(
-          "reloaded control-domain product omitted its control artifact");
+      invariant("control_domain_products", core::ProblemKind::mismatch);
     }
   }
   if (products.runtime_unit_products.size() !=
       prepared.runtime_unit_artifacts.size()) {
-    throw std::logic_error(
-        "reloaded bundle changed runtime-unit product presence");
+    invariant("runtime_unit_products", core::ProblemKind::mismatch);
   }
   for (std::size_t index = 0U; index < products.runtime_unit_products.size();
        ++index) {
@@ -1897,9 +1864,7 @@ void require_verified_current_bundle_artifacts(
     if (group.runtime_unit_id != expected.runtime_unit_id ||
         group.products.size() != 1U ||
         group.products.front().artifact_refs.size() != 2U) {
-      throw std::logic_error(
-          "reloaded runtime-unit product has an incoherent subject or "
-          "artifact set");
+      invariant("runtime_unit_products", core::ProblemKind::mismatch);
     }
     const auto &product = group.products.front();
     require_verified_product_artifact_readback(product, artifact_store);
@@ -1914,8 +1879,7 @@ void require_verified_current_bundle_artifacts(
           artifact.content_addressed_store_key, artifact.content_digest,
           artifact.byte_size);
       if (!bytes.has_value()) {
-        throw std::runtime_error(
-            "reloaded runtime-unit artifact failed exact read-back");
+        invariant("runtime_unit_products", core::ProblemKind::mismatch);
       }
       if (artifact.artifact_role_id.value() == manifest_role) {
         manifest = *bytes;
@@ -1926,8 +1890,7 @@ void require_verified_current_bundle_artifacts(
     if (!manifest.has_value() || !launchable.has_value() ||
         *manifest != expected.manifest_bytes ||
         *launchable != expected.launchable_bytes) {
-      throw std::runtime_error(
-          "reloaded runtime-unit product differs from its prepared bytes");
+      invariant("runtime_unit_products", core::ProblemKind::mismatch);
     }
     detail::
         require_ros2_control_execution_runtime_product_matches_retained_bundle(
@@ -2019,8 +1982,7 @@ detail::BuildQualifiedRetentionContext::BuildQualifiedRetentionContext(
           node_environment_.environment_digest ||
       manifests[1]->key().content_digest != compiler_contract_digest_ ||
       manifests[2]->key().content_digest != compiler_build_digest_) {
-    throw std::logic_error(
-        "production retention context manifest closure is incoherent");
+    invariant("manifests", core::ProblemKind::mismatch);
   }
   manifests_ = std::move(manifests);
 }
@@ -2083,9 +2045,7 @@ detail::RetainedBundleMaterializer::materialize_prepared(
 
   std::vector<core::RetainedProductDTO> symbol_role_maps;
   if (symbol_role_map.has_value() != (symbol_role_map_contract != nullptr)) {
-    throw std::logic_error(
-        "symbol/role-map bytes and qualified contract must be present "
-        "together");
+    invariant("symbol_role_maps", core::ProblemKind::mismatch);
   }
   if (symbol_role_map.has_value()) {
     detail::require_composed_model_symbol_role_map_matches(
@@ -2112,8 +2072,7 @@ detail::RetainedBundleMaterializer::materialize_prepared(
         symbol_role_maps.front().artifact_refs.front().content_digest,
         symbol_role_maps.front().artifact_refs.front().byte_size);
     if (!readback.has_value()) {
-      throw std::runtime_error(
-          "symbol/role-map raw artifact vanished after verified retention");
+      invariant("symbol_role_maps", core::ProblemKind::mismatch);
     }
     detail::require_composed_model_symbol_role_map_matches(
         *readback, qualified.compiler_ir(),
@@ -2123,9 +2082,7 @@ detail::RetainedBundleMaterializer::materialize_prepared(
 
   if (control_domain_artifacts.empty() !=
       (control_domain_contract == nullptr)) {
-    throw std::logic_error(
-        "control-domain artifact bytes and qualified contract must be "
-        "present together");
+    invariant("control_domain_artifacts", core::ProblemKind::mismatch);
   }
   std::vector<core::RetainedControlDomainProductsDTO> control_domain_products;
   control_domain_products.reserve(control_domain_artifacts.size());
@@ -2136,8 +2093,7 @@ detail::RetainedBundleMaterializer::materialize_prepared(
                  detail::kControlDomainControlArtifactRole;
         });
     if (control_input == input.artifacts.end()) {
-      throw std::logic_error(
-          "prepared control-domain product lost its required artifact");
+      invariant("control_domain_artifacts", core::ProblemKind::mismatch);
     }
     detail::require_control_domain_control_matches(
         control_input->bytes, qualified.compiler_ir(), input.control_domain_id);
@@ -2156,15 +2112,13 @@ detail::RetainedBundleMaterializer::materialize_prepared(
                               detail::kControlDomainControlArtifactRole;
                      });
     if (retained_control == product.artifact_refs.end()) {
-      throw std::logic_error(
-          "retained control-domain product lost its required artifact");
+      invariant("control_domain_products", core::ProblemKind::mismatch);
     }
     const auto readback = artifact_store.get_verified(
         retained_control->content_addressed_store_key,
         retained_control->content_digest, retained_control->byte_size);
     if (!readback.has_value()) {
-      throw std::runtime_error(
-          "control-domain raw artifact vanished after verified retention");
+      invariant("control_domain_products", core::ProblemKind::mismatch);
     }
     detail::require_control_domain_control_matches(
         *readback, qualified.compiler_ir(), input.control_domain_id);
@@ -2177,16 +2131,13 @@ detail::RetainedBundleMaterializer::materialize_prepared(
   runtime_unit_products.reserve(runtime_unit_artifacts.size());
   for (const auto &input : runtime_unit_artifacts) {
     if (input.contract == nullptr) {
-      throw std::logic_error(
-          "prepared runtime-unit product has no qualified contract");
+      invariant("runtime_unit_artifacts", core::ProblemKind::mismatch);
     }
     detail::require_ros2_control_execution_runtime_manifest_matches(
         input.manifest_bytes, qualified.compiler_ir(), input.runtime_unit_id);
     if (input.launchable_bytes !=
         detail::ros2_control_execution_runtime_launch_descriptor()) {
-      throw std::logic_error(
-          "prepared ros2_control execution launch descriptor changed before "
-          "retention");
+      invariant("runtime_unit_artifacts", core::ProblemKind::mismatch);
     }
     const std::string_view manifest_role =
         detail::kRos2ControlExecutionRuntimeManifestArtifactRole;
@@ -2221,8 +2172,7 @@ detail::RetainedBundleMaterializer::materialize_prepared(
           artifact.content_addressed_store_key, artifact.content_digest,
           artifact.byte_size);
       if (!readback.has_value()) {
-        throw std::runtime_error(
-            "runtime-unit artifact vanished after verified retention");
+        invariant("runtime_unit_products", core::ProblemKind::mismatch);
       }
       if (artifact.artifact_role_id.value() == manifest_role) {
         retained_manifest = *readback;
@@ -2233,8 +2183,7 @@ detail::RetainedBundleMaterializer::materialize_prepared(
     if (!retained_manifest.has_value() || !retained_launchable.has_value() ||
         *retained_manifest != input.manifest_bytes ||
         *retained_launchable != input.launchable_bytes) {
-      throw std::runtime_error(
-          "runtime-unit product failed exact artifact read-back");
+      invariant("runtime_unit_products", core::ProblemKind::mismatch);
     }
     runtime_unit_products.push_back(core::RetainedRuntimeUnitProductsDTO{
         input.runtime_unit_id,
@@ -2282,14 +2231,10 @@ detail::RetainedBundleMaterializer::materialize_prepared(
       static_cast<void>(detail::RetainedBundleReloadAuthority::reload(
           bundle->canonical_bytes()));
     } catch (const std::exception &error) {
-      throw std::logic_error(
-          std::string("materializer produced an invalid retained-bundle "
-                      "projection: ") +
-          error.what());
+      throw invariant_reload_failure("retained_bundle",
+                                     core::ProblemKind::mismatch, error);
     }
-    throw std::logic_error(
-        "materializer projection reparsed but differed from its typed "
-        "value");
+    invariant("retained_bundle", core::ProblemKind::mismatch);
   }
   return bundle;
 }
@@ -2332,9 +2277,7 @@ detail::RetainedBundleMaterializer::materialize_store_and_reload_production(
       reloaded->retained_bundle_id() != bundle->retained_bundle_id() ||
       reloaded->canonical_bytes() != bundle->canonical_bytes() ||
       !verify_retained_bundle_identity(*reloaded)) {
-    throw std::runtime_error(
-        "production retention did not independently reload the exact "
-        "semantic bundle");
+    invariant("retained_bundle", core::ProblemKind::mismatch);
   }
   require_verified_current_bundle_artifacts(
       *reloaded, prepared, catalog_artifact_store, artifact_store,

@@ -4,6 +4,10 @@
 #include <string>
 #include <string_view>
 
+namespace manyforge::content_identity {
+class CanonicalValue;
+} // namespace manyforge::content_identity
+
 namespace manyforge::scene {
 
 /// Canonical value codecs shared by bounded owner-to-projection transports.
@@ -30,6 +34,11 @@ DecodeSceneTransaction(std::string_view bytes);
     const manyforge::core::ResolvedSceneCandidatePreviewRequestDTO &request);
 [[nodiscard]] manyforge::core::ResolvedSceneCandidatePreviewRequestDTO
 DecodeResolvedSceneCandidatePreviewRequest(std::string_view bytes);
+/// The same from the already parsed value of a strictly parsed canonical
+/// command (no re-encoding).
+[[nodiscard]] manyforge::core::ResolvedSceneCandidatePreviewRequestDTO
+DecodeResolvedSceneCandidatePreviewRequest(
+    const manyforge::content_identity::CanonicalValue &value);
 
 [[nodiscard]] std::string EncodeSceneCandidatePreview(
     const manyforge::core::SceneCandidatePreviewDTO &preview);

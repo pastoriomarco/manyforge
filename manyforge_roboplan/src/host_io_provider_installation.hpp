@@ -2,6 +2,7 @@
 
 #include "host_io_output_channels.hpp"
 #include "ros_host_composition.hpp"
+#include <manyforge_roboplan/component_adapter_registry.hpp>
 #include <map>
 #include <span>
 
@@ -46,10 +47,19 @@ CaptureCompositionIoResourcePredecessors(
 // are the actual lifetime-pinned current/retired/prepared owners, never wire
 // projections. New resources are paused; retained source/alias replacement is
 // an actual Apply effect, including the approved once-publication model reset.
+// `adapter_registry`: the installed adapter families; a model-form I/O
+// device's Mock outputs send at the period its real device's family declares
+// (OD-494 (9)). `signal_recorder`: the host's recorder; the I/O runtime
+// records each I/O signal's observed changes into it (OD-550 (4)).
+// `anomaly_reporting`: where the I/O write models this installs post their
+// merged anomaly records and announce changed counters (OD-579).
 [[nodiscard]] core::Result<void> PrepareCompositionIoProviderResources(
     Composition &candidate, RetainedCellRuntime &cell,
     rclcpp::Node::SharedPtr generic_node,
     std::span<const CompositionIoResourcePredecessor> actual_existing,
-    std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner = {});
+    std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner = {},
+    const ComponentAdapterRegistry *adapter_registry = nullptr,
+    std::shared_ptr<ros2_control_execution::SignalRecorder> signal_recorder = {},
+    const IoAnomalyReporting &anomaly_reporting = {});
 
 } // namespace manyforge::roboplan_backend::host_detail

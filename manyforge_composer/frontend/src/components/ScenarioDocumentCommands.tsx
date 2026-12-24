@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useRef,
@@ -28,6 +29,7 @@ import {
 } from '../state/newScenario';
 import { busyLabel, busyReason, type BusyOperation } from '../state/busyOperation';
 import { errorMessage } from '../state/structuralResource';
+import { useOperationalErrors } from '../state/operationalErrors';
 import { COMPONENT_ACTION_REASON, DOCUMENT_MOTION_REASON } from '../state/heldRunAuthoring';
 import { useAuthoringAdmissionTooltip } from './authoringAdmission';
 import {
@@ -144,7 +146,9 @@ function ScenarioIconButton({
  * Program and Deployment are separately editable Drafts, but the operator
  * saves and loads them together as one Scenario project.
  */
-export function ScenarioDocumentCommands({
+// Memoized: App renders it on every root render; it renders again only when
+// one of its own inputs changes.
+export const ScenarioDocumentCommands = memo(function ScenarioDocumentCommands({
   controller,
   deploymentDirty = false,
   deploymentUnapplied = false,
@@ -178,6 +182,7 @@ export function ScenarioDocumentCommands({
     loadScenarioDocument,
   } = controller;
   const [action, setAction] = useState<ScenarioAction | null>(null);
+  const { report: reportOperationalError } = useOperationalErrors();
   const [saveAsMode, setSaveAsMode] = useState<SaveAsMode>('project');
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [scenarioIndex, setScenarioIndex] = useState<ScenarioDocumentIndexResponse | null>(null);
@@ -190,6 +195,8 @@ export function ScenarioDocumentCommands({
   const [scenarioName, setScenarioName] = useState('');
   const [scenarioDescription, setScenarioDescription] = useState('');
   const [newError, setNewError] = useState<string | null>(null);
+  // The failed Load's follow-on lines, under the first failure (expandable).
+  const [newErrorDetail, setNewErrorDetail] = useState<readonly string[]>([]);
   // The Scenario whose Load ran and failed: the dialog offers Retry Load and
   // Load empty scenario (New) for it; neither runs by itself.
   const [failedLoadPath, setFailedLoadPath] = useState<string | null>(null);
@@ -248,7 +255,10 @@ export function ScenarioDocumentCommands({
   const hasUnsavedChanges = workspace?.hasUnsavedChanges === true || deploymentDirty;
   // Save writes the applied state (OD-365): unapplied edits are left out,
   // which the operator confirms.
-  const unappliedEdits = workspace?.hasUnappliedChanges === true || deploymentUnapplied;
+  // Before the first Apply the cell is empty, so every edit is unapplied.
+  const nothingApplied = workspace?.applied.unavailableReason?.code === 'program_applied_selection_not_found';
+  const unappliedEdits = workspace?.hasUnappliedChanges === true || deploymentUnapplied
+    || (nothingApplied && hasUnsavedChanges);
   const saveNote = unappliedEdits ? SAVE_UNAPPLIED_NOTE : null;
   const draftDiscarded = workspace?.hasUnsavedChanges === true
     || workspace?.hasUnappliedChanges === true
@@ -408,7 +418,8 @@ export function ScenarioDocumentCommands({
   };
 
   // New and Load replace the Scenario through the server's one Apply path:
-  // New is the Apply of the empty cell; Load is New, then Apply of the file.
+  // New is the Apply of the empty cell; Load is one Apply of the file's
+  // differences from the current cell.
   const replacesScenario = action === 'new' || action === 'load';
   // The selected Scenario's Load ran and failed (not refused).
   const loadFailed = failedLoadPath !== null && failedLoadPath === selectedScenarioPath
@@ -437,8 +448,13 @@ export function ScenarioDocumentCommands({
     let refusal: string | null = null;
     let failedOutcome = false as boolean;
     let code: string | null = null;
-    const onRefusal = (message: string, failed = false, refusalCodeValue: string | null = null) => {
-      refusal = message; failedOutcome = failed; code = refusalCodeValue;
+    let detail: readonly string[] = [];
+    const onRefusal = async (message: string, failed = false, refusalCodeValue: string | null = null,
+      detailLines: readonly string[] = []) => {
+      refusal = message; failedOutcome = failed; code = refusalCodeValue; detail = detailLines;
+      return kind === 'load' && path !== null && !failed && refusalCodeValue !== null
+        && SCENARIO_UPGRADE_REFUSAL_CODES.has(refusalCodeValue)
+        && await offerUpgrade(path, acknowledged);
     };
     try {
       const result = kind === 'new' ? await newScenarioDocument(onRefusal)
@@ -449,10 +465,8 @@ export function ScenarioDocumentCommands({
         setNewError(refusal ?? latestError.current
           ?? `${kind === 'new' ? 'New' : 'Load'} was refused; nothing was retried.`);
         setRefusalCode(code);
+        setNewErrorDetail(detail);
         if (kind === 'load' && failedOutcome) setFailedLoadPath(path);
-        // An older file format: ask the server whether an upgrade converts it.
-        if (kind === 'load' && !failedOutcome && code !== null
-          && SCENARIO_UPGRADE_REFUSAL_CODES.has(code)) void offerUpgrade(path as string, acknowledged);
       }
     } finally {
       replacementInFlight.current = false;
@@ -463,12 +477,15 @@ export function ScenarioDocumentCommands({
     setUpgrade({ step: 'checking', path });
     try {
       const check = await api.scenarioDocuments.upgradeCheck(path);
+      const available = check.status === 'available' && check.conversions.length > 0;
       if (replacementMounted.current) {
-        setUpgrade(check.status === 'available' ? { step: 'offer', path, check, acknowledged } : null);
+        setUpgrade(available ? { step: 'offer', path, check, acknowledged } : null);
+        return available;
       }
     } catch (error: unknown) {
       if (replacementMounted.current) setUpgrade({ step: 'refused', path, ...upgradeRefusal(error) });
     }
+    return false;
   };
   // The confirmed upgrade, then the ordinary Load of the upgraded folder.
   const runUpgrade = async () => {
@@ -480,7 +497,10 @@ export function ScenarioDocumentCommands({
     try {
       backupPath = (await api.scenarioDocuments.upgrade(path)).backupPath;
     } catch (error: unknown) {
-      if (replacementMounted.current) setUpgrade({ step: 'refused', path, ...upgradeRefusal(error) });
+      const refusal = upgradeRefusal(error);
+      reportOperationalError('composer.scenario_upgrade', 'Scenario upgrade refused',
+        refusal.text, 'acknowledgement_required');
+      if (replacementMounted.current) setUpgrade({ step: 'refused', path, ...refusal });
       return;
     } finally {
       upgradeInFlight.current = false;
@@ -515,15 +535,19 @@ export function ScenarioDocumentCommands({
     </>
     : <>
       <p>
-        The current Scenario is closed first
+        {confirmation?.kind === 'load'
+          ? 'The current Scenario is replaced' : 'The current Scenario is closed first'}
         {cellComponents === null ? '; its components could not be read.'
           : `: ${cellComponents.join(', ')}.`}
       </p>
       <ul>
         <li>a finished or stopped Program run is Reset first, ending the run;</li>
-        <li>every component of the current cell is disabled and its processes are stopped;</li>
         {confirmation?.kind === 'load'
-          && <li>the loaded Scenario&apos;s components are started and come back prepared, not enabled;</li>}
+          ? <>
+            <li>every enabled component is disabled; a component the loaded Scenario keeps unchanged keeps running, the others are stopped;</li>
+            <li>the loaded Scenario&apos;s components come back prepared, not enabled;</li>
+          </>
+          : <li>every component of the current cell is disabled and its processes are stopped;</li>}
         {draftDiscarded && <li>Current unsaved and unapplied Draft changes will be discarded.</li>}
       </ul>
       <p>Robots and physically held parts may remain; account for them before using the next cell.</p>
@@ -829,6 +853,12 @@ export function ScenarioDocumentCommands({
             </section>
             {replacementReason && <p className="inline-message severity-error" role="status">{replacementReason}</p>}
             {loadGuidance && <p className="hint">{loadGuidance}</p>}
+            {newError !== null && newErrorDetail.length > 0 && (
+              <details className="notice severity-error">
+                <summary>Details</summary>
+                <ul>{newErrorDetail.map((line, index) => <li key={`${index}:${line}`}>{line}</li>)}</ul>
+              </details>
+            )}
             {upgradeOffered && (
               <div className="notice severity-warning" role="status">
                 <strong>Saved in an older file format</strong>
@@ -884,7 +914,10 @@ export function ScenarioDocumentCommands({
             </div>
           </div>
         )}
-        {replacementPending && <p className="scenario-replacement-status" role="status">Scenario replacement is in progress.</p>}
+        {replacementPending && <p className="scenario-replacement-status" role="status">
+          {shownUpgrade?.step === 'checking'
+            ? 'Checking for an available Scenario upgrade…' : 'Scenario replacement is in progress.'}
+        </p>}
 
       </OverlayPanel>
       <OverlayPanel open={confirmation !== null}
@@ -965,4 +998,4 @@ export function ScenarioDocumentCommands({
       </OverlayPanel>
     </>
   );
-}
+});

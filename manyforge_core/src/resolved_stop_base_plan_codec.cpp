@@ -5,6 +5,7 @@
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/resolved_stop_base_plan_codec.hpp>
 #include <manyforge_core/types/controller_topology.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -29,19 +30,30 @@ constexpr std::size_t kMaximumJsonDepth = 32U;
 constexpr std::size_t kMaximumJsonNodes = 4096U;
 constexpr std::size_t kMaximumJsonStringBytes = 65'536U;
 
-class ValidationError final : public std::invalid_argument {
- public:
-  using std::invalid_argument::invalid_argument;
-};
-
-[[noreturn]] void fail(std::string_view reason) {
-  throw ValidationError(std::string(reason));
+/// A plan field that breaks the closed shape: `path` relative to the object
+/// being checked (the callers add the outer path, `within`).
+[[noreturn]] void fail(const std::string_view path, const ProblemKind kind) {
+  throw ProblemError(std::string(path), kind);
 }
 
-template <typename Value>
-[[nodiscard]] Result<Value> reject(std::string code, std::string message, std::string reason) {
-  return Result<Value>::Err(
-      ErrorDTO{std::move(code), std::move(message), {{"reason", std::move(reason)}}});
+/// Runs `check`, prefixing `outer` to the path of the problem it throws.
+template <typename Check>
+void within(const std::string_view outer, Check&& check) {
+  try {
+    check();
+  } catch (const ProblemError& problem) {
+    throw problem.Within(outer);
+  }
+}
+
+/// `within` for the row `outer[index]` (the path is built only on a problem).
+template <typename Check>
+void within(const std::string_view outer, const std::size_t index, Check&& check) {
+  try {
+    check();
+  } catch (const ProblemError& problem) {
+    throw problem.Within(std::string(outer) + "[" + std::to_string(index) + "]");
+  }
 }
 
 [[nodiscard]] bool portable_identifier(std::string_view value) noexcept {
@@ -61,31 +73,31 @@ template <typename Value>
   });
 }
 
-void require_identifier(std::string_view value, std::string_view reason) {
+void require_identifier(std::string_view value, std::string_view path) {
   if (!portable_identifier(value)) {
-    fail(reason);
+    fail(path, ProblemKind::invalid_identifier);
   }
 }
 
-void require_digest(std::string_view value, std::string_view reason) {
+void require_digest(std::string_view value, std::string_view path) {
   if (!content_identity::is_sha256_digest(value)) {
-    fail(reason);
+    fail(path, ProblemKind::invalid_identifier);
   }
 }
 
-void require_logical_symbol(std::string_view value, std::string_view reason) {
+void require_logical_symbol(std::string_view value, std::string_view path) {
   if (value.empty() || value.size() > kMaximumLogicalSymbolBytes || !portable_identifier(value)) {
-    fail(reason);
+    fail(path, ProblemKind::invalid_identifier);
   }
 }
 
 [[nodiscard]] std::string retained_store_key_for_digest(std::string_view digest) {
-  require_digest(digest, "retained artifact digest is invalid");
+  require_digest(digest, "content_digest");
   return "sha256/" + std::string(digest.substr(7U));
 }
 
 void validate_artifact(const RetainedArtifactRefDTO& artifact) {
-  require_identifier(artifact.artifact_role_id.value(), "retained artifact role is invalid");
+  require_identifier(artifact.artifact_role_id.value(), "artifact_role_id");
   const bool media_type_valid =
       !artifact.media_type.empty() && artifact.media_type.size() <= 256U &&
       artifact.media_type.find('/') != std::string::npos &&
@@ -93,22 +105,19 @@ void validate_artifact(const RetainedArtifactRefDTO& artifact) {
                   [](const unsigned char byte) { return byte >= 0x21U && byte <= 0x7eU; });
   if (!media_type_valid || artifact.byte_size == 0U ||
       artifact.byte_size > kMaximumSafeUnsignedInteger) {
-    fail("retained artifact metadata is invalid");
+    fail("media_type", ProblemKind::invalid_value);
   }
-  require_digest(artifact.content_digest.value(), "retained artifact digest is invalid");
+  require_digest(artifact.content_digest.value(), "content_digest");
   if (artifact.content_addressed_store_key.value() !=
       retained_store_key_for_digest(artifact.content_digest.value())) {
-    fail("retained artifact store key does not match its digest");
+    fail("content_addressed_store_key", ProblemKind::mismatch);
   }
 }
 
 void validate_contract_ref(const ProviderContractRefDTO& reference) {
-  require_identifier(reference.provider_contract_role_id.value(),
-                     "provider contract role is invalid");
-  require_identifier(reference.contract_schema_id.value(),
-                     "provider contract schema ID is invalid");
-  require_digest(reference.contract_schema_revision.value(),
-                 "provider contract schema revision is invalid");
+  require_identifier(reference.provider_contract_role_id.value(), "provider_contract_role_id");
+  require_identifier(reference.contract_schema_id.value(), "contract_schema_id");
+  require_digest(reference.contract_schema_revision.value(), "contract_schema_revision");
 }
 
 [[nodiscard]] bool known_external_kind(const ExternalResourceKind value) {
@@ -116,31 +125,24 @@ void validate_contract_ref(const ProviderContractRefDTO& reference) {
 }
 
 void validate_runtime_target(const ResolvedStopRuntimeTargetDTO& target) {
-  require_identifier(target.provider_instance_id.value(),
-                     "runtime target provider instance is invalid");
-  require_identifier(target.provider_manifest_id.value(),
-                     "runtime target provider manifest ID is invalid");
-  require_digest(target.provider_manifest_revision.value(),
-                 "runtime target provider manifest revision is invalid");
-  require_identifier(target.runtime_unit_id.value(), "runtime target unit ID is invalid");
-  require_identifier(target.product_id.value(), "runtime target product ID is invalid");
-  require_identifier(target.product_contract_id.value(),
-                     "runtime target product contract ID is invalid");
-  require_digest(target.product_contract_revision.value(),
-                 "runtime target product contract revision is invalid");
-  require_digest(target.content_digest.value(), "runtime target product digest is invalid");
-  require_identifier(target.provider_runtime_epoch.value(),
-                     "runtime target provider epoch is invalid");
-  require_identifier(target.runtime_unit_epoch.value(), "runtime target unit epoch is invalid");
+  require_identifier(target.provider_instance_id.value(), "provider_instance_id");
+  require_identifier(target.provider_manifest_id.value(), "provider_manifest_id");
+  require_digest(target.provider_manifest_revision.value(), "provider_manifest_revision");
+  require_identifier(target.runtime_unit_id.value(), "runtime_unit_id");
+  require_identifier(target.product_id.value(), "product_id");
+  require_identifier(target.product_contract_id.value(), "product_contract_id");
+  require_digest(target.product_contract_revision.value(), "product_contract_revision");
+  require_digest(target.content_digest.value(), "content_digest");
+  require_identifier(target.provider_runtime_epoch.value(), "provider_runtime_epoch");
+  require_identifier(target.runtime_unit_epoch.value(), "runtime_unit_epoch");
 
   const bool endpoint_present = target.endpoint_role_id.has_value();
   if (endpoint_present != target.logical_endpoint_symbol.has_value()) {
-    fail("runtime target endpoint fields are not jointly present");
+    fail("logical_endpoint_symbol", ProblemKind::incomplete);
   }
   if (endpoint_present) {
-    require_identifier(target.endpoint_role_id->value(), "runtime target endpoint role is invalid");
-    require_logical_symbol(*target.logical_endpoint_symbol,
-                           "runtime target endpoint symbol is invalid");
+    require_identifier(target.endpoint_role_id->value(), "endpoint_role_id");
+    require_logical_symbol(*target.logical_endpoint_symbol, "logical_endpoint_symbol");
   }
 
   const std::size_t external_count =
@@ -151,26 +153,24 @@ void validate_runtime_target(const ResolvedStopRuntimeTargetDTO& target) {
       static_cast<std::size_t>(target.site_overlay_non_secret_digest.has_value()) +
       static_cast<std::size_t>(target.site_overlay_value_ref.has_value());
   if (external_count != 0U && external_count != 6U) {
-    fail("runtime target external-resource fields are not jointly present");
+    fail("external_resource_alias", ProblemKind::incomplete);
   }
   if (external_count == 6U) {
     if (!endpoint_present || !known_external_kind(*target.external_resource_kind)) {
-      fail("external runtime target lacks a valid managed endpoint");
+      fail("endpoint_role_id", ProblemKind::missing);
     }
-    require_identifier(target.external_resource_alias->value(),
-                       "external resource alias is invalid");
-    require_identifier(target.site_overlay_id->value(), "site overlay ID is invalid");
-    require_digest(target.site_overlay_revision->value(), "site overlay revision is invalid");
+    require_identifier(target.external_resource_alias->value(), "external_resource_alias");
+    require_identifier(target.site_overlay_id->value(), "site_overlay_id");
+    require_digest(target.site_overlay_revision->value(), "site_overlay_revision");
     require_digest(target.site_overlay_non_secret_digest->value(),
-                   "site overlay non-secret digest is invalid");
-    require_identifier(target.site_overlay_value_ref->value(),
-                       "site overlay value reference is invalid");
+                   "site_overlay_non_secret_digest");
+    require_identifier(target.site_overlay_value_ref->value(), "site_overlay_value_ref");
   }
 }
 
 void validate_command(const StopContainmentCommandDTO& command) {
   if (to_string(command.command_kind).empty()) {
-    fail("containment command kind is invalid");
+    fail("command_kind", ProblemKind::invalid_value);
   }
   const bool requires_contract =
       command.command_kind == StopContainmentCommandKind::kMotionControlledStop ||
@@ -180,14 +180,13 @@ void validate_command(const StopContainmentCommandDTO& command) {
   if (command.provider_contract_ref.has_value() != requires_contract ||
       command.registered_command_kind_id.has_value() !=
           (command.command_kind == StopContainmentCommandKind::kRegistered)) {
-    fail("containment command conditional fields are invalid");
+    fail("provider_contract_ref", ProblemKind::incomplete);
   }
   if (command.provider_contract_ref.has_value()) {
-    validate_contract_ref(*command.provider_contract_ref);
+    within("provider_contract_ref", [&] { validate_contract_ref(*command.provider_contract_ref); });
   }
   if (command.registered_command_kind_id.has_value()) {
-    require_identifier(command.registered_command_kind_id->value(),
-                       "registered command kind is invalid");
+    require_identifier(command.registered_command_kind_id->value(), "registered_command_kind_id");
   }
 }
 
@@ -213,27 +212,27 @@ void validate_evidence_compatibility(const StopEvidenceRequirementDTO& requireme
       if (source != Source::kControllerGoalStatus ||
           !observation_is_one_of(observation,
                                  {Observation::kCommandResult, Observation::kPostCommandSample})) {
-        fail("controller goal evidence has an incompatible source");
+        fail("source_requirement.source_kind", ProblemKind::mismatch);
       }
       return;
     case Evidence::kMotionRest:
       if (source != Source::kBindingStateAuthority ||
           observation != Observation::kPostCommandDwell) {
-        fail("motion-rest evidence has an incompatible source");
+        fail("source_requirement.source_kind", ProblemKind::mismatch);
       }
       return;
     case Evidence::kDiscreteAcknowledgement:
       if (source != Source::kCommandTargetStatus ||
           !observation_is_one_of(observation,
                                  {Observation::kCommandResult, Observation::kPostCommandSample})) {
-        fail("discrete acknowledgement has an incompatible source");
+        fail("source_requirement.source_kind", ProblemKind::mismatch);
       }
       return;
     case Evidence::kIoSafeOutput:
       if (!source_is_one_of(source, {Source::kBindingStateAuthority, Source::kProviderEvidence}) ||
           !observation_is_one_of(
               observation, {Observation::kPostCommandSample, Observation::kPostCommandDwell})) {
-        fail("safe-output evidence has an incompatible source");
+        fail("source_requirement.source_kind", ProblemKind::mismatch);
       }
       return;
     case Evidence::kLogicalCancellationNoContinuingEffect:
@@ -241,34 +240,34 @@ void validate_evidence_compatibility(const StopEvidenceRequirementDTO& requireme
           !observation_is_one_of(observation,
                                  {Observation::kCommandResult, Observation::kPostCommandSample,
                                   Observation::kPostCommandDwell})) {
-        fail("logical-cancellation evidence has an incompatible source");
+        fail("source_requirement.source_kind", ProblemKind::mismatch);
       }
       return;
     case Evidence::kRegistered:
       if (source != Source::kProviderEvidence) {
-        fail("registered evidence lacks a provider source");
+        fail("source_requirement.source_kind", ProblemKind::mismatch);
       }
       return;
   }
-  fail("evidence kind is invalid");
+  fail("evidence_kind", ProblemKind::invalid_value);
 }
 
 void validate_source_requirement(const StopEvidenceSourceRequirementDTO& source) {
   if (to_string(source.source_kind).empty() || source.freshness_budget_ns <= 0 ||
       source.freshness_budget_ns > kMaximumSafeSignedInteger) {
-    fail("evidence source requirement is invalid");
+    fail("source_requirement", ProblemKind::invalid_value);
   }
   if (source.source_kind == StopEvidenceSourceKind::kBindingStateAuthority) {
     if (!source.endpoint_role_id.has_value() || source.allowed_authority_classes.empty() ||
         source.allowed_authority_classes.size() > 3U) {
-      fail("binding-state source requirement is incomplete");
+      fail("source_requirement", ProblemKind::incomplete);
     }
-    require_identifier(source.endpoint_role_id->value(), "binding-state endpoint role is invalid");
+    require_identifier(source.endpoint_role_id->value(), "source_requirement.endpoint_role_id");
     std::string_view previous_authority;
     for (const auto authority : source.allowed_authority_classes) {
       const auto spelling = to_string(authority);
       if (spelling.empty() || (!previous_authority.empty() && previous_authority >= spelling)) {
-        fail("binding-state authority set is invalid");
+        fail("source_requirement.allowed_authority_classes", ProblemKind::not_canonical);
       }
       previous_authority = spelling;
     }
@@ -276,22 +275,21 @@ void validate_source_requirement(const StopEvidenceSourceRequirementDTO& source)
   }
   if (source.source_kind == StopEvidenceSourceKind::kProviderEvidence) {
     if (!source.endpoint_role_id.has_value() || !source.allowed_authority_classes.empty()) {
-      fail("provider evidence source requirement is invalid");
+      fail("source_requirement", ProblemKind::incomplete);
     }
-    require_identifier(source.endpoint_role_id->value(),
-                       "provider evidence endpoint role is invalid");
+    require_identifier(source.endpoint_role_id->value(), "source_requirement.endpoint_role_id");
     return;
   }
   if (source.endpoint_role_id.has_value() || !source.allowed_authority_classes.empty()) {
-    fail("status evidence source carries forbidden conditional fields");
+    fail("source_requirement", ProblemKind::not_allowed);
   }
 }
 
 void validate_declarative_evidence(const StopEvidenceRequirementDTO& requirement) {
-  require_identifier(requirement.evidence_item_id.value(), "evidence item ID is invalid");
+  require_identifier(requirement.evidence_item_id.value(), "evidence_item_id");
   if (to_string(requirement.evidence_kind).empty() ||
       to_string(requirement.observation_semantics.observation_kind).empty()) {
-    fail("evidence enum value is invalid");
+    fail("evidence_kind", ProblemKind::invalid_value);
   }
   validate_source_requirement(requirement.source_requirement);
   validate_evidence_compatibility(requirement);
@@ -304,59 +302,60 @@ void validate_declarative_evidence(const StopEvidenceRequirementDTO& requirement
   if (requirement.provider_contract_ref.has_value() != requires_contract ||
       requirement.registered_evidence_kind_id.has_value() !=
           (requirement.evidence_kind == StopEvidenceRequirementKind::kRegistered)) {
-    fail("evidence conditional fields are invalid");
+    fail("provider_contract_ref", ProblemKind::incomplete);
   }
   if (requirement.provider_contract_ref.has_value()) {
-    validate_contract_ref(*requirement.provider_contract_ref);
+    within("provider_contract_ref",
+           [&] { validate_contract_ref(*requirement.provider_contract_ref); });
   }
   if (requirement.registered_evidence_kind_id.has_value()) {
     require_identifier(requirement.registered_evidence_kind_id->value(),
-                       "registered evidence kind is invalid");
+                       "registered_evidence_kind_id");
   }
   const auto dwell = requirement.observation_semantics.minimum_dwell_ns;
   if ((requirement.observation_semantics.observation_kind ==
        StopEvidenceObservationKind::kPostCommandDwell) != dwell.has_value() ||
       (dwell.has_value() && (*dwell <= 0 || *dwell > kMaximumSafeSignedInteger))) {
-    fail("evidence dwell field is invalid");
+    fail("observation_semantics.minimum_dwell_ns", ProblemKind::invalid_value);
   }
 }
 
 void validate_resolved_evidence_source(const StopEvidenceRequirementDTO& requirement,
                                        const ResolvedStopEvidenceSourceDTO& source) {
   if (source.source_kind != requirement.source_requirement.source_kind) {
-    fail("resolved evidence source kind does not match its requirement");
+    fail("resolved_source.source_kind", ProblemKind::mismatch);
   }
-  validate_runtime_target(source.runtime_target);
+  within("resolved_source.runtime_target", [&] { validate_runtime_target(source.runtime_target); });
   const bool binding = source.source_kind == StopEvidenceSourceKind::kBindingStateAuthority;
   const bool provider = source.source_kind == StopEvidenceSourceKind::kProviderEvidence;
   if (source.state_authority_id.has_value() != binding ||
       source.state_authority_class.has_value() != binding ||
       source.provider_contract_ref.has_value() != provider) {
-    fail("resolved evidence source conditional fields are invalid");
+    fail("resolved_source", ProblemKind::incomplete);
   }
   if (binding) {
-    require_identifier(source.state_authority_id->value(),
-                       "resolved state authority ID is invalid");
+    require_identifier(source.state_authority_id->value(), "resolved_source.state_authority_id");
     if (to_string(*source.state_authority_class).empty() ||
         std::find(requirement.source_requirement.allowed_authority_classes.begin(),
                   requirement.source_requirement.allowed_authority_classes.end(),
                   *source.state_authority_class) ==
             requirement.source_requirement.allowed_authority_classes.end()) {
-      fail("resolved state authority class was not allowed");
+      fail("resolved_source.state_authority_class", ProblemKind::not_allowed);
     }
   }
   if (provider) {
-    validate_contract_ref(*source.provider_contract_ref);
+    within("resolved_source.provider_contract_ref",
+           [&] { validate_contract_ref(*source.provider_contract_ref); });
     if (!requirement.provider_contract_ref.has_value() ||
         *source.provider_contract_ref != *requirement.provider_contract_ref) {
-      fail("resolved provider evidence contract does not match");
+      fail("resolved_source.provider_contract_ref", ProblemKind::mismatch);
     }
   }
   if (requirement.source_requirement.endpoint_role_id.has_value()) {
     if (!source.runtime_target.endpoint_role_id.has_value() ||
         *source.runtime_target.endpoint_role_id !=
             *requirement.source_requirement.endpoint_role_id) {
-      fail("resolved evidence endpoint does not match its requirement");
+      fail("resolved_source.runtime_target.endpoint_role_id", ProblemKind::mismatch);
     }
   }
 }
@@ -370,7 +369,7 @@ void validate_resolved_evidence_source(const StopEvidenceRequirementDTO& require
     case ContainmentGranularity::kControlDomain:
       return 2U;
   }
-  fail("containment granularity is invalid");
+  fail("containment_granularity", ProblemKind::invalid_value);
 }
 
 [[nodiscard]] ContainmentGranularity scope_granularity(
@@ -400,9 +399,9 @@ void validate_scope(const ResolvedStopContainmentScopeDTO& scope,
                     const ContainmentGranularity expected_granularity) {
   if (scope_granularity(scope) != expected_granularity ||
       scope_activation_set(scope) != plan.activation_set_id) {
-    fail("resolved containment scope discriminator or activation set differs");
+    fail("containment_scope", ProblemKind::mismatch);
   }
-  require_identifier(scope_activation_set(scope).value(), "scope activation set ID is invalid");
+  require_identifier(scope_activation_set(scope).value(), "containment_scope.activation_set_id");
   std::visit(
       [&](const auto& row) {
         using Row = std::decay_t<decltype(row)>;
@@ -410,12 +409,12 @@ void validate_scope(const ResolvedStopContainmentScopeDTO& scope,
           if (row.resource_ids.empty() ||
               row.resource_ids.size() > kMaximumResolvedScopeResources ||
               !std::is_sorted(row.resource_ids.begin(), row.resource_ids.end())) {
-            fail("resource containment scope is not bounded and canonical");
+            fail("containment_scope.resource_ids", ProblemKind::not_canonical);
           }
           for (std::size_t index = 0U; index < row.resource_ids.size(); ++index) {
-            require_identifier(row.resource_ids[index].value(), "scope resource ID is invalid");
+            require_identifier(row.resource_ids[index].value(), "containment_scope.resource_ids");
             if (index != 0U && row.resource_ids[index - 1U] == row.resource_ids[index]) {
-              fail("resource containment scope contains a duplicate");
+              fail("containment_scope.resource_ids", ProblemKind::duplicate);
             }
           }
         } else if constexpr (std::is_same_v<Row, ResolvedStopControllerSetContainmentScopeDTO>) {
@@ -426,27 +425,27 @@ void validate_scope(const ResolvedStopContainmentScopeDTO& scope,
           if (row.controllers.empty() ||
               row.controllers.size() > kMaxControllerTopologyControllers ||
               !std::is_sorted(row.controllers.begin(), row.controllers.end(), less)) {
-            fail("controller containment scope is not bounded and canonical");
+            fail("containment_scope.controllers", ProblemKind::not_canonical);
           }
           for (std::size_t index = 0U; index < row.controllers.size(); ++index) {
             require_identifier(row.controllers[index].controller_role_id.value(),
-                               "scope controller role is invalid");
+                               "containment_scope.controllers");
             require_logical_symbol(row.controllers[index].logical_controller_symbol,
-                                   "scope logical controller symbol is invalid");
+                                   "containment_scope.controllers");
             if (index != 0U && (!less(row.controllers[index - 1U], row.controllers[index]) ||
                                 row.controllers[index - 1U].controller_role_id ==
                                     row.controllers[index].controller_role_id)) {
-              fail("controller containment scope contains a duplicate");
+              fail("containment_scope.controllers", ProblemKind::duplicate);
             }
           }
         } else {
           if (row.control_domain_id != plan.control_domain_id ||
               row.control_domain_revision != plan.control_domain_revision) {
-            fail("domain containment scope does not match the base plan");
+            fail("containment_scope.control_domain_id", ProblemKind::mismatch);
           }
-          require_identifier(row.control_domain_id.value(), "scope control domain ID is invalid");
+          require_identifier(row.control_domain_id.value(), "containment_scope.control_domain_id");
           require_digest(row.control_domain_revision.value(),
-                         "scope control domain revision is invalid");
+                         "containment_scope.control_domain_revision");
         }
       },
       scope);
@@ -463,7 +462,7 @@ void validate_scope_widening(const ResolvedStopContainmentScopeDTO& previous,
   const auto previous_rank = granularity_rank(scope_granularity(previous));
   const auto current_rank = granularity_rank(scope_granularity(current));
   if (current_rank < previous_rank) {
-    fail("later Stop stage narrows containment granularity");
+    fail("containment_granularity", ProblemKind::not_allowed);
   }
   if (current_rank != previous_rank) {
     return;
@@ -471,7 +470,7 @@ void validate_scope_widening(const ResolvedStopContainmentScopeDTO& previous,
   if (const auto* left = std::get_if<ResolvedStopResourceContainmentScopeDTO>(&previous)) {
     const auto& right = std::get<ResolvedStopResourceContainmentScopeDTO>(current);
     if (!canonical_subset(left->resource_ids, right.resource_ids, std::less<ResourceId>{})) {
-      fail("later resource scope drops an earlier resource");
+      fail("containment_scope.resource_ids", ProblemKind::not_allowed);
     }
     return;
   }
@@ -482,31 +481,32 @@ void validate_scope_widening(const ResolvedStopContainmentScopeDTO& previous,
              std::tie(rhs.controller_role_id, rhs.logical_controller_symbol);
     };
     if (!canonical_subset(left->controllers, right.controllers, less)) {
-      fail("later controller scope drops an earlier controller");
+      fail("containment_scope.controllers", ProblemKind::not_allowed);
     }
     return;
   }
   if (previous != current) {
-    fail("control-domain scope changed within one base plan");
+    fail("containment_scope", ProblemKind::mismatch);
   }
 }
 
 void validate_substitution(const ControlledStopSubstitutionContractDTO& contract,
                            const StopContainmentCommandDTO& command) {
-  validate_contract_ref(contract.provider_contract_ref);
+  within("command_qualification.controlled_substitution_contract.provider_contract_ref",
+         [&] { validate_contract_ref(contract.provider_contract_ref); });
   if (contract.fallback_stop_modes.empty() ||
       !motion_controlled_stop_fallbacks_valid(contract.requested_stop_mode,
                                               contract.fallback_stop_modes) ||
       !command.provider_contract_ref.has_value() ||
       contract.provider_contract_ref != *command.provider_contract_ref) {
-    fail("controlled substitution contract does not match its command");
+    fail("command_qualification.controlled_substitution_contract", ProblemKind::mismatch);
   }
 }
 
 void validate_qualification(const ResolvedStopEscalationStageDTO& stage) {
   const auto& value = stage.command_qualification;
   if (to_string(value.stop_action_class).empty()) {
-    fail("Stop action class is invalid");
+    fail("command_qualification.stop_action_class", ProblemKind::invalid_value);
   }
   const auto required_action = [&] {
     switch (stage.stage_kind) {
@@ -518,16 +518,16 @@ void validate_qualification(const ResolvedStopEscalationStageDTO& stage) {
       case StopEscalationStageKind::kSafetySystemRequest:
         return StopActionClass::kSafetySystemRequest;
     }
-    fail("Stop stage kind is invalid");
+    fail("stage_kind", ProblemKind::invalid_value);
   }();
   if (value.stop_action_class != required_action) {
-    fail("Stop stage kind and qualified action class differ");
+    fail("command_qualification.stop_action_class", ProblemKind::mismatch);
   }
   if (stage.containment_command.command_kind == StopContainmentCommandKind::kRegistered) {
     const auto* definition = find_registered_stop_command_definition(
         *stage.containment_command.registered_command_kind_id);
     if (definition == nullptr || definition->stop_action_class != required_action) {
-      fail("registered Stop command does not match its qualified action class");
+      fail("containment_command.registered_command_kind_id", ProblemKind::mismatch);
     }
   }
   const bool safety = required_action == StopActionClass::kSafetySystemRequest;
@@ -535,30 +535,31 @@ void validate_qualification(const ResolvedStopEscalationStageDTO& stage) {
       value.commissioned_stop_interface_id.has_value() != safety ||
       value.commissioned_stop_interface_revision.has_value() != safety ||
       value.commissioning_evidence_artifact_ref.has_value() != safety) {
-    fail("Stop command qualification conditional fields are invalid");
+    fail("command_qualification", ProblemKind::incomplete);
   }
   if (value.controlled_substitution_contract.has_value()) {
     if (stage.stage_kind != StopEscalationStageKind::kNominal ||
         stage.containment_command.command_kind !=
             StopContainmentCommandKind::kMotionControlledStop) {
-      fail("controlled substitution is not on the nominal motion stage");
+      fail("command_qualification.controlled_substitution_contract", ProblemKind::not_allowed);
     }
     validate_substitution(*value.controlled_substitution_contract,
                           stage.containment_command);
   }
   if (safety) {
     require_identifier(value.commissioned_stop_interface_id->value(),
-                       "commissioned Stop interface ID is invalid");
+                       "command_qualification.commissioned_stop_interface_id");
     require_digest(value.commissioned_stop_interface_revision->value(),
-                   "commissioned Stop interface revision is invalid");
-    validate_artifact(*value.commissioning_evidence_artifact_ref);
+                   "command_qualification.commissioned_stop_interface_revision");
+    within("command_qualification.commissioning_evidence_artifact_ref",
+           [&] { validate_artifact(*value.commissioning_evidence_artifact_ref); });
     if (value.commissioning_evidence_artifact_ref->artifact_role_id.value() !=
             kStopInterfaceCommissioningArtifactRole ||
         value.commissioning_evidence_artifact_ref->media_type !=
             kStopInterfaceCommissioningMediaType ||
         stage.containment_command.command_kind != StopContainmentCommandKind::kRegistered ||
         !stage.containment_command.registered_command_kind_id.has_value()) {
-      fail("safety-system request qualification is invalid");
+      fail("command_qualification.commissioning_evidence_artifact_ref", ProblemKind::mismatch);
     }
     const auto* definition = find_registered_stop_command_definition(
         *stage.containment_command.registered_command_kind_id);
@@ -566,47 +567,46 @@ void validate_qualification(const ResolvedStopEscalationStageDTO& stage) {
         definition->stop_action_class != StopActionClass::kSafetySystemRequest ||
         definition->safety_system_request_action_class !=
             value.safety_system_request_action_class) {
-      fail("safety-system request action is not registered exactly");
+      fail("command_qualification.safety_system_request_action_class", ProblemKind::mismatch);
     }
   }
 }
 
 void validate_base_identities(const ResolvedStopBasePlanDTO& plan) {
-  require_identifier(plan.cell_id.value(), "cell ID is invalid");
-  require_digest(plan.retained_bundle_id.value(), "retained bundle ID is invalid");
-  require_digest(plan.graph_revision.value(), "graph revision is invalid");
-  require_identifier(plan.source_template.product_id.value(),
-                     "source template product ID is invalid");
+  require_identifier(plan.cell_id.value(), "cell_id");
+  require_digest(plan.retained_bundle_id.value(), "retained_bundle_id");
+  require_digest(plan.graph_revision.value(), "graph_revision");
+  require_identifier(plan.source_template.product_id.value(), "source_template.product_id");
   require_identifier(plan.source_template.product_contract_id.value(),
-                     "source template product contract ID is invalid");
+                     "source_template.product_contract_id");
   require_digest(plan.source_template.product_contract_revision.value(),
-                 "source template product contract revision is invalid");
-  validate_artifact(plan.source_template.artifact_ref);
+                 "source_template.product_contract_revision");
+  within("source_template.artifact_ref",
+         [&] { validate_artifact(plan.source_template.artifact_ref); });
   require_logical_symbol(plan.source_template.logical_stop_symbol,
-                         "source template logical Stop symbol is invalid");
-  require_identifier(plan.control_domain_id.value(), "control domain ID is invalid");
-  require_digest(plan.control_domain_revision.value(), "control domain revision is invalid");
-  require_identifier(plan.control_binding_id.value(), "control binding ID is invalid");
-  require_digest(plan.control_binding_revision.value(), "control binding revision is invalid");
-  require_identifier(plan.controller_topology_id.value(), "controller topology ID is invalid");
-  require_digest(plan.topology_revision.value(), "controller topology revision is invalid");
-  require_identifier(plan.control_route_id.value(), "control route ID is invalid");
-  require_identifier(plan.activation_set_id.value(), "activation set ID is invalid");
+                         "source_template.logical_stop_symbol");
+  require_identifier(plan.control_domain_id.value(), "control_domain_id");
+  require_digest(plan.control_domain_revision.value(), "control_domain_revision");
+  require_identifier(plan.control_binding_id.value(), "control_binding_id");
+  require_digest(plan.control_binding_revision.value(), "control_binding_revision");
+  require_identifier(plan.controller_topology_id.value(), "controller_topology_id");
+  require_digest(plan.topology_revision.value(), "topology_revision");
+  require_identifier(plan.control_route_id.value(), "control_route_id");
+  require_identifier(plan.activation_set_id.value(), "activation_set_id");
   require_identifier(plan.active_control_configuration_id.value(),
-                     "active control configuration ID is invalid");
+                     "active_control_configuration_id");
   if (!plan.active_control_configuration_generation.nonzero()) {
-    fail("active control configuration generation is zero");
+    fail("active_control_configuration_generation", ProblemKind::invalid_value);
   }
-  require_identifier(plan.source_runtime_unit_id.value(), "source runtime unit ID is invalid");
-  require_identifier(plan.source_runtime_epoch.value(), "source runtime epoch is invalid");
+  require_identifier(plan.source_runtime_unit_id.value(), "source_runtime_unit_id");
+  require_identifier(plan.source_runtime_epoch.value(), "source_runtime_epoch");
   if (plan.source_sequence > kMaximumSafeUnsignedInteger) {
-    fail("source sequence exceeds the I-JSON safe range");
+    fail("source_sequence", ProblemKind::out_of_range);
   }
-  require_identifier(plan.stop_evidence_policy_id.value(), "Stop evidence policy ID is invalid");
-  require_digest(plan.stop_evidence_policy_revision.value(),
-                 "Stop evidence policy revision is invalid");
+  require_identifier(plan.stop_evidence_policy_id.value(), "stop_evidence_policy_id");
+  require_digest(plan.stop_evidence_policy_revision.value(), "stop_evidence_policy_revision");
   if (to_string(plan.containment_granularity).empty()) {
-    fail("top-level containment granularity is invalid");
+    fail("containment_granularity", ProblemKind::invalid_value);
   }
 }
 
@@ -615,10 +615,10 @@ void validate_plan(const ResolvedStopBasePlanDTO& plan) {
   if (plan.gripper_actuation_kind &&
       *plan.gripper_actuation_kind != GripperActuationKind::kPositionCommanded &&
       *plan.gripper_actuation_kind != GripperActuationKind::kPneumatic) {
-    fail("resolved Stop plan gripper actuation kind is invalid");
+    fail("gripper_actuation_kind", ProblemKind::invalid_value);
   }
   if (plan.escalation_stages.empty() || plan.escalation_stages.size() > kMaxStopEscalationStages) {
-    fail("resolved Stop plan has no bounded escalation chain");
+    fail("escalation_stages", ProblemKind::cardinality);
   }
   std::set<std::string> stage_ids;
   std::set<std::string> evidence_ids;
@@ -628,73 +628,77 @@ void validate_plan(const ResolvedStopBasePlanDTO& plan) {
 
   for (std::size_t index = 0U; index < plan.escalation_stages.size(); ++index) {
     const auto& stage = plan.escalation_stages[index];
-    if (stage.stage_index != index || stage.stage_index > kMaximumSafeUnsignedInteger) {
-      fail("resolved Stop stage index does not equal its position");
-    }
-    require_identifier(stage.stop_escalation_stage_id.value(),
-                       "Stop escalation stage ID is invalid");
-    if (!stage_ids.insert(stage.stop_escalation_stage_id.value()).second) {
-      fail("resolved Stop plan contains a duplicate stage ID");
-    }
-    if ((index == 0U && stage.stage_kind != StopEscalationStageKind::kNominal) ||
-        (index != 0U && stage.stage_kind == StopEscalationStageKind::kNominal)) {
-      fail("resolved Stop plan has an invalid nominal stage position");
-    }
-    if (stage.stage_kind == StopEscalationStageKind::kSoftwareHard) {
-      ++software_hard_count;
-    }
-    if (stage.stage_kind == StopEscalationStageKind::kSafetySystemRequest &&
-        index + 1U != plan.escalation_stages.size()) {
-      fail("safety-system request is not the final Stop stage");
-    }
-    if (index != 0U) {
-      const auto previous_kind = plan.escalation_stages[index - 1U].stage_kind;
-      if ((stage.stage_kind == StopEscalationStageKind::kControlledFallback &&
-           previous_kind != StopEscalationStageKind::kNominal &&
-           previous_kind != StopEscalationStageKind::kControlledFallback) ||
-          (stage.stage_kind == StopEscalationStageKind::kSoftwareHard &&
-           previous_kind != StopEscalationStageKind::kNominal &&
-           previous_kind != StopEscalationStageKind::kControlledFallback) ||
-          (previous_kind == StopEscalationStageKind::kSoftwareHard &&
-           stage.stage_kind != StopEscalationStageKind::kSafetySystemRequest) ||
-          previous_kind == StopEscalationStageKind::kSafetySystemRequest) {
-        fail("resolved Stop stage kinds are misordered");
+    within("escalation_stages", index, [&] {
+      if (stage.stage_index != index || stage.stage_index > kMaximumSafeUnsignedInteger) {
+        fail("stage_index", ProblemKind::mismatch);
       }
-    }
-    validate_command(stage.containment_command);
-    validate_runtime_target(stage.command_target);
-    if (stage.default_contract_parameters.has_value() !=
-        stage.containment_command.provider_contract_ref.has_value()) {
-      fail("resolved Stop command parameter presence is invalid");
-    }
-    validate_qualification(stage);
-    validate_scope(stage.containment_scope, plan, stage.containment_granularity);
-    if (previous_scope != nullptr) {
-      validate_scope_widening(*previous_scope, stage.containment_scope);
-    }
-    previous_scope = &stage.containment_scope;
-    if (stage.evidence_conjunction != StopEvidenceConjunction::kAllOf ||
-        stage.evidence_requirements.empty()) {
-      fail("resolved Stop stage lacks non-empty all-of evidence");
-    }
+      require_identifier(stage.stop_escalation_stage_id.value(), "stop_escalation_stage_id");
+      if (!stage_ids.insert(stage.stop_escalation_stage_id.value()).second) {
+        fail("stop_escalation_stage_id", ProblemKind::duplicate);
+      }
+      if ((index == 0U && stage.stage_kind != StopEscalationStageKind::kNominal) ||
+          (index != 0U && stage.stage_kind == StopEscalationStageKind::kNominal)) {
+        fail("stage_kind", ProblemKind::graph_shape);
+      }
+      if (stage.stage_kind == StopEscalationStageKind::kSoftwareHard) {
+        ++software_hard_count;
+      }
+      if (stage.stage_kind == StopEscalationStageKind::kSafetySystemRequest &&
+          index + 1U != plan.escalation_stages.size()) {
+        fail("stage_kind", ProblemKind::graph_shape);
+      }
+      if (index != 0U) {
+        const auto previous_kind = plan.escalation_stages[index - 1U].stage_kind;
+        if ((stage.stage_kind == StopEscalationStageKind::kControlledFallback &&
+             previous_kind != StopEscalationStageKind::kNominal &&
+             previous_kind != StopEscalationStageKind::kControlledFallback) ||
+            (stage.stage_kind == StopEscalationStageKind::kSoftwareHard &&
+             previous_kind != StopEscalationStageKind::kNominal &&
+             previous_kind != StopEscalationStageKind::kControlledFallback) ||
+            (previous_kind == StopEscalationStageKind::kSoftwareHard &&
+             stage.stage_kind != StopEscalationStageKind::kSafetySystemRequest) ||
+            previous_kind == StopEscalationStageKind::kSafetySystemRequest) {
+          fail("stage_kind", ProblemKind::graph_shape);
+        }
+      }
+      within("containment_command", [&] { validate_command(stage.containment_command); });
+      within("command_target", [&] { validate_runtime_target(stage.command_target); });
+      if (stage.default_contract_parameters.has_value() !=
+          stage.containment_command.provider_contract_ref.has_value()) {
+        fail("default_contract_parameters", ProblemKind::incomplete);
+      }
+      validate_qualification(stage);
+      validate_scope(stage.containment_scope, plan, stage.containment_granularity);
+      if (previous_scope != nullptr) {
+        validate_scope_widening(*previous_scope, stage.containment_scope);
+      }
+      previous_scope = &stage.containment_scope;
+      if (stage.evidence_conjunction != StopEvidenceConjunction::kAllOf ||
+          stage.evidence_requirements.empty()) {
+        fail("evidence_requirements", ProblemKind::empty);
+      }
 
-    for (const auto& evidence : stage.evidence_requirements) {
-      ++evidence_count;
-      if (evidence_count > kMaxStopEvidencePolicyItems) {
-        fail("resolved Stop plan exceeds its evidence bound");
+      for (std::size_t item = 0U; item < stage.evidence_requirements.size(); ++item) {
+        const auto& evidence = stage.evidence_requirements[item];
+        ++evidence_count;
+        if (evidence_count > kMaxStopEvidencePolicyItems) {
+          fail("evidence_requirements", ProblemKind::too_large);
+        }
+        within("evidence_requirements", item, [&] {
+          within("requirement", [&] { validate_declarative_evidence(evidence.requirement); });
+          validate_resolved_evidence_source(evidence.requirement, evidence.resolved_source);
+          if (!evidence_ids.insert(evidence.requirement.evidence_item_id.value()).second) {
+            fail("requirement.evidence_item_id", ProblemKind::duplicate);
+          }
+        });
       }
-      validate_declarative_evidence(evidence.requirement);
-      validate_resolved_evidence_source(evidence.requirement, evidence.resolved_source);
-      if (!evidence_ids.insert(evidence.requirement.evidence_item_id.value()).second) {
-        fail("resolved Stop plan contains duplicate evidence IDs");
-      }
-    }
+    });
   }
   const std::size_t expected_hard_count =
       plan.gripper_actuation_kind == GripperActuationKind::kPneumatic ? 0U : 1U;
   if (software_hard_count != expected_hard_count || previous_scope == nullptr ||
       scope_granularity(*previous_scope) != plan.containment_granularity) {
-    fail("resolved Stop plan lacks its exact hard floor or top scope");
+    fail("escalation_stages", ProblemKind::incomplete);
   }
 }
 
@@ -1050,7 +1054,7 @@ void validate_plan(const ResolvedStopBasePlanDTO& plan) {
     fields.emplace_back("resolved_stop_base_plan_id",
                         CanonicalValue(plan.resolved_stop_base_plan_id.value()));
   }
-  return detail::stop_fallback_wire_fields(CanonicalValue(std::move(fields)), false);
+  return detail::stop_fallback_wire_fields(CanonicalValue(std::move(fields)));
 }
 
 [[nodiscard]] ResolvedStopBasePlanId computed_id(const ResolvedStopBasePlanDTO& plan) {
@@ -1059,93 +1063,66 @@ void validate_plan(const ResolvedStopBasePlanDTO& plan) {
                                                                 plan_value(plan, false)));
 }
 
-[[nodiscard]] bool legacy_identity(const ResolvedStopBasePlanDTO& plan) {
-  try {
-    const auto legacy = detail::stop_fallback_wire_fields(plan_value(plan, false), true);
-    const auto id = content_identity::framed_sha256(kResolvedStopBasePlanIdentityDomain,
-                                                    kResolvedStopBasePlanApiVersion, legacy);
-    return content_identity::digest_equal(id, plan.resolved_stop_base_plan_id.value());
-  } catch (const std::invalid_argument&) {
-    return false;
-  }
-}
-
-[[nodiscard]] std::string checked_encoded_bytes(const ResolvedStopBasePlanDTO& plan) {
-  auto wire = plan_value(plan, true);
-  if (!content_identity::digest_equal(computed_id(plan).value(),
-                                      plan.resolved_stop_base_plan_id.value()) &&
-      legacy_identity(plan))
-    wire = detail::stop_fallback_wire_fields(wire, true);
+/// The canonical bytes of a plan whose own ID was already checked.
+[[nodiscard]] std::string encoded_bytes(const ResolvedStopBasePlanDTO& plan) {
+  const auto wire = plan_value(plan, true);
   auto bytes = content_identity::canonical_json(wire);
   if (bytes.size() > content_identity::kMaximumCanonicalJsonBytes) {
-    fail("resolved Stop base-plan bytes exceed the canonical parser ceiling");
+    fail("", ProblemKind::too_large);
   }
   static_cast<void>(content_identity::parse_canonical_json(bytes));
   return bytes;
+}
+
+/// One pass of every check: closed shape, own ID (one hash) and the canonical
+/// bytes, which it returns.
+[[nodiscard]] Result<std::string> verified_bytes(const ResolvedStopBasePlanDTO& plan) {
+  try {
+    validate_plan(plan);
+    if (!content_identity::is_sha256_digest(plan.resolved_stop_base_plan_id.value())) {
+      return Result<std::string>::Err(MakeError("resolved_stop_base_plan_id_mismatch",
+                                                ErrorReason::resolved_stop_base_plan_id_mismatch));
+    }
+    if (!content_identity::digest_equal(computed_id(plan).value(),
+                                        plan.resolved_stop_base_plan_id.value())) {
+      return Result<std::string>::Err(MakeError("resolved_stop_base_plan_id_mismatch",
+                                                ErrorReason::resolved_stop_base_plan_id_mismatch));
+    }
+    return Result<std::string>::Ok(encoded_bytes(plan));
+  } catch (const ProblemError& problem) {
+    return Result<std::string>::Err(problem.AsError("resolved_stop_base_plan_invalid"));
+  } catch (const std::exception&) {
+    return Result<std::string>::Err(
+        MakeError("resolved_stop_base_plan_not_canonical", ErrorReason::canonicalization_failed));
+  }
 }
 
 }  // namespace
 
 Result<ResolvedStopBasePlanDTO> MakeResolvedStopBasePlan(ResolvedStopBasePlanDTO plan) {
   try {
-    for (auto& stage : plan.escalation_stages) {
-      if (stage.default_contract_parameters)
-        detail::normalize_stop_fallback_parameters(*stage.default_contract_parameters);
-    }
     validate_plan(plan);
     plan.resolved_stop_base_plan_id = computed_id(plan);
-    static_cast<void>(checked_encoded_bytes(plan));
+    static_cast<void>(encoded_bytes(plan));
     return Result<ResolvedStopBasePlanDTO>::Ok(std::move(plan));
-  } catch (const ValidationError& error) {
-    return reject<ResolvedStopBasePlanDTO>(
-        "resolved_stop_base_plan_invalid",
-        "the resolved Stop base plan is not closed and internally consistent", error.what());
+  } catch (const ProblemError& problem) {
+    return Result<ResolvedStopBasePlanDTO>::Err(problem.AsError("resolved_stop_base_plan_invalid"));
   } catch (const std::exception&) {
-    return reject<ResolvedStopBasePlanDTO>(
-        "resolved_stop_base_plan_not_canonical",
-        "the resolved Stop base plan cannot be represented canonically", "canonicalization_failed");
+    return Result<ResolvedStopBasePlanDTO>::Err(
+        MakeError("resolved_stop_base_plan_not_canonical", ErrorReason::canonicalization_failed));
   }
 }
 
 Result<void> VerifyResolvedStopBasePlan(const ResolvedStopBasePlanDTO& plan) {
-  try {
-    validate_plan(plan);
-    if (!content_identity::is_sha256_digest(plan.resolved_stop_base_plan_id.value()) ||
-        (!content_identity::digest_equal(computed_id(plan).value(),
-                                         plan.resolved_stop_base_plan_id.value()) &&
-         !legacy_identity(plan))) {
-      return Result<void>::Err(
-          ErrorDTO{"resolved_stop_base_plan_id_mismatch",
-                   "the resolved Stop base-plan ID does not match its canonical content",
-                   {{"reason", "resolved_stop_base_plan_id_mismatch"}}});
-    }
-    static_cast<void>(checked_encoded_bytes(plan));
-    return Result<void>::Ok();
-  } catch (const ValidationError& error) {
-    return Result<void>::Err(
-        ErrorDTO{"resolved_stop_base_plan_invalid",
-                 "the resolved Stop base plan is not closed and internally consistent",
-                 {{"reason", error.what()}}});
-  } catch (const std::exception&) {
-    return Result<void>::Err(
-        ErrorDTO{"resolved_stop_base_plan_not_canonical",
-                 "the resolved Stop base plan cannot be represented canonically",
-                 {{"reason", "canonicalization_failed"}}});
+  auto bytes = verified_bytes(plan);
+  if (!bytes.ok()) {
+    return Result<void>::Err(bytes.error());
   }
+  return Result<void>::Ok();
 }
 
 Result<std::string> EncodeResolvedStopBasePlan(const ResolvedStopBasePlanDTO& plan) {
-  const auto verified = VerifyResolvedStopBasePlan(plan);
-  if (!verified.ok()) {
-    return Result<std::string>::Err(verified.error());
-  }
-  try {
-    return Result<std::string>::Ok(checked_encoded_bytes(plan));
-  } catch (const std::exception&) {
-    return reject<std::string>("resolved_stop_base_plan_not_canonical",
-                               "the resolved Stop base plan cannot be encoded canonically",
-                               "canonical_encoding_failed");
-  }
+  return verified_bytes(plan);
 }
 
 }  // namespace manyforge::core

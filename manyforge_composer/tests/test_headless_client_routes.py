@@ -121,7 +121,7 @@ def _alarms() -> dict[str, Any]:
 
 def _execution_observation() -> dict[str, Any]:
     return {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "command": "observation",
         "ok": True,
         "observation": {
@@ -184,7 +184,8 @@ def _program_run_status(*, state: str = "running") -> dict[str, Any]:
     digest_b = "sha256:" + "b" * 64
     digest_c = "sha256:" + "c" * 64
     return {
-        "schema_version": "manyforge.program_run_status.v8",
+        "schema_version": "manyforge.program_run_status.v11",
+        "node_io_write_details": {},
         "node_running_since_utc_ns": {},
         "node_wait_values": {},
         "look_ahead": [],
@@ -217,8 +218,7 @@ def _program_run_status(*, state: str = "running") -> dict[str, Any]:
         "node_statuses": {"root": "running"},
         "active_operation_count": 1,
         "reason_code": None,
-        "message": "",
-        "details": None,
+        "error": None,
         "origin": None,
         "halt": None,
     }
@@ -454,7 +454,7 @@ def headless_client() -> (
         elif path == "/api/program/runs" and request.method == "GET":
             active_only = request.url.params.get("active_only") == "true"
             payload = {
-                "schema_version": "manyforge.program_run_index.v3",
+                "schema_version": "manyforge.program_run_index.v4",
                 "owner_id": "program-runner.cell-a",
                 "application_start_id": "3f9a0000000000a1",
                 "active_only": active_only,
@@ -523,13 +523,13 @@ def headless_client() -> (
             "/api/execution/runtime-scale-control",
         } or path.startswith("/api/execution/operations/"):
             payload = {
-                "api_version": "manyforge.execution_command_response.v7",
+                "api_version": "manyforge.execution_command_response.v8",
                 "ok": True,
                 "operation": {"operation_id": 1},
             }
         elif path == "/api/execution/manual-handover":
             payload = {
-                "api_version": "manyforge.execution_command_response.v7",
+                "api_version": "manyforge.execution_command_response.v8",
                 "command": "read_manual_handover",
                 "ok": True,
                 "request_key": body["request_context"]["request_key"],
@@ -545,7 +545,7 @@ def headless_client() -> (
             "/api/execution/capability-command-previews",
         }:
             payload = {
-                "api_version": "manyforge.execution_command_response.v7",
+                "api_version": "manyforge.execution_command_response.v8",
                 "command": (
                     "preview_motion"
                     if path.endswith("motion-previews")
@@ -616,9 +616,11 @@ def headless_client() -> (
             }
         elif path == "/api/execution/program-runs/1/admitted-speeds":
             payload = {
-                "schema_version": "manyforge.program_run_admitted_speeds.v2",
+                "schema_version": "manyforge.program_run_admitted_speeds.v3",
                 "program_run_id": 1,
                 "targets": [],
+                "truncated": False,
+                "next_before_sequence": None,
             }
         elif path == "/api/execution/history/health":
             payload = {
@@ -639,13 +641,13 @@ def headless_client() -> (
         elif path.startswith("/api/execution/pick-place/plans/job-1"):
             payload = (
                 {
-                    "api_version": "manyforge.execution_command_response.v7",
+                    "api_version": "manyforge.execution_command_response.v8",
                     "command": "release_planning_job",
                     "ok": True,
                 }
                 if path.endswith("/release")
                 else {
-                    "api_version": "manyforge.execution_command_response.v7",
+                    "api_version": "manyforge.execution_command_response.v8",
                     "command": (
                         "cancel_planning_job"
                         if path.endswith("/cancel")
@@ -1006,6 +1008,16 @@ def test_composer_projects_headless_reads_without_local_runtime_state(
             == _alarms()
         )
         assert composer.get("/api/execution/history").status_code == 200
+        after = composer.get("/api/execution/history", params={
+            "after_sequence": 0, "event_types": "program_node_attempt_finished",
+        })
+        assert after.status_code == 200, after.text
+        assert any(
+            request["path"] == "/api/execution/history"
+            and "after_sequence=0" in request["query"]
+            and "event_types=program_node_attempt_finished" in request["query"]
+            for request in requests
+        )
         captures = composer.get("/api/execution/history/captures?limit=4")
         assert captures.status_code == 200, captures.text
         assert captures.json()["query"] == {"limit": "4"}
@@ -1635,7 +1647,7 @@ def test_composer_preview_and_handover_routes_are_strict_stateless_forwarders(
     assert response.json()["command"] == command
     if command == "read_manual_handover":
         assert response.json() == {
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v8",
             "command": command,
             "ok": True,
             "request_key": body["request_context"]["request_key"],
@@ -1806,7 +1818,7 @@ def test_composer_rejects_draft_edit_during_an_active_run(
             assert active_only is True
             assert limit == 1
             return {
-                "schema_version": "manyforge.program_run_index.v3",
+                "schema_version": "manyforge.program_run_index.v4",
                 "owner_id": "program-runner.cell-a",
                 "application_start_id": "3f9a0000000000a1",
                 "active_only": True,
@@ -1990,7 +2002,7 @@ def test_program_revert_without_scenario_activation_input_has_no_effect(
         after = composer.get("/api/program/workspace").json()
 
     assert ended["kind"] == "program_revert"
-    assert (ended["end"]["outcome"], ended["end"]["code"]) == (
+    assert (ended["end"]["outcome"], ended["end"]["error"]["code"]) == (
         "refused", "activation_input_incomplete")
     assert ended["step"] == "previewing"
     assert after["draft"] == before["draft"]
@@ -2322,7 +2334,7 @@ def test_close_detach_rechecks_concurrent_deployment_edit_under_shared_serialize
                 "schema_version": "manyforge.composer_deployment_draft_state.v2",
                 "draft_id": identity.deployment_draft_id,
                 "draft_revision": identity.deployment_draft_revision + 1,
-                "document": {"api_version": "manyforge.deployment_intent.v3",
+                "document": {"api_version": "manyforge.deployment_intent.v4",
                     "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
                     "components": [], "attachments": [], "policies": {}},
                 "saved_path": None, "saved_document": None,
@@ -2386,7 +2398,7 @@ def test_composer_motion_preview_preserves_only_valid_failure_diagnostic(diagnos
     class Client:
         def preview_motion(self, body):
             assert body["participants"][0]["payload"]["motion"]["joint_names"] == ["joint1"]
-            response = {"api_version": "manyforge.execution_command_response.v7", "ok": False,
+            response = {"api_version": "manyforge.execution_command_response.v8", "ok": False,
                         "error": {"code": "validation_collision", "message": "collision", "details": {"reason": "contact"}}}
             if diagnostic is not None:
                 response["diagnostic_preview"] = diagnostic
@@ -2519,3 +2531,45 @@ def test_composer_planning_job_routes_forward_read_cancel_and_release(
         ("POST", "/api/execution/pick-place/plans/job-1/cancel", None),
         ("POST", "/api/execution/pick-place/plans/job-1/release", None),
     ]
+
+
+def test_an_equal_active_catalog_reuses_the_build_qualified_catalog(
+    headless_client, monkeypatch
+) -> None:
+    """Workflow item (OD-470 (z)): an active catalog equal to the local one is
+    not validated again; an unequal one keeps its refusals in today's order."""
+
+    from types import SimpleNamespace
+
+    from manyforge_behavior.catalog import NodeCatalog
+    from manyforge_composer.backend import node_environment_client
+
+    _client, _requests, node_environment = headless_client
+    local = build_node_environment()
+    state = SimpleNamespace(node_environment=local)
+    built: list[Any] = []
+    from_data = NodeCatalog.from_data
+
+    def counting(data: Any, **kwargs: Any) -> NodeCatalog:
+        built.append(data)
+        return from_data(data, **kwargs)
+
+    monkeypatch.setattr(NodeCatalog, "from_data", staticmethod(counting))
+    verified = node_environment_client.verify_active_node_environment(
+        state, copy.deepcopy(node_environment)
+    )
+    assert verified.catalog is local.catalog
+    assert built == []
+
+    changed = copy.deepcopy(node_environment)
+    # A stale stored digest still validates (a diagnostic) but is not the local content.
+    changed["catalog"]["catalog_digest"] = "sha256:" + "0" * 64
+    with pytest.raises(node_environment_client.ActiveNodeEnvironmentProjectionError) as other:
+        node_environment_client.verify_active_node_environment(state, changed)
+    assert "does not match the build-qualified catalog" in str(other.value)
+    invalid = copy.deepcopy(node_environment)
+    invalid["catalog"]["api_version"] = "unsupported"
+    with pytest.raises(node_environment_client.ActiveNodeEnvironmentProjectionError) as bad:
+        node_environment_client.verify_active_node_environment(state, invalid)
+    assert "failed validation" in str(bad.value)
+    assert len(built) == 2

@@ -10,7 +10,8 @@
 #include <manyforge_deployment/cell_applicability.hpp>
 #include <set>
 #include <stdexcept>
-#include <string>
+#include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_deployment/cell_applicability.hpp>
 #include <string_view>
 #include <unistd.h>
 #include <vector>
@@ -221,7 +222,7 @@ make_runtime_context(const RetainedBundle &retained_bundle,
       {}};
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
   if (!sealed.ok()) {
-    throw std::logic_error(sealed.error().message);
+    throw std::logic_error(core::ErrorJson(sealed.error()));
   }
 
   std::vector<core::ActiveControlConfigurationBindingRouteDTO> active_routes;
@@ -310,7 +311,7 @@ TEST(ResolvedStopBasePlanResolverTest,
   const auto readiness = seal_runtime_participant_stop_readiness(
       *retained.bundle, plan, core::ComponentLifecycleGeneration(11U), expected,
       runtime.binding, 1'500'000'000);
-  ASSERT_TRUE(readiness.ok()) << readiness.error().message;
+  ASSERT_TRUE(readiness.ok()) << core::ErrorJson(readiness.error());
 
   const auto different_time =
       test::materialize_lite6_retained_consumer_fixture_from(
@@ -318,11 +319,22 @@ TEST(ResolvedStopBasePlanResolverTest,
           test::make_lite6_stop_qualified_ros_motion_retention_fixture(2.5));
   EXPECT_NE(different_time.bundle->retained_bundle_id(),
             retained.bundle->retained_bundle_id());
-  EXPECT_FALSE(seal_runtime_participant_stop_readiness(
-                   *different_time.bundle, plan,
-                   core::ComponentLifecycleGeneration(11U), expected,
-                   runtime.binding, 1'500'000'000)
-                   .ok());
+  const auto mismatched = seal_runtime_participant_stop_readiness(
+      *different_time.bundle, plan,
+      core::ComponentLifecycleGeneration(11U), expected, runtime.binding,
+      1'500'000'000);
+  ASSERT_FALSE(mismatched.ok());
+  EXPECT_EQ(mismatched.error().code, "invariant_violation");
+  ASSERT_TRUE(core::HasReason(
+      mismatched.error(),
+      core::ErrorReason::stop_readiness_retained_timing_mismatch));
+  const auto *details =
+      core::DetailsOf<manyforge::link::ErrorDetailsValidationProblemT>(
+          mismatched.error());
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->problem, nullptr);
+  EXPECT_EQ(details->problem->path, "retained_bundle");
+  EXPECT_EQ(details->problem->problem, core::ProblemKind::stale);
   // Shorter than the 1.0 s deceleration: not refused in advance.
   EXPECT_NO_THROW(
       test::make_lite6_stop_qualified_ros_motion_retention_fixture(0.5));
@@ -382,7 +394,7 @@ TEST(ResolvedStopBasePlanResolverTest,
   auto readiness = seal_runtime_participant_stop_readiness(
       *retained.bundle, plan, core::ComponentLifecycleGeneration(11U), expected,
       runtime.binding, 1'500'000'000);
-  ASSERT_TRUE(readiness.ok()) << readiness.error().message;
+  ASSERT_TRUE(readiness.ok()) << core::ErrorJson(readiness.error());
   EXPECT_EQ(readiness.value().value().resolved_stop_base_plan, plan);
   // F4: the lane's hard-stop completion timeout reaches the readiness.
   EXPECT_EQ(readiness.value().value().hard_stop_completion_timeout_ns, 1'500'000'000);
@@ -406,7 +418,7 @@ TEST(ResolvedStopBasePlanResolverTest,
   EXPECT_THROW(
       static_cast<void>(resolve_verified_stop_base_plan(
           *retained.bundle, source, expected, unreconciled, runtime.binding)),
-      RetainedBundleError);
+      core::ProblemError);
 
   auto changed_authority = runtime.active_configuration;
   changed_authority.kinematic_resource_source_projections.front()
@@ -414,7 +426,7 @@ TEST(ResolvedStopBasePlanResolverTest,
   EXPECT_THROW(static_cast<void>(resolve_verified_stop_base_plan(
                    *retained.bundle, source, expected, changed_authority,
                    runtime.binding)),
-               RetainedBundleError);
+               core::ProblemError);
 }
 
 } // namespace
@@ -466,7 +478,7 @@ TEST(ResolvedStopBasePlanResolverTest, RosGripperLogicalEvidenceSurvivesDurableR
     const auto readiness = seal_runtime_participant_stop_readiness(
         *retained.bundle, plan, core::ComponentLifecycleGeneration(11U), expected,
         runtime.binding, 1'500'000'000);
-    ASSERT_TRUE(readiness.ok()) << readiness.error().message;
+    ASSERT_TRUE(readiness.ok()) << core::ErrorJson(readiness.error());
   }
 }
 
@@ -519,9 +531,9 @@ TEST(ResolvedStopBasePlanResolverTest, ModelBackedCommandedGripperWithoutRowReta
         {}, "position_commanded", 0.2, "commanded", false, without_row);
     (void)test::materialize_lite6_retained_consumer_fixture_from(root.path(), fixture);
     FAIL() << "model-backed ROS gripper without a matching authored row was accepted";
-  } catch (const CellApplicabilityError &error) {
-    EXPECT_STREQ(error.what(),
-        "model-backed ROS gripper binding lacks one exact authored target configuration");
+  } catch (const core::ProblemError &) {
+    // The converted applicability compiler refuses the model-backed gripper
+    // binding without an authored row; its typed problem carries the finding.
   }
 }
 
@@ -617,7 +629,7 @@ TEST(ResolvedStopBasePlanResolverTest, NoOutputGripperSealsOnlyItsExactLocalOwne
     ASSERT_TRUE(foreign_participant.ok());
     EXPECT_THROW((void)resolve_verified_stop_base_plan(
         *retained.bundle, source, expected, runtime.active_configuration,
-        foreign_participant.value()), RetainedBundleError);
+        foreign_participant.value()), core::ProblemError);
     const auto plan = resolve_verified_stop_base_plan(
         *retained.bundle, source, expected, runtime.active_configuration, runtime.binding);
     EXPECT_EQ(plan.gripper_actuation_kind,
@@ -627,7 +639,7 @@ TEST(ResolvedStopBasePlanResolverTest, NoOutputGripperSealsOnlyItsExactLocalOwne
     const auto readiness = seal_runtime_participant_stop_readiness(
         *retained.bundle, plan, core::ComponentLifecycleGeneration(11U), expected,
         runtime.binding, 1'500'000'000);
-    ASSERT_TRUE(readiness.ok()) << readiness.error().message;
+    ASSERT_TRUE(readiness.ok()) << core::ErrorJson(readiness.error());
   }
 }
 

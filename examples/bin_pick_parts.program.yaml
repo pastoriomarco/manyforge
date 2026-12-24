@@ -1,0 +1,571 @@
+api_version: manyforge.program.v5
+blackboard:
+  keys:
+  - access: read_write
+    description: 'Outcome of the latest Observe parts: observed, empty or nothing_recognised.'
+    key: bin_pick.observation
+    persistence: run
+    type: string
+  - access: read_write
+    description: Scene object of the part Select next part chose; the pick, the place and
+      Mark part failed use it.
+    key: bin_pick.part
+    persistence: run
+    type: scene_resource
+  - access: read_write
+    description: Cell-frame pose of the part Select next part chose.
+    key: bin_pick.part_pose
+    persistence: run
+    type: stored_pose
+  - access: read_write
+    fields:
+    - field: approach_pose
+      type: stored_pose
+    - field: descend_path
+      type: cartesian_path
+    - field: pick_pose
+      type: stored_pose
+    - field: retreat_path
+      type: cartesian_path
+    - field: retreat_pose
+      type: stored_pose
+    - field: selected_object_id
+      type: scene_resource
+    - field: tool_position
+      type: coordinate_position
+    key: pick_place.pick
+    persistence: run
+    type: pick_planning_result
+  - access: read_write
+    fields:
+    - field: approach_pose
+      type: stored_pose
+    - field: descend_path
+      type: cartesian_path
+    - field: pick_pose
+      type: stored_pose
+    - field: retreat_path
+      type: cartesian_path
+    - field: retreat_pose
+      type: stored_pose
+    - field: selected_object_id
+      type: scene_resource
+    - field: tool_position
+      type: coordinate_position
+    key: pick_place.place
+    persistence: run
+    type: pick_planning_result
+  namespaces:
+  - namespace_id: bin_pick
+    owner: program
+  - namespace_id: pick_place
+    owner: program
+catalog:
+  api_version: manyforge.node_catalog.v4
+  content_version: 5.2.0
+program_profile: manyforge-cell-v1
+program_revision: sha256:c20130d3d5bd72dc3bf29d62da1c43b5bfd975912237da407143576cf1927d62
+scene:
+- pose:
+    frame_ref:
+      kind: cell_frame
+    orientation:
+      rpy_deg:
+      - 0.0
+      - 0.0
+      - 0.0
+    position_m:
+    - 0.375
+    - 0.0
+    - 0.02
+  scene_resource_id: bin_wall_far
+  shape:
+    box_dimensions_m:
+    - 0.01
+    - 0.24
+    - 0.04
+    type: box
+- pose:
+    frame_ref:
+      kind: cell_frame
+    orientation:
+      rpy_deg:
+      - 0.0
+      - 0.0
+      - 0.0
+    position_m:
+    - 0.26
+    - 0.115
+    - 0.02
+  scene_resource_id: bin_wall_left
+  shape:
+    box_dimensions_m:
+    - 0.24
+    - 0.01
+    - 0.04
+    type: box
+- pose:
+    frame_ref:
+      kind: cell_frame
+    orientation:
+      rpy_deg:
+      - 0.0
+      - 0.0
+      - 0.0
+    position_m:
+    - 0.145
+    - 0.0
+    - 0.02
+  scene_resource_id: bin_wall_near
+  shape:
+    box_dimensions_m:
+    - 0.01
+    - 0.24
+    - 0.04
+    type: box
+- pose:
+    frame_ref:
+      kind: cell_frame
+    orientation:
+      rpy_deg:
+      - 0.0
+      - 0.0
+      - 0.0
+    position_m:
+    - 0.26
+    - -0.115
+    - 0.02
+  scene_resource_id: bin_wall_right
+  shape:
+    box_dimensions_m:
+    - 0.24
+    - 0.01
+    - 0.04
+    type: box
+- pose:
+    frame_ref:
+      kind: cell_frame
+    orientation:
+      rpy_deg:
+      - 0.0
+      - 0.0
+      - 0.0
+    position_m:
+    - 0.0
+    - 0.0
+    - -0.051
+  scene_resource_id: ground
+  shape:
+    box_dimensions_m:
+    - 1.0
+    - 1.0
+    - 0.1
+    type: box
+tree:
+  children:
+  - children:
+    - children:
+      - children: []
+        instance_id: observe_parts
+        node_id: perception.observe_parts
+        parameters:
+          outcome_key: bin_pick.observation
+          target:
+            command_target_id: perception
+            component_id: bin_perception
+      - children:
+        - children:
+          - children: []
+            instance_id: select_next_part
+            node_id: perception.select_next_part
+            parameters:
+              part_key: bin_pick.part
+              part_pose_key: bin_pick.part_pose
+              target:
+                command_target_id: perception
+                component_id: bin_perception
+          - children:
+            - children:
+              - children:
+                - children: []
+                  instance_id: pick_part.plan
+                  node_id: planning.plan_pick_sequence
+                  parameters:
+                    base_frame:
+                      component_id: lite6_robot
+                      frame_id: base
+                    carrier_frame_ref:
+                      component_id: lite_gripper
+                      frame_id: tcp
+                    motion_options:
+                      approach_velocity_scale: 0.4
+                      descend_velocity_scale: 0.2
+                      retreat_velocity_scale: 0.4
+                    no_feasible_plan_policy: condition_failure
+                    output_key: pick_place.pick
+                    synthesis:
+                      approach_offset_envelope:
+                        orientation_rpy_max_deg:
+                        - 0.0
+                        - 0.0
+                        - 0.0
+                        orientation_rpy_min_deg:
+                        - 0.0
+                        - 0.0
+                        - 0.0
+                        position_max_m:
+                        - 0.0
+                        - 0.0
+                        - 0.08
+                        position_min_m:
+                        - 0.0
+                        - 0.0
+                        - 0.08
+                      force_vertical_pick: true
+                      pick_offset_envelope:
+                        orientation_rpy_max_deg:
+                        - 0.0
+                        - 0.0
+                        - 0.0
+                        orientation_rpy_min_deg:
+                        - 0.0
+                        - 0.0
+                        - 0.0
+                        position_max_m:
+                        - 0.0
+                        - 0.0
+                        - 0.0
+                        position_min_m:
+                        - 0.0
+                        - 0.0
+                        - 0.0
+                      search_strategy: first_feasible
+                    target:
+                      command_target_id: arm
+                      component_id: lite6_robot
+                    tcp_endpoint:
+                      kind: current
+                    tool_position:
+                      kind: linear_m
+                      value_m: 0.0
+                    tool_target:
+                      command_target_id: gripper
+                      component_id: lite_gripper
+                  value_sources:
+                    selected_object_id:
+                      kind: blackboard_key
+                      reference: bin_pick.part
+                - children: []
+                  instance_id: pick_part.approach
+                  node_id: motion.move_to_pose
+                  parameters:
+                    base_frame:
+                      component_id: lite6_robot
+                      frame_id: base
+                    execution_timeout_s: 30.0
+                    target:
+                      command_target_id: arm
+                      component_id: lite6_robot
+                    tcp_endpoint:
+                      kind: current
+                    velocity_scale: 0.4
+                  value_sources:
+                    goal:
+                      field: approach_pose
+                      kind: blackboard_field
+                      reference: pick_place.pick
+                - children: []
+                  instance_id: pick_part.descend
+                  node_id: motion.follow_cartesian_path
+                  parameters:
+                    base_frame:
+                      component_id: lite6_robot
+                      frame_id: base
+                    execution_timeout_s: 30.0
+                    target:
+                      command_target_id: arm
+                      component_id: lite6_robot
+                    tcp_endpoint:
+                      kind: current
+                    velocity_scale: 0.2
+                  value_sources:
+                    path:
+                      field: descend_path
+                      kind: blackboard_field
+                      reference: pick_place.pick
+                - children: []
+                  instance_id: pick_part.close
+                  node_id: gripper.command_position
+                  parameters:
+                    command_duration_s: 0.8
+                    max_effort:
+                      kind: linear_newton
+                      value_n: 10.0
+                    target:
+                      command_target_id: gripper
+                      component_id: lite_gripper
+                  value_sources:
+                    position:
+                      field: tool_position
+                      kind: blackboard_field
+                      reference: pick_place.pick
+                - children: []
+                  instance_id: pick_part.attach
+                  node_id: scene.attach_carried_object
+                  parameters:
+                    carrier_frame_ref:
+                      component_id: lite_gripper
+                      frame_id: tcp
+                    target:
+                      command_target_id: gripper
+                      component_id: lite_gripper
+                    touch_bodies:
+                    - collision_body_id: gripper_collision
+                      component_id: lite_gripper
+                  value_sources:
+                    scene_resource_id:
+                      field: selected_object_id
+                      kind: blackboard_field
+                      reference: pick_place.pick
+                - children: []
+                  instance_id: pick_part.retreat
+                  node_id: motion.follow_cartesian_path
+                  parameters:
+                    base_frame:
+                      component_id: lite6_robot
+                      frame_id: base
+                    execution_timeout_s: 30.0
+                    target:
+                      command_target_id: arm
+                      component_id: lite6_robot
+                    tcp_endpoint:
+                      kind: current
+                    velocity_scale: 0.4
+                  value_sources:
+                    path:
+                      field: retreat_path
+                      kind: blackboard_field
+                      reference: pick_place.pick
+                instance_id: pick_part
+                node_id: sequence
+                parameters: {}
+              - children:
+                - children: []
+                  instance_id: place_part.plan
+                  node_id: planning.plan_place_sequence
+                  parameters:
+                    approach_offset_m:
+                    - 0.0
+                    - 0.0
+                    - 0.08
+                    base_frame:
+                      component_id: lite6_robot
+                      frame_id: base
+                    carrier_frame_ref:
+                      component_id: lite_gripper
+                      frame_id: tcp
+                    motion_options:
+                      approach_velocity_scale: 0.4
+                      descend_velocity_scale: 0.2
+                      retreat_velocity_scale: 0.4
+                    output_key: pick_place.place
+                    place_pose:
+                      frame_ref:
+                        frame:
+                          component_id: lite6_robot
+                          frame_id: base
+                        kind: target_frame
+                      orientation:
+                        rpy_deg:
+                        - 180.0
+                        - 0.0
+                        - 0.0
+                      position_m:
+                      - 0.18
+                      - 0.22
+                      - 0.1
+                    target:
+                      command_target_id: arm
+                      component_id: lite6_robot
+                    tcp_endpoint:
+                      kind: current
+                    tool_position:
+                      kind: linear_m
+                      value_m: 0.0081
+                    tool_target:
+                      command_target_id: gripper
+                      component_id: lite_gripper
+                  value_sources:
+                    selected_object_id:
+                      kind: blackboard_key
+                      reference: bin_pick.part
+                - children: []
+                  instance_id: place_part.approach
+                  node_id: motion.move_to_pose
+                  parameters:
+                    base_frame:
+                      component_id: lite6_robot
+                      frame_id: base
+                    execution_timeout_s: 30.0
+                    target:
+                      command_target_id: arm
+                      component_id: lite6_robot
+                    tcp_endpoint:
+                      kind: current
+                    velocity_scale: 0.4
+                  value_sources:
+                    goal:
+                      field: approach_pose
+                      kind: blackboard_field
+                      reference: pick_place.place
+                - children: []
+                  instance_id: place_part.descend
+                  node_id: motion.follow_cartesian_path
+                  parameters:
+                    base_frame:
+                      component_id: lite6_robot
+                      frame_id: base
+                    execution_timeout_s: 30.0
+                    target:
+                      command_target_id: arm
+                      component_id: lite6_robot
+                    tcp_endpoint:
+                      kind: current
+                    velocity_scale: 0.2
+                  value_sources:
+                    path:
+                      field: descend_path
+                      kind: blackboard_field
+                      reference: pick_place.place
+                - children: []
+                  instance_id: place_part.open
+                  node_id: gripper.command_position
+                  parameters:
+                    command_duration_s: 0.8
+                    max_effort:
+                      kind: linear_newton
+                      value_n: 10.0
+                    target:
+                      command_target_id: gripper
+                      component_id: lite_gripper
+                  value_sources:
+                    position:
+                      field: tool_position
+                      kind: blackboard_field
+                      reference: pick_place.place
+                - children: []
+                  instance_id: place_part.detach
+                  node_id: scene.detach_carried_object
+                  parameters:
+                    target:
+                      command_target_id: gripper
+                      component_id: lite_gripper
+                  value_sources:
+                    scene_resource_id:
+                      field: selected_object_id
+                      kind: blackboard_field
+                      reference: pick_place.place
+                - children: []
+                  instance_id: place_part.retreat
+                  node_id: motion.follow_cartesian_path
+                  parameters:
+                    base_frame:
+                      component_id: lite6_robot
+                      frame_id: base
+                    execution_timeout_s: 30.0
+                    target:
+                      command_target_id: arm
+                      component_id: lite6_robot
+                    tcp_endpoint:
+                      kind: current
+                    velocity_scale: 0.4
+                  value_sources:
+                    path:
+                      field: retreat_path
+                      kind: blackboard_field
+                      reference: pick_place.place
+                instance_id: place_part
+                node_id: sequence
+                parameters: {}
+              - children: []
+                instance_id: part_leaves_cell
+                node_id: scene.remove_object
+                parameters: {}
+                value_sources:
+                  scene_resource_id:
+                    kind: blackboard_key
+                    reference: bin_pick.part
+              - children: []
+                instance_id: return_clear
+                node_id: motion.move_to_joint_target
+                parameters:
+                  base_frame:
+                    component_id: lite6_robot
+                    frame_id: base
+                  execution_timeout_s: 30.0
+                  goal:
+                  - joint_name: joint1
+                    position_rad: 0.0
+                  - joint_name: joint2
+                    position_rad: -0.785
+                  - joint_name: joint3
+                    position_rad: 0.785
+                  - joint_name: joint4
+                    position_rad: 0.0
+                  - joint_name: joint5
+                    position_rad: 1.57
+                  - joint_name: joint6
+                    position_rad: 0.0
+                  planning_timeout_s: 10.0
+                  target:
+                    command_target_id: arm
+                    component_id: lite6_robot
+                  tcp_endpoint:
+                    kind: current
+                  velocity_scale: 0.4
+              instance_id: pick_and_place
+              node_id: sequence
+              parameters: {}
+            - children:
+              - children: []
+                instance_id: mark_part_failed
+                node_id: perception.mark_part_failed
+                parameters:
+                  part_key: bin_pick.part
+                  target:
+                    command_target_id: perception
+                    component_id: bin_perception
+              - children: []
+                instance_id: fail
+                node_id: logic.check_condition
+                parameters:
+                  condition: false
+              instance_id: part_failed
+              node_id: sequence
+              parameters: {}
+            instance_id: pick_or_mark_failed
+            node_id: fallback
+            parameters: {}
+          instance_id: try_next_part
+          node_id: sequence
+          parameters: {}
+        instance_id: try_parts
+        node_id: retry
+        parameters:
+          num_attempts: 3
+      instance_id: pick_cycle
+      node_id: sequence
+      parameters: {}
+    instance_id: bin_picking
+    node_id: repeat
+    parameters:
+      num_cycles: -1
+  - children: []
+    instance_id: bin_is_empty
+    node_id: logic.check_value
+    parameters:
+      key: bin_pick.observation
+      value: empty
+  instance_id: bin_picking_until_empty
+  node_id: fallback
+  parameters: {}

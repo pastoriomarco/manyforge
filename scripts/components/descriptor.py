@@ -34,6 +34,8 @@ A tool without a `gripper` section is passive (OD-336): mount and TCP
 frames only, no joints or groups, `lanes: {}`; it runs no controller, so its
 components name no lane (lane-free) and run on every lane. A project supplies
 its own URDF, meshes and TCP for it through the component's `model_source`.
+Its `roles.frames` are attachment interfaces: a tool on its `flange` is the
+tool of whatever carries it (OD-478 Q5: the D435 bracket).
 
 Apply still reads the rows, never the descriptor. Every problem is one
 `ComponentError` with a typed code, printed as one line.
@@ -61,7 +63,8 @@ API_VERSION = "manyforge.component_package.v2"
 API_VERSIONS = ("manyforge.component_package.v1", API_VERSION)
 LIST_SCHEMA = "manyforge.component_list.v1"
 DESCRIPTOR = "component.yaml"
-KINDS = ("robot", "tool", "io_device", "simulator", "robot_controller", "sensor", "assistant")
+KINDS = ("robot", "tool", "io_device", "simulator", "robot_controller", "sensor", "assistant",
+         "perception", "camera")
 # Curated roots. A robot or tool sits beside its model files, under the
 # `package://` root the runtime resolves; I/O devices sit in components/<kind>/.
 ROBOT_ROOT = "manyforge_example_models/models"
@@ -95,9 +98,14 @@ _KIND_FIELDS = {
     "sensor": (("sensor", "adapter_row"), ()),
     # The AI assistant: its one adapter row (it has no lane).
     "assistant": (("adapter_row",), ()),
+    # A perception component (spec 100 §6.8): its lane rows only.
+    "perception": (("lanes",), ()),
+    # A camera (spec 100 §6.9): its model (mounted like a tool), its optical
+    # frame and its lane rows (adapter family `realsense`).
+    "camera": (("model", "mount", "camera", "lanes"), ()),
 }
 # The sensor types a `kind: sensor` model may name.
-SENSOR_TYPES = ("pointcloud",)
+SENSOR_TYPES = ("occupancy_map", "pointcloud")
 REQUIRED_FRAME_ROLES = ("base", "flange")
 GRIPPER_ACTUATIONS = ("pneumatic", "position_commanded")
 INSTANCE_CARDINALITIES = ("multiple_per_cell", "one_per_cell")
@@ -371,10 +379,13 @@ def _frame_roles(data: dict[str, Any]) -> dict[str, Any]:
     tool's `mount`, a robot's `root` (when no role is on its root link)."""
     roles = data.get("roles") if isinstance(data.get("roles"), dict) else {}
     frames = dict(roles["frames"]) if isinstance(roles.get("frames"), dict) else {}
-    if data.get("kind") == "tool":
+    if data.get("kind") in ("tool", "camera"):
         mount = data.get("mount")
         if isinstance(mount, dict) and "frame" in mount:
             frames["mount"] = mount["frame"]
+        camera = data.get("camera")
+        if isinstance(camera, dict) and "optical_frame" in camera:
+            frames["optical"] = camera["optical_frame"]
     elif ("root_frame" in roles and "root" not in frames
           and roles["root_frame"] not in frames.values()):
         frames["root"] = roles["root_frame"]
@@ -518,6 +529,166 @@ def _validate_lanes(f: _Fields, data: dict[str, Any], robot: bool,
 
 def _validate_simulator(f: _Fields, data: dict[str, Any]) -> None:
     _validate_lanes(f, data, robot=False, simulator=True)
+
+
+# A perception model's adapter family on every lane, and the provider process
+# its Mock row names (spec 100 §6.8). The Isaac and Real rows name the
+# perception container (`container {template, image, launch {package,
+# launch_file}}`) and
+# the TensorRT engines Prepare builds (`engines [{id, source,
+# trtexec_arguments}]`, OD-344; BIN_PICKING_PHASE2_PLAN §4.3).
+PERCEPTION_ADAPTER = "perception"
+_PROVIDER_LAUNCH_FIELDS = ("package", "launch_file")
+_PERCEPTION_CONTAINER_LANES = ("isaac", "real")
+_ENGINE_FIELDS = ("id", "source", "trtexec_arguments")
+
+
+def _validate_perception(f: _Fields, data: dict[str, Any]) -> None:
+    """`lanes.<lane>` rows naming the `perception` adapter family; the Mock
+    row names its provider process `provider_launch {package, launch_file}`,
+    the Isaac and Real rows their `container` and `engines` (the same rule as
+    the maintained-description check)."""
+    lanes = f.mapping(data["lanes"], "lanes", (), LANES) if "lanes" in data else None
+    for lane, row in sorted((lanes or {}).items()):
+        path = f"lanes.{lane}"
+        if lane == "mock":
+            required, optional = ("adapter", "provider_launch"), ()
+        elif lane in _PERCEPTION_CONTAINER_LANES:
+            required, optional = ("adapter", "container", "engines"), ()
+        else:
+            required, optional = ("adapter",), ()
+        if f.mapping(row, path, required, optional,
+                     open_keys=lane not in _PERCEPTION_CONTAINER_LANES) is None:
+            continue
+        if "adapter" in row and row["adapter"] != PERCEPTION_ADAPTER:
+            f.fail(f"{path}.adapter", f"must be {PERCEPTION_ADAPTER}, got {row['adapter']!r}",
+                   "component_lane_invalid")
+        if lane == "mock" and "provider_launch" in row:
+            launch = f.mapping(row["provider_launch"], f"{path}.provider_launch",
+                               _PROVIDER_LAUNCH_FIELDS)
+            for key in _PROVIDER_LAUNCH_FIELDS:
+                if launch is not None and key in launch:
+                    f.text(launch[key], f"{path}.provider_launch.{key}")
+        if "container" in row:
+            container = f.mapping(row["container"], f"{path}.container",
+                                  ("template", "image", "launch"))
+            if container is not None and "template" in container and container["template"] != PERCEPTION_ADAPTER:
+                f.fail(f"{path}.container.template", f"must be {PERCEPTION_ADAPTER}, got "
+                       f"{container['template']!r}", "component_lane_invalid")
+            if container is not None and "image" in container:
+                f.text(container["image"], f"{path}.container.image")
+            if container is not None and "launch" in container:
+                launch = f.mapping(container["launch"], f"{path}.container.launch",
+                                   _PROVIDER_LAUNCH_FIELDS)
+                for key in _PROVIDER_LAUNCH_FIELDS:
+                    if launch is not None and key in launch:
+                        f.text(launch[key], f"{path}.container.launch.{key}")
+        if "engines" in row:
+            engines = row["engines"]
+            if not isinstance(engines, list) or not engines:
+                f.fail(f"{path}.engines", f"must be a non-empty list, got {engines!r}")
+                continue
+            ids = set()
+            for index, engine in enumerate(engines):
+                epath = f"{path}.engines[{index}]"
+                engine = f.mapping(engine, epath, _ENGINE_FIELDS)
+                if engine is None:
+                    continue
+                if "id" in engine and f.portable(engine["id"], f"{epath}.id"):
+                    if engine["id"] in ids:
+                        f.fail(f"{epath}.id", f"repeats {engine['id']!r}")
+                    ids.add(engine["id"])
+                if "source" in engine:
+                    f.text(engine["source"], f"{epath}.source")
+                arguments = engine.get("trtexec_arguments")
+                if "trtexec_arguments" in engine and (
+                        not isinstance(arguments, list)
+                        or not all(isinstance(a, str) and a.startswith("--") for a in arguments)):
+                    f.fail(f"{epath}.trtexec_arguments",
+                           f"must be a list of --options, got {arguments!r}")
+
+
+# A camera model's adapter family on every lane (spec 100 §6.9); its real row
+# names the driver container (starter template and image) and camera model, and the
+# driver's topics relative to the component's namespace; every row but Mock's
+# its stream budget (freshness only, never a fault, spec 100 §8.4).
+CAMERA_ADAPTER = "realsense"
+# The OD-344 starter template of the real lane's driver container.
+CAMERA_CONTAINER_TEMPLATE = "realsense_driver"
+CAMERA_MODELS = ("d405", "d435")
+CAMERA_TOPICS = ("color_camera_info", "color_image", "depth_camera_info", "depth_image")
+# Optional: the driver's raw (unaligned) depth, which the occupancy map reads
+# (with `camera.depth_optical_frame`) when a model declares it.
+CAMERA_RAW_DEPTH_TOPICS = ("raw_depth_camera_info", "raw_depth_image")
+_RELATIVE_TOPIC = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(/[A-Za-z_][A-Za-z0-9_]*)*")
+# Optional on the real row: the driver's boolean parameter that turns its point
+# cloud on (`point_cloud_switch: {node, parameter}`, the node relative to the
+# component's namespace); a point-cloud source reading that driver's cloud
+# turns it on only while a viewer shows it.
+_PARAMETER_NAME = re.compile(r"[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*")
+
+
+def _validate_camera(f: _Fields, data: dict[str, Any]) -> None:
+    """A camera: its model and mount as a tool's (no TCPs, no gripper), its
+    `camera.optical_frame` (the frame its images are in) and its lane rows."""
+    if "model" in data:
+        _validate_model(f, data["model"], robot=False)
+    mount = f.mapping(data["mount"], "mount", ("frame",)) if "mount" in data else None
+    if mount is not None and "frame" in mount:
+        f.text(mount["frame"], "mount.frame")
+    camera = (f.mapping(data["camera"], "camera", ("optical_frame",), ("depth_optical_frame",))
+              if "camera" in data else None)
+    for key in ("optical_frame", "depth_optical_frame"):
+        if camera is not None and key in camera:
+            f.text(camera[key], f"camera.{key}")
+    lanes = f.mapping(data["lanes"], "lanes", (), LANES) if "lanes" in data else None
+    for lane, row in sorted((lanes or {}).items()):
+        path = f"lanes.{lane}"
+        required = {"real": ("adapter", "container", "camera_model", "topics", "stream_budget_s"),
+                    "isaac": ("adapter", "stream_budget_s"),
+                    "mock": ("adapter",)}[lane]
+        optional = ("point_cloud_switch",) if lane == "real" else ()
+        if f.mapping(row, path, required, optional) is None:
+            continue
+        if "point_cloud_switch" in row:
+            switch = f.mapping(row["point_cloud_switch"], f"{path}.point_cloud_switch",
+                               ("node", "parameter"))
+            if switch is not None and not (isinstance(switch.get("node"), str)
+                                           and _RELATIVE_TOPIC.fullmatch(switch["node"])):
+                f.fail(f"{path}.point_cloud_switch.node", "must be a node name relative to "
+                       f"the component's namespace, got {switch.get('node')!r}",
+                       "component_lane_invalid")
+            if switch is not None and not (isinstance(switch.get("parameter"), str)
+                                           and _PARAMETER_NAME.fullmatch(switch["parameter"])):
+                f.fail(f"{path}.point_cloud_switch.parameter", "must be a ROS parameter name, "
+                       f"got {switch.get('parameter')!r}", "component_lane_invalid")
+        if "adapter" in row and row["adapter"] != CAMERA_ADAPTER:
+            f.fail(f"{path}.adapter", f"must be {CAMERA_ADAPTER}, got {row['adapter']!r}",
+                   "component_lane_invalid")
+        if "stream_budget_s" in row:
+            f.number(row["stream_budget_s"], f"{path}.stream_budget_s")
+        if "container" in row:
+            container = f.mapping(row["container"], f"{path}.container", ("template", "image"))
+            if container is not None and container.get("template") != CAMERA_CONTAINER_TEMPLATE:
+                f.fail(f"{path}.container.template", f"must be {CAMERA_CONTAINER_TEMPLATE}, got "
+                       f"{container.get('template')!r}", "component_lane_invalid")
+            image = (container or {}).get("image")
+            if container is not None and (not isinstance(image, str) or ":" not in image
+                                          or image.endswith(":latest")):
+                f.fail(f"{path}.container.image", "must be <repository>:<version tag> (never "
+                       f"latest), got {image!r}", "component_lane_invalid")
+        if "camera_model" in row and row["camera_model"] not in CAMERA_MODELS:
+            f.fail(f"{path}.camera_model", f"must be one of {', '.join(CAMERA_MODELS)}, "
+                   f"got {row['camera_model']!r}", "component_lane_invalid")
+        if "topics" in row:
+            topics = f.mapping(row["topics"], f"{path}.topics", CAMERA_TOPICS,
+                               CAMERA_RAW_DEPTH_TOPICS)
+            for key in (*CAMERA_TOPICS, *CAMERA_RAW_DEPTH_TOPICS):
+                if topics is not None and key in topics and not (
+                        isinstance(topics[key], str) and _RELATIVE_TOPIC.fullmatch(topics[key])):
+                    f.fail(f"{path}.topics.{key}", "must be a topic relative to the "
+                           f"component's namespace, got {topics[key]!r}",
+                           "component_lane_invalid")
 
 
 def _validate_sensor(f: _Fields, data: dict[str, Any]) -> None:
@@ -806,7 +977,8 @@ def validate(data: Any, report: Report, label: str) -> bool:
             f.text(value, f"provenance.{key}")
     {"robot": _validate_robot, "tool": _validate_tool, "io_device": _validate_io,
      "simulator": _validate_simulator, "robot_controller": _validate_robot_controller,
-     "sensor": _validate_sensor, "assistant": _validate_assistant}[kind](
+     "sensor": _validate_sensor, "assistant": _validate_assistant,
+     "perception": _validate_perception, "camera": _validate_camera}[kind](
         f, data
     )
     return len(report.errors) == before
@@ -896,7 +1068,7 @@ def _model_package(root: Path, descriptor: Descriptor, uris: list[str]) -> str |
     """`model.package_name`; for a tool without it, the one package of its mesh
     URIs, or with no mesh the workspace folder it sits in."""
     package = descriptor.data.get("model", {}).get("package_name")
-    if package is not None or descriptor.kind != "tool":
+    if package is not None or descriptor.kind not in ("tool", "camera"):
         return package
     names = {uri[len("package://"):].split("/", 1)[0]
              for uri in uris if uri.startswith("package://")}
@@ -1005,10 +1177,12 @@ def check_model(root: Path, descriptor: Descriptor, report: Report) -> Model | N
                          f"{gripper['states'][key]!r} is not a group_state of SRDF group "
                          f"{gripper_group!r}")
         link(gripper["attach_frame"], "gripper.attach_frame")
-    for index, tcp in enumerate(data["tcps"]):
+    for index, tcp in enumerate(data.get("tcps", [])):
         link(tcp["frame"], f"tcps[{index}].frame")
-    if descriptor.kind == "tool":
+    if descriptor.kind in ("tool", "camera"):
         link(data["mount"]["frame"], "mount.frame")
+    if descriptor.kind == "camera":
+        link(data["camera"]["optical_frame"], "camera.optical_frame")
     package = files.get("package_name")
     package_names = {
         uri[len("package://"):].split("/", 1)[0]
@@ -1062,9 +1236,12 @@ def family_row(root: Path, descriptor: Descriptor) -> dict[str, Any] | None:
     name = descriptor.name
     roles = data.get("roles", {})
     frames = dict(roles.get("frames", {}))
-    if descriptor.kind == "tool":
-        # A tool's root is its mount.
+    if descriptor.kind in ("tool", "camera"):
+        # A tool's or a camera's root is its mount; a camera's images are in
+        # its `optical` frame.
         frames["mount"] = data["mount"]["frame"]
+        if descriptor.kind == "camera":
+            frames["optical"] = data["camera"]["optical_frame"]
         root_role = "mount"
     else:
         root_link = roles["root_frame"]
@@ -1080,8 +1257,8 @@ def family_row(root: Path, descriptor: Descriptor) -> dict[str, Any] | None:
                 root_role = "root"
     # Each TCP is a frame role under its own id; one that shares a frame
     # role's name is on that role's link (`_validate_tcps`).
-    tcps = [tcp["id"] for tcp in data["tcps"]]
-    for tcp in data["tcps"]:
+    tcps = [tcp["id"] for tcp in data.get("tcps", [])]
+    for tcp in data.get("tcps", []):
         frames.setdefault(tcp["id"], tcp["frame"])
     urdf = f"{relative}/{data['model']['urdf']}"
     srdf = f"{relative}/{data['model']['srdf']}"
@@ -1121,8 +1298,10 @@ def family_row(root: Path, descriptor: Descriptor) -> dict[str, Any] | None:
             "urdf_projection_kind": "identity",
         },
         # The TCPs, the first the default. Left out when it is the one the
-        # generator assumes: a tool's `tcp`; a robot's `tcp`, else `flange`.
-        **({} if tcps == [_assumed_default_tcp(descriptor.kind, frames)]
+        # generator assumes (a tool's `tcp`; a robot's `tcp`, else `flange`)
+        # and for a camera, which has none.
+        **({} if descriptor.kind == "camera"
+           or tcps == [_assumed_default_tcp(descriptor.kind, frames)]
            else {"tcp_frame_role_ids": tcps}),
         # The model the family's components select by its `id` (lanes and all).
         "component_descriptor": f"{relative}/{DESCRIPTOR}",
@@ -1287,9 +1466,9 @@ def _descriptor_path(root: Path, descriptor: Descriptor) -> str | None:
 def check_component_model_registration(
     root: Path, descriptor: Descriptor, report: Report
 ) -> None:
-    """A robot controller, a model-form I/O device, a sensor, the assistant or a
-    simulator is listed in the description's `component_models`, which the
-    compiler reads without a URDF."""
+    """A robot controller, a model-form I/O device, a sensor, the assistant, a
+    simulator or a perception component is listed in the description's
+    `component_models`, which the compiler reads without a URDF."""
     path = _descriptor_path(root, descriptor)
     if path is None:
         report.error("component_not_registered", descriptor.label,
@@ -1404,8 +1583,9 @@ def check_scenario(
         if owner.get("lane") not in lanes:
             fail(f"lane {owner.get('lane')!r} is not a lane of {descriptor.id} "
                  f"({sorted(lanes)})", "component_lane_invalid")
-        initial = runtime.get("initial_joint_positions_rad", [])
-        if len(initial) != len(arm):
+        lane = owner.get("lane")
+        initial = component.get("lanes", {}).get(lane, {}).get("initial_joint_positions_rad", [])
+        if lane in ("mock", "isaac") and len(initial) != len(arm):
             fail(f"initial_joint_positions_rad has {len(initial)} values for {len(arm)} "
                  f"arm joints {arm}", "component_joint_count_mismatch")
         arm_settings = component.get("target_settings", {}).get("arm", {})
@@ -1691,7 +1871,7 @@ def check(
     if descriptor is None or report.errors:
         return report, descriptor
     model = None
-    if descriptor.kind in ("robot", "tool"):
+    if descriptor.kind in ("robot", "tool", "camera"):
         model = check_model(root, descriptor, report)
     if descriptor.kind == "robot":
         report.note(f"{descriptor.id}: limits.max_tcp_linear_speed_mps "
@@ -1703,15 +1883,15 @@ def check(
         if descriptor.kind == "robot":
             if scenario is not None and models:
                 check_scenario(scenario, descriptor, model, models, report)
-        elif scenario is not None and models:
+        elif descriptor.kind == "tool" and scenario is not None and models:
             check_tool_scenario(root, scenario, descriptor, model, models, report)
     elif descriptor.kind in ("io_device", "robot_controller", "sensor", "assistant") and scenario is not None:
         report.error("component_manifest_invalid", str(scenario),
                      "--scenario checks a robot's or a tool's components only")
     if descriptor.kind == "robot_controller":
         check_robot_controller_members(root, descriptor, report)
-    if descriptor.kind in ("robot_controller", "sensor", "assistant", "simulator") or is_io_model_form(
-            descriptor.data):
+    if descriptor.kind in ("robot_controller", "sensor", "assistant", "simulator",
+                           "perception") or is_io_model_form(descriptor.data):
         check_component_model_registration(root, descriptor, report)
     if descriptor.kind == "io_device" and not report.errors:
         report.note(f"{descriptor.id}: {len(descriptor.data['signals'])} signal(s)")
@@ -1726,7 +1906,7 @@ def new_component(
 ) -> tuple[Report, Path | None]:
     """A component folder from `components/templates/<kind>/`."""
     report = Report()
-    if kind not in KINDS or kind in ("simulator", "sensor", "assistant"):
+    if kind not in KINDS or kind in ("simulator", "sensor", "assistant", "perception", "camera"):
         report.error("component_manifest_invalid", "kind",
                      f"must be one of robot, tool, io_device, robot_controller, got {kind!r}")
     if not _ID.fullmatch(component_id):
@@ -1846,16 +2026,17 @@ def _register_component_model(
 def register(root: Path, folder: Path) -> tuple[Report, list[str]]:
     """Write a robot's or tool's model family row, naming its descriptor
     (`component_descriptor`); list a robot controller, a model-form I/O device, a
-    sensor, the assistant or a simulator in `component_models`. Lane rows stay in the descriptor, which the runtime
+    sensor, the assistant, a simulator or a perception component in
+    `component_models`. Lane rows stay in the descriptor, which the runtime
     reads. Writes nothing when the row already matches."""
     report = Report()
     descriptor = load_descriptor(root, folder, report)
     if descriptor is None or report.errors:
         return report, []
-    if descriptor.kind in ("robot_controller", "sensor", "assistant", "simulator") or is_io_model_form(
-            descriptor.data):
+    if descriptor.kind in ("robot_controller", "sensor", "assistant", "simulator",
+                           "perception") or is_io_model_form(descriptor.data):
         return _register_component_model(root, descriptor, report)
-    if descriptor.kind not in ("robot", "tool"):
+    if descriptor.kind not in ("robot", "tool", "camera"):
         report.note(f"{descriptor.id}: a {descriptor.kind} descriptor has no rows to register")
         return report, []
     check_model(root, descriptor, report)
@@ -1909,7 +2090,7 @@ def _runtime(data: dict[str, Any]) -> dict[str, Any]:
         # One adapter on every lane.
         return {"componentProfileId": component_id, "lanes": sorted(LANES)}
     if (
-        data.get("kind") not in ("robot", "tool")
+        data.get("kind") not in ("robot", "tool", "camera")
         or not isinstance(component_id, str)
         or not _ID.fullmatch(component_id)
     ):
@@ -1994,11 +2175,12 @@ def list_components(root: Path) -> dict[str, Any]:
             lanes = entry["runtime"].get("lanes", [])
             entry["addable"] = (
                 (descriptor.kind == "io_device" and not is_io_model_form(data))
-                or descriptor.kind in ("simulator", "sensor", "assistant")
+                or descriptor.kind in ("simulator", "sensor", "assistant", "perception")
                 or (descriptor.kind == "robot_controller" and "mock" in lanes)
                 or (descriptor.kind == "robot" and "mock" in lanes
                     and descriptor.id not in member_models)
                 or (descriptor.kind == "tool" and ("mock" in lanes or "lane_free" in lanes))
+                or (descriptor.kind == "camera" and "mock" in lanes)
             )
         if descriptor is not None:
             seen.setdefault(key, (descriptor.text, entry, path))

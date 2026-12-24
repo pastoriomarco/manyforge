@@ -1,12 +1,28 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <limits>
 #include <manyforge_core/execution_recovery_support.hpp>
 #include <manyforge_core/testing/request_key_fixture.hpp>
+#include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/reason_codes.hpp>
 
 namespace manyforge::core {
 namespace {
+
+// OD-569 row consistency: retry_ready exactly when a motion retry is admissible and offered.
+template <typename Assessment>
+void ExpectRowConsistent(const Assessment& row) {
+  const bool offers_motion =
+      std::any_of(row.allowed_actions.begin(), row.allowed_actions.end(), [](const auto action) {
+        return action == RecoveryAction::kRetryMotionFromCurrentState ||
+               action == RecoveryAction::kRetryAfterSceneRepair ||
+               action == RecoveryAction::kReplanFromStoppedState;
+      });
+  const bool retry_ready = row.status == RecoveryAssessmentStatus::kRetryReady;
+  EXPECT_EQ(row.retry_admissible, retry_ready) << row.reason_code;
+  EXPECT_EQ(offers_motion, retry_ready) << row.reason_code;
+}
 
 KernelStopCertificateDTO make_certificate(StopOwnerKind owner, std::uint64_t generation,
                                           std::uint64_t execution_id) {
@@ -65,20 +81,6 @@ TEST(RecoveryCertificateStoreTest, OwnerSessionProgressUpgradesButNeverDuplicate
   EXPECT_EQ(authoritative->completion_result, StopCertificateOutcome::kSucceeded);
   EXPECT_TRUE(authoritative->backend_stop_confirmed);
   EXPECT_EQ(store.last_revision(), 2u);
-}
-
-TEST(StopOwnerIdentityTrackerTest, BindsGenerationCoherentlyToExecution) {
-  StopOwnerIdentityTracker tracker;
-  const auto first = tracker.begin(17);
-  EXPECT_NE(first, 0u);
-  EXPECT_EQ(tracker.ensure(17), first);
-  EXPECT_EQ(tracker.generation_for_execution(17), first);
-  EXPECT_EQ(tracker.generation_for_execution(18), 0u);
-
-  const auto second = tracker.ensure(18);
-  EXPECT_GT(second, first);
-  EXPECT_EQ(tracker.generation_for_execution(17), 0u);
-  EXPECT_EQ(tracker.generation_for_execution(18), second);
 }
 
 TEST(ObservedReadinessTrackerTest, UnsafeRevokesImmediatelySafeNeedsDwell) {
@@ -383,9 +385,6 @@ TEST(RecoveryAssessmentTest, AutomaticPlanningRetryIsRevokedByExistingAuthoritie
     EXPECT_EQ(assessment.retry_eligibility.reason, reason);
   };
   auto capture = make_automatic_planning_capture(kErrorPlanningFailed);
-  capture.operator_stop_active = true;
-  check(capture, MotionRetryIneligibilityReason::kStopOwnerActive);
-  capture.operator_stop_active = false;
   capture.stronger_authority_active = true;
   check(capture, MotionRetryIneligibilityReason::kStrongerAuthorityActive);
 }
@@ -620,9 +619,27 @@ TEST(RecoveryAssessmentTest, StoppedWaitsForTerminalCleanupBeforeRetryOrClose) {
       build_recovery_assessment(capture, pending.assessment_revision);
   EXPECT_EQ(ready.status, RecoveryAssessmentStatus::kRetryReady);
   EXPECT_TRUE(ready.retry_admissible);
+  ExpectRowConsistent(ready);
   EXPECT_TRUE(ready.eligible_close);
   EXPECT_FALSE(stopped_awaiting_terminal_cleanup(ready));
   EXPECT_TRUE(recovery_assessment_semantically_differs(pending, ready));
+}
+
+// OD-570 (3): a retry refused for missing Stop certification needs Reset, so
+// the refusal is not retryable.
+void ExpectStopNotCertifiedRefusalNeedsReset(const RecoveryAuthorityCapture& capture,
+                                             const KernelRecoveryAssessmentDTO& assessment) {
+  auto request = make_bound_request(assessment);
+  request.action = RecoveryAction::kReplanFromStoppedState;
+  const auto decision = evaluate_recovery_admission(request, capture, assessment);
+  EXPECT_FALSE(decision.admitted);
+  EXPECT_EQ(std::string_view(decision.rejection_reason), reason_codes::kRecoveryStopNotCertified);
+  const auto error =
+      recovery_action_rejection_error(request, assessment, decision.rejection_reason);
+  const auto* details = DetailsOf<link::ErrorDetailsRecoveryT>(error);
+  ASSERT_NE(details, nullptr);
+  ASSERT_TRUE(details->retryable.has_value());
+  EXPECT_FALSE(*details->retryable);
 }
 
 TEST(RecoveryAssessmentTest, StoppedRejectsAddressedSettlementOfAnotherExecution) {
@@ -634,9 +651,13 @@ TEST(RecoveryAssessmentTest, StoppedRejectsAddressedSettlementOfAnotherExecution
   const auto assessment = build_recovery_assessment(capture, 0);
 
   EXPECT_EQ(assessment.recovery_class, RecoveryClass::kOrdinaryOperatorStop);
-  EXPECT_EQ(assessment.status, RecoveryAssessmentStatus::kWaiting);
+  EXPECT_EQ(assessment.status, RecoveryAssessmentStatus::kResetRequired);
   EXPECT_EQ(assessment.reason_code, reason_codes::kRecoveryStopNotCertified);
   EXPECT_FALSE(assessment.retry_admissible);
+  ExpectRowConsistent(assessment);
+  ExpectStopNotCertifiedRefusalNeedsReset(capture, assessment);
+  ASSERT_EQ(assessment.allowed_actions.size(), 1u);
+  EXPECT_EQ(assessment.allowed_actions.front(), RecoveryAction::kResetCycle);
 }
 
 TEST(RecoveryAssessmentTest, StoppedWithUnconfirmedStopEvidenceRemainsFailClosed) {
@@ -647,9 +668,11 @@ TEST(RecoveryAssessmentTest, StoppedWithUnconfirmedStopEvidenceRemainsFailClosed
 
   const auto assessment = build_recovery_assessment(capture, 0);
   EXPECT_EQ(assessment.recovery_class, RecoveryClass::kOrdinaryOperatorStop);
-  EXPECT_EQ(assessment.status, RecoveryAssessmentStatus::kWaiting);
+  EXPECT_EQ(assessment.status, RecoveryAssessmentStatus::kResetRequired);
   EXPECT_EQ(assessment.reason_code, reason_codes::kRecoveryStopNotCertified);
   EXPECT_FALSE(assessment.retry_admissible);
+  ExpectRowConsistent(assessment);
+  ExpectStopNotCertifiedRefusalNeedsReset(capture, assessment);
   EXPECT_EQ(assessment.allowed_actions.size(), 1u);
   EXPECT_EQ(assessment.allowed_actions.front(), RecoveryAction::kResetCycle);
 }
@@ -664,6 +687,7 @@ TEST(RecoveryAssessmentTest, StrongerAuthorityRevokesStoppedAndFailedOffers) {
   EXPECT_EQ(stopped_assessment.status, RecoveryAssessmentStatus::kWaiting);
   EXPECT_EQ(stopped_assessment.reason_code, reason_codes::kRecoveryStrongerAuthorityActive);
   EXPECT_FALSE(stopped_assessment.retry_admissible);
+  ExpectRowConsistent(stopped_assessment);
 
   RecoveryAuthorityCapture failed;
   failed.execution_id = 8;
@@ -674,6 +698,7 @@ TEST(RecoveryAssessmentTest, StrongerAuthorityRevokesStoppedAndFailedOffers) {
   EXPECT_EQ(failed_assessment.status, RecoveryAssessmentStatus::kWaiting);
   EXPECT_EQ(failed_assessment.reason_code, reason_codes::kRecoveryStrongerAuthorityActive);
   EXPECT_FALSE(failed_assessment.retry_admissible);
+  ExpectRowConsistent(failed_assessment);
 }
 
 TEST(RecoveryAssessmentTest, GeneralCloseUsesTerminalEffectAndCleanupRatherThanRetryCause) {
@@ -727,9 +752,6 @@ TEST(RecoveryAssessmentTest, OwnerRebuildRestPermitsOnlyUncertainExactExecutionC
   EXPECT_TRUE(evaluate_recovery_admission(request, capture, ready).admitted);
   ++request.expected_execution_id;
   EXPECT_FALSE(evaluate_recovery_admission(request, capture, ready).admitted);
-  capture.operator_stop_active = true;
-  EXPECT_FALSE(build_recovery_assessment(capture, 0U).eligible_close);
-  capture.operator_stop_active = false;
   capture.terminal_cleanup_complete = false;
   EXPECT_FALSE(build_recovery_assessment(capture, 0U).eligible_close);
 }
@@ -749,14 +771,11 @@ TEST(RecoveryAssessmentTest, GeneralCloseWaitsForCleanupAndRetainsEveryAuthority
   EXPECT_TRUE(evaluate_recovery_admission(request, capture, ready).admitted);
   ++request.expected_execution_id;
   EXPECT_FALSE(evaluate_recovery_admission(request, capture, ready).admitted);
-  for (const int fence : {0, 1}) {
-    auto held = capture;
-    held.operator_stop_active = fence == 0;
-    held.stronger_authority_active = fence == 1;
-    const auto assessment = build_recovery_assessment(held, ready.assessment_revision);
-    EXPECT_FALSE(assessment.eligible_close);
-    EXPECT_TRUE(recovery_assessment_semantically_differs(ready, assessment));
-  }
+  auto held = capture;
+  held.stronger_authority_active = true;
+  const auto assessment = build_recovery_assessment(held, ready.assessment_revision);
+  EXPECT_FALSE(assessment.eligible_close);
+  EXPECT_TRUE(recovery_assessment_semantically_differs(ready, assessment));
 }
 
 }  // namespace

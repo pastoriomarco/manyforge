@@ -126,12 +126,61 @@ describe('StopStagePicker', () => {
   it('stores the qualified row id when stages are known', async () => {
     const onChange = vi.fn();
     const mounted = await render(<StopStagePicker label="s" value={undefined}
-      stages={[{ id: 'motion_controlled_stop', label: 'Controlled stop' }]} omittedLabel="First"
+      stages={[{ id: 'motion_controlled_stop', label: 'Controlled stop', entry: true }]} omittedLabel="First"
       disabled={false} onChange={onChange} />);
     try {
       await mounted.type('s', 'motion_controlled_stop');
       expect(onChange).toHaveBeenCalledWith('motion_controlled_stop');
     } finally { await mounted.unmount(); }
+  });
+
+  // A positional gripper's chain: only its software hard stop is an accepted
+  // entry, so the first stage (the omitted default) would be refused at Apply.
+  const gripperChain = [
+    { id: 'gripper.hold', label: '1. Nominal stop (gripper hold)', entry: false },
+    { id: 'gripper.hard', label: '2. Software hard stop (software hard)', entry: true },
+  ];
+
+  it('offers only accepted entries and preselects the first one when the default is refused', async () => {
+    const onChange = vi.fn();
+    const mounted = await render(<StopStagePicker label="s" value={undefined} stages={gripperChain}
+      omittedLabel="First" defaultAccepted={false} disabled={false} onChange={onChange} />);
+    try {
+      expect(options(mounted.control('s'))).toEqual(['gripper.hard']);
+      expect(mounted.control('s').value).toBe('gripper.hard');
+      // Stored at once, so Apply sees the shown entry.
+      expect(onChange).toHaveBeenCalledTimes(1);
+      expect(onChange).toHaveBeenCalledWith('gripper.hard');
+      // A refused stage or the omitted default cannot be chosen.
+      await mounted.type('s', 'gripper.hold');
+      await mounted.type('s', '');
+      expect(onChange).toHaveBeenCalledTimes(1);
+    } finally { await mounted.unmount(); }
+  });
+
+  it('keeps a stored entry, never preselects while disabled, and keeps the default where it is accepted', async () => {
+    const onChange = vi.fn();
+    const stored = await render(<StopStagePicker label="s" value="gripper.hard" stages={gripperChain}
+      omittedLabel="First" defaultAccepted={false} disabled={false} onChange={onChange} />);
+    try {
+      expect(stored.control('s').value).toBe('gripper.hard');
+    } finally { await stored.unmount(); }
+    const busy = await render(<StopStagePicker label="s" value={undefined} stages={gripperChain}
+      omittedLabel="First" defaultAccepted={false} disabled onChange={onChange} />);
+    await busy.unmount();
+    expect(onChange).not.toHaveBeenCalled();
+    const arm = [
+      { id: 'arm.nominal', label: '1. Nominal stop', entry: true },
+      { id: 'arm.cancel', label: '2. Controlled fallback (controller goal cancel)', entry: false },
+      { id: 'arm.hard', label: '3. Software hard stop', entry: true },
+    ];
+    const ordinary = await render(<StopStagePicker label="s" value={undefined} stages={arm}
+      omittedLabel="First" disabled={false} onChange={onChange} />);
+    try {
+      expect(options(ordinary.control('s'))).toEqual(['', 'arm.nominal', 'arm.hard']);
+      expect(ordinary.control('s').value).toBe('');
+      expect(onChange).not.toHaveBeenCalled();
+    } finally { await ordinary.unmount(); }
   });
 });
 
@@ -165,7 +214,7 @@ async function mountDeployment(
 ) {
   const controller = {
     workspace: { draft: { document: {
-      api_version: 'manyforge.deployment_intent.v3',
+      api_version: 'manyforge.deployment_intent.v4',
       components: [station], attachments: [], policies,
     } } },
     mutationAvailable: true,
@@ -189,7 +238,7 @@ async function mountDeployment(
   };
 }
 
-describe('Deployment interrupt rules and output acknowledgement', () => {
+describe('Deployment interrupt rules and output service lost-after time', () => {
   const operand = { signal: { controllable_component_id: 'station', signal_name: 'part_present' } };
 
   it('adds, edits and removes global rules as the whole policies.interrupt_rules list', async () => {
@@ -447,17 +496,17 @@ describe('Deployment interrupt rules and output acknowledgement', () => {
     } finally { await undeclared.unmount(); }
   });
 
-  it('shows the output acknowledgement timeout only with ROS SetBool outputs, prefilled 0.5 s', async () => {
+  it('shows the output service lost-after time only with ROS SetBool outputs, prefilled 10 s', async () => {
     const mounted = await mountDeployment({});
     try {
-      expect(mounted.control('station output acknowledgement timeout').value).toBe('0.5');
+      expect(mounted.control('station output service lost after').value).toBe('10');
       expect(mounted.all((props) => props.className === 'field-help' && Array.isArray(props.children)
-        && props.children.some((part) => typeof part === 'string' && part.includes('provisional')))).toHaveLength(1);
-      await mounted.type('station output acknowledgement timeout', '0.8');
-      await act(() => (mounted.control('station output acknowledgement timeout').onBlur as () => void)());
+        && props.children.some((part) => typeof part === 'string' && part.includes('without an answer')))).toHaveLength(1);
+      await mounted.type('station output service lost after', '0.8');
+      await act(() => (mounted.control('station output service lost after').onBlur as () => void)());
       expect(mounted.controller.mutate).toHaveBeenLastCalledWith(
         ['components', 0, 'configuration', 'runtime_configuration', 'io_provider_devices'], 'set',
-        [{ controllable_component_id: 'station', lifecycle_command_timeout_s: 10, output_source_ack_timeout_s: 0.8 }],
+        [{ controllable_component_id: 'station', lifecycle_command_timeout_s: 10, output_service_lost_after_s: 0.8 }],
       );
     } finally { await mounted.unmount(); }
     const mockOnly = structuredClone(station);
@@ -467,14 +516,14 @@ describe('Deployment interrupt rules and output acknowledgement', () => {
     const root = createRoot(host as unknown as Element);
     const controller = {
       workspace: { draft: { document: {
-        api_version: 'manyforge.deployment_intent.v3',
+        api_version: 'manyforge.deployment_intent.v4',
         components: [mockOnly], attachments: [], policies: {},
       } } },
       mutationAvailable: true, busy: false, mutate: vi.fn(), updateMotionTargetLimit: vi.fn(),
     } as unknown as DeploymentWorkspaceController;
     await act(() => root.render(<DeploymentFocusedEditor controller={controller}
       sourceModel={{ status: 'loading' }} motionDescriptors={[]} gripperDescriptors={[]} />));
-    expect(all((props) => props['aria-label'] === 'station output acknowledgement timeout')).toHaveLength(0);
+    expect(all((props) => props['aria-label'] === 'station output service lost after')).toHaveLength(0);
     await act(() => root.unmount());
   });
 });

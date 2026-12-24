@@ -324,17 +324,6 @@ struct ProjectionAggregateHealthDTO final {
            source->bootstrap_generation == bootstrap_generation &&
            source->canonical_empty_target == target;
   }
-
-  [[nodiscard]] bool matches_maintenance(
-      const ApplyId &apply_id, ApplyGeneration apply_generation,
-      const ProjectionRevisionDTO &target) const noexcept {
-    const auto *source =
-        std::get_if<MaintenanceProjectionSetSourceDTO>(
-            &required_native_set_source);
-    return valid() && source != nullptr && source->apply_id == apply_id &&
-           source->apply_generation == apply_generation &&
-           source->target_projection_revision == target;
-  }
 };
 
 /// Compares only canonical native-binding membership.

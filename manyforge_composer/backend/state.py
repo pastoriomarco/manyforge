@@ -55,6 +55,7 @@ from .deployment_intent import (
     rebase_deployment_intent_sources,
     unmounted_component_ids,
 )
+from .command_records import CommandRecords
 from .assistant_mode_client import AssistantContextCache
 from .assistant_provider_client import AssistantProviderHttpClient
 from .authoring_workspace import AuthoringWorkspace
@@ -289,7 +290,7 @@ class ComposerState:
         self.deployment_draft_session = DeploymentDraftSession()
         # Set when the startup project was not opened; cleared by the next
         # successful Load or New. Shown to the GUI through /api/health.
-        self.startup_scenario_notice: dict[str, str] | None = None
+        self.startup_scenario_notice: dict[str, str | None] | None = None
         self.allowed_fs_roots = list(allowed_fs_roots or [])
         # This application start's `A` (``--application-start-id``): Composer's
         # own requests carry it; a browser's requests carry the browser's.
@@ -337,7 +338,9 @@ class ComposerState:
         # Apply preparations wait here for their turn instead of being refused.
         self._activation_preparation_lock = Lock()
         # The Apply-level rows of Apply, Revert, Load and New (OD-214).
-        self.apply_commands = ApplyCommands()
+        # Composer's own commands in History, through Headless.
+        self.command_records = CommandRecords(headless_client)
+        self.apply_commands = ApplyCommands(self.command_records)
         self.applied_deployment_document: dict[str, Any] | None = None
         self._applied_activation_context: dict[str, Any] | None = None
         self._applied_deployment_identity: _DeploymentPublicationIdentity | None = None
@@ -613,6 +616,12 @@ class ComposerState:
     def _authoring_project_fact(self, name: str) -> Any:
         return self.authoring_workspace.project_facts()[name]
 
+    def scenario_record_facts(self) -> dict[str, Any]:
+        """The Scenario a command's History record is about."""
+
+        facts = self.authoring_workspace.project_facts()
+        return {"scenario_id": facts["document_id"], "path": facts["document_path"]}
+
     @property
     def scenario_document_path(self) -> str | None:
         return self._authoring_project_fact("document_path")
@@ -632,9 +641,14 @@ class ComposerState:
         return ProjectPathRule(normalize_allowed_roots(self.allowed_fs_roots))
 
     def capture_scene_mesh_closure(
-        self, program: dict[str, Any] | None, *, project_path: str
+        self,
+        program: dict[str, Any] | None,
+        deployment: dict[str, Any],
+        *,
+        project_path: str,
     ) -> dict[str, Any]:
-        """Capture the Program's scene meshes for one activation (OD-335).
+        """Capture the scene meshes for one activation (OD-335): the
+        Program's and the Deployment's perception workpiece meshes (OD-460).
 
         Relative mesh URIs resolve against the activation's Scenario project
         folder; every mesh must lie inside the allowed folders. Raises
@@ -643,6 +657,7 @@ class ComposerState:
 
         return capture_program_scene_meshes(
             program,
+            deployment,
             project_folder=project_path,
             paths=self.project_paths,
         )
@@ -1004,8 +1019,11 @@ class ComposerState:
         self,
         intent: dict[str, Any],
         claim: dict[str, Any] | None = None,
+        *,
+        apply_kind: str | None,
     ) -> dict[str, Any]:
-        """Submit one exact candidate; Manager owns terminal observation."""
+        """Submit one exact candidate; Manager owns terminal observation.
+        ``apply_kind`` (load, new, apply or revert) is the route's own kind."""
 
         if self.headless_client is None:
             raise AuthoringOperationError(
@@ -1028,6 +1046,7 @@ class ComposerState:
             if self.authoring_admission is not None:
                 # From the send on, the Manager owns the parent claim.
                 self.authoring_admission.manager_submission_sent(claim)
+        request_body["apply_kind"] = apply_kind
         try:
             response = self.headless_client.manager_apply(request_body)
         except HeadlessClientError as error:
@@ -1173,13 +1192,16 @@ class ComposerState:
             row = current
         end = row["end"]
         if end.get("outcome") != "succeeded":
-            code = end.get("code")
-            details = end.get("details")
+            error = end["error"]
             raise HeadlessClientError(
-                code if isinstance(code, str) and code else "activation_preparation_failed",
-                code if isinstance(code, str) and code else "activation_preparation_failed",
+                error["code"],
+                error["code"],
                 409 if end.get("outcome") == "refused" else None,
-                details=details if isinstance(details, dict) else None,
+                reason=error.get("reason"),
+                details=error["details"],
+                producer=error["producer"],
+                cause=error.get("cause"),
+                external_text=error.get("external_text"),
             )
         return self.headless_client.prepared_activation(body["captured_input_digest"])
 
@@ -1418,8 +1440,10 @@ class ComposerState:
         prepared: dict[str, Any] | None = None,
         prepare_only: bool = False,
         confirmed: bool = False,
+        apply_kind: str | None = None,
     ) -> dict[str, Any]:
-        """Prepare or submit one candidate to Manager's transition owner."""
+        """Prepare or submit one candidate to Manager's transition owner.
+        A submission passes its route's ``apply_kind``."""
 
         if self.headless_client is None:
             raise AuthoringOperationError(
@@ -1519,7 +1543,7 @@ class ComposerState:
                 "apply_id": None,
             }
         manager_result = self.apply_manager_deployment_candidate(
-            {"manager_apply": manager_apply}, claim
+            {"manager_apply": manager_apply}, claim, apply_kind=apply_kind
         )
         self._retain_submitted_deployment(captured_deployment)
         return {

@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <limits>
+#include <manyforge_content_identity/content_identity.hpp>
+#include <utility>
+#include <string>
 #include <manyforge_core/prepared_planning_codec.hpp>
 #include <manyforge_core/testing/addressed_request_fixtures.hpp>
 
@@ -51,31 +55,59 @@ TrajectoryDTO MovingTrajectory(const PlanRequestDTO& request) {
   return result;
 }
 
-TEST(PreparedPlanningCodecTest, RoundTripsTrajectoryWithAbsentDerivativeArrays) {
-  const auto encoded = EncodePreparedTrajectory(Trajectory());
-  ASSERT_TRUE(encoded.ok()) << encoded.error().message;
-  EXPECT_EQ(encoded.value().find("\"velocities_rad_s\"") == std::string::npos, false);
-  const auto decoded = DecodePreparedTrajectory(encoded.value());
-  ASSERT_TRUE(decoded.ok()) << decoded.error().message;
-  const auto reencoded = EncodePreparedTrajectory(decoded.value());
-  ASSERT_TRUE(reencoded.ok()) << reencoded.error().message;
-  EXPECT_EQ(reencoded.value(), encoded.value());
-  EXPECT_TRUE(decoded.value().waypoints.front().velocities_rad_s.empty());
+bool Contains(const std::string& bytes, const std::string& text) {
+  return bytes.find(text) != std::string::npos;
 }
 
-TEST(PreparedPlanningCodecTest, RejectsUnknownMembersAndInvalidPlanResultPresence) {
-  const auto encoded = EncodePreparedTrajectory(Trajectory());
-  ASSERT_TRUE(encoded.ok());
-  auto unknown = encoded.value();
-  unknown.insert(unknown.size() - 1U, ",\"unknown\":true");
-  EXPECT_FALSE(DecodePreparedTrajectory(unknown).ok());
+// The participant digest embeds these values directly; it was computed from
+// their text parsed back. Both must give the same bytes, so the digest is
+// unchanged: the value's text is the Encode text, and parsing that text
+// reproduces the value.
+TEST(PreparedPlanningCodecTest, EmbeddedValuesEqualTheirParsedText) {
+  const auto request = MovingRequest();
+  const auto* replacement = &*request.moving_replacement;
+  const auto trajectory = PreparedTrajectoryValue(MovingTrajectory(request), replacement);
+  const auto trajectory_text = EncodePreparedTrajectory(MovingTrajectory(request), replacement);
+  const auto plan_request = PreparedPlanRequestValue(request);
+  const auto plan_request_text = EncodePreparedPlanRequest(request);
+  const auto state = PreparedControlledStateValue(request.start_state);
+  const auto state_text = EncodePreparedControlledState(request.start_state);
+  const PlanResultDTO result{MovingTrajectory(request), std::nullopt,
+                             request.projection_binding.projection_revision};
+  const auto plan_result = PreparedPlanResultValue(result, replacement);
+  const auto plan_result_text = EncodePreparedPlanResult(result, replacement);
+  const std::pair<const Result<content_identity::CanonicalValue>*, const Result<std::string>*>
+      pairs[] = {{&trajectory, &trajectory_text},
+                 {&plan_request, &plan_request_text},
+                 {&state, &state_text},
+                 {&plan_result, &plan_result_text}};
+  for (const auto& [value, text] : pairs) {
+    ASSERT_TRUE(value->ok());
+    ASSERT_TRUE(text->ok());
+    EXPECT_EQ(content_identity::canonical_json(value->value()), text->value());
+    EXPECT_EQ(content_identity::parse_canonical_json(text->value()), value->value());
+  }
+  PlanResultDTO invalid{};
+  EXPECT_FALSE(PreparedPlanResultValue(invalid).ok());
+}
 
-  PlanResultDTO failure{std::nullopt, ErrorDTO{"planning_failed", "failed", {}}, {}};
+TEST(PreparedPlanningCodecTest, EncodesTrajectoryWithAbsentDerivativeArrays) {
+  const auto encoded = EncodePreparedTrajectory(Trajectory());
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
+  // The first waypoint carries no derivative arrays.
+  EXPECT_EQ(encoded.value(),
+            R"({"joint_names":["joint_1","joint_2"],"resources":["joint.1","joint.2"],)"
+            R"("waypoints":[{"positions_rad":[0,0],"time_from_start_s":0},)"
+            R"({"accelerations_rad_s2":[0,0],"positions_rad":[0.5,-0.5],"time_from_start_s":1,)"
+            R"("velocities_rad_s":[0,0]}]})");
+  EXPECT_EQ(EncodePreparedTrajectory(Trajectory()).value(), encoded.value());
+}
+
+TEST(PreparedPlanningCodecTest, RejectsInvalidPlanResultPresence) {
+  PlanResultDTO failure{std::nullopt, MakeError("planning_failed"), {}};
   const auto failed_bytes = EncodePreparedPlanResult(failure);
   ASSERT_TRUE(failed_bytes.ok());
-  const auto failed_roundtrip = DecodePreparedPlanResult(failed_bytes.value());
-  ASSERT_TRUE(failed_roundtrip.ok());
-  EXPECT_FALSE(failed_roundtrip.value().projection_revision.valid());
+  EXPECT_FALSE(Contains(failed_bytes.value(), "projection_revision"));
 
   PlanResultDTO invalid{Trajectory(), std::nullopt, {}};
   EXPECT_FALSE(EncodePreparedPlanResult(invalid).ok());
@@ -89,25 +121,16 @@ TEST(PreparedPlanningCodecTest, RuntimeScaleBoundsAreIdentityBoundAndRequireComp
   ASSERT_TRUE(plain.ok());
   trajectory.runtime_scale_bounds = TrajectoryRuntimeScaleBoundsDTO{2.0, 8.0};
   const auto encoded = EncodePreparedTrajectory(trajectory);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().message;
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   EXPECT_NE(encoded.value(), plain.value());
-  const auto decoded = DecodePreparedTrajectory(encoded.value());
-  ASSERT_TRUE(decoded.ok());
-  ASSERT_TRUE(decoded.value().runtime_scale_bounds);
-  EXPECT_EQ(decoded.value().runtime_scale_bounds->max_rate_per_s, 2.0);
-  EXPECT_EQ(decoded.value().runtime_scale_bounds->max_rate_change_per_s2, 8.0);
-  EXPECT_EQ(EncodePreparedTrajectory(decoded.value()).value(), encoded.value());
-  EXPECT_DOUBLE_EQ(decoded.value().runtime_scale_bounds->max_stop_path_rate, 1.0);
-  EXPECT_FALSE(decoded.value().runtime_scale_bounds->nominal_time_multiplier);
+  // The default stop-path rate and an absent multiplier are not written.
+  EXPECT_TRUE(Contains(encoded.value(),
+                       "\"runtime_scale_bounds\":{\"max_rate_change_per_s2\":8,\"max_rate_per_s\":2}"));
   trajectory.runtime_scale_bounds->nominal_time_multiplier = 2.5;
   const auto timed = EncodePreparedTrajectory(trajectory);
   ASSERT_TRUE(timed.ok());
   EXPECT_NE(timed.value(), encoded.value());
-  const auto timed_roundtrip = DecodePreparedTrajectory(timed.value());
-  ASSERT_TRUE(timed_roundtrip.ok());
-  ASSERT_TRUE(timed_roundtrip.value().runtime_scale_bounds->nominal_time_multiplier);
-  EXPECT_DOUBLE_EQ(*timed_roundtrip.value().runtime_scale_bounds->nominal_time_multiplier, 2.5);
-  EXPECT_EQ(EncodePreparedTrajectory(timed_roundtrip.value()).value(), timed.value());
+  EXPECT_TRUE(Contains(timed.value(), "\"nominal_time_multiplier\":2.5"));
   for (const double invalid :
        {0.9, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
     trajectory.runtime_scale_bounds->nominal_time_multiplier = invalid;
@@ -119,10 +142,7 @@ TEST(PreparedPlanningCodecTest, RuntimeScaleBoundsAreIdentityBoundAndRequireComp
   const auto enhanced = EncodePreparedTrajectory(trajectory);
   ASSERT_TRUE(enhanced.ok());
   EXPECT_NE(enhanced.value(), encoded.value());
-  ASSERT_TRUE(DecodePreparedTrajectory(enhanced.value()).ok());
-  EXPECT_DOUBLE_EQ(
-      DecodePreparedTrajectory(enhanced.value()).value().runtime_scale_bounds->max_stop_path_rate,
-      1.5);
+  EXPECT_TRUE(Contains(enhanced.value(), "\"max_stop_path_rate\":1.5"));
   trajectory.runtime_scale_bounds->max_stop_path_rate = 0.9;
   EXPECT_FALSE(EncodePreparedTrajectory(trajectory).ok());
   trajectory.runtime_scale_bounds->max_stop_path_rate = 1.0;
@@ -142,12 +162,9 @@ TEST(PreparedPlanningCodecTest, CartesianMilestonesAreClosedAndIdentityBound) {
   ASSERT_TRUE(plain.ok());
   trajectory.cartesian_waypoint_times_s = {0.0, end / 2.0, end / 2.0, end};
   const auto encoded = EncodePreparedTrajectory(trajectory);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().message;
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   EXPECT_NE(encoded.value(), plain.value());
-  const auto decoded = DecodePreparedTrajectory(encoded.value());
-  ASSERT_TRUE(decoded.ok());
-  EXPECT_EQ(decoded.value().cartesian_waypoint_times_s, trajectory.cartesian_waypoint_times_s);
-  EXPECT_EQ(EncodePreparedTrajectory(decoded.value()).value(), encoded.value());
+  EXPECT_TRUE(Contains(encoded.value(), "\"cartesian_waypoint_times_s\":[0,0.5,0.5,1]"));
   for (const auto& invalid :
        std::vector<std::vector<double>>{{0.0},
                                         {0.1, end},
@@ -166,12 +183,8 @@ TEST(PreparedPlanningCodecTest, CartesianFidelityEvidenceIsClosedValidatedAndIde
   trajectory.cartesian_fidelity_metrics = CartesianFidelityMetricsDTO{
       0.005, 0.05, 0.001, 0.01, 0.0005, 0.002, 0.0015, 0.012};
   const auto encoded = EncodePreparedTrajectory(trajectory);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().message;
-  const auto decoded = DecodePreparedTrajectory(encoded.value());
-  ASSERT_TRUE(decoded.ok()) << decoded.error().message;
-  ASSERT_TRUE(decoded.value().cartesian_fidelity_metrics.has_value());
-  EXPECT_EQ(*decoded.value().cartesian_fidelity_metrics, *trajectory.cartesian_fidelity_metrics);
-  EXPECT_EQ(EncodePreparedTrajectory(decoded.value()).value(), encoded.value());
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
+  EXPECT_TRUE(Contains(encoded.value(), "\"cartesian_fidelity_metrics\":{"));
 
   trajectory.cartesian_fidelity_metrics->certified_max_translation_error_m = 0.006;
   EXPECT_FALSE(EncodePreparedTrajectory(trajectory).ok());
@@ -182,53 +195,42 @@ TEST(PreparedPlanningCodecTest, CartesianFidelityEvidenceIsClosedValidatedAndIde
   EXPECT_EQ(legacy.value().find("cartesian_fidelity_metrics"), std::string::npos);
 }
 
-TEST(PreparedPlanningCodecTest, RoundTripsCompletePlanRequestWithoutPrivateHandles) {
+TEST(PreparedPlanningCodecTest, EncodesCompletePlanRequestWithoutPrivateHandles) {
   auto request = testing::make_test_plan_request(
       "move.1", ResolvedJointGoalDTO{{ResourceId("resource:joint1"), ResourceId("resource:joint2")},
                                      {"joint1", "joint2"},
                                      {0.5, -0.5}});
   const auto encoded = EncodePreparedPlanRequest(request);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().message;
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   EXPECT_EQ(encoded.value().find("retained_collision_world"), std::string::npos);
   EXPECT_EQ(encoded.value().find("retained_collision_policy"), std::string::npos);
-  const auto decoded = DecodePreparedPlanRequest(encoded.value());
-  ASSERT_TRUE(decoded.ok()) << decoded.error().message;
-  EXPECT_FALSE(decoded.value().retained_collision_world);
-  EXPECT_FALSE(decoded.value().retained_collision_policy);
-  const auto reencoded = EncodePreparedPlanRequest(decoded.value());
-  ASSERT_TRUE(reencoded.ok()) << reencoded.error().message;
-  EXPECT_EQ(reencoded.value(), encoded.value());
-
-  auto overflow = encoded.value();
-  const auto attempt = overflow.find("\"planning_attempt_index\":0");
-  ASSERT_NE(attempt, std::string::npos);
-  overflow.replace(attempt, std::string("\"planning_attempt_index\":0").size(),
-                   "\"planning_attempt_index\":4294967296");
-  EXPECT_FALSE(DecodePreparedPlanRequest(overflow).ok());
+  EXPECT_TRUE(Contains(encoded.value(), "\"planning_attempt_index\":0"));
+  EXPECT_EQ(EncodePreparedPlanRequest(request).value(), encoded.value());
 }
 
-TEST(PreparedPlanningCodecTest, PoseGoalRoundTripsJointAndLinearMotionTypes) {
+TEST(PreparedPlanningCodecTest, PoseGoalEncodesJointAndLinearMotionTypes) {
   const Pose3DTO goal{{0.3, 0.0, 0.2}, {0.0, 0.0, 0.0, 1.0}};
   auto request = testing::make_test_plan_request("pose.joint", PoseGoalDTO{goal});
   const auto joint = EncodePreparedPlanRequest(request);
-  ASSERT_TRUE(joint.ok()) << joint.error().message;
+  ASSERT_TRUE(joint.ok()) << ErrorJson(joint.error());
   EXPECT_EQ(joint.value().find("linear_pose_goal"), std::string::npos);
-  EXPECT_EQ(DecodePreparedPlanRequest(joint.value()).value().motion, request.motion);
 
   LinearPoseMotionDTO linear;
   linear.max_translation_step_m = 0.002;
   linear.max_angular_speed_rad_s = 0.4;
+  std::vector<std::string> linear_bytes;
   for (const auto mode : {std::optional<CartesianSpeedModeDTO>{},
                           std::optional{CartesianSpeedModeDTO::kConstantSpeed}}) {
     linear.speed_mode = mode;
     request.motion = PoseGoalDTO{goal, linear};
     const auto encoded = EncodePreparedPlanRequest(request);
-    ASSERT_TRUE(encoded.ok()) << encoded.error().message;
-    const auto decoded = DecodePreparedPlanRequest(encoded.value());
-    ASSERT_TRUE(decoded.ok()) << decoded.error().message;
-    EXPECT_EQ(decoded.value().motion, request.motion);
-    EXPECT_EQ(EncodePreparedPlanRequest(decoded.value()).value(), encoded.value());
+    ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
+    EXPECT_TRUE(Contains(encoded.value(), "\"linear_pose_goal\":{"));
+    EXPECT_EQ(Contains(encoded.value(), "\"speed_mode\""), mode.has_value());
+    linear_bytes.push_back(encoded.value());
   }
+  EXPECT_NE(linear_bytes[0], linear_bytes[1]);
+  EXPECT_NE(linear_bytes[0], joint.value());
 }
 
 TEST(PreparedPlanningCodecTest, RejectsDiagnosticPlanRequests) {
@@ -238,30 +240,23 @@ TEST(PreparedPlanningCodecTest, RejectsDiagnosticPlanRequests) {
   request.collision_mode = PlannerCollisionMode::kDiagnosticDisabled;
   auto result = EncodePreparedPlanRequest(request);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "diagnostic_planning_not_preparable");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::diagnostic_planning_not_preparable));
   request.collision_mode = PlannerCollisionMode::kEnforced;
   request.diagnostic_qualified_target = request.start_state;
   result = EncodePreparedPlanRequest(request);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "diagnostic_planning_not_preparable");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::diagnostic_planning_not_preparable));
 }
 
-TEST(PreparedPlanningCodecTest, MovingPlanningBudgetIsOptionalClosedAndRoundTrips) {
+TEST(PreparedPlanningCodecTest, MovingPlanningBudgetIsOptionalAndIdentityBound) {
   auto request = MovingRequest();
   const auto legacy = EncodePreparedPlanRequest(request);
   ASSERT_TRUE(legacy.ok());
   EXPECT_EQ(legacy.value().find("remaining_planning_budget_s"), std::string::npos);
-  EXPECT_FALSE(DecodePreparedPlanRequest(legacy.value())
-                   .value()
-                   .moving_replacement->remaining_planning_budget_s);
   request.moving_replacement->remaining_planning_budget_s = 0.5;
   const auto encoded = EncodePreparedPlanRequest(request);
   ASSERT_TRUE(encoded.ok());
-  const auto decoded = DecodePreparedPlanRequest(encoded.value());
-  ASSERT_TRUE(decoded.ok());
-  EXPECT_EQ(decoded.value().moving_replacement->remaining_planning_budget_s,
-            std::optional<double>(0.5));
-  EXPECT_EQ(EncodePreparedPlanRequest(decoded.value()).value(), encoded.value());
+  EXPECT_TRUE(Contains(encoded.value(), "\"remaining_planning_budget_s\":0.5"));
   for (const auto invalid : {0.0, -1.0, 2.0, std::numeric_limits<double>::infinity()}) {
     request.moving_replacement->remaining_planning_budget_s = invalid;
     EXPECT_FALSE(EncodePreparedPlanRequest(request).ok());
@@ -272,23 +267,18 @@ TEST(PreparedPlanningCodecTest, MovingPlanningBudgetIsOptionalClosedAndRoundTrip
 
 TEST(PreparedPlanningCodecTest, MovingRequestBindsSourceTimeFramesAndClosedContext) {
   auto request = MovingRequest();
+  const auto unchanged_frame = EncodePreparedPlanRequest(request);
+  ASSERT_TRUE(unchanged_frame.ok());
   std::visit([](auto& frame) { frame.compiled_frame_name += "_old"; },
              request.moving_replacement->source_tcp_frame);
   const auto encoded = EncodePreparedPlanRequest(request);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().details.at("reason");
-  auto decoded = DecodePreparedPlanRequest(encoded.value());
-  ASSERT_TRUE(decoded.ok()) << decoded.error().details.at("reason");
-  ASSERT_TRUE(decoded.value().moving_replacement);
-  const auto& source = *decoded.value().moving_replacement;
-  EXPECT_EQ(source.source_goal, (ControllerGoalId{OperationNumber(901U), 1U, 3U}));
-  EXPECT_EQ(source.source_binding_epoch.value(), 4U);
-  EXPECT_DOUBLE_EQ(source.source_cursor_s, 2.0);
-  EXPECT_DOUBLE_EQ(source.divergence_cursor_s, 2.25);
-  EXPECT_DOUBLE_EQ(source.remaining_preparation_budget_s, 1.5);
-  EXPECT_EQ(source.source_base_frame, request.base_frame);
-  EXPECT_EQ(source.source_tcp_frame, request.moving_replacement->source_tcp_frame);
-  EXPECT_NE(source.source_tcp_frame, request.tcp_frame);
-  EXPECT_EQ(EncodePreparedPlanRequest(decoded.value()).value(), encoded.value());
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
+  // The source TCP frame is part of the identity, apart from the request's TCP frame.
+  EXPECT_NE(encoded.value(), unchanged_frame.value());
+  EXPECT_TRUE(Contains(encoded.value(), "\"source_cursor_s\":2"));
+  EXPECT_TRUE(Contains(encoded.value(), "\"divergence_cursor_s\":2.25"));
+  EXPECT_TRUE(Contains(encoded.value(), "\"remaining_preparation_budget_s\":1.5"));
+  EXPECT_TRUE(Contains(encoded.value(), "\"source_goal\":{"));
   for (int mutation = 0; mutation < 7; ++mutation) {
     SCOPED_TRACE(mutation);
     auto invalid = request;
@@ -307,36 +297,13 @@ TEST(PreparedPlanningCodecTest, MovingRequestBindsSourceTimeFramesAndClosedConte
     }
     EXPECT_FALSE(EncodePreparedPlanRequest(invalid).ok());
   }
-  auto negative_cursor = encoded.value();
-  const auto source_cursor = negative_cursor.find("\"source_cursor_s\":2");
-  ASSERT_NE(source_cursor, std::string::npos);
-  negative_cursor.replace(source_cursor, std::string("\"source_cursor_s\":2").size(),
-                          "\"source_cursor_s\":-2");
-  const auto divergence = negative_cursor.find("\"divergence_cursor_s\":2.25");
-  ASSERT_NE(divergence, std::string::npos);
-  negative_cursor.replace(divergence, std::string("\"divergence_cursor_s\":2.25").size(),
-                          "\"divergence_cursor_s\":-1.75");
-  EXPECT_FALSE(DecodePreparedPlanRequest(negative_cursor).ok());
-  auto unknown = encoded.value();
-  const auto goal = unknown.find("\"source_goal\":{");
-  ASSERT_NE(goal, std::string::npos);
-  unknown.insert(goal + std::string("\"source_goal\":{").size(), "\"unknown\":true,");
-  EXPECT_FALSE(DecodePreparedPlanRequest(unknown).ok());
 
   request.moving_replacement->source_prefix_trajectory.runtime_scale_bounds =
       TrajectoryRuntimeScaleBoundsDTO{2.0, 8.0, 1.1, 1.2};
   const auto retained = EncodePreparedPlanRequest(request);
-  ASSERT_TRUE(retained.ok()) << retained.error().details.at("reason");
-  const auto retained_decoded = DecodePreparedPlanRequest(retained.value());
-  ASSERT_TRUE(retained_decoded.ok());
-  const auto& bounds =
-      retained_decoded.value().moving_replacement->source_prefix_trajectory.runtime_scale_bounds;
-  ASSERT_TRUE(bounds);
-  EXPECT_EQ(bounds->max_rate_per_s, 2.0);
-  EXPECT_EQ(bounds->max_rate_change_per_s2, 8.0);
-  EXPECT_EQ(bounds->max_stop_path_rate, 1.1);
-  EXPECT_EQ(bounds->nominal_time_multiplier, 1.2);
-  EXPECT_EQ(EncodePreparedPlanRequest(retained_decoded.value()).value(), retained.value());
+  ASSERT_TRUE(retained.ok()) << ErrorJson(retained.error());
+  EXPECT_TRUE(Contains(retained.value(), "\"max_stop_path_rate\":1.1"));
+  EXPECT_TRUE(Contains(retained.value(), "\"nominal_time_multiplier\":1.2"));
   // Nonzero moving PVA is valid only in the internal retained-prefix role.
   EXPECT_FALSE(EncodePreparedTrajectory(request.moving_replacement->source_prefix_trajectory).ok());
   auto invalid_terminal = MovingTrajectory(request);
@@ -347,8 +314,6 @@ TEST(PreparedPlanningCodecTest, MovingRequestBindsSourceTimeFramesAndClosedConte
   const auto ordinary = EncodePreparedPlanRequest(request);
   ASSERT_TRUE(ordinary.ok());
   EXPECT_EQ(ordinary.value().find("moving_replacement"), std::string::npos);
-  EXPECT_EQ(EncodePreparedPlanRequest(DecodePreparedPlanRequest(ordinary.value()).value()).value(),
-            ordinary.value());
 }
 
 TEST(PreparedPlanningCodecTest,
@@ -358,25 +323,12 @@ TEST(PreparedPlanningCodecTest,
   auto trajectory = MovingTrajectory(request);
   EXPECT_FALSE(EncodePreparedTrajectory(trajectory).ok());
   const auto encoded = EncodePreparedTrajectory(trajectory, &context);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().details.at("reason");
-  EXPECT_FALSE(DecodePreparedTrajectory(encoded.value()).ok());
-  auto negative_bytes = encoded.value();
-  const auto origin = negative_bytes.find("\"time_from_start_s\":0");
-  ASSERT_NE(origin, std::string::npos);
-  negative_bytes.replace(origin, std::string("\"time_from_start_s\":0").size(),
-                         "\"time_from_start_s\":-0.1");
-  EXPECT_FALSE(DecodePreparedTrajectory(negative_bytes, &context).ok());
-  const auto decoded = DecodePreparedTrajectory(encoded.value(), &context);
-  ASSERT_TRUE(decoded.ok()) << decoded.error().details.at("reason");
-  EXPECT_EQ(EncodePreparedTrajectory(decoded.value(), &context).value(), encoded.value());
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   PlanResultDTO result{trajectory, std::nullopt, request.projection_binding.projection_revision};
   EXPECT_FALSE(EncodePreparedPlanResult(result).ok());
   const auto result_bytes = EncodePreparedPlanResult(result, &context);
   ASSERT_TRUE(result_bytes.ok());
-  const auto roundtrip = DecodePreparedPlanResult(result_bytes.value(), &context);
-  ASSERT_TRUE(roundtrip.ok());
-  EXPECT_EQ(EncodePreparedTrajectory(*roundtrip.value().trajectory, &context).value(),
-            encoded.value());
+  EXPECT_TRUE(Contains(result_bytes.value(), "\"trajectory\":" + encoded.value()));
   for (int mutation = 0; mutation < 5; ++mutation) {
     SCOPED_TRACE(mutation);
     auto invalid = trajectory;

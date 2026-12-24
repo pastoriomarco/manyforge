@@ -26,8 +26,9 @@ using ComponentTypeKey = std::pair<std::string, std::string>;
 // The component-type tag of a tool (the flange interfaces accept it).
 constexpr std::string_view kToolTag = "tool";
 
-[[noreturn]] void fail(std::string message) {
-  throw CellCompositionError(std::move(message));
+[[noreturn]] void fail(std::string_view path,
+                       const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
 }
 
 [[nodiscard]] AssetKey asset_key(const core::ModelAssetId& id,
@@ -61,9 +62,24 @@ constexpr std::string_view kToolTag = "tool";
                   type.value().component_type_revision);
 }
 
-[[nodiscard]] std::string key_label(std::string_view id,
-                                    std::string_view revision) {
-  return "'" + std::string(id) + "' at " + std::string(revision);
+/// `parent[key]`: a row of a graph table or a type list named by its ID.
+[[nodiscard]] std::string keyed(std::string_view parent, std::string_view key) {
+  return std::string(parent) + "[" + std::string(key) + "]";
+}
+
+[[nodiscard]] std::string member(std::string_view parent,
+                                 std::string_view name) {
+  return std::string(parent) + "." + std::string(name);
+}
+
+/// `parent[index]`: an element of a caller-supplied closure list.
+[[nodiscard]] std::string indexed(std::string_view parent, std::size_t index) {
+  return std::string(parent) + "[" + std::to_string(index) + "]";
+}
+
+[[nodiscard]] std::string component_path(
+    const core::ControllableComponentId& component_id) {
+  return keyed("$.controllable_components", component_id.value());
 }
 
 template <typename Key>
@@ -83,24 +99,27 @@ build_asset_index(
   }
 
   std::map<AssetKey, const SourceVerifiedModelAsset*> result;
-  for (const auto& asset : qualified_assets) {
+  for (std::size_t index = 0U; index < qualified_assets.size(); ++index) {
+    const auto& asset = qualified_assets[index];
     const auto key = asset_key(asset);
     if (!selected.contains(key)) {
-      fail(contains_id(selected, key.first)
-               ? "model-source closure contains stale revision for asset " +
-                     key_label(key.first, key.second)
-               : "model-source closure contains unused extra asset " +
-                     key_label(key.first, key.second));
+      // Selected at another revision: stale; not selected at all: unused.
+      fail(keyed("model_assets", key.first + "@" + key.second),
+           contains_id(selected, key.first) ? core::ProblemKind::stale
+                                            : core::ProblemKind::invalid_value);
     }
     if (!result.emplace(key, &asset).second) {
-      fail("model-source closure contains duplicate exact asset " +
-           key_label(key.first, key.second));
+      fail(keyed("model_assets", key.first + "@" + key.second),
+           core::ProblemKind::duplicate);
     }
   }
-  for (const auto& key : selected) {
-    if (!result.contains(key)) {
-      fail("model-source closure is missing selected asset " +
-           key_label(key.first, key.second));
+  for (const auto& instance : graph.model_instances) {
+    if (!result.contains(asset_key(instance))) {
+      // The instance selects an asset the closure does not carry.
+      fail(member(keyed("$.model_instances",
+                        instance.model_instance_id.value()),
+                  "model_asset_id"),
+           core::ProblemKind::unknown_reference);
     }
   }
   return result;
@@ -116,24 +135,25 @@ build_type_index(
   }
 
   std::map<ComponentTypeKey, const QualifiedComponentType*> result;
-  for (const auto& type : qualified_types) {
+  for (std::size_t index = 0U; index < qualified_types.size(); ++index) {
+    const auto& type = qualified_types[index];
     const auto key = type_key(type);
     if (!selected.contains(key)) {
-      fail(contains_id(selected, key.first)
-               ? "component-type closure contains stale revision for type " +
-                     key_label(key.first, key.second)
-               : "component-type closure contains unused extra type " +
-                     key_label(key.first, key.second));
+      // Selected at another revision: stale; not selected at all: unused.
+      fail(indexed("component_types", index),
+           contains_id(selected, key.first) ? core::ProblemKind::stale
+                                            : core::ProblemKind::invalid_value);
     }
     if (!result.emplace(key, &type).second) {
-      fail("component-type closure contains duplicate exact type " +
-           key_label(key.first, key.second));
+      fail(indexed("component_types", index), core::ProblemKind::duplicate);
     }
   }
-  for (const auto& key : selected) {
-    if (!result.contains(key)) {
-      fail("component-type closure is missing selected type " +
-           key_label(key.first, key.second));
+  for (const auto& component : graph.controllable_components) {
+    if (!result.contains(type_key(component))) {
+      // The component selects a type the closure does not carry.
+      fail(member(component_path(component.controllable_component_id),
+                  "component_type_id"),
+           core::ProblemKind::unknown_reference);
     }
   }
   return result;
@@ -142,16 +162,15 @@ build_type_index(
 template <typename Binding, typename Id, typename IdGetter>
 [[nodiscard]] const Binding& require_binding(
     const std::vector<Binding>& bindings, const Id& id, IdGetter get_id,
-    std::string_view kind, const core::ModelAssetDTO& asset) {
+    std::string_view path) {
   const auto found = std::lower_bound(
       bindings.begin(), bindings.end(), id,
       [&get_id](const Binding& binding, const Id& selected_id) {
         return get_id(binding).value() < selected_id.value();
       });
   if (found == bindings.end() || get_id(*found) != id) {
-    fail("component source role selects missing " + std::string(kind) +
-         " '" + id.value() + "' in model asset '" +
-         asset.model_asset_id.value() + "'");
+    // The selected asset role is not bound in the model asset.
+    fail(path, core::ProblemKind::unknown_reference);
   }
   return *found;
 }
@@ -166,8 +185,7 @@ struct RoleContext final {
     const core::ModelRoleId& role_id, std::string_view context) {
   const auto found = roles.find(role_id.value());
   if (found == roles.end()) {
-    fail(std::string(context) + " selects undeclared component model role '" +
-         role_id.value() + "'");
+    fail(member(context, "model_role_id"), core::ProblemKind::unknown_reference);
   }
   return found->second;
 }
@@ -175,14 +193,15 @@ struct RoleContext final {
 [[nodiscard]] StructuralFrameResolution resolve_frame(
     const std::map<std::string, RoleContext, std::less<>>& roles,
     const core::ModelRoleId& model_role_id,
-    const core::FrameRoleId& frame_role_id, std::string_view context) {
+    const core::FrameRoleId& frame_role_id, std::string_view context,
+    std::string_view frame_member) {
   const auto& role = require_role(roles, model_role_id, context);
   const auto& asset = role.asset->value();
   const auto& binding = require_binding(
       asset.frame_role_bindings, frame_role_id,
       [](const core::ModelFrameRoleBindingDTO& value)
           -> const core::FrameRoleId& { return value.frame_role_id; },
-      "frame role", asset);
+      member(context, frame_member));
   return {role.occurrence, frame_role_id, core::frame_role_link_name(binding)};
 }
 
@@ -192,23 +211,25 @@ void require_asset_root(
     std::string_view context) {
   const auto& role = require_role(roles, frame.model_role_id, context);
   if (frame.frame_role_id != role.asset->value().root_frame_role_id) {
-    fail(std::string(context) + " for model role '" +
-         frame.model_role_id.value() +
-         "' must select the bound asset root frame role");
+    fail(member(context, "frame_role_id"), core::ProblemKind::mismatch);
   }
 }
 
 [[nodiscard]] StructuralCommandTargetResolution resolve_target(
     const core::ComponentTypeCommandTargetDTO& target,
-    const std::map<std::string, RoleContext, std::less<>>& roles) {
+    const std::map<std::string, RoleContext, std::less<>>& roles,
+    std::string_view component) {
+  const auto target_path = keyed(member(component, "command_targets"),
+                                 target.command_target_id.value());
   StructuralCommandTargetResolution result{
       target.command_target_id, {}, {}, {}, {},
       target.default_tcp_frame_role_id};
 
   result.model_groups.reserve(target.model_group_roles.size());
   for (const auto& group : target.model_group_roles) {
-    const auto& role =
-        require_role(roles, group.model_role_id, "command-target group");
+    const auto group_path = keyed(member(target_path, "model_group_roles"),
+                                  group.model_group_role_id.value());
+    const auto& role = require_role(roles, group.model_role_id, group_path);
     const auto& asset = role.asset->value();
     const auto& binding = require_binding(
         asset.model_group_role_bindings, group.asset_model_group_role_id,
@@ -216,7 +237,7 @@ void require_asset_root(
             -> const core::ModelGroupRoleId& {
           return value.model_group_role_id;
         },
-        "model-group role", asset);
+        member(group_path, "asset_model_group_role_id"));
     result.model_groups.push_back(
         {group.model_group_role_id, role.occurrence,
          group.asset_model_group_role_id, binding.source_group_name});
@@ -225,12 +246,15 @@ void require_asset_root(
   result.resources.reserve(target.resource_roles.size());
   for (const auto& resource : target.resource_roles) {
     std::visit(
-        [&result, &roles](const auto& selected) {
+        [&result, &roles, &target_path](const auto& selected) {
           using T = std::decay_t<decltype(selected)>;
           if constexpr (
               std::is_same_v<T, core::ComponentTypeModelResourceRoleDTO>) {
-            const auto& role = require_role(
-                roles, selected.model_role_id, "command-target resource");
+            const auto resource_path =
+                keyed(member(target_path, "resource_roles"),
+                      selected.resource_role_id.value());
+            const auto& role =
+                require_role(roles, selected.model_role_id, resource_path);
             const auto& asset = role.asset->value();
             const auto& binding = require_binding(
                 asset.resource_role_bindings,
@@ -239,7 +263,7 @@ void require_asset_root(
                     -> const core::ResourceRoleId& {
                   return value.resource_role_id;
                 },
-                "resource role", asset);
+                member(resource_path, "asset_resource_role_id"));
             result.resources.emplace_back(
                 StructuralModelResourceResolution{
                     selected.resource_role_id, role.occurrence,
@@ -258,14 +282,17 @@ void require_asset_root(
   for (const auto& frame : target.frame_roles) {
     result.frames.push_back(
         {frame.frame_role_id,
-         resolve_frame(roles, frame.model_role_id,
-                       frame.asset_frame_role_id, "command-target frame")});
+         resolve_frame(roles, frame.model_role_id, frame.asset_frame_role_id,
+                       keyed(member(target_path, "frame_roles"),
+                             frame.frame_role_id.value()),
+                       "asset_frame_role_id")});
   }
 
   result.collision_bodies.reserve(target.collision_body_roles.size());
   for (const auto& body : target.collision_body_roles) {
-    const auto& role = require_role(
-        roles, body.model_role_id, "command-target collision body");
+    const auto body_path = keyed(member(target_path, "collision_body_roles"),
+                                 body.collision_body_role_id.value());
+    const auto& role = require_role(roles, body.model_role_id, body_path);
     const auto& asset = role.asset->value();
     // OD-350: a model whose collision links are all covered binds no default.
     // OD-352 A1: a model without an optional body's links binds no such body.
@@ -287,7 +314,7 @@ void require_asset_root(
             -> const core::CollisionBodyRoleId& {
           return value.collision_body_role_id;
         },
-        "collision-body role", asset);
+        member(body_path, "asset_collision_body_role_id"));
     result.collision_bodies.push_back(
         {body.collision_body_role_id, role.occurrence,
          body.asset_collision_body_role_id, binding.source_link_names});
@@ -307,38 +334,39 @@ void require_asset_root(
     declared_roles.insert(role.model_role_id.value());
   }
 
+  const auto path = component_path(component.controllable_component_id);
+  const auto bindings_path = member(path, "model_role_bindings");
   std::map<std::string, const core::ModelInstanceDTO*, std::less<>>
       bound_instances;
   for (const auto& binding : component.model_role_bindings) {
+    const auto binding_path =
+        keyed(bindings_path, binding.model_role_id.value());
     if (!declared_roles.contains(binding.model_role_id.value())) {
-      fail("component '" + component.controllable_component_id.value() +
-           "' binds undeclared model role '" +
-           binding.model_role_id.value() + "'");
+      // The component's type declares no such model role.
+      fail(member(binding_path, "model_role_id"),
+           core::ProblemKind::unknown_reference);
     }
     const auto instance = instances.find(binding.model_instance_id.value());
     if (instance == instances.end()) {
-      fail("component model role references missing model instance '" +
-           binding.model_instance_id.value() + "'");
+      fail(member(binding_path, "model_instance_id"),
+           core::ProblemKind::unknown_reference);
     }
     if (!bound_instances
              .emplace(binding.model_role_id.value(), instance->second)
              .second) {
-      fail("component '" + component.controllable_component_id.value() +
-           "' binds model role '" + binding.model_role_id.value() +
-           "' more than once");
+      fail(binding_path, core::ProblemKind::duplicate);
     }
   }
   if (bound_instances.size() != declared_roles.size()) {
+    // A declared model role has no exactly-one binding: name it.
     const auto missing = std::find_if(
         declared_roles.begin(), declared_roles.end(),
         [&bound_instances](const std::string& role) {
           return !bound_instances.contains(role);
         });
-    fail("component '" + component.controllable_component_id.value() +
-         "' is missing exactly-one binding for model role '" +
-         (missing == declared_roles.end() ? std::string("<unknown>")
-                                          : *missing) +
-         "'");
+    fail(missing == declared_roles.end() ? bindings_path
+                                         : keyed(bindings_path, *missing),
+         core::ProblemKind::missing);
   }
 
   std::map<std::string, RoleContext, std::less<>> roles;
@@ -348,7 +376,11 @@ void require_asset_root(
     const auto* instance = bound_instances.at(declared.model_role_id.value());
     const auto asset = assets.find(asset_key(*instance));
     if (asset == assets.end()) {
-      fail("internal structural resolution lost selected model asset");
+      // The asset index holds every selected asset (build_asset_index).
+      fail(member(keyed("$.model_instances",
+                        instance->model_instance_id.value()),
+                  "model_asset_id"),
+           core::ProblemKind::unknown_reference);
     }
     StructuralModelOccurrence occurrence{
         declared.model_role_id, instance->model_instance_id,
@@ -360,28 +392,36 @@ void require_asset_root(
 
   std::optional<StructuralFrameResolution> component_root;
   if (type.component_root.has_value()) {
-    require_asset_root(roles, *type.component_root, "component root");
+    const auto root_path = member(path, "component_root");
+    require_asset_root(roles, *type.component_root, root_path);
     component_root =
         resolve_frame(roles, type.component_root->model_role_id,
-                      type.component_root->frame_role_id, "component root");
+                      type.component_root->frame_role_id, root_path,
+                      "frame_role_id");
   }
 
   std::vector<StructuralModelMountResolution> mounts;
   mounts.reserve(type.model_mounts.size());
-  for (const auto& mount : type.model_mounts) {
-    require_asset_root(roles, mount.child, "model-mount child");
+  for (std::size_t index = 0U; index < type.model_mounts.size(); ++index) {
+    const auto& mount = type.model_mounts[index];
+    const auto mount_path = indexed(member(path, "model_mounts"), index);
+    const auto parent_path = member(mount_path, "parent");
+    const auto child_path = member(mount_path, "child");
+    require_asset_root(roles, mount.child, child_path);
     mounts.push_back(
         {resolve_frame(roles, mount.parent.model_role_id,
-                       mount.parent.frame_role_id, "model-mount parent"),
+                       mount.parent.frame_role_id, parent_path,
+                       "frame_role_id"),
          resolve_frame(roles, mount.child.model_role_id,
-                       mount.child.frame_role_id, "model-mount child"),
+                       mount.child.frame_role_id, child_path,
+                       "frame_role_id"),
          mount.child_frame_pose_in_parent_frame});
   }
 
   std::vector<StructuralCommandTargetResolution> targets;
   targets.reserve(type.command_targets.size());
   for (const auto& target : type.command_targets) {
-    targets.push_back(resolve_target(target, roles));
+    targets.push_back(resolve_target(target, roles, path));
   }
 
   std::vector<StructuralAttachmentInterfaceResolution> interfaces;
@@ -390,7 +430,10 @@ void require_asset_root(
     interfaces.push_back(
         {interface.attachment_interface_id,
          resolve_frame(roles, interface.model_role_id,
-                       interface.frame_role_id, "attachment interface"),
+                       interface.frame_role_id,
+                       keyed(member(path, "attachment_interfaces"),
+                             interface.attachment_interface_id.value()),
+                       "frame_role_id"),
          interface.accepts_tags, interface.max_attachments});
   }
 
@@ -410,7 +453,7 @@ void require_asset_root(
 [[nodiscard]] const StructuralAttachmentInterfaceResolution&
 require_attachment_interface(
     const StructuralComponentResolution& component,
-    const core::AttachmentInterfaceId& interface_id) {
+    const core::AttachmentInterfaceId& interface_id, std::string_view path) {
   const auto found = std::lower_bound(
       component.attachment_interfaces.begin(),
       component.attachment_interfaces.end(), interface_id,
@@ -420,9 +463,7 @@ require_attachment_interface(
       });
   if (found == component.attachment_interfaces.end() ||
       found->attachment_interface_id != interface_id) {
-    fail("attachment endpoint selects missing interface '" +
-         interface_id.value() + "' on component '" +
-         component.controllable_component_id.value() + "'");
+    fail(path, core::ProblemKind::unknown_reference);
   }
   return *found;
 }
@@ -466,8 +507,11 @@ StructurallyQualifiedCellGraph qualify_cell_structure(
     if (count > 1U &&
         asset->value().instance_cardinality ==
             core::ModelAssetInstanceCardinality::kOnePerCell) {
-      fail("model asset " + key_label(key.first, key.second) +
-           " permits only one occurrence per cell");
+      // A one-per-cell asset selected by a second model instance.
+      fail(member(keyed("$.model_instances",
+                        instance.model_instance_id.value()),
+                  "model_asset_id"),
+           core::ProblemKind::cardinality);
     }
   }
 
@@ -549,41 +593,48 @@ StructurallyQualifiedCellGraph qualify_cell_structure(
   std::vector<StructuralAttachmentResolution> attachments;
   attachments.reserve(graph.component_attachments.size());
   for (const auto& attachment : graph.component_attachments) {
+    const auto attachment_path =
+        keyed("$.component_attachments",
+              attachment.component_attachment_id.value());
+    const auto parent_path = member(attachment_path, "parent");
+    const auto child_path = member(attachment_path, "child");
     const auto parent_component = component_index.find(
         attachment.parent.controllable_component_id.value());
     const auto child_component = component_index.find(
         attachment.child.controllable_component_id.value());
-    if (parent_component == component_index.end() ||
-        child_component == component_index.end()) {
-      fail("attachment endpoint references a missing structurally resolved "
-           "component");
+    if (parent_component == component_index.end()) {
+      fail(member(parent_path, "controllable_component_id"),
+           core::ProblemKind::unknown_reference);
     }
+    if (child_component == component_index.end()) {
+      fail(member(child_path, "controllable_component_id"),
+           core::ProblemKind::unknown_reference);
+    }
+    const auto parent_interface_path =
+        member(parent_path, "attachment_interface_id");
+    const auto child_interface_path =
+        member(child_path, "attachment_interface_id");
     const auto& parent_interface = require_attachment_interface(
         *parent_component->second,
-        attachment.parent.attachment_interface_id);
+        attachment.parent.attachment_interface_id, parent_interface_path);
     const auto& child_interface = require_attachment_interface(
         *child_component->second,
-        attachment.child.attachment_interface_id);
+        attachment.child.attachment_interface_id, child_interface_path);
     if (!child_component->second->component_root.has_value() ||
         child_interface.frame != *child_component->second->component_root) {
-      fail("attachment child interface '" +
-           child_interface.attachment_interface_id.value() +
-           "' must resolve to the child component root");
+      // The child interface must resolve to the child component root.
+      fail(child_interface_path, core::ProblemKind::graph_shape);
     }
 
     if (!tags_intersect(parent_interface.accepts_tags,
                         child_component->second->component_tags)) {
-      fail("attachment parent interface '" +
-           parent_interface.attachment_interface_id.value() +
-           "' does not accept any tag offered by child component '" +
-           child_component->second->controllable_component_id.value() + "'");
+      // The parent interface accepts no tag the child offers.
+      fail(parent_interface_path, core::ProblemKind::mismatch);
     }
     if (!tags_intersect(child_interface.accepts_tags,
                         parent_component->second->component_tags)) {
-      fail("attachment child interface '" +
-           child_interface.attachment_interface_id.value() +
-           "' does not accept any tag offered by parent component '" +
-           parent_component->second->controllable_component_id.value() + "'");
+      // The child interface accepts no tag the parent offers.
+      fail(child_interface_path, core::ProblemKind::mismatch);
     }
 
     const EndpointKey parent_key{
@@ -593,12 +644,10 @@ StructurallyQualifiedCellGraph qualify_cell_structure(
         child_component->first,
         child_interface.attachment_interface_id.value()};
     if (++endpoint_use_count[parent_key] > parent_interface.max_attachments) {
-      fail("attachment parent interface '" + parent_key.second +
-           "' exceeds its declared capacity");
+      fail(parent_interface_path, core::ProblemKind::too_large);
     }
     if (++endpoint_use_count[child_key] > child_interface.max_attachments) {
-      fail("attachment child interface '" + child_key.second +
-           "' exceeds its declared capacity");
+      fail(child_interface_path, core::ProblemKind::too_large);
     }
     const auto& child_tags = child_component->second->component_tags;
     const bool tool = std::find(child_tags.begin(), child_tags.end(),
@@ -623,14 +672,7 @@ StructurallyQualifiedCellGraph qualify_cell_structure(
     const auto primaries = primary_count[parent_key];
     if (tools > 1U &&
         (primaries != 1U || tool_primary_count[parent_key] != 1U)) {
-      // Typed: the GUI explains it by its catalog code; the text is unchanged.
-      throw core::TypedError(
-          "mount_primary_tool_required",
-          "mount_primary_tool_required: interface '" + parent_key.second +
-              "' of component '" + parent_key.first + "' carries " +
-              std::to_string(tools) + " tools and " +
-              std::to_string(primaries) +
-              " primary; mark exactly one tool as primary");
+      throw core::TypedError(core::MakeError("mount_primary_tool_required"));
     }
   }
 

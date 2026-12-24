@@ -9,10 +9,14 @@
 // group).
 
 #include "engine_test_support.hpp"
+#include "history_capture_support.hpp"
 #include "node_action_test_support.hpp"
+#include "typed_command_support.hpp"
 
 #include "manyforge_program_engine/history_records.hpp"
 #include "manyforge_program_engine/run_owner.hpp"
+
+#include <manyforge_link_schema/schema_json.hpp>
 
 #include <algorithm>
 #include <map>
@@ -30,7 +34,7 @@ using EngineRun = ::manyforge::program_engine::Run;
 
 [[nodiscard]] CanonicalValue::Object Move() {
   return {{"target", Target()},
-          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"base_frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})},
           {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
           {"goal", Pose()},
           {"preempted_result", Text("failure")}};
@@ -78,18 +82,49 @@ class StateSink final : public RunStateSink {
   std::optional<RunState> ended;
 };
 
+// --- A fact value from the members a test means (test_stop_outcome.cpp's
+// `Complete`): the JSON view is strict (every required member), so a value
+// is completed with every member it does not name at its schema default and
+// every nullable one null, nested tables the same way. ---
+
+namespace sj = link::schema_json;
+
+/// The one completion rule (link_frame_support.hpp completion::Completed).
+[[nodiscard]] inline CanonicalValue CompleteTable(const int table, const CanonicalValue &json) {
+  return completion::CompletedValue(table, json);
+}
+
+/// The value of L1 fact `fact` (its table found by the fact's union arm),
+/// completed; a value that is a union arm itself (`system_value`) as it is.
+[[nodiscard]] inline Object CompletedFactValue(const std::string_view fact, Object value) {
+  const sj::EnumDesc &facts = sj::EnumAt(sj::EnumIndex("L1Fact"));
+  for (std::size_t i = 1; i < facts.count; ++i) {
+    if (std::string_view(facts.values[i].json) != fact)
+      continue;
+    const sj::TableDesc &table = sj::TableAt(facts.values[i].table);
+    for (std::size_t f = 0; f < table.count; ++f)
+      if (std::string_view(table.fields[f].json) == "value" && table.fields[f].kind == sj::FieldKind::kTable)
+        return CompleteTable(table.fields[f].ref, CanonicalValue(std::move(value))).as_object();
+  }
+  return value;
+}
+
+/// A pushed fact on the execution host link, its value completed.
+inline void PostFact(Engine &engine, const std::string &fact, Object subject, Object value) {
+  engine.PostFact(fact, std::move(subject), CompletedFactValue(fact, std::move(value)));
+}
+
+/// An offer's typed assessment as today's JSON (the schema's writer).
+[[nodiscard]] inline Object JsonOf(const link::RecoveryAssessment &assessment) {
+  return link::json_view::ToJson(reinterpret_cast<const flatbuffers::Table *>(&assessment),
+                                 link::json_view::TableIndex("RecoveryAssessment"))
+      .as_object();
+}
+
 const std::vector<std::string> kNodes{"arm_move", "tool_move"};
 
 /// What History receives (P4's records).
-class HistorySink final : public RecordSubmitter {
- public:
-  void SubmitAttempt(CanonicalValue attempt) noexcept override { attempts.push_back(std::move(attempt)); }
-  void SubmitRunEvent(CanonicalValue event) noexcept override { events.push_back(std::move(event)); }
-  void SubmitRecord(CanonicalValue record) noexcept override { records.push_back(std::move(record)); }
-  std::vector<CanonicalValue> attempts;
-  std::vector<CanonicalValue> events;
-  std::vector<CanonicalValue> records;
-};
+using HistorySink = history_test::HistoryCapture;
 
 /// S2.8 options of the rig.
 struct OwnerRigOptions {
@@ -113,6 +148,16 @@ struct OwnerRigOptions {
   /// `tool_move` is a pneumatic `gripper.command_position` (Close, its one
   /// `gripper_command` request, contract §5.2 row 3) holding the `tools` group.
   bool tool_pneumatic{false};
+  /// Substitute an I/O write kind for the second motion.
+  std::string tool_io_write;
+  /// The Program declares the `io_anomaly.<device>.*` keys of this I/O device
+  /// (empty: none); the Apply declares its F7 `io_anomaly` subject.
+  std::string io_anomaly_device;
+  /// Bin picking (OD-464 (1)): `tool_move` is a `perception.mark_part_failed`
+  /// of the part in the key `part` (the template's failure branch), no
+  /// motion; with Tree::kFallback the rig is the template's shape
+  /// Fallback[pick, Mark part failed].
+  bool tool_marks_part{false};
   /// S2.8, the composite tree: the composite over the two motions (the
   /// default is today's Parallel `all`); kRepeat is a Repeat of 2 over
   /// `arm_move` alone (`tool_move` is never entered).
@@ -139,8 +184,9 @@ struct OwnerRigOptions {
   std::optional<std::vector<std::string>> free_stop_scope;
   /// Nodes whose `operator_stop_policy` is `continue` (the others hold).
   std::set<std::string> continue_nodes;
-  /// OD-455: nodes History counts as an instant kind's (no attempt rows).
-  std::set<std::string> counted_nodes;
+  /// OD-511: `tool_move`'s interrupt rule reads this many signals (its rows'
+  /// own bound, RunOwner::RowBoundOf; none: no rule).
+  std::size_t tool_rule_signals{0U};
 };
 
 struct OwnerRig {
@@ -150,6 +196,10 @@ struct OwnerRig {
                     const bool tool_interrupt_motion = false, const OwnerRigOptions options = {})
       : rig(Keys(options)),
         requests(engine.loop) {
+    // The template's Select next part took the part before the pick: an
+    // object the perception created at runtime (OD-650 (1)).
+    if (options.tool_marks_part)
+      WriteNodeResult(*rig.store, "part", Text("bin_camera.part.1.0"), "select_next_part");
     RunOwnerSetup setup;
     setup.program_run_id = 7U;
     setup.node_ids = kNodes;
@@ -165,6 +215,7 @@ struct OwnerRig {
     tool.hold_scope = "tool_move";
     tool.recovery_policy = tool_policy;
     tool.interrupt_motion = tool_interrupt_motion;
+    tool.rule_signals = options.tool_rule_signals;
     tool.intervention_stop_scope = {"arm", "tools"};
     if (options.tool_asks) {  // the question is the captured node, no motion
       tool.node_id = "operator.request_choice";
@@ -176,10 +227,34 @@ struct OwnerRig {
       tool.owner_api = "kernel.command_target";
       tool.motion = false;
     }
+    if (!options.tool_io_write.empty()) {
+      tool.node_id = options.tool_io_write;
+      tool.owner_api = "kernel.command_target";
+      tool.motion = false;
+    }
+    if (options.tool_marks_part) {  // Mark part failed is the captured node, no motion
+      tool.node_id = "perception.mark_part_failed";
+      tool.owner_api = "perception.part_list";
+      tool.motion = false;
+    }
     setup.leaves = {{"arm_move", arm}, {"tool_move", tool}};
     setup.groups = {{"arm", {"arm_move"}}, {"tools", {"tool_move"}}};
     setup.store = rig.store.get();
     setup.clock = &engine.clock;
+    // N4: the engine keeps and routes only declared subjects; the Apply
+    // declares each grasp-lost target the Program mirrors (before any run).
+    std::vector<SubjectDeclaration> subjects;
+    for (const auto &[target, key] : grasp_lost_keys) {
+      static_cast<void>(key);
+      const auto slash = target.find('/');
+      subjects.push_back(SubjectDeclaration{link::L1Fact::system_value, link::SystemValueSubject::grasp_lost,
+                                            target.substr(0U, slash), target.substr(slash + 1U), std::nullopt});
+    }
+    if (!options.io_anomaly_device.empty())
+      subjects.push_back(SubjectDeclaration{link::L1Fact::system_value, link::SystemValueSubject::io_anomaly,
+                                            options.io_anomaly_device, {}, std::nullopt});
+    if (!subjects.empty())
+      engine.Declare(std::move(subjects));
     setup.grasp_lost_keys = std::move(grasp_lost_keys);
     setup.mock_lane = options.mock_lane;
     // On the Mock lane the rig's moves author Mock rows: their requests are
@@ -187,6 +262,11 @@ struct OwnerRig {
     for (auto &[id, leaf] : setup.leaves)
       leaf.mock_script = options.mock_lane && options.mock_rows;
     setup.claim_generation = options.claim_generation;
+    // The run's captured identities (the FakeBinding's: binding `binding-1`,
+    // graph revision and retained bundle empty), as RunStarter::Describe
+    // fills them: an offer's wire names them (P2RecoveryOffer requires them).
+    setup.capture = {{"program_binding_id", Text("binding-1")}, {"graph_revision", Text("")},
+                     {"retained_bundle_id", Text("")}};
     setup.leaves.at("arm_move").recovery_policy = options.arm_policy;
     // S2.8: the composite tree's third motion and the options' scopes.
     nodes = kNodes;
@@ -214,16 +294,16 @@ struct OwnerRig {
     for (const auto &node : options.continue_nodes)
       if (setup.leaves.contains(node))
         setup.leaves.at(node).stop_policy = StopPolicy::kContinue;
-    for (const auto &node : options.counted_nodes)
-      if (setup.leaves.contains(node))
-        setup.leaves.at(node).counted_in_history = true;
     if (options.history) {
       history = std::make_unique<HistoryRecorder>(
           records, engine.clock, [] { return std::int64_t{1'700'000'000'000'000'000}; }, engine.log, "0123456789abcdef");
       setup.history = history.get();
     }
-    owner = std::make_unique<RunOwner>(std::move(setup), requests, progress, sink);
+    groups = setup.groups;
+    owner = std::make_unique<RunOwner>(std::move(setup), requests, rig.keys, progress, sink);
+    owner->ReserveRows(rig.services.capacities);  // as a run start (OD-511)
     rig.services.held = owner.get();
+    rig.services.rows = owner.get();  // OD-513 (14)
     rig.services.after_result = owner.get();
     rig.services.questions = owner.get();
     rig.services.waits = owner.get();
@@ -242,12 +322,24 @@ struct OwnerRig {
                    "tool_move");
     } else if (options.tool_pneumatic) {
       rig.binding.gripper.pneumatic = true;
-      rig.binding.gripper.named_positions = {{"open", Linear(0.0)}, {"closed", Linear(1.0)}};
+      rig.binding.gripper.named_positions = LinearAliases(0.0, 1.0);
       rig.binding.gripper.max_position = 1.0;
       rig.Register("gripper.command_position",
                    {{"target", Target("gripper", "jaw")}, {"position", Named("closed")},
                     {"command_duration_s", Num(1.0)}},
                    "tool_move");
+    } else if (!options.tool_io_write.empty()) {
+      const auto write = [](const char *name) {
+        return Object{{"signal", Obj({{"component_id", Text("plc")}, {"signal_name", Text(name)}})},
+                      {"value", CanonicalValue(true)}};
+      };
+      if (options.tool_io_write == "io.set_output")
+        rig.Register(options.tool_io_write, write("out1"), "tool_move");
+      else
+        rig.Register(options.tool_io_write, {{"outputs", Arr({Obj(write("out1")), Obj(write("out2"))})}}, "tool_move");
+    } else if (options.tool_marks_part) {
+      rig.Register("perception.mark_part_failed",
+                   {{"target", Target("bin_camera", "perception")}, {"part_key", Text("part")}}, "tool_move");
     } else {
       rig.Register("motion.move_to_pose", [&options] {
         CanonicalValue::Object tool = Move();
@@ -262,7 +354,11 @@ struct OwnerRig {
     RunSetup run_setup;
     run_setup.program_run_id = 7U;
     run_setup.root = Root(options);
-    run_setup.leaves = rig.factory.get();
+    // C13: the factory reserves its latches per Parallel branch of the run's
+    // own tree, as ProgramRunStarter builds it from `parts.root`
+    // (run_starter.cpp:3030); Register roots it at its last leaf only, which
+    // would give every leaf one branch's latches (OD-499 (60) P9).
+    run_setup.leaves = &rig.Root(run_setup.root);
     run_setup.observer = owner.get();
     run_setup.holds = owner.get();
     auto opened = engine.loop.OpenRun(std::move(run_setup));
@@ -288,6 +384,12 @@ struct OwnerRig {
                                      Key("choice", "string")};
     if (options.free_move)
       keys.push_back(Outcome("free_move"));
+    if (!options.io_anomaly_device.empty()) {
+      for (const auto &name : kIoAnomalyCounters)
+        keys.push_back(Key(IoAnomalyKey(options.io_anomaly_device, name), "int64", KeyAccess::kRead));
+    }
+    if (options.tool_marks_part)
+      keys.push_back(Key("part", "scene_resource"));
     if (options.motion_group_states)
       for (const auto *group : {"arm", "tools", "all"})
         keys.push_back(Key(MotionGroupStateKey(group), "string", KeyAccess::kRead, Text("unavailable")));
@@ -301,6 +403,10 @@ struct OwnerRig {
       motions[1].node_id = "operator.request_choice";
     if (options.tool_pneumatic)
       motions[1].node_id = "gripper.command_position";
+    if (!options.tool_io_write.empty())
+      motions[1].node_id = options.tool_io_write;
+    if (options.tool_marks_part)
+      motions[1].node_id = "perception.mark_part_failed";
     if (options.free_move && !options.nested)
       motions.push_back(MotionLeaf("free_move"));
     const std::string id = options.free_move && options.nested ? "pair" : "root";
@@ -333,8 +439,8 @@ struct OwnerRig {
   }
 
   /// The requests sent with this command, in order.
-  [[nodiscard]] std::vector<const el::Request *> Sent(const std::string &command) const {
-    std::vector<const el::Request *> found;
+  [[nodiscard]] std::vector<const SentRequest *> Sent(const std::string &command) const {
+    std::vector<const SentRequest *> found;
     for (const auto &request : engine.host.sent)
       if (request.command == command)
         found.push_back(&request);
@@ -360,7 +466,8 @@ struct OwnerRig {
              const std::set<std::string> &faulted = {},
              const std::map<std::string, std::string> &program_held = {},
              const std::set<std::string> &ready = {},
-             const std::optional<std::int64_t> last_stop_event = std::nullopt) {
+             const std::optional<std::int64_t> last_stop_event = std::nullopt,
+             const std::set<std::string> &ending = {}) {
     const std::vector<std::string> &order = this->nodes;  // F3's node indices (S2.8: with free_move)
     const auto indices = [&order](const std::set<std::string> &nodes) {
       CanonicalValue::Array out;
@@ -376,13 +483,16 @@ struct OwnerRig {
     CanonicalValue::Array pairs;
     for (const auto &[held_node, by] : program_held)
       pairs.push_back(CanonicalValue(CanonicalValue::Array{index(held_node), index(by)}));
-    engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(7)}},
-                    {{"scope", Obj({{"hold_revision", IntegerValue(static_cast<std::int64_t>(revision))},
-                                    {"held_node_indices", indices(held)},
-                                    {"stopping_node_indices", indices(stopping)},
-                                    {"faulted_node_indices", indices(faulted)},
-                                    {"ready_node_indices", indices(ready)},
-                                    {"program_held_nodes", CanonicalValue(std::move(pairs))}})},
+    Object scope{{"hold_revision", IntegerValue(static_cast<std::int64_t>(revision))},
+                 {"held_node_indices", indices(held)},
+                 {"stopping_node_indices", indices(stopping)},
+                 {"faulted_node_indices", indices(faulted)},
+                 {"ready_node_indices", indices(ready)},
+                 {"program_held_nodes", CanonicalValue(std::move(pairs))}};
+    if (!ending.empty())
+      scope.emplace_back("ending_node_indices", indices(ending));
+    PostFact(engine, "run_scope", {{"program_run_id", IntegerValue(7)}},
+                    {{"scope", CanonicalValue(std::move(scope))},
                      {"program_run_hold", Obj({{"frozen", Text(frozen)}})},
                      // The newest Stop event (F3; OD-455's one save per event).
                      {"last_stop_event_id",
@@ -396,21 +506,23 @@ struct OwnerRig {
                   const bool pending = false, const std::int64_t stop_event = 3,
                   const std::string &effect = "effect_settled",
                   const std::string &participant_state = "",
-                  const std::optional<bool> resident = std::nullopt) {
+                  const std::optional<bool> resident = std::nullopt,
+                  const std::string &pending_reason = "terminal_cleanup_pending") {
     Object participant{{"state", Text(participant_state.empty() ? state : participant_state)},
                        {"resources", CanonicalValue(CanonicalValue::Array{Text("arm")})}};
     if (!pending)
-      participant.emplace_back("terminal_fact", Obj({{"kind", Text("stopped")}, {"effect", Text(effect)}}));
+      participant.emplace_back("terminal_fact", Obj({{"kind", Text("preempted_by_addressed_stop")}, {"effect", Text(effect)}}));
     Object recovery_assessment{
         {"recovery_class", Text(recovery_class)},
         {"status", Text(pending ? "waiting" : "action_required")},
-        {"reason_code", Text(pending ? "terminal_cleanup_pending" : "")},
-        {"execution_state", Text(state == "stopped" ? "Stopped" : state == "interrupted" ? "Interrupted" : "")},
+        {"reason_code", Text(pending ? pending_reason : "")},
         {"stop_event_id", IntegerValue(stop_event)},
         {"assessment_revision", IntegerValue(pending ? 1 : 2)},
         {"control_command_epoch", IntegerValue(1)},
         {"execution_id", IntegerValue(9)},
     };
+    if (state == "stopped" || state == "interrupted")
+      recovery_assessment.emplace_back("execution_state", Text(state == "stopped" ? "Stopped" : "Interrupted"));
     if (!pending && recovery_class == "ordinary_operator_stop")
       recovery_assessment.emplace_back(
           "allowed_actions", CanonicalValue(CanonicalValue::Array{Text("replan_from_stopped_state")}));
@@ -423,32 +535,65 @@ struct OwnerRig {
                  {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
                  {"recovery_assessment", CanonicalValue(std::move(recovery_assessment))},
                  {"recovery_participants", CanonicalValue(CanonicalValue::Array{})}};
-    if (resident.has_value())  // the host's `resident` (false in the last F4)
-      value.emplace_back("resident", CanonicalValue(*resident));
-    engine.PostFact(std::string(el::kFactOperationAssessment),
+    // The host's `resident` (a required member: true while the Kernel holds
+    // the operation, false in its last F4).
+    value.emplace_back("resident", CanonicalValue(resident.value_or(true)));
+    Accept(request);
+    PostFact(engine, "operation_assessment",
                     {{"request_id", IntegerValue(static_cast<std::int64_t>(request))}}, std::move(value));
     engine.Settle();
   }
 
+  /// The result of host request `request` (its arm's `value`), delivered
+  /// in this turn (not settled: more may arrive in the same turn).
+  void Arrive(const std::uint64_t request, Object value) {
+    const SentRequest *sent = engine.host.Find(request);
+    if (sent == nullptr) {
+      ADD_FAILURE() << "no host request " << request;
+      return;
+    }
+    no_accepted_owed.insert(request);  // ended: an accepted after it breaks a link rule
+    Deliver(engine.loop, CompleteResultFrame(LinkId::kExecutionHost, request, sent->arm, std::move(value)));
+  }
+  /// The `accepted` of host request `request`, once and only while it is
+  /// outstanding (the Kernel's order: accepted, then the operation's facts
+  /// and result; EventLoop::Admit refuses an F4 of an outstanding request
+  /// before it, and an accepted after its result). Every F4 this rig pushes
+  /// accepts first; a test that pushes its own F4 calls this before it.
+  void Accept(const std::uint64_t request) {
+    if (!no_accepted_owed.insert(request).second)
+      return;
+    const SentRequest *sent = engine.host.Find(request);
+    if (sent == nullptr) {
+      ADD_FAILURE() << "no host request " << request;
+      return;
+    }
+    Deliver(engine.loop, CompleteAcceptedFrame(RequestRef{LinkId::kExecutionHost, request}, sent->arm));
+  }
+  /// Requests accepted or ended through this rig.
+  std::set<std::uint64_t> no_accepted_owed;
   void Result(const std::uint64_t request, Object value) {
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = request;
-    result.outcome = std::move(value);
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    Arrive(request, std::move(value));
     engine.Settle();
   }
   void Refuse(const std::uint64_t request, const std::string &code) {
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = request;
-    result.outcome = el::LinkError{code, "refused", {}, "kernel"};
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    no_accepted_owed.insert(request);
+    Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, request, code));
     engine.Settle();
   }
 
+  [[nodiscard]] static RunCommandKind RunCommandKindOf(const std::string_view kind) {
+    for (const RunCommandKind each : {RunCommandKind::kResumeMotion, RunCommandKind::kStartMotion, RunCommandKind::kResumeHalt,
+                                      RunCommandKind::kApplyRecoveryAction, RunCommandKind::kManualResult,
+                                      RunCommandKind::kWriteRuntimeBlackboard, RunCommandKind::kResetRuntimeBlackboard,
+                                      RunCommandKind::kPrepareManualHandover})
+      if (RunCommandKindName(each) == kind)
+        return each;
+    ADD_FAILURE() << "not a run command: " << kind;
+    return RunCommandKind::kResumeMotion;
+  }
   void Command(const std::uint64_t row, const std::string &kind, Object members) {
-    owner->Post(RunCommand{row, kind, std::move(members)});
+    owner->Post(RunCommand{row, RunCommandKindOf(kind), TypedRunRequest(kind, members, &groups)});
     engine.Settle();
   }
 
@@ -460,11 +605,54 @@ struct OwnerRig {
     engine.Settle();
   }
   std::set<std::uint64_t> answered;
-
-  [[nodiscard]] std::size_t RecordedFor(const std::string &node) const {
-    return static_cast<std::size_t>(std::count_if(owner->recorded().begin(), owner->recorded().end(),
-                                                  [&](const RecordedStop &r) { return r.node_instance_id == node; }));
+  /// The urgent socket acknowledges each pause Stop before the next one is
+  /// sent. Take a fresh view after each acknowledgment, which can send it.
+  void AcceptPauseStops() {
+    for (bool more = true; more;) {
+      more = false;
+      for (const auto *stop : Sent("stop_program_selection")) {
+        if (!accepted_pause_stops.insert(stop->request_id).second)
+          continue;
+        ASSERT_TRUE(stop->urgent_seq.has_value());
+        const auto seq = *stop->urgent_seq;
+        ASSERT_TRUE(engine.loop.UrgentAccepted(seq));
+        more = true;
+        break;
+      }
+    }
   }
+
+  /// Complete containment on L1 after the independent urgent acknowledgment.
+  void AnswerPauseStops() {
+    AcceptPauseStops();
+    std::vector<std::uint64_t> requests;
+    for (const auto *stop : Sent("stop_program_selection"))
+      if (answered.insert(stop->request_id).second)
+        requests.push_back(stop->request_id);
+    for (const auto request : requests)
+      engine.Answer(request);
+    engine.Settle();
+  }
+
+  std::set<std::uint64_t> accepted_pause_stops;
+
+  /// Answers the Mock pause in flight (OD-497 (29c): one at a time; its
+  /// answer may send the latest snapshot, answered too).
+  void AnswerMockPauses() {
+    for (bool more = true; more;) {
+      more = false;
+      for (const auto *pause : Sent("set_mock_io_run_paused"))
+        if (answered.insert(pause->request_id).second) {
+          engine.Answer(pause->request_id);
+          engine.Settle();
+          more = true;
+          break;  // its answer may send the next: the list is read again
+        }
+    }
+  }
+
+  /// The node's recorded Stop hold (E12), nullptr while it holds none.
+  [[nodiscard]] const RecordedStop *Hold(const std::string &node) const { return owner->HoldOf(node); }
 
   /// S2.8: a failure hold of `node` (pause-for-operator) whose operation
   /// the owner can recover: F4 of the failed operation (a local failure
@@ -474,8 +662,9 @@ struct OwnerRig {
                               const bool eligible_close = true) {
     const std::uint64_t submit = Submit(node);
     const auto id = IntegerValue(static_cast<std::int64_t>(submit));
-    engine.PostFact(
-        std::string(el::kFactOperationAssessment), {{"request_id", id}},
+    Accept(submit);
+    PostFact(engine,
+        "operation_assessment", {{"request_id", id}},
         {{"operation", Obj({{"state", Text("failed")},
                             {"stop_event_id", IntegerValue(0)},
                             {"operation_id", id},
@@ -484,10 +673,10 @@ struct OwnerRig {
                                                  {{"state", Text("failed")},
                                                   {"resources", CanonicalValue(CanonicalValue::Array{Text("arm")})},
                                                   {"terminal_fact", Obj({{"kind", Text("local_failure")},
-                                                                         {"effect", Text("known_no_effect")}})}})})}})},
+                                                                         {"effect", Text("no_effect")}})}})})}})},
          {"operation_id", id},
          {"recovery_assessment",
-          Obj({{"recovery_class", Text("planning_failed")},
+          Obj({{"recovery_class", Text("none")},
                {"status", Text("action_required")},
                {"execution_state", Text("Failed")},
                {"eligible_close", CanonicalValue(eligible_close)},
@@ -495,11 +684,11 @@ struct OwnerRig {
                {"control_command_epoch", IntegerValue(1)},
                {"execution_id", IntegerValue(9)},
                {"allowed_actions", CanonicalValue(std::move(allowed))}})},
-         {"recovery_participants", CanonicalValue(CanonicalValue::Array{})}});
+         {"recovery_participants", CanonicalValue(CanonicalValue::Array{})},
+         {"resident", CanonicalValue(true)}});
     engine.Settle();
     Result(submit, {{"outcome", Text("failed")},
-                    {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no path")},
-                                            {"details", Obj({})}})}});
+                    {"terminal_error", Obj({{"code", Text("planning_failed")}, {"details", Obj({})}})}});
     for (const auto *stop : Sent("stop_program_selection"))
       if (answered.insert(stop->request_id).second)
         engine.Answer(stop->request_id);
@@ -511,19 +700,14 @@ struct OwnerRig {
   /// pause-for-operator policy is its own failure hold (R4, OD-411 (7); O18,
   /// OD-414 (2)), as the runner held two failures at once. Each pause's Stop
   /// is then answered (its containment confirmed).
-  void FailTogether(const std::vector<std::string> &nodes, const std::string &code = "planning_no_feasible_plan") {
+  void FailTogether(const std::vector<std::string> &nodes, const std::string &code = "planning_no_feasible_plan",
+                    const Object &details = {}) {
     for (const auto &node : nodes) {
-      el::Result result;
-      result.seq = ++engine.seq;
-      result.request_id = Submit(node);
-      result.outcome = el::LinkError{code, "refused", {}, "kernel"};
-      engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+      no_accepted_owed.insert(Submit(node));
+      Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, Submit(node), code, details));
     }
     engine.Settle();
-    for (const auto *stop : Sent("stop_program_selection"))
-      if (answered.insert(stop->request_id).second)
-        engine.Answer(stop->request_id);
-    engine.Settle();
+    AnswerPauseStops();
   }
 
   /// An operator Stop of `nodes`, settled (F3 held+stopping, F4 stopped, the
@@ -537,7 +721,7 @@ struct OwnerRig {
     Scope(nodes, {}, revision);
   }
 
-  /// D4 (INDUSTRIAL_EXECUTION_MODEL.md:468): settles a parent-ended motion's
+  /// D4: settles a parent-ended motion's
   /// interruption by delivering its real F4 `operation_assessment`
   /// (`execution_state: "Stopped"`, `status: "action_required"`,
   /// `eligible_close: true`) and answering the resulting `close_operation`.
@@ -545,8 +729,9 @@ struct OwnerRig {
     const std::uint64_t id = Submit(node);
     const CanonicalValue id_val = IntegerValue(static_cast<std::int64_t>(id));
     const std::size_t closes_before = Sent("apply_operation_recovery").size();
-    engine.PostFact(
-        std::string(el::kFactOperationAssessment), {{"request_id", id_val}},
+    Accept(id);
+    PostFact(engine,
+        "operation_assessment", {{"request_id", id_val}},
         {{"operation_id", id_val},
          {"resident", CanonicalValue(true)},
          {"operation",
@@ -579,6 +764,9 @@ struct OwnerRig {
   /// The run's node ids in capture order (F3's indices): kNodes, and
   /// `free_move` with that option (S2.8).
   std::vector<std::string> nodes{kNodes};
+  /// The run's motion groups (a test's `group_id` `all`, as the run owner's
+  /// own Resume names them).
+  TestGroups groups;
 };
 
 }  // namespace

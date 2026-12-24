@@ -20,6 +20,18 @@ they are not duplicated in this deployment repository.
 - Public issues and PRs describe behavior without exposing private document
   contents or paths.
 
+## Developer Certificate of Origin
+
+Every commit in a contribution must carry a DCO sign-off: a
+`Signed-off-by: Your Name <your.email@example.com>` line, added by
+`git commit -s`. With it you certify the
+[Developer Certificate of Origin 1.1](https://developercertificate.org/):
+you wrote the change, or have the right to submit it under the project's
+licence. Use your real name and an email you can be reached at. Pull requests
+with a commit that lacks the sign-off are not merged; add it with
+`git commit --amend -s` or `git rebase --signoff dev` and force-push the branch.
+Maintainer commits are also signed off, and are cryptographically signed.
+
 ## Validation and review
 
 Use the repository's checked-in CI and build/test scripts for affected checks.
@@ -54,7 +66,8 @@ GitHub Actions runs in two tiers. Superseded runs on the same ref are cancelled.
   filters so unrelated changes skip jobs, about 10–12 min per job:
   `bash-syntax`, `version-sync`, `private-spec-boundary`, `generated-checks`
   (error catalog, `scripts/regen.py --check`), `frontend-build`
-  (`tsc -b --force`, vitest, bundle), `python-tests` (one parallel job per
+  (`scripts/frontend-check.sh` in the reference ROS image: generated link
+  TypeScript, `tsc -b --force`, vitest, bundle), `python-tests` (one parallel job per
   package, `pytest -n auto` where tests are independent) and `cpp-unit`
   (ROS-free C++ packages, Release; `manyforge_core` is built once and its
   tests run in four shards). `python-tests` and `cpp-unit` also run nightly on
@@ -78,6 +91,9 @@ GitHub Actions runs in two tiers. Superseded runs on the same ref are cancelled.
   (`test-all.sh ros` and `ros-e2e`) in that image on the same commit; it never
   builds the image and does not run nightly on `dev`. Between releases, run the
   same suites locally (`local-ci`, below).
+- **Release candidate image:** `manyforge-image` also runs by hand on `dev`
+  (`gh workflow run manyforge-image.yml --ref dev`) and publishes
+  `manyforge:dev-<12-char sha>`; see [Release candidate image](#release-candidate-image).
 - **`local-ci`** runs every lane, including the ROS integration and e2e
   suites, in the development containers on a self-hosted runner labelled
   `manyforge-local`. It starts on release tags and on demand only, never on
@@ -115,15 +131,18 @@ without explicit authorization.
 3. Check the companion pins: the xArm driver fork commit
    (`XARM_SOURCE_COMMIT` in `Dockerfile.ros-lyrical-full`, the same commit in
    `manyforge_xarm_control/vendor/driver.yaml`) is on the fork's
-   `lyrical-no-gazebo` branch. For `v0.4.2`:
+   `lyrical-no-gazebo` branch. For `v0.5.0`:
    `3654c9afef9c51c3bd6723d65ccecca166bc38b0`.
-4. Run the applicable gates, squash-merge `dev` into `main` and tag
-   `vX.Y.Z` (for this release `v0.4.2`; `v0.4.1` is `main` at `15609ff5`,
+4. Build a release candidate and run the gates on it (below), then squash-merge
+   `dev` into `main` and tag
+   `vX.Y.Z` (for this release `v0.5.0`; `v0.4.2` is `main` at `c901004b`,
+   `v0.4.1` is `main` at `15609ff5`,
    `v0.4.0` is `main` at `805df228`,
    `v0.3.1` is `main` at `9e7f528f`,
    `v0.3.0` is `main` at `3fc751bc`,
    `v0.2.1` is `main` at `34bb5f4a`, `v0.2.0` is `main` at `3cc3e5d5`,
    `v0.1.0` is `main` at `8ae05265`).
+   The release tag is set only after the gates pass.
 5. Pushing the tag publishes the images; there is no manual image step. The
    `ros-image` workflow runs on the tag and publishes
    `ghcr.io/pastoriomarco/manyforge-ros:<VERSION>`, the image
@@ -141,6 +160,30 @@ without explicit authorization.
    with `gh workflow run site.yml --ref main`.
 6. Tag the maintainer's private specification repository with the same `vX.Y.Z`
    at the commit that matches the release.
+
+### Release candidate image
+
+Gates that need the complete image (x86 acceptance, the IPC jitter test) run on
+a candidate built from `dev`, before any release tag exists:
+
+1. Push the commit to `dev` and wait for `ros-image` to publish the reference
+   ROS image for it (`manyforge-ros:inputs-<hash>`; a commit that leaves the
+   ROS image inputs unchanged reuses the existing one).
+2. Start the build: `gh workflow run manyforge-image.yml --ref dev`. It builds
+   the dispatched `dev` commit on amd64 and arm64, FROM that commit's ROS image
+   (it fails with a message if that image is not published yet; it never builds
+   ROS). Only `dev` and release tags are accepted; any other branch is refused.
+3. It publishes `ghcr.io/pastoriomarco/manyforge:dev-<12-char commit sha>` and
+   `ghcr.io/pastoriomarco/manyforge-handeye:dev-<12-char commit sha>` as runtime
+   image tags, never `<VERSION>` or `latest` (it also refreshes the shared
+   `ccache-v1-<arch>` compiler cache tags). The run summary shows the exact
+   tag and digest.
+4. Pull it on the test machine, on x86 or arm64 (Docker picks the platform):
+   `docker pull ghcr.io/pastoriomarco/manyforge:dev-<12-char sha>`.
+5. Run the gates on that image. When they pass, squash-merge `dev` into `main`
+   and put the release tag on the `main` commit whose tree matches the tested
+   candidate (compare trees, not commit SHAs: `git rev-parse <commit>^{tree}`);
+   the tag build publishes `<VERSION>`.
 
 ## Reporting issues
 

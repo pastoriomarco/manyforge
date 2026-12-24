@@ -5,6 +5,7 @@ export type { ProgramPoseFrame };
 /** Frame facts supplied by the captured Deployment/model catalog. */
 export interface FrameScope {
   program: Pick<ProgramDocument, 'scene'>;
+  /** Omitted until the Draft is validated: component frames are then unchecked, not invalid. */
   frames?: readonly ProgramFrameReference[];
   bodies?: readonly ProgramCollisionBodyReference[];
   unavailableFrames?: readonly { reference: ProgramFrameReference; reason: string }[];
@@ -95,6 +96,11 @@ export function programFrameChoices(scope: FrameScope): ProgramFrameChoice[] {
   if (scope.allowedFrames === undefined) return choices;
   const allowed = new Set(scope.allowedFrames.map(frameKey));
   return choices.filter((choice) => allowed.has(choice.key));
+}
+
+/** A component frame whose facts are not captured yet (Draft not validated): shown unchecked. */
+export function frameUnchecked(scope: FrameScope, frame: ProgramPoseFrame | null): boolean {
+  return scope.frames === undefined && frame?.kind === 'target_frame';
 }
 
 export interface FrameOffer {

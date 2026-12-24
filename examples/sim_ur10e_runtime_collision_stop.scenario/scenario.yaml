@@ -6,14 +6,14 @@
   },
   "description": "Isaac Sim UR10e light scene that triggers a runtime collision. Execute the Program to see the motion stop on the collision and the Stop recorded.",
   "members": {
-    "deployment.yaml": "sha256:d783d9176a22657837ca51b3244135a7595e8dff2cd61210d41b2f3cd2ed7f09",
-    "program.yaml": "sha256:c5ad33c91aedaec4a8804090441bdcbff32e3f9ccad967bb8db3e3644946c750"
+    "deployment.yaml": "sha256:4c1202650f4b438568abaefc112fd61d68df51b5721179f1bb76525cd6f6609e",
+    "program.yaml": "sha256:93da15ae2cb801a5715b2d03b21d30a5dd119ab32b8918fcbf3f8a405c376a63"
   },
   "name": "sim_ur10e_runtime_collision_stop",
   "saved_status": {
-    "checked_content_digest": "sha256:59db540d2dee88caa1ed68b8dc137a4ee6323907b9e7be5ef0e6224a62849958",
+    "checked_content_digest": "sha256:6e124ecd493a8786caa20210f265afb2f5cbbd10906d545ad50e67fb0d90f953",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "sim_ur10e_runtime_collision_stop",
   "source_snapshot": {
@@ -123,7 +123,7 @@
         "source_id": "component:robotiq_2f_140:srdf"
       },
       {
-        "content_digest": "sha256:cd275c8c8b4a8521eea39c793abc79710598cd22724be04f07c80b58eaba8808",
+        "content_digest": "sha256:e1f69bc005c89339fbe983ccfad7720a36625514902d636a8237a2b28b9d752d",
         "source_id": "component:robotiq_2f_140:urdf"
       }
     ],

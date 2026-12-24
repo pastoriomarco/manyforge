@@ -51,6 +51,7 @@ import {
   stringArrayAt,
   stringAt,
 } from './shared';
+import { parseTypedError } from './components';
 import { parseApiErrorDto, runtimeScaleControlStatusAt } from './programRuntime';
 
 /** `StopKind` tokens (contract §5.1): the requested and the applied level of a Stop event. */
@@ -777,7 +778,7 @@ export function parseExecutionIdentity(value: unknown): ExecutionIdentity {
   );
   if (
     stringAt(envelope.api_version, 'executionIdentity.api_version')
-      !== 'manyforge.execution_command_response.v7'
+      !== 'manyforge.execution_command_response.v8'
     || booleanAt(envelope.ok, 'executionIdentity.ok') !== true
     || stringAt(envelope.command, 'executionIdentity.command') !== 'identity'
   ) {
@@ -798,7 +799,7 @@ export function parseExecutionControlStatus(
   );
   if (
     stringAt(targetsEnvelope.api_version, 'executionTargets.api_version')
-      !== 'manyforge.execution_command_response.v7'
+      !== 'manyforge.execution_command_response.v8'
     || booleanAt(targetsEnvelope.ok, 'executionTargets.ok') !== true
     || stringAt(targetsEnvelope.command, 'executionTargets.command') !== 'targets'
   ) {
@@ -812,7 +813,7 @@ export function parseExecutionControlStatus(
   );
   if (
     stringAt(controlEnvelope.api_version, 'executionControlState.api_version')
-      !== 'manyforge.execution_command_response.v7'
+      !== 'manyforge.execution_command_response.v8'
     || booleanAt(controlEnvelope.ok, 'executionControlState.ok') !== true
     || stringAt(controlEnvelope.command, 'executionControlState.command')
       !== 'control_state'
@@ -982,10 +983,7 @@ export function parseExecutionControlStatus(
           // owner's error when it cannot read the target's Stop metadata.
           // That is a fact about this target, never a malformed snapshot.
           if (command.stop_response === null) {
-            const error = objectAt(command.stop_response_error, `${targetPath}.command.stop_response_error`);
-            allowedKeysAt(error, ['code', 'message'], ['details'], `${targetPath}.command.stop_response_error`);
-            stringAt(error.code, `${targetPath}.command.stop_response_error.code`);
-            stringAt(error.message, `${targetPath}.command.stop_response_error.message`);
+            parseTypedError(command.stop_response_error, `${targetPath}.command.stop_response_error`);
           } else if (command.stop_response_error !== undefined) {
             return fail(`${targetPath}.command.stop_response_error`, 'present only without a Stop response');
           } else if (command.stop_response !== undefined) {
@@ -1087,7 +1085,7 @@ export function parseExecutionControlStatus(
     );
   }
   const status = normalizedOwnerStatusAt({
-    api_version: 'manyforge.execution_command_response.v7',
+    api_version: 'manyforge.execution_command_response.v8',
     command: 'status',
     ok: true,
     status: {
@@ -1158,12 +1156,13 @@ export function targetStopResponseAt(value: unknown, path: string): TargetStopRe
   const stages = boundedArrayAt(record.stages, `${path}.stages`, 16).map((item, index) => {
     const stagePath = `${path}.stages[${index}]`;
     const stage = objectAt(item, stagePath);
-    exactKeysAt(stage, ['command_kind', 'stage_id', 'stage_kind'], stagePath);
+    exactKeysAt(stage, ['command_kind', 'entry', 'stage_id', 'stage_kind'], stagePath);
     const field = (key: string) => {
       const entry = stringAt(stage[key], `${stagePath}.${key}`);
       return entry === '' ? fail(`${stagePath}.${key}`, 'nonempty text') : entry;
     };
-    return { stageId: field('stage_id'), stageKind: field('stage_kind'), commandKind: field('command_kind') };
+    return { stageId: field('stage_id'), stageKind: field('stage_kind'), commandKind: field('command_kind'),
+      entry: booleanAt(stage.entry, `${stagePath}.entry`) };
   });
   if (stages.length === 0) return fail(`${path}.stages`, 'at least one qualified stage');
   if (new Set(stages.map((stage) => stage.stageId)).size !== stages.length) {
@@ -1663,7 +1662,7 @@ export function parseExecutionOwnerStatus(value: unknown): ExecutionOwnerStatus 
   exactKeysAt(envelope, ['api_version', 'command', 'ok', 'status'], 'executionStatus');
   if (
     stringAt(envelope.api_version, 'executionStatus.api_version')
-      !== 'manyforge.execution_command_response.v7'
+      !== 'manyforge.execution_command_response.v8'
     || booleanAt(envelope.ok, 'executionStatus.ok') !== true
     || stringAt(envelope.command, 'executionStatus.command') !== 'status'
   ) {
@@ -1692,13 +1691,13 @@ export function parseExecutionOwnerStatus(value: unknown): ExecutionOwnerStatus 
       integerAt(row.periods_skipped, `${path}.periods_skipped`);
     });
   return parseExecutionControlStatus({
-    api_version: 'manyforge.execution_command_response.v7',
+    api_version: 'manyforge.execution_command_response.v8',
     command: 'targets',
     identity: status.identity,
     ok: true,
     targets: status.targets,
   }, {
-    api_version: 'manyforge.execution_command_response.v7',
+    api_version: 'manyforge.execution_command_response.v8',
     command: 'control_state',
     control_state: status.control_state,
     identity: status.identity,
@@ -1989,10 +1988,13 @@ function motionPreviewResolvedTcpAt(
 export function parseManualControlAvailability(value: unknown): ManualControlAvailability {
   const path = 'manualControlAvailability';
   const envelope = objectAt(value, path);
+  // Headless adds the application start and the request key's display form.
   exactKeysAt(envelope, ['api_version', 'command', 'ok', 'request_key',
-    'intent_digest', 'availability', 'manual_handover'], path);
+    'intent_digest', 'availability', 'manual_handover', 'application_start_id', 'display'], path);
+  nonEmptyStringAt(envelope.application_start_id, `${path}.application_start_id`);
+  nonEmptyStringAt(envelope.display, `${path}.display`);
   if (!isRequestKey(envelope.request_key)) return fail(`${path}.request_key`, '32 lowercase hex characters');
-  if (envelope.api_version !== 'manyforge.execution_command_response.v7'
+  if (envelope.api_version !== 'manyforge.execution_command_response.v8'
     || envelope.command !== 'read_manual_handover' || envelope.ok !== true) {
     return fail(path, 'a successful manual availability response');
   }
@@ -2077,11 +2079,8 @@ export function parseProgramNodeCorrectionPreview(
   let unavailableReason: ProgramNodeCorrectionPreview['unavailableReason'] = null;
   if (record.unavailable_reason !== null) {
     const reason = objectAt(record.unavailable_reason, `${path}.unavailable_reason`);
-    exactKeysAt(reason, ['code', 'message'], `${path}.unavailable_reason`);
-    unavailableReason = {
-      code: nonEmptyStringAt(reason.code, `${path}.unavailable_reason.code`),
-      message: stringAt(reason.message, `${path}.unavailable_reason.message`),
-    };
+    exactKeysAt(reason, ['error'], `${path}.unavailable_reason`);
+    unavailableReason = parseTypedError(reason.error, `${path}.unavailable_reason.error`);
   }
   const previewCheck = nullableStringAt(record.preview_check, `${path}.preview_check`);
   if (previewCheck !== null && previewCheck !== 'trajectory_planned_and_collision_validated') {
@@ -2688,17 +2687,11 @@ export function parseOperationObservation(value: unknown): OperationObservation 
       'within [0, 1]',
     );
   }
-  let terminalError: string | null = null;
-  if (participant.terminal_error !== null) {
-    const error = objectAt(
-      participant.terminal_error,
-      'operationObservation.operation.participants[0].terminal_error',
-    );
-    terminalError = stringAt(
-      error.message,
-      'operationObservation.operation.participants[0].terminal_error.message',
-    );
-  }
+  // shared.fbs OperationState participant `terminal_error`: a LinkError (no text).
+  const terminalError = participant.terminal_error === null ? null : parseTypedError(
+    participant.terminal_error,
+    'operationObservation.operation.participants[0].terminal_error',
+  );
   const revision = integerAt(
     operation.operation_revision,
     'operationObservation.operation.operation_revision',

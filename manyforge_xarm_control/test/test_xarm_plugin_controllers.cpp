@@ -136,7 +136,7 @@ private:
 /// controller manager whose `switch_controller` answers when the test says.
 struct World final {
   explicit World(std::shared_ptr<std::atomic<bool>> gate = nullptr)
-      : ns(unique_namespace()), controller_manager(ns + "/controller_manager") {
+      : ns(unique_namespace()), controller_manager(ns + "/controller_manager_g1") {
     host_node = std::make_shared<rclcpp::Node>("xarm_plugin_controllers_host");
     plugin_node = std::make_shared<rclcpp::Node>("xarm_plugin_controllers_plugin");
     manager_node = std::make_shared<rclcpp::Node>("xarm_plugin_controllers_manager");
@@ -145,9 +145,11 @@ struct World final {
                            [](std::shared_ptr<void> entity) { return entity; }, {}, {},
                            std::move(gate)};
     }
-    stand_in = std::make_unique<XArmPluginControllers>(*host_node, ns + "/xarm",
-                                                       controller_manager,
-                                                       owner ? &*owner : nullptr);
+    // The connection's client of its running controller manager.
+    switch_client = host_node->create_client<SwitchController>(controller_manager +
+                                                               "/switch_controller");
+    stand_in = std::make_unique<XArmPluginControllers>(
+        *host_node, ns + "/xarm", [this] { return switch_client; }, owner ? &*owner : nullptr);
     manager = manager_node->create_service<SwitchController>(
         controller_manager + "/switch_controller",
         [this](const std::shared_ptr<rclcpp::Service<SwitchController>> service,
@@ -162,6 +164,8 @@ struct World final {
     executor.add_node(manager_node);
     executor.add_node(plugin_node);
     spinner = std::thread([this] { executor.spin(); });
+    // cancel() before spin() has started is overwritten by spin().
+    while (!executor.is_spinning()) std::this_thread::yield();
   }
 
   ~World() {
@@ -186,6 +190,7 @@ struct World final {
 
   std::string ns;
   std::string controller_manager;
+  rclcpp::Client<SwitchController>::SharedPtr switch_client;
   rclcpp::Node::SharedPtr host_node;
   rclcpp::Node::SharedPtr plugin_node;
   rclcpp::Node::SharedPtr manager_node;
@@ -253,7 +258,7 @@ TEST(XArmPluginControllers, DeactivateIsOneBestEffortRequestAnsweredLater) {
                   ->create_client<SwitchController>(world.controller_manager +
                                                     "/switch_controller")
                   ->wait_for_service(10s));
-  // Its own client discovers the service on the same graph.
+  // The connection's client discovers the service on the same graph.
   const auto discovery = std::chrono::steady_clock::now() + 10s;
   std::promise<void> answered;
   auto answered_future = answered.get_future();
@@ -278,14 +283,33 @@ TEST(XArmPluginControllers, DeactivateIsOneBestEffortRequestAnsweredLater) {
   EXPECT_EQ(answered_future.wait_for(10s), std::future_status::ready);
 }
 
-// Without a discovered controller manager nothing is sent.
+// Without a discovered controller manager, or without a running one, nothing
+// is sent.
 TEST(XArmPluginControllers, NothingIsSentToAnUndiscoveredControllerManager) {
   auto node = std::make_shared<rclcpp::Node>("xarm_plugin_controllers_alone");
+  const auto undiscovered = node->create_client<SwitchController>(
+      unique_namespace() + "/controller_manager_g1/switch_controller");
   XArmPluginControllers alone(*node, unique_namespace() + "/xarm",
-                              unique_namespace() + "/controller_manager");
+                              [undiscovered] { return undiscovered; });
   bool answered = false;
   EXPECT_FALSE(alone.Deactivate({"lite6_traj_controller"}, [&answered] { answered = true; }));
+  XArmPluginControllers none(*node, unique_namespace() + "/xarm",
+                             [] { return rclcpp::Client<SwitchController>::SharedPtr{}; });
+  EXPECT_FALSE(none.Deactivate({"lite6_traj_controller"}, [&answered] { answered = true; }));
   EXPECT_FALSE(answered);
+}
+
+// Each Deactivate asks for the running manager's client: after a restart of
+// the launch (a new manager name) it goes to the new manager, never the old.
+TEST(XArmPluginControllers, DeactivateFollowsTheRunningControllerManager) {
+  World world;
+  const auto old_client = world.switch_client;
+  world.switch_client = world.host_node->create_client<SwitchController>(
+      world.ns + "/controller_manager_g2/switch_controller");
+  ASSERT_TRUE(old_client->wait_for_service(10s));
+  // The old manager is still listed; the new one is not up: nothing is sent.
+  EXPECT_FALSE(world.stand_in->Deactivate({"lite6_traj_controller"}, [] {}));
+  EXPECT_TRUE(world.Requests().empty());
 }
 
 } // namespace

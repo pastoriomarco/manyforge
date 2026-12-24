@@ -22,7 +22,7 @@ TEST(V3IoReferenceTransport, ActiveTcpMirrorWritesExactComponentAndTarget) {
   auto store = OpenStore(Program({Key(ActiveTcpKey("robot_a", "arm"), "tcp_entry", KeyAccess::kRead),
                                   Key(ActiveTcpKey("robot_b", "arm"), "tcp_entry", KeyAccess::kRead)}));
   bool declared = false;
-  const auto written = store->WriteActiveTcp("robot_a", "arm", std::nullopt, declared);
+  const auto written = store->WriteActiveTcp("robot_a", "arm", nullptr, declared);
   EXPECT_TRUE(std::holds_alternative<InputWrite>(written));
   EXPECT_TRUE(declared);
 }

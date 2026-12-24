@@ -17,14 +17,14 @@ public:
                 std::int64_t) const override {
     ++reads;
     return core::Result<core::ObservedStateSnapshotDTO>::Err(
-        {"unexpected_read", "", {}});
+        core::MakeError("unexpected_read"));
   }
   core::Result<core::ObservedStatePublicationDTO>
   publication(const core::ControlBindingId &,
               const core::ControlBindingRevision &) const override {
     ++reads;
     return core::Result<core::ObservedStatePublicationDTO>::Err(
-        {"unexpected_read", "", {}});
+        core::MakeError("unexpected_read"));
   }
   mutable unsigned reads{};
 };
@@ -192,7 +192,7 @@ private:
           {physical->provider_runtime_unit_id, epoch});
       auto sealed = core::verify_runtime_participant_binding(std::move(value));
       if (!sealed.ok())
-        throw std::runtime_error(sealed.error().message);
+        throw std::runtime_error(sealed.error().code);
       bindings.push_back(std::move(sealed.value()));
     }
     ids.push_back(component_id);
@@ -203,7 +203,7 @@ public:
   source(const core::RuntimeParticipantBinding &binding) const {
     auto query = core::make_observed_state_query_context(binding, 100);
     if (!query.ok())
-      throw std::runtime_error(query.error().message);
+      throw std::runtime_error(query.error().code);
     // Explicit test measured-source construction, independent of command
     // authority. Route/provider authentication belongs to the product owner.
     query.value().state_authority_class = core::StateAuthorityClass::kMeasured;
@@ -307,49 +307,57 @@ TEST(RetainedMeasuredRobotGeometry,
   fixture.bindings.erase(alias);
   ASSERT_EQ(fixture.bindings.size(), 2U);
   const auto result = fixture.qualify();
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_EQ(result.value().size(), 2U);
   EXPECT_EQ(result.value()[0].required_resources.size(), 6U);
   EXPECT_EQ(result.value()[1].required_resources.size(), 1U);
   const auto foreign_descriptor =
       fixture.qualify(std::array{unselected_source});
   ASSERT_FALSE(foreign_descriptor.ok());
-  EXPECT_EQ(foreign_descriptor.error().details.at("reason"),
-            "descriptor_geometry_binding_mismatch");
+  EXPECT_EQ(foreign_descriptor.error().reason,
+            core::ErrorReason::descriptor_geometry_binding_mismatch);
 
-  const auto reject = [&](auto mutate, const char *reason) {
+  const auto reject = [&](auto mutate, const core::ErrorReason reason) {
     auto bindings = fixture.bindings;
     auto value = bindings.back().value();
     mutate(value);
     auto sealed = core::verify_runtime_participant_binding(std::move(value));
-    ASSERT_TRUE(sealed.ok()) << sealed.error().message;
+    ASSERT_TRUE(sealed.ok()) << sealed.error().code;
     bindings.back() = std::move(sealed.value());
     const auto rejected = QualifyRetainedRobotMeasuredGeometry(
         fixture.map(), fixture.ids, bindings, {});
     ASSERT_FALSE(rejected.ok());
-    EXPECT_EQ(rejected.error().details.at("reason"), reason);
-    EXPECT_EQ(rejected.error().details.at("component_id"), bindings.back().value().controllable_component_id.value());
-    EXPECT_EQ(rejected.error().details.at("command_target_id"), bindings.back().value().command_target_id.value());
-    EXPECT_EQ(rejected.error().details.at("control_binding_id"), bindings.back().value().control_path->control_binding_id.value());
-    EXPECT_EQ(rejected.error().details.at("source_joint_name"), *bindings.back().value().resources.front().source_joint_name);
-    EXPECT_EQ(rejected.error().details.at("compiled_joint_name"), bindings.back().value().resources.front().compiled_resource_name);
+    EXPECT_EQ(rejected.error().reason, reason);
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsRobotJointT>(rejected.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->component_id,
+              bindings.back().value().controllable_component_id.value());
+    EXPECT_EQ(details->command_target_id,
+              bindings.back().value().command_target_id.value());
+    EXPECT_EQ(details->control_binding_id,
+              bindings.back().value().control_path->control_binding_id.value());
+    EXPECT_EQ(details->source_joint_name,
+              *bindings.back().value().resources.front().source_joint_name);
+    EXPECT_EQ(details->compiled_joint_name,
+              bindings.back().value().resources.front().compiled_resource_name);
   };
   reject(
       [](auto &value) {
         value.resources.front().source_joint_name = "foreign_joint";
       },
-      "physical_direct_coordinate_mismatch");
+      core::ErrorReason::physical_direct_coordinate_mismatch);
   reject(
       [](auto &value) {
         value.resources.front().resource_id =
             core::ResourceId("foreign.resource");
       },
-      "physical_direct_coordinate_mismatch");
+      core::ErrorReason::physical_direct_coordinate_mismatch);
   fixture.bindings.pop_back();
   const auto missing_tool = fixture.qualify();
   ASSERT_FALSE(missing_tool.ok());
-  EXPECT_EQ(missing_tool.error().details.at("reason"),
-            "physical_geometry_binding_missing");
+  EXPECT_EQ(missing_tool.error().reason,
+            core::ErrorReason::physical_geometry_binding_missing);
 }
 
 // Full-target qualification requires the existing Deployment-generated dual-robot
@@ -381,7 +389,7 @@ TEST(RetainedMeasuredRobotGeometry, DualRobotCellTenAliasesUseTwoPhysicalGroups)
   EXPECT_EQ(tool_aliases, 2U);
   EXPECT_EQ(owned_coordinates, 8U);
   const auto result = fixture.qualify();
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_EQ(result.value().size(), 2U);
   EXPECT_EQ(result.value()[0].required_resources.size(), 6U);
   EXPECT_EQ(result.value()[1].required_resources.size(), 1U);
@@ -390,8 +398,8 @@ TEST(RetainedMeasuredRobotGeometry, DualRobotCellTenAliasesUseTwoPhysicalGroups)
   fixture.bindings.pop_back();
   const auto missing_tool = fixture.qualify();
   ASSERT_FALSE(missing_tool.ok());
-  EXPECT_EQ(missing_tool.error().details.at("reason"),
-            "physical_geometry_binding_missing");
+  EXPECT_EQ(missing_tool.error().reason,
+            core::ErrorReason::physical_geometry_binding_missing);
 }
 
 TEST(RetainedMeasuredRobotGeometry,
@@ -413,7 +421,7 @@ TEST(RetainedMeasuredRobotGeometry,
   }
   ASSERT_TRUE(verified_mimic);
   const auto result = fixture.qualify(sources);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   // One requirement per component: the arm and its mounted tool.
   ASSERT_EQ(result.value().size(), 2U);
   const std::array<std::size_t, 2> resources{6U, 1U};
@@ -434,7 +442,7 @@ TEST(RetainedMeasuredRobotGeometry,
 TEST(RetainedMeasuredRobotGeometry, MissingTransportDoesNotRemoveToolOrRobot) {
   GeometryFixture fixture;
   const auto absent = fixture.qualify();
-  ASSERT_TRUE(absent.ok()) << absent.error().message;
+  ASSERT_TRUE(absent.ok()) << absent.error().code;
   ASSERT_EQ(absent.value().size(), 2U);
   const std::array<std::size_t, 2> resources{6U, 1U};
   for (std::size_t index = 0; index < resources.size(); ++index) {
@@ -454,8 +462,10 @@ TEST(RetainedMeasuredRobotGeometry, MissingTransportDoesNotRemoveToolOrRobot) {
   const core::ConfiguredRobotMeasuredStateInventory inventory(absent.value());
   const auto read = inventory.Read(100);
   ASSERT_FALSE(read.ok());
-  EXPECT_EQ(read.error().details.at("component_id"),
-            fixture.ids.front().value());
+  EXPECT_EQ(
+      core::DetailsOf<link::ErrorDetailsComponentReferenceT>(read.error())
+          ->component_id,
+      fixture.ids.front().value());
 
   const auto arm =
       std::find_if(fixture.bindings.begin(), fixture.bindings.end(),
@@ -465,7 +475,7 @@ TEST(RetainedMeasuredRobotGeometry, MissingTransportDoesNotRemoveToolOrRobot) {
   ASSERT_NE(arm, fixture.bindings.end());
   const std::array partial{fixture.source(*arm)};
   const auto nullable = fixture.qualify(partial);
-  ASSERT_TRUE(nullable.ok()) << nullable.error().message;
+  ASSERT_TRUE(nullable.ok()) << nullable.error().code;
   EXPECT_EQ(nullable.value().front().required_resources,
             absent.value().front().required_resources);
   ASSERT_EQ(nullable.value().front().sources.size(), 1U);
@@ -474,8 +484,10 @@ TEST(RetainedMeasuredRobotGeometry, MissingTransportDoesNotRemoveToolOrRobot) {
       nullable.value());
   const auto nullable_read = nullable_inventory.Read(100);
   ASSERT_FALSE(nullable_read.ok());
-  EXPECT_EQ(nullable_read.error().details.at("required_component_id"),
-            fixture.ids.front().value());
+  EXPECT_EQ(
+      core::DetailsOf<link::ErrorDetailsComponentReferenceT>(nullable_read.error())
+          ->component_id,
+      fixture.ids.front().value());
 }
 
 TEST(RetainedMeasuredRobotGeometry,
@@ -484,8 +496,8 @@ TEST(RetainedMeasuredRobotGeometry,
   fixture.bindings.pop_back();
   const auto result = fixture.qualify();
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"),
-            "physical_geometry_binding_missing");
+  EXPECT_EQ(result.error().reason,
+            core::ErrorReason::physical_geometry_binding_missing);
 }
 
 TEST(RetainedMeasuredRobotGeometry,
@@ -496,7 +508,7 @@ TEST(RetainedMeasuredRobotGeometry,
     auto value = original.value();
     mutate(value);
     auto sealed = core::verify_runtime_participant_binding(std::move(value));
-    ASSERT_TRUE(sealed.ok()) << sealed.error().message;
+    ASSERT_TRUE(sealed.ok()) << sealed.error().code;
     fixture.bindings.front() = std::move(sealed.value());
     EXPECT_FALSE(fixture.qualify().ok());
   };
@@ -551,10 +563,10 @@ TEST(RetainedMeasuredRobotGeometry,
       core::ControllableComponentId("nonrobot.component");
   unrelated.retained_bundle_id = core::RetainedBundleId("unrelated.bundle");
   auto sealed = core::verify_runtime_participant_binding(std::move(unrelated));
-  ASSERT_TRUE(sealed.ok()) << sealed.error().message;
+  ASSERT_TRUE(sealed.ok()) << sealed.error().code;
   fixture.bindings.push_back(std::move(sealed.value()));
   const auto result = fixture.qualify();
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_EQ(result.value().size(), original.value().size());
   for (std::size_t index = 0; index < result.value().size(); ++index) {
     EXPECT_EQ(result.value()[index].component_id,
@@ -575,7 +587,7 @@ TEST(RetainedMeasuredRobotGeometry, VettedPneumaticGeometryPreservesCompleteArmR
   ASSERT_TRUE(original.ok());
   const auto measured = QualifyRetainedRobotMeasuredGeometry(fixture.map(), fixture.ids,
       fixture.bindings, {}, pneumatic);
-  ASSERT_TRUE(measured.ok()) << measured.error().message;
+  ASSERT_TRUE(measured.ok()) << measured.error().code;
   // The display-only tool drops out whole; the arm keeps all its coordinates.
   ASSERT_EQ(original.value().size(), 2U);
   ASSERT_EQ(measured.value().size(), 1U);

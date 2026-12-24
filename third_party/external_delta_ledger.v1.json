@@ -287,7 +287,7 @@
       "identity": {
         "commit": "2a6b447e648b1a3337f10cbab995cda0c0a71d55",
         "source_content_sha256": "0c9037719c4b4b82d7f44f0fce846235248d8dc6f5cbe68b7e15a785c640d750",
-        "build_content_sha256": "656f331ca9c3f13d0b54e71cdecb029f7b1ba57969c1ebb9531807186b6dc52c",
+        "build_content_sha256": "b5c798026256172b14533606f91ff484ec7bd1394a428ea9b6a614b312358a4b",
         "git_archive_sha256": "24fca37e25bfd5c57a69b23777873ce62f1a2db8daba84f000b3e3801b3a8c92",
         "tree": "56319fede36b09817b343eefdf43215ee0173f95",
         "version": "0.8.0"
@@ -355,6 +355,24 @@
         "sha256": "12e2e0baacf7fa6291e6058a7cd0e680d9b7c1e29df791ac2695e3cb9517b9d7"
       },
       "role": "exact header-only K-D tree source of RoboPlan 0.8 RRT (>=2.0.1 required), linked privately; replaces RoboPlan's configure-time fetch"
+    },
+    {
+      "id": "flatbuffers_25_12_19_dependency",
+      "identity": {
+        "commit": "7e163021e59cca4f8e1e35a7c828b5c6b7915953",
+        "source_content_sha256": "1d0af8902d07e2ac4e4a53eddf444cb1b38e7e5550c77208ca024e0105d4dd03",
+        "build_content_sha256": "1d0af8902d07e2ac4e4a53eddf444cb1b38e7e5550c77208ca024e0105d4dd03",
+        "git_archive_sha256": "0b129a2f8c649c19600ef943ac8a2b9be13ab7c91a19645046b6896e1177a997",
+        "tree": "972544cfb52f07e3be930ddfae630e54968ba380",
+        "version": "25.12.19"
+      },
+      "source_url": "https://github.com/google/flatbuffers.git",
+      "license": {
+        "path": "LICENSE",
+        "spdx": "Apache-2.0",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "role": "the link schemas' format (OD-470): flatc at build time only (readers and verifiers of manyforge_link_schema), header-only runtime; installed under /opt/manyforge/flatbuffers-25.12.19"
     }
   ],
   "planning_capability_responsibility": [
@@ -1510,6 +1528,96 @@
         "selection": "submit_upstream_and_carry_until_released",
         "rationale": "RoboPlan 0.8 timeBounded limits the path speed from the commanded Cartesian maxima and the joint limits only; on a 10 mm arc at 0.15 m/s the lateral acceleration is 2.25 m/s^2 against 0.4. CartesianPlannerOptions offers no per-sample speed input, so the cap can only be added inside the per-sample speed loop, mirroring its joint-curvature term.",
         "upstream_dossier": "third_party/roboplan/upstream/roboplan-080-bounded-cartesian-curvature-speed-cap.md",
+        "dossier_fields": [
+          "exact_upstream_source",
+          "dependency_closure",
+          "minimal_reproduction",
+          "impact",
+          "smallest_patch",
+          "focused_regression",
+          "sanitizer_evidence",
+          "compatibility_risk",
+          "intended_upstream_contract",
+          "removal_predicate"
+        ]
+      }
+    },
+    {
+      "id": "roboplan_patch_0020_planner_stop_request",
+      "dependency": "RoboPlan",
+      "source_identity_refs": [
+        "roboplan_0_8_0_foundation"
+      ],
+      "local_sources": [
+        {
+          "kind": "repository_path",
+          "path": "third_party/roboplan/patches/0020-planner-stop-request.patch",
+          "sha256": "3170ac54bce6418e09cd74907084548b9777f70dc88b7befdd9951a2b9960855"
+        }
+      ],
+      "guarantee": "RoboPlan 0.8 RRT, PathShortcutter and SimpleIk accept an optional stop_requested callback, checked once per RRT planning iteration (beside the time limit) and tree-extension step, once per shortcut iteration, and before every IK try: RRT ends with an error, the shortcutter returns the path shortened so far, IK ends as on its timeout. Empty by default, so other callers are unchanged.",
+      "consuming_surfaces": [
+        "RoboPlan 0.8 RRT::planToAny, PathShortcutter::shortcut and SimpleIk::solveIk",
+        "ManyForge candidate worker cooperative cancel: the client's cancel word reaches RRT, shortcutting and pose-goal IK through RoboPlanCandidateControl::cancellation_requested (OD-603)"
+      ],
+      "owner_gate": "RoboPlan 0.8 upgrade; OD-603 cooperative planner cancel, gate (7) measurement",
+      "acceptance_evidence": [
+        "RoboPlanRRTTest.PlanningStopRequested, RoboPlanPathUtilsTest.testShortcutStopRequested and RoboPlanSimpleIkTest.StopRequestEndsTheRestarts carried in the patch (not yet run)",
+        "ManyForge candidate-computer and process-client cooperative-cancel rows (not yet run)",
+        "third_party/roboplan/patches.sha256 lists this patch in the 0.8 patch series; both production Dockerfiles check that manifest and apply it before verifying the recorded build-content digest of roboplan_0_8_0_foundation"
+      ],
+      "rollback_source": "Exact raw RoboPlan 0.8.0 roboplan_rrt, roboplan_core path_utils and roboplan_simple_ik; without the patch a running RRT, shortcut or IK restart loop cannot be stopped early, and a cancel must kill the worker process.",
+      "removal_condition": "Delete after an upstream release provides an equivalent stop condition for the three loops, and the RoboPlan stop tests, the candidate-computer cancellation rows and the process-client cooperative-cancel rows pass without it.",
+      "disposition": {
+        "state": "frozen",
+        "selection": "defer_to_owner_gate",
+        "rationale": "RoboPlan 0.8 RRT stops only on max_planning_time and max_nodes, the shortcutter only on its iteration counts, SimpleIk only on max_time and max_restarts; no caller hook exists, so the check can only be added inside the three loops, beside the existing limits. Carried locally and not offered upstream (maintainer, 2026-12-17); OD-603 gate (7) decides whether cooperative cancel stays.",
+        "upstream_dossier": "third_party/roboplan/upstream/roboplan-080-planner-stop-request.md",
+        "dossier_fields": [
+          "exact_upstream_source",
+          "dependency_closure",
+          "minimal_reproduction",
+          "impact",
+          "smallest_patch",
+          "focused_regression",
+          "sanitizer_evidence",
+          "compatibility_risk",
+          "intended_upstream_contract",
+          "removal_predicate"
+        ]
+      }
+    },
+    {
+      "id": "roboplan_patch_0021_bounded_cartesian_consistent_samples",
+      "dependency": "RoboPlan",
+      "source_identity_refs": [
+        "roboplan_0_8_0_foundation"
+      ],
+      "local_sources": [
+        {
+          "kind": "repository_path",
+          "path": "third_party/roboplan/patches/0021-bounded-cartesian-consistent-samples.patch",
+          "sha256": "d9314dde375e6fcbfeab441dcaebb4fc40725c15d8fc7462d79b80f50ac51879"
+        }
+      ],
+      "guarantee": "RoboPlan 0.8 Bounded Cartesian timing emits positions, velocities and accelerations of one motion: between two resolved samples all three come from one cubic Hermite curve through the samples with the existing slopes. The per-sample speed and acceleration caps use that curve's largest derivatives on the neighbouring spans, so the joint limits also hold between samples.",
+      "consuming_surfaces": [
+        "RoboPlan 0.8 CartesianPathPlanner::timeBounded",
+        "ManyForge candidate worker constant_speed Cartesian timing, and the on-path Stop planner that checks the jerk of the resulting trajectory"
+      ],
+      "owner_gate": "RoboPlan 0.8 upgrade; on-path Stop of straight Cartesian moves",
+      "acceptance_evidence": [
+        "CartesianPlannerTest.BoundedModePositionsMatchTheirDerivatives carried in the patch (not yet run)",
+        "ManyForge RoboPlanCandidateComputerTest.StopsStayOnThePathAcrossAConstantSpeedStraightLine (not yet run)",
+        "third_party/roboplan/patches.sha256 lists this patch in the 0.8 patch series; both production Dockerfiles check that manifest and apply it before verifying the recorded build-content digest of roboplan_0_8_0_foundation"
+      ],
+      "rollback_source": "Exact raw RoboPlan 0.8.0 roboplan_cartesian_planning; without the patch Bounded timing interpolates positions linearly between samples while the velocities and accelerations follow the finite-difference slopes.",
+      "removal_condition": "Delete after an upstream release emits Bounded positions, velocities and accelerations that agree between the resolved samples, and the RoboPlan consistency test and the ManyForge constant_speed Stop test pass without it.",
+      "disposition": {
+        "state": "frozen",
+        "selection": "submit_upstream_and_carry_until_released",
+        "rationale": "The mismatch is created where timeBounded samples the resolved path. A finer resolution only shrinks it at the cost of more IK solves, and a caller cannot repair the output without solving the path again.",
+        "upstream_dossier": "third_party/roboplan/upstream/roboplan-080-bounded-cartesian-consistent-samples.md",
         "dossier_fields": [
           "exact_upstream_source",
           "dependency_closure",

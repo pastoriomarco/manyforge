@@ -5,8 +5,12 @@ repositories:
   ros2_controllers:
     type: git
     url: https://github.com/ros-controls/ros2_controllers.git
-    version: 6.10.1
+    version: 6.11.1
   ros2_control_cmake:
     type: git
     url: https://github.com/ros-controls/ros2_control_cmake.git
     version: 1.0.0
+  fastdds:
+    type: git
+    url: https://github.com/eProsima/Fast-DDS.git
+    version: v3.6.3

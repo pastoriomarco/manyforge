@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <manyforge_core/types/typed_error.hpp>
 #include <map>
 #include <optional>
 #include <set>
@@ -1060,7 +1061,46 @@ template <typename Stop>
   });
 }
 
+[[nodiscard]] core::JsonValueDTO parse_json_value(const CanonicalValue &value,
+                                                  std::size_t depth = 0U) {
+  if (depth > 32U) {
+    throw core::ProblemError("stage.parameters", core::ProblemKind::too_large);
+  }
+  core::JsonValueDTO result;
+  if (value.is_null()) {
+    result.value = nullptr;
+  } else if (value.is_bool()) {
+    result.value = value.as_bool();
+  } else if (value.is_number()) {
+    result.value = value.as_number();
+  } else if (value.is_string()) {
+    result.value = value.as_string();
+  } else if (value.is_array()) {
+    core::JsonValueDTO::Array items;
+    items.reserve(value.as_array().size());
+    for (const auto &item : value.as_array()) {
+      items.push_back(parse_json_value(item, depth + 1U));
+    }
+    result.value = std::move(items);
+  } else {
+    core::JsonObjectDTO object;
+    for (const auto &[name, item] : value.as_object()) {
+      object.emplace(name, parse_json_value(item, depth + 1U));
+    }
+    result.value = std::move(object);
+  }
+  return result;
+}
+
 }  // namespace
+
+core::JsonObjectDTO parse_stop_stage_parameters(const CanonicalValue &value) {
+  if (!value.is_object()) {
+    throw core::ProblemError("stage parameters", core::ProblemKind::wrong_type);
+  }
+  auto parsed = parse_json_value(value);
+  return std::get<core::JsonObjectDTO>(std::move(parsed.value));
+}
 
 CanonicalValue stop_policy_applicability_projection(
     const core::StopEvidencePolicyDTO& policy) {

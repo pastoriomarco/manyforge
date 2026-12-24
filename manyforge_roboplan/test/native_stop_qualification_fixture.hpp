@@ -3,6 +3,7 @@
 #include <manyforge_core/runtime_participant_binding.hpp>
 #include <manyforge_core/types/motion_interrupt.hpp>
 #include <manyforge_core/types/trajectory_dto.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/retained_observed_state_channel.hpp>
 
 #include <chrono>
@@ -111,7 +112,7 @@ make_binding(bool distinct_compiled_joint_names = false) {
           core::RuntimeEpoch("runtime-epoch.1")}}};
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
   if (!sealed.ok()) {
-    throw std::logic_error(sealed.error().message);
+    throw std::logic_error(core::ErrorJson(sealed.error()));
   }
   return std::move(sealed.value());
 }
@@ -166,7 +167,7 @@ public:
     if (positions.size() != context_.resources.size() ||
         (!velocities.empty() &&
          velocities.size() != context_.resources.size())) {
-      return failure("qualification_state_shape_mismatch");
+      return failure();
     }
     state_.positions.clear();
     for (std::size_t index = 0U; index < positions.size(); ++index) {
@@ -259,12 +260,10 @@ public:
                         std::stop_token cancellation) const override {
     if (cancellation.stop_requested() ||
         (deadline_ns >= 0 && now_ns >= deadline_ns)) {
-      return core::Result<core::ObservedStateSnapshotDTO>::Err(core::ErrorDTO{
+      return core::Result<core::ObservedStateSnapshotDTO>::Err(core::MakeError(
           "invalid_request",
-          "qualification state unavailable",
-          {{"reason", cancellation.stop_requested()
-                          ? "retained_state_read_cancelled"
-                          : "retained_state_read_deadline_expired"}}});
+          cancellation.stop_requested() ? core::ErrorReason::retained_state_read_cancelled
+                                        : core::ErrorReason::retained_state_read_deadline_expired));
     }
     return current_state(now_ns);
   }
@@ -294,7 +293,7 @@ public:
     auto context = core::make_observed_state_query_context(
         binding, context_.freshness_budget_ns);
     if (!context.ok()) {
-      throw std::logic_error(context.error().message);
+      throw std::logic_error(core::ErrorJson(context.error()));
     }
     context_ = std::move(context.value());
     source_epoch_ = context_.runtime_epoch;
@@ -337,13 +336,9 @@ public:
   }
 
 private:
-  [[nodiscard]] static RetainedStateProjectionResult
-  failure(std::string reason) {
+  [[nodiscard]] static RetainedStateProjectionResult failure() {
     return {RetainedStateProjectionStatus::kRejected,
-            core::ErrorDTO{
-                std::string(core::to_string(core::ErrorCode::kInvalidRequest)),
-                "qualification state rejected",
-                {{"reason", std::move(reason)}}}};
+            core::MakeError(core::ErrorCode::kInvalidRequest)};
   }
 
   core::ObservedStateQueryContextDTO context_;

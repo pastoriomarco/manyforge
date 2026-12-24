@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
+import { commandRefusalText } from '../state/commandRefusal';
 import { errorMessage } from '../state/structuralResource';
 import {
   ioSignalBindingsFromProgramBinding,
@@ -13,6 +14,7 @@ import type { HeadlessStateSource } from '../hooks/useHeadlessState';
 import {
   ageText,
   codedErrorText,
+  typedErrorText,
   SIGNAL_SOURCE_LABELS,
   signalValueText,
 } from '../state/componentPresentation';
@@ -20,6 +22,7 @@ import { deploymentMatchesApplied } from '../state/documentStates';
 import type { JsonValue } from '../types/api';
 import {
   CHANGED_OUTSIDE_SUFFIX,
+  IO_OUTPUT_WRITE_DETAIL_TEXT,
   ioSignalId,
   type CellState,
   type ComponentState,
@@ -97,12 +100,15 @@ function writeText(write: OutputWriteState): { text: string; severity: 'info' | 
   if (write.sending) return { text: `Writing ${value}…`, severity: 'info' };
   if (write.error !== null) return { text: write.error, severity: 'error' };
   if (write.result === null) return null;
-  if (write.result.outcome === 'succeeded') return { text: `Written: ${value}.`, severity: 'info' };
+  if (write.result.outcome === 'succeeded') {
+    const text = write.result.details?.map((detail) => IO_OUTPUT_WRITE_DETAIL_TEXT[detail]).join(' ');
+    return { text: text ?? `Written: ${value}.`, severity: 'info' };
+  }
   if (write.result.outcome === 'unknown') {
     return { text: `Write ${value}: no response, the outcome is unknown. It is not resent.`, severity: 'warning' };
   }
   return {
-    text: write.result.error === undefined ? `Write ${value} failed.` : `Write ${value} failed: ${codedErrorText(write.result.error)}`,
+    text: write.result.error === undefined ? `Write ${value} failed.` : `Write ${value} failed: ${typedErrorText(write.result.error)}`,
     severity: 'error',
   };
 }
@@ -139,7 +145,11 @@ export function toolIoSignalKey(
   return JSON.stringify([signal.programBindingId, signal.signalComponentId, signal.signalName]);
 }
 
+/** A refusal's typed error through the catalogue presenter; any other failure's own message. */
 function message(error: unknown): string {
+  if (error instanceof ApiError && error.structuredError !== null) {
+    return commandRefusalText(error.structuredError);
+  }
   return errorMessage(error, 'The request failed.');
 }
 
@@ -227,10 +237,8 @@ export function ToolIoPanelView(props: ToolIoPanelViewProps) {
   );
 }
 
-const LATCH_REASON = codedErrorText({ code: 'cell_latched', message: 'The cell is latched.' });
-const EXECUTING_REASON = codedErrorText({
-  code: 'io_manual_write_motion_executing', message: 'Motion is executing.',
-});
+const LATCH_REASON = codedErrorText({ code: 'cell_latched' });
+const EXECUTING_REASON = codedErrorText({ code: 'io_manual_write_motion_executing' });
 
 /**
  * True while motion executes in the cell: an arm or gripper component is

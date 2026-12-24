@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/component_adapter_registry.hpp>
 #include <manyforge_roboplan/controller_launch_artifacts.hpp>
 #include <manyforge_roboplan/ros2_control_lane_family.hpp>
@@ -76,7 +77,7 @@ LaunchContribution LaneContribute(const ModelLaneRow &row, const bool arm) {
 }
 
 [[nodiscard]] ComponentAdapterContext Context(const std::string &family) {
-  ComponentAdapterContext context{core::ControllableComponentId("robot"), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}};
+  ComponentAdapterContext context{core::ControllableComponentId("robot"), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
   context.lane = "real";
   context.row.adapter = family;
   return context;
@@ -86,14 +87,19 @@ TEST(ComponentAdapterRegistry, UnknownFamilyIsRefused) {
   const auto made = Registry().Make(Context("absent"));
   ASSERT_FALSE(made.ok());
   EXPECT_EQ(made.error().code, "component_adapter_unknown");
-  EXPECT_EQ(made.error().details.at("adapter_family"), "absent");
+  const auto *details =
+      core::DetailsOf<link::ErrorDetailsComponentStreamT>(made.error());
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->adapter_family, "absent");
 }
 
 TEST(ComponentAdapterRegistry, FamilyRefusalIsInvalidAdapterData) {
   const auto made = Registry().Make(Context("refusing"));
   ASSERT_FALSE(made.ok());
   EXPECT_EQ(made.error().code, "component_adapter_invalid");
-  EXPECT_EQ(made.error().message, "the row names no driver");
+  ASSERT_TRUE(made.error().external_text != nullptr);
+  EXPECT_EQ(made.error().external_text->text, "the row names no driver");
+  EXPECT_FALSE(made.error().external_text->cut);
 }
 
 // One call per component; an owner's handle reaches its
@@ -103,7 +109,7 @@ TEST(ComponentAdapterRegistry, AnOwnersHandleReachesItsMembers) {
   auto owner_context = Context("vendor");
   owner_context.robot_controller_owner = true;
   const auto owner = registry.Make(owner_context);
-  ASSERT_TRUE(owner.ok()) << owner.error().message;
+  ASSERT_TRUE(owner.ok()) << core::ErrorJson(owner.error());
   ASSERT_NE(owner.value().component, nullptr);
   ASSERT_NE(owner.value().owner_handle, nullptr);
 
@@ -111,7 +117,7 @@ TEST(ComponentAdapterRegistry, AnOwnersHandleReachesItsMembers) {
   member_context.role = "arm";
   member_context.owner = owner.value().owner_handle;
   const auto member = registry.Make(member_context);
-  ASSERT_TRUE(member.ok()) << member.error().message;
+  ASSERT_TRUE(member.ok()) << core::ErrorJson(member.error());
   EXPECT_NE(member.value().component, nullptr);
   EXPECT_EQ(member.value().owner_handle, nullptr);
 
@@ -182,7 +188,7 @@ TEST(ComponentAdapterRegistry, LoadsTheMockAndSimulationFamiliesFromTheIndex) {
   InstallTestIndex({{"mock", MANYFORGE_MOCK_ADAPTER_FAMILY_LIBRARY},
                     {"simulation_interfaces", MANYFORGE_SIMULATION_ADAPTER_FAMILY_LIBRARY}});
   auto loaded = ComponentAdapterRegistry::LoadInstalled();
-  ASSERT_TRUE(loaded.ok()) << loaded.error().message;
+  ASSERT_TRUE(loaded.ok()) << core::ErrorJson(loaded.error());
   EXPECT_EQ(loaded.value().families(),
             (std::vector<std::string>{"mock", "simulation_interfaces"}));
   const auto *mock = loaded.value().Find("mock");
@@ -197,7 +203,7 @@ TEST(ComponentAdapterRegistry, LoadsTheMockAndSimulationFamiliesFromTheIndex) {
   auto context = Context("mock");
   context.lane_adapter = std::make_shared<IdleAdapter>();
   const auto made = loaded.value().Make(context);
-  ASSERT_TRUE(made.ok()) << made.error().message;
+  ASSERT_TRUE(made.ok()) << core::ErrorJson(made.error());
   EXPECT_EQ(made.value().component, context.lane_adapter);
   EXPECT_EQ(made.value().owner_handle, nullptr);
   EXPECT_FALSE(made.value().tool_context.has_value());
@@ -213,7 +219,7 @@ TEST(ComponentAdapterRegistry, LoadsTheMockAndSimulationFamiliesFromTheIndex) {
 TEST(ComponentAdapterRegistry, LoadsEveryFamilyOfThisBuild) {
   ::setenv("AMENT_PREFIX_PATH", MANYFORGE_COMPONENT_ADAPTER_PREFIX, 1);
   const auto loaded = ComponentAdapterRegistry::LoadInstalled();
-  ASSERT_TRUE(loaded.ok()) << loaded.error().message;
+  ASSERT_TRUE(loaded.ok()) << core::ErrorJson(loaded.error());
   EXPECT_EQ(loaded.value().families().size(),
             std::size_t{MANYFORGE_COMPONENT_ADAPTER_FAMILY_COUNT});
 }
@@ -223,6 +229,29 @@ TEST(ComponentAdapterRegistry, ALibraryExportingAnotherFamilyIsRefused) {
   const auto loaded = ComponentAdapterRegistry::LoadInstalled();
   ASSERT_FALSE(loaded.ok());
   EXPECT_EQ(loaded.error().code, "component_adapter_load_failed");
+  // Every refusal carries its producer (C19), the host's own.
+  EXPECT_EQ(loaded.error().producer, "execution_host");
+}
+
+// The loader's own refusal (a library or a dependency it cannot open) carries
+// the host's producer too, with the loader's text as the external text.
+TEST(ComponentAdapterRegistry, ALibraryTheLoaderCannotOpenIsRefusedWithTheHostsProducer) {
+  InstallTestIndex({{"ghost", "/nonexistent/libmanyforge_ghost_adapter_family.so"}});
+  const auto loaded = ComponentAdapterRegistry::LoadInstalled();
+  ASSERT_FALSE(loaded.ok());
+  EXPECT_EQ(loaded.error().code, "component_adapter_load_failed");
+  EXPECT_EQ(loaded.error().producer, "execution_host");
+  EXPECT_TRUE(loaded.error().external_text != nullptr);
+}
+
+TEST(ComponentAdapterRegistry, TheOccupancyMapReaderBudgetFollowsTheLoad) {
+  // Two execution kernels (validation pass, lookahead pass, a retiring
+  // lookahead session's pass, runtime engine and the first validation
+  // engine's direct queries each), one geometric-contact source and the
+  // planner's encoding.
+  static_assert(OccupancyMapReaders(2, 1) == 12U);
+  EXPECT_EQ(OccupancyMapReaders(0, 0), 1U);
+  EXPECT_EQ(OccupancyMapReaders(1, 0), 6U);
 }
 
 }  // namespace

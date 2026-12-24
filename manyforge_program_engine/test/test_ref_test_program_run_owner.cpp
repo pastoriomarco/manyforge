@@ -27,7 +27,7 @@ namespace {
 }
 
 void HaltFact(OwnerRig &rig, const std::uint64_t revision, Object hold) {
-  rig.engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(7)}},
+  PostFact(rig.engine, "run_scope", {{"program_run_id", IntegerValue(7)}},
                       {{"scope", Obj({{"hold_revision", IntegerValue(static_cast<std::int64_t>(revision))},
                                       {"held_node_indices", Arr({IntegerValue(0), IntegerValue(1)})},
                                       {"stopping_node_indices", CanonicalValue(CanonicalValue::Array{})},
@@ -140,7 +140,7 @@ TEST(RunOwnerReference, FactsChangeNothingWhileTheRunIsEnding) {
   }
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // KEEP-AS-REFERENCE test_program_stop_of_a_halted_run_interrupts_its_wait:
 // a Program Stop of a halted run ends it stopped, its running nodes
 // interrupted.
@@ -196,7 +196,10 @@ TEST(RunOwnerReference, TheRunEndSaysWhyTheRunEnded) {
     EXPECT_EQ(Member(end, "end_reason"), Text("failed"));
     const Object &details = Member(end, "details").as_object();
     EXPECT_EQ(Member(details, "node_instance_id"), Text("tool_move"));
-    EXPECT_EQ(Member(Member(details, "error").as_object(), "code"), Member(status, "reason_code"));
+    // OD-520 (4): the end's error is the run's own (no `reason_code` beside it).
+    EXPECT_EQ(Member(status, "reason_code"), CanonicalValue());
+    EXPECT_EQ(Member(Member(details, "error").as_object(), "code"),
+              Member(Member(status, "error").as_object(), "code"));
   }
   {
     OwnerRig rig;
@@ -335,9 +338,11 @@ TEST(RunOwnerReference, MockRunPauseFollowsHaltAndResumeButNotTeardown) {
   options.mock_lane = true;
   OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
   rig.Scope(kBoth, {}, 2U, "halt");
+  rig.AnswerMockPauses();  // OD-497 (29c): the Halt's pause goes at the first's answer
   EXPECT_EQ(MockPauses(rig), (std::vector<bool>{false, true}));
   rig.Command(1U, "resume_halt", {{"expected_hold_revision", IntegerValue(2)}});
   rig.Scope({}, {}, 3U, "none");
+  rig.AnswerMockPauses();
   EXPECT_EQ(MockPauses(rig), (std::vector<bool>{false, true, false}));
   rig.Scope({}, {}, 4U, "program_end");
   for (const auto *cancel : rig.Sent("cancel"))
@@ -366,7 +371,7 @@ TEST(RunOwnerReference, AFailurePauseFreezesProgramTimeUntilItIsResolved) {
   EXPECT_FALSE(rig.run->program_clock().frozen());
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // S2.8 step 1, History (runner program_runtime.py `_NodeAttemptHistory`): an
 // attempt a Stop holds has no History row while it is held; the Program
 // Stop closes it once, `interrupted` with `program_node_interrupted`, at the
@@ -390,7 +395,6 @@ TEST(RunOwnerReference, AHeldAttemptEndedByAProgramStopIsRecordedOnceInterrupted
   ASSERT_EQ(arm.size(), 1U);
   EXPECT_EQ(AttemptField(arm[0], "outcome"), Text("interrupted"));
   EXPECT_EQ(AttemptField(AttemptField(arm[0], "error"), "code"), Text("program_node_interrupted"));
-  EXPECT_EQ(AttemptField(AttemptField(arm[0], "error"), "message"), Text("the running attempt was stopped"));
   EXPECT_EQ(AttemptField(arm[0], "finished_at_ns"), Text(std::to_string(hold_end)));
 }
 
@@ -478,9 +482,10 @@ void Decided(OwnerRig &rig, const std::uint64_t request, const std::string &reco
   Object participant{{"state", Text("stopped")},
                      {"resources", CanonicalValue(CanonicalValue::Array{Text("arm")})}};
   if (!pending)
-    participant.emplace_back("terminal_fact", Obj({{"kind", Text("stopped")}, {"effect", Text("effect_settled")}}));
-  rig.engine.PostFact(
-      std::string(el::kFactOperationAssessment), {{"request_id", IntegerValue(static_cast<std::int64_t>(request))}},
+    participant.emplace_back("terminal_fact", Obj({{"kind", Text("preempted_by_addressed_stop")}, {"effect", Text("effect_settled")}}));
+  rig.Accept(request);  // the Kernel's order: accepted before the operation's facts
+  PostFact(rig.engine,
+      "operation_assessment", {{"request_id", IntegerValue(static_cast<std::int64_t>(request))}},
       {{"operation", Obj({{"state", Text("stopped")},
                           {"stop_event_id", IntegerValue(1)},
                           {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
@@ -494,14 +499,15 @@ void Decided(OwnerRig &rig, const std::uint64_t request, const std::string &reco
              {"execution_state", Text("Stopped")}, {"stop_event_id", IntegerValue(1)},
              {"eligible_close", CanonicalValue(!pending)},
              {"assessment_revision", IntegerValue(pending ? 1 : 2)}})},
-       {"recovery_participants", CanonicalValue(CanonicalValue::Array{})}});
+       {"recovery_participants", CanonicalValue(CanonicalValue::Array{})},
+       {"resident", CanonicalValue(true)}});  // the Kernel still holds the operation
   rig.engine.Settle();
 }
 
 /// The submit's result of an operation the Program's interrupt rule stopped.
 [[nodiscard]] Object InterruptedBy(const std::string &code) {
   return {{"outcome", Text("interrupted")},
-          {"terminal_error", Obj({{"code", Text(code)}, {"message", Text("Global interrupt rule matched")}})}};
+          {"terminal_error", Obj({{"code", Text(code)}, {"details", Obj({})}})}};
 }
 
 [[nodiscard]] OwnerRigOptions TreeOf(const OwnerRigOptions::Tree tree) {
@@ -517,7 +523,7 @@ void EndTheOtherMotion(OwnerRig &rig, const std::string &node) {
   rig.SettleInterrupted(node);
 }
 
-[[nodiscard]] CanonicalValue::Array ReleasedGroups(const el::Request &release) {
+[[nodiscard]] CanonicalValue::Array ReleasedGroups(const SentRequest &release) {
   return Member(Member(release.members, "request").as_object(), "group_ids").as_array();
 }
 
@@ -535,8 +541,8 @@ TEST(RunOwnerReference, AParallelHaltRecordsBothAttemptsAndOnlyRunStartsThemAgai
     rig.Result(rig.Submit(node), {{"outcome", Text("interrupted")}});
   rig.Scope(kBoth, {}, 2U, "halt");
   ASSERT_EQ(rig.owner->state(), RunState::kHalted);
-  EXPECT_EQ(rig.RecordedFor("arm_move"), 1U);
-  EXPECT_EQ(rig.RecordedFor("tool_move"), 1U);
+  EXPECT_NE(rig.Hold("arm_move"), nullptr);
+  EXPECT_NE(rig.Hold("tool_move"), nullptr);
   rig.Command(1U, "resume_halt", {{"expected_hold_revision", IntegerValue(2)}});
   ASSERT_EQ(rig.Sent("release_halt").size(), 1U);
   rig.Scope(kBoth, {}, 3U, "none");
@@ -548,7 +554,8 @@ TEST(RunOwnerReference, AParallelHaltRecordsBothAttemptsAndOnlyRunStartsThemAgai
   EXPECT_TRUE(rig.owner->state() == RunState::kRunning || rig.owner->state() == RunState::kInterventionRequired);
   EXPECT_EQ(rig.Submits("arm_move"), 1U);
   EXPECT_EQ(rig.Submits("tool_move"), 1U);
-  EXPECT_EQ(rig.RecordedFor("arm_move") + rig.RecordedFor("tool_move"), 2U);
+  EXPECT_NE(rig.Hold("arm_move"), nullptr);
+  EXPECT_NE(rig.Hold("tool_move"), nullptr);
   rig.Command(2U, "resume_motion",
               {{"group_id", Text("all")},
                {"expected_hold_revision", IntegerValue(3)},
@@ -584,7 +591,8 @@ TEST(RunOwnerReference, ASelectedResumeRefreshesSiblingsAndReleasesOnlyWhenEvery
     rig.Assessment(rig.Submit("arm_move"), "stopped", "ordinary_operator_stop");
     rig.Result(rig.Submit("arm_move"), {{"outcome", Text("interrupted")}});
     rig.Assessment(rig.Submit("tool_move"), "stopping", "ordinary_operator_stop", true);
-    ASSERT_EQ(rig.owner->recorded().size(), 1U) << continue_policy;
+    ASSERT_NE(rig.Hold("arm_move"), nullptr) << continue_policy;
+    ASSERT_EQ(rig.Hold("tool_move"), nullptr) << continue_policy;
     const std::uint64_t first = rig.owner->revision();
     const double first_nodes = Member(rig.owner->StatusObject(), "node_status_revision").as_number();
     // OD-447: stopping while its Stop ends it; a `continue` node runs on.
@@ -597,7 +605,8 @@ TEST(RunOwnerReference, ASelectedResumeRefreshesSiblingsAndReleasesOnlyWhenEvery
     EXPECT_EQ(rig.owner->NodeStatuses().at("tool_move"), "held") << continue_policy;
     EXPECT_EQ(Member(rig.owner->StatusObject(), "node_status_revision").as_number(), first_nodes + 1.0)
         << continue_policy;
-    EXPECT_EQ(rig.owner->recorded().size(), 2U) << continue_policy;
+    EXPECT_NE(rig.Hold("arm_move"), nullptr) << continue_policy;
+    EXPECT_NE(rig.Hold("tool_move"), nullptr) << continue_policy;
     rig.Command(1U, "resume_motion",
                 {{"group_id", Text("all")},
                  {"expected_hold_revision", IntegerValue(2)},
@@ -635,7 +644,7 @@ TEST(RunOwnerReference, ASelectedResumeRefreshesSiblingsAndReleasesOnlyWhenEvery
 // hold: no offer, and the failure reaches the tree with the Stop's typed
 // cause. The decided operation is closed and the node ends once the close
 // answers (D17: the assessment is pushed, pending then decided).
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 TEST(RunOwnerReference, TheProgramsOwnStopFailsIntoTheTreeWithItsCause) {
   for (const int cleanup : {0, 1, 3}) {
     OwnerRig rig;
@@ -648,7 +657,38 @@ TEST(RunOwnerReference, TheProgramsOwnStopFailsIntoTheTreeWithItsCause) {
     EXPECT_NE(rig.owner->state(), RunState::kInterventionRequired) << cleanup;
     EndTheOtherMotion(rig, "tool_move");
     ASSERT_EQ(rig.owner->state(), RunState::kFailed) << cleanup;
-    EXPECT_EQ(Member(rig.owner->StatusObject(), "reason_code"), Text("interrupt_fault")) << cleanup;
+    // OD-520 (4): the failure is the run's `error`; `reason_code` stays null.
+    const CanonicalValue::Object status = rig.owner->StatusObject();
+    EXPECT_EQ(Member(status, "reason_code"), CanonicalValue()) << cleanup;
+    EXPECT_EQ(Member(Member(status, "error").as_object(), "code"), Text("interrupt_fault")) << cleanup;
+    EXPECT_EQ(Member(Member(status, "error").as_object(), "producer"), Text(std::string(kEngineProducer))) << cleanup;
+  }
+}
+
+// Every published error names its producer: a client refuses one without.
+TEST(RunOwnerReference, TheEnginesOwnErrorsNameTheEngine) {
+  EXPECT_EQ(TypedError::Make(core::error_codes::kProgramTreeFailed).producer(), kEngineProducer);
+  EXPECT_EQ(TypedError::Make(core::error_codes::kProgramTreeFailed, std::nullopt, {.producer = "kernel"}).producer(),
+            "kernel");
+}
+
+// The Stop's facts can arrive before the motion's result: the node is not
+// failed until the result says that the Stop did not end it by its own
+// condition or for another motion.
+TEST(RunOwnerReference, AStopThatIsNotTheOperatorsIsJudgedOnlyWithTheMotionsResult) {
+  for (const bool condition : {true, false}) {
+    OwnerRig rig;
+    Decided(rig, rig.Submit("arm_move"), "ordinary_program_stop");
+    EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "running") << condition;
+    rig.Result(rig.Submit("arm_move"),
+               condition ? CanonicalValue::Object{{"outcome", Text("succeeded")}, {"ended_by", Text("condition")}}
+                         : InterruptedBy("interrupt_fault"));
+    AnswerCloses(rig);
+    EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), condition ? "succeeded" : "failed") << condition;
+    // The facts repeated after the result change nothing.
+    Decided(rig, rig.Submit("arm_move"), "ordinary_program_stop");
+    EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), condition ? "succeeded" : "failed") << condition;
+    EXPECT_TRUE(rig.owner->Offers().empty()) << condition;
   }
 }
 
@@ -686,10 +726,10 @@ TEST(RunOwnerReference, TheProgramsOwnStopWithAnInterventionPolicyIsAFailureHold
   ASSERT_EQ(offers.size(), 1U);
   EXPECT_EQ(offers[0].kind, "failure");
   EXPECT_EQ(offers[0].reason_code, "interrupt_fault");
-  ASSERT_TRUE(offers[0].assessment.has_value());
-  EXPECT_EQ(Member(*offers[0].assessment, "status"), Text("retry_ready"));
-  EXPECT_EQ(Member(*offers[0].assessment, "eligible_close"), CanonicalValue(true));
-  EXPECT_EQ(Member(*offers[0].assessment, "recovery_class"), Text("ordinary_program_stop"));
+  ASSERT_NE(offers[0].assessment, nullptr);
+  EXPECT_EQ(Member(JsonOf(*offers[0].assessment), "status"), Text("retry_ready"));
+  EXPECT_EQ(Member(JsonOf(*offers[0].assessment), "eligible_close"), CanonicalValue(true));
+  EXPECT_EQ(Member(JsonOf(*offers[0].assessment), "recovery_class"), Text("ordinary_program_stop"));
 }
 
 // KEEP-AS-REFERENCE test_f6a_operator_stop_still_holds_on_its_decided_assessment:
@@ -702,20 +742,19 @@ TEST(RunOwnerReference, AnOperatorStopStillHoldsOnItsDecidedAssessment) {
   Decided(rig, rig.Submit("arm_move"), "ordinary_operator_stop");
   rig.Result(rig.Submit("arm_move"), {{"outcome", Text("interrupted")}});
   ASSERT_EQ(rig.owner->state(), RunState::kInterventionRequired);
-  ASSERT_EQ(rig.RecordedFor("arm_move"), 1U);
-  EXPECT_EQ(rig.owner->recorded()[0].outcome.policy_parameter, std::optional<std::string>("operator_stop_policy"));
+  ASSERT_NE(rig.Hold("arm_move"), nullptr);
+  EXPECT_EQ(rig.Hold("arm_move")->outcome.policy_parameter, std::optional<std::string>("operator_stop_policy"));
   const auto offers = rig.owner->Offers();
   ASSERT_EQ(offers.size(), 1U);
   EXPECT_EQ(offers[0].kind, "operator_stop");
-  ASSERT_TRUE(offers[0].assessment.has_value());
-  EXPECT_EQ(Member(*offers[0].assessment, "status"), Text("retry_ready"));
-  EXPECT_EQ(Member(*offers[0].assessment, "recovery_class"), Text("ordinary_operator_stop"));
+  ASSERT_NE(offers[0].assessment, nullptr);
+  EXPECT_EQ(Member(JsonOf(*offers[0].assessment), "status"), Text("retry_ready"));
+  EXPECT_EQ(Member(JsonOf(*offers[0].assessment), "recovery_class"), Text("ordinary_operator_stop"));
 }
 
 // KEEP-AS-REFERENCE test_own_groups_scope_stops_and_releases_only_the_held_nodes_groups:
-// both motions fail in the same turn, each under `own_groups`: two holds,
-// the pauses stop both groups; a Retry of the tool's hold releases only
-// `tools`.
+// both motions fail, each under `own_groups`: two holds, the pauses stop
+// both groups; a Retry of the tool's hold releases only `tools`.
 TEST(RunOwnerReference, OwnGroupsScopeStopsAndReleasesOnlyTheHeldNodesGroups) {
   OwnerRigOptions options;
   options.arm_policy = RecoveryPolicy::kPauseForOperator;
@@ -724,9 +763,13 @@ TEST(RunOwnerReference, OwnGroupsScopeStopsAndReleasesOnlyTheHeldNodesGroups) {
   OwnerRig rig(RecoveryPolicy::kPauseForOperator, false, {}, false, options);
   rig.FailTogether({"arm_move", "tool_move"});
   ASSERT_EQ(rig.owner->Offers().size(), 2U);
-  // One Stop over the union of the turn's holds (`_failure_pause_stop_groups`).
-  ASSERT_EQ(rig.Sent("stop_program_selection").size(), 1U);
-  EXPECT_EQ(ReleasedGroups(*rig.Sent("stop_program_selection")[0]), (CanonicalValue::Array{Text("arm"), Text("tools")}));
+  // OD-502 (61), E12: each refusal is its own frame; the first failure's
+  // pause stops `arm`, the later one joins the hold and its Stop names only
+  // the group the first did not cover.
+  const auto stops = rig.Sent("stop_program_selection");
+  ASSERT_EQ(stops.size(), 2U);
+  EXPECT_EQ(ReleasedGroups(*stops[0]), (CanonicalValue::Array{Text("arm")}));
+  EXPECT_EQ(ReleasedGroups(*stops[1]), (CanonicalValue::Array{Text("tools")}));
   rig.Scope(kBoth, {}, 3U);
   const auto offers = rig.owner->Offers();
   const auto tool = std::find_if(offers.begin(), offers.end(),
@@ -739,7 +782,7 @@ TEST(RunOwnerReference, OwnGroupsScopeStopsAndReleasesOnlyTheHeldNodesGroups) {
 }
 
 /// The releases sent after `from`, in order.
-[[nodiscard]] std::vector<const el::Request *> ReleasesAfter(const OwnerRig &rig, const std::size_t from) {
+[[nodiscard]] std::vector<const SentRequest *> ReleasesAfter(const OwnerRig &rig, const std::size_t from) {
   const auto sent = rig.Sent("release_program_selection");
   return {sent.begin() + static_cast<std::ptrdiff_t>(std::min(from, sent.size())), sent.end()};
 }
@@ -876,17 +919,17 @@ const CanonicalValue::Array kOwnerActions{Text("acknowledge_and_continue"), Text
 // KEEP-AS-REFERENCE test_failed_tree_projects_the_exact_focused_owner_failure:
 // a motion whose owner failed fails the run with the owner's exact code and
 // (empty) message; the tree's status is failure.
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 TEST(RunOwnerReference, AFailedTreeProjectsTheExactFocusedOwnerFailure) {
   OwnerRig rig;
   rig.Result(rig.Submit("arm_move"), {{"outcome", Text("failed")},
-                                      {"terminal_error", Obj({{"code", Text("owner_failed")}, {"message", Text("")}})}});
+                                      {"terminal_error", Obj({{"code", Text("owner_failed")}, {"details", Obj({})}})}});
   EndTheOtherMotion(rig, "tool_move");
   ASSERT_EQ(rig.owner->state(), RunState::kFailed);
   const Object status = rig.owner->StatusObject();
   EXPECT_EQ(Member(status, "tree_status"), Text("failure"));
-  EXPECT_EQ(Member(status, "reason_code"), Text("owner_failed"));
-  EXPECT_EQ(Member(status, "message"), Text(""));
+  EXPECT_EQ(Member(status, "reason_code"), CanonicalValue());
+  EXPECT_EQ(Member(Member(status, "error").as_object(), "code"), Text("owner_failed"));
 }
 
 // KEEP-AS-REFERENCE test_failure_pause_stays_dormant_whatever_the_owner_deadline
@@ -898,22 +941,24 @@ TEST(RunOwnerReference, AFailurePauseStaysDormantWhateverTheOwnerDeadline) {
   for (const std::int64_t deadline : {0, 1000}) {
     OwnerRig rig(RecoveryPolicy::kPauseForOperator);
     const std::uint64_t submit = rig.Submit("tool_move");
-    rig.engine.PostFact(std::string(el::kFactOperationAssessment),
+    rig.Accept(submit);  // the Kernel's order: accepted before the operation's facts
+    PostFact(rig.engine, "operation_assessment",
                         {{"request_id", IntegerValue(static_cast<std::int64_t>(submit))}},
                         {{"operation", Obj({{"state", Text("failed")},
                                             {"operation_id", IntegerValue(static_cast<std::int64_t>(submit))},
                                             {"operation_revision", IntegerValue(1)}})},
                          {"operation_id", IntegerValue(static_cast<std::int64_t>(submit))},
-                         {"recovery_assessment", Obj({{"recovery_class", Text("planning_failed")},
+                         {"recovery_assessment", Obj({{"recovery_class", Text("none")},
                                                       {"status", Text("action_required")},
-                                                      {"observed_state_valid_until_ns", IntegerValue(deadline)}})}});
+                                                      {"observed_state_valid_until_ns", IntegerValue(deadline)}})},
+                         {"resident", CanonicalValue(true)}});  // the Kernel still holds the operation
     rig.engine.Settle();
     rig.Refuse(submit, "planning_no_feasible_plan");
     ASSERT_EQ(rig.owner->state(), RunState::kInterventionRequired) << deadline;
     const auto offers = rig.owner->Offers();
     ASSERT_EQ(offers.size(), 1U) << deadline;
-    ASSERT_TRUE(offers[0].assessment.has_value());
-    EXPECT_EQ(Member(*offers[0].assessment, "observed_state_valid_until_ns"), IntegerValue(deadline));
+    ASSERT_NE(offers[0].assessment, nullptr);
+    EXPECT_EQ(Member(JsonOf(*offers[0].assessment), "observed_state_valid_until_ns"), IntegerValue(deadline));
     rig.engine.clock.Advance(10 * kSecond);
     rig.engine.Settle();
     EXPECT_EQ(rig.owner->state(), RunState::kInterventionRequired) << deadline;
@@ -984,9 +1029,9 @@ TEST(RunOwnerReference, ARejectedFailureRecoveryReleasesNothing) {
   rig.Result(rig.Sent("apply_operation_recovery")[0]->request_id,
              {{"result",
                Obj({{"accepted", CanonicalValue(false)},
-                    {"error", Obj({{"code", Text("owner_refused")}, {"message", Text("owner refused")}, {"details", Obj({})}})}})}});
+                    {"error", Obj({{"code", Text("owner_refused")}, {"details", Obj({})}})}})}});
   ASSERT_TRUE(rig.progress.ended[1U].has_value());
-  EXPECT_EQ(rig.progress.ended[1U]->code, "owner_refused");
+  EXPECT_EQ(rig.progress.ended[1U]->code(), "owner_refused");
   EXPECT_TRUE(rig.Sent("release_program_selection").empty());
   EXPECT_EQ(rig.owner->Offers().size(), 1U);
 }
@@ -1006,6 +1051,7 @@ TEST(RunOwnerReference, UnconfirmedFailureContainmentIsVisibleAndBlocksRetry) {
   rig.Command(1U, "apply_recovery_action", Press(offer, "retry_runtime_step"));
   ASSERT_TRUE(rig.progress.ended[1U].has_value());
   EXPECT_EQ(rig.Submits("tool_move"), 1U);
+  ASSERT_FALSE(rig.Sent("stop_program_selection").empty());
   rig.engine.Answer(rig.Sent("stop_program_selection")[0]->request_id);
   rig.engine.Settle();
   rig.Scope(kBoth, {}, 3U);
@@ -1040,15 +1086,16 @@ TEST(RunOwnerReference, ARecoveryPreflightsOnlyItsExactProgramStop) {
   {
     OwnerRig rig;
     const std::uint64_t submit = rig.Submit("arm_move");
-    rig.engine.PostFact(
-        std::string(el::kFactOperationAssessment), {{"request_id", IntegerValue(static_cast<std::int64_t>(submit))}},
+    rig.Accept(submit);  // the Kernel's order: accepted before the operation's facts
+    PostFact(rig.engine,
+        "operation_assessment", {{"request_id", IntegerValue(static_cast<std::int64_t>(submit))}},
         {{"operation", Obj({{"state", Text("stopped")},
                             {"stop_event_id", IntegerValue(3)},
                             {"operation_id", IntegerValue(static_cast<std::int64_t>(submit))},
                             {"operation_revision", IntegerValue(2)},
                             {"participants", Arr({Obj({{"state", Text("stopped")},
                                                        {"resources", Arr({Text("arm")})},
-                                                       {"terminal_fact", Obj({{"kind", Text("stopped")},
+                                                       {"terminal_fact", Obj({{"kind", Text("preempted_by_addressed_stop")},
                                                                               {"effect", Text("effect_settled")}})}})})}})},
          {"operation_id", IntegerValue(static_cast<std::int64_t>(submit))},
          {"recovery_assessment", Obj({{"recovery_class", Text("ordinary_operator_stop")},
@@ -1056,7 +1103,8 @@ TEST(RunOwnerReference, ARecoveryPreflightsOnlyItsExactProgramStop) {
                                       {"execution_state", Text("Stopped")}, {"stop_event_id", IntegerValue(3)},
                                       {"assessment_revision", IntegerValue(2)},
                                       {"allowed_actions", Arr({Text("replan_from_stopped_state"), Text("reset_cycle")})}})},
-         {"recovery_participants", Arr({})}});
+         {"recovery_participants", Arr({})},
+         {"resident", CanonicalValue(true)}});  // the Kernel still holds the operation
     rig.engine.Settle();
     rig.Result(submit, {{"outcome", Text("interrupted")}});
     const auto offers = rig.owner->Offers();
@@ -1078,7 +1126,7 @@ TEST(RunOwnerReference, ARecoveryPreflightsOnlyItsExactProgramStop) {
 // offered and Run not.
 TEST(RunOwnerReference, AnInitialMotionRunReleasesTheReadyScopeWithoutRecovery) {
   OwnerRig rig;
-  rig.engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(7)}},
+  PostFact(rig.engine, "run_scope", {{"program_run_id", IntegerValue(7)}},
                       {{"scope", Obj({{"hold_revision", IntegerValue(1)},
                                       {"held_node_indices", Arr({IntegerValue(0), IntegerValue(1)})},
                                       {"stopping_node_indices", Arr({})},
@@ -1123,27 +1171,32 @@ TEST(RunOwnerReference, AnOperatorAlarmRefusalKeepsTheKernelCodeAndReleasesNothi
   rig.Command(1U, "resume_motion",
               {{"group_id", Text("arm")}, {"expected_hold_revision", IntegerValue(2)}, {"request_key", Text(key)}});
   ASSERT_EQ(rig.Sent("check_program_node_motion_attention").size(), 1U);
-  const el::Request &check = *rig.Sent("check_program_node_motion_attention")[0];
+  const SentRequest &check = *rig.Sent("check_program_node_motion_attention")[0];
   const Object &request = Member(check.members, "request").as_object();
   EXPECT_EQ(Member(request, "schema_version"), Text("manyforge.program_node_motion_attention_check.v2"));
   EXPECT_EQ(Member(request, "node_instance_id"), Text("arm_move"));
   EXPECT_EQ(Member(request, "program_run_id"), IntegerValue(7));
   EXPECT_EQ(Member(Member(request, "request_context").as_object(), "request_key"), Text(key));
   EXPECT_EQ(Member(Member(request, "request_context").as_object(), "source_label"), Text("program_recovery_control"));
-  const Object details{{"reason", Text("operator_alarm_interlock_active")},
-                       {"interlock_alarms", Text("[{\"activation_id\":\"a\",\"condition_id\":\"c\",\"record_revision\":1}]")}};
-  el::Result refused;
-  refused.seq = ++rig.engine.seq;
-  refused.request_id = check.request_id;
-  refused.outcome = el::LinkError{"operator_alarm_interlock_active",
-                                  "an active operator-alarm condition interlock gates this motion", details, "kernel"};
+  // The code's arm is `rule_hold`: the interlock alarms it names, and the
+  // kernel's own words as the refusal's external text. The case has no
+  // reason (`operator_alarm_interlock_active` is no reason token).
+  const Object details{{"interlock_alarms", Arr({Text("c")})}};
   const std::uint64_t check_id = check.request_id;
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, refused);
+  Deliver(rig.engine.loop, RefusalFrame(LinkId::kExecutionHost, check_id, "operator_alarm_interlock_active", details,
+                                        std::nullopt, "kernel",
+                                        "an active operator-alarm condition interlock gates this motion"));
   rig.engine.Settle();
   rig.answered.insert(check_id);
   ASSERT_TRUE(rig.progress.ended[1U].has_value());
-  EXPECT_EQ(rig.progress.ended[1U]->code, "operator_alarm_interlock_active");
-  EXPECT_EQ(rig.progress.ended[1U]->details, details);
+  EXPECT_EQ(rig.progress.ended[1U]->code(), "operator_alarm_interlock_active");
+  EXPECT_EQ(rig.progress.ended[1U]->details_type(), link::ErrorDetails::rule_hold);
+  // As delivered, with the lean cut's total (OD-547 (2)).
+  EXPECT_EQ(PresentedDetails(*rig.progress.ended[1U]),
+            (Object{{"interlock_alarms", Arr({Text("c")})}, {"interlock_alarms_total", IntegerValue(1)}}));
+  ASSERT_NE(rig.progress.ended[1U]->external_text(), nullptr);
+  EXPECT_EQ(rig.progress.ended[1U]->external_text()->text()->string_view(),
+            "an active operator-alarm condition interlock gates this motion");
   EXPECT_TRUE(rig.Sent("release_program_selection").empty());
   rig.Command(2U, "resume_motion",
               {{"group_id", Text("arm")},
@@ -1197,7 +1250,7 @@ TEST(RunOwnerReference, ASelectedResumeOpensNothingUntilACurrentReleaseIsConfirm
                {"expected_hold_revision", IntegerValue(2)},
                {"request_key", Text("0123456789abcdef0123456789abcd07")}});
       ASSERT_TRUE(rig.progress.ended[2U].has_value());
-      EXPECT_EQ(rig.progress.ended[2U]->code, "program_selection_revision_stale");
+      EXPECT_EQ(rig.progress.ended[2U]->code(), "program_selection_revision_stale");
     }
     const std::int64_t current = new_stop ? 3 : 2;
     rig.Command(3U, "resume_motion",
@@ -1222,14 +1275,22 @@ TEST(RunOwnerReference, ASelectedResumeOpensNothingUntilACurrentReleaseIsConfirm
 // failed with the node's own reason, never stopped. (The runner's stopping
 // step while it read the terminal scope is RB-06's scope proof, D17: the
 // engine reads nothing at the end.)
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 TEST(RunOwnerReference, AFailureIsNotRelabelledAsStoppedWhileKernelWorkSettles) {
   OwnerRig rig;
   rig.Scope({"tool_move"}, {"tool_move"}, 2U);
   rig.Refuse(rig.Submit("arm_move"), "planning_no_feasible_plan");
   EndTheOtherMotion(rig, "tool_move");
   ASSERT_EQ(rig.owner->state(), RunState::kFailed);
-  EXPECT_EQ(Member(rig.owner->StatusObject(), "reason_code"), Text("owner_request_failed"));
+  // OD-520 (4): a run ended by a node's failure carries that error whole, and
+  // `reason_code` only when there is none. The node's own code is the
+  // wrapper; the host's refusal is its one-level cause.
+  const CanonicalValue::Object status = rig.owner->StatusObject();
+  EXPECT_EQ(Member(status, "reason_code"), CanonicalValue());
+  const Object &error = Member(status, "error").as_object();
+  EXPECT_EQ(Member(error, "code"), Text("owner_request_failed"));
+  const Object &cause = Member(error, "cause").as_object();
+  EXPECT_EQ(Member(cause, "code"), Text("planning_no_feasible_plan"));
 }
 
 // KEEP-AS-REFERENCE test_continue_refused_when_the_held_operation_cannot_close:
@@ -1275,9 +1336,10 @@ TEST(RunOwnerReference, ARefusedReleaseRecordsNoRevision) {
     rig.Scope(kBoth, {}, 2U, "halt");
     ASSERT_EQ(rig.owner->state(), RunState::kHalted);
     rig.Command(1U, "resume_halt", {{"expected_hold_revision", IntegerValue(2)}});
+    ASSERT_FALSE(rig.Sent("release_halt").empty());
     rig.Refuse(rig.Sent("release_halt")[0]->request_id, "program_halt_release_stale");
     ASSERT_TRUE(rig.progress.ended[1U].has_value());
-    EXPECT_EQ(rig.progress.ended[1U]->code, "program_halt_release_stale");
+    EXPECT_EQ(rig.progress.ended[1U]->code(), "program_halt_release_stale");
     EXPECT_EQ(rig.owner->state(), RunState::kHalted);
     rig.Scope({}, {}, 2U, "none");
     EXPECT_EQ(rig.owner->state(), RunState::kRunning);
@@ -1289,7 +1351,7 @@ TEST(RunOwnerReference, ARefusedReleaseRecordsNoRevision) {
 TEST(RunOwnerReference, HoldFactsOfOtherRunsChangeNothing) {
   OwnerRig rig;
   const std::uint64_t before = rig.owner->revision();
-  rig.engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(6)}},
+  PostFact(rig.engine, "run_scope", {{"program_run_id", IntegerValue(6)}},
                       {{"scope", Obj({{"hold_revision", IntegerValue(1)},
                                       {"held_node_indices", Arr({IntegerValue(0)})},
                                       {"stopping_node_indices", Arr({})},
@@ -1312,7 +1374,7 @@ TEST(RunOwnerReference, ARetryForADormantFailureHoldIsTakenAndAnswered) {
   rig.Command(1U, "apply_recovery_action", Press(rig.owner->Offers().at(0), "retry_runtime_step", 99U));
   ASSERT_TRUE(rig.progress.ended.contains(1U));
   ASSERT_TRUE(rig.progress.ended[1U].has_value());
-  EXPECT_EQ(rig.progress.ended[1U]->code, "cycle_recovery_offer_stale");
+  EXPECT_EQ(rig.progress.ended[1U]->code(), "cycle_recovery_offer_stale");
 }
 
 // KEEP-AS-REFERENCE test_a_program_stop_attributes_the_held_group_until_it_is_released:
@@ -1388,8 +1450,8 @@ TEST(FailureReleaseRevisionOwnerReference, AStalePressRefusalKeepsTheOwnerTypedR
   const RecoveryOffer offer = rig.owner->Offers().at(0);
   rig.Command(1U, "apply_recovery_action", Press(offer, "continue_with_failure", 1U));
   ASSERT_TRUE(rig.progress.ended[1U].has_value());
-  EXPECT_EQ(rig.progress.ended[1U]->code, "cycle_recovery_offer_stale");
-  EXPECT_EQ(Member(Member(rig.progress.ended[1U]->details, "recovery_offer").as_object(), "offer_id"),
+  EXPECT_EQ(rig.progress.ended[1U]->code(), "cycle_recovery_offer_stale");
+  EXPECT_EQ(Member(Member(PresentedDetails(*rig.progress.ended[1U]), "recovery_offer").as_object(), "offer_id"),
             Text(offer.offer_id));
   EXPECT_EQ(rig.sink.failure_releases, 0U);
   EXPECT_TRUE(rig.Sent("release_program_selection").empty());
@@ -1404,7 +1466,7 @@ namespace manyforge::program_engine::test {
 namespace {
 
 void HeldReady(OwnerRig &rig, const std::int64_t revision, const std::string &frozen = "none") {
-  rig.engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(7)}},
+  PostFact(rig.engine, "run_scope", {{"program_run_id", IntegerValue(7)}},
                       {{"scope", Obj({{"hold_revision", IntegerValue(revision)},
                                       {"held_node_indices", Arr({IntegerValue(0), IntegerValue(1)})},
                                       {"stopping_node_indices", Arr({})},
@@ -1426,16 +1488,17 @@ void HeldReady(OwnerRig &rig, const std::int64_t revision, const std::string &fr
 // a failure under the node's authored pause requires intervention with the
 // failure's reason, an unknown active-operation count, and never sends the
 // node again; a Program Stop ends the run stopped with no hold left.
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 TEST(RunOwnerReference, AnAuthoredPauseRequiresInterventionWithoutRedispatch) {
   OwnerRig rig(RecoveryPolicy::kPauseForOperator);
   rig.Result(rig.Submit("tool_move"),
              {{"outcome", Text("failed")},
-              {"terminal_error", Obj({{"code", Text("no_feasible_candidate")}, {"message", Text("No pick candidate is feasible")}})}});
+              {"terminal_error", Obj({{"code", Text("no_feasible_candidate")}, {"details", Obj({})}})}});
   ASSERT_EQ(rig.owner->state(), RunState::kInterventionRequired);
   const Object status = rig.owner->StatusObject();
   EXPECT_TRUE(Member(status, "active_operation_count").is_null());
-  EXPECT_EQ(Member(status, "reason_code"), Text("no_feasible_candidate"));
+  EXPECT_EQ(Member(status, "reason_code"), CanonicalValue());
+  EXPECT_EQ(Member(Member(status, "error").as_object(), "code"), Text("no_feasible_candidate"));
   rig.engine.Settle();
   EXPECT_EQ(rig.Submits("tool_move"), 1U);
   rig.Scope(kBoth, {}, 2U, "program_end");
@@ -1461,7 +1524,7 @@ TEST(RunOwnerReference, AHaltOvertakesAHeldExecuteWithoutReleasingTheNewerHalt) 
   rig.Scope(kBoth, {}, 3U, "halt");  // the newer Halt
   rig.Refuse(rig.Sent("release_halt")[0]->request_id, "program_halt_release_stale");
   ASSERT_TRUE(rig.progress.ended[1U].has_value());
-  EXPECT_EQ(rig.progress.ended[1U]->code, "program_halt_release_stale");
+  EXPECT_EQ(rig.progress.ended[1U]->code(), "program_halt_release_stale");
   EXPECT_TRUE(rig.Sent("stop_program_selection").empty());
   EXPECT_TRUE(rig.Sent("release_program_selection").empty());
   EXPECT_EQ(rig.owner->state(), RunState::kHalted);
@@ -1477,6 +1540,7 @@ TEST(RunOwnerReference, AHaltBeforeRunThenExecuteKeepsMotionReadyForRun) {
   HeldReady(rig, 2, "halt");
   ASSERT_EQ(rig.owner->state(), RunState::kHalted);
   rig.Command(1U, "resume_halt", {{"expected_hold_revision", IntegerValue(2)}});
+  ASSERT_FALSE(rig.Sent("release_halt").empty());
   rig.engine.Answer(rig.Sent("release_halt")[0]->request_id);
   rig.engine.Settle();
   HeldReady(rig, 3);
@@ -1503,7 +1567,7 @@ TEST(RunOwnerReference, AHaltThenExecuteKeepsMotionStoppedUntilResume) {
   ASSERT_EQ(rig.owner->state(), RunState::kHalted);
   EXPECT_TRUE(rig.Sent("cancel").empty());
   EXPECT_TRUE(rig.Sent("stop_program_selection").empty());
-  EXPECT_EQ(rig.RecordedFor("arm_move"), 1U);
+  EXPECT_NE(rig.Hold("arm_move"), nullptr);
   rig.Command(1U, "resume_halt", {{"expected_hold_revision", IntegerValue(2)}});
   ASSERT_EQ(rig.Sent("release_halt").size(), 1U);
   EXPECT_EQ(Member(rig.Sent("release_halt")[0]->members, "expected_hold_revision"), IntegerValue(2));
@@ -1559,10 +1623,14 @@ TEST(RunOwnerReference, ExecuteAfterAHaltWithAFaultedNodeKeepsTheKernelRefusal) 
   if (!rig.Sent("release_halt").empty())
     rig.Refuse(rig.Sent("release_halt")[0]->request_id, "program_selection_recovery_required");
   ASSERT_TRUE(rig.progress.ended[1U].has_value());
-  EXPECT_EQ(rig.progress.ended[1U]->code, "program_selection_recovery_required");
+  EXPECT_EQ(rig.progress.ended[1U]->code(), "program_selection_recovery_required");
   EXPECT_EQ(rig.owner->state(), RunState::kHalted);
   EXPECT_EQ(rig.owner->revision(), halted);
-  EXPECT_EQ(Member(rig.owner->StatusObject(), "reason_code"), Text("program_run_stop_failed"));
+  {
+    const CanonicalValue::Object stopped = rig.owner->StatusObject();
+    EXPECT_EQ(Member(stopped, "reason_code"), CanonicalValue());
+    EXPECT_EQ(Member(Member(stopped, "error").as_object(), "code"), Text("program_run_stop_failed"));
+  }
   EXPECT_TRUE(rig.run->program_clock().frozen());
   EXPECT_TRUE(rig.Sent("release_program_selection").empty());
 }
@@ -1571,7 +1639,7 @@ TEST(RunOwnerReference, ExecuteAfterAHaltWithAFaultedNodeKeepsTheKernelRefusal) 
 // a Program Stop that faulted a node stays stopping, with the Stop's
 // failure as its reason, while another node still stops; then it is
 // stopped with that reason.
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 TEST(RunOwnerReference, AForcedEndWithAFaultedNodeWaitsWhileANodeIsStopping) {
   OwnerRig rig;
   rig.Scope(kBoth, {"tool_move"}, 2U, "program_end", {"arm_move"});
@@ -1580,13 +1648,21 @@ TEST(RunOwnerReference, AForcedEndWithAFaultedNodeWaitsWhileANodeIsStopping) {
   rig.Result(rig.Submit("tool_move"), {{"outcome", Text("interrupted")}});
   rig.SettleInterrupted("tool_move");
   EXPECT_EQ(rig.owner->state(), RunState::kStopping);  // tool_move still stops
-  EXPECT_EQ(Member(rig.owner->StatusObject(), "reason_code"), Text("program_run_stop_failed"));
+  {
+    const CanonicalValue::Object stopped = rig.owner->StatusObject();
+    EXPECT_EQ(Member(stopped, "reason_code"), CanonicalValue());
+    EXPECT_EQ(Member(Member(stopped, "error").as_object(), "code"), Text("program_run_stop_failed"));
+  }
   rig.Scope(kBoth, {}, 2U, "program_end", {"arm_move"});
   EXPECT_EQ(rig.owner->state(), RunState::kStopped);
-  EXPECT_EQ(Member(rig.owner->StatusObject(), "reason_code"), Text("program_run_stop_failed"));
+  {
+    const CanonicalValue::Object stopped = rig.owner->StatusObject();
+    EXPECT_EQ(Member(stopped, "reason_code"), CanonicalValue());
+    EXPECT_EQ(Member(Member(stopped, "error").as_object(), "code"), Text("program_run_stop_failed"));
+  }
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // KEEP-AS-REFERENCE test_reset_ends_a_run_whose_forced_end_left_a_node_faulted:
 // a run whose Program Stop left a node faulted ends stopped with the Stop's
 // failure and no active operation.
@@ -1598,11 +1674,12 @@ TEST(RunOwnerReference, TheEndOfARunWhoseForcedEndLeftANodeFaulted) {
   rig.SettleInterrupted("tool_move");
   ASSERT_EQ(rig.owner->state(), RunState::kStopped);
   const Object status = rig.owner->StatusObject();
-  EXPECT_EQ(Member(status, "reason_code"), Text("program_run_stop_failed"));
+  EXPECT_EQ(Member(status, "reason_code"), CanonicalValue());
+  EXPECT_EQ(Member(Member(status, "error").as_object(), "code"), Text("program_run_stop_failed"));
   EXPECT_EQ(Member(status, "active_operation_count"), IntegerValue(0));
 }
 
-// CHANGED-BY D4 (INDUSTRIAL_EXECUTION_MODEL.md:468)
+// CHANGED-BY D4
 // KEEP-AS-REFERENCE test_commands_for_runs_not_being_ticked_are_still_taken_and_answered:
 // a halted run (its tree not running) still takes and answers Execute; once
 // stopped, later commands are answered with the run's refusal.
@@ -1638,8 +1715,8 @@ TEST(RunOwnerReference, TheSelectionProjectionUsesThePushedAssessmentWithoutARea
 
 // KEEP-AS-REFERENCE test_runtime.py::test_a_typed_owner_refusal_of_resume_keeps_its_code_and_details:
 // a selected Resume's typed owner refusal reaches the command with its
-// catalog code and details, not a generic rejection.
-TEST(RunOwnerReference, ATypedOwnerRefusalOfResumeKeepsItsCodeAndDetails) {
+// catalog code and reason, not a generic rejection.
+TEST(RunOwnerReference, ATypedOwnerRefusalOfResumeKeepsItsCodeAndReason) {
   OwnerRig rig;
   rig.OperatorStop({"arm_move"}, 2U);
   rig.Command(1U, "resume_motion",
@@ -1647,16 +1724,16 @@ TEST(RunOwnerReference, ATypedOwnerRefusalOfResumeKeepsItsCodeAndDetails) {
                {"expected_hold_revision", IntegerValue(2)},
                {"request_key", Text("0123456789abcdef0123456789abcd06")}});
   ASSERT_EQ(rig.Sent("check_program_node_motion_attention").size(), 1U);
-  el::Result refused;
-  refused.seq = ++rig.engine.seq;
-  refused.request_id = rig.Sent("check_program_node_motion_attention")[0]->request_id;
-  refused.outcome = el::LinkError{"selected_owner_assessment_unavailable", "unavailable",
-                                  {{"node_instance_id", Text("arm_move")}}, "kernel"};
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, refused);
+  // The Kernel's own refusal of that check (resource_addressed_kernel_admission.cpp
+  // check_program_node_motion_attention): the selection is not current.
+  Deliver(rig.engine.loop,
+          RefusalFrame(LinkId::kExecutionHost, rig.Sent("check_program_node_motion_attention")[0]->request_id,
+                       "invalid_state_transition", {}, ErrorReason::program_selection_stale));
   rig.engine.Settle();
   ASSERT_TRUE(rig.progress.ended[1U].has_value());
-  EXPECT_EQ(rig.progress.ended[1U]->code, "selected_owner_assessment_unavailable");
-  EXPECT_EQ(rig.progress.ended[1U]->details, (Object{{"node_instance_id", Text("arm_move")}}));
+  EXPECT_EQ(rig.progress.ended[1U]->code(), "invalid_state_transition");
+  EXPECT_EQ(rig.progress.ended[1U]->reason(), std::optional<ErrorReason>(ErrorReason::program_selection_stale));
+  EXPECT_EQ(rig.progress.ended[1U]->details_type(), link::ErrorDetails::state_mismatch);
 }
 
 }  // namespace
@@ -1676,7 +1753,9 @@ TEST(RunOwnerReference, ARetryOfOneHoldReleasesEveryGroupNotOwnedByAnotherHold) 
   options.arm_policy = RecoveryPolicy::kPauseForOperator;
   options.arm_stop_scope = std::vector<std::string>{"arm", "tools"};
   OwnerRig rig(RecoveryPolicy::kPauseForOperator, false, {}, false, options);
-  rig.FailTogether({"arm_move", "tool_move"}, "no_feasible_candidate");
+  // no_feasible_candidate's typed details require the pick's sequence_id
+  // (error_details.yaml `no_feasible_candidate`).
+  rig.FailTogether({"arm_move", "tool_move"}, "no_feasible_candidate", {{"sequence_id", Text("pick-1")}});
   rig.Scope(kBoth, {}, 3U);
   const auto offers = rig.owner->Offers();
   ASSERT_EQ(offers.size(), 2U);
@@ -1704,20 +1783,22 @@ namespace manyforge::program_engine::test {
 namespace {
 
 /// F4 of `node`'s operation stopped by an ordinary operator Stop, settled,
-/// offering `replan_from_stopped_state`; `acknowledged_non_moving` lets the
-/// offer carry `retry_runtime_step` too (OfferOf).
+/// offering `replan_from_stopped_state`. (The F4 RecoveryAssessment has no
+/// `acknowledged_non_moving`: the run owner sets it only after its own
+/// accepted `acknowledge_and_continue`, run_owner.cpp:1359.)
 void OperatorStoppedF4(OwnerRig &rig, const std::string &node) {
   const std::uint64_t request = rig.Submit(node);
   const CanonicalValue id = IntegerValue(static_cast<std::int64_t>(request));
-  rig.engine.PostFact(
-      std::string(el::kFactOperationAssessment), {{"request_id", id}},
+  rig.Accept(request);  // the Kernel's order: accepted before the operation's facts
+  PostFact(rig.engine,
+      "operation_assessment", {{"request_id", id}},
       {{"operation", Obj({{"state", Text("stopped")},
                           {"stop_event_id", IntegerValue(3)},
                           {"operation_id", id},
                           {"operation_revision", IntegerValue(2)},
                           {"participants", Arr({Obj({{"state", Text("stopped")},
                                                      {"resources", Arr({Text("arm")})},
-                                                     {"terminal_fact", Obj({{"kind", Text("stopped")},
+                                                     {"terminal_fact", Obj({{"kind", Text("preempted_by_addressed_stop")},
                                                                             {"effect", Text("effect_settled")}})}})})}})},
        {"operation_id", id},
        {"recovery_assessment", Obj({{"recovery_class", Text("ordinary_operator_stop")},
@@ -1728,23 +1809,28 @@ void OperatorStoppedF4(OwnerRig &rig, const std::string &node) {
                                     {"assessment_revision", IntegerValue(2)},
                                     {"control_command_epoch", IntegerValue(1)},
                                     {"execution_id", IntegerValue(9)},
-                                    {"acknowledged_non_moving", CanonicalValue(true)},
                                     {"allowed_actions", Arr({Text("replan_from_stopped_state")})}})},
-       {"recovery_participants", Arr({})}});
+       {"recovery_participants", Arr({})},
+       {"resident", CanonicalValue(true)}});  // the Kernel still holds the operation
   rig.engine.Settle();
 }
 
 // G7 (OD-467 (d)/(e)): two motion groups, each held by its own operator
-// Stop (arm at hold revision 2, then tools at 3). A recovery action on the
-// arm's held node (`retry_runtime_step` or `replan_from_stopped_state`)
-// resumes only the arm's own selection: the O5 check, the
+// Stop (arm at hold revision 2, then tools at 3). The recovery action on the
+// arm's held node resumes only the arm's own selection: the O5 check, the
 // `replan_from_stopped_state` recovery and the one release cover the arm
 // only; the tools, stopped by a separate operator Stop, stay held.
+// OD-499 (62) B11: driven on the real path. The host's F4 offers
+// `replan_from_stopped_state`; `retry_runtime_step` is offered only after an
+// accepted `acknowledge_and_continue` (run_owner.cpp:1359, :3733), which a
+// node the selection Stop holds cannot take (run_owner.cpp:1300-1302), so
+// the held arm is offered no Retry (before: Retry was reached through an F4
+// member the host does not send).
 TEST(RunOwnerReference, G7ARecoveryOfferOnOneOperatorStopHeldNodeResumesOnlyItsOwnSelection) {
-  for (const std::string action : {"retry_runtime_step", "replan_from_stopped_state"}) {
-    SCOPED_TRACE(action);
+  const std::string action = "replan_from_stopped_state";
+  {
     OwnerRigOptions options;
-    options.arm_policy = RecoveryPolicy::kPauseForOperator;  // Retry is offered (RetryPermitted)
+    options.arm_policy = RecoveryPolicy::kPauseForOperator;  // Retry would be permitted (RetryPermitted)
     OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
     // The first operator Stop: group `arm` only.
     rig.Scope({"arm_move"}, {"arm_move"}, 2U);
@@ -1756,14 +1842,15 @@ TEST(RunOwnerReference, G7ARecoveryOfferOnOneOperatorStopHeldNodeResumesOnlyItsO
     OperatorStoppedF4(rig, "tool_move");
     rig.Result(rig.Submit("tool_move"), {{"outcome", Text("interrupted")}});
     rig.Scope(kBoth, {}, 3U);
-    ASSERT_EQ(rig.RecordedFor("arm_move"), 1U);
-    ASSERT_EQ(rig.RecordedFor("tool_move"), 1U);
+    ASSERT_NE(rig.Hold("arm_move"), nullptr);
+    ASSERT_NE(rig.Hold("tool_move"), nullptr);
 
     const auto offers = rig.owner->Offers();
     const auto arm = std::find_if(offers.begin(), offers.end(),
                                   [](const RecoveryOffer &offer) { return offer.node_instance_id == "arm_move"; });
     ASSERT_NE(arm, offers.end());
     ASSERT_NE(std::find(arm->actions.begin(), arm->actions.end(), action), arm->actions.end());
+    EXPECT_EQ(std::find(arm->actions.begin(), arm->actions.end(), "retry_runtime_step"), arm->actions.end());
     rig.Command(1U, "apply_recovery_action", Press(*arm, action));
 
     // The O5 attention check covers the arm's held motion only.

@@ -1,8 +1,8 @@
 #include "io_blackboard_snapshot.hpp"
 
 #include <cmath>
-#include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <string_view>
 
@@ -13,14 +13,11 @@ using Reply = Result<std::shared_ptr<const Snapshot>>;
 using Descriptors = std::map<std::string_view, IoConditionValueKind>;
 using Values = std::map<std::string_view, const IoBlackboardValueDTO*>;
 
-Reply invalid(const char* reason) {
-  return Reply::Err(
-      {"invalid_request", "Program blackboard snapshot is invalid", {{"reason", reason}}});
+Reply invalid(const ErrorReason reason) {
+  return Reply::Err(MakeError(ErrorCode::kInvalidRequest, reason));
 }
 Reply stale() {
-  return Reply::Err({"stale_generation",
-                     "Program blackboard scope is not current",
-                     {{"reason", "program_bb_scope_stale"}}});
+  return Reply::Err(MakeError(ErrorCode::kStaleGeneration, ErrorReason::program_bb_scope_stale));
 }
 
 bool text_valid(const std::string& text) {
@@ -50,11 +47,12 @@ bool consume(std::size_t amount, std::size_t maximum, std::size_t& used) {
   return true;
 }
 
-const char* validate_value(const IoBlackboardValueDTO& row, const Descriptors& descriptors) {
+std::optional<ErrorReason> validate_value(const IoBlackboardValueDTO& row,
+                                          const Descriptors& descriptors) {
   const auto key = descriptors.find(row.name);
-  if (key == descriptors.end()) return "program_bb_key_union_mismatch";
-  if (row.value_kind != key->second) return "program_bb_value_kind_mismatch";
-  if (!row.value) return nullptr;
+  if (key == descriptors.end()) return ErrorReason::program_bb_key_union_mismatch;
+  if (row.value_kind != key->second) return ErrorReason::program_bb_value_kind_mismatch;
+  if (!row.value) return std::nullopt;
   const bool exact = [&] {
     switch (row.value_kind) {
       case IoConditionValueKind::kBoolean:
@@ -68,10 +66,10 @@ const char* validate_value(const IoBlackboardValueDTO& row, const Descriptors& d
     }
     return false;
   }();
-  if (!exact) return "program_bb_value_type_mismatch";
+  if (!exact) return ErrorReason::program_bb_value_type_mismatch;
   if (const auto* number = std::get_if<double>(&*row.value); number && !std::isfinite(*number))
-    return "program_bb_value_nonfinite";
-  return nullptr;
+    return ErrorReason::program_bb_value_nonfinite;
+  return std::nullopt;
 }
 
 std::size_t payload_bytes(const IoBlackboardValueDTO& row) {
@@ -95,63 +93,58 @@ Reply ValidateAndBuildProgramBlackboardSnapshot(
     const IoProgramBlackboardPublicationDTO& publication) {
   if (!scope_valid(binding.scope) || !text_valid(binding.source_id.value()) ||
       !text_valid(binding.incarnation.value()) || binding.maximum_value_bytes == 0U)
-    return invalid("program_bb_binding_invalid");
+    return invalid(ErrorReason::program_bb_binding_invalid);
   if (publication.scope != binding.scope) return stale();
-  if (publication.trusted_received_at_ns < 0) return invalid("program_bb_receipt_invalid");
+  if (publication.trusted_received_at_ns < 0) return invalid(ErrorReason::program_bb_receipt_invalid);
 
   // Bound key names before allocating the lookup. Nonempty names also bound
   // the number of map entries under the trusted aggregate capacity.
   std::size_t name_bytes = 0U;
   for (const auto& key : binding.keys) {
     if (!text_valid(key.name) || !kind_valid(key.value_kind))
-      return invalid("program_bb_key_descriptor_invalid");
+      return invalid(ErrorReason::program_bb_key_descriptor_invalid);
     if (!consume(key.name.size(), binding.maximum_value_bytes, name_bytes))
-      return invalid("program_bb_value_bound_exceeded");
+      return invalid(ErrorReason::program_bb_value_bound_exceeded);
   }
   Descriptors descriptors;
   for (const auto& key : binding.keys)
     if (!descriptors.emplace(key.name, key.value_kind).second)
-      return invalid("program_bb_duplicate_key");
+      return invalid(ErrorReason::program_bb_duplicate_key);
 
   Values candidate;
   if (!previous) {
     if (publication.kind != IoBlackboardPublicationKind::kBaseline ||
-        publication.message_sequence != 1U || publication.previous_sequence != 0U)
-      return invalid("program_bb_baseline_required");
+        publication.message_sequence != 1U)
+      return invalid(ErrorReason::program_bb_baseline_required);
     if (publication.values.size() != binding.keys.size())
-      return invalid("program_bb_key_union_mismatch");
+      return invalid(ErrorReason::program_bb_key_union_mismatch);
   } else {
     if (previous->scope != binding.scope || previous->source_id != binding.source_id ||
         previous->incarnation != binding.incarnation)
       return stale();
     if (previous->message_sequence == 0U || previous->trusted_received_at_ns < 0)
-      return invalid("program_bb_previous_snapshot_invalid");
+      return invalid(ErrorReason::program_bb_previous_snapshot_invalid);
     if (publication.kind != IoBlackboardPublicationKind::kUpdate)
-      return invalid("program_bb_update_required");
-    if (previous->message_sequence == std::numeric_limits<std::uint64_t>::max())
-      return invalid("program_bb_sequence_exhausted");
-    if (publication.previous_sequence != previous->message_sequence ||
-        publication.message_sequence != previous->message_sequence + 1U)
-      return invalid("program_bb_sequence_mismatch");
+      return invalid(ErrorReason::program_bb_update_required);
     if (publication.values.empty() || publication.values.size() > binding.keys.size() ||
         previous->values.size() != binding.keys.size())
-      return invalid("program_bb_key_union_mismatch");
+      return invalid(ErrorReason::program_bb_key_union_mismatch);
     std::size_t previous_bytes = name_bytes;
     for (const auto& row : previous->values) {
-      if (const auto* reason = validate_value(row, descriptors)) return invalid(reason);
+      if (const auto reason = validate_value(row, descriptors)) return invalid(*reason);
       if (!consume(payload_bytes(row), binding.maximum_value_bytes, previous_bytes))
-        return invalid("program_bb_value_bound_exceeded");
-      if (!candidate.emplace(row.name, &row).second) return invalid("program_bb_duplicate_key");
+        return invalid(ErrorReason::program_bb_value_bound_exceeded);
+      if (!candidate.emplace(row.name, &row).second) return invalid(ErrorReason::program_bb_duplicate_key);
     }
   }
 
   std::set<std::string_view> changed;
   for (const auto& row : publication.values) {
-    if (const auto* reason = validate_value(row, descriptors)) return invalid(reason);
-    if (!changed.insert(row.name).second) return invalid("program_bb_duplicate_key");
+    if (const auto reason = validate_value(row, descriptors)) return invalid(*reason);
+    if (!changed.insert(row.name).second) return invalid(ErrorReason::program_bb_duplicate_key);
     candidate.insert_or_assign(row.name, &row);
   }
-  if (candidate.size() != descriptors.size()) return invalid("program_bb_key_union_mismatch");
+  if (candidate.size() != descriptors.size()) return invalid(ErrorReason::program_bb_key_union_mismatch);
 
   // Preflight the proposed WHOLE retained state, not just this frame. Earlier
   // successful updates cannot accumulate arbitrarily large sibling strings.
@@ -159,7 +152,7 @@ Reply ValidateAndBuildProgramBlackboardSnapshot(
   for (const auto& [name, row] : candidate) {
     (void)name;
     if (!consume(payload_bytes(*row), binding.maximum_value_bytes, bytes))
-      return invalid("program_bb_value_bound_exceeded");
+      return invalid(ErrorReason::program_bb_value_bound_exceeded);
   }
   std::vector<IoBlackboardValueDTO> values;
   values.reserve(candidate.size());

@@ -122,7 +122,6 @@ struct IoSignalLimitsDTO final {
   std::size_t records_per_source;
   std::size_t maximum_watches;
   std::size_t maximum_identity_bytes;
-  std::size_t maximum_error_bytes;
   /// Exact installed-source overrides; the common bound remains for direct callers.
   std::map<InterruptSourceId, std::size_t> records_per_source_overrides{};
 };
@@ -175,7 +174,10 @@ enum class IoSourceLossReason {
   kDisconnected,
   kIncarnationChanged,
   kIngressOverflow,
-  kIngressLoss
+  kIngressLoss,
+  /// The exact installed Program-values sender declared its own source lost
+  /// (its `lost` frame; OD-498 (c), OD-499 (52)).
+  kSenderDeclaredLost
 };
 
 enum class IoIngressLossReason {
@@ -333,6 +335,10 @@ struct IoWatchResultDTO final {
   IoWatchState state;
   std::optional<IoSignalObservationDTO> observation;
   std::optional<IoSignalSampleDTO> matched_sample;
+  /// OD-673: the condition already held when the watch was armed (decided
+  /// at its registration, from the sample it was armed on); false for a
+  /// watch met later, or not met.
+  bool matched_when_armed{false};
 };
 
 }  // namespace manyforge::core

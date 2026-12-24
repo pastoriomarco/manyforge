@@ -256,8 +256,6 @@ fixture_model_urdf(const Lite6StructuralRetentionFixture &structural) {
     }
     profile.emplace_back("joint_names", CanonicalValue(std::move(joints)));
     profile.emplace_back("max_deceleration_on_cancel_rad_s2", CanonicalValue(std::move(cancel)));
-  } else {
-    profile.emplace_back("gripper_joint_name", CanonicalValue("right_finger_joint"));
   }
   CanonicalValue::Object configuration{
       {"controller_profiles",
@@ -558,7 +556,23 @@ assistant_source(const bool composer_draft_enabled = false) {
             })},
        })},
       {"modes", CanonicalValue(std::move(modes))},
-      {"prompt_templates", CanonicalValue(CanonicalValue::Object{})},
+      // The assistant fixture without Composer Draft carries one prompt
+      // template, for the Apply's template-variable check (C23).
+      {"prompt_templates",
+       composer_draft_enabled
+           ? CanonicalValue(CanonicalValue::Object{})
+           : CanonicalValue(CanonicalValue::Object{
+                 {"pick",
+                  CanonicalValue(CanonicalValue::Object{
+                      {"response_contract",
+                       CanonicalValue(CanonicalValue::Object{
+                           {"response_mode", CanonicalValue("json_object")}})},
+                      {"template_text", CanonicalValue("Pick the {{colour}} part")},
+                      {"variables", CanonicalValue(CanonicalValue::Object{
+                                        {"colour", CanonicalValue("string")}})},
+                      {"version", CanonicalValue("1")},
+                  })},
+             })},
   });
 }
 
@@ -1643,6 +1657,7 @@ assistant_source(const bool composer_draft_enabled = false) {
                CanonicalValue(CanonicalValue::Object{
                    {"command_target_id",
                     CanonicalValue(std::string(kLite6GripperTargetId))},
+                   {"max_attached_objects", CanonicalValue(1.0)},
                    {"model_group_roles",
                     CanonicalValue(CanonicalValue::Array{
                         CanonicalValue(CanonicalValue::Object{
@@ -2673,8 +2688,9 @@ make_applicability_inputs(
                 {"stop_mode", CanonicalValue("soft_on_path")},
                 {"jerk_limits_enabled", CanonicalValue(true)},
                 {"deceleration_time_s", CanonicalValue(1.0)},
-                {"recoverable_substitution_mode",
-                 CanonicalValue("spring_back_hold")},
+                {"fallback_stop_modes",
+                 CanonicalValue(CanonicalValue::Array{
+                     CanonicalValue("spring_back_hold")})},
                 {"per_resource_limits",
                  CanonicalValue(std::move(resource_limits))},
                 {"allow_natural_completion_on_short_path",

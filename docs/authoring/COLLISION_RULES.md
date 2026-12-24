@@ -172,9 +172,43 @@ link1 to link6, but not the base link.
 A component, collision body, link or Scene object that the cell does not
 have refuses the move (`collision_rule_selection_unresolved`); a model group
 the component's model does not have, or whose links carry no collision body,
-refuses the Apply with the same code. An
-`attached_object` selection may select nothing: the rule then holds no pair
-until the component carries an object.
+refuses the Apply with the same code. If an `attached_object` selection is
+empty, it contributes no pairs to the rule.
+
+If a move requires a particular part, put **Check object** (Scene) before
+it in a **Sequence**. Set the object to the part, select only **carried**
+and set the target to the expected gripper. The Sequence reaches the move
+only if the check succeeds. Use the same guard before **Detach carried
+object** when the Program needs to distinguish an absent object from one
+carried by a different target. See [Checking objects during a run](NEW_SCENARIO.md#checking-objects-during-a-run)
+and [grasp loss](INTERRUPTS.md).
+
+## When a move uses the Scene
+
+ManyForge resolves a move's target against the Scene it captures when it
+admits the move. For example, if the Program uses a part as the target frame,
+removing or reloading that part later does not retarget the admitted move.
+Make the Scene change before starting the move if the target must reflect it.
+
+For a relative move, `target_reference` and `offset_reference` can
+name a `runtime_object` using `runtime_object_id`. The ID names a
+`scene_resource` blackboard key. A move attempt takes the value of each
+referenced key once and uses that value for every reference to the key in
+the attempt. Set the key before the move. If its bound Scene resource is
+missing when the move resolves, the move fails with `missing_reference`
+and reason `runtime_object_binding_invalid`. For a known binding, the
+details name both the key (`reference_id`) and object (`scene_resource_id`).
+
+During the move, the collision monitor checks the current pose and the
+look-ahead checks the remaining path against the latest published Scene.
+Both use observed joint positions for other robots. For a move with
+contact rules, these checks keep the policy admitted for that move.
+
+If an edit puts an obstacle in the robot's path, a detected blocking
+collision triggers a Stop. The default look-ahead covers the next two
+seconds of motion. An obstacle farther ahead comes into that check when
+it enters the horizon. Publishing the edit and detecting the collision
+are separate steps.
 
 ## The first rule
 
@@ -303,6 +337,24 @@ rule with a depth limit they also check the depth; for a release rule they
 follow the release. The look-ahead check also applies a contact rule's
 "only at the end" fraction and a spring's step limit; the monitor of the
 current position checks a spring's depth only.
+
+When the scene changes, the controller applies the move and cell rules again
+to the new scene. A pair keeps its release and depth history across checks
+while its rule value stays the same. A new pair or a changed rule starts
+from the first sample under that rule.
+
+If a named scene object disappears during a move, that selector matches
+no bodies until the object returns. Other selectors still apply. A new move
+still requires the named object at admission. If a scene change causes two
+cell rules or two move rules to cover the same pair, or raises the number
+of tracked pairs above 64, the affected motion stops. The fault identifies
+the overlap or capacity limit.
+
+In a Parallel branch, attaching a part while the arm is still moving can
+stop the arm. The attachment allows the designated grip surfaces to touch
+the part. If the part still touches its support, the running move needs a
+rule allowing that contact. A release rule on the next lift applies only
+when that lift starts.
 
 ### Depth between two meshes
 

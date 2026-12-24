@@ -25,11 +25,12 @@ const rows: ComponentManagerRow[] = [
 function workspace(revision: number) {
   return {
     draft: {
-      id: 'draft', revision, document: { api_version: 'manyforge.deployment_intent.v3' },
+      id: 'draft', revision, document: { api_version: 'manyforge.deployment_intent.v4' },
       deploymentRevision: null, differsFromSaved: true,
     },
     saved: { path: '/projects/cell.scenario', deploymentRevision: null, differsFromApplied: false },
-    managerApplied: { activationOrder: null, deploymentRevision: 'sha256:applied', scenarioId: 'cell' },
+    laneReadiness: {},
+    managerApplied: { lanes: [], activationOrder: null, deploymentRevision: 'sha256:applied', scenarioId: 'cell' },
     runAdmission: { ready: false, reason: 'Deployment Draft differs from Manager Applied' },
   };
 }

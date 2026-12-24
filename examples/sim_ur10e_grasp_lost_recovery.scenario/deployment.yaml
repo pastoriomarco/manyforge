@@ -1,5 +1,5 @@
 {
-  "api_version": "manyforge.deployment_intent.v3",
+  "api_version": "manyforge.deployment_intent.v4",
   "assistant_profile_id": null,
   "attachments": [
     {
@@ -19,18 +19,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [
-      "robotiq_2f_140_gripper",
-      "ros2_control"
-    ],
-    "tags": [
-      "isaac-sim",
-      "pick-and-place",
-      "robotiq",
-      "ur10e"
-    ]
-  },
   "components": [
     {
       "component_id": "isaac_scene_objects",
@@ -126,14 +114,6 @@
             }
           ],
           "execution_tick_hz": 100,
-          "initial_joint_positions_rad": [
-            2.63422544,
-            -0.875980752,
-            1.551074106,
-            -2.29231544,
-            -1.560498884,
-            -2.038544566
-          ],
           "planner_rng_seed": 12345,
           "runtime_collision_immediate_query_budget_ms": 75.0,
           "runtime_collision_lookahead_cycle_budget_ms": 350.0,
@@ -147,6 +127,28 @@
         "runtime_kind": "ros2_control"
       },
       "frame_prefix": "",
+      "lanes": {
+        "mock": {
+          "initial_joint_positions_rad": [
+            2.63422544,
+            -0.875980752,
+            1.551074106,
+            -2.29231544,
+            -1.560498884,
+            -2.038544566
+          ]
+        },
+        "isaac": {
+          "initial_joint_positions_rad": [
+            2.63422544,
+            -0.875980752,
+            1.551074106,
+            -2.29231544,
+            -1.560498884,
+            -2.038544566
+          ]
+        }
+      },
       "model_source": {
         "package_roots": {
           "manyforge_example_models": {

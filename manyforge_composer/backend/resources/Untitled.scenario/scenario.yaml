@@ -6,14 +6,14 @@
   },
   "description": "",
   "members": {
-    "deployment.yaml": "sha256:29374ec9547f1bd529371b912b074d564ac275d5ea9f9e9d3347ad13385929cb",
-    "program.yaml": "sha256:da82a6183b26283689fd3b619d0832529e37d22d29395377c8c2fde12dc0e767"
+    "deployment.yaml": "sha256:fba24e6c1e999c2cb10ec594859f84499d5d3fbeb0c13152d706a2ee95ee2966",
+    "program.yaml": "sha256:104afa68446cd0f154f793834470e054e7dbfa275ab83ccfd325e6330ec1c948"
   },
   "name": "Untitled",
   "saved_status": {
-    "checked_content_digest": "sha256:fbb81c11229ffc6d6c82a14e4671a5a854599404530c55410a4757d26e0c3a2e",
+    "checked_content_digest": "sha256:1764225343422003f5ba782cb68cca79b03d790c5518d9fc8546c387d848e82f",
     "last_known_status": "incomplete",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "Untitled",
   "source_snapshot": {

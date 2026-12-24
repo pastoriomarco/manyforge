@@ -1,12 +1,12 @@
 #include "roboplan_worker_protocol.hpp"
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
-#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -22,14 +22,17 @@ namespace {
 constexpr std::size_t kHardMaximumCodecBytes = 256U * 1024U * 1024U;
 constexpr std::size_t kMaximumStringBytes = 16U * 1024U * 1024U;
 constexpr std::size_t kMaximumVectorElements = 1'000'000U;
-constexpr std::size_t kMaximumMapElements = 4096U;
 
+/// A codec refusal: a frame the protocol's rules do not allow. Its text is
+/// ManyForge prose for the log only; the peer frames it typed.
 [[noreturn]] void fail(std::string message) {
-  throw std::invalid_argument("RoboPlan worker protocol: " +
-                              std::move(message));
+  throw ProtocolViolation("RoboPlan worker protocol: " + std::move(message));
 }
 
-class Encoder final {
+/// The encoder over its byte storage: a std::string (Encoder), or a fixed
+/// array for a fixed-size message (no heap allocation).
+template <typename Bytes>
+class BasicEncoder final {
  public:
   void u8(std::uint8_t value) { bytes_.push_back(static_cast<char>(value)); }
 
@@ -79,7 +82,7 @@ class Encoder final {
     }
   }
 
-  [[nodiscard]] std::string finish() && {
+  [[nodiscard]] Bytes finish() && {
     if (bytes_.size() > kHardMaximumCodecBytes) {
       fail("encoded message exceeds its hard byte bound");
     }
@@ -87,7 +90,25 @@ class Encoder final {
   }
 
  private:
-  std::string bytes_;
+  Bytes bytes_;
+};
+using Encoder = BasicEncoder<std::string>;
+
+/// Fixed-capacity encoder storage: exactly the wire form of a fixed-size
+/// message, on the stack.
+template <std::size_t N>
+class FixedBytes final {
+ public:
+  void push_back(const char value) {
+    if (size_ == N) fail("encoded message exceeds its fixed size");
+    bytes_[size_++] = value;
+  }
+  [[nodiscard]] std::size_t size() const noexcept { return size_; }
+  [[nodiscard]] const std::array<char, N> &bytes() const noexcept { return bytes_; }
+
+ private:
+  std::array<char, N> bytes_{};
+  std::size_t size_{0U};
 };
 
 class Decoder final {
@@ -720,32 +741,39 @@ void write_shape(Encoder& encoder, const core::CollisionShapeDTO& shape) {
   }
 }
 
-void write_error(Encoder& encoder, const core::ErrorDTO& value) {
-  encoder.string(value.code);
-  encoder.string(value.message);
-  if (value.details.size() > kMaximumMapElements) {
-    fail("error details exceed their element bound");
+/// The producer named on an error this protocol frames: the worker is the
+/// only side that sends errors, so an error built without a producer is the
+/// worker's (the wire requires one).
+constexpr std::string_view kWorkerProducer = "candidate_worker";
+
+/// The one typed error as its generated `link::LinkError` bytes (OD-517
+/// H-4(a)): no message, no string map. Written whole (the record form,
+/// core::PackLinkError), not lean: this is the local pipe between the host
+/// and its worker process, not a link; the host reads the error back whole,
+/// so that what it records (OD-547 (1)) and sends is complete, and the lean
+/// cut happens where the host puts it on a link (typed_values::WriteLinkError).
+void write_error(Encoder& encoder, core::ErrorDTO value) {
+  if (value.producer.empty()) {
+    value.producer = std::string(kWorkerProducer);
   }
-  encoder.u32(static_cast<std::uint32_t>(value.details.size()));
-  for (const auto& [key, detail] : value.details) {
-    encoder.string(key);
-    encoder.string(detail);
+  if (value.cause && value.cause->producer.empty()) {
+    value.cause->producer = std::string(kWorkerProducer);
   }
+  flatbuffers::FlatBufferBuilder builder;
+  core::PackLinkError(builder, value);
+  encoder.string({reinterpret_cast<const char*>(builder.GetBufferPointer()),
+                  builder.GetSize()});
 }
 
 [[nodiscard]] core::ErrorDTO read_error(Decoder& decoder) {
-  core::ErrorDTO value{decoder.string(), decoder.string(), {}};
-  const auto count = static_cast<std::size_t>(decoder.u32());
-  if (count > kMaximumMapElements) {
-    fail("error details exceed their element bound");
+  const auto bytes = decoder.string();
+  flatbuffers::Verifier verifier(
+      reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size());
+  if (!verifier.VerifyBuffer<link::LinkError>(nullptr)) {
+    fail("error payload is not a typed error");
   }
-  for (std::size_t index = 0U; index < count; ++index) {
-    auto key = decoder.string();
-    auto detail = decoder.string();
-    if (!value.details.emplace(std::move(key), std::move(detail)).second) {
-      fail("error details repeat a key");
-    }
-  }
+  core::ErrorDTO value;
+  flatbuffers::GetRoot<link::LinkError>(bytes.data())->UnPackTo(&value);
   return value;
 }
 
@@ -872,6 +900,13 @@ std::string encode_initialization(const WorkerInitializationDTO& value) {
         out.string(pair.first);
         out.string(pair.second);
       });
+  encoder.optional(
+      value.model.occupancy_map,
+      [](Encoder& out, const RoboPlanWorkerOccupancyMapDTO& map) {
+        out.string(map.native_geometry_name);
+        out.string(map.compiled_parent_frame);
+        write_pose(out, map.pose_in_parent);
+      });
   write_binding(encoder, value.binding);
   encoder.optional(
       value.candidate_config.rng_seed,
@@ -885,6 +920,7 @@ std::string encode_initialization(const WorkerInitializationDTO& value) {
   encoder.u32(value.candidate_config.planner_max_nodes);
   encoder.u8(static_cast<std::uint8_t>(value.candidate_config.cartesian_timing));
   encoder.u8(static_cast<std::uint8_t>(value.candidate_config.motion_timing));
+  encoder.boolean(value.occupancy_map_follows);
   return std::move(encoder).finish();
 }
 
@@ -923,6 +959,17 @@ WorkerInitializationDTO decode_initialization(std::string_view bytes) {
             return std::pair<std::string, std::string>{input.string(),
                                                        input.string()};
           });
+  model.occupancy_map = decoder.optional<RoboPlanWorkerOccupancyMapDTO>(
+      [](Decoder& input) {
+        RoboPlanWorkerOccupancyMapDTO map;
+        map.native_geometry_name = input.string();
+        map.compiled_parent_frame = input.string();
+        map.pose_in_parent = read_pose(input);
+        return map;
+      });
+  if (model.occupancy_map && (model.occupancy_map->native_geometry_name.empty() ||
+                              model.occupancy_map->compiled_parent_frame.empty()))
+    fail("occupancy map body is incomplete");
   auto binding = read_binding(decoder);
   RoboPlanCandidateComputerConfig candidate_config;
   candidate_config.rng_seed = decoder.optional<std::uint32_t>(
@@ -941,10 +988,16 @@ WorkerInitializationDTO decode_initialization(std::string_view bytes) {
   candidate_config.planner_max_nodes = decoder.u32();
   candidate_config.cartesian_timing = read_cartesian_speed_mode(decoder);
   candidate_config.motion_timing = read_motion_timing(decoder);
+  const bool occupancy_map_follows = decoder.boolean();
   decoder.require_end();
   return WorkerInitializationDTO{std::move(model), std::move(binding),
-                                 std::move(candidate_config)};
+                                 std::move(candidate_config),
+                                 occupancy_map_follows};
 }
+
+// The previous moving-replacement marker is still 1. Exact requests have
+// no extension, and a join has its own typed payload.
+enum class CandidateExtension : std::uint8_t { kMovingReplacement = 1U, kBlend = 2U };
 
 std::string encode_candidate_request(
     const RoboPlanCandidateRequestDTO& value,
@@ -960,8 +1013,10 @@ std::string encode_candidate_request(
   if ((!diagnostic && value.diagnostic_qualified_target) ||
       (diagnostic && !cartesian && !value.diagnostic_qualified_target) ||
       diagnostic != value.diagnostic_deadline_ns.has_value() ||
-      (diagnostic && value.moving_replacement))
+      (diagnostic && (value.moving_replacement || value.blend)))
     fail("invalid diagnostic plan fields");
+  if (value.moving_replacement && value.blend)
+    fail("moving replacement and blend are mutually exclusive");
   Encoder encoder;
   write_strong(encoder, value.controllable_component_id);
   write_strong(encoder, value.command_target_id);
@@ -1000,7 +1055,7 @@ std::string encode_candidate_request(
   });
   // Omit the complete extension when absent, preserving ordinary payloads.
   if (value.moving_replacement) {
-    encoder.boolean(true);
+    encoder.u8(static_cast<std::uint8_t>(CandidateExtension::kMovingReplacement));
     const auto &moving = *value.moving_replacement;
     encoder.u64(moving.source_goal.operation_id.value());
     encoder.u32(moving.source_goal.ordinal);
@@ -1029,6 +1084,19 @@ std::string encode_candidate_request(
     } else if (planning_deadline_ns) {
       fail("moving planning deadline needs a planning budget");
     }
+  }
+  if (value.blend) {
+    const auto &blend = *value.blend;
+    encoder.u8(static_cast<std::uint8_t>(CandidateExtension::kBlend));
+    write_trajectory(encoder, blend.active);
+    write_trajectory(encoder, blend.successor);
+    encoder.floating(blend.blend_zone_m);
+    encoder.floating(blend.source_speed_profile.velocity_scale);
+    encoder.floating(blend.source_speed_profile.acceleration_scale);
+    write_optional_double(encoder, blend.source_speed_profile.max_tcp_linear_speed_mps);
+    write_dynamics(encoder, blend.source_per_resource_dynamics_limits);
+    encoder.floating(blend.minimum_cut_s);
+    encoder.floating(blend.active_start_s);
   }
   return std::move(encoder).finish();
 }
@@ -1087,10 +1155,19 @@ RoboPlanCandidateRequestDTO decode_candidate_request(
       diagnostic != value.diagnostic_deadline_ns.has_value())
     fail("invalid diagnostic plan fields");
   if (!decoder.at_end()) {
-    if (diagnostic) fail("diagnostic plan cannot be a moving replacement");
-    if (!decoder.boolean()) {
-      fail("absent moving-replacement extension must be omitted");
+    if (diagnostic) fail("diagnostic plan cannot carry a candidate extension");
+    const auto extension = static_cast<CandidateExtension>(decoder.u8());
+    if (extension == CandidateExtension::kBlend) {
+      value.blend = core::BlendInputDTO{
+          read_trajectory(decoder), read_trajectory(decoder), decoder.floating(),
+          core::SpeedProfileDTO{decoder.floating(), decoder.floating(),
+                                read_optional_double(decoder)},
+          read_dynamics(decoder), decoder.floating(), decoder.floating()};
+      decoder.require_end();
+      return value;
     }
+    if (extension != CandidateExtension::kMovingReplacement)
+      fail("invalid candidate extension");
     value.moving_replacement = core::MovingReplacementInputDTO{
         core::ControllerGoalId{core::OperationNumber(decoder.u64()), decoder.u32(),
                                decoder.u32()},
@@ -1124,31 +1201,125 @@ RoboPlanCandidateRequestDTO decode_candidate_request(
 
 std::string encode_trajectory_result(
     const core::Result<core::TrajectoryDTO>& value,
-    const std::optional<core::ControlledStateDTO>& qualified_target) {
+    const std::optional<core::ControlledStateDTO>& qualified_target,
+    const std::optional<core::BlendSplitDTO> blend_split,
+    const std::optional<std::uint64_t> occupancy_map_revision) {
   Encoder encoder;
   encoder.boolean(value.ok());
   if (value.ok()) write_trajectory(encoder, value.value());
   else write_error(encoder, value.error());
   encoder.optional(qualified_target, write_controlled_state);
+  encoder.optional(occupancy_map_revision,
+                   [](Encoder& out, std::uint64_t revision) { out.u64(revision); });
+  if (blend_split) {
+    if (!value.ok() || qualified_target || !blend_split->valid())
+      fail("invalid blend cut result");
+    encoder.floating(blend_split->cut_s);
+    encoder.floating(blend_split->rejoin_s);
+    write_double_vector(encoder, blend_split->b_share);
+  }
   return std::move(encoder).finish();
 }
 
 core::Result<core::TrajectoryDTO> decode_trajectory_result(
-    std::string_view bytes, std::optional<core::ControlledStateDTO>* qualified_target) {
+    std::string_view bytes, std::optional<core::ControlledStateDTO>* qualified_target,
+    std::optional<core::BlendSplitDTO>* blend_split,
+    std::optional<std::uint64_t>* occupancy_map_revision) {
   Decoder decoder(bytes);
-  const bool ok = decoder.boolean();
-  if (ok) {
+  if (blend_split) blend_split->reset();
+  const auto read_map_revision = [](Decoder& input) {
+    return input.optional<std::uint64_t>([](Decoder& nested) { return nested.u64(); });
+  };
+  if (decoder.boolean()) {
     auto value = read_trajectory(decoder);
     auto target = decoder.optional<core::ControlledStateDTO>(read_controlled_state);
+    const auto map_revision = read_map_revision(decoder);
+    std::optional<core::BlendSplitDTO> split;
+    if (!decoder.at_end()) {
+      auto& received = split.emplace();
+      received.cut_s = decoder.floating();
+      received.rejoin_s = decoder.floating();
+      received.b_share = read_double_vector(decoder);
+      if (target || !received.valid()) fail("invalid blend cut result");
+    }
     decoder.require_end();
     if (qualified_target) *qualified_target = std::move(target);
+    if (blend_split) *blend_split = std::move(split);
+    if (occupancy_map_revision) *occupancy_map_revision = map_revision;
     return core::Result<core::TrajectoryDTO>::Ok(std::move(value));
   }
   auto value = read_error(decoder);
   auto target = decoder.optional<core::ControlledStateDTO>(read_controlled_state);
+  const auto map_revision = read_map_revision(decoder);
   decoder.require_end();
   if (qualified_target) *qualified_target = std::move(target);
+  if (occupancy_map_revision) *occupancy_map_revision = map_revision;
   return core::Result<core::TrajectoryDTO>::Err(std::move(value));
+}
+
+OccupancyMapMessageWire encode_occupancy_map_message_wire(const OccupancyMapMessageDTO& value) {
+  if (value.offer == 0U) fail("occupancy map message has no offer number");
+  BasicEncoder<FixedBytes<kOccupancyMapMessageBytes>> encoder;
+  encoder.u64(value.offer);
+  encoder.boolean(value.present);
+  encoder.u64(value.generation);
+  const auto bytes = std::move(encoder).finish();
+  if (bytes.size() != kOccupancyMapMessageBytes) fail("occupancy map message has the wrong size");
+  return bytes.bytes();
+}
+
+std::string encode_occupancy_map_message(const OccupancyMapMessageDTO& value) {
+  const auto wire = encode_occupancy_map_message_wire(value);
+  return std::string(wire.data(), wire.size());
+}
+
+OccupancyMapMessageDTO decode_occupancy_map_message(std::string_view bytes) {
+  if (bytes.size() != kOccupancyMapMessageBytes)
+    fail("occupancy map message has the wrong size");
+  Decoder decoder(bytes);
+  OccupancyMapMessageDTO value;
+  value.offer = decoder.u64();
+  value.present = decoder.boolean();
+  value.generation = decoder.u64();
+  decoder.require_end();
+  if (value.offer == 0U) fail("occupancy map message has no offer number");
+  return value;
+}
+
+std::string encode_occupancy_map_acknowledgement(const std::uint64_t offer) {
+  if (offer == 0U) fail("occupancy map acknowledgement has no offer number");
+  Encoder encoder;
+  encoder.u64(offer);
+  return std::move(encoder).finish();
+}
+
+std::uint64_t decode_occupancy_map_acknowledgement(std::string_view bytes) {
+  if (bytes.size() != kOccupancyMapAcknowledgementBytes)
+    fail("occupancy map acknowledgement has the wrong size");
+  Decoder decoder(bytes);
+  const auto offer = decoder.u64();
+  decoder.require_end();
+  if (offer == 0U) fail("occupancy map acknowledgement has no offer number");
+  return offer;
+}
+
+std::string encode_request_map(const RequestMapDTO& value) {
+  Encoder encoder;
+  encoder.u64(value.generation);
+  encoder.u64(value.offer);
+  return std::move(encoder).finish();
+}
+
+RequestMapDTO decode_request_map(const std::string_view payload,
+                                 std::string_view* const request) {
+  if (payload.size() < kRequestMapBytes) fail("request has no map generation");
+  Decoder decoder(payload.substr(0U, kRequestMapBytes));
+  RequestMapDTO value;
+  value.generation = decoder.u64();
+  value.offer = decoder.u64();
+  decoder.require_end();
+  *request = payload.substr(kRequestMapBytes);
+  return value;
 }
 
 std::string encode_ik_request(const WorkerIkRequestDTO& value) {
@@ -1208,7 +1379,8 @@ WorkerIkRequestDTO decode_ik_request(std::string_view bytes) {
 }
 
 std::string encode_ik_result(
-    const core::Result<std::vector<double>>& value) {
+    const core::Result<std::vector<double>>& value,
+    const std::optional<std::uint64_t> occupancy_map_revision) {
   Encoder encoder;
   encoder.boolean(value.ok());
   if (value.ok()) {
@@ -1216,32 +1388,50 @@ std::string encode_ik_result(
   } else {
     write_error(encoder, value.error());
   }
+  encoder.optional(occupancy_map_revision,
+                   [](Encoder& out, std::uint64_t revision) { out.u64(revision); });
   return std::move(encoder).finish();
 }
 
 core::Result<std::vector<double>> decode_ik_result(
-    std::string_view bytes) {
+    std::string_view bytes, std::optional<std::uint64_t>* occupancy_map_revision) {
   Decoder decoder(bytes);
+  const auto read_map_revision = [&decoder, occupancy_map_revision] {
+    auto revision =
+        decoder.optional<std::uint64_t>([](Decoder& nested) { return nested.u64(); });
+    decoder.require_end();
+    if (occupancy_map_revision) *occupancy_map_revision = revision;
+  };
   const bool ok = decoder.boolean();
   if (ok) {
     auto value = read_double_vector(decoder);
-    decoder.require_end();
+    read_map_revision();
     return core::Result<std::vector<double>>::Ok(std::move(value));
   }
   auto value = read_error(decoder);
-  decoder.require_end();
+  read_map_revision();
   return core::Result<std::vector<double>>::Err(std::move(value));
 }
 
-std::string encode_protocol_error(std::string_view detail) {
+std::string encode_protocol_error(const ProtocolErrorDTO& value) {
   Encoder encoder;
-  encoder.string(detail);
+  encoder.u8(static_cast<std::uint8_t>(value.kind));
+  encoder.string(value.mesh);
+  write_error(encoder, value.error);
   return std::move(encoder).finish();
 }
 
-std::string decode_protocol_error(std::string_view bytes) {
+ProtocolErrorDTO decode_protocol_error(std::string_view bytes) {
   Decoder decoder(bytes);
-  auto value = decoder.string();
+  const auto kind = decoder.u8();
+  if (kind > static_cast<std::uint8_t>(
+                 ProtocolErrorKind::kSceneMeshUnavailable)) {
+    fail("protocol-error kind is invalid");
+  }
+  ProtocolErrorDTO value;
+  value.kind = static_cast<ProtocolErrorKind>(kind);
+  value.mesh = decoder.string();
+  value.error = read_error(decoder);
   decoder.require_end();
   return value;
 }

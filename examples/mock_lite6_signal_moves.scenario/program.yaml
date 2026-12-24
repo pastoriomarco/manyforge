@@ -19,15 +19,7 @@
   },
   "catalog": {
     "api_version": "manyforge.node_catalog.v4",
-    "content_version": "5.1.0"
-  },
-  "compatibility": {
-    "assistant": "forbidden",
-    "requires": [],
-    "tags": [
-      "lite6",
-      "r5-live-trial"
-    ]
+    "content_version": "5.2.0"
   },
   "forest": [
     {

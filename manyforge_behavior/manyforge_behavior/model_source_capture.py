@@ -676,7 +676,16 @@ def capture_deployment_model_sources(
         configuration = raw_component.get("configuration")
         model_free = isinstance(configuration, Mapping) and configuration.get(
             "runtime_kind"
-        ) in ("io_provider", "pose_source", "ai_model", "assistant", "simulator")
+        ) in (
+            "io_provider",
+            "pose_source",
+            "ai_model",
+            "assistant",
+            "simulator",
+            "data_exchange",
+            "perception",
+            "sensor",
+        )
         # A robot controller's owner (no runtime kind) or member without a model source.
         robot_controller_row = "owner" in raw_component or (
             isinstance(configuration, Mapping) and "runtime_kind" not in configuration
@@ -684,9 +693,10 @@ def capture_deployment_model_sources(
         if source is None and "model_source" not in raw_component and (
             model_free or robot_controller_row
         ):
-            # A model-free I/O device, pose source, AI model, assistant or
-            # simulator (OD-427), a robot controller's owner or its I/O member has no
-            # model source closure.
+            # A model-free I/O device, pose source, AI model, assistant,
+            # simulator, perception component (its workpiece mesh is a scene
+            # mesh) or sensor (point cloud source, occupancy map), a robot
+            # controller's owner or its I/O member has no model source closure.
             if (
                 not isinstance(component_id, str)
                 or not component_id
@@ -872,6 +882,27 @@ def program_scene_mesh_uris(program: Any) -> list[str]:
     return sorted({shape["mesh_resource_uri"] for shape in program_scene_mesh_shapes(program)})
 
 
+def rebase_scene_mesh_path(
+    uri: str,
+    *,
+    source_project_folder: str | os.PathLike[str],
+    destination_project_folder: str | os.PathLike[str] | None,
+) -> str:
+    """One scene mesh path rewritten so it names the same file from another
+    project folder (absolute when there is none), as Save as rebases model
+    sources. An absolute path stays; a path with a URI scheme is left for the
+    path rule to refuse."""
+
+    if not uri or os.path.isabs(uri) or _URI_SCHEME_TEXT.match(uri):
+        return uri
+    target = os.path.normpath(os.path.join(os.fspath(source_project_folder), uri))
+    if destination_project_folder is None:
+        return target
+    return PurePosixPath(
+        os.path.relpath(target, os.fspath(destination_project_folder))
+    ).as_posix()
+
+
 def rebase_program_scene_mesh_paths(
     program: Mapping[str, Any],
     *,
@@ -879,37 +910,70 @@ def rebase_program_scene_mesh_paths(
     destination_project_folder: str | os.PathLike[str],
 ) -> dict[str, Any]:
     """The Program (or its authoring forest) with every relative scene mesh
-    path rewritten so it names the same file from another project folder, as
-    Save as rebases model sources. Absolute paths stay; a path with a URI
-    scheme is left for the path rule to refuse."""
+    path rebased (``rebase_scene_mesh_path``)."""
 
     result = deepcopy(dict(program))
-    source = os.fspath(source_project_folder)
-    destination = os.fspath(destination_project_folder)
     for shape in program_scene_mesh_shapes(result):
-        uri = shape["mesh_resource_uri"]
-        if not uri or os.path.isabs(uri) or _URI_SCHEME_TEXT.match(uri):
-            continue
-        target = os.path.normpath(os.path.join(source, uri))
-        shape["mesh_resource_uri"] = PurePosixPath(
-            os.path.relpath(target, destination)
-        ).as_posix()
+        shape["mesh_resource_uri"] = rebase_scene_mesh_path(
+            shape["mesh_resource_uri"],
+            source_project_folder=source_project_folder,
+            destination_project_folder=destination_project_folder,
+        )
     return result
+
+
+PERCEPTION_RUNTIME_KIND: Final = "perception"
+
+
+def perception_workpiece_models(deployment: Any) -> Iterator[dict[str, Any]]:
+    """Every workpiece mesh row (``workpiece_model.meshes[]``, OD-469 P2-5) of
+    every perception component of a Deployment (``runtime_kind: perception``,
+    OD-460) whose mesh URI is text; the compiler's closed schema checks the
+    rest."""
+
+    components = deployment.get("components") if isinstance(deployment, Mapping) else None
+    for component in components if isinstance(components, list) else ():
+        configuration = component.get("configuration") if isinstance(component, Mapping) else None
+        if not isinstance(configuration, Mapping) or (
+            configuration.get("runtime_kind") != PERCEPTION_RUNTIME_KIND
+        ):
+            continue
+        runtime = configuration.get("runtime_configuration")
+        model = runtime.get("workpiece_model") if isinstance(runtime, Mapping) else None
+        meshes = model.get("meshes") if isinstance(model, Mapping) else None
+        for mesh in meshes if isinstance(meshes, list) else ():
+            if isinstance(mesh, dict) and isinstance(mesh.get("mesh_resource_uri"), str):
+                yield mesh
+
+
+def activation_scene_mesh_uris(program: Any, deployment: Any) -> list[str]:
+    """The scene meshes an activation captures, sorted and unique: the
+    Program's and every perception component's workpiece mesh (the
+    deployment verifier's ``activation_scene_mesh_uris``)."""
+
+    return sorted(
+        set(program_scene_mesh_uris(program))
+        | {model["mesh_resource_uri"] for model in perception_workpiece_models(deployment)}
+    )
 
 
 def capture_program_scene_meshes(
     program: Mapping[str, Any] | None,
+    deployment: Mapping[str, Any],
     *,
     project_folder: str | os.PathLike[str] | None,
     paths: ProjectPathRule,
 ) -> dict[str, Any]:
-    """Capture every Program scene mesh once (activation scene-mesh closure v1)."""
+    """Capture every scene mesh of one activation once (activation scene-mesh
+    closure v1): the Program's and the Deployment's perception workpiece
+    meshes (``activation_scene_mesh_uris``), each resolved against the
+    Scenario project folder by the one project path rule (OD-335)."""
 
-    uris = program_scene_mesh_uris(program)
+    uris = activation_scene_mesh_uris(program, deployment)
     if len(uris) > MAX_SCENE_MESHES:
         raise SceneMeshPathError(
             "scene_mesh_bounds_exceeded",
-            f"the Program names {len(uris)} scene meshes; at most "
+            f"the Program and Deployment name {len(uris)} scene meshes; at most "
             f"{MAX_SCENE_MESHES} are captured",
             uri=None,
         )
@@ -923,7 +987,7 @@ def capture_program_scene_meshes(
         if total > MAX_CLOSURE_BYTES:
             raise SceneMeshPathError(
                 "scene_mesh_bounds_exceeded",
-                f"the Program's scene meshes exceed the {MAX_CLOSURE_BYTES}-byte bound",
+                f"the scene meshes exceed the {MAX_CLOSURE_BYTES}-byte bound",
                 uri=uri,
             )
         rows.append({

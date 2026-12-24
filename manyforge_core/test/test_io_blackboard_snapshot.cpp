@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <limits>
 
@@ -27,7 +28,6 @@ IoProgramBlackboardPublicationDTO baseline(const IoProgramBlackboardSourceBindin
   return {source.scope,
           PublicationKind::kBaseline,
           1U,
-          0U,
           {{"text", Kind::kString, IoConditionValueDTO{std::string("hello")}},
            {"flag", Kind::kBoolean, IoConditionValueDTO{false}},
            {"count", Kind::kInt64, IoConditionValueDTO{std::int64_t(-9)}},
@@ -38,7 +38,7 @@ IoProgramBlackboardPublicationDTO baseline(const IoProgramBlackboardSourceBindin
 std::shared_ptr<const Snapshot> start(const IoProgramBlackboardSourceBindingDTO& source) {
   const auto result = ValidateAndBuildProgramBlackboardSnapshot(source, {}, baseline(source));
   if (!result.ok()) {
-    ADD_FAILURE() << result.error().details.at("reason");
+    ADD_FAILURE() << ErrorJson(result.error());
     return {};
   }
   return result.value();
@@ -47,7 +47,7 @@ std::shared_ptr<const Snapshot> start(const IoProgramBlackboardSourceBindingDTO&
 IoProgramBlackboardPublicationDTO update(const IoProgramBlackboardSourceBindingDTO& source,
                                          std::vector<IoBlackboardValueDTO> values,
                                          std::uint64_t sequence = 2U) {
-  return {source.scope, PublicationKind::kUpdate, sequence, sequence - 1U, std::move(values), 20};
+  return {source.scope, PublicationKind::kUpdate, sequence, std::move(values), 20};
 }
 
 const IoBlackboardValueDTO& key(const Snapshot& snapshot, std::string name) {
@@ -56,9 +56,9 @@ const IoBlackboardValueDTO& key(const Snapshot& snapshot, std::string name) {
   throw std::logic_error("missing fixture key");
 }
 
-void expect_reason(const Result<std::shared_ptr<const Snapshot>>& result, const char* reason) {
+void expect_reason(const Result<std::shared_ptr<const Snapshot>>& result, const ErrorReason reason) {
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), reason);
+  EXPECT_TRUE(HasReason(result.error(), reason)) << ErrorJson(result.error());
 }
 
 TEST(ProgramBlackboardSnapshot, BaselineBuildsCompleteCanonicalTypedSnapshot) {
@@ -100,78 +100,49 @@ TEST(ProgramBlackboardSnapshot, UpdateIsWholeSnapshotAtomicAndUnsetIsPerKey) {
   auto invalid = update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}},
                                  {"count", Kind::kInt64, IoConditionValueDTO{2.0}}});
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, previous, invalid),
-                "program_bb_value_type_mismatch");
+                ErrorReason::program_bb_value_type_mismatch);
   EXPECT_EQ(previous->values, original);
   EXPECT_EQ(previous->message_sequence, 1U);
 }
 
-TEST(ProgramBlackboardSnapshot, BaselineMustBeFirstExactUnionAtOneZero) {
+TEST(ProgramBlackboardSnapshot, BaselineMustBeFirstExactUnionAtOne) {
   const auto source = binding();
   auto frame = baseline(source);
   frame.kind = PublicationKind::kUpdate;
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, frame),
-                "program_bb_baseline_required");
+                ErrorReason::program_bb_baseline_required);
   frame = baseline(source);
   frame.message_sequence = 2;
-  frame.previous_sequence = 1;
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, frame),
-                "program_bb_baseline_required");
+                ErrorReason::program_bb_baseline_required);
   frame = baseline(source);
   frame.values.pop_back();
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, frame),
-                "program_bb_key_union_mismatch");
+                ErrorReason::program_bb_key_union_mismatch);
   frame = baseline(source);
   frame.values[0].name = "unknown";
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, frame),
-                "program_bb_key_union_mismatch");
+                ErrorReason::program_bb_key_union_mismatch);
   frame = baseline(source);
   frame.values[0] = frame.values[1];
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, frame),
-                "program_bb_duplicate_key");
+                ErrorReason::program_bb_duplicate_key);
 }
 
-TEST(ProgramBlackboardSnapshot, UpdatesRequireExactNextSequenceAndNeverRebaseline) {
+TEST(ProgramBlackboardSnapshot, UpdatesNeverRebaselineAndCompareNoSequence) {
   const auto source = binding();
   const auto previous = start(source);
   ASSERT_NE(previous, nullptr);
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, previous, baseline(source)),
-                "program_bb_update_required");
-  for (const auto sequence : {0U, 1U, 3U}) {
-    auto frame = update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}});
-    frame.message_sequence = sequence;
-    expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, previous, frame),
-                  "program_bb_sequence_mismatch");
-  }
-  auto frame = update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}});
-  frame.previous_sequence = 0;
-  expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, previous, frame),
-                "program_bb_sequence_mismatch");
+                ErrorReason::program_bb_update_required);
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, previous, update(source, {})),
-                "program_bb_key_union_mismatch");
+                ErrorReason::program_bb_key_union_mismatch);
+  // Frames come in link order (model §8.1, C22): the sequence only names the
+  // frame; no gap or order is checked.
   const auto next = ValidateAndBuildProgramBlackboardSnapshot(
-      source, previous, update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}}));
+      source, previous, update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}}, 3U));
   ASSERT_TRUE(next.ok());
-  expect_reason(ValidateAndBuildProgramBlackboardSnapshot(
-                    source, next.value(),
-                    update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}})),
-                "program_bb_sequence_mismatch");
-}
-
-TEST(ProgramBlackboardSnapshot, FullWidthSequenceIsExactAndCannotWrap) {
-  const auto source = binding();
-  const auto initial = start(source);
-  ASSERT_NE(initial, nullptr);
-  auto late = std::make_shared<Snapshot>(*initial);
-  late->message_sequence = std::numeric_limits<std::uint64_t>::max() - 1U;
-  auto frame = update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}},
-                      std::numeric_limits<std::uint64_t>::max());
-  const auto last = ValidateAndBuildProgramBlackboardSnapshot(source, late, frame);
-  ASSERT_TRUE(last.ok());
-  EXPECT_EQ(last.value()->message_sequence, std::numeric_limits<std::uint64_t>::max());
-  frame.message_sequence = 0;
-  frame.previous_sequence = std::numeric_limits<std::uint64_t>::max();
-  expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, last.value(), frame),
-                "program_bb_sequence_exhausted");
+  EXPECT_EQ(next.value()->message_sequence, 3U);
 }
 
 TEST(ProgramBlackboardSnapshot, EveryScopeFieldAndPreviousSourceAreFenced) {
@@ -188,22 +159,22 @@ TEST(ProgramBlackboardSnapshot, EveryScopeFieldAndPreviousSourceAreFenced) {
     auto frame = update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}});
     frame.scope = scope;
     const auto result = ValidateAndBuildProgramBlackboardSnapshot(source, previous, frame);
-    expect_reason(result, "program_bb_scope_stale");
+    expect_reason(result, ErrorReason::program_bb_scope_stale);
     EXPECT_EQ(result.error().code, "stale_generation");
   }
   auto old = std::make_shared<Snapshot>(*previous);
   old->source_id = InterruptSourceId("old");
   auto frame = update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}});
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, old, frame),
-                "program_bb_scope_stale");
+                ErrorReason::program_bb_scope_stale);
   old = std::make_shared<Snapshot>(*previous);
   old->incarnation = IoSourceIncarnation("old");
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, old, frame),
-                "program_bb_scope_stale");
+                ErrorReason::program_bb_scope_stale);
   old = std::make_shared<Snapshot>(*previous);
   old->scope.cycle_generation += 1;
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, old, frame),
-                "program_bb_scope_stale");
+                ErrorReason::program_bb_scope_stale);
 }
 
 TEST(ProgramBlackboardSnapshot, BetweenRunsIsActualNullableScopeNotFabricatedRun) {
@@ -220,7 +191,7 @@ TEST(ProgramBlackboardSnapshot, BetweenRunsIsActualNullableScopeNotFabricatedRun
   EXPECT_FALSE(key(*result.value(), "count").value);
   source.scope.program_run_id = ProgramRunNumber(135U);
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, baseline(source)),
-                "program_bb_binding_invalid");
+                ErrorReason::program_bb_binding_invalid);
 }
 
 TEST(ProgramBlackboardSnapshot, ScalarAlternativesAreExactAndFiniteWithoutCoercion) {
@@ -234,18 +205,18 @@ TEST(ProgramBlackboardSnapshot, ScalarAlternativesAreExactAndFiniteWithoutCoerci
            {"text", Kind::kString, IoConditionValueDTO{true}}}) {
     expect_reason(
         ValidateAndBuildProgramBlackboardSnapshot(source, previous, update(source, {row})),
-        "program_bb_value_type_mismatch");
+        ErrorReason::program_bb_value_type_mismatch);
   }
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(
                     source, previous, update(source, {{"flag", Kind::kString, std::nullopt}})),
-                "program_bb_value_kind_mismatch");
+                ErrorReason::program_bb_value_kind_mismatch);
   for (const auto number :
        {std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
         std::numeric_limits<double>::quiet_NaN()})
     expect_reason(ValidateAndBuildProgramBlackboardSnapshot(
                       source, previous,
                       update(source, {{"ratio", Kind::kFloat64, IoConditionValueDTO{number}}})),
-                  "program_bb_value_nonfinite");
+                  ErrorReason::program_bb_value_nonfinite);
 }
 
 TEST(ProgramBlackboardSnapshot, FullInt64AndLongStringsKeepActualValues) {
@@ -289,7 +260,7 @@ TEST(ProgramBlackboardSnapshot, WholeStateBoundIncludesEarlierSiblingUpdates) {
       ValidateAndBuildProgramBlackboardSnapshot(
           source, first.value(),
           update(source, {{"b", Kind::kString, IoConditionValueDTO{std::string(8U, 'y')}}}, 3U)),
-      "program_bb_value_bound_exceeded");
+      ErrorReason::program_bb_value_bound_exceeded);
   EXPECT_EQ(first.value()->values, original);
   EXPECT_EQ(first.value()->message_sequence, 2U);
   const auto exact = ValidateAndBuildProgramBlackboardSnapshot(
@@ -308,7 +279,7 @@ TEST(ProgramBlackboardSnapshot, AggregateAccountingUsesDeclaredScalarWidthsAndNu
   ASSERT_TRUE(ValidateAndBuildProgramBlackboardSnapshot(source, {}, frame).ok());
   source.maximum_value_bytes = 39U;
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, frame),
-                "program_bb_value_bound_exceeded");
+                ErrorReason::program_bb_value_bound_exceeded);
   frame.values[3].value.reset();
   source.maximum_value_bytes = 32U;
   ASSERT_TRUE(ValidateAndBuildProgramBlackboardSnapshot(source, {}, frame).ok());
@@ -318,27 +289,27 @@ TEST(ProgramBlackboardSnapshot, InvalidBindingDescriptorsAndDuplicatesCannotInst
   auto source = binding();
   source.keys.push_back(source.keys.front());
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, baseline(source)),
-                "program_bb_duplicate_key");
+                ErrorReason::program_bb_duplicate_key);
   source = binding();
   source.keys[0].value_kind = static_cast<Kind>(99);
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, baseline(source)),
-                "program_bb_key_descriptor_invalid");
+                ErrorReason::program_bb_key_descriptor_invalid);
   source = binding();
   source.keys[0].name = std::string("x\0y", 3);
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, baseline(source)),
-                "program_bb_key_descriptor_invalid");
+                ErrorReason::program_bb_key_descriptor_invalid);
   source = binding();
   source.maximum_value_bytes = 1U;
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, baseline(source)),
-                "program_bb_value_bound_exceeded");
+                ErrorReason::program_bb_value_bound_exceeded);
   source = binding();
   source.maximum_value_bytes = 0U;
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, baseline(source)),
-                "program_bb_binding_invalid");
+                ErrorReason::program_bb_binding_invalid);
   source = binding();
   source.scope.claim_generation = CellAdmissionClaimGeneration(0);
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, baseline(source)),
-                "program_bb_binding_invalid");
+                ErrorReason::program_bb_binding_invalid);
 }
 
 TEST(ProgramBlackboardSnapshot, UpdatesRejectUnknownOrRepeatedKeysBeforePublishingAny) {
@@ -349,11 +320,11 @@ TEST(ProgramBlackboardSnapshot, UpdatesRejectUnknownOrRepeatedKeysBeforePublishi
                     source, previous,
                     update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}},
                                     {"flag", Kind::kBoolean, std::nullopt}})),
-                "program_bb_duplicate_key");
+                ErrorReason::program_bb_duplicate_key);
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(
                     source, previous,
                     update(source, {{"unknown", Kind::kBoolean, IoConditionValueDTO{true}}})),
-                "program_bb_key_union_mismatch");
+                ErrorReason::program_bb_key_union_mismatch);
   EXPECT_EQ(previous->values, start(source)->values);
 }
 
@@ -365,19 +336,19 @@ TEST(ProgramBlackboardSnapshot, PreviousSnapshotMustStillMatchFullTypedSource) {
   auto previous = std::make_shared<Snapshot>(*initial);
   previous->values.pop_back();
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, previous, frame),
-                "program_bb_key_union_mismatch");
+                ErrorReason::program_bb_key_union_mismatch);
   previous = std::make_shared<Snapshot>(*initial);
   previous->values[0] = previous->values[1];
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, previous, frame),
-                "program_bb_duplicate_key");
+                ErrorReason::program_bb_duplicate_key);
   previous = std::make_shared<Snapshot>(*initial);
   previous->message_sequence = 0;
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, previous, frame),
-                "program_bb_previous_snapshot_invalid");
+                ErrorReason::program_bb_previous_snapshot_invalid);
   previous = std::make_shared<Snapshot>(*initial);
   previous->values.back().value = IoConditionValueDTO{std::string(9000U, 'x')};
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, previous, frame),
-                "program_bb_value_bound_exceeded");
+                ErrorReason::program_bb_value_bound_exceeded);
 }
 
 TEST(ProgramBlackboardSnapshot, ReceiptIsEvidenceOnlyAndNoClockOrAgePolicyIsAdded) {
@@ -385,7 +356,7 @@ TEST(ProgramBlackboardSnapshot, ReceiptIsEvidenceOnlyAndNoClockOrAgePolicyIsAdde
   auto first = baseline(source);
   first.trusted_received_at_ns = -1;
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, first),
-                "program_bb_receipt_invalid");
+                ErrorReason::program_bb_receipt_invalid);
   const auto previous = start(source);
   ASSERT_NE(previous, nullptr);
   auto next = update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}});
@@ -408,14 +379,14 @@ TEST(ProgramBlackboardSnapshot, AppliedPublicationCannotABAAtSameBindingCycleAnd
   const auto replacement = start(source);
   ASSERT_NE(replacement, nullptr);
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, replacement, obsolete),
-                "program_bb_scope_stale");
+                ErrorReason::program_bb_scope_stale);
   expect_reason(
       ValidateAndBuildProgramBlackboardSnapshot(
           source, first, update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}})),
-      "program_bb_scope_stale");
+      ErrorReason::program_bb_scope_stale);
   source.scope.active_publication_generation = ActiveBundlePublicationGeneration(0U);
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, baseline(source)),
-                "program_bb_binding_invalid");
+                ErrorReason::program_bb_binding_invalid);
 }
 
 TEST(ProgramBlackboardSnapshot, EmptyCompiledUnionHasExactEmptyBaselineOnly) {
@@ -428,7 +399,7 @@ TEST(ProgramBlackboardSnapshot, EmptyCompiledUnionHasExactEmptyBaselineOnly) {
   EXPECT_TRUE(result.value()->values.empty());
   expect_reason(
       ValidateAndBuildProgramBlackboardSnapshot(source, result.value(), update(source, {})),
-      "program_bb_key_union_mismatch");
+      ErrorReason::program_bb_key_union_mismatch);
 }
 
 }  // namespace

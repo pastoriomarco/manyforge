@@ -28,10 +28,9 @@ function componentOverview(): ComposerHeadlessState['componentOverview'] {
     schemaVersion: 'manyforge.component_overview.v3',
     overviewRevision: `sha256:${'a'.repeat(64)}`,
     readiness: 'ready',
-    summaryLabel: 'Application surfaces ready',
+    summaryCode: 'overview_ready',
     profileLabel: 'standard',
     authorityLabel: 'owner-issued scoped facts',
-    userMessage: 'Current.',
     capabilities: ['Observe / Render', 'Plan / Preview', 'Execute / Control'],
     components: [],
     maintenanceOperation: null,
@@ -511,13 +510,14 @@ describe('Headless owner-frame admission', () => {
     });
   });
 
-  it('allows owner deltas at one local sequence but rejects local regression',
+  it('allows owner deltas at one local sequence and checks no local order',
     () => {
       const current = state('runtime.epoch.1', 2);
       expect(admitHeadlessState(current, state('runtime.epoch.1', 2)).accepted)
         .toBe(true);
+      // The ordered lossless socket owns order (C22): no regression check.
       expect(admitHeadlessState(current, state('runtime.epoch.1', 1)).accepted)
-        .toBe(false);
+        .toBe(true);
       const changedWithoutSequence = state('runtime.epoch.1', 2);
       changedWithoutSequence.authoringWorkspace = {
         ...changedWithoutSequence.authoringWorkspace,
@@ -530,14 +530,11 @@ describe('Headless owner-frame admission', () => {
         .toBe(true);
     });
 
-  it('resynchronizes on a new application start and orders snapshots within one start', () => {
+  it('resynchronizes on a new application start and takes snapshots of one start as they come', () => {
     const current = state('runtime.epoch.1', 5);
-    // Same start: a lower snapshot sequence is a regression.
+    // Same start: the socket is ordered, a lower snapshot sequence is no refusal.
     const older = state('runtime.epoch.1', 4);
-    expect(admitHeadlessState(current, older)).toEqual({
-      accepted: false,
-      reason: 'Headless snapshot sequence regressed.',
-    });
+    expect(admitHeadlessState(current, older)).toEqual({ accepted: true, reason: null });
     // A new start (different `A`) is accepted at once, whatever its sequence.
     const restarted = state('runtime.epoch.1', 1);
     restarted.applicationStartId = NEXT_START_ID;
@@ -577,6 +574,7 @@ function wireState(generation: number): Record<string, unknown> {
       schema_version: 'manyforge.component_overview.v3',
       overview_revision: `sha256:${'a'.repeat(64)}`,
       readiness: 'ready',
+      summary_code: 'overview_ready',
       summary_label: 'Application surfaces ready',
       profile_label: 'standard',
       authority_label: 'owner-issued scoped facts',
@@ -710,7 +708,7 @@ function synchronizeControl(
 ): void {
   socket.testServerSequence = 0;
   receiveControl(socket, {
-    schema_version: 'manyforge.execution_control.v6',
+    schema_version: 'manyforge.execution_control.v7',
     message_kind: 'server_hello',
     application_start_id: TEST_START_ID,
     control_session_number: sessionNumber,
@@ -721,7 +719,7 @@ function synchronizeControl(
     maximum_messages_per_second: 64,
   });
   receiveControl(socket, {
-    schema_version: 'manyforge.execution_control.v6',
+    schema_version: 'manyforge.execution_control.v7',
     message_kind: 'heartbeat_challenge',
     control_session_number: sessionNumber,
     server_sequence: nextControlServerSequence(socket),
@@ -732,7 +730,7 @@ function synchronizeControl(
     freshness: controlFreshness(1),
   });
   receiveControl(socket, {
-    schema_version: 'manyforge.execution_control.v6',
+    schema_version: 'manyforge.execution_control.v7',
     message_kind: 'heartbeat_challenge',
     control_session_number: sessionNumber,
     server_sequence: nextControlServerSequence(socket),
@@ -752,7 +750,7 @@ function receiveHeartbeat(
   controlRevision = 1,
 ): void {
   receiveControl(socket, {
-    schema_version: 'manyforge.execution_control.v6',
+    schema_version: 'manyforge.execution_control.v7',
     message_kind: 'heartbeat_challenge',
     control_session_number: sessionNumber,
     server_sequence: nextControlServerSequence(socket),
@@ -774,7 +772,7 @@ function receiveControlSnapshot(
   const revision = cycle.execution_control_revision as number;
   const serverSequence = nextControlServerSequence(socket);
   receiveControl(socket, {
-    schema_version: 'manyforge.execution_control.v6',
+    schema_version: 'manyforge.execution_control.v7',
     message_kind: 'snapshot',
     control_session_number: sessionNumber,
     server_sequence: serverSequence,
@@ -1401,7 +1399,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
       const pending = source.sendExecutionCommand('program_reset', {});
       const command = JSON.parse(FakeWebSocket.shell.sent.at(-1)!) as { client_sequence: string };
       receiveControl(FakeWebSocket.shell, {
-        schema_version: 'manyforge.execution_control.v6',
+        schema_version: 'manyforge.execution_control.v7',
         message_kind: 'command_receipt',
         control_session_number: CONTROL_SESSION_NUMBER,
         server_sequence: nextControlServerSequence(FakeWebSocket.shell),
@@ -1420,9 +1418,10 @@ describe('HeadlessStateSource delivery scheduling', () => {
           execution_control_revision: 1,
           current_identity: null,
         },
+        // The real producer's failed-command result (control_session.py
+        // `_receipt_done`): code, message, details; no client sequence.
         result: {
           code: 'request_ledger_full',
-          client_sequence: command.client_sequence,
           message: 'cell-admission request rejected',
           details: { reason: 'claim_capacity_exhausted' },
         },
@@ -1573,7 +1572,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     expect(() => parseExecutionObservationFrame(frame)).toThrow(/source_joint_names/);
   });
 
-  it('coalesces an observation burst without publishing React state lanes', () => {
+  it('delivers observations immediately without publishing React state lanes', () => {
     const animationFrames: FrameRequestCallback[] = [];
     class FakeWebSocket {
       static instance: FakeWebSocket;
@@ -1615,13 +1614,9 @@ describe('HeadlessStateSource delivery scheduling', () => {
     expect(source.getExecutionObservationTransportStatus()).toEqual({
       phase: 'live', message: null,
     });
-    expect(animationFrames).toHaveLength(1);
+    expect(animationFrames).toHaveLength(0);
     expect(source.getLatestExecutionObservation()?.sourceSequence).toBe(100);
-    expect(shellNotifications).toBe(shellBaseline);
-    expect(viewerNotifications).toBe(viewerBaseline);
-    expect(observationNotifications).toBe(observationBaseline);
-    animationFrames[0]!(16);
-    expect(observationNotifications).toBe(observationBaseline + 1);
+    expect(observationNotifications).toBe(observationBaseline + 100);
     expect(shellNotifications).toBe(shellBaseline);
     expect(viewerNotifications).toBe(viewerBaseline);
     source.dispose();
@@ -1659,7 +1654,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
       (socket) => new URL(socket.url).pathname === '/ws/scene/viewer',
     )!;
     firstSocket.send(wireObservation(50));
-    animationFrames.shift()!(16);
+    expect(animationFrames).toHaveLength(0);
     expect(source.getLatestExecutionObservation()?.sourceSequence).toBe(50);
 
     source.reconnect();
@@ -1670,7 +1665,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     FakeWebSocket.instances.filter(
       (socket) => new URL(socket.url).pathname === '/ws/scene/viewer',
     )[1]!.send(restarted);
-    animationFrames.shift()!(32);
+    expect(animationFrames).toHaveLength(0);
     expect(source.getLatestExecutionObservation()).toMatchObject({
       applicationStartId: 'execution-owner.2',
       sourceEpoch: 'joint-source.2',
@@ -1768,7 +1763,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     receiveControlSnapshot(FakeWebSocket.shell, second);
     changed.mockClear();
     receiveControl(FakeWebSocket.shell, {
-      schema_version: 'manyforge.execution_control.v6',
+      schema_version: 'manyforge.execution_control.v7',
       message_kind: 'delta',
       control_session_number: CONTROL_SESSION_NUMBER,
       server_sequence: nextControlServerSequence(FakeWebSocket.shell),
@@ -1839,7 +1834,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     const delta = (runtime: Record<string, unknown>) => {
       const sequence = nextControlServerSequence(FakeWebSocket.shell);
       receiveControl(FakeWebSocket.shell, {
-        schema_version: 'manyforge.execution_control.v6',
+        schema_version: 'manyforge.execution_control.v7',
         message_kind: 'delta',
         control_session_number: CONTROL_SESSION_NUMBER,
         server_sequence: sequence,
@@ -1941,7 +1936,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     source.dispose();
   });
 
-  it('merges a typed owner delta without retransmitting unchanged domains', () => {
+  it('merges a typed owner delta without retransmitting unchanged domains', ({ onTestFinished }) => {
     vi.useFakeTimers();
     class FakeWebSocket {
       static shell: FakeWebSocket;
@@ -1958,6 +1953,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     vi.stubGlobal('window', { location: { href: 'http://composer.test/' } });
     vi.stubGlobal('WebSocket', FakeWebSocket);
     const source = new HeadlessStateSource();
+    onTestFinished(() => source.dispose());
     source.setViewerPoseRateHz(30);
     source.setEnabled(true);
     synchronizeControl(FakeWebSocket.shell);
@@ -1973,7 +1969,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     source.subscribeOperationProgress(progressChanged);
     const progress = [{ operation_id: 1, operation_revision: 1, progress: 0.6 }];
     receiveControl(FakeWebSocket.shell, {
-      schema_version: 'manyforge.execution_control.v6', message_kind: 'delta',
+      schema_version: 'manyforge.execution_control.v7', message_kind: 'delta',
       control_session_number: CONTROL_SESSION_NUMBER,
       server_sequence: nextControlServerSequence(FakeWebSocket.shell),
       state_sequence: '2', received_client_sequence: '2', event_class: 'cold',
@@ -1992,7 +1988,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     expect(source.getGlobalRules()).toBeNull();
     const rules = [{ rule_id: 'door', state: 'tripped', keys: [] }];
     receiveControl(FakeWebSocket.shell, {
-      schema_version: 'manyforge.execution_control.v6', message_kind: 'delta',
+      schema_version: 'manyforge.execution_control.v7', message_kind: 'delta',
       control_session_number: CONTROL_SESSION_NUMBER,
       server_sequence: nextControlServerSequence(FakeWebSocket.shell),
       state_sequence: '2', received_client_sequence: '2', event_class: 'cold',
@@ -2011,11 +2007,12 @@ describe('HeadlessStateSource delivery scheduling', () => {
     // Cell facts: pushed values replace the last ones; null (the backend
     // can't read the host's model) clears them, so the GUI shows
     // "unavailable" rather than last values.
+    let receivedClientSequence = '2';
     const cellDelta = (shell: Record<string, unknown>) => receiveControl(FakeWebSocket.shell, {
-      schema_version: 'manyforge.execution_control.v6', message_kind: 'delta',
+      schema_version: 'manyforge.execution_control.v7', message_kind: 'delta',
       control_session_number: CONTROL_SESSION_NUMBER,
       server_sequence: nextControlServerSequence(FakeWebSocket.shell),
-      state_sequence: '2', received_client_sequence: '2', event_class: 'cold',
+      state_sequence: '2', received_client_sequence: receivedClientSequence, event_class: 'cold',
       control: {
         execution_control_revision: 1, freshness: controlFreshness(1),
       },
@@ -2028,9 +2025,38 @@ describe('HeadlessStateSource delivery scheduling', () => {
     vi.advanceTimersByTime(HEADLESS_SHELL_PUBLICATION_MS);
     expect(source.getCellState().readiness?.can_execute).toBe(true);
     expect(source.getCellState().latch).toEqual({ latched: false, causes: [] });
+    // Identical facts keep the cell state object; a changed fact replaces it.
+    const heldCellState = source.getCellState();
+    cellDelta({
+      component_state: [], cell_latch: { latched: false, causes: [] }, io_signals: [],
+      run_readiness: { can_execute: true, can_resume: false, motion_clear: true, blocked_reasons: [] },
+    });
+    vi.advanceTimersByTime(HEADLESS_SHELL_PUBLICATION_MS);
+    expect(source.getCellState()).toBe(heldCellState);
+    // The scenario now spans the 500 ms delay threshold. Keep the fixture's
+    // session current with the owner's next 250 ms heartbeat.
+    receiveHeartbeat(FakeWebSocket.shell, 3, '2');
+    receivedClientSequence = '3';
+    cellDelta({ cell_latch: { latched: false, causes: [] }, io_signals: [] });
+    vi.advanceTimersByTime(HEADLESS_SHELL_PUBLICATION_MS);
+    expect(source.getCellState()).toBe(heldCellState);
+    cellDelta({ cell_latch: { latched: true, causes: [] } });
+    vi.advanceTimersByTime(HEADLESS_SHELL_PUBLICATION_MS);
+    expect(source.getCellState()).not.toBe(heldCellState);
+    expect(source.getCellState().latch?.latched).toBe(true);
+    cellDelta({ cell_latch: { latched: false, causes: [] } });
+    vi.advanceTimersByTime(HEADLESS_SHELL_PUBLICATION_MS);
     cellDelta({ component_state: null, cell_latch: null, io_signals: null, run_readiness: null });
     vi.advanceTimersByTime(HEADLESS_SHELL_PUBLICATION_MS);
     expect(source.getCellState()).toEqual({ components: null, latch: null, io: null, readiness: null });
+
+    cellDelta({ history: { application_start_id: TEST_START_ID, last_sequence: 27 } });
+    expect(source.getHistoryMark()).toEqual({ applicationStartId: TEST_START_ID, lastSequence: 27 });
+    cellDelta({ history: { application_start_id: TEST_START_ID, last_sequence: 44 } });
+    expect(source.getHistoryMark()?.lastSequence).toBe(44);
+    vi.advanceTimersByTime(HEADLESS_SHELL_PUBLICATION_MS);
+    expect(shellChanged).not.toHaveBeenCalled();
+    expect(viewerChanged).not.toHaveBeenCalled();
 
     const cycle = structuredClone(initial.program_cycle) as Record<string, unknown>;
     cycle.execution_control_revision = 2;
@@ -2045,12 +2071,12 @@ describe('HeadlessStateSource delivery scheduling', () => {
       held_run_draft_edit_allowed: true,
     };
     receiveControl(FakeWebSocket.shell, {
-      schema_version: 'manyforge.execution_control.v6',
+      schema_version: 'manyforge.execution_control.v7',
       message_kind: 'delta',
       control_session_number: CONTROL_SESSION_NUMBER,
       server_sequence: nextControlServerSequence(FakeWebSocket.shell),
       state_sequence: '2',
-      received_client_sequence: '2',
+      received_client_sequence: '3',
       event_class: 'critical',
       control: {
         execution_control_revision: 2,
@@ -2058,7 +2084,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
       },
       shell: local,
     });
-    receiveHeartbeat(FakeWebSocket.shell, 3, '2', CONTROL_SESSION_NUMBER, 2);
+    receiveHeartbeat(FakeWebSocket.shell, 4, '3', CONTROL_SESSION_NUMBER, 2);
     vi.advanceTimersByTime(HEADLESS_SHELL_PUBLICATION_MS);
 
     const merged = source.getShellSnapshot().snapshot!;
@@ -2080,7 +2106,6 @@ describe('HeadlessStateSource delivery scheduling', () => {
     expect(merged.snapshotSequence).toBe(initial.snapshot_sequence);
     expect(merged.runtime).toBe(source.getViewerSnapshot().snapshot?.runtime);
     expect(merged.alarms.ownerId).toBe('alarm.owner');
-    source.dispose();
   });
 
   it('advances exact capture identity across visually equivalent heartbeats', () => {
@@ -2412,12 +2437,16 @@ describe('HeadlessStateSource delivery scheduling', () => {
     const source = new HeadlessStateSource();
     source.setViewerPoseRateHz(30);
     const applied: number[] = [];
+    const received: number[] = [];
     source.subscribeExecutionObservation(() => {
       const frame = source.getLatestExecutionObservation();
-      if (frame === null || applied.at(-1) === frame.sourceSequence) return;
+      if (frame !== null) received.push(frame.sourceSequence);
+    });
+    const render = () => {
+      const frame = source.getLatestExecutionObservation()!;
       applied.push(frame.sourceSequence);
       source.markExecutionObservationApplied(frame);
-    });
+    };
     source.setViewerDemand(true);
     source.setEnabled(true);
     const viewer = FakeWebSocket.instances.find(
@@ -2425,22 +2454,20 @@ describe('HeadlessStateSource delivery scheduling', () => {
     )!;
     viewer.open();
     viewer.sendFrame(wireObservation(1));
-    const firstCallback = animationFrames.get(1)!;
-    animationFrames.delete(1);
-    firstCallback(16);
+    expect(received).toEqual([1]);
+    expect(animationFrames.size).toBe(0);
+    render();
     expect(applied).toEqual([1]);
 
     viewer.sendFrame(wireObservation(2));
-    expect(animationFrames.size).toBe(1);
+    expect(received).toEqual([1, 2]);
     const control = FakeWebSocket.instances.find(
       (socket) => new URL(socket.url).pathname === '/ws/control',
     )!;
     control.onerror?.();
     expect(source.getShellSnapshot().transportStatus).toBe('disconnected');
-    expect(animationFrames.size).toBe(1);
-    const [secondId, secondCallback] = [...animationFrames.entries()][0]!;
-    animationFrames.delete(secondId);
-    secondCallback(32);
+    expect(animationFrames.size).toBe(0);
+    render();
     expect(applied).toEqual([1, 2]);
 
     viewer.sendFrame(wireObservation(3));
@@ -2481,10 +2508,10 @@ describe('HeadlessStateSource delivery scheduling', () => {
     expect(replacement.sent.length).toBeGreaterThanOrEqual(
       recovery === 'model rejection' ? 2 : 1,
     );
-    expect(animationFrames.size).toBe(1);
-    const [currentId, currentCallback] = [...animationFrames.entries()][0]!;
-    animationFrames.delete(currentId);
-    currentCallback(48);
+    expect(animationFrames.size).toBe(0);
+    expect(received.at(-1)).toBe(4);
+    expect(JSON.parse(replacement.sent.at(-1)!).last_applied?.source_sequence).not.toBe(4);
+    render();
 
     expect(applied).toEqual([1, 2, 4]);
     expect(source.getLatestExecutionObservation()?.sourceSequence).toBe(4);
@@ -2551,8 +2578,8 @@ describe('HeadlessStateSource delivery scheduling', () => {
     )!;
     viewer.open();
     viewer.sendFrame(wireObservation(1));
-    expect(animationFrames).toHaveLength(1);
-    animationFrames.shift()!(16);
+    expect(animationFrames).toHaveLength(0);
+    expect(observationNotifications).toBe(1);
     const frame = source.getLatestExecutionObservation();
     expect(frame).not.toBeNull();
     source.markExecutionObservationApplied(frame!);
@@ -2779,7 +2806,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     // Semantic unavailable on a connected transport: not current.
     rulesChanged.mockClear();
     receiveControl(FakeWebSocket.shell, {
-      schema_version: 'manyforge.execution_control.v6',
+      schema_version: 'manyforge.execution_control.v7',
       message_kind: 'heartbeat_challenge',
       control_session_number: CONTROL_SESSION_NUMBER,
       server_sequence: nextControlServerSequence(FakeWebSocket.shell),
@@ -2903,7 +2930,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     vi.stubGlobal('WebSocket', FakeWebSocket);
     let stateSequence = 1;
     const runtimeDelta = (runtime: unknown) => receiveControl(FakeWebSocket.shell, {
-      schema_version: 'manyforge.execution_control.v6',
+      schema_version: 'manyforge.execution_control.v7',
       message_kind: 'delta',
       control_session_number: CONTROL_SESSION_NUMBER,
       server_sequence: nextControlServerSequence(FakeWebSocket.shell),
@@ -2974,7 +3001,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     vi.stubGlobal('WebSocket', FakeWebSocket);
     let stateSequence = 1;
     const runtimeDelta = (runtime: unknown) => receiveControl(FakeWebSocket.shell, {
-      schema_version: 'manyforge.execution_control.v6',
+      schema_version: 'manyforge.execution_control.v7',
       message_kind: 'delta',
       control_session_number: CONTROL_SESSION_NUMBER,
       server_sequence: nextControlServerSequence(FakeWebSocket.shell),
@@ -3124,7 +3151,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     source.setViewerPoseRateHz(30);
     source.setEnabled(true);
     receiveControl(FakeWebSocket.shell, {
-      schema_version: 'manyforge.execution_control.v6',
+      schema_version: 'manyforge.execution_control.v7',
       message_kind: 'server_hello',
       application_start_id: TEST_START_ID,
       control_session_number: CONTROL_SESSION_NUMBER,
@@ -3178,14 +3205,14 @@ describe('HeadlessStateSource delivery scheduling', () => {
     // Headless requires the browser's identity in the hello (it refuses the
     // session without it).
     expect(JSON.parse(socket.sent[0]!)).toEqual({
-      schema_version: 'manyforge.execution_control.v6',
+      schema_version: 'manyforge.execution_control.v7',
       message_kind: 'client_hello',
-      supported_versions: ['manyforge.execution_control.v6'],
+      supported_versions: ['manyforge.execution_control.v7'],
       client_incarnation: expect.stringMatching(/^control-client\.[A-Za-z0-9_-]{8,256}$/),
       source_label: 'operator_ui',
     });
     const hello = (override: Record<string, unknown>) => ({
-      schema_version: 'manyforge.execution_control.v6',
+      schema_version: 'manyforge.execution_control.v7',
       message_kind: 'server_hello',
       application_start_id: TEST_START_ID,
       control_session_number: 7,
@@ -3212,7 +3239,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     }
     receiveControl(socket, hello({}));
     receiveControl(socket, {
-      schema_version: 'manyforge.execution_control.v6',
+      schema_version: 'manyforge.execution_control.v7',
       message_kind: 'heartbeat_challenge',
       control_session_number: 7,
       server_sequence: '1',
@@ -3227,9 +3254,15 @@ describe('HeadlessStateSource delivery scheduling', () => {
       .find((value) => value.message_kind === 'heartbeat_echo');
     expect(echo).toMatchObject({ control_session_number: 7, challenge_sequence: '1' });
     expect(echo).not.toHaveProperty('control_session_id');
+    // A typed error frame is shown; the close that follows reconnects.
+    receiveControl(socket, {
+      message_kind: 'error',
+      error: { code: 'control_link_closed', message: 'Control connection closed' },
+    });
+    expect(socket.closed).toBeNull();
     // A frame of another session number is invalid.
     receiveControl(socket, {
-      schema_version: 'manyforge.execution_control.v6',
+      schema_version: 'manyforge.execution_control.v7',
       message_kind: 'heartbeat_challenge',
       control_session_number: 8,
       server_sequence: '2',
@@ -3385,7 +3418,6 @@ describe('HeadlessStateSource delivery scheduling', () => {
     // A WebSocket command carries no request id, request key, correlation id
     // or `A`: the session number and client sequence name it.
     expect(command).toEqual({
-      schema_version: 'manyforge.execution_control.v6',
       message_kind: 'command',
       control_session_number: CONTROL_SESSION_NUMBER,
       client_sequence: command.client_sequence,
@@ -3405,7 +3437,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     expect(command.client_sequence).toMatch(/^[1-9][0-9]*$/);
     for (const draftRevision of [2, 3]) {
       receiveControl(FakeWebSocket.shell, {
-        schema_version: 'manyforge.execution_control.v6',
+        schema_version: 'manyforge.execution_control.v7',
         message_kind: 'delta',
         control_session_number: CONTROL_SESSION_NUMBER,
         server_sequence: nextControlServerSequence(FakeWebSocket.shell),
@@ -3432,7 +3464,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
       source.getShellSnapshot().snapshot?.authoringWorkspace.programDraftRevision,
     ).toBe(1);
     receiveControl(FakeWebSocket.shell, {
-      schema_version: 'manyforge.execution_control.v6',
+      schema_version: 'manyforge.execution_control.v7',
       message_kind: 'command_receipt',
       control_session_number: CONTROL_SESSION_NUMBER,
       server_sequence: nextControlServerSequence(FakeWebSocket.shell),
@@ -3618,7 +3650,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     expect(settled).toBe(false);
 
     receiveControl(socket, {
-      schema_version: 'manyforge.execution_control.v6',
+      schema_version: 'manyforge.execution_control.v7',
       message_kind: 'command_receipt',
       control_session_number: CONTROL_SESSION_NUMBER,
       server_sequence: nextControlServerSequence(socket),
@@ -4073,7 +4105,7 @@ describe('The control connection stays open for Stop', () => {
     return { source, socket, controls, commandKinds, send, dispose };
   }
   const invalidDelta = (socket: ControlTestSocket) => receiveControl(socket, {
-    schema_version: 'manyforge.execution_control.v6',
+    schema_version: 'manyforge.execution_control.v7',
     message_kind: 'delta',
     control_session_number: CONTROL_SESSION_NUMBER,
     server_sequence: nextControlServerSequence(socket),
@@ -4114,6 +4146,64 @@ describe('The control connection stays open for Stop', () => {
     expect(session.source.getShellSnapshot().transportError)
       .toBe('Control state is invalid; commands other than Stop are disabled. Reconnect when motion has stopped.');
     expect(session.socket.closed).toBeNull();
+    await session.dispose();
+  });
+
+  it('settles a Stop whose receipt watermark falls below it, latches, and recovers on Reconnect', async () => {
+    // Live 2026-12-17: Headless emitted the Stop's receipt before it admitted
+    // the Stop's sequence (received 162 for client sequence 163).
+    vi.useFakeTimers();
+    const session = mountSession('starting');
+    const stop = session.send('stop_all');
+    const sent = session.socket.sent.map((value) => JSON.parse(value) as Record<string, unknown>)
+      .find((value) => value.message_kind === 'command')!;
+    const clientSequence = sent.client_sequence as string;
+    receiveControl(session.socket, {
+      schema_version: 'manyforge.execution_control.v7',
+      message_kind: 'command_receipt',
+      control_session_number: CONTROL_SESSION_NUMBER,
+      server_sequence: nextControlServerSequence(session.socket),
+      received_client_sequence: String(BigInt(clientSequence) - 1n),
+      emitted_monotonic_ns: '200',
+      receipt: {
+        schema_version: 'manyforge.execution_command_receipt.v3',
+        request_key: '000000000000000100000000000000a3',
+        command: null,
+        control_session_number: CONTROL_SESSION_NUMBER,
+        client_sequence: clientSequence,
+        received_server_sequence: '10',
+        received_monotonic_ns: '100',
+        disposition: 'received',
+        code: 'stop_all_received',
+        execution_control_revision: 1,
+        current_identity: null,
+      },
+      result: null,
+    });
+    // The Stop is not left pending (no Stopping forever).
+    await expect(stop).rejects.toThrow('Command delivery is unconfirmed');
+    expect(session.socket.sent.map((value) => JSON.parse(value) as Record<string, unknown>)
+      .find((value) => value.message_kind === 'client_incident')).toMatchObject({
+      incident_kind: 'control_projection_invalid',
+      phase: 'activated',
+      reason_code: expect.stringMatching(/^parse_error:command_receipt:\d+$/),
+    });
+    expect(session.socket.closed).toBeNull();
+    expect(session.source.getShellSnapshot().transportError)
+      .toBe('Control state is invalid; commands other than Stop are disabled. Reconnect when motion has stopped.');
+    // Reconnect is never blocked: it opens a new session that applies state
+    // and clears the latch while the run is still active.
+    session.source.reconnect();
+    const replacement = session.controls().at(-1)!;
+    expect(replacement).not.toBe(session.socket);
+    synchronizeControl(replacement, 2);
+    receiveControlSnapshot(replacement, wireState(1), 2);
+    expect(session.source.getShellSnapshot().transportError).toBeNull();
+    expect(replacement.sent.map((value) => JSON.parse(value) as Record<string, unknown>))
+      .toEqual(expect.arrayContaining([expect.objectContaining({
+        incident_kind: 'control_projection_invalid',
+        phase: 'resolved',
+      })]));
     await session.dispose();
   });
 

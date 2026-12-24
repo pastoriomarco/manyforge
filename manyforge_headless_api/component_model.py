@@ -10,7 +10,7 @@ published state; nothing is stored.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 import time
 from typing import Any, Final, Literal, NotRequired, TypedDict
@@ -19,17 +19,20 @@ from pydantic import BaseModel, ConfigDict
 
 from .control_protocol import ProgramCycleState
 from .error_codes import COMPONENT_OWNER_STALLED
+from .error_render import TypedError, render_error, typed_error
 from .native import HeadlessApiError
 
 Lifecycle = Literal["offline", "not_prepared", "prepared", "enabled", "fault"]
 Activity = Literal["idle", "busy", "unknown"]
 Action = Literal[
-    "prepare", "enable", "disable", "recover", "reset_position", "power_off", "reboot", "sim_reset"
+    "prepare", "enable", "disable", "recover", "reset_position", "power_off", "reboot", "sim_reset",
+    "start_handeye_calibration", "end_handeye_calibration",
 ]
 Outcome = Literal["succeeded", "failed", "unknown"]
 
 COMPONENT_ACTIONS: frozenset[str] = frozenset(
-    {"prepare", "enable", "disable", "recover", "reset_position", "power_off", "reboot", "sim_reset"}
+    {"prepare", "enable", "disable", "recover", "reset_position", "power_off", "reboot", "sim_reset",
+     "start_handeye_calibration", "end_handeye_calibration"}
 )
 LIFECYCLE_ACTIONS: frozenset[str] = frozenset({"prepare", "enable", "disable", "recover"})
 # Group actions that stop or remove run members before
@@ -40,36 +43,52 @@ STOPPING_ACTIONS: frozenset[str] = frozenset({"disable", "power_off", "reboot"})
 DEFAULT_LIFECYCLE_TIMEOUT_S = 10.0
 
 
-class ErrorText(TypedDict):
+class StateReason(TypedDict):
+    """Why a component is offline / not prepared, or its activity unknown:
+    a catalog code only (the host's ComponentStateValue)."""
+
     code: str
-    message: str
 
 
+class ExternalTextValue(TypedDict):
+    """Outside text (controller text, a process output tail), bounded and
+    marked (C19)."""
+
+    text: str
+    cut: bool
+
+
+# Fault and Stop carry no text of ManyForge's own (OD-518 D-C4): their code
+# (and the fault's reason and typed details) render from the catalog at
+# presentation; the controller's or process's own text is `external_text`.
 class Fault(TypedDict):
     code: str
-    message: str
     clearable: bool
     operator_action: Literal["enable", "recover", "none"]
+    reason: NotRequired[str]
     vendor_code: NotRequired[str]
-    vendor_text: NotRequired[str]
+    external_text: NotRequired[ExternalTextValue]
     # On an owner's fault, the members it concerns.
     concerns: NotRequired[list[str]]
     # Steady-clock ns: an int, or its decimal text above 2^53 - 1.
     since_ns: int | str
     # The UTC time of `since_ns`: an int, or its decimal text above 2^53 - 1.
-    since_utc_ns: NotRequired[int | str]
-    # Typed facts, e.g. `output_tail` (an exited launch's last output lines).
-    details: NotRequired[dict[str, str]]
+    since_utc_ns: int | str
+    # The code's typed details arm (`fault_process_exited`: component_fault).
+    details: NotRequired[dict[str, Any]]
+    # The ManyForge typed error behind the fault, one level (C18; shared.fbs
+    # ComponentFault.cause, an ErrorCause): e.g. fault_ros_transport_failed's
+    # executor callback threw ros_graph_watch_failed.
+    cause: NotRequired[dict[str, Any]]
 
 
 class ComponentStop(TypedDict):
     code: Literal["estop"]
-    message: str
     # Steady-clock ns: an int, or its decimal text above 2^53 - 1.
     since_ns: int | str
-    since_utc_ns: NotRequired[int | str]
+    since_utc_ns: int | str
     vendor_code: NotRequired[str]
-    vendor_text: NotRequired[str]
+    external_text: NotRequired[ExternalTextValue]
 
 
 class ComponentStream(TypedDict):
@@ -80,9 +99,11 @@ class ComponentStream(TypedDict):
 
 class ActionError(TypedDict):
     code: str
-    message: str
+    reason: NotRequired[str]
     vendor_code: NotRequired[str]
-    vendor_text: NotRequired[str]
+    external_text: NotRequired[ExternalTextValue]
+    # The inner typed error the action failed on (C18), LinkError form.
+    cause: NotRequired[dict[str, Any]]
 
 
 class ActionPhase(TypedDict):
@@ -122,6 +143,7 @@ class ComponentEndpoint(TypedDict):
 
 class ComponentState(TypedDict):
     component_id: str
+    launch_restart_required: NotRequired[bool]
     # The robot controller this component is a member of, and its member slot.
     owner_id: NotRequired[str]
     role: NotRequired[str]
@@ -131,7 +153,7 @@ class ComponentState(TypedDict):
     # Why it's offline / not_prepared; a member shown offline through its
     # owner carries `owner_unavailable`; activity `unknown` after a Stop that
     # ended uncontained carries `stop_unconfirmed`.
-    reason: NotRequired[ErrorText]
+    reason: NotRequired[StateReason]
     activity: Activity
     streams: list[ComponentStream]
     capabilities: list[str]
@@ -152,7 +174,7 @@ class CellLatchCause(TypedDict):
     stop: NotRequired[ComponentStop]
     # Why the activity is unknown: `stop_unconfirmed` while the component's
     # last Stop ended uncontained (until its controller reports idle).
-    reason: NotRequired[ErrorText | None]
+    reason: NotRequired[StateReason | None]
 
 
 class CellLatch(TypedDict):
@@ -172,12 +194,21 @@ class SignalSample(TypedDict):
 
 class SetOutputResult(TypedDict):
     outcome: Outcome
-    error: NotRequired[ErrorText]
+    # The output write's typed error whole (shared.fbs IoOutputWriteResult: LinkError).
+    error: NotRequired[dict[str, Any]]
+    details: NotRequired[list[Literal["superseded", "effect_not_observed"]]]
 
 
 class BlockedReason(TypedDict):
+    """One typed reason (l2.fbs ReadinessReason) and, at REST/MCP and the
+    control stream, its `message` rendered from the catalog."""
+
     code: str
     message: str
+    # `component_unhealthy`, `cell_latched` (the leading cause): the
+    # component's fault (`component_fault`) or Stop (`stopped_by_estop`) as a
+    # typed cause (C18), LinkError form.
+    cause: NotRequired[dict[str, Any]]
     component_id: NotRequired[str]
     rule_id: NotRequired[str]
     # `rule_holds` only: the hold's scope and, for execution groups, the
@@ -206,7 +237,7 @@ class ComponentModel:
     signal_samples: list[SignalSample]
     # The kernel's `ReadRuleHolds()` rows: `{code: rule_holds, message,
     # details: {rule_id, scope: everything | all_motion | execution_groups,
-    # component_ids?}}` (`component_ids` comma-separated, groups only).
+    # component_ids?}}` (`component_ids` a list, groups only).
     rule_holds: list[dict[str, Any]]
     # Signals the applied Program and the active rules read (the host knows
     # its installed bindings); a stale or missing one blocks Execute.
@@ -215,8 +246,8 @@ class ComponentModel:
     # Execute/Resume only when its scope meets them.
     program_motion_component_ids: list[str]
     # The kernel's `ReadExecutionBlocks()` rows `{code, message, details}`:
-    # blocks of no component (`execution_host_internal_fault`,
-    # `manager_unavailable`); each blocks Execute and Resume.
+    # blocks of no component (`execution_host_internal_fault`); each blocks
+    # Execute and Resume.
     execution_blocks: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -241,17 +272,24 @@ def _ns_value(value: object) -> bool:
 
 
 def _validate_stop(value: object) -> None:
+    external = value.get("external_text") if isinstance(value, dict) else None
     if (
         not isinstance(value, dict)
-        or not {"code", "message", "since_ns"} <= value.keys()
+        or not {"code", "since_ns", "since_utc_ns"} <= value.keys()
         or not value.keys()
-        <= {"code", "message", "since_ns", "since_utc_ns", "vendor_code", "vendor_text"}
+        <= {"code", "since_ns", "since_utc_ns", "vendor_code", "external_text"}
         or value["code"] != "estop"
-        or not isinstance(value["message"], str)
-        or not value["message"]
         or not _ns_value(value["since_ns"])
-        or ("since_utc_ns" in value and not _ns_value(value["since_utc_ns"]))
-        or any(key in value and not isinstance(value[key], str) for key in ("vendor_code", "vendor_text"))
+        or not _ns_value(value["since_utc_ns"])
+        or ("vendor_code" in value and not isinstance(value["vendor_code"], str))
+        or (
+            "external_text" in value
+            and not (
+                isinstance(external, dict)
+                and isinstance(external.get("text"), str)
+                and type(external.get("cut")) is bool
+            )
+        )
     ):
         raise _invalid("component stop is invalid")
 
@@ -268,6 +306,8 @@ def parse_component_model(response: Mapping[str, Any]) -> ComponentModel:
             _validate_stop(cause.get("stop"))
     states = _rows(response.get("component_states"), "component_states")
     for state in states:
+        if "launch_restart_required" in state and type(state["launch_restart_required"]) is not bool:
+            raise _invalid("component state launch_restart_required is not boolean")
         if "stop" in state:
             _validate_stop(state["stop"])
         if not isinstance(state.get("component_id"), str) or state.get(
@@ -326,11 +366,10 @@ RUN_REFUSAL_CODES: frozenset[str] = frozenset(
         "program_motion_running",
         "manual_operation_in_progress",
         "program_not_executable",
+        "cell_admission_pending",
         "execution_host_internal_fault",
-        "manager_unavailable",
         "program_scene_preparation_failed",
         "program_cycle_reset_required",
-        "program_run_history_full",
         "program_end_effector_tcp_unavailable",
         "program_motion_resume_incomplete",
         "io_manual_write_motion_executing",
@@ -406,6 +445,7 @@ def run_readiness(
     cycle: RunCycleFacts | CycleUnknown,
     *,
     manual_operation_in_progress: bool,
+    authoring_allowed: bool,
     program_status: Mapping[str, Any] | None = None,
 ) -> RunReadiness:
     """Execute/Resume readiness through the one C++ rule the Manager also
@@ -414,11 +454,13 @@ def run_readiness(
     ``cycle`` is the Program runner's cycle facts: supplied by the runner when
     it asks, otherwise taken from the held Program control state (or why
     they are unknown); ``program_status`` the applied-Program status (None:
-    unknown)."""
+    unknown). ``authoring_allowed`` is the Kernel's cell admission: while it
+    is False and nothing else blocks Execute, the one reason is
+    ``cell_admission_pending``; Resume does not depend on it."""
 
     from .native import native_rule
 
-    return native_rule(
+    return rendered_readiness(native_rule(
         "run_readiness",
         {
             "cell_latch": model.cell_latch,
@@ -432,7 +474,34 @@ def run_readiness(
         {"unknown": cycle.code} if isinstance(cycle, CycleUnknown) else dict(cycle),
         program_status,
         manual_operation_in_progress,
-    )
+        authoring_allowed,
+    ))
+
+
+# The ids a readiness reason names (l2.fbs ReadinessReason), rendered as its
+# details.
+_REASON_IDS: Final = ("component_id", "rule_id", "scope", "component_ids", "signal_id")
+
+
+def rendered_readiness(readiness: Mapping[str, Any]) -> RunReadiness:
+    """RunReadiness as REST, MCP and the control stream carry it: each typed
+    reason (code, ids, cause) with its ``message`` rendered from the catalog
+    (C19; the one C++ rule renders no text, OD-516 (3.2))."""
+
+    reasons = [
+        {
+            **reason,
+            "message": render_error(
+                TypedError(
+                    reason["code"],
+                    details={key: reason[key] for key in _REASON_IDS if key in reason},
+                    cause=typed_error(reason["cause"]) if "cause" in reason else None,
+                )
+            ),
+        }
+        for reason in readiness["blocked_reasons"]
+    ]
+    return {**readiness, "blocked_reasons": reasons}  # type: ignore[typeddict-item]
 
 
 def enable_all_targets(states: Iterable[ComponentState]) -> list[str]:
@@ -516,6 +585,7 @@ def wait_for_action(
     previous: ActionResult | None,
     *,
     poll_seconds: float = 0.1,
+    updates: Iterator[None] | None = None,
 ) -> ActionResult:
     """Wait until the component's action started after ``previous`` finished.
 
@@ -528,6 +598,8 @@ def wait_for_action(
 
     started_ns = time.time_ns()
     while True:
+        if updates is not None:
+            next(updates)
         state = next(
             (row for row in read_states() if row["component_id"] == component_id), None
         )
@@ -540,11 +612,20 @@ def wait_for_action(
             return last
         stalled = owner_stall(state)
         if stalled is not None:
+            # The fault as the action's error (ActionError: code, reason,
+            # outside text), as the host's ActionErrorValue writes it.
+            error: ActionError = {"code": stalled["code"]}
+            if "reason" in stalled:
+                error["reason"] = stalled["reason"]
+            if "external_text" in stalled:
+                error["external_text"] = stalled["external_text"]
             return {
                 "action": action,
                 "outcome": "unknown",
-                "error": {"code": stalled["code"], "message": stalled["message"]},
+                "error": error,
                 "started_at_ns": started_ns,
                 "finished_at_ns": time.time_ns(),
             }
-        time.sleep(poll_seconds)
+        if updates is None:
+            # Composer ApplyPorts exposes reads only, without an execution pump.
+            time.sleep(poll_seconds)

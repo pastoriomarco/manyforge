@@ -17,33 +17,20 @@ using Object = CanonicalValue::Object;
 [[nodiscard]] CanonicalValue Count(const std::uint64_t value) {
   return CanonicalValue(static_cast<double>(value));
 }
-[[nodiscard]] const CanonicalValue *Member(const Object &object, const std::string_view name) {
-  for (const auto &[member, value] : object)
-    if (member == name)
-      return &value;
-  return nullptr;
-}
-[[nodiscard]] std::string Text(const Object &object, const std::string_view name) {
-  const CanonicalValue *value = Member(object, name);
-  return value != nullptr && value->is_string() ? value->as_string() : std::string();
-}
-/// A JSON safe integer >= 1, or nullopt (absent, null or anything else).
-[[nodiscard]] std::optional<std::uint64_t> Number(const Object &object, const std::string_view name) {
-  const CanonicalValue *value = Member(object, name);
-  if (value == nullptr || !value->is_number())
+/// A JSON safe integer >= 1, or nullopt (absent, or anything else).
+[[nodiscard]] std::optional<std::uint64_t> Number(const std::optional<std::uint64_t> &value) {
+  if (!value.has_value() || *value < 1U || *value > 9007199254740991U)
     return std::nullopt;
-  const double number = value->as_number();
-  if (number < 1.0 || number > 9007199254740991.0 || std::floor(number) != number)
-    return std::nullopt;
-  return static_cast<std::uint64_t>(number);
+  return value;
 }
-[[nodiscard]] TypedError Error(const std::string_view code, std::string message,
-                               Object details = {}) {
-  TypedError error;
-  error.code = std::string(code);
-  error.message = std::move(message);
-  error.details = std::move(details);
-  return error;
+/// `persistent_key_values_stale` with its own members (absent members stay
+/// absent; a HistNullableLong without a value is a null).
+[[nodiscard]] TypedError Stale(const ErrorReason reason,
+                               const link::ErrorDetailsPersistentKeyIn &details) {
+  return TypedError::Encode(codes::kPersistentKeyValuesStale, reason, details);
+}
+[[nodiscard]] std::optional<std::int64_t> Signed(const std::optional<std::uint64_t> value) {
+  return value.has_value() ? std::optional<std::int64_t>(static_cast<std::int64_t>(*value)) : std::nullopt;
 }
 [[nodiscard]] bool OperatorWritable(const KeyAccess access) {
   // persistent_keys.py OPERATOR_WRITABLE_ACCESS: write, read_write.
@@ -77,9 +64,9 @@ std::optional<StoredValueCommand::Action> StoredValueCommand::ActionOf(const std
 
 StoredValueCommand::StoredValueCommand(OwnerRequests &requests, PersistentRegister *stored,
                                        AppliedValueSource &applied, const Action action,
-                                       Object members, std::optional<LiveRun> live, Done done)
+                                       PersistentEditRequest request, std::optional<LiveRun> live, Done done)
     : requests_(requests), register_(stored), applied_(applied), action_(action),
-      members_(std::move(members)), live_(std::move(live)), done_(std::move(done)),
+      request_(std::move(request)), live_(std::move(live)), done_(std::move(done)),
       reads_(requests, std::nullopt, false,
              [this](std::variant<AppliedReads::Result, TypedError> outcome) {
                if (auto *refused = std::get_if<TypedError>(&outcome)) {
@@ -92,8 +79,7 @@ StoredValueCommand::StoredValueCommand(OwnerRequests &requests, PersistentRegist
 
 void StoredValueCommand::Start() {
   if (register_ == nullptr) {
-    Finish(Error(codes::kPersistentKeyRegisterUnavailable,
-                 "the Program engine has no stored-values register"));
+    Finish(TypedError::Make(codes::kPersistentKeyRegisterUnavailable));
     return;
   }
   // The committed activation is read from the Manager (O21), as the run
@@ -101,7 +87,7 @@ void StoredValueCommand::Start() {
   reads_.Start();
 }
 
-void StoredValueCommand::OnAnswer(const RequestRef request, const ReceiverAnswer &frame) {
+void StoredValueCommand::OnAnswer(const RequestRef request, const LinkFrame &frame) {
   if (!finished_)
     reads_.OnAnswer(request, frame);
 }
@@ -121,14 +107,13 @@ void StoredValueCommand::Finish(Outcome outcome) {
 
 RegisterEditIdentity StoredValueCommand::Identity() const {
   RegisterEditIdentity edit;
-  const std::string key = Text(members_, "request_key");
-  if (!key.empty())
-    edit.request_key = key;
-  edit.source_label = Text(members_, "source_label");
+  if (!request_.request_key.empty())
+    edit.request_key = request_.request_key;
+  edit.source_label = request_.source_label;
   return edit;
 }
 
-StoredValueCommand::Outcome StoredValueCommand::Decide(const Object &applied) {
+StoredValueCommand::Outcome StoredValueCommand::Decide(const AppliedProgram &applied) {
   auto read = applied_.FromApplied(applied);
   if (auto *refused = std::get_if<TypedError>(&read))
     return std::move(*refused);
@@ -136,9 +121,12 @@ StoredValueCommand::Outcome StoredValueCommand::Decide(const Object &applied) {
   const AppliedValues &values = *read_values_;
   // `_applied_persistent_keys`: values follow the committed activation
   // first (memory; the writer writes behind).
-  if (values.activation.program == nullptr)
-    return Error(codes::kPersistentKeyProgramUnavailable,
-                 "Applied Scenario '" + values.scenario_id + "' has no Program");
+  if (values.activation.program == nullptr) {
+    link::ErrorDetailsPersistentKeyIn details;
+    details.scenario_id = values.scenario_id;
+    return TypedError::Encode(codes::kPersistentKeyProgramUnavailable,
+                              ErrorReason::program_missing, details);
+  }
   const Reconciliation reconciliation = register_->Reconcile(values.activation);
   if (action_ == Action::kReconcile) {
     CanonicalValue::Array dropped;
@@ -157,30 +145,38 @@ StoredValueCommand::Outcome StoredValueCommand::Decide(const Object &applied) {
     };
   }
   // An edit names the project folder the operator saw.
-  const std::string project = Text(members_, "project_path");
-  if (project != values.activation.project_path)
-    return Error(codes::kPersistentKeyScenarioConflict,
-                 "Scenario project '" + project + "' is not the Applied Scenario project");
+  const std::string &project = request_.project_path;
+  if (project != values.activation.project_path) {
+    link::ErrorDetailsPersistentKeyIn details;
+    details.project = project;
+    return TypedError::Encode(codes::kPersistentKeyScenarioConflict, details);
+  }
   return action_ == Action::kClear ? Clear(values) : Edit(values);
 }
 
 StoredValueCommand::Outcome StoredValueCommand::Edit(const AppliedValues &values) {
   const bool set = action_ == Action::kSet;
-  if (Text(members_, "expected_program_revision") != values.program_revision)
-    return Error(codes::kPersistentKeyProgramStale,
-                 "Applied Program changed; review the key before editing it");
-  const std::string key = Text(members_, "key");
+  if (request_.expected_program_revision != values.program_revision)
+    return TypedError::Make(codes::kPersistentKeyProgramStale);
+  const std::string &key = request_.key;
   const KeyDeclaration *declaration = values.activation.program->Find(key);
-  if (declaration == nullptr || declaration->persistence != KeyPersistence::kPersistent)
-    return Error(codes::kPersistentKeyNotFound,
-                 "Applied Program declares no persistent key '" + key + "'");
-  if (!OperatorWritable(declaration->access))
-    return Error(codes::kPersistentKeyAccessConflict,
-                 "blackboard key '" + key + "' is read-only for the operator");
-  const CanonicalValue *value = Member(members_, "value");
+  if (declaration == nullptr || declaration->persistence != KeyPersistence::kPersistent) {
+    link::ErrorDetailsPersistentKeyIn details;
+    details.key = key;
+    return TypedError::Encode(codes::kPersistentKeyNotFound, details);
+  }
+  if (!OperatorWritable(declaration->access)) {
+    link::ErrorDetailsPersistentKeyIn details;
+    details.key = key;
+    return TypedError::Encode(codes::kPersistentKeyAccessConflict, details);
+  }
+  const std::optional<CanonicalValue> &value = request_.value;
   if (set) {
-    if (value == nullptr)
-      return Error(codes::kPersistentKeyValueInvalid, "the edit carries no value");
+    if (!value.has_value()) {
+      return TypedError::Encode(codes::kPersistentKeyValueInvalid,
+                                ErrorReason::value_missing,
+                                link::ErrorDetailsPersistentKeyIn{});
+    }
     if (values.check)
       if (auto refused = values.check(*declaration, *value))
         return std::move(*refused);
@@ -195,27 +191,29 @@ StoredValueCommand::Outcome StoredValueCommand::Edit(const AppliedValues &values
   const bool has_live =
       live_.has_value() && live_->applied_record_digest == values.activation.record_digest;
   const RunId live_run = has_live ? live_->program_run_id : RunId{0};
-  const std::optional<std::uint64_t> named = Number(members_, "program_run_id");
+  const std::optional<std::uint64_t> named = Number(request_.program_run_id);
   if (named.has_value() != has_live || (has_live && *named != live_run)) {
-    Object details{{"expected_program_run_id", named.has_value() ? Count(*named) : CanonicalValue()},
-                   {"current_program_run_id", has_live ? Count(live_run) : CanonicalValue()}};
-    return Error(codes::kPersistentKeyValuesStale,
-                 "the run holding these values changed; review them and try again",
-                 std::move(details));
+    const link::HistNullableLongIn expected{Signed(named)};
+    const link::HistNullableLongIn current{has_live ? std::optional<std::int64_t>(static_cast<std::int64_t>(live_run))
+                                                    : std::nullopt};
+    link::ErrorDetailsPersistentKeyIn details;
+    details.expected_program_run_id = &expected;
+    details.current_program_run_id = &current;
+    return Stale(ErrorReason::run_changed, details);
   }
   if (has_live) {
-    const std::optional<std::uint64_t> revision = Number(members_, "expected_run_revision");
-    if (revision != live_->run_revision)
-      return Error(codes::kPersistentKeyValuesStale,
-                   "Program run changed before the edit was admitted",
-                   {{"expected_run_revision", revision.has_value() ? Count(*revision) : CanonicalValue()},
-                    {"current_run_revision", Count(live_->run_revision)}});
-    Object members{{"key", Str(key)},
-                   {"request_key", Str(Text(members_, "request_key"))},
-                   {"source_label", Str(Text(members_, "source_label"))}};
+    const std::optional<std::uint64_t> revision = Number(request_.expected_run_revision);
+    if (revision != live_->run_revision) {
+      const link::HistNullableLongIn expected{Signed(revision)};
+      link::ErrorDetailsPersistentKeyIn details;
+      details.expected_run_revision = &expected;
+      details.current_run_revision = static_cast<std::int64_t>(live_->run_revision);
+      return Stale(ErrorReason::run_changed, details);
+    }
     if (set)
-      members.emplace_back("value", *value);
-    return ToRun{set ? "write_runtime_blackboard" : "reset_runtime_blackboard", std::move(members)};
+      return ToRun{RunCommandKind::kWriteRuntimeBlackboard,
+                   BlackboardWriteRequest{request_.request_key, request_.source_label, std::nullopt, key, *value}};
+    return ToRun{RunCommandKind::kResetRuntimeBlackboard, ValueResetRequest{request_.request_key, request_.source_label, key}};
   }
   const RegisterEditIdentity edit = Identity();
   if (set) {
@@ -226,22 +224,24 @@ StoredValueCommand::Outcome StoredValueCommand::Edit(const AppliedValues &values
   }
   return Object{
       {"schema_version", Str(kPersistentKeyEditSchema)},
-      {"request_key", Str(Text(members_, "request_key"))},
+      {"request_key", Str(request_.request_key)},
       {"action", Str(set ? "set" : "reset")},
       {"key", Str(key)},
   };
 }
 
 StoredValueCommand::Outcome StoredValueCommand::Clear(const AppliedValues &values) {
-  if (live_.has_value() && live_->applied_record_digest == values.activation.record_digest)
-    return Error(codes::kPersistentKeyRunConflict,
-                 "Program run " + std::to_string(live_->program_run_id) +
-                     " holds these values; reset keys one by one or clear after the run");
+  if (live_.has_value() && live_->applied_record_digest == values.activation.record_digest) {
+    link::ErrorDetailsPersistentKeyIn details;
+    details.program_run_id = static_cast<std::int64_t>(live_->program_run_id);
+    return TypedError::Encode(codes::kPersistentKeyRunConflict,
+                              ErrorReason::run_holds_values, details);
+  }
   const std::size_t removed =
       register_->Clear(values.activation.project_path, *values.activation.program, Identity());
   return Object{
       {"schema_version", Str(kPersistentKeyEditSchema)},
-      {"request_key", Str(Text(members_, "request_key"))},
+      {"request_key", Str(request_.request_key)},
       {"action", Str("clear")},
       {"project_path", Str(values.activation.project_path)},
       {"removed", Count(removed)},

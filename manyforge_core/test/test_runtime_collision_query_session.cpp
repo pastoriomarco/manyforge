@@ -18,6 +18,7 @@ namespace {
 
 std::atomic<bool> g_count_allocations{false};
 std::atomic<std::size_t> g_allocation_count{0};
+std::atomic<std::size_t> g_deallocation_count{0};
 
 [[gnu::noinline]] void* allocate_bytes(std::size_t size) {
   return std::malloc(size == 0 ? 1 : size);
@@ -33,6 +34,9 @@ std::atomic<std::size_t> g_allocation_count{0};
 }
 
 [[gnu::noinline]] void free_bytes(void* pointer) {
+  if (pointer != nullptr && g_count_allocations.load(std::memory_order_relaxed)) {
+    g_deallocation_count.fetch_add(1, std::memory_order_relaxed);
+  }
   std::free(pointer);
 }
 
@@ -136,6 +140,11 @@ class StaticRuntimePublisher final : public ICollisionWorldSnapshotPublisher {
     return bundle;
   }
 
+  void publish(RuntimeCollisionQueryBundlePtr next) {
+    bundle = std::move(next);
+    publish_runtime_collision_policies(bundle);
+  }
+
   RuntimeCollisionQueryBundlePtr bundle;
 };
 
@@ -237,6 +246,7 @@ class FixedRuntimeEngine final : public ICollisionQueryEngine {
     } else if (measure_pair && observations_[0].pair != nullptr) {
       result.clearance_pairs = returned_observations_;
     }
+    result.failure_text = failure_text_;
     return result;
   }
 
@@ -255,6 +265,8 @@ class FixedRuntimeEngine final : public ICollisionQueryEngine {
   }
 
   void clear() { status_ = RuntimeCollisionQueryStatus::kClear; }
+
+  std::string failure_text_;
 
   void observe(CollisionPairId pair, double clearance, bool collision) {
     pair_ = std::move(pair);
@@ -291,9 +303,11 @@ class FixedRuntimeEngine final : public ICollisionQueryEngine {
   bool return_oversized_clearance_observations_ = false;
 };
 
-RuntimeCollisionQueryBundlePtr make_bundle(CollisionPolicySnapshot policy) {
+RuntimeCollisionQueryBundlePtr make_bundle(
+    CollisionPolicySnapshot policy,
+    CollisionWorldRevision world_revision = {1, "runtime-world"}) {
   auto world = std::make_shared<CollisionWorldSnapshot>();
-  world->revision = {1, "runtime-world"};
+  world->revision = std::move(world_revision);
   world->snapshot_format_version = 1;
   auto make_body = [](std::string body_id) {
     CollisionWorldBody body;
@@ -399,12 +413,75 @@ TEST(RuntimeCollisionQuerySessionTest,
 }
 
 TEST(RuntimeCollisionQuerySessionTest,
+     PublishedPolicyRefreshAllocatesAndRetiresOnlyOnTheWriter) {
+  StaticRuntimePublisher publisher;
+  const auto publish_world = [&](std::uint64_t revision) {
+    CollisionPolicySnapshot policy;
+    policy.revision = {revision, "base-policy"};
+    publisher.publish(make_bundle(std::move(policy), {revision, "runtime-world"}));
+  };
+  publish_world(1U);
+
+  std::size_t resolution_count = 0;
+  const RuntimeCollisionPolicyResolver resolver = [&](RuntimeCollisionQueryBundlePtr base) {
+    ++resolution_count;
+    auto policy = *base->policy;
+    policy.policy_id = "operation";
+    policy.revision.content_hash = "operation-policy";
+    return build_runtime_collision_query_bundle(
+        CollisionWorldPolicySnapshotBundle{base->world, std::move(policy)},
+        base->projection_revision, base);
+  };
+  auto engine = std::make_shared<FixedRuntimeEngine>();
+  RuntimeCollisionQuerySession session(make_projection(), publisher, engine, 10'000'000);
+  ASSERT_FALSE(session.prepare(publisher.bundle, resolver).has_value());
+  const std::array<double, 2> positions{0.25, -0.5};
+  std::weak_ptr<const RuntimeCollisionQueryBundle> old;
+  {
+    const auto initial = session.acquire_bundle();
+    ASSERT_NE(initial, nullptr);
+    ASSERT_NE(initial, publisher.bundle);
+    ASSERT_EQ(initial->source_publication, publisher.bundle);
+    ASSERT_EQ(initial->policy->policy_id, "operation");
+    ASSERT_EQ(session.tick(initial, positions, 1, 1).status,
+              RuntimeCollisionTickStatus::kClear);
+    ASSERT_EQ(session.contact_release_state_snapshot().binding_owner, initial);
+    old = initial;
+  }
+
+  const auto before_publication = resolution_count;
+  publish_world(2U);
+  ASSERT_EQ(resolution_count, before_publication + 1U);
+  const auto before_tick = resolution_count;
+  g_allocation_count.store(0, std::memory_order_relaxed);
+  g_deallocation_count.store(0, std::memory_order_relaxed);
+  g_count_allocations.store(true, std::memory_order_release);
+  const auto bundle = session.acquire_bundle();
+  const auto result = session.tick(bundle, positions, 2, 2);
+  g_count_allocations.store(false, std::memory_order_release);
+
+  ASSERT_NE(bundle, nullptr);
+  EXPECT_EQ(bundle->world, publisher.bundle->world);
+  EXPECT_EQ(bundle->source_publication, publisher.bundle);
+  EXPECT_EQ(bundle->policy->policy_id, "operation");
+  EXPECT_EQ(result.status, RuntimeCollisionTickStatus::kClear);
+  EXPECT_EQ(resolution_count, before_tick);
+  EXPECT_EQ(g_allocation_count.load(std::memory_order_relaxed), 0U);
+  EXPECT_EQ(g_deallocation_count.load(std::memory_order_relaxed), 0U);
+  EXPECT_EQ(session.contact_release_state_snapshot().binding_owner, bundle);
+  EXPECT_FALSE(old.expired());
+
+  publish_world(3U);
+  EXPECT_TRUE(old.expired());
+}
+
+TEST(RuntimeCollisionQuerySessionTest,
      RuntimeTickKeepsNonArmFingerFromPreparedCollisionTrajectory) {
   const TrajectoryDTO arm{{}, {"j1"}, {{0.0, {0.0}, {}, {}}}};
   const TrajectoryDTO expanded{
       {}, {"j1", "j2"}, {{0.0, {0.0, 0.004}, {}, {}}}};
   auto projection = build_runtime_collision_state_projection(arm, expanded);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   CollisionPolicySnapshot policy;
   policy.revision = {1, "runtime-policy"};
   StaticRuntimePublisher publisher;
@@ -448,7 +525,7 @@ TEST(RuntimeCollisionQuerySessionTest, RuntimeTickPlacesAnotherComponentWhereItI
   const CellModelStateSources cell{{ControllableComponentId("robot_a"), own},
                                    {ControllableComponentId("robot_b"), other}};
   auto projection = build_runtime_collision_state_projection(arm, expanded, &cell);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   // The moving robot's own source is not bound: its positions come from the
   // check's own observed state.
   ASSERT_EQ(projection.value().live_sources.size(), 1U);
@@ -484,7 +561,7 @@ TEST(RuntimeCollisionQuerySessionTest, RuntimeTickReportsAnotherComponentsLostSt
   const auto other_stream = std::make_shared<ComponentStreamStaleFlag>();
   const CellModelStateSources cell{{ControllableComponentId("robot_b"), other, other_stream}};
   auto projection = build_runtime_collision_state_projection(arm, expanded, &cell);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   CollisionPolicySnapshot policy;
   policy.revision = {1, "runtime-policy"};
   StaticRuntimePublisher publisher;
@@ -530,7 +607,7 @@ TEST(RuntimeCollisionQuerySessionTest, WarmClearTickWithAnotherComponentHasZeroA
   const auto other_stream = std::make_shared<ComponentStreamStaleFlag>();
   const CellModelStateSources cell{{ControllableComponentId("robot_b"), other, other_stream}};
   auto projection = build_runtime_collision_state_projection(arm, expanded, &cell);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   CollisionPolicySnapshot policy;
   policy.revision = {1, "runtime-policy"};
   StaticRuntimePublisher publisher;
@@ -768,8 +845,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_query_capability_unsupported");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_query_capability_unsupported));
   EXPECT_EQ(engine->query_count_, 0u);
 }
 
@@ -787,10 +863,10 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_query_capability_unsupported");
-  EXPECT_EQ(error->details.at("capability_status"),
-            "invalid_distance_request_modes");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_query_capability_unsupported));
+  EXPECT_EQ(DetailsOf<ValidationCollisionDetails>(*error)->capability_status,
+            decltype(ValidationCollisionDetails::capability_status)::value_type::
+                invalid_distance_request_modes);
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -840,8 +916,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_distance_request_mode_unsupported");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_distance_request_mode_unsupported));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -864,10 +939,10 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_required_capability_unsupported");
-  EXPECT_EQ(error->details.at("required_capability"),
-            "penetration_depth");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_required_capability_unsupported));
+  EXPECT_EQ(
+      DetailsOf<ValidationCollisionDetails>(*error)->required_capability,
+      decltype(ValidationCollisionDetails::required_capability)::value_type::penetration_depth);
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -921,8 +996,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_contact_release_policy_invalid");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_contact_release_policy_invalid));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -962,8 +1036,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_query_budget_below_qualified_wcet");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_query_budget_below_qualified_wcet));
   EXPECT_EQ(engine->query_count_, 0u);
 }
 
@@ -1010,8 +1083,9 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("capability_status"),
-            "snapshot_change_missing_wcet");
+  EXPECT_EQ(DetailsOf<ValidationCollisionDetails>(*error)->capability_status,
+            decltype(ValidationCollisionDetails::capability_status)::value_type::
+                snapshot_change_missing_wcet);
   EXPECT_EQ(engine->query_count_, 0u);
 }
 
@@ -1030,8 +1104,9 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("capability_status"),
-            "snapshot_change_declares_allocations_when_disabled");
+  EXPECT_EQ(DetailsOf<ValidationCollisionDetails>(*error)->capability_status,
+            decltype(ValidationCollisionDetails::capability_status)::value_type::
+                snapshot_change_declares_allocations_when_disabled);
   EXPECT_EQ(engine->query_count_, 0u);
 }
 
@@ -1055,8 +1130,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_policy_index_mismatch");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_policy_index_mismatch));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -1085,8 +1159,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_policy_capacity_exceeded");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_policy_capacity_exceeded));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -1106,8 +1179,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_policy_index_mismatch");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_policy_index_mismatch));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -1131,8 +1203,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_policy_capacity_exceeded");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_policy_capacity_exceeded));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -1151,8 +1222,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_projection_invalid_mapping");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_projection_invalid_mapping));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -1172,8 +1242,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_projection_invalid_shape");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_projection_invalid_shape));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -1360,6 +1429,26 @@ TEST(RuntimeCollisionQuerySessionTest,
             RuntimeContactRuleViolation::kMissingClearance);
 }
 
+// A snapshot the engine cannot take: its own text goes with the typed reason.
+TEST(RuntimeCollisionQuerySessionTest, ASnapshotTheEngineRefusesKeepsItsText) {
+  CollisionPolicySnapshot policy;
+  policy.revision = {2, "sync-failed"};
+  StaticRuntimePublisher publisher;
+  publisher.bundle = make_bundle(std::move(policy));
+  auto engine = std::make_shared<FixedRuntimeEngine>();
+  RuntimeCollisionQuerySession session(make_projection(), publisher, engine, 10'000'000);
+  ASSERT_FALSE(session.prepare(publisher.bundle).has_value());
+  engine->status_ = RuntimeCollisionQueryStatus::kInconclusive;
+  engine->failure_reason_ = RuntimeCollisionQueryFailureReason::kSnapshotSyncFailed;
+  engine->engine_status_ = CollisionEngineStatus::kDiagnosticIncomplete;
+  engine->failure_text_ = "duplicate collision body id: scene/box";
+  const std::array<double, 2> positions{0.0, 0.0};
+  const auto outcome = session.tick(publisher.bundle, positions, 1, 1);
+  EXPECT_EQ(outcome.status, RuntimeCollisionTickStatus::kInconclusive);
+  EXPECT_EQ(outcome.engine_failure_reason, RuntimeCollisionQueryFailureReason::kSnapshotSyncFailed);
+  EXPECT_EQ(outcome.engine_failure_text, engine->failure_text_);
+}
+
 // OD-363: a mesh pair whose depth the engine cannot measure names its rule
 // like any pair without a depth, and keeps the engine's typed reason.
 TEST(RuntimeCollisionQuerySessionTest, MeshDepthFailureNamesTheRuleThatNeedsTheDepth) {
@@ -1540,6 +1629,157 @@ TEST(RuntimeCollisionQuerySessionTest,
   EXPECT_TRUE(restarted->release_state.started_in_contact);
   EXPECT_FALSE(restarted->release_state.separated);
   EXPECT_EQ(entry_for(changed_state, added_pair), nullptr);
+}
+
+TEST(RuntimeCollisionQuerySessionTest,
+     RemovedReleasePairGetsANewBaselineOnReappearance) {
+  const CollisionPairId pair{
+      "component/robot1/model/robot1_model/body/finger_left/collision/0",
+      "scene/part/shape/0"};
+  auto release = testing::release_rule(pair);
+  testing::release_of(release).max_start_penetration_m = 0.01;
+  StaticRuntimePublisher publisher;
+  const auto publish_world = [&](std::uint64_t revision) {
+    CollisionPolicySnapshot policy;
+    policy.revision = {revision, "base-policy"};
+    publisher.publish(make_bundle(std::move(policy), {revision, "runtime-world"}));
+  };
+  publish_world(1U);
+  const auto resolver = [&](RuntimeCollisionQueryBundlePtr base) {
+    auto policy = *base->policy;
+    policy.revision.content_hash = "operation-release-policy";
+    if (base->world->revision.revision_id != 2U) {
+      testing::add_contact_rule(policy, release);
+    }
+    return build_runtime_collision_query_bundle(
+        CollisionWorldPolicySnapshotBundle{base->world, std::move(policy)},
+        base->projection_revision, base);
+  };
+  auto engine = std::make_shared<FixedRuntimeEngine>();
+  RuntimeCollisionQuerySession session(make_projection(), publisher, engine, 10'000'000);
+  ASSERT_FALSE(session.prepare(publisher.bundle, resolver).has_value());
+  const std::array<double, 2> positions{0.0, 0.0};
+
+  engine->collide(pair, -0.001);
+  ASSERT_EQ(session.tick(session.acquire_bundle(), positions, 1, 1).status,
+            RuntimeCollisionTickStatus::kClear);
+  engine->clear();
+  ASSERT_EQ(session.tick(session.acquire_bundle(), positions, 2, 2).status,
+            RuntimeCollisionTickStatus::kClear);
+  {
+    const auto separated = session.contact_release_state_snapshot();
+    ASSERT_EQ(separated.count, 1U);
+    ASSERT_TRUE(separated.entries[0].release_state.separated);
+  }
+
+  publish_world(2U);
+  ASSERT_EQ(session.tick(session.acquire_bundle(), positions, 3, 3).status,
+            RuntimeCollisionTickStatus::kClear);
+  EXPECT_EQ(session.contact_release_state_snapshot().count, 0U);
+
+  publish_world(3U);
+  engine->collide(pair, -0.003);
+  ASSERT_EQ(session.tick(session.acquire_bundle(), positions, 4, 4).status,
+            RuntimeCollisionTickStatus::kClear);
+  const auto reappeared = session.contact_release_state_snapshot();
+  ASSERT_EQ(reappeared.count, 1U);
+  const auto &baseline = reappeared.entries[0].release_state;
+  EXPECT_TRUE(baseline.started_in_contact);
+  EXPECT_FALSE(baseline.separated);
+  ASSERT_TRUE(baseline.initial_depth_m.has_value());
+  EXPECT_DOUBLE_EQ(*baseline.initial_depth_m, 0.003);
+}
+
+TEST(RuntimeCollisionQuerySessionTest,
+     PolicySlotHandoverAppliesSuccessorRulesAndRetainsReleaseHistory) {
+  const CollisionPairId retained_pair{
+      "component/robot1/model/robot1_model/body/finger_left/collision/0",
+      "scene/part/shape/0"};
+  const CollisionPairId successor_pair{
+      "component/robot1/model/robot1_model/body/finger_right/collision/0",
+      "scene/part/shape/0"};
+  auto release = testing::release_rule(retained_pair);
+  testing::release_of(release).max_start_penetration_m = 0.01;
+  const auto resolve = [&](RuntimeCollisionQueryBundlePtr base, bool successor) {
+    auto policy = *base->policy;
+    policy.revision.content_hash = successor ? "successor-policy" : "predecessor-policy";
+    testing::add_contact_rule(policy, release);
+    if (successor) {
+      testing::add_contact_rule(policy, testing::contact_rule(successor_pair));
+    }
+    return build_runtime_collision_query_bundle(
+        CollisionWorldPolicySnapshotBundle{base->world, std::move(policy)},
+        base->projection_revision, base);
+  };
+  StaticRuntimePublisher publisher;
+  publisher.publish(make_bundle(CollisionPolicySnapshot{}));
+  auto engine = std::make_shared<FixedRuntimeEngine>();
+  RuntimeCollisionQuerySession session(make_projection(), publisher, engine, 10'000'000);
+  ASSERT_FALSE(session.prepare(publisher.bundle, [&](auto base) {
+    return resolve(std::move(base), false);
+  }).has_value());
+  const std::array<double, 2> positions{0.0, 0.0};
+
+  engine->collide(retained_pair, -0.001);
+  ASSERT_EQ(session.tick(session.acquire_bundle(), positions, 1, 1).status,
+            RuntimeCollisionTickStatus::kClear);
+  engine->clear();
+  ASSERT_EQ(session.tick(session.acquire_bundle(), positions, 2, 2).status,
+            RuntimeCollisionTickStatus::kClear);
+  ContactReleaseEvaluationState release_history;
+  std::weak_ptr<const RuntimeCollisionQueryBundle> predecessor_bundle;
+  {
+    const auto predecessor = session.contact_release_state_snapshot();
+    ASSERT_EQ(predecessor.count, 1U);
+    ASSERT_TRUE(predecessor.entries[0].release_state.separated);
+    ASSERT_NE(predecessor.binding_owner, nullptr);
+    ASSERT_EQ(predecessor.binding_owner->policy->contact_rule_for(successor_pair), nullptr);
+    release_history = predecessor.entries[0].release_state;
+    predecessor_bundle = predecessor.binding_owner;
+  }
+
+  auto replacement_slot = publisher.register_runtime_collision_policy(
+      publisher.bundle, [&](auto base) { return resolve(std::move(base), true); });
+  const auto successor_bundle = replacement_slot->load();
+  ASSERT_NE(successor_bundle, nullptr);
+  ASSERT_NE(successor_bundle->policy->contact_rule_for(successor_pair), nullptr);
+  engine->collide_without_clearance(successor_pair);
+
+  g_allocation_count.store(0, std::memory_order_relaxed);
+  g_deallocation_count.store(0, std::memory_order_relaxed);
+  g_count_allocations.store(true, std::memory_order_release);
+  session.swap_policy_slot(replacement_slot);
+  const auto first_bundle = session.acquire_bundle();
+  const auto first = session.tick(first_bundle, positions, 3, 3);
+  g_count_allocations.store(false, std::memory_order_release);
+
+  EXPECT_EQ(first_bundle, successor_bundle);
+  EXPECT_TRUE(first.query_executed);
+  EXPECT_EQ(first.status, RuntimeCollisionTickStatus::kClear);
+  EXPECT_EQ(g_allocation_count.load(std::memory_order_relaxed), 0U);
+  EXPECT_EQ(g_deallocation_count.load(std::memory_order_relaxed), 0U);
+  const auto after = session.contact_release_state_snapshot();
+  ASSERT_EQ(after.count, 1U);
+  ASSERT_NE(after.entries[0].pair, nullptr);
+  EXPECT_EQ(*after.entries[0].pair, retained_pair);
+  EXPECT_EQ(after.entries[0].release_state, release_history);
+
+  // The handover returns the predecessor's slot to the caller. Releasing it
+  // outside the tick leaves the scene writer to remove its registry anchor.
+  ASSERT_NE(replacement_slot, nullptr);
+  ASSERT_FALSE(predecessor_bundle.expired());
+  ASSERT_EQ(replacement_slot->load(), predecessor_bundle.lock());
+  std::weak_ptr<RuntimeCollisionPolicySlot> predecessor_slot = replacement_slot;
+  replacement_slot.reset();
+  EXPECT_FALSE(predecessor_slot.expired());
+  publisher.publish(make_bundle(CollisionPolicySnapshot{}, {2, "runtime-world-2"}));
+  EXPECT_TRUE(predecessor_slot.expired());
+  EXPECT_TRUE(predecessor_bundle.expired());
+
+  engine->collide(retained_pair, -0.001);
+  const auto recontact = session.tick(session.acquire_bundle(), positions, 4, 4);
+  EXPECT_EQ(recontact.status, RuntimeCollisionTickStatus::kCollision);
+  EXPECT_EQ(recontact.reason, RuntimeCollisionTickReason::kContactReleaseRecontact);
 }
 
 TEST(RuntimeCollisionQuerySessionTest,
@@ -1875,16 +2115,14 @@ TEST(SpringContactSamples, EverySegmentGetsTheSameSubStepsAtMostOneMillimetreApa
 
   const auto over = densify_for_spring_contact(trajectory, tcp, 0.001, 4);
   ASSERT_FALSE(over.ok());
-  EXPECT_EQ(over.error().details.at("reason"), "spring_sample_budget_exceeded");
+  EXPECT_TRUE(HasReason(over.error(), ErrorReason::spring_sample_budget_exceeded));
 
   const auto no_fk = densify_for_spring_contact(
       trajectory,
-      [](const RobotStateDTO&) {
-        return Result<Vector3DTO>::Err(ErrorDTO{"fk_failed", "no FK", {}});
-      },
+      [](const RobotStateDTO&) { return Result<Vector3DTO>::Err(MakeError(kErrorInvalidRequest)); },
       0.001, 1000);
   ASSERT_FALSE(no_fk.ok());
-  EXPECT_EQ(no_fk.error().details.at("reason"), "spring_sample_densification_failed");
+  EXPECT_TRUE(HasReason(no_fk.error(), ErrorReason::spring_sample_densification_failed));
 }
 
 }  // namespace

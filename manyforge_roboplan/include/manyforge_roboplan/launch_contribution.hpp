@@ -49,7 +49,9 @@ struct LaunchRemapping final {
 /// `LaunchContribution`.
 ///
 /// `controllers_yaml` is a controllers template the generator expands:
-/// - `/**/controller_manager:` (exactly once) becomes the component's manager;
+/// - `/**/controller_manager:` (exactly once) becomes the component's manager
+///   (`<namespace>/controller_manager`, renamed for each start:
+///   `write_started_controllers`);
 /// - `__controller__` is the model row's `controller`;
 /// - every `joints: [__joint__]` lists the arm joints;
 /// - one `__joint__: {<entries>max_deceleration_on_cancel: null}` line becomes
@@ -66,10 +68,9 @@ struct LaunchContribution final {
   std::string controllers_yaml;
   std::optional<std::string> driver_parameters_yaml;
   std::vector<LaunchRemapping> remappings;
-  /// The frame the component's `<frame_prefix>world` hangs from, published by
-  /// the launch as an identity static transform (Isaac: `universe`); absent
-  /// publishes none. Not in the generic list: a lane fact the generic
-  /// launch must carry, and only the adapter knows it.
+  /// Optional scene frame coincident with the cell frame (Isaac `universe`).
+  /// The execution host publishes this identity transform once with the cell's
+  /// other static transforms (OD-471 F1).
   std::optional<std::string> world_parent_frame;
   /// The topic on which the hardware publishes its commanded joint positions
   /// every controller cycle (`sensor_msgs/JointState`, by joint name): a

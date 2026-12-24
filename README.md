@@ -59,10 +59,19 @@ controller, so what you rehearse in Mock or Isaac is what the robot executes.
 - **Motion you can trust**: RoboPlan planning with collision checks before
   dispatch and runtime collision monitoring, within the vendor's TCP speed
   limits.
-- **Stops, holds and recovery**: operator Stops per motion group, rules on
+- **Blending and preemption**: consecutive moves blend through a smooth corner
+  without stopping, and a higher-priority motion can replace one in flight.
+- **Bin picking**: observe the parts in a bin, pick them one at a time and end
+  when it is empty ([guide](docs/authoring/BIN_PICKING.md)).
+- **Data exchange**: a Program sends requests to external devices and uses
+  their replies ([guide](docs/authoring/DATA_EXCHANGE.md)).
+- **Stops, holds and recovery**: Stop profiles (soft on the path, or
+  spring-back), operator Stops per motion group, rules on
   signals (light curtains, part-lost), retries and operator recovery.
 - **Components, not code**: arms, grippers, I/O devices and sensors are
   configured in a Deployment; a Program runs on any compatible Deployment.
+- **ROS network settings**: middleware, domain and discovery scope are set per
+  cell ([guide](docs/operations/DEVELOPMENT_WORKBENCH.md#taking-a-cell-to-production-ros-network)).
 - **Optional AI assistant**: an OpenAI-compatible model can edit the Draft
   through the Composer's tools; you review and Apply.
 
@@ -84,7 +93,7 @@ Other robots are added as components with a vendor adapter; see
 ## Quick start
 
 You need a Linux host (amd64 or arm64, Jetson AGX Thor and Orin included)
-with Docker and Python 3; see the
+with Docker and bash (no host Python needed); see the
 [prerequisites](docs/operations/DEVELOPMENT_WORKBENCH.md#prerequisites).
 The prebuilt ManyForge image, published with each release as
 `ghcr.io/pastoriomarco/manyforge:<VERSION>`, holds the complete application:
@@ -94,9 +103,7 @@ folder and run it:
 ```bash
 mkdir -p ~/manyforge && cd ~/manyforge
 docker run --rm --entrypoint tar ghcr.io/pastoriomarco/manyforge:<VERSION> \
-  -c -C /workspace VERSION manyforge scripts/compose-dev.sh scripts/lib \
-  manyforge_operator/run_session.py manyforge_headless_api/history_export.py \
-  | tar -x
+  -c -C /workspace VERSION manyforge scripts/compose-dev.sh | tar -x
 ./manyforge run --project examples/mock_lite6_pick_and_place.scenario
 ```
 
@@ -133,7 +140,7 @@ The [workbench guide](docs/operations/DEVELOPMENT_WORKBENCH.md#install) has
 each option in full: what to check after the first start, how to update to a
 new version and how to fall back.
 
-- Omit `--project` to start with an empty workspace.
+- Omit `--project` to start with the empty Untitled Scenario open.
   `./scripts/compose-dev.sh status` inspects the workbench and
   `./scripts/compose-dev.sh stop` stops it. Starting the workbench does not run
   its test suite or authorize robot motion.
@@ -143,7 +150,7 @@ new version and how to fall back.
 ### Real robots
 
 Machine facts (robot addresses, extra project folders) go in a site settings
-file, `{"schema":"manyforge.site.v2","device_addresses":{"lite6_main":"192.168.1.31"}}`;
+file, `{"schema":"manyforge.site.v4","device_addresses":{"lite6_main":"192.168.1.31"}}`;
 export its absolute path as `MANYFORGE_SITE_SETTINGS` before `./manyforge run`
 (`MANYFORGE_DEV_SITE_SETTINGS` before `./scripts/compose-dev.sh start`).
 Scenarios name the address key, never the address. Physical robot use
@@ -151,13 +158,20 @@ requires attended sessions and the integrator's own safety system; a
 simulated run does not qualify a physical robot. See
 [Real robot setup](docs/operations/REAL_ROBOT_SETUP.md).
 
+ROS discovery is plain ROS by default: every machine on the subnet with the
+same middleware and domain finds the cell, with nothing to set. Before
+production, restrict it and give the cell its own domain
+([Taking a cell to production: ROS network](docs/operations/DEVELOPMENT_WORKBENCH.md#taking-a-cell-to-production-ros-network)).
+
 ### Isaac Sim
 
 Open the matching scene with its ROS 2 bridge and Simulation Interfaces in
 Isaac Sim separately, then load the corresponding `sim_` Scenario. The
-workbench does not start Isaac or load the world. Use the same
-`ROS_DOMAIN_ID` on both machines and leave `ROS_AUTOMATIC_DISCOVERY_RANGE`
-unset (`SUBNET`) so the two hosts discover each other. Keep Isaac at about
+workbench does not start Isaac or load the world. Use the same ROS
+middleware and domain on both machines (Fast DDS and domain 0 by default);
+with the default plain ROS discovery Isaac Sim on another machine is found
+with nothing else to set
+([Isaac Sim ROS environment](docs/operations/STACK_SETUP.md#isaac-sim-ros-environment)). Keep Isaac at about
 real time: the arm controllers follow wall-clock time. A simulation that is
 not playing never blocks Activate or Execute; its robots show **Simulation
 not playing** and refuse new motion until it plays.
@@ -169,8 +183,9 @@ referenced assets.
 
 - **Save** persists authored changes; **Apply** makes the selected
   configuration available to the runtime.
-- **New** empties the cell and opens the read-only "Untitled" Scenario:
-  compose and Apply at once, then **Save As** to name and place it.
+- After a start the read-only "Untitled" Scenario is open: compose and Apply
+  at once, then **Save As** to name and place it. **New** empties the cell and
+  replaces what is open with Untitled.
 - **Load** is New, then Apply of the chosen Scenario; its components come up
   prepared, not enabled.
 - **Execute** starts the Program (**Activate and execute** prepares and
@@ -223,11 +238,11 @@ stop the runtime.
 - **Version:** [VERSION](VERSION) (SemVer). Every package declares the same
   version; `./scripts/ci/verify-version-sync.sh` checks it.
 - **Release notes:** [CHANGELOG.md](CHANGELOG.md). Releases are `vX.Y.Z` tags
-  on `main`: `v0.1.0`, `v0.2.0`, `v0.2.1`, `v0.3.0`, `v0.3.1`, `v0.4.0`, `v0.4.1`, then `v0.4.2`.
+  on `main`: `v0.1.0`, `v0.2.0`, `v0.2.1`, `v0.3.0`, `v0.3.1`, `v0.4.0`, `v0.4.1`, `v0.4.2`, then `v0.5.0`.
 - **Pinned companions:** a release builds the UFACTORY xArm driver from the
   fork `pastoriomarco/xarm_ros2`, branch `lyrical-no-gazebo`, at the commit in
   `Dockerfile.ros-lyrical-full` (`XARM_SOURCE_COMMIT`) and
-  `manyforge_xarm_control/vendor/driver.yaml`; for `v0.4.2` that is
+  `manyforge_xarm_control/vendor/driver.yaml`; for `v0.5.0` that is
   `3654c9afef9c51c3bd6723d65ccecca166bc38b0`. The release procedure is in
   [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 - **Reference image:** each release publishes the workbench's ROS image as

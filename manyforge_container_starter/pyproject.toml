@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "manyforge_container_starter"
+version = "0.5.0"
+description = "ManyForge container starter (OD-344): fixed container actions over a local socket"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Marco Pastorio" }]
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools]
+# Flat layout: the directory containing this pyproject.toml IS the package.
+package-dir = { "manyforge_container_starter" = "." }
+packages = ["manyforge_container_starter"]
+package-data = { "manyforge_container_starter" = ["protocol.schema.json"] }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

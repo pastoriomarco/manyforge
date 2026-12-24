@@ -2,6 +2,7 @@
 
 #include "roboplan_worker_protocol.hpp"
 
+#include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <optional>
@@ -243,6 +244,21 @@ TEST(RoboPlanWorkerProtocolTest,
   EXPECT_DOUBLE_EQ(decoded_ik.timeout_s, ik.timeout_s);
 }
 
+TEST(RoboPlanWorkerProtocolTest, CancelWordMatchesOnlyTheCancelledRequestNumber) {
+  // OD-603: a cancel names its request; a late cancel of an older request
+  // never stops the one the worker is running now.
+  CancelWord word{};
+  EXPECT_FALSE(cancel_requested(word, 1U));  // nothing cancelled yet
+  word.request = 7U;
+  word.cancelled = 6U;  // arrived after request 6 had already been answered
+  EXPECT_EQ(sent_request(word), 7U);
+  EXPECT_FALSE(cancel_requested(word, sent_request(word)));
+  word.cancelled = 7U;
+  EXPECT_TRUE(cancel_requested(word, sent_request(word)));
+  word.request = 8U;  // the next request: request 7's cancel stays in the word
+  EXPECT_FALSE(cancel_requested(word, sent_request(word)));
+}
+
 TEST(RoboPlanWorkerProtocolTest, PlanAndIkRequestsCarryTheOtherComponentsCoordinates) {
   const RoboPlanOtherCoordinatesDTO other{{"peer_joint1", "peer_joint2", "finger"},
                                           {-1.75, 0.61, 0.004}};
@@ -333,7 +349,6 @@ TEST(RoboPlanWorkerProtocolTest, PlanAndIkRequestsCarryContactAllowedPairs) {
 }
 
 TEST(RoboPlanWorkerProtocolTest, DiagnosticV13RoundTripsQualifiedTargetAndDeadline) {
-  EXPECT_EQ(kProtocolVersion, 17U);
   auto input = candidate_request();
   input.collision_mode = PlannerCollisionMode::kDiagnosticDisabled;
   input.diagnostic_qualified_target = state();
@@ -355,7 +370,8 @@ TEST(RoboPlanWorkerProtocolTest, DiagnosticV13RoundTripsQualifiedTargetAndDeadli
   ASSERT_TRUE(solved.diagnostic_tolerances);
   EXPECT_DOUBLE_EQ(solved.diagnostic_tolerances->translation_tol_m, 0.02);
 
-  const ErrorDTO failure{"planning_failed", "no path", {{"reason", "native_rrt_failed"}}};
+  const ErrorDTO failure = manyforge::core::MakeError(
+      "planning_failed", manyforge::core::ErrorReason::native_rrt_failed);
   std::optional<ControlledStateDTO> target;
   const auto result = decode_trajectory_result(
       encode_trajectory_result(Result<TrajectoryDTO>::Err(failure), state()), &target);
@@ -492,11 +508,14 @@ TEST(RoboPlanWorkerProtocolTest,
   input.moving_replacement->remaining_planning_budget_s.reset();
   EXPECT_EQ(encode_candidate_request(input), moving_bytes);
   EXPECT_THROW(static_cast<void>(encode_candidate_request(input, 1)), std::invalid_argument);
+  input.blend = BlendInputDTO{};
+  EXPECT_THROW(static_cast<void>(encode_candidate_request(input)), std::invalid_argument);
+  input.blend.reset();
   input.moving_replacement.reset();
   EXPECT_EQ(encode_candidate_request(input), ordinary_bytes);
 
   auto malformed = moving_bytes;
-  malformed[ordinary_bytes.size()] = static_cast<char>(2);
+  malformed[ordinary_bytes.size()] = static_cast<char>(0xff);
   EXPECT_THROW(static_cast<void>(decode_candidate_request(malformed)),
                std::invalid_argument);
   malformed = moving_bytes;
@@ -507,6 +526,104 @@ TEST(RoboPlanWorkerProtocolTest,
   malformed.push_back('\0');
   EXPECT_THROW(static_cast<void>(decode_candidate_request(malformed)),
                std::invalid_argument);
+}
+
+TEST(RoboPlanWorkerProtocolTest, BlendRequestCarriesBothPathsAndKeepsOrdinaryPayload) {
+  // v19 added the blend request, v20 the cancel word, v23 the blend split.
+  // v25: the split carries B's share of the limits at each corner knot.
+  EXPECT_EQ(kProtocolVersion, 25U);
+  auto input = candidate_request();
+  const auto ordinary = encode_candidate_request(input);
+  const TrajectoryDTO active{
+      input.resources, binding().compiled_joint_names,
+      {{0.0, {0.0, 0.1}, {0.0, 0.0}, {0.0, 0.0}},
+       {1.0, {0.2, 0.3}, {0.0, 0.0}, {0.0, 0.0}}}};
+  auto successor = active;
+  successor.waypoints.front().positions_rad = {0.2, 0.3};
+  successor.waypoints.back().positions_rad = {0.5, 0.6};
+  input.blend = BlendInputDTO{active, successor, 0.03, SpeedProfileDTO{0.9, 0.8, 0.25},
+                             input.dynamics_limits, 0.5};
+
+  const auto bytes = encode_candidate_request(input);
+  EXPECT_EQ(bytes.substr(0U, ordinary.size()), ordinary);
+  const auto decoded = decode_candidate_request(bytes);
+  ASSERT_TRUE(decoded.blend);
+  EXPECT_FALSE(decoded.moving_replacement);
+  EXPECT_EQ(decoded.blend->active.waypoints.front().positions_rad, (std::vector<double>{0.0, 0.1}));
+  EXPECT_EQ(decoded.blend->successor.waypoints.back().positions_rad, (std::vector<double>{0.5, 0.6}));
+  EXPECT_DOUBLE_EQ(decoded.blend->blend_zone_m, 0.03);
+  EXPECT_EQ(decoded.blend->source_speed_profile, input.blend->source_speed_profile);
+  EXPECT_EQ(decoded.blend->source_per_resource_dynamics_limits, input.dynamics_limits);
+  EXPECT_DOUBLE_EQ(decoded.blend->minimum_cut_s, 0.5);
+  EXPECT_EQ(encode_candidate_request(decoded), bytes);
+
+  auto truncated = bytes;
+  truncated.pop_back();
+  EXPECT_THROW(static_cast<void>(decode_candidate_request(truncated)), std::invalid_argument);
+  EXPECT_FALSE(decode_candidate_request(ordinary).blend);
+  input.collision_mode = PlannerCollisionMode::kDiagnosticDisabled;
+  input.diagnostic_deadline_ns = 123456789;
+  EXPECT_THROW(static_cast<void>(encode_candidate_request(input)), std::invalid_argument);
+}
+
+TEST(RoboPlanWorkerProtocolTest, BlendSplitOnlyAccompaniesSuccessfulJoinedResults) {
+  const TrajectoryDTO trajectory{
+      binding().resources, binding().compiled_joint_names,
+      {{0.0, {0.0, 0.1}, {0.0, 0.0}, {0.0, 0.0}},
+       {1.0, {0.2, 0.3}, {0.0, 0.0}, {0.0, 0.0}}}};
+  const auto success = Result<TrajectoryDTO>::Ok(trajectory);
+  const auto ordinary = encode_trajectory_result(success);
+  const auto joined = encode_trajectory_result(success, std::nullopt, BlendSplitDTO{0.75, 1.0, {0.0, 0.25, 1.0}});
+  EXPECT_EQ(joined.substr(0U, ordinary.size()), ordinary);
+
+  std::optional<BlendSplitDTO> cut;
+  std::optional<ControlledStateDTO> target = state();
+  const auto decoded = decode_trajectory_result(joined, &target, &cut);
+  ASSERT_TRUE(decoded.ok());
+  ASSERT_TRUE(cut);
+  EXPECT_DOUBLE_EQ(cut->cut_s, 0.75);
+  EXPECT_DOUBLE_EQ(cut->rejoin_s, 1.0);
+  EXPECT_EQ(cut->b_share, (std::vector<double>{0.0, 0.25, 1.0}));
+  EXPECT_FALSE(target);
+  EXPECT_EQ(encode_trajectory_result(decoded, target, cut), joined);
+  EXPECT_TRUE(decode_trajectory_result(ordinary, &target, &cut).ok());
+  EXPECT_FALSE(cut);
+
+  const auto diagnostic = encode_trajectory_result(success, state());
+  EXPECT_TRUE(decode_trajectory_result(diagnostic, &target, &cut).ok());
+  EXPECT_EQ(target, state());
+  EXPECT_FALSE(cut);
+  EXPECT_THROW(static_cast<void>(encode_trajectory_result(success, state(), BlendSplitDTO{0.75, 0.9, {0.0, 1.0}})),
+               std::invalid_argument);
+  for (const double invalid : {0.0, -0.5, std::numeric_limits<double>::infinity(),
+                               std::numeric_limits<double>::quiet_NaN()}) {
+    EXPECT_THROW(static_cast<void>(encode_trajectory_result(
+                     success, std::nullopt, BlendSplitDTO{invalid, 0.9, {0.0, 1.0}})),
+                 std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(encode_trajectory_result(
+                     success, std::nullopt, BlendSplitDTO{0.75, invalid, {0.0, 1.0}})),
+                 std::invalid_argument);
+  }
+  // The shares rise from A's limits to B's, one per knot.
+  for (const auto& shares : std::vector<std::vector<double>>{
+           {}, {1.0}, {0.0, 0.5}, {0.5, 0.25, 1.0}, {-0.1, 1.0}, {0.0, 1.1, 1.0},
+           {std::numeric_limits<double>::quiet_NaN(), 1.0}}) {
+    EXPECT_THROW(static_cast<void>(encode_trajectory_result(
+                     success, std::nullopt, BlendSplitDTO{0.75, 0.9, shares})),
+                 std::invalid_argument);
+  }
+
+  auto malformed = joined;
+  malformed.replace(ordinary.size(), joined.size() - ordinary.size(),
+                    joined.size() - ordinary.size(), '\0');
+  EXPECT_THROW(static_cast<void>(decode_trajectory_result(malformed, &target, &cut)),
+               std::invalid_argument);
+
+  const auto refusal = Result<TrajectoryDTO>::Err(MakeError("planning_failed", ErrorReason::native_rrt_failed));
+  EXPECT_THROW(static_cast<void>(encode_trajectory_result(refusal, std::nullopt, BlendSplitDTO{0.75, 0.9, {0.0, 1.0}})),
+               std::invalid_argument);
+  ASSERT_FALSE(decode_trajectory_result(encode_trajectory_result(refusal), &target, &cut).ok());
+  EXPECT_FALSE(cut);
 }
 
 TEST(RoboPlanWorkerProtocolTest,
@@ -546,22 +663,41 @@ TEST(RoboPlanWorkerProtocolTest,
   EXPECT_EQ(decoded_success.value().waypoints[1].positions_rad,
             trajectory.waypoints[1].positions_rad);
 
-  const ErrorDTO error{"planning_failed", "bounded failure",
-                       {{"reason", "test-reason"}, {"stage", "planning"}}};
+  link::ErrorDetailsPlanningFailureT details;
+  details.failure_stage = "planning";
+  details.mesh = "mesh-a";
+  const auto error = MakeError("planning_failed",
+                               ErrorReason::scene_mesh_unavailable,
+                               std::move(details));
   const auto decoded_error = decode_trajectory_result(
       encode_trajectory_result(Result<TrajectoryDTO>::Err(error)));
   ASSERT_FALSE(decoded_error.ok());
   EXPECT_EQ(decoded_error.error().code, error.code);
-  EXPECT_EQ(decoded_error.error().message, error.message);
-  EXPECT_EQ(decoded_error.error().details, error.details);
+  ASSERT_TRUE(decoded_error.error().reason.has_value());
+  EXPECT_EQ(*decoded_error.error().reason, ErrorReason::scene_mesh_unavailable);
+  const auto *decoded_details =
+      DetailsOf<link::ErrorDetailsPlanningFailureT>(decoded_error.error());
+  ASSERT_NE(decoded_details, nullptr);
+  EXPECT_EQ(decoded_details->failure_stage, "planning");
+  EXPECT_EQ(decoded_details->mesh, "mesh-a");
+  // The framing names the worker as the producer when the error has none.
+  EXPECT_EQ(decoded_error.error().producer, "candidate_worker");
 
   const auto decoded_ik = decode_ik_result(
       encode_ik_result(Result<std::vector<double>>::Ok(
           std::vector<double>{0.1, 0.2})));
   ASSERT_TRUE(decoded_ik.ok());
   EXPECT_EQ(decoded_ik.value(), (std::vector<double>{0.1, 0.2}));
-  EXPECT_EQ(decode_protocol_error(encode_protocol_error("closed detail")),
-            "closed detail");
+  const auto protocol = decode_protocol_error(encode_protocol_error(
+      ProtocolErrorDTO{ProtocolErrorKind::kSceneMeshUnavailable, "mesh-a",
+                       MakeError("planning_failed",
+                                 ErrorReason::scene_mesh_unavailable)}));
+  EXPECT_EQ(protocol.kind, ProtocolErrorKind::kSceneMeshUnavailable);
+  EXPECT_EQ(protocol.mesh, "mesh-a");
+  EXPECT_EQ(protocol.error.code, "planning_failed");
+  ASSERT_TRUE(protocol.error.reason.has_value());
+  EXPECT_EQ(*protocol.error.reason, ErrorReason::scene_mesh_unavailable);
+  EXPECT_EQ(protocol.error.producer, "candidate_worker");
 }
 
 TEST(RoboPlanWorkerProtocolTest,
@@ -579,6 +715,119 @@ TEST(RoboPlanWorkerProtocolTest,
   const std::string invalid_boolean(1U, static_cast<char>(2));
   EXPECT_THROW(static_cast<void>(decode_trajectory_result(invalid_boolean)),
                std::invalid_argument);
+}
+
+// v22 (OD-649): a Plan or IK frame's map generation and carried offer come
+// first; the request's own bytes follow unchanged.
+TEST(RoboPlanWorkerProtocolTest, V22RequestMapGenerationPrefixesARequest) {
+  const std::string request = "request bytes";
+  const auto payload = encode_request_map({7U, 12U}) + request;
+  std::string_view rest;
+  const auto decoded = decode_request_map(payload, &rest);
+  EXPECT_EQ(decoded.generation, 7U);
+  EXPECT_EQ(decoded.offer, 12U);
+  EXPECT_EQ(rest, request);
+  EXPECT_EQ(encode_request_map({}).size(), kRequestMapBytes);
+  EXPECT_THROW(static_cast<void>(decode_request_map(
+                   encode_request_map({1U, 0U}).substr(0U, kRequestMapBytes - 1U), &rest)),
+               std::invalid_argument);
+}
+
+// v21 (OD-649): the occupancy map channel datagrams, the model's map body,
+// the initialization's map flag, and the map revision a plan or IK reports.
+TEST(RoboPlanWorkerProtocolTest,
+     V21OccupancyMapChannelModelBodyAndResultRevisionsRoundTrip) {
+  const auto present_bytes = encode_occupancy_map_message({41U, true, 3U});
+  EXPECT_EQ(present_bytes.size(), kOccupancyMapMessageBytes);
+  const auto present = decode_occupancy_map_message(present_bytes);
+  EXPECT_EQ(present.offer, 41U);
+  EXPECT_TRUE(present.present);
+  EXPECT_EQ(present.generation, 3U);
+  const auto removal =
+      decode_occupancy_map_message(encode_occupancy_map_message({42U, false}));
+  EXPECT_EQ(removal.offer, 42U);
+  EXPECT_FALSE(removal.present);
+  EXPECT_THROW(static_cast<void>(encode_occupancy_map_message({0U, true})),
+               std::invalid_argument);
+  auto trailing = present_bytes;
+  trailing.push_back('\0');
+  EXPECT_THROW(static_cast<void>(decode_occupancy_map_message(trailing)),
+               std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(decode_occupancy_map_message(
+                   present_bytes.substr(0U, present_bytes.size() - 1U))),
+               std::invalid_argument);
+
+  const auto acknowledgement = encode_occupancy_map_acknowledgement(41U);
+  EXPECT_EQ(acknowledgement.size(), kOccupancyMapAcknowledgementBytes);
+  EXPECT_EQ(decode_occupancy_map_acknowledgement(acknowledgement), 41U);
+  EXPECT_THROW(static_cast<void>(encode_occupancy_map_acknowledgement(0U)),
+               std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(decode_occupancy_map_acknowledgement(
+                   acknowledgement + std::string(1U, '\0'))),
+               std::invalid_argument);
+
+  WorkerInitializationDTO initialization{
+      RoboPlanWorkerModelDTO{"scene-a", "/retained/model.urdf",
+                             "/retained/model.srdf", {"/retained"}, {}, {}, {}},
+      binding(), RoboPlanCandidateComputerConfig{}};
+  auto decoded = decode_initialization(encode_initialization(initialization));
+  EXPECT_FALSE(decoded.occupancy_map_follows);
+  EXPECT_FALSE(decoded.model.occupancy_map);
+  initialization.occupancy_map_follows = true;
+  initialization.model.occupancy_map = RoboPlanWorkerOccupancyMapDTO{
+      "manyforge_scene_6d6170_geometry_0", "cell_root",
+      {{0.5, -0.25, 0.125}, {0.0, 0.0, 0.0, 1.0}}};
+  decoded = decode_initialization(encode_initialization(initialization));
+  EXPECT_TRUE(decoded.occupancy_map_follows);
+  ASSERT_TRUE(decoded.model.occupancy_map);
+  EXPECT_EQ(decoded.model.occupancy_map->native_geometry_name,
+            "manyforge_scene_6d6170_geometry_0");
+  EXPECT_EQ(decoded.model.occupancy_map->compiled_parent_frame, "cell_root");
+  EXPECT_EQ(decoded.model.occupancy_map->pose_in_parent.position_m.y_m, -0.25);
+  initialization.model.occupancy_map->compiled_parent_frame.clear();
+  EXPECT_THROW(static_cast<void>(decode_initialization(
+                   encode_initialization(initialization))),
+               std::invalid_argument);
+
+  const TrajectoryDTO trajectory{
+      binding().resources, binding().compiled_joint_names,
+      {{0.0, {0.0, 0.1}, {0.0, 0.0}, {0.0, 0.0}},
+       {1.0, {0.2, 0.3}, {0.0, 0.0}, {0.0, 0.0}}}};
+  const auto success = Result<TrajectoryDTO>::Ok(trajectory);
+  std::optional<std::uint64_t> revision = 99U;
+  ASSERT_TRUE(decode_trajectory_result(encode_trajectory_result(success), nullptr,
+                                       nullptr, &revision)
+                  .ok());
+  EXPECT_FALSE(revision);
+  std::optional<BlendSplitDTO> cut;
+  ASSERT_TRUE(decode_trajectory_result(
+                  encode_trajectory_result(success, std::nullopt, BlendSplitDTO{0.75, 1.0, {0.0, 0.25, 1.0}}, 7U),
+                  nullptr, &cut, &revision)
+                  .ok());
+  EXPECT_EQ(revision, std::optional<std::uint64_t>(7U));
+  ASSERT_TRUE(cut);
+  EXPECT_EQ(cut->cut_s, 0.75);
+  EXPECT_EQ(cut->b_share, (std::vector<double>{0.0, 0.25, 1.0}));
+  const auto refusal = Result<TrajectoryDTO>::Err(
+      MakeError("planning_failed", ErrorReason::native_goal_state_collision));
+  ASSERT_FALSE(decode_trajectory_result(
+                   encode_trajectory_result(refusal, std::nullopt, std::nullopt, 8U),
+                   nullptr, nullptr, &revision)
+                   .ok());
+  EXPECT_EQ(revision, std::optional<std::uint64_t>(8U));
+
+  const auto solved = Result<std::vector<double>>::Ok({0.1, 0.2});
+  revision = 99U;
+  ASSERT_TRUE(decode_ik_result(encode_ik_result(solved), &revision).ok());
+  EXPECT_FALSE(revision);
+  const auto ik = decode_ik_result(encode_ik_result(solved, 9U), &revision);
+  ASSERT_TRUE(ik.ok());
+  EXPECT_EQ(ik.value(), std::vector<double>({0.1, 0.2}));
+  EXPECT_EQ(revision, std::optional<std::uint64_t>(9U));
+  const auto unsolved = Result<std::vector<double>>::Err(
+      MakeError("ik_failed", ErrorReason::native_goal_state_collision));
+  ASSERT_FALSE(decode_ik_result(encode_ik_result(unsolved, 10U), &revision).ok());
+  EXPECT_EQ(revision, std::optional<std::uint64_t>(10U));
 }
 
 }  // namespace

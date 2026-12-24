@@ -11,10 +11,10 @@ to name or describe its parts:
 - `deployment.yaml`: `deployment_artifact_id`, `name`, `description`.
 
 It also renames the retired Program profile in `program_profile`:
-`composable-cell-v1` becomes `manyforge-cell-v1`, and removes the lane labels,
-the Program's `compatibility.lanes` and the Deployment's `compatibility.lane`
-(Scenario lane labels removed, 0.4.0: each component's own lane is the only
-lane).
+`composable-cell-v1` becomes `manyforge-cell-v1`, and removes the
+hand-authored `compatibility` member of the Program and of the Deployment
+(with the lane labels it once held): each component's own lane is the only
+lane, and what a Program needs is checked against the cell itself (OD-643).
 
 A Scenario folder is rewritten the way Save writes it: its members and
 `scenario.yaml` with the member digests and the checked-content digest
@@ -45,17 +45,15 @@ DROPPED = {
 RETIRED_PROFILE = "composable-cell-v1"
 CURRENT_PROFILE = "manyforge-cell-v1"
 RENAMED = f"program_profile {RETIRED_PROFILE} -> {CURRENT_PROFILE}"
-LANES_REMOVED = "compatibility.lanes removed"
-LANE_REMOVED = "compatibility.lane removed"
+COMPATIBILITY_REMOVED = "compatibility removed"
 
 
-def _drop_lanes(document: Any, field: str = "lanes") -> bool:
-    """Remove ``compatibility.<field>``: the Program's ``lanes``, the
-    Deployment's ``lane``."""
-    compatibility = document.get("compatibility") if isinstance(document, dict) else None
-    if not isinstance(compatibility, dict) or field not in compatibility:
+def _drop_compatibility(document: Any) -> bool:
+    """Remove the top-level ``compatibility`` member of a Program or a
+    Deployment."""
+    if not isinstance(document, dict) or "compatibility" not in document:
         return False
-    del compatibility[field]
+    del document["compatibility"]
     return True
 
 
@@ -91,10 +89,10 @@ def convert_scenario_files(
     if isinstance(program, dict) and program.get("program_profile") == RETIRED_PROFILE:
         program["program_profile"] = CURRENT_PROFILE
         changes.append(f"program.yaml: {RENAMED}")
-    if _drop_lanes(program):
-        changes.append(f"program.yaml: {LANES_REMOVED}")
-    if _drop_lanes(values["deployment_draft"], "lane"):
-        changes.append(f"deployment.yaml: {LANE_REMOVED}")
+    if _drop_compatibility(program):
+        changes.append(f"program.yaml: {COMPATIBILITY_REMOVED}")
+    if _drop_compatibility(values["deployment_draft"]):
+        changes.append(f"deployment.yaml: {COMPATIBILITY_REMOVED}")
     if not changes:
         return [], {}
     document = {
@@ -136,10 +134,11 @@ def convert_program_file(path: Path, *, dry_run: bool) -> list[str]:
     raw = path.read_bytes()
     before = load_strict_json_yaml_bytes(raw, source=str(path))
     removed = [field for field in DROPPED["program_draft"] if field in before]
+    compatibility = "compatibility" in before
     rename = before.get("program_profile") == RETIRED_PROFILE
-    expected = deepcopy({key: value for key, value in before.items() if key not in removed})
-    lanes = _drop_lanes(expected)
-    if not removed and not rename and not lanes:
+    expected = deepcopy({key: value for key, value in before.items()
+                         if key not in removed and key != "compatibility"})
+    if not removed and not rename and not compatibility:
         return []
     if rename:
         expected["program_profile"] = CURRENT_PROFILE
@@ -152,28 +151,13 @@ def convert_program_file(path: Path, *, dry_run: bool) -> list[str]:
                 if key in expected and expected[key] != before[key]}
     kept: list[str] = []
     dropping = False
-    # The `lanes:` entry of the top-level `compatibility:` block: its line and
-    # the deeper lines (or same-indent list items) under it.
-    in_compatibility = False
-    lanes_indent: int | None = None
+    # A dropped top-level field: its line and the deeper lines under it.
     for line in raw.decode("utf-8").splitlines(keepends=True):
         if line[:1] not in (" ", "\t", "\n", "\r", "") or line.startswith("#"):
             key = line.split(":", 1)[0]
-            dropping = key in removed
-            in_compatibility = lanes and key == "compatibility"
-            lanes_indent = None
+            dropping = key in removed or key == "compatibility"
             if key in replaced:
                 line = f"{key}: {replaced[key]}" + line[len(line.rstrip("\r\n")):]
-        elif in_compatibility and line.strip():
-            indent = len(line) - len(line.lstrip(" "))
-            body = line.lstrip(" ")
-            if lanes_indent is not None and (
-                indent > lanes_indent or (indent == lanes_indent and body.startswith("- "))
-            ):
-                continue
-            lanes_indent = indent if body.split(":", 1)[0] == "lanes" else None
-            if lanes_indent is not None:
-                continue
         if not dropping:
             kept.append(line)
     text = "".join(kept)
@@ -183,4 +167,4 @@ def convert_program_file(path: Path, *, dry_run: bool) -> list[str]:
     if not dry_run:
         path.write_text(text, encoding="utf-8")
     return ([f"removed {field}" for field in removed] + ([RENAMED] if rename else [])
-            + ([LANES_REMOVED] if lanes else []))
+            + ([COMPATIBILITY_REMOVED] if compatibility else []))

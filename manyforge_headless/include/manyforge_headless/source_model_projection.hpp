@@ -4,10 +4,12 @@
 #include <filesystem>
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/types/cell_graph.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace manyforge::headless {
 
@@ -15,9 +17,22 @@ inline constexpr std::string_view kSourceModelProjectionApiVersion =
     "manyforge.source_model_projection.v4";
 inline constexpr std::uint64_t kMaximumSourceModelProjectionBytes = 64ULL * 1024ULL * 1024ULL;
 
+/// One source-model projection refusal: its typed problem. The class and its
+/// std::runtime_error family are the boundary's contract: the Headless API
+/// re-throws the problem with its scope (`Within("projection")`) as
+/// `source_model_projection_invalid`.
 class SourceModelProjectionError : public std::runtime_error {
  public:
-  using std::runtime_error::runtime_error;
+  explicit SourceModelProjectionError(manyforge::core::ValidationProblem problem)
+      : std::runtime_error(manyforge::core::ProblemError(problem).what()),
+        problem_(std::move(problem)) {}
+
+  [[nodiscard]] const manyforge::core::ValidationProblem &problem() const noexcept {
+    return problem_;
+  }
+
+ private:
+  manyforge::core::ValidationProblem problem_;
 };
 
 /// The projection's `components[]` rows: one per graph component, sorted by

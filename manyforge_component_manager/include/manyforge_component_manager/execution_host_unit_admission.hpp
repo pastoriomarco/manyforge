@@ -4,21 +4,26 @@
 
 #include <cstdint>
 #include <manyforge_core/types/strong_id.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+namespace manyforge::link {
+struct HostReady;
+}  // namespace manyforge::link
+
 namespace manyforge::component_manager {
 
-class ExecutionHostUnitAdmissionError final
-    : public std::invalid_argument {
+/// A launch descriptor, host reply or admission fact that breaks its rules:
+/// the typed problem (path, kind) and, where a library text entered, that text.
+class ExecutionHostUnitAdmissionError final : public core::ProblemError {
 public:
-  using std::invalid_argument::invalid_argument;
+  using core::ProblemError::ProblemError;
 };
 
 /// Effect-free admission for one exact retained execution product.
@@ -62,17 +67,23 @@ public:
   [[nodiscard]] std::vector<std::string>
   launch_arguments(int inherited_channel_fd,
                    const manyforge::core::RuntimeEpoch &runtime_epoch) const;
-  [[nodiscard]] std::string expected_ready_packet(
-      const manyforge::core::RuntimeEpoch &runtime_epoch) const;
-  [[nodiscard]] std::string
-  expected_status_packet(const manyforge::core::RuntimeEpoch &runtime_epoch,
-                         std::uint64_t source_report_sequence) const;
+  /// Whether the host's answer to the Manager's Hello on its management
+  /// channel (host_management.fbs HostReady) names exactly this product at
+  /// `runtime_epoch`: its Hello (role execution_host, the epoch, this build's
+  /// schema version), unit, offer digest, product and configuration.
+  [[nodiscard]] bool ready_matches(const manyforge::core::RuntimeEpoch &runtime_epoch,
+                                   const manyforge::link::HostReady &ready) const;
 
-  /// Validates the exact existing status identity plus an optional ordered
-  /// canonical uint64 host-notice counter pair. Counters confer no readiness.
-  [[nodiscard]] RuntimeUnitSourceReport
-  parse_status_packet(const manyforge::core::RuntimeEpoch &runtime_epoch,
-                      std::string_view packet) const;
+  /// The host's report numbered `source_report_sequence`, rebuilt from this
+  /// admitted product (its readiness proved by the ready handshake), with
+  /// the host-notice counter pair its event stream delivered (none for an
+  /// Apply's evidence, OD-470 (bh) 115). Counters confer no readiness.
+  [[nodiscard]] RuntimeUnitSourceReport source_report(
+      const manyforge::core::RuntimeEpoch &runtime_epoch,
+      std::uint64_t source_report_sequence,
+      std::optional<std::uint64_t> dropped_host_notice_lines = std::nullopt,
+      std::optional<std::uint64_t> dropped_host_notice_bytes =
+          std::nullopt) const;
 
 private:
   ExecutionHostUnitAdmission(

@@ -1,4 +1,6 @@
 #include <manyforge_core/component_stream_health.hpp>
+#include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <limits>
@@ -33,6 +35,14 @@ constexpr std::int64_t kNever = std::numeric_limits<std::int64_t>::min();
   // Never split a UTF-8 sequence.
   while (maximum > 0U && (static_cast<unsigned char>(text[maximum]) & 0xC0U) == 0x80U) --maximum;
   return std::string(text.substr(0U, maximum));
+}
+
+/// A refused stream declaration or override, naming its stream (cut whole
+/// characters to kMaxStreamIdBytes).
+[[nodiscard]] ErrorDTO StreamError(const std::string_view code, const std::string_view stream_id) {
+  link::ErrorDetailsComponentStreamT details;
+  details.stream_id = Truncated(stream_id, kMaxStreamIdBytes);
+  return MakeError(code, std::move(details));
 }
 
 using SlotKey = std::pair<ControllableComponentId, std::string>;
@@ -117,12 +127,10 @@ struct ComponentStreamHealth::Shared final {
   }
 
   [[nodiscard]] static ErrorDTO Condition(const StreamRecorder::Slot& slot, const std::string_view code) {
-    const auto& id = slot.defaults.stream_id;
-    const std::string what = code == kComponentStreamStaleCode ? "is stale" : "has no sample";
-    return {std::string(code),
-            "Component " + slot.component.value() + " stream " + id + " " + what + " (budget " +
-                std::to_string(slot.effective.budget_ns / 1'000'000) + " ms).",
-            {{"stream_id", id}, {"budget_ns", std::to_string(slot.effective.budget_ns)}}};
+    link::ErrorDetailsComponentStreamT details;
+    details.stream_id = slot.defaults.stream_id;
+    details.budget_ns = slot.effective.budget_ns;
+    return MakeError(code, std::move(details));
   }
 
   /// The active condition code of one slot, if any.
@@ -249,6 +257,9 @@ struct ComponentStreamHealth::Shared final {
         }
         changes.emplace_back(component, std::move(verdict));
       }
+      // A classification changed what a component state reads (OD-499 (57)
+      // F11): the host reads its adapters again.
+      if (!self->dirty.empty()) NotifyComponentChange();
       self->dirty.clear();
       // One timer for the earliest deadline.
       if (self->timer && self->timer_at_ns <= now) self->timer.reset();
@@ -275,7 +286,7 @@ struct ComponentStreamHealth::Shared final {
         try {
           std::string line = "INFO manyforge component stream health: component=" + component.value();
           const auto& shown = verdict.fault_loss;
-          line += shown ? " condition=" + shown->message : std::string(" condition=none");
+          line += shown ? " condition=" + shown->code : std::string(" condition=none");
           self->log(line + "\n");
         } catch (...) {
         }
@@ -342,7 +353,7 @@ void StreamRecorder::RecordArrival() noexcept { RecordSample(slot_, std::nullopt
 
 ComponentStreamHealth::ComponentStreamHealth(std::shared_ptr<IClock> clock, IScheduler& scheduler)
     : shared_(std::make_shared<Shared>(std::move(clock), scheduler)) {
-  if (!shared_->clock) throw std::invalid_argument("component stream health requires a clock");
+  if (!shared_->clock) throw ProblemError("clock", ProblemKind::missing);
 }
 
 ComponentStreamHealth::~ComponentStreamHealth() {
@@ -375,8 +386,7 @@ Result<std::unique_ptr<StreamRecorder>> ComponentStreamHealth::Declare(
     const ControllableComponentId& component, StreamDeclarationDTO defaults) {
   if (component.empty() || !defaults.locally_valid()) {
     return Result<std::unique_ptr<StreamRecorder>>::Err(
-        {"component_stream_declaration_invalid", "the stream declaration is invalid",
-         {{"stream_id", Truncated(defaults.stream_id, kMaxStreamIdBytes)}}});
+        StreamError("component_stream_declaration_invalid", defaults.stream_id));
   }
   auto slot = std::make_shared<StreamRecorder::Slot>(component);
   slot->defaults = std::move(defaults);
@@ -385,9 +395,7 @@ Result<std::unique_ptr<StreamRecorder>> ComponentStreamHealth::Declare(
   std::unique_ptr<StreamRecorder> recorder(new StreamRecorder(slot));
   std::lock_guard lock(shared_->mutex);
   if (shared_->detached.load())
-    return Result<std::unique_ptr<StreamRecorder>>::Err(
-        {"component_stream_declaration_invalid", "the stream declaration is invalid",
-         {{"reason", "stream_health_detached"}}});
+    return Result<std::unique_ptr<StreamRecorder>>::Err(MakeError("component_stream_declaration_invalid", ErrorReason::stream_health_detached));
   slot->serial = shared_->next_serial++;
   slot->declared_at_ns = shared_->clock->now();
   shared_->ApplyEffectiveLocked(*slot);
@@ -417,15 +425,12 @@ Result<void> ComponentStreamHealth::SetOverrides(std::vector<StreamParameterOver
   for (auto& row : overrides) {
     if (!row.locally_valid() ||
         !table.emplace(SlotKey{row.controllable_component_id, row.stream_id}, row).second) {
-      return Result<void>::Err({"component_stream_override_invalid",
-                                "a component stream override is invalid or repeated",
-                                {{"stream_id", Truncated(row.stream_id, kMaxStreamIdBytes)}}});
+      return Result<void>::Err(StreamError("component_stream_override_invalid", row.stream_id));
     }
   }
   std::lock_guard lock(shared_->mutex);
   if (shared_->detached.load())
-    return Result<void>::Err({"component_stream_override_invalid",
-                              "component stream health is detached", {}});
+    return Result<void>::Err(MakeError("component_stream_override_invalid"));
   if (table == shared_->overrides) return Result<void>::Ok();
   shared_->overrides = std::move(table);
   const auto now = shared_->clock->now();

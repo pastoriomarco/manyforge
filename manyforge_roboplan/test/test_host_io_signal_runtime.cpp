@@ -1,8 +1,13 @@
 #include "host_io_signal_runtime.hpp"
 #include "bound_io_changed_outside.hpp"
+#include "fake_host_error_history.hpp"
 #include "io_provider_lifecycle_product.hpp"
+#include "host_rule_capacities.hpp"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstring>
 #include <condition_variable>
 #include <future>
 #include <gtest/gtest.h>
@@ -106,22 +111,23 @@ TEST(HostBoundChangedOutsideTest, ReadsEligibleAndRefusesIneligibleOutputs) {
   owned.output_resource = core::ResourceId("output.owned");
   owned.controller_owned = true;
   auto made = core::IoSignalSubsystem::Create(
-      {7U, {output, no_readback, owned}}, {3U, 4U, 4U, 8U, 512U, 1024U}, clock);
-  ASSERT_TRUE(made.ok()) << made.error().message;
+      {7U, {output, no_readback, owned}}, {3U, 4U, 4U, 8U, 512U}, clock);
+  ASSERT_TRUE(made.ok()) << made.error().code;
   auto &service = *made.value();
   const auto base = service.ReadSignal(output.signal_id);
-  ASSERT_TRUE(base.ok()) << base.error().message;
+  ASSERT_TRUE(base.ok()) << base.error().code;
   const auto derived = ReadBoundChangedOutside(service, base.value(), 7U);
-  ASSERT_TRUE(derived.ok()) << derived.error().message;
+  ASSERT_TRUE(derived.ok()) << derived.error().code;
   ASSERT_TRUE(derived.value().latest_sample);
   EXPECT_EQ(derived.value().latest_sample->publication.value, std::optional(false));
   for (const auto &id : {no_readback.signal_id, owned.signal_id}) {
     const auto ineligible = service.ReadSignal(id);
-    ASSERT_TRUE(ineligible.ok()) << ineligible.error().message;
+    ASSERT_TRUE(ineligible.ok()) << ineligible.error().code;
     const auto result = ReadBoundChangedOutside(service, ineligible.value(), 7U);
     ASSERT_FALSE(result.ok());
     EXPECT_EQ(result.error().code, "invalid_request");
-    EXPECT_EQ(result.error().details.at("reason"), "io_signal_changed_outside_unavailable");
+    EXPECT_TRUE(core::HasReason(result.error(),
+                              core::ErrorReason::io_signal_changed_outside_unavailable));
   }
   const auto stale = ReadBoundChangedOutside(service, base.value(), 8U);
   ASSERT_FALSE(stale.ok());
@@ -191,7 +197,7 @@ protected:
     }
     runtime = HostIoSignalRuntime::Create(
         1, std::move(sources), clock,
-        runtime_scheduler ? std::move(runtime_scheduler) : scheduler);
+        runtime_scheduler ? std::move(runtime_scheduler) : scheduler, 0U, {}, {}, signal_recorder);
     if (with_echo) {
       auto made = MockBooleanOutputProvider::Create(
           *clock, {core::ResourceId("output.valve"),
@@ -202,7 +208,7 @@ protected:
                      driver}},
                    core::ActiveBundlePublicationGeneration(1U)});
       if (!made.ok())
-        throw std::runtime_error(made.error().message);
+        throw std::runtime_error(made.error().code);
       echo_output =
           std::shared_ptr<MockBooleanOutputProvider>(std::move(made.value()));
       runtime->AddMockEcho(echo_output, signal(), kDelay);
@@ -212,7 +218,7 @@ protected:
       const auto installed = actual->InstallResourcesLocked(
           delivery, inputs, {}, runtime->cancellation_hook(actual), {}, {}, mixed_owner);
       if (!installed.ok())
-        throw std::runtime_error(installed.error().message);
+        throw std::runtime_error(installed.error().code);
     }
     runtime->Start();
     // Creation/Start are not lifecycle activation. These tests exercise the
@@ -229,7 +235,7 @@ protected:
       throw std::runtime_error("echo output did not enable");
     const auto drained = runtime->DrainPending();
     if (!drained.ok())
-      throw std::runtime_error(drained.error().message);
+      throw std::runtime_error(drained.error().code);
     scheduler->advance_to(clock->now(), core::SchedulerPriority::RuntimeSafety);
     const auto enabled = Observe();
     if (enabled.availability != core::IoSignalAvailability::kFresh ||
@@ -291,7 +297,7 @@ protected:
         digest};
     auto made = IoProviderDriverRecord::Create(scope, actual, manifest, clock);
     if (!made.ok())
-      throw std::runtime_error(made.error().message);
+      throw std::runtime_error(made.error().code);
     return std::move(made.value());
   }
   // Runs one lifecycle action on the I/O provider component's adapter, as
@@ -299,7 +305,7 @@ protected:
   void Step(core::ComponentAction action) {
     const auto result = driver->Run(action, {});
     if (result.outcome != core::ActionOutcome::kSucceeded)
-      throw std::runtime_error(result.error ? result.error->message
+      throw std::runtime_error(result.error ? result.error->code
                                             : "fixture lifecycle failed");
   }
   void Advance(core::TimePoint now) {
@@ -370,7 +376,7 @@ protected:
     const auto digest =
         core::ComputeIoSignalDescriptorDigest(observed.descriptor);
     if (!digest.ok())
-      throw std::runtime_error(digest.error().message);
+      throw std::runtime_error(digest.error().code);
     std::vector<core::ResolvedProgramMockSimulationSignalDTO> proof;
     for (std::size_t index = 0U; index < request.signals.size(); ++index)
       proof.push_back({signal(), digest.value(),
@@ -428,10 +434,167 @@ protected:
   std::shared_ptr<MockBooleanOutputProvider> echo_output;
   // Read by Build: further Mock inputs on the fixture's driver, and further
   // sources with their own drivers.
+  std::shared_ptr<ros2_control_execution::SignalRecorder> signal_recorder;
   std::vector<std::string> extra_mock_signals;
   std::vector<std::pair<core::InterruptSourceId, HostIoSignalRuntime::SourceInput>>
       extra_sources;
 };
+
+deployment::RetainedIoSignalConfiguration GpioReadBackRow(const core::IoSignalId &lamp) {
+  core::IoSignalDescriptorDTO descriptor{lamp,
+                                          core::InterruptSourceId("source.lamp"),
+                                          core::IoSignalValueType::kBoolean,
+                                          core::IoSignalDirection::kOutput,
+                                          core::IoSignalUpdateMode::kChangeOnly,
+                                          core::IoTransitionCapability::kSampledOnly,
+                                          {core::IoFreshnessMode::kProviderValidity, std::nullopt},
+                                          {},
+                                          std::nullopt};
+  descriptor.output_resource = core::ResourceId("output.lamp");
+  descriptor.readback = true;
+  deployment::IoSignalProviderConfiguration provider;
+  provider.profile = "ros2_control_gpio";
+  provider.topic = "/io_device/commands";
+  provider.group = "digital_outputs";
+  provider.interface_name = "lamp";
+  provider.state =
+      deployment::IoGpioOutputState{"/io_device/states", "digital_outputs", "lamp", 50.0};
+  return deployment::RetainedIoSignalConfiguration{
+      core::RuntimeUnitId("runtime.io"), core::CommandTargetId("outputs"),
+      core::ResourceRoleId("lamp"), std::move(descriptor), std::move(provider)};
+}
+
+// OD-497 (32) B7: a `ros2_control_gpio` output linked to its state interface
+// is an in-process source; the read-back its device publishes through the
+// adapter update sink is that output's sample.
+TEST(HostIoSignalRuntimeGpioReadBackTest, GpioOutputWithStateInstallsAndPublishesItsReadBack) {
+  auto clock = std::make_shared<core::FakeClock>();
+  auto scheduler = std::make_shared<core::ManualScheduler>();
+  const core::IoSignalId lamp{core::ControllableComponentId("io"), "lamp"};
+  const auto row = GpioReadBackRow(lamp);
+  auto runtime = HostIoSignalRuntime::Create(1, {}, clock, scheduler, 0U, {}, {row});
+  ASSERT_NE(runtime, nullptr);
+  runtime->Start();
+  runtime->PublishAdapterUpdates("io",
+                                 {{lamp, core::IoSampleValidity::kValid, true, std::nullopt,
+                                   core::IoSignalSampleSource::kDevice}},
+                                 clock->now());
+  ASSERT_TRUE(runtime->DrainPending().ok());
+  const auto observed = runtime->service()->ReadSignal(lamp);
+  ASSERT_TRUE(observed.ok()) << observed.error().code;
+  const auto sample = core::ToSignalSample(observed.value());
+  EXPECT_EQ(sample.value, (std::optional<std::variant<bool, double>>(true)));
+  EXPECT_EQ(sample.source, core::IoSignalSampleSource::kDevice);
+  runtime->Shutdown();
+}
+
+// A sample the subsystem refuses blocks the queue behind it: History gets the
+// condition with the refusal, and its end; every drain meanwhile is a repeat of
+// the same condition, not another one.
+TEST(HostIoSignalRuntimeConditionTest, ABlockedIngressIsOneConditionUntilItDrains) {
+  using Kind = HostErrorReport::Kind;
+  testing_support::ScopedHostErrorHistory history;
+  auto clock = std::make_shared<core::FakeClock>();
+  auto scheduler = std::make_shared<core::ManualScheduler>();
+  const core::IoSignalId lamp{core::ControllableComponentId("io"), "lamp"};
+  auto runtime = HostIoSignalRuntime::Create(1, {}, clock, scheduler, 0U, {},
+                                             {GpioReadBackRow(lamp)});
+  ASSERT_NE(runtime, nullptr);
+  runtime->Start();
+  const auto publish = [&] {
+    runtime->PublishAdapterUpdates("io",
+                                   {{lamp, core::IoSampleValidity::kValid, true, std::nullopt,
+                                     core::IoSignalSampleSource::kDevice}},
+                                   clock->now());
+  };
+  const auto drain = [&] { scheduler->advance_to(100, core::SchedulerPriority::RuntimeSafety); };
+  drain();
+  EXPECT_TRUE(history->reports().empty());
+  clock->set(10);
+  publish();
+  clock->set(0);  // received later than the subsystem's now: refused at the drain
+  drain();
+  publish();
+  drain();
+  auto reports = history->reports();
+  ASSERT_EQ(reports.size(), 2U);
+  for (const auto &report : reports) {
+    EXPECT_EQ(report.kind, Kind::kRaised);
+    EXPECT_TRUE(report.key.starts_with("io_ingress#"));
+    EXPECT_EQ(report.key, reports.front().key);
+    EXPECT_EQ(report.error.code, "io_ingress_blocked");
+    ASSERT_TRUE(report.source.has_value());
+    ASSERT_NE(report.error.cause, nullptr);
+    EXPECT_EQ(report.error.cause->code, report.source->code);
+  }
+  clock->set(10);
+  publish();
+  drain();
+  publish();
+  drain();
+  EXPECT_EQ(history->count(Kind::kRaised), 2U);
+  EXPECT_EQ(history->count(Kind::kCleared), 1U);
+  runtime->Shutdown();
+  EXPECT_EQ(history->count(Kind::kCleared), 1U);
+}
+
+// A replaced runtime's conditions are its own: its end does not clear what its
+// successor raised, and after its end it raises nothing.
+TEST(HostIoSignalRuntimeConditionTest, AReplacedRuntimeEndsOnlyItsOwnCondition) {
+  using Kind = HostErrorReport::Kind;
+  testing_support::ScopedHostErrorHistory history;
+  auto clock = std::make_shared<core::FakeClock>();
+  auto scheduler = std::make_shared<core::ManualScheduler>();
+  const core::IoSignalId lamp{core::ControllableComponentId("io"), "lamp"};
+  const auto blocked = [&](const std::uint64_t generation) {
+    auto runtime = HostIoSignalRuntime::Create(generation, {}, clock, scheduler, 0U, {},
+                                               {GpioReadBackRow(lamp)});
+    runtime->Start();
+    clock->set(10);
+    runtime->PublishAdapterUpdates("io",
+                                   {{lamp, core::IoSampleValidity::kValid, true, std::nullopt,
+                                     core::IoSignalSampleSource::kDevice}},
+                                   clock->now());
+    clock->set(0);
+    scheduler->advance_to(100, core::SchedulerPriority::RuntimeSafety);
+    return runtime;
+  };
+  const auto predecessor = blocked(1);
+  const auto successor = blocked(2);
+  ASSERT_EQ(history->count(Kind::kRaised), 2U);
+  const auto raised = history->reports();
+  EXPECT_NE(raised[0].key, raised[1].key);
+  predecessor->Shutdown();
+  auto reports = history->reports();
+  ASSERT_EQ(reports.size(), 3U);
+  EXPECT_EQ(reports.back().kind, Kind::kCleared);
+  EXPECT_EQ(reports.back().key, raised[0].key);
+  successor->Shutdown();
+  reports = history->reports();
+  ASSERT_EQ(reports.size(), 4U);
+  EXPECT_EQ(reports.back().key, raised[1].key);
+}
+
+TEST(HostCondition, ARaiseAfterTheOwnersEndIsDropped) {
+  testing_support::ScopedHostErrorHistory history;
+  HostCondition condition("io_rules");
+  condition.Clear();  // Nothing raised: no report.
+  EXPECT_TRUE(history->reports().empty());
+  condition.Raise(core::MakeError("internal_error"));
+  condition.End();
+  condition.Raise(core::MakeError("internal_error"));
+  condition.End();
+  EXPECT_EQ(history->count(HostErrorReport::Kind::kRaised), 1U);
+  EXPECT_EQ(history->count(HostErrorReport::Kind::kCleared), 1U);
+}
+
+TEST_F(HostIoSignalRuntimeTest, ManualInputsReserveOneChangePerSignalPerIngressSlot) {
+  signal_recorder = std::make_shared<ros2_control_execution::SignalRecorder>();
+  const auto fixed_bytes = signal_recorder->RingBytes();
+  extra_mock_signals = {"second"};
+  Build();
+  EXPECT_EQ(signal_recorder->RingBytes() - fixed_bytes, 2U * 64U * 4U * sizeof(std::uint64_t));
+}
 
 TEST_F(HostIoSignalRuntimeTest, MockOutputEchoIsDelayedAndNewerWriteReplacesIt) {
   Build(false, "installation.1", {}, true);
@@ -568,7 +731,7 @@ TEST_F(HostIoSignalRuntimeTest,
     return core::Result<bool>::Ok(true);
   });
   const auto changed = Set(true);
-  ASSERT_TRUE(changed.ok()) << changed.error().message;
+  ASSERT_TRUE(changed.ok()) << changed.error().code;
   EXPECT_TRUE(availability.empty()); // processor never runs inline in ingress
   Advance(clock->now());
   ASSERT_EQ(availability.size(), 1U);
@@ -580,6 +743,30 @@ TEST_F(HostIoSignalRuntimeTest,
   ASSERT_EQ(availability.size(), 2U);
   EXPECT_EQ(availability.back(), core::IoSignalAvailability::kUnavailable);
   runtime->DetachRuleEvidenceProcessor();
+}
+
+TEST_F(HostIoSignalRuntimeTest, AdapterInputAcknowledgesSimulationWithoutPublishingASample) {
+  auto adapter_input = descriptor();
+  adapter_input.source_id = core::InterruptSourceId("io.ready");
+  adapter_input.update_mode = core::IoSignalUpdateMode::kSampled;
+  adapter_input.freshness = {core::IoFreshnessMode::kSampleAge, 100'000'000};
+  adapter_input.liveness = core::IoSignalLivenessMode::kPeriodic;
+  deployment::IoSignalProviderConfiguration provider;
+  provider.profile = deployment::kComponentAdapterIoProfile;
+  provider.ingress_depth = 8U;
+  deployment::RetainedIoSignalConfiguration row{
+      core::RuntimeUnitId("runtime.io"), core::CommandTargetId("inputs"),
+      core::ResourceRoleId("ready"), std::move(adapter_input), std::move(provider)};
+  runtime = HostIoSignalRuntime::Create(1U, {}, clock, scheduler, 0U, {}, {row});
+  runtime->Start();
+  const auto request = Simulation();
+  const auto started = StartSimulation(request);
+  ASSERT_TRUE(started.ok()) << started.error().code;
+  ASSERT_EQ(started.value().signals.size(), 1U);
+  EXPECT_EQ(started.value().signals.front().disposition,
+            core::ProgramMockSimulationSignalDisposition::kInactive);
+  EXPECT_FALSE(Observe().latest_sample);
+  EXPECT_TRUE(runtime->EndProgramNodeMockSimulation(request.scope, 1U).ok());
 }
 
 TEST_F(HostIoSignalRuntimeTest,
@@ -623,7 +810,7 @@ TEST_F(HostIoSignalRuntimeTest,
   runtime->Start();
   EXPECT_FALSE(Observe().latest_sample);
   const auto inactive = StartSimulation(Simulation());
-  ASSERT_TRUE(inactive.ok()) << inactive.error().message;
+  ASSERT_TRUE(inactive.ok()) << inactive.error().code;
   ASSERT_EQ(inactive.value().signals.size(), 1U);
   EXPECT_EQ(inactive.value().signals.front().disposition,
             core::ProgramMockSimulationSignalDisposition::kInactive);
@@ -643,7 +830,7 @@ TEST_F(HostIoSignalRuntimeTest,
       executor.spin_once(std::chrono::milliseconds(5));
       const auto drained = runtime->DrainPending();
       if (!drained.ok())
-        throw std::runtime_error(drained.error().message);
+        throw std::runtime_error(drained.error().code);
     }
     return condition();
   };
@@ -662,7 +849,7 @@ TEST_F(HostIoSignalRuntimeTest,
             std::optional<bool>(false));
   const auto armed = runtime->ArmRule(
       Rule(core::MotionInterruptActivationMode::kRequireInactiveAtArm));
-  ASSERT_TRUE(armed.ok()) << armed.error().message;
+  ASSERT_TRUE(armed.ok()) << armed.error().code;
   const auto expiry = runtime->NextRuleExpiry();
   ASSERT_TRUE(expiry.ok());
   ASSERT_TRUE(expiry.value());
@@ -873,7 +1060,7 @@ TEST_F(HostIoSignalRuntimeTest,
             core::IoWatchState::kPending);
   EXPECT_EQ(Observe().latest_sample->publication.source_sequence, 1U);
   const auto started = StartSimulation(Simulation());
-  ASSERT_TRUE(started.ok()) << started.error().message;
+  ASSERT_TRUE(started.ok()) << started.error().code;
   EXPECT_EQ(started.value().started_at_ns, kDelay);
   EXPECT_EQ(started.value().signals.front().disposition,
             core::ProgramMockSimulationSignalDisposition::kApplied);
@@ -1063,8 +1250,7 @@ TEST_F(HostIoSignalRuntimeTest,
   const auto before = Observe().latest_sample;
   const auto rejected = runtime->ArmRule(request);
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"),
-            "io_global_rule_search_expectation_invalid");
+  EXPECT_TRUE(core::HasReason(rejected.error(), core::ErrorReason::io_global_rule_search_expectation_invalid));
   EXPECT_EQ(scheduler->pending_count(core::SchedulerPriority::RuntimeSafety),
             0U);
   Advance(2 * kDelay);
@@ -1100,8 +1286,8 @@ TEST_F(HostIoSignalRuntimeTest,
   EXPECT_TRUE(finished_during_hold);
   delivery.unlock();
   const auto [armed, retired] = registered_and_removed.get();
-  ASSERT_TRUE(armed.ok()) << armed.error().message;
-  ASSERT_TRUE(retired.ok()) << retired.error().message;
+  ASSERT_TRUE(armed.ok()) << armed.error().code;
+  ASSERT_TRUE(retired.ok()) << retired.error().code;
   EXPECT_EQ(retired.value().state, core::IoRuleRegistrationState::kRetired);
   EXPECT_EQ(runtime->ReadRuleEvidence(armed.value()).value().state,
             core::IoRuleRegistrationState::kRetired);
@@ -1180,7 +1366,7 @@ TEST_F(HostIoSignalRuntimeTest, NoTimedChangeOfANodeLandsAfterItsEndReturned) {
   lane.get();
   ASSERT_EQ(ended.wait_for(2s), std::future_status::ready);
   const auto end = ended.get();
-  ASSERT_TRUE(end.ok()) << end.error().message;
+  ASSERT_TRUE(end.ok()) << end.error().code;
   EXPECT_EQ(during_hand_over, std::future_status::timeout);
   ASSERT_TRUE(runtime->DrainPending().ok());
   const auto at_end = Observe();
@@ -1274,7 +1460,7 @@ TEST_F(HostIoSignalRuntimeTest,
   const auto started =
       runtime->StartProgramNodeMockSimulation(request, proof, 1U);
   hooked->on_schedule = {};
-  ASSERT_TRUE(started.ok()) << started.error().message;
+  ASSERT_TRUE(started.ok()) << started.error().code;
   ASSERT_TRUE(fired);
   EXPECT_TRUE(registered_in_time);
   ASSERT_TRUE(token && token->ok());
@@ -1391,7 +1577,7 @@ TEST_F(HostIoSignalRuntimeTest,
   Build();
   const auto before = Observe();
   const auto changed = Set(true);
-  ASSERT_TRUE(changed.ok()) << changed.error().message;
+  ASSERT_TRUE(changed.ok()) << changed.error().code;
   EXPECT_TRUE(changed.value().model_value);
   EXPECT_FALSE(changed.value().publication_error);
   ASSERT_TRUE(changed.value().published_cursor);
@@ -1542,11 +1728,11 @@ TEST_F(HostIoSignalRuntimeTest,
   const auto replay = StartSimulation(request);
   ASSERT_FALSE(replay.ok());
   EXPECT_EQ(replay.error().code, failed.error().code);
-  EXPECT_EQ(replay.error().message, failed.error().message);
+  EXPECT_EQ(replay.error().code, failed.error().code);
   AdvanceAndRecord(2 * kDelay);
   EXPECT_EQ(Observe().latest_sample, started.latest_sample);
   const auto fresh = StartSimulation(Simulation("node", 2U, core::NodeAttemptNumber(7U), true));
-  ASSERT_TRUE(fresh.ok()) << fresh.error().message;
+  ASSERT_TRUE(fresh.ok()) << fresh.error().code;
   EXPECT_EQ(Observe().latest_sample->publication.value, true);
   EXPECT_EQ(Observe().latest_sample->publication.source_sequence,
             started.latest_sample->publication.source_sequence + 1U);
@@ -1572,7 +1758,7 @@ TEST_F(HostIoSignalRuntimeTest,
   const auto replay = StartSimulation(request);
   ASSERT_FALSE(replay.ok());
   EXPECT_EQ(replay.error().code, failed.error().code);
-  EXPECT_EQ(replay.error().message, failed.error().message);
+  EXPECT_EQ(replay.error().code, failed.error().code);
   EXPECT_EQ(replay.error().details, failed.error().details);
   AdvanceAndRecord(2 * kDelay);
   EXPECT_EQ(Observe().cursor, after_manual.cursor);
@@ -1590,7 +1776,7 @@ TEST_F(HostIoSignalRuntimeTest,
           "ready"}, false,
          core::ProgramMockSimulationChangeDTO{250U, true}});
   const auto started = StartSimulation(request, 1U);
-  ASSERT_TRUE(started.ok()) << started.error().message;
+  ASSERT_TRUE(started.ok()) << started.error().code;
   ASSERT_EQ(started.value().signals.size(), 17U);
   EXPECT_EQ(Observe().latest_sample->publication.source_sequence, 2U);
   AdvanceAndRecord(kDelay);
@@ -2157,6 +2343,125 @@ TEST_F(HostIoSignalRuntimeTest,
   const auto replay = StartSimulation(left, 2U, false);
   ASSERT_TRUE(replay.ok());
   EXPECT_EQ(replay.value(), left_started.value());
+}
+
+// OD-511 (a), ERROR-BOUNDS §2.2: the F4's rule rows are armed by node rules
+// too. A cell whose only rule is a node rule (no global rule: `rules` = 0)
+// still sizes its row's evidence (`rule_inputs`) and keys (`rule_read_keys`).
+std::shared_ptr<const core::CheckedIoCondition> TwoSignalsAndAKey() {
+  core::IoConditionDefinitionDTO definition;
+  definition.inputs.push_back({core::IoSignalId{core::ControllableComponentId("plc"), "a"},
+                               core::IoConditionValueKind::kBoolean});
+  definition.inputs.push_back({core::IoSignalId{core::ControllableComponentId("plc"), "b"},
+                               core::IoConditionValueKind::kBoolean});
+  definition.inputs.push_back({core::IoConditionBlackboardKeyDTO{"part_lost"}, core::IoConditionValueKind::kBoolean});
+  definition.nodes.emplace_back(std::in_place_type<core::IoConditionCompareDTO>, core::IoConditionComparison::kEqual,
+                                core::IoConditionInputReferenceDTO{0U}, core::IoConditionInputReferenceDTO{1U});
+  definition.nodes.emplace_back(std::in_place_type<core::IoConditionCompareDTO>, core::IoConditionComparison::kEqual,
+                                core::IoConditionInputReferenceDTO{2U}, core::IoConditionValueDTO{true});
+  definition.nodes.emplace_back(std::in_place_type<core::IoConditionAllDTO>, std::vector<std::size_t>{0U, 1U});
+  auto checked = core::CheckIoCondition(std::move(definition), {3U, 3U, 2U, 2U, 128U, 128U});
+  if (!checked.ok())
+    return {};
+  return std::make_shared<const core::CheckedIoCondition>(std::move(checked.value()));
+}
+
+TEST(HostRuleCapacities, ANodeRuleAloneSizesTheRowsEvidence) {
+  const auto condition = TwoSignalsAndAKey();
+  ASSERT_NE(condition, nullptr);
+  HostRuleCapacities capacities;
+  CountRule(condition.get(), {}, capacities);
+  // Two matched samples; at most the two signal sources plus the
+  // Program-values source as cursors and losses.
+  EXPECT_EQ(capacities.rule_inputs, 3U);
+  EXPECT_EQ(capacities.rule_read_keys, 1U);
+}
+
+TEST(HostRuleCapacities, TheLargestRuleSetsEachCapacity) {
+  HostRuleCapacities capacities;
+  const std::vector<std::string> waiting{"x", "y"};
+  CountRule(nullptr, waiting, capacities);  // a global rule waiting for its Program keys
+  EXPECT_EQ(capacities.rule_inputs, 1U);
+  EXPECT_EQ(capacities.rule_read_keys, 2U);
+  CountRule(TwoSignalsAndAKey().get(), {}, capacities);
+  EXPECT_EQ(capacities.rule_inputs, 3U);
+  EXPECT_EQ(capacities.rule_read_keys, 2U);
+}
+
+// OD-550 (4): the I/O ingress writes one recorder row {stamp, index, value}
+// per observed change of a signal, in its component's I/O section; a
+// repeated value writes none.
+TEST(HostIoSignalRuntimeRecorderTest, RecordsEachObservedValueChangeInItsComponentSection) {
+  auto clock = std::make_shared<core::FakeClock>();
+  auto scheduler = std::make_shared<core::ManualScheduler>();
+  const auto row_for = [](const core::IoSignalId &signal) {
+    core::IoSignalDescriptorDTO descriptor{signal,
+                                            core::InterruptSourceId("source." + signal.name),
+                                            core::IoSignalValueType::kBoolean,
+                                            core::IoSignalDirection::kOutput,
+                                            core::IoSignalUpdateMode::kChangeOnly,
+                                            core::IoTransitionCapability::kSampledOnly,
+                                            {core::IoFreshnessMode::kProviderValidity, std::nullopt},
+                                            {},
+                                            std::nullopt};
+    descriptor.output_resource = core::ResourceId("output." + signal.name);
+    descriptor.readback = true;
+    deployment::IoSignalProviderConfiguration provider;
+    provider.profile = "ros2_control_gpio";
+    provider.topic = "/io_device/commands";
+    provider.group = "digital_outputs";
+    provider.interface_name = signal.name;
+    provider.state = deployment::IoGpioOutputState{"/io_device/states", "digital_outputs",
+                                                   signal.name, 50.0};
+    return deployment::RetainedIoSignalConfiguration{
+        core::RuntimeUnitId("runtime.io"), core::CommandTargetId("outputs"),
+        core::ResourceRoleId(signal.name), std::move(descriptor), std::move(provider)};
+  };
+  const core::IoSignalId lamp{core::ControllableComponentId("io"), "lamp"};
+  const core::IoSignalId horn{core::ControllableComponentId("io"), "horn"};
+  auto recorder = std::make_shared<ros2_control_execution::SignalRecorder>();
+  const auto fixed_bytes = recorder->RingBytes();
+  auto runtime = HostIoSignalRuntime::Create(1, {}, clock, scheduler, 0U, {},
+                                             {row_for(lamp), row_for(horn)}, recorder,
+                                             {{lamp, 125.0}, {horn, 125.0}});
+  ASSERT_NE(runtime, nullptr);
+  EXPECT_EQ(recorder->RingBytes() - fixed_bytes, 3750U * 4U * sizeof(std::uint64_t));
+  runtime->Start();
+  clock->set(100); // every receipt stamp below is past
+  const auto publish = [&](const core::IoSignalId &signal, bool value, core::TimePoint at) {
+    runtime->PublishAdapterUpdates(
+        "io", {{signal, core::IoSampleValidity::kValid, value, std::nullopt,
+                core::IoSignalSampleSource::kDevice}},
+        at);
+    ASSERT_TRUE(runtime->DrainPending().ok());
+  };
+  publish(lamp, true, 10);
+  publish(lamp, true, 20); // unchanged: no row
+  publish(horn, false, 30);
+  publish(lamp, false, 40);
+
+  recorder->Trigger(ros2_control_execution::SignalTrigger::kOperatorMark, 50);
+  std::vector<ros2_control_execution::SignalRecording> recordings;
+  recorder->Collect(60, true, recordings);
+  ASSERT_EQ(recordings.size(), 1U);
+  const auto &recording = recordings.front();
+  const auto block = std::find_if(recording.blocks.begin(), recording.blocks.end(),
+                                  [](const auto &candidate) {
+                                    return candidate.kind ==
+                                           ros2_control_execution::SignalSectionKind::kIo;
+                                  });
+  ASSERT_NE(block, recording.blocks.end());
+  EXPECT_EQ(block->name, "io");
+  ASSERT_EQ(block->stride_bytes, 3U * sizeof(std::uint64_t));
+  ASSERT_EQ(block->rows, 3U);
+  std::vector<std::array<std::uint64_t, 3U>> rows(block->rows);
+  std::memcpy(rows.data(), recording.bytes.data() + block->offset,
+              rows.size() * block->stride_bytes);
+  // Signals are indexed by name within their component: horn 0, lamp 1.
+  EXPECT_EQ(rows[0], (std::array<std::uint64_t, 3U>{10U, 1U, 1U}));
+  EXPECT_EQ(rows[1], (std::array<std::uint64_t, 3U>{30U, 0U, 0U}));
+  EXPECT_EQ(rows[2], (std::array<std::uint64_t, 3U>{40U, 1U, 0U}));
+  runtime->Shutdown();
 }
 
 } // namespace

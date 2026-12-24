@@ -1,11 +1,23 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
+#include <manyforge_core/motion_interrupt/stop_replacement.hpp>
 #include <manyforge_core/ports/iexecution_port.hpp>
 #include <mutex>
 #include <optional>
 
 namespace manyforge::core {
+
+/// A goal sent with a controller start stamp to a controller that re-anchors
+/// it at its install cycle (`scheduled_reanchor_s`).
+struct ScheduledReanchor final {
+  TimePoint scheduled_stamp_ns{};
+  /// Added to the measured value (path seconds, may be negative).
+  double offset_s{0.0};
+  /// Scaled lane: the factor is the sample's applied factor, else 1.
+  bool scaled{false};
+};
 
 /// The one owner of the association of controller evidence
 /// with one goal (Submit, Replace or level-3 brake). Kept isolated so the rule
@@ -25,6 +37,9 @@ namespace manyforge::core {
 ///   completion gate after the result takes a sample newer than the newest
 ///   evidence associated with the goal or, with none, than the newest sample
 ///   seen before the goal was sent (`NewerThanEvidence`).
+/// - A goal the controller re-anchors (`ScheduledReanchor`): its first
+///   associated sample measures the re-anchor once, before any caller uses
+///   that sample's cursor; `reanchor_s()` is 0 until then.
 ///
 /// Thread-safe: the participant and its Stop-stage helper share one instance
 /// per goal.
@@ -34,12 +49,14 @@ class ExecutionSampleAssociation final {
   /// counts only on the goal's own epoch); `dispatched_at` the local send time.
   ExecutionSampleAssociation(ExecutionBindingEpoch epoch,
                              const std::optional<ExecutionControllerSampleDTO>& pre_dispatch,
-                             TimePoint dispatched_at)
+                             TimePoint dispatched_at,
+                             std::optional<ScheduledReanchor> reanchor = std::nullopt)
       : epoch_(epoch),
         pre_dispatch_source_(pre_dispatch && pre_dispatch->binding_epoch == epoch
                                  ? std::optional(pre_dispatch->source_stamp_ns)
                                  : std::nullopt),
-        dispatched_at_(dispatched_at) {}
+        dispatched_at_(dispatched_at),
+        reanchor_(reanchor) {}
 
   ExecutionSampleAssociation(const ExecutionSampleAssociation&) = delete;
   ExecutionSampleAssociation& operator=(const ExecutionSampleAssociation&) = delete;
@@ -65,7 +82,28 @@ class ExecutionSampleAssociation final {
     }
     newest_sample_ = sample.source_stamp_ns;
     Raise(sample.source_stamp_ns);
+    // Stock JTC (6.11) writes a goal's trajectory before it publishes the
+    // goal handle, and its update latches the handle before it reads the
+    // trajectory: every cycle that reports this goal's feedback runs the
+    // installed goal, so a sample not older than that feedback is the
+    // installed goal's. A factor of 0 (paused) measures nothing yet.
+    const double factor =
+        reanchor_ && reanchor_->scaled ? sample.applied_factor.value_or(1.0) : 1.0;
+    if (reanchor_ && !reanchor_s_ && std::isfinite(sample.cursor_s) && std::isfinite(factor) &&
+        factor > 0.0) {
+      reanchor_s_ = scheduled_reanchor_s(sample.cursor_s, factor, sample.source_stamp_ns,
+                                         reanchor_->scheduled_stamp_ns) +
+                    reanchor_->offset_s;
+    }
     return true;
+  }
+
+  /// The controller's measured re-anchor of this goal's cursor (path
+  /// seconds ahead of the sent timeline); 0 before its first associated
+  /// sample and for a goal that is not re-anchored.
+  [[nodiscard]] double reanchor_s() const {
+    std::lock_guard lock(mutex_);
+    return reanchor_s_.value_or(0.0);
   }
 
   /// Whether `sample` (same epoch) is newer by source stamp than the newest
@@ -88,12 +126,6 @@ class ExecutionSampleAssociation final {
     std::lock_guard lock(mutex_);
     if (!anchor_) return std::nullopt;
     return std::max<Duration>(0, anchor_->local_receipt - dispatched_at_);
-  }
-
-  [[nodiscard]] TimePoint recognition_origin_ns() const noexcept { return dispatched_at_; }
-  [[nodiscard]] std::optional<TimePoint> recognition_receipt_ns() const {
-    std::lock_guard lock(mutex_);
-    return anchor_ ? std::optional(anchor_->local_receipt) : std::nullopt;
   }
 
  private:
@@ -128,7 +160,9 @@ class ExecutionSampleAssociation final {
   const ExecutionBindingEpoch epoch_;
   const std::optional<TimePoint> pre_dispatch_source_;
   const TimePoint dispatched_at_;
+  const std::optional<ScheduledReanchor> reanchor_;
   mutable std::mutex mutex_;
+  std::optional<double> reanchor_s_;
   std::optional<Anchor> anchor_;
   std::optional<TimePoint> newest_sample_;
   std::optional<TimePoint> newest_evidence_;

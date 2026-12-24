@@ -6,6 +6,9 @@ const MAXIMUM_PACKET_BYTES = 3_002_048;
 const MAXIMUM_POINTS = 200_000;
 const FLAG_COLORS = 1 << 0;
 const FLAG_CLEAR = 1 << 1;
+const FLAG_VOXELS = 1 << 2;
+const VOXEL_PREFIX_BYTES = 16;
+const MAXIMUM_VOXEL_SIZE_M = 10;
 const RECONNECT_DELAY_MS = 1_000;
 const identityPattern = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 
@@ -27,6 +30,33 @@ export interface PointCloudObservationFrame {
   sequence: bigint;
   frame: PointCloudFrame | null;
 }
+
+/** Occupied voxels of the one occupancy map: cube centres in the cell frame. */
+export interface OccupancyVoxelFrame {
+  ownerId: string;
+  ownerEpoch: string;
+  cellId: string;
+  frameId: string;
+  streamGeneration: bigint;
+  sequence: bigint;
+  timestampNs: bigint;
+  /** Edge length of every voxel cube, metres. */
+  voxelSizeM: number;
+  /** Changes whenever the map changes. */
+  mapRevision: bigint;
+  voxelCount: number;
+  centres: Float32Array<ArrayBuffer>;
+}
+
+export interface OccupancyObservationFrame {
+  streamIdentity: string;
+  sequence: bigint;
+  frame: OccupancyVoxelFrame;
+}
+
+export type ObservedFrame =
+  | { kind: 'points'; observation: PointCloudObservationFrame }
+  | { kind: 'voxels'; observation: OccupancyObservationFrame };
 
 function boundedIdentity(value: string, maximumBytes: number, label: string): string {
   if (
@@ -54,10 +84,23 @@ function decodeIdentity(
   return boundedIdentity(value, maximum, label);
 }
 
+/** A point-cloud packet; an occupancy-map packet is refused here (see `decodeObservation`). */
 export function decodePointCloudObservation(
   buffer: ArrayBuffer,
   expectedCellId?: string,
 ): PointCloudObservationFrame {
+  const decoded = decodeObservation(buffer, expectedCellId);
+  if (decoded.kind !== 'points') {
+    throw new Error('unexpected occupancy-map packet');
+  }
+  return decoded.observation;
+}
+
+/** Either packet kind of the one MFOB stream: points (with clear) or occupancy voxels. */
+export function decodeObservation(
+  buffer: ArrayBuffer,
+  expectedCellId?: string,
+): ObservedFrame {
   if (buffer.byteLength < FIXED_HEADER_BYTES) {
     throw new Error('point-cloud observation is shorter than its header');
   }
@@ -75,7 +118,7 @@ export function decodePointCloudObservation(
     throw new Error('unsupported point-cloud observation protocol');
   }
   const flags = bytes[5] ?? 0;
-  if ((flags & ~(FLAG_COLORS | FLAG_CLEAR)) !== 0) {
+  if ((flags & ~(FLAG_COLORS | FLAG_CLEAR | FLAG_VOXELS)) !== 0) {
     throw new Error('unsupported point-cloud observation flags');
   }
   const view = new DataView(buffer);
@@ -125,7 +168,53 @@ export function decodePointCloudObservation(
   }
   const hasColors = (flags & FLAG_COLORS) !== 0;
   const clear = (flags & FLAG_CLEAR) !== 0;
+  const streamIdentity = `${ownerId}\u0000${ownerEpoch}\u0000${streamGeneration}`;
+  const voxels = (flags & FLAG_VOXELS) !== 0;
   const expectedPayloadBytes = pointCount * (hasColors ? 15 : 12);
+  if (voxels) {
+    if (
+      clear
+      || hasColors
+      || payloadBytes !== VOXEL_PREFIX_BYTES + pointCount * 12
+      || buffer.byteLength !== headerBytes + payloadBytes
+    ) {
+      throw new Error('occupancy-map observation payload shape is inconsistent');
+    }
+    const voxelSizeM = view.getFloat32(headerBytes, true);
+    if (
+      view.getUint32(headerBytes + 4, true) !== 0
+      || !(voxelSizeM > 0 && voxelSizeM <= MAXIMUM_VOXEL_SIZE_M)
+    ) {
+      throw new Error('occupancy-map voxel prefix is invalid');
+    }
+    const mapRevision = view.getBigUint64(headerBytes + 8, true);
+    const centres = new Float32Array(buffer, headerBytes + VOXEL_PREFIX_BYTES, pointCount * 3);
+    for (const coordinate of centres) {
+      if (!Number.isFinite(coordinate)) {
+        throw new Error('occupancy-map observation contains a non-finite coordinate');
+      }
+    }
+    return {
+      kind: 'voxels',
+      observation: {
+        streamIdentity,
+        sequence,
+        frame: {
+          ownerId,
+          ownerEpoch,
+          cellId,
+          frameId,
+          streamGeneration,
+          sequence,
+          timestampNs,
+          voxelSizeM,
+          mapRevision,
+          voxelCount: pointCount,
+          centres,
+        },
+      },
+    };
+  }
   if (
     (clear && (pointCount !== 0 || payloadBytes !== 0 || hasColors))
     || (!clear && (pointCount === 0 || payloadBytes !== expectedPayloadBytes))
@@ -133,8 +222,9 @@ export function decodePointCloudObservation(
   ) {
     throw new Error('point-cloud observation payload shape is inconsistent');
   }
-  const streamIdentity = `${ownerId}\u0000${ownerEpoch}\u0000${streamGeneration}`;
-  if (clear) return { streamIdentity, sequence, frame: null };
+  if (clear) {
+    return { kind: 'points', observation: { streamIdentity, sequence, frame: null } };
+  }
   const positions = new Float32Array(buffer, headerBytes, pointCount * 3);
   for (const coordinate of positions) {
     if (!Number.isFinite(coordinate)) {
@@ -145,36 +235,51 @@ export function decodePointCloudObservation(
     ? new Uint8Array(buffer, headerBytes + pointCount * 12, pointCount * 3)
     : null;
   return {
-    streamIdentity,
-    sequence,
-    frame: {
-      ownerId,
-      ownerEpoch,
-      cellId,
-      frameId,
-      streamGeneration,
+    kind: 'points',
+    observation: {
+      streamIdentity,
       sequence,
-      timestampNs,
-      pointCount,
-      positions,
-      colors,
+      frame: {
+        ownerId,
+        ownerEpoch,
+        cellId,
+        frameId,
+        streamGeneration,
+        sequence,
+        timestampNs,
+        pointCount,
+        positions,
+        colors,
+      },
     },
   };
 }
 
-function websocketUrl(): string {
+/** What this socket shows: the Composer turns each source on only while a
+ * socket asks for its kind, and paces point clouds at the fastest asked rate. */
+export interface PointCloudObserverDemand {
+  points: boolean;
+  voxels: boolean;
+  pointsRateHz: number;
+}
+
+function websocketUrl(demand: PointCloudObserverDemand): string {
   const resolved = new URL(
     resolveStructuralAssetUrl('/ws/scene/pointcloud'),
     window.location.href,
   );
   resolved.protocol = resolved.protocol === 'https:' ? 'wss:' : 'ws:';
+  resolved.searchParams.set('points', demand.points ? '1' : '0');
+  resolved.searchParams.set('voxels', demand.voxels ? '1' : '0');
+  resolved.searchParams.set('points_rate_hz', String(demand.pointsRateHz));
   return resolved.toString();
 }
 
 export function subscribePointCloudObserver(
   expectedCellId: string,
-  handler: (observation: PointCloudObservationFrame) => void,
+  handler: (observed: ObservedFrame) => void,
   onError: (error: Error) => void,
+  demand: PointCloudObserverDemand,
 ): () => void {
   boundedIdentity(expectedCellId, 256, 'expectedCellId');
   let active = true;
@@ -187,7 +292,7 @@ export function subscribePointCloudObserver(
     const candidateGeneration = connectionGeneration;
     let candidate: WebSocket;
     try {
-      candidate = new WebSocket(websocketUrl());
+      candidate = new WebSocket(websocketUrl(demand));
     } catch (error) {
       onError(error instanceof Error ? error : new Error('Point-cloud connection failed.'));
       reconnectTimer = setTimeout(connect, RECONNECT_DELAY_MS);
@@ -208,7 +313,7 @@ export function subscribePointCloudObserver(
         return;
       }
       try {
-        handler(decodePointCloudObservation(message.data, expectedCellId));
+        handler(decodeObservation(message.data, expectedCellId));
       } catch (error) {
         onError(error instanceof Error ? error : new Error('Point-cloud frame is invalid.'));
         candidate.close(1002, 'invalid point-cloud observation');

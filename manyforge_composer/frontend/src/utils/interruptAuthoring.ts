@@ -1,3 +1,4 @@
+import { typedErrorText } from '../state/componentPresentation';
 import type {
   BlackboardKeyDeclaration,
   JsonValue,
@@ -317,10 +318,15 @@ export const STOP_STAGE_LABELS = [
   'Software hard stop',
 ] as const;
 
-/** One qualified stage row of a robot's chain: its sealed id and label. */
+/**
+ * One qualified stage row of a robot's chain: its sealed id and label, and
+ * whether an I/O-rule Stop may enter the chain there (`entry`, the Core's
+ * rule as the backend publishes it per stage; never decided here).
+ */
 export interface QualifiedStopStage {
   id: string;
   label: string;
+  entry: boolean;
 }
 
 /** A published motion target's qualified Stop chain (`stop_response`). */
@@ -348,6 +354,7 @@ export function qualifiedStopStages(response: TargetStopResponse): QualifiedStop
     id: stage.stageId,
     label: `${index + 1}. ${STOP_STAGE_KIND_LABELS[stage.stageKind] ?? readable(stage.stageKind)}`
       + ` (${stage.commandKind.replaceAll('_', ' ')})`,
+    entry: stage.entry,
   }));
 }
 
@@ -365,10 +372,10 @@ export function candidateStopStages(
   if (routes.length !== 1) return { stages: null, routes, reason: routes.length === 0
     ? 'No qualified Stop route exists for this capability.' : 'Multiple Stop routes match this capability.' };
   const route = routes[0];
-  if (!route.available) return { stages: null, routes, reason: route.reason?.message ?? 'The Stop route is unavailable.' };
+  if (!route.available) return { stages: null, routes, reason: route.reason === null ? 'The Stop route is unavailable.' : typedErrorText(route.reason) };
   return { stages: route.stages.map((stage, index) => ({ id: stage.stage_id,
     label: `${index + 1}. ${STOP_STAGE_KIND_LABELS[stage.stage_kind] ?? readable(stage.stage_kind)}`
-      + ` (${stage.command_kind.replaceAll('_', ' ')})` })), reason: null, routes };
+      + ` (${stage.command_kind.replaceAll('_', ' ')})`, entry: stage.entry })), reason: null, routes };
 }
 
 /**
@@ -380,7 +387,23 @@ export function commonStopStages(chains: readonly TargetStopChain[]): QualifiedS
   if (published.length === 0) return null;
   return qualifiedStopStages(published[0]).filter((stage) => published.every(
     (response) => response.stages.some((row) => row.stageId === stage.id),
-  ));
+  )).map((stage) => ({ ...stage, entry: published.every(
+    (response) => response.stages.some((row) => row.stageId === stage.id && row.entry),
+  ) }));
+}
+
+/**
+ * Whether the omitted entry (each chain's first stage) is accepted: for one
+ * chain's stages, its first stage's `entry`; true while no stages are known
+ * (the picker then lists labels only).
+ */
+export function defaultStopEntryAccepted(stages: readonly QualifiedStopStage[] | null): boolean {
+  return stages === null || stages.length === 0 || stages[0].entry;
+}
+
+/** A global rule's omitted entry is accepted when every published chain's first stage is. */
+export function commonDefaultStopEntryAccepted(chains: readonly TargetStopChain[]): boolean {
+  return chains.every((row) => row.stopResponse === undefined || row.stopResponse.stages[0]?.entry === true);
 }
 
 export const STOP_STAGES_UNAVAILABLE_HINT = 'Qualified Stop stages are unavailable for this selection; until then the first stage applies.';

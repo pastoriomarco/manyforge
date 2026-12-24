@@ -745,8 +745,10 @@ TEST(ApplyAffectedScope, MovingTakeoverBudgetChangeFencesEveryCellResource) {
           .resources.empty());
 }
 
+// `alias`: an output provider gets a second output signal on the same
+// SetBool service (one component, so B10 allows the sharing).
 void AddIoProvider(core::CellGraphDTO &graph, std::string suffix,
-                   bool output = false) {
+                   bool output = false, bool alias = false) {
   using Value = core::JsonValueDTO;
   using Object = Value::Object;
   using Array = Value::Array;
@@ -775,11 +777,21 @@ void AddIoProvider(core::CellGraphDTO &graph, std::string suffix,
                              {"initial_value", Value(false)},
                              {"ingress_depth", Value(64.0)}}));
   }
+  Array rows;
+  std::vector<std::string> signal_names{"ready"};
+  if (output && alias) {
+    auto second = row;
+    second.insert_or_assign("signal_name", Value(std::string("ready_alias")));
+    second.insert_or_assign("resource_role_id", Value(std::string("ready_alias")));
+    second.insert_or_assign("source_id", Value("source." + suffix + ".alias"));
+    rows.push_back(Value(std::move(second)));
+    signal_names.push_back("ready_alias");
+  }
+  rows.insert(rows.begin(), Value(std::move(row)));
   graph.controllable_components.push_back(
       Component(component, {core::RuntimeUnitId(unit)}));
   auto runtime = RuntimeUnit(unit);
-  runtime.configuration.emplace("io_signals",
-                                Value(Array{Value(std::move(row))}));
+  runtime.configuration.emplace("io_signals", Value(std::move(rows)));
   graph.runtime_units.push_back(std::move(runtime));
   const auto digest = "sha256:" + std::string(64, '1');
   graph.control_domains.emplace_back(
@@ -795,7 +807,7 @@ void AddIoProvider(core::CellGraphDTO &graph, std::string suffix,
           core::ProviderManifestRevision(digest),
           core::ContentDigest(digest),
           core::ContentDigest(digest),
-          {"ready"},
+          std::move(signal_names),
           30'000'000'000LL});
 }
 
@@ -829,10 +841,12 @@ TEST(ApplyAffectedScope,
                   .domains.empty());
 }
 
+// The aliases of one provider share one output channel (one SetBool service;
+// a service shared across components is refused, OD-497 (32) B10): the
+// changed provider's fence names the channel once.
 TEST(ApplyAffectedScope, SharedOutputChannelFencesEveryProviderAlias) {
   auto graph = Graph({}, {}, {}, {});
-  AddIoProvider(graph, "a", true);
-  AddIoProvider(graph, "b", true);
+  AddIoProvider(graph, "a", true, true);
   const auto predecessor = Bundle(graph, Products());
   graph.control_domains[0].control_domain_revision =
       core::ControlDomainRevision("io.revision.2");
@@ -842,8 +856,8 @@ TEST(ApplyAffectedScope, SharedOutputChannelFencesEveryProviderAlias) {
   const auto scope = derive_apply_configuration_fence_scope_verified_values(
       predecessor, Bundle(graph, Products()));
   ASSERT_TRUE(scope.valid());
-  EXPECT_EQ(scope.domains.size(), 2U);
-  EXPECT_EQ(scope.controllable_component_ids.size(), 2U);
+  EXPECT_EQ(scope.domains.size(), 1U);
+  EXPECT_EQ(scope.controllable_component_ids.size(), 1U);
   EXPECT_EQ(scope.resources.size(), 1U);
   EXPECT_TRUE(scope.bindings.empty());
   for (const auto &domain : scope.domains) {

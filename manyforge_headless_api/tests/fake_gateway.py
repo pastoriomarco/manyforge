@@ -29,11 +29,13 @@ class FakeGateway:
         command: str,
         members: dict[str, Any] | None = None,
         principal_id: str | None = None,
+        transport: str | None = None,
+        client_address: str | None = None,
     ) -> dict[str, Any]:
         members = dict(members or {})
         self.calls.append((command, members, principal_id))
         return self.answer(
-            {"api_version": "manyforge.execution_command.v5", "command": command, **members}
+            {"api_version": "manyforge.execution_command.v6", "command": command, **members}
         )
 
 

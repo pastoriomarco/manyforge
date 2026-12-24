@@ -1,4 +1,5 @@
 #include "manyforge_deployment/model_source.hpp"
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <expat.h>
 #include <utf8proc.h>
@@ -25,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "manyforge_core/expat_location.hpp"
 #include "manyforge_deployment/content_identity.hpp"
 #include "model_source_contract_internal.hpp"
 #include "manyforge_deployment/canonical_value.hpp"
@@ -32,14 +34,15 @@
 namespace manyforge::deployment {
 namespace {
 
-[[noreturn]] void fail(std::string message) {
-  throw ModelSourceError(std::move(message));
+[[noreturn]] void fail(std::string_view path,
+                       const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
 }
 
 [[nodiscard]] std::string store_key_for_digest(
-    const core::ContentDigest& digest) {
+    const core::ContentDigest& digest, std::string_view path) {
   if (!is_sha256_digest(digest.value())) {
-    fail("model source declaration contains a non-SHA-256 digest");
+    fail(path, core::ProblemKind::invalid_identifier);
   }
   return "sha256/" + digest.value().substr(7U);
 }
@@ -47,7 +50,7 @@ namespace {
 void validate_source_symbol(std::string_view symbol,
                             std::string_view field_name) {
   if (symbol.empty()) {
-    fail(std::string(field_name) + " contains an empty source symbol");
+    fail(std::string(field_name), core::ProblemKind::empty);
   }
   utf8proc_ssize_t offset = 0;
   std::size_t code_points = 0U;
@@ -57,7 +60,7 @@ void validate_source_symbol(std::string_view symbol,
         reinterpret_cast<const utf8proc_uint8_t*>(symbol.data()) + offset,
         static_cast<utf8proc_ssize_t>(symbol.size()) - offset, &code_point);
     if (consumed <= 0) {
-      fail(std::string(field_name) + " contains invalid UTF-8");
+      fail(std::string(field_name), core::ProblemKind::invalid_identifier);
     }
     const auto category = utf8proc_category(code_point);
     if (code_point == 0 || category == UTF8PROC_CATEGORY_CC ||
@@ -65,17 +68,16 @@ void validate_source_symbol(std::string_view symbol,
         category == UTF8PROC_CATEGORY_ZS ||
         category == UTF8PROC_CATEGORY_ZL ||
         category == UTF8PROC_CATEGORY_ZP) {
-      fail(std::string(field_name) +
-           " contains whitespace, control, or format code points");
+      fail(std::string(field_name), core::ProblemKind::invalid_value);
     }
     offset += consumed;
     ++code_points;
   }
   if (code_points > core::kMaxModelAssetSourceSymbolCodePoints) {
-    fail(std::string(field_name) + " exceeds the source-symbol bound");
+    fail(std::string(field_name), core::ProblemKind::too_large);
   }
   if (!is_utf8_nfc(symbol)) {
-    fail(std::string(field_name) + " is not valid UTF-8 encoded in NFC");
+    fail(std::string(field_name), core::ProblemKind::invalid_identifier);
   }
 }
 
@@ -91,21 +93,42 @@ struct XmlBudget final {
   std::size_t attribute_count = 0U;
 };
 
+// The first problem an XML handler finds, its path relative to the
+// document (the offending element or attribute); the parser stops there.
+struct XmlHandlerProblem final {
+  std::optional<core::ValidationProblem> problem;
+  std::string external_text;  // outside text (a library's message), if any
+};
+
+void stop_parser_with_problem(XmlHandlerProblem& found, XML_Parser parser,
+                              std::string path, core::ProblemKind kind,
+                              std::string external_text = {}) noexcept {
+  if (!found.problem.has_value()) {
+    found.problem = core::ProblemError::Problem(std::move(path), kind);
+    found.external_text = std::move(external_text);
+  }
+  if (parser != nullptr) {
+    XML_StopParser(parser, XML_FALSE);
+  }
+}
+
 struct XmlParseState final {
   std::optional<XmlNode> root;
   std::vector<XmlNode*> stack;
   XmlBudget* budget = nullptr;
-  std::string error;
+  XmlHandlerProblem found;
   XML_Parser parser = nullptr;
 };
 
-void stop_with_error(XmlParseState& state, std::string message) noexcept {
-  if (state.error.empty()) {
-    state.error = std::move(message);
-  }
-  if (state.parser != nullptr) {
-    XML_StopParser(state.parser, XML_FALSE);
-  }
+void stop_with_error(XmlParseState& state, std::string path,
+                     core::ProblemKind kind,
+                     std::string external_text = {}) noexcept {
+  stop_parser_with_problem(state.found, state.parser, std::move(path), kind,
+                           std::move(external_text));
+}
+
+[[nodiscard]] std::string current_element(const XmlParseState& state) {
+  return state.stack.empty() ? std::string{} : state.stack.back()->name;
 }
 
 [[nodiscard]] bool forbidden_xml_name(std::string_view name) noexcept {
@@ -117,18 +140,18 @@ void XMLCALL start_element(void* user_data, const XML_Char* raw_name,
                            const XML_Char** raw_attributes) noexcept {
   auto& state = *static_cast<XmlParseState*>(user_data);
   try {
+    const std::string_view name(raw_name);
     if (state.stack.size() >= kMaxModelSourceXmlDepth) {
-      stop_with_error(state, "model source XML exceeds the nesting bound");
+      stop_with_error(state, std::string(name), core::ProblemKind::too_large);
       return;
     }
     if (++state.budget->element_count > kMaxModelSourceXmlElementCount) {
-      stop_with_error(state, "model source XML exceeds the element bound");
+      stop_with_error(state, std::string(name), core::ProblemKind::too_large);
       return;
     }
-    const std::string_view name(raw_name);
     if (forbidden_xml_name(name)) {
-      stop_with_error(state,
-                      "model source XML namespaces are not supported");
+      stop_with_error(state, std::string(name),
+                      core::ProblemKind::unsupported);
       return;
     }
 
@@ -140,20 +163,19 @@ void XMLCALL start_element(void* user_data, const XML_Char* raw_name,
       const std::string_view attribute_name(raw_attributes[index]);
       const std::string_view attribute_value(raw_attributes[index + 1U]);
       if (forbidden_xml_name(attribute_name)) {
-        stop_with_error(state,
-                        "model source XML namespaces are not supported");
+        stop_with_error(state, node.name + "." + std::string(attribute_name),
+                        core::ProblemKind::unsupported);
         return;
       }
       if (!seen_attributes.emplace(attribute_name).second) {
-        stop_with_error(state,
-                        "model source XML contains a duplicate attribute");
+        stop_with_error(state, node.name + "." + std::string(attribute_name),
+                        core::ProblemKind::duplicate);
         return;
       }
       if (++state.budget->attribute_count >
           kMaxModelSourceXmlAttributeCount) {
-        stop_with_error(
-            state,
-            "model source XML exceeds the attribute-count bound");
+        stop_with_error(state, node.name + "." + std::string(attribute_name),
+                        core::ProblemKind::too_large);
         return;
       }
       node.attributes.emplace_back(attribute_name, attribute_value);
@@ -162,8 +184,8 @@ void XMLCALL start_element(void* user_data, const XML_Char* raw_name,
     XmlNode* inserted = nullptr;
     if (state.stack.empty()) {
       if (state.root.has_value()) {
-        stop_with_error(state,
-                        "model source XML has more than one root element");
+        stop_with_error(state, node.name,
+                        core::ProblemKind::graph_shape);
         return;
       }
       state.root.emplace(std::move(node));
@@ -174,11 +196,10 @@ void XMLCALL start_element(void* user_data, const XML_Char* raw_name,
     }
     state.stack.push_back(inserted);
   } catch (const std::exception& error) {
-    stop_with_error(state,
-                    std::string("model source XML parser failed: ") +
-                        error.what());
+    stop_with_error(state, std::string(raw_name), core::ProblemKind::syntax,
+                    error.what());
   } catch (...) {
-    stop_with_error(state, "model source XML parser failed");
+    stop_with_error(state, std::string(raw_name), core::ProblemKind::syntax);
   }
 }
 
@@ -194,7 +215,8 @@ void XMLCALL character_data(void* user_data, const XML_Char* data,
   auto& state = *static_cast<XmlParseState*>(user_data);
   try {
     if (length < 0) {
-      stop_with_error(state, "model source XML reported invalid text");
+      stop_with_error(state, current_element(state),
+                      core::ProblemKind::syntax);
       return;
     }
     if (state.stack.empty()) {
@@ -207,22 +229,22 @@ void XMLCALL character_data(void* user_data, const XML_Char* data,
       state.stack.back()->has_non_whitespace_text = true;
     }
   } catch (...) {
-    stop_with_error(state, "model source XML parser failed");
+    stop_with_error(state, current_element(state), core::ProblemKind::syntax);
   }
 }
 
 void XMLCALL reject_doctype(void* user_data, const XML_Char*,
                             const XML_Char*, const XML_Char*, int) noexcept {
-  stop_with_error(*static_cast<XmlParseState*>(user_data),
-                  "model source XML document types are forbidden");
+  stop_with_error(*static_cast<XmlParseState*>(user_data), "",
+                  core::ProblemKind::not_allowed);
 }
 
 void XMLCALL reject_entity(void* user_data, const XML_Char*, int,
                            const XML_Char*, int, const XML_Char*,
                            const XML_Char*, const XML_Char*,
                            const XML_Char*) noexcept {
-  stop_with_error(*static_cast<XmlParseState*>(user_data),
-                  "model source XML entity declarations are forbidden");
+  stop_with_error(*static_cast<XmlParseState*>(user_data), "",
+                  core::ProblemKind::not_allowed);
 }
 
 int XMLCALL reject_external_entity(XML_Parser parser, const XML_Char*,
@@ -231,26 +253,25 @@ int XMLCALL reject_external_entity(XML_Parser parser, const XML_Char*,
   auto* state =
       static_cast<XmlParseState*>(XML_GetUserData(parser));
   if (state != nullptr) {
-    stop_with_error(*state,
-                    "model source XML external entities are forbidden");
+    stop_with_error(*state, "", core::ProblemKind::not_allowed);
   }
   return XML_STATUS_ERROR;
 }
 
 void XMLCALL reject_processing_instruction(void* user_data, const XML_Char*,
                                            const XML_Char*) noexcept {
-  stop_with_error(
-      *static_cast<XmlParseState*>(user_data),
-      "model source XML processing instructions are forbidden");
+  stop_with_error(*static_cast<XmlParseState*>(user_data), "",
+                  core::ProblemKind::not_allowed);
 }
 
+// `document`: the entrypoint's path ("urdf" or "srdf"), the root of every
+// problem path found in it.
 [[nodiscard]] XmlNode parse_xml(std::string_view bytes,
-                                std::string_view entrypoint_kind,
+                                std::string_view document,
                                 XmlBudget& budget) {
   if (bytes.size() > kMaxModelSourceXmlEntrypointBytes ||
       bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-    fail(std::string(entrypoint_kind) +
-         " XML exceeds the compiler-owned byte bound");
+    fail(document, core::ProblemKind::too_large);
   }
 
   struct ParserDeleter final {
@@ -263,7 +284,7 @@ void XMLCALL reject_processing_instruction(void* user_data, const XML_Char*,
   std::unique_ptr<std::remove_pointer_t<XML_Parser>, ParserDeleter> parser(
       XML_ParserCreate(nullptr));
   if (!parser) {
-    fail("could not allocate the model source XML parser");
+    fail(document, core::ProblemKind::syntax);
   }
 
   XmlParseState state;
@@ -281,19 +302,21 @@ void XMLCALL reject_processing_instruction(void* user_data, const XML_Char*,
 
   const auto status = XML_Parse(parser.get(), bytes.data(),
                                 static_cast<int>(bytes.size()), XML_TRUE);
-  if (status != XML_STATUS_OK || !state.error.empty()) {
-    if (!state.error.empty()) {
-      fail(std::move(state.error));
-    }
+  if (state.found.problem.has_value()) {
+    throw core::ProblemError(std::move(*state.found.problem),
+                             std::move(state.found.external_text))
+        .Within(document);
+  }
+  if (status != XML_STATUS_OK) {
+    // Expat's own finding: its message, with the line, is outside text.
     std::ostringstream message;
-    message << entrypoint_kind << " XML is malformed at line "
-            << XML_GetCurrentLineNumber(parser.get()) << ": "
-            << XML_ErrorString(XML_GetErrorCode(parser.get()));
-    fail(message.str());
+    message << "line " << manyforge::core::expat_line_number(parser.get())
+            << ": " << XML_ErrorString(XML_GetErrorCode(parser.get()));
+    throw core::ProblemError(std::string(document), core::ProblemKind::syntax,
+                             message.str());
   }
   if (!state.root.has_value() || !state.stack.empty()) {
-    fail(std::string(entrypoint_kind) +
-         " XML does not contain one complete root element");
+    fail(document, core::ProblemKind::graph_shape);
   }
   return std::move(*state.root);
 }
@@ -306,7 +329,7 @@ struct ColladaParseState final {
   std::string document_namespace;
   std::vector<std::string> element_stack;
   std::optional<std::size_t> safe_blender_camera_extra_depth;
-  std::string error;
+  XmlHandlerProblem found;
 };
 
 [[nodiscard]] std::string_view xml_local_name(
@@ -327,14 +350,11 @@ struct ColladaParseState final {
              : expanded_name.substr(0U, separator);
 }
 
-void stop_collada_with_error(ColladaParseState& state,
-                             std::string message) noexcept {
-  if (state.error.empty()) {
-    state.error = std::move(message);
-  }
-  if (state.parser != nullptr) {
-    XML_StopParser(state.parser, XML_FALSE);
-  }
+void stop_collada_with_error(ColladaParseState& state, std::string path,
+                             core::ProblemKind kind,
+                             std::string external_text = {}) noexcept {
+  stop_parser_with_problem(state.found, state.parser, std::move(path), kind,
+                           std::move(external_text));
 }
 
 void XMLCALL start_collada_element(
@@ -342,27 +362,27 @@ void XMLCALL start_collada_element(
     const XML_Char** raw_attributes) noexcept {
   auto& state = *static_cast<ColladaParseState*>(user_data);
   try {
+    const std::string_view expanded_name(raw_name);
+    const auto local_name = xml_local_name(expanded_name);
+    const auto namespace_name = xml_namespace_name(expanded_name);
     if (state.depth >= kMaxModelSourceColladaXmlDepth) {
-      stop_collada_with_error(
-          state, "Collada mesh exceeds the XML nesting bound");
+      stop_collada_with_error(state, std::string(local_name),
+                              core::ProblemKind::too_large);
       return;
     }
     if (++state.budget->element_count >
         kMaxModelSourceColladaXmlElementCount) {
-      stop_collada_with_error(
-          state, "model source XML exceeds the element bound");
+      stop_collada_with_error(state, std::string(local_name),
+                              core::ProblemKind::too_large);
       return;
     }
 
-    const std::string_view expanded_name(raw_name);
-    const auto local_name = xml_local_name(expanded_name);
-    const auto namespace_name = xml_namespace_name(expanded_name);
     if (!state.saw_root) {
       if (local_name != "COLLADA" ||
           namespace_name !=
               "http://www.collada.org/2005/11/COLLADASchema") {
-        stop_collada_with_error(
-            state, "Collada mesh has an unsupported root or namespace");
+        stop_collada_with_error(state, std::string(local_name),
+                                core::ProblemKind::unsupported);
         return;
       }
       bool is_collada_1_4_1 = false;
@@ -376,15 +396,15 @@ void XMLCALL start_collada_element(
         }
       }
       if (!is_collada_1_4_1) {
-        stop_collada_with_error(
-            state, "Collada mesh must declare version 1.4.1");
+        stop_collada_with_error(state, "COLLADA.version",
+                                core::ProblemKind::version_unsupported);
         return;
       }
       state.saw_root = true;
       state.document_namespace = namespace_name;
     } else if (namespace_name != state.document_namespace) {
-      stop_collada_with_error(
-          state, "Collada mesh contains a foreign-namespace extension");
+      stop_collada_with_error(state, std::string(local_name),
+                              core::ProblemKind::unsupported);
       return;
     }
 
@@ -397,8 +417,8 @@ void XMLCALL start_collada_element(
           state.element_stack.empty() ||
           state.element_stack.back() != "camera" ||
           raw_attributes[0] != nullptr) {
-        stop_collada_with_error(
-            state, "Collada mesh contains an unsupported extension");
+        stop_collada_with_error(state, "extra",
+                                core::ProblemKind::unsupported);
         return;
       }
       state.safe_blender_camera_extra_depth = state.depth;
@@ -411,8 +431,8 @@ void XMLCALL start_collada_element(
             xml_local_name(raw_attributes[0]) != "profile" ||
             !xml_namespace_name(raw_attributes[0]).empty() ||
             std::string_view(raw_attributes[1]) != "blender") {
-          stop_collada_with_error(
-              state, "Collada camera metadata has an unsupported technique");
+          stop_collada_with_error(state, "camera.extra.technique",
+                                  core::ProblemKind::unsupported);
           return;
         }
       } else if (relative_depth == 2U) {
@@ -421,12 +441,14 @@ void XMLCALL start_collada_element(
                                  local_name == "shifty";
         if (!safe_scalar || raw_attributes[0] != nullptr) {
           stop_collada_with_error(
-              state, "Collada camera metadata has an unsupported field");
+              state, "camera.extra.technique." + std::string(local_name),
+              core::ProblemKind::unsupported);
           return;
         }
       } else {
         stop_collada_with_error(
-            state, "Collada camera metadata exceeds its closed shape");
+            state, "camera.extra.technique." + std::string(local_name),
+            core::ProblemKind::graph_shape);
         return;
       }
     }
@@ -436,24 +458,26 @@ void XMLCALL start_collada_element(
     // retained closure, so reject them independently of the extension shape.
     if (local_name == "image" || local_name == "init_from" ||
         local_name == "source_data" || local_name == "skeleton") {
-      stop_collada_with_error(
-          state, "Collada mesh contains an external-resource construct");
+      stop_collada_with_error(state, std::string(local_name),
+                              core::ProblemKind::not_allowed);
       return;
     }
 
     for (std::size_t index = 0U; raw_attributes[index] != nullptr;
          index += 2U) {
+      const auto attribute_name =
+          xml_local_name(raw_attributes[index]);
       if (++state.budget->attribute_count >
           kMaxModelSourceColladaXmlAttributeCount) {
         stop_collada_with_error(
-            state, "model source XML exceeds the attribute-count bound");
+            state, std::string(local_name) + "." + std::string(attribute_name),
+            core::ProblemKind::too_large);
         return;
       }
-      const auto attribute_name =
-          xml_local_name(raw_attributes[index]);
       if (!xml_namespace_name(raw_attributes[index]).empty()) {
         stop_collada_with_error(
-            state, "Collada mesh contains a namespaced attribute");
+            state, std::string(local_name) + "." + std::string(attribute_name),
+            core::ProblemKind::unsupported);
         return;
       }
       const std::string_view attribute_value(raw_attributes[index + 1U]);
@@ -475,17 +499,19 @@ void XMLCALL start_collada_element(
           (attribute_value.empty() ||
            !attribute_value.starts_with('#'))) {
         stop_collada_with_error(
-            state, "Collada mesh references an external resource");
+            state, std::string(local_name) + "." + std::string(attribute_name),
+            core::ProblemKind::not_allowed);
         return;
       }
     }
     state.element_stack.emplace_back(local_name);
     ++state.depth;
   } catch (const std::exception& error) {
-    stop_collada_with_error(
-        state, std::string("Collada mesh parser failed: ") + error.what());
+    stop_collada_with_error(state, std::string(xml_local_name(raw_name)),
+                            core::ProblemKind::syntax, error.what());
   } catch (...) {
-    stop_collada_with_error(state, "Collada mesh parser failed");
+    stop_collada_with_error(state, std::string(xml_local_name(raw_name)),
+                            core::ProblemKind::syntax);
   }
 }
 
@@ -527,26 +553,24 @@ void XMLCALL validate_collada_character_data(void* user_data,
                  byte == '.' || byte == 'e' || byte == 'E'));
       });
   if (!valid) {
-    stop_collada_with_error(
-        state, "Collada camera metadata contains unsupported text");
+    stop_collada_with_error(state, "camera.extra.technique." + element,
+                            core::ProblemKind::invalid_value);
   }
 }
 
 void XMLCALL reject_collada_doctype(void* user_data, const XML_Char*,
                                     const XML_Char*, const XML_Char*,
                                     int) noexcept {
-  stop_collada_with_error(
-      *static_cast<ColladaParseState*>(user_data),
-      "Collada mesh document types are forbidden");
+  stop_collada_with_error(*static_cast<ColladaParseState*>(user_data), "",
+                          core::ProblemKind::not_allowed);
 }
 
 void XMLCALL reject_collada_entity(
     void* user_data, const XML_Char*, int, const XML_Char*, int,
     const XML_Char*, const XML_Char*, const XML_Char*,
     const XML_Char*) noexcept {
-  stop_collada_with_error(
-      *static_cast<ColladaParseState*>(user_data),
-      "Collada mesh entity declarations are forbidden");
+  stop_collada_with_error(*static_cast<ColladaParseState*>(user_data), "",
+                          core::ProblemKind::not_allowed);
 }
 
 int XMLCALL reject_collada_external_entity(
@@ -555,25 +579,26 @@ int XMLCALL reject_collada_external_entity(
   auto* state =
       static_cast<ColladaParseState*>(XML_GetUserData(parser));
   if (state != nullptr) {
-    stop_collada_with_error(
-        *state, "Collada mesh external entities are forbidden");
+    stop_collada_with_error(*state, "", core::ProblemKind::not_allowed);
   }
   return XML_STATUS_ERROR;
 }
 
 void XMLCALL reject_collada_processing_instruction(
     void* user_data, const XML_Char*, const XML_Char*) noexcept {
-  stop_collada_with_error(
-      *static_cast<ColladaParseState*>(user_data),
-      "Collada mesh processing instructions are forbidden");
+  stop_collada_with_error(*static_cast<ColladaParseState*>(user_data), "",
+                          core::ProblemKind::not_allowed);
 }
 
+// `document`: the mesh artifact's path, the root of every problem path
+// found in it.
 void validate_self_contained_collada(std::string_view bytes,
+                                     std::string_view document,
                                      XmlBudget& budget) {
   if (bytes.size() > kMaxModelSourceOpaqueArtifactBytes ||
       bytes.size() >
           static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-    fail("Collada mesh exceeds the compiler-owned byte bound");
+    fail(document, core::ProblemKind::too_large);
   }
 
   struct ParserDeleter final {
@@ -587,7 +612,7 @@ void validate_self_contained_collada(std::string_view bytes,
   std::unique_ptr<std::remove_pointer_t<XML_Parser>, ParserDeleter> parser(
       XML_ParserCreateNS(nullptr, kNamespaceSeparator));
   if (!parser) {
-    fail("could not allocate the Collada mesh parser");
+    fail(document, core::ProblemKind::syntax);
   }
 
   ColladaParseState state;
@@ -608,19 +633,22 @@ void validate_self_contained_collada(std::string_view bytes,
 
   const auto status = XML_Parse(parser.get(), bytes.data(),
                                 static_cast<int>(bytes.size()), XML_TRUE);
-  if (status != XML_STATUS_OK || !state.error.empty()) {
-    if (!state.error.empty()) {
-      fail(std::move(state.error));
-    }
+  if (state.found.problem.has_value()) {
+    throw core::ProblemError(std::move(*state.found.problem),
+                             std::move(state.found.external_text))
+        .Within(document);
+  }
+  if (status != XML_STATUS_OK) {
+    // Expat's own finding: its message, with the line, is outside text.
     std::ostringstream message;
-    message << "Collada mesh is malformed at line "
-            << XML_GetCurrentLineNumber(parser.get()) << ": "
-            << XML_ErrorString(XML_GetErrorCode(parser.get()));
-    fail(message.str());
+    message << "line " << manyforge::core::expat_line_number(parser.get())
+            << ": " << XML_ErrorString(XML_GetErrorCode(parser.get()));
+    throw core::ProblemError(std::string(document), core::ProblemKind::syntax,
+                             message.str());
   }
   if (!state.saw_root || state.depth != 0U || !state.element_stack.empty() ||
       state.safe_blender_camera_extra_depth.has_value()) {
-    fail("Collada mesh does not contain one complete root element");
+    fail(document, core::ProblemKind::graph_shape);
   }
 }
 
@@ -632,6 +660,18 @@ void validate_self_contained_collada(std::string_view bytes,
   return found == node.attributes.end() ? nullptr : &found->second;
 }
 
+// An attribute's path, relative to the document: `<element>.<attribute>`.
+[[nodiscard]] std::string attribute_path(const XmlNode& node,
+                                         std::string_view name) {
+  return node.name + "." + std::string(name);
+}
+
+// A child element's path, relative to the document: `<element>.<child>`.
+[[nodiscard]] std::string child_path(const XmlNode& node,
+                                     const XmlNode& child) {
+  return node.name + "." + child.name;
+}
+
 void require_allowed_attributes(
     const XmlNode& node,
     std::initializer_list<std::string_view> allowed,
@@ -639,13 +679,12 @@ void require_allowed_attributes(
   for (const auto& [name, value] : node.attributes) {
     (void)value;
     if (std::find(allowed.begin(), allowed.end(), name) == allowed.end()) {
-      fail("unsupported attribute '" + name + "' on <" + node.name + ">");
+      fail(attribute_path(node, name), core::ProblemKind::unsupported);
     }
   }
   for (const auto name : required) {
     if (find_attribute(node, name) == nullptr) {
-      fail("missing required attribute '" + std::string(name) + "' on <" +
-           node.name + ">");
+      fail(attribute_path(node, name), core::ProblemKind::missing);
     }
   }
 }
@@ -654,10 +693,9 @@ void require_allowed_attributes(
     const XmlNode& node, std::string_view name) {
   const auto* value = find_attribute(node, name);
   if (value == nullptr) {
-    fail("missing required attribute '" + std::string(name) + "' on <" +
-         node.name + ">");
+    fail(attribute_path(node, name), core::ProblemKind::missing);
   }
-  validate_source_symbol(*value, name);
+  validate_source_symbol(*value, attribute_path(node, name));
   return *value;
 }
 
@@ -665,8 +703,7 @@ void require_allowed_attributes(
     const XmlNode& node, std::string_view name) {
   const auto* value = find_attribute(node, name);
   if (value == nullptr) {
-    fail("missing required attribute '" + std::string(name) + "' on <" +
-         node.name + ">");
+    fail(attribute_path(node, name), core::ProblemKind::missing);
   }
   if (value->empty() ||
       value->size() > core::kMaxModelAssetLogicalUriBytes ||
@@ -674,15 +711,14 @@ void require_allowed_attributes(
         return byte <= 0x7fU;
       }) ||
       !value->starts_with("asset://")) {
-    fail(std::string(name) +
-         " must be a bounded closure-local asset:// logical URI");
+    fail(attribute_path(node, name), core::ProblemKind::invalid_identifier);
   }
   return *value;
 }
 
 void require_no_text(const XmlNode& node) {
   if (node.has_non_whitespace_text) {
-    fail("non-whitespace character data is forbidden in <" + node.name + ">");
+    fail(node.name, core::ProblemKind::not_allowed);
   }
 }
 
@@ -713,18 +749,18 @@ void require_no_text(const XmlNode& node) {
         std::from_chars(token.data(), token.data() + token.size(), parsed);
     if (error != std::errc{} || end != token.data() + token.size() ||
         !std::isfinite(parsed)) {
-      fail(std::string(field) + " contains a non-finite or invalid number");
+      fail(std::string(field), core::ProblemKind::not_finite);
     }
     if (parsed == 0.0) {
       parsed = 0.0;  // Normalize authored negative zero.
     }
     result.push_back(parsed);
     if (result.size() > maximum) {
-      fail(std::string(field) + " contains too many numbers");
+      fail(field, core::ProblemKind::cardinality);
     }
   }
   if (result.size() < minimum) {
-    fail(std::string(field) + " contains too few numbers");
+    fail(field, core::ProblemKind::cardinality);
   }
   return result;
 }
@@ -735,17 +771,16 @@ void require_no_text(const XmlNode& node) {
   if (value == nullptr) {
     return std::nullopt;
   }
-  return parse_numbers(*value, 1U, 1U, name).front();
+  return parse_numbers(*value, 1U, 1U, attribute_path(node, name)).front();
 }
 
 [[nodiscard]] double parse_required_scalar(const XmlNode& node,
                                            std::string_view name) {
   const auto* value = find_attribute(node, name);
   if (value == nullptr) {
-    fail("missing required attribute '" + std::string(name) + "' on <" +
-         node.name + ">");
+    fail(attribute_path(node, name), core::ProblemKind::missing);
   }
-  return parse_numbers(*value, 1U, 1U, name).front();
+  return parse_numbers(*value, 1U, 1U, attribute_path(node, name)).front();
 }
 
 template <std::size_t Size>
@@ -753,10 +788,10 @@ template <std::size_t Size>
     const XmlNode& node, std::string_view name) {
   const auto* value = find_attribute(node, name);
   if (value == nullptr) {
-    fail("missing required attribute '" + std::string(name) + "' on <" +
-         node.name + ">");
+    fail(attribute_path(node, name), core::ProblemKind::missing);
   }
-  const auto parsed = parse_numbers(*value, Size, Size, name);
+  const auto parsed =
+      parse_numbers(*value, Size, Size, attribute_path(node, name));
   std::array<double, Size> result{};
   std::copy(parsed.begin(), parsed.end(), result.begin());
   return result;
@@ -789,7 +824,7 @@ template <std::size_t Size>
   if (value == "planar") {
     return UrdfJointType::kPlanar;
   }
-  fail("URDF joint has an unsupported type");
+  fail("joint.type", core::ProblemKind::unsupported);
 }
 
 [[nodiscard]] UrdfCoordinateKind coordinate_kind(UrdfJointType type) {
@@ -806,7 +841,7 @@ template <std::size_t Size>
     case UrdfJointType::kFixed:
       return UrdfCoordinateKind::kNone;
   }
-  fail("URDF joint has an unsupported coordinate kind");
+  fail("joint.type", core::ProblemKind::unsupported);
 }
 
 [[nodiscard]] bool has_axis_semantics(UrdfJointType type) noexcept {
@@ -833,13 +868,15 @@ struct ParseAccumulator final {
   std::unordered_set<std::string> referenced_materials;
 };
 
+// `path`: the referencing attribute (`mesh.filename`, `texture.filename`).
 void add_artifact_reference(ParseAccumulator& accumulator,
                             const std::string& logical_uri,
-                            SourceArtifactReferenceKind kind) {
+                            SourceArtifactReferenceKind kind,
+                            std::string_view path) {
   const auto [found, inserted] =
       accumulator.referenced_artifacts.emplace(logical_uri, kind);
   if (!inserted && found->second != kind) {
-    fail("one model source artifact is referenced as both mesh and texture");
+    fail(path, core::ProblemKind::mismatch);
   }
 }
 
@@ -851,7 +888,7 @@ void add_artifact_reference(ParseAccumulator& accumulator,
   require_no_text(node);
   require_allowed_attributes(node, {"xyz", "rpy"});
   if (!node.children.empty()) {
-    fail("<origin> must be empty");
+    fail(node.name, core::ProblemKind::cardinality);
   }
   UrdfOriginIr result;
   result.element_authored = true;
@@ -871,19 +908,19 @@ void add_artifact_reference(ParseAccumulator& accumulator,
   require_no_text(node);
   require_allowed_attributes(node, {});
   if (node.children.size() != 1U) {
-    fail("<geometry> must contain exactly one primitive");
+    fail(node.name, core::ProblemKind::cardinality);
   }
   const auto& primitive = node.children.front();
   require_no_text(primitive);
   if (!primitive.children.empty()) {
-    fail("URDF geometry primitives must be empty");
+    fail(child_path(node, primitive), core::ProblemKind::cardinality);
   }
   if (primitive.name == "box") {
     require_allowed_attributes(primitive, {"size"}, {"size"});
     const auto size = numbers_as_array<3U>(primitive, "size");
     if (std::any_of(size.begin(), size.end(),
                     [](double value) { return value <= 0.0; })) {
-      fail("URDF box dimensions must be positive");
+      fail(attribute_path(primitive, "size"), core::ProblemKind::out_of_range);
     }
     return UrdfBoxGeometryIr{size};
   }
@@ -893,7 +930,8 @@ void add_artifact_reference(ParseAccumulator& accumulator,
     const auto radius = parse_required_scalar(primitive, "radius");
     const auto length = parse_required_scalar(primitive, "length");
     if (radius <= 0.0 || length <= 0.0) {
-      fail("URDF cylinder dimensions must be positive");
+      fail(attribute_path(primitive, radius <= 0.0 ? "radius" : "length"),
+           core::ProblemKind::out_of_range);
     }
     return UrdfCylinderGeometryIr{radius, length};
   }
@@ -901,7 +939,7 @@ void add_artifact_reference(ParseAccumulator& accumulator,
     require_allowed_attributes(primitive, {"radius"}, {"radius"});
     const auto radius = parse_required_scalar(primitive, "radius");
     if (radius <= 0.0) {
-      fail("URDF sphere radius must be positive");
+      fail(attribute_path(primitive, "radius"), core::ProblemKind::out_of_range);
     }
     return UrdfSphereGeometryIr{radius};
   }
@@ -912,7 +950,8 @@ void add_artifact_reference(ParseAccumulator& accumulator,
         require_logical_uri_attribute(primitive, "filename");
     add_artifact_reference(
         accumulator, filename,
-        SourceArtifactReferenceKind::kMesh);
+        SourceArtifactReferenceKind::kMesh,
+        attribute_path(primitive, "filename"));
     UrdfMeshGeometryIr mesh;
     mesh.logical_uri = filename;
     mesh.authored_scale = parse_optional_vector3(primitive, "scale");
@@ -921,11 +960,11 @@ void add_artifact_reference(ParseAccumulator& accumulator,
     }
     if (std::any_of(mesh.scale.begin(), mesh.scale.end(),
                     [](double value) { return value <= 0.0; })) {
-      fail("URDF mesh scale values must be positive");
+      fail(attribute_path(primitive, "scale"), core::ProblemKind::out_of_range);
     }
     return mesh;
   }
-  fail("unsupported URDF geometry primitive <" + primitive.name + ">");
+  fail(child_path(node, primitive), core::ProblemKind::unsupported);
 }
 
 [[nodiscard]] UrdfMaterialIr parse_material(
@@ -935,56 +974,54 @@ void add_artifact_reference(ParseAccumulator& accumulator,
   const auto* name = find_attribute(node, "name");
   UrdfMaterialIr material;
   if (!name->empty()) {
-    validate_source_symbol(*name, "material name");
+    validate_source_symbol(*name, attribute_path(node, "name"));
     material.name = *name;
   } else if (top_level) {
-    fail("top-level URDF material name must not be empty");
+    fail(attribute_path(node, "name"), core::ProblemKind::empty);
   }
   for (const auto& child : node.children) {
     require_no_text(child);
     if (!child.children.empty()) {
-      fail("URDF material children must be empty");
+      fail(child_path(node, child), core::ProblemKind::cardinality);
     }
     if (child.name == "color") {
       if (material.color.has_value()) {
-        fail("URDF material repeats <color>");
+        fail(child_path(node, child), core::ProblemKind::duplicate);
       }
       require_allowed_attributes(child, {"rgba"}, {"rgba"});
       const auto rgba = numbers_as_array<4U>(child, "rgba");
       if (std::any_of(rgba.begin(), rgba.end(), [](double value) {
             return value < 0.0 || value > 1.0;
           })) {
-        fail("URDF material color values must be within [0, 1]");
+        fail(attribute_path(child, "rgba"), core::ProblemKind::out_of_range);
       }
       material.color = UrdfMaterialColorIr{rgba};
     } else if (child.name == "texture") {
       if (material.texture.has_value()) {
-        fail("URDF material repeats <texture>");
+        fail(child_path(node, child), core::ProblemKind::duplicate);
       }
       require_allowed_attributes(child, {"filename"}, {"filename"});
       const auto& filename =
           require_logical_uri_attribute(child, "filename");
       add_artifact_reference(
           accumulator, filename,
-          SourceArtifactReferenceKind::kTexture);
+          SourceArtifactReferenceKind::kTexture,
+          attribute_path(child, "filename"));
       material.texture = UrdfMaterialTextureIr{filename};
     } else {
-      fail("unsupported child <" + child.name + "> in <material>");
+      fail(child_path(node, child), core::ProblemKind::unsupported);
     }
   }
   if (top_level) {
     if (!material.color.has_value() && !material.texture.has_value()) {
-      fail("top-level URDF material must define a color or texture");
+      fail(node.name, core::ProblemKind::missing);
     }
     if (!accumulator.top_level_materials.emplace(*material.name).second) {
-      fail("URDF contains duplicate top-level material name '" +
-           *material.name +
-           "'");
+      fail("material[" + *material.name + "]", core::ProblemKind::duplicate);
     }
   } else if (!material.color.has_value() && !material.texture.has_value()) {
     if (!material.name.has_value()) {
-      fail("inline URDF material with an empty name must define a color or "
-           "texture");
+      fail(node.name, core::ProblemKind::missing);
     }
     accumulator.referenced_materials.emplace(*material.name);
   }
@@ -1003,27 +1040,27 @@ void add_artifact_reference(ParseAccumulator& accumulator,
   for (const auto& child : node.children) {
     if (child.name == "origin") {
       if (saw_origin) {
-        fail("<inertial> repeats <origin>");
+        fail(child_path(node, child), core::ProblemKind::duplicate);
       }
       saw_origin = true;
       inertial.origin = parse_origin(child);
     } else if (child.name == "mass") {
       if (saw_mass) {
-        fail("<inertial> repeats <mass>");
+        fail(child_path(node, child), core::ProblemKind::duplicate);
       }
       saw_mass = true;
       require_no_text(child);
       require_allowed_attributes(child, {"value"}, {"value"});
       inertial.mass_kg = parse_required_scalar(child, "value");
       if (inertial.mass_kg < 0.0) {
-        fail("URDF inertial mass must not be negative");
+        fail(attribute_path(child, "value"), core::ProblemKind::out_of_range);
       }
       if (!child.children.empty()) {
-        fail("<mass> must be empty");
+        fail(child.name, core::ProblemKind::cardinality);
       }
     } else if (child.name == "inertia") {
       if (saw_inertia) {
-        fail("<inertial> repeats <inertia>");
+        fail(child_path(node, child), core::ProblemKind::duplicate);
       }
       saw_inertia = true;
       require_no_text(child);
@@ -1039,17 +1076,21 @@ void add_artifact_reference(ParseAccumulator& accumulator,
           parse_required_scalar(child, "izz")};
       if (inertial.inertia.ixx < 0.0 || inertial.inertia.iyy < 0.0 ||
           inertial.inertia.izz < 0.0) {
-        fail("URDF principal inertia values must not be negative");
+        fail(attribute_path(child, inertial.inertia.ixx < 0.0   ? "ixx"
+                                  : inertial.inertia.iyy < 0.0 ? "iyy"
+                                                               : "izz"),
+             core::ProblemKind::out_of_range);
       }
       if (!child.children.empty()) {
-        fail("<inertia> must be empty");
+        fail(child.name, core::ProblemKind::cardinality);
       }
     } else {
-      fail("unsupported child <" + child.name + "> in <inertial>");
+      fail(child_path(node, child), core::ProblemKind::unsupported);
     }
   }
   if (!saw_mass || !saw_inertia) {
-    fail("<inertial> requires exactly one <mass> and <inertia>");
+    fail(node.name + (saw_mass ? ".inertia" : ".mass"),
+         core::ProblemKind::missing);
   }
   return inertial;
 }
@@ -1060,7 +1101,7 @@ void add_artifact_reference(ParseAccumulator& accumulator,
   require_allowed_attributes(node, {"name"});
   UrdfVisualIr visual;
   if (const auto* name = find_attribute(node, "name"); name != nullptr) {
-    validate_source_symbol(*name, "geometry role name");
+    validate_source_symbol(*name, attribute_path(node, "name"));
     visual.name = *name;
   }
   bool saw_origin = false;
@@ -1069,28 +1110,28 @@ void add_artifact_reference(ParseAccumulator& accumulator,
   for (const auto& child : node.children) {
     if (child.name == "origin") {
       if (saw_origin) {
-        fail("<" + node.name + "> repeats <origin>");
+        fail(child_path(node, child), core::ProblemKind::duplicate);
       }
       saw_origin = true;
       visual.origin = parse_origin(child);
     } else if (child.name == "geometry") {
       if (saw_geometry) {
-        fail("<" + node.name + "> repeats <geometry>");
+        fail(child_path(node, child), core::ProblemKind::duplicate);
       }
       saw_geometry = true;
       visual.geometry = parse_geometry(child, accumulator);
     } else if (child.name == "material") {
       if (saw_material) {
-        fail("<visual> repeats <material>");
+        fail(child_path(node, child), core::ProblemKind::duplicate);
       }
       saw_material = true;
       visual.material = parse_material(child, accumulator, false);
     } else {
-      fail("unsupported child <" + child.name + "> in <" + node.name + ">");
+      fail(child_path(node, child), core::ProblemKind::unsupported);
     }
   }
   if (!saw_geometry) {
-    fail("<" + node.name + "> requires exactly one <geometry>");
+    fail(node.name + ".geometry", core::ProblemKind::missing);
   }
   return visual;
 }
@@ -1101,7 +1142,7 @@ void add_artifact_reference(ParseAccumulator& accumulator,
   require_allowed_attributes(node, {"name"});
   UrdfCollisionIr collision;
   if (const auto* name = find_attribute(node, "name"); name != nullptr) {
-    validate_source_symbol(*name, "geometry role name");
+    validate_source_symbol(*name, attribute_path(node, "name"));
     collision.name = *name;
   }
   bool saw_origin = false;
@@ -1109,24 +1150,24 @@ void add_artifact_reference(ParseAccumulator& accumulator,
   for (const auto& child : node.children) {
     if (child.name == "origin") {
       if (saw_origin) {
-        fail("<collision> repeats <origin>");
+        fail(child_path(node, child), core::ProblemKind::duplicate);
       }
       saw_origin = true;
       collision.origin = parse_origin(child);
     } else if (child.name == "geometry") {
       if (saw_geometry) {
-        fail("<collision> repeats <geometry>");
+        fail(child_path(node, child), core::ProblemKind::duplicate);
       }
       saw_geometry = true;
       collision.geometry = parse_geometry(child, accumulator);
     } else if (child.name == "material") {
-      fail("URDF collision material is forbidden");
+      fail(child_path(node, child), core::ProblemKind::not_allowed);
     } else {
-      fail("unsupported child <" + child.name + "> in <collision>");
+      fail(child_path(node, child), core::ProblemKind::unsupported);
     }
   }
   if (!saw_geometry) {
-    fail("<collision> requires exactly one <geometry>");
+    fail(node.name + ".geometry", core::ProblemKind::missing);
   }
   return collision;
 }
@@ -1141,7 +1182,7 @@ void add_artifact_reference(ParseAccumulator& accumulator,
   for (const auto& child : node.children) {
     if (child.name == "inertial") {
       if (saw_inertial) {
-        fail("<link> repeats <inertial>");
+        fail("link[" + link.name + "].inertial", core::ProblemKind::duplicate);
       }
       saw_inertial = true;
       link.inertial = parse_inertial(child);
@@ -1150,7 +1191,8 @@ void add_artifact_reference(ParseAccumulator& accumulator,
     } else if (child.name == "collision") {
       link.collisions.push_back(parse_collision(child, accumulator));
     } else {
-      fail("unsupported child <" + child.name + "> in <link>");
+      fail("link[" + link.name + "]." + child.name,
+           core::ProblemKind::unsupported);
     }
   }
   return link;
@@ -1170,12 +1212,12 @@ void resolve_material_references(ParseAccumulator& accumulator) {
         continue;
       }
       if (!visual.material->name.has_value()) {
-        fail("empty inline URDF material must reference a named material");
+        fail("link[" + link.name + "].visual.material.name", core::ProblemKind::empty);
       }
       const auto found = definitions.find(*visual.material->name);
       if (found == definitions.end()) {
-        fail("URDF visual references unknown top-level material '" +
-             *visual.material->name + "'");
+        fail("link[" + link.name + "].visual.material[" + *visual.material->name + "]",
+             core::ProblemKind::unknown_reference);
       }
       visual.material->resolved_reference =
           UrdfResolvedMaterialReferenceIr{
@@ -1277,7 +1319,7 @@ void require_empty_scalar_element(
   require_no_text(node);
   require_allowed_attributes(node, allowed);
   if (!node.children.empty()) {
-    fail("<" + node.name + "> must be empty");
+    fail(node.name, core::ProblemKind::cardinality);
   }
 }
 
@@ -1287,6 +1329,7 @@ void require_empty_scalar_element(
   const auto type = parse_joint_type(*find_attribute(node, "type"));
   UrdfJointIr joint;
   joint.name = require_symbol_attribute(node, "name");
+  const std::string joint_path = "joint[" + joint.name + "]";
   joint.type = type;
   joint.coordinate_kind = coordinate_kind(type);
   if (has_axis_semantics(type)) {
@@ -1304,21 +1347,21 @@ void require_empty_scalar_element(
   for (const auto& child : node.children) {
     if (child.name == "origin") {
       if (saw_origin) {
-        fail("<joint> repeats <origin>");
+        fail(joint_path + ".origin", core::ProblemKind::duplicate);
       }
       saw_origin = true;
       joint.origin = parse_origin(child);
     } else if (child.name == "parent" || child.name == "child") {
       auto& seen = child.name == "parent" ? saw_parent : saw_child;
       if (seen) {
-        fail("<joint> repeats <" + child.name + ">");
+        fail(joint_path + "." + child.name, core::ProblemKind::duplicate);
       }
       seen = true;
       require_no_text(child);
       require_allowed_attributes(child, {"link"}, {"link"});
       const auto& link = require_symbol_attribute(child, "link");
       if (!child.children.empty()) {
-        fail("<" + child.name + "> must be empty");
+        fail(joint_path + "." + child.name, core::ProblemKind::cardinality);
       }
       if (child.name == "parent") {
         joint.parent_link_name = link;
@@ -1327,28 +1370,27 @@ void require_empty_scalar_element(
       }
     } else if (child.name == "axis") {
       if (saw_axis) {
-        fail("<joint> repeats <axis>");
+        fail(joint_path + ".axis", core::ProblemKind::duplicate);
       }
       if (!has_axis_semantics(type)) {
-        fail("<axis> is only valid for revolute, continuous, prismatic, or "
-             "planar joints");
+        fail(joint_path + ".axis", core::ProblemKind::not_allowed);
       }
       saw_axis = true;
       require_no_text(child);
       require_allowed_attributes(child, {"xyz"}, {"xyz"});
       if (!child.children.empty()) {
-        fail("<axis> must be empty");
+        fail(joint_path + ".axis", core::ProblemKind::cardinality);
       }
       const auto axis = numbers_as_array<3U>(child, "xyz");
       if (std::all_of(axis.begin(), axis.end(),
                       [](double value) { return value == 0.0; })) {
-        fail("URDF movable-joint axis must not be zero");
+        fail(joint_path + ".axis.xyz", core::ProblemKind::invalid_value);
       }
       joint.axis =
           UrdfAxisIr{true, std::optional<ModelSourceVector3>(axis), axis};
     } else if (child.name == "calibration") {
       if (saw_calibration) {
-        fail("<joint> repeats <calibration>");
+        fail(joint_path + ".calibration", core::ProblemKind::duplicate);
       }
       saw_calibration = true;
       require_empty_scalar_element(
@@ -1365,7 +1407,7 @@ void require_empty_scalar_element(
       joint.calibration = std::move(calibration);
     } else if (child.name == "dynamics") {
       if (saw_dynamics) {
-        fail("<joint> repeats <dynamics>");
+        fail(joint_path + ".dynamics", core::ProblemKind::duplicate);
       }
       saw_dynamics = true;
       require_empty_scalar_element(child, {"damping", "friction"});
@@ -1376,7 +1418,7 @@ void require_empty_scalar_element(
           parse_optional_scalar(child, "friction");
       if (!dynamics.authored_damping.has_value() &&
           !dynamics.authored_friction.has_value()) {
-        fail("<dynamics> requires damping or friction");
+        fail(joint_path + ".dynamics", core::ProblemKind::missing);
       }
       if (dynamics.authored_damping.has_value()) {
         dynamics.damping = *dynamics.authored_damping;
@@ -1385,12 +1427,15 @@ void require_empty_scalar_element(
         dynamics.friction = *dynamics.authored_friction;
       }
       if (dynamics.damping < 0.0 || dynamics.friction < 0.0) {
-        fail("URDF joint dynamics values must not be negative");
+        fail(joint_path +
+                 (dynamics.damping < 0.0 ? ".dynamics.damping"
+                                         : ".dynamics.friction"),
+             core::ProblemKind::out_of_range);
       }
       joint.dynamics = std::move(dynamics);
     } else if (child.name == "limit") {
       if (saw_limit) {
-        fail("<joint> repeats <limit>");
+        fail(joint_path + ".limit", core::ProblemKind::duplicate);
       }
       saw_limit = true;
       require_empty_scalar_element(
@@ -1401,7 +1446,8 @@ void require_empty_scalar_element(
       const auto effort = parse_optional_scalar(child, "effort");
       const auto velocity = parse_optional_scalar(child, "velocity");
       if (!effort.has_value() || !velocity.has_value()) {
-        fail("<limit> requires effort and velocity");
+        fail(joint_path + (effort.has_value() ? ".limit.velocity" : ".limit.effort"),
+             core::ProblemKind::missing);
       }
       if (limit.authored_lower.has_value()) {
         limit.lower = *limit.authored_lower;
@@ -1413,25 +1459,27 @@ void require_empty_scalar_element(
       limit.velocity = *velocity;
       limit.acceleration = parse_optional_scalar(child, "acceleration");
       if (limit.lower > limit.upper) {
-        fail("URDF joint lower limit exceeds its upper limit");
+        fail(joint_path + ".limit.lower", core::ProblemKind::out_of_range);
       }
       if (limit.effort < 0.0 || limit.velocity < 0.0) {
-        fail("URDF joint effort and velocity limits must not be negative");
+        fail(joint_path +
+                 (limit.effort < 0.0 ? ".limit.effort" : ".limit.velocity"),
+             core::ProblemKind::out_of_range);
       }
       if (limit.acceleration.has_value() && *limit.acceleration <= 0.0) {
-        fail("URDF joint acceleration limit must be positive");
+        fail(joint_path + ".limit.acceleration", core::ProblemKind::out_of_range);
       }
       joint.limit = std::move(limit);
     } else if (child.name == "mimic") {
       if (saw_mimic) {
-        fail("<joint> repeats <mimic>");
+        fail(joint_path + ".mimic", core::ProblemKind::duplicate);
       }
       saw_mimic = true;
       require_no_text(child);
       require_allowed_attributes(child, {"joint", "multiplier", "offset"},
                                  {"joint"});
       if (!child.children.empty()) {
-        fail("<mimic> must be empty");
+        fail(joint_path + ".mimic", core::ProblemKind::cardinality);
       }
       UrdfMimicIr mimic;
       mimic.joint_name = require_symbol_attribute(child, "joint");
@@ -1447,7 +1495,7 @@ void require_empty_scalar_element(
       joint.mimic = std::move(mimic);
     } else if (child.name == "safety_controller") {
       if (saw_safety) {
-        fail("<joint> repeats <safety_controller>");
+        fail(joint_path + ".safety_controller", core::ProblemKind::duplicate);
       }
       saw_safety = true;
       require_empty_scalar_element(
@@ -1464,7 +1512,7 @@ void require_empty_scalar_element(
       const auto k_velocity =
           parse_optional_scalar(child, "k_velocity");
       if (!k_velocity.has_value()) {
-        fail("<safety_controller> requires k_velocity");
+        fail(joint_path + ".safety_controller.k_velocity", core::ProblemKind::missing);
       }
       if (safety.authored_soft_lower_limit.has_value()) {
         safety.soft_lower_limit =
@@ -1479,23 +1527,28 @@ void require_empty_scalar_element(
       }
       safety.k_velocity = *k_velocity;
       if (safety.soft_lower_limit > safety.soft_upper_limit) {
-        fail("URDF safety-controller lower limit exceeds its upper limit");
+        fail(joint_path + ".safety_controller.soft_lower_limit",
+             core::ProblemKind::out_of_range);
       }
       if (safety.k_position < 0.0 || safety.k_velocity < 0.0) {
-        fail("URDF safety-controller gains must not be negative");
+        fail(joint_path + (safety.k_position < 0.0
+                               ? ".safety_controller.k_position"
+                               : ".safety_controller.k_velocity"),
+             core::ProblemKind::out_of_range);
       }
       joint.safety_controller = std::move(safety);
     } else {
-      fail("unsupported child <" + child.name + "> in <joint>");
+      fail(joint_path + "." + child.name, core::ProblemKind::unsupported);
     }
   }
   if (!saw_parent || !saw_child) {
-    fail("<joint> requires exactly one <parent> and <child>");
+    fail(joint_path + (saw_parent ? ".child" : ".parent"),
+         core::ProblemKind::missing);
   }
   if ((type == UrdfJointType::kRevolute ||
        type == UrdfJointType::kPrismatic) &&
       !joint.limit.has_value()) {
-    fail("URDF revolute and prismatic joints require <limit>");
+    fail(joint_path + ".limit", core::ProblemKind::missing);
   }
   return joint;
 }
@@ -1503,39 +1556,43 @@ void require_empty_scalar_element(
 void validate_urdf_semantics(ParseAccumulator& accumulator) {
   auto& ir = accumulator.urdf;
   if (ir.version_major != 1U || ir.version_minor > 2U) {
-    fail("unsupported URDF version; supported versions are 1.0 through 1.2");
+    fail("robot.version", core::ProblemKind::version_unsupported);
   }
-  if (ir.version_minor < 2U &&
-      std::any_of(ir.joints.begin(), ir.joints.end(), [](const auto& joint) {
-        return joint.limit.has_value() &&
-               joint.limit->acceleration.has_value();
-      })) {
-    fail("URDF joint acceleration limits require URDF version 1.2");
+  if (ir.version_minor < 2U) {
+    const auto accelerated = std::find_if(
+        ir.joints.begin(), ir.joints.end(), [](const auto& joint) {
+          return joint.limit.has_value() &&
+                 joint.limit->acceleration.has_value();
+        });
+    if (accelerated != ir.joints.end()) {
+      fail("joint[" + accelerated->name + "].limit.acceleration",
+           core::ProblemKind::version_unsupported);
+    }
   }
   std::unordered_set<std::string> links;
   for (const auto& link : ir.links) {
     if (!links.emplace(link.name).second) {
-      fail("URDF contains duplicate link name '" + link.name + "'");
+      fail("link[" + link.name + "]", core::ProblemKind::duplicate);
     }
     std::unordered_set<std::string> visual_names;
     for (const auto& visual : link.visuals) {
       if (visual.name.has_value() &&
           !visual_names.emplace(*visual.name).second) {
-        fail("URDF link '" + link.name +
-             "' contains a duplicate visual name");
+        fail("link[" + link.name + "].visual[" + *visual.name + "]",
+             core::ProblemKind::duplicate);
       }
     }
     std::unordered_set<std::string> collision_names;
     for (const auto& collision : link.collisions) {
       if (collision.name.has_value() &&
           !collision_names.emplace(*collision.name).second) {
-        fail("URDF link '" + link.name +
-             "' contains a duplicate collision name");
+        fail("link[" + link.name + "].collision[" + *collision.name + "]",
+             core::ProblemKind::duplicate);
       }
     }
   }
   if (links.empty()) {
-    fail("URDF must declare at least one link");
+    fail("link", core::ProblemKind::empty);
   }
 
   std::unordered_set<std::string> joints;
@@ -1543,20 +1600,21 @@ void validate_urdf_semantics(ParseAccumulator& accumulator) {
   std::unordered_map<std::string, std::vector<std::string>> children_by_parent;
   for (const auto& joint : ir.joints) {
     if (!joints.emplace(joint.name).second) {
-      fail("URDF contains duplicate joint name '" + joint.name + "'");
+      fail("joint[" + joint.name + "]", core::ProblemKind::duplicate);
     }
     if (!links.contains(joint.parent_link_name) ||
         !links.contains(joint.child_link_name)) {
-      fail("URDF joint '" + joint.name + "' references an unknown link");
+      fail("joint[" + joint.name + "]" +
+               (links.contains(joint.parent_link_name) ? ".child" : ".parent"),
+           core::ProblemKind::unknown_reference);
     }
     if (joint.parent_link_name == joint.child_link_name) {
-      fail("URDF joint '" + joint.name + "' is self-referential");
+      fail("joint[" + joint.name + "].child", core::ProblemKind::graph_shape);
     }
     if (!parent_by_child
              .emplace(joint.child_link_name, joint.parent_link_name)
              .second) {
-      fail("URDF link '" + joint.child_link_name +
-           "' has more than one parent joint");
+      fail("link[" + joint.child_link_name + "]", core::ProblemKind::graph_shape);
     }
     children_by_parent[joint.parent_link_name].push_back(
         joint.child_link_name);
@@ -1564,11 +1622,12 @@ void validate_urdf_semantics(ParseAccumulator& accumulator) {
   for (const auto& joint : ir.joints) {
     if (joint.mimic.has_value()) {
       if (!joints.contains(joint.mimic->joint_name)) {
-        fail("URDF joint '" + joint.name +
-             "' mimics an unknown joint");
+        fail("joint[" + joint.name + "].mimic.joint",
+             core::ProblemKind::unknown_reference);
       }
       if (joint.mimic->joint_name == joint.name) {
-        fail("URDF joint '" + joint.name + "' mimics itself");
+        fail("joint[" + joint.name + "].mimic.joint",
+             core::ProblemKind::graph_shape);
       }
     }
   }
@@ -1580,7 +1639,7 @@ void validate_urdf_semantics(ParseAccumulator& accumulator) {
     }
   }
   if (roots.size() != 1U) {
-    fail("URDF link graph must have exactly one root");
+    fail("link", core::ProblemKind::graph_shape);
   }
   accumulator.root_link_name = roots.front();
   std::unordered_set<std::string> visited;
@@ -1589,7 +1648,7 @@ void validate_urdf_semantics(ParseAccumulator& accumulator) {
     auto current = std::move(pending.back());
     pending.pop_back();
     if (!visited.emplace(current).second) {
-      fail("URDF link graph contains a cycle");
+      fail("link[" + current + "]", core::ProblemKind::graph_shape);
     }
     const auto children = children_by_parent.find(current);
     if (children != children_by_parent.end()) {
@@ -1598,7 +1657,7 @@ void validate_urdf_semantics(ParseAccumulator& accumulator) {
     }
   }
   if (visited.size() != links.size()) {
-    fail("URDF link graph is disconnected or cyclic");
+    fail("link", core::ProblemKind::graph_shape);
   }
 
   std::unordered_map<std::string, const UrdfJointIr*> joint_by_name;
@@ -1618,7 +1677,7 @@ void validate_urdf_semantics(ParseAccumulator& accumulator) {
     while (true) {
       auto& state = mimic_visit[current->name];
       if (state == Visit::kVisiting) {
-        fail("URDF mimic relation contains a cycle");
+        fail("joint[" + current->name + "].mimic", core::ProblemKind::graph_shape);
       }
       if (state == Visit::kVisited) {
         break;
@@ -1632,7 +1691,7 @@ void validate_urdf_semantics(ParseAccumulator& accumulator) {
       if ((current->coordinate_kind != UrdfCoordinateKind::kAngular &&
            current->coordinate_kind != UrdfCoordinateKind::kLinear) ||
           target->coordinate_kind != current->coordinate_kind) {
-        fail("URDF mimic relation crosses incompatible coordinate kinds");
+        fail("joint[" + current->name + "].mimic.joint", core::ProblemKind::mismatch);
       }
       current = target;
     }
@@ -1642,10 +1701,22 @@ void validate_urdf_semantics(ParseAccumulator& accumulator) {
   }
 }
 
+// Parses one document's tree, its problems located inside `document`
+// ("urdf", "srdf").
+void parse_document(const XmlNode& root, std::string_view document,
+                    void (*parse)(const XmlNode&, ParseAccumulator&),
+                    ParseAccumulator& accumulator) {
+  try {
+    parse(root, accumulator);
+  } catch (const core::ProblemError& error) {
+    throw error.Within(document);
+  }
+}
+
 void parse_urdf(const XmlNode& root, ParseAccumulator& accumulator) {
   require_no_text(root);
   if (root.name != "robot") {
-    fail("URDF root element must be <robot>");
+    fail(root.name, core::ProblemKind::graph_shape);
   }
   require_allowed_attributes(root, {"name", "version"}, {"name"});
   accumulator.urdf.robot_name = require_symbol_attribute(root, "name");
@@ -1656,7 +1727,7 @@ void parse_urdf(const XmlNode& root, ParseAccumulator& accumulator) {
     } else if (*version == "1.2") {
       accumulator.urdf.version_minor = 2U;
     } else if (*version != "1.0") {
-      fail("unsupported URDF version; supported versions are 1.0 through 1.2");
+      fail("robot.version", core::ProblemKind::version_unsupported);
     }
   }
   for (const auto& child : root.children) {
@@ -1668,13 +1739,12 @@ void parse_urdf(const XmlNode& root, ParseAccumulator& accumulator) {
       accumulator.urdf.materials.push_back(
           parse_material(child, accumulator, true));
     } else {
-      fail("unsupported top-level URDF element <" + child.name + ">");
+      fail(child_path(root, child), core::ProblemKind::unsupported);
     }
   }
   for (const auto& material : accumulator.referenced_materials) {
     if (!accumulator.top_level_materials.contains(material)) {
-      fail("URDF visual references unknown top-level material '" + material +
-           "'");
+      fail("material[" + material + "]", core::ProblemKind::unknown_reference);
     }
   }
   resolve_material_references(accumulator);
@@ -1776,12 +1846,12 @@ void canonicalize_srdf_document(SrdfDocumentIr& document) {
 void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
   require_no_text(root);
   if (root.name != "robot") {
-    fail("SRDF root element must be <robot>");
+    fail(root.name, core::ProblemKind::graph_shape);
   }
   require_allowed_attributes(root, {"name"}, {"name"});
   const auto& robot_name = require_symbol_attribute(root, "name");
   if (robot_name != accumulator.urdf.robot_name) {
-    fail("SRDF robot name does not match the URDF robot name");
+    fail("robot.name", core::ProblemKind::mismatch);
   }
   SrdfDocumentIr document;
   document.robot_name = robot_name;
@@ -1802,7 +1872,7 @@ void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
   for (const auto& node : root.children) {
     require_no_text(node);
     if (node.name == "virtual_joint") {
-      fail("SRDF <virtual_joint> is forbidden: cell placement owns roots");
+      fail(child_path(root, node), core::ProblemKind::not_allowed);
     }
     if (node.name == "group") {
       require_allowed_attributes(node, {"name"}, {"name"});
@@ -1811,7 +1881,8 @@ void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
       for (const auto& child : node.children) {
         require_no_text(child);
         if (!child.children.empty()) {
-          fail("SRDF group members must be empty");
+          fail("group[" + group.name + "]." + child.name,
+               core::ProblemKind::cardinality);
         }
         if (child.name == "link") {
           require_allowed_attributes(child, {"name"}, {"name"});
@@ -1832,7 +1903,8 @@ void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
           group.members.emplace_back(SrdfSubgroupMemberIr{
               require_symbol_attribute(child, "name")});
         } else {
-          fail("unsupported SRDF group member <" + child.name + ">");
+          fail("group[" + group.name + "]." + child.name,
+               core::ProblemKind::unsupported);
         }
       }
       document.groups.push_back(std::move(group));
@@ -1845,12 +1917,15 @@ void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
       for (const auto& child : node.children) {
         require_no_text(child);
         if (child.name != "joint" || !child.children.empty()) {
-          fail("<group_state> supports only empty <joint> children");
+          fail("group_state[" + state.name + "]." + child.name,
+               child.name != "joint" ? core::ProblemKind::unsupported
+                                     : core::ProblemKind::cardinality);
         }
         require_allowed_attributes(child, {"name", "value"},
                                    {"name", "value"});
         const auto values =
-            parse_numbers(*find_attribute(child, "value"), 1U, 1U, "value");
+            parse_numbers(*find_attribute(child, "value"), 1U, 1U,
+                          attribute_path(child, "value"));
         state.joints.push_back(SrdfGroupStateJointIr{
             require_symbol_attribute(child, "name"), values.front()});
       }
@@ -1860,7 +1935,7 @@ void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
           node, {"name", "parent_link", "group", "parent_group"},
           {"name", "parent_link", "group"});
       if (!node.children.empty()) {
-        fail("<end_effector> must be empty");
+        fail(node.name, core::ProblemKind::cardinality);
       }
       SrdfEndEffectorIr end_effector{
           require_symbol_attribute(node, "name"),
@@ -1868,14 +1943,15 @@ void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
           require_symbol_attribute(node, "group"), std::nullopt};
       if (const auto* parent_group = find_attribute(node, "parent_group");
           parent_group != nullptr) {
-        validate_source_symbol(*parent_group, "parent_group");
+        validate_source_symbol(*parent_group,
+                               attribute_path(node, "parent_group"));
         end_effector.parent_group_name = *parent_group;
       }
       document.end_effectors.push_back(std::move(end_effector));
     } else if (node.name == "passive_joint") {
       require_allowed_attributes(node, {"name"}, {"name"});
       if (!node.children.empty()) {
-        fail("<passive_joint> must be empty");
+        fail(node.name, core::ProblemKind::cardinality);
       }
       document.passive_joint_names.push_back(
           require_symbol_attribute(node, "name"));
@@ -1883,7 +1959,7 @@ void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
       require_allowed_attributes(node, {"link1", "link2", "reason"},
                                  {"link1", "link2"});
       if (!node.children.empty()) {
-        fail("<disable_collisions> must be empty");
+        fail(node.name, core::ProblemKind::cardinality);
       }
       SrdfDisabledCollisionIr disabled{
           require_symbol_attribute(node, "link1"),
@@ -1891,16 +1967,16 @@ void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
       if (const auto* reason = find_attribute(node, "reason");
           reason != nullptr) {
         if (reason->size() > core::kMaxModelAssetLogicalUriBytes) {
-          fail("SRDF disabled-collision reason exceeds the text bound");
+          fail(attribute_path(node, "reason"), core::ProblemKind::too_large);
         }
         if (!is_utf8_nfc(*reason)) {
-          fail("SRDF disabled-collision reason must be valid NFC UTF-8");
+          fail(attribute_path(node, "reason"), core::ProblemKind::invalid_identifier);
         }
         disabled.reason = *reason;
       }
       document.disabled_collisions.push_back(std::move(disabled));
     } else {
-      fail("unsupported top-level SRDF element <" + node.name + ">");
+      fail(child_path(root, node), core::ProblemKind::unsupported);
     }
   }
 
@@ -1909,7 +1985,7 @@ void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
   std::unordered_set<std::string> groups;
   for (const auto& group : document.groups) {
     if (!groups.emplace(group.name).second) {
-      fail("SRDF contains duplicate group name '" + group.name + "'");
+      fail("group[" + group.name + "]", core::ProblemKind::duplicate);
     }
   }
   for (const auto& group : document.groups) {
@@ -1923,16 +1999,20 @@ void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
           link != nullptr) {
         if (!links.contains(link->link_name) ||
             !direct_links.emplace(link->link_name).second) {
-          fail("SRDF group '" + group.name +
-               "' references an unknown or duplicate direct link");
+          fail("group[" + group.name + "].link[" + link->link_name + "]",
+               links.contains(link->link_name)
+                   ? core::ProblemKind::duplicate
+                   : core::ProblemKind::unknown_reference);
         }
       } else if (const auto* joint =
                      std::get_if<SrdfJointGroupMemberIr>(&member);
                  joint != nullptr) {
         if (!joints.contains(joint->joint_name) ||
             !direct_joints.emplace(joint->joint_name).second) {
-          fail("SRDF group '" + group.name +
-               "' references an unknown or duplicate direct joint");
+          fail("group[" + group.name + "].joint[" + joint->joint_name + "]",
+               joints.contains(joint->joint_name)
+                   ? core::ProblemKind::duplicate
+                   : core::ProblemKind::unknown_reference);
         }
       } else if (const auto* chain =
                      std::get_if<SrdfChainGroupMemberIr>(&member);
@@ -1945,15 +2025,26 @@ void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
             !direct_chains
                  .emplace(chain->base_link_name, chain->tip_link_name)
                  .second) {
-          fail("SRDF group '" + group.name +
-               "' contains an invalid or duplicate directed chain");
+          const bool known = links.contains(chain->base_link_name) &&
+                             links.contains(chain->tip_link_name);
+          const bool directed =
+              known && chain->base_link_name != chain->tip_link_name &&
+              link_is_ancestor(chain->base_link_name, chain->tip_link_name,
+                               link_intervals);
+          fail("group[" + group.name + "].chain[" + chain->base_link_name +
+                   "," + chain->tip_link_name + "]",
+               !known      ? core::ProblemKind::unknown_reference
+               : !directed ? core::ProblemKind::graph_shape
+                           : core::ProblemKind::duplicate);
         }
       } else {
         const auto& subgroup = std::get<SrdfSubgroupMemberIr>(member);
         if (!groups.contains(subgroup.group_name) ||
             !direct_subgroups.emplace(subgroup.group_name).second) {
-          fail("SRDF group '" + group.name +
-               "' references an unknown or duplicate subgroup");
+          fail("group[" + group.name + "].group[" + subgroup.group_name + "]",
+               groups.contains(subgroup.group_name)
+                   ? core::ProblemKind::duplicate
+                   : core::ProblemKind::unknown_reference);
         }
       }
     }
@@ -1999,7 +2090,8 @@ void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
       const auto child = group_by_name.at(subgroup_name);
       auto& child_state = group_visit[subgroup_name];
       if (child_state == Visit::kVisiting) {
-        fail("SRDF subgroup relation contains a cycle");
+        fail("group[" + frame.group->name + "].group[" + subgroup_name + "]",
+             core::ProblemKind::graph_shape);
       }
       if (child_state == Visit::kUnvisited) {
         child_state = Visit::kVisiting;
@@ -2015,20 +2107,25 @@ void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
   }
   for (const auto& state : document.group_states) {
     if (!groups.contains(state.group_name)) {
-      fail("SRDF group_state references an unknown group");
+      fail("group_state[" + state.name + "].group",
+           core::ProblemKind::unknown_reference);
     }
     if (!state_names.emplace(state.group_name, state.name).second) {
-      fail("SRDF contains a duplicate group_state name within one group");
+      fail("group_state[" + state.name + "]", core::ProblemKind::duplicate);
     }
     std::unordered_set<std::string> state_joints;
     for (const auto& joint : state.joints) {
       if (!joints.contains(joint.joint_name) ||
           !state_joints.emplace(joint.joint_name).second) {
-        fail("SRDF group_state contains an unknown or duplicate joint");
+        fail("group_state[" + state.name + "].joint[" + joint.joint_name + "]",
+             joints.contains(joint.joint_name)
+                 ? core::ProblemKind::duplicate
+                 : core::ProblemKind::unknown_reference);
       }
       const auto kind = coordinate_by_joint.at(joint.joint_name);
       if (!is_scalar_coordinate(kind)) {
-        fail("SRDF group_state cannot assign a non-scalar joint");
+        fail("group_state[" + state.name + "].joint[" + joint.joint_name + "]",
+             core::ProblemKind::unsupported);
       }
     }
   }
@@ -2039,13 +2136,26 @@ void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
         (end_effector.parent_group_name.has_value() &&
          !groups.contains(*end_effector.parent_group_name)) ||
         !end_effector_names.emplace(end_effector.name).second) {
-      fail("SRDF end_effector references an unknown link or group");
+      const auto path = "end_effector[" + end_effector.name + "]";
+      if (!links.contains(end_effector.parent_link_name)) {
+        fail(path + ".parent_link", core::ProblemKind::unknown_reference);
+      }
+      if (!groups.contains(end_effector.group_name)) {
+        fail(path + ".group", core::ProblemKind::unknown_reference);
+      }
+      if (end_effector.parent_group_name.has_value() &&
+          !groups.contains(*end_effector.parent_group_name)) {
+        fail(path + ".parent_group", core::ProblemKind::unknown_reference);
+      }
+      fail(path, core::ProblemKind::duplicate);
     }
   }
   std::unordered_set<std::string> passive_joints;
   for (const auto& joint : document.passive_joint_names) {
     if (!joints.contains(joint) || !passive_joints.emplace(joint).second) {
-      fail("SRDF passive_joint is unknown or duplicated");
+      fail("passive_joint[" + joint + "]", joints.contains(joint)
+                                                ? core::ProblemKind::duplicate
+                                                : core::ProblemKind::unknown_reference);
     }
   }
   std::set<std::pair<std::string, std::string>> disabled_pairs;
@@ -2053,13 +2163,20 @@ void parse_srdf(const XmlNode& root, ParseAccumulator& accumulator) {
     if (!links.contains(disabled.first_link_name) ||
         !links.contains(disabled.second_link_name) ||
         disabled.first_link_name == disabled.second_link_name) {
-      fail("SRDF disable_collisions references an invalid link pair");
+      fail("disable_collisions[" + disabled.first_link_name + "," +
+               disabled.second_link_name + "]",
+           disabled.first_link_name == disabled.second_link_name &&
+                   links.contains(disabled.first_link_name)
+               ? core::ProblemKind::invalid_value
+               : core::ProblemKind::unknown_reference);
     }
     if (!disabled_pairs
              .emplace(disabled.first_link_name,
                       disabled.second_link_name)
              .second) {
-      fail("SRDF contains a duplicate disabled-collision link pair");
+      fail("disable_collisions[" + disabled.first_link_name + "," +
+               disabled.second_link_name + "]",
+           core::ProblemKind::duplicate);
     }
   }
   accumulator.group_expansion_postorder = std::move(expansion_postorder);
@@ -2114,14 +2231,17 @@ using ParentJointByChildIndex =
 
 [[nodiscard]] UrdfChainPath resolve_chain_path(
     const ParentJointByChildIndex& parent_joint_by_child,
-    std::string_view base_link, std::string_view tip_link) {
+    std::string_view group_name, std::string_view base_link,
+    std::string_view tip_link) {
   UrdfChainPath path;
   std::string current(tip_link);
   path.link_names.push_back(current);
   while (current != base_link) {
     const auto parent = parent_joint_by_child.find(current);
     if (parent == parent_joint_by_child.end()) {
-      fail("SRDF chain path cannot be resolved through the URDF tree");
+      fail("srdf.group[" + std::string(group_name) + "].chain[" +
+               std::string(base_link) + "," + std::string(tip_link) + "]",
+           core::ProblemKind::graph_shape);
     }
     path.joint_names.push_back(parent->second->name);
     current = parent->second->parent_link_name;
@@ -2134,10 +2254,11 @@ using ParentJointByChildIndex =
 
 class SrdfSemanticBudget final {
  public:
-  void consume(std::size_t count, std::string_view operation) {
+  // The expanded rows of every SRDF group together: the bound is on the
+  // groups as a whole.
+  void consume(std::size_t count) {
     if (count > kMaxModelSourceExpandedSrdfSemanticRows - used_) {
-      fail("expanded SRDF semantics exceed the aggregate row bound while " +
-           std::string(operation));
+      fail("srdf.group", core::ProblemKind::too_large);
     }
     used_ += count;
   }
@@ -2165,7 +2286,7 @@ void add_expanded_occurrence(
   const auto found = member_index.find(std::string(symbol));
   std::size_t index = 0U;
   if (found == member_index.end()) {
-    budget.consume(1U, "retaining an expanded member");
+    budget.consume(1U);
     index = members.size();
     members.push_back(SrdfExpandedMemberIr{std::string(symbol), {}});
     member_index.emplace(members.back().name, index);
@@ -2179,7 +2300,7 @@ void add_expanded_occurrence(
     ModelSourceSemanticIndex& index,
     SrdfExpansionProvenanceNodeIr provenance,
     SrdfSemanticBudget& budget) {
-  budget.consume(1U, "retaining expansion provenance");
+  budget.consume(1U);
   const auto result = index.group_expansion_provenance.size();
   index.group_expansion_provenance.push_back(std::move(provenance));
   return result;
@@ -2297,7 +2418,7 @@ void add_expanded_occurrence(
                      std::get_if<SrdfChainGroupMemberIr>(&member);
                  chain != nullptr) {
         const auto path = resolve_chain_path(
-            parent_joint_by_child, chain->base_link_name,
+            parent_joint_by_child, group.name, chain->base_link_name,
             chain->tip_link_name);
         for (const auto& link : path.link_names) {
           add_direct(link, ExpansionMemberKind::kLink,
@@ -2372,11 +2493,15 @@ void add_expanded_occurrence(
     }
     for (const auto& joint : state.joints) {
       if (!expanded_joints.contains(joint.joint_name)) {
-        fail("SRDF group_state assigns a joint outside its expanded group");
+        fail("srdf.group_state[" + state.name + "].joint[" +
+                 joint.joint_name + "]",
+             core::ProblemKind::out_of_range);
       }
       const auto kind = coordinate_by_joint.at(joint.joint_name);
       if (!is_scalar_coordinate(kind)) {
-        fail("SRDF group_state cannot assign a non-scalar joint");
+        fail("srdf.group_state[" + state.name + "].joint[" +
+                 joint.joint_name + "]",
+             core::ProblemKind::unsupported);
       }
     }
   }
@@ -2392,7 +2517,8 @@ void add_expanded_occurrence(
           return link.name == end_effector.parent_link_name;
         });
     if (!parent_contains_link) {
-      fail("SRDF end_effector parent link is outside its parent group");
+      fail("srdf.end_effector[" + end_effector.name + "].parent_link",
+           core::ProblemKind::out_of_range);
     }
   }
   return index;
@@ -2424,41 +2550,47 @@ void validate_declared_bindings(const core::ModelAssetDTO& asset,
       });
   if (root_binding == asset.frame_role_bindings.end() ||
       root_binding->source_link_name != index.root_link_name) {
-    fail("model root frame role does not resolve to the unique URDF root");
+    fail("root_frame_role_id", core::ProblemKind::graph_shape);
   }
   for (const auto& binding : asset.frame_role_bindings) {
     if (!links.contains(binding.source_link_name)) {
       // An offset frame's parent is a source link, never another offset
       // frame (no chaining): generated links are not source links.
-      fail(binding.pose_in_source_link.has_value()
-               ? "tcp_parent_unknown: offset frame role '" +
-                     binding.frame_role_id.value() +
-                     "' names no URDF link as its parent"
-               : std::string("model frame role references an unknown URDF "
-                             "link"));
+      if (binding.pose_in_source_link.has_value()) {
+        throw core::TypedError(core::MakeError("tcp_parent_unknown"));
+      }
+      fail("frame_role_bindings[" + binding.frame_role_id.value() +
+               "].source_link_name",
+           core::ProblemKind::unknown_reference);
     }
     if (binding.pose_in_source_link.has_value() &&
         links.contains(binding.frame_role_id.value())) {
-      fail("tcp_name_duplicate: offset frame role '" +
-           binding.frame_role_id.value() + "' names an existing URDF link");
+      throw core::TypedError(core::MakeError("tcp_name_duplicate"));
     }
   }
   for (const auto& binding : asset.model_group_role_bindings) {
     if (!groups.contains(binding.source_group_name)) {
-      fail("model group role references an unknown SRDF group");
+      fail("model_group_role_bindings[" + binding.model_group_role_id.value() +
+               "].source_group_name",
+           core::ProblemKind::unknown_reference);
     }
   }
   for (const auto& binding : asset.resource_role_bindings) {
     for (const auto& joint : binding.source_joint_names) {
       if (!joints.contains(joint)) {
-        fail("model resource role references an unknown URDF joint");
+        fail("resource_role_bindings[" + binding.resource_role_id.value() +
+                 "].source_joint_names[" + joint + "]",
+             core::ProblemKind::unknown_reference);
       }
     }
   }
   for (const auto& binding : asset.collision_body_role_bindings) {
     for (const auto& link : binding.source_link_names) {
       if (!links.contains(link)) {
-        fail("model collision-body role references an unknown URDF link");
+        fail("collision_body_role_bindings[" +
+                 binding.collision_body_role_id.value() +
+                 "].source_link_names[" + link + "]",
+             core::ProblemKind::unknown_reference);
       }
     }
   }
@@ -2497,7 +2629,7 @@ void validate_declared_bindings(const core::ModelAssetDTO& asset,
 
 [[nodiscard]] std::string format_round_trip_double(double value) {
   if (!std::isfinite(value)) {
-    fail("typed model source contains a non-finite number");
+    fail("model_source", core::ProblemKind::not_finite);
   }
   if (value == 0.0) {
     return "0";
@@ -2507,7 +2639,7 @@ void validate_declared_bindings(const core::ModelAssetDTO& asset,
       buffer.data(), buffer.data() + buffer.size(), value,
       std::chars_format::general);
   if (result.ec != std::errc{}) {
-    fail("could not emit a typed model-source number");
+    fail("model_source", core::ProblemKind::too_large);
   }
   return std::string(buffer.data(), result.ptr);
 }
@@ -2703,7 +2835,7 @@ void emit_collision(std::string& output,
     case UrdfJointType::kPlanar:
       return "planar";
   }
-  fail("typed model source contains an unsupported joint type");
+  fail("joint.type", core::ProblemKind::unsupported);
 }
 
 template <typename Record>
@@ -2863,7 +2995,7 @@ void emit_joint(std::string& output, const UrdfJointIr& joint) {
   }
   output.append("</robot>");
   if (output.size() > kMaxModelSourceXmlEntrypointBytes) {
-    fail("canonical URDF exceeds the compiler-owned byte bound");
+    fail("urdf", core::ProblemKind::too_large);
   }
   return output;
 }
@@ -2997,7 +3129,7 @@ void emit_joint(std::string& output, const UrdfJointIr& joint) {
   }
   output.append("</robot>");
   if (output.size() > kMaxModelSourceXmlEntrypointBytes) {
-    fail("canonical SRDF exceeds the compiler-owned byte bound");
+    fail("srdf", core::ProblemKind::too_large);
   }
   return output;
 }
@@ -3019,7 +3151,7 @@ ModelSourceRetrievalPlan preflight_model_source_declaration(
   const auto& asset = qualified_asset.value();
   const auto& declared = asset.expanded_source.artifacts;
   if (declared.size() > core::kMaxModelAssetCollectionItems) {
-    fail("model source artifact count exceeds the compiler bound");
+    fail("expanded_source.artifacts", core::ProblemKind::too_large);
   }
 
   std::unordered_set<std::string> declared_uris;
@@ -3027,8 +3159,10 @@ ModelSourceRetrievalPlan preflight_model_source_declaration(
   rows.reserve(declared.size());
   std::uint64_t declared_total = 0U;
   for (const auto& artifact : declared) {
+    const auto declared_path =
+        "expanded_source.artifacts[" + artifact.logical_uri + "]";
     if (!declared_uris.emplace(artifact.logical_uri).second) {
-      fail("model source declaration contains a duplicate logical URI");
+      fail(declared_path, core::ProblemKind::duplicate);
     }
     ModelSourceArtifactKind artifact_kind;
     if (artifact.logical_uri == asset.expanded_source.urdf_logical_uri) {
@@ -3040,7 +3174,7 @@ ModelSourceRetrievalPlan preflight_model_source_declaration(
     } else {
       const auto opaque_kind = opaque_artifact_kind(artifact.media_type);
       if (!opaque_kind.has_value()) {
-        fail("model source dependency has an unsupported media type");
+        fail(declared_path + ".media_type", core::ProblemKind::unsupported);
       }
       artifact_kind = *opaque_kind;
     }
@@ -3051,23 +3185,26 @@ ModelSourceRetrievalPlan preflight_model_source_declaration(
       const auto* contract =
           detail::find_model_source_media_contract(artifact_kind);
       if (contract == nullptr ||
-          artifact.media_type != contract->media_type ||
-          artifact.byte_size > kMaxModelSourceXmlEntrypointBytes) {
-        fail("model source XML entrypoint has an unsupported type or size");
+          artifact.media_type != contract->media_type) {
+        fail(declared_path + ".media_type", core::ProblemKind::unsupported);
+      }
+      if (artifact.byte_size > kMaxModelSourceXmlEntrypointBytes) {
+        fail(declared_path + ".byte_size", core::ProblemKind::too_large);
       }
     } else if (artifact.byte_size >
                kMaxModelSourceOpaqueArtifactBytes) {
-      fail("model source dependency has an unsupported type or size");
+      fail(declared_path + ".byte_size", core::ProblemKind::too_large);
     }
     if (artifact.byte_size > kMaxModelSourceClosureBytes - declared_total) {
-      fail("model source closure exceeds the compiler-owned byte bound");
+      fail("expanded_source.artifacts", core::ProblemKind::too_large);
     }
     declared_total += artifact.byte_size;
     rows.push_back(ModelSourceRetrievalPlanRow{
         artifact.logical_uri, artifact.media_type, artifact.byte_size,
         artifact.content_digest,
         core::ContentAddressedStoreKey(
-            store_key_for_digest(artifact.content_digest)),
+            store_key_for_digest(artifact.content_digest,
+                                 declared_path + ".content_digest")),
         artifact_kind});
   }
   sort_by(rows, [](const ModelSourceRetrievalPlanRow& row)
@@ -3083,7 +3220,7 @@ SourceVerifiedModelAsset verify_model_source_closure(
   const auto& asset = qualified_asset.value();
   const auto& declared = retrieval_plan.artifacts();
   if (resolved_artifacts.size() != declared.size()) {
-    fail("resolved model source must contain exactly the declared artifacts");
+    fail("resolved_artifacts", core::ProblemKind::cardinality);
   }
 
   std::unordered_map<std::string, const ModelSourceRetrievalPlanRow*>
@@ -3097,28 +3234,30 @@ SourceVerifiedModelAsset verify_model_source_closure(
   verified.reserve(resolved_artifacts.size());
   XmlBudget collada_xml_budget;
   for (const auto& candidate : resolved_artifacts) {
+    const auto resolved_path =
+        "resolved_artifacts[" + candidate.logical_uri + "]";
     const auto declaration = declared_by_uri.find(candidate.logical_uri);
     if (declaration == declared_by_uri.end()) {
-      fail("resolved model source contains an undeclared logical URI");
+      fail(resolved_path, core::ProblemKind::unknown_reference);
     }
     if (bytes_by_uri.contains(candidate.logical_uri)) {
-      fail("resolved model source contains a duplicate logical URI");
+      fail(resolved_path, core::ProblemKind::duplicate);
     }
     const auto& expected = *declaration->second;
     if (candidate.resolved_store_key != expected.expected_store_key) {
-      fail("resolved model source store key does not match its digest");
+      fail(resolved_path + ".resolved_store_key", core::ProblemKind::mismatch);
     }
     if (candidate.stored_bytes.size() != expected.byte_size) {
-      fail("resolved model source byte size does not match its declaration");
+      fail(resolved_path + ".stored_bytes", core::ProblemKind::mismatch);
     }
     if (sha256_digest(candidate.stored_bytes) !=
         expected.content_digest.value()) {
-      fail("resolved model source bytes do not match their digest");
+      fail(resolved_path + ".stored_bytes", core::ProblemKind::integrity_failed);
     }
     if (expected.artifact_kind ==
         ModelSourceArtifactKind::kColladaMesh) {
       validate_self_contained_collada(candidate.stored_bytes,
-                                      collada_xml_budget);
+                                      resolved_path, collada_xml_budget);
     }
     bytes_by_uri.emplace(candidate.logical_uri, candidate.stored_bytes);
     verified.push_back(VerifiedModelSourceArtifact{
@@ -3126,7 +3265,7 @@ SourceVerifiedModelAsset verify_model_source_closure(
         expected.content_digest, expected.expected_store_key});
   }
   if (bytes_by_uri.size() != declared.size()) {
-    fail("resolved model source is missing a declared artifact");
+    fail("resolved_artifacts", core::ProblemKind::missing);
   }
 
   ParseAccumulator accumulator;
@@ -3134,27 +3273,30 @@ SourceVerifiedModelAsset verify_model_source_closure(
   const auto urdf_bytes =
       bytes_by_uri.find(asset.expanded_source.urdf_logical_uri);
   if (urdf_bytes == bytes_by_uri.end()) {
-    fail("resolved model source is missing the URDF entrypoint");
+    fail("resolved_artifacts[" + asset.expanded_source.urdf_logical_uri + "]",
+         core::ProblemKind::missing);
   }
-  parse_urdf(parse_xml(urdf_bytes->second, "URDF",
-                       urdf_srdf_xml_budget),
-             accumulator);
+  parse_document(parse_xml(urdf_bytes->second, "urdf", urdf_srdf_xml_budget),
+                 "urdf", parse_urdf, accumulator);
 
   if (asset.expanded_source.srdf_logical_uri.has_value()) {
     const auto srdf_bytes =
         bytes_by_uri.find(*asset.expanded_source.srdf_logical_uri);
     if (srdf_bytes == bytes_by_uri.end()) {
-      fail("resolved model source is missing the SRDF entrypoint");
+      fail("resolved_artifacts[" + *asset.expanded_source.srdf_logical_uri +
+               "]",
+           core::ProblemKind::missing);
     }
-    parse_srdf(parse_xml(srdf_bytes->second, "SRDF",
-                         urdf_srdf_xml_budget),
-               accumulator);
+    parse_document(
+        parse_xml(srdf_bytes->second, "srdf", urdf_srdf_xml_budget), "srdf",
+        parse_srdf, accumulator);
   }
 
   for (const auto& [uri, kind] : accumulator.referenced_artifacts) {
     const auto declaration = declared_by_uri.find(uri);
     if (declaration == declared_by_uri.end()) {
-      fail("URDF references an artifact outside the exact source closure");
+      fail("expanded_source.artifacts[" + uri + "]",
+           core::ProblemKind::missing);
     }
     const bool compatible =
         (kind == SourceArtifactReferenceKind::kMesh &&
@@ -3168,7 +3310,8 @@ SourceVerifiedModelAsset verify_model_source_closure(
           declaration->second->artifact_kind ==
               ModelSourceArtifactKind::kJpegTexture));
     if (!compatible) {
-      fail("URDF artifact reference has an incompatible media type");
+      fail("expanded_source.artifacts[" + uri + "].media_type",
+           core::ProblemKind::mismatch);
     }
   }
   for (const auto& artifact : declared) {
@@ -3179,7 +3322,8 @@ SourceVerifiedModelAsset verify_model_source_closure(
             ModelSourceArtifactKind::kSrdfXmlEntrypoint;
     if (!entrypoint &&
         !accumulator.referenced_artifacts.contains(artifact.logical_uri)) {
-      fail("model source closure contains an unreferenced artifact");
+      fail("expanded_source.artifacts[" + artifact.logical_uri + "]",
+           core::ProblemKind::not_allowed);
     }
   }
   auto semantic_index = build_semantic_index(accumulator);
@@ -3325,18 +3469,15 @@ UrdfDocumentIr with_offset_frame_links(
         source_links.contains(frame.parent_link_name) ||
         (frame.custom && descriptor_links.contains(frame.parent_link_name));
     if (!parent_known) {
-      fail(std::string(frame.custom ? "custom_tcp_parent_unknown"
-                                    : "tcp_parent_unknown") +
-           ": '" + frame.link_name + "' has no parent frame '" +
-           frame.parent_link_name + "'");
+      throw core::TypedError(core::MakeError(
+          frame.custom ? "custom_tcp_parent_unknown" : "tcp_parent_unknown"));
     }
     const auto joint_name = offset_frame_joint_name(frame.link_name);
     if (source_links.contains(frame.link_name) ||
         !generated.insert(frame.link_name).second ||
         !joints.insert(joint_name).second) {
-      fail(std::string(frame.custom ? "custom_tcp_name_collision"
-                                    : "tcp_name_duplicate") +
-           ": '" + frame.link_name + "' collides with an existing frame");
+      throw core::TypedError(core::MakeError(
+          frame.custom ? "custom_tcp_name_collision" : "tcp_name_duplicate"));
     }
     urdf.links.push_back(UrdfLinkIr{frame.link_name, std::nullopt, {}, {}});
     urdf.joints.push_back(offset_frame_joint(frame));
@@ -3359,12 +3500,12 @@ std::string append_fixed_links(std::string_view urdf_bytes,
   if (joints.empty()) return std::string(urdf_bytes);
   const auto end = urdf_bytes.rfind("</robot>");
   if (end == std::string_view::npos) {
-    fail("URDF text has no </robot> end tag for its static frames");
+    fail("urdf", core::ProblemKind::syntax);
   }
   std::string elements;
   for (const auto& joint : joints) {
     if (joint.type != UrdfJointType::kFixed) {
-      fail("only fixed joints can carry appended static frames");
+      fail("joints[" + joint.name + "].type", core::ProblemKind::unsupported);
     }
     elements.append("<link");
     append_attribute(elements, "name", joint.child_link_name);
@@ -3382,9 +3523,11 @@ ParsedModelDocuments parse_model_documents_for_projection(
     std::string_view urdf_bytes, std::optional<std::string_view> srdf_bytes) {
   ParseAccumulator accumulator;
   XmlBudget budget;
-  parse_urdf(parse_xml(urdf_bytes, "URDF", budget), accumulator);
+  parse_document(parse_xml(urdf_bytes, "urdf", budget), "urdf", parse_urdf,
+                 accumulator);
   if (srdf_bytes.has_value()) {
-    parse_srdf(parse_xml(*srdf_bytes, "SRDF", budget), accumulator);
+    parse_document(parse_xml(*srdf_bytes, "srdf", budget), "srdf",
+                   parse_srdf, accumulator);
   }
   return ParsedModelDocuments{std::move(accumulator.urdf),
                               std::move(accumulator.srdf)};

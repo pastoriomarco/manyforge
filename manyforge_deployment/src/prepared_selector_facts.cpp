@@ -4,14 +4,15 @@
 #include <algorithm>
 #include <map>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include <manyforge_core/io_rule_stop_response.hpp>
 #include <manyforge_core/types/io_signal.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
 #include <manyforge_deployment/program_binding_compiler.hpp>
 #include <manyforge_deployment/program_io_stop_response_validation.hpp>
@@ -24,6 +25,20 @@ using Target = core::ProgramTargetReferenceDTO;
 using Signal = core::ProgramSignalReferenceDTO;
 using Frame = core::ProgramFrameReferenceDTO;
 using Body = core::ProgramCollisionBodyReferenceDTO;
+
+/// A defect in already-verified data (a build invariant, never user input).
+[[noreturn]] void invariant() {
+  throw core::TypedError(core::MakeError(
+      "invariant_violation", core::ErrorReason::deployment_internal_invariant));
+}
+
+/// The same defect, naming the verified value it concerns.
+[[noreturn]] void invariant(std::string path, const core::ProblemKind kind) {
+  throw core::TypedError(
+      core::ProblemError(std::move(path), kind)
+          .AsError("invariant_violation",
+                   core::ErrorReason::deployment_internal_invariant));
+}
 
 V target_value(const Target& value) {
   return V(V::Object{{"component_id", V(value.component_id.value())},
@@ -51,21 +66,21 @@ std::string direction(core::IoSignalDirection value) {
     case core::IoSignalDirection::kInput: return "input";
     case core::IoSignalDirection::kOutput: return "output";
   }
-  throw std::invalid_argument("candidate signal direction is unknown");
+  invariant();
 }
 std::string update_mode(core::IoSignalUpdateMode value) {
   switch (value) {
     case core::IoSignalUpdateMode::kSampled: return "sampled";
     case core::IoSignalUpdateMode::kChangeOnly: return "change_only";
   }
-  throw std::invalid_argument("candidate signal update mode is unknown");
+  invariant();
 }
 std::string transition(core::IoTransitionCapability value) {
   switch (value) {
     case core::IoTransitionCapability::kSampledOnly: return "sampled_only";
     case core::IoTransitionCapability::kCaptured: return "captured";
   }
-  throw std::invalid_argument("candidate signal transition capability is unknown");
+  invariant();
 }
 V liveness(const std::optional<core::IoSignalLivenessMode>& value) {
   if (!value) return V(nullptr);
@@ -74,7 +89,7 @@ V liveness(const std::optional<core::IoSignalLivenessMode>& value) {
     case core::IoSignalLivenessMode::kPeriodic: return V("periodic");
     case core::IoSignalLivenessMode::kChangeOnly: return V("change_only");
   }
-  throw std::invalid_argument("candidate signal liveness is unknown");
+  invariant();
 }
 
 // This is the same retained group/source-order and non-mimic resource join as
@@ -100,10 +115,14 @@ V source_joint_names(const Target& selected, const VerifiedRetainedModelMap& map
         if (symbol.source.model_instance_id != group.model_instance_id ||
             symbol.source.kind != OccurrenceSymbolKind::kJoint || symbol.compiled_name != compiled)
           continue;
-        if (match) throw std::invalid_argument("candidate joint symbol is ambiguous");
+        if (match)
+          invariant("model_map.symbols[" + compiled + "]",
+                    core::ProblemKind::ambiguous_reference);
         match = &symbol;
       }
-      if (!match) throw std::invalid_argument("candidate joint symbol is absent");
+      if (!match)
+        invariant("model_map.symbols[" + compiled + "]",
+                  core::ProblemKind::missing);
       const auto& name = match->source.source_name;
       if (commandable.contains({group.model_instance_id, name}) && seen.insert(name).second)
         result.emplace_back(name);
@@ -127,34 +146,52 @@ V stop_routes(const Target& target, const PreparedActivationMaterialization& can
     const core::ControlDomainDTO* domain = nullptr;
     for (const auto& value : graph.control_domains) {
       if (value.control_domain_id != binding->control_domain_id) continue;
-      if (domain) throw std::invalid_argument("candidate control domain is ambiguous");
+      if (domain)
+        invariant("cell_graph.control_domains[" +
+                      binding->control_domain_id.value() + "]",
+                  core::ProblemKind::ambiguous_reference);
       domain = &value;
     }
-    if (!domain) throw std::invalid_argument("candidate control domain is absent");
+    if (!domain)
+      invariant("cell_graph.control_domains[" +
+                    binding->control_domain_id.value() + "]",
+                core::ProblemKind::missing);
     const auto desired = qualified_desired_control_route(candidate.bundle->value(), *domain, *binding);
     const auto rows = read_qualified_io_stop_stage_rows(*candidate.bundle, *candidate.model_map,
         binding->control_binding_id, binding->control_binding_revision, desired.second,
         candidate.raw_artifacts);
     V::Array stages;
     V reason(nullptr);
+    // Available only when the I/O-rule Stop response itself would accept an
+    // entry in this chain (its own rule, every explicit stage considered): a
+    // pneumatic gripper's lone logical cancel stays listed but unavailable.
+    const auto entry = rows.ok() ? core::CheckIoRuleStopChainHasEntry(rows.value())
+                                 : core::Result<void>::Err(rows.error());
     if (rows.ok()) {
       for (const auto& stage : rows.value()) {
+        // `entry`: the I/O-rule Stop response accepts this stage as the
+        // entry (its own rule); the first stage's is the default's.
         stages.emplace_back(V::Object{
             {"stage_id", V(stage.stop_escalation_stage_id.value())},
             {"stage_kind", V(std::string(core::to_string(stage.stage_kind)))},
             {"command_kind", V(std::string(core::to_string(stage.command_kind)))},
-            {"stop_action_class", V(std::string(core::to_string(stage.stop_action_class)))}});
+            {"stop_action_class", V(std::string(core::to_string(stage.stop_action_class)))},
+            {"entry", V(core::ResolveIoRuleStopEntryIndex(rows.value(),
+                                                          stage.stop_escalation_stage_id)
+                            .ok())}});
       }
-    } else {
-      V::Object details;
-      for (const auto& [key, value] : rows.error().details) details.emplace_back(key, V(value));
-      reason = V(V::Object{{"code", V(rows.error().code)}, {"message", V(rows.error().message)},
-                           {"details", V(std::move(details))}});
+    }
+    if (!entry.ok()) {
+      // The stage reader and entry check leave their producer to the boundary
+      // (CauseOf); a selector fact is a typed error of its own (C18).
+      auto error = entry.error();
+      if (error.producer.empty()) error.producer = "program_reference_validator";
+      reason = V(core::ErrorCanonicalValue(error));
     }
     routes.emplace_back(V::Object{{"capability_id", V(binding->capability_id.value())},
         {"control_binding_id", V(binding->control_binding_id.value())},
         {"control_binding_revision", V(binding->control_binding_revision.value())},
-        {"control_route_id", V(desired.second.value())}, {"available", V(rows.ok())},
+        {"control_route_id", V(desired.second.value())}, {"available", V(entry.ok())},
         {"reason", std::move(reason)}, {"stages", V(std::move(stages))}});
   }
   return V(std::move(routes));
@@ -167,11 +204,12 @@ CanonicalValue prepared_target_default_tcp(
   const auto* authored = model.kinematic_index().default_tcp_of(target.component_id);
   if (!authored) return V(nullptr);
   const auto* selected = model.find_target(target.component_id, authored->command_target_id);
-  if (!selected) throw std::invalid_argument("candidate default TCP target is absent");
+  if (!selected)
+    invariant("model_map.targets", core::ProblemKind::missing);
   const auto* mapped = find_target_frame_role(*selected, authored->frame_role_id);
   const auto* frame = mapped ? std::get_if<CompositionComponentModelFrame>(&mapped->frame) : nullptr;
   if (!frame || !model.kinematic_index().carries(target.component_id, frame->controllable_component_id))
-    throw std::invalid_argument("candidate default TCP is absent or unmounted");
+    invariant("model_map.default_tcp", core::ProblemKind::missing);
   return V(V::Object{
       {"target", target_value({target.component_id, authored->command_target_id})},
       {"frame", frame_value({frame->controllable_component_id, authored->frame_role_id})}});
@@ -179,7 +217,8 @@ CanonicalValue prepared_target_default_tcp(
 
 CanonicalValue prepared_selector_facts(const PreparedActivationMaterialization& candidate) {
   if (!candidate.bundle || !candidate.model_map)
-    throw std::invalid_argument("candidate has no qualified retained model map");
+    throw core::ProblemError("compiled_products.symbol_role_maps",
+                             core::ProblemKind::missing);
   const auto& bundle = *candidate.bundle;
   const auto& model = *candidate.model_map;
   const PreparedCatalogSource source(candidate.catalog_artifacts);
@@ -212,10 +251,10 @@ CanonicalValue prepared_selector_facts(const PreparedActivationMaterialization& 
       const auto statuses = probe_program_target_capabilities(target.component_id, target.command_target_id,
                                                                requirements, bundle, model, source);
       if (statuses.size() != requirements.size())
-        throw std::logic_error("candidate capability probe size mismatch");
+        invariant("program_targets.capabilities",
+                  core::ProblemKind::cardinality);
       V::Array capabilities;
       bool motion = false;
-      // Gripper status reports the owner's command state; some grippers have none.
       const bool no_status = gripper_status_unavailable(bundle.value().cell_graph, target);
       for (std::size_t i = 0; i < requirements.size(); ++i) {
         if (requirements[i].capability_id.value() == "execution.trajectory.execute" && !statuses[i])
@@ -258,7 +297,7 @@ CanonicalValue prepared_selector_facts(const PreparedActivationMaterialization& 
   }
 
   const auto io = ResolveCompiledIoSignalCatalog(bundle.value().cell_graph);
-  if (!io.ok()) throw std::invalid_argument("candidate I/O catalog is invalid: " + io.error().message);
+  if (!io.ok()) throw core::TypedError(io.error());
   std::set<Signal> signal_refs;
   for (const auto& row : io.value()) {
     const auto& id = row.descriptor.signal_id;
@@ -269,13 +308,15 @@ CanonicalValue prepared_selector_facts(const PreparedActivationMaterialization& 
   V::Array signals;
   for (const auto& ref : signal_refs) {
     const auto matches = FindProgramSignalMatches(io.value(), ref);
-    if (matches.empty()) throw std::logic_error("candidate signal disappeared during projection");
+    if (matches.empty())
+      invariant("io_signals." + ref.signal_name, core::ProblemKind::missing);
     const bool ambiguous = matches.size() != 1U;
     V target(nullptr), value_type(nullptr), dir(nullptr), mode(nullptr), transition_capability(nullptr), live(nullptr), provider(nullptr);
     if (!ambiguous) {
       const auto& match = matches.front();
       if (match.descriptor.value_type != core::IoSignalValueType::kBoolean)
-        throw std::invalid_argument("candidate signal type is unsupported");
+        throw core::ProblemError("io_signals." + ref.signal_name,
+                                 core::ProblemKind::unsupported);
       target = target_value({ref.component_id, match.retained->command_target_id});
       value_type = V("bool");
       dir = V(direction(match.descriptor.direction));

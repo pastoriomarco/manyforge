@@ -2,7 +2,7 @@
 
 How to connect ManyForge to a real UFACTORY xArm-family robot (xArm 5/6/7,
 Lite 6, UF850) and run a first attended session. Lite 6 is the model measured
-on hardware; physical execution is not yet qualified. The adapter's own
+on hardware. Physical execution is unqualified. The adapter's own
 reference is the [xArm vendor page](../../manyforge_xarm_control/vendor/README.md).
 
 ## Prerequisites
@@ -11,6 +11,9 @@ reference is the [xArm vendor page](../../manyforge_xarm_control/vendor/README.m
   reachable from the host that runs ManyForge (the workbench container uses
   the host network). Check from that host: `ping 192.168.1.31` (your robot's
   address).
+- **Host UDP buffers raised.** `net.core.rmem_max` and `net.core.wmem_max` at
+  4 MiB, so ROS discovery does not stall while components start
+  ([Host UDP buffers](DEVELOPMENT_WORKBENCH.md#host-udp-buffers)).
 - **Safety is the integrator's.** The e-stop and the safety chain are wired to
   the control box by the integrator. ManyForge is not safety-rated: its Stops
   are operational, not emergency stops.
@@ -27,16 +30,16 @@ Scenario. It lives in the site settings file, a JSON document:
 
 ```json
 {
-  "schema": "manyforge.site.v2",
+  "schema": "manyforge.site.v4",
   "device_addresses": { "lite6_main": "192.168.1.31" },
   "project_folders": ["/home/USER/Projects"]
 }
 ```
 
-- `schema` must be `manyforge.site.v2` (a `manyforge.site.v1` file is still
-  accepted and uses the default disk limits). Besides the members below, only
-  the optional [disk limits](DEVELOPMENT_WORKBENCH.md#site-settings) and
-  `core_dumps` are accepted.
+- `schema` is `manyforge.site.v4` (older `v3`, `v2` and `v1` files are still
+  accepted without the members they lack). Besides the members below, only
+  the optional [disk limits](DEVELOPMENT_WORKBENCH.md#site-settings),
+  `core_dumps`, `client_origins` and `ros` are accepted.
 - `device_addresses` maps a key to a host name or IP address. Use lower-case
   keys (letters, digits, `.`, `_`, `-`, starting with a letter): the machine
   card accepts only those. Scenarios name the key, never the address.
@@ -76,13 +79,21 @@ In Composer, Add component lists the Lite 6 and the UF850 under **Robots**
 ("UFACTORY Lite 6"); adding one adds the arm with its robot controller and
 I/O.
 
+Use **All machines** on **Components** to change the Draft selections together.
+Check which machines cannot follow the switch and review the lane changes in
+Preview. Apply disables affected components before replacing them and does
+not enable them. The header shows the applied lanes. **Mixed** means that
+machines are running on different lanes. Check the actual selection of each
+machine before Enable. A successful Mock run cannot verify physical calibration.
+
 On the **Components** page, the robot controller's card
 ("<id> · robot controller") holds:
 
 - **Lane:** `real`. The arm and its I/O run on the robot controller's lane.
 - **Address (site settings key):** the key in `device_addresses`, e.g.
-  `lite6_main`. It is stored as the owner's `configuration.device_address_ref`.
-  The real lane requires it; the other lanes don't take one.
+  `lite6_main`. It is stored as the owner's `lanes.real.device_address_ref`.
+  Real requires this key. It stays in the Draft when you select Mock or Isaac.
+  Only Real uses it.
 - **Arm and I/O**, each with an **Active** box; select one for its settings.
   A deactivated member (`active: false`) stays in the file but isn't part of
   the running cell. The arm or an I/O bank can't be removed on its own, only
@@ -115,6 +126,12 @@ enabled.
 | Arm | Disable | Arm controller off, then hardware off. The arm stays prepared; Enable re-arms it. |
 | Arm | (robot not ready) | When a status report shows the robot not ready while the arm controller or its joint states are on (an e-stop, an error, a takeover from Studio): both are switched off. Only Enable switches them on again. The vendor driver's own controller switching is answered without effect. |
 | I/O | Prepare, Enable, Disable | Needs the driver's I/O stream; Enable allows output writes. |
+
+Output writes to the controller and tool I/O go through ManyForge's I/O write
+model: writes to one output within one I/O stream period are grouped (the
+last one wins), a write the controller answered ends `succeeded`, and one it
+did not answer ends `unknown` and is never resent. See
+[I/O in ManyForge](../reference/IO_ARCHITECTURE.md#one-model-for-every-device).
 
 Controller errors become faults of the robot controller (owner), naming the
 members they concern, except an e-stop (C1–C3), which is a stop that gates
@@ -156,6 +173,11 @@ the error comes back, the e-stop is still active.
 8. Disable the arm when done; Power off the robot
    controller if the cell is closed.
 
+Before the cell goes into production, restrict its ROS network: by default
+any machine on the subnet with the same ROS middleware and domain can see
+and call the cell
+([Taking a cell to production: ROS network](DEVELOPMENT_WORKBENCH.md#taking-a-cell-to-production-ros-network)).
+
 Then the pneumatic examples (configure the wiring and polarity to your cell
 first; the values in the files are illustrative):
 
@@ -163,6 +185,68 @@ first; the values in the files are illustrative):
 | --- | --- |
 | `real_lite6_pneumatic_valve_only` | A valve on controller output **CO0** (`true` closes). Close completes after its dwell; no grasp sensor. Controller I/O active, tool I/O deactivated. |
 | `real_lite6_pneumatic_pick_and_place` | The same valve on CO0, plus a grasp sensor published as a ROS `std_msgs/Bool` on `/workcell/gripper/workpiece_grasped`, periodically (a sample older than 0.5 s counts as stale). |
+
+## Add a camera and perception
+
+### Connect a RealSense camera
+
+The camera's driver runs in its own container (`manyforge-realsense:2.59.2`,
+librealsense 2.59.2), as the workbench's user, not as root. It opens the
+camera's USB device directly, so the host must make RealSense devices
+readable and writable by every user. Install librealsense's device rules of
+that same version on the host once:
+
+```bash
+curl -fsSL -o 99-realsense-libusb.rules \
+  https://raw.githubusercontent.com/realsenseai/librealsense/v2.59.2/config/99-realsense-libusb.rules
+sudo install -m 0644 99-realsense-libusb.rules /etc/udev/rules.d/99-realsense-libusb.rules
+sudo udevadm control --reload-rules
+sudo udevadm trigger
+```
+
+Then unplug the camera and plug it in again. Check it: `lsusb -d 8086:`
+lists it (for example `Bus 002 Device 005: ID 8086:0b3a`), and
+`ls -l /dev/bus/usb/002/005` (that bus and device) shows `crw-rw-rw-`.
+
+Which camera a camera component uses:
+
+- **No serial** (`runtime_configuration.camera` without `serial`): the only
+  supported RealSense camera connected to the host. Prepare refuses with
+  `starter_camera_not_found` when none is connected and with
+  `starter_camera_ambiguous` when several are.
+- **A serial**: the camera with that serial number, the one on its label
+  and the one librealsense reports. Use it when several cameras are
+  connected. Prepare finds that camera once and the driver gets only it. To
+  read the serials of the connected cameras:
+
+  ```bash
+  docker run --rm --device-cgroup-rule 'c 189:* rmw' -v /dev/bus/usb:/dev/bus/usb \
+    manyforge-realsense:2.59.2 rs-enumerate-devices -s
+  ```
+
+  The serial in the camera's USB descriptor (`lsusb -v`) can differ from
+  it: don't use that one.
+
+The camera is chosen at each Prepare and Recover, never while the driver
+runs. After you move the camera to another USB port, Recover it.
+
+### Assign it to perception
+
+1. In the Scenario's Deployment, assign the camera to the perception
+   component. Check that the selected camera publishes colour, depth and
+   camera info on the same lane as perception. Check that the camera's
+   optical frame resolves to the cell frame at capture time. See
+   [Bin picking](../authoring/BIN_PICKING.md#the-perception-component).
+2. With the camera enabled, prepare perception and check its Components
+   card. **Awaiting camera** during Prepare or Recover means it is still
+   waiting for camera data. Verify the streams, or Stop the pending action.
+   Enable perception when Prepare completes.
+3. For an eye-in-hand camera, open **Hand-eye calibration** on the enabled
+   camera card. Follow the preview, separate calibration Scenario, and
+   held-out validation steps. Release the calibration Program's motion
+   group from the ordinary Program controls. The panel stages the accepted
+   camera pose and record in the original Scenario's Draft for review and
+   Apply. See [Hand-eye calibration](../authoring/BIN_PICKING.md#hand-eye-calibration).
 
 ## Troubleshooting
 
@@ -183,10 +267,16 @@ first; the values in the files are illustrative):
 | `owner_unavailable` on a member | The member is offline because its robot controller is offline, not prepared or in fault. | Look at the robot controller's state and fix that; the member follows. |
 | `owner_not_prepared` | A member action before the robot controller is prepared. | Prepare the robot controller first. |
 | `component_adapter_unknown` | No installed adapter for the model's lane row. | Check the model's `lanes.real` row; use a supported model. |
+| **Observe parts** reports no fresh capture | The camera's colour or depth stream became stale. | Restore the streams before retrying Observe parts. See [Camera and perception](TROUBLESHOOTING.md#camera-and-perception). |
+| Prepare of a camera fails with `starter_camera_not_found` | No supported RealSense camera is connected, none has the given serial, or the host lacks the device rules. | Connect the camera, check the serial, install the device rules ([Connect a RealSense camera](#connect-a-realsense-camera)), then Prepare. |
+| Prepare of a camera fails with `starter_camera_ambiguous` | Several RealSense cameras are connected and the camera has no serial. | Enter the camera's serial in the Deployment, or connect only this camera. |
+| Prepare fails with `starter_container_name_in_use` | A container of this component is left on the host, for example from before a restart of ManyForge. ManyForge never removes containers it doesn't own. | Remove it on the host (`docker rm -f manyforge-camera-<component id>`), then Prepare. |
+| `fault_process_exited` with vendor code `starter_container_remove_failed` | The component's container exited and Docker could not remove it. | Recover the component (removes it again). If that fails too, remove the container on the host. |
+| `component_process_stop_failed` | The process stop failed and the component remains faulted. | Correct the failure and use **Recover** on the affected component. See [Component process failed to stop](TROUBLESHOOTING.md#component-process-failed-to-stop). |
 
 ## For assistants (MCP/REST)
 
-Checkable through the API (`manyforge_components` MCP tool, or REST):
+REST routes and their MCP counterparts expose:
 
 - component states, including the robot controller's `details` (mode, state, error,
   warning, motors), faults with their codes, `owner_id`/`role` and

@@ -225,10 +225,6 @@ derive_cell_scoped_canonical_empty_deployment_impl(
        CanonicalValue(CanonicalValue::Array{})},
       {"capability_provider_bindings", CanonicalValue(CanonicalValue::Array{})},
   };
-  if (const auto *compatibility = authored.find_object_member("compatibility");
-      compatibility != nullptr) {
-    root.emplace_back("compatibility", *compatibility);
-  }
   return compute_deployment_artifact_revision(
       parse_strict_json_model_yaml(
           canonical_json(CanonicalValue(std::move(root)))),

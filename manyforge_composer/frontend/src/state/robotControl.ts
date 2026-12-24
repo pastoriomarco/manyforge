@@ -24,6 +24,7 @@ import { poseTupleFromValue, poseValueFromTuple, samePose } from '../utils/poseT
 import { manualPneumaticEndpoint } from './pneumaticManual';
 import { EVERYTHING_COLLISION_RULE_ID, MAX_COLLISION_CLEARANCE_M } from '../utils/collisionRules';
 import type { StructuredError } from '../types/api';
+import { typedErrorText } from './componentPresentation';
 
 export const ROBOT_CONTROL_AUTHOR_DEBOUNCE_MS = 150;
 
@@ -92,6 +93,11 @@ export interface ManualMotionSettings {
 
 export interface ManualCartesianDefaults {
   translationToleranceM: number;
+}
+
+/** The operation's typed terminal error as display text; null without one. */
+function operationErrorText(operation: OperationObservation | null | undefined): string | null {
+  return operation?.terminalError == null ? null : typedErrorText(operation.terminalError);
 }
 
 /**
@@ -866,7 +872,7 @@ function resolveStatus(
       ghostStale: false,
       operation: resolvedOperation,
       previewIssue: null,
-      error: projectionError ?? resolvedOperation?.terminalError ?? null,
+      error: projectionError ?? operationErrorText(resolvedOperation),
       errorRefusal: null,
       errorLocal: false,
       ownerNotice: null,
@@ -889,7 +895,7 @@ function resolveStatus(
       ghostStale: false,
       operation: resolvedOperation,
       previewIssue: null,
-      error: resolvedOperation?.terminalError ?? null,
+      error: operationErrorText(resolvedOperation),
       errorRefusal: null,
       errorLocal: false,
       ownerNotice: null,
@@ -932,7 +938,7 @@ function resolveStatus(
       previewSampleIndex: 0,
       ghost: null,
       ghostStale: false,
-      error: resolvedOperation.terminalError ?? state.error,
+      error: operationErrorText(resolvedOperation) ?? state.error,
       errorRefusal: resolvedOperation.terminalError === null ? state.errorRefusal : null,
       errorLocal: resolvedOperation.terminalError === null ? state.errorLocal : false,
       ...(operationStateIsTerminal(resolvedOperation.state)
@@ -1018,7 +1024,7 @@ function changeSelection(
     ghost: null,
     ghostStale: false,
     previewIssue: null,
-    error: state.operation?.terminalError ?? null,
+    error: operationErrorText(state.operation),
     errorRefusal: null,
     errorLocal: false,
     ownerNotice: null,
@@ -1545,7 +1551,7 @@ export function robotControlReducer(
         operation: action.operation,
         ghost: null,
         ghostStale: false,
-        error: action.operation.terminalError ?? state.error,
+        error: operationErrorText(action.operation) ?? state.error,
         errorRefusal: action.operation.terminalError === null ? state.errorRefusal : null,
         errorLocal: action.operation.terminalError === null ? state.errorLocal : false,
       };
@@ -1579,7 +1585,7 @@ export function robotControlReducer(
         ghostStale: false,
         operation: state.operation?.resident ? state.operation : null,
         previewIssue: null,
-        error: state.operation?.resident ? state.operation.terminalError : null,
+        error: state.operation?.resident ? operationErrorText(state.operation) : null,
         errorRefusal: null,
         errorLocal: false,
         ownerNotice: null,

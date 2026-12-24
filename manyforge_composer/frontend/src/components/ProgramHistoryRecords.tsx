@@ -5,9 +5,10 @@ import type {
   ProgramNodeCounts,
 } from '../types/headless';
 
-// OD-455: History's two Program record kinds. Instant nodes (Timer, Check
-// condition, Set value, Check value) are counted per node and window, not
-// recorded per attempt; a run's last 200 attempts are kept in memory and
+// OD-455, OD-673: History's two Program record kinds. An attempt that
+// completed in the engine step it started and repeated its node's previous
+// recorded outcome is counted per node and window (number, first and last
+// time), not recorded again; a run's last 200 attempts are kept in memory and
 // saved as a flight recorder at a failure, failure pause, Stop, Halt or cell
 // latch, where it opens a failure capture.
 
@@ -18,6 +19,11 @@ const TRIGGER_TEXT: Readonly<Record<ProgramFlightRecorderTriggerKind, string>> =
   halt: 'Halt',
   cell_latched: 'cell latch',
 };
+
+/** OD-498 (e): the hint that a recorded error text is a cut copy. */
+export function ErrorCutHint() {
+  return <small className="muted" title="The recorded error text is cut at its byte limit.">(cut)</small>;
+}
 
 /** A recorded time as its local time of day with milliseconds; UTC in the tooltip. */
 function TimeOfDay({ utcNs }: { utcNs: string }) {
@@ -85,7 +91,7 @@ export function FlightRecorderView({ recorder }: { recorder: ProgramFlightRecord
               <td>{attempt.outcome.replaceAll('_', ' ')}</td>
               <td><TimeOfDay utcNs={attempt.startedUtcNs} /></td>
               <td><TimeOfDay utcNs={attempt.finishedUtcNs} /></td>
-              <td>{attempt.errorCode ?? ''}</td>
+              <td>{attempt.errorCode ?? ''}{attempt.errorCut && <> <ErrorCutHint /></>}</td>
             </tr>
           ))}
         </tbody>

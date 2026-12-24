@@ -22,16 +22,14 @@ namespace contract = manyforge::deployment::ros2_control_execution_runtime_contr
   return isaac::load_isaac_lane_settings(isaac::installed_isaac_lane_dir());
 }
 
-/// The lane adapter is the component's adapter: Isaac has no vendor steps. As an
-/// xArm robot controller's driver, an exited launch is started again by Prepare or
-/// Recover through the host's driver-restart entry.
+/// The lane adapter is the component's adapter: Isaac has no vendor steps. As with an
+/// xArm robot controller's driver, Prepare and Recover restart an exited launch.
+/// Recover also restarts a launch whose controller load ended.
 ComponentAdapters make_isaac_adapter(const ComponentAdapterContext &context) {
   if (!context.lane_adapter || !context.ros2_control || !context.restart_driver)
     return {context.lane_adapter, {}, std::nullopt, std::nullopt};
   return {std::make_shared<Ros2ControlDriverRestartAdapter>(
-              context.lane_adapter,
-              [handle = context.ros2_control] { return handle->ControllerLaunchExited(); },
-              context.restart_driver),
+              context.lane_adapter, context.ros2_control, context.restart_driver),
           {}, std::nullopt, std::nullopt};
 }
 
@@ -58,15 +56,16 @@ RetainedRos2ControlBackendConfig isaac_arm_backend_config(const Ros2ControlArmLa
 /// publishes its description and runs the lane's gripper bridge (an action
 /// transport), fed its own `gripper_feedback` budget; it reads its joints
 /// from the shared Isaac joint states.
-ControllerLaunchCommand isaac_tool(const Ros2ControlToolLaneInput &input,
-                                   RetainedRos2ControlBackendConfig &config) {
-  const auto &component = input.gripper_binding.value().controllable_component_id;
+ControllerLaunchCommand isaac_tool(const Ros2ControlToolLaneInput &input) {
+  const auto &component = input.targets.front().gripper_binding.value().controllable_component_id;
   const auto settings = lane_settings();
   const auto facts = isaac::isaac_gripper_facts(input.row, settings);
-  isaac::configure_isaac_gripper_action(config, input.configuration, input.gripper_binding,
-                                        facts, settings, input.runtime_namespace);
-  config.arm.measured_joint_state_lane = retained_measured_joint_state_lane(
-      input.configuration, component, isaac::isaac_joint_states_topic(settings));
+  for (const auto &target : input.targets) {
+    isaac::configure_isaac_gripper_action(target.config, input.configuration, target.gripper_binding,
+                                          facts, settings, input.runtime_namespace);
+    target.config.arm.measured_joint_state_lane = retained_measured_joint_state_lane(
+        input.configuration, component, isaac::isaac_joint_states_topic(settings));
+  }
   std::optional<IsaacGripperBridgeLane> bridge;
   if (facts.bridge_parameters_file)
     bridge = IsaacGripperBridgeLane{facts.action_name, facts.command_topic, facts.state_topic,

@@ -19,7 +19,7 @@ namespace manyforge::core {
 inline constexpr std::string_view kMotionControlledStopContractSchemaId =
     "manyforge.value_schema.provider_contract.motion_controlled_stop.v1";
 inline constexpr std::string_view kMotionControlledStopContractSchemaRevision =
-    "sha256:65e6f4462981225916834490d4e3cb4d42b70611a2287e1b76fdb1cbcabcb113";
+    "sha256:3091f21c31529cb1b386684fa603b6586b176b762bc24615e1fafc1b9df59e44";
 inline constexpr std::size_t kMaxMotionControlledStopResourceLimits = 256U;
 
 enum class MotionControlledStopMode : std::uint8_t {

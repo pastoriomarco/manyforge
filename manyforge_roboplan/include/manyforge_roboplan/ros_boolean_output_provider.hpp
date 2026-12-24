@@ -19,6 +19,8 @@
 #include <manyforge_roboplan/io_output_writer.hpp>
 #include <memory>
 #include <rclcpp/node.hpp>
+#include <functional>
+#include <optional>
 #include <variant>
 #include <vector>
 
@@ -36,10 +38,40 @@ struct RosBooleanOutputAlias final {
 struct RosSetBoolOutputAddress final {
   std::string service;
 };
+/// The state interface that reads a GPIO output back (gpio_controllers'
+/// `~/gpio_states`), and that topic's publish rate (OD-495 (7)).
+struct RosGpioStateAddress final {
+  std::string topic;
+  std::string group;
+  std::string interface_name;
+  double rate_hz{};
+  friend bool operator==(const RosGpioStateAddress &, const RosGpioStateAddress &) = default;
+};
 struct RosGpioOutputAddress final {
   std::string topic;
   std::string group;
   std::string interface_name;
+  /// Its read-back; none: nothing observes the output.
+  std::optional<RosGpioStateAddress> state;
+};
+/// One interface of a GPIO state message.
+struct RosGpioStateSelector final {
+  std::string group;
+  std::string interface_name;
+};
+
+/// What `RosBooleanOutputProvider::Send` did.
+enum class RosOutputSent : std::uint8_t {
+  /// Nothing left (no effect): refused before the send.
+  kNotSent,
+  kSent,
+  /// The send failed after the message may have left: unknown.
+  kUnknown,
+};
+struct RosOutputSendResult final {
+  RosOutputSent sent{RosOutputSent::kNotSent};
+  /// A SetBool request's id while its answer is pending.
+  std::optional<std::int64_t> request;
 };
 using RosBooleanOutputAddress =
     std::variant<RosSetBoolOutputAddress, RosGpioOutputAddress>;
@@ -49,19 +81,20 @@ struct RosBooleanOutputChannel final {
   RosBooleanOutputAddress address;
   std::vector<RosBooleanOutputAlias> aliases;
   core::ActiveBundlePublicationGeneration active_publication_generation;
-  /// A SetBool service's answer bound: the device's authored
-  /// `output_source_ack_timeout_s`. Unused for GPIO, which
-  /// has no answer.
-  core::Duration ack_timeout_ns{};
+  /// A SetBool service's lost-peer bound (OD-214, OD-495 (7)): the device's
+  /// `output_service_lost_after_s`. Unused for GPIO, which has no answer.
+  core::Duration lost_after_ns{};
 };
 
 /// One resolved SetBool service or GPIO command topic on the existing host ROS
-/// context. Composition groups every channel alias into one provider;
-/// per-occurrence driver gates remain separate. There is no owned node,
-/// executor, thread, timer, resend, input publication or readback. A true
-/// service response is an accepted write, never evidence that hardware changed
-/// state; a GPIO publish has no acknowledgement or readback. Shutdown and
-/// quiesce the existing executor before releasing this provider.
+/// context: the transport of the ROS boolean adapter of the I/O write model
+/// (`RosBooleanIoDevice`, OD-495 (7)). Composition groups every channel alias
+/// into one provider; per-occurrence driver gates remain separate. There is
+/// no owned node, executor, thread, timer, resend or input publication. A
+/// true service response is an accepted write, never evidence that hardware
+/// changed state; a GPIO publish has no acknowledgement, and only a linked
+/// state interface reads it back. Shutdown and quiesce the existing executor
+/// before releasing this provider.
 class RosBooleanOutputProvider final {
 public:
   /// Opaque shared transport/write-model of one actual ROS context+command
@@ -101,14 +134,27 @@ public:
   RosBooleanOutputProvider &
   operator=(const RosBooleanOutputProvider &) = delete;
 
-  /// The one write of one alias, behind its component's
-  /// output-writer interface: one send while the alias's occurrence is
-  /// enabled. A service
-  /// answer is the outcome; no answer within the channel's `ack_timeout_ns`,
-  /// or a Stop, is `unknown` (never resent). A GPIO publish has no answer: published is
-  /// succeeded.
-  [[nodiscard]] SetOutputResult WriteOutput(const core::IoSignalId &signal, bool value,
-                                            std::stop_token stop);
+  /// One send of one alias's value while the alias's occurrence is enabled,
+  /// never waiting: a SetBool request whose answer `answered(success)`
+  /// reports on the executor (never called for a request not sent or
+  /// forgotten), or one GPIO image publish. Never resent.
+  [[nodiscard]] RosOutputSendResult Send(const core::IoSignalId &signal, bool value,
+                                         std::function<void(bool success)> answered);
+  /// Drops a pending SetBool request (its write ended without its answer).
+  void Forget(std::int64_t request);
+  /// Called on the executor when the SetBool server leaves the ROS graph
+  /// (one listener; empty: none).
+  void SetServiceLost(std::function<void()> lost);
+  /// Each state message of a GPIO command topic's linked state topic: bit `i`
+  /// of `values` and `present` for `selectors[i]` (at most 64). Returns the
+  /// listener's id; `RemoveGpioStateListener` drops it.
+  [[nodiscard]] static std::uint64_t
+  AddGpioStateListener(const std::shared_ptr<GpioTopic> &topic,
+                       std::vector<RosGpioStateSelector> selectors,
+                       std::function<void(std::uint64_t values, std::uint64_t present)> listener);
+  static void RemoveGpioStateListener(const std::shared_ptr<GpioTopic> &topic, std::uint64_t id);
+  [[nodiscard]] const RosBooleanOutputAddress &address() const noexcept;
+  [[nodiscard]] core::Duration lost_after_ns() const noexcept;
 
   /// Actual client connectivity / publisher resource only; no waiting,
   /// subscriber count guarantee or lifecycle-state inference.

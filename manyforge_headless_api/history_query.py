@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -16,6 +16,7 @@ CORRELATION_FIELDS = (
     "program_run_id", "operation_id", "action_span_id", "node_instance_id", "node_attempt_id",
     "intervention_session_id", "rule_id", "incident_id", "condition_id", "alarm_condition_id",
     "activation_id", "stop_event_id", "resource_id", "channel", "phase", "parent_node_attempt_id",
+    "error_reference", "signal_recording_id",
 )
 
 
@@ -66,9 +67,18 @@ class HistorianQueryRequest(BaseModel):
     resource_id: HistoryIdentity | None = None
     channel: HistoryIdentity | None = None
     phase: HistoryIdentity | None = None
+    # The record that holds an error whole (OD-547 (4)): its reference as
+    # "<16 hex writer epoch>-<decimal sequence>" (core ErrorReferenceText).
+    error_reference: Annotated[str, Field(pattern=r"^[0-9a-f]{16}-[1-9][0-9]{0,19}$")] | None = None
+    # One saved signal recording's header and segments (OD-550 (4)): its id as
+    # "<16 hex host epoch>-<decimal counter>".
+    signal_recording_id: Annotated[str, Field(pattern=r"^[0-9a-f]{16}-[1-9][0-9]{0,19}$")] | None = None
     # One retained failure capture's protected range; unknown or retired
     # captures are reported as not found, never widened to all history.
     capture_id: Annotated[int, Field(ge=1, le=9_007_199_254_740_991)] | None = None
+    # One retention class's rows (OD-550 (7)): the change log, the events
+    # (routine, important and node attempts) or the signal recordings.
+    retention_class: Literal["change_log", "events", "signal_recordings"] | None = None
     # One application start's rows (16 lowercase hex). Without it, a run,
     # operation, node attempt, Stop or action span filter means the current
     # start, and other filters span every retained start.
@@ -175,6 +185,24 @@ class HistorianQueryRequest(BaseModel):
                 for item in (value if isinstance(value, list) else [value])]
 
 
+class HistorianReadQuery(HistorianQueryRequest):
+    """Summary reads can follow committed History in ascending sequence order."""
+
+    after_sequence: Annotated[int, Field(ge=0, le=9_007_199_254_740_991)] | None = None
+
+    @model_validator(mode="after")
+    def one_direction(self) -> "HistorianReadQuery":
+        if self.before_sequence is not None and self.after_sequence is not None:
+            raise ValueError("before_sequence and after_sequence are mutually exclusive")
+        return self
+
+    def native_arguments(self, *, now_utc_ns: int) -> dict:
+        arguments = super().native_arguments(now_utc_ns=now_utc_ns)
+        if self.after_sequence is None:
+            arguments.pop("after_sequence")
+        return arguments
+
+
 class HistorianCaptureRequest(BaseModel):
     """One bounded newest-first page of retained failure captures."""
 
@@ -206,8 +234,20 @@ class HistorianDiscoveryRequest(BaseModel):
         return _bounded_nfc(value, label="history discovery cursor", maximum_bytes=1024) if value else ""
 
 
+# A volatile motion trace page's cursor (signal_recorder.hpp
+# MotionTraceCursor): the stream letter, then its key's words, if any.
+MOTION_TRACE_CURSOR_PATTERN: Final = (
+    r"^(g(\.[0-9]{1,20})?|s((\.[0-9]{1,20}){3})?|e((\.[0-9]{1,20}){4})?)$"
+)
+
+
 class HistorianDebugRequest(HistorianQueryRequest):
     run_id: HistoryIdentity | None = None
+    # The volatile motion trace page to read: a previous export's
+    # ``volatile_motion_trace.trace.next_cursor``; absent: its first page.
+    trace_cursor: Annotated[
+        str, Field(min_length=1, max_length=85, pattern=MOTION_TRACE_CURSOR_PATTERN)
+    ] | None = None
 
     @field_validator("run_id")
     @classmethod
@@ -225,6 +265,6 @@ class HistorianDebugRequest(HistorianQueryRequest):
 
     def history_query(self) -> HistorianQueryRequest:
         return HistorianQueryRequest.model_validate({
-            **self.model_dump(exclude={"run_id"}),
+            **self.model_dump(exclude={"run_id", "trace_cursor"}),
             "program_run_id": self.program_run_id or self.run_id,
         })

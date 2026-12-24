@@ -32,7 +32,7 @@ namespace {
 using content_identity::CanonicalValue;
 
 constexpr int kHistorianApplicationId = 0x4D464548;
-constexpr int kHistorianUserVersion = 10;
+constexpr int kHistorianUserVersion = 11;
 /// A maximal record (256-KiB payload plus its bounded envelope) always fits
 /// one capture, so a trigger is never dropped for its size.
 constexpr std::int64_t kMinimumCaptureBytes = 512LL * 1024LL;
@@ -47,27 +47,41 @@ constexpr std::int64_t kMaximumBatchRecordBytes = 4LL * 1024LL * 1024LL;
 constexpr std::int64_t kWalRetainedBytes = 4LL * 1024LL * 1024LL;
 constexpr int kBusyTimeoutMilliseconds = 1000;
 constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
-constexpr std::size_t kMaximumRecordRetention = 1000000U;
-constexpr std::int64_t kMaximumDatabasePageImageBytes = 512LL * 1024LL * 1024LL;
-// Six <=1024-byte identities, a <=1024-code-point message, a <=128-byte
-// wall clock and fixed fields fit below 48 KiB even with 6-byte JSON escapes.
+// Six <=1024-byte identities, the integer times and fixed fields fit below
+// 48 KiB even with 6-byte JSON escapes.
 constexpr std::size_t kMaximumSummaryBytes = 64U * 1024U;
 
-/// Retention classes (format 10). Each class keeps at most the configured
-/// row count and its own record bytes; a Program's node attempts have their
-/// own class, so a long run's node rows never prune the Applies, Enables and
-/// moves before them. All budgets together, with the failure-capture budget
-/// (at most a quarter of the page cap), stay well inside the page cap.
-struct RetentionClass {
-  std::string_view name;
-  std::int64_t record_bytes;
-};
-constexpr std::array<RetentionClass, 3> kRetentionClasses{{
-    {"routine", 16LL * 1024LL * 1024LL},
-    {"important", 16LL * 1024LL * 1024LL},
-    {"node_attempts", 32LL * 1024LL * 1024LL},
-}};
+/// Retention classes (format 11), in partition order. Each class keeps at
+/// most its own record byte budget
+/// (HistorianClassBudgets: OD-550, OD-591 Q-2); a class prunes only its own
+/// rows, oldest first, so a long run's node rows never prune the Applies,
+/// Enables and moves before them, and events and signal recordings never
+/// prune the change log. A signal recording is its `signal_recording_saved`
+/// header and its segments; class 4 prunes whole recordings, oldest first, by
+/// its byte budget and by the incident count bound (Q-8).
+constexpr std::array<std::string_view, 5> kRetentionClasses{
+    "routine", "important", "node_attempts", "change_log", "signal_recordings"};
 constexpr std::int64_t kNodeAttemptClass = 2;
+constexpr std::int64_t kChangeLogClass = 3;
+constexpr std::int64_t kSignalRecordingClass = 4;
+/// The change log: the closed list of record kinds that are changes of the
+/// cell (OD-550 (1)). The class is derived from the event type; producers
+/// carry no class.
+constexpr std::array<std::string_view, 6> kChangeLogEventTypes{
+    "application_started", "apply_finished", "applied_content", "applied_content_segment",
+    "system_time_changed", "history_exported"};
+constexpr std::array<std::string_view, 2> kSignalRecordingEventTypes{
+    "signal_recording_saved", "signal_recording_segment"};
+/// An applied document's segment is keyed by its document and its place,
+/// `<content_digest>/<segment_index>`, derived by the store from the payload
+/// (G slice 2): a re-Apply finds a segment already kept by one index seek.
+/// `p` is the payload JSON as SQL.
+std::string ContentSegmentKey(const std::string &p) {
+  return "json_extract(" + p + ",'$.content_digest')||'/'||json_extract(" + p + ",'$.segment_index')";
+}
+std::string IsContentSegment(const std::string &p) {
+  return "json_type(" + p + ",'$.content_digest')='text' AND json_type(" + p + ",'$.segment_index')='integer'";
+}
 
 // ``historian_events.application_start_id`` is the start a row belongs to
 // (format 7): the start whose Headless wrote it, or, for the previous-session
@@ -79,8 +93,7 @@ constexpr std::string_view kSchema = R"sql(
 CREATE TABLE historian_metadata (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   schema_id TEXT NOT NULL,
-  schema_version INTEGER NOT NULL,
-  record_retention INTEGER NOT NULL
+  schema_version INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE historian_events (
   sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -89,11 +102,12 @@ CREATE TABLE historian_events (
   event_type TEXT NOT NULL,
   severity TEXT NOT NULL,
   occurred_at_ns INTEGER NOT NULL,
-  occurred_at_wall TEXT NOT NULL,
   payload_json TEXT NOT NULL,
   payload_digest TEXT NOT NULL,
   event_digest TEXT NOT NULL,
-  application_start_id TEXT NOT NULL
+  application_start_id TEXT NOT NULL,
+  chain_previous TEXT NOT NULL,
+  chain_digest TEXT NOT NULL
 ) STRICT;
 CREATE INDEX historian_events_time_idx
   ON historian_events(occurred_at_ns DESC, sequence DESC);
@@ -120,12 +134,12 @@ CREATE INDEX historian_events_severity_idx ON historian_events(condition_severit
 CREATE INDEX historian_events_retention_idx ON historian_events(retention_class,sequence);
 CREATE INDEX historian_events_coverage_idx ON historian_events(retention_class,occurred_at_utc_ns);
 CREATE TABLE historian_retention (
-  partition INTEGER PRIMARY KEY CHECK(partition IN (0,1,2)),
+  partition INTEGER PRIMARY KEY CHECK(partition IN (0,1,2,3,4)),
   pruned_count INTEGER NOT NULL DEFAULT 0,
   pruned_bytes INTEGER NOT NULL DEFAULT 0,
   last_pruned_sequence INTEGER
 ) STRICT;
-INSERT INTO historian_retention(partition) VALUES(0),(1),(2);
+INSERT INTO historian_retention(partition) VALUES(0),(1),(2),(3),(4);
 CREATE TABLE historian_event_keys (
   sequence INTEGER NOT NULL REFERENCES historian_events(sequence) ON DELETE CASCADE,
   kind TEXT NOT NULL,
@@ -158,7 +172,7 @@ CREATE TABLE historian_captures (
   preceding_rows INTEGER NOT NULL CHECK(preceding_rows >= 0),
   preceding_limit TEXT NOT NULL CHECK(preceding_limit IN ('rows','bytes','history_start','pruned')),
   tail_rows INTEGER NOT NULL CHECK(tail_rows >= 0),
-  capture_bytes INTEGER NOT NULL CHECK(capture_bytes > 0),
+  capture_bytes INTEGER NOT NULL CHECK(capture_bytes >= 0),
   trigger_count INTEGER NOT NULL CHECK(trigger_count >= 1),
   trigger_overflow INTEGER NOT NULL CHECK(trigger_overflow >= 0),
   loss_at_open INTEGER NOT NULL CHECK(loss_at_open >= 0),
@@ -188,10 +202,14 @@ ALTER TABLE historian_events ADD COLUMN summary_json TEXT NOT NULL DEFAULT '';
 ALTER TABLE historian_events ADD COLUMN summary_digest TEXT NOT NULL DEFAULT '';
 )sql";
 
+// `error_reference` (OD-547 (4)): the record that holds an error whole names
+// the error's reference at its top level (core::ErrorReferenceText); only
+// there is it keyed, so a reference resolves to its one record.
 constexpr std::string_view kCorrelationNames =
     "'program_run_id','operation_id','action_span_id','node_instance_id','node_attempt_id',"
     "'intervention_session_id','rule_id','incident_id','condition_id','alarm_condition_id',"
-    "'activation_id','stop_event_id','resource_id','phase','parent_node_attempt_id'";
+    "'activation_id','stop_event_id','resource_id','phase','parent_node_attempt_id','error_reference','content_digest',"
+    "'signal_recording_id'";
 // Error and reason codes at any depth are keyed for search only (revision 5;
 // revision 6 adds the incident cause and closure codes); they are not
 // correlation filters or discovery kinds. Revision 9 keys `rule_id` (the
@@ -212,11 +230,15 @@ const std::set<std::string> kStartScopedKeys{
     "stop_event_id"};
 /// SQL condition on a ``json_tree`` row (columns prefixed by ``prefix``) that
 /// selects an indexed key: any indexed name with a text value, or a
-/// start-minted id with an integer value.
+/// start-minted id with an integer value. Resolved inputs are Program data;
+/// normalize json_tree's optional label quotes before excluding that subtree.
 std::string IndexedKeyCondition(const std::string &prefix) {
   return "(" + prefix + "type='text' OR (" + prefix + "type='integer' AND " + prefix + "key IN (" +
          std::string(kStartMintedIdNames) + "))) AND " + prefix + "key IN (" + kIndexedKeyNames +
-         ") AND length(CAST(" + prefix + "value AS BLOB)) BETWEEN 1 AND 1024 ";
+         ") AND (" + prefix + "key<>'error_reference' OR " + prefix + "path='$') AND length(CAST(" + prefix +
+         "value AS BLOB)) BETWEEN 1 AND 1024 AND "
+         "instr(replace(" + prefix +
+         "path,char(34),'')||'.','$.attempt.resolved_inputs.')<>1 ";
 }
 // Storage revisions 5-6: search covers only human-readable text, never the
 // payload JSON. Its trigram index was most of the database; kind, subject and
@@ -234,7 +256,8 @@ const std::string kSearchSchema = [] {
                "THEN json_extract(e.payload_json,'" + path + "')||char(10) END,'')||";
   }
   return "CREATE VIEW historian_search_content AS SELECT e.sequence,e.component,e.event_type," + details +
-         "ifnull((SELECT group_concat(k.value,char(10)) FROM historian_event_keys k WHERE k.sequence=e.sequence),'') "
+         "ifnull((SELECT group_concat(k.value,char(10)) FROM historian_event_keys k WHERE k.sequence=e.sequence "
+         "AND k.kind<>'content_segment'),'') "
          "AS details FROM historian_events e;"
          "CREATE VIRTUAL TABLE historian_search USING fts5(component,event_type,details,"
          "content='historian_search_content',content_rowid='sequence',tokenize='trigram');";
@@ -250,7 +273,8 @@ const std::string kProgramRecordTopLevelIdentitySchemaList = [] {
 const std::set<std::string> kCorrelationKeys{
     "program_run_id", "operation_id", "action_span_id", "node_instance_id", "node_attempt_id",
     "intervention_session_id", "rule_id", "incident_id", "condition_id", "alarm_condition_id",
-    "activation_id", "stop_event_id", "resource_id", "channel", "phase", "parent_node_attempt_id"};
+    "activation_id", "stop_event_id", "resource_id", "channel", "phase", "parent_node_attempt_id",
+    "error_reference", "signal_recording_id"};
 
 std::optional<std::string> RecordedClockOwner(const HistorianEvent &event) {
   if (!event.payload.is_object()) return std::nullopt;
@@ -264,7 +288,8 @@ std::optional<std::string> RecordedClockOwner(const HistorianEvent &event) {
   // Only this versioned native adapter proves which clock stamped the event:
   // the Kernel of the application start it names. Arbitrary nested
   // owner/session IDs are not a clock-domain assertion.
-  if (text("schema_version") == "manyforge.operation_history_event.v2") {
+  if (text("schema_version") == "manyforge.operation_history_event.v2" ||
+      text("schema_version") == "manyforge.operation_history_event.v3") {
     if (auto start = text("application_start_id")) return "kernel:" + *start;
   }
   return std::nullopt;
@@ -294,16 +319,21 @@ std::string RowStart(const HistorianEvent &event, const std::string &writing_sta
   return start != nullptr ? *start : writing_start;
 }
 
+/// A refused store condition: `code` with the typed problem naming the
+/// schema path that failed (OD-516 (3.1)). `external_text` is text from
+/// outside ManyForge (the SQLite library's own), cut once at the error.
 [[noreturn]] void StoreFail(const std::string &code,
-                            const std::string &message) {
-  throw EventHistorianError(code, message);
+                            const std::string_view path,
+                            const core::ProblemKind kind,
+                            std::string external_text = {}) {
+  throw EventHistorianError(
+      core::ProblemError(std::string(path), kind, std::move(external_text))
+          .AsError(code));
 }
 
 void Require(const bool condition, const std::string &code,
-             const std::string &message) {
-  if (!condition) {
-    StoreFail(code, message);
-  }
+             const std::string_view path, const core::ProblemKind kind) {
+  if (!condition) StoreFail(code, path, kind);
 }
 
 std::string SqliteDetail(sqlite3 *database, const int result) {
@@ -318,8 +348,10 @@ const char *SqliteCapacityCode(const int result, const char *fallback) {
 void Check(sqlite3 *database, const int result,
            const std::string_view operation) {
   if (result != SQLITE_OK) {
-    StoreFail(SqliteCapacityCode(result, "historian_storage_failure"),
-              std::string(operation) + ": " + SqliteDetail(database, result));
+    StoreFail(SqliteCapacityCode(result, "historian_storage_failure"), operation,
+              result == SQLITE_FULL ? core::ProblemKind::too_large
+                                    : core::ProblemKind::unavailable,
+              SqliteDetail(database, result));
   }
 }
 
@@ -331,10 +363,13 @@ void Exec(sqlite3 *database, const std::string &sql) {
     const std::string detail =
         error == nullptr ? SqliteDetail(database, result) : error;
     sqlite3_free(error);
-    StoreFail(SqliteCapacityCode(result, result == SQLITE_BUSY || result == SQLITE_LOCKED
-                                             ? "historian_storage_busy"
-                                             : "historian_storage_failure"),
-              "execute SQLite statement: " + detail);
+    const std::string_view code =
+        SqliteCapacityCode(result, result == SQLITE_BUSY || result == SQLITE_LOCKED
+                                       ? "historian_storage_busy"
+                                       : "historian_storage_failure");
+    throw EventHistorianError(
+        core::ProblemError("sql.execute", core::ProblemKind::unavailable, detail)
+            .AsError(code));
   }
 }
 
@@ -343,7 +378,7 @@ sqlite3_stmt *Prepare(sqlite3 *database, const std::string &sql) {
   Check(database,
         sqlite3_prepare_v3(database, sql.c_str(), static_cast<int>(sql.size()),
                            SQLITE_PREPARE_PERSISTENT, &statement, nullptr),
-        "prepare SQLite statement");
+        "sqlite.prepare");
   return statement;
 }
 
@@ -412,16 +447,16 @@ public:
     Check(database_,
           sqlite3_bind_text(statement_, index, value.data(),
                             static_cast<int>(value.size()), SQLITE_TRANSIENT),
-          "bind SQLite text");
+          "sqlite.bind.text");
   }
 
   void Bind(const int index, const std::int64_t value) {
     Check(database_, sqlite3_bind_int64(statement_, index, value),
-          "bind SQLite integer");
+          "sqlite.bind.integer");
   }
 
   void BindNull(const int index) {
-    Check(database_, sqlite3_bind_null(statement_, index), "bind SQLite null");
+    Check(database_, sqlite3_bind_null(statement_, index), "sqlite.bind.null");
   }
 
   [[nodiscard]] bool IsNull(const int column) const {
@@ -436,21 +471,24 @@ public:
     if (result == SQLITE_DONE) {
       return false;
     }
-    StoreFail(SqliteCapacityCode(result, result == SQLITE_INTERRUPT ? "historian_query_budget_exceeded" :
-              result == SQLITE_BUSY || result == SQLITE_LOCKED
-                  ? "historian_storage_busy"
-                  : "historian_storage_failure"),
-              "step SQLite statement: " + SqliteDetail(database_, result));
+    const std::string code(
+        SqliteCapacityCode(result, result == SQLITE_BUSY || result == SQLITE_LOCKED
+                                       ? "historian_storage_busy"
+                                       : "historian_storage_failure"));
+    StoreFail(code, "sqlite.step",
+              code == "historian_storage_full" ? core::ProblemKind::too_large
+                                               : core::ProblemKind::unavailable,
+              SqliteDetail(database_, result));
   }
 
   [[nodiscard]] std::string Text(const int column) const {
     Require(sqlite3_column_type(statement_, column) == SQLITE_TEXT,
             "historian_storage_corrupt",
-            "historian text column has an invalid type");
+            "historian_events.column", core::ProblemKind::wrong_type);
     const auto *bytes = sqlite3_column_text(statement_, column);
     const auto size = sqlite3_column_bytes(statement_, column);
     Require(bytes != nullptr && size >= 0, "historian_storage_corrupt",
-            "historian text column is unreadable");
+            "historian_events.column", core::ProblemKind::integrity_failed);
     return std::string(reinterpret_cast<const char *>(bytes),
                        static_cast<std::size_t>(size));
   }
@@ -458,7 +496,7 @@ public:
   [[nodiscard]] std::int64_t Integer(const int column) const {
     Require(sqlite3_column_type(statement_, column) == SQLITE_INTEGER,
             "historian_storage_corrupt",
-            "historian integer column has an invalid type");
+            "historian_events.column", core::ProblemKind::wrong_type);
     return sqlite3_column_int64(statement_, column);
   }
 
@@ -502,37 +540,58 @@ private:
   sqlite3 *database_{};
 };
 
+/// OD-553: the commit of a batch holding change-log records is synced to
+/// stable storage. ``synchronous`` cannot change inside a transaction, so the
+/// scope is opened before BEGIN and ends after COMMIT (or the rollback) with
+/// the connection back at NORMAL.
+class DurableCommitScope final {
+public:
+  DurableCommitScope(sqlite3 *database, const bool durable) : database_(database), durable_(durable) {
+    if (durable_) Exec(database_, "PRAGMA synchronous=FULL");
+  }
+  ~DurableCommitScope() {
+    if (durable_) sqlite3_exec(database_, "PRAGMA synchronous=NORMAL", nullptr, nullptr, nullptr);
+  }
+  DurableCommitScope(const DurableCommitScope &) = delete;
+  DurableCommitScope &operator=(const DurableCommitScope &) = delete;
+
+private:
+  sqlite3 *database_{};
+  bool durable_{};
+};
+
 /// Execute one statement that returns no row.
 template <typename Source>
 void Run(Source &&database, const std::string &sql) {
   Statement statement(database, sql);
-  Require(!statement.Step(), "historian_storage_corrupt", "SQLite statement returned a row");
+  Require(!statement.Step(), "historian_storage_corrupt", "sqlite.statement",
+          core::ProblemKind::mismatch);
 }
 
 template <typename Source>
 std::int64_t ScalarInteger(Source &&database, const std::string &sql) {
   Statement statement(database, sql);
-  Require(statement.Step(), "historian_storage_corrupt",
-          "SQLite scalar query returned no row");
+  Require(statement.Step(), "historian_storage_corrupt", "sqlite.scalar",
+          core::ProblemKind::missing);
   const auto result = statement.Integer(0);
-  Require(!statement.Step(), "historian_storage_corrupt",
-          "SQLite scalar query returned multiple rows");
+  Require(!statement.Step(), "historian_storage_corrupt", "sqlite.scalar",
+          core::ProblemKind::cardinality);
   return result;
 }
 
 std::filesystem::path ValidatePath(std::filesystem::path path) {
   Require(!path.empty() && path.filename() != "." && path.filename() != "..",
-          "historian_path_invalid", "historian database path is invalid");
+          "historian_path_invalid", "history.path", core::ProblemKind::invalid_value);
   std::error_code error;
   path = std::filesystem::absolute(path, error).lexically_normal();
-  Require(!error, "historian_path_invalid",
-          "historian database path cannot be resolved");
+  Require(!error, "historian_path_invalid", "history.path",
+          core::ProblemKind::unavailable);
   const auto parent_status =
       std::filesystem::symlink_status(path.parent_path(), error);
   Require(!error && std::filesystem::is_directory(parent_status) &&
               !std::filesystem::is_symlink(parent_status),
-          "historian_path_invalid",
-          "historian parent must be an existing non-symlink directory");
+          "historian_path_invalid", "history.path.parent",
+          core::ProblemKind::not_allowed);
   for (const auto &candidate :
        {path, std::filesystem::path(path.string() + "-wal"),
         std::filesystem::path(path.string() + "-shm")}) {
@@ -542,12 +601,12 @@ std::filesystem::path ValidatePath(std::filesystem::path path) {
       continue;
     }
     Require(!error && !std::filesystem::is_symlink(status),
-            "historian_path_invalid",
-            "historian database or sidecar must not be a symlink");
+            "historian_path_invalid", "history.path.file",
+            core::ProblemKind::not_allowed);
     if (std::filesystem::exists(status)) {
       Require(std::filesystem::is_regular_file(status),
-              "historian_path_invalid",
-              "historian database or sidecar must be a regular file");
+              "historian_path_invalid", "history.path.file",
+              core::ProblemKind::wrong_type);
     }
   }
   return path;
@@ -577,7 +636,8 @@ CanonicalValue::Array OlderHistoryFiles(const std::filesystem::path &directory) 
     const int format = std::stoi(std::string(digits));
     if (format < kHistorianUserVersion) found.emplace_back(format, name);
   }
-  Require(!error, "historian_path_invalid", "historian directory cannot be listed");
+  Require(!error, "historian_path_invalid", "history.path.directory",
+          core::ProblemKind::unavailable);
   std::sort(found.begin(), found.end());
   CanonicalValue::Array files;
   for (const auto &[format, name] : found) {
@@ -602,64 +662,81 @@ std::set<std::string> SchemaObjectNames(sqlite3 *database) {
 
 void ValidateQuery(const HistorianQuery &query) {
   Require(query.limit <= kMaximumHistorianPageSize, "historian_query_invalid",
-          "history page limit exceeds 10000");
+          "query.limit", core::ProblemKind::too_large);
   Require(query.components.size() <= 256U && query.event_types.size() <= 256U,
-          "historian_query_invalid", "history filter exceeds 256 values");
+          "historian_query_invalid", "query.components", core::ProblemKind::too_large);
   Require((!query.start_ns && !query.end_ns) || query.clock_owner.has_value(),
-          "historian_query_invalid", "monotonic filters require an exact clock_owner; use UTC across owners");
+          "historian_query_invalid", "query.clock_owner", core::ProblemKind::missing);
   Require((!query.start_utc_ns || *query.start_utc_ns >= 0) &&
               (!query.end_utc_ns || *query.end_utc_ns >= 0) &&
               (!query.start_utc_ns || !query.end_utc_ns || *query.start_utc_ns <= *query.end_utc_ns),
-          "historian_query_invalid", "history UTC bounds are invalid");
+          "historian_query_invalid", "query.start_utc_ns",
+          core::ProblemKind::out_of_range);
   for (const auto &severity : query.severities) {
     Require(std::set<std::string>{"DEBUG", "INFO", "WARN", "ERROR", "CRITICAL"}.contains(severity),
-            "historian_query_invalid", "unsupported history severity");
+            "historian_query_invalid", "query.severities", core::ProblemKind::unsupported);
   }
   for (const auto &[kind, value] : query.correlations) {
     Require(kCorrelationKeys.contains(kind) && !value.empty() && value.size() <= 1024U &&
                 content_identity::is_utf8_nfc(value),
-            "historian_query_invalid", "unsupported or invalid history correlation");
+            "historian_query_invalid", "query.correlations",
+            core::ProblemKind::unsupported);
   }
   Require(!query.application_start_id ||
               core::ParseApplicationStartId(*query.application_start_id).has_value(),
-          "historian_query_invalid", "history application_start_id must be 16 lowercase hex characters");
+          "historian_query_invalid", "query.application_start_id",
+          core::ProblemKind::invalid_identifier);
   Require(!query.clock_owner || (!query.clock_owner->empty() && query.clock_owner->size() <= 1024U &&
               content_identity::is_utf8_nfc(*query.clock_owner)),
-          "historian_query_invalid", "invalid history clock owner");
+          "historian_query_invalid", "query.clock_owner",
+          core::ProblemKind::invalid_value);
+  Require(!query.retention_class ||
+              std::set<std::string>{"change_log", "events", "signal_recordings"}.contains(*query.retention_class),
+          "historian_query_invalid", "query.retention_class", core::ProblemKind::unsupported);
   Require(!query.alarm_phase || std::set<std::string>{"all", "activated", "returned", "acknowledged", "raw"}.contains(*query.alarm_phase),
-          "historian_query_invalid", "unsupported alarm history phase");
+          "historian_query_invalid", "query.alarm_phase", core::ProblemKind::unsupported);
   if (!query.search.empty()) {
     const auto characters = std::count_if(query.search.begin(), query.search.end(),
         [](unsigned char byte) { return (byte & 0xc0U) != 0x80U; });
     Require(query.search.size() <= 256U && characters >= 3 && content_identity::is_utf8_nfc(query.search),
-            "historian_query_invalid", "indexed search requires 3 or more Unicode characters and at most 256 bytes");
+            "historian_query_invalid", "query.search", core::ProblemKind::too_large);
   }
   if (query.start_ns.has_value()) {
-    Require(*query.start_ns >= 0, "historian_query_invalid",
-            "history start_ns must be nonnegative");
+    Require(*query.start_ns >= 0, "historian_query_invalid", "query.start_ns",
+            core::ProblemKind::out_of_range);
   }
   if (query.end_ns.has_value()) {
-    Require(*query.end_ns >= 0, "historian_query_invalid",
-            "history end_ns must be nonnegative");
+    Require(*query.end_ns >= 0, "historian_query_invalid", "query.end_ns",
+            core::ProblemKind::out_of_range);
   }
   if (query.start_ns.has_value() && query.end_ns.has_value()) {
     Require(*query.start_ns <= *query.end_ns, "historian_query_invalid",
-            "history start_ns must not exceed end_ns");
+            "query.start_ns", core::ProblemKind::out_of_range);
   }
   if (query.before_sequence.has_value()) {
     Require(*query.before_sequence != 0U &&
                 *query.before_sequence <= kMaximumSafeInteger,
-            "historian_query_invalid", "history before_sequence is invalid");
+            "historian_query_invalid", "query.before_sequence",
+            core::ProblemKind::out_of_range);
+  }
+  if (query.after_sequence) {
+    Require(*query.after_sequence <= kMaximumSafeInteger,
+            "historian_query_invalid", "query.after_sequence",
+            core::ProblemKind::out_of_range);
+    Require(!query.before_sequence, "historian_query_invalid",
+            "query.after_sequence", core::ProblemKind::invalid_value);
   }
   for (const auto &value : query.components) {
     Require(!value.empty() && value.size() <= 1024U &&
                 content_identity::is_utf8_nfc(value),
-            "historian_query_invalid", "history component filter is invalid");
+            "historian_query_invalid", "query.components",
+            core::ProblemKind::invalid_value);
   }
   for (const auto &value : query.event_types) {
     Require(!value.empty() && value.size() <= 1024U &&
                 content_identity::is_utf8_nfc(value),
-            "historian_query_invalid", "history event filter is invalid");
+            "historian_query_invalid", "query.event_types",
+            core::ProblemKind::invalid_value);
   }
 }
 
@@ -674,9 +751,16 @@ std::string Placeholders(const std::size_t count) {
   return result;
 }
 
-/// Important rows first (unchanged by format 10), then a Program's node
+/// The change log first, then signal recordings (both by event type), then
+/// important rows (unchanged since format 10), then a Program's node
 /// attempts, else routine.
 std::int64_t RetentionPartition(const HistorianEvent &event) {
+  if (std::find(kChangeLogEventTypes.begin(), kChangeLogEventTypes.end(), event.event_type) !=
+      kChangeLogEventTypes.end())
+    return kChangeLogClass;
+  if (std::find(kSignalRecordingEventTypes.begin(), kSignalRecordingEventTypes.end(), event.event_type) !=
+      kSignalRecordingEventTypes.end())
+    return kSignalRecordingClass;
   const auto severity = HistorianConditionSeverity(event);
   if (severity == "ERROR" || severity == "CRITICAL" ||
       event.event_type.find("stop") != std::string::npos ||
@@ -686,9 +770,25 @@ std::int64_t RetentionPartition(const HistorianEvent &event) {
   // nodes are the node attempts' kind of rows.
   if (event.event_type == "program_flight_recorder") return 1;
   return event.event_type == "program_node_attempt_finished" ||
-                 event.event_type == "program_node_counts"
+                 event.event_type == "program_node_counts" || event.event_type == "program_run_text_sizes"
              ? kNodeAttemptClass
              : 0;
+}
+
+/// The hash chain (OD-550 (6), OD-591 Q-14): every row stores the digest of
+/// the row committed before it (`chain_previous`; the first row of a file
+/// takes `kChainStart`) and its own, over that digest, its sequence, its
+/// application start and its event digest. The chain follows commit
+/// (sequence) order, never a wall clock. Independent pruning leaves holes the
+/// pruning status accounts for; a hole breaks the link, not the row's own hash.
+/// manyforge_headless_api/history_export.py computes the same formula.
+const std::string kChainStart = "sha256:" + std::string(64U, '0');
+
+std::string ChainDigest(const std::string &previous, const std::int64_t sequence,
+                        const std::string &application_start_id, const std::string &event_digest) {
+  return content_identity::sha256_digest("manyforge.history_chain.v1\n" + previous + "\n" +
+                                         std::to_string(sequence) + "\n" + application_start_id + "\n" +
+                                         event_digest);
 }
 
 std::string SummaryDigest(std::int64_t sequence, const std::string& event_digest,
@@ -698,31 +798,34 @@ std::string SummaryDigest(std::int64_t sequence, const std::string& event_digest
                                          summary);
 }
 
-std::string SummaryJson(const HistorianEvent& event) {
+std::string SummaryJson(const HistorianEvent& event, const std::optional<std::string>& clock) {
   // Clock regression is a later derived index flag, not immutable event data.
   return content_identity::canonical_json(HistorianSummaryEventValue(
-      event, HistorianRecordedUtcNs(event.occurred_at_wall), RecordedClockOwner(event), false));
+      event, event.occurred_at_utc_ns, clock, false));
 }
 
 CanonicalValue ReadStoredSummary(const Statement& row) {
   const auto sequence = row.Integer(0);
   Require(sequence > 0 && static_cast<std::uint64_t>(sequence) <= kMaximumSafeInteger,
-          "historian_storage_corrupt", "historian summary sequence is invalid");
+          "historian_storage_corrupt", "historian_events.sequence",
+          core::ProblemKind::out_of_range);
   const auto text = row.Text(1);
   Require(text.size() <= kMaximumSummaryBytes &&
               SummaryDigest(sequence, row.Text(3), text) == row.Text(2),
-          "historian_storage_corrupt", "historian summary digest differs from stored bytes");
+          "historian_storage_corrupt", "historian_events.summary_digest",
+          core::ProblemKind::integrity_failed);
   CanonicalValue value;
   try {
     value = content_identity::parse_canonical_json(
         text, content_identity::CanonicalJsonParseLimits{kMaximumSummaryBytes, 4U, 64U});
   } catch (const std::exception& error) {
-    StoreFail("historian_storage_corrupt",
-              "invalid historian summary: " + std::string(error.what()));
+    StoreFail("historian_storage_corrupt", "historian_events.summary_json",
+              core::ProblemKind::syntax);
   }
   Require(value.is_object() && value.find_object_member("wall_clock_regressed") != nullptr &&
               (row.Integer(4) == 0 || row.Integer(4) == 1),
-          "historian_storage_corrupt", "historian summary flag is invalid");
+          "historian_storage_corrupt", "historian_events.summary_json",
+          core::ProblemKind::invalid_value);
   auto fields = value.as_object();
   for (auto& [name, field] : fields) {
     if (name == "wall_clock_regressed") field = CanonicalValue(row.Integer(4) != 0);
@@ -736,66 +839,49 @@ CanonicalValue ReadStoredSummary(const Statement& row) {
 HistorianStoredEvent ReadStoredEvent(const Statement &row) {
   const auto sequence = row.Integer(0);
   Require(sequence > 0 && static_cast<std::uint64_t>(sequence) <= kMaximumSafeInteger,
-          "historian_storage_corrupt", "historian event sequence is invalid");
-  const auto payload_json = row.Text(7);
+          "historian_storage_corrupt", "historian_events.sequence",
+          core::ProblemKind::out_of_range);
+  auto payload_json = row.Text(7);
   Require(content_identity::sha256_digest(payload_json) == row.Text(8),
-          "historian_storage_corrupt", "historian payload digest does not match stored bytes");
+          "historian_storage_corrupt", "historian_events.payload_digest",
+          core::ProblemKind::integrity_failed);
   CanonicalValue payload;
   try {
     payload = content_identity::parse_canonical_json(payload_json,
         content_identity::CanonicalJsonParseLimits{kMaximumHistorianPayloadBytes, 65U, 250000U});
   } catch (const std::exception &error) {
-    StoreFail("historian_storage_corrupt",
-              "historian payload is not strict canonical JSON: " + std::string(error.what()));
+    StoreFail("historian_storage_corrupt", "historian_events.payload_json",
+              core::ProblemKind::syntax);
   }
+  // The strict parse proved the stored text is the payload's canonical JSON.
+  // The UTC column is the event's own time: the event id and the event
+  // digest below bind it (null: the record has no valid UTC time).
+  const auto utc = row.IsNull(6) ? std::nullopt : std::optional<std::int64_t>(row.Integer(6));
   auto event = MakeHistorianEvent(row.Text(2), row.Text(3), row.Text(4), row.Integer(5),
-                                  row.Text(6), std::move(payload));
-  const auto event_json = content_identity::canonical_json(HistorianPersistenceValue(event));
+                                  utc, std::move(payload), std::move(payload_json));
+  const auto event_json = HistorianPersistenceJson(event);
   Require(event.event_id == row.Text(1) &&
               content_identity::sha256_digest(event_json) == row.Text(9),
-          "historian_storage_corrupt", "historian event identity or digest is invalid");
-  const auto utc = HistorianRecordedUtcNs(event.occurred_at_wall);
+          "historian_storage_corrupt", "historian_events.event_id",
+          core::ProblemKind::integrity_failed);
   const auto owner = RecordedClockOwner(event);
-  const auto flag = row.Integer(12);
-  Require(utc.has_value() != row.IsNull(10) && (!utc || *utc == row.Integer(10)) &&
-              owner.has_value() != row.IsNull(11) && (!owner || *owner == row.Text(11)) &&
-              (flag == 0 || flag == 1) && row.Text(13) == HistorianConditionSeverity(event) &&
-              row.Integer(14) == RetentionPartition(event) &&
-              row.Integer(15) == static_cast<std::int64_t>(event_json.size()),
-          "historian_storage_corrupt", "historian query index does not match the original event");
-  return {static_cast<std::uint64_t>(sequence), std::move(event), utc, owner, flag == 1};
+  const auto flag = row.Integer(11);
+  Require(owner.has_value() != row.IsNull(10) && (!owner || *owner == row.Text(10)) &&
+              (flag == 0 || flag == 1) && row.Text(12) == HistorianConditionSeverity(event) &&
+              row.Integer(13) == RetentionPartition(event) &&
+              row.Integer(14) == static_cast<std::int64_t>(event_json.size()),
+          "historian_storage_corrupt", "historian_events",
+          core::ProblemKind::integrity_failed);
+  return {static_cast<std::uint64_t>(sequence), std::move(event), owner, flag == 1};
 }
 
+// Column indexes: 0-9 the event (6: occurred_at_utc_ns), 10-14 its derived
+// index columns (14: record_bytes); callers append theirs from 15.
 constexpr std::string_view kEventColumns =
-    "sequence,event_id,component,event_type,severity,occurred_at_ns,occurred_at_wall,"
+    "sequence,event_id,component,event_type,severity,occurred_at_ns,occurred_at_utc_ns,"
     "payload_json,payload_digest,event_digest";
 const std::string kIndexedEventColumns = std::string(kEventColumns) +
-    ",occurred_at_utc_ns,clock_owner,wall_clock_regressed,condition_severity,retention_class,record_bytes";
-
-class QueryBudget final {
- public:
-  explicit QueryBudget(sqlite3 *database) : database_(database),
-      deadline_(std::chrono::steady_clock::now() + std::chrono::milliseconds(100)) {
-    sqlite3_progress_handler(database_, 1000, [](void *self) {
-      return std::chrono::steady_clock::now() >= static_cast<QueryBudget *>(self)->deadline_ ? 1 : 0;
-    }, this);
-  }
-  ~QueryBudget() { sqlite3_progress_handler(database_, 0, nullptr, nullptr); }
-  void Check() const {
-    Require(std::chrono::steady_clock::now() < deadline_, "historian_query_budget_exceeded",
-            "history query exceeded its 100 ms work budget; narrow the filters");
-  }
-  bool YieldExportPage() const {
-    // Leave half the hard budget for a final already-started bounded record.
-    // Pagination returns verified work; it never hides a failed verification.
-    Check();
-    return std::chrono::steady_clock::now() >= deadline_ - std::chrono::milliseconds(50);
-  }
-
- private:
-  sqlite3 *database_;
-  std::chrono::steady_clock::time_point deadline_;
-};
+    ",clock_owner,wall_clock_regressed,condition_severity,retention_class,record_bytes";
 
 struct PartitionUsage {
   std::int64_t count{}, bytes{}, unknown_time{}, regressed_time{};
@@ -815,7 +901,7 @@ void AccumulateUsage(RetainedUsage &usage, const HistorianStoredEvent &stored, s
   auto &part = usage.at(UsageBucket(RetentionPartition(stored.event), capture_refs));
   ++part.count;
   part.bytes += bytes;
-  part.unknown_time += !stored.occurred_at_utc_ns;
+  part.unknown_time += !stored.event.occurred_at_utc_ns;
   part.regressed_time += stored.wall_clock_regressed;
 }
 
@@ -826,7 +912,7 @@ void AccumulateUsage(RetainedUsage &usage, const HistorianStoredEvent &stored, s
 /// but is itself INFO: it neither opens nor joins a capture as a trigger.
 bool IsFailureTrigger(const HistorianEvent &event) {
   return event.severity == "ERROR" || event.severity == "CRITICAL" ||
-         event.event_type == "program_flight_recorder";
+         event.event_type == "program_flight_recorder" || event.event_type == "signal_recording_saved";
 }
 
 } // namespace
@@ -834,22 +920,19 @@ bool IsFailureTrigger(const HistorianEvent &event) {
 class SqliteEventHistoryStore::Impl final {
 public:
   Impl(const std::filesystem::path &directory, std::string application_start_id,
-       const std::size_t record_retention, HistorianCaptureLimits capture_limits,
-       HistorianWriterClock writer_clock)
+       HistorianCaptureLimits capture_limits,
+       HistorianWriterClock writer_clock, HistorianCommitObserver commit_observer,
+       const HistorianClassBudgets &class_budgets)
       : database_path_(ValidatePath(SqliteEventHistoryStore::DatabasePath(directory))),
-        older_history_files_(OlderHistoryFiles(database_path_.parent_path())),
         application_start_id_(std::move(application_start_id)),
-        record_retention_(record_retention),
         capture_limits_(capture_limits),
+        class_budgets_(class_budgets),
         writer_clock_(writer_clock ? std::move(writer_clock) : HistorianWriterClock([] {
           return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
               std::chrono::steady_clock::now().time_since_epoch()).count());
         })),
         writer_epoch_(NewWriterEpoch()) {
-    Require(record_retention_ != 0U &&
-                record_retention_ <= kMaximumRecordRetention,
-            "historian_configuration_invalid",
-            "historian retention must be between 1 and 1000000 records");
+    commit_observer_ = std::move(commit_observer);
     Require(capture_limits_.preceding_rows <= 100000U &&
                 capture_limits_.tail_rows <= 100000U &&
                 capture_limits_.tail_duration.count() >= 0 &&
@@ -858,14 +941,26 @@ public:
                 capture_limits_.capture_bytes > capture_limits_.preceding_bytes &&
                 capture_limits_.capture_bytes >= kMinimumCaptureBytes &&
                 capture_limits_.protected_bytes >= capture_limits_.capture_bytes &&
-                capture_limits_.protected_bytes <= kMaximumDatabasePageImageBytes / 4 &&
                 capture_limits_.live_captures >= 1U && capture_limits_.live_captures <= 1024U &&
                 capture_limits_.recorded_triggers >= 1U && capture_limits_.recorded_triggers <= 1024U,
             "historian_configuration_invalid",
-            "historian failure capture limits are inconsistent");
+            "historian.capture_limits", core::ProblemKind::out_of_range);
+    // The record bytes the budgets and the capture budget let the store keep,
+    // at the on-disk bytes per record byte, stay within the file's ceiling:
+    // the class byte budgets prune long before the ceiling is a full disk.
+    constexpr auto kRecordByteLimit = kHistorianDatabaseByteLimit / kHistorianDiskBytesPerRecordByte;
+    std::int64_t record_bytes = capture_limits_.protected_bytes;
+    bool budgets_valid = record_bytes <= kRecordByteLimit;
+    for (const auto budget : class_budgets_.record_bytes) {
+      budgets_valid = budgets_valid && budget > 0 && budget <= kRecordByteLimit - record_bytes;
+      if (budgets_valid) record_bytes += budget;
+    }
+    Require(budgets_valid, "historian_configuration_invalid", "historian.class_budgets",
+            core::ProblemKind::out_of_range);
     Require(sqlite3_libversion_number() >= 3037000,
-            "historian_storage_unsupported",
-            "historian requires SQLite 3.37.0 or newer");
+            "historian_storage_unsupported", "sqlite.version",
+            core::ProblemKind::version_unsupported);
+    older_history_files_ = OlderHistoryFiles(database_path_.parent_path());
     const auto result =
         sqlite3_open_v2(database_path_.string().c_str(), &database_,
                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
@@ -878,17 +973,21 @@ public:
         database_ = nullptr;
       }
       StoreFail(SqliteCapacityCode(result, "historian_storage_failure"),
-                "open historian database: " + detail);
+                "sqlite.open",
+                result == SQLITE_FULL ? core::ProblemKind::too_large
+                                      : core::ProblemKind::unavailable,
+                detail);
     }
     try {
       Require(sqlite3_db_readonly(database_, "main") == 0, "historian_storage_failure",
-              "historian requires writable storage; read-only fallback is not healthy persistence");
+              "history.path", core::ProblemKind::not_allowed);
       Configure();
       InitializeOrValidate();
       // Start every session from an empty log (no reader exists yet).
       Require(CheckpointWal(SQLITE_CHECKPOINT_TRUNCATE), "historian_storage_busy",
-              "historian write-ahead log could not be reclaimed at open");
-      OpenReader();
+              "sqlite.checkpoint", core::ProblemKind::unavailable);
+      PublishUsage();
+      reader_ = OpenReadConnection();
     } catch (...) {
       if (reader_ != nullptr) sqlite3_close(reader_);
       reader_ = nullptr;
@@ -919,23 +1018,45 @@ public:
   IEventHistoryStore::AppendBatchResult AppendBatch(const std::span<const HistorianEvent> events) {
     IEventHistoryStore::AppendBatchResult result;
     if (events.empty()) return result;
-    std::lock_guard lock(mutex_);
+    std::optional<std::uint64_t> committed;
+    {
+      std::lock_guard lock(mutex_);
+      committed = AppendBatchLocked(events, result);
+    }
+    // OD-497 (19): after the commit, with no store lock held.
+    if (committed && commit_observer_) commit_observer_(*committed);
+    return result;
+  }
+
+  /// The newest sequence this batch stored, when it stored one.
+  std::optional<std::uint64_t> AppendBatchLocked(const std::span<const HistorianEvent> events,
+                                                 IEventHistoryStore::AppendBatchResult &result) {
     RequireOpen();
     RequireReclaimableWal();
+    // The writer knows the batch before it begins: a change-log record makes
+    // its commit synchronous (OD-553), on this thread only.
+    const bool durable = std::any_of(events.begin(), events.end(), [](const HistorianEvent &event) {
+      return RetentionPartition(event) == kChangeLogClass;
+    });
+    DurableCommitScope durable_commit(database_, durable);
     Transaction transaction(database_);
     RequireUnchanged();
     auto usage = usage_;
     auto epoch_first = epoch_first_sequence_;
+    auto chain_head = chain_head_;
     std::int64_t batch_record_bytes = 0;
+    // The newest sequence a committed event of this batch took.
+    std::int64_t stored_sequence = 0;
     for (const auto &event : events) {
       // The rest of the batch is left for the writer's next transaction.
       if (batch_record_bytes >= kMaximumBatchRecordBytes) break;
       Run(statements_, "SAVEPOINT historian_event");
       auto event_usage = usage;
       auto event_epoch_first = epoch_first;
+      auto event_chain = chain_head;
       std::int64_t record_bytes = 0;
       try {
-        result.statuses.push_back(AppendInTransaction(event, event_usage, event_epoch_first, record_bytes));
+        result.statuses.push_back(AppendInTransaction(event, event_usage, event_epoch_first, record_bytes, event_chain));
       } catch (...) {
         // SQLite may already have rolled back the whole transaction (a full
         // or failing disk): then nothing of the batch is committed.
@@ -946,16 +1067,41 @@ public:
         break;
       }
       Run(statements_, "RELEASE historian_event");
+      if (result.statuses.back() == IEventHistoryStore::AppendStatus::kStored)
+        stored_sequence = appended_sequence_;
       batch_record_bytes += record_bytes;
       usage = event_usage;
       epoch_first = event_epoch_first;
+      chain_head = event_chain;
     }
     transaction.Commit();
+    last_commit_durable_.store(durable, std::memory_order_relaxed);
     usage_ = usage;
+    chain_head_ = chain_head;
     PublishUsage();
     epoch_first_sequence_ = epoch_first;
+    std::optional<std::uint64_t> committed;
+    if (stored_sequence > 0) {
+      committed = static_cast<std::uint64_t>(stored_sequence);
+      last_committed_sequence_.store(*committed, std::memory_order_release);
+    }
     if (wal_pages_ >= kWalCheckpointPages) CheckpointWal(SQLITE_CHECKPOINT_PASSIVE);
-    return result;
+    return committed;
+  }
+
+  [[nodiscard]] std::uint64_t LastCommittedSequence() const noexcept {
+    return last_committed_sequence_.load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] bool LastCommitDurable() const noexcept {
+    return last_commit_durable_.load(std::memory_order_relaxed);
+  }
+
+  /// The interface's reads on its one read connection, one at a time.
+  template <class Read>
+  auto WithReader(Read read) {
+    std::lock_guard lock(reader_mutex_);
+    return read(reader_);
   }
 
   void ObserveDeliveryLoss(const std::uint64_t cumulative_losses) {
@@ -966,18 +1112,19 @@ public:
         std::memory_order_relaxed);
   }
 
-  CanonicalValue Captures(const std::optional<std::uint64_t> before_capture_id,
+  /// The reads (OD-454): on `reader`, a read connection, never the writer's;
+  /// the caller holds it for one thread (a Reader, or the interface's
+  /// connection under its lock).
+  CanonicalValue Captures(sqlite3 *reader, const std::optional<std::uint64_t> before_capture_id,
                           const std::size_t limit) {
     Require(limit >= 1U && limit <= 32U, "historian_query_invalid",
-            "capture page limit must be between 1 and 32");
+            "captures.limit", core::ProblemKind::out_of_range);
     Require(!before_capture_id || (*before_capture_id > 0U && *before_capture_id <= kMaximumSafeInteger),
-            "historian_query_invalid", "capture cursor is invalid");
-    // OD-454: the read connection and its own lock; never the writer's.
-    std::lock_guard lock(reader_mutex_);
-    RequireReaderOpen();
-    ReadSnapshot snapshot(reader_);
-    QueryBudget budget(reader_);
-    Statement rows(reader_, "SELECT capture_id FROM historian_captures WHERE capture_id<? "
+            "historian_query_invalid", "captures.before_capture_id",
+            core::ProblemKind::out_of_range);
+    RequireReaderOpen(reader);
+    ReadSnapshot snapshot(reader);
+    Statement rows(reader, "SELECT capture_id FROM historian_captures WHERE capture_id<? "
                               "ORDER BY capture_id DESC LIMIT ?");
     rows.Bind(1, before_capture_id ? static_cast<std::int64_t>(*before_capture_id)
                                    : std::numeric_limits<std::int64_t>::max());
@@ -988,8 +1135,7 @@ public:
     if (truncated) identities.resize(limit);
     CanonicalValue::Array captures;
     for (const auto identity : identities) {
-      captures.push_back(CaptureEvidence(reader_, identity));
-      budget.Check();
+      captures.push_back(CaptureEvidence(reader, identity));
     }
     return CanonicalValue(CanonicalValue::Object{
         {"schema_version", CanonicalValue(std::string(kHistorianCapturePageSchemaVersion))},
@@ -997,28 +1143,37 @@ public:
         {"truncated", CanonicalValue(truncated)},
         {"next_before_capture_id", truncated
             ? CanonicalValue(std::to_string(identities.back())) : CanonicalValue(nullptr)},
-        {"retention", Retention(reader_, *PublishedUsage())},
+        {"retention", Retention(reader, *PublishedUsage())},
     });
   }
 
-  HistorianPage Query(const HistorianQuery& query, CanonicalValue::Array* summaries = nullptr,
-                      bool exporting = false) {
+  HistorianPage Query(sqlite3 *reader, const HistorianQuery& query,
+                      CanonicalValue::Array* summaries = nullptr, bool exporting = false) {
     ValidateQuery(query);
+    const bool ascending = query.after_sequence.has_value();
+    RequireReaderOpen(reader);
+    ReadSnapshot snapshot(reader);
+    const auto oldest = ScalarInteger(reader, "SELECT coalesce(min(sequence),0) FROM historian_events");
+    const auto oldest_kept = oldest > 0
+        ? std::optional{static_cast<std::uint64_t>(oldest)} : std::nullopt;
+    const auto after = static_cast<std::int64_t>(query.after_sequence.value_or(0));
+    const auto gap = after != 0 && after < oldest
+        ? std::optional{HistorianPageGap::kHistoryCursorExpired} : std::nullopt;
     if (query.limit == 0U) {
-      return {{}, false, std::nullopt};
+      return {{}, false, std::nullopt, {}, {}, oldest_kept, std::nullopt, gap};
     }
-    const std::string columns = summaries == nullptr ? kIndexedEventColumns + ",application_start_id"
+    const std::string columns = summaries == nullptr ? kIndexedEventColumns + ",application_start_id,chain_previous,chain_digest"
                                                      : "sequence,summary_json,summary_digest,"
                                                        "event_digest,wall_clock_regressed,application_start_id";
-    std::string sql = "SELECT " + columns + " FROM historian_events WHERE 1=1";
+    // OD-558 (2): a page examines the rows of one sequence window, at most
+    // kMaximumScannedRowsPerPage in the requested direction. ?1 and ?2 bound every
+    // filter, the key and search lookups included, to the window.
+    std::string sql = "SELECT " + columns + " FROM historian_events WHERE sequence>=?1 AND sequence<?2";
     if (query.start_ns.has_value()) {
       sql += " AND occurred_at_ns>=?";
     }
     if (query.end_ns.has_value()) {
       sql += " AND occurred_at_ns<=?";
-    }
-    if (query.before_sequence.has_value()) {
-      sql += " AND sequence<?";
     }
     if (!query.components.empty()) {
       sql += " AND (component GLOB ?";
@@ -1032,11 +1187,17 @@ public:
     if (query.start_utc_ns) sql += " AND occurred_at_utc_ns>=?";
     if (query.end_utc_ns) sql += " AND occurred_at_utc_ns<=?";
     if (query.clock_owner) sql += " AND clock_owner=?";
+    if (query.retention_class) {
+      sql += *query.retention_class == "change_log" ? " AND retention_class=" + std::to_string(kChangeLogClass)
+          : *query.retention_class == "signal_recordings" ? " AND retention_class=" + std::to_string(kSignalRecordingClass)
+          : " AND retention_class<" + std::to_string(kChangeLogClass);
+    }
     if (!query.severities.empty()) sql += " AND condition_severity IN (" + Placeholders(query.severities.size()) + ")";
     for (const auto &[kind, value] : query.correlations) {
       (void)value;
       sql += kind == "channel" ? " AND component=?"
-          : " AND sequence IN (SELECT sequence FROM historian_event_keys WHERE kind=? AND value=?)";
+          : " AND sequence IN (SELECT sequence FROM historian_event_keys WHERE kind=? AND value=? "
+            "AND sequence>=?1 AND sequence<?2)";
     }
     // One start's rows: the named start, or, for a filter whose values
     // restart at every start, this store's own start. The same number of
@@ -1053,38 +1214,70 @@ public:
             : " AND event_type=?";
       }
     }
-    if (!query.search.empty()) sql += " AND sequence IN (SELECT rowid FROM historian_search WHERE historian_search MATCH ?)";
+    if (!query.search.empty())
+      sql += " AND sequence IN (SELECT rowid FROM historian_search WHERE historian_search MATCH ? "
+             "AND rowid>=?1 AND rowid<?2)";
     if (query.capture_id) sql += " AND sequence BETWEEN ? AND ?";
-    sql += " ORDER BY sequence DESC LIMIT ?";
+    sql += ascending ? " ORDER BY sequence ASC LIMIT ?" : " ORDER BY sequence DESC LIMIT ?";
 
-    // OD-454: the read connection and its own lock; never the writer's.
-    std::lock_guard lock(reader_mutex_);
-    RequireReaderOpen();
-    ReadSnapshot snapshot(reader_);
-    QueryBudget budget(reader_);
     std::optional<std::pair<std::int64_t, std::int64_t>> capture_range;
     CanonicalValue capture_evidence;
     if (query.capture_id) {
       Require(*query.capture_id > 0U && *query.capture_id <= kMaximumSafeInteger,
-              "historian_query_invalid", "capture_id is invalid");
-      Statement range(reader_, "SELECT first_sequence,last_sequence FROM historian_captures WHERE capture_id=?");
+              "historian_query_invalid", "query.capture_id",
+              core::ProblemKind::out_of_range);
+      Statement range(reader, "SELECT first_sequence,last_sequence FROM historian_captures WHERE capture_id=?");
       range.Bind(1, static_cast<std::int64_t>(*query.capture_id));
       Require(range.Step(), "historian_capture_not_found",
-              "failure capture is not retained; it may have been retired");
+              "historian_captures.capture_id", core::ProblemKind::missing);
       capture_range = std::pair{range.Integer(0), range.Integer(1)};
-      capture_evidence = CaptureEvidence(reader_, static_cast<std::int64_t>(*query.capture_id));
+      capture_evidence = CaptureEvidence(reader, static_cast<std::int64_t>(*query.capture_id));
     }
-    Statement statement(reader_, sql);
-    int parameter = 1;
+    // Seek within the sequence window before applying filters, so sparse
+    // results have the same bounded scan and their own continuation.
+    auto window_end = query.before_sequence ? static_cast<std::int64_t>(*query.before_sequence)
+                                            : std::numeric_limits<std::int64_t>::max();
+    if (capture_range && capture_range->second < std::numeric_limits<std::int64_t>::max())
+      window_end = std::min(window_end, capture_range->second + 1);
+    // Convert the exclusive lower cursor to the inclusive SQL window bound.
+    // The validated cursor is at most 2^53-1, so the increment fits int64.
+    std::int64_t window_start = ascending ? after + 1 : 0;
+    bool window_bounded = false;
+    std::optional<std::uint64_t> scanned_cursor;
+    if (ascending) {
+      if (capture_range) window_start = std::max(window_start, capture_range->first);
+      Statement seek(reader, "SELECT sequence FROM historian_events WHERE sequence>=? AND sequence<? "
+                             "ORDER BY sequence ASC LIMIT 2 OFFSET ?");
+      seek.Bind(1, window_start);
+      seek.Bind(2, window_end);
+      seek.Bind(3, static_cast<std::int64_t>(kMaximumScannedRowsPerPage - 1U));
+      if (seek.Step()) {
+        scanned_cursor = static_cast<std::uint64_t>(seek.Integer(0));
+        window_bounded = seek.Step();
+        if (window_bounded) window_end = seek.Integer(0);
+      }
+    } else {
+      Statement seek(reader, "SELECT sequence FROM historian_events WHERE sequence<? "
+                             "ORDER BY sequence DESC LIMIT 2 OFFSET ?");
+      seek.Bind(1, window_end);
+      seek.Bind(2, static_cast<std::int64_t>(kMaximumScannedRowsPerPage - 1U));
+      if (seek.Step()) {
+        window_start = seek.Integer(0);
+        scanned_cursor = static_cast<std::uint64_t>(window_start);
+        window_bounded = seek.Step();
+      }
+      // A capture's descending page ends at its oldest row.
+      if (capture_range && window_start <= capture_range->first) window_bounded = false;
+    }
+    Statement statement(reader, sql);
+    statement.Bind(1, window_start);
+    statement.Bind(2, window_end);
+    int parameter = 3;
     if (query.start_ns.has_value()) {
       statement.Bind(parameter++, *query.start_ns);
     }
     if (query.end_ns.has_value()) {
       statement.Bind(parameter++, *query.end_ns);
-    }
-    if (query.before_sequence.has_value()) {
-      statement.Bind(parameter++,
-                     static_cast<std::int64_t>(*query.before_sequence));
     }
     for (const auto &component : query.components) {
       std::string prefix;
@@ -1140,7 +1333,7 @@ public:
       summaries->reserve(query.limit);
     std::size_t count = 0;
     std::optional<std::uint64_t> last;
-    const auto retention = Retention(reader_, *PublishedUsage());
+    const auto retention = Retention(reader, *PublishedUsage());
     std::size_t export_bytes = content_identity::canonical_json(retention).size() + 512U;
     bool truncated = false;
     while (statement.Step()) {
@@ -1149,16 +1342,13 @@ public:
         break;
       }
       if (exporting) {
-        if (count != 0 && budget.YieldExportPage()) {
-          truncated = true;
-          break;
-        }
         // Verified on startup/append; reject external changes before this scan.
         // The 8 KiB reserve covers the export wrapper, including a fully
         // escaped 1024-byte clock owner. Do not decode rows which cannot enter
         // the page.
-        const auto record_bytes = statement.Integer(15);
-        Require(record_bytes > 0, "historian_storage_corrupt", "invalid export record size");
+        const auto record_bytes = statement.Integer(14);
+        Require(record_bytes > 0, "historian_storage_corrupt",
+                "historian_events.record_bytes", core::ProblemKind::invalid_value);
         const auto next_bytes = static_cast<std::size_t>(record_bytes) + 8192U;
         if (count != 0 && (count == 32U || export_bytes + next_bytes > 1024U * 1024U)) {
           truncated = true;
@@ -1168,45 +1358,95 @@ public:
       }
       if (summaries == nullptr) {
         events.push_back(ReadStoredEvent(statement));
-        events.back().application_start_id = statement.Text(16);
+        events.back().application_start_id = statement.Text(15);
+        events.back().chain_previous = statement.Text(16);
+        events.back().chain_digest = statement.Text(17);
       } else {
         summaries->push_back(ReadStoredSummary(statement));
       }
       ++count;
       last = static_cast<std::uint64_t>(statement.Integer(0));
-      budget.Check();
     }
-    const auto next = truncated ? last : std::nullopt;
-    return {std::move(events), truncated, next, retention, std::move(capture_evidence)};
+    std::optional<std::uint64_t> next = truncated ? last : std::nullopt;
+    if (!truncated && window_bounded) {
+      // The window ended before the rows did. Continue after the last row
+      // examined even if no row in this window matched the filters.
+      truncated = true;
+      next = scanned_cursor;
+    }
+    return {std::move(events), truncated, ascending ? std::nullopt : next, retention,
+            std::move(capture_evidence), oldest_kept, ascending ? next : std::nullopt, gap};
   }
 
-  CanonicalValue QuerySummaries(const HistorianQuery& query) {
+  CanonicalValue QuerySummaries(sqlite3 *reader, const HistorianQuery& query) {
     CanonicalValue::Array summaries;
-    const auto page = Query(query, &summaries);
+    const auto page = Query(reader, query, &summaries);
     return HistorianSummaryEnvelopeValue(std::move(summaries), page);
   }
 
-  std::optional<HistorianStoredEvent> Read(const std::uint64_t sequence) {
+  std::optional<HistorianStoredEvent> Read(sqlite3 *reader, const std::uint64_t sequence) {
     Require(sequence > 0U && sequence <= kMaximumSafeInteger,
-            "historian_query_invalid", "history detail sequence is invalid");
-    // OD-454: the read connection and its own lock; never the writer's.
-    std::lock_guard lock(reader_mutex_);
-    RequireReaderOpen();
-    ReadSnapshot snapshot(reader_);
-    QueryBudget budget(reader_);
-    Statement row(reader_, "SELECT " + kIndexedEventColumns +
+            "historian_query_invalid", "query.sequence",
+            core::ProblemKind::out_of_range);
+    RequireReaderOpen(reader);
+    ReadSnapshot snapshot(reader);
+    Statement row(reader, "SELECT " + kIndexedEventColumns +
                               ",application_start_id FROM historian_events WHERE sequence=?");
     row.Bind(1, static_cast<std::int64_t>(sequence));
     if (!row.Step()) {
       return std::nullopt;
     }
     auto stored = ReadStoredEvent(row);
-    stored.application_start_id = row.Text(16);
-    budget.Check();
+    stored.application_start_id = row.Text(15);
     return stored;
   }
 
-  CanonicalValue Discover(const std::string &kind, const std::string &after, std::size_t limit,
+  /// The record of one `event_id` (OD-547 (1): the History read by event id).
+  std::optional<HistorianStoredEvent> ReadEvent(sqlite3 *reader, const std::string &event_id) {
+    Require(!event_id.empty() && event_id.size() <= 1024U && content_identity::is_utf8_nfc(event_id),
+            "historian_query_invalid", "query.event_id", core::ProblemKind::invalid_value);
+    RequireReaderOpen(reader);
+    ReadSnapshot snapshot(reader);
+    Statement row(reader, "SELECT " + kIndexedEventColumns +
+                              ",application_start_id FROM historian_events WHERE event_id=?");
+    row.Bind(1, event_id);
+    if (!row.Step()) {
+      return std::nullopt;
+    }
+    auto stored = ReadStoredEvent(row);
+    stored.application_start_id = row.Text(15);
+    return stored;
+  }
+
+  /// The newest `event_type` record keyed `kind` = `value`: the key index
+  /// newest first, the first of them of that type.
+  std::optional<HistorianStoredEvent> ReadNewestKeyed(sqlite3 *reader, const std::string &kind,
+                                                      const std::string &value, const std::string &event_type) {
+    Require(kCorrelationKeys.contains(kind) && kind != "channel" && !kStartScopedKeys.contains(kind),
+            "historian_query_invalid", "query.kind", core::ProblemKind::unsupported);
+    for (const auto *text : {&value, &event_type}) {
+      Require(!text->empty() && text->size() <= 1024U && content_identity::is_utf8_nfc(*text),
+              "historian_query_invalid", text == &value ? "query.value" : "query.event_type",
+              core::ProblemKind::invalid_value);
+    }
+    RequireReaderOpen(reader);
+    ReadSnapshot snapshot(reader);
+    Statement row(reader, "SELECT " + kIndexedEventColumns +
+                              ",application_start_id FROM historian_events WHERE sequence=("
+                              "SELECT k.sequence FROM historian_event_keys k JOIN historian_events e "
+                              "ON e.sequence=k.sequence WHERE k.kind=? AND k.value=? AND e.event_type=? "
+                              "ORDER BY k.sequence DESC LIMIT 1)");
+    row.Bind(1, kind);
+    row.Bind(2, value);
+    row.Bind(3, event_type);
+    if (!row.Step()) return std::nullopt;
+    auto stored = ReadStoredEvent(row);
+    stored.application_start_id = row.Text(15);
+    return stored;
+  }
+
+  CanonicalValue Discover(sqlite3 *reader, const std::string &kind, const std::string &after,
+                          std::size_t limit,
                           const std::optional<std::string> &application_start_id) {
     HistorianQuery start_query;
     start_query.application_start_id = application_start_id;
@@ -1214,7 +1454,7 @@ public:
     Require((kind == "component" || kind == "event_type" || kind == "application_start_id" ||
              kCorrelationKeys.contains(kind)) &&
                 after.size() <= 1024U && content_identity::is_utf8_nfc(after) && limit > 0 && limit <= 32,
-            "historian_query_invalid", "invalid bounded history discovery query");
+            "historian_query_invalid", "discover", core::ProblemKind::invalid_value);
     // Channel is the historical UI name for the producing component, not
     // an unrelated string nested in a producer's payload.
     const std::string field = kind == "channel" ? "component" : kind;
@@ -1245,12 +1485,9 @@ public:
         ? "SELECT DISTINCT value FROM historian_event_keys WHERE kind='" + kind + "' AND application_start_id=? "
           "AND (length(value),value)>(length(?2),?2) ORDER BY length(value),value LIMIT ?"
         : "SELECT DISTINCT value FROM historian_event_keys WHERE kind=? AND value>? ORDER BY value LIMIT ?";
-    // OD-454: the read connection and its own lock; never the writer's.
-    std::lock_guard lock(reader_mutex_);
-    RequireReaderOpen();
-    ReadSnapshot snapshot(reader_);
-    QueryBudget budget(reader_);
-    Statement rows(reader_, sql);
+    RequireReaderOpen(reader);
+    ReadSnapshot snapshot(reader);
+    Statement rows(reader, sql);
     int parameter = 1;
     if (start_scoped) rows.Bind(parameter++, application_start_id.value_or(application_start_id_));
     else if (!column && !starts) rows.Bind(parameter++, kind);
@@ -1269,14 +1506,16 @@ public:
   }
 
   void Close() {
+    // A Reader's read after Close is refused as before (historian_closed).
+    readers_closed_.store(true, std::memory_order_release);
     {
       // OD-454: the read connection first, under its own lock only.
       std::lock_guard reader_lock(reader_mutex_);
       if (reader_ != nullptr) {
         const auto result = sqlite3_close(reader_);
         if (result != SQLITE_OK) {
-          StoreFail("historian_storage_failure",
-                    "close historian read connection: " + SqliteDetail(reader_, result));
+          StoreFail("historian_storage_failure", "sqlite.close",
+                    core::ProblemKind::unavailable, SqliteDetail(reader_, result));
         }
         reader_ = nullptr;
       }
@@ -1288,8 +1527,8 @@ public:
     statements_.Clear();
     const auto result = sqlite3_close(database_);
     if (result != SQLITE_OK) {
-      StoreFail("historian_storage_failure",
-                "close historian database: " + SqliteDetail(database_, result));
+      StoreFail("historian_storage_failure", "sqlite.close",
+                core::ProblemKind::unavailable, SqliteDetail(database_, result));
     }
     database_ = nullptr;
     closed_ = true;
@@ -1298,51 +1537,101 @@ public:
 private:
   IEventHistoryStore::AppendStatus AppendInTransaction(const HistorianEvent &event, RetainedUsage &usage,
                                                        std::optional<std::int64_t> &epoch_first_sequence,
-                                                       std::int64_t &encoded_bytes) {
-    const auto event_json =
-        content_identity::canonical_json(HistorianPersistenceValue(event));
+                                                       std::int64_t &encoded_bytes, std::string &chain_head) {
+    // M13: the payload's bytes were encoded once when the event was made; the
+    // stored text, both digests and the record size come from them.
+    const auto event_json = HistorianPersistenceJson(event);
     encoded_bytes = static_cast<std::int64_t>(event_json.size());
-    const auto payload_json = content_identity::canonical_json(event.payload);
+    const auto &payload_json = event.payload_json;
     const auto payload_digest = content_identity::sha256_digest(payload_json);
     const auto event_digest = content_identity::sha256_digest(event_json);
-    const auto summary_json = SummaryJson(event);
+    const auto clock = RecordedClockOwner(event);
+    const auto summary_json = SummaryJson(event, clock);
     // Check before allocating a sequence. Duplicate delivery must neither
     // prune nor consume a lifetime sequence allowance.
     Statement existing(statements_, "SELECT event_digest FROM historian_events WHERE event_id=?");
     existing.Bind(1, event.event_id);
     if (existing.Step()) {
-      Require(existing.Text(0) == event_digest && !existing.Step(), "historian_event_identity_conflict",
-              "stored historian identity has conflicting content");
+      Require(existing.Text(0) == event_digest && !existing.Step(),
+              "historian_event_identity_conflict", "historian_events.event_id",
+              core::ProblemKind::duplicate);
       return IEventHistoryStore::AppendStatus::kDuplicate;
     }
+    // An applied document already retained is not kept twice (G slice 2): its
+    // header by digest, a segment by its `content_segment` key (one seek).
+    if (event.event_type == "applied_content") {
+      Statement kept(statements_,
+                     "SELECT 1 FROM historian_event_keys k JOIN historian_events e ON e.sequence=k.sequence "
+                     "WHERE k.kind='content_digest' AND k.value=json_extract(?1,'$.content_digest') "
+                     "AND e.event_type='applied_content' LIMIT 1");
+      kept.Bind(1, payload_json);
+      if (kept.Step()) return IEventHistoryStore::AppendStatus::kDuplicate;
+    } else if (event.event_type == "applied_content_segment") {
+      Statement kept(statements_, "SELECT 1 FROM historian_event_keys WHERE kind='content_segment' AND value=" +
+                                      ContentSegmentKey("?1") + " LIMIT 1");
+      kept.Bind(1, payload_json);
+      if (kept.Step()) return IEventHistoryStore::AppendStatus::kDuplicate;
+    }
+    // The writer is the one inserter, so the next sequence AUTOINCREMENT
+    // would take is known before the insert, and the row is written once with
+    // its chain link (a savepoint rollback restores the counter with it).
+    Statement next_sequence(statements_,
+                            "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='historian_events'),0)+1");
+    Require(next_sequence.Step(), "historian_storage_corrupt", "historian_events", core::ProblemKind::missing);
+    const auto sequence = next_sequence.Integer(0);
+    Require(sequence > 0 && static_cast<std::uint64_t>(sequence) <= kMaximumSafeInteger,
+            "historian_sequence_rollover_required", "historian_events.sequence",
+            core::ProblemKind::too_large);
+    const auto row_start = RowStart(event, application_start_id_);
+    const auto chain_digest = ChainDigest(chain_head, sequence, row_start, event_digest);
+    const auto regressed = IndexClock(event, clock, usage);
+    Require(summary_json.size() <= kMaximumSummaryBytes, "historian_value_invalid",
+            "historian_events.summary_json", core::ProblemKind::too_large);
+    const auto partition = RetentionPartition(event);
+    const auto record_bytes = encoded_bytes;
     Statement insert(
         statements_, "INSERT INTO historian_events("
-                     "event_id,component,event_type,severity,occurred_at_ns,"
-                     "occurred_at_wall,payload_json,payload_digest,event_digest,application_start_id) "
-                     "VALUES(?,?,?,?,?,?,?,?,?,?)");
-    insert.Bind(1, event.event_id);
-    insert.Bind(2, event.component);
-    insert.Bind(3, event.event_type);
-    insert.Bind(4, event.severity);
-    insert.Bind(5, event.occurred_at_ns);
-    insert.Bind(6, event.occurred_at_wall);
-    insert.Bind(7, payload_json);
-    insert.Bind(8, payload_digest);
-    insert.Bind(9, event_digest);
-    const auto row_start = RowStart(event, application_start_id_);
-    insert.Bind(10, row_start);
-    Require(!insert.Step(), "historian_storage_corrupt",
-            "historian insert returned an unexpected row");
-    const auto sequence = sqlite3_last_insert_rowid(database_);
-    Require(sequence > 0 && static_cast<std::uint64_t>(sequence) <= kMaximumSafeInteger,
-            "historian_sequence_rollover_required", "historian sequence namespace requires replacement");
-    const auto record_bytes = static_cast<std::int64_t>(event_json.size());
-    IndexEvent(sequence, event, payload_json, row_start, record_bytes, usage);
-    StoreSummary(sequence, event_digest, summary_json);
+                     "sequence,event_id,component,event_type,severity,occurred_at_ns,"
+                     "occurred_at_utc_ns,payload_json,payload_digest,event_digest,application_start_id,"
+                     "chain_previous,chain_digest,clock_owner,wall_clock_regressed,condition_severity,"
+                     "retention_class,record_bytes,summary_json,summary_digest) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    insert.Bind(1, sequence);
+    insert.Bind(2, event.event_id);
+    insert.Bind(3, event.component);
+    insert.Bind(4, event.event_type);
+    insert.Bind(5, event.severity);
+    insert.Bind(6, event.occurred_at_ns);
+    if (event.occurred_at_utc_ns) insert.Bind(7, *event.occurred_at_utc_ns); else insert.BindNull(7);
+    insert.Bind(8, payload_json);
+    insert.Bind(9, payload_digest);
+    insert.Bind(10, event_digest);
+    insert.Bind(11, row_start);
+    insert.Bind(12, chain_head);
+    insert.Bind(13, chain_digest);
+    if (clock) insert.Bind(14, *clock); else insert.BindNull(14);
+    insert.Bind(15, static_cast<std::int64_t>(regressed));
+    insert.Bind(16, HistorianConditionSeverity(event));
+    insert.Bind(17, partition);
+    insert.Bind(18, record_bytes);
+    insert.Bind(19, summary_json);
+    insert.Bind(20, SummaryDigest(sequence, event_digest, summary_json));
+    Require(!insert.Step(), "historian_storage_corrupt", "historian_events",
+            core::ProblemKind::mismatch);
+    Require(sqlite3_last_insert_rowid(database_) == sequence, "historian_storage_corrupt",
+            "historian_events.sequence", core::ProblemKind::mismatch);
+    chain_head = chain_digest;
+    appended_sequence_ = sequence;
+    IndexEvent(sequence, event, row_start);
+    auto &part = usage.at(static_cast<std::size_t>(partition));
+    ++part.count;
+    part.bytes += record_bytes;
+    part.unknown_time += !event.occurred_at_utc_ns;
+    part.regressed_time += regressed;
     const auto epoch_first = epoch_first_sequence.value_or(sequence);
     CaptureAppend(sequence, event, record_bytes, epoch_first, usage);
     EnforceCaptureBudget(usage);
-    Prune(usage);
+    Prune(usage, event.event_type == "signal_recording_saved");
     epoch_first_sequence = epoch_first;
     return IEventHistoryStore::AppendStatus::kStored;
   }
@@ -1361,7 +1650,8 @@ private:
     // The passive checkpoint runs after commit, so it cannot report a
     // committed append as failed. Required checkpoints run before writes.
     if (result == SQLITE_FULL && mode != SQLITE_CHECKPOINT_PASSIVE) {
-      StoreFail("historian_storage_full", "checkpoint historian write-ahead log: " + SqliteDetail(database_, result));
+      StoreFail("historian_storage_full", "sqlite.checkpoint",
+                core::ProblemKind::too_large, SqliteDetail(database_, result));
     }
     if (result != SQLITE_OK || log_pages != checkpointed) return false;
     if (mode != SQLITE_CHECKPOINT_PASSIVE) wal_pages_ = 0;
@@ -1372,26 +1662,14 @@ private:
     const auto page_size = ScalarInteger(statements_, "PRAGMA page_size");
     if (wal_pages_ * page_size <= kMaximumWalBacklogBytes) return;
     Require(CheckpointWal(SQLITE_CHECKPOINT_RESTART), "historian_storage_busy",
-            "a reader prevents reclaiming the historian write-ahead log");
+            "sqlite.checkpoint", core::ProblemKind::unavailable);
   }
 
- void StoreSummary(std::int64_t sequence, const std::string& event_digest,
-                   const std::string& summary_json) {
-   Require(summary_json.size() <= kMaximumSummaryBytes, "historian_value_invalid",
-           "historian summary is oversized");
-   Statement update(statements_,
-                    "UPDATE historian_events SET "
-                    "summary_json=?,summary_digest=? WHERE sequence=?");
-   update.Bind(1, summary_json);
-   update.Bind(2, SummaryDigest(sequence, event_digest, summary_json));
-   update.Bind(3, sequence);
-   Require(!update.Step(), "historian_storage_corrupt", "summary update returned a row");
- }
-
-  void IndexEvent(std::int64_t sequence, const HistorianEvent &event, const std::string &payload_json,
-                  const std::string &row_start, std::int64_t record_bytes, RetainedUsage &usage) {
-    const auto utc = HistorianRecordedUtcNs(event.occurred_at_wall);
-    const auto clock = RecordedClockOwner(event);
+  // The strict time comparisons exclude the new row. Both neighbors can
+  // be read before insertion, under the same per-event savepoint.
+  bool IndexClock(const HistorianEvent &event, const std::optional<std::string> &clock,
+                  RetainedUsage &usage) {
+    const auto &utc = event.occurred_at_utc_ns;
     bool regressed = false;
     if (clock && utc) {
       Statement previous(statements_, "SELECT occurred_at_ns,occurred_at_utc_ns FROM historian_events "
@@ -1411,78 +1689,175 @@ private:
       if (next.Step() && *utc > next.Integer(1) && next.Integer(3) == 0) {
         Statement mark(statements_, "UPDATE historian_events SET wall_clock_regressed=1 WHERE sequence=?");
         mark.Bind(1, next.Integer(0));
-        Require(!mark.Step(), "historian_storage_corrupt", "historian clock flag update returned a row");
+        Require(!mark.Step(), "historian_storage_corrupt",
+                "historian_events.wall_clock_regressed", core::ProblemKind::mismatch);
         ++usage.at(UsageBucket(next.Integer(2), next.Integer(4))).regressed_time;
       }
     }
-    const auto condition_severity = HistorianConditionSeverity(event);
-    const auto partition = RetentionPartition(event);
-    Statement time_index(statements_, "UPDATE historian_events SET occurred_at_utc_ns=?,clock_owner=?,wall_clock_regressed=?,"
-        "condition_severity=?,retention_class=?,record_bytes=? WHERE sequence=?");
-    if (utc) time_index.Bind(1, *utc); else time_index.BindNull(1);
-    if (clock) time_index.Bind(2, *clock); else time_index.BindNull(2);
-    time_index.Bind(3, static_cast<std::int64_t>(regressed));
-    time_index.Bind(4, condition_severity);
-    time_index.Bind(5, partition);
-    time_index.Bind(6, record_bytes);
-    time_index.Bind(7, sequence);
-    Require(!time_index.Step(), "historian_storage_corrupt", "historian time index returned a row");
-    Statement keys(statements_,
-                   "INSERT OR IGNORE INTO historian_event_keys(sequence,kind,value,application_start_id) "
-                   "SELECT ?1,key,CAST(value AS TEXT),?3 FROM json_tree(?2) WHERE " +
-                       IndexedKeyCondition("") +
-                       "AND "
-                       "(COALESCE(json_extract(?2,'$.schema_version'),'') NOT IN (" +
-                       kProgramRecordTopLevelIdentitySchemaList + ") OR path='$')");
+    return regressed;
+  }
+
+  void IndexEvent(std::int64_t sequence, const HistorianEvent &event, const std::string &row_start) {
+    // OD-455: counts and flight recorders index only producer identities.
+    // Select the walk from the same canonical payload used for the summary.
+    const auto &payload_json = event.payload_json;
+    const auto *schema = event.payload.is_object() ? event.payload.find_object_member("schema_version") : nullptr;
+    const bool top_level = schema && std::holds_alternative<std::string>(schema->storage()) &&
+        std::ranges::find(kProgramRecordTopLevelIdentitySchemaVersions, schema->as_string()) !=
+            kProgramRecordTopLevelIdentitySchemaVersions.end();
+    static const std::string insert_keys =
+        "INSERT OR IGNORE INTO historian_event_keys(sequence,kind,value,application_start_id) "
+        "SELECT ?1,key,CAST(value AS TEXT),?3 FROM ";
+    static const auto root_keys = insert_keys + "json_each(?2) WHERE " + IndexedKeyCondition("");
+    static const auto all_keys = insert_keys + "json_tree(?2) WHERE " + IndexedKeyCondition("");
+    Statement keys(statements_, top_level ? root_keys : all_keys);
     keys.Bind(1, sequence);
     keys.Bind(2, payload_json);
     keys.Bind(3, row_start);
-    Require(!keys.Step(), "historian_storage_corrupt", "historian correlation index returned a row");
+    Require(!keys.Step(), "historian_storage_corrupt", "historian_event_keys",
+            core::ProblemKind::mismatch);
+    if (event.event_type == "applied_content_segment") {
+      Statement segment(statements_, "INSERT OR IGNORE INTO historian_event_keys(sequence,kind,value,application_start_id) "
+                                     "SELECT ?1,'content_segment'," + ContentSegmentKey("?2") + ",?3 WHERE " +
+                                         IsContentSegment("?2"));
+      segment.Bind(1, sequence);
+      segment.Bind(2, payload_json);
+      segment.Bind(3, row_start);
+      Require(!segment.Step(), "historian_storage_corrupt", "historian_event_keys",
+              core::ProblemKind::mismatch);
+    }
     Statement search(statements_, "INSERT INTO historian_search(rowid,component,event_type,details) "
         "SELECT sequence,component,event_type,details FROM historian_search_content WHERE sequence=?");
     search.Bind(1, sequence);
-    Require(!search.Step(), "historian_storage_corrupt", "historian text index returned a row");
-    auto &part = usage.at(static_cast<std::size_t>(partition));
-    ++part.count;
-    part.bytes += record_bytes;
-    part.unknown_time += !utc;
-    part.regressed_time += regressed;
+    Require(!search.Step(), "historian_storage_corrupt", "historian_search",
+            core::ProblemKind::mismatch);
   }
 
-  void Prune(RetainedUsage &usage) {
+  /// Delete the row `oldest` is on (its search entry, the row, and the
+  /// partition's loss counters) and take it from `usage`.
+  void PruneRow(const std::int64_t partition, RetainedUsage &usage, Statement &oldest) {
+    auto &part = usage.at(static_cast<std::size_t>(partition));
+    const auto stored = ReadStoredEvent(oldest);
+    const auto sequence = oldest.Integer(0), bytes = oldest.Integer(14);
+    Statement remove_index(statements_, "INSERT INTO historian_search(historian_search,rowid,component,event_type,details) "
+        "SELECT 'delete',sequence,component,event_type,details FROM historian_search_content WHERE sequence=?");
+    remove_index.Bind(1, sequence);
+    Require(!remove_index.Step(), "historian_storage_corrupt", "historian_search",
+            core::ProblemKind::mismatch);
+    Statement remove(statements_, "DELETE FROM historian_events WHERE sequence=?");
+    remove.Bind(1, sequence);
+    Require(!remove.Step(), "historian_storage_corrupt", "historian_events",
+            core::ProblemKind::mismatch);
+    Statement loss(statements_, "UPDATE historian_retention SET "
+        "pruned_count=min(pruned_count,9007199254740990)+1,pruned_bytes=min(pruned_bytes,9223372036854775807-?)+?,"
+        "last_pruned_sequence=? WHERE partition=?");
+    loss.Bind(1, bytes);
+    loss.Bind(2, bytes);
+    loss.Bind(3, sequence);
+    loss.Bind(4, partition);
+    Require(!loss.Step(), "historian_storage_corrupt", "historian_retention",
+            core::ProblemKind::mismatch);
+    --part.count;
+    part.bytes -= bytes;
+    part.unknown_time -= !stored.event.occurred_at_utc_ns;
+    part.regressed_time -= stored.wall_clock_regressed;
+  }
+
+  /// Delete the first row `select_sql` finds (one `?`: the partition when it
+  /// has one); false when it finds none. Rows protected by a live failure
+  /// capture are charged to the capture budget and are never selected.
+  bool PruneFirst(const std::int64_t partition, RetainedUsage &usage, const std::string &select_sql) {
+    Statement oldest(statements_, select_sql);
+    if (select_sql.find('?') != std::string::npos) oldest.Bind(1, partition);
+    if (!oldest.Step()) return false;
+    PruneRow(partition, usage, oldest);
+    return true;
+  }
+
+  /// The change log keeps an applied document (`applied_content` and its
+  /// segments) as long as a retained `apply_finished` or `application_started`
+  /// record names its digest (one `content_digest` key in its `content` list);
+  /// content no retained record names is the first to go (G slice 2).
+  static std::string ContentRowSelect(const std::string &tail) {
+    return "SELECT " + kIndexedEventColumns + " FROM historian_events WHERE sequence=(" + tail + ")";
+  }
+  static const std::string &OrphanContentSql() {
+    static const std::string sql = ContentRowSelect(
+        "SELECT e.sequence FROM historian_events e JOIN historian_event_keys c ON c.sequence=e.sequence "
+        "AND c.kind='content_digest' WHERE e.retention_class=3 AND e.capture_refs=0 "
+        "AND e.event_type IN ('applied_content','applied_content_segment') "
+        "AND NOT EXISTS (SELECT 1 FROM historian_event_keys k JOIN historian_events r ON r.sequence=k.sequence "
+        "WHERE k.kind='content_digest' AND k.value=c.value "
+        "AND r.event_type IN ('apply_finished','application_started')) ORDER BY e.sequence LIMIT 1");
+    return sql;
+  }
+
+  /// Delete one whole signal recording, oldest first: its header and every
+  /// segment, by `signal_recording_id` (OD-550 (4)). Recordings never join a
+  /// failure capture, so `capture_refs` plays no part; false when the class
+  /// holds no recording.
+  bool PruneOldestRecording(RetainedUsage &usage) {
+    static const std::string kOldestRecording =
+        "SELECT value FROM historian_event_keys WHERE kind='signal_recording_id' AND sequence="
+        "(SELECT min(sequence) FROM historian_events WHERE retention_class=" +
+        std::to_string(kSignalRecordingClass) + ")";
+    static const std::string kRecordingRow =
+        "SELECT " + kIndexedEventColumns + " FROM historian_events WHERE sequence=(SELECT min(sequence) "
+        "FROM historian_event_keys WHERE kind='signal_recording_id' AND value=?)";
+    Statement oldest(statements_, kOldestRecording);
+    if (!oldest.Step()) return false;
+    const auto id = oldest.Text(0);
+    for (;;) {
+      Statement row(statements_, kRecordingRow);
+      row.Bind(1, id);
+      if (!row.Step()) break;
+      PruneRow(kSignalRecordingClass, usage, row);
+    }
+    return true;
+  }
+
+  /// `recording_added`: the write added a saved recording's header, so the
+  /// incident count bound (Q-8) is checked too.
+  void Prune(RetainedUsage &usage, const bool recording_added = false) {
+    static const std::string kOldest = "SELECT " + kIndexedEventColumns + " FROM historian_events WHERE retention_class=?"
+        " AND capture_refs=0 ORDER BY sequence LIMIT 1";
+    static const std::string kOldestChange = "SELECT " + kIndexedEventColumns + " FROM historian_events WHERE retention_class=?"
+        " AND capture_refs=0 AND event_type NOT IN ('applied_content','applied_content_segment') ORDER BY sequence LIMIT 1";
     for (std::int64_t partition = 0; partition < static_cast<std::int64_t>(kRetentionClasses.size()); ++partition) {
       auto &part = usage.at(static_cast<std::size_t>(partition));
-      const auto byte_limit = kRetentionClasses.at(static_cast<std::size_t>(partition)).record_bytes;
+      const auto byte_limit = class_budgets_.record_bytes.at(static_cast<std::size_t>(partition));
       for (;;) {
-        if (part.count <= static_cast<std::int64_t>(record_retention_) && part.bytes <= byte_limit) break;
-        // Rows protected by a live failure capture are charged to the
-        // capture budget and are never selected by ordinary pruning.
-        Statement oldest(statements_, "SELECT " + kIndexedEventColumns + " FROM historian_events WHERE retention_class=?"
-            " AND capture_refs=0 ORDER BY sequence LIMIT 1");
-        oldest.Bind(1, partition);
-        Require(oldest.Step(), "historian_storage_corrupt", "historian retention count has no record");
-        const auto stored = ReadStoredEvent(oldest);
-        const auto sequence = oldest.Integer(0), bytes = oldest.Integer(15);
-        Statement remove_index(statements_, "INSERT INTO historian_search(historian_search,rowid,component,event_type,details) "
-            "SELECT 'delete',sequence,component,event_type,details FROM historian_search_content WHERE sequence=?");
-        remove_index.Bind(1, sequence);
-        Require(!remove_index.Step(), "historian_storage_corrupt", "historian index deletion returned a row");
-        Statement remove(statements_, "DELETE FROM historian_events WHERE sequence=?");
-        remove.Bind(1, sequence);
-        Require(!remove.Step(), "historian_storage_corrupt", "historian deletion returned a row");
-        Statement loss(statements_, "UPDATE historian_retention SET "
-            "pruned_count=min(pruned_count,9007199254740990)+1,pruned_bytes=min(pruned_bytes,9223372036854775807-?)+?,"
-            "last_pruned_sequence=? WHERE partition=?");
-        loss.Bind(1, bytes);
-        loss.Bind(2, bytes);
-        loss.Bind(3, sequence);
-        loss.Bind(4, partition);
-        Require(!loss.Step(), "historian_storage_corrupt", "historian prune fact returned a row");
-        --part.count;
-        part.bytes -= bytes;
-        part.unknown_time -= !stored.occurred_at_utc_ns;
-        part.regressed_time -= stored.wall_clock_regressed;
+        if (part.bytes <= byte_limit) break;
+        if (partition == kSignalRecordingClass) {
+          Require(PruneOldestRecording(usage), "historian_storage_corrupt", "historian_retention",
+                  core::ProblemKind::missing);
+          continue;
+        }
+        if (partition != kChangeLogClass) {
+          Require(PruneFirst(partition, usage, kOldest), "historian_storage_corrupt", "historian_retention",
+                  core::ProblemKind::missing);
+          continue;
+        }
+        // Content nothing names goes first; then the oldest change record
+        // (which releases the content only it named); content is never
+        // chosen by age. When every remaining change row is protected by a
+        // live capture, the class stays over budget for this insert, as
+        // the other classes' protected rows do.
+        if (PruneFirst(partition, usage, OrphanContentSql())) continue;
+        if (!PruneFirst(partition, usage, kOldestChange)) break;
+        while (PruneFirst(partition, usage, OrphanContentSql())) {
+        }
       }
+    }
+    if (!recording_added) return;
+    for (;;) {
+      Statement headers(statements_, "SELECT count(*) FROM historian_events WHERE retention_class=? "
+          "AND event_type='signal_recording_saved'");
+      headers.Bind(1, kSignalRecordingClass);
+      Require(headers.Step(), "historian_storage_corrupt", "historian_events", core::ProblemKind::missing);
+      if (headers.Integer(0) <= kMaximumHistorianSignalRecordings) break;
+      Require(PruneOldestRecording(usage), "historian_storage_corrupt", "historian_retention",
+              core::ProblemKind::missing);
     }
   }
 
@@ -1497,10 +1872,12 @@ private:
                   rows.Integer(1) >= 0 && static_cast<std::uint64_t>(rows.Integer(1)) <= kMaximumSafeInteger &&
                   rows.Integer(2) >= 0 && (rows.IsNull(3) || (rows.Integer(3) > 0 &&
                   static_cast<std::uint64_t>(rows.Integer(3)) <= kMaximumSafeInteger)),
-              "historian_storage_corrupt", "historian loss metadata is invalid");
-      const auto &retention_class = kRetentionClasses.at(static_cast<std::size_t>(rows.Integer(0)));
-      CanonicalValue::Object part{{"partition", CanonicalValue(std::string(retention_class.name))},
-                                  {"record_byte_limit", CanonicalValue(std::to_string(retention_class.record_bytes))}};
+              "historian_storage_corrupt", "historian_retention",
+          core::ProblemKind::invalid_value);
+      const auto partition = static_cast<std::size_t>(rows.Integer(0));
+      CanonicalValue::Object part{
+          {"partition", CanonicalValue(std::string(kRetentionClasses.at(partition)))},
+          {"record_byte_limit", CanonicalValue(std::to_string(class_budgets_.record_bytes.at(partition)))}};
       const auto &usage = usage_now.at(static_cast<std::size_t>(rows.Integer(0)));
       for (const auto &[name, value] : std::vector<std::pair<std::string_view, std::int64_t>>{
           {"retained_count",usage.count},{"retained_bytes",usage.bytes},
@@ -1524,10 +1901,11 @@ private:
       partitions.emplace_back(std::move(part));
     }
     Require(partitions.size() == kRetentionClasses.size(), "historian_storage_corrupt",
-            "historian loss metadata is incomplete");
+            "historian_retention", core::ProblemKind::incomplete);
     const auto prior_pruning_known = ScalarInteger(database, "SELECT prior_pruning_known FROM historian_metadata WHERE singleton=1");
     Require(prior_pruning_known == 0 || prior_pruning_known == 1,
-            "historian_storage_corrupt", "historian coverage metadata is invalid");
+            "historian_storage_corrupt", "historian_metadata",
+            core::ProblemKind::invalid_value);
     const auto &protected_usage = usage_now.at(kCaptureBucket);
     Statement capture_totals(database, "SELECT (SELECT count(*) FROM historian_captures),"
         "(SELECT count(*) FROM historian_captures WHERE state='open'),"
@@ -1535,7 +1913,8 @@ private:
         "FROM historian_capture_retention WHERE singleton=1");
     Require(capture_totals.Step() && capture_totals.Integer(2) >= 0 && capture_totals.Integer(3) >= 0 &&
                 capture_totals.Integer(4) >= 0,
-            "historian_storage_corrupt", "historian capture accounting is invalid");
+            "historian_storage_corrupt", "historian_capture_retention",
+            core::ProblemKind::invalid_value);
     CanonicalValue captures(CanonicalValue::Object{
         {"live_count", CanonicalValue(std::to_string(capture_totals.Integer(0)))},
         {"open_count", CanonicalValue(std::to_string(capture_totals.Integer(1)))},
@@ -1550,11 +1929,10 @@ private:
             ? CanonicalValue(nullptr) : CanonicalValue(std::to_string(capture_totals.Integer(5)))},
     });
     return CanonicalValue(CanonicalValue::Object{
-        {"schema_version", CanonicalValue("manyforge.historian_retention.v4")},
+        {"schema_version", CanonicalValue("manyforge.historian_retention.v6")},
         {"partitions", CanonicalValue(std::move(partitions))},
         {"captures", std::move(captures)},
-        {"partition_row_limit", CanonicalValue(std::to_string(record_retention_))},
-        {"database_page_byte_limit", CanonicalValue("536870912")},
+        {"database_page_byte_limit", CanonicalValue(std::to_string(kHistorianDatabaseByteLimit))},
         {"duration_guaranteed", CanonicalValue(false)},
         {"prior_pruning_known", CanonicalValue(prior_pruning_known == 1)},
         {"older_history_files", CanonicalValue(older_history_files_)},
@@ -1576,15 +1954,15 @@ private:
                       std::int64_t from_refs, bool into_capture) {
     Statement moving(statements_, "SELECT retention_class,count(*),coalesce(sum(record_bytes),0),"
         "coalesce(sum(occurred_at_utc_ns IS NULL),0),coalesce(sum(wall_clock_regressed),0) FROM historian_events "
-        "WHERE sequence BETWEEN ? AND ? AND capture_refs=? GROUP BY retention_class");
+        "WHERE sequence BETWEEN ? AND ? AND capture_refs=? AND retention_class<>4 GROUP BY retention_class");
     moving.Bind(1, first);
     moving.Bind(2, last);
     moving.Bind(3, from_refs);
     while (moving.Step()) {
       const auto partition = moving.Integer(0);
       Require(partition >= 0 && partition < static_cast<std::int64_t>(kRetentionClasses.size()),
-              "historian_storage_corrupt",
-              "historian capture range contains an invalid partition");
+              "historian_storage_corrupt", "historian_captures",
+              core::ProblemKind::invalid_value);
       const PartitionUsage delta{moving.Integer(1), moving.Integer(2), moving.Integer(3),
                                  moving.Integer(4)};
       auto &from = usage.at(into_capture ? static_cast<std::size_t>(partition) : kCaptureBucket);
@@ -1598,7 +1976,7 @@ private:
       to.unknown_time += delta.unknown_time;
       to.regressed_time += delta.regressed_time;
       Require(from.count >= 0 && from.bytes >= 0, "historian_storage_corrupt",
-              "historian capture accounting would become negative");
+              "historian_captures", core::ProblemKind::out_of_range);
     }
   }
 
@@ -1613,7 +1991,7 @@ private:
     close.Bind(3, delivery_loss_.load(std::memory_order_relaxed));
     close.Bind(4, capture_id);
     Require(!close.Step() && sqlite3_changes64(database_) == 1, "historian_storage_corrupt",
-            "historian capture closure did not match one open capture");
+            "historian_captures", core::ProblemKind::cardinality);
   }
 
   /// The writer's only capture step, inside the append transaction. Expired
@@ -1627,7 +2005,7 @@ private:
       std::vector<std::pair<std::int64_t, bool>> rows;
       while (candidates.Step()) {
         Require(candidates.Text(2) == writer_epoch_, "historian_storage_corrupt",
-                "an open historian capture belongs to another writer");
+                "historian_captures.writer_epoch", core::ProblemKind::mismatch);
         rows.emplace_back(candidates.Integer(0), now >= candidates.Integer(1));
       }
       for (const auto &[identity, expired] : rows) {
@@ -1636,6 +2014,13 @@ private:
       }
     }
     const bool trigger = IsFailureTrigger(event);
+    // A signal recording is kept whole by its own class (OD-550 (4)): its
+    // rows never join a capture. Its header opens one for the event rows
+    // before and after it when none is open.
+    if (RetentionPartition(event) == kSignalRecordingClass) {
+      if (open.empty() && trigger) OpenCapture(sequence, event, record_bytes, now, epoch_first_sequence, usage);
+      return;
+    }
     {
       // A capture that this row would take past its byte limit closes first,
       // without the row; if the row is a failure it opens the next capture.
@@ -1643,7 +2028,8 @@ private:
       for (const auto identity : open) {
         Statement size(statements_, "SELECT capture_bytes FROM historian_captures WHERE capture_id=?");
         size.Bind(1, identity);
-        Require(size.Step(), "historian_storage_corrupt", "open capture disappeared");
+        Require(size.Step(), "historian_storage_corrupt",
+                "historian_captures.capture_id", core::ProblemKind::missing);
         if (size.Integer(0) + record_bytes > capture_limits_.capture_bytes) {
           CloseCapture(identity, "truncated", "capture_bytes");
         } else {
@@ -1657,12 +2043,13 @@ private:
       return;
     }
     // The new row enters every open capture's tail; it was charged to its
-    // class by IndexEvent and now moves to the capture bucket once.
+    // class by AppendInTransaction and now moves to the capture bucket once.
     MoveRangeUsage(usage, sequence, sequence, 0, true);
     Statement protect(statements_, "UPDATE historian_events SET capture_refs=? WHERE sequence=?");
     protect.Bind(1, static_cast<std::int64_t>(open.size()));
     protect.Bind(2, sequence);
-    Require(!protect.Step(), "historian_storage_corrupt", "capture protection returned a row");
+    Require(!protect.Step(), "historian_storage_corrupt", "historian_events.capture_refs",
+            core::ProblemKind::mismatch);
     for (const auto identity : open) {
       Statement extend(statements_, "UPDATE historian_captures SET last_sequence=?,tail_rows=tail_rows+1,"
           "capture_bytes=capture_bytes+?,loss_at_last=max(loss_at_last,?),trigger_count=trigger_count+? "
@@ -1672,10 +2059,12 @@ private:
       extend.Bind(3, delivery_loss_.load(std::memory_order_relaxed));
       extend.Bind(4, static_cast<std::int64_t>(trigger));
       extend.Bind(5, identity);
-      Require(extend.Step(), "historian_storage_corrupt", "open capture disappeared");
+      Require(extend.Step(), "historian_storage_corrupt",
+              "historian_captures.capture_id", core::ProblemKind::missing);
       const auto tail_rows = extend.Integer(0);
       const auto capture_bytes = extend.Integer(1);
-      Require(!extend.Step(), "historian_storage_corrupt", "capture update returned multiple rows");
+      Require(!extend.Step(), "historian_storage_corrupt", "historian_captures",
+              core::ProblemKind::cardinality);
       if (trigger) RecordTrigger(identity, sequence, event.event_id);
       // Joining triggers never extend these absolute limits.
       if (capture_bytes == capture_limits_.capture_bytes) {
@@ -1690,7 +2079,8 @@ private:
     const auto recorded = [&] {
       Statement count(statements_, "SELECT count(*) FROM historian_capture_triggers WHERE capture_id=?");
       count.Bind(1, capture_id);
-      Require(count.Step(), "historian_storage_corrupt", "capture trigger count is unavailable");
+      Require(count.Step(), "historian_storage_corrupt", "historian_capture_triggers",
+              core::ProblemKind::missing);
       return count.Integer(0);
     }();
     if (recorded < static_cast<std::int64_t>(capture_limits_.recorded_triggers)) {
@@ -1698,27 +2088,34 @@ private:
       insert.Bind(1, capture_id);
       insert.Bind(2, sequence);
       insert.Bind(3, event_id);
-      Require(!insert.Step(), "historian_storage_corrupt", "capture trigger insert returned a row");
+      Require(!insert.Step(), "historian_storage_corrupt", "historian_capture_triggers",
+              core::ProblemKind::mismatch);
       return;
     }
     Statement overflow(statements_, "UPDATE historian_captures SET trigger_overflow=trigger_overflow+1 WHERE capture_id=?");
     overflow.Bind(1, capture_id);
-    Require(!overflow.Step(), "historian_storage_corrupt", "capture overflow update returned a row");
+    Require(!overflow.Step(), "historian_storage_corrupt",
+            "historian_captures.trigger_overflow", core::ProblemKind::mismatch);
   }
 
   void OpenCapture(std::int64_t sequence, const HistorianEvent &event, std::int64_t record_bytes,
                    std::int64_t now, std::int64_t epoch_first_sequence, RetainedUsage &usage) {
     // Configuration guarantees a maximal record fits one capture.
     Require(record_bytes <= capture_limits_.capture_bytes, "historian_storage_corrupt",
-            "a historian record exceeds the failure capture byte limit");
-    // Preceding context across all partitions, bounded by rows and bytes.
+            "historian_events.record_bytes", core::ProblemKind::too_large);
+    // A signal recording's header triggers the capture but is not in it.
+    const bool trigger_protected = RetentionPartition(event) != kSignalRecordingClass;
+    const std::int64_t trigger_bytes = trigger_protected ? record_bytes : 0;
+    // Preceding context across the event and change-log classes (never a
+    // signal recording's rows), bounded by rows and bytes.
     std::int64_t first = sequence;
-    std::int64_t bytes = record_bytes;
+    std::int64_t bytes = trigger_bytes;
     std::int64_t preceding = 0;
     std::string_view limit = "history_start";
     {
       Statement previous(statements_, "SELECT sequence,record_bytes FROM historian_events WHERE sequence<? "
-                                    "ORDER BY sequence DESC LIMIT ?");
+                                    "AND retention_class<>" + std::to_string(kSignalRecordingClass) +
+                                    " ORDER BY sequence DESC LIMIT ?");
       previous.Bind(1, sequence);
       previous.Bind(2, static_cast<std::int64_t>(capture_limits_.preceding_rows + 1U));
       while (previous.Step()) {
@@ -1727,7 +2124,7 @@ private:
           break;
         }
         const auto row_bytes = previous.Integer(1);
-        if (bytes + row_bytes > capture_limits_.preceding_bytes + record_bytes ||
+        if (bytes + row_bytes > capture_limits_.preceding_bytes + trigger_bytes ||
             bytes + row_bytes > capture_limits_.capture_bytes) {
           limit = "bytes";
           break;
@@ -1737,19 +2134,22 @@ private:
         ++preceding;
       }
     }
-    if (limit == "history_start" &&
-        (ScalarInteger(statements_, "SELECT count(*) FROM historian_retention WHERE last_pruned_sequence IS NOT NULL") > 0 ||
-         ScalarInteger(statements_, "SELECT prior_pruning_known FROM historian_metadata WHERE singleton=1") == 0)) {
-      // Older context existed but was already pruned (or legacy coverage is
-      // unknown): the capture reports that instead of claiming a full window.
-      limit = "pruned";
+    if (limit == "history_start") {
+      // Only observed pruning in a class eligible for context can explain
+      // why the preceding window ended at the first retained row.
+      Statement pruned(statements_, "SELECT 1 FROM historian_retention WHERE partition<>? "
+                                    "AND last_pruned_sequence IS NOT NULL LIMIT 1");
+      pruned.Bind(1, kSignalRecordingClass);
+      if (pruned.Step()) limit = "pruned";
     }
     MoveRangeUsage(usage, first, sequence, 0, true);
-    Statement protect(statements_, "UPDATE historian_events SET capture_refs=capture_refs+1 WHERE sequence BETWEEN ? AND ?");
+    Statement protect(statements_, "UPDATE historian_events SET capture_refs=capture_refs+1 WHERE sequence BETWEEN ? AND ? "
+                                   "AND retention_class<>" + std::to_string(kSignalRecordingClass));
     protect.Bind(1, first);
     protect.Bind(2, sequence);
-    Require(!protect.Step() && sqlite3_changes64(database_) == preceding + 1,
-            "historian_storage_corrupt", "capture protection differs from its preceding context");
+    Require(!protect.Step() && sqlite3_changes64(database_) == preceding + (trigger_protected ? 1 : 0),
+            "historian_storage_corrupt", "historian_events.capture_refs",
+            core::ProblemKind::mismatch);
     const auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(
         capture_limits_.tail_duration).count();
     Statement insert(statements_, "INSERT INTO historian_captures(state,close_reason,first_sequence,trigger_sequence,"
@@ -1760,7 +2160,7 @@ private:
     insert.Bind(2, sequence);
     insert.Bind(3, sequence);
     insert.Bind(4, event.event_id);
-    const auto utc = HistorianRecordedUtcNs(event.occurred_at_wall);
+    const auto &utc = event.occurred_at_utc_ns;
     if (utc) insert.Bind(5, *utc); else insert.BindNull(5);
     insert.Bind(6, writer_epoch_);
     insert.Bind(7, now > std::numeric_limits<std::int64_t>::max() - duration
@@ -1771,7 +2171,8 @@ private:
     insert.Bind(11, delivery_loss_.load(std::memory_order_relaxed));
     insert.Bind(12, delivery_loss_.load(std::memory_order_relaxed));
     insert.Bind(13, static_cast<std::int64_t>(first < epoch_first_sequence));
-    Require(!insert.Step(), "historian_storage_corrupt", "capture insert returned a row");
+    Require(!insert.Step(), "historian_storage_corrupt", "historian_captures",
+            core::ProblemKind::mismatch);
     const auto capture_id = sqlite3_last_insert_rowid(database_);
     RecordTrigger(capture_id, sequence, event.event_id);
     if (capture_limits_.tail_rows == 0U || duration == 0) CloseCapture(capture_id, "closed",
@@ -1786,16 +2187,18 @@ private:
       if (live <= static_cast<std::int64_t>(capture_limits_.live_captures) &&
           usage.at(kCaptureBucket).bytes <= capture_limits_.protected_bytes) return;
       Require(live > 1, "historian_storage_corrupt",
-              "one failure capture exceeds the combined capture budget");
+              "historian.capture_limits.protected_bytes", core::ProblemKind::too_large);
       Statement oldest(statements_, "SELECT capture_id,first_sequence,last_sequence FROM historian_captures "
                                   "ORDER BY capture_id LIMIT 1");
-      Require(oldest.Step(), "historian_storage_corrupt", "historian capture budget has no capture");
+      Require(oldest.Step(), "historian_storage_corrupt", "historian_captures",
+              core::ProblemKind::missing);
       const auto identity = oldest.Integer(0), first = oldest.Integer(1), last = oldest.Integer(2);
       Statement released(statements_, "SELECT count(*),coalesce(sum(record_bytes),0) FROM historian_events "
                                     "WHERE sequence BETWEEN ? AND ? AND capture_refs=1");
       released.Bind(1, first);
       released.Bind(2, last);
-      Require(released.Step(), "historian_storage_corrupt", "capture release is unavailable");
+      Require(released.Step(), "historian_storage_corrupt", "historian_events.capture_refs",
+              core::ProblemKind::missing);
       const auto released_rows = released.Integer(0);
       const auto released_bytes = released.Integer(1);
       MoveRangeUsage(usage, first, last, 1, false);
@@ -1803,11 +2206,13 @@ private:
                                      "WHERE sequence BETWEEN ? AND ? AND capture_refs>0");
       unprotect.Bind(1, first);
       unprotect.Bind(2, last);
-      Require(!unprotect.Step(), "historian_storage_corrupt", "capture release returned a row");
+      Require(!unprotect.Step(), "historian_storage_corrupt",
+              "historian_events.capture_refs", core::ProblemKind::mismatch);
       Statement remove(statements_, "DELETE FROM historian_captures WHERE capture_id=?");
       remove.Bind(1, identity);
-      Require(!remove.Step() && sqlite3_changes64(database_) == 1, "historian_storage_corrupt",
-              "capture retirement did not remove one capture");
+      Require(!remove.Step() && sqlite3_changes64(database_) == 1,
+              "historian_storage_corrupt", "historian_captures",
+              core::ProblemKind::cardinality);
       Statement loss(statements_, "UPDATE historian_capture_retention SET "
           "retired_count=min(retired_count,9007199254740990)+1,"
           "released_rows=min(released_rows,9007199254740991-?)+?,"
@@ -1817,7 +2222,8 @@ private:
       loss.Bind(3, released_bytes);
       loss.Bind(4, released_bytes);
       loss.Bind(5, identity);
-      Require(!loss.Step(), "historian_storage_corrupt", "capture retirement accounting returned a row");
+      Require(!loss.Step(), "historian_storage_corrupt", "historian_capture_retention",
+              core::ProblemKind::mismatch);
     }
   }
 
@@ -1830,7 +2236,8 @@ private:
         "capture_bytes,trigger_count,trigger_overflow,loss_at_open,loss_at_last,spans_restart "
         "FROM historian_captures WHERE capture_id=?");
     row.Bind(1, capture_id);
-    Require(row.Step(), "historian_capture_not_found", "failure capture is not retained");
+    Require(row.Step(), "historian_capture_not_found", "historian_captures.capture_id",
+            core::ProblemKind::missing);
     const auto first = row.Integer(3), trigger = row.Integer(4), last = row.Integer(5);
     auto state = row.Text(1);
     std::optional<std::string> reason = row.IsNull(2) ? std::nullopt : std::optional(row.Text(2));
@@ -1842,10 +2249,12 @@ private:
     Statement present(database, "SELECT count(*) FROM historian_events WHERE sequence BETWEEN ? AND ?");
     present.Bind(1, first);
     present.Bind(2, last);
-    Require(present.Step(), "historian_storage_corrupt", "capture contents are unavailable");
+    Require(present.Step(), "historian_storage_corrupt", "historian_captures",
+            core::ProblemKind::missing);
     const auto retained = present.Integer(0);
     const auto missing = (last - first + 1) - retained;
-    Require(missing >= 0, "historian_storage_corrupt", "capture range is inconsistent");
+    Require(missing >= 0, "historian_storage_corrupt", "historian_captures",
+            core::ProblemKind::invalid_value);
     CanonicalValue trigger_summary(nullptr);
     {
       Statement summary(database, "SELECT summary_json FROM historian_events WHERE sequence=?");
@@ -1855,14 +2264,17 @@ private:
           const auto value = content_identity::parse_canonical_json(
               summary.Text(0), content_identity::CanonicalJsonParseLimits{kMaximumSummaryBytes, 4U, 64U});
           CanonicalValue::Object compact;
-          for (const auto *name : {"event_type", "component", "condition_severity", "message"}) {
+          // The trigger keeps the row's correlation facts; a 0.4.2 summary's
+          // `message` is not carried (OD-520: CaptureTrigger has no message).
+          for (const auto *name : {"event_type", "component", "condition_severity"}) {
             if (const auto *field = value.find_object_member(name); field != nullptr) {
               compact.emplace_back(name, *field);
             }
           }
           trigger_summary = CanonicalValue(std::move(compact));
         } catch (const std::exception &error) {
-          StoreFail("historian_storage_corrupt", "capture trigger summary is invalid: " + std::string(error.what()));
+          StoreFail("historian_storage_corrupt", "historian_events.summary_json",
+                    core::ProblemKind::syntax);
         }
       }
     }
@@ -1876,16 +2288,13 @@ private:
             {"event_id", CanonicalValue(recorded.Text(1))}});
       }
     }
-    // Context pruned before the capture opened is reported, not
-    // reconstructed: gaps inside the range, or a window cut by earlier pruning
-    // (decided by the writer when the capture opened).
-    const bool preceding_complete = missing == 0 && row.Text(11) != "pruned";
     const auto loss_before = row.Integer(16);
     // Not yet closed by the writer: loss observed so far may belong to it.
     const auto loss_last = closure_recorded ? row.Integer(17) : std::max(row.Integer(17), delivery_loss_.load(std::memory_order_relaxed));
     const auto loss_during = loss_last - row.Integer(16);
     CanonicalValue::Array uncertainty;
-    if (!preceding_complete) uncertainty.emplace_back("context_pruned_before_capture");
+    if (row.Text(11) == "pruned") uncertainty.emplace_back("context_pruned_before_capture");
+    if (missing > 0) uncertainty.emplace_back("context_sequence_gap");
     if (loss_before > 0) uncertainty.emplace_back("writer_delivery_loss_before_capture");
     if (loss_during > 0) uncertainty.emplace_back("writer_delivery_loss_during_capture");
     if (row.Integer(18) != 0) uncertainty.emplace_back("context_spans_writer_restart");
@@ -1919,55 +2328,68 @@ private:
     });
   }
 
-  /// OD-454: the read connection, opened once the writer created, validated
+public:
+  /// OD-454: a read connection, opened once the writer created, validated
   /// and reclaimed the store. Read-only: it never takes the write lock, and a
   /// query never waits for the writer's commit or checkpoint (WAL readers see
-  /// the last committed snapshot).
-  void OpenReader() {
-    const auto result = sqlite3_open_v2(database_path_.string().c_str(), &reader_,
-                                        SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW,
+  /// the last committed snapshot). One thread uses it at a time (M14: each
+  /// History server worker its own, OpenReader).
+  [[nodiscard]] sqlite3 *OpenReadConnection() {
+    sqlite3 *reader = nullptr;
+    const auto result = sqlite3_open_v2(database_path_.string().c_str(), &reader,
+                                        SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW,
                                         nullptr);
     if (result != SQLITE_OK) {
-      const auto detail = SqliteDetail(reader_, result);
-      if (reader_ != nullptr) sqlite3_close(reader_);
-      reader_ = nullptr;
+      const auto detail = SqliteDetail(reader, result);
+      if (reader != nullptr) sqlite3_close(reader);
       StoreFail(SqliteCapacityCode(result, "historian_storage_failure"),
-                "open historian read connection: " + detail);
+                "sqlite.open",
+                result == SQLITE_FULL ? core::ProblemKind::too_large
+                                      : core::ProblemKind::unavailable,
+                detail);
     }
-    Check(reader_, sqlite3_busy_timeout(reader_, kBusyTimeoutMilliseconds),
-          "configure historian read busy timeout");
-    Exec(reader_, "PRAGMA query_only=ON");
-    Exec(reader_, "PRAGMA trusted_schema=OFF");
-    sqlite3_limit(reader_, SQLITE_LIMIT_LENGTH, static_cast<int>(512U * 1024U));
-    PublishUsage();
+    try {
+      Check(reader, sqlite3_busy_timeout(reader, kBusyTimeoutMilliseconds),
+            "sqlite.busy_timeout");
+      Exec(reader, "PRAGMA query_only=ON");
+      Exec(reader, "PRAGMA trusted_schema=OFF");
+      sqlite3_limit(reader, SQLITE_LIMIT_LENGTH, static_cast<int>(512U * 1024U));
+    } catch (...) {
+      sqlite3_close(reader);
+      throw;
+    }
+    return reader;
   }
 
+private:
   /// OD-454: the writer's retained usage of its last commit, for readers,
   /// without a shared lock (an atomic hand-over of an immutable copy).
   void PublishUsage() { published_usage_.store(std::make_shared<const RetainedUsage>(usage_)); }
   [[nodiscard]] std::shared_ptr<const RetainedUsage> PublishedUsage() const { return published_usage_.load(); }
 
-  void RequireReaderOpen() const {
-    Require(reader_ != nullptr, "historian_closed", "historian database is closed");
+  void RequireReaderOpen(sqlite3 *reader) const {
+    Require(reader != nullptr && !readers_closed_.load(std::memory_order_acquire),
+            "historian_closed", "historian", core::ProblemKind::unavailable);
   }
 
   void RequireOpen() const {
-    Require(!closed_ && database_ != nullptr, "historian_closed",
-            "historian database is closed");
+    Require(!closed_ && database_ != nullptr, "historian_closed", "historian",
+            core::ProblemKind::unavailable);
   }
 
   void RequireUnchanged() {
     // Called under BEGIN IMMEDIATE, not before acquiring the SQLite snapshot:
     // another connection cannot change an index between this check and use.
     Require(ScalarInteger(statements_, "PRAGMA data_version") == database_version_,
-            "historian_storage_changed", "historian storage was changed by another writer; reopen and validate before use");
+            "historian_storage_changed", "historian", core::ProblemKind::stale);
   }
 
   void Configure() {
     Check(database_, sqlite3_busy_timeout(database_, kBusyTimeoutMilliseconds),
-          "configure historian busy timeout");
+          "sqlite.busy_timeout");
     // Write-ahead log: a commit appends the changed pages to the log without
-    // waiting for the disk (synchronous=NORMAL); checkpoints sync them into
+    // waiting for the disk (synchronous=NORMAL; a batch holding a change-log
+    // record syncs at its commit, OD-553); checkpoints sync them into
     // the database. Committed events survive a process crash; power loss can
     // lose recent commits but never corrupts the store. The log is
     // bounded: a reader that prevents reclamation beyond
@@ -1975,9 +2397,16 @@ private:
     // busy/full storage health instead of growing the log.
     Statement journal_mode(database_, "PRAGMA journal_mode=WAL");
     Require(journal_mode.Step() && journal_mode.Text(0) == "wal" && !journal_mode.Step(),
-            "historian_storage_failure", "historian write-ahead log could not be configured");
+            "historian_storage_failure", "sqlite.journal_mode",
+            core::ProblemKind::unavailable);
     Exec(database_, "PRAGMA synchronous=NORMAL");
     Exec(database_, "PRAGMA journal_size_limit=" + std::to_string(kWalRetainedBytes));
+    // OD-484: closing leaves the log in place instead of checkpointing it, so
+    // shutdown never waits for the disk; the next open reads it back. The
+    // durability guarantee above is unchanged.
+    Check(database_,
+          sqlite3_db_config(database_, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr),
+          "sqlite.db_config");
     // Replaces automatic checkpointing: the writer checkpoints after its own
     // commits and learns the log size without another query.
     sqlite3_wal_hook(database_, &Impl::OnWalCommit, this);
@@ -1985,15 +2414,15 @@ private:
     Exec(database_, "PRAGMA trusted_schema=OFF");
     Exec(database_, "PRAGMA recursive_triggers=OFF");
     const auto page_size = ScalarInteger(database_, "PRAGMA page_size");
-    Require(page_size > 0, "historian_storage_corrupt",
-            "historian SQLite page size is invalid");
+    Require(page_size > 0, "historian_storage_corrupt", "sqlite.page_size",
+            core::ProblemKind::out_of_range);
     const auto maximum_pages =
-        std::max<std::int64_t>(1, kMaximumDatabasePageImageBytes / page_size);
+        std::max<std::int64_t>(1, kHistorianDatabaseByteLimit / page_size);
     Require(ScalarInteger(database_, "PRAGMA max_page_count=" +
                                          std::to_string(maximum_pages)) ==
                 maximum_pages,
-            "historian_storage_failure",
-            "historian SQLite page ceiling could not be configured");
+            "historian_storage_failure", "sqlite.max_page_count",
+            core::ProblemKind::unavailable);
     sqlite3_limit(database_, SQLITE_LIMIT_LENGTH,
                   static_cast<int>(512U * 1024U));
   }
@@ -2005,19 +2434,25 @@ private:
     Statement shape(database_, "SELECT 1 FROM historian_captures WHERE "
         "(state='open')<>(close_reason IS NULL) OR (state='closed_by_restart')<>(close_reason IS 'restart') "
         "OR (state='truncated')<>(close_reason IS 'capture_bytes') LIMIT 1");
-    Require(!shape.Step(), "historian_storage_corrupt", "historian capture state is inconsistent");
+    Require(!shape.Step(), "historian_storage_corrupt", "historian_captures.state",
+            core::ProblemKind::invalid_value);
+    // Signal recording rows are never protected; a recording's header that
+    // opened a capture may be pruned with its recording, so a missing trigger
+    // row is legitimate only once that class pruned.
     Statement unprotected(database_, "SELECT 1 FROM historian_captures c WHERE EXISTS("
         "SELECT 1 FROM historian_events e WHERE e.sequence BETWEEN c.first_sequence AND c.last_sequence "
-        "AND e.capture_refs=0) OR NOT EXISTS(SELECT 1 FROM historian_events e WHERE e.sequence=c.trigger_sequence) LIMIT 1");
+        "AND e.capture_refs=0 AND e.retention_class<>4) OR (NOT EXISTS(SELECT 1 FROM historian_events e "
+        "WHERE e.sequence=c.trigger_sequence) AND (SELECT pruned_count FROM historian_retention WHERE partition=4)=0) LIMIT 1");
     Require(!unprotected.Step(), "historian_storage_corrupt",
-            "historian capture range contains an unprotected or missing row");
+            "historian_events.capture_refs", core::ProblemKind::missing);
     Statement miscounted(database_, "SELECT 1 FROM historian_events e WHERE e.capture_refs>0 AND e.capture_refs<>("
         "SELECT count(*) FROM historian_captures c WHERE e.sequence BETWEEN c.first_sequence AND c.last_sequence) LIMIT 1");
     Require(!miscounted.Step(), "historian_storage_corrupt",
-            "historian capture protection differs from retained captures");
+            "historian_events.capture_refs", core::ProblemKind::mismatch);
     Statement triggers(database_, "SELECT 1 FROM historian_capture_triggers t JOIN historian_captures c USING(capture_id) "
         "WHERE t.sequence NOT BETWEEN c.trigger_sequence AND c.last_sequence LIMIT 1");
-    Require(!triggers.Step(), "historian_storage_corrupt", "historian capture trigger lies outside its capture");
+    Require(!triggers.Step(), "historian_storage_corrupt",
+            "historian_capture_triggers.sequence", core::ProblemKind::out_of_range);
   }
 
   /// A History file only ever holds its own format (``kHistorianUserVersion``,
@@ -2029,8 +2464,8 @@ private:
     if (SchemaObjectNames(database_).empty()) {
       Require(ScalarInteger(database_, "PRAGMA application_id") == 0 &&
                   ScalarInteger(database_, "PRAGMA user_version") == 0,
-              "historian_storage_foreign",
-              "schema-empty historian database has foreign identity");
+              "historian_storage_foreign", "historian",
+              core::ProblemKind::version_unsupported);
       Exec(database_, std::string(kSchema));
       Exec(database_, std::string(kQueryIndexSchema));
       Exec(database_, kSearchSchema);
@@ -2042,12 +2477,11 @@ private:
            "PRAGMA user_version=" + std::to_string(kHistorianUserVersion));
       Statement metadata(database_,
                          "INSERT INTO historian_metadata("
-                         "singleton,schema_id,schema_version,record_retention,prior_pruning_known) "
-                         "VALUES(1,'manyforge.event_historian',?,?,1)");
+                         "singleton,schema_id,schema_version,prior_pruning_known) "
+                         "VALUES(1,'manyforge.event_historian',?,1)");
       metadata.Bind(1, static_cast<std::int64_t>(kHistorianUserVersion));
-      metadata.Bind(2, static_cast<std::int64_t>(record_retention_));
-      Require(!metadata.Step(), "historian_storage_corrupt",
-              "historian metadata insert returned a row");
+      Require(!metadata.Step(), "historian_storage_corrupt", "historian_metadata",
+              core::ProblemKind::mismatch);
     }
     const std::set<std::string> expected{
         "index:historian_events_component_idx", "index:historian_events_time_idx",
@@ -2060,19 +2494,20 @@ private:
         "index:historian_events_prune_idx", "table:historian_captures",
         "table:historian_capture_triggers", "table:historian_capture_retention"};
     Require(SchemaObjectNames(database_) == expected,
-            "historian_storage_foreign",
-            "historian database contains an unexpected schema");
+            "historian_storage_foreign", "historian",
+            core::ProblemKind::version_unsupported);
     Require(ScalarInteger(database_, "PRAGMA application_id") == kHistorianApplicationId &&
                 ScalarInteger(database_, "PRAGMA user_version") == kHistorianUserVersion,
-            "historian_storage_foreign", "historian SQLite identity is invalid");
+            "historian_storage_foreign", "historian",
+            core::ProblemKind::version_unsupported);
     Statement metadata(database_,
-                       "SELECT schema_id,schema_version,record_retention "
+                       "SELECT schema_id,schema_version "
                        "FROM historian_metadata WHERE singleton=1");
     Require(metadata.Step() && metadata.Text(0) == "manyforge.event_historian" &&
                 metadata.Integer(1) == kHistorianUserVersion &&
-                metadata.Integer(2) == static_cast<std::int64_t>(record_retention_) &&
                 !metadata.Step(),
-            "historian_storage_foreign", "historian metadata is invalid or configuration changed");
+            "historian_storage_foreign", "historian_metadata",
+            core::ProblemKind::mismatch);
     // A capture still open was interrupted by this writer's restart; its tail
     // cannot be completed on another process clock.
     Exec(database_, "UPDATE historian_captures SET state='closed_by_restart',close_reason='restart' WHERE state='open'");
@@ -2086,33 +2521,46 @@ private:
                                       "historian_events ORDER BY sequence");
     while (retained.Step()) {
       const auto stored = ReadStoredEvent(retained);
-      AccumulateUsage(usage_, stored, retained.Integer(15), retained.Integer(18));
-      const auto summary = SummaryJson(stored.event);
-      Require(summary == retained.Text(16) && SummaryDigest(retained.Integer(0), retained.Text(9),
-                                                            summary) == retained.Text(17),
-              "historian_storage_corrupt", "historian summary differs from original event");
+      // OD-497 (19): the watermark starts at the newest retained record.
+      last_committed_sequence_.store(stored.sequence, std::memory_order_relaxed);
+      AccumulateUsage(usage_, stored, retained.Integer(14), retained.Integer(17));
+      const auto summary = SummaryJson(stored.event, RecordedClockOwner(stored.event));
+      Require(summary == retained.Text(15) && SummaryDigest(retained.Integer(0), retained.Text(9),
+                                                            summary) == retained.Text(16),
+              "historian_storage_corrupt", "historian_events.summary_json",
+              core::ProblemKind::integrity_failed);
     }
+    // The chain continues from the newest retained row (a file whose rows are
+    // all pruned starts a new link from the start digest).
+    Statement head(database_, "SELECT chain_digest FROM historian_events ORDER BY sequence DESC LIMIT 1");
+    chain_head_ = head.Step() ? head.Text(0) : kChainStart;
+    Require(content_identity::is_sha256_digest(chain_head_), "historian_storage_corrupt",
+            "historian_events.chain_digest", core::ProblemKind::integrity_failed);
     // Derived indexes are not independent evidence. Validate them against
     // intact originals once before any query can use their result.
+    // The segment key is derived from its payload, not found in it.
     const std::string expected_keys =
-        "SELECT DISTINCT e.sequence,j.key,CAST(j.value AS TEXT),e.application_start_id FROM historian_events "
+        "SELECT * FROM (SELECT DISTINCT e.sequence,j.key,CAST(j.value AS TEXT),e.application_start_id FROM historian_events "
         "e,json_tree(e.payload_json) j "
         "WHERE " + IndexedKeyCondition("j.") +
         "AND (COALESCE(json_extract(e.payload_json,'$.schema_version'),'')"
-        " NOT IN (" + kProgramRecordTopLevelIdentitySchemaList + ") OR j.path='$')";
+        " NOT IN (" + kProgramRecordTopLevelIdentitySchemaList + ") OR j.path='$') "
+        "UNION SELECT sequence,'content_segment'," + ContentSegmentKey("payload_json") + ",application_start_id "
+        "FROM historian_events WHERE event_type='applied_content_segment' AND " + IsContentSegment("payload_json") + ")";
     for (const bool missing : {false, true}) {
       const std::string actual = "SELECT sequence,kind,value,application_start_id FROM historian_event_keys";
       Statement difference(database_, (missing ? expected_keys + " EXCEPT " + actual
                                                : actual + " EXCEPT " + expected_keys) +
                                           " LIMIT 1");
       Require(!difference.Step(), "historian_storage_corrupt",
-              "historian correlation index differs from original records");
+              "historian_event_keys", core::ProblemKind::integrity_failed);
     }
     try {
       Exec(database_, "INSERT INTO historian_search(historian_search,rank) VALUES('integrity-check',1)");
     } catch (const EventHistorianError &error) {
       if (error.code() == "historian_storage_full") throw;
-      StoreFail("historian_storage_corrupt", "historian search index differs from original records: " + std::string(error.what()));
+      StoreFail("historian_storage_corrupt", "historian_search",
+                core::ProblemKind::integrity_failed);
     }
     static_cast<void>(Retention(database_, usage_));
     database_version_ = ScalarInteger(database_, "PRAGMA data_version");
@@ -2124,8 +2572,8 @@ private:
   /// The application start whose Headless writes through this store; every
   /// row it appends records it.
   std::string application_start_id_;
-  std::size_t record_retention_;
   HistorianCaptureLimits capture_limits_;
+  HistorianClassBudgets class_budgets_;
   HistorianWriterClock writer_clock_;
   std::string writer_epoch_;
   std::mutex mutex_;
@@ -2138,11 +2586,23 @@ private:
   /// Read by queries (capture evidence) without the writer's lock (OD-454).
   std::atomic<std::int64_t> delivery_loss_{};
   std::optional<std::int64_t> epoch_first_sequence_{};
-  /// OD-454: the read connection and its lock. Readers serialize among
-  /// themselves; the writer never takes this lock and readers never take
-  /// `mutex_`.
+  /// The sequence the last AppendInTransaction stored (under `mutex_`).
+  std::int64_t appended_sequence_{};
+  /// The chain digest of the newest committed row (under `mutex_`).
+  std::string chain_head_;
+  /// OD-454: the interface's read connection (IRetainedHistoryStore reads:
+  /// tests, the Python fixture service) and its lock; the History server's
+  /// workers read on their own connections (Reader, M14). The writer never
+  /// takes this lock and readers never take `mutex_`.
   std::mutex reader_mutex_;
   sqlite3 *reader_{};
+  std::atomic<bool> readers_closed_{false};
+  /// OD-497 (19): the newest committed sequence; set after each commit.
+  std::atomic<std::uint64_t> last_committed_sequence_{0U};
+  /// OD-553: the newest commit held a change-log record and ran with
+  /// synchronous=FULL (reported for tests).
+  std::atomic<bool> last_commit_durable_{false};
+  HistorianCommitObserver commit_observer_;
   std::atomic<std::shared_ptr<const RetainedUsage>> published_usage_{std::make_shared<const RetainedUsage>()};
 };
 
@@ -2150,20 +2610,38 @@ std::filesystem::path SqliteEventHistoryStore::DatabasePath(const std::filesyste
   return directory / ("history.v" + std::to_string(kHistorianUserVersion) + ".sqlite3");
 }
 
+std::uint64_t SqliteEventHistoryStore::FormatVersion() noexcept {
+  return static_cast<std::uint64_t>(kHistorianUserVersion);
+}
+
+std::vector<std::pair<std::string, std::uint64_t>> SqliteEventHistoryStore::RetentionBudgets() {
+  std::vector<std::pair<std::string, std::uint64_t>> budgets;
+  const HistorianClassBudgets defaults;
+  for (std::size_t partition = 0; partition < kRetentionClasses.size(); ++partition)
+    budgets.emplace_back(std::string(kRetentionClasses.at(partition)),
+                         static_cast<std::uint64_t>(defaults.record_bytes.at(partition)));
+  return budgets;
+}
+
 SqliteEventHistoryStore::SqliteEventHistoryStore(
     const std::filesystem::path &directory, std::string application_start_id,
-    const std::size_t record_retention, HistorianCaptureLimits capture_limits,
-    HistorianWriterClock writer_clock)
-    : impl_(std::make_unique<Impl>(directory, std::move(application_start_id), record_retention,
-                                   capture_limits, std::move(writer_clock))) {}
+    HistorianCaptureLimits capture_limits,
+    HistorianWriterClock writer_clock, HistorianCommitObserver commit_observer,
+    const HistorianClassBudgets class_budgets)
+    : impl_(std::make_unique<Impl>(directory, std::move(application_start_id),
+                                   capture_limits, std::move(writer_clock),
+                                   std::move(commit_observer), class_budgets)) {}
 
 void SqliteEventHistoryStore::ObserveDeliveryLoss(const std::uint64_t cumulative_losses) {
   impl_->ObserveDeliveryLoss(cumulative_losses);
 }
 
-CanonicalValue SqliteEventHistoryStore::Captures(
-    const std::optional<std::uint64_t> before_capture_id, const std::size_t limit) {
-  return impl_->Captures(before_capture_id, limit);
+std::uint64_t SqliteEventHistoryStore::LastCommittedSequence() const noexcept {
+  return impl_->LastCommittedSequence();
+}
+
+bool SqliteEventHistoryStore::LastCommitDurable() const noexcept {
+  return impl_->LastCommitDurable();
 }
 
 SqliteEventHistoryStore::~SqliteEventHistoryStore() = default;
@@ -2178,28 +2656,105 @@ SqliteEventHistoryStore::AppendBatch(const std::span<const HistorianEvent> event
   return impl_->AppendBatch(events);
 }
 
+// The interface's reads: its one read connection, one caller at a time.
+
+CanonicalValue SqliteEventHistoryStore::Captures(
+    const std::optional<std::uint64_t> before_capture_id, const std::size_t limit) {
+  return impl_->WithReader([&](sqlite3 *reader) { return impl_->Captures(reader, before_capture_id, limit); });
+}
+
 HistorianPage SqliteEventHistoryStore::Query(const HistorianQuery &query) {
-  return impl_->Query(query);
+  return impl_->WithReader([&](sqlite3 *reader) { return impl_->Query(reader, query); });
 }
 
 CanonicalValue SqliteEventHistoryStore::QuerySummaries(const HistorianQuery& query) {
-  return impl_->QuerySummaries(query);
+  return impl_->WithReader([&](sqlite3 *reader) { return impl_->QuerySummaries(reader, query); });
 }
 
 HistorianPage SqliteEventHistoryStore::QueryExport(const HistorianQuery& query) {
-  return impl_->Query(query, nullptr, true);
+  return impl_->WithReader([&](sqlite3 *reader) { return impl_->Query(reader, query, nullptr, true); });
 }
 
 CanonicalValue SqliteEventHistoryStore::Discover(const std::string &kind, const std::string &after, std::size_t limit,
                                                  const std::optional<std::string> &application_start_id) {
-  return impl_->Discover(kind, after, limit, application_start_id);
+  return impl_->WithReader(
+      [&](sqlite3 *reader) { return impl_->Discover(reader, kind, after, limit, application_start_id); });
 }
 
 std::optional<HistorianStoredEvent>
 SqliteEventHistoryStore::Read(const std::uint64_t sequence) {
-  return impl_->Read(sequence);
+  return impl_->WithReader([&](sqlite3 *reader) { return impl_->Read(reader, sequence); });
+}
+
+std::optional<HistorianStoredEvent>
+SqliteEventHistoryStore::ReadEvent(const std::string &event_id) {
+  return impl_->WithReader([&](sqlite3 *reader) { return impl_->ReadEvent(reader, event_id); });
+}
+
+std::optional<HistorianStoredEvent> SqliteEventHistoryStore::ReadNewestKeyed(
+    const std::string &kind, const std::string &value, const std::string &event_type) {
+  return impl_->WithReader([&](sqlite3 *reader) { return impl_->ReadNewestKeyed(reader, kind, value, event_type); });
 }
 
 void SqliteEventHistoryStore::Close() { impl_->Close(); }
+
+// --- Reader (M14) ------------------------------------------------------------------
+
+struct SqliteEventHistoryStore::Reader::Connection final {
+  sqlite3 *database{};
+  ~Connection() {
+    if (database != nullptr) sqlite3_close(database);
+  }
+};
+
+std::unique_ptr<SqliteEventHistoryStore::Reader> SqliteEventHistoryStore::OpenReader() {
+  auto connection = std::make_unique<Reader::Connection>();
+  connection->database = impl_->OpenReadConnection();
+  return std::unique_ptr<Reader>(new Reader(*this, std::move(connection)));
+}
+
+SqliteEventHistoryStore::Reader::Reader(SqliteEventHistoryStore &store,
+                                        std::unique_ptr<Connection> connection)
+    : store_(store), connection_(std::move(connection)) {}
+
+SqliteEventHistoryStore::Reader::~Reader() = default;
+
+HistorianPage SqliteEventHistoryStore::Reader::Query(const HistorianQuery &query) {
+  return store_.impl_->Query(connection_->database, query);
+}
+
+CanonicalValue SqliteEventHistoryStore::Reader::QuerySummaries(const HistorianQuery &query) {
+  return store_.impl_->QuerySummaries(connection_->database, query);
+}
+
+HistorianPage SqliteEventHistoryStore::Reader::QueryExport(const HistorianQuery &query) {
+  return store_.impl_->Query(connection_->database, query, nullptr, true);
+}
+
+CanonicalValue SqliteEventHistoryStore::Reader::Captures(
+    const std::optional<std::uint64_t> before_capture_id, const std::size_t limit) {
+  return store_.impl_->Captures(connection_->database, before_capture_id, limit);
+}
+
+CanonicalValue SqliteEventHistoryStore::Reader::Discover(
+    const std::string &kind, const std::string &after, const std::size_t limit,
+    const std::optional<std::string> &application_start_id) {
+  return store_.impl_->Discover(connection_->database, kind, after, limit, application_start_id);
+}
+
+std::optional<HistorianStoredEvent>
+SqliteEventHistoryStore::Reader::Read(const std::uint64_t sequence) {
+  return store_.impl_->Read(connection_->database, sequence);
+}
+
+std::optional<HistorianStoredEvent>
+SqliteEventHistoryStore::Reader::ReadEvent(const std::string &event_id) {
+  return store_.impl_->ReadEvent(connection_->database, event_id);
+}
+
+std::optional<HistorianStoredEvent> SqliteEventHistoryStore::Reader::ReadNewestKeyed(
+    const std::string &kind, const std::string &value, const std::string &event_type) {
+  return store_.impl_->ReadNewestKeyed(connection_->database, kind, value, event_type);
+}
 
 } // namespace manyforge::headless

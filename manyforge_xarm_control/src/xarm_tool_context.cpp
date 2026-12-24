@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <numbers>
 #include <string>
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <utility>
 
 namespace manyforge::xarm_control {
@@ -30,36 +31,51 @@ using Offset = std::array<double, 6>;
   return core::Result<bool>::Err(std::move(error));
 }
 
+// The step's effect on the error: the arm's `effect` member, whichever
+// concept the error's code names (`kernel_refusal` for the refusal,
+// `controller_call` for the call's own code).
+void set_effect(core::ErrorDTO &error, const link::ErrorDetailsControllerCallEffect effect) {
+  if (auto *refusal = core::DetailsOf<link::ErrorDetailsKernelRefusalT>(error))
+    refusal->effect = effect;
+  else if (auto *call = core::DetailsOf<link::ErrorDetailsControllerCallT>(error))
+    call->effect = effect;
+}
+
 // A sent call's effect: `observed` once this step re-armed the robot.
 void mark_effect(core::ErrorDTO &error, const bool rearmed) {
-  if (rearmed) error.details.insert_or_assign("effect", "observed");
+  if (rearmed) set_effect(error, link::ErrorDetailsControllerCallEffect::observed);
 }
 
 [[nodiscard]] core::ErrorDTO load_not_applied(const XArmServiceCallResult &call,
                                               const bool rearmed) {
   // A sent call with no answer in time is the robot controller
-  // unresponsive (the component fault); any other failure is the typed
-  // refusal, with the vendor reason recorded.
+  // unresponsive (the component fault); a call left unsent for want of time
+  // the expired lifecycle deadline; any other failure the typed refusal.
   const bool unanswered = call.outcome == XArmServiceCallOutcome::kUnknown &&
-                          XArmCallUnanswered(call.reason);
-  core::ErrorDTO error{
-      unanswered ? std::string(kRobotControllerUnresponsiveCode)
-                 : std::string(core::to_string(core::ErrorCode::kExecutionRejected)),
-      "the robot controller did not confirm the payload",
-      {{"reason", "tool_context_not_applied"},
-       {"vendor_reason", call.reason},
-       {"tool_context_field", "tcp_load"}}};
-  if (call.outcome == XArmServiceCallOutcome::kNotSent &&
-      call.reason == "component_lifecycle_deadline_expired") {
-    error.code = "component_lifecycle_deadline_expired";
-    error.message = "the lifecycle deadline expired before dispatch";
-    error.details.insert_or_assign("reason", "deadline_exhausted");
+                         XArmCallUnanswered(call.reason);
+  const bool expired = call.outcome == XArmServiceCallOutcome::kNotSent &&
+                       call.reason == XArmServiceCallReason::component_lifecycle_deadline_expired;
+  core::ErrorDTO error;
+  if (unanswered || expired) {
+    link::ErrorDetailsControllerCallT details;
+    details.tool_context_field = "tcp_load";
+    if (call.reason) details.call_reason = *call.reason;
+    if (call.vendor_return) details.vendor_return = *call.vendor_return;
+    error = core::MakeError(
+        unanswered ? kRobotControllerUnresponsiveCode
+                   : std::string_view("component_lifecycle_deadline_expired"),
+        expired ? core::ErrorReason::deadline_exhausted
+                : core::ErrorReason::tool_context_not_applied,
+        std::move(details));
+  } else {
+    link::ErrorDetailsKernelRefusalT details;
+    error = core::MakeError(core::error_codes::kExecutionRejected,
+                            core::ErrorReason::tool_context_not_applied,
+                            std::move(details));
   }
-  if (call.vendor_return)
-    error.details.emplace("vendor_return", std::to_string(*call.vendor_return));
   if (rearmed) mark_effect(error, true);
   else if (call.outcome == XArmServiceCallOutcome::kUnknown)
-    error.details.insert_or_assign("effect", "possible");
+    set_effect(error, link::ErrorDetailsControllerCallEffect::possible);
   return error;
 }
 
@@ -99,11 +115,13 @@ XArmToolContextSender::Apply(const std::optional<core::Pose3DTO> &offset,
     bool send = true;
     if (at_enable) {
       const auto reported = reported_offset_();
-      if (!reported)
-        return refused(core::ErrorDTO{
-            std::string(core::to_string(core::ErrorCode::kExecutionRejected)),
-            "the robot controller's status report is missing or out of date",
-            {{"reason", "xarm_status_unavailable"}, {"effect", "not_started"}}});
+      if (!reported) {
+        link::ErrorDetailsKernelRefusalT details;
+        details.effect = link::ErrorDetailsControllerCallEffect::not_started;
+        return refused(core::MakeError(core::error_codes::kExecutionRejected,
+                                       core::ErrorReason::xarm_status_unavailable,
+                                       std::move(details)));
+      }
       // If the host crashes after an asynchronous offset
       // send, a matching report at the new host's Enable can skip this send
       // before the old request lands. The maintainer accepted that residual.
@@ -113,21 +131,21 @@ XArmToolContextSender::Apply(const std::optional<core::Pose3DTO> &offset,
       // The offset, `set_state(0)` and a fresh ready report (the controller
       // drops to state 5 after `set_tcp_offset`), each call once.
       auto sent_result = send_offset_(sent, bound);
-      if (!sent_result.confirmed)
-        return refused(sent_result.error.value_or(core::ErrorDTO{
-            std::string(core::to_string(core::ErrorCode::kExecutionRejected)),
-            "the robot controller did not confirm the TCP offset",
-            {{"reason", "tool_context_not_applied"},
-             {"tool_context_field", "tcp_offset"},
-             {"effect", "possible"}}}));
+      if (!sent_result.confirmed) {
+        if (sent_result.error.has_value()) return refused(std::move(*sent_result.error));
+        link::ErrorDetailsKernelRefusalT details;
+        details.effect = link::ErrorDetailsControllerCallEffect::possible;
+        return refused(core::MakeError(core::error_codes::kExecutionRejected,
+                                       core::ErrorReason::tool_context_not_applied,
+                                       std::move(details)));
+      }
       rearmed = true;
       // The report after the re-arm shows the sent offset.
       if (!sent_result.ready_offset || !offset_matches(*sent_result.ready_offset, wanted, true)) {
-        core::ErrorDTO error{
-            "tcp_offset_not_applied",
-            "the robot controller did not apply the TCP offset",
-            {{"reason", "tcp_offset_not_applied"}, {"tool_context_field", "tcp_offset"},
-             {"vendor", "xarm"}}};
+        link::ErrorDetailsControllerCallT details;
+        details.tool_context_field = "tcp_offset";
+        details.vendor = "xarm";
+        auto error = core::MakeError("tcp_offset_not_applied", std::move(details));
         mark_effect(error, rearmed);
         return refused(std::move(error));
       }

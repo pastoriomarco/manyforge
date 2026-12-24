@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 
 from manyforge_headless_api.client import HeadlessClientError
 from manyforge_headless_api.pointcloud_observation import (
+    OCCUPANCY_DEFAULT_OWNER_ID,
     POINTCLOUD_DEFAULT_OWNER_ID,
     POINTCLOUD_MAX_PACKET_BYTES,
     POINTCLOUD_MEDIA_TYPE,
@@ -34,6 +35,40 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, slots=True)
+class ObserverDemand:
+    """What one browser socket shows: point clouds (at most `points_rate_hz`
+    a second; None leaves the source's own minimum period) and/or the
+    occupancy map's voxels. A socket that names nothing wants both."""
+
+    points: bool = True
+    voxels: bool = True
+    points_rate_hz: float | None = None
+
+
+# The highest point-cloud rate a viewer may ask for: the viewer's top redraw rate.
+POINTS_RATE_HZ_MAX = 60.0
+
+
+def observer_demand(query: Any) -> ObserverDemand:
+    """The socket's demand from its query (`points`, `voxels`: 0 or 1;
+    `points_rate_hz`: a rate in (0, POINTS_RATE_HZ_MAX]); ValueError when malformed."""
+
+    def flag(name: str) -> bool:
+        value = query.get(name, "1")
+        if value not in ("0", "1"):
+            raise ValueError(f"{name} must be 0 or 1")
+        return value == "1"
+
+    raw_rate = query.get("points_rate_hz")
+    rate: float | None = None
+    if raw_rate is not None:
+        rate = float(raw_rate)
+        if not (0.0 < rate <= POINTS_RATE_HZ_MAX):
+            raise ValueError("points_rate_hz is out of range")
+    return ObserverDemand(points=flag("points"), voxels=flag("voxels"), points_rate_hz=rate)
+
+
+@dataclass(frozen=True, slots=True)
 class _AcceptedSourceFrame:
     owner_epoch: str
     stream_generation: int
@@ -41,8 +76,11 @@ class _AcceptedSourceFrame:
     packet_sha256: str
 
 
-def _configured_owner_id() -> str:
-    value = os.environ.get("MANYFORGE_POINTCLOUD_OWNER_ID", POINTCLOUD_DEFAULT_OWNER_ID)
+def _configured_owner_id(
+    variable: str = "MANYFORGE_POINTCLOUD_OWNER_ID",
+    default: str = POINTCLOUD_DEFAULT_OWNER_ID,
+) -> str:
+    value = os.environ.get(variable, default)
     if (
         not value
         or len(value.encode("utf-8", errors="strict")) > 128
@@ -53,7 +91,7 @@ def _configured_owner_id() -> str:
             for character in value
         )
     ):
-        raise ValueError("MANYFORGE_POINTCLOUD_OWNER_ID is invalid")
+        raise ValueError(f"{variable} is invalid")
     return value
 
 
@@ -97,15 +135,33 @@ def _fresh_scene_cell(state: "ComposerState") -> tuple[str, int]:
 
 
 class PointCloudObservationService:
-    """One explicit source owner and one capacity-one slot per browser."""
+    """Two explicit source owners (point cloud, occupancy map) and one
+    capacity-one slot per browser.
 
-    def __init__(self, *, expected_owner_id: str | None = None) -> None:
+    An occupancy-map packet (voxel flag) is accepted only from the occupancy
+    owner and any other packet only from the point-cloud owner; each owner has
+    its own admitted-sequence state, so the two streams never fence each other.
+    """
+
+    def __init__(
+        self,
+        *,
+        expected_owner_id: str | None = None,
+        expected_occupancy_owner_id: str | None = None,
+    ) -> None:
         self._expected_owner_id = expected_owner_id or _configured_owner_id()
+        self._expected_occupancy_owner_id = (
+            expected_occupancy_owner_id
+            or _configured_owner_id(
+                "MANYFORGE_OCCUPANCY_OWNER_ID", OCCUPANCY_DEFAULT_OWNER_ID
+            )
+        )
         self._fanout = BoundedViewerFanout(send_timeout_s=2.0)
         self._lock = threading.Lock()
         self._client_count = 0
+        self._demands: dict[str, ObserverDemand] = {}
         self._demand_revision = 0
-        self._accepted: _AcceptedSourceFrame | None = None
+        self._accepted: dict[str, _AcceptedSourceFrame] = {}
         self._scene_generation: int | None = None
         self._received_total = 0
         self._published_total = 0
@@ -115,10 +171,16 @@ class PointCloudObservationService:
         self._clear_total = 0
         self._bytes_total = 0
 
-    async def attach(self, websocket: WebSocket, client_id: str) -> None:
+    async def attach(
+        self,
+        websocket: WebSocket,
+        client_id: str,
+        demand: ObserverDemand = ObserverDemand(),
+    ) -> None:
         await self._fanout.attach(websocket, client_id=client_id)
         with self._lock:
             self._client_count += 1
+            self._demands[client_id] = demand
             self._demand_revision += 1
 
     async def detach(self, client_id: str) -> None:
@@ -127,8 +189,9 @@ class PointCloudObservationService:
             if self._client_count > 0:
                 self._client_count -= 1
                 self._demand_revision += 1
+            self._demands.pop(client_id, None)
             if self._client_count == 0:
-                self._accepted = None
+                self._accepted = {}
 
     async def send_loop(self, client_id: str) -> None:
         await self._fanout.send_loop(client_id)
@@ -138,9 +201,9 @@ class PointCloudObservationService:
         observation: PointCloudObservation,
         digest: str,
     ) -> str:
-        current = self._accepted
+        current = self._accepted.get(observation.owner_id)
         if current is None or observation.owner_epoch != current.owner_epoch:
-            self._accepted = _AcceptedSourceFrame(
+            self._accepted[observation.owner_id] = _AcceptedSourceFrame(
                 observation.owner_epoch,
                 observation.stream_generation,
                 observation.sequence,
@@ -150,7 +213,7 @@ class PointCloudObservationService:
         if observation.stream_generation < current.stream_generation:
             return "stream_generation_regressed"
         if observation.stream_generation > current.stream_generation:
-            self._accepted = _AcceptedSourceFrame(
+            self._accepted[observation.owner_id] = _AcceptedSourceFrame(
                 observation.owner_epoch,
                 observation.stream_generation,
                 observation.sequence,
@@ -161,7 +224,7 @@ class PointCloudObservationService:
             return "sequence_regressed"
         if observation.sequence == current.sequence:
             return "duplicate" if digest == current.packet_sha256 else "sequence_conflict"
-        self._accepted = _AcceptedSourceFrame(
+        self._accepted[observation.owner_id] = _AcceptedSourceFrame(
             observation.owner_epoch,
             observation.stream_generation,
             observation.sequence,
@@ -177,7 +240,12 @@ class PointCloudObservationService:
         observation = decode_pointcloud_observation(packet)
         with self._lock:
             self._received_total += 1
-        if observation.owner_id != self._expected_owner_id:
+        expected_owner_id = (
+            self._expected_occupancy_owner_id
+            if observation.map_revision is not None
+            else self._expected_owner_id
+        )
+        if observation.owner_id != expected_owner_id:
             with self._lock:
                 self._rejected_total += 1
             return "source_owner_mismatch", observation
@@ -216,12 +284,27 @@ class PointCloudObservationService:
     async def status(self) -> dict[str, Any]:
         fanout = await self._fanout.status()
         with self._lock:
-            accepted = self._accepted
+            accepted = self._accepted.get(self._expected_owner_id)
+            point_demands = [demand for demand in self._demands.values() if demand.points]
+            rates = [
+                demand.points_rate_hz
+                for demand in point_demands
+                if demand.points_rate_hz is not None
+            ]
             status = {
                 "schema_version": POINTCLOUD_STATUS_SCHEMA,
                 "protocol": POINTCLOUD_PROTOCOL_ID,
                 "expected_owner_id": self._expected_owner_id,
                 "demand_active": self._client_count > 0,
+                "points_demand_active": bool(point_demands),
+                "voxels_demand_active": any(
+                    demand.voxels for demand in self._demands.values()
+                ),
+                # The fastest rate a point-cloud viewer asked for; None: none
+                # asked, the source keeps its own minimum period.
+                "points_rate_hz": (
+                    max(rates) if rates and len(rates) == len(point_demands) else None
+                ),
                 "demand_revision": self._demand_revision,
                 "client_count": self._client_count,
                 "source_owner_epoch": None if accepted is None else accepted.owner_epoch,
@@ -316,9 +399,14 @@ def create_pointcloud_router(
 
     @router.websocket("/ws/scene/pointcloud")
     async def pointcloud_observer(websocket: WebSocket) -> None:
+        try:
+            demand = observer_demand(websocket.query_params)
+        except ValueError as error:
+            await websocket.close(code=1008, reason=str(error))
+            return
         await websocket.accept()
         client_id = uuid.uuid4().hex
-        await service.attach(websocket, client_id)
+        await service.attach(websocket, client_id, demand)
         send_task = asyncio.create_task(service.send_loop(client_id))
 
         async def receive_until_disconnect() -> None:
@@ -351,7 +439,9 @@ def create_pointcloud_router(
 
 
 __all__ = [
+    "ObserverDemand",
     "PointCloudObservationService",
+    "observer_demand",
     "create_pointcloud_router",
     "get_pointcloud_observation_service",
 ]

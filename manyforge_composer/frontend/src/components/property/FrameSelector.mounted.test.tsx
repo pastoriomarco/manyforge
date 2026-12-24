@@ -175,14 +175,18 @@ const MOTION_REFERENCE: CatalogJsonSchema = {
   },
 };
 
-async function mountReference(initial: JsonValue) {
+async function mountReference(initial: JsonValue, scope: typeof frameScope | { program: ProgramAuthoringDocument } = frameScope) {
   const committed: JsonValue[] = [];
+  const invalid: Array<string | null> = [];
+  let setScope: (next: typeof scope) => void = () => undefined;
   const move = entry('motion.move_to_pose', [
     { id: 'target', required: true, schema: { type: 'object' }, schemaHash: 'sha256:t', hasDefault: false },
     { id: 'target_reference', required: false, schema: MOTION_REFERENCE, schemaHash: 'sha256:r', hasDefault: false },
   ]);
   function Host() {
     const [value, setValue] = useState<JsonValue>(initial);
+    const [currentScope, setCurrentScope] = useState(scope);
+    setScope = setCurrentScope;
     const node: ProgramTreeNode = {
       node_id: move.id,
       instance_id: 'move',
@@ -194,16 +198,21 @@ async function mountReference(initial: JsonValue) {
         schema={MOTION_REFERENCE}
         value={value}
         disabled={false}
-        context={{ entry: move, node, parameterId: 'target_reference', program, frameScope }}
+        context={{ entry: move, node, parameterId: 'target_reference', program, frameScope: currentScope }}
         path="target_reference"
         onCommit={(next) => {
           committed.push(next);
           setValue(next);
         }}
+        onInvalidChange={(message) => { invalid.push(message); }}
       />
     );
   }
-  return { ...(await mount(<Host />)), committed };
+  const mounted = await mount(<Host />);
+  return {
+    ...mounted, committed, invalid,
+    setScope: async (next: typeof scope) => { await act(() => { setScope(next); }); },
+  };
 }
 
 describe('one frame selector', () => {
@@ -236,6 +245,34 @@ describe('one frame selector', () => {
       { type: 'scene_resource', scene_resource_id: 'table' },
     ]);
     expect(reactProps(editor.control('Motion reference frame'))!.value).toBe('scene:table');
+    await editor.unmount();
+  });
+});
+
+describe('a stored component frame before the Draft is validated', () => {
+  it('shows the frame unchecked, makes no invalid edit, and lists it once facts arrive', async () => {
+    const stored = { type: 'component_frame', frame: { component_id: 'tool', frame_id: 'tcp' } };
+    const editor = await mountReference(stored, { program });
+    const select = reactProps(editor.control('Motion reference frame'))!;
+    expect(select.value).toBe('component:tool:tcp');
+    expect(select['aria-invalid']).toBeUndefined();
+    expect(optionValues(editor.control('Motion reference frame'))).toContainEqual(['', 'component:tool:tcp']);
+    expect(editor.invalid.filter((message) => message !== null)).toEqual([]);
+    // The facts arrive: a mounted tool's frame is an ordinary choice.
+    await editor.setScope({ ...frameScope, frames: [...frameScope.frames, { component_id: 'tool', frame_id: 'tcp' }] });
+    expect(optionValues(editor.control('Motion reference frame'))).toContainEqual(['Other robots', 'component:tool:tcp']);
+    expect(reactProps(editor.control('Motion reference frame'))!['aria-invalid']).toBeUndefined();
+    expect(editor.invalid.filter((message) => message !== null)).toEqual([]);
+    expect(editor.committed).toEqual([]);
+    await editor.unmount();
+  });
+
+  it('clears an earlier invalid report once the stored frame becomes available', async () => {
+    const stored = { type: 'component_frame', frame: { component_id: 'tool', frame_id: 'tcp' } };
+    const editor = await mountReference(stored, frameScope);
+    expect(editor.invalid.at(-1)).toBe('Choose a frame this reference may use.');
+    await editor.setScope({ ...frameScope, frames: [...frameScope.frames, { component_id: 'tool', frame_id: 'tcp' }] });
+    expect(editor.invalid.at(-1)).toBeNull();
     await editor.unmount();
   });
 });

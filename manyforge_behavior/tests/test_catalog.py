@@ -19,7 +19,7 @@ from manyforge_behavior.catalog import (
     NodeCatalog,
     profile_satisfied,
 )
-from manyforge_behavior.catalog_schema import validate_value
+from manyforge_behavior.catalog_schema import CatalogSchema, validate_value
 from manyforge_behavior.node_registry import build_node_registry
 
 
@@ -175,6 +175,7 @@ def test_catalog_exposes_structured_v3_semantics() -> None:
         "automatic_retries",
         "automatic_retry_delay_s",
         "base_frame",
+        "blend_recheck_goal",
         "blend_zone_m",
         "cache_mode",
         "collision_rules",
@@ -572,6 +573,29 @@ def test_key_typed_value_parameters_declare_their_key_and_closed_types() -> None
     for value in ({"x": 1.0}, [1, 2], None, float("inf")):
         assert validate_value(setter["value"].schema, value, registry=registry)
     assert validate_value(checker["value"].schema, pose, registry=registry)
+
+
+def test_tcp_entry_key_values_project_to_the_catalog_tcp_entry_schema() -> None:
+    catalog = NodeCatalog(CATALOG_PATH)
+    registry = catalog.schema_registry
+    waiter = {
+        parameter.id: parameter for parameter in catalog.get("logic.wait_for_value").parameters
+    }
+    schema = waiter["value"].schema
+    assert "tcp_entry" in schema.value_types
+
+    projected = registry.to_json_schema(schema)
+    tcp_entry = registry.to_json_schema(CatalogSchema(ref="#/schema_types/tcp_entry"))
+    assert tcp_entry["type"] == "object"
+    assert sorted(tcp_entry["required"]) == ["frame", "target"]
+    assert tcp_entry in projected["anyOf"]
+
+    entry = {
+        "target": {"component_id": "arm", "command_target_id": "tool"},
+        "frame": {"component_id": "gripper", "frame_id": "tcp"},
+    }
+    assert validate_value(schema, entry, registry=registry) == []
+    assert validate_value(schema, {"target": entry["target"]}, registry=registry)
 
 
 @pytest.mark.parametrize(
@@ -1268,3 +1292,59 @@ def test_recomputed_catalog_rejects_target_item_field_that_is_not_a_target(
     path = _write_recomputed(tmp_path, mutate)
     with pytest.raises(CatalogValidationError, match=message):
         NodeCatalog(path)
+
+
+def test_perception_nodes_follow_spec_410_section_4_12() -> None:
+    """Content 5.2.0 (OD-459, OD-465 (1), OD-466 (2)/(5)): three perception
+    leaves on the owner API perception.part_list, stop here only; the
+    component is a target_reference whose target offers the target-binding
+    capability perception.part_list; Observe parts' best effort is opt-in;
+    Mark part failed takes no reason."""
+    catalog = NodeCatalog(CATALOG_PATH)
+    assert catalog.content_version == "5.2.0"
+    expected = {
+        "perception.observe_parts": (True, ("target", "outcome_key", "best_effort", "best_effort_budget_s")),
+        "perception.select_next_part": (
+            False,
+            ("target", "part_key", "part_pose_key", "part_class_key", "part_score_key"),
+        ),
+        "perception.mark_part_failed": (False, ("target", "part_key")),
+    }
+    for node_id, (cancellable, parameter_ids) in expected.items():
+        entry = catalog.get(node_id)
+        assert entry.category == "perception"
+        assert entry.execution.owner_api == "perception.part_list"
+        assert entry.execution.awaits_result is True
+        assert entry.execution.cancellable is cancellable
+        assert entry.execution.timing_accepted == ("stop_here",)
+        assert entry.execution.timing_default == "stop_here"
+        assert [
+            (r.capability_id, r.scope, r.target_parameter) for r in entry.required_capabilities
+        ] == [("perception.part_list", "target_binding", "target")]
+        assert tuple(parameter.id for parameter in entry.parameters) == parameter_ids
+        target = next(parameter for parameter in entry.parameters if parameter.id == "target")
+        assert target.required is True
+        assert catalog.schema_registry.resolve(target.schema).semantic_type == "target_reference"
+
+    observe = catalog.get("perception.observe_parts")
+    best_effort = next(parameter for parameter in observe.parameters if parameter.id == "best_effort")
+    assert best_effort.required is False and best_effort.has_default and best_effort.default is False
+    budget = next(parameter for parameter in observe.parameters if parameter.id == "best_effort_budget_s")
+    assert budget.required is False and not budget.has_default
+    assert validate_value(budget.schema, 0.5, registry=catalog.schema_registry)
+    assert validate_value(budget.schema, 600.5, registry=catalog.schema_registry)
+    assert not validate_value(budget.schema, 1.5, registry=catalog.schema_registry)
+    assert [(b.key_parameter, b.value_type) for b in observe.blackboard_writes] == [("outcome_key", "string")]
+
+    select = catalog.get("perception.select_next_part")
+    assert [(b.key_parameter, b.value_type) for b in select.blackboard_writes] == [
+        ("part_key", "scene_resource"),
+        ("part_pose_key", "stored_pose"),
+        ("part_class_key", "string"),
+        ("part_score_key", "float64"),
+    ]
+    mark = catalog.get("perception.mark_part_failed")
+    assert [(b.key_parameter, b.value_type, b.missing_key) for b in mark.blackboard_reads] == [
+        ("part_key", "scene_resource", "failure")
+    ]
+    assert mark.blackboard_writes == ()

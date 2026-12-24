@@ -16,6 +16,7 @@
 #include <manyforge_deployment/cell_compiler.hpp>
 #include <manyforge_deployment/cell_composition.hpp>
 #include <manyforge_deployment/closed_schema.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/command_schema_codec.hpp>
 #include <manyforge_deployment/component_type_codec.hpp>
 #include <manyforge_deployment/content_identity.hpp>
@@ -130,36 +131,30 @@ struct Scenario final {
 
 [[nodiscard]] std::string
 read_bounded_plain_file(const std::filesystem::path &path,
-                        std::uintmax_t maximum_bytes, std::string_view label) {
+                        std::uintmax_t maximum_bytes) {
   if (std::filesystem::is_symlink(path) ||
       !std::filesystem::is_regular_file(path)) {
-    throw std::invalid_argument(std::string(label) +
-                                " is not one plain file: " + path.string());
+    throw core::ProblemError(path.string(), core::ProblemKind::unavailable);
   }
   const auto size = std::filesystem::file_size(path);
-  if (size == 0U || size > maximum_bytes) {
-    throw std::invalid_argument(std::string(label) +
-                                " violates its byte bound: " + path.string());
-  }
+  if (size == 0U) throw core::ProblemError(path.string(), core::ProblemKind::empty);
+  if (size > maximum_bytes)
+    throw core::ProblemError(path.string(), core::ProblemKind::too_large);
   std::ifstream stream(path, std::ios::binary);
   if (!stream) {
-    throw std::runtime_error("cannot open " + std::string(label) + ": " +
-                             path.string());
+    throw core::ProblemError(path.string(), core::ProblemKind::unavailable);
   }
   std::string bytes(static_cast<std::size_t>(size), '\0');
   stream.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
   if (stream.gcount() != static_cast<std::streamsize>(bytes.size()) ||
       stream.peek() != std::char_traits<char>::eof()) {
-    throw std::runtime_error(
-        std::string(label) +
-        " changed during its bounded read: " + path.string());
+    throw core::ProblemError(path.string(), core::ProblemKind::stale);
   }
   return bytes;
 }
 
 [[nodiscard]] std::string read_file(const std::filesystem::path &path) {
-  return read_bounded_plain_file(path, deployment::kMaxArtifactEncodedBytes,
-                                 "maintained source");
+  return read_bounded_plain_file(path, deployment::kMaxArtifactEncodedBytes);
 }
 
 [[nodiscard]] const deployment::CanonicalValue &
@@ -167,8 +162,8 @@ require_member(const deployment::CanonicalValue &value, std::string_view name,
                std::string_view label) {
   const auto *member = value.find_object_member(name);
   if (member == nullptr) {
-    throw std::invalid_argument(std::string(label) + " is missing " +
-                                std::string(name));
+    throw core::ProblemError(std::string(label) + "." + std::string(name),
+                             core::ProblemKind::missing);
   }
   return *member;
 }
@@ -178,7 +173,7 @@ require_array(const deployment::CanonicalValue &value, std::string_view label) {
   const auto *array =
       std::get_if<deployment::CanonicalValue::Array>(&value.storage());
   if (array == nullptr) {
-    throw std::invalid_argument(std::string(label) + " must be an array");
+    throw core::ProblemError(std::string(label), core::ProblemKind::wrong_type);
   }
   return *array;
 }
@@ -187,7 +182,7 @@ require_array(const deployment::CanonicalValue &value, std::string_view label) {
 require_text(const deployment::CanonicalValue &value, std::string_view label) {
   const auto *text = std::get_if<std::string>(&value.storage());
   if (text == nullptr || text->empty()) {
-    throw std::invalid_argument(std::string(label) + " must be non-empty text");
+    throw core::ProblemError(std::string(label), core::ProblemKind::empty);
   }
   return *text;
 }
@@ -198,13 +193,15 @@ public:
   void add(const core::ContentAddressedStoreKey &key,
            const core::ContentDigest &digest, std::string bytes) {
     if (deployment::sha256_digest(bytes) != digest.value()) {
-      throw std::invalid_argument("compiler input bytes have the wrong digest");
+      throw core::TypedError(core::MakeError(
+          "invariant_violation", core::ErrorReason::deployment_internal_invariant));
     }
     const auto [position, inserted] =
         bytes_.emplace(key.value(), std::move(bytes));
     if (!inserted &&
         deployment::sha256_digest(position->second) != digest.value()) {
-      throw std::invalid_argument("compiler input key aliases different bytes");
+      throw core::TypedError(core::MakeError(
+          "invariant_violation", core::ErrorReason::deployment_internal_invariant));
     }
   }
 
@@ -232,12 +229,14 @@ class MemoryBuildManifestRepository final
       std::shared_ptr<const deployment::BuildQualifiedManifest> manifest)
       override {
     if (manifest == nullptr) {
-      throw std::invalid_argument("in-memory manifest repository rejects null");
+      throw core::TypedError(core::MakeError(
+          "invariant_violation", core::ErrorReason::deployment_internal_invariant));
     }
     const auto reloaded = deployment::detail::reload_self_verified_build_manifest(
         manifest->key().manifest_kind, manifest->canonical_bytes());
     if (reloaded->key() != manifest->key()) {
-      throw std::logic_error("in-memory manifest requalification diverged");
+      throw core::TypedError(core::MakeError(
+          "invariant_violation", core::ErrorReason::deployment_internal_invariant));
     }
     return bytes_.emplace(manifest->key(),
                           std::string(manifest->canonical_bytes())).second;
@@ -266,7 +265,8 @@ class MemoryRawArtifactStore final : public deployment::IRawArtifactStore {
         key.value(), Value{core::ContentDigest(digest), std::string(bytes)});
     if (!inserted && (position->second.digest.value() != digest ||
                       position->second.bytes != bytes)) {
-      throw std::logic_error("in-memory raw artifact identity collision");
+      throw core::TypedError(core::MakeError(
+          "invariant_violation", core::ErrorReason::deployment_internal_invariant));
     }
     return {core::ContentDigest(digest), key,
             static_cast<std::uint64_t>(bytes.size()), inserted};
@@ -309,13 +309,15 @@ class MemoryCatalogArtifactStore final
       std::string_view bytes) override {
     if (exact_key.value().empty() ||
         deployment::sha256_digest(bytes) != expected_digest.value()) {
-      throw std::invalid_argument("in-memory catalog artifact is invalid");
+      throw core::TypedError(core::MakeError(
+          "invariant_violation", core::ErrorReason::deployment_internal_invariant));
     }
     const auto [position, inserted] = values_.emplace(
         exact_key.value(), Value{expected_digest, std::string(bytes)});
     if (!inserted && (position->second.digest != expected_digest ||
                       position->second.bytes != bytes)) {
-      throw std::logic_error("in-memory catalog artifact key collision");
+      throw core::TypedError(core::MakeError(
+          "invariant_violation", core::ErrorReason::deployment_internal_invariant));
     }
     return {exact_key, expected_digest,
             static_cast<std::uint64_t>(bytes.size()), inserted};
@@ -356,13 +358,15 @@ class MemoryRetainedBundleRepository final
       std::shared_ptr<const deployment::RetainedBundle> bundle) override {
     if (bundle == nullptr ||
         !deployment::verify_retained_bundle_identity(*bundle)) {
-      throw std::invalid_argument("in-memory bundle repository rejects input");
+      throw core::TypedError(core::MakeError(
+          "invariant_violation", core::ErrorReason::deployment_internal_invariant));
     }
     const auto reloaded =
         deployment::detail::RetainedBundleReloadAuthority::reload(
             bundle->canonical_bytes());
     if (reloaded->retained_bundle_id() != bundle->retained_bundle_id()) {
-      throw std::logic_error("in-memory bundle requalification diverged");
+      throw core::TypedError(core::MakeError(
+          "invariant_violation", core::ErrorReason::deployment_internal_invariant));
     }
     return bytes_.emplace(bundle->retained_bundle_id().value(),
                           std::string(bundle->canonical_bytes())).second;
@@ -395,13 +399,13 @@ require_string_member(const deployment::CanonicalValue &root,
                       std::string_view name) {
   const auto *value = root.find_object_member(name);
   if (value == nullptr) {
-    throw std::invalid_argument("catalog source is missing " +
-                                std::string(name));
+    throw core::ProblemError("catalog_source." + std::string(name),
+                             core::ProblemKind::missing);
   }
   const auto *text = std::get_if<std::string>(&value->storage());
   if (text == nullptr) {
-    throw std::invalid_argument("catalog source member is not text: " +
-                                std::string(name));
+    throw core::ProblemError("catalog_source." + std::string(name),
+                             core::ProblemKind::wrong_type);
   }
   return *text;
 }
@@ -410,8 +414,7 @@ require_string_member(const deployment::CanonicalValue &root,
 source_files(const std::filesystem::path &directory) {
   if (std::filesystem::is_symlink(directory) ||
       !std::filesystem::is_directory(directory)) {
-    throw std::invalid_argument(
-        "maintained catalog directory is unavailable: " + directory.string());
+    throw core::ProblemError(directory.string(), core::ProblemKind::unavailable);
   }
   std::vector<std::filesystem::path> result;
   for (const auto &entry : std::filesystem::directory_iterator(directory)) {
@@ -423,8 +426,7 @@ source_files(const std::filesystem::path &directory) {
   // Extra records are harmless; each consumer below requires what
   // it selects, so only an empty directory is refused here.
   if (result.empty()) {
-    throw std::invalid_argument(
-        "maintained catalog directory has no sources: " + directory.string());
+    throw core::ProblemError(directory.string(), core::ProblemKind::empty);
   }
   return result;
 }
@@ -468,7 +470,6 @@ select_catalog_values(const std::vector<Value> &values,
 
 struct ScenarioProduct final {
   core::DeploymentRevision deployment_revision;
-  deployment::ScenarioDeploymentCompatibilityDTO deployment_compatibility;
   std::shared_ptr<const deployment::RetainedBundle> bundle;
   std::optional<deployment::VerifiedRetainedModelMap> model_map;
   std::filesystem::path canonical_empty_admission_filename;
@@ -479,8 +480,8 @@ void verify_gripper_resource_semantics(
     const core::CellGraphDTO &graph,
     const deployment::VerifiedRetainedModelMap &model_map) {
   if (graph.controllable_components.empty()) {
-    throw std::logic_error(
-        "maintained gripper proof requires a controllable component");
+    throw core::TypedError(core::MakeError(
+        "invariant_violation", core::ErrorReason::deployment_internal_invariant));
   }
   const auto provider_only = [&](const auto &component) {
     // An arm-only component type has no gripper target to prove.
@@ -527,8 +528,8 @@ void verify_gripper_resource_semantics(
                  binding.controllable_component_id;
         });
     if (component == graph.controllable_components.end()) {
-      throw std::logic_error(
-          "maintained gripper binding names an unknown component");
+      throw core::ProblemError("maintained.gripper_bindings",
+                               core::ProblemKind::unknown_reference);
     }
     for (const auto &resource : binding.resources) {
       if (resource.resource_role_id.value() != "fingers") {
@@ -539,16 +540,14 @@ void verify_gripper_resource_semantics(
                  resource.component_local_coordinate_kind.has_value() ||
                  resource.coordinates.front().source_joint_name.empty() ||
                  resource.coordinates.front().compiled_joint_name.empty()) {
-        throw std::logic_error(
-            "maintained physical gripper lost its exact model-backed "
-            "coordinate resource");
+        throw core::ProblemError("maintained.gripper_bindings.fingers",
+                                 core::ProblemKind::missing);
       }
     }
   }
   if (found_targets != gripper_targets) {
-    throw std::logic_error(
-        "maintained deployment lacks one retained gripper resource proof per "
-        "gripper target");
+    throw core::ProblemError("maintained.gripper_bindings",
+                             core::ProblemKind::incomplete);
   }
 }
 
@@ -561,8 +560,7 @@ materialize_scenarios(const std::filesystem::path &root,
                       const bool publish_canonical_empty,
                       MemoryPreparationStores &stores) {
   if (scenarios.size() != 1U) {
-    throw std::invalid_argument(
-        "one candidate Deployment requires one Scenario");
+    throw core::ProblemError("scenarios", core::ProblemKind::cardinality);
   }
   const std::string overlay_bytes = read_file(
       root / "manyforge_deployment/resources/maintained/site_overlays/"
@@ -575,8 +573,8 @@ materialize_scenarios(const std::filesystem::path &root,
 
   for (const auto &scenario : scenarios) {
     if (!scenario.ros2_control_execution) {
-      throw std::logic_error(
-          "scenario cannot select its exact deployment runtime profile");
+      throw core::ProblemError("scenario.runtime_profile_id",
+                               core::ProblemKind::mismatch);
     }
     const std::string expected_runtime_profile_id =
         "manyforge.ros2_control_execution_runtime";
@@ -588,8 +586,8 @@ materialize_scenarios(const std::filesystem::path &root,
                  expected_runtime_profile_id;
         });
     if (envelope_profiles.size() != 1U) {
-      throw std::logic_error(
-          "scenario cannot select its exact deployment runtime profile");
+      throw core::ProblemError("scenario.runtime_profiles",
+                               core::ProblemKind::cardinality);
     }
     const auto verified = deployment::verify_deployment_artifact_revision(
         deployment::parse_strict_json_model_yaml(
@@ -670,8 +668,8 @@ materialize_scenarios(const std::filesystem::path &root,
     if ((model_assets.empty() != verified.graph().graph().model_instances.empty()) ||
         (component_types.empty() != verified.graph().graph().controllable_components.empty()) ||
         profiles.size() != 1U) {
-      throw std::logic_error(
-          "scenario cannot select its exact structural/runtime closure");
+      throw core::ProblemError("scenario.catalog_closure",
+                               core::ProblemKind::incomplete);
     }
     const auto composition = deployment::compose_cell_occurrences(
         verified.graph(), model_assets, component_types);
@@ -697,8 +695,8 @@ materialize_scenarios(const std::filesystem::path &root,
       const auto *schema = schema_registry.find_qualified_value_schema(
           contract.contract_schema_id, contract.contract_schema_revision);
       if (schema == nullptr) {
-        throw std::logic_error("maintained scenario has no exact "
-                               "build-qualified Stop value schema");
+        throw core::ProblemError("scenario.stop_value_schemas",
+                                 core::ProblemKind::missing);
       }
       selected_value_schema_map.emplace(
           std::pair{contract.contract_schema_id.value(),
@@ -722,8 +720,8 @@ materialize_scenarios(const std::filesystem::path &root,
           artifact.content_addressed_store_key, artifact.content_digest,
           artifact.byte_size);
       if (!bytes.has_value()) {
-        throw std::logic_error("maintained scenario cannot resolve exact Stop "
-                               "commissioning evidence");
+        throw core::ProblemError("scenario.commissioning_evidence",
+                                 core::ProblemKind::missing);
       }
       selected_commissioning_evidence.push_back(
           deployment::resolve_and_verify_commissioning_evidence_ref(
@@ -750,7 +748,8 @@ materialize_scenarios(const std::filesystem::path &root,
                        model_asset.value().model_revision;
           });
       if (preparation == catalog.structural_preparations.end()) {
-        throw std::logic_error("scenario has no exact structural preparation");
+        throw core::ProblemError("scenario.structural_preparations",
+                                 core::ProblemKind::missing);
       }
       selected_preparations.push_back(*preparation);
     }
@@ -761,15 +760,16 @@ materialize_scenarios(const std::filesystem::path &root,
             /*retain_empty_model_map=*/true);
     if (bundle == nullptr ||
         bundle->value().compiled_products.symbol_role_maps.size() > 1U) {
-      throw std::logic_error("scenario retained an invalid model-map set");
+      throw core::TypedError(core::MakeError(
+          "invariant_violation", core::ErrorReason::deployment_internal_invariant));
     }
     std::optional<deployment::VerifiedRetainedModelMap> model_map;
     if (!bundle->value().compiled_products.symbol_role_maps.empty()) {
       const auto &product =
           bundle->value().compiled_products.symbol_role_maps.front();
       if (product.artifact_refs.size() != 1U) {
-        throw std::logic_error(
-            "scenario model map has an incoherent artifact set");
+        throw core::TypedError(core::MakeError(
+            "invariant_violation", core::ErrorReason::deployment_internal_invariant));
       }
       const deployment::RetainedModelMapQuery map_query{
           bundle->retained_bundle_id(), product.product_id};
@@ -783,13 +783,13 @@ materialize_scenarios(const std::filesystem::path &root,
                                                           *bytes);
       }
       if (!model_map.has_value()) {
-        throw std::logic_error(
-            "scenario model map cannot be independently reloaded");
+        throw core::TypedError(core::MakeError(
+            "invariant_violation", core::ErrorReason::deployment_internal_invariant));
       }
     } else if (!bundle->value().cell_graph.controllable_components.empty() ||
                !bundle->value().cell_graph.model_instances.empty()) {
-      throw std::logic_error(
-          "populated scenario does not retain its exact model map");
+        throw core::TypedError(core::MakeError(
+            "invariant_violation", core::ErrorReason::deployment_internal_invariant));
     }
 
     std::filesystem::path admission_filename;
@@ -824,8 +824,8 @@ materialize_scenarios(const std::filesystem::path &root,
               empty_qualified, manifest_repository, input_source, {},
               catalog_store, raw_store, bundle_repository);
       if (empty_bundle == nullptr) {
-        throw std::logic_error(
-            "cell-scoped canonical predecessor could not be materialized");
+        throw core::TypedError(core::MakeError(
+            "invariant_violation", core::ErrorReason::deployment_internal_invariant));
       }
       if (!canonical_empty_runtime_units_match(
               bundle->value().cell_graph.runtime_units,
@@ -833,9 +833,8 @@ materialize_scenarios(const std::filesystem::path &root,
           !canonical_empty_host_products_match(
               bundle->value().compiled_products.runtime_unit_products,
               empty_bundle->value().compiled_products.runtime_unit_products)) {
-        throw std::logic_error(
-            "cell-scoped canonical predecessor does not retain the "
-            "candidate's exact execution host product");
+        throw core::TypedError(core::MakeError(
+            "invariant_violation", core::ErrorReason::deployment_internal_invariant));
       }
       admission_filename =
           deployment::cell_scoped_canonical_empty_admission_filename(
@@ -853,11 +852,11 @@ materialize_scenarios(const std::filesystem::path &root,
                  std::string(scenario.source),
                  ScenarioProduct{
                      verified.deployment_revision(),
-                     deployment::scenario_deployment_compatibility(verified),
                      bundle, std::move(model_map), admission_filename,
                      std::move(canonical_empty_bundle)})
              .second) {
-      throw std::logic_error("scenario product source is duplicated");
+      throw core::TypedError(core::MakeError(
+          "invariant_violation", core::ErrorReason::deployment_internal_invariant));
     }
   }
   return result;
@@ -868,7 +867,8 @@ template <typename Record>
   constexpr core::CatalogRecordKind kind = Record::kRecordKind;
   const auto *descriptor = core::catalog_record_type_descriptor(kind);
   if (descriptor == nullptr) {
-    throw std::logic_error("catalog record kind has no descriptor");
+    throw core::TypedError(core::MakeError(
+        "invariant_violation", core::ErrorReason::deployment_internal_invariant));
   }
   const auto *schema = deployment::build_qualified_closed_schema_registry()
                            .find_catalog_schema_family(kind);
@@ -876,7 +876,8 @@ template <typename Record>
       schema->qualification() !=
           deployment::CatalogSchemaQualification::kQualified ||
       schema->compiled_schema() == nullptr) {
-    throw std::logic_error("catalog record schema is not build-qualified");
+    throw core::TypedError(core::MakeError(
+        "invariant_violation", core::ErrorReason::deployment_internal_invariant));
   }
 
   const auto parsed = deployment::parse_strict_json_model_yaml(bytes);
@@ -886,8 +887,8 @@ template <typename Record>
       require_string_member(parsed.root(), descriptor->own_revision_field);
   if (!record_revision.starts_with("sha256:") ||
       record_revision.size() != 71U) {
-    throw std::invalid_argument(
-        "catalog source revision is not a SHA-256 digest");
+    throw core::ProblemError("catalog_source.revision",
+                             core::ProblemKind::invalid_identifier);
   }
   const core::ContentDigest content_digest(deployment::sha256_digest(bytes));
   const core::ContentAddressedStoreKey store_key(
@@ -906,8 +907,7 @@ template <typename Record>
 void insert_reference(QualifiedCatalogClosure &closure,
                       core::CatalogRecordRefDTO reference) {
   if (!closure.records.emplace(catalog_key(reference), reference).second) {
-    throw std::invalid_argument(
-        "maintained catalog contains a duplicate typed referent");
+    throw core::ProblemError("maintained.catalog", core::ProblemKind::duplicate);
   }
 }
 
@@ -1000,8 +1000,8 @@ qualify_catalog(const std::filesystem::path &root,
     const bool arm =
         reference.record_id.value().find("_arm_") != std::string::npos;
     if (!ros2_control) {
-      throw std::logic_error(
-          "maintained topology cannot select its exact contract closure");
+      throw core::ProblemError("maintained.controller_topology",
+                               core::ProblemKind::not_allowed);
     }
     const std::string expected_contract_id =
         std::string("manyforge.ros2_control_") +
@@ -1014,8 +1014,8 @@ qualify_catalog(const std::filesystem::path &root,
                  expected_contract_id;
         });
     if (selected.size() != 1U) {
-      throw std::logic_error(
-          "maintained topology cannot select its exact contract closure");
+      throw core::ProblemError("maintained.controller_topology",
+                               core::ProblemKind::cardinality);
     }
     result.topologies.push_back(
         deployment::resolve_and_qualify_controller_topology(
@@ -1051,8 +1051,8 @@ qualify_catalog(const std::filesystem::path &root,
           !has_contract_role("gripper_logical_cancel") ||
           !has_contract_role("software_hard_stop") ||
           !has_contract_role("stop_contract")) {
-        throw std::logic_error(
-            "maintained ROS control lifecycle provider manifest is not exact");
+        throw core::ProblemError("maintained.provider_manifest",
+                                 core::ProblemKind::invalid_value);
       }
       found_ros2_control_lifecycle_manifest = true;
     }
@@ -1062,8 +1062,8 @@ qualify_catalog(const std::filesystem::path &root,
     insert_reference(result, reference);
   }
   if (!found_ros2_control_lifecycle_manifest) {
-    throw std::logic_error(
-        "maintained lifecycle provider manifest closure is missing");
+    throw core::ProblemError("maintained.provider_manifest",
+                             core::ProblemKind::missing);
   }
 
   for (const auto &path : source_files(catalog_root / "runtime_profile")) {
@@ -1136,7 +1136,7 @@ qualify_catalog(const std::filesystem::path &root,
       result.stop_policies.size() + result.model_assets.size();
   if (result.records.size() != expected_record_count ||
       result.model_assets.size() != result.structural_preparations.size()) {
-    throw std::logic_error("maintained exact catalog closure is incomplete");
+    throw core::ProblemError("maintained.catalog", core::ProblemKind::incomplete);
   }
   return result;
 }
@@ -1151,7 +1151,8 @@ PreparedActivationMaterialization materialize_prepared_activation(
     const ActivationDeploymentIntent &intent,
     const core::CellId &runtime_cell_id,
     const std::vector<ActivationComponentProfile> &component_profiles,
-    const bool prepare_canonical_empty) {
+    const bool prepare_canonical_empty,
+    const std::optional<SceneMeshDigests> &mesh_digests) {
   const auto workspace_root = std::filesystem::canonical(capability_root);
 
   ExactCompilerInputSource input_source;
@@ -1182,6 +1183,12 @@ PreparedActivationMaterialization materialize_prepared_activation(
   // A simulator: likewise (OD-427).
   for (auto &prepared :
        prepare_activation_simulator_types(intent, component_profiles))
+    io_types.push_back(std::move(prepared));
+  // Perception components: likewise, with their one `perception` target
+  // offering `perception.part_list` (OD-460, OD-465 (1)).
+  for (auto &prepared :
+       prepare_activation_perception_types(intent, component_profiles,
+                                           catalog.capabilities, mesh_digests))
     io_types.push_back(std::move(prepared));
   const auto assistant_profiles =
       resolve_activation_assistant_profiles(workspace_root, intent, component_profiles);
@@ -1233,7 +1240,8 @@ PreparedActivationMaterialization materialize_prepared_activation(
       require_member(graph, "runtime_units", "Deployment.graph"),
       "Deployment.graph.runtime_units");
   if (runtime_units.empty()) {
-    throw std::invalid_argument("Deployment has no runtime unit");
+    throw core::ProblemError("Deployment.graph.runtime_units",
+                             core::ProblemKind::empty);
   }
   const std::string runtime_profile_id = require_text(
       require_member(runtime_units.front(), "runtime_profile_id", "runtime unit"),
@@ -1260,7 +1268,8 @@ PreparedActivationMaterialization materialize_prepared_activation(
   }
   const auto found = products.find(source_key);
   if (found == products.end()) {
-    throw std::logic_error("prepared Deployment was not materialized");
+    throw core::TypedError(core::MakeError(
+        "invariant_violation", core::ErrorReason::deployment_internal_invariant));
   }
   std::vector<PreparedActivationArtifact> raw_artifacts;
   raw_artifacts.reserve(stores.raw.values().size());
@@ -1276,7 +1285,6 @@ PreparedActivationMaterialization materialize_prepared_activation(
   }
   return PreparedActivationMaterialization{
       found->second.deployment_revision,
-      found->second.deployment_compatibility,
       found->second.bundle,
       found->second.model_map,
       found->second.canonical_empty_bundle,

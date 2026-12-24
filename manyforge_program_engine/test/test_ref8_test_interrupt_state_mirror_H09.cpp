@@ -10,6 +10,7 @@
 
 #include "manyforge_program_engine/value_publication.hpp"
 
+#include <map>
 #include <memory>
 #include <string>
 #include <variant>
@@ -18,24 +19,27 @@
 namespace manyforge::program_engine::test {
 namespace {
 
-// KEEP-AS-REFERENCE test_interrupt_state_mirror.py::test_shared_stream_callback_sees_each_message_after_interrupt_state:
+// CHANGED-BY OD-510 (9) test_interrupt_state_mirror.py::test_shared_stream_callback_sees_each_message_after_interrupt_state:
 // each rule state is applied to the store before the next state is read: a
 // read after each state shows that state, a repeated state publishes nothing,
 // and an operator write to the reserved key is refused, count untouched.
 // (The runner's shared callback is the engine's in-order fact dispatch.)
+// The rule state itself is no longer published (the host reads its own);
+// a published key computed from it carries the changes.
 TEST(Ref8H09InterruptStateMirror, EachRuleStateIsAppliedBeforeTheNextReadAndOnlyChangesPublish) {
   const std::string key = InterruptStateKey("door");
   RecordingFaults faults;
   RecordingFrames frames;
   ValuePublisher publisher(RunScope(), 1U, &faults);
   auto store = OpenStore(Program({Key(key, "string", KeyAccess::kRead),
+                                  Computed("door_tripped", "bool", "key.interrupt_state.door == \"tripped\""),
                                   Key("count", "int64", KeyAccess::kReadWrite, Int(0))}),
                          nullptr, &frames);
   bool declared = false;
   ASSERT_TRUE(std::holds_alternative<InputWrite>(
       store->WriteInterruptState("door", std::string("clear"), declared)));
   EXPECT_TRUE(declared);
-  ASSERT_FALSE(store->Subscribe({key}, publisher).has_value());
+  ASSERT_FALSE(store->Subscribe({"door_tripped"}, publisher).has_value());
   ASSERT_EQ(frames.frames.size(), 1U);
   EXPECT_TRUE(frames.frames[0].baseline);
   std::vector<PublicationFrame> next;
@@ -55,10 +59,12 @@ TEST(Ref8H09InterruptStateMirror, EachRuleStateIsAppliedBeforeTheNextReadAndOnly
       store->WriteInterruptState("door", std::string("clear"), declared)));
   EXPECT_EQ(std::get<CanonicalValue>(store->Read(key)), Text("clear"));
 
-  // Only the two changes reach the published key stream.
+  // Only the two changes reach the published key stream, never the rule
+  // state's own row.
   ASSERT_EQ(frames.frames.size(), 3U);
-  EXPECT_EQ(Rows(frames.frames[1]).at(key), Text("tripped"));
-  EXPECT_EQ(Rows(frames.frames[2]).at(key), Text("clear"));
+  EXPECT_EQ(Rows(frames.frames[0]), (std::map<std::string, CanonicalValue>{{"door_tripped", CanonicalValue(false)}}));
+  EXPECT_EQ(Rows(frames.frames[1]), (std::map<std::string, CanonicalValue>{{"door_tripped", CanonicalValue(true)}}));
+  EXPECT_EQ(Rows(frames.frames[2]), (std::map<std::string, CanonicalValue>{{"door_tripped", CanonicalValue(false)}}));
   EXPECT_TRUE(faults.faults.empty());
 
   EXPECT_EQ(std::get<CanonicalValue>(store->Read("count")), Int(0));
@@ -81,6 +87,7 @@ TEST(Ref8H09InterruptStateMirror, AMalformedRuleStateMakesTheKeyUnknown) {
   LoopOwnerRequests requests(engine.loop);
   Progress progress;
   StateSink sink;
+  RunnerKeyMinter keys;
   engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitCommand);
 
   OwnedLeaf leaf;
@@ -92,25 +99,33 @@ TEST(Ref8H09InterruptStateMirror, AMalformedRuleStateMakesTheKeyUnknown) {
   setup.leaves = {{"a", leaf}};
   setup.store = store.get();
   setup.clock = &engine.clock;
-  auto owner = std::make_unique<RunOwner>(std::move(setup), requests, progress, sink);
+  auto owner = std::make_unique<RunOwner>(std::move(setup), requests, keys, progress, sink);
   RunSetup run_setup;
   run_setup.program_run_id = 1U;
   run_setup.root = Leaf("a");
   run_setup.leaves = &engine.leaves;
   run_setup.observer = owner.get();
   run_setup.holds = owner.get();
+  // F6 is engine-wide: the rule's subject is declared at Apply, before the
+  // run opens (CycleOwner::DeclareSubjects), so the run's watch sees it.
+  engine.Declare({SubjectDeclaration{link::L1Fact::rule_state, link::SystemValueSubject::NONE, "door", {}, {}}});
   auto opened = engine.loop.OpenRun(std::move(run_setup));
   ASSERT_TRUE(std::holds_alternative<EngineRun *>(opened));
   owner->Attach(*std::get<EngineRun *>(opened));
   engine.Settle();
 
-  engine.PostFact(std::string(el::kFactRuleState), {{"rule_id", Text("door")}},
-                  {{"state", Text("inactive")}});
+  PostFact(engine, "rule_state", {{"rule_id", Text("door")}},
+                  {{"installed", Flag(true)}, {"state", Text("inactive")}});
   engine.Settle();
-  EXPECT_EQ(std::get<CanonicalValue>(store->Read(key)), Text("inactive"));
+  const auto inactive = store->Read(key);
+  ASSERT_TRUE(std::holds_alternative<CanonicalValue>(inactive));
+  EXPECT_EQ(std::get<CanonicalValue>(inactive), Text("inactive"));
 
-  engine.PostFact(std::string(el::kFactRuleState), {{"rule_id", Text("door")}},
-                  {{"state", Text("melted")}});
+  // The F6 state is a closed enum (l1_values.fbs RuleState): a text outside
+  // it cannot cross the link (the codec refuses it), so the state the
+  // mirror does not know is the enum's `unknown`.
+  PostFact(engine, "rule_state", {{"rule_id", Text("door")}},
+                  {{"installed", Flag(true)}, {"state", Text("unknown")}});
   engine.Settle();
   const auto unknown = store->Read(key);
   ASSERT_TRUE(std::holds_alternative<ReadFailure>(unknown));

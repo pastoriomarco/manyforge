@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -51,6 +52,10 @@ class CanonicalValue final {
   [[nodiscard]] const std::string &as_string() const;
   [[nodiscard]] const Array &as_array() const;
   [[nodiscard]] const Object &as_object() const;
+  /// Moves the members out (an owner that rewrites one member of a value it
+  /// no longer needs, without copying the others); the value is left an
+  /// empty object.
+  [[nodiscard]] Object take_object() &&;
   [[nodiscard]] const CanonicalValue *find_object_member(std::string_view name) const noexcept;
 
   friend bool operator==(const CanonicalValue &, const CanonicalValue &) = default;
@@ -90,10 +95,36 @@ struct CanonicalJsonParseLimits final {
 
 /// Returns true only for valid UTF-8 already encoded in Unicode NFC.
 [[nodiscard]] bool is_utf8_nfc(std::string_view text);
+
+/// Scratch for inspecting bounded UTF-8. Canonical decomposition emits at
+/// most four code points per non-ASCII scalar (at least two input bytes),
+/// and one per ASCII byte. Re-encoding needs one extra byte for its NUL.
+/// See the Unicode Normalization FAQ's maximum expansion factors.
+[[nodiscard]] constexpr std::size_t utf8_nfc_scratch_words(
+    std::size_t maximum_input_bytes) noexcept {
+  return 2U * maximum_input_bytes + 1U;
+}
+
+/// Allocation-free NFC inspection for bounded input. The caller provides
+/// scratch sized by utf8_nfc_scratch_words. Insufficient scratch for a
+/// non-ASCII input returns false.
+[[nodiscard]] bool is_utf8_nfc(std::string_view text,
+                               std::span<std::int32_t> scratch) noexcept;
+
 /// Returns true only for valid NFC UTF-8 with at most `max_code_points`
 /// Unicode scalars and no whitespace, Cc, NUL, or Cf scalar. This is the
 /// shared source-symbol grammar used by portable URDF/SRDF-keyed maps.
 [[nodiscard]] bool is_source_symbol(std::string_view text, std::size_t max_code_points = 1024U);
+
+/// Outside text as valid NFC UTF-8, never dropped (OD-552): each byte that
+/// does not start a valid UTF-8 sequence (a stray continuation byte, a
+/// truncated sequence, an overlong or surrogate encoding, a byte above F4)
+/// becomes the four characters `\xNN` (uppercase hex); valid text is kept
+/// and NFC-normalized. The caller applies its own entry bound to the result
+/// (counting the escaped bytes) and marks the cut. The escape form is not
+/// reversible-unique: a literal `\x41` already in valid input is kept as is,
+/// which is acceptable for diagnostic text. Allocates: cold paths only.
+[[nodiscard]] std::string utf8_nfc_escaping_invalid(std::string_view bytes);
 
 /// Rejects invalid UTF-8 and valid-but-non-NFC text without modifying it.
 void require_utf8_nfc(std::string_view text, std::string_view context);

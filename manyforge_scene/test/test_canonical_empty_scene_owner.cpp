@@ -20,6 +20,7 @@
 #include <manyforge_core/logical_scene_projection.hpp>
 #include <manyforge_core/ports/ioperation_journal.hpp>
 #include <manyforge_core/types/native_projection_capability.hpp>
+#include <manyforge_core/types/observed_set.hpp>
 #include <manyforge_deployment/canonical_empty_admission.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 #include <memory>
@@ -47,6 +48,10 @@ namespace manyforge::scene {
 namespace {
 
 using namespace std::chrono_literals;
+
+// A bounded wait for an owner call that must not block (OD-376): a
+// regression fails fast instead of hanging the suite.
+constexpr auto kOwnerCallBound = 10s;
 
 using core::ActiveBundlePublicationGeneration;
 using core::ActiveBundlePublicationReceiptDTO;
@@ -82,9 +87,9 @@ public:
 
 class SceneAdmissionJournal final : public core::IOperationJournal {
 public:
-  Result<void> BeginStart(core::ApplicationStartId, std::int64_t,
-                          std::size_t) override {
-    return Result<void>::Ok();
+  Result<std::uint64_t> BeginStart(core::ApplicationStartId, std::int64_t,
+                                   std::size_t) override {
+    return Result<std::uint64_t>::Ok(0U);
   }
   // Claim records only; the cell-admission owner posts them through
   // `Post` on the calling thread.
@@ -196,7 +201,7 @@ public:
     if (fail_next_release_) {
       fail_next_release_ = false;
       return Result<core::AuthoringAdmissionDTO>::Err(
-          {"kernel_owner_unavailable", "injected release unavailable", {}});
+          core::MakeError("kernel_owner_unavailable"));
     }
     return owner_.ReleaseCellAdmissionClaim(release);
   }
@@ -399,8 +404,7 @@ public:
     if (intent.expected_admission_generation !=
         core::AdmissionGeneration(1U)) {
       return core::Result<core::CellAdmissionClaimDTO>::Err(
-          ErrorDTO{"test_admission_generation_mismatch",
-                   "scene test expected admission generation 1", {}});
+          core::MakeError("test_admission_generation_mismatch"));
     }
     for (std::size_t index = 0U; index < entries_.size(); ++index) {
       if (entries_[index].claim.intent != intent ||
@@ -413,13 +417,11 @@ public:
             entries_[index].claim);
       }
       return core::Result<core::CellAdmissionClaimDTO>::Err(
-          ErrorDTO{"test_admission_already_settled",
-                   "scene test admission intent is already settled", {}});
+          core::MakeError("test_admission_already_settled"));
     }
     if (held_index_.has_value()) {
       return core::Result<core::CellAdmissionClaimDTO>::Err(
-          ErrorDTO{"test_admission_busy",
-                   "scene test admission already holds another claim", {}});
+          core::MakeError("test_admission_busy"));
     }
     entries_.push_back({core::CellAdmissionClaimDTO{
                             intent,
@@ -432,7 +434,7 @@ public:
     if (lost_reply_ == LostReply::kAcquire) {
       lost_reply_ = LostReply::kNone;
       return core::Result<core::CellAdmissionClaimDTO>::Err(
-          {"kernel_owner_unavailable", "acquisition reply lost", {}});
+          core::MakeError("kernel_owner_unavailable"));
     }
     return core::Result<core::CellAdmissionClaimDTO>::Ok(
         entries_.back().claim);
@@ -446,12 +448,11 @@ public:
     if (lost_reply_ == LostReply::kRelease) {
       lost_reply_ = LostReply::kNone;
       return core::Result<core::AuthoringAdmissionDTO>::Err(
-          {"kernel_owner_unavailable", "release unavailable", {}});
+          core::MakeError("kernel_owner_unavailable"));
     }
     if (!held_index_.has_value()) {
       return core::Result<core::AuthoringAdmissionDTO>::Err(
-          ErrorDTO{"test_admission_not_held",
-                   "scene test admission has no held claim", {}});
+          core::MakeError("test_admission_not_held"));
     }
     auto &entry = entries_[*held_index_];
     const auto &claim = entry.claim;
@@ -463,9 +464,7 @@ public:
             claim.acquired_admission_generation ||
         release.claim_generation != claim.claim_generation) {
       return core::Result<core::AuthoringAdmissionDTO>::Err(
-          ErrorDTO{"test_admission_release_mismatch",
-                   "scene test admission release does not match its claim",
-                   {}});
+          core::MakeError("test_admission_release_mismatch"));
     }
     entry.release = release;
     held_index_.reset();
@@ -482,7 +481,7 @@ public:
         remaining_apply_claim_reads_.has_value()) {
       if (*remaining_apply_claim_reads_ == 0U) {
         return core::Result<core::CellAdmissionRecoveryReceiptDTO>::Err(
-            {"kernel_owner_unavailable", "test Apply claim lookup unavailable", {}});
+            core::MakeError("kernel_owner_unavailable"));
       }
       --*remaining_apply_claim_reads_;
     }
@@ -529,8 +528,7 @@ public:
     if (reject_program_reset_scene_authorization_ ||
         !core::ValidateProgramResetSceneAuthorization(authorization).ok()) {
       return core::Result<void>::Err(
-          ErrorDTO{"authoring_not_ready",
-                   "Program Reset scene authorization is unavailable", {}});
+          core::MakeError("authoring_not_ready"));
     }
     return core::Result<void>::Ok();
   }
@@ -602,11 +600,7 @@ public:
     }
     if (!current_.has_value() ||
         current_->publication_generation != generation) {
-      return Result<ActiveBundlePublicationReceiptDTO>::Err(ErrorDTO{
-          "publication_generation_not_current",
-          "requested generation is not the current head",
-          {},
-      });
+      return Result<ActiveBundlePublicationReceiptDTO>::Err(core::MakeError("publication_generation_not_current"));
     }
     return Result<ActiveBundlePublicationReceiptDTO>::Ok(*current_);
   }
@@ -919,11 +913,7 @@ TEST(CanonicalEmptySceneOwner,
   const auto accepted = owner.BeginProjectionBootstrap(Intent(admission));
   static_cast<void>(owner.RebuildProjectionBootstrap(RebuildRequest(accepted)));
   const auto finalize = FinalizeRequest(accepted, PublicationReceipt(accepted));
-  publication_reader.ReturnError(ErrorDTO{
-      "internal_error",
-      "durable active-bundle publication read failed",
-      {},
-  });
+  publication_reader.ReturnError(core::MakeError("internal_error"));
   const auto returned_error_result =
       owner.FinalizeProjectionBootstrap(finalize);
   EXPECT_TRUE(returned_error_result.presence_valid());
@@ -1420,7 +1410,7 @@ TEST(CanonicalEmptySceneOwner,
   EXPECT_TRUE(cell_admission.Claims().empty());
   const auto result = owner.Commit(request);
   ASSERT_TRUE(result.success)
-      << (result.error ? result.error->message : "missing error");
+      << (result.error ? core::ErrorJson(*result.error) : "missing error");
   const auto claims = cell_admission.Claims();
   ASSERT_EQ(claims.size(), 1U);
   EXPECT_EQ(claims.front().intent.program_node_evidence,
@@ -1475,7 +1465,7 @@ TEST(CanonicalEmptySceneOwner,
   operation.scene_resource_id = core::SceneResourceId("new-box");
   const auto fresh = headless::detail::CommitSceneWithAdmissionObservation(
       owner, request, reconciled);
-  ASSERT_TRUE(fresh.success) << fresh.error->message;
+  ASSERT_TRUE(fresh.success) << core::ErrorJson(*fresh.error);
   EXPECT_TRUE(reconciled.load());
   EXPECT_TRUE(cell_admission.GetAuthoringAdmission().authoring_allowed);
   EXPECT_EQ(cell_admission.Claims().size(), 2U);
@@ -1519,7 +1509,7 @@ TEST(CanonicalEmptySceneOwner,
               loss == TestCellAdmissionPort::LostReply::kRelease);
     EXPECT_FALSE(cell_admission.GetAuthoringAdmission().authoring_allowed);
     const auto reconciled = owner.ReconcileAuthoredSceneAdmissionClaims();
-    ASSERT_TRUE(reconciled.ok()) << reconciled.error().message;
+    ASSERT_TRUE(reconciled.ok()) << core::ErrorJson(reconciled.error());
     EXPECT_TRUE(cell_admission.GetAuthoringAdmission().authoring_allowed);
     EXPECT_EQ(cell_admission.Claims().size(), 1U);
     EXPECT_EQ(owner.GetSceneObjects().size(), result->success ? 1U : 0U);
@@ -1579,9 +1569,7 @@ TEST(CanonicalEmptySceneOwner,
       "add",
       core::NodeAttemptNumber(1U),
       "scene.transaction"};
-  const ErrorDTO held{"program_node_stop_fence_active",
-                      "not started; held by Stop",
-                      {{"hold_revision", "7"}}};
+  const ErrorDTO held = core::MakeError("program_node_stop_fence_active");
   cell_admission.RejectNextClaim(held);
   const auto rejected = owner.Commit(request);
   ASSERT_FALSE(rejected.success);
@@ -1714,7 +1702,7 @@ TEST(CanonicalEmptySceneOwner, UpsertCreatesReplacesAndRecognizesAnExactNoOp) {
           core::SceneResourceId("scene-box")}};
   const auto relative_result = owner.Commit(relative);
   ASSERT_TRUE(relative_result.success)
-      << (relative_result.error.has_value() ? relative_result.error->message
+      << (relative_result.error.has_value() ? core::ErrorJson(*relative_result.error)
                                             : "missing error");
   const auto with_relative = owner.GetSceneObjects();
   const auto relative_object = std::find_if(
@@ -1794,7 +1782,7 @@ TEST(CanonicalEmptySceneOwner,
   cell_admission.RejectProgramResetSceneAuthorization(false);
   const auto committed = owner.Commit(request);
   ASSERT_TRUE(committed.success)
-      << (committed.error.has_value() ? committed.error->message
+      << (committed.error.has_value() ? core::ErrorJson(*committed.error)
                                       : "missing error");
   EXPECT_TRUE(cell_admission.GetAuthoringAdmission().authoring_allowed);
 }
@@ -1954,7 +1942,7 @@ TEST(CanonicalEmptySceneOwner, CommitsTheClosedPortableCollisionShapeSet) {
     operation.shape = shape;
     const auto result = owner.Commit(request);
     ASSERT_TRUE(result.success)
-        << (result.error.has_value() ? result.error->message : "missing error");
+        << (result.error.has_value() ? core::ErrorJson(*result.error) : "missing error");
     projection = *result.committed_projection_revision;
   }
 
@@ -1998,7 +1986,8 @@ TEST(CanonicalEmptySceneOwner, CommitsTheClosedPortableCollisionShapeSet) {
   ASSERT_FALSE(refused.success);
   ASSERT_TRUE(refused.error.has_value());
   EXPECT_EQ(refused.error->code, "scene_mesh_unavailable");
-  EXPECT_EQ(refused.error->details.at("resource_uri"),
+  EXPECT_EQ(core::DetailsOf<link::ErrorDetailsSceneMeshT>(*refused.error)
+                ->resource_uri,
             "package://manyforge_test/fixture.stl");
 }
 
@@ -2014,6 +2003,7 @@ class FakePlannerSceneProjection final : public core::IPlannerSceneProjection {
 public:
   // kRefusedBeforeSend: ApplyTransaction throws the typed refusal a busy
   // execution host gives before it sends anything (`effect: none`);
+  // kRefusedEffectPossible: the same refusal with `effect: possible`;
   // kThrows: it throws a typed error without that proof.
   enum class Mode {
     kCommit,
@@ -2021,6 +2011,7 @@ public:
     kUncertain,
     kMalformed,
     kRefusedBeforeSend,
+    kRefusedEffectPossible,
     kThrows,
   };
 
@@ -2108,6 +2099,12 @@ public:
 
   void RejectFrameResolution(core::ErrorDTO error) {
     frame_resolution_error_ = std::move(error);
+  }
+
+  // The client throws `error` from the next frame resolutions, as the
+  // Manager's execution-host adapter does when its host is busy or gone.
+  void ThrowFromFrameResolution(std::optional<core::ErrorDTO> error) {
+    frame_resolution_throw_ = std::move(error);
   }
 
   void SetResolvedModelInstanceOverride(
@@ -2271,21 +2268,25 @@ public:
         check.locally_valid = replayed.value().locally_valid();
         check.result = replayed.value();
       } else {
-        check.error = replayed.error().message;
+        check.error = core::ErrorJson(replayed.error());
       }
       replay_checks_.push_back(std::move(check));
     }
     ++calls_;
-    if (mode_ == Mode::kRefusedBeforeSend) {
-      throw core::TypedError(
-          "runtime_unit_launch_in_progress",
-          "the execution host is reading its component processes; retry the "
-          "call",
-          {{"effect", "none"}, {"phase", "inspecting"}});
+    if (mode_ == Mode::kRefusedBeforeSend ||
+        mode_ == Mode::kRefusedEffectPossible) {
+      // The adapter's busy refusal: the peer_transport arm with its effect.
+      link::ErrorDetailsPeerTransportT details;
+      details.operation = "inspecting";
+      details.effect = mode_ == Mode::kRefusedBeforeSend
+                           ? link::ErrorDetailsControllerCallEffect::none
+                           : link::ErrorDetailsControllerCallEffect::possible;
+      throw core::TypedError(core::MakeError("runtime_unit_launch_in_progress",
+                                             std::move(details)));
     }
     if (mode_ == Mode::kThrows) {
-      throw core::TypedError("execution_host_exchange_failed",
-                             "the reply was lost after the request was sent");
+      throw core::TypedError(
+          core::MakeError("execution_host_exchange_failed"));
     }
     transactions_.push_back(transaction);
     ++health_.source_sequence;
@@ -2307,12 +2308,10 @@ public:
           std::nullopt,
       };
     }
-    const ErrorDTO rejected{
-        mode_ == Mode::kRollbackProven ? "projection_rejected_rollback_proven"
-                                       : "projection_state_uncertain",
-        rejection_message_,
-        {},
-    };
+    const ErrorDTO rejected =
+        mode_ == Mode::kRollbackProven
+            ? core::MakeError("projection_rejected_rollback_proven")
+            : core::MakeError("projection_state_uncertain");
     if (mode_ == Mode::kRollbackProven) {
       health_.state = core::ProjectionHealthState::kHealthy;
       health_.active_projection_revision =
@@ -2364,9 +2363,7 @@ public:
   RetainProjection(const ProjectionRevisionDTO &,
                    core::ProjectionLeaseId) override {
     return core::Result<core::CollisionWorldLeaseInventory>::Err(
-        ErrorDTO{"unsupported_capability",
-                 "test projection does not provide leases",
-                 {}});
+        core::MakeError("unsupported_capability"));
   }
 
   core::Result<core::ProjectionLeaseBindingDTO>
@@ -2375,9 +2372,7 @@ public:
     if (!health_.healthy_for_target(revision) || lease_id.empty() ||
         !retained_leases_.insert(lease_id).second) {
       return core::Result<core::ProjectionLeaseBindingDTO>::Err(
-          ErrorDTO{"live_scene_snapshot_unavailable",
-                   "test projection cannot retain the requested revision",
-                   {{"reason", "test_projection_lease_rejected"}}});
+          core::MakeError("live_scene_snapshot_unavailable"));
     }
     return core::Result<core::ProjectionLeaseBindingDTO>::Ok(
         core::ProjectionLeaseBindingDTO{revision, std::move(lease_id)});
@@ -2395,13 +2390,14 @@ public:
         !retained_leases_.contains(
             query.projection_binding.projection_lease_id)) {
       return core::Result<core::SceneFrameResolutionReceiptDTO>::Err(
-          ErrorDTO{"live_scene_snapshot_unavailable",
-                   "test frame query has no retained projection",
-                   {{"reason", "test_projection_lease_missing"}}});
+          core::MakeError("live_scene_snapshot_unavailable"));
     }
     if (frame_resolution_error_.has_value()) {
       return core::Result<core::SceneFrameResolutionReceiptDTO>::Err(
           *frame_resolution_error_);
+    }
+    if (frame_resolution_throw_.has_value()) {
+      throw core::TypedError(core::ErrorDTO(*frame_resolution_throw_));
     }
     const auto frame = std::visit(
         [&](const auto &selector) -> core::ResolvedFrameDTO {
@@ -2468,8 +2464,7 @@ public:
     if (!snapshot.locally_valid() ||
         effective_policy_revision_id != snapshot.revision.revision_id) {
       return core::Result<core::CollisionPolicySnapshot>::Err(
-          ErrorDTO{"invalid_request",
-                   "test collision-policy query is malformed", {}});
+          core::MakeError("invalid_request"));
     }
     auto effective = snapshot.configured_collision_policy;
     effective.revision.revision_id = effective_policy_revision_id;
@@ -2536,8 +2531,7 @@ public:
           health_.native_projection_generation,
           true,
           health_,
-          ErrorDTO{"projection_rejected_rollback_proven",
-                   "injected rebuild refusal without effects", {}},
+          core::MakeError("projection_rejected_rollback_proven"),
       };
     }
     if (rebuild_entered_ != nullptr && rebuild_release_ != nullptr) {
@@ -2634,6 +2628,7 @@ private:
   core::Pose3DTO frame_pose_in_cell_{};
   std::vector<core::ComponentAttachmentRevision> attachment_revisions_;
   std::optional<core::ErrorDTO> frame_resolution_error_;
+  std::optional<core::ErrorDTO> frame_resolution_throw_;
   std::optional<core::ModelInstanceId> resolved_model_instance_override_;
   std::optional<core::FrameRoleId> resolved_frame_role_override_;
   mutable std::size_t frame_resolution_calls_{};
@@ -2803,8 +2798,7 @@ public:
     if (found == projections_.end()) {
       return core::Result<
           std::shared_ptr<core::IPlannerSceneProjection>>::Err(
-          ErrorDTO{"missing_reference",
-                   "test resolver has no exact native projection", {}});
+          core::MakeError("missing_reference"));
     }
     return core::Result<std::shared_ptr<core::IPlannerSceneProjection>>::Ok(
         std::make_shared<ForwardingPlannerSceneProjectionClient>(**found));
@@ -3106,6 +3100,7 @@ struct SceneAdoptionFixture final {
                   : std::make_unique<LogicalSceneOwner>(
                         admission, publication_reader, bundle_source,
                         resolver)) {
+    owner->ConfigureAttachedObjectLimits({{core::ControllableComponentId("component.1"), core::CommandTargetId("arm"), 1U}});
     const auto current = FinalizeNativeCandidate(
         *owner, publication_reader, admission, *predecessor.bundle, predecessor_bindings);
     ResetProjections(predecessor_projections, current, FakePlannerSceneProjection::Mode::kCommit);
@@ -3215,7 +3210,7 @@ TEST(CanonicalEmptySceneOwner, AttachOnAMountedToolFrameKeepsTheArmAsHolder) {
       core::ProgramRunNumber(2U), core::CellAdmissionClaimGeneration(9U),
       "attach", core::NodeAttemptNumber(1U), "scene.carried_attachment"};
   const auto attached = fixture.owner->Commit(attach);
-  ASSERT_TRUE(attached.success) << (attached.error.has_value() ? attached.error->message : "missing error");
+  ASSERT_TRUE(attached.success) << (attached.error.has_value() ? core::ErrorJson(*attached.error) : "missing error");
   const auto snapshot = fixture.owner->LogicalSnapshot();
   ASSERT_EQ(snapshot->carried_object_attachments.size(), 1U);
   const auto &attachment = snapshot->carried_object_attachments.front();
@@ -3254,7 +3249,7 @@ void VerifyAdoptionPreservesObjectsAttachmentsAndLogicalIdentity(
       core::ProgramRunNumber(2U), core::CellAdmissionClaimGeneration(9U),
       "attach", core::NodeAttemptNumber(1U), "scene.carried_attachment"};
   const auto attached = fixture.owner->Commit(attach);
-  ASSERT_TRUE(attached.success) << (attached.error.has_value() ? attached.error->message : "missing error");
+  ASSERT_TRUE(attached.success) << (attached.error.has_value() ? core::ErrorJson(*attached.error) : "missing error");
   ASSERT_TRUE(attached.committed_projection_revision.has_value());
   active = *attached.committed_projection_revision;
   const auto snapshot = fixture.owner->LogicalSnapshot();
@@ -3322,7 +3317,8 @@ void VerifyAdoptionPreservesObjectsAttachmentsAndLogicalIdentity(
         {private_preview_request, candidate_frame});
     ASSERT_FALSE(preview.ok());
     EXPECT_EQ(preview.error().code, "stale_revision");
-    EXPECT_EQ(preview.error().details.at("reason"), "scene_candidate_projection_stale");
+    EXPECT_TRUE(core::HasReason(
+        preview.error(), core::ErrorReason::scene_candidate_projection_stale));
     const auto head = fixture.publication_reader.ReadActiveBundlePublication(
         request.expected_predecessor_publication.publication_generation);
     ASSERT_TRUE(head.ok());
@@ -3405,7 +3401,7 @@ TEST(CanonicalEmptySceneOwner,
         std::nullopt};
     const auto committed = fixture.owner->Commit(update);
     ASSERT_TRUE(committed.success)
-        << (committed.error.has_value() ? committed.error->message : "missing error");
+        << (committed.error.has_value() ? core::ErrorJson(*committed.error) : "missing error");
   };
 
   const auto request = fixture.CaptureConfigurationRequest();
@@ -3600,7 +3596,7 @@ TEST(CanonicalEmptySceneOwner,
       core::ProgramRunNumber(2U), core::CellAdmissionClaimGeneration(9U),
       "attach", core::NodeAttemptNumber(1U), "scene.carried_attachment"};
   const auto attached = fixture.owner->Commit(attach);
-  ASSERT_TRUE(attached.success) << (attached.error.has_value() ? attached.error->message : "missing error");
+  ASSERT_TRUE(attached.success) << (attached.error.has_value() ? core::ErrorJson(*attached.error) : "missing error");
   ASSERT_TRUE(attached.committed_projection_revision.has_value());
   active = *attached.committed_projection_revision;
   const auto snapshot = fixture.owner->LogicalSnapshot();
@@ -4062,7 +4058,7 @@ TEST(CanonicalEmptySceneOwner,
       presence.state = core::ApplyFenceAcquireAttemptReconcileState::kConflicting;
       presence.accepted_fence.reset();
       presence.required_compensation_or_operator_direction = "released fence remains excluded";
-      presence.error = ErrorDTO{"configuration_fence_request_conflict", "request is already released", {}};
+      presence.error = core::MakeError("configuration_fence_request_conflict");
       break;
     case 7U:
       presence.execution_host_epoch.publication_generation = ActiveBundlePublicationGeneration(99U);
@@ -4568,7 +4564,7 @@ TEST(CanonicalEmptySceneOwner,
           "scene-request-eviction-" + std::to_string(index)));
       ASSERT_TRUE(authored.success)
           << index << " "
-          << (authored.error.has_value() ? authored.error->message : "");
+          << (authored.error.has_value() ? core::ErrorJson(*authored.error) : "");
       current = *authored.committed_projection_revision;
     }
     const core::ProjectionMaintenanceInitializationRequestDTO request{
@@ -4650,8 +4646,7 @@ TEST(CanonicalEmptySceneOwner,
   auto projections = MakeFakeProjections(bindings);
   for (auto &projection : projections) {
     projection->RejectFrameResolution(
-        ErrorDTO{"missing_reference", "candidate frame does not exist",
-                 {{"reason", "scene_frame_reference_missing"}}});
+        core::MakeError("missing_reference", core::ErrorReason::scene_frame_reference_missing));
   }
   FakePlannerSceneProjectionResolver resolver(ProjectionClients(projections));
   ControlledPublicationReader publication_reader;
@@ -4874,7 +4869,7 @@ TEST(CanonicalEmptySceneOwner,
     return owner.ReadMaintenanceInitialization(
         {request.apply_id, request.apply_generation});
   });
-  const auto status_readiness = status_read.wait_for(1s);
+  const auto status_readiness = status_read.wait_for(kOwnerCallBound);
   rebuild_release.arrive_and_wait();
 
   const auto initialized = initialization.get();
@@ -4916,6 +4911,7 @@ TEST(CanonicalEmptySceneOwner,
   TestCellAdmissionPort cell_admission;
   LogicalSceneOwner owner(admission, publication_reader, bundle_source,
                           projection_resolver, cell_admission);
+  owner.ConfigureAttachedObjectLimits({{core::ControllableComponentId("component.1"), core::CommandTargetId("arm"), 1U}});
   auto active = FinalizeNativeCandidate(
       owner, publication_reader, admission, *candidate.bundle,
       native_bindings, 101U);
@@ -4941,7 +4937,7 @@ TEST(CanonicalEmptySceneOwner,
   std::get<core::AddObjectRequestDTO>(add.operation).mass_kg = 1.5;
   const auto added = owner.Commit(add);
   ASSERT_TRUE(added.success)
-      << (added.error.has_value() ? added.error->message : "missing error");
+      << (added.error.has_value() ? core::ErrorJson(*added.error) : "missing error");
   ASSERT_TRUE(added.committed_projection_revision.has_value());
   active = *added.committed_projection_revision;
   auto snapshot = owner.LogicalSnapshot();
@@ -5008,7 +5004,7 @@ TEST(CanonicalEmptySceneOwner,
                     encoded_preview_request)),
             encoded_preview_request);
   const auto preview = owner.PreviewResolvedSceneCandidate(preview_request);
-  ASSERT_TRUE(preview.ok()) << preview.error().message;
+  ASSERT_TRUE(preview.ok()) << core::ErrorJson(preview.error());
   ASSERT_TRUE(preview.value().valid());
   const auto encoded_preview = EncodeSceneCandidatePreview(preview.value());
   EXPECT_EQ(EncodeSceneCandidatePreview(
@@ -5033,7 +5029,7 @@ TEST(CanonicalEmptySceneOwner,
 
   const auto attached = owner.Commit(attach);
   ASSERT_TRUE(attached.success)
-      << (attached.error.has_value() ? attached.error->message
+      << (attached.error.has_value() ? core::ErrorJson(*attached.error)
                                      : "missing error");
   ASSERT_TRUE(attached.committed_projection_revision.has_value());
   // The owner preview names the older projection of this Scene and resolves
@@ -5042,16 +5038,19 @@ TEST(CanonicalEmptySceneOwner,
       owner.PreviewResolvedSceneCandidate(preview_request);
   ASSERT_FALSE(old_projection_preview.ok());
   EXPECT_EQ(old_projection_preview.error().code, "scene_object_state_conflict");
-  EXPECT_EQ(old_projection_preview.error().details.at("reason"),
-            "carried_attachment_already_exists");
+  EXPECT_TRUE(core::HasReason(old_projection_preview.error(),
+                                     core::ErrorReason::carried_attachment_already_exists));
   // Planning can finish against its already captured input after live Scene
   // truth advances. This pure preview neither commits nor repeats the attach.
   const auto planned_after_live_change = BuildResolvedSceneCandidatePreview(
       preview_request, active, snapshot, snapshot->transaction_sequence + 1U,
       [&](const core::LogicalSceneSnapshotDTO &candidate) {
         return projection.ProjectEffectiveCollisionPolicy(candidate, candidate.revision.revision_id);
-      });
-  ASSERT_TRUE(planned_after_live_change.ok()) << planned_after_live_change.error().message;
+      },
+      std::vector<core::CarriedObjectTargetLimitDTO>{
+          {core::ControllableComponentId("component.1"),
+           core::CommandTargetId("arm"), 1U}});
+  ASSERT_TRUE(planned_after_live_change.ok()) << core::ErrorJson(planned_after_live_change.error());
   EXPECT_EQ(planned_after_live_change.value().logical_scene->revision,
             preview.value().logical_scene->revision);
   EXPECT_EQ(owner.CurrentProjectionRevision(), *attached.committed_projection_revision);
@@ -5061,7 +5060,10 @@ TEST(CanonicalEmptySceneOwner,
       preview_request, foreign_predecessor, snapshot, snapshot->transaction_sequence + 1U,
       [&](const core::LogicalSceneSnapshotDTO &candidate) {
         return projection.ProjectEffectiveCollisionPolicy(candidate, candidate.revision.revision_id);
-      }).ok());
+      },
+      std::vector<core::CarriedObjectTargetLimitDTO>{
+          {core::ControllableComponentId("component.1"),
+           core::CommandTargetId("arm"), 1U}}).ok());
   ASSERT_FALSE(cell_admission.Claims().empty());
   EXPECT_EQ(cell_admission.Claims().back().intent.program_node_evidence,
             attach.program_node_evidence);
@@ -5095,7 +5097,7 @@ TEST(CanonicalEmptySceneOwner,
   }
   const auto carried_pose =
       owner.GetObjectPose(core::SceneResourceId("scene-box"));
-  ASSERT_TRUE(carried_pose.ok()) << carried_pose.error().message;
+  ASSERT_TRUE(carried_pose.ok()) << core::ErrorJson(carried_pose.error());
   EXPECT_DOUBLE_EQ(carried_pose.value().position_m.x_m, 2.25);
   EXPECT_DOUBLE_EQ(carried_pose.value().position_m.y_m, 1.5);
   EXPECT_DOUBLE_EQ(carried_pose.value().position_m.z_m, 3.75);
@@ -5112,7 +5114,7 @@ TEST(CanonicalEmptySceneOwner,
       core::SceneResourceId("scene-box")};
   const auto relative_result = owner.Commit(relative_to_carried);
   ASSERT_TRUE(relative_result.success)
-      << (relative_result.error.has_value() ? relative_result.error->message
+      << (relative_result.error.has_value() ? core::ErrorJson(*relative_result.error)
                                             : "missing error");
   ASSERT_TRUE(relative_result.committed_projection_revision.has_value());
   active = *relative_result.committed_projection_revision;
@@ -5147,7 +5149,7 @@ TEST(CanonicalEmptySceneOwner,
   };
   const auto detached_current = owner.Commit(detach_current);
   ASSERT_TRUE(detached_current.success)
-      << (detached_current.error.has_value() ? detached_current.error->message
+      << (detached_current.error.has_value() ? core::ErrorJson(*detached_current.error)
                                              : "missing error");
   ASSERT_TRUE(detached_current.committed_projection_revision.has_value());
   active = *detached_current.committed_projection_revision;
@@ -5167,7 +5169,7 @@ TEST(CanonicalEmptySceneOwner,
   reattach.expected_projection_revision = active;
   const auto reattached = owner.Commit(reattach);
   ASSERT_TRUE(reattached.success)
-      << (reattached.error.has_value() ? reattached.error->message
+      << (reattached.error.has_value() ? core::ErrorJson(*reattached.error)
                                        : "missing error");
   ASSERT_TRUE(reattached.committed_projection_revision.has_value());
   active = *reattached.committed_projection_revision;
@@ -5190,7 +5192,7 @@ TEST(CanonicalEmptySceneOwner,
   };
   const auto detached = owner.Commit(detach);
   ASSERT_TRUE(detached.success)
-      << (detached.error.has_value() ? detached.error->message
+      << (detached.error.has_value() ? core::ErrorJson(*detached.error)
                                      : "missing error");
   ASSERT_TRUE(detached.committed_projection_revision.has_value());
   active = *detached.committed_projection_revision;
@@ -5218,7 +5220,7 @@ TEST(CanonicalEmptySceneOwner,
       core::ComponentAttachmentRevision("old-revision")};
   const auto old_revision = owner.Commit(old_revision_attach);
   ASSERT_TRUE(old_revision.success)
-      << (old_revision.error.has_value() ? old_revision.error->message
+      << (old_revision.error.has_value() ? core::ErrorJson(*old_revision.error)
                                          : "missing error");
   ASSERT_TRUE(old_revision.committed_projection_revision.has_value());
   active = *old_revision.committed_projection_revision;
@@ -5239,14 +5241,12 @@ TEST(CanonicalEmptySceneOwner,
   ASSERT_FALSE(crossed.success);
   ASSERT_TRUE(crossed.error.has_value());
   EXPECT_EQ(crossed.error->code, "missing_reference");
-  EXPECT_EQ(crossed.error->details.at("reason"),
-            "scene_frame_resolution_missing_or_foreign");
+  EXPECT_TRUE(core::HasReason(*crossed.error,
+                                     core::ErrorReason::scene_frame_resolution_missing_or_foreign));
 
   for (auto &participant : projections) {
     participant->SetResolvedModelInstanceOverride(std::nullopt);
-    participant->RejectFrameResolution(core::ErrorDTO{
-        "missing_reference", "test retained frame is ambiguous",
-        {{"reason", "scene_frame_reference_ambiguous"}}});
+    participant->RejectFrameResolution(core::MakeError("missing_reference", core::ErrorReason::scene_frame_reference_ambiguous));
   }
   auto ambiguous = AddBoxRequest(
       active, admission.cell_id(), "scene-request-ambiguous-frame");
@@ -5258,8 +5258,8 @@ TEST(CanonicalEmptySceneOwner,
   ASSERT_FALSE(ambiguity.success);
   ASSERT_TRUE(ambiguity.error.has_value());
   EXPECT_EQ(ambiguity.error->code, "missing_reference");
-  EXPECT_EQ(ambiguity.error->details.at("reason"),
-            "scene_frame_reference_ambiguous");
+  EXPECT_TRUE(core::HasReason(*ambiguity.error,
+                                     core::ErrorReason::scene_frame_reference_ambiguous));
 
   for (std::size_t index = 0U; index < projections.size(); ++index) {
     EXPECT_EQ(projections[index]->calls(), 7U);
@@ -5274,6 +5274,207 @@ TEST(CanonicalEmptySceneOwner,
   EXPECT_EQ(integrity.request_outcome_count, 7);
   EXPECT_EQ(integrity.projection_attempt_count,
             static_cast<std::int64_t>(7U * projections.size()));
+}
+
+// OD-541 (4): attaching beyond a (holder component, command target) limit is
+// refused with the typed details; the count is shared across the resolved
+// carrier frames of the target, other targets are unaffected, and preview and
+// commit count the same attachments.
+TEST(CanonicalEmptySceneOwner, AttachBeyondTheTargetLimitIsRefusedTyped) {
+  TemporaryDirectory directory("scene-attach-target-limit");
+  const auto package_root = directory.path() / "packages";
+  CopyCanonicalEmptyPackage(package_root);
+  const auto admission = LoadAdmission(package_root);
+  const auto candidate = deployment::test::
+      materialize_lite6_ros2_control_motion_retained_consumer_fixture_for_cell(
+          package_root, admission.cell_id().value());
+  const auto native_bindings = ExecutionHostBindings(
+      candidate.bundle->value(), "runtime-epoch-attach-limit");
+
+  ControlledPublicationReader publication_reader;
+  deployment::FilesystemVerifiedRetainedBundleSource bundle_source(
+      package_root);
+  std::vector<std::unique_ptr<FakePlannerSceneProjection>> projections;
+  std::vector<FakePlannerSceneProjection *> projection_clients;
+  for (const auto &binding : native_bindings) {
+    projections.push_back(
+        std::make_unique<FakePlannerSceneProjection>(binding));
+    projection_clients.push_back(projections.back().get());
+  }
+  auto &projection = *projections.front();
+  FakePlannerSceneProjectionResolver projection_resolver(projection_clients);
+  TestCellAdmissionPort cell_admission;
+  LogicalSceneOwner owner(admission, publication_reader, bundle_source,
+                          projection_resolver, cell_admission);
+  // The applied bundle's limits (OD-541 (4)): one object per target.
+  const auto limit_rows = [](const std::uint64_t arm) {
+    return std::vector<core::CarriedObjectTargetLimitDTO>{
+        {core::ControllableComponentId("component.1"),
+         core::CommandTargetId("arm"), arm},
+        {core::ControllableComponentId("component.1"),
+         core::CommandTargetId("gripper"), 1U}};
+  };
+  owner.ConfigureAttachedObjectLimits(limit_rows(1U));
+  auto active = FinalizeNativeCandidate(
+      owner, publication_reader, admission, *candidate.bundle,
+      native_bindings, 101U);
+  for (auto &participant : projections) {
+    participant->Reset(active, FakePlannerSceneProjection::Mode::kCommit);
+  }
+  const core::ComponentAttachmentRevision structural_revision(
+      "component-attachment-revision-1");
+  for (auto &participant : projections) {
+    participant->SetFrameResolution(
+        core::Pose3DTO{{1.0, 2.0, 3.0}, {0.0, 0.0, 0.0, 1.0}},
+        {structural_revision});
+    participant->SetResolvedFrameRoleOverride(
+        core::FrameRoleId("asset_tool_frame"));
+  }
+
+  for (const char *name : {"scene-box", "scene-box-b", "scene-box-c"}) {
+    auto add = AddBoxRequest(active, admission.cell_id(),
+                             std::string("scene-request-add-") + name);
+    std::get<core::AddObjectRequestDTO>(add.operation).scene_resource_id =
+        core::SceneResourceId(name);
+    const auto added = owner.Commit(add);
+    ASSERT_TRUE(added.success);
+    active = *added.committed_projection_revision;
+  }
+
+  const auto attach_request = [&](const std::string &suffix,
+                                  const std::string &object,
+                                  const std::string &target,
+                                  const std::string &frame,
+                                  std::uint32_t run) {
+    core::SceneTransactionRequestDTO request{
+        SceneRequestContext("scene-request-attach-" + suffix, active),
+        {},
+        active,
+        core::AttachCarriedObjectRequestDTO{
+            core::CarriedObjectAttachmentId("attachment." + suffix),
+            core::SceneResourceId(object),
+            core::ControllableComponentId("component.1"),
+            core::CommandTargetId(target),
+            core::FrameRoleId(frame),
+            {core::CollisionBodyRoleId("finger")},
+            {structural_revision},
+        },
+        std::nullopt,
+    };
+    request.expected_admission_generation = core::AdmissionGeneration(1U);
+    request.program_node_evidence = core::ProgramNodeAdmissionEvidenceDTO{
+        core::ProgramRunNumber(run),
+        core::CellAdmissionClaimGeneration(9U),
+        "attach",
+        core::NodeAttemptNumber(1U),
+        "scene.carried_attachment"};
+    return request;
+  };
+  const auto first = owner.Commit(
+      attach_request("1", "scene-box", "arm", "tool_frame", 2U));
+  ASSERT_TRUE(first.success);
+  active = *first.committed_projection_revision;
+  const auto snapshot = owner.LogicalSnapshot();
+  ASSERT_EQ(snapshot->carried_object_attachments.size(), 1U);
+
+  const auto receipt = [&](const std::string &frame) {
+    return core::SceneFrameResolutionReceiptDTO{
+        core::ResolvedComponentModelFrameDTO{
+            core::ControllableComponentId("component.1"),
+            core::ModelInstanceId("model.1"),
+            core::FrameRoleId(frame),
+            "compiled_" + frame,
+            core::ModelRevision("model-revision-1")},
+        core::Pose3DTO{{1.0, 2.0, 3.0}, {0.0, 0.0, 0.0, 1.0}},
+        {structural_revision},
+        core::ProjectionLeaseBindingDTO{
+            active, core::ProjectionLeaseId("attach-limit-" + frame)},
+        Digest('8'),
+        Digest('9')};
+  };
+  const auto policy = [&](const core::LogicalSceneSnapshotDTO &scene) {
+    return projection.ProjectEffectiveCollisionPolicy(
+        scene, scene.revision.revision_id);
+  };
+  const auto preview = [&](const core::SceneTransactionRequestDTO &request,
+                           const std::string &frame,
+                           const std::vector<core::CarriedObjectTargetLimitDTO>
+                               &limits) {
+    return BuildResolvedSceneCandidatePreview(
+        core::ResolvedSceneCandidatePreviewRequestDTO{request, receipt(frame)},
+        active, snapshot, snapshot->transaction_sequence + 1U, policy, limits);
+  };
+
+  // The same target through another carrier frame shares the limit.
+  const auto second = attach_request("2", "scene-box-b", "arm",
+                                     "other_frame", 3U);
+  const auto refused = preview(second, "other_frame", limit_rows(1U));
+  ASSERT_FALSE(refused.ok());
+  EXPECT_EQ(refused.error().code, "carried_object_tcp_limit_reached");
+  const auto *details =
+      core::DetailsOf<link::ErrorDetailsScenePoseT>(refused.error());
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->controllable_component_id, "component.1");
+  EXPECT_EQ(details->command_target_id, "arm");
+  EXPECT_TRUE(details->limit == 1U);
+  EXPECT_TRUE(details->current_count == 1U);
+
+  // A raised limit admits it; the candidate then holds both attachments.
+  const auto raised = preview(
+      second, "other_frame",
+      {{core::ControllableComponentId("component.1"),
+        core::CommandTargetId("arm"), 2U}});
+  ASSERT_TRUE(raised.ok()) << core::ErrorJson(raised.error());
+  EXPECT_EQ(raised.value().logical_scene->carried_object_attachments.size(),
+            2U);
+
+  // Another target of the holder, with its own limit, is not counted.
+  const auto other_target = preview(
+      attach_request("3", "scene-box-c", "gripper", "tool_frame", 4U),
+      "asset_tool_frame", limit_rows(1U));
+  EXPECT_TRUE(other_target.ok());
+
+  // Commit refuses the same attach with the same typed details.
+  const auto committed = owner.Commit(second);
+  ASSERT_FALSE(committed.success);
+  ASSERT_TRUE(committed.error.has_value());
+  EXPECT_EQ(committed.error->code, "carried_object_tcp_limit_reached");
+  EXPECT_EQ(owner.LogicalSnapshot()->carried_object_attachments.size(), 1U);
+
+  // The applied bundle declares two for the arm target: the second attachment
+  // is accepted, the third refused with the declared limit.
+  owner.ConfigureAttachedObjectLimits(limit_rows(2U));
+  const auto second_accepted = owner.Commit(second);
+  ASSERT_TRUE(second_accepted.success)
+      << (second_accepted.error.has_value()
+              ? core::ErrorJson(*second_accepted.error)
+              : "missing error");
+  active = *second_accepted.committed_projection_revision;
+  EXPECT_EQ(owner.LogicalSnapshot()->carried_object_attachments.size(), 2U);
+  const auto third_refused = owner.Commit(
+      attach_request("3", "scene-box-c", "arm", "tool_frame", 4U));
+  ASSERT_FALSE(third_refused.success);
+  ASSERT_TRUE(third_refused.error.has_value());
+  EXPECT_EQ(third_refused.error->code, "carried_object_tcp_limit_reached");
+  const auto *third_details =
+      core::DetailsOf<link::ErrorDetailsScenePoseT>(*third_refused.error);
+  ASSERT_NE(third_details, nullptr);
+  EXPECT_TRUE(third_details->limit == 2U);
+  EXPECT_TRUE(third_details->current_count == 2U);
+  EXPECT_EQ(owner.LogicalSnapshot()->carried_object_attachments.size(), 2U);
+
+  // The preview applies the same table as Commit: the third is refused with
+  // the same code and the same declared limit.
+  const auto third_preview = owner.PreviewResolvedSceneCandidate(
+      core::ResolvedSceneCandidatePreviewRequestDTO{
+          attach_request("4", "scene-box-c", "arm", "tool_frame", 5U),
+          receipt("tool_frame")});
+  ASSERT_FALSE(third_preview.ok());
+  EXPECT_EQ(third_preview.error().code, "carried_object_tcp_limit_reached");
+  const auto *preview_details =
+      core::DetailsOf<link::ErrorDetailsScenePoseT>(third_preview.error());
+  ASSERT_NE(preview_details, nullptr);
+  EXPECT_TRUE(preview_details->limit == 2U);
 }
 
 TEST(CanonicalEmptySceneOwner,
@@ -5330,7 +5531,7 @@ TEST(CanonicalEmptySceneOwner,
           core::FrameRoleId("tool_frame")};
   const auto added = owner.Commit(add);
   ASSERT_TRUE(added.success)
-      << (added.error.has_value() ? added.error->message : "missing error");
+      << (added.error.has_value() ? core::ErrorJson(*added.error) : "missing error");
   const auto snapshot = owner.LogicalSnapshot();
   ASSERT_EQ(snapshot->objects.size(), 1U);
   const auto *fixed = std::get_if<core::CellFixedSceneObjectPlacementDTO>(
@@ -5388,9 +5589,7 @@ TEST(CanonicalEmptySceneOwner,
           core::ControllableComponentId("component.1"),
           core::CommandTargetId("arm"), core::FrameRoleId("tcp")}};
   const auto reject_missing = [](const auto &projection) {
-    projection->RejectFrameResolution(core::ErrorDTO{
-        "missing_reference", "frame is not owned here",
-        {{"reason", "kinematic_state_source_unavailable"}}});
+    projection->RejectFrameResolution(core::MakeError("missing_reference", core::ErrorReason::kinematic_state_source_unavailable));
   };
 
   // A non-owner declines; the owner answers once from one view.
@@ -5414,7 +5613,8 @@ TEST(CanonicalEmptySceneOwner,
     FAIL() << "dual robot-frame ownership resolved";
   } catch (const SceneRequestRejectionError &error) {
     EXPECT_EQ(error.code(), "missing_reference");
-    EXPECT_EQ(error.details().at("reason"), "scene_frame_owner_ambiguous");
+    EXPECT_TRUE(core::HasReason(
+        error.error(), core::ErrorReason::scene_frame_owner_ambiguous));
   }
 
   // Cell and passive fixture frames are Scene-owned static geometry: every
@@ -5439,8 +5639,8 @@ TEST(CanonicalEmptySceneOwner,
     FAIL() << "disagreeing static frame resolved";
   } catch (const SceneRequestRejectionError &error) {
     EXPECT_EQ(error.code(), "missing_reference");
-    EXPECT_EQ(error.details().at("reason"),
-              "scene_frame_resolution_ambiguous");
+    EXPECT_TRUE(core::HasReason(
+        error.error(), core::ErrorReason::scene_frame_resolution_ambiguous));
   }
   for (const auto &projection : {robot_a, robot_b, gripper}) {
     EXPECT_EQ(projection->retained_lease_count(), 0U);
@@ -5520,7 +5720,7 @@ TEST(CanonicalEmptySceneOwner,
   };
   const auto last_result = owner.Commit(last_request);
   ASSERT_TRUE(last_result.success)
-      << (last_result.error.has_value() ? last_result.error->message
+      << (last_result.error.has_value() ? core::ErrorJson(*last_result.error)
                                         : "missing error");
   const auto stored = owner.LogicalSnapshot()->configured_collision_policy;
   EXPECT_EQ(stored.require_full_diagnostics, last.require_full_diagnostics);
@@ -5547,7 +5747,9 @@ TEST(CanonicalEmptySceneOwner,
   ASSERT_FALSE(duplicate.success);
   ASSERT_TRUE(duplicate.error.has_value());
   EXPECT_EQ(duplicate.error->code, "object_already_exists");
-  EXPECT_EQ(duplicate.error->details.at("scene_resource_id"), "scene-box");
+  EXPECT_EQ(core::DetailsOf<link::ErrorDetailsSceneObjectT>(*duplicate.error)
+                ->scene_resource_id,
+            "scene-box");
 
   core::SceneTransactionRequestDTO missing_remove{
       SceneRequestContext("scene-request-missing-remove", projection),
@@ -5560,7 +5762,8 @@ TEST(CanonicalEmptySceneOwner,
   ASSERT_FALSE(missing_result.success);
   ASSERT_TRUE(missing_result.error.has_value());
   EXPECT_EQ(missing_result.error->code, "object_not_found");
-  EXPECT_EQ(missing_result.error->details.at("scene_resource_id"),
+  EXPECT_EQ(core::DetailsOf<link::ErrorDetailsSceneObjectT>(*missing_result.error)
+                ->scene_resource_id,
             "missing-object");
 
   core::SceneTransactionRequestDTO no_op{
@@ -5607,7 +5810,7 @@ TEST(CanonicalEmptySceneOwner,
   const auto refreshed = owner.Commit(freshness);
   ASSERT_TRUE(refreshed.success)
       << (refreshed.error.has_value()
-              ? refreshed.error->code + ": " + refreshed.error->message
+              ? refreshed.error->code + ": " + core::ErrorJson(*refreshed.error)
               : "missing error");
   EXPECT_EQ(refreshed.update_status,
             core::SceneUpdateStatusDTO::kFreshnessOnly);
@@ -5737,7 +5940,7 @@ TEST(CanonicalEmptySceneOwner,
   const auto authored_upsert = owner.Commit(
       upsert_from("scene-request-older-upsert", older, authored));
   ASSERT_TRUE(authored_upsert.success)
-      << (authored_upsert.error.has_value() ? authored_upsert.error->message
+      << (authored_upsert.error.has_value() ? core::ErrorJson(*authored_upsert.error)
                                             : "");
   active = *authored_upsert.committed_projection_revision;
 
@@ -5775,7 +5978,7 @@ TEST(CanonicalEmptySceneOwner,
           core::CellSceneFrameRefDTO{admission.cell_id()}, std::nullopt,
           false}));
   ASSERT_TRUE(updated.success)
-      << (updated.error.has_value() ? updated.error->message : "");
+      << (updated.error.has_value() ? core::ErrorJson(*updated.error) : "");
   EXPECT_EQ(updated.committed_projection_revision->scene_revision.revision_id,
             active.scene_revision.revision_id + 1U);
 
@@ -5792,13 +5995,13 @@ TEST(CanonicalEmptySceneOwner,
       "scene.transaction"};
   const auto node_upserted = owner.Commit(node_upsert);
   ASSERT_TRUE(node_upserted.success)
-      << (node_upserted.error.has_value() ? node_upserted.error->message : "");
+      << (node_upserted.error.has_value() ? core::ErrorJson(*node_upserted.error) : "");
 
   const auto removed = owner.Commit(request(
       "scene-request-other-content-remove", same_revision_other_content,
       core::RemoveObjectRequestDTO{core::SceneResourceId("scene-box")}));
   ASSERT_TRUE(removed.success)
-      << (removed.error.has_value() ? removed.error->message : "");
+      << (removed.error.has_value() ? core::ErrorJson(*removed.error) : "");
   active = *removed.committed_projection_revision;
   const auto objects = owner.GetSceneObjects();
   ASSERT_EQ(objects.size(), 1U);
@@ -5981,15 +6184,12 @@ TEST(CanonicalEmptySceneOwner,
                 .controllable_component_id,
             core::ModelInstanceId("model.owner"),
             core::FrameRoleId("tool_frame")};
-    projections.front()->RejectFrameResolution(core::ErrorDTO{
-        "stale_revision", "test owner state is stale",
-        {{"reason", "kinematic_state_view_stale"}}});
+    projections.front()->RejectFrameResolution(core::MakeError("stale_revision"));
     const auto stale = owner.Commit(request);
     ASSERT_FALSE(stale.success);
     ASSERT_TRUE(stale.error.has_value());
     EXPECT_EQ(stale.error->code, "stale_revision");
-    EXPECT_EQ(stale.error->details.at("reason"),
-              "kinematic_state_view_stale");
+    EXPECT_EQ(stale.error->code, "stale_revision");
     for (const auto &projection : projections) {
       EXPECT_EQ(projection->calls(), 0U);
       EXPECT_EQ(projection->retained_lease_count(), 0U);
@@ -5998,15 +6198,13 @@ TEST(CanonicalEmptySceneOwner,
 
     ResetProjections(projections, active,
                      FakePlannerSceneProjection::Mode::kCommit);
-    projections.front()->RejectFrameResolution(core::ErrorDTO{
-        "missing_reference", "test projection does not own this frame",
-        {{"reason", "scene_frame_reference_missing"}}});
+    projections.front()->RejectFrameResolution(core::MakeError("missing_reference", core::ErrorReason::scene_frame_reference_missing));
     request.request_context = SceneRequestContext(
         "scene-request-one-frame-owner", active);
     const auto resolved_by_owner = owner.Commit(request);
     ASSERT_TRUE(resolved_by_owner.success)
         << (resolved_by_owner.error.has_value()
-                ? resolved_by_owner.error->message
+                ? core::ErrorJson(*resolved_by_owner.error)
                 : "missing error");
     for (const auto &projection : projections) {
       EXPECT_EQ(projection->calls(), 1U);
@@ -6089,6 +6287,29 @@ TEST(CanonicalEmptySceneOwner,
     EXPECT_FALSE(owner.ReadAccessStatus().projection_leases_open);
     EXPECT_TRUE(owner.VerifyIntegrity().projection_desynchronized);
   }
+  // The same peer_transport refusal whose effect is not `none` is no proof.
+  {
+    ControlledPublicationReader publication_reader;
+    auto projections = MakeFakeProjections(native_bindings);
+    FakePlannerSceneProjectionResolver projection_resolver(
+        ProjectionClients(projections));
+    TestCellAdmissionPort cell_admission;
+    LogicalSceneOwner owner(admission, publication_reader, bundle_source,
+                            projection_resolver, cell_admission);
+    owner.ConfigureAttachedObjectLimits({{core::ControllableComponentId("component.1"), core::CommandTargetId("arm"), 1U}});
+    const auto active = FinalizeNativeCandidate(
+        owner, publication_reader, admission, *candidate.bundle,
+        native_bindings, 111U);
+    ResetProjections(projections, active,
+                     FakePlannerSceneProjection::Mode::kRefusedEffectPossible);
+    const auto failed = owner.Commit(AddBoxRequest(
+        active, admission.cell_id(), "scene-request-refused-effect-possible"));
+    ASSERT_FALSE(failed.success);
+    EXPECT_EQ(failed.projection_status,
+              core::SceneProjectionCommitStatusDTO::kFailedProjectionUncertain);
+    EXPECT_FALSE(owner.ReadAccessStatus().projection_leases_open);
+    EXPECT_TRUE(owner.VerifyIntegrity().projection_desynchronized);
+  }
 }
 
 /// Native owner with one provider-backed cell-fixed "scene-box" committed at
@@ -6110,6 +6331,9 @@ public:
         bundle_source_(package_root_),
         owner_(admission_, publication_reader_, bundle_source_, resolver_,
                cell_admission_) {
+    // Stand in for the Manager's Apply of the fake projection's holder.
+    owner_.ConfigureAttachedObjectLimits(
+        {{core::ControllableComponentId("component.1"), core::CommandTargetId("arm"), 1U}});
     const auto active = FinalizeNativeCandidate(
         owner_, publication_reader_, admission_, *candidate_.bundle,
         bindings_, 110U);
@@ -6214,7 +6438,7 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
       core::ModelInstanceId("model.1"), core::FrameRoleId("tool_frame")};
   const auto added = owner.Commit(add);
   ASSERT_TRUE(added.success)
-      << (added.error.has_value() ? added.error->message : "missing error");
+      << (added.error.has_value() ? core::ErrorJson(*added.error) : "missing error");
   for (auto &participant : scene.projections()) {
     participant->SetResolvedFrameRoleOverride(
         core::FrameRoleId("asset_tool_frame"));
@@ -6243,7 +6467,7 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
       "scene.carried_attachment"};
   const auto attached = owner.Commit(attach);
   ASSERT_TRUE(attached.success)
-      << (attached.error.has_value() ? attached.error->message
+      << (attached.error.has_value() ? core::ErrorJson(*attached.error)
                                      : "missing error");
   ASSERT_TRUE(
       owner.GetObjectState(core::SceneResourceId("carried-box")).attached);
@@ -6267,10 +6491,10 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
   };
   const auto rejected = apply("continuous-requires-detached", 4.0, true);
   ASSERT_FALSE(rejected.success);
-  EXPECT_EQ(rejected.error->details.at("reason"),
-            "scene_object_attachment_precondition_failed");
+  EXPECT_TRUE(core::HasReason(*rejected.error,
+                                     core::ErrorReason::scene_object_attachment_precondition_failed));
   const auto updated = apply("continuous-attached", 4.0, false);
-  ASSERT_TRUE(updated.success) << updated.error->message;
+  ASSERT_TRUE(updated.success) << core::ErrorJson(*updated.error);
   const auto after =
       owner.LogicalSnapshot()->carried_object_attachments.front();
   EXPECT_EQ(after.carried_object_attachment_id,
@@ -6295,7 +6519,7 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
           core::SceneResourceId("carried-box"), world.value(),
           core::CellSceneFrameRefDTO{scene.cell_id()}, evidence, std::nullopt},
       std::nullopt});
-  ASSERT_TRUE(unchanged.success) << unchanged.error->message;
+  ASSERT_TRUE(unchanged.success) << core::ErrorJson(*unchanged.error);
   EXPECT_EQ(unchanged.update_status, core::SceneUpdateStatusDTO::kNoOp);
   const auto revision = owner.CurrentProjectionRevision();
   const auto authored = owner.Commit(core::SceneTransactionRequestDTO{
@@ -6308,7 +6532,8 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
           std::nullopt},
       core::AdmissionGeneration(1U)});
   ASSERT_FALSE(authored.success);
-  EXPECT_EQ(authored.error->details.at("reason"), "scene_object_is_attached");
+  EXPECT_TRUE(core::HasReason(*authored.error,
+                                     core::ErrorReason::scene_object_is_attached));
   const auto replay = apply("continuous-attached", 4.0, false);
   // A changed expected projection is a changed request, never a repeated
   // effect.
@@ -6331,7 +6556,7 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
   const auto carrier_frame =
       core::ToSceneTransactionFrameRef(before.carrier_frame_ref);
   const auto relative = carrier_update("carrier-frame-offset", carrier_frame);
-  ASSERT_TRUE(relative.success) << relative.error->message;
+  ASSERT_TRUE(relative.success) << core::ErrorJson(*relative.error);
   const auto offset =
       owner.LogicalSnapshot()->carried_object_attachments.front();
   EXPECT_EQ(offset.carrier_frame_ref, before.carrier_frame_ref);
@@ -6341,8 +6566,28 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
   ASSERT_TRUE(carried.ok());
   EXPECT_DOUBLE_EQ(carried.value().position_m.x_m, 1.5);
   EXPECT_DOUBLE_EQ(carried.value().position_m.z_m, 3.1);
+  // A client that throws while resolving the carrier frame: the read fails
+  // with the boundary's code naming the object, the client's error as cause.
+  for (auto &participant : scene.projections()) {
+    participant->ThrowFromFrameResolution(
+        core::MakeError("execution_host_late"));
+  }
+  const auto unavailable =
+      owner.GetObjectPose(core::SceneResourceId("carried-box"));
+  ASSERT_FALSE(unavailable.ok());
+  EXPECT_EQ(unavailable.error().code, "live_scene_snapshot_unavailable");
+  ASSERT_NE(core::DetailsOf<link::ErrorDetailsSceneObjectT>(unavailable.error()),
+            nullptr);
+  EXPECT_EQ(core::DetailsOf<link::ErrorDetailsSceneObjectT>(unavailable.error())
+                ->scene_resource_id,
+            "carried-box");
+  ASSERT_NE(unavailable.error().cause, nullptr);
+  EXPECT_EQ(unavailable.error().cause->code, "execution_host_late");
+  for (auto &participant : scene.projections()) {
+    participant->ThrowFromFrameResolution(std::nullopt);
+  }
   const auto same = carrier_update("carrier-frame-unchanged", carrier_frame);
-  ASSERT_TRUE(same.success) << same.error->message;
+  ASSERT_TRUE(same.success) << core::ErrorJson(*same.error);
   EXPECT_EQ(same.update_status, core::SceneUpdateStatusDTO::kNoOp);
   const auto foreign = carrier_update(
       "carrier-frame-foreign",
@@ -6426,7 +6671,7 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
       "grasp-bound-attach", core::CarriedObjectGraspLostBoundDTO{0.03, 0.26},
       keyed);
   ASSERT_TRUE(attached.success)
-      << (attached.error.has_value() ? attached.error->message
+      << (attached.error.has_value() ? core::ErrorJson(*attached.error)
                                      : "missing error");
   const core::Pose3DTO attach_offset{{0.5, 0.0, 0.25}, {0, 0, 0, 1}};
   const auto row = owner.LogicalSnapshot()->carried_object_attachments.front();
@@ -6448,7 +6693,7 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
           core::ToSceneTransactionFrameRef(row.carrier_frame_ref),
           scene.committed_evidence(), true},
       std::nullopt});
-  ASSERT_TRUE(updated.success) << updated.error->message;
+  ASSERT_TRUE(updated.success) << core::ErrorJson(*updated.error);
   const auto moved = owner.LogicalSnapshot()->carried_object_attachments.front();
   EXPECT_DOUBLE_EQ(moved.pose_in_carrier_frame.position_m.x_m, 0.51);
   EXPECT_EQ(moved.grasp_lost_check, row.grasp_lost_check);
@@ -6474,7 +6719,7 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
     const auto large = owner.Commit(AddLargeMeshRequest(
         owner.CurrentProjectionRevision(), scene.cell_id(), name));
     ASSERT_TRUE(large.success)
-        << (large.error.has_value() ? large.error->message : "missing error");
+        << (large.error.has_value() ? core::ErrorJson(*large.error) : "missing error");
   }
   const auto large_scene = owner.LogicalSnapshot();
   const auto large_scene_bytes =
@@ -6508,7 +6753,7 @@ TEST(CanonicalEmptySceneOwnerProviderFreshness,
     const auto moved = owner.Commit(move);
     ASSERT_TRUE(moved.success)
         << index << " "
-        << (moved.error.has_value() ? moved.error->message : "missing error");
+        << (moved.error.has_value() ? core::ErrorJson(*moved.error) : "missing error");
   }
   // The last commit compacted the resident history and then committed itself.
   EXPECT_EQ(owner.VerifyIntegrity().transaction_intent_count, 1);
@@ -6561,9 +6806,7 @@ TEST(CanonicalEmptySceneOwner,
             evidence.program_run_id != run_id ||
             evidence.parent_program_cycle_claim_generation !=
                 *parent_generation) {
-          return Result<void>::Err({"program_node_parent_not_current",
-                                    "scene test node evidence is not exact",
-                                    {}});
+          return Result<void>::Err(core::MakeError("program_node_parent_not_current"));
         }
         return Result<void>::Ok();
       });
@@ -6613,7 +6856,7 @@ TEST(CanonicalEmptySceneOwner,
                                     const std::uint64_t attempt_id) {
     auto pose = owner.GetObjectPose(core::SceneResourceId("scene-box"));
     if (!pose.ok())
-      throw std::runtime_error(pose.error().message);
+      throw std::runtime_error(core::ErrorJson(pose.error()));
     pose.value().position_m.x_m += 0.001;
     core::SceneTransactionRequestDTO request{
         core::PublicRequestContextDTO{request_key, "scene-owner-test"},
@@ -6647,6 +6890,7 @@ TEST(CanonicalEmptySceneOwner,
 
   LogicalSceneOwner owner(admission, publication_reader, bundle_source,
                           resolver, scene_admission);
+  owner.ConfigureAttachedObjectLimits({{core::ControllableComponentId("component.1"), core::CommandTargetId("arm"), 1U}});
   auto active = FinalizeNativeCandidate(owner, publication_reader, admission,
                                         *candidate.bundle, bindings,
                                         111U);
@@ -6659,7 +6903,7 @@ TEST(CanonicalEmptySceneOwner,
       cell_admission.GetAuthoringAdmission().admission_generation;
   const auto added = owner.Commit(add);
   ASSERT_TRUE(added.success)
-      << (added.error.has_value() ? added.error->message : "missing error");
+      << (added.error.has_value() ? core::ErrorJson(*added.error) : "missing error");
 
   readiness.program_cycle_status = core::ProgramCycleStatusDTO{
       2U, core::ProgramCycleStateDTO::kStarting, run_id, std::nullopt,
@@ -6669,7 +6913,7 @@ TEST(CanonicalEmptySceneOwner,
       cell_admission.GetAuthoringAdmission().admission_generation;
   const auto acquired_parent =
       cell_admission.AcquireCellAdmissionClaim(parent_intent);
-  ASSERT_TRUE(acquired_parent.ok()) << acquired_parent.error().message;
+  ASSERT_TRUE(acquired_parent.ok()) << core::ErrorJson(acquired_parent.error());
   parent_claim = acquired_parent.value();
   parent_generation = parent_claim->claim_generation;
   readiness.program_cycle_status =
@@ -6693,7 +6937,7 @@ TEST(CanonicalEmptySceneOwner,
     const auto moved = owner.Commit(request);
     ASSERT_TRUE(moved.success)
         << index << " "
-        << (moved.error.has_value() ? moved.error->message : "missing error");
+        << (moved.error.has_value() ? core::ErrorJson(*moved.error) : "missing error");
     if (index == initial_count)
       reused_external_request = request;
   }
@@ -6755,7 +6999,7 @@ TEST(CanonicalEmptySceneOwner,
       std::chrono::duration_cast<std::chrono::microseconds>(cleanup_elapsed)
           .count());
   ASSERT_TRUE(compacted.success)
-      << (compacted.error.has_value() ? compacted.error->message
+      << (compacted.error.has_value() ? core::ErrorJson(*compacted.error)
                                       : "missing error");
   EXPECT_EQ(compacted.replay_status,
             core::RequestReplayStatusDTO::kAcceptedNew);
@@ -6799,7 +7043,7 @@ TEST(CanonicalEmptySceneOwner,
       owner, SceneRequestKey("scene-program-compaction-next"), 1003U);
   const auto committed_next = owner.Commit(next);
   ASSERT_TRUE(committed_next.success)
-      << (committed_next.error.has_value() ? committed_next.error->message
+      << (committed_next.error.has_value() ? core::ErrorJson(*committed_next.error)
                                            : "missing error");
   const auto exact_replay = owner.Commit(next);
   ASSERT_TRUE(exact_replay.success);
@@ -6817,7 +7061,7 @@ TEST(CanonicalEmptySceneOwner,
             reused_external_request->request_context.request_key);
   const auto reused = owner.Commit(reused_id);
   ASSERT_TRUE(reused.success)
-      << (reused.error.has_value() ? reused.error->message : "missing error");
+      << (reused.error.has_value() ? core::ErrorJson(*reused.error) : "missing error");
   const auto reused_claim = cell_admission.GetCellAdmissionRecoveryReceipt(
       {scene_claim_intent(reused_id), std::nullopt, std::nullopt});
   ASSERT_TRUE(reused_claim.ok());
@@ -6855,7 +7099,7 @@ TEST(CanonicalEmptySceneOwner,
       "attach", 1005U, "scene.carried_attachment");
   const auto attached = owner.Commit(attach);
   ASSERT_TRUE(attached.success)
-      << (attached.error.has_value() ? attached.error->message
+      << (attached.error.has_value() ? core::ErrorJson(*attached.error)
                                      : "missing error");
   ASSERT_TRUE(attached.committed_projection_revision.has_value());
   const auto after_attach = owner.LogicalSnapshot();
@@ -6880,7 +7124,7 @@ TEST(CanonicalEmptySceneOwner,
       "detach", 1006U, "scene.carried_attachment");
   const auto detached = owner.Commit(detach);
   ASSERT_TRUE(detached.success)
-      << (detached.error.has_value() ? detached.error->message
+      << (detached.error.has_value() ? core::ErrorJson(*detached.error)
                                      : "missing error");
 
   auto last_release_unknown = make_pose_update(
@@ -6918,7 +7162,7 @@ TEST(CanonicalEmptySceneOwner,
                  std::chrono::duration_cast<std::chrono::microseconds>(
                      reconciliation_elapsed)
                      .count());
-  ASSERT_TRUE(reconciled.ok()) << reconciled.error().message;
+  ASSERT_TRUE(reconciled.ok()) << core::ErrorJson(reconciled.error());
   ASSERT_TRUE(final_revision.has_value());
   ASSERT_TRUE(final_snapshot.has_value());
   EXPECT_EQ(owner.CurrentProjectionRevision(), *final_revision);
@@ -7057,17 +7301,13 @@ TEST(CanonicalEmptySceneOwner, FailedApplyEndsItsSceneAdoptionAndNewAdoptsTheEmp
   }
 }
 
-// A bounded wait for an owner call that must not block (OD-376): a
-// regression fails fast instead of hanging the suite.
-constexpr auto kOwnerCallBound = 10s;
-
 template <typename Value>
 [[nodiscard]] bool ReadyWithinBound(const std::future<Value> &future) {
   return future.wait_for(kOwnerCallBound) == std::future_status::ready;
 }
 
 [[nodiscard]] std::string CommitError(const core::SceneCommitResultDTO &result) {
-  return result.error.has_value() ? result.error->message : "missing error";
+  return result.error.has_value() ? core::ErrorJson(*result.error) : "missing error";
 }
 
 // OD-376: per projection, a Commit makes one preflight call (health and,
@@ -7202,8 +7442,8 @@ TEST(CanonicalEmptySceneOwner, CommitHoldsNoOwnerLockAcrossTheNativeApply) {
   EXPECT_FALSE(reads.overlapping->success);
   ASSERT_TRUE(reads.overlapping->error.has_value());
   EXPECT_EQ(reads.overlapping->error->code, "stale_revision");
-  EXPECT_EQ(reads.overlapping->error->details.at("reason"),
-            "scene_commit_in_progress");
+  EXPECT_TRUE(core::HasReason(*reads.overlapping->error,
+                                     core::ErrorReason::scene_commit_in_progress));
   EXPECT_EQ(reads.overlapping->projection_status,
             core::SceneProjectionCommitStatusDTO::kNotAttempted);
   EXPECT_FALSE(reads.overlapping_stored.has_value());
@@ -7284,8 +7524,8 @@ TEST(CanonicalEmptySceneOwner,
   EXPECT_FALSE(refused.success);
   ASSERT_TRUE(refused.error.has_value());
   EXPECT_EQ(refused.error->code, "stale_revision");
-  EXPECT_EQ(refused.error->details.at("reason"),
-            "scene_commit_concurrent_change");
+  EXPECT_TRUE(core::HasReason(*refused.error,
+                                     core::ErrorReason::scene_commit_concurrent_change));
   EXPECT_EQ(refused.replay_status, core::RequestReplayStatusDTO::kAcceptedNew);
   EXPECT_EQ(refused.projection_status,
             core::SceneProjectionCommitStatusDTO::kNotAttempted);
@@ -7395,8 +7635,8 @@ TEST(CanonicalEmptySceneOwner,
   EXPECT_FALSE(reads.inner->success);
   ASSERT_TRUE(reads.inner->error.has_value());
   EXPECT_EQ(reads.inner->error->code, "stale_revision");
-  EXPECT_EQ(reads.inner->error->details.at("reason"),
-            "scene_commit_in_progress");
+  EXPECT_TRUE(core::HasReason(*reads.inner->error,
+                                     core::ErrorReason::scene_commit_in_progress));
   EXPECT_EQ(reads.inner->projection_status,
             core::SceneProjectionCommitStatusDTO::kNotAttempted);
   EXPECT_FALSE(reads.inner_stored.has_value());
@@ -7432,12 +7672,8 @@ TEST(CanonicalEmptySceneOwner, IntentPrecedesTheAdmissionClaim) {
     const auto request =
         AddBoxRequest(active, admission.cell_id(), "od376-intent-first");
     const ErrorDTO refusal =
-        lost_reply ? ErrorDTO{"kernel_owner_unavailable",
-                              "acquisition reply lost",
-                              {}}
-                   : ErrorDTO{"program_node_stop_fence_active",
-                              "not started; held by Stop",
-                              {{"hold_revision", "7"}}};
+        lost_reply ? core::MakeError("kernel_owner_unavailable")
+                   : core::MakeError("program_node_stop_fence_active");
     if (lost_reply) {
       cell_admission.LoseNextReply(TestCellAdmissionPort::LostReply::kAcquire);
     } else {
@@ -7448,12 +7684,13 @@ TEST(CanonicalEmptySceneOwner, IntentPrecedesTheAdmissionClaim) {
     const auto claims_before = cell_admission.Claims().size();
     // An acquire that never reached the Kernel answers authoring_not_ready,
     // as before OD-376; the Kernel's own refusals pass through unchanged.
-    const ErrorDTO expected =
-        lost_reply ? ErrorDTO{"authoring_not_ready",
-                              "authored scene admission is unavailable: "
-                              "acquisition reply lost",
-                              {}}
-                   : refusal;
+    // The unreachable owner's answer is kept as the cause (C18).
+    ErrorDTO expected = refusal;
+    if (lost_reply) {
+      expected = core::MakeError("authoring_not_ready",
+                                 core::ErrorReason::scene_preparation_admission);
+      core::SetCause(expected, refusal);
+    }
     const auto refused = owner.Commit(request);
     ASSERT_FALSE(refused.success);
     EXPECT_EQ(refused.error, expected);
@@ -7634,7 +7871,7 @@ TEST(CanonicalEmptySceneOwner, LostReleaseAfterASuccessKeepsTheCommittedHead) {
   // Reconciliation settles the held claim; the next Commit builds on the head.
   EXPECT_FALSE(cell_admission.GetAuthoringAdmission().authoring_allowed);
   const auto reconciled = owner.ReconcileAuthoredSceneAdmissionClaims();
-  ASSERT_TRUE(reconciled.ok()) << reconciled.error().message;
+  ASSERT_TRUE(reconciled.ok()) << core::ErrorJson(reconciled.error());
   EXPECT_TRUE(cell_admission.GetAuthoringAdmission().authoring_allowed);
   auto next = AddBoxRequest(committed, admission.cell_id(),
                             "scene-request-after-release-lost");
@@ -7658,10 +7895,8 @@ TEST(CanonicalEmptySceneOwner, PreflightRefusalReachesTheCallerAsItsTypedCode) {
   const auto predecessor = owner.CurrentProjectionRevision();
   const auto request = AddBoxRequest(predecessor, fixture.admission.cell_id(),
                                      "od376-preflight-refused");
-  const ErrorDTO bound_exceeded{
-      "native_projection_rpc_bound_exceeded",
-      "the Scene transaction exceeds the native projection transport bound",
-      {{"reason", "native_projection_rpc_bound_exceeded"}}};
+  const ErrorDTO bound_exceeded =
+      core::MakeError("native_projection_rpc_bound_exceeded");
   fixture.predecessor_projections.front()->RejectNextPreflight(bound_exceeded);
   const auto claims_before = kernel.Claims().size();
   const auto acquires_before = kernel.acquire_calls();
@@ -8266,10 +8501,8 @@ TEST(CanonicalEmptySceneOwner,
   const auto revision_before = owner.CurrentProjectionRevision();
   const auto snapshot_before = owner.LogicalSnapshot();
   const auto acquires_before = kernel.acquire_calls();
-  const ErrorDTO result_expired{
-      "request_result_expired",
-      "the request's admission is already settled",
-      {{"reason", "request_result_expired"}}};
+  const ErrorDTO result_expired =
+      core::MakeError("request_result_expired");
   kernel.RejectNextClaim(result_expired);
   const auto refused = owner.Commit(expired);
   ASSERT_FALSE(refused.success);
@@ -8298,6 +8531,434 @@ TEST(CanonicalEmptySceneOwner,
   ASSERT_TRUE(pose.ok());
   EXPECT_DOUBLE_EQ(pose.value().position_m.x_m, 0.25);
   EXPECT_TRUE(kernel.GetAuthoringAdmission().authoring_allowed);
+}
+
+
+TEST(LogicalSceneOwnerErrors,
+     CarriesTypedIdentityExhaustionAndIntegrityReasons) {
+  const auto exhausted = core::MakeError(
+      "scene_identity_exhausted",
+      core::ErrorReason::scene_logical_scene_revision_is_exhausted);
+  EXPECT_EQ(exhausted.code, "scene_identity_exhausted");
+  EXPECT_TRUE(core::HasReason(
+      exhausted, core::ErrorReason::scene_logical_scene_revision_is_exhausted));
+  const LogicalSceneOwnerIntegrityError integrity(
+      core::ErrorReason::
+          scene_recorded_scene_delta_does_not_yield_its_proposed_revision);
+  EXPECT_EQ(integrity.reason(),
+            core::ErrorReason::
+                scene_recorded_scene_delta_does_not_yield_its_proposed_revision);
+}
+
+// An exhausted Scene identity refuses its Commit as a full request ledger
+// (the replay status it had before the refusal was typed); the scene's other
+// refusals are new requests.
+TEST(LogicalSceneOwnerErrors, IdentityExhaustionReplaysAsAFullRequestLedger) {
+  using logical_scene_owner_detail::SceneRejectionReplayStatus;
+  EXPECT_EQ(SceneRejectionReplayStatus(core::MakeError(
+                "scene_identity_exhausted",
+                core::ErrorReason::scene_logical_scene_revision_is_exhausted)),
+            core::RequestReplayStatusDTO::kRequestLedgerFull);
+  EXPECT_EQ(SceneRejectionReplayStatus(core::MakeError("invalid_request")),
+            core::RequestReplayStatusDTO::kAcceptedNew);
+}
+
+// A broken invariant refuses a Commit or preview with the boundary's code;
+// the invariant is the cause.
+TEST(LogicalSceneOwnerErrors, AnIntegrityRefusalKeepsTheBoundaryCode) {
+  const LogicalSceneOwnerIntegrityError integrity(
+      core::ErrorReason::
+          scene_recorded_scene_delta_does_not_yield_its_proposed_revision);
+  const auto refusal =
+      logical_scene_owner_detail::SceneIntegrityRefusal(integrity);
+  EXPECT_EQ(refusal.code, "live_scene_snapshot_unavailable");
+  EXPECT_EQ(refusal.producer, "scene");
+  ASSERT_NE(refusal.cause, nullptr);
+  EXPECT_EQ(refusal.cause->code, "invariant_violation");
+  EXPECT_TRUE(core::HasReason(
+      core::ErrorOf(*refusal.cause),
+      core::ErrorReason::
+          scene_recorded_scene_delta_does_not_yield_its_proposed_revision));
+}
+
+// OD-549 (2): what a conflict took from outside the owner survives into the
+// refusal: a library's text as external_text, a peer's typed error as cause.
+TEST(LogicalSceneOwnerErrors, ANativeProjectionFailureKeepsItsOutsideAccount) {
+  const auto text = logical_scene_owner_detail::SceneConflictError(
+      logical_scene_owner_detail::NativeProjectionUnavailable(
+          std::runtime_error("transport lost")));
+  EXPECT_EQ(text.code, "scene_object_state_conflict");
+  EXPECT_TRUE(core::HasReason(
+      text, core::ErrorReason::scene_native_projection_is_unavailable));
+  EXPECT_NE(core::ErrorJson(text).find("transport lost"), std::string::npos);
+  EXPECT_EQ(text.cause, nullptr);
+
+  const auto typed = logical_scene_owner_detail::SceneConflictError(
+      logical_scene_owner_detail::NativeProjectionUnavailable(
+          core::TypedError(core::MakeError("request_ledger_full"))));
+  ASSERT_NE(typed.cause, nullptr);
+  EXPECT_EQ(typed.cause->code, "request_ledger_full");
+}
+
+// ---------------------------------------------------------------------------
+// Observed sets (spec 210 §3.9.3, OD-461, OD-464 (2), OD-465 (6)).
+// ---------------------------------------------------------------------------
+
+// Two workpiece meshes by index (OD-469 P2-5); row <i> takes mesh i % 2.
+core::ObservedSetComponentDTO Workpiece(const std::uint32_t max_instances = 4U) {
+  return {{core::MeshShapeDTO{"parts/workpiece.stl", {1.0, 1.0, 1.0},
+                              Digest('f').value()},
+           core::MeshShapeDTO{"parts/workpiece_cap.stl", {1.0, 1.0, 1.0},
+                              Digest('e').value()}},
+          max_instances};
+}
+
+core::SceneTransactionRequestDTO ReplaceObservedSet(
+    const ProjectionRevisionDTO &expected, std::string request_id,
+    const std::string &component, const std::uint64_t observation,
+    const std::size_t rows,
+    std::optional<core::ObservedSetComponentDTO> resolved = Workpiece()) {
+  const core::ControllableComponentId component_id(component);
+  core::ReplaceObservedSetRequestDTO operation{
+      component_id, observation, {}, std::move(resolved)};
+  for (std::size_t index = 0U; index < rows; ++index)
+    operation.objects.push_back(core::ObservedObjectDTO{
+        core::ObservedObjectId(component_id, observation, index),
+        core::Pose3DTO{{0.1 * static_cast<double>(index), 0.0, 0.2},
+                       {0.0, 0.0, 0.0, 1.0}},
+        static_cast<std::uint32_t>(index % 2U)});
+  return {SceneRequestContext(std::move(request_id), expected), {}, expected,
+          std::move(operation), std::nullopt};
+}
+
+std::vector<std::string> SetMembers(const LogicalSceneOwner &owner,
+                                    const std::string &component) {
+  std::vector<std::string> ids;
+  // Hold the snapshot: a range-for over a member of the returned temporary
+  // reads freed memory under C++20.
+  const auto snapshot = owner.LogicalSnapshot();
+  for (const auto &object : snapshot->objects)
+    if (object.observed_set.has_value() &&
+        object.observed_set->perception_component_id.value() == component)
+      ids.push_back(object.scene_resource_id.value());
+  return ids;
+}
+
+TEST(LogicalSceneTransactionCodec, ObservedSetReplacementRoundTripsWithoutTheManagerResolution) {
+  const ProjectionRevisionDTO expected{
+      core::RetainedBundleId(Digest('b').value()),
+      GraphRevision(Digest('c').value()),
+      core::SceneRevision{core::SceneId(Digest('d').value()), 1U, Digest('a')},
+  };
+  const auto request = ReplaceObservedSet(expected, "observed-codec", "camera", 3U, 2U);
+  const auto wire = EncodeCanonicalSceneTransactionRequest(request);
+  // The Manager's resolution (shapes, bound) is never on the wire; each
+  // row's mesh index is.
+  EXPECT_EQ(wire.find("workpiece"), std::string::npos);
+  EXPECT_EQ(wire.find("max_instances"), std::string::npos);
+  EXPECT_NE(wire.find(R"("kind":"replace_observed_set")"), std::string::npos);
+  EXPECT_NE(wire.find(R"({"mesh_index":1,"pose_in_cell")"), std::string::npos);
+  const auto decoded = DecodeCanonicalSceneTransactionRequest(wire);
+  const auto &operation = std::get<core::ReplaceObservedSetRequestDTO>(decoded.operation);
+  EXPECT_FALSE(operation.component.has_value());
+  EXPECT_EQ(operation.perception_component_id, core::ControllableComponentId("camera"));
+  EXPECT_EQ(operation.observation, 3U);
+  EXPECT_EQ(operation.objects,
+            std::get<core::ReplaceObservedSetRequestDTO>(request.operation).objects);
+  EXPECT_EQ(EncodeCanonicalSceneTransactionRequest(decoded), wire);
+  // A mesh index outside uint32 does not decode. A missing index means mesh zero.
+  auto wide = wire;
+  wide.replace(wide.find(R"("mesh_index":1)"), 14U, R"("mesh_index":4294967296)");
+  EXPECT_THROW(static_cast<void>(DecodeCanonicalSceneTransactionRequest(wide)),
+               std::invalid_argument);
+  auto missing = wire;
+  missing.erase(missing.find(R"("mesh_index":1,)"), 15U);
+  const auto legacy = DecodeCanonicalSceneTransactionRequest(missing);
+  EXPECT_EQ(std::get<core::ReplaceObservedSetRequestDTO>(legacy.operation).objects[1].mesh_index,
+            0U);
+  // More rows than any component may configure do not decode.
+  auto over = ReplaceObservedSet(expected, "observed-codec-over", "camera", 3U,
+                                 core::kMaximumObservedSetObjects);
+  auto &rows = std::get<core::ReplaceObservedSetRequestDTO>(over.operation).objects;
+  rows.push_back(rows.back());
+  EXPECT_THROW(static_cast<void>(EncodeCanonicalSceneTransactionRequest(over)),
+               std::invalid_argument);
+}
+
+TEST(CanonicalEmptySceneOwner, ObservedSetIsReplacedAsAWholeInOneRevision) {
+  const auto admission = LoadAdmission();
+  ControlledPublicationReader publication_reader;
+  TestCellAdmissionPort cell_admission;
+  LogicalSceneOwner owner(admission, publication_reader, cell_admission);
+  auto active = FinalizeCanonicalBootstrap(owner, publication_reader, admission)
+                    .canonical_empty_target;
+
+  // An empty request replacing an empty set is a content no-op.
+  const auto empty = owner.Commit(ReplaceObservedSet(active, "observed-empty", "camera", 1U, 0U));
+  ASSERT_TRUE(empty.success) << CommitError(empty);
+  EXPECT_EQ(empty.update_status, core::SceneUpdateStatusDTO::kNoOp);
+  EXPECT_EQ(empty.committed_projection_revision, active);
+
+  const auto first = owner.Commit(ReplaceObservedSet(active, "observed-1", "camera", 1U, 3U));
+  ASSERT_TRUE(first.success) << CommitError(first);
+  EXPECT_EQ(first.update_status, core::SceneUpdateStatusDTO::kGeometryChanged);
+  ASSERT_TRUE(first.committed_projection_revision.has_value());
+  EXPECT_EQ(first.committed_projection_revision->scene_revision.revision_id,
+            active.scene_revision.revision_id + 1U);
+  active = *first.committed_projection_revision;
+  EXPECT_EQ(SetMembers(owner, "camera"),
+            (std::vector<std::string>{"camera.part.1.0", "camera.part.1.1", "camera.part.1.2"}));
+  // Each row has the shape of its own mesh and keeps the mesh index in its
+  // membership (OD-469 P2-5); the snapshot codec keeps both.
+  const auto rows = owner.LogicalSnapshot();
+  for (const auto &row : rows->objects) {
+    if (!row.observed_set.has_value()) continue;
+    const auto mesh = row.scene_resource_id.value() == "camera.part.1.1" ? 1U : 0U;
+    EXPECT_EQ(row.collision_shapes,
+              (std::vector<core::CollisionShapeDTO>{Workpiece().shapes[mesh]}));
+    EXPECT_EQ(row.observed_set->mesh_index, mesh);
+    ASSERT_TRUE(std::holds_alternative<core::CellFixedSceneObjectPlacementDTO>(row.placement));
+  }
+  const auto snapshot_bytes = EncodeLogicalSceneSnapshot(*owner.LogicalSnapshot());
+  EXPECT_NE(snapshot_bytes.find(
+                R"("observed_set":{"mesh_index":1,"perception_component_id":"camera"})"),
+            std::string::npos);
+  EXPECT_EQ(DecodeLogicalSceneSnapshot(snapshot_bytes), *owner.LogicalSnapshot());
+  EXPECT_EQ(core::HighestObservationNumber(*owner.LogicalSnapshot(),
+                                           core::ControllableComponentId("camera")),
+            1U);
+
+  // An ordinary object stays; the whole set is replaced in one revision.
+  const auto box = owner.Commit(AddBoxRequest(active, admission.cell_id(), "observed-box"));
+  ASSERT_TRUE(box.success) << CommitError(box);
+  active = *box.committed_projection_revision;
+  const auto second = owner.Commit(ReplaceObservedSet(active, "observed-2", "camera", 2U, 1U));
+  ASSERT_TRUE(second.success) << CommitError(second);
+  EXPECT_EQ(second.committed_projection_revision->scene_revision.revision_id,
+            active.scene_revision.revision_id + 1U);
+  active = *second.committed_projection_revision;
+  EXPECT_EQ(SetMembers(owner, "camera"), (std::vector<std::string>{"camera.part.2.0"}));
+  EXPECT_TRUE(owner.GetObjectState(core::SceneResourceId("scene-box")).exists);
+
+  // Another component's set is untouched by this component's replacement.
+  const auto other = owner.Commit(ReplaceObservedSet(active, "observed-other", "bin_camera", 1U, 1U));
+  ASSERT_TRUE(other.success) << CommitError(other);
+  active = *other.committed_projection_revision;
+  const auto emptied = owner.Commit(ReplaceObservedSet(active, "observed-3", "camera", 3U, 0U));
+  ASSERT_TRUE(emptied.success) << CommitError(emptied);
+  EXPECT_EQ(emptied.update_status, core::SceneUpdateStatusDTO::kGeometryChanged);
+  active = *emptied.committed_projection_revision;
+  EXPECT_TRUE(SetMembers(owner, "camera").empty());
+  EXPECT_EQ(SetMembers(owner, "bin_camera"), (std::vector<std::string>{"bin_camera.part.1.0"}));
+
+  // Remove works as for any object and so leaves the set.
+  auto remove = AddBoxRequest(active, admission.cell_id(), "observed-remove");
+  remove.operation = core::RemoveObjectRequestDTO{core::SceneResourceId("bin_camera.part.1.0")};
+  const auto removed = owner.Commit(remove);
+  ASSERT_TRUE(removed.success) << CommitError(removed);
+  EXPECT_TRUE(SetMembers(owner, "bin_camera").empty());
+}
+
+TEST(CanonicalEmptySceneOwner, ObservedSetRefusalsChangeNothing) {
+  const auto admission = LoadAdmission();
+  ControlledPublicationReader publication_reader;
+  TestCellAdmissionPort cell_admission;
+  LogicalSceneOwner owner(admission, publication_reader, cell_admission);
+  auto active = FinalizeCanonicalBootstrap(owner, publication_reader, admission)
+                    .canonical_empty_target;
+  const auto seeded = owner.Commit(ReplaceObservedSet(active, "observed-seed", "camera", 1U, 1U));
+  ASSERT_TRUE(seeded.success) << CommitError(seeded);
+  active = *seeded.committed_projection_revision;
+  const auto before = EncodeLogicalSceneSnapshot(*owner.LogicalSnapshot());
+
+  const auto refused = [&](core::SceneTransactionRequestDTO request, const std::string &code,
+                           const std::string &field) {
+    const auto result = owner.Commit(request);
+    ASSERT_FALSE(result.success);
+    ASSERT_TRUE(result.error.has_value());
+    EXPECT_EQ(result.error->code, code);
+    EXPECT_EQ(result.projection_status, core::SceneProjectionCommitStatusDTO::kNotAttempted);
+    if (!field.empty()) {
+      const auto *details =
+          core::DetailsOf<link::ErrorDetailsInvalidRequestT>(*result.error);
+      ASSERT_NE(details, nullptr);
+      ASSERT_NE(details->problem, nullptr);
+      EXPECT_EQ(details->problem->path, field);
+    }
+    EXPECT_EQ(EncodeLogicalSceneSnapshot(*owner.LogicalSnapshot()), before);
+    EXPECT_EQ(owner.CurrentProjectionRevision(), active);
+  };
+  // Not an active perception component: the Manager resolved none.
+  refused(ReplaceObservedSet(active, "observed-unknown", "camera", 2U, 1U, std::nullopt),
+          "invalid_request", "perception_component_id");
+  refused(ReplaceObservedSet(active, "observed-too-many", "camera", 2U, 3U, Workpiece(2U)),
+          "invalid_request", "objects");
+  refused(ReplaceObservedSet(active, "observed-zero", "camera", 0U, 0U), "invalid_request",
+          "observation");
+  auto pattern = ReplaceObservedSet(active, "observed-pattern", "camera", 2U, 2U);
+  std::swap(std::get<core::ReplaceObservedSetRequestDTO>(pattern.operation).objects[0],
+            std::get<core::ReplaceObservedSetRequestDTO>(pattern.operation).objects[1]);
+  refused(pattern, "invalid_request", "objects[0].scene_resource_id");
+  auto pose = ReplaceObservedSet(active, "observed-pose", "camera", 2U, 1U);
+  std::get<core::ReplaceObservedSetRequestDTO>(pose.operation)
+      .objects.front()
+      .pose_in_cell.orientation = {0.0, 0.0, 0.0, 0.0};
+  refused(pose, "invalid_request", "objects[0].pose_in_cell");
+  // A mesh index outside the component's workpiece meshes (OD-469 P2-5).
+  auto mesh = ReplaceObservedSet(active, "observed-mesh", "camera", 2U, 1U);
+  std::get<core::ReplaceObservedSetRequestDTO>(mesh.operation).objects.front().mesh_index = 2U;
+  refused(mesh, "invalid_request", "objects[0].mesh_index");
+  // A workpiece mesh was not captured by the active Apply.
+  auto uncaptured = Workpiece();
+  std::get<core::MeshShapeDTO>(uncaptured.shapes[1]).content_digest.clear();
+  refused(ReplaceObservedSet(active, "observed-uncaptured", "camera", 2U, 1U, uncaptured),
+          "scene_mesh_unavailable", "");
+  // A runtime-owned operation carries no authoring authorization.
+  auto authored = ReplaceObservedSet(active, "observed-authored", "camera", 2U, 1U);
+  authored.expected_admission_generation = core::AdmissionGeneration(1U);
+  refused(authored, "invalid_request", "");
+  // An id that exists outside the set refuses the whole request: here an
+  // ordinary object that took the id of a later observation's row.
+  auto squatter = AddBoxRequest(active, admission.cell_id(), "observed-squatter");
+  std::get<core::AddObjectRequestDTO>(squatter.operation).scene_resource_id =
+      core::SceneResourceId("camera.part.2.1");
+  const auto squatted = owner.Commit(squatter);
+  ASSERT_TRUE(squatted.success) << CommitError(squatted);
+  active = *squatted.committed_projection_revision;
+  const auto with_squatter = EncodeLogicalSceneSnapshot(*owner.LogicalSnapshot());
+  const auto exists =
+      owner.Commit(ReplaceObservedSet(active, "observed-exists", "camera", 2U, 2U));
+  ASSERT_FALSE(exists.success);
+  EXPECT_EQ(exists.error->code, "object_already_exists");
+  const auto *details = core::DetailsOf<link::ErrorDetailsSceneObjectT>(*exists.error);
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->scene_resource_id, "camera.part.2.1");
+  EXPECT_EQ(EncodeLogicalSceneSnapshot(*owner.LogicalSnapshot()), with_squatter);
+  EXPECT_EQ(SetMembers(owner, "camera"), (std::vector<std::string>{"camera.part.1.0"}));
+}
+
+TEST(CanonicalEmptySceneOwnerProviderFreshness, AttachTakesAnObjectOutOfItsObservedSet) {
+  ProviderFreshnessScene scene;
+  auto &owner = scene.owner();
+  const core::ComponentAttachmentRevision structural_revision(
+      "component-attachment-revision-1");
+  for (auto &participant : scene.projections()) {
+    participant->SetFrameResolution(
+        core::Pose3DTO{{1.0, 2.0, 3.0}, {0.0, 0.0, 0.0, 1.0}}, {structural_revision});
+  }
+  const auto replaced = owner.Commit(
+      ReplaceObservedSet(owner.CurrentProjectionRevision(), "observed-attach-set", "camera", 1U, 2U));
+  ASSERT_TRUE(replaced.success) << CommitError(replaced);
+  // The native projections received the one replacement.
+  EXPECT_EQ(SetMembers(owner, "camera"),
+            (std::vector<std::string>{"camera.part.1.0", "camera.part.1.1"}));
+  for (auto &participant : scene.projections()) {
+    participant->SetResolvedFrameRoleOverride(core::FrameRoleId("asset_tool_frame"));
+  }
+  const auto active = owner.CurrentProjectionRevision();
+  core::SceneTransactionRequestDTO attach{
+      SceneRequestContext("observed-attach", active),
+      {},
+      active,
+      core::AttachCarriedObjectRequestDTO{
+          core::CarriedObjectAttachmentId("attachment.1"),
+          core::SceneResourceId("camera.part.1.0"),
+          core::ControllableComponentId("component.1"),
+          core::CommandTargetId("arm"),
+          core::FrameRoleId("tool_frame"),
+          {core::CollisionBodyRoleId("finger")},
+          {structural_revision},
+      },
+      core::AdmissionGeneration(1U),
+  };
+  attach.program_node_evidence = core::ProgramNodeAdmissionEvidenceDTO{
+      core::ProgramRunNumber(2U), core::CellAdmissionClaimGeneration(9U), "attach",
+      core::NodeAttemptNumber(1U), "scene.carried_attachment"};
+  const auto attached = owner.Commit(attach);
+  ASSERT_TRUE(attached.success) << CommitError(attached);
+  EXPECT_EQ(SetMembers(owner, "camera"), (std::vector<std::string>{"camera.part.1.1"}));
+
+  // A later replacement never touches the carried object, and the numbering
+  // continues past its id.
+  EXPECT_EQ(core::HighestObservationNumber(*owner.LogicalSnapshot(),
+                                           core::ControllableComponentId("camera")),
+            1U);
+  const auto next = owner.Commit(
+      ReplaceObservedSet(owner.CurrentProjectionRevision(), "observed-attach-next", "camera", 2U, 1U));
+  ASSERT_TRUE(next.success) << CommitError(next);
+  EXPECT_EQ(SetMembers(owner, "camera"), (std::vector<std::string>{"camera.part.2.0"}));
+  EXPECT_TRUE(owner.GetObjectState(core::SceneResourceId("camera.part.1.0")).attached);
+  EXPECT_FALSE(owner.GetObjectState(core::SceneResourceId("camera.part.1.1")).exists);
+}
+
+TEST(CanonicalEmptySceneOwner, ConfigurationApplyRemovesTheSetOfARemovedComponentOnly) {
+  SceneAdoptionFixture fixture;
+  auto active = fixture.owner->CurrentProjectionRevision();
+  const auto &components =
+      fixture.candidate.bundle->value().cell_graph.controllable_components;
+  ASSERT_FALSE(components.empty());
+  const auto kept = components.front().controllable_component_id.value();
+  // "camera" is not a component of the candidate Deployment.
+  for (const auto &[component, key] :
+       {std::pair{std::string("camera"), "observed-adoption-removed"},
+        std::pair{kept, "observed-adoption-kept"}}) {
+    const auto committed =
+        fixture.owner->Commit(ReplaceObservedSet(active, key, component, 1U, 1U));
+    ASSERT_TRUE(committed.success) << CommitError(committed);
+    active = *committed.committed_projection_revision;
+  }
+  const auto request = fixture.CaptureConfigurationRequest();
+  fixture.PrepareCandidateClients();
+  const auto &attempt = fixture.fence.OriginalAttemptQuery();
+  static_cast<void>(
+      fixture.owner->StageOriginalManagerConfigurationAdoption(request, fixture.fence, attempt));
+  const auto ready = fixture.Begin(request);
+  ASSERT_TRUE(ready.ready_for_publication());
+  // One more revision of the same Scene: the removed component's set is gone.
+  EXPECT_EQ(ready.target_projection_revision.scene_revision.scene_id,
+            active.scene_revision.scene_id);
+  EXPECT_EQ(ready.target_projection_revision.scene_revision.revision_id,
+            active.scene_revision.revision_id + 1U);
+  const auto publication = fixture.Publication(request);
+  fixture.publication_reader.SetCurrent(publication);
+  const auto completed = fixture.Complete(request, publication);
+  EXPECT_EQ(completed.state, core::ProjectionMaintenanceInitializationState::kCompleted);
+  EXPECT_TRUE(SetMembers(*fixture.owner, "camera").empty());
+  EXPECT_EQ(SetMembers(*fixture.owner, kept),
+            (std::vector<std::string>{kept + ".part.1.0"}));
+  EXPECT_EQ(fixture.owner->CurrentProjectionRevision(), ready.target_projection_revision);
+}
+
+TEST(CanonicalEmptySceneOwner, ConfigurationApplyClearsTheDeclaredReplacementSet) {
+  SceneAdoptionFixture fixture;
+  auto active = fixture.owner->CurrentProjectionRevision();
+  const auto &components =
+      fixture.candidate.bundle->value().cell_graph.controllable_components;
+  ASSERT_FALSE(components.empty());
+  const auto replaced = components.front().controllable_component_id.value();
+  const auto committed = fixture.owner->Commit(
+      ReplaceObservedSet(active, "observed-adoption-replaced", replaced, 1U, 1U));
+  ASSERT_TRUE(committed.success) << CommitError(committed);
+  active = *committed.committed_projection_revision;
+  auto request = fixture.CaptureConfigurationRequest();
+  request.invalidated_perception_components.emplace_back(replaced);
+  fixture.PrepareCandidateClients();
+  const auto &attempt = fixture.fence.OriginalAttemptQuery();
+  static_cast<void>(
+      fixture.owner->StageOriginalManagerConfigurationAdoption(request, fixture.fence, attempt));
+  const auto ready = fixture.Begin(request);
+  ASSERT_TRUE(ready.ready_for_publication());
+  // One more revision of the same Scene: the replaced component's set is gone.
+  EXPECT_EQ(ready.target_projection_revision.scene_revision.scene_id,
+            active.scene_revision.scene_id);
+  EXPECT_EQ(ready.target_projection_revision.scene_revision.revision_id,
+            active.scene_revision.revision_id + 1U);
+  const auto publication = fixture.Publication(request);
+  fixture.publication_reader.SetCurrent(publication);
+  const auto completed = fixture.Complete(request, publication);
+  EXPECT_EQ(completed.state, core::ProjectionMaintenanceInitializationState::kCompleted);
+  EXPECT_TRUE(SetMembers(*fixture.owner, replaced).empty());
+  EXPECT_EQ(fixture.owner->CurrentProjectionRevision(), ready.target_projection_revision);
 }
 
 } // namespace

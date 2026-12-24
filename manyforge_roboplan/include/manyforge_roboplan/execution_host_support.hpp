@@ -53,6 +53,12 @@ class SimpleScheduler final : public core::IScheduler {
       core::TimePoint deadline, std::function<void()> callback,
       core::SchedulerPriority priority =
           core::SchedulerPriority::Lifecycle) override;
+  /// OD-499 (51) (h): the wake is a node made here once; a post links it
+  /// into its lane's wake list under the lane's queue lock (pointer writes
+  /// only: no allocation, no wait for a run). The lane runs posted wakes
+  /// before its due tasks.
+  [[nodiscard]] std::shared_ptr<core::IScheduledWake> make_wake(
+      std::function<void()> callback, core::SchedulerPriority priority) override;
   // Removes a queued item without waiting for a dequeued callback to finish.
   void cancel(core::ScheduleHandle handle) override;
   bool cancel_before_dequeue(core::ScheduleHandle handle) override;
@@ -83,6 +89,8 @@ class SimpleScheduler final : public core::IScheduler {
     core::TimePoint deadline;
   };
 
+  class Wake;
+
   /// One worker pool. Each priority lane owns one of these.
   struct Worker {
     SimpleScheduler* owner = nullptr;
@@ -92,6 +100,12 @@ class SimpleScheduler final : public core::IScheduler {
     // Live scheduled work only (each user keeps at most a Deployment-scoped
     // number of handles outstanding); every operation is O(log n).
     TaskMap tasks;
+    /// Posted wakes, oldest first; each linked one holds itself until its
+    /// run (`Wake::queued`). Guarded by `mutex`.
+    Wake* wakes_head = nullptr;
+    Wake* wakes_tail = nullptr;
+    /// `close_admission_and_discard`: posts are dropped. Guarded by `mutex`.
+    bool wakes_closed = false;
     std::jthread thread;
     std::size_t callbacks_in_flight = 0;
     std::uint64_t queue_generation = 0;
@@ -105,6 +119,9 @@ class SimpleScheduler final : public core::IScheduler {
     bool startup_complete = false;
 
     void worker_loop(std::stop_token st);
+    /// Unlinks every posted wake; their self-holds go to `released` (to be
+    /// dropped outside `mutex`).
+    void unlink_wakes(std::vector<std::shared_ptr<Wake>>& released);
     /// Construction only: creates the thread and waits for its startup report.
     void start(Worker* self);
     void drain();

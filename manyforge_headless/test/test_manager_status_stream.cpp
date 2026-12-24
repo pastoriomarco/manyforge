@@ -3,7 +3,7 @@
 // real bounds; no forced deadlock, signal or resource exhaustion.
 
 #include "../src/manager_status_stream.hpp"
-#include "../src/scene_change_ring_internal.hpp"
+#include "../src/scene_change_record_internal.hpp"
 
 #include <gtest/gtest.h>
 
@@ -17,6 +17,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <limits>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -112,7 +115,23 @@ struct Fixture final {
     board.AdvanceTick();
     board.NotifyIfChanged();
   }
+
+  /// Adds scene change record `sequence` (the next one) as the Manager does.
+  void AddSceneChange(const std::uint64_t sequence, const std::string &record,
+                      const std::int64_t observed_at_ns = 3) {
+    board.PublishSceneChange(observed_at_ns, sequence, record);
+    board.NotifyIfChanged();
+  }
 };
+
+/// A small record carrying its `sequence`.
+std::string SmallRecord(const std::uint64_t sequence) {
+  return R"({"sequence":)" + std::to_string(sequence) + "}";
+}
+
+std::uint64_t Sequence(const CanonicalValue &frame) {
+  return static_cast<std::uint64_t>(frame.find_object_member("sequence")->as_number());
+}
 
 TEST(ManagerStatusBoard, RaisesTheGenerationOnlyWhenTheBytesChange) {
   core::ExecutionEventChangeSignal signal;
@@ -194,11 +213,50 @@ TEST(ManagerStatusBoard, ConcurrentOrderedProducersEndWithTheHighestKey) {
       });
     }
   }
-  const auto &section =
-      board.Load()->sections[static_cast<std::size_t>(kRuntime)];
+  const auto view = board.Load();
+  const auto &section = view->sections[static_cast<std::size_t>(kRuntime)];
   EXPECT_EQ(section.order, kThreads * kPerThread);
   EXPECT_EQ(*section.payload, content_identity::canonical_json(
                                   Payload(std::to_string(kThreads * kPerThread))));
+}
+
+TEST(ManagerStatusStream, HistoryMarkOnlyRisesCoalescesAndReturnsOnReconnect) {
+  Fixture fixture;
+  const auto publish = [&](const std::uint64_t sequence) {
+    fixture.board.PublishHistory(std::string(kStart), sequence, 7);
+  };
+  const auto expect_mark = [](const int fd, const std::uint64_t generation, const double sequence) {
+    const auto frame = Receive(fd);
+    ASSERT_TRUE(frame.has_value());
+    ASSERT_EQ(Type(*frame), "section");
+    EXPECT_EQ(Name(*frame), "history");
+    EXPECT_EQ(Generation(*frame), generation);
+    const auto *payload = Value(*frame).find_object_member("payload");
+    ASSERT_NE(payload, nullptr);
+    EXPECT_EQ(payload->find_object_member("application_start_id")->as_string(), kStart);
+    EXPECT_EQ(payload->find_object_member("last_sequence")->as_number(), sequence);
+  };
+  // Before any subscriber, a burst leaves one newest value in the snapshot.
+  publish(2U);
+  publish(8U);
+  publish(5U);  // late callback
+  fixture.board.NotifyIfChanged();
+  {
+    const auto client = fixture.Subscribe();
+    const auto snapshot = Receive(client.get());
+    ASSERT_TRUE(snapshot.has_value());
+    EXPECT_EQ(snapshot->find_object_member("generations")->find_object_member("history")->as_number(), 2.0);
+    expect_mark(client.get(), 2U, 8.0);
+    EXPECT_FALSE(Receive(client.get(), 150ms).has_value());
+    publish(12U);
+    fixture.board.NotifyIfChanged();
+    expect_mark(client.get(), 3U, 12.0);
+  }
+  const auto late = fixture.Subscribe();
+  const auto snapshot = Receive(late.get());
+  ASSERT_TRUE(snapshot.has_value());
+  EXPECT_EQ(snapshot->find_object_member("generations")->find_object_member("history")->as_number(), 3.0);
+  expect_mark(late.get(), 3U, 12.0);
 }
 
 TEST(ManagerStatusStream, SendsTheFullStateAtConnect) {
@@ -211,7 +269,7 @@ TEST(ManagerStatusStream, SendsTheFullStateAtConnect) {
   ASSERT_TRUE(snapshot.has_value());
   EXPECT_EQ(Type(*snapshot), "snapshot");
   EXPECT_EQ(snapshot->find_object_member("api_version")->as_string(),
-            "manyforge.manager_status_stream.v2");
+            "manyforge.manager_status_stream.v5");
   EXPECT_EQ(snapshot->find_object_member("application_start_id")->as_string(), kStart);
   EXPECT_EQ(Tick(*snapshot), 1U);
   const auto *generations = snapshot->find_object_member("generations");
@@ -219,8 +277,10 @@ TEST(ManagerStatusStream, SendsTheFullStateAtConnect) {
   EXPECT_EQ(generations->find_object_member("logical_scene")->as_number(), 0.0);
   EXPECT_EQ(generations->find_object_member("scene_runtime")->as_number(), 1.0);
   EXPECT_EQ(generations->find_object_member("viewer_pose_sessions")->as_number(), 0.0);
-  EXPECT_EQ(generations->find_object_member("scene_changes")->as_number(), 0.0);
+  EXPECT_EQ(generations->find_object_member("history")->as_number(), 0.0);
   EXPECT_EQ(generations->as_object().size(), 5U);
+  EXPECT_EQ(snapshot->find_object_member("scene_change_head")->as_number(), 0.0);
+  EXPECT_EQ(snapshot->as_object().size(), 6U);
   const auto manager = Receive(client.get());
   ASSERT_TRUE(manager.has_value());
   EXPECT_EQ(Type(*manager), "section");
@@ -236,50 +296,89 @@ TEST(ManagerStatusStream, SendsTheFullStateAtConnect) {
   EXPECT_FALSE(Receive(client.get(), 150ms).has_value());
 }
 
-// OD-400: `scene_changes` is published as encoded bytes and sent as an
-// ordinary section frame, after the other four.
-TEST(ManagerStatusStream, SendsAnEncodedSceneChangesValueAsASectionFrame) {
+// OD-400 amendment: each scene change record is one `scene_change` frame,
+// sent once, after the sections sent in the same round.
+TEST(ManagerStatusStream, SendsEachSceneChangeOnceAsOneFrameAfterTheSections) {
   Fixture fixture;
-  const auto records = std::make_shared<const std::string>(
-      R"({"records":[{"sequence":1}]})");
-  EXPECT_EQ(fixture.board.PublishEncoded(ManagerStatusSection::kSceneChanges, 3,
-                                         records),
-            1U);
-  // The same bytes again keep the generation.
-  EXPECT_EQ(fixture.board.PublishEncoded(
-                ManagerStatusSection::kSceneChanges, 4,
-                std::make_shared<const std::string>(*records)),
-            1U);
-  fixture.Publish(ManagerStatusSection::kViewerPoseSessions, "viewer");
+  fixture.Publish(ManagerStatusSection::kLogicalScene, "scene-1");
+  const auto client = fixture.Subscribe();
+  ASSERT_EQ(Type(*Receive(client.get())), "snapshot");
+  ASSERT_EQ(Name(*Receive(client.get())), "logical_scene");
+  // A scene change with the scene it names: the section frame comes first.
+  static_cast<void>(fixture.board.PublishOrdered(ManagerStatusSection::kLogicalScene, 2U, 8,
+                                                 Payload("scene-2")));
+  fixture.AddSceneChange(1U, SmallRecord(1U), 9);
+  const auto scene = Receive(client.get());
+  ASSERT_TRUE(scene.has_value());
+  EXPECT_EQ(Type(*scene), "section");
+  EXPECT_EQ(Name(*scene), "logical_scene");
+  const auto change = Receive(client.get());
+  ASSERT_TRUE(change.has_value());
+  EXPECT_EQ(Type(*change), "scene_change");
+  EXPECT_EQ(Sequence(*change), 1U);
+  EXPECT_EQ(change->find_object_member("observed_at_ns")->as_number(), 9.0);
+  EXPECT_FALSE(change->find_object_member("oversized")->as_bool());
+  EXPECT_EQ(*change->find_object_member("record"), parse_canonical_json(SmallRecord(1U)));
+  EXPECT_EQ(change->find_object_member("application_start_id")->as_string(), kStart);
+  EXPECT_EQ(change->as_object().size(), 8U);
+  // Each next record once; nothing is sent again.
+  fixture.AddSceneChange(2U, SmallRecord(2U));
+  fixture.AddSceneChange(3U, SmallRecord(3U));
+  std::vector<std::uint64_t> sequences;
+  while (const auto next = Receive(client.get(), 150ms)) {
+    EXPECT_EQ(Type(*next), "scene_change");
+    sequences.push_back(Sequence(*next));
+  }
+  EXPECT_EQ(sequences, (std::vector<std::uint64_t>{2U, 3U}));
+}
+
+// A new subscription is sent every record the Manager still holds, one per
+// frame, oldest first, each with the tick at send time; records that left
+// the ring are skipped (the reader sees the gap).
+TEST(ManagerStatusStream, AReconnectingReaderGetsTheHeldSceneChangesOldestFirst) {
+  Fixture fixture;
+  for (std::uint64_t sequence = 1U; sequence <= 40U; ++sequence)
+    fixture.AddSceneChange(sequence, SmallRecord(sequence));
+  fixture.Tick();
+  fixture.Tick();
   const auto client = fixture.Subscribe();
   const auto snapshot = Receive(client.get());
   ASSERT_TRUE(snapshot.has_value());
-  const auto *generations = snapshot->find_object_member("generations");
-  ASSERT_NE(generations, nullptr);
-  ASSERT_EQ(generations->as_object().size(), 5U);
-  EXPECT_EQ(generations->find_object_member("scene_changes")->as_number(), 1.0);
-  const auto viewer = Receive(client.get());
-  ASSERT_TRUE(viewer.has_value());
-  EXPECT_EQ(Name(*viewer), "viewer_pose_sessions");
-  const auto changes = Receive(client.get());
-  ASSERT_TRUE(changes.has_value());
-  EXPECT_EQ(Type(*changes), "section");
-  EXPECT_EQ(Name(*changes), "scene_changes");
-  EXPECT_EQ(Generation(*changes), 1U);
-  EXPECT_EQ(Value(*changes).find_object_member("observed_at_ns")->as_number(), 3.0);
-  EXPECT_EQ(content_identity::canonical_json(
-                *Value(*changes).find_object_member("payload")),
-            *records);
-  // A new value is sent at once.
-  static_cast<void>(fixture.board.PublishEncoded(
-      ManagerStatusSection::kSceneChanges, 5,
-      std::make_shared<const std::string>(
-          R"({"records":[{"sequence":1},{"sequence":2}]})")));
-  fixture.board.NotifyIfChanged();
+  EXPECT_EQ(snapshot->find_object_member("scene_change_head")->as_number(), 40.0);
+  for (std::uint64_t sequence = 40U - kSceneChangeRingCapacity + 1U; sequence <= 40U;
+       ++sequence) {
+    const auto change = Receive(client.get());
+    ASSERT_TRUE(change.has_value());
+    ASSERT_EQ(Type(*change), "scene_change");
+    EXPECT_EQ(Sequence(*change), sequence);
+    EXPECT_EQ(*change->find_object_member("record"),
+              parse_canonical_json(SmallRecord(sequence)));
+    EXPECT_EQ(Tick(*change), 2U);
+  }
+  EXPECT_FALSE(Receive(client.get(), 150ms).has_value());
+}
+
+// A record whose frame exceeds this connection's bound is sent as
+// unavailable (record null), and the stream goes on.
+TEST(ManagerStatusStream, AnOversizedSceneChangeIsSentAsUnavailableAndTheStreamGoesOn) {
+  Fixture fixture;
+  fixture.AddSceneChange(
+      1U, R"({"text":")" + std::string(ManagerStatusStream::kMaximumFrameBytes, 'x') + R"("})", 5);
+  fixture.AddSceneChange(2U, SmallRecord(2U));
+  const auto client = fixture.Subscribe();
+  ASSERT_EQ(Type(*Receive(client.get())), "snapshot");
+  const auto oversized = Receive(client.get());
+  ASSERT_TRUE(oversized.has_value());
+  EXPECT_EQ(Type(*oversized), "scene_change");
+  EXPECT_EQ(Sequence(*oversized), 1U);
+  EXPECT_TRUE(oversized->find_object_member("oversized")->as_bool());
+  EXPECT_TRUE(oversized->find_object_member("record")->is_null());
+  EXPECT_EQ(oversized->find_object_member("observed_at_ns")->as_number(), 5.0);
+  EXPECT_EQ(oversized->as_object().size(), 8U);
   const auto next = Receive(client.get());
   ASSERT_TRUE(next.has_value());
-  EXPECT_EQ(Name(*next), "scene_changes");
-  EXPECT_EQ(Generation(*next), 2U);
+  EXPECT_EQ(Sequence(*next), 2U);
+  EXPECT_FALSE(next->find_object_member("oversized")->as_bool());
 }
 
 TEST(ManagerStatusStream, SendsAPartWhenItChangesAndNotOtherwise) {
@@ -462,7 +561,7 @@ TEST(ManagerStatusStream, AFifthSubscriberIsRefusedAndStopEndsEverySubscription)
 
 
 // ---------------------------------------------------------------------------
-// The `scene_changes` section's records and ring (OD-400).
+// The `scene_change` records (OD-400).
 // ---------------------------------------------------------------------------
 
 core::SceneTransactionRequestDTO SceneRequest(core::SceneOperationRequestDTO operation) {
@@ -485,43 +584,12 @@ core::SceneTransactionRequestDTO AddObjectRequest() {
   });
 }
 
-std::vector<double> Sequences(const std::string &payload) {
-  const auto value = parse_canonical_json(payload);
-  EXPECT_EQ(value.as_object().size(), 1U);
-  std::vector<double> sequences;
-  for (const auto &record : value.find_object_member("records")->as_array())
-    sequences.push_back(record.find_object_member("sequence")->as_number());
-  return sequences;
-}
-
-TEST(SceneChangeRing, KeepsTheLastRecordsOldestFirstWithConsecutiveSequences) {
-  detail::SceneChangeRing ring;
-  const auto request = AddObjectRequest();
-  EXPECT_EQ(ring.next_sequence(), 1U);
-  const auto first = ring.Add(detail::SceneChangeRecord(
-      ring.next_sequence(), request, "succeeded", nullptr, 1U, 1.0));
-  EXPECT_EQ(Sequences(*first), (std::vector<double>{1.0}));
-  std::shared_ptr<const std::string> payload;
-  for (std::uint64_t added = 2U; added <= 40U; ++added)
-    payload = ring.Add(detail::SceneChangeRecord(
-        ring.next_sequence(), request, "succeeded", nullptr, added, 1.0));
-  EXPECT_EQ(ring.next_sequence(), 41U);
-  std::vector<double> expected;
-  for (std::uint64_t sequence = 9U; sequence <= 40U; ++sequence)
-    expected.push_back(static_cast<double>(sequence));
-  ASSERT_EQ(expected.size(), kSceneChangeRingCapacity);
-  EXPECT_EQ(Sequences(*payload), expected);
-  // The payload is already canonical: the board stores it as sent.
-  EXPECT_EQ(content_identity::canonical_json(parse_canonical_json(*payload)),
-            *payload);
-}
-
 TEST(SceneChangeRecord, ASucceededAddCarriesItsRevisionAndCaller) {
   auto request = AddObjectRequest();
   request.request_id = "req-1";
   request.request_transport = "http";
   EXPECT_EQ(detail::SceneChangeRecord(7U, request, "succeeded", nullptr, 4U, 2.5),
-            R"({"duration_ms":2.5,"error":null,"operation_kind":"add_object",)"
+            R"({"client_address":null,"duration_ms":2.5,"error":null,"operation_kind":"add_object",)"
             R"("outcome":"succeeded","principal_id":null,"request_id":"req-1",)"
             R"("scene_resource_id":"box_1","scene_revision_id":4,"sequence":7,)"
             R"("source_label":"composer_ui","transport":"http"})");
@@ -535,44 +603,55 @@ TEST(SceneChangeRecord, ARefusedDetachNamesNoObjectAndCarriesItsTypedError) {
       core::CellSceneFrameRefDTO{core::CellId("cell-a")},
   });
   request.attribution.principal_id = "operator.7";
-  const core::ErrorDTO error{"carried_object_not_found", "No carried object",
-                             {{"attachment_id", "attachment.1"}}};
+  auto error = core::MakeError("carried_object_not_found");
+  error.producer = "component_manager";
   EXPECT_EQ(detail::SceneChangeRecord(1U, request, "refused", &error,
                                       std::nullopt, 0.0),
-            R"({"duration_ms":0,"error":{"code":"carried_object_not_found",)"
-            R"("details":{"attachment_id":"attachment.1"},)"
-            R"("message":"No carried object"},)"
-            R"("operation_kind":"detach_carried_object","outcome":"refused",)"
-            R"("principal_id":"operator.7","request_id":null,)"
-            R"("scene_resource_id":null,"scene_revision_id":null,"sequence":1,)"
-            R"("source_label":"composer_ui","transport":null})");
+            std::string(R"({"client_address":null,"duration_ms":0,"error":)") +
+                content_identity::canonical_json(
+                    core::ErrorLeanCanonicalValue(error)) +
+                R"(,"operation_kind":"detach_carried_object","outcome":"refused",)"
+                R"("principal_id":"operator.7","request_id":null,)"
+                R"("scene_resource_id":null,"scene_revision_id":null,"sequence":1,)"
+                R"("source_label":"composer_ui","transport":null})");
 }
 
-TEST(SceneChangeRecord, BoundsTheMessageAtACodePointAndLeavesOutLongDetails) {
-  // "\xE2\x82\xAC" (3 bytes) straddles byte 2048: the cut ends before it.
-  const auto message = std::string(2047U, 'a') + "\xE2\x82\xAC" + "tail";
-  EXPECT_EQ(detail::SceneChangeText(message, detail::kSceneChangeTextBytes),
-            std::string(2047U, 'a'));
-  EXPECT_EQ(detail::SceneChangeText("short", detail::kSceneChangeTextBytes),
-            "short");
-  const core::ErrorDTO error{"scene_commit_failed", message,
-                             {{"blob", std::string(2100U, 'x')}}};
+TEST(SceneChangeRecord, AnObservedSetReplacementNamesNoSingleObject) {
+  auto request = SceneRequest(core::ReplaceObservedSetRequestDTO{
+      core::ControllableComponentId("camera"), 2U, {}, std::nullopt});
+  const auto record = parse_canonical_json(
+      detail::SceneChangeRecord(3U, request, "succeeded", nullptr, 9U, 1.0));
+  EXPECT_EQ(record.find_object_member("operation_kind")->as_string(),
+            "replace_observed_set");
+  EXPECT_TRUE(record.find_object_member("scene_resource_id")->is_null());
+}
+
+TEST(SceneChangeRecord, KeepsTheWholeTypedErrorIncludingItsCutOutsideText) {
+  // The record carries the typed error whole (OD-520 (1)); its outside text
+  // was cut once where it entered ManyForge and is marked (OD-515 C14).
+  auto error = core::MakeError("scene_commit_failed");
+  error.producer = "component_manager";
+  core::SetExternalText(error, std::string(5000U, 'a'));
   const auto record = parse_canonical_json(detail::SceneChangeRecord(
       2U, AddObjectRequest(), "unknown", &error, std::nullopt, 1.0));
-  const auto &encoded = *record.find_object_member("error");
-  EXPECT_EQ(encoded.as_object().size(), 2U);
-  EXPECT_EQ(encoded.find_object_member("message")->as_string(),
-            std::string(2047U, 'a'));
-  EXPECT_EQ(encoded.find_object_member("details"), nullptr);
+  const auto *encoded = record.find_object_member("error");
+  ASSERT_NE(encoded, nullptr);
+  const auto *external = encoded->find_object_member("external_text");
+  ASSERT_NE(external, nullptr);
+  EXPECT_EQ(external->find_object_member("text")->as_string().size(),
+            link::kExternalTextBytes);
+  EXPECT_TRUE(external->find_object_member("cut")->as_bool());
   EXPECT_EQ(record.find_object_member("outcome")->as_string(), "unknown");
 }
 
-TEST(SceneChangeRecord, TheWholeSectionOfLargestRecordsAlwaysFitsOneFrame) {
+TEST(SceneChangeRecord, OneLargestRecordAlwaysFitsOneFrame) {
   // Every text at its bound in its most expensive encoding (control bytes
-  // are 6 bytes each, quotes and backslashes 2), details at their bound and
-  // the longest numbers: the static bound holds, so the section is never
-  // oversized (OD-400).
-  static_assert(detail::kSceneChangesPayloadMaximumBytes + 1024U <=
+  // are 6 bytes each, quotes and backslashes 2), the error's outside text
+  // at its bound and the longest numbers: the record stays within its JSON
+  // bound, and one record with its frame envelope fits one frame
+  // (OD-400 amendment, C16), so it is never oversized.
+  static_assert(SceneChangeFrameMaximumBytes(detail::kSceneChangeRecordMaximumBytes,
+                                             kStart.size()) <=
                 ManagerStatusStream::kMaximumFrameBytes);
   auto request = AddObjectRequest();
   request.request_context.source_label = std::string(400U, '\x01');
@@ -581,36 +660,79 @@ TEST(SceneChangeRecord, TheWholeSectionOfLargestRecordsAlwaysFitsOneFrame) {
   request.request_transport = "http";
   std::get<core::AddObjectRequestDTO>(request.operation).scene_resource_id =
       core::SceneResourceId(std::string(400U, '\\'));
-  const core::ErrorDTO error{std::string(400U, '\x01'), std::string(5000U, '\x01'),
-                             {{"k", std::string(2040U, 'x')}}};
-  detail::SceneChangeRing ring;
-  std::shared_ptr<const std::string> payload;
+  auto error = core::MakeError("scene_commit_failed");
+  error.producer = "component_manager";
+  core::SetExternalText(error, std::string(4000U, '\x02'));
   constexpr std::uint64_t kLargest = 9007199254740991ULL;
-  for (std::uint64_t index = 0U; index < 40U; ++index) {
-    auto record = detail::SceneChangeRecord(kLargest - 40U + index, request,
-                                            "succeeded", &error, kLargest,
-                                            -1.7976931348623157e308);
-    EXPECT_LE(record.size(), detail::kSceneChangeRecordMaximumBytes);
-    payload = ring.Add(std::move(record));
-  }
-  EXPECT_LE(payload->size(), detail::kSceneChangesPayloadMaximumBytes);
-  const auto value = parse_canonical_json(*payload);
-  const auto &records = value.find_object_member("records")->as_array();
-  ASSERT_EQ(records.size(), kSceneChangeRingCapacity);
-  const auto &first = records.front();
-  // The details at their bound are kept; each text is cut to its bound.
-  EXPECT_NE(first.find_object_member("error")->find_object_member("details"),
-            nullptr);
-  EXPECT_EQ(first.find_object_member("request_id")->as_string().size(), 64U);
-  EXPECT_EQ(first.find_object_member("source_label")->as_string().size(),
+  const auto record = detail::SceneChangeRecord(kLargest, request, "succeeded", &error,
+                                                kLargest, -1.7976931348623157e308);
+  EXPECT_LE(record.size(), detail::kSceneChangeRecordMaximumBytes);
+  Fixture fixture;
+  fixture.board.PublishSceneChange(std::numeric_limits<std::int64_t>::max(), 1U, record);
+  fixture.Tick();
+  const auto client = fixture.Subscribe();
+  ASSERT_EQ(Type(*Receive(client.get())), "snapshot");
+  const auto frame = Receive(client.get());
+  ASSERT_TRUE(frame.has_value());
+  EXPECT_FALSE(frame->find_object_member("oversized")->as_bool());
+  const auto &sent = *frame->find_object_member("record");
+  // The error's outside text is kept whole in the record.
+  EXPECT_NE(sent.find_object_member("error")->find_object_member("external_text"), nullptr);
+  EXPECT_EQ(sent.find_object_member("request_id")->as_string().size(), 64U);
+  EXPECT_EQ(sent.find_object_member("source_label")->as_string().size(),
             detail::kSceneChangeNameBytes / 6U);
-  EXPECT_EQ(first.find_object_member("principal_id")->as_string().size(),
+  EXPECT_EQ(sent.find_object_member("principal_id")->as_string().size(),
             detail::kSceneChangeNameBytes / 2U);
-  EXPECT_EQ(first.find_object_member("error")
-                ->find_object_member("message")
-                ->as_string()
-                .size(),
-            detail::kSceneChangeTextBytes / 6U);
+}
+
+// OD-400 amendment with OD-547 (2): a refusal whose details lists exceed
+// the lean cut is carried lean (the first item and `<list>_total`), so its
+// frame is never oversized. The frame is the fixture the Headless API's
+// recorder test reads (test_scene_change_history.py), so the bytes this
+// encoder sends are the ones History records.
+TEST(SceneChangeRecord, AListBearingRefusalIsCarriedLeanAndFitsOneFrame) {
+  auto error = core::MakeError("execution_rejected");
+  error.producer = "component_manager";
+  auto *details = core::DetailsOf<link::ErrorDetailsKernelRefusalT>(error);
+  ASSERT_NE(details, nullptr);
+  for (std::uint64_t index = 1U; index <= 5U; ++index) {
+    details->busy_resource_ids.push_back("resource." + std::to_string(index));
+    details->active_operation_ids.push_back(index);
+  }
+  details->busy_resource_ids_total = 5U;
+  Fixture fixture;
+  fixture.Tick();
+  fixture.AddSceneChange(
+      1U, detail::SceneChangeRecord(1U, AddObjectRequest(), "refused", &error, std::nullopt, 2.5),
+      11);
+  const auto client = fixture.Subscribe();
+  ASSERT_EQ(Type(*Receive(client.get())), "snapshot");
+  pollfd inbound{client.get(), POLLIN, 0};
+  ASSERT_EQ(::poll(&inbound, 1, 2000), 1);
+  std::string bytes(1U << 20U, '\0');
+  const auto count = ::recv(client.get(), bytes.data(), bytes.size(), 0);
+  ASSERT_GT(count, 0);
+  bytes.resize(static_cast<std::size_t>(count));
+  const auto frame = parse_canonical_json(bytes);
+  EXPECT_EQ(Type(frame), "scene_change");
+  EXPECT_FALSE(frame.find_object_member("oversized")->as_bool());
+  const auto &lean = *frame.find_object_member("record")
+                          ->find_object_member("error")
+                          ->find_object_member("details");
+  EXPECT_EQ(lean.find_object_member("busy_resource_ids")->as_array(),
+            (CanonicalValue::Array{CanonicalValue("resource.1")}));
+  EXPECT_EQ(lean.find_object_member("busy_resource_ids_total")->as_number(), 5.0);
+  EXPECT_EQ(lean.find_object_member("active_operation_ids")->as_array().size(), 1U);
+  EXPECT_EQ(lean.find_object_member("active_operation_ids_total")->as_number(), 5.0);
+  // The fixture the recorder test reads holds these bytes.
+  std::ifstream fixture_file(MANYFORGE_HEADLESS_API_TESTS_DIR
+                             "/fixtures/scene_change_lean_refusal_frame.json");
+  ASSERT_TRUE(fixture_file.is_open());
+  std::string expected((std::istreambuf_iterator<char>(fixture_file)),
+                       std::istreambuf_iterator<char>());
+  while (!expected.empty() && expected.back() == '\n')
+    expected.pop_back();
+  EXPECT_EQ(bytes, expected);
 }
 
 } // namespace

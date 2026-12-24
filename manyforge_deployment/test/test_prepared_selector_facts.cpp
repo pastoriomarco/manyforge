@@ -9,6 +9,7 @@
 #include <utility>
 #include <variant>
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/program_reference_facts.hpp>
 #include <manyforge_deployment/program_binding_compiler.hpp>
 #include <manyforge_deployment/retained_bundle.hpp>
@@ -148,6 +149,48 @@ TEST(PreparedSelectorFacts, ProjectsDeploymentInterruptRulesAndSignalDirections)
       empty_root.path, deployment::parse_strict_json_model_yaml(R"({"interrupt_rules":[]})").root(),
       "examples/mock_lite6_light_curtain_rule.scenario");
   EXPECT_TRUE(deployment::detail::prepared_selector_facts(empty).find_object_member("rules")->as_array().empty());
+}
+
+// A Stop route is available only when the I/O-rule Stop response accepts an
+// entry in its chain. The maintained pneumatic gripper's chain (a lone nominal
+// logical cancel, no software floor) stays listed but unavailable with the
+// entry rule's typed reason; the arm's ordinary chain stays available.
+TEST(PreparedSelectorFacts, StopRouteAvailabilityFollowsIoRuleStopEntryRule) {
+  TemporaryRoot root;
+  const auto candidate = deployment::test::MaterializeMaintainedInterruptDeployment(
+      root.path, deployment::parse_strict_json_model_yaml(R"({"interrupt_rules":[]})").root());
+  const auto facts = deployment::detail::prepared_selector_facts(candidate);
+  std::size_t gripper_routes = 0;
+  std::size_t arm_available = 0;
+  for (const auto& target : facts.find_object_member("targets")->as_array()) {
+    const auto component =
+        target.find_object_member("target")->find_object_member("component_id")->as_string();
+    for (const auto& route : target.find_object_member("stop_routes")->as_array()) {
+      const bool available = route.find_object_member("available")->as_bool();
+      // Each stage says whether it is an accepted entry: a route is
+      // available exactly when one of its stages is.
+      bool any_entry = false;
+      for (const auto& stage : route.find_object_member("stages")->as_array())
+        any_entry = any_entry || stage.find_object_member("entry")->as_bool();
+      EXPECT_EQ(any_entry, available);
+      const auto* reason = route.find_object_member("reason");
+      ASSERT_NE(reason, nullptr);
+      if (component == "lite_gripper") {
+        ++gripper_routes;
+        EXPECT_FALSE(available);
+        ASSERT_FALSE(reason->is_null());
+        const auto error = core::ErrorFromCanonicalValue(*reason);
+        EXPECT_TRUE(core::HasReason(error, core::ErrorReason::io_rule_stop_entry_not_qualified))
+            << core::ErrorJson(error);
+        EXPECT_FALSE(route.find_object_member("stages")->as_array().empty());
+      } else if (component == "lite6_robot" && available) {
+        EXPECT_TRUE(reason->is_null());
+        ++arm_available;
+      }
+    }
+  }
+  EXPECT_GT(gripper_routes, 0U);
+  EXPECT_GT(arm_available, 0U);
 }
 
 TEST(PreparedSelectorFacts, DefaultTcpUsesDeclaredAliasFromQualifiedTarget) {

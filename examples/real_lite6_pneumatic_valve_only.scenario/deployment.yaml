@@ -1,5 +1,5 @@
 {
-  "api_version": "manyforge.deployment_intent.v3",
+  "api_version": "manyforge.deployment_intent.v4",
   "assistant_profile_id": null,
   "attachments": [
     {
@@ -57,25 +57,17 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [
-      "lite_gripper"
-    ],
-    "tags": [
-      "lite6",
-      "pick-and-place",
-      "pneumatic",
-      "real"
-    ]
-  },
   "components": [
     {
       "component_id": "lite6",
       "component_profile_id": "ufactory.lite6_controller",
-      "configuration": {
-        "device_address_ref": "lite6_main"
-      },
-      "lane": "real"
+      "configuration": {},
+      "lane": "real",
+      "lanes": {
+        "real": {
+          "device_address_ref": "lite6_main"
+        }
+      }
     },
     {
       "component_id": "lite6_robot",
@@ -105,6 +97,13 @@
             }
           ],
           "execution_tick_hz": 100,
+          "planner_rng_seed": 12345
+        },
+        "runtime_kind": "ros2_control"
+      },
+      "frame_prefix": "",
+      "lanes": {
+        "isaac": {
           "initial_joint_positions_rad": [
             0.0,
             0.0,
@@ -112,12 +111,19 @@
             0.0,
             0.0,
             0.0
-          ],
-          "planner_rng_seed": 12345
+          ]
         },
-        "runtime_kind": "ros2_control"
+        "mock": {
+          "initial_joint_positions_rad": [
+            0.0,
+            0.0,
+            1.57,
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
       },
-      "frame_prefix": "",
       "model_source": {
         "package_roots": {
           "manyforge_example_models": {

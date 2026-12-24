@@ -34,6 +34,21 @@ enum class ReusePolicy : std::uint8_t { None, Refine, ReuseAndRefine };
 enum class RegionKind : std::uint8_t { None, ImageBox, SpaceBox };
 enum class RegionMembership : std::uint8_t { Whole, Centre };
 enum class Outcome : std::uint8_t { Complete, ValidEmpty, Partial, Cancelled, Failed };
+// The closed result reason of EstimateInstances.action (OD-518 D4); the
+// values are the interface's REASON_* constants, append-only.
+enum class FailureReason : std::uint8_t
+{
+  kNone = 0,
+  kBudgetExhausted = 1,
+  kRegionFrameMismatch = 2,
+  kInvalidNativeDetection = 3,
+  kNativePublicationFailed = 4,
+  kNoFreshCapture = 5,
+  kDetectionTimeout = 6,
+  kCompletionGraceExhausted = 7,
+  kPreempted = 8,
+  kGpuFailure = 11,
+};
 enum class InstanceStatus : std::uint8_t { Posed, Failed, NotAttempted };
 enum class Method : std::uint8_t { Estimated, Refined, Reused };
 enum class NativeWork : std::uint8_t { Detect, Estimate, Refine };
@@ -59,7 +74,8 @@ struct Request
   CaptureMode capture_mode{CaptureMode::Next};
   std::uint32_t settle_frames{};
   Nanoseconds max_capture_age_ns{};
-  Nanoseconds work_budget_ns{5'000'000'000};
+  // Positive budgets cover posing after detections. Zero leaves timing to the host.
+  Nanoseconds work_budget_ns{};
   std::uint32_t max_instances{5};
   double min_detection_score{};
   Order order{Order::Score};
@@ -68,6 +84,8 @@ struct Request
   ReusePolicy reuse_policy{ReusePolicy::Refine};
   std::string viewpoint_id;
   bool preempt{};
+  std::uint64_t observation{};
+  std::uint32_t max_posed{};
 };
 
 // Shared raw image storage is retained without conversion while idle.
@@ -76,7 +94,11 @@ struct Pixels
   std::uint32_t width{}, height{}, step{};
   std::string encoding;
   bool big_endian{};
+  // Host bytes; null while the source bytes are in device memory.
   std::shared_ptr<const std::vector<std::uint8_t>> data;
+  // Set while `data` is null: copies the device bytes to the host, called at
+  // admission only (once per request); null when the copy failed.
+  std::function<std::shared_ptr<const std::vector<std::uint8_t>>()> load_host{};
 };
 
 struct Capture
@@ -90,6 +112,13 @@ struct Capture
   std::shared_ptr<const void> source_metadata;
 };
 
+// A detector instance mask: mono8 over its tight source-pixel rectangle.
+struct InstanceMask
+{
+  std::uint32_t x{}, y{}, width{}, height{};
+  std::vector<std::uint8_t> pixels;  // width * height, row-major, non-zero = instance
+};
+
 struct Detection
 {
   std::uint32_t index{};
@@ -98,6 +127,8 @@ struct Detection
   // Current capture depth used for TOP_TO_BOTTOM, not a confidence score.
   double depth_m{};
   bool selected{};
+  std::uint32_t class_id{};
+  std::shared_ptr<const InstanceMask> mask{};
 };
 
 struct Pose
@@ -106,6 +137,10 @@ struct Pose
   std::array<double, 4> orientation{0, 0, 0, 1};
   // Exact native seed matrix, column/row interpretation is translation-owned.
   std::array<float, 16> matrix{};
+  float score{};
+  // A reused pose keeps its flip-check score, including zero. Detector
+  // confidence is refreshed from the new detection.
+  bool has_flip_score{};
 };
 
 struct Instance
@@ -116,6 +151,7 @@ struct Instance
   std::string reason;
   Pose pose;
   double estimate_ms{};
+  std::uint32_t class_id{};
 };
 
 struct Timing
@@ -131,11 +167,13 @@ struct Result
   std::uint32_t attempt{};
   std::string provider_session;
   Outcome outcome{Outcome::Failed};
-  std::string reason;
+  FailureReason reason{FailureReason::kNone};
   std::shared_ptr<const Capture> capture;
   std::vector<Detection> detections;
   std::vector<Instance> instances;
   Timing timing;
+  std::uint64_t observation{};
+  std::uint32_t detections_total{};
 };
 
 struct Admission
@@ -145,11 +183,14 @@ struct Admission
   std::shared_ptr<const Capture> capture;
   std::optional<Detection> detection;
   std::optional<Pose> seed;
+  std::uint32_t mesh{};
 };
+
+enum class FeedbackKind : std::uint8_t {Detections, Instance, Capture};
 
 struct Feedback
 {
-  bool detections{};
+  FeedbackKind kind{FeedbackKind::Instance};
   Result observation;
   std::uint32_t selected_total{}, finished_count{};
   std::optional<Instance> instance;
@@ -199,6 +240,7 @@ struct Prior
   Crop crop;
   std::uint32_t reuse_count{};
   Nanoseconds arrival_ns{};
+  std::uint32_t class_id{};
 };
 
 struct RefinementLimits
@@ -218,7 +260,7 @@ struct WarmSettings
   std::uint32_t crop_side{}, max_reuse{};
   MatchLimits matching;
   GateLimits gate;
-  RefinementLimits refinement;
+  std::vector<RefinementLimits> refinement;
 };
 
 struct Config
@@ -228,21 +270,42 @@ struct Config
   std::uint32_t mask_margin_px{};
   std::optional<std::uint32_t> settle_frames;
   std::optional<double> duplicate_iou;
-  Nanoseconds completion_grace_ns{1'500'000'000};
+  std::uint32_t mesh_count{1};
+  std::vector<std::uint32_t> class_mesh;
   // Optional only for full-estimation fixtures. The production node must
   // supply all warm settings to support the default REFINE request policy.
   std::optional<WarmSettings> warm;
+  // The compiled camera stream freshness budget. It bounds capture only.
+  Nanoseconds capture_wait_ns{};
 };
 
 double IntersectionOverUnion(const Box & a, const Box & b);
-Box SourceBox(const Box & letterboxed, std::uint32_t width, std::uint32_t height);
+Box SourceBox(
+  const Box & letterboxed, std::uint32_t width, std::uint32_t height, std::uint32_t side = 640);
 std::vector<std::uint8_t> Mask(
   const Box & box, std::uint32_t width, std::uint32_t height, std::uint32_t margin);
+// Writes the full-image mono8 mask of `mask` into `full` (width * height,
+// sized by the caller at configuration): clears `previous` (the last painted
+// rectangle) and paints the instance. Returns the painted rectangle.
+Box PaintMask(
+  const InstanceMask & mask, std::uint32_t width, std::uint32_t height,
+  const Box & previous, std::vector<std::uint8_t> & full);
 std::vector<std::optional<std::size_t>> MatchPriors(
   const std::vector<Detection> & detections, const std::vector<Prior> & priors,
   const MatchLimits & limits);
 Change CompareCrops(const Crop & current, const Crop & prior, const GateLimits & limits);
 bool AcceptRefinement(const Pose & refined, const Pose & prior, const RefinementLimits & limits);
+// Bytes per pixel of a camera depth encoding the provider accepts: 32FC1
+// metres (Isaac Sim) or 16UC1 millimetres (RealSense); 0 for any other.
+std::uint32_t DepthPixelBytes(const std::string & encoding);
+// The depth as 32FC1 metres in host byte order, once per admitted request
+// (AdmitCapture): host-order 32FC1 is returned as is (shared, no copy, row
+// padding kept); opposite-order 32FC1 is byte-swapped; 16UC1 millimetres
+// become metres (mm * 0.001f, as Isaac ROS ConvertMetricNode did); 0 (no
+// reading) stays 0, which every consumer already treats as no depth. Rows
+// of a converted image are unpadded. Throws std::invalid_argument for
+// another encoding or short data.
+Pixels MetricDepth(const Pixels & depth);
 double DepthAt(const Capture & capture, std::uint32_t x, std::uint32_t y);
 bool InsideRegion(
   const Detection & detection, const Capture & capture, const Region & region,
@@ -266,13 +329,17 @@ public:
   Update ReceiveCapture(Capture capture, Nanoseconds now);
   Update ReceiveDetections(
     Nanoseconds processing_stamp, std::vector<Detection> detections, Nanoseconds now);
-  Update ReceivePose(Nanoseconds processing_stamp, std::optional<Pose> pose, Nanoseconds now);
+  Update ReceivePose(
+    Nanoseconds processing_stamp, std::optional<Pose> pose, Nanoseconds now,
+    std::optional<double> score = std::nullopt, std::string rejected = {});
+  Update FailJob(FailureReason reason, Nanoseconds now);
   // Called after payload preparation, immediately before native publication.
   // accepted=true confirms the same admission; otherwise process the update.
   Update ConfirmAdmission(Nanoseconds processing_stamp, Nanoseconds now);
   Update FailNative(
-    Nanoseconds processing_stamp, std::string reason, bool publication_started, Nanoseconds now);
-  Update DiscardNativeOutput(Nanoseconds now);
+    Nanoseconds processing_stamp, FailureReason reason, bool publication_started, Nanoseconds now);
+  Update DiscardNativeOutput(
+    Nanoseconds now, std::optional<Nanoseconds> processing_stamp = std::nullopt);
   Update Tick(Nanoseconds now);
   Update Cancel(Nanoseconds now);
   bool busy() const {return job_.has_value();}
@@ -288,9 +355,11 @@ private:
   {
     Request request;
     Stage stage{Stage::Capture};
-    Nanoseconds accepted_ns{}, work_deadline{}, final_deadline{}, admitted_ns{};
+    Nanoseconds accepted_ns{}, admitted_ns{}, capture_deadline{};
+    std::optional<Nanoseconds> work_deadline;
     std::uint32_t skipped{};
     std::optional<Nanoseconds> awaited_stamp;
+    bool held{};
     std::size_t next_instance{};
     NativeWork native_work{NativeWork::Detect};
     std::vector<std::optional<Prior>> matched_priors;
@@ -305,9 +374,13 @@ private:
   void PrepareWarmRoutes(Nanoseconds now);
   void StoreCache(Nanoseconds now);
   void ClearCache();
-  Feedback FeedbackFor(bool detections, std::optional<Instance> instance = std::nullopt) const;
-  void Finish(Outcome outcome, std::string reason, Nanoseconds now, Update & update);
+  Feedback FeedbackFor(FeedbackKind kind, std::optional<Instance> instance = std::nullopt) const;
+  void Finish(Outcome outcome, FailureReason reason, Nanoseconds now, Update & update);
+  void FinishBudget(Nanoseconds now, Update & update);
+  std::uint32_t MeshOf(const Detection & detection) const;
   Config config_;
+  // Estimate slots remain occupied until the native nodes answer, even across jobs.
+  std::vector<std::optional<Nanoseconds>> pose_in_flight_;
   std::function<Nanoseconds()> monotonic_now_;
   Nanoseconds next_stamp_;
   bool stamps_exhausted_{};

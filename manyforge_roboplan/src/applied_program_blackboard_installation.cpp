@@ -4,14 +4,14 @@
 
 #include <manyforge_deployment/program_io_condition_compiler.hpp>
 #include <manyforge_deployment/retained_io_policy_compiler.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/io_blackboard.hpp>
 #include <map>
 
 namespace manyforge::roboplan_backend::host_detail {
 namespace {
 core::ErrorDTO stale() {
-  return {"stale_generation",
-          "The actual Applied Program source changed",
-          {{"reason", "program_bb_scope_stale"}}};
+  return core::MakeError("stale_generation", core::ErrorReason::program_bb_scope_stale);
 }
 
 struct Selection final {
@@ -32,10 +32,8 @@ bool matches(const ExecutionProduct &current, const Selection &selected) {
          current.origin_named_apply == selected.origin;
 }
 
-core::ErrorDTO unavailable(std::string reason) {
-  return {"program_applied_selection_unavailable",
-          "The actual Applied Program source context is unavailable",
-          {{"reason", std::move(reason)}}};
+core::ErrorDTO unavailable(const core::ErrorReason reason) {
+  return core::MakeError("program_applied_selection_unavailable", reason);
 }
 } // namespace
 
@@ -63,9 +61,22 @@ CompiledProgramBlackboardKeyCapacity(const ExecutionProduct &composition) {
   };
   if (!append(program.value().referenced_program_blackboard_keys) ||
       !append(policies.value().referenced_deployment_blackboard_keys))
-    return Reply::Err({"invalid_request",
-                       "Compiled blackboard key types conflict",
-                       {{"reason", "program_bb_required_key_type_mismatch"}}});
+    return Reply::Err(core::MakeError(
+        core::error_codes::kInvalidRequest,
+        core::ErrorReason::program_bb_required_key_type_mismatch));
+  // OD-650 (4a): a run's source also serves the keys the run publishes for
+  // its `confirm_at_blend` decisions and waits (the Kernel takes them from
+  // the run's baseline): at most every declared Program key a source can
+  // carry, never the host's own `interrupt_state.*` (OD-510 (9)). Every
+  // Program declares the string `motion_group_state.all`, so every bound
+  // Program gets a value source, lane-free included (its cost: one
+  // in-process blackboard source of this many keys, no ingress or driver).
+  for (const auto &declaration :
+       composition.program->blackboard_key_declarations())
+    if (const auto kind =
+            core::DeclaredBlackboardValueKind(declaration.declared_type);
+        kind && !declaration.name.starts_with("interrupt_state."))
+      keys.emplace(declaration.name, *kind);
   return Reply::Ok(keys.size());
 }
 
@@ -81,9 +92,8 @@ core::Result<void> EnsureAppliedProgramBlackboardContext(
     const auto *current = access.product();
     if (!current || !current->bundle || !current->program ||
         !current->program_binding || !current->io_signal_service)
-      return Reply::Err({"stale_generation",
-                         "Applied Program source is not installed",
-                         {{"reason", "program_bb_source_not_installed"}}});
+      return Reply::Err(core::MakeError(
+          "stale_generation", core::ErrorReason::program_bb_source_not_installed));
     selected = {current->bundle,
                 current->program,
                 current->program_binding,
@@ -107,7 +117,8 @@ core::Result<void> EnsureAppliedProgramBlackboardContext(
   // The product's Apply succeeded, failed or is pending, as its claim release
   // stated; only a named Apply's product has a Program source.
   if (!selected.origin)
-    return Reply::Err(unavailable("program_bb_applied_program_unbound"));
+    return Reply::Err(
+        unavailable(core::ErrorReason::program_bb_applied_program_unbound));
   const auto succeeded = apply_outcome(*selected.origin);
   if (!succeeded) {
     std::shared_lock lock(access.mutex);
@@ -118,12 +129,12 @@ core::Result<void> EnsureAppliedProgramBlackboardContext(
         selected.service);
     if (!current_scope.ok())
       return current_scope;
-    return Reply::Err({"bb_source_not_ready",
-                       "The current NamedApply is still installing",
-                       {{"reason", "program_bb_named_apply_pending"}}});
+    return Reply::Err(core::MakeError(
+        "bb_source_not_ready", core::ErrorReason::program_bb_named_apply_pending));
   }
   if (!*succeeded)
-    return Reply::Err(unavailable("program_bb_applied_record_unavailable"));
+    return Reply::Err(
+        unavailable(core::ErrorReason::program_bb_applied_record_unavailable));
   // Converge the same exact successful global tuple before strict BB source
   // installation; a failed activation remains an ordinary error, never an ACK
   // or an installation-pending retry hint.

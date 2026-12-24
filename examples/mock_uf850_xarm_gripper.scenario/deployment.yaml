@@ -1,5 +1,5 @@
 {
-  "api_version": "manyforge.deployment_intent.v3",
+  "api_version": "manyforge.deployment_intent.v4",
   "assistant_profile_id": null,
   "attachments": [
     {
@@ -113,15 +113,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [
-      "xarm_gripper"
-    ],
-    "tags": [
-      "smoke",
-      "uf850"
-    ]
-  },
   "components": [
     {
       "component_id": "uf850",
@@ -157,6 +148,13 @@
             }
           ],
           "execution_tick_hz": 100,
+          "planner_rng_seed": 12345
+        },
+        "runtime_kind": "ros2_control"
+      },
+      "frame_prefix": "",
+      "lanes": {
+        "mock": {
           "initial_joint_positions_rad": [
             0.0,
             0.0,
@@ -164,12 +162,9 @@
             0.0,
             1.5708,
             0.0
-          ],
-          "planner_rng_seed": 12345
-        },
-        "runtime_kind": "ros2_control"
+          ]
+        }
       },
-      "frame_prefix": "",
       "model_source": {
         "package_roots": {
           "manyforge_example_models": {

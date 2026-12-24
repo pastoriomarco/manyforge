@@ -25,14 +25,9 @@ function stopFromParameters(parameters: JsonObject | null): DeploymentArmControl
   const mode = parameters?.stop_mode;
   const natural = parameters?.allow_natural_completion_on_short_path;
   if (typeof mode !== 'string' || typeof natural !== 'boolean') return null;
-  // Guarded by presence: the list field (intent v2, or a compiled document
-  // that carries it) and/or a compiled v1 legacy substitution (soft only).
   const list = parameters?.[FALLBACK_STOP_MODES_FIELD];
-  const legacy = parameters?.recoverable_substitution_mode;
-  const recorded = [
-    ...(Array.isArray(list) ? list.filter((entry): entry is string => typeof entry === 'string') : []),
-    ...(mode === 'soft_on_path' && typeof legacy === 'string' ? [legacy] : []),
-  ];
+  const recorded = Array.isArray(list)
+    ? list.filter((entry): entry is string => typeof entry === 'string') : [];
   return {
     stopMode: mode,
     allowNaturalCompletion: natural,
@@ -55,7 +50,7 @@ export function deploymentArmControlledStop(
   targetId: string,
 ): DeploymentArmControlledStop | null {
   if (!document) return null;
-  if (document.api_version === 'manyforge.deployment_intent.v3') {
+  if (document.api_version === 'manyforge.deployment_intent.v4') {
     const component = (Array.isArray(document.components) ? document.components : [])
       .map(object).find((row) => row?.component_id === componentId);
     return stopFromParameters(object(object(object(component?.target_settings)?.[targetId])?.controlled_stop));

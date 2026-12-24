@@ -72,6 +72,10 @@ export function programFrameScopeFromSelectorFacts(
   movingTarget: CandidateTarget | null = null,
   requireMovingTarget = false,
 ): FrameScope {
+  // Unknown until the Draft is validated: frame editors show the value unchecked.
+  if (selectorFacts === null) {
+    return { program, ...(movingTarget === null ? {} : { movingComponentId: movingTarget.component_id }) };
+  }
   const frames = programFrameReferenceChoices(selectorFacts, movingTarget);
   const availableFrames = frames.filter((choice) => (
     !choice.ambiguous && (!requireMovingTarget || choice.movingTargetMatches === true)

@@ -20,7 +20,6 @@ import unicodedata
 import manyforge_headless_py as core
 import rfc8785
 
-from manyforge_behavior.reference_validation import validate_reference_refusal
 
 
 MAX_OBSERVATION_PAYLOAD_BYTES = 64 * 1024
@@ -42,7 +41,6 @@ _GATEWAY_CODES = {
 }
 
 _MAX_IDENTITY_BYTES = 256
-_MAX_ERROR_MESSAGE_BYTES = 4096
 _RUNTIME_STATES = {
     "open",
     "closed",
@@ -73,11 +71,34 @@ _SCENE_UPDATE_STATUSES = {"freshness_only", "geometry_changed", "no_op"}
 
 
 class SceneRuntimeManagerError(RuntimeError):
-    """One stable fail-closed transport, protocol, or owner rejection."""
+    """One stable fail-closed transport, protocol, or owner rejection.
 
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
+    A Manager refusal carries the owner's typed error as carriers pass it: its
+    code, reason, lean details, cause, outside text and the reference to the
+    record that keeps it whole. A local protocol failure carries its own code
+    and description only.
+    """
+
+    def __init__(
+        self,
+        code: str,
+        message: str = "",
+        *,
+        reason: str | None = None,
+        details: Mapping[str, Any] | None = None,
+        cause: Mapping[str, Any] | None = None,
+        external_text: Mapping[str, Any] | None = None,
+        reference: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message or code)
         self.code = code
+        self.reason = reason
+        self.details = dict(details) if details is not None else None
+        self.cause = dict(cause) if cause is not None else None
+        self.external_text = (
+            dict(external_text) if external_text is not None else None
+        )
+        self.reference = dict(reference) if reference is not None else None
 
 
 @dataclass(frozen=True)
@@ -557,34 +578,73 @@ class ManagerSceneRuntimeClient:
             label="Manager scene-runtime failure response",
         )
         error = failure["error"]
-        # `{code, message}` plus the Manager's `details` and `producer`.
+        # The Manager's strict typed error: the owner's code, reason, lean
+        # details, cause, outside text and the reference to the Manager's
+        # record that keeps it whole (OD-547 (1)), with no rendered message.
         if not isinstance(error, dict) or not (
-            {"code", "message"} <= set(error) <= {
-                "code", "details", "message", "producer", "reference_validation"
+            {"code"} <= set(error) <= {
+                "cause", "code", "details", "external_text", "producer", "reason",
+                "reference",
             }
         ):
             raise _response_invalid("Manager owner error has an unknown or missing field")
-        if "reference_validation" in error and (
-            error["code"] != "program_reference_validation_failed"
-            or validate_reference_refusal(error["reference_validation"]) is None
-        ):
-            raise _response_invalid("Manager reference validation error is invalid")
         try:
             code = _bounded_text(error["code"], label="owner error code")
-            message = _bounded_text(
-                error["message"],
-                label="owner error message",
-                maximum_bytes=_MAX_ERROR_MESSAGE_BYTES,
-            )
+            reason = error.get("reason")
+            if reason is not None:
+                reason = _bounded_text(reason, label="owner error reason")
+            details = _error_member(error, "details")
+            cause = _error_member(error, "cause")
+            external_text = _error_external_text(error.get("external_text"))
+            reference = _error_member(error, "reference")
         except (TypeError, ValueError) as exc:
             raise _response_invalid("Manager owner error is invalid") from exc
-        raise SceneRuntimeManagerError(code, message)
+        raise SceneRuntimeManagerError(
+            code,
+            reason=reason,
+            details=details,
+            cause=cause,
+            external_text=external_text,
+            reference=reference,
+        )
+
+
+def _error_member(error: Mapping[str, Any], name: str) -> dict[str, Any] | None:
+    """One optional typed member of the owner's error; absent or null: none."""
+    value = error.get(name)
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(f"owner error {name} is not an object")
+    if "code" in value:
+        _bounded_text(value["code"], label=f"owner error {name} code")
+    return value
+
+
+def _error_external_text(value: object) -> dict[str, Any] | None:
+    """The owner's outside text: `{text, cut}`."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"cut", "text"}:
+        raise ValueError("owner error external_text is not the typed form")
+    text = value["text"]
+    if (
+        not isinstance(text, str)
+        or unicodedata.normalize("NFC", text) != text
+        or len(text.encode("utf-8")) > 1024
+    ):
+        raise ValueError("owner error external text is not bounded NFC text")
+    if type(value["cut"]) is not bool:
+        raise ValueError("owner error external text cut flag is not a boolean")
+    return value
 
 
 def _gateway_error(error: Exception) -> SceneRuntimeManagerError:
+    # The Gateway's typed reason travels on (typed errors end to end).
     code = getattr(error, "code", "")
     return SceneRuntimeManagerError(
-        _GATEWAY_CODES.get(code, code), getattr(error, "message", str(error))
+        _GATEWAY_CODES.get(code, code), getattr(error, "message", str(error)),
+        reason=getattr(error, "reason", None),
     )
 
 

@@ -7,15 +7,20 @@
 #include <manyforge_core/types/active_bundle_publication.hpp>
 #include <manyforge_core/types/collision.hpp>
 #include <manyforge_core/types/configuration_fence.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/logical_scene_snapshot.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_deployment/io_signal_catalog.hpp>
 #include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
+#include <manyforge_component_manager/manager_problem.hpp>
 
 namespace manyforge::headless {
 namespace {
@@ -27,27 +32,31 @@ namespace core = manyforge::core;
 using content_identity::CanonicalValue;
 
 constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
+constexpr std::string_view kProducer = "headless_api";
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw std::invalid_argument("headless owner publication: " + detail);
+/// One publication refusal: the document path that failed and the kind of
+/// wrongness (the Headless API's boundary reports the code it always has).
+[[noreturn]] void Fail(std::string path, const core::ProblemKind kind) {
+  throw core::ProblemError(std::move(path), kind);
 }
 
-void Require(const bool condition, const std::string &detail) {
+void Require(const bool condition, const std::string_view path,
+             const core::ProblemKind kind) {
   if (!condition) {
-    Fail(detail);
+    Fail(std::string(path), kind);
   }
 }
 
 CanonicalValue Text(const std::string_view value,
                     const std::string_view label) {
-  Require(!value.empty(), std::string(label) + " must be non-empty");
+  Require(!value.empty(), label, core::ProblemKind::empty);
   return CanonicalValue(std::string(value));
 }
 
 CanonicalValue Unsigned(const std::uint64_t value, const std::string_view label,
                         const bool nonzero = false) {
-  Require(value <= kMaximumSafeInteger && (!nonzero || value != 0U),
-          std::string(label) + " must be an I-JSON safe integer");
+  Require(value <= kMaximumSafeInteger, label, core::ProblemKind::out_of_range);
+  Require(!nonzero || value != 0U, label, core::ProblemKind::invalid_value);
   return CanonicalValue(static_cast<double>(value));
 }
 
@@ -80,7 +89,8 @@ CanonicalValue RuntimeContractOfferDigest(const std::string &value) {
 }
 
 CanonicalValue ProjectionRevision(const core::ProjectionRevisionDTO &value) {
-  Require(value.valid(), "projection revision is invalid");
+  Require(value.valid(), "projection_revision",
+          core::ProblemKind::invalid_value);
   return CanonicalValue(CanonicalValue::Object{
       {"graph_revision", CanonicalValue(value.graph_revision.value())},
       {"retained_bundle_id", CanonicalValue(value.retained_bundle_id.value())},
@@ -126,7 +136,8 @@ CanonicalValue PublicationTransaction(
 
 CanonicalValue
 ActivePublication(const core::ActiveBundlePublicationReceiptDTO &value) {
-  Require(value.valid(), "active publication receipt is invalid");
+  Require(value.valid(), "active_publication",
+          core::ProblemKind::invalid_value);
   return CanonicalValue(CanonicalValue::Object{
       {"durable_public_pointer_content_digest",
        CanonicalValue(value.durable_public_pointer_content_digest.value())},
@@ -140,7 +151,8 @@ ActivePublication(const core::ActiveBundlePublicationReceiptDTO &value) {
 
 CanonicalValue RuntimePlanRow(
     const component_manager::RuntimeUnitConvergencePlanRowDTO &value) {
-  Require(value.valid(), "runtime plan row is invalid");
+  Require(value.valid(), "runtime_unit_convergence_plan",
+          core::ProblemKind::invalid_value);
   CanonicalValue::Array dependencies;
   dependencies.reserve(value.dependency_runtime_unit_ids.size());
   for (const auto &id : value.dependency_runtime_unit_ids) {
@@ -271,7 +283,8 @@ RuntimeObservation(const component_manager::RuntimeUnitObservation &value) {
 // The full scope (domains, bindings, resources) stays in the Manager's Apply
 // journal; in the status it could make three records outgrow the frame.
 CanonicalValue FenceScope(const core::ConfigurationFenceScopeDTO &scope) {
-  Require(scope.valid(), "Apply fence scope is invalid");
+  Require(scope.valid(), "configuration_fence_scope",
+          core::ProblemKind::invalid_value);
   return CanonicalValue(CanonicalValue::Object{
       {"controllable_component_ids",
        StrongIdArray(scope.controllable_component_ids)},
@@ -378,8 +391,10 @@ ApplyStatus(const component_manager::PersistedManagerApplyStatus &value,
           {component_manager::kMaximumManagerApplyPreparedReceiptBytes, 16U,
            4096U});
     } catch (const std::exception &error) {
-      throw std::runtime_error("stored Apply preparation receipt is invalid: " +
-                               std::string(error.what()));
+      throw component_manager::ManagerProblemError(
+          "stored_apply_prepared_receipt", core::ProblemKind::integrity_failed,
+          std::nullopt, {},
+          core::CauseOf(error, "manager_source_invalid", kProducer));
     }
   }
   const auto terminal_state =
@@ -586,11 +601,22 @@ CanonicalValue SceneObject(const core::SceneObjectSnapshotDTO &value) {
   if (value.mass_kg > 0.0) {
     object.emplace_back("mass_kg", CanonicalValue(value.mass_kg));
   }
+  // Present only for a member of an observed set (spec 210 §3.9.3).
+  if (value.observed_set.has_value()) {
+    CanonicalValue::Object membership{
+        {"perception_component_id",
+         CanonicalValue(value.observed_set->perception_component_id.value())}};
+    if (const auto mesh = value.observed_set->mesh_index; mesh != 0U) {
+      membership.emplace_back("mesh_index", CanonicalValue(static_cast<double>(mesh)));
+    }
+    object.emplace_back("observed_set", CanonicalValue(std::move(membership)));
+  }
   return CanonicalValue(std::move(object));
 }
 
 CanonicalValue SceneSnapshot(const core::LogicalSceneSnapshotDTO &value) {
-  Require(value.locally_valid(), "logical scene snapshot is invalid");
+  Require(value.locally_valid(), "logical_scene_snapshot",
+          core::ProblemKind::invalid_value);
   CanonicalValue::Array objects;
   objects.reserve(value.objects.size());
   for (const auto &object : value.objects) {
@@ -645,8 +671,6 @@ ToString(const ManagerApplyMutationAvailability availability) noexcept {
     return "available";
   case ManagerApplyMutationAvailability::kKernelOwnerUnavailable:
     return "unavailable";
-  case ManagerApplyMutationAvailability::kFullStackRestartRequired:
-    return "full_stack_restart_required";
   }
   return {};
 }
@@ -670,14 +694,60 @@ bool ManagerRuntimeAccountsForCommittedApplies(
       });
 }
 
+CanonicalValue BuildAlarmResourceInventory(
+    const manyforge::deployment::RetainedBundle &active_bundle) {
+  constexpr std::string_view kManagerProducer = "component_manager";
+  try {
+    const auto &graph = active_bundle.value().cell_graph;
+    std::set<std::string> resources;
+    for (const auto &binding : graph.control_bindings) {
+      for (const auto &resource : binding.resource_bindings) {
+        resources.insert(resource.resource_id.value());
+      }
+    }
+    // Logical output identities are sealed by the same qualified catalog as
+    // command binding. Input-only devices contribute no invented resource.
+    const auto signals = manyforge::deployment::ResolveRetainedIoSignalCatalog(graph);
+    if (!signals.ok()) throw core::TypedError(signals.error());
+    for (const auto &signal : signals.value()) {
+      if (signal.descriptor.output_resource) {
+        resources.insert(signal.descriptor.output_resource->value());
+      }
+    }
+    Require(resources.size() <= kMaximumAlarmResourceRegistry, "resource_ids",
+            core::ProblemKind::too_large);
+    CanonicalValue::Array ids;
+    ids.reserve(resources.size());
+    for (const auto &resource : resources) ids.emplace_back(resource);
+    return CanonicalValue(CanonicalValue::Object{
+        {"resource_ids", CanonicalValue(std::move(ids))}});
+  } catch (const std::exception &error) {
+    // An active configuration whose inventory cannot be computed is
+    // published as such (typed); Headless then names its alarm resource
+    // registry unavailable (OD-641).
+    constexpr std::string_view code = core::error_codes::kOperatorAlarmResourceRegistryUnavailable;
+    auto failure = core::CauseOf(error, code, kManagerProducer);
+    if (failure.code != code) {
+      auto cause = std::move(failure);
+      failure = core::MakeError(code);
+      failure.producer = std::string(kManagerProducer);
+      core::SetCause(failure, std::move(cause));
+    }
+    return CanonicalValue(CanonicalValue::Object{
+        {"error", core::ErrorCanonicalValue(failure)}});
+  }
+}
+
 CanonicalValue BuildManagerSourcePayload(
     const manyforge::deployment::RetainedBundle &active_bundle,
+    const CanonicalValue &alarm_resources,
     const manyforge::deployment::CanonicalEmptyRetainedBundleAdmission
         &canonical_empty_admission,
     const component_manager::ManagerActiveRuntimeConvergenceResult &runtime,
     const component_manager::SqliteManagerApplyJournal &apply_journal,
     const ManagerApplyMutationAvailability apply_availability) {
-  return BuildManagerSourcePayload(active_bundle, canonical_empty_admission,
+  return BuildManagerSourcePayload(active_bundle, alarm_resources,
+                                   canonical_empty_admission,
                                    runtime, apply_journal,
                                    apply_journal.ReadStatusInventory(),
                                    apply_availability);
@@ -696,6 +766,7 @@ bool Settling(const component_manager::PersistedManagerApplyStatus &apply,
 
 CanonicalValue BuildManagerSourcePayload(
     const manyforge::deployment::RetainedBundle &active_bundle,
+    const CanonicalValue &alarm_resources,
     const manyforge::deployment::CanonicalEmptyRetainedBundleAdmission
         &canonical_empty_admission,
     const component_manager::ManagerActiveRuntimeConvergenceResult &runtime,
@@ -705,8 +776,9 @@ CanonicalValue BuildManagerSourcePayload(
     const ManagerApplyMutationAvailability apply_availability,
     const std::optional<core::ApplyId> &success_settlement_pending) {
   Require(manyforge::deployment::verify_retained_bundle_identity(active_bundle),
-          "active retained bundle failed identity verification");
-  Require(runtime.plan.valid(), "active runtime plan is invalid");
+          "active_bundle", core::ProblemKind::integrity_failed);
+  Require(runtime.plan.valid(), "runtime_plan",
+          core::ProblemKind::invalid_value);
   const auto &publication = runtime.plan.active_publication;
   const auto &active_revision =
       publication.request.candidate_projection_revision;
@@ -714,9 +786,10 @@ CanonicalValue BuildManagerSourcePayload(
                   active_revision.retained_bundle_id &&
               active_bundle.value().cell_graph.graph_revision ==
                   active_revision.graph_revision,
-          "active runtime plan does not select the supplied retained bundle");
+          "active_runtime_plan.candidate_projection_revision",
+          core::ProblemKind::mismatch);
   Require(apply_journal.cell_id() == active_bundle.value().cell_graph.cell_id,
-          "Apply journal belongs to a different cell");
+          "apply_journal.cell_id", core::ProblemKind::mismatch);
   // The verified active bundle and publication are already joined above.
   // Identity, not transaction kind or component inventory, proves empty.
   const bool canonical_empty =
@@ -728,8 +801,8 @@ CanonicalValue BuildManagerSourcePayload(
           canonical_empty_admission.graph_revision();
   const auto *graph =
       active_bundle.normalized_root().find_object_member("cell_graph");
-  Require(graph != nullptr && graph->is_object(),
-          "verified retained bundle has no normalized cell_graph");
+  Require(graph != nullptr && graph->is_object(), "active_bundle.cell_graph",
+          core::ProblemKind::missing);
 
   CanonicalValue::Array desired;
   desired.reserve(runtime.plan.runtime_units.size());
@@ -745,7 +818,8 @@ CanonicalValue BuildManagerSourcePayload(
   // they must be one generation: a runtime result observed before a
   // committed Apply published cannot be paired with that Apply's record.
   Require(ManagerRuntimeAccountsForCommittedApplies(runtime, apply_inventory),
-          "active runtime predates a committed Apply publication");
+          "active_runtime_plan.active_publication",
+          core::ProblemKind::stale);
   // At most three Apply records (OD-256): the running one, the one that
   // installed the active configuration and the newest finished one (they may
   // coincide). The journal keeps the rest, readable one at a time through
@@ -773,8 +847,8 @@ CanonicalValue BuildManagerSourcePayload(
     if (terminal(apply) && !installed_active && &apply != newest_terminal) {
       continue;
     }
-    Require(intent.cell_id == apply_journal.cell_id(),
-            "Apply status belongs to a different cell");
+    Require(intent.cell_id == apply_journal.cell_id(), "apply_status.cell_id",
+            core::ProblemKind::mismatch);
     applies.emplace_back(ApplyStatus(apply, installed_active,
                                      Settling(apply, success_settlement_pending)));
   }
@@ -787,20 +861,17 @@ CanonicalValue BuildManagerSourcePayload(
   const auto reason = apply_available
                           ? CanonicalValue(nullptr)
                           : CanonicalValue(std::string(
-                                apply_availability ==
-                                        ManagerApplyMutationAvailability::
-                                            kFullStackRestartRequired
-                                    ? "full_stack_restart_required"
-                                    : kKernelOwnerUnavailableReasonCode));
+                                kKernelOwnerUnavailableReasonCode));
   const bool runtime_converged =
       runtime.state ==
           component_manager::ManagerActiveRuntimeConvergenceState::kConverged &&
-      !apply_in_progress &&
-      apply_availability !=
-          ManagerApplyMutationAvailability::kFullStackRestartRequired;
+      !apply_in_progress;
   return CanonicalValue(CanonicalValue::Object{
       {"active",
        CanonicalValue(CanonicalValue::Object{
+           // OD-641: the inventory of this exact configuration, in the same
+           // value as its identity (computed once per applied configuration).
+           {"alarm_resources", alarm_resources},
            {"canonical_empty", CanonicalValue(canonical_empty)},
            {"cell_graph", *graph},
            // The simulator each ROS-hosted component depends on,
@@ -835,13 +906,16 @@ CanonicalValue BuildManagerSourcePayload(
 CanonicalValue BuildLogicalSceneSourcePayload(
     const manyforge::scene::CanonicalEmptySceneAccessStatus &access,
     const std::optional<core::LogicalSceneSnapshotRoot> &snapshot) {
-  Require(access.valid(), "logical-scene access status is invalid");
+  Require(access.valid(), "logical_scene_access",
+          core::ProblemKind::invalid_value);
   Require(access.active_projection.has_value() == snapshot.has_value(),
-          "logical-scene access and snapshot presence disagree");
+          "logical_scene_access.active_projection",
+          core::ProblemKind::mismatch);
   if (snapshot.has_value()) {
     const auto &value = *snapshot->shared();
     Require(access.active_projection->scene_revision == value.revision,
-            "logical-scene access and snapshot revisions disagree");
+            "logical_scene_access.active_projection.scene_revision",
+            core::ProblemKind::mismatch);
   }
   return CanonicalValue(CanonicalValue::Object{
       {"access",
@@ -866,8 +940,8 @@ CanonicalValue BuildLogicalSceneSourcePayload(
 CanonicalValue
 BuildSceneRuntimeSourcePayload(const std::string_view cell_id,
                                const SceneRuntimeStateSnapshot &snapshot) {
-  Require(!cell_id.empty() && cell_id.size() <= 256U,
-          "scene/runtime source cell_id is invalid");
+  Require(!cell_id.empty(), "cell_id", core::ProblemKind::empty);
+  Require(cell_id.size() <= 256U, "cell_id", core::ProblemKind::too_large);
   return CanonicalValue(CanonicalValue::Object{
       {"api_version",
        CanonicalValue(std::string(kSceneRuntimeSourcePayloadApiVersion))},

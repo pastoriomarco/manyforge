@@ -218,7 +218,7 @@ const PREFERRED_SECTIONS = [
 ] as const;
 
 const IDENTITY_FIELDS = [
-  'api_version', 'cell_id', 'deployment_revision', 'compatibility',
+  'api_version', 'cell_id', 'deployment_revision',
 ];
 
 export function DeploymentDocumentEditor({

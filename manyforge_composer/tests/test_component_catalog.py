@@ -44,7 +44,7 @@ def _row_entries(catalog: dict) -> list[dict]:
 def _intent(rows: list[dict]) -> dict:
     # A model row without a root pose is a mounted tool: give it a mount row.
     return {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "components": rows,
         "attachments": [
@@ -219,7 +219,7 @@ def test_tool_kind_and_mount_interfaces_come_from_the_component_type(
     scenario = tmp_path / "examples" / "cell.scenario"
     scenario.mkdir(parents=True)
     (scenario / "deployment.yaml").write_text(json.dumps({
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "components": [arm, hand],
         "attachments": [{
@@ -253,6 +253,13 @@ def test_tool_kind_and_mount_interfaces_come_from_the_component_type(
             "lanes": [], "tags": ["gripper", "tool"],
             "attachmentInterfaces": [], "tcpTargets": [], "frameTargets": [],
             "collisionBodyTargets": [],
+        },
+        "data_exchange_v0": {
+            "title": "Data exchange device",
+            "lanes": ["isaac", "mock", "real"],
+            "tags": [],
+            "attachmentInterfaces": [],
+            "tcpTargets": [],
         },
     }
     model_row = {"configuration": {"runtime_kind": "ros2_control"}}
@@ -425,6 +432,7 @@ def test_robot_controller_entries_come_from_the_robot_controller_models() -> Non
         "component_id": "lite6",
         "component_profile_id": "ufactory.lite6_controller",
         "configuration": {},
+        "lanes": {"isaac": {}, "mock": {}, "real": {}},
     }
     assert [(m["role"], m["model_id"]) for m in lite6["members"]] == [
         ("arm", "ufactory.lite6"),
@@ -450,9 +458,9 @@ def test_robot_controller_entries_come_from_the_robot_controller_models() -> Non
     assert row["model_source"]["urdf"]["external_path"].endswith("models/lite6/lite6.urdf")
     assert row["configuration"]["runtime_kind"] == "ros2_control"
     assert "device_address_ref" not in row["configuration"]["runtime_configuration"]
-    assert row["configuration"]["runtime_configuration"]["initial_joint_positions_rad"] == [
-        0.0, 0.0, 1.57, 0.0, 0.0, 0.0,
-    ]
+    assert "initial_joint_positions_rad" not in row["configuration"]["runtime_configuration"]
+    initial = {"initial_joint_positions_rad": [0.0, 0.0, 1.57, 0.0, 0.0, 0.0]}
+    assert row["lanes"] == {"isaac": initial, "mock": initial, "real": {}}
     # A new arm is applicable as added: its controlled Stop is filled from the
     # model's deceleration, one limit per arm joint.
     stop = row["target_settings"]["arm"]["controlled_stop"]
@@ -480,6 +488,7 @@ def test_robot_controller_entries_come_from_the_robot_controller_models() -> Non
             "component_id": arm_model,
             "component_profile_id": f"universal_robots.{arm_model}_controller",
             "configuration": {},
+            "lanes": {lane: {} for lane in lanes},
         }
         assert [(m["role"], m["model_id"]) for m in entry["members"]] == [
             ("arm", f"universal_robots.{arm_model}"),
@@ -497,7 +506,13 @@ def test_robot_controller_entries_come_from_the_robot_controller_models() -> Non
 
 def test_sensor_entries_come_from_the_sensor_models() -> None:
     catalog = component_catalog(None)
-    [entry] = [entry for entry in catalog["entries"] if entry["kind"] == "sensor"]
+    sensors = [entry for entry in catalog["entries"] if entry["kind"] == "sensor"]
+    # Example scenarios add their own sensor rows; the models give these two.
+    assert sorted(entry["entryId"] for entry in sensors
+                  if entry["entryId"].startswith("model/")) == [
+        "model/manyforge.occupancy_map", "model/manyforge.pointcloud_source",
+    ]
+    [entry] = [e for e in sensors if e["entryId"] == "model/manyforge.pointcloud_source"]
     assert entry["entryId"] == "model/manyforge.pointcloud_source"
     assert entry["componentId"] == "pointcloud_source"
     assert entry["componentProfileId"] == "manyforge.pointcloud_source"
@@ -595,6 +610,7 @@ def test_owner_less_io_banks_come_from_their_models() -> None:
         "component_profile_id": "manyforge.io_bank_64x64",
         "configuration": {},
         "lane": "mock",
+        "lanes": {"isaac": {}, "mock": {}, "real": {}},
     }]
     # It runs on every lane: Mock and Isaac through the host's Mock I/O.
     assert catalog["componentProfiles"]["manyforge.io_bank_64x64"]["lanes"] == [
@@ -624,7 +640,7 @@ def test_the_assistant_model_is_offered_like_a_sensor(monkeypatch) -> None:
 
     entries = catalog_module._lane_free_entries(sources)
 
-    assert [entry["kind"] for entry in entries] == ["sensor", "assistant"]
+    assert sorted(entry["kind"] for entry in entries) == ["assistant", "sensor", "sensor"]
     entry = entries[-1]
     assert entry["entryId"] == "model/manyforge.assistant"
     assert entry["componentId"] == "assistant"
@@ -673,3 +689,32 @@ def test_the_simulator_of_the_isaac_examples_is_offered_as_a_simulator() -> None
     assert simulators
     assert {entry["kind"] for entry in simulators} == {"simulator"}
     assert {entry["componentProfileId"] for entry in simulators} == {"nvidia.isaac_sim"}
+
+
+def test_the_perception_component_of_the_bin_picking_example_is_offered() -> None:
+    """OD-460: the bin-picking example's perception component is offered as a
+    `perception` entry; its workpiece mesh path is rebased like a model
+    source (absolute without a Draft project, relative to the Draft's)."""
+    catalog = component_catalog(None)
+    perception = [
+        entry for entry in _row_entries(catalog)
+        if any(row.get("configuration", {}).get("runtime_kind") == "perception"
+               for row in entry["components"])
+    ]
+    assert {entry["kind"] for entry in perception} == {"perception"}
+    assert {entry["componentProfileId"] for entry in perception} == {"manyforge.perception"}
+    [entry] = perception
+    [row] = entry["components"]
+    [mesh] = row["configuration"]["runtime_configuration"]["workpiece_model"]["meshes"]
+    uri = mesh["mesh_resource_uri"]
+    expected = (catalog_module._REPOSITORY / "manyforge_example_models/models/giotto_marker"
+                / "giotto_marker_capped.obj")
+    assert uri == str(expected.resolve())
+    project = catalog_module._EXAMPLES / "mock_lite6_bin_pick_parts.scenario"
+    [rebased] = [
+        candidate for candidate in _row_entries(component_catalog(str(project)))
+        if candidate["entryId"] == entry["entryId"]
+    ]
+    assert rebased["components"][0]["configuration"]["runtime_configuration"][
+        "workpiece_model"]["meshes"][0]["mesh_resource_uri"] == (
+        "../../manyforge_example_models/models/giotto_marker/giotto_marker_capped.obj")

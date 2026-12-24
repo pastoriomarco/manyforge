@@ -15,8 +15,12 @@
 #include <manyforge_ros2_control_execution/ros2_transport_resources.hpp>
 
 #include "scene_projection_worker.hpp"
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/time/stuck_drain_wait.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/typed_error.hpp>
+#include <tf2/buffer_core.hpp>
+#include <tf2_ros/transform_listener.hpp>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -26,6 +30,33 @@
 #include <utility>
 
 namespace manyforge::ros2_control_execution {
+
+namespace {
+
+/// The owner's fault for an executor thread's exception (C18): a ManyForge
+/// typed error (e.g. ros_graph_watch_failed from a waitable) is its typed
+/// cause; a ManyForge validator's ProblemError has no code of its own, so
+/// this boundary names it: its typed problem is the fault's own `problem`
+/// (component_action arm, CauseOf); any other exception's what() (rclcpp's,
+/// rcl's, a library's) is its outside text, cut and marked.
+core::ErrorDTO executor_failure(const std::exception &exception) {
+  if (dynamic_cast<const core::TypedError *>(&exception) == nullptr)
+    return core::CauseOf<link::ErrorDetailsComponentActionT>(
+        exception, core::error_codes::kRosTransportExecutorFailed, {});
+  auto fault = core::MakeError(core::error_codes::kRosTransportExecutorFailed,
+                               link::ErrorDetailsComponentActionT{});
+  core::SetCause(fault, core::CauseOf(exception, fault.code, "kernel"));
+  return fault;
+}
+
+/// The owner's fault for a thrown value that is no std::exception.
+core::ErrorDTO executor_failure_non_std() {
+  return core::MakeError(core::error_codes::kRosTransportExecutorFailed,
+                         core::ErrorReason::unknown_non_std_exception,
+                         link::ErrorDetailsComponentActionT{});
+}
+
+}  // namespace
 
 struct Ros2TransportResources::RetirementRecord {
   RetirementRecord(std::shared_ptr<void> value, rclcpp::CallbackGroup::SharedPtr group)
@@ -123,7 +154,8 @@ Ros2TransportResources::Ros2TransportResources(
   rclcpp::ExecutorOptions executor_options;
   executor_options.context = context_;
   // The thread-count argument remains for source compatibility with callers.
-  // Each transport now owns one stock executor thread.
+  // The owner executor uses one stock thread. Optional callback groups
+  // run separately for time-critical traffic and TF.
   (void)executor_thread_count;
   executor_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>(
       executor_options);
@@ -171,6 +203,39 @@ Ros2TransportResources::~Ros2TransportResources() {
   // Final release belongs off the owner: its destructor may have to join it.
   assert(!on_owner_thread() && !on_time_critical_thread());
   (void)quiesce_impl();
+}
+
+std::shared_ptr<tf2::BufferCore> Ros2TransportResources::transform_buffer() {
+  std::shared_ptr<tf2::BufferCore> buffer;
+  invoke_creation([this, &buffer] {
+    const std::lock_guard lock(transform_creation_mutex_);
+    if (!transform_buffer_) {
+      auto created = std::make_shared<tf2::BufferCore>(std::chrono::seconds{10});
+      // A listener's built-in thread uses the default context. Keep the
+      // transport's own context, fault handling and bounded join instead.
+      auto group = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+      auto dynamic = tf2_ros::detail::get_default_transform_listener_sub_options();
+      auto statics = tf2_ros::detail::get_default_transform_listener_static_sub_options();
+      dynamic.callback_group = group;
+      statics.callback_group = group;
+      auto listener = std::make_unique<tf2_ros::TransformListener>(
+          *created, node_, false, tf2_ros::DynamicListenerQoS(), tf2_ros::StaticListenerQoS(),
+          dynamic, statics);
+      rclcpp::ExecutorOptions options;
+      options.context = context_;
+      auto executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>(options);
+      executor->add_callback_group(group, node_->get_node_base_interface());
+      transforms_.executor = std::move(executor);
+      // invoke_creation serializes this with start and owner shutdown.
+      if (started())
+        transforms_.thread = std::thread([this] { run_auxiliary(transforms_, "mf_comp_tf"); });
+      transform_group_ = std::move(group);
+      transform_listener_ = std::move(listener);
+      transform_buffer_ = std::move(created);
+    }
+    buffer = transform_buffer_;
+  });
+  return buffer;
 }
 
 bool Ros2TransportResources::cached_context_valid() const noexcept {
@@ -239,14 +304,14 @@ void Ros2TransportResources::drain_retirements(const bool executors_joined) noex
   // entity of its groups while it waits (rclcpp's wait set acquires
   // ownership for the wait). Remove the group first and destroy the record
   // only after that thread acknowledged a rebuild without it.
-  const bool fence_required = !executors_joined && time_critical_executor_ &&
-      !time_critical_spin_finished_.load(std::memory_order_acquire);
+  const bool fence_required = !executors_joined && time_critical_.executor &&
+      !time_critical_.finished.load(std::memory_order_acquire);
   std::shared_ptr<RetirementRecord> fence;
   while (pending) {
     auto next = std::move(pending->next);
     if (fence_required && pending->time_critical_group) {
       try {
-        time_critical_executor_->remove_callback_group(pending->time_critical_group, true);
+        time_critical_.executor->remove_callback_group(pending->time_critical_group, true);
       } catch (...) {
         // Not associated (or the notify failed): the fence still orders the
         // release after the next acknowledged rebuild, or after join.
@@ -309,7 +374,7 @@ void Ros2TransportResources::enable_time_critical_callbacks() {
   };
   {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (time_critical_executor_) return;
+    if (time_critical_.executor) return;
     refuse_started();
   }
   // Built without the lifecycle lock: no lock is held across these rclcpp
@@ -327,12 +392,12 @@ void Ros2TransportResources::enable_time_critical_callbacks() {
   node_->get_node_waitables_interface()->add_waitable(waitable, group);
   executor->add_callback_group(group, node_->get_node_base_interface());
   std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-  if (time_critical_executor_) return;  // A concurrent enable won; ours is unused.
+  if (time_critical_.executor) return;  // A concurrent enable won; ours is unused.
   refuse_started();
   time_critical_fence_guard_ = std::move(guard);
   time_critical_fence_waitable_ = std::move(waitable);
   time_critical_fence_group_ = std::move(group);
-  time_critical_executor_ = std::move(executor);
+  time_critical_.executor = std::move(executor);
 }
 
 rclcpp::CallbackGroup::SharedPtr
@@ -340,14 +405,14 @@ Ros2TransportResources::create_time_critical_callback_group() {
   std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor;
   {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    executor = time_critical_executor_;
+    executor = time_critical_.executor;
     if (!executor && (started() || starting_ || quiesced_))
       return {};
   }
   if (!executor) {
     enable_time_critical_callbacks();
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    executor = time_critical_executor_;
+    executor = time_critical_.executor;
   }
   // A CallbackGroup and its notify guard condition are not rcl node entities.
   // add_callback_group is safe while the time-critical executor spins: the
@@ -363,60 +428,65 @@ Ros2TransportResources::create_time_critical_callback_group() {
 bool Ros2TransportResources::on_time_critical_thread() {
   // Like on_owner_thread(): an exited thread's id may be reused.
   std::lock_guard<std::mutex> lock(dispatch_mutex_);
-  return !time_critical_spin_finished_.load(std::memory_order_acquire) &&
-         time_critical_thread_id_ != std::thread::id{} &&
-         time_critical_thread_id_ == std::this_thread::get_id();
+  return !time_critical_.finished.load(std::memory_order_acquire) &&
+         time_critical_.id != std::thread::id{} &&
+         time_critical_.id == std::this_thread::get_id();
 }
 
-void Ros2TransportResources::run_time_critical_thread() noexcept {
-  static_cast<void>(::pthread_setname_np(::pthread_self(), "mf_comp_tc"));
+void Ros2TransportResources::run_auxiliary(AuxiliaryExecutor &lane, const char *name) noexcept {
+  static_cast<void>(::pthread_setname_np(::pthread_self(), name));
   {
     std::lock_guard<std::mutex> lock(dispatch_mutex_);
-    time_critical_thread_id_ = std::this_thread::get_id();
+    lane.id = std::this_thread::get_id();
   }
   bool notify_fault = false;
-  const auto fail = [&](const char *text) noexcept {
-    executor_failure_started_.store(true, std::memory_order_release);
+  const auto fail = [&](core::ErrorDTO fault) noexcept {
+    // The typed snapshot first: stop callbacks and woken readers see it.
+    notify_fault = store_executor_fault(std::move(fault));
+    core::NotifyComponentChange();  // the components' transport fault (OD-499 (57) F11)
     (void)executor_failure_source_.request_stop();
     close_dispatch();
-    notify_fault = record_executor_fault(text);
     // The whole owner stops: its owner thread exits through its own path,
-    // releasing any caller waiting for it.
+    // releasing any caller waiting for it. Cancelled before the log line, so
+    // stderr cannot delay it.
     try { executor_->cancel(); } catch (...) {}
+    if (notify_fault) log_executor_fault();
   };
   try {
-    time_critical_executor_->spin();
+    lane.executor->spin();
   } catch (const std::exception &error) {
-    fail(error.what());
+    fail(executor_failure(error));
   } catch (...) {
-    fail("unknown_non_std_exception");
+    fail(executor_failure_non_std());
   }
-  {
-    std::lock_guard<std::mutex> lock(dispatch_mutex_);
-    time_critical_spin_finished_.store(true, std::memory_order_release);
-  }
-  dispatch_cv_.notify_all();
+  // A bounded join must also wait for the observer to finish. During
+  // notification the thread still cannot rebuild or join its own owner.
   if (notify_fault && executor_fault_observer_)
     executor_fault_observer_("ros_transport_executor_failed");
+  {
+    std::lock_guard<std::mutex> lock(dispatch_mutex_);
+    lane.finished.store(true, std::memory_order_release);
+  }
+  dispatch_cv_.notify_all();
 }
 
-bool Ros2TransportResources::stop_time_critical_thread(
+bool Ros2TransportResources::stop_auxiliary(AuxiliaryExecutor &lane,
     std::optional<std::chrono::steady_clock::time_point> deadline) noexcept {
-  if (!time_critical_thread_.joinable()) return true;
+  if (!lane.thread.joinable()) return true;
   // cancel() before spin() has started is overwritten by spin(); repeat it
   // until the thread reports that its spin returned.
   std::unique_lock<std::mutex> lock(dispatch_mutex_);
-  while (!time_critical_spin_finished_.load(std::memory_order_acquire)) {
+  while (!lane.finished.load(std::memory_order_acquire)) {
     lock.unlock();
-    try { time_critical_executor_->cancel(); } catch (...) {}
+    try { lane.executor->cancel(); } catch (...) {}
     lock.lock();
     if (deadline && std::chrono::steady_clock::now() >= *deadline) return false;
-    dispatch_cv_.wait_for(lock, std::chrono::milliseconds(1), [this] {
-      return time_critical_spin_finished_.load(std::memory_order_acquire);
+    dispatch_cv_.wait_for(lock, std::chrono::milliseconds(1), [&lane] {
+      return lane.finished.load(std::memory_order_acquire);
     });
   }
   lock.unlock();
-  time_critical_thread_.join();
+  lane.thread.join();
   return true;
 }
 
@@ -459,23 +529,23 @@ void Ros2TransportResources::start() {
   {
     std::unique_lock<std::mutex> dispatch_lock(dispatch_mutex_);
     if (dispatch_stopping_)
-      throw core::TypedError("component_not_ready", "ROS transport is closing",
-                             {{"reason", "owner_closing"}});
+      throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::owner_closing,
+                                           link::ErrorDetailsComponentActionT{}));
     dispatch_starting_ = true;
     dispatch_cv_.wait(dispatch_lock, [this] {
       return foreign_invocations_ == 0 || dispatch_stopping_;
     });
     if (dispatch_stopping_) {
       dispatch_starting_ = false;
-      throw core::TypedError("component_not_ready", "ROS transport is closing",
-                             {{"reason", "owner_closing"}});
+      throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::owner_closing,
+                                           link::ErrorDetailsComponentActionT{}));
     }
   }
   try {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (quiesced_)
-      throw core::TypedError("component_not_ready", "ROS transport is closing",
-                             {{"reason", "owner_closing"}});
+      throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::owner_closing,
+                                           link::ErrorDetailsComponentActionT{}));
     spin_thread_ = std::thread([this]() {
     static_cast<void>(::pthread_setname_np(::pthread_self(), "mf_comp_owner"));
     {
@@ -486,34 +556,44 @@ void Ros2TransportResources::start() {
     try {
       executor_->spin();
     } catch (const std::exception &error) {
-      executor_failure_started_.store(true, std::memory_order_release);
+      // The typed snapshot first: stop callbacks and woken readers see it.
+      notify_fault = store_executor_fault(executor_failure(error));
+      core::NotifyComponentChange();  // the components' transport fault (OD-499 (57) F11)
       (void)executor_failure_source_.request_stop();
       close_dispatch();
-      notify_fault = record_executor_fault(error.what());
+      if (notify_fault) log_executor_fault();
     } catch (...) {
-      executor_failure_started_.store(true, std::memory_order_release);
+      notify_fault = store_executor_fault(executor_failure_non_std());
+      core::NotifyComponentChange();  // the components' transport fault (OD-499 (57) F11)
       (void)executor_failure_source_.request_stop();
       close_dispatch();
-      notify_fault = record_executor_fault("unknown_non_std_exception");
+      if (notify_fault) log_executor_fault();
     }
-    // The whole owner stops with either thread (best effort here; quiesce
-    // repeats the cancel until the time-critical spin has returned).
-    if (executor_failure_started_.load(std::memory_order_acquire) && time_critical_executor_)
-      try { time_critical_executor_->cancel(); } catch (...) {}
+    // The whole owner stops on failure. Quiesce repeats cancellation
+    // through the spin startup boundary before joining each lane.
+    if (executor_failure_started_.load(std::memory_order_acquire)) {
+      for (auto *lane : {&time_critical_, &transforms_})
+        if (lane->executor)
+          try { lane->executor->cancel(); } catch (...) {}
+    }
     // A notifier failure can be reported by a thread holding a retirement
     // lock. Signal from here instead, before waiting for that notifier and
     // without running stop callbacks under any transport lock.
     if (executor_failure_started_.load(std::memory_order_acquire))
       (void)executor_failure_source_.request_stop();
     close_dispatch();
-    std::optional<std::string> notifier_fault;
+    bool notifier_first = false;
     {
       std::unique_lock<std::mutex> lock(dispatch_mutex_);
       dispatch_cv_.wait(lock, [this] { return notifiers_in_flight_ == 0; });
-      notifier_fault = notifier_fault_;
+      notifier_first = notifier_fault_first_;
     }
-    if (notifier_fault)
-      notify_fault = record_executor_fault(notifier_fault->c_str()) || notify_fault;
+    // A failed notifier stored its typed fault before publishing the
+    // failure; its line and the observer run here, on the owner.
+    if (notifier_first) {
+      log_executor_fault();
+      notify_fault = true;
+    }
     {
       std::lock_guard<std::mutex> lock(dispatch_mutex_);
       dispatch_stopping_ = true;
@@ -553,16 +633,18 @@ void Ros2TransportResources::start() {
   {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (quiesced_)
-      throw core::TypedError("component_not_ready", "ROS transport is closing",
-                             {{"reason", "owner_closing"}});
+      throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::owner_closing,
+                                           link::ErrorDetailsComponentActionT{}));
     if (spin_finished_.load(std::memory_order_acquire)) {
       spin_thread_.join();
       throw std::runtime_error("ROS transport executor exited during startup");
     }
     // OD-66: the time-critical thread starts after the owner thread spins.
     // Retirements drained before it spins are fenced and wait for it.
-    if (time_critical_executor_)
-      time_critical_thread_ = std::thread([this] { run_time_critical_thread(); });
+    if (time_critical_.executor)
+      time_critical_.thread = std::thread([this] { run_auxiliary(time_critical_, "mf_comp_tc"); });
+    if (transforms_.executor)
+      transforms_.thread = std::thread([this] { run_auxiliary(transforms_, "mf_comp_tf"); });
     std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
     started_.store(true, std::memory_order_release);
     dispatch_starting_ = false;
@@ -597,6 +679,8 @@ Ros2TransportResources::record_owner_stall_locked(
   owner_stall_began_ = wait_began;
   std::shared_ptr<const OwnerStallSnapshot> raised = std::move(next_owner_stall_);
   owner_stall_.store(raised, std::memory_order_release);
+  // The stall is the owner's components' fault (OD-499 (57) F11); lock-free.
+  core::NotifyComponentChange();
   return raised;
 }
 
@@ -611,6 +695,7 @@ Ros2TransportResources::end_owner_stall_locked(const bool owner_moved_on,
     return {};
   // Non-null: a waiter is counted only once a stall is current.
   auto ended = owner_stall_.exchange(nullptr, std::memory_order_acq_rel);
+  core::NotifyComponentChange();  // the stall fault clears (OD-499 (57) F11)
   lasted = std::chrono::steady_clock::now() - owner_stall_began_;
   next_owner_stall_ = std::make_shared<OwnerStallSnapshot>();
   next_owner_stall_->owner = owner_name_;
@@ -640,15 +725,13 @@ void Ros2TransportResources::invoke_impl(std::function<void()> work,
   const bool inline_owner = owner_thread_id_ == thread_id && !owner_exited_;
   const bool inline_prestart = prestart_inline_threads_.contains(thread_id);
   if (creation && dispatch_stopping_ && (inline_owner || inline_prestart)) {
-    const bool notifier_failed = notifier_fault_.has_value();
+    const bool notifier_failed = notifier_failed_;
     lock.unlock();
     if (notifier_failed || executor_failure_started_.load(std::memory_order_acquire) ||
         executor_fault())
-      throw core::TypedError("ros_transport_executor_failed",
-                             "ROS transport executor failed; entity was not created");
-    throw core::TypedError("component_not_ready",
-                           "ROS transport is closing; entity was not created",
-                           {{"reason", "owner_closing"}});
+      throw_executor_failed();
+    throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::owner_closing,
+                                           link::ErrorDetailsComponentActionT{}));
   }
   if (inline_owner) {
     auto *const previous_task = active_task_;
@@ -761,7 +844,7 @@ void Ros2TransportResources::invoke_impl(std::function<void()> work,
       wait_for_owner([&] { return owner_exited_; });
   }
   const bool ran = task.ran;
-  const bool notifier_failed = notifier_fault_.has_value();
+  const bool notifier_failed = notifier_failed_;
   // The owner moved on when it ran this task or exited; a creation withdrawn
   // while the owner closes did not see it move on.
   const auto ended = end_observed_stall_locked(ran || owner_exited_);
@@ -774,13 +857,11 @@ void Ros2TransportResources::invoke_impl(std::function<void()> work,
       if (creation && (notifier_failed ||
                        executor_failure_started_.load(std::memory_order_acquire) ||
                        executor_fault()))
-        throw core::TypedError("ros_transport_executor_failed",
-                               "ROS transport executor failed; entity was not created");
+        throw_executor_failed();
       if (creation) {
         if (!retirement_state_->joined.load(std::memory_order_acquire))
-          throw core::TypedError("component_not_ready",
-                                 "ROS transport is closing; entity was not created",
-                                 {{"reason", "owner_closing"}});
+          throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::owner_closing,
+                                           link::ErrorDetailsComponentActionT{}));
         // Serialize post-join creation with post-join finalization.
         std::lock_guard finalizer(retirement_state_->finalizer_mutex);
         task.work();
@@ -803,24 +884,10 @@ bool Ros2TransportResources::trigger_dispatch() noexcept {
     (*dispatch_trigger_)();
   } catch (const std::exception &error) {
     triggered = false;
-    executor_failure_started_.store(true, std::memory_order_release);
-    {
-      std::lock_guard<std::mutex> lock(dispatch_mutex_);
-      if (!notifier_fault_)
-        notifier_fault_ = error.what();
-    }
-    close_dispatch();
-    try { executor_->cancel(); } catch (...) {}
+    fail_from_notifier(executor_failure(error));
   } catch (...) {
     triggered = false;
-    executor_failure_started_.store(true, std::memory_order_release);
-    {
-      std::lock_guard<std::mutex> lock(dispatch_mutex_);
-      if (!notifier_fault_)
-        notifier_fault_ = "unknown_notifier_exception";
-    }
-    close_dispatch();
-    try { executor_->cancel(); } catch (...) {}
+    fail_from_notifier(executor_failure_non_std());
   }
   {
     std::lock_guard<std::mutex> lock(dispatch_mutex_);
@@ -960,9 +1027,17 @@ void Ros2TransportResources::set_executor_fault_observer(
   executor_fault_observer_ = std::move(observer);
 }
 
-std::optional<std::string> Ros2TransportResources::executor_fault() const {
-  std::lock_guard<std::mutex> lock(executor_fault_mutex_);
-  return executor_fault_;
+std::optional<core::ErrorDTO> Ros2TransportResources::executor_fault() const {
+  // Written once (store_executor_fault) and never changed or cleared while
+  // this owner lives: only its address is taken under the lock, and the copy,
+  // which may allocate, is made after unlock (the caller pins the owner).
+  const core::ErrorDTO *fault = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(executor_fault_mutex_);
+    if (executor_fault_) fault = &*executor_fault_;
+  }
+  if (fault == nullptr) return std::nullopt;
+  return *fault;
 }
 
 void Ros2TransportResources::check_rebuild_allowed() {
@@ -973,10 +1048,12 @@ void Ros2TransportResources::check_rebuild_allowed() {
   std::lock_guard<std::mutex> lock(dispatch_mutex_);
   if ((!spin_finished_.load(std::memory_order_acquire) &&
        owner_thread_id_ == std::this_thread::get_id()) ||
-      (!time_critical_spin_finished_.load(std::memory_order_acquire) &&
-       time_critical_thread_id_ == std::this_thread::get_id()))
-    throw core::TypedError("component_not_ready",
-                           "ROS transport cannot rebuild from its owner thread");
+      (!time_critical_.finished.load(std::memory_order_acquire) &&
+       time_critical_.id == std::this_thread::get_id()) ||
+      (!transforms_.finished.load(std::memory_order_acquire) &&
+       transforms_.id == std::this_thread::get_id()))
+    throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::transport_rebuild_on_owner_thread,
+                                           link::ErrorDetailsComponentActionT{}));
 }
 
 void Ros2TransportResources::check_replacement_healthy() {
@@ -985,31 +1062,70 @@ void Ros2TransportResources::check_replacement_healthy() {
   bool dispatch_closed = false;
   {
     std::lock_guard<std::mutex> lock(dispatch_mutex_);
-    notifier_failed = notifier_fault_.has_value();
+    notifier_failed = notifier_failed_;
     dispatch_closed = dispatch_stopping_ || owner_exited_;
   }
   if (notifier_failed || executor_failure_started_.load(std::memory_order_acquire) ||
       executor_fault())
-    throw core::TypedError("ros_transport_executor_failed",
-                           "replacement ROS transport executor failed during preparation");
+    throw_executor_failed();
   if (!started() || quiesced_ || dispatch_closed)
-    throw core::TypedError("component_not_ready",
-                           "replacement ROS transport is not running");
+    throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::transport_replacement_not_running,
+                                           link::ErrorDetailsComponentActionT{}));
 }
 
-bool Ros2TransportResources::record_executor_fault(
-    const char *exception_text) noexcept {
-  (void)std::fprintf(stderr,
-                     "manyforge_fault code=ros_transport_executor_failed "
-                     "exception=%s\n",
-                     exception_text);
-  {
-    std::lock_guard<std::mutex> lock(executor_fault_mutex_);
-    if (executor_fault_)
-      return false;
-    executor_fault_ = exception_text;
+core::ErrorDTO Ros2TransportResources::executor_failure_error(std::string component_id) const {
+  // The recorded fault whole (its typed cause, outside text or reason);
+  // before it is recorded (a failure just started), its code alone.
+  auto error = executor_fault();
+  if (!error)
+    error = core::MakeError(core::error_codes::kRosTransportExecutorFailed,
+                            link::ErrorDetailsComponentActionT{});
+  if (!component_id.empty()) {
+    if (auto *details = error->details.Ascomponent_action()) {
+      details->component_id = std::move(component_id);
+      details->effect = "none";
+    }
   }
+  return std::move(*error);
+}
+
+void Ros2TransportResources::throw_executor_failed() const {
+  throw core::TypedError(executor_failure_error());
+}
+
+bool Ros2TransportResources::store_executor_fault(core::ErrorDTO fault) noexcept {
+  std::lock_guard<std::mutex> lock(executor_fault_mutex_);
+  if (executor_fault_)
+    return false;  // the winner already published the failure
+  executor_fault_ = std::move(fault);
+  // Published with the winner, under the same lock: a reader of either the
+  // flag or the snapshot sees one failure state.
+  executor_failure_started_.store(true, std::memory_order_release);
   return true;
+}
+
+void Ros2TransportResources::log_executor_fault() const noexcept {
+  // Developer-facing: the typed fault whole, its cause included (ErrorJson).
+  if (const auto fault = executor_fault())
+    (void)std::fprintf(stderr,
+                       "manyforge_fault code=ros_transport_executor_failed "
+                       "owner=%s error=%s\n",
+                       owner_name_.c_str(), core::ErrorJson(*fault).c_str());
+}
+
+void Ros2TransportResources::fail_from_notifier(core::ErrorDTO fault) noexcept {
+  // Built by the caller before any lock. The typed snapshot is stored before
+  // the failure is published; the owner thread logs it and runs the
+  // observer (this thread may hold a retirement lock).
+  const bool first = store_executor_fault(std::move(fault));
+  core::NotifyComponentChange();  // the components' transport fault (OD-499 (57) F11)
+  {
+    std::lock_guard<std::mutex> lock(dispatch_mutex_);
+    notifier_failed_ = true;
+    notifier_fault_first_ = notifier_fault_first_ || first;
+  }
+  close_dispatch();
+  try { executor_->cancel(); } catch (...) {}
 }
 
 void Ros2TransportResources::quiesce() noexcept {
@@ -1094,8 +1210,9 @@ bool Ros2TransportResources::quiesce_impl(
           return notifiers_in_flight_ == 0 && foreign_invocations_ == 0;
         })) return false;
   }
-  // OD-66: join the time-critical thread too before any entity is released.
-  if (!stop_time_critical_thread(deadline)) return false;
+  // Join every auxiliary executor before releasing entities or the context.
+  if (!stop_auxiliary(time_critical_, deadline) || !stop_auxiliary(transforms_, deadline))
+    return false;
   // A bounded failure must leave the context alive. Stop any worker still
   // owned here before removing the node or shutting down its private context.
   if (deadline && scene_projection_worker_) {

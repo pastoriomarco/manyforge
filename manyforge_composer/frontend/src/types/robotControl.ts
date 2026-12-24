@@ -1,5 +1,6 @@
 import type { IoSignalBinding, SystemSignalProjection } from '../api/parsers/ioSignals';
 import type { Nanoseconds } from './nanoseconds';
+import type { TypedError } from './components';
 
 export interface SceneRevisionValue {
   scene_id: string;
@@ -182,6 +183,9 @@ export interface TargetStopResponseStage {
   stageId: string;
   stageKind: string;
   commandKind: string;
+  /** The I/O-rule Stop response accepts this stage as the entry (the Core's
+   * rule, published with the chain); the first stage's is the default's. */
+  entry: boolean;
 }
 
 /** `target.command.stop_response`: the Applied qualified Stop chain of one
@@ -559,7 +563,8 @@ export interface OperationObservation {
   progress: number;
   /** The latest Stop event that covered this operation; null when none. */
   stopEventId: number | null;
-  terminalError: string | null;
+  /** The participant's typed terminal error (OperationState participant `terminal_error`: LinkError). */
+  terminalError: TypedError | null;
   /** The participant's payload: a motion, or a capability command (gripper). */
   payloadKind: 'motion' | 'capability_command';
   /** Exact target identity when the owner exposes operation participants. */
@@ -614,7 +619,8 @@ export interface RuntimeScaleControlStatus {
   activeOperationScaleGeneration: number | null;
   effectiveScale: number | null;
   applicationState: RuntimeScaleApplicationState | null;
-  reason: string | null;
+  /** Why the scale is not applied, as the owner's typed error. */
+  reason: TypedError | null;
   groupMembers?: RuntimeScaleControlMember[];
 }
 
@@ -655,4 +661,7 @@ export interface AdmittedTcpSpeed {
 export interface ProgramRunAdmittedSpeeds {
   programRunId: number;
   targets: AdmittedTcpSpeed[];
+  /** The scan stopped at its page limit; History continues below `nextBeforeSequence`. */
+  truncated: boolean;
+  nextBeforeSequence: number | null;
 }

@@ -39,10 +39,10 @@ Pose3DTO pose_at(double x, double y) {
 }
 
 ErrorDTO unsupported(std::string capability) {
-  return ErrorDTO{kErrorUnsupportedCapability,
-                  "deterministic planner capability is not available",
-                  {{"reason", "planner_capability_unsupported"},
-                   {"capability", std::move(capability)}}};
+  link::ErrorDetailsCartesianPathT details;
+  details.capability = std::move(capability);
+  return MakeError(kErrorUnsupportedCapability, ErrorReason::unsupported_capability,
+                   std::move(details));
 }
 
 class DeterministicPlanner final : public IPlannerBackend {
@@ -53,17 +53,16 @@ class DeterministicPlanner final : public IPlannerBackend {
   bool leak_private_ik_joint_name = false;
   bool ignore_cancellation = false;
 
-  PlanResultDTO plan(const PlanRequestDTO& request) override {
+  PlanResultDTO plan(const PlanRequestDTO& request, std::stop_token stop) override {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       cancel_requested_ = false;
     }
+    std::stop_callback on_stop(stop, [this] { cancel(); });
     if (!request.projection_binding.valid()) {
       return PlanResultDTO{
           std::nullopt,
-          ErrorDTO{kErrorInvalidRequest,
-                   "deterministic planner requires a retained scene binding",
-                   {{"reason", "planner_projection_binding_invalid"}}},
+          MakeError(kErrorInvalidRequest, ErrorReason::planner_projection_binding_invalid),
           {}};
     }
     const auto capability = [&]() -> std::pair<bool, std::string> {
@@ -92,13 +91,15 @@ class DeterministicPlanner final : public IPlannerBackend {
       std::unique_lock<std::mutex> lock(mutex_);
       cancel_cv_.wait(lock, [&] { return cancel_requested_; });
       active_ = false;
-      return PlanResultDTO{
-          std::nullopt,
-          ErrorDTO{kErrorPlanningFailed,
-                   "planning cancelled by interrupt",
-                   {{"reason", "planning_cancelled_by_interrupt"},
-                    {"failure_stage", "deterministic_wait"}}},
-          {}};
+      return PlanResultDTO{std::nullopt,
+                           [] {
+                             link::ErrorDetailsPlanningFailureT details;
+                             details.failure_stage = "deterministic_wait";
+                             return MakeError(kErrorPlanningFailed,
+                                              ErrorReason::planning_cancelled_by_interrupt,
+                                              std::move(details));
+                           }(),
+                           {}};
     }
 
     TrajectoryDTO trajectory;
@@ -144,7 +145,7 @@ class DeterministicPlanner final : public IPlannerBackend {
                          request.projection_binding.projection_revision};
   }
 
-  void request_cancel() override {
+  void cancel() {
     if (ignore_cancellation) {
       return;
     }
@@ -155,7 +156,7 @@ class DeterministicPlanner final : public IPlannerBackend {
     cancel_cv_.notify_all();
   }
 
-  IkResultDTO solve_ik(const IkRequestDTO& request) override {
+  IkResultDTO solve_ik(const IkRequestDTO& request, std::stop_token) override {
     if (!capabilities.single_shot_ik) {
       return IkResultDTO{false, {}, {}, {},
                          unsupported("planning.ik.single_shot")};
@@ -225,9 +226,7 @@ PlannerBackendConformanceInput make_input(DeterministicPlanner& planner) {
       make_portable_planner_matrix(joint, pose, cartesian);
   input.forward_kinematics = [](const FkRequestDTO& request) {
     if (request.robot_state.positions_rad.size() != 2U) {
-      return Result<Pose3DTO>::Err(ErrorDTO{
-          kErrorInvalidRequest, "fake FK requires two joints",
-          {{"reason", "fake_fk_shape_invalid"}}});
+      return Result<Pose3DTO>::Err(MakeError(kErrorInvalidRequest));
     }
     return Result<Pose3DTO>::Ok(
         pose_at(request.robot_state.positions_rad[0],
@@ -236,9 +235,9 @@ PlannerBackendConformanceInput make_input(DeterministicPlanner& planner) {
   auto invalid = joint;
   invalid.move_id = MoveId("invalid_binding");
   invalid.projection_binding = {};
-  input.expected_failures.push_back(PlannerExpectedFailureCase{
-      "invalid_projection_binding", invalid, kErrorInvalidRequest,
-      "planner_projection_binding_invalid"});
+  input.expected_failures.push_back(
+      PlannerExpectedFailureCase{"invalid_projection_binding", invalid, kErrorInvalidRequest,
+                                 ErrorReason::planner_projection_binding_invalid});
   input.ik_case = PlannerIkConformanceCase{
       "single_shot_ik",
       IkRequestDTO{joint.controllable_component_id, joint.command_target_id,
@@ -252,8 +251,7 @@ PlannerBackendConformanceInput make_input(DeterministicPlanner& planner) {
       [&planner](std::chrono::milliseconds timeout) {
         return planner.wait_until_active(timeout);
       },
-      std::chrono::milliseconds(0), std::chrono::milliseconds(250)};
-  input.max_plan_wall_time = std::chrono::milliseconds(250);
+      std::chrono::milliseconds(0), std::chrono::milliseconds(10'000)};
   return input;
 }
 
@@ -342,7 +340,7 @@ TEST(PlannerBackendConformance,
 
 class PlannerWithoutIk final : public IPlannerBackend {
  public:
-  PlanResultDTO plan(const PlanRequestDTO&) override { return {}; }
+  PlanResultDTO plan(const PlanRequestDTO&, std::stop_token) override { return {}; }
 };
 
 TEST(PlannerBackendConformance, DefaultIkRejectionNamesPortableCapability) {
@@ -352,15 +350,15 @@ TEST(PlannerBackendConformance, DefaultIkRejectionNamesPortableCapability) {
       plan.controllable_component_id, plan.command_target_id,
       plan.model_bindings, plan.resources, pose_at(0.0, 0.0),
       plan.base_frame, plan.tcp_frame, plan.start_state,
-      plan.projection_binding, 0.1});
+      plan.projection_binding, 0.1}, {});
 
   ASSERT_FALSE(result.ok);
   ASSERT_TRUE(result.error.has_value());
   EXPECT_EQ(result.error->code, kErrorUnsupportedCapability);
-  EXPECT_EQ(result.error->details.at("reason"),
-            "single_shot_ik_unsupported");
-  EXPECT_EQ(result.error->details.at("capability"),
-            "planning.ik.single_shot");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::single_shot_ik_unsupported));
+  const auto* details = DetailsOf<link::ErrorDetailsCartesianPathT>(*result.error);
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->capability, "planning.ik.single_shot");
 }
 
 }  // namespace

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -17,10 +18,14 @@
 #include <vector>
 
 #include <manyforge_core/types/controller_launch_group_drain.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/controller_launch_artifacts.hpp>
+#include <manyforge_roboplan/controller_load_sequence.hpp>
 #include <manyforge_roboplan/controller_robot_description.hpp>
+#include <manyforge_roboplan/ros2_control_component_state.hpp>
 
 namespace manyforge::core {
+class IClock;
 class IScheduler;
 }
 
@@ -57,9 +62,22 @@ struct ControllerLaunchCommand final {
   std::string controller_profile;
   std::string runtime_namespace;
   std::string arm_controller_name;
-  std::optional<std::string> gripper_controller_name;
+  std::vector<std::string> gripper_controller_names;
   std::string frame_prefix;
+  /// The generated controllers, the manager under its configured name.
   std::string controllers_yaml;
+  /// A launch with a controller manager (every ros2_control launch): each
+  /// start names it `controller_manager_occurrence_name` of the component's
+  /// next generation, writes `controllers_yaml` here with that name
+  /// (`write_started_controllers`) and passes it as `controller_manager_name`.
+  /// Not part of `identity`. Empty for a launch without a controller manager.
+  std::filesystem::path started_controllers_file;
+  /// The controllers the execution host loads into this launch's controller
+  /// manager at its first Prepare (OD-488; no spawner processes), in load
+  /// order: the joint state broadcaster (activated), then the arm and
+  /// reset-position writer or the tool's gripper controllers (left inactive).
+  /// Empty for a launch without a controller manager.
+  std::vector<ControllerLoadEntry> controllers;
   /// ros2_control and Isaac launches keep their processes across Apply when their exact
   /// launch identity is unchanged.
   bool keep_across_apply{false};
@@ -87,8 +105,8 @@ enum class ControllerLaunchDecision {
   /// The running process serves exactly this configuration and the lane
   /// keeps it across Apply: keep it.
   kKeep,
-  /// Stop the current process (changed, exited, or a lane that never keeps
-  /// it), then start one.
+  /// Stop the current process (changed, exited, its controller load refused
+  /// or unknown, or a lane that never keeps it), then start one.
   kRestart,
 };
 
@@ -96,6 +114,9 @@ struct ControllerLaunchObservation final {
   std::string identity;
   bool keep_across_apply{false};
   bool running{false};
+  /// Its controller load was refused or its outcome is unknown (kEnded):
+  /// the next Apply restarts the launch (OD-597 (12)).
+  bool load_ended{false};
 };
 
 [[nodiscard]] ControllerLaunchDecision
@@ -115,7 +136,7 @@ struct ControllerLaunchReadinessEvidence final {
   std::optional<bool> joint_sample_available;
   std::optional<std::uint64_t> binding_epoch;
   std::optional<std::int64_t> sample_age_ns;
-  std::string captured_utc;
+  std::int64_t captured_utc_ns{0};
 };
 
 /// Cached once at the first host observation of a launch exit. The time is
@@ -125,7 +146,7 @@ struct ControllerLaunchExitEvidence final {
   std::optional<int> exit_status;
   std::optional<int> signal;
   bool core_dumped{false};
-  std::string observed_utc;
+  std::int64_t observed_utc_ns{0};
   std::string controllable_component_id;
   std::string launch_identity;
   std::string robot_description_sha256;
@@ -148,6 +169,11 @@ struct ControllerLaunchCachedFaultState final {
 [[nodiscard]] std::string DescribeControllerLaunchFault(
     const ControllerLaunchExitEvidence &evidence);
 [[nodiscard]] std::optional<std::string> ProjectControllerLaunchFault(
+    const ControllerLaunchCachedFaultState &state);
+/// The launch's exit as the component's fault carries it (C19, S4): nullopt
+/// while ProjectControllerLaunchFault reports no fault; else the exit's pid,
+/// core dump and digests (empty without observed exit evidence).
+[[nodiscard]] std::optional<Ros2ControlProcessExit> ControllerLaunchProcessExit(
     const ControllerLaunchCachedFaultState &state);
 
 using ControllerLaunchCleanupState = core::ControllerLaunchCleanupState;
@@ -180,29 +206,30 @@ inline constexpr std::size_t kLaunchOutputTailLines = 40U;
 inline constexpr std::size_t kLaunchOutputTailBytes = 4096U;
 
 /// A launch fault's `output_tail` detail from the launch's retained output:
-/// its last `kLaunchOutputTailLines` lines, at most `kLaunchOutputTailBytes`
-/// bytes, starting on a UTF-8 boundary, without trailing line breaks; empty
-/// when nothing is left or the text is not NFC.
-[[nodiscard]] std::string LaunchOutputTailDetail(std::string_view retained);
+/// its last `kLaunchOutputTailLines` lines, at most `ceiling`
+/// bytes. Reserve room in the display for the latest exception if either
+/// bound or the display cut would lose it. Cuts preserve UTF-8 and escapes
+/// and mark omitted output (C19).
+[[nodiscard]] core::ExternalText LaunchOutputTailDetail(
+    std::string_view retained, std::size_t ceiling = kLaunchOutputTailBytes);
+
+/// Keep the last `ceiling` bytes of the output for display, on a character
+/// and escape boundary. Preserve any cut already marked on the input.
+[[nodiscard]] inline core::ExternalText CutOutputTail(
+    const core::ExternalText &tail, const std::size_t ceiling = link::kExternalTextBytes) {
+  const auto kept = link::CutToSuffixCeiling(tail.text, ceiling);
+  core::ExternalText out;
+  out.text = kept.text;
+  out.cut = kept.cut || tail.cut;
+  return out;
+}
 
 /// One started launch process. Its own process group holds the whole
 /// `ros2 launch` tree; stopping signals the group. On parent death the canonical
 /// Mock/Isaac controller launch roles receive SIGINT, other roles SIGTERM
-/// (PR_SET_PDEATHSIG; starts happen on the supervisor's long-lived thread).
-/// A launch settles once every controller spawner it started has exited,
-/// as the launch itself reports each one ("[spawner-N]: process started",
-/// "process has finished cleanly" / "process has died"). Never settled
-/// before its first spawner started. Fed the launch's raw output in chunks.
-class ControllerLaunchSpawnerTracker final {
-public:
-  void observe(std::string_view chunk);
-  [[nodiscard]] bool settled() const noexcept;
-
-private:
-  std::string partial_;
-  std::set<std::string> started_;
-  std::set<std::string> exited_;
-};
+/// (PR_SET_PDEATHSIG; starts happen on the process-wide ChildSpawnThread).
+/// Its controllers are loaded by the execution host (`controller_load`), not
+/// by processes of the launch.
 
 class ControllerLaunchProcess final {
 public:
@@ -215,14 +242,26 @@ public:
   [[nodiscard]] std::chrono::steady_clock::time_point started_at() const noexcept {
     return started_at_;
   }
-  /// See ControllerLaunchSpawnerTracker; read from the launch's own output.
-  [[nodiscard]] bool spawners_settled() const;
+  /// This occurrence's controller load (OD-488): pending until the first
+  /// Prepare of its component loads `command().controllers`. A kept launch
+  /// keeps it; a restart is a new occurrence with a new one.
+  [[nodiscard]] const std::shared_ptr<ControllerLoadState> &controller_load() const noexcept {
+    return controller_load_;
+  }
+  /// The configured command (its `identity`, its restart's command).
   [[nodiscard]] const ControllerLaunchCommand &command() const noexcept {
     return command_;
+  }
+  /// This occurrence's controller manager, `<namespace>/controller_manager_g<N>`:
+  /// its own name, never a predecessor's. Every client of the manager binds
+  /// to it. Empty for a launch without a controller manager.
+  [[nodiscard]] const std::string &controller_manager() const noexcept {
+    return controller_manager_;
   }
   /// Non-blocking: the exit description once the child has exited. The
   /// leader stays unreaped to pin its process-group identity until stop().
   [[nodiscard]] std::optional<std::string> exited();
+  void watch_exit(std::weak_ptr<const std::function<void()>> on_exit);
   [[nodiscard]] std::optional<ControllerLaunchExitEvidence> exit_evidence();
   /// Copies the cache only; never observes exit, captures readiness or cleans up.
   [[nodiscard]] ControllerLaunchCachedFaultState ReadCachedFaultState() const;
@@ -231,7 +270,7 @@ public:
   [[nodiscard]] ControllerLaunchOutputSnapshot output_snapshot() const;
   /// `LaunchOutputTailDetail` of the retained output, built under the
   /// output's own lock without copying the whole tail (memory only).
-  [[nodiscard]] std::string output_tail_detail() const;
+  [[nodiscard]] core::ExternalText output_tail_detail() const;
   /// Whether the retained output contains `text`, searched under the
   /// output's own lock without copying it (memory only).
   [[nodiscard]] bool output_contains(std::string_view text) const;
@@ -252,14 +291,15 @@ public:
 private:
   friend class ControllerLaunchSupervisor;
   struct ForwardingCounters;
-  ControllerLaunchProcess(ControllerLaunchCommand command, int pid,
-                          std::filesystem::path upstream_log_directory,
+  ControllerLaunchProcess(ControllerLaunchCommand command, std::string controller_manager,
+                          int pid, std::filesystem::path upstream_log_directory,
                           std::string context,
                           std::shared_ptr<ForwardingCounters> counters);
   void begin_stop(std::chrono::milliseconds grace) noexcept;
   [[nodiscard]] bool poll_stop() noexcept;
   void append_start_header();
   void observe_exit_locked();
+  void notify_exit_watches();
   /// Complete the one cached readiness attempt outside the evidence lock.
   /// False also covers a concurrent capture still in progress.
   [[nodiscard]] bool capture_exit_readiness(
@@ -270,12 +310,17 @@ private:
   std::shared_ptr<Output> output_;
 
   ControllerLaunchCommand command_;
+  std::string controller_manager_;
+  std::shared_ptr<ControllerLoadState> controller_load_{
+      std::make_shared<ControllerLoadState>(command_.controllable_component_id)};
   int pid_{-1};
   std::chrono::steady_clock::time_point started_at_{std::chrono::steady_clock::now()};
   mutable std::mutex mutex_;
   /// Serializes the exact group retirement/reap without blocking scalar reads.
   std::mutex retirement_mutex_;
   std::optional<std::string> exit_;
+  bool exit_notified_{false};
+  std::vector<std::weak_ptr<const std::function<void()>>> exit_watchers_;
   bool stopping_{false};
   bool unexpected_exit_observed_{false};
   ControllerLaunchCleanupObservation cleanup_;
@@ -289,6 +334,8 @@ private:
   std::optional<std::chrono::steady_clock::time_point> stop_deadline_;
   bool stop_signal_sent_{false};
   bool stop_kill_sent_{false};
+  /// The kill found members still running (not only an exited leader).
+  bool stop_forced_{false};
   bool stop_escalated_{false};
   bool stop_scanned_drained_{false};
   bool stop_complete_{false};
@@ -297,6 +344,9 @@ private:
   std::optional<std::string> fault_reason_;
   bool readiness_capture_started_{false};
   bool readiness_capture_complete_{false};
+  /// The cached readiness its fault source captures at exit (the installed
+  /// handle's); the exit cleanup uses the same one. Guarded by `mutex_`.
+  std::function<ControllerLaunchReadinessEvidence()> exit_readiness_;
   std::string last_incident_id_;
   std::string last_incident_context_;
 };
@@ -319,12 +369,14 @@ public:
   ControllerLaunchSupervisor &
   operator=(const ControllerLaunchSupervisor &) = delete;
 
-  /// Start, keep or restart the component's launch for `command`. The child's
+  /// Start, keep or restart the component's launch for `command`. Each start
+  /// of a launch with a controller manager takes the component's next
+  /// generation (from 1, never reused in this host), writes its started
+  /// controllers file and names the manager by it; a kept launch keeps its
+  /// name. The child's
   /// stdout/stderr enter bounded memory and best-effort tagged host output.
   /// Upstream ROS_LOG_DIR is `artifacts_root/ros`; no bulk file is written
-  /// here. ROS_HOME is the launch's own `artifacts_root/ros-home`, so the
-  /// upstream spawner lock (`$ROS_HOME/locks`) orders only this component's
-  /// spawners, never another component's. The optional context names the existing Apply/request or honest
+  /// here; ROS_HOME is the host's own. The optional context names the existing Apply/request or honest
   /// Bootstrap context. Throws ControllerLaunchProcessError when the launch
   /// cannot be started. A new launch requires a nonempty absolute writable
   /// root, checked before retiring a predecessor. Retain keeps its old root.
@@ -355,9 +407,23 @@ public:
   [[nodiscard]] bool
   retire_exact(const std::shared_ptr<ControllerLaunchProcess> &expected);
 
+  using ExitCleanupCallback = std::function<void(
+      const ControllerLaunchExitEvidence &, const ControllerLaunchOutputSnapshot &)>;
+
+  /// The scheduler and clock of the exit cleanup. Every launch's
+  /// leader exit (its pidfd, watched by the spawner thread) requests its
+  /// cleanup at once; no status read triggers it. Installed by the host when
+  /// its scheduler exists, cleared (null) before that scheduler goes; while
+  /// none is installed an exit requests nothing. The optional callback runs
+  /// on Background with the snapshot at exit, outside the process and supervisor locks.
+  void install_exit_cleanup(std::shared_ptr<core::IScheduler> scheduler,
+                            std::shared_ptr<const core::IClock> clock,
+                            ExitCleanupCallback record = {}) noexcept;
+
   /// Observe an unexpected component leader exit and enqueue at most once on
-  /// the existing Background lane. The host starts that lane before serving
-  /// status. The callback owns only the exact occurrence and copied grace.
+  /// the existing Background lane. Called from the spawner thread when the
+  /// leader's pidfd becomes readable (the exit). The task keeps the exact
+  /// occurrence and copied grace.
   /// Queue failure remains Unknown; this method never restarts or removes it.
   [[nodiscard]] bool request_unexpected_exit_cleanup(
       const std::shared_ptr<ControllerLaunchProcess> &expected,
@@ -405,7 +471,15 @@ public:
 
 private:
   struct Spawner;
+  struct ExitCleanup final {
+    std::shared_ptr<core::IScheduler> scheduler;
+    std::shared_ptr<const core::IClock> clock;
+    ExitCleanupCallback record;
+  };
+  /// The spawner thread: `process`'s leader exited (its pidfd is readable).
+  void exit_observed(const std::shared_ptr<ControllerLaunchProcess> &process) noexcept;
   std::chrono::milliseconds stop_grace_;
+  std::atomic<std::shared_ptr<const ExitCleanup>> exit_cleanup_{};
   std::unique_ptr<Spawner> spawner_;
   mutable std::mutex mutex_;
   struct Slot final {
@@ -415,6 +489,9 @@ private:
   /// O(distinct actually launched IDs): vacant slots keep only two counters,
   /// never a process, generated artifacts or output tail. No silent eviction.
   std::map<std::string, Slot> processes_;
+  /// Per component: its controller-manager starts so far (the last `_g<N>`).
+  /// O(distinct components started with a manager); never reset.
+  std::map<std::string, std::uint64_t> controller_manager_generations_;
   /// Components whose launch is being spawned (outside `mutex_`) and not yet
   /// published. A same-component ensure, observe and counters read, and
   /// host-shutdown/stop_all snapshots wait on `start_done_` until it is
@@ -426,7 +503,8 @@ private:
 
 /// Apply keeper rule for one installed owner. An owner with its own launch
 /// (mock/Isaac controller or simulated PLC) is live only while that exact
-/// process runs and no cleanup was requested; an owner without one is live
+/// process runs, no cleanup was requested and its controller load didn't end
+/// refused or unknown (OD-597 (12)); an owner without one is live
 /// when it needs none (I/O-only) or is a local no-output gripper.
 [[nodiscard]] bool owned_launch_live(ControllerLaunchProcess *process,
                                      bool owns_physical,

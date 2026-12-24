@@ -87,6 +87,18 @@ namespace {
 constexpr std::string_view kZeroDigest =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
+/// Run `call` and assert it refuses with one typed problem at `path` of `kind`.
+template <typename Call>
+void ExpectProblem(Call call, const std::string_view path, const core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a problem at " << path;
+  } catch (const core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind) << error.what();
+  }
+}
+
 struct LogicalSceneRuntimeCoverage final {
   std::vector<core::CapabilityProviderBindingDTO> bindings;
   std::vector<LogicalCapabilityTemplate> capabilities;
@@ -1090,22 +1102,21 @@ TEST(RetainedBundleMaterializer,
       }));
   const std::string changed_configuration =
       canonical_json(injected_controller_configuration);
-  EXPECT_THROW(static_cast<void>(
-                   detail::parse_and_verify_ros2_control_execution_runtime_manifest(
-                       changed_configuration)),
-               RetainedBundleError);
-  EXPECT_THROW(
-      detail::require_ros2_control_execution_runtime_product_matches_retained_bundle(
-          changed_configuration, launch_descriptor, bundle->value(),
-          group.runtime_unit_id),
-      RetainedBundleError);
+  ExpectProblem([&] {
+    static_cast<void>(
+        detail::parse_and_verify_ros2_control_execution_runtime_manifest(changed_configuration));
+  }, "ros2_control_execution_runtime_manifest.configuration", core::ProblemKind::not_allowed);
+  ExpectProblem([&] {
+    detail::require_ros2_control_execution_runtime_product_matches_retained_bundle(
+        changed_configuration, launch_descriptor, bundle->value(), group.runtime_unit_id);
+  }, "ros2_control_execution_runtime_manifest.configuration", core::ProblemKind::not_allowed);
   const std::string changed_liveness = replace_once(
       manifest, "\"heartbeat_period_ns\":250000000",
       "\"heartbeat_period_ns\":250000001");
-  EXPECT_THROW(static_cast<void>(
-                   detail::parse_and_verify_ros2_control_execution_runtime_manifest(
-                       changed_liveness)),
-               RetainedBundleError);
+  ExpectProblem([&] {
+    static_cast<void>(
+        detail::parse_and_verify_ros2_control_execution_runtime_manifest(changed_liveness));
+  }, "ros2_control_execution_runtime_manifest", core::ProblemKind::mismatch);
 
   // Composition may change controller inputs while retaining the same host.
   // The ROS manifest is consequently byte-identical for this runtime unit.
@@ -1306,11 +1317,27 @@ TEST(RetainedBundleMaterializer,
   const auto &unit = bundle->value().cell_graph.runtime_units.front();
   EXPECT_TRUE(detail::ros2_control_execution_runtime_configuration_is_qualified(
       unit.configuration));
-  EXPECT_THROW(
-      static_cast<void>(
-          ros2_control_execution_runtime_contract::require_configuration(
-              *bundle, unit.runtime_unit_id)),
-      RetainedBundleError);
+  ExpectProblem([&] {
+    static_cast<void>(ros2_control_execution_runtime_contract::require_configuration(
+        *bundle, unit.runtime_unit_id));
+  }, "motion_target_limits", core::ProblemKind::mismatch);
+}
+
+// OD-625 follow-up: the run start no longer refuses a robot without its
+// controller profile, so the refusal is earlier: the cell graph identity
+// (prepare_cell_graph_identity, which the fixture runs) reads the required
+// rows of every ROS execution-runtime unit. A motion host with an empty
+// `controller_profiles` is refused there, under the unit's configuration
+// path. Its stream check runs first and refuses the measured-joints stream row
+// that no longer has a profile. No bundle is ever materialized.
+TEST(RetainedBundleMaterializer, Ros2ControlConfigurationRefusesARobotWithoutItsControllerProfile) {
+  ExpectProblem([] {
+    static_cast<void>(test::make_lite6_controllable_retention_fixture(
+        false, false, 1U, {}, false, false, "resource", false, {}, {}, false, false,
+        std::nullopt, test::kLite6ArmTargetId, std::nullopt, std::nullopt, {}, true,
+        "controller_profiles"));
+  }, "$.runtime_units[0].configuration.component_streams[0]",
+     core::ProblemKind::not_allowed);
 }
 
 [[nodiscard]] CanonicalValue authored_fault_stop_profile_rows(
@@ -1423,14 +1450,15 @@ TEST(RetainedBundleMaterializer,
 
 TEST(RetainedBundleMaterializer,
      Ros2ControlConfigurationRejectsInvalidAuthoredFaultStopProfile) {
-  EXPECT_THROW(static_cast<void>(ros2_configuration_with_fault_rows(
-                   authored_fault_stop_profile_rows("unhosted_arm",
-                                                    "spring_back_hold"))),
-               RetainedBundleError);
-  EXPECT_THROW(static_cast<void>(ros2_configuration_with_fault_rows(
-                   authored_fault_stop_profile_rows(
-                       test::kLite6ArmTargetId, "hard_deceleration", true))),
-               RetainedBundleError);
+  ExpectProblem([] {
+    static_cast<void>(ros2_configuration_with_fault_rows(
+        authored_fault_stop_profile_rows("unhosted_arm", "spring_back_hold")));
+  }, "default_fault_stop_profiles[0]", core::ProblemKind::unknown_reference);
+  ExpectProblem([] {
+    static_cast<void>(ros2_configuration_with_fault_rows(
+        authored_fault_stop_profile_rows(test::kLite6ArmTargetId, "hard_deceleration", true)));
+  }, "default_fault_stop_profiles[0].allow_natural_completion_on_short_path",
+     core::ProblemKind::not_allowed);
 }
 
 TEST(RetainedBundleMaterializer,
@@ -1506,10 +1534,10 @@ TEST(RetainedBundleMaterializer,
   const auto changed_liveness = replace_once(
       manifest, "\"heartbeat_period_ns\":250000000",
       "\"heartbeat_period_ns\":250000001");
-  EXPECT_THROW(static_cast<void>(
-      detail::parse_and_verify_ros2_control_execution_runtime_manifest(
-          changed_liveness)),
-      RetainedBundleError);
+  ExpectProblem([&] {
+    static_cast<void>(
+        detail::parse_and_verify_ros2_control_execution_runtime_manifest(changed_liveness));
+  }, "ros2_control_execution_runtime_manifest", core::ProblemKind::mismatch);
   EXPECT_EQ(
       canonical_json(member(parsed_manifest, "configuration")),
       "{}");
@@ -1567,14 +1595,14 @@ TEST(RetainedBundleMaterializer,
   const auto changed_configuration = canonical_json(replace_object_member(
       parsed_manifest, "configuration", CanonicalValue(CanonicalValue::Object{
           {"lane", CanonicalValue("mock")}})));
-  EXPECT_THROW(static_cast<void>(
-      detail::parse_and_verify_ros2_control_execution_runtime_manifest(
-          changed_configuration)), RetainedBundleError);
-  EXPECT_THROW(
-      detail::require_ros2_control_execution_runtime_product_matches_retained_bundle(
-          changed_configuration, launch_descriptor, bundle->value(),
-          group.runtime_unit_id),
-      RetainedBundleError);
+  ExpectProblem([&] {
+    static_cast<void>(
+        detail::parse_and_verify_ros2_control_execution_runtime_manifest(changed_configuration));
+  }, "ros2_control_execution_runtime_manifest.configuration", core::ProblemKind::not_allowed);
+  ExpectProblem([&] {
+    detail::require_ros2_control_execution_runtime_product_matches_retained_bundle(
+        changed_configuration, launch_descriptor, bundle->value(), group.runtime_unit_id);
+  }, "ros2_control_execution_runtime_manifest.configuration", core::ProblemKind::not_allowed);
   EXPECT_NO_THROW(static_cast<void>(
       detail::RetainedBundleReloadAuthority::reload(bundle->canonical_bytes())));
 }
@@ -1953,10 +1981,13 @@ TEST(RetainedBundleMaterializer,
   }};
   for (const auto &mutation : mutations) {
     SCOPED_TRACE(mutation.name);
-    EXPECT_THROW(static_cast<void>(
-                     detail::parse_and_verify_ros2_control_execution_runtime_manifest(
-                         replace_once(manifest, mutation.from, mutation.to))),
-                 RetainedBundleError);
+    const bool api = mutation.name == "API version";
+    ExpectProblem([&] {
+      static_cast<void>(detail::parse_and_verify_ros2_control_execution_runtime_manifest(
+          replace_once(manifest, mutation.from, mutation.to)));
+    }, api ? "ros2_control_execution_runtime_manifest.api_version"
+           : "ros2_control_execution_runtime_manifest",
+       api ? core::ProblemKind::version_unsupported : core::ProblemKind::mismatch);
   }
 
   const auto parsed_manifest =
@@ -1975,10 +2006,11 @@ TEST(RetainedBundleMaterializer,
       detail::runtime_contract_offer_projection(forged_offer.value()));
   // The record is strict and self-consistent, but the added API has no
   // build-qualified semantic owner and cannot become an admissible offer.
-  EXPECT_THROW(static_cast<void>(
-                   detail::parse_and_verify_ros2_control_execution_runtime_manifest(
-                       canonical_json(forged_manifest))),
-               RetainedBundleError);
+  ExpectProblem([&] {
+    static_cast<void>(detail::parse_and_verify_ros2_control_execution_runtime_manifest(
+        canonical_json(forged_manifest)));
+  }, "ros2_control_execution_runtime_manifest.runtime_contract_offer",
+     core::ProblemKind::mismatch);
 
   CanonicalValue::Object injected =
       parse_strict_json_model_yaml(manifest).root().as_object();
@@ -1989,29 +2021,26 @@ TEST(RetainedBundleMaterializer,
                             {"UNQUALIFIED", CanonicalValue("injected")},
                         }));
   injected.emplace_back("socket_path", CanonicalValue("/tmp/discovered"));
-  EXPECT_THROW(static_cast<void>(
-                   detail::parse_and_verify_ros2_control_execution_runtime_manifest(
-                       canonical_json(CanonicalValue(std::move(injected))))),
-               RetainedBundleError);
-  EXPECT_THROW(
-      static_cast<void>(
-          detail::parse_and_verify_ros2_control_execution_runtime_manifest(
-              std::string(detail::kMaxRos2ControlExecutionRuntimeManifestBytes + 1U,
-                          'x'))),
-      RetainedBundleError);
-  EXPECT_THROW(
-      detail::require_ros2_control_execution_runtime_product_matches_retained_bundle(
-          manifest,
-          replace_once(launch_descriptor,
-                       detail::kRos2ControlExecutionRuntimeInstalledTargetId,
-                       "caller_selected_target"),
-          bundle->value(), group.runtime_unit_id),
-      RetainedBundleError);
-  EXPECT_THROW(
-      detail::require_ros2_control_execution_runtime_product_matches_retained_bundle(
-          manifest, launch_descriptor, bundle->value(),
-          core::RuntimeUnitId("different_runtime")),
-      RetainedBundleError);
+  ExpectProblem([&] {
+    static_cast<void>(detail::parse_and_verify_ros2_control_execution_runtime_manifest(
+        canonical_json(CanonicalValue(std::move(injected)))));
+  }, "ros2_control_execution_runtime_manifest", core::ProblemKind::mismatch);
+  ExpectProblem([&] {
+    static_cast<void>(detail::parse_and_verify_ros2_control_execution_runtime_manifest(
+        std::string(detail::kMaxRos2ControlExecutionRuntimeManifestBytes + 1U, 'x')));
+  }, "ros2_control_execution_runtime_manifest", core::ProblemKind::too_large);
+  ExpectProblem([&] {
+    detail::require_ros2_control_execution_runtime_product_matches_retained_bundle(
+        manifest,
+        replace_once(launch_descriptor, detail::kRos2ControlExecutionRuntimeInstalledTargetId,
+                     "caller_selected_target"),
+        bundle->value(), group.runtime_unit_id);
+  }, "artifact_refs[" + std::string(detail::kRos2ControlExecutionRuntimeLaunchDescriptorArtifactRole) + "]",
+     core::ProblemKind::mismatch);
+  ExpectProblem([&] {
+    detail::require_ros2_control_execution_runtime_product_matches_retained_bundle(
+        manifest, launch_descriptor, bundle->value(), core::RuntimeUnitId("different_runtime"));
+  }, "cell_graph.runtime_units[different_runtime]", core::ProblemKind::missing);
 }
 
 TEST(RetainedBundleMaterializer,
@@ -2139,9 +2168,12 @@ TEST(
       }
       EXPECT_THROW((void)detail::parse_and_verify_control_domain_control(bytes),
                    RetainedBundleError);
-      EXPECT_THROW(
-          (void)detail::parse_and_verify_control_domain_control(bytes, &graph),
-          RetainedBundleError);
+      ASSERT_EQ(graph.control_bindings.size(), 1U);
+      const auto &source = graph.control_bindings.front();
+      const std::string source_coordinates =
+          "coordinate_maps[" + source.control_binding_id.value() + "]";
+      ExpectProblem([&] { (void)detail::parse_and_verify_control_domain_control(bytes, &graph); },
+                    source_coordinates, core::ProblemKind::missing);
       auto missing_coordinates = coordinates;
       for (auto &binding : missing_coordinates)
         for (auto &resource : binding.resources)
@@ -2154,18 +2186,21 @@ TEST(
       ASSERT_FALSE(foreign_coordinates.front().resources.empty());
       foreign_coordinates.front().resources.front().resource_id =
           core::ResourceId("foreign.resource");
-      EXPECT_THROW((void)detail::parse_and_verify_control_domain_control(
-                       bytes, &graph, foreign_coordinates),
-                   RetainedBundleError);
+      ExpectProblem([&] {
+        (void)detail::parse_and_verify_control_domain_control(bytes, &graph, foreign_coordinates);
+      }, source_coordinates + ".resources", core::ProblemKind::mismatch);
       auto foreign_model = coordinates;
       ASSERT_FALSE(foreign_model.front().resources.front().coordinates.empty());
       foreign_model.front()
           .resources.front()
           .coordinates.front()
           .model_instance_id = core::ModelInstanceId("foreign.model");
-      EXPECT_THROW((void)detail::parse_and_verify_control_domain_control(
-                       bytes, &graph, foreign_model),
-                   RetainedBundleError);
+      ExpectProblem([&] {
+        (void)detail::parse_and_verify_control_domain_control(bytes, &graph, foreign_model);
+      }, source_coordinates + ".resources[" +
+             foreign_model.front().resources.front().resource_role_id.value() +
+             "].coordinates[foreign.model]",
+         core::ProblemKind::not_allowed);
       auto wrong_domain = graph;
       ASSERT_EQ(wrong_domain.control_domains.size(), 1U);
       wrong_domain.control_domains.front().control_domain_revision =
@@ -2184,9 +2219,14 @@ TEST(
       missing_config.runtime_units.front()
           .configuration["gripper_target_configurations"] =
           core::JsonValueDTO{core::JsonValueDTO::Array{}};
-      EXPECT_THROW((void)detail::parse_and_verify_control_domain_control(
-                       bytes, &missing_config, coordinates),
-                   RetainedBundleError);
+      ExpectProblem([&] {
+        (void)detail::parse_and_verify_control_domain_control(bytes, &missing_config,
+                                                              coordinates);
+      }, "runtime_units[" + missing_config.runtime_units.front().runtime_unit_id.value() +
+             "].configuration.gripper_target_configurations[" +
+             source.controllable_component_id.value() + "/" +
+             source.command_target_id.value() + "]",
+         core::ProblemKind::missing);
       auto position_source = graph;
       auto &rows = std::get<core::JsonValueDTO::Array>(
           position_source.runtime_units.front()

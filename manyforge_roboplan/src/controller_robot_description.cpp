@@ -1,6 +1,7 @@
 #include <manyforge_roboplan/controller_robot_description.hpp>
 
 #include <expat.h>
+#include <manyforge_core/expat_location.hpp>
 
 #include <algorithm>
 #include <climits>
@@ -66,7 +67,8 @@ void stop(ModelScan &scan, std::string message) {
 }
 
 [[nodiscard]] std::size_t current_index(const ModelScan &scan) {
-  return static_cast<std::size_t>(XML_GetCurrentByteIndex(scan.parser));
+  return static_cast<std::size_t>(
+      manyforge::core::expat_byte_index(scan.parser));
 }
 
 void XMLCALL start_element(void *user_data, const XML_Char *name,
@@ -118,7 +120,7 @@ void XMLCALL end_element(void *user_data, const XML_Char *) {
   if (scan.error.has_value()) return;
   const auto index = current_index(scan);
   const auto count = static_cast<std::size_t>(
-      std::max(0, XML_GetCurrentByteCount(scan.parser)));
+      manyforge::core::expat_byte_count(scan.parser));
   if (scan.ros2_control_depth != 0U && scan.depth == scan.ros2_control_depth) {
     // An empty element's end handler reports no bytes of its own; its start
     // tag already ended the element.
@@ -165,8 +167,8 @@ void XMLCALL start_doctype(void *user_data, const XML_Char *, const XML_Char *,
   if (scan.error.has_value()) fail(*scan.error);
   if (status != XML_STATUS_OK) {
     fail(std::string("the model URDF is not well-formed XML (line ") +
-         std::to_string(XML_GetCurrentLineNumber(parser.get())) + ": " +
-         XML_ErrorString(XML_GetErrorCode(parser.get())) + ")");
+         std::to_string(manyforge::core::expat_line_number(parser.get())) +
+         ": " + XML_ErrorString(XML_GetErrorCode(parser.get())) + ")");
   }
   if (!scan.root_end_tag.has_value()) fail("the model has no <robot> end tag");
   scan.parser = nullptr;
@@ -223,23 +225,6 @@ void require_commandable_joint(const ModelScan &model, const std::string &name,
          "' is not finite");
   }
   return value;
-}
-
-void validate_gripper_model_binding(
-    const ModelScan& model, const std::vector<std::string>& arm_joint_names,
-    const MockGripperBinding& gripper) {
-  if (!gripper.source_joint_name.has_value()) {
-    fail("the no-output gripper binding has no model-backed source joint");
-  }
-  const auto& joint = *gripper.source_joint_name;
-  require_commandable_joint(model, joint, "gripper");
-  if (std::find(arm_joint_names.begin(), arm_joint_names.end(), joint) != arm_joint_names.end()) {
-    fail("gripper joint '" + joint + "' is also an arm joint");
-  }
-  if (gripper.projected_initial_position.has_value()) {
-    static_cast<void>(finite_value(*gripper.projected_initial_position, joint,
-                                  "the retained model projection"));
-  }
 }
 
 struct GeneratedJoint final {
@@ -317,7 +302,7 @@ paired_arm_joints(const ModelScan &model,
          std::to_string(arm_joint_names.size()) + " arm joints");
   }
   std::vector<GeneratedJoint> joints;
-  joints.reserve(arm_joint_names.size() + 1U);
+  joints.reserve(arm_joint_names.size());
   for (std::size_t index = 0; index < arm_joint_names.size(); ++index) {
     require_commandable_joint(model, arm_joint_names[index], "arm");
     joints.push_back(GeneratedJoint{
@@ -335,11 +320,11 @@ ros2_control_section(const ModelScan &model,
       lane.joint_command_interfaces.empty()) {
     fail("the component hardware has no name, plugin or joint command interface");
   }
-  const bool model_backed_gripper =
-      lane.gripper.has_value() && lane.gripper->source_joint_name.has_value();
   std::vector<GeneratedJoint> joints;
   if (arm_joint_names.empty()) {
-    if (!model_backed_gripper) {
+    if (std::ranges::none_of(lane.grippers, [](const auto &gripper) {
+          return gripper.source_joint_name.has_value();
+        })) {
       fail("the retained binding names no arm joint or model-backed gripper joint");
     }
     if (!lane.initial_joint_positions_rad.empty()) {
@@ -350,12 +335,25 @@ ros2_control_section(const ModelScan &model,
                                lane.initial_joint_positions_rad, "the deployment",
                                !lane.initial_joint_positions_rad.empty());
   }
-  if (model_backed_gripper) {
-    validate_gripper_model_binding(model, arm_joint_names, *lane.gripper);
-    joints.push_back(GeneratedJoint{*lane.gripper->source_joint_name,
-                                    lane.gripper->projected_initial_position});
-  } else if (lane.gripper.has_value()) {
-    fail("the gripper binding has no model-backed source joint");
+  joints.reserve(joints.size() + lane.grippers.size());
+  std::set<std::string_view> gripper_joint_names;
+  for (const auto &gripper : lane.grippers) {
+    if (!gripper.source_joint_name.has_value()) {
+      fail("the gripper binding has no model-backed source joint");
+    }
+    const auto &joint = *gripper.source_joint_name;
+    require_commandable_joint(model, joint, "gripper");
+    if (std::ranges::find(arm_joint_names, joint) != arm_joint_names.end()) {
+      fail("gripper joint '" + joint + "' is also an arm joint");
+    }
+    if (!gripper_joint_names.insert(joint).second) {
+      fail("the retained binding names gripper joint '" + joint + "' more than once");
+    }
+    if (gripper.projected_initial_position.has_value()) {
+      static_cast<void>(finite_value(*gripper.projected_initial_position, joint,
+                                    "the retained model projection"));
+    }
+    joints.push_back(GeneratedJoint{joint, gripper.projected_initial_position});
   }
   return hardware_section(lane.hardware_component_name, lane.plugin,
                           lane.parameters, joints, lane.joint_command_interfaces);

@@ -257,12 +257,12 @@ void expect_model_unchanged(const std::string &model_text,
 [[nodiscard]] ControllerRobotDescriptionRequest
 mock_request(const std::string &urdf, const std::vector<std::string> &arm,
              std::vector<double> initial,
-             std::optional<MockGripperBinding> gripper = std::nullopt) {
+             std::vector<MockGripperBinding> grippers = {}) {
   return ControllerRobotDescriptionRequest{
       urdf, arm,
       Ros2ControlLane{"ManyForgeMockSystem", "mock_components/GenericSystem",
                       {{"calculate_dynamics", "true"}}, {"position"}, std::move(initial),
-                      std::move(gripper)}};
+                      std::move(grippers)}};
 }
 
 // ---------------------------------------------------------------------------
@@ -272,12 +272,12 @@ TEST(ControllerRobotDescription, MockFormForEveryOfflineModel) {
     SCOPED_TRACE(model.path);
     const auto text = read_repository_file(model.path);
     const auto initial = ramp(model.arm_joints.size());
-    std::optional<MockGripperBinding> gripper;
+    std::vector<MockGripperBinding> grippers;
     if (model.gripper_joint.has_value()) {
-      gripper = MockGripperBinding{model.gripper_joint, 0.0125};
+      grippers.push_back({model.gripper_joint, 0.0125});
     }
     const auto generated = generate_controller_robot_description(
-        mock_request(text, model.arm_joints, initial, gripper));
+        mock_request(text, model.arm_joints, initial, std::move(grippers)));
     expect_model_unchanged(text, generated, "ManyForgeMockSystem",
                            model.source_ros2_control_count);
     std::vector<ExpectedJoint> expected;
@@ -301,7 +301,7 @@ TEST(ControllerRobotDescription, GripperOnlyMockPreservesEveryModelElement) {
     SCOPED_TRACE(model.path);
     const auto text = read_repository_file(model.path);
     const auto generated = generate_controller_robot_description(mock_request(
-        text, {}, {}, MockGripperBinding{model.gripper_joint, 0.0125}));
+        text, {}, {}, {{model.gripper_joint, 0.0125}}));
     expect_model_unchanged(text, generated, "ManyForgeMockSystem",
                            model.source_ros2_control_count);
     expect_hardware(parse(generated).children.back(), "ManyForgeMockSystem",
@@ -345,10 +345,46 @@ constexpr const char *kSynthetic = R"(<?xml version="1.0" encoding="utf-8"?>
 </robot>
 )";
 
+constexpr const char *kMultiTargetTool = R"(<robot name="tool">
+  <link name="base"/>
+  <link name="left_inner"/>
+  <link name="left_outer"/>
+  <link name="right_inner"/>
+  <link name="right_outer"/>
+  <joint name="left_slide" type="prismatic"><parent link="base"/><child link="left_inner"/>
+    <limit lower="0" upper="0.125" effort="5" velocity="0.1"/></joint>
+  <joint name="left_follower" type="prismatic"><parent link="base"/><child link="left_outer"/>
+    <mimic joint="left_slide" multiplier="-1" offset="0"/>
+    <limit lower="-0.125" upper="0" effort="5" velocity="0.1"/></joint>
+  <joint name="right_slide" type="prismatic"><parent link="base"/><child link="right_inner"/>
+    <limit lower="0" upper="0.125" effort="5" velocity="0.1"/></joint>
+  <joint name="right_follower" type="prismatic"><parent link="base"/><child link="right_outer"/>
+    <mimic joint="right_slide" multiplier="-1" offset="0"/>
+    <limit lower="-0.125" upper="0" effort="5" velocity="0.1"/></joint>
+  <ros2_control name="VendorTool" type="system"><hardware><plugin>vendor/Tool</plugin></hardware></ros2_control>
+</robot>
+)";
+
+TEST(ControllerRobotDescription, TwoTargetsKeepTheirOwnSourceJointsAndActivationPositions) {
+  const std::string text = kMultiTargetTool;
+  // The binding orders targets differently from the model's joints.
+  const auto generated = generate_controller_robot_description(mock_request(
+      text, {}, {}, {{"right_slide", 0.0625}, {"left_slide", 0.03125}}));
+  expect_model_unchanged(text, generated, "ManyForgeMockSystem", 1U);
+  const auto output = parse(generated);
+  ASSERT_EQ(output.all("ros2_control").size(), 1U);
+  EXPECT_EQ(output.all("joint").size(), 4U);
+  // The existing mimic joints stay in the model. The hardware has exactly
+  // the two disjoint commandable joints once each, in target order.
+  expect_hardware(output.children.back(), "ManyForgeMockSystem",
+                  "mock_components/GenericSystem", {{"calculate_dynamics", "true"}},
+                  {{"right_slide", 0.0625}, {"left_slide", 0.03125}});
+}
+
 TEST(ControllerRobotDescription, RemovesEveryHardwareBlockAndPassesUnknownContentThrough) {
   const std::string text = kSynthetic;
   const auto generated = generate_controller_robot_description(mock_request(
-      text, {"j1", "j2"}, {0.5, -0.25}, MockGripperBinding{"finger", 0.02}));
+      text, {"j1", "j2"}, {0.5, -0.25}, {{"finger", 0.02}}));
   expect_model_unchanged(text, generated, "ManyForgeMockSystem", 3U);
   EXPECT_EQ(generated.find("ArmHardware"), std::string::npos);
   EXPECT_EQ(generated.find("HandHardware"), std::string::npos);
@@ -391,6 +427,15 @@ void expect_refused(const ControllerRobotDescriptionRequest &request,
   }
 }
 
+TEST(ControllerRobotDescription, MultiTargetBindingsRequireDistinctCommandableJoints) {
+  const std::string text = kMultiTargetTool;
+  expect_refused(mock_request(text, {}, {}, {{"left_slide", 0.03125}, {"left_slide", 0.0625}}),
+                 "names gripper joint 'left_slide' more than once");
+  expect_refused(mock_request(text, {}, {}, {{"left_slide", 0.03125}, {"right_follower", 0.0625}}),
+                 "gripper joint 'right_follower' is a mimic follower");
+  expect_refused(mock_request(text, {}, {}, {{"left_slide", 0.03125}, {std::nullopt, std::nullopt}}),
+                 "gripper binding has no model-backed source joint");
+}
 
 TEST(ControllerRobotDescription, FailsClosedOnInvalidInputs) {
   const std::string text = kSynthetic;
@@ -415,19 +460,19 @@ TEST(ControllerRobotDescription, FailsClosedOnInvalidInputs) {
   expect_refused(mock_request(text, {"finger_mimic"}, {0.0}),
                  "arm joint 'finger_mimic' is a mimic follower");
   expect_refused(mock_request(text, {"j1"}, {0.0},
-                              MockGripperBinding{"finger_mimic", 0.0}),
+                              {{"finger_mimic", 0.0}}),
                  "gripper joint 'finger_mimic' is a mimic follower");
   expect_refused(mock_request(text, {"j1"}, {0.0},
-                              MockGripperBinding{"missing", 0.0}),
+                              {{"missing", 0.0}}),
                  "gripper joint 'missing' is not a joint of the model");
   expect_refused(mock_request(text, {"j1"}, {0.0},
-                              MockGripperBinding{"j1", 0.0}),
+                              {{"j1", 0.0}}),
                  "gripper joint 'j1' is also an arm joint");
   expect_refused(mock_request(text, {"j1"}, {0.0},
-                              MockGripperBinding{"finger", nan}),
+                              {{"finger", nan}}),
                  "initial value for joint 'finger' is not finite");
   expect_refused(mock_request(text, {"j1"}, {0.0},
-                              MockGripperBinding{std::nullopt, std::nullopt}),
+                              {{std::nullopt, std::nullopt}}),
                  "gripper binding has no model-backed source joint");
   expect_refused(
       ControllerRobotDescriptionRequest{
@@ -463,24 +508,23 @@ TEST(ControllerRobotDescription, FailsClosedOnInvalidInputs) {
 TEST(ControllerRobotDescription, GripperOnlyMockRefusesInventedOrInvalidState) {
   const std::string text = kSynthetic;
   expect_refused(mock_request(text, {}, {},
-                             MockGripperBinding{std::nullopt, std::nullopt}),
+                             {{std::nullopt, std::nullopt}}),
                  "names no arm joint");
   expect_refused(mock_request(text, {}, {0.0},
-                             MockGripperBinding{"finger", 0.02}),
+                             {{"finger", 0.02}}),
                  "initial arm positions without an arm binding");
   expect_refused(mock_request(text, {}, {},
-                             MockGripperBinding{"missing", 0.02}),
+                             {{"missing", 0.02}}),
                  "is not a joint of the model");
   expect_refused(mock_request(text, {}, {},
-                             MockGripperBinding{"fixed_tool", 0.02}),
+                             {{"fixed_tool", 0.02}}),
                  "is a fixed joint");
   expect_refused(mock_request(text, {}, {},
-                             MockGripperBinding{"finger_mimic", 0.02}),
+                             {{"finger_mimic", 0.02}}),
                  "is a mimic follower");
   expect_refused(mock_request(
                      text, {}, {},
-                     MockGripperBinding{
-                         "finger", std::numeric_limits<double>::quiet_NaN()}),
+                     {{"finger", std::numeric_limits<double>::quiet_NaN()}}),
                  "is not finite");
 }
 

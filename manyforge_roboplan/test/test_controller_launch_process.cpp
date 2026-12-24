@@ -3,6 +3,8 @@
 #include <manyforge_core/testing/heap_resource_addressed_kernel.hpp>
 #include <manyforge_core/sqlite_operation_journal.hpp>
 #endif
+#include "fake_host_error_history.hpp"
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/time/manual_scheduler.hpp>
 #include <manyforge_roboplan/controller_launch_process.hpp>
 #include <manyforge_roboplan/execution_host_support.hpp>
@@ -81,22 +83,23 @@ mock_artifacts(const std::filesystem::path &directory,
   value.directory = directory / component;
   value.robot_description_file = value.directory / "robot_description.urdf";
   value.controllers_file = value.directory / "controllers.yaml";
+  value.started_controllers_file = value.directory / "started_controllers.yaml";
   value.robot_description_sha256 = description_sha;
   value.controllers_sha256 = "sha256:bb";
-  value.controllers_yaml = "mock_controller:\n  update_rate: 100\n";
   value.runtime_namespace = "/manyforge/" + component;
+  value.controllers_yaml = value.runtime_namespace +
+                           "/controller_manager:\n  ros__parameters:\n    update_rate: 100\n";
   value.arm_controller_name = "lite6_traj_controller";
-  value.gripper_controller_name = "lite_gripper_controller";
+  value.gripper_controller_names = {"lite_gripper_controller"};
   value.frame_prefix = component + "/";
   value.launch_arguments = {
       "robot_description_file:=" + value.robot_description_file.string(),
-      "controllers_file:=" + value.controllers_file.string(),
+      "controllers_file:=" + value.started_controllers_file.string(),
       "runtime_namespace:=" + value.runtime_namespace,
-      "controller_manager_name:=controller_manager",
-      "arm_controller_name:=lite6_traj_controller",
-      "gripper_controller_name:=lite_gripper_controller",
       "frame_prefix:=" + value.frame_prefix,
   };
+  // Each start writes its started controllers file here.
+  if (directory.is_absolute()) std::filesystem::create_directories(value.directory);
   return value;
 }
 
@@ -126,21 +129,131 @@ isaac_artifacts(const std::filesystem::path &directory,
   return row;
 }
 
-// Live 2026-11-01 (dual-arm cell on Orin): a spawner still starting means the
-// launch has not settled; its own exit report settles it, in any chunking.
-TEST(ControllerLaunchSpawnerTracker, SettlesWhenEveryStartedSpawnerHasExited) {
-  ControllerLaunchSpawnerTracker tracker;
-  EXPECT_FALSE(tracker.settled());  // nothing started yet
-  tracker.observe("[INFO] [ros2_control_node-2]: process started with pid [1055]\n"
-                  "[INFO] [spawner-3]: process started with pid [1056]\n[INFO] [spaw");
-  tracker.observe("ner-4]: process started with pid [1057]\n");
-  EXPECT_FALSE(tracker.settled());
-  tracker.observe("[spawner-3] [INFO] [1.0] [spawner_joint_state_broadcaster]: process has "
-                  "finished loading\n");  // a spawner's own log line is no launch event
-  tracker.observe("[INFO] [spawner-3]: process has finished cleanly [pid 1056]\n");
-  EXPECT_FALSE(tracker.settled());
-  tracker.observe("[ERROR] [spawner-4]: process has died [pid 1057, exit code 1]\n");
-  EXPECT_TRUE(tracker.settled());
+using LoadCall = ControllerLoadCall;
+using LoadKind = ControllerLoadCallKind;
+
+// OD-488: per controller its load, then its configure, in entry order; then
+// one switch activating the entries to activate.
+TEST(ControllerLoadSequence, LoadsAndConfiguresEachInOrderThenActivatesInOneSwitch) {
+  ControllerLoadSequence sequence({{"joint_state_broadcaster", true},
+                                   {"arm_controller", false},
+                                   {"reset_writer", false}});
+  const std::vector<LoadCall> expected{
+      {LoadKind::kLoad, {"joint_state_broadcaster"}},
+      {LoadKind::kConfigure, {"joint_state_broadcaster"}},
+      {LoadKind::kLoad, {"arm_controller"}},
+      {LoadKind::kConfigure, {"arm_controller"}},
+      {LoadKind::kLoad, {"reset_writer"}},
+      {LoadKind::kConfigure, {"reset_writer"}},
+      {LoadKind::kActivate, {"joint_state_broadcaster"}},
+  };
+  std::vector<LoadCall> sent;
+  while (const auto next = sequence.Next()) {
+    sent.push_back(*next);
+    EXPECT_FALSE(sequence.complete());
+    sequence.Answered(true);
+  }
+  EXPECT_EQ(sent, expected);
+  EXPECT_TRUE(sequence.complete());
+  EXPECT_FALSE(sequence.refused());
+  sequence.Answered(true);  // nothing left to answer: no effect
+  EXPECT_TRUE(sequence.complete());
+}
+
+TEST(ControllerLoadSequence, NothingToActivateSendsNoSwitch) {
+  ControllerLoadSequence sequence({{"gripper_controller", false}});
+  ASSERT_EQ(sequence.Next(), (LoadCall{LoadKind::kLoad, {"gripper_controller"}}));
+  sequence.Answered(true);
+  ASSERT_EQ(sequence.Next(), (LoadCall{LoadKind::kConfigure, {"gripper_controller"}}));
+  sequence.Answered(true);
+  EXPECT_FALSE(sequence.Next().has_value());
+  EXPECT_TRUE(sequence.complete());
+}
+
+// A refusal ends the sequence: nothing after it is sent, nothing re-sent.
+TEST(ControllerLoadSequence, ARefusalEndsTheSequence) {
+  ControllerLoadSequence sequence({{"joint_state_broadcaster", true}, {"arm_controller", false}});
+  sequence.Answered(true);  // load broadcaster
+  sequence.Answered(true);  // configure broadcaster
+  ASSERT_EQ(sequence.Next(), (LoadCall{LoadKind::kLoad, {"arm_controller"}}));
+  sequence.Answered(false);
+  EXPECT_TRUE(sequence.refused());
+  EXPECT_FALSE(sequence.complete());
+  EXPECT_FALSE(sequence.Next().has_value());
+  sequence.Answered(true);
+  EXPECT_FALSE(sequence.Next().has_value());
+  EXPECT_FALSE(sequence.complete());
+}
+
+TEST(ControllerLoadSequence, AnEmptyLoadIsComplete) {
+  ControllerLoadSequence sequence({});
+  EXPECT_FALSE(sequence.Next().has_value());
+  EXPECT_TRUE(sequence.complete());
+}
+
+// OD-620: one writer (the loading handle); its end is final and once, with
+// its typed cause; every change raises the wake awaiting callers read.
+TEST(ControllerLoadState, ItsEndIsFinalOnceWithItsCauseAndWakesAwaitingCallers) {
+  ControllerLoadState state;
+  EXPECT_EQ(state.load(), ControllerLoad::kPending);
+  EXPECT_EQ(state.cause(), nullptr);
+  auto seen = state.wake().Generation();
+  EXPECT_TRUE(state.Begin());
+  EXPECT_EQ(state.load(), ControllerLoad::kLoading);
+  EXPECT_NE(state.wake().Generation(), seen);
+  seen = state.wake().Generation();
+  state.Finish(false, manyforge::core::MakeError("fault_process_exited"));
+  EXPECT_EQ(state.load(), ControllerLoad::kEnded);
+  EXPECT_NE(state.wake().Generation(), seen);
+  ASSERT_NE(state.cause(), nullptr);
+  EXPECT_EQ(state.cause()->code, "fault_process_exited");
+  state.Finish(true);  // a second end changes nothing
+  EXPECT_FALSE(state.Begin());
+  EXPECT_EQ(state.load(), ControllerLoad::kEnded);
+  EXPECT_EQ(state.cause()->code, "fault_process_exited");
+  ControllerLoadState loaded;
+  loaded.Finish(true);
+  EXPECT_EQ(loaded.load(), ControllerLoad::kLoaded);
+  EXPECT_EQ(loaded.cause(), nullptr);
+}
+
+// The host loads what the launch's spawners loaded before OD-488: the
+// broadcaster active; the arm (else a tool's gripper) and the writer inactive.
+TEST(ControllerLaunchCommand, ItsControllersAreWhatTheHostLoads) {
+  TemporaryRoot root;
+  auto arm = mock_artifacts(root.path());
+  arm.mock_reset_position = MockResetPositionTarget{};
+  arm.mock_reset_position->controller_name = "reset_writer";
+  EXPECT_EQ(ros2_control_launch_command(arm).controllers,
+            (std::vector<ControllerLoadEntry>{{"joint_state_broadcaster", true},
+                                              {"lite6_traj_controller", false},
+                                              {"reset_writer", false}}));
+  auto tool = mock_artifacts(root.path(), "sha256:aa", "lite_gripper");
+  tool.arm_controller_name.clear();
+  EXPECT_EQ(ros2_control_launch_command(tool).controllers,
+            (std::vector<ControllerLoadEntry>{{"joint_state_broadcaster", true},
+                                              {"lite_gripper_controller", false}}));
+  auto process_only = mock_artifacts(root.path(), "sha256:aa", "owner");
+  process_only.arm_controller_name.clear();
+  process_only.gripper_controller_names.clear();
+  EXPECT_EQ(ros2_control_launch_command(process_only).controllers,
+            (std::vector<ControllerLoadEntry>{{"joint_state_broadcaster", true}}));
+}
+
+TEST(ControllerLaunchCommand, AllToolControllersLoadOnceAndContributeToTheIdentity) {
+  TemporaryRoot root;
+  auto tool = mock_artifacts(root.path(), "sha256:aa", "tool");
+  tool.arm_controller_name.clear();
+  tool.gripper_controller_names = {"jaw_1", "jaw_2"};
+  const auto command = ros2_control_launch_command(tool);
+  EXPECT_EQ(command.controllers,
+            (std::vector<ControllerLoadEntry>{{"joint_state_broadcaster", true},
+                                              {"jaw_1", false}, {"jaw_2", false}}));
+  EXPECT_EQ(command.gripper_controller_names, tool.gripper_controller_names);
+  tool.gripper_controller_names.back() = "jaw_3";
+  EXPECT_NE(command.identity, ros2_control_launch_command(tool).identity);
+  tool.gripper_controller_names = {"jaw_1"};
+  EXPECT_NE(command.identity, ros2_control_launch_command(tool).identity);
 }
 
 TEST(ControllerLaunchCommand, MockCommandIsTheTrack2LaunchWithTheArtifactArguments) {
@@ -157,7 +270,7 @@ TEST(ControllerLaunchCommand, MockCommandIsTheTrack2LaunchWithTheArtifactArgumen
   EXPECT_EQ(command.controller_profile, artifacts.controller_profile);
   EXPECT_EQ(command.runtime_namespace, artifacts.runtime_namespace);
   EXPECT_EQ(command.arm_controller_name, artifacts.arm_controller_name);
-  EXPECT_EQ(command.gripper_controller_name, artifacts.gripper_controller_name);
+  EXPECT_EQ(command.gripper_controller_names, artifacts.gripper_controller_names);
   EXPECT_EQ(command.frame_prefix, artifacts.frame_prefix);
   EXPECT_EQ(command.controllers_yaml, artifacts.controllers_yaml);
   EXPECT_TRUE(command.keep_across_apply);
@@ -189,12 +302,11 @@ TEST(ControllerLaunchCommand, MockArgvAndIdentityArePinned) {
             (std::vector<std::string>{
                 "ros2", "launch", "manyforge_ros_bringup", "ros2_control.launch.py",
                 "robot_description_file:=" + directory + "/robot_description.urdf",
-                "controllers_file:=" + directory + "/controllers.yaml",
+                "controllers_file:=" + directory + "/started_controllers.yaml",
                 "runtime_namespace:=/manyforge/dual_lite6",
-                "controller_manager_name:=controller_manager",
-                "arm_controller_name:=lite6_traj_controller",
-                "gripper_controller_name:=lite_gripper_controller",
                 "frame_prefix:=dual_lite6/"}));
+  EXPECT_EQ(command.started_controllers_file,
+            std::filesystem::path(directory) / "started_controllers.yaml");
   EXPECT_EQ(command.identity,
             "ros2_control\ndual_lite6\nlite6_lite_gripper\n/manyforge/dual_lite6\n"
             "lite6_traj_controller\nlite_gripper_controller\ndual_lite6/\n"
@@ -211,18 +323,18 @@ real_artifacts(const std::filesystem::path &directory,
   value.directory = directory / value.controllable_component_id;
   value.robot_description_file = value.directory / "robot_description.urdf";
   value.controllers_file = value.directory / "controllers.yaml";
+  value.started_controllers_file = value.directory / "started_controllers.yaml";
   value.driver_parameters_file = value.directory / "driver_parameters.yaml";
   value.robot_description_sha256 = "sha256:aa";
   value.controllers_sha256 = "sha256:bb";
   value.driver_parameters_sha256 = driver_sha;
   value.runtime_namespace = "/manyforge/real_lite6";
+  value.controllers_yaml = value.runtime_namespace + "/controller_manager:\n";
   value.arm_controller_name = "lite6_traj_controller";
   value.launch_arguments = {
       "robot_description_file:=" + value.robot_description_file.string(),
-      "controllers_file:=" + value.controllers_file.string(),
+      "controllers_file:=" + value.started_controllers_file.string(),
       "runtime_namespace:=" + value.runtime_namespace,
-      "controller_manager_name:=controller_manager",
-      "arm_controller_name:=lite6_traj_controller",
       "hardware_plugin:=uf_robot_hardware/UFRobotSystemHardware",
       "driver_parameters_file:=" + value.driver_parameters_file.string(),
       "hardware_remappings:=/controller_manager/list_controllers="
@@ -263,25 +375,25 @@ TEST(ControllerLaunchCommand, MockCommandFailsClosed) {
   TemporaryRoot root;
   auto isaac = isaac_artifacts(root.path());
   EXPECT_THROW(static_cast<void>(ros2_control_launch_command(isaac)),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   auto empty = mock_artifacts(root.path());
   empty.launch_arguments.clear();
   EXPECT_THROW(static_cast<void>(ros2_control_launch_command(empty)),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   auto repeated = mock_artifacts(root.path());
   repeated.launch_arguments.push_back("frame_prefix:=x/");
   EXPECT_THROW(static_cast<void>(ros2_control_launch_command(repeated)),
-               ControllerLaunchProcessError);
-  // An empty value (e.g. a gripper-less arm's `gripper_controller_name:=`)
+               manyforge::core::ProblemError);
+  // An empty value (e.g. an unprefixed component's `frame_prefix:=`)
   // is never passed: ros2 launch rejects it before the controller starts.
   auto empty_value = mock_artifacts(root.path());
   empty_value.launch_arguments.back() = "frame_prefix:=";
   EXPECT_THROW(static_cast<void>(ros2_control_launch_command(empty_value)),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   auto unhashed = mock_artifacts(root.path());
   unhashed.controllers_sha256.clear();
   EXPECT_THROW(static_cast<void>(ros2_control_launch_command(unhashed)),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
 }
 
 
@@ -330,10 +442,10 @@ TEST(ControllerLaunchCommand, IsaacToolCommandCarriesItsDescriptionAndBridge) {
   }
   EXPECT_NE(direct.identity, command.identity);
   EXPECT_THROW(static_cast<void>(isaac_gripper_launch_command(artifacts, bridge, std::nullopt)),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   EXPECT_THROW(static_cast<void>(isaac_gripper_launch_command(
                    mock_artifacts(first.path()), std::nullopt, std::nullopt)),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
 }
 
 
@@ -784,6 +896,31 @@ private:
   bool reaped_{false};
 };
 
+// An invalid artifacts root is refused before the predecessor is stopped: a
+// replacement that cannot be spawned never ends the running launch.
+TEST(ControllerLaunchSupervisor, AnInvalidArtifactsRootIsRefusedBeforeThePredecessorStops) {
+  FakeLaunch fake;
+  ControllerLaunchSupervisor supervisor(2s);
+  const auto log = fake.root() / "launch.artifacts";
+  const auto first = supervisor.ensure(
+      ros2_control_launch_command(mock_artifacts(fake.root() / "epoch-1")), log);
+  ASSERT_EQ(first.decision, ControllerLaunchDecision::kStart);
+  const auto changed = ros2_control_launch_command(
+      mock_artifacts(fake.root() / "epoch-2", "sha256:changed"));
+  try {
+    static_cast<void>(supervisor.ensure(changed, "relative/artifacts"));
+    FAIL() << "a relative artifacts root was accepted";
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "artifacts_root");
+    EXPECT_EQ(error.problem().problem, manyforge::core::ProblemKind::invalid_value);
+  }
+  EXPECT_FALSE(first.process->exited().has_value());
+  EXPECT_TRUE(alive(first.process->pid()));
+  EXPECT_THROW(static_cast<void>(ControllerLaunchSupervisor::fault_source(nullptr)),
+               manyforge::core::ProblemError);
+  supervisor.stop_all();
+}
+
 TEST(ControllerLaunchSupervisor, StartsKeepsAndRestartsOneLaunchPerComponent) {
   FakeLaunch fake;
   ControllerLaunchSupervisor supervisor(2s);
@@ -798,8 +935,18 @@ TEST(ControllerLaunchSupervisor, StartsKeepsAndRestartsOneLaunchPerComponent) {
     std::istringstream lines(read_file(fake.out(first.process->pid(), ".args")));
     for (std::string line; std::getline(lines, line);) recorded.push_back(line);
   }
-  EXPECT_EQ(recorded, std::vector<std::string>(first_command.argv.begin() + 1,
-                                               first_command.argv.end()));
+  // The started occurrence's manager name is the launch's one added argument.
+  auto expected_argv = std::vector<std::string>(first_command.argv.begin() + 1,
+                                                first_command.argv.end());
+  expected_argv.push_back("controller_manager_name:=controller_manager_g1");
+  EXPECT_EQ(recorded, expected_argv);
+  EXPECT_EQ(first.process->controller_manager(), "/manyforge/dual_lite6/controller_manager_g1");
+  EXPECT_EQ(read_file(first_command.started_controllers_file),
+            "/manyforge/dual_lite6/controller_manager_g1:\n  ros__parameters:\n"
+            "    update_rate: 100\n");
+  // The configured command, its identity without the started name.
+  EXPECT_EQ(first.process->command().argv, first_command.argv);
+  EXPECT_EQ(first_command.identity.find("controller_manager"), std::string::npos);
 
   // Same robot and description at the next activation keeps the process
   // even though the artifacts were written below another epoch.
@@ -809,6 +956,8 @@ TEST(ControllerLaunchSupervisor, StartsKeepsAndRestartsOneLaunchPerComponent) {
   EXPECT_EQ(kept.decision, ControllerLaunchDecision::kKeep);
   EXPECT_EQ(kept.process, first.process);
   EXPECT_TRUE(alive(first.process->pid()));
+  // A kept launch keeps its manager's name.
+  EXPECT_EQ(kept.process->controller_manager(), "/manyforge/dual_lite6/controller_manager_g1");
 
   // A changed description replaces it: the predecessor ends first.
   const auto changed = supervisor.ensure(
@@ -818,20 +967,60 @@ TEST(ControllerLaunchSupervisor, StartsKeepsAndRestartsOneLaunchPerComponent) {
   EXPECT_EQ(changed.decision, ControllerLaunchDecision::kRestart);
   EXPECT_NE(changed.process->pid(), first.process->pid());
   EXPECT_TRUE(first.process->exited().has_value());
+  // Each start has its own manager name, never a predecessor's.
+  EXPECT_EQ(changed.process->controller_manager(), "/manyforge/dual_lite6/controller_manager_g2");
   // An ordered stop is not a component failure.
   EXPECT_FALSE(ControllerLaunchSupervisor::fault_source(first.process)()
                    .has_value());
   ASSERT_TRUE(supervisor.observe("dual_lite6").has_value());
   EXPECT_TRUE(supervisor.observe("dual_lite6")->running);
+  EXPECT_FALSE(supervisor.observe("dual_lite6")->load_ended);
+  EXPECT_TRUE(owned_launch_live(changed.process.get(), true, false));
+
+  // Its controller load refused (or unknown): the unchanged command at the
+  // next Apply restarts it (OD-597 (12)).
+  ASSERT_TRUE(changed.process->controller_load()->Begin());
+  changed.process->controller_load()->Finish(false);
+  EXPECT_TRUE(supervisor.observe("dual_lite6")->load_ended);
+  // Not an Apply keeper: the next Apply rebuilds its component.
+  EXPECT_FALSE(owned_launch_live(changed.process.get(), true, false));
+  const auto relaunched = supervisor.ensure(
+      ros2_control_launch_command(
+          mock_artifacts(fake.root() / "epoch-4", "sha256:changed")),
+      log);
+  EXPECT_EQ(relaunched.decision, ControllerLaunchDecision::kRestart);
+  EXPECT_TRUE(changed.process->exited().has_value());
+  EXPECT_EQ(relaunched.process->controller_load()->load(), ControllerLoad::kPending);
+  EXPECT_EQ(relaunched.process->controller_manager(),
+            "/manyforge/dual_lite6/controller_manager_g3");
+
+  // A driver restart is a start too: the next generation.
+  const auto restarted = supervisor.restart(relaunched.process, "Driver restart");
+  EXPECT_EQ(restarted.process->controller_manager(),
+            "/manyforge/dual_lite6/controller_manager_g4");
+  EXPECT_EQ(restarted.process->command().identity, relaunched.process->command().identity);
 
   supervisor.stop_all();
-  EXPECT_TRUE(changed.process->exited().has_value());
+  EXPECT_TRUE(restarted.process->exited().has_value());
   EXPECT_FALSE(supervisor.observe("dual_lite6").has_value());
+
+  // Removed and started again within this host: the generation goes on.
+  const auto readded = supervisor.ensure(
+      ros2_control_launch_command(mock_artifacts(fake.root() / "epoch-5")), log);
+  EXPECT_EQ(readded.decision, ControllerLaunchDecision::kStart);
+  EXPECT_EQ(readded.process->controller_manager(),
+            "/manyforge/dual_lite6/controller_manager_g5");
+  // Another component counts its own starts.
+  const auto other = supervisor.ensure(
+      ros2_control_launch_command(mock_artifacts(fake.root() / "epoch-5", "sha256:aa", "tool")),
+      log);
+  EXPECT_EQ(other.process->controller_manager(), "/manyforge/tool/controller_manager_g1");
+  supervisor.stop_all();
 }
 
 
 TEST(ControllerLaunchSupervisor,
-     PrivateRosLogEnvironmentFollowsActualOccurrence) {
+     PrivateRosLogEnvironmentFollowsActualOccurrenceAndRosHomeIsTheHosts) {
   FakeLaunch fake;
   const auto inherited_home = std::getenv("ROS_HOME");
   struct RestoreRosHome final {
@@ -862,12 +1051,17 @@ TEST(ControllerLaunchSupervisor,
   ASSERT_TRUE(fake.wait_for(fake.out(first.process->pid(), ".roshome")));
   EXPECT_EQ(read_file(fake.out(first.process->pid(), ".roslog")),
             (first_root / "ros").string());
-  // The launch's own ROS home, below its artifact root; the host's stays.
-  EXPECT_EQ(read_file(fake.out(first.process->pid(), ".roshome")),
-            (first_root / "ros-home").string());
-  EXPECT_TRUE(std::filesystem::is_directory(first_root / "ros-home"));
+  // The host's ROS home (OD-488 (6): no per-launch home without spawners).
+  EXPECT_EQ(read_file(fake.out(first.process->pid(), ".roshome")), shared_home.string());
+  EXPECT_FALSE(std::filesystem::exists(first_root / "ros-home"));
+  // A new occurrence's controllers are not loaded yet; the host loads them.
+  EXPECT_EQ(first.process->controller_load()->load(), ControllerLoad::kPending);
+  ASSERT_TRUE(first.process->controller_load()->Begin());
+  first.process->controller_load()->Finish(true);
   const auto kept = supervisor.ensure(command, second_root);
   EXPECT_EQ(kept.process, first.process);
+  // A kept launch stays loaded across Apply.
+  EXPECT_EQ(kept.process->controller_load()->load(), ControllerLoad::kLoaded);
   EXPECT_FALSE(std::filesystem::exists(second_root));
   EXPECT_TRUE(std::filesystem::is_directory(first_root / "ros"));
   const auto after = std::getenv("ROS_LOG_DIR");
@@ -882,33 +1076,15 @@ TEST(ControllerLaunchSupervisor,
   ASSERT_TRUE(fake.wait_for(fake.out(restarted.process->pid(), ".roshome")));
   EXPECT_EQ(read_file(fake.out(restarted.process->pid(), ".roslog")),
             (second_root / "ros").string());
-  EXPECT_EQ(read_file(fake.out(restarted.process->pid(), ".roshome")),
-            (second_root / "ros-home").string());
+  EXPECT_EQ(read_file(fake.out(restarted.process->pid(), ".roshome")), shared_home.string());
+  // A restart is a new occurrence with its own pending load.
+  EXPECT_NE(restarted.process->controller_load(), first.process->controller_load());
+  EXPECT_EQ(restarted.process->controller_load()->load(), ControllerLoad::kPending);
   ASSERT_NE(std::getenv("ROS_HOME"), nullptr);
   EXPECT_EQ(std::string(std::getenv("ROS_HOME")), shared_home.string());
   EXPECT_TRUE(supervisor.discard_candidate(restarted));
   EXPECT_EQ(first.process->exit_evidence()->upstream_log_directory,
             first_root / "ros");
-}
-
-// Each component's launch has its own ROS home: the upstream spawner lock
-// ($ROS_HOME/locks) of one component never holds up another's spawners.
-TEST(ControllerLaunchSupervisor, EachComponentLaunchHasItsOwnRosHome) {
-  FakeLaunch fake;
-  ControllerLaunchSupervisor supervisor(100ms);
-  const std::vector<std::string> components{"dual_lite6", "dual_ur5e", "robotiq_2f_85"};
-  std::set<std::string> homes;
-  for (const auto &component : components) {
-    const auto root = fake.root() / "artifacts" / component;
-    const auto launched = supervisor.ensure(
-        ros2_control_launch_command(mock_artifacts(fake.root(), "sha256:aa", component)), root);
-    ASSERT_TRUE(fake.wait_for(fake.out(launched.process->pid(), ".roshome"))) << component;
-    const auto home = read_file(fake.out(launched.process->pid(), ".roshome"));
-    EXPECT_EQ(home, (root / "ros-home").string()) << component;
-    homes.insert(home);
-  }
-  EXPECT_EQ(homes.size(), components.size());
-  supervisor.stop_all();
 }
 
 TEST(ControllerLaunchSupervisor,
@@ -918,10 +1094,10 @@ TEST(ControllerLaunchSupervisor,
   const auto command =
       ros2_control_launch_command(mock_artifacts(fake.root()));
   EXPECT_THROW(static_cast<void>(supervisor.ensure(command, {})),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   EXPECT_THROW(
       static_cast<void>(supervisor.ensure(command, "relative-artifacts")),
-      ControllerLaunchProcessError);
+      manyforge::core::ProblemError);
   EXPECT_FALSE(
       supervisor.observe(command.controllable_component_id).has_value());
   EXPECT_FALSE(std::filesystem::exists(fake.root() / "out"));
@@ -936,9 +1112,9 @@ TEST(ControllerLaunchSupervisor,
     file << "a regular file cannot be a writable artifact directory";
   }
   EXPECT_THROW(static_cast<void>(supervisor.ensure(changed, {})),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   EXPECT_THROW(static_cast<void>(supervisor.ensure(changed, blocked)),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   EXPECT_TRUE(alive(original.process->pid()));
   const auto observed = supervisor.observe(command.controllable_component_id);
   ASSERT_TRUE(observed.has_value());
@@ -1059,14 +1235,62 @@ TEST(ControllerLaunchSupervisor, AnExitedLaunchIsAFaultAndIsNeverRestartedByItse
   EXPECT_TRUE(supervisor.observe("dual_lite6")->running);
 }
 
+TEST(ControllerLaunchSupervisor, ALeaderExitWakesItsWatchers) {
+  FakeLaunch fake;
+  ControllerLaunchSupervisor supervisor(2s);
+  const auto started = supervisor.ensure(
+      ros2_control_launch_command(mock_artifacts(fake.root())),
+      fake.root() / "launch.artifacts");
+  ASSERT_TRUE(fake.wait_for(fake.out(started.process->pid(), ".args")));
+  const auto woken = std::make_shared<std::promise<void>>();
+  auto awakened = woken->get_future();
+  const auto watch = std::make_shared<const std::function<void()>>([woken] { woken->set_value(); });
+  started.process->watch_exit(watch);
+  EXPECT_EQ(awakened.wait_for(0s), std::future_status::timeout);
+  ASSERT_EQ(::kill(-started.process->pid(), SIGKILL), 0);
+  ASSERT_EQ(awakened.wait_for(5s), std::future_status::ready);
+  EXPECT_TRUE(started.process->exited().has_value());
+
+  int late = 0;
+  started.process->watch_exit(std::make_shared<const std::function<void()>>([&] { ++late; }));
+  EXPECT_EQ(late, 1);
+}
+
+// OD-663: the launch's PR_SET_PDEATHSIG follows the process-wide spawn thread,
+// not the thread whose ensure started it.
+TEST(ControllerLaunchSupervisor, ALaunchOutlivesTheThreadWhoseEnsureStartedIt) {
+  FakeLaunch fake;
+  ControllerLaunchSupervisor supervisor(2s);
+  std::shared_ptr<ControllerLaunchProcess> process;
+  std::thread starter([&] {
+    process = supervisor
+                  .ensure(ros2_control_launch_command(mock_artifacts(fake.root())),
+                          fake.root() / "launch.artifacts")
+                  .process;
+  });
+  starter.join();
+  ASSERT_NE(process, nullptr);
+  ASSERT_TRUE(fake.wait_for(fake.out(process->pid(), ".args")));
+  // The signal of an ended spawning thread is sent after join returns: give
+  // it time to land.
+  std::this_thread::sleep_for(200ms);
+  EXPECT_FALSE(process->exited().has_value());
+  ASSERT_TRUE(supervisor.observe("dual_lite6").has_value());
+  EXPECT_TRUE(supervisor.observe("dual_lite6")->running);
+}
+
 TEST(ControllerLaunchOutputTail, KeepsTheLastLinesWithinTheByteBoundOnACharacterBoundary) {
-  EXPECT_EQ(LaunchOutputTailDetail(""), "");
-  EXPECT_EQ(LaunchOutputTailDetail("\n \r\n"), "");
-  EXPECT_EQ(LaunchOutputTailDetail("first\nlast line\n\n"), "first\nlast line");
+  EXPECT_EQ(LaunchOutputTailDetail("").text, "");
+  EXPECT_FALSE(LaunchOutputTailDetail("").cut);
+  EXPECT_EQ(LaunchOutputTailDetail("\n \r\n").text, "");
+  EXPECT_EQ(LaunchOutputTailDetail("first\nlast line\n\n").text, "first\nlast line");
+  EXPECT_FALSE(LaunchOutputTailDetail("first\nlast line\n\n").cut);
 
   std::string lines;
   for (int index = 0; index < 50; ++index) lines += "line " + std::to_string(index) + "\n";
-  const auto last_lines = LaunchOutputTailDetail(lines);
+  const auto last_tail = LaunchOutputTailDetail(lines);
+  EXPECT_TRUE(last_tail.cut);
+  const auto &last_lines = last_tail.text;
   EXPECT_EQ(std::count(last_lines.begin(), last_lines.end(), '\n'),
             static_cast<std::ptrdiff_t>(kLaunchOutputTailLines - 1U));
   EXPECT_TRUE(last_lines.starts_with("line 10\n"));
@@ -1075,13 +1299,110 @@ TEST(ControllerLaunchOutputTail, KeepsTheLastLinesWithinTheByteBoundOnACharacter
   // 5000 bytes of two-byte characters: the cut never splits one.
   std::string wide;
   for (int index = 0; index < 2500; ++index) wide += "\xc3\xa9";
-  const auto bounded = LaunchOutputTailDetail(wide);
+  const auto bounded_tail = LaunchOutputTailDetail(wide);
+  EXPECT_TRUE(bounded_tail.cut);
+  const auto &bounded = bounded_tail.text;
   EXPECT_LE(bounded.size(), kLaunchOutputTailBytes);
   EXPECT_GE(bounded.size(), kLaunchOutputTailBytes - 1U);
   EXPECT_EQ(static_cast<unsigned char>(bounded.front()), 0xc3U);
 
-  // Text that is not NFC (a decomposed accent) is left out.
-  EXPECT_EQ(LaunchOutputTailDetail("Cafe\xcc\x81"), "");
+  // OD-552: text that is not NFC is normalized and kept; an invalid byte is
+  // kept as `\xNN`; the front cut never starts inside an escape.
+  EXPECT_EQ(LaunchOutputTailDetail("Cafe\xcc\x81").text, "Caf\xc3\xa9");
+  EXPECT_FALSE(LaunchOutputTailDetail("Cafe\xcc\x81").cut);
+  EXPECT_EQ(LaunchOutputTailDetail("temp \xb0").text, "temp \\xB0");
+  EXPECT_FALSE(LaunchOutputTailDetail("temp \xb0").cut);
+  std::string escapes;
+  for (std::size_t index = 0; index < kLaunchOutputTailBytes; ++index) escapes += "\xff";
+  escapes += "z";  // the byte bound then falls one byte into an escape
+  const auto escaped_tail = LaunchOutputTailDetail(escapes);
+  EXPECT_TRUE(escaped_tail.cut);
+  EXPECT_EQ(escaped_tail.text.size(), kLaunchOutputTailBytes - 3U);
+  EXPECT_TRUE(escaped_tail.text.starts_with("\\xFF"));
+  EXPECT_TRUE(escaped_tail.text.ends_with("\\xFFz"));
+}
+
+TEST(ControllerLaunchOutputTail, DisplayCutPreservesTheExceptionAndMarksTheCut) {
+  const std::string exception = "[assistant_host-1] ModuleNotFoundError: No module named 'fastapi'";
+  const std::string footer =
+      "\n[assistant_host-1] assistant_bridge_exited: returncode=1\n"
+      "[ERROR] [assistant_host-1]: process has died [pid 379, exit code 1, cmd 'assistant_host --ros-args ...']";
+  const std::string traceback = "[assistant_host-1] Traceback (most recent call last):\n[assistant_host-1]   " +
+                                std::string(1500U, 'x') + "\n" + exception + footer;
+  const auto retained = LaunchOutputTailDetail(traceback);
+  ASSERT_FALSE(retained.cut);
+  ASSERT_EQ(retained.text, traceback);
+
+  const auto display = CutOutputTail(retained);
+  EXPECT_TRUE(display.cut);
+  EXPECT_EQ(display.text.size(), manyforge::link::kExternalTextBytes);
+  EXPECT_TRUE(display.text.ends_with(exception + footer));
+  EXPECT_EQ(retained.text, traceback);
+}
+
+TEST(ControllerLaunchOutputTail, ExceptionRespectsTheCallersByteLimit) {
+  const auto output = std::string("Error: driver failed\n") + std::string(2000U, 'x');
+  const auto detail = LaunchOutputTailDetail(output, 64U);
+  EXPECT_TRUE(detail.cut);
+  EXPECT_TRUE(detail.text.starts_with("Error: driver failed\n[... output cut ...]\n"));
+  EXPECT_EQ(detail.text.size(), 64U);
+  EXPECT_EQ(LaunchOutputTailDetail(output, 6U).text, "failed");
+  EXPECT_TRUE(LaunchOutputTailDetail(output, 0U).text.empty());
+}
+
+TEST(ControllerLaunchOutputTail, ExceptionsSurviveNoiseBeyondBothCuts) {
+  const std::string noise = std::string(kLaunchOutputTailBytes + 1U, 'x') + "\nlast output";
+  struct Case {
+    std::string_view output;
+    std::string_view exception;
+  };
+  for (const auto& test : {
+           Case{"Traceback (most recent call last):\n  File \"old.py\", line 1\nValueError: earlier\n"
+                "[assistant_host-1] Traceback (most recent call last):\n"
+                "[assistant_host-1]   File \"bridge.py\", line 26\n"
+                "[assistant_host-1] KeyboardInterrupt\nerror: later incidental diagnostic\n",
+                "[assistant_host-1] KeyboardInterrupt"},
+           Case{"[node-1] terminate called after throwing an instance of 'std::runtime_error'\n"
+                "[node-1]   what():  driver failure\n",
+                "[node-1] terminate called after throwing an instance of 'std::runtime_error'\n"
+                "[node-1]   what():  driver failure"},
+           Case{"Error: earlier\nerror: final diagnostic\n", "error: final diagnostic"},
+           Case{"Error: only diagnostic\n", "Error: only diagnostic"},
+       }) {
+    SCOPED_TRACE(test.output);
+    const auto detail = LaunchOutputTailDetail(std::string(test.output) + noise);
+    EXPECT_TRUE(detail.cut);
+    const auto shown = CutOutputTail(detail);
+    EXPECT_TRUE(shown.cut);
+    EXPECT_LE(shown.text.size(), manyforge::link::kExternalTextBytes);
+    EXPECT_TRUE(shown.text.starts_with(std::string(test.exception) + "\n[... output cut ...]\n"));
+    EXPECT_TRUE(shown.text.ends_with("last output"));
+  }
+}
+
+TEST(ControllerLaunchOutputTail, ExceptionAndMarkerCountTowardTheLineBound) {
+  std::string output = "terminate called after throwing an instance of 'std::runtime_error'\n"
+                       "  what(): driver failure\n";
+  for (int i = 0; i < 80; ++i) output += "noise " + std::to_string(i) + "\n";
+  const auto shown = CutOutputTail(LaunchOutputTailDetail(output));
+  EXPECT_TRUE(shown.cut);
+  EXPECT_TRUE(shown.text.starts_with("terminate called after throwing"));
+  EXPECT_EQ(std::count(shown.text.begin(), shown.text.end(), '\n'), kLaunchOutputTailLines - 1U);
+  EXPECT_TRUE(shown.text.ends_with("noise 79"));
+}
+
+TEST(ControllerLaunchOutputTail, DisplayCutRespectsBoundariesAndExistingCut) {
+  const auto utf8 = LaunchOutputTailDetail("a\xc3\xa9" "end");
+  EXPECT_EQ(CutOutputTail(utf8, 4U).text, "end");
+  EXPECT_TRUE(CutOutputTail(utf8, 4U).cut);
+  const auto escaped = LaunchOutputTailDetail("a\xff" "end");
+  EXPECT_EQ(CutOutputTail(escaped, 6U).text, "end");
+  EXPECT_TRUE(CutOutputTail(escaped, 6U).cut);
+  EXPECT_EQ(CutOutputTail(escaped, 0U).text, "");
+  EXPECT_TRUE(CutOutputTail(escaped, 0U).cut);
+  EXPECT_EQ(CutOutputTail(escaped).text, escaped.text);
+  EXPECT_FALSE(CutOutputTail(escaped).cut);
+  EXPECT_TRUE(CutOutputTail(CutOutputTail(escaped, 6U)).cut);
 }
 
 TEST(ControllerLaunchSupervisor, StartHeaderBoundsDisplayButRetainsFullLaunchIdentity) {
@@ -1178,8 +1499,7 @@ TEST(ControllerLaunchSupervisor,
   EXPECT_FALSE(evidence->exit_status.has_value());
   EXPECT_EQ(evidence->signal, 9);
   EXPECT_FALSE(evidence->core_dumped);
-  EXPECT_FALSE(evidence->observed_utc.empty());
-  EXPECT_EQ(evidence->observed_utc.back(), 'Z');
+  EXPECT_GT(evidence->observed_utc_ns, 0);
   EXPECT_EQ(evidence->controllable_component_id, "dual_lite6");
   EXPECT_EQ(evidence->launch_identity, command.identity);
   EXPECT_EQ(evidence->robot_description_sha256,
@@ -1198,8 +1518,7 @@ TEST(ControllerLaunchSupervisor,
   EXPECT_EQ(evidence->readiness->joint_sample_available, true);
   EXPECT_EQ(evidence->readiness->binding_epoch, 17U);
   EXPECT_EQ(evidence->readiness->sample_age_ns, 1234);
-  EXPECT_FALSE(evidence->readiness->captured_utc.empty());
-  EXPECT_EQ(evidence->readiness->captured_utc.back(), 'Z');
+  EXPECT_GT(evidence->readiness->captured_utc_ns, 0);
   started.process->update_request_context("apply_id=apply.later");
   readiness.arm_controller_active = false;
   EXPECT_EQ(fault(), reason);
@@ -1208,10 +1527,10 @@ TEST(ControllerLaunchSupervisor,
             evidence->request_context);
   EXPECT_EQ(started.process->exit_evidence()->readiness->arm_controller_active,
             true);
-  EXPECT_EQ(started.process->exit_evidence()->readiness->captured_utc,
-            evidence->readiness->captured_utc);
-  EXPECT_EQ(started.process->exit_evidence()->observed_utc,
-            evidence->observed_utc);
+  EXPECT_EQ(started.process->exit_evidence()->readiness->captured_utc_ns,
+            evidence->readiness->captured_utc_ns);
+  EXPECT_EQ(started.process->exit_evidence()->observed_utc_ns,
+            evidence->observed_utc_ns);
 
   EXPECT_TRUE(started.process->append_incident_correlation(
       "cclc.incident.7", "apply_id=apply.7", *reason));
@@ -1337,8 +1656,10 @@ TEST(ControllerLaunchSupervisor, MemoryOutputCapsRecentLinesAndRawBytes) {
   EXPECT_NE(lines.tail.find("existing.cclc.2099"), std::string::npos);
   EXPECT_EQ(lines.tail.find("existing.cclc.0\""), std::string::npos);
   // A launch fault's detail is the end of the same retained output.
-  const auto detail = started.process->output_tail_detail();
-  EXPECT_EQ(detail, LaunchOutputTailDetail(lines.tail));
+  const auto detail_tail = started.process->output_tail_detail();
+  EXPECT_EQ(detail_tail.text, LaunchOutputTailDetail(lines.tail).text);
+  EXPECT_EQ(detail_tail.cut, LaunchOutputTailDetail(lines.tail).cut);
+  const auto &detail = detail_tail.text;
   EXPECT_LE(detail.size(), kLaunchOutputTailBytes);
   EXPECT_NE(detail.find("existing.cclc.2099"), std::string::npos);
   // A fault's search covers the whole retained output, beyond the detail.
@@ -1821,7 +2142,7 @@ TEST(ControllerLaunchSupervisor, HostShutdownSignalsAllGroups) {
   EXPECT_TRUE(alive(first.process->pid()));
   EXPECT_THROW(static_cast<void>(
                    supervisor.ensure(a, fake.root() / "refused-artifacts")),
-               ControllerLaunchProcessError);
+               manyforge::core::TypedError);
   {
     std::ofstream release(fake.root() / "release");
     release << "release";
@@ -2009,7 +2330,7 @@ TEST(ControllerLaunchSupervisor, PureFaultProjectionDoesNotObserveOrCacheExit) {
     EXPECT_FALSE(cache.fault_reason);
     ASSERT_TRUE(cache.exit_evidence);
     EXPECT_FALSE(cache.exit_evidence->readiness);
-    EXPECT_EQ(cache.exit_evidence->observed_utc, evidence->observed_utc);
+    EXPECT_EQ(cache.exit_evidence->observed_utc_ns, evidence->observed_utc_ns);
     EXPECT_EQ(cache.exit_evidence->pid, evidence->pid);
     EXPECT_EQ(cache.stopping, before.stopping);
     EXPECT_EQ(cache.unexpected_exit_observed, before.unexpected_exit_observed);
@@ -2043,6 +2364,26 @@ TEST(ControllerLaunchFaultProjection, RetainsControlledStopSuppression) {
   cache.fault_reason.reset();
   EXPECT_EQ(ProjectControllerLaunchFault(cache), DescribeControllerLaunchFault(evidence));
   EXPECT_FALSE(cache.fault_reason);
+}
+
+// S4 (C19): the exit's pid, signal, core dump and digests reach the fault typed,
+// only while the launch reports a fault.
+TEST(ControllerLaunchFaultProjection, TheExitCarriesItsTypedDetails) {
+  ControllerLaunchExitEvidence evidence;
+  evidence.pid = 4242;
+  evidence.core_dumped = true;
+  evidence.robot_description_sha256 = "description.sha";
+  evidence.controllers_sha256 = "controllers.sha";
+  evidence.signal = 11;
+  ControllerLaunchCachedFaultState cache{true, false, evidence, std::nullopt};
+  EXPECT_FALSE(ControllerLaunchProcessExit(cache));  // a controlled stop
+  cache.unexpected_exit_observed = true;
+  EXPECT_EQ(ControllerLaunchProcessExit(cache),
+            std::optional(Ros2ControlProcessExit{4242, true, "description.sha", "controllers.sha",
+                                                 std::nullopt, 11}));
+  cache.exit_evidence.reset();
+  cache.fault_reason = "retained fault";
+  EXPECT_EQ(ControllerLaunchProcessExit(cache), std::optional(Ros2ControlProcessExit{}));
 }
 
 TEST(ControllerLaunchSupervisor,
@@ -2205,9 +2546,9 @@ private:
         latest_[component] = ensured.process;
         returned_.insert(ensured.process);
       }
-    } catch (const ControllerLaunchProcessError &error) {
-      if (std::string(error.what()).find("closed for host shutdown") !=
-              std::string::npos &&
+    } catch (const manyforge::core::TypedError &error) {
+      if (error.error().code == "component_not_ready" &&
+          manyforge::core::HasReason(error.error(), manyforge::core::ErrorReason::owner_closing) &&
           shutdown_begun.load())
         ++refused;
       else
@@ -2301,7 +2642,7 @@ TEST(ControllerLaunchSupervisor,
   EXPECT_EQ(mix.accepted_after_shutdown.load(), 0);
   EXPECT_THROW(static_cast<void>(supervisor.ensure(
                    mix.command("mix_a", 1), mix.artifacts("mix_a"))),
-               ControllerLaunchProcessError);
+               manyforge::core::TypedError);
   // One tracked launch per component in the cut.
   std::set<std::string> cut_components;
   for (const auto &process : snapshot)
@@ -2596,11 +2937,19 @@ TEST(ControllerLaunchSupervisor, StoppedNodeDrainsAfterTheKill) {
   ASSERT_TRUE(fake.wait_for(fake.out(started.process->pid(), ".args")));
   GroupChild hung(started.process->pid());
   ASSERT_TRUE(hung.stop());
+  testing_support::ScopedHostErrorHistory history;
   started.process->stop(200ms);
   const auto cleanup = started.process->cleanup_observation();
   EXPECT_EQ(cleanup.state, ControllerLaunchCleanupState::kDrained);
   EXPECT_TRUE(cleanup.receipt.has_value());
   EXPECT_TRUE(hung.reap_killed());
+  // The kill is reported once, with its process group.
+  started.process->stop(200ms);
+  ASSERT_EQ(history->count(HostErrorReport::Kind::kOccurred, "component_process_killed"), 1U);
+  const auto reports = history->reports();
+  const auto *details = reports.front().error.details.Ashost_event();
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->pid, started.process->pid());
 }
 
 TEST(ControllerLaunchSupervisor, LostLeaderOwnershipNeverSignalsItsOldGroup) {
@@ -2623,8 +2972,8 @@ TEST(ControllerLaunchSupervisor, LostLeaderOwnershipNeverSignalsItsOldGroup) {
             started.process->pid());
   EXPECT_TRUE(supervisor.discard_candidate(started));
   EXPECT_TRUE(group_child.running());
-  EXPECT_EQ(started.process->exit_evidence()->observed_utc,
-            evidence->observed_utc);
+  EXPECT_EQ(started.process->exit_evidence()->observed_utc_ns,
+            evidence->observed_utc_ns);
   started.process->stop(0ms);
   EXPECT_TRUE(group_child.running());
   // GroupChild's test-owned destructor performs explicit probe cleanup.
@@ -2667,7 +3016,7 @@ TEST(ControllerLaunchSupervisor, AMissingLauncherFailsTheActivation) {
   EXPECT_THROW(static_cast<void>(supervisor.ensure(
                    ros2_control_launch_command(mock_artifacts(root.path())),
                    root.path() / "launch.artifacts")),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   ::setenv("PATH", previous.c_str(), 1);
   EXPECT_FALSE(supervisor.observe("dual_lite6").has_value());
 }
@@ -2782,12 +3131,12 @@ TEST(ControllerLaunchSupervisor,
   EXPECT_EQ(cleaned.receipt->controllable_component_id,
             command.controllable_component_id);
   EXPECT_EQ(cleaned.receipt->launch_identity, command.identity);
-  EXPECT_FALSE(cleaned.receipt->observed_utc.empty());
+  EXPECT_GT(cleaned.receipt->observed_utc_ns, 0);
   EXPECT_TRUE(child.reap_signal(SIGINT));
   EXPECT_TRUE(alive(peer.process->pid()));
   EXPECT_EQ(fault(), first_fault);
-  EXPECT_EQ(crashed.process->exit_evidence()->observed_utc,
-            first_exit->observed_utc);
+  EXPECT_EQ(crashed.process->exit_evidence()->observed_utc_ns,
+            first_exit->observed_utc_ns);
   EXPECT_EQ(crashed.process->exit_evidence()->signal,
             std::optional<int>(SIGKILL));
   EXPECT_FALSE(supervisor.request_unexpected_exit_cleanup(crashed.process,
@@ -2799,6 +3148,137 @@ TEST(ControllerLaunchSupervisor,
             ControllerLaunchCleanupState::kNotRequested);
   EXPECT_FALSE(successor.process->cleanup_observation().receipt);
   EXPECT_TRUE(alive(successor.process->pid()));
+}
+
+TEST(ControllerLaunchSupervisor, HistoryReceivesOutputBeforeEitherDisplayLimit) {
+  FakeLaunch fake;
+  const std::string traceback = "Traceback start\n" + std::string(6000U, 'x') +
+                                "\nModuleNotFoundError: missing bridge dependency";
+  {
+    std::ofstream script(fake.root() / "bin" / "ros2");
+    script << "#!/bin/sh\nprintf '%s\\n' '" << traceback << "' >&2\nexit 1\n";
+  }
+  const auto scheduler = std::make_shared<SimpleScheduler>();
+  const auto clock = std::make_shared<WallClock>();
+  ControllerLaunchSupervisor supervisor(2s);
+  using Evidence = std::pair<ControllerLaunchExitEvidence, ControllerLaunchOutputSnapshot>;
+  const auto recorded = std::make_shared<std::promise<Evidence>>();
+  auto record = recorded->get_future();
+  supervisor.install_exit_cleanup(
+      scheduler, clock, [recorded](const ControllerLaunchExitEvidence &exit,
+                                   const ControllerLaunchOutputSnapshot &output) {
+        recorded->set_value({exit, output});
+      });
+  const auto launched = supervisor.ensure(
+      ros2_control_launch_command(mock_artifacts(fake.root())), fake.root() / "exit.artifacts");
+  ASSERT_EQ(record.wait_for(5s), std::future_status::ready);
+  const auto [exit, output] = record.get();
+  EXPECT_EQ(exit.pid, launched.process->pid());
+  EXPECT_EQ(exit.controllable_component_id, launched.process->command().controllable_component_id);
+  EXPECT_EQ(exit.exit_status, std::optional<int>(1));
+  EXPECT_NE(output.tail.find("Traceback start"), std::string::npos);
+  EXPECT_NE(output.tail.find("ModuleNotFoundError: missing bridge dependency"), std::string::npos);
+  EXPECT_FALSE(output.truncated);
+  EXPECT_FALSE(supervisor.request_unexpected_exit_cleanup(launched.process, *scheduler, clock->now()));
+  supervisor.install_exit_cleanup(nullptr, nullptr);
+}
+
+TEST(ControllerLaunchSupervisor, HistoryRecordsExitWhileAnEscapedGrandchildHoldsThePipe) {
+  FakeLaunch fake;
+  const auto writer_pid = fake.root() / "writer.pid";
+  const auto release = fake.root() / "release";
+  int previous_subreaper = 0;
+  ASSERT_EQ(::prctl(PR_GET_CHILD_SUBREAPER, &previous_subreaper), 0);
+  ASSERT_EQ(::prctl(PR_SET_CHILD_SUBREAPER, 1), 0);
+  struct WriterCleanup final {
+    std::filesystem::path pid_file;
+    std::filesystem::path release;
+    int previous_subreaper;
+    ~WriterCleanup() {
+      std::ofstream{release};
+      int pid = -1;
+      std::ifstream(pid_file) >> pid;
+      if (pid > 0) {
+        int status = 0;
+        // The supervisor has released the launch leader by now. Always reap
+        // its escaped child, including when a fatal assertion skipped release.
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      }
+      ::prctl(PR_SET_CHILD_SUBREAPER, previous_subreaper);
+    }
+  } writer_cleanup{writer_pid, release, previous_subreaper};
+  {
+    std::ofstream script(fake.root() / "bin" / "ros2");
+    script << R"sh(#!/bin/sh
+setsid /bin/sh -c '
+    printf "%s\n" "$$" > "$1/writer.pid"
+    while [ ! -e "$1/release" ]; do sleep 0.01; done
+    printf "%s\n" "after-leader-exit" >&2
+' writer "$1" &
+while [ ! -s "$1/writer.pid" ]; do sleep 0.01; done
+printf '%s\n' 'before-leader-exit' >&2
+exit 17
+)sh";
+  }
+  const auto scheduler = std::make_shared<SimpleScheduler>();
+  const auto clock = std::make_shared<WallClock>();
+  ControllerLaunchSupervisor supervisor(2s);
+  using Evidence = std::pair<ControllerLaunchExitEvidence, ControllerLaunchOutputSnapshot>;
+  const auto captured = std::make_shared<std::promise<Evidence>>();
+  auto record = captured->get_future();
+  supervisor.install_exit_cleanup(
+      scheduler, clock, [captured](const ControllerLaunchExitEvidence &exit,
+                                   const ControllerLaunchOutputSnapshot &output) {
+        captured->set_value({exit, output});
+      });
+  auto command = ros2_control_launch_command(mock_artifacts(fake.root()));
+  command.argv = {"ros2", fake.root().string()};
+  const auto launched = supervisor.ensure(command, fake.root() / "exit.artifacts");
+  ASSERT_EQ(record.wait_for(5s), std::future_status::ready);
+  int pid = -1;
+  ASSERT_TRUE(static_cast<bool>(std::ifstream(writer_pid) >> pid));
+  ASSERT_GT(pid, 0);
+  ASSERT_EQ(::getpgid(pid), pid);
+  ASSERT_FALSE(std::filesystem::exists(release));
+  const auto [exit, output] = record.get();
+  EXPECT_EQ(exit.pid, launched.process->pid());
+  EXPECT_EQ(exit.exit_status, std::optional<int>(17));
+  EXPECT_NE(output.tail.find("before-leader-exit\n"), std::string::npos);
+
+  std::ofstream{release};
+  for (int attempt = 0; attempt < 200 &&
+                        !launched.process->output_contains("after-leader-exit\n"); ++attempt)
+    std::this_thread::sleep_for(10ms);
+  EXPECT_TRUE(launched.process->output_contains("after-leader-exit\n"));
+  EXPECT_EQ(output.tail.find("after-leader-exit"), std::string::npos);
+}
+
+// OD-470 (bh): a launch leader's unexpected exit is cleaned up at the exit
+// itself (its pidfd wakes the supervisor's spawner thread), with no status
+// read and no other call: reading status causes no effect.
+TEST(ControllerLaunchSupervisor, AnUnexpectedExitIsCleanedUpAtTheExitWithNoStatusRead) {
+  FakeLaunch fake;
+  const auto scheduler = std::make_shared<SimpleScheduler>();
+  const auto clock = std::make_shared<WallClock>();
+  ControllerLaunchSupervisor supervisor(2s);
+  supervisor.install_exit_cleanup(scheduler, clock);
+  const auto launched = supervisor.ensure(
+      ros2_control_launch_command(mock_artifacts(fake.root())), fake.root() / "exit.artifacts");
+  ASSERT_TRUE(fake.wait_for(fake.out(launched.process->pid(), ".args")));
+  EXPECT_EQ(launched.process->cleanup_observation().state,
+            ControllerLaunchCleanupState::kNotRequested);
+  ASSERT_EQ(::kill(launched.process->pid(), SIGKILL), 0);
+  for (int attempt = 0; attempt < 500 && launched.process->cleanup_observation().state !=
+                                              ControllerLaunchCleanupState::kDrained;
+       ++attempt)
+    std::this_thread::sleep_for(10ms);
+  const auto cleaned = launched.process->cleanup_observation();
+  EXPECT_EQ(cleaned.state, ControllerLaunchCleanupState::kDrained);
+  ASSERT_TRUE(cleaned.receipt);
+  EXPECT_EQ(cleaned.receipt->leader_pid, launched.process->pid());
+  ASSERT_TRUE(launched.process->exit_evidence());
+  EXPECT_EQ(launched.process->exit_evidence()->signal, std::optional<int>(SIGKILL));
+  supervisor.install_exit_cleanup(nullptr, nullptr);
 }
 
 TEST(ControllerLaunchSupervisor,
@@ -2886,7 +3366,7 @@ TEST(ControllerLaunchSupervisor,
   } // Normal supervisor teardown still retires and reaps the pinned occurrence.
   EXPECT_NE(process->cleanup_observation().state,
             ControllerLaunchCleanupState::kPending);
-  EXPECT_EQ(process->exit_evidence()->observed_utc, first_exit->observed_utc);
+  EXPECT_EQ(process->exit_evidence()->observed_utc_ns, first_exit->observed_utc_ns);
   EXPECT_EQ(process->exit_evidence()->signal, std::optional<int>(SIGKILL));
   EXPECT_TRUE(ControllerLaunchSupervisor::fault_source(process)());
 }
@@ -3064,6 +3544,21 @@ TEST(SimulatedPlcLaunchCommand, KeepRestartRulesFollowTheIdentity) {
             ControllerLaunchDecision::kRestart);
 }
 
+// A launch whose controller load was refused or ended unknown is restarted by
+// the next Apply, even when unchanged (OD-597 (12)); its calls are never
+// re-sent on the same launch.
+TEST(ControllerLaunchDecision, AnEndedLoadIsClearedByARestart) {
+  const auto command = simulated_plc_launch_command(plc_plan("/cfg"));
+  EXPECT_EQ(decide_controller_launch(
+                ControllerLaunchObservation{command.identity, true, true, true},
+                command),
+            ControllerLaunchDecision::kRestart);
+  EXPECT_EQ(decide_controller_launch(
+                ControllerLaunchObservation{command.identity, true, true, false},
+                command),
+            ControllerLaunchDecision::kKeep);
+}
+
 TEST(SimulatedPlcSupervisor, StartsKeepsRestartsAndRetiresWithoutAFault) {
   FakeLaunch fake;
   ControllerLaunchSupervisor supervisor(2s);
@@ -3223,10 +3718,11 @@ TEST(ControllerLaunchSupervisor, RetiredCompositionProtectsPreparedProcessAndRet
   std::mutex mutex;
   std::set<core::IResolvedParticipantExecutionEngine *> engines;
   const host::Composition *logged = nullptr;
+  std::optional<manyforge::roboplan_backend::RetiringOccupancyMap> retiring_map;
   std::vector<const ControllerLaunchProcess *> retired_processes;
   int reclaimed = 0;
   host::TryReleaseRetiredComposition(
-      mutex, active, prepared, failed, retired, engines, logged, [&] { return kernel.get(); },
+      mutex, active, prepared, failed, retired, engines, logged, retiring_map, [&] { return kernel.get(); },
       [](const host::Composition &) { return std::set<core::IResolvedParticipantExecutionEngine *>{}; },
       [](const host::Composition &root) {
         std::vector<std::pair<int, const host::Composition *>> result{{0, &root}};
@@ -3261,7 +3757,7 @@ TEST(ControllerLaunchSupervisor, RetiredCompositionProtectsPreparedProcessAndRet
   };
   host::CollectRetainedPendingProtection(pending, pending_pins, pending_engines, registrations);
   host::TryReleaseRetiredComposition(
-      mutex, active, prepared, failed, retired, engines, logged, [&] { return kernel.get(); }, registrations,
+      mutex, active, prepared, failed, retired, engines, logged, retiring_map, [&] { return kernel.get(); }, registrations,
       [](const host::Composition &root) {
         std::vector<std::pair<int, const host::Composition *>> result{{0, &root}};
         for (const auto &child : root.participant_compositions) result.emplace_back(0, child.get());

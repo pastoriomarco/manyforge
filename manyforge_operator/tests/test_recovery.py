@@ -275,8 +275,8 @@ def test_stop_sends_one_sigterm_to_a_live_manager_and_follows_it_to_its_end(
 
     assert stopped.state is LaunchInstanceState.STOPPED
     assert signals == [(999999, sigterm)]
-    assert ("stop: asked the Manager (pid 999999) to stop the application; waiting "
-            "for it to end. Its log shows each step; a second stop request forces "
+    assert ("Stop requested. Asked the Manager (pid 999999) to stop the application and is "
+            "waiting for it to end. Its log shows each step. A second stop request forces "
             "the stop.") in capsys.readouterr().err
 
 

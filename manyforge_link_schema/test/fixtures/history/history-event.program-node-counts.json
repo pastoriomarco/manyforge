@@ -1,0 +1,51 @@
+{
+  "component": "manyforge.program_runner",
+  "event_id": "event-3a5ba410962bde6538fb3733e6474674",
+  "event_type": "program_node_counts",
+  "occurred_at_ns": "105800000000",
+  "occurred_at_utc_ns": "1795000105800000000",
+  "payload": {
+    "application_start_id": "3f9a0000000000a1",
+    "clock_owner": "program_runner:3f9a0000000000a1",
+    "code": "program_run_node_counts",
+    "nodes": [
+      {
+        "failed": 1,
+        "first_finished_ns": "100400000000",
+        "first_finished_utc_ns": "1795000100400000000",
+        "last_finished_ns": "100800000000",
+        "last_finished_utc_ns": "1795000100800000000",
+        "node_id": "logic.check_condition",
+        "node_instance_id": "check_ready",
+        "succeeded": 2
+      },
+      {
+        "failed": 0,
+        "first_finished_ns": "100300000000",
+        "first_finished_utc_ns": "1795000100300000000",
+        "last_finished_ns": "100500000000",
+        "last_finished_utc_ns": "1795000100500000000",
+        "node_id": "logic.set_value",
+        "node_instance_id": "count_up",
+        "succeeded": 2
+      }
+    ],
+    "part": 1,
+    "parts": 1,
+    "program_run_id": 7,
+    "reason": "period",
+    "schema_version": "manyforge.program_node_counts.v1",
+    "totals": {
+      "failed": 1,
+      "succeeded": 4
+    },
+    "window": {
+      "from_ns": "100000000000",
+      "from_utc_ns": "1795000100000000000",
+      "to_ns": "105800000000",
+      "to_utc_ns": "1795000105800000000"
+    }
+  },
+  "schema_version": "manyforge.historian_event.v3",
+  "severity": "INFO"
+}

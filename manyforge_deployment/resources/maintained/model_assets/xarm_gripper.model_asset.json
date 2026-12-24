@@ -65,8 +65,8 @@
         "media_type": "application/xml"
       },
       {
-        "byte_size": 7675,
-        "content_digest": "sha256:7d462264a7e95fcf3627ab4fd6b9afa12262411cdd51fd521fd756099a5b6904",
+        "byte_size": 7689,
+        "content_digest": "sha256:991396cbe4cb424bc48e1d126b30bc824e6155838f7e78234af91c3ec42ed3dc",
         "logical_uri": "asset://xarm_gripper/model.urdf",
         "media_type": "application/xml"
       }
@@ -92,7 +92,7 @@
       "source_group_name": "uf850_gripper"
     }
   ],
-  "model_revision": "sha256:544e5c9bb0c0844931516dfce282e59a03b0345ef3d83c9f501fb9b4fd3c4f81",
+  "model_revision": "sha256:08aa3972d2c1d74456199cb34a93c3e9d6ff552dfa12d637ee2a8567db422949",
   "resource_role_bindings": [
     {
       "resource_role_id": "fingers",

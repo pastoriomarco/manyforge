@@ -35,6 +35,8 @@
 
 namespace manyforge::program_engine {
 
+struct CommittedMotion;
+
 enum class NodeKind : std::uint8_t {
   kSequence,
   kFallback,
@@ -143,6 +145,13 @@ enum class LeafEnd : std::uint8_t {
 class RunObserver {
  public:
   virtual ~RunObserver() = default;
+  /// OD-510 (2): a frame for one of the run's requests, before it is routed
+  /// (EventLoop::Admit): the link rule it breaks (the link then closes, a
+  /// peer violation), else nullopt.
+  [[nodiscard]] virtual std::optional<LinkBreach> Admit(const LinkFrame &frame) {
+    static_cast<void>(frame);
+    return std::nullopt;
+  }
   /// Every event routed to the run, in arrival order, when it is routed
   /// (also while the tree is dormant): the facts the owner records Stop
   /// outcomes from (E12, D17, ordering R3).
@@ -152,25 +161,68 @@ class RunObserver {
   /// The end of a tick's round (S2.4: one failure-pause Stop over the holds
   /// the round made, as the runner's one Stop per pause).
   virtual void OnTickEnd() {}
+  /// A Parallel child, by its root's image index. Its lifetime includes
+  /// pacing, transitions between leaves and suspended nested Parallels.
+  virtual void OnParallelBranch(std::uint32_t, bool) {}
+  [[nodiscard]] virtual CommittedMotion *CommittedMotionFor(std::string_view) { return nullptr; }
+  [[nodiscard]] virtual std::optional<std::uint32_t> CommittedSuccessor(const NodeAttempt &) const {
+    return std::nullopt;
+  }
+  virtual void CommittedMotionEntered(const NodeAttempt &) {}
+  /// S5.1 (model §2.5, D35): the attempt reserved at the arm for a node of a
+  /// committed gap; the tree enters the node with exactly this attempt, also
+  /// under a hold (after the commit the gap has run or been sent, E12).
+  /// Null for any other node.
+  [[nodiscard]] virtual const NodeAttempt *CommittedGapAttempt(std::string_view) const { return nullptr; }
+  /// D33: whether the route B was committed on expects this committed gap
+  /// node to fail (a decision taken ahead as false, OD-626); a failure it
+  /// did not expect is taken as a late failure once B runs.
+  [[nodiscard]] virtual bool CommittedGapFails(const NodeAttempt &) const { return false; }
+  /// OD-638: a committed gap node the route B was committed on expects to
+  /// fail succeeded at the commit: the host and the engine disagree about
+  /// the same value, a defect. The observer raises the component fault; the
+  /// tree takes no other branch (it reaches B, already sent, and ends it).
+  virtual void CommittedGapDisagrees(const NodeAttempt &) {}
+  /// OD-638: the branch that found the disagreement has passed the committed
+  /// gap and entered B (Run::Arrive, after B's bookkeeping): the observer
+  /// ends the run now, also while halted or while a Stop already ends it.
+  virtual void CommittedGapDisagreementPassed() {}
+  /// D24 (model §2.4): the attempt reserved for a `decide_ahead` node whose
+  /// value was taken ahead under it (its read sent with it, O4); the tree
+  /// enters the node with it. Null: the node takes a fresh attempt.
+  [[nodiscard]] virtual const NodeAttempt *AheadAttempt(std::string_view) const { return nullptr; }
+  [[nodiscard]] virtual bool AllowMotionBlend(const NodeAttempt &) const { return false; }
+  [[nodiscard]] virtual std::optional<std::uint64_t> ConsumeMotionPreparation(
+      const NodeAttempt &, const TargetBinding &, const intent::MotionPayload &, bool) {
+    return std::nullopt;
+  }
   virtual void OnLeafEntered(const NodeAttempt &attempt) {
     static_cast<void>(attempt);
   }
   /// A node attempt sent a request (S2.4: the pushed F4 facts and the
   /// results name the request; the owner maps them to the node for its Stop
-  /// recording, E12, D17). `command` and `element` as sent.
-  virtual void OnRequestSent(const NodeAttempt &attempt, RequestRef request,
-                             std::string_view command,
-                             const CanonicalValue::Object &element) {
+  /// recording, E12, D17). `sent` as encoded, valid for this call only.
+  virtual void OnRequestSent(const NodeAttempt &attempt, RequestRef request, const OutgoingRequest &sent) {
     static_cast<void>(attempt);
     static_cast<void>(request);
-    static_cast<void>(command);
-    static_cast<void>(element);
+    static_cast<void>(sent);
+  }
+  /// OD-673: the attempt was left waiting for something outside its own
+  /// step (a request's answer, a fact, a deadline, a value that does not hold
+  /// yet, a Halt); called each time. An attempt never named here completed
+  /// in the step it started (a value wait met when armed included).
+  virtual void OnLeafWaiting(const NodeAttempt &attempt) { static_cast<void>(attempt); }
+  /// OD-673: the attempt's own action's History facts (LeafHistoryFacts),
+  /// when any is set; called just before OnLeafFinished.
+  virtual void OnLeafHistoryFacts(const NodeAttempt &attempt, const LeafHistoryFacts &facts) {
+    static_cast<void>(attempt);
+    static_cast<void>(facts);
   }
   /// `ended_by_parent`: its parent (or Run::EndTree) ended the attempt; `end`
   /// is then the result it recorded once its cancel was confirmed, or kEnded.
   virtual void OnLeafFinished(const NodeAttempt &attempt, LeafEnd end,
                               bool ended_by_parent,
-                              const NodeFailure *failure) {
+                              const NodeFailure *failure, AttemptInputs *) {
     static_cast<void>(attempt);
     static_cast<void>(end);
     static_cast<void>(ended_by_parent);

@@ -1,12 +1,79 @@
+import { act } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { PersistentKeyValues } from '../types/api';
 import {
   PersistentKeyResetList,
+  PersistentKeyValuesSection,
   PersistentKeyValuesView,
   persistentKeyResetRows,
+  type PersistentKeyValuesSectionProps,
 } from './PersistentKeyValues';
+
+afterEach(() => { vi.unstubAllGlobals(); });
+
+// A minimal DOM host, as used by the other mounted component tests.
+function mountedHost() {
+  const document: Record<string, unknown> = {
+    nodeType: 9, activeElement: null, defaultView: {},
+    addEventListener: () => undefined, removeEventListener: () => undefined,
+    createTextNode: (text: string) => ({ nodeType: 3, nodeValue: text, ownerDocument: document }),
+  };
+  const node = (tag: string): Record<string, unknown> => ({
+    nodeType: 1, nodeName: tag.toUpperCase(), tagName: tag.toUpperCase(),
+    namespaceURI: 'http://www.w3.org/1999/xhtml', ownerDocument: document, style: {},
+    addEventListener: () => undefined, removeEventListener: () => undefined,
+    appendChild: () => undefined, insertBefore: () => undefined, removeChild: () => undefined,
+    setAttribute: () => undefined, removeAttribute: () => undefined,
+  });
+  document.createElement = node;
+  document.documentElement = node('html');
+  const window = { document, HTMLIFrameElement: class {} };
+  document.defaultView = window;
+  vi.stubGlobal('window', window);
+  vi.stubGlobal('document', document);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  return node('div');
+}
+
+// OD-470 (bq): the stored-values panel reads the values again when the live
+// run's values revision changes (a Program node or an operator edit wrote a
+// value), and only then: an unchanged revision reads nothing.
+describe('stored values follow the run values revision', () => {
+  it('reads again on each new values revision and not on an unchanged one', async () => {
+    const host = mountedHost();
+    const { createRoot } = await import('react-dom/client');
+    const root = createRoot(host as unknown as Element);
+    // Reads stay open: the test counts reads, not their rows.
+    const read = vi.fn(() => new Promise<PersistentKeyValues>(() => undefined));
+    const client = { read } as unknown as PersistentKeyValuesSectionProps['client'];
+    const render = (valuesRevision: number | null) => (
+      <PersistentKeyValuesSection
+        projectPath="/projects/cell-pick.scenario"
+        appliedRevision="applied-1"
+        runId={3}
+        valuesRevision={valuesRevision}
+        applicationStartId={START}
+        sceneResourceIds={[]}
+        client={client}
+      />
+    );
+    try {
+      await act(async () => { root.render(render(1)); });
+      expect(read).toHaveBeenCalledTimes(1);
+      await act(async () => { root.render(render(1)); });
+      expect(read).toHaveBeenCalledTimes(1);
+      await act(async () => { root.render(render(2)); });
+      expect(read).toHaveBeenCalledTimes(2);
+      // The run ended: no values revision any more, one more read.
+      await act(async () => { root.render(render(null)); });
+      expect(read).toHaveBeenCalledTimes(3);
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
+});
 
 const START = '3f9a000000000001';
 /** An earlier application start: its run numbers are another start's. */

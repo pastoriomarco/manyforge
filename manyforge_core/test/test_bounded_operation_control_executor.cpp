@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <manyforge_core/bounded_operation_control_executor.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -16,11 +17,7 @@ namespace {
 
 using namespace std::chrono_literals;
 
-[[nodiscard]] ErrorDTO unsupported() {
-  return ErrorDTO{std::string(to_string(ErrorCode::kUnsupportedCapability)),
-                  "fixture operation is unsupported",
-                  {}};
-}
+[[nodiscard]] ErrorDTO unsupported() { return MakeError(ErrorCode::kUnsupportedCapability); }
 
 class FakeEngine final : public IResolvedParticipantExecutionEngine,
                          public IResolvedPreparedParticipantExecutionEngine {
@@ -58,9 +55,6 @@ class FakeEngine final : public IResolvedParticipantExecutionEngine,
     return Result<void>::Err(unsupported());
   }
   GripperCommandStatusDTO get_gripper_status(const std::string&) const override { return {}; }
-  Result<std::uint64_t> stop_gripper(const std::string&, std::uint64_t, std::uint64_t) override {
-    return Result<std::uint64_t>::Err(unsupported());
-  }
   Result<void> reset_gripper(const std::string& target, std::uint64_t command_id,
                              std::uint64_t generation) override {
     std::lock_guard lock(mutex_);
@@ -485,7 +479,7 @@ TEST(BoundedOperationControlExecutorTest, ThrowingEffectRetainsExactFailureIdent
   EXPECT_EQ(result.result->participant_id, (OperationParticipantId{OperationNumber(1001U), 1U}));
   EXPECT_FALSE(result.result->accepted);
   ASSERT_TRUE(result.result->error.has_value());
-  EXPECT_EQ(result.result->error->details.at("reason"), "operation_control_effect_threw");
+  EXPECT_TRUE(HasReason(*result.result->error, ErrorReason::operation_control_effect_threw));
   EXPECT_EQ(executor.Release(*started.handle), OperationControlEffectReleaseStatus::kReleased);
   executor.CloseIngress();
   EXPECT_TRUE(executor.DrainFor(1s));

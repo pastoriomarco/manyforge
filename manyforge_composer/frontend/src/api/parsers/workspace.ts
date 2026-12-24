@@ -1,3 +1,4 @@
+import { DEPLOYMENT_LANES, type LaneReadinessProblem } from '../../types/deploymentLanes';
 import type {
   AuthoringWorkspaceProgramSaved,
   AuthoringWorkspaceProjectFacts,
@@ -37,6 +38,7 @@ import {
   nonEmptyStringAt,
   nullableStringAt,
   objectAt,
+  oneOf,
   positiveIntegerAt,
   projectPathAt,
   stringArrayAt,
@@ -93,14 +95,11 @@ function parseProgramAuthoringDiagnostic(
   path: string,
 ): ProgramAuthoringDiagnostic {
   const record = objectAt(value, path);
-  exactKeysAt(record, ['code', 'path', 'message', 'severity'], path);
-  const severity = stringAt(record.severity, `${path}.severity`);
-  if (severity !== 'error') return fail(`${path}.severity`, 'error');
+  exactKeysAt(record, ['code', 'path', 'message'], path);
   return {
     code: stringAt(record.code, `${path}.code`),
     path: stringAt(record.path, `${path}.path`),
     message: stringAt(record.message, `${path}.message`),
-    severity,
   };
 }
 
@@ -695,8 +694,8 @@ export function parseScenarioDocumentExportResponse(
 }
 
 const SCENARIO_UPGRADE_CONVERSIONS: readonly ScenarioUpgradeConversionKind[] = [
-  'collision_rules', 'scenario_identity', 'program_profile', 'lane_labels', 'execution_timing',
-  'simulator_component',
+  'collision_rules', 'scenario_identity', 'program_profile', 'compatibility_labels', 'lane_blocks',
+  'execution_timing', 'simulator_component',
 ];
 
 export function parseScenarioUpgradeResponse(value: unknown): ScenarioUpgradeResponse {
@@ -741,13 +740,40 @@ export function parseScenarioUpgradeResponse(value: unknown): ScenarioUpgradeRes
   };
 }
 
+function parseLaneReadiness(value: unknown, path: string): DeploymentWorkspaceResponse['laneReadiness'] {
+  const lanes = objectAt(value, path);
+  const readiness: DeploymentWorkspaceResponse['laneReadiness'] = {};
+  for (const [key, problems] of Object.entries(lanes)) {
+    const lane = oneOf(DEPLOYMENT_LANES, key, path);
+    readiness[lane] = arrayAt(problems, `${path}.${lane}`).map((value, index): LaneReadinessProblem => {
+      const at = `${path}.${lane}[${index}]`;
+      const row = objectAt(value, at);
+      exactKeysAt(row, ['code', 'reason', 'details', 'producer', 'message'], at);
+      const details = objectAt(row.details, `${at}.details`);
+      exactKeysAt(details, ['component_id', 'lane', 'field'], `${at}.details`);
+      return {
+        code: oneOf(['lane_not_ready'], row.code, `${at}.code`),
+        reason: oneOf(['lane_not_offered', 'lane_setting_missing'], row.reason, `${at}.reason`),
+        details: {
+          component_id: stringAt(details.component_id, `${at}.details.component_id`),
+          lane: oneOf([lane], details.lane, `${at}.details.lane`),
+          field: stringAt(details.field, `${at}.details.field`),
+        },
+        producer: oneOf(['composer'], row.producer, `${at}.producer`),
+        message: stringAt(row.message, `${at}.message`),
+      };
+    });
+  }
+  return readiness;
+}
+
 export function parseDeploymentWorkspaceResponse(
   value: unknown,
 ): DeploymentWorkspaceResponse {
   const path = 'deploymentWorkspace';
   const record = objectAt(value, path);
   exactKeysAt(record, [
-    'schemaVersion', 'draft', 'saved', 'managerApplied', 'runAdmission',
+    'schemaVersion', 'draft', 'saved', 'managerApplied', 'runAdmission', 'laneReadiness',
     'binding', 'scenarioCandidates', 'savedScenarioCandidates',
     'unavailableReasons', 'authoringWorkspace', 'apply_commands',
   ], path);
@@ -778,7 +804,7 @@ export function parseDeploymentWorkspaceResponse(
     deploymentRevision,
     graphRevision,
   ].filter((identity) => identity === null).length;
-  const authoredIntent = document?.api_version === 'manyforge.deployment_intent.v3';
+  const authoredIntent = document?.api_version === 'manyforge.deployment_intent.v4';
   if (
     ((document === null || authoredIntent) && missingDraftIdentities !== 2)
     || (document !== null && !authoredIntent && missingDraftIdentities !== 0)
@@ -790,7 +816,7 @@ export function parseDeploymentWorkspaceResponse(
     // Those belong to the prepared activation, never to the mutable Draft.
     allowedKeysAt(document,
       ['api_version', 'components', 'attachments', 'collision_rules', 'policies'],
-      ['assistant_profile_id', 'assistant_model_components', 'compatibility'],
+      ['assistant_profile_id', 'assistant_model_components'],
       `${path}.draft.document`);
     boundedArrayAt(document.components, `${path}.draft.document.components`, 4096);
     boundedArrayAt(document.attachments, `${path}.draft.document.attachments`, 4096);
@@ -830,7 +856,7 @@ export function parseDeploymentWorkspaceResponse(
     return fail(`${path}.saved`, 'one complete Saved identity');
   }
   const managerRecord = objectAt(record.managerApplied, `${path}.managerApplied`);
-  exactKeysAt(managerRecord, ['activationOrder', 'deploymentRevision', 'scenarioId'], `${path}.managerApplied`);
+  exactKeysAt(managerRecord, ['activationOrder', 'deploymentRevision', 'scenarioId', 'lanes'], `${path}.managerApplied`);
   const managerRevision = managerRecord.deploymentRevision === null
     ? null
     : digestAt(managerRecord.deploymentRevision, `${path}.managerApplied.deploymentRevision`);
@@ -988,7 +1014,10 @@ export function parseDeploymentWorkspaceResponse(
       deploymentRevision: savedRevision,
       differsFromApplied: savedDiffersFromApplied,
     },
+    laneReadiness: parseLaneReadiness(record.laneReadiness, `${path}.laneReadiness`),
     managerApplied: {
+      lanes: arrayAt(managerRecord.lanes, `${path}.managerApplied.lanes`).map((lane, index) =>
+        oneOf(DEPLOYMENT_LANES, lane, `${path}.managerApplied.lanes[${index}]`)),
       activationOrder,
       deploymentRevision: managerRevision,
       scenarioId: managerScenarioId,
@@ -1150,8 +1179,8 @@ export function parseAppliedProgramSelection(value: unknown): AppliedProgramSele
     return fail(`${path}.schema_version`, 'manyforge.applied_program_selection.v5');
   }
   const assistantMode = stringAt(record.assistant_mode, `${path}.assistant_mode`);
-  if (!['required', 'optional', 'forbidden'].includes(assistantMode)) {
-    return fail(`${path}.assistant_mode`, 'required, optional, or forbidden');
+  if (!['required', 'optional'].includes(assistantMode)) {
+    return fail(`${path}.assistant_mode`, 'required or optional');
   }
   const assistantProjection = record.assistant_projection === null
     ? null

@@ -20,7 +20,6 @@ export function DocumentControls({
   scenarioPath,
   scenarioCommands,
   actions,
-  notice,
 }: {
   label: string;
   /** A saved path inside the open Scenario folder (its Program or Deployment file). */
@@ -29,12 +28,9 @@ export function DocumentControls({
   scenarioCommands?: ReactNode;
   /** The Scenario-wide Discard / Revert / Apply set. */
   actions?: ReactNode;
-  /** A document-specific notice shown below the controls. */
-  notice?: ReactNode;
 }) {
   return (
-    <>
-      <div className="document-controls" aria-label={label}>
+    <div className="document-controls" aria-label={label}>
         <div className="document-identity">
           <strong title={`Scenario: ${scenarioPath?.replace(/\/[^/]+$/, '') ?? 'not saved'}`}>
             {scenarioName(scenarioPath)}
@@ -49,8 +45,6 @@ export function DocumentControls({
           )}
           {actions}
         </div>
-      </div>
-      {notice}
-    </>
+    </div>
   );
 }

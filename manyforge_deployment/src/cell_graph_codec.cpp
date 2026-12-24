@@ -1,4 +1,5 @@
 #include "manyforge_deployment/cell_graph_codec.hpp"
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
 
 #include <algorithm>
@@ -125,15 +126,16 @@ using RuntimeProfileKey = std::pair<std::string, std::string>;
   }
 }
 
-[[noreturn]] void fail(std::string_view path, std::string_view reason) {
-  throw CellGraphCodecError(std::string(path) + ": " + std::string(reason));
+[[noreturn]] void fail(std::string_view path,
+                       const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
 }
 
 [[nodiscard]] const CanonicalValue::Object& require_object(const CanonicalValue& value,
                                                            std::string_view path) {
   const auto* object = std::get_if<CanonicalValue::Object>(&value.storage());
   if (object == nullptr) {
-    fail(path, "expected object");
+    fail(path, core::ProblemKind::wrong_type);
   }
   return *object;
 }
@@ -142,7 +144,7 @@ using RuntimeProfileKey = std::pair<std::string, std::string>;
                                                          std::string_view path) {
   const auto* array = std::get_if<CanonicalValue::Array>(&value.storage());
   if (array == nullptr) {
-    fail(path, "expected array");
+    fail(path, core::ProblemKind::wrong_type);
   }
   return *array;
 }
@@ -151,7 +153,7 @@ using RuntimeProfileKey = std::pair<std::string, std::string>;
                                                 std::string_view path) {
   const auto* string = std::get_if<std::string>(&value.storage());
   if (string == nullptr) {
-    fail(path, "expected string");
+    fail(path, core::ProblemKind::wrong_type);
   }
   return *string;
 }
@@ -159,10 +161,10 @@ using RuntimeProfileKey = std::pair<std::string, std::string>;
 [[nodiscard]] double require_number(const CanonicalValue& value, std::string_view path) {
   const auto* number = std::get_if<double>(&value.storage());
   if (number == nullptr) {
-    fail(path, "expected number");
+    fail(path, core::ProblemKind::wrong_type);
   }
   if (!std::isfinite(*number) || (*number == 0.0 && std::signbit(*number))) {
-    fail(path, "number is outside the qualified I-JSON model");
+    fail(path, core::ProblemKind::out_of_range);
   }
   return *number;
 }
@@ -172,7 +174,7 @@ using RuntimeProfileKey = std::pair<std::string, std::string>;
   const auto iterator = std::find_if(object.begin(), object.end(),
                                      [name](const auto& member) { return member.first == name; });
   if (iterator == object.end()) {
-    fail(path, "missing required field '" + std::string(name) + "'");
+    fail(std::string(path) + "." + std::string(name), core::ProblemKind::missing);
   }
   return iterator->second;
 }
@@ -191,7 +193,7 @@ void require_fields(const CanonicalValue::Object& object,
     (void)unused;
     if (std::find(required.begin(), required.end(), name) == required.end() &&
         std::find(optional.begin(), optional.end(), name) == optional.end()) {
-      fail(path, "unknown field '" + name + "'");
+      fail(std::string(path) + "." + name, core::ProblemKind::unknown_member);
     }
   }
   for (const std::string_view name : required) {
@@ -216,9 +218,7 @@ template <typename StrongType>
 [[nodiscard]] StrongType parse_identity(const CanonicalValue& value, std::string_view path) {
   const std::string& spelling = require_string(value, path);
   if (!is_bounded_ascii_identity(spelling)) {
-    fail(path,
-         "identity must be 1..128 ASCII characters, start with an alphanumeric, and contain only "
-         "alphanumerics, '.', '_', or '-'");
+    fail(path, core::ProblemKind::invalid_identifier);
   }
   return StrongType(spelling);
 }
@@ -227,7 +227,7 @@ template <typename StrongType>
 [[nodiscard]] StrongType parse_digest(const CanonicalValue& value, std::string_view path) {
   const std::string& spelling = require_string(value, path);
   if (!is_sha256_digest(spelling)) {
-    fail(path, "expected lowercase sha256:<64 hex> digest");
+    fail(path, core::ProblemKind::invalid_identifier);
   }
   return StrongType(spelling);
 }
@@ -244,7 +244,7 @@ template <typename StrongType>
   std::sort(result.begin(), result.end());
   const auto duplicate = std::adjacent_find(result.begin(), result.end());
   if (duplicate != result.end()) {
-    fail(path, "duplicate canonical identity '" + duplicate->value() + "'");
+    fail(path, core::ProblemKind::duplicate);
   }
   return result;
 }
@@ -289,14 +289,14 @@ template <typename StrongType>
   const std::string position_path = child_path(path, "position_m");
   const auto& position = require_array(require_member(object, "position_m", path), position_path);
   if (position.size() != 3U) {
-    fail(position_path, "expected exactly three coordinates");
+    fail(position_path, core::ProblemKind::invalid_value);
   }
 
   const std::string orientation_path = child_path(path, "orientation_xyzw");
   const auto& orientation =
       require_array(require_member(object, "orientation_xyzw", path), orientation_path);
   if (orientation.size() != 4U) {
-    fail(orientation_path, "expected exactly four quaternion coordinates");
+    fail(orientation_path, core::ProblemKind::invalid_value);
   }
 
   PlacementPoseDTO pose;
@@ -312,7 +312,7 @@ template <typename StrongType>
   if (!std::isfinite(norm_squared) ||
       std::abs(norm_squared - 1.0) >
           detail::kQuaternionNormSquaredTolerance) {
-    fail(orientation_path, "quaternion norm squared must be within 1e-6 of one");
+    fail(orientation_path, core::ProblemKind::cardinality);
   }
   return pose;
 }
@@ -329,7 +329,7 @@ template <typename StrongType>
   if (spelling == "control_domain") {
     return ContainmentGranularity::kControlDomain;
   }
-  fail(path, "expected resource, controller_set, or control_domain");
+  fail(path, core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] StateAuthorityClass parse_state_authority_class(const CanonicalValue& value,
@@ -344,7 +344,7 @@ template <typename StrongType>
   if (spelling == "predicted") {
     return StateAuthorityClass::kPredicted;
   }
-  fail(path, "expected measured, commanded, or predicted");
+  fail(path, core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] RuntimeUnitDTO parse_runtime_unit(const CanonicalValue& value,
@@ -375,7 +375,7 @@ template <typename StrongType>
   std::vector<ModelCustomTcpDTO> result;
   if (value == nullptr) return result;
   const auto& array = require_array(*value, path);
-  if (array.empty()) fail(path, "an empty custom_tcps list is omitted");
+  if (array.empty()) fail(path, core::ProblemKind::empty);
   for (std::size_t index = 0; index < array.size(); ++index) {
     const std::string item_path = index_path(path, index);
     const auto& object = require_object(array[index], item_path);
@@ -389,23 +389,23 @@ template <typename StrongType>
         parse_placement_pose(require_member(object, "pose_in_parent_link", item_path),
                              child_path(item_path, "pose_in_parent_link")),
         {}};
-    if (row.parent_link_name.empty()) fail(item_path, "parent_link_name must be non-empty");
+    if (row.parent_link_name.empty()) fail(item_path, core::ProblemKind::cardinality);
     // The TCP's contact bodies: sorted, unique; an empty list is omitted.
     if (const auto* bodies = find_member(object, "contact_body_role_ids")) {
       const std::string bodies_path = child_path(item_path, "contact_body_role_ids");
       const auto& roles = require_array(*bodies, bodies_path);
-      if (roles.empty()) fail(bodies_path, "an empty contact_body_role_ids list is omitted");
+      if (roles.empty()) fail(bodies_path, core::ProblemKind::empty);
       for (std::size_t body = 0; body < roles.size(); ++body) {
         auto role = parse_identity<core::CollisionBodyRoleId>(roles[body],
                                                               index_path(bodies_path, body));
         if (!row.contact_body_role_ids.empty() && !(row.contact_body_role_ids.back() < role)) {
-          fail(bodies_path, "contact bodies must be uniquely sorted");
+          fail(bodies_path, core::ProblemKind::not_canonical);
         }
         row.contact_body_role_ids.push_back(std::move(role));
       }
     }
     if (!result.empty() && !(result.back().frame_role_id < row.frame_role_id)) {
-      fail(path, "custom TCPs must be uniquely sorted by frame_role_id");
+      fail(path, core::ProblemKind::not_canonical);
     }
     result.push_back(std::move(row));
   }
@@ -449,10 +449,10 @@ template <typename StrongType>
         parse_identity<ModelInstanceId>(require_member(object, "model_instance_id", item_path),
                                         child_path(item_path, "model_instance_id"))};
     if (!model_roles.emplace(binding.model_role_id.value()).second) {
-      fail(path, "one model role is bound more than once");
+      fail(path, core::ProblemKind::duplicate);
     }
     if (!model_instances.emplace(binding.model_instance_id.value()).second) {
-      fail(path, "one model instance is bound more than once");
+      fail(path, core::ProblemKind::duplicate);
     }
     result.push_back(std::move(binding));
   }
@@ -510,7 +510,7 @@ template <typename StrongType>
   const auto& object = require_object(value, path);
   if (const auto *kind = find_member(object, "kind")) {
     if (require_string(*kind, child_path(path, "kind")) != "provider")
-      fail(path, "unknown control-domain kind");
+      fail(path, core::ProblemKind::unknown_reference);
     require_exact_fields(object,
                          {"control_domain_id", "control_domain_revision",
                           "runtime_unit_ids",
@@ -534,15 +534,13 @@ template <typename StrongType>
                        child_path(provider_path, "signal_names"))) {
       const auto &name = require_string(item, provider_path);
       if (!is_provider_signal_name(name)) {
-        fail(provider_path, "provider signal name is not an identity or a "
-                            "pose-source stream id");
+        fail(provider_path, core::ProblemKind::stale);
       }
       names.push_back(name);
     }
     if (names.empty() || !std::is_sorted(names.begin(), names.end()) ||
         std::adjacent_find(names.begin(), names.end()) != names.end())
-      fail(provider_path,
-           "provider signal membership must be a canonical nonempty set");
+      fail(provider_path, core::ProblemKind::cardinality);
     return ControlDomainDTO{
         parse_identity<ControlDomainId>(
             require_member(object, "control_domain_id", path), path),
@@ -627,7 +625,8 @@ template <typename StrongType>
         parse_identity<ResourceId>(require_member(object, "resource_id", item_path),
                                    child_path(item_path, "resource_id"))};
     if (!resource_ids.insert(binding.resource_id.value()).second) {
-      fail(path, "duplicate resource_id '" + binding.resource_id.value() + "'");
+      fail(std::string(path) + "[" + binding.resource_id.value() + "]",
+           core::ProblemKind::duplicate);
     }
     result.push_back(std::move(binding));
   }
@@ -663,7 +662,8 @@ template <typename StrongType>
         return left.control_route_id == right.control_route_id;
       });
   if (duplicate != result.end()) {
-    fail(path, "duplicate control_route_id '" + duplicate->control_route_id.value() + "'");
+    fail(std::string(path) + "[" + duplicate->control_route_id.value() + "]",
+         core::ProblemKind::duplicate);
   }
   return result;
 }
@@ -675,7 +675,7 @@ parse_runtime_scale_acknowledgement(const CanonicalValue& value,
   if (token == "applied_state") {
     return core::RuntimeScaleAcknowledgementKind::kAppliedState;
   }
-  fail(path, "unknown runtime-scale acknowledgement kind");
+  fail(path, core::ProblemKind::unknown_reference);
 }
 
 [[nodiscard]] std::int64_t parse_positive_int64(const CanonicalValue& value,
@@ -684,7 +684,7 @@ parse_runtime_scale_acknowledgement(const CanonicalValue& value,
   const double number = require_number(value, path);
   if (number <= 0.0 || std::trunc(number) != number ||
       number > kMaxSafeJsonInteger) {
-    fail(path, "expected a positive integral I-JSON-safe value");
+    fail(path, core::ProblemKind::out_of_range);
   }
   return static_cast<std::int64_t>(number);
 }
@@ -694,7 +694,7 @@ parse_runtime_scale_route_qualifications(const CanonicalValue& value,
                                          std::string_view path) {
   const auto& array = require_array(value, path);
   if (array.empty()) {
-    fail(path, "present runtime-scale qualification table must be non-empty");
+    fail(path, core::ProblemKind::cardinality);
   }
   std::vector<core::RuntimeScaleRouteQualificationDTO> result;
   result.reserve(array.size());
@@ -712,8 +712,7 @@ parse_runtime_scale_route_qualifications(const CanonicalValue& value,
         require_member(object, "maximum_slew_per_second", item_path),
         child_path(item_path, "maximum_slew_per_second"));
     if (maximum_slew <= 0.0) {
-      fail(child_path(item_path, "maximum_slew_per_second"),
-           "must be positive");
+      fail(child_path(item_path, "maximum_slew_per_second"), core::ProblemKind::cardinality);
     }
     result.push_back(core::RuntimeScaleRouteQualificationDTO{
         parse_identity<core::ControlRouteId>(
@@ -743,7 +742,7 @@ parse_runtime_scale_route_qualifications(const CanonicalValue& value,
                          [](const auto& left, const auto& right) {
                            return left.control_route_id == right.control_route_id;
                          }) != result.end()) {
-    fail(path, "duplicate runtime-scale control_route_id");
+    fail(path, core::ProblemKind::duplicate);
   }
   return result;
 }
@@ -781,19 +780,17 @@ parse_runtime_scale_route_qualifications(const CanonicalValue& value,
       parse_identity_set<ControlRouteId>(require_member(object, "legal_control_route_ids", path),
                                          child_path(path, "legal_control_route_ids"));
   if (legal_routes.empty()) {
-    fail(child_path(path, "legal_control_route_ids"), "must contain at least one route");
+    fail(child_path(path, "legal_control_route_ids"), core::ProblemKind::cardinality);
   }
   std::vector<RouteEndpointProjectionDTO> projections =
       parse_route_endpoint_projections(require_member(object, "route_endpoint_projections", path),
                                        child_path(path, "route_endpoint_projections"));
   if (legal_routes.size() != projections.size()) {
-    fail(child_path(path, "route_endpoint_projections"),
-         "must contain exactly one projection per legal route");
+    fail(child_path(path, "route_endpoint_projections"), core::ProblemKind::cardinality);
   }
   for (std::size_t index = 0; index < legal_routes.size(); ++index) {
     if (legal_routes[index] != projections[index].control_route_id) {
-      fail(child_path(path, "route_endpoint_projections"),
-           "projection route IDs must exactly equal legal route IDs");
+      fail(child_path(path, "route_endpoint_projections"), core::ProblemKind::cardinality);
     }
   }
 
@@ -812,8 +809,7 @@ parse_runtime_scale_route_qualifications(const CanonicalValue& value,
           return candidate.control_route_id == qualification.control_route_id;
         });
     if (projection == projections.end()) {
-      fail(child_path(path, "runtime_scale_route_qualifications"),
-           "qualification names a route outside the binding");
+      fail(child_path(path, "runtime_scale_route_qualifications"), core::ProblemKind::out_of_range);
     }
     if (std::find(projection->command_endpoint_role_ids.begin(),
                   projection->command_endpoint_role_ids.end(),
@@ -823,8 +819,7 @@ parse_runtime_scale_route_qualifications(const CanonicalValue& value,
                   projection->state_endpoint_role_ids.end(),
                   qualification.applied_state_endpoint_role_id) ==
             projection->state_endpoint_role_ids.end()) {
-      fail(child_path(path, "runtime_scale_route_qualifications"),
-           "runtime-scale command/applied-state roles are absent from the exact route projection");
+      fail(child_path(path, "runtime_scale_route_qualifications"), core::ProblemKind::missing);
     }
   }
 
@@ -899,7 +894,7 @@ parse_runtime_scale_route_qualifications(const CanonicalValue& value,
     const CanonicalValue& value, std::string_view path) {
   const auto& array = require_array(value, path);
   if (array.empty()) {
-    fail(path, "collision_exclusions is non-empty or omitted");
+    fail(path, core::ProblemKind::duplicate);
   }
   std::vector<ComponentAttachmentCollisionExclusionDTO> result;
   result.reserve(array.size());
@@ -913,13 +908,13 @@ parse_runtime_scale_route_qualifications(const CanonicalValue& value,
         require_string(require_member(object, "parent_link", item_path),
                        child_path(item_path, "parent_link"))};
     if (pair.child_link.empty() || pair.parent_link.empty()) {
-      fail(item_path, "link names are non-empty");
+      fail(item_path, core::ProblemKind::empty);
     }
     result.push_back(std::move(pair));
   }
   std::sort(result.begin(), result.end());
   if (std::adjacent_find(result.begin(), result.end()) != result.end()) {
-    fail(path, "duplicate collision exclusion pair");
+    fail(path, core::ProblemKind::duplicate);
   }
   return result;
 }
@@ -934,7 +929,7 @@ parse_runtime_scale_route_qualifications(const CanonicalValue& value,
   // `primary` is written only when true.
   const CanonicalValue* primary = find_member(object, "primary");
   if (primary != nullptr && !(primary->is_bool() && primary->as_bool())) {
-    fail(child_path(path, "primary"), "primary is true or omitted");
+    fail(child_path(path, "primary"), core::ProblemKind::missing);
   }
   const CanonicalValue* exclusions = find_member(object, "collision_exclusions");
   return ComponentAttachmentEdgeDTO{
@@ -969,7 +964,7 @@ template <typename Record, typename Parser, typename Key>
       records.begin(), records.end(),
       [&key](const Record& left, const Record& right) { return key(left) == key(right); });
   if (duplicate != records.end()) {
-    fail(path, "duplicate record identity '" + key(*duplicate).value() + "'");
+    fail(path, core::ProblemKind::duplicate);
   }
   return records;
 }
@@ -1321,11 +1316,6 @@ template <typename Record, typename Converter>
           unit.runtime_profile_revision.value()};
 }
 
-[[nodiscard]] std::string profile_key_label(
-    const RuntimeProfileKey& key) {
-  return "'" + key.first + "' at revision '" + key.second + "'";
-}
-
 void compute_nested_graph_revisions(CellGraphDTO& graph) {
   const auto domain_spec =
       nested_identity_spec("control-domain-revision",
@@ -1362,9 +1352,7 @@ void verify_nested_graph_revisions(const CellGraphDTO& graph) {
   for (const auto& domain : graph.control_domains) {
     if (!detail::verify_content_identity(control_domain_value(domain),
                                          domain_spec)) {
-      fail("$.control_domains",
-           "control_domain_revision mismatch for '" +
-               domain.control_domain_id.value() + "'");
+      fail("$.control_domains", core::ProblemKind::stale);
     }
   }
 
@@ -1374,9 +1362,7 @@ void verify_nested_graph_revisions(const CellGraphDTO& graph) {
   for (const auto& binding : graph.control_bindings) {
     if (!detail::verify_content_identity(control_binding_value(binding),
                                          binding_spec)) {
-      fail("$.control_bindings",
-           "control_binding_revision mismatch for '" +
-               binding.control_binding_id.value() + "'");
+      fail("$.control_bindings", core::ProblemKind::stale);
     }
   }
 
@@ -1386,9 +1372,7 @@ void verify_nested_graph_revisions(const CellGraphDTO& graph) {
   for (const auto& attachment : graph.component_attachments) {
     if (!detail::verify_content_identity(
             component_attachment_value(attachment), attachment_spec)) {
-      fail("$.component_attachments",
-           "component_attachment_revision mismatch for '" +
-               attachment.component_attachment_id.value() + "'");
+      fail("$.component_attachments", core::ProblemKind::stale);
     }
   }
 }
@@ -1406,7 +1390,7 @@ template <typename Record, typename Getter>
 void require_reference(const std::set<std::string, std::less<>>& known, std::string_view value,
                        std::string_view path) {
   if (!known.contains(value)) {
-    fail(path, "dangling reference '" + std::string(value) + "'");
+    fail(path, core::ProblemKind::invalid_value);
   }
 }
 
@@ -1443,9 +1427,10 @@ void require_acyclic(const std::map<std::string, std::vector<std::string>, std::
     }
   }
   if (visited != in_degree.size()) {
+    // The first node a cycle leaves unvisited (or that hangs off one).
     const auto cyclic = std::find_if(in_degree.begin(), in_degree.end(),
-                                     [](const auto& entry) { return entry.second != 0U; });
-    fail(path, "cycle detected at '" + cyclic->first + "'");
+                                     [](const auto& node) { return node.second != 0U; });
+    fail(std::string(path) + "[" + cyclic->first + "]", core::ProblemKind::graph_shape);
   }
 }
 
@@ -1489,27 +1474,20 @@ void validate_intrinsic(const CellGraphDTO& graph) {
       const auto [iterator, inserted] = model_owners.emplace(
           binding.model_instance_id.value(), component.controllable_component_id.value());
       if (!inserted) {
-        fail("controllable_components.model_role_bindings",
-             "model instance '" + binding.model_instance_id.value() +
-                 "' is bound more than once; first owner is '" + iterator->second + "'");
+        fail("controllable_components.model_role_bindings", core::ProblemKind::duplicate);
       }
     }
   }
   for (const auto& model : graph.model_instances) {
     const bool owned = model_owners.contains(model.model_instance_id.value());
     if (owned && model.root_pose_in_cell.has_value()) {
-      fail("model_instances.root_pose_in_cell",
-           "owned model instance '" + model.model_instance_id.value() + "' must omit root pose");
+      fail("model_instances.root_pose_in_cell", core::ProblemKind::graph_shape);
     }
     if (!owned && !model.root_pose_in_cell.has_value()) {
-      fail("model_instances.root_pose_in_cell",
-           "passive model instance '" + model.model_instance_id.value() +
-               "' requires a root pose");
+      fail("model_instances.root_pose_in_cell", core::ProblemKind::graph_shape);
     }
     if (!owned && !model.custom_tcps.empty()) {
-      fail("model_instances.custom_tcps",
-           "passive model instance '" + model.model_instance_id.value() +
-               "' cannot carry custom TCPs");
+      fail("model_instances.custom_tcps", core::ProblemKind::cardinality);
     }
   }
 
@@ -1521,7 +1499,7 @@ void validate_intrinsic(const CellGraphDTO& graph) {
     }
     if (const auto *provider = domain.provider()) {
       if (!provider->locally_valid())
-        fail("control_domains.provider", "invalid provider-domain proof");
+        fail("control_domains.provider", core::ProblemKind::out_of_range);
       require_reference(component_ids,
                         provider->controllable_component_id.value(),
                         "control_domains.provider.controllable_component_id");
@@ -1541,8 +1519,7 @@ void validate_intrinsic(const CellGraphDTO& graph) {
                     component->runtime_unit_ids.end(),
                     provider->provider_runtime_unit_id) ==
               component->runtime_unit_ids.end())
-        fail("control_domains.provider",
-             "provider runtime must belong to its actual component and domain");
+        fail("control_domains.provider", core::ProblemKind::cardinality);
     }
   }
 
@@ -1558,8 +1535,7 @@ void validate_intrinsic(const CellGraphDTO& graph) {
                       "control_bindings.provider_runtime_unit_id");
     const ControlDomainDTO& domain = *domains.at(binding.control_domain_id.value());
     if (domain.provider())
-      fail("control_bindings.control_domain_id",
-           "controller binding cannot target a provider-only domain");
+      fail("control_bindings.control_domain_id", core::ProblemKind::cardinality);
     const auto component = std::find_if(
         graph.controllable_components.begin(),
         graph.controllable_components.end(), [&](const auto& candidate) {
@@ -1574,14 +1550,12 @@ void validate_intrinsic(const CellGraphDTO& graph) {
         std::find(domain.runtime_unit_ids.begin(), domain.runtime_unit_ids.end(),
                   binding.provider_runtime_unit_id) ==
             domain.runtime_unit_ids.end()) {
-      fail("control_bindings.provider_runtime_unit_id",
-           "provider runtime must belong to both the binding component and "
-           "control domain");
+      fail("control_bindings.provider_runtime_unit_id", core::ProblemKind::cardinality);
     }
     if (binding.controller_topology_id !=
             domain.controller().controller_topology_id ||
         binding.topology_revision != domain.controller().topology_revision) {
-      fail("control_bindings", "binding topology identity does not match its control domain");
+      fail("control_bindings", core::ProblemKind::stale);
     }
     const auto [selected_manifest, inserted] =
         provider_manifest_by_instance.emplace(
@@ -1594,9 +1568,7 @@ void validate_intrinsic(const CellGraphDTO& graph) {
             std::tuple{binding.provider_runtime_unit_id.value(),
                        binding.provider_manifest_id.value(),
                        binding.provider_manifest_revision.value()}) {
-      fail("control_bindings",
-           "provider instance '" + binding.provider_instance_id.value() +
-               "' selects more than one provider runtime/manifest identity");
+      fail("control_bindings", core::ProblemKind::ambiguous_reference);
     }
   }
 
@@ -1615,13 +1587,13 @@ void validate_intrinsic(const CellGraphDTO& graph) {
     const Endpoint child{attachment.child.controllable_component_id.value(),
                          attachment.child.attachment_interface_id.value()};
     if (parent.first == child.first) {
-      fail("component_attachments", "a component cannot attach to itself");
+      fail("component_attachments", core::ProblemKind::cardinality);
     }
     if (!attachment_edges.emplace(parent, child).second) {
-      fail("component_attachments", "duplicate attachment edge");
+      fail("component_attachments", core::ProblemKind::duplicate);
     }
     if (!child_components.insert(child.first).second) {
-      fail("component_attachments", "one child component has multiple incoming attachments");
+      fail("component_attachments", core::ProblemKind::invalid_value);
     }
     attachment_dependencies[parent.first].push_back(child.first);
   }
@@ -1631,19 +1603,13 @@ void validate_intrinsic(const CellGraphDTO& graph) {
     const bool has_model = !component.model_role_bindings.empty();
     const bool is_child = child_components.contains(component.controllable_component_id.value());
     if (!has_model && component.root_pose_in_cell.has_value()) {
-      fail("controllable_components.root_pose_in_cell",
-           "component '" + component.controllable_component_id.value() +
-               "' has no model binding and must omit root pose");
+      fail("controllable_components.root_pose_in_cell", core::ProblemKind::graph_shape);
     }
     if (has_model && is_child && component.root_pose_in_cell.has_value()) {
-      fail("controllable_components.root_pose_in_cell",
-           "attached child component '" + component.controllable_component_id.value() +
-               "' must omit root pose");
+      fail("controllable_components.root_pose_in_cell", core::ProblemKind::graph_shape);
     }
     if (has_model && !is_child && !component.root_pose_in_cell.has_value()) {
-      fail("controllable_components.root_pose_in_cell",
-           "unattached spatial component '" + component.controllable_component_id.value() +
-               "' requires a root pose");
+      fail("controllable_components.root_pose_in_cell", core::ProblemKind::graph_shape);
     }
   }
 }
@@ -1662,7 +1628,7 @@ TypedCellGraphCandidate decode_cell_graph_candidate(const ParsedArtifactCandidat
   const std::string& api_version =
       require_string(require_member(object, "api_version", "$"), "$.api_version");
   if (api_version != core::kCellGraphApiVersion) {
-    fail("$.api_version", "expected manyforge.cell_graph.v2");
+    fail("$.api_version", core::ProblemKind::version_unsupported);
   }
 
   CellGraphDTO graph{
@@ -1724,31 +1690,30 @@ GraphIdentityReadyCellGraphCandidate prepare_cell_graph_identity(
   }
 
   std::map<RuntimeProfileKey, const QualifiedRuntimeProfile*> profile_index;
-  for (const auto& profile : qualified_runtime_profiles) {
+  for (std::size_t index = 0U; index < qualified_runtime_profiles.size(); ++index) {
+    const auto& profile = qualified_runtime_profiles[index];
     const RuntimeProfileKey key = runtime_profile_key(profile.value());
+    // The profile at its exact revision is the item (its key in the path).
+    const std::string profile_path =
+        "qualified_runtime_profiles[" + key.first + "@" + key.second + "]";
     if (!selected_profiles.contains(key)) {
+      // A selected id at another revision is stale; any other is unused.
       const bool selected_id = std::any_of(
           selected_profiles.begin(), selected_profiles.end(),
-          [&key](const RuntimeProfileKey& selected) {
-            return selected.first == key.first;
-          });
-      fail("qualified_runtime_profiles",
-           (selected_id ? "stale runtime-profile revision "
-                        : "unused extra runtime profile ") +
-               profile_key_label(key));
+          [&key](const RuntimeProfileKey& selected) { return selected.first == key.first; });
+      fail(profile_path, selected_id ? core::ProblemKind::stale : core::ProblemKind::not_allowed);
     }
     if (!profile_index.emplace(key, &profile).second) {
-      fail("qualified_runtime_profiles",
-           "duplicate exact runtime profile " + profile_key_label(key));
+      fail(profile_path, core::ProblemKind::duplicate);
     }
   }
 
   CellGraphDTO graph = source_graph;
   const auto materialized_io_devices =
       MaterializeRetainedIoProviderDevices(graph);
-  if (!materialized_io_devices.ok())
-    fail("$.runtime_units",
-         materialized_io_devices.error().details.at("reason"));
+  if (!materialized_io_devices.ok()) {
+    throw core::TypedError(materialized_io_devices.error());
+  }
   const auto& schema_registry = build_qualified_closed_schema_registry();
   detail::CumulativeNormalizedValueBudget normalized_configuration_budget;
   for (std::size_t index = 0U; index < graph.runtime_units.size(); ++index) {
@@ -1756,9 +1721,10 @@ GraphIdentityReadyCellGraphCandidate prepare_cell_graph_identity(
     const RuntimeProfileKey key = runtime_profile_key(unit);
     const auto found = profile_index.find(key);
     if (found == profile_index.end()) {
-      fail("qualified_runtime_profiles",
-           "missing runtime profile " + profile_key_label(key) +
-               " for runtime unit '" + unit.runtime_unit_id.value() + "'");
+      throw core::ProblemError(
+          "qualified_runtime_profiles[" + key.first + "@" + key.second + "]",
+          core::ProblemKind::missing)
+          .WithActual(unit.runtime_unit_id.value());
     }
     const auto& schema_ref =
         found->second->value().configuration_schema_ref;
@@ -1766,9 +1732,9 @@ GraphIdentityReadyCellGraphCandidate prepare_cell_graph_identity(
         schema_registry.find_qualified_value_schema(
             schema_ref.schema_id, schema_ref.schema_revision);
     if (schema_entry == nullptr) {
-      fail("qualified_runtime_profiles",
-           "runtime profile " + profile_key_label(key) +
-               " selects a value schema not qualified by this build");
+      fail("qualified_runtime_profiles[" + key.first + "@" + key.second +
+               "].configuration_schema_ref",
+           core::ProblemKind::unsupported);
     }
 
     const std::string configuration_path =
@@ -1787,27 +1753,31 @@ GraphIdentityReadyCellGraphCandidate prepare_cell_graph_identity(
         static_cast<void>(detail::require_ros2_control_execution_runtime_required_rows(
             graph, unit));
       }
-    } catch (const RetainedBundleError& error) {
-      fail(configuration_path, error.what());
-    } catch (const ClosedSchemaError& error) {
-      fail(configuration_path, error.what());
-    } catch (const CanonicalValueError& error) {
-      fail(configuration_path, error.what());
+    } catch (const RetainedBundleError &) {
+      // A ManyForge retained-bundle codec refusal: the configuration refusal
+      // is this boundary's own; its prose is not outside text.
+      fail(configuration_path, core::ProblemKind::invalid_value);
+    } catch (const CanonicalValueError &) {
+      fail(configuration_path, core::ProblemKind::invalid_value);
+    } catch (const core::ProblemError &error) {
+      throw error.Within(configuration_path);
     }
   }
 
   const auto io_catalog = ResolveRetainedIoSignalCatalog(graph);
-  if (!io_catalog.ok())
-    fail("$.runtime_units", io_catalog.error().details.at("reason"));
+  if (!io_catalog.ok()) {
+    throw core::TypedError(io_catalog.error());
+  }
   const auto io_devices = ResolveRetainedIoProviderDevices(graph);
-  if (!io_devices.ok())
-    fail("$.runtime_units", io_devices.error().details.at("reason"));
+  if (!io_devices.ok()) {
+    throw core::TypedError(io_devices.error());
+  }
 
   CanonicalValue normalized_root = graph_value(graph);
   try {
     detail::validate_canonical_value_output_budget(normalized_root);
-  } catch (const ClosedSchemaError& error) {
-    fail("$", error.what());
+  } catch (const core::ProblemError &error) {
+    throw error.Within("$");
   }
   return GraphIdentityReadyCellGraphCandidate(
       std::move(graph), std::move(normalized_root));
@@ -1833,8 +1803,7 @@ GraphRevisionVerifiedCellGraph verify_graph_revision(
   verify_nested_graph_revisions(candidate.graph());
   if (!detail::verify_content_identity(candidate.normalized_root(),
                                        graph_identity_spec())) {
-    fail("$.graph_revision",
-         "graph_revision does not match normalized graph content");
+    fail("$.graph_revision", core::ProblemKind::stale);
   }
   return GraphRevisionVerifiedCellGraph(candidate);
 }

@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_core/types/projection_common.hpp>
 
 namespace manyforge::persistence {
@@ -19,10 +20,11 @@ class SqliteRecordWriter;
 namespace manyforge::component_manager {
 
 inline constexpr std::string_view kManagerBootstrapJournalSchemaId =
-    "manyforge.internal.component-manager.bootstrap-journal.v2";
+    "manyforge.internal.component-manager.bootstrap-journal.v3";
+/// v3: record digests use the shared content-identity scheme (OD-470).
 /// v2: metadata `records_lost`, set by the record writer when records of this
 /// start were not written.
-inline constexpr std::int64_t kManagerBootstrapJournalSchemaVersion = 2;
+inline constexpr std::int64_t kManagerBootstrapJournalSchemaVersion = 3;
 inline constexpr std::int64_t kManagerBootstrapJournalSqliteApplicationId =
     1296450122;
 inline constexpr std::size_t kMaximumBootstrapAttempts = 64U;
@@ -32,9 +34,9 @@ inline constexpr std::int64_t
     kMaximumBootstrapJournalDatabasePageImageBytes =
         64LL * 1024LL * 1024LL;
 
-class ManagerBootstrapJournalError : public std::runtime_error {
+class ManagerBootstrapJournalError : public ManagerProblemError {
  public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 class ManagerBootstrapJournalConflictError final

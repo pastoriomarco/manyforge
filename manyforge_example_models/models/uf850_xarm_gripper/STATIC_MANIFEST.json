@@ -19,8 +19,8 @@
   "files": [
     {
       "path": "README.md",
-      "sha256": "c95ae8cf4960e2d23fa24babf231385d2fda92db3a06134e84296076c615a9a1",
-      "size_bytes": 2261
+      "sha256": "abc1ccd8e83100275b89cd35d5370e58a224b1f22e3bbd3937755b89ce27fe29",
+      "size_bytes": 2937
     },
     {
       "path": "licenses/xarm_ros2.LICENSE",
@@ -139,8 +139,8 @@
     },
     {
       "path": "uf850_xarm_gripper.urdf",
-      "sha256": "3ed387912c3565203f26d285173b1d0e86c596bd08f491078354f3f4601753f2",
-      "size_bytes": 25501
+      "sha256": "8b93103e75e578e8a7ba694f5694dd359d7f2d3bbdc6f5df369d9c9f7ac51c70",
+      "size_bytes": 25635
     },
     {
       "path": "upstream_source/uf850_xarm_gripper.expanded.srdf",

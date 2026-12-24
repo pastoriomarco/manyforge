@@ -1,5 +1,12 @@
-// Isolated timing build reuses the production Kernel fixtures; product is uninstrumented.
-#include "test_execution_kernel.cpp"
+// Isolated timing build: the Kernel test fixtures (shared header, compiled
+// once here) over an instrumented Kernel; the product is uninstrumented.
+// Most fixtures are used only by the Kernel test file, not here.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-const-variable"
+#include "execution_kernel_test_fixtures.hpp"
+#pragma GCC diagnostic pop
 #include <manyforge_core/detail/lookahead_retirement_timing.hpp>
 
 namespace manyforge::core {
@@ -102,7 +109,7 @@ TEST_F(ExecutionKernelTiming, DetachedKernelRefusesParkedLauncher) {
   ASSERT_EQ(launch.wait_for(std::chrono::seconds(2)), std::future_status::ready);
   const auto result = launch.get();
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "scheduler_not_ready");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::scheduler_not_ready));
   EXPECT_EQ(planner.plan_count, 0);
   EXPECT_EQ(execution.execute_count, 0);
   EXPECT_FALSE(detail::pre_execute_timeout.load());
@@ -141,7 +148,7 @@ TEST_F(PortParticipantKernelTiming, EndedExecutionShowsItsErrorWithItsFact) {
   EXPECT_EQ(ended_as(*pkernel), "failed");
   const auto error = pkernel->get_execution_snapshot().error;
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"), "backend_stopped_without_addressed_stop");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::backend_stopped_without_addressed_stop));
   EXPECT_EQ(pkernel->get_status().fact->error, error);
   detail::settle_publication_release = true;
   ASSERT_TRUE(wait_for_ended(*pkernel, "failed"));
@@ -202,7 +209,7 @@ TEST_F(ExecutionKernelTiming, LateSettlerPublishesNothingAfterTheEnd) {
   const auto settled = owner.settle_addressed_participant_stop(
       {started.value(), stage.stop_event_id, containment, OperationParticipantPayloadKind::kMotion,
        false});
-  ASSERT_TRUE(settled.ok()) << settled.error().message;
+  ASSERT_TRUE(settled.ok()) << ErrorJson(settled.error());
   const auto ended = owner.get_status();
   ASSERT_TRUE(ended.fact.has_value());
   EXPECT_EQ(ended.fact->kind, ParticipantExecutionFactKind::kPreemptedByAddressedStop);

@@ -1,10 +1,12 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <string_view>
 
 #include <manyforge_core/time/iclock.hpp>
@@ -94,6 +96,21 @@ inline constexpr std::string_view scheduler_priority_name(
   return "unknown";
 }
 
+/// A wake of one callback on one scheduler lane, made once at configuration
+/// and posted from any thread, a ROS callback included (OD-111,
+/// OD-499 (51) (h)): the callback runs once on its lane soon after a post;
+/// posts before that run starts merge into it, a post during the run makes
+/// one more run.
+class IScheduledWake {
+ public:
+  virtual ~IScheduledWake() = default;
+  /// The run holds `owner` (the object the callback is a member of) while it
+  /// runs and does nothing once `owner` went. The production scheduler's
+  /// post never allocates and never waits for a run; it only takes its
+  /// lane's queue lock for a few pointer writes.
+  virtual void post(std::weak_ptr<const void> owner) noexcept = 0;
+};
+
 /// Abstract scheduler interface for deferred callbacks.
 /// No std::this_thread::sleep_for in core.
 /// Production: backed by rclcpp timers or a timer thread.
@@ -114,6 +131,13 @@ class IScheduler {
   virtual ScheduleHandle schedule(
       TimePoint deadline, std::function<void()> callback,
       SchedulerPriority priority = SchedulerPriority::Lifecycle) = 0;
+
+  /// Configuration: a wake of `callback` on `priority`'s lane. The
+  /// production scheduler (SimpleScheduler) posts it without allocating;
+  /// this default, for the test schedulers, schedules the callback, due at
+  /// once, on each post not already pending.
+  [[nodiscard]] virtual std::shared_ptr<IScheduledWake> make_wake(
+      std::function<void()> callback, SchedulerPriority priority);
 
   /// Cancel a previously scheduled callback. No-op if already fired or invalid.
   virtual void cancel(ScheduleHandle handle) = 0;
@@ -166,5 +190,44 @@ class IScheduler {
     std::terminate();
   }
 };
+
+namespace detail {
+
+/// `IScheduler::make_wake`'s default: one `schedule` per post not already
+/// pending (allocates; test schedulers only).
+class ScheduledWakeOnSchedule final
+    : public IScheduledWake,
+      public std::enable_shared_from_this<ScheduledWakeOnSchedule> {
+ public:
+  ScheduledWakeOnSchedule(IScheduler& scheduler, std::function<void()> callback,
+                          SchedulerPriority priority)
+      : scheduler_(scheduler), callback_(std::move(callback)), priority_(priority) {}
+
+  void post(std::weak_ptr<const void> owner) noexcept override {
+    if (pending_.exchange(true, std::memory_order_acq_rel)) return;
+    scheduler_.schedule(
+        TimePoint{0},
+        [self = weak_from_this(), owner = std::move(owner)] {
+          const auto wake = self.lock();
+          if (!wake) return;
+          wake->pending_.store(false, std::memory_order_release);
+          if (const auto held = owner.lock()) wake->callback_();
+        },
+        priority_);
+  }
+
+ private:
+  IScheduler& scheduler_;
+  const std::function<void()> callback_;
+  const SchedulerPriority priority_;
+  std::atomic<bool> pending_{false};
+};
+
+}  // namespace detail
+
+inline std::shared_ptr<IScheduledWake> IScheduler::make_wake(
+    std::function<void()> callback, const SchedulerPriority priority) {
+  return std::make_shared<detail::ScheduledWakeOnSchedule>(*this, std::move(callback), priority);
+}
 
 }  // namespace manyforge::core

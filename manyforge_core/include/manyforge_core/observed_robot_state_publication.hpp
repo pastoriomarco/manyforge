@@ -1,5 +1,7 @@
 #pragma once
 
+#include <manyforge_core/types/error_code.hpp>
+
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -73,7 +75,8 @@ struct ObservedRobotStatePublishResult {
   bool complete = false;
   bool velocities_complete = false;
   std::uint64_t sequence = 0;
-  const char* reason = "";
+  /// Why the sample was refused; unset when it was published (CORE, H-C 3).
+  std::optional<ErrorReason> reason;
 };
 
 struct ObservedRobotStatePublicationMetrics {
@@ -204,7 +207,6 @@ class ObservedRobotStatePublication final {
   /// NRT value-copy surface for bindings/diagnostics. RT consumers use
   /// acquire() so no allocation or mutable storage crosses the hot path.
   [[nodiscard]] std::optional<ObservedRobotStateSnapshotDTO> snapshot(std::int64_t now_ns) const;
-  [[nodiscard]] std::optional<ObservedRobotStateSnapshotDTO> snapshot_latest() const;
 
   [[nodiscard]] std::span<const std::string> canonical_joint_names() const {
     return canonical_joint_names_;
@@ -212,11 +214,6 @@ class ObservedRobotStatePublication final {
   [[nodiscard]] const std::string& joint_order_token() const noexcept { return joint_order_token_; }
   [[nodiscard]] ObservedRobotStatePublicationMetrics metrics() const noexcept;
   [[nodiscard]] std::vector<ObservedRobotStateSourceMetrics> source_metrics() const;
-  /// Construction-time source identity in authority-precedence order. This
-  /// bounded NRT readback lets an enclosing addressed owner prove that an
-  /// injected single-writer publication has exactly the adapter's sources;
-  /// mutable lane storage remains private.
-  [[nodiscard]] std::vector<ObservedRobotStateSourceConfig> source_configs() const;
 
  private:
   ReadView acquire_slot(const SourceLane& lane, std::size_t index) const noexcept;

@@ -3,6 +3,8 @@
 #include <array>
 
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -11,6 +13,7 @@
 #include <vector>
 
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_deployment/model_source.hpp>
 
 #include "activation_component_profile_internal.hpp"
 #include "activation_deployment_intent_internal.hpp"
@@ -90,6 +93,27 @@ TEST(ActivationComponentLane, ModelWithLanesRequiresOneOfThem) {
             "component_lane_required");
 }
 
+// The refusal's problem carries the offending value (OD-549 (2)): the lane
+// the model has no row for; the profile that needs a lane.
+TEST(ActivationComponentLane, RefusalsCarryTheOffendingValue) {
+  const auto actual_text = [](detail::ActivationDeploymentComponent component) {
+    try {
+      (void)Resolve(std::move(component));
+    } catch (const c::TypedError &error) {
+      const auto *details =
+          c::DetailsOf<manyforge::link::ErrorDetailsValidationProblemT>(error.error());
+      if (details != nullptr && details->problem != nullptr &&
+          details->problem->actual.Astext() != nullptr)
+        return details->problem->actual.Astext()->value;
+    }
+    return std::string{};
+  };
+  EXPECT_EQ(actual_text(Component("robotiq.robotiq_2f_140", "simulator")), "simulator");
+  EXPECT_EQ(actual_text(Component("robotiq.robotiq_2f_140", std::nullopt)),
+            "robotiq.robotiq_2f_140");
+  EXPECT_EQ(actual_text(Component("manyforge.passive_tool", "mock")), "mock");
+}
+
 TEST(ActivationComponentLane, PneumaticToolMayBeLaneFree) {
   auto profiles = Resolve(Component("ufactory.lite_gripper", std::nullopt));
   ASSERT_EQ(profiles.size(), 1U);
@@ -131,7 +155,7 @@ TEST(ActivationComponentLane, PassiveToolPayloadComesFromTheUrdfInertials) {
   tcp.child_link_name = "passive_tool_tcp";
   tcp.origin = {};
   urdf.joints = {body, tcp};
-  EXPECT_FALSE(detail::passive_tool_urdf_payload(urdf, "passive_tool_mount").has_value());
+  EXPECT_FALSE(detail::model_urdf_payload(urdf, "passive_tool_mount").has_value());
 
   d::UrdfInertialIr inertial{};
   inertial.mass_kg = 0.5;
@@ -140,7 +164,7 @@ TEST(ActivationComponentLane, PassiveToolPayloadComesFromTheUrdfInertials) {
   inertial.mass_kg = 1.5;
   inertial.origin.xyz_m = {0.0, 0.0, 0.0};
   urdf.links[0].inertial = inertial;
-  const auto payload = detail::passive_tool_urdf_payload(urdf, "passive_tool_mount");
+  const auto payload = detail::model_urdf_payload(urdf, "passive_tool_mount");
   ASSERT_TRUE(payload.has_value());
   EXPECT_DOUBLE_EQ(payload->find_object_member("mass_kg")->as_number(), 2.0);
   const auto &center = payload->find_object_member("center_of_mass_m")->as_array();
@@ -151,6 +175,39 @@ TEST(ActivationComponentLane, PassiveToolPayloadComesFromTheUrdfInertials) {
   EXPECT_NEAR(center[2].as_number(), 0.5 * 0.08 / 2.0, 1e-12);
 }
 
+// OD-477 N5: the D435 bracket's and the D435's payloads come from their
+// URDFs: 9 g (maintainer) at the bracket plate's centroid in its mount frame,
+// 72 g (Intel datasheet) at the camera body's centre in camera_link.
+TEST(ActivationComponentLane, BracketAndCameraPayloadsComeFromTheirModels) {
+  const auto urdf_of = [](const char *relative) {
+    std::ifstream in(std::filesystem::path(MANYFORGE_WORKSPACE_ROOT) / relative,
+                     std::ios::binary);
+    std::string bytes{std::istreambuf_iterator<char>(in), {}};
+    // As the preparer captures it: its package mesh URIs become closure-local
+    // asset URIs (only the inertials are read here).
+    for (std::size_t at = bytes.find("package://"); at != std::string::npos;
+         at = bytes.find("package://", at))
+      bytes.replace(at, 10U, "asset://");
+    return d::parse_model_documents_for_projection(bytes, std::nullopt).urdf;
+  };
+  const auto expect = [](const std::optional<Value> &payload, double mass,
+                         std::array<double, 3> center) {
+    ASSERT_TRUE(payload.has_value());
+    EXPECT_DOUBLE_EQ(payload->find_object_member("mass_kg")->as_number(), mass);
+    const auto &actual = payload->find_object_member("center_of_mass_m")->as_array();
+    ASSERT_EQ(actual.size(), 3U);
+    for (std::size_t axis = 0; axis < 3U; ++axis)
+      EXPECT_NEAR(actual[axis].as_number(), center[axis], 1e-12) << axis;
+  };
+  expect(detail::model_urdf_payload(
+             urdf_of("manyforge_example_models/models/d435_bracket/d435_bracket.urdf"),
+             "d435_bracket_mount"),
+         0.009, {0.022, 0.0001, 0.0015});
+  expect(detail::model_urdf_payload(
+             urdf_of("manyforge_example_models/models/realsense_d435/realsense_d435.urdf"),
+             "camera_link"),
+         0.072, {-0.0082, -0.0175, 0.0});
+}
 // OD-350: `<collision>` links no binding covers join `default_collision`,
 // sorted and merged with an authored default; full coverage changes nothing.
 Value CollisionSemantics(std::vector<std::pair<std::string, std::vector<std::string>>> bodies) {
@@ -361,7 +418,17 @@ TEST(ActivationGeneratedTool, EachJawPairIsAGripperTargetBesideTheBody) {
             detail::generated_tool_resource_role_id("outer"));
   const auto semantics = detail::generated_tool_semantics(tool);
   EXPECT_EQ(semantics.find_object_member("model_group_role_bindings")->as_array().size(), 2U);
-  EXPECT_EQ(semantics.find_object_member("resource_role_bindings")->as_array().size(), 2U);
+  const auto &resources = semantics.find_object_member("resource_role_bindings")->as_array();
+  ASSERT_EQ(resources.size(), 2U);
+  for (const auto &target : {std::string("inner"), std::string("outer")}) {
+    const auto role = detail::generated_tool_resource_role_id(target);
+    const auto resource = std::find_if(resources.begin(), resources.end(), [&](const auto &row) {
+      return row.find_object_member("resource_role_id")->as_string() == role;
+    });
+    ASSERT_NE(resource, resources.end());
+    EXPECT_EQ(resource->find_object_member("source_joint_names")->as_array(),
+              (Array{Value("tool_" + target + "_joint")}));
+  }
   EXPECT_EQ(semantics.find_object_member("frame_role_bindings")->as_array().size(), 3U);
 }
 
@@ -528,7 +595,7 @@ TEST(ActivationGeneratedTool, OnlyTheToolFamilyTakesParameters) {
 }
 
 TEST(ActivationComponentLane, UnknownModelIsRefused) {
-  EXPECT_THROW((void)Resolve(Component("lite6_v0", "mock")), std::invalid_argument);
+  EXPECT_THROW((void)Resolve(Component("lite6_v0", "mock")), c::ProblemError);
 }
 
 TEST(ActivationComponentLane, ModelFreeComponentRefusesAuthoredLane) {
@@ -541,7 +608,7 @@ TEST(ActivationComponentLane, ModelFreeComponentRefusesAuthoredLane) {
        Value(Object{{"runtime_kind", Value("io_provider")},
                     {"runtime_configuration", Value(Object{})}})}});
   const Value intent(Object{
-      {"api_version", Value("manyforge.deployment_intent.v3")},
+      {"api_version", Value("manyforge.deployment_intent.v4")},
       {"collision_rules",
        Value(Array{Value(Object{{"clearance_m", Value(0.001)},
                    {"rule_id", Value("everything")}})})},
@@ -549,7 +616,7 @@ TEST(ActivationComponentLane, ModelFreeComponentRefusesAuthoredLane) {
       {"components", Value(Array{device})},
       {"policies", Value(Object{})}});
   EXPECT_THROW((void)detail::parse_activation_deployment_intent(intent, {}),
-               std::invalid_argument);
+               c::ProblemError);
 }
 
 } // namespace

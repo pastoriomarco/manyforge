@@ -8,6 +8,7 @@ import type {
   FileBrowserResponse,
   CarriedObjectAttachment,
   LogicalSceneObject,
+  ObservedSetMembership,
   LogicalScenePlacement,
   LogicalScenePose,
   LogicalSceneProjection,
@@ -593,7 +594,7 @@ function parseLogicalSceneObject(value: unknown, path: string): LogicalSceneObje
   allowedKeysAt(
     record,
     ['collision_shapes', 'placement', 'provider_evidence', 'scene_resource_id'],
-    ['mass_kg'],
+    ['mass_kg', 'observed_set'],
     path,
   );
   const placementRecord = objectAt(record.placement, `${path}.placement`);
@@ -640,6 +641,28 @@ function parseLogicalSceneObject(value: unknown, path: string): LogicalSceneObje
     ...(record.mass_kg === undefined
       ? {}
       : { mass_kg: positiveNumberAt(record.mass_kg, `${path}.mass_kg`) }),
+    ...(record.observed_set === undefined
+      ? {}
+      : { observed_set: parseObservedSetMembership(record.observed_set, `${path}.observed_set`) }),
+  };
+}
+
+function parseObservedSetMembership(value: unknown, path: string): ObservedSetMembership {
+  const record = objectAt(value, path);
+  allowedKeysAt(record, ['perception_component_id'], ['mesh_index'], path);
+  const meshPath = `${path}.mesh_index`;
+  const meshIndex = record.mesh_index === undefined
+    ? undefined
+    : integerAt(record.mesh_index, meshPath);
+  if (meshIndex !== undefined && (meshIndex < 0 || meshIndex > 0xffff_ffff)) {
+    return fail(meshPath, 'an unsigned 32-bit integer');
+  }
+  return {
+    perception_component_id: stringAt(
+      record.perception_component_id,
+      `${path}.perception_component_id`,
+    ),
+    ...(meshIndex === undefined ? {} : { mesh_index: meshIndex }),
   };
 }
 
@@ -1115,7 +1138,7 @@ export function parseSceneRuntimeProjection(value: unknown): SceneRuntimeProject
             allowedKeysAt(row, [
               'carried_object_attachment_id', 'code', 'command_target_id', 'controllable_component_id',
               'event_id', 'full_text', 'on_grasp_lost', 'scene_resource_id',
-            ], ['signal_error'], path);
+            ], ['signal', 'signal_error', 'stop_error'], path);
             if (row.code !== 'scene.carried_object_lost') {
               return fail(`${path}.code`, 'scene.carried_object_lost');
             }
@@ -1133,6 +1156,18 @@ export function parseSceneRuntimeProjection(value: unknown): SceneRuntimeProject
             if (signalError !== undefined && (!raiseAlarm || !stopMotion)) {
               return fail(`${path}.on_grasp_lost`, 'raise_alarm and stop_motion true when signal_error is present');
             }
+            const signalNames = ['sent', 'published', 'not_applicable', 'failed'] as const;
+            let signal: typeof signalNames[number] | undefined;
+            if (Object.hasOwn(row, 'signal')) {
+              const signalName = stringAt(row.signal, `${path}.signal`);
+              if (!signalNames.includes(signalName as typeof signalNames[number])) {
+                return fail(`${path}.signal`, 'sent, published, not_applicable or failed');
+              }
+              signal = signalName as typeof signalNames[number];
+            }
+            const stopError = Object.hasOwn(row, 'stop_error')
+              ? nonEmptyStringAt(row.stop_error, `${path}.stop_error`)
+              : undefined;
             return {
               carried_object_attachment_id: nonEmptyStringAt(
                 row.carried_object_attachment_id,
@@ -1153,7 +1188,9 @@ export function parseSceneRuntimeProjection(value: unknown): SceneRuntimeProject
                 stop_motion: stopMotion,
               },
               scene_resource_id: nonEmptyStringAt(row.scene_resource_id, `${path}.scene_resource_id`),
+              ...(signal === undefined ? {} : { signal }),
               ...(signalError === undefined ? {} : { signal_error: signalError }),
+              ...(stopError === undefined ? {} : { stop_error: stopError }),
             };
           }),
         }

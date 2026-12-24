@@ -5,10 +5,18 @@ name: manyforge-image
 # (ghcr.io/<owner>/manyforge-ros:<VERSION>, resolved to its digest; no ROS
 # rebuild) on GitHub's own amd64 and arm64 runners, pushed by digest and
 # published as one multi-arch image ghcr.io/<owner>/manyforge:<VERSION>.
+# The release also publishes the hand-eye companion from the same ROS base.
 # It runs by itself when ros-image succeeds on a release tag vX.Y.Z (GitHub
 # runs workflow_run from this file on the default branch) and builds exactly
 # that tagged commit. Rerun by hand on the tag with
 #   gh workflow run manyforge-image.yml --ref vX.Y.Z
+# A release candidate is started by hand on dev:
+#   gh workflow run manyforge-image.yml --ref dev
+# It builds the dispatched dev commit FROM the manyforge-ros:inputs-<hash>
+# image of that commit (which must already be published by ros-image; nothing
+# builds ROS here) and publishes manyforge:dev-<12-char sha> and
+# manyforge-handeye:dev-<12-char sha> only: never the VERSION tag or latest.
+# A run on any other branch is refused.
 on:
   workflow_run:
     workflows: [ros-image]
@@ -21,7 +29,7 @@ permissions:
 # One release tag at a time, queued, not cancelled. A workflow_run's own ref is
 # the default branch; its tag is the triggering run's head_branch.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -42,30 +50,48 @@ jobs:
       image: ${{ steps.key.outputs.image }}
       version: ${{ steps.key.outputs.version }}
       sha: ${{ steps.key.outputs.sha }}
+      tag: ${{ steps.key.outputs.tag }}
       ros_image: ${{ steps.ros.outputs.ros_image }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
-      # The release tag vVERSION must name exactly the commit checked out.
+      # Release: the tag vVERSION must name exactly the commit checked out, and
+      # the image tag is VERSION. Candidate (a manual run on dev): the image tag
+      # is dev-<12-char sha> of the commit checked out. Any other manual branch
+      # run is refused.
       - id: key
         env:
           TAG: ${{ github.event.workflow_run.head_branch || github.ref_name }}
           SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
           version=$(<VERSION)
-          if [[ "$TAG" != "v$version" ]] ||
-              ! git fetch --quiet --no-tags --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG" ||
-              [[ $(git rev-parse "refs/tags/$TAG^{commit}") != "$SHA" ]]; then
-            echo "Run this workflow on the release tag v$version; $TAG is not that tag at $SHA." >&2
-            exit 1
+          if [[ "$EVENT" == workflow_dispatch && "$GITHUB_REF" == refs/heads/* ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/dev ]]; then
+              echo "Run this workflow on dev (release candidate) or on the release tag v$version; $GITHUB_REF is neither." >&2
+              exit 1
+            fi
+            tag="dev-${SHA:0:12}"
+            ros_tag=$(scripts/ci/ros-image-inputs.sh)
+          else
+            if [[ "$TAG" != "v$version" ]] ||
+                ! git fetch --quiet --no-tags --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG" ||
+                [[ $(git rev-parse "refs/tags/$TAG^{commit}") != "$SHA" ]]; then
+              echo "Run this workflow on the release tag v$version; $TAG is not that tag at $SHA." >&2
+              exit 1
+            fi
+            tag=$version
+            ros_tag=$version
           fi
           {
             echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/manyforge"
             echo "version=$version"
             echo "sha=$SHA"
+            echo "tag=$tag"
+            echo "ros_tag=$ros_tag"
           } | tee -a "$GITHUB_OUTPUT"
 
       - uses: docker/login-action@v3
@@ -77,11 +103,15 @@ jobs:
       - id: ros
         env:
           ROS: ghcr.io/${{ github.repository_owner }}/manyforge-ros
-          VERSION: ${{ steps.key.outputs.version }}
+          ROS_TAG: ${{ steps.key.outputs.ros_tag }}
         run: |
           set -euo pipefail
           ros=${ROS,,}
-          digest=$(docker buildx imagetools inspect "$ros:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          if ! manifest=$(docker buildx imagetools inspect "$ros:$ROS_TAG" --format '{{json .Manifest}}'); then
+            echo "The ROS image $ros:$ROS_TAG is not published. Wait for ros-image to finish for this commit (or run it), then start this workflow again." >&2
+            exit 1
+          fi
+          digest=$(jq -r .digest <<< "$manifest")
           [[ "$digest" == sha256:* ]]
           echo "ros_image=$ros@$digest" | tee -a "$GITHUB_OUTPUT"
 
@@ -116,6 +146,16 @@ jobs:
           docker image prune -af
           df -h /
 
+      # Some files need about 7 GB to compile; four at once can exceed the
+      # 16 GB runner.
+      - name: Add swap for heavy compiles
+        run: |
+          sudo fallocate -l 16G /mnt/manyforge.swap
+          sudo chmod 600 /mnt/manyforge.swap
+          sudo mkswap /mnt/manyforge.swap
+          sudo swapon /mnt/manyforge.swap
+          free -h
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.inputs.outputs.sha }}
@@ -128,6 +168,21 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
+      - name: Resolve previous compiler cache
+        id: ccache
+        env:
+          IMAGE: ${{ needs.inputs.outputs.image }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          ref="$IMAGE:ccache-v1-$ARCH"
+          seed=scratch
+          if manifest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}') &&
+              digest=$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' <<< "$manifest"); then
+            seed="$IMAGE@$digest"
+          fi
+          printf 'ref=%s\nseed=%s\n' "$ref" "$seed" >> "$GITHUB_OUTPUT"
+
       # Pushed by digest only; the merge job tags the multi-arch index.
       - id: build
         uses: docker/build-push-action@v6
@@ -137,6 +192,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             MANYFORGE_ROS_IMAGE=${{ needs.inputs.outputs.ros_image }}
+            MANYFORGE_CCACHE_SEED=${{ steps.ccache.outputs.seed }}
             MANYFORGE_VERSION=${{ needs.inputs.outputs.version }}
             MANYFORGE_REVISION=${{ needs.inputs.outputs.sha }}
             MANYFORGE_SOURCE=${{ github.server_url }}/${{ github.repository }}
@@ -150,6 +206,23 @@ jobs:
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
+      # Use the same builder, context and seed so this target reuses the build
+      # above. The exported image holds only compiler cache data.
+      - name: Publish compiler cache
+        continue-on-error: true
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.manyforge
+          target: ccache-export
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            MANYFORGE_ROS_IMAGE=${{ needs.inputs.outputs.ros_image }}
+            MANYFORGE_CCACHE_SEED=${{ steps.ccache.outputs.seed }}
+          tags: ${{ steps.ccache.outputs.ref }}
+          push: true
+          provenance: false
+
       - name: Record digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -162,6 +235,36 @@ jobs:
         with:
           name: digests-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Build hand-eye companion
+        id: handeye
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: manyforge_handeye/Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: MANYFORGE_ROS_IMAGE=${{ needs.inputs.outputs.ros_image }}
+          outputs: type=image,name=${{ needs.inputs.outputs.image }}-handeye,push-by-digest=true,name-canonical=true,push=true
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ needs.inputs.outputs.image }}-handeye
+          subject-digest: ${{ steps.handeye.outputs.digest }}
+          push-to-registry: true
+
+      - name: Record hand-eye digest
+        env:
+          DIGEST: ${{ steps.handeye.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/handeye-digests"
+          touch "$RUNNER_TEMP/handeye-digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: handeye-digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/handeye-digests/*
           if-no-files-found: error
           retention-days: 1
 
@@ -182,6 +285,12 @@ jobs:
           pattern: digests-*
           merge-multiple: true
 
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/handeye-digests
+          pattern: handeye-digests-*
+          merge-multiple: true
+
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -190,10 +299,32 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
+      - name: Publish multi-arch hand-eye companion
+        id: publish-handeye
+        env:
+          IMAGE: ${{ needs.inputs.outputs.image }}-handeye
+          TAG: ${{ needs.inputs.outputs.tag }}
+        run: |
+          set -euo pipefail
+          sources=()
+          for digest in "$RUNNER_TEMP"/handeye-digests/*; do
+            sources+=("$IMAGE@sha256:$(basename "$digest")")
+          done
+          docker buildx imagetools create --tag "$IMAGE:$TAG" "${sources[@]}"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ needs.inputs.outputs.image }}-handeye
+          subject-digest: ${{ steps.publish-handeye.outputs.digest }}
+          push-to-registry: true
+
       - id: publish
         env:
           IMAGE: ${{ needs.inputs.outputs.image }}
           VERSION: ${{ needs.inputs.outputs.version }}
+          TAG: ${{ needs.inputs.outputs.tag }}
           ROS_IMAGE: ${{ needs.inputs.outputs.ros_image }}
           REVISION: ${{ needs.inputs.outputs.sha }}
           SOURCE: ${{ github.server_url }}/${{ github.repository }}
@@ -203,19 +334,19 @@ jobs:
           for digest in "$RUNNER_TEMP"/digests/*; do
             sources+=("$IMAGE@sha256:$(basename "$digest")")
           done
-          docker buildx imagetools create --tag "$IMAGE:$VERSION" \
+          docker buildx imagetools create --tag "$IMAGE:$TAG" \
             --annotation "index:org.opencontainers.image.source=$SOURCE" \
             --annotation "index:org.opencontainers.image.revision=$REVISION" \
             --annotation "index:org.opencontainers.image.version=$VERSION" \
             --annotation "index:org.opencontainers.image.base.name=$ROS_IMAGE" \
             "${sources[@]}"
-          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           {
             echo "### ManyForge image"
             echo
             echo "- Image: \`$IMAGE@$digest\`"
-            echo "- Release tag: \`$IMAGE:$VERSION\` (commit \`$REVISION\`)"
+            echo "- Tag: \`$IMAGE:$TAG\` (commit \`$REVISION\`, VERSION $VERSION)"
             echo "- Built FROM: \`$ROS_IMAGE\`"
             echo
             echo '```'

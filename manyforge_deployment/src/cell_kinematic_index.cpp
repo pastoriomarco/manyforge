@@ -20,8 +20,14 @@ CellKinematicIndex::CellKinematicIndex(
     for (const auto& role : component.model_role_bindings) {
       owners_.emplace_back(role.model_instance_id,
                            component.controllable_component_id);
+      if (role.model_role_id.value() == kCameraModelRoleId)
+        cameras_.push_back(component.controllable_component_id);
+      if (role.model_role_id.value() == kToolModelRoleId)
+        tools_.push_back(component.controllable_component_id);
     }
   }
+  std::sort(cameras_.begin(), cameras_.end());
+  std::sort(tools_.begin(), tools_.end());
   // Stable, so the first owner in graph order heads each model's run.
   std::stable_sort(owners_.begin(), owners_.end(),
                    [](const auto& left, const auto& right) {
@@ -89,6 +95,9 @@ const core::ControllableComponentId* CellKinematicIndex::tool_on(
     std::string_view interface) const {
   // The primary child; else the first child carrying a TCP (a non-tool
   // sibling, such as a camera, needs no primary mark); else the first child.
+  // A camera is never the tool (OD-471 F2). A tool carrying a tool on its
+  // own `flange` passes through to it (OD-478 Q5: arm flange → D435 bracket
+  // → gripper).
   const core::ControllableComponentId* first = nullptr;
   const core::ControllableComponentId* with_tcp = nullptr;
   for (const auto& edge : edges_) {
@@ -96,6 +105,11 @@ const core::ControllableComponentId* CellKinematicIndex::tool_on(
         edge.parent.attachment_interface_id.value() != interface)
       continue;
     const auto* child = &edge.child.controllable_component_id;
+    if (std::binary_search(cameras_.begin(), cameras_.end(), *child)) continue;
+    if (std::binary_search(tools_.begin(), tools_.end(), *child)) {
+      // The graph is acyclic, so this ends.
+      if (const auto* carried = tool_on(*child, "flange")) child = carried;
+    }
     if (edge.primary) return child;
     if (first == nullptr) first = child;
     if (with_tcp == nullptr && default_tcp_of(*child) != nullptr) with_tcp = child;

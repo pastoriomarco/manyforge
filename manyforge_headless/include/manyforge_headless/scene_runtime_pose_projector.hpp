@@ -25,29 +25,6 @@ namespace manyforge::headless {
 [[nodiscard]] std::string
 SceneRuntimePoseProviderSourceEpoch(const PoseSourceObservation &observation);
 
-enum class SceneRuntimePoseApplicationStatus {
-  kNotRequested,
-  kDeferredBeforePlanning,
-  kDeferredBetweenNodes,
-  kBuffered,
-  kCommitted,
-  kAlreadyApplied,
-  kSkippedAttached,
-  /// A same-origin observation repeats the exact pose already in the scene:
-  /// no transaction was submitted, so the carried projection revision is the
-  /// unchanged current one.
-  kUnchanged,
-};
-
-[[nodiscard]] std::string_view
-ToString(SceneRuntimePoseApplicationStatus status) noexcept;
-
-/// Whether the caller's retained application of its latest observation is a
-/// success that the before-planning latch accepts as planning evidence. An
-/// unchanged sample is a success without a scene commit.
-[[nodiscard]] bool SceneRuntimePoseApplicationRetainsPlanningEvidence(
-    SceneRuntimePoseApplicationStatus status) noexcept;
-
 /// Fixed retained-model pose of the carrier frame in `reference_link`, a
 /// source-local link of the carrier frame's model instance, plus that carrier
 /// frame's source link name for the runtime pose row.
@@ -81,45 +58,6 @@ struct SceneRuntimePoseDeadband final {
   double rotation_rad{};
 };
 
-/// Translation and rotation between two poses.
-struct SceneRuntimePoseDistance final {
-  double translation_m{};
-  double rotation_rad{};
-};
-
-/// One actual attachment holder, including its ManyForge target and validated
-/// model gripper base link.
-struct SceneRuntimePoseHolder final {
-  manyforge::core::ControllableComponentId controllable_component_id;
-  manyforge::core::CommandTargetId command_target_id;
-  std::string gripper_link;
-  friend bool operator==(const SceneRuntimePoseHolder &,
-                         const SceneRuntimePoseHolder &) = default;
-};
-
-/// Rigid body used as the relative observation reference.
-struct SceneRuntimeMeasuredBody final {
-  std::string entity;
-  std::string link;
-  friend bool operator==(const SceneRuntimeMeasuredBody &,
-                         const SceneRuntimeMeasuredBody &) = default;
-};
-
-/// Read-only offset facts exposed beside the matching live pose-source row.
-/// `measured_against` is either a measured body or the literal "cell frame".
-struct SceneRuntimePoseMeasurement final {
-  std::optional<SceneRuntimePoseHolder> holder;
-  std::variant<std::string, SceneRuntimeMeasuredBody> measured_against;
-  std::optional<std::string> source_header_frame_id;
-  manyforge::core::ComponentSceneFrameRefDTO frame;
-  manyforge::core::Pose3DTO current_offset;
-  std::optional<manyforge::core::Pose3DTO> baseline_offset;
-  std::optional<SceneRuntimePoseDistance> drift;
-
-  friend bool operator==(const SceneRuntimePoseMeasurement &,
-                         const SceneRuntimePoseMeasurement &) = default;
-};
-
 [[nodiscard]] SceneRuntimePoseDistance
 SceneRuntimePoseDistanceBetween(const manyforge::core::Pose3DTO &from,
                                 const manyforge::core::Pose3DTO &to) noexcept;
@@ -137,6 +75,17 @@ struct SceneRuntimeCarriedObjectLoss final {
   /// `on_grasp_lost.set_key`, carried into the host's loss row.
   std::string loss_event_id{};
   std::optional<std::string> set_key{};
+  /// Whether the carrier Stop was already requested for this loss (set
+  /// before the signal is sent): a failed signal then needs no second Stop.
+  bool stop_requested{};
+  /// The applied `on_grasp_lost` (`raise_alarm`, `stop_motion` forced by a
+  /// failed signal), for the loss's settlement.
+  bool raise_alarm{};
+  bool detach{};
+  bool signal_attempted{};
+  std::optional<std::string> signal_error{};
+  std::optional<std::string> stop_error{};
+  std::optional<std::string> detach_result{};
 };
 
 /// The components a carried-object-lost Stop names: the holder and
@@ -147,8 +96,11 @@ SceneRuntimeCarrierStopComponents(
     const manyforge::core::CellGraphDTO &graph,
     const manyforge::core::ControllableComponentId &holder);
 
-/// Requests the normal operational Stop of the carrier's motion with reason
-/// `carried_object_lost`; returns the refusal, if any.
+/// Sends the normal operational Stop of the carrier's motion with reason
+/// `carried_object_lost` without waiting (OD-498 (i)): its acceptance is the
+/// Kernel's Stop event and its History record. Returns the typed error when
+/// the Stop could not be sent (it never reached the Kernel; OD-499 (53)
+/// W2-1); a later refusal is settled by the caller.
 using SceneRuntimeCarrierStopRequester =
     std::function<std::optional<manyforge::core::ErrorDTO>(
         const SceneRuntimeCarriedObjectLoss &)>;
@@ -159,9 +111,11 @@ using SceneRuntimeCarrierStopRequester =
 inline constexpr std::string_view kCarriedObjectLostSignalNotApplicable =
     "io_signal_unbound";
 
-/// Publishes the level `true` of the gripper's `carried_object_lost.<target>`
-/// system signal into the execution host's signal ingress; returns the
-/// refusal, if any.
+/// Sends the level `true` of the gripper's `carried_object_lost.<target>`
+/// system signal into the execution host's signal ingress without waiting
+/// (OD-499 (53) W2-2: after the carrier Stop); returns the typed error when
+/// it could not be sent. The host's answer is the caller's typed fact of the
+/// loss (published, not applicable, or failed).
 using SceneRuntimeCarriedObjectLostSignalPublisher =
     std::function<std::optional<manyforge::core::ErrorDTO>(
         const SceneRuntimeCarriedObjectLoss &)>;
@@ -170,18 +124,6 @@ using SceneRuntimeCarriedObjectLostSignalPublisher =
 /// own counter; each scene request of this adapter takes a fresh key.
 using SceneRuntimeRequestKeyMinter =
     std::function<manyforge::core::RequestKey()>;
-
-struct SceneRuntimePoseApplicationResult final {
-  SceneRuntimePoseApplicationStatus status;
-  std::optional<manyforge::core::RequestKey> scene_request_key;
-  std::optional<manyforge::core::ProjectionRevisionDTO> projection_revision;
-  std::optional<manyforge::core::SceneUpdateStatusDTO> update_status;
-  std::optional<SceneRuntimePoseMeasurement> pose_measurement;
-
-  [[nodiscard]] bool valid() const noexcept;
-  friend bool operator==(const SceneRuntimePoseApplicationResult &,
-                         const SceneRuntimePoseApplicationResult &) = default;
-};
 
 /// Manager-local adapter from one admitted pose observation to the sole
 /// logical-scene authority. The adapter owns no source cache or scene truth;
@@ -202,9 +144,10 @@ struct SceneRuntimePoseApplicationResult final {
 /// the gripper's `carried_object_lost.<target>` signal is published `true`
 /// (always); `stop_motion` requests the carrier's motion Stop; `detach`
 /// detaches the object at the observed cell pose. The update is not applied
-/// and the result is the typed error `carried_object_lost` (message: the error
-/// row's full text; details carry the four flags; `raise_alarm` is the
-/// Headless alarm's selector). The baseline is forgotten only after a
+/// and the result is the typed error `carried_object_lost` (its reason the
+/// same token; `raise_alarm` is the Headless alarm's selector, settled by the
+/// caller). The frozen schema gives that code no details arm, so the fact is
+/// its code and reason only. The baseline is forgotten only after a
 /// successful detach, so a refused detach is detected and retried on the next
 /// sample; without `detach` the attachment is marked lost and fires
 /// once.
@@ -232,6 +175,13 @@ public:
         std::string_view apply_policy = {},
         SceneRuntimePoseDeadband deadband = {});
 
+  [[nodiscard]] std::optional<SceneRuntimeCarriedObjectLoss>
+  TakeLastCarriedObjectLoss() {
+    auto out = std::move(last_carried_object_loss_);
+    last_carried_object_loss_.reset();
+    return out;
+  }
+
 private:
   [[nodiscard]] manyforge::core::SceneCommitResultDTO
   Commit(manyforge::core::RequestKey request_key,
@@ -243,8 +193,7 @@ private:
                     const manyforge::core::ProjectionRevisionDTO &projection,
                     manyforge::core::RequestKey request_key,
                     const manyforge::core::Pose3DTO &observed_in_cell,
-                    std::optional<SceneRuntimePoseMeasurement>
-                        pose_measurement = std::nullopt);
+                    std::optional<SceneRuntimePoseMeasurement> pose_measurement);
 
   struct GraspMeasurement final {
     manyforge::core::Pose3DTO baseline_offset;
@@ -278,6 +227,7 @@ private:
   /// loss; a restart re-baselines on the next sample.
   std::mutex grasp_baselines_mutex_;
   std::map<std::string, GraspBaseline> grasp_baselines_;
+  std::optional<SceneRuntimeCarriedObjectLoss> last_carried_object_loss_;
 };
 
 } // namespace manyforge::headless

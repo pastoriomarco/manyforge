@@ -1,8 +1,11 @@
 // Copyright 2026 Marco Pastorio
 // SPDX-License-Identifier: Apache-2.0
 
+#include <rclcpp/graph_listener.hpp>
 #include <manyforge_ros2_control_execution/ros2_transport_resources.hpp>
 #include <manyforge_ros2_control_execution/graph_event_observer.hpp>
+#include <manyforge_ros2_control_execution/graph_watcher.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/time/fake_clock.hpp>
 #include "../src/scene_projection_worker.hpp"
@@ -12,16 +15,19 @@
 #include <control_msgs/srv/query_trajectory_state.hpp>
 #include <gtest/gtest.h>
 #include <rclcpp_action/rclcpp_action.hpp>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <future>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace manyforge::ros2_control_execution {
@@ -86,6 +92,373 @@ TEST(Ros2TransportOwner, GraphObserverRefreshesServiceOnAppearanceAndRemoval) {
   client.reset();
   resources.quiesce();
 }
+namespace {
+// The owner fault's outside text: ros_transport_executor_failed for a throw
+// that is no ManyForge typed error carries its what() and no typed cause.
+std::optional<std::string> FaultExternalText(const std::optional<core::ErrorDTO> &fault) {
+  if (!fault) return std::nullopt;
+  EXPECT_EQ(fault->code, "ros_transport_executor_failed");
+  EXPECT_EQ(fault->cause, nullptr);
+  return fault->external_text ? std::optional<std::string>(fault->external_text->text)
+                              : std::optional<std::string>(std::string{});
+}
+
+// One host-like context shared by every transport of a test (as
+// ros_managed_runtime_host.cpp MakeHostRosContextProvider).
+std::shared_ptr<rclcpp::Context> SharedTestContext() {
+  auto context = std::make_shared<rclcpp::Context>();
+  int argc = 0;
+  context->init(argc, nullptr);
+  return context;
+}
+
+bool WaitUntil(const std::function<bool()> &done,
+               std::chrono::milliseconds bound = std::chrono::seconds(3)) {
+  const auto deadline = std::chrono::steady_clock::now() + bound;
+  while (!done() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  return done();
+}
+
+// One observer on its own transport (own node, own owner executor), counting
+// its refreshes.
+struct CountingObserver final {
+  std::shared_ptr<Ros2TransportResources> resources;
+  std::shared_ptr<std::atomic<unsigned>> refreshes = std::make_shared<std::atomic<unsigned>>(0U);
+  std::shared_ptr<GraphEventObserver> observer;
+
+  CountingObserver(const std::string &name, const std::shared_ptr<rclcpp::Context> &context,
+                   std::function<bool()> recheck = {}) {
+    resources = Ros2TransportResources::create(name, "", 1, [context] { return context; });
+    resources->invoke_creation([&] {
+      auto node = resources->node();
+      observer = resources->retain_entity(std::make_shared<GraphEventObserver>(
+          node, node->get_node_base_interface()->get_default_callback_group(),
+          [count = refreshes] { ++*count; }, std::move(recheck)));
+    });
+    resources->start();
+  }
+  ~CountingObserver() {
+    observer.reset();
+    if (resources) resources->quiesce();
+  }
+};
+
+// One graph change: a node created and destroyed in the context.
+void ChangeGraph(const std::shared_ptr<rclcpp::Context> &context, const std::string &name) {
+  rclcpp::NodeOptions options;
+  options.context(context);
+  (void)std::make_shared<rclcpp::Node>(name, options);
+}
+}  // namespace
+
+// rclcpp 32.0.3: Context::init creates the GraphListener unstarted
+// (context.cpp, Context::init); only NodeGraph::get_graph_event starts it
+// (node_graph.cpp, get_graph_event: add_node + start_if_not_started), and
+// GraphListener::is_started() is public (graph_listener.hpp). ManyForge never
+// starts it: its graph watcher is the only consumer of the graph guard.
+TEST(Ros2TransportOwner, GraphObserversNeverStartTheRclcppGraphListener) {
+  const auto context = SharedTestContext();
+  {
+    CountingObserver first("graph_listener_first", context);
+    CountingObserver second("graph_listener_second", context);
+    const auto before = second.refreshes->load();
+    ChangeGraph(context, "graph_listener_change");
+    EXPECT_TRUE(WaitUntil([&] { return second.refreshes->load() > before; }));
+    // A blocking wait (gripper, simulator requests) uses the watcher too.
+    const auto watcher = GraphWatcher::for_context(context);
+    EXPECT_FALSE(watcher->wait_until([] { return false; }, [] { return false; },
+                                     std::chrono::steady_clock::now() +
+                                         std::chrono::milliseconds(20)));
+    ASSERT_TRUE(context->get_graph_listener());
+    EXPECT_FALSE(context->get_graph_listener()->is_started());
+    EXPECT_FALSE(context->get_graph_listener()->has_node(
+        first.resources->node()->get_node_graph_interface().get()));
+  }
+  context->shutdown("test end");
+}
+
+// The defect this replaces: with rclcpp's per-node graph events only the
+// first watching node of a shared context heard a change. Every order of two
+// and three observers, then removal of the first, each woken by one change.
+TEST(Ros2TransportOwner, OneGraphChangeWakesEveryObserverOfASharedContext) {
+  for (const std::size_t count : {std::size_t{2}, std::size_t{3}}) {
+    std::vector<std::size_t> order(count);
+    for (std::size_t i = 0; i < count; ++i) order[i] = i;
+    do {
+      const auto context = SharedTestContext();
+      {
+        std::vector<std::unique_ptr<CountingObserver>> observers(count);
+        for (const auto index : order)
+          observers[index] = std::make_unique<CountingObserver>(
+              "graph_fanout_" + std::to_string(count) + "_" + std::to_string(index), context);
+        const auto watcher = GraphWatcher::for_context(context);
+        // Let the creation's own changes settle, then make one change.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::vector<unsigned> before;
+        for (const auto &observer : observers) before.push_back(observer->refreshes->load());
+        const auto changes = watcher->graph_changes();
+        ChangeGraph(context, "graph_fanout_change");
+        ASSERT_TRUE(WaitUntil([&] { return watcher->graph_changes() > changes; }));
+        for (std::size_t i = 0; i < count; ++i)
+          EXPECT_TRUE(WaitUntil([&] { return observers[i]->refreshes->load() > before[i]; }))
+              << "observer " << i << " of " << count;
+        // Remove the first registered; the others still hear the next change.
+        observers[order.front()].reset();
+        before.clear();
+        for (const auto &observer : observers)
+          before.push_back(observer ? observer->refreshes->load() : 0U);
+        ChangeGraph(context, "graph_fanout_change_after_removal");
+        for (std::size_t i = 0; i < count; ++i)
+          if (observers[i]) {
+            EXPECT_TRUE(WaitUntil([&] { return observers[i]->refreshes->load() > before[i]; }))
+                << "after removal, observer " << i << " of " << count;
+          }
+        EXPECT_FALSE(context->get_graph_listener()->is_started());
+      }
+      context->shutdown("test end");
+    } while (std::next_permutation(order.begin(), order.end()));
+  }
+}
+
+// OD-644: a client's DDS match raises no graph event. A step waiting on a
+// service that is listed but becomes ready only after the last graph change,
+// with no other traffic, is still woken; the re-check stops at readiness, at
+// withdrawal from the graph and when the observer is removed.
+TEST(Ros2TransportOwner, MatchRecheckWakesAfterTheLastGraphChangeAndStops) {
+  const auto context = SharedTestContext();
+  {
+    const auto listed = std::make_shared<std::atomic<bool>>(true);
+    const auto ready = std::make_shared<std::atomic<bool>>(false);
+    CountingObserver waiting("match_recheck", context,
+                             [listed, ready] { return listed->load() && !ready->load(); });
+    const auto watcher = GraphWatcher::for_context(context);
+    // Refreshes not explained by graph changes are re-checks.
+    const auto rechecks = [&](unsigned refreshes, std::uint64_t changes) {
+      return static_cast<long long>(waiting.refreshes->load() - refreshes) -
+             static_cast<long long>(watcher->graph_changes() - changes);
+    };
+    // Listed and unready, no graph traffic: re-checked.
+    auto refreshes = waiting.refreshes->load();
+    auto changes = watcher->graph_changes();
+    EXPECT_TRUE(WaitUntil([&] { return rechecks(refreshes, changes) >= 2; }));
+    // The match lands (no graph event): the next re-check sees it, then stops.
+    ready->store(true);
+    std::this_thread::sleep_for(3 * GraphWatcher::kMatchRecheck);
+    refreshes = waiting.refreshes->load();
+    changes = watcher->graph_changes();
+    std::this_thread::sleep_for(5 * GraphWatcher::kMatchRecheck);
+    EXPECT_LE(rechecks(refreshes, changes), 0);
+    // Unready again, then withdrawn from the graph: back to graph events only.
+    ready->store(false);
+    waiting.observer->request_refresh();
+    refreshes = waiting.refreshes->load();
+    changes = watcher->graph_changes();
+    EXPECT_TRUE(WaitUntil([&] { return rechecks(refreshes, changes) >= 2; }));
+    listed->store(false);
+    std::this_thread::sleep_for(3 * GraphWatcher::kMatchRecheck);
+    refreshes = waiting.refreshes->load();
+    changes = watcher->graph_changes();
+    std::this_thread::sleep_for(5 * GraphWatcher::kMatchRecheck);
+    EXPECT_LE(rechecks(refreshes, changes), 0);
+    // Removed (cancellation, teardown) while armed: no further refresh.
+    listed->store(true);
+    waiting.observer->request_refresh();
+    EXPECT_TRUE(WaitUntil([&] { return rechecks(refreshes, changes) >= 1; }));
+    // The borrow's final release (unregistration) retires on the owner.
+    waiting.observer.reset();
+    std::this_thread::sleep_for(2 * GraphWatcher::kMatchRecheck);
+    refreshes = waiting.refreshes->load();
+    std::this_thread::sleep_for(5 * GraphWatcher::kMatchRecheck);
+    EXPECT_EQ(waiting.refreshes->load(), refreshes);
+  }
+  context->shutdown("test end");
+}
+
+// OD-644 for a blocking wait (gripper position command, simulator request):
+// readiness that arrives without a graph change ends the wait well before
+// its deadline; an unlisted service is not re-checked.
+TEST(Ros2TransportOwner, BlockingServiceWaitSeesAMatchWithoutAGraphChange) {
+  const auto context = SharedTestContext();
+  {
+    const auto watcher = GraphWatcher::for_context(context);
+    std::atomic<bool> ready{false};
+    std::atomic<unsigned> reads{0U};
+    std::thread match([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      ready.store(true);
+    });
+    const auto began = std::chrono::steady_clock::now();
+    EXPECT_TRUE(watcher->wait_until([&] { return ready.load(); }, [] { return true; },
+                                    began + std::chrono::seconds(5)));
+    EXPECT_LT(std::chrono::steady_clock::now() - began, std::chrono::seconds(2));
+    match.join();
+    // Not listed: only graph changes or the deadline end the wait.
+    const auto changes = watcher->graph_changes();
+    EXPECT_FALSE(watcher->wait_until(
+        [&] { ++reads; return false; }, [] { return false; },
+        std::chrono::steady_clock::now() + 5 * GraphWatcher::kMatchRecheck));
+    EXPECT_LE(reads.load(), 2U + 2U * static_cast<unsigned>(watcher->graph_changes() - changes));
+  }
+  context->shutdown("test end");
+}
+class GraphWatcherTestPeer {
+ public:
+  static void Fail(GraphWatcher &watcher) { watcher.fail("test"); }
+  static unsigned Starts() { return GraphWatcher::starts_for_tests(); }
+};
+
+// Round 3 (1): a match landing between the refresh and the re-check sample
+// must not disarm with a stale cache. The refresh itself makes the match
+// land right after it cached "not ready" (no graph event follows); the
+// re-check is sampled before the refresh, so the cache converges.
+TEST(Ros2TransportOwner, AMatchBetweenRefreshAndRecheckIsNotLost) {
+  const auto context = SharedTestContext();
+  {
+    const auto matched = std::make_shared<std::atomic<bool>>(false);
+    const auto cached = std::make_shared<std::atomic<bool>>(false);
+    const auto landed = std::make_shared<std::atomic<bool>>(false);
+    auto resources =
+        Ros2TransportResources::create("recheck_split", "", 1, [context] { return context; });
+    std::shared_ptr<GraphEventObserver> observer;
+    resources->invoke_creation([&] {
+      auto node = resources->node();
+      observer = resources->retain_entity(std::make_shared<GraphEventObserver>(
+          node, node->get_node_base_interface()->get_default_callback_group(),
+          [matched, cached, landed] {
+            cached->store(matched->load());
+            // The match lands now, after this refresh read "not ready".
+            if (!landed->exchange(true)) matched->store(true);
+          },
+          [matched] { return !matched->load(); }));  // listed, ready when matched
+    });
+    resources->start();
+    EXPECT_TRUE(WaitUntil([&] { return cached->load(); }));
+    observer.reset();
+    resources->quiesce();
+  }
+  context->shutdown("test end");
+}
+
+// Round 3 (2): concurrent first use elects one watcher before any starts;
+// a losing contender never starts (so never waits on the graph guard).
+TEST(Ros2TransportOwner, ConcurrentFirstUseStartsExactlyOneWatcher) {
+  const auto context = SharedTestContext();
+  {
+    constexpr std::size_t kContenders = 8;
+    const auto starts = GraphWatcherTestPeer::Starts();
+    std::latch go(kContenders);
+    std::vector<std::shared_ptr<GraphWatcher>> elected(kContenders);
+    std::vector<std::thread> contenders;
+    for (std::size_t i = 0; i < kContenders; ++i)
+      contenders.emplace_back([&, i] {
+        go.arrive_and_wait();
+        elected[i] = GraphWatcher::for_context(context);
+      });
+    for (auto &contender : contenders) contender.join();
+    for (const auto &watcher : elected) EXPECT_EQ(watcher, elected.front());
+    EXPECT_EQ(GraphWatcherTestPeer::Starts() - starts, 1U);
+  }
+  context->shutdown("test end");
+}
+
+// Round 3 (3): a failure and a registration never miss each other. On a
+// retained watcher (bypassing for_context's own check), a registration made
+// before the failure is marked failed; one attempted after it is refused
+// with ros_graph_watch_failed and registers nothing.
+TEST(Ros2TransportOwner, ARegistrationAfterAWatchFailureIsRefused) {
+  const auto context = SharedTestContext();
+  {
+    const auto watcher = GraphWatcher::for_context(context);
+    const auto before = watcher->register_post([] {});
+    GraphWatcherTestPeer::Fail(*watcher);
+    EXPECT_TRUE(before->failed());
+    std::string code;
+    try {
+      (void)watcher->register_post([] {});
+    } catch (const core::TypedError &error) {
+      code = error.code();
+    }
+    EXPECT_EQ(code, "ros_graph_watch_failed");
+  }
+  context->shutdown("test end");
+}
+
+// Round 3 (4): a re-check predicate that throws faults its owner (the
+// executor-fault path), it does not keep re-checking silently.
+TEST(Ros2TransportOwner, AThrowingRecheckFaultsTheOwner) {
+  const auto context = SharedTestContext();
+  {
+    CountingObserver throwing("recheck_throws", context, []() -> bool {
+      throw std::runtime_error("graph read failed");
+    });
+    EXPECT_TRUE(WaitUntil([&] { return throwing.resources->executor_fault().has_value(); }));
+    EXPECT_EQ(FaultExternalText(throwing.resources->executor_fault()),
+              std::optional<std::string>("graph read failed"));
+  }
+  context->shutdown("test end");
+}
+
+// A blocking wait parked on the watcher ends when the context shuts down
+// (the pre-shutdown hook stops and joins the watcher, then wakes waiters).
+TEST(Ros2TransportOwner, AParkedBlockingWaitEndsAtContextShutdown) {
+  const auto context = SharedTestContext();
+  const auto watcher = GraphWatcher::for_context(context);
+  std::promise<void> parked;
+  auto waited = std::async(std::launch::async, [&] {
+    return watcher->wait_until(
+        [&parked, first = true]() mutable {
+          if (std::exchange(first, false)) parked.set_value();
+          return false;
+        },
+        [] { return false; }, std::chrono::steady_clock::now() + std::chrono::seconds(10));
+  });
+  parked.get_future().wait();
+  context->shutdown("test end");
+  ASSERT_EQ(waited.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  EXPECT_FALSE(waited.get());
+}
+
+// A failed graph watch is never silent: every observer's owner faults through
+// its executor-fault path with ros_graph_watch_failed, a blocking wait throws
+// it, and a later registration in that context is refused with it.
+TEST(Ros2TransportOwner, AFailedGraphWatchFaultsEveryObserverOwner) {
+  const auto context = SharedTestContext();
+  {
+    CountingObserver first("graph_watch_failed_first", context);
+    CountingObserver second("graph_watch_failed_second", context);
+    const auto watcher = GraphWatcher::for_context(context);
+    GraphWatcherTestPeer::Fail(*watcher);
+    for (const auto *observer : {&first, &second}) {
+      EXPECT_TRUE(WaitUntil([&] { return observer->resources->executor_fault().has_value(); }));
+      // The owner fault carries the watcher's typed error as its typed cause.
+      const auto fault = observer->resources->executor_fault();
+      ASSERT_TRUE(fault.has_value());
+      EXPECT_EQ(fault->code, "ros_transport_executor_failed");
+      ASSERT_NE(fault->cause, nullptr);
+      EXPECT_EQ(fault->cause->code, "ros_graph_watch_failed");
+      EXPECT_EQ(fault->external_text, nullptr);
+    }
+    const auto code_of = [](const auto &call) {
+      try {
+        call();
+      } catch (const core::TypedError &error) {
+        return error.code();
+      }
+      return std::string{};
+    };
+    EXPECT_EQ(code_of([&] {
+                (void)watcher->wait_until([] { return false; }, [] { return false; },
+                                          std::chrono::steady_clock::now() +
+                                              std::chrono::seconds(1));
+              }),
+              "ros_graph_watch_failed");
+    EXPECT_EQ(code_of([&] { (void)GraphWatcher::for_context(context); }),
+              "ros_graph_watch_failed");
+  }
+  context->shutdown("test end");
+}
+
 class Ros2TransportOwnerTestPeer {
 public:
   static bool dispatch_starting(Ros2TransportResources &resources) {
@@ -127,11 +500,14 @@ public:
   }
   static std::thread::id time_critical_thread_id(Ros2TransportResources &resources) {
     std::lock_guard<std::mutex> lock(resources.dispatch_mutex_);
-    return resources.time_critical_thread_id_;
+    return resources.time_critical_.id;
+  }
+  static bool transforms_joined(Ros2TransportResources &resources) {
+    return !resources.transforms_.thread.joinable() && resources.transforms_.finished.load();
   }
   static bool time_critical_joined(Ros2TransportResources &resources) {
-    return !resources.time_critical_thread_.joinable() &&
-           resources.time_critical_spin_finished_.load();
+    return !resources.time_critical_.thread.joinable() &&
+           resources.time_critical_.finished.load();
   }
   static bool owner_joined(Ros2TransportResources &resources) {
     return !resources.spin_thread_.joinable() && resources.spin_finished_.load();
@@ -547,6 +923,61 @@ TEST(Ros2TransportOwner, NotifierFailureSignalsTokenBeforeObserver) {
   resources.quiesce();
 }
 
+// The first stop callback of a failure already sees the typed fault: the
+// snapshot is stored before the failure is published (a refusal built there
+// carries the cause, not the code alone).
+TEST(Ros2TransportOwner, FirstStopCallbackSeesTheTypedFault) {
+  using namespace std::chrono_literals;
+  auto resources_owner = Ros2TransportResources::create("first_stop_typed_fault", "", 1);
+  auto &resources = *resources_owner;
+  auto token = resources.executor_failure_token();
+  std::string seen_cause;
+  std::string seen_code;
+  std::stop_callback first(token, [&] {
+    const auto refusal = resources.executor_failure_error("tool");
+    seen_code = refusal.code;
+    if (refusal.cause) seen_cause = refusal.cause->code;
+  });
+  std::promise<void> observed;
+  auto reported = observed.get_future();
+  resources.set_owner_notification([] {
+    throw core::TypedError(core::MakeError(core::error_codes::kRosGraphWatchFailed));
+  });
+  resources.set_executor_fault_observer([&](std::string_view) { observed.set_value(); });
+  resources.start();
+  ASSERT_TRUE(resources.notify_owner());
+  ASSERT_EQ(reported.wait_for(3s), std::future_status::ready);
+  EXPECT_EQ(seen_code, "ros_transport_executor_failed");
+  EXPECT_EQ(seen_cause, "ros_graph_watch_failed");
+  resources.quiesce();
+}
+
+// The same for a failed dispatch notifier: its typed fault is stored before
+// the failure is published, and the owner still logs it and runs the observer.
+TEST(Ros2TransportOwner, NotifierFailureStoresTheTypedFaultBeforePublishing) {
+  using namespace std::chrono_literals;
+  auto resources_owner = Ros2TransportResources::create("notifier_typed_fault", "", 1);
+  auto &resources = *resources_owner;
+  auto token = resources.executor_failure_token();
+  std::string seen_cause;
+  std::stop_callback first(token, [&] {
+    if (const auto fault = resources.executor_fault(); fault && fault->cause)
+      seen_cause = fault->cause->code;
+  });
+  std::promise<void> observed;
+  auto reported = observed.get_future();
+  resources.set_owner_notification([] {});
+  resources.set_executor_fault_observer([&](std::string_view) { observed.set_value(); });
+  Ros2TransportOwnerTestPeer::set_trigger(resources, [] {
+    throw core::TypedError(core::MakeError(core::error_codes::kRosGraphWatchFailed));
+  });
+  resources.start();
+  EXPECT_FALSE(resources.notify_owner());
+  ASSERT_EQ(reported.wait_for(3s), std::future_status::ready);
+  EXPECT_EQ(seen_cause, "ros_graph_watch_failed");
+  resources.quiesce();
+}
+
 TEST(Ros2TransportOwner, CleanQuiesceDoesNotSignalFailureToken) {
   auto resources_owner = Ros2TransportResources::create("clean_failure_token", "", 1);
   auto &resources = *resources_owner;
@@ -904,7 +1335,7 @@ TEST(Ros2TransportOwner, ThrowingOwnerNotificationClearsDispatchAccounting) {
   resources.start();
   ASSERT_TRUE(resources.notify_owner());
   ASSERT_EQ(reported.wait_for(3s), std::future_status::ready);
-  EXPECT_EQ(resources.executor_fault(),
+  EXPECT_EQ(FaultExternalText(resources.executor_fault()),
             std::optional<std::string>("notification failed"));
   EXPECT_TRUE(Ros2TransportOwnerTestPeer::notification_idle(resources));
   resources.quiesce();
@@ -985,21 +1416,20 @@ TEST(Ros2TransportOwner, CreationRefusesWhileClosingThenRunsAfterJoin) {
   const bool exited = Ros2TransportOwnerTestPeer::wait_owner_exit(resources);
   bool created = false;
   std::string code;
-  std::string reason;
+  std::optional<core::ErrorReason> reason;
   if (exited) {
     try {
       resources.invoke_creation([&] { created = true; });
     } catch (const core::TypedError &error) {
       code = error.code();
-      const auto found = error.details().find("reason");
-      if (found != error.details().end()) reason = found->second;
+      if (error.error().reason) reason = *error.error().reason;
     }
   }
   Ros2TransportOwnerTestPeer::release_foreign_invocation(resources);
   closing.get();
   ASSERT_TRUE(exited);
   EXPECT_EQ(code, "component_not_ready");
-  EXPECT_EQ(reason, "owner_closing");
+  EXPECT_EQ(reason, core::ErrorReason::owner_closing);
   EXPECT_FALSE(created);
   const auto caller = std::this_thread::get_id();
   std::thread::id actual;
@@ -1338,7 +1768,7 @@ TEST(Ros2TransportOwner, ThrowingCallbackReportsFaultAndOwnerExits) {
   resources.start();
   armed.store(true);
   ASSERT_EQ(reported.wait_for(3s), std::future_status::ready);
-  EXPECT_EQ(resources.executor_fault(),
+  EXPECT_EQ(FaultExternalText(resources.executor_fault()),
             std::optional<std::string>("owner callback failure"));
   const auto caller = std::this_thread::get_id();
   resources.invoke([&] {
@@ -1346,6 +1776,108 @@ TEST(Ros2TransportOwner, ThrowingCallbackReportsFaultAndOwnerExits) {
     EXPECT_EQ(std::this_thread::get_id(), caller);
   });
   EXPECT_EQ(notifications.load(), 1);
+  resources.quiesce();
+}
+
+// A ManyForge typed error thrown by a callback is the owner fault's typed
+// cause (C18), not text; an entity creation refused after the fault throws
+// the same typed fault.
+TEST(Ros2TransportOwner, TypedCallbackThrowIsTheFaultsTypedCause) {
+  using namespace std::chrono_literals;
+  std::promise<void> observed;
+  auto reported = observed.get_future();
+  std::atomic<bool> armed{false};
+  std::atomic<bool> once{false};
+  auto resources_owner = Ros2TransportResources::create("owner_typed_fault_test", "", 1);
+  auto &resources = *resources_owner;
+  resources.set_executor_fault_observer([&](std::string_view) {
+    if (!once.exchange(true)) observed.set_value();
+  });
+  const auto timer = resources.node()->create_wall_timer(1ms, [&] {
+    if (armed.load())
+      throw core::TypedError(core::MakeError(core::error_codes::kRosGraphWatchFailed));
+  });
+  resources.start();
+  armed.store(true);
+  ASSERT_EQ(reported.wait_for(3s), std::future_status::ready);
+  const auto fault = resources.executor_fault();
+  ASSERT_TRUE(fault.has_value());
+  EXPECT_EQ(fault->code, "ros_transport_executor_failed");
+  EXPECT_FALSE(fault->reason.has_value());
+  EXPECT_EQ(fault->external_text, nullptr);
+  ASSERT_NE(fault->cause, nullptr);
+  EXPECT_EQ(fault->cause->code, "ros_graph_watch_failed");
+  EXPECT_EQ(fault->cause->producer, "kernel");
+  std::unique_ptr<core::ErrorCause> refused_cause;
+  try {
+    resources.invoke_creation([] {});
+    ADD_FAILURE() << "faulted owner accepted creation";
+  } catch (const core::TypedError &error) {
+    EXPECT_EQ(error.code(), "ros_transport_executor_failed");
+    if (error.error().cause) refused_cause = std::make_unique<core::ErrorCause>(*error.error().cause);
+  }
+  ASSERT_NE(refused_cause, nullptr);
+  EXPECT_EQ(refused_cause->code, "ros_graph_watch_failed");
+  resources.quiesce();
+}
+
+// A ManyForge validator's ProblemError has no code of its own: its typed
+// problem is the owner fault's own `problem` (not text, not a cause).
+TEST(Ros2TransportOwner, ProblemCallbackThrowIsTheFaultsTypedProblem) {
+  using namespace std::chrono_literals;
+  std::promise<void> observed;
+  auto reported = observed.get_future();
+  std::atomic<bool> armed{false};
+  std::atomic<bool> once{false};
+  auto resources_owner = Ros2TransportResources::create("owner_problem_fault_test", "", 1);
+  auto &resources = *resources_owner;
+  resources.set_executor_fault_observer([&](std::string_view) {
+    if (!once.exchange(true)) observed.set_value();
+  });
+  const auto timer = resources.node()->create_wall_timer(1ms, [&] {
+    if (armed.load()) throw core::ProblemError("sample.value", core::ProblemKind::wrong_type);
+  });
+  resources.start();
+  armed.store(true);
+  ASSERT_EQ(reported.wait_for(3s), std::future_status::ready);
+  const auto fault = resources.executor_fault();
+  ASSERT_TRUE(fault.has_value());
+  EXPECT_EQ(fault->code, "ros_transport_executor_failed");
+  EXPECT_EQ(fault->cause, nullptr);
+  EXPECT_EQ(fault->external_text, nullptr);
+  const auto *details = fault->details.Ascomponent_action();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->problem, nullptr);
+  EXPECT_EQ(details->problem->path, "sample.value");
+  EXPECT_EQ(details->problem->problem, core::ProblemKind::wrong_type);
+  resources.quiesce();
+}
+
+// A thrown value that is no std::exception: the fault's reason, no text and
+// no cause.
+TEST(Ros2TransportOwner, NonStdCallbackThrowIsTheFaultsReason) {
+  using namespace std::chrono_literals;
+  std::promise<void> observed;
+  auto reported = observed.get_future();
+  std::atomic<bool> armed{false};
+  std::atomic<bool> once{false};
+  auto resources_owner = Ros2TransportResources::create("owner_non_std_fault_test", "", 1);
+  auto &resources = *resources_owner;
+  resources.set_executor_fault_observer([&](std::string_view) {
+    if (!once.exchange(true)) observed.set_value();
+  });
+  const auto timer = resources.node()->create_wall_timer(1ms, [&] {
+    if (armed.load()) throw 7;
+  });
+  resources.start();
+  armed.store(true);
+  ASSERT_EQ(reported.wait_for(3s), std::future_status::ready);
+  const auto fault = resources.executor_fault();
+  ASSERT_TRUE(fault.has_value());
+  EXPECT_EQ(fault->code, "ros_transport_executor_failed");
+  EXPECT_EQ(fault->reason, core::ErrorReason::unknown_non_std_exception);
+  EXPECT_EQ(fault->external_text, nullptr);
+  EXPECT_EQ(fault->cause, nullptr);
   resources.quiesce();
 }
 
@@ -1371,7 +1903,7 @@ TEST(Ros2TransportOwner, TriggerFailureReportsFaultThenRunsInlineOnce) {
   });
   EXPECT_EQ(calls, 1);
   EXPECT_EQ(reported.wait_for(3s), std::future_status::ready);
-  EXPECT_EQ(resources.executor_fault(),
+  EXPECT_EQ(FaultExternalText(resources.executor_fault()),
             std::optional<std::string>("test notifier failure"));
   resources.quiesce();
   EXPECT_EQ(notifications.load(), 1);
@@ -1538,7 +2070,7 @@ TEST(Ros2TransportOwner, RebuildFailureRetainsFaultAndCleansCandidate) {
                      throw std::runtime_error("prepare failed");
                    }),
                std::runtime_error);
-  EXPECT_EQ(old.executor_fault(), std::optional<std::string>("rebuild test fault"));
+  EXPECT_EQ(FaultExternalText(old.executor_fault()), std::optional<std::string>("rebuild test fault"));
   EXPECT_EQ(destruction.wait_for(std::chrono::seconds(3)), std::future_status::ready);
   EXPECT_THROW(Ros2TransportResources::rebuild_faulted(
                    old, std::chrono::steady_clock::now() + std::chrono::seconds(2), [] {},
@@ -1546,7 +2078,7 @@ TEST(Ros2TransportOwner, RebuildFailureRetainsFaultAndCleansCandidate) {
                                       "rebuild_faulted_candidate", "", 1); },
                    [](Ros2TransportResources &candidate) { FaultOwner(candidate); }),
                std::runtime_error);
-  EXPECT_EQ(old.executor_fault(), std::optional<std::string>("rebuild test fault"));
+  EXPECT_EQ(FaultExternalText(old.executor_fault()), std::optional<std::string>("rebuild test fault"));
 }
 
 TEST(Ros2TransportOwner, RebuildRejectsUnstartedOrClosedReplacement) {
@@ -1566,7 +2098,7 @@ TEST(Ros2TransportOwner, RebuildRejectsUnstartedOrClosedReplacement) {
   };
   check([](Ros2TransportResources &) {});
   check([](Ros2TransportResources &candidate) { candidate.start(); candidate.quiesce(); });
-  EXPECT_EQ(old.executor_fault(), std::optional<std::string>("rebuild test fault"));
+  EXPECT_EQ(FaultExternalText(old.executor_fault()), std::optional<std::string>("rebuild test fault"));
 }
 
 TEST(Ros2TransportOwner, RebuildFromFaultObserverRefusesSelfJoin) {
@@ -1777,6 +2309,19 @@ TEST(Ros2TransportOwner, CreationRunsOnOwnerThreadNotTimeCriticalThread) {
   resources.quiesce();
 }
 
+TEST(Ros2TransportOwner, LateTransformListenerSharesOneCacheAndJoinsAlongsideTimeCriticalCallbacks) {
+  auto resources = Ros2TransportResources::create("late_listener_test", "", 1);
+  resources->enable_time_critical_callbacks();
+  resources->start();
+  const auto buffer = resources->transform_buffer();
+  ASSERT_TRUE(buffer);
+  EXPECT_EQ(resources->transform_buffer(), buffer);
+  resources->quiesce();
+  EXPECT_TRUE(Ros2TransportOwnerTestPeer::transforms_joined(*resources));
+  EXPECT_TRUE(Ros2TransportOwnerTestPeer::time_critical_joined(*resources));
+  EXPECT_FALSE(resources->cached_context_valid());
+}
+
 TEST(Ros2TransportOwner, OwnerWithoutTimeCriticalThreadUsesDefaultGroupAfterStart) {
   auto resources_owner = Ros2TransportResources::create("tc_absent_test", "", 1);
   auto &resources = *resources_owner;
@@ -1931,7 +2476,7 @@ TEST(Ros2TransportOwner, TimeCriticalCallbackFaultStopsWholeOwner) {
     return reported.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
   }));
   EXPECT_TRUE(resources.executor_failure_started());
-  EXPECT_EQ(resources.executor_fault(),
+  EXPECT_EQ(FaultExternalText(resources.executor_fault()),
             std::optional<std::string>("time-critical callback failure"));
   EXPECT_TRUE(Ros2TransportOwnerTestPeer::wait_owner_exit(resources));
   resources.quiesce();

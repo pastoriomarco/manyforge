@@ -13,7 +13,7 @@ import {
 import type { ErrorInfo, MouseEvent as ReactMouseEvent, ReactNode } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { Canvas, useFrame, useThree } from '@react-three/fiber';
+import { addAfterEffect, Canvas, useFrame, useThree } from '@react-three/fiber';
 import type { ThreeEvent } from '@react-three/fiber';
 import {
   Grid,
@@ -33,7 +33,7 @@ import {
   subscribeSnapshotObserver,
   uploadSnapshotObserverResult,
 } from '../api/snapshotObserverClient';
-import type { PointCloudFrame } from '../api/pointcloudObserverClient';
+import type { OccupancyVoxelFrame, PointCloudFrame } from '../api/pointcloudObserverClient';
 import { usePointCloudFrame } from '../hooks/usePointCloudFrame';
 import { SceneOutline } from './SceneOutline';
 import { PendingApplyNote, SettingsSubheading } from './SettingsScope';
@@ -43,7 +43,13 @@ import { ViewerGraphicsSettings } from './ViewerGraphicsSettings';
 import { onOpenSettingsRequest } from '../state/settingsNavigation';
 import {
   DEFAULT_COMPOSER_SETTINGS,
+  OCCUPANCY_OPACITY,
+  OCCUPANCY_SHAPES,
+  POINT_CLOUD_RATE_HZ,
+  effectivePointCloudRateHz,
   type ComposerSettings,
+  type OccupancyColor,
+  type OccupancyShape,
   type ViewerRendererKind,
 } from '../state/composerSettings';
 import { SnapshotResponder } from './SnapshotResponder';
@@ -192,6 +198,8 @@ interface StructuralViewerProps {
     generation: number;
   } | null;
   pointCloudCellId?: string;
+  /** The active deployment's generation: a new one drops shown observations. */
+  pointCloudDeploymentGeneration?: number | null;
   viewer?: ProgramViewerMetadata;
   frameAxes?: ReadonlyArray<{
     linkName: string;
@@ -208,6 +216,8 @@ interface StructuralViewerProps {
   objectAxesRows?: ReadonlyArray<{
     sceneResourceId: string;
     attached: boolean;
+    /** An observed part of a perception component, not yet picked. */
+    observed: boolean;
     poseAvailable: boolean;
     persistent: boolean;
     defaultVisible: boolean;
@@ -223,7 +233,7 @@ interface StructuralViewerProps {
    * so its Stop is at hand. */
   robotMotionActive?: boolean;
   objectControlSurface?: ReactNode;
-  /** Tool & I/O signals; mounted (and polling) only while its panel is open. */
+  /** Tool & I/O signals; mounted only while its panel is open. */
   ioControlSurface?: ReactNode;
   /** Program keys: current-run and stored values (OD-353 shows current values). */
   keysControlSurface?: ReactNode;
@@ -283,6 +293,9 @@ export type ViewerInspectorPanel = 'tools' | 'robot' | 'object' | 'io' | 'keys' 
 const READ_ONLY_SCENE_REASON = 'Read-only: the Program Draft cannot be edited now, or this Applied view hides unapplied Draft changes (switch to the Draft Scene).';
 
 const ignoreViewerRaycast: THREE.Object3D['raycast'] = () => undefined;
+const POINT_CLOUD_RATES = [1, 2, 5, 10, 15, 20, 30].filter(
+  (rate) => rate >= POINT_CLOUD_RATE_HZ.min && rate <= POINT_CLOUD_RATE_HZ.max,
+);
 
 interface ViewerFailureBoundaryProps {
   fallback: ReactNode;
@@ -1064,7 +1077,6 @@ function MeasuredRuntimeModel({
   onSelect,
   onSelectSceneResource,
   onAssetError,
-  poseRateHz,
   motionSmoothing,
 }: {
   manifest: SceneUrdfManifest;
@@ -1090,7 +1102,6 @@ function MeasuredRuntimeModel({
   ) => void;
   onAssetError: (error: Error) => void;
   /** How often live robot poses are redrawn. */
-  poseRateHz: number;
   /** Interpolate between pose updates. */
   motionSmoothing: boolean;
 }) {
@@ -1131,7 +1142,6 @@ function MeasuredRuntimeModel({
         livePresentation={livePresentation}
         latestFrameAppliers={latestFrameAppliers}
         interpolationDurationMs={motionSmoothing ? MAX_AUTHORITATIVE_INTERPOLATION_MS : 0}
-        minimumCreditIntervalMs={1_000 / poseRateHz}
       />
       {manifest.links.map((link) => {
         const transform = presentation.linkTransforms[link.name];
@@ -1223,7 +1233,6 @@ export function MeasuredRobotFrameDriver({
   livePresentation,
   latestFrameAppliers,
   interpolationDurationMs,
-  minimumCreditIntervalMs,
 }: {
   manifestModelKey: string;
   linkGroups: ReadonlyMap<string, { current: THREE.Group | null }>;
@@ -1231,31 +1240,17 @@ export function MeasuredRobotFrameDriver({
   livePresentation?: MeasuredRobotPresentationReader;
   latestFrameAppliers: Set<() => void>;
   interpolationDurationMs: number;
-  minimumCreditIntervalMs: number;
 }) {
   const previous = useRef(new Map<string, AuthoritativeTransformFrame>());
   const active = useRef(new Map<string, AuthoritativeTransformTransition>());
   const acceptedLiveFrame = useRef(false);
   const continuationTimer = useRef<number | null>(null);
-  const appliedAfterRenderTimer = useRef<number | null>(null);
-  const lastAppliedCreditAtMs = useRef<number | null>(null);
   const pendingAppliedPresentation = useRef<{
     presentation: NonNullable<RuntimeScenePresentation['measuredRobot']>;
     reader: MeasuredRobotPresentationReader;
   } | null>(null);
   const invalidate = useThree((state) => state.invalidate);
-  const wake = useCallback(() => {
-    if (continuationTimer.current !== null) {
-      window.clearTimeout(continuationTimer.current);
-    }
-    // Observation listeners themselves run on a browser animation callback.
-    // Defer invalidation by one task so React Three Fiber cannot consume it in
-    // an already-closing frame and leave a capacity-one stream without credit.
-    continuationTimer.current = window.setTimeout(() => {
-      continuationTimer.current = null;
-      invalidate();
-    }, 0);
-  }, [invalidate]);
+  const renderedPresentation = useRef<typeof pendingAppliedPresentation.current>(null);
 
   const acceptPresentation = useCallback((
     next: NonNullable<RuntimeScenePresentation['measuredRobot']>,
@@ -1326,9 +1321,9 @@ export function MeasuredRobotFrameDriver({
     // Publish the presentation to the render callback before waking it.  An
     // invalidate may be serviced immediately by an already-running Canvas;
     // waking first can therefore render a pose without returning its credit.
-    if (wakeAfterApply) wake();
+    if (wakeAfterApply) invalidate();
     return accepted;
-  }, [acceptPresentation, livePresentation, wake]);
+  }, [acceptPresentation, livePresentation, invalidate]);
 
   const applyLatestFrame = useCallback(() => {
     acceptLatestLivePresentation(false);
@@ -1339,19 +1334,15 @@ export function MeasuredRobotFrameDriver({
       group.quaternion.copy(transition.toQuaternion);
     }
     active.current.clear();
-    wake();
-  }, [acceptLatestLivePresentation, linkGroups, wake]);
+    invalidate();
+  }, [acceptLatestLivePresentation, linkGroups, invalidate]);
 
   useLayoutEffect(() => {
     previous.current.clear();
     active.current.clear();
     acceptedLiveFrame.current = false;
     pendingAppliedPresentation.current = null;
-    lastAppliedCreditAtMs.current = null;
-    if (appliedAfterRenderTimer.current !== null) {
-      window.clearTimeout(appliedAfterRenderTimer.current);
-      appliedAfterRenderTimer.current = null;
-    }
+    renderedPresentation.current = null;
   }, [linkGroups, manifestModelKey]);
 
   useLayoutEffect(() => {
@@ -1363,9 +1354,9 @@ export function MeasuredRobotFrameDriver({
       // pose can be older than what the robot is doing now (sim and real
       // lanes can move the robot without any control-state change). Keep the
       // current pose until the next usable live frame.
-      if (livePresentation === undefined && acceptPresentation(presentation)) wake();
+      if (livePresentation === undefined && acceptPresentation(presentation)) invalidate();
     }
-  }, [acceptLatestLivePresentation, acceptPresentation, livePresentation, presentation, wake]);
+  }, [acceptLatestLivePresentation, acceptPresentation, livePresentation, presentation, invalidate]);
 
   useLayoutEffect(() => {
     if (livePresentation === undefined) return undefined;
@@ -1386,11 +1377,19 @@ export function MeasuredRobotFrameDriver({
       window.clearTimeout(continuationTimer.current);
       continuationTimer.current = null;
     }
-    if (appliedAfterRenderTimer.current !== null) {
-      window.clearTimeout(appliedAfterRenderTimer.current);
-      appliedAfterRenderTimer.current = null;
-    }
   }, []);
+
+  useLayoutEffect(() => addAfterEffect(() => {
+    // The effect is global. Only this Canvas's useFrame can pin a pose.
+    const rendered = renderedPresentation.current;
+    if (rendered === null) return;
+    renderedPresentation.current = null;
+    if (pendingAppliedPresentation.current === rendered) {
+      pendingAppliedPresentation.current = null;
+    }
+    rendered.reader.markMeasuredRobotPresentationApplied(rendered.presentation);
+    if (pendingAppliedPresentation.current !== null) invalidate();
+  }), [invalidate]);
 
   useFrame(() => {
     if (active.current.size !== 0) {
@@ -1417,35 +1416,10 @@ export function MeasuredRobotFrameDriver({
         }, 1_000 / 60);
       }
     }
-    if (
-      active.current.size === 0
-      && pendingAppliedPresentation.current !== null
-      && appliedAfterRenderTimer.current === null
-    ) {
-      // React Three Fiber invokes useFrame callbacks before gl.render().  A
-      // task therefore runs only after this admitted pose has completed its
-      // Canvas render. Bound the next credit as well as waiting for rendering:
-      // an applied-credit loop that runs at the renderer's absolute maximum
-      // leaves no browser-thread headroom for heartbeat or control messages.
-      const previousCreditAtMs = lastAppliedCreditAtMs.current;
-      // Pin both values from this render. A model/descriptor refresh can
-      // replace the reader before the after-render task returns its credit.
-      const rendered = pendingAppliedPresentation.current;
-      const delayMs = previousCreditAtMs === null
-        ? 0
-        : Math.max(
-          0,
-          minimumCreditIntervalMs - (performance.now() - previousCreditAtMs),
-        );
-      appliedAfterRenderTimer.current = window.setTimeout(() => {
-        appliedAfterRenderTimer.current = null;
-        if (pendingAppliedPresentation.current === rendered) {
-          pendingAppliedPresentation.current = null;
-        }
-        lastAppliedCreditAtMs.current = performance.now();
-        rendered.reader.markMeasuredRobotPresentationApplied(rendered.presentation);
-        if (pendingAppliedPresentation.current !== null) wake();
-      }, delayMs);
+    // Pin the pose and reader before gl.render(). A replacement reader
+    // must wait for its own render before returning credit.
+    if (active.current.size === 0) {
+      renderedPresentation.current = pendingAppliedPresentation.current;
     }
   }, -1_000);
 
@@ -1715,7 +1689,6 @@ function MeasuredRobotStateGhost({
         livePresentation={reader}
         latestFrameAppliers={latestFrameAppliers}
         interpolationDurationMs={interpolationDurationMs}
-        minimumCreditIntervalMs={0}
       />
       {manifest.links.map((link) => {
         const transform = initial.linkTransforms[link.name];
@@ -2440,6 +2413,134 @@ function PointCloudPoints({ frame }: { frame: PointCloudFrame }) {
   );
 }
 
+/**
+ * Per-voxel colours into `out` (RGB float): by height (z) over this map's own
+ * z range with RViz's OctoMap-style rainbow (red low, magenta high), or one
+ * colour. One pass, no allocation.
+ */
+function fillOccupancyColors(
+  frame: OccupancyVoxelFrame,
+  mode: OccupancyColor,
+  out: Float32Array,
+): void {
+  const scratch = new THREE.Color();
+  if (mode === 'single') {
+    scratch.set(VIEWPORT_COLORS.occupancyVoxel);
+    for (let index = 0; index < frame.voxelCount; index += 1) {
+      out[index * 3] = scratch.r;
+      out[index * 3 + 1] = scratch.g;
+      out[index * 3 + 2] = scratch.b;
+    }
+    return;
+  }
+  let low = Infinity;
+  let high = -Infinity;
+  for (let index = 0; index < frame.voxelCount; index += 1) {
+    const z = frame.centres[index * 3 + 2] ?? 0;
+    if (z < low) low = z;
+    if (z > high) high = z;
+  }
+  const span = high - low;
+  for (let index = 0; index < frame.voxelCount; index += 1) {
+    const t = span > 0 ? ((frame.centres[index * 3 + 2] ?? 0) - low) / span : 0;
+    scratch.setHSL(0.8 * t, 1, 0.5);
+    out[index * 3] = scratch.r;
+    out[index * 3 + 1] = scratch.g;
+    out[index * 3 + 2] = scratch.b;
+  }
+}
+
+/**
+ * The occupancy map's occupied voxels, redrawn only when the map revision
+ * changes: one instanced cube or sphere of the map's resolution per voxel
+ * centre (cell frame), or one `points` draw; per-voxel colour and one
+ * opacity (opaque at 1, drawn with depth writes). Display only; picking
+ * ignores it.
+ */
+function OccupancyVoxels({
+  frame,
+  shape,
+  colorMode,
+  opacity,
+}: {
+  frame: OccupancyVoxelFrame;
+  shape: OccupancyShape;
+  colorMode: OccupancyColor;
+  opacity: number;
+}) {
+  // Blending is compiled into the material's program: crossing opaque swaps the material.
+  const opaque = opacity >= 1;
+  const mesh = useRef<THREE.InstancedMesh>(null);
+  // Capacity grows in powers of two; the mesh is rebuilt only when it does.
+  const capacity = Math.max(256, 2 ** Math.ceil(Math.log2(Math.max(1, frame.voxelCount))));
+  const pointGeometry = useMemo(() => {
+    if (shape !== 'point') return null;
+    const geometry = new THREE.BufferGeometry();
+    const colors = new Float32Array(frame.voxelCount * 3);
+    fillOccupancyColors(frame, colorMode, colors);
+    geometry.setAttribute('position', new THREE.BufferAttribute(frame.centres, 3));
+    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    return geometry;
+  }, [frame, shape, colorMode]);
+  useEffect(() => () => pointGeometry?.dispose(), [pointGeometry]);
+  useLayoutEffect(() => {
+    const instances = mesh.current;
+    if (instances === null) return;
+    const matrices = instances.instanceMatrix.array as Float32Array;
+    const size = frame.voxelSizeM;
+    for (let index = 0; index < frame.voxelCount; index += 1) {
+      const offset = index * 16;
+      matrices.fill(0, offset, offset + 16);
+      matrices[offset] = size;
+      matrices[offset + 5] = size;
+      matrices[offset + 10] = size;
+      matrices[offset + 12] = frame.centres[index * 3] ?? 0;
+      matrices[offset + 13] = frame.centres[index * 3 + 1] ?? 0;
+      matrices[offset + 14] = frame.centres[index * 3 + 2] ?? 0;
+      matrices[offset + 15] = 1;
+    }
+    instances.instanceColor ??= new THREE.InstancedBufferAttribute(
+      new Float32Array(capacity * 3),
+      3,
+    );
+    fillOccupancyColors(frame, colorMode, instances.instanceColor.array as Float32Array);
+    instances.count = frame.voxelCount;
+    instances.instanceMatrix.needsUpdate = true;
+    instances.instanceColor.needsUpdate = true;
+  }, [frame, capacity, shape, colorMode]);
+  if (frame.voxelCount === 0) return null;
+  if (shape === 'point') {
+    return (
+      <points geometry={pointGeometry ?? undefined} frustumCulled={false} renderOrder={5} raycast={ignoreViewerRaycast}>
+        <pointsMaterial
+          key={opaque ? 'opaque' : 'blended'}
+          vertexColors
+          size={frame.voxelSizeM}
+          sizeAttenuation
+          transparent={!opaque}
+          opacity={opacity}
+          depthWrite={opaque}
+        />
+      </points>
+    );
+  }
+  return (
+    <instancedMesh
+      key={`${shape}-${capacity}`}
+      ref={mesh}
+      args={[undefined, undefined, capacity]}
+      frustumCulled={false}
+      renderOrder={5}
+      raycast={ignoreViewerRaycast}
+    >
+      {shape === 'sphere'
+        ? <sphereGeometry args={[0.5, 8, 6]} />
+        : <boxGeometry args={[1, 1, 1]} />}
+      <meshStandardMaterial key={opaque ? 'opaque' : 'blended'} transparent={!opaque} opacity={opacity} depthWrite={opaque} />
+    </instancedMesh>
+  );
+}
+
 function ViewerPerformanceProbe() {
   useFrame(({ gl }) => {
     const nowMs = performance.now();
@@ -2742,6 +2843,10 @@ const ViewerCanvas = memo(function ViewerCanvas({
   viewerFrameIdentity,
   readViewerFrameIdentity,
   pointCloudFrame,
+  occupancyFrame,
+  occupancyShape,
+  occupancyColor,
+  occupancyOpacity,
   viewer,
   frameAxes,
   objectAxesVisibleIds,
@@ -2804,6 +2909,10 @@ const ViewerCanvas = memo(function ViewerCanvas({
   viewerFrameIdentity: StructuralViewerProps['viewerFrameIdentity'];
   readViewerFrameIdentity: StructuralViewerProps['readViewerFrameIdentity'];
   pointCloudFrame: PointCloudFrame | null;
+  occupancyFrame: OccupancyVoxelFrame | null;
+  occupancyShape: OccupancyShape;
+  occupancyColor: OccupancyColor;
+  occupancyOpacity: number;
   viewer: ProgramViewerMetadata | undefined;
   frameAxes: NonNullable<StructuralViewerProps['frameAxes']>;
   objectAxesVisibleIds: ReadonlySet<string>;
@@ -3111,7 +3220,6 @@ const ViewerCanvas = memo(function ViewerCanvas({
                     onSelect={selectStructure}
                     onSelectSceneResource={selectSceneResource}
                     onAssetError={onIsolatedAssetError}
-                    poseRateHz={graphicsProfile.poseRateHz}
                     motionSmoothing={graphicsProfile.motionSmoothing}
                   />
                 )}
@@ -3197,6 +3305,14 @@ const ViewerCanvas = memo(function ViewerCanvas({
           />
         )}
         {pointCloudFrame !== null && <PointCloudPoints frame={pointCloudFrame} />}
+        {occupancyFrame !== null && (
+          <OccupancyVoxels
+            frame={occupancyFrame}
+            shape={occupancyShape}
+            colorMode={occupancyColor}
+            opacity={occupancyOpacity}
+          />
+        )}
       </group>
       {viewerFrameIdentity !== undefined && (
         <BoundSnapshotResponder
@@ -3258,6 +3374,7 @@ function StructuralViewerContent({
   viewerFrameIdentity,
   readViewerFrameIdentity,
   pointCloudCellId,
+  pointCloudDeploymentGeneration = null,
   viewer,
   frameAxes = NO_FRAME_AXES,
   objectAxesVisibleIds = [],
@@ -3299,12 +3416,23 @@ function StructuralViewerContent({
     collisionGeometry: collisionsVisible,
     wireframeOverlays: wireframeVisible,
     pointCloud: pointCloudVisible,
+    pointCloudRateHz,
+    occupancyMap: occupancyMapVisible,
+    occupancyShape,
+    occupancyColor,
+    occupancyOpacity,
     objectOutline: outlineVisible,
   } = composerSettings.settings.viewer;
   const updateComposerSettings = composerSettings.update;
   const setViewerSetting = useCallback(
     (key: keyof ComposerSettings['viewer'], value: boolean) => updateComposerSettings(
       (current) => ({ ...current, viewer: { ...current.viewer, [key]: value } }),
+    ),
+    [updateComposerSettings],
+  );
+  const setViewerLook = useCallback(
+    (patch: Partial<Pick<ComposerSettings['viewer'], 'pointCloudRateHz' | 'occupancyShape' | 'occupancyColor' | 'occupancyOpacity'>>) => updateComposerSettings(
+      (current) => ({ ...current, viewer: { ...current.viewer, ...patch } }),
     ),
     [updateComposerSettings],
   );
@@ -3416,7 +3544,17 @@ function StructuralViewerContent({
   const pointCloudEnabled = viewerActive
     && pointCloudVisible
     && pointCloudCellId !== undefined;
-  const pointCloud = usePointCloudFrame(pointCloudEnabled, pointCloudCellId);
+  const occupancyEnabled = viewerActive
+    && occupancyMapVisible
+    && pointCloudCellId !== undefined;
+  const pointCloud = usePointCloudFrame(
+    pointCloudEnabled,
+    pointCloudCellId,
+    occupancyEnabled,
+    effectivePointCloudRateHz(pointCloudRateHz, poseRateHz),
+    pointCloudDeploymentGeneration,
+  );
+  const observationLayerEnabled = pointCloudEnabled || occupancyEnabled;
   const objectAxesVisible = useMemo(
     () => new Set(objectAxesVisibleIds),
     [objectAxesVisibleIds],
@@ -3426,6 +3564,7 @@ function StructuralViewerContent({
     : sceneObjects.map((object) => ({
         sceneResourceId: object.scene_resource_id,
         attached: object.placement.kind === 'carried',
+        observed: object.observed_set !== undefined,
         poseAvailable: true,
         persistent: false,
         defaultVisible: false,
@@ -3521,6 +3660,11 @@ function StructuralViewerContent({
     onInspectorMinimizedChange?.(false);
   }, [onInspectorMinimizedChange, robotPanelLocked]);
   useEffect(() => onOpenSettingsRequest('viewer', openViewerSettings), [openViewerSettings]);
+  // Stable, so the memoized transport controls keep their props.
+  const openRobotControls = useCallback(() => {
+    setInspectorPanel('robot');
+    onInspectorMinimizedChange?.(false);
+  }, [onInspectorMinimizedChange]);
   const robotControlOffered = robotControlSurface !== undefined;
   const openRobotControl = useCallback(() => {
     if (!robotControlOffered) return;
@@ -3555,7 +3699,7 @@ function StructuralViewerContent({
   const canvasDemandActive = viewerActive && (
     visibleGeometryCount > 0
     || viewerFrameIdentity !== undefined
-    || pointCloudEnabled
+    || observationLayerEnabled
   );
   const reportModelMaterialized = useCallback((durationMs: number) => {
     recordViewerModelBuild(durationMs);
@@ -3705,7 +3849,7 @@ function StructuralViewerContent({
         }
       : null,
     previewMeshFailure: previewAssetWarning,
-    pointCloudFailure: pointCloudEnabled ? pointCloud.error : null,
+    pointCloudFailure: observationLayerEnabled ? pointCloud.error : null,
     geometryRetrying,
     retryModel: retry,
     reloadModel: retry,
@@ -3848,7 +3992,7 @@ function StructuralViewerContent({
         {viewerActive && (
           visibleGeometryCount > 0
           || viewerFrameIdentity !== undefined
-          || pointCloudEnabled
+          || observationLayerEnabled
         ) && (
           <ViewerCanvas
               manifest={manifest.status === 'ready' ? manifest.data : null}
@@ -3892,6 +4036,10 @@ function StructuralViewerContent({
               viewerFrameIdentity={viewerFrameIdentity}
               readViewerFrameIdentity={readViewerFrameIdentity}
               pointCloudFrame={pointCloud.frame}
+              occupancyFrame={pointCloud.voxels}
+              occupancyShape={occupancyShape}
+              occupancyColor={occupancyColor}
+              occupancyOpacity={occupancyOpacity}
               frameAxes={presentedFrameAxes}
               objectAxesVisibleIds={objectAxesVisible}
               viewer={canvasViewer}
@@ -3998,14 +4146,11 @@ function StructuralViewerContent({
         <ViewerSceneEmptyState
           noRobotScenario={noRobotScenario}
           visibleGeometryCount={visibleGeometryCount}
-          pointCloudEnabled={pointCloudEnabled}
+          pointCloudEnabled={observationLayerEnabled}
           manifestReady={manifest.status === 'ready'}
           collisionCount={collisionCount}
         />
-        {typeof transportControls === 'function' ? transportControls(() => {
-          setInspectorPanel('robot');
-          onInspectorMinimizedChange?.(false);
-        }, {
+        {typeof transportControls === 'function' ? transportControls(openRobotControls, {
           open: openViewerSettings,
           previewLayerActive: auxiliaryViewerSourcesActive,
         }) : transportControls}
@@ -4145,6 +4290,68 @@ function StructuralViewerContent({
                       disabled={pointCloudCellId === undefined}
                     />
                     <span>Point cloud</span>
+                  </label>
+                  <label
+                    className="toggle-control"
+                    title={`Never above the robot update rate (${poseRateHz} Hz), the 3D view's live redraw rate.`}
+                  >
+                    <span>Point cloud rate</span>
+                    <select
+                      value={pointCloudRateHz}
+                      onChange={(event) => setViewerLook({ pointCloudRateHz: Number(event.target.value) })}
+                      disabled={!pointCloudVisible}
+                    >
+                      {(POINT_CLOUD_RATES.includes(pointCloudRateHz)
+                        ? POINT_CLOUD_RATES
+                        : [...POINT_CLOUD_RATES, pointCloudRateHz].sort((left, right) => left - right)
+                      ).map((rate) => <option key={rate} value={rate}>{rate} Hz</option>)}
+                    </select>
+                  </label>
+                  <label className="toggle-control">
+                    <input
+                      type="checkbox"
+                      checked={occupancyMapVisible}
+                      onChange={(event) => setViewerSetting('occupancyMap', event.target.checked)}
+                      disabled={pointCloudCellId === undefined}
+                    />
+                    <span>Occupancy map</span>
+                  </label>
+                  <label className="toggle-control">
+                    <span>Voxel shape</span>
+                    <select
+                      value={occupancyShape}
+                      onChange={(event) => setViewerLook({ occupancyShape: event.target.value as OccupancyShape })}
+                      disabled={!occupancyMapVisible}
+                    >
+                      {OCCUPANCY_SHAPES.map((option) => <option key={option} value={option}>{option}</option>)}
+                    </select>
+                  </label>
+                  <label className="toggle-control">
+                    <span>Voxel colour</span>
+                    <select
+                      value={occupancyColor}
+                      onChange={(event) => setViewerLook({ occupancyColor: event.target.value as OccupancyColor })}
+                      disabled={!occupancyMapVisible}
+                    >
+                      <option value="height">by height</option>
+                      <option value="single">single colour</option>
+                    </select>
+                  </label>
+                  <label className="toggle-control">
+                    <span>Voxel opacity</span>
+                    <span className="dunit">
+                      <input
+                        type="range"
+                        aria-label="Occupancy map voxel opacity"
+                        min={OCCUPANCY_OPACITY.min}
+                        max={OCCUPANCY_OPACITY.max}
+                        step={OCCUPANCY_OPACITY.step}
+                        value={occupancyOpacity}
+                        onChange={(event) => setViewerLook({ occupancyOpacity: event.currentTarget.valueAsNumber })}
+                        disabled={!occupancyMapVisible}
+                      />
+                      <output>{Math.round(occupancyOpacity * 100)}%</output>
+                    </span>
                   </label>
                   <MeasuredStateGhostToggle
                     enabled={measuredStateGhostsEnabled}
@@ -4359,6 +4566,7 @@ function StructuralViewerContent({
                                 <strong>{row.sceneResourceId}</strong>
                                 <small>{[
                                   row.attached ? 'Attached' : null,
+                                  row.observed ? 'Observed' : null,
                                   row.persistent ? null : row.sourceLabel,
                                 ].filter(Boolean).join(' · ')}</small>
                               </span>
@@ -4391,6 +4599,12 @@ function StructuralViewerContent({
                       Reload model
                     </button>
                   </div>
+                  {pointCloud.voxels !== null && (
+                    <span
+                      className="status-pill"
+                      title={`${pointCloud.voxels.ownerId} · revision ${pointCloud.voxels.mapRevision.toString()} · voxel ${pointCloud.voxels.voxelSizeM} m`}
+                    >{pointCloud.voxels.voxelCount} voxels</span>
+                  )}
                   {pointCloud.frame !== null && (
                     <span
                       className="status-pill"

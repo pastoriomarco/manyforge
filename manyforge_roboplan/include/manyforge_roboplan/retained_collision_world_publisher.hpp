@@ -24,6 +24,11 @@ namespace manyforge::roboplan_backend {
 /// effective policy, prepares the runtime query indexes, and swaps one
 /// immutable bundle. A failed projection leaves the prior publication intact.
 /// Consumers always read the latest bundle.
+///
+/// With an occupancy map (OD-649) every world holds the map's body and its
+/// source. The map's updates never pass through here: each query reads the
+/// map itself, so a map update publishes nothing and leaves the world and
+/// scene revisions unchanged.
 class RetainedCollisionWorldPublisher final
     : public core::ICollisionWorldSnapshotPublisher {
 public:
@@ -33,11 +38,30 @@ public:
       std::shared_ptr<RetainedCollisionWorldPublisher>>
   create(RetainedCollisionWorldProjector projector, std::string publisher_id,
          const core::LogicalSceneSnapshotDTO &initial_scene,
-         std::int64_t observed_timestamp_ns, Clock clock);
+         std::int64_t observed_timestamp_ns, Clock clock,
+         std::optional<core::OccupancyMapDeclaration> occupancy_map =
+             std::nullopt);
 
+  /// What a publish let go of (OD-649): superseded bundles no reader holds,
+  /// the previous inventory's world and a refused candidate. Any of them may
+  /// hold an occupancy map's source, whose last release wakes the host (an
+  /// eventfd write), so none is released under the writer lock: the caller
+  /// drops them once its own locks are released.
+  struct Released final {
+    std::vector<core::RuntimeCollisionQueryBundlePtr> bundles;
+    std::vector<core::CollisionWorldSnapshotPtr> worlds;
+  };
+
+  /// Publishes and releases what it let go of before returning, after the
+  /// writer lock: for a caller that holds no lock.
   [[nodiscard]] core::Result<core::CollisionWorldRevision>
   publish(const core::LogicalSceneSnapshotDTO &logical_scene,
           std::int64_t observed_timestamp_ns);
+  /// Publishes and appends what it let go of to `released`, for a caller
+  /// that holds its own lock.
+  [[nodiscard]] core::Result<core::CollisionWorldRevision>
+  publish(const core::LogicalSceneSnapshotDTO &logical_scene,
+          std::int64_t observed_timestamp_ns, Released &released);
 
   /// Reserve one process-local collision-world revision for an immutable
   /// owner-private candidate. The candidate is not published, but consuming
@@ -45,6 +69,12 @@ public:
   /// publisher id and revision, free of two contents under one revision.
   [[nodiscard]] core::Result<std::uint64_t>
   reserve_private_collision_world_revision();
+
+  /// OD-649: the map body of the worlds published from now on (a committed
+  /// Load changed the cell's map). Returns the one it replaced, for the
+  /// caller to release outside its locks.
+  [[nodiscard]] std::optional<core::OccupancyMapDeclaration> set_occupancy_map(
+      std::optional<core::OccupancyMapDeclaration> occupancy_map) noexcept;
 
   [[nodiscard]] const collision::ManyForgeCollisionEngine::SharedModelPtr &
   collision_shared_model() const noexcept {
@@ -70,14 +100,16 @@ public:
   published_runtime_collision_query_bundle() const override;
 
 private:
-  RetainedCollisionWorldPublisher(RetainedCollisionWorldProjector projector,
-                                  std::string publisher_id, Clock clock);
+  RetainedCollisionWorldPublisher(
+      RetainedCollisionWorldProjector projector, std::string publisher_id,
+      Clock clock, std::optional<core::OccupancyMapDeclaration> occupancy_map);
 
-  void swap_locked(core::RuntimeCollisionQueryBundlePtr next);
+  void swap_locked(core::RuntimeCollisionQueryBundlePtr next, Released &released);
 
   RetainedCollisionWorldProjector projector_;
   std::string publisher_id_;
   Clock clock_;
+  std::optional<core::OccupancyMapDeclaration> occupancy_map_;  // writer_mutex_
 
   mutable std::mutex writer_mutex_;
   std::optional<core::CollisionWorldLeaseInventory> current_inventory_;

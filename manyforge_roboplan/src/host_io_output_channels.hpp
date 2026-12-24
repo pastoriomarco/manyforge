@@ -23,9 +23,9 @@ struct HostIoOutputAliasInstallation final {
   std::uint64_t prepared_driver_generation;
   std::weak_ptr<const void> actual_driver_owner;
   core::ActiveBundlePublicationGeneration active_publication_generation;
-  /// The owning device's authored `output_source_ack_timeout_s` (SetBool
-  /// outputs).
-  core::Duration ack_timeout_ns{};
+  /// The owning device's `output_service_lost_after_s`: the lost-peer bound
+  /// of its SetBool outputs (OD-214, OD-495 (7)).
+  core::Duration lost_after_ns{};
 };
 
 // Captured only from a qualified predecessor Entry and its sealed GPIO row.

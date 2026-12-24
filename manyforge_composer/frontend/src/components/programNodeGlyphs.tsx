@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from 'react';
+import { Fragment, memo, type ReactNode } from 'react';
 import { programCategoryFamily } from '../styles/tokens';
 
 // Program node glyphs. Reference drawings and the fitting rule:
@@ -36,6 +36,12 @@ const CATEGORY_ICONS: Readonly<Record<string, CategoryIconDrawing>> = {
     transform: 'translate(-0.276 0.138) scale(1.0345)',
     shapes: (
       <><rect x="2.5" y="1.8" width="11" height="3.6" rx="1" /><path d="M4.6 5.4v5.4l2.1 2.6" /><path d="M11.4 5.4v5.4l-2.1 2.6" /><path d="M4.6 8.2h1.4" /><path d="M11.4 8.2H10" /></>
+    ),
+  },
+  perception: {
+    transform: 'translate(0.615 0.615) scale(0.9231)',
+    shapes: (
+      <><path d="M1.5 8c1.8-3.2 4-4.8 6.5-4.8s4.7 1.6 6.5 4.8c-1.8 3.2-4 4.8-6.5 4.8S3.3 11.2 1.5 8z" /><circle cx="8" cy="8" r="2.1" /></>
     ),
   },
   scene: {
@@ -179,7 +185,10 @@ const UNKNOWN_CATEGORY_ICON: CategoryIconDrawing = {
  * Node icon in its category family colour (colour set by CSS on the family):
  * the node's own icon when it has one, otherwise its category icon.
  */
-export function ProgramCategoryIcon({ category, catalogId }: { category: string; catalogId?: string }) {
+export const ProgramCategoryIcon = memo(function ProgramCategoryIcon({
+  category,
+  catalogId,
+}: { category: string; catalogId?: string }) {
   const drawing = (catalogId === undefined ? undefined : NODE_ICONS[catalogId])
     ?? CATEGORY_ICONS[category]
     ?? UNKNOWN_CATEGORY_ICON;
@@ -194,7 +203,7 @@ export function ProgramCategoryIcon({ category, catalogId }: { category: string;
       <g transform={drawing.transform}>{drawing.shapes}</g>
     </svg>
   );
-}
+});
 
 const TEMPLATE_ICONS: Readonly<Record<'pick' | 'place', CategoryIconDrawing>> = {
   pick: {
@@ -264,7 +273,7 @@ export function programNodeNameSegments(name: string): string[] {
 }
 
 /** The name with <wbr> at the preferred break points. */
-export function ProgramNodeName({ name }: { name: string }) {
+export const ProgramNodeName = memo(function ProgramNodeName({ name }: { name: string }) {
   const segments = programNodeNameSegments(name);
   return (
     <>
@@ -276,7 +285,7 @@ export function ProgramNodeName({ name }: { name: string }) {
       ))}
     </>
   );
-}
+});
 
 /** Pause mark of a node whose motion waits for Run (status ``held``). */
 export function ProgramHeldBadge() {

@@ -16,6 +16,7 @@ from manyforge_behavior.program import (
     ProgramValidationError,
     catalog_version_compatible,
     check_draft_formulas,
+    omit_default_execution_settings,
 )
 from manyforge_behavior.program_expressions import CheckedExpression
 
@@ -88,8 +89,6 @@ def empty_authoring(catalog: NodeCatalog) -> dict[str, Any]:
             "api_version": catalog.api_version,
             "content_version": catalog.content_version,
         },
-        # Applicable as created: any lane; with or without an assistant.
-        "compatibility": {"assistant": "optional"},
         "parameters": [
             {
                 "parameter_id": "acceleration_scale",
@@ -133,6 +132,7 @@ def _program_source(authoring: dict[str, Any], root: dict[str, Any]) -> dict[str
     }
     document["program_revision"] = _PROGRAM_REVISION_PLACEHOLDER
     document["tree"] = deepcopy(root)
+    omit_default_execution_settings(document)
     document["program_revision"] = compute_content_identity(
         document,
         own_field="program_revision",
@@ -147,7 +147,6 @@ def _diagnostic(code: str, path: str, message: str) -> dict[str, str]:
         "code": code,
         "path": path,
         "message": message,
-        "severity": "error",
     }
 
 
@@ -242,7 +241,7 @@ def validate_invariants(authoring: dict[str, Any], catalog: NodeCatalog) -> None
             _fail(
                 "composer_authoring_node_duplicate",
                 f"authoring node identity is duplicated: {instance_id}",
-                detail={"path": f"{path}.instance_id", "instanceId": instance_id},
+                detail={"path": f"{path}.instance_id", "instance_id": instance_id},
             )
         ids.add(instance_id)
         if type(node_id) is not str or not node_id:
@@ -257,14 +256,14 @@ def validate_invariants(authoring: dict[str, Any], catalog: NodeCatalog) -> None
             _fail(
                 "composer_authoring_node_unknown",
                 f"authoring node is absent from the active catalog: {node_id}",
-                detail={"path": f"{path}.node_id", "nodeId": node_id},
+                detail={"path": f"{path}.node_id", "node_id": node_id},
             )
         children = node["children"]
         if len(children) > entry.children_max:
             _fail(
                 "composer_authoring_child_capacity_exceeded",
                 f"{instance_id} accepts at most {entry.children_max} children",
-                detail={"path": f"{path}.children", "instanceId": instance_id},
+                detail={"path": f"{path}.children", "instance_id": instance_id},
             )
         parameters = node.get("parameters")
         sources = node.get("value_sources", {})
@@ -290,7 +289,7 @@ def validate_invariants(authoring: dict[str, Any], catalog: NodeCatalog) -> None
             _fail(
                 "composer_authoring_parameter_unknown",
                 f"{instance_id} supplies unknown parameters: {', '.join(unknown)}",
-                detail={"path": path, "parameterIds": unknown},
+                detail={"path": path, "parameter_ids": unknown},
             )
         for parameter_id, value in parameters.items():
             issues = validate_value(
@@ -318,7 +317,7 @@ def validate_invariants(authoring: dict[str, Any], catalog: NodeCatalog) -> None
         _fail(
             "composer_authoring_positions_invalid",
             "authoring positions name unknown nodes",
-            detail={"instanceIds": unknown_positions},
+            detail={"instance_ids": unknown_positions},
         )
     for instance_id, position in positions.items():
         if (
@@ -331,7 +330,7 @@ def validate_invariants(authoring: dict[str, Any], catalog: NodeCatalog) -> None
             _fail(
                 "composer_authoring_positions_invalid",
                 f"authoring position is invalid for {instance_id}",
-                detail={"instanceId": instance_id},
+                detail={"instance_id": instance_id},
             )
 
 

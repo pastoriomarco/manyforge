@@ -1,8 +1,9 @@
--- ManyForge I4 durable active-bundle publication store, version 4.
+-- ManyForge I4 durable active-bundle publication store, version 5.
 --
 -- Version 3: a named Apply's transaction_id is its decimal Apply number.
 -- Version 4: metadata records_lost, set by the record writer when records of
 -- this start were not written.
+-- Version 5: record digests use the shared content-identity scheme (OD-470).
 --
 -- This schema has exactly one public-pointer owner. Immutable receipts retain
 -- exact replay and independent generation-bound reread evidence; the singleton
@@ -13,12 +14,12 @@
 -- ending at the head. The head receipt itself can never be deleted.
 
 PRAGMA application_id = 1296449872;
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;
 
 CREATE TABLE IF NOT EXISTS publication_store_metadata (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     schema_id TEXT NOT NULL,
-    schema_version INTEGER NOT NULL CHECK (schema_version = 4),
+    schema_version INTEGER NOT NULL CHECK (schema_version = 5),
     schema_artifact_digest TEXT NOT NULL,
     cell_id TEXT NOT NULL,
     maximum_receipts INTEGER NOT NULL

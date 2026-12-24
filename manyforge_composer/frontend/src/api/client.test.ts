@@ -35,8 +35,8 @@ it('classifies a refusal only by the backend before-effect marker', () => {
   expect(authoringRefusalMessage(refused('activation_preparation_failed')))
     .toBe('Not applied: the candidate could not be prepared. Correct it and try again.');
   expect(authoringRefusalMessage(refused('activation_preparation_failed', 409, {
-    details: { preparer_detail: 'manyforge_prepare_activation: Program is missing compatibility' },
-  }))).toBe('Not applied: the candidate could not be prepared (Program is missing compatibility). Correct it and try again.');
+    details: { preparer_detail: 'manyforge_prepare_activation: Program references an unknown frame' },
+  }))).toBe('Not applied: the candidate could not be prepared (Program references an unknown frame). Correct it and try again.');
   // Without the marker nothing is a definite refusal, whatever its code.
   for (const error of [
     new ApiError('refused', 409, { detail: { code: 'authoring_not_ready' } }),
@@ -53,20 +53,18 @@ it('classifies a refusal only by the backend before-effect marker', () => {
 });
 
 it('reads the typed cause of a refused preparation, never its text', () => {
-  const refused = (code: string, details: Record<string, unknown>) => new ApiError(
-    'refused', 409, { detail: { code, message: 'refused', effect: 'none', details } },
+  const refused = (code: string, details: Record<string, unknown>, cause?: unknown) => new ApiError(
+    'refused', 409, { detail: { code, message: 'refused', effect: 'none', details, cause } },
   );
+  const typedCause = { code: 'pneumatic_io_presets_coincident', details: {}, producer: 'deployment' };
   expect(preparationCauseCode(refused('activation_preparation_failed', {
     preparer_detail: 'manyforge_prepare_activation: pneumatic_io_presets_coincident: robot',
-    cause_code: 'pneumatic_io_presets_coincident',
-  }))).toBe('pneumatic_io_presets_coincident');
+  }, typedCause))).toBe('pneumatic_io_presets_coincident');
   // The reason only in the text is not a cause.
   expect(preparationCauseCode(refused('activation_preparation_failed', {
     preparer_detail: 'manyforge_prepare_activation: pneumatic_io_unsupported_on_isaac: Isaac',
   }))).toBeNull();
-  expect(preparationCauseCode(refused('stale_generation', {
-    cause_code: 'pneumatic_io_presets_coincident',
-  }))).toBeNull();
+  expect(preparationCauseCode(refused('stale_generation', {}, typedCause))).toBeNull();
   expect(preparationCauseCode(new Error('pneumatic_io_presets_coincident'))).toBeNull();
 });
 
@@ -75,7 +73,8 @@ it('uses the error catalog detail for a typed preparation cause', () => {
     code: 'activation_preparation_failed',
     message: 'candidate refused',
     effect: 'none',
-    details: { cause_code: 'pneumatic_io_presets_coincident' },
+    details: {},
+    cause: { code: 'pneumatic_io_presets_coincident', producer: 'deployment' },
   } });
   expect(authoringRefusalMessage(refusal)).toBe(
     'Not applied: the candidate could not be prepared. The gripper\'s Open and Close presets resolve to the same position, '
@@ -89,7 +88,8 @@ it('keeps an unlisted typed preparation cause visible when no catalog row exists
     code: 'activation_preparation_failed',
     message: 'candidate refused',
     effect: 'none',
-    details: { cause_code: causeCode },
+    details: {},
+    cause: { code: causeCode, producer: 'deployment' },
   } });
   expect(authoringRefusalMessage(refusal)).toBe(
     `Not applied: the candidate could not be prepared (${causeCode}). Correct it and try again.`,
@@ -322,7 +322,7 @@ it('sends the application-start id with History queries whenever a start is name
 
 it('reads admitted speeds of a run by its number and the application-start id', async () => {
   const fetcher = vi.fn().mockResolvedValue(response({
-    schema_version: 'manyforge.program_run_admitted_speeds.v2', program_run_id: 3, targets: [],
+    schema_version: 'manyforge.program_run_admitted_speeds.v3', program_run_id: 3, targets: [],
   }));
   vi.stubGlobal('fetch', fetcher);
   await api.execution.admittedSpeeds(3, '3f9a000000000001').catch(() => undefined);
@@ -568,7 +568,7 @@ function runtimeScaleResponse(selector: RuntimeScaleControlSelector): Record<str
       : {}),
   };
   return {
-    api_version: 'manyforge.execution_command_response.v7',
+    api_version: 'manyforge.execution_command_response.v8',
     command: 'get_runtime_scale_control',
     ok: true,
     runtime_scale_control: status,
@@ -610,7 +610,7 @@ function workspaceFixture(): Record<string, unknown> {
     program_profile: 'manyforge-cell-v1',
     catalog: {
       api_version: 'manyforge.node_catalog.v4',
-      content_version: '5.1.0',
+      content_version: '5.2.0',
     },
   };
   return {
@@ -901,7 +901,7 @@ describe('structural API client', () => {
       schema_version: 'manyforge.apply_command_reply.v1',
       command: {
         kind: 'program_apply', request_key: draftFence().requestKey, step: 'previewing',
-        step_source: null, accepted_at_ns: '1', end: null,
+        step_source: null, components: null, accepted_at_ns: '1', end: null,
       },
     }));
     vi.stubGlobal('fetch', fetchMock);
@@ -928,7 +928,7 @@ describe('structural API client', () => {
         schema_version: 'manyforge.apply_command_reply.v1',
         command: {
           kind: 'program_revert', request_key: draftFence(7).requestKey, step: 'previewing',
-          step_source: null, accepted_at_ns: '1', end: null,
+          step_source: null, components: null, accepted_at_ns: '1', end: null,
         },
       }));
     vi.stubGlobal('fetch', fetchMock);
@@ -1013,6 +1013,18 @@ describe('structural API client', () => {
     ))).toEqual({
       ...scenarioFence,
       destinationPath: '/workspace/exports/cell',
+    });
+  });
+});
+
+describe('a refusal without its own text', () => {
+  it('reads as its catalogue text and reason, never as its code or HTTP status', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ detail: {
+      code: 'planning_failed', reason: 'native_goal_state_collision', message: 'planning_failed', details: {},
+    } }), { status: 500 })));
+    await expect(api.programs.currentScenario()).rejects.toMatchObject({
+      message: 'Planning failed: Goal pose is in collision',
+      structuredError: { code: 'planning_failed' },
     });
   });
 });
@@ -1117,14 +1129,11 @@ describe('headless intent client', () => {
       ...payload,
       failure_acknowledgement: 'acknowledged',
       failure: {
-        cause_code: 'stale_generation',
-        cause_details: { reason: 'expected_generation_stale' },
-        code: 'apply_admission_failed',
+        error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'kernel',
+          cause: { code: 'stale_generation', reason: null, producer: 'kernel' } },
         effect_boundary: 'before_effect',
         effect_disposition: 'known',
-        message: 'Apply was refused before effects began.',
         phase: 'fence_accepted',
-        producer: 'kernel',
       },
       state: 'failed',
     };
@@ -1320,6 +1329,7 @@ describe('headless intent client', () => {
       retention: null,
       events: [],
       next_before_sequence: null,
+      oldest_kept_sequence: null, next_after_sequence: null, gap: null,
       truncated: false,
     }));
     vi.stubGlobal('fetch', fetchMock);
@@ -1336,6 +1346,8 @@ describe('headless intent client', () => {
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
       '/api/execution/history?limit=32&start_utc_ns=10&end_utc_ns=20&before_sequence=7&components=manyforge.runtime&event_types=operation_completed',
     );
+    expect(historianListPath({ afterSequence: 0 })).toBe("/api/execution/history?limit=32&after_sequence=0");
+    expect(() => historianListPath({ beforeSequence: 7, afterSequence: 1 })).toThrow();
     // The start is a filter of its own: with a number, and as a whole start.
     expect(historianListPath({ operationId: 7, applicationStartId: '0bad0000000000b2' })).toBe(
       '/api/execution/history?limit=32&operation_id=7&application_start_id=0bad0000000000b2',
@@ -1359,7 +1371,7 @@ describe('server-side Apply, Load and New', () => {
     command: {
       kind: 'deployment_apply',
       request_key: (body as { request_key: string }).request_key,
-      step: 'resetting_cycle', step_source: null, accepted_at_ns: 7, end: null,
+      step: 'resetting_cycle', step_source: null, components: null, accepted_at_ns: 7, end: null,
     },
   });
   const replyEchoingKey = () => vi.fn(async (_url: string, init: RequestInit) => (
@@ -1440,4 +1452,19 @@ describe('server-side Apply, Load and New', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ outcome: 'succeeded', components: [] })));
     await expect(api.cellApply.apply({})).rejects.toThrow('/api/deployment/apply');
   });
+});
+
+it('posts a signal recording mark with its reason and shows the typed refusal', async () => {
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(response({ ok: true }))
+    .mockResolvedValueOnce(response(
+      { ok: false, error: { code: 'volatile_motion_trace_unavailable' } },
+      { ok: false, status: 503 },
+    ));
+  vi.stubGlobal('fetch', fetcher);
+  await api.execution.markSignalRecording('odd noise');
+  expect(fetcher.mock.calls[0][0]).toContain('/api/execution/signal-recordings/marks');
+  expect(fetcher.mock.calls[0][1].method).toBe('POST');
+  expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ reason: 'odd noise' });
+  await expect(api.execution.markSignalRecording('odd noise')).rejects.toBeInstanceOf(ApiError);
 });

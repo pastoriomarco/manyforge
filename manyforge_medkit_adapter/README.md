@@ -1,23 +1,23 @@
 # manyforge_medkit_adapter
 
-This package currently retains the transport-neutral fault latch, healing,
-archive-reference, and medkit-report mapping in `forwarder.py`. The effectful
-adapter entrypoint is intentionally unavailable until an addressed runtime
-diagnostics source exists; it exits 78 before parsing arguments,
-accessing a network, importing ROS, or publishing a fault.
+ManyForge's bridge to [ros2_medkit](https://github.com/selfpatch/ros2_medkit).
+It runs in the optional medkit container (`Dockerfile.medkit`, compose
+profile `medkit`), outside ManyForge's core and execution path, and follows
+ManyForge's control WebSocket read-only. One-way: nothing from medkit
+reaches ManyForge.
 
-ManyForge core stays medkit-free — this package owns the coupling, one-way.
+| Module | Role |
+| --- | --- |
+| `faults` | Stateless mapper from the control stream to `ReportFault`: raised = FAILED, cleared = PASSED; component faults CRITICAL, alarms by catalog priority; reconciliation against `ListFaults` on connect |
+| `manifest` | The gateway's entity manifest, generated from the applied cell |
+| `gateway` | The gateway's process: started by the bridge, and started again when the manifest changed |
+| `topics` | Per-entity latched configuration topics and on-change state topics, built only while subscribed |
+| `stream` | The read-only control WebSocket client |
+| `ids` | medkit entity ids, ROS topic tokens and entity-scoped fault codes |
+| `adapter` | The process: `python3 -m manyforge_medkit_adapter.adapter` |
+| `medkit/` | The container's entrypoint and the gateway and fault manager configuration |
 
-The previous Composer-polling adapter is a behavior reference, not a runnable
-fallback. Its complete source is pinned at
-`manyforge@08222188293df8e12f90dc72e204c21f22f92ea1`, blob
-`ef1b592fac2c99ebb10c4683b86c654704e7d3aa`. The restored adapter must
-consume addressed owner-issued diagnostics while preserving FAILED-on-latch,
-PASSED healing, severity, archive-reference, discovery, and fail-closed
-behavior.
+Only `faults`, `manifest`, `gateway`, `topics`, `stream` and `ids` are
+imported by the hermetic tests; `adapter` needs rclpy and `ros2_medkit_msgs`.
 
-**Status and medkit notes:**
-[`docs/operations/ROS2_MEDKIT.md`](../docs/operations/ROS2_MEDKIT.md)
-
-Hermetic reducer and mapping tests remain part of the ROS lane. No current
-real-lifecycle or operator command is claimed until N qualification.
+Operation: [`docs/operations/ROS2_MEDKIT.md`](../docs/operations/ROS2_MEDKIT.md).

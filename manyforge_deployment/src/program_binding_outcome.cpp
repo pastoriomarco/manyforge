@@ -6,7 +6,9 @@
 #include <utility>
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/canonical_value.hpp>
+#include <string>
 
 namespace manyforge::deployment {
 namespace {
@@ -19,8 +21,16 @@ constexpr std::string_view kOutcomeApiVersion =
 constexpr std::string_view kOutcomeIdentityDomain =
     "manyforge.program-binding-outcome";
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw ProgramBindingOutcomeError(detail);
+/// The outcome document's typed problem at `path` (relative to the
+/// outcome; the caller nests it with ProblemError::Within).
+[[noreturn]] void Fail(std::string path, const core::ProblemKind kind) {
+  throw core::ProblemError(std::move(path), kind);
+}
+
+[[nodiscard]] std::string Member(const std::string_view prefix,
+                                 const std::string_view name) {
+  return prefix.empty() ? std::string(name)
+                        : std::string(prefix) + "." + std::string(name);
 }
 
 constexpr ProgramBindingUnresolvedReason kReasons[] = {
@@ -71,32 +81,34 @@ OutcomeValue(const ProgramNonExecutableOutcomeDTO &value) {
 }
 
 [[nodiscard]] const CanonicalValue &Required(const CanonicalValue &object,
-                                             std::string_view name) {
+                                             std::string_view name,
+                                             const std::string_view prefix = {}) {
   const auto *member =
       object.is_object() ? object.find_object_member(name) : nullptr;
-  if (member == nullptr)
-    Fail("Program outcome lacks member " + std::string(name));
+  if (member == nullptr) Fail(Member(prefix, name), core::ProblemKind::missing);
   return *member;
 }
 
-[[nodiscard]] std::string Text(const CanonicalValue &object, std::string_view name) {
-  const auto &value = Required(object, name);
-  if (!value.is_string()) Fail("Program outcome member " + std::string(name) + " is not text");
+[[nodiscard]] std::string Text(const CanonicalValue &object, std::string_view name,
+                               const std::string_view prefix = {}) {
+  const auto &value = Required(object, name, prefix);
+  if (!value.is_string()) Fail(Member(prefix, name), core::ProblemKind::wrong_type);
   return value.as_string();
 }
 
 [[nodiscard]] const CanonicalValue::Array &ArrayMember(const CanonicalValue &object,
                                                        std::string_view name) {
   const auto &value = Required(object, name);
-  if (!value.is_array()) Fail("Program outcome member " + std::string(name) + " is not an array");
+  if (!value.is_array()) Fail(std::string(name), core::ProblemKind::wrong_type);
   return value.as_array();
 }
 
-[[nodiscard]] ProgramBindingUnresolvedReason DecodeReason(const std::string &text) {
+[[nodiscard]] ProgramBindingUnresolvedReason DecodeReason(const std::string &text,
+                                                          const std::string_view path) {
   for (const auto reason : kReasons) {
     if (to_string(reason) == text) return reason;
   }
-  Fail("Program outcome names an unknown unresolved reason");
+  Fail(std::string(path), core::ProblemKind::invalid_value);
 }
 
 }  // namespace
@@ -147,7 +159,7 @@ bool ProgramNonExecutableOutcomeDTO::valid() const noexcept {
 }
 
 std::string EncodeProgramNonExecutableOutcome(const ProgramNonExecutableOutcomeDTO &value) {
-  if (!value.valid()) Fail("Program non-executable outcome is invalid");
+  if (!value.valid()) Fail("", core::ProblemKind::invalid_value);
   return canonical_json(OutcomeValue(value));
 }
 
@@ -155,10 +167,10 @@ ProgramNonExecutableOutcomeDTO
 DecodeProgramNonExecutableOutcome(const std::string_view encoded) {
   try {
     const auto root = content_identity::parse_canonical_json(encoded);
-    if (!root.is_object() || root.as_object().size() != 7U ||
-        Text(root, "api_version") != kOutcomeApiVersion) {
-      Fail("Program outcome envelope is not exact");
-    }
+    if (!root.is_object() || root.as_object().size() != 7U)
+      Fail("", core::ProblemKind::unknown_member);
+    if (Text(root, "api_version") != kOutcomeApiVersion)
+      Fail("api_version", core::ProblemKind::version_unsupported);
     ProgramNonExecutableOutcomeDTO value{
         core::ProgramRevision(Text(root, "program_revision")),
         core::RetainedBundleId(Text(root, "retained_bundle_id")),
@@ -166,42 +178,49 @@ DecodeProgramNonExecutableOutcome(const std::string_view encoded) {
         {},
         {},
         {}};
-    for (const auto &row : ArrayMember(root, "unresolved_targets")) {
+    const auto &rows = ArrayMember(root, "unresolved_targets");
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+      const auto &row = rows[index];
+      const auto at = "unresolved_targets[" + std::to_string(index) + "]";
       if (!row.is_object() || row.as_object().size() != 3U)
-        Fail("Program outcome row is not exact");
-      const auto &target = Required(row, "target");
+        Fail(at, core::ProblemKind::unknown_member);
+      const auto &target = Required(row, "target", at);
+      const auto target_at = at + ".target";
       if (!target.is_object() || target.as_object().size() != 2U)
-        Fail("Program outcome target is not exact");
+        Fail(target_at, core::ProblemKind::unknown_member);
       value.unresolved_targets.push_back(
-          {{core::ControllableComponentId(Text(target, "component_id")),
-            core::CommandTargetId(Text(target, "command_target_id"))},
-           DecodeReason(Text(row, "reason")),
-           Text(row, "detail")});
+          {{core::ControllableComponentId(Text(target, "component_id", target_at)),
+            core::CommandTargetId(Text(target, "command_target_id", target_at))},
+           DecodeReason(Text(row, "reason", at), at + ".reason"),
+           Text(row, "detail", at)});
     }
-    for (const auto &node : ArrayMember(root, "affected_nodes")) {
-      if (!node.is_string())
-        Fail("Program outcome node is not text");
-      value.affected_nodes.emplace_back(node.as_string());
+    const auto &nodes = ArrayMember(root, "affected_nodes");
+    for (std::size_t index = 0; index < nodes.size(); ++index) {
+      if (!nodes[index].is_string())
+        Fail("affected_nodes[" + std::to_string(index) + "]",
+             core::ProblemKind::wrong_type);
+      value.affected_nodes.emplace_back(nodes[index].as_string());
     }
-    for (const auto &group : ArrayMember(root, "affected_execution_groups")) {
-      if (!group.is_string())
-        Fail("Program outcome group is not text");
-      value.affected_execution_groups.push_back(group.as_string());
+    const auto &groups = ArrayMember(root, "affected_execution_groups");
+    for (std::size_t index = 0; index < groups.size(); ++index) {
+      if (!groups[index].is_string())
+        Fail("affected_execution_groups[" + std::to_string(index) + "]",
+             core::ProblemKind::wrong_type);
+      value.affected_execution_groups.push_back(groups[index].as_string());
     }
-    if (!value.valid() || canonical_json(OutcomeValue(value)) != encoded) {
-      Fail("Program outcome is not canonical or valid");
-    }
+    if (!value.valid()) Fail("", core::ProblemKind::invalid_value);
+    if (canonical_json(OutcomeValue(value)) != encoded)
+      Fail("", core::ProblemKind::not_canonical);
     return value;
-  } catch (const ProgramBindingOutcomeError &) {
-    throw;
-  } catch (const std::exception &error) {
-    Fail(std::string("Program outcome cannot be decoded: ") + error.what());
+  } catch (const CanonicalValueError &error) {
+    // The canonical-JSON parser's refusal: parser text (C19).
+    throw core::ProblemError("", core::ProblemKind::syntax, error.what());
   }
 }
 
 core::ContentDigest DigestProgramNonExecutableOutcome(
     const ProgramNonExecutableOutcomeDTO &value) {
-  if (!value.valid()) Fail("Program non-executable outcome is invalid");
+  if (!value.valid()) Fail("", core::ProblemKind::invalid_value);
   return core::ContentDigest(content_identity::framed_sha256(
       kOutcomeIdentityDomain, kOutcomeApiVersion, OutcomeValue(value)));
 }

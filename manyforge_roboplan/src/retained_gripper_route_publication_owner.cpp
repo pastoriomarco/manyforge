@@ -4,21 +4,32 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <stdexcept>
 #include <string>
 #include <set>
 #include <utility>
+
+#include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
 
 template <typename Value>
 [[nodiscard]] core::Result<Value> route_publication_error(
-    std::string reason, std::string message,
+    const core::ErrorReason reason,
     const core::ErrorCode code = core::ErrorCode::kInvariantViolation) {
-  return core::Result<Value>::Err(core::ErrorDTO{
-      std::string(core::to_string(code)), std::move(message),
-      {{"reason", std::move(reason)}}});
+  return core::Result<Value>::Err(core::MakeError(code, reason));
+}
+
+/// The refusal with a peer's typed error as its cause (C18): an inner
+/// refusal that was copied into the message becomes the cause.
+template <typename Value>
+[[nodiscard]] core::Result<Value> route_publication_cause_error(
+    const core::ErrorReason reason, core::ErrorDTO cause,
+    const core::ErrorCode code = core::ErrorCode::kInvariantViolation) {
+  auto error = core::MakeError(code, reason);
+  core::SetCause(error, std::move(cause));
+  return core::Result<Value>::Err(std::move(error));
 }
 
 }  // namespace
@@ -32,12 +43,14 @@ RetainedGripperRoutePublicationOwner::
     : gripper_(std::move(gripper)), clock_(std::move(clock)), kernel_(kernel),
       cell_candidate_builder_(std::move(cell_candidate_builder)), cell_owner_(cell_owner) {
   if (!clock_)
-    throw std::invalid_argument("native gripper route publication requires its shared clock");
+    throw core::ProblemError("native_gripper_route_publication.clock",
+                             core::ProblemKind::incomplete);
   if (cell_owner_ && &cell_owner_->addressed_kernel() != &kernel_)
-    throw std::invalid_argument("gripper route seam names another stable cell Kernel");
+    throw core::ProblemError("native_gripper_route_publication.cell_kernel",
+                             core::ProblemKind::mismatch);
   if (gripper_ == nullptr || gripper_->participant_engine() == nullptr) {
-    throw std::invalid_argument(
-        "native gripper route publication requires one retained gripper owner");
+    throw core::ProblemError("native_gripper_route_publication.gripper",
+                             core::ProblemKind::missing);
   }
   const auto binding = gripper_->binding();
   const auto registration = gripper_->registration();
@@ -45,8 +58,8 @@ RetainedGripperRoutePublicationOwner::
       binding.value().resources.empty() || registration.engine == nullptr ||
       registration.engine != gripper_->participant_engine() ||
       registration.binding.value() != binding.value()) {
-    throw std::invalid_argument(
-        "native gripper route publication owner has an invalid exact participant");
+    throw core::ProblemError("native_gripper_route_publication.participant",
+                             core::ProblemKind::mismatch);
   }
 }
 
@@ -56,19 +69,22 @@ void RetainedGripperRoutePublicationOwner::BindParticipantPeers(
         std::shared_ptr<RetainedGripperRoutePublicationOwner>> peers) {
   if (root.get() != this || !participant_peers_.empty() ||
       transition_mutex_ != &mutex_)
-    throw std::invalid_argument("scalar route peer map requires its exact unjoined root");
+    throw core::ProblemError("native_gripper_route_publication.peer_map",
+                             core::ProblemKind::mismatch);
   const auto own = gripper_->binding();
   for (const auto& [domain, peer] : peers) {
     if (!peer || peer.get() == this || &peer->kernel_ != &kernel_ ||
         peer->clock_.get() != clock_.get() ||
         peer->cell_owner_ != cell_owner_ ||
         !peer->participant_peers_.empty() || peer->transition_mutex_ != &peer->mutex_)
-      throw std::invalid_argument("scalar route peer map has a foreign or cyclic owner");
+      throw core::ProblemError("native_gripper_route_publication.peer_map.owner",
+                               core::ProblemKind::mismatch);
     const auto binding = peer->gripper_->binding();
     if (!binding.value().control_path ||
         binding.value().control_path->control_domain_id != domain ||
         (own.value().control_path && own.value().control_path->control_domain_id == domain))
-      throw std::invalid_argument("scalar route peer map repeats or misnames a domain owner");
+      throw core::ProblemError("native_gripper_route_publication.peer_map.domain",
+                               core::ProblemKind::duplicate);
   }
   for (const auto& [domain, peer] : peers) {
     static_cast<void>(domain);
@@ -85,7 +101,7 @@ RetainedGripperRoutePublicationOwner::PinTransitionOwner() const {
   auto owner = transition_owner_.lock();
   if (!owner)
     return route_publication_error<std::shared_ptr<void>>(
-        "route_publication_cell_owner_missing", "scalar route transition lost its exact cell owner",
+        core::ErrorReason::route_publication_cell_owner_missing,
         core::ErrorCode::kMissingReference);
   return core::Result<std::shared_ptr<void>>::Ok(std::move(owner));
 }
@@ -98,15 +114,13 @@ RetainedGripperRoutePublicationOwner::ReadCurrentPhysicalParticipants(
           core::ActiveControlConfigurationStateDTO::kReconciled) {
     return route_publication_error<
         std::vector<core::RuntimeParticipantBinding>>(
-        "route_publication_configuration_invalid",
-        "native gripper physical read requires a valid reconciled configuration",
+        core::ErrorReason::route_publication_configuration_invalid,
         core::ErrorCode::kInvalidRequest);
   }
   if (configuration.binding_routes.empty()) {
     return route_publication_error<
         std::vector<core::RuntimeParticipantBinding>>(
-        "route_publication_gripper_scope_invalid",
-        "gripper route publication requires every exact installed binding",
+        core::ErrorReason::route_publication_gripper_scope_invalid,
         core::ErrorCode::kInvalidRequest);
   }
 
@@ -128,15 +142,14 @@ RetainedGripperRoutePublicationOwner::ReadCurrentPhysicalParticipants(
   if (!installed_owner.ok()) return core::Result<std::vector<core::RuntimeParticipantBinding>>::Err(installed_owner.error());
   if (configuration.binding_routes.size() != gripper_->registrations().size())
     return route_publication_error<std::vector<core::RuntimeParticipantBinding>> (
-        "route_publication_gripper_scope_invalid", "Selected route omits or adds an installed gripper binding",
+        core::ErrorReason::route_publication_gripper_scope_invalid,
         core::ErrorCode::kInvalidRequest);
   const auto binding = gripper_->binding();
   const auto& value = binding.value();
   if (!value.control_path.has_value()) {
     return route_publication_error<
         std::vector<core::RuntimeParticipantBinding>>(
-        "route_publication_gripper_binding_missing",
-        "retained gripper no longer has a current control path",
+        core::ErrorReason::route_publication_gripper_binding_missing,
         core::ErrorCode::kMissingReference);
   }
   std::vector<core::RuntimeParticipantBinding> representatives;
@@ -144,7 +157,7 @@ RetainedGripperRoutePublicationOwner::ReadCurrentPhysicalParticipants(
     const auto& current = registration.binding.value();
     if (!current.control_path)
       return route_publication_error<std::vector<core::RuntimeParticipantBinding>>(
-          "route_publication_physical_binding_missing", "Gripper representative lost its control path");
+          core::ErrorReason::route_publication_physical_binding_missing);
     const auto& route_path = *current.control_path;
     const auto selected = std::find_if(configuration.binding_routes.begin(), configuration.binding_routes.end(),
         [&](const auto& row) { return row.control_binding_id == route_path.control_binding_id; });
@@ -152,7 +165,7 @@ RetainedGripperRoutePublicationOwner::ReadCurrentPhysicalParticipants(
         selected == configuration.binding_routes.end() ||
         route_path.control_binding_revision != selected->control_binding_revision)
       return route_publication_error<std::vector<core::RuntimeParticipantBinding>>(
-          "route_publication_physical_binding_missing", "Gripper does not own the complete selected binding set");
+          core::ErrorReason::route_publication_physical_binding_missing);
     representatives.push_back(registration.binding);
   }
   return core::Result<std::vector<core::RuntimeParticipantBinding>>::Ok(std::move(representatives));
@@ -165,14 +178,12 @@ RetainedGripperRoutePublicationOwner::
         std::vector<RouteReadinessParticipant> participants) {
   if (!configuration.locally_valid()) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_configuration_invalid",
-        "native gripper route publication has an invalid configuration",
+        core::ErrorReason::route_publication_configuration_invalid,
         core::ErrorCode::kInvalidRequest);
   }
   if (configuration.binding_routes.empty()) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_gripper_scope_invalid",
-        "gripper route publication requires every exact installed binding",
+        core::ErrorReason::route_publication_gripper_scope_invalid,
         core::ErrorCode::kInvalidRequest);
   }
 
@@ -194,7 +205,7 @@ RetainedGripperRoutePublicationOwner::
   if (!installed_owner.ok()) return core::Result<core::RuntimeRouteConfigurationReadbackDTO>::Err(installed_owner.error());
   if (configuration.binding_routes.size() != gripper_->registrations().size())
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO> (
-        "route_publication_gripper_scope_invalid", "Selected route omits or adds an installed gripper binding",
+        core::ErrorReason::route_publication_gripper_scope_invalid,
         core::ErrorCode::kInvalidRequest);
   const auto old_binding = gripper_->binding();
   const auto old_readiness = gripper_->stop_readiness();
@@ -203,8 +214,7 @@ RetainedGripperRoutePublicationOwner::
       old_binding.value().control_path->control_domain_id !=
           configuration.control_domain_id) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_gripper_domain_mismatch",
-        "gripper route publication does not match its retained domain",
+        core::ErrorReason::route_publication_gripper_domain_mismatch,
         core::ErrorCode::kInvalidRequest);
   }
 
@@ -212,8 +222,7 @@ RetainedGripperRoutePublicationOwner::
       core::ActiveControlConfigurationStateDTO::kExternalOrUnknownUnreconciled) {
     if (!participants.empty()) {
       return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-          "route_publication_gripper_unreconciled_participants_present",
-          "unreconciled gripper route publication cannot carry readiness participants",
+          core::ErrorReason::route_publication_gripper_unreconciled_participants_present,
           core::ErrorCode::kInvalidRequest);
     }
     const auto published =
@@ -233,28 +242,24 @@ RetainedGripperRoutePublicationOwner::
         !readback.value().readiness_rows.empty() ||
         readback.value().operation_admission_open) {
       return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-          "route_publication_gripper_unreconciled_readback_mismatch",
-          "Kernel gripper route readback differs from the closed unreconciled publication");
+          core::ErrorReason::route_publication_gripper_unreconciled_readback_mismatch);
     }
     return readback;
   }
   if (configuration.state !=
       core::ActiveControlConfigurationStateDTO::kReconciled) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_configuration_invalid",
-        "native gripper route publication has an unknown state",
+        core::ErrorReason::route_publication_configuration_invalid,
         core::ErrorCode::kInvalidRequest);
   }
   if (!cell_candidate_builder_) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_gripper_cell_builder_missing",
-        "reconciled gripper publication requires the stable cell owner to build the complete Kernel registration set",
+        core::ErrorReason::route_publication_gripper_cell_builder_missing,
         core::ErrorCode::kInvalidRequest);
   }
   if (participants.size() != configuration.binding_routes.size()) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_participant_set_invalid",
-        "gripper publication requires one readiness participant per selected binding",
+        core::ErrorReason::route_publication_participant_set_invalid,
         core::ErrorCode::kInvalidRequest);
   }
 
@@ -264,7 +269,7 @@ RetainedGripperRoutePublicationOwner::
   });
   if (primary == participants.end())
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_participant_set_invalid", "Readiness participants omit the primary command binding");
+        core::ErrorReason::route_publication_participant_set_invalid);
   std::vector<core::RuntimeParticipantBinding> representatives;
   std::vector<std::optional<core::RuntimeParticipantStopReadiness>> readiness;
   std::vector<core::RouteReadinessPublicationRowDTO> expected_rows;
@@ -273,7 +278,7 @@ RetainedGripperRoutePublicationOwner::
     const auto& value = row.participant_binding.value();
     if (!value.control_path)
       return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-          "route_publication_participant_referent_mismatch", "Readiness alias has no control path");
+          core::ErrorReason::route_publication_participant_referent_mismatch);
     const auto& path = *value.control_path;
     const auto route = std::find_if(configuration.binding_routes.begin(), configuration.binding_routes.end(),
         [&](const auto& item) { return item.control_binding_id == path.control_binding_id; });
@@ -290,7 +295,7 @@ RetainedGripperRoutePublicationOwner::
         row.readiness_row.control_binding_id != path.control_binding_id || row.readiness_row.control_binding_revision != path.control_binding_revision ||
         row.readiness_row.resolved_stop_base_plan_id != qualified.resolved_stop_base_plan.resolved_stop_base_plan_id)
       return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-          "route_publication_participant_referent_mismatch", "Readiness aliases differ from the complete selected route");
+          core::ErrorReason::route_publication_participant_referent_mismatch);
     representatives.push_back(row.participant_binding);
     readiness.push_back(row.stop_readiness);
     expected_rows.push_back(row.readiness_row);
@@ -341,8 +346,7 @@ RetainedGripperRoutePublicationOwner::
       readiness_value.expected_controller_domain.control_domain_revision !=
           configuration.control_domain_revision) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_participant_referent_mismatch",
-        "gripper participant, readiness row, and reconciled configuration differ",
+        core::ErrorReason::route_publication_participant_referent_mismatch,
         core::ErrorCode::kInvalidRequest);
   }
   const auto expected_domain = core::verify_controller_lifecycle_expected_domain(
@@ -362,8 +366,7 @@ RetainedGripperRoutePublicationOwner::
       dynamic_cast<RetainedObservedStateChannel*>(old_channel.get());
   if (concrete_channel == nullptr) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_gripper_state_channel_unavailable",
-        "reconciled gripper publication requires the retained route-rebindable state channel",
+        core::ErrorReason::route_publication_gripper_state_channel_unavailable,
         core::ErrorCode::kMissingReference);
   }
 
@@ -389,10 +392,9 @@ RetainedGripperRoutePublicationOwner::
                 kExternalOrUnknownUnreconciled ||
         !closed_readback.value().readiness_rows.empty() ||
         closed_readback.value().operation_admission_open) {
-      return core::Result<void>::Err(core::ErrorDTO{
-          std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-          "Kernel did not retain the fail-closed unreconciled gripper route",
-          {{"reason", "route_publication_gripper_fail_closed_readback_mismatch"}}});
+      return core::Result<void>::Err(core::MakeError(
+          core::error_codes::kInvariantViolation,
+          core::ErrorReason::route_publication_gripper_fail_closed_readback_mismatch));
     }
     return core::Result<void>::Ok();
   };
@@ -422,10 +424,9 @@ RetainedGripperRoutePublicationOwner::
         restored_readiness.has_value() != old_readiness.has_value() ||
         (restored_readiness.has_value() &&
          restored_readiness->value() != old_readiness->value())) {
-      return core::Result<void>::Err(core::ErrorDTO{
-          std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-          "retained gripper owner did not restore its exact route snapshot",
-          {{"reason", "route_publication_gripper_rollback_mismatch"}}});
+      return core::Result<void>::Err(core::MakeError(
+          core::error_codes::kInvariantViolation,
+          core::ErrorReason::route_publication_gripper_rollback_mismatch));
     }
     return core::Result<void>::Ok();
   };
@@ -434,9 +435,9 @@ RetainedGripperRoutePublicationOwner::
   const auto channel_rebind =
       concrete_channel->RebindRoute(candidate_binding, transition_time_ns);
   if (!channel_rebind.ok()) {
-    return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_gripper_state_rebind_failed",
-        channel_rebind.error().message);
+    return route_publication_cause_error<core::RuntimeRouteConfigurationReadbackDTO>(
+        core::ErrorReason::route_publication_gripper_state_rebind_failed,
+        channel_rebind.error());
   }
   const auto gripper_rebind = gripper_->RebindRoute(
       candidate_binding, old_channel, verified.stop_readiness);
@@ -444,52 +445,44 @@ RetainedGripperRoutePublicationOwner::
     const auto rollback = rollback_physical_route(true, false);
     const auto closed = close_route();
     if (!rollback.ok()) {
-      return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-          "route_publication_gripper_rollback_failed",
-          rollback.error().message +
-              (closed.ok() ? std::string{} : "; fail-closed publication failed: " +
-                                                closed.error().message));
+      return route_publication_cause_error<core::RuntimeRouteConfigurationReadbackDTO>(
+          core::ErrorReason::route_publication_gripper_rollback_failed,
+          rollback.error());
     }
     if (!closed.ok()) {
-      return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-          "route_publication_gripper_fail_closed_recovery_failed",
-          closed.error().message);
+      return route_publication_cause_error<core::RuntimeRouteConfigurationReadbackDTO>(
+          core::ErrorReason::route_publication_gripper_fail_closed_recovery_failed,
+          closed.error());
     }
-    return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_gripper_backend_rebind_failed",
-        gripper_rebind.error().message);
+    return route_publication_cause_error<core::RuntimeRouteConfigurationReadbackDTO>(
+        core::ErrorReason::route_publication_gripper_backend_rebind_failed,
+        gripper_rebind.error());
   }
 
   const auto gripper_registration = gripper_->registration();
   const auto& gripper_registrations = prepared_registrations.value();
-  core::Result<KernelCandidate> cell_candidate =
-      core::Result<KernelCandidate>::Err(core::ErrorDTO{
-          std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-          "cell Kernel candidate builder did not return",
-          {{"reason", "route_publication_gripper_cell_builder_failed"}}});
+  core::Result<KernelCandidate> cell_candidate = core::Result<KernelCandidate>::Err(
+      core::MakeError(core::error_codes::kInvariantViolation,
+                      core::ErrorReason::route_publication_gripper_cell_builder_failed));
   try {
     cell_candidate = cell_candidate_builder_(configuration,
                                               gripper_registrations);
   } catch (const std::exception& exception) {
-    cell_candidate = core::Result<KernelCandidate>::Err(core::ErrorDTO{
-        std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-        exception.what(),
-        {{"reason", "route_publication_gripper_cell_builder_failed"}}});
+    cell_candidate = core::Result<KernelCandidate>::Err(core::CauseOf(
+        exception, core::error_codes::kInvariantViolation, "kernel",
+        core::ErrorReason::route_publication_gripper_cell_builder_failed));
   } catch (...) {
-    cell_candidate = core::Result<KernelCandidate>::Err(core::ErrorDTO{
-        std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-        "cell Kernel candidate builder failed",
-        {{"reason", "route_publication_gripper_cell_builder_failed"}}});
+    cell_candidate = core::Result<KernelCandidate>::Err(
+        core::MakeError(core::error_codes::kInvariantViolation,
+                        core::ErrorReason::route_publication_gripper_cell_builder_failed));
   }
   if (!cell_candidate.ok()) {
     const auto rollback = rollback_physical_route(true, true);
     if (!rollback.ok()) {
       const auto closed = close_route();
-      return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-          "route_publication_gripper_rollback_failed",
-          rollback.error().message +
-              (closed.ok() ? std::string{} : "; fail-closed publication failed: " +
-                                                closed.error().message));
+      return route_publication_cause_error<core::RuntimeRouteConfigurationReadbackDTO>(
+          core::ErrorReason::route_publication_gripper_rollback_failed,
+          rollback.error());
     }
     return core::Result<core::RuntimeRouteConfigurationReadbackDTO>::Err(
         cell_candidate.error());
@@ -499,15 +492,12 @@ RetainedGripperRoutePublicationOwner::
     const auto rollback = rollback_physical_route(true, true);
     if (!rollback.ok()) {
       const auto closed = close_route();
-      return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-          "route_publication_gripper_rollback_failed",
-          rollback.error().message +
-              (closed.ok() ? std::string{} : "; fail-closed publication failed: " +
-                                                closed.error().message));
+      return route_publication_cause_error<core::RuntimeRouteConfigurationReadbackDTO>(
+          core::ErrorReason::route_publication_gripper_rollback_failed,
+          rollback.error());
     }
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_cell_registration_set_invalid",
-        "stable cell owner supplied an empty Kernel registration set",
+        core::ErrorReason::route_publication_cell_registration_set_invalid,
         core::ErrorCode::kInvalidRequest);
   }
   std::size_t exact_gripper_registrations = 0U;
@@ -548,15 +538,12 @@ RetainedGripperRoutePublicationOwner::
     const auto rollback = rollback_physical_route(true, true);
     if (!rollback.ok()) {
       const auto closed = close_route();
-      return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-          "route_publication_gripper_rollback_failed",
-          rollback.error().message +
-              (closed.ok() ? std::string{} : "; fail-closed publication failed: " +
-                                                closed.error().message));
+      return route_publication_cause_error<core::RuntimeRouteConfigurationReadbackDTO>(
+          core::ErrorReason::route_publication_gripper_rollback_failed,
+          rollback.error());
     }
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_cell_gripper_registration_mismatch",
-        "cell Kernel candidate does not contain exactly one exact gripper registration",
+        core::ErrorReason::route_publication_cell_gripper_registration_mismatch,
         core::ErrorCode::kInvalidRequest);
   }
 
@@ -569,11 +556,12 @@ RetainedGripperRoutePublicationOwner::
     const auto rollback = rollback_physical_route(true, true);
     const auto closed = close_route();
     if (!rollback.ok() || !closed.ok()) {
-      return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-          "route_publication_gripper_fail_closed_recovery_failed",
-          (!rollback.ok() ? rollback.error().message : std::string{}) +
-              (!rollback.ok() && !closed.ok() ? "; " : std::string{}) +
-              (!closed.ok() ? closed.error().message : std::string{}));
+      auto error = core::MakeError(
+          core::error_codes::kInvariantViolation,
+          core::ErrorReason::route_publication_gripper_fail_closed_recovery_failed);
+      core::SetCause(error, rollback.ok() ? closed.error() : rollback.error());
+      return core::Result<core::RuntimeRouteConfigurationReadbackDTO>::Err(
+          std::move(error));
     }
     return published;
   }
@@ -588,16 +576,12 @@ RetainedGripperRoutePublicationOwner::
       !readback.value().operation_admission_open) {
     const auto closed = close_route();
     const auto rollback = rollback_physical_route(true, true);
-    return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_gripper_independent_readback_mismatch",
-        (!readback.ok() ? readback.error().message
-                        : "Kernel readback differs from the exact reconciled gripper publication") +
-            (!closed.ok() ? "; fail-closed publication failed: " +
-                                closed.error().message
-                          : std::string{}) +
-            (!rollback.ok() ? "; physical route rollback failed: " +
-                                  rollback.error().message
-                            : std::string{}));
+    auto error = core::MakeError(
+        core::error_codes::kInvariantViolation,
+        core::ErrorReason::route_publication_gripper_independent_readback_mismatch);
+    if (!readback.ok()) core::SetCause(error, readback.error());
+    return core::Result<core::RuntimeRouteConfigurationReadbackDTO>::Err(
+        std::move(error));
   }
   gripper_->AdoptVerifiedRegistrations(std::move(prepared_registrations.value()));
   if (cell_owner_)
@@ -618,8 +602,7 @@ RetainedGripperRoutePublicationOwner::
       configuration.binding_routes.empty() ||
       !cell_candidate_builder_) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_predecessor_gripper_input_invalid",
-        "gripper predecessor adoption requires one exact retained route and cell builder",
+        core::ErrorReason::route_predecessor_gripper_input_invalid,
         core::ErrorCode::kInvalidRequest);
   }
   const auto owner_binding = gripper_->binding();
@@ -640,7 +623,7 @@ RetainedGripperRoutePublicationOwner::
   if (!installed_owner.ok()) return core::Result<core::RuntimeRouteConfigurationReadbackDTO>::Err(installed_owner.error());
   if (configuration.binding_routes.size() != gripper_->registrations().size())
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO> (
-        "route_publication_gripper_scope_invalid", "Selected route omits or adds an installed gripper binding",
+        core::ErrorReason::route_publication_gripper_scope_invalid,
         core::ErrorCode::kInvalidRequest);
   const auto old_binding = gripper_->binding();
   const auto old_readiness = gripper_->stop_readiness();
@@ -650,8 +633,7 @@ RetainedGripperRoutePublicationOwner::
   if (!old_binding.value().control_path.has_value() ||
       concrete_channel == nullptr) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_predecessor_gripper_owner_missing",
-        "gripper predecessor has no exact route-rebindable owner",
+        core::ErrorReason::route_predecessor_gripper_owner_missing,
         core::ErrorCode::kMissingReference);
   }
   const auto& old_path = *old_binding.value().control_path;
@@ -659,7 +641,7 @@ RetainedGripperRoutePublicationOwner::
       [&](const auto& row) { return row.control_binding_id == old_path.control_binding_id; });
   if (primary_route == configuration.binding_routes.end())
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_predecessor_gripper_binding_mismatch", "Durable route omits the primary command binding");
+        core::ErrorReason::route_predecessor_gripper_binding_mismatch);
   const auto& selected = *primary_route;
   if (old_path.control_domain_id != configuration.control_domain_id ||
       old_path.control_domain_revision !=
@@ -672,8 +654,7 @@ RetainedGripperRoutePublicationOwner::
       old_path.control_binding_revision !=
           selected.control_binding_revision) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_predecessor_gripper_binding_mismatch",
-        "durable gripper predecessor crosses its retained binding",
+        core::ErrorReason::route_predecessor_gripper_binding_mismatch,
         core::ErrorCode::kInvalidRequest);
   }
   auto value = old_binding.value();
@@ -697,7 +678,7 @@ RetainedGripperRoutePublicationOwner::
     auto value = row.binding.value();
     if (!value.control_path)
       return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-          "route_predecessor_gripper_binding_mismatch", "Predecessor alias has no control path");
+          core::ErrorReason::route_predecessor_gripper_binding_mismatch);
     auto& path = *value.control_path;
     const auto selected = std::find_if(configuration.binding_routes.begin(), configuration.binding_routes.end(),
         [&](const auto& route) { return route.control_binding_id == path.control_binding_id; });
@@ -706,7 +687,7 @@ RetainedGripperRoutePublicationOwner::
         path.controller_topology_id != configuration.controller_topology_id || path.topology_revision != configuration.topology_revision ||
         path.provider_runtime_unit_id != configuration.source_runtime_unit_id || path.provider_runtime_epoch != old_path.provider_runtime_epoch)
       return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-          "route_predecessor_gripper_binding_mismatch", "Durable predecessor crosses its complete installed alias set");
+          core::ErrorReason::route_predecessor_gripper_binding_mismatch);
     path.control_route_id = selected->control_route_id;
     path.activation_set_id = configuration.activation_set_id;
     path.active_control_configuration_id = configuration.active_control_configuration_id;
@@ -718,11 +699,12 @@ RetainedGripperRoutePublicationOwner::
     cleared_readiness.push_back(std::nullopt);
   }
   auto prepared_registrations = gripper_->PrepareRegistrations(representatives, cleared_readiness);
-  if (!prepared_registrations.ok())
+  if (!prepared_registrations.ok()) {
+    auto error = core::MakeError("route_predecessor_gripper_rebind_failed");
+    core::SetCause(error, prepared_registrations.error());
     return core::Result<core::RuntimeRouteConfigurationReadbackDTO>::Err(
-        core::ErrorDTO{"route_predecessor_gripper_rebind_failed",
-                       prepared_registrations.error().message,
-                       {{"reason", prepared_registrations.error().code}}});
+        std::move(error));
+  }
 
   const auto rollback = [&]() -> core::Result<void> {
     auto reverted_channel = concrete_channel->RebindRoute(old_binding, clock_->now());
@@ -739,38 +721,37 @@ RetainedGripperRoutePublicationOwner::
       gripper_->RebindPredecessorRoute(predecessor.value(), channel);
   if (!rebound_owner.ok()) {
     const auto reverted = rollback();
-    return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        reverted.ok() ? "route_predecessor_gripper_rebind_failed"
-                      : "route_predecessor_gripper_rollback_failed",
-        rebound_owner.error().message +
-            (reverted.ok() ? std::string{}
-                           : "; rollback failed: " + reverted.error().message));
+    auto error = core::MakeError(
+        core::error_codes::kInvariantViolation,
+        reverted.ok() ? core::ErrorReason::route_predecessor_gripper_rebind_failed
+                      : core::ErrorReason::route_predecessor_gripper_rollback_failed);
+    core::SetCause(error, reverted.ok() ? rebound_owner.error() : reverted.error());
+    return core::Result<core::RuntimeRouteConfigurationReadbackDTO>::Err(
+        std::move(error));
   }
-  core::Result<KernelCandidate> candidate =
-      core::Result<KernelCandidate>::Err(core::ErrorDTO{
-          std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-          "gripper predecessor cell builder did not return",
-          {{"reason", "route_predecessor_gripper_builder_failed"}}});
+  core::Result<KernelCandidate> candidate = core::Result<KernelCandidate>::Err(
+      core::MakeError(core::error_codes::kInvariantViolation,
+                      core::ErrorReason::route_predecessor_gripper_builder_failed));
   try {
     candidate = cell_candidate_builder_(configuration, prepared_registrations.value());
   } catch (const std::exception& error) {
-    candidate = core::Result<KernelCandidate>::Err(core::ErrorDTO{
-        std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-        error.what(), {{"reason", "route_predecessor_gripper_builder_failed"}}});
+    candidate = core::Result<KernelCandidate>::Err(core::CauseOf(
+        error, core::error_codes::kInvariantViolation, "kernel",
+        core::ErrorReason::route_predecessor_gripper_builder_failed));
   } catch (...) {
-    candidate = core::Result<KernelCandidate>::Err(core::ErrorDTO{
-        std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-        "gripper predecessor cell builder threw",
-        {{"reason", "route_predecessor_gripper_builder_failed"}}});
+    candidate = core::Result<KernelCandidate>::Err(
+        core::MakeError(core::error_codes::kInvariantViolation,
+                        core::ErrorReason::route_predecessor_gripper_builder_failed));
   }
   if (!candidate.ok()) {
     const auto reverted = rollback();
-    return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        reverted.ok() ? "route_predecessor_gripper_builder_failed"
-                      : "route_predecessor_gripper_rollback_failed",
-        candidate.error().message +
-            (reverted.ok() ? std::string{}
-                           : "; rollback failed: " + reverted.error().message));
+    auto error = core::MakeError(
+        core::error_codes::kInvariantViolation,
+        reverted.ok() ? core::ErrorReason::route_predecessor_gripper_builder_failed
+                      : core::ErrorReason::route_predecessor_gripper_rollback_failed);
+    core::SetCause(error, reverted.ok() ? candidate.error() : reverted.error());
+    return core::Result<core::RuntimeRouteConfigurationReadbackDTO>::Err(
+        std::move(error));
   }
   auto adopted_registrations = candidate.value().registrations;
   auto adopted_resolver = candidate.value().participant_resolver;
@@ -779,12 +760,13 @@ RetainedGripperRoutePublicationOwner::
       std::move(candidate.value().participant_resolver));
   if (!adopted.ok()) {
     const auto reverted = rollback();
-    return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        reverted.ok() ? "route_predecessor_gripper_kernel_refused"
-                      : "route_predecessor_gripper_rollback_failed",
-        adopted.error().message +
-            (reverted.ok() ? std::string{}
-                           : "; rollback failed: " + reverted.error().message));
+    auto error = core::MakeError(
+        core::error_codes::kInvariantViolation,
+        reverted.ok() ? core::ErrorReason::route_predecessor_gripper_kernel_refused
+                      : core::ErrorReason::route_predecessor_gripper_rollback_failed);
+    core::SetCause(error, reverted.ok() ? adopted.error() : reverted.error());
+    return core::Result<core::RuntimeRouteConfigurationReadbackDTO>::Err(
+        std::move(error));
   }
   auto readback = kernel_.runtime_route_configuration_readback(
       configuration.control_domain_id,
@@ -793,10 +775,12 @@ RetainedGripperRoutePublicationOwner::
   if (!readback.ok() || readback.value() != adopted.value() ||
       readback.value().operation_admission_open ||
       !readback.value().readiness_rows.empty()) {
-    return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_predecessor_gripper_readback_mismatch",
-        readback.ok() ? "gripper predecessor did not read back command-closed"
-                      : readback.error().message);
+    auto error = core::MakeError(
+        core::error_codes::kInvariantViolation,
+        core::ErrorReason::route_predecessor_gripper_readback_mismatch);
+    if (!readback.ok()) core::SetCause(error, readback.error());
+    return core::Result<core::RuntimeRouteConfigurationReadbackDTO>::Err(
+        std::move(error));
   }
   gripper_->AdoptVerifiedRegistrations(std::move(prepared_registrations.value()));
   if (cell_owner_)

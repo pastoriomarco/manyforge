@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseActionResult, parseCellLatch, parseComponentState, parseRecoveryPreflight } from './components';
 
-const stop = { code: 'estop', message: 'Emergency stop pressed', since_ns: 5, vendor_code: 'C2' };
+const stop = { code: 'estop', since_ns: 5, vendor_code: 'C2' };
 
 describe('OD-54 recover-and-enable wire', () => {
   it('reads an e-stop on a component and as a latch cause', () => {
@@ -24,7 +24,7 @@ describe('OD-54 recover-and-enable wire', () => {
   it('reads a preflight with an owner cause and an unknown member, and refuses malformed rows', () => {
     const preflight = parseRecoveryPreflight({ snapshot_id: 's1', components: [
       { component_id: 'xarm', owner_id: null, eligibility: 'recover', stop,
-        cause: { code: 'estop', message: 'Emergency stop pressed', vendor_code: 'C2', vendor_text: null,
+        cause: { code: 'estop', vendor_code: 'C2',
           clearable: true, operator_action: 'recover', concerns: ['xarm.arm'] } },
       { component_id: 'xarm.arm', owner_id: 'xarm', cause: null, eligibility: 'unknown' },
     ] });

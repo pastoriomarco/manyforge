@@ -280,11 +280,7 @@ class InstrumentedSceneOwner final
           false,
           false,
           std::nullopt,
-          ErrorDTO{
-              "bootstrap_prerequisite_unavailable",
-              "simulated unavailable prerequisite",
-              {},
-          },
+          core::MakeError("bootstrap_prerequisite_unavailable"),
       };
     }
     if (conflicting_observation_ == call) {
@@ -295,11 +291,7 @@ class InstrumentedSceneOwner final
           false,
           false,
           target_,
-          ErrorDTO{
-              "bootstrap_active_projection_conflict",
-              "simulated active projection conflict",
-              {},
-          },
+          core::MakeError("bootstrap_active_projection_conflict"),
       };
     }
     return {
@@ -422,11 +414,7 @@ class InstrumentedSceneOwner final
             std::nullopt,
             std::nullopt,
             std::nullopt,
-            ErrorDTO{
-                "bootstrap_projection_uncertain",
-                "simulated uncertainty",
-                {},
-            },
+            core::MakeError("bootstrap_projection_uncertain"),
         };
     }
     throw std::logic_error("unreachable fake scene-owner state");
@@ -616,10 +604,10 @@ TEST(
     static_cast<void>(coordinator.BeginOrRecover(admission));
     FAIL() << "expected Begin failure";
   } catch (const CanonicalEmptyBootstrapCoordinatorError& error) {
-    EXPECT_NE(
-        std::string(error.what()).find(
-            "simulated Begin failure before effect"),
-        std::string::npos);
+    // The Begin failure before its effect keeps the boundary's own problem,
+    // not the caught failure's text (that failure has no typed error).
+    EXPECT_EQ(error.problem().path, "scene_owner.begin");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::incomplete);
   }
 
   EXPECT_EQ(

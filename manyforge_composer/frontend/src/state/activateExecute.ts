@@ -46,6 +46,14 @@ export function activationMayClear(reason: RunBlockedReason): boolean {
 }
 
 /**
+ * A reason that clears by itself: the Kernel has not yet accepted the cell's
+ * new state. Execute waits for readiness.
+ */
+export function clearsByItself(reason: RunBlockedReason): boolean {
+  return reason.code === 'cell_admission_pending';
+}
+
+/**
  * Execute is blocked by components Activate brings up, and by nothing else
  * than rule holds or stale inputs those components may be the cause of.
  */
@@ -152,7 +160,7 @@ export function stepProgress(
       failures.push({ componentId, text: actionResultText(last), ...(last.error ? { code: last.error.code } : {}) });
     } else if (!reached(state)) {
       if (stopped && groupFinished && !ran(state)) {
-        failures.push({ componentId, text: codedErrorText({ code: 'component_action_interrupted_by_stop', message: '' }) });
+        failures.push({ componentId, text: codedErrorText({ code: 'component_action_interrupted_by_stop' }) });
       } else done = false;
     }
   }

@@ -2,17 +2,22 @@
 #include "sealed_program_execution_capture.hpp"
 #include <manyforge_core/types/program_io_condition.hpp>
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/testing/request_key_fixture.hpp>
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <barrier>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
 #include <functional>
 #include <future>
@@ -25,14 +30,19 @@
 #include <manyforge_core/logical_scene_identity.hpp>
 #include <manyforge_core/motion_interrupt/stop_profile_mapper.hpp>
 #include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
+#include <manyforge_core/runtime_collision_monitor.hpp>
+#include <manyforge_core/runtime_collision_query_session.hpp>
 #include <manyforge_core/runtime_participant_binding.hpp>
 #include <manyforge_core/runtime_participant_registry.hpp>
 #include <manyforge_core/testing/fake_execution_port.hpp>
+#include <manyforge_core/time/fake_clock.hpp>
+#include <manyforge_core/time/manual_scheduler.hpp>
 #include <manyforge_core/types/capability_definition.hpp>
 #include <manyforge_core/types/command_schema.hpp>
 #include <manyforge_deployment/cell_collision_rule_members.hpp>
 #include <manyforge_deployment/build_manifest.hpp>
 #include <manyforge_deployment/canonical_empty_admission.hpp>
+#include <manyforge_deployment/cell_static_frames.hpp>
 #include <manyforge_deployment/model_source.hpp>
 #include <manyforge_deployment/program_binding_compiler.hpp>
 #include <manyforge_deployment/resolved_stop_base_plan_resolver.hpp>
@@ -43,6 +53,11 @@
 #include <manyforge_roboplan/process_contained_candidate_client.hpp>
 #include <manyforge_roboplan/retained_collision_world_projector.hpp>
 #include <manyforge_roboplan/retained_collision_world_publisher.hpp>
+#include <manyforge_occupancy_map/occupancy_map.hpp>
+#include <manyforge_roboplan/occupancy_map_collision_source.hpp>
+#include <manyforge_roboplan/occupancy_map_control.hpp>
+#include <manyforge_roboplan/occupancy_mask_authority.hpp>
+#include <manyforge_roboplan/occupancy_mask_builder.hpp>
 #include <manyforge_roboplan/retained_kinematic_state_projector.hpp>
 #include <manyforge_roboplan/retained_cell_runtime.hpp>
 #include <manyforge_roboplan/retained_execution_host.hpp>
@@ -54,6 +69,7 @@
 #include <memory>
 #include <mutex>
 #include <numbers>
+#include <numeric>
 #include <optional>
 #include <roboplan/core/geometry_wrappers.hpp>
 #include <roboplan/core/scene.hpp>
@@ -65,10 +81,12 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <unistd.h>
 #include <variant>
 #include <vector>
 
 #ifdef MANYFORGE_RETAINED_ROS2_CONTROL_TEST_FACTORY
+#include "fake_host_error_history.hpp"
 #include "host_io_provider_installation.hpp"
 #include "host_io_signal_runtime.hpp"
 #include "host_io_output_channels.hpp"
@@ -90,11 +108,13 @@
 #include "maintained_activation_fixture.hpp"
 #include "catalog_artifact_store_internal.hpp"
 #include "io_retained_fixture.hpp"
+#include "lane_free_activation_fixture.hpp"
 #include "managed_kernel_apply_fence_owner.hpp"
 #include "mf2_joint_name_internal.hpp"
 #include "product_backed_runtime_participant_resolver.hpp"
 #include "retained_bundle_internal.hpp"
 #include "retained_execution_host_internal.hpp"
+#include <manyforge_core/execution_event_change_signal.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
@@ -583,7 +603,7 @@ require_fixture_one(const Range &values, Predicate predicate,
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
   if (!sealed.ok()) {
     throw std::logic_error("retained fixture runtime participant failed: " +
-                           sealed.error().message);
+                           core::ErrorJson(sealed.error()));
   }
   return std::move(sealed.value());
 }
@@ -609,7 +629,7 @@ require_fixture_one(const Range &values, Predicate predicate,
   if (!sealed.ok()) {
     throw std::logic_error(
         "direct-control physical participant identity failed: " +
-        sealed.error().message);
+        core::ErrorJson(sealed.error()));
   }
   return std::move(sealed.value());
 }
@@ -2075,7 +2095,7 @@ TEST(
                                           core::FrameRoleId("flange")},
       projection_binding};
   const auto neutral = resolver->Resolve(query, logical_scene.shared(), 10);
-  ASSERT_TRUE(neutral.ok()) << neutral.error().message;
+  ASSERT_TRUE(neutral.ok()) << core::ErrorJson(neutral.error());
   const auto *gripper_target =
       model_map.find_target(gripper_component_id, gripper_target_id);
   ASSERT_NE(gripper_target, nullptr);
@@ -2094,7 +2114,7 @@ TEST(
           projection_binding},
       logical_scene.shared(), 10);
   ASSERT_TRUE(resolved_gripper_tcp.ok())
-      << resolved_gripper_tcp.error().message;
+      << core::ErrorJson(resolved_gripper_tcp.error());
   const auto *resolved_gripper_model_tcp =
       std::get_if<core::ResolvedComponentModelFrameDTO>(
           &resolved_gripper_tcp.value().resolved_frame);
@@ -2114,7 +2134,7 @@ TEST(
           projection_binding},
       logical_scene.shared(), 10);
   ASSERT_TRUE(arm_carries_gripper_tcp.ok())
-      << arm_carries_gripper_tcp.error().message;
+      << core::ErrorJson(arm_carries_gripper_tcp.error());
   EXPECT_EQ(arm_carries_gripper_tcp.value().resolved_frame,
             resolved_gripper_tcp.value().resolved_frame);
   EXPECT_EQ(arm_carries_gripper_tcp.value().frame_pose_in_cell,
@@ -2127,11 +2147,10 @@ TEST(
           projection_binding},
       logical_scene.shared(), 10);
   ASSERT_FALSE(gripper_carries_arm_flange.ok());
-  EXPECT_EQ(gripper_carries_arm_flange.error().details.at("reason"),
-            "frame_not_mounted");
+  EXPECT_TRUE(core::HasReason(gripper_carries_arm_flange.error(), core::ErrorReason::frame_not_mounted));
   const auto external_neutral =
       external_resolver->Resolve(query, logical_scene.shared(), 10);
-  ASSERT_TRUE(external_neutral.ok()) << external_neutral.error().message;
+  ASSERT_TRUE(external_neutral.ok()) << core::ErrorJson(external_neutral.error());
   EXPECT_EQ(external_neutral.value(), neutral.value());
 
   // The maintained gripper explicitly selects pneumatic actuation.
@@ -2166,7 +2185,7 @@ TEST(
   ASSERT_NE(pneumatic_resolver, nullptr);
   const auto pneumatic_tcp = pneumatic_resolver->Resolve(
       query, logical_scene.shared(), 10);
-  ASSERT_TRUE(pneumatic_tcp.ok()) << pneumatic_tcp.error().message;
+  ASSERT_TRUE(pneumatic_tcp.ok()) << core::ErrorJson(pneumatic_tcp.error());
   EXPECT_EQ(pneumatic_tcp.value(), neutral.value());
   const auto pneumatic_gripper_tcp = pneumatic_resolver->Resolve(
       core::SceneFrameResolutionQueryDTO{
@@ -2175,7 +2194,7 @@ TEST(
           projection_binding},
       logical_scene.shared(), 10);
   ASSERT_TRUE(pneumatic_gripper_tcp.ok())
-      << pneumatic_gripper_tcp.error().message;
+      << core::ErrorJson(pneumatic_gripper_tcp.error());
   EXPECT_EQ(pneumatic_gripper_tcp.value(), resolved_gripper_tcp.value());
   EXPECT_TRUE(scene->getCurrentJointPositions().isApprox(scene_before_absence));
 
@@ -2252,18 +2271,18 @@ TEST(
   const auto published =
       arm_channel->publish_state(moved_positions, zero_velocities, 20, 20);
   ASSERT_TRUE(published.applied())
-      << (published.error.has_value() ? published.error->message : "");
+      << (published.error.has_value() ? core::ErrorJson(*published.error) : "");
   EXPECT_TRUE(scene->getCurrentJointPositions().isApprox(planner_state_before));
 
   const auto moved = resolver->Resolve(query, logical_scene.shared(), 20);
-  ASSERT_TRUE(moved.ok()) << moved.error().message;
+  ASSERT_TRUE(moved.ok()) << core::ErrorJson(moved.error());
   const auto pneumatic_moved =
       pneumatic_resolver->Resolve(query, logical_scene.shared(), 20);
-  ASSERT_TRUE(pneumatic_moved.ok()) << pneumatic_moved.error().message;
+  ASSERT_TRUE(pneumatic_moved.ok()) << core::ErrorJson(pneumatic_moved.error());
   EXPECT_EQ(pneumatic_moved.value(), moved.value());
   const auto external_moved =
       external_resolver->Resolve(query, logical_scene.shared(), 20);
-  ASSERT_TRUE(external_moved.ok()) << external_moved.error().message;
+  ASSERT_TRUE(external_moved.ok()) << core::ErrorJson(external_moved.error());
   EXPECT_EQ(external_moved.value(), moved.value());
   EXPECT_FALSE(moved.value().frame_pose_in_cell ==
                neutral.value().frame_pose_in_cell);
@@ -2277,7 +2296,7 @@ TEST(
       arm_binding, core::FrameRoleId("base"), core::FrameRoleId("flange"));
   auto start_publication = arm_channel->addressed_publication()->publication(
       exact_binding.control_binding_id, exact_binding.control_binding_revision);
-  ASSERT_TRUE(start_publication.ok()) << start_publication.error().message;
+  ASSERT_TRUE(start_publication.ok()) << core::ErrorJson(start_publication.error());
   const auto &start_snapshot = start_publication.value().snapshot;
   core::ControlledStateDTO controlled_start{
       exact_binding.controllable_component_id,
@@ -2302,7 +2321,7 @@ TEST(
       query.selector, projection_binding, predicted_terminal};
   const auto predicted =
       resolver->ResolveCandidate(candidate_query, logical_scene.shared(), 20);
-  ASSERT_TRUE(predicted.ok()) << predicted.error().message;
+  ASSERT_TRUE(predicted.ok()) << core::ErrorJson(predicted.error());
   ASSERT_TRUE(predicted.value().predicted_state_digest.has_value());
   EXPECT_EQ(*predicted.value().predicted_state_digest,
             core::ComputeCandidateStateEvidenceDigest(predicted_terminal));
@@ -2313,7 +2332,7 @@ TEST(
   const auto unchanged_after_candidate =
       resolver->Resolve(query, logical_scene.shared(), 20);
   ASSERT_TRUE(unchanged_after_candidate.ok())
-      << unchanged_after_candidate.error().message;
+      << core::ErrorJson(unchanged_after_candidate.error());
   EXPECT_EQ(unchanged_after_candidate.value(), moved.value());
 
   auto foreign_predicted = predicted_terminal;
@@ -2324,12 +2343,15 @@ TEST(
           query.selector, projection_binding, foreign_predicted},
       logical_scene.shared(), 20);
   ASSERT_FALSE(rejected_foreign.ok());
-  EXPECT_EQ(rejected_foreign.error().details.at("reason"),
-            "candidate_state_binding_unavailable");
+  EXPECT_TRUE(core::HasReason(rejected_foreign.error(), core::ErrorReason::candidate_state_binding_unavailable));
   // The predicted state is a request input, not the selected frame: the
   // failure names no reference.
-  EXPECT_EQ(rejected_foreign.error().details.count("reference_type"), 0U);
-  EXPECT_EQ(rejected_foreign.error().details.count("reference_id"), 0U);
+  EXPECT_TRUE(core::DetailsOf<link::ErrorDetailsSceneObjectT>(
+                  rejected_foreign.error())
+                  ->reference_type.empty());
+  EXPECT_TRUE(core::DetailsOf<link::ErrorDetailsSceneObjectT>(
+                  rejected_foreign.error())
+                  ->reference_id.empty());
   auto reference_scene = make_collision_scene_snapshot(
       materialized.bundle->value().cell_graph.cell_id, 2U,
       core::SceneResourceId("reference-object"), 0.4, 0.05);
@@ -2358,7 +2380,7 @@ TEST(
           .applied());
   auto newer_publication = arm_channel->addressed_publication()->publication(
       exact_binding.control_binding_id, exact_binding.control_binding_revision);
-  ASSERT_TRUE(newer_publication.ok()) << newer_publication.error().message;
+  ASSERT_TRUE(newer_publication.ok()) << core::ErrorJson(newer_publication.error());
   EXPECT_GT(newer_publication.value().publication_sequence,
             start_publication.value().publication_sequence);
   EXPECT_EQ(newer_publication.value().snapshot.received_timestamp_ns, 30);
@@ -2374,7 +2396,7 @@ TEST(
        inline_reference},
       20};
   auto captured = resolver->capture_program_frame_resolution_context(capture);
-  ASSERT_TRUE(captured.ok()) << captured.error().message;
+  ASSERT_TRUE(captured.ok()) << core::ErrorJson(captured.error());
   ASSERT_TRUE(captured.value().valid());
   const auto captured_view = std::find_if(
       captured.value().kinematic_state_path_views.begin(),
@@ -2399,13 +2421,12 @@ TEST(
       resolver->resolve_reference_pose(runtime_reference, captured.value());
   const auto resolved_inline =
       resolver->resolve_reference_pose(inline_reference, captured.value());
-  ASSERT_TRUE(resolved_tcp.ok()) << resolved_tcp.error().message;
+  ASSERT_TRUE(resolved_tcp.ok()) << core::ErrorJson(resolved_tcp.error());
   ASSERT_FALSE(resolved_body.ok());
-  EXPECT_EQ(resolved_body.error().details.at("reason"),
-            "program_component_body_role_spatially_ambiguous");
-  ASSERT_TRUE(resolved_scene.ok()) << resolved_scene.error().message;
-  ASSERT_TRUE(resolved_runtime.ok()) << resolved_runtime.error().message;
-  ASSERT_TRUE(resolved_inline.ok()) << resolved_inline.error().message;
+  EXPECT_TRUE(core::HasReason(resolved_body.error(), core::ErrorReason::program_component_body_role_spatially_ambiguous));
+  ASSERT_TRUE(resolved_scene.ok()) << core::ErrorJson(resolved_scene.error());
+  ASSERT_TRUE(resolved_runtime.ok()) << core::ErrorJson(resolved_runtime.error());
+  ASSERT_TRUE(resolved_inline.ok()) << core::ErrorJson(resolved_inline.error());
   EXPECT_EQ(resolved_runtime.value(), resolved_scene.value());
   EXPECT_EQ(resolved_inline.value(), inline_pose);
 
@@ -2419,8 +2440,8 @@ TEST(
       reference_projection};
   const auto base_pose = resolver->Resolve(base_query, reference_scene_ptr, 20);
   const auto tcp_pose = resolver->Resolve(tcp_query, reference_scene_ptr, 20);
-  ASSERT_TRUE(base_pose.ok()) << base_pose.error().message;
-  ASSERT_TRUE(tcp_pose.ok()) << tcp_pose.error().message;
+  ASSERT_TRUE(base_pose.ok()) << core::ErrorJson(base_pose.error());
+  ASSERT_TRUE(tcp_pose.ok()) << core::ErrorJson(tcp_pose.error());
   const auto expected_tcp = core::multiply_poses(
       core::inverse_pose(base_pose.value().frame_pose_in_cell),
       tcp_pose.value().frame_pose_in_cell);
@@ -2444,7 +2465,7 @@ TEST(
 
   const auto frozen_tcp =
       resolver->resolve_reference_pose(tcp_reference, captured.value());
-  ASSERT_TRUE(frozen_tcp.ok()) << frozen_tcp.error().message;
+  ASSERT_TRUE(frozen_tcp.ok()) << core::ErrorJson(frozen_tcp.error());
   EXPECT_EQ(frozen_tcp.value(), resolved_tcp.value());
 
   auto conflicting_capture = capture;
@@ -2453,8 +2474,7 @@ TEST(
   const auto conflict = resolver->capture_program_frame_resolution_context(
       std::move(conflicting_capture));
   ASSERT_FALSE(conflict.ok());
-  EXPECT_EQ(conflict.error().details.at("reason"),
-            "program_reference_start_state_mismatch");
+  EXPECT_TRUE(core::HasReason(conflict.error(), core::ErrorReason::program_reference_start_state_mismatch));
 }
 
 TEST(RetainedProductCrossConsumer,
@@ -2590,7 +2610,7 @@ TEST(RetainedProductCrossConsumer,
   for (const auto &component_id : {root_component_id, peer_component_id}) {
     const auto resolved = cell_resolver->Resolve(
         query_for(component_id), logical_scene.shared(), 10);
-    ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+    ASSERT_TRUE(resolved.ok()) << core::ErrorJson(resolved.error());
     const auto *model_frame =
         std::get_if<core::ResolvedComponentModelFrameDTO>(
             &resolved.value().resolved_frame);
@@ -2600,12 +2620,11 @@ TEST(RetainedProductCrossConsumer,
 
   const auto root_frame = root_only_resolver->Resolve(
       query_for(root_component_id), logical_scene.shared(), 10);
-  ASSERT_TRUE(root_frame.ok()) << root_frame.error().message;
+  ASSERT_TRUE(root_frame.ok()) << core::ErrorJson(root_frame.error());
   const auto peer_without_source = root_only_resolver->Resolve(
       query_for(peer_component_id), logical_scene.shared(), 10);
   ASSERT_FALSE(peer_without_source.ok());
-  EXPECT_EQ(peer_without_source.error().details.at("reason"),
-            "kinematic_state_source_unavailable");
+  EXPECT_TRUE(core::HasReason(peer_without_source.error(), core::ErrorReason::kinematic_state_source_unavailable));
 }
 
 TEST(RetainedProductCrossConsumer,
@@ -2848,7 +2867,7 @@ TEST(RetainedProductCrossConsumer,
 
   auto captured = capture_with(*cell_resolver,
                                {own_tcp, peer_tcp, carried, cell}, 20);
-  ASSERT_TRUE(captured.ok()) << captured.error().message;
+  ASSERT_TRUE(captured.ok()) << core::ErrorJson(captured.error());
   const auto resolve_cell_frame = [&](const core::ControllableComponentId &id,
                                       const char *role,
                                       const std::int64_t now_ns) {
@@ -2858,7 +2877,7 @@ TEST(RetainedProductCrossConsumer,
                                                 core::FrameRoleId(role)},
             projection_binding},
         scene_ptr, now_ns);
-    EXPECT_TRUE(resolved.ok()) << resolved.error().message;
+    EXPECT_TRUE(resolved.ok()) << core::ErrorJson(resolved.error());
     return resolved.value().frame_pose_in_cell;
   };
   const auto root_base = resolve_cell_frame(root_component_id, "base", 20);
@@ -2886,10 +2905,10 @@ TEST(RetainedProductCrossConsumer,
       cell_resolver->resolve_reference_pose(carried, captured.value());
   const auto resolved_cell =
       cell_resolver->resolve_reference_pose(cell, captured.value());
-  ASSERT_TRUE(resolved_peer.ok()) << resolved_peer.error().message;
-  ASSERT_TRUE(resolved_own.ok()) << resolved_own.error().message;
-  ASSERT_TRUE(resolved_carried.ok()) << resolved_carried.error().message;
-  ASSERT_TRUE(resolved_cell.ok()) << resolved_cell.error().message;
+  ASSERT_TRUE(resolved_peer.ok()) << core::ErrorJson(resolved_peer.error());
+  ASSERT_TRUE(resolved_own.ok()) << core::ErrorJson(resolved_own.error());
+  ASSERT_TRUE(resolved_carried.ok()) << core::ErrorJson(resolved_carried.error());
+  ASSERT_TRUE(resolved_cell.ok()) << core::ErrorJson(resolved_cell.error());
   expect_pose_near(resolved_peer.value(), in_root_base(peer_tcp_in_cell));
   expect_pose_near(resolved_carried.value(),
                    in_root_base(core::multiply_poses(peer_tcp_in_cell,
@@ -2912,42 +2931,38 @@ TEST(RetainedProductCrossConsumer,
                   .applied());
   const auto frozen_peer =
       cell_resolver->resolve_reference_pose(peer_tcp, captured.value());
-  ASSERT_TRUE(frozen_peer.ok()) << frozen_peer.error().message;
+  ASSERT_TRUE(frozen_peer.ok()) << core::ErrorJson(frozen_peer.error());
   EXPECT_EQ(frozen_peer.value(), resolved_peer.value());
   const auto frozen_carried =
       cell_resolver->resolve_reference_pose(carried, captured.value());
-  ASSERT_TRUE(frozen_carried.ok()) << frozen_carried.error().message;
+  ASSERT_TRUE(frozen_carried.ok()) << core::ErrorJson(frozen_carried.error());
   EXPECT_EQ(frozen_carried.value(), resolved_carried.value());
   auto recaptured = capture_with(*cell_resolver, {peer_tcp}, 30);
-  ASSERT_TRUE(recaptured.ok()) << recaptured.error().message;
+  ASSERT_TRUE(recaptured.ok()) << core::ErrorJson(recaptured.error());
   const auto moved_peer =
       cell_resolver->resolve_reference_pose(peer_tcp, recaptured.value());
-  ASSERT_TRUE(moved_peer.ok()) << moved_peer.error().message;
+  ASSERT_TRUE(moved_peer.ok()) << core::ErrorJson(moved_peer.error());
   EXPECT_FALSE(moved_peer.value() == resolved_peer.value());
 
   // Stale other-robot state fails at admission, before any motion exists.
   const auto stale = capture_with(*cell_resolver, {peer_tcp}, 40);
   ASSERT_FALSE(stale.ok());
-  EXPECT_EQ(stale.error().details.at("reason"),
-            "observed_state_unavailable_at_evaluation_time");
+  EXPECT_TRUE(core::HasReason(stale.error(), core::ErrorReason::observed_state_unavailable_at_evaluation_time));
 
   // A robot without a state source in this resolver is refused by name.
   const auto not_local = capture_with(*root_only_resolver, {peer_tcp}, 30);
   ASSERT_FALSE(not_local.ok());
-  EXPECT_EQ(not_local.error().details.at("reason"),
-            "kinematic_state_source_unavailable");
+  EXPECT_TRUE(core::HasReason(not_local.error(), core::ErrorReason::kinematic_state_source_unavailable));
   // So is an object carried by such a robot.
   const auto carried_not_local =
       capture_with(*root_only_resolver, {carried}, 30);
   ASSERT_FALSE(carried_not_local.ok());
-  EXPECT_EQ(carried_not_local.error().details.at("reason"),
-            "program_reference_robot_not_local");
+  EXPECT_TRUE(core::HasReason(carried_not_local.error(), core::ErrorReason::program_reference_robot_not_local));
   const auto missing_frame = capture_with(
       *cell_resolver,
       {core::ReferenceDTO(core::ProgramFrameReferenceDTO{peer_component_id, core::FrameRoleId("no-such-frame")})}, 30);
   ASSERT_FALSE(missing_frame.ok());
-  EXPECT_EQ(missing_frame.error().details.at("reason"),
-            "program_frame_role_missing");
+  EXPECT_TRUE(core::HasReason(missing_frame.error(), core::ErrorReason::program_frame_role_missing));
 
   // Every missing or ambiguous reference names the reference that failed;
   // a robot-qualified frame also keeps its target role.
@@ -2956,12 +2971,18 @@ TEST(RetainedProductCrossConsumer,
                                const char *reference_id,
                                const char *component_id) {
     EXPECT_EQ(error.code, code);
-    EXPECT_EQ(error.details.at("reference_type"), reference_type);
-    EXPECT_EQ(error.details.at("reference_id"), reference_id);
+    EXPECT_EQ(core::DetailsOf<link::ErrorDetailsSceneObjectT>(error)
+                  ->reference_type,
+              reference_type);
+    EXPECT_EQ(core::DetailsOf<link::ErrorDetailsSceneObjectT>(error)->reference_id,
+              reference_id);
     if (component_id == nullptr) {
-      EXPECT_EQ(error.details.count("component_id"), 0U);
+      EXPECT_TRUE(core::DetailsOf<link::ErrorDetailsSceneObjectT>(error)
+                      ->component_id.empty());
     } else {
-      EXPECT_EQ(error.details.at("component_id"), component_id);
+      EXPECT_EQ(
+          core::DetailsOf<link::ErrorDetailsSceneObjectT>(error)->component_id,
+          component_id);
     }
   };
   expect_named(carried_not_local.error(), "missing_reference",
@@ -2973,15 +2994,13 @@ TEST(RetainedProductCrossConsumer,
   const auto missing_resource =
       capture_with(*cell_resolver, {absent_resource}, 30);
   ASSERT_FALSE(missing_resource.ok());
-  EXPECT_EQ(missing_resource.error().details.at("reason"),
-            "program_scene_resource_missing");
+  EXPECT_TRUE(core::HasReason(missing_resource.error(), core::ErrorReason::program_scene_resource_missing));
   expect_named(missing_resource.error(), "missing_reference", "scene_resource",
                "no-such-resource", nullptr);
   const auto resolved_missing_resource =
       cell_resolver->resolve_reference_pose(absent_resource, captured.value());
   ASSERT_FALSE(resolved_missing_resource.ok());
-  EXPECT_EQ(resolved_missing_resource.error().details.at("reason"),
-            "program_scene_resource_missing");
+  EXPECT_TRUE(core::HasReason(resolved_missing_resource.error(), core::ErrorReason::program_scene_resource_missing));
   expect_named(resolved_missing_resource.error(), "missing_reference",
                "scene_resource", "no-such-resource", nullptr);
   const auto missing_own_role = capture_with(
@@ -2989,8 +3008,7 @@ TEST(RetainedProductCrossConsumer,
       {core::ReferenceDTO(core::ProgramFrameReferenceDTO{root_component_id, core::FrameRoleId("no-such-own-frame")})},
       30);
   ASSERT_FALSE(missing_own_role.ok());
-  EXPECT_EQ(missing_own_role.error().details.at("reason"),
-            "program_frame_role_missing");
+  EXPECT_TRUE(core::HasReason(missing_own_role.error(), core::ErrorReason::program_frame_role_missing));
   expect_named(missing_own_role.error(), "missing_reference", "component_frame",
                "no-such-own-frame", root_component_id.value().c_str());
 
@@ -3020,8 +3038,7 @@ TEST(RetainedProductCrossConsumer,
     const auto base_failed =
         cell_resolver->resolve_reference_pose(requested, without_base);
     ASSERT_FALSE(base_failed.ok());
-    EXPECT_EQ(base_failed.error().details.at("reason"),
-              "program_reference_frame_view_missing");
+    EXPECT_TRUE(core::HasReason(base_failed.error(), core::ErrorReason::program_reference_frame_view_missing));
     expect_named(base_failed.error(), "missing_reference", "component_frame",
                  base_frame->frame_role_id.value().c_str(),
                  exact_binding.target.component_id.value().c_str());
@@ -3045,35 +3062,45 @@ TEST(RetainedProductCrossConsumer,
       capture_with_objects({{core::RuntimeObjectId("stale-object"),
                              core::SceneResourceId("no-such-resource")}});
   ASSERT_FALSE(stale_object.ok());
-  EXPECT_EQ(stale_object.error().details.at("reason"),
-            "runtime_object_binding_invalid");
+  EXPECT_TRUE(core::HasReason(stale_object.error(), core::ErrorReason::runtime_object_binding_invalid));
   expect_named(stale_object.error(), "missing_reference", "runtime_object",
                "stale-object", nullptr);
+  const auto* stale_details = core::DetailsOf<link::ErrorDetailsSceneObjectT>(stale_object.error());
+  ASSERT_NE(stale_details, nullptr);
+  EXPECT_EQ(stale_details->scene_resource_id, "no-such-resource");
   const auto duplicated_object =
       capture_with_objects({{core::RuntimeObjectId("held-object"),
                              core::SceneResourceId("peer-carried")},
                             {core::RuntimeObjectId("held-object"),
                              core::SceneResourceId("peer-carried")}});
   ASSERT_FALSE(duplicated_object.ok());
-  EXPECT_EQ(duplicated_object.error().details.at("reason"),
-            "runtime_object_binding_invalid");
+  EXPECT_TRUE(core::HasReason(duplicated_object.error(), core::ErrorReason::runtime_object_binding_invalid));
   expect_named(duplicated_object.error(), "missing_reference", "runtime_object",
                "held-object", nullptr);
+  const auto* duplicate_details = core::DetailsOf<link::ErrorDetailsSceneObjectT>(duplicated_object.error());
+  ASSERT_NE(duplicate_details, nullptr);
+  EXPECT_TRUE(duplicate_details->scene_resource_id.empty());
   // A binding without a key names nothing.
   const auto keyless_object = capture_with_objects(
       {{core::RuntimeObjectId(""), core::SceneResourceId("peer-carried")}});
   ASSERT_FALSE(keyless_object.ok());
-  EXPECT_EQ(keyless_object.error().details.at("reason"),
-            "runtime_object_binding_invalid");
-  EXPECT_EQ(keyless_object.error().details.count("reference_type"), 0U);
-  EXPECT_EQ(keyless_object.error().details.count("reference_id"), 0U);
+  EXPECT_TRUE(core::HasReason(keyless_object.error(), core::ErrorReason::runtime_object_binding_invalid));
+  EXPECT_TRUE(core::DetailsOf<link::ErrorDetailsSceneObjectT>(
+                  keyless_object.error())
+                  ->reference_type.empty());
+  EXPECT_TRUE(core::DetailsOf<link::ErrorDetailsSceneObjectT>(
+                  keyless_object.error())
+                  ->reference_id.empty());
 
   // A failure about the whole capture or context names no reference, even
   // when raised while one requested reference is being resolved.
   const auto expect_unnamed = [](const core::ErrorDTO &error) {
-    EXPECT_EQ(error.details.count("reference_type"), 0U);
-    EXPECT_EQ(error.details.count("reference_id"), 0U);
-    EXPECT_EQ(error.details.count("component_id"), 0U);
+    EXPECT_TRUE(core::DetailsOf<link::ErrorDetailsSceneObjectT>(error)
+                    ->reference_type.empty());
+    EXPECT_TRUE(core::DetailsOf<link::ErrorDetailsSceneObjectT>(error)
+                    ->reference_id.empty());
+    EXPECT_TRUE(core::DetailsOf<link::ErrorDetailsSceneObjectT>(error)
+                    ->component_id.empty());
   };
   auto invalid_context = captured.value();
   invalid_context.captured_at_ns = -1;
@@ -3081,8 +3108,7 @@ TEST(RetainedProductCrossConsumer,
   const auto context_mismatch =
       cell_resolver->resolve_reference_pose(peer_tcp, invalid_context);
   ASSERT_FALSE(context_mismatch.ok());
-  EXPECT_EQ(context_mismatch.error().details.at("reason"),
-            "program_reference_context_mismatch");
+  EXPECT_TRUE(core::HasReason(context_mismatch.error(), core::ErrorReason::program_reference_context_mismatch));
   expect_unnamed(context_mismatch.error());
   {
     auto [start, publication] = controlled_start_at(30);
@@ -3097,8 +3123,7 @@ TEST(RetainedProductCrossConsumer,
                                                    {peer_tcp},
                                                    -1});
     ASSERT_FALSE(identity_mismatch.ok());
-    EXPECT_EQ(identity_mismatch.error().details.at("reason"),
-              "program_reference_capture_identity_mismatch");
+    EXPECT_TRUE(core::HasReason(identity_mismatch.error(), core::ErrorReason::program_reference_capture_identity_mismatch));
     expect_unnamed(identity_mismatch.error());
   }
   const auto query_mismatch = cell_resolver->Resolve(
@@ -3110,8 +3135,7 @@ TEST(RetainedProductCrossConsumer,
           .shared(),
       30);
   ASSERT_FALSE(query_mismatch.ok());
-  EXPECT_EQ(query_mismatch.error().details.at("reason"),
-            "scene_frame_query_mismatch");
+  EXPECT_TRUE(core::HasReason(query_mismatch.error(), core::ErrorReason::scene_frame_query_mismatch));
   expect_unnamed(query_mismatch.error());
   {
     // A capture failure met while one requested reference's frame path is
@@ -3137,12 +3161,11 @@ TEST(RetainedProductCrossConsumer,
     // The base frame alone agrees with the selected start; the conflict is
     // met only on the requested reference's path.
     const auto base_only = capture_from_selected_start({});
-    ASSERT_TRUE(base_only.ok()) << base_only.error().message;
+    ASSERT_TRUE(base_only.ok()) << core::ErrorJson(base_only.error());
     const auto conflict = capture_from_selected_start({own_tcp});
     ASSERT_FALSE(conflict.ok());
     EXPECT_EQ(conflict.error().code, "missing_reference");
-    EXPECT_EQ(conflict.error().details.at("reason"),
-              "program_reference_state_capture_conflict");
+    EXPECT_TRUE(core::HasReason(conflict.error(), core::ErrorReason::program_reference_state_capture_conflict));
     expect_unnamed(conflict.error());
   }
 
@@ -3154,7 +3177,7 @@ TEST(RetainedProductCrossConsumer,
           core::ReferenceDTO(core::ProgramFrameReferenceDTO{root_component_id, core::FrameRoleId("base")}),
           projection_binding},
       scene_ptr, 30);
-  ASSERT_TRUE(transform.ok()) << transform.error().message;
+  ASSERT_TRUE(transform.ok()) << core::ErrorJson(transform.error());
   const auto peer_tcp_at_30 = resolve_cell_frame(peer_component_id, "tcp", 30);
   const auto root_base_at_30 = resolve_cell_frame(root_component_id, "base", 30);
   expect_pose_near(
@@ -3167,14 +3190,14 @@ TEST(RetainedProductCrossConsumer,
   const auto to_cell = cell_resolver->ResolveFrameTransform(
       RetainedSceneFrameTransformQuery{probe, cell, cell, projection_binding},
       scene_ptr, 30);
-  ASSERT_TRUE(to_cell.ok()) << to_cell.error().message;
+  ASSERT_TRUE(to_cell.ok()) << core::ErrorJson(to_cell.error());
   expect_pose_near(to_cell.value().pose_in_target_frame, probe);
   EXPECT_TRUE(to_cell.value().resolution_evidence_digests.empty());
   const auto unqualified = cell_resolver->ResolveFrameTransform(
       RetainedSceneFrameTransformQuery{probe, own_tcp, cell,
                                        projection_binding},
       scene_ptr, 30);
-  ASSERT_TRUE(unqualified.ok()) << unqualified.error().message;
+  ASSERT_TRUE(unqualified.ok()) << core::ErrorJson(unqualified.error());
   const auto missing_component_frame = cell_resolver->ResolveFrameTransform(
       RetainedSceneFrameTransformQuery{
           probe, core::ReferenceDTO(core::ProgramFrameReferenceDTO{
@@ -3182,28 +3205,32 @@ TEST(RetainedProductCrossConsumer,
           projection_binding}, scene_ptr, 30);
   ASSERT_FALSE(missing_component_frame.ok());
   EXPECT_EQ(missing_component_frame.error().code, "frame_missing");
+  // The problem names the component and its absent frame role.
+  const auto *missing_frame_problem = core::DetailsOf<link::ErrorDetailsValidationProblemT>(
+      missing_component_frame.error());
+  ASSERT_NE(missing_frame_problem, nullptr);
+  ASSERT_NE(missing_frame_problem->problem, nullptr);
+  EXPECT_EQ(missing_frame_problem->problem->path,
+            "component_frame[" + root_component_id.value() + "].does_not_exist");
   const auto transform_not_local = root_only_resolver->ResolveFrameTransform(
       RetainedSceneFrameTransformQuery{probe, peer_tcp, cell,
                                        projection_binding},
       scene_ptr, 30);
   ASSERT_FALSE(transform_not_local.ok());
-  EXPECT_EQ(transform_not_local.error().details.at("reason"),
-            "kinematic_state_source_unavailable");
+  EXPECT_TRUE(core::HasReason(transform_not_local.error(), core::ErrorReason::kinematic_state_source_unavailable));
   const auto transform_stale = cell_resolver->ResolveFrameTransform(
       RetainedSceneFrameTransformQuery{probe, peer_tcp, cell,
                                        projection_binding},
       scene_ptr, 40);
   ASSERT_FALSE(transform_stale.ok());
-  EXPECT_EQ(transform_stale.error().details.at("reason"),
-            "observed_state_unavailable_at_evaluation_time");
+  EXPECT_TRUE(core::HasReason(transform_stale.error(), core::ErrorReason::observed_state_unavailable_at_evaluation_time));
   const auto carried_transform_not_local =
       root_only_resolver->ResolveFrameTransform(
           RetainedSceneFrameTransformQuery{probe, carried, cell,
                                            projection_binding},
           scene_ptr, 30);
   ASSERT_FALSE(carried_transform_not_local.ok());
-  EXPECT_EQ(carried_transform_not_local.error().details.at("reason"),
-            "program_reference_robot_not_local");
+  EXPECT_TRUE(core::HasReason(carried_transform_not_local.error(), core::ErrorReason::program_reference_robot_not_local));
   expect_named(carried_transform_not_local.error(), "missing_reference",
                "scene_resource", "peer-carried", nullptr);
 
@@ -3221,7 +3248,7 @@ TEST(RetainedProductCrossConsumer,
     current_state(const core::ObservedStateQueryContextDTO &,
                   std::int64_t) const override {
       return core::Result<core::ObservedStateSnapshotDTO>::Err(
-          core::ErrorDTO{"unsupported", "unsupported", {}});
+          core::MakeError("unsupported"));
     }
     [[nodiscard]] core::Result<core::ObservedStatePublicationDTO>
     publication(const core::ControlBindingId &id,
@@ -3270,7 +3297,7 @@ TEST(RetainedProductCrossConsumer,
       RetainedSceneFrameTransformQuery{probe, carried, peer_tcp,
                                        projection_binding},
       scene_ptr, 32);
-  ASSERT_TRUE(coherent.ok()) << coherent.error().message;
+  ASSERT_TRUE(coherent.ok()) << core::ErrorJson(coherent.error());
   EXPECT_EQ(scripted->reads(), 1U);
   expect_pose_near(coherent.value().pose_in_target_frame,
                    core::multiply_poses(pose_in_carrier, probe));
@@ -3294,12 +3321,12 @@ TEST(RetainedProductCrossConsumer,
                                   kPeerNs)
                   .applied());
   const auto apart_capture = capture_with(*cell_resolver, {peer_tcp}, kPeerNs);
-  ASSERT_TRUE(apart_capture.ok()) << apart_capture.error().message;
+  ASSERT_TRUE(apart_capture.ok()) << core::ErrorJson(apart_capture.error());
   const auto apart_transform = cell_resolver->ResolveFrameTransform(
       RetainedSceneFrameTransformQuery{probe, peer_tcp, root_tcp,
                                        projection_binding},
       scene_ptr, kPeerNs);
-  ASSERT_TRUE(apart_transform.ok()) << apart_transform.error().message;
+  ASSERT_TRUE(apart_transform.ok()) << core::ErrorJson(apart_transform.error());
   EXPECT_EQ(apart_transform.value().resolution_evidence_digests.size(), 2U);
 }
 
@@ -3543,7 +3570,8 @@ private:
           config.late_cycle_margin_s = 0.015;
           auto participant = std::make_shared<core::ExecutionPortParticipant>(
               motion, port, *clock, scheduler,
-              [](core::TimePoint, const std::stop_token &) {},
+              core::StopStageWaiter{[] { return core::WakeGeneration{}; },
+        [](core::WakeGeneration, core::TimePoint, const std::stop_token &) {}, {}},
               core::ExecutionPortParticipantStateAuthority{
                   &motion_channel->publication().numeric_publication(),
                   [] { return core::Result<void>::Ok(); }},
@@ -3593,7 +3621,7 @@ fixture_tcp_endpoint_resolver_factory() {
       auto captured =
           core::verify_runtime_participant_binding(std::move(value));
       if (!captured.ok())
-        throw std::logic_error(captured.error().message);
+        throw std::logic_error(core::ErrorJson(captured.error()));
       binding = std::move(captured.value());
     }
     auto registry =
@@ -3848,9 +3876,9 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
   auto projection_result = RetainedPlannerSceneProjection::CreateInitialized(
       std::move(collision_projector), products.planning_collision_model,
       native_binding, *initial_scene.shared(),
-      RetainedPlannerSceneProjectionConfig{"retained-lite6-execution-host", 32U},
+      RetainedPlannerSceneProjectionConfig{"retained-lite6-execution-host", 32U, std::nullopt},
       [&projection_clock] { return projection_clock++; });
-  ASSERT_TRUE(projection_result.ok()) << projection_result.error().message;
+  ASSERT_TRUE(projection_result.ok()) << core::ErrorJson(projection_result.error());
   auto projection = std::move(projection_result.value());
   const auto inventory = projection->current_scene_snapshot_lease_inventory();
   ASSERT_TRUE(inventory.has_value());
@@ -3950,7 +3978,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     observed.control_path->runtime_scale_qualification.reset();
     auto representative =
         core::verify_runtime_participant_binding(std::move(observed));
-    ASSERT_TRUE(representative.ok()) << representative.error().message;
+    ASSERT_TRUE(representative.ok()) << core::ErrorJson(representative.error());
     ASSERT_TRUE(retained_bindings_share_backend_owner(
         arm_binding, representative.value()));
     runtime_input.control_binding_representatives =
@@ -4055,7 +4083,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     auto readiness = deployment::seal_runtime_participant_stop_readiness(
         *materialized.bundle, plan, core::ComponentLifecycleGeneration(1U),
         expected, arm_binding, 1'500'000'000);
-    ASSERT_TRUE(readiness.ok()) << readiness.error().message;
+    ASSERT_TRUE(readiness.ok()) << core::ErrorJson(readiness.error());
     runtime_input.motion_stop_readiness = std::move(readiness.value());
   }
   if (check == Lite6MotionCheck::kMissingSelectedBackend) {
@@ -4083,7 +4111,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
   if (check == Lite6MotionCheck::kForeignFrameAtStartup) {
     ASSERT_FALSE(arm_binding.value().frame_bindings.empty());
     auto foreign_frame_alias = foreign_frame_binding();
-    ASSERT_TRUE(foreign_frame_alias.ok()) << foreign_frame_alias.error().message;
+    ASSERT_TRUE(foreign_frame_alias.ok()) << core::ErrorJson(foreign_frame_alias.error());
     runtime_input.motion_binding_aliases.push_back(foreign_frame_alias.value());
     testing::internal::CaptureStderr();
     try {
@@ -4135,7 +4163,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     ASSERT_TRUE(runtime->motion_participant_policy.has_value());
     auto requested = core::apply_runtime_participant_motion_jerk_policy(
         *runtime->motion_participant_policy, {});
-    ASSERT_TRUE(requested.ok()) << requested.error().message;
+    ASSERT_TRUE(requested.ok()) << core::ErrorJson(requested.error());
     if (check == Lite6MotionCheck::kOrdinaryJerkOff) {
       EXPECT_FALSE(runtime->motion_participant_policy->value().ordinary_motion_jerk);
       EXPECT_TRUE(requested.value().empty());
@@ -4144,7 +4172,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     const auto &motion = arm_binding.value();
     auto model = runtime->kinematic_model->joint_limits(
         motion.controllable_component_id.value(), motion.command_target_id.value());
-    ASSERT_TRUE(model.ok()) << model.error().message;
+    ASSERT_TRUE(model.ok()) << core::ErrorJson(model.error());
     ASSERT_EQ(requested.value().size(), motion.resources.size());
     for (const auto &resource : motion.resources) {
       const auto found = std::find(model.value().joint_names.begin(),
@@ -4186,7 +4214,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     const auto &motion = arm_binding.value();
     const auto joint_names = runtime->kinematic_model->group_joint_names(
         motion.command_target_id.value());
-    ASSERT_TRUE(joint_names.ok()) << joint_names.error().message;
+    ASSERT_TRUE(joint_names.ok()) << core::ErrorJson(joint_names.error());
     const core::RobotStateDTO zero_arm_state{
         joint_names.value(),
         std::vector<double>(joint_names.value().size(), 0.0),
@@ -4217,7 +4245,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
                     .applied());
     const auto before = runtime->kinematic_model->expand_for_collision(
         stationary_trajectory, zero_arm_state);
-    ASSERT_TRUE(before.ok()) << before.error().message;
+    ASSERT_TRUE(before.ok()) << core::ErrorJson(before.error());
     const auto before_finger = std::find(before.value().joint_names.begin(),
                                          before.value().joint_names.end(), joint);
     ASSERT_NE(before_finger, before.value().joint_names.end());
@@ -4255,7 +4283,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
 
     const auto expanded = runtime->kinematic_model->expand_for_collision(
         stationary_trajectory, zero_arm_state);
-    ASSERT_TRUE(expanded.ok()) << expanded.error().message;
+    ASSERT_TRUE(expanded.ok()) << core::ErrorJson(expanded.error());
     const auto finger = std::find(expanded.value().joint_names.begin(),
                                   expanded.value().joint_names.end(), joint);
     ASSERT_NE(finger, expanded.value().joint_names.end());
@@ -4290,10 +4318,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
         return RetainedRuntimeParticipantResolver{
             [](const core::OperationIntentDTO &, std::size_t,
                const core::ProgramRunResolutionContext &) {
-              return core::Result<RetainedResolvedParticipant>::Err(
-                  {"unused_route_fixture",
-                   "route fixture dispatches no operations",
-                   {}});
+              return core::Result<RetainedResolvedParticipant>::Err(core::MakeError("unused_route_fixture"));
             }};
       };
     const auto resolver = moving_budget_check
@@ -4328,7 +4353,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     const auto take = []<class T>(core::Result<T> value) {
       if (!value.ok())
         throw std::logic_error(value.error().code + ": " +
-                               value.error().message);
+                               core::ErrorJson(value.error()));
       return std::move(value.value());
     };
     const core::ControllableComponentId station("station_io");
@@ -4473,19 +4498,21 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
         *composition, *stable_cell, {}, {});
     ASSERT_FALSE(missing_source.ok());
     EXPECT_EQ(missing_source.error().code, "io_provider_installation_failed");
-    EXPECT_EQ(missing_source.error().message,
-              "a joint in the cell model has no state source (robot lite6_robot)");
-    const auto known = missing_source.error().details.find("known_source_joint_names");
-    ASSERT_NE(known, missing_source.error().details.end());
-    EXPECT_EQ(missing_source.error().details.at("known_source_joint_names_truncated"), "false");
-    for (const auto &name : arm_names)
-      EXPECT_NE(known->second.find(name), std::string::npos);
+    const auto *problem =
+        core::DetailsOf<link::ErrorDetailsValidationProblemT>(
+            missing_source.error());
+    ASSERT_NE(problem, nullptr);
+    ASSERT_NE(problem->problem, nullptr);
+    EXPECT_EQ(problem->problem->path,
+              "geometric_contact.lite6_robot.observed_state_source");
+    // The arm's source is present but does not cover the tool's joints.
+    EXPECT_EQ(problem->problem->problem, core::ProblemKind::incomplete);
     EXPECT_EQ(composition->io_signal_runtime, nullptr);
     add_cell_source(tool_channel);
 
     const auto prepared = host_detail::PrepareCompositionIoProviderResources(
         *composition, *stable_cell, {}, {});
-    ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+    ASSERT_TRUE(prepared.ok()) << core::ErrorJson(prepared.error());
     ASSERT_NE(composition->io_signal_runtime, nullptr);
     const auto &installations =
         composition->io_signal_runtime->driver_input_installations();
@@ -4498,9 +4525,9 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
         runtime->motion_binding, std::nullopt);
     ASSERT_FALSE(no_tcp.ok());
     EXPECT_EQ(no_tcp.error().code, "io_source_unavailable");
-    EXPECT_EQ(no_tcp.error().details.at("reason"), "active_tcp_unavailable");
+    EXPECT_TRUE(core::HasReason(no_tcp.error(), core::ErrorReason::active_tcp_unavailable));
     const auto tool_bodies = geometric->read_contact_bodies();
-    ASSERT_TRUE(tool_bodies.ok()) << tool_bodies.error().message;
+    ASSERT_TRUE(tool_bodies.ok()) << core::ErrorJson(tool_bodies.error());
     ASSERT_FALSE(tool_bodies.value().empty());
     EXPECT_TRUE(std::all_of(tool_bodies.value().begin(), tool_bodies.value().end(),
                             [](const auto &body) { return body.find("lite_gripper") != std::string::npos; }));
@@ -4525,7 +4552,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     const auto step = [&](const core::ComponentAction action) {
       const auto outcome = driver->Run(action, {});
       ASSERT_EQ(outcome.outcome, core::ActionOutcome::kSucceeded)
-          << (outcome.error ? outcome.error->message : "missing result");
+          << (outcome.error ? outcome.error->code : std::string("missing result"));
     };
     const core::IoSignalId signal_id{station, "probe_contact"};
     EXPECT_EQ(take(composition->io_signal_service->ReadSignal(signal_id))
@@ -4561,7 +4588,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     ASSERT_TRUE(handle->SetActiveTcp(robot_tcp.entry,
                                      core::ActiveTcpChangeSource::kRobotControl).ok());
     const auto robot_bodies = geometric->read_contact_bodies();
-    ASSERT_TRUE(robot_bodies.ok()) << robot_bodies.error().message;
+    ASSERT_TRUE(robot_bodies.ok()) << core::ErrorJson(robot_bodies.error());
     EXPECT_TRUE(robot_bodies.value().empty());
     bool saw_unavailable = false;
     for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
@@ -4573,8 +4600,8 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
         EXPECT_FALSE(current.latest_sample->publication.value.has_value());
         ASSERT_TRUE(current.latest_sample->publication.error);
         EXPECT_EQ(current.latest_sample->publication.error->code, "io_source_unavailable");
-        EXPECT_EQ(current.latest_sample->publication.error->details.at("reason"),
-                  "active_tcp_contact_bodies_unavailable");
+        EXPECT_TRUE(core::HasReason(*current.latest_sample->publication.error,
+                                   core::ErrorReason::active_tcp_contact_bodies_unavailable));
         saw_unavailable = true;
       } else {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -4632,8 +4659,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     const auto moved = projection->ApplyTransaction(separation);
     ASSERT_EQ(moved.result, core::ProjectionCommitResultStateDTO::kCommitted);
     ASSERT_NE(projection->logical_snapshot(), nullptr);
-    EXPECT_EQ(projection->logical_snapshot()->revision,
-              separated_scene.revision);
+    EXPECT_EQ(projection->logical_snapshot()->revision, separated_scene.revision);
     const auto &logical_target = require_fixture_one(
         projection->logical_snapshot()->objects,
         [&](const auto &object) {
@@ -4759,18 +4785,16 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     changed_engine[secondary_index].engine = nullptr;
     const auto bad_candidate = reseal(std::move(changed_engine));
     ASSERT_FALSE(bad_candidate.ok());
-    EXPECT_EQ(bad_candidate.error().details.at("reason"),
-              "native_product_reseal_registration_identity_changed");
+    EXPECT_TRUE(core::HasReason(bad_candidate.error(), core::ErrorReason::native_product_reseal_registration_identity_changed));
     runtime->participant_registrations.erase(
         runtime->participant_registrations.begin() + secondary_index);
     const auto missing_predecessor = reseal(registrations);
     runtime->participant_registrations = registrations;
     ASSERT_FALSE(missing_predecessor.ok());
-    EXPECT_EQ(missing_predecessor.error().details.at("reason"),
-              "native_product_reseal_registration_identity_changed");
+    EXPECT_TRUE(core::HasReason(missing_predecessor.error(), core::ErrorReason::native_product_reseal_registration_identity_changed));
 
     const auto accepted = reseal(registrations);
-    ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+    ASSERT_TRUE(accepted.ok()) << core::ErrorJson(accepted.error());
     EXPECT_EQ(runtime->participant_engine, motion_engine);
     EXPECT_EQ(runtime->motion_state_channel, motion_channel);
     EXPECT_EQ(runtime->motion_binding.value(), arm_binding.value());
@@ -4794,7 +4818,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
           core::ModelInstanceId("peer.tool.generated"),
           core::ModelRevision("peer.tool.generated.revision"), "peer_tool/tcp"});
       auto sealed = core::verify_runtime_participant_binding(std::move(value));
-      if (!sealed.ok()) throw std::logic_error(sealed.error().message);
+      if (!sealed.ok()) throw std::logic_error(core::ErrorJson(sealed.error()));
       return std::move(sealed.value());
     };
     const auto peer_arm = with_peer_tool(arm_binding);
@@ -4809,7 +4833,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
             peer_arm, {}, std::move(peer_representatives),
             std::move(peer_registrations), {}, nullptr,
             runtime->reference_resolver, fence_id, scope, admission_gate});
-    ASSERT_TRUE(peer_tool_replaced.ok()) << peer_tool_replaced.error().message;
+    ASSERT_TRUE(peer_tool_replaced.ok()) << core::ErrorJson(peer_tool_replaced.error());
     EXPECT_EQ(runtime->participant_engine, motion_engine);
     EXPECT_EQ(runtime->motion_state_channel, motion_channel);
     EXPECT_EQ(runtime->motion_binding.value(), peer_arm.value());
@@ -4866,10 +4890,10 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     ASSERT_TRUE(nominal.default_contract_parameters);
     const auto decoded_operator = core::map_motion_controlled_stop_contract_parameters_to_profile(
         *nominal.default_contract_parameters, arm_binding.value().resources, "operator_soft_on_path");
-    ASSERT_TRUE(decoded_operator.ok()) << decoded_operator.error().message;
+    ASSERT_TRUE(decoded_operator.ok()) << core::ErrorJson(decoded_operator.error());
     const auto expected_operator =
         core::resolve_motion_interrupt_stop_jerk_limits(decoded_operator.value());
-    ASSERT_TRUE(expected_operator.ok()) << expected_operator.error().message;
+    ASSERT_TRUE(expected_operator.ok()) << core::ErrorJson(expected_operator.error());
     EXPECT_EQ(*motion_registration->default_operator_stop_profile, expected_operator.value());
     EXPECT_NE(motion_registration->default_operator_stop_profile->per_joint_max_deceleration,
               motion_registration->default_fault_stop_profile->per_joint_max_deceleration);
@@ -4889,23 +4913,24 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
         check == Lite6MotionCheck::kDeploymentFaultStopProfileWithoutArmJoints;
     if (missing) {
       ASSERT_FALSE(plan.ok());
-      EXPECT_EQ(plan.error().details.at("reason"),
-                check == Lite6MotionCheck::kDeploymentFaultStopProfileMissingArmJoint
-                    ? "motion_interrupt_stop_deceleration_coverage_mismatch"
-                    : "soft_on_path/spring_back_hold requires a non-empty per_joint_max_deceleration");
+      // The plan refusal carries the mapper's error as its typed cause (C18):
+      // a missing arm joint fails coverage; a profile without arm joints
+      // fails the profile's own field check first.
+      ASSERT_TRUE(plan.error().cause);
+      EXPECT_TRUE(core::HasReason(
+          core::ErrorOf(*plan.error().cause),
+          check == Lite6MotionCheck::kDeploymentFaultStopProfileMissingArmJoint
+              ? core::ErrorReason::motion_interrupt_stop_deceleration_coverage_mismatch
+              : core::ErrorReason::motion_interrupt_stop_profile_invalid));
     } else {
-      ASSERT_TRUE(plan.ok()) << plan.error().message;
-      EXPECT_EQ(plan.value().participant_stop_profile,
+      ASSERT_TRUE(plan.ok()) << core::ErrorJson(plan.error());
+      EXPECT_EQ(plan.value()->participant_stop_profile,
                 motion_registration->default_fault_stop_profile);
-      EXPECT_TRUE(core::VerifyPreparedParticipantStopPlan(
-          motion_registration->stop_readiness->value().resolved_stop_base_plan, plan.value(),
-          arm_binding.value().resources, motion_registration->retained_default_stop_limits,
-          motion_registration->stop_node_category).ok());
-      ASSERT_TRUE(plan.value().stage_commands.front().validated_contract_parameters);
+      ASSERT_TRUE(plan.value()->stage_commands.front().validated_contract_parameters);
       const auto decoded = core::map_motion_controlled_stop_contract_parameters_to_profile(
-          *plan.value().stage_commands.front().validated_contract_parameters,
+          *plan.value()->stage_commands.front().validated_contract_parameters,
           arm_binding.value().resources, "observed_fault_profile");
-      ASSERT_TRUE(decoded.ok()) << decoded.error().message;
+      ASSERT_TRUE(decoded.ok()) << core::ErrorJson(decoded.error());
       ASSERT_TRUE(decoded.value().per_joint_settle_velocity_threshold);
       for (const auto &resource : arm_binding.value().resources) {
         const auto retained = std::find_if(
@@ -4940,7 +4965,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
   const auto initial_motion_state =
       runtime->motion_state_channel->current_controlled_state();
   ASSERT_TRUE(initial_motion_state.ok())
-      << initial_motion_state.error().message;
+      << core::ErrorJson(initial_motion_state.error());
   ASSERT_EQ(initial_motion_state.value().positions.size(), 6U);
   const std::vector<double> expected_initial_motion_positions{0.0, 0.0, 1.57,
                                                               0.0, 0.0, 0.0};
@@ -4960,14 +4985,13 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
   const auto installed_frame_resolver = projection->InstallActiveFrameResolver(
       inventory->projection_binding.projection_revision, direct_frame_resolver);
   ASSERT_TRUE(installed_frame_resolver.ok())
-      << installed_frame_resolver.error().message;
+      << core::ErrorJson(installed_frame_resolver.error());
   auto foreign_revision = inventory->projection_binding.projection_revision;
   foreign_revision.graph_revision = core::GraphRevision("foreign-graph");
   const auto foreign_frame_resolver = projection->InstallActiveFrameResolver(
       foreign_revision, direct_frame_resolver);
   ASSERT_FALSE(foreign_frame_resolver.ok());
-  EXPECT_EQ(foreign_frame_resolver.error().details.at("reason"),
-            "native_projection_active_frame_resolver_invalid");
+  EXPECT_TRUE(core::HasReason(foreign_frame_resolver.error(), core::ErrorReason::native_projection_active_frame_resolver_invalid));
   admission_gate.BindResourceTable(
       runtime->cell_addressed_kernel->resource_admission_table());
   const auto physical_scope = make_runtime_fence_scope({&runtime->motion_binding});
@@ -4980,7 +5004,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
   const auto &motion_value = runtime->motion_binding.value();
   const auto joint_names = runtime->kinematic_model->group_joint_names(
       motion_value.command_target_id.value());
-  ASSERT_TRUE(joint_names.ok()) << joint_names.error().message;
+  ASSERT_TRUE(joint_names.ok()) << core::ErrorJson(joint_names.error());
   std::vector<std::string> expected_joint_names;
   for (const auto &resource : motion_value.resources) {
     expected_joint_names.push_back(resource.compiled_resource_name);
@@ -4989,7 +5013,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
   const auto limits = runtime->kinematic_model->joint_limits(
       motion_value.controllable_component_id.value(),
       motion_value.command_target_id.value());
-  ASSERT_TRUE(limits.ok()) << limits.error().message;
+  ASSERT_TRUE(limits.ok()) << core::ErrorJson(limits.error());
   EXPECT_EQ(limits.value().joint_names, joint_names.value());
   ASSERT_EQ(limits.value().position_lower_rad.size(),
             joint_names.value().size());
@@ -5022,7 +5046,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
   const auto tcp_pose = runtime->kinematic_model->forward_kinematics(
       core::FkRequestDTO{zero_arm_state, tcp_frame.compiled_frame_name,
                          base_frame.compiled_frame_name});
-  ASSERT_TRUE(tcp_pose.ok()) << tcp_pose.error().message;
+  ASSERT_TRUE(tcp_pose.ok()) << core::ErrorJson(tcp_pose.error());
   std::vector<core::ResourceId> motion_resources;
   for (const auto &resource : motion_value.resources) {
     motion_resources.push_back(resource.resource_id);
@@ -5039,7 +5063,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
       stationary_trajectory, core::ValidationOptionsDTO{0.0, {}, {}, false},
       cancellation);
   ASSERT_TRUE(validation.valid)
-      << (validation.error.has_value() ? validation.error->message : "");
+      << (validation.error.has_value() ? core::ErrorJson(*validation.error) : "");
   ASSERT_TRUE(validation.trajectory_metrics.has_value());
   EXPECT_DOUBLE_EQ(validation.trajectory_metrics->trajectory_duration_s, 1.0);
   EXPECT_EQ(validation.trajectory_metrics->peak_abs_joint_velocity_rad_s,
@@ -5076,7 +5100,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
           cancellation);
   ASSERT_TRUE(measured_validation.valid)
       << (measured_validation.error.has_value()
-              ? measured_validation.error->message
+              ? core::ErrorJson(*measured_validation.error)
               : "");
   ASSERT_TRUE(measured_validation.trajectory_metrics.has_value());
   const auto &measured_metrics = *measured_validation.trajectory_metrics;
@@ -5103,7 +5127,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     still_tcp.tcp_frame_role_id = "tcp";
     const auto still = runtime->kinematic_model->validate_non_collision(
         measured_trajectory, still_tcp, cancellation);
-    ASSERT_TRUE(still.valid) << (still.error ? still.error->message : "");
+    ASSERT_TRUE(still.valid) << (still.error ? core::ErrorJson(*still.error) : "");
     EXPECT_DOUBLE_EQ(*still.trajectory_metrics->peak_tcp_linear_speed_mps, 0.0);
     EXPECT_EQ(still.trajectory_metrics->peak_tcp_linear_speed_frame,
               base_frame.compiled_frame_name);
@@ -5113,18 +5137,22 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
         measured_trajectory, moving_tcp, cancellation);
     ASSERT_FALSE(refused.valid);
     ASSERT_TRUE(refused.error);
-    EXPECT_EQ(refused.error->details.at("reason"),
-              "tcp_linear_speed_limit_exceeded");
-    EXPECT_EQ(refused.error->details.at("frame"),
+    EXPECT_TRUE(core::HasReason(
+        *refused.error, core::ErrorReason::tcp_linear_speed_limit_exceeded));
+    EXPECT_EQ(core::DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(*refused.error)
+                  ->frame,
               tcp_frame.compiled_frame_name);
-    EXPECT_EQ(refused.error->details.at("frame_role"), "tcp");
-    EXPECT_EQ(refused.error->details.at("tcp_frame"),
+    EXPECT_EQ(core::DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(*refused.error)
+                  ->frame_role,
+              "tcp");
+    EXPECT_EQ(core::DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(*refused.error)
+                  ->tcp_frame,
               tcp_frame.compiled_frame_name);
     moving_tcp.max_tcp_linear_speed_mps = moving_peak * 2.0;
     const auto accepted = runtime->kinematic_model->validate_non_collision(
         measured_trajectory, moving_tcp, cancellation);
     ASSERT_TRUE(accepted.valid)
-        << (accepted.error ? accepted.error->message : "");
+        << (accepted.error ? core::ErrorJson(*accepted.error) : "");
     EXPECT_DOUBLE_EQ(*accepted.trajectory_metrics->peak_tcp_linear_speed_mps,
                      moving_peak);
     EXPECT_EQ(accepted.trajectory_metrics->peak_tcp_linear_speed_frame,
@@ -5144,12 +5172,13 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
         between_samples, chord_limit, cancellation);
     ASSERT_FALSE(too_fast.valid);
     ASSERT_TRUE(too_fast.error);
-    EXPECT_EQ(too_fast.error->details.at("reason"), "tcp_linear_speed_limit_exceeded");
+    EXPECT_TRUE(core::HasReason(
+        *too_fast.error, core::ErrorReason::tcp_linear_speed_limit_exceeded));
     for (auto &waypoint : between_samples.waypoints)
       waypoint.time_from_start_s *= 2.0 / 0.98;
     const auto stretched = runtime->kinematic_model->validate_non_collision(
         between_samples, chord_limit, cancellation);
-    ASSERT_TRUE(stretched.valid) << (stretched.error ? stretched.error->message : "");
+    ASSERT_TRUE(stretched.valid) << (stretched.error ? core::ErrorJson(*stretched.error) : "");
     ASSERT_TRUE(stretched.trajectory_metrics);
     ASSERT_TRUE(stretched.trajectory_metrics->peak_tcp_linear_speed_mps);
     EXPECT_NEAR(*stretched.trajectory_metrics->peak_tcp_linear_speed_mps,
@@ -5183,7 +5212,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     const auto moving = validate(seam_trajectory, moving_options);
     ASSERT_TRUE(ordinary.valid && moving.valid);
     EXPECT_FALSE(ordinary.moving_replacement);
-    EXPECT_EQ(moving.trajectory_metrics, ordinary.trajectory_metrics);
+    EXPECT_EQ(*moving.trajectory_metrics, ordinary.trajectory_metrics);
     ASSERT_TRUE(moving.moving_replacement);
     const auto &prefix = moving.moving_replacement->unchanged_prefix;
     const auto &future = moving.moving_replacement->changed_future;
@@ -5238,9 +5267,12 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     const auto refused_source = validate(fast_prefix, source_too_slow);
     ASSERT_FALSE(refused_source.valid);
     ASSERT_TRUE(refused_source.error);
-    EXPECT_EQ(refused_source.error->details.at("reason"),
-              "tcp_linear_speed_limit_exceeded");
-    EXPECT_EQ(refused_source.error->details.at("tcp_frame"),
+    EXPECT_TRUE(core::HasReason(
+        *refused_source.error,
+        core::ErrorReason::tcp_linear_speed_limit_exceeded));
+    EXPECT_EQ(core::DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(
+                  *refused_source.error)
+                  ->tcp_frame,
               tcp_frame.compiled_frame_name);
     // The retained prefix keeps the source's own TCP: a still future TCP
     // passes a tiny limit; the moving one is refused, named with its role.
@@ -5250,22 +5282,31 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     future_tcp.max_tcp_linear_speed_mps = 1e-6;
     const auto still_future = validate(seam_trajectory, future_tcp);
     ASSERT_TRUE(still_future.valid && still_future.moving_replacement)
-        << (still_future.error ? still_future.error->message : "");
+        << (still_future.error ? core::ErrorJson(*still_future.error) : "");
     future_tcp.tcp_frame = tcp_frame.compiled_frame_name;
     const auto refused_moving_future = validate(seam_trajectory, future_tcp);
     ASSERT_FALSE(refused_moving_future.valid);
     ASSERT_TRUE(refused_moving_future.error);
-    EXPECT_EQ(refused_moving_future.error->details.at("frame_role"), "tcp");
-    EXPECT_EQ(refused_moving_future.error->details.at("frame"),
+    EXPECT_EQ(core::DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(
+                  *refused_moving_future.error)
+                  ->frame_role,
+              "tcp");
+    EXPECT_EQ(core::DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(
+                  *refused_moving_future.error)
+                  ->frame,
               tcp_frame.compiled_frame_name);
     auto future_too_slow = moving_options;
     future_too_slow.max_tcp_linear_speed_mps = 1e-6;
     const auto refused_future = validate(seam_trajectory, future_too_slow);
     ASSERT_FALSE(refused_future.valid);
     ASSERT_TRUE(refused_future.error);
-    EXPECT_EQ(refused_future.error->details.at("reason"),
-              "tcp_linear_speed_limit_exceeded");
-    EXPECT_EQ(refused_future.error->details.at("segment_index"), "1");
+    EXPECT_TRUE(core::HasReason(
+        *refused_future.error,
+        core::ErrorReason::tcp_linear_speed_limit_exceeded));
+    EXPECT_EQ(core::DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(
+                  *refused_future.error)
+                  ->segment_index,
+              1U);
 
     // The seam must be re-evaluated in the new frame pair, not subtracted
     // from the source's TCP coordinates. A frame relative to itself is fixed.
@@ -5298,16 +5339,16 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
         validate(excessive_seam_acceleration, short_options);
     ASSERT_FALSE(refused_acceleration.valid);
     ASSERT_TRUE(refused_acceleration.error);
-    EXPECT_EQ(refused_acceleration.error->details.at("reason"),
-              "trajectory_segment_acceleration_limit_exceeded");
+    EXPECT_TRUE(core::HasReason(
+        *refused_acceleration.error,
+        core::ErrorReason::trajectory_segment_acceleration_limit_exceeded));
 
     auto missing_boundary = moving_options;
     missing_boundary.retained_prefix->end_time_s = 0.4;
     const auto missing = validate(seam_trajectory, missing_boundary);
     ASSERT_FALSE(missing.valid);
     ASSERT_TRUE(missing.error);
-    EXPECT_EQ(missing.error->details.at("reason"),
-              "trajectory_retained_prefix_boundary_missing");
+    EXPECT_TRUE(core::HasReason(*missing.error, core::ErrorReason::trajectory_retained_prefix_boundary_missing));
     for (const double boundary :
          {0.0, 1.0, std::numeric_limits<double>::quiet_NaN()}) {
       auto invalid = moving_options;
@@ -5320,6 +5361,73 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     auto invalid_frames = moving_options;
     invalid_frames.retained_prefix->tcp_frame.clear();
     EXPECT_FALSE(validate(seam_trajectory, invalid_frames).valid);
+
+    // On a blend's corner (cut 0.5, rejoin 0.75) the TCP cap passes from A's
+    // to B's: a segment keeps the larger mixed cap of its two ends.
+    auto blend_path = seam_trajectory;
+    blend_path.waypoints.insert(blend_path.waypoints.begin() + 2,
+                                blend_path.waypoints[1]);
+    blend_path.waypoints[2].time_from_start_s = 0.75;
+    blend_path.waypoints[2].positions_rad[0] = 0.01;
+    blend_path.waypoints[3].positions_rad[0] = 0.01;
+    auto approach_options = moving_options;
+    approach_options.max_tcp_linear_speed_mps = 1e-6;  // B: below the approach
+    const auto under_b_cap = validate(blend_path, approach_options);
+    ASSERT_FALSE(under_b_cap.valid);
+    ASSERT_TRUE(under_b_cap.error);
+    EXPECT_TRUE(core::HasReason(
+        *under_b_cap.error, core::ErrorReason::tcp_linear_speed_limit_exceeded));
+    approach_options.retained_prefix->successor_share = {0.0, 1.0};
+    const auto under_a_cap = validate(blend_path, approach_options);
+    ASSERT_TRUE(under_a_cap.valid && under_a_cap.moving_replacement)
+        << (under_a_cap.error ? core::ErrorJson(*under_a_cap.error) : "");
+    EXPECT_GT(*under_a_cap.moving_replacement->changed_future
+                   .peak_tcp_linear_speed_mps,
+              approach_options.max_tcp_linear_speed_mps);
+    EXPECT_DOUBLE_EQ(*under_a_cap.moving_replacement->changed_future
+                          .peak_tcp_linear_speed_mps,
+                     *under_a_cap.trajectory_metrics->peak_tcp_linear_speed_mps);
+    auto approach_too_fast = approach_options;
+    approach_too_fast.retained_prefix->max_tcp_linear_speed_mps = 1e-6;
+    approach_too_fast.max_tcp_linear_speed_mps = 1.0;
+    approach_too_fast.retained_prefix->successor_share = {0.0, 0.0};
+    const auto over_a_cap = validate(blend_path, approach_too_fast);
+    ASSERT_FALSE(over_a_cap.valid);
+    ASSERT_TRUE(over_a_cap.error);
+    const auto *over = core::DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(
+        *over_a_cap.error);
+    ASSERT_NE(over, nullptr);
+    EXPECT_EQ(over->segment_index, 1U);
+    EXPECT_DOUBLE_EQ(*over->limit, 1e-6);
+    // A share that has already passed to B leaves B's cap.
+    auto passed = approach_options;
+    passed.retained_prefix->successor_share = {1.0, 1.0};
+    EXPECT_FALSE(validate(blend_path, passed).valid);
+    // Half way, the mean of the two caps.
+    const double corner_speed =
+        *under_a_cap.moving_replacement->changed_future.peak_tcp_linear_speed_mps;
+    auto mixed = approach_options;
+    mixed.max_tcp_linear_speed_mps = 0.2 * corner_speed;
+    mixed.retained_prefix->max_tcp_linear_speed_mps = 1.9 * corner_speed;
+    mixed.retained_prefix->successor_share = {0.5, 1.0};
+    EXPECT_TRUE(validate(blend_path, mixed).valid);
+    mixed.retained_prefix->max_tcp_linear_speed_mps = 1.7 * corner_speed;
+    const auto over_mixed = validate(blend_path, mixed);
+    ASSERT_FALSE(over_mixed.valid);
+    ASSERT_TRUE(over_mixed.error);
+    EXPECT_NEAR(*core::DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(*over_mixed.error)->limit,
+                0.95 * corner_speed, 1e-12);
+    // Past the rejoin B's cap holds.
+    auto departure = blend_path;
+    departure.waypoints[3].positions_rad[0] = 0.02;
+    EXPECT_FALSE(validate(departure, approach_options).valid);
+    for (const auto &shares : std::vector<std::vector<double>>{
+             {0.0}, {0.0, 1.5}, {0.0, std::numeric_limits<double>::quiet_NaN()},
+             std::vector<double>(blend_path.waypoints.size() + 1U, 1.0)}) {
+      auto invalid = approach_options;
+      invalid.retained_prefix->successor_share = shares;
+      EXPECT_FALSE(validate(blend_path, invalid).valid);
+    }
     return;
   }
   auto over_speed_trajectory = stationary_trajectory;
@@ -5331,14 +5439,15 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
           cancellation);
   ASSERT_FALSE(over_speed_validation.valid);
   ASSERT_TRUE(over_speed_validation.error.has_value());
-  EXPECT_EQ(over_speed_validation.error->details.at("reason"),
-            "trajectory_segment_velocity_limit_exceeded");
-  EXPECT_NEAR(std::stod(over_speed_validation.error->details.at("limit")), 2.14,
-              1e-12);
+  EXPECT_TRUE(core::HasReason(*over_speed_validation.error, core::ErrorReason::trajectory_segment_velocity_limit_exceeded));
+  EXPECT_NEAR(*core::DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(
+                    *over_speed_validation.error)
+                    ->limit,
+              2.14, 1e-12);
   const auto expanded =
       runtime->kinematic_model->expand_for_collision(
           stationary_trajectory, zero_arm_state);
-  ASSERT_TRUE(expanded.ok()) << expanded.error().message;
+  ASSERT_TRUE(expanded.ok()) << core::ErrorJson(expanded.error());
   ASSERT_EQ(expanded.value().waypoints.size(), 2U);
   EXPECT_EQ(expanded.value().waypoints.front().positions_rad.size(),
             expanded.value().joint_names.size());
@@ -5350,8 +5459,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
   motion.participants.front().execution_scope = HeldProgramRunMotionScope();
   const auto motion_accepted = runtime->cell_addressed_kernel->execute(motion);
   ASSERT_FALSE(motion_accepted.ok());
-  EXPECT_EQ(motion_accepted.error().details.at("reason"),
-            "runtime_route_publication_required");
+  EXPECT_TRUE(core::HasReason(motion_accepted.error(), core::ErrorReason::runtime_route_publication_required));
 
   const auto idle = admission_gate.Observe(physical_scope);
   EXPECT_EQ(idle.affected_queued_operation_count, 0U);
@@ -5449,7 +5557,7 @@ void check_refreshed_cell_model(
       {}};
   const auto world_tcp_before = runtime.kinematic_model->forward_kinematics(
       core::FkRequestDTO{zero_state, tcp_frame, ""});
-  ASSERT_TRUE(world_tcp_before.ok()) << world_tcp_before.error().message;
+  ASSERT_TRUE(world_tcp_before.ok()) << core::ErrorJson(world_tcp_before.error());
 
   // mock_dual_arm_shared_group: a mounted tool's second TCP is an
   // owner-issued planner frame outside the arm binding. FK of it failed the
@@ -5458,12 +5566,11 @@ void check_refreshed_cell_model(
     const core::FkRequestDTO tool_frame{zero_state, "peer_link", ""};
     const auto refused = candidate->kinematics->forward_kinematics(tool_frame);
     ASSERT_FALSE(refused.ok());
-    EXPECT_EQ(refused.error().details.at("reason"),
-              "retained_fk_binding_mismatch");
+    EXPECT_TRUE(core::HasReason(refused.error(), core::ErrorReason::retained_fk_binding_mismatch));
     const auto permitted =
         make_candidate(candidate_urdf, candidate_limits, projected, {"peer_link"});
     const auto allowed = permitted->kinematics->forward_kinematics(tool_frame);
-    EXPECT_TRUE(allowed.ok()) << allowed.error().message;
+    EXPECT_TRUE(allowed.ok()) << core::ErrorJson(allowed.error());
   }
 
   const core::ConfigurationFenceId fence_id("cell-model.refresh.apply");
@@ -5475,8 +5582,7 @@ void check_refreshed_cell_model(
   };
   const auto unfenced = refresh(candidate);
   ASSERT_FALSE(unfenced.ok());
-  EXPECT_EQ(unfenced.error().details.at("reason"),
-            "native_model_refresh_fence_not_held");
+  EXPECT_TRUE(core::HasReason(unfenced.error(), core::ErrorReason::native_model_refresh_fence_not_held));
   EXPECT_EQ(runtime.kinematic_model->current_generation(), predecessor);
   hold_fence(admission_gate, fence_id, scope);
 
@@ -5489,14 +5595,13 @@ void check_refreshed_cell_model(
   const auto changed =
       refresh(make_candidate(candidate_urdf, slower_limits, projected));
   ASSERT_FALSE(changed.ok());
-  EXPECT_EQ(changed.error().details.at("reason"),
-            "native_model_refresh_controller_model_changed");
+  EXPECT_TRUE(core::HasReason(changed.error(), core::ErrorReason::native_model_refresh_controller_model_changed));
   EXPECT_EQ(runtime.kinematic_model->current_generation(), predecessor);
   EXPECT_EQ(runtime.motion_state_channel->kinematic_projector(),
             predecessor_projector);
 
   const auto refreshed = refresh(candidate);
-  ASSERT_TRUE(refreshed.ok()) << refreshed.error().message;
+  ASSERT_TRUE(refreshed.ok()) << core::ErrorJson(refreshed.error());
   EXPECT_EQ(runtime.kinematic_model->current_generation(), candidate);
   EXPECT_EQ(runtime.motion_state_channel->kinematic_projector(),
             candidate->state_projector);
@@ -5505,7 +5610,7 @@ void check_refreshed_cell_model(
   // World-frame FK follows the moved root exactly.
   const auto world_tcp_after = runtime.kinematic_model->forward_kinematics(
       core::FkRequestDTO{zero_state, tcp_frame, ""});
-  ASSERT_TRUE(world_tcp_after.ok()) << world_tcp_after.error().message;
+  ASSERT_TRUE(world_tcp_after.ok()) << core::ErrorJson(world_tcp_after.error());
   EXPECT_NEAR(world_tcp_after.value().position_m.x_m -
                   world_tcp_before.value().position_m.x_m, 0.3, 1e-9);
   EXPECT_NEAR(world_tcp_after.value().position_m.y_m -
@@ -5524,7 +5629,7 @@ void check_refreshed_cell_model(
   const auto arm_context = runtime.motion_state_channel->query_context();
   const auto arm_state = candidate->state_projector->current_state(
       arm_context.control_binding_id, arm_context.control_binding_revision);
-  ASSERT_TRUE(arm_state.ok()) << arm_state.error().message;
+  ASSERT_TRUE(arm_state.ok()) << core::ErrorJson(arm_state.error());
   for (std::size_t index = 0U; index < arm_positions.size(); ++index)
     EXPECT_DOUBLE_EQ(std::get<core::AngularPositionDTO>(
                          arm_state.value().positions[index]).value_rad,
@@ -5544,7 +5649,7 @@ void check_refreshed_cell_model(
       {core::TrajectoryWaypointDTO{0.0, arm_positions, {}, {}}}};
   const auto expanded = runtime.kinematic_model->expand_for_collision(
       trajectory, core::RobotStateDTO{joint_names.value(), arm_positions, {}});
-  ASSERT_TRUE(expanded.ok()) << expanded.error().message;
+  ASSERT_TRUE(expanded.ok()) << core::ErrorJson(expanded.error());
   const auto &names = expanded.value().joint_names;
   EXPECT_EQ(std::count(names.begin(), names.end(), "aaa_peer_joint"), 1);
   for (std::size_t index = 0U; index < joint_names.value().size(); ++index) {
@@ -5564,7 +5669,7 @@ void check_refreshed_cell_model(
       limits_of(moved_root(retained_urdf)),
       projected);
   const auto without_peer = refresh(removed);
-  ASSERT_TRUE(without_peer.ok()) << without_peer.error().message;
+  ASSERT_TRUE(without_peer.ok()) << core::ErrorJson(without_peer.error());
   EXPECT_EQ(runtime.kinematic_model->current_generation(), removed);
   EXPECT_EQ(runtime.motion_state_channel->kinematic_projector(),
             removed->state_projector);
@@ -5642,7 +5747,7 @@ TEST(RetainedProductCrossConsumer, GeometricContactRefusesARealUnmountedToolTcp)
   ASSERT_TRUE(selected_tcp.commit(tcp.entry));
   const auto bodies = resolver.ActiveTcpContactBodies(physical, selected_tcp);
   ASSERT_FALSE(bodies.ok());
-  EXPECT_EQ(bodies.error().details.at("reason"), "tcp_tool_not_mounted");
+  EXPECT_TRUE(core::HasReason(bodies.error(), core::ErrorReason::tcp_tool_not_mounted));
 }
 
 // The Deployment's collision rules reach the Kernel with every collision body
@@ -5678,7 +5783,7 @@ TEST(RetainedProductCrossConsumer, CellCollisionRulesResolveCollisionBodiesToPhy
         core::CollisionRuleSceneObjectsSelection{}},
        core::CollisionContactRule{0.001, 0.0, std::nullopt}}};
   const auto resolved = resolver.ResolveCellCollisionRules(rules);
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << core::ErrorJson(resolved.error());
   ASSERT_EQ(resolved.value().size(), 3U);
   EXPECT_EQ(resolved.value()[0],
             (core::CollisionRule{"everything", {}, {}, core::CollisionClearanceRule{0.001}}));
@@ -5719,9 +5824,13 @@ TEST(RetainedProductCrossConsumer, CellCollisionRulesResolveCollisionBodiesToPhy
         core::CollisionContactRule{std::nullopt, 0.0, std::nullopt}}});
   ASSERT_FALSE(unknown.ok());
   EXPECT_EQ(unknown.error().code, "invalid_collision_rule");
-  EXPECT_EQ(unknown.error().details.at("reason"), "collision_rule_selection_unresolved");
-  EXPECT_EQ(unknown.error().details.at("collision_rule_id"), "unknown_body");
-  EXPECT_EQ(unknown.error().details.at("collision_body_id"), "no_such_body");
+  EXPECT_TRUE(core::HasReason(unknown.error(), core::ErrorReason::collision_rule_selection_unresolved));
+  EXPECT_EQ(core::DetailsOf<link::ErrorDetailsCollisionT>(unknown.error())
+                  ->collision_rule_id,
+              "unknown_body");
+  EXPECT_EQ(core::DetailsOf<link::ErrorDetailsCollisionT>(unknown.error())
+                  ->collision_body_id,
+              "no_such_body");
 
   // One Scene object and the TCP's contact bodies exist per move only.
   for (const auto &move_only :
@@ -5731,7 +5840,7 @@ TEST(RetainedProductCrossConsumer, CellCollisionRulesResolveCollisionBodiesToPhy
     const auto refused = resolver.ResolveCellCollisionRules(
         {{"move_only", {body("gripper_collision")}, {move_only}, core::CollisionContactRule{std::nullopt, 0.0, std::nullopt}}});
     ASSERT_FALSE(refused.ok());
-    EXPECT_EQ(refused.error().details.at("reason"), "collision_rule_selection_invalid");
+    EXPECT_TRUE(core::HasReason(refused.error(), core::ErrorReason::collision_rule_selection_invalid));
   }
 }
 
@@ -5764,7 +5873,7 @@ TEST(RetainedProductCrossConsumer, CellCollisionRulesResolveModelGroupsToPhysica
         {core::CollisionRuleModelGroupSelection{robot, group}},
         {core::CollisionRuleSceneObjectsSelection{}},
         core::CollisionClearanceRule{0.01}}});
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << core::ErrorJson(resolved.error());
   const auto *arm =
       std::get_if<core::CollisionRuleResolvedBodiesSelection>(&resolved.value()[1].a.front());
   ASSERT_NE(arm, nullptr);
@@ -5775,8 +5884,10 @@ TEST(RetainedProductCrossConsumer, CellCollisionRulesResolveModelGroupsToPhysica
       {{"unknown_group", {core::CollisionRuleModelGroupSelection{robot, "no_such_group"}},
         {core::CollisionRuleSceneObjectsSelection{}}, core::CollisionClearanceRule{0.01}}});
   ASSERT_FALSE(unknown.ok());
-  EXPECT_EQ(unknown.error().details.at("reason"), "collision_rule_selection_unresolved");
-  EXPECT_EQ(unknown.error().details.at("model_group"), "no_such_group");
+  EXPECT_TRUE(core::HasReason(unknown.error(), core::ErrorReason::collision_rule_selection_unresolved));
+  EXPECT_EQ(core::DetailsOf<link::ErrorDetailsCollisionT>(unknown.error())
+                  ->model_group,
+              "no_such_group");
 }
 
 TEST(RetainedProductCrossConsumer,
@@ -5988,10 +6099,10 @@ TEST(RetainedProductCrossConsumer,
     auto projection_result = RetainedPlannerSceneProjection::CreateInitialized(
         std::move(collision_projector), products.planning_collision_model,
         native_binding, *initial_scene.shared(),
-        RetainedPlannerSceneProjectionConfig{runtime_name, 32U},
+        RetainedPlannerSceneProjectionConfig{runtime_name, 32U, std::nullopt},
         [projection_clock] { return (*projection_clock)++; });
     ASSERT_TRUE(projection_result.ok())
-        << projection_result.error().message;
+        << core::ErrorJson(projection_result.error());
     auto projection = std::move(projection_result.value());
     const auto projection_inventory =
         projection->current_scene_snapshot_lease_inventory();
@@ -6095,7 +6206,7 @@ TEST(RetainedProductCrossConsumer,
   auto changed_model_binding = core::verify_runtime_participant_binding(
       std::move(changed_model_dto));
   ASSERT_TRUE(changed_model_binding.ok())
-      << changed_model_binding.error().message;
+      << core::ErrorJson(changed_model_binding.error());
   auto changed_model_registrations = primary->participant_registrations;
   ASSERT_EQ(changed_model_registrations.size(), 1U);
   changed_model_registrations.front().binding = changed_model_binding.value();
@@ -6114,8 +6225,14 @@ TEST(RetainedProductCrossConsumer,
           primary->reference_resolver,
           reseal_fence_id, empty_reseal_scope, reseal_gate});
   ASSERT_FALSE(invalid_reseal.ok());
-  EXPECT_EQ(invalid_reseal.error().details.at("reason"),
-            "native_product_reseal_physical_identity_changed");
+  EXPECT_TRUE(core::HasReason(invalid_reseal.error(), core::ErrorReason::native_product_reseal_physical_identity_changed));
+  // The refusal names the first differing physical fact as its problem path.
+  const auto *reseal_problem =
+      core::DetailsOf<link::ErrorDetailsValidationProblemT>(invalid_reseal.error());
+  ASSERT_NE(reseal_problem, nullptr);
+  ASSERT_NE(reseal_problem->problem, nullptr);
+  EXPECT_EQ(reseal_problem->problem->path, "component_type_revision");
+  EXPECT_EQ(reseal_problem->problem->problem, core::ProblemKind::mismatch);
   EXPECT_EQ(primary->motion_binding.value(), physical_bindings.front().value());
   EXPECT_EQ(primary->motion_state_channel->binding().value(),
             unchanged_state_binding.value());
@@ -6183,7 +6300,7 @@ TEST(RetainedProductCrossConsumer,
             peer->reference_resolver, peer_reseal_fence_id, peer_reseal_scope,
             peer_reseal_gate});
     peer->rebind_motion_route = retained_rebind;
-    ASSERT_TRUE(resealed.ok()) << resealed.error().message;
+    ASSERT_TRUE(resealed.ok()) << core::ErrorJson(resealed.error());
     ASSERT_TRUE(reader_during_reseal.has_value());
     EXPECT_EQ(*reader_during_reseal, std::future_status::timeout);
     ASSERT_TRUE(reader.valid());
@@ -6199,7 +6316,7 @@ TEST(RetainedProductCrossConsumer,
   const auto root_swapped = rejoin_retained_execution_host_participants(
       peer, {primary}, joined_resolver_factory, rejoin_gate, rejoin_fence_id,
       rejoin_scope);
-  ASSERT_TRUE(root_swapped.ok()) << root_swapped.error().message;
+  ASSERT_TRUE(root_swapped.ok()) << core::ErrorJson(root_swapped.error());
   EXPECT_EQ(peer->participant_peers.size(), 1U);
   EXPECT_EQ(peer->participant_peers.front(), primary);
   EXPECT_EQ(primary->cell_runtime_root, peer.get());
@@ -6212,7 +6329,7 @@ TEST(RetainedProductCrossConsumer,
   const auto single_component = rejoin_retained_execution_host_participants(
       peer, {}, joined_resolver_factory, rejoin_gate, rejoin_fence_id,
       rejoin_scope);
-  ASSERT_TRUE(single_component.ok()) << single_component.error().message;
+  ASSERT_TRUE(single_component.ok()) << core::ErrorJson(single_component.error());
   EXPECT_TRUE(peer->participant_peers.empty());
   EXPECT_EQ(peer->cell_addressed_kernel, cell_kernel);
 
@@ -6287,9 +6404,15 @@ TEST(RetainedProductCrossConsumer,
       std::string(stage.srdf_bytes()), stage.package_paths(),
       retained_joint_limit_rows(retained)});
   auto& planning_scene = *planning_scene_owner;
+  const int content_root_fd = ::open(temporary.path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  ASSERT_GE(content_root_fd, 0);
+  const auto close_content_root = [content_root_fd](const int*) { ::close(content_root_fd); };
+  const std::unique_ptr<const int, decltype(close_content_root)> content_root_guard(
+      &content_root_fd, close_content_root);
   auto shared_collision_model = ManyForgeCollisionEngine::load_shared_model(
       "retained_lite6_cross_consumer", stage.loader_urdf_path(),
-      stage.srdf_path(), stage.package_paths(), arm_group->compiled_group_name);
+      stage.srdf_path(), stage.package_paths(), arm_group->compiled_group_name,
+      content_root_fd);
   ManyForgeCollisionEngine collision_engine(
       shared_collision_model, ManyForgeCollisionEngine::make_shared_scene_cache(
                                   shared_collision_model));
@@ -6355,7 +6478,7 @@ TEST(RetainedProductCrossConsumer,
     if (!built.ok()) {
       throw std::logic_error(
           "cannot construct retained-model parity snapshot: " +
-          built.error().message);
+          core::ErrorJson(built.error()));
     }
     return built.value();
   };
@@ -6615,7 +6738,7 @@ TEST(RetainedProductCrossConsumer,
           shared_collision_model, carrier->compiled_frame_name,
           exact_carrier_candidates);
   ASSERT_TRUE(exact_carrier_parent.ok())
-      << exact_carrier_parent.error().message;
+      << core::ErrorJson(exact_carrier_parent.error());
   EXPECT_EQ(exact_carrier_parent.value().compiled_parent_frame_name,
             carrier->compiled_frame_name);
   EXPECT_EQ(exact_carrier_parent.value().parent_body_id,
@@ -6643,7 +6766,7 @@ TEST(RetainedProductCrossConsumer,
   auto detached_policy_result =
       collision_projector.project_effective_policy(carried_scene, 2U);
   ASSERT_TRUE(detached_policy_result.ok())
-      << detached_policy_result.error().message;
+      << core::ErrorJson(detached_policy_result.error());
   // The projected base policy never holds collision rules: the kernel installs
   // a move's rules at admission.
   EXPECT_TRUE(detached_policy_result.value().contact_rules.empty());
@@ -6689,8 +6812,8 @@ TEST(RetainedProductCrossConsumer,
         collision_projector.project_effective_policy(crowded_scene, 2U);
     const auto second =
         collision_projector.project_effective_policy(crowded_scene, 2U);
-    ASSERT_TRUE(first.ok()) << first.error().message;
-    ASSERT_TRUE(second.ok()) << second.error().message;
+    ASSERT_TRUE(first.ok()) << core::ErrorJson(first.error());
+    ASSERT_TRUE(second.ok()) << core::ErrorJson(second.error());
     EXPECT_EQ(first.value().static_body_ids.size(),
               detached_static.size() + 200U);
     EXPECT_EQ(first.value(), second.value());
@@ -6728,7 +6851,7 @@ TEST(RetainedProductCrossConsumer,
   auto carried_world_result = collision_projector.project(
       carried_scene, 3U, 0, "retained-lite6-cross-consumer");
   ASSERT_TRUE(carried_world_result.ok())
-      << carried_world_result.error().message;
+      << core::ErrorJson(carried_world_result.error());
   const auto &carried_world = carried_world_result.value();
   const auto carried_body =
       std::find_if(carried_world.bodies.begin(), carried_world.bodies.end(),
@@ -6756,7 +6879,7 @@ TEST(RetainedProductCrossConsumer,
   auto observed_carried_world = collision_projector.project(
       observed_carried_scene, 3U, 0, "retained-lite6-cross-consumer");
   ASSERT_TRUE(observed_carried_world.ok())
-      << observed_carried_world.error().message;
+      << core::ErrorJson(observed_carried_world.error());
   const auto observed_body = std::find_if(
       observed_carried_world.value().bodies.begin(),
       observed_carried_world.value().bodies.end(),
@@ -6770,7 +6893,7 @@ TEST(RetainedProductCrossConsumer,
   auto carried_policy_result =
       collision_projector.project_effective_policy(carried_scene, 2U);
   ASSERT_TRUE(carried_policy_result.ok())
-      << carried_policy_result.error().message;
+      << core::ErrorJson(carried_policy_result.error());
   const auto &carried_policy = carried_policy_result.value();
   ASSERT_EQ(
       carried_policy.allowed_touch_link_pairs.size(),
@@ -6833,7 +6956,7 @@ TEST(RetainedProductCrossConsumer,
                                                slider.collision_index));
     const auto slider_world =
         mounted_projector.project(slider_scene, 3U, 0, "retained-lite6-cross-consumer");
-    ASSERT_TRUE(slider_world.ok()) << slider_world.error().message;
+    ASSERT_TRUE(slider_world.ok()) << core::ErrorJson(slider_world.error());
     const auto tube = std::find_if(
         slider_world.value().bodies.begin(), slider_world.value().bodies.end(),
         [](const core::CollisionWorldBody &body) {
@@ -6843,7 +6966,7 @@ TEST(RetainedProductCrossConsumer,
     EXPECT_EQ(tube->parent_body_id, std::optional(slider_body_id));
     EXPECT_EQ(tube->frame_id, slider.compiled_frame_name);
     const auto slider_policy = mounted_projector.project_effective_policy(slider_scene, 2U);
-    ASSERT_TRUE(slider_policy.ok()) << slider_policy.error().message;
+    ASSERT_TRUE(slider_policy.ok()) << core::ErrorJson(slider_policy.error());
     EXPECT_EQ(slider_policy.value().allowed_touch_link_pairs,
               (std::vector<core::CollisionPairId>{
                   std::min(slider_body_id, tube->body_id) == slider_body_id
@@ -6878,7 +7001,7 @@ TEST(RetainedProductCrossConsumer,
           no_touch_scene);
   auto no_touch_world = collision_projector.project(
       no_touch_scene, 4U, 0, "retained-lite6-cross-consumer");
-  ASSERT_TRUE(no_touch_world.ok()) << no_touch_world.error().message;
+  ASSERT_TRUE(no_touch_world.ok()) << core::ErrorJson(no_touch_world.error());
   EXPECT_NE(no_touch_world.value().revision.content_hash,
             carried_world.revision.content_hash);
 
@@ -6889,7 +7012,7 @@ TEST(RetainedProductCrossConsumer,
   auto publisher_result = RetainedCollisionWorldPublisher::create(
       collision_projector, "retained-lite6-publisher", initial_publish_scene,
       10, [&publisher_lease_clock] { return publisher_lease_clock++; });
-  ASSERT_TRUE(publisher_result.ok()) << publisher_result.error().message;
+  ASSERT_TRUE(publisher_result.ok()) << core::ErrorJson(publisher_result.error());
   const auto publisher = publisher_result.value();
   const auto initial_world = publisher->snapshot();
   ASSERT_NE(initial_world, nullptr);
@@ -6919,7 +7042,7 @@ TEST(RetainedProductCrossConsumer,
 
   auto attached_publication = publisher->publish(carried_scene, 20);
   ASSERT_TRUE(attached_publication.ok())
-      << attached_publication.error().message;
+      << core::ErrorJson(attached_publication.error());
   EXPECT_EQ(attached_publication.value().revision_id, 2U);
   EXPECT_EQ(initial_world->revision.revision_id, 1U);
   const auto advanced_inventory =
@@ -6946,10 +7069,335 @@ TEST(RetainedProductCrossConsumer,
 
   // The latest scene is always published: no revision ordering is enforced.
   auto republished = publisher->publish(initial_publish_scene, 30);
-  ASSERT_TRUE(republished.ok()) << republished.error().message;
+  ASSERT_TRUE(republished.ok()) << core::ErrorJson(republished.error());
   EXPECT_EQ(republished.value().revision_id, 3U);
   EXPECT_EQ(publisher->published_collision_world_revision().revision_id, 3U);
   EXPECT_FALSE(publisher->snapshot()->bodies.back().parent_body_id.has_value());
+
+  // OD-649: with an occupancy map every world holds the map's body and its
+  // source. A map update never passes through the publisher: the world and
+  // scene revisions stay, and each query reads the map itself, so the
+  // runtime tick neither rebuilds nor rebinds its scene. The source reads
+  // the map component's gated control: a Load's empty view reaches the tick
+  // at once.
+  {
+    // Over a real map core: its revisions and pins are the adapter's.
+    class MapControl final : public IOccupancyMapControl {
+     public:
+      MapControl() {
+        occupancy_map::Config config;
+        config.frame = frame_;
+        config.resolution_m = 0.05;
+        config.min_m = {-6.0, -6.0, -6.0};
+        config.max_m = {6.0, 6.0, 6.0};
+        config.max_nodes = 1U << 20U;
+        config.max_snapshots = 4U;
+        auto created = occupancy_map::Map::Create(config);
+        if (!std::holds_alternative<std::unique_ptr<occupancy_map::Map>>(created)) {
+          throw std::runtime_error("occupancy map refused its configuration");
+        }
+        map_ = std::move(std::get<std::unique_ptr<occupancy_map::Map>>(created));
+        updater_.emplace(*map_, occupancy_map::SensorConfig{10.0});
+      }
+      /// One occupied voxel at `point`, published at once: the next revision.
+      occupancy_map::Error publish(const occupancy_map::Point &point) {
+        stamp_ns_ += 1'000'000;
+        const std::array<occupancy_map::Point, 1> points{point};
+        const auto inserted = updater_->Insert({0.0, 0.0, 0.9}, points, {}, stamp_ns_);
+        if (inserted != occupancy_map::Error::kNone) return inserted;
+        return map_->PublishDue(stamp_ns_);
+      }
+      [[nodiscard]] OccupancyMapView Read() const noexcept override {
+        return incarnation_ == 0U ? OccupancyMapView{0U, map_->Read()}
+                                  : OccupancyMapView{incarnation_, Empty()};
+      }
+      [[nodiscard]] std::uint64_t Incarnation() const noexcept override { return incarnation_; }
+      [[nodiscard]] std::size_t MaxSerializedBytes() const noexcept override { return 1U << 20U; }
+      [[nodiscard]] occupancy_map::SnapshotPin Empty() const noexcept override {
+        return map_->Empty();
+      }
+      [[nodiscard]] const std::string &Frame() const noexcept override { return frame_; }
+      [[nodiscard]] CheckedOccupancyMask CheckMask(
+          std::shared_ptr<const OccupancyMask> mask) const override {
+        return {std::move(mask), OccupancyMaskRefusal::kNone};
+      }
+      [[nodiscard]] OccupancyMaskRefusal SetMask(std::uint64_t, CheckedOccupancyMask) override {
+        return OccupancyMaskRefusal::kNone;
+      }
+      void SetMaskRequest(std::function<void()>) override {}
+      [[nodiscard]] bool MasksSceneObjects() const override { return false; }
+      std::uint64_t Clear() override { return 0U; }
+      [[nodiscard]] std::uint64_t AppliedClear() const override { return 0U; }
+      // A committed Load: Empty() from now on (the owner has not yet
+      // published its empty revision).
+      void Install() override { ++incarnation_; }
+      void AfterCommit() noexcept override {}
+      void Retire() override {}
+
+     private:
+      std::string frame_{"cell"};
+      std::unique_ptr<occupancy_map::Map> map_;
+      std::optional<occupancy_map::Updater> updater_;  // Before the map goes.
+      std::int64_t stamp_ns_ = 1'000'000'000;
+      std::uint64_t incarnation_ = 0U;
+    };
+    const core::ControllableComponentId map_id("occupancy");
+    const auto control = std::make_shared<MapControl>();
+    const OccupancyMapCollisionSourceOwner source_owner(control, {});
+    const auto source = source_owner.source();
+    std::int64_t map_clock = 7'000'000'000;
+    auto mapped_result = RetainedCollisionWorldPublisher::create(
+        collision_projector, "retained-lite6-mapped-publisher", initial_publish_scene, 10,
+        [&map_clock] { return map_clock++; }, core::OccupancyMapDeclaration{map_id, source});
+    ASSERT_TRUE(mapped_result.ok()) << core::ErrorJson(mapped_result.error());
+    const auto mapped_publisher = mapped_result.value();
+    const auto mapped_world = mapped_publisher->snapshot();
+    ASSERT_NE(mapped_world, nullptr);
+    EXPECT_EQ(mapped_world->occupancy_map_count, 1);
+    EXPECT_EQ(mapped_world->occupancy_map_source, source);
+    EXPECT_TRUE(std::any_of(mapped_world->bodies.begin(), mapped_world->bodies.end(),
+                            [&](const core::CollisionWorldBody &body) {
+                              return body.body_id == core::make_occupancy_collision_body_id(map_id);
+                            }));
+    EXPECT_NE(mapped_world->revision.content_hash, initial_world->revision.content_hash);
+    const auto before = mapped_publisher->current_scene_snapshot_lease_inventory();
+    ASSERT_TRUE(before.has_value());
+
+    ManyForgeCollisionEngine tick_engine(
+        shared_collision_model,
+        ManyForgeCollisionEngine::make_shared_scene_cache(shared_collision_model));
+    ASSERT_EQ(tick_engine.prepare_runtime_query(arm_joint_names),
+              core::RuntimeCollisionQueryPrepareStatus::kReady);
+    const auto tick = [&] {
+      return tick_engine.check_runtime(
+          *mapped_world, {home, 0, 50'000'000, core::CollisionDistanceRequestMode::kNone, {}});
+    };
+    const auto empty = tick();
+    EXPECT_EQ(empty.engine_status, core::CollisionEngineStatus::kOk);
+    EXPECT_EQ(empty.occupancy_map_revision, std::optional<std::uint64_t>(0U));
+    const auto builds = tick_engine.internal_prepared_scene_build_count();
+    const auto *scene = tick_engine.internal_prepared_scene_identity();
+
+    // Two map updates: nothing is published, the tick reads each.
+    for (const std::uint64_t revision : {1U, 2U}) {
+      // Far from the robot: present, never touched.
+      ASSERT_EQ(control->publish({3.0 + static_cast<double>(revision), 3.0, 3.0}),
+                occupancy_map::Error::kNone);
+      EXPECT_EQ(mapped_publisher->snapshot(), mapped_world);
+      EXPECT_EQ(mapped_publisher->published_collision_world_revision().revision_id, 1U);
+      const auto updated = tick();
+      EXPECT_EQ(updated.engine_status, core::CollisionEngineStatus::kOk);
+      EXPECT_EQ(updated.occupancy_map_revision, std::optional<std::uint64_t>(revision));
+    }
+    EXPECT_EQ(tick_engine.internal_prepared_scene_build_count(), builds);
+    EXPECT_EQ(tick_engine.internal_prepared_scene_identity(), scene);
+    const auto after = mapped_publisher->current_scene_snapshot_lease_inventory();
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after->projection_binding.projection_revision.scene_revision,
+              before->projection_binding.projection_revision.scene_revision);
+    EXPECT_EQ(after->bundle.world, mapped_world);
+
+    // A Load: the control's view is empty at once (revision 0), while its
+    // map still holds revision 2; the tick checks the view.
+    control->Install();
+    const auto loading = tick();
+    EXPECT_EQ(loading.engine_status, core::CollisionEngineStatus::kOk);
+    EXPECT_EQ(loading.occupancy_map_revision, std::optional<std::uint64_t>(0U));
+
+    // A scene publication keeps the map.
+    const auto scene_again = mapped_publisher->publish(carried_scene, 20);
+    ASSERT_TRUE(scene_again.ok()) << core::ErrorJson(scene_again.error());
+    EXPECT_EQ(scene_again.value().revision_id, 2U);
+    EXPECT_EQ(mapped_publisher->snapshot()->occupancy_map_count, 1);
+    EXPECT_EQ(mapped_publisher->snapshot()->occupancy_map_source, source);
+
+    // A Load without the map: what the publication lets go of (the previous
+    // inventory's world, the superseded bundle) holds the source and comes
+    // out to the caller, who drops it after its own locks; the publisher
+    // keeps no world of the old map.
+    {
+      auto displaced = mapped_publisher->set_occupancy_map(std::nullopt);
+      ASSERT_TRUE(displaced.has_value());
+      EXPECT_EQ(displaced->source, source);
+      RetainedCollisionWorldPublisher::Released released;
+      const auto unmapped = mapped_publisher->publish(carried_scene, 30, released);
+      ASSERT_TRUE(unmapped.ok()) << core::ErrorJson(unmapped.error());
+      EXPECT_EQ(mapped_publisher->snapshot()->occupancy_map_source, nullptr);
+      const auto inventory = mapped_publisher->current_scene_snapshot_lease_inventory();
+      ASSERT_TRUE(inventory.has_value());
+      EXPECT_EQ(inventory->bundle.world->occupancy_map_source, nullptr);
+      const auto holds_source = [&](const auto &world) {
+        return world && world->occupancy_map_source == source;
+      };
+      EXPECT_TRUE(std::any_of(released.worlds.begin(), released.worlds.end(), holds_source));
+      EXPECT_TRUE(std::any_of(released.bundles.begin(), released.bundles.end(),
+                              [&](const auto &bundle) { return bundle && holds_source(bundle->world); }));
+      const auto holders = source.use_count();
+      released = {};
+      EXPECT_LT(source.use_count(), holders);
+    }
+
+    // A map needs its source.
+    EXPECT_FALSE(RetainedCollisionWorldPublisher::create(
+                     collision_projector, "retained-lite6-unsourced-publisher",
+                     initial_publish_scene, 10, [&map_clock] { return map_clock++; },
+                     core::OccupancyMapDeclaration{map_id, nullptr})
+                     .ok());
+  }
+
+  // Keep the same runtime session armed across the scene edits. Its engine
+  // has an independent query context, sharing only the projector's model.
+  core::FakeClock clock;
+  core::ManualScheduler scheduler;
+  const auto empty_scene = *make_projection_runtime_shadow_snapshot(
+      materialized.bundle->value().cell_graph.cell_id).shared();
+  const core::ProjectionExecutionHostBindingDTO mesh_binding{
+      core::CapabilityProviderBindingId("lite6_joint_planner_binding"),
+      core::CapabilityProviderBindingRevision("planner-binding-revision"),
+      core::RuntimeUnitId("execution-host"),
+      core::RuntimeEpoch("execution-host-epoch-1")};
+  auto mesh_projection_result = RetainedPlannerSceneProjection::CreateInitialized(
+      collision_projector, products.planning_collision_model, mesh_binding, empty_scene,
+      RetainedPlannerSceneProjectionConfig{"retained-lite6-active-mesh", 2U, std::nullopt},
+      [&clock] { return clock.now(); });
+  ASSERT_TRUE(mesh_projection_result.ok()) << core::ErrorJson(mesh_projection_result.error());
+  const auto mesh_projection = mesh_projection_result.value();
+  const auto mesh_model = mesh_projection->collision_shared_model();
+  auto runtime_engine = std::make_shared<ManyForgeCollisionEngine>(
+      mesh_model, ManyForgeCollisionEngine::make_shared_scene_cache(mesh_model));
+  std::vector<std::size_t> indices(home.size());
+  std::iota(indices.begin(), indices.end(), std::size_t{0});
+  core::RuntimeCollisionQuerySession session(
+      {arm_joint_names, arm_joint_names, home, std::move(indices), {}},
+      *mesh_projection, runtime_engine, 100'000'000);
+  // prepare() binds the policy slot acquire_bundle() reads, so the initial
+  // bundle comes from the publisher, as in the Kernel.
+  const auto initial_bundle = mesh_projection->published_runtime_collision_query_bundle();
+  ASSERT_NE(initial_bundle, nullptr);
+  const auto prepare_error = session.prepare(initial_bundle);
+  ASSERT_FALSE(prepare_error.has_value()) << core::ErrorJson(*prepare_error);
+
+  const auto body_id = core::CollisionBodyId("scene/new-mesh/shape/0");
+  struct Tick {
+    core::RuntimeCollisionTickStatus status;
+    core::CollisionEngineStatus engine_status;
+    bool mesh_collision;
+  };
+  std::vector<Tick> ticks;
+  constexpr core::Duration period = 50'000'000;
+  core::RuntimeCollisionMonitor monitor{
+      clock, scheduler, {period},
+      [&] {
+        const auto result = session.tick(session.acquire_bundle(), home, clock.now(), clock.now());
+        ticks.push_back({result.status, result.engine_status,
+                         result.pair && (result.pair->body_a == body_id || result.pair->body_b == body_id)});
+        return core::Result<void>::Ok();
+      },
+      [&] { return ticks.back().status == core::RuntimeCollisionTickStatus::kClear; }};
+  const auto tick = [&] {
+    clock.advance(period);
+    scheduler.advance_to(clock.now());
+  };
+  // A synchronous read (snapshot()) publishes the new base world at once;
+  // the session's policy slot follows on the projection's builder pass
+  // (publish_runtime_collision_policies), and until then the monitor keeps
+  // the previous complete world. Wait for that pass before ticking.
+  const auto await_session_world = [&](const core::CollisionWorldSnapshotPtr& world) {
+    for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+         std::chrono::steady_clock::now() < deadline;
+         std::this_thread::sleep_for(std::chrono::milliseconds(1))) {
+      const auto bundle = session.acquire_bundle();
+      if (bundle && bundle->world == world) return true;
+    }
+    return false;
+  };
+  monitor.start();
+  tick();
+  ASSERT_EQ(ticks.size(), 1U);
+  ASSERT_EQ(ticks.back().status, core::RuntimeCollisionTickStatus::kClear);
+
+  // Two perpendicular mesh surfaces cross the robot when placed at its
+  // base. The first publication puts them far outside the work envelope.
+  const std::string mesh = R"(v 0 -2 -1
+v 0 2 -1
+v 0 2 2
+v 0 -2 2
+v -2 0 -1
+v 2 0 -1
+v 2 0 2
+v -2 0 2
+f 1 2 3
+f 1 3 4
+f 5 6 7
+f 5 7 8
+)";
+  const auto digest = deployment::sha256_digest(mesh);
+  const auto store = temporary.path() / "raw-artifacts" / "sha256";
+  ASSERT_TRUE(std::filesystem::create_directories(store));
+  {
+    std::ofstream artifact(store / (digest.substr(std::string_view("sha256:").size()) + ".blob"),
+                           std::ios::binary);
+    artifact << mesh;
+    artifact.close();
+    ASSERT_TRUE(artifact.good());
+  }
+  auto mesh_scene = make_collision_scene_snapshot(
+      empty_scene.cell_id, 2U, core::SceneResourceId("new-mesh"), 10.0, 0.02);
+  mesh_scene.objects.front().collision_shapes = {
+      core::MeshShapeDTO{"meshes/runtime-added.obj", {0.8, 1.1, 0.9}, digest}};
+  mesh_scene.revision.content_hash =
+      core::logical_scene_identity::ComputeLogicalSceneContentHash(mesh_scene);
+  const auto apply_mesh_edit = [&](const core::LogicalSceneSnapshotDTO& prior,
+                                   const core::LogicalSceneSnapshotDTO& successor,
+                                   const char* request_key) {
+    const auto revision = [&](const core::LogicalSceneSnapshotDTO& scene) {
+      return core::ProjectionRevisionDTO{
+          materialized.bundle->retained_bundle_id(),
+          materialized.bundle->value().cell_graph.graph_revision, scene.revision};
+    };
+    return mesh_projection->ApplyTransaction(core::SceneTransactionDTO{
+        core::TestRequestKey(request_key), {}, successor.transaction_sequence,
+        revision(prior), revision(successor), core::ContentDigest(std::string(kZeroDigest)),
+        core::ResolvedUpsertSceneObjectDTO{successor.objects.front()},
+        core::ContentDigest(std::string(kZeroDigest))});
+  };
+  const auto added = apply_mesh_edit(empty_scene, mesh_scene, "runtime-add-mesh");
+  ASSERT_EQ(added.result, core::ProjectionCommitResultStateDTO::kCommitted);
+  // The synchronous reader runs the same build as the scene worker, so
+  // these checks need no worker timing assumptions.
+  const auto added_world = mesh_projection->snapshot();
+  ASSERT_NE(added_world, nullptr);
+  ASSERT_NE(std::find_if(added_world->bodies.begin(), added_world->bodies.end(),
+                         [&](const auto& body) { return body.body_id == body_id; }),
+            added_world->bodies.end());
+  ASSERT_TRUE(await_session_world(added_world));
+  tick();
+  ASSERT_EQ(ticks.size(), 2U);
+  EXPECT_EQ(ticks.back().engine_status, core::CollisionEngineStatus::kOk);
+  ASSERT_EQ(ticks.back().status, core::RuntimeCollisionTickStatus::kClear);
+
+  auto collision_scene = mesh_scene;
+  auto& placement = std::get<core::CellFixedSceneObjectPlacementDTO>(
+      collision_scene.objects.front().placement);
+  placement.pose_in_cell.position_m.x_m = 0.0;
+  ++collision_scene.revision.revision_id;
+  ++collision_scene.transaction_sequence;
+  ++collision_scene.topology_epoch;
+  collision_scene.revision.content_hash =
+      core::logical_scene_identity::ComputeLogicalSceneContentHash(collision_scene);
+  const auto moved = apply_mesh_edit(mesh_scene, collision_scene, "runtime-move-mesh");
+  ASSERT_EQ(moved.result, core::ProjectionCommitResultStateDTO::kCommitted);
+  const auto moved_world = mesh_projection->snapshot();
+  ASSERT_NE(moved_world, nullptr);
+  EXPECT_GT(moved_world->revision.revision_id, added_world->revision.revision_id);
+  ASSERT_TRUE(await_session_world(moved_world));
+  tick();
+  ASSERT_EQ(ticks.size(), 3U);
+  EXPECT_EQ(ticks.back().engine_status, core::CollisionEngineStatus::kOk);
+  EXPECT_EQ(ticks.back().status, core::RuntimeCollisionTickStatus::kCollision);
+  EXPECT_TRUE(ticks.back().mesh_collision);
+  tick();
+  EXPECT_EQ(ticks.size(), 3U);
 }
 
 TEST(RetainedProductCrossConsumer,
@@ -7012,19 +7460,19 @@ TEST(RetainedProductCrossConsumer,
       core::RuntimeUnitId("execution-host"),
       core::RuntimeEpoch("execution-host-epoch-1")};
   std::int64_t clock_value = kReceiverTimestampNs + 10;
-  bool fail_clock = false;
+  std::atomic<bool> fail_clock = false;  // The background builder reads it too.
   auto projection_result = RetainedPlannerSceneProjection::CreateInitialized(
       collision_projector, products.planning_collision_model, native_binding,
       initial_scene,
       RetainedPlannerSceneProjectionConfig{
-          "retained-lite6-transactional-projection", 2U},
+          "retained-lite6-transactional-projection", 2U, std::nullopt},
       [&clock_value, &fail_clock] {
         if (fail_clock) {
           throw std::runtime_error("injected projection clock failure");
         }
         return clock_value++;
       });
-  ASSERT_TRUE(projection_result.ok()) << projection_result.error().message;
+  ASSERT_TRUE(projection_result.ok()) << core::ErrorJson(projection_result.error());
   auto projection = projection_result.value();
   ASSERT_NE(projection->logical_snapshot(), nullptr);
   EXPECT_EQ(*projection->logical_snapshot(), initial_scene);
@@ -7041,7 +7489,7 @@ TEST(RetainedProductCrossConsumer,
   auto retained_predecessor =
       projection->RetainProjection(initial_revision, predecessor_lease);
   ASSERT_TRUE(retained_predecessor.ok())
-      << retained_predecessor.error().message;
+      << core::ErrorJson(retained_predecessor.error());
   EXPECT_EQ(retained_predecessor.value().captured_at_ns, 6'000'000'010);
   const auto predecessor_world = retained_predecessor.value().bundle.world;
   ASSERT_NE(predecessor_world, nullptr);
@@ -7049,7 +7497,7 @@ TEST(RetainedProductCrossConsumer,
   const auto replayed_predecessor =
       projection->RetainProjection(initial_revision, predecessor_lease);
   ASSERT_TRUE(replayed_predecessor.ok())
-      << replayed_predecessor.error().message;
+      << core::ErrorJson(replayed_predecessor.error());
   EXPECT_EQ(replayed_predecessor.value().captured_at_ns, 6'000'000'010);
   EXPECT_EQ(replayed_predecessor.value().bundle.world, predecessor_world);
   const core::ProjectionLeaseId second_predecessor_lease(
@@ -7057,15 +7505,14 @@ TEST(RetainedProductCrossConsumer,
   auto retained_second_predecessor =
       projection->RetainProjection(initial_revision, second_predecessor_lease);
   ASSERT_TRUE(retained_second_predecessor.ok())
-      << retained_second_predecessor.error().message;
+      << core::ErrorJson(retained_second_predecessor.error());
   EXPECT_EQ(retained_second_predecessor.value().captured_at_ns, 9'000'000'010);
   fail_clock = true;
   const auto failed_clock_lease = projection->RetainProjection(
       initial_revision, core::ProjectionLeaseId("clock-failure-lease"));
   fail_clock = false;
   ASSERT_FALSE(failed_clock_lease.ok());
-  EXPECT_EQ(failed_clock_lease.error().details.at("reason"),
-            "native_projection_lease_clock_failed");
+  EXPECT_TRUE(core::HasReason(failed_clock_lease.error(), core::ErrorReason::native_projection_lease_clock_failed));
   EXPECT_EQ(projection->scene_snapshot_lease_retention_stats()
                 .retained_ids_oldest_first,
             (std::vector<core::ProjectionLeaseId>{predecessor_lease,
@@ -7101,21 +7548,21 @@ TEST(RetainedProductCrossConsumer,
 
   const auto candidate_policy = projection->ProjectEffectiveCollisionPolicy(
       candidate_scene, candidate_scene.revision.revision_id);
-  ASSERT_TRUE(candidate_policy.ok()) << candidate_policy.error().message;
+  ASSERT_TRUE(candidate_policy.ok()) << core::ErrorJson(candidate_policy.error());
   // The commit preflight rebuilds the same policy from the predecessor and
   // the owner's delta, without the candidate.
   const auto preflight_call =
       projection->CommitPreflight(initial_revision, &transaction, nullptr);
-  ASSERT_TRUE(preflight_call.ok()) << preflight_call.error().message;
+  ASSERT_TRUE(preflight_call.ok()) << core::ErrorJson(preflight_call.error());
   const auto &preflight = preflight_call.value();
   EXPECT_TRUE(preflight.health.healthy_for_target(initial_revision));
   ASSERT_TRUE(preflight.effective_policy.has_value());
   ASSERT_TRUE(preflight.effective_policy->ok())
-      << preflight.effective_policy->error().message;
+      << core::ErrorJson(preflight.effective_policy->error());
   EXPECT_EQ(preflight.effective_policy->value(), candidate_policy.value());
   const auto bare_preflight =
       projection->CommitPreflight(initial_revision, nullptr, nullptr);
-  ASSERT_TRUE(bare_preflight.ok()) << bare_preflight.error().message;
+  ASSERT_TRUE(bare_preflight.ok()) << core::ErrorJson(bare_preflight.error());
   EXPECT_FALSE(bare_preflight.value().effective_policy.has_value());
   auto foreign_predecessor = transaction;
   foreign_predecessor.prior_projection_revision = candidate_revision;
@@ -7134,7 +7581,7 @@ TEST(RetainedProductCrossConsumer,
   const auto private_candidate = projection->ProjectSceneCandidate(
       candidate_preview, retained_predecessor.value().projection_binding,
       core::ProjectionLeaseId("pick-candidate.attach"));
-  ASSERT_TRUE(private_candidate.ok()) << private_candidate.error().message;
+  ASSERT_TRUE(private_candidate.ok()) << core::ErrorJson(private_candidate.error());
   EXPECT_EQ(private_candidate.value().projection_binding.projection_revision,
             candidate_revision);
   EXPECT_EQ(private_candidate.value().logical_scene,
@@ -7151,7 +7598,7 @@ TEST(RetainedProductCrossConsumer,
       candidate_preview, retained_predecessor.value().projection_binding,
       core::ProjectionLeaseId("pick-candidate.attach.repeated"));
   ASSERT_TRUE(repeated_private_candidate.ok())
-      << repeated_private_candidate.error().message;
+      << core::ErrorJson(repeated_private_candidate.error());
   ASSERT_NE(repeated_private_candidate.value().bundle.world, nullptr);
   EXPECT_GT(
       repeated_private_candidate.value().bundle.world->revision.revision_id,
@@ -7170,11 +7617,11 @@ TEST(RetainedProductCrossConsumer,
   const auto after_live_update = projection->ProjectSceneCandidate(
       candidate_preview, retained_predecessor.value().projection_binding,
       core::ProjectionLeaseId("pick-candidate.after-live-update"));
-  ASSERT_TRUE(after_live_update.ok()) << after_live_update.error().message;
+  ASSERT_TRUE(after_live_update.ok()) << core::ErrorJson(after_live_update.error());
   EXPECT_EQ(after_live_update.value().logical_scene, candidate_preview.logical_scene);
   const auto current_planning = projection->RetainCurrentProjection(
       core::ProjectionLeaseId("current-planning.after-live-update"));
-  ASSERT_TRUE(current_planning.ok()) << current_planning.error().message;
+  ASSERT_TRUE(current_planning.ok()) << core::ErrorJson(current_planning.error());
   EXPECT_EQ(current_planning.value().projection_binding.projection_revision, candidate_revision);
   projection->ReleaseProjection(current_planning.value().projection_binding.projection_lease_id);
   const auto current_world = projection->snapshot();
@@ -7234,19 +7681,43 @@ TEST(RetainedProductCrossConsumer,
       core::ContentDigest(std::string(kZeroDigest)),
       core::ResolvedUpsertSceneObjectDTO{third_object},
       core::ContentDigest(std::string(kZeroDigest))};
-  // A commit records the scene only; the collision world is built by its
-  // next consumer, and a failed build desynchronizes the projection.
+  // A commit records the scene only; the collision world is built by the
+  // background builder or its next consumer, whichever comes first, and a
+  // failed build desynchronizes the projection. The clock fails from before
+  // the commit, so the build fails in either.
+  // OD-470 (bh): a health change raises the host's projection health
+  // revision (the event stream's `staging_projection.health_revision`) and
+  // the change signal its subscribers' writers wake on.
+  // The lost world is one condition in History, ended by the rebuild.
+  testing_support::ScopedHostErrorHistory history;
+  const auto revision_before_desync = HostProjectionHealthRevision();
+  const auto signal_before_desync = core::execution_event_change_signal().Generation();
+  fail_clock = true;
   const auto uncertain = projection->ApplyTransaction(uncertain_transaction);
   EXPECT_EQ(uncertain.result, core::ProjectionCommitResultStateDTO::kCommitted);
   EXPECT_EQ(*projection->logical_snapshot(), uncertain_scene);
-  fail_clock = true;
   EXPECT_EQ(projection->snapshot(), nullptr);
   fail_clock = false;
   EXPECT_EQ(projection->ProjectionHealth().state,
             core::ProjectionHealthState::kDesynchronized);
+  // Raised by the commit's new active revision, then by the failed build,
+  // each time just after the projection's lock is released.
+  const auto raised_by = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (core::execution_event_change_signal().Generation() < signal_before_desync + 2U &&
+         std::chrono::steady_clock::now() < raised_by)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  EXPECT_GE(HostProjectionHealthRevision(), revision_before_desync + 2U);
+  EXPECT_GE(core::execution_event_change_signal().Generation(), signal_before_desync + 2U);
+  const auto revision_after_desync = HostProjectionHealthRevision();
+  while (history->reports().empty() && std::chrono::steady_clock::now() < raised_by)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  ASSERT_EQ(history->reports().size(), 1U);
+  EXPECT_EQ(history->reports().front().kind, HostErrorReport::Kind::kRaised);
+  EXPECT_EQ(history->reports().front().error.code, "projection_state_uncertain");
   ASSERT_TRUE(projection->ProjectionHealth().error.has_value());
-  EXPECT_EQ(projection->ProjectionHealth().error->details.at("reason"),
-            "native_projection_collision_world_build_failed");
+  EXPECT_TRUE(core::HasReason(
+      *projection->ProjectionHealth().error,
+      core::ErrorReason::native_projection_collision_world_build_failed));
   EXPECT_EQ(projection->snapshot(), nullptr);
   EXPECT_FALSE(projection->collision_policy_snapshot().has_value());
   EXPECT_FALSE(
@@ -7263,6 +7734,10 @@ TEST(RetainedProductCrossConsumer,
   ASSERT_TRUE(recovered.presence_valid());
   EXPECT_TRUE(
       recovered.resulting_health.healthy_for_target(candidate_revision));
+  // Rebuilding, then healthy: the revision went up again.
+  EXPECT_GT(HostProjectionHealthRevision(), revision_after_desync);
+  EXPECT_EQ(history->reports().size(), 2U);
+  EXPECT_EQ(history->count(HostErrorReport::Kind::kCleared), 1U);
   ASSERT_NE(projection->logical_snapshot(), nullptr);
   EXPECT_EQ(*projection->logical_snapshot(), candidate_scene);
   std::optional<core::SceneTransactionDTO> oldest_retained_transaction;
@@ -7294,8 +7769,9 @@ TEST(RetainedProductCrossConsumer,
   EXPECT_EQ(compacted_replay.result,
             core::ProjectionCommitResultStateDTO::kRejectedRollbackProven);
   ASSERT_TRUE(compacted_replay.error.has_value());
-  EXPECT_EQ(compacted_replay.error->details.at("reason"),
-            "native_projection_resolved_delta_mismatch");
+  EXPECT_TRUE(core::HasReason(
+      *compacted_replay.error,
+      core::ErrorReason::native_projection_resolved_delta_mismatch));
   ASSERT_NE(projection->logical_snapshot(), nullptr);
   EXPECT_EQ(projection->logical_snapshot()->transaction_sequence, 5U);
   EXPECT_EQ(projection->scene_snapshot_lease_retention_stats().retained_count,
@@ -7303,7 +7779,7 @@ TEST(RetainedProductCrossConsumer,
   const auto recovered_predecessor =
       projection->RetainProjection(initial_revision, predecessor_lease);
   ASSERT_TRUE(recovered_predecessor.ok())
-      << recovered_predecessor.error().message;
+      << core::ErrorJson(recovered_predecessor.error());
   EXPECT_EQ(recovered_predecessor.value().bundle.world, predecessor_world);
 
   projection->ReleaseProjection(predecessor_lease);
@@ -7317,10 +7793,10 @@ TEST(RetainedProductCrossConsumer,
           collision_projector, products.planning_collision_model,
           native_binding,
           RetainedPlannerSceneProjectionConfig{
-              "retained-lite6-rebuilt-projection", 8U},
+              "retained-lite6-rebuilt-projection", 8U, std::nullopt},
           [&rebuild_clock] { return rebuild_clock++; });
   ASSERT_TRUE(uninitialized_result.ok())
-      << uninitialized_result.error().message;
+      << core::ErrorJson(uninitialized_result.error());
   auto uninitialized = uninitialized_result.value();
   EXPECT_EQ(uninitialized->ProjectionHealth().state,
             core::ProjectionHealthState::kUninitialized);
@@ -7374,10 +7850,10 @@ TEST(RetainedProductCrossConsumer,
           collision_projector, products.planning_collision_model,
           native_binding,
           RetainedPlannerSceneProjectionConfig{
-              "retained-lite6-bootstrap-projection", 8U},
+              "retained-lite6-bootstrap-projection", 8U, std::nullopt},
           [&bootstrap_clock] { return bootstrap_clock++; });
   ASSERT_TRUE(bootstrap_projection_result.ok())
-      << bootstrap_projection_result.error().message;
+      << core::ErrorJson(bootstrap_projection_result.error());
   auto bootstrap_projection = bootstrap_projection_result.value();
   const core::NativeProjectionBootstrapStatusQueryDTO bootstrap_query{
       core::BootstrapId("native-bootstrap"), core::BootstrapGeneration(3U),
@@ -7423,10 +7899,10 @@ TEST(RetainedProductCrossConsumer,
       RetainedPlannerSceneProjection::CreateUninitialized(
           collision_projector, products.planning_collision_model, added_binding,
           RetainedPlannerSceneProjectionConfig{
-              "retained-lite6-added-projection", 8U},
+              "retained-lite6-added-projection", 8U, std::nullopt},
           [&added_clock] { return added_clock++; });
   ASSERT_TRUE(added_projection_result.ok())
-      << added_projection_result.error().message;
+      << core::ErrorJson(added_projection_result.error());
   auto added_projection = added_projection_result.value();
   const core::NativeProjectionRebuildDTO added_rebuild{
       added_binding, candidate_revision, products.planning_collision_model,
@@ -7591,7 +8067,7 @@ TEST(RetainedProductCrossConsumer, ObservationSelectionMemoKeepsLiveChecksAndExa
                      std::move(epochs),
                      {{control.provider_instance_id, control.provider_runtime_unit_id,
                        core::RuntimeEpoch("epoch." + control.provider_runtime_unit_id.value())}}}));
-    ASSERT_TRUE(binding.ok()) << binding.error().message;
+    ASSERT_TRUE(binding.ok()) << core::ErrorJson(binding.error());
     representatives.push_back(std::move(binding.value()));
   }
   const auto physical = representatives.front();
@@ -7607,7 +8083,7 @@ TEST(RetainedProductCrossConsumer, ObservationSelectionMemoKeepsLiveChecksAndExa
       selected_program.graph_revision,
       {}};
   const auto capture = resolver.ResolveProgramCapture(capture_request);
-  ASSERT_TRUE(capture.ok()) << capture.error().message;
+  ASSERT_TRUE(capture.ok()) << core::ErrorJson(capture.error());
   ASSERT_TRUE(capture.value().table);
   ASSERT_TRUE(capture.value().binding);
   ASSERT_TRUE(capture.value().blackboard_key_declarations);
@@ -7650,7 +8126,7 @@ TEST(RetainedProductCrossConsumer, ObservationSelectionMemoKeepsLiveChecksAndExa
         samples.push_back(
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begun)
                 .count());
-        ASSERT_TRUE(result.ok()) << result.error().message;
+        ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
       }
       std::sort(samples.begin(), samples.end());
       std::cout << "{\"program_bytes\":" << deployment::kMaxArtifactEncodedBytes
@@ -7663,7 +8139,7 @@ TEST(RetainedProductCrossConsumer, ObservationSelectionMemoKeepsLiveChecksAndExa
   }
   for (int hit = 0; hit < 2; ++hit) {
     const auto result = query(binding_id, target_id, capability_id, physical, representatives);
-    ASSERT_TRUE(result.ok()) << result.error().message;
+    ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
     EXPECT_EQ(result.value().observation_binding.value(), physical.value());
   }
 
@@ -7675,7 +8151,7 @@ TEST(RetainedProductCrossConsumer, ObservationSelectionMemoKeepsLiveChecksAndExa
     auto value = changed.front().value();
     change(value);
     auto sealed = core::verify_runtime_participant_binding(std::move(value));
-    ASSERT_TRUE(sealed.ok()) << sealed.error().message;
+    ASSERT_TRUE(sealed.ok()) << core::ErrorJson(sealed.error());
     changed.front() = std::move(sealed.value());
     EXPECT_FALSE(query(binding_id, target_id, capability_id, physical, changed).ok());
   };
@@ -7698,18 +8174,18 @@ TEST(RetainedProductCrossConsumer, ObservationSelectionMemoKeepsLiveChecksAndExa
     if (epoch.runtime_unit_id == path.provider_runtime_unit_id)
       epoch.runtime_epoch = path.provider_runtime_epoch;
   auto newer_binding = core::verify_runtime_participant_binding(std::move(newer_value));
-  ASSERT_TRUE(newer_binding.ok()) << newer_binding.error().message;
+  ASSERT_TRUE(newer_binding.ok()) << core::ErrorJson(newer_binding.error());
   newer.front() = std::move(newer_binding.value());
   EXPECT_FALSE(query(binding_id, target_id, capability_id, physical, newer).ok());
   const auto fresh = query(binding_id, target_id, capability_id, newer.front(), newer);
-  ASSERT_TRUE(fresh.ok()) << fresh.error().message;
+  ASSERT_TRUE(fresh.ok()) << core::ErrorJson(fresh.error());
   EXPECT_EQ(fresh.value().observation_binding.value(), newer.front().value());
 
   const auto check_key = [&](const auto& binding, const auto& representative) {
     const auto& capability = representative.value().capability_id;
     const auto result = query(binding->program_binding_id(), target_id, capability,
                               physical, representatives);
-    ASSERT_TRUE(result.ok()) << result.error().message;
+    ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
     EXPECT_EQ(result.value().target.program_binding_id(), binding->program_binding_id());
     EXPECT_EQ(result.value().target.target_binding().target, target_id);
     EXPECT_EQ(result.value().target.capability().capability_id, capability);
@@ -7748,7 +8224,7 @@ TEST(RetainedProductCrossConsumer, ObservationSelectionMemoKeepsLiveChecksAndExa
           binding_id, target_id, capability_id, physical, representatives, context);
       sample = std::chrono::duration<double, std::milli>(
                    std::chrono::steady_clock::now() - begun).count();
-      ASSERT_TRUE(result.ok()) << result.error().message;
+      ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
       EXPECT_EQ(result.value().observation_binding.value(), physical.value());
     }
     std::cout << "{\"query_target\":\"" << label << "\",\"first_ms\":" << ms[0]
@@ -7776,7 +8252,7 @@ TEST(RetainedProductCrossConsumer, ObservationSelectionMemoKeepsLiveChecksAndExa
   const auto held = unread.ResolveObservationTarget(
       binding_id, target_id, capability_id, physical, representatives, held_run);
   hide(false);
-  ASSERT_TRUE(held.ok()) << held.error().message;
+  ASSERT_TRUE(held.ok()) << core::ErrorJson(held.error());
   EXPECT_EQ(held.value().observation_binding.value(), physical.value());
   EXPECT_EQ(held.value().target.program_binding_id(), binding_id);
 }
@@ -7825,7 +8301,7 @@ TEST(RetainedProductCrossConsumer,
       scene.shared()->revision);
   const auto resolved =
       resolver.Resolve(operation, 0U, fixture_robot_tcps(physical, &program_binding));
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << core::ErrorJson(resolved.error());
   const auto &endpoint = resolved.value().value().motion_endpoint;
   ASSERT_TRUE(endpoint);
   EXPECT_EQ(endpoint->frame, *tcp);
@@ -7892,7 +8368,7 @@ TEST(RetainedProductCrossConsumer, RuntimeTcpUsesTheDeclaredTargetFrameAlias) {
                                          scene.shared()->revision);
   std::get<core::MotionParticipantIntentDTO>(operation.participants.front().payload).tcp_endpoint = entry;
   const auto resolved = resolver.Resolve(operation, 0U, read);
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << core::ErrorJson(resolved.error());
   ASSERT_TRUE(resolved.value().value().motion_endpoint);
   EXPECT_EQ(resolved.value().value().motion_endpoint->frame.reference, entry.frame);
 
@@ -8013,7 +8489,7 @@ TEST(RetainedProductCrossConsumer,
     const auto bound = resolver.ResolveBoundTarget(
         selected, role.target,
         core::CapabilityId("execution.trajectory.execute"));
-    ASSERT_TRUE(bound.ok()) << bound.error().message;
+    ASSERT_TRUE(bound.ok()) << core::ErrorJson(bound.error());
     EXPECT_EQ(bound.value().program_binding_id(), selected.program_binding_id());
     EXPECT_EQ(bound.value().target_binding().target, role.target);
     EXPECT_EQ(bound.value().component().controllable_component_id,
@@ -8047,7 +8523,7 @@ TEST(RetainedProductCrossConsumer,
     // Robot control needs the robot's runtime owner (its list).
     EXPECT_FALSE(resolver.Resolve(operation, 0U).ok());
     const auto resolved = resolver.Resolve(operation, 0U, robot_tcps);
-    ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+    ASSERT_TRUE(resolved.ok()) << core::ErrorJson(resolved.error());
     EXPECT_EQ(resolved.value().value().program_binding_id,
               physical_bindings[index].value().program_binding_id);
     EXPECT_EQ(resolved.value().value().controllable_component_id,
@@ -8066,7 +8542,7 @@ TEST(RetainedProductCrossConsumer,
     std::get<core::MotionParticipantIntentDTO>(current.participants.front().payload)
         .tcp_endpoint = core::CurrentTcpDTO{};
     const auto at_current = resolver.Resolve(current, 0U, robot_tcps);
-    ASSERT_TRUE(at_current.ok()) << at_current.error().message;
+    ASSERT_TRUE(at_current.ok()) << core::ErrorJson(at_current.error());
     EXPECT_EQ(at_current.value().value().motion_endpoint, endpoint);
     const RobotTcpReader captured_tcps = [robot_tcps](const auto &robot) {
       auto state = robot_tcps(robot);
@@ -8075,7 +8551,7 @@ TEST(RetainedProductCrossConsumer,
     };
     std::optional<core::PreviewTcpCapture> capture;
     const auto captured = resolver.Resolve(current, 0U, captured_tcps, &capture);
-    ASSERT_TRUE(captured.ok()) << captured.error().message;
+    ASSERT_TRUE(captured.ok()) << core::ErrorJson(captured.error());
     ASSERT_TRUE(capture);
     EXPECT_EQ(capture->entry, *captured_tcps(physical_bindings[index].value().controllable_component_id)->reference());
     EXPECT_EQ(capture->registration_generation, 7U);
@@ -8083,7 +8559,7 @@ TEST(RetainedProductCrossConsumer,
     EXPECT_EQ(capture->source, core::PreviewTcpCaptureSource::kActiveTcp);
     capture.reset();
     const auto explicit_capture = resolver.Resolve(operation, 0U, captured_tcps, &capture);
-    ASSERT_TRUE(explicit_capture.ok()) << explicit_capture.error().message;
+    ASSERT_TRUE(explicit_capture.ok()) << core::ErrorJson(explicit_capture.error());
     ASSERT_TRUE(capture);
     EXPECT_EQ(capture->entry, std::get<core::TcpEntryReferenceDTO>(
         std::get<core::MotionParticipantIntentDTO>(operation.participants.front().payload).tcp_endpoint));
@@ -8109,7 +8585,7 @@ TEST(RetainedProductCrossConsumer,
       };
       capture.reset();
       const auto jog = resolver.Resolve(current, 0U, no_tcp, &capture);
-      ASSERT_TRUE(jog.ok()) << jog.error().message;
+      ASSERT_TRUE(jog.ok()) << core::ErrorJson(jog.error());
       ASSERT_TRUE(capture);
       EXPECT_EQ(capture->entry, flange.entry);
       EXPECT_EQ(capture->registration_generation, 7U);
@@ -8122,7 +8598,8 @@ TEST(RetainedProductCrossConsumer,
           core::PoseGoalDTO{};
       const auto refused = resolver.Resolve(cartesian, 0U, no_tcp);
       ASSERT_FALSE(refused.ok());
-      EXPECT_EQ(refused.error().details.at("reason"), "end_effector_tcp_unavailable");
+      EXPECT_EQ(refused.error().code, "execution_rejected");
+      EXPECT_TRUE(core::HasReason(refused.error(), core::ErrorReason::end_effector_tcp_unavailable));
     }
     // An entry outside the robot's list is a typed refusal.
     auto crossed_endpoint = operation;
@@ -8132,7 +8609,7 @@ TEST(RetainedProductCrossConsumer,
         .target.component_id = core::ControllableComponentId("missing.endpoint.owner");
     const auto crossed = resolver.Resolve(crossed_endpoint, 0U, robot_tcps);
     ASSERT_FALSE(crossed.ok());
-    EXPECT_EQ(crossed.error().details.at("reason"), "active_tcp_unknown");
+    EXPECT_TRUE(core::HasReason(crossed.error(), core::ErrorReason::active_tcp_unknown));
     crossed_endpoint = operation;
     std::get<core::TcpEntryReferenceDTO>(std::get<core::MotionParticipantIntentDTO>(
                                     crossed_endpoint.participants.front().payload)
@@ -8239,8 +8716,7 @@ TEST(RetainedProductCrossConsumer,
   unknown.program_binding_id = core::ProgramBindingId("unknown-binding");
   const auto rejected = resolver.Resolve(unknown, 0U);
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"),
-            "runtime_program_binding_unavailable");
+  EXPECT_TRUE(core::HasReason(rejected.error(), core::ErrorReason::runtime_program_binding_unavailable));
 }
 
 TEST(
@@ -8325,22 +8801,21 @@ TEST(
       predecessor.bundle->value().compiled_products.planning_collision_model,
       binding, initial_scene,
       RetainedPlannerSceneProjectionConfig{
-          "cross-bundle-transactional-projection", 8U},
+          "cross-bundle-transactional-projection", 8U, std::nullopt},
       [&clock] { return clock++; });
-  ASSERT_TRUE(projection_result.ok()) << projection_result.error().message;
+  ASSERT_TRUE(projection_result.ok()) << core::ErrorJson(projection_result.error());
   auto projection = std::move(projection_result.value());
   EXPECT_EQ(projection->collision_shared_model(), predecessor_shared_model);
   const auto predecessor_lease = projection->RetainProjection(
       predecessor_revision,
       core::ProjectionLeaseId("command-fenced-predecessor-lease"));
-  ASSERT_TRUE(predecessor_lease.ok()) << predecessor_lease.error().message;
+  ASSERT_TRUE(predecessor_lease.ok()) << core::ErrorJson(predecessor_lease.error());
   const auto predecessor_frame =
       projection->ResolveSceneFrame(core::SceneFrameResolutionQueryDTO{
           core::CellSceneFrameRefDTO{core::CellId(std::string(cell_id))},
           predecessor_lease.value().projection_binding});
   ASSERT_FALSE(predecessor_frame.ok());
-  EXPECT_EQ(predecessor_frame.error().details.at("reason"),
-            "native_scene_frame_lease_unavailable");
+  EXPECT_TRUE(core::HasReason(predecessor_frame.error(), core::ErrorReason::native_scene_frame_lease_unavailable));
   projection->ReleaseProjection(
       predecessor_lease.value().projection_binding.projection_lease_id);
   const auto predecessor_world = projection->snapshot();
@@ -8354,8 +8829,9 @@ TEST(
   EXPECT_EQ(unprepared.result,
             core::ProjectionCommitResultStateDTO::kRejectedRollbackProven);
   ASSERT_TRUE(unprepared.error.has_value());
-  EXPECT_EQ(unprepared.error->details.at("reason"),
-            "native_projection_rebuild_mismatch");
+  EXPECT_TRUE(core::HasReason(
+      *unprepared.error,
+      core::ErrorReason::native_projection_rebuild_mismatch));
   EXPECT_EQ(projection->snapshot(), predecessor_world);
   EXPECT_TRUE(
       projection->ProjectionHealth().healthy_for_target(predecessor_revision));
@@ -8367,9 +8843,9 @@ TEST(
       std::move(candidate_projector), request.planning_collision_model,
       binding, initial_scene,
       RetainedPlannerSceneProjectionConfig{
-          "cross-bundle-candidate-projection", 8U},
+          "cross-bundle-candidate-projection", 8U, std::nullopt},
       [&clock] { return clock++; });
-  ASSERT_TRUE(candidate_result.ok()) << candidate_result.error().message;
+  ASSERT_TRUE(candidate_result.ok()) << core::ErrorJson(candidate_result.error());
   auto candidate_projection = std::move(candidate_result.value());
   EXPECT_TRUE(candidate_projection->ProjectionHealth().healthy_for_target(
       candidate_revision));
@@ -8381,19 +8857,18 @@ TEST(
   const auto candidate_lease = candidate_projection->RetainProjection(
       candidate_revision,
       core::ProjectionLeaseId("command-fenced-candidate-lease"));
-  ASSERT_TRUE(candidate_lease.ok()) << candidate_lease.error().message;
+  ASSERT_TRUE(candidate_lease.ok()) << core::ErrorJson(candidate_lease.error());
   const auto candidate_frame =
       candidate_projection->ResolveSceneFrame(core::SceneFrameResolutionQueryDTO{
           core::CellSceneFrameRefDTO{core::CellId(std::string(cell_id))},
           candidate_lease.value().projection_binding});
   ASSERT_FALSE(candidate_frame.ok());
-  EXPECT_EQ(candidate_frame.error().details.at("reason"),
-            "native_scene_frame_lease_unavailable");
+  EXPECT_TRUE(core::HasReason(candidate_frame.error(), core::ErrorReason::native_scene_frame_lease_unavailable));
   candidate_projection->ReleaseProjection(
       candidate_lease.value().projection_binding.projection_lease_id);
 }
 
-/// Exact Lite6 retained collision projector for lazy-projection tests.
+/// Exact Lite6 retained collision projector for scene-build tests.
 struct SceneProjectionFixture final {
   SceneProjectionFixture() {
     const auto package_root = temporary.path() / "retained-package";
@@ -8506,10 +8981,10 @@ make_lazy_projection(const SceneProjectionFixture &fixture,
           core::RuntimeEpoch("execution-host-epoch-1")},
       initial,
       RetainedPlannerSceneProjectionConfig{"retained-lite6-lazy-projection",
-                                           8U},
+                                           8U, std::nullopt},
       [] { return std::int64_t{5'000'000'000}; });
   if (!created.ok()) {
-    throw std::logic_error(created.error().message);
+    throw std::logic_error(core::ErrorJson(created.error()));
   }
   return created.value();
 }
@@ -8534,14 +9009,269 @@ commit_observed_move(const SceneProjectionFixture &fixture,
   const auto committed = projection.ApplyTransaction(transaction);
   if (committed.result != core::ProjectionCommitResultStateDTO::kCommitted) {
     throw std::logic_error("lazy projection move was not committed: " +
-                           (committed.error ? committed.error->message
+                           (committed.error ? core::ErrorJson(*committed.error)
                                             : std::string("no error")));
   }
   return next;
 }
 
+// OD-649 end to end: the occupancy mask of a real compiled Lite6 cell, its
+// frames joined by deployment::published_link_frames from the compiled
+// model map and a published_frame_prefixes row per owning component (here
+// `<component>/`, so a published name differs from its compiled one), masks
+// every robot geometry in its link's published TF frame: that prefix + the
+// source link name; the map never sees a compiled link name.
+TEST(RetainedProductCrossConsumer, OccupancyMaskOfACompiledCellUsesThePublishedLinkFrames) {
+  SceneProjectionFixture fixture;
+  const auto &products = fixture.bundle->value().compiled_products;
+  const auto model_map = load_lite6_model_map(
+      fixture.temporary.path() / "retained-package",
+      {fixture.bundle->retained_bundle_id(), products.symbol_role_maps.front().product_id});
+  std::vector<deployment::ros2_control_execution_runtime_contract::Configuration::RootFramePrefix>
+      rows;
+  std::map<std::string, std::string> expected;
+  for (const auto &occurrence : model_map.model_occurrences()) {
+    if (!occurrence.owner_component_id) continue;
+    const auto prefix = occurrence.owner_component_id->value() + "/";
+    if (std::none_of(rows.begin(), rows.end(), [&](const auto &row) {
+          return row.controllable_component_id == *occurrence.owner_component_id;
+        }))
+      rows.push_back({*occurrence.owner_component_id, prefix});
+    for (const auto &symbol : model_map.symbols())
+      if (symbol.source.kind == deployment::OccurrenceSymbolKind::kLink &&
+          symbol.source.model_instance_id == occurrence.model_instance_id)
+        expected.emplace(symbol.compiled_name, prefix + symbol.source.source_name);
+  }
+  ASSERT_FALSE(rows.empty());
+  OccupancyMaskBuilder builder(*fixture.projector,
+                               deployment::published_link_frames(model_map, rows), false);
+  core::CollisionWorldSnapshot world;
+  world.revision.revision_id = 1U;
+  world.bodies = fixture.projector->component_projection().component_bodies;
+  ASSERT_FALSE(world.bodies.empty());
+  const auto mask = builder.Build(world, 0);
+  ASSERT_NE(mask, nullptr);
+  std::size_t masked = 0;
+  for (const auto &body : world.bodies) {
+    SCOPED_TRACE(body.body_id);
+    const auto published = expected.find(body.frame_id);
+    ASSERT_NE(published, expected.end());
+    EXPECT_NE(published->second, body.frame_id);
+    for (std::size_t index = 0; index != body.geometries.size(); ++index) {
+      const auto id = body.body_id + "/geometry/" + std::to_string(index);
+      const auto found = std::find_if(mask->bodies.begin(), mask->bodies.end(),
+                                      [&](const auto &each) { return each.id == id; });
+      ASSERT_NE(found, mask->bodies.end()) << id;
+      EXPECT_EQ(found->role, OccupancyMaskRole::kRobot);
+      EXPECT_EQ(found->frame, published->second);
+      ++masked;
+    }
+  }
+  EXPECT_GT(masked, 0U);
+  EXPECT_EQ(mask->bodies.size(), masked);
+}
+
+/// A map control over a real map core that records every mask it is sent
+/// (with its incarnation); Install starts the next incarnation (a Load).
+class MaskRecordingControl final : public IOccupancyMapControl {
+ public:
+  MaskRecordingControl() {
+    occupancy_map::Config config;
+    config.frame = frame_;
+    config.resolution_m = 0.05;
+    config.min_m = {-6.0, -6.0, -6.0};
+    config.max_m = {6.0, 6.0, 6.0};
+    config.max_nodes = 1U << 16U;
+    config.max_snapshots = 4U;
+    auto created = occupancy_map::Map::Create(config);
+    if (!std::holds_alternative<std::unique_ptr<occupancy_map::Map>>(created)) {
+      throw std::runtime_error("occupancy map refused its configuration");
+    }
+    map_ = std::move(std::get<std::unique_ptr<occupancy_map::Map>>(created));
+  }
+  struct Sent final {
+    std::uint64_t incarnation{};
+    std::uint64_t world_revision{};
+  };
+  /// The first mask sent for `world_revision` (waits up to 10 s).
+  [[nodiscard]] std::optional<Sent> WaitFor(const std::uint64_t world_revision) {
+    std::unique_lock lock(mutex_);
+    const auto found = [&]() -> std::optional<Sent> {
+      for (const auto &each : sent_)
+        if (each.world_revision == world_revision) return each;
+      return std::nullopt;
+    };
+    changed_.wait_for(lock, std::chrono::seconds(10), [&] { return found().has_value(); });
+    return found();
+  }
+  /// Whether a mask of `incarnation` is sent within 10 s.
+  [[nodiscard]] bool WaitForIncarnation(const std::uint64_t incarnation) {
+    std::unique_lock lock(mutex_);
+    return changed_.wait_for(lock, std::chrono::seconds(10), [&] {
+      return std::any_of(sent_.begin(), sent_.end(),
+                         [&](const auto &each) { return each.incarnation == incarnation; });
+    });
+  }
+
+  [[nodiscard]] OccupancyMapView Read() const noexcept override {
+    return OccupancyMapView{Incarnation(), map_->Read()};
+  }
+  [[nodiscard]] std::uint64_t Incarnation() const noexcept override {
+    return incarnation_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::size_t MaxSerializedBytes() const noexcept override { return 1U << 20U; }
+  [[nodiscard]] occupancy_map::SnapshotPin Empty() const noexcept override {
+    return map_->Empty();
+  }
+  [[nodiscard]] const std::string &Frame() const noexcept override { return frame_; }
+  [[nodiscard]] CheckedOccupancyMask CheckMask(
+      std::shared_ptr<const OccupancyMask> mask) const override {
+    return {std::move(mask), OccupancyMaskRefusal::kNone};
+  }
+  [[nodiscard]] OccupancyMaskRefusal SetMask(std::uint64_t incarnation,
+                                             CheckedOccupancyMask mask) override {
+    {
+      const std::lock_guard lock(mutex_);
+      sent_.push_back({incarnation, mask.mask ? mask.mask->world_revision : 0U});
+    }
+    changed_.notify_all();
+    return OccupancyMaskRefusal::kNone;
+  }
+  void SetMaskRequest(std::function<void()>) override {}
+  [[nodiscard]] bool MasksSceneObjects() const override { return false; }
+  std::uint64_t Clear() override { return 0U; }
+  [[nodiscard]] std::uint64_t AppliedClear() const override { return 0U; }
+  void Install() override { incarnation_.fetch_add(1U, std::memory_order_acq_rel); }
+  void AfterCommit() noexcept override {}
+  void Retire() override {}
+
+ private:
+  std::string frame_{"cell"};
+  std::unique_ptr<occupancy_map::Map> map_;
+  std::atomic<std::uint64_t> incarnation_{0U};
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::vector<Sent> sent_;
+};
+
+/// The cell's map as a Load hands it to projections: its control, source,
+/// authority, and a mask builder made from `projection` (every compiled
+/// frame published under its own name).
+struct LoadedMap final {
+  explicit LoadedMap(const SceneProjectionFixture &fixture)
+      : control(std::make_shared<MaskRecordingControl>()),
+        source_owner(control, {}),
+        authority(std::make_shared<OccupancyMaskAuthority>(
+            control, OccupancyMaskAuthority::Ports{[] { return std::int64_t{1'000}; },
+                                                   [] { return false; }})),
+        declaration{core::ControllableComponentId("occupancy"), source_owner.source()} {
+    for (const auto &body : fixture.projector->component_projection().component_bodies)
+      frames.emplace(body.frame_id, body.frame_id);
+  }
+  [[nodiscard]] std::shared_ptr<OccupancyMaskBuilder> Builder(
+      const RetainedPlannerSceneProjection &projection) const {
+    return std::make_shared<OccupancyMaskBuilder>(projection.collision_world_projector(), frames,
+                                                  false);
+  }
+  /// The designated projection's binding.
+  [[nodiscard]] ProjectionOccupancyMapBinding Duty(
+      const RetainedPlannerSceneProjection &projection) const {
+    return {declaration, authority, Builder(projection)};
+  }
+  /// Any other projection's binding: the body only.
+  [[nodiscard]] ProjectionOccupancyMapBinding BodyOnly() const { return {declaration, nullptr, nullptr}; }
+
+  std::shared_ptr<MaskRecordingControl> control;
+  OccupancyMapCollisionSourceOwner source_owner;
+  std::shared_ptr<OccupancyMaskAuthority> authority;
+  core::OccupancyMapDeclaration declaration;
+  PublishedFrames frames;
+};
+
+/// The projection's current world revision, built now if a change is
+/// pending (the planners' synchronous refresh).
+std::uint64_t current_world_revision(RetainedPlannerSceneProjection &projection) {
+  const auto inventory = projection.current_scene_snapshot_lease_inventory();
+  if (!inventory || !inventory->bundle.world) throw std::logic_error("projection has no world");
+  return inventory->bundle.world->revision.revision_id;
+}
+
+// OD-649 (SX DX-4834 (1)): the designated projection tags every world it
+// publishes with the incarnation its install sampled, never a later one. A
+// Load paused between the control's Install and the projections' install
+// (the control already in its next incarnation) publishes a scene change's
+// world with the old incarnation, which the map ignores as stale; the
+// install then stages the current world for the new one.
+TEST(RetainedProductCrossConsumer, AWorldPublishedBeforeItsProjectionsInstallKeepsTheOldIncarnation) {
+  SceneProjectionFixture fixture;
+  auto scene = make_lazy_scene(fixture.cell_id(), 2U, 10.0);
+  const auto projection = make_lazy_projection(fixture, scene);
+  LoadedMap map(fixture);
+
+  // Load 1, as the commit runs it: the control's Install, the designation,
+  // the install; after the locks, the builder's wake.
+  map.control->Install();
+  static_cast<void>(map.authority->Designate(projection->collision_build_wake()));
+  static_cast<void>(projection->InstallOccupancyMap(map.Duty(*projection)));
+  projection->AfterOccupancyMapInstall();
+  const auto first = current_world_revision(*projection);
+  const auto first_sent = map.control->WaitFor(first);
+  ASSERT_TRUE(first_sent.has_value());
+  EXPECT_EQ(first_sent->incarnation, 1U);
+
+  // Load 2 pauses after the control's Install; a scene change publishes.
+  map.control->Install();
+  scene = commit_observed_move(fixture, *projection, scene, 10.1);
+  const auto paused = current_world_revision(*projection);
+  ASSERT_GT(paused, first);
+  const auto paused_sent = map.control->WaitFor(paused);
+  ASSERT_TRUE(paused_sent.has_value());
+  EXPECT_EQ(paused_sent->incarnation, 1U);
+
+  // Its install: the current world's mask for incarnation 2.
+  static_cast<void>(projection->InstallOccupancyMap(map.Duty(*projection)));
+  projection->AfterOccupancyMapInstall();
+  EXPECT_TRUE(map.control->WaitForIncarnation(2U));
+}
+
+// OD-649 (SX DX-4834 (2)): a Load that moves the mask duty to another
+// projection, with no scene event after it, still sends that projection's
+// first mask. The registry (InstallOccupancyMapSet, replayed here in its
+// order: no projection-level registry harness exists) designates the new
+// builder before any install stages work, so a builder pass that runs
+// between its install and the post-lock wake (a scene change's) submits as
+// the designated builder instead of being ignored and losing the mask.
+TEST(RetainedProductCrossConsumer, AMovedMaskDutySendsItsFirstMaskWithoutAnotherSceneEvent) {
+  SceneProjectionFixture fixture;
+  const auto scene = make_lazy_scene(fixture.cell_id(), 2U, 10.0);
+  const auto first = make_lazy_projection(fixture, scene);
+  const auto second = make_lazy_projection(fixture, scene);
+  LoadedMap map(fixture);
+
+  map.control->Install();
+  static_cast<void>(map.authority->Designate(first->collision_build_wake()));
+  static_cast<void>(first->InstallOccupancyMap(map.Duty(*first)));
+  static_cast<void>(second->InstallOccupancyMap(map.BodyOnly()));
+  first->AfterOccupancyMapInstall();
+  second->AfterOccupancyMapInstall();
+  ASSERT_TRUE(map.control->WaitForIncarnation(1U));
+
+  // Load 2 moves the duty to `second`.
+  map.control->Install();
+  const auto displaced = map.authority->Designate(second->collision_build_wake());
+  EXPECT_EQ(displaced, first->collision_build_wake());
+  static_cast<void>(first->InstallOccupancyMap(map.BodyOnly()));
+  static_cast<void>(second->InstallOccupancyMap(map.Duty(*second)));
+  // A builder pass between the install and the post-lock wake.
+  second->AfterOccupancyMapInstall();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  first->AfterOccupancyMapInstall();
+  second->AfterOccupancyMapInstall();
+  EXPECT_TRUE(map.control->WaitForIncarnation(2U));
+}
+
 TEST(RetainedProductCrossConsumer,
-     CommitsLeaveTheCollisionWorldToItsNextConsumer) {
+     PlanningAndSnapshotConsumersUseTheLatestCommittedScene) {
   SceneProjectionFixture fixture;
   auto scene = make_lazy_scene(fixture.cell_id(), 2U, 10.0);
   const auto projection = make_lazy_projection(fixture, scene);
@@ -8557,14 +9287,14 @@ TEST(RetainedProductCrossConsumer,
   EXPECT_TRUE(projection->ProjectionHealth().healthy_for_target(
       fixture.revision(scene)));
 
-  // The first consumer builds once for all three commits.
+  // The worker can run between commits. Consumers still get the exact
+  // latest scene, irrespective of how much of the burst was coalesced.
   const auto built = projection->current_scene_snapshot_lease_inventory();
   ASSERT_TRUE(built.has_value());
   ASSERT_NE(built->bundle.world, nullptr);
   EXPECT_EQ(built->projection_binding.projection_revision,
             fixture.revision(scene));
-  EXPECT_EQ(built->bundle.world->revision.revision_id,
-            initial_world_revision + 1U);
+  EXPECT_GT(built->bundle.world->revision.revision_id, initial_world_revision);
   const auto observed = std::find_if(
       built->bundle.world->bodies.begin(), built->bundle.world->bodies.end(),
       [](const core::CollisionWorldBody &body) {
@@ -8580,7 +9310,7 @@ TEST(RetainedProductCrossConsumer,
   EXPECT_EQ(projection->snapshot(), built->bundle.world);
   const auto lease = projection->RetainCurrentProjection(
       core::ProjectionLeaseId("lazy.plan.after-build"));
-  ASSERT_TRUE(lease.ok()) << lease.error().message;
+  ASSERT_TRUE(lease.ok()) << core::ErrorJson(lease.error());
   EXPECT_EQ(lease.value().bundle.world, built->bundle.world);
   projection->ReleaseProjection(lease.value().projection_binding.projection_lease_id);
 
@@ -8588,47 +9318,86 @@ TEST(RetainedProductCrossConsumer,
   scene = commit_observed_move(fixture, *projection, scene, 10.4);
   const auto planned = projection->RetainCurrentProjection(
       core::ProjectionLeaseId("lazy.plan.after-change"));
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << core::ErrorJson(planned.error());
   EXPECT_EQ(planned.value().projection_binding.projection_revision,
             fixture.revision(scene));
   EXPECT_EQ(planned.value().bundle.world->revision.revision_id,
-            initial_world_revision + 2U);
+            built->bundle.world->revision.revision_id + 1U);
   projection->ReleaseProjection(planned.value().projection_binding.projection_lease_id);
 }
 
 TEST(RetainedProductCrossConsumer,
-     RuntimeMonitorReadKeepsThePreviousWorldUntilTheOffThreadBuild) {
+     CommitsWakeTheWorkerAndCoalesceWhileRuntimeKeepsItsPreviousWorld) {
   SceneProjectionFixture fixture;
   auto scene = make_lazy_scene(fixture.cell_id(), 2U, 10.0);
+  std::promise<core::RuntimeCollisionQueryBundlePtr> first_build;
+  std::promise<core::RuntimeCollisionQueryBundlePtr> follow_up_build;
+  auto first = first_build.get_future();
+  auto follow_up = follow_up_build.get_future();
+  std::size_t changed_builds = 0U;
   const auto projection = make_lazy_projection(fixture, scene);
   const auto before = projection->published_runtime_collision_query_bundle();
   ASSERT_NE(before, nullptr);
   ASSERT_NE(before->world, nullptr);
 
-  scene = commit_observed_move(fixture, *projection, scene, 10.5);
-  // The monitor read never projects: it returns the previous world and asks
-  // the build worker for the changed scene.
-  EXPECT_EQ(projection->published_runtime_collision_query_bundle(), before);
+  // Destroying the promise also releases the worker if a test assertion fails.
+  std::promise<void> release_first;
+  const auto slot = projection->register_runtime_collision_policy(
+      before, [&, before, release = release_first.get_future().share()](
+                  core::RuntimeCollisionQueryBundlePtr bundle) {
+        if (bundle == before) return bundle;
+        const auto build = ++changed_builds;
+        if (build == 1U) {
+          first_build.set_value(bundle);
+          release.wait();
+        } else if (build == 2U) {
+          follow_up_build.set_value(bundle);
+        }
+        return bundle;
+      });
+  ASSERT_NE(slot, nullptr);
 
-  auto latest = before;
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (latest == before && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    latest = projection->published_runtime_collision_query_bundle();
-  }
-  ASSERT_NE(latest, before) << "off-thread collision-world build never landed";
+  scene = commit_observed_move(fixture, *projection, scene, 10.1);
+  ASSERT_EQ(first.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+      << "the commit did not wake the worker before any consumer read";
+  const auto first_bundle = first.get();
+  ASSERT_NE(first_bundle, nullptr);
+  ASSERT_NE(first_bundle->world, nullptr);
+  ASSERT_TRUE(first_bundle->projection_revision.has_value());
+  EXPECT_EQ(*first_bundle->projection_revision, fixture.revision(scene));
+
+  // While the worker is preparing the runtime policy for the first change,
+  // the monitor still has the previous complete bundle and commits proceed.
+  EXPECT_EQ(slot->load(), before);
+  auto burst = std::async(std::launch::async, [&, next = scene]() mutable {
+    for (const double x_m : {10.2, 10.3, 10.4}) {
+      next = commit_observed_move(fixture, *projection, next, x_m);
+    }
+    return next;
+  });
+  const auto burst_status = burst.wait_for(std::chrono::seconds(10));
+  EXPECT_EQ(slot->load(), before);
+  release_first.set_value();
+  ASSERT_EQ(burst_status, std::future_status::ready)
+      << "commits waited for the pending runtime policy";
+  scene = burst.get();
+
+  ASSERT_EQ(follow_up.wait_for(std::chrono::seconds(10)),
+            std::future_status::ready);
+  const auto latest = follow_up.get();
+  ASSERT_NE(latest, nullptr);
+  ASSERT_NE(latest->world, nullptr);
   ASSERT_TRUE(latest->projection_revision.has_value());
   EXPECT_EQ(*latest->projection_revision, fixture.revision(scene));
-  EXPECT_EQ(latest->world->revision.revision_id,
+  EXPECT_EQ(first_bundle->world->revision.revision_id,
             before->world->revision.revision_id + 1U);
+  EXPECT_EQ(latest->world->revision.revision_id,
+            first_bundle->world->revision.revision_id + 1U);
   EXPECT_TRUE(latest->lookup_order_valid);
-
-  // No further change: later monitor reads keep the same world.
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
   EXPECT_EQ(projection->published_runtime_collision_query_bundle(), latest);
-  EXPECT_EQ(projection->current_scene_snapshot_lease_inventory()->bundle.world,
-            latest->world);
+  const auto inventory = projection->current_scene_snapshot_lease_inventory();
+  ASSERT_TRUE(inventory.has_value());
+  EXPECT_EQ(inventory->bundle.world, latest->world);
 }
 
 template <class Prepared>
@@ -8735,13 +9504,13 @@ TEST(RetainedProductConsumerTest,
       value.graph_revision,
       {}};
   const auto capture = resolver.ResolveProgramCapture(request);
-  ASSERT_TRUE(capture.ok()) << capture.error().message;
+  ASSERT_TRUE(capture.ok()) << core::ErrorJson(capture.error());
   ASSERT_TRUE(capture.value().table);
   ASSERT_TRUE(capture.value().binding);
   const auto target = resolver.ResolveBoundTarget(
       *fixture.authored_binding, {core::ControllableComponentId("device.io"), core::CommandTargetId("gpio")},
       core::CapabilityId("io.gpio.get_input"));
-  ASSERT_TRUE(target.ok()) << target.error().message;
+  ASSERT_TRUE(target.ok()) << core::ErrorJson(target.error());
   EXPECT_FALSE(target.value().control_binding());
   EXPECT_FALSE(target.value().control_domain());
   const auto selected = resolver.ResolveOperationTarget(
@@ -8776,7 +9545,7 @@ TEST(RetainedProductConsumerTest,
   {
     const auto capture = detail::ResolveSealedProgramCapture(
         request, fixture.program, fixture.authored_binding, *fixture.bundle);
-    ASSERT_TRUE(capture.ok()) << capture.error().message;
+    ASSERT_TRUE(capture.ok()) << core::ErrorJson(capture.error());
     ASSERT_TRUE(capture.value().table);
     ASSERT_TRUE(capture.value().binding);
     ASSERT_TRUE(capture.value().blackboard_key_declarations);
@@ -8829,7 +9598,7 @@ TEST(RetainedProductConsumerTest, PneumaticCaptureDeclaresTheBoundIoEffects) {
       binding.retained_bundle_id, binding.graph_revision, {}};
   const auto capture = detail::ResolveSealedProgramCapture(
       request, fixture.program, fixture.binding, *product.bundle);
-  ASSERT_TRUE(capture.ok()) << capture.error().message;
+  ASSERT_TRUE(capture.ok()) << core::ErrorJson(capture.error());
   const auto node = std::find_if(capture.value().table->nodes.begin(), capture.value().table->nodes.end(),
       [](const auto &row) { return row.instance_id.value() == "close_0"; });
   ASSERT_NE(node, capture.value().table->nodes.end());
@@ -8966,7 +9735,7 @@ TEST(RetainedProductConsumerTest, TargetResolutionUsesOnlyExactActivationCatalog
     return resolver.ResolveOperationTarget(binding->program_binding_id(), target);
   };
   const auto accepted = resolve(valid.path());
-  ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+  ASSERT_TRUE(accepted.ok()) << core::ErrorJson(accepted.error());
   EXPECT_EQ(accepted.value().target, target);
   for (const auto *root : {&missing, &mismatch}) {
     const auto rejected = resolve(root->path());
@@ -9041,6 +9810,10 @@ TEST(RetainedProductConsumerTest, ToolTcpMoveIsOwnerStampedThroughTheRealPlanner
       std::nullopt, core::CapabilityId("execution.trajectory.execute"));
   ProductBackedRuntimeParticipantResolver resolver(package.path(), product.bundle, model_map,
                                                    {physical}, {}, artifacts.path());
+  // The next publication's composition: a resolver of its own, which has
+  // verified nothing yet (made while the files are there).
+  ProductBackedRuntimeParticipantResolver next_publication(
+      package.path(), product.bundle, model_map, {physical}, {}, artifacts.path());
   const auto scene = make_projection_runtime_shadow_snapshot(bundle.value().cell_graph.cell_id);
   auto operation =
       make_motion_operation(physical, scene.shared()->revision);
@@ -9055,7 +9828,7 @@ TEST(RetainedProductConsumerTest, ToolTcpMoveIsOwnerStampedThroughTheRealPlanner
       core::TcpEntryReferenceDTO{{tool_id, core::CommandTargetId("gripper")},
                                  {tool_id, core::FrameRoleId("tcp")}};
   const auto resolved = resolver.ResolveExecutionParticipant(operation, 0U);
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << core::ErrorJson(resolved.error());
   const auto &selected = resolved.value().binding.value();
   EXPECT_EQ(selected.controllable_component_id, arm_id);
   ASSERT_TRUE(selected.motion_endpoint);
@@ -9082,17 +9855,17 @@ TEST(RetainedProductConsumerTest, ToolTcpMoveIsOwnerStampedThroughTheRealPlanner
       [&](const auto &robot) -> std::optional<ActiveTcp> {
         return robot == arm_id ? std::optional(active) : std::nullopt;
       });
-  ASSERT_TRUE(arm_holder.ok()) << arm_holder.error().message;
+  ASSERT_TRUE(arm_holder.ok()) << core::ErrorJson(arm_holder.error());
   EXPECT_EQ(arm_holder.value(), motion_endpoint.frame.reference);
   EXPECT_EQ(arm_holder.value().component_id, tool_id);
   // OD-234: a holder of the held run's Binding resolves from that run's
-  // capture; without a held run (or for another Binding) the Binding is
-  // read and verified on every call, as before.
+  // capture; without a held run this composition answers from the Binding it
+  // verified (OD-640: verified once per publication).
   const auto capture = resolver.ResolveProgramCapture(
       {core::CellAdmissionClaimGeneration(1U), core::ProgramRunNumber(1U),
        compiled->value().program_revision, compiled->program_binding_id(),
        compiled->value().retained_bundle_id, compiled->value().graph_revision, {}});
-  ASSERT_TRUE(capture.ok()) << capture.error().message;
+  ASSERT_TRUE(capture.ok()) << core::ErrorJson(capture.error());
   const auto &held_run = capture.value().resolution_context;
   ASSERT_TRUE(held_run);
   const auto attach = [&](const core::ProgramRunResolutionContext &context) {
@@ -9111,7 +9884,7 @@ TEST(RetainedProductConsumerTest, ToolTcpMoveIsOwnerStampedThroughTheRealPlanner
                                      ? held_run : core::ProgramRunResolutionContext{});
       sample = std::chrono::duration<double, std::milli>(
                    std::chrono::steady_clock::now() - begun).count();
-      ASSERT_TRUE(result.ok()) << result.error().message;
+      ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
       EXPECT_EQ(result.value(), motion_endpoint.frame.reference);
     }
     std::cout << "{\"resolve_attach_active_tcp\":\"" << label << "\",\"ms\":[" << ms[0]
@@ -9119,12 +9892,21 @@ TEST(RetainedProductConsumerTest, ToolTcpMoveIsOwnerStampedThroughTheRealPlanner
   }
   const auto bindings_dir = artifacts.path() / "program-bindings";
   std::filesystem::rename(bindings_dir, artifacts.path() / "program-bindings.hidden");
-  const auto absent = attach({});
+  const auto verified = attach({});
   const auto held = attach(held_run);
+  // The next publication's composition verifies the Binding again and finds
+  // no files.
+  const auto absent = next_publication.ResolveAttachActiveTcp(
+      compiled->program_binding_id(), {arm_id, core::CommandTargetId("arm")},
+      [&](const auto &robot) -> std::optional<ActiveTcp> {
+        return robot == arm_id ? std::optional(active) : std::nullopt;
+      });
   std::filesystem::rename(artifacts.path() / "program-bindings.hidden", bindings_dir);
+  ASSERT_TRUE(verified.ok()) << core::ErrorJson(verified.error());
+  EXPECT_EQ(verified.value(), motion_endpoint.frame.reference);
   ASSERT_FALSE(absent.ok());
   EXPECT_EQ(absent.error().code, "attach_holder_unavailable");
-  ASSERT_TRUE(held.ok()) << held.error().message;
+  ASSERT_TRUE(held.ok()) << core::ErrorJson(held.error());
   EXPECT_EQ(held.value(), motion_endpoint.frame.reference);
   const auto &endpoint = selected.motion_endpoint->frame;
   // The Kernel's TCP stamp: the endpoint frame under its owner.
@@ -9197,8 +9979,8 @@ TEST(RetainedProductConsumerTest, ToolTcpMoveIsOwnerStampedThroughTheRealPlanner
     value.tcp_frame = tcp_frame;
     return value;
   };
-  const auto planned = planner->plan(request(tool_tcp));
-  ASSERT_TRUE(planned.trajectory) << (planned.error ? planned.error->message : "");
+  const auto planned = planner->plan(request(tool_tcp), {});
+  ASSERT_TRUE(planned.trajectory) << (planned.error ? core::ErrorJson(*planned.error) : "");
   EXPECT_FALSE(planned.trajectory->waypoints.empty());
 
   // The moving arm's spelling of the gripper's TCP, and a frame outside the
@@ -9210,10 +9992,12 @@ TEST(RetainedProductConsumerTest, ToolTcpMoveIsOwnerStampedThroughTheRealPlanner
       tool_id, endpoint.model_instance_id, core::FrameRoleId("b7_not_in_inventory"),
       endpoint.compiled_frame_name, endpoint.model_revision};
   for (const auto &frame : {arm_spelled, outside}) {
-    const auto refused = planner->plan(request(frame));
+    const auto refused = planner->plan(request(frame), {});
     EXPECT_FALSE(refused.trajectory);
     ASSERT_TRUE(refused.error.has_value());
-    EXPECT_EQ(refused.error->details.at("reason"), "native_planner_participant_binding_mismatch");
+    EXPECT_TRUE(core::HasReason(
+        *refused.error,
+        core::ErrorReason::native_planner_participant_binding_mismatch));
   }
 }
 
@@ -9280,6 +10064,10 @@ TEST(RetainedProductConsumerTest, HeldRunResolvesFromTheProgramVerifiedAtCapture
       std::nullopt, core::CapabilityId("execution.trajectory.execute"));
   ProductBackedRuntimeParticipantResolver resolver(package.path(), product.bundle, model_map,
                                                    {physical}, {}, artifacts.path());
+  // The next publication's composition: a resolver of its own, which has
+  // verified nothing yet (made while the files are there).
+  ProductBackedRuntimeParticipantResolver next_publication(
+      package.path(), product.bundle, model_map, {physical}, {}, artifacts.path());
   const auto &value = compiled->value();
   const core::ProgramRunExecutionCaptureDTO request{
       core::CellAdmissionClaimGeneration(1U), core::ProgramRunNumber(9131U),
@@ -9296,14 +10084,14 @@ TEST(RetainedProductConsumerTest, HeldRunResolvesFromTheProgramVerifiedAtCapture
       core::TcpEntryReferenceDTO{{tool_id, core::CommandTargetId("gripper")},
                                  {tool_id, core::FrameRoleId("tcp")}};
   const auto read_from_disk = resolver.ResolveExecutionParticipant(operation, 0U);
-  ASSERT_TRUE(read_from_disk.ok()) << read_from_disk.error().message;
+  ASSERT_TRUE(read_from_disk.ok()) << core::ErrorJson(read_from_disk.error());
 
   // The capture carries the copy as its resolution context; the Kernel keeps
   // the capture for the run and hands the context back for the run's work.
   std::optional<core::ProgramRunExecutionCaptureDTO> held;
   {
     auto captured = resolver.ResolveProgramCapture(request);
-    ASSERT_TRUE(captured.ok()) << captured.error().message;
+    ASSERT_TRUE(captured.ok()) << core::ErrorJson(captured.error());
     held = std::move(captured.value());
   }
   ASSERT_TRUE(held->binding);
@@ -9318,22 +10106,30 @@ TEST(RetainedProductConsumerTest, HeldRunResolvesFromTheProgramVerifiedAtCapture
   // and so does its operation query.
   const auto &context = held->resolution_context;
   const auto from_copy = resolver.ResolveExecutionParticipant(operation, 0U, context);
-  ASSERT_TRUE(from_copy.ok()) << from_copy.error().message;
+  ASSERT_TRUE(from_copy.ok()) << core::ErrorJson(from_copy.error());
   EXPECT_EQ(from_copy.value().binding.value(), read_from_disk.value().binding.value());
   EXPECT_EQ(from_copy.value().motion_endpoint_owner, read_from_disk.value().motion_endpoint_owner);
   const auto recomposed = resolver.WithComposedParticipants({physical});
   const auto recomposed_copy = recomposed->ResolveExecutionParticipant(operation, 0U, context);
-  ASSERT_TRUE(recomposed_copy.ok()) << recomposed_copy.error().message;
+  ASSERT_TRUE(recomposed_copy.ok()) << core::ErrorJson(recomposed_copy.error());
   EXPECT_EQ(recomposed_copy.value().binding.value(), read_from_disk.value().binding.value());
   const auto queried =
       resolver.ResolveOperationTarget(value.program_binding_id, arm_target, context);
-  ASSERT_TRUE(queried.ok()) << queried.error().message;
+  ASSERT_TRUE(queried.ok()) << core::ErrorJson(queried.error());
   EXPECT_EQ(queried.value().target, arm_target);
 
-  // No context, or a context that is not exactly the request's Binding and
-  // Program, takes the full path and finds no files.
-  EXPECT_FALSE(resolver.ResolveExecutionParticipant(operation, 0U).ok());
-  EXPECT_FALSE(resolver.ResolveOperationTarget(value.program_binding_id, arm_target).ok());
+  // Without a context, this composition answers from the Binding and Program
+  // it verified (OD-640: verified once per publication); the next
+  // publication's composition verifies them again and finds no files.
+  const auto held_by_resolver = resolver.ResolveExecutionParticipant(operation, 0U);
+  ASSERT_TRUE(held_by_resolver.ok()) << core::ErrorJson(held_by_resolver.error());
+  EXPECT_EQ(held_by_resolver.value().binding.value(), read_from_disk.value().binding.value());
+  EXPECT_TRUE(resolver.ResolveOperationTarget(value.program_binding_id, arm_target).ok());
+  EXPECT_FALSE(next_publication.ResolveExecutionParticipant(operation, 0U).ok());
+  EXPECT_FALSE(
+      next_publication.ResolveOperationTarget(value.program_binding_id, arm_target).ok());
+  // A context that is not exactly the request's Binding and Program takes
+  // the full path; other identities than the verified ones find no files.
   auto other_binding = operation;
   other_binding.program_binding_id = core::ProgramBindingId("held.run.other.binding");
   auto other_revision = operation;
@@ -9345,24 +10141,27 @@ TEST(RetainedProductConsumerTest, HeldRunResolvesFromTheProgramVerifiedAtCapture
                                            arm_target, context)
                    .ok());
 
-  // Run end: the Kernel drops the capture and the copy goes with it.
+  // Run end: the Kernel drops the capture and the run's copy goes with it;
+  // the Binding stays as this composition's verified one (OD-640).
   held.reset();
-  EXPECT_TRUE(binding_lifetime.expired());
+  EXPECT_FALSE(binding_lifetime.expired());
   EXPECT_TRUE(context_lifetime.expired());
 
-  // The next run is captured afresh: the change on disk is noticed there.
+  // The next run of this composition is captured from what it verified;
+  // the next publication's composition notices the change on disk.
   auto next = request;
   next.claim_generation = core::CellAdmissionClaimGeneration(2U);
   next.program_run_id = core::ProgramRunNumber(9132U);
-  EXPECT_FALSE(resolver.ResolveProgramCapture(next).ok());
+  EXPECT_TRUE(resolver.ResolveProgramCapture(next).ok());
+  EXPECT_FALSE(next_publication.ResolveProgramCapture(next).ok());
   restore_published();
-  const auto second = resolver.ResolveProgramCapture(next);
-  ASSERT_TRUE(second.ok()) << second.error().message;
+  const auto second = next_publication.ResolveProgramCapture(next);
+  ASSERT_TRUE(second.ok()) << core::ErrorJson(second.error());
   ASSERT_TRUE(second.value().resolution_context);
   hide_published();
   auto next_operation = operation;
   next_operation.program_run_id = next.program_run_id;
-  EXPECT_TRUE(resolver
+  EXPECT_TRUE(next_publication
                   .ResolveExecutionParticipant(next_operation, 0U,
                                                second.value().resolution_context)
                   .ok());
@@ -9388,8 +10187,8 @@ TEST(RetainedProductConsumerTest,
   const auto direct = detail::ResolveSealedProgramCapture(
       request, fixture.program, fixture.authored_binding, *fixture.bundle);
   const auto delegated = resolver.ResolveProgramCapture(request);
-  ASSERT_TRUE(direct.ok()) << direct.error().message;
-  ASSERT_TRUE(delegated.ok()) << delegated.error().message;
+  ASSERT_TRUE(direct.ok()) << core::ErrorJson(direct.error());
+  ASSERT_TRUE(delegated.ok()) << core::ErrorJson(delegated.error());
   EXPECT_EQ(*direct.value().table, *delegated.value().table);
   EXPECT_EQ(*direct.value().binding, *delegated.value().binding);
   EXPECT_EQ(*direct.value().blackboard_key_declarations,
@@ -9415,39 +10214,53 @@ TEST(RetainedProductConsumerTest,
     ASSERT_FALSE(pure.ok());
     ASSERT_FALSE(loaded.ok());
     EXPECT_EQ(pure.error().code, loaded.error().code);
-    EXPECT_EQ(pure.error().message, loaded.error().message);
+    EXPECT_EQ(core::ErrorJson(pure.error()), core::ErrorJson(loaded.error()));
     EXPECT_EQ(pure.error().details, loaded.error().details);
-    EXPECT_EQ(pure.error().details.at("reason"),
-              "program_capture_product_mismatch");
+    EXPECT_TRUE(core::HasReason(pure.error(), core::ErrorReason::program_capture_product_mismatch));
   }
   auto foreign = request;
   foreign.graph_revision = core::GraphRevision("foreign.graph");
   const auto bad_product = detail::ResolveSealedProgramCapture(
       foreign, fixture.program, fixture.authored_binding, *fixture.bundle);
   ASSERT_FALSE(bad_product.ok());
-  EXPECT_EQ(bad_product.error().details.at("reason"),
-            "program_capture_product_mismatch");
+  EXPECT_TRUE(core::HasReason(bad_product.error(), core::ErrorReason::program_capture_product_mismatch));
   auto wrong_binding = request;
   wrong_binding.program_binding_id = core::ProgramBindingId("foreign.binding");
   const auto bad_binding = detail::ResolveSealedProgramCapture(
       wrong_binding, fixture.program, fixture.authored_binding,
       *fixture.bundle);
   ASSERT_FALSE(bad_binding.ok());
-  EXPECT_EQ(bad_binding.error().details.at("reason"),
-            "program_capture_binding_unavailable");
+  EXPECT_TRUE(core::HasReason(bad_binding.error(), core::ErrorReason::program_capture_binding_unavailable));
   const auto missing_binding = detail::ResolveSealedProgramCapture(
       request, fixture.program, nullptr, *fixture.bundle);
   ASSERT_FALSE(missing_binding.ok());
-  EXPECT_EQ(missing_binding.error().details.at("reason"),
-            "program_capture_binding_unavailable");
+  EXPECT_TRUE(core::HasReason(missing_binding.error(), core::ErrorReason::program_capture_binding_unavailable));
   const auto missing_program = detail::ResolveSealedProgramCapture(
       request, nullptr, fixture.authored_binding, *fixture.bundle);
   ASSERT_FALSE(missing_program.ok());
-  EXPECT_EQ(missing_program.error().details.at("reason"),
-            "program_capture_source_unavailable");
+  EXPECT_TRUE(core::HasReason(missing_program.error(), core::ErrorReason::program_capture_source_unavailable));
 }
 
 } // namespace io_resolver_tests
+
+// OD-625: the host gives every cell with standalone component views a
+// product-backed resolver. A cell of lane-free components alone has no
+// control domain and no physical participant: like an I/O-only cell it is a
+// cell without a robot controller, so the resolver accepts it, and composing
+// its (empty) participant set keeps it.
+TEST(RetainedProductCrossConsumer, LaneFreeCellHasAResolverWithoutPhysicalParticipants) {
+  ScopedTemporaryRoot temporary;
+  const auto product = deployment::test::MaterializeLaneFreeDataExchangeCell();
+  ASSERT_TRUE(product.bundle);
+  ASSERT_TRUE(product.model_map);
+  ASSERT_TRUE(product.bundle->value().cell_graph.control_domains.empty());
+  std::shared_ptr<ProductBackedRuntimeParticipantResolver> resolver;
+  ASSERT_NO_THROW(resolver = std::make_shared<ProductBackedRuntimeParticipantResolver>(
+                      temporary.path(), product.bundle, *product.model_map,
+                      std::vector<core::RuntimeParticipantBinding>{},
+                      std::vector<core::ProgramBindingId>{}));
+  EXPECT_NO_THROW((void)resolver->WithComposedParticipants({}));
+}
 
 } // namespace
 } // namespace manyforge::roboplan_backend

@@ -4,6 +4,7 @@ import { act } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { ApiError } from '../api/client';
 import type { IoSignalBinding, IoSignalReading } from '../api/parsers/ioSignals';
 import {
   ioSignalBindingsAt,
@@ -35,7 +36,8 @@ const api = vi.hoisted(() => ({
   getWorkspace: vi.fn(),
 }));
 
-vi.mock('../api/client', () => ({
+vi.mock('../api/client', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../api/client')>(),
   api: {
     execution: { readIoSignal: api.readIoSignal, setMockIoInput: api.setMockIoInput },
     io: { setOutput: api.setOutput },
@@ -203,8 +205,9 @@ describe('ToolIoPanelView', () => {
     expect(outcome({ value: false, sending: false, result: { outcome: 'unknown' }, error: null }))
       .toContain('Write off: no response, the outcome is unknown. It is not resent.');
     expect(outcome({ value: true, sending: false, error: null,
-      result: { outcome: 'failed', error: { code: 'not_a_catalog_code', message: 'refused by the device' } } }))
-      .toContain('Write on failed: refused by the device');
+      result: { outcome: 'failed', error: { code: 'not_a_catalog_code', details: {}, producer: 'execution_host',
+        external_text: { text: 'refused by the device', cut: false } } } }))
+      .toContain('Write on failed: not_a_catalog_code · &quot;refused by the device&quot;');
     expect(outcome({ value: true, sending: false, result: null, error: 'Cell latched' }))
       .toContain('data-io-write="refused">Cell latched');
     expect(outcome({ value: true, sending: true, result: null, error: null }))
@@ -277,7 +280,8 @@ describe('ToolIoPanel', () => {
           row('valve', 'output', { profile: 'ros_bool', topic: '/valve' }, {}),
         ] } }] } },
       },
-      managerApplied: { deploymentRevision: REVISION },
+      laneReadiness: {},
+      managerApplied: { lanes: [], deploymentRevision: REVISION },
       binding,
     });
     const { host, find } = reactPropsHost();
@@ -301,6 +305,21 @@ describe('ToolIoPanel', () => {
       await act(async () => { write.onClick?.(); });
       expect(api.setOutput).toHaveBeenCalledExactlyOnceWith('station/valve', true);
       expect(find((props) => props['data-io-write'] === 'unknown')).toBeTruthy();
+    } finally {
+      await act(() => root.unmount());
+    }
+  });
+
+  it('presents a refused write from its typed error, not the carried sentence', async () => {
+    api.setOutput.mockRejectedValue(new ApiError('carried sentence', 409, {
+      detail: { code: 'cell_latched', reason: null, details: {}, producer: 'execution_host' },
+    }));
+    const { root, find } = await mount(cell);
+    try {
+      await act(async () => { find((props) => props['aria-label'] === 'Write valve on').onClick?.(); });
+      const refused = find((props) => props['data-io-write'] === 'refused');
+      expect(JSON.stringify(refused.children)).toContain('Cell latched: a component needs attention');
+      expect(JSON.stringify(refused.children)).not.toContain('carried sentence');
     } finally {
       await act(() => root.unmount());
     }
@@ -346,7 +365,8 @@ describe('ToolIoPanel on a shipped Mock example', () => {
   async function mount(document: Record<string, JsonValue>, bindings: IoSignalBinding[]) {
     api.getWorkspace.mockResolvedValue({
       draft: { deploymentRevision: null, document },
-      managerApplied: { deploymentRevision: REVISION },
+      laneReadiness: {},
+      managerApplied: { lanes: [], deploymentRevision: REVISION },
       runAdmission: { ready: true, reason: null },
       binding: null,
     });
@@ -404,7 +424,7 @@ describe('ToolIoPanel on a shipped Mock example', () => {
 describe('parseIoSignalResponse', () => {
   const selector = { programBindingId: BINDING_ID, componentId: 'station', signalName: 'part_present' };
   const response = (value: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
-    api_version: 'manyforge.execution_command_response.v7', ok: true, command: 'query_target',
+    api_version: 'manyforge.execution_command_response.v8', ok: true, command: 'query_target',
     target_observation: {
       schema_version: 'manyforge.target_observation.v3', program_binding_id: BINDING_ID,
       signal: { component_id: 'station', signal_name: 'part_present' }, kind: 'io_signal',
@@ -473,7 +493,7 @@ describe('parseMockIoInputReceipt', () => {
     receipt_age_ns: 0, error: null };
   const cursor = { catalog_generation: '1', source_id: 'station_mock', record_sequence: '10' };
   const body = (value: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
-    api_version: 'manyforge.execution_command_response.v7', ok: true, command: 'set_mock_io_input',
+    api_version: 'manyforge.execution_command_response.v8', ok: true, command: 'set_mock_io_input',
     target_observation: {
       schema_version: 'manyforge.target_observation.v3', program_binding_id: BINDING_ID,
       signal: { component_id: 'station', signal_name: 'part_present' }, kind: 'io_signal', evaluated_at_ns: 5000, value,
@@ -497,7 +517,7 @@ describe('parseMockIoInputReceipt', () => {
 
   it('carries an ingress failure as a publication error', () => {
     expect(parseMockIoInputReceipt(body(unavailable, {
-      published_cursor: null, publication_error: { code: 'io_ingress_failed', message: 'full', details: {} },
+      published_cursor: null, publication_error: { code: 'io_ingress_failed', reason: null, details: {}, producer: 'execution_host', message: 'full' },
     }), selector, true).publicationError).toEqual({ code: 'io_ingress_failed', message: 'full' });
   });
 
@@ -511,7 +531,7 @@ describe('parseMockIoInputReceipt', () => {
     ['a retired owner epoch member', body(fresh, { published_cursor: { ...cursor, owner_epoch: 'owner.1' } })],
     ['another source', body(fresh, { published_cursor: { ...cursor, source_id: 'other' } })],
     ['an extra cursor field', body(fresh, { published_cursor: { ...cursor, source_epoch: '3' } })],
-    ['a cursor with an error', body(fresh, { publication_error: { code: 'x', message: 'y' } })],
+    ['a cursor with an error', body(fresh, { publication_error: { code: 'x', reason: null, details: {}, producer: 'p', message: 'y' } })],
     ['a null error', body(unavailable, { published_cursor: null, publication_error: null })],
     ['an unknown field', body(fresh, { delivered: true })],
     ['the query command', { ...body(fresh), command: 'query_target' }],
@@ -558,11 +578,11 @@ describe('execution targets io_signal_bindings', () => {
     schema_version: 'manyforge.execution_identity.v3',
   };
   const targets = (extra: Record<string, unknown>) => ({
-    api_version: 'manyforge.execution_command_response.v7', command: 'targets', ok: true, identity,
+    api_version: 'manyforge.execution_command_response.v8', command: 'targets', ok: true, identity,
     targets: { components: [], schema_version: 'manyforge.execution_targets.v5', ...extra },
   });
   const control = {
-    api_version: 'manyforge.execution_command_response.v7', command: 'control_state', ok: true, identity,
+    api_version: 'manyforge.execution_command_response.v8', command: 'control_state', ok: true, identity,
     control_state: {
       cell_stop_action: { available: true, last_event_id: null, last_completed: null,
         unavailable_reason: null },

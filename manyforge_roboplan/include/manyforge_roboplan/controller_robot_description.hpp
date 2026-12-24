@@ -38,8 +38,8 @@ struct MockGripperBinding final {
   /// for a gripper that is not model-backed.
   std::optional<std::string> source_joint_name;
   /// The retained model projection of that joint at activation (as the native
-  /// lane seeds its gripper state from the retained model). Required exactly
-  /// when the binding is model-backed.
+  /// lane seeds its gripper state from the retained model). Absent for
+  /// hardware that reports measured state.
   std::optional<double> projected_initial_position;
 };
 
@@ -59,9 +59,9 @@ struct Ros2ControlLane final {
   /// `initial_value`, paired by order (Mock, simulators). Empty for hardware
   /// that reports measured state (Real).
   std::vector<double> initial_joint_positions_rad;
-  /// A tool's commanded, model-backed gripper joint; seeded exactly when its
-  /// projected position is present.
-  std::optional<MockGripperBinding> gripper;
+  /// A tool's commanded, model-backed gripper joints in target order. Each
+  /// owns a distinct commandable joint, seeded when its projection is present.
+  std::vector<MockGripperBinding> grippers;
 };
 
 /// The ParallelGripperCommand bridge an Isaac tool (gripper-only) component runs in
@@ -80,7 +80,7 @@ struct ControllerRobotDescriptionRequest final {
   /// Exact ManyForge model URDF text from the resolved model bundle.
   std::string_view model_urdf;
   /// Ordered arm joints from the retained binding (never inferred). Empty
-  /// only for a tool with a genuine model-backed gripper.
+  /// only for a tool with genuine model-backed gripper joints.
   std::vector<std::string> arm_joint_names;
   Ros2ControlLane lane;
 };

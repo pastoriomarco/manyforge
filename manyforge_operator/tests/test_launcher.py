@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import errno
 import json
 import os
@@ -10,6 +11,7 @@ import socket
 import threading
 import subprocess
 import sys
+from urllib.error import URLError
 
 from fastapi.testclient import TestClient
 import pytest
@@ -153,9 +155,7 @@ def test_native_commands_start_only_the_manager_with_the_ordered_process_list(
     assert runner[runner.index("--manager-liveness-socket") + 1] == expected_liveness
     assert runner[runner.index("--cell-id") + 1] == config.cell_id
     # Running state is per start; saved data and History are kept.
-    assert runner[runner.index("--cycle-journal-path") + 1] == str(
-        config.instance_root / "current/program-cycle.sqlite3"
-    )
+    assert "--cycle-journal-path" not in runner  # OD-498 (b): no cycle journal
     assert runner[runner.index("--persistent-key-register-directory") + 1] == str(
         config.instance_root / "data/program-runner"
     )
@@ -221,7 +221,7 @@ def test_native_commands_pass_the_disk_floor_margin_and_record_folders(tmp_path:
     assert headless[headless.index("--historian-directory") + 1] == str(config.instance_root / "history")
     assert headless[headless.index("--execution-run-root") + 1] == str(
         config.instance_root / "current/execution-run")
-    raised = replace(config, disk_limits=run_session.DiskLimits(10, 10_000_000_000, 2_000_000_000))
+    raised = replace(config, disk_limits=run_session.DiskLimits(10_000_000_000, 2_000_000_000))
     headless = _unwrapped(native_commands(raised)[1][0])
     assert headless[headless.index("--disk-free-floor-bytes") + 1] == "12000000000"
 
@@ -543,18 +543,26 @@ def test_an_application_process_exit_ends_the_start_with_a_typed_failure(
     assert "status 72" in raised.value.status.last_failure.detail
 
 
+@pytest.mark.parametrize(("ended_by", "process"), [
+    ("process_exit", {"role": "headless", "pid": 77, "exit_status": None, "signal": 11,
+                      "core_dumped": False}),
+    # OD-518: a lost host event stream names the execution host's exit its
+    # stop reaped.
+    ("execution_host_stream_lost", {"role": "execution_host", "pid": 78, "exit_status": None,
+                                    "signal": 9, "core_dumped": False}),
+])
 def test_the_run_end_records_the_managers_application_end_and_signal(
-    tmp_path: Path, configuration_factory, monkeypatch, journald
+    tmp_path: Path, configuration_factory, monkeypatch, journald, ended_by, process
 ):
     config, launcher, _spawned = _resident_launcher(
         tmp_path, configuration_factory(), monkeypatch, [_Manager(-6), _Manager(0)]
     )
     end = {
-        "schema_version": "manyforge.application_end.v1",
-        "ended_by": "process_exit",
-        "process": {"role": "headless", "pid": 77, "exit_status": None, "signal": 11,
-                    "core_dumped": False},
+        "schema_version": "manyforge.application_end.v2",
+        "ended_by": ended_by,
+        "process": process,
         "ended_at_wall": "2026-11-24T10:15:30.123Z",
+        "history_delivery": None,
     }
     original_wait = launcher._wait_on_manager
 
@@ -573,9 +581,18 @@ def test_the_run_end_records_the_managers_application_end_and_signal(
     monkeypatch.setattr(launcher, "_wait_on_manager", original_wait)
     launcher.start()
     report = json.loads((config.current_root / "session.json").read_text(encoding="utf-8"))["previous_session"]
-    assert report["schema_version"] == "manyforge.workbench_previous_session.v4"
-    assert report["application_end"] == end
-    assert report["started_at_wall"] == first_run["started_at_wall"]
+    assert report["schema_version"] == "manyforge.workbench_previous_session.v5"
+    # The report carries the times as decimal-string UTC nanoseconds; the files keep text.
+    assert report["application_end"] == {
+        **{name: member for name, member in end.items() if name != "ended_at_wall"},
+        "ended_at_utc_ns": "1795515330123000000",
+    }
+    started = datetime.fromisoformat(first_run["started_at_wall"])
+    assert report["started_at_utc_ns"] == str(
+        (started - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1) * 1000
+    )
+    assert type(report["reported_at_utc_ns"]) is str
+    assert "started_at_wall" not in report and "reported_at_wall" not in report
 
 
 def test_a_session_of_an_older_build_is_reported_as_archived_at_the_upgrade(
@@ -598,12 +615,9 @@ def test_a_session_of_an_older_build_is_reported_as_archived_at_the_upgrade(
             f"previous-runs/{report['session_id']} at the upgrade.") in report["message"]
 
 
-def test_native_python_processes_start_with_faulthandler_and_motion_traces_below_the_run(
-    tmp_path: Path, journald, monkeypatch
-):
-    monkeypatch.delenv("MANYFORGE_MOTION_TRACE_DIR", raising=False)
+def test_native_python_processes_start_with_faulthandler(tmp_path: Path, journald):
     config = _config(tmp_path)
-    manager, processes = native_commands(config)
+    _, processes = native_commands(config)
     # The Python processes; the Program engine is C++ (S2.5, OD-416).
     modules = {"headless": "manyforge_headless_api", "composer": "manyforge_composer",
                "model": "manyforge_model_receiver"}
@@ -615,12 +629,6 @@ def test_native_python_processes_start_with_faulthandler_and_motion_traces_below
             continue
         argv = _unwrapped(process)
         assert argv[1:5] == ("-X", "faulthandler", "-m", modules[process.role])
-    # The execution host writes the traces and Headless reads them: both
-    # inherit the Manager's environment.
-    assert manager.environment["MANYFORGE_MOTION_TRACE_DIR"] == str(
-        config.current_root / "motion-traces")
-    monkeypatch.setenv("MANYFORGE_MOTION_TRACE_DIR", "")
-    assert native_commands(config)[0].environment["MANYFORGE_MOTION_TRACE_DIR"] == ""
 
 
 def test_the_launcher_starts_the_manager_with_core_dumps_off(tmp_path: Path):
@@ -1108,12 +1116,17 @@ def test_readiness_uses_local_bind_addresses_for_publicly_advertised_stack(
 
     def response(url: str):
         urls.append(url)
-        return {"status": "ready", "headless_projection_ready": True, "owner_id": "owner"}
+        return {"status": "ready", "headless_projection_ready": True, "owner_id": "owner",
+                "application_start_id": "0123456789abcdef"}
+
+    starts: list[str] = []
+
+    def runner_health(application_start_id: str):
+        starts.append(application_start_id)
+        return {"started": True, "closed": False, "owner_id": "program"}
 
     launcher._response = response
-    launcher._program_runner_health = lambda: {
-        "started": True, "closed": False, "owner_id": "program"
-    }
+    launcher._program_runner_health = runner_health
     ready, rows, reason = launcher._readiness(configuration_factory())
 
     assert ready is True
@@ -1124,6 +1137,30 @@ def test_readiness_uses_local_bind_addresses_for_publicly_advertised_stack(
         "http://127.0.0.1:9010/api/health",
         "http://127.0.0.1:9000/api/health",
     ]
+    # OD-516 (1): the runner's Hello names the start Headless reported.
+    assert starts == ["0123456789abcdef"]
+
+
+def test_readiness_probes_the_program_runner_only_after_headless_answered(
+    tmp_path: Path, configuration_factory
+):
+    launcher = NativeLauncher(_config(tmp_path))
+
+    def response(url: str):
+        if url.endswith(":9010/api/health"):
+            raise URLError("connection refused")
+        return {"status": "ready"}
+
+    def runner_health(application_start_id: str):
+        raise AssertionError("the runner is probed before Headless answered")
+
+    launcher._response = response
+    launcher._program_runner_health = runner_health
+    ready, rows, reason = launcher._readiness(configuration_factory())
+
+    assert ready is False
+    assert [row.state.value for row in rows] == ["unavailable", "unavailable", "ready"]
+    assert rows[1].reason_code == "owner_unavailable"
 
 
 def test_readiness_reads_the_program_runner_over_its_command_socket(tmp_path: Path):
@@ -1133,27 +1170,29 @@ def test_readiness_reads_the_program_runner_over_its_command_socket(tmp_path: Pa
     root = launcher.config.manager_run_root
     root.mkdir(parents=True, mode=0o700)
     with pytest.raises(ValueError, match="program_runner_unavailable"):
-        launcher._program_runner_health()
-    # The Manager's relay of the engine's command socket (OD-416 M1, S1.10).
-    server = core.ProgramCommandServer(str(root), core.MANAGER_RUN_SOCKET)
-    server.start()
+        launcher._program_runner_health("0123456789abcdef")
+    # The Manager's end of its relay of the engine's command socket (OD-416
+    # M1, S1.10): the core's stand-in, real frames (OD-470 (br)).
+    server = core.ManagerRunStandIn(str(root), "0123456789abcdef")
+    health = {
+        "schema_version": "manyforge.program_runner_health.v3",
+        "owner_id": "program-runner",
+        "application_start_id": "0123456789abcdef",
+        "started": True,
+        "closed": False,
+    }
+    seen = []
     try:
-        answer = threading.Thread(
-            target=lambda: server.reply(
-                *(lambda token, request: (
-                    token,
-                    {"ok": True, "value": {"started": True, "closed": False,
-                                           "seen": request}},
-                ))(*server.next(10.0))
-            )
-        )
+        def answer_one() -> None:
+            token, request = server.next(10.0)
+            seen.append(request)
+            server.reply(token, {"ok": True, "value": health})
+
+        answer = threading.Thread(target=answer_one)
         answer.start()
-        assert launcher._program_runner_health() == {
-            "started": True,
-            "closed": False,
-            "seen": {"command": "health", "request": {}},
-        }
+        assert launcher._program_runner_health("0123456789abcdef") == health
         answer.join()
+        assert seen == [{"command": "health", "request": {}}]
     finally:
         server.close()
 
@@ -1169,13 +1208,13 @@ def test_the_program_runner_probe_ends_within_its_two_seconds(tmp_path: Path):
     launcher = NativeLauncher(_config(tmp_path))
     root = launcher.config.manager_run_root
     root.mkdir(parents=True, mode=0o700)
-    # The Manager's relay of the engine's command socket (OD-416 M1, S1.10).
-    server = core.ProgramCommandServer(str(root), core.MANAGER_RUN_SOCKET)
-    server.start()
+    # The Manager's end of its relay of the engine's command socket (OD-416
+    # M1, S1.10): the core's stand-in, real frames (OD-470 (br)).
+    server = core.ManagerRunStandIn(str(root), "0123456789abcdef")
     try:
         started = time.monotonic()
         with pytest.raises(ValueError, match="program_runner_unavailable"):
-            launcher._program_runner_health()
+            launcher._program_runner_health("0123456789abcdef")
         assert 2.0 <= time.monotonic() - started < 10.0
         assert server.next(10.0) is not None
     finally:
@@ -1339,26 +1378,96 @@ def test_the_site_settings_option_sets_only_the_disk_limits(tmp_path: Path, jour
     site = tmp_path / "manyforge.site.json"
     site.write_text(
         '{"schema":"manyforge.site.v2","device_addresses":{"lite6_main":"192.168.1.31"},'
-        '"disk_max_percent":20,"disk_always_free_bytes":5000000000}', encoding="utf-8")
+        '"disk_always_free_bytes":5000000000}', encoding="utf-8")
     configured = cli._config(cli._parser().parse_args([*arguments, "--site-settings", str(site)]))
-    assert configured.disk_limits == run_session.DiskLimits(20, 5_000_000_000, 0)
+    assert configured.disk_limits == run_session.DiskLimits(5_000_000_000, 0)
     # The site file is not passed on to the Manager.
     manager, _processes = native_commands(configured)
     assert str(site) not in manager.argv and "--site-settings" not in manager.argv
-    # An out-of-range value refuses the start, typed.
-    site.write_text('{"schema":"manyforge.site.v2","disk_max_percent":0}', encoding="utf-8")
+    # The removed percentage member is an unknown member and refuses the start, typed.
+    site.write_text('{"schema":"manyforge.site.v2","disk_max_percent":10}', encoding="utf-8")
     assert cli.main([*arguments, "--site-settings", str(site)]) == 64
     error = capsys.readouterr().err
-    assert "operator_configuration_invalid: site settings disk_max_percent must be an integer from 1 to 100" in error
+    assert "operator_configuration_invalid: site settings has unknown fields: disk_max_percent" in error
 
 
-def test_the_site_settings_option_is_refused_with_the_isaac_profile(tmp_path: Path, capsys):
+def test_site_client_origins_reach_composer_only_when_listed(tmp_path: Path, journald, capsys):
+    from manyforge_operator import cli
+
+    config = _config(tmp_path)
+    assert config.client_origins == ()
+    [composer] = [p for p in native_commands(config)[1] if p.role == "composer"]
+    assert "MANYFORGE_CLIENT_ORIGINS" not in composer.environment
+    configured = replace(config, client_origins=("http://hmi.example:8080", "https://panel.local"))
+    [composer] = [p for p in native_commands(configured)[1] if p.role == "composer"]
+    assert composer.environment["MANYFORGE_CLIENT_ORIGINS"] == "http://hmi.example:8080,https://panel.local"
+    # Read from the site settings file; the other processes are unaffected.
+    arguments = [
+        "--state-root", str(config.state_root), "start",
+        "--source-root", str(config.source_root),
+        "--manager-executable", str(config.manager_executable),
+        "--install-root", str(config.install_root),
+        "--node-catalog-path", str(config.node_catalog_path),
+        "--alarm-catalog-path", str(config.alarm_catalog_path),
+        "--package-aggregate-sha256", config.package_aggregate_sha256,
+        "--compiler-build-manifest-sha256", config.compiler_build_manifest_sha256,
+        "--node-environment-sha256", config.node_environment_sha256,
+    ]
+    site = tmp_path / "manyforge.site.json"
+    site.write_text('{"schema":"manyforge.site.v3","client_origins":["http://hmi.example:8080"]}',
+                    encoding="utf-8")
+    read = cli._config(cli._parser().parse_args([*arguments, "--site-settings", str(site)]))
+    assert read.client_origins == ("http://hmi.example:8080",)
+    site.write_text('{"schema":"manyforge.site.v3"}', encoding="utf-8")
+    assert cli._config(cli._parser().parse_args([*arguments, "--site-settings", str(site)])).client_origins == ()
+    for text, message in (
+        ('{"schema":"manyforge.site.v2","client_origins":["http://hmi.example"]}', "needs schema manyforge.site.v3"),
+        ('{"schema":"manyforge.site.v3","client_origins":"http://hmi.example"}', "must be a list"),
+        ('{"schema":"manyforge.site.v3","client_origins":[1]}', "must be a list"),
+        ('{"schema":"manyforge.site.v3","client_origins":null}', "must be a list"),
+        ('{"schema":"manyforge.site.v3","client_origins":[""]}', "exact origins"),
+        ('{"schema":"manyforge.site.v3","client_origins":[" http://a.example"]}', "exact origins"),
+        ('{"schema":"manyforge.site.v3","client_origins":["http://a.example,http://b.example"]}', "exact origins"),
+    ):
+        site.write_text(text, encoding="utf-8")
+        assert cli.main([*arguments, "--site-settings", str(site)]) == 64
+        assert message in capsys.readouterr().err
+
+
+def test_the_site_settings_option_stands_in_for_static_peers_with_the_isaac_profile(tmp_path: Path, capsys):
     from manyforge_operator import cli
 
     site = tmp_path / "manyforge.site.json"
-    site.write_text('{"schema":"manyforge.site.v2"}', encoding="utf-8")
+    site.write_text('{"schema":"manyforge.site.v3"}', encoding="utf-8")
     assert cli.main([
         "--state-root", str(tmp_path / "state"), "start", "--profile", "isaac",
         "--source-root", str(tmp_path), "--site-settings", str(site),
     ]) == 64
-    assert "--site-settings applies to the standard profile only" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "applies to the standard profile only" not in error
+    assert "static-peer or site-settings" not in error
+
+
+def test_isaac_config_takes_site_settings_without_static_peers(tmp_path: Path, monkeypatch):
+    from manyforge_operator import cli
+
+    site = "/etc/manyforge/site.json"
+    arguments = [
+        "--state-root", str(tmp_path / "state"), "start", "--profile", "isaac",
+        "--source-root", str(tmp_path), "--site-settings", site,
+        "--remote-target", "isaac-host", "--advertised-host", "10.0.0.2", "--simulator-host", "10.0.0.3",
+        "--remote-source-root", "/r/src", "--remote-container-image-id", "sha256:" + "a" * 64,
+        "--remote-container-name", "isaac", "--remote-cache-root", "/r/cache",
+        "--remote-runtime-root", "/r/runtime", "--remote-evidence-root", "/r/evidence",
+        "--remote-manager-executable", "/r/manager", "--remote-install-root", "/r/install",
+        "--remote-node-catalog-path", "/r/nodes", "--remote-alarm-catalog-path", "/r/alarms",
+        "--remote-state-root", "/r/state", "--remote-bridge-state-root", "/r/bridge",
+        "--remote-ros-setup-script", "/r/setup.bash", "--remote-ros-environment-script", "/r/env.bash",
+        "--package-aggregate-sha256", "b" * 64, "--compiler-build-manifest-sha256", "c" * 64,
+        "--node-environment-sha256", "d" * 64,
+    ]
+    captured = {}
+    monkeypatch.setattr(cli, "IsaacLauncherConfig", lambda **fields: captured.update(fields) or fields)
+    cli._isaac_config(cli._parser().parse_args(arguments))
+    assert captured["site_settings"] == site
+    assert captured["static_peers"] == ()

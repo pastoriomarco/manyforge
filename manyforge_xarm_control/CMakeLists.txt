@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_xarm_control VERSION 0.4.2 LANGUAGES CXX)
+project(manyforge_xarm_control VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,6 +42,22 @@ set(
   CACHE PATH
   "Path to the ManyForge RoboPlan source tree (the adapter interfaces)")
 
+# The vendor-neutral I/O write model the xArm I/O member carries
+# (docs/reference/IO_ARCHITECTURE.md, "The I/O model"); its own target when this package builds alone.
+if(NOT TARGET manyforge_io_write_model)
+  add_library(manyforge_io_write_model STATIC
+    "${MANYFORGE_ROBOPLAN_SOURCE_DIR}/src/io_write_model.cpp"
+    "${MANYFORGE_ROBOPLAN_SOURCE_DIR}/src/io_model_component.cpp"
+    "${MANYFORGE_ROBOPLAN_SOURCE_DIR}/src/io_scheduled_device.cpp"
+    "${MANYFORGE_ROBOPLAN_SOURCE_DIR}/src/io_device_tick.cpp"
+    "${MANYFORGE_ROBOPLAN_SOURCE_DIR}/src/io_loop_back_device.cpp")
+  set_target_properties(manyforge_io_write_model PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(manyforge_io_write_model PUBLIC
+    "$<BUILD_INTERFACE:${MANYFORGE_ROBOPLAN_SOURCE_DIR}/include>")
+  target_link_libraries(manyforge_io_write_model PUBLIC
+    manyforge_core manyforge::content_identity)
+endif()
+
 # The xArm vendor adapter: the robot controller owner,
 # arm and I/O member adapters, the driver services, the status and I/O
 # subscriptions, the vendor plugin's controller-manager stand-in and the
@@ -70,6 +86,7 @@ target_link_libraries(${PROJECT_NAME}
   ${xarm_msgs_TARGETS}
 )
 target_link_libraries(${PROJECT_NAME} yaml-cpp)
+target_link_libraries(${PROJECT_NAME} "$<BUILD_INTERFACE:manyforge_io_write_model>")
 set_property(TARGET ${PROJECT_NAME} APPEND PROPERTY
   LINK_LIBRARIES manyforge_core)
 set_property(TARGET ${PROJECT_NAME} APPEND PROPERTY
@@ -137,7 +154,7 @@ if(BUILD_TESTING)
     ament_add_ros_isolated_gtest(test_xarm_adapter_family
       test/test_xarm_adapter_family.cpp ${MANYFORGE_ROS_TEST_ENV})
     target_link_libraries(test_xarm_adapter_family
-      manyforge_roboplan_ros2_control_runtime manyforge_core yaml-cpp)
+      manyforge_roboplan_ros2_control_runtime manyforge_core yaml-cpp ${xarm_msgs_TARGETS})
     target_compile_definitions(test_xarm_adapter_family PRIVATE
       MANYFORGE_XARM_ADAPTER_FAMILY_LIBRARY="$<TARGET_FILE:manyforge_xarm_adapter_family>"
       MANYFORGE_XARM_CONTROL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

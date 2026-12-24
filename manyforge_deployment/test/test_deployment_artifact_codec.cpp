@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <array>
@@ -286,6 +287,29 @@ void expect_verify_error(const CanonicalValue &authored,
   }
 }
 
+/// Run `call` and assert it refuses with one typed error of `code`.
+template <typename Call>
+void ExpectTypedError(Call call, std::string_view code) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal with " << code;
+  } catch (const manyforge::core::TypedError &error) {
+    EXPECT_EQ(error.code(), std::string(code));
+  }
+}
+
+/// Run `call` and assert it refuses with one typed problem at `path` of `kind`.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path, const core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a problem at " << path;
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind) << error.what();
+  }
+}
+
 TEST(DeploymentArtifactCodec,
      CanonicalEmptyProducerAndVerifierPreserveOneExactIdentityRoot) {
   const auto produced = produce(document());
@@ -472,25 +496,11 @@ TEST(DeploymentArtifactCodec,
   expect_compute_error(
       document(empty_graph(), "[]", "{\"records\":[]}", ",\"policies\":{}"),
       "missing required field 'retained_policy_records'");
-  const auto compatible =
-      produce(document(empty_graph(), "[]", "{\"records\":[]}",
-                       ",\"compatibility\":{"
-                       "\"provides\":[],\"tags\":[\"pick-and-place\"]}"));
-  EXPECT_NE(
-      compatible.normalized_authored_root().find_object_member("compatibility"),
-      nullptr);
+  // OD-643: the compatibility labels are no longer part of a Deployment.
   expect_compute_error(document(empty_graph(), "[]", "{\"records\":[]}",
-                                ",\"compatibility\":{}"),
-                       "missing required field 'provides'");
-  expect_compute_error(document(empty_graph(), "[]", "{\"records\":[]}",
-                                ",\"compatibility\":{\"lane\":\"manyforge-only\","
+                                ",\"compatibility\":{"
                                 "\"provides\":[],\"tags\":[]}"),
-                       "unknown field 'lane'");
-  expect_compute_error(
-      document(empty_graph(), "[]", "{\"records\":[]}",
-               ",\"compatibility\":{"
-               "\"provides\":[],\"tags\":[\"z\",\"a\"]}"),
-      "canonical-sorted");
+                       "unknown field 'compatibility'");
 }
 
 TEST(DeploymentArtifactCodec,
@@ -602,11 +612,12 @@ TEST(DeploymentArtifactCodec,
       FAIL() << "expected DeploymentArtifactCodecError";
     } catch (const DeploymentArtifactCodecError &error) {
       const std::string_view message(error.what());
-      EXPECT_NE(message.find("deployment envelope: canonical_value.members["),
+      // The envelope boundary carries the inner typed problem as its text.
+      EXPECT_NE(message.find(
+                    R"(deployment envelope: {"path":"canonical_value.members[)"),
                 std::string_view::npos)
           << message;
-      EXPECT_NE(message.find("normalized scalar bytes exceed 16777216"),
-                std::string_view::npos)
+      EXPECT_NE(message.find(R"("problem":"too_large")"), std::string_view::npos)
           << message;
       EXPECT_EQ(message.find("deployment_revision does not match"),
                 std::string_view::npos)
@@ -714,8 +725,9 @@ TEST(DeploymentArtifactCodec, RosGripperOutputChoiceIsExplicitAndPositionAlwaysC
       if (!accepted) {
         EXPECT_THROW((void)compile_deployment_draft(canonical_json(authored)), DeploymentArtifactCodecError);
         EXPECT_THROW((void)verify_deployment_draft(canonical_json(authored)), DeploymentArtifactCodecError);
-        EXPECT_THROW((void)detail::decode_ros2_control_execution_gripper_target_configurations(rows),
-                     RetainedBundleError);
+        ExpectProblem(
+            [&] { (void)detail::decode_ros2_control_execution_gripper_target_configurations(rows); },
+            "gripper_target_configurations[0].output_mode", core::ProblemKind::invalid_value);
         continue;
       }
       const auto compiled = compile_deployment_draft(canonical_json(authored));
@@ -736,8 +748,9 @@ TEST(DeploymentArtifactCodec, RosGripperOutputChoiceIsExplicitAndPositionAlwaysC
         fixture.qualified.deployment().graph().graph().runtime_units.front()
             .configuration.at("gripper_target_configurations").value);
     std::get<core::JsonObjectDTO>(common.front().value).erase("output_mode");
-    EXPECT_THROW((void)detail::decode_ros2_control_execution_gripper_target_configurations(common),
-                 RetainedBundleError);
+    ExpectProblem(
+        [&] { (void)detail::decode_ros2_control_execution_gripper_target_configurations(common); },
+        "gripper_target_configurations[0].output_mode", core::ProblemKind::missing);
     // Archival data still has exactly its twelve fields; no ROS output default
     // or live Native admission is restored by its common pure extraction.
     EXPECT_NO_THROW((void)detail::decode_execution_gripper_target_configurations(
@@ -800,22 +813,33 @@ TEST(DeploymentArtifactCodec, PneumaticIoResolvesTypedSignalsAndRejectsInvalidMa
   auto invalid = rows;
   auto &invalid_fields = std::get<core::JsonObjectDTO>(invalid.front().value);
   invalid_fields.at("output_mode").value = std::string("none");
-  EXPECT_THROW((void)detail::decode_ros2_control_execution_gripper_target_configurations(invalid),
-               RetainedBundleError);
+  ExpectProblem(
+      [&] { (void)detail::decode_ros2_control_execution_gripper_target_configurations(invalid); },
+      "gripper_target_configurations[0].pneumatic_io", core::ProblemKind::not_allowed);
   invalid = rows;
   auto &io_fields = std::get<core::JsonObjectDTO>(
       std::get<core::JsonObjectDTO>(invalid.front().value).at("pneumatic_io").value);
   auto &outputs = std::get<core::JsonValueDTO::Array>(io_fields.at("outputs").value);
   outputs[1] = outputs[0];
-  EXPECT_THROW((void)detail::decode_ros2_control_execution_gripper_target_configurations(invalid),
-               RetainedBundleError);
+  ExpectProblem(
+      [&] { (void)detail::decode_ros2_control_execution_gripper_target_configurations(invalid); },
+      "gripper_target_configurations[0].pneumatic_io.outputs[1].signal",
+      core::ProblemKind::duplicate);
   invalid = rows;
   auto &unknown_io = std::get<core::JsonObjectDTO>(
       std::get<core::JsonObjectDTO>(invalid.front().value).at("pneumatic_io").value);
   auto &inputs = std::get<core::JsonObjectDTO>(unknown_io.at("inputs").value);
   inputs.emplace("other", inputs.at("workpiece_grasped"));
-  EXPECT_THROW((void)detail::decode_ros2_control_execution_gripper_target_configurations(invalid),
-               RetainedBundleError);
+  ExpectProblem(
+      [&] { (void)detail::decode_ros2_control_execution_gripper_target_configurations(invalid); },
+      "gripper_target_configurations[0].pneumatic_io.inputs.other",
+      core::ProblemKind::unknown_member);
+  // A second row repeating the first's target: the later row.
+  invalid = rows;
+  invalid.push_back(rows.front());
+  ExpectProblem(
+      [&] { (void)detail::decode_ros2_control_execution_gripper_target_configurations(invalid); },
+      "gripper_target_configurations[1]", core::ProblemKind::duplicate);
 }
 
 TEST(DeploymentArtifactCodec, GraspConfirmationIsOptInAndNeedsItsEvidenceSource) {
@@ -856,23 +880,38 @@ TEST(DeploymentArtifactCodec, GraspConfirmationIsOptInAndNeedsItsEvidenceSource)
   const auto not_required = decode(with(position, {
       {"policy", core::JsonValueDTO{std::string("not_required")}}}));
   EXPECT_FALSE(not_required.front().grasp_confirmation->required);
-  EXPECT_THROW((void)decode(with(position, {{"policy", core::JsonValueDTO{std::string("required")}}})),
-               RetainedBundleError);
-  EXPECT_THROW((void)decode(with(position, {{"policy", core::JsonValueDTO{std::string("required")}},
-                                            {"stall_window", window(0.02, 0.001)}})),
-               RetainedBundleError);
-  EXPECT_THROW((void)decode(with(position, {{"policy", core::JsonValueDTO{std::string("always")}}})),
-               RetainedBundleError);
-  EXPECT_THROW((void)decode(with(position, {{"policy", core::JsonValueDTO{std::string("required")}},
+  ExpectTypedError([&] { (void)decode(with(position, {{"policy", core::JsonValueDTO{std::string("required")}}})); },
+                "grasp_confirmation_source_missing");
+  ExpectTypedError([&] { (void)decode(with(position, {{"policy", core::JsonValueDTO{std::string("required")}},
+                                            {"stall_window", window(0.02, 0.001)}})); },
+                "grasp_confirmation_invalid");
+  ExpectTypedError([&] { (void)decode(with(position, {{"policy", core::JsonValueDTO{std::string("always")}}})); },
+                "grasp_confirmation_invalid");
+  ExpectTypedError([&] { (void)decode(with(position, {{"policy", core::JsonValueDTO{std::string("required")}},
                                             {"stall_window", window(0.0, 0.01)},
-                                            {"extra", core::JsonValueDTO{true}}})),
-               RetainedBundleError);
+                                            {"extra", core::JsonValueDTO{true}}})); },
+                "grasp_confirmation_invalid");
+  // The refusal names the row's target and the failing member.
+  try {
+    (void)decode(with(position, {{"policy", core::JsonValueDTO{std::string("always")}}}));
+    ADD_FAILURE() << "an unknown grasp policy must refuse";
+  } catch (const core::TypedError &error) {
+    const auto *details =
+        core::DetailsOf<manyforge::link::ErrorDetailsComponentReferenceT>(error.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_FALSE(details->component_id.empty());
+    EXPECT_FALSE(details->command_target_id.empty());
+    ASSERT_NE(details->problem, nullptr);
+    EXPECT_EQ(details->problem->path, "grasp_confirmation.policy");
+    EXPECT_EQ(details->problem->problem, core::ProblemKind::invalid_value);
+  }
 
   // Pneumatic: the mapped workpiece_grasped input is the evidence source.
   auto pneumatic = rows_of("pneumatic");
   const auto required_pneumatic = core::JsonObjectDTO{
       {"policy", core::JsonValueDTO{std::string("required")}}};
-  EXPECT_THROW((void)decode(with(pneumatic, required_pneumatic)), RetainedBundleError);
+  ExpectTypedError([&] { (void)decode(with(pneumatic, required_pneumatic)); },
+                "grasp_confirmation_source_missing");
   const auto signal = [](std::string name) {
     return core::JsonValueDTO{core::JsonObjectDTO{
         {"controllable_component_id", core::JsonValueDTO{std::string("valve_io")}},
@@ -891,15 +930,16 @@ TEST(DeploymentArtifactCodec, GraspConfirmationIsOptInAndNeedsItsEvidenceSource)
   };
   auto unmapped = pneumatic;
   std::get<core::JsonObjectDTO>(unmapped.front().value).emplace("pneumatic_io", io(false));
-  EXPECT_THROW((void)decode(with(unmapped, required_pneumatic)), RetainedBundleError);
+  ExpectTypedError([&] { (void)decode(with(unmapped, required_pneumatic)); },
+                "grasp_confirmation_source_missing");
   std::get<core::JsonObjectDTO>(pneumatic.front().value).emplace("pneumatic_io", io(true));
   const auto mapped = decode(with(pneumatic, required_pneumatic));
   ASSERT_TRUE(mapped.front().grasp_confirmation.has_value());
   EXPECT_TRUE(mapped.front().grasp_confirmation->required);
   EXPECT_FALSE(mapped.front().grasp_confirmation->stall_window.has_value());
-  EXPECT_THROW((void)decode(with(pneumatic, {{"policy", core::JsonValueDTO{std::string("required")}},
-                                             {"stall_window", window(0.0, 0.01)}})),
-               RetainedBundleError);
+  ExpectTypedError([&] { (void)decode(with(pneumatic, {{"policy", core::JsonValueDTO{std::string("required")}},
+                                             {"stall_window", window(0.0, 0.01)}})); },
+                "grasp_confirmation_invalid");
 }
 
 TEST(DeploymentArtifactCodec, StopFinishToleranceIsAnOptionalPositionGripperOverride) {
@@ -923,9 +963,12 @@ TEST(DeploymentArtifactCodec, StopFinishToleranceIsAnOptionalPositionGripperOver
                    0.02);
   EXPECT_DOUBLE_EQ(*decode(with(position, core::JsonValueDTO{0.0})).front().stop_finish_tolerance,
                    0.0);
-  EXPECT_THROW((void)decode(with(position, core::JsonValueDTO{-0.01})), RetainedBundleError);
-  EXPECT_THROW((void)decode(with(rows_of("pneumatic"), core::JsonValueDTO{0.02})),
-               RetainedBundleError);
+  ExpectProblem([&] { (void)decode(with(position, core::JsonValueDTO{-0.01})); },
+                "gripper_target_configurations[0].stop_finish_tolerance",
+                core::ProblemKind::out_of_range);
+  ExpectProblem([&] { (void)decode(with(rows_of("pneumatic"), core::JsonValueDTO{0.02})); },
+                "gripper_target_configurations[0].stop_finish_tolerance",
+                core::ProblemKind::not_allowed);
 }
 
 // The authored ROS runtime configuration with its `component_streams` member
@@ -1014,22 +1057,29 @@ TEST(DeploymentArtifactCodec, RosComponentStreamsAreRequiredData) {
   const auto field = [](core::JsonValueDTO &value, const std::string &name) -> core::JsonValueDTO & {
     return std::get<core::JsonObjectDTO>(value.value).at(name);
   };
-  EXPECT_THROW((void)detail::decode_ros2_control_execution_component_streams(edited(
-                   [](auto &streams) {
-                     std::get<core::JsonObjectDTO>(streams.front().value)
-                         .emplace("severity", core::JsonValueDTO{std::string("fault")});
-                   })),
-               RetainedBundleError);
-  EXPECT_THROW((void)detail::decode_ros2_control_execution_component_streams(edited(
-                   [&](auto &streams) { field(streams.front(), "budget_ns").value = 5e6; })),
-               RetainedBundleError);
-  EXPECT_THROW((void)detail::decode_ros2_control_execution_component_streams(edited(
-                   [](auto &streams) { streams.pop_back(); })),
-               RetainedBundleError);
+  ExpectProblem([&] {
+    (void)detail::decode_ros2_control_execution_component_streams(edited([](auto &streams) {
+      std::get<core::JsonObjectDTO>(streams.front().value)
+          .emplace("severity", core::JsonValueDTO{std::string("fault")});
+    }));
+  }, "component_streams[0]", core::ProblemKind::unknown_member);
+  ExpectProblem([&] {
+    (void)detail::decode_ros2_control_execution_component_streams(
+        edited([&](auto &streams) { field(streams.front(), "budget_ns").value = 5e6; }));
+  }, "component_streams[0].budget_ns", core::ProblemKind::out_of_range);
+  ExpectProblem([&] {
+    (void)detail::decode_ros2_control_execution_component_streams(
+        edited([](auto &streams) { streams.push_back(streams.front()); }));
+  }, "component_streams[2]", core::ProblemKind::duplicate);
+  ExpectProblem([&] {
+    (void)detail::decode_ros2_control_execution_component_streams(
+        edited([](auto &streams) { streams.pop_back(); }));
+  }, "component_streams[" + component + "/measured_joints]", core::ProblemKind::missing);
   auto absent = unit.configuration;
   absent.erase("component_streams");
-  EXPECT_THROW((void)detail::decode_ros2_control_execution_component_streams(absent),
-               RetainedBundleError);
+  ExpectProblem([&] { (void)detail::decode_ros2_control_execution_component_streams(absent); },
+                "component_streams[" + component + "/gripper_feedback]",
+                core::ProblemKind::missing);
 
   // Only a Real pneumatic target can omit its nonexistent gripper feedback.
   auto real = unit.configuration;
@@ -1048,12 +1098,23 @@ TEST(DeploymentArtifactCodec, RosComponentStreamsAreRequiredData) {
       position.at("gripper_target_configurations").value);
   std::get<core::JsonObjectDTO>(targets.front().value).at("actuation_kind").value =
       std::string("position_commanded");
-  EXPECT_THROW((void)detail::decode_ros2_control_execution_component_streams(position),
-               RetainedBundleError);
+  ExpectProblem([&] { (void)detail::decode_ros2_control_execution_component_streams(position); },
+                "component_streams[" + component + "/gripper_feedback]",
+                core::ProblemKind::missing);
   auto missing_measured = real;
   missing_measured.erase("component_streams");
-  EXPECT_THROW((void)detail::decode_ros2_control_execution_component_streams(missing_measured),
-               RetainedBundleError);
+  ExpectProblem(
+      [&] { (void)detail::decode_ros2_control_execution_component_streams(missing_measured); },
+      "component_streams[" + component + "/measured_joints]", core::ProblemKind::missing);
+  // A row no component needs: the undeclared row.
+  auto foreign = real;
+  std::get<core::JsonValueDTO::Array>(foreign.at("component_streams").value)
+      .push_back(core::JsonValueDTO{core::JsonObjectDTO{
+          {"budget_ns", core::JsonValueDTO{1e9}},
+          {"controllable_component_id", core::JsonValueDTO{std::string("foreign_robot")}},
+          {"stream_id", core::JsonValueDTO{std::string("measured_joints")}}}});
+  ExpectProblem([&] { (void)detail::decode_ros2_control_execution_component_streams(foreign); },
+                "component_streams[1]", core::ProblemKind::not_allowed);
 }
 
 TEST(DeploymentArtifactCodec, ControllerProfileStopLeadInAnchorDecodesBothValues) {
@@ -1062,9 +1123,9 @@ TEST(DeploymentArtifactCodec, ControllerProfileStopLeadInAnchorDecodesBothValues
             std::optional<core::StopLeadInAnchor>(core::StopLeadInAnchor::kCommanded));
   EXPECT_EQ(detail::decode_ros2_control_stop_lead_in_anchor(std::string("measured")),
             std::optional<core::StopLeadInAnchor>(core::StopLeadInAnchor::kMeasured));
-  EXPECT_THROW(static_cast<void>(detail::decode_ros2_control_stop_lead_in_anchor(
-                   std::string("feedback"))),
-               RetainedBundleError);
+  ExpectProblem([] {
+    static_cast<void>(detail::decode_ros2_control_stop_lead_in_anchor(std::string("feedback")));
+  }, "stop_lead_in_anchor", core::ProblemKind::unsupported);
 }
 
 TEST(DeploymentArtifactCodec, ControllerProfileTcpOffsetSyncIsOnUnlessFalse) {
@@ -1075,8 +1136,8 @@ TEST(DeploymentArtifactCodec, ControllerProfileTcpOffsetSyncIsOnUnlessFalse) {
   EXPECT_TRUE(detail::decode_ros2_control_tcp_offset_sync(&on));
   EXPECT_FALSE(detail::decode_ros2_control_tcp_offset_sync(&off));
   const core::JsonValueDTO text{std::string("false")};
-  EXPECT_THROW(static_cast<void>(detail::decode_ros2_control_tcp_offset_sync(&text)),
-               RetainedBundleError);
+  ExpectProblem([&] { static_cast<void>(detail::decode_ros2_control_tcp_offset_sync(&text)); },
+                "controller_tcp_offset_sync", core::ProblemKind::wrong_type);
 }
 
 TEST(DeploymentArtifactCodec, ComponentStreamOverridesNameGraphComponents) {

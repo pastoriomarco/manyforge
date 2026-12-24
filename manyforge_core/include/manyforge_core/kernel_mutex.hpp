@@ -2,6 +2,7 @@
 
 #include <manyforge_core/execution_event_change_signal.hpp>
 
+#include <atomic>
 #include <mutex>
 #include <utility>
 
@@ -30,6 +31,42 @@ class KernelMutex final {
 
  private:
   Mutex mutex_;
+};
+
+/// A Kernel mutex whose release can owe the reconcile lane a pass
+/// (OD-499 (57) F11): the Kernel's submission mutex. The lane's manual
+/// admission settlement never waits for it (`try_lock_or_owe`); when it is
+/// held, the holder's unlock raises the change signal once, so the lane runs
+/// the settlement again instead of polling. The flag is set before the try,
+/// so a release between the two is never missed; a won try clears it.
+class KernelOwingMutex final {
+ public:
+  void lock() {
+    mutex_.lock();
+    KernelLockDepth::Entered();
+  }
+  [[nodiscard]] bool try_lock() {
+    if (!mutex_.try_lock()) return false;
+    KernelLockDepth::Entered();
+    return true;
+  }
+  /// `try_lock`, recording the owed pass when the mutex is held.
+  [[nodiscard]] bool try_lock_or_owe() {
+    owed_.store(true, std::memory_order_seq_cst);
+    if (!try_lock()) return false;
+    owed_.store(false, std::memory_order_relaxed);
+    return true;
+  }
+  void unlock() noexcept {
+    mutex_.unlock();
+    // Deferred past this thread's other Kernel locks (KernelLockDepth).
+    if (owed_.exchange(false, std::memory_order_seq_cst)) NotifyExecutionEventChange();
+    KernelLockDepth::Left();
+  }
+
+ private:
+  std::mutex mutex_;
+  std::atomic<bool> owed_{false};
 };
 
 /// The same, for a mutex the Kernel shares with another owner (the

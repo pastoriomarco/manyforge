@@ -1,0 +1,190 @@
+// Headless `/ws/scene/viewer-poses` (C7, OD-470 (p), (aa)): the outside
+// measured-robot pose rows Headless projects from the Manager's scene runtime
+// for Composer's viewer (BEHAVIOUR-INVENTORY-042-interfaces.md I-680, I-681).
+// Internal: Composer is the only client (manyforge_headless_api/client.py:264
+// open_viewer_pose_stream, consumed by manyforge_composer/backend/
+// execution_observation_stream.py:732-773). The browser receives the same
+// rows unchanged inside viewer_live.fbs's frame (`outside_pose_sources`).
+//
+// Transport today (0.4.1, worktrees/e2e-fix-1203): one WebSocket per Composer
+// reader; JSON text both ways; credited long-poll: Composer sends a credit
+// naming the last generation it applied, Headless answers with one frame when
+// its generation differs (viewer_pose_stream.py:160-182). Under OD-470 (j)
+// each side's first message is a Hello. An invalid credit ends the session
+// with a plain close, unchanged (viewer_pose_stream.py:190-197).
+//
+// Line numbers: 0.4.1 tree, read 2026-12-04. Paths relative to
+// worktrees/e2e-fix-1203.
+include "common.fbs";
+include "error_details.fbs";
+
+namespace manyforge.link;
+
+// ===========================================================================
+// Composer -> Headless
+// ===========================================================================
+
+/// The credit (I-680). Producer: manyforge_headless_api/client.py:109
+/// (`{"last_applied": cursor}`). Consumer: viewer_pose_stream.py:163-171
+/// (exact key set; a non-negative integer or null).
+table ViewerPoseCredit {
+  /// The `generation` of the last frame Composer applied; null: none yet (the
+  /// first credit, answered at once). Producer
+  /// execution_observation_stream.py:734, :751.
+  last_applied:ulong = null (nullable);
+}
+
+// ===========================================================================
+// Headless -> Composer
+// ===========================================================================
+
+/// The open scene runtime's identity the rows belong to. Producer
+/// viewer_pose_stream.py:46-50 (cell_id from the Manager scene-runtime payload,
+/// the other two from its `runtime_identity`; each non-empty text, :51-52).
+/// Consumer execution_observation_stream.py:740-765 (compared whole), and the
+/// browser through viewer_live.fbs (execution_observation_stream.py:620-625).
+table ViewerPoseIdentity {
+  cell_id:string (required);
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+}
+
+/// `payload.api_version` (isaac_pose_observer.py:48; checked by the browser,
+/// frontend/src/api/parsers/scene.ts:1329, :1459).
+enum RosPoseObservationPayloadVersion : ubyte { v2 (json: "manyforge.ros_pose_observation.v2") }
+
+/// `payload.kind`. The stream keeps only joint-state rows
+/// (viewer_pose_stream.py:78-80), good or unknown quality alike.
+enum ViewerPoseObservationKind : ubyte { joint_state }
+
+/// A good joint-state sample. Producer manyforge_ros/manyforge_ros/
+/// isaac_pose_observer.py:396-410 (joint_state_observation_intent), stored
+/// unchanged by the Manager (scene_runtime_state_owner.cpp:168 `payload`).
+/// Consumer: frontend/src/api/parsers/scene.ts:1333-1373 (exact keys).
+table ViewerPoseJointState {
+  api_version:RosPoseObservationPayloadVersion;
+  /// Required joint names, in the binding's order (isaac_pose_observer.py:405).
+  joint_names:[string] (required);
+  kind:ViewerPoseObservationKind;
+  /// One position per name (isaac_pose_observer.py:407).
+  positions:[double] (required);
+  /// The ROS header stamp, or null when the message had none
+  /// (isaac_pose_observer.py:408-409, nonnegative_int64_value: beyond 2^53-1
+  /// written as decimal text, common.fbs).
+  source_stamp_ns:long = null (nullable);
+  /// The configured absolute ROS topic (isaac_pose_observer.py:410).
+  topic:string (required);
+}
+
+/// `payload.source_error` (isaac_pose_observer.py:512-523).
+table ViewerPoseSourceError {
+  code:string (required);
+  detail:string (required);
+  source_key:string (required);
+}
+
+/// An unknown-quality sample: the observer could not read the source.
+/// Producer isaac_pose_observer.py:503-525. Consumer
+/// frontend/src/api/parsers/scene.ts:1453-1491 (exact keys).
+table ViewerPoseUnavailable {
+  api_version:RosPoseObservationPayloadVersion;
+  kind:ViewerPoseObservationKind;
+  source_error:ViewerPoseSourceError (required);
+}
+
+/// The row's `payload`. No member of the JSON names the arm: it follows the
+/// row's `payload_quality` (good: joint_state; unknown: unavailable;
+/// isaac_pose_observer.py:401, :507; scene.ts:1554-1576).
+union ViewerPosePayload { joint_state: ViewerPoseJointState, unavailable: ViewerPoseUnavailable }
+
+/// `payload_quality` (ToString(PoseSourceQuality),
+/// manyforge_headless/src/scene_runtime_state_owner.cpp:237-243).
+enum ScenePoseQuality : ubyte { good, unknown }
+
+/// One Manager scene-runtime pose row, passed through whole by Headless
+/// (viewer_pose_stream.py:85-86 `"source": row`; I-681 "free-form" today).
+/// Producer: PoseLifetimeValue, manyforge_headless/src/
+/// scene_runtime_state_owner.cpp:156-178, published on manager-status.sock
+/// (scene_runtime section). Consumer: execution_observation_stream.py:756-764
+/// (compared whole), the browser's parseSceneRuntimePoseSource
+/// (frontend/src/api/parsers/scene.ts:1494-1588).
+/// The Manager adds the pose-measurement members (`holder`,
+/// `measured_against`, `frame`, `current_offset`, `source_header_frame_id`,
+/// `baseline_offset`, `drift`; manager_daemon.cpp:1970-2010, :6087-6121) only
+/// to a row with a pose application; the projector refuses every
+/// `viewer.measured_robot` row (scene_runtime_pose_projector.cpp:651-660,
+/// policy not in its set), so no row of this stream carries them.
+table ViewerPoseSourceRow {
+  /// Held for replay while the scene runtime opens (:157).
+  buffered:bool;
+  eligible:bool;
+  /// Signed int64 in C++ (scene_runtime_state_owner.hpp:100), >= observed_at_ns
+  /// (scene_runtime_state_owner.cpp:85).
+  expires_at_ns:long;
+  /// Good quality and not expired at the snapshot (:738-741).
+  fresh:bool;
+  object_id:string (required);
+  observed_at_ns:long;
+  payload:ViewerPosePayload (required, json_tag: "");
+  payload_quality:ScenePoseQuality;
+  /// Always "viewer.measured_robot" on this stream (viewer_pose_stream.py:74);
+  /// a Deployment binding id (activation_pose_source_internal.cpp:388).
+  policy_id:string (required);
+  source_epoch:string (required);
+  source_epoch_order:ulong;
+  source_id:string (required);
+  source_sequence:ulong;
+}
+
+/// One delivered source row (I-681). Producer viewer_pose_stream.py:85-89.
+/// Consumer execution_observation_stream.py:741-766; Composer advances
+/// `age_at_delivery_ns` before it forwards the row to the browser
+/// (execution_observation_stream.py:553-556, :622-625).
+table ViewerPoseSource {
+  source:ViewerPoseSourceRow (required);
+  /// Headless monotonic now minus observed_at_ns, capped at 2^53-1 (:87).
+  age_at_delivery_ns:ulong;
+  /// expires_at_ns minus observed_at_ns, capped at 2^53-1 (:88).
+  freshness_budget_ns:ulong;
+}
+
+/// One answer to a credit (I-681). Producer viewer_pose_stream.py:177-182
+/// (_project :36-90 plus `generation`). Consumer
+/// execution_observation_stream.py:737-773.
+table ViewerPoseProjection {
+  /// Null while the Manager does not answer or its scene runtime is not open
+  /// (:37-41, :112-120).
+  identity:ViewerPoseIdentity (nullable);
+  /// Empty when `identity` is null (:38, :41).
+  sources:[ViewerPoseSource] (required);
+  /// One more per capture of the Manager source (:152-153); the credit's
+  /// cursor.
+  generation:ulong;
+}
+
+union ViewerPoseMessage {
+  hello:Hello,
+  credit:ViewerPoseCredit,
+  projection:ViewerPoseProjection,
+  error:ErrorFrame
+}
+
+/// request_bytes: Composer's credit, at most 4096 bytes today
+/// (viewer_pose_stream.py:164).
+/// answer_bytes: Composer's receive bound for this socket,
+/// _MAXIMUM_OBSERVATION_FRAME_BYTES = 4 MiB (manyforge_headless_api/client.py:59,
+/// applied at :117).
+/// path "cold": display data only. The frames feed the viewer's outside
+/// measured-robot overlay (frontend/src/state/runtimeScenePresentation.ts:952-967);
+/// nothing on this link is a Stop, cancel, feedback or a run's status
+/// transition; delivery is paced by Composer's credits, which the browser
+/// paces at 5..60 Hz (manyforge_composer/backend/routes_viewer.py:38-40,
+/// :134-138).
+/// json_api_version "": today's JSON has no version member.
+table ViewerPoseFrame (schema_version: "1", json_api_version: "",
+                       request_bytes: "4096", answer_bytes: "4194304", path: "cold") {
+  message:ViewerPoseMessage (required, json_tag: "");
+}
+
+root_type ViewerPoseFrame;
+file_identifier "MFVP";

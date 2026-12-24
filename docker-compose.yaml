@@ -18,6 +18,7 @@ services:
     # without it is verified (OD-414).
     ulimits:
       memlock: -1
+      rtprio: 50
     security_opt:
       # ThreadSanitizer needs personality(ADDR_NO_RANDOMIZE), which Docker's
       # default seccomp profile blocks on this platform. Phase-4 release
@@ -45,6 +46,7 @@ services:
     # without it is verified (OD-414).
     ulimits:
       memlock: -1
+      rtprio: 50
     restart: unless-stopped
     ports:
       - "9000:9000"
@@ -80,6 +82,7 @@ services:
     # without it is verified (OD-414).
     ulimits:
       memlock: -1
+      rtprio: 50
     ports:
       - "9000:9000"
     volumes:
@@ -95,19 +98,24 @@ services:
     profiles:
       - dev-composer
 
+  # The Vite dev server in the Lyrical image: the one frontend build entry
+  # (scripts/frontend-check.sh, OD-562 (2)) generates the link TypeScript with
+  # its pinned flatc, compiles the image's FlatBuffers TypeScript runtime and
+  # installs exactly package-lock.json.
   composer-ui:
-    image: node:22-slim
+    image: ${MANYFORGE_ROS_FULL_IMAGE:-manyforge-ros-lyrical-full}
     logging: *default-logging
     # Unlimited locked memory, kept for the controller manager until a start
     # without it is verified (OD-414).
     ulimits:
       memlock: -1
+      rtprio: 50
     ports:
       - "3000:3000"
     volumes:
-      - ./manyforge_composer/frontend:/app
-    working_dir: /app
-    command: ["bash", "-c", "npm install && npm run dev -- --host 0.0.0.0"]
+      - .:/workspace
+    working_dir: /workspace/manyforge_composer/frontend
+    command: ["bash", "-c", "bash /workspace/scripts/frontend-check.sh --generate --install && exec npm run dev -- --host 0.0.0.0"]
     profiles:
       - dev-composer
 
@@ -121,13 +129,16 @@ services:
     # without it is verified (OD-414).
     ulimits:
       memlock: -1
+      rtprio: 50
     network_mode: host
     ipc: host
     volumes:
       - .:/workspace
+    # Only what the launching shell sets: a set ROS variable overrides the
+    # site's `ros` setting (OD-672).
     environment:
-      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
-      - RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
+      - ROS_DOMAIN_ID
+      - RMW_IMPLEMENTATION
       - ROS_AUTOMATIC_DISCOVERY_RANGE
       - ROS_STATIC_PEERS
       - FASTRTPS_DEFAULT_PROFILES_FILE
@@ -162,13 +173,16 @@ services:
     # without it is verified (OD-414).
     ulimits:
       memlock: -1
+      rtprio: 50
     network_mode: host
     ipc: host
     volumes:
       - .:/workspace
+    # Only what the launching shell sets: a set ROS variable overrides the
+    # site's `ros` setting (OD-672).
     environment:
-      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
-      - RMW_IMPLEMENTATION=${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
+      - ROS_DOMAIN_ID
+      - RMW_IMPLEMENTATION
       - ROS_AUTOMATIC_DISCOVERY_RANGE
       - ROS_STATIC_PEERS
       - FASTRTPS_DEFAULT_PROFILES_FILE
@@ -178,3 +192,34 @@ services:
     tty: true
     profiles:
       - ros-full
+
+  # Optional ros2_medkit (OD-522): medkit's gateway and fault manager with
+  # ManyForge's bridge, outside ManyForge's core and execution path. Opt-in:
+  # `docker compose --profile medkit up -d medkit` after ManyForge has
+  # started. It reads only the current session's ROS discovery folder;
+  # the default runtime root is the development workbench's,
+  # set MANYFORGE_DEV_RUNTIME_STATE_ROOT for another one (`./manyforge run`:
+  # <kit>/.manyforge/runtime/manyforge). The gateway binds 127.0.0.1 and
+  # refuses every write; medkit's own storage is medkit's
+  # (docs/operations/ROS2_MEDKIT.md).
+  medkit:
+    image: ${MANYFORGE_MEDKIT_IMAGE:-manyforge-medkit}
+    build:
+      context: .
+      dockerfile: Dockerfile.medkit
+    logging: *default-logging
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - type: bind
+        source: ${MANYFORGE_DEV_RUNTIME_STATE_ROOT:-./.manyforge-dev/runtime/manyforge-development-workbench}/current/ros-discovery
+        target: /tmp/manyforge-discovery
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      - MANYFORGE_URL=${MANYFORGE_URL:-http://127.0.0.1:9000}
+      - MANYFORGE_MEDKIT_GATEWAY_HOST=${MANYFORGE_MEDKIT_GATEWAY_HOST:-127.0.0.1}
+      - MANYFORGE_MEDKIT_GATEWAY_PORT=${MANYFORGE_MEDKIT_GATEWAY_PORT:-8080}
+    profiles:
+      - medkit

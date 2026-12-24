@@ -1,9 +1,12 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
+#include <string_view>
 
 #include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <manyforge_core/types/capability_definition.hpp>
 #include <optional>
 #include <set>
@@ -25,6 +28,7 @@
 #include "manyforge_deployment/capability_definition_codec.hpp"
 #include "manyforge_deployment/closed_schema.hpp"
 #include "manyforge_deployment/content_identity.hpp"
+#include "problem_actual_test.hpp"
 #include "proof_root_transfer_test.hpp"
 
 namespace manyforge::deployment {
@@ -66,14 +70,14 @@ compile_resource(std::string_view relative_path) {
       parse_strict_json_model_yaml(read_resource(relative_path)));
 }
 
-void expect_compile_error(std::string yaml, std::string_view expected_message) {
+void expect_compile_error(std::string yaml, std::string_view path,
+                          const core::ProblemKind kind) {
   try {
     (void)compile_closed_schema_descriptor(parse_strict_json_model_yaml(yaml));
-    FAIL() << "expected closed-schema compilation to fail";
-  } catch (const ClosedSchemaError &error) {
-    EXPECT_NE(std::string(error.what()).find(expected_message),
-              std::string::npos)
-        << error.what();
+    FAIL() << "expected closed-schema compilation to fail at " << path;
+  } catch (const core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path)) << error.what();
+    EXPECT_EQ(error.problem().problem, kind) << error.what();
   }
 }
 
@@ -329,6 +333,19 @@ definitions:
   return yaml;
 }
 
+/// Run `call` and assert it refuses with one typed problem.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path,
+                   const manyforge::core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal at " << path;
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind);
+  }
+}
+
 TEST(ClosedSchema, PythonOracleGoldenDescriptorsCompileAndOwnTheirStorage) {
   auto inventory = compile_resource(
       "examples/manyforge.closed_schema.example_inventory.v1.yaml");
@@ -526,33 +543,38 @@ TEST(ClosedSchema,
                   R"([{"kind":"output","id":"z"},{"kind":"input","id":"a"}])"));
   EXPECT_EQ(canonical_json(normalized.normalized_root()),
             R"([{"id":"a","kind":"input"},{"id":"z","kind":"output"}])");
-  EXPECT_THROW(
-      validate_and_normalize_unqualified_artifact_candidate(
+  ExpectProblem([&] { (void)validate_and_normalize_unqualified_artifact_candidate(
           schema,
           parse_strict_json_model_yaml(
-              R"([{"kind":"input","id":"same"},{"kind":"output","id":"same"}])")),
-      ClosedSchemaError);
-  EXPECT_THROW(validate_and_normalize_unqualified_artifact_candidate(
+              R"([{"kind":"input","id":"same"},{"kind":"output","id":"same"}])")); },
+                "manyforge.closed_schema.keyed_union_probe.v1", core::ProblemKind::duplicate);
+  ExpectProblem([&] { (void)validate_and_normalize_unqualified_artifact_candidate(
                    schema, parse_strict_json_model_yaml(
-                               R"([{"kind":"output","id":"x","extra":true}])")),
-               ClosedSchemaError);
+                               R"([{"kind":"output","id":"x","extra":true}])")); },
+                "manyforge.closed_schema.keyed_union_probe.v1[0].extra", core::ProblemKind::unknown_member);
 }
 
 TEST(ClosedSchema,
      KeyedTaggedUnionsRequireTheSameRequiredScalarPathInEveryBranch) {
-  for (const auto &[before, after, message] :
-       std::array<std::tuple<std::string, std::string, std::string>, 3>{
+  // The key path's first segment names the field; a type difference across
+  // branches belongs to the whole key path.
+  for (const auto &[before, after, path, kind] :
+       std::array<std::tuple<std::string, std::string, std::string,
+                             core::ProblemKind>,
+                  3>{
            {{"\"field_id\": \"id\"", "\"field_id\": \"other\"",
-             "field id is not declared"},
+             "definitions.rows.key_paths[0][id]",
+             core::ProblemKind::unknown_reference},
             {"\"presence\": \"required\"", "\"presence\": \"optional\"",
-             "key-path fields must be required"},
+             "definitions.rows.key_paths[0][id]",
+             core::ProblemKind::cardinality},
             {"\"scalar_type\": \"string\"", "\"scalar_type\": \"integer\"",
-             "key-path scalar type differs"}}}) {
+             "definitions.rows.key_paths[0]", core::ProblemKind::mismatch}}}) {
     auto source = keyed_tagged_union_schema();
     const auto where = source.rfind(before);
     ASSERT_NE(where, std::string::npos);
     source.replace(where, before.size(), after);
-    expect_compile_error(std::move(source), message);
+    expect_compile_error(std::move(source), path, kind);
   }
 }
 
@@ -571,13 +593,14 @@ target: 0.5
   EXPECT_EQ(
       canonical_json(normalized.normalized_root()),
       R"({"api_version":"manyforge.closed_schema.example_command.v1","command_kind":"position","target":0.5})");
-  EXPECT_THROW(validate_and_normalize_unqualified_artifact_candidate(
+  ExpectProblem([&] { (void)validate_and_normalize_unqualified_artifact_candidate(
                    command, parse_strict_json_model_yaml(R"(
 api_version: manyforge.closed_schema.example_command.v1
 command_kind: position
 value: true
-)")),
-               ClosedSchemaError);
+)")); },
+                "manyforge.closed_schema.example_command.v1.value",
+                core::ProblemKind::unknown_member);
 }
 
 TEST(ClosedSchema, OrdinaryArtifactRootsStillRequireTheirExactSchemaApi) {
@@ -590,8 +613,8 @@ TEST(ClosedSchema, OrdinaryArtifactRootsStillRequireTheirExactSchemaApi) {
     ASSERT_NE(offset, std::string::npos);
     source.replace(offset, before.size(),
                    "schema_id: manyforge.other_family.v1");
-    expect_compile_error(std::move(source),
-                         "single-value string enum equal to schema_id");
+    expect_compile_error(std::move(source), "schema.root.api_version",
+                         core::ProblemKind::invalid_value);
   }
 }
 
@@ -614,7 +637,7 @@ definitions:
             scalar_type: string
             constraints: []
 )",
-                       "tagged-union branch must resolve to object");
+                       "definitions.value", core::ProblemKind::cardinality);
 }
 
 TEST(ClosedSchema, ValuePurposeAllowsAnUntaggedScalarRoot) {
@@ -661,9 +684,9 @@ definitions:
             schema, parse_strict_json_model_yaml(spelling));
     EXPECT_EQ(canonical_json(normalized.normalized_root()), "15");
   }
-  EXPECT_THROW(validate_and_normalize_unqualified_artifact_candidate(
-                   schema, parse_strict_json_model_yaml("15.5\n")),
-               ClosedSchemaError);
+  ExpectProblem([&] { (void)validate_and_normalize_unqualified_artifact_candidate(
+                   schema, parse_strict_json_model_yaml("15.5\n")); },
+                "manyforge.closed_schema.integer_probe.v1", core::ProblemKind::wrong_type);
 }
 
 TEST(ClosedSchema, ArtifactDocumentPurposeRequiresTheExactApiEnvelope) {
@@ -680,15 +703,15 @@ definitions:
       scalar_type: string
       constraints: []
 )",
-                       "root definition and every root tagged-union branch "
-                       "must resolve to object");
+                       "schema.root_definition_id",
+                       core::ProblemKind::graph_shape);
 }
 
 TEST(ClosedSchema, BuildRegistryQualifiesOnlyTheCompleteAdmittedFamilies) {
   const auto &registry = build_qualified_closed_schema_registry();
   ASSERT_EQ(registry.catalog_schemas().size(),
             core::kCatalogRecordTypeRegistry.size());
-  ASSERT_EQ(registry.value_schemas().size(), 6U);
+  ASSERT_EQ(registry.value_schemas().size(), 9U);
   for (const auto &value_schema : registry.value_schemas()) {
     const auto expected_shape = value_schema.schema_id().value() ==
                                         "manyforge.value_schema.provider_"
@@ -735,7 +758,7 @@ TEST(ClosedSchema, BuildRegistryQualifiesOnlyTheCompleteAdmittedFamilies) {
       EXPECT_EQ(
           entry.compiled_schema()->schema_revision().value(),
           "sha256:"
-          "4c1a934edc63d9da5eac2d1aef76d86142fcb797950a12306009e028d551c3fa");
+          "4f7ca918f4e7f2b784e1ae2e1c8c7793ec70f40298d135121392c95ba0528696");
       EXPECT_EQ(registry.find_qualified_catalog_schema(
                     entry.record_kind(), entry.schema_id(),
                     entry.compiled_schema()->schema_revision()),
@@ -843,8 +866,8 @@ TEST(ClosedSchema, BuildRegistryQualifiesOnlyTheCompleteAdmittedFamilies) {
                 core::SchemaId("manyforge.value_schema.provider_contract."
                                "motion_controlled_stop.v1"),
                 core::SchemaRevision("sha256:"
-                                     "65e6f4462981225916834490d4e3cb4d42b70611"
-                                     "a2287e1b76fdb1cbcabcb113")),
+                                     "3091f21c31529cb1b386684fa603b6586b176b76"
+                                     "2bc24615e1fafc1b9df59e44")),
             nullptr);
   EXPECT_NE(registry.find_qualified_value_schema(
                 core::SchemaId("manyforge.value_schema.runtime.empty.v1"),
@@ -903,10 +926,9 @@ TEST(ClosedSchema,
                           value.normalized_value()};
       });
 
-  EXPECT_THROW(
-      validate_and_normalize_build_qualified_value(
-          *schema, value_object({{"unexpected", CanonicalValue(true)}})),
-      ClosedSchemaError);
+  ExpectProblem([&] { (void)validate_and_normalize_build_qualified_value(
+          *schema, value_object({{"unexpected", CanonicalValue(true)}})); },
+                "manyforge.value_schema.runtime.empty.v1.unexpected", core::ProblemKind::unknown_member);
 }
 
 TEST(ClosedSchema, IoComponentWrapperUsesSharedRowsAndMaterializesDeviceLimit) {
@@ -915,7 +937,7 @@ TEST(ClosedSchema, IoComponentWrapperUsesSharedRowsAndMaterializesDeviceLimit) {
       core::SchemaId("manyforge.value_schema.runtime.io_provider_execution.v1"),
       core::SchemaRevision(
           "sha256:"
-          "829e709117459cc5378ec20ceda9e3ea7ac6d1e8dda1d1798f9a1373ef9acc39"));
+          "6361d1aba916492a795ee6206dceef5ccf79b514081b34436d26ac1fa367ca6f"));
   ASSERT_NE(schema, nullptr);
   const auto source = parse_strict_json_model_yaml(R"({
     "io_signals":[
@@ -958,9 +980,10 @@ TEST(ClosedSchema, IoComponentWrapperUsesSharedRowsAndMaterializesDeviceLimit) {
       if (name == "io_signals")
         value = CanonicalValue(std::move(invalid_rows));
     }
-    EXPECT_THROW((void)validate_and_normalize_build_qualified_value(
-                     *schema, CanonicalValue(std::move(invalid_root))),
-                 ClosedSchemaError) << field;
+    SCOPED_TRACE(field);
+    ExpectProblem([&] { (void)validate_and_normalize_build_qualified_value(
+                     *schema, CanonicalValue(std::move(invalid_root))); },
+                  "manyforge.value_schema.runtime.io_provider_execution.v1.io_signals[0].provider." + std::string(field), core::ProblemKind::unknown_member);
   }
 }
 
@@ -970,7 +993,7 @@ TEST(ClosedSchema, IoComponentWrapperRefusesEmptySignalsMultipleDevicesAndMotion
       core::SchemaId("manyforge.value_schema.runtime.io_provider_execution.v1"),
       core::SchemaRevision(
           "sha256:"
-          "829e709117459cc5378ec20ceda9e3ea7ac6d1e8dda1d1798f9a1373ef9acc39"));
+          "6361d1aba916492a795ee6206dceef5ccf79b514081b34436d26ac1fa367ca6f"));
   ASSERT_NE(schema, nullptr);
   const std::string signal = R"({"controllable_component_id":"device.io",
     "command_target_id":"gpio","resource_role_id":"lamp","signal_name":"lamp",
@@ -983,15 +1006,18 @@ TEST(ClosedSchema, IoComponentWrapperRefusesEmptySignalsMultipleDevicesAndMotion
   };
   const std::string device = R"({"controllable_component_id":"device.io"})";
   EXPECT_NO_THROW((void)normalize("[" + signal + "]", "[" + device + "]"));
-  EXPECT_THROW((void)normalize("[]", "[" + device + "]"), ClosedSchemaError);
-  EXPECT_THROW((void)normalize("[" + signal + "]", "[]"), ClosedSchemaError);
-  EXPECT_THROW((void)normalize("[" + signal + "]", "[" + device + "," + device + "]"),
-               ClosedSchemaError);
-  EXPECT_THROW((void)normalize("[" + signal + "]", "[" + device + "]",
-                               ",\"controller_profiles\":[]"), ClosedSchemaError);
-  EXPECT_THROW((void)normalize("[" + signal + "]",
-      R"([{"controllable_component_id":"device.io","lifecycle_command_timeout_s":3601}])"),
-      ClosedSchemaError);
+  ExpectProblem([&] { (void)normalize("[]", "[" + device + "]"); },
+                "manyforge.value_schema.runtime.io_provider_execution.v1.io_signals", core::ProblemKind::empty);
+  ExpectProblem([&] { (void)normalize("[" + signal + "]", "[]"); },
+                "manyforge.value_schema.runtime.io_provider_execution.v1.io_provider_devices", core::ProblemKind::empty);
+  ExpectProblem([&] { (void)normalize("[" + signal + "]", "[" + device + "," + device + "]"); },
+                "manyforge.value_schema.runtime.io_provider_execution.v1.io_provider_devices", core::ProblemKind::too_large);
+  ExpectProblem([&] { (void)normalize("[" + signal + "]", "[" + device + "]",
+                               ",\"controller_profiles\":[]"); },
+                "manyforge.value_schema.runtime.io_provider_execution.v1.controller_profiles", core::ProblemKind::unknown_member);
+  ExpectProblem([&] { (void)normalize("[" + signal + "]",
+      R"([{"controllable_component_id":"device.io","lifecycle_command_timeout_s":3601}])"); },
+                "manyforge.value_schema.runtime.io_provider_execution.v1.io_provider_devices[0].lifecycle_command_timeout_s", core::ProblemKind::out_of_range);
 }
 
 TEST(ClosedSchema, PoseSourceComponentSchemaIsClosedAndBuildQualified) {
@@ -1027,19 +1053,327 @@ TEST(ClosedSchema, PoseSourceComponentSchemaIsClosedAndBuildQualified) {
                                 ->find_object_member("required_joint_names")),
             R"(["joint2","joint1"])");
   EXPECT_NO_THROW((void)normalize(budget));
-  EXPECT_THROW((void)normalize(simulation), ClosedSchemaError);
-  EXPECT_THROW((void)normalize(budget + R"(,"pose_sources":[])"),
-               ClosedSchemaError);
-  EXPECT_THROW((void)normalize(R"("stream_budget_ns":0)"), ClosedSchemaError);
+  ExpectProblem([&] { (void)normalize(simulation); },
+                "manyforge.value_schema.runtime.pose_source.v2.stream_budget_ns", core::ProblemKind::missing);
+  ExpectProblem([&] { (void)normalize(budget + R"(,"pose_sources":[])"); },
+                "manyforge.value_schema.runtime.pose_source.v2.pose_sources", core::ProblemKind::unknown_member);
+  ExpectProblem([&] { (void)normalize(R"("stream_budget_ns":0)"); },
+                "manyforge.value_schema.runtime.pose_source.v2.stream_budget_ns", core::ProblemKind::out_of_range);
   auto bad_poll = simulation;
   bad_poll.replace(bad_poll.find("250"), 3U, "10");
-  EXPECT_THROW((void)normalize(budget + "," + bad_poll), ClosedSchemaError);
+  ExpectProblem([&] { (void)normalize(budget + "," + bad_poll); },
+                "manyforge.value_schema.runtime.pose_source.v2.simulation.poll_period_ms", core::ProblemKind::out_of_range);
   // The header frame is an explicit authored field of every entity.
   const std::string header_field = R"(,
       "source_header_frame_id":"tool")";
   auto header = simulation;
   header.replace(header.find(header_field), header_field.size(), "");
-  EXPECT_THROW((void)normalize(budget + "," + header), ClosedSchemaError);
+  ExpectProblem([&] { (void)normalize(budget + "," + header); },
+                "manyforge.value_schema.runtime.pose_source.v2.simulation.relative_reference.source_header_frame_id", core::ProblemKind::missing);
+}
+
+// Spec 430 §3.2 (BIN_PICKING_PHASE2_PLAN §4.5): the camera component's
+// configuration, closed: an optional serial and an optional topic set of
+// exactly four names; which of them a lane needs is the compiler's rule.
+TEST(ClosedSchema, CameraComponentSchemaIsClosedAndBuildQualified) {
+  const auto &registry = build_qualified_closed_schema_registry();
+  const auto *schema = registry.find_qualified_value_schema(
+      core::SchemaId("manyforge.value_schema.runtime.camera.v1"),
+      core::SchemaRevision(
+          "sha256:"
+          "d66bb7f5dbe4eb8af0f9cdd44456d3c5d5ae90c15878b048d974e7e5dd7bd2a6"));
+  ASSERT_NE(schema, nullptr);
+  const auto normalize = [&](const std::string &fields) {
+    return validate_and_normalize_build_qualified_value(
+        *schema, parse_strict_json_model_yaml("{" + fields + "}").root());
+  };
+  const std::string topics = R"("topics":{"color_image":"/rgb/image_rect_color",
+    "color_camera_info":"/rgb/camera_info","depth_image":"/depth_uint16",
+    "depth_camera_info":"/rgb/camera_info"})";
+  EXPECT_NO_THROW((void)normalize(""));
+  EXPECT_NO_THROW((void)normalize(R"("serial":"230322270012")"));
+  EXPECT_NO_THROW((void)normalize(topics));
+  EXPECT_EQ(normalize("").normalized_value().find_object_member("serial"), nullptr);
+  EXPECT_THROW((void)normalize(R"("serial":"")"), core::ProblemError);
+  EXPECT_THROW((void)normalize(R"("serial":"123456789012345678901234567890123")"),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(R"("serial":230322270012)"), core::ProblemError);
+  EXPECT_THROW((void)normalize(R"("topics":{"color_image":"/rgb"})"), core::ProblemError);
+  auto extra_topic = topics;
+  extra_topic.insert(extra_topic.size() - 1U, R"(,"points":"/points")");
+  EXPECT_THROW((void)normalize(extra_topic), core::ProblemError);
+  EXPECT_THROW((void)normalize(R"("image":"manyforge-realsense:2.59.2")"),
+               core::ProblemError);
+}
+
+// Spec 430 §3.2, OD-465 (9), OD-466 (2) and its amendment: the perception
+// component's configuration, closed, with the observe time limit materialized.
+TEST(ClosedSchema, PerceptionComponentSchemaIsClosedAndBuildQualified) {
+  const auto &registry = build_qualified_closed_schema_registry();
+  const auto *schema = registry.find_qualified_value_schema(
+      core::SchemaId("manyforge.value_schema.runtime.perception.v1"),
+      core::SchemaRevision(
+          "sha256:"
+          "d5a6055cc8712a28ed4107d62417ab89a233c9979658e49c1643f89c837cb2bc"));
+  ASSERT_NE(schema, nullptr);
+  const std::string model = R"("workpiece_model":{"model_id":"bracket",
+    "model_revision":"r1","class_names":["bracket"],
+    "meshes":[{"mesh_id":"bracket","mesh_resource_uri":"meshes/bracket.stl",
+      "class_names":["bracket"],
+      "symmetry":{"continuous_axes":[],"discrete_rotations_xyzw":[[0,0,0,1]]}}]})";
+  const std::string base = model + R"(,"order_policy":"highest_first",
+    "max_instances":16,"failed_mark_match_tolerance_m":0.01,
+    "camera":{"component_id":"bin_camera"})";
+  const auto normalize = [&](const std::string &fields) {
+    return validate_and_normalize_build_qualified_value(
+        *schema, parse_strict_json_model_yaml("{" + fields + "}").root());
+  };
+  const auto normalized = normalize(base);
+  const auto *limit = normalized.normalized_value().find_object_member("observe_time_limit_s");
+  ASSERT_NE(limit, nullptr);
+  EXPECT_EQ(limit->as_number(), 120.0);
+  EXPECT_EQ(normalized.normalized_value().find_object_member("max_posed_per_observation"),
+            nullptr);
+  EXPECT_NO_THROW((void)normalize(base + R"(,"observe_time_limit_s":30,
+    "max_posed_per_observation":4,"mock":{"bin_contents":[{"class_name":"bracket",
+    "pose_in_cell":{"position_m":[0.4,0,0.1],"orientation_xyzw":[0,0,0,1]}}],
+    "noise":{"seed":7,"position_stddev_m":0.001,"miss_probability":0.1}})"));
+  EXPECT_THROW((void)normalize(model), core::ProblemError);
+  EXPECT_THROW((void)normalize(base + R"(,"observe_time_limit_s":0.5)"), core::ProblemError);
+  EXPECT_THROW((void)normalize(base + R"(,"observe_time_limit_s":601)"), core::ProblemError);
+  EXPECT_THROW((void)normalize(base + R"(,"max_posed_per_observation":0)"),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(base + R"(,"max_posed_per_observation":129)"),
+               core::ProblemError);
+  auto many = base;
+  many.replace(many.find("16"), 2U, "129");
+  EXPECT_THROW((void)normalize(many), core::ProblemError);
+  EXPECT_THROW((void)normalize(base + R"(,"order_policy_extra":1)"), core::ProblemError);
+  // OD-468 (8), (10): a Mock bin entry's optional pose time and score; absent
+  // stays absent (the Mock's defaults: no pose time, score 1).
+  const auto entry = [&](const std::string &extra) {
+    return normalize(base + R"(,"mock":{"bin_contents":[{"class_name":"bracket",
+      "pose_in_cell":{"position_m":[0.4,0,0.1],"orientation_xyzw":[0,0,0,1]})" + extra +
+                     "}]}");
+  };
+  const auto timed = entry(R"(,"pose_time_s":2.5,"score":0.4)");
+  const auto &row = timed.normalized_value()
+                        .find_object_member("mock")
+                        ->find_object_member("bin_contents")
+                        ->as_array()
+                        .front();
+  EXPECT_EQ(row.find_object_member("pose_time_s")->as_number(), 2.5);
+  EXPECT_EQ(row.find_object_member("score")->as_number(), 0.4);
+  const auto plain = entry("");
+  const auto &plain_row = plain.normalized_value()
+                              .find_object_member("mock")
+                              ->find_object_member("bin_contents")
+                              ->as_array()
+                              .front();
+  EXPECT_EQ(plain_row.find_object_member("pose_time_s"), nullptr);
+  EXPECT_EQ(plain_row.find_object_member("score"), nullptr);
+  EXPECT_NO_THROW((void)entry(R"(,"pose_time_s":0,"score":0)"));
+  EXPECT_THROW((void)entry(R"(,"pose_time_s":-1)"), core::ProblemError);
+  EXPECT_THROW((void)entry(R"(,"pose_time_s":601)"), core::ProblemError);
+  EXPECT_THROW((void)entry(R"(,"score":1.5)"), core::ProblemError);
+  EXPECT_THROW((void)entry(R"(,"score":-0.1)"), core::ProblemError);
+  // OD-472 X1: the reuse policy, `none` materialized.
+  EXPECT_EQ(normalized.normalized_value().find_object_member("reuse_policy")->as_string(),
+            "none");
+  EXPECT_NO_THROW((void)normalize(base + R"(,"reuse_policy":"reuse_and_refine")"));
+  EXPECT_THROW((void)normalize(base + R"(,"reuse_policy":"always")"), core::ProblemError);
+  // OD-477 (N3): the camera is required on every lane.
+  {
+    auto cameraless = base;
+    cameraless.erase(cameraless.find(R"(,
+    "camera":{"component_id":"bin_camera"})"));
+    EXPECT_THROW((void)normalize(cameraless), core::ProblemError);
+  }
+  // OD-477 (N1): the warm-start thresholds, typed and bounded; the prior age
+  // (proposal decision 14: on, 30 s) materialized.
+  const std::string warm_thresholds = R"("crop_side":64,"max_reuse":3,
+    "prior_iou":0.85,"prior_center_px":4,"prior_size_ratio":0.05,
+    "unchanged_tol_m":0.002,"unchanged_max_fraction":0.02,
+    "small_change_max_fraction":0.2,"small_change_max_m":0.005,"colour_tol":0.1,
+    "colour_unchanged_max_fraction":0.02,"colour_small_change_max_fraction":0.2,
+    "refine_max_translation_m":0.01,"refine_max_rotation_deg":10)";
+  const auto warm = normalize(base + R"(,"reuse_policy":"refine","warm_start":{)" +
+                              warm_thresholds + "}");
+  const auto &warm_settings = *warm.normalized_value().find_object_member("warm_start");
+  EXPECT_EQ(warm_settings.find_object_member("prior_age_enabled")->as_bool(), true);
+  EXPECT_EQ(warm_settings.find_object_member("prior_max_age_s")->as_number(), 30.0);
+  EXPECT_THROW((void)normalize(base + R"(,"warm_start":{"crop_side":64})"),
+               core::ProblemError);
+  // OD-478 (Q1): the box matching and the crop default to the proposal's
+  // §5.8 values (IoU 0.85, centre 4 px, size 5 %, crop 64).
+  {
+    const std::string gate_only = R"("max_reuse":3,
+      "unchanged_tol_m":0.002,"unchanged_max_fraction":0.02,
+      "small_change_max_fraction":0.2,"small_change_max_m":0.005,"colour_tol":0.1,
+      "colour_unchanged_max_fraction":0.02,"colour_small_change_max_fraction":0.2,
+      "refine_max_translation_m":0.01,"refine_max_rotation_deg":10)";
+    const auto defaulted = normalize(base + R"(,"reuse_policy":"refine","warm_start":{)" +
+                                     gate_only + "}");
+    const auto &values = *defaulted.normalized_value().find_object_member("warm_start");
+    EXPECT_EQ(values.find_object_member("prior_iou")->as_number(), 0.85);
+    EXPECT_EQ(values.find_object_member("prior_center_px")->as_number(), 4.0);
+    EXPECT_EQ(values.find_object_member("prior_size_ratio")->as_number(), 0.05);
+    EXPECT_EQ(values.find_object_member("crop_side")->as_number(), 64.0);
+    EXPECT_EQ(values.find_object_member("prior_age_enabled")->as_bool(), true);
+    EXPECT_EQ(values.find_object_member("prior_max_age_s")->as_number(), 30.0);
+    // Warm start stays off by default: no reuse policy, no warm_start.
+    EXPECT_EQ(normalize(base).normalized_value().find_object_member("warm_start"), nullptr);
+  }
+  {
+    auto zero_iou = warm_thresholds;
+    zero_iou.replace(zero_iou.find("0.85"), 4U, "0");
+    EXPECT_THROW((void)normalize(base + R"(,"warm_start":{)" + zero_iou + "}"),
+                 core::ProblemError);
+  }
+  EXPECT_THROW((void)normalize(base + R"(,"warm_start":{)" + warm_thresholds +
+                               R"(,"unknown":1})"),
+               core::ProblemError);
+  // The Isaac ROS graph's settings (BIN_PICKING_PHASE2_PLAN §4.3): every field
+  // typed and bounded, the defaults materialized; OD-472 X2: the detector kind,
+  // instance masks by default, boxes letterboxed.
+  const auto graph = [&](const std::string &detector_extra) {
+    return normalize(base + R"(,"isaac_ros":{"detector":{"fit":"tiles","input_height":720,
+      "input_width":720,"model_uri":"m/d.onnx","score_threshold":0.5)" + detector_extra +
+                     R"(},"foundationpose":{"refine_model_uri":"m/r.onnx",
+      "score_model_uri":"m/s.onnx"}})");
+  };
+  const auto isaac = graph("");
+  const auto &settings = *isaac.normalized_value().find_object_member("isaac_ros");
+  EXPECT_EQ(settings.find_object_member("detector")->find_object_member("kind")->as_string(),
+            "instance_masks");
+  EXPECT_EQ(settings.find_object_member("settle_frames")->as_number(), 0.0);
+  EXPECT_EQ(settings.find_object_member("flip_check_depth_tolerance_m")->as_number(), 0.002);
+  EXPECT_EQ(settings.find_object_member("foundationpose")
+                ->find_object_member("refine_iterations")
+                ->as_number(),
+            3.0);
+  EXPECT_NO_THROW((void)graph(R"(,"kind":"boxes")"));
+  EXPECT_THROW((void)graph(R"(,"kind":"rectangles")"), core::ProblemError);
+  EXPECT_THROW((void)graph(R"(,"input_depth":3)"), core::ProblemError);
+  EXPECT_THROW((void)normalize(base + R"(,"isaac_ros":{"detector":{"fit":"warp",
+      "input_height":720,"input_width":720,"model_uri":"m/d.onnx","score_threshold":0.5},
+      "foundationpose":{"refine_model_uri":"m/r.onnx","score_model_uri":"m/s.onnx"}})"),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(base + R"(,"isaac_ros":{"detector":{"fit":"tiles",
+      "input_height":720,"input_width":4096,"model_uri":"m/d.onnx","score_threshold":0.5},
+      "foundationpose":{"refine_model_uri":"m/r.onnx","score_model_uri":"m/s.onnx"}})"),
+               core::ProblemError);
+}
+
+// OD-469 P2-6, P2-7, P2-3: the workpiece model's optional grasp set (TCP pose
+// in the part frame, approach direction, tool kind, optional finger width)
+// and flip check (accept score, optional ambiguity as an axis, angle and point
+// in the part frame), closed and bounded.
+TEST(ClosedSchema, PerceptionWorkpieceGraspSetAndFlipCheckAreClosedAndBounded) {
+  const auto &registry = build_qualified_closed_schema_registry();
+  const auto *schema = registry.find_qualified_value_schema(
+      core::SchemaId("manyforge.value_schema.runtime.perception.v1"),
+      core::SchemaRevision(
+          "sha256:"
+          "d5a6055cc8712a28ed4107d62417ab89a233c9979658e49c1643f89c837cb2bc"));
+  ASSERT_NE(schema, nullptr);
+  const auto normalize = [&](const std::string &mesh_extra) {
+    return validate_and_normalize_build_qualified_value(
+        *schema,
+        parse_strict_json_model_yaml(
+            R"({"order_policy":"highest_first","max_instances":16,
+              "failed_mark_match_tolerance_m":0.01,"camera":{"component_id":"bin_camera"},
+              "workpiece_model":{"model_id":"marker","model_revision":"r1",
+                "class_names":["marker"],"meshes":[{"mesh_id":"marker",
+                "mesh_resource_uri":"meshes/marker.obj","class_names":["marker"],
+                "symmetry":{"continuous_axes":["x"],"discrete_rotations_xyzw":[[0,0,0,1]]})" +
+            mesh_extra + "}]}}")
+            .root());
+  };
+  const auto grasp = [](const std::string &extra) {
+    return R"({"tool_kind":"fingers","approach_direction":[0,0,1],
+      "tcp_pose_in_part":{"position_m":[0,0,0],"orientation_xyzw":[1,0,0,0]})" + extra + "}";
+  };
+  // Both optional: absent stays absent.
+  const auto mesh_of = [](const auto &normalized) -> const CanonicalValue & {
+    return normalized.normalized_value()
+        .find_object_member("workpiece_model")
+        ->find_object_member("meshes")
+        ->as_array()
+        .front();
+  };
+  const auto plain = normalize("");
+  EXPECT_EQ(mesh_of(plain).find_object_member("grasp_set"), nullptr);
+  EXPECT_EQ(mesh_of(plain).find_object_member("flip_check"), nullptr);
+  const auto full = normalize(R"(,"grasp_set":[)" + grasp(R"(,"width_m":0.015)") + "," +
+                              R"({"tool_kind":"suction","approach_direction":[0,0,1],
+      "tcp_pose_in_part":{"position_m":[0.01,0,0.0075],"orientation_xyzw":[1,0,0,0]}}],
+      "flip_check":{"accept_score":0.85,
+        "ambiguity":{"axis":[0,0,1],"angle_deg":180,"point":[0.003,0,0]}})");
+  const auto &grasps = mesh_of(full).find_object_member("grasp_set")->as_array();
+  ASSERT_EQ(grasps.size(), 2U);
+  EXPECT_EQ(grasps[0].find_object_member("width_m")->as_number(), 0.015);
+  EXPECT_EQ(grasps[1].find_object_member("width_m"), nullptr);
+  // Shapes and bounds.
+  EXPECT_THROW((void)normalize(R"(,"grasp_set":[])"), core::ProblemError);
+  std::string many = R"(,"grasp_set":[)";
+  for (int index = 0; index != 65; ++index) many += (index == 0 ? "" : ",") + grasp("");
+  EXPECT_THROW((void)normalize(many + "]"), core::ProblemError);
+  EXPECT_THROW((void)normalize(R"(,"grasp_set":[)" +
+                               std::string(R"({"tool_kind":"magnet","approach_direction":[0,0,1],
+      "tcp_pose_in_part":{"position_m":[0,0,0],"orientation_xyzw":[1,0,0,0]}}])")),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(R"(,"grasp_set":[)" + grasp(R"(,"width_m":0)") + "]"),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(R"(,"grasp_set":[)" + grasp(R"(,"stroke_m":0.01)") + "]"),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(R"(,"grasp_set":[{"tool_kind":"fingers","approach_direction":[0,1],
+      "tcp_pose_in_part":{"position_m":[0,0,0],"orientation_xyzw":[1,0,0,0]}}])"),
+               core::ProblemError);
+  EXPECT_NO_THROW((void)normalize(R"(,"flip_check":{"accept_score":0.5})"));
+  EXPECT_THROW((void)normalize(R"(,"flip_check":{"accept_score":1.5})"), core::ProblemError);
+  EXPECT_THROW((void)normalize(R"(,"flip_check":{"accept_score":0.5,
+      "ambiguity":{"axis":[0,0,1],"angle_deg":0,"point":[0,0,0]}})"),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(R"(,"flip_check":{"accept_score":0.5,
+      "ambiguity":{"axis":[0,0,1],"angle_deg":180}})"),
+               core::ProblemError);
+  EXPECT_THROW((void)normalize(R"(,"flip_check":{})"), core::ProblemError);
+  // OD-469 P2-5: 1 to 16 meshes, each with a portable id and 1 to 64 classes.
+  const auto with_meshes = [&](const std::string &meshes) {
+    return validate_and_normalize_build_qualified_value(
+        *schema, parse_strict_json_model_yaml(
+                     R"({"order_policy":"highest_first","max_instances":16,
+              "failed_mark_match_tolerance_m":0.01,
+              "camera":{"component_id":"bin_camera"},
+              "workpiece_model":{"model_id":"marker","model_revision":"r1",
+                "class_names":["marker"],"meshes":[)" +
+                     meshes + "]}}")
+                     .root());
+  };
+  const auto mesh = [](const std::string &id, const std::string &classes) {
+    return R"({"mesh_id":")" + id + R"(","mesh_resource_uri":"m.obj","class_names":)" + classes +
+           R"(,"symmetry":{"continuous_axes":[],"discrete_rotations_xyzw":[[0,0,0,1]]}})";
+  };
+  EXPECT_THROW((void)with_meshes(""), core::ProblemError);
+  EXPECT_THROW((void)with_meshes(mesh("marker", "[]")), core::ProblemError);
+  EXPECT_THROW((void)with_meshes(mesh("not an id", R"(["marker"])")), core::ProblemError);
+  std::string sixteen;
+  for (int index = 0; index != 16; ++index)
+    sixteen += (index == 0 ? "" : ",") + mesh("m" + std::to_string(index), R"(["marker"])");
+  EXPECT_NO_THROW((void)with_meshes(sixteen));  // The compiler refuses the repeated class.
+  EXPECT_THROW((void)with_meshes(sixteen + "," + mesh("m16", R"(["marker"])")),
+               core::ProblemError);
+  // The old model-level mesh and symmetry are gone.
+  EXPECT_THROW((void)validate_and_normalize_build_qualified_value(
+                   *schema, parse_strict_json_model_yaml(
+                                R"({"order_policy":"highest_first","max_instances":16,
+              "failed_mark_match_tolerance_m":0.01,
+              "workpiece_model":{"model_id":"marker","model_revision":"r1",
+                "class_names":["marker"],"mesh_resource_uri":"m.obj","meshes":[)" +
+                                mesh("marker", R"(["marker"])") + "]}}")
+                                .root()),
+               core::ProblemError);
 }
 
 TEST(ClosedSchema, QualifiesEveryAndOnlyTheExactBuiltinCapabilityDefinition) {
@@ -1148,9 +1482,9 @@ TEST(ClosedSchema, CapabilityDefinitionRejectsStaleIdentityAndOpenShape) {
   const auto open_reference = capability_definition_reference(
       expected.capability_id, expected.capability_definition_revision,
       open_shape, store_key);
-  EXPECT_THROW(resolve_and_qualify_capability_definition(open_reference,
-                                                         store_key, open_shape),
-               ClosedSchemaError);
+  ExpectProblem([&] { (void)resolve_and_qualify_capability_definition(open_reference,
+                                                         store_key, open_shape); },
+                "manyforge.capability_definition.v1.unexpected", core::ProblemKind::unknown_member);
 }
 
 TEST(ClosedSchema,
@@ -1236,7 +1570,7 @@ TEST(ClosedSchema, EveryPackagedYamlResourcePassesStrictUniqueKeyIngress) {
         << relative_path;
     ++parsed_count;
   }
-  EXPECT_EQ(parsed_count, 19U);
+  EXPECT_EQ(parsed_count, 22U);
 }
 
 TEST(ClosedSchema,
@@ -1418,7 +1752,7 @@ TEST(ClosedSchema,
                  core::CatalogRecordKind::kComponentType) {
         expected_revision =
             "sha256:"
-            "4c1a934edc63d9da5eac2d1aef76d86142fcb797950a12306009e028d551c3fa";
+            "4f7ca918f4e7f2b784e1ae2e1c8c7793ec70f40298d135121392c95ba0528696";
         expected_path = "catalog/manyforge.component_type.v1.yaml";
       } else if (built.record_kind() ==
                  core::CatalogRecordKind::kControlInterfaceContract) {
@@ -1504,6 +1838,9 @@ TEST(ClosedSchema,
       "value/manyforge.value_schema.runtime.ros2_control_execution.v1.yaml",
       "value/manyforge.value_schema.runtime.io_provider_execution.v1.yaml",
       "value/manyforge.value_schema.runtime.pose_source.v2.yaml",
+      "value/manyforge.value_schema.runtime.perception.v1.yaml",
+      "value/manyforge.value_schema.runtime.camera.v1.yaml",
+      "value/manyforge.value_schema.calibration.handeye.v1.yaml",
   };
   EXPECT_EQ(source_tree_yaml, expected_source_tree_yaml);
 }
@@ -1514,9 +1851,8 @@ TEST(ClosedSchema, RejectsWrongDeclaredRevisionAfterNormalization) {
   const auto digest = yaml.find("sha256:37985");
   ASSERT_NE(digest, std::string::npos);
   yaml[digest + 7U] = 'f';
-  EXPECT_THROW(
-      compile_closed_schema_descriptor(parse_strict_json_model_yaml(yaml)),
-      ClosedSchemaError);
+  ExpectProblem([&] { (void)compile_closed_schema_descriptor(parse_strict_json_model_yaml(yaml)); },
+                "schema.schema_revision", core::ProblemKind::stale);
 }
 
 TEST(ClosedSchema, PinsEnumAndKeyPathBootstrapCeilings) {
@@ -1528,18 +1864,44 @@ TEST(ClosedSchema, PinsEnumAndKeyPathBootstrapCeilings) {
       parse_strict_json_model_yaml(exact_key_path_limit_schema()));
   EXPECT_EQ(exact_paths.root_shape(), ClosedSchemaRootShape::kArray);
   expect_compile_error(enum_limit_schema(kMaxClosedSchemaEnumValues + 1U),
-                       "item count outside [1, 1024]");
+                       "schema.definitions[0].value_schema.constraints[0].values",
+                       core::ProblemKind::too_large);
+  // The count over the limit is the offending value; the limit is expected.
+  const auto too_many = problem_actual::CaughtProblem(
+      [] {
+        (void)compile_closed_schema_descriptor(parse_strict_json_model_yaml(
+            enum_limit_schema(kMaxClosedSchemaEnumValues + 1U)));
+      },
+      "schema.definitions[0].value_schema.constraints[0].values",
+      core::ProblemKind::too_large);
+  ASSERT_TRUE(too_many.has_value());
+  problem_actual::ExpectActualNumber(*too_many,
+                           static_cast<double>(kMaxClosedSchemaEnumValues + 1U));
+  const auto *limit = too_many->problem().expected.Aslimit();
+  ASSERT_NE(limit, nullptr);
+  EXPECT_EQ(limit->limit, kMaxClosedSchemaEnumValues);
   expect_compile_error(
       invalid_key_path_schema(kMaxClosedSchemaKeyPaths + 1U, 1U),
-      "item count outside [1, 16]");
+      "schema.definitions[0].value_schema.collection.key_paths",
+      core::ProblemKind::too_large);
   expect_compile_error(
       invalid_key_path_schema(1U, kMaxClosedSchemaKeyPathSegments + 1U),
-      "item count outside [1, 16]");
+      "schema.definitions[0].value_schema.collection.key_paths[0]",
+      core::ProblemKind::too_large);
 }
 
 TEST(ClosedSchema, DeepReferenceFailuresAreIterativeAndDeterministic) {
-  expect_compile_error(local_ref_cycle_schema(kMaxClosedSchemaDefinitions),
-                       "local_ref cycle is forbidden");
+  // The closing edge: the definition the cycle returns to is the path key,
+  // the definition that refers back to it the offending value.
+  const auto cycle = problem_actual::CaughtProblem(
+      [] {
+        (void)compile_closed_schema_descriptor(parse_strict_json_model_yaml(
+            local_ref_cycle_schema(kMaxClosedSchemaDefinitions)));
+      },
+      "definitions.alias_0", core::ProblemKind::graph_shape);
+  ASSERT_TRUE(cycle.has_value());
+  problem_actual::ExpectActualText(
+      *cycle, "alias_" + std::to_string(kMaxClosedSchemaDefinitions - 1U));
   const auto depth_64 = compile_closed_schema_descriptor(
       parse_strict_json_model_yaml(ref_expanded_depth_schema(
           64U,
@@ -1551,7 +1913,7 @@ TEST(ClosedSchema, DeepReferenceFailuresAreIterativeAndDeterministic) {
           65U,
           "sha256:"
           "1baa020354ffe2c111ab7937fd5a6787aa4af9c833423290fb865da22e54b731"),
-      "ref-expanded collection depth 65 exceeds 64");
+      "definitions.depth_0", core::ProblemKind::too_large);
 }
 
 TEST(ClosedSchema, MaterializedDefaultsCountTowardAggregateScalarBudget) {
@@ -1591,10 +1953,9 @@ definitions:
       parse_strict_json_model_yaml(schema_yaml));
   EXPECT_NO_THROW(validate_and_normalize_unqualified_artifact_candidate(
       schema, parse_strict_json_model_yaml(repeated_empty_objects(16209U))));
-  EXPECT_THROW(
-      validate_and_normalize_unqualified_artifact_candidate(
-          schema, parse_strict_json_model_yaml(repeated_empty_objects(16210U))),
-      ClosedSchemaError);
+  ExpectProblem([&] { (void)validate_and_normalize_unqualified_artifact_candidate(
+          schema, parse_strict_json_model_yaml(repeated_empty_objects(16210U))); },
+                "manyforge.closed_schema.output_budget_probe.v1[16209].payload.default", core::ProblemKind::too_large);
 }
 
 TEST(ClosedSchema, MaterializedDefaultsAndMappingKeysCountTowardNodeBudget) {
@@ -1632,10 +1993,9 @@ definitions:
 )"));
   EXPECT_NO_THROW(validate_and_normalize_unqualified_artifact_candidate(
       schema, parse_strict_json_model_yaml(repeated_empty_objects(83333U))));
-  EXPECT_THROW(
-      validate_and_normalize_unqualified_artifact_candidate(
-          schema, parse_strict_json_model_yaml(repeated_empty_objects(83334U))),
-      ClosedSchemaError);
+  ExpectProblem([&] { (void)validate_and_normalize_unqualified_artifact_candidate(
+          schema, parse_strict_json_model_yaml(repeated_empty_objects(83334U))); },
+                "manyforge.closed_schema.node_budget_probe.v1[83333]", core::ProblemKind::too_large);
 }
 
 TEST(ClosedSchema, CompleteCanonicalValueOutputBudgetEnforcesEveryV1Limit) {
@@ -1650,15 +2010,19 @@ TEST(ClosedSchema, CompleteCanonicalValueOutputBudgetEnforcesEveryV1Limit) {
   };
   EXPECT_NO_THROW(detail::validate_canonical_value_output_budget(
       nested_value(kMaxArtifactNestingDepth)));
-  EXPECT_THROW(detail::validate_canonical_value_output_budget(
-                   nested_value(kMaxArtifactNestingDepth + 1U)),
-               ClosedSchemaError);
+  std::string nested_path = "canonical_value";
+  for (std::size_t index = 0U; index < kMaxArtifactNestingDepth; ++index) {
+    nested_path += "[0]";
+  }
+  ExpectProblem([&] { (void)detail::validate_canonical_value_output_budget(
+                   nested_value(kMaxArtifactNestingDepth + 1U)); },
+                nested_path, core::ProblemKind::too_large);
 
   EXPECT_NO_THROW(detail::validate_canonical_value_output_budget(
       CanonicalValue(std::string(kMaxArtifactScalarBytes, 'x'))));
-  EXPECT_THROW(detail::validate_canonical_value_output_budget(CanonicalValue(
-                   std::string(kMaxArtifactScalarBytes + 1U, 'x'))),
-               ClosedSchemaError);
+  ExpectProblem([&] { (void)detail::validate_canonical_value_output_budget(CanonicalValue(
+                   std::string(kMaxArtifactScalarBytes + 1U, 'x'))); },
+                "canonical_value", core::ProblemKind::too_large);
 
   auto keyed_node_aggregate = [](std::size_t item_count) {
     CanonicalValue::Array items(item_count, CanonicalValue(nullptr));
@@ -1666,9 +2030,9 @@ TEST(ClosedSchema, CompleteCanonicalValueOutputBudgetEnforcesEveryV1Limit) {
   };
   EXPECT_NO_THROW(detail::validate_canonical_value_output_budget(
       keyed_node_aggregate(kMaxArtifactNodeCount - 3U)));
-  EXPECT_THROW(detail::validate_canonical_value_output_budget(
-                   keyed_node_aggregate(kMaxArtifactNodeCount - 2U)),
-               ClosedSchemaError);
+  ExpectProblem([&] { (void)detail::validate_canonical_value_output_budget(
+                   keyed_node_aggregate(kMaxArtifactNodeCount - 2U)); },
+                "canonical_value.members[0].value[249997]", core::ProblemKind::too_large);
 
   const auto scalar_size = kMaxNormalizedAggregateScalarBytes / 16U - 2U;
   auto scalar_aggregate = [scalar_size](bool append_overflow) {
@@ -1684,9 +2048,8 @@ TEST(ClosedSchema, CompleteCanonicalValueOutputBudgetEnforcesEveryV1Limit) {
   };
   EXPECT_NO_THROW(
       detail::validate_canonical_value_output_budget(scalar_aggregate(false)));
-  EXPECT_THROW(
-      detail::validate_canonical_value_output_budget(scalar_aggregate(true)),
-      ClosedSchemaError);
+  ExpectProblem([&] { (void)detail::validate_canonical_value_output_budget(scalar_aggregate(true)); },
+                "canonical_value[16]", core::ProblemKind::too_large);
 }
 
 TEST(ClosedSchema,
@@ -1707,9 +2070,9 @@ TEST(ClosedSchema,
     EXPECT_NO_THROW(detail::validate_canonical_value_output_budget_cumulatively(
         large_configuration, budget));
   }
-  EXPECT_THROW(detail::validate_canonical_value_output_budget_cumulatively(
-                   large_configuration, budget),
-               ClosedSchemaError);
+  ExpectProblem([&] { (void)detail::validate_canonical_value_output_budget_cumulatively(
+                   large_configuration, budget); },
+                "canonical_value.members[0].value", core::ProblemKind::too_large);
 
   detail::CumulativeNormalizedValueBudget node_budget;
   const CanonicalValue half_node_budget(CanonicalValue::Array(
@@ -1719,9 +2082,9 @@ TEST(ClosedSchema,
   EXPECT_NO_THROW(detail::validate_canonical_value_output_budget_cumulatively(
       half_node_budget, node_budget));
   EXPECT_EQ(node_budget.nodes, kMaxArtifactNodeCount);
-  EXPECT_THROW(detail::validate_canonical_value_output_budget_cumulatively(
-                   CanonicalValue(nullptr), node_budget),
-               ClosedSchemaError);
+  ExpectProblem([&] { (void)detail::validate_canonical_value_output_budget_cumulatively(
+                   CanonicalValue(nullptr), node_budget); },
+                "canonical_value", core::ProblemKind::too_large);
 
   // The final one-shot graph budget counts graph-owned content and all
   // configurations together rather than resetting at field boundaries.
@@ -1730,13 +2093,12 @@ TEST(ClosedSchema,
   for (std::size_t index = 0U; index < 15U; ++index) {
     configurations.push_back(large_configuration);
   }
-  EXPECT_THROW(
-      detail::validate_canonical_value_output_budget(value_object({
+  ExpectProblem([&] { (void)detail::validate_canonical_value_output_budget(value_object({
           {"cell_id", CanonicalValue("cell_a")},
           {"graph_owned_payload", one_mebibyte_scalar},
           {"configurations", CanonicalValue(std::move(configurations))},
-      })),
-      ClosedSchemaError);
+      })); },
+                "canonical_value.members[2].value", core::ProblemKind::too_large);
 }
 
 TEST(ClosedSchema, RosGripperTargetRowColdDecodesThirteenFields) {
@@ -1788,10 +2150,20 @@ TEST(ClosedSchema, RosGripperTargetRowRejectsForeignFieldAtBothBoundaries) {
         "foreign_timeout", core::JsonValueDTO{2.5});
     auto foreign_unit = graph.runtime_units.front();
     foreign_unit.configuration.at("gripper_target_configurations").value = rows;
-    EXPECT_THROW((void)detail::require_ros2_control_execution_runtime_required_rows(
-                     graph, foreign_unit), RetainedBundleError);
-    EXPECT_THROW((void)detail::decode_ros2_control_execution_gripper_target_configurations(rows),
-                 RetainedBundleError);
+    for (const auto &call : std::array<std::function<void()>, 2U>{
+             [&] {
+               (void)detail::require_ros2_control_execution_runtime_required_rows(graph,
+                                                                                  foreign_unit);
+             },
+             [&] { (void)detail::decode_ros2_control_execution_gripper_target_configurations(rows); }}) {
+      try {
+        call();
+        ADD_FAILURE() << "a foreign gripper row field must refuse";
+      } catch (const core::ProblemError &error) {
+        EXPECT_EQ(error.problem().path, "gripper_target_configurations[0]");
+        EXPECT_EQ(error.problem().problem, core::ProblemKind::unknown_member);
+      }
+    }
   }
 }
 

@@ -145,7 +145,7 @@
       "kind": "stage_manual_result",
       "link": "p1",
       "producer": "manyforge_headless_api/models.py:ManualResultStageRequest",
-      "sha256": "sha256:eae9396c4a10248c89006bef798715fb846ca06d64fdb0d9bfe0ba9dae19d1b4"
+      "sha256": "sha256:9ac43d6eca7dbfed49a82cd897b7217577db43863b861dcb78736ce0704becb9"
     },
     {
       "file": "p1/start_motion.json",

@@ -1,12 +1,12 @@
-import type { ApplyCommandRow, ApplyCommandRowKind, JsonValue } from '../types/api';
+import type { ApplyCommandRow, ApplyCommandRowKind } from '../types/api';
 import type { ApplyResult } from '../types/components';
 
 let nextKey = 1;
 
 /**
  * An Apply-level command's row as the reply carries it when the command had
- * already ended (OD-214), stating `result`: the end's code is the ApplyResult
- * error's code and its details carry the component rows.
+ * already ended (OD-214), stating `result`: the end's error carries the
+ * ApplyResult error's code and the row the component rows.
  */
 export function endedApplyRow(
   result: ApplyResult,
@@ -19,10 +19,11 @@ export function endedApplyRow(
     step: 'preparing_components',
     stepSource: null,
     acceptedAtNs: 1,
+    components: result.components,
     end: {
       outcome: result.outcome,
-      code: result.outcome === 'succeeded' ? null : result.error?.code ?? 'apply_failed',
-      details: { components: result.components as unknown as JsonValue },
+      error: result.outcome === 'succeeded' ? null
+        : { code: result.error?.code ?? 'apply_failed', details: {}, producer: 'composer' },
       finishedAtNs: 2,
     },
   };
@@ -42,6 +43,7 @@ export function endedProgramApplyRow(
     step: managerApply === null ? 'previewing' : 'applying',
     stepSource: managerApply === null ? null : { status: 'manager_apply', ...managerApply },
     acceptedAtNs: '1',
-    end: { outcome: 'succeeded', code: null, details: null, finishedAtNs: '2' },
+    components: null,
+    end: { outcome: 'succeeded', error: null, finishedAtNs: '2' },
   };
 }

@@ -1,0 +1,890 @@
+api_version: manyforge.closed_schema.v1
+schema_id: manyforge.value_schema.runtime.perception.v1
+schema_revision: sha256:d5a6055cc8712a28ed4107d62417ab89a233c9979658e49c1643f89c837cb2bc
+schema_purpose: value
+root_definition_id: perception_component_configuration
+definitions:
+- definition_id: perception_component_configuration
+  value_schema:
+    kind: object
+    fields:
+    - field_id: camera
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: object
+        fields:
+        - field_id: component_id
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: string
+            constraints:
+            - kind: string_format
+              value: portable_id
+    - field_id: failed_mark_match_tolerance_m
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: number
+        constraints:
+        - kind: exclusive_minimum
+          value: 0
+        - kind: maximum
+          value: 1
+    - field_id: isaac_ros
+      presence: optional
+      default:
+        kind: absent
+      value_schema:
+        kind: object
+        fields:
+        - field_id: detector
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: object
+            fields:
+            - field_id: fit
+              presence: required
+              default:
+                kind: absent
+              value_schema:
+                kind: scalar
+                scalar_type: string
+                constraints:
+                - kind: enum
+                  values:
+                  - center_crop
+                  - letterbox
+                  - stretch
+                  - tiles
+            - field_id: input_height
+              presence: required
+              default:
+                kind: absent
+              value_schema:
+                kind: scalar
+                scalar_type: integer
+                constraints:
+                - kind: maximum
+                  value: 2048
+                - kind: minimum
+                  value: 32
+            - field_id: input_width
+              presence: required
+              default:
+                kind: absent
+              value_schema:
+                kind: scalar
+                scalar_type: integer
+                constraints:
+                - kind: maximum
+                  value: 2048
+                - kind: minimum
+                  value: 32
+            - field_id: kind
+              presence: optional
+              default:
+                kind: materialized
+                value: instance_masks
+              value_schema:
+                kind: scalar
+                scalar_type: string
+                constraints:
+                - kind: enum
+                  values:
+                  - boxes
+                  - instance_masks
+            - field_id: model_uri
+              presence: required
+              default:
+                kind: absent
+              value_schema:
+                kind: scalar
+                scalar_type: string
+                constraints:
+                - kind: max_length
+                  value: 4096
+                - kind: min_length
+                  value: 1
+            - field_id: score_threshold
+              presence: required
+              default:
+                kind: absent
+              value_schema:
+                kind: scalar
+                scalar_type: number
+                constraints:
+                - kind: exclusive_minimum
+                  value: 0
+                - kind: maximum
+                  value: 0.99
+        - field_id: flip_check_depth_tolerance_m
+          presence: optional
+          default:
+            kind: materialized
+            value: 0.002
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: exclusive_minimum
+              value: 0
+            - kind: maximum
+              value: 0.05
+        - field_id: foundationpose
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: object
+            fields:
+            - field_id: refine_iterations
+              presence: optional
+              default:
+                kind: materialized
+                value: 3
+              value_schema:
+                kind: scalar
+                scalar_type: integer
+                constraints:
+                - kind: maximum
+                  value: 10
+                - kind: minimum
+                  value: 1
+            - field_id: refine_model_uri
+              presence: required
+              default:
+                kind: absent
+              value_schema:
+                kind: scalar
+                scalar_type: string
+                constraints:
+                - kind: max_length
+                  value: 4096
+                - kind: min_length
+                  value: 1
+            - field_id: score_model_uri
+              presence: required
+              default:
+                kind: absent
+              value_schema:
+                kind: scalar
+                scalar_type: string
+                constraints:
+                - kind: max_length
+                  value: 4096
+                - kind: min_length
+                  value: 1
+        - field_id: settle_frames
+          presence: optional
+          default:
+            kind: materialized
+            value: 0
+          value_schema:
+            kind: scalar
+            scalar_type: integer
+            constraints:
+            - kind: maximum
+              value: 30
+            - kind: minimum
+              value: 0
+    - field_id: max_instances
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: integer
+        constraints:
+        - kind: maximum
+          value: 128
+        - kind: minimum
+          value: 1
+    - field_id: max_posed_per_observation
+      presence: optional
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: integer
+        constraints:
+        - kind: maximum
+          value: 128
+        - kind: minimum
+          value: 1
+    - field_id: mock
+      presence: optional
+      default:
+        kind: absent
+      value_schema:
+        kind: object
+        fields:
+        - field_id: bin_contents
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: array
+            min_items: 0
+            max_items: 1024
+            collection:
+              kind: ordered
+            item_schema:
+              kind: object
+              fields:
+              - field_id: class_name
+                presence: required
+                default:
+                  kind: absent
+                value_schema:
+                  kind: scalar
+                  scalar_type: string
+                  constraints:
+                  - kind: string_format
+                    value: portable_id
+              - field_id: pose_in_cell
+                presence: required
+                default:
+                  kind: absent
+                value_schema:
+                  kind: object
+                  fields:
+                  - field_id: orientation_xyzw
+                    presence: required
+                    default:
+                      kind: absent
+                    value_schema:
+                      kind: array
+                      min_items: 4
+                      max_items: 4
+                      collection:
+                        kind: ordered
+                      item_schema:
+                        kind: scalar
+                        scalar_type: number
+                        constraints: []
+                  - field_id: position_m
+                    presence: required
+                    default:
+                      kind: absent
+                    value_schema:
+                      kind: array
+                      min_items: 3
+                      max_items: 3
+                      collection:
+                        kind: ordered
+                      item_schema:
+                        kind: scalar
+                        scalar_type: number
+                        constraints: []
+              - field_id: pose_time_s
+                presence: optional
+                default:
+                  kind: absent
+                value_schema:
+                  kind: scalar
+                  scalar_type: number
+                  constraints:
+                  - kind: maximum
+                    value: 600
+                  - kind: minimum
+                    value: 0
+              - field_id: score
+                presence: optional
+                default:
+                  kind: absent
+                value_schema:
+                  kind: scalar
+                  scalar_type: number
+                  constraints:
+                  - kind: maximum
+                    value: 1
+                  - kind: minimum
+                    value: 0
+        - field_id: noise
+          presence: optional
+          default:
+            kind: absent
+          value_schema:
+            kind: object
+            fields:
+            - field_id: miss_probability
+              presence: required
+              default:
+                kind: absent
+              value_schema:
+                kind: scalar
+                scalar_type: number
+                constraints:
+                - kind: maximum
+                  value: 1
+                - kind: minimum
+                  value: 0
+            - field_id: position_stddev_m
+              presence: required
+              default:
+                kind: absent
+              value_schema:
+                kind: scalar
+                scalar_type: number
+                constraints:
+                - kind: maximum
+                  value: 0.1
+                - kind: minimum
+                  value: 0
+            - field_id: seed
+              presence: required
+              default:
+                kind: absent
+              value_schema:
+                kind: scalar
+                scalar_type: integer
+                constraints:
+                - kind: maximum
+                  value: 4294967295
+                - kind: minimum
+                  value: 0
+    - field_id: observe_time_limit_s
+      presence: optional
+      default:
+        kind: materialized
+        value: 120
+      value_schema:
+        kind: scalar
+        scalar_type: number
+        constraints:
+        - kind: maximum
+          value: 600
+        - kind: minimum
+          value: 1
+    - field_id: order_policy
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: string
+        constraints:
+        - kind: enum
+          values:
+          - best_score
+          - highest_first
+    - field_id: reuse_policy
+      presence: optional
+      default:
+        kind: materialized
+        value: none
+      value_schema:
+        kind: scalar
+        scalar_type: string
+        constraints:
+        - kind: enum
+          values:
+          - none
+          - refine
+          - reuse_and_refine
+    - field_id: warm_start
+      presence: optional
+      default:
+        kind: absent
+      value_schema:
+        kind: object
+        fields:
+        - field_id: colour_small_change_max_fraction
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: maximum
+              value: 1
+            - kind: minimum
+              value: 0
+        - field_id: colour_tol
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: maximum
+              value: 1
+            - kind: minimum
+              value: 0
+        - field_id: colour_unchanged_max_fraction
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: maximum
+              value: 1
+            - kind: minimum
+              value: 0
+        - field_id: crop_side
+          presence: optional
+          default:
+            kind: materialized
+            value: 64
+          value_schema:
+            kind: scalar
+            scalar_type: integer
+            constraints:
+            - kind: maximum
+              value: 256
+            - kind: minimum
+              value: 2
+        - field_id: max_reuse
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: integer
+            constraints:
+            - kind: maximum
+              value: 1000
+            - kind: minimum
+              value: 1
+        - field_id: prior_center_px
+          presence: optional
+          default:
+            kind: materialized
+            value: 4
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: maximum
+              value: 1000
+            - kind: minimum
+              value: 0
+        - field_id: prior_age_enabled
+          presence: optional
+          default:
+            kind: materialized
+            value: true
+          value_schema:
+            kind: scalar
+            scalar_type: boolean
+            constraints: []
+        - field_id: prior_iou
+          presence: optional
+          default:
+            kind: materialized
+            value: 0.85
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: maximum
+              value: 1
+            - kind: exclusive_minimum
+              value: 0
+        - field_id: prior_max_age_s
+          presence: optional
+          default:
+            kind: materialized
+            value: 30
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: maximum
+              value: 3600
+            - kind: exclusive_minimum
+              value: 0
+        - field_id: prior_size_ratio
+          presence: optional
+          default:
+            kind: materialized
+            value: 0.05
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: maximum
+              value: 1
+            - kind: minimum
+              value: 0
+        - field_id: refine_max_rotation_deg
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: maximum
+              value: 180
+            - kind: minimum
+              value: 0
+        - field_id: refine_max_translation_m
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: maximum
+              value: 1
+            - kind: minimum
+              value: 0
+        - field_id: small_change_max_fraction
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: maximum
+              value: 1
+            - kind: minimum
+              value: 0
+        - field_id: small_change_max_m
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: maximum
+              value: 1
+            - kind: minimum
+              value: 0
+        - field_id: unchanged_max_fraction
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: maximum
+              value: 1
+            - kind: minimum
+              value: 0
+        - field_id: unchanged_tol_m
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: maximum
+              value: 1
+            - kind: minimum
+              value: 0
+    - field_id: workpiece_model
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: object
+        fields:
+        - field_id: class_names
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: array
+            min_items: 1
+            max_items: 64
+            collection:
+              kind: ordered
+            item_schema:
+              kind: scalar
+              scalar_type: string
+              constraints:
+              - kind: string_format
+                value: portable_id
+        - field_id: meshes
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: array
+            min_items: 1
+            max_items: 16
+            collection:
+              kind: ordered
+            item_schema:
+              kind: object
+              fields:
+              - field_id: class_names
+                presence: required
+                default:
+                  kind: absent
+                value_schema:
+                  kind: array
+                  min_items: 1
+                  max_items: 64
+                  collection:
+                    kind: scalar_set
+                  item_schema:
+                    kind: scalar
+                    scalar_type: string
+                    constraints:
+                    - kind: string_format
+                      value: portable_id
+              - field_id: flip_check
+                presence: optional
+                default:
+                  kind: absent
+                value_schema:
+                  kind: object
+                  fields:
+                  - field_id: accept_score
+                    presence: required
+                    default:
+                      kind: absent
+                    value_schema:
+                      kind: scalar
+                      scalar_type: number
+                      constraints:
+                      - kind: maximum
+                        value: 1
+                      - kind: minimum
+                        value: 0
+                  - field_id: ambiguity
+                    presence: optional
+                    default:
+                      kind: absent
+                    value_schema:
+                      kind: object
+                      fields:
+                      - field_id: angle_deg
+                        presence: required
+                        default:
+                          kind: absent
+                        value_schema:
+                          kind: scalar
+                          scalar_type: number
+                          constraints:
+                          - kind: exclusive_minimum
+                            value: 0
+                          - kind: maximum
+                            value: 360
+                      - field_id: axis
+                        presence: required
+                        default:
+                          kind: absent
+                        value_schema:
+                          kind: array
+                          min_items: 3
+                          max_items: 3
+                          collection:
+                            kind: ordered
+                          item_schema:
+                            kind: scalar
+                            scalar_type: number
+                            constraints: []
+                      - field_id: point
+                        presence: required
+                        default:
+                          kind: absent
+                        value_schema:
+                          kind: array
+                          min_items: 3
+                          max_items: 3
+                          collection:
+                            kind: ordered
+                          item_schema:
+                            kind: scalar
+                            scalar_type: number
+                            constraints: []
+              - field_id: grasp_set
+                presence: optional
+                default:
+                  kind: absent
+                value_schema:
+                  kind: array
+                  min_items: 1
+                  max_items: 64
+                  collection:
+                    kind: ordered
+                  item_schema:
+                    kind: object
+                    fields:
+                    - field_id: approach_direction
+                      presence: required
+                      default:
+                        kind: absent
+                      value_schema:
+                        kind: array
+                        min_items: 3
+                        max_items: 3
+                        collection:
+                          kind: ordered
+                        item_schema:
+                          kind: scalar
+                          scalar_type: number
+                          constraints: []
+                    - field_id: tcp_pose_in_part
+                      presence: required
+                      default:
+                        kind: absent
+                      value_schema:
+                        kind: object
+                        fields:
+                        - field_id: orientation_xyzw
+                          presence: required
+                          default:
+                            kind: absent
+                          value_schema:
+                            kind: array
+                            min_items: 4
+                            max_items: 4
+                            collection:
+                              kind: ordered
+                            item_schema:
+                              kind: scalar
+                              scalar_type: number
+                              constraints: []
+                        - field_id: position_m
+                          presence: required
+                          default:
+                            kind: absent
+                          value_schema:
+                            kind: array
+                            min_items: 3
+                            max_items: 3
+                            collection:
+                              kind: ordered
+                            item_schema:
+                              kind: scalar
+                              scalar_type: number
+                              constraints: []
+                    - field_id: tool_kind
+                      presence: required
+                      default:
+                        kind: absent
+                      value_schema:
+                        kind: scalar
+                        scalar_type: string
+                        constraints:
+                        - kind: enum
+                          values:
+                          - fingers
+                          - suction
+                    - field_id: width_m
+                      presence: optional
+                      default:
+                        kind: absent
+                      value_schema:
+                        kind: scalar
+                        scalar_type: number
+                        constraints:
+                        - kind: exclusive_minimum
+                          value: 0
+                        - kind: maximum
+                          value: 1
+              - field_id: mesh_id
+                presence: required
+                default:
+                  kind: absent
+                value_schema:
+                  kind: scalar
+                  scalar_type: string
+                  constraints:
+                  - kind: string_format
+                    value: portable_id
+              - field_id: mesh_resource_uri
+                presence: required
+                default:
+                  kind: absent
+                value_schema:
+                  kind: scalar
+                  scalar_type: string
+                  constraints:
+                  - kind: max_length
+                    value: 4096
+                  - kind: min_length
+                    value: 1
+              - field_id: symmetry
+                presence: required
+                default:
+                  kind: absent
+                value_schema:
+                  kind: object
+                  fields:
+                  - field_id: continuous_axes
+                    presence: required
+                    default:
+                      kind: absent
+                    value_schema:
+                      kind: array
+                      min_items: 0
+                      max_items: 3
+                      collection:
+                        kind: scalar_set
+                      item_schema:
+                        kind: scalar
+                        scalar_type: string
+                        constraints:
+                        - kind: enum
+                          values:
+                          - x
+                          - y
+                          - z
+                  - field_id: discrete_rotations_xyzw
+                    presence: required
+                    default:
+                      kind: absent
+                    value_schema:
+                      kind: array
+                      min_items: 1
+                      max_items: 64
+                      collection:
+                        kind: ordered
+                      item_schema:
+                        kind: array
+                        min_items: 4
+                        max_items: 4
+                        collection:
+                          kind: ordered
+                        item_schema:
+                          kind: scalar
+                          scalar_type: number
+                          constraints: []
+        - field_id: model_id
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: string
+            constraints:
+            - kind: max_length
+              value: 256
+            - kind: min_length
+              value: 1
+        - field_id: model_revision
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: string
+            constraints:
+            - kind: max_length
+              value: 256
+            - kind: min_length
+              value: 1

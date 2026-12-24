@@ -1224,29 +1224,47 @@ def test_program_settings_mutation_is_validated_and_draft_only(
         json={**_fence(empty), "path": str(source)},
     ).json()
 
-    response = client.post(
-        "/api/program/draft/mutations",
-        json={
-            **_fence(opened),
-            "mutation": "program_draft_update_settings",
-            "arguments": {
-                "program_profile": "manyforge-cell-v1",
-                "compatibility": {
-                    "assistant": "optional",
-                    "requires": ["scene.mutable"],
-                    "tags": ["pick"],
-                },
-                "execution_groups": {},
-            },
-        },
-    )
+    def mutate(workspace: dict, mutation: str, arguments: dict) -> dict:
+        response = client.post(
+            "/api/program/draft/mutations",
+            json={**_fence(workspace), "mutation": mutation, "arguments": arguments},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["workspace"]
 
-    assert response.status_code == 200, response.text
-    workspace = response.json()["workspace"]
-    assert workspace["draft"]["program"]["compatibility"]["requires"] == [
-        "scene.mutable",
-    ]
-    assert workspace["hasUnsavedChanges"] is True
+    # A declared group no node uses is validated: the draft keeps the
+    # authoring and names the unused declaration; no Program is built.
+    unused = mutate(opened, "program_draft_update_settings", {
+        "program_profile": "manyforge-cell-v1", "execution_groups": {"pick": {}},
+    })
+    assert unused["draft"]["program"] is None
+    assert unused["draft"]["authoring"]["execution_groups"] == {"pick": {}}
+    assert [(d["code"], d["path"]) for d in unused["draft"]["diagnostics"]] == [
+        ("authoring_program_invalid", "execution_groups")]
+    assert "unused declarations ['pick']" in unused["draft"]["diagnostics"][0]["message"]
+    assert unused["hasUnsavedChanges"] is True
+
+    # Once a node uses the group, the same declaration is valid.
+    used = mutate(unused, "program_draft_update_node_policies", {
+        "instance_id": "move_to_pick",
+        "recovery_policy": {"allow_intervention": False, "max_retries": 0},
+        "operator_stop_policy": "inherit",
+        "execution_groups": ["pick"],
+    })
+    assert used["draft"]["diagnostics"] == []
+    assert used["draft"]["program"]["execution_groups"] == {"pick": {}}
+
+    # A valid settings update applies with no diagnostics.
+    settings = mutate(used, "program_draft_update_settings", {
+        "program_profile": "manyforge-cell-v1", "execution_groups": {"pick": {}},
+        "look_ahead_motions": 0, "min_background_cycle_s": 0.25,
+    })
+    assert settings["draft"]["diagnostics"] == []
+    program = settings["draft"]["program"]
+    assert program["execution_groups"] == {"pick": {}}
+    assert program["look_ahead_motions"] == 0
+    assert program["min_background_cycle_s"] == 0.25
+    assert settings["hasUnsavedChanges"] is True
     assert source.read_bytes() == original_bytes
 
 
@@ -1853,9 +1871,10 @@ def test_program_apply_sends_the_browser_start_id_and_a_fresh_manager_key(
     monkeypatch.setattr(routes_draft, "_workspace", lambda _s: {})
     monkeypatch.setattr(state, "_manager_current", lambda _s, **_kw: ("bundle", "graph"))
 
-    def execute(intent, claim, *, apply, prepared=None, prepare_only=False):
+    def execute(intent, claim, *, apply, prepared=None, prepare_only=False, apply_kind=None):
         if prepare_only:
             return {"confirmation_required": False, "prepared_activation": {}}
+        assert apply_kind == "apply"  # the route's own kind goes to the Manager
         submitted.append(intent)
         return {"status": "accepted", "apply_id": 1, "apply_generation": 4}
 
@@ -1886,7 +1905,7 @@ def test_program_apply_sends_the_browser_start_id_and_a_fresh_manager_key(
     row = response.json()["command"]
     assert (row["kind"], row["request_key"]) == ("program_apply", body["requestKey"])
     ended = state.apply_commands.ended_row(body["requestKey"])
-    assert (ended["end"]["outcome"], ended["end"]["code"]) == ("succeeded", None)
+    assert (ended["end"]["outcome"], ended["end"]["error"]) == ("succeeded", None)
     assert ended["step"] == "applying"
     assert ended["step_source"] == {
         "status": "manager_apply", "apply_id": 1, "apply_generation": 4,
@@ -2027,7 +2046,7 @@ def _program_revert_scenario(
         program_session=state.draft_session, deployment_session=deployment
     )
     edited = state.draft_session.retained_state()
-    edited["authoring"]["compatibility"]["tags"] = ["edited-only-in-the-draft"]
+    edited["authoring"]["parameters"][0]["description"] = "edited-only-in-the-draft"
     edited["draft_revision"] += 1
     candidate, edited["diagnostics"] = derive_candidate(
         edited["authoring"], state.node_catalog
@@ -2076,10 +2095,11 @@ def _program_revert_scenario(
     ))
     monkeypatch.setattr(state, "_manager_current", lambda _s, **_kw: ("bundle", "graph"))
 
-    def execute(intent, claim, *, apply, prepared=None, prepare_only=False):
+    def execute(intent, claim, *, apply, prepared=None, prepare_only=False, apply_kind=None):
         manager_calls.append("prepare_only" if prepare_only else "apply")
         if prepare_only:
             return {"confirmation_required": False, "prepared_activation": {}}
+        assert apply_kind == "revert"  # the route's own kind goes to the Manager
         return {"status": "accepted", "apply_id": 1, "apply_generation": 4}
 
     monkeypatch.setattr(state, "execute_authored_deployment_candidate", execute)
@@ -2123,7 +2143,7 @@ def test_program_revert_refuses_a_saved_deployment_other_than_applied_before_any
     assert response.status_code == 200, response.text
     ended = state.apply_commands.ended_row(body["requestKey"])
     assert ended["kind"] == "program_revert"
-    assert (ended["end"]["outcome"], ended["end"]["code"]) == (
+    assert (ended["end"]["outcome"], ended["end"]["error"]["code"]) == (
         "refused", "scenario_revert_requires_deployment")
     assert ended["step"] == "previewing"
     # Refused before the Manager preview: no Manager call at all.
@@ -2143,9 +2163,9 @@ def test_program_revert_restores_both_drafts_to_saved_in_one_workspace_revision(
         draft_deployment=_deployment("Edited cell", "sha256:" + "3" * 64),
         applied_deployment=saved,
     )
-    saved_tags = state.draft_session.retained_state()["saved_document"][
-        "compatibility"
-    ]["tags"]
+    saved_description = state.draft_session.retained_state()["saved_document"][
+        "parameters"
+    ][0]["description"]
     revision_before = state.authoring_workspace.identity().workspace_revision
     body = _fence({"draft": {
         "draftId": state.draft_session.draft_id,
@@ -2163,8 +2183,8 @@ def test_program_revert_restores_both_drafts_to_saved_in_one_workspace_revision(
     # The Deployment Draft that left Saved returns to it together with the
     # Program restore, in one workspace revision.
     assert state.deployment_draft_session.retained_state()["document"] == saved
-    assert state.draft_session.retained_state()["authoring"]["compatibility"]["tags"] == (
-        saved_tags
+    assert state.draft_session.retained_state()["authoring"]["parameters"][0]["description"] == (
+        saved_description
     )
     assert state.authoring_workspace.identity().workspace_revision == revision_before + 1
 
@@ -2204,7 +2224,7 @@ def test_program_revert_partial_contained_install_keeps_the_claim(
     # OD-214: a failure after acceptance ends the row `failed` (not refused).
     assert response.status_code == 200, response.text
     ended = state.apply_commands.ended_row(body["requestKey"])
-    assert (ended["end"]["outcome"], ended["end"]["code"]) == (
+    assert (ended["end"]["outcome"], ended["end"]["error"]["code"]) == (
         "failed", "composer_workspace_install_failed")
     assert ended["step"] == "applying"
     assert state.authoring_workspace.failed_closed is not None

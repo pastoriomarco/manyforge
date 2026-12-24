@@ -1,4 +1,5 @@
 #include "manyforge_deployment/deployment_applicability_codec.hpp"
+#include "manyforge_deployment/attached_object_limit_codec.hpp"
 #include "manyforge_deployment/scene_pose_source_policy_codec.hpp"
 
 #include <algorithm>
@@ -1460,7 +1461,9 @@ encode_external_resources(const std::vector<ExternalResourceDTO> &values) {
     const CanonicalValue *interrupt_rules = nullptr,
     const std::vector<core::ScenePoseSourcePolicyDTO> &scene_pose_sources =
         {},
-    const CanonicalValue *component_streams = nullptr) {
+    const CanonicalValue *component_streams = nullptr,
+    const std::vector<core::CarriedObjectTargetLimitDTO> &attached_object_limits =
+        {}) {
   CanonicalValue::Object result{
       {"retained_policy_records",
        encode_retained_policy_records(retained_policy_records)},
@@ -1486,6 +1489,9 @@ encode_external_resources(const std::vector<ExternalResourceDTO> &values) {
   // Absent/empty overrides preserve every existing policy identity.
   if (component_streams && !component_streams->as_array().empty())
     result.emplace_back("component_streams", *component_streams);
+  if (!attached_object_limits.empty())
+    result.emplace_back("attached_object_limits",
+                        EncodeAttachedObjectLimits(attached_object_limits));
   return CanonicalValue(std::move(result));
 }
 
@@ -1848,6 +1854,7 @@ decode_deployment_applicability_inputs_candidate(
   std::optional<double> motion_takeover_preparation_budget_s;
   std::optional<double> motion_takeover_planning_budget_s;
   std::vector<core::ScenePoseSourcePolicyDTO> scene_pose_sources;
+  std::vector<core::CarriedObjectTargetLimitDTO> attached_object_limits;
   std::optional<CanonicalValue> normalized_policies;
   const CanonicalValue *policies_value = find_member(root, "policies");
   if (policies_value != nullptr) {
@@ -1858,10 +1865,12 @@ decode_deployment_applicability_inputs_candidate(
                           {"motion_takeover_preparation_budget_s",
                            "motion_takeover_planning_budget_s",
                            "interrupt_rules", "scene_pose_sources",
-                           "component_streams"},
+                           "component_streams", "attached_object_limits"},
                           "$.policies");
     if (const auto *sources = find_member(policies, "scene_pose_sources"))
       scene_pose_sources = DecodeScenePoseSources(*sources);
+    if (const auto *limits = find_member(policies, "attached_object_limits"))
+      attached_object_limits = DecodeAttachedObjectLimits(*limits);
     std::optional<CanonicalValue> component_streams;
     if (const auto *rows = find_member(policies, "component_streams"))
       component_streams = encode_component_stream_overrides(
@@ -1926,7 +1935,8 @@ decode_deployment_applicability_inputs_candidate(
         stop_stage_parameters, commissioned_stop_interfaces,
         retained_policy_records, motion_takeover_preparation_budget_s, motion_takeover_planning_budget_s,
         &normalized_interrupt_rules, scene_pose_sources,
-        component_streams ? &*component_streams : nullptr);
+        component_streams ? &*component_streams : nullptr,
+        attached_object_limits);
   }
 
   std::optional<SiteOverlayRefDTO> site_overlay_ref;
@@ -1959,6 +1969,7 @@ decode_deployment_applicability_inputs_candidate(
       motion_takeover_preparation_budget_s,
       motion_takeover_planning_budget_s,
       std::move(scene_pose_sources),
+      std::move(attached_object_limits),
   };
   CanonicalValue normalized_desired =
       encode_desired_configurations(value.desired_control_configurations);
@@ -2010,7 +2021,8 @@ compute_capability_provider_binding_revisions(
         candidate.normalized_policies()->find_object_member("interrupt_rules"),
         value.scene_pose_sources,
         candidate.normalized_policies()->find_object_member(
-            "component_streams"));
+            "component_streams"),
+        value.attached_object_limits);
   }
 
   return RevisionVerifiedDeploymentApplicabilityInputs(

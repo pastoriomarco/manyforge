@@ -47,16 +47,22 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake g++ ccache libgtest-dev libc6 pkg-config \
+            cmake g++ ninja-build ccache libgtest-dev libc6 pkg-config \
             libdouble-conversion-dev libutf8proc-dev libssl-dev libsqlite3-dev
       - uses: actions/cache@v4
         with:
           path: .ccache
           key: ccache-stability-${{ github.sha }}
           restore-keys: ccache-stability-
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pyyaml==6.0.3 rfc8785==0.1.4
+      - uses: ./.github/actions/pinned-flatbuffers
       - name: Configure core tests
         run: |
           cmake -S manyforge_core -B "$CORE_BUILD_DIR" \
+            -DMANYFORGE_FLATBUFFERS_ROOT="$GITHUB_WORKSPACE/.flatbuffers-25.12.19" \
             -DBUILD_TESTING=ON \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo
       - name: Run loaded execution-kernel gate

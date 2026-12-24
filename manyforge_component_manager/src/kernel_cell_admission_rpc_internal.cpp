@@ -1,8 +1,9 @@
+#include "rpc_link_error_internal.hpp"
+
 #include <manyforge_core/types/application_identity.hpp>
 #include <manyforge_core/types/request_key.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_component_manager/kernel_cell_admission_rpc_internal.hpp>
-
-#include "manager_liveness_rpc_internal.hpp"
 
 #include <bit>
 #include <cmath>
@@ -15,11 +16,28 @@
 namespace manyforge::component_manager::detail {
 namespace core = manyforge::core;
 namespace {
-constexpr std::string_view kMagic = "MFCA3";
+constexpr std::string_view kMagic = "MFCA4";
 constexpr std::size_t kMaxEntries = core::kMaximumCellAdmissionClaims;
 
-[[noreturn]] void Fail(const char *message) {
-  throw std::invalid_argument(message);
+// A packet that breaks its wire shape, or a request DTO that breaks its
+// rules: the typed problem of the field at `path` (OD-516 (3.1)).
+[[noreturn]] void Fail(const std::string_view path,
+                       const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
+}
+
+[[nodiscard]] core::ErrorDTO UnpackError(const std::string &bytes,
+                                         const std::string_view path) {
+  if (bytes.empty()) Fail(path, core::ProblemKind::empty);
+  flatbuffers::Verifier verifier(
+      reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
+  if (!verifier.VerifyBuffer<manyforge::link::LinkError>(nullptr))
+    Fail(path, core::ProblemKind::syntax);
+  const auto *table =
+      flatbuffers::GetRoot<manyforge::link::LinkError>(bytes.data());
+  core::ErrorDTO error;
+  table->UnPackTo(&error);
+  return error;
 }
 
 class Writer {
@@ -33,18 +51,18 @@ public:
   void I64(std::int64_t v) { U64(static_cast<std::uint64_t>(v)); }
   void String(std::string_view v) {
     if (v.size() > std::numeric_limits<std::uint32_t>::max())
-      Fail("string too large");
+      Fail("packet", core::ProblemKind::too_large);
     if (out_.size() > kMaximumManagedRuntimeRpcPacketBytes ||
         v.size() > kMaximumManagedRuntimeRpcPacketBytes - out_.size() ||
         v.size() + sizeof(std::uint64_t) >
             kMaximumManagedRuntimeRpcPacketBytes - out_.size())
-      Fail("packet too large");
+      Fail("packet", core::ProblemKind::too_large);
     U64(v.size());
     out_.append(v);
   }
   std::string Finish() && {
     if (out_.size() > kMaximumManagedRuntimeRpcPacketBytes)
-      Fail("packet too large");
+      Fail("packet", core::ProblemKind::too_large);
     return std::move(out_);
   }
   std::string out_;
@@ -55,18 +73,18 @@ public:
     if (v.size() < kMagic.size() ||
         v.size() > kMaximumManagedRuntimeRpcPacketBytes ||
         v.substr(0, kMagic.size()) != kMagic)
-      Fail("invalid cell-admission packet");
+      Fail("packet", core::ProblemKind::syntax);
     pos_ = kMagic.size();
   }
   std::uint8_t Byte() {
     if (pos_ >= in_.size())
-      Fail("truncated packet");
+      Fail("packet", core::ProblemKind::incomplete);
     return in_[pos_++];
   }
   bool Bool() {
     auto v = Byte();
     if (v > 1U)
-      Fail("noncanonical boolean");
+      Fail("packet", core::ProblemKind::not_canonical);
     return v != 0U;
   }
   std::uint64_t U64() {
@@ -75,26 +93,18 @@ public:
       v |= std::uint64_t(Byte()) << s;
     return v;
   }
-  std::uint32_t U32() {
-    const auto value = U64();
-    if (value > std::numeric_limits<std::uint32_t>::max()) {
-      Fail("uint32 value out of range");
-    }
-    return static_cast<std::uint32_t>(value);
-  }
   std::int64_t I64() { return static_cast<std::int64_t>(U64()); }
   std::string String() {
     auto n = U64();
     if (n > in_.size() - pos_)
-      Fail("invalid string length");
+      Fail("packet", core::ProblemKind::invalid_value);
     auto v = std::string(in_.substr(pos_, n));
     pos_ += n;
     return v;
   }
-  bool HasRemaining() const { return pos_ < in_.size(); }
   void Finish() const {
     if (pos_ != in_.size())
-      Fail("trailing packet fields");
+      Fail("packet", core::ProblemKind::not_canonical);
   }
 
 private:
@@ -106,18 +116,20 @@ template <class T> T S(Reader &r) { return T(r.String()); }
 template <class T> void G(Writer &w, T v) { w.U64(v.value()); }
 template <class T> T G(Reader &r) { return T(r.U64()); }
 void Enum(Writer &w, auto v) { w.U64(static_cast<std::uint64_t>(v)); }
-template <class T> T Enum(Reader &r, std::uint64_t count) {
+template <class T> T Enum(Reader &r, std::uint64_t count,
+                          const std::string_view path) {
   const auto value = r.U64();
   if (value >= count) {
-    Fail("unknown enum value");
+    Fail(path, core::ProblemKind::unsupported);
   }
   return static_cast<T>(value);
 }
 // An application role (contract 1.2): 1-16; 0 is invalid.
 void Role(Writer &w, const core::ApplicationRole role) { Enum(w, role); }
 core::ApplicationRole Role(Reader &r) {
-  const auto role = Enum<core::ApplicationRole>(r, 17U);
-  if (static_cast<std::uint8_t>(role) == 0U) Fail("unknown application role");
+  const auto role = Enum<core::ApplicationRole>(r, 17U, "request.owner_role");
+  if (static_cast<std::uint8_t>(role) == 0U)
+    Fail("request.owner_role", core::ProblemKind::unsupported);
   return role;
 }
 // A request key (contract 1.4) as its two big-endian halves.
@@ -143,17 +155,20 @@ template <class T> void Opt(Writer &w, const std::optional<T> &v, auto fn) {
 template <class T> std::optional<T> Opt(Reader &r, auto fn) {
   return r.Bool() ? std::optional<T>(fn(r)) : std::nullopt;
 }
-template <class T> void Vec(Writer &w, const std::vector<T> &v, auto fn) {
+template <class T>
+void Vec(Writer &w, const std::vector<T> &v, auto fn,
+         const std::string_view path) {
   if (v.size() > kMaxEntries)
-    Fail("collection too large");
+    Fail(path, core::ProblemKind::cardinality);
   w.U64(v.size());
   for (const auto &x : v)
     fn(w, x);
 }
-template <class T> std::vector<T> Vec(Reader &r, auto fn) {
+template <class T>
+std::vector<T> Vec(Reader &r, auto fn, const std::string_view path) {
   auto n = r.U64();
   if (n > kMaxEntries)
-    Fail("collection too large");
+    Fail(path, core::ProblemKind::cardinality);
   std::vector<T> v;
   v.reserve(n);
   while (n--)
@@ -161,22 +176,24 @@ template <class T> std::vector<T> Vec(Reader &r, auto fn) {
   return v;
 }
 void Scope(Writer &w, const core::CellAdmissionScopeDTO &x) {
-  Vec(w, x.resources, [](Writer &w, const auto &v) { S(w, v); });
+  Vec(w, x.resources, [](Writer &w, const auto &v) { S(w, v); },
+      "request.scope.resources");
   Vec(w, x.configurations, [](Writer &w, const auto &v) {
     S(w, v.control_domain_id);
     S(w, v.active_configuration_id);
     G(w, v.active_configuration_generation);
-  });
+  }, "request.scope.configurations");
 }
 core::CellAdmissionScopeDTO Scope(Reader &r) {
   return {Vec<core::ResourceId>(
-              r, [](Reader &r) { return S<core::ResourceId>(r); }),
+              r, [](Reader &r) { return S<core::ResourceId>(r); },
+              "request.scope.resources"),
           Vec<core::CellAdmissionConfigurationScopeDTO>(r, [](Reader &r) {
             return core::CellAdmissionConfigurationScopeDTO{
                 S<core::ControlDomainId>(r),
                 S<core::ActiveControlConfigurationId>(r),
                 G<core::ActiveControlConfigurationGeneration>(r)};
-          })};
+          }, "request.scope.configurations")};
 }
 // An optional owner transaction number, typed by the owner role on decode.
 void TransactionId(Writer &w, const std::optional<core::CellAdmissionOwnerTransactionId> &v) {
@@ -188,7 +205,8 @@ std::optional<core::CellAdmissionOwnerTransactionId> TransactionId(Reader &r,
                                                                    core::ApplicationRole role) {
   return Opt<core::CellAdmissionOwnerTransactionId>(r, [role](Reader &r) {
     const auto id = core::CellAdmissionOwnerTransactionIdFor(role, r.U64());
-    if (!id) Fail("owner role carries no transaction id");
+    if (!id)
+      Fail("request.owner_transaction_id", core::ProblemKind::not_allowed);
     return *id;
   });
 }
@@ -219,7 +237,8 @@ void Intent(Writer &w, const core::CellAdmissionClaimIntentDTO &x) {
   });
 }
 core::CellAdmissionClaimIntentDTO Intent(Reader &r) {
-  const auto kind = Enum<core::CellAdmissionClaimKindDTO>(r, 8U);
+  const auto kind = Enum<core::CellAdmissionClaimKindDTO>(
+      r, 8U, "request.claim_kind");
   const auto role = Role(r);
   auto transaction_id = TransactionId(r, role);
   const auto key = Key(r);
@@ -280,7 +299,8 @@ core::CellAdmissionClaimReleaseDTO Release(Reader &r) {
   const auto key = Key(r);
   const auto acquired = G<core::AdmissionGeneration>(r);
   const auto generation = G<core::CellAdmissionClaimGeneration>(r);
-  const auto kind = Enum<core::CellAdmissionSettlementKindDTO>(r, 4U);
+  const auto kind = Enum<core::CellAdmissionSettlementKindDTO>(
+      r, 4U, "request.settlement.kind");
   return {role, std::move(transaction_id), key, acquired, generation,
           {kind, S<core::ContentDigest>(r)}};
 }
@@ -293,7 +313,8 @@ void AcquireFacts(Writer &w, const core::RetainedBundleId *candidate) {
 std::optional<core::RetainedBundleId> AcquireFacts(Reader &r) {
   auto candidate = Opt<core::RetainedBundleId>(
       r, [](Reader &r) { return S<core::RetainedBundleId>(r); });
-  if (candidate && candidate->empty()) Fail("empty Manager-Apply candidate bundle");
+  if (candidate && candidate->empty())
+    Fail("request.candidate_retained_bundle_id", core::ProblemKind::empty);
   return candidate;
 }
 void ReleaseFacts(Writer &w, const core::ManagerApplyReleaseOutcomeDTO *outcome) {
@@ -309,7 +330,7 @@ std::optional<core::ManagerApplyReleaseOutcomeDTO> ReleaseFacts(Reader &r) {
         G<core::ApplyId>(r), G<core::ApplyGeneration>(r), r.Bool()};
   });
   if (outcome && (!outcome->apply_id.nonzero() || !outcome->apply_generation.nonzero()))
-    Fail("invalid Manager-Apply release outcome");
+    Fail("request.outcome", core::ProblemKind::invalid_value);
   return outcome;
 }
 void ProgramCycle(Writer &w, const core::ProgramCycleStatusDTO &x) {
@@ -332,7 +353,8 @@ void ProgramCycle(Writer &w, const core::ProgramCycleStatusDTO &x) {
 core::ProgramCycleStatusDTO ProgramCycle(Reader &r) {
   return core::ProgramCycleStatusDTO{
       r.U64(),
-      Enum<core::ProgramCycleStateDTO>(r, 8U),
+      Enum<core::ProgramCycleStateDTO>(
+          r, 8U, "request.program_cycle_status.state"),
       Opt<core::ProgramRunNumber>(
           r, [](Reader &r) { return G<core::ProgramRunNumber>(r); }),
       Opt<core::CellAdmissionClaimGeneration>(
@@ -352,65 +374,6 @@ core::ProgramCycleStatusDTO ProgramCycle(Reader &r) {
       })};
 }
 
-void Readiness(Writer &w, const core::CellAdmissionReadinessSnapshotDTO &x) {
-  w.Bool(x.program_cycle_status_current);
-  Opt(w, x.program_cycle_status,
-      [](Writer &w, const auto &v) { ProgramCycle(w, v); });
-  w.Bool(x.required_component_status_current);
-  w.U64(x.required_component_total);
-  w.U64(x.required_component_current_compatible_ready_converged);
-  w.Bool(x.deployment_status_current);
-  w.Bool(x.deployment_converged);
-  w.U64(x.blocking_fault_count);
-  w.U64(x.unresolved_owner_count);
-  w.U64(x.unsettled_effect_count);
-  if (x.program_runner_loss) {
-    const auto &loss = *x.program_runner_loss;
-    if (!core::ValidateProgramRunnerContactLoss(loss).ok())
-      Fail("invalid Program Runner contact loss");
-    w.Bool(true);
-    ProgramCycle(w, loss.established_cycle);
-    w.String(loss.failure_predicate);
-    w.String(loss.message);
-    Opt(w, loss.fault_code,
-        [](Writer &w, const std::string &code) { w.String(code); });
-  }
-}
-
-core::CellAdmissionReadinessSnapshotDTO Readiness(Reader &r) {
-  core::CellAdmissionReadinessSnapshotDTO x;
-  x.program_cycle_status_current = r.Bool();
-  x.program_cycle_status = Opt<core::ProgramCycleStatusDTO>(
-      r, [](Reader &r) { return ProgramCycle(r); });
-  x.required_component_status_current = r.Bool();
-  x.required_component_total = r.U32();
-  x.required_component_current_compatible_ready_converged = r.U32();
-  x.deployment_status_current = r.Bool();
-  x.deployment_converged = r.Bool();
-  x.blocking_fault_count = r.U32();
-  x.unresolved_owner_count = r.U32();
-  x.unsettled_effect_count = r.U32();
-  if (r.HasRemaining()) {
-    if (!r.Bool())
-      Fail("Program Runner loss extension must be present or omitted");
-    core::ProgramRunnerContactLossDTO loss{
-        ProgramCycle(r), r.String(), r.String(),
-        Opt<std::string>(r, [](Reader &r) { return r.String(); })};
-    if (!core::ValidateProgramRunnerContactLoss(loss).ok())
-      Fail("invalid Program Runner contact loss");
-    x.program_runner_loss = std::move(loss);
-  }
-  if (x.required_component_current_compatible_ready_converged >
-      x.required_component_total) {
-    Fail("readiness count exceeds total");
-  }
-  if (x.program_cycle_status.has_value() &&
-      !core::ValidateProgramCycleStatus(*x.program_cycle_status).ok()) {
-    Fail("invalid program-cycle status");
-  }
-  return x;
-}
-
 void RecoveryQuery(Writer &w,
                    const core::CellAdmissionRecoveryReceiptQueryDTO &x) {
   Intent(w, x.intent);
@@ -427,7 +390,7 @@ core::CellAdmissionRecoveryReceiptQueryDTO RecoveryQuery(Reader &r) {
       Opt<core::CellAdmissionClaimReleaseDTO>(
           r, [](Reader &r) { return Release(r); })};
   if (!core::ValidateCellAdmissionRecoveryReceiptQuery(result).ok())
-    Fail("invalid recovery receipt query");
+    Fail("request", core::ProblemKind::invalid_value);
   return result;
 }
 void ProgramResetSceneAuthorization(
@@ -457,13 +420,13 @@ ProgramResetSceneAuthorization(Reader &r) {
       }),
       ProgramCycle(r)};
   if (!core::ValidateProgramResetSceneAuthorization(result).ok())
-    Fail("invalid Program Reset scene authorization");
+    Fail("request", core::ProblemKind::invalid_value);
   return result;
 }
 void RecoveryReceipt(Writer &w,
                      const core::CellAdmissionRecoveryReceiptDTO &x) {
   if (!core::ValidateCellAdmissionRecoveryReceipt(x).ok())
-    Fail("invalid recovery receipt");
+    Fail("response", core::ProblemKind::invalid_value);
   Enum(w, x.status);
   G(w, x.admission_generation);
   Opt(w, x.matched_claim,
@@ -471,20 +434,22 @@ void RecoveryReceipt(Writer &w,
   Opt(w, x.matched_release,
       [](Writer &w, const auto &v) { Release(w, v); });
   Vec(w, x.held_claims,
-      [](Writer &w, const auto &v) { Claim(w, v); });
+      [](Writer &w, const auto &v) { Claim(w, v); },
+      "response.held_claims");
 }
 core::CellAdmissionRecoveryReceiptDTO RecoveryReceipt(Reader &r) {
   auto result = core::CellAdmissionRecoveryReceiptDTO{
-      Enum<core::CellAdmissionRecoveryReceiptStatusDTO>(r, 4U),
+      Enum<core::CellAdmissionRecoveryReceiptStatusDTO>(
+          r, 4U, "response.status"),
       G<core::AdmissionGeneration>(r),
       Opt<core::CellAdmissionClaimDTO>(
           r, [](Reader &r) { return Claim(r); }),
       Opt<core::CellAdmissionClaimReleaseDTO>(
           r, [](Reader &r) { return Release(r); }),
       Vec<core::CellAdmissionClaimDTO>(
-          r, [](Reader &r) { return Claim(r); })};
+          r, [](Reader &r) { return Claim(r); }, "response.held_claims")};
   if (!core::ValidateCellAdmissionRecoveryReceipt(result).ok())
-    Fail("invalid recovery receipt");
+    Fail("response", core::ProblemKind::invalid_value);
   return result;
 }
 
@@ -505,7 +470,7 @@ DispatchKernelCellAdmissionRpc(core::IKernelCellAdmissionPort &kernel,
   };
   if (request.command == "cell_admission_get") {
     if (!std::holds_alternative<std::monostate>(request.request))
-      Fail("get command has an unexpected request DTO");
+      Fail("request.command", core::ProblemKind::mismatch);
     return kernel.GetAuthoringAdmission();
   }
   if (request.command == "cell_admission_update_readiness")
@@ -546,29 +511,22 @@ DispatchKernelCellAdmissionRpc(core::IKernelCellAdmissionPort &kernel,
     return validated.ok() ? KernelCellAdmissionRpcResponse{std::monostate{}}
                           : KernelCellAdmissionRpcResponse{validated.error()};
   }
-  Fail("unknown cell-admission command");
+  Fail("request.command", core::ProblemKind::unsupported);
 }
 std::string
 EncodeKernelCellAdmissionRpcRequest(const KernelCellAdmissionRpcPacket &x) {
+  // `cell_admission_update_readiness` and `cell_admission_publish_liveness`
+  // travel on the liveness channel, typed (host_liveness.fbs).
   const bool get = x.command == "cell_admission_get";
-  const bool readiness = x.command == "cell_admission_update_readiness";
-  const bool liveness = x.command == "cell_admission_publish_liveness";
   const bool acquire = x.command == "cell_admission_acquire";
   const bool release = x.command == "cell_admission_release";
   const bool recovery_receipt =
       x.command == "cell_admission_recovery_receipt";
   const bool program_reset_scene =
       x.command == "cell_admission_validate_program_reset_scene";
-  if (!get && !readiness && !liveness && !acquire && !release &&
-      !recovery_receipt && !program_reset_scene)
-    Fail("unknown cell-admission command");
+  if (!get && !acquire && !release && !recovery_receipt && !program_reset_scene)
+    Fail("request.command", core::ProblemKind::unsupported);
   if ((get && !std::holds_alternative<std::monostate>(x.request)) ||
-      (readiness &&
-       !std::holds_alternative<core::CellAdmissionReadinessSnapshotDTO>(
-           x.request)) ||
-      (liveness &&
-       !std::holds_alternative<core::ManagerLivenessObservationDTO>(
-           x.request)) ||
       (acquire &&
        !std::holds_alternative<core::CellAdmissionClaimIntentDTO>(x.request) &&
        !std::holds_alternative<ManagerApplyClaimAcquireRequest>(x.request)) ||
@@ -582,7 +540,7 @@ EncodeKernelCellAdmissionRpcRequest(const KernelCellAdmissionRpcPacket &x) {
       (program_reset_scene &&
        !std::holds_alternative<core::ProgramResetSceneAuthorizationDTO>(
            x.request)))
-    Fail("cell-admission command has the wrong request DTO");
+    Fail("request.command", core::ProblemKind::mismatch);
   Writer w;
   w.out_.append(kMagic);
   w.String(x.command);
@@ -590,12 +548,9 @@ EncodeKernelCellAdmissionRpcRequest(const KernelCellAdmissionRpcPacket &x) {
       [&](const auto &v) {
         using T = std::decay_t<decltype(v)>;
         if constexpr (!std::is_same_v<T, std::monostate>) {
-          if constexpr (std::is_same_v<T,
-                                       core::CellAdmissionReadinessSnapshotDTO>)
-            Readiness(w, v);
-          else if constexpr (
-              std::is_same_v<T, core::ManagerLivenessObservationDTO>)
-            w.String(EncodeManagerLivenessRpcResponse(v));
+          if constexpr (std::is_same_v<T, core::CellAdmissionReadinessSnapshotDTO> ||
+                        std::is_same_v<T, core::ManagerLivenessObservationDTO>)
+            Fail("request.command", core::ProblemKind::not_allowed);
           else if constexpr (std::is_same_v<T,
                                             core::CellAdmissionClaimIntentDTO>) {
             Intent(w, v);
@@ -615,9 +570,9 @@ EncodeKernelCellAdmissionRpcRequest(const KernelCellAdmissionRpcPacket &x) {
             ProgramResetSceneAuthorization(w, v);
           else if constexpr (std::is_same_v<
                                  T, core::OperatorAlarmAttentionSnapshotDTO>)
-            Fail("operator-alarm attention is not a Manager-channel command");
+            Fail("request.command", core::ProblemKind::not_allowed);
           else if constexpr (std::is_same_v<T, ProgramResetClaimAcquireRequest>)
-            Fail("Program Reset claim acquisition is not a Manager-channel command");
+            Fail("request.command", core::ProblemKind::not_allowed);
           else
             RecoveryQuery(w, v);
         }
@@ -632,17 +587,14 @@ DecodeKernelCellAdmissionRpcRequest(std::string_view b) {
   KernelCellAdmissionRpcRequest x;
   if (command == "cell_admission_get")
     x = std::monostate{};
-  else if (command == "cell_admission_update_readiness")
-    x = Readiness(r);
-  else if (command == "cell_admission_publish_liveness")
-    x = DecodeManagerLivenessRpcResponse(r.String());
   else if (command == "cell_admission_acquire") {
     auto v = Intent(r);
     if (!core::ValidateCellAdmissionClaimIntent(v).ok())
-      Fail("invalid claim intent");
+      Fail("request", core::ProblemKind::invalid_value);
     if (auto candidate = AcquireFacts(r)) {
       if (v.claim_kind != core::CellAdmissionClaimKindDTO::kManagerApply)
-        Fail("only a Manager-Apply claim carries a candidate bundle");
+        Fail("request.candidate_retained_bundle_id",
+             core::ProblemKind::not_allowed);
       x = ManagerApplyClaimAcquireRequest{std::move(v), std::move(*candidate)};
     } else {
       x = std::move(v);
@@ -650,7 +602,7 @@ DecodeKernelCellAdmissionRpcRequest(std::string_view b) {
   } else if (command == "cell_admission_release") {
     auto v = Release(r);
     if (!core::ValidateCellAdmissionClaimRelease(v).ok())
-      Fail("invalid claim release");
+      Fail("request", core::ProblemKind::invalid_value);
     if (auto outcome = ReleaseFacts(r))
       x = ManagerApplyClaimReleaseRequest{std::move(v), *outcome};
     else
@@ -660,7 +612,7 @@ DecodeKernelCellAdmissionRpcRequest(std::string_view b) {
   else if (command == "cell_admission_validate_program_reset_scene")
     x = ProgramResetSceneAuthorization(r);
   else
-    Fail("unknown cell-admission command");
+    Fail("request.command", core::ProblemKind::unsupported);
   r.Finish();
   return {std::move(command), std::move(x)};
 }
@@ -674,30 +626,30 @@ EncodeKernelCellAdmissionRpcResponse(std::string_view command,
       command != "cell_admission_release" &&
       command != "cell_admission_recovery_receipt" &&
       command != "cell_admission_validate_program_reset_scene")
-    Fail("unknown response command");
+    Fail("response.command", core::ProblemKind::unsupported);
   if (command == "cell_admission_acquire" &&
       !std::holds_alternative<core::CellAdmissionClaimDTO>(x) &&
       !std::holds_alternative<core::ErrorDTO>(x))
-    Fail("acquire response has the wrong DTO");
+    Fail("response", core::ProblemKind::mismatch);
   if (command == "cell_admission_recovery_receipt" &&
       !std::holds_alternative<core::CellAdmissionRecoveryReceiptDTO>(x) &&
       !std::holds_alternative<core::ErrorDTO>(x))
-    Fail("recovery receipt response has the wrong DTO");
+    Fail("response", core::ProblemKind::mismatch);
   if (command == "cell_admission_publish_liveness" &&
       !std::holds_alternative<std::monostate>(x) &&
       !std::holds_alternative<core::ErrorDTO>(x))
-    Fail("liveness publication response has the wrong DTO");
+    Fail("response", core::ProblemKind::mismatch);
   if (command == "cell_admission_validate_program_reset_scene" &&
       !std::holds_alternative<std::monostate>(x) &&
       !std::holds_alternative<core::ErrorDTO>(x))
-    Fail("Program Reset scene response has the wrong DTO");
+    Fail("response", core::ProblemKind::mismatch);
   if (command != "cell_admission_acquire" &&
       command != "cell_admission_recovery_receipt" &&
       command != "cell_admission_publish_liveness" &&
       command != "cell_admission_validate_program_reset_scene" &&
       !std::holds_alternative<core::AuthoringAdmissionDTO>(x) &&
       !std::holds_alternative<core::ErrorDTO>(x))
-    Fail("response has the wrong DTO");
+    Fail("response", core::ProblemKind::mismatch);
   Writer w;
   w.out_.append(kMagic);
   w.String(command);
@@ -719,18 +671,10 @@ EncodeKernelCellAdmissionRpcResponse(std::string_view command,
           RecoveryReceipt(w, v);
         } else if constexpr (std::is_same_v<
                                  T, core::OperatorAlarmAttentionAcceptedDTO>) {
-          Fail("operator-alarm attention is not a Manager-channel response");
+          Fail("response", core::ProblemKind::not_allowed);
         } else {
           w.Byte(2);
-          w.String(v.code);
-          w.String(v.message);
-          if (v.details.size() > kMaxEntries)
-            Fail("error details too large");
-          w.U64(v.details.size());
-          for (auto &[k, val] : v.details) {
-            w.String(k);
-            w.String(val);
-          }
+          w.String(PackRpcLinkError(v));
         }
       },
       x);
@@ -747,7 +691,7 @@ DecodeKernelCellAdmissionRpcResponse(std::string_view b) {
       command != "cell_admission_release" &&
       command != "cell_admission_recovery_receipt" &&
       command != "cell_admission_validate_program_reset_scene")
-    Fail("unknown response command");
+    Fail("response.command", core::ProblemKind::unsupported);
   auto tag = r.Byte();
   KernelCellAdmissionRpcResponse x;
   if (tag == 0)
@@ -755,29 +699,19 @@ DecodeKernelCellAdmissionRpcResponse(std::string_view b) {
   else if (tag == 1)
     x = Claim(r);
   else if (tag == 2) {
-    core::ErrorDTO e{r.String(), r.String(), {}};
-    auto n = r.U64();
-    if (n > kMaxEntries)
-      Fail("error details too large");
-    while (n--) {
-      auto key = r.String();
-      auto value = r.String();
-      if (!e.details.emplace(std::move(key), std::move(value)).second)
-        Fail("duplicate error detail");
-    }
-    x = e;
+    x = UnpackError(r.String(), "response.error");
   } else if (tag == 3)
     x = RecoveryReceipt(r);
   else if (tag == 4)
     x = std::monostate{};
   else
-    Fail("unknown response tag");
+    Fail("response", core::ProblemKind::unsupported);
   if (const auto *claim = std::get_if<core::CellAdmissionClaimDTO>(&x);
       claim != nullptr &&
       (!core::ValidateCellAdmissionClaimIntent(claim->intent).ok() ||
        claim->claim_generation.value() == 0U ||
        claim->acquired_admission_generation.value() == 0U))
-    Fail("invalid response claim");
+    Fail("response", core::ProblemKind::invalid_value);
   r.Finish();
   return {std::move(command), std::move(x)};
 }

@@ -63,6 +63,7 @@ from .orchestrator import (
     _status,
     _source_identity,
 )
+from . import run_session
 
 
 DEFAULT_RUNTIME_NAMESPACE = "/manyforge/isaac_ur10e_light_robot"
@@ -214,6 +215,26 @@ def _make_private_directories(path: Path) -> None:
         os.chmod(directory, 0o700)
 
 
+# The Manager's startup refusals for the site settings document (LinkError codes).
+_SITE_SETTINGS_REFUSAL_CODES = frozenset({"site_settings_ros_discovery_invalid", "manager_startup_failed"})
+
+
+def _site_settings_refusal(line: str) -> "LauncherError | None":
+    """The typed site settings refusal of one Manager stderr line, if it is one."""
+    if not line.startswith("{"):
+        return None
+    try:
+        error = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(error, dict) or error.get("code") not in _SITE_SETTINGS_REFUSAL_CODES:
+        return None
+    problem = (error.get("details") or {}).get("problem")
+    path = problem.get("path", "") if isinstance(problem, dict) else ""
+    kind = problem.get("problem", "") if isinstance(problem, dict) else ""
+    return LauncherError(error["code"], f"{path}: {kind}" if path else str(kind), exit_code=64)
+
+
 @dataclass(frozen=True, slots=True)
 class IsaacLauncherConfig:
     """Control-host outer-lifecycle configuration for the split Isaac profile."""
@@ -238,6 +259,7 @@ class IsaacLauncherConfig:
     ssh_executable: Path = Path("/usr/bin/ssh")
     ssh_timeout_seconds: float = 15.0
     joint_commands_topic: str | None = None
+    site_settings: str | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -262,8 +284,10 @@ class IsaacLauncherConfig:
         if self.rmw != "rmw_fastrtps_cpp" or self.discovery_range != "LOCALHOST":
             raise ValueError("Isaac requires the recorded Fast DDS LOCALHOST topology")
         peers = tuple(sorted(set(self.static_peers)))
-        if peers != self.static_peers or not peers:
+        if peers != self.static_peers or (not peers and self.site_settings is None):
             raise ValueError("static_peers must be sorted and unique")
+        if self.site_settings is not None and not Path(self.site_settings).is_absolute():
+            raise ValueError("remote site settings must be an absolute path")
         if not 0 < self.readiness_timeout_seconds <= 600:
             raise ValueError("readiness_timeout_seconds must be in (0, 600]")
         if not 0.01 <= self.poll_interval_seconds <= 5:
@@ -321,6 +345,8 @@ class IsaacLauncherConfig:
                  "compiler_build_manifest_sha256", "node_environment_sha256")}
         if self.joint_commands_topic is not None:
             inputs["joint_commands_topic"] = self.joint_commands_topic
+        if self.site_settings is not None:
+            inputs["site_settings"] = self.site_settings
         return _sha256_json(inputs)
 
     def record(self) -> dict[str, Any]:
@@ -536,6 +562,15 @@ class IsaacLauncher:
                 pass
             else:
                 return stdout
+            for line in detail.splitlines():
+                # The Manager's typed startup refusal is one canonical LinkError
+                # JSON line. Docker logs may prepend an RFC3339 timestamp.
+                fields = line.split(maxsplit=1)
+                if len(fields) == 2 and fields[0].endswith("Z"):
+                    line = fields[1]
+                refusal = _site_settings_refusal(line)
+                if refusal is not None:
+                    raise refusal
             raise LauncherError(
                 "runtime_host_unavailable",
                 detail or f"SSH exited with status {completed.returncode}",
@@ -596,6 +631,20 @@ class IsaacLauncher:
             raise LauncherError("runtime_identity_unavailable", "remote boot identity is invalid", exit_code=75)
         return value
 
+    def _site_discovery_range(self, path: str) -> str:
+        """The runtime's effective ROS_AUTOMATIC_DISCOVERY_RANGE under the remote site file's `ros` setting
+        (scripts/lib/ros_discovery.py): SUBNET for ros_default, SYSTEM_DEFAULT with a generated profile."""
+        try:
+            site = json.loads(self._remote_shell(f"cat -- {shlex.quote(path)}", timeout=10))
+            if not isinstance(site, dict):
+                raise ValueError("site settings must be a JSON object")
+            discovery = run_session.site_ros(site).discovery
+        except run_session.RosDiscoverySettingsError as error:
+            raise LauncherError(error.code, f"{error.path}: {error.problem}", exit_code=64) from error
+        except ValueError as error:
+            raise LauncherError("manager_startup_failed", f"site settings: {error}", exit_code=64) from error
+        return "SUBNET" if discovery == "ros_default" else "SYSTEM_DEFAULT"
+
     def _configuration(self, runtime_boot_id: str) -> LaunchConfiguration:
         config = self._require_config()
         source = _source_identity(Path(config.source_root))
@@ -640,7 +689,11 @@ class IsaacLauncher:
         ]
         topology = RosTopology(
             domain=config.ros_domain, rmw=config.rmw,
-            automatic_discovery_range=config.discovery_range,
+            automatic_discovery_range=(
+                self._site_discovery_range(config.site_settings)
+                if config.site_settings is not None and not config.static_peers
+                else config.discovery_range
+            ),
             static_peers=list(config.static_peers),
         )
         payload = {
@@ -707,6 +760,12 @@ class IsaacLauncher:
             "MANYFORGE_DEV_OPERATOR_ALARM_CATALOG": remote.alarm_catalog_path,
             "MANYFORGE_DEV_COMPOSER_STATIC_DIR": remote.composer_static_dir,
         }
+        if config.site_settings is not None:
+            environment["MANYFORGE_DEV_SITE_SETTINGS"] = config.site_settings
+            environment["MANYFORGE_DEV_ISAAC_HOST"] = config.simulator_host
+            if not config.static_peers:
+                del environment["ROS_AUTOMATIC_DISCOVERY_RANGE"]
+                del environment["ROS_STATIC_PEERS"]
         resources = (self._remote_status or {}).get("owned_resources", [])
         if not resources:
             stored = self.store.read()

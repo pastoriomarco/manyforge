@@ -1,4 +1,4 @@
-import { useLayoutEffect, type KeyboardEvent, type MouseEvent, type Ref } from 'react';
+import { memo, useLayoutEffect, type KeyboardEvent, type MouseEvent, type Ref } from 'react';
 import { Handle, Position, useUpdateNodeInternals } from '@xyflow/react';
 import type {
   LayoutDirection,
@@ -10,6 +10,7 @@ import {
 } from '../utils/programCanvasInteraction';
 import { programCategoryFamily } from '../styles/tokens';
 import type { CollapsedProgramItem } from '../utils/programCollapse';
+import type { ProgramLookAheadIndicators } from './programLookAhead';
 import {
   ProgramCategoryIcon,
   ProgramHeldBadge as HeldBadge,
@@ -28,6 +29,8 @@ export interface BtNodePresentation {
   hasParent: boolean;
   isRoot?: boolean;
   status: NodePresentationStatus;
+  lookAhead?: ProgramLookAheadIndicators;
+  ioWriteDetail?: string;
   selected: boolean;
   layoutDirection: LayoutDirection;
   executionAvailable?: boolean;
@@ -70,21 +73,44 @@ const FOLD_ICON = {
   expand: 'M6 4l4 4-4 4',
 };
 
-/** A collapsed node's list: leaves are rows, composites enclose their children. */
-function CollapsedItems({
-  items,
-  onSelect,
-  onItemContextMenu,
-}: {
-  items: CollapsedProgramItem[];
+function LookAheadIndicators({ indicators }: { indicators?: ProgramLookAheadIndicators }) {
+  if (indicators === undefined) return null;
+  return (
+    <span className="bt-node-look-ahead nodrag">
+      {indicators.mark !== undefined && (
+        <span className="bt-node-look-ahead-mark" role="img" aria-label={indicators.mark} title={indicators.mark} />
+      )}
+      {indicators.dots.map(({ key, color, tooltip }) => (
+        <span key={key} className="bt-node-look-ahead-dot" role="img" aria-label={tooltip}
+          title={tooltip} style={{ backgroundColor: color }} />
+      ))}
+    </span>
+  );
+}
+
+interface CollapsedItemHandlers {
   onSelect?: (instanceId: string) => void;
   onItemContextMenu?: (event: MouseEvent, instanceId: string) => void;
-}) {
-  return items.map((item) => {
-    const row = (
+}
+
+/**
+ * One entry of a collapsed node's list: a leaf is a row, a composite encloses
+ * its children. Memoized per item: the status projection keeps an unchanged
+ * item's identity, so a runtime update re-renders only the changed path.
+ */
+const CollapsedItem = memo(function CollapsedItemRow({
+  item,
+  onSelect,
+  onItemContextMenu,
+}: CollapsedItemHandlers & { item: CollapsedProgramItem }) {
+  return (
+    <div
+      className={`bt-node-collapsed-item ${item.children.length > 0 ? 'group' : 'leaf'} status-${item.status}${item.invalid ? ' invalid' : ''}${item.selected ? ' selected' : ''}`}
+      data-category-family={programCategoryFamily(item.category)}
+    >
       <div
         className="bt-node-collapsed-row"
-        title={`${item.label} · ${item.status === 'held' ? 'stopped' : item.status}`}
+        title={`${item.label} · ${item.status === 'held' ? 'stopped' : item.status}${item.ioWriteDetail ? `\n${item.ioWriteDetail}` : ''}`}
         onClick={(event) => {
           event.stopPropagation();
           onSelect?.(item.id);
@@ -100,29 +126,24 @@ function CollapsedItems({
           {item.status === 'held'
             ? <HeldBadge />
             : item.children.length > 0 ? item.descendantCount : ''}
+          <LookAheadIndicators indicators={item.lookAhead} />
         </span>
       </div>
-    );
-    return (
-      <div
-        key={item.id}
-        className={`bt-node-collapsed-item ${item.children.length > 0 ? 'group' : 'leaf'} status-${item.status}${item.invalid ? ' invalid' : ''}${item.selected ? ' selected' : ''}`}
-        data-category-family={programCategoryFamily(item.category)}
-      >
-        {row}
-        {item.children.length > 0 && (
-          <div className="bt-node-collapsed-body">
-            <CollapsedItems
-              items={item.children}
+      {item.children.length > 0 && (
+        <div className="bt-node-collapsed-body">
+          {item.children.map((child) => (
+            <CollapsedItem
+              key={child.id}
+              item={child}
               onSelect={onSelect}
               onItemContextMenu={onItemContextMenu}
             />
-          </div>
-        )}
-      </div>
-    );
-  });
-}
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
 
 export function BtNode({
   node,
@@ -177,8 +198,8 @@ export function BtNode({
       role="button"
       tabIndex={0}
       aria-pressed={node.selected}
-      aria-label={`${node.label} Program node`}
-      title={`${node.label}${node.status === 'held' ? '\nStopped by a Stop: press Resume in the Motion panel to continue.' : node.status === 'stopping' ? '\nStopping: a Stop is ending its work.' : ''}\n${availabilityDetail}`}
+      aria-label={`${node.label} Program node${node.ioWriteDetail ? `. ${node.ioWriteDetail}` : ''}`}
+      title={`${node.label}${node.status === 'held' ? '\nStopped by a Stop: press Resume in the Motion panel to continue.' : node.status === 'stopping' ? '\nStopping: a Stop is ending its work.' : ''}\n${availabilityDetail}${node.ioWriteDetail ? `\n${node.ioWriteDetail}` : ''}`}
       onClick={() => onSelect?.(node.id)}
       onFocus={() => onFocus?.(node.id)}
       onKeyDown={(event) => {
@@ -231,11 +252,14 @@ export function BtNode({
       </span>
       {collapsed && (
         <div className="bt-node-collapsed-list">
-          <CollapsedItems
-            items={node.collapsedItems ?? []}
-            onSelect={onSelect}
-            onItemContextMenu={onItemContextMenu}
-          />
+          {node.collapsedItems?.map((item) => (
+            <CollapsedItem
+              key={item.id}
+              item={item}
+              onSelect={onSelect}
+              onItemContextMenu={onItemContextMenu}
+            />
+          ))}
         </div>
       )}
       {node.childrenMax !== 0 && (
@@ -248,6 +272,7 @@ export function BtNode({
         />
       )}
       {node.status === 'held' && <HeldBadge />}
+      <LookAheadIndicators indicators={node.lookAhead} />
       {/* The kind symbol appears only when execution is not available. */}
       {disposition !== 'executable' && (
         <span className={`bt-node-status ${disposition}`} aria-hidden="true">

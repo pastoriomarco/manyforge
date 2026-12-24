@@ -10,6 +10,7 @@
 #include <utility>
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/utc_time_text.hpp>
 
 namespace manyforge::headless {
 namespace {
@@ -19,7 +20,6 @@ using content_identity::CanonicalValue;
 constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
 constexpr std::size_t kMaximumIdentityBytes = 1024U;
 constexpr std::size_t kMaximumActivationIdBytes = 2048U;
-constexpr std::size_t kMaximumWallTimeBytes = 128U;
 constexpr std::size_t kMaximumReasonBytes = 4096U;
 constexpr std::size_t kMaximumDisplayArgsBytes = 8U * 1024U;
 constexpr std::size_t kMaximumDetailsBytes = 32U * 1024U;
@@ -27,67 +27,78 @@ constexpr std::size_t kMaximumCorrelationsBytes = 32U * 1024U;
 constexpr std::size_t kMaximumMappingKeys = 32U;
 constexpr std::size_t kMaximumEvidenceRefBytes = 1024U;
 
-[[noreturn]] void AlarmFail(const std::string &code,
-                            const std::string &message) {
-  throw OperatorAlarmError(code, message);
+/// A refused alarm mutation: `code` with the typed problem of `path`.
+[[noreturn]] void AlarmFail(const std::string_view code,
+                            const std::string_view path,
+                            const core::ProblemKind kind) {
+  throw OperatorAlarmError(
+      core::ProblemError(std::string(path), kind).AsError(code));
 }
 
-void Require(const bool condition, const std::string &code,
-             const std::string &message) {
+void Require(const bool condition, const std::string_view code,
+             const std::string_view path, const core::ProblemKind kind) {
   if (!condition) {
-    AlarmFail(code, message);
+    AlarmFail(code, path, kind);
   }
 }
 
-void ValidateText(const std::string &value, const std::string_view label,
+void ValidateText(const std::string &value, const std::string_view path,
                   const std::size_t maximum_bytes,
                   const bool allow_empty = false) {
-  Require((allow_empty || !value.empty()) && value.size() <= maximum_bytes &&
-              content_identity::is_utf8_nfc(value),
-          "operator_alarm_value_invalid",
-          std::string(label) + " must be bounded NFC UTF-8");
+  Require(allow_empty || !value.empty(), "operator_alarm_value_invalid", path,
+          core::ProblemKind::empty);
+  Require(value.size() <= maximum_bytes, "operator_alarm_value_invalid", path,
+          core::ProblemKind::too_large);
+  Require(content_identity::is_utf8_nfc(value), "operator_alarm_value_invalid",
+          path, core::ProblemKind::not_canonical);
 }
 
-void ValidateSafeInteger(const std::uint64_t value,
-                         const std::string_view label,
+void ValidateSafeInteger(const std::uint64_t value, const std::string_view path,
                          const bool nonzero = false) {
-  Require(value <= kMaximumSafeInteger && (!nonzero || value != 0U),
-          "operator_alarm_value_invalid",
-          std::string(label) + " must be an I-JSON safe integer");
+  Require(value <= kMaximumSafeInteger, "operator_alarm_value_invalid", path,
+          core::ProblemKind::out_of_range);
+  Require(!nonzero || value != 0U, "operator_alarm_value_invalid", path,
+          core::ProblemKind::invalid_value);
 }
 
-void ValidateSafeInteger(const std::int64_t value,
-                         const std::string_view label) {
-  Require(value >= 0,
-          "operator_alarm_value_invalid",
-          std::string(label) + " must be a nonnegative int64");
+void ValidateSafeInteger(const std::int64_t value, const std::string_view path) {
+  Require(value >= 0, "operator_alarm_value_invalid", path,
+          core::ProblemKind::out_of_range);
 }
 
 void ValidateBoundedObject(
     const CanonicalValue &value, const std::string_view label,
     const std::size_t maximum_bytes,
     const std::size_t maximum_keys = kMaximumMappingKeys) {
-  Require(value.is_object() && value.as_object().size() <= maximum_keys &&
-              content_identity::canonical_json(value).size() <= maximum_bytes,
-          "operator_alarm_condition_update_invalid",
-          std::string(label) + " must be one bounded object");
+  Require(value.is_object(), "operator_alarm_condition_update_invalid", label,
+          core::ProblemKind::wrong_type);
+  Require(value.as_object().size() <= maximum_keys,
+          "operator_alarm_condition_update_invalid", label,
+          core::ProblemKind::cardinality);
+  Require(content_identity::canonical_json(value).size() <= maximum_bytes,
+          "operator_alarm_condition_update_invalid", label,
+          core::ProblemKind::too_large);
 }
 
 void ValidateSubject(const AlarmSubject &subject) {
-  ValidateText(subject.subject_kind, "subject_kind", kMaximumIdentityBytes);
-  ValidateText(subject.subject_id, "subject_id", kMaximumIdentityBytes);
+  ValidateText(subject.subject_kind, "subject.subject_kind",
+               kMaximumIdentityBytes);
+  ValidateText(subject.subject_id, "subject.subject_id",
+               kMaximumIdentityBytes);
   Require(subject.resource_ids.size() <= kMaximumAlarmSubjectResources,
-          "operator_alarm_scope_invalid",
-          "resource_ids exceeds the 16-resource subject bound");
+          "operator_alarm_scope_invalid", "subject.resource_ids",
+          core::ProblemKind::cardinality);
   Require(std::is_sorted(subject.resource_ids.begin(),
-                         subject.resource_ids.end()) &&
-              std::adjacent_find(subject.resource_ids.begin(),
-                                 subject.resource_ids.end()) ==
-                  subject.resource_ids.end(),
-          "operator_alarm_scope_invalid",
-          "resource_ids must be sorted and unique");
+                         subject.resource_ids.end()),
+          "operator_alarm_scope_invalid", "subject.resource_ids",
+          core::ProblemKind::not_canonical);
+  Require(std::adjacent_find(subject.resource_ids.begin(),
+                             subject.resource_ids.end()) ==
+              subject.resource_ids.end(),
+          "operator_alarm_scope_invalid", "subject.resource_ids",
+          core::ProblemKind::duplicate);
   for (const auto &resource : subject.resource_ids) {
-    ValidateText(resource, "resource_id", kMaximumIdentityBytes);
+    ValidateText(resource, "subject.resource_ids", kMaximumIdentityBytes);
   }
 }
 
@@ -136,14 +147,20 @@ CanonicalValue SubjectValue(const AlarmSubject &subject) {
 }
 
 CanonicalValue CallerValue(const AlarmCallerAttribution &caller) {
-  return CanonicalValue(CanonicalValue::Object{
-      {"adapter_id", CanonicalValue(caller.adapter_id)},
+  // The one History caller shape: members only when known (C20).
+  CanonicalValue::Object value{
       {"assurance", CanonicalValue(caller.assurance)},
       {"request_key", CanonicalValue(caller.request_key)},
       {"source_label", CanonicalValue(caller.source_label)},
-      {"transport_kind", CanonicalValue(caller.transport_kind)},
-      {"trusted_principal_id", OptionalString(caller.trusted_principal_id)},
-  });
+      {"transport", CanonicalValue(caller.transport)},
+  };
+  if (caller.principal_id.has_value())
+    value.emplace_back("principal_id", CanonicalValue(*caller.principal_id));
+  if (caller.client_address.has_value())
+    value.emplace_back("client_address", CanonicalValue(*caller.client_address));
+  if (caller.request_id.has_value())
+    value.emplace_back("request_id", CanonicalValue(*caller.request_id));
+  return CanonicalValue(std::move(value));
 }
 
 CanonicalValue
@@ -160,7 +177,7 @@ std::string UpdateFingerprint(const AlarmConditionUpdate &update) {
       {"display_args", update.display_args},
       {"evidence_refs", StringArray(update.evidence_refs)},
       {"observed_at_ns", Number(update.observed_at_ns, "observed_at_ns")},
-      {"observed_at_wall", CanonicalValue(update.observed_at_wall)},
+      {"observed_at_utc_ns", Number(update.observed_at_utc_ns, "observed_at_utc_ns")},
       {"quality", CanonicalValue(std::string(ToString(update.quality)))},
       {"source_epoch", CanonicalValue(update.source_epoch)},
       {"source_id", CanonicalValue(update.source_id)},
@@ -174,29 +191,28 @@ std::string UpdateFingerprint(const AlarmConditionUpdate &update) {
 void ValidateUpdate(const OperatorAlarmDefinition &definition,
                     const AlarmConditionUpdate &update) {
   Require(update.definition_id == definition.definition_id,
-          "operator_alarm_definition_mismatch",
-          "condition update names a different definition");
+          "operator_alarm_definition_mismatch", "definition_id",
+          core::ProblemKind::mismatch);
   ValidateSubject(update.subject);
   ValidateText(update.source_id, "source_id", kMaximumIdentityBytes);
   ValidateText(update.source_epoch, "source_epoch", kMaximumIdentityBytes);
   ValidateSafeInteger(update.source_sequence, "source_sequence");
   ValidateSafeInteger(update.observed_at_ns, "observed_at_ns");
-  ValidateText(update.observed_at_wall, "observed_at_wall",
-               kMaximumWallTimeBytes);
+  ValidateSafeInteger(update.observed_at_utc_ns, "observed_at_utc_ns");
   ValidateBoundedObject(update.display_args, "display_args",
                         kMaximumDisplayArgsBytes);
   ValidateBoundedObject(update.details, "details", kMaximumDetailsBytes, 4096U);
   ValidateBoundedObject(update.correlations, "correlations",
                         kMaximumCorrelationsBytes);
   Require(update.evidence_refs.size() <= definition.max_evidence_refs,
-          "operator_alarm_condition_update_invalid",
-          "evidence_refs exceeds the catalog limit");
+          "operator_alarm_condition_update_invalid", "evidence_refs",
+          core::ProblemKind::cardinality);
   std::set<std::string> unique;
   for (const auto &reference : update.evidence_refs) {
-    ValidateText(reference, "evidence_ref", kMaximumEvidenceRefBytes);
+    ValidateText(reference, "evidence_refs", kMaximumEvidenceRefBytes);
     Require(unique.insert(reference).second,
-            "operator_alarm_condition_update_invalid",
-            "evidence_refs contains a duplicate");
+            "operator_alarm_condition_update_invalid", "evidence_refs",
+            core::ProblemKind::duplicate);
   }
 }
 
@@ -223,9 +239,9 @@ std::string RenderMessage(const OperatorAlarmDefinition &definition,
   replace("{resource_ids}", resources);
   Require(result.find('{') == std::string::npos &&
               result.find('}') == std::string::npos,
-          "operator_alarm_condition_update_invalid",
-          "message template contains an unresolved placeholder");
-  ValidateText(result, "rendered message", 1024U);
+          "operator_alarm_condition_update_invalid", "message_template",
+          core::ProblemKind::invalid_value);
+  ValidateText(result, "message_template", 1024U);
   return result;
 }
 
@@ -275,7 +291,7 @@ std::vector<std::string> MergeEvidence(const std::vector<std::string> &existing,
 AlarmLifecycleFact
 LifecycleFact(std::string event_type, const OperatorAlarmRecord &record,
               const std::optional<AlarmLifecycleState> previous_state,
-              const std::int64_t occurred_at_ns, std::string occurred_at_wall,
+              const std::int64_t occurred_at_ns, const std::int64_t occurred_at_utc_ns,
               std::optional<AlarmCallerAttribution> caller = std::nullopt,
               std::optional<std::string> reason = std::nullopt) {
   return {
@@ -290,7 +306,7 @@ LifecycleFact(std::string event_type, const OperatorAlarmRecord &record,
       0U,
       {},
       occurred_at_ns,
-      std::move(occurred_at_wall),
+      occurred_at_utc_ns,
       record.source_id,
       record.source_epoch,
       record.source_sequence,
@@ -319,22 +335,22 @@ bool IsDuplicateOrValidateOrdering(const AlarmPointState &point,
   }
   const auto &cursor = *point.cursor;
   Require(update.source_id == cursor.source_id,
-          "operator_alarm_source_authority_conflict",
-          "another source cannot update this condition");
+          "operator_alarm_source_authority_conflict", "source_id",
+          core::ProblemKind::mismatch);
   Require(source_epoch_order >= cursor.source_epoch_order,
-          "operator_alarm_source_epoch_stale",
-          "condition update belongs to an older source epoch");
+          "operator_alarm_source_epoch_stale", "source_epoch_order",
+          core::ProblemKind::stale);
   if (source_epoch_order == cursor.source_epoch_order) {
     Require(update.source_epoch == cursor.source_epoch,
-            "operator_alarm_source_epoch_conflict",
-            "one source epoch order names two epochs");
+            "operator_alarm_source_epoch_conflict", "source_epoch_order",
+            core::ProblemKind::duplicate);
     Require(update.source_sequence >= cursor.source_sequence,
-            "operator_alarm_source_sequence_stale",
-            "condition update sequence is stale");
+            "operator_alarm_source_sequence_stale", "source_sequence",
+            core::ProblemKind::stale);
     if (update.source_sequence == cursor.source_sequence) {
       Require(fingerprint == cursor.fingerprint,
-              "operator_alarm_source_sequence_conflict",
-              "one source sequence contains conflicting state");
+              "operator_alarm_source_sequence_conflict", "source_sequence",
+              core::ProblemKind::duplicate);
       return true;
     }
   }
@@ -347,13 +363,6 @@ CanonicalValue StateValue(const std::optional<AlarmLifecycleState> state) {
 }
 
 } // namespace
-
-OperatorAlarmError::OperatorAlarmError(std::string code, std::string message)
-    : manyforge::core::TypedError(code, code + ": " + message) {}
-
-const std::string &OperatorAlarmError::code() const noexcept {
-  return manyforge::core::TypedError::code();
-}
 
 std::string_view ToString(const AlarmConditionQuality quality) noexcept {
   switch (quality) {
@@ -446,8 +455,8 @@ AlarmTransitionResult ReduceAlarmConditionUpdate(
   const auto condition_id =
       CanonicalAlarmConditionId(catalog, definition, update.subject);
   Require(point.condition_id == condition_id,
-          "operator_alarm_condition_identity_mismatch",
-          "condition point does not match the canonical subject");
+          "operator_alarm_condition_identity_mismatch", "condition_id",
+          core::ProblemKind::mismatch);
   const auto fingerprint = UpdateFingerprint(update);
   if (IsDuplicateOrValidateOrdering(point, update, source_epoch_order,
                                     fingerprint)) {
@@ -458,8 +467,8 @@ AlarmTransitionResult ReduceAlarmConditionUpdate(
   if (!update.active) {
     if (update.quality == AlarmConditionQuality::kUnknown &&
         point.record.has_value() && IsActive(point.record->lifecycle_state)) {
-      AlarmFail("operator_alarm_clear_quality_unknown",
-                "unknown source quality cannot clear an active condition");
+      AlarmFail("operator_alarm_clear_quality_unknown", "quality",
+                core::ProblemKind::invalid_value);
     }
     if (!point.record.has_value() || !IsActive(point.record->lifecycle_state)) {
       auto next = point;
@@ -475,7 +484,7 @@ AlarmTransitionResult ReduceAlarmConditionUpdate(
             : AlarmLifecycleState::kReturnedUnacknowledged;
     ++returned.record_revision;
     returned.returned_at_ns = update.observed_at_ns;
-    returned.returned_at_wall = update.observed_at_wall;
+    returned.returned_at_utc_ns = update.observed_at_utc_ns;
     returned.source_id = update.source_id;
     returned.source_epoch = update.source_epoch;
     returned.source_sequence = update.source_sequence;
@@ -490,7 +499,7 @@ AlarmTransitionResult ReduceAlarmConditionUpdate(
                       static_cast<std::size_t>(definition.max_evidence_refs));
     auto fact =
         LifecycleFact("operator_alarm_returned", returned, previous_state,
-                      update.observed_at_ns, update.observed_at_wall);
+                      update.observed_at_ns, update.observed_at_utc_ns);
     AlarmPointState next{condition_id, point.activation_count, returned,
                          cursor};
     return {std::move(next),
@@ -532,11 +541,11 @@ AlarmTransitionResult ReduceAlarmConditionUpdate(
         1U,
         point.record.has_value() ? point.record->record_revision + 1U : 1U,
         update.observed_at_ns,
-        update.observed_at_wall,
+        update.observed_at_utc_ns,
         update.observed_at_ns,
-        update.observed_at_wall,
+        update.observed_at_utc_ns,
         update.observed_at_ns,
-        update.observed_at_wall,
+        update.observed_at_utc_ns,
         std::nullopt,
         std::nullopt,
         std::nullopt,
@@ -554,7 +563,7 @@ AlarmTransitionResult ReduceAlarmConditionUpdate(
     };
     auto fact =
         LifecycleFact("operator_alarm_activated", activated, previous_state,
-                      update.observed_at_ns, update.observed_at_wall);
+                      update.observed_at_ns, update.observed_at_utc_ns);
     AlarmPointState next{condition_id, activated.activation_count, activated,
                          cursor};
     return {std::move(next),
@@ -570,7 +579,7 @@ AlarmTransitionResult ReduceAlarmConditionUpdate(
   ++repeated.record_revision;
   if (update.observed_at_ns >= repeated.last_seen_at_ns) {
     repeated.last_seen_at_ns = update.observed_at_ns;
-    repeated.last_seen_at_wall = update.observed_at_wall;
+    repeated.last_seen_at_utc_ns = update.observed_at_utc_ns;
   }
   repeated.message = RenderMessage(definition, update.subject);
   repeated.source_epoch = update.source_epoch;
@@ -597,27 +606,26 @@ AlarmTransitionResult ReduceAlarmAcknowledgement(
     const std::uint64_t expected_record_revision,
     const AlarmCallerAttribution &caller,
     const std::optional<std::string> &reason,
-    const std::int64_t acknowledged_at_ns, std::string acknowledged_at_wall) {
-  Require(point.record.has_value(), "operator_alarm_not_found",
-          "alarm condition is not live");
+    const std::int64_t acknowledged_at_ns, const std::int64_t acknowledged_at_utc_ns) {
+  Require(point.record.has_value(), "operator_alarm_not_found", "condition_id",
+          core::ProblemKind::unknown_reference);
   const auto &record = *point.record;
   Require(record.activation_id == activation_id,
-          "operator_alarm_activation_stale",
-          "alarm activation changed before acknowledgement");
+          "operator_alarm_activation_stale", "activation_id",
+          core::ProblemKind::stale);
   if (IsAcknowledged(record.lifecycle_state)) {
     return {point, "already_acknowledged", false, false, {}, std::nullopt};
   }
   Require(record.record_revision == expected_record_revision,
-          "operator_alarm_record_revision_stale",
-          "alarm record changed before acknowledgement");
+          "operator_alarm_record_revision_stale", "record_revision",
+          core::ProblemKind::stale);
   if (definition.acknowledgement_reason_required) {
     Require(reason.has_value() && !reason->empty(),
-            "operator_alarm_acknowledgement_reason_required",
-            "this alarm definition requires a reason");
+            "operator_alarm_acknowledgement_reason_required", "reason",
+            core::ProblemKind::missing);
   }
   ValidateSafeInteger(acknowledged_at_ns, "acknowledged_at_ns");
-  ValidateText(acknowledged_at_wall, "acknowledged_at_wall",
-               kMaximumWallTimeBytes);
+  ValidateSafeInteger(acknowledged_at_utc_ns, "acknowledged_at_utc_ns");
   if (reason.has_value()) {
     ValidateText(*reason, "reason", kMaximumReasonBytes);
   }
@@ -628,12 +636,12 @@ AlarmTransitionResult ReduceAlarmAcknowledgement(
                                : AlarmLifecycleState::kReturnedAcknowledged;
   ++acknowledged.record_revision;
   acknowledged.acknowledged_at_ns = acknowledged_at_ns;
-  acknowledged.acknowledged_at_wall = acknowledged_at_wall;
+  acknowledged.acknowledged_at_utc_ns = acknowledged_at_utc_ns;
   acknowledged.acknowledgement_attribution = caller;
   acknowledged.acknowledgement_reason = reason;
   auto fact =
       LifecycleFact("operator_alarm_acknowledged", acknowledged, previous_state,
-                    acknowledged_at_ns, acknowledged_at_wall, caller, reason);
+                    acknowledged_at_ns, acknowledged_at_utc_ns, caller, reason);
   auto next = point;
   next.record = acknowledged;
   return {std::move(next),
@@ -651,14 +659,14 @@ CanonicalValue OperatorAlarmRecordValue(const OperatorAlarmRecord &record) {
       {"acknowledged", CanonicalValue(IsAcknowledged(record.lifecycle_state))},
       {"acknowledged_at_ns",
        OptionalNumber(record.acknowledged_at_ns, "acknowledged_at_ns")},
-      {"acknowledged_at_wall", OptionalString(record.acknowledged_at_wall)},
+      {"acknowledged_at_wall", record.acknowledged_at_utc_ns ? CanonicalValue(core::UtcIsoTextFromNs(*record.acknowledged_at_utc_ns)) : CanonicalValue(nullptr)},
       {"acknowledgement_attribution",
        OptionalCaller(record.acknowledgement_attribution)},
       {"acknowledgement_reason", OptionalString(record.acknowledgement_reason)},
       {"acknowledgement_required",
        CanonicalValue(record.acknowledgement_required)},
       {"activated_at_ns", Number(record.activated_at_ns, "activated_at_ns")},
-      {"activated_at_wall", CanonicalValue(record.activated_at_wall)},
+      {"activated_at_wall", CanonicalValue(core::UtcIsoTextFromNs(record.activated_at_utc_ns))},
       {"activation_count",
        Number(record.activation_count, "activation_count", true)},
       {"activation_id", CanonicalValue(record.activation_id)},
@@ -678,9 +686,9 @@ CanonicalValue OperatorAlarmRecordValue(const OperatorAlarmRecord &record) {
       {"display_args", record.display_args},
       {"evidence_refs", StringArray(record.evidence_refs)},
       {"first_seen_at_ns", Number(record.first_seen_at_ns, "first_seen_at_ns")},
-      {"first_seen_at_wall", CanonicalValue(record.first_seen_at_wall)},
+      {"first_seen_at_wall", CanonicalValue(core::UtcIsoTextFromNs(record.first_seen_at_utc_ns))},
       {"last_seen_at_ns", Number(record.last_seen_at_ns, "last_seen_at_ns")},
-      {"last_seen_at_wall", CanonicalValue(record.last_seen_at_wall)},
+      {"last_seen_at_wall", CanonicalValue(core::UtcIsoTextFromNs(record.last_seen_at_utc_ns))},
       {"lifecycle_state",
        CanonicalValue(std::string(ToString(record.lifecycle_state)))},
       {"message", CanonicalValue(record.message)},
@@ -694,7 +702,7 @@ CanonicalValue OperatorAlarmRecordValue(const OperatorAlarmRecord &record) {
        CanonicalValue(record.requires_motion_attention)},
       {"returned_at_ns",
        OptionalNumber(record.returned_at_ns, "returned_at_ns")},
-      {"returned_at_wall", OptionalString(record.returned_at_wall)},
+      {"returned_at_wall", record.returned_at_utc_ns ? CanonicalValue(core::UtcIsoTextFromNs(*record.returned_at_utc_ns)) : CanonicalValue(nullptr)},
       {"source_epoch", CanonicalValue(record.source_epoch)},
       {"source_id", CanonicalValue(record.source_id)},
       {"source_quality",
@@ -716,7 +724,7 @@ CanonicalValue AlarmLifecycleFactValue(const AlarmLifecycleFact &fact) {
       {"details", fact.details},
       {"event_type", CanonicalValue(fact.event_type)},
       {"occurred_at_ns", Number(fact.occurred_at_ns, "occurred_at_ns")},
-      {"occurred_at_wall", CanonicalValue(fact.occurred_at_wall)},
+      {"occurred_at_utc_ns", Number(fact.occurred_at_utc_ns, "occurred_at_utc_ns")},
       {"owner_generation", Number(fact.owner_generation, "owner_generation")},
       {"previous_state", StateValue(fact.previous_state)},
       {"reason", OptionalString(fact.reason)},

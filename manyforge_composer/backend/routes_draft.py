@@ -15,6 +15,7 @@ from manyforge_behavior.canonical_artifact import (
     raw_sha256_digest,
     StrictArtifactError,
 )
+from manyforge_behavior.reference_validation import valid_reference_notices
 from manyforge_behavior.model_source_capture import (
     ModelSourceCaptureError,
     SceneMeshPathError,
@@ -37,6 +38,7 @@ from .draft_session import (
     DraftSessionError,
     OPERATOR_DRAFT_MUTATIONS,
     PreparedProgramReplacement,
+    is_empty_program,
 )
 from .authoring_forest import AuthoringForestError, derive_candidate, from_program
 from .expression_check import ExpressionCheckRefusal, check_draft_expression
@@ -247,7 +249,8 @@ def _program_apply_command(state: Any, kind: str, request_key: str, run: Any) ->
                 DraftSessionError(refusal.code, str(refusal), status_code=409)
             )
 
-    return state.apply_commands.run(state.headless_client, kind, request_key, slotted)
+    return state.apply_commands.run(
+        kind, request_key, slotted, state.scenario_record_facts)
 
 
 def _program_apply_submitted(result: dict[str, Any]) -> None:
@@ -435,7 +438,7 @@ def _applied_empty_authoring(state: ComposerState) -> tuple[dict[str, Any], tupl
         return None
     captured = state.applied_activation_for_publication(publication)
     authoring = captured.get("program_authoring") if captured is not None else None
-    if not isinstance(authoring, dict) or authoring.get("forest") != [] or authoring.get("scene"):
+    if not is_empty_program(authoring):
         return None
     derive_candidate(authoring, _active_catalog(state))
     return deepcopy(authoring), (publication["scenario_id"], publication["source_document_digest"], publication["retained_bundle_id"])
@@ -1341,14 +1344,17 @@ def validate_captured_program_source(
             body["model_source_closure"] = source_closure
             reference = state.headless_client.request("POST", "/api/program/reference-validation", body=body)
         if (not isinstance(reference, dict)
-                or set(reference) != {"schema_version", "workspace_generation", "program_content_digest", "diagnostics", "total_count", "truncated", "selector_facts"}
-                or reference.get("schema_version") != "manyforge.program_reference_validation_response.v2"
+                or set(reference) != {"schema_version", "workspace_generation", "program_content_digest",
+                                      "diagnostics", "total_count", "truncated", "notices",
+                                      "notices_total_count", "selector_facts"}
+                or reference.get("schema_version") != "manyforge.program_reference_validation_response.v3"
                 or reference.get("workspace_generation") != generation
                 or reference.get("program_content_digest") != program_digest
                 or not isinstance(reference.get("selector_facts"), dict)
                 or set(reference["selector_facts"]) != {"components", "targets", "signals", "frames", "bodies", "rules"}
                 or any(not isinstance(rows, list) for rows in reference["selector_facts"].values())
                 or not isinstance(reference.get("diagnostics"), list)
+                or not valid_reference_notices(reference["notices"], reference["notices_total_count"])
                 or type(reference.get("total_count")) is not int
                 or reference["total_count"] < len(reference["diagnostics"])
                 or type(reference.get("truncated")) is not bool
@@ -1460,7 +1466,7 @@ def create_draft_router(state: ComposerState) -> APIRouter:
             )
         try:
             scene_mesh_closure = state.capture_scene_mesh_closure(
-                program_document, project_path=scenario_project_path
+                program_document, deployment, project_path=scenario_project_path
             )
         except SceneMeshPathError as error:
             raise DraftSessionError(error.code, str(error), status_code=409) from error
@@ -1703,23 +1709,39 @@ def create_draft_router(state: ComposerState) -> APIRouter:
         try:
             retained = state.draft_session.retained_state()
             document = retained.get("program")
-            if not isinstance(document, dict):
+            authoring = retained.get("authoring")
+            if not isinstance(document, dict) and not is_empty_program(authoring):
                 raise DraftSessionError(
                     "composer_authoring_draft_incomplete",
                     "Composer Draft has no strict Program candidate",
                     status_code=409,
                 )
-            program = Program.from_dict(
-                document, _active_catalog(state), path="<composer-program-apply>"
+            # An empty Program applies as "no Program", as New and Load do.
+            program = (
+                Program.from_dict(
+                    document, _active_catalog(state), path="<composer-program-apply>"
+                )
+                if document is not None
+                else None
             )
             # Nothing to apply: refused before preparation or admission, so no
             # effect is possible. An Applied Program that cannot be read now
             # never proves a no-op.
-            applied_context, _unavailable = _applied_context(state)
-            if (
-                applied_context is not None
-                and applied_context.program_revision == program.program_revision
-            ):
+            applied_context, unavailable = _applied_context(state)
+            if program is None:
+                applied_empty = (
+                    _applied_empty_authoring(state)
+                    if unavailable is not None
+                    and unavailable["code"] == "program_not_selected"
+                    else None
+                )
+                unchanged = applied_empty is not None and applied_empty[0] == authoring
+            else:
+                unchanged = (
+                    applied_context is not None
+                    and applied_context.program_revision == program.program_revision
+                )
+            if unchanged:
                 raise DraftSessionError(
                     "program_apply_nothing_to_apply",
                     "Nothing to apply: the Program Draft already matches Applied",
@@ -1729,8 +1751,10 @@ def create_draft_router(state: ComposerState) -> APIRouter:
             apply_accepted()
             apply_step("previewing")
             intent, prepared = prepare_program_activation(
-                body, program.to_dict()
+                body, program.to_dict() if program is not None else None
             )
+            if program is None:
+                intent["program_authoring"] = deepcopy(authoring)
             coordinator = state.authoring_admission
             if coordinator is None:
                 raise DraftSessionError(
@@ -1763,7 +1787,7 @@ def create_draft_router(state: ComposerState) -> APIRouter:
                 payload=body.model_dump(mode="json", by_alias=True),
                 validate_under_claim=validate_submission,
                 submit=lambda claim: state.execute_authored_deployment_candidate(
-                    intent, claim, apply=True, prepared=prepared
+                    intent, claim, apply=True, prepared=prepared, apply_kind="apply"
                 ),
             )
             _program_apply_submitted(result)
@@ -1919,7 +1943,7 @@ def create_draft_router(state: ComposerState) -> APIRouter:
                 commit_before_submit=commit_saved,
                 workspace=state.authoring_workspace,
                 submit=lambda claim: state.execute_authored_deployment_candidate(
-                    intent, claim, apply=True, prepared=prepared
+                    intent, claim, apply=True, prepared=prepared, apply_kind="revert"
                 ),
                 after_release=state.authoring_workspace.publish_commit_wake,
             )

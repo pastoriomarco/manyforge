@@ -10,6 +10,7 @@ import {
   IO_OUTPUT_PROFILE_LABELS,
   IO_SOURCE_PROFILE_LABELS,
   inputLivenessMode,
+  lagSecondsText,
   ioSignalRows,
   ioSignalRowsValue,
   ioSignalsConfiguration,
@@ -378,6 +379,9 @@ function outputFieldProblem(
     };
     return signalIdProblem(value, names[field] ?? 'value');
   }
+  if (field === 'lagS') {
+    return lagSecondsText(value) === null ? 'The output lag must be a number of seconds, 0 or more.' : null;
+  }
   if (field === 'service') return rosServiceNameProblem(value);
   if (field === 'channel') return signalIdProblem(value, 'Mock output channel');
   if (field === 'topic') return rosNameProblem(value, 'GPIO topic');
@@ -461,6 +465,21 @@ export function IoSignalOutputFields({
       readOnly={field === 'componentId'} validate={(value) => outputFieldProblem(field, value)}
       onCommit={(value) => onChange(patch(value))} />;
   };
+  const lag = () => {
+    const name = 'Lag';
+    const fieldLabel = `${label} ${name}`;
+    const help = 'Seconds between a write and its effect (0 or more, default 0). A trigger on this output fires this much earlier.';
+    if (addDevice) return <label className="deployment-focused-field" key="lagS">
+      <span>{name}</span><span className="deployment-number-with-unit">
+        <input aria-label={fieldLabel} inputMode="decimal" value={draft.lagS}
+          disabled={disabled} title={help} onChange={(event) => onChange({ lagS: event.target.value })} />
+        <small>s</small>
+      </span>
+    </label>;
+    return <IoDraftTextField key="lagS" label={name} ariaLabel={fieldLabel} value={draft.lagS} help={help} disabled={disabled}
+      inputMode="decimal" unit="s" validate={(value) => outputFieldProblem('lagS', value)}
+      onCommit={(value) => onChange({ lagS: value })} />;
+  };
   return (
     <fieldset className="deployment-gripper-editor">
       <legend>{label} · bool output</legend>
@@ -482,6 +501,7 @@ export function IoSignalOutputFields({
           </select>
         </label>
         {text('Source', 'sourceId', 'Signals sharing one source must agree on profile and service or topic.')}
+        {lag()}
         {draft.profile === 'mock_output' && text('Channel', 'channel', 'The simulated Mock output channel (portable id).')}
         {draft.profile === 'ros_set_bool' && text('Service', 'service',
           'Absolute, fully resolved ROS service name, e.g. /cell/valve/set.')}
@@ -495,7 +515,7 @@ export function IoSignalOutputFields({
       </div>
       <p className="field-help">
         {draft.profile === 'ros2_control_gpio'
-          ? 'A write is submitted only: the gpio command controller gives no acknowledgement, so it has no acknowledgement timeout. Every command message carries all channels of the group ManyForge has written.'
+          ? 'A write is submitted only: the gpio command controller gives no acknowledgement, so it has no output service time. Every command message carries all channels of the group ManyForge has written.'
           : `A write completes when the source accepts it (${draft.profile === 'mock_output' ? 'the Mock acknowledges it' : 'the SetBool response'}), not on the physical effect.`}
         {' '}To read the state back, declare a separate input signal.
       </p>

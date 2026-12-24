@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live Stop matrix (0.4.0 release gate, OD-401; plan INDUSTRIAL_EXECUTION_PLAN §5).
+"""Live Stop matrix (0.4.0 release gate, OD-401).
 
 Drives a running workbench through the Composer REST API the GUI uses. For
 every cell (a Stop kind at a moment of the cycle) it executes the Scenario
@@ -10,8 +10,9 @@ Stopping), the run state and the stopped node's status, the robot stopped,
 the other robot going on under a group Stop, the recovery shown, then the
 recovery (Resume, Execute after Halt) and the cycle completing, the run's
 History node attempts (OD-440 ``not_started`` where a Start was held before
-admission; OD-455: a successful attempt of an instant node, and its failed
-check, is counted in the run's ``program_node_counts`` rows instead), and
+admission; OD-673: an attempt that completed in the step it started and
+repeated its node's previous recorded outcome is counted in the run's
+``program_node_counts`` rows instead), and
 after the cycle's Reset no hold left and Execute ready.
 
 Stop kinds (the engine's outcome table axes, test_e12_stop_outcome_table.cpp):
@@ -62,10 +63,6 @@ import load_soak as soak  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 SCENARIO = "mock_stop_matrix_cell"
-# The shipped node catalog and this Scenario's Program: which nodes are
-# instant (OD-455).
-CATALOG_PATH = HERE.parents[2] / "manyforge_behavior/resources/node_catalog.yaml"
-PROGRAM_PATH = HERE / f"{SCENARIO}.scenario/program.yaml"
 # The workbench's view of this folder (its /workspace is the checkout).
 DEFAULT_SCENARIO_PATH = f"/workspace/scripts/soak/stop_matrix/{SCENARIO}.scenario"
 SOURCE_LABEL = "stop_matrix_live"
@@ -144,10 +141,10 @@ SPEC = {
     "idle": "DEVELOPMENT_WORKBENCH.md: Stop all also works with no Program loaded; Halt with no Program run "
             "stops everything and blocks nothing afterwards",
     "history": "OBSERVABILITY.md `program_node_attempt_finished`: one event per finished node attempt",
-    "history_counts": "OD-455; OBSERVABILITY.md `program_node_counts`: a successful attempt of an instant node "
-                      "(catalog `orchestration.clock`, or `orchestration.blackboard` without an awaited result), "
-                      "and its failed check, is counted per node in the run's count rows, not given its own "
-                      "`program_node_attempt_finished` row; its other outcomes keep their rows",
+    "history_counts": "OD-673; HISTORY_COVERAGE.md `program_node_counts`: an attempt that completed in the step "
+                      "it started (success or failure) with its node's previous recorded outcome is counted per "
+                      "node in the run's count rows, not given its own `program_node_attempt_finished` row; "
+                      "every other attempt keeps its row",
     "reset": "OBSERVABILITY.md `program_reset_finished`; model §3.1: Reset ends the run and returns the cycle "
              "to idle",
 }
@@ -513,6 +510,11 @@ def settle_checks(cell: Cell, seen: Seen) -> list[Check]:
     if exp.run_states is not None:
         done = exp.run_states_if_done is not None and all(seen.statuses.get(n) == "success" for n in exp.statuses)
         states = exp.run_states_if_done if done else exp.run_states
+        # The node completed and the Stop landed on the group's next node. That
+        # node is held: started, the run state is a held node's; held before
+        # its admission (OD-440), it never started and the run stays running.
+        if done and any(status == "held" for n, status in seen.statuses.items() if n not in exp.statuses):
+            states = exp.run_states | exp.run_states_if_done
         out.append(check("run_state", seen.state in states, sorted(states), seen.state,
                          SPEC[cell.sources[0]] + ("; E12 table kNotEnteredCite (the node completed first)"
                                                   if done else "")))
@@ -545,50 +547,11 @@ def recovery_checks(cell: Cell, seen: Seen, cycle: dict[str, Any]) -> list[Check
     return [check("recovery_shown", not missing, [], missing, SPEC["settle"])]
 
 
-# --- OD-455: instant nodes are counted, not given a row per attempt.
+# --- OD-673: History records changes and counts identical instant repeats.
 
-# The outcomes History counts for an instant node (Q1 B: a failed check too).
+# The outcomes History counts for an attempt that completed in the step it
+# started and repeated its node's previous recorded outcome.
 COUNTED_OUTCOMES = ("succeeded", "failed")
-
-
-def counted_in_history(owner_api: str, awaits_result: bool) -> bool:
-    """OD-455's rule (catalog_rules.cpp `CountedInHistory`): an instant kind
-    is engine-local and never waits on anything outside the Program state."""
-    return owner_api == "orchestration.clock" or (owner_api == "orchestration.blackboard" and not awaits_result)
-
-
-def catalog_execution(path: Path) -> dict[str, tuple[str, bool]]:
-    """Each kind's `execution.owner_api` and `awaits_result`, read from the
-    catalog file (its top-level `- id:` entries and their execution block;
-    stdlib only, no YAML parser)."""
-    kinds: dict[str, list[Any]] = {}
-    current: list[Any] | None = None
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.startswith("- id: "):
-            current = kinds.setdefault(line[len("- id: "):].strip(), ["", None])
-        elif current is not None and line.startswith("    owner_api: "):
-            current[0] = line[len("    owner_api: "):].strip()
-        elif current is not None and line.startswith("    awaits_result: "):
-            current[1] = line[len("    awaits_result: "):].strip() == "true"
-    return {kind: (api, bool(awaits)) for kind, (api, awaits) in kinds.items() if api and awaits is not None}
-
-
-def program_kinds(path: Path) -> dict[str, str]:
-    """The Program's node instance -> node kind, over its forest (its file is
-    JSON)."""
-    out: dict[str, str] = {}
-    pending = list(json.loads(path.read_text(encoding="utf-8"))["forest"])
-    while pending:
-        node = pending.pop()
-        out[node["instance_id"]] = node["node_id"]
-        pending.extend(node.get("children") or [])
-    return out
-
-
-def instant_nodes(program: Path = PROGRAM_PATH, catalog: Path = CATALOG_PATH) -> frozenset[str]:
-    execution = catalog_execution(catalog)
-    return frozenset(node for node, kind in program_kinds(program).items()
-                     if kind in execution and counted_in_history(*execution[kind]))
 
 
 def counts_by_node(records: Iterable[dict[str, Any]]) -> dict[str, dict[str, int]]:
@@ -603,27 +566,30 @@ def counts_by_node(records: Iterable[dict[str, Any]]) -> dict[str, dict[str, int
     return out
 
 
-def _split(sequence: tuple[str, ...]) -> tuple[tuple[str, ...], dict[str, int]]:
-    """An instant node's expected outcomes: the rows it keeps, and its counts."""
-    rows = tuple(o for o in sequence if o not in COUNTED_OUTCOMES)
-    return rows, {outcome: sequence.count(outcome) for outcome in COUNTED_OUTCOMES}
+def _with_counts(rows: tuple[str, ...], counted: dict[str, int]) -> list[str]:
+    """A node's outcomes: its rows and its counted repeats, as one sorted list."""
+    return sorted(list(rows) + [o for o in COUNTED_OUTCOMES for _ in range(int(counted.get(o) or 0))])
 
 
 def history_checks(cell: Cell, attempts: dict[str, tuple[str, ...]],
-                   counts: dict[str, dict[str, int]] | None = None,
-                   instant: frozenset[str] = frozenset()) -> list[Check]:
+                   counts: dict[str, dict[str, int]] | None = None) -> list[Check]:
+    """Each node's History against the cell's allowed outcome sequences. A
+    node with counted repeats (OD-673) matches when its rows and counts
+    together are an allowed sequence's outcomes; its first attempt is always
+    a row."""
     out = []
     counts = counts or {}
     cited = "; ".join(SPEC[s] for s in cell.sources if s not in ("history", "settle", "stopped"))
     for node, allowed in cell.expect.history.items():
         got = attempts.get(node, ())
-        if node not in instant:
+        counted = counts.get(node)
+        if not counted or not any(counted.values()):
             out.append(check(f"history:{node}", got in allowed, sorted(allowed), list(got),
                              SPEC["history"] + "; " + cited))
             continue
-        expected = [{"rows": list(rows), "counted": counted} for rows, counted in map(_split, sorted(allowed))]
-        observed = {"rows": list(got), "counted": counts.get(node, {outcome: 0 for outcome in COUNTED_OUTCOMES})}
-        out.append(check(f"history:{node}", observed in expected, expected, observed,
+        observed = {"rows": list(got), "counted": counted}
+        ok = bool(got) and any(_with_counts(got, counted) == sorted(seq) for seq in allowed)
+        out.append(check(f"history:{node}", ok, sorted(allowed), observed,
                          SPEC["history_counts"] + "; " + SPEC["history"] + "; " + cited))
     return out
 
@@ -778,8 +744,21 @@ class Workbench:
                                              + (f"&before_sequence={before}" if before else "")))
             rows.extend(row for row in page["events"] if row["sequence"] > after)
             before = page.get("next_before_sequence")
-            if not before or not page["events"] or min(row["sequence"] for row in page["events"]) <= after:
+            # A page the store's scan bound ended can be empty: follow its cursor.
+            if not before or before <= after or (
+                    page["events"] and min(row["sequence"] for row in page["events"]) <= after):
                 return rows
+
+    def newest_page(self, query: str) -> dict[str, Any]:
+        """The first page of `query` that has rows: a page the store's scan
+        bound ended can be empty, and its cursor says where to read on."""
+        before: Any = None
+        while True:
+            page = self.get(self._with_start(f"/api/execution/history?{query}"
+                                             + (f"&before_sequence={before}" if before else "")))
+            before = page.get("next_before_sequence")
+            if page["events"] or not before:
+                return page
 
     def detail(self, sequence: int) -> dict[str, Any]:
         return self.get(f"/api/execution/history/{sequence}")["event"]["payload"]
@@ -788,8 +767,7 @@ class Workbench:
         """node -> state of its latest operation, for `nodes` (History
         `operation_accepted` names the node; the operation read, its state)."""
         nodes = set(nodes)
-        page = self.get(self._with_start(f"/api/execution/history?program_run_id={rn}"
-                                         "&event_types=operation_accepted&limit=32"))
+        page = self.newest_page(f"program_run_id={rn}&event_types=operation_accepted&limit=32")
         for row in page["events"]:
             if row["sequence"] in self._seen_accepted:
                 continue
@@ -830,7 +808,7 @@ class Workbench:
         return out
 
     def last_sequence(self) -> int:
-        page = self.get(self._with_start("/api/execution/history?limit=1"))
+        page = self.newest_page("limit=1")
         return max((row["sequence"] for row in page["events"]), default=0)
 
     # --- commands
@@ -938,8 +916,6 @@ class Driver:
     def __init__(self, wb: Workbench, bound_s: float):
         self.wb = wb
         self.bound_s = bound_s
-        # OD-455: the Program's instant nodes (counted, not given a row).
-        self.instant = instant_nodes()
         # The running cell's evidence (kept in its row when a step fails).
         self.evidence: dict[str, Any] = {}
 
@@ -948,15 +924,15 @@ class Driver:
         seen = self.wb.observe(rn, False)
         ready = [group for group, row in groups_of(seen.controls).items()
                  if group not in started and row.get("start_allowed") and row.get("state") == "ready"]
-        if ready:
-            try:
+        try:
+            if ready:
                 self.wb.start_groups(rn, seen.controls, ready, resume=False)
                 started.update(ready)
-            except CellError as error:  # a stale hold revision: the next poll reads a fresh one
-                if "stale" not in json.dumps(error.info, default=str):
-                    raise
-        if continue_holds:
-            self.continue_hold(seen.controls)
+            if continue_holds:
+                self.continue_hold(seen.controls)
+        except CellError as error:  # a stale hold or offer revision: the next poll reads a fresh one
+            if "stale" not in json.dumps(error.info, default=str):
+                raise
         return seen
 
     def continue_hold(self, controls: dict[str, Any]) -> bool:
@@ -1172,7 +1148,7 @@ class Driver:
         attempts = attempts_by_node(rows)
         evidence["history"] = {n: list(a) for n, a in attempts.items()}
         evidence["history_counts"] = counts
-        checks += history_checks(cell, attempts, counts, self.instant)
+        checks += history_checks(cell, attempts, counts)
         checks += not_started_checks(rows)
         checks += undefined_checks(cell, evidence["after_stop"])
         evidence["stop_events"] = self.wb.stop_events(history_mark)
@@ -1185,25 +1161,22 @@ class Driver:
         return checks, evidence
 
     def history_settled(self, rn: int, cell: Cell) -> tuple[list[dict[str, Any]], dict[str, dict[str, int]]]:
-        """The run's node attempt records and its instant nodes' counts (OD-455)
-        once History holds the run's last ones (History lands shortly after
-        each attempt's end; the run's last count row at its end)."""
+        """The run's node attempt records and its nodes' counts (OD-673) once
+        History holds the run's last ones (History lands shortly after each
+        attempt's end; the run's last count row at its end). A node's first
+        attempt is always a row."""
         expected = cell.expect.history
 
         def waits_for_row(node: str) -> bool:
-            # A node some allowed outcome leaves without a row is not waited for.
-            return all(_split(seq)[0] if node in self.instant else seq for seq in expected[node])
-
-        def waits_for_count(node: str) -> bool:
-            return node in self.instant and all(sum(_split(seq)[1].values()) for seq in expected[node])
+            # A node some allowed outcome leaves without an attempt is not waited for.
+            return all(expected[node])
 
         def done(found: tuple[list[dict[str, Any]], dict[str, dict[str, int]]]) -> bool:
-            rows, counts = found
+            rows, _ = found
             attempts = attempts_by_node(rows)
-            counted = all(node in counts for node in expected if waits_for_count(node))
             if cell.expect.completes:
-                return "clamp_off" in attempts and counted
-            return counted and all(node in attempts for node in expected if waits_for_row(node))
+                return "clamp_off" in attempts
+            return all(node in attempts for node in expected if waits_for_row(node))
 
         _, found = until(lambda: (self.wb.node_attempts(rn), counts_by_node(self.wb.node_counts(rn))), done,
                          time.monotonic() + self.bound_s)

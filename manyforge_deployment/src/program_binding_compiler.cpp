@@ -17,6 +17,8 @@
 
 #include "activation_generated_tool_internal.hpp"
 #include "build_manifest_internal.hpp"
+#include "data_exchange_binding_internal.hpp"
+#include <manyforge_core/types/typed_error.hpp>
 #include "manyforge_core/types/capability_definition.hpp"
 #include "manyforge_core/types/collision_world_snapshot.hpp"
 #include "manyforge_core/types/command_schema.hpp"
@@ -37,6 +39,12 @@
 namespace manyforge::deployment {
 using namespace reference_probe;
 namespace {
+
+/// One ManyForge compiler finding: the path of the checked fact and its
+/// closed kind (OD-518 D1/D2); the boundary names the wrapper code.
+[[noreturn]] void fail(const std::string_view path, const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
+}
 
 constexpr std::string_view kZeroDigest =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
@@ -88,7 +96,7 @@ struct DirectCapabilityBindings final {
             return candidate.value().command_schema_id == reference.command_schema_id &&
                    candidate.value().command_schema_revision == reference.command_schema_revision;
           });
-      if (!schema) fail("resolved capability has no unique retained command schema");
+      if (!schema) fail("capability_bindings", core::ProblemKind::ambiguous_reference);
       auto schema_roles = command_schema_resource_roles(*schema, target_type);
       result.resource_roles.insert(schema_roles.begin(), schema_roles.end());
     }
@@ -126,12 +134,12 @@ void add_resolved_source_record(
       continue;
     }
     if (match != nullptr) {
-      fail("resolved provenance contains a duplicate exact source record");
+      fail("provenance", core::ProblemKind::duplicate);
     }
     match = &record;
   }
   if (match == nullptr) {
-    fail("resolved binding identity is absent from bundle provenance");
+    fail("provenance", core::ProblemKind::missing);
   }
   if (std::none_of(output.begin(), output.end(), [&](const auto& existing) {
         return source_record_key(existing) == source_record_key(*match);
@@ -175,7 +183,7 @@ void add_capability_provenance(
     const auto* binding = find_control_binding(
         bundle.cell_graph, capability.control_binding->control_binding_id);
     if (binding == nullptr) {
-      fail("resolved control binding disappeared while building provenance");
+      fail("provenance", core::ProblemKind::missing);
     }
     add_resolved_source_record(
         bundle, core::CatalogRecordKind::kControlInterfaceContract,
@@ -203,7 +211,7 @@ void add_capability_provenance(
                          ->capability_provider_binding_id;
             });
     if (provider == nullptr) {
-      fail("resolved provider binding disappeared while building provenance");
+      fail("provenance", core::ProblemKind::missing);
     }
     add_resolved_source_record(
         bundle, core::CatalogRecordKind::kProviderManifest,
@@ -231,7 +239,7 @@ resolve_collision_rule_bodies(
           return row.reference == reference;
         });
     if (!component || !body)
-      fail("collision-rule body has no unique component/body binding");
+      fail("collision_rule_bodies", core::ProblemKind::ambiguous_reference);
     const bool model_owned = std::any_of(
         component->model_bindings.begin(), component->model_bindings.end(),
         [&](const auto& row) {
@@ -239,7 +247,7 @@ resolve_collision_rule_bodies(
                  row.model_revision == body->model_revision;
         });
     if (!model_owned)
-      fail("collision-rule body has no exact component model binding");
+      fail("collision_rule_bodies", core::ProblemKind::missing);
     std::vector<core::CollisionBodyId> body_ids;
     body_ids.reserve(body->compiled_collision_body_names.size());
     for (std::size_t index = 0; index < body->compiled_collision_body_names.size(); ++index)
@@ -268,7 +276,7 @@ resolve_collision_rule_spring_sliders(const core::ProgramBindingContractDTO& con
                                          catalog_artifact_store),
         reference.collision_body_id.value());
     if (!slider)
-      fail("collision-rule spring slider is no spring slider of a generated tool");
+      fail("collision_rule_spring_sliders", core::ProblemKind::unknown_reference);
     resolved.push_back({reference, slider->axis, slider->stroke_m,
                         slider->max_compression_step_m});
   }
@@ -306,13 +314,13 @@ retained_pneumatic_configurations(const core::CellGraphDTO& graph) {
     const auto rows = unit.configuration.find("gripper_target_configurations");
     if (rows == unit.configuration.end()) continue;
     const auto* array = std::get_if<core::JsonValueDTO::Array>(&rows->second.value);
-    if (!array) fail("retained gripper configuration is not an array");
+    if (!array) fail("retained_gripper_configuration", core::ProblemKind::wrong_type);
     for (const auto& row : detail::decode_ros2_control_execution_gripper_target_configurations(*array)) {
       if (row.pneumatic_io &&
           !result.emplace(core::ProgramTargetReferenceDTO{row.controllable_component_id,
                                                           row.command_target_id},
                           *row.pneumatic_io).second)
-        fail("retained pneumatic target has multiple I/O mappings");
+        fail("pneumatic_io", core::ProblemKind::duplicate);
     }
   }
   return result;
@@ -326,12 +334,12 @@ retained_pneumatic_configurations(const core::CellGraphDTO& graph) {
     core::ProgramSignalReferenceDTO reference{id.controllable_component_id, id.name};
     const auto matches = FindProgramSignalMatches(catalog, reference);
     if (matches.size() != 1U || matches.front().descriptor.direction != direction)
-      fail("pneumatic I/O signal is missing, ambiguous or has the wrong direction");
+      fail("pneumatic_io", core::ProblemKind::unknown_reference);
     auto binding = resolve_program_signal_binding(reference, catalog);
     const auto existing = std::find_if(result.signals.begin(), result.signals.end(),
                                        [&](const auto& row) { return row.reference == reference; });
     if (existing == result.signals.end()) result.signals.push_back(std::move(binding));
-    else if (*existing != binding) fail("pneumatic I/O signal has conflicting bindings");
+    else if (*existing != binding) fail("pneumatic_io", core::ProblemKind::mismatch);
     return reference;
   };
   for (const auto& output : configuration.outputs)
@@ -354,18 +362,18 @@ resolve_target_contact_bodies(
   for (const auto& association : associations) {
     const auto* frame = find_exactly_one<core::ProgramFrameBindingDTO>(
         frames, [&](const auto& value) { return value.reference == association.frame; });
-    if (!frame) fail("target contact frame has no unique resolved geometry");
+    if (!frame) fail("frame_associations", core::ProblemKind::ambiguous_reference);
     for (const auto& role : association.contact_body_role_ids) {
       const core::ProgramCollisionBodyReferenceDTO reference{association.frame.component_id, role};
       auto matches = find_program_collision_body_matches(reference, model_map);
       if (matches.size() != 1U || matches.front().model_instance_id != frame->model_instance_id ||
           matches.front().model_revision != frame->model_revision)
-        fail("target contact body has no unique matching retained frame model");
+        fail("frame_associations", core::ProblemKind::ambiguous_reference);
       auto found = std::find_if(result.begin(), result.end(), [&](const auto& value) {
         return value.reference == reference;
       });
       if (found == result.end()) result.push_back(std::move(matches.front()));
-      else if (*found != matches.front()) fail("target contact body has conflicting resolutions");
+      else if (*found != matches.front()) fail("frame_associations", core::ProblemKind::mismatch);
     }
   }
   std::sort(result.begin(), result.end(), [](const auto& left, const auto& right) {
@@ -420,7 +428,7 @@ struct DirectComponentBindings final {
   for (const auto& reference : contract.frame_requirements) {
     auto matches = find_program_frame_matches(reference, model_map);
     if (matches.size() != 1U)
-      fail("Program frame reference has no unique retained resolution");
+      fail("frame_bindings", core::ProblemKind::ambiguous_reference);
     result.frames.push_back(std::move(matches.front()));
   }
   for (const auto& reference : contract.signal_requirements)
@@ -428,7 +436,7 @@ struct DirectComponentBindings final {
   for (const auto& reference : contract.collision_body_requirements) {
     auto matches = find_program_collision_body_matches(reference, model_map);
     if (matches.size() != 1U)
-      fail("Program collision-body reference has no unique retained resolution");
+      fail("collision_body_bindings", core::ProblemKind::ambiguous_reference);
     result.bodies.push_back(std::move(matches.front()));
   }
   return result;
@@ -440,6 +448,31 @@ struct DirectTargetBindings final {
   std::vector<core::ProgramCollisionBodyBindingDTO> contact_bodies;
 };
 
+// C23. Resolve maps once from the same retained device description the
+// host will use. Direct control has no Program or exchange bindings.
+using ExchangeBindings = std::vector<core::ProgramDataExchangeBindingDTO>;
+
+[[nodiscard]] ExchangeBindings bind_data_exchanges(
+    const ProgramBindingContract& program, const RetainedBundle& retained) {
+  const auto& root = program.normalized_program_root();
+  std::vector<const CanonicalValue*> nodes;
+  const auto visit = [&](auto&& self, const CanonicalValue& node) -> void {
+    if (node.find_object_member("node_id")->as_string() == "data.exchange")
+      nodes.push_back(&node);
+    for (const auto& child : node.find_object_member("children")->as_array()) self(self, child);
+  };
+  visit(visit, *root.find_object_member("tree"));
+  if (nodes.empty()) return {};
+
+  const auto devices = detail::data_exchange_devices(retained);
+  const auto keys = detail::data_exchange_blackboard_keys(root);
+  ExchangeBindings bindings;
+  bindings.reserve(nodes.size());
+  for (const auto* node : nodes)
+    bindings.push_back(detail::bind_data_exchange(*node, devices, keys));
+  return bindings;
+}
+
 [[nodiscard]] std::shared_ptr<const ProgramBinding> seal_direct_program_binding(
     const core::ProgramBindingContractDTO& contract,
     const RetainedBundle& retained_bundle,
@@ -447,7 +480,7 @@ struct DirectTargetBindings final {
     const ICatalogArtifactSource& catalog_artifact_store,
     std::vector<core::ProgramComponentBindingDTO> components,
     std::vector<core::ProgramTargetBindingDTO> targets,
-    DirectReferenceBindings references) {
+    DirectReferenceBindings references, ExchangeBindings exchanges) {
   const auto& bundle = retained_bundle.value();
   std::vector<core::RetainedSourceRecordDTO> resolved_records;
   for (const auto& component : components)
@@ -467,6 +500,7 @@ struct DirectTargetBindings final {
        std::move(resolved_records)},
       std::move(rule_bodies), contract.node_policies,
       resolve_collision_rule_spring_sliders(contract, retained_bundle, catalog_artifact_store)};
+  value.data_exchange_bindings = std::move(exchanges);
   auto sealed = detail::ProgramBindingConstructionAuthority::seal(std::move(value));
   return reload_verified_program_binding(sealed->canonical_bytes(), retained_bundle, model_map,
                                          catalog_artifact_store);
@@ -500,7 +534,7 @@ struct DirectTargetBindings final {
   for (const auto& role : capability.resource_roles) {
     if (signal_roles.contains(role)) {
       if (capability_roles.contains(role))
-        fail("target resource role is required as both a coordinate and a signal");
+        fail("resource_role_bindings", core::ProblemKind::duplicate);
       continue;
     }
     resources.push_back(resolve_resource_role(model_map, target_type,
@@ -516,7 +550,7 @@ struct DirectTargetBindings final {
     const auto* qualified = find_exactly_one<core::ProgramCollisionBodyBindingDTO>(
         bodies, [&](const auto& body) { return body.reference == reference; });
     if (!qualified)
-      fail("target collision body has no unique qualified Program binding");
+      fail("target_bindings", core::ProblemKind::ambiguous_reference);
     const bool target_provides = std::any_of(
         target_model->collision_bodies.begin(), target_model->collision_bodies.end(),
         [&](const auto& candidate) {
@@ -572,7 +606,7 @@ resolve_direct_targets(
     try {
       const auto& component = require_component(bundle.cell_graph, requirement.target.component_id);
       const auto type = components.types.find(requirement.target.component_id);
-      if (type == components.types.end()) fail("target component has no qualified type");
+      if (type == components.types.end()) fail("target_bindings", core::ProblemKind::unknown_reference);
       const auto& target_type = require_target_type(type->second, requirement.target.command_target_id);
       const std::set<core::ResourceRoleId>* intrinsic = nullptr;
       if (intrinsic_resources) {
@@ -587,11 +621,16 @@ resolve_direct_targets(
         const auto existing = std::find_if(references.bodies.begin(), references.bodies.end(),
                                            [&](const auto& row) { return row.reference == body.reference; });
         if (existing == references.bodies.end()) references.bodies.push_back(std::move(body));
-        else if (*existing != body) fail("derived contact body conflicts with Program body");
+        else if (*existing != body) fail("frame_associations", core::ProblemKind::mismatch);
       }
       targets.push_back(std::move(resolved.target));
     } catch (const TargetUnavailable& error) {
-      if (!collector) throw;
+      // The ordinary compiler refuses at the requirement's target.
+      if (!collector)
+        throw core::ProblemError("target_requirements[" +
+                                     requirement.target.component_id.value() + "." +
+                                     requirement.target.command_target_id.value() + "]",
+                                 core::ProblemKind::unavailable);
       std::string detail(error.what());
       detail.resize(std::min(detail.size(), kMaximumProgramBindingUnresolvedDetailBytes));
       collector->rows.push_back({requirement.target, error.reason(), std::move(detail)});
@@ -619,13 +658,13 @@ struct DirectTcpBindings final {
   const auto* role = owner_target ? find_target_frame_role(*owner_target, value->frame_role_id) : nullptr;
   const auto* frame = role ? std::get_if<CompositionComponentModelFrame>(&role->frame) : nullptr;
   if (!frame || !model_map.kinematic_index().carries(component, frame->controllable_component_id))
-    fail("default TCP has no exact mounted retained frame resolution");
+    fail("target_bindings.default_tcp", core::ProblemKind::unknown_reference);
   const core::ProgramFrameReferenceDTO reference{component, value->frame_role_id};
   const auto matches = find_program_frame_matches(reference, model_map);
   if (matches.size() != 1U || matches.front().model_instance_id != frame->model_instance_id ||
       matches.front().model_revision != frame->model_revision ||
       matches.front().compiled_frame_name != frame->compiled_frame_name)
-    fail("default TCP alias has no unique qualified retained frame");
+    fail("target_bindings.default_tcp", core::ProblemKind::ambiguous_reference);
   return core::TcpEntryReferenceDTO{{component, value->command_target_id}, reference};
 }
 
@@ -644,7 +683,7 @@ struct DirectTcpBindings final {
     const auto frame = std::find_if(result.frames.begin(), result.frames.end(),
                                     [&](const auto& row) { return row.reference == tcp.frame.reference; });
     if (frame == result.frames.end()) result.frames.push_back(tcp.frame);
-    else if (*frame != tcp.frame) fail("robot TCP frames have conflicting retained geometry");
+    else if (*frame != tcp.frame) fail("target_bindings.robot_tcps", core::ProblemKind::mismatch);
     const std::vector<core::ProgramTargetFrameAssociationDTO> association{
         {tcp.frame.reference, tcp.contact_body_role_ids}};
     const std::vector<core::ProgramFrameBindingDTO> geometry{tcp.frame};
@@ -653,7 +692,7 @@ struct DirectTcpBindings final {
       const auto existing = std::find_if(result.contact_bodies.begin(), result.contact_bodies.end(),
                                          [&](const auto& row) { return row.reference == body.reference; });
       if (existing == result.contact_bodies.end()) result.contact_bodies.push_back(std::move(body));
-      else if (*existing != body) fail("robot TCP contact bodies have conflicting retained geometry");
+      else if (*existing != body) fail("target_bindings.robot_tcps", core::ProblemKind::mismatch);
     }
   }
   std::sort(result.frames.begin(), result.frames.end(),
@@ -670,23 +709,24 @@ compile_program_binding_contract(
     const VerifiedRetainedModelMap& retained_model_map,
     const ICatalogArtifactSource& catalog_artifact_store,
     const DirectControlResourceRequirements* intrinsic_resources = nullptr,
-    DirectTargetCollector* collector = nullptr) {
+    DirectTargetCollector* collector = nullptr,
+    const ProgramBindingContract* authored = nullptr) {
   try {
     if (!verify_retained_bundle_identity(retained_bundle) ||
         retained_model_map.query().retained_bundle_id != retained_bundle.retained_bundle_id())
-      fail("binding compiler inputs do not share one verified retained bundle");
+      fail("program_binding", core::ProblemKind::mismatch);
     const auto& bundle = retained_bundle.value();
     if (program_contract.node_environment != bundle.catalogs.node_environment)
-      fail("Program contract selects another retained node environment");
+      fail("program_binding", core::ProblemKind::mismatch);
     const auto catalog = load_qualified_catalog_closure(bundle, catalog_artifact_store);
     const auto io = ResolveCompiledIoSignalCatalog(bundle.cell_graph);
-    if (!io.ok()) fail(io.error().message);
+    if (!io.ok()) throw core::TypedError(io.error());
     const auto pneumatic = retained_pneumatic_configurations(bundle.cell_graph);
     auto contract = program_contract;
     std::map<core::ProgramTargetReferenceDTO, core::ProgramTargetRequirementDTO> requirements;
     for (const auto& requirement : contract.target_requirements)
       if (!requirements.emplace(requirement.target, requirement).second)
-        fail("Program target requirements repeat an exact target");
+        fail("target_requirements", core::ProblemKind::duplicate);
     std::map<core::ProgramTargetReferenceDTO, core::ProgramPneumaticIoBindingDTO> routes;
     for (const auto& requirement : program_contract.target_requirements) {
       const bool gripper = std::any_of(requirement.required_capabilities.begin(),
@@ -707,7 +747,7 @@ compile_program_binding_contract(
         it->second.signal_references.push_back(signal.reference);
         const auto add_capability = [&](std::string_view id) {
           const auto* descriptor = core::find_builtin_capability_definition(id);
-          if (!descriptor) fail("pneumatic I/O capability definition is unavailable");
+          if (!descriptor) fail("capability_bindings", core::ProblemKind::unknown_reference);
           const core::ProgramCapabilityRequirementDTO requested{
               core::CapabilityId(std::string(id)),
               core::CapabilityDefinitionRevision(std::string(descriptor->capability_definition_revision)),
@@ -719,7 +759,7 @@ compile_program_binding_contract(
           if (existing == it->second.required_capabilities.end())
             it->second.required_capabilities.push_back(requested);
           else if (existing->capability_definition_revision != requested.capability_definition_revision)
-            fail("pneumatic capability conflicts with the Program capability revision");
+            fail("capability_bindings", core::ProblemKind::mismatch);
           else existing->disposition = core::ProgramCapabilityDisposition::kRequired;
         };
         if (signal.direction == core::IoSignalDirection::kOutput)
@@ -781,7 +821,7 @@ compile_program_binding_contract(
       const auto existing = std::find_if(references.frames.begin(), references.frames.end(),
           [&](const auto& row) { return row.reference == frame.reference; });
       if (existing == references.frames.end()) references.frames.push_back(std::move(frame));
-      else if (*existing != frame) fail("component frame closure conflicts with an authored reference");
+      else if (*existing != frame) fail("frame_bindings", core::ProblemKind::mismatch);
     }
     std::sort(references.frames.begin(), references.frames.end(),
         [](const auto& left, const auto& right) { return left.reference < right.reference; });
@@ -796,7 +836,7 @@ compile_program_binding_contract(
         const auto existing = std::find_if(destination.begin(), destination.end(),
             [&](const auto& value) { return value.reference == row.reference; });
         if (existing == destination.end()) destination.push_back(std::move(row));
-        else if (*existing != row) fail("derived Program binding facts conflict");
+        else if (*existing != row) fail("program_binding", core::ProblemKind::mismatch);
       }
       std::sort(destination.begin(), destination.end(),
           [](const auto& left, const auto& right) { return left.reference < right.reference; });
@@ -821,13 +861,17 @@ compile_program_binding_contract(
     components = resolve_direct_components(component_ids, bundle, catalog, catalog_artifact_store);
     return seal_direct_program_binding(contract, retained_bundle, retained_model_map,
                                         catalog_artifact_store, std::move(components.components), std::move(targets),
-                                        std::move(references));
-  } catch (const ProgramBindingCompilerError&) {
+                                        std::move(references),
+                                        authored ? bind_data_exchanges(*authored, retained_bundle) : ExchangeBindings{});
+  } catch (const TargetUnavailable&) {
+    throw core::ProblemError("program_binding", core::ProblemKind::unavailable);
+  } catch (const core::TypedError&) {
     throw;
-  } catch (const TargetUnavailable& error) {
-    fail(error.what());
+  } catch (const core::ProblemError&) {
+    throw;
   } catch (const std::exception& error) {
-    fail(std::string("Program Binding compilation failed: ") + error.what());
+    throw core::ProblemError("program_binding", core::ProblemKind::syntax,
+                             error.what());
   }
 }
 
@@ -885,7 +929,7 @@ void require_direct_control_model_roles(
   for (const auto& role : required_roles) {
     if (std::none_of(component.model_role_bindings.begin(), component.model_role_bindings.end(),
                      [&](const auto& binding) { return binding.model_role_id.value() == role; }))
-      fail("direct-control target requires an unavailable component model role");
+      fail("capability_bindings", core::ProblemKind::missing);
   }
 }
 
@@ -963,8 +1007,7 @@ make_direct_control_motion_contract(
   }
   if (model_role_names.empty() || target.frame_roles.empty() ||
       target.resource_roles.empty() || collision_role_names.empty()) {
-    fail("direct-control motion target has no complete model/frame/resource/"
-         "collision contract");
+    fail("target_bindings", core::ProblemKind::missing);
   }
   require_direct_control_model_roles(component, model_role_names);
   const auto declares = [&](std::string_view id) {
@@ -974,8 +1017,7 @@ make_direct_control_motion_contract(
                        });
   };
   if (!declares(kDirectControlBaseFrameRoleId)) {
-    fail("direct-control motion target omits its logical " +
-         std::string(kDirectControlBaseFrameRoleId) + " frame role");
+    fail("target_bindings.frame_references", core::ProblemKind::missing);
   }
 
   const auto model_roles =
@@ -1003,8 +1045,7 @@ make_direct_control_motion_contract(
           nullptr ||
       find_target_capability(target, "planning.motion.joint_goal") ==
           nullptr) {
-    fail("direct-control motion target omits a required execution or "
-         "joint-planning capability");
+    fail("capability_bindings", core::ProblemKind::missing);
   }
   std::vector<core::ProgramCapabilityRequirementDTO> capabilities;
   capabilities.reserve(target.capabilities.size());
@@ -1119,7 +1160,7 @@ make_direct_control_motion_contract(
       include_outputs ? find_target_capability(target, "io.gpio.set_output")
                       : nullptr;
   if (!capability || (include_outputs && !output) || resource_roles.empty() || signals.empty())
-    fail("direct-control input target has no qualified input-read contract");
+    fail("target_bindings", core::ProblemKind::missing);
   CanonicalValue::Array signal_projection;
   for (const auto& signal : signals)
     signal_projection.emplace_back(CanonicalValue::Object{
@@ -1174,7 +1215,7 @@ make_direct_control_gripper_contract(
   const auto *command_capability =
       find_target_capability(target, "tool.gripper.command");
   if (command_capability == nullptr) {
-    fail("direct-control gripper target omits tool.gripper.command");
+    fail("capability_bindings", core::ProblemKind::missing);
   }
 
   std::set<std::string> model_role_names;
@@ -1200,8 +1241,7 @@ make_direct_control_gripper_contract(
   if (model_role_names.empty() || target.resource_roles.size() != 1U ||
       (model_backed_resource && target.model_group_roles.size() != 1U) ||
       (!model_backed_resource && !target.model_group_roles.empty())) {
-    fail("direct-control gripper target has no exact model/group/resource "
-         "contract");
+    fail("target_bindings", core::ProblemKind::missing);
   }
   require_direct_control_model_roles(component, model_role_names);
 
@@ -1297,10 +1337,10 @@ core::ProgramSignalBindingDTO resolve_program_signal_binding(
     std::span<const RetainedIoSignalConfiguration> signals) {
   const auto matches = FindProgramSignalMatches(signals, reference);
   if (matches.size() != 1U)
-    fail("Program signal reference is missing or ambiguous");
+    fail("signal_bindings", core::ProblemKind::ambiguous_reference);
   const auto &match = matches.front();
   const auto digest = core::ComputeIoSignalDescriptorDigest(match.descriptor);
-  if (!digest.ok()) fail("Program signal descriptor cannot be digested");
+  if (!digest.ok()) fail("signal_bindings", core::ProblemKind::integrity_failed);
   return {reference,
           {reference.component_id, match.retained->command_target_id},
           match.retained->runtime_unit_id,
@@ -1320,7 +1360,7 @@ std::vector<RobotTcp> robot_tcps(
   if (!verify_retained_bundle_identity(retained_bundle) ||
       retained_model_map.query().retained_bundle_id !=
           retained_bundle.retained_bundle_id()) {
-    fail("robot TCP list inputs do not share one verified retained bundle");
+    fail("program_binding", core::ProblemKind::mismatch);
   }
   return compile_robot_tcps(retained_bundle.value(), retained_model_map, robot,
                             robot_target, capabilities,
@@ -1334,7 +1374,7 @@ std::vector<RobotTcp> qualified_candidate_robot_tcps(
     const ICatalogArtifactSource& catalog_artifact_store) {
   if (!verify_retained_bundle_identity(retained_bundle) ||
       retained_model_map.query().retained_bundle_id != retained_bundle.retained_bundle_id())
-    fail("candidate TCP inputs do not share one verified retained bundle");
+    fail("program_binding", core::ProblemKind::mismatch);
   const auto catalog = load_qualified_catalog_closure(retained_bundle.value(), catalog_artifact_store);
   return compile_robot_tcps(retained_bundle.value(), retained_model_map,
                             target.component_id, target.command_target_id,
@@ -1348,7 +1388,7 @@ std::shared_ptr<const ProgramBinding> compile_program_binding(
     const ICatalogArtifactSource& catalog_artifact_store) {
   return compile_program_binding_contract(
       program_contract.value(), retained_bundle, retained_model_map,
-      catalog_artifact_store);
+      catalog_artifact_store, nullptr, nullptr, &program_contract);
 }
 
 ProgramBindingOutcome compile_program_binding_outcome(
@@ -1359,15 +1399,15 @@ ProgramBindingOutcome compile_program_binding_outcome(
   DirectTargetCollector collector;
   auto binding = compile_program_binding_contract(
       program_contract.value(), retained_bundle, retained_model_map,
-      catalog_artifact_store, nullptr, &collector);
+      catalog_artifact_store, nullptr, &collector, &program_contract);
   if (binding != nullptr) {
     if (!collector.rows.empty()) {
-      fail("Program Binding outcome is both bound and unresolved");
+      fail("program_binding.outcome", core::ProblemKind::invalid_value);
     }
     return {std::move(binding), std::nullopt, std::nullopt};
   }
   if (collector.rows.empty()) {
-    fail("Program Binding outcome has neither a binding nor a reason");
+    fail("program_binding.outcome", core::ProblemKind::invalid_value);
   }
   std::sort(collector.rows.begin(), collector.rows.end(),
             [](const auto& lhs, const auto& rhs) { return lhs.target < rhs.target; });
@@ -1395,7 +1435,7 @@ ProgramBindingOutcome compile_program_binding_outcome(
       std::move(affected.execution_groups),
   };
   if (!outcome.valid()) {
-    fail("Program Binding produced an invalid non-executable outcome");
+    fail("program_binding.outcome", core::ProblemKind::integrity_failed);
   }
   return {nullptr, std::move(outcome), std::move(collector.resolved)};
 }
@@ -1416,11 +1456,11 @@ ProgramBindingOutcome compile_program_binding_outcome(
       !bundle.compiled_products.symbol_role_maps.empty() ||
       !bundle.cell_graph.controllable_components.empty() ||
       !bundle.cell_graph.model_instances.empty()) {
-    fail("an absent model map is valid only for an empty candidate cell");
+    fail("retained_model_map", core::ProblemKind::mismatch);
   }
   if (program_contract.value().node_environment !=
       bundle.catalogs.node_environment) {
-    fail("Program contract selects another retained node environment");
+    fail("program_binding", core::ProblemKind::mismatch);
   }
   // Keep the same strict retained-catalog qualification as the ordinary
   // compiler. Missing references may become a named outcome; corrupt or
@@ -1436,7 +1476,7 @@ ProgramBindingOutcome compile_program_binding_outcome(
           bundle.cell_graph, requirement.target.component_id));
       // A component without its required retained model map is not an
       // intentional candidate-dependent absence.
-      fail("candidate component has no exact retained model map");
+      fail("retained_model_map", core::ProblemKind::missing);
     } catch (const TargetUnavailable& error) {
       std::string detail(error.what());
       detail.resize(std::min(detail.size(),
@@ -1446,7 +1486,7 @@ ProgramBindingOutcome compile_program_binding_outcome(
     }
   }
   if (collector.rows.empty()) {
-    fail("an empty candidate cannot bind a Program without model data");
+    fail("program_binding.outcome", core::ProblemKind::invalid_value);
   }
   std::sort(collector.rows.begin(), collector.rows.end(),
             [](const auto& lhs, const auto& rhs) { return lhs.target < rhs.target; });
@@ -1463,7 +1503,7 @@ ProgramBindingOutcome compile_program_binding_outcome(
       affected.execution_groups,
   };
   if (!outcome.valid()) {
-    fail("Program Binding produced an invalid non-executable outcome");
+    fail("program_binding.outcome", core::ProblemKind::integrity_failed);
   }
   return {nullptr, std::move(outcome), ProgramResolvedReferencesDTO{}};
 }
@@ -1479,8 +1519,7 @@ compile_direct_control_motion_program_binding(
     if (!verify_retained_bundle_identity(retained_bundle) ||
         retained_model_map.query().retained_bundle_id !=
             retained_bundle.retained_bundle_id()) {
-      fail("direct-control compiler inputs do not share one verified retained "
-           "bundle");
+      fail("program_binding", core::ProblemKind::mismatch);
     }
     const auto& bundle = retained_bundle.value();
     const auto& component = require_component(
@@ -1503,11 +1542,13 @@ compile_direct_control_motion_program_binding(
         {{controllable_component_id, command_target_id}, direct_control_resource_roles(target)}};
     return compile_program_binding_contract(
         contract, retained_bundle, retained_model_map, catalog_artifact_store, &resources);
-  } catch (const ProgramBindingCompilerError&) {
+  } catch (const core::TypedError&) {
+    throw;
+  } catch (const core::ProblemError&) {
     throw;
   } catch (const std::exception& error) {
-    fail(std::string("Direct-control Program Binding compilation failed: ") +
-         error.what());
+    throw core::ProblemError("program_binding", core::ProblemKind::syntax,
+                             error.what());
   }
 }
 
@@ -1522,8 +1563,7 @@ compile_direct_control_gripper_program_binding(
     if (!verify_retained_bundle_identity(retained_bundle) ||
         retained_model_map.query().retained_bundle_id !=
             retained_bundle.retained_bundle_id()) {
-      fail("direct-control compiler inputs do not share one verified retained "
-           "bundle");
+      fail("program_binding", core::ProblemKind::mismatch);
     }
     const auto& bundle = retained_bundle.value();
     const auto& component =
@@ -1549,15 +1589,16 @@ compile_direct_control_gripper_program_binding(
         bound->resource_role_bindings.size() != 1U ||
         bound->resource_role_bindings.front().resource_ids.size() !=
             1U) {
-      fail("direct-control gripper target does not resolve to one exact "
-           "command coordinate");
+      fail("target_bindings", core::ProblemKind::ambiguous_reference);
     }
     return binding;
-  } catch (const ProgramBindingCompilerError&) {
+  } catch (const core::TypedError&) {
+    throw;
+  } catch (const core::ProblemError&) {
     throw;
   } catch (const std::exception& error) {
-    fail(std::string("Direct-control Program Binding compilation failed: ") +
-         error.what());
+    throw core::ProblemError("program_binding", core::ProblemKind::syntax,
+                             error.what());
   }
 }
 
@@ -1571,8 +1612,7 @@ std::shared_ptr<const ProgramBinding> compile_direct_control_io_program_binding(
     if (!verify_retained_bundle_identity(retained_bundle) ||
         retained_model_map.query().retained_bundle_id !=
             retained_bundle.retained_bundle_id())
-      fail("direct-control input compiler inputs do not share one verified "
-           "retained bundle");
+      fail("program_binding", core::ProblemKind::mismatch);
     const auto &bundle = retained_bundle.value();
     const auto &component =
         require_component(bundle.cell_graph, controllable_component_id);
@@ -1583,7 +1623,7 @@ std::shared_ptr<const ProgramBinding> compile_direct_control_io_program_binding(
     const auto &target = require_target_type(component_type, command_target_id);
     const auto signals = ResolveRetainedIoSignalCatalog(bundle.cell_graph);
     if (!signals.ok())
-      fail(signals.error().details.at("reason"));
+      throw core::TypedError(signals.error());
     std::set<std::string> role_names;
     std::set<core::ProgramSignalReferenceDTO> signal_refs;
     bool include_inputs = false;
@@ -1607,12 +1647,13 @@ std::shared_ptr<const ProgramBinding> compile_direct_control_io_program_binding(
         include_outputs);
     return compile_program_binding_contract(
         contract, retained_bundle, retained_model_map, catalog_artifact_store);
-  } catch (const ProgramBindingCompilerError &) {
+  } catch (const core::TypedError&) {
+    throw;
+  } catch (const core::ProblemError&) {
     throw;
   } catch (const std::exception &error) {
-    fail(std::string(
-             "Direct-control input Program Binding compilation failed: ") +
-         error.what());
+    throw core::ProblemError("program_binding", core::ProblemKind::syntax,
+                             error.what());
   }
 }
 
@@ -1625,8 +1666,7 @@ compile_direct_control_program_binding_inventory(
     if (!verify_retained_bundle_identity(retained_bundle) ||
         retained_model_map.query().retained_bundle_id !=
             retained_bundle.retained_bundle_id()) {
-      fail("direct-control inventory inputs do not share one verified "
-           "retained bundle");
+      fail("program_binding", core::ProblemKind::mismatch);
     }
     const auto& bundle = retained_bundle.value();
     const auto catalog = load_qualified_catalog_closure(
@@ -1643,8 +1683,7 @@ compile_direct_control_program_binding_inventory(
             find_target_capability(target, "planning.motion.joint_goal") !=
             nullptr;
         if (has_execution != has_joint_planning) {
-          fail("direct-control motion target declares an incomplete execution/"
-               "joint-planning capability family");
+          fail("capability_bindings", core::ProblemKind::cardinality);
         }
         if (has_execution) {
           const auto tool = direct_control_mounted_tool(
@@ -1684,12 +1723,13 @@ compile_direct_control_program_binding_inventory(
       }
     }
     return result;
-  } catch (const ProgramBindingCompilerError &) {
+  } catch (const core::TypedError&) {
+    throw;
+  } catch (const core::ProblemError&) {
     throw;
   } catch (const std::exception &error) {
-    fail(std::string("Direct-control Program Binding inventory compilation "
-                     "failed: ") +
-         error.what());
+    throw core::ProblemError("program_binding", core::ProblemKind::syntax,
+                             error.what());
   }
 }
 
@@ -1700,25 +1740,25 @@ std::vector<DirectControlTcp> direct_control_motion_tcps(
     const VerifiedRetainedModelMap& retained_model_map) {
   if (retained_model_map.query().retained_bundle_id != retained_bundle.retained_bundle_id() ||
       direct_control_binding.value().retained_bundle_id != retained_bundle.retained_bundle_id())
-    fail("direct-control TCP projection inputs do not share one retained bundle");
+    fail("program_binding", core::ProblemKind::mismatch);
   const DirectControlProgramBindingEntry *entry = nullptr;
   for (const auto &candidate : inventory.motion) {
     if (!candidate.binding || candidate.binding->program_binding_id() !=
                                   direct_control_binding.program_binding_id()) continue;
-    if (entry) fail("direct-control motion binding has ambiguous inventory provenance");
+    if (entry) fail("provenance", core::ProblemKind::ambiguous_reference);
     entry = &candidate;
   }
-  if (!entry) fail("direct-control motion binding has no inventory provenance");
+  if (!entry) fail("provenance", core::ProblemKind::missing);
   const auto &targets = direct_control_binding.value().target_bindings;
   const auto *robot_row = find_exactly_one<core::ProgramTargetBindingDTO>(
       targets, [&](const auto &row) { return row.target == entry->target; });
-  if (!robot_row) fail("direct-control motion target is missing or ambiguous");
+  if (!robot_row) fail("target_bindings", core::ProblemKind::ambiguous_reference);
   const auto &robot = *robot_row;
   if (std::none_of(robot.capability_bindings.begin(), robot.capability_bindings.end(),
                    [](const auto &capability) {
                      return capability.capability_id.value() == "execution.trajectory.execute";
                    }))
-    fail("direct-control motion target lacks its execution capability");
+    fail("capability_bindings", core::ProblemKind::missing);
   const auto& index = retained_model_map.kinematic_index();
   std::vector<DirectControlTcp> rows;
   if (!robot.robot_tcps) return rows;
@@ -1759,7 +1799,7 @@ std::vector<DirectControlTcp> direct_control_motion_tcps(
                 return frame.reference == association.frame;
               });
           if (!geometry || *geometry != tcp.frame)
-            fail("direct-control TCP association has inconsistent sealed geometry");
+            fail("frame_associations", core::ProblemKind::mismatch);
           frame_associations.push_back({bound_target.target, association.frame,
                                         association.contact_body_role_ids});
         }
@@ -1777,7 +1817,7 @@ std::vector<DirectControlTcp> direct_control_motion_tcps(
       const auto& current = frame_associations[i];
       if (previous.target == current.target && previous.frame == current.frame &&
           previous.contact_body_role_ids != current.contact_body_role_ids)
-        fail("direct-control TCP association is ambiguous");
+        fail("frame_associations", core::ProblemKind::ambiguous_reference);
     }
     frame_associations.erase(
         std::unique(frame_associations.begin(), frame_associations.end(),

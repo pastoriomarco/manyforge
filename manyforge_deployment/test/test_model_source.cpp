@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <array>
@@ -403,6 +404,18 @@ TEST(ModelSource, ProjectsExactParsedDocumentsWithoutStoreOrCompositionState) {
                                      candidates(fixture));
 }
 
+// The refusal is the typed problem at the offending item's location.
+void ExpectProblem(const Fixture& fixture, std::string_view path,
+                   core::ProblemKind kind) {
+  try {
+    (void)verify(fixture);
+    ADD_FAILURE() << "invalid model source was accepted; expected " << path;
+  } catch (const core::ProblemError& error) {
+    EXPECT_EQ(error.problem().path, path) << error.what();
+    EXPECT_EQ(error.problem().problem, kind) << error.what();
+  }
+}
+
 [[nodiscard]] SourceVerifiedModelAsset canonical_round_trip(
     Fixture fixture, const ModelSourceIr& source_ir) {
   blob_for(fixture, fixture.urdf_uri).bytes =
@@ -724,8 +737,9 @@ TEST(ModelSource, PreflightEnforcesExactPerBlobAndClosureByteBounds) {
       (void)preflight_model_source_declaration(qualify(exact_xml)));
   blob_for(exact_xml, exact_xml.urdf_uri).declared_byte_size =
       kMaxModelSourceXmlEntrypointBytes + 1U;
-  EXPECT_THROW(preflight_model_source_declaration(qualify(exact_xml)),
-               ModelSourceError);
+  EXPECT_THROW(
+      static_cast<void>(preflight_model_source_declaration(qualify(exact_xml))),
+      core::ProblemError);
 
   Fixture exact_opaque;
   blob_for(exact_opaque, "asset://test_robot/meshes/base.stl")
@@ -734,8 +748,9 @@ TEST(ModelSource, PreflightEnforcesExactPerBlobAndClosureByteBounds) {
       (void)preflight_model_source_declaration(qualify(exact_opaque)));
   blob_for(exact_opaque, "asset://test_robot/meshes/base.stl")
       .declared_byte_size = kMaxModelSourceOpaqueArtifactBytes + 1U;
-  EXPECT_THROW(preflight_model_source_declaration(qualify(exact_opaque)),
-               ModelSourceError);
+  EXPECT_THROW(static_cast<void>(
+                   preflight_model_source_declaration(qualify(exact_opaque))),
+               core::ProblemError);
 
   Fixture exact_closure;
   blob_for(exact_closure, "asset://test_robot/meshes/base.stl")
@@ -754,8 +769,9 @@ TEST(ModelSource, PreflightEnforcesExactPerBlobAndClosureByteBounds) {
   EXPECT_EQ(exact_plan.total_bytes(), kMaxModelSourceClosureBytes);
   exact_closure.blobs.back().declared_byte_size =
       second_opaque_bytes + 1U;
-  EXPECT_THROW(preflight_model_source_declaration(qualify(exact_closure)),
-               ModelSourceError);
+  EXPECT_THROW(static_cast<void>(
+                   preflight_model_source_declaration(qualify(exact_closure))),
+               core::ProblemError);
 }
 
 TEST(ModelSource, VerifiesExactClosureAndRetainsCompleteTypedSourceIr) {
@@ -1315,7 +1331,8 @@ TEST(ModelSource, ResolvesMaterialReferencesOnceAndRetainsTheirIdentity) {
                         anonymous_definition.urdf_uri).bytes,
                "<material name=\"Steel\"/>",
                "<material><color rgba=\"0.5 0.5 0.5 1\"/></material>");
-  EXPECT_THROW(verify(anonymous_definition), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(anonymous_definition)),
+               core::ProblemError);
 }
 
 TEST(ModelSource, SupportsStrictUrdfOnlyFixedModel) {
@@ -1335,20 +1352,21 @@ TEST(ModelSource, RejectsMissingExtraAndDuplicateCandidateRows) {
   const Fixture fixture;
   auto missing = candidates(fixture);
   missing.pop_back();
-  EXPECT_THROW(verify_model_source_closure(qualify(fixture),
-                                           std::move(missing)),
-               ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   qualify(fixture), std::move(missing))),
+               core::ProblemError);
 
   auto duplicate = candidates(fixture);
   duplicate.back() = duplicate.front();
-  EXPECT_THROW(verify_model_source_closure(qualify(fixture),
-                                           std::move(duplicate)),
-               ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   qualify(fixture), std::move(duplicate))),
+               core::ProblemError);
 
   auto extra = candidates(fixture);
   extra.push_back(extra.front());
-  EXPECT_THROW(verify_model_source_closure(qualify(fixture), std::move(extra)),
-               ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(qualify(fixture),
+                                                             std::move(extra))),
+               core::ProblemError);
 }
 
 TEST(ModelSource, RejectsWrongStoreKeySizeAndDigest) {
@@ -1356,21 +1374,21 @@ TEST(ModelSource, RejectsWrongStoreKeySizeAndDigest) {
   auto wrong_key = candidates(fixture);
   wrong_key.front().resolved_store_key =
       core::ContentAddressedStoreKey("sha256/not-the-declared-digest");
-  EXPECT_THROW(verify_model_source_closure(qualify(fixture),
-                                           std::move(wrong_key)),
-               ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   qualify(fixture), std::move(wrong_key))),
+               core::ProblemError);
 
   auto wrong_size = candidates(fixture);
   wrong_size.front().stored_bytes.push_back('x');
-  EXPECT_THROW(verify_model_source_closure(qualify(fixture),
-                                           std::move(wrong_size)),
-               ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   qualify(fixture), std::move(wrong_size))),
+               core::ProblemError);
 
   auto wrong_digest = candidates(fixture);
   wrong_digest.front().stored_bytes.front() ^= 1;
-  EXPECT_THROW(verify_model_source_closure(qualify(fixture),
-                                           std::move(wrong_digest)),
-               ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   qualify(fixture), std::move(wrong_digest))),
+               core::ProblemError);
 }
 
 TEST(ModelSource, FailsAtomicallyWithoutExposingOrMutatingATrustedRoot) {
@@ -1383,8 +1401,8 @@ TEST(ModelSource, FailsAtomicallyWithoutExposingOrMutatingATrustedRoot) {
   const auto corrupted_bytes = input.front().stored_bytes;
 
   EXPECT_THROW(
-      verify_model_source_closure(qualify(fixture), input),
-      ModelSourceError);
+      static_cast<void>(verify_model_source_closure(qualify(fixture), input)),
+      core::ProblemError);
   EXPECT_EQ(input.front().logical_uri, original_uri);
   EXPECT_EQ(input.front().resolved_store_key, original_key);
   EXPECT_EQ(input.front().stored_bytes, corrupted_bytes);
@@ -1399,7 +1417,7 @@ TEST(ModelSource, RejectsUnusedOrMissingClosureDependencies) {
   Fixture unused;
   unused.blobs.push_back(
       {"asset://test_robot/meshes/unused.stl", "model/stl", "unused"});
-  EXPECT_THROW(verify(unused), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(unused)), core::ProblemError);
 
   Fixture missing_reference;
   auto& urdf =
@@ -1410,7 +1428,7 @@ TEST(ModelSource, RejectsUnusedOrMissingClosureDependencies) {
   urdf.bytes.replace(offset,
                      std::string("asset://test_robot/meshes/base.stl").size(),
                      "asset://test_robot/meshes/gone.stl");
-  EXPECT_THROW(verify(missing_reference), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(missing_reference)), core::ProblemError);
 }
 
 TEST(ModelSource, RejectsLiveUrisForbiddenElementsAndXmlEntities) {
@@ -1419,7 +1437,7 @@ TEST(ModelSource, RejectsLiveUrisForbiddenElementsAndXmlEntities) {
   const auto asset_offset = live_urdf.bytes.find("asset://");
   ASSERT_NE(asset_offset, std::string::npos);
   live_urdf.bytes.replace(asset_offset, 8U, "package://");
-  EXPECT_THROW(verify(live_uri), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(live_uri)), core::ProblemError);
 
   Fixture runtime_construct;
   auto& runtime_urdf =
@@ -1428,7 +1446,7 @@ TEST(ModelSource, RejectsLiveUrisForbiddenElementsAndXmlEntities) {
   ASSERT_NE(robot_end, std::string::npos);
   runtime_urdf.bytes.insert(
       robot_end, "<ros2_control name=\"runtime\" type=\"system\"/>");
-  EXPECT_THROW(verify(runtime_construct), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(runtime_construct)), core::ProblemError);
 
   Fixture entity;
   auto& entity_urdf = blob_for(entity, entity.urdf_uri);
@@ -1442,7 +1460,7 @@ TEST(ModelSource, RejectsLiveUrisForbiddenElementsAndXmlEntities) {
                      }),
       entity.blobs.end());
   entity.srdf_uri = std::nullopt;
-  EXPECT_THROW(verify(entity), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(entity)), core::ProblemError);
 
   Fixture malformed;
   auto& malformed_urdf = blob_for(malformed, malformed.urdf_uri);
@@ -1457,7 +1475,7 @@ TEST(ModelSource, RejectsLiveUrisForbiddenElementsAndXmlEntities) {
                      }),
       malformed.blobs.end());
   malformed.srdf_uri = std::nullopt;
-  EXPECT_THROW(verify(malformed), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(malformed)), core::ProblemError);
 }
 
 TEST(ModelSource, EnforcesXmlDepthAndAttributeCountBeforeBuildingTheDom) {
@@ -1484,9 +1502,9 @@ TEST(ModelSource, EnforcesXmlDepthAndAttributeCountBeforeBuildingTheDom) {
   try {
     (void)verify(depth);
     FAIL() << "XML depth bound was not enforced";
-  } catch (const ModelSourceError& error) {
-    EXPECT_NE(std::string(error.what()).find("nesting bound"),
-              std::string::npos);
+  } catch (const core::ProblemError& error) {
+    EXPECT_EQ(error.problem().path, "urdf.x");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::too_large);
   }
 
   Fixture attributes;
@@ -1511,9 +1529,11 @@ TEST(ModelSource, EnforcesXmlDepthAndAttributeCountBeforeBuildingTheDom) {
   try {
     (void)verify(attributes);
     FAIL() << "XML attribute-count bound was not enforced";
-  } catch (const ModelSourceError& error) {
-    EXPECT_NE(std::string(error.what()).find("attribute-count bound"),
-              std::string::npos);
+  } catch (const core::ProblemError& error) {
+    EXPECT_EQ(error.problem().path,
+              "urdf.robot.a" +
+                  std::to_string(kMaxModelSourceXmlAttributeCount - 1U));
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::too_large);
   }
 }
 
@@ -1566,10 +1586,9 @@ TEST(ModelSource, RejectsWhenCanonicalXmlWouldExceedTheEntrypointBound) {
   try {
     (void)verify(fixture);
     FAIL() << "canonical XML growth escaped the entrypoint byte bound";
-  } catch (const ModelSourceError& error) {
-    EXPECT_NE(std::string(error.what()).find(
-                  "canonical URDF exceeds"),
-              std::string::npos)
+  } catch (const core::ProblemError& error) {
+    EXPECT_EQ(error.problem().path, "urdf") << error.what();
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::too_large)
         << error.what();
   }
 }
@@ -1583,7 +1602,8 @@ TEST(ModelSource, RejectsAmbiguousOrUnknownUrdfMaterials) {
   duplicate_urdf.bytes.insert(
       material_end + std::string_view("</material>").size(),
       "<material name=\"Steel\"><color rgba=\"1 0 0 1\"/></material>");
-  EXPECT_THROW(verify(duplicate_material), ModelSourceError);
+  ExpectProblem(duplicate_material, "urdf.material[Steel]",
+                core::ProblemKind::duplicate);
 
   Fixture unknown_reference;
   auto& unknown_urdf =
@@ -1594,7 +1614,8 @@ TEST(ModelSource, RejectsAmbiguousOrUnknownUrdfMaterials) {
   unknown_urdf.bytes.replace(
       material_reference, std::string_view("<material name=\"Steel\"/>").size(),
       "<material name=\"Missing\"/>");
-  EXPECT_THROW(verify(unknown_reference), ModelSourceError);
+  ExpectProblem(unknown_reference, "urdf.material[Missing]",
+                core::ProblemKind::unknown_reference);
 
   Fixture anonymous_empty;
   auto& anonymous_urdf =
@@ -1605,20 +1626,23 @@ TEST(ModelSource, RejectsAmbiguousOrUnknownUrdfMaterials) {
   anonymous_urdf.bytes.replace(
       named_reference, std::string_view("<material name=\"Steel\"/>").size(),
       "<material/>");
-  EXPECT_THROW(verify(anonymous_empty), ModelSourceError);
+  ExpectProblem(anonymous_empty, "urdf.material.name",
+                core::ProblemKind::missing);
 
   Fixture empty_named_reference;
   replace_once(blob_for(empty_named_reference,
                         empty_named_reference.urdf_uri).bytes,
                "<material name=\"Steel\"/>", "<material name=\"\"/>");
-  EXPECT_THROW(verify(empty_named_reference), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(empty_named_reference)),
+               core::ProblemError);
 
   Fixture empty_named_top_level;
   replace_once(blob_for(empty_named_top_level,
                         empty_named_top_level.urdf_uri).bytes,
                "<material name=\"Steel\"><color",
                "<material name=\"\"><color");
-  EXPECT_THROW(verify(empty_named_top_level), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(empty_named_top_level)),
+               core::ProblemError);
 
   Fixture empty_top_level;
   auto& empty_top_level_urdf =
@@ -1627,7 +1651,7 @@ TEST(ModelSource, RejectsAmbiguousOrUnknownUrdfMaterials) {
                "<material name=\"Steel\"><color rgba=\"0.5 0.5 0.5 1\"/>"
                "</material>",
                "<material name=\"Steel\"/>");
-  EXPECT_THROW(verify(empty_top_level), ModelSourceError);
+  ExpectProblem(empty_top_level, "urdf.material", core::ProblemKind::missing);
 }
 
 TEST(ModelSource, RejectsDuplicateSrdfSemanticKeys) {
@@ -1641,7 +1665,7 @@ TEST(ModelSource, RejectsDuplicateSrdfSemanticKeys) {
           return;
         }
         srdf.bytes.insert(robot_end, extra_srdf);
-        EXPECT_THROW(verify(fixture), ModelSourceError);
+        EXPECT_THROW(static_cast<void>(verify(fixture)), core::ProblemError);
       };
 
   expect_duplicate_rejected(
@@ -1737,7 +1761,8 @@ TEST(ModelSource, RejectsInvalidUrdfTopologyAndBindingSymbols) {
   const auto robot_end = duplicate_urdf.bytes.rfind("</robot>");
   ASSERT_NE(robot_end, std::string::npos);
   duplicate_urdf.bytes.insert(robot_end, "<link name=\"base_link\"/>");
-  EXPECT_THROW(verify(duplicate_link), ModelSourceError);
+  ExpectProblem(duplicate_link, "urdf.link[base_link]",
+                core::ProblemKind::duplicate);
 
   Fixture cycle;
   auto& cycle_urdf = blob_for(cycle, cycle.urdf_uri);
@@ -1747,73 +1772,106 @@ TEST(ModelSource, RejectsInvalidUrdfTopologyAndBindingSymbols) {
       cycle_end,
       "<joint name=\"joint2\" type=\"fixed\">"
       "<parent link=\"tool0\"/><child link=\"base_link\"/></joint>");
-  EXPECT_THROW(verify(cycle), ModelSourceError);
+  ExpectProblem(cycle, "urdf.link", core::ProblemKind::graph_shape);
+
+  // A plain frame role (no offset) naming no URDF link is a binding problem
+  // of that role, not the offset-frame code tcp_parent_unknown.
+  Fixture unbound_role;
+  unbound_role.srdf_uri = std::nullopt;
+  unbound_role.blobs.erase(
+      std::remove_if(unbound_role.blobs.begin(), unbound_role.blobs.end(),
+                     [](const SourceBlob& blob) {
+                       return blob.logical_uri.find("/srdf/") !=
+                              std::string::npos;
+                     }),
+      unbound_role.blobs.end());
+  auto& unbound_urdf = blob_for(unbound_role, unbound_role.urdf_uri).bytes;
+  replace_once(unbound_urdf, "<link name=\"tool0\"/>",
+               "<link name=\"tool9\"/>");
+  replace_once(unbound_urdf, "<child link=\"tool0\"/>",
+               "<child link=\"tool9\"/>");
+  ExpectProblem(unbound_role, "frame_role_bindings[tcp].source_link_name",
+                core::ProblemKind::unknown_reference);
 }
 
 TEST(ModelSource, RejectsInvalidRetainedUrdfAndSrdfSemantics) {
   const auto expect_urdf_rejected =
       [](std::string_view before, std::string_view after,
-         std::string_view message_fragment) {
+         std::string_view path, core::ProblemKind kind) {
         Fixture fixture;
         replace_once(blob_for(fixture, fixture.urdf_uri).bytes,
                      before, after);
-        try {
-          (void)verify(fixture);
-          ADD_FAILURE() << "invalid model source was accepted";
-        } catch (const ModelSourceError& error) {
-          EXPECT_NE(std::string(error.what()).find(message_fragment),
-                    std::string::npos);
-        }
+        ExpectProblem(fixture, path, kind);
       };
 
   expect_urdf_rejected(
       "</visual>",
       "</visual><collision><geometry><sphere radius=\"1\"/></geometry>"
       "<material name=\"Steel\"/></collision>",
-      "collision material");
+      "urdf.collision.material", core::ProblemKind::not_allowed);
   expect_urdf_rejected(
       "<limit lower=\"-3\"",
       "<axis xyz=\"0 0 -0\"/><limit lower=\"-3\"",
-      "axis must not be zero");
+      "urdf.joint[joint1].axis.xyz", core::ProblemKind::invalid_value);
   expect_urdf_rejected(
       "<mesh filename=\"asset://test_robot/meshes/base.stl\"/>",
-      "<box size=\"1 0 1\"/>", "box dimensions");
+      "<box size=\"1 0 1\"/>", "urdf.box.size",
+      core::ProblemKind::out_of_range);
   expect_urdf_rejected(
       "<mesh filename=\"asset://test_robot/meshes/base.stl\"/>",
-      "<cylinder radius=\"0\" length=\"1\"/>",
-      "cylinder dimensions");
+      "<cylinder radius=\"0\" length=\"1\"/>", "urdf.cylinder.radius",
+      core::ProblemKind::out_of_range);
   expect_urdf_rejected(
       "<mesh filename=\"asset://test_robot/meshes/base.stl\"/>",
-      "<sphere radius=\"-1\"/>", "sphere radius");
+      "<sphere radius=\"-1\"/>", "urdf.sphere.radius",
+      core::ProblemKind::out_of_range);
   expect_urdf_rejected(
       "<mesh filename=\"asset://test_robot/meshes/base.stl\"/>",
       "<mesh filename=\"asset://test_robot/meshes/base.stl\" "
       "scale=\"1 0 1\"/>",
-      "mesh scale");
+      "urdf.mesh.scale", core::ProblemKind::out_of_range);
   expect_urdf_rejected(
       "lower=\"-3\" upper=\"3\"",
-      "lower=\"4\" upper=\"3\"", "lower limit exceeds");
+      "lower=\"4\" upper=\"3\"", "urdf.joint[joint1].limit.lower",
+      core::ProblemKind::out_of_range);
   expect_urdf_rejected(
       "velocity=\"1\"/>",
       "velocity=\"1\" acceleration=\"0\"/>",
-      "acceleration limit must be positive");
+      "urdf.joint[joint1].limit.acceleration",
+      core::ProblemKind::out_of_range);
   expect_urdf_rejected(
       "velocity=\"1\"/>",
       "velocity=\"1\" acceleration=\"2\"/>",
-      "acceleration limits require URDF version 1.2");
+      "urdf.joint[joint1].limit.acceleration",
+      core::ProblemKind::version_unsupported);
   expect_urdf_rejected("<robot name=\"test_robot\">",
                        "<robot name=\"test_robot\" version=\"1.3\">",
-                       "unsupported URDF version");
+                       "urdf.robot.version",
+                       core::ProblemKind::version_unsupported);
   expect_urdf_rejected(
       "<limit lower=\"-3\"",
       "<dynamics damping=\"-1\"/><limit lower=\"-3\"",
-      "dynamics values");
+      "urdf.joint[joint1].dynamics.damping", core::ProblemKind::out_of_range);
   expect_urdf_rejected(
       "<limit lower=\"-3\"",
       "<safety_controller soft_lower_limit=\"2\" "
       "soft_upper_limit=\"1\" k_velocity=\"1\"/>"
       "<limit lower=\"-3\"",
-      "safety-controller lower limit");
+      "urdf.joint[joint1].safety_controller.soft_lower_limit",
+      core::ProblemKind::out_of_range);
+  expect_urdf_rejected(
+      "<limit lower=\"-3\" upper=\"3\" effort=\"10\" ",
+      "<limit lower=\"-3\" upper=\"3\" ", "urdf.joint[joint1].limit.effort",
+      core::ProblemKind::missing);
+  expect_urdf_rejected("<child link=\"tool0\"/>",
+                       "<child link=\"unknown\"/>",
+                       "urdf.joint[joint1].child",
+                       core::ProblemKind::unknown_reference);
+  expect_urdf_rejected("type=\"revolute\"", "type=\"screw\"",
+                       "urdf.joint.type", core::ProblemKind::unsupported);
+  expect_urdf_rejected("<link name=\"tool0\"/>",
+                       "<link name=\"tool0\" mass=\"1\"/>",
+                       "urdf.link.mass", core::ProblemKind::unsupported);
 
   Fixture cross_coordinate_mimic;
   auto& mimic_urdf =
@@ -1830,10 +1888,9 @@ TEST(ModelSource, RejectsInvalidRetainedUrdfAndSrdfSemantics) {
   try {
     (void)verify(cross_coordinate_mimic);
     FAIL() << "cross-coordinate mimic relation was accepted";
-  } catch (const ModelSourceError& error) {
-    EXPECT_NE(std::string(error.what()).find(
-                  "incompatible coordinate kinds"),
-              std::string::npos);
+  } catch (const core::ProblemError& error) {
+    EXPECT_EQ(error.problem().path, "urdf.joint[linear_joint].mimic.joint");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::mismatch);
   }
 
   for (const std::string_view joint_type :
@@ -1861,10 +1918,10 @@ TEST(ModelSource, RejectsInvalidRetainedUrdfAndSrdfSemantics) {
     try {
       (void)verify(multi_coordinate_state);
       FAIL() << "multi-coordinate SRDF group state was accepted";
-    } catch (const ModelSourceError& error) {
-      EXPECT_NE(std::string(error.what()).find(
-                    "cannot assign a non-scalar"),
-                std::string::npos);
+    } catch (const core::ProblemError& error) {
+      EXPECT_EQ(error.problem().path,
+                "srdf.group_state[invalid].joint[multi_joint]");
+      EXPECT_EQ(error.problem().problem, core::ProblemKind::unsupported);
     }
   }
 }
@@ -1877,7 +1934,8 @@ TEST(ModelSource, RejectsInvalidSrdfGroupsAndPlacementVirtualJoints) {
   ASSERT_NE(group_name, std::string::npos);
   missing_srdf.bytes.replace(group_name, std::string("manipulator").size(),
                              "different");
-  EXPECT_THROW(verify(missing_group), ModelSourceError);
+  ExpectProblem(missing_group, "srdf.group_state[home].group",
+                core::ProblemKind::unknown_reference);
 
   Fixture virtual_joint;
   auto& virtual_srdf =
@@ -1888,7 +1946,8 @@ TEST(ModelSource, RejectsInvalidSrdfGroupsAndPlacementVirtualJoints) {
       srdf_end,
       "<virtual_joint name=\"world\" type=\"fixed\" "
       "parent_frame=\"world\" child_link=\"base_link\"/>");
-  EXPECT_THROW(verify(virtual_joint), ModelSourceError);
+  ExpectProblem(virtual_joint, "srdf.robot.virtual_joint",
+                core::ProblemKind::not_allowed);
 }
 
 TEST(ModelSource, AcceptsSharedSrdfSubgroupsWithoutCallingThemACycle) {
@@ -2036,9 +2095,9 @@ TEST(ModelSource, EnforcesExactAggregateExpandedSemanticRowBound) {
   try {
     (void)verify(over);
     FAIL() << "expanded SRDF semantic row bound was not enforced";
-  } catch (const ModelSourceError& error) {
-    EXPECT_NE(std::string(error.what()).find("aggregate row bound"),
-              std::string::npos);
+  } catch (const core::ProblemError& error) {
+    EXPECT_EQ(error.problem().path, "srdf.group");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::too_large);
   }
 }
 
@@ -2087,10 +2146,10 @@ TEST(ModelSource, RejectsMimicAndSubgroupCyclesWithoutRecursiveWalks) {
   try {
     (void)verify(mimic);
     FAIL() << "mimic cycle was not rejected";
-  } catch (const ModelSourceError& error) {
-    EXPECT_NE(std::string(error.what()).find(
-                  "mimic relation contains a cycle"),
-              std::string::npos)
+  } catch (const core::ProblemError& error) {
+    EXPECT_EQ(error.problem().path, "urdf.joint[joint1].mimic")
+        << error.what();
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::graph_shape)
         << error.what();
   }
 
@@ -2102,7 +2161,7 @@ TEST(ModelSource, RejectsMimicAndSubgroupCyclesWithoutRecursiveWalks) {
       srdf_end,
       "<group name=\"a\"><group name=\"b\"/></group>"
       "<group name=\"b\"><group name=\"a\"/></group>");
-  EXPECT_THROW(verify(subgroup), ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify(subgroup)), core::ProblemError);
 }
 
 TEST(ModelSource, AcceptsLogicalUrisLongerThanSourceSymbols) {
@@ -2142,8 +2201,9 @@ TEST(ModelSource, EnforcesReferenceKindSpecificMediaTypes) {
       });
   ASSERT_NE(row, plan.artifacts().end());
   EXPECT_EQ(row->artifact_kind, ModelSourceArtifactKind::kPngTexture);
-  EXPECT_THROW(verify_model_source_closure(plan, candidates(fixture)),
-               ModelSourceError);
+  EXPECT_THROW(
+      static_cast<void>(verify_model_source_closure(plan, candidates(fixture))),
+      core::ProblemError);
 
   Fixture collada;
   auto& collada_urdf = blob_for(collada, collada.urdf_uri);
@@ -2181,10 +2241,9 @@ TEST(ModelSource, EnforcesReferenceKindSpecificMediaTypes) {
       "<YF_dofdist>0</YF_dofdist><shiftx>-0.5</shiftx>"
       "<shifty>1e-2</shifty></technique></extra></camera>"
       "</library_cameras></COLLADA>";
-  EXPECT_NO_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)));
+  EXPECT_NO_THROW(static_cast<void>(verify_model_source_closure(
+      preflight_model_source_declaration(qualify(collada)),
+      candidates(collada))));
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
@@ -2192,21 +2251,19 @@ TEST(ModelSource, EnforcesReferenceKindSpecificMediaTypes) {
       "<camera id=\"camera\"><extra><technique profile=\"blender\">"
       "<external_path>other.dae</external_path>"
       "</technique></extra></camera></library_cameras></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               core::ProblemError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\" version=\"1.4.1\">"
       "<library_geometries><extra/></library_geometries></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               core::ProblemError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
@@ -2214,96 +2271,87 @@ TEST(ModelSource, EnforcesReferenceKindSpecificMediaTypes) {
       "<library_images><image id=\"texture\"><init_from>"
       "file:///tmp/undeclared.png"
       "</init_from></image></library_images></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               core::ProblemError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\" version=\"1.4.1\">"
       "<library_geometries><instance_geometry "
       "url=\"other.dae#mesh\"/></library_geometries></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               core::ProblemError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\" version=\"1.4.1\">"
       "<instance_material symbol=\"material\" "
       "target=\"other.dae#material\"/></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               core::ProblemError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\" version=\"1.4.1\">"
       "<skeleton>other.dae#root</skeleton></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               core::ProblemError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\" version=\"1.4.1\">"
       "<render camera_node=\"other.dae#camera\"/></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               core::ProblemError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\" xmlns:xml=\"http://www.w3.org/XML/1998/"
       "namespace\" xml:base=\"https://example.invalid/\" "
       "version=\"1.4.1\"/>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               core::ProblemError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\"><library_geometries></COLLADA>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               core::ProblemError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2008/03/"
       "COLLADASchema\" version=\"1.5.0\"/>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               core::ProblemError);
 
   collada_blob.bytes =
       "<COLLADA xmlns=\"http://www.collada.org/2005/11/"
       "COLLADASchema\" version=\"1.4.0\"/>";
-  EXPECT_THROW(
-      verify_model_source_closure(
-          preflight_model_source_declaration(qualify(collada)),
-          candidates(collada)),
-      ModelSourceError);
+  EXPECT_THROW(static_cast<void>(verify_model_source_closure(
+                   preflight_model_source_declaration(qualify(collada)),
+                   candidates(collada))),
+               core::ProblemError);
 
   collada_blob.media_type = "application/xml";
   EXPECT_THROW(
-      preflight_model_source_declaration(qualify(collada)),
-      ModelSourceError);
+      static_cast<void>(preflight_model_source_declaration(qualify(collada))),
+      core::ProblemError);
 }
 
 TEST(ModelSource, GivesColladaAnIndependentAggregateXmlBudget) {
@@ -2340,9 +2388,11 @@ TEST(ModelSource, GivesColladaAnIndependentAggregateXmlBudget) {
   try {
     (void)verify(fixture);
     FAIL() << "Collada first-over-bound document was accepted";
-  } catch (const ModelSourceError& error) {
-    EXPECT_NE(std::string(error.what()).find("element bound"),
-              std::string::npos)
+  } catch (const core::ProblemError& error) {
+    EXPECT_EQ(error.problem().path,
+              "resolved_artifacts[asset://test_robot/meshes/base.dae].node")
+        << error.what();
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::too_large)
         << error.what();
   }
 }
@@ -2378,9 +2428,9 @@ TEST(ModelSource, EnforcesOneCombinedUrdfSrdfElementBudget) {
   try {
     (void)verify(fixture);
     FAIL() << "combined URDF/SRDF element budget was not enforced";
-  } catch (const ModelSourceError& error) {
-    EXPECT_NE(std::string(error.what()).find("element bound"),
-              std::string::npos)
+  } catch (const core::ProblemError& error) {
+    EXPECT_EQ(error.problem().path, "srdf.group") << error.what();
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::too_large)
         << error.what();
   }
 }

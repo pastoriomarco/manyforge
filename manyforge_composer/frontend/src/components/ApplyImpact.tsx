@@ -1,3 +1,4 @@
+import { LANE_LABELS } from '../types/deploymentLanes';
 import type {
   ApplyCollisionRuleChange,
   ApplyCollisionRuleMember,
@@ -151,17 +152,26 @@ function MeshDepthReports({ rows }: { rows: readonly ApplyMeshDepthReport[] }) {
 
 /** Per-component impact of a Preview, with the delta's reasons. */
 export function ApplyImpact({ preview }: { preview: ApplyPreview }) {
-  const changed = preview.components.filter((row) => row.disposition !== 'retain' || row.restarts);
+  const changed = preview.components.filter((row) => row.disposition !== 'retain' || row.restarts || row.lane !== undefined);
+  const starting = changed.filter((row) => row.restarts || row.disposition === 'add')
+    .map((row) => row.component_id);
   const attachments = preview.attachment_changed_components;
   const detached = preview.detached_components;
   return (
     <div className="apply-impact" role="status">
       <p>{applyImpactSummary(preview)}</p>
+      {starting.length > 0 && (
+        <p className="inline-message severity-info">
+          Confirming will start and prepare {names(starting)}. Motion will not resume.
+        </p>
+      )}
       {(changed.length > 0 || attachments.length > 0 || detached.length > 0) && (
         <ul>
           {changed.map((row) => (
             <li key={row.component_id}>
-              <strong>{row.component_id}</strong> · {row.disposition}
+              <strong>{row.component_id}</strong>
+              {row.lane && `: ${LANE_LABELS[row.lane.from]} → ${LANE_LABELS[row.lane.to]}`}
+              {' · '}{row.disposition === 'retain' && row.restarts ? 'restart' : row.disposition}
               {row.reasons.length > 0 && ` (${row.reasons.join(', ')})`}
             </li>
           ))}
@@ -191,6 +201,21 @@ function componentResultText(row: ApplyResult['components'][number]): string {
  * The Apply/Load/New result, as one line: each affected component's
  * state after the Apply, or its failed step (the Apply continues past one).
  */
+/**
+ * A failed Apply split for display: the first failure alone as the headline,
+ * every affected component's line (the follow-on "not in the cell" rows
+ * included) as the detail.
+ */
+export function applyFailureParts(result: ApplyResult): { headline: string; rows: string[] } {
+  const rows = result.components
+    .filter((row) => row.disposition !== 'retain' || row.error !== undefined)
+    .map(componentResultText);
+  return {
+    headline: result.error === undefined ? 'Apply failed.' : `Apply failed: ${codedErrorText(result.error)}.`,
+    rows,
+  };
+}
+
 export function applyResultText(result: ApplyResult): string {
   const affected = result.components.filter((row) => row.disposition !== 'retain' || row.error !== undefined);
   if (result.outcome === 'failed') {

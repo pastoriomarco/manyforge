@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <manyforge_core/geometry/pose_math.hpp>
 #include <manyforge_core/pick_place_planning_owner.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <set>
+#include <tuple>
 #include <utility>
 
 namespace manyforge::core {
@@ -25,10 +27,9 @@ namespace {
 }
 
 template <typename T>
-[[nodiscard]] Result<T> planning_error(std::string reason, std::string message,
-                                       ErrorCode code = ErrorCode::kInvalidRequest) {
-  return Result<T>::Err(
-      ErrorDTO{std::string(to_string(code)), std::move(message), {{"reason", std::move(reason)}}});
+[[nodiscard]] Result<T> planning_error(const ErrorReason reason,
+                                       const ErrorCode code = ErrorCode::kInvalidRequest) {
+  return Result<T>::Err(MakeError(code, reason));
 }
 
 [[nodiscard]] const MotionParticipantIntentDTO* motion_payload(
@@ -83,16 +84,13 @@ template <typename T>
       !same_motion_target(approach, retreat) ||
       approach.expected_graph_revision != current_projection.graph_revision ||
       approach.expected_retained_bundle_id != current_projection.retained_bundle_id) {
-    return planning_error<void>("pick_place_public_intent_invalid",
-                                "pick/place planning intent is incomplete, stale, or crosses its "
-                                "Program, arm, scene, or deployment context");
+    return planning_error<void>(ErrorReason::pick_place_public_intent_invalid);
   }
   std::set<RequestKey> request_keys{
       approach.request_context.request_key, descend.request_context.request_key,
       tool.request_context.request_key, retreat.request_context.request_key};
   if (request_keys.size() != 4U) {
-    return planning_error<void>("pick_place_request_id_duplicate",
-                                "pick/place phase request identities must be distinct");
+    return planning_error<void>(ErrorReason::pick_place_request_id_duplicate);
   }
   return Result<void>::Ok();
 }
@@ -125,18 +123,15 @@ template <typename T>
 /// The carrier frame is a frame role of the tool target: an unresolved one is
 /// named with that target's role, so it never reads as a frame of the arm.
 template <typename T>
-[[nodiscard]] Result<T> carrier_frame_unresolved(std::string reason,
+[[nodiscard]] Result<T> carrier_frame_unresolved(const ErrorReason reason,
                                                  const RuntimeParticipantBindingDTO& carrier,
                                                  const ProgramFrameReferenceDTO& carrier_frame) {
-  auto error = planning_error<T>(std::move(reason),
-                                 "carrier frame role is absent from the exact tool binding",
-                                 ErrorCode::kMissingReference)
-                   .error();
-  error.details.emplace("reference_type", "frame_role");
-  error.details.emplace("reference_id", carrier_frame.frame_id.value());
-  error.details.emplace("component_id", carrier_frame.component_id.value());
-  error.details.emplace("command_target_id", carrier.command_target_id.value());
-  return Result<T>::Err(std::move(error));
+  link::ErrorDetailsStateMismatchT details;
+  details.reference_type = "frame_role";
+  details.reference_id = carrier_frame.frame_id.value();
+  details.component_id = carrier_frame.component_id.value();
+  details.command_target_id = carrier.command_target_id.value();
+  return Result<T>::Err(MakeError(ErrorCode::kMissingReference, reason, std::move(details)));
 }
 
 [[nodiscard]] bool exact_frame_receipt(const SceneFrameResolutionReceiptDTO& receipt,
@@ -231,9 +226,7 @@ template <typename T>
   }
   if (stale) {
     return planning_error<std::vector<CollisionBodyRoleId>>(
-        "pick_touch_body_binding_stale",
-        "pick touch-body role differs from the exact carrier binding",
-        ErrorCode::kInvariantViolation);
+        ErrorReason::pick_touch_body_binding_stale, ErrorCode::kInvariantViolation);
   }
   std::sort(roles.begin(), roles.end());
   roles.erase(std::unique(roles.begin(), roles.end()), roles.end());
@@ -256,6 +249,9 @@ struct ResolvedPickOffsetBases final {
     const CollisionWorldLeaseInventory& predecessor, const RobotStateDTO& start_state,
     const RuntimeParticipantBindingDTO& arm_binding) {
   ResolvedPickOffsetBases bases;
+  // Without an approach offset reference the approach offsets follow the
+  // candidate grasp's approach frame (the base frame for the default grasp).
+  bases.approach.use_grasp_approach_frame = !intent.synthesis.approach_offset_reference.has_value();
   std::vector<ReferenceDTO> references;
   std::optional<std::size_t> pick_index;
   std::optional<std::size_t> approach_index;
@@ -268,9 +264,7 @@ struct ResolvedPickOffsetBases final {
     }
     if (!reference_identity_matches_type(*selected) ||
         (selected->type == ReferenceDTO::Type::kPose) != selected->pose.has_value()) {
-      return planning_error<void>(
-          "pick_offset_reference_invalid",
-          "pick offset reference is malformed or has mismatched typed identity");
+      return planning_error<void>(ErrorReason::pick_offset_reference_invalid);
     }
     // C-P7 (G7): the candidate TCP's orientation is kept when the reference is
     // the move's exact TCP frame, whether
@@ -284,14 +278,12 @@ struct ResolvedPickOffsetBases final {
     }
     if (selected->type == ReferenceDTO::Type::kRuntimeObject) {
       if (std::get<RuntimeObjectId>(selected->id) != intent.selected_runtime_object_id) {
-        auto unbound = planning_error<void>(
-            "pick_offset_runtime_object_unbound",
-            "pick offset reference names a runtime object other than the exact selected object",
-            ErrorCode::kMissingReference);
-        auto error = unbound.error();
-        error.details.emplace("reference_type", "runtime_object");
-        error.details.emplace("reference_id", std::get<RuntimeObjectId>(selected->id).value());
-        return Result<void>::Err(std::move(error));
+        link::ErrorDetailsStateMismatchT details;
+        details.reference_type = "runtime_object";
+        details.reference_id = std::get<RuntimeObjectId>(selected->id).value();
+        return Result<void>::Err(MakeError(ErrorCode::kMissingReference,
+                                           ErrorReason::pick_offset_runtime_object_unbound,
+                                           std::move(details)));
       }
       requires_runtime_object_binding = true;
     }
@@ -336,9 +328,7 @@ struct ResolvedPickOffsetBases final {
   };
   if (!apply(pick_index, bases.pick) || !apply(approach_index, bases.approach)) {
     return planning_error<ResolvedPickOffsetBases>(
-        "pick_offset_reference_result_incomplete",
-        "pick offset resolver returned an incomplete ordered result",
-        ErrorCode::kInvariantViolation);
+        ErrorReason::pick_offset_reference_result_incomplete, ErrorCode::kInvariantViolation);
   }
   return Result<ResolvedPickOffsetBases>::Ok(std::move(bases));
 }
@@ -388,9 +378,7 @@ struct ResolvedPickOffsetBases final {
       resolved->attachment.scene_resource_id != attach->scene_resource_id ||
       !exact_preview_chain(planned.approach_preview, planned.descend_preview,
                            planned.retreat_preview, predecessor, successor)) {
-    return planning_error<PickPlacePlanDTO>(
-        "pick_execution_plan_invalid",
-        "selected pick candidate does not carry one exact chained attach preview");
+    return planning_error<PickPlacePlanDTO>(ErrorReason::pick_execution_plan_invalid);
   }
   return Result<PickPlacePlanDTO>::Ok(
       PickPlacePlanDTO{PickPlaceExecutionKindDTO::kPick, attach->scene_resource_id, predecessor,
@@ -413,9 +401,7 @@ struct ResolvedPickOffsetBases final {
       resolved->object.scene_resource_id != selected_object_id ||
       !exact_preview_chain(planned.approach_preview, planned.descend_preview,
                            planned.retreat_preview, predecessor, successor)) {
-    return planning_error<PickPlacePlanDTO>(
-        "place_execution_plan_invalid",
-        "selected place plan does not carry one exact chained detach preview");
+    return planning_error<PickPlacePlanDTO>(ErrorReason::place_execution_plan_invalid);
   }
   return Result<PickPlacePlanDTO>::Ok(PickPlacePlanDTO{
       PickPlaceExecutionKindDTO::kPlace, selected_object_id, predecessor, successor,
@@ -423,6 +409,21 @@ struct ResolvedPickOffsetBases final {
 }
 
 }  // namespace
+
+AddressedPickPlacePlanningOwner::AddressedPickPlacePlanningOwner(
+    IAddressedMotionPreviewOwner& motion, ISceneAuthority& scene,
+    ISceneCandidatePreview& scene_candidates, IPlannerSceneProjection& projection,
+    std::vector<PerceptionGraspModelDTO> grasp_models)
+    : motion_(motion),
+      scene_(scene),
+      scene_candidates_(scene_candidates),
+      projection_(projection),
+      grasp_models_(std::move(grasp_models)) {
+  std::sort(grasp_models_.begin(), grasp_models_.end(), [](const auto& left, const auto& right) {
+    return std::tie(left.perception_component_id, left.mesh_index) <
+           std::tie(right.perception_component_id, right.mesh_index);
+  });
+}
 
 Result<ProjectionRevisionDTO> AddressedPickPlacePlanningOwner::SynchronizePlanningProjection(
     OperationIntentDTO& approach, OperationIntentDTO& descend, OperationIntentDTO& tool,
@@ -434,10 +435,8 @@ Result<ProjectionRevisionDTO> AddressedPickPlacePlanningOwner::SynchronizePlanni
   // OD-420 (A): the latch ran first, so the projection read after it must
   // include its revision (same or forward in lineage).
   if (!ProjectionIsSameOrForwardInLineage(predecessor, *latched_scene)) {
-    return planning_error<ProjectionRevisionDTO>(
-        "planning_scene_synchronization_raced",
-        "pick/place capture does not include the requested Scene",
-        ErrorCode::kSceneChangedDuringValidation);
+    return planning_error<ProjectionRevisionDTO>(ErrorReason::planning_scene_synchronization_raced,
+                                                 ErrorCode::kSceneChangedDuringValidation);
   }
   for (auto* const operation : {&approach, &descend, &tool, &retreat}) {
     operation->expected_scene_revision = latched_scene->scene_revision;
@@ -449,8 +448,8 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
     PickSequencePlanningIntentDTO intent, const std::stop_token stop_token,
     const std::optional<ProjectionRevisionDTO> latched_scene) {
   if (stop_token.stop_requested()) {
-    return planning_error<PickPlacePlanningResultDTO>(
-        "pick_planning_cancelled", "pick planning was cancelled", ErrorCode::kExecutionAborted);
+    return planning_error<PickPlacePlanningResultDTO>(ErrorReason::pick_planning_cancelled,
+                                                      ErrorCode::kExecutionAborted);
   }
   const auto current_projection = scene_.CurrentProjectionRevision();
   auto common =
@@ -472,9 +471,7 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
       descend_motion->runtime_object_bindings != descend_runtime_objects ||
       !retreat_motion->runtime_object_bindings.empty()) {
     return common.ok() ? planning_error<PickPlacePlanningResultDTO>(
-                             "pick_public_phase_contract_invalid",
-                             "pick allows a runtime-object binding only on descend, and only "
-                             "the exact selected runtime object")
+                             ErrorReason::pick_public_phase_contract_invalid)
                        : Result<PickPlacePlanningResultDTO>::Err(common.error());
   }
 
@@ -495,9 +492,7 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
   if (!ProjectionIsSameOrForwardInLineage(planning_projection, synchronized.value()) ||
       !exact_predecessor(predecessor.value(), planning_projection, predecessor_lease)) {
     return planning_error<PickPlacePlanningResultDTO>(
-        "pick_predecessor_projection_stale",
-        "retained planning projection does not include the pose capture",
-        ErrorCode::kSceneChangedDuringValidation);
+        ErrorReason::pick_predecessor_projection_stale, ErrorCode::kSceneChangedDuringValidation);
   }
   for (auto* const operation : {&intent.approach_operation, &intent.descend_operation,
                                  &intent.tool_operation, &intent.retreat_operation}) {
@@ -509,9 +504,7 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
                       intent.retreat_operation, planning_projection);
   if (!common.ok()) {
     return planning_error<PickPlacePlanningResultDTO>(
-        "planning_scene_synchronization_invalid",
-        "pick intent could not be rebound to the synchronized scene",
-        ErrorCode::kInvariantViolation);
+        ErrorReason::planning_scene_synchronization_invalid, ErrorCode::kInvariantViolation);
   }
 
   auto session = motion_.begin_motion_preview_session(intent.approach_operation);
@@ -534,13 +527,11 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
   if (carrier.value().controllable_component_id != requested_carrier.component_id ||
       carrier.value().command_target_id != requested_carrier.command_target_id) {
     return planning_error<PickPlacePlanningResultDTO>(
-        "pick_carrier_touch_roles_unresolved",
-        "pick has no touch body on the exact carrier target",
-        ErrorCode::kMissingReference);
+        ErrorReason::pick_carrier_touch_roles_unresolved, ErrorCode::kMissingReference);
   }
   if (find_frame(carrier.value(), intent.carrier_frame) == nullptr) {
     return carrier_frame_unresolved<PickPlacePlanningResultDTO>(
-        "pick_carrier_frame_unresolved", carrier.value(), intent.carrier_frame);
+        ErrorReason::pick_carrier_frame_unresolved, carrier.value(), intent.carrier_frame);
   }
   auto roles =
       touch_roles(arm.value(), carrier.value(), *descend_motion, intent.selected_object_id);
@@ -551,9 +542,11 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
   const auto* selected = find_object(*predecessor.value().logical_scene, intent.selected_object_id);
   if (selected == nullptr ||
       !std::holds_alternative<CellFixedSceneObjectPlacementDTO>(selected->placement)) {
-    return planning_error<PickPlacePlanningResultDTO>(
-        "pick_selected_object_not_detached", "pick requires one detached selected scene object",
-        ErrorCode::kSceneObjectStateConflict);
+    link::ErrorDetailsSceneObjectT details;
+    details.scene_resource_id = intent.selected_object_id.value();
+    return Result<PickPlacePlanningResultDTO>::Err(MakeError(
+        ErrorCode::kSceneObjectStateConflict, ErrorReason::pick_selected_object_not_detached,
+        std::move(details)));
   }
 
   const auto& arm_binding = prepared.value().binding;
@@ -578,10 +571,7 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
       !exact_frame_receipt(carrier_frame.value(), predecessor.value().projection_binding,
                            carrier.value(), intent.carrier_frame)) {
     return planning_error<PickPlacePlanningResultDTO>(
-        "pick_frame_resolution_receipt_invalid",
-        "pick frame resolution differs from the exact retained arm or "
-        "carrier binding",
-        ErrorCode::kInvariantViolation);
+        ErrorReason::pick_frame_resolution_receipt_invalid, ErrorCode::kInvariantViolation);
   }
   const auto& fixed = std::get<CellFixedSceneObjectPlacementDTO>(selected->placement);
   const Pose3DTO object_in_base =
@@ -608,7 +598,25 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
                                             intent.synthesis.min_tcp_z_m,
                                             intent.synthesis.maximum_candidate_count,
                                             intent.synthesis.search_strategy};
-  auto grid = PickCandidateGrid::Create(*selected, object_in_base, std::move(synthesis));
+  // The selected part's grasp set and symmetry, when it is in a perception
+  // component's observed set and its workpiece mesh has one (OD-469 P2-5,
+  // P2-6); otherwise the one default grasp.
+  const PartGraspModelDTO* grasp_model = nullptr;
+  if (selected->observed_set.has_value()) {
+    const auto key = std::tie(selected->observed_set->perception_component_id,
+                              selected->observed_set->mesh_index);
+    const auto found = std::lower_bound(
+        grasp_models_.begin(), grasp_models_.end(), key,
+        [](const PerceptionGraspModelDTO& row, const auto& wanted) {
+          return std::tie(row.perception_component_id, row.mesh_index) < wanted;
+        });
+    if (found != grasp_models_.end() &&
+        std::tie(found->perception_component_id, found->mesh_index) == key) {
+      grasp_model = &found->model;
+    }
+  }
+  auto grid = PickCandidateGrid::Create(*selected, object_in_base, std::move(synthesis), {}, {},
+                                        grasp_model);
   if (!grid.ok()) {
     return Result<PickPlacePlanningResultDTO>::Err(grid.error());
   }
@@ -646,8 +654,8 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPlace(
     PlaceSequencePlanningIntentDTO intent, const std::stop_token stop_token,
     const std::optional<ProjectionRevisionDTO> latched_scene) {
   if (stop_token.stop_requested()) {
-    return planning_error<PickPlacePlanningResultDTO>(
-        "place_planning_cancelled", "place planning was cancelled", ErrorCode::kExecutionAborted);
+    return planning_error<PickPlacePlanningResultDTO>(ErrorReason::place_planning_cancelled,
+                                                      ErrorCode::kExecutionAborted);
   }
   const auto current_projection = scene_.CurrentProjectionRevision();
   auto common =
@@ -662,8 +670,7 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPlace(
       !descend_motion->runtime_object_bindings.empty() ||
       !retreat_motion->runtime_object_bindings.empty()) {
     return common.ok() ? planning_error<PickPlacePlanningResultDTO>(
-                             "place_public_phase_contract_invalid",
-                             "place motion phases cannot carry runtime-object bindings")
+                             ErrorReason::place_public_phase_contract_invalid)
                        : Result<PickPlacePlanningResultDTO>::Err(common.error());
   }
 
@@ -684,9 +691,7 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPlace(
   if (!ProjectionIsSameOrForwardInLineage(planning_projection, synchronized.value()) ||
       !exact_predecessor(predecessor.value(), planning_projection, predecessor_lease)) {
     return planning_error<PickPlacePlanningResultDTO>(
-        "place_predecessor_projection_stale",
-        "retained planning projection does not include the pose capture",
-        ErrorCode::kSceneChangedDuringValidation);
+        ErrorReason::place_predecessor_projection_stale, ErrorCode::kSceneChangedDuringValidation);
   }
   for (auto* const operation : {&intent.approach_operation, &intent.descend_operation,
                                  &intent.tool_operation, &intent.retreat_operation}) {
@@ -698,9 +703,7 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPlace(
                       intent.retreat_operation, planning_projection);
   if (!common.ok()) {
     return planning_error<PickPlacePlanningResultDTO>(
-        "planning_scene_synchronization_invalid",
-        "place intent could not be rebound to the synchronized scene",
-        ErrorCode::kInvariantViolation);
+        ErrorReason::planning_scene_synchronization_invalid, ErrorCode::kInvariantViolation);
   }
 
   auto session = motion_.begin_motion_preview_session(intent.approach_operation);
@@ -713,7 +716,7 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPlace(
   }
   if (find_frame(carrier.value(), intent.carrier_frame) == nullptr) {
     return carrier_frame_unresolved<PickPlacePlanningResultDTO>(
-        "place_carrier_frame_unresolved", carrier.value(), intent.carrier_frame);
+        ErrorReason::place_carrier_frame_unresolved, carrier.value(), intent.carrier_frame);
   }
 
   const auto* selected = find_object(*predecessor.value().logical_scene, intent.selected_object_id);
@@ -723,10 +726,11 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPlace(
       !std::holds_alternative<CarriedSceneObjectPlacementDTO>(selected->placement) ||
       attachment->controllable_component_id != carrier.value().controllable_component_id ||
       attachment->command_target_id != carrier.value().command_target_id) {
-    return planning_error<PickPlacePlanningResultDTO>(
-        "place_selected_attachment_unresolved",
-        "place requires the exact object carried by the selected tool target",
-        ErrorCode::kSceneObjectStateConflict);
+    link::ErrorDetailsSceneObjectT details;
+    details.scene_resource_id = intent.selected_object_id.value();
+    return Result<PickPlacePlanningResultDTO>::Err(MakeError(
+        ErrorCode::kSceneObjectStateConflict, ErrorReason::place_selected_attachment_unresolved,
+        std::move(details)));
   }
   auto state = session.value()->current_state();
   if (!state.ok()) {

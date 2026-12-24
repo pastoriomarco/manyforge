@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/tcp_selector_codec.hpp>
@@ -9,7 +10,6 @@
 
 namespace {
 
-using manyforge::content_identity::CanonicalValue;
 using manyforge::content_identity::canonical_json;
 using namespace manyforge::core;
 
@@ -24,19 +24,6 @@ using namespace manyforge::core;
           {ControllableComponentId("cell.lite_gripper"), FrameRoleId("tcp")}};
 }
 
-TEST(TcpSelectorCodecTest, TheThreeFormsRoundTrip) {
-  const std::vector<TcpSelectorDTO> forms{CurrentTcpDTO{},
-                                          DefaultTcpOfTargetDTO{{ControllableComponentId("cell.robot"), CommandTargetId("arm")}},
-                                          mounted_tool_reference()};
-  for (const auto& form : forms) {
-    const auto encoded = EncodeTcpSelector(form);
-    const auto decoded = DecodeTcpSelector(encoded);
-    ASSERT_TRUE(decoded.ok()) << decoded.error().message;
-    EXPECT_EQ(decoded.value(), form) << canonical_json(encoded);
-    EXPECT_EQ(canonical_json(EncodeTcpSelector(decoded.value())), canonical_json(encoded));
-  }
-}
-
 TEST(TcpSelectorCodecTest, WireShapesAreClosedAndStructured) {
   EXPECT_EQ(canonical_json(EncodeTcpSelector(CurrentTcpDTO{})), R"({"kind":"current"})");
   EXPECT_EQ(canonical_json(EncodeTcpSelector(DefaultTcpOfTargetDTO{
@@ -45,12 +32,9 @@ TEST(TcpSelectorCodecTest, WireShapesAreClosedAndStructured) {
   EXPECT_EQ(canonical_json(EncodeTcpSelector(mounted_tool_reference())),
             R"({"frame":{"component_id":"cell.lite_gripper","frame_id":"tcp"},)"
             R"("kind":"entry","target":{"command_target_id":"arm","component_id":"cell.robot"}})");
-  const auto direct = DecodeTcpEntryReference(EncodeTcpEntryReference(mounted_tool_reference()));
-  ASSERT_TRUE(direct.ok());
-  EXPECT_EQ(direct.value(), mounted_tool_reference());
-  const auto entry = DecodeTcpEntry(EncodeTcpEntry(gripper_tcp()));
-  ASSERT_TRUE(entry.ok());
-  EXPECT_EQ(entry.value(), gripper_tcp());
+  EXPECT_EQ(canonical_json(EncodeTcpEntryReference(mounted_tool_reference())),
+            R"({"frame":{"component_id":"cell.lite_gripper","frame_id":"tcp"},)"
+            R"("target":{"command_target_id":"arm","component_id":"cell.robot"}})");
 }
 
 TEST(TcpSelectorCodecTest, MountedToolFrameKeepsItsSeparateOwner) {
@@ -80,56 +64,31 @@ TEST(TcpSelectorCodecTest, ReservedActiveTcpKeyUsesExactlyThreeSegments) {
   EXPECT_FALSE(ParseActiveTcpBlackboardKey("ordinary/lite6_robot/arm"));
 }
 
-TEST(TcpSelectorCodecTest, ThePreM7EndpointIsRefusedTyped) {
-  const CanonicalValue legacy(CanonicalValue::Object{
-      {"target_role_id", CanonicalValue("arm")}, {"frame_role_id", CanonicalValue("tcp")}});
-  const auto refused = DecodeTcpSelector(legacy);
-  ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().code, "invalid_request");
-  EXPECT_EQ(refused.error().details.at("reason"), "tcp_endpoint_legacy_form");
-}
-
-TEST(TcpSelectorCodecTest, MalformedSelectorsAreRefused) {
-  using Object = CanonicalValue::Object;
-  const std::vector<CanonicalValue> malformed{
-      CanonicalValue("current"),
-      CanonicalValue(Object{{"kind", CanonicalValue("latest")}}),
-      CanonicalValue(Object{{"kind", CanonicalValue("current")}, {"role", CanonicalValue("x")}}),
-      CanonicalValue(Object{{"kind", CanonicalValue("default_of_role")}}),
-      CanonicalValue(Object{{"kind", CanonicalValue("default_of_role")}, {"role", CanonicalValue("")}}),
-      CanonicalValue(Object{{"kind", CanonicalValue("entry")}}),
-      CanonicalValue(Object{{"kind", CanonicalValue("entry")},
-                            {"entry", CanonicalValue(Object{{"component_id", CanonicalValue("c")},
-                                                            {"target_id", CanonicalValue("t")}})}}),
-      CanonicalValue(Object{
-          {"kind", CanonicalValue("entry")},
-          {"entry", CanonicalValue(Object{{"component_id", CanonicalValue("c")},
-                                          {"target_id", CanonicalValue("t")},
-                                          {"frame_role_id", CanonicalValue("")}})}})};
-  for (const auto& value : malformed) {
-    const auto refused = DecodeTcpSelector(value);
-    ASSERT_FALSE(refused.ok()) << canonical_json(value);
-    EXPECT_EQ(refused.error().details.at("reason"), "tcp_selector_invalid") << canonical_json(value);
-  }
-}
-
 TEST(TcpSelectorCodecTest, TcpRefusalsAreTypedAndNameTheRobot) {
   const auto robot = ControllableComponentId("lite6_robot");
   const auto not_mounted = tcp_tool_not_mounted_error(robot, gripper_tcp());
   EXPECT_EQ(not_mounted.code, "execution_rejected");
-  EXPECT_EQ(not_mounted.details.at("reason"), "tcp_tool_not_mounted");
-  EXPECT_EQ(not_mounted.details.at("robot"), "lite6_robot");
-  EXPECT_EQ(not_mounted.details.at("tool"), "cell.lite_gripper");
+  EXPECT_TRUE(HasReason(not_mounted, ErrorReason::tcp_tool_not_mounted));
+  const auto* not_mounted_details = DetailsOf<manyforge::link::ErrorDetailsKernelRefusalT>(not_mounted);
+  ASSERT_NE(not_mounted_details, nullptr);
+  EXPECT_EQ(not_mounted_details->robot, "lite6_robot");
+  EXPECT_EQ(not_mounted_details->tool, "cell.lite_gripper");
   const auto unknown = active_tcp_unknown_error(robot, gripper_tcp());
-  EXPECT_EQ(unknown.details.at("reason"), "active_tcp_unknown");
-  EXPECT_EQ(unknown.details.at("target_id"), "gripper.main");
+  EXPECT_TRUE(HasReason(unknown, ErrorReason::active_tcp_unknown));
+  const auto* unknown_details = DetailsOf<manyforge::link::ErrorDetailsKernelRefusalT>(unknown);
+  ASSERT_NE(unknown_details, nullptr);
+  EXPECT_EQ(unknown_details->target_id, "gripper.main");
   const auto direct_unknown = active_tcp_unknown_error(robot, mounted_tool_reference());
-  EXPECT_EQ(direct_unknown.details.at("component_id"), "cell.robot");
-  EXPECT_EQ(direct_unknown.details.at("command_target_id"), "arm");
-  EXPECT_EQ(direct_unknown.details.at("frame_component_id"), "cell.lite_gripper");
-  EXPECT_EQ(direct_unknown.details.at("frame_id"), "tcp");
-  EXPECT_EQ(tcp_tool_not_mounted_error(robot, mounted_tool_reference()).details.at("tool"),
-            "cell.lite_gripper");
+  const auto* direct = DetailsOf<manyforge::link::ErrorDetailsKernelRefusalT>(direct_unknown);
+  ASSERT_NE(direct, nullptr);
+  EXPECT_EQ(direct->component_id, "cell.robot");
+  EXPECT_EQ(direct->command_target_id, "arm");
+  EXPECT_EQ(direct->frame_component_id, "cell.lite_gripper");
+  EXPECT_EQ(direct->frame_id, "tcp");
+  const auto direct_not_mounted = tcp_tool_not_mounted_error(robot, mounted_tool_reference());
+  const auto* direct_tool = DetailsOf<manyforge::link::ErrorDetailsKernelRefusalT>(direct_not_mounted);
+  ASSERT_NE(direct_tool, nullptr);
+  EXPECT_EQ(direct_tool->tool, "cell.lite_gripper");
 }
 
 }  // namespace

@@ -30,6 +30,7 @@ for pair in \
 done
 export MANYFORGE_DEV_CONTAINER_NAME="${MANYFORGE_DEV_CONTAINER_NAME:-manyforge}"
 export MANYFORGE_DEV_CACHE_BASE="${MANYFORGE_DEV_CACHE_BASE:-$kit/.manyforge}"
+export MANYFORGE_DEV_IMAGE="${MANYFORGE_DEV_IMAGE:-${MANYFORGE_IMAGE:-ghcr.io/pastoriomarco/manyforge:$(<"$kit/VERSION")}}"
 # The launcher's messages name the product, not the development workbench.
 export MANYFORGE_DEV_DISPLAY_NAME=ManyForge
 

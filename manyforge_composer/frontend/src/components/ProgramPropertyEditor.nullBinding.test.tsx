@@ -38,6 +38,35 @@ function render(
   />);
 }
 
+describe('node execution timing', () => {
+  it('only offers the kind’s catalog timings and shows the consequence of the authored choice', () => {
+    const catalog = entry('io.get_input', []);
+    catalog.execution.timing = { accepted: ['stop_here', 'decide_ahead', 'confirm_at_blend'], default: 'stop_here' };
+    const node: ProgramTreeNode = {
+      node_id: catalog.id, instance_id: 'read', children: [], parameters: {}, timing: 'decide_ahead',
+    };
+    const html = render(node, catalog);
+    expect(html).toContain('value="stop_here"');
+    expect(html).toContain('value="decide_ahead" selected=""');
+    expect(html).toContain('value="confirm_at_blend"');
+    expect(html).not.toContain('value="in_flow"');
+    expect(html).not.toContain('value="blocking"');
+    expect(html).toContain('Takes the value when the preceding motion starts');
+    expect(render({ ...node, timing: undefined }, entry(catalog.id, []))).not.toContain('aria-label="Node timing"');
+  });
+
+  it('offers the Deployment default separately from explicitly setting a value write in flow', () => {
+    const catalog = entry('logic.set_value', []);
+    catalog.execution.timing = { accepted: ['blocking', 'in_flow'], default: 'in_flow' };
+    const html = render({ node_id: catalog.id, instance_id: 'write', children: [], parameters: {} }, catalog);
+    expect(html).toContain('Use Deployment default');
+    expect(html).toContain('value="blocking"');
+    expect(html).toContain('value="in_flow"');
+    expect(html).toContain('if a rule reads the written key');
+    expect(html).not.toContain('value="confirm_at_blend"');
+  });
+});
+
 describe('ProgramPropertyEditor without a compiled binding', () => {
   it('offers qualified direct targets and disables a target missing a required capability', () => {
     const catalog = entry('motion.move_to_pose', [param('target', { type: 'object', 'x-manyforge-semantic-type': 'target_reference' })]);
@@ -102,15 +131,15 @@ describe('ProgramPropertyEditor without a compiled binding', () => {
     const facts: ReferenceSelectorFacts = { components: [], rules: [], signals: [], frames: [], bodies: [], targets: [{
       target: { component_id: 'lite6_robot', command_target_id: 'arm' }, capabilities: [], source_joint_names: [], tcp_entries: [], default_tcp: null,
       stop_routes: [{ capability_id: 'execution.trajectory.execute', control_binding_id: 'c', control_binding_revision: 'r', control_route_id: 'route', available: true, reason: null,
-        stages: [{ stage_id: 'motion_controlled_stop', stage_kind: 'nominal', command_kind: 'controlled_stop', stop_action_class: 'controlled_stop' }] }],
+        stages: [{ stage_id: 'motion_controlled_stop', stage_kind: 'nominal', command_kind: 'controlled_stop', stop_action_class: 'controlled_stop', entry: true }] }],
     }] };
     const resolved = render(node, catalog, { selectorFacts: facts });
     expect(resolved).toContain('1. Nominal stop (controlled stop)');
     expect(render(node, catalog)).toContain('Qualified Draft target or capability is unavailable.');
     const failed = structuredClone(facts);
     failed.targets[0].stop_routes[0] = { ...failed.targets[0].stop_routes[0], available: false,
-      reason: { code: 'route_unavailable', message: 'This route cannot stop safely.', details: {} }, stages: [] };
-    expect(render(node, catalog, { selectorFacts: failed })).toContain('This route cannot stop safely.');
+      reason: { code: 'route_unavailable', details: {}, producer: 'prepared_selector_facts' }, stages: [] };
+    expect(render(node, catalog, { selectorFacts: failed })).toContain('route_unavailable');
     const ambiguous = structuredClone(facts);
     ambiguous.targets[0].stop_routes.push({ ...ambiguous.targets[0].stop_routes[0], control_route_id: 'other' });
     expect(render(node, catalog, { selectorFacts: ambiguous })).toContain('Multiple Stop routes match this capability.');
@@ -161,5 +190,32 @@ describe('ProgramPropertyEditor without a compiled binding', () => {
     const clear = { ...node, node_id: 'io.clear_outside_change', parameters: {} };
     const clearCatalog = entry(clear.node_id, [param('signal', { type: 'object', 'x-manyforge-semantic-type': 'signal_reference' })]);
     expect(render(clear, clearCatalog, { selectorFacts: facts })).toContain('This output does not have a uniquely qualified changed-outside signal.');
+  });
+});
+
+describe('motion trigger notes', () => {
+  const catalog = entry('motion.move_to_pose', [param('triggers', { type: 'array' }), param('blend_zone_m', { type: 'number' })]);
+  const node = (triggers: JsonValue, blend: JsonValue | undefined): ProgramTreeNode => ({
+    node_id: catalog.id, instance_id: 'move', children: [],
+    parameters: { triggers, ...(blend === undefined ? {} : { blend_zone_m: blend }) },
+  });
+  const row = { signal: { component_id: 'io', signal_name: 'glue' }, value: true };
+
+  it('warns that a blend cut-off fires a from-end point at the commit unless an alternative is set', () => {
+    const end = { ...row, point: { from: 'end', distance_m: 0.05 } };
+    expect(render(node([end], 0.1), catalog)).toContain('Trigger 1: if the blend cuts off its point, it fires when the blend is committed');
+    expect(render(node([end], 0), catalog)).not.toContain('cuts off its point');
+    expect(render(node([end], undefined), catalog)).not.toContain('cuts off its point');
+    expect(render(node([{ ...end, point_if_blending_out: { from: 'end', time_s: 0.1 } }], 0.1), catalog))
+      .not.toContain('cuts off its point');
+    expect(render(node([{ ...row, point: { from: 'start', distance_m: 0.05 } }], 0.1), catalog))
+      .not.toContain('cuts off its point');
+  });
+
+  it('notes an alternative point on the side its trigger never uses, and never refuses', () => {
+    const start = { ...row, point: { from: 'start', distance_m: 0.05 }, point_if_blending_out: { from: 'end', time_s: 0 } };
+    expect(render(node([start], 0), catalog)).toContain('Trigger 1: the blending-out alternative is only used by a point from the end.');
+    const end = { ...row, point: { from: 'end', time_s: 0.1 }, point_if_not_blended_in: { from: 'start', distance_m: 0 } };
+    expect(render(node([end], 0), catalog)).toContain('Trigger 1: the not-blended-into alternative is only used by a point from the start.');
   });
 });

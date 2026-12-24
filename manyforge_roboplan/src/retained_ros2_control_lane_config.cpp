@@ -113,7 +113,6 @@ core::ExecutionReplacementExperimentFlagsDTO experimental_replacement_flags() {
     return value != nullptr && std::string_view(value) == "1";
   };
   core::ExecutionReplacementExperimentFlagsDTO flags;
-  flags.release_timer = enabled("MANYFORGE_EXPERIMENTAL_RELEASE_TIMER");
   flags.midtick_stamp = enabled("MANYFORGE_EXPERIMENTAL_MIDTICK_STAMP");
   flags.v0_payload = enabled("MANYFORGE_EXPERIMENTAL_V0_PAYLOAD");
   flags.scheduled_spring_back_fast =
@@ -158,6 +157,14 @@ core::ExecutionReplacementExperimentFlagsDTO experimental_replacement_flags() {
 
 } // namespace
 
+void bind_started_controller_manager(RetainedRos2ControlBackendConfig &config,
+                                     const std::string &controller_manager) {
+  if (!config.arm.controller.controller_name.empty())
+    config.arm.controller.controller_manager = controller_manager;
+  if (config.arm.gripper_controller)
+    config.arm.gripper_controller->controller_manager = controller_manager;
+}
+
 RetainedRos2ControlBackendConfig
 make_ros2_control_jtc_config(const std::string &runtime_namespace,
                            const std::string_view arm_controller_name,
@@ -183,6 +190,8 @@ make_ros2_control_jtc_config(const std::string &runtime_namespace,
   // Only a controller that listens on `speed_scaling_input` can scale; the
   // participant, the Kernel and the Stop path read this one lane fact.
   lane.supports_scale = supports_scale;
+  // Mock, Isaac and Real all schedule replacements on the controller's tick grid.
+  lane.supports_scheduled_replacement = true;
   lane.has_measured_velocity = true;
   lane.cancel_semantics = core::ExecutionCancelSemantics::kDecelerate;
   lane.feedback_rate_hz = rates.action_monitor_rate_hz;
@@ -194,8 +203,7 @@ make_ros2_control_jtc_config(const std::string &runtime_namespace,
   // within it, and otherwise aborts with a goal-tolerance result.
   lane.goal_tolerance_policy = core::ExecutionGoalTolerancePolicy::kKept;
   config.arm.controller = RetainedRos2ControlArmController{
-      retained_ros2_control_scoped_name(runtime_namespace, kControllerManagerNodeName),
-      std::string(arm_controller_name), std::string(hardware_component_name)};
+      {}, std::string(arm_controller_name), std::string(hardware_component_name)};
 
   auto &participant = config.participant;
   participant.stop.trip_authority = core::StateAuthorityClass::kCommanded;
@@ -207,10 +215,31 @@ make_ros2_control_jtc_config(const std::string &runtime_namespace,
   // motion or a Stop is a fault on this lane. The age is the component's
   // effective `measured_joints` budget (measured_joints_budget_ns).
   participant.stop.controller_state_max_age_ns = controller_state_max_age_ns;
-  // On scheduled lanes (Mock, Real) the lead from the latest controller sample
-  // to the stamped start; on Isaac still the unscheduled start estimate
-  // (OD-313). ROS timing stays monitor-only.
+  // Lead from the latest controller sample to the stamped start on all
+  // scheduled lanes. ROS timing stays monitor-only.
   participant.stop.replacement_start_allowance_s = 0.020;
+  // Stock JTC's blend re-anchor correction: on where the written arm
+  // controller blends replacements (`allow_trajectory_replacement`), no
+  // offset; settable per run for live tuning.
+  participant.scheduled_reanchor_correction = rates.replacement_reanchors;
+  if (const char *value = std::getenv("MANYFORGE_SCHEDULED_REANCHOR_CORRECTION")) {
+    const std::string_view text(value);
+    if (text != "0" && text != "1")
+      throw std::invalid_argument("MANYFORGE_SCHEDULED_REANCHOR_CORRECTION must be 0 or 1");
+    participant.scheduled_reanchor_correction = text == "1";
+  }
+  constexpr auto kReanchorOffset = "MANYFORGE_SCHEDULED_REANCHOR_OFFSET_MS";
+  if (const char *value = std::getenv(kReanchorOffset)) {
+    const std::string_view text(value);
+    double milliseconds{};
+    const auto [end, error] =
+        std::from_chars(text.data(), text.data() + text.size(), milliseconds);
+    if (error != std::errc{} || end != text.data() + text.size() ||
+        !std::isfinite(milliseconds) || std::abs(milliseconds) > 100.0)
+      throw std::invalid_argument(std::string(kReanchorOffset) +
+                                  " must be finite milliseconds in [-100, 100]");
+    participant.scheduled_reanchor_offset_s = milliseconds / 1000.0;
+  }
   participant.late_cycle_margin_s = 2.0 / rates.controller_update_rate_hz;
   participant.tracking = core::ExecutionTrackingPolicy{
       kTrackingErrorToleranceRad, kTrackingErrorTimeoutS};
@@ -307,19 +336,18 @@ make_retained_ros2_control_measured_state_descriptor(
     const RetainedMeasuredJointStateLane &lane) {
   using Result = core::Result<core::MeasuredStateSourceDescriptor>;
   const auto &value = physical_binding.value();
-  const auto unavailable = [&](std::string reason) {
-    return Result::Err(core::ErrorDTO{
-        "configured_robot_measured_state_unavailable",
-        "Measured source has no exact qualified physical route",
-        {{"component_id", value.controllable_component_id.value()},
-         {"reason", std::move(reason)}}});
+  const auto unavailable = [&](const core::ErrorReason reason) {
+    link::ErrorDetailsComponentReferenceT arm;
+    arm.component_id = value.controllable_component_id.value();
+    return Result::Err(core::MakeError("configured_robot_measured_state_unavailable", reason,
+                                       std::move(arm)));
   };
   if (!value.control_path || lane.absolute_topic.empty() ||
       lane.absolute_topic.front() != '/' || lane.freshness_budget_ns <= 0 ||
       lane.measured_state_authority_id.value() !=
           kMeasuredJointStateAuthorityId ||
       lane.measured_source_profile_id != kMeasuredJointStateProfileId)
-    return unavailable("measured_lane_source_unqualified");
+    return unavailable(core::ErrorReason::measured_lane_source_unqualified);
   const auto &path = *value.control_path;
   if (!configuration.locally_valid() ||
       configuration.state !=
@@ -343,7 +371,7 @@ make_retained_ros2_control_measured_state_descriptor(
                                 path.control_binding_revision &&
                             route.control_route_id == path.control_route_id;
                    }))
-    return unavailable("measured_source_route_identity_mismatch");
+    return unavailable(core::ErrorReason::measured_source_route_identity_mismatch);
   std::vector<core::ResourceId> resources;
   std::vector<std::string> compiled_names;
   std::vector<core::CoordinateKind> kinds;
@@ -354,7 +382,7 @@ make_retained_ros2_control_measured_state_descriptor(
   source_names.reserve(value.resources.size());
   for (const auto &resource : value.resources) {
     if (!resource.source_joint_name || resource.source_joint_name->empty())
-      return unavailable("measured_source_coordinate_mapping_invalid");
+      return unavailable(core::ErrorReason::measured_source_coordinate_mapping_invalid);
     resources.push_back(resource.resource_id);
     compiled_names.push_back(resource.compiled_resource_name);
     kinds.push_back(resource.coordinate_kind);
@@ -516,24 +544,27 @@ void configure_retained_mock_gripper_action(
     const ModelLaneRow& row,
     const ControllerLaunchArtifacts& artifacts,
     const std::string_view runtime_namespace,
-    const std::string& controller_manager) {
+    const std::size_t controller_index) {
   if (gripper.value().resources.size() != 1U ||
       gripper.value().resources.front().compiled_resource_name.empty() ||
       !gripper.value().resources.front().source_joint_name.has_value() ||
-      gripper.value().resources.front().source_joint_name->empty() ||
-      !artifacts.gripper_controller_name.has_value()) {
+      gripper.value().resources.front().source_joint_name->empty()) {
     throw std::invalid_argument(
         "retained mock ROS gripper has no exact model-backed joint");
   }
+  if (controller_index >= artifacts.gripper_controller_names.size() ||
+      artifacts.gripper_controller_names[controller_index].empty()) {
+    throw std::invalid_argument("retained mock ROS gripper has no written controller for its target");
+  }
+  const auto& controller = artifacts.gripper_controller_names[controller_index];
   ros2_control_execution::Ros2GripperActionConfig gripper_config;
   // The stock parallel gripper action controller's ParallelGripperCommand action.
   gripper_config.transport_kind = "ros_gripper_command";
+  gripper_config.feedback_rate_hz = artifacts.gripper_feedback_rate_hz;
   gripper_config.action_name = retained_ros2_control_scoped_name(
-      runtime_namespace, *artifacts.gripper_controller_name + "/gripper_cmd");
+      runtime_namespace, controller + "/gripper_cmd");
   config.arm.gripper_controller = RetainedRos2ControlArmController{
-      controller_manager,
-      *artifacts.gripper_controller_name,
-      artifacts.hardware_component_name};
+      {}, controller, artifacts.hardware_component_name};
   gripper_config.command_joint_names = {
       *gripper.value().resources.front().source_joint_name};
   gripper_config.state_joint_name =
@@ -605,8 +636,6 @@ make_retained_mock_ros2_control_backend_config(
       row.runtime_scale_supported.value());
   config.arm.measured_joint_state_lane = std::move(measured_lane);
   config.arm.mock_reset_position = artifacts.mock_reset_position;
-  // Stock JTC scheduled replacement (Mock and Real; Isaac not yet, OD-313).
-  config.arm.adapter.lane_facts.supports_scheduled_replacement = true;
   config.arm.adapter.lane_facts.experiment = experimental_replacement_flags();
   constexpr auto kAllowance = "MANYFORGE_EXPERIMENTAL_REPLACEMENT_START_ALLOWANCE_MS";
   if (const char *value = std::getenv(kAllowance)) {
@@ -707,10 +736,6 @@ make_retained_real_ros2_control_backend_config(
           motion_binding.value().controllable_component_id, stream_overrides),
       row.runtime_scale_supported.value());
   config.participant.stop.trip_authority = core::StateAuthorityClass::kMeasured;
-  // Controller-stamped replacement, as on Mock (OD-313): a Stop's or
-  // take-over's replacement starts at a header stamp on the controller's own
-  // tick grid, so its time 0 is exactly where the original's cursor will be.
-  config.arm.adapter.lane_facts.supports_scheduled_replacement = true;
   // The component's Deployment setting: the soft Stop lead-in starts at the
   // controller's command position (absent or `commanded`) or at the measured
   // position (`measured`).

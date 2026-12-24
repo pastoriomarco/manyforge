@@ -190,8 +190,9 @@ class Adapter:
                 return sorted(ends)
 
     def start_run(self) -> Any:
-        """Execute; right after a Reset that followed a Halt it can be refused
-        `authoring_not_ready` (retryable): retried for up to START_RETRY_S."""
+        """Execute; right after a Reset it can be refused `authoring_not_ready`
+        (retryable): retried for up to START_RETRY_S. A release before 0.5.0
+        needs it even after readiness said `can_execute`."""
         deadline = time.monotonic() + START_RETRY_S
         while True:
             try:

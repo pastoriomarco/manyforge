@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <manyforge_core/cache/trajectory_cache.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 #include <string_view>
 
@@ -40,7 +41,7 @@ void TrajectoryCache::store(const TrajectoryCacheKey& key, TrajectoryDTO traject
                             std::string intent_identity,
                             const std::uint32_t planning_attempt_index) {
   if (!key.valid() || intent_identity.empty()) {
-    throw std::invalid_argument("trajectory cache store requires a complete slot and intent");
+    throw ProblemError(key.valid() ? "intent_identity" : "key", ProblemKind::incomplete);
   }
   auto shared_trajectory = std::make_shared<const TrajectoryDTO>(std::move(trajectory));
   const auto encoded = encoded_key(key);

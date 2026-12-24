@@ -133,13 +133,121 @@ std::variant<PoseParts, std::string> StoredPoseParts(const CanonicalValue &pose)
   return PoseParts{std::get<Vector3>(position), std::get<Quaternion>(unit)};
 }
 
+namespace {
+
+/// FiniteVector's checks and texts, of an authored list.
+template <std::size_t N, std::size_t Capacity>
+[[nodiscard]] std::variant<std::array<double, N>, std::string> FiniteVector(
+    const link::params::InlineVector<double, Capacity> &value, const std::string &field) {
+  if (value.size() != N)
+    return field + " must contain exactly " + std::to_string(N) + " values";
+  std::array<double, N> result{};
+  for (std::size_t i = 0U; i < N; ++i) {
+    if (!std::isfinite(value[i]))
+      return field + " must contain only finite numbers";
+    result[i] = value[i];
+  }
+  return result;
+}
+
+}  // namespace
+
+std::variant<PoseParts, std::string> StoredPoseParts(const link::params::InlineVector<double, 3> &position,
+                                                   const link::params::PoseOrientation &orientation) {
+  auto p = FiniteVector<3>(position, "pose position_m");
+  if (auto *error = std::get_if<std::string>(&p))
+    return *error;
+  std::variant<Quaternion, std::string> unit = std::string();
+  if (orientation.xyzw.has_value()) {
+    auto values = FiniteVector<4>(*orientation.xyzw, "orientation xyzw");
+    if (auto *error = std::get_if<std::string>(&values))
+      return *error;
+    unit = NormalizeQuaternion(std::get<Quaternion>(values));
+  } else if (orientation.rpy_deg.has_value()) {
+    auto values = FiniteVector<3>(*orientation.rpy_deg, "rpy_deg");
+    if (auto *error = std::get_if<std::string>(&values))
+      return *error;
+    unit = RpyDegToXyzw(std::get<Vector3>(values));
+  } else {
+    return std::string("stored pose has no xyzw or rpy_deg orientation");
+  }
+  if (auto *error = std::get_if<std::string>(&unit))
+    return *error;
+  return PoseParts{std::get<Vector3>(p), std::get<Quaternion>(unit)};
+}
+
+std::variant<PoseParts, std::string> StoredPoseParts(const link::params::StoredPose &pose) {
+  return StoredPoseParts(pose.position_m, pose.orientation);
+}
+
+namespace {
+
+/// `offset_pose`'s arithmetic on a parsed pose: the moved position and the
+/// rotated orientation (unit xyzw).
+[[nodiscard]] std::variant<PoseParts, std::string> Offset(const PoseParts &pose, const Vector3 &translation,
+                                                          const Vector3 &rpy_deg, const Quaternion *axes) {
+  const auto &[position, current] = pose;
+  auto delta = RpyDegToXyzw(rpy_deg);
+  if (auto *error = std::get_if<std::string>(&delta))
+    return *error;
+  Vector3 moved{};
+  Quaternion rotated{};
+  if (axes == nullptr) {
+    moved = RotateVector(current, translation);
+    rotated = QuaternionMultiply(current, std::get<Quaternion>(delta));
+  } else {
+    auto unit = NormalizeQuaternion(*axes);
+    if (auto *error = std::get_if<std::string>(&unit))
+      return *error;
+    const Quaternion &a = std::get<Quaternion>(unit);
+    moved = RotateVector(a, translation);
+    rotated = QuaternionMultiply(
+        QuaternionMultiply(QuaternionMultiply(a, std::get<Quaternion>(delta)), QuaternionConjugate(a)), current);
+  }
+  PoseParts result{{}, rotated};
+  for (std::size_t i = 0U; i < 3U; ++i) {
+    result.position[i] = position[i] + moved[i];
+    if (!std::isfinite(result.position[i]))
+      return std::string("offset pose exceeds finite numeric range");
+  }
+  return result;
+}
+
+/// `position_within_bounds` on checked vectors.
+[[nodiscard]] std::variant<bool, std::string> Inside(const Vector3 &value, const Vector3 &lower, const Vector3 &upper,
+                                                     const bool inclusive) {
+  for (std::size_t i = 0U; i < 3U; ++i)
+    if (lower[i] > upper[i])
+      return std::string("min_position_m exceeds max_position_m");
+  for (std::size_t i = 0U; i < 3U; ++i) {
+    const bool inside = inclusive ? (lower[i] <= value[i] && value[i] <= upper[i])
+                                  : (lower[i] < value[i] && value[i] < upper[i]);
+    if (!inside)
+      return false;
+  }
+  return true;
+}
+
+/// An absent authored list reads as FiniteVector's absent value.
+template <std::size_t N>
+[[nodiscard]] std::variant<std::array<double, N>, std::string> FiniteVector(
+    const std::optional<link::params::InlineVector<double, N>> &value, const std::string &field) {
+  if (!value.has_value())
+    return field + " must contain exactly " + std::to_string(N) + " values";
+  return FiniteVector<N>(*value, field);
+}
+
+/// A number as a stored pose writes it: never -0.0.
+[[nodiscard]] double Written(const double value) { return value == 0.0 ? 0.0 : value; }
+
+}  // namespace
+
 std::variant<CanonicalValue, std::string> OffsetPose(const CanonicalValue &pose,
                                                      const CanonicalValue &offset,
                                                      const Quaternion *axes) {
   auto parts = StoredPoseParts(pose);
   if (auto *error = std::get_if<std::string>(&parts))
     return *error;
-  const auto &[position, current] = std::get<PoseParts>(parts);
   if (!offset.is_object())
     return std::string("offset must be an object");
   auto translation =
@@ -149,31 +257,11 @@ std::variant<CanonicalValue, std::string> OffsetPose(const CanonicalValue &pose,
   auto rpy = FiniteVector<3>(offset.find_object_member("rpy_deg"), "rpy_deg");
   if (auto *error = std::get_if<std::string>(&rpy))
     return *error;
-  auto delta = RpyDegToXyzw(std::get<Vector3>(rpy));
-  if (auto *error = std::get_if<std::string>(&delta))
+  auto offset_parts =
+      Offset(std::get<PoseParts>(parts), std::get<Vector3>(translation), std::get<Vector3>(rpy), axes);
+  if (auto *error = std::get_if<std::string>(&offset_parts))
     return *error;
-  Vector3 moved{};
-  Quaternion rotated{};
-  if (axes == nullptr) {
-    moved = RotateVector(current, std::get<Vector3>(translation));
-    rotated = QuaternionMultiply(current, std::get<Quaternion>(delta));
-  } else {
-    auto unit = NormalizeQuaternion(*axes);
-    if (auto *error = std::get_if<std::string>(&unit))
-      return *error;
-    const Quaternion &a = std::get<Quaternion>(unit);
-    moved = RotateVector(a, std::get<Vector3>(translation));
-    rotated = QuaternionMultiply(
-        QuaternionMultiply(QuaternionMultiply(a, std::get<Quaternion>(delta)),
-                           QuaternionConjugate(a)),
-        current);
-  }
-  Vector3 result{};
-  for (std::size_t i = 0U; i < 3U; ++i) {
-    result[i] = position[i] + moved[i];
-    if (!std::isfinite(result[i]))
-      return std::string("offset pose exceeds finite numeric range");
-  }
+  const auto &[result, rotated] = std::get<PoseParts>(offset_parts);
   const CanonicalValue *orientation = pose.find_object_member("orientation");
   const bool xyzw = orientation->find_object_member("xyzw") != nullptr;
   CanonicalValue rotation;
@@ -191,6 +279,40 @@ std::variant<CanonicalValue, std::string> OffsetPose(const CanonicalValue &pose,
        CanonicalValue(CanonicalValue::Object{{xyzw ? "xyzw" : "rpy_deg", std::move(rotation)}})}});
 }
 
+std::variant<link::params::StoredPose, std::string> OffsetPose(const link::params::StoredPose &pose,
+                                                               const std::optional<link::params::PoseOffset> &offset,
+                                                               const Quaternion *axes) {
+  auto parts = StoredPoseParts(pose);
+  if (auto *error = std::get_if<std::string>(&parts))
+    return *error;
+  if (!offset.has_value())
+    return std::string("offset must be an object");
+  auto translation = FiniteVector<3>(offset->position_m, "offset position_m");
+  if (auto *error = std::get_if<std::string>(&translation))
+    return *error;
+  auto rpy = FiniteVector<3>(offset->rpy_deg, "rpy_deg");
+  if (auto *error = std::get_if<std::string>(&rpy))
+    return *error;
+  auto offset_parts =
+      Offset(std::get<PoseParts>(parts), std::get<Vector3>(translation), std::get<Vector3>(rpy), axes);
+  if (auto *error = std::get_if<std::string>(&offset_parts))
+    return *error;
+  const auto &[result, rotated] = std::get<PoseParts>(offset_parts);
+  link::params::StoredPose moved;
+  moved.frame_ref = pose.frame_ref;
+  moved.position_m = {Written(result[0]), Written(result[1]), Written(result[2])};
+  if (pose.orientation.xyzw.has_value()) {
+    moved.orientation.xyzw =
+        link::params::InlineVector<double, 4>{Written(rotated[0]), Written(rotated[1]), Written(rotated[2]),
+                                              Written(rotated[3])};
+  } else {
+    const Vector3 rpy_out = XyzwToRpyDeg(rotated);
+    moved.orientation.rpy_deg =
+        link::params::InlineVector<double, 3>{Written(rpy_out[0]), Written(rpy_out[1]), Written(rpy_out[2])};
+  }
+  return moved;
+}
+
 std::variant<PoseDistance, std::string> DistanceBetween(const CanonicalValue &a,
                                                         const CanonicalValue &b) {
   auto first = StoredPoseParts(a);
@@ -199,8 +321,10 @@ std::variant<PoseDistance, std::string> DistanceBetween(const CanonicalValue &a,
   auto second = StoredPoseParts(b);
   if (auto *error = std::get_if<std::string>(&second))
     return *error;
-  const auto &p = std::get<PoseParts>(first);
-  const auto &q = std::get<PoseParts>(second);
+  return DistanceBetween(std::get<PoseParts>(first), std::get<PoseParts>(second));
+}
+
+std::variant<PoseDistance, std::string> DistanceBetween(const PoseParts &p, const PoseParts &q) {
   const double distance = std::hypot(p.position[0] - q.position[0],
                                      p.position[1] - q.position[1],
                                      p.position[2] - q.position[2]);
@@ -224,19 +348,23 @@ std::variant<bool, std::string> WithinBounds(const CanonicalValue *position,
   auto h = FiniteVector<3>(high, "max_position_m");
   if (auto *error = std::get_if<std::string>(&h))
     return *error;
-  const auto &value = std::get<Vector3>(v);
-  const auto &lower = std::get<Vector3>(l);
-  const auto &upper = std::get<Vector3>(h);
-  for (std::size_t i = 0U; i < 3U; ++i)
-    if (lower[i] > upper[i])
-      return std::string("min_position_m exceeds max_position_m");
-  for (std::size_t i = 0U; i < 3U; ++i) {
-    const bool inside = inclusive ? (lower[i] <= value[i] && value[i] <= upper[i])
-                                  : (lower[i] < value[i] && value[i] < upper[i]);
-    if (!inside)
-      return false;
-  }
-  return true;
+  return Inside(std::get<Vector3>(v), std::get<Vector3>(l), std::get<Vector3>(h), inclusive);
+}
+
+std::variant<bool, std::string> WithinBounds(const link::params::InlineVector<double, 3> &position,
+                                             const std::optional<link::params::InlineVector<double, 3>> &low,
+                                             const std::optional<link::params::InlineVector<double, 3>> &high,
+                                             const bool inclusive) {
+  auto v = FiniteVector<3>(position, "position_m");
+  if (auto *error = std::get_if<std::string>(&v))
+    return *error;
+  auto l = FiniteVector<3>(low, "min_position_m");
+  if (auto *error = std::get_if<std::string>(&l))
+    return *error;
+  auto h = FiniteVector<3>(high, "max_position_m");
+  if (auto *error = std::get_if<std::string>(&h))
+    return *error;
+  return Inside(std::get<Vector3>(v), std::get<Vector3>(l), std::get<Vector3>(h), inclusive);
 }
 
 }  // namespace manyforge::program_engine

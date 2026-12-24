@@ -175,10 +175,7 @@ describe('Apply after Reset sequence', () => {
     expect(nextResetApplyStep(awaitingApply, facts({
       activation: {
         ...apply, state: 'unknown_effect',
-        failure: {
-          code: 'manager_lost', message: 'reply lost', phase: 'accepted', effectDisposition: 'unknown',
-          causeCode: 'manager_lost', causeDetails: {}, producer: 'component_manager', effectBoundary: 'unknown',
-        },
+        failure: { error: { code: 'manager_lost', reason: null, details: {}, producer: 'component_manager' }, phase: 'accepted', effectDisposition: 'unknown', effectBoundary: 'unknown' },
       },
     }))).toMatchObject({ phase: { kind: 'failed', stage: 'apply', unknown: true, apply } });
   });

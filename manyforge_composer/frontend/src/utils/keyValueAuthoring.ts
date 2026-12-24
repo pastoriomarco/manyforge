@@ -118,8 +118,9 @@ function motionTypeParameterRule(
 /**
  * The per-parameter rule the editor reads: how a comparison node's `operator`
  * and `tolerance` follow its key's type, how a wait's `timeout_while_held`
- * follows its `timeout_s`, which motion nodes lock their automatic retry, and
- * which pose-move settings apply to its motion_type.
+ * follows its `timeout_s`, which motion nodes lock their automatic retry,
+ * which pose-move settings apply to its motion_type, and that a move's goal
+ * re-check needs a blend zone.
  */
 export function keyValueParameterRule(
   entry: CatalogEntry,
@@ -129,6 +130,13 @@ export function keyValueParameterRule(
 ): KeyValueParameterRule {
   const locked = automaticRetryLockReason(node.node_id, node, parameterId);
   if (locked !== null) return { locked };
+  if (parameterId === 'blend_recheck_goal') {
+    // OD-671: inert without a blend zone; shown disabled, its value kept.
+    const zone = node.parameters.blend_zone_m;
+    return node.value_sources?.blend_zone_m === undefined && !(typeof zone === 'number' && zone > 0)
+      ? { locked: 'Applies only with a blend zone above 0.' }
+      : {};
+  }
   const motionTypeRule = motionTypeParameterRule(entry, node, parameterId);
   if (motionTypeRule !== null) return motionTypeRule;
   if (parameterId === 'timeout_while_held') {

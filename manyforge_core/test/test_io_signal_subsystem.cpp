@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/io_signal_subsystem.hpp>
@@ -26,7 +27,7 @@ IoSignalDescriptorDTO descriptor(std::string name = "input", InterruptSourceId s
 }
 
 IoSignalLimitsDTO limits(std::size_t records = 8, std::size_t watches = 8) {
-  return {2, 4, records, watches, 512, 1024};
+  return {2, 4, records, watches, 512};
 }
 
 IoSignalCatalogDTO catalog(std::vector<IoSignalDescriptorDTO> signals = {descriptor()}) {
@@ -116,7 +117,7 @@ TEST(IoSignalSubsystemTest, FalseMissingInvalidUnavailableAndStaleRemainDistinct
             IoSignalAvailability::kInvalid);
   ASSERT_TRUE(subsystem
                   ->MarkSourceUnavailable(kSourceA, kIncarnation, 2,
-                                          {"source_disconnected", "provider unavailable", {}})
+                                          MakeError("source_disconnected"))
                   .ok());
   EXPECT_EQ(subsystem->ReadSignal(signal_id()).value().availability,
             IoSignalAvailability::kUnavailable);
@@ -199,7 +200,7 @@ TEST(IoSignalSubsystemTest, SequenceGapAndActualIngressLossDoNotUnqualifyAnother
   EXPECT_EQ(records.value().records.front().loss->last_lost_source_sequence, 3U);
   ASSERT_TRUE(subsystem
                   ->ReportIngressOverflow(kSourceA, kIncarnation,
-                                          {"ingress_overflow", "source queue lost records", {}})
+                                          MakeError("ingress_overflow"))
                   .ok());
   EXPECT_EQ(subsystem->ReadSignal(signal_id()).value().availability,
             IoSignalAvailability::kUnavailable);
@@ -283,6 +284,48 @@ TEST(IoSignalSubsystemTest, AShortPulseMeetsLevelAndEdgeWatchesAndIsKept) {
   }
 }
 
+// OD-673: "matched when armed" is decided at the registration, from the
+// sample the watch is armed on, under the lock later samples are matched
+// under. A sample published right after the arm and before the first read
+// (a change racing the arm) is a later match: the read says matched, not
+// matched when armed. An edge watch is never met when armed; neither is a
+// level watch on a stale sample.
+TEST(IoSignalSubsystemTest, MatchedWhenArmedIsTheArmsOwnFactNotALaterMatch) {
+  FakeClock clock;
+  auto created = IoSignalSubsystem::Create(catalog(), limits(), clock);
+  ASSERT_TRUE(created.ok());
+  auto subsystem = std::move(created.value());
+  ASSERT_TRUE(subsystem->InstallSource(kSourceA, kIncarnation, std::nullopt).ok());
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(1, true), clock.now())).ok());
+  const auto armed = subsystem->RegisterLevelWatch({scope(1U), signal_id(), true});
+  const auto edge = subsystem->RegisterLevelWatch({scope(2U), signal_id(), true, IoWatchTrigger::kEdge});
+  const auto racing = subsystem->RegisterLevelWatch({scope(3U), signal_id(), false});
+  ASSERT_TRUE(armed.ok());
+  ASSERT_TRUE(edge.ok());
+  ASSERT_TRUE(racing.ok());
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(2, false), clock.now())).ok());  // after the arms
+  const auto first = subsystem->ReadWatch(armed.value()).value();
+  EXPECT_EQ(first.state, IoWatchState::kMatched);
+  EXPECT_TRUE(first.matched_when_armed);
+  EXPECT_EQ(first.matched_sample->publication.source_sequence, 1U);
+  const auto later = subsystem->ReadWatch(racing.value()).value();
+  EXPECT_EQ(later.state, IoWatchState::kMatched);
+  EXPECT_FALSE(later.matched_when_armed);
+  EXPECT_EQ(later.matched_sample->publication.source_sequence, 2U);
+  EXPECT_FALSE(subsystem->ReadWatch(edge.value()).value().matched_when_armed);
+  // Kept: the fact stays the arm's while the watch lives.
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(3, true), clock.now())).ok());
+  EXPECT_TRUE(subsystem->ReadWatch(armed.value()).value().matched_when_armed);
+  EXPECT_FALSE(subsystem->ReadWatch(racing.value()).value().matched_when_armed);
+  // A level watch armed on a stale sample is not met by it.
+  clock.advance(11);
+  const auto stale = subsystem->RegisterLevelWatch({scope(4U), signal_id(), true});
+  ASSERT_TRUE(stale.ok());
+  const auto unmet = subsystem->ReadWatch(stale.value()).value();
+  EXPECT_EQ(unmet.state, IoWatchState::kPending);
+  EXPECT_FALSE(unmet.matched_when_armed);
+}
+
 // D8: an edge watch registered while the signal already has the expected
 // value is not met by it; it is met by the next rise after a fall.
 TEST(IoSignalSubsystemTest, AnEdgeWatchNeedsATransitionAfterRegistration) {
@@ -350,7 +393,7 @@ TEST(IoSignalSubsystemTest, StaleOrUnavailableBaselineStaysPendingUntilFreshMatc
   EXPECT_EQ(subsystem->ReadWatch(stale_watch.value()).value().state, IoWatchState::kPending);
   ASSERT_TRUE(
       subsystem
-          ->MarkSourceUnavailable(kSourceA, kIncarnation, 1, {"source_disconnected", "lost", {}})
+          ->MarkSourceUnavailable(kSourceA, kIncarnation, 1, MakeError("source_disconnected"))
           .ok());
   EXPECT_EQ(subsystem->ReadWatch(stale_watch.value()).value().observation->availability,
             IoSignalAvailability::kUnavailable);
@@ -376,7 +419,7 @@ TEST(IoSignalSubsystemTest, ExplicitSourceReplacementInvalidatesBaselineAndFence
   // An old queued installer cannot reset this source back to its predecessor.
   const auto stale_install = subsystem->InstallSource(kSourceA, kIncarnation, std::nullopt);
   ASSERT_FALSE(stale_install.ok());
-  EXPECT_EQ(stale_install.error().details.at("reason"), "io_source_install_predecessor_stale");
+  EXPECT_TRUE(HasReason(stale_install.error(), ErrorReason::io_source_install_predecessor_stale));
   EXPECT_EQ(subsystem->ReadSignal(signal_id()).value().installed_incarnation, replacement);
   // Repeating the accepted installation is inert even with its old precondition.
   ASSERT_TRUE(subsystem->InstallSource(kSourceA, replacement, kIncarnation).ok());
@@ -422,7 +465,7 @@ TEST(IoSignalSubsystemTest, RegistrationBoundFreesCapacityWithoutReusingReleased
   ASSERT_TRUE(first.ok());
   const auto refused = subsystem->RegisterLevelWatch({scope(), signal_id(), false});
   ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().details.at("reason"), "io_watch_bound_exceeded");
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::io_watch_bound_exceeded));
   ASSERT_TRUE(subsystem->ReleaseWatch(first.value()).ok());
   const auto second = subsystem->RegisterLevelWatch({scope(), signal_id(), false});
   ASSERT_TRUE(second.ok());
@@ -441,7 +484,7 @@ TEST(IoSignalSubsystemTest, SourceRecoveryRequiresEachSignalsOwnPostLossBaseline
   ASSERT_TRUE(subsystem->Publish(acquisition(publication(2, true, "other"), clock.now())).ok());
   ASSERT_TRUE(subsystem
                   ->MarkSourceUnavailable(kSourceA, kIncarnation, 2,
-                                          {"source_disconnected", "source unavailable", {}})
+                                          MakeError("source_disconnected"))
                   .ok());
   ASSERT_TRUE(subsystem->Publish(acquisition(publication(3, false), clock.now())).ok());
   const auto other = subsystem->ReadSignal(signal_id("other"));
@@ -474,9 +517,9 @@ TEST(IoSignalSubsystemTest, SequenceGapRequiresSiblingBaselineAndLateDisconnectC
   ASSERT_TRUE(subsystem->Publish(acquisition(publication(4, true), clock.now())).ok());
   const auto before = subsystem->ReadSignal(signal_id()).value();
   const auto late = subsystem->MarkSourceUnavailable(
-      kSourceA, kIncarnation, 1, {"source_disconnected", "delayed callback", {}});
+      kSourceA, kIncarnation, 1, MakeError("source_disconnected"));
   ASSERT_FALSE(late.ok());
-  EXPECT_EQ(late.error().details.at("reason"), "io_source_availability_sequence_stale");
+  EXPECT_TRUE(HasReason(late.error(), ErrorReason::io_source_availability_sequence_stale));
   const auto after = subsystem->ReadSignal(signal_id()).value();
   EXPECT_EQ(after.availability, IoSignalAvailability::kFresh);
   EXPECT_EQ(after.latest_sample, before.latest_sample);
@@ -485,7 +528,7 @@ TEST(IoSignalSubsystemTest, SequenceGapRequiresSiblingBaselineAndLateDisconnectC
   // Real loss is still recorded even if ordinary publication has advanced.
   ASSERT_TRUE(subsystem
                   ->ReportIngressOverflow(kSourceA, kIncarnation,
-                                          {"ingress_overflow", "actual lost ingress", {}})
+                                          MakeError("ingress_overflow"))
                   .ok());
   EXPECT_EQ(subsystem->ReadSignal(signal_id()).value().availability,
             IoSignalAvailability::kUnavailable);
@@ -528,7 +571,7 @@ TEST(IoSignalSubsystemTest, FutureNegativeAndSourceWideRegressedIngressTimesRefu
   const auto before = subsystem->ReadSignal(signal_id()).value();
   const auto regressed = subsystem->Publish(acquisition(publication(2, true, "other"), 99));
   ASSERT_FALSE(regressed.ok());
-  EXPECT_EQ(regressed.error().details.at("reason"), "io_receiver_timestamp_regressed");
+  EXPECT_TRUE(HasReason(regressed.error(), ErrorReason::io_receiver_timestamp_regressed));
   EXPECT_FALSE(subsystem->Publish(acquisition(publication(2, true, "other"), 101)).ok());
   EXPECT_FALSE(subsystem->Publish(acquisition(publication(2, true, "other"), -1)).ok());
   const auto after = subsystem->ReadSignal(signal_id()).value();
@@ -670,7 +713,7 @@ TEST(IoSignalSubsystemTest, SyntheticLossStaysUnavailableUntilExplicitEventAndKe
   const auto before = service->ReadSignal(signal_id()).value().cursor;
   ASSERT_TRUE(
       service
-          ->ReportIngressOverflow(kSourceA, kIncarnation, {"overflow", "actual ingress loss", {}})
+          ->ReportIngressOverflow(kSourceA, kIncarnation, MakeError("overflow"))
           .ok());
   clock.advance(1000000000000LL);
   EXPECT_EQ(service->ReadSignal(signal_id()).value().availability,
@@ -688,7 +731,7 @@ TEST(IoSignalSubsystemTest, SyntheticLossStaysUnavailableUntilExplicitEventAndKe
   EXPECT_EQ(history.value().records.front().loss->reason, IoSourceLossReason::kIngressOverflow);
   ASSERT_TRUE(
       service
-          ->MarkSourceUnavailable(kSourceA, kIncarnation, 2, {"shutdown", "provider stopped", {}})
+          ->MarkSourceUnavailable(kSourceA, kIncarnation, 2, MakeError("shutdown"))
           .ok());
   clock.advance(1000);
   EXPECT_EQ(service->ReadSignal(signal_id()).value().availability,
@@ -780,7 +823,7 @@ TEST(IoSignalSubsystemTest, ChangeOnlyRetainsObservedValueButNeverMasksLossOrInv
   EXPECT_EQ(current.value().latest_sample->received_at_ns, 0);
   ASSERT_TRUE(
       service
-          .MarkSourceUnavailable(kSourceA, kIncarnation, 1, {"disconnect", "actual disconnect", {}})
+          .MarkSourceUnavailable(kSourceA, kIncarnation, 1, MakeError("disconnect"))
           .ok());
   EXPECT_EQ(service.ReadSignal(signal_id()).value().availability,
             IoSignalAvailability::kUnavailable);
@@ -849,7 +892,7 @@ TEST(IoSignalSubsystemTest, SampleValueSourceOrFreshnessChangeRaisesTheEventSign
   }));
   EXPECT_TRUE(raised([&] {
     ASSERT_TRUE(io.MarkSourceUnavailable(kSourceA, kIncarnation, 4,
-                                         {"source_disconnected", "provider unavailable", {}})
+                                         MakeError("source_disconnected"))
                     .ok());
   }));
 }
@@ -881,8 +924,8 @@ TEST(IoSignalSubsystemTest, ChangedOutsideExistsOnlyForReadBackOutputsNotControl
   auto created = IoSignalSubsystem::Create(
       catalog({descriptor(), output_descriptor("valve"), output_descriptor("owned", true, true),
                output_descriptor("blind", false)}),
-      {3, 8, 8, 8, 512, 1024}, clock);
-  ASSERT_TRUE(created.ok()) << created.error().message;
+      {3, 8, 8, 8, 512}, clock);
+  ASSERT_TRUE(created.ok()) << ErrorJson(created.error());
   auto& io = *created.value();
   const auto flag = io.ReadSignal(ChangedOutsideSignalId(signal_id("valve")));
   ASSERT_TRUE(flag.ok());
@@ -906,7 +949,7 @@ TEST(IoSignalSubsystemTest, ChangedOutsideExistsOnlyForReadBackOutputsNotControl
   EXPECT_FALSE(IoSignalSubsystem::Create(std::move(input), limits(), clock).ok());
   // Each core-held signal and source counts against the explicit bounds.
   EXPECT_FALSE(IoSignalSubsystem::Create(catalog({output_descriptor("valve")}),
-                                         {1, 4, 8, 8, 512, 1024}, clock).ok());
+                                         {1, 4, 8, 8, 512}, clock).ok());
 }
 
 TEST(IoSignalSubsystemTest, OutputWithoutReadbackProjectsNotReadableNotLastWrite) {
@@ -915,7 +958,7 @@ TEST(IoSignalSubsystemTest, OutputWithoutReadbackProjectsNotReadableNotLastWrite
   // `not_readable` with no value, never the last accepted write.
   auto without = IoSignalSubsystem::Create(
       catalog({output_descriptor("valve", /*readback=*/false)}), limits(), clock);
-  ASSERT_TRUE(without.ok()) << without.error().message;
+  ASSERT_TRUE(without.ok()) << ErrorJson(without.error());
   ASSERT_TRUE(without.value()->InstallSource(kSourceB, kIncarnation, std::nullopt).ok());
   const auto unreadable = ToSignalSample(without.value()->ReadSignal(signal_id("valve")).value());
   EXPECT_EQ(unreadable.source, IoSignalSampleSource::kNotReadable);
@@ -924,7 +967,7 @@ TEST(IoSignalSubsystemTest, OutputWithoutReadbackProjectsNotReadableNotLastWrite
   // With read-back an output shows the device's sample; before the first one
   // it is pending (device, no value), not not_readable.
   auto with = IoSignalSubsystem::Create(catalog({output_descriptor("valve")}), limits(), clock);
-  ASSERT_TRUE(with.ok()) << with.error().message;
+  ASSERT_TRUE(with.ok()) << ErrorJson(with.error());
   ASSERT_TRUE(with.value()->InstallSource(kSourceB, kIncarnation, std::nullopt).ok());
   const auto pending = ToSignalSample(with.value()->ReadSignal(signal_id("valve")).value());
   EXPECT_EQ(pending.source, IoSignalSampleSource::kDevice);
@@ -935,7 +978,7 @@ TEST(IoSignalSubsystemTest, ChangedOutsideSetsOnOutsideAndClearsOnWriteClearAndP
   FakeClock clock;
   auto created =
       IoSignalSubsystem::Create(catalog({output_descriptor("valve")}), limits(), clock);
-  ASSERT_TRUE(created.ok()) << created.error().message;
+  ASSERT_TRUE(created.ok()) << ErrorJson(created.error());
   auto& io = *created.value();
   ASSERT_TRUE(io.InstallSource(kSourceB, kIncarnation, std::nullopt).ok());
   const auto flag_id = ChangedOutsideSignalId(signal_id("valve"));

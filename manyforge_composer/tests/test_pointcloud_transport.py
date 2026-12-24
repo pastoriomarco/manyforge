@@ -14,6 +14,7 @@ from manyforge_headless_api.pointcloud_observation import (
     POINTCLOUD_MEDIA_TYPE,
     POINTCLOUD_RECEIPT_SCHEMA,
     POINTCLOUD_STATUS_SCHEMA,
+    encode_occupancy_voxels,
     encode_pointcloud_observation,
 )
 
@@ -157,6 +158,53 @@ def test_browser_fanout_is_owner_cell_and_sequence_fenced(
     assert status["rejected_total"] == 5
 
 
+def test_demand_is_per_display_kind_with_the_fastest_asked_point_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _state = _client(monkeypatch)
+
+    def demand() -> tuple[object, object, object, object]:
+        status = client.get("/api/scene/pointcloud/status").json()
+        return (
+            status["demand_active"],
+            status["points_demand_active"],
+            status["voxels_demand_active"],
+            status["points_rate_hz"],
+        )
+
+    # One event loop for the nested sockets (the fanout lives on one loop).
+    with client:
+        assert demand() == (False, False, False, None)
+        with client.websocket_connect("/ws/scene/pointcloud?points=0&voxels=1&points_rate_hz=5"):
+            # Showing the map alone never asks for clouds.
+            assert demand() == (True, False, True, None)
+            with client.websocket_connect("/ws/scene/pointcloud?points=1&voxels=0&points_rate_hz=5"):
+                assert demand() == (True, True, True, 5.0)
+                with client.websocket_connect(
+                    "/ws/scene/pointcloud?points=1&voxels=0&points_rate_hz=10"
+                ):
+                    assert demand() == (True, True, True, 10.0)
+                assert demand() == (True, True, True, 5.0)
+            assert demand() == (True, False, True, None)
+        # A socket that names nothing asks for both, at the source's own period.
+        with client.websocket_connect("/ws/scene/pointcloud"):
+            assert demand() == (True, True, True, None)
+        assert demand() == (False, False, False, None)
+
+
+@pytest.mark.parametrize(
+    "query", ["points=2", "voxels=yes", "points_rate_hz=0", "points_rate_hz=61", "points_rate_hz=nan"]
+)
+def test_malformed_demand_is_refused(monkeypatch: pytest.MonkeyPatch, query: str) -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    client, _state = _client(monkeypatch)
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(f"/ws/scene/pointcloud?{query}") as websocket:
+            websocket.receive_bytes()
+    assert client.get("/api/scene/pointcloud/status").json()["client_count"] == 0
+
+
 def test_ingress_rejects_old_protocol_media_type_and_oversize(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -170,6 +218,57 @@ def test_ingress_rejects_old_protocol_media_type_and_oversize(
         headers={"Content-Type": "application/octet-stream"},
     )
     assert media.status_code == 415
+
+
+def _voxels(*, sequence: int, owner_id: str = "manyforge.occupancy_map", revision: int = 1) -> bytes:
+    return encode_occupancy_voxels(
+        owner_id=owner_id,
+        owner_epoch="occupancy.epoch.1",
+        cell_id=CELL_ID,
+        stream_generation=1,
+        sequence=sequence,
+        timestamp_ns=123_456 + sequence,
+        centres=((1.0, 2.0, 3.0),),
+        resolution_m=0.05,
+        map_revision=revision,
+    )
+
+
+def test_occupancy_map_rides_the_same_socket_with_its_own_owner_and_sequence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MANYFORGE_OCCUPANCY_OWNER_ID", raising=False)
+    client, _state = _client(monkeypatch)
+
+    with client.websocket_connect("/ws/scene/pointcloud") as websocket:
+        cloud = _packet(sequence=5)
+        assert _publish(client, cloud).status_code == 200
+        assert websocket.receive_bytes() == cloud
+        # The map's sequence 1 is not fenced by the point cloud's sequence 5.
+        voxels = _voxels(sequence=1)
+        accepted = _publish(client, voxels)
+        assert accepted.status_code == 200
+        assert accepted.json()["disposition"] == "accepted"
+        assert websocket.receive_bytes() == voxels
+        regressed = _publish(client, _voxels(sequence=0, revision=2))
+        assert regressed.status_code == 409
+        assert regressed.json()["detail"]["code"] == "pointcloud_sequence_regressed"
+        duplicate = _publish(client, voxels)
+        assert duplicate.json()["disposition"] == "duplicate"
+
+
+def test_occupancy_packets_only_from_the_occupancy_owner_and_clouds_only_from_theirs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _state = _client(monkeypatch)
+
+    with client.websocket_connect("/ws/scene/pointcloud"):
+        wrong_owner = _publish(client, _voxels(sequence=1, owner_id=OWNER_ID))
+        assert wrong_owner.status_code == 409
+        assert wrong_owner.json()["detail"]["code"] == "pointcloud_source_owner_mismatch"
+        cloud_as_map = _publish(client, _packet(sequence=1, owner_id="manyforge.occupancy_map"))
+        assert cloud_as_map.status_code == 409
+        assert cloud_as_map.json()["detail"]["code"] == "pointcloud_source_owner_mismatch"
 
 
 def test_historical_pointcloud_cases_are_restored_without_old_mfpc() -> None:

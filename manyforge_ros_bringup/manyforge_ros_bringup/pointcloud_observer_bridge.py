@@ -7,12 +7,32 @@ Composer viewer wants the cloud, it subscribes to the PointCloud2 topic, bounds
 each cloud and posts it to the Composer
 (`/api/scene/pointcloud/observations`). Display only.
 
+The Composer's status names what viewers show (`points_demand_active`,
+`voxels_demand_active`): a cloud bridge attaches only while a viewer shows the
+point cloud, the occupancy bridge only while one shows the map. The fastest
+point-cloud rate a viewer asked for (`points_rate_hz`) lengthens the
+component's `minimum_period_s`, never shortens it. With `switch_node` and
+`switch_parameter` set, the bridge turns that boolean parameter of the source's
+driver on while attached and off otherwise (for a driver that computes its
+cloud only when told to, e.g. RealSense `pointcloud.enable`), repeating the
+request each demand poll until the driver confirms it.
+
 For the adapter it publishes `watching` (latched Bool: subscribed to the cloud
 topic) and `received` (the header of every received cloud), which give the
 component's `pointcloud` stream freshness. The Composer base URL comes from
 `MANYFORGE_COMPOSER_URL` and the owner id from `MANYFORGE_POINTCLOUD_OWNER_ID`
 (default `POINTCLOUD_DEFAULT_OWNER_ID`), the same configuration the Composer
 reads.
+
+`mode:=voxels` bridges the occupancy map component (OD-649) instead: its
+`occupancy_voxels` topic carries one record per occupied leaf of the published
+map (FLOAT32 x, y, z, size; cell frame), published by the execution host only
+while this bridge subscribes. Forwarding is always on; the Composer's demand
+attaches and detaches the subscription as for a cloud; each message is posted
+as one MFOB VOXELS packet (`encode_occupancy_voxels`, every leaf expanded to
+`resolution_m` cubes) under the owner id `MANYFORGE_OCCUPANCY_OWNER_ID`
+(default `OCCUPANCY_DEFAULT_OWNER_ID`). Its map revision is this bridge's own
+counter, which moves whenever the message content or stamp changes.
 """
 
 from __future__ import annotations
@@ -31,15 +51,19 @@ import uuid
 
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.parameter_client import AsyncParameterClient
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Bool, Header
 
 from manyforge_headless_api.pointcloud_observation import (
+    OCCUPANCY_DEFAULT_OWNER_ID,
     POINTCLOUD_DEFAULT_OWNER_ID,
     POINTCLOUD_MEDIA_TYPE,
     POINTCLOUD_RECEIPT_SCHEMA,
     POINTCLOUD_STATUS_SCHEMA,
+    encode_occupancy_voxels,
     encode_pointcloud_observation,
 )
 
@@ -49,12 +73,30 @@ _MAX_RECEIPT_BYTES: Final = 16 * 1024
 _MAX_SOURCE_BYTES: Final = 64 * 1024 * 1024
 _COMPOSER_URL_ENV: Final = "MANYFORGE_COMPOSER_URL"
 _OWNER_ID_ENV: Final = "MANYFORGE_POINTCLOUD_OWNER_ID"
+_OCCUPANCY_OWNER_ID_ENV: Final = "MANYFORGE_OCCUPANCY_OWNER_ID"
+_MODES: Final = ("cloud", "voxels")
+# A driver switch request unanswered, or a switched-on driver without a cloud,
+# for this long is asked again.
+_SWITCH_SILENCE_NS: Final = 5_000_000_000
 _LATCHED: Final = QoSProfile(
     history=HistoryPolicy.KEEP_LAST,
     depth=1,
     reliability=ReliabilityPolicy.RELIABLE,
     durability=DurabilityPolicy.TRANSIENT_LOCAL,
 )
+
+
+def demand_from_status(
+    status: dict[str, object], *, voxels: bool, minimum_period_s: float
+) -> tuple[bool, float]:
+    """Whether a viewer shows this bridge's kind, and the period between
+    forwarded clouds: the component's minimum period, lengthened to the
+    fastest point-cloud rate a viewer asked for."""
+    if voxels:
+        return status["voxels_demand_active"] is True, minimum_period_s
+    rate = status["points_rate_hz"]
+    period_s = minimum_period_s if rate is None else max(minimum_period_s, 1.0 / float(rate))
+    return status["points_demand_active"] is True, period_s
 
 
 def _bounded_text(value: object, label: str, maximum: int) -> str:
@@ -222,6 +264,70 @@ def pointcloud2_samples(
     return points, colors
 
 
+def occupancy_voxel_centres(
+    message: PointCloud2,
+    *,
+    expected_frame_id: str,
+    resolution_m: float,
+    max_voxels: int,
+) -> list[tuple[float, float, float]]:
+    """Validate one occupancy leaf message and expand it to voxel centres.
+
+    Each record is one occupied leaf (FLOAT32 x, y, z: its centre; size: its
+    edge, a power-of-two multiple of `resolution_m`). An empty message is the
+    empty map. Raises ValueError for anything else or more than `max_voxels`.
+    """
+    if message.header.frame_id != expected_frame_id:
+        raise ValueError("occupancy message frame does not match the configured cell frame")
+    width = int(message.width)
+    height = int(message.height)
+    point_step = int(message.point_step)
+    row_step = int(message.row_step)
+    total = width * height
+    if total == 0:
+        return []
+    if (
+        point_step < 16
+        or point_step > 256
+        or row_step < width * point_step
+        or len(message.data) != row_step * height
+        or len(message.data) > _MAX_SOURCE_BYTES
+    ):
+        raise ValueError("occupancy message dimensions or storage shape are invalid")
+    if total > max_voxels:
+        raise ValueError(f"occupancy map has more than {max_voxels} voxels")
+    fields = _field_map(message)
+    x, y, z, size = (_xyz_field(fields, name, point_step) for name in ("x", "y", "z", "size"))
+    coordinate = struct.Struct(">f" if message.is_bigendian else "<f")
+    data = memoryview(message.data)
+    centres: list[tuple[float, float, float]] = []
+    for linear_index in range(total):
+        row, column = divmod(linear_index, width)
+        offset = row * row_step + column * point_step
+        cx, cy, cz, edge = (
+            coordinate.unpack_from(data, offset + field.offset)[0] for field in (x, y, z, size)
+        )
+        if not all(math.isfinite(value) for value in (cx, cy, cz, edge)):
+            raise ValueError(f"occupancy leaf {linear_index} is not finite")
+        side = round(edge / resolution_m)
+        if side < 1 or side & (side - 1) or abs(side * resolution_m - edge) > resolution_m * 1e-3:
+            raise ValueError(f"occupancy leaf {linear_index} size is not a resolution cube")
+        if len(centres) + side**3 > max_voxels:
+            raise ValueError(f"occupancy map has more than {max_voxels} voxels")
+        first = tuple(value - edge / 2.0 + resolution_m / 2.0 for value in (cx, cy, cz))
+        for i in range(side):
+            for j in range(side):
+                for k in range(side):
+                    centres.append(
+                        (
+                            first[0] + i * resolution_m,
+                            first[1] + j * resolution_m,
+                            first[2] + k * resolution_m,
+                        )
+                    )
+    return centres
+
+
 class PointCloudObserverBridge(Node):
     """Create the raw ROS subscription only while forwarding and demanded."""
 
@@ -233,6 +339,13 @@ class PointCloudObserverBridge(Node):
         self.declare_parameter("cell_id", "")
         self.declare_parameter("max_points", 0)
         self.declare_parameter("minimum_period_s", 0.0)
+        # `cloud` (a point-cloud source) or `voxels` (the occupancy map) and,
+        # for `voxels`, the map's resolution.
+        self.declare_parameter("mode", "cloud")
+        self.declare_parameter("resolution_m", 0.0)
+        # Optional: the driver's boolean parameter that turns its cloud on.
+        self.declare_parameter("switch_node", "")
+        self.declare_parameter("switch_parameter", "")
         # How often the Composer is asked whether a viewer wants the cloud: a
         # viewer opening sees the cloud within half a second.
         self.declare_parameter("demand_poll_period_s", 0.5)
@@ -240,6 +353,15 @@ class PointCloudObserverBridge(Node):
         # milliseconds; a slower one skips the frame instead of piling up.
         self.declare_parameter("http_timeout_s", 1.0)
 
+        self._mode = self.get_parameter("mode").value
+        if self._mode not in _MODES:
+            raise ValueError(f"mode must be one of {_MODES}")
+        self._voxels = self._mode == "voxels"
+        self._resolution_m = float(self.get_parameter("resolution_m").value)
+        if self._voxels and not (
+            math.isfinite(self._resolution_m) and 0.0 < self._resolution_m <= 10.0
+        ):
+            raise ValueError("resolution_m must be in (0, 10] metres")
         self._topic = _bounded_text(
             self.get_parameter("topic").value,
             "topic",
@@ -261,9 +383,14 @@ class PointCloudObserverBridge(Node):
         if not composer_url:
             raise ValueError(f"{_COMPOSER_URL_ENV} must name the Composer base URL")
         self._base_url = _composer_url(composer_url)
+        owner_env, owner_default = (
+            (_OCCUPANCY_OWNER_ID_ENV, OCCUPANCY_DEFAULT_OWNER_ID)
+            if self._voxels
+            else (_OWNER_ID_ENV, POINTCLOUD_DEFAULT_OWNER_ID)
+        )
         self._owner_id = _observation_identity(
-            os.environ.get(_OWNER_ID_ENV, POINTCLOUD_DEFAULT_OWNER_ID),
-            _OWNER_ID_ENV,
+            os.environ.get(owner_env, owner_default),
+            owner_env,
             128,
         )
         self._max_points = int(self.get_parameter("max_points").value)
@@ -284,7 +411,33 @@ class PointCloudObserverBridge(Node):
             if not math.isfinite(value) or value < minimum or value > maximum:
                 raise ValueError(f"{label} is outside its qualified bound")
 
-        self._owner_epoch = f"pointcloud.{uuid.uuid4().hex}"
+        self._period_s = self._minimum_period_s
+        switch_node = self.get_parameter("switch_node").value
+        switch_parameter = self.get_parameter("switch_parameter").value
+        if bool(switch_node) != bool(switch_parameter):
+            raise ValueError("switch_node and switch_parameter are set together")
+        if switch_node and (self._voxels or not str(switch_node).startswith("/")):
+            raise ValueError("switch_node must be an absolute node name of a cloud source")
+        self._switch = (
+            None
+            if not switch_node
+            else (AsyncParameterClient(self, switch_node), str(switch_parameter))
+        )
+        # The switch state last confirmed by the driver (None: unknown) and
+        # the request in flight.
+        self._switch_confirmed: bool | None = None
+        self._switch_requested = False
+        self._switch_refusals = 0
+        self._switch_future = None
+        # When the request was sent or confirmed, and the last cloud's arrival
+        # (monotonic ns): a driver restarted while on (Recover) is off again,
+        # which shows as no cloud; a request to a vanished driver never ends.
+        self._switch_at_ns = 0
+        self._last_cloud_ns = 0
+
+        self._owner_epoch = f"{'occupancy' if self._voxels else 'pointcloud'}.{uuid.uuid4().hex}"
+        self._map_revision = 0
+        self._last_map: tuple[bytes, int] | None = None
         self._stream_generation = 0
         self._subscription = None
         self._last_admitted_ns = 0
@@ -298,12 +451,16 @@ class PointCloudObserverBridge(Node):
         self._suppressed = 0
         self._rejected = 0
         self._http_failures = 0
-        self._forwarding = False
+        # The occupancy map's host publishes only while subscribed: no
+        # forwarding switch.
+        self._forwarding = self._voxels
         self._watching_publisher = self.create_publisher(Bool, "watching", _LATCHED)
         self._received_publisher = self.create_publisher(Header, "received", 1)
         self._watching_publisher.publish(Bool(data=False))
-        self._forwarding_subscription = self.create_subscription(
-            Bool, "forwarding", self._receive_forwarding, _LATCHED
+        self._forwarding_subscription = (
+            None
+            if self._voxels
+            else self.create_subscription(Bool, "forwarding", self._receive_forwarding, _LATCHED)
         )
         self._worker = threading.Thread(
             target=self._worker_loop,
@@ -328,8 +485,19 @@ class PointCloudObserverBridge(Node):
         if (
             type(value) is not dict
             or value.get("schema_version") != POINTCLOUD_STATUS_SCHEMA
-            or value.get("expected_owner_id") != self._owner_id
+            # The status names the point-cloud owner; the occupancy owner is
+            # checked by the ingress on every packet.
+            or (not self._voxels and value.get("expected_owner_id") != self._owner_id)
             or type(value.get("demand_active")) is not bool
+            or type(value.get("points_demand_active")) is not bool
+            or type(value.get("voxels_demand_active")) is not bool
+            or not (
+                value.get("points_rate_hz") is None
+                or (
+                    type(value.get("points_rate_hz")) in (int, float)
+                    and 0.0 < value["points_rate_hz"] <= 1_000.0
+                )
+            )
         ):
             raise RuntimeError("point-cloud demand response is invalid")
         return value
@@ -349,11 +517,58 @@ class PointCloudObserverBridge(Node):
         self._watching_publisher.publish(Bool(data=False))
         self.get_logger().info("point-cloud demand detached")
 
+    def _drive_switch(self) -> None:
+        """Ask the driver for its cloud while attached, never otherwise; one
+        request in flight, repeated until the driver confirms the state."""
+        if self._switch is None:
+            return
+        client, name = self._switch
+        wanted = self._subscription is not None
+        now_ns = time.monotonic_ns()
+        future = self._switch_future
+        if future is not None:
+            if not future.done():
+                if now_ns - self._switch_at_ns < _SWITCH_SILENCE_NS:
+                    return
+                future = None  # the driver went away: ask again once it is back
+            self._switch_future = None
+            if future is not None:
+                try:
+                    results = future.result().results
+                    confirmed = len(results) == 1 and results[0].successful
+                except Exception:
+                    confirmed = False
+                if confirmed:
+                    self._switch_confirmed = self._switch_requested
+                    self._switch_at_ns = now_ns
+                    self._switch_refusals = 0
+                else:
+                    self._switch_refusals += 1
+                    if self._switch_refusals == 1 or self._switch_refusals % 20 == 0:
+                        self.get_logger().warning(f"point-cloud switch {name} was refused")
+        if (
+            wanted
+            and self._switch_confirmed is True
+            and now_ns - max(self._switch_at_ns, self._last_cloud_ns) > _SWITCH_SILENCE_NS
+        ):
+            self._switch_confirmed = None  # on, yet no cloud: assert it again
+            self._switch_at_ns = now_ns
+        if self._switch_confirmed == wanted or not client.services_are_ready():
+            return
+        self._switch_requested = wanted
+        self._switch_at_ns = now_ns
+        self._switch_future = client.set_parameters([Parameter(name, value=wanted)])
+
     def _poll_demand(self) -> None:
+        self._drive_switch()
         if not self._forwarding:
             return
         try:
-            demanded = self._read_status()["demand_active"] is True
+            demanded, self._period_s = demand_from_status(
+                self._read_status(),
+                voxels=self._voxels,
+                minimum_period_s=self._minimum_period_s,
+            )
         except Exception as error:
             self._http_failures += 1
             demanded = False
@@ -382,11 +597,13 @@ class PointCloudObserverBridge(Node):
             )
         elif not demanded:
             self._detach()
+        self._drive_switch()
 
     def _receive_cloud(self, message: PointCloud2) -> None:
         self._received_publisher.publish(message.header)
         now_ns = time.monotonic_ns()
-        minimum_ns = int(self._minimum_period_s * 1_000_000_000)
+        self._last_cloud_ns = now_ns
+        minimum_ns = int(self._period_s * 1_000_000_000)
         if now_ns - self._last_admitted_ns < minimum_ns:
             return
         self._last_admitted_ns = now_ns
@@ -439,11 +656,19 @@ class PointCloudObserverBridge(Node):
                 continue
             message, stream_generation = pending
             try:
-                points, colors = pointcloud2_samples(
-                    message,
-                    expected_frame_id=self._source_frame,
-                    max_points=self._max_points,
-                )
+                if self._voxels:
+                    centres = occupancy_voxel_centres(
+                        message,
+                        expected_frame_id=self._source_frame,
+                        resolution_m=self._resolution_m,
+                        max_voxels=self._max_points,
+                    )
+                else:
+                    points, colors = pointcloud2_samples(
+                        message,
+                        expected_frame_id=self._source_frame,
+                        max_points=self._max_points,
+                    )
                 with self._condition:
                     if stream_generation != self._stream_generation:
                         continue
@@ -455,17 +680,35 @@ class PointCloudObserverBridge(Node):
                     int(message.header.stamp.sec) * 1_000_000_000
                     + int(message.header.stamp.nanosec)
                 )
-                packet = encode_pointcloud_observation(
-                    owner_id=self._owner_id,
-                    owner_epoch=self._owner_epoch,
-                    cell_id=self._cell_id,
-                    stream_generation=stream_generation,
-                    sequence=sequence,
-                    timestamp_ns=timestamp_ns,
-                    points=points,
-                    colors_rgb8=colors,
-                    max_points=self._max_points,
-                )
+                if self._voxels:
+                    content = (bytes(message.data), timestamp_ns)
+                    if content != self._last_map:
+                        self._last_map = content
+                        self._map_revision += 1
+                    packet = encode_occupancy_voxels(
+                        owner_id=self._owner_id,
+                        owner_epoch=self._owner_epoch,
+                        cell_id=self._cell_id,
+                        stream_generation=stream_generation,
+                        sequence=sequence,
+                        timestamp_ns=timestamp_ns,
+                        centres=centres,
+                        resolution_m=self._resolution_m,
+                        map_revision=self._map_revision,
+                        max_voxels=self._max_points,
+                    )
+                else:
+                    packet = encode_pointcloud_observation(
+                        owner_id=self._owner_id,
+                        owner_epoch=self._owner_epoch,
+                        cell_id=self._cell_id,
+                        stream_generation=stream_generation,
+                        sequence=sequence,
+                        timestamp_ns=timestamp_ns,
+                        points=points,
+                        colors_rgb8=colors,
+                        max_points=self._max_points,
+                    )
                 with self._condition:
                     if stream_generation != self._stream_generation:
                         continue
@@ -485,6 +728,10 @@ class PointCloudObserverBridge(Node):
         if self._subscription is not None:
             self.destroy_subscription(self._subscription)
             self._subscription = None
+        if self._switch is not None and self._switch_confirmed is not False:
+            # Best effort: the next bridge turns the switch off at its start.
+            client, name = self._switch
+            client.set_parameters([Parameter(name, value=False)])
         with self._condition:
             self._stopping = True
             self._pending = None

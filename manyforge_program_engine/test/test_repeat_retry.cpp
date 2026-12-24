@@ -142,10 +142,16 @@ TEST(RepeatRetry, ACountIsFixedOrResolvedPerAttemptNeverDefaulted) {
     auto refused = engine.loop.OpenRun(std::move(setup));
     ASSERT_TRUE(std::holds_alternative<TypedError>(refused));
     const auto &error = std::get<TypedError>(refused);
-    EXPECT_EQ(error.code, "program_capture_resolution_failed");
-    EXPECT_EQ(error.message,
-              std::string(CompositeParameter(kind)) +
-                  " is either fixed or resolved per attempt");
+    EXPECT_EQ(error.code(), "program_capture_resolution_failed");
+    EXPECT_EQ(error.reason(), std::optional<ErrorReason>(ErrorReason::parameter_resolver_missing));
+    const auto *details = error.error().details_as_program_node();
+    ASSERT_NE(details, nullptr);
+    ASSERT_NE(details->problem(), nullptr);
+    EXPECT_EQ(details->problem()->path()->string_view(), CompositeParameter(kind));
+    EXPECT_EQ(details->problem()->problem(), manyforge::link::ProblemKind::missing);
+    ASSERT_NE(details->node_instance_id(), nullptr);
+    ASSERT_NE(details->node_instance_id()->value(), nullptr);
+    EXPECT_EQ(details->node_instance_id()->value()->string_view(), "loop");
   }
   // Fixed counts outside -1 and 1 to 1,000,000 are refused too.
   for (const std::int64_t count : {-2LL, 0LL, 1'000'001LL}) {
@@ -190,10 +196,21 @@ TEST(RepeatRetry, AnInvalidResolvedCountFailsTheLoopBeforeItsChild) {
   EXPECT_EQ(run.tree_end(), TreeEnd::kFailed);
   EXPECT_TRUE(engine.journal.empty());
   ASSERT_EQ(observer.composite_failures.size(), 1U);
-  EXPECT_EQ(observer.composite_failures[0].second.code, "node_input_unavailable");
-  EXPECT_EQ(observer.composite_failures[0].second.message,
-            "invalid input num_cycles from program_parameter 'loops': "
-            "num_cycles must be -1 or in [1, 1000000]");
+  EXPECT_EQ(observer.composite_failures[0].second.code(), "node_input_unavailable");
+  const auto *details = observer.composite_failures[0].second.error().details_as_program_node();
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->input_problem(), manyforge::link::ErrorDetailsProgramNodeInputProblem::invalid);
+  ASSERT_NE(details->path(), nullptr);
+  ASSERT_NE(details->path()->value(), nullptr);
+  EXPECT_EQ(details->path()->value()->string_view(), "num_cycles");
+  ASSERT_NE(details->source_kind(), nullptr);
+  EXPECT_EQ(details->source_kind()->string_view(), "program_parameter");
+  ASSERT_NE(details->source_reference(), nullptr);
+  ASSERT_NE(details->source_reference()->value(), nullptr);
+  EXPECT_EQ(details->source_reference()->value()->string_view(), "loops");
+  ASSERT_NE(details->problem(), nullptr);
+  EXPECT_EQ(details->problem()->path()->string_view(), "num_cycles");
+  EXPECT_EQ(details->problem()->problem(), manyforge::link::ProblemKind::out_of_range);
 }
 
 // test_attempt_numbers_count_from_one_per_run_without_identity_history

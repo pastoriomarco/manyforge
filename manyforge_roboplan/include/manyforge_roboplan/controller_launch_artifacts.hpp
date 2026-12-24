@@ -31,11 +31,27 @@ public:
   using std::invalid_argument::invalid_argument;
 };
 
-/// The host's fixed controller manager of one controllable component.
+/// The ROS namespace of one controllable component's controller launch.
 [[nodiscard]] std::string
 controller_runtime_namespace(std::string_view controllable_component_id);
+/// The configured name of a component's controller manager: the generated
+/// controllers file names its block `<namespace>/controller_manager`. Each
+/// start runs it as `controller_manager_occurrence_name`.
 inline constexpr std::string_view kControllerManagerNodeName =
     "controller_manager";
+/// The node name of a component's `generation`th started controller manager
+/// (from 1) in this execution host: `controller_manager_g<generation>`. A
+/// manager that ended without a clean goodbye stays visible on the ROS graph
+/// until its DDS lease expires; the next start never shares its name.
+[[nodiscard]] std::string controller_manager_occurrence_name(std::uint64_t generation);
+/// Write the controllers file of one started occurrence to `path`:
+/// `controllers_yaml` (the generated file) with its manager block
+/// `<runtime_namespace>/controller_manager:` named
+/// `<runtime_namespace>/<manager_node_name>:`.
+void write_started_controllers(const std::filesystem::path &path,
+                               std::string_view controllers_yaml,
+                               std::string_view runtime_namespace,
+                               std::string_view manager_node_name);
 /// The generated `<ros2_control name>`: one hardware component per
 /// component, in the component's own controller manager.
 inline constexpr std::string_view kHardwareComponentName = "manyforge_hardware";
@@ -47,6 +63,10 @@ struct ControllerLaneRates final {
   double controller_update_rate_hz{};
   double state_publish_rate_hz{};
   double action_monitor_rate_hz{};
+  /// JTC `allow_trajectory_replacement` (stock default true since 6.10):
+  /// a goal arriving during motion is blended in and re-anchored at its
+  /// install cycle, so its reported cursor does not count from its stamp.
+  bool replacement_reanchors{true};
 };
 
 /// The cadence of a controllers file; absent when it has no arm controller.
@@ -116,9 +136,8 @@ struct LaunchInstance final {
   /// none); the hardware is left as the contribution starts it. Its frames
   /// stay off the cell's TF (`publish_tf:=false`): the arm is not in the cell.
   bool arm_deactivated{};
-  /// A tool's commanded model-backed gripper joint and its projected
-  /// position (seeds the hardware when present).
-  std::optional<MockGripperBinding> gripper;
+  /// A tool's commanded joints and projected positions in target order.
+  std::vector<MockGripperBinding> grippers;
   /// The Deployment's initial joint positions, paired with the arm joints;
   /// they seed the hardware state. Empty for hardware that reports measured
   /// state.
@@ -157,7 +176,13 @@ struct ControllerLaunchArtifacts final {
   std::string controller_profile;
   std::filesystem::path directory;
   std::filesystem::path robot_description_file;
+  /// The generated controllers (manager under its configured name): the
+  /// launch identity's bytes, never run as written.
   std::filesystem::path controllers_file;
+  /// What the launch runs (`controllers_file:=`): written at each start from
+  /// `controllers_yaml` with the manager under its started name
+  /// (`write_started_controllers`). Empty without a controller manager.
+  std::filesystem::path started_controllers_file;
   /// Lowercase `sha256:<hex>` of the exact written bytes.
   std::string robot_description_sha256;
   std::string controllers_sha256;
@@ -168,9 +193,10 @@ struct ControllerLaunchArtifacts final {
   /// A robot's arm controller; empty for a tool and for a robot controller's process
   /// with its arm deactivated.
   std::string arm_controller_name;
-  /// A tool's gripper controller.
-  std::optional<std::string> gripper_controller_name;
+  /// A tool's controllers in commanded target order.
+  std::vector<std::string> gripper_controller_names;
   std::optional<ControllerLaneRates> rates;
+  double gripper_feedback_rate_hz{};
   /// The arm controller's claimed command interfaces, as written.
   std::vector<std::string> arm_command_interfaces;
   std::string frame_prefix;
@@ -178,7 +204,8 @@ struct ControllerLaunchArtifacts final {
   /// With driver parameters: its path and the `sha256:<hex>` of its bytes.
   std::filesystem::path driver_parameters_file;
   std::string driver_parameters_sha256;
-  /// `ros2_control.launch.py` arguments (`name:=value`).
+  /// `ros2_control.launch.py` arguments (`name:=value`) but the manager's
+  /// started name (`controller_manager_name:=`), added at each start.
   std::vector<std::string> launch_arguments;
 };
 

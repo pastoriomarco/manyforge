@@ -4,17 +4,12 @@
 #include <manyforge_core/types/motion_interrupt.hpp>
 #include <manyforge_core/types/timeouts.hpp>
 #include <limits>
-#include <map>
 #include <string>
 
 namespace manyforge::core {
 namespace {
 
-ErrorDTO invalid(std::string reason, std::string message,
-                 std::map<std::string, std::string> details = {}) {
-  details.emplace("reason", std::move(reason));
-  return {"invalid_request", std::move(message), std::move(details)};
-}
+ErrorDTO invalid(const ErrorReason reason) { return MakeError(ErrorCode::kInvalidRequest, reason); }
 
 }  // namespace
 
@@ -46,14 +41,10 @@ Duration controlled_stage_watchdog_ns(const Duration controlled_deadline_ns) {
 
 Result<std::int64_t> authored_stop_duration_ns(const double seconds) {
   if (!std::isfinite(seconds) || seconds <= 0 || seconds > kMaxControlledStopDecelerationTimeS)
-    return Result<std::int64_t>::Err(
-        invalid("stop_profile_duration_out_of_range",
-                "Controlled Stop duration is outside its qualified range"));
+    return Result<std::int64_t>::Err(invalid(ErrorReason::stop_profile_duration_out_of_range));
   const auto duration = std::llround(seconds * 1'000'000'000.0);
   if (duration <= 0)
-    return Result<std::int64_t>::Err(
-        invalid("stop_profile_duration_out_of_range",
-                "Controlled Stop duration must round to at least one nanosecond"));
+    return Result<std::int64_t>::Err(invalid(ErrorReason::stop_profile_duration_out_of_range));
   return Result<std::int64_t>::Ok(duration);
 }
 

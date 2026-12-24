@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <manyforge_core/types/cell_graph.hpp>
 #include <manyforge_core/types/strong_id.hpp>
 #include <optional>
@@ -92,6 +93,19 @@ enum class StopEvidenceObservationKind : std::uint8_t {
       return "registered";
   }
   return {};
+}
+
+[[nodiscard]] constexpr std::optional<StopContainmentCommandKind>
+parse_stop_containment_command_kind(std::string_view token) noexcept {
+  for (const auto kind : {StopContainmentCommandKind::kControllerGoalCancel,
+                          StopContainmentCommandKind::kMotionControlledStop,
+                          StopContainmentCommandKind::kCapabilityCommandCancel,
+                          StopContainmentCommandKind::kSafeOutputCommand,
+                          StopContainmentCommandKind::kLogicalCancel,
+                          StopContainmentCommandKind::kRegistered}) {
+    if (to_string(kind) == token) return kind;
+  }
+  return std::nullopt;
 }
 
 [[nodiscard]] constexpr std::string_view to_string(

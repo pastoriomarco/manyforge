@@ -19,4 +19,5 @@
 @import './surfaces/observability.css';
 @import './surfaces/assistant.css';
 @import './surfaces/reference.css';
+@import './surfaces/handeye.css';
 @import './components/motion-preview-dots.css';

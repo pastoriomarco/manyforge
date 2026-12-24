@@ -25,9 +25,11 @@
 #include <unistd.h>
 
 #include <rclcpp/rclcpp.hpp>
+#include <xarm_msgs/msg/robot_msg.hpp>
 
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/time/fake_clock.hpp>
+#include <manyforge_core/time/manual_scheduler.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <yaml-cpp/yaml.h>
 
@@ -95,7 +97,7 @@ struct Host final {
   /// A component's context on the real lane, with the robot controller's connection.
   [[nodiscard]] ComponentAdapterContext Context(const std::string &id, std::string role,
                                                 const std::string &row) const {
-    ComponentAdapterContext context{core::ControllableComponentId(id), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}};
+    ComponentAdapterContext context{core::ControllableComponentId(id), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, false, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
     context.lane = "real";
     context.row.adapter = "xarm";
     context.lane_row = content_identity::parse_canonical_json(row);
@@ -104,6 +106,7 @@ struct Host final {
     context.address = "192.0.2.1";
     context.node = node;
     context.clock = clock;
+    context.scheduler = scheduler;
     context.lane_adapter = lane;
     context.ros2_control = handle;
     context.lifecycle_command_timeout = std::chrono::seconds(10);
@@ -114,6 +117,7 @@ struct Host final {
 
   rclcpp::Node::SharedPtr node;
   std::shared_ptr<core::FakeClock> clock = std::make_shared<core::FakeClock>();
+  std::shared_ptr<core::ManualScheduler> scheduler = std::make_shared<core::ManualScheduler>();
   std::shared_ptr<StillLane> lane = std::make_shared<StillLane>();
   /// An unbound connection: the arm's hardware switch is refused typed.
   std::shared_ptr<roboplan_backend::RetainedRos2ControlRuntimeHandle> handle =
@@ -128,7 +132,7 @@ constexpr std::string_view kArmRow = R"({"adapter":"xarm","dof":6})";
 // context it can't use is refused as invalid adapter data.
 TEST(XArmAdapterFamily, LoadsFromTheIndexAndRefusesWhatItCantUse) {
   auto loaded = load_family();
-  ASSERT_TRUE(loaded.ok()) << loaded.error().message;
+  ASSERT_TRUE(loaded.ok()) << loaded.error().code;
   const auto *family = loaded.value().Find("xarm");
   ASSERT_NE(family, nullptr);
   EXPECT_NE(family->launch_contribution, nullptr);
@@ -147,7 +151,7 @@ TEST(XArmAdapterFamily, LoadsFromTheIndexAndRefusesWhatItCantUse) {
   auto owner_context = host.Context("lite6", "", R"({"adapter":"xarm"})");
   owner_context.robot_controller_owner = true;
   const auto owner = loaded.value().Make(owner_context);
-  ASSERT_TRUE(owner.ok()) << owner.error().message;
+  ASSERT_TRUE(owner.ok()) << owner.error().code;
   stranger.owner = owner.value().owner_handle;
   no_lane.owner = owner.value().owner_handle;
   no_connection.owner = owner.value().owner_handle;
@@ -162,12 +166,12 @@ TEST(XArmAdapterFamily, LoadsFromTheIndexAndRefusesWhatItCantUse) {
 // made on it.
 TEST(XArmAdapterFamily, MakesTheOwnerAndItsMembers) {
   auto loaded = load_family();
-  ASSERT_TRUE(loaded.ok()) << loaded.error().message;
+  ASSERT_TRUE(loaded.ok()) << loaded.error().code;
   Host host;
   auto owner_context = host.Context("lite6", "", R"({"adapter":"xarm"})");
   owner_context.robot_controller_owner = true;
   const auto owner = loaded.value().Make(owner_context);
-  ASSERT_TRUE(owner.ok()) << owner.error().message;
+  ASSERT_TRUE(owner.ok()) << owner.error().code;
   ASSERT_NE(owner.value().owner_handle, nullptr);
   EXPECT_FALSE(owner.value().tool_context.has_value());
   EXPECT_EQ(owner.value().component->capabilities(),
@@ -177,7 +181,7 @@ TEST(XArmAdapterFamily, MakesTheOwnerAndItsMembers) {
   auto arm_context = host.Context("lite6_robot", "arm", std::string(kArmRow));
   arm_context.owner = owner.value().owner_handle;
   const auto arm = loaded.value().Make(arm_context);
-  ASSERT_TRUE(arm.ok()) << arm.error().message;
+  ASSERT_TRUE(arm.ok()) << arm.error().code;
   EXPECT_TRUE(arm.value().tool_context.has_value());
   ASSERT_TRUE(arm.value().display_joints.has_value());
   EXPECT_EQ(arm.value().display_joints->topic, "/lite6/xarm/joint_states");
@@ -191,14 +195,57 @@ TEST(XArmAdapterFamily, MakesTheOwnerAndItsMembers) {
   io_context.restart_driver = nullptr;
   io_context.owner = owner.value().owner_handle;
   const auto io = loaded.value().Make(io_context);
-  ASSERT_TRUE(io.ok()) << io.error().message;
+  ASSERT_TRUE(io.ok()) << io.error().code;
   EXPECT_NE(dynamic_cast<roboplan_backend::IIoOutputWriter *>(io.value().component.get()),
             nullptr);
 }
 
+// OD-111, OD-499 (51) (g): a `robot_states` report's callback takes no lock;
+// it only posts the arm's readiness wake, which the arm runs on the host
+// scheduler's controller-command lane with the latest report.
+TEST(XArmAdapterFamily, ARobotStatesReportReachesTheArmOnTheHostScheduler) {
+  auto loaded = load_family();
+  ASSERT_TRUE(loaded.ok()) << loaded.error().code;
+  Host host;
+  auto owner_context = host.Context("lite6", "", R"({"adapter":"xarm"})");
+  owner_context.robot_controller_owner = true;
+  const auto owner = loaded.value().Make(owner_context);
+  ASSERT_TRUE(owner.ok()) << owner.error().code;
+  auto arm_context = host.Context("lite6_robot", "arm", std::string(kArmRow));
+  arm_context.owner = owner.value().owner_handle;
+  const auto arm = loaded.value().Make(arm_context);
+  ASSERT_TRUE(arm.ok()) << arm.error().code;
+  const auto lane = core::SchedulerPriority::ControllerCommand;
+  const auto before = host.scheduler->pending_count(lane);
+  auto publisher = host.node->create_publisher<xarm_msgs::msg::RobotMsg>(
+      "/lite6/xarm/robot_states", rclcpp::QoS(1));
+  xarm_msgs::msg::RobotMsg report;
+  report.err = 0;
+  report.state = 4;  // not ready: the arm's rule runs (its hardware is off)
+  report.mode = 1;
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(host.node);
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (host.scheduler->pending_count(lane) == before &&
+         std::chrono::steady_clock::now() < until) {
+    publisher->publish(report);
+    executor.spin_some(std::chrono::milliseconds(10));
+  }
+  // Posted, not run in the callback; further reports merge into it.
+  ASSERT_EQ(host.scheduler->pending_count(lane), before + 1U);
+  for (int nth = 0; nth < 3; ++nth) {
+    publisher->publish(report);
+    executor.spin_some(std::chrono::milliseconds(10));
+  }
+  EXPECT_EQ(host.scheduler->pending_count(lane), before + 1U);
+  host.scheduler->advance_to(host.clock->now(), lane);
+  EXPECT_LE(host.scheduler->pending_count(lane), before);
+  executor.remove_node(host.node);
+}
+
 TEST(XArmAdapterFamily, OwnerBackedFamilyRetiresAfterForeignRelease) {
   auto loaded = load_family();
-  ASSERT_TRUE(loaded.ok()) << loaded.error().message;
+  ASSERT_TRUE(loaded.ok()) << loaded.error().code;
   Host host;
   auto transport = ros2_control_execution::Ros2TransportResources::create(
       "xarm_family_owner_test", "/manyforge", 1U);
@@ -208,7 +255,7 @@ TEST(XArmAdapterFamily, OwnerBackedFamilyRetiresAfterForeignRelease) {
   context.node = transport->node();
   context.ros_entity_owner = transport;
   auto made = loaded.value().Make(context);
-  ASSERT_TRUE(made.ok()) << made.error().message;
+  ASSERT_TRUE(made.ok()) << made.error().code;
   auto component = std::move(made.value().component);
   auto handle = std::move(made.value().owner_handle);
   std::thread foreign([component = std::move(component), handle = std::move(handle)]() mutable {
@@ -228,7 +275,7 @@ TEST(XArmAdapterFamily, OwnerBackedFamilyRetiresAfterForeignRelease) {
 TEST(XArmAdapterFamily, FaultedOwnerRefusesEntityCreation) {
   using namespace std::chrono_literals;
   auto loaded = load_family();
-  ASSERT_TRUE(loaded.ok()) << loaded.error().message;
+  ASSERT_TRUE(loaded.ok()) << loaded.error().code;
   Host host;
   std::promise<void> observed;
   auto reported = observed.get_future();
@@ -254,7 +301,7 @@ TEST(XArmAdapterFamily, FaultedOwnerRefusesEntityCreation) {
 
 TEST(XArmAdapterFamily, SharedRebindRetainsOwnerAndMemberAdapters) {
   auto loaded = load_family();
-  ASSERT_TRUE(loaded.ok()) << loaded.error().message;
+  ASSERT_TRUE(loaded.ok()) << loaded.error().code;
   Host host;
   auto old_owner = ros2_control_execution::Ros2TransportResources::create(
       "xarm_rebind_old", "/manyforge", 1U);
@@ -267,7 +314,7 @@ TEST(XArmAdapterFamily, SharedRebindRetainsOwnerAndMemberAdapters) {
   owner_context.node = old_owner->node();
   owner_context.ros_entity_owner = old_owner;
   auto made = loaded.value().Make(owner_context);
-  ASSERT_TRUE(made.ok()) << made.error().message;
+  ASSERT_TRUE(made.ok()) << made.error().code;
   auto member_context = host.Context(
       "lite6_robot_controller_io", "controller_io",
       R"({"adapter":"xarm","bank":"controller","inputs":["CI0"],"outputs":["CO0"]})");
@@ -275,7 +322,7 @@ TEST(XArmAdapterFamily, SharedRebindRetainsOwnerAndMemberAdapters) {
   member_context.node = old_owner->node();
   member_context.ros_entity_owner = old_owner;
   auto member = loaded.value().Make(member_context);
-  ASSERT_TRUE(member.ok()) << member.error().message;
+  ASSERT_TRUE(member.ok()) << member.error().code;
   auto consumer = made.value().ros_transport_consumer;
   ASSERT_TRUE(consumer);
   EXPECT_EQ(consumer, member.value().ros_transport_consumer);
@@ -324,22 +371,22 @@ TEST(XArmAdapterFamily, EveryRealModelRowBuildsTheRealLaneGates) {
 // unbound connection Disable fails typed after the controller switch.
 TEST(XArmAdapterFamily, TheArmsHardwareSwitchUsesItsConnection) {
   auto loaded = load_family();
-  ASSERT_TRUE(loaded.ok()) << loaded.error().message;
+  ASSERT_TRUE(loaded.ok()) << loaded.error().code;
   Host host;
   auto owner_context = host.Context("lite6", "", R"({"adapter":"xarm"})");
   owner_context.robot_controller_owner = true;
   const auto owner = loaded.value().Make(owner_context);
-  ASSERT_TRUE(owner.ok()) << owner.error().message;
+  ASSERT_TRUE(owner.ok()) << owner.error().code;
   auto arm_context = host.Context("lite6_robot", "arm", std::string(kArmRow));
   arm_context.owner = owner.value().owner_handle;
   const auto arm = loaded.value().Make(arm_context);
-  ASSERT_TRUE(arm.ok()) << arm.error().message;
+  ASSERT_TRUE(arm.ok()) << arm.error().code;
   const auto disabled = arm.value().component->Run(core::ComponentAction::kDisable, {});
   EXPECT_EQ(disabled.outcome, core::ActionOutcome::kFailed);
   ASSERT_TRUE(disabled.error.has_value());
   // The connection's typed refusal (reason ros2_control_arm_unbound).
   EXPECT_EQ(disabled.error->code, "component_action_refused");
-  EXPECT_EQ(disabled.error->message, "no arm controller is bound");
+  EXPECT_EQ(disabled.error->reason, core::ErrorReason::ros2_control_arm_unbound);
 }
 
 }  // namespace

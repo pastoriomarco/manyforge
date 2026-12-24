@@ -102,7 +102,7 @@ async function mount(
     workspace: {
       draft: {
         document: {
-          api_version: 'manyforge.deployment_intent.v3',
+          api_version: 'manyforge.deployment_intent.v4',
           components,
           attachments: [],
           policies: { scene_pose_sources: links },

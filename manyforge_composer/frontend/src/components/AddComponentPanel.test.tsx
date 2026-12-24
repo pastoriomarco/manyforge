@@ -143,7 +143,7 @@ const catalog: ComponentCatalog = {
 afterEach(() => vi.unstubAllGlobals());
 
 async function mount(components: JsonValue[], {
-  apiVersion = 'manyforge.deployment_intent.v3',
+  apiVersion = 'manyforge.deployment_intent.v4',
   attachments = [] as JsonValue[],
 } = {}) {
   const document = {

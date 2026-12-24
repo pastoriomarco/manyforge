@@ -6,7 +6,7 @@
 #include <manyforge_content_identity/content_identity.hpp>
 #include <map>
 #include <set>
-#include <stdexcept>
+#include <manyforge_core/types/typed_error.hpp>
 #include <tuple>
 #include <type_traits>
 
@@ -17,8 +17,10 @@ using Value = CanonicalValue;
 using Object = Value::Object;
 using Array = Value::Array;
 
-[[noreturn]] void fail(const char *reason) {
-  throw std::invalid_argument(reason);
+/// A derivation refusal of this file: `invalid_request` with its reason
+/// (OD-516 (3.1), OD-518 D1); the token carries the meaning, not text.
+[[noreturn]] void fail(const core::ErrorReason reason) {
+  throw core::TypedError(core::MakeError("invalid_request", reason));
 }
 
 Value json_value(const core::JsonValueDTO &value) {
@@ -48,7 +50,7 @@ const core::RuntimeUnitDTO &unit_for(const core::CellGraphDTO &graph,
       graph.runtime_units.begin(), graph.runtime_units.end(),
       [&](const auto &unit) { return unit.runtime_unit_id == id; });
   if (found == graph.runtime_units.end())
-    fail("io_provider_runtime_missing");
+    fail(core::ErrorReason::io_provider_runtime_missing);
   return *found;
 }
 
@@ -59,11 +61,11 @@ Array member_rows(const core::CellGraphDTO &graph,
   const auto &config = unit_for(graph, unit).configuration;
   const auto rows = config.find("io_signals");
   if (rows == config.end())
-    fail("io_provider_signal_membership_missing");
+    fail(core::ErrorReason::io_provider_signal_membership_missing);
   const auto *array =
       std::get_if<core::JsonValueDTO::Array>(&rows->second.value);
   if (!array)
-    fail("io_provider_signal_membership_invalid");
+    fail(core::ErrorReason::io_provider_signal_membership_invalid);
   Array selected;
   for (const auto &row : *array) {
     const auto value = json_value(row);
@@ -74,7 +76,7 @@ Array member_rows(const core::CellGraphDTO &graph,
       selected.push_back(value);
   }
   if (selected.size() != names.size())
-    fail("io_provider_signal_membership_invalid");
+    fail(core::ErrorReason::io_provider_signal_membership_invalid);
   std::sort(selected.begin(), selected.end(), [](const auto &a, const auto &b) {
     return a.find_object_member("signal_name")->as_string() <
            b.find_object_member("signal_name")->as_string();
@@ -123,7 +125,7 @@ Owner signal_owner(const core::CellGraphDTO &graph,
                   binding.capability_id.value() != "io.gpio.wait_for_input"))
       continue;
     if (!ValidateNonCoordinateProviderTarget(graph, binding).ok())
-      fail("io_provider_target_unqualified");
+      fail(core::ErrorReason::io_provider_target_unqualified);
     const auto manifest = std::find_if(
         manifests.begin(), manifests.end(), [&](const auto &value) {
           return value.value().provider_manifest_id ==
@@ -144,10 +146,10 @@ Owner signal_owner(const core::CellGraphDTO &graph,
                                    offer.required_endpoint_role_ids.end(),
                                    core::EndpointRoleId("io_signal_service"));
                       })))
-      fail("io_provider_manifest_offer_mismatch");
+      fail(core::ErrorReason::io_provider_manifest_offer_mismatch);
     if (structural_only && binding.provider_manifest_id.value() !=
                                kIoProviderManifestId)
-      fail("io_provider_manifest_offer_mismatch");
+      fail(core::ErrorReason::io_provider_manifest_offer_mismatch);
     for (const auto &endpoint : binding.endpoint_bindings) {
       if (endpoint.endpoint_role_id.value() != "io_signal_service")
         continue;
@@ -155,7 +157,7 @@ Owner signal_owner(const core::CellGraphDTO &graph,
       if (endpoint.source_kind !=
               core::CapabilityEndpointSourceKind::kRuntimeUnit ||
           !unit || *unit != signal.runtime_unit_id)
-        fail("io_provider_endpoint_owner_mismatch");
+        fail(core::ErrorReason::io_provider_endpoint_owner_mismatch);
       const auto &runtime = unit_for(graph, *unit);
       const auto profile = std::find_if(
           profiles.begin(), profiles.end(), [&](const auto &value) {
@@ -168,17 +170,17 @@ Owner signal_owner(const core::CellGraphDTO &graph,
           !std::binary_search(profile->value().source_endpoint_role_ids.begin(),
                               profile->value().source_endpoint_role_ids.end(),
                               endpoint.source_endpoint_role_id))
-        fail("io_provider_endpoint_unqualified");
+        fail(core::ErrorReason::io_provider_endpoint_unqualified);
       Owner candidate{
           binding.provider_instance_id, binding.provider_manifest_id,
           binding.provider_manifest_revision, endpoint.source_endpoint_role_id};
       if (owner && *owner != candidate)
-        fail("io_provider_ownership_ambiguous");
+        fail(core::ErrorReason::io_provider_ownership_ambiguous);
       owner = std::move(candidate);
     }
   }
   if (!owner)
-    fail("io_provider_ownership_missing");
+    fail(core::ErrorReason::io_provider_ownership_missing);
   return *owner;
 }
 
@@ -187,7 +189,7 @@ Owner signal_owner(const core::CellGraphDTO &graph,
 CanonicalValue IoProviderDomainRecord(const core::ControlDomainDTO &domain) {
   const auto *provider = domain.provider();
   if (!provider)
-    fail("io_provider_domain_kind_invalid");
+    fail(core::ErrorReason::io_provider_domain_kind_invalid);
   Array units;
   for (const auto &unit : domain.runtime_unit_ids)
     units.emplace_back(unit.value());
@@ -232,22 +234,33 @@ namespace {
 struct ModelFreeDomainKind final {
   std::string_view capability_id;
   std::string_view manifest_id;
-  /// Typed refusal prefix and domain id prefix.
+  /// The domain id prefix.
   std::string_view kind;
   std::string_view configuration_domain;
   std::string_view configuration_api;
+  /// The refusal each derivation defect of this family produces.
+  core::ErrorReason target_unqualified;
+  core::ErrorReason manifest_offer_mismatch;
+  core::ErrorReason ownership_ambiguous;
+  core::ErrorReason ownership_missing;
+  core::ErrorReason domain_invalid;
 };
 constexpr ModelFreeDomainKind kPoseSourceDomainKind{
     "scene.pose.observe", kPoseSourceProviderManifestId, "pose_source",
-    "pose-source-configuration", "manyforge.pose_source_configuration.v1"};
+    "pose-source-configuration", "manyforge.pose_source_configuration.v1",
+    core::ErrorReason::pose_source_target_unqualified,
+    core::ErrorReason::pose_source_manifest_offer_mismatch,
+    core::ErrorReason::pose_source_ownership_ambiguous,
+    core::ErrorReason::pose_source_ownership_missing,
+    core::ErrorReason::pose_source_domain_invalid};
 constexpr ModelFreeDomainKind kAiModelDomainKind{
     kAiModelCapabilityId, kAiModelProviderManifestId, "ai_model",
-    "ai-model-configuration", "manyforge.ai_model_configuration.v1"};
-
-[[noreturn]] void refuse(const ModelFreeDomainKind &kind,
-                         std::string_view reason) {
-  throw std::invalid_argument(std::string(kind.kind) + std::string(reason));
-}
+    "ai-model-configuration", "manyforge.ai_model_configuration.v1",
+    core::ErrorReason::ai_model_target_unqualified,
+    core::ErrorReason::ai_model_manifest_offer_mismatch,
+    core::ErrorReason::ai_model_ownership_ambiguous,
+    core::ErrorReason::ai_model_ownership_missing,
+    core::ErrorReason::ai_model_domain_invalid};
 
 struct ModelFreeSource final {
   core::RuntimeUnitId runtime_unit_id;
@@ -278,7 +291,7 @@ static void derive_model_free_domains(
           binding.capability_id.value() != kind.capability_id)
         continue;
       if (!ValidateNonCoordinateProviderTarget(graph, binding).ok())
-        refuse(kind, "_target_unqualified");
+        fail(kind.target_unqualified);
       const auto manifest = std::find_if(
           manifests.begin(), manifests.end(), [&](const auto &value) {
             return value.value().provider_manifest_id ==
@@ -297,16 +310,16 @@ static void derive_model_free_domains(
                                   offer.capability_definition_revision ==
                                       binding.capability_definition_revision;
                          }))))
-        refuse(kind, "_manifest_offer_mismatch");
+        fail(kind.manifest_offer_mismatch);
       Owner candidate{binding.provider_instance_id, binding.provider_manifest_id,
                       binding.provider_manifest_revision,
                       core::EndpointRoleId("ros2_control_execution_status")};
       if (owner && *owner != candidate)
-        refuse(kind, "_ownership_ambiguous");
+        fail(kind.ownership_ambiguous);
       owner = std::move(candidate);
     }
     if (!owner)
-      refuse(kind, "_ownership_missing");
+      fail(kind.ownership_missing);
     const auto identity = content_identity::sha256_digest(canonical_json(
         Value(Object{{"runtime_unit_id", Value(source.runtime_unit_id.value())},
                      {"provider_instance_id",
@@ -326,7 +339,7 @@ static void derive_model_free_domains(
         source.stream_ids,
         kModelFreeLifecycleCommandTimeoutNs};
     if (!provider.locally_valid())
-      refuse(kind, "_domain_invalid");
+      fail(kind.domain_invalid);
     core::ControlDomainDTO domain{
         id,
         core::ControlDomainRevision("sha256:" + std::string(64, '0')),
@@ -351,7 +364,7 @@ static void derive_pose_source_and_ai_model_domains(
     IoProviderDomainDerivation &result) {
   const auto poses = ResolveRetainedPoseSources(graph);
   if (!poses.ok())
-    throw std::invalid_argument(poses.error().details.at("reason"));
+    throw core::TypedError(poses.error());
   std::vector<ModelFreeSource> pose_rows;
   for (const auto &source : poses.value())
     pose_rows.push_back({source.runtime_unit_id,
@@ -361,7 +374,7 @@ static void derive_pose_source_and_ai_model_domains(
                             kPoseSourceDomainKind, pose_rows, result);
   const auto models = ResolveRetainedAiModels(graph);
   if (!models.ok())
-    throw std::invalid_argument(models.error().details.at("reason"));
+    throw core::TypedError(models.error());
   std::vector<ModelFreeSource> model_rows;
   for (const auto &model : models.value())
     model_rows.push_back(
@@ -397,7 +410,7 @@ derive_domains(const core::CellGraphDTO &graph,
                .emplace(manifest.value().provider_manifest_id,
                         manifest.value().provider_manifest_revision)
                .second)
-        fail("io_provider_manifest_ambiguous");
+        fail(core::ErrorReason::io_provider_manifest_ambiguous);
     std::set<std::pair<core::RuntimeProfileId, core::RuntimeProfileRevision>>
         profile_keys;
     for (const auto &profile : profiles)
@@ -405,7 +418,7 @@ derive_domains(const core::CellGraphDTO &graph,
                .emplace(profile.value().runtime_profile_id,
                         profile.value().runtime_profile_revision)
                .second)
-        fail("io_provider_runtime_profile_ambiguous");
+        fail(core::ErrorReason::io_provider_runtime_profile_ambiguous);
     struct Group final {
       Owner owner;
       core::ControllableComponentId component;
@@ -431,7 +444,7 @@ derive_domains(const core::CellGraphDTO &graph,
                         return binding.controllable_component_id ==
                                signal.descriptor.signal_id.controllable_component_id;
                       }))
-        fail("io_ros_connection_component_has_controller_binding");
+        fail(core::ErrorReason::io_ros_connection_component_has_controller_binding);
       auto owner = signal_owner(graph, signal, bindings, profiles, manifests,
                                 structural_only);
       const auto key = std::pair{signal.runtime_unit_id, owner.instance};
@@ -439,11 +452,11 @@ derive_domains(const core::CellGraphDTO &graph,
           key, Group{owner, signal.descriptor.signal_id.controllable_component_id, {}});
       if ((!inserted && entry->second.owner != owner) ||
           entry->second.component != signal.descriptor.signal_id.controllable_component_id)
-        fail("io_provider_component_ambiguous");
+        fail(core::ErrorReason::io_provider_component_ambiguous);
       entry->second.names.insert(signal.descriptor.signal_id.name);
     }
     if (groups.size() != devices.value().size())
-      fail("io_provider_device_policy_coverage_mismatch");
+      fail(core::ErrorReason::io_provider_device_policy_coverage_mismatch);
     derive_pose_source_and_ai_model_domains(graph, bindings, manifests,
                                             structural_only, result);
     for (const auto &[key, group] : groups) {
@@ -453,7 +466,7 @@ derive_domains(const core::CellGraphDTO &graph,
                    row.controllable_component_id == group.component;
           });
       if (device == devices.value().end())
-        fail("io_provider_device_policy_missing");
+        fail(core::ErrorReason::io_provider_device_policy_missing);
       const auto identity = content_identity::sha256_digest(canonical_json(
           Value(Object{{"runtime_unit_id", Value(key.first.value())},
                        {"provider_instance_id", Value(key.second.value())}})));
@@ -463,10 +476,10 @@ derive_domains(const core::CellGraphDTO &graph,
            Value(member_rows(graph, key.first, group.names, group.component))},
           {"lifecycle_command_timeout_ns",
            Value(static_cast<double>(device->lifecycle_command_timeout_ns))}};
-      if (device->output_source_ack_timeout_ns)
+      if (device->output_service_lost_after_ns)
         signal_configuration.emplace_back(
-            "output_source_ack_timeout_ns",
-            Value(std::to_string(*device->output_source_ack_timeout_ns)));
+            "output_service_lost_after_ns",
+            Value(std::to_string(*device->output_service_lost_after_ns)));
       core::ProviderControlDomainDTO provider{
           group.component,
           key.first,
@@ -479,7 +492,7 @@ derive_domains(const core::CellGraphDTO &graph,
           std::vector<std::string>(group.names.begin(), group.names.end()),
           device->lifecycle_command_timeout_ns};
       if (!provider.locally_valid())
-        fail("io_provider_domain_invalid");
+        fail(core::ErrorReason::io_provider_domain_invalid);
       core::ControlDomainDTO domain{
           id,
           core::ControlDomainRevision("sha256:" + std::string(64, '0')),
@@ -506,10 +519,10 @@ derive_domains(const core::CellGraphDTO &graph,
         result.signal_domains.begin(), result.signal_domains.end(),
         [](const auto &a, const auto &b) { return a.signal_id < b.signal_id; });
     return Result::Ok(std::move(result));
+  } catch (const core::TypedError &error) {
+    return Result::Err(error.error());
   } catch (const std::exception &error) {
-    return Result::Err({"invalid_request",
-                        "I/O provider-domain derivation failed",
-                        {{"reason", error.what()}}});
+    return Result::Err(core::CauseOf<link::ErrorDetailsInvalidRequestT>(error, "invalid_request", ""));
   }
 }
 
@@ -575,10 +588,8 @@ core::Result<void> ValidateIoProviderDomains(
   });
   if (actual != derived.value().provider_domains ||
       !lifecycle_binding_coverage(actual, bindings))
-    return core::Result<void>::Err(
-        {"invalid_request",
-         "Provider domains differ from actual ownership",
-         {{"reason", "io_provider_domain_projection_mismatch"}}});
+    return core::Result<void>::Err(core::MakeError(
+        "invalid_request", core::ErrorReason::io_provider_domain_projection_mismatch));
   return core::Result<void>::Ok();
 }
 
@@ -598,10 +609,8 @@ core::Result<void> ValidateIoProviderDomainProjection(
   });
   if (actual != derived.value().provider_domains ||
       !lifecycle_binding_coverage(actual, bindings))
-    return core::Result<void>::Err(
-        {"invalid_request",
-         "Provider domains differ from structural ownership",
-         {{"reason", "io_provider_domain_projection_mismatch"}}});
+    return core::Result<void>::Err(core::MakeError(
+        "invalid_request", core::ErrorReason::io_provider_domain_projection_mismatch));
   return core::Result<void>::Ok();
 }
 

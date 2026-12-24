@@ -1,4 +1,7 @@
 #include <manyforge_roboplan/assistant_component_adapter.hpp>
+#include <manyforge_roboplan/controller_launch_process.hpp>
+
+#include "component_process_stop_failure.hpp"
 
 #include <cmath>
 #include <exception>
@@ -6,6 +9,9 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+
+#include <manyforge_link_schema/external_text.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
@@ -59,7 +65,7 @@ ComponentProcessCommand assistant_host_command(const AssistantSettings &settings
 
 core::ComponentState AssistantComponentState(const bool process_started,
                                              const std::optional<std::string> &exit_reason,
-                                             std::string output_tail,
+                                             const core::ExternalText &output_tail,
                                              const bool serving,
                                              const AssistantHostObservation &observed,
                                              const std::int64_t stream_budget_ns,
@@ -73,16 +79,19 @@ core::ComponentState AssistantComponentState(const bool process_started,
     state.lifecycle = core::ComponentLifecycle::kNotPrepared;
   } else if (exit_reason) {
     state.lifecycle = core::ComponentLifecycle::kFault;
-    state.fault = core::Fault{core::FaultCode::kProcessExited,
-                              "The assistant host exited: " + *exit_reason,
-                              true,
-                              core::FaultOperatorAction::kRecover,
-                              std::nullopt,
-                              std::nullopt,
-                              {},
-                              now_ns};
-    if (!output_tail.empty())
-      state.fault->details.emplace("output_tail", std::move(output_tail));
+    core::Fault fault;
+    fault.code = core::FaultCode::kProcessExited;
+    fault.clearable = true;
+    fault.operator_action = core::FaultOperatorAction::kRecover;
+    fault.since_ns = now_ns;
+    // The fault's one bounded outside text (C19): the exited host's last
+    // output lines, or why it exited (status or signal) when it printed
+    // nothing.
+    // `cut` also marks output the tail left out.
+    core::ExternalText tail = output_tail;
+    if (tail.text.empty()) tail.text = *exit_reason;
+    fault.external_text = CutOutputTail(tail);
+    state.fault = std::make_shared<const core::Fault>(std::move(fault));
   } else if (serving && !observed.endpoint.empty()) {
     state.lifecycle = core::ComponentLifecycle::kEnabled;
     if (observed.busy) state.activity = core::ComponentActivity::kBusy;
@@ -117,14 +126,16 @@ AssistantComponentAdapter::AssistantComponentAdapter(
 core::ComponentState AssistantComponentAdapter::State(const std::int64_t now_ns) const {
   const auto observed = link_->Observed();
   std::shared_ptr<IComponentProcess> process;
+  std::shared_ptr<const core::ErrorDTO> stop_failure;
   bool serving{};
   {
     const std::lock_guard lock(mutex_);
     process = process_;
+    stop_failure = stop_failure_;
     serving = serving_;
   }
-  auto exit_reason = process ? process->exited() : std::nullopt;
-  if (exit_reason) {
+  auto exit_reason = process && !stop_failure ? process->exited() : std::nullopt;
+  if (!stop_failure) {
     // An exit is reported only for the current process: one that Prepare or
     // Recover replaced (and stopped) meanwhile reads as the current slot.
     const std::lock_guard lock(mutex_);
@@ -133,12 +144,42 @@ core::ComponentState AssistantComponentAdapter::State(const std::int64_t now_ns)
       serving = serving_;
       exit_reason.reset();
     }
+    stop_failure = stop_failure_;
+    if (stop_failure) exit_reason.reset();
   }
-  return AssistantComponentState(process != nullptr, exit_reason,
-                                 exit_reason ? process->output_tail() : std::string(), serving,
-                                 observed,
-                                 static_cast<std::int64_t>(settings_.stream_budget_s * 1e9),
-                                 now_ns);
+  auto state = AssistantComponentState(
+      process != nullptr, exit_reason, exit_reason ? process->output_tail() : core::ExternalText(),
+      serving, observed, static_cast<std::int64_t>(settings_.stream_budget_s * 1e9), now_ns);
+  if (stop_failure) {
+    state.lifecycle = core::ComponentLifecycle::kFault;
+    state.fault = ProcessStopFault(*stop_failure, now_ns);
+  }
+  return state;
+}
+
+std::optional<std::int64_t> AssistantComponentAdapter::NextStateChangeAt(
+    const std::int64_t now_ns) const {
+  const auto observed = link_->Observed();
+  const auto budget = static_cast<std::int64_t>(settings_.stream_budget_s * 1e9);
+  if (observed.endpoint.empty() || !observed.last_health_ns ||
+      now_ns - *observed.last_health_ns > budget)
+    return std::nullopt;
+  return *observed.last_health_ns + budget + 1;
+}
+
+core::Result<void> AssistantComponentAdapter::RetireProcess() {
+  return StopProcess(/*retiring=*/true);
+}
+
+core::Result<void> AssistantComponentAdapter::StopProcess(const bool retiring) {
+  {
+    const std::lock_guard lock(mutex_);
+    if (retiring && stop_failure_) return core::Result<void>::Err(*stop_failure_);
+    if (retiring && !process_) return core::Result<void>::Ok();
+    serving_ = false;
+  }
+  if (!retiring) link_->SetServing(false);
+  return StopOwnedProcess(mutex_, process_, stop_failure_);
 }
 
 core::ActionResult AssistantComponentAdapter::Run(const core::ComponentAction action,
@@ -147,32 +188,56 @@ core::ActionResult AssistantComponentAdapter::Run(const core::ComponentAction ac
   core::ActionResult result;
   result.action = action;
   result.outcome = core::ActionOutcome::kSucceeded;
-  const auto fail = [&](std::string code, std::string message) {
+  const auto fail = [&](std::string code) {
     result.outcome = core::ActionOutcome::kFailed;
     result.error =
-        core::ActionError{std::move(code), std::move(message), std::nullopt, std::nullopt};
+        core::ActionError{std::move(code), std::nullopt, std::nullopt, std::nullopt, {}};
   };
+  const auto fail_on_outside_text = [&](std::string code, const std::string_view text) {
+    const auto kept = link::CutToCeiling(text, link::kExternalTextBytes);
+    core::ExternalText outside;
+    outside.text = std::string(kept.text);
+    outside.cut = kept.cut;
+    result.outcome = core::ActionOutcome::kFailed;
+    result.error = core::ActionError{std::move(code), std::nullopt, std::nullopt,
+                                     std::move(outside), {}};
+  };
+  const auto fail_with_cause = [&](std::string code, core::ErrorDTO error) {
+    result.outcome = core::ActionOutcome::kFailed;
+    result.error = core::ActionError{std::move(code), std::nullopt, std::nullopt,
+                                     std::nullopt, core::AsCause(std::move(error))};
+  };
+  if (action == core::ComponentAction::kPrepare || action == core::ComponentAction::kEnable) {
+    const std::lock_guard lock(mutex_);
+    if (stop_failure_) {
+      result.outcome = core::ActionOutcome::kFailed;
+      result.error = ProcessStopActionError(*stop_failure_);
+      return result;
+    }
+  }
   switch (action) {
     case core::ComponentAction::kPrepare:
     case core::ComponentAction::kRecover: {
-      std::shared_ptr<IComponentProcess> previous;
-      {
-        const std::lock_guard lock(mutex_);
-        previous = std::move(process_);
-        serving_ = false;
+      auto stopped = StopProcess(/*retiring=*/false);
+      if (!stopped.ok()) {
+        result.outcome = core::ActionOutcome::kFailed;
+        result.error = ProcessStopActionError(stopped.error());
+        break;
       }
-      link_->SetServing(false);
-      // Stops the old host and its bridge on this (the action's) thread,
-      // outside the adapter lock: a State() reader's copy then only releases it.
-      if (previous) previous->stop();
-      previous.reset();
       try {
         auto started = start_process_(assistant_host_command(settings_, ros_namespace_));
         const std::lock_guard lock(mutex_);
         process_ = std::move(started);
+      } catch (const core::TypedError &error) {
+        // A ManyForge typed refusal is the cause, never outside text (C18).
+        fail_with_cause("component_process_start_failed", error.error());
+      } catch (const core::ProblemError &error) {
+        fail_with_cause(
+            "component_process_start_failed",
+            error.AsError<link::ErrorDetailsInvalidRequestT>("invalid_request"));
       } catch (const std::exception &error) {
-        fail("component_process_start_failed",
-             std::string("The assistant host couldn't start: ") + error.what());
+        // The spawn's own text (OS, C19).
+        fail_on_outside_text("component_process_start_failed", error.what());
       }
       break;
     }
@@ -185,7 +250,7 @@ core::ActionResult AssistantComponentAdapter::Run(const core::ComponentAction ac
         process = process_;
       }
       if (serving && (!process || process->exited())) {
-        fail("component_not_prepared", "Prepare the assistant before enabling it.");
+        fail("component_not_prepared");
         break;
       }
       link_->SetServing(serving);
@@ -201,17 +266,14 @@ core::ActionResult AssistantComponentAdapter::Run(const core::ComponentAction ac
         return !observed.endpoint.empty() && observed.last_health_ns &&
                *observed.last_health_ns >= started_at_ns;
       };
-      const auto what = serving ? std::string("serving") : std::string("stopped");
       for (;;) {
         if (reported()) break;
         if (stop.stop_requested()) {
-          fail("component_action_interrupted_by_stop",
-               "A Stop interrupted the wait for the assistant bridge to be " + what);
+          fail("component_action_interrupted_by_stop");
           break;
         }
         if (!process || process->exited()) {
-          fail("component_action_result_not_observed",
-               "The assistant host exited before its bridge was " + what);
+          fail("component_action_result_not_observed");
           break;
         }
         pause_();
@@ -225,16 +287,15 @@ core::ActionResult AssistantComponentAdapter::Run(const core::ComponentAction ac
       const std::lock_guard lock(mutex_);
       if (process_ != process) {
         result.outcome = core::ActionOutcome::kUnknown;
-        result.error = core::ActionError{"component_action_outcome_unknown",
-                                         "The assistant host changed while serving was being set",
-                                         std::nullopt, std::nullopt};
+        result.error = core::ActionError{"component_action_outcome_unknown", std::nullopt,
+                                         std::nullopt, std::nullopt, {}};
       } else {
         serving_ = serving;
       }
       break;
     }
     default:
-      fail("component_action_unsupported", "An assistant doesn't offer this action.");
+      fail("component_action_unsupported");
       break;
   }
   return result;

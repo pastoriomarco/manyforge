@@ -30,8 +30,26 @@
 
 namespace manyforge::roboplan_backend {
 namespace {
-core::ErrorDTO invalid(std::string message) {
-  return {"invalid_request", std::move(message), {}};
+core::ErrorDTO invalid(const core::ErrorReason reason) {
+  return core::MakeError("invalid_request", reason);
+}
+
+/// `io_ros_subscription_failed` for a ROS/library failure: the failure is the
+/// typed cause (an owner refusal passes whole). An exception from outside
+/// ManyForge keeps its text as external_text.
+core::ErrorDTO subscription_failed(const core::TypedError &error) {
+  const auto &failed = error.error();
+  if (failed.code == "ros_transport_executor_failed" ||
+      (failed.code == "component_not_ready" &&
+       core::HasReason(failed, core::ErrorReason::owner_closing)) ||
+      failed.code == "io_ros_subscription_failed")
+    return failed;
+  auto refused = core::MakeError("io_ros_subscription_failed");
+  core::SetCause(refused, failed);
+  return refused;
+}
+core::ErrorDTO subscription_failed(const std::exception &error) {
+  return core::CauseOf(error, "io_ros_subscription_failed", "kernel");
 }
 } // namespace
 
@@ -156,7 +174,7 @@ struct RosMappedBooleanInputProvider::Entities final {
   template <class F> void Invoke(F &&work) {
     if (!owned) { work(); return; }
     auto selected = owner.lock();
-    if (!selected) throw std::runtime_error("ROS transport owner is unavailable");
+    if (!selected) throw core::TypedError(core::MakeError("io_ros_subscription_failed"));
     selected->invoke_creation(std::forward<F>(work));
   }
   rclcpp::CallbackGroup::SharedPtr NewCallbackGroup(bool &time_critical) {
@@ -173,7 +191,7 @@ struct RosMappedBooleanInputProvider::Entities final {
   Retain(std::shared_ptr<SubscriptionEntities> value) {
     if (!owned) return value;
     auto selected = owner.lock();
-    if (!selected) throw std::runtime_error("ROS transport owner is unavailable");
+    if (!selected) throw core::TypedError(core::MakeError("io_ros_subscription_failed"));
     auto group = value->time_critical ? value->callback_group : nullptr;
     return selected->retain_entity(std::move(value), std::move(group));
   }
@@ -219,7 +237,7 @@ RosMappedBooleanInputProvider::StageTransportRecovery(
   using Reply = core::Result<std::shared_ptr<TransportRecoveryStage>>;
   if (!snapshot || !owner || !owner->node())
     return Reply::Err(
-        invalid("Input transport recovery requires a snapshot and owner"));
+        invalid(core::ErrorReason::io_provider_runtime_missing));
   try {
     auto stage = std::make_shared<TransportRecoveryStage>();
     stage->snapshot = std::move(snapshot);
@@ -237,7 +255,7 @@ RosMappedBooleanInputProvider::StageTransportRecovery(
   } catch (const core::TypedError &error) {
     return Reply::Err(error.error());
   } catch (const std::exception &error) {
-    return Reply::Err({"io_ros_subscription_failed", error.what(), {}});
+    return Reply::Err(subscription_failed(error));
   }
 }
 void RosMappedBooleanInputProvider::CommitTransportRecovery(
@@ -265,13 +283,13 @@ RosMappedBooleanInputProvider::Create(
       binding.incarnation.value().empty() ||
       binding.source_id.value().empty() || binding.signals.empty() ||
       (prepared_driver_generation && *prepared_driver_generation == 0U))
-    return Reply::Err(invalid("Mapped ROS boolean input requires node, "
-                              "ingress, topic and incarnation"));
+    return Reply::Err(
+        invalid(core::ErrorReason::io_signal_configuration_invalid));
   const auto &profile = qos.get_rmw_qos_profile();
   if (profile.durability != RMW_QOS_POLICY_DURABILITY_VOLATILE ||
       profile.history != RMW_QOS_POLICY_HISTORY_KEEP_LAST || profile.depth == 0)
-    return Reply::Err(invalid(
-        "Mapped ROS boolean input requires explicit bounded volatile QoS"));
+    return Reply::Err(
+        invalid(core::ErrorReason::io_signal_configuration_invalid));
   std::set<core::IoSignalId> identities;
   for (const auto &signal : binding.signals) {
     const auto &descriptor = signal.descriptor;
@@ -283,8 +301,8 @@ RosMappedBooleanInputProvider::Create(
         descriptor.transition_capability !=
             core::IoTransitionCapability::kSampledOnly ||
         !identities.insert(descriptor.signal_id).second)
-      return Reply::Err(invalid("Mapped ROS input requires one periodic "
-                                "sampled source and unique signals"));
+      return Reply::Err(
+          invalid(core::ErrorReason::io_signal_descriptor_invalid));
     const auto valid_text = [](const std::string &value) {
       return !value.empty() && value.size() <= 4096U &&
              value.find('\0') == std::string::npos;
@@ -292,7 +310,7 @@ RosMappedBooleanInputProvider::Create(
     if (!valid_text(signal.selector.group) ||
         !valid_text(signal.selector.interface_name))
       return Reply::Err(
-          invalid("GPIO selector requires exact group and interface names"));
+          invalid(core::ErrorReason::io_signal_provider_selector_invalid));
   }
 
   auto state =
@@ -309,14 +327,9 @@ RosMappedBooleanInputProvider::Create(
           state, entities->incarnation, entities->generation));
     });
   } catch (const core::TypedError &error) {
-    if (error.code() == "ros_transport_executor_failed" ||
-        (error.code() == "component_not_ready" &&
-         error.details().contains("reason") &&
-         error.details().at("reason") == "owner_closing"))
-      return Reply::Err(error.error());
-    return Reply::Err({"io_ros_subscription_failed", error.what(), {}});
+    return Reply::Err(subscription_failed(error));
   } catch (const std::exception &error) {
-    return Reply::Err({"io_ros_subscription_failed", error.what(), {}});
+    return Reply::Err(subscription_failed(error));
   }
   state->matched.store(entities->subscription->matched, std::memory_order_release);
   return Reply::Ok(std::unique_ptr<RosMappedBooleanInputProvider>(
@@ -354,14 +367,14 @@ core::Result<void> RosMappedBooleanInputProvider::RebindIngress(
     std::shared_ptr<core::IIoSignalIngress> ingress,
     core::IoSourceIncarnation incarnation, std::uint64_t generation) {
   if (!ingress || incarnation.empty() || generation == 0U)
-    return core::Result<void>::Err(
-        {"invalid_request", "Input delivery rebind is invalid", {}});
+    return core::Result<void>::Err(core::MakeError(
+        "invalid_request", core::ErrorReason::io_signal_configuration_invalid));
   try {
     if (incarnation == entities_->incarnation) {
       if (!state_->sender.RebindIngress(std::move(ingress), incarnation,
                                         generation))
-        return core::Result<void>::Err(
-            {"io_source_unavailable", "Input delivery rebind is stale", {}});
+        return core::Result<void>::Err(core::MakeError(
+            "io_source_unavailable", core::ErrorReason::rebind_ingress_failed));
       return core::Result<void>::Ok();
     }
     // A new subscription captures the actual host-issued source incarnation.
@@ -373,24 +386,17 @@ core::Result<void> RosMappedBooleanInputProvider::RebindIngress(
     });
     if (!state_->sender.RebindIngress(std::move(ingress), incarnation,
                                       generation))
-      return core::Result<void>::Err(
-          {"io_source_unavailable", "Input delivery rebind is stale", {}});
+      return core::Result<void>::Err(core::MakeError(
+          "io_source_unavailable", core::ErrorReason::rebind_ingress_failed));
     entities_->incarnation = std::move(incarnation);
     entities_->generation = generation;
     entities_->subscription = std::move(subscription);
     state_->matched.store(entities_->subscription->matched, std::memory_order_release);
     return core::Result<void>::Ok();
   } catch (const core::TypedError &error) {
-    if (error.code() == "ros_transport_executor_failed" ||
-        (error.code() == "component_not_ready" &&
-         error.details().contains("reason") &&
-         error.details().at("reason") == "owner_closing"))
-      return core::Result<void>::Err(error.error());
-    return core::Result<void>::Err(
-        {"io_ros_subscription_failed", error.what(), {}});
+    return core::Result<void>::Err(subscription_failed(error));
   } catch (const std::exception &error) {
-    return core::Result<void>::Err(
-        {"io_ros_subscription_failed", error.what(), {}});
+    return core::Result<void>::Err(subscription_failed(error));
   }
 }
 
@@ -417,8 +423,7 @@ bool RosMappedBooleanInputProvider::Resume(std::uint64_t generation) {
   } catch (const core::TypedError &error) {
     if (error.code() == "ros_transport_executor_failed" ||
         (error.code() == "component_not_ready" &&
-         error.details().contains("reason") &&
-         error.details().at("reason") == "owner_closing"))
+         core::HasReason(error.error(), core::ErrorReason::owner_closing)))
       throw;
     return false;
   } catch (const std::exception &) {

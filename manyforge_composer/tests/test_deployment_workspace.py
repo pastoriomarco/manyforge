@@ -21,6 +21,7 @@ from manyforge_composer.backend.deployment_draft import (
 )
 from manyforge_composer.backend.draft_session import ComposerDraftSession
 from manyforge_composer.backend.routes_deployment_draft import (
+    _lane_readiness,
     _raise,
     create_deployment_draft_router,
 )
@@ -70,12 +71,12 @@ def test_scene_preparation_unavailable_keeps_typed_http_error() -> None:
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_jerk_draft_choice_preserves_units_inactive_values_and_substitution(enabled):
+def test_jerk_draft_choice_preserves_units_inactive_values_and_fallbacks(enabled):
     source = _focused_document()
     for row in source["policies"]["stop_stage_parameters"][:2]:
-        row["default_contract_parameters"][
-            "recoverable_substitution_mode"
-        ] = "spring_back_hold"
+        row["default_contract_parameters"]["fallback_stop_modes"] = [
+            "spring_back_hold"
+        ]
     profile = {
         "stop_mode": "soft_on_path",
         "deceleration_time_s": 1.0,
@@ -101,7 +102,6 @@ def test_jerk_draft_choice_preserves_units_inactive_values_and_substitution(enab
     for row in result["policies"]["stop_stage_parameters"][:2]:
         parameters = row["default_contract_parameters"]
         assert parameters["jerk_limits_enabled"] is enabled
-        # Canonical write: the legacy substitution becomes the fallback list.
         assert "recoverable_substitution_mode" not in parameters
         assert parameters["fallback_stop_modes"] == ["spring_back_hold"]
         assert parameters["per_resource_limits"][0]["max_jerk"] == {
@@ -150,18 +150,21 @@ def _compiled_stop_parameters(document: dict[str, Any]) -> list[dict[str, Any]]:
 def test_compiled_stop_fallbacks_write_canonical_field_and_prune_on_mode_change():
     selection = {"controllable_component_id": "robot", "command_target_id": "arm"}
     legacy = _focused_document()
-    for parameters in _compiled_stop_parameters(legacy):
-        parameters["recoverable_substitution_mode"] = "spring_back_hold"
-    # Without the field: the legacy Soft substitution reads as [spring_back_hold]
-    # and is normalized on write; it is dropped once the primary is not Soft.
+    recorded = _edit_controlled_stop_profile(
+        legacy,
+        _compiled_stop_profile("soft_on_path", fallback_stop_modes=["spring_back_hold"]),
+        **selection,
+    )
+    # A profile without the field keeps the recorded list while it is still
+    # below the primary, and drops it once the primary is not Soft.
     soft = _edit_controlled_stop_profile(
-        legacy, _compiled_stop_profile("soft_on_path"), **selection
+        recorded, _compiled_stop_profile("soft_on_path"), **selection
     )
     for parameters in _compiled_stop_parameters(soft):
         assert parameters["fallback_stop_modes"] == ["spring_back_hold"]
         assert "recoverable_substitution_mode" not in parameters
     hold = _edit_controlled_stop_profile(
-        legacy, _compiled_stop_profile("spring_back_hold"), **selection
+        recorded, _compiled_stop_profile("spring_back_hold"), **selection
     )
     for parameters in _compiled_stop_parameters(hold):
         assert "fallback_stop_modes" not in parameters
@@ -210,16 +213,25 @@ def test_compiled_stop_fallbacks_write_canonical_field_and_prune_on_mode_change(
             )
 
 
-def test_compiled_stop_with_old_and_new_fallback_fields_is_ambiguous():
+def test_compiled_stop_with_the_deleted_substitution_field_is_refused():
     selection = {"controllable_component_id": "robot", "command_target_id": "arm"}
-    source = _focused_document()
-    for parameters in _compiled_stop_parameters(source):
-        parameters["recoverable_substitution_mode"] = "spring_back_hold"
-        parameters["fallback_stop_modes"] = ["spring_back_hold"]
-    with pytest.raises(DeploymentDraftError, match="both fallback_stop_modes"):
-        _edit_controlled_stop_profile(
-            source, _compiled_stop_profile("soft_on_path"), **selection
-        )
+    for extra in (
+        {"recoverable_substitution_mode": "spring_back_hold"},
+        {
+            "recoverable_substitution_mode": "spring_back_hold",
+            "fallback_stop_modes": ["spring_back_hold"],
+        },
+    ):
+        source = _focused_document()
+        for parameters in _compiled_stop_parameters(source):
+            parameters.update(extra)
+        with pytest.raises(
+            DeploymentDraftError, match="deleted recoverable_substitution_mode"
+        ) as error:
+            _edit_controlled_stop_profile(
+                source, _compiled_stop_profile("soft_on_path"), **selection
+            )
+        assert error.value.code == "deployment_controlled_stop_invalid"
 
 
 def test_max_stop_time_edit_converges_all_bindings_for_one_authored_target():
@@ -610,6 +622,24 @@ def _client(tmp_path: Path) -> tuple[TestClient, ComposerState]:
     return TestClient(app), state
 
 
+def test_data_exchange_description_import_is_a_read_only_strict_yaml_parse(tmp_path: Path) -> None:
+    client, _ = _client(tmp_path)
+    path = "/api/deployment/data-exchange-description/parse"
+    response = client.post(path, json={
+        "text": "interface: manyforge.data_exchange.v1\ndevice: {vendor: Camera, model: VS}\n",
+    })
+    assert response.status_code == 200
+    assert response.json() == {
+        "interface": "manyforge.data_exchange.v1",
+        "device": {"vendor": "Camera", "model": "VS"},
+    }
+
+    duplicate = client.post(path, json={"text": "device: camera\ndevice: scanner\n"})
+    assert duplicate.status_code == 400
+    assert duplicate.json()["detail"]["code"] == "invalid_request"
+    assert duplicate.json()["detail"]["details"]["problem"]["path"] == "text"
+
+
 def test_workspace_read_while_apply_publishes_shows_not_ready(
     tmp_path: Path,
 ) -> None:
@@ -674,7 +704,7 @@ def test_deployment_open_edit_discard_share_one_revision_fenced_workspace(
     # component inventory), so the Applied baseline is a canonical intent.
     _replace_deployment_session(state, DeploymentDraftSession())
     authored = {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "components": [],
         "attachments": [],
@@ -991,7 +1021,7 @@ def test_deployment_preview_and_apply_are_orchestrated_server_side(
     submitted: list[dict[str, Any]] = []
 
     def execute_candidate(intent, claim, *, apply, prepared=None,
-                          prepare_only=False, confirmed=False):
+                          prepare_only=False, confirmed=False, apply_kind=None):
         result = {
             "status": "accepted" if apply else "previewed",
             "confirmation_token": None,
@@ -1046,7 +1076,7 @@ def test_deployment_preview_and_apply_are_orchestrated_server_side(
     # A refusal at once keeps its reply and is a refused row.
     refused_row = state.apply_commands.rows.find("1" * 32)
     assert refused_row["accepted_at_ns"] is None
-    assert refused_row["end"]["code"] == "apply_refused_run_in_progress"
+    assert refused_row["end"]["error"]["code"] == "apply_refused_run_in_progress"
     assert actions == [] and submitted == []
 
     cycle["state"] = "idle_after_reset"
@@ -1072,15 +1102,16 @@ def test_deployment_preview_and_apply_are_orchestrated_server_side(
     assert submitted[-1]["expected_admission_generation"] == 3
     assert submitted[-1]["scene_initialization"] == "preserve"
     assert ended["end"]["outcome"] == "succeeded"
-    # A succeeded Apply-level row keeps its component rows (OD-214 contract
-    # §3.1): the panel's success text is built from them.
-    assert ended["end"]["details"] == {"components": [
+    # A succeeded Apply-level row keeps its component rows as a row member
+    # (OD-214 contract §3.1): the panel's success text is built from them.
+    assert ended["end"]["error"] is None
+    assert ended["components"] == [
         {"component_id": "lite6_robot", "disposition": "replace",
          "lifecycle_after": "prepared"},
         {"component_id": "lite_gripper", "disposition": "remove"},
         {"component_id": "camera", "disposition": "retain",
          "lifecycle_after": "enabled"},
-    ]}
+    ]
     # The workspace document publishes the row (v2).
     workspace = client.get("/api/deployment/workspace").json()
     assert workspace["schemaVersion"] == "manyforge.composer_deployment_workspace.v2"
@@ -1096,6 +1127,7 @@ def test_deployment_preview_and_apply_are_orchestrated_server_side(
         "model_source_closure": capture_sources(state, document),
         "scene_mesh_closure": state.capture_scene_mesh_closure(
             state.draft_session.retained_state()["program"],
+            document,
             project_path=state.scenario_project_path,
         ),
         "source_document_digest": state.scenario_source_document_digest,
@@ -1136,7 +1168,7 @@ def test_effective_values_read_the_current_deployment_draft(
     assert client.get("/api/deployment/effective").json() == {"fields": {}}
     retained = state.deployment_draft_session.retained_state()
     retained["document"] = {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "components": [{"component_id": "robot", "configuration": {
             "runtime_kind": "ros2_control",
             "runtime_configuration": {"planner_rng_seed": 7}}}],
@@ -1229,7 +1261,7 @@ def _scenario_revert_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     program_state["saved_document"] = deepcopy(saved_program)
     program_state["saved_path"] = str(project / "program.yaml")
     program_state["saved_program_revision"] = saved_program["program_revision"]
-    program_state["authoring"]["compatibility"]["tags"] = ["edited-only-in-the-draft"]
+    program_state["authoring"]["parameters"][0]["description"] = "edited-only-in-the-draft"
     program_state["draft_revision"] += 1
     candidate, program_state["diagnostics"] = derive_candidate(
         program_state["authoring"], state.node_environment.catalog)
@@ -1245,9 +1277,9 @@ def _scenario_revert_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             expected_revision=program_state["draft_revision"] - 1,
         ),
     )
-    assert state.draft_session.retained_state()["authoring"]["compatibility"]["tags"] == [
-        "edited-only-in-the-draft"
-    ]
+    assert state.draft_session.retained_state()["authoring"]["parameters"][0][
+        "description"
+    ] == "edited-only-in-the-draft"
 
     class CandidateHeadless(_Headless):
         def manager_status(self):
@@ -1273,7 +1305,7 @@ def _scenario_revert_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     effects: list[dict[str, Any]] = []
 
     def execute_candidate(intent, _claim, *, apply, prepared=None, prepare_only=False,
-                          confirmed=False):
+                          confirmed=False, apply_kind=None):
         assert apply
         if prepare_only:
             assert confirmed, "the server confirms its own Revert"
@@ -1305,8 +1337,8 @@ def test_scenario_revert_activates_saved_program_and_deployment_and_restores_bot
     assert effects[0]["program"] == saved_program
     assert effects[0]["scene_initialization"] == "preserve"
     assert state.deployment_draft_session.retained_state()["document"] == compiled.document
-    assert state.draft_session.retained_state()["authoring"]["compatibility"]["tags"] == (
-        program_model.to_dict()["compatibility"]["tags"]
+    assert state.draft_session.retained_state()["authoring"]["parameters"][0]["description"] == (
+        program_model.to_dict()["parameters"][0]["description"]
     )
 
 
@@ -1361,7 +1393,7 @@ def test_scenario_revert_partial_contained_install_keeps_the_claim(
     assert response.status_code == 200, response.text
     end = _ended(state)["end"]
     assert end["outcome"] == "failed"
-    assert end["code"] == "composer_workspace_install_failed"
+    assert end["error"]["code"] == "composer_workspace_install_failed"
     assert state.authoring_workspace.failed_closed is not None
     assert effects == []
     # Never settled as proven no effect: the claim is retained, admission blocked.
@@ -1393,7 +1425,7 @@ def test_activation_submits_exact_preparation_to_manager_without_post_rebind() -
         "program_revision": "sha256:" + "a" * 64,
         "program_outcome": {"kind": "bound", "program_binding_id": "sha256:" + "b" * 64},
         "node_environment_digest": "sha256:" + "c" * 64,
-        "assistant_mode": "forbidden",
+        "assistant_mode": "optional",
         "scene_meshes": [],
     }
     manager_requests: list[dict[str, Any]] = []
@@ -1416,7 +1448,7 @@ def test_activation_submits_exact_preparation_to_manager_without_post_rebind() -
     parent_claim = {"intent": {"owner_role": "authoring_owner"}}
     result = state.execute_authored_deployment_candidate(
         {
-            "deployment": {"api_version": "manyforge.deployment_intent.v3"},
+            "deployment": {"api_version": "manyforge.deployment_intent.v4"},
             "model_source_closure": {},
             "scene_mesh_closure": {},
             "program_role_assignment": {},
@@ -1473,7 +1505,9 @@ def test_manager_apply_rejection_keeps_manager_code_and_message() -> None:
 
     state.headless_client = Headless()  # type: ignore[assignment]
     with pytest.raises(AuthoringOperationError) as caught:
-        state.apply_manager_deployment_candidate({"manager_apply": {"request_key": "1" * 32}})
+        state.apply_manager_deployment_candidate(
+            {"manager_apply": {"request_key": "1" * 32}}, apply_kind="apply"
+        )
     # The Composer code that drives settlement stays the same; only the text
     # names Manager's precise cause.
     assert caught.value.code == "manager_apply_rejected"
@@ -1488,7 +1522,9 @@ def test_manager_apply_rejection_keeps_manager_code_and_message() -> None:
 
     state.headless_client = Bare()  # type: ignore[assignment]
     with pytest.raises(AuthoringOperationError) as bare:
-        state.apply_manager_deployment_candidate({"manager_apply": {"request_key": "2" * 32}})
+        state.apply_manager_deployment_candidate(
+            {"manager_apply": {"request_key": "2" * 32}}, apply_kind="apply"
+        )
     assert str(bare.value) == "Manager rejected the exact Deployment candidate"
 
 
@@ -1521,7 +1557,7 @@ def test_only_typed_preacceptance_rejection_becomes_definite_manager_refusal() -
     state.headless_client = headless  # type: ignore[assignment]
     with pytest.raises(AuthoringOperationError) as rejected:
         state.apply_manager_deployment_candidate(
-            {"manager_apply": {"request_key": "3" * 32}}
+            {"manager_apply": {"request_key": "3" * 32}}, apply_kind="apply"
         )
     assert rejected.value.code == "manager_apply_rejected"
     assert str(rejected.value) == (
@@ -1535,7 +1571,7 @@ def test_only_typed_preacceptance_rejection_becomes_definite_manager_refusal() -
     headless.effect = None
     with pytest.raises(HeadlessClientError) as unknown:
         state.apply_manager_deployment_candidate(
-            {"manager_apply": {"request_key": "4" * 32}}
+            {"manager_apply": {"request_key": "4" * 32}}, apply_kind="apply"
         )
     assert unknown.value.code == "apply_rejected"
 
@@ -1772,7 +1808,7 @@ def test_save_as_path_rebase_matches_saved_scenario_but_real_edits_do_not() -> N
     source_root = Path("/workspace/source/cell")
     destination_root = Path("/workspace/copies/deep/cell")
     deployment = {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "components": [
             {
@@ -2166,7 +2202,7 @@ def _configuration_preparation(tmp_path: Path):
         "retained_bundle_id": "bundle.next", "graph_revision": "graph.next",
         "program_revision": None,
         "program_outcome": {"kind": "no_program"},
-        "node_environment_digest": digest, "assistant_mode": "forbidden", "scene_meshes": [],
+        "node_environment_digest": digest, "assistant_mode": "optional", "scene_meshes": [],
     }
     preview = {
         "api_version": "manyforge.manager_command_response.v3", "ok": True,
@@ -2206,7 +2242,7 @@ def _configuration_preparation(tmp_path: Path):
                     "request_key": request["request_key"],
                     "captured_input_digest": request["captured_input_digest"],
                     "step": "preparing", "accepted_at_ns": "1",
-                    "end": {"outcome": "succeeded", "code": None, "details": None,
+                    "end": {"outcome": "succeeded", "error": None,
                             "finished_at_ns": "2"},
                 },
             }
@@ -2331,7 +2367,7 @@ def test_a_preparation_is_followed_to_its_end_in_the_status(tmp_path: Path) -> N
     state, intent, _preview = _configuration_preparation(tmp_path)
     statuses: list[Any] = []
     replies = _preparation_follow(state, statuses)
-    succeeded = {"outcome": "succeeded", "code": None, "details": None, "finished_at_ns": "2"}
+    succeeded = {"outcome": "succeeded", "error": None, "finished_at_ns": "2"}
 
     def fill(request_key: str) -> None:
         digest = intent["captured_input_digest"]
@@ -2365,8 +2401,10 @@ def test_a_preparation_that_did_not_succeed_raises_its_code(
     statuses: list[Any] = []
     _preparation_follow(state, statuses)
     original = state.headless_client.prepare_activation
-    end = {"outcome": outcome, "code": "activation_preparation_failed",
-           "details": {"preparer_detail": "x"}, "finished_at_ns": "2"}
+    end = {"outcome": outcome, "finished_at_ns": "2", "error": {
+        "code": "activation_preparation_failed", "details": {"preparer_detail": "x"},
+        "producer": "headless_api",
+        "cause": {"code": "invalid_request", "details": {}, "producer": "deployment"}}}
 
     def prepare(request):
         statuses.append({"activation_preparation": _preparation_rows(
@@ -2382,7 +2420,9 @@ def test_a_preparation_that_did_not_succeed_raises_its_code(
         assert raised.value.status_code == 409
         assert raised.value.detail["code"] == "activation_preparation_failed"
         assert raised.value.detail["details"] == {"preparer_detail": "x"}
+        assert raised.value.detail["cause"]["code"] == "invalid_request"
     else:
+        assert raised.value.cause["code"] == "invalid_request"
         assert raised.value.code == "activation_preparation_failed"
         assert raised.value.status_code is None
 
@@ -2396,12 +2436,80 @@ def test_activation_order_comes_from_exact_applied_capture_not_draft(monkeypatch
     monkeypatch.setattr(state, "published_scenario", lambda: {"ready": True, "published_scenario": publication})
     def captured(current):
         assert current == publication
-        return {"components": [{"component_id": "z"}, {"component_id": "a"}]}
+        return {"components": [
+            {"component_id": "z", "lane": "real"},
+            {"component_id": "a", "lane": "mock"},
+            {"component_id": "arm", "owner": "z"},
+            {"component_id": "plc", "configuration": {"runtime_kind": "io_provider"}},
+            {"component_id": "inactive", "lane": "isaac", "active": False},
+            {"component_id": "sim", "lane": "isaac",
+             "configuration": {"runtime_kind": "simulator"}},
+        ]}
     monkeypatch.setattr(state, "applied_deployment_for_publication", captured)
-    assert _workspace(state)["managerApplied"]["activationOrder"] == {
-        "retainedBundleId": "bundle", "graphRevision": _DIGEST, "componentIds": ["z", "a"]}
+    applied = _workspace(state)["managerApplied"]
+    assert applied["activationOrder"] == {
+        "retainedBundleId": "bundle", "graphRevision": _DIGEST,
+        "componentIds": ["z", "a", "arm", "plc", "inactive", "sim"],
+    }
+    assert applied["lanes"] == ["mock", "real"]
     monkeypatch.setattr(state, "applied_deployment_for_publication", lambda _current: None)
-    assert _workspace(state)["managerApplied"]["activationOrder"] is None
+    applied = _workspace(state)["managerApplied"]
+    assert applied["activationOrder"] is None
+    assert applied["lanes"] == []
+
+
+def test_lane_readiness_uses_owner_members_and_model_offers() -> None:
+    document = {"components": [
+        {"component_id": "controller", "component_profile_id": "controller_model",
+         "lane": "mock"},
+        {"component_id": "arm", "component_profile_id": "arm_model", "owner": "controller",
+         "role": "arm", "lanes": {"mock": {"initial_joint_positions_rad": [0.0]}}},
+        {"component_id": "sim", "component_profile_id": "sim_model", "lane": "isaac",
+         "configuration": {"runtime_kind": "simulator"}},
+        {"component_id": "plc", "component_profile_id": "plc_model", "lane": "mock",
+         "lanes": {"real": {"device_address_ref": "site_key_not_checked_here"}}},
+        {"component_id": "inactive_plc", "component_profile_id": "mock_only_plc",
+         "lane": "mock", "active": False},
+        {"component_id": "io", "component_profile_id": "io_device_v0",
+         "configuration": {"runtime_kind": "io_provider"}},
+        {"component_id": "standalone", "component_profile_id": "standalone_model",
+         "model_source": {}, "target_settings": {"arm": {}}, "lane": "real",
+         "configuration": {"runtime_kind": "ros2_control"},
+         "lanes": {"mock": {"initial_joint_positions_rad": [0.0]},
+                   "isaac": {"initial_joint_positions_rad": [0.0]}}},
+    ]}
+    offers = {
+        "controller_model": ("mock", "isaac", "real"),
+        "arm_model": ("mock", "isaac", "real"),
+        "plc_model": ("mock", "isaac", "real"),
+        "mock_only_plc": ("mock",),
+        "sim_model": ("isaac",),
+        "standalone_model": ("mock", "isaac", "real"),
+    }
+    readiness = _lane_readiness(document, offers)
+    assert {
+        lane: [(item["code"], item["reason"], item["details"]) for item in problems]
+        for lane, problems in readiness.items()
+    } == {
+        "mock": [("lane_not_ready", "lane_not_offered",
+                  {"component_id": "sim", "lane": "mock", "field": "lane"})],
+        "isaac": [("lane_not_ready", "lane_setting_missing",
+                   {"component_id": "arm", "lane": "isaac",
+                    "field": "lanes.isaac.initial_joint_positions_rad"})],
+        "real": [
+            ("lane_not_ready", "lane_setting_missing",
+             {"component_id": "controller", "lane": "real",
+              "field": "lanes.real.device_address_ref"}),
+            ("lane_not_ready", "lane_not_offered",
+             {"component_id": "sim", "lane": "real", "field": "lane"}),
+            ("lane_not_ready", "lane_setting_missing",
+             {"component_id": "standalone", "lane": "real",
+              "field": "lanes.real.device_address_ref"}),
+        ],
+    }
+    assert readiness["isaac"][0]["message"] == "Not ready for Isaac: arm has no initial joint positions."
+    assert readiness["real"][0]["message"] == "Not ready for Real: controller has no address."
+    assert readiness["real"][1]["message"] == "Not ready for Real: sim does not offer this lane."
 
 
 def test_workspace_publishes_whether_saved_differs_from_the_exact_applied_deployment(
@@ -2561,11 +2669,44 @@ def _io_component(identity: str, timeout_s: int = 30) -> dict[str, Any]:
 
 def _io_intent(*components: dict[str, Any]) -> dict[str, Any]:
     return {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "components": list(components),
         "attachments": [],
         "policies": {},
+    }
+
+
+def test_switch_to_an_incomplete_lane_is_one_draft_edit(tmp_path: Path) -> None:
+    client, state = _client(tmp_path)
+    controller = {
+        "component_id": "controller", "component_profile_id": "ufactory.lite6_controller",
+        "lane": "mock", "configuration": {},
+    }
+    arm = _model_component("arm")
+    arm.update(
+        component_profile_id="ufactory.lite6", owner="controller", role="arm",
+        lanes={"mock": {"initial_joint_positions_rad": [0.0] * 6}},
+    )
+    _seed_existing_deployment(
+        state, _io_intent(controller, arm), compiler=validate_deployment_draft_document,
+    )
+    before = client.get("/api/deployment/workspace").json()
+    components = deepcopy(before["draft"]["document"]["components"])
+    next(row for row in components if row["component_id"] == "controller")["lane"] = "real"
+    edited = client.post("/api/deployment/draft/mutations", json=_request(
+        before, path=["components"], value=components,
+    ))
+
+    assert edited.status_code == 200, edited.text
+    workspace = edited.json()
+    assert workspace["draft"]["revision"] == before["draft"]["revision"] + 1
+    assert workspace["draft"]["document"]["components"] == components
+    assert workspace["managerApplied"] == before["managerApplied"]
+    [issue] = workspace["laneReadiness"]["real"]
+    assert issue["reason"] == "lane_setting_missing"
+    assert issue["details"] == {
+        "component_id": "controller", "lane": "real", "field": "lanes.real.device_address_ref",
     }
 
 
@@ -2668,9 +2809,11 @@ def _scenario_robot_and_tool() -> dict[str, Any]:
 
     arm = _model_component("arm")
     arm["lane"] = "real"
+    arm["lanes"] = {"real": {"device_address_ref": "cell_robot"}}
+    arm["target_settings"] = {"arm": {}}
     arm["configuration"] = {
         "runtime_kind": "ros2_control",
-        "runtime_configuration": {"device_address_ref": "cell_robot"},
+        "runtime_configuration": {},
     }
     hand = _model_component("hand", mounted=True)
     hand["configuration"] = {
@@ -2735,8 +2878,7 @@ def test_endpoint_edit_enters_the_draft_and_applies_as_a_confirmed_replace(
         "/api/deployment/draft/mutations",
         json=_request(
             before,
-            path=["components", 0, "configuration", "runtime_configuration",
-                  "device_address_ref"],
+            path=["components", 0, "lanes", "real", "device_address_ref"],
             operation="set",
             value="spare_robot",
             kind="endpoint",
@@ -2745,9 +2887,7 @@ def test_endpoint_edit_enters_the_draft_and_applies_as_a_confirmed_replace(
 
     assert edited.status_code == 200, edited.text
     document = edited.json()["draft"]["document"]
-    assert document["components"][0]["configuration"]["runtime_configuration"][
-        "device_address_ref"
-    ] == "spare_robot"
+    assert document["components"][0]["lanes"]["real"]["device_address_ref"] == "spare_robot"
     assert edited.json()["managerApplied"] == before["managerApplied"]
 
     # Apply carries the Draft; the Manager reports the changed controller

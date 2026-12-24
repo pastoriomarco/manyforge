@@ -1,7 +1,10 @@
 #include "../src/io_provider_lifecycle_product.hpp"
 
 #include <gtest/gtest.h>
+#include <array>
 #include <manyforge_core/time/fake_clock.hpp>
+#include <manyforge_core/time/manual_scheduler.hpp>
+#include <manyforge_roboplan/ros_boolean_io_device.hpp>
 #include <manyforge_roboplan/host_component_stream_health.hpp>
 #include <manyforge_ros2_control_execution/ros2_transport_resources.hpp>
 #include <future>
@@ -69,7 +72,7 @@ protected:
     const core::ProviderManifestDTO manifest{manifest_id, manifest_revision, {}, {},
                                              std::nullopt};
     auto created = IoProviderDriverRecord::Create(scope, occurrence, manifest, clock);
-    EXPECT_TRUE(created.ok()) << created.error().message;
+    EXPECT_TRUE(created.ok()) << created.error().code;
     return created.ok() ? std::move(created.value()) : nullptr;
   }
 
@@ -94,7 +97,7 @@ protected:
         std::nullopt};
     auto lock = driver->AcquireDelivery();
     const auto installed = driver->InstallResourcesLocked(lock, {input}, {}, [] {}, std::move(hook));
-    ASSERT_TRUE(installed.ok()) << installed.error().message;
+    ASSERT_TRUE(installed.ok()) << installed.error().code;
   }
 
   core::ActionResult Run(ComponentAction action) { return driver->Run(action, {}); }
@@ -126,7 +129,7 @@ TEST_F(IoProviderComponentAdapterTest, FailedDisableClosesThenRestoresOutputAdmi
   InstallMockInput([&](bool disabling) {
     if (!disabling) return core::Result<void>::Ok();
     during_disable = driver->SetOutput(kSignal.name, true, {});
-    return core::Result<void>::Err({"test_disable_refused", "no effect", {}});
+    return core::Result<void>::Err(core::MakeError("test_disable_refused"));
   });
   ASSERT_EQ(Run(ComponentAction::kPrepare).outcome, ActionOutcome::kSucceeded);
   ASSERT_EQ(Run(ComponentAction::kEnable).outcome, ActionOutcome::kSucceeded);
@@ -138,6 +141,26 @@ TEST_F(IoProviderComponentAdapterTest, FailedDisableClosesThenRestoresOutputAdmi
   ASSERT_TRUE(after.error);
   EXPECT_EQ(after.error->code, "io_signal_unknown");
   EXPECT_EQ(driver->State(clock->now()).lifecycle, ComponentLifecycle::kEnabled);
+}
+
+// A non-boolean value for a digital output names the signal it was for.
+TEST_F(IoProviderComponentAdapterTest, TypeMismatchNamesTheSignal) {
+  InstallMockInput();
+  ASSERT_EQ(Run(ComponentAction::kPrepare).outcome, ActionOutcome::kSucceeded);
+  ASSERT_EQ(Run(ComponentAction::kEnable).outcome, ActionOutcome::kSucceeded);
+  const auto single = driver->SetOutput("gripper_close", 1.0, {});
+  ASSERT_TRUE(single.error);
+  EXPECT_EQ(single.error->code, "io_signal_type_mismatch");
+  const auto *single_signal = core::DetailsOf<link::ErrorDetailsIoSignalT>(*single.error);
+  ASSERT_NE(single_signal, nullptr);
+  EXPECT_EQ(single_signal->signal_name, "gripper_close");
+  const std::array writes{OutputWrite{"vacuum_on", 0.5}};
+  const auto multi = driver->SetOutputs(writes, {});
+  ASSERT_TRUE(multi.error);
+  EXPECT_EQ(multi.error->code, "io_signal_type_mismatch");
+  const auto *multi_signal = core::DetailsOf<link::ErrorDetailsIoSignalT>(*multi.error);
+  ASSERT_NE(multi_signal, nullptr);
+  EXPECT_EQ(multi_signal->signal_name, "vacuum_on");
 }
 
 TEST_F(IoProviderComponentAdapterTest, NotPreparedUntilResourcesAreInstalled) {
@@ -173,26 +196,31 @@ TEST_F(IoProviderComponentAdapterTest, EnableNeedsPrepare) {
 TEST_F(IoProviderComponentAdapterTest, ExitedProcessIsAProcessExitedFault) {
   InstallMockInput();
   driver->SetSupervisedProcessFaultSource([] {
-    return std::optional<core::ErrorDTO>(
-        core::ErrorDTO{"simulated_plc_exited", "The simulated PLC exited", {}});
+    auto exited = core::MakeError("simulated_plc_exited");
+    core::SetExternalText(exited, "The simulated PLC exited");
+    return std::optional<core::ErrorDTO>(std::move(exited));
   });
   const auto state = driver->State(clock->now());
   ASSERT_EQ(state.lifecycle, ComponentLifecycle::kFault);
-  ASSERT_TRUE(state.fault.has_value());
+  ASSERT_NE(state.fault, nullptr);
   EXPECT_EQ(state.fault->code, core::FaultCode::kProcessExited);
-  EXPECT_EQ(state.fault->message, "The simulated PLC exited");
+  ASSERT_TRUE(state.fault->external_text.has_value());
+  EXPECT_EQ(state.fault->external_text->text, "The simulated PLC exited");
   // Without the host's restart entry nothing can start it again.
+  EXPECT_FALSE(state.launch_restart_required);
   EXPECT_EQ(state.fault->operator_action, core::FaultOperatorAction::kNone);
-  EXPECT_TRUE(state.fault->details.empty());
+  EXPECT_EQ(state.fault->details.type, link::ErrorDetails::NONE);
   EXPECT_EQ(Run(ComponentAction::kPrepare).outcome, ActionOutcome::kFailed);
 
-  // An observer's exit carries its output tail into the component fault.
+  // An observer's exit carries its outside text into the component fault.
   driver->SetSupervisedProcessFaultSource([] {
-    return std::optional<core::ErrorDTO>(core::ErrorDTO{
-        "pose_source_exited", "The observer exited", {{"output_tail", "observer crashed"}}});
+    auto exited = core::MakeError("pose_source_exited");
+    core::SetExternalText(exited, "observer crashed");
+    return std::optional<core::ErrorDTO>(std::move(exited));
   });
-  EXPECT_EQ(driver->State(clock->now()).fault->details,
-            (std::map<std::string, std::string>{{"output_tail", "observer crashed"}}));
+  ASSERT_TRUE(driver->State(clock->now()).fault->external_text.has_value());
+  EXPECT_EQ(driver->State(clock->now()).fault->external_text->text,
+            "observer crashed");
 }
 
 // The exit source takes its process's and output's own locks, so it runs
@@ -206,14 +234,14 @@ TEST_F(IoProviderComponentAdapterTest, ExitSourceRunsWithoutTheDeliveryLock) {
     // Both take the delivery lock: this would block if it were held.
     EXPECT_TRUE(driver->resources_installed());
     driver->SetSupervisedProcessFaultSource([] { return std::optional<core::ErrorDTO>(); });
-    return core::ErrorDTO{"simulated_plc_exited", "The simulated PLC exited", {}};
+    return core::MakeError("simulated_plc_exited");
   });
   const auto state = driver->State(clock->now());
   EXPECT_EQ(calls, 1);
   EXPECT_EQ(state.lifecycle, ComponentLifecycle::kNotPrepared);
-  EXPECT_FALSE(state.fault.has_value());
+  EXPECT_FALSE(state.fault != nullptr);
   // The replacing source is current from then on.
-  EXPECT_FALSE(driver->State(clock->now()).fault.has_value());
+  EXPECT_FALSE(driver->State(clock->now()).fault != nullptr);
   EXPECT_EQ(calls, 1);
 }
 
@@ -228,7 +256,9 @@ struct ScriptedProcess final {
   std::function<std::optional<core::ErrorDTO>()> Source() const {
     return [exited = exited]() -> std::optional<core::ErrorDTO> {
       if (!exited->load()) return std::nullopt;
-      return core::ErrorDTO{"simulated_plc_exited", "controller_launch_exited: pid=7", {}};
+      auto failure = core::MakeError("simulated_plc_exited");
+      core::SetExternalText(failure, "controller_launch_exited: pid=7");
+      return failure;
     };
   }
   void Attach(IoProviderDriverRecord &driver) {
@@ -255,8 +285,9 @@ TEST_F(IoProviderComponentAdapterTest, PrepareStartsAnExitedProcessAgain) {
   *process.exited = true;
   const auto faulted = driver->State(clock->now());
   ASSERT_EQ(faulted.lifecycle, ComponentLifecycle::kFault);
-  ASSERT_TRUE(faulted.fault.has_value());
+  ASSERT_TRUE(faulted.fault != nullptr);
   EXPECT_EQ(faulted.fault->code, core::FaultCode::kProcessExited);
+  EXPECT_TRUE(faulted.launch_restart_required);
   EXPECT_EQ(faulted.fault->operator_action, core::FaultOperatorAction::kRecover);
   EXPECT_TRUE(faulted.fault->clearable);
 
@@ -264,7 +295,8 @@ TEST_F(IoProviderComponentAdapterTest, PrepareStartsAnExitedProcessAgain) {
   EXPECT_EQ(process.restarts, 1);
   const auto after = driver->State(clock->now());
   EXPECT_EQ(after.lifecycle, ComponentLifecycle::kPrepared);
-  EXPECT_FALSE(after.fault.has_value());
+  EXPECT_FALSE(after.launch_restart_required);
+  EXPECT_FALSE(after.fault != nullptr);
   // A running process is never restarted.
   EXPECT_EQ(Run(ComponentAction::kPrepare).outcome, ActionOutcome::kSucceeded);
   EXPECT_EQ(process.restarts, 1);
@@ -320,8 +352,7 @@ TEST_F(IoProviderComponentAdapterTest, AFailedRestartLeavesTheFaultAndCanBeTried
   ScriptedProcess process;
   process.Attach(*driver);
   *process.exited = true;
-  process.refusal = core::ErrorDTO{"component_driver_restart_failed",
-                                   "The simulated PLC ended again", {}};
+  process.refusal = core::MakeError("component_driver_restart_failed");
   const auto failed = Run(ComponentAction::kRecover);
   EXPECT_EQ(failed.outcome, ActionOutcome::kFailed);
   ASSERT_TRUE(failed.error.has_value());
@@ -395,19 +426,113 @@ TEST_F(IoProviderComponentAdapterTest, StaleWarningStreamIsShownNotAFault) {
                                   core::StreamSeverityDTO::kWarning);
   const auto state = driver->State(clock->now());
   EXPECT_EQ(state.lifecycle, ComponentLifecycle::kEnabled);
-  EXPECT_FALSE(state.fault.has_value());
+  EXPECT_FALSE(state.fault != nullptr);
   ASSERT_EQ(state.streams.size(), 1U);
   EXPECT_EQ(state.streams[0].freshness, core::StreamFreshness::kStale);
 }
 
-TEST_F(IoProviderComponentAdapterTest, StaleFaultStreamIsAStreamStaleFault) {
+// OD-498 (g): a `fault` stream gone stale latches the component's
+// `fault_stream_stale` with operator action `recover`, as the bank's and
+// the xArm's: Prepare, Enable and Recover are refused while it is stale;
+// once it reports again the fault stays and refuses Enable until Recover.
+TEST_F(IoProviderComponentAdapterTest, StaleFaultStreamLatchesUntilRecover) {
   InstallMockInput();
   ASSERT_EQ(Run(ComponentAction::kPrepare).outcome, ActionOutcome::kSucceeded);
-  const auto stream = StaleStream("ready", core::StreamSeverityDTO::kFault);
-  const auto state = driver->State(clock->now());
+  auto stream = StaleStream("ready", core::StreamSeverityDTO::kFault);
+  auto state = driver->State(clock->now());
   ASSERT_EQ(state.lifecycle, ComponentLifecycle::kFault);
-  ASSERT_TRUE(state.fault.has_value());
+  ASSERT_NE(state.fault, nullptr);
   EXPECT_EQ(state.fault->code, core::FaultCode::kStreamStale);
+  EXPECT_EQ(state.fault->operator_action, core::FaultOperatorAction::kRecover);
+  EXPECT_TRUE(state.fault->clearable);
+  for (const auto action :
+       {ComponentAction::kPrepare, ComponentAction::kEnable, ComponentAction::kRecover}) {
+    const auto refused = Run(action);
+    EXPECT_EQ(refused.outcome, ActionOutcome::kFailed);
+    ASSERT_TRUE(refused.error.has_value());
+    EXPECT_EQ(refused.error->code, "fault_stream_stale");
+  }
+  // The stream reports again (kept live meanwhile: its budget is 1 ms).
+  std::atomic<bool> reporting{true};
+  std::thread sender([&] {
+    while (reporting.load()) {
+      stream->RecordArrival();
+      host_component_stream_health()->Evaluate();
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+  });
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (StreamState("ready") != core::StreamLivenessStateDTO::kLive &&
+         std::chrono::steady_clock::now() < give_up)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  state = driver->State(clock->now());
+  ASSERT_NE(state.fault, nullptr);
+  EXPECT_EQ(state.fault->code, core::FaultCode::kStreamStale);
+  EXPECT_EQ(Run(ComponentAction::kEnable).outcome, ActionOutcome::kFailed);
+  // Recover clears it (retried: on a loaded machine one 1 ms budget may lapse).
+  bool recovered = false;
+  for (int attempt = 0; attempt < 50 && !recovered; ++attempt)
+    recovered = Run(ComponentAction::kRecover).outcome == ActionOutcome::kSucceeded;
+  EXPECT_TRUE(recovered);
+  state = driver->State(clock->now());
+  EXPECT_FALSE(state.fault != nullptr &&
+               state.fault->code == core::FaultCode::kStreamStale &&
+               StreamState("ready") == core::StreamLivenessStateDTO::kLive);
+  reporting.store(false);
+  sender.join();
+}
+
+/// A SetBool output device without ROS (OD-499 (51) (j)): the record's model
+/// device with the SetBool capabilities; its answers are posted as the
+/// SetBool answer callback posts them.
+class SetBoolFake final : public IoScheduledDevice {
+public:
+  SetBoolFake(core::IClock &clock, std::shared_ptr<core::IScheduler> scheduler)
+      : IoScheduledDevice(std::string(kSignal.controllable_component_id.value()),
+                          {{kSignal.name, core::IoSignalDirection::kOutput, 0}},
+                          ros_service_io_capabilities(500'000'000), {}, clock,
+                          std::move(scheduler), {}, false) {}
+  void Open() { Start(); }
+  bool Send(const IoCommand &) override { return true; }
+};
+
+// C3, OD-498 (h), OD-499 (51) (a) and (j): answers a stalled device tick
+// hasn't drained wait in the SetBool device's inbox, sized at configuration;
+// one more is lost and latches the record's `io_inbox_full` fault until
+// Recover, which restarts the device's model.
+TEST_F(IoProviderComponentAdapterTest, AFullSetBoolInboxIsIoInboxFullUntilRecover) {
+  InstallMockInput();
+  auto scheduler = std::make_shared<core::ManualScheduler>();
+  auto device = std::make_shared<SetBoolFake>(*clock, scheduler);
+  device->Open();
+  {
+    auto lock = driver->AcquireDelivery();
+    EXPECT_TRUE(driver->ReplaceModelDevicesLocked({device}).empty());
+  }
+  ASSERT_EQ(Run(ComponentAction::kPrepare).outcome, ActionOutcome::kSucceeded);
+  ASSERT_EQ(Run(ComponentAction::kEnable).outcome, ActionOutcome::kSucceeded);
+  const auto capacity = device->model().inbox_capacity();
+  EXPECT_EQ(capacity, 2U);  // one call in flight on one output; two cells at least
+  // The device tick stalls: nothing drains.
+  for (std::size_t nth = 0U; nth <= capacity; ++nth)
+    static_cast<void>(
+        device->model().PostAnswer(1U, 0U, IoCallAnswer::kApplied, 0, clock->now()));
+  auto state = driver->State(clock->now());
+  ASSERT_EQ(state.lifecycle, ComponentLifecycle::kFault);
+  ASSERT_NE(state.fault, nullptr);
+  EXPECT_EQ(state.fault->code, core::FaultCode::kIoInboxFull);
+  EXPECT_EQ(core::to_string(state.fault->code), "io_inbox_full");
+  EXPECT_EQ(state.fault->operator_action, core::FaultOperatorAction::kRecover);
+  EXPECT_TRUE(state.fault->clearable);
+  ASSERT_NE(state.fault->details.Ascomponent_fault(), nullptr);
+  EXPECT_EQ(state.fault->details.Ascomponent_fault()->inbox_capacity, static_cast<std::int64_t>(capacity));
+  // The tick runs again: still a fault until Recover.
+  scheduler->advance_to(clock->now());
+  EXPECT_EQ(driver->State(clock->now()).fault->code, core::FaultCode::kIoInboxFull);
+  ASSERT_EQ(Run(ComponentAction::kRecover).outcome, ActionOutcome::kSucceeded);
+  EXPECT_FALSE(device->model().InboxOverflowed());
+  EXPECT_FALSE(driver->State(clock->now()).fault != nullptr);
+  device->Shutdown();
 }
 
 TEST_F(IoProviderComponentAdapterTest, InputOnlyComponentOffersNoManualWrite) {
@@ -485,7 +610,7 @@ protected:
     auto lock = record->AcquireDelivery();
     const auto installed = record->InstallResourcesLocked(
         lock, {input}, {}, [] {}, std::move(lifecycle), {}, owner);
-    ASSERT_TRUE(installed.ok()) << installed.error().message;
+    ASSERT_TRUE(installed.ok()) << installed.error().code;
   }
 
   bool WaitFor(const std::function<bool()> &condition) {
@@ -646,11 +771,33 @@ TEST_F(IoDeviceSendersTest,
                   lock, {}, {installed}, [] {}, {}, {}, old)
             .ok());
   }
+  // The SetBool output as the fourth adapter of the write model (OD-495
+  // (7)), with the channel's lost-peer bound.
+  auto scheduler = std::make_shared<core::ManualScheduler>();
+  auto device = RosBooleanIoDevice::Create(
+      std::string(kSignal.controllable_component_id.value()), {{kSignal, output}},
+      ros_service_io_capabilities(output->lost_after_ns()), {}, *clock, scheduler);
+  {
+    auto lock = driver->AcquireDelivery();
+    EXPECT_TRUE(driver->ReplaceModelDevicesLocked({device}).empty());
+  }
   ASSERT_TRUE(WaitFor([&] { return output->ServiceReady(); }));
   PrepareAndEnable(*driver);
-  std::stop_source stop;
-  stop.request_stop();
-  const auto result = driver->SetOutput(kSignal.name, true, stop.get_token());
+  auto pending = std::async(std::launch::async, [&] {
+    return driver->SetOutput(kSignal.name, true, std::stop_token{});
+  });
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (device->model().Status(clock->now()).waiting < 1U &&
+         std::chrono::steady_clock::now() < until)
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  // Sent at the next tick; the old owner's executor never runs, so no
+  // answer arrives and the lost-peer bound ends the write unknown.
+  clock->advance(kRosBooleanSendPeriodNs);
+  scheduler->advance_to(clock->now());
+  clock->advance(output->lost_after_ns() + kRosBooleanSendPeriodNs);
+  scheduler->advance_to(clock->now());
+  ASSERT_EQ(pending.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto result = pending.get();
   // The write's typed outcome is returned; the component's activity is not
   // latched by an unknown output (OD-44: outputs rely on read-back).
   ASSERT_EQ(result.outcome, ActionOutcome::kUnknown);
@@ -683,7 +830,7 @@ TEST_F(IoDeviceSendersTest,
             ActionOutcome::kSucceeded);
   EXPECT_EQ(driver->State(clock->now()).activity,
             core::ComponentActivity::kIdle);
-  EXPECT_FALSE(driver->State(clock->now()).fault.has_value());
+  EXPECT_FALSE(driver->State(clock->now()).fault != nullptr);
   EXPECT_EQ(result.outcome, ActionOutcome::kUnknown);
   EXPECT_LE(requests, 1U);
   driver->Shutdown();
@@ -770,9 +917,12 @@ TEST_F(IoDeviceSendersTest, RecoveryPreservesUnrelatedFaultWithSameErrorCode) {
   InstallRosInput(driver, owner, [](bool disabled) {
     if (disabled)
       return core::Result<void>::Ok();
-    return core::Result<void>::Err({"ros_transport_executor_failed",
-                                    "independent lifecycle failure",
-                                    {{"io_source_transition_effects", "1"}}});
+    // `ros_transport_executor_failed` carries no reason of its own; its
+    // effect is possible, so the device records the fault.
+    link::ErrorDetailsComponentActionT details;
+    details.effect = "possible";
+    return core::Result<void>::Err(
+        core::MakeError("ros_transport_executor_failed", std::move(details)));
   });
   ASSERT_EQ(Run(ComponentAction::kPrepare).outcome, ActionOutcome::kSucceeded);
   ASSERT_EQ(Run(ComponentAction::kEnable).outcome, ActionOutcome::kFailed);
@@ -789,8 +939,9 @@ TEST_F(IoDeviceSendersTest, RecoveryPreservesUnrelatedFaultWithSameErrorCode) {
   IoProviderDriverRecord::ActivateRosOwnerRecovery(*staged.value());
   const auto state = driver->State(clock->now());
   ASSERT_EQ(state.lifecycle, ComponentLifecycle::kFault);
-  ASSERT_TRUE(state.fault.has_value());
-  EXPECT_EQ(state.fault->message, "independent lifecycle failure");
+  ASSERT_NE(state.fault, nullptr);
+  EXPECT_EQ(state.fault->code, core::FaultCode::kCommunication);
+  EXPECT_FALSE(state.fault->reason.has_value());
 }
 
 TEST_F(IoDeviceSendersTest, RecoveryClearsMatchingOwnerFaultFromInputRebind) {
@@ -865,7 +1016,7 @@ TEST_F(IoDeviceSendersTest, SendersGoneFaultsAnEnabledDevice) {
   ASSERT_TRUE(WaitFor([&] { return driver->State(clock->now()).lifecycle == ComponentLifecycle::kFault; }));
   const auto state = driver->State(clock->now());
   ASSERT_EQ(state.lifecycle, ComponentLifecycle::kFault);
-  ASSERT_TRUE(state.fault.has_value());
+  ASSERT_NE(state.fault, nullptr);
   EXPECT_EQ(state.fault->code, core::FaultCode::kCommunication);
   EXPECT_EQ(state.fault->operator_action, core::FaultOperatorAction::kRecover);
   // Recover needs a sender back.
@@ -888,7 +1039,7 @@ TEST_F(IoDeviceSendersTest, FaultIsHeldUntilRecoverAfterSendersReturn) {
   ASSERT_EQ(Run(ComponentAction::kRecover).outcome, ActionOutcome::kSucceeded);
   const auto state = driver->State(clock->now());
   EXPECT_EQ(state.lifecycle, ComponentLifecycle::kPrepared);
-  EXPECT_FALSE(state.fault.has_value());
+  EXPECT_FALSE(state.fault != nullptr);
   ASSERT_EQ(Run(ComponentAction::kEnable).outcome, ActionOutcome::kSucceeded);
 }
 
@@ -898,7 +1049,7 @@ TEST_F(IoDeviceSendersTest, NeverHadSendersIsNoFault) {
   PrepareAndEnable(*driver);
   const auto state = driver->State(clock->now());
   EXPECT_EQ(state.lifecycle, ComponentLifecycle::kEnabled);
-  EXPECT_FALSE(state.fault.has_value());
+  EXPECT_FALSE(state.fault != nullptr);
 }
 
 TEST_F(IoDeviceSendersTest, SilenceAloneIsNoFault) {
@@ -946,7 +1097,7 @@ TEST_F(IoDeviceSendersTest, ReinstalledDeviceCountsOnlyAfterItsInstall) {
   StartSender();
   const auto state = reinstalled->State(clock->now());
   EXPECT_EQ(state.lifecycle, ComponentLifecycle::kEnabled);
-  EXPECT_FALSE(state.fault.has_value());
+  EXPECT_FALSE(state.fault != nullptr);
 }
 
 TEST_F(IoDeviceSendersTest, InputsStreamIsDeclaredOnlyWithABudgetRow) {
@@ -991,7 +1142,7 @@ TEST_F(IoDeviceSendersTest, SilentInputsStreamIsAStreamStaleFault) {
     return driver->State(clock->now()).lifecycle == ComponentLifecycle::kFault;
   }));
   const auto state = driver->State(clock->now());
-  ASSERT_TRUE(state.fault.has_value());
+  ASSERT_NE(state.fault, nullptr);
   EXPECT_EQ(state.fault->code, core::FaultCode::kStreamStale);
 }
 

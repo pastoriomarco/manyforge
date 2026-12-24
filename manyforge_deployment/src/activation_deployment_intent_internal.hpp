@@ -53,6 +53,9 @@ struct ActivationDeploymentComponent final {
   /// and owner-less components.
   std::optional<std::string> owner{};
   std::optional<std::string> role{};
+  /// A fixed camera's hand-eye record beside its `root_pose_in_cell`
+  /// (OD-471 F4); the compiler checks it. No runtime effect.
+  std::optional<CanonicalValue> calibration{};
 };
 
 /// A member row with `active: false` (or under an inactive owner): left out
@@ -74,7 +77,6 @@ struct ActivationDeploymentIntent final {
   /// attachments (`primary` marks the primary tool of an interface).
   CanonicalValue attachments;
   CanonicalValue policies;
-  std::optional<CanonicalValue> compatibility;
   std::vector<ActivationDeploymentComponent> components;
   CanonicalValue normalized_root;
   /// Optional `assistant_model_components`: assistant-profile model endpoint

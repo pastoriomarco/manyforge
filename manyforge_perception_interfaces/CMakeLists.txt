@@ -1,7 +1,7 @@
 # Copyright 2026 Marco Pastorio
 # SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_perception_interfaces VERSION 0.4.2)
+project(manyforge_perception_interfaces VERSION 0.5.0)
 
 find_package(ament_cmake REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
@@ -14,7 +14,10 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Region.msg"
   "msg/Detection.msg"
   "msg/Instance.msg"
+  "msg/InstanceMask.msg"
+  "msg/InstanceMasks.msg"
   "msg/JobTiming.msg"
+  "msg/ProviderStatus.msg"
   DEPENDENCIES builtin_interfaces std_msgs geometry_msgs
 )
 

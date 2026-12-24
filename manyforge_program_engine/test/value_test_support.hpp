@@ -4,6 +4,7 @@
 // store's frames, events and publication faults, and host answers. Every
 // test runs on its thread with no sleep; the writer threads are joined.
 
+#include <functional>
 #include <gtest/gtest.h>
 
 #include "manyforge_program_engine/program_values.hpp"
@@ -12,6 +13,12 @@
 #include "manyforge_program_engine/value_store.hpp"
 
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_link_schema/encoder.hpp>
+#include <manyforge_link_schema/l1_encode.generated.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_private_stream/engine_link.hpp>
+
+#include <flatbuffers/flatbuffers.h>
 
 #include <cstdlib>
 #include <map>
@@ -67,7 +74,7 @@ inline std::shared_ptr<const ProgramValues> Program(
   input.value_expressions = std::move(expressions);
   auto compiled = ProgramValues::Compile(std::move(input));
   if (auto *refused = std::get_if<TypedError>(&compiled)) {
-    ADD_FAILURE() << "the Program values were refused: " << refused->message;
+    ADD_FAILURE() << "the Program values were refused: " << ErrorJson(*refused);
     std::abort();
   }
   return std::get<std::shared_ptr<const ProgramValues>>(std::move(compiled));
@@ -84,7 +91,12 @@ class RecordingFrames final : public OwnerFrameSender {
 
 class RecordingEvents final : public RunEventSink {
  public:
-  void Post(RunEvent event) override { events.push_back(std::move(event)); }
+  void Post(RunEvent event) override {
+    if (deliver)
+      deliver(std::move(event));
+    else
+      events.push_back(std::move(event));
+  }
   [[nodiscard]] std::vector<ValueMet> Met() const {
     std::vector<ValueMet> met;
     for (const auto &event : events)
@@ -93,6 +105,8 @@ class RecordingEvents final : public RunEventSink {
     return met;
   }
   std::vector<RunEvent> events;
+  /// Set: events go to the run at once, as in the product, and are not kept.
+  std::function<void(RunEvent)> deliver;
 };
 
 class RecordingFaults final : public PublicationFaultSink {
@@ -128,12 +142,26 @@ class MemoryPersistent final : public PersistentValues {
     stored.erase(declaration.key);
     return std::nullopt;
   }
+  std::optional<TypedError> CheckBatch(std::span<const PersistentValueEdit>) const override { return refuse; }
+  std::optional<TypedError> CommitBatch(std::span<const PersistentValueEdit> edits, const WriteOrigin &) override {
+    if (refuse.has_value())
+      return refuse;
+    for (const auto &edit : edits)
+      if (edit.value != nullptr)
+        stored[edit.declaration->key] = *edit.value;
+      else
+        stored.erase(edit.declaration->key);
+    return std::nullopt;
+  }
   void Drop(const KeyDeclaration &declaration, const std::string_view reason,
-            std::string) override {
+            const TypedError &notice) override {
     dropped.emplace_back(declaration.key, std::string(reason));
+    dropped_codes.emplace_back(notice.code());
   }
   std::map<std::string, CanonicalValue> stored;
   std::vector<std::pair<std::string, std::string>> dropped;
+  /// The typed notices' codes, in the order of `dropped`.
+  std::vector<std::string> dropped_codes;
   std::optional<TypedError> refuse;
 };
 
@@ -144,7 +172,7 @@ inline std::unique_ptr<ValueStore> OpenStore(
   auto opened = ValueStore::Open(std::move(program), run, persistent, restored,
                                  events, frames);
   if (auto *refused = std::get_if<TypedError>(&opened)) {
-    ADD_FAILURE() << "the store was refused: " << refused->message;
+    ADD_FAILURE() << "the store was refused: " << ErrorJson(*refused);
     std::abort();
   }
   return std::get<std::unique_ptr<ValueStore>>(std::move(opened));
@@ -157,6 +185,14 @@ inline WriteOrigin NodeOrigin(std::string node, const std::uint64_t attempt = 1U
   origin.node_instance_id = std::move(node);
   origin.node_attempt_id = attempt;
   return origin;
+}
+
+/// `value` written to `key` as node `node`'s result (prepared, then
+/// committed at the result), as Select next part writes the part it took.
+inline void WriteNodeResult(ValueStore &store, std::string key, CanonicalValue value, std::string node) {
+  auto prepared = store.PrepareResultWrite({KeyWrite{std::move(key), std::move(value)}}, NodeOrigin(std::move(node)));
+  ASSERT_TRUE(std::holds_alternative<PreparedWrite>(prepared));
+  ASSERT_FALSE(store.CommitAtResult(std::get<PreparedWrite>(std::move(prepared))));
 }
 
 inline WriteOrigin OperatorOrigin() {
@@ -178,28 +214,57 @@ inline PublicationScope RunScope(const std::optional<RunId> run = RunId{7}) {
   return scope;
 }
 
-inline el::Result Accepted(const std::string &epoch = "epoch-1",
-                           const std::string &status = "accepted") {
-  el::Result result;
-  // The host names the accepted frame's sequence, none when superseded
-  // (execution_host_surface.cpp `accepted_sequence`).
-  result.outcome = CanonicalValue::Object{
-      {"accepted_sequence", status == "accepted" ? CanonicalValue(std::string("1")) : CanonicalValue()},
-      {"source_epoch", CanonicalValue(epoch)},
-      {"status", CanonicalValue(status)}};
-  return result;
+/// An encoded L1 result frame (tests): owns its bytes and reads as the
+/// verified frame the publisher is given.
+class ResultBytes {
+ public:
+  explicit ResultBytes(const link::L1ResultFrameIn &in) : ResultBytes(in, nullptr) {}
+  /// A refusal: `error` encoded first by engine_link::EncodeError (as the
+  /// host's link does: an arm named by its type alone becomes its empty
+  /// table), then the frame with it.
+  ResultBytes(link::L1ResultFrameIn in, const link::LinkErrorIn *error) {
+    link::Encoder encoder(link::catalog::kL1FrameRequestBytes, 64U, false);
+    encoder.Begin();
+    link::LinkErrorIn built;
+    if (error != nullptr) {
+      built.built = engine_link::EncodeError(encoder, *error);
+      in.error = &built;
+    }
+    const auto bytes = encoder.Finish(link::Encode(encoder, in), nullptr);
+    EXPECT_FALSE(bytes.empty()) << "the test's L1 result did not encode";
+    bytes_.assign(bytes.begin(), bytes.end());
+  }
+  [[nodiscard]] const link::L1ResultFrame &frame() const {
+    return *flatbuffers::GetRoot<link::L1ResultFrame>(bytes_.data());
+  }
+  operator const link::L1ResultFrame &() const { return frame(); }  // NOLINT(google-explicit-constructor)
+
+ private:
+  std::vector<std::uint8_t> bytes_;
+};
+
+/// The host's publication reply. `status` "accepted" names the frame's
+/// sequence, "superseded" none; any other text is a result without a reply
+/// (an invalid answer).
+inline ResultBytes Accepted(const std::string &epoch = "epoch-1",
+                            const std::string &status = "accepted") {
+  link::PublishProgramBbkeysReplyIn reply;
+  reply.status = status == "superseded" ? link::BlackboardAckStatus::superseded
+                                        : link::BlackboardAckStatus::accepted;
+  reply.program_binding_id = "binding-1";
+  reply.source_epoch = epoch;
+  if (status == "accepted")
+    reply.accepted_sequence = std::string_view("1");
+  link::L1ResultFrameIn result;
+  if (status == "accepted" || status == "superseded")
+    result.value = {link::L1Result::values_publish_program_bbkeys, &reply};
+  return ResultBytes(result);
 }
 
-inline el::Result Refused(std::string code, std::string reason = {}) {
-  el::Result result;
-  el::LinkError error;
-  error.code = std::move(code);
-  error.message = "refused";
-  if (!reason.empty())
-    error.details = {{"reason", CanonicalValue(std::move(reason))}};
-  error.producer = "kernel";
-  result.outcome = std::move(error);
-  return result;
+/// The host's refusal: `code` (its arm without members) and its `reason`.
+inline ResultBytes Refused(const std::string &code, const std::optional<link::ErrorReason> reason = std::nullopt) {
+  const link::LinkErrorIn error = engine_link::CodeError(code, reason, "kernel");
+  return ResultBytes(link::L1ResultFrameIn{}, &error);
 }
 
 inline const CanonicalValue &Member(const CanonicalValue::Object &object,
@@ -214,15 +279,26 @@ inline const CanonicalValue &Member(const CanonicalValue::Object &object,
 
 /// The rows of a frame: name → wire value.
 inline std::map<std::string, CanonicalValue> Rows(const PublicationFrame &frame) {
+  // The frame's typed rows as the tests compare them (int64: decimal text).
   std::map<std::string, CanonicalValue> rows;
-  for (const auto &row : Member(frame.request.members, "values").as_array())
-    rows[Member(row.as_object(), "name").as_string()] =
-        Member(row.as_object(), "value");
+  for (const PublicationRow &row : frame.rows)
+    switch (row.kind) {
+      case link::ValueKind::Bool:
+        rows[row.name] = CanonicalValue(row.boolean);
+        break;
+      case link::ValueKind::Number:
+        rows[row.name] = CanonicalValue(row.number);
+        break;
+      case link::ValueKind::Text:
+        rows[row.name] = CanonicalValue(row.text);
+        break;
+      default:
+        rows[row.name] = CanonicalValue();
+        break;
+    }
   return rows;
 }
 
-inline std::string Sequence(const PublicationFrame &frame) {
-  return Member(frame.request.members, "message_sequence").as_string();
-}
+inline std::string Sequence(const PublicationFrame &frame) { return std::to_string(frame.sequence); }
 
 }  // namespace manyforge::program_engine::test

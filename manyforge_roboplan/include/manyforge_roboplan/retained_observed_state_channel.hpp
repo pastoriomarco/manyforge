@@ -1,5 +1,7 @@
 #pragma once
 
+#include <manyforge_core/types/typed_error.hpp>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -150,15 +152,10 @@ public:
     if (cancellation.stop_requested() ||
         (deadline_ns >= 0 && received_timestamp_ns >= deadline_ns)) {
       return {RetainedStateProjectionStatus::kFailed,
-              core::ErrorDTO{
-                  "invalid_request",
-                  cancellation.stop_requested()
-                      ? "retained state publication was cancelled"
-                      : "retained state publication missed its deadline",
-                  {{"reason",
-                    cancellation.stop_requested()
-                        ? "retained_state_publication_cancelled"
-                        : "retained_state_publication_deadline_expired"}}}};
+              core::MakeError(core::kErrorRequestInvalidCode,
+                              cancellation.stop_requested()
+                                  ? core::ErrorReason::retained_state_publication_cancelled
+                                  : core::ErrorReason::retained_state_publication_deadline_expired)};
     }
     static_cast<void>(positions_si);
     static_cast<void>(velocities_si);
@@ -166,11 +163,8 @@ public:
     static_cast<void>(received_timestamp_ns);
     return {
         RetainedStateProjectionStatus::kFailed,
-        core::ErrorDTO{
-            "invalid_request",
-            "bounded retained state publication is "
-            "not available",
-            {{"reason", "retained_state_bounded_publication_unavailable"}}}};
+        core::MakeError(core::kErrorRequestInvalidCode,
+                        core::ErrorReason::retained_state_bounded_publication_unavailable)};
   }
   [[nodiscard]] virtual RetainedStateProjectionResult
   project_latest(std::int64_t now_ns, RetainedStateProjectionMode mode) = 0;
@@ -185,20 +179,14 @@ public:
                         std::stop_token cancellation) const {
     if (cancellation.stop_requested() ||
         (deadline_ns >= 0 && now_ns >= deadline_ns)) {
-      return core::Result<core::ObservedStateSnapshotDTO>::Err(core::ErrorDTO{
-          "invalid_request",
-          cancellation.stop_requested()
-              ? "retained state read was cancelled"
-              : "retained state read missed its deadline",
-          {{"reason", cancellation.stop_requested()
-                          ? "retained_state_read_cancelled"
-                          : "retained_state_read_deadline_expired"}}});
+      return core::Result<core::ObservedStateSnapshotDTO>::Err(core::MakeError(
+          core::kErrorRequestInvalidCode,
+          cancellation.stop_requested() ? core::ErrorReason::retained_state_read_cancelled
+                                        : core::ErrorReason::retained_state_read_deadline_expired));
     }
     static_cast<void>(now_ns);
-    return core::Result<core::ObservedStateSnapshotDTO>::Err(core::ErrorDTO{
-        "invalid_request",
-        "bounded retained state read is not available",
-        {{"reason", "retained_state_bounded_read_unavailable"}}});
+    return core::Result<core::ObservedStateSnapshotDTO>::Err(core::MakeError(
+        core::kErrorRequestInvalidCode, core::ErrorReason::retained_state_bounded_read_unavailable));
   }
   [[nodiscard]] virtual core::Result<core::ControlledStateDTO>
   current_controlled_state() const = 0;

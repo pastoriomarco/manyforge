@@ -26,7 +26,11 @@ examples/isaac_manipulator_scene_light/meshes/NOTICE.md.
 
 ### UFACTORY xarm_ros2 robot descriptions
 Files: manyforge_example_models/models/lite6_lite_gripper/,
-       manyforge_example_models/models/uf850_xarm_gripper/
+       manyforge_example_models/models/uf850_xarm_gripper/,
+       manyforge_example_models/models/d435_bracket/meshes/ (the
+       camera bracket, d435_with_cam_stand.stl from meshes/camera/realsense),
+       manyforge_example_models/models/realsense_d435/ (the camera frames of
+       urdf/camera/realsense_d435i.urdf.xacro)
 Copyright (c) 2018, UFACTORY Inc.
 License: BSD-3-Clause
 License file: licenses/xarm_ros2.LICENSE in each model folder
@@ -130,12 +134,16 @@ Source: built from source by default (ROS_BASE=source): the upstream
         in floors.repos. The ROS_BASE=apt variant installs them from the
         NVIDIA Isaac ROS buildfarm instead.
 
-### ros2_control and ros2_controllers (incl. joint_trajectory_controller 6.10.1)
+The source build includes Fast DDS, Eclipse Cyclone DDS and Zenoh.
+For middleware releases, upstream sources and licence declarations, see
+THIRD_PARTY_NOTICES.md, ROS 2.
+
+### ros2_control and ros2_controllers (incl. joint_trajectory_controller 6.11.1)
 License: Apache-2.0 (controller_manager_msgs: BSD, as declared)
 Source: https://github.com/ros-controls/ros2_control (6.10.1),
-        https://github.com/ros-controls/ros2_controllers (6.10.1); built
+        https://github.com/ros-controls/ros2_controllers (6.11.1); built
         from source with ROS 2 above (the apt variant builds
-        joint_trajectory_controller and parallel_gripper_controller 6.10.1
+        joint_trajectory_controller and parallel_gripper_controller 6.11.1
         from source over the apt ros2_control)
 
 ### realtime_tools 5.4.0
@@ -165,6 +173,24 @@ Source: https://github.com/pastoriomarco/xarm_ros2 (branch
 The image is based on Ubuntu 24.04 and copies Node.js 22 (MIT) with npm
 (Artistic-2.0) from the official node:22-slim image. Ubuntu packages are
 under their own licenses; see /usr/share/doc/*/copyright in the image.
+
+### NVIDIA Isaac ROS 5.1.0, CUDA, TensorRT, CV-CUDA and VPI (perception image)
+Copyright (c) NVIDIA CORPORATION & AFFILIATES
+Only in the optional perception image, which you build yourself with
+Dockerfile.perception-isaac-ros; the workbench image does not contain them.
+Licences as each Isaac ROS package declares them in its package.xml:
+  Apache-2.0: isaac_ros_dnn_image_encoder, isaac_ros_foundationpose,
+    isaac_ros_foundationpose_models_install, isaac_ros_image_proc,
+    isaac_ros_rtdetr, isaac_ros_rtdetr_models_install,
+    isaac_ros_stereo_image_proc, isaac_ros_tensor_proc,
+    isaac_ros_tensor_rt, isaac_ros_yolov8
+  NVIDIA Isaac ROS Software License: isaac_ros_common,
+    isaac_ros_cvcuda_utils, isaac_ros_tensor_msgs, isaac_ros_topic_tools,
+    isaac_ros_vpi_utils
+CUDA, TensorRT, CV-CUDA and VPI are under their own licences; see each
+project. Check NVIDIA's terms before you redistribute the built image.
+Source: https://github.com/NVIDIA-ISAAC-ROS and the base image
+        nvcr.io/nvidia/isaac/ros
 
 The workbench image carries the licence files of the components above
 that their installed products do not, verbatim, in

@@ -1,19 +1,20 @@
 {
   "component": "manyforge.program_runner",
-  "event_id": "event-90e4ad469beba358b16fa94a5a925efa",
+  "event_id": "event-e552359540386738c7d456073269a85c",
   "event_type": "program_flight_recorder",
-  "occurred_at_ns": "105900000000",
-  "occurred_at_wall": "2026-11-18T11:08:25.900000+00:00",
+  "occurred_at_ns": "106000000000",
+  "occurred_at_wall": "2026-11-18T11:08:26.000000000Z",
   "payload": {
     "application_start_id": "3f9a0000000000a1",
     "attempts": [
       {
+        "assessment": null,
         "caused_by": null,
         "duration_ms": 100,
         "ended_by": null,
         "error": null,
         "finished_at_ns": "100100000000",
-        "finished_at_wall": "2026-11-18T11:08:20.100000+00:00",
+        "finished_at_wall": "2026-11-18T11:08:20.100000000Z",
         "node_attempt_id": 1,
         "node_id": "logic.set_value",
         "node_instance_id": "count_up",
@@ -21,16 +22,16 @@
         "program_run_id": 7,
         "scene_operation": null,
         "scene_resource_id": null,
-        "started_at_wall": "2026-11-18T11:08:20+00:00",
-        "triggers": null
+        "started_at_wall": "2026-11-18T11:08:20.000000000Z"
       },
       {
+        "assessment": null,
         "caused_by": null,
         "duration_ms": 100,
         "ended_by": null,
         "error": null,
         "finished_at_ns": "100200000000",
-        "finished_at_wall": "2026-11-18T11:08:20.200000+00:00",
+        "finished_at_wall": "2026-11-18T11:08:20.200000000Z",
         "node_attempt_id": 2,
         "node_id": "logic.check_condition",
         "node_instance_id": "check_ready",
@@ -38,16 +39,16 @@
         "program_run_id": 7,
         "scene_operation": null,
         "scene_resource_id": null,
-        "started_at_wall": "2026-11-18T11:08:20.100000+00:00",
-        "triggers": null
+        "started_at_wall": "2026-11-18T11:08:20.100000000Z"
       },
       {
+        "assessment": null,
         "caused_by": null,
         "duration_ms": 100,
         "ended_by": null,
         "error": null,
         "finished_at_ns": "100300000000",
-        "finished_at_wall": "2026-11-18T11:08:20.300000+00:00",
+        "finished_at_wall": "2026-11-18T11:08:20.300000000Z",
         "node_attempt_id": 3,
         "node_id": "logic.set_value",
         "node_instance_id": "count_up",
@@ -55,16 +56,16 @@
         "program_run_id": 7,
         "scene_operation": null,
         "scene_resource_id": null,
-        "started_at_wall": "2026-11-18T11:08:20.200000+00:00",
-        "triggers": null
+        "started_at_wall": "2026-11-18T11:08:20.200000000Z"
       },
       {
+        "assessment": null,
         "caused_by": null,
         "duration_ms": 100,
         "ended_by": null,
         "error": null,
         "finished_at_ns": "100400000000",
-        "finished_at_wall": "2026-11-18T11:08:20.400000+00:00",
+        "finished_at_wall": "2026-11-18T11:08:20.400000000Z",
         "node_attempt_id": 4,
         "node_id": "logic.check_condition",
         "node_instance_id": "check_ready",
@@ -72,16 +73,16 @@
         "program_run_id": 7,
         "scene_operation": null,
         "scene_resource_id": null,
-        "started_at_wall": "2026-11-18T11:08:20.300000+00:00",
-        "triggers": null
+        "started_at_wall": "2026-11-18T11:08:20.300000000Z"
       },
       {
+        "assessment": null,
         "caused_by": null,
         "duration_ms": 100,
         "ended_by": null,
         "error": null,
         "finished_at_ns": "100500000000",
-        "finished_at_wall": "2026-11-18T11:08:20.500000+00:00",
+        "finished_at_wall": "2026-11-18T11:08:20.500000000Z",
         "node_attempt_id": 5,
         "node_id": "logic.set_value",
         "node_instance_id": "count_up",
@@ -89,16 +90,16 @@
         "program_run_id": 7,
         "scene_operation": null,
         "scene_resource_id": null,
-        "started_at_wall": "2026-11-18T11:08:20.400000+00:00",
-        "triggers": null
+        "started_at_wall": "2026-11-18T11:08:20.400000000Z"
       },
       {
+        "assessment": null,
         "caused_by": null,
         "duration_ms": 100,
         "ended_by": null,
         "error": null,
         "finished_at_ns": "100600000000",
-        "finished_at_wall": "2026-11-18T11:08:20.600000+00:00",
+        "finished_at_wall": "2026-11-18T11:08:20.600000000Z",
         "node_attempt_id": 6,
         "node_id": "logic.check_condition",
         "node_instance_id": "check_ready",
@@ -106,20 +107,25 @@
         "program_run_id": 7,
         "scene_operation": null,
         "scene_resource_id": null,
-        "started_at_wall": "2026-11-18T11:08:20.500000+00:00",
-        "triggers": null
+        "started_at_wall": "2026-11-18T11:08:20.500000000Z"
       },
       {
+        "assessment": null,
         "caused_by": null,
         "duration_ms": 100,
         "ended_by": null,
         "error": {
           "code": "program_node_failed",
-          "details": null,
-          "message": "condition is not true"
+          "details": {},
+          "producer": "program_runner",
+          "reason": "condition_false",
+          "reference": {
+            "sequence": 1,
+            "writer_epoch": 7
+          }
         },
         "finished_at_ns": "100700000000",
-        "finished_at_wall": "2026-11-18T11:08:20.700000+00:00",
+        "finished_at_wall": "2026-11-18T11:08:20.700000000Z",
         "node_attempt_id": 7,
         "node_id": "logic.check_condition",
         "node_instance_id": "check_ready",
@@ -127,49 +133,79 @@
         "program_run_id": 7,
         "scene_operation": null,
         "scene_resource_id": null,
-        "started_at_wall": "2026-11-18T11:08:20.600000+00:00",
-        "triggers": null
+        "started_at_wall": "2026-11-18T11:08:20.600000000Z"
       },
       {
+        "assessment": null,
+        "caused_by": null,
+        "duration_ms": 100,
+        "ended_by": null,
+        "error": {
+          "code": "program_node_failed",
+          "details": {},
+          "producer": "program_runner",
+          "reason": "condition_false",
+          "reference": {
+            "sequence": 2,
+            "writer_epoch": 7
+          }
+        },
+        "finished_at_ns": "100800000000",
+        "finished_at_wall": "2026-11-18T11:08:20.800000000Z",
+        "node_attempt_id": 8,
+        "node_id": "logic.check_condition",
+        "node_instance_id": "check_ready",
+        "outcome": "failed",
+        "program_run_id": 7,
+        "scene_operation": null,
+        "scene_resource_id": null,
+        "started_at_wall": "2026-11-18T11:08:20.700000000Z"
+      },
+      {
+        "assessment": null,
         "caused_by": null,
         "duration_ms": 100,
         "ended_by": null,
         "error": null,
-        "finished_at_ns": "105800000000",
-        "finished_at_wall": "2026-11-18T11:08:25.800000+00:00",
-        "node_attempt_id": 8,
+        "finished_at_ns": "105900000000",
+        "finished_at_wall": "2026-11-18T11:08:25.900000000Z",
+        "node_attempt_id": 9,
         "node_id": "logic.set_value",
         "node_instance_id": "count_up",
         "outcome": "succeeded",
         "program_run_id": 7,
         "scene_operation": null,
         "scene_resource_id": null,
-        "started_at_wall": "2026-11-18T11:08:25.700000+00:00",
-        "triggers": null
+        "started_at_wall": "2026-11-18T11:08:25.800000000Z"
       },
       {
+        "assessment": null,
         "caused_by": null,
         "duration_ms": 100,
         "ended_by": null,
         "error": {
           "code": "program_node_interrupted",
-          "details": null,
-          "message": "the running attempt was stopped"
+          "details": {},
+          "producer": "program_runner",
+          "reference": {
+            "sequence": 3,
+            "writer_epoch": 7
+          }
         },
-        "finished_at_ns": "105900000000",
-        "finished_at_wall": "2026-11-18T11:08:25.900000+00:00",
-        "node_attempt_id": 9,
+        "finished_at_ns": "106000000000",
+        "finished_at_wall": "2026-11-18T11:08:26.000000000Z",
+        "node_attempt_id": 10,
         "node_id": "motion.move_to_pose",
         "node_instance_id": "move_pick",
         "outcome": "interrupted",
         "program_run_id": 7,
         "scene_operation": null,
         "scene_resource_id": null,
-        "started_at_wall": "2026-11-18T11:08:25.800000+00:00",
-        "triggers": null
+        "started_at_wall": "2026-11-18T11:08:25.900000000Z"
       }
     ],
     "clock_owner": "program_runner:3f9a0000000000a1",
+    "code": "program_run_flight_recorder_saved",
     "counts": {
       "parts": 1,
       "totals": {
@@ -177,19 +213,18 @@
         "succeeded": 1
       },
       "window": {
-        "from_ns": "105700000000",
-        "from_wall": "2026-11-18T11:08:25.700000+00:00",
-        "to_ns": "105900000000",
-        "to_wall": "2026-11-18T11:08:25.900000+00:00"
+        "from_ns": "105800000000",
+        "from_wall": "2026-11-18T11:08:25.800000000Z",
+        "to_ns": "106000000000",
+        "to_wall": "2026-11-18T11:08:26.000000000Z"
       }
     },
-    "message": "Program run 7 · flight recorder at Stop · 9 attempts · Stop 12 · instant nodes 1 succeeded",
     "overwritten": 0,
     "program_run_id": 7,
     "schema_version": "manyforge.program_flight_recorder.v1",
     "trigger": {
-      "at_ns": "105900000000",
-      "at_wall": "2026-11-18T11:08:25.900000+00:00",
+      "at_ns": "106000000000",
+      "at_wall": "2026-11-18T11:08:26.000000000Z",
       "code": null,
       "kind": "stop",
       "node_attempt_id": null,

@@ -1,3 +1,4 @@
+import { LANE_LABELS } from './types/deploymentLanes';
 import { useReferenceValidation } from './hooks/useReferenceValidation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DirectControlMotionStatus } from './types/robotControl';
@@ -13,6 +14,7 @@ import {
   assistantAvailability,
 } from './components/AssistantOverlay';
 import { ComponentsWorkspace } from './components/ComponentsWorkspace';
+import { HandeyeCalibrationPanel } from './components/HandeyeCalibrationPanel';
 import { DeploymentCompositionPanel } from './components/DeploymentCompositionPanel';
 import {
   HeadlessRuntimeSurfaces,
@@ -25,7 +27,7 @@ import {
   shouldCloseAutomaticRuntimeAttention,
 } from './components/RuntimeAttentionAutoOpen';
 import { DocumentControls } from './components/DocumentControls';
-import { programDocumentHeader } from './components/ProgramDocumentControls';
+import { scenarioSourceNotices } from './components/ProgramDocumentControls';
 import { ScenarioDocumentCommands } from './components/ScenarioDocumentCommands';
 import { DraftInputResetProvider } from './components/common/DraftInputs';
 import { PaneDivider } from './components/PaneDivider';
@@ -33,6 +35,7 @@ import { ProgramWorkspace } from './components/ProgramWorkspace';
 import { componentsTabStatus, runtimeStatusPresentation } from './components/runtimeStatus';
 import { SceneAuthoringWorkspace } from './components/SceneAuthoringWorkspace';
 import { WorkbenchNotificationStack } from './components/WorkbenchNotifications';
+import { blockedReasonText, codedErrorText, executeBlockedReasons } from './state/componentPresentation';
 import { useExactAlarmAcknowledgement } from './hooks/useExactAlarmAcknowledgement';
 import {
   useCellState,
@@ -114,6 +117,7 @@ import {
   noticesOfSeverity,
   useBriefNotice,
   usePublishedWorkbenchNotices,
+  usePublishWorkbenchNotices,
   type ViewerIncidentKind,
   type WorkbenchNotice,
 } from './state/workbenchNotices';
@@ -123,6 +127,7 @@ import {
   onOpenGlobalRulesRequest,
   takeOpenGlobalRulesRequest,
 } from './state/globalRulesNavigation';
+import { onOpenHistoryRequest } from './state/historyNavigation';
 import {
   alarmWarningNotices,
   composerWarningNotices,
@@ -383,6 +388,10 @@ export default function App() {
     headlessSnapshot,
     authoringWorkspace,
   );
+  const appliedLanes = deploymentController.workspace?.managerApplied.lanes;
+  const appliedLane = appliedLanes?.length === 1 ? LANE_LABELS[appliedLanes[0]!]
+    : appliedLanes && appliedLanes.length > 1 ? 'Mixed' : null;
+
   useEffect(() => {
     if (!headlessEnabled) {
       nodeEnvironmentWakeKey.current = null;
@@ -484,6 +493,11 @@ export default function App() {
     authoringWorkspace,
     onScenarioActivated,
   );
+  usePublishWorkbenchNotices(
+    'program-scenario-sources',
+    useMemo(() => scenarioSourceNotices(programController.scenarioSourceDiagnostics),
+      [programController.scenarioSourceDiagnostics]),
+  );
   // The node selection belongs to one Program Draft. The handler stays stable
   // (memoized canvas callbacks keep it) and reads the current Draft from a ref.
   const programDraftId = programController.state.workspace?.draft.draftId;
@@ -503,14 +517,15 @@ export default function App() {
   }, []);
   const keyDeclarationRequestHandled = useCallback(() => setKeyDeclarationRequest(null), []);
   // The Program's reference status as a dot on the Program tab, like the
-  // Deployment dot: green when clear, red with the issue count, grey when unknown.
+  // Deployment dot: green when clear, red for issues, yellow for warnings.
   const programAttention = useMemo(() => {
     const { referenceAttention, referenceUnavailable } = referenceValidation;
     if (referenceUnavailable) return { tone: 'unavailable', count: 0, title: 'Reference validation is unavailable' };
     const total = referenceAttention?.total ?? 0;
-    return total > 0
-      ? { tone: 'attention', count: total, title: `${total} reference ${total === 1 ? 'issue' : 'issues'} need attention` }
-      : { tone: 'ok', count: 0, title: referenceAttention === null ? 'Checking references' : 'No reference issues' };
+    if (total > 0) return { tone: 'attention', count: total, title: `${total} reference ${total === 1 ? 'issue' : 'issues'} need attention` };
+    const warnings = referenceAttention?.noticesTotal ?? 0;
+    if (warnings > 0) return { tone: 'warning', count: warnings, title: `${warnings} Program ${warnings === 1 ? 'warning' : 'warnings'}` };
+    return { tone: 'ok', count: 0, title: referenceAttention === null ? 'Checking references' : 'No reference issues' };
   }, [referenceValidation]);
   // Draft / Saved / Applied of both documents, shown in every workspace.
   const programStates = programDocumentStates(programController.state.workspace);
@@ -540,12 +555,21 @@ export default function App() {
   const programSceneIds = useMemo(() => (programDraftAuthoring === null ? null
     : (programDraftAuthoring.scene ?? []).map((resource) => resource.scene_resource_id)),
   [programDraftAuthoring]);
-  const sceneResourceIds = useMemo(() => {
+  const liveScene = useMemo(() => {
     const section = headlessSnapshot?.runtime.sections.logicalScene;
-    if (!section?.available || section.freshness !== 'fresh' || section.payload === null) return [];
-    try { return parseLogicalSceneProjection(section.payload).snapshot?.objects.map((item) => item.scene_resource_id) ?? []; }
-    catch { return []; }
+    if (!section?.available || section.freshness !== 'fresh' || section.payload === null) return null;
+    try { return parseLogicalSceneProjection(section.payload).snapshot; }
+    catch { return null; }
   }, [headlessSnapshot]);
+  const sceneResourceIds = useMemo(
+    () => liveScene?.objects.map((item) => item.scene_resource_id) ?? [],
+    [liveScene]);
+  const carriedParts = useMemo(
+    () => liveScene?.carried_object_attachments.map((item) => ({
+      sceneResourceId: item.scene_resource_id,
+      componentId: item.controllable_component_id,
+    })) ?? [],
+    [liveScene]);
   const deploymentStates = deploymentDocumentStates(deploymentController.workspace);
   const cellState = useCellState(headlessStateSource);
   const changedOutside = useMemo(() => new Set((referenceValidation.selectorFacts?.signals ?? [])
@@ -564,6 +588,14 @@ export default function App() {
   const assistant = assistantAvailability(assistantModes, cellState.components, programRuntime.active);
   // Manual motion uses Applied defaults; Draft changes wait for Apply.
   const appliedProgram = programRuntime.state.applied;
+  const [handeyeCamera, setHandeyeCamera] = useState<string | null>(null);
+  const calibrationCurrent = headlessState.transportStatus === 'connected'
+    && headlessState.semanticStatus === 'current' && headlessState.transportError === null;
+  const currentRun = programRuntime.state.run;
+  const calibrationRunId = calibrationCurrent && currentRun?.state === 'running'
+    && currentRun.capture.appliedRecordDigest === appliedProgram?.recordDigest
+    && currentRun.capture.programRunId === headlessSnapshot?.programCycle.programRunId
+    ? currentRun.capture.programRunId : null;
   // A global rule's execution_groups scope names the Applied Program's groups.
   const appliedExecutionGroupIds = useMemo(() => (appliedProgram === null || appliedProgram === undefined ? null
     : Object.keys(appliedProgram.program.execution_groups ?? {}).sort()), [appliedProgram]);
@@ -608,6 +640,11 @@ export default function App() {
     headlessSnapshot?.programCycle, robotControl.state).moving;
   // New and Load wait while a component action runs (OD-194).
   const documentComponentActionActive = componentActionRunning(cellState.components);
+  // Kept per component list, so the memoized document commands keep their props.
+  const cellComponentIds = useMemo(
+    () => cellState.components?.map((component) => component.component_id) ?? null,
+    [cellState.components],
+  );
   const documentNewWaitReason = newMotionReason(
     headlessSnapshot?.programCycle, robotControl.state,
     headlessSnapshot?.heldRunDraftEditAllowed === true, documentComponentActionActive);
@@ -692,7 +729,9 @@ export default function App() {
         severity: 'error',
         domain: 'transport',
         title: 'Control status unavailable',
-        message: `${headlessState.semanticReason ?? 'The owner projection is unavailable.'} Commands are disabled.`,
+        message: `${headlessState.semanticReason === null
+          ? 'The owner projection is unavailable'
+          : codedErrorText({ code: headlessState.semanticReason })}. Commands are disabled.`,
       }];
     }
     if (headlessSnapshot !== null && headlessState.semanticStatus === 'synchronizing') {
@@ -701,7 +740,9 @@ export default function App() {
         severity: 'info',
         domain: 'transport',
         title: 'Control status synchronizing',
-        message: headlessState.semanticReason ?? 'Waiting for a current owner projection.',
+        message: headlessState.semanticReason === null
+          ? 'Waiting for a current owner projection.'
+          : codedErrorText({ code: headlessState.semanticReason }),
         busy: true,
       }];
     }
@@ -1352,6 +1393,8 @@ export default function App() {
     setRuntimeAttentionRequest(null);
     setGlobalPanel('runtime');
   }, []);
+  // "details in History" of a structured error: the runtime panel shows History.
+  useEffect(() => onOpenHistoryRequest(openRuntimeDetails), [openRuntimeDetails]);
   const closeRuntimePanel = useCallback(() => {
     setGlobalPanel(null);
     setRuntimePanelExpanded(false);
@@ -1362,6 +1405,39 @@ export default function App() {
     setRuntimePanelExpanded(expanded);
     if (expanded) setRuntimePanelAutomatic(false);
   }, []);
+  // Every reason readiness blocks Execute, beside the errors and warnings.
+  const executeBlockedLines = useMemo(
+    () => (headlessEnabled ? executeBlockedReasons(cellState.readiness).map(blockedReasonText) : []),
+    [cellState.readiness, headlessEnabled],
+  );
+  // One element per change of what it shows: the viewer below App is
+  // memoized on its props and this element is one of them.
+  const runtimeOverlay = useMemo(() => (
+    <WorkbenchNotificationStack
+      // Every row is visible whenever it holds active items.
+      // Runtime/history is the error row's expandable view:
+      // closing it collapses to the row and never hides an
+      // unresolved error, recovery condition or alarm.
+      errorRow={globalPanel === 'runtime' || errorItemCount > 0 ? (
+        <HeadlessRuntimeSurfaces
+          enabled={headlessEnabled || errorConditions.length > 0}
+          headlessStateSource={headlessStateSource}
+          conditions={errorConditions}
+          attentionRequest={runtimeAttentionRequest}
+          expanded={runtimePanelExpanded}
+          onExpandedChange={setRuntimePanelExpansion}
+          onClose={errorItemCount === 0 ? closeRuntimePanel : undefined}
+        />
+      ) : null}
+      executeBlocked={executeBlockedLines}
+      warnings={warningNotices}
+      activity={activityNotices}
+    />
+  ), [
+    activityNotices, closeRuntimePanel, errorConditions, errorItemCount, executeBlockedLines, globalPanel,
+    headlessEnabled, headlessStateSource, runtimeAttentionRequest, runtimePanelExpanded,
+    setRuntimePanelExpansion, warningNotices,
+  ]);
 
   const connectedProjection = headlessEnabled
     && headlessSnapshot !== null
@@ -1385,8 +1461,8 @@ export default function App() {
     : headlessState.transportError
       ?? (headlessState.semanticStatus === 'current'
         ? null
-        : `Control state ${headlessState.semanticStatus}: ${headlessState.semanticReason
-          ?? 'owner projection unavailable'}`)
+        : `Control state ${headlessState.semanticStatus}: ${headlessState.semanticReason === null
+          ? 'owner projection unavailable' : codedErrorText({ code: headlessState.semanticReason })}`)
       ?? headlessState.error
       ?? (health.status === 'error' || health.status === 'absent'
         ? health.message
@@ -1404,6 +1480,7 @@ export default function App() {
     ? `Review or discard the invalid Program field edit first. Component status: ${deploymentStatus.accessibleLabel}. ${deploymentStatus.detail}`
     : `${deploymentStatus.accessibleLabel}. ${deploymentStatus.detail}`;
   const componentsStatus = componentsTabStatus(cellState);
+  const rosDiscovery = health.status === 'ready' ? health.data.rosDiscovery : undefined;
   // New/Save/Save as/Load act on the whole Scenario in every workspace.
   const scenarioCommands = (
     <ScenarioDocumentCommands
@@ -1417,7 +1494,7 @@ export default function App() {
       motionActive={documentMotionActive}
       newWaitReason={documentNewWaitReason}
       componentActionActive={documentComponentActionActive}
-      cellComponents={cellState.components?.map((component) => component.component_id) ?? null}
+      cellComponents={cellComponentIds}
     />
   );
   // Discard/Revert/Apply act on the whole Scenario in every workspace too.
@@ -1431,6 +1508,7 @@ export default function App() {
       initialScene={initialSceneReload}
       resetApply={resetApply}
       localInvalidEdit={programInvalidEdit}
+      carriedParts={carriedParts}
     />
   );
 
@@ -1442,6 +1520,10 @@ export default function App() {
         <div className="app-identity" aria-label="ManyForge Composer">
           <span className="brand-mark" aria-hidden="true">MF</span>
           <strong>ManyForge</strong>
+          {appliedLane !== null && (
+            <span className="applied-lane-badge" aria-label={`Applied lane: ${appliedLane}`}
+              title="Applied Deployment lane">{appliedLane}</span>
+          )}
         </div>
         <nav className="workspace-switcher" aria-label="ManyForge sections">
           <DocumentStateLetters states={programStates} owner="Program" side="left" />
@@ -1542,7 +1624,7 @@ export default function App() {
         <DocumentControls
           {...(activeWorkspace === 'deployment' || activeWorkspace === 'components'
             ? { label: 'Deployment document controls' }
-            : programDocumentHeader(programController))}
+            : { label: 'Program document controls' })}
           scenarioPath={programController.state.workspace?.saved.path
             ?? deploymentController.workspace?.saved.path ?? null}
           scenarioCommands={scenarioCommands}
@@ -1637,6 +1719,8 @@ export default function App() {
             <div className="deployment-workspace">
               <DraftInputResetProvider scope="deployment" resetKey={deploymentController.deploymentDraftInputResetEpoch}>
               <ComponentsWorkspace
+                onHandeyeSession={(cameraId, active) => setHandeyeCamera((current) =>
+                  active ? cameraId : current === cameraId ? null : current)}
                 enabled={headlessEnabled}
                 applicationStartId={headlessSnapshot?.applicationStartId ?? null}
                 controller={deploymentController}
@@ -1800,27 +1884,8 @@ export default function App() {
                 onViewerInspectorMaximize={maximizeViewerInspector}
                 onViewerInspectorPanelChange={setViewerInspectorPanel}
                 onOpenRuntimeHistory={openRuntimeDetails}
-                runtimeOverlay={(
-                  <WorkbenchNotificationStack
-                    // Every row is visible whenever it holds active items.
-                    // Runtime/history is the error row's expandable view:
-                    // closing it collapses to the row and never hides an
-                    // unresolved error, recovery condition or alarm.
-                    errorRow={globalPanel === 'runtime' || errorItemCount > 0 ? (
-                      <HeadlessRuntimeSurfaces
-                        enabled={headlessEnabled || errorConditions.length > 0}
-                        headlessStateSource={headlessStateSource}
-                        conditions={errorConditions}
-                        attentionRequest={runtimeAttentionRequest}
-                        expanded={runtimePanelExpanded}
-                        onExpandedChange={setRuntimePanelExpansion}
-                        onClose={errorItemCount === 0 ? closeRuntimePanel : undefined}
-                      />
-                    ) : null}
-                    warnings={warningNotices}
-                    activity={activityNotices}
-                  />
-                )}
+                rosDiscovery={rosDiscovery}
+                runtimeOverlay={runtimeOverlay}
               />
             </div>
           </div>
@@ -1846,6 +1911,24 @@ export default function App() {
         />
       )}
     </main>
+    {handeyeCamera !== null && (
+      <HandeyeCalibrationPanel
+        key={handeyeCamera}
+        cameraId={handeyeCamera}
+        cameraState={calibrationCurrent
+          ? cellState.components?.find((component) => component.component_id === handeyeCamera) ?? null
+          : null}
+        projectPath={appliedProgram?.projectPath ?? null}
+        programRunId={calibrationRunId}
+        programBindingId={calibrationCurrent ? appliedProgram?.programBindingId ?? null : null}
+        ownerStatus={calibrationCurrent ? headlessSnapshot?.executionControlStatus ?? null : null}
+        deploymentDraft={deploymentDraftDocument}
+        stageAttachment={async (index, value) => (await deploymentController.mutate(
+          ['attachments', index], 'set', value,
+        )) !== null}
+        onClose={() => setHandeyeCamera(null)}
+      />
+    )}
     </DraftInputResetProvider>
     </AuthoringAdmissionTooltipProvider>
   );

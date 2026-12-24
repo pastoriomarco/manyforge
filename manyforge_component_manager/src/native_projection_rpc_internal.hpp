@@ -3,8 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <stdexcept>
 #include <manyforge_core/ports/iplanner_scene_projection.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -16,10 +16,11 @@ inline constexpr std::size_t kMaximumNativeProjectionRpcPacketBytes =
 
 /// Thrown by the codec when a collection exceeds its entry bound or a packet
 /// its byte bound. Both endpoints refuse the one request with
-/// `native_projection_rpc_bound_exceeded`; neither process ends.
-class NativeProjectionRpcBoundExceeded final : public std::invalid_argument {
+/// `native_projection_rpc_bound_exceeded`; neither process ends. It carries
+/// the typed problem of the bound that was passed.
+class NativeProjectionRpcBoundExceeded final : public manyforge::core::ProblemError {
 public:
-  using std::invalid_argument::invalid_argument;
+  using manyforge::core::ProblemError::ProblemError;
 };
 
 struct NativeProjectionPrepareRequest final {

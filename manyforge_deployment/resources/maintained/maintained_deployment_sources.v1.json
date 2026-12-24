@@ -11,14 +11,52 @@
     "components/io_device/universal_robots.ur10e_tool_io/component.yaml",
     "components/io_device/universal_robots.ur5e_controller_io/component.yaml",
     "components/io_device/universal_robots.ur5e_tool_io/component.yaml",
+    "components/perception/manyforge.perception/component.yaml",
     "components/robot_controller/ufactory.lite6_controller/component.yaml",
     "components/robot_controller/ufactory.uf850_controller/component.yaml",
     "components/robot_controller/universal_robots.ur10e_controller/component.yaml",
     "components/robot_controller/universal_robots.ur5e_controller/component.yaml",
+    "components/sensor/manyforge.occupancy_map/component.yaml",
     "components/sensor/manyforge.pointcloud_source/component.yaml",
     "manyforge_example_models/models/isaac_sim/component.yaml"
   ],
   "model_families": [
+    {
+      "catalog_source": "manyforge_deployment/resources/maintained/model_assets/d435_bracket.model_asset.json",
+      "model_family_id": "d435_bracket",
+      "model_asset_id": "d435_bracket",
+      "semantics": {
+        "collision_body_role_bindings": [
+          {
+            "collision_body_role_id": "bracket_collision",
+            "source_link_names": [
+              "d435_bracket_mount"
+            ]
+          }
+        ],
+        "frame_role_bindings": [
+          {"frame_role_id": "camera_seat", "source_link_name": "d435_bracket_camera_seat"},
+          {"frame_role_id": "flange", "source_link_name": "d435_bracket_flange"},
+          {"frame_role_id": "mount", "source_link_name": "d435_bracket_mount"},
+          {"frame_role_id": "tcp", "source_link_name": "d435_bracket_flange"}
+        ],
+        "instance_cardinality": "multiple_per_cell",
+        "model_group_role_bindings": [],
+        "resource_role_bindings": [],
+        "root_frame_role_id": "mount"
+      },
+      "source": {
+        "accepted_package_uri_prefix": "package://d435_bracket/",
+        "historical_srdf_path": "manyforge_example_models/models/d435_bracket/d435_bracket.srdf",
+        "historical_urdf_path": "manyforge_example_models/models/d435_bracket/d435_bracket.urdf",
+        "resource_root": "manyforge_example_models/models/d435_bracket",
+        "srdf_path": "manyforge_example_models/models/d435_bracket/d435_bracket.srdf",
+        "srdf_projection_kind": "identity",
+        "urdf_path": "manyforge_example_models/models/d435_bracket/d435_bracket.urdf",
+        "urdf_projection_kind": "identity"
+      },
+      "component_descriptor": "manyforge_example_models/models/d435_bracket/component.yaml"
+    },
     {
       "catalog_source": "manyforge_deployment/resources/maintained/model_assets/lite6.model_asset.json",
       "model_family_id": "lite6",
@@ -180,6 +218,60 @@
         "urdf_projection_kind": "identity"
       },
       "component_descriptor": "manyforge_example_models/models/passive_tool/component.yaml"
+    },
+    {
+      "catalog_source": "manyforge_deployment/resources/maintained/model_assets/realsense_d405.model_asset.json",
+      "model_family_id": "realsense_d405",
+      "model_asset_id": "realsense_d405",
+      "semantics": {
+        "collision_body_role_bindings": [],
+        "frame_role_bindings": [
+          {"frame_role_id": "mount", "source_link_name": "camera_bottom_screw_frame"},
+          {"frame_role_id": "optical", "source_link_name": "camera_color_optical_frame"}
+        ],
+        "instance_cardinality": "multiple_per_cell",
+        "model_group_role_bindings": [],
+        "resource_role_bindings": [],
+        "root_frame_role_id": "mount"
+      },
+      "source": {
+        "accepted_package_uri_prefix": "package://realsense_d405/",
+        "historical_srdf_path": "manyforge_example_models/models/realsense_d405/realsense_d405.srdf",
+        "historical_urdf_path": "manyforge_example_models/models/realsense_d405/realsense_d405.urdf",
+        "resource_root": "manyforge_example_models/models/realsense_d405",
+        "srdf_path": "manyforge_example_models/models/realsense_d405/realsense_d405.srdf",
+        "srdf_projection_kind": "identity",
+        "urdf_path": "manyforge_example_models/models/realsense_d405/realsense_d405.urdf",
+        "urdf_projection_kind": "identity"
+      },
+      "component_descriptor": "manyforge_example_models/models/realsense_d405/component.yaml"
+    },
+    {
+      "catalog_source": "manyforge_deployment/resources/maintained/model_assets/realsense_d435.model_asset.json",
+      "model_family_id": "realsense_d435",
+      "model_asset_id": "realsense_d435",
+      "semantics": {
+        "collision_body_role_bindings": [],
+        "frame_role_bindings": [
+          {"frame_role_id": "mount", "source_link_name": "camera_link"},
+          {"frame_role_id": "optical", "source_link_name": "camera_color_optical_frame"}
+        ],
+        "instance_cardinality": "multiple_per_cell",
+        "model_group_role_bindings": [],
+        "resource_role_bindings": [],
+        "root_frame_role_id": "mount"
+      },
+      "source": {
+        "accepted_package_uri_prefix": "package://realsense_d435/",
+        "historical_srdf_path": "manyforge_example_models/models/realsense_d435/realsense_d435.srdf",
+        "historical_urdf_path": "manyforge_example_models/models/realsense_d435/realsense_d435.urdf",
+        "resource_root": "manyforge_example_models/models/realsense_d435",
+        "srdf_path": "manyforge_example_models/models/realsense_d435/realsense_d435.srdf",
+        "srdf_projection_kind": "identity",
+        "urdf_path": "manyforge_example_models/models/realsense_d435/realsense_d435.urdf",
+        "urdf_projection_kind": "identity"
+      },
+      "component_descriptor": "manyforge_example_models/models/realsense_d435/component.yaml"
     },
     {
       "catalog_source": "manyforge_deployment/resources/maintained/model_assets/robotiq_2f_140.model_asset.json",

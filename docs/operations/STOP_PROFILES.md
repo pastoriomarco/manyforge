@@ -8,7 +8,9 @@ Each robot target's Stop settings in the Deployment choose how the robot
 stops and which fallback modes are available. They are edited on the
 component page's **Stop settings** card and stored as
 `components[].target_settings.<target>.controlled_stop`. ManyForge reports the
-outcome in Runtime/history. Nothing acknowledges a Stop: once the robot has
+outcome in Runtime/history. When a Stop ran differently than asked (a stage
+could not be carried out, another mode was used, or the hard stop used the
+controller's cancel), the completed Stop's History detail says so and why. Nothing acknowledges a Stop: once the robot has
 stopped, the next command starts from fresh state. The internals are in
 [Controlled Stop internals](../reference/STOP_PROFILES_INTERNALS.md).
 
@@ -98,9 +100,32 @@ if that comes first). See
 
 A Program's operator Stop policy controls which Program work is held. Depending
 on the selected policy, supervisory work may continue while motion is held.
-Resume always plans from fresh state; it never continues the stopped
-trajectory. Never infer physical standstill from a browser state or a lost
+Resume always plans from the robot's current position; it never continues the
+stopped trajectory. This holds after every kind of Stop, the hard brake
+included. On a path with several points, the points already passed are skipped. Never infer physical standstill from a browser state or a lost
 response.
+
+## Stop settings for blending
+
+Check the Stop profiles that can apply to the move, including operator,
+fault and interrupt Stops; a Move until signal's `stop_mode` is its
+interrupt Stop. Hard deceleration and `spring_back_fast` are
+compatible with a blend. For `soft_on_path`, allow natural completion on
+a short path and set the maximum time at least as long as the configured
+deceleration time. For `spring_back_hold`, include `spring_back_fast` as a
+fallback. Review its limitations above before choosing it. If those settings
+are unsuitable, use a zero blend zone. ManyForge does not change the
+Stop settings to make a blend possible.
+
+If the Program has a blend in preparation, Stop discards the preparation
+and starts its own planning without waiting for the preparation to finish,
+cancel or restart. The planner can stop the discarded work cooperatively.
+Before the controller accepts a scheduled replacement, Stop applies to the
+first move. After acceptance, it applies to the successor on the joined path.
+If a controller cancel is needed while the replacement answer is pending,
+the cancel follows the goal that remains in charge. A refused replacement
+passes the held cancel to the restored first goal. Repeated requests for
+the same in-flight cancel share that controller request.
 
 Each robot uses its Stop settings for every Stop level: Stop, Stop all and
 Halt ([Stop, Stop all and Halt](DEVELOPMENT_WORKBENCH.md#stop-stop-all-and-halt)).
@@ -120,7 +145,27 @@ When a component faults while motion runs (a robot, a tool or an I/O
 device, e.g. an I/O bank whose stream stops), every moving robot stops with
 its fault Stop profile, as for a runtime collision, and the cell latches. The
 stopped move ends with **A component fault stopped motion**
-(`component_fault`, naming the component) and is handled like a runtime
-monitor Stop: its node fails, or holds for the operator when its recovery
+(`component_fault`, naming the component) and follows the node recovery policy.
+The node fails or holds for the operator when its recovery
 policy allows intervention; it never continues by itself. Recover the
 component first.
+
+## Automatic retry after a collision Stop
+
+A Move to joint target, Move to pose or Follow Cartesian path can retry after
+a runtime collision if its collision Stop completes normally and the
+execution host assesses that attempt as both eligible to close and eligible
+to retry. The node waits for that attempt's close before retrying. Planning
+refusal, an unconfirmed Stop, or a component fault is a different outcome.
+
+Set `automatic_retries` above zero to give the node a retry budget. Relative
+joint moves and relative Cartesian moves without an explicit target reference
+have no automatic retry budget. A collision retry uses the same budget as
+other eligible failures.
+`automatic_retry_delay_s` sets the delay before the next attempt (default
+1 s). The fresh attempt resolves the node's inputs again and plans against
+the current Scene from fresh state. If the obstruction remains, a new attempt
+can fail and use up the remaining budget. When the budget is exhausted or the
+execution host determines the move is ineligible, the node follows its normal
+failure or operator intervention policy. An operator Stop or cancellation ends the
+automatic retry path.

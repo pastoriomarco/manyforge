@@ -1,0 +1,59 @@
+{
+  "end": {
+    "component_id": null,
+    "end_reason": "failed",
+    "node_instance_id": "move_to_rest",
+    "rule_id": null,
+    "stopped_by": null
+  },
+  "history_record_kinds": [
+    "command_finished",
+    "operation_accepted",
+    "operation_acknowledge_completed_accepted",
+    "operation_completed",
+    "operation_executing",
+    "operation_intervention_required",
+    "operation_planning",
+    "operation_prepared",
+    "operation_validating",
+    "operator_alarm_activated",
+    "program_flight_recorder",
+    "program_node_attempt_finished",
+    "program_run_finished",
+    "program_run_started",
+    "runtime_scale_status_observed"
+  ],
+  "last_attempts": {
+    "gripper_open_reached": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "move_to_rest": {
+      "error_code": "execution_aborted",
+      "outcome": "failed"
+    },
+    "open_gripper_start": {
+      "error_code": null,
+      "outcome": "succeeded"
+    }
+  },
+  "node_statuses": {
+    "attach_graspable": "idle",
+    "close_gripper": "idle",
+    "detach_graspable": "idle",
+    "drop_retreat": "idle",
+    "gripper_open_reached": "success",
+    "lite6_pick_and_place": "failure",
+    "move_to_drop": "idle",
+    "move_to_drop_approach": "idle",
+    "move_to_pick": "idle",
+    "move_to_pick_approach": "idle",
+    "move_to_rest": "failure",
+    "open_gripper_release": "idle",
+    "open_gripper_start": "success",
+    "pick_retreat": "idle",
+    "return_rest": "idle"
+  },
+  "run_finished_records": 1,
+  "state": "failed"
+}

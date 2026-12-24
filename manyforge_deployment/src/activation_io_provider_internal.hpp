@@ -3,7 +3,15 @@
 #include "activation_component_profile_internal.hpp"
 #include <manyforge_deployment/component_type_codec.hpp>
 
+#include <map>
+#include <optional>
+#include <string>
+
 namespace manyforge::deployment::detail {
+
+/// OD-477 (N2): the content digest the activation captured for each workpiece
+/// mesh, by `mesh_resource_uri` (the scene-mesh closure).
+using SceneMeshDigests = std::map<std::string, std::string, std::less<>>;
 
 /// Actual closed-schema-qualified catalog artifact derived from one captured
 /// model-free configuration. No model or live lifecycle authority is implied.
@@ -13,6 +21,10 @@ struct ActivationPreparedIoType final {
   std::string catalog_bytes;
   CanonicalValue normalized_configuration;
 };
+
+/// An absolute ROS name: `/`-separated tokens of `[A-Za-z_][A-Za-z0-9_]*`
+/// (a sensor's or a camera's topic).
+[[nodiscard]] bool absolute_ros_name(std::string_view name);
 
 /// The id of a derived component type: `manyforge.<tag>.<digest of shape>`.
 [[nodiscard]] std::string derived_component_type_id(std::string_view tag,
@@ -49,7 +61,9 @@ prepare_activation_robot_controller_types(
 /// settings}` (a sensor has no lane): `adapter_row` the model's one
 /// `adapter_row` as canonical JSON, `settings` the effective settings
 /// as canonical JSON. A point-cloud source's settings are `{topic,
-/// source_frame_id, max_points, minimum_period_s}`, all required.
+/// source_frame_id, max_points, minimum_period_s}`, all required, plus
+/// `switch_node`/`switch_parameter` derived from a camera driver that owns
+/// the topic.
 /// Typed failure: `sensor_configuration_invalid`.
 [[nodiscard]] std::vector<ActivationPreparedIoType>
 prepare_activation_sensor_types(
@@ -76,5 +90,29 @@ prepare_activation_assistant_types(
 prepare_activation_simulator_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles);
+
+/// One derived component type per perception component (tag `perception`,
+/// OD-460) with its one command target `perception` offering
+/// `perception.part_list` (OD-465 (1)) and its `sensors` runtime row: `adapter_row` its model's
+/// `lanes.<lane>` row as canonical JSON, `settings` its runtime
+/// configuration normalized by `manyforge.value_schema.runtime.perception.v1`
+/// as canonical JSON (the host lays it over the row). Typed failure
+/// `perception_configuration_invalid` (details `component_id`, `field`):
+/// the closed schema refuses the configuration, `mock` is absent on the Mock
+/// lane or present on another, `class_names` repeat a name, a Mock bin row
+/// names a class outside `class_names`, a quaternion is zero,
+/// `max_posed_per_observation` exceeds `max_instances`, `camera` names no
+/// camera of the same lane (required on every lane, OD-477 N3), or
+/// `warm_start` is absent with a reuse policy other than none (OD-477 N1)
+/// (spec 430 §3.2). `mesh_digests` (OD-477 N2): each workpiece mesh row
+/// gains `content_digest`, the captured bytes of its `mesh_resource_uri` (a
+/// mesh not captured is refused); none only for a candidate that validates
+/// Program references and is never activated.
+[[nodiscard]] std::vector<ActivationPreparedIoType>
+prepare_activation_perception_types(
+    const ActivationDeploymentIntent &intent,
+    std::span<const ActivationComponentProfile> profiles,
+    std::span<const QualifiedCapabilityDefinition> capabilities,
+    const std::optional<SceneMeshDigests> &mesh_digests);
 
 } // namespace manyforge::deployment::detail

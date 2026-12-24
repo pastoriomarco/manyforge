@@ -1,18 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:1638b6ac35d50c1784ab7e05fa0d7545ac56cef36b7dbb3b32d15e4a64a8191f
+program_revision: sha256:84725ecd48c1e0524406e01080562bba9ef8a6431260d3aac557d880375880a4
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
-  content_version: 5.1.0
-compatibility:
-  assistant: forbidden
-  requires:
-  - lite_gripper
-  - ros2_control
-  tags:
-  - isaac-sim
-  - lite6
-  - pick-and-place
+  content_version: 5.2.0
 scene:
 - scene_resource_id: graspable
   shape:

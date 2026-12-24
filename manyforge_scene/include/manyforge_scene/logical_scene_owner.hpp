@@ -9,12 +9,14 @@
 #include <manyforge_core/ports/iscene_candidate_preview.hpp>
 #include <manyforge_core/ports/ikernel_cell_admission_port.hpp>
 #include <manyforge_core/ports/imanager_kernel_apply_fence_port.hpp>
-#include <manyforge_core/types/projection_bootstrap.hpp>
+#include <manyforge_core/types/carried_object_limits.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace manyforge::deployment {
@@ -38,18 +40,64 @@ inline constexpr std::size_t kMaximumLogicalSceneSnapshotBytes = 384U * 1024U;
 class LogicalSceneOwnerError : public std::runtime_error {
 public:
   using std::runtime_error::runtime_error;
+  /// What the failure carries from outside the owner (OD-549 (2)): a peer's
+  /// typed error (its cause), or a library's text that has no typed form
+  /// (the error's external_text). Both are empty when the owner itself found
+  /// the fault.
+  [[nodiscard]] const std::optional<core::ErrorDTO> &cause() const noexcept {
+    return cause_;
+  }
+  [[nodiscard]] const std::string &external_text() const noexcept {
+    return external_text_;
+  }
+
+protected:
+  std::optional<core::ErrorDTO> cause_;
+  std::string external_text_;
 };
 
 class LogicalSceneOwnerConflictError final
     : public LogicalSceneOwnerError {
 public:
   using LogicalSceneOwnerError::LogicalSceneOwnerError;
+  /// The typed reason of a scene conflict raised by the owner's own
+  /// validators; a conflict relayed from a peer carries none.
+  explicit LogicalSceneOwnerConflictError(core::ErrorReason reason)
+      : LogicalSceneOwnerError("scene object state conflict"),
+        reason_(reason) {}
+  LogicalSceneOwnerConflictError(core::ErrorReason reason, core::ErrorDTO cause)
+      : LogicalSceneOwnerError("scene object state conflict"),
+        reason_(reason) {
+    cause_ = std::move(cause);
+  }
+  LogicalSceneOwnerConflictError(core::ErrorReason reason, std::string external_text)
+      : LogicalSceneOwnerError("scene object state conflict"),
+        reason_(reason) {
+    external_text_ = std::move(external_text);
+  }
+  [[nodiscard]] std::optional<core::ErrorReason> reason() const noexcept {
+    return reason_;
+  }
+
+private:
+  std::optional<core::ErrorReason> reason_;
 };
 
 class LogicalSceneOwnerIntegrityError final
     : public LogicalSceneOwnerError {
 public:
-  using LogicalSceneOwnerError::LogicalSceneOwnerError;
+  explicit LogicalSceneOwnerIntegrityError(core::ErrorReason reason)
+      : LogicalSceneOwnerError("scene integrity invariant violated"),
+        reason_(reason) {}
+  LogicalSceneOwnerIntegrityError(core::ErrorReason reason, std::string external_text)
+      : LogicalSceneOwnerError("scene integrity invariant violated"),
+        reason_(reason) {
+    external_text_ = std::move(external_text);
+  }
+  [[nodiscard]] core::ErrorReason reason() const noexcept { return reason_; }
+
+private:
+  core::ErrorReason reason_;
 };
 
 class LogicalSceneOwnerLimitError final
@@ -291,6 +339,12 @@ public:
   /// typed fail-closed result and never prevents read-only scene recovery.
   [[nodiscard]] manyforge::core::Result<void>
   ReconcileAuthoredSceneAdmissionClaims();
+  /// The effective attached-object limit of each (holder component, command
+  /// target) of the applied cell, from its retained bundle (OD-541 (4)); the
+  /// Manager calls it when the applied bundle changes. A swap of one
+  /// immutable table: no owner lock, readers keep the table they took.
+  void ConfigureAttachedObjectLimits(
+      std::vector<manyforge::core::CarriedObjectTargetLimitDTO> limits);
   /// Holds the owner lock only to read and write owner state, never across a
   /// host or Kernel call (OD-376). The candidate is validated and digested
   /// once here; each native projection is asked once for its health and the

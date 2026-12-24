@@ -19,13 +19,17 @@
 #include "manyforge_program_engine/types.hpp"
 
 #include <manyforge_deployment/expression.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/node_parameters_native.generated.hpp>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -46,13 +50,21 @@ inline constexpr std::string_view kNodeOutcomeNamespace = "node_outcome";
 inline constexpr std::string_view kInterruptStateNamespace = "interrupt_state";
 inline constexpr std::string_view kMotionGroupStateNamespace = "motion_group_state";
 inline constexpr std::string_view kActiveTcpNamespace = "active_tcp";
+/// `io_anomaly.<component_id>.<name>`: an I/O device's anomaly counters (int64),
+/// written by the engine from the host's F7 `io_anomaly` facts and read like
+/// any key.
+inline constexpr std::string_view kIoAnomalyNamespace = "io_anomaly";
+inline constexpr std::array<std::string_view, 3> kIoAnomalyCounters{
+    "output_overwritten", "wrong_io_seq_number", "output_externally_set"};
 
 /// `node_outcome.<id>` holds `none` from run start and from each new attempt
 /// of its node until that attempt's result.
 inline constexpr std::string_view kNodeOutcomeNone = "none";
-inline constexpr std::array<std::string_view, 7> kNodeEndedOutcomes{
+/// `stopped_by_earlier_failure`: a motion stopped by an earlier node's late
+/// failure (spec 400 §7.4.5, D33, OD-411 A2).
+inline constexpr std::array<std::string_view, 8> kNodeEndedOutcomes{
     "completed", "failed",      "preempted",       "superseded",
-    "refused_by_priority", "signal_trip", "no_signal_trip"};
+    "refused_by_priority", "signal_trip", "no_signal_trip", "stopped_by_earlier_failure"};
 inline constexpr std::array<std::string_view, 3> kInterruptStateValues{
     "inactive", "clear", "tripped"};
 inline constexpr std::array<std::string_view, 7> kMotionGroupStateValues{
@@ -65,6 +77,11 @@ inline constexpr std::array<std::string_view, 7> kMotionGroupStateValues{
                                        std::string_view command_target_id);
 [[nodiscard]] bool IsNodeOutcomeKey(std::string_view key) noexcept;
 [[nodiscard]] bool IsInterruptStateKey(std::string_view key) noexcept;
+[[nodiscard]] std::string IoAnomalyKey(std::string_view component_id, std::string_view name);
+[[nodiscard]] bool IsIoAnomalyKey(std::string_view key) noexcept;
+/// The component of `io_anomaly.<component_id>.<name>` when `name` is one of
+/// the four anomaly keys; none otherwise.
+[[nodiscard]] std::optional<std::string_view> IoAnomalyKeyComponent(std::string_view key) noexcept;
 [[nodiscard]] bool IsMotionGroupStateKey(std::string_view key) noexcept;
 /// `active_tcp/<component>/<target>`; the identifier grammar is the Program
 /// validator's (S2.7), so the engine checks only the shape.
@@ -103,9 +120,21 @@ struct KeyDeclaration {
   std::vector<KeyField> fields;
   /// `initial:`; nullopt leaves the key empty until written.
   std::optional<CanonicalValue> initial;
+  /// A stored_pose key's `allowed_frames` (frame references); nullopt
+  /// admits every declared frame (program.py `_require_allowed_frame`).
+  std::optional<std::vector<CanonicalValue>> allowed_frames;
   /// A computed key's formula: its value is always the formula's result.
   std::optional<std::string> expression;
+  /// A persistent key's structure fingerprint (DeclarationFingerprint),
+  /// computed once at Compile (F7); empty for other keys.
+  std::string fingerprint;
 };
+
+/// The complete declared structure (type and field types, not `initial:`):
+/// "sha256:" + SHA-256 of Python's compact ASCII JSON of
+/// {"fields": {name: type}, "type": type}. The stored-values register keeps
+/// it beside each row.
+[[nodiscard]] std::string DeclarationFingerprint(const KeyDeclaration &declaration);
 
 /// A Program parameter: constant for a run (its Program default,
 /// orchestration_values.py `_program_parameter_values`).
@@ -124,34 +153,59 @@ struct ValueSourceExpression {
   expr::ValueKind destination{expr::ValueKind::kFloat64};
 };
 
-/// S2.7: the checks of a key value that need the Program's own facts
-/// (program.py `validate_key_value`, `validate_pose_frame`): declared scene
-/// resources, target roles, a pose key's `allowed_frames`, the captured
-/// frame facts. The engine checks the value's shape first
-/// (`ProgramValues::Check`); this adds the Program's rules. Returns the
-/// refusal text, or nullopt when the value is valid. Called on the event
-/// loop; memory only.
-class KeyValueRules {
- public:
-  virtual ~KeyValueRules() = default;
-  [[nodiscard]] virtual std::optional<std::string> Check(
-      const KeyDeclaration &declaration, const CanonicalValue &value,
-      std::string_view label, bool check_frame_facts) const = 0;
+/// The captured frame facts of the Applied Program (program_frame_facts.py
+/// `ProgramFrameFacts`): for each direct component frame reference, how many
+/// frames of the applied component model match it (1 or 2); a reference
+/// not listed matches none.
+using FrameFacts = std::map<std::pair<std::string, std::string>, std::int64_t>;
+
+/// The text bound of every runtime Program value (OD-642): the UTF-8 bytes
+/// of one text, or of all the texts of one list together. One fixed
+/// constant, the schema's (common.fbs TextCapacity program_value), so every
+/// link row that carries Program value texts has a compile-time bound.
+/// Larger content travels by reference (History, files, scene resources).
+inline constexpr std::size_t kProgramValueTextBytes = link::catalog::kProgramValueBytes;
+
+/// The Program setting `value_capacity` (OD-470 (c); spec 420 §9.2): what
+/// one list value holds at most, fixed at run open. `list_items`: the
+/// items of one list. A record, pose or path value is bounded member by
+/// member; a pose's `position_m` and orientation (`xyzw`, `rpy_deg`) are
+/// fixed-size numbers, not lists. Default 4096 items (OD-470 (ad)); the
+/// range is a maintainer decision (policy rule 2a). Texts:
+/// kProgramValueTextBytes.
+struct ValueCapacity {
+  std::size_t list_items{4096U};
 };
+inline constexpr std::size_t kValueCapacityListItemsMinimum = 1U;
+inline constexpr std::size_t kValueCapacityListItemsMaximum = 65536U;
+
+/// One value against kProgramValueTextBytes and `capacity` (every text,
+/// every list, the texts of a list together):
+/// `program_value_capacity_exceeded` with details {key, limit (`text_bytes`
+/// / `list_items`), capacity, size}.
+[[nodiscard]] std::optional<TypedError> CheckValueCapacity(const ValueCapacity &capacity, std::string_view key,
+                                                           const CanonicalValue &value);
+
+/// The largest text of a value, in the unit CheckValueCapacity counts: one
+/// text's UTF-8 bytes, or the texts of a list of texts together; for a record
+/// or a list of values, the largest inside. Nullopt when the value holds no
+/// text (an empty list holds none). No allocation.
+[[nodiscard]] std::optional<std::size_t> LargestTextBytes(const CanonicalValue &value);
 
 struct ProgramValuesInput {
   std::vector<KeyDeclaration> keys;
   std::vector<ParameterDeclaration> parameters;
   std::vector<ValueSourceExpression> value_expressions;
-  /// Shared with the captured Program; may be null (shape checks only).
-  std::shared_ptr<const KeyValueRules> rules;
+  /// The Program's declared scene resources (`scene[].scene_resource_id`).
+  std::set<std::string, std::less<>> scene_resource_ids;
+  /// The Applied capture's frame facts; nullopt: no captured-frame check.
+  std::optional<FrameFacts> frame_facts;
+  ValueCapacity capacity;
 };
 
 /// An expression that could not be evaluated
 /// (orchestration_values.py `ExpressionEvaluationError`).
 struct ExpressionFailure {
-  /// "<label> = '<text>': <code> at character <n>: <message>".
-  std::string message;
   /// The engine's diagnostic, when the engine refused.
   std::optional<expr::Diagnostic> diagnostic;
   /// The computed key whose own formula failed, when it is one.
@@ -163,6 +217,34 @@ struct ExpressionFailure {
 };
 
 using KeyValues = std::map<std::string, CanonicalValue, std::less<>>;
+
+/// A captured frame a pose names that matches no frame, or more than one, of
+/// the applied component model (program.py `ProgramFrameReferenceError`:
+/// details {component_id, reason, reference_id, reference_type:
+/// component_frame}).
+struct FrameRefusal {
+  std::string component_id;
+  std::string frame_id;
+  /// `reference_ambiguous` (more than one), else `frame_missing`.
+  bool ambiguous{false};
+};
+
+/// A value the Program refuses (OD-516 (3.1)): the value at `path` is not
+/// acceptable (`problem`). The boundary puts it on its own code's
+/// `problem` member; C++ renders no text.
+struct ValueProblem {
+  std::string path;
+  link::ProblemKind problem{link::ProblemKind::invalid_value};
+  friend bool operator==(const ValueProblem &, const ValueProblem &) = default;
+};
+
+/// Where a checked value comes from (OD-650 (1)). An authored value (from
+/// the Program document: an initial value, a literal or Program-parameter
+/// input; or an operator's entry) names a declared scene resource. A value
+/// the run produced (a node's result, a key's value passed on as an input)
+/// may name an object created at runtime: it is checked as a well-formed
+/// identifier, and the node that uses it checks it against the live Scene.
+enum class ValueProvenance { kAuthored, kRuntime };
 
 class ProgramValues {
  public:
@@ -198,17 +280,36 @@ class ProgramValues {
       std::string_view computed_key) const;
 
   /// The one check of every value a key receives, loads and writes alike
-  /// (`validate_blackboard_value`); nullopt when valid, else the refusal
-  /// text naming `label`.
-  [[nodiscard]] std::optional<std::string> Check(
+  /// (orchestration_values.py `validate_blackboard_value` with program.py
+  /// `validate_key_value`, `validate_pose_frame`): the value's shape, then
+  /// the Program's rules: a scene_resource names a declared scene resource
+  /// (an authored value) or is a well-formed identifier (a runtime value,
+  /// `provenance`);
+  /// a pose's frame is a declared frame (scene resources declared, direct
+  /// references well formed), one of the key's `allowed_frames`, and, with
+  /// captured facts, matches exactly one frame of the applied component
+  /// model; the same for the poses inside a cartesian path and a record's
+  /// pose fields. Nullopt when valid, else the refusal naming the value's
+  /// `path` and its `problem`.
+  /// A captured-frame refusal also fills `frame` (when given)
+  /// (`ProgramFrameReferenceError`).
+  [[nodiscard]] std::optional<ValueProblem> Check(
       const KeyDeclaration &declaration, const CanonicalValue &value,
-      std::string_view label, bool check_frame_facts = true) const;
+      std::string_view label, ValueProvenance provenance,
+      std::optional<FrameRefusal> *frame = nullptr) const;
+
+  /// The value against kProgramValueTextBytes and the run's `value_capacity`
+  /// (every text, every list, the texts of a list together):
+  /// `program_value_capacity_exceeded` with
+  /// details {key, limit (`text_bytes` / `list_items`), capacity, size}.
+  [[nodiscard]] std::optional<TypedError> CheckCapacity(
+      const KeyDeclaration &declaration, const CanonicalValue &value) const;
+  [[nodiscard]] const ValueCapacity &capacity() const noexcept { return capacity_; }
 
   /// Evaluates from one snapshot of keys (a key absent from `keys` is
   /// missing) and the run's Program parameters.
   [[nodiscard]] std::variant<CanonicalValue, ExpressionFailure> Evaluate(
-      const expr::CheckedExpression &checked, const KeyValues &keys,
-      std::string_view label) const;
+      const expr::CheckedExpression &checked, const KeyValues &keys) const;
 
  private:
   ProgramValues() = default;
@@ -221,7 +322,9 @@ class ProgramValues {
   std::map<std::string, std::vector<std::string>, std::less<>> stored_inputs_;
   std::map<std::pair<std::string, std::string>, expr::CheckedExpression>
       value_sources_;
-  std::shared_ptr<const KeyValueRules> rules_;
+  std::set<std::string, std::less<>> scene_resource_ids_;
+  std::optional<FrameFacts> frame_facts_;
+  ValueCapacity capacity_;
 };
 
 /// The expression engine's type of a declared Program type (with record
@@ -243,5 +346,12 @@ class ProgramValues {
 /// An exact JSON integer (|n| ≤ 2^53 − 1) held as a number.
 [[nodiscard]] bool IsExactInteger(const CanonicalValue &value) noexcept;
 [[nodiscard]] CanonicalValue IntegerValue(std::int64_t value);
+
+/// A typed Program value (shared.fbs ProgramValue) as the store's value.
+[[nodiscard]] CanonicalValue ProgramValueJson(const link::params::ProgramValue &value);
+/// A stored pose as the Program value (`_pose3` with its frame).
+[[nodiscard]] CanonicalValue StoredPoseJson(const link::params::StoredPose &pose);
+/// A pose's `frame_ref` as the Program value has it.
+[[nodiscard]] CanonicalValue PoseFrameRefJson(const link::params::PoseFrameRef &frame);
 
 }  // namespace manyforge::program_engine

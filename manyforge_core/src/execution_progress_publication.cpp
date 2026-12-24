@@ -1,5 +1,6 @@
 #include <manyforge_core/execution_progress_publication.hpp>
 #include <manyforge_core/detail/execution_progress_publication_timing.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 #include <utility>
 
@@ -61,15 +62,15 @@ ExecutionProgressPublication::ExecutionProgressPublication(
       freshness_budget_ns_(freshness_budget_ns) {
   if (freshness_budget_ns_ < 0 ||
       (freshness_budget_ns_ == 0 && !profile_may_be_non_expiring(authority_profile_))) {
-    throw std::invalid_argument("measured execution progress requires a positive freshness budget");
+    throw ProblemError("freshness_budget_ns", ProblemKind::out_of_range);
   }
   if (source_kind_ == ExecutionProgressSourceKind::kMeasuredProjection &&
       authority_profile_ != ExecutionProgressAuthorityProfile::kMeasuredPhysical) {
-    throw std::invalid_argument("measured progress source requires measured-physical authority");
+    throw ProblemError("authority_profile", ProblemKind::mismatch);
   }
   if (source_kind_ == ExecutionProgressSourceKind::kBackendCommanded &&
       authority_profile_ == ExecutionProgressAuthorityProfile::kMeasuredPhysical) {
-    throw std::invalid_argument("backend-commanded progress cannot claim measured authority");
+    throw ProblemError("authority_profile", ProblemKind::not_allowed);
   }
 }
 

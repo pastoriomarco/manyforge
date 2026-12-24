@@ -19,6 +19,7 @@ import type {
   ProgramCycleStatus,
   ResetApplyContext,
 } from '../types/api';
+import { typedErrorText } from './componentPresentation';
 import type { ComposerHeadlessState } from '../types/headless';
 import type { ExecutionCommandSessionIdentity } from '../hooks/useHeadlessState';
 import { requestKeyNamesWebSocketCommand } from '../api/applicationIdentity';
@@ -232,7 +233,7 @@ export function nextResetApplyStep(
       return failed(
         'apply',
         `Apply ${status.state === 'failed' ? 'failed' : 'has an unknown effect'}${status.failure
-          ? `: ${status.failure.message || status.failure.code}` : ''}. The Draft keeps its edits; see Activity.`,
+          ? `: ${typedErrorText(status.failure.error)}` : ''}. The Draft keeps its edits; see Activity.`,
         applyMayHaveActed(status.state),
         phase.apply,
       );

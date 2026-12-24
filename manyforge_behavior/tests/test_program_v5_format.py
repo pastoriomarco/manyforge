@@ -52,7 +52,7 @@ def _output(timing: str | None = None, **settings: Any) -> dict[str, Any]:
 def test_the_catalog_declares_timing_and_dependencies_per_kind() -> None:
     catalog = _catalog()
     assert catalog.api_version == "manyforge.node_catalog.v4"
-    assert catalog.content_version == "5.1.0"
+    assert catalog.content_version == "5.2.0"
     output = catalog.get("io.set_output").execution
     assert output.timing_accepted == ("blocking", "in_flow")
     assert output.timing_default == "blocking"
@@ -67,9 +67,12 @@ def test_the_catalog_declares_timing_and_dependencies_per_kind() -> None:
     assert catalog.get("motion.probe_search").execution.later_motions_depend == "end_position"
     assert catalog.get("sequence").runner_implementation_ids == {"program_engine": "sequence_v1"}
     move = {parameter.id for parameter in catalog.get("motion.move_to_pose").parameters}
-    assert {"blend_zone_m", "triggers"} <= move
+    assert {"blend_zone_m", "blend_recheck_goal", "triggers"} <= move
     probe = {parameter.id for parameter in catalog.get("motion.probe_search").parameters}
     assert {"triggers", "stop_pose_key"} <= probe and "blend_zone_m" not in probe
+    assert "blend_recheck_goal" not in probe
+    until = {parameter.id for parameter in catalog.get("motion.move_until_signal").parameters}
+    assert {"blend_zone_m", "blend_recheck_goal", "triggers", "stop_pose_key"} <= until
 
 
 def test_an_accepted_timing_is_kept_and_the_default_is_omitted() -> None:
@@ -115,6 +118,54 @@ def test_the_program_settings_default_and_are_bounded() -> None:
             Program.from_dict(_output(**settings), catalog)
 
 
+def test_only_default_execution_settings_are_omitted_from_the_program_revision() -> None:
+    catalog = _catalog()
+    authored = _output(look_ahead_motions=2, min_background_cycle_s=0.01)
+    with pytest.raises(ProgramValidationError):
+        Program.from_dict(authored, catalog)
+    normalized = Program.from_dict(authored, catalog, authoring_load=True)
+    omitted = Program.from_dict(_output(), catalog)
+    assert normalized.canonical_bytes == omitted.canonical_bytes
+    assert normalized.program_revision == omitted.program_revision
+    assert Program.from_dict(normalized.to_dict(), catalog).to_dict() == normalized.to_dict()
+
+    one_default = Program.from_dict(
+        _output(look_ahead_motions=0, min_background_cycle_s=0.01),
+        catalog,
+        authoring_load=True,
+    )
+    assert one_default.to_dict() == Program.from_dict(_output(look_ahead_motions=0), catalog).to_dict()
+
+
+def test_a_zero_blend_zone_and_trigger_alternatives_keep_their_authored_form() -> None:
+    catalog = _catalog()
+    parameters = {
+        "target": {"component_id": "robot", "command_target_id": "arm"},
+        "base_frame": {"component_id": "robot", "frame_id": "base"},
+        "goal": [{"joint_name": "joint1", "position_rad": 0.0}],
+        "tcp_endpoint": {"kind": "current"},
+        "blend_zone_m": 0.0,
+        "triggers": [{
+            "signal": signal("cell_io", "glue_valve"),
+            "value": True,
+            "point": {"from": "end", "distance_m": 0.01},
+            "point_if_not_blended_in": {"from": "start", "time_s": 0.0},
+            "point_if_blending_out": {"from": "end", "time_s": 0.15},
+        }],
+    }
+    authored = program_document(catalog, {
+        "node_id": "motion.move_to_joint_target", "instance_id": "move",
+        "parameters": parameters, "children": [],
+    })
+    authored.update(look_ahead_motions=2, min_background_cycle_s=0.01)
+    normalized = Program.from_dict(_sealed(authored), catalog, authoring_load=True)
+    saved = normalized.to_dict()
+    assert saved["tree"]["parameters"] == parameters
+    assert "look_ahead_motions" not in saved
+    assert "min_background_cycle_s" not in saved
+    assert Program.from_dict(saved, catalog).canonical_bytes == normalized.canonical_bytes
+
+
 def test_signal_motions_measure_trigger_points_from_their_start() -> None:
     trigger = {"signal": signal("cell_io", "glue_valve"), "value": True,
                "point": {"from": "start", "distance_m": 0.0}}
@@ -153,3 +204,38 @@ def test_a_value_writes_authored_timing_is_kept_even_when_it_is_the_default() ->
     program = Program.from_dict(_sealed(document), catalog)
     assert program.tree.timing == "in_flow"
     assert program.to_dict()["tree"]["timing"] == "in_flow"
+
+
+def test_data_exchange_inputs_and_declared_output_map() -> None:
+    catalog = _catalog()
+    node = {
+        "node_id": "data.exchange", "instance_id": "scan",
+        "parameters": {
+            "target": "camera", "operation": "inspect",
+            "inputs": {}, "outputs": {"accepted": "cell.done"},
+        },
+        "value_sources": {"inputs.ready": {"kind": "blackboard_key", "reference": "cell.ready"}},
+        "children": [],
+    }
+    document = program_document(catalog, node)
+    document["blackboard"] = {
+        "namespaces": [{"namespace_id": "cell", "owner": "program"}],
+        "keys": [{"key": name, "type": "bool", "access": access, "persistence": "run"}
+                 for name, access in (("cell.done", "read_write"), ("cell.ready", "read"))],
+    }
+    program = Program.from_dict(_sealed(document), catalog)
+    assert program.tree.parameters["outputs"]["accepted"] == "cell.done"
+    # OD-567 (19): destination keys and device field names have distinct grammars.
+    node["parameters"]["outputs"] = {"vendor.accepted": "cell.done"}
+    node["value_sources"] = {"inputs.light-mode": {"kind": "blackboard_key", "reference": "cell.ready"}}
+    opaque = Program.from_dict(_sealed(document), catalog)
+    assert opaque.tree.parameters["outputs"]["vendor.accepted"] == "cell.done"
+    for outputs in ({"ok": "cell.ready"}, {"ok": "cell.missing"},
+                    {"a": "cell.done", "b": "cell.done"}):
+        node["parameters"]["outputs"] = outputs
+        with pytest.raises(ProgramValidationError):
+            Program.from_dict(_sealed(document), catalog)
+    node["parameters"]["outputs"] = {}
+    node["timing"] = "in_flow"
+    with pytest.raises(ProgramNodeTimingUnsupported):
+        Program.from_dict(_sealed(document), catalog)

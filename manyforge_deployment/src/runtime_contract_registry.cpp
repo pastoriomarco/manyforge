@@ -4,13 +4,13 @@
 #include <array>
 #include <map>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <utility>
 
 #include <manyforge_core/runtime_contract_manifest_codec.hpp>
 #include <manyforge_core/types/capability_definition.hpp>
 #include <manyforge_core/types/error_code.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/runtime_contract_capability_declarations.hpp>
 
 #include "execution_host_unit_internal.hpp"
@@ -22,6 +22,14 @@ namespace {
 
 using core::RuntimeCapabilityContractRefDTO;
 
+/// A defect in this build's own maintained runtime contract (never input).
+[[noreturn]] void invariant(std::string path, const core::ProblemKind kind) {
+  throw core::TypedError(
+      core::ProblemError(std::move(path), kind)
+          .AsError("invariant_violation",
+                   core::ErrorReason::deployment_internal_invariant));
+}
+
 template <std::size_t... N>
 [[nodiscard]] std::vector<RuntimeCapabilityContractRefDTO> declared_capabilities(
     const std::array<std::string_view, N>&... groups) {
@@ -31,10 +39,9 @@ template <std::size_t... N>
     for (const auto capability_id : capability_ids) {
       const auto* definition = core::find_builtin_capability_definition(capability_id);
       if (definition == nullptr) {
-        throw std::logic_error(
-            "runtime contract declaration names unknown "
-            "capability " +
-            std::string(capability_id));
+        invariant("capability_definitions[" + std::string(capability_id) +
+                      "]",
+                  core::ProblemKind::unknown_reference);
       }
       result.emplace_back(core::CapabilityId(std::string(capability_id)),
                           core::CapabilityDefinitionRevision(
@@ -42,15 +49,6 @@ template <std::size_t... N>
     }
   };
   (append(groups), ...);
-  return result;
-}
-
-[[nodiscard]] std::string compatibility_diagnostic(
-    const core::ErrorDTO& error) {
-  std::string result = error.message;
-  for (const auto& [key, value] : error.details) {
-    result += " (" + key + "=" + value + ")";
-  }
   return result;
 }
 
@@ -70,8 +68,7 @@ template <std::size_t... N>
       core::RuntimeImplementationFamilyId(std::string(family)),
       std::move(api_ids), std::move(capabilities));
   if (!result.ok()) {
-    throw std::logic_error("maintained runtime contract offer is invalid: " +
-                           result.error().message);
+    throw core::TypedError(result.error());
   }
   return result.value();
 }
@@ -100,8 +97,9 @@ void validate_row(const RuntimeContractDeclaration& row) {
     return false;
   }();
   if (!exact_product) {
-    throw std::logic_error(
-        "runtime contract row has no exact qualified runtime product");
+    invariant("runtime_contracts[" + row.runtime_profile_id().value() +
+                  "].runtime_product",
+              core::ProblemKind::mismatch);
   }
   const auto exact_profile = [&]() {
     if (row.runtime_profile_id().value() ==
@@ -114,14 +112,12 @@ void validate_row(const RuntimeContractDeclaration& row) {
     return false;
   }();
   if (!exact_profile) {
-    throw std::logic_error(
-        "runtime contract row has no exact qualified profile/family pair");
+    invariant("runtime_contracts[" + row.runtime_profile_id().value() +
+                  "].runtime_profile",
+              core::ProblemKind::mismatch);
   }
   const auto verified = core::VerifyRuntimeContractOffer(row.offer());
-  if (!verified.ok()) {
-    throw std::logic_error("runtime contract row offer failed verification: " +
-                           verified.error().message);
-  }
+  if (!verified.ok()) throw core::TypedError(verified.error());
   std::set<std::string, std::less<>> mapped_api_ids;
   std::map<std::string, std::string, std::less<>> owners;
   std::set<std::string, std::less<>> runtime_roles;
@@ -129,14 +125,16 @@ void validate_row(const RuntimeContractDeclaration& row) {
     if (mapping.semantic_owner_id.empty() ||
         !runtime_roles.insert(mapping.runtime_role_id.value()).second ||
         !mapped_api_ids.insert(mapping.api_contract_id.value()).second) {
-      throw std::logic_error(
-          "runtime contract row has duplicate runtime-role/API ownership");
+      invariant("runtime_contracts[" + row.runtime_profile_id().value() +
+                    "].runtime_role_api_mappings",
+                core::ProblemKind::duplicate);
     }
     const auto [owner, inserted] = owners.emplace(
         mapping.api_contract_id.value(), mapping.semantic_owner_id);
     if (!inserted && owner->second != mapping.semantic_owner_id) {
-      throw std::logic_error(
-          "runtime API contract ID has conflicting semantic ownership");
+      invariant("runtime_contracts[" + row.runtime_profile_id().value() +
+                    "].runtime_role_api_mappings.semantic_owner_id",
+                core::ProblemKind::mismatch);
     }
   }
   std::set<std::string, std::less<>> endpoint_roles;
@@ -145,14 +143,16 @@ void validate_row(const RuntimeContractDeclaration& row) {
         !endpoint_roles.insert(mapping.source_endpoint_role_id.value())
              .second ||
         !mapped_api_ids.insert(mapping.api_contract_id.value()).second) {
-      throw std::logic_error(
-          "runtime contract row has duplicate source-endpoint/API ownership");
+      invariant("runtime_contracts[" + row.runtime_profile_id().value() +
+                    "].source_endpoint_api_mappings",
+                core::ProblemKind::duplicate);
     }
     const auto [owner, inserted] = owners.emplace(
         mapping.api_contract_id.value(), mapping.semantic_owner_id);
     if (!inserted && owner->second != mapping.semantic_owner_id) {
-      throw std::logic_error(
-          "runtime API contract ID has conflicting semantic ownership");
+      invariant("runtime_contracts[" + row.runtime_profile_id().value() +
+                    "].source_endpoint_api_mappings.semantic_owner_id",
+                core::ProblemKind::mismatch);
     }
   }
   if (mapped_api_ids.size() != row.offer().provided_api_contract_ids.size() ||
@@ -161,14 +161,16 @@ void validate_row(const RuntimeContractDeclaration& row) {
                   [](const auto& left, const auto& right) {
                     return left == right.value();
                   })) {
-    throw std::logic_error(
-        "runtime contract API offer differs from its complete role mapping");
+    invariant("runtime_contracts[" + row.runtime_profile_id().value() +
+                  "].offer.provided_api_contract_ids",
+              core::ProblemKind::mismatch);
   }
   if (endpoint_roles.find(std::string(
           detail::kRos2ControlExecutionRuntimeStatusEndpointRoleId)) ==
       endpoint_roles.end()) {
-    throw std::logic_error(
-        "runtime contract row omits its mandatory supervision/status mapping");
+    invariant("runtime_contracts[" + row.runtime_profile_id().value() +
+                  "].source_endpoint_api_mappings",
+              core::ProblemKind::incomplete);
   }
   std::set<std::string, std::less<>> expected_runtime_roles;
   std::set<std::string, std::less<>> expected_endpoint_roles;
@@ -183,13 +185,15 @@ void validate_row(const RuntimeContractDeclaration& row) {
             detail::kRos2ControlExecutionRuntimeProjectionEndpointRoleId),
         std::string(detail::kRos2ControlExecutionRuntimeStatusEndpointRoleId)};
   } else {
-    throw std::logic_error("runtime contract row names an unknown profile");
+    invariant("runtime_contracts[" + row.runtime_profile_id().value() +
+                  "].runtime_profile",
+              core::ProblemKind::unknown_reference);
   }
   if (runtime_roles != expected_runtime_roles ||
       endpoint_roles != expected_endpoint_roles) {
-    throw std::logic_error(
-        "runtime contract row has incomplete or uncovered profile-role "
-        "mappings");
+    invariant("runtime_contracts[" + row.runtime_profile_id().value() +
+                  "].runtime_role_api_mappings",
+              core::ProblemKind::incomplete);
   }
   std::set<std::string, std::less<>> capabilities;
   for (const auto& ref : row.offer().provided_capabilities) {
@@ -199,9 +203,9 @@ void validate_row(const RuntimeContractDeclaration& row) {
         descriptor->capability_definition_revision !=
             ref.capability_definition_revision.value() ||
         !capabilities.insert(ref.capability_id.value()).second) {
-      throw std::logic_error(
-          "runtime contract row has an unknown, stale, or duplicate "
-          "capability reference");
+      invariant("runtime_contracts[" + row.runtime_profile_id().value() +
+                    "].offer.provided_capabilities",
+                core::ProblemKind::unknown_reference);
     }
   }
 }
@@ -272,10 +276,7 @@ namespace {
     offers.push_back(row.offer());
   }
   const auto result = core::MakeRuntimeContractManifestSet(std::move(offers));
-  if (!result.ok()) {
-    throw std::logic_error("maintained runtime manifest set is invalid: " +
-                           result.error().message);
-  }
+  if (!result.ok()) throw core::TypedError(result.error());
   return result.value();
 }
 
@@ -308,16 +309,18 @@ RuntimeContractDeclarationRegistry::RuntimeContractDeclarationRegistry()
     validate_row(row);
     if (!families.insert(row.offer().runtime_implementation_id.value())
              .second) {
-      throw std::logic_error(
-          "runtime contract registry repeats an implementation family");
+      invariant("runtime_contracts[" + row.runtime_profile_id().value() +
+                    "].offer.runtime_implementation_id",
+                core::ProblemKind::duplicate);
     }
-    auto register_owner = [&api_owners](const auto& mapping) {
+    auto register_owner = [&api_owners, &row](const auto& mapping) {
       if (!api_owners
                .emplace(mapping.api_contract_id.value(),
                         mapping.semantic_owner_id)
                .second) {
-        throw std::logic_error(
-            "runtime contract registry repeats an API contract ownership");
+        invariant("runtime_contracts[" + row.runtime_profile_id().value() +
+                      "].api_contract_ids",
+                  core::ProblemKind::duplicate);
       }
     };
     for (const auto& mapping : row.runtime_role_api_mappings()) {
@@ -329,7 +332,7 @@ RuntimeContractDeclarationRegistry::RuntimeContractDeclarationRegistry()
   }
   if (contracts_.empty() ||
       package_manifest_set_.offers.size() != contracts_.size()) {
-    throw std::logic_error("runtime contract registry has uncovered rows");
+    invariant("runtime_contracts", core::ProblemKind::incomplete);
   }
 }
 
@@ -361,10 +364,7 @@ namespace detail {
 CanonicalValue runtime_contract_offer_projection(
     const core::RuntimeContractOfferDTO& offer) {
   const auto encoded = core::EncodeRuntimeContractOffer(offer);
-  if (!encoded.ok()) {
-    throw std::logic_error("runtime contract offer encoding failed: " +
-                           encoded.error().message);
-  }
+  if (!encoded.ok()) throw core::TypedError(encoded.error());
   return parse_strict_json_model_yaml(encoded.value()).root();
 }
 
@@ -663,7 +663,7 @@ derive_runtime_contract_requirements(
     if (!compatible.ok()) {
       fail_retained_bundle(
           "runtime requirement is incompatible with its selected offer: " +
-          compatibility_diagnostic(compatible.error()));
+          core::ErrorJson(compatible.error()));
     }
     result.push_back({unit.runtime_unit_id, requirement.value()});
   }
@@ -763,7 +763,7 @@ void require_runtime_contract_requirements(
     if (!compatible.ok()) {
       fail_retained_bundle("retained runtime-contract requirement is "
                            "incompatible: " +
-                           compatibility_diagnostic(compatible.error()));
+                           core::ErrorJson(compatible.error()));
     }
   }
   if (!runtime_unit_products.empty()) {

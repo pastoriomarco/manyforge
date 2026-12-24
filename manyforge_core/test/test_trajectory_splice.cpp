@@ -53,7 +53,7 @@ Result<TrajectoryDTO> Splice(const TrajectoryDTO& active = Active(),
 
 TEST(TrajectorySplice, ConnectsNonzeroPvaWithTheExactQuintic) {
   const auto result = Splice();
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   const auto start = sample_trajectory(result.value(), 0.5);
   const auto end = sample_trajectory(result.value(), 1.0);
   const auto middle = sample_trajectory(result.value(), 0.75);
@@ -106,7 +106,7 @@ TEST(TrajectorySplice, PreservesSuffixTimingAndMilestonesWithoutRetime) {
   auto successor = Successor();
   successor.cartesian_waypoint_times_s = {0.4, 0.9, 1.7};
   const auto result = Splice(Active(), successor);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   const auto& joined = result.value();
   const double shift = 1.0 - 0.4;
   for (const auto& point : successor.waypoints) {
@@ -258,9 +258,9 @@ TEST(TrajectorySplice, RejectsOverflowAndUnrepresentableExactBoundaries) {
 TEST(TrajectorySplice, PreservesOrdinaryFractionalDurationsWithinRepresentationPrecision) {
   const auto result = build_quintic_trajectory_splice(Active(), Successor(), 0.123456789,
                                                       0.87654321, 0.23456789, 0.32109876);
-  ASSERT_TRUE(result.ok()) << result.error().details.at("reason");
+  ASSERT_TRUE(result.ok()) << result.error().code;
   const auto future = slice_future_trajectory(result.value(), 0.111222333);
-  ASSERT_TRUE(future.ok()) << future.error().details.at("reason");
+  ASSERT_TRUE(future.ok()) << future.error().code;
   EXPECT_DOUBLE_EQ(future.value().waypoints.front().time_from_start_s, 0.0);
 }
 
@@ -270,18 +270,18 @@ TEST(TrajectorySplice, RejectsClockOffsetsThatDistortConnectorSuffixOrPrefixSpan
   // start + 3 rounds to start + 4; endpoint-expression equality misses this.
   const auto connector = build_quintic_trajectory_splice(active, successor, 0.0, 1e16, 1.0, 3.0);
   ASSERT_FALSE(connector.ok());
-  EXPECT_EQ(connector.error().details.at("reason"), "trajectory_splice_time_precision_lost");
+  EXPECT_TRUE(HasReason(connector.error(), ErrorReason::trajectory_splice_time_precision_lost));
   // The connector now preserves D=4, but suffix spans 1,3 become 2,2.
   const auto suffix = build_quintic_trajectory_splice(active, successor, 0.0, 1e16, 1.0, 4.0);
   ASSERT_FALSE(suffix.ok());
-  EXPECT_EQ(suffix.error().details.at("reason"), "trajectory_splice_time_precision_lost");
+  EXPECT_TRUE(HasReason(suffix.error(), ErrorReason::trajectory_splice_time_precision_lost));
   const auto prefix = build_quintic_trajectory_splice(ConstantCurve({0.0, 3.0, 6.0, 10.0}),
                                                       successor, -1e16, 8.0, 5.0, 4.0);
   ASSERT_FALSE(prefix.ok());
-  EXPECT_EQ(prefix.error().details.at("reason"), "trajectory_splice_time_precision_lost");
+  EXPECT_TRUE(HasReason(prefix.error(), ErrorReason::trajectory_splice_time_precision_lost));
   const auto future = slice_future_trajectory(ConstantCurve({-1e16, 0.0, 3.0, 6.0, 10.0}), -1e16);
   ASSERT_FALSE(future.ok());
-  EXPECT_EQ(future.error().details.at("reason"), "trajectory_splice_time_precision_lost");
+  EXPECT_TRUE(HasReason(future.error(), ErrorReason::trajectory_splice_time_precision_lost));
 }
 
 TEST(TrajectorySplice, RejectsTinyIllConditionedSpansBelowTheAbsoluteErrorCeiling) {
@@ -289,11 +289,11 @@ TEST(TrajectorySplice, RejectsTinyIllConditionedSpansBelowTheAbsoluteErrorCeilin
   // Translation error is far below 1 ns, but materially changes this tiny span.
   const auto splice = build_quintic_trajectory_splice(Active(), tiny, 0.95, 1.0, 0.1, 0.1);
   ASSERT_FALSE(splice.ok());
-  EXPECT_EQ(splice.error().details.at("reason"), "trajectory_splice_time_precision_lost");
+  EXPECT_TRUE(HasReason(splice.error(), ErrorReason::trajectory_splice_time_precision_lost));
   const auto future =
       slice_future_trajectory(ConstantCurve({-0.1, 0.1, 0.100000000001, 0.2}), -0.05);
   ASSERT_FALSE(future.ok());
-  EXPECT_EQ(future.error().details.at("reason"), "trajectory_splice_time_precision_lost");
+  EXPECT_TRUE(HasReason(future.error(), ErrorReason::trajectory_splice_time_precision_lost));
 }
 
 TEST(TrajectorySplice, FutureViewPreservesTheExactInterpolantAtZeroAndInteriorCuts) {
@@ -334,6 +334,10 @@ TEST(TrajectorySplice, FutureViewPreservesMilestonesWithoutInventingAnOrigin) {
     EXPECT_DOUBLE_EQ(future.value().cartesian_waypoint_times_s[index],
                      delivery.value().cartesian_waypoint_times_s[index] - 0.2);
   EXPECT_FALSE(slice_future_trajectory(delivery.value(), 1.1).ok());
+  // Without milestones the same cut is free.
+  const auto bare = slice_future_trajectory(delivery.value(), 1.1, false);
+  ASSERT_TRUE(bare.ok());
+  EXPECT_TRUE(bare.value().cartesian_waypoint_times_s.empty());
 }
 
 TEST(TrajectorySplice, FutureViewRejectsInvalidCutsAndUnrepresentableTranslations) {

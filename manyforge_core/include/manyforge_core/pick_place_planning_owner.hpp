@@ -106,13 +106,12 @@ struct PickPlacePlanningResultDTO final {
 /// scene transition, or publishes runtime state.
 class AddressedPickPlacePlanningOwner final {
  public:
+  /// `grasp_models`: one row per workpiece mesh whose model
+  /// has a grasp set, fixed at configuration; sorted here by component id and mesh index.
   AddressedPickPlacePlanningOwner(IAddressedMotionPreviewOwner& motion, ISceneAuthority& scene,
                                   ISceneCandidatePreview& scene_candidates,
-                                  IPlannerSceneProjection& projection)
-      : motion_(motion),
-        scene_(scene),
-        scene_candidates_(scene_candidates),
-        projection_(projection) {}
+                                  IPlannerSceneProjection& projection,
+                                  std::vector<PerceptionGraspModelDTO> grasp_models = {});
 
   /// `latched_scene`: the revision the before-planning scene latch returned,
   /// taken by the caller first, with no lock held (OD-420 (A)); nullopt when
@@ -136,6 +135,7 @@ class AddressedPickPlacePlanningOwner final {
   ISceneAuthority& scene_;
   ISceneCandidatePreview& scene_candidates_;
   IPlannerSceneProjection& projection_;
+  std::vector<PerceptionGraspModelDTO> grasp_models_;
 };
 
 [[nodiscard]] constexpr std::string_view to_string(PickPlacePlanningStatusDTO status) noexcept {

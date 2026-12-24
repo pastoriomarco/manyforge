@@ -1,0 +1,48 @@
+{
+  "end": {
+    "component_id": null,
+    "end_reason": "failed",
+    "node_instance_id": null,
+    "rule_id": null,
+    "stopped_by": null
+  },
+  "history_record_kinds": [
+    "command_finished",
+    "operator_alarm_activated",
+    "program_flight_recorder",
+    "program_node_attempt_finished",
+    "program_run_finished",
+    "program_run_started",
+    "program_scene_selection_build",
+    "stop_event_accepted"
+  ],
+  "last_attempts": {
+    "build_selection_context": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "choose_scene_object": {
+      "error_code": "owner_request_failed",
+      "outcome": "failed"
+    }
+  },
+  "node_statuses": {
+    "attach_selected_object": "idle",
+    "build_selection_context": "success",
+    "choose_scene_object": "failure",
+    "close_gripper": "idle",
+    "detach_selected_object": "idle",
+    "move_to_place_approach": "idle",
+    "move_to_place_pose": "idle",
+    "move_to_planned_approach_pose": "idle",
+    "move_to_planned_pick_pose": "idle",
+    "open_gripper": "idle",
+    "plan_selected_object_pick": "idle",
+    "retreat_after_pick": "idle",
+    "retreat_after_place": "idle",
+    "semantic_shape_pick_cycle": "idle",
+    "validate_selected_object": "idle"
+  },
+  "run_finished_records": 1,
+  "state": "failed"
+}

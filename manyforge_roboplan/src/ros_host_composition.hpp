@@ -1,19 +1,24 @@
 #pragma once
 
 #include <map>
+#include <set>
 
 #include "component_runtime_pins.hpp"
+#include "direct_control_manual_runs.hpp"
 #include "mock_io_input_result.hpp"
 
 #include "execution_host_config.hpp"
 #include "execution_host_device_line_stalls.hpp"
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include "host_component_runtime.hpp"
+#include <manyforge_roboplan/occupancy_map_host.hpp>
 #include <manyforge_roboplan/program_reset_position.hpp>
 #include <stop_token>
 #include "execution_host_scene_bridge.hpp"
 #include "product_backed_runtime_participant_resolver.hpp"
 #include <manyforge_core/cell_model_state.hpp>
 #include <manyforge_core/pick_place_planning_owner.hpp>
+#include <manyforge_core/types/program_reference.hpp>
 #include <manyforge_core/types/validation.hpp>
 #include <manyforge_core/ports/iio_signal_service.hpp>
 #include <manyforge_core/types/io_activation_rule.hpp>
@@ -40,16 +45,21 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <mutex>
 #include <shared_mutex>
 #include <thread>
 #include <utility>
 #include <vector>
 
-namespace manyforge::ros2_control_execution { class VolatileMotionTrace; }
+namespace manyforge::ros2_control_execution { class SignalRecorder; }
 
-namespace manyforge::roboplan_backend { struct ComponentAdapterFamily; class AdapterTransportConsumer; class ISimulationRequests; }
+namespace manyforge::roboplan_backend { struct ComponentAdapterFamily; class AdapterTransportConsumer; class ISimulationRequests; class IDataExchange; }
+
+namespace manyforge::roboplan_backend::host_detail::engine_elements { struct PerceptionElement; }
 
 namespace manyforge::roboplan_backend::host_detail {
+
+class SignalRecorderLane;
 
 // Metadata classification only, on the caller's verified retained graph. A
 // genuine I/O provider-only component has no physical representative to plan.
@@ -241,6 +251,29 @@ struct Composition final : ExecutionProduct {
   /// `ComponentAdapters::simulation_requests`, OD-427): the clients the
   /// host's simulator element calls; null for every other component.
   std::shared_ptr<ISimulationRequests> simulation_requests;
+  std::shared_ptr<IDataExchange> data_exchange;
+  /// A perception component's element (contract §5.11, OD-459): its
+  /// family's `ComponentAdapters::perception_requests` with its part list;
+  /// null for every other component.
+  std::shared_ptr<engine_elements::PerceptionElement> perception;
+  /// The occupancy map component's reader and controls (OD-649), with its
+  /// mask authority and collision source owner, made once with its
+  /// family's `ComponentAdapters::occupancy_map` (an exact view refresh
+  /// keeps all; a full Load makes them anew);
+  /// null for every other component. The collision world, the planner and
+  /// "Clear map" reach the one map of the cell through it.
+  std::shared_ptr<OccupancyMapHost> occupancy_map;
+  /// The root composition only: the cell's occupancy map (the one view's
+  /// `occupancy_map`), set while the candidate is built, so the commit
+  /// installs it and retires the predecessor's without indexing the views.
+  std::shared_ptr<OccupancyMapHost> cell_occupancy_map;
+  /// The root composition only, with `cell_occupancy_map` and a Scene
+  /// projection: the map's mask builder (OD-649), made with the candidate,
+  /// outside every lock, from the designated projection's projector and the
+  /// cell's published link frames (deployment::published_link_frames); its
+  /// refusal refuses the Load before any effect. The commit only copies the
+  /// pointer into the designated projection's binding.
+  std::shared_ptr<OccupancyMaskBuilder> cell_occupancy_mask_builder;
   /// This component's owner (robot controller) and member role, when
   /// it is a member; absent otherwise.
   std::optional<std::string> owner_id;
@@ -334,6 +367,64 @@ struct InstalledRetainedTransportMembership final {
   std::vector<Entry> entries;
 };
 
+/// The composition's lock (std::shared_mutex's interface). Every exclusive
+/// hold (an Apply's install, its failure paths, a transport recovery's
+/// commit, a driver restart's swap) ends with a mark of every engine-fact
+/// kind, on success and failure alike (the release is the guard's): a fact
+/// read the facts publisher held while the composition was busy is read again
+/// and answered at that wake (OD-470 (bg), C11). An exclusive hold counts in
+/// the thread's lock depth (core::KernelLockDepth), as the Apply lock below
+/// does, so the mark is posted only once the thread holds neither lock (no
+/// post under a ManyForge lock). Shared holds post nothing and are not
+/// counted.
+class CompositionMutex final {
+ public:
+  void lock() {
+    mutex_.lock();
+    core::KernelLockDepth::Entered();
+  }
+  [[nodiscard]] bool try_lock() {
+    if (!mutex_.try_lock()) return false;
+    core::KernelLockDepth::Entered();
+    return true;
+  }
+  void unlock() {
+    core::PostExecutionFactMarks(core::kFactMarkAll);  // Kept until depth 0.
+    mutex_.unlock();
+    core::KernelLockDepth::Left();
+  }
+  void lock_shared() { mutex_.lock_shared(); }
+  [[nodiscard]] bool try_lock_shared() { return mutex_.try_lock_shared(); }
+  void unlock_shared() { mutex_.unlock_shared(); }
+
+ private:
+  std::shared_mutex mutex_;
+};
+
+/// The host's Apply lock (`managed_composition_mutex`, outside the
+/// composition's): a std::mutex counted in the thread's lock depth, so a mark
+/// raised while it is held (the composition's exclusive release above) is
+/// posted only after it is released too.
+class ManagedCompositionMutex final {
+ public:
+  void lock() {
+    mutex_.lock();
+    core::KernelLockDepth::Entered();
+  }
+  [[nodiscard]] bool try_lock() {
+    if (!mutex_.try_lock()) return false;
+    core::KernelLockDepth::Entered();
+    return true;
+  }
+  void unlock() {
+    mutex_.unlock();
+    core::KernelLockDepth::Left();
+  }
+
+ private:
+  std::mutex mutex_;
+};
+
 struct ExecutionCompositionAccess final {
  private:
   // Declared first so action workers and their permits are destroyed before
@@ -383,14 +474,24 @@ struct ExecutionCompositionAccess final {
   }
 
   // Stable host diagnostic owner; independent of component/rebind lifetime.
-  std::shared_ptr<ros2_control_execution::VolatileMotionTrace> motion_trace{};
+  std::shared_ptr<ros2_control_execution::SignalRecorder> motion_trace{};
+  // The recorder's lane: saves its recordings to History. The host's clean
+  // shutdown calls `SaveOpenRecordingsTruncated()` on it (OD-589 / Q-9).
+  std::shared_ptr<SignalRecorderLane> signal_recorder_lane{};
   // Stable for the host: every robot's Kernel and planner hold it, and read
   // through it the installed cell's observed-state sources. replace_current
   // replaces the list together with the composition.
   std::shared_ptr<core::CellModelStateHandle> cell_model_state{
       std::make_shared<core::CellModelStateHandle>()};
-  mutable std::shared_mutex mutex;
+  // Stable for the host: every robot's planner offers the cell's occupancy
+  // map from it (OD-649); rebound to the installed map after each commit.
+  std::shared_ptr<PlannerOccupancyMapSlot> planner_occupancy_map{
+      std::make_shared<PlannerOccupancyMapSlot>()};
+  mutable CompositionMutex mutex;
   Composition *current{};
+  // `current`'s direct-control targets, published with it (replace_current)
+  // and read without `mutex` (audit R5: the run-readiness read).
+  PublishedDirectControlTargets<core::ProgramTargetReferenceDTO> direct_control_targets;
   // Mutually exclusive with current, changed under this SAME mutex. No
   // physical owner/engine/controllable component is invented for logic alone.
   std::shared_ptr<ExecutionProduct> logical_product{};
@@ -404,19 +505,23 @@ struct ExecutionCompositionAccess final {
   std::atomic<bool> physical_cell{};
   std::atomic<bool> apply_in_progress{};
   // The stable cell Kernel. It is installed once and outlives every
-  // composition; the Stop lane and cell admission read it without the
+  // composition; the urgent links and cell admission read it without the
   // composition lock.
   std::atomic<core::ResourceAddressedExecutionKernel *> addressed_kernel{};
   // Installed with the stable Kernel and retained independently of products.
   std::atomic<core::SqliteOperationJournal *> operation_journal{};
   // The cell's component runtime, installed once with the
-  // stable Kernel and kept across Apply. The Stop lane and the host tick read
+  // stable Kernel and kept across Apply. The urgent links and the host tick read
   // it without the composition lock.
   std::shared_ptr<HostComponentRuntime> component_runtime{};
   // The I/O devices whose engine-link line counts as stalled (O10): set by
   // the command surface's router, read by the component runtime's
   // shared-transport fault hook without a lock.
   std::shared_ptr<DeviceLineStalls> engine_line_stalls{std::make_shared<DeviceLineStalls>()};
+  // V-H1a: set once by the command surface when an execution socket's accept
+  // fails (RecordAcceptFault); every component's fault hook reports it, read
+  // lock-free. Latched: only the host's restart clears it.
+  std::atomic<std::shared_ptr<const core::Fault>> command_accept_fault{};
 
   // Publish the installed transport membership while the existing Apply
   // mutation pin is held, before component state is refreshed. The callback
@@ -431,7 +536,11 @@ struct ExecutionCompositionAccess final {
 
   std::function<core::Result<ProgramResetPositionCapability>(Composition&)>
       reset_robot_position_capability;
-  std::function<core::Result<void>(Composition&, const ProgramResetPositionRequest&, std::stop_token)>
+  // Admits a position reset under the composition lock. The effect it
+  // returns holds what it moves and runs with that lock released (it waits
+  // on ROS, OD-523).
+  using ResetRobotPositionEffect = std::function<core::Result<void>(std::stop_token)>;
+  std::function<core::Result<ResetRobotPositionEffect>(Composition&, const ProgramResetPositionRequest&)>
       reset_robot_position;
 
   // Runs slow verified source preparation before a frame's final shared pin.
@@ -520,8 +629,37 @@ RetainedTransportMembershipOf(const Composition &cell);
     const std::shared_ptr<const InstalledAdapterTransportMembership> &adapter,
     const std::shared_ptr<const InstalledRetainedTransportMembership> &retained);
 
-// Admit all affected members first, then reset in order and return the first refusal.
-[[nodiscard]] core::Result<void> ResetCompositionActiveTcps(
-    Composition &composition, ExecutionCompositionAccess &access);
+// A reset of the Active TCP of every arm of a composition, admitted whole
+// under the composition lock: it holds each member's handle and transport
+// permit, so it runs with that lock released (its tool-offset sends wait on
+// ROS, OD-523) and never touches the composition again.
+class AdmittedActiveTcpReset final {
+public:
+  // Admits every affected member first and returns the first refusal (no
+  // member reset then).
+  [[nodiscard]] static core::Result<AdmittedActiveTcpReset> Admit(
+      const Composition &composition, ExecutionCompositionAccess &access);
+  // Resets the members in order and returns the first refusal.
+  [[nodiscard]] core::Result<void> Run() const;
+
+private:
+  struct Member final {
+    std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle;
+    std::shared_ptr<void> permit;  // none: the handle admits itself
+  };
+  std::vector<Member> members_;
+};
+
+// OD-579 (10): at host shutdown the I/O components of a composition (its own
+// adapter, its provider drivers' write models and its members') post their
+// open anomaly records to the Kernel (alive) and detach their sinks, so no
+// component destruction posts after it.
+inline void DetachIoAnomalyRecords(const Composition &composition) {
+  if (auto *writer = dynamic_cast<IIoOutputWriter *>(composition.component_adapter.get()))
+    writer->DetachAnomalyRecords();
+  if (composition.io_provider_drivers) DetachIoAnomalyRecords(*composition.io_provider_drivers);
+  for (const auto &member : composition.participant_compositions)
+    if (member) DetachIoAnomalyRecords(*member);
+}
 
 } // namespace manyforge::roboplan_backend::host_detail

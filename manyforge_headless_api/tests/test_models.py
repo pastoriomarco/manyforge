@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from pathlib import Path
-import re
 import zlib
 
 import pytest
@@ -20,7 +18,7 @@ from manyforge_headless_api.models import (
     ManagerApplyAcknowledgementRequest,
     ManagerApplyStatus,
     ManagerDeploymentCandidatePreviewRequest,
-    MAX_APPLY_FAILURE_MESSAGE_BYTES,
+    MAX_APPLY_FAILURE_CODE_BYTES,
     ManualProgramHandover,
     ManualProgramHandoverContext,
     MotionParticipantRequest,
@@ -106,26 +104,10 @@ _CONTRACT_FAILURE_DETAIL_KEYS = frozenset(
 def test_native_failure_detail_keys_match_the_runtime_constant() -> None:
     assert len(set(FAILURE_DETAIL_KEYS)) == len(FAILURE_DETAIL_KEYS)
     assert frozenset(FAILURE_DETAIL_KEYS) == _CONTRACT_FAILURE_DETAIL_KEYS
-    # The C++ copy: the engine's run status bounds its failure details with
-    # it (Headless's copy went with the Program diagnostic, OD-455).
-    source = (
-        Path(__file__).resolve().parents[2]
-        / "manyforge_program_engine/src/run_owner.cpp"
-    ).read_text(encoding="utf-8")
-    block = source.split("BoundedFailureDetails(const Object &details) {", maxsplit=1)[1]
-    block = block.split("kKeys{", maxsplit=1)[1].split("};", maxsplit=1)[0]
-    assert frozenset(re.findall(r'"([a-z_]+)"', block)) == frozenset(FAILURE_DETAIL_KEYS)
-    # The Composer parser rejects any other key, which closes the control
-    # socket, so its copy must not drift either.
-    frontend = (
-        Path(__file__).resolve().parents[2]
-        / "manyforge_composer/frontend/src/api/parsers/programRuntime.ts"
-    ).read_text(encoding="utf-8")
-    block = frontend.split("FAILURE_DETAIL_KEYS: ReadonlySet<string> = new Set([", maxsplit=1)[
-        1
-    ].split("]);", maxsplit=1)[0]
-    block = re.sub(r"//[^\n]*", "", block)
-    assert frozenset(re.findall(r"'([a-z_]+)'", block)) == frozenset(FAILURE_DETAIL_KEYS)
+    # The C++ copy (run_owner.hpp BoundedFailureDetails::kKeys) and the
+    # Composer copy (programRuntime.ts) no longer exist: the engine's details
+    # are typed by the error arms, and the Composer reads the recovery offer's
+    # typed details (v7), so only the Python constant is compared.
 
 
 def _caller() -> dict[str, object]:
@@ -179,10 +161,15 @@ def test_no_program_activation_requires_exact_absence() -> None:
         ("program_outcome", {"kind": "no_program", "program_binding_id": "sha256:" + "9" * 64}),
         ("typed_parameter_overrides", {"speed": 0.1}),
         ("assistant_mode", "required"),
-        ("scene_meshes", [{"byte_size": 3, "content_digest": "sha256:" + "6" * 64, "resource_uri": "meshes/part.stl"}]),
     ):
         with pytest.raises(ValidationError):
             ManagerApplyPreparedActivation.model_validate({**value, field: inconsistent})
+    # A perception component's workpiece mesh is captured without a Program
+    # (OD-460); the deployment verifier owns the URI set.
+    workpiece = [{"byte_size": 3, "content_digest": "sha256:" + "6" * 64,
+                  "resource_uri": "meshes/part.stl"}]
+    assert ManagerApplyPreparedActivation.model_validate(
+        {**value, "scene_meshes": workpiece}).scene_meshes[0].resource_uri == "meshes/part.stl"
 
 
 def test_prepared_scene_meshes_are_sorted_unique_rows() -> None:
@@ -1155,6 +1142,7 @@ def test_apply_rejects_unknown_identity_and_noncanonical_busy_policy() -> None:
             "retained_bundle_id": "bundle.1",
         },
         "reject_if_affected_busy": False,
+        "apply_kind": "apply",
         "prepared_activation": _prepared_activation(),
         "expected_admission_generation": 7,
         "candidate_receipt": {
@@ -1206,6 +1194,7 @@ def test_apply_requires_one_exact_prepared_activation() -> None:
             "retained_bundle_id": "bundle.1",
         },
         "reject_if_affected_busy": True,
+        "apply_kind": "apply",
         "prepared_activation": _prepared_activation(),
         "expected_admission_generation": 7,
         "candidate_receipt": {
@@ -1355,25 +1344,26 @@ def _candidate_projection_revision() -> dict[str, object]:
 def _retained_failure(
     *, phase: str = "runtime_converged", disposition: str = "known"
 ) -> dict[str, object]:
+    # manager_daemon.cpp ApplyStatusResponse: the typed error whole (no text).
     return {
-        "code": "runtime_initialization_failed",
-        "message": "replacement initialization failed after teardown",
+        "error": {"code": "runtime_initialization_failed", "reason": None, "details": {},
+                  "producer": "component_manager"},
         "phase": phase,
         "effect_disposition": disposition,
-        "cause_code": "runtime_initialization_failed",
-        "cause_details": {},
-        "producer": "component_manager",
         "effect_boundary": "unknown",
     }
 
 
 def test_apply_status_failure_carries_the_typed_cause() -> None:
+    cause = {"code": "stale_generation", "reason": "expected_generation_stale",
+             "details": {}, "producer": "kernel"}
     failure = {
         **_retained_failure(phase="accepted"),
-        "code": "apply_admission_failed",
-        "cause_code": "stale_generation",
-        "cause_details": {"reason": "expected_generation_stale"},
-        "producer": "kernel",
+        "error": {"code": "apply_admission_failed", "reason": None, "details": {},
+                  "producer": "manager", "cause": cause,
+                  "external_text": {"text": "generation 3 expected", "cut": False},
+                  # OD-547 (1): the Manager's record of the error whole.
+                  "reference": {"writer_epoch": 7, "sequence": 3}},
         "effect_boundary": "before_effect",
     }
     body = {
@@ -1385,22 +1375,25 @@ def test_apply_status_failure_carries_the_typed_cause() -> None:
     }
     status = ManagerApplyStatus.model_validate(body)
     assert status.failure is not None
-    assert status.failure.cause_code == "stale_generation"
-    assert status.failure.cause_details == {"reason": "expected_generation_stale"}
-    assert status.failure.producer == "kernel"
+    assert status.failure.error.code == "apply_admission_failed"
+    assert status.failure.error.cause == cause
+    assert status.failure.error.producer == "manager"
+    assert status.failure.error.reference == {"writer_epoch": 7, "sequence": 3}
     assert status.failure.effect_boundary == "before_effect"
+    error = failure["error"]
     for bad in (
-        {"cause_code": ""},
-        {"producer": ""},
-        {"cause_details": {"": "empty key"}},
-        {"cause_details": {f"key{index}": "v" for index in range(17)}},
+        {"error": {**error, "code": ""}},
+        {"error": {**error, "producer": ""}},
+        {"error": {**error, "message": "text"}},
+        {"error": {key: value for key, value in error.items() if key != "details"}},
         {"effect_boundary": "after_effect"},
+        {"code": "apply_admission_failed"},
     ):
         with pytest.raises(ValidationError):
             ManagerApplyStatus.model_validate({**body, "failure": {**failure, **bad}})
-    without_cause = {key: value for key, value in failure.items() if key != "cause_code"}
+    without_error = {key: value for key, value in failure.items() if key != "error"}
     with pytest.raises(ValidationError):
-        ManagerApplyStatus.model_validate({**body, "failure": without_cause})
+        ManagerApplyStatus.model_validate({**body, "failure": without_error})
 
 
 @pytest.mark.parametrize(
@@ -1461,10 +1454,11 @@ def test_apply_status_reports_one_exact_failure_disposition(
     with pytest.raises(ValidationError, match="only a terminal failure"):
         ManagerApplyStatus.model_validate(without_failure)
 
-    # Empty and oversized retained failure text is rejected.
+    # An empty or oversized retained failure code is rejected.
+    retained_error = _retained_failure()["error"]
     with pytest.raises(ValidationError):
         ManagerApplyStatus.model_validate(
-            {**body, "failure": {**_retained_failure(), "code": ""}}
+            {**body, "failure": {**_retained_failure(), "error": {**retained_error, "code": ""}}}
         )
     with pytest.raises(ValidationError, match="exceeds"):
         ManagerApplyStatus.model_validate(
@@ -1472,7 +1466,8 @@ def test_apply_status_reports_one_exact_failure_disposition(
                 **body,
                 "failure": {
                     **_retained_failure(),
-                    "message": "m" * (MAX_APPLY_FAILURE_MESSAGE_BYTES + 1),
+                    "error": {**retained_error,
+                              "code": "c" * (MAX_APPLY_FAILURE_CODE_BYTES + 1)},
                 },
             }
         )
@@ -2397,8 +2392,8 @@ def _row(kind: str, **changes: object) -> dict[str, object]:
 
 
 def _end(outcome: str, code: str | None = None, **changes: object) -> dict[str, object]:
-    return {"outcome": outcome, "code": code, "details": None,
-            "finished_at_ns": "2", **changes}
+    error = None if code is None else {"code": code, "details": {}, "producer": "program_runner"}
+    return {"outcome": outcome, "error": error, "finished_at_ns": "2", **changes}
 
 
 def test_the_runner_commands_are_closed_rows() -> None:
@@ -2416,7 +2411,8 @@ def test_the_runner_commands_are_closed_rows() -> None:
         _row("start", step="claiming", accepted_at_ns="1"),
         [_row("reset", step="releasing", accepted_at_ns="1", end=_end("succeeded")),
          _row("start", end=_end("refused", "program_cycle_reset_required",
-                                details={"x": 1})),
+                                error={"code": "program_cycle_reset_required",
+                                       "details": {"x": 1}, "producer": "program_runner"})),
          _row("resume_motion", step="applying", accepted_at_ns="1",
               end=_end("unknown", "program_cycle_reconciliation_required"))]))
     ProgramCycleStatusDTO.model_validate(status(None, [
@@ -2487,6 +2483,46 @@ def test_a_start_window_cycle_has_no_run_and_no_claim_yet() -> None:
             ProgramCycleStatusDTO.model_validate(_cycle_status(**change))
 
 
+def test_a_failed_idle_reset_ends_terminal_without_run_claim_or_evidence() -> None:
+    """OD-494 (5), C24: the failed idle Reset's terminal is valid as published."""
+    from manyforge_headless_api.program_cycle import ProgramCycleStatusDTO
+
+    failed = _cycle_status(
+        state="terminal_awaiting_reset", current_command_kind="program_reset",
+        runner_commands={"in_progress": None, "ended": []},
+        failure={"code": "program_cycle_reset_scene_failed", "failed_phase": "restoring_scene"},
+    )
+    ProgramCycleStatusDTO.model_validate(failed)
+    for change in (
+        {"cycle_claim_generation": 2},
+        {"terminal_or_settlement_reference": "sha256:" + "a" * 64},
+        {"program_run_id": 3, "cycle_claim_generation": 2},
+    ):
+        with pytest.raises(ValidationError):
+            ProgramCycleStatusDTO.model_validate({**failed, **change})
+
+
+def test_prior_scene_preparation_failure_is_a_typed_error() -> None:
+    """p2.fbs P2CycleError: the prior Scene failure is a LinkError; the retired
+    {code, message} form is refused."""
+    from manyforge_headless_api.program_cycle import ProgramCycleStatusDTO
+
+    prior = {"code": "program_scene_preparation_failed", "reason": "owner_refused",
+             "details": {}, "producer": "program_runner"}
+    failed = _cycle_status(
+        state="terminal_awaiting_reset", current_command_kind="program_reset",
+        runner_commands={"in_progress": None, "ended": []},
+        failure={"code": "program_cycle_reset_scene_failed", "failed_phase": "restoring_scene",
+                 "prior_scene_preparation_failure": prior},
+    )
+    ProgramCycleStatusDTO.model_validate(failed)
+    for bad in ({"code": "program_scene_preparation_failed", "message": "scene failed"},
+                {**prior, "code": "other_failure"}):
+        with pytest.raises(ValidationError):
+            ProgramCycleStatusDTO.model_validate(
+                {**failed, "failure": {**failed["failure"], "prior_scene_preparation_failure": bad}})
+
+
 def test_runner_requests_forward_the_formed_key_and_never_a():
     """1.15.1: the runner receives the formed key; ``A`` stays at Headless."""
     from manyforge_headless_api.models import (
@@ -2519,6 +2555,19 @@ def test_runner_requests_forward_the_formed_key_and_never_a():
                 model.model_validate({**_caller(), **fields, removed: 1})
         with pytest.raises(ValidationError):
             model.model_validate({**_caller(), **fields, "program_run_id": "run.1"})
+
+
+@pytest.mark.parametrize("name", ["Untitled", "D6", "Giotto_Line2", "2nd-cell", "lite6"])
+def test_a_run_starts_under_every_name_save_accepts(name):
+    from manyforge_headless_api.models import ProgramRunStartRequest
+
+    digest = "sha256:" + "0" * 64
+    fields = {**_caller(), "application_start_id": _A, "source_document_digest": digest,
+              "expected_applied_record_digest": digest, "draft_program_revision": digest}
+    assert ProgramRunStartRequest.model_validate({**fields, "scenario_id": name}).scenario_id == name
+    for refused in ("", "_cell", "my cell", "a.b", "a" * 129):
+        with pytest.raises(ValidationError):
+            ProgramRunStartRequest.model_validate({**fields, "scenario_id": refused})
 
 
 def test_recovery_action_names_an_offered_action_or_an_operator_choice_option():

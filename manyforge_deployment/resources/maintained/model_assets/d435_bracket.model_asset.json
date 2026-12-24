@@ -1,0 +1,59 @@
+{
+  "api_version": "manyforge.model_asset.v1",
+  "collision_body_role_bindings": [
+    {
+      "collision_body_role_id": "bracket_collision",
+      "source_link_names": [
+        "d435_bracket_mount"
+      ]
+    }
+  ],
+  "expanded_source": {
+    "artifacts": [
+      {
+        "byte_size": 1451184,
+        "content_digest": "sha256:87724a2ca35d852e2b99a60f6f9567db938c7a4dac3b94bb4d8715ff12ba00d7",
+        "logical_uri": "asset://d435_bracket/meshes/visual/d435_with_cam_stand.stl",
+        "media_type": "model/stl"
+      },
+      {
+        "byte_size": 68,
+        "content_digest": "sha256:a5d943ae404695e114c6b2b6a2f797b074dcbf94d6713f0ec2d9233a509b595c",
+        "logical_uri": "asset://d435_bracket/model.srdf",
+        "media_type": "application/xml"
+      },
+      {
+        "byte_size": 1181,
+        "content_digest": "sha256:093b0f1d153718072e80aac2bb3a8fbab56ac244f1447bbf50557ab04a147745",
+        "logical_uri": "asset://d435_bracket/model.urdf",
+        "media_type": "application/xml"
+      }
+    ],
+    "srdf_logical_uri": "asset://d435_bracket/model.srdf",
+    "urdf_logical_uri": "asset://d435_bracket/model.urdf"
+  },
+  "frame_role_bindings": [
+    {
+      "frame_role_id": "camera_seat",
+      "source_link_name": "d435_bracket_camera_seat"
+    },
+    {
+      "frame_role_id": "flange",
+      "source_link_name": "d435_bracket_flange"
+    },
+    {
+      "frame_role_id": "mount",
+      "source_link_name": "d435_bracket_mount"
+    },
+    {
+      "frame_role_id": "tcp",
+      "source_link_name": "d435_bracket_flange"
+    }
+  ],
+  "instance_cardinality": "multiple_per_cell",
+  "model_asset_id": "d435_bracket",
+  "model_group_role_bindings": [],
+  "model_revision": "sha256:03a6c4ddba82efe92df6537915e25cdff14b334b5c15e1cbf5328a87eee99d88",
+  "resource_role_bindings": [],
+  "root_frame_role_id": "mount"
+}

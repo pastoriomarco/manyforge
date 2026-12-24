@@ -3,15 +3,17 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ExecutionHistoryPanel,
-  HISTORY_FOLLOW_INTERVAL_MS,
   historyFilterQuery,
   historyIdReferences,
   historyRawEvent,
   historyStartOptions,
   historyRunEnd,
+  historyBlendJoinedInto,
+  historyStopDeviations,
   historyLocalText,
   historyTimeline,
   historyUtcText,
+  signalMarkReasonValid,
   type ExecutionHistoryEventView,
 } from './ExecutionHistoryPanel';
 
@@ -100,6 +102,16 @@ describe('execution history filtering', () => {
     }));
     expect(markup).toContain('Export filtered diagnostic bundle');
     expect(markup).not.toMatch(/disabled="">Apply filters/);
+  });
+
+  it('shows a page the scan bound ended without events as not the end, with Older enabled', () => {
+    const open = { open: true, onClose: vi.fn(), events: [], onReload: vi.fn(), currentProgramRunId: 3 };
+    const ended = renderToStaticMarkup(createElement(ExecutionHistoryPanel, { ...open, hasOlder: true }));
+    expect(ended).toContain('No events matched in this part of the history. Use Older to continue.');
+    expect(ended).not.toContain('No events match these filters.');
+    expect(ended).not.toMatch(/disabled="">Older/);
+    const end = renderToStaticMarkup(createElement(ExecutionHistoryPanel, open));
+    expect(end).toContain('No events match these filters.');
   });
 
   it('renders the server result without a second, page-local filter', () => {
@@ -274,6 +286,64 @@ describe('execution history filtering', () => {
     expect(markup).not.toContain('run-end');
   });
 
+  it('names the motion a joined blend went into on its attempt row only', () => {
+    const row = { attempt: { node_instance_id: 'approach', blend_joined_into: 'drop' } };
+    expect(historyBlendJoinedInto('program_node_attempt_finished', row)).toBe('drop');
+    expect(historyBlendJoinedInto('program_node_attempt_finished', { attempt: { node_instance_id: 'approach' } }))
+      .toBeNull();
+    expect(historyBlendJoinedInto('blend_not_possible', row)).toBeNull();
+  });
+
+  it('says why a completed Stop ran differently than asked, one line per deviation', () => {
+    const entry = (operationId: number, deviation?: Record<string, unknown>) => ({
+      operation_id: operationId, stop_path_collision: false, ...(deviation === undefined ? {} : { deviation }),
+    });
+    const nothing = {
+      executed_mode: null, failed_stages: [], hard_stop_fallback_reason: null, hard_stop_level: null, refused_modes: [],
+    };
+    const lines = (...covered: unknown[]) => historyStopDeviations('stop_event_completed', { journal_payload: { covered } });
+    const refused = entry(4, {
+      ...nothing,
+      failed_stages: [{
+        stage_index: 0,
+        stage_kind: 'nominal',
+        error: {
+          code: 'motion_interrupt_backend_stop_failed',
+          producer: 'kernel',
+          reason: 'controlled_stop_planner_failed',
+          details: { joint: 'joint2', limit: 10, peak_value: 12.5 },
+          cause: {
+            code: 'motion_interrupt_backend_stop_failed', producer: 'kernel',
+            reason: 'soft_on_path_retimer_not_dispatchable',
+          },
+        },
+      }],
+    });
+    expect(lines(entry(4))).toEqual([]);
+    expect(lines(entry(4, {
+      ...nothing, monitoring_lost: { code: 'unlisted_code', producer: 'kernel', details: {} },
+    }))).toEqual(['Collision checks lost while stopping, the rest of the Stop ran without them: unlisted_code']);
+    expect(historyStopDeviations('operation_failed', { journal_payload: { covered: [refused] } })).toEqual([]);
+    const [stage, ...others] = lines(refused);
+    expect(others).toEqual([]);
+    expect(stage).toMatch(/^Gentle stop not carried out: /);
+    expect(stage).toContain('Joint: joint2; Limit: 10; Peak value: 12.5');
+    const mode = lines(entry(4, {
+      ...nothing,
+      executed_mode: 'spring_back_hold',
+      refused_modes: [{ mode: 'soft_on_path', reason: 'soft_on_path_remaining_time_short' }],
+    }));
+    expect(mode).toHaveLength(1);
+    expect(mode[0]).toMatch(/^Stopped with spring back and hold instead of soft stop on the path \(.+\)$/);
+    expect(lines(entry(4, {
+      ...nothing,
+      hard_stop_level: 'jtc_cancel_decelerate_on_cancel',
+      hard_stop_fallback_reason: 'controlled_hard_stop_refused',
+    }))).toEqual(["Hard stop brake not used, the controller's own cancel was used: controlled hard stop refused"]);
+    // Several robots: each line names its operation.
+    expect(lines(entry(3), refused)[0]).toMatch(/^Operation 4: Gentle stop not carried out: /);
+  });
+
   it('shows a Program run\'s end reason in its event detail', () => {
     expect(historyRunEnd({})).toBeNull();
     expect(historyRunEnd({ run_end: { end_reason: 'completed', details: {} } }))
@@ -435,6 +505,25 @@ describe('execution history filtering', () => {
     expect(renderToStaticMarkup(createElement(ExecutionHistoryPanel, {
       open: true, onClose: vi.fn(), events: [],
     }))).not.toContain('Follow');
-    expect(HISTORY_FOLLOW_INTERVAL_MS).toBe(2000);
+  });
+});
+
+describe('signal recording mark', () => {
+  it('accepts 1..256 UTF-8 bytes of reason', () => {
+    expect(signalMarkReasonValid('')).toBe(false);
+    expect(signalMarkReasonValid('x')).toBe(true);
+    expect(signalMarkReasonValid('x'.repeat(256))).toBe(true);
+    expect(signalMarkReasonValid('x'.repeat(257))).toBe(false);
+    // Two bytes each: 128 fit, 129 do not.
+    expect(signalMarkReasonValid('\u00e4'.repeat(128))).toBe(true);
+    expect(signalMarkReasonValid('\u00e4'.repeat(129))).toBe(false);
+  });
+
+  it('offers the Mark button disabled until a reason is typed', () => {
+    const html = renderToStaticMarkup(createElement(ExecutionHistoryPanel, {
+      open: true, onClose: () => undefined, events: [],
+    }));
+    expect(html).toContain('aria-label="Mark reason"');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Mark<\/button>/);
   });
 });

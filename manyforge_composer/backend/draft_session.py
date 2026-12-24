@@ -26,14 +26,18 @@ from manyforge_behavior.program import (
     INTERVENTION_STOP_SCOPE_VALUES,
     MAX_RECOVERY_POLICY_RETRIES,
     Program,
+    ProgramNodeTimingUnsupported,
     ProgramValidationError,
     _frame_ref_order,
+    _node_timing,
     _program_direct_reference,
     active_tcp_key,
     merge_param_patch,
     motion_tcp_selection,
+    omit_default_execution_settings,
     parse_active_tcp_key,
     parse_execution_groups,
+    validate_execution_settings,
 )
 from manyforge_behavior.pick_place_templates import (
     PICK_PLACE_RESULT_FIELDS,
@@ -87,6 +91,7 @@ OPERATOR_DRAFT_MUTATIONS = (
     "program_draft_update_settings",
     "program_draft_update_node_policies",
     "program_draft_update_node_presentation",
+    "program_draft_update_node_timing",
     "scene_draft_rename_object",
     "viewer_draft_replace",
 )
@@ -253,6 +258,21 @@ class PreparedProgramSave:
 
 
 
+def is_empty_program(authoring: Any) -> bool:
+    """An empty Program: no nodes and no scene content.
+
+    It has no Program candidate, yet Apply, Save and Load accept it: the cell
+    then runs without a Program. Anything else without a candidate is
+    incomplete and is refused.
+    """
+
+    return (
+        isinstance(authoring, Mapping)
+        and authoring.get("forest") == []
+        and not authoring.get("scene")
+    )
+
+
 def _source_root(path: str) -> str:
     """The parameter a value-source path belongs to (the validator owns the grammar)."""
 
@@ -372,7 +392,7 @@ def _lookup(
             status_code=404,
             detail={
                 "message": message,
-                "validNodeNames": _tree_ids(tree),
+                "valid_node_names": _tree_ids(tree),
                 "rootAlias": _ROOT_ALIAS,
             },
         )
@@ -414,7 +434,7 @@ def _lookup_exact_instance(
             status_code=404,
             detail={
                 "message": f"instance_id does not name a Draft node: {instance_id}",
-                "validNodeNames": _tree_ids(tree),
+                "valid_node_names": _tree_ids(tree),
             },
         )
     if len(matches) != 1:
@@ -1118,10 +1138,7 @@ class ComposerDraftSession:
         saved_revision = state["saved_program_revision"]
         saved_document = state["saved_document"]
         saved_empty_authoring = (
-            isinstance(saved_document, dict)
-            and saved_document.get("forest") == []
-            and not saved_document.get("scene")
-            and saved_revision is None
+            is_empty_program(saved_document) and saved_revision is None
         )
         if (
             state["schema_version"] != _RETAINED_STATE_API_VERSION
@@ -1311,7 +1328,7 @@ class ComposerDraftSession:
         program_document = program.to_dict() if program is not None else None
         applicability = (
             {"applyReady": True, "unavailableReason": None}
-            if program_document is not None
+            if program_document is not None or is_empty_program(self._authoring)
             else {
                 "applyReady": False,
                 "unavailableReason": {
@@ -1593,7 +1610,7 @@ class ComposerDraftSession:
         """Prepare one Discard-to-Applied replacement that preserves Saved."""
 
         if isinstance(applied, dict):
-            if catalog is None or applied.get("forest") != [] or applied.get("scene"):
+            if catalog is None or not is_empty_program(applied):
                 raise ValueError("Discard without a Program requires verified empty authoring")
             program, diagnostics = derive_candidate(deepcopy(applied), catalog)
             authoring = deepcopy(applied)
@@ -1952,7 +1969,7 @@ class ComposerDraftSession:
             if error.code == "composer_authoring_node_duplicate":
                 # A new node reuses an id the Draft already has: say where.
                 message = _existing_node_message(
-                    base_authoring.get("forest") or [], error.detail["instanceId"]
+                    base_authoring.get("forest") or [], error.detail["instance_id"]
                 ) or message
             _error(error.code, message, detail=error.detail)
         return PreparedProgramMutation(
@@ -2131,6 +2148,7 @@ class ComposerDraftSession:
             "program_draft_update_settings": self._program_settings_update,
             _NODE_POLICY_MUTATION: self._node_policies_update,
             _NODE_PRESENTATION_MUTATION: self._node_presentation_update,
+            "program_draft_update_node_timing": self._node_timing_update,
             "blackboard_draft_upsert_namespaces": self._namespaces_upsert,
             "blackboard_draft_remove_namespaces": self._namespaces_remove,
             "blackboard_draft_upsert_keys": self._keys_upsert,
@@ -2480,22 +2498,24 @@ class ComposerDraftSession:
     ) -> dict[str, Any]:
         required = {
             "program_profile",
-            "compatibility",
             "execution_groups",
         }
-        if set(arguments) != required:
+        execution = {"look_ahead_motions", "min_background_cycle_s"}
+        if not required <= arguments.keys() or arguments.keys() - required - execution:
             _error(
                 "draft_arguments_invalid",
-                "program_draft_update_settings requires exactly program_profile, "
-                "compatibility, and execution_groups",
+                "program_draft_update_settings requires program_profile "
+                "and execution_groups and optionally accepts look_ahead_motions and min_background_cycle_s",
             )
+        timing = {name: arguments[name] for name in execution if name in arguments}
+        try:
+            validate_execution_settings(timing, source="program")
+        except ProgramValidationError as error:
+            _error("draft_arguments_invalid", str(error))
         program_profile = arguments["program_profile"]
-        compatibility = arguments["compatibility"]
         execution_groups = arguments["execution_groups"]
         if type(program_profile) is not str:
             _error("draft_arguments_invalid", "Program profile must be text")
-        if type(compatibility) is not dict:
-            _error("draft_arguments_invalid", "Program compatibility must be an object")
         if type(execution_groups) is not dict:
             _error(
                 "draft_arguments_invalid",
@@ -2506,17 +2526,41 @@ class ComposerDraftSession:
                 _error("draft_arguments_invalid", "execution group definition is invalid")
 
         document["program_profile"] = program_profile
-        if compatibility:
-            document["compatibility"] = deepcopy(compatibility)
-        else:
-            document.pop("compatibility", None)
         if execution_groups:
             document["execution_groups"] = {
                 key: deepcopy(execution_groups[key]) for key in sorted(execution_groups)
             }
         else:
             document.pop("execution_groups", None)
+        document.update(timing)
+        omit_default_execution_settings(document)
         return {"updated": True}
+
+    def _node_timing_update(
+        self, document: dict[str, Any], arguments: dict[str, Any], catalog: NodeCatalog
+    ) -> dict[str, Any]:
+        if set(arguments) != {"instance_id", "expected_node_id", "timing"}:
+            _error(
+                "draft_arguments_invalid",
+                "program_draft_update_node_timing requires instance_id, expected_node_id, and timing",
+            )
+        node = _lookup(self._tree(document), arguments["instance_id"], label="instance_id")[0]
+        if node["node_id"] != arguments["expected_node_id"]:
+            _error("draft_node_kind_stale", "expected_node_id does not match the current Draft node", status_code=409)
+        timing = arguments["timing"]
+        if timing is not None:
+            try:
+                timing = _node_timing(
+                    {"timing": timing}, catalog.get(node["node_id"]),
+                    instance_id=node["instance_id"], path="node",
+                )
+            except ProgramNodeTimingUnsupported as error:
+                _error(error.code, str(error), detail=error.details)
+        if timing is None:
+            node.pop("timing", None)
+        else:
+            node["timing"] = timing
+        return {"updated_instance_id": node["instance_id"]}
 
     @staticmethod
     def _program_motion_nodes(
@@ -3376,8 +3420,8 @@ class ComposerDraftSession:
                     "existing parameters are incompatible with the replacement kind",
                     detail={
                         "message": "existing parameters are incompatible with the replacement kind",
-                        "droppedParams": dropped,
-                        "acceptedParamNames": sorted(accepted),
+                        "dropped_params": dropped,
+                        "accepted_param_names": sorted(accepted),
                     },
                 )
             parameters = {

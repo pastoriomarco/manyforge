@@ -22,11 +22,6 @@
 
 namespace manyforge::deployment {
 
-class ProgramBindingCompilerError final : public std::invalid_argument {
-public:
-  using std::invalid_argument::invalid_argument;
-};
-
 inline constexpr std::string_view kDirectControlBaseFrameRoleId = "base";
 
 /// A compiled robot TCP row projected into the Robot Control descriptor.

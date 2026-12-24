@@ -32,6 +32,47 @@ def test_deployment_intent_is_portable_and_rejects_authored_runtime_identity() -
         validate_deployment_intent(intent, source="test")
 
 
+def test_data_exchange_device_keeps_configuration_and_closes_lane_blocks() -> None:
+    intent = _intent()
+    references = list(iter_source_references(intent))
+    description = {
+        "interface": "manyforge.data_exchange.v1",
+        "device": {"vendor": "Example", "model": "Echo", "adapter_version": "1.0.0"},
+        "operations": [
+            {"name": "echo", "stop": "atomic", "inputs": [], "outputs": [], "errors": []}
+        ],
+    }
+    component = {
+        "component_id": "inspection",
+        "component_profile_id": "data_exchange_v0",
+        "target_settings": {},
+        "configuration": {
+            "runtime_kind": "data_exchange",
+            "runtime_configuration": {"description": description},
+        },
+        "lane": "isaac",
+        "lanes": {
+            "mock": {"mock_results": {"echo": [{"outcome": "completed", "outputs": {}}]}},
+            "isaac": {"ros_namespace": "/inspection/echo"},
+            "real": {"ros_namespace": "/inspection/device"},
+        },
+    }
+    intent["components"].append(component)
+    normalized = validate_deployment_intent(intent, source="test")
+    assert component in normalized["components"]
+    assert [ref for _path, ref, _ in iter_source_references(intent)] == [
+        ref for _path, ref, _ in references
+    ]
+    component["lanes"]["isaac"]["mock_results"] = {}
+    with pytest.raises(DeploymentIntentError, match="exactly one"):
+        validate_deployment_intent(intent, source="test")
+    del component["lanes"]["isaac"]
+    with pytest.raises(DeploymentIntentError, match="missing isaac"):
+        validate_deployment_intent(intent, source="test")
+    component["active"] = False
+    assert component in validate_deployment_intent(intent, source="test")["components"]
+
+
 def test_mounted_child_omits_its_root_pose() -> None:
     # Merge 6 slice B: a tool mounted through an attachment row takes its
     # placement from the parent interface and carries no root pose.
@@ -214,14 +255,12 @@ def test_an_older_intent_version_names_the_converter() -> None:
         validate_deployment_intent(intent, source="test")
 
 
-def test_a_lane_label_is_refused_and_other_compatibility_passes() -> None:
-    # Scenario lane labels were removed (0.4.0): each component has its lane.
+def test_the_removed_compatibility_member_is_refused() -> None:
+    # The hand-authored compatibility labels were removed: what a Program
+    # needs is checked against the cell itself.
     intent = _intent()
     intent["compatibility"] = {"provides": [], "tags": ["cell"]}
-    assert validate_deployment_intent(intent, source="test")["compatibility"] == {
-        "provides": [], "tags": ["cell"]}
-    intent["compatibility"]["lane"] = "manyforge-only"
-    with pytest.raises(DeploymentIntentError, match="compatibility.lane"):
+    with pytest.raises(DeploymentIntentError, match="compatibility"):
         validate_deployment_intent(intent, source="test")
 
 
@@ -314,7 +353,6 @@ def _intent() -> dict:
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "policies": {},
         "assistant_profile_id": None,
-        "compatibility": {"provides": [], "tags": []},
     }
 
 
@@ -360,6 +398,17 @@ def test_intent_is_closed_normalized_and_component_ordered() -> None:
     ] == [0.0, 0.0, 0.0, 2.0]
 
 
+def test_intent_keeps_the_attached_object_override() -> None:
+    value = _intent()
+    value["components"][0]["target_settings"]["arm"]["max_attached_objects"] = 2
+
+    normalized = validate_deployment_intent(value, source="fixture")
+
+    assert normalized["components"][1]["target_settings"]["arm"][
+        "max_attached_objects"
+    ] == 2
+
+
 @pytest.mark.parametrize(
     "mutate, message",
     [
@@ -387,6 +436,12 @@ def test_intent_is_closed_normalized_and_component_ordered() -> None:
                 "maximum_tcp_linear_speed_mps", 0
             ),
             "positive and finite",
+        ),
+        (
+            lambda value: value["components"][0]["target_settings"]["arm"].__setitem__(
+                "max_attached_objects", 0
+            ),
+            "max_attached_objects must be an integer from 1 to 4096",
         ),
         (
             lambda value: _stop_limits(value).append(dict(_stop_limits(value)[0])),
@@ -953,6 +1008,53 @@ def test_a_simulator_row_names_its_lane_and_has_no_settings() -> None:
             validate_deployment_intent(intent, source="test")
 
 
+def test_a_perception_row_names_its_lane_and_its_workpiece_path_is_rebased(
+    tmp_path: Path,
+) -> None:
+    """OD-460: a perception component names its lane; its runtime
+    configuration is the compiler's (closed schema); Save as rebases its
+    workpiece mesh paths like model sources."""
+    intent = _intent()
+    row = {
+        "component_id": "bin_perception",
+        "component_profile_id": "manyforge.perception",
+        "lane": "mock",
+        "target_settings": {},
+        "configuration": {"runtime_kind": "perception", "runtime_configuration": {
+            "max_instances": 4,
+            "workpiece_model": {"meshes": [
+                {"mesh_resource_uri": "meshes/part.obj"},
+                {"mesh_resource_uri": "meshes/cap.obj"},
+            ]},
+        }},
+    }
+    intent["components"].append(row)
+    normalized = validate_deployment_intent(intent, source="test")
+    assert next(
+        component for component in normalized["components"]
+        if component["component_id"] == "bin_perception"
+    ) == row
+    source = tmp_path / "a" / "cell.scenario"
+    destination = tmp_path / "b" / "deeper" / "cell.scenario"
+    rebased = rebase_deployment_intent_sources(
+        intent, source_project_root=source, destination_project_root=destination)
+    [moved] = [c for c in rebased["components"] if c["component_id"] == "bin_perception"]
+    assert moved["configuration"]["runtime_configuration"]["workpiece_model"] == {
+        "meshes": [
+            {"mesh_resource_uri": "../../../a/cell.scenario/meshes/part.obj"},
+            {"mesh_resource_uri": "../../../a/cell.scenario/meshes/cap.obj"},
+        ]}
+    for invalid, message in (
+        ({**row, "target_settings": {"arm": {}}},
+         "target_settings must be empty for a perception component"),
+        ({key: value for key, value in row.items() if key != "lane"}, "lane"),
+        ({**row, "configuration": {"runtime_kind": "perception"}}, "runtime_configuration"),
+    ):
+        intent["components"][-1] = invalid
+        with pytest.raises(DeploymentIntentError, match=message):
+            validate_deployment_intent(intent, source="test")
+
+
 def _with_fallbacks(primary: str, fallbacks: object) -> dict:
     intent = _intent()
     stop = intent["components"][0]["target_settings"]["arm"]["controlled_stop"]
@@ -1100,28 +1202,29 @@ def test_draft_stop_update_writes_validated_fallback_sequence() -> None:
     assert error.value.code == "deployment_controlled_stop_invalid"
 
 
-def test_recorded_fallbacks_read_legacy_substitution_and_refuse_both() -> None:
+def test_recorded_fallbacks_read_the_list_and_refuse_the_deleted_field() -> None:
     from manyforge_composer.backend.stop_fallback_sequence import (
         fallback_candidates,
         recorded_fallback_stop_modes,
     )
 
-    legacy = {
-        "stop_mode": "soft_on_path",
-        "recoverable_substitution_mode": "spring_back_hold",
-    }
-    assert recorded_fallback_stop_modes(legacy) == ["spring_back_hold"]
-    # The old field keeps its Soft-only meaning.
-    assert (
-        recorded_fallback_stop_modes({**legacy, "stop_mode": "spring_back_hold"}) == []
-    )
     assert recorded_fallback_stop_modes({"stop_mode": "soft_on_path"}) == []
     assert recorded_fallback_stop_modes(None) == []
     assert recorded_fallback_stop_modes(
         {"stop_mode": "soft_on_path", "fallback_stop_modes": ["spring_back_fast"]}
     ) == ["spring_back_fast"]
-    with pytest.raises(ValueError, match="both"):
-        recorded_fallback_stop_modes({**legacy, "fallback_stop_modes": []})
+    # The deleted field is refused, not converted, alone or with the list.
+    deleted = {
+        "stop_mode": "soft_on_path",
+        "recoverable_substitution_mode": "spring_back_hold",
+    }
+    for parameters in (
+        deleted,
+        {**deleted, "stop_mode": "spring_back_hold"},
+        {**deleted, "fallback_stop_modes": []},
+    ):
+        with pytest.raises(ValueError, match="recoverable_substitution_mode"):
+            recorded_fallback_stop_modes(parameters)
     assert fallback_candidates("soft_on_path") == ("spring_back_hold", "spring_back_fast")
     assert fallback_candidates("spring_back_hold") == ("spring_back_fast",)
     assert fallback_candidates("spring_back_fast") == ()
@@ -1142,7 +1245,8 @@ def _robot_controller_intent() -> dict:
             "component_id": "cell_arm",
             "component_profile_id": "ufactory.lite6_controller",
             "lane": "real",
-            "configuration": {"device_address_ref": "lite6_main"},
+            "configuration": {},
+            "lanes": {"real": {"device_address_ref": "lite6_main"}},
         },
         {
             "component_id": "cell_arm_controller_io",
@@ -1168,7 +1272,8 @@ def test_robot_controller_rows_round_trip_and_keep_inactive_members() -> None:
         "component_id": "cell_arm",
         "component_profile_id": "ufactory.lite6_controller",
         "lane": "real",
-        "configuration": {"device_address_ref": "lite6_main"},
+        "configuration": {},
+        "lanes": {"real": {"device_address_ref": "lite6_main"}},
     }
     assert rows["robot_b"]["owner"] == "cell_arm" and rows["robot_b"]["role"] == "arm"
     assert "lane" not in rows["robot_b"] and "active" not in rows["robot_b"]
@@ -1184,6 +1289,40 @@ def test_robot_controller_rows_round_trip_and_keep_inactive_members() -> None:
     assert [ref for _path, ref, _dir in iter_source_references(_robot_controller_intent())] == [
         ref for _path, ref, _dir in iter_source_references(_intent())
     ]
+
+
+def test_lane_blocks_round_trip_on_active_and_inactive_lanes() -> None:
+    intent = _robot_controller_intent()
+    arm = intent["components"][0]
+    arm["lanes"] = {
+        "mock": {"initial_joint_positions_rad": [0.0, 0.1]},
+        "isaac": {"initial_joint_positions_rad": [0.2, 0.3]},
+        "real": {"stop_lead_in_anchor": "commanded", "controller_tcp_offset_sync": False},
+    }
+    owner = next(row for row in intent["components"] if row["component_id"] == "cell_arm")
+    owner["lane"] = "mock"
+    normalized = validate_deployment_intent(intent, source="test")
+    rows = {row["component_id"]: row for row in normalized["components"]}
+    assert rows[arm["component_id"]]["lanes"] == arm["lanes"]
+    assert rows["cell_arm"]["lanes"] == owner["lanes"]
+
+
+@pytest.mark.parametrize(("blocks", "message"), [
+    (None, r"lanes must be an object"),
+    ({"physical": {}}, r"lanes has unexpected field physical"),
+    ({"mock": []}, r"lanes.mock must be an object"),
+    ({"mock": {"device_address_ref": "site_key"}}, r"unexpected field device_address_ref"),
+    ({"mock": {"initial_joint_positions_rad": [False]}}, r"must be a list of numbers"),
+    ({"real": {"initial_joint_positions_rad": [0]}}, r"unexpected field initial_joint_positions_rad"),
+    ({"real": {"controller_tcp_offset_sync": 1}}, r"must be a boolean"),
+    ({"real": {"stop_lead_in_anchor": []}}, r"must be a string"),
+    ({"real": {"device_address_ref": "site_key"}}, r"unexpected field device_address_ref"),
+])
+def test_lane_blocks_refuse_wrong_shapes_even_on_inactive_lanes(blocks, message) -> None:
+    intent = _robot_controller_intent()
+    intent["components"][0]["lanes"] = blocks
+    with pytest.raises(DeploymentIntentError, match=message):
+        validate_deployment_intent(intent, source="test")
 
 
 def test_robot_controller_active_true_is_the_default() -> None:
@@ -1320,29 +1459,65 @@ def test_an_io_member_keeps_its_mock_inputs_from_geometry() -> None:
         "component_profile_id": "ufactory.uf850_tool_io",
         "owner": "uf850",
         "role": "tool_io",
-        "mock_inputs": [{
-            "signal_name": "TI0",
-            "geometric_contact": {
-                "robot_component_id": "uf850_robot",
-                "a": [{"kind": "attached_object", "component_id": "holder"}],
-                "b": [{"kind": "scene_object", "scene_resource_id": "endplate"}],
-                "trip_depth_m": 0.004,
-                "release_depth_m": 0.003,
-            },
-        }],
     }
-    assert _validate_io_member(row, "components[3]")["mock_inputs"] == row["mock_inputs"]
+    inputs = [{
+        "signal_name": "TI0",
+        "geometric_contact": {
+            "robot_component_id": "uf850_robot",
+            "a": [{"kind": "attached_object", "component_id": "holder"}],
+            "b": [{"kind": "scene_object", "scene_resource_id": "endplate"}],
+            "trip_depth_m": 0.004,
+            "release_depth_m": 0.003,
+        },
+    }]
+    row["lanes"] = {"mock": {"mock_inputs": inputs}}
+    assert _validate_io_member(row, "components[3]")["lanes"] == row["lanes"]
     for change, message in (
         ({"mock_inputs": [{"signal_name": "TI0"}]}, "geometric_contact"),
-        ({"mock_inputs": [row["mock_inputs"][0], row["mock_inputs"][0]]}, "once per list"),
-        ({"mock_inputs": [{**row["mock_inputs"][0], "geometric_contact": {
-            **row["mock_inputs"][0]["geometric_contact"], "b": []}}]}, "non-empty list"),
-        ({"mock_inputs": [{**row["mock_inputs"][0], "geometric_contact": {
-            **row["mock_inputs"][0]["geometric_contact"], "release_depth_m": -1}}]},
+        ({"mock_inputs": inputs * 2}, "once per list"),
+        ({"mock_inputs": [{**inputs[0], "geometric_contact": {
+            **inputs[0]["geometric_contact"], "b": []}}]}, "non-empty list"),
+        ({"mock_inputs": [{**inputs[0], "geometric_contact": {
+            **inputs[0]["geometric_contact"], "release_depth_m": -1}}]},
          "release_depth_m"),
     ):
         with pytest.raises(DeploymentIntentError, match=message):
-            _validate_io_member({**row, **change}, "components[3]")
+            _validate_io_member({**row, "lanes": {"mock": change}}, "components[3]")
+
+
+def test_io_device_settings_are_kept_on_member_and_owner_rows() -> None:
+    # OD-494 (9): `send_period_factor` (1-10) and `anomaly_reactions` sit on an
+    # I/O member row or an owner-less device's `configuration`.
+    from manyforge_composer.backend.deployment_intent import (
+        _validate_io_member, _validate_robot_controller_owner)
+
+    settings = {"send_period_factor": 2,
+                "anomaly_reactions": {"output_overwritten": "fail_node",
+                                      "wrong_io_seq_number": "alarm"}}
+    member = {"component_id": "lite6_robot_tool_io",
+              "component_profile_id": "ufactory.lite6_tool_io",
+              "owner": "lite6", "role": "tool_io", **settings}
+    kept = _validate_io_member(member, "components[2]")
+    assert {key: kept[key] for key in settings} == settings
+    owner = {"component_id": "plc_io", "component_profile_id": "manyforge.io_bank_64x64",
+             "lane": "real", "configuration": dict(settings)}
+    kept = _validate_robot_controller_owner(owner, "components[0]")
+    assert {key: kept["configuration"][key] for key in settings} == settings
+    for change, message in (
+        ({"send_period_factor": 0}, "send_period_factor"),
+        ({"send_period_factor": 11}, "send_period_factor"),
+        ({"send_period_factor": 2.0}, "send_period_factor"),
+        ({"send_period_factor": True}, "send_period_factor"),
+        ({"anomaly_reactions": {"unknown": "alarm"}}, "unknown anomaly"),
+        ({"anomaly_reactions": {"wrong_io_seq_number": "fail_node"}}, "wrong_io_seq_number"),
+        ({"anomaly_reactions": []}, "anomaly_reactions"),
+        ({"send_period": 2}, "send_period"),
+    ):
+        with pytest.raises(DeploymentIntentError, match=message):
+            _validate_io_member({**member, **change}, "components[2]")
+        with pytest.raises(DeploymentIntentError, match=message):
+            _validate_robot_controller_owner(
+                {**owner, "configuration": {**settings, **change}}, "components[0]")
 
 
 def test_a_mock_input_follows_a_spring_slider() -> None:
@@ -1360,9 +1535,9 @@ def test_a_mock_input_follows_a_spring_slider() -> None:
         "component_profile_id": "ufactory.uf850_tool_io",
         "owner": "uf850",
         "role": "tool_io",
-        "mock_inputs": [slider_row],
+        "lanes": {"mock": {"mock_inputs": [slider_row]}},
     }
-    assert _validate_io_member(row, "components[3]")["mock_inputs"] == [slider_row]
+    assert _validate_io_member(row, "components[3]")["lanes"] == row["lanes"]
     contact = {
         "robot_component_id": "uf850_robot",
         "a": [{"kind": "attached_object", "component_id": "tube_holder"}],
@@ -1377,4 +1552,4 @@ def test_a_mock_input_follows_a_spring_slider() -> None:
         ({**slider_row, "maximum_sample_age_ms": -1}, "maximum_sample_age_ms"),
     ):
         with pytest.raises(DeploymentIntentError, match=message):
-            _validate_io_member({**row, "mock_inputs": [bad]}, "components[3]")
+            _validate_io_member({**row, "lanes": {"mock": {"mock_inputs": [bad]}}}, "components[3]")

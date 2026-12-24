@@ -54,6 +54,16 @@ describe('program graph status projection', () => {
     expect(project({ grandchild: 'failure' })).toBe(updated);
   });
 
+  it('shows both details for the successful write and clears them with its status', () => {
+    const project = projectNodeStatuses([node('root', [item('write')])]);
+    const details = { write: ['superseded', 'effect_not_observed'] as const };
+    const afterWrite = project({ write: 'success' }, undefined, { write: [...details.write] });
+    expect(afterWrite[0].data.presentation.collapsedItems?.[0].ioWriteDetail)
+      .toBe('A later write replaced a value before it was sent. The device provides no read-back for a value that was sent.');
+    expect(project({ write: 'success' }, undefined, { write: [...details.write] })).toBe(afterWrite);
+    expect(project({ write: 'running' })[0].data.presentation.collapsedItems?.[0].ioWriteDetail).toBeUndefined();
+  });
+
   it('takes other presentation changes from a newly constructed base graph', () => {
     const first = node('first');
     const changed = { ...first, position: { x: 40, y: 50 }, data: { ...first.data, onSelect: () => 'new' } };

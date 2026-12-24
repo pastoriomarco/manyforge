@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -21,22 +22,31 @@ inline constexpr std::string_view kHeadlessRuntimeSnapshotSchemaVersion =
 inline constexpr std::string_view kHeadlessRuntimeSnapshotIdentityDomain =
     "manyforge-headless-runtime-snapshot";
 
+/// One runtime-snapshot failure: its typed problem (a source document's, a
+/// stream frame's or the mirror's own configuration). The class and its
+/// std::runtime_error family are the boundary's contract: the Headless API
+/// re-throws the problem with its scope (`Within("runtime_snapshot")`).
 class RuntimeSnapshotError : public std::runtime_error {
 public:
-  using std::runtime_error::runtime_error;
-};
+  explicit RuntimeSnapshotError(manyforge::core::ValidationProblem problem)
+      : std::runtime_error(manyforge::core::ProblemError(problem).what()),
+        problem_(std::move(problem)) {}
 
-/// A status stream frame that ends the subscription: an `error` frame (its
-/// own code) or an invalid frame (`manager_status_stream_invalid`). The
-/// reader reconnects.
-class ManagerStatusStreamError final : public std::runtime_error {
-public:
-  ManagerStatusStreamError(std::string code, const std::string &message)
-      : std::runtime_error(message), code_(std::move(code)) {}
-  [[nodiscard]] const std::string &code() const noexcept { return code_; }
+  [[nodiscard]] const manyforge::core::ValidationProblem &problem() const noexcept {
+    return problem_;
+  }
 
 private:
-  std::string code_;
+  manyforge::core::ValidationProblem problem_;
+};
+
+/// A status stream frame that ends the subscription: the Manager's `error`
+/// frame (its typed error whole) or an invalid frame
+/// (`manager_status_stream_invalid`). The reader reconnects.
+class ManagerStatusStreamError final : public manyforge::core::TypedError {
+public:
+  explicit ManagerStatusStreamError(manyforge::core::ErrorDTO error)
+      : manyforge::core::TypedError(std::move(error)) {}
 };
 
 struct RuntimeSnapshotFreshnessPolicy final {
@@ -65,7 +75,8 @@ public:
   static constexpr std::size_t kLogicalScene = 1U;
   static constexpr std::size_t kSceneRuntime = 2U;
   static constexpr std::size_t kViewerPoseSessions = 3U;
-  static constexpr std::size_t kSectionCount = 4U;
+  static constexpr std::size_t kHistory = 4U;
+  static constexpr std::size_t kSectionCount = 5U;
 
   enum class Connection { kNeverConnected, kConnected, kDisconnected };
   enum class Problem { kNone, kInvalid, kOversized };
@@ -81,7 +92,7 @@ public:
     /// pose samples, the scene runtime's update time and the Manager's
     /// observation counters (manager, logical scene, scene runtime only).
     std::string control_digest;
-    /// Canonical payload JSON, kept for the viewer's two sections only.
+    /// Canonical payload JSON for viewer sections and the History watermark.
     std::string payload_json;
   };
   struct Section final {
@@ -110,9 +121,12 @@ public:
     bool viewer_changed{};
     /// The frame showed a new tick of the Manager's main loop.
     bool tick_advanced{};
-    /// A usable `scene_changes` value (OD-400), not mirrored:
-    /// `{application_start_id, records}` for History's recorder.
-    std::optional<manyforge::content_identity::CanonicalValue> scene_changes;
+    /// A `scene_change` frame's record (OD-400 amendment), not mirrored:
+    /// `{application_start_id, record}` for History's recorder
+    /// (`record` null when oversized or unusable).
+    std::optional<manyforge::content_identity::CanonicalValue> scene_change;
+    /// The current History watermark or its availability changed.
+    bool history_changed{};
   };
 
   ManagerStatusMirror(std::string cell_id, std::int64_t manager_silence_ns,
@@ -139,6 +153,9 @@ public:
   /// while the Manager answers and both are current and valid.
   [[nodiscard]] std::optional<std::pair<std::string, std::string>>
   ViewerPoseSources() const;
+
+  /// Current committed History watermark, as canonical JSON.
+  [[nodiscard]] std::optional<std::string> HistoryWatermark() const;
 
   /// The logical scene's active projection revision (canonical JSON) from
   /// the section's last valid value, whatever its freshness; none before a
@@ -192,5 +209,12 @@ struct OwnedSectionValue final {
 [[nodiscard]] manyforge::content_identity::CanonicalValue OwnerRuntimeRoot(
     std::uint64_t projection_generation,
     const std::array<std::optional<OwnedSectionValue>, 3> &sections);
+
+/// OwnerRuntimeRoot's `manager` section for the owner's value `payload`
+/// (generation >= 1), with a null `payload` member: the source members a
+/// reader of that value reports (OD-497 (20) M1), without copying the value.
+[[nodiscard]] manyforge::content_identity::CanonicalValue OwnerManagerSectionSource(
+    std::uint64_t generation, std::int64_t observed_at_ns,
+    const manyforge::content_identity::CanonicalValue &payload);
 
 } // namespace manyforge::headless

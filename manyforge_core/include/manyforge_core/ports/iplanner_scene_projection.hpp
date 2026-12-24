@@ -3,8 +3,9 @@
 #include <manyforge_core/collision/i_collision_world_snapshot_publisher.hpp>
 #include <manyforge_core/ports/iscene_candidate_projection.hpp>
 #include <manyforge_core/types/projection_bootstrap.hpp>
-#include <manyforge_core/types/scene_transaction.hpp>
 #include <manyforge_core/types/scene_frame_resolution.hpp>
+#include <manyforge_core/types/scene_transaction.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -43,7 +44,7 @@ public:
     const auto health = ProjectionHealth();
     if (!health.active_projection_revision) {
       return Result<CollisionWorldLeaseInventory>::Err(
-          {"live_scene_snapshot_unavailable", "Current planning projection is unavailable", {}});
+          MakeError("live_scene_snapshot_unavailable"));
     }
     return RetainProjection(*health.active_projection_revision, std::move(projection_lease_id));
   }
@@ -78,13 +79,13 @@ public:
   [[nodiscard]] virtual ProjectionHealthDTO ProjectionHealthForRevision(
       const ProjectionRevisionDTO &selected_revision) const {
     if (!selected_revision.valid()) {
-      throw std::invalid_argument("projection health selector is invalid");
+      throw ProblemError("selected_revision", ProblemKind::invalid_value);
     }
     auto health = ProjectionHealth();
     if (health.active_projection_revision.has_value() &&
         !SameProjectionIdentity(*health.active_projection_revision,
                                 selected_revision)) {
-      throw std::invalid_argument("projection health selector conflicts with active revision");
+      throw ProblemError("selected_revision", ProblemKind::mismatch);
     }
     return health;
   }
@@ -102,18 +103,15 @@ public:
 
   [[nodiscard]] virtual Result<SceneFrameResolutionReceiptDTO>
   ResolveSceneFrame(const SceneFrameResolutionQueryDTO &) const {
-    return Result<SceneFrameResolutionReceiptDTO>::Err(ErrorDTO{
-        "missing_reference", "native scene-frame resolution is unavailable",
-        {{"reason", "scene_frame_resolver_not_installed"}}});
+    return Result<SceneFrameResolutionReceiptDTO>::Err(
+        MakeError("missing_reference", ErrorReason::scene_frame_resolver_not_installed));
   }
 
   [[nodiscard]] virtual Result<SceneFrameResolutionReceiptDTO>
   ResolveCandidateSceneFrame(
       const CandidateSceneFrameResolutionQueryDTO &) const override {
-    return Result<SceneFrameResolutionReceiptDTO>::Err(ErrorDTO{
-        "missing_reference",
-        "native candidate scene-frame resolution is unavailable",
-        {{"reason", "candidate_scene_frame_resolver_not_installed"}}});
+    return Result<SceneFrameResolutionReceiptDTO>::Err(
+        MakeError("missing_reference", ErrorReason::candidate_scene_frame_resolver_not_installed));
   }
 
   /// Project one owner-issued non-durable scene successor into a private
@@ -124,9 +122,8 @@ public:
       const SceneCandidatePreviewDTO &,
       const ProjectionLeaseBindingDTO &,
       ProjectionLeaseId) const override {
-    return Result<CollisionWorldLeaseInventory>::Err(ErrorDTO{
-        "invalid_request", "native scene-candidate projection is unavailable",
-        {{"reason", "scene_candidate_projector_not_installed"}}});
+    return Result<CollisionWorldLeaseInventory>::Err(
+        MakeError("invalid_request", ErrorReason::scene_candidate_projector_not_installed));
   }
 
   [[nodiscard]] virtual Result<CollisionPolicySnapshot>
@@ -134,9 +131,8 @@ public:
       const LogicalSceneSnapshotDTO &,
       std::uint64_t effective_policy_revision_id) const {
     static_cast<void>(effective_policy_revision_id);
-    return Result<CollisionPolicySnapshot>::Err(ErrorDTO{
-        "invalid_request", "native collision-policy projection is unavailable",
-        {{"reason", "collision_policy_resolver_not_installed"}}});
+    return Result<CollisionPolicySnapshot>::Err(
+        MakeError("invalid_request", ErrorReason::collision_policy_resolver_not_installed));
   }
 
   /// The Scene commit preflight in one call (OD-376): the health for

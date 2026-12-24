@@ -66,6 +66,12 @@ from typing import Callable
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REF_DIR = REPO_ROOT / "docs" / "reference"
 REST_REFERENCE_PATH = REF_DIR / "REST_API.md"
+# The client contract: the committed machine-readable form of the operator
+# surface (see docs/reference/CLIENT_CONTRACT.md).
+CLIENT_CONTRACT_DIR = REF_DIR / "client_contract"
+CLIENT_OPENAPI_PATH = CLIENT_CONTRACT_DIR / "operator_openapi.json"
+CLIENT_CONTROL_SCHEMA_PATH = CLIENT_CONTRACT_DIR / "control_protocol.schema.json"
+OPERATOR_ROUTE_TAG = "headless-runtime-client"
 HEADLESS_REST_REFERENCE_PATH = REF_DIR / "HEADLESS_REST_API.md"
 MCP_REFERENCE_PATH = REF_DIR / "MCP_RUNTIME_CONTRACT.md"
 
@@ -483,9 +489,11 @@ def _append_change_requests(body: list[str], spec: dict, facts: dict) -> None:
         "`end` is null while the command runs. When the command has ended, "
         "`end` has " + ", ".join(f"`{name}`" for name in end) + ". "
         "`end.outcome` is one of " + ", ".join(f"`{name}`" for name in facts["outcomes"])
-        + "; `end.code` is null exactly when the outcome is "
-        f"`{facts['outcomes'][0]}`.\n\n"
-        "An Apply command's row also has `step_source`: what the command "
+        + "; `end.error` is the whole typed error (`code`, `details`, `producer`, "
+        "and `reason`, `cause`, `external_text` when set) and is null exactly when "
+        f"the outcome is `{facts['outcomes'][0]}`.\n\n"
+        "An Apply command's row also has `components`: the Apply's component rows "
+        "(at most 256), also when it failed, or null. It also has `step_source`: what the command "
         "waits for now, or null. When `step_source.status` is `manager_apply`, "
         "it names the Manager Apply (`apply_id`, `apply_generation`). Read that "
         f"Apply's details at `GET {_MANAGER_APPLY_STATUS_PATH}?apply_id=...&apply_generation=...`.\n\n"
@@ -634,7 +642,9 @@ def _change_request_facts(app: object, spec: dict) -> dict:
     table = CommandRowTable(clock_ns=lambda: 1)
     key = "0" * 32
     accepted = table.accept("kind", key)
-    ended = table.end(key, "failed", "code")
+    ended = table.end(
+        key, "failed", {"code": "code", "details": {}, "producer": "composer"}
+    )
     return {
         "sources": sources,
         "drafts": drafts,
@@ -687,12 +697,20 @@ def gen_rest_api() -> str:
     )
     body.append(
         "**Real robot.** A real robot's address is a site fact "
-        "(`device_addresses` in the `manyforge.site.v2` site settings file); "
-        "a Scenario names only its key (`configuration.device_address_ref` of "
+        "(`device_addresses` in the `manyforge.site.v4` site settings file); "
+        "a Scenario names only its key (`lanes.real.device_address_ref` of "
         "the robot controller owner). Component states, faults, the cell latch and "
         "readiness are readable here; the site file, robot power, network and "
         "e-stop are the operator's. See "
         "[Real robot setup](../operations/REAL_ROBOT_SETUP.md).\n\n"
+    )
+    body.append(
+        "**Deployment lanes.** The Draft view groups readiness problems by lane "
+        "in `laneReadiness`. An empty list means no missing settings or unsupported "
+        "models were found. Apply still checks the selected configuration. "
+        "`managerApplied.lanes` lists the distinct applied selections. Preview "
+        "reports a changed component's `lane` with `from` and `to`. "
+        "Changing a Draft selection takes effect only through Apply.\n\n"
     )
     _append_openapi_routes(body, spec)
     _append_change_requests(body, spec, _change_request_facts(app, spec))
@@ -732,7 +750,7 @@ def gen_headless_rest_api() -> str:
         "interpreted as idle; independently owned native operation and Stop "
         "routes remain available when their owner is configured. No condition "
         "mutation endpoint exists. `/api/health` reports only "
-        "`headless_projection_ready`; robot readiness has no headless owner and is "
+        "`headless_projection_ready` and the `application_start_id`; robot readiness has no headless owner and is "
         "explicitly unavailable. The alarm page defaults to 32 records and is "
         "bounded at 128, history defaults to and is bounded at 32 records, "
         "ordinary request bodies are bounded at 1 MiB, Program Apply at 17 MiB, "
@@ -777,6 +795,131 @@ def gen_headless_rest_api() -> str:
     return "".join(body)
 
 
+def _json_text(value: object) -> str:
+    return json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+def _referenced_components(value: object, found: set[tuple[str, str]]) -> None:
+    if isinstance(value, dict):
+        reference = value.get("$ref")
+        if isinstance(reference, str) and reference.startswith("#/components/"):
+            _, _, kind, name = reference.split("/", 3)
+            found.add((kind, name))
+        for item in value.values():
+            _referenced_components(item, found)
+    elif isinstance(value, list):
+        for item in value:
+            _referenced_components(item, found)
+
+
+def gen_client_openapi() -> str:
+    """The operator routes as a standalone OpenAPI document (routes tagged
+    ``headless-runtime-client``, with the components they reach)."""
+    from manyforge_composer.backend.app import create_app
+    from manyforge_composer.backend.state import ComposerState
+    from manyforge_headless_api.control_protocol import OPERATOR_API_SCHEMA_VERSION
+
+    app = create_app(
+        ComposerState(headless_client=object(), assistant_client=object(), application_start_id=1),  # type: ignore[arg-type]
+    )
+    spec = app.openapi()
+    paths: dict[str, dict] = {}
+    for path, item in spec.get("paths", {}).items():
+        kept = {
+            method: operation
+            for method, operation in item.items()
+            if isinstance(operation, dict) and OPERATOR_ROUTE_TAG in operation.get("tags", [])
+        }
+        if kept:
+            paths[path] = kept
+    if not paths:
+        raise RuntimeError(f"no route is tagged {OPERATOR_ROUTE_TAG}")
+    available = spec.get("components", {})
+    found: set[tuple[str, str]] = set()
+    _referenced_components(paths, found)
+    pending = sorted(found)
+    done: set[tuple[str, str]] = set()
+    while pending:
+        kind, name = pending.pop()
+        if (kind, name) in done:
+            continue
+        done.add((kind, name))
+        more: set[tuple[str, str]] = set()
+        _referenced_components(available[kind][name], more)
+        pending.extend(sorted(more - done))
+    components: dict[str, dict] = {}
+    for kind, name in sorted(done):
+        components.setdefault(kind, {})[name] = available[kind][name]
+    document = {
+        "openapi": spec["openapi"],
+        "info": {
+            "title": "ManyForge operator client API",
+            "version": OPERATOR_API_SCHEMA_VERSION,
+            "description": (
+                "The routes tagged "
+                f"`{OPERATOR_ROUTE_TAG}` on Composer, generated from the code. "
+                "The version names the contract: breaking changes need a new "
+                "version (docs/reference/CLIENT_CONTRACT.md)."
+            ),
+        },
+        "paths": paths,
+        "components": components,
+    }
+    return _json_text(document)
+
+
+_CLIENT_CONTROL_MESSAGES = (
+    "ControlClientHelloDTO", "ControlHeartbeatEchoDTO", "ControlStateAppliedDTO",
+    "ControlClientIncidentDTO", "ExecutionControlCommandDTO",
+)
+_SERVER_CONTROL_MESSAGES = (
+    "ControlServerHelloDTO", "ControlErrorDTO", "ControlHeartbeatChallengeDTO",
+    "ExecutionControlSnapshotDTO", "ExecutionControlDeltaDTO",
+    "ExecutionCommandReceiptMessageDTO",
+)
+
+
+def gen_control_schema() -> str:
+    """The ``/ws/control`` messages as one JSON Schema document."""
+    from manyforge_headless_api import control_protocol as protocol
+
+    definitions: dict[str, object] = {}
+    for name in _CLIENT_CONTROL_MESSAGES + _SERVER_CONTROL_MESSAGES:
+        schema = getattr(protocol, name).model_json_schema(
+            ref_template="#/$defs/{model}", mode="validation")
+        definitions.update(schema.pop("$defs", {}))
+        definitions[name] = schema
+
+    def one_of(names: tuple[str, ...]) -> dict[str, object]:
+        kinds = {
+            name: definitions[name]["properties"]["message_kind"]["const"] for name in names
+        }
+        return {
+            "oneOf": [{"$ref": f"#/$defs/{name}"} for name in names],
+            "discriminator": {
+                "propertyName": "message_kind",
+                "mapping": {kind: f"#/$defs/{name}" for name, kind in kinds.items()},
+            },
+        }
+
+    definitions["ClientMessage"] = one_of(_CLIENT_CONTROL_MESSAGES)
+    definitions["ServerMessage"] = one_of(_SERVER_CONTROL_MESSAGES)
+    document = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ManyForge execution control protocol (/ws/control)",
+        "description": (
+            "Text frames, one JSON object each. ClientMessage frames go from "
+            "the client; ServerMessage frames come from the server. The "
+            "schema version names the contract: breaking changes need a new "
+            "version (docs/reference/CLIENT_CONTRACT.md)."
+        ),
+        "x-manyforge-schema-version": protocol.CONTROL_PROTOCOL_VERSION,
+        "anyOf": [{"$ref": "#/$defs/ClientMessage"}, {"$ref": "#/$defs/ServerMessage"}],
+        "$defs": dict(sorted(definitions.items())),
+    }
+    return _json_text(document)
+
+
 def gen_mcp_api() -> str:
     """Render the optional adapter's real route-derived tool schemas."""
     from manyforge_composer.backend.app import create_app
@@ -788,11 +931,15 @@ def gen_mcp_api() -> str:
     body = [
         _stamp("gen_mcp_api", "mcp"),
         "# ManyForge MCP HTTP contract\n\n",
-        "Optional Streamable HTTP at `/mcp/`, enabled with Composer's `--mcp-http` "
-        "and the `manyforge_composer[mcp]` extra. Disabled by default. "
+        "Streamable HTTP at `/mcp/`, on by default (the image has the "
+        "`manyforge_composer[mcp]` extra); Composer's `--no-mcp-http` turns it off. "
         "The adapter is stateless: no MCP session ID, replay store, SSE fallback, "
         "heartbeat or background polling. It accepts the SDK initialize/tools/list/"
         "tools/call protocol; separate calls do not share execution authority.\n\n",
+        "Every GET of the observability index (`GET /api/observability`) has one "
+        "generated read tool, `manyforge_read_<path words>`, taking only the "
+        "route's `path` and `query` parameters; the mesh routes, which answer "
+        "binary geometry, have none. "
         "Each action delegates to the listed existing REST route. Supply its exact "
         "body and current owner-issued identities/confirmation/freshness; the adapter "
         "does not manufacture these, infer a target, retry or weaken admission. "
@@ -819,25 +966,101 @@ def gen_mcp_api() -> str:
         "Stop command sent with `manyforge_cycle_control` whose payload holds one "
         "is sent on with an empty payload and becomes Stop all (a Halt stays a "
         "Halt).\n\n",
-        "**Real robot.** `manyforge_components` reads component states (the "
-        "robot controller's mode, state, error and motors in `details`), "
-        "faults, the cell latch and readiness, and runs component actions. A "
+        "**Real robot.** `manyforge_read_components` reads component states (the "
+        "robot controller's mode, state, error and motors in `details`) "
+        "and faults. Read the latch and readiness with `manyforge_read_cell_latch` "
+        "and `manyforge_read_program_readiness`. `manyforge_components` runs actions. A "
         "failed Apply or Load names its cause (e.g. `site_settings_unavailable`). "
         "Ask the operator for the site settings file, a workbench restart, robot "
         "power and network, the e-stop and an attended session. See "
         "[Real robot setup](../operations/REAL_ROBOT_SETUP.md).\n\n",
     ]
+    shared = _share_tool_definitions(contracts)
     for tool in contracts:
+        used = tool.pop("$defs_used")
+        body.extend([f"## {tool['name']}\n\n", tool["description"] + "\n\n"])
+        if used:
+            body.append(
+                "Schema definitions (`#/$defs/<name>` or `#/definitions/<name>` in the schemas below) are in "
+                "[Shared schemas](#shared-schemas): "
+                + ", ".join(f"[`{name}`](#def-{_anchor(name)})" for name in used)
+                + ".\n\n"
+            )
+        body.extend(["```json\n", json.dumps(tool, indent=2, sort_keys=True), "\n```\n\n"])
+    body.append(
+        "## Shared schemas\n\n"
+        "Each definition is written once here; a tool's `#/$defs/<name>` or "
+        "`#/definitions/<name>` reference means the entry of that name below, "
+        "whichever tool uses it. "
+        "A name used with different content by different tools gets a `~2`, `~3` "
+        "suffix, and that tool's references are renamed to match.\n\n"
+    )
+    for name, schema in shared.items():
         body.extend(
             [
-                f"## {tool['name']}\n\n",
-                tool["description"] + "\n\n",
+                f'<a id="def-{_anchor(name)}"></a>\n### `{name}`\n\n',
                 "```json\n",
-                json.dumps(tool, indent=2, sort_keys=True),
+                json.dumps(schema, indent=2, sort_keys=True),
                 "\n```\n\n",
             ]
         )
     return "".join(body).rstrip() + "\n"
+
+
+def _anchor(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+_DEF_PREFIXES = ("#/$defs/", "#/definitions/")
+
+
+def _rename_def_refs(value: object, mapping: dict[str, str]) -> object:
+    if isinstance(value, list):
+        return [_rename_def_refs(item, mapping) for item in value]
+    if not isinstance(value, dict):
+        return value
+    out = {key: _rename_def_refs(item, mapping) for key, item in value.items()}
+    ref = out.get("$ref")
+    if isinstance(ref, str):
+        for prefix in _DEF_PREFIXES:
+            if ref.startswith(prefix):
+                name = ref[len(prefix):]
+                out["$ref"] = prefix + mapping.get(name, name)
+    return out
+
+
+def _share_tool_definitions(contracts: list[dict]) -> dict[str, dict]:
+    """Move every tool's `$defs` into one name-sorted table, written once.
+
+    Same name and content is one entry. A name with different content gets a
+    `~N` suffix and the owning tool's references are renamed, so every
+    reference stays resolvable and the output deterministic. Each tool gets a
+    `$defs_used` list (popped by the caller) and loses its inline `$defs`.
+    """
+    shared: dict[str, dict] = {}
+    raw: dict[str, str] = {}
+    for tool in contracts:
+        # `$defs` in the action tools' input schema, `definitions` in the read
+        # tools' output schema; one table serves both reference spellings.
+        definitions = tool["inputSchema"].pop("$defs", {})
+        if "outputSchema" in tool:
+            definitions = {**definitions, **tool["outputSchema"].pop("definitions", {})}
+        mapping: dict[str, str] = {}
+        for name in sorted(definitions):
+            content = json.dumps(definitions[name], sort_keys=True)
+            candidate, number = name, 1
+            while candidate in raw and raw[candidate] != content:
+                number += 1
+                candidate = f"{name}~{number}"
+            mapping[name] = candidate
+            raw[candidate] = content
+        for name, schema in definitions.items():
+            shared.setdefault(mapping[name], _rename_def_refs(schema, mapping))
+        for key in ("inputSchema", "outputSchema"):
+            if key in tool:
+                tool[key] = _rename_def_refs(tool[key], mapping)
+        tool["$defs_used"] = sorted(set(mapping.values()))
+    return dict(sorted(shared.items()))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -867,12 +1090,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     mcp = subparsers.add_parser("mcp", help="Regenerate the optional route-derived MCP contract.")
     mcp.add_argument("--check", action="store_true")
+    client_contract = subparsers.add_parser(
+        "client-contract",
+        help="Regenerate the committed operator OpenAPI and control-protocol schema.",
+    )
+    client_contract.add_argument("--check", action="store_true")
     args = parser.parse_args(arguments)
 
     targets: dict[Path, Callable[[], str]] = {
         "structural-rest": {REST_REFERENCE_PATH: gen_rest_api},
         "headless-rest": {HEADLESS_REST_REFERENCE_PATH: gen_headless_rest_api},
         "mcp": {MCP_REFERENCE_PATH: gen_mcp_api},
+        "client-contract": {
+            CLIENT_OPENAPI_PATH: gen_client_openapi,
+            CLIENT_CONTROL_SCHEMA_PATH: gen_control_schema,
+        },
     }[args.selector]
     drift: list[str] = []
     for path, generator in targets.items():

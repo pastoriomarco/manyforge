@@ -27,10 +27,9 @@ RetainedTransportMembershipOf(const Composition &cell) {
     if (!view.ros2_control_runtime_handle) return;
     auto existing = std::find_if(retained->entries.begin(), retained->entries.end(),
         [&](const auto &entry) { return entry.component == view.controllable_component_id.value(); });
-    if (existing != retained->entries.end()) {
-      Require(existing->handle == view.ros2_control_runtime_handle,
-              "the views of one component have different transport handles");
-    } else {
+    // The builder gives every view of one component the same handle
+    // (OD-470 (h): no guard for a case it cannot produce).
+    if (existing == retained->entries.end()) {
       retained->entries.push_back({view.controllable_component_id.value(),
           view.ros2_control_runtime_handle, {}});
       existing = std::prev(retained->entries.end());
@@ -61,41 +60,46 @@ core::Result<std::shared_ptr<void>> EnterInstalledTransportEffect(
   if (!uses_generic && !uses_adapter && !uses_retained) return Reply::Ok(nullptr);
   auto permit = access.TryTransportEffect();
   if (!permit)
-    return Reply::Err({"component_action_in_progress",
-                       "A shared transport recovery is in progress",
-                       {{"component_id", component_id},
-                        {"effect_disposition", "known_no_effect"}}});
+  {
+    link::ErrorDetailsComponentActionT details;
+    details.component_id = component_id;
+    details.effect = "none";
+    return Reply::Err(core::MakeError("component_action_in_progress", std::move(details)));
+  }
   return Reply::Ok(std::make_shared<ExecutionCompositionAccess::TransportAdmission>(
       std::move(*permit)));
 }
 
-core::Result<void> ResetCompositionActiveTcps(
-    Composition &composition, ExecutionCompositionAccess &access) {
-  using Reply = core::Result<void>;
-  std::vector<std::pair<const Composition *, std::shared_ptr<void>>> members;
-  const auto admit = [&](const Composition &view) -> Reply {
-    if (!view.ros2_control_runtime_handle) return Reply::Ok();
+core::Result<AdmittedActiveTcpReset> AdmittedActiveTcpReset::Admit(
+    const Composition &composition, ExecutionCompositionAccess &access) {
+  using Reply = core::Result<AdmittedActiveTcpReset>;
+  AdmittedActiveTcpReset reset;
+  const auto admit = [&](const Composition &view) -> core::Result<void> {
+    if (!view.ros2_control_runtime_handle) return core::Result<void>::Ok();
     std::shared_ptr<void> permit;
     if (access.enter_transport_effect) {
       auto acquired = access.enter_transport_effect(view.controllable_component_id.value());
-      if (!acquired.ok()) return Reply::Err(acquired.error());
+      if (!acquired.ok()) return core::Result<void>::Err(acquired.error());
       permit = std::move(acquired.value());
     }
-    members.emplace_back(&view, std::move(permit));
-    return Reply::Ok();
+    reset.members_.push_back({view.ros2_control_runtime_handle, std::move(permit)});
+    return core::Result<void>::Ok();
   };
   auto result = admit(composition);
-  if (!result.ok()) return result;
+  if (!result.ok()) return Reply::Err(result.error());
   for (const auto &participant : composition.participant_compositions) {
     result = admit(*participant);
+    if (!result.ok()) return Reply::Err(result.error());
+  }
+  return Reply::Ok(std::move(reset));
+}
+
+core::Result<void> AdmittedActiveTcpReset::Run() const {
+  for (const auto &member : members_) {
+    auto result = member.permit ? member.handle->ResetActiveTcpAdmitted() : member.handle->ResetActiveTcp();
     if (!result.ok()) return result;
   }
-  for (const auto &[view, permit] : members) {
-    result = permit ? view->ros2_control_runtime_handle->ResetActiveTcpAdmitted()
-                    : view->ros2_control_runtime_handle->ResetActiveTcp();
-    if (!result.ok()) return result;
-  }
-  return Reply::Ok();
+  return core::Result<void>::Ok();
 }
 
 core::Result<std::shared_ptr<StagedAdapterTransportRecovery>>
@@ -105,9 +109,9 @@ StageAdapterTransportRecovery(
     const std::shared_ptr<ros2_control_execution::Ros2TransportResources> &replacement) {
   using Reply = core::Result<std::shared_ptr<StagedAdapterTransportRecovery>>;
   if (!failed || !replacement || failed == replacement)
-    return Reply::Err({"component_not_ready", "The transport recovery owner is invalid", {}});
+    return Reply::Err(core::MakeError("component_not_ready"));
   if (!failed->joined())
-    return Reply::Err({"component_not_ready", "The failed transport has not joined", {}});
+    return Reply::Err(core::MakeError("component_not_ready"));
   auto result = std::make_shared<StagedAdapterTransportRecovery>();
   result->active = std::make_shared<std::atomic<bool>>(false);
   result->failed = failed;
@@ -119,13 +123,15 @@ StageAdapterTransportRecovery(
       if (!consumer || !included.insert(consumer.get()).second) continue;
       auto stage = consumer->Stage(failed, replacement, result->active);
       if (!stage)
-        return Reply::Err({"component_not_ready", "An adapter transport could not be staged", {}});
+        return Reply::Err(core::MakeError("component_not_ready"));
       result->entries.push_back({consumer, std::move(stage)});
     }
   } catch (const core::TypedError &error) {
     return Reply::Err(error.error());
   } catch (const std::exception &error) {
-    return Reply::Err({"component_not_ready", error.what(), {}});
+    auto refused = core::MakeError("component_not_ready");
+    core::SetCause(refused, core::CauseOf(error, refused.code, "execution_host"));
+    return Reply::Err(std::move(refused));
   }
   return Reply::Ok(std::move(result));
 }
@@ -134,15 +140,17 @@ core::Result<void> CommitAdapterTransportRecovery(StagedAdapterTransportRecovery
   using Reply = core::Result<void>;
   if (stage.committed || !stage.failed->joined() || !stage.replacement->started() ||
       stage.replacement->executor_fault())
-    return Reply::Err({"component_not_ready", "The replacement transport is not ready", {}});
+    return Reply::Err(core::MakeError("component_not_ready"));
   try {
     for (const auto &entry : stage.entries)
       if (!entry.consumer->Validate(entry.stage))
-        return Reply::Err({"component_not_ready", "An adapter changed during transport recovery", {}});
+        return Reply::Err(core::MakeError("component_not_ready"));
   } catch (const core::TypedError &error) {
     return Reply::Err(error.error());
   } catch (const std::exception &error) {
-    return Reply::Err({"component_not_ready", error.what(), {}});
+    auto refused = core::MakeError("component_not_ready");
+    core::SetCause(refused, core::CauseOf(error, refused.code, "execution_host"));
+    return Reply::Err(std::move(refused));
   }
   for (const auto &entry : stage.entries) entry.consumer->Commit(entry.stage);
   stage.committed = true;
@@ -154,8 +162,7 @@ core::Result<void> ActivateAdapterTransportRecovery(
     const std::shared_ptr<ros2_control_execution::Ros2TransportResources> &published_owner) {
   if (!stage.committed || published_owner != stage.replacement ||
       !stage.replacement->started() || stage.replacement->executor_fault())
-    return core::Result<void>::Err(
-        {"component_not_ready", "The replacement transport is not published and healthy", {}});
+    return core::Result<void>::Err(core::MakeError("component_not_ready"));
   stage.active->store(true, std::memory_order_release);
   return core::Result<void>::Ok();
 }
@@ -218,7 +225,7 @@ core::Result<MockIoInputSetResult> SetCompositionMockInput(
   if (!composition.io_signal_runtime ||
       composition.io_signal_runtime->service() != composition.io_signal_service)
     return core::Result<MockIoInputSetResult>::Err(
-        {"io_signal_service_unavailable", "Current Mock acquisition owner is absent", {}});
+        core::MakeError("io_signal_service_unavailable"));
   return composition.io_signal_runtime->SetMockInput(signal, expected_source_epoch, value);
 }
 
@@ -409,16 +416,11 @@ void BindHostIoRuleEvidenceProcessor(
           bool disabled) -> core::Result<void> {
         const auto access = weak.lock();
         if (!access)
-          return core::Result<void>::Err({"invalid_state_transition",
-                                          "Input lifecycle owner expired",
-                                          {}});
+          return core::Result<void>::Err(core::MakeError("invalid_state_transition"));
         std::shared_lock lock(access->mutex);
         auto *kernel = access->addressed_kernel.load(std::memory_order_acquire);
         if (!kernel)
-          return core::Result<void>::Err(
-              {"invalid_state_transition",
-               "Input lifecycle Kernel is unavailable",
-               {}});
+          return core::Result<void>::Err(core::MakeError("invalid_state_transition"));
         return kernel->SetGlobalIoSourcesPlannedDisabled(service, sources, disabled);
       });
 }
@@ -537,6 +539,7 @@ std::vector<std::jthread> ExecutionCompositionAccess::replace_current(
                                   ? replacement->cell_model_state_sources
                                   : nullptr);
     SelectHostRobotTcps(std::move(readers), [&] { current = replacement; });
+    direct_control_targets.Publish(replacement);
     physical_cell.store(replacement != nullptr, std::memory_order_release);
     logical_product.reset();
     if (publish_transport_membership) publish_transport_membership(replacement);

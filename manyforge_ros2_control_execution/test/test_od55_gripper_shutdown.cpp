@@ -196,7 +196,7 @@ void RunStagedRebindPublisherCase(bool commit_succeeds) {
   ASSERT_TRUE(parked_result.error.has_value());
   EXPECT_TRUE(parked_result.error->code == "ros2_control_gripper_bridge_not_ready" ||
               (!commit_succeeds && parked_result.error->code ==
-                  ros2_control_fault_reason::kGripperGoalDispatchFailed) ||
+                  core::error_codes::kGripperGoalDispatchFailed) ||
               parked_result.error->code == "gripper_command_not_authorized");
   ASSERT_EQ(commit.wait_for(3s), std::future_status::ready);
   EXPECT_EQ(commit.get(), commit_succeeds);

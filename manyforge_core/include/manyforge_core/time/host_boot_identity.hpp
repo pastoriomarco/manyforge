@@ -2,6 +2,7 @@
 
 #include <time.h>
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <cstdint>
 #include <fstream>
 #include <stdexcept>
@@ -26,11 +27,11 @@ struct HostBootStamp final {
   std::ifstream file("/proc/sys/kernel/random/boot_id");
   std::string boot_id;
   if (!std::getline(file, boot_id) || boot_id.empty() || boot_id.size() > 64U) {
-    throw std::runtime_error("host boot id is unavailable");
+    throw TypedError(MakeError(ErrorCode::kInternalError, ErrorReason::host_boot_id_unavailable));
   }
   timespec now{};
   if (::clock_gettime(CLOCK_BOOTTIME, &now) != 0 || now.tv_sec < 0) {
-    throw std::runtime_error("CLOCK_BOOTTIME is unavailable");
+    throw TypedError(MakeError(ErrorCode::kInternalError, ErrorReason::clock_boottime_unavailable));
   }
   const auto microseconds = static_cast<std::uint64_t>(now.tv_sec) * 1'000'000U +
                             static_cast<std::uint64_t>(now.tv_nsec) / 1'000U;

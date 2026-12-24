@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <manyforge_core/ports/iexecution_port.hpp>
 #include <manyforge_core/types/action_span.hpp>
@@ -86,6 +88,23 @@ struct MovingReplacementInputDTO final {
   std::optional<double> remaining_planning_budget_s{};
 };
 
+/// A speculative join of two already planned paths, independent of moving
+/// takeover. The ordinary successor remains available for an exact stop.
+struct BlendInputDTO final {
+  static constexpr std::size_t kMaximumSamples = 500000U;
+
+  TrajectoryDTO active;
+  TrajectoryDTO successor;
+  double blend_zone_m{};
+  SpeedProfileDTO source_speed_profile;
+  PerResourceDynamicsLimitsDTO source_per_resource_dynamics_limits;
+  /// Exclusive lower bound on the next source cut when shrinking the join.
+  double minimum_cut_s{};
+  /// Where the active move's own path starts on `active`: 0, or after an
+  /// earlier blend its rejoin, so a corner never reaches into an earlier one.
+  double active_start_s{};
+};
+
 /// Kernel-produced, fully resolved planning request.
 /// Public callers never construct this type and no field permits selection by
 /// a singleton robot/group spelling. Generated frame/joint names appear only
@@ -167,6 +186,31 @@ struct PlanRequestDTO final {
   std::shared_ptr<const CollisionClearanceMargins> retained_clearance_margins{};
   PlannerCollisionMode collision_mode{PlannerCollisionMode::kEnforced};
   std::optional<ControlledStateDTO> diagnostic_qualified_target{};
+  std::optional<BlendInputDTO> blend{};
+};
+
+/// Where a qualified joined trajectory leaves A (`cut_s`, source-path time),
+/// where it rejoins B's own knots (`rejoin_s`, time on the joined trajectory:
+/// a later blend's corner starts after it), and how the speed limits pass from
+/// A's to B's in between: B's share, from 0 to 1, at each joined knot from the
+/// cut to the rejoin, both included. The planner times the corner against
+/// these mixed limits, and final validation applies the same shares.
+struct BlendSplitDTO {
+  double cut_s{};
+  double rejoin_s{};
+  std::vector<double> b_share{};
+
+  [[nodiscard]] bool valid() const noexcept {
+    if (!std::isfinite(cut_s) || !(cut_s > 0.0) || !std::isfinite(rejoin_s) ||
+        !(rejoin_s > cut_s) || b_share.size() < 2U || b_share.back() != 1.0)
+      return false;
+    double previous = 0.0;
+    for (const double share : b_share) {
+      if (!(share >= previous && share <= 1.0)) return false;
+      previous = share;
+    }
+    return true;
+  }
 };
 
 /// Planning result
@@ -178,6 +222,13 @@ struct PlanResultDTO {
   ProjectionRevisionDTO projection_revision;
   bool target_qualified{false};
   std::optional<ControlledStateDTO> qualified_target{};
+  /// Cut, rejoin and limit shares of a qualified joined trajectory.
+  std::optional<BlendSplitDTO> blend_split{};
+  /// Revision of the occupancy map the planner checked this plan against
+  /// (OD-649), when the planner answered and its scene held one. Absent for a
+  /// diagnostic plan, a transport failure or a replaced result. A map update
+  /// never changes the projection revision above.
+  std::optional<std::uint64_t> occupancy_map_revision{};
 };
 
 }  // namespace manyforge::core

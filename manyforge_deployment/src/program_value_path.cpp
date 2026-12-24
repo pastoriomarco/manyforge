@@ -29,21 +29,22 @@ ValuePath parse_value_path(std::string_view text) {
   }
   ValuePath path;
   std::size_t position = 0U;
-  const auto append = [&](ValuePathSegment segment) {
+  const auto append = [&](auto segment) {
     if (path.size() == kMaxValuePathSegments) {
       throw ValuePathError("path_too_deep",
                            quoted + " has more than " +
                                std::to_string(kMaxValuePathSegments) +
                                " segments");
     }
-    path.push_back(std::move(segment));
+    path.emplace_back(std::move(segment));
   };
   const auto name = [&]() {
     const std::size_t start = position;
     if (position >= text.size() || !name_start(text[position])) {
       throw ValuePathError("path_name_invalid",
                            quoted + " needs a lower-case name at character " +
-                               std::to_string(start));
+                               std::to_string(start),
+                           start);
     }
     while (position < text.size() && name_char(text[position])) {
       ++position;
@@ -51,7 +52,8 @@ ValuePath parse_value_path(std::string_view text) {
     if (position - start > kMaxValuePathNameLength) {
       throw ValuePathError("path_name_invalid",
                            quoted + " has a name longer than " +
-                               std::to_string(kMaxValuePathNameLength));
+                               std::to_string(kMaxValuePathNameLength),
+                           start);
     }
     return std::string(text.substr(start, position - start));
   };
@@ -68,7 +70,8 @@ ValuePath parse_value_path(std::string_view text) {
                            quoted +
                                " needs a decimal index without leading zeros "
                                "at character " +
-                               std::to_string(start));
+                               std::to_string(start),
+                           start);
     }
     ++position;
     std::size_t value = 0U;
@@ -87,7 +90,8 @@ ValuePath parse_value_path(std::string_view text) {
     } else {
       throw ValuePathError("path_syntax_invalid",
                            quoted + " has an unexpected character at " +
-                               std::to_string(position - 1U));
+                               std::to_string(position - 1U),
+                           position - 1U);
     }
   }
   return path;

@@ -2,6 +2,12 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#ifdef MANYFORGE_TEST_COMPILE_GIL
+#include <chrono>
+#include <semaphore>
+#include <stdexcept>
+#endif
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +34,22 @@ namespace py = pybind11;
 
 namespace manyforge::core::python {
 namespace {
+
+#ifdef MANYFORGE_TEST_COMPILE_GIL
+// The second guard runs inside the actual compile binding's GIL release.
+std::binary_semaphore entered{0}, acknowledged{0};
+thread_local bool witness_next_compile = false;
+struct CompileWitness {
+  CompileWitness() {
+    if (!std::exchange(witness_next_compile, false)) return;
+    entered.release();
+    if (!acknowledged.try_acquire_for(std::chrono::seconds(10)))
+      throw std::runtime_error("Python did not acknowledge the released compile guard");
+  }
+};
+#else
+struct CompileWitness {};
+#endif
 
 using ExactRevisionKey = std::pair<std::string, std::string>;
 
@@ -2488,9 +2510,17 @@ void register_model_compiler_bindings(py::module_& module) {
       py::arg("commissioning_evidence_refs"),
       py::arg("selected_site_overlay"));
 
+#ifdef MANYFORGE_TEST_COMPILE_GIL
+  module.def("_arm_compile_witness", [] { witness_next_compile = true; });
+  module.def("_wait_compile_witness", [] {
+    py::gil_scoped_release release;
+    return entered.try_acquire_for(std::chrono::seconds(10));
+  });
+  module.def("_ack_compile_witness", [] { acknowledged.release(); });
+#endif
   module.def("compile_cell_ir", &deployment::compile_cell_ir,
              py::arg("applicability"),
-             py::call_guard<py::gil_scoped_release>());
+             py::call_guard<py::gil_scoped_release, CompileWitness>());
 
   module.attr("MAX_MODEL_SOURCE_XML_ENTRYPOINT_BYTES") =
       py::int_(deployment::kMaxModelSourceXmlEntrypointBytes);

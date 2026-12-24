@@ -3,8 +3,14 @@ from __future__ import annotations
 import http.server
 import importlib.util
 import json
+import os
 from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
 import threading
+import time
 
 import pytest
 
@@ -117,6 +123,29 @@ def test_loop_records_only_when_served_and_logs_changes(tmp_path: Path) -> None:
     assert logger.lines[1].startswith(probe.NOT_SERVED)
 
 
+def test_run_probes_at_once_then_per_period_and_ends_when_stopping(tmp_path: Path) -> None:
+    # OD-470 (az): the blocking HTTP runs on the probe's own thread, not in a
+    # ROS timer callback; same cadence (at once, then each period).
+    site = _load(tmp_path, probe_period_ms=10)
+    sink, logger = _Sink(), _Logger()
+    stopping = threading.Event()
+    probed = threading.Event()
+
+    def fetch(*args):
+        if sink.samples >= 2:
+            probed.set()
+        return _listing("gemma")(*args)
+
+    loop = probe.ProbeLoop(site, {}, sink, logger, fetch)
+    thread = threading.Thread(target=loop.run, args=(stopping,), daemon=True)
+    thread.start()
+    assert probed.wait(5.0)
+    stopping.set()
+    thread.join(5.0)
+    assert not thread.is_alive()
+    assert sink.samples >= 3
+
+
 def test_real_http_fetch_against_a_local_server(tmp_path: Path) -> None:
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -165,3 +194,28 @@ def test_launch_runs_the_probe_with_the_site_document() -> None:
     assert kwargs["parameters"] == [{"site_config_path": "/run/ai_model.json"}]
     with pytest.raises(ValueError):
         module.node_kwargs("relative.json")
+
+
+def test_sigint_ends_the_probe_promptly(tmp_path: Path) -> None:
+    pytest.importorskip("rclpy")
+    # Closed port: each probe fails at once, so only the signal path is timed.
+    path = tmp_path / "ai_model.json"
+    path.write_text(json.dumps(_site(base_url="http://127.0.0.1:9/v1", probe_period_ms=60000)))
+    child = subprocess.Popen(
+        [sys.executable, "-m", "manyforge_ros_bringup.ai_model_probe",
+         "--ros-args", "-p", f"site_config_path:={path}"],
+        stderr=subprocess.PIPE,
+    )
+    try:
+        # The first probe failure is logged once rclpy is initialised.
+        seen, deadline = b"", time.monotonic() + 60
+        while probe.UNREACHABLE.encode() not in seen:
+            assert time.monotonic() < deadline and child.poll() is None
+            if select.select([child.stderr], [], [], 1)[0]:
+                seen += os.read(child.stderr.fileno(), 4096)
+        child.send_signal(signal.SIGINT)
+        assert child.wait(timeout=5) == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.communicate()

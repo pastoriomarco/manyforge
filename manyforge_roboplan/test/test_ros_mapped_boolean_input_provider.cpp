@@ -31,7 +31,7 @@ class Ros2TransportOwnerTestPeer {
 public:
   static std::thread::id time_critical_thread(Ros2TransportResources &owner) {
     std::lock_guard lock(owner.dispatch_mutex_);
-    return owner.time_critical_thread_id_;
+    return owner.time_critical_.id;
   }
 };
 } // namespace manyforge::ros2_control_execution
@@ -107,7 +107,7 @@ protected:
         node, sink, clock,
         {kSource, kIncarnation, "/test/mapped_inputs", std::move(signals)}, qos,
         generation);
-    ASSERT_TRUE(created.ok()) << created.error().message;
+    ASSERT_TRUE(created.ok()) << created.error().code;
     provider = std::move(created.value());
   }
   std::shared_ptr<core::FakeClock> clock = std::make_shared<core::FakeClock>();

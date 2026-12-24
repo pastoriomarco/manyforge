@@ -1,6 +1,6 @@
 #pragma once
 
-#include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/pick_place_planning_owner.hpp>
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/strong_id.hpp>
 
@@ -12,6 +12,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace manyforge::roboplan_backend::host_detail {
@@ -34,18 +35,25 @@ enum class PlanningJobState {
 
 [[nodiscard]] std::string_view PlanningJobStateName(PlanningJobState state) noexcept;
 
-/// What a read of one job returns.
+/// A planning job's typed error and its producer (a static name, as a reply
+/// refusal's; empty: none named).
+struct PlanningJobFailure final {
+  core::ErrorDTO error;
+  std::string_view producer;
+};
+
+/// What planning returned: its result, or its typed error.
+using PlanningJobOutcome = std::variant<core::PickPlacePlanningResultDTO, PlanningJobFailure>;
+
+/// What a read of one job returns (written on the wire by
+/// typed_values::WritePlanningJob, `manyforge.planning_job.v1`).
 struct PlanningJobSnapshot final {
   std::string job_id;
   bool pick{};
   PlanningJobState state{PlanningJobState::kAccepted};
-  /// kDone: the `planning_result` object; kFailed: the `error` object.
-  std::shared_ptr<const content_identity::CanonicalValue> outcome;
+  /// kDone: the planning result; kFailed: the error; otherwise empty.
+  std::shared_ptr<const PlanningJobOutcome> outcome;
 };
-
-/// The wire form of one job (`manyforge.planning_job.v1`).
-[[nodiscard]] content_identity::CanonicalValue
-PlanningJobValue(const PlanningJobSnapshot &job);
 
 /// One job as the event stream's `state.planning_jobs` lists it: never the
 /// result, which is read once with `read_planning_job`.
@@ -55,11 +63,6 @@ struct PlanningJobStreamRow final {
   PlanningJobState state{PlanningJobState::kAccepted};
   std::optional<core::ProgramRunNumber> program_run_id;
 };
-
-/// `state.planning_jobs`: at most kMaximumPlanningJobs rows, in acceptance
-/// order, each {job_id, kind, program_run_id|null, state}.
-[[nodiscard]] content_identity::CanonicalValue
-PlanningJobsStreamValue(const std::vector<PlanningJobStreamRow> &rows);
 
 /// The host's pick/place planning jobs (OD-213 (1)). Memory only; its mutex is
 /// a leaf: no method calls out while holding it. A job is named on the wire by
@@ -87,11 +90,10 @@ public:
   /// waited; the lane then skips it.
   [[nodiscard]] std::optional<std::stop_source> Begin(std::uint64_t ticket) noexcept;
 
-  /// Records what planning returned: `planning_result` when `succeeded`, else
-  /// the `error`. A job whose own cancel arrived and that has no result
+  /// Records what planning returned: done with its result, else failed with
+  /// its error. A job whose own cancel arrived and that has no result
   /// becomes cancelled. A released job is dropped.
-  void Finish(std::uint64_t ticket, bool succeeded,
-              content_identity::CanonicalValue outcome);
+  void Finish(std::uint64_t ticket, PlanningJobOutcome outcome);
 
   [[nodiscard]] core::Result<PlanningJobSnapshot> Read(std::string_view job_id) const;
 

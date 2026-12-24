@@ -3,13 +3,13 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py headless-rest
-  Last regenerated: 2026-11-30 20:07:34 UTC
+  Last regenerated: 2026-12-22 21:47:28 UTC
   Generator source: scripts/regen-public-contracts.py:gen_headless_rest_api
 -->
 
 # Headless Runtime REST API
 
-This is the independent headless projection over Manager, logical-scene, scene-runtime, Alarm Lifecycle, Historian, and the selected addressed execution owner and independent Program runner. Reads return owner-issued facts. Alarm acknowledgement, Manager and Program Apply, execution submission, no-motion preview, Program Run, Stops, and component actions are attributed intents. Generic `/api/control/state` and `/api/control/commands` provide the freshness-aware REST form of the same transport-neutral control ingress used by `/ws/control`; no command is automatically replayed. The API never owns or reduces execution, Program-run, lifecycle, or controller-route state. Preview cannot dispatch, and approval uses the ordinary operation endpoint. An unconfigured or lost Program runner makes Program-owned routes unavailable and is never interpreted as idle; independently owned native operation and Stop routes remain available when their owner is configured. No condition mutation endpoint exists. `/api/health` reports only `headless_projection_ready`; robot readiness has no headless owner and is explicitly unavailable. The alarm page defaults to 32 records and is bounded at 128, history defaults to and is bounded at 32 records, ordinary request bodies are bounded at 1 MiB, Program Apply at 17 MiB, model-attempt audit at 256 KiB, native/HTTP responses at 64 MiB, and private Program-runner responses at 32 MiB. Program diagnostic captures are separately limited to 64 KiB and asynchronously written by the existing Historian. Their producer-clock values, omissions and delivery losses are available through History/debug export and recorder health, not the high-rate control/viewer stream. Skill expansion is effect-free, selects one exact installed NodeEnvironment and requires ordinary Program/Binding validation before any subsequent execution.
+This is the independent headless projection over Manager, logical-scene, scene-runtime, Alarm Lifecycle, Historian, and the selected addressed execution owner and independent Program runner. Reads return owner-issued facts. Alarm acknowledgement, Manager and Program Apply, execution submission, no-motion preview, Program Run, Stops, and component actions are attributed intents. Generic `/api/control/state` and `/api/control/commands` provide the freshness-aware REST form of the same transport-neutral control ingress used by `/ws/control`; no command is automatically replayed. The API never owns or reduces execution, Program-run, lifecycle, or controller-route state. Preview cannot dispatch, and approval uses the ordinary operation endpoint. An unconfigured or lost Program runner makes Program-owned routes unavailable and is never interpreted as idle; independently owned native operation and Stop routes remain available when their owner is configured. No condition mutation endpoint exists. `/api/health` reports only `headless_projection_ready` and the `application_start_id`; robot readiness has no headless owner and is explicitly unavailable. The alarm page defaults to 32 records and is bounded at 128, history defaults to and is bounded at 32 records, ordinary request bodies are bounded at 1 MiB, Program Apply at 17 MiB, model-attempt audit at 256 KiB, native/HTTP responses at 64 MiB, and private Program-runner responses at 32 MiB. Program diagnostic captures are separately limited to 64 KiB and asynchronously written by the existing Historian. Their producer-clock values, omissions and delivery losses are available through History/debug export and recorder health, not the high-rate control/viewer stream. Skill expansion is effect-free, selects one exact installed NodeEnvironment and requires ordinary Program/Binding validation before any subsequent execution.
 
 The `request_key` of a Scene request (`/api/scene/transactions`) is recognised, and the request sent again is answered with its first result, until the Scene store folds its history into a snapshot. A request sent again after that is treated as a new request, with one exception: an authoring edit (or a Program node's Scene edit) whose admission is still the newest one settled for its owner is refused with `request_result_expired` and changes nothing.
 
@@ -47,6 +47,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 | `GET` | `/api/cycle/status` |  | Program Cycle Status |
 | `GET` | `/api/debug/export` |  | Debug Export |
 | `GET` | `/api/debug/export/ros2-medkit` |  | Normalized Trace Export |
+| `GET` | `/api/error-catalog` |  | Error Catalog |
 | `GET` | `/api/execution/alarms` |  | Alarms |
 | `POST` | `/api/execution/alarms/acknowledge-all` |  | Acknowledge All |
 | `GET` | `/api/execution/alarms/metrics` |  | Alarm Metrics |
@@ -54,20 +55,25 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 | `POST` | `/api/execution/capability-command-previews` |  | Execution Preview Capability Command |
 | `GET` | `/api/execution/control-state` |  | Execution Control State |
 | `GET` | `/api/execution/diagnostics` |  | Execution Diagnostics |
+| `POST` | `/api/execution/frame-pose` |  | Execution Read Frame Pose |
+| `GET` | `/api/execution/global-rules` |  | Global Rules |
 | `POST` | `/api/execution/halt` |  | Execution Halt |
 | `GET` | `/api/execution/history` |  | History |
-| `POST` | `/api/execution/history/apply-outcomes` |  | History Apply Outcome |
 | `GET` | `/api/execution/history/captures` |  | History Captures |
+| `POST` | `/api/execution/history/command-outcomes` |  | History Command Outcome |
 | `GET` | `/api/execution/history/discovery` |  | History Discovery |
+| `GET` | `/api/execution/history/events/{event_id}` |  | History Event |
 | `GET` | `/api/execution/history/export` |  | History Export |
 | `GET` | `/api/execution/history/health` |  | Historian Health |
 | `POST` | `/api/execution/history/program-reset-outcomes` |  | History Program Reset Outcome |
+| `POST` | `/api/execution/history/request-rejections` |  | History Request Rejections |
 | `GET` | `/api/execution/history/{sequence}` |  | History Detail |
 | `GET` | `/api/execution/identity` |  | Execution Identity |
 | `POST` | `/api/execution/io-signals/mock-input` |  | Execution Set Mock Io Input |
 | `POST` | `/api/execution/io-signals/read` |  | Execution Read Io Signal |
 | `POST` | `/api/execution/manual-handover` |  | Execution Read Manual Handover |
 | `POST` | `/api/execution/motion-previews` |  | Execution Preview Motion |
+| `GET` | `/api/execution/operation-progress` |  | Operation Progress |
 | `POST` | `/api/execution/operations` |  | Execution Submit |
 | `GET` | `/api/execution/operations/{operation_id}` |  | Execution Read |
 | `POST` | `/api/execution/operations/{operation_id}/reset` |  | Execution Reset |
@@ -79,6 +85,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 | `GET` | `/api/execution/program-runs/{program_run_id}/admitted-speeds` |  | Program Run Admitted Speeds |
 | `GET` | `/api/execution/runtime-scale-control` |  | Execution Get Runtime Scale Control |
 | `POST` | `/api/execution/runtime-scale-control` |  | Execution Set Runtime Scale Control |
+| `POST` | `/api/execution/signal-recordings/marks` |  | Execution Mark Signal Recording |
 | `POST` | `/api/execution/stop-all` |  | Execution Stop All |
 | `POST` | `/api/execution/stops` |  | Execution Stop |
 | `GET` | `/api/execution/targets` |  | Execution Targets |
@@ -120,6 +127,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 | `POST` | `/api/program/runs/{program_run_id}/manual-result` |  | Stage Manual Result |
 | `POST` | `/api/program/runs/{program_run_id}/motion-start` |  | Program Run Motion Start |
 | `POST` | `/api/program/runs/{program_run_id}/motion-stop` |  | Program Run Motion Stop |
+| `GET` | `/api/program/runs/{program_run_id}/node-attempts/{node_attempt_id}/inputs` |  | Node Attempt Inputs |
 | `POST` | `/api/program/runs/{program_run_id}/node-correction-previews` |  | Program Node Correction Preview |
 | `POST` | `/api/program/runs/{program_run_id}/reset` |  | Program Run Discard Halt |
 | `POST` | `/api/program/runs/{program_run_id}/resume-halt` |  | Program Run Resume Halt |
@@ -130,10 +138,12 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 | `GET` | `/api/scene` |  | Scene |
 | `POST` | `/api/scene/resource-poses/query` |  | Scene Resource Poses |
 | `POST` | `/api/scene/transactions` |  | Scene Commit |
+| `GET` | `/api/site-settings` |  | Site Settings |
 | `GET` | `/api/skills` |  | Skills |
 | `POST` | `/api/skills/expand` |  | Expand Skill |
 | `GET` | `/api/source-model` |  | Source Model |
 | `GET` | `/api/source-model-context` |  | Source Model Context |
+| `GET` | `/api/versions` |  | Running Versions |
 | `GET` | `/api/viewer-model/resource` |  | Viewer Model Resource |
 | `GET` | `/api/viewer-model/urdf` |  | Viewer Model Urdf |
 

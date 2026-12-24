@@ -1,12 +1,15 @@
 #include <manyforge_roboplan/cartesian_planning_contract.hpp>
 #include <manyforge_roboplan/detail/cartesian_trajectory_contract.hpp>
 
+#include <manyforge_core/types/plan_request.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
-#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -22,7 +25,7 @@
 namespace manyforge::roboplan_backend {
 namespace {
 
-constexpr std::size_t kMaxInterpolantPathSamples = 500000;
+constexpr std::size_t kMaxInterpolantPathSamples = core::BlendInputDTO::kMaximumSamples;
 constexpr std::size_t kPlanningControlCheckStride = 64;
 constexpr double kUnsampledFidelityBudgetFraction = 0.25;
 
@@ -44,19 +47,19 @@ std::optional<core::ErrorDTO> planning_control_error(
   const bool cancelled =
       control.cancellation_requested && control.cancellation_requested();
   if (cancelled) {
-    return core::ErrorDTO{
-        core::kErrorPlanningFailed,
-        "Cartesian planning cancelled by interrupt",
-        {{"reason", "planning_cancelled_by_interrupt"},
-         {"failure_stage", std::move(failure_stage)}}};
+    link::ErrorDetailsPlanningFailureT details;
+    details.failure_stage = std::move(failure_stage);
+    return core::MakeError(core::kErrorPlanningFailed,
+                           core::ErrorReason::planning_cancelled_by_interrupt,
+                           std::move(details));
   }
   const bool timed_out = control.deadline_expired && control.deadline_expired();
   if (timed_out) {
-    return core::ErrorDTO{
-        core::kErrorPlanningTimeout,
-        "Cartesian planning timed out",
-        {{"reason", "planning_timeout"},
-         {"failure_stage", std::move(failure_stage)}}};
+    link::ErrorDetailsPlanningJobT details;
+    details.failure_stage = std::move(failure_stage);
+    return core::MakeError(core::kErrorPlanningTimeout,
+                           core::ErrorReason::planning_timeout,
+                           std::move(details));
   }
   return std::nullopt;
 }
@@ -65,19 +68,18 @@ bool contains_text(std::string_view value, std::string_view fragment) {
   return value.find(fragment) != std::string_view::npos;
 }
 
+// A cartesian-incomplete error with its bounded progress evidence; the
+// failing waypoint is omitted when the failure has no waypoint.
 core::ErrorDTO cartesian_incomplete_error(
-    std::string message, std::string reason, double fraction_completed,
+    core::ErrorReason reason, double fraction_completed,
     std::optional<std::size_t> first_failing_waypoint_index,
-    std::map<std::string, std::string> details = {}) {
-  details["reason"] = std::move(reason);
-  details["fraction_completed"] =
-      std::to_string(std::clamp(fraction_completed, 0.0, 1.0));
-  details["first_failing_waypoint_index"] =
-      first_failing_waypoint_index.has_value()
-          ? std::to_string(*first_failing_waypoint_index)
-          : "-1";
-  return core::ErrorDTO{core::kErrorCartesianIncomplete, std::move(message),
-                        std::move(details)};
+    link::ErrorDetailsCartesianPathT details = {}) {
+  details.fraction_completed = std::clamp(fraction_completed, 0.0, 1.0);
+  if (first_failing_waypoint_index.has_value()) {
+    details.first_failing_waypoint_index = *first_failing_waypoint_index;
+  }
+  return core::MakeError(core::kErrorCartesianIncomplete, reason,
+                         std::move(details));
 }
 
 double rotation_distance(const Eigen::Matrix3d& lhs,
@@ -87,18 +89,29 @@ double rotation_distance(const Eigen::Matrix3d& lhs,
   return 2.0 * std::acos(std::clamp(std::abs(relative.w()), 0.0, 1.0));
 }
 
-void set_path_parameterization_error(
-    std::optional<core::ErrorDTO>* error,
-    std::string reason = "cartesian_resource_budget_exceeded") {
+// Both forms carry the old evidence: no progress (fraction 0, waypoint 0),
+// the output-validation stage and the exhausted parameter range.
+void set_path_parameterization_failure(std::optional<core::ErrorDTO>* error,
+                                       const core::ErrorReason reason) {
   if (error == nullptr || error->has_value()) {
     return;
   }
-  *error = cartesian_incomplete_error(
-      "Cartesian path cannot be represented within the bounded fidelity "
-      "parameter range",
-      std::move(reason), 0.0, 0U,
-      {{"failure_stage", "cartesian_output_validation"},
-       {"resource", "path_parameter_dynamic_range"}});
+  link::ErrorDetailsCartesianPathT details;
+  details.failure_stage = "cartesian_output_validation";
+  details.resource = "path_parameter_dynamic_range";
+  *error = cartesian_incomplete_error(reason, 0.0, 0U, std::move(details));
+}
+
+void set_path_parameterization_error(
+    std::optional<core::ErrorDTO>* error) {
+  set_path_parameterization_failure(
+      error, core::ErrorReason::cartesian_resource_budget_exceeded);
+}
+
+void set_path_parameterization_invalid(
+    std::optional<core::ErrorDTO>* error) {
+  set_path_parameterization_failure(
+      error, core::ErrorReason::cartesian_path_parameter_invalid);
 }
 
 std::optional<std::vector<double>> normalized_path_parameter(
@@ -109,8 +122,7 @@ std::optional<std::vector<double>> normalized_path_parameter(
     std::optional<core::ErrorDTO>* error = nullptr) {
   if (poses.empty() || !finite_positive(translation_tolerance_m) ||
       !finite_positive(rotation_tolerance_rad)) {
-    set_path_parameterization_error(error,
-                                    "cartesian_path_parameter_invalid");
+    set_path_parameterization_invalid(error);
     return std::nullopt;
   }
 
@@ -139,8 +151,7 @@ std::optional<std::vector<double>> normalized_path_parameter(
         poses[index].block<3, 3>(0, 0));
     if (!std::isfinite(translation) || translation < 0.0 ||
         !std::isfinite(rotation) || rotation < 0.0) {
-      set_path_parameterization_error(error,
-                                      "cartesian_path_parameter_invalid");
+      set_path_parameterization_invalid(error);
       return std::nullopt;
     }
     if (translation == 0.0 && rotation == 0.0) {
@@ -272,8 +283,7 @@ std::vector<double> merged_path_breakpoints(
            });
   };
   if (!valid_parameter(lhs) || !valid_parameter(rhs)) {
-    set_path_parameterization_error(error,
-                                    "cartesian_path_parameter_invalid");
+    set_path_parameterization_invalid(error);
     return {};
   }
 
@@ -324,22 +334,22 @@ std::optional<core::ErrorDTO> validate_cartesian_trajectory_output_impl(
     const CartesianPlanningControl& control) {
   const std::size_t sample_count = trajectory.positions.size();
   if (trajectory.joint_names != expected_joint_names) {
-    return core::ErrorDTO{
+    link::ErrorDetailsPlanningFailureT details;
+    details.failure_stage = "cartesian_output_validation";
+    return core::MakeError(
         core::kErrorPlanningFailed,
-        "Cartesian planner returned a trajectory with a non-canonical joint "
-        "order",
-        {{"reason", "cartesian_trajectory_joint_order_invalid"},
-         {"failure_stage", "cartesian_output_validation"}}};
+        core::ErrorReason::cartesian_trajectory_joint_order_invalid,
+        std::move(details));
   }
   if (sample_count < 2 || trajectory.times.size() != sample_count ||
       trajectory.velocities.size() != sample_count ||
       trajectory.accelerations.size() != sample_count) {
-    return core::ErrorDTO{
-        core::kErrorPlanningFailed,
-        "Cartesian planner returned an incomplete trajectory shape",
-        {{"reason", "cartesian_trajectory_shape_invalid"},
-         {"failure_stage", "cartesian_output_validation"},
-         {"sample_count", std::to_string(sample_count)}}};
+    link::ErrorDetailsPlanningFailureT details;
+    details.failure_stage = "cartesian_output_validation";
+    details.sample_count = static_cast<std::int64_t>(sample_count);
+    return core::MakeError(core::kErrorPlanningFailed,
+                           core::ErrorReason::cartesian_trajectory_shape_invalid,
+                           std::move(details));
   }
 
   double previous_time = -1.0;
@@ -367,12 +377,12 @@ std::optional<core::ErrorDTO> validate_cartesian_trajectory_output_impl(
         (sample == 0 ? trajectory.times[sample] == 0.0
                      : trajectory.times[sample] > previous_time);
     if (!dimensions_match || !values_are_finite || !time_is_ordered) {
-      return core::ErrorDTO{
-          core::kErrorPlanningFailed,
-          "Cartesian planner returned malformed trajectory samples",
-          {{"reason", "cartesian_trajectory_sample_invalid"},
-           {"failure_stage", "cartesian_output_validation"},
-           {"sample_index", std::to_string(sample)}}};
+      link::ErrorDetailsPlanningFailureT details;
+      details.failure_stage = "cartesian_output_validation";
+      details.sample_index = static_cast<std::int64_t>(sample);
+      return core::MakeError(core::kErrorPlanningFailed,
+                             core::ErrorReason::cartesian_trajectory_sample_invalid,
+                             std::move(details));
     }
     previous_time = trajectory.times[sample];
   }
@@ -718,12 +728,11 @@ core::Result<QuinticPositionBoundResult> check_quintic_position_bounds(
     std::size_t max_interval_checks,
     const CartesianPlanningControl& control) {
   using Result = core::Result<QuinticPositionBoundResult>;
-  const auto failure = [](std::string reason) {
-    return Result::Err(core::ErrorDTO{
-        core::kErrorPlanningFailed,
-        "Quintic connector position bounds could not be qualified",
-        {{"reason", std::move(reason)},
-         {"failure_stage", "quintic_position_validation"}}});
+  const auto failure = [](const core::ErrorReason reason) {
+    link::ErrorDetailsPlanningFailureT details;
+    details.failure_stage = "quintic_position_validation";
+    return Result::Err(core::MakeError(core::kErrorPlanningFailed, reason,
+                                       std::move(details)));
   };
   const std::array inputs{start.position, start.velocity, start.acceleration,
                           end.position, end.velocity, end.acceleration,
@@ -732,7 +741,7 @@ core::Result<QuinticPositionBoundResult> check_quintic_position_bounds(
                    [](double value) { return std::isfinite(value); }) ||
       !finite_positive(duration_s) || lower_limit > upper_limit ||
       tolerance < 0.0) {
-    return failure("quintic_position_bounds_input_invalid");
+    return failure(core::ErrorReason::quintic_position_bounds_input_invalid);
   }
   if (auto error = planning_control_error(control,
                                           "quintic_position_validation")) {
@@ -769,7 +778,7 @@ core::Result<QuinticPositionBoundResult> check_quintic_position_bounds(
   if (!finite_interval(lower) || !finite_interval(upper) ||
       !finite_interval(duration_squared) ||
       !std::all_of(polygon.begin(), polygon.end(), finite_interval)) {
-    return failure("quintic_position_bounds_arithmetic_overflow");
+    return failure(core::ErrorReason::quintic_position_bounds_arithmetic_overflow);
   }
 
   // Depth-first traversal retains only unvisited right siblings. Both work
@@ -791,7 +800,7 @@ core::Result<QuinticPositionBoundResult> check_quintic_position_bounds(
     const auto current = pending.back();
     pending.pop_back();
     if (!std::all_of(current.begin(), current.end(), finite_interval)) {
-      return failure("quintic_position_bounds_arithmetic_overflow");
+      return failure(core::ErrorReason::quintic_position_bounds_arithmetic_overflow);
     }
     // A Bernstein endpoint encloses an actual curve point. A control point
     // outside the limits alone is NOT evidence of a trajectory violation.
@@ -1074,13 +1083,11 @@ core::Result<CartesianInterpolantPath> sample_cartesian_interpolant_path(
     double translation_tolerance_m,
     double rotation_tolerance_rad,
     const CartesianPlanningControl& control) {
-  const auto fail = [](std::string message, std::string reason,
-                       std::map<std::string, std::string> details = {}) {
-    details["reason"] = std::move(reason);
-    details["failure_stage"] = "cartesian_output_validation";
-    return core::Result<CartesianInterpolantPath>::Err(core::ErrorDTO{
-        core::kErrorCartesianIncomplete, std::move(message),
-        std::move(details)});
+  const auto fail = [](const core::ErrorReason reason,
+                       link::ErrorDetailsCartesianPathT details = {}) {
+    details.failure_stage = "cartesian_output_validation";
+    return core::Result<CartesianInterpolantPath>::Err(core::MakeError(
+        core::kErrorCartesianIncomplete, reason, std::move(details)));
   };
   const std::size_t sample_count = trajectory.positions.size();
   const std::size_t joint_count = trajectory.joint_names.size();
@@ -1090,8 +1097,7 @@ core::Result<CartesianInterpolantPath> sample_cartesian_interpolant_path(
       trajectory.times.size() != trajectory.positions.size() ||
       trajectory.velocities.size() != trajectory.positions.size() ||
       trajectory.accelerations.size() != trajectory.positions.size()) {
-    return fail("Cartesian trajectory interpolant is malformed",
-                "cartesian_trajectory_interpolant_invalid");
+    return fail(core::ErrorReason::cartesian_trajectory_interpolant_invalid);
   }
   auto motion_bounds = resolve_cartesian_kinematic_motion_bounds(
       scene, request.compiled_group_name, trajectory.joint_names);
@@ -1113,9 +1119,10 @@ core::Result<CartesianInterpolantPath> sample_cartesian_interpolant_path(
         (sample > 0 &&
          !finite_positive(trajectory.times[sample] -
                           trajectory.times[sample - 1]))) {
-      return fail("Cartesian trajectory interpolant samples are malformed",
-                  "cartesian_trajectory_interpolant_invalid",
-                  {{"sample_index", std::to_string(sample)}});
+      link::ErrorDetailsCartesianPathT details;
+      details.sample_index = static_cast<std::int64_t>(sample);
+      return fail(core::ErrorReason::cartesian_trajectory_interpolant_invalid,
+                  std::move(details));
     }
   }
 
@@ -1127,10 +1134,11 @@ core::Result<CartesianInterpolantPath> sample_cartesian_interpolant_path(
       kUnsampledFidelityBudgetFraction * rotation_tolerance_rad;
   if (!finite_positive(model_radius) || !finite_positive(translation_budget) ||
       !finite_positive(rotation_budget)) {
-    return fail("Cartesian fidelity tolerance cannot be represented for this "
-                "kinematic model",
-                "cartesian_resource_budget_exceeded",
-                {{"resource", "interpolant_fidelity_resolution"}});
+    link::ErrorDetailsCartesianPathT details;
+    details.failure_stage = "cartesian_output_validation";
+    details.resource = "interpolant_fidelity_resolution";
+    return fail(core::ErrorReason::cartesian_resource_budget_exceeded,
+                std::move(details));
   }
 
   CartesianInterpolantPath result;
@@ -1141,11 +1149,11 @@ core::Result<CartesianInterpolantPath> sample_cartesian_interpolant_path(
       -> std::optional<core::ErrorDTO> {
     if (!group_positions.allFinite() || !std::isfinite(time_s) || time_s < 0.0 ||
         (!result.times_s.empty() && time_s <= result.times_s.back())) {
-      return core::ErrorDTO{
-          core::kErrorCartesianIncomplete,
-          "Cartesian trajectory interpolant has invalid positions or sample times",
-          {{"reason", "cartesian_trajectory_interpolant_invalid"},
-           {"failure_stage", "cartesian_output_validation"}}};
+      link::ErrorDetailsCartesianPathT details;
+      details.failure_stage = "cartesian_output_validation";
+      return core::MakeError(core::kErrorCartesianIncomplete,
+                             core::ErrorReason::cartesian_trajectory_interpolant_invalid,
+                             std::move(details));
     }
     const auto full_positions =
         scene->toFullJointPositions(request.compiled_group_name,
@@ -1154,11 +1162,11 @@ core::Result<CartesianInterpolantPath> sample_cartesian_interpolant_path(
         full_positions, request.compiled_tcp_frame,
         request.compiled_base_frame);
     if (!pose.allFinite()) {
-      return core::ErrorDTO{
-          core::kErrorCartesianIncomplete,
-          "Cartesian trajectory interpolant FK is not finite",
-          {{"reason", "cartesian_trajectory_interpolant_invalid"},
-           {"failure_stage", "cartesian_output_validation"}}};
+      link::ErrorDetailsCartesianPathT details;
+      details.failure_stage = "cartesian_output_validation";
+      return core::MakeError(core::kErrorCartesianIncomplete,
+                             core::ErrorReason::cartesian_trajectory_interpolant_invalid,
+                             std::move(details));
     }
     result.poses.push_back(pose);
     result.times_s.push_back(time_s);
@@ -1190,8 +1198,7 @@ core::Result<CartesianInterpolantPath> sample_cartesian_interpolant_path(
           index >= trajectory.velocities[sample].size() ||
           index >= trajectory.accelerations[sample - 1].size() ||
           index >= trajectory.accelerations[sample].size()) {
-        return fail("Cartesian trajectory interpolant dimensions are invalid",
-                    "cartesian_trajectory_interpolant_invalid");
+        return fail(core::ErrorReason::cartesian_trajectory_interpolant_invalid);
       }
       auto joint_coefficients = quintic_position_coefficients(
           trajectory.positions[sample - 1][index],
@@ -1201,16 +1208,16 @@ core::Result<CartesianInterpolantPath> sample_cartesian_interpolant_path(
           trajectory.accelerations[sample - 1][index],
           trajectory.accelerations[sample][index], duration);
       if (!joint_coefficients.has_value()) {
-        return fail("Cartesian trajectory interpolant coefficients are invalid",
-                    "cartesian_trajectory_interpolant_invalid",
-                    {{"segment_index", std::to_string(sample - 1)},
-                     {"joint", trajectory.joint_names[joint]}});
+        link::ErrorDetailsCartesianPathT details;
+        details.segment_index = static_cast<std::uint64_t>(sample - 1);
+        details.joint = trajectory.joint_names[joint];
+        return fail(core::ErrorReason::cartesian_trajectory_interpolant_invalid,
+                    std::move(details));
       }
       const double maximum_speed =
           maximum_normalized_joint_speed(*joint_coefficients);
       if (!std::isfinite(maximum_speed)) {
-        return fail("Cartesian trajectory interpolant motion bound is invalid",
-                    "cartesian_trajectory_interpolant_invalid");
+        return fail(core::ErrorReason::cartesian_trajectory_interpolant_invalid);
       }
       const long double normalized_motion =
           static_cast<long double>(maximum_speed);
@@ -1236,13 +1243,14 @@ core::Result<CartesianInterpolantPath> sample_cartesian_interpolant_path(
         kMaxInterpolantPathSamples - result.poses.size();
     if (!std::isfinite(required_subdivisions) ||
         required_subdivisions > static_cast<long double>(remaining_budget)) {
-      return fail("Cartesian trajectory exceeds the bounded continuous-path "
-                  "fidelity budget",
-                  "cartesian_resource_budget_exceeded",
-                  {{"resource", "interpolant_fidelity_samples"},
-                   {"max_interpolant_samples",
-                    std::to_string(kMaxInterpolantPathSamples)},
-                   {"segment_index", std::to_string(sample - 1)}});
+      link::ErrorDetailsCartesianPathT details;
+      details.failure_stage = "cartesian_output_validation";
+      details.resource = "interpolant_fidelity_samples";
+      details.max_interpolant_samples =
+          static_cast<std::uint64_t>(kMaxInterpolantPathSamples);
+      details.segment_index = static_cast<std::uint64_t>(sample - 1);
+      return fail(core::ErrorReason::cartesian_resource_budget_exceeded,
+                  std::move(details));
     }
     const auto subdivisions =
         static_cast<std::size_t>(required_subdivisions);
@@ -1294,51 +1302,61 @@ core::Result<CartesianInterpolantPath> sample_cartesian_interpolant_path(
 core::ErrorDTO map_cartesian_backend_failure(
     std::string_view planner_error, double fraction_completed,
     std::optional<std::size_t> first_failing_waypoint_index) {
-  std::string reason = "cartesian_path_incomplete";
+  core::ErrorReason reason = core::ErrorReason::cartesian_path_incomplete;
   std::string failure_stage = "cartesian_tracking";
-  auto code = core::kErrorCartesianIncomplete;
+  std::string_view code = core::kErrorCartesianIncomplete;
+  bool singular_stall = false;
   if (contains_text(planner_error, "Could not resolve tip frame") ||
       contains_text(planner_error, "Could not resolve base frame")) {
-    reason = "cartesian_frame_unknown";
+    reason = core::ErrorReason::cartesian_frame_unknown;
     failure_stage = "cartesian_request_validation";
     code = core::kErrorInvalidRequest;
   } else if (contains_text(planner_error,
                            "bounded control-step budget")) {
-    reason = "cartesian_resource_budget_exceeded";
+    reason = core::ErrorReason::cartesian_resource_budget_exceeded;
     failure_stage = "cartesian_tracking";
   } else if (contains_text(planner_error, "stalled") ||
              contains_text(planner_error, "singularity")) {
-    reason = "cartesian_tracking_stalled";
+    reason = core::ErrorReason::cartesian_tracking_stalled;
+    singular_stall = contains_text(planner_error, "singularity");
   } else if (contains_text(planner_error, "within tolerance") ||
              contains_text(planner_error, "maximum number of control steps")) {
-    reason = "cartesian_path_tolerance_exceeded";
+    reason = core::ErrorReason::cartesian_path_tolerance_exceeded;
   } else if (contains_text(planner_error, "Oink solve failed")) {
-    reason = "cartesian_ik_failure";
+    reason = core::ErrorReason::cartesian_ik_failure;
   } else if (contains_text(planner_error, "Joint position limit") ||
              contains_text(planner_error, "Joint velocity limit")) {
-    reason = "cartesian_joint_limit_violation";
+    reason = core::ErrorReason::cartesian_joint_limit_violation;
     failure_stage = "cartesian_output_validation";
     code = core::kErrorValidationLimitsViolation;
   } else if (contains_text(planner_error, "TOPP-RA")) {
-    reason = "cartesian_time_parameterization_failed";
+    reason = core::ErrorReason::cartesian_time_parameterization_failed;
     failure_stage = "cartesian_time_parameterization";
     code = core::kErrorPlanningFailed;
   }
-  const std::string planner_error_string(planner_error);
+  core::ErrorDTO error;
   if (code == core::kErrorCartesianIncomplete) {
-    return cartesian_incomplete_error(
-        "Cartesian path could not be traced: " + planner_error_string,
-        std::move(reason), fraction_completed,
-        first_failing_waypoint_index,
-        {{"failure_stage", std::move(failure_stage)},
-         {"planner_error", planner_error_string}});
+    link::ErrorDetailsCartesianPathT details;
+    details.failure_stage = std::move(failure_stage);
+    if (singular_stall) {
+      details.stall_cause = link::ErrorDetailsCartesianPathStallCause::singularity;
+    }
+    error = cartesian_incomplete_error(reason, fraction_completed,
+                                       first_failing_waypoint_index,
+                                       std::move(details));
+  } else if (code == core::kErrorInvalidRequest) {
+    link::ErrorDetailsInvalidRequestT details;
+    error = core::MakeError(code, reason, std::move(details));
+  } else if (code == core::kErrorValidationLimitsViolation) {
+    link::ErrorDetailsTrajectoryLimitsT details;
+    error = core::MakeError(code, reason, std::move(details));
+  } else {
+    link::ErrorDetailsPlanningFailureT details;
+    details.failure_stage = std::move(failure_stage);
+    error = core::MakeError(code, reason, std::move(details));
   }
-  return core::ErrorDTO{
-      code,
-      "Cartesian path could not be traced: " + planner_error_string,
-      {{"reason", std::move(reason)},
-       {"failure_stage", std::move(failure_stage)},
-       {"planner_error", planner_error_string}}};
+  core::SetExternalText(error, planner_error);
+  return error;
 }
 
 namespace {
@@ -1361,8 +1379,7 @@ ControlledCartesianPathFidelityResult verify_cartesian_path_fidelity_impl(
       (!waypoint_indices.empty() &&
        waypoint_indices.back() >= requested_path.size())) {
     result.error = cartesian_incomplete_error(
-        "Cartesian waypoint correspondence indices are invalid",
-        "cartesian_waypoint_correspondence_invalid", 0.0, 0U);
+        core::ErrorReason::cartesian_waypoint_correspondence_invalid, 0.0, 0U);
     return result;
   }
   if (requested_path.empty() || actual_path.empty() ||
@@ -1402,13 +1419,14 @@ ControlledCartesianPathFidelityResult verify_cartesian_path_fidelity_impl(
   constexpr std::size_t kMaxFidelitySubdivisionDepth = 24;
   constexpr std::size_t kMaxFidelityIntervalChecks = 500000;
   if (breakpoints.size() > kMaxFidelityIntervalChecks + 1) {
+    link::ErrorDetailsCartesianPathT details;
+    details.failure_stage = "cartesian_path_fidelity_validation";
+    details.resource = "fidelity_interval_checks";
+    details.max_interval_checks =
+        static_cast<std::uint64_t>(kMaxFidelityIntervalChecks);
     result.error = cartesian_incomplete_error(
-        "Cartesian path exceeds the bounded fidelity comparison budget",
-        "cartesian_resource_budget_exceeded", 0.0, 0U,
-        {{"failure_stage", "cartesian_path_fidelity_validation"},
-         {"resource", "fidelity_interval_checks"},
-         {"max_interval_checks",
-          std::to_string(kMaxFidelityIntervalChecks)}});
+        core::ErrorReason::cartesian_resource_budget_exceeded, 0.0, 0U,
+        std::move(details));
     report.first_failing_path_sample_index = 0;
     return result;
   }
@@ -1465,14 +1483,15 @@ ControlledCartesianPathFidelityResult verify_cartesian_path_fidelity_impl(
           const PathComparison& lower, const PathComparison& upper,
           std::size_t depth) -> bool {
     if (comparison_count >= kMaxFidelityIntervalChecks) {
+      link::ErrorDetailsCartesianPathT details;
+      details.failure_stage = "cartesian_path_fidelity_validation";
+      details.resource = "fidelity_interval_checks";
+      details.max_interval_checks =
+          static_cast<std::uint64_t>(kMaxFidelityIntervalChecks);
       result.error = cartesian_incomplete_error(
-          "Cartesian path exceeds the bounded fidelity comparison budget",
-          "cartesian_resource_budget_exceeded", certified_through,
-          report.first_failing_path_sample_index,
-          {{"failure_stage", "cartesian_path_fidelity_validation"},
-           {"resource", "fidelity_interval_checks"},
-           {"max_interval_checks",
-            std::to_string(kMaxFidelityIntervalChecks)}});
+          core::ErrorReason::cartesian_resource_budget_exceeded,
+          certified_through, report.first_failing_path_sample_index,
+          std::move(details));
       return false;
     }
     const std::size_t interval_check = comparison_count++;
@@ -1525,14 +1544,15 @@ ControlledCartesianPathFidelityResult verify_cartesian_path_fidelity_impl(
       return false;
     }
     if (comparison_count >= kMaxFidelityIntervalChecks) {
+      link::ErrorDetailsCartesianPathT details;
+      details.failure_stage = "cartesian_path_fidelity_validation";
+      details.resource = "fidelity_interval_checks";
+      details.max_interval_checks =
+          static_cast<std::uint64_t>(kMaxFidelityIntervalChecks);
       result.error = cartesian_incomplete_error(
-          "Cartesian path exceeds the bounded fidelity comparison budget",
-          "cartesian_resource_budget_exceeded", certified_through,
-          report.first_failing_path_sample_index,
-          {{"failure_stage", "cartesian_path_fidelity_validation"},
-           {"resource", "fidelity_interval_checks"},
-           {"max_interval_checks",
-            std::to_string(kMaxFidelityIntervalChecks)}});
+          core::ErrorReason::cartesian_resource_budget_exceeded,
+          certified_through, report.first_failing_path_sample_index,
+          std::move(details));
       return false;
     }
     if (depth >= kMaxFidelitySubdivisionDepth ||

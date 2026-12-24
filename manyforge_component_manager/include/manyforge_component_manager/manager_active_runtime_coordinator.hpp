@@ -2,12 +2,12 @@
 
 #include <manyforge_component_manager/active_bundle_publication_store.hpp>
 #include <manyforge_component_manager/manager_apply_journal.hpp>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_component_manager/runtime_convergence.hpp>
 #include <manyforge_component_manager/runtime_observation.hpp>
 
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <vector>
 
 namespace manyforge::component_manager {
@@ -73,9 +73,9 @@ private:
   mutable std::optional<ManagerActiveRuntimePlanDTO> verified_plan_;
 };
 
-class ManagerActiveRuntimeCoordinatorError : public std::runtime_error {
+class ManagerActiveRuntimeCoordinatorError : public ManagerProblemError {
 public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 enum class ManagerActiveRuntimeProcessEffect {
@@ -89,8 +89,10 @@ class ManagerActiveRuntimeProcessEffectUncertainError final
     : public ManagerActiveRuntimeCoordinatorError {
 public:
   ManagerActiveRuntimeProcessEffectUncertainError(
-      std::string detail, ManagerActiveRuntimeProcessEffect effect,
-      RuntimeUnitConvergenceQueryDTO recovery_query);
+      std::string path, core::ProblemKind kind,
+      ManagerActiveRuntimeProcessEffect effect,
+      RuntimeUnitConvergenceQueryDTO recovery_query,
+      std::optional<manyforge::core::ErrorDTO> cause = std::nullopt);
 
   [[nodiscard]] ManagerActiveRuntimeProcessEffect effect() const noexcept;
   [[nodiscard]] const RuntimeUnitConvergenceQueryDTO &
@@ -143,8 +145,7 @@ public:
       const IManagerActiveRuntimePlanSource &plan_source,
       IRuntimeUnitProcessPort &process_port,
       IRuntimeUnitProgressPort &progress_port,
-      RuntimeObservationReducer::Clock clock_ns,
-      RuntimePreStartGuard pre_start_guard = {});
+      RuntimeObservationReducer::Clock clock_ns);
 
   /// Effect-free evaluation of the current plan. Never starts a process.
   [[nodiscard]] ManagerActiveRuntimeConvergenceResult Observe();
@@ -174,7 +175,6 @@ private:
   IRuntimeUnitProcessPort &process_port_;
   IRuntimeUnitProgressPort &progress_port_;
   RuntimeObservationReducer::Clock clock_ns_;
-  RuntimePreStartGuard pre_start_guard_;
   std::mutex operation_mutex_;
   std::optional<ManagerActiveRuntimePlanDTO> observation_plan_;
   std::optional<RuntimeObservationReducer> observation_reducer_;

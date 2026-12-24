@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <manyforge_core/types/io_rule.hpp>
 #include <optional>
@@ -57,6 +58,30 @@ struct IoRuleStateFactDTO final {
   /// install"): the engine's value-write default and `interrupt_state.*`.
   std::vector<std::string> read_keys{};
   friend bool operator==(const IoRuleStateFactDTO&, const IoRuleStateFactDTO&) = default;
+};
+
+/// One changed rule state as the Kernel hands it to the I/O service after
+/// its unlock (OD-515 (A1)): the rule's index in the installed catalog, its
+/// state, the F6 `sequence` of that change and, while `kUnknown`, its typed
+/// cause. The service keeps one slot per rule; a newer sequence wins.
+struct IoRuleStateSlotDTO final {
+  std::size_t rule_index{};
+  IoGlobalRuleState state{IoGlobalRuleState::kUnknown};
+  std::uint64_t state_sequence{};
+  std::optional<ErrorDTO> unavailable_reason{};
+  friend bool operator==(const IoRuleStateSlotDTO&, const IoRuleStateSlotDTO&) = default;
+};
+
+/// One I/O device's anomaly values as the host hands them to the I/O service
+/// at every change (`io_anomaly.<component>.<name>` in a condition). The
+/// service keeps one slot per device of its catalog; a row of a device with no
+/// slot has no consumer and is ignored.
+struct IoAnomalyRowDTO final {
+  ControllableComponentId component_id;
+  std::int64_t output_overwritten{};
+  std::int64_t wrong_io_seq_number{};
+  std::int64_t output_externally_set{};
+  friend bool operator==(const IoAnomalyRowDTO&, const IoAnomalyRowDTO&) = default;
 };
 
 /// A wait on `interrupt_state.<rule>` (contract §5.4, D8): evaluated at

@@ -18,6 +18,7 @@ function program(overrides: {
     saved: { available: true, matchesDraft: overrides.savedMatches ?? true, path: 'cell/program.yaml' },
     applied: { available: true, matchesDraft: overrides.appliedMatches ?? true, unavailableReason: null },
     hasUnsavedChanges: overrides.unsaved ?? false,
+    applicability: { applyReady: true, unavailableReason: null },
   } as unknown as ProgramWorkspaceResponse;
 }
 
@@ -30,7 +31,8 @@ function deployment(
   return {
     draft: { document: {}, deploymentRevision: draftRevision, differsFromSaved },
     saved: { path: 'cell/deployment.yaml', deploymentRevision: savedRevision, differsFromApplied: null },
-    managerApplied: { activationOrder: null, deploymentRevision: applied, scenarioId: 'cell' },
+    laneReadiness: {},
+    managerApplied: { lanes: [], activationOrder: null, deploymentRevision: applied, scenarioId: 'cell' },
     // The backend compares the documents; revisions may be absent.
     runAdmission: { ready: draftRevision === applied, reason: null },
   } as unknown as DeploymentWorkspaceResponse;
@@ -55,6 +57,15 @@ describe('document state letters', () => {
     expect(markup).toContain('state-draft');
     expect(markup).toContain('Scene edits included');
     expect(markup).toContain('Execute is blocked until then.');
+  });
+
+  it('calls only a Program the backend cannot apply incomplete', () => {
+    const draft = { authoring: {}, program: null, diagnostics: [], programRevision: null };
+    const state = (applyReady: boolean) => programDocumentStates({
+      ...program(), draft, applicability: { applyReady, unavailableReason: null },
+    } as unknown as ProgramWorkspaceResponse).letters[0].state;
+    expect(state(true)).toBe('draft');
+    expect(state(false)).toBe('incomplete');
   });
 
   it('reads the Deployment Draft against the Manager-applied revision', () => {

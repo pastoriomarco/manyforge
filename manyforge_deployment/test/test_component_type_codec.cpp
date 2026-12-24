@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <manyforge_core/types/capability_definition.hpp>
@@ -23,7 +24,7 @@ namespace {
 constexpr std::string_view kCapabilitySchemaRevision =
     "sha256:2de23ede0e941349e90f0a3a344b7d240426703d250234f86e788343213727e0";
 constexpr std::string_view kComponentTypeSchemaRevision =
-    "sha256:4c1a934edc63d9da5eac2d1aef76d86142fcb797950a12306009e028d551c3fa";
+    "sha256:4f7ca918f4e7f2b784e1ae2e1c8c7793ec70f40298d135121392c95ba0528696";
 constexpr std::string_view kZeroDigest =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -56,6 +57,8 @@ struct TargetSpec final {
   std::optional<std::string> default_tcp{};
   // The target's grip body: one of its collision bodies.
   std::optional<std::string> grip_body{};
+  // OD-541 (4): the authored limit; absent materializes 1.
+  std::optional<double> max_attached_objects{};
   // OD-371: `arm_collision` is a spring slider with this travel row.
   std::optional<CanonicalValue> spring_slider{};
 };
@@ -73,6 +76,7 @@ struct TypeSpec final {
   std::vector<std::string> tags{"articulated-arm", "robot-tool"};
   std::vector<TargetSpec> targets{TargetSpec{}};
   bool omit_max_attachments = false;
+  bool omit_max_attached_objects = false;
 };
 
 [[nodiscard]] CanonicalValue string_array(
@@ -260,6 +264,8 @@ struct TypeSpec final {
       {"frame_roles", CanonicalValue(std::move(frames))},
       {"collision_body_roles", CanonicalValue(std::move(bodies))},
       {"capabilities", capability_rows(spec.capabilities)},
+      {"max_attached_objects",
+       CanonicalValue(spec.max_attached_objects.value_or(1.0))},
   };
   if (spec.default_tcp.has_value()) {
     target.emplace_back("default_tcp_frame_role_id",
@@ -399,12 +405,22 @@ struct TypeSpec final {
   root.emplace_back("component_type_revision",
                     CanonicalValue(sha256_digest(preimage)));
   auto document = canonical_json(CanonicalValue(std::move(root)));
+  // The revision covers the materialized defaults even if the input omits them.
   if (spec.omit_max_attachments) {
     constexpr std::string_view field = ",\"max_attachments\":1";
     const auto offset = document.find(field);
     if (offset == std::string::npos) {
       throw std::runtime_error(
           "test failed to find max_attachments for omission");
+    }
+    document.erase(offset, field.size());
+  }
+  if (spec.omit_max_attached_objects) {
+    constexpr std::string_view field = ",\"max_attached_objects\":1";
+    const auto offset = document.find(field);
+    if (offset == std::string::npos) {
+      throw std::runtime_error(
+          "test failed to find max_attached_objects for omission");
     }
     document.erase(offset, field.size());
   }
@@ -455,17 +471,37 @@ rich_dependencies() {
   return result;
 }
 
+/// Qualification refuses with the typed error `code`.
 void expect_rejection(
     const TypeSpec& spec,
     const std::vector<QualifiedCapabilityDefinition>& dependencies,
-    std::string_view expected) {
+    std::string_view code) {
   try {
     static_cast<void>(qualify(spec, dependencies));
     FAIL() << "expected ComponentType qualification to fail";
-  } catch (const ComponentTypeCodecError& error) {
-    EXPECT_NE(std::string(error.what()).find(expected),
-              std::string::npos)
-        << error.what();
+  } catch (const core::TypedError& error) {
+    EXPECT_EQ(error.code(), code);
+  }
+}
+
+constexpr std::string_view kRoot = "manyforge.component_type.v1";
+
+/// Qualification refuses with one typed problem at `path` (under the
+/// document root unless it names the dependency view).
+void expect_problem(
+    const TypeSpec& spec,
+    const std::vector<QualifiedCapabilityDefinition>& dependencies,
+    std::string_view path, const core::ProblemKind kind) {
+  const auto expected =
+      path.starts_with("qualified_capabilities") || path.empty()
+          ? std::string(path.empty() ? kRoot : path)
+          : std::string(kRoot) + "." + std::string(path);
+  try {
+    static_cast<void>(qualify(spec, dependencies));
+    FAIL() << "expected ComponentType qualification to fail at " << expected;
+  } catch (const core::ProblemError& error) {
+    EXPECT_EQ(error.problem().path, expected);
+    EXPECT_EQ(error.problem().problem, kind) << expected;
   }
 }
 
@@ -473,7 +509,7 @@ void expect_closed_schema_rejection(
     const TypeSpec& spec,
     const std::vector<QualifiedCapabilityDefinition>& dependencies) {
   EXPECT_THROW(static_cast<void>(qualify(spec, dependencies)),
-               ClosedSchemaError);
+               core::ProblemError);
 }
 
 TEST(ComponentTypeCodecTest,
@@ -563,12 +599,12 @@ TEST(ComponentTypeCodecTest,
   auto wrong_model = endpoint_spec;
   wrong_model.targets.front().collision_body_model_role = "tool";
   EXPECT_THROW(qualify(wrong_model, rich_dependencies()),
-               ComponentTypeCodecError);
+               core::ProblemError);
 
   auto missing_body = endpoint_spec;
   missing_body.targets.front().contact_body_role_ids = {"missing_body"};
   EXPECT_THROW(qualify(missing_body, rich_dependencies()),
-               ComponentTypeCodecError);
+               core::ProblemError);
 
   auto duplicate_body = endpoint_spec;
   duplicate_body.targets.front().contact_body_role_ids = {
@@ -634,6 +670,36 @@ TEST(ComponentTypeCodecTest, GripBodyNamesACollisionBodyOfItsTarget) {
   expect_rejection(unknown, rich_dependencies(), "grip_body_unknown");
 }
 
+// OD-541 (4): a target's attached-object limit defaults to 1, takes the
+// authored value, and refuses 0 and values past the bound.
+TEST(ComponentTypeCodecTest, TargetAttachedObjectLimitDefaultsToOne) {
+  TypeSpec spec;
+  auto omitted = spec;
+  omitted.omit_max_attached_objects = true;
+  EXPECT_EQ(qualify(omitted, rich_dependencies())
+                .value()
+                .command_targets.front()
+                .max_attached_objects,
+            1U);
+  spec.targets.front().max_attached_objects = 3.0;
+  const auto qualified = qualify(spec, rich_dependencies());
+  EXPECT_EQ(qualified.value().command_targets.front().max_attached_objects,
+            3U);
+  EXPECT_NE(canonical_json(qualified.normalized_root())
+                .find("\"max_attached_objects\":3"),
+            std::string::npos);
+
+  auto zero = spec;
+  zero.targets.front().max_attached_objects = 0.0;
+  expect_closed_schema_rejection(zero, rich_dependencies());
+  auto fractional = spec;
+  fractional.targets.front().max_attached_objects = 1.5;
+  expect_closed_schema_rejection(fractional, rich_dependencies());
+  auto too_many = spec;
+  too_many.targets.front().max_attached_objects = 4097.0;
+  expect_closed_schema_rejection(too_many, rich_dependencies());
+}
+
 // OD-371: a spring slider's body carries its travel; the release is optional
 // and every depth is positive.
 TEST(ComponentTypeCodecTest, CollisionBodyCarriesItsSpringSliderTravel) {
@@ -683,7 +749,8 @@ TEST(ComponentTypeCodecTest, TargetWithoutCapabilitiesExposesOnlyFrames) {
   spec.targets.front().default_tcp = "tcp";
   auto with_group = spec;  // a model group needs a capability
   const std::vector<QualifiedCapabilityDefinition> none;
-  expect_rejection(with_group, none, "may expose only frame");
+  expect_problem(with_group, none, "command_targets[0].model_group_roles",
+                 core::ProblemKind::not_allowed);
 }
 
 TEST(ComponentTypeCodecTest, QualifiesZeroModelIoOnlyType) {
@@ -743,23 +810,24 @@ TEST(ComponentTypeCodecTest, RejectsEmptyAndBrokenStructuralTypes) {
   empty.include_interface = false;
   empty.tags.clear();
   empty.targets.clear();
-  expect_rejection(empty, {}, "cannot be completely empty");
+  expect_problem(empty, {}, "", core::ProblemKind::empty);
 
   TypeSpec missing_root;
   missing_root.include_root = false;
-  expect_rejection(missing_root, rich_dependencies(),
-                   "requires component_root");
+  expect_problem(missing_root, rich_dependencies(), "component_root",
+                 core::ProblemKind::missing);
 
   TypeSpec root_child;
   root_child.invalid_root_child_mount = true;
-  expect_rejection(root_child, rich_dependencies(),
-                   "root model role cannot be a mount child");
+  expect_problem(root_child, rich_dependencies(),
+                 "model_mounts[0].child.model_role_id",
+                 core::ProblemKind::graph_shape);
 
   TypeSpec disconnected_cycle;
   disconnected_cycle.model_roles = {"base", "sensor", "tool"};
   disconnected_cycle.disconnected_mount_cycle = true;
-  expect_rejection(disconnected_cycle, rich_dependencies(),
-                   "connected tree");
+  expect_problem(disconnected_cycle, rich_dependencies(), "model_mounts",
+                 core::ProblemKind::graph_shape);
 
   TypeSpec zero_models_with_root;
   zero_models_with_root.model_roles.clear();
@@ -781,26 +849,29 @@ TEST(ComponentTypeCodecTest, RejectsEmptyAndBrokenStructuralTypes) {
   std::vector<QualifiedCapabilityDefinition> state_dependency;
   state_dependency.push_back(
       qualify_capability("state.observed.current"));
-  expect_rejection(zero_models_with_root, state_dependency,
-                   "without model roles cannot declare");
+  expect_problem(zero_models_with_root, state_dependency, "component_root",
+                 core::ProblemKind::not_allowed);
 
   TypeSpec interface_without_tags;
   interface_without_tags.tags.clear();
-  expect_rejection(interface_without_tags, rich_dependencies(),
-                   "requires at least one component tag");
+  expect_problem(interface_without_tags, rich_dependencies(), "tags",
+                 core::ProblemKind::empty);
 }
 
 TEST(ComponentTypeCodecTest,
      RejectsDuplicateExactSourcesButAllowsCrossTargetReuse) {
   TypeSpec duplicate_group;
   duplicate_group.targets[0].duplicate_group_source = true;
-  expect_rejection(duplicate_group, rich_dependencies(),
-                   "same exact model source");
+  expect_problem(duplicate_group, rich_dependencies(),
+                 "command_targets[0].model_group_roles[1]"
+                 ".asset_model_group_role_id",
+                 core::ProblemKind::duplicate);
 
   TypeSpec duplicate_resource;
   duplicate_resource.targets[0].duplicate_resource_source = true;
-  expect_rejection(duplicate_resource, rich_dependencies(),
-                   "same exact model source");
+  expect_problem(duplicate_resource, rich_dependencies(),
+                 "command_targets[0].resource_roles[1].asset_resource_role_id",
+                 core::ProblemKind::duplicate);
 
   TypeSpec cross_target;
   auto second = cross_target.targets.front();
@@ -815,8 +886,9 @@ TEST(ComponentTypeCodecTest,
   TypeSpec no_resources;
   no_resources.targets[0].include_model_resource = false;
   no_resources.targets[0].include_local_resource = false;
-  expect_rejection(no_resources, rich_dependencies(),
-                   "control-binding capability requires");
+  expect_problem(no_resources, rich_dependencies(),
+                 "command_targets[0].resource_roles",
+                 core::ProblemKind::empty);
 
   TypeSpec global_capability;
   global_capability.targets[0].capabilities = {
@@ -824,29 +896,36 @@ TEST(ComponentTypeCodecTest,
   std::vector<QualifiedCapabilityDefinition> global_dependency;
   global_dependency.push_back(
       qualify_capability("scene.reference.resolve"));
-  expect_rejection(global_capability, global_dependency,
-                   "outside target_binding scope");
+  expect_problem(global_capability, global_dependency,
+                 "command_targets[0].capabilities[0].capability_id",
+                 core::ProblemKind::not_allowed);
 
   auto missing = rich_dependencies();
   missing.pop_back();
-  expect_rejection(TypeSpec{}, missing, "missing qualified capability");
+  expect_problem(TypeSpec{}, missing,
+                 "command_targets[0].capabilities[1].capability_id",
+                 core::ProblemKind::unknown_reference);
 
   auto extra = rich_dependencies();
   extra.push_back(
       qualify_capability("planning.motion.joint_goal"));
-  expect_rejection(TypeSpec{}, extra, "not the exact selected closure");
+  expect_problem(TypeSpec{}, extra, "qualified_capabilities[2]",
+                 core::ProblemKind::invalid_value);
 
   auto duplicate = rich_dependencies();
   duplicate.push_back(
       qualify_capability("planning.motion.pose_goal"));
-  expect_rejection(TypeSpec{}, duplicate, "duplicate exact referent");
+  expect_problem(TypeSpec{}, duplicate, "qualified_capabilities[2]",
+                 core::ProblemKind::duplicate);
 
   TypeSpec stale;
   stale.targets[0].capabilities[0].revision_override =
       std::string(kZeroDigest);
   auto stale_dependencies = rich_dependencies();
-  expect_rejection(stale, stale_dependencies,
-                   "stale capability-definition revision");
+  expect_problem(stale, stale_dependencies,
+                 "command_targets[0].capabilities[0]"
+                 ".capability_definition_revision",
+                 core::ProblemKind::stale);
 }
 
 TEST(ComponentTypeCodecTest,
@@ -857,8 +936,10 @@ TEST(ComponentTypeCodecTest,
   second.capabilities[0].revision_override =
       std::string(kZeroDigest);
   spec.targets.push_back(std::move(second));
-  expect_rejection(spec, rich_dependencies(),
-                   "more than one revision");
+  expect_problem(spec, rich_dependencies(),
+                 "command_targets[1].capabilities[0]"
+                 ".capability_definition_revision",
+                 core::ProblemKind::ambiguous_reference);
 }
 
 TEST(ComponentTypeCodecTest, ClosedResourceUnionRejectsBranchLeakage) {
@@ -888,7 +969,7 @@ TEST(ComponentTypeCodecTest, ClosedResourceUnionRejectsBranchLeakage) {
               local_store_key,
           },
           local_store_key, local_document, rich_dependencies()),
-      ClosedSchemaError);
+      core::ProblemError);
 
   auto model_document = component_document(spec);
   const std::string model_needle =
@@ -915,7 +996,7 @@ TEST(ComponentTypeCodecTest, ClosedResourceUnionRejectsBranchLeakage) {
               model_store_key,
           },
           model_store_key, model_document, rich_dependencies()),
-      ClosedSchemaError);
+      core::ProblemError);
 }
 
 TEST(ComponentTypeCodecTest, RejectsEveryOuterReferentMismatch) {
@@ -934,34 +1015,34 @@ TEST(ComponentTypeCodecTest, RejectsEveryOuterReferentMismatch) {
                    reference,
                    core::ContentAddressedStoreKey("sha256/wrong-key"),
                    document, dependencies),
-               ComponentTypeCodecError);
+               core::ProblemError);
 
   auto wrong_digest = reference;
   wrong_digest.content_digest =
       core::ContentDigest(std::string(kZeroDigest));
   EXPECT_THROW(resolve_and_qualify_component_type(
                    wrong_digest, store_key, document, dependencies),
-               ComponentTypeCodecError);
+               core::ProblemError);
 
   auto wrong_id = reference;
   wrong_id.record_id = core::ComponentTypeId("other_type");
   EXPECT_THROW(resolve_and_qualify_component_type(
                    wrong_id, store_key, document, dependencies),
-               ComponentTypeCodecError);
+               core::ProblemError);
 
   auto wrong_revision = reference;
   wrong_revision.record_revision =
       core::ComponentTypeRevision(std::string(kZeroDigest));
   EXPECT_THROW(resolve_and_qualify_component_type(
                    wrong_revision, store_key, document, dependencies),
-               ComponentTypeCodecError);
+               core::ProblemError);
 
   auto wrong_schema_id = reference;
   wrong_schema_id.schema_id =
       core::SchemaId("manyforge.model_asset.v1");
   EXPECT_THROW(resolve_and_qualify_component_type(
                    wrong_schema_id, store_key, document, dependencies),
-               ComponentTypeCodecError);
+               core::ProblemError);
 
   auto wrong_schema_revision = reference;
   wrong_schema_revision.schema_revision =
@@ -969,7 +1050,7 @@ TEST(ComponentTypeCodecTest, RejectsEveryOuterReferentMismatch) {
   EXPECT_THROW(resolve_and_qualify_component_type(
                    wrong_schema_revision, store_key, document,
                    dependencies),
-               ComponentTypeCodecError);
+               core::ProblemError);
 
   auto changed_document = document;
   const auto tag_offset = changed_document.find("robot-tool");
@@ -982,7 +1063,7 @@ TEST(ComponentTypeCodecTest, RejectsEveryOuterReferentMismatch) {
   EXPECT_THROW(resolve_and_qualify_component_type(
                    changed_reference, store_key, changed_document,
                    dependencies),
-               ComponentTypeCodecError);
+               core::ProblemError);
 }
 
 TEST(ComponentTypeCodecTest, RejectsUnknownRootFields) {
@@ -997,25 +1078,29 @@ TEST(ComponentTypeCodecTest, RejectsUnknownRootFields) {
   EXPECT_THROW(resolve_and_qualify_component_type(
                    component_reference(spec.type_id, document, store_key),
                    store_key, document, rich_dependencies()),
-               ClosedSchemaError);
+               core::ProblemError);
 }
 
 TEST(ComponentTypeCodecTest,
      RejectsMissingModelRoleReferencesAndInstanceBounds) {
   TypeSpec missing_model_role;
   missing_model_role.targets[0].source_model_role = "missing";
-  expect_rejection(missing_model_role, rich_dependencies(),
-                   "references a missing model role");
+  expect_problem(missing_model_role, rich_dependencies(),
+                 "command_targets[0].model_group_roles[0].model_role_id",
+                 core::ProblemKind::unknown_reference);
 
   TypeSpec dangling_interface;
   dangling_interface.interface_model_role = "missing";
-  expect_rejection(dangling_interface, rich_dependencies(),
-                   "references a missing model role");
+  expect_problem(dangling_interface, rich_dependencies(),
+                 "attachment_interfaces[0].model_role_id",
+                 core::ProblemKind::unknown_reference);
 
   TypeSpec invalid_pose;
   invalid_pose.invalid_mount_pose = true;
-  expect_rejection(invalid_pose, rich_dependencies(),
-                   "quaternion norm squared");
+  expect_problem(invalid_pose, rich_dependencies(),
+                 "model_mounts[0].child_frame_pose_in_parent_frame"
+                 ".orientation_xyzw",
+                 core::ProblemKind::out_of_range);
 
   TypeSpec too_many_tags;
   too_many_tags.tags.clear();

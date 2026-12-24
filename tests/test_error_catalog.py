@@ -90,6 +90,25 @@ def test_scanner_finds_codes_at_error_construction_sites(tmp_path: Path) -> None
     }
 
 
+def test_scanner_finds_kernel_refusals_and_catalog_constants(tmp_path: Path) -> None:
+    # `RefuseKernel("code", ...)` (execution_host_reply.hpp) and a generated
+    # constant named through its namespace (`codes::k<CamelCode>`); a constant
+    # the catalog does not hold, another namespace's `k` name and a test file
+    # are not uses.
+    _write(tmp_path, "manyforge_core/resources/error_catalog.tsv",
+           "example_constant_refused\tExample\t\t\tcode\nexample_aliased_refused\tExample\t\t\tcode\n"
+           "example_test_constant\tExample\t\t\tcode\n")
+    _write(tmp_path, "manyforge_example/src/owner.cpp",
+           'return RefuseKernel("example_kernel_refused", "no");\n'
+           "return Error(codes::kExampleConstantRefused);\n"
+           "auto c = core::error_codes::kExampleAliasedRefused;\n"
+           "auto b = catalog::kExampleBytes + codes::kExampleNotCatalogued;\n")
+    _write(tmp_path, "manyforge_example/test/test_owner.cpp",
+           "return Error(codes::kExampleTestConstant);\n")
+    assert set(checker.used_codes(tmp_path)) == {
+        "example_kernel_refused", "example_constant_refused", "example_aliased_refused"}
+
+
 def test_listed_indirect_codes_count_while_their_producer_has_them(tmp_path: Path) -> None:
     # Every listed code is seen in this repository, so it needs its row.
     used = checker.used_codes()
@@ -364,15 +383,26 @@ def test_vocabulary_entries_count_only_when_referenced(tmp_path: Path) -> None:
     }
 
 
-def test_catalog_rows_are_exactly_three_columns(tmp_path: Path) -> None:
+def test_catalog_rows_are_exactly_five_columns(tmp_path: Path) -> None:
     good = tmp_path / "good.tsv"
-    good.write_text("# header\nexample_code\tExample\tThe full text.\n", encoding="utf-8")
-    assert checker.catalog_codes(good) == {"example_code": ("Example", "The full text.")}
+    good.write_text("# header\nexample_code\tExample\tThe full text.\t\tcode\n"
+                    "example_old\tOld\tOld text.\t0.5.1\tcode\n"
+                    "preempted\tPreempted\t\t\treason\n"
+                    "example_happened\tHappened\tIt happened.\t\tevent\n", encoding="utf-8")
+    assert checker.catalog_codes(good) == {
+        "example_code": ("Example", "The full text.", "", "code"),
+        "example_old": ("Old", "Old text.", "0.5.1", "code"),
+        "preempted": ("Preempted", "", "", "reason"),
+        "example_happened": ("Happened", "It happened.", "", "event")}
     for bad in (
-        "example_code\tExample\n",
-        "example_code\t\tno compact text\n",
-        "Not_A_Code\tExample\t\n",
-        "example_code\tA\t\nexample_code\tB\t\n",
+        "example_code\tExample\t\tcode\n",
+        "example_code\tExample\t\t\n",
+        "example_code\tExample\t\t\tvalue\n",
+        "example_code\t\tno compact text\t\tcode\n",
+        "Not_A_Code\tExample\t\t\tcode\n",
+        "single\tExample\t\t\tcode\n",
+        "example_code\tA\t\t\tcode\nexample_code\tB\t\t\tcode\n",
+        "example_code\tExample\t\tyes\tcode\n",
     ):
         path = tmp_path / "bad.tsv"
         path.write_text(bad, encoding="utf-8")
@@ -382,4 +412,208 @@ def test_catalog_rows_are_exactly_three_columns(tmp_path: Path) -> None:
 
 def test_generator_refuses_colliding_cpp_names() -> None:
     with pytest.raises(SystemExit):
-        generator.render_cpp([("ab_c1", "A", ""), ("ab_c_1", "B", "")])
+        generator.render_cpp([("ab_c1", "A", "", "", "code"), ("ab_c_1", "B", "", "", "code")])
+
+
+def test_a_retired_code_keeps_its_text_and_loses_its_constant() -> None:
+    rows = [("example_live", "Live", "Live text.", "", "code"),
+            ("example_old", "Old", "Old text.", "0.5.1", "code")]
+    cpp = generator.render_cpp(rows)
+    assert "kExampleLive" in cpp and "kExampleOld" not in cpp
+    python = generator.render_python(rows, {})
+    namespace: dict = {}
+    exec(compile(python, "error_codes.py", "exec"), namespace)
+    assert namespace["EXAMPLE_LIVE"] == "example_live" and "EXAMPLE_OLD" not in namespace
+    assert namespace["ERROR_TEXT"]["example_old"] == ("Old", "Old text.")
+    assert namespace["RETIRED_CODES"] == frozenset({"example_old"})
+    assert '"example_old"' not in generator.render_http_status(rows)
+    assert "example_old: [" in generator.render_typescript(rows)
+
+
+def test_a_reason_row_has_text_but_no_constant_status_or_reasons() -> None:
+    # OD-518 S-5: a reason renders text only.
+    rows = [("example_wrapper_failed", "Wrapper", "", "", "code"),
+            ("example_reason_a", "Reason A", "Reason text.", "", "reason")]
+    assert "kExampleReasonA" not in generator.render_cpp(rows)
+    assert '"example_reason_a"' not in generator.render_http_status(rows)
+    namespace: dict = {}
+    exec(compile(generator.render_python(rows, {
+        "example_wrapper_failed": ["example_reason_a"], "example_reason_a": ["x"]}),
+        "error_codes.py", "exec"), namespace)
+    assert "EXAMPLE_REASON_A" not in namespace
+    assert namespace["ERROR_TEXT"]["example_reason_a"] == ("Reason A", "Reason text.")
+    assert namespace["REASONS"] == {"example_wrapper_failed": frozenset({"example_reason_a"})}
+    assert namespace["RUN_REFUSAL_CODES"] == generator.RUN_REFUSAL_CODES
+
+
+def _catalog(**retired: str) -> dict[str, tuple[str, str, str]]:
+    codes = ("example_wrapper_failed", "example_reason_a", "example_reason_b", "example_old")
+    return {code: ("Example", "", retired.get(code, ""), "code") for code in codes}
+
+
+def _model(reasons=("example_reason_a",), allowed=("example_reason_a",), members=None) -> dict:
+    return {"reasons": list(reasons),
+            "allowed_reasons": {"example_wrapper_failed": sorted(allowed)},
+            "members": {"example_wrapper_failed": members if members is not None else {
+                "link": {"type": "string", "enum": ["l1", "l2"], "presence": "required"}}}}
+
+
+def test_reason_tokens_and_typed_codes_need_catalog_rows() -> None:
+    assert checker.model_problems(_catalog(), _model()) == []
+    problems = checker.model_problems(_catalog(), _model(
+        reasons=("example_reason_a", "example_unrowed", "example_reason_a"),
+        allowed=("example_reason_a", "example_unlisted")))
+    assert any("'example_reason_a' is listed twice" in p for p in problems)
+    assert any("'example_unrowed' has no catalog row" in p for p in problems)
+    assert any("'example_unlisted', which ErrorReason lacks" in p for p in problems)
+
+
+def test_baseline_allows_only_appends_and_additive_details() -> None:
+    old = checker.baseline_of(_catalog(example_old="0.5.1"), _model(), "0.5.0")
+    same = checker.baseline_of(_catalog(example_old="0.5.1"), _model(), "tree")
+    assert checker.baseline_problems(old, same) == []
+    grown = checker.baseline_of(
+        {**_catalog(example_old="0.5.1"), "example_new_failed": ("New", "", "")},
+        _model(reasons=("example_reason_a", "example_reason_b"),
+               allowed=("example_reason_a", "example_reason_b"),
+               members={"link": {"type": "string", "enum": ["l1", "l2"], "presence": "required"},
+                        "count": {"type": "integer", "presence": "omittable"}}), "tree")
+    assert checker.baseline_problems(old, grown) == []
+    catalog = _catalog(example_old="0.5.1")
+    del catalog["example_reason_b"]
+    revived = {**catalog, "example_old": ("Example", "", "")}
+    for changed, expected in (
+        (checker.baseline_of(catalog, _model(), "tree"), "was deleted"),
+        (checker.baseline_of(revived, _model(), "tree"), "never reused"),
+        (checker.baseline_of(_catalog(example_old="0.5.1"),
+                             _model(reasons=("example_reason_b", "example_reason_a")), "tree"),
+         "new tokens go at the end"),
+        (checker.baseline_of(_catalog(example_old="0.5.1"), _model(allowed=()), "tree"),
+         "no longer allows"),
+        (checker.baseline_of(_catalog(example_old="0.5.1"), _model(members={}), "tree"),
+         "was removed"),
+        (checker.baseline_of(_catalog(example_old="0.5.1"), _model(members={
+            "link": {"type": "string", "enum": ["l1"], "presence": "required"}}), "tree"),
+         "a changed meaning is a new code"),
+        (checker.baseline_of(_catalog(example_old="0.5.1"), _model(members={
+            "link": {"type": "string", "enum": ["l1", "l2"], "presence": "required"},
+            "count": {"type": "integer", "presence": "required"}}), "tree"),
+         "must be omittable"),
+    ):
+        assert any(expected in p for p in checker.baseline_problems(old, changed)), expected
+
+
+def test_details_model_reads_codes_arms_and_reasons(tmp_path: Path) -> None:
+    details = tmp_path / "error_details.yaml"
+    details.write_text(
+        "reasons: [example_reason_a, example_reason_b]\n"
+        "codes:\n"
+        "  example_wrapper_failed:\n"
+        "    arm: link_bound\n"
+        "    reasons: [example_reason_b, example_reason_a]\n"
+        "  example_plain_failed: {}\n"
+        "arms:\n"
+        "  link_bound:\n"
+        "    members:\n"
+        "      link: {type: string, enum: [l1], presence: required, note: \"a note\"}\n",
+        encoding="utf-8")
+    assert checker.details_model(details) == {
+        "reasons": ["example_reason_a", "example_reason_b"],
+        "allowed_reasons": {"example_plain_failed": [],
+                            "example_wrapper_failed": ["example_reason_a", "example_reason_b"]},
+        "members": {"example_plain_failed": {},
+                    "example_wrapper_failed": {
+                        "link": {"enum": ["l1"], "presence": "required", "type": "string"}}}}
+
+
+def test_an_event_row_has_text_and_a_constant_but_no_status_or_reasons() -> None:
+    # OD-561: an event is informational; it has a constant and text, no HTTP status.
+    rows = [("example_failed", "Failed", "", "", "code"),
+            ("example_happened", "Happened", "It happened.", "", "event"),
+            ("example_gone", "Gone", "", "0.5.1", "event")]
+    cpp = generator.render_cpp(rows)
+    assert "namespace manyforge::core::event_codes" in cpp
+    assert cpp.index("kExampleHappened") > cpp.index("namespace manyforge::core::event_codes")
+    assert "kExampleGone" not in cpp
+    assert "kExampleHappened" not in cpp.split("namespace manyforge::core::event_codes")[0]
+    assert "inline constexpr EventCode kExampleHappened" in cpp  # its own type, no conversion to a code
+    assert '"example_happened"' not in generator.render_http_status(rows)
+    namespace: dict = {}
+    exec(compile(generator.render_python(rows, {}), "error_codes.py", "exec"), namespace)
+    assert namespace["EVENT_EXAMPLE_HAPPENED"] == "example_happened"
+    assert "EXAMPLE_HAPPENED" not in namespace and "EVENT_EXAMPLE_GONE" not in namespace
+    assert namespace["ERROR_TEXT"]["example_happened"] == ("Happened", "It happened.")
+    assert "example_happened: [" in generator.render_typescript(rows)
+
+
+def test_an_event_is_no_error_code_and_an_error_code_is_no_event(tmp_path: Path) -> None:
+    _write(tmp_path, "manyforge_core/resources/error_catalog.tsv",
+           "example_happened\tHappened\t\t\tevent\nexample_failed\tFailed\t\t\tcode\n")
+    # The right use of each kind: no problem (the C++ event constant is an
+    # `EventCode`; the compiler keeps it out of error parameters).
+    _write(tmp_path, "manyforge_example/src/owner.cpp",
+           "auto e = MakeError(error_codes::kExampleFailed);\n"
+           "auto v = core::event_codes::kExampleHappened.token;\n"
+           'auto h = MakeHistorianEvent("c", "example_type", "INFO", 1, w, p);\n')
+    _write(tmp_path, "manyforge_example/owner.py",
+           "from .error_codes import EVENT_EXAMPLE_HAPPENED\n"
+           "record = {'kind': EVENT_EXAMPLE_HAPPENED, 'code': EVENT_EXAMPLE_HAPPENED}\n")
+    assert checker.event_problems(checker.used_codes(tmp_path), tmp_path) == []
+    # An event token by literal at an error-construction site.
+    _write(tmp_path, "manyforge_example/src/owner.cpp", 'return Error("example_happened", "no");\n')
+    problems = checker.event_problems(checker.used_codes(tmp_path), tmp_path)
+    assert len(problems) == 1 and "'example_happened'" in problems[0]
+    # An error code by literal at an event site (C++ event type, activity kind, Python kind).
+    _write(tmp_path, "manyforge_example/src/owner.cpp",
+           'auto h = MakeHistorianEvent("c", "example_failed", "INFO", 1, w, p);\n'
+           'auto r = Record("example_failed", subject);\n')
+    _write(tmp_path, "manyforge_example/owner.py", 'record = {"kind": "example_failed"}\n')
+    problems = checker.event_problems(checker.used_codes(tmp_path), tmp_path)
+    assert len(problems) == 3 and all("'example_failed'" in p and "as an event" in p for p in problems)
+
+
+def test_an_event_row_is_no_code_of_the_details_model() -> None:
+    catalog = {"example_happened": ("E", "", "", "event"), "example_failed": ("F", "", "", "code")}
+    model = {"reasons": [], "allowed_reasons": {"example_happened": [], "example_failed": []}, "members": {}}
+    problems = checker.model_problems(catalog, model)
+    assert problems == ["event 'example_happened' is listed under `codes:` of the details model"]
+
+
+def test_problem_paths_are_no_codes_however_the_call_or_kind_is_qualified(tmp_path: Path) -> None:
+    # A literal followed by `[ns::]ProblemKind::` is a path, after any callee and
+    # after an ErrorReason argument; a code literal elsewhere still counts.
+    _write(tmp_path, "manyforge_example/src/owner.cpp",
+           'throw ExampleIntegrityError("example_path_a", core::ProblemKind::mismatch);\n'
+           'throw refused(core::ErrorReason::example_reason,\n'
+           '              "example_path_b", manyforge::core::ProblemKind::stale);\n'
+           'Fail<Error>("example_path_c", manyforge::core::ProblemKind::missing);\n'
+           'throw ExampleError("example_real_code_two");\n')
+    assert set(checker.used_codes(tmp_path)) == {"example_real_code_two"}
+
+
+def test_cpp_json_stderr_tokens_need_a_live_row(tmp_path: Path) -> None:
+    # The token first in a one-line JSON stderr diagnostic is a code or an
+    # event; a missing or retired row is refused, a format substitution and a
+    # test file are not uses.
+    _write(tmp_path, "manyforge_core/resources/error_catalog.tsv",
+           "example_stop_forced\tExample\t\t\tevent\n"
+           "example_shutdown_incomplete\tExample\t\t\tcode\n"
+           "example_retired_line\tExample\t\t0.5.0\tevent\n")
+    _write(tmp_path, "manyforge_example/src/owner.cpp",
+           'std::cerr << "{\\"code\\":\\"example_stop_forced\\",\\"step\\":\\"" << step;\n'
+           'std::fputs("{\\"code\\":\\"example_shutdown_incomplete\\"}\\n", stderr);\n'
+           'std::fprintf(stderr, "{\\"code\\":\\"example_uncatalogued_line\\"}\\n");\n'
+           'std::cerr << "{\\"code\\":\\"example_retired_line\\"}\\n";\n'
+           'std::fprintf(stderr, "{\\"code\\":\\"%s\\"}\\n", code);\n')
+    _write(tmp_path, "manyforge_example/test/test_owner.cpp",
+           'std::cerr << "{\\"code\\":\\"example_test_only_line\\"}\\n";\n')
+    problems = checker.stderr_code_problems(tmp_path)
+    assert len(problems) == 2
+    assert "'example_retired_line'" in problems[0] and "retired in 0.5.0" in problems[0]
+    assert "'example_uncatalogued_line'" in problems[1] and "missing" in problems[1]
+    # An event token on a stderr line is no error use.
+    assert "example_stop_forced" not in checker.used_codes(tmp_path)
+
+
+def test_every_cpp_json_stderr_token_of_the_repository_has_a_live_row() -> None:
+    assert checker.stderr_code_problems() == []

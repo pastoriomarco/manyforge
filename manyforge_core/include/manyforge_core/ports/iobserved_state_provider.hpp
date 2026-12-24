@@ -30,10 +30,7 @@ class IObservedStateProvider {
     if (!result.ok() || result.value().received_timestamp_ns <= now_ns) {
       return result;
     }
-    return Result<ObservedStatePublicationDTO>::Err(ErrorDTO{
-        to_string(ErrorCode::kInvalidRequest),
-        "observed state is unavailable at the requested evaluation time",
-        {{"reason", "observed_state_unavailable_at_evaluation_time"}}});
+    return Result<ObservedStatePublicationDTO>::Err(MakeError(ErrorCode::kInvalidRequest, ErrorReason::observed_state_unavailable_at_evaluation_time));
   }
 };
 

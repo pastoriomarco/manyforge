@@ -14,17 +14,17 @@
 
 #include <manyforge_xarm_control/xarm_io_component.hpp>
 
+#include <manyforge_core/types/typed_error.hpp>
+
 #include <algorithm>
 #include <cmath>
-#include <stdexcept>
-#include <thread>
 #include <utility>
 
 namespace manyforge::xarm_control {
 
 using core::ActionOutcome;
-using core::ComponentAction;
-using core::ComponentLifecycle;
+using roboplan_backend::IoCallAnswer;
+using roboplan_backend::SetOutputResult;
 
 namespace {
 
@@ -34,33 +34,21 @@ constexpr std::string_view kStreamId = "io_states";
   return static_cast<std::int64_t>(std::llround(1e9 / hz));
 }
 
-[[nodiscard]] roboplan_backend::SetOutputResult write_failed(std::string code, std::string message,
-                                               const ActionOutcome outcome =
-                                                   ActionOutcome::kFailed,
-                                               std::optional<std::string> vendor = std::nullopt) {
-  return {outcome, core::ActionError{std::move(code), std::move(message), std::move(vendor),
-                                     std::nullopt}};
-}
-
 [[nodiscard]] std::vector<roboplan_backend::IoBankSignal>
 bank_signals(const std::vector<XArmIoSignal> &signals) {
   std::vector<roboplan_backend::IoBankSignal> bank;
   for (const auto &signal : signals) {
     if (signal.pin < 0 || signal.pin > 15)
-      throw std::invalid_argument("an xArm I/O pin is a bit of a 16-bit word: " + signal.name);
+      throw core::ProblemError("signals[" + signal.name + "].pin", core::ProblemKind::out_of_range);
     bank.push_back({signal.name, signal.direction, signal.pin});
   }
   return bank;
 }
 
-[[nodiscard]] core::ActionResult action_result(const ComponentAction action,
-                                               const ActionOutcome outcome,
-                                               std::optional<core::ActionError> error = {}) {
-  core::ActionResult made;
-  made.action = action;
-  made.outcome = outcome;
-  made.error = std::move(error);
-  return made;
+[[nodiscard]] const XArmIoSettings &checked(const XArmIoSettings &settings) {
+  if (!(settings.rate_hz > 0.0) || !(settings.tgpio_monitor_frequency_hz > 0.0))
+    throw core::ProblemError("settings.rate_hz", core::ProblemKind::out_of_range);
+  return settings;
 }
 
 } // namespace
@@ -74,195 +62,146 @@ std::int64_t xarm_io_stale_after_ns(const XArmIoSettings &settings) {
   return kXArmIoStalePeriods * period_ns(settings.rate_hz);
 }
 
+roboplan_backend::IoDeviceCapabilities xarm_io_capabilities(const XArmIoSettings &settings) {
+  roboplan_backend::IoDeviceCapabilities caps;
+  caps.send_period_ns = period_ns(checked(settings).rate_hz);
+  caps.evidence = roboplan_backend::IoAppliedEvidence::kCallAnswers;
+  caps.command_numbering = false;
+  caps.exchange_time_ns = xarm_io_confirmation_bound_ns(settings);
+  caps.stale_after_ns = xarm_io_stale_after_ns(settings);
+  caps.stream_period_ns = period_ns(settings.rate_hz);
+  return caps;
+}
+
+namespace {
+
+[[nodiscard]] roboplan_backend::IoModelComponentConfig
+xarm_component_config(const XArmIoComponentConfig &config) {
+  roboplan_backend::IoModelComponentConfig made;
+  made.component_id = config.component_id;
+  made.signals = bank_signals(config.signals);
+  made.capabilities = xarm_io_capabilities(config.settings);
+  made.anomaly_reactions = config.anomaly_reactions;
+  made.anomalies = config.anomalies;
+  made.action_timeout = config.action_timeout;
+  made.pause = config.pause;
+  made.stream_id = std::string(kStreamId);
+  made.multi_output = false;
+  made.scheduler = config.scheduler;
+  made.updates = config.updates;
+  made.anomaly_records = config.anomaly_records;
+  made.anomaly_changed = config.anomaly_changed;
+  return made;
+}
+
+} // namespace
+
 XArmIoComponent::XArmIoComponent(XArmIoComponentConfig config,
                                  std::shared_ptr<const IXArmDriver> driver,
                                  std::function<bool(std::int64_t)> owner_usable,
                                  core::IClock &clock, std::function<bool()> owner_arming)
-    : config_(std::move(config)),
-      confirmation_bound_ns_(xarm_io_confirmation_bound_ns(config_.settings)),
-      driver_(std::move(driver)), owner_usable_(std::move(owner_usable)), clock_(clock),
-      owner_arming_(std::move(owner_arming)),
-      tracker_(config_.component_id, bank_signals(config_.signals),
-               xarm_io_stale_after_ns(config_.settings)) {
-  if (!driver_ || !owner_usable_) throw std::invalid_argument("the xArm I/O needs its owner");
-  if (!(config_.settings.rate_hz > 0.0) || !(config_.settings.tgpio_monitor_frequency_hz > 0.0))
-    throw std::invalid_argument("the xArm I/O stream settings must be positive");
+    : IoModelComponent(xarm_component_config(config), clock), bank_(config.bank),
+      signals_(std::move(config.signals)), driver_(std::move(driver)),
+      owner_usable_(std::move(owner_usable)), owner_arming_(std::move(owner_arming)) {
+  if (!driver_ || !owner_usable_)
+    throw core::ProblemError("xarm_io.owner", core::ProblemKind::missing);
+  for (auto &command : calls_) command.fill(-1);
 }
 
-const XArmIoSignal *XArmIoComponent::Find(const std::string &name) const {
-  const auto found = tracker_.Find(name);
-  return found ? &config_.signals[*found] : nullptr;
-}
-
-bool XArmIoComponent::OwnedLocked(const XArmIoSignal &signal) const {
-  return config_.bank == XArmIoBank::kController &&
-         signal.direction == core::IoSignalDirection::kOutput && gpio_ &&
-         gpio_->output_functions[static_cast<std::size_t>(signal.pin)] != 0;
+bool XArmIoComponent::Owned(const XArmIoSignal &signal) const {
+  return bank_ == XArmIoBank::kController &&
+         signal.direction == core::IoSignalDirection::kOutput &&
+         ((owned_.load(std::memory_order_acquire) >> signal.pin) & 1U) != 0U;
 }
 
 bool XArmIoComponent::ControllerOwned(const std::string &name) const {
-  const auto *signal = Find(name);
-  std::lock_guard lock(mutex_);
-  return signal != nullptr && OwnedLocked(*signal);
+  const auto found = model().Find(name);
+  return found && Owned(signals_[*found]);
 }
 
-std::vector<core::IoSignalUpdateDTO> XArmIoComponent::OnIoStates(const XArmIoStatesSample &sample) {
-  const bool tool = config_.bank == XArmIoBank::kTool;
-  const auto inputs = tool ? sample.tgpio_digital_inputs : sample.cgpio_digital_inputs;
-  const auto outputs = tool ? sample.tgpio_digital_outputs : sample.cgpio_digital_outputs;
-  std::lock_guard lock(mutex_);
-  return tracker_.OnSample(inputs, outputs, sample.received_at_ns, sample.received_at_ns);
+std::optional<SetOutputResult> XArmIoComponent::RefuseWrite(const std::size_t signal) const {
+  if (!Owned(signals_[signal])) return std::nullopt;
+  return SetOutputResult{ActionOutcome::kFailed, core::MakeError("io_output_controller_owned")};
 }
 
-void XArmIoComponent::OnGpioModuleStatus(const XArmGpioModuleStatus &status) {
-  std::lock_guard lock(mutex_);
-  gpio_ = status;
-}
-
-std::vector<core::SignalSample> XArmIoComponent::Samples(const std::int64_t now_ns) const {
-  std::lock_guard lock(mutex_);
-  return tracker_.Samples(now_ns);
-}
-
-core::ComponentState XArmIoComponent::State(const std::int64_t now_ns) const {
-  core::ComponentState state;
-  state.observed_at_ns = now_ns;
-  const bool owner_usable = owner_usable_(now_ns);
-  const bool owner_arming = owner_arming_ && owner_arming_();
-  std::lock_guard lock(mutex_);
-  core::ComponentStream stream{std::string(kStreamId), core::StreamFreshness::kNone, std::nullopt};
-  if (const auto &last = tracker_.LastSampleAt()) {
-    stream.freshness =
-        tracker_.Fresh(now_ns) ? core::StreamFreshness::kFresh : core::StreamFreshness::kStale;
-    stream.age_ns = now_ns - *last;
-  }
-  state.streams.push_back(stream);
-  state.lifecycle = lifecycle_;
-  const bool unknown = tracker_.AnyUnknown();
-  state.activity = writes_in_flight_ > 0 ? core::ComponentActivity::kBusy
-                   : unknown             ? core::ComponentActivity::kUnknown
-                                         : core::ComponentActivity::kIdle;
+bool XArmIoComponent::StaleIsFault(const std::int64_t now_ns) const {
   // Its own stream only while the owner is usable; otherwise the core shows
   // the member offline through its owner. The owner's arming pauses the
   // stream: no fault meanwhile (the stream still shows stale).
-  if (lifecycle_ == ComponentLifecycle::kNotPrepared || !owner_usable || owner_arming ||
-      stream.freshness == core::StreamFreshness::kFresh) {
-    stale_since_.reset();
-    return state;
-  }
-  if (!stale_since_) stale_since_ = now_ns;
-  state.lifecycle = ComponentLifecycle::kFault;
-  state.fault = core::Fault{core::FaultCode::kStreamStale,
-                            "the robot's I/O stream (xarm_io_states) stopped",
-                            true,
-                            core::FaultOperatorAction::kRecover,
-                            std::nullopt,
-                            std::nullopt,
-                            {},
-                            *stale_since_};
-  return state;
+  return owner_usable_(now_ns) && !(owner_arming_ && owner_arming_());
 }
 
-std::vector<core::Capability> XArmIoComponent::capabilities() const {
-  return {core::Capability::kIoManualWrite, core::Capability::kIoOutputReadback};
+void XArmIoComponent::OnIoStates(const XArmIoStatesSample &sample) {
+  const bool tool = bank_ == XArmIoBank::kTool;
+  roboplan_backend::IoObservation observation;
+  observation.received_at_ns = sample.received_at_ns;
+  observation.inputs = tool ? sample.tgpio_digital_inputs : sample.cgpio_digital_inputs;
+  observation.outputs = tool ? sample.tgpio_digital_outputs : sample.cgpio_digital_outputs;
+  // On the device tick: the updates, then the paced tick (one command per
+  // stream period while writes wait).
+  PostSample(observation);
 }
 
-core::ActionResult XArmIoComponent::Run(const ComponentAction action, const std::stop_token stop) {
-  if (action == ComponentAction::kPrepare || action == ComponentAction::kRecover ||
-      action == ComponentAction::kEnable) {
-    // The stream comes through the owner, whose driver may have just
-    // started: a fresh sample within the lifecycle command timeout.
-    const auto deadline = clock_.now() + config_.action_timeout.count();
-    const auto fresh = [&] {
-      std::lock_guard lock(mutex_);
-      return tracker_.Fresh(clock_.now());
-    };
-    while (!fresh() && !stop.stop_requested() && clock_.now() < deadline) {
-      if (config_.pause)
-        config_.pause();
-      else
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+void XArmIoComponent::OnGpioModuleStatus(const XArmGpioModuleStatus &status) {
+  std::uint16_t owned = 0U;
+  for (std::size_t pin = 0U; pin < status.output_functions.size(); ++pin)
+    if (status.output_functions[pin] != 0) owned |= static_cast<std::uint16_t>(1U << pin);
+  owned_.store(owned, std::memory_order_release);
+}
+
+bool XArmIoComponent::Send(const roboplan_backend::IoCommand &command) {
+  // One call per output, in group order, none waiting: the driver node
+  // serves them in arrival order (OD-490).
+  const auto slot = command.seq % roboplan_backend::kIoMaxCommandsInFlight;
+  std::array<std::uint8_t, roboplan_backend::kIoDeviceOutputs> unsent{};
+  std::size_t unsent_count = 0U;
+  bool any = false;
+  for (std::size_t nth = 0U; nth < command.count; ++nth) {
+    const auto pin = command.order[nth];
+    const bool value = ((command.values >> pin) & 1U) != 0U;
+    const auto request = driver_->SendDigitalOutput(
+        bank_, pin, value,
+        [weak = weak_from_this(), seq = command.seq, pin](const std::int32_t vendor_return) {
+          if (const auto self = weak.lock())
+            static_cast<XArmIoComponent &>(*self).OnAnswer(seq, pin, vendor_return);
+        });
+    if (!request) {
+      unsent[unsent_count++] = pin;
+      continue;
     }
+    any = true;
+    const std::lock_guard lock(calls_mutex_);
+    calls_[slot][pin] = *request;
   }
-  std::lock_guard lock(mutex_);
-  switch (action) {
-  case ComponentAction::kPrepare:
-  case ComponentAction::kRecover:
-  case ComponentAction::kEnable:
-    if (!tracker_.Fresh(clock_.now()))
-      return action_result(action, ActionOutcome::kFailed,
-                           core::ActionError{"fault_stream_stale",
-                                             "the robot's I/O stream (xarm_io_states) isn't "
-                                             "arriving",
-                                             std::nullopt, std::nullopt});
-    lifecycle_ = action == ComponentAction::kEnable ? ComponentLifecycle::kEnabled
-                                                    : ComponentLifecycle::kPrepared;
-    return action_result(action, ActionOutcome::kSucceeded);
-  case ComponentAction::kDisable:
-    if (lifecycle_ == ComponentLifecycle::kEnabled) lifecycle_ = ComponentLifecycle::kPrepared;
-    return action_result(action, ActionOutcome::kSucceeded);
-  case ComponentAction::kResetPosition:
-  case ComponentAction::kPowerOff:
-  case ComponentAction::kReboot:
-  case ComponentAction::kSimReset: break;
-  }
-  return action_result(action, ActionOutcome::kFailed,
-                       core::ActionError{"component_action_unsupported",
-                                         "the xArm I/O doesn't support this action",
-                                         std::nullopt, std::nullopt});
+  if (!any) return false;
+  for (std::size_t nth = 0U; nth < unsent_count; ++nth)
+    model().OnCallAnswer(command.seq, unsent[nth], IoCallAnswer::kNotSent);
+  return true;
 }
 
-roboplan_backend::SetOutputResult
-XArmIoComponent::SetOutput(const std::string_view name,
-                           const std::variant<bool, double> requested,
-                           const std::stop_token stop) {
-  const auto *signal = Find(std::string(name));
-  if (signal == nullptr || signal->direction != core::IoSignalDirection::kOutput)
-    return write_failed("io_signal_unknown", "'" + std::string(name) +
-                                                 "' is not an output this I/O member's model "
-                                                 "declares");
-  if (!std::holds_alternative<bool>(requested))
-    return write_failed("io_signal_type_mismatch",
-                        std::string(name) + " is a digital output; its value is true or false");
-  const bool value = std::get<bool>(requested);
+void XArmIoComponent::Ended(const roboplan_backend::IoCommandRecord &record) {
+  std::array<std::int64_t, 16> requests{};
   {
-    std::lock_guard lock(mutex_);
-    if (OwnedLocked(*signal))
-      return write_failed("io_output_controller_owned",
-                          std::string(name) + " has a controller function and is read-only");
-    if (lifecycle_ != ComponentLifecycle::kEnabled)
-      return write_failed("io_output_not_submitted",
-                          "the I/O component is not enabled; nothing was sent");
-    ++writes_in_flight_;
+    const std::lock_guard lock(calls_mutex_);
+    auto &calls = calls_[record.seq % roboplan_backend::kIoMaxCommandsInFlight];
+    requests = calls;
+    calls.fill(-1);
   }
-  const auto call = driver_->SetDigitalOutput(config_.bank, signal->pin, value,
-                                              kXArmServiceResponseTimeout, stop);
-  const auto at = clock_.now();
-  std::lock_guard lock(mutex_);
-  --writes_in_flight_;
-  const auto index = static_cast<std::size_t>(signal - config_.signals.data());
+  // An answered request is no longer pending; this drops the others.
+  for (const auto request : requests)
+    if (request >= 0) driver_->ForgetDigitalOutput(bank_, request);
+}
+
+void XArmIoComponent::OnAnswer(const std::uint16_t seq, const std::uint8_t pin,
+                               const std::int32_t vendor_return) {
   // `ret=1`: a controller error is present and the write still takes effect;
   // the error is the owner's fault.
-  if (call.outcome == XArmServiceCallOutcome::kSucceeded || call.vendor_return == 1) {
-    // Trust the controller: the reported value is the written one at once.
-    tracker_.WriteAccepted(index, value, at + confirmation_bound_ns_);
-    return {ActionOutcome::kSucceeded, std::nullopt};
-  }
-  if (call.outcome == XArmServiceCallOutcome::kNotSent)
-    return write_failed(call.reason == "xarm_service_cancelled"
-                            ? "component_action_interrupted_by_stop"
-                            : "io_output_not_submitted",
-                        "the output write was not sent (" + call.reason + ")");
-  if (call.vendor_return)
-    return write_failed("io_output_write_failed", "the robot controller refused the write",
-                        ActionOutcome::kFailed, "ret=" + std::to_string(*call.vendor_return));
-  // Sent, no answer: unknown until the stream reports, never replayed.
-  tracker_.WriteUnanswered(index, value);
-  return write_failed(XArmCallUnanswered(call.reason)
-                          ? std::string(kRobotControllerUnresponsiveCode)
-                          : std::string("component_action_interrupted_by_stop"),
-                      "the output write's outcome is unknown (" + call.reason + ")",
-                      ActionOutcome::kUnknown);
+  // The answer's ROS callback: handed to the device tick (OD-498 (h)).
+  const bool applied = vendor_return == 0 || vendor_return == 1;
+  const bool unknown = vendor_return == 3 || vendor_return == 8;
+  const auto answer = applied ? IoCallAnswer::kApplied
+                              : unknown ? IoCallAnswer::kUnknown : IoCallAnswer::kRefused;
+  PostAnswer(seq, pin, answer, vendor_return);
 }
 
 } // namespace manyforge::xarm_control

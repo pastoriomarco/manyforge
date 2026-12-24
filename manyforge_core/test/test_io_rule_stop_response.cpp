@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <manyforge_core/io_rule_stop_response.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::core {
 namespace {
@@ -39,6 +40,35 @@ TEST(IoRuleStopResponse, DeclarationSelectionRejectsDuplicateAndUnqualifiedMetad
   rows = qualified_rows();
   rows[0].command_kind = StopContainmentCommandKind::kRegistered;
   EXPECT_FALSE(ResolveIoRuleStopEntryIndex(rows, {}).ok());
+}
+
+// A chain offers an I/O-rule Stop only when the entry rule accepts one of its
+// stages; the refusal is the default entry's own typed reason.
+TEST(IoRuleStopResponse, ChainHasEntryFollowsTheEntryRule) {
+  EXPECT_TRUE(CheckIoRuleStopChainHasEntry(qualified_rows()).ok());
+  const IoRuleStopEntryRowDTO logical_cancel{
+      StopEscalationStageId("gripper_logical_cancel"), StopEscalationStageKind::kNominal,
+      StopContainmentCommandKind::kLogicalCancel, StopActionClass::kControlled};
+  // Pneumatic gripper (manyforge.gripper_logical_cancellation): no entry, no floor.
+  const std::vector<IoRuleStopEntryRowDTO> pneumatic{logical_cancel};
+  const auto refused = CheckIoRuleStopChainHasEntry(pneumatic);
+  ASSERT_FALSE(refused.ok());
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::io_rule_stop_entry_not_qualified));
+  // Positional gripper (manyforge.gripper_position_cancellation): the default
+  // entry is refused, the explicit software_hard floor is an eligible entry.
+  const std::vector<IoRuleStopEntryRowDTO> positional{
+      logical_cancel,
+      {StopEscalationStageId("software_hard"), StopEscalationStageKind::kSoftwareHard,
+       StopContainmentCommandKind::kRegistered, StopActionClass::kSoftwareHard}};
+  EXPECT_FALSE(ResolveIoRuleStopEntryIndex(positional, {}).ok());
+  EXPECT_TRUE(CheckIoRuleStopChainHasEntry(positional).ok());
+  // A controlled entry without a reachable floor offers nothing.
+  auto no_floor = qualified_rows();
+  no_floor.pop_back();
+  const auto floorless = CheckIoRuleStopChainHasEntry(no_floor);
+  ASSERT_FALSE(floorless.ok());
+  EXPECT_TRUE(
+      HasReason(floorless.error(), ErrorReason::io_rule_stop_entry_skips_software_floor));
 }
 
 TEST(IoRuleStopResponse, SuccessThresholdIsQualifiedBetweenEntryAndSoftwareFloor) {
@@ -85,7 +115,7 @@ TEST(IoRuleStopResponse, SelectedModeKeepsSettingsAndOnlyConfiguredLowerFallback
                                  {"joint_2", AngularJerkDTO{9.0}}};
 
   const auto hold = SelectIoRuleStopProfile(defaults, MotionInterruptStopMode::kSpringBackHold);
-  ASSERT_TRUE(hold.ok()) << hold.error().message;
+  ASSERT_TRUE(hold.ok()) << ErrorJson(hold.error());
   EXPECT_EQ(hold.value().stop_mode, MotionInterruptStopMode::kSpringBackHold);
   EXPECT_EQ(hold.value().fallback_stop_modes,
             (std::vector{MotionInterruptStopMode::kSpringBackFast}));
@@ -100,7 +130,7 @@ TEST(IoRuleStopResponse, SelectedModeKeepsSettingsAndOnlyConfiguredLowerFallback
   EXPECT_EQ(hold.value().diagnostics, defaults.diagnostics);
 
   const auto fast = SelectIoRuleStopProfile(defaults, MotionInterruptStopMode::kSpringBackFast);
-  ASSERT_TRUE(fast.ok()) << fast.error().message;
+  ASSERT_TRUE(fast.ok()) << ErrorJson(fast.error());
   EXPECT_EQ(fast.value().stop_mode, MotionInterruptStopMode::kSpringBackFast);
   EXPECT_TRUE(fast.value().fallback_stop_modes.empty());
 }
@@ -121,7 +151,7 @@ TEST(IoRuleStopResponse, SelectedHardUsesRetainedSettleLimitsAndClearsControlled
 
   const auto selected =
       SelectIoRuleStopProfile(defaults, MotionInterruptStopMode::kHardDeceleration);
-  ASSERT_TRUE(selected.ok()) << selected.error().message;
+  ASSERT_TRUE(selected.ok()) << ErrorJson(selected.error());
   EXPECT_EQ(selected.value().stop_mode, MotionInterruptStopMode::kHardDeceleration);
   EXPECT_FALSE(selected.value().deceleration_time_s);
   EXPECT_FALSE(selected.value().max_stop_time_s);
@@ -143,11 +173,12 @@ TEST(IoRuleStopResponse, SelectedControlledModeNeedsControlledDeploymentParamete
       std::map<std::string, CoordinateVelocityDTO>{{"joint_1", AngularVelocityDTO{0.02}}};
   const auto unavailable = SelectIoRuleStopProfile(hard, MotionInterruptStopMode::kSoftOnPath);
   ASSERT_FALSE(unavailable.ok());
-  EXPECT_EQ(unavailable.error().details.at("reason"), "io_rule_stop_mode_parameters_unavailable");
+  EXPECT_TRUE(
+      HasReason(unavailable.error(), ErrorReason::io_rule_stop_mode_parameters_unavailable));
 
   const auto invalid = SelectIoRuleStopProfile(hard, static_cast<MotionInterruptStopMode>(255));
   ASSERT_FALSE(invalid.ok());
-  EXPECT_EQ(invalid.error().details.at("reason"), "io_rule_stop_mode_invalid");
+  EXPECT_TRUE(HasReason(invalid.error(), ErrorReason::io_rule_stop_mode_invalid));
 }
 }  // namespace
 }  // namespace manyforge::core

@@ -2,6 +2,8 @@
 // viewport. Values that also exist in tokens.css are listed in
 // CSS_SHARED_TOKENS; tokens.test.ts keeps the two files equal.
 
+import type { ProgramNodeStatus } from '../types/api';
+
 /**
  * ``stopping``: a Stop is ending its work (motion, gripper); it shows
  * ``held`` once stopped (the robot's Stopping, in the held colour).
@@ -9,14 +11,7 @@
  * ``interrupted``: a cancellable node stopped by a Program Stop, Reset or
  * cancel while it ran; not a failure. A Halt freezes it and interrupts nothing.
  */
-export type ProgramExecutionStatus =
-  | 'idle'
-  | 'running'
-  | 'stopping'
-  | 'held'
-  | 'success'
-  | 'failure'
-  | 'interrupted';
+export type ProgramExecutionStatus = ProgramNodeStatus;
 
 /** Execution status on Program canvas node borders and the edges into them. */
 export const STATUS_COLORS: Record<ProgramExecutionStatus, string> = {
@@ -27,6 +22,7 @@ export const STATUS_COLORS: Record<ProgramExecutionStatus, string> = {
   success: '#65c59b',
   failure: '#d86f66',
   interrupted: '#d0894a',
+  suspended: '#9b91c3',
 };
 
 /** Node availability that is shown (executable nodes show no symbol). */
@@ -52,6 +48,7 @@ export const CATEGORY_FAMILIES: Readonly<Record<string, ProgramCategoryFamily>> 
   model: 'world',
   geometry: 'world',
   simulation: 'world',
+  perception: 'world',
   logic: 'logic',
   io: 'logic',
   assistant: 'logic',
@@ -107,6 +104,8 @@ export const VIEWPORT_COLORS = {
   /** Silhouette drawn by the viewer's optional object outline. */
   outline: '#b8c7d4',
   pointCloudVertexTint: '#ffffff',
+  /** Occupied voxels of the occupancy map. */
+  occupancyVoxel: '#ff9f43',
 } as const;
 
 /** CSS custom properties that must hold the same values (tokens.test.ts). */
@@ -118,6 +117,7 @@ export const CSS_SHARED_TOKENS: Readonly<Record<string, string>> = {
   '--mf-status-success': STATUS_COLORS.success,
   '--mf-status-failure': STATUS_COLORS.failure,
   '--mf-status-interrupted': STATUS_COLORS.interrupted,
+  '--mf-status-suspended': STATUS_COLORS.suspended,
   '--mf-availability-configuration-required': AVAILABILITY_COLORS.configuration_required,
   '--mf-availability-unavailable': AVAILABILITY_COLORS.unavailable,
   '--mf-category-execution-control': CATEGORY_FAMILY_COLORS.execution_control,

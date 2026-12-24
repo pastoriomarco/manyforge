@@ -2,13 +2,13 @@
 
 #include <cstdint>
 #include <manyforge_component_manager/manager_apply_journal.hpp>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_component_manager/runtime_convergence.hpp>
 #include <manyforge_core/ports/iactive_bundle_publication_store.hpp>
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,9 +18,9 @@ namespace manyforge::component_manager {
 inline constexpr std::uint64_t kManagerRuntimeMaximumPresenceAgeNs =
     5'000'000'000ULL;
 
-class ManagerRuntimeConvergenceCoordinatorError : public std::runtime_error {
+class ManagerRuntimeConvergenceCoordinatorError : public ManagerProblemError {
 public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 /// Fail-closed result for an exact managed-process Ensure whose effect may
@@ -31,8 +31,11 @@ public:
 class ManagerRuntimeProcessEffectUncertainError final
     : public ManagerRuntimeConvergenceCoordinatorError {
 public:
+  /// `cause`: the failure that left the process effect unknown, if typed.
   ManagerRuntimeProcessEffectUncertainError(
-      std::string detail, RuntimeUnitConvergenceQueryDTO recovery_query);
+      std::string path, core::ProblemKind kind,
+      RuntimeUnitConvergenceQueryDTO recovery_query,
+      std::optional<core::ErrorDTO> cause = std::nullopt);
 
   [[nodiscard]] const RuntimeUnitConvergenceQueryDTO &
   recovery_query() const noexcept;
@@ -100,8 +103,7 @@ public:
           &artifact_source,
       IRuntimeUnitProcessPort &process_port,
       IRuntimeUnitProgressPort &progress_port, std::string operating_system,
-      std::string shell_contract, RuntimeObservationReducer::Clock clock_ns,
-      RuntimePreStartGuard pre_start_guard = {});
+      std::string shell_contract, RuntimeObservationReducer::Clock clock_ns);
   ManagerApplyRuntimeConvergenceCoordinator(
       SqliteManagerApplyJournal &apply_journal,
       const manyforge::core::IActiveBundlePublicationReader &publication_reader,
@@ -110,8 +112,7 @@ public:
       IRuntimeUnitProcessPort &process_port,
       IRuntimeUnitProgressPort &progress_port, std::string operating_system,
       std::vector<std::string> launch_environment_contracts,
-      RuntimeObservationReducer::Clock clock_ns,
-      RuntimePreStartGuard pre_start_guard = {});
+      RuntimeObservationReducer::Clock clock_ns);
 
   [[nodiscard]] ManagerApplyRuntimeConvergenceResult
   ConvergeOrRecover(const ManagerApplyIntentDTO &apply_intent,
@@ -135,17 +136,7 @@ private:
   std::string operating_system_;
   std::vector<std::string> launch_environment_contracts_;
   RuntimeObservationReducer::Clock clock_ns_;
-  RuntimePreStartGuard pre_start_guard_;
   std::mutex operation_mutex_;
-  // Under `operation_mutex_` (OD-295 (1)(a)): the progress request mark
-  // taken at the current Apply's first convergence. Its convergence counts
-  // only reports answering a later request, never one sent before the Apply.
-  struct ApplyProgressMark final {
-    manyforge::core::ApplyId apply_id;
-    manyforge::core::ApplyGeneration apply_generation;
-    std::uint64_t mark{};
-  };
-  std::optional<ApplyProgressMark> apply_progress_mark_;
 };
 
 } // namespace manyforge::component_manager

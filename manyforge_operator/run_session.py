@@ -10,9 +10,10 @@ may hold. The caller holds the root directory's flock for the whole start.
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fcntl
+import ipaddress
 import json
 import math
 import os
@@ -23,8 +24,12 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import time
 from typing import Callable, Mapping
+import unicodedata
 import uuid
+
+from manyforge_headless_api.error_render import cut_to_ceiling, render_token
 
 # v3: the marker carries the run's application end and the Manager's exit;
 # the selection, which holds a marker, follows it.
@@ -34,16 +39,25 @@ SELECTION_SCHEMA = "manyforge.workbench_session_selection.v3"
 # (contract 1.7 "Session report", 1.14; BS 4.4). v3: three journal families;
 # the Scene is held in memory and leaves no journal. v4: v3, the run's
 # application end and the older marker format of a session archived at an
-# upgrade. Headless still files a pending v3 or v2 report as recorded.
-REPORT_SCHEMA = "manyforge.workbench_previous_session.v4"
+# upgrade. v5: v4 without the `program_cycle` family (OD-498 (b): the Program
+# engine keeps no journal; the Kernel journal records its effects). Headless
+# still files a pending v4, v3 or v2 report as recorded.
+REPORT_SCHEMA = "manyforge.workbench_previous_session.v5"
 # Any other marker format: a session of an older build, found after an upgrade.
 OLDER_MARKER_SCHEMA = re.compile(r"manyforge\.workbench_session\.v[0-9]{1,4}")
 # Written once by the Manager at the end of its stop sequence:
 # <manager-run-root>/application-end.json, below current/.
-APPLICATION_END_SCHEMA = "manyforge.application_end.v1"
+APPLICATION_END_SCHEMA = "manyforge.application_end.v2"
+# The previous build's record (no ``history_delivery``), read after an upgrade.
+_APPLICATION_END_V1_SCHEMA = "manyforge.application_end.v1"
+_HISTORY_DELIVERY_CAUSES = frozenset({"peer_exit", "chain_break", "writer_loss", "forced",
+                                      "host_final_export_failed"})
 APPLICATION_END_RELATIVE_PATH = Path("manager-run/application-end.json")
-_APPLICATION_ENDED_BY = frozenset({"process_exit", "stop_signal", "shutdown_runtime", "manager_failure"})
-JOURNAL_FAMILIES = ("program_cycle", "manager", "kernel_operation")
+_APPLICATION_ENDED_BY = frozenset(
+    {"process_exit", "stop_signal", "shutdown_runtime", "manager_failure", "execution_host_stream_lost",
+     "urgent_link_lost"}
+)
+JOURNAL_FAMILIES = ("manager", "kernel_operation")
 MAXIMUM_REPORTED_OPERATIONS = 64
 _TERMINAL_OPERATION_STATES = (
     "completed", "stopped", "failed", "interrupted", "intervention_required", "cancelled_pre_dispatch",
@@ -71,10 +85,15 @@ def _safe_path(path: Path, root: Path | None = None) -> Path:
     return path
 
 
-def _check_root_identity(root: Path, root_fd: int) -> None:
+def _check_root_identity(root: Path, root_fd: int | None = None, *,
+                         expected_identity: tuple[int, int] | None = None) -> None:
     path_row = root.stat(follow_symlinks=False)
-    held_row = os.fstat(root_fd)
-    if (path_row.st_dev, path_row.st_ino) != (held_row.st_dev, held_row.st_ino):
+    actual = (path_row.st_dev, path_row.st_ino)
+    if root_fd is not None:
+        held_row = os.fstat(root_fd)
+        if actual != (held_row.st_dev, held_row.st_ino):
+            raise ValueError("selected state root changed during session selection")
+    if expected_identity is not None and actual != expected_identity:
         raise ValueError("selected state root changed during session selection")
 
 
@@ -140,28 +159,92 @@ def _optional_int(value: object) -> bool:
     return value is None or type(value) is int
 
 
-def _application_end_value(value: object) -> bool:
-    """True for a ``manyforge.application_end.v1`` value."""
+def _optional_count(value: object) -> bool:
+    return value is None or (type(value) is int and value >= 0)
+
+
+def _history_delivery_value(value: object) -> bool:
+    """The stop's History delivery failure (its first typed cause), or None."""
+    if value is None:
+        return True
     if (not isinstance(value, dict)
-            or set(value) != {"schema_version", "ended_by", "process", "ended_at_wall"}
-            or value["schema_version"] != APPLICATION_END_SCHEMA
+            or set(value) != {"cause", "role", "error", "position", "expected_predecessor",
+                              "received_predecessor", "forced_step"}
+            or value["cause"] not in _HISTORY_DELIVERY_CAUSES
+            or not all(_optional_count(value[name])
+                       for name in ("position", "expected_predecessor", "received_predecessor"))):
+        return False
+    role, error, step = value["role"], value["error"], value["forced_step"]
+    return ((role is None or (isinstance(role, str) and 1 <= len(role) <= 64))
+            and (error is None or (isinstance(error, dict) and isinstance(error.get("code"), str)))
+            and (step is None or (isinstance(step, str) and 1 <= len(step) <= 64)))
+
+
+def _application_end_value(value: object) -> bool:
+    """True for a ``manyforge.application_end.v2`` (or the previous build's v1) value."""
+    if not isinstance(value, dict):
+        return False
+    members = {"schema_version", "ended_by", "process", "ended_at_wall"}
+    if value.get("schema_version") == APPLICATION_END_SCHEMA:
+        members.add("history_delivery")
+    elif value.get("schema_version") != _APPLICATION_END_V1_SCHEMA:
+        return False
+    if (set(value) != members
+            or ("history_delivery" in value and not _history_delivery_value(value["history_delivery"]))
             or value["ended_by"] not in _APPLICATION_ENDED_BY
             or not isinstance(value["ended_at_wall"], str)
             or len(value["ended_at_wall"]) > 64
             or not value["ended_at_wall"].endswith("Z")
             or datetime.fromisoformat(value["ended_at_wall"]).utcoffset() is None):
         return False
+    # A process exit names its process; a lost host event stream may name the
+    # execution host's exit its stop reaped (OD-518); every other end names none.
     process = value["process"]
     if process is None:
         return value["ended_by"] != "process_exit"
-    return (value["ended_by"] == "process_exit"
+    stream_lost = value["ended_by"] == "execution_host_stream_lost"
+    return ((value["ended_by"] == "process_exit" or stream_lost)
             and isinstance(process, dict)
             and set(process) == {"role", "pid", "exit_status", "signal", "core_dumped"}
             and isinstance(process["role"], str) and 1 <= len(process["role"]) <= 64
+            and (not stream_lost or process["role"] == "execution_host")
             and type(process["pid"]) is int and process["pid"] > 0
             and _optional_int(process["exit_status"]) and _optional_int(process["signal"])
             and (process["exit_status"] is None) != (process["signal"] is None)
             and type(process["core_dumped"]) is bool)
+
+
+def _utc_ns(text: str) -> str:
+    """UTC nanoseconds since the epoch of a marker file's ISO-8601 time (with
+    its offset; the files keep text). The report carries it as a decimal
+    string, as every int64 above the I-JSON safe range is written."""
+    delta = datetime.fromisoformat(text) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return str((delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1000)
+
+
+def _read_pending_report(path: Path) -> dict:
+    """A pending report file; one written by a 0.4.x launcher (ISO text in
+    ``started_at_wall``, ``reported_at_wall`` and ``application_end.ended_at_wall``)
+    is converted to the integer members once and rewritten."""
+    value = _read(path)
+    if "reported_at_wall" in value:
+        end = value.get("application_end")
+        value = {**{name: member for name, member in value.items()
+                    if name not in ("started_at_wall", "reported_at_wall")},
+                 "started_at_utc_ns": None if value["started_at_wall"] is None else _utc_ns(value["started_at_wall"]),
+                 "reported_at_utc_ns": _utc_ns(value["reported_at_wall"]),
+                 "application_end": _reported_application_end(end)}
+        _write(path, value)
+    return value
+
+
+def _reported_application_end(value: dict | None) -> dict | None:
+    """The application end as the report carries it: ``ended_at_utc_ns`` decimal-string
+    nanoseconds in place of the file's ``ended_at_wall`` text."""
+    if value is None:
+        return None
+    return {**{name: member for name, member in value.items() if name != "ended_at_wall"},
+            "ended_at_utc_ns": _utc_ns(value["ended_at_wall"])}
 
 
 def application_end(folder: Path) -> dict | None:
@@ -178,13 +261,75 @@ def _manager_exit_value(value: object) -> bool:
             and _optional_int(value["exit_status"]) and _optional_int(value["signal"]))
 
 
+# The launcher's own facts, in the marker and the report only when there are
+# any: why it could not start the application, the files it removed for room.
+_LAUNCHER_FACTS = frozenset({"launch_failure", "removed_files"})
+_MAXIMUM_NAMED_FILES = 64
+
+
+def launch_failure(code: str, text: str) -> dict:
+    """Why the launcher could not start (or keep) the application."""
+    kept = cut_to_ceiling(text)
+    return {"code": code, **({"external_text": {"text": kept.text, "cut": kept.cut}} if kept.text else {})}
+
+
+class RemovedFiles:
+    """What the launcher removed for room, until the session's report takes it:
+    the first names, how many in all, and the last pass's warning."""
+
+    def __init__(self) -> None:
+        self.items: list[str] = []
+        self.count = 0
+        self.warning: str | None = None
+
+    def add(self, deleted: tuple[str, ...], warning: str | None) -> None:
+        self.items.extend(deleted[:_MAXIMUM_NAMED_FILES - len(self.items)])
+        self.count += len(deleted)
+        self.warning = warning or self.warning
+
+    def value(self, earlier: object = None) -> dict | None:
+        """These after ``earlier`` ones; None when there is nothing to say."""
+        before = earlier if _removed_files_value(earlier) else {"items": [], "count": 0}
+        count = before["count"] + self.count
+        warning = self.warning or before.get("warning")
+        if not count and not warning:
+            return None
+        items = [_launcher_text(item) for item in (before["items"] + self.items)[:_MAXIMUM_NAMED_FILES]]
+        return {"items": items, "count": count, **({"warning": _launcher_text(warning)} if warning else {})}
+
+
+def _launcher_text(text: str) -> str:
+    # Names are paths below the root; the report's bound is 1 KiB a text.
+    return unicodedata.normalize("NFC", text).encode("utf-8", "replace")[:512].decode("utf-8", "ignore")
+
+
+def _launcher_text_value(value: object) -> bool:
+    return isinstance(value, str) and 0 < len(value.encode("utf-8", "replace")) <= 1024
+
+
+def _removed_files_value(value: object) -> bool:
+    return (isinstance(value, dict) and set(value) - {"warning"} == {"items", "count"}
+            and isinstance(value["items"], list) and len(value["items"]) <= _MAXIMUM_NAMED_FILES
+            and all(_launcher_text_value(item) for item in value["items"])
+            and type(value["count"]) is int and value["count"] >= len(value["items"])
+            and ("warning" not in value or _launcher_text_value(value["warning"])))
+
+
+def _launch_failure_value(value: object) -> bool:
+    return (isinstance(value, dict) and set(value) - {"external_text"} == {"code"}
+            and _launcher_text_value(value["code"])
+            and ("external_text" not in value or isinstance(value["external_text"], dict)))
+
+
 def _marker(folder: Path) -> dict | None:
     try:
         marker = _read(folder / "session.json")
-        if (set(marker) != {"schema_version", "session_id", "started_at_wall", "disposition", "shutdown", "effects", "launcher_claimed", "previous_session", "process_boundary", "application_end", "manager_exit"}
+        if (set(marker) - _LAUNCHER_FACTS != {"schema_version", "session_id", "started_at_wall", "disposition", "shutdown", "effects", "launcher_claimed", "previous_session", "process_boundary", "application_end", "manager_exit"}
                 or marker.get("schema_version") != MARKER_SCHEMA
                 or (marker["application_end"] is not None and not _application_end_value(marker["application_end"]))
                 or (marker["manager_exit"] is not None and not _manager_exit_value(marker["manager_exit"]))
+                or ("launch_failure" in marker and not _launch_failure_value(marker["launch_failure"]))
+                or ("removed_files" in marker and not _removed_files_value(marker["removed_files"]))
                 or not _ID.fullmatch(str(marker.get("session_id", "")))
                 or marker.get("disposition") not in {"started", "stopped"}
                 or marker.get("shutdown") not in {"unknown", "clean"}
@@ -263,7 +408,6 @@ def _readonly_database(path: Path) -> sqlite3.Connection:
 # The metadata table holding each writer's `records_lost` mark: records of
 # that start were not written. Files of older versions have no such column.
 _RECORDS_LOST_TABLES = {
-    "program-cycle.sqlite3": "program_cycle_metadata",
     "manager/manager-bootstrap-journal.sqlite3": "bootstrap_journal_metadata",
     "manager/manager-apply-journal.sqlite3": "apply_journal_metadata",
     "manager/active-bundle-publication.sqlite3": "publication_store_metadata",
@@ -277,22 +421,14 @@ def _effect_observations(folder: Path) -> tuple[str, list[str], list[str], list[
 
     Unknown formats
     and missing/native-WAL evidence remain unknown, independently of shutdown.
-    The schema version is the journal's own metadata (user_version, or the
-    Program metadata row); it is read, not pinned, except that a Program
-    journal older than schema 13 (the C++ Program engine's) is an unknown
-    format. A predicate that does not
+    The schema version is the journal's own metadata (user_version); it is
+    read, not pinned. A predicate that does not
     fit the journal's layout fails and leaves that family unknown. A family
     whose writer marked a file `records_lost` is incomplete: unknown, and its
     unfinished items are not reported as unresolved.
     """
     unknown, unresolved, incomplete = [], [], []
     sources = [
-        # Program journal schema 13 (the C++ Program engine): a cycle is
-        # unresolved by its state, its run, its claim or an in-flight command.
-        ("program_cycle", "program-cycle.sqlite3", None, [
-            "SELECT 1 FROM program_cycle WHERE state != 'idle_after_reset' OR program_run_id IS NOT NULL OR claim_json IS NOT NULL LIMIT 1",
-            "SELECT 1 FROM program_cycle_inflight_commands LIMIT 1",
-        ], []),
         # Journal schema 22: no disposition, reconciliation or Stop
         # surveillance columns. An unfinished Stop is an accepted Stop event
         # with no completion row whose ring record was not yet overwritten
@@ -324,13 +460,6 @@ def _effect_observations(folder: Path) -> tuple[str, list[str], list[str], list[
                     raise ValueError("journal references unknown")
                 if application is not None and (database.execute("PRAGMA application_id").fetchone() != (application,) or database.execute("PRAGMA user_version").fetchone()[0] < 1):
                     raise ValueError("unformatted journal schema")
-                if family == "program_cycle":
-                    # Schema 12 and older (the removed Python runner's) is
-                    # an unknown format, like an unformatted one.
-                    if database.execute("SELECT 1 FROM program_cycle_metadata WHERE singleton=1 AND schema_version >= 13").fetchone() is None:
-                        raise ValueError("unknown Program journal schema")
-                    if database.execute("SELECT singleton FROM program_cycle").fetchall() != [(1,)]:
-                        raise ValueError("Program owner row absent or invalid")
                 for query in queries:
                     if database.execute(query).fetchone() is not None:
                         unresolved.append(family)
@@ -404,7 +533,20 @@ def _unfinished_operations(root: Path, folder: Path) -> tuple[list[int], int, st
     return [int(row[0]) for row in rows], int(count), starts[0][0]
 
 
-def _report(root: Path, identity: str, marker: dict | None) -> dict:
+def _launcher_facts(marker: dict | None, removed: RemovedFiles | None) -> dict:
+    """The report's launcher members: how the Manager itself ended, why the
+    start failed, the files removed during that session and since."""
+    marker = marker or {}
+    exited = marker.get("manager_exit")
+    facts = {
+        "manager_exit": exited if exited and any(value is not None for value in exited.values()) else None,
+        "launch_failure": marker.get("launch_failure"),
+        "removed_files": (removed or RemovedFiles()).value(marker.get("removed_files")),
+    }
+    return {name: value for name, value in facts.items() if value is not None}
+
+
+def _report(root: Path, identity: str, marker: dict | None, removed: RemovedFiles | None = None) -> dict:
     shutdown = "clean" if marker and marker.get("disposition") == "stopped" and marker.get("shutdown") == "clean" else "unknown"
     source = _safe_path(root / "previous-runs" / identity, root)
     if not source.exists():
@@ -447,30 +589,35 @@ def _report(root: Path, identity: str, marker: dict | None) -> dict:
         "application_start_id": None if operations is None else operations[2],
         # How the application ended, as the Manager recorded it (null when it
         # wrote no record: it failed internally or was killed).
-        "application_end": application_end(source),
+        "application_end": _reported_application_end(application_end(source)),
         # The marker format of an older build's session archived at an
         # upgrade (null otherwise).
         "archived_older_marker": older,
         # The previous session's start (null when its marker is unreadable),
         # at which History files this report, and when this report was written.
-        "started_at_wall": marker["started_at_wall"] if marker is not None else None,
-        "reported_at_wall": datetime.now(timezone.utc).isoformat(),
+        "started_at_utc_ns": _utc_ns(marker["started_at_wall"]) if marker is not None else None,
+        "reported_at_utc_ns": str(time.time_ns()),
     }
+    facts = _launcher_facts(marker, removed)
     reports = _directory(root, "session-reports")
     completed = reports / (identity + ".json")
     pending = _directory(reports, "pending") / (identity + ".json")
     existing = completed if completed.exists() or completed.is_symlink() else pending
     if existing.exists() or existing.is_symlink():
-        recorded = _read(existing)
+        recorded = _read_pending_report(existing) if existing == pending else _read(existing)
         # The report time is when the report was first written.
-        value["reported_at_wall"] = recorded.get("reported_at_wall")
+        value["reported_at_utc_ns"] = recorded.get("reported_at_utc_ns")
         # An interrupted selection can contain the exact old report text.
         # Keep that report byte-for-byte so the durable selection still matches.
         legacy = dict(value, message=legacy_message)
-        if recorded != value and recorded != legacy:
+        # The launcher's members stay as first written: files removed since
+        # then, or a report of a launcher without them, are no conflict.
+        archived = {name: member for name, member in recorded.items() if name not in (*_LAUNCHER_FACTS, "manager_exit")}
+        if archived != value and archived != legacy:
             raise ValueError("recorded previous-session report conflicts with its archive; preserved")
         value = recorded
     else:
+        value.update(facts)
         _write(pending, value)
     return value
 
@@ -533,17 +680,24 @@ def _finish_selection(root: Path, plan: dict) -> dict:
 
 def prepare_session(root: Path, session_id: str, *, lock_fd: int,
                     stable_entries: frozenset[str],
-                    process_boundary: dict | None = None) -> dict:
+                    process_boundary: dict | None = None,
+                    locked_identity: tuple[int, int] | None = None,
+                    removed: RemovedFiles | None = None) -> dict:
     """Select a fresh, empty current before any owner starts.
 
     ``stable_entries`` names the root's own kept entries besides the session
-    entries; any other entry is preserved and refused.
+    entries; any other entry is preserved and refused. When ``locked_identity``
+    is given, the host launcher holds the root flock on that ``(st_dev, st_ino)``
+    and this helper verifies the identity without taking a second lock.
+    ``removed``: what was removed for room just before; the previous session's
+    report names it.
     """
     if not _ID.fullmatch(session_id):
         raise ValueError("invalid session identity")
     root = _safe_path(root)
-    _check_root_identity(root, lock_fd)
-    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    _check_root_identity(root, lock_fd, expected_identity=locked_identity)
+    if locked_identity is None:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     selected_archive = _safe_path(root / "previous-runs" / session_id, root)
     if selected_archive.exists() or selected_archive.is_symlink():
         raise ValueError("session identity already names a previous session; preserved")
@@ -563,7 +717,7 @@ def prepare_session(root: Path, session_id: str, *, lock_fd: int,
         previous = _directory(root, "previous-runs")
         if (previous / archive_id).exists() or (previous / archive_id).is_symlink():
             raise ValueError("previous session archive already exists; preserved")
-        report = _report(root, archive_id, marker)
+        report = _report(root, archive_id, marker, removed)
     marker = {"schema_version": MARKER_SCHEMA, "session_id": session_id,
               "started_at_wall": datetime.now(timezone.utc).isoformat(),
               "disposition": "started", "shutdown": "unknown", "effects": "unknown",
@@ -585,12 +739,15 @@ def claim_selected(root: Path, marker: dict) -> dict:
 
 
 def record_stopped(root: Path, lock_fd: int, marker: dict, *, verified: bool,
-                   manager_returncode: int | None) -> None:
+                   manager_returncode: int | None, failure: dict | None = None,
+                   removed: RemovedFiles | None = None) -> None:
     """Close the session marker after every application process exited.
 
     ``manager_returncode`` is the Manager's ``Popen.returncode`` (negative:
     the signal that ended it; None: it did not run or was not reaped). The
-    marker also takes the application end the Manager wrote, if any.
+    marker also takes the application end the Manager wrote, if any,
+    ``failure`` (:func:`launch_failure`) and the files ``removed`` while
+    running, for the next start's report.
     """
     _check_root_identity(root, lock_fd)
     signaled = manager_returncode is not None and manager_returncode < 0
@@ -599,6 +756,11 @@ def record_stopped(root: Path, lock_fd: int, marker: dict, *, verified: bool,
                    application_end=application_end(root / "current"),
                    manager_exit={"exit_status": None if signaled else manager_returncode,
                                  "signal": -manager_returncode if signaled else None})
+    files = removed.value() if removed is not None else None
+    if failure is not None:
+        stopped["launch_failure"] = failure
+    if files is not None:
+        stopped["removed_files"] = files
     _write(root / "current/session.json", stopped)
 
 
@@ -952,10 +1114,10 @@ def _prune_previous_bytes(root, root_fd, archives, retained_archives, finalized,
     return tuple(deleted), None
 
 
-# Disk limits (OD-215). ManyForge's own files take at most a share of the
-# disk, and a part of the disk always stays free. The floor below which
-# ManyForge does not start (and the Headless API stops operation) is that
-# part plus the machine's own minimum. Both launchers prune and check through
+# Disk limits (OD-215, OD-593). Each writer keeps a fixed byte budget, and a
+# part of the disk always stays free. The floor below which ManyForge does
+# not start (and the Headless API stops operation) is that part plus the
+# machine's own minimum. Both launchers prune and check through
 # the functions below.
 DISK_SPACE_BELOW_FLOOR = "disk_space_below_floor"
 # The Headless API's disk check leaves its stop at the floor plus this margin.
@@ -969,8 +1131,6 @@ DISK_PRUNE_PERIOD_SECONDS = 60.0
 class DiskLimits:
     """The disk settings, with their starting values."""
 
-    # The largest share of the disk ManyForge's own files may take, in percent.
-    max_disk_percent: int = 10
     # The space that always stays free, in bytes.
     min_free_bytes: int = 10_000_000_000
     # The space the machine itself needs besides ManyForge, in bytes; not
@@ -978,9 +1138,8 @@ class DiskLimits:
     machine_minimum_bytes: int = 0
 
     def __post_init__(self) -> None:
-        if (not 1 <= self.max_disk_percent <= 100 or self.min_free_bytes < 0
-                or self.machine_minimum_bytes < 0):
-            raise ValueError("disk percent must be in [1,100] and free-space bytes nonnegative")
+        if self.min_free_bytes < 0 or self.machine_minimum_bytes < 0:
+            raise ValueError("free-space bytes must be nonnegative")
 
     @property
     def floor_bytes(self) -> int:
@@ -988,20 +1147,19 @@ class DiskLimits:
 
 
 # The site settings file (machine facts). The launchers read only its disk
-# members and `core_dumps`; the Manager and the execution host read the file
-# themselves.
-SITE_SETTINGS_SCHEMA = "manyforge.site.v2"
+# members, `core_dumps`, `ros` and `client_origins`; the Manager and the
+# execution host read the file themselves.
+SITE_SETTINGS_SCHEMA = "manyforge.site.v4"
 SITE_SETTINGS_MAX_BYTES = 1024 * 1024
 _SITE_MEMBERS = frozenset({"schema", "device_addresses", "project_folders",
-                           "disk_max_percent", "disk_always_free_bytes", "disk_machine_minimum_bytes",
-                           "core_dumps"})
+                           "disk_always_free_bytes", "disk_machine_minimum_bytes",
+                           "core_dumps", "ros", "client_origins"})
 # The largest integer a JSON number carries exactly.
 _SITE_MAX_BYTES_VALUE = 2 ** 53 - 1
 
 
 # The members a manyforge.site.v1 file cannot carry.
-_SITE_VERSION_TWO_MEMBERS = ("disk_max_percent", "disk_always_free_bytes", "disk_machine_minimum_bytes",
-                             "core_dumps")
+_SITE_VERSION_TWO_MEMBERS = ("disk_always_free_bytes", "disk_machine_minimum_bytes", "core_dumps")
 
 
 def site_schema_has_disk_limits(schema: object) -> bool:
@@ -1010,11 +1168,151 @@ def site_schema_has_disk_limits(schema: object) -> bool:
     True when the schema carries the disk limits and ``core_dumps``. Decided
     exception: version 1 files carry neither and use the defaults.
     """
-    if schema == SITE_SETTINGS_SCHEMA:
+    if schema in ("manyforge.site.v2", "manyforge.site.v3", SITE_SETTINGS_SCHEMA):
         return True
     if schema == "manyforge.site.v1":
         return False
-    raise ValueError("site settings schema must be manyforge.site.v2")
+    raise ValueError("site settings schema must be manyforge.site.v4, v3, v2 or v1")
+
+
+def site_client_origins(site: Mapping[str, object]) -> tuple[str, ...]:
+    """The additional browser client origins, as written (none when absent).
+
+    The C++ Manager validates each origin in full (site_settings.cpp) and
+    Composer re-checks what it is handed; the launchers read the list, check
+    its shape and pass it on.
+    """
+    if "client_origins" not in site:
+        return ()
+    origins = site["client_origins"]
+    if site.get("schema") not in ("manyforge.site.v3", SITE_SETTINGS_SCHEMA):
+        raise ValueError("site settings client_origins needs schema manyforge.site.v3 or later")
+    if not isinstance(origins, list) or not all(isinstance(origin, str) for origin in origins):
+        raise ValueError("site settings client_origins must be a list of origin strings")
+    # The list reaches Composer as one comma-joined value: no entry may be
+    # empty, padded or hold a comma, or the boundaries between entries are lost.
+    for origin in origins:
+        if not origin or origin != origin.strip() or "," in origin:
+            raise ValueError("site settings client_origins entries must be exact origins "
+                             "(no empty, padded or comma-containing entry)")
+    return tuple(origins)
+
+
+class RosDiscoverySettingsError(ValueError):
+    """A `ros` refusal, typed as the Manager's: `path` names the member and
+    `problem` the ProblemKind (error_details.fbs); the message is for logs."""
+
+    code = "site_settings_ros_discovery_invalid"
+
+    def __init__(self, message: str, *, path: str = "ros", problem: str = "invalid_value") -> None:
+        super().__init__(message)
+        self.path = path
+        self.problem = problem
+
+    def refusal_json(self) -> str:
+        """The one typed startup refusal line (the canonical LinkError the Manager
+        prints for the same code), read by the Isaac launcher."""
+
+        return json.dumps(
+            {"code": self.code, "details": {"problem": {"path": self.path, "problem": self.problem}},
+             "producer": "workbench"},
+            sort_keys=True, separators=(",", ":"))
+
+
+# The site's `middleware` choices and the ROS middleware each one selects.
+ROS_MIDDLEWARES = {"fast_dds": "rmw_fastrtps_cpp", "cyclone_dds": "rmw_cyclonedds_cpp",
+                   "zenoh": "rmw_zenoh_cpp"}
+ROS_DISCOVERY_CHOICES = ("this_host", "listed_hosts", "ros_default")
+ROS_DOMAIN_MAX = 232
+
+
+@dataclass(frozen=True)
+class RosSetting:
+    """The site's `ros` section, defaults filled in: fixed for a session.
+
+    The shipped default is plain ROS (`ros_default`): it works out of the box,
+    also with several machines; production cells restrict it (OD-672).
+    `discovery_written`: the site file names `discovery` (the start-up line
+    reminds otherwise)."""
+
+    middleware: str = "fast_dds"
+    domain_id: int = 0
+    discovery: str = "ros_default"
+    hosts: tuple[str, ...] = ()
+    interface: str | None = None
+    discovery_written: bool = field(default=False, compare=False)
+
+
+def site_ros(site: Mapping[str, object]) -> RosSetting:
+    """The `ros` section, as written, with its defaults.
+
+    The C++ Manager is the one owner of the site document and validates it in
+    full (site_settings.cpp), after the launcher has generated the session's
+    ROS configuration; the launcher checks the shape it reads so that a wrong
+    entry is refused before ROS starts. Host names and the interface are
+    resolved by scripts/lib/ros_discovery.py.
+    """
+    ros = site.get("ros")
+    if ros is None:
+        return RosSetting()
+    if site.get("schema") != SITE_SETTINGS_SCHEMA:
+        raise RosDiscoverySettingsError(f"ros needs schema {SITE_SETTINGS_SCHEMA}", problem="not_allowed")
+    if not isinstance(ros, dict):
+        raise RosDiscoverySettingsError("ros must be an object", problem="wrong_type")
+    for name in sorted(ros.keys() - {"middleware", "domain_id", "discovery", "hosts", "interface"}):
+        raise RosDiscoverySettingsError(f"ros has the unknown member {name}", path=f"ros.{name}",
+                                        problem="unknown_member")
+
+    def choice(name: str, allowed, default: str) -> str:
+        value = ros.get(name, default)
+        if not isinstance(value, str):
+            raise RosDiscoverySettingsError(f"ros.{name} must be text", path=f"ros.{name}",
+                                            problem="wrong_type")
+        if value not in allowed:
+            raise RosDiscoverySettingsError(f"ros.{name} must be one of {', '.join(allowed)}",
+                                            path=f"ros.{name}")
+        return value
+
+    middleware = choice("middleware", tuple(ROS_MIDDLEWARES), RosSetting.middleware)
+    discovery = choice("discovery", ROS_DISCOVERY_CHOICES, RosSetting.discovery)
+    domain = ros.get("domain_id", RosSetting.domain_id)
+    if isinstance(domain, bool) or not isinstance(domain, (int, float)):
+        raise RosDiscoverySettingsError("ros.domain_id must be an integer", path="ros.domain_id",
+                                        problem="wrong_type")
+    if not 0 <= domain <= ROS_DOMAIN_MAX or int(domain) != domain:
+        raise RosDiscoverySettingsError(f"ros.domain_id must be an integer from 0 to {ROS_DOMAIN_MAX}",
+                                        path="ros.domain_id", problem="out_of_range")
+    if discovery != "listed_hosts":
+        for name in ("hosts", "interface"):
+            if name in ros:
+                raise RosDiscoverySettingsError(f"ros.{name} is read only with discovery listed_hosts",
+                                                path=f"ros.{name}", problem="not_allowed")
+        return RosSetting(middleware, int(domain), discovery, discovery_written="discovery" in ros)
+    hosts, interface = ros.get("hosts"), ros.get("interface")
+    for name, value in (("hosts", hosts), ("interface", interface)):
+        if value is None:
+            raise RosDiscoverySettingsError(f"discovery listed_hosts needs ros.{name}", path=f"ros.{name}",
+                                            problem="missing")
+    if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
+        raise RosDiscoverySettingsError("ros.hosts must be a list of host names or addresses",
+                                        path="ros.hosts", problem="wrong_type")
+    if not hosts:
+        raise RosDiscoverySettingsError("discovery listed_hosts needs at least one host", path="ros.hosts")
+    # Written addresses: IPv4 or global IPv6, one family (scripts/lib/ros_discovery.py checks resolved names).
+    addresses = []
+    for host in hosts:
+        try:
+            addresses.append(ipaddress.ip_address(host))
+        except ValueError:
+            continue
+    if (any(address.version == 6 and address.is_link_local for address in addresses)
+            or len({address.version for address in addresses}) > 1):
+        raise RosDiscoverySettingsError("ros.hosts must be IPv4 or global IPv6 addresses of one family",
+                                        path="ros.hosts")
+    if not isinstance(interface, str):
+        raise RosDiscoverySettingsError("ros.interface must be an interface name", path="ros.interface",
+                                        problem="wrong_type")
+    return RosSetting(middleware, int(domain), discovery, tuple(hosts), interface, discovery_written=True)
 
 
 def _site_integer(site: Mapping[str, object], name: str, low: int, high: int, default: int,
@@ -1040,6 +1338,7 @@ def _checked_site(site: object) -> dict:
             if name in site:
                 raise ValueError(f"site settings {name} needs schema manyforge.site.v2: change the first "
                                  "line's schema to manyforge.site.v2; no other change is needed")
+    site_client_origins(site)
     if "core_dumps" in site:
         core_dumps = site["core_dumps"]
         if (not isinstance(core_dumps, dict) or set(core_dumps) != {"enabled", "max_bytes"}
@@ -1065,13 +1364,12 @@ def site_disk_limits(site: object) -> DiskLimits:
     site = _checked_site(site)
     defaults = DiskLimits()
     return DiskLimits(
-        _site_integer(site, "disk_max_percent", 1, 100, defaults.max_disk_percent),
         _site_integer(site, "disk_always_free_bytes", 0, _SITE_MAX_BYTES_VALUE, defaults.min_free_bytes),
         _site_integer(site, "disk_machine_minimum_bytes", 0, _SITE_MAX_BYTES_VALUE,
                       defaults.machine_minimum_bytes))
 
 
-def _read_site(path: Path) -> object:
+def read_site_document(path: Path) -> dict:
     if not Path(path).is_absolute():
         raise ValueError("site settings path must be absolute")
     with open(path, "rb") as source:
@@ -1082,17 +1380,17 @@ def _read_site(path: Path) -> object:
         site = json.loads(data)
     except ValueError as error:
         raise ValueError(f"site settings file must be JSON: {error}") from error
-    return site
+    return _checked_site(site)
 
 
 def read_site_disk_limits(path: Path | None) -> DiskLimits:
     """The disk limits from the site settings file; without a file, the defaults."""
-    return DiskLimits() if path is None else site_disk_limits(_read_site(path))
+    return DiskLimits() if path is None else site_disk_limits(read_site_document(path))
 
 
 def read_site_core_dump_limit(path: Path | None) -> int:
     """The core-file size limit from the site settings file, read once at start; 0 without a file."""
-    return 0 if path is None else site_core_dump_limit(_read_site(path))
+    return 0 if path is None else site_core_dump_limit(read_site_document(path))
 
 
 @dataclass(frozen=True)
@@ -1141,28 +1439,11 @@ class DiskBelowFloor(Exception):
 
 
 def _disk_pressure(root: Path, root_fd: int, limits: DiskLimits,
-                   reader: Callable[[int], DiskReading],
-                   warnings: list[str]) -> Callable[[int], bool]:
-    """``over(freed_bytes)``: ManyForge's files above their share, or free below the minimum.
-
-    ManyForge's files are everything under ``root``, measured once, at the
-    first question (a pass with nothing deletable measures nothing).
-    """
-    measured: list[int] = []
+                   reader: Callable[[int], DiskReading]) -> Callable[[int], bool]:
+    """``over(freed_bytes)``: free space below the always-free minimum (read live each time)."""
 
     def over(freed: int) -> bool:
-        reading = reader(root_fd)
-        if not measured:
-            try:
-                owned, _ = _allocated_bytes(root, os.fstat(root_fd).st_dev, _mounted_children(root),
-                                            set(), root_fd)
-            except (OSError, ValueError) as error:
-                # Unmeasured: only the free-space minimum applies in this pass.
-                owned = 0
-                warnings.append(f"ManyForge's files could not be measured: {str(error)[:200]}")
-            measured.append(owned)
-        return ((measured[0] - freed) * 100 > reading.total_bytes * limits.max_disk_percent
-                or reading.free_bytes < limits.min_free_bytes)
+        return reader(root_fd).free_bytes < limits.min_free_bytes
     return over
 
 
@@ -1172,25 +1453,23 @@ def prune_own_files(root: Path, root_fd: int, limits: DiskLimits, *,
     """One bounded pass of :func:`prune_previous_runs` under the disk limits.
 
     With ``only_over_limit`` (while running) nothing is deleted unless
-    ManyForge's files are above their share or free space is below the
-    minimum. Returns (deleted, warning).
+    free space is below the minimum. Returns (deleted, warning).
     """
-    warnings: list[str] = []
-    over = _disk_pressure(root, root_fd, limits, reader or read_disk, warnings)
+    over = _disk_pressure(root, root_fd, limits, reader or read_disk)
     if only_over_limit and not over(0):
         return (), None
     deleted, warning = prune_previous_runs(root, root_fd, pressure=over)
-    return deleted, "; ".join([*warnings, *([warning] if warning else [])]) or None
+    return deleted, warning
 
 
 def _log_pruning(deleted: tuple[str, ...], warning: str | None, limits: DiskLimits) -> None:
-    reason = (f"oldest first; ManyForge keeps at most {MAXIMUM_PREVIOUS_RUNS} previous runs and "
-              f"{MAXIMUM_ARCHIVE_BYTES // 1024 ** 3} GiB of them, its files take at most "
-              f"{limits.max_disk_percent} % of the disk and {_size_text(limits.min_free_bytes)} stay free")
     for item in deleted:
-        print(f"ManyForge removed {item}: {reason}", file=sys.stderr, flush=True)
+        print(render_token("previous_run_removed", item=item, max_runs=MAXIMUM_PREVIOUS_RUNS,
+                           max_gib=MAXIMUM_ARCHIVE_BYTES // 1024 ** 3,
+                           min_free=_size_text(limits.min_free_bytes)),
+              file=sys.stderr, flush=True)
     if warning:
-        print(f"WARNING ManyForge disk pruning: {warning[:4096]}", file=sys.stderr, flush=True)
+        print(render_token("disk_pruning_warning", detail=warning[:4096]), file=sys.stderr, flush=True)
 
 
 def check_disk_floor(root: Path, root_fd: int, limits: DiskLimits, *,
@@ -1225,18 +1504,24 @@ def check_disk_floor(root: Path, root_fd: int, limits: DiskLimits, *,
 
 
 def prepare_disk(root: Path, root_fd: int, limits: DiskLimits, *,
-                 reader: Callable[[int], DiskReading] | None = None) -> None:
+                 reader: Callable[[int], DiskReading] | None = None,
+                 removed: RemovedFiles | None = None) -> None:
     """At start, before the session selection writes anything: prune, then check the floor."""
     deleted, warning = prune_own_files(root, root_fd, limits, reader=reader)
+    if removed is not None:
+        removed.add(deleted, warning)
     _log_pruning(deleted, warning, limits)
     check_disk_floor(root, root_fd, limits, reader=reader)
 
 
 def prune_while_running(root: Path, root_fd: int, limits: DiskLimits, *,
-                        reader: Callable[[int], DiskReading] | None = None) -> None:
+                        reader: Callable[[int], DiskReading] | None = None,
+                        removed: RemovedFiles | None = None) -> None:
     """The launcher's periodic pass; a failure is logged and never ends the run."""
     try:
         deleted, warning = prune_own_files(root, root_fd, limits, reader=reader, only_over_limit=True)
     except (OSError, ValueError) as error:
         deleted, warning = (), f"pass failed: {str(error)[:200]}"
+    if removed is not None:
+        removed.add(deleted, warning)
     _log_pruning(deleted, warning, limits)

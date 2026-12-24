@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
+import errno
 import fcntl
 import json
 import os
@@ -33,6 +34,7 @@ from typing import Any, Final, Iterator, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from manyforge_headless_api.error_codes import ERROR_TEXT
 
 SETTINGS_SCHEMA_VERSION: Final = "manyforge.composer_settings.v1"
 SETTINGS_FILE_NAME: Final = "settings.json"
@@ -59,6 +61,19 @@ class ViewerSettings(BaseModel):
     object_outline: bool = Field(default=False, alias="objectOutline")
     collision_geometry: bool = Field(default=False, alias="collisionGeometry")
     point_cloud: bool = Field(default=False, alias="pointCloud")
+    # How often the point cloud is redrawn; the viewer caps it at its robot
+    # update rate (viewerGraphics poseRateHz).
+    point_cloud_rate_hz: int = Field(default=5, ge=1, le=30, alias="pointCloudRateHz")
+    occupancy_map: bool = Field(default=True, alias="occupancyMap")
+    occupancy_shape: Literal["cube", "sphere", "point"] = Field(
+        default="cube", alias="occupancyShape",
+    )
+    occupancy_color: Literal["height", "single"] = Field(
+        default="height", alias="occupancyColor",
+    )
+    occupancy_opacity: float = Field(
+        default=1.0, ge=0.1, le=1.0, alias="occupancyOpacity",
+    )
 
 
 class TreeEditorSettings(BaseModel):
@@ -165,6 +180,15 @@ class _SettingsDocument(BaseModel):
     profiles: dict[str, ComposerSettings] = Field(max_length=MAX_PROFILES)
 
 
+def _os_error_name(error: OSError) -> str | None:
+    """The OS error as the notice carries it: its symbolic name (``EACCES``),
+    else its number; null when the error has none."""
+
+    if error.errno is None:
+        return None
+    return errno.errorcode.get(error.errno, str(error.errno))
+
+
 class ComposerSettingsError(Exception):
     """Base for typed settings failures; ``code`` is stable for clients."""
 
@@ -232,15 +256,13 @@ class ComposerSettingsStore:
         self._revision = 0
         self._current = default_settings()
         self._profiles: dict[str, ComposerSettings] = {}
-        self._notice: dict[str, str] | None = None
+        self._notice: dict[str, str | None] | None = None
         self._damaged = False
         if self._directory is None:
             self._notice = {
                 "code": "composer_settings_location_unconfigured",
-                "message": (
-                    "Settings are not saved: this Composer has no settings"
-                    " location. Defaults are in use."
-                ),
+                "path": None,
+                "os_error": None,
             }
         else:
             self._load()
@@ -264,28 +286,25 @@ class ComposerSettingsStore:
             except FileNotFoundError:
                 return
             except OSError as error:
-                self._mark_damaged(f"it could not be read ({error.strerror})")
+                self._mark_damaged(_os_error_name(error))
                 return
         try:
             document = _SettingsDocument.model_validate(json.loads(raw))
             for name in document.profiles:
                 validate_profile_name(name)
         except (ValueError, ValidationError, ComposerSettingsError):
-            self._mark_damaged("it is not a valid settings file for this Composer")
+            self._mark_damaged(None)
             return
         self._revision = document.revision
         self._current = document.current
         self._profiles = dict(document.profiles)
 
-    def _mark_damaged(self, reason: str) -> None:
+    def _mark_damaged(self, os_error: str | None) -> None:
         self._damaged = True
         self._notice = {
             "code": "composer_settings_file_unreadable",
-            "message": (
-                f"The settings file {self.path} was not used: {reason}."
-                " Defaults are in use and settings are read-only. Reset"
-                " settings to start again; the file is kept as a backup."
-            ),
+            "path": str(self.path),
+            "os_error": os_error,
         }
 
     def snapshot(self) -> dict[str, Any]:
@@ -374,7 +393,9 @@ class ComposerSettingsStore:
         self._require_current(expected_revision)
         if not self.writable:
             assert self._notice is not None
-            raise ComposerSettingsReadOnlyError(self._notice["code"], self._notice["message"])
+            code = self._notice["code"]
+            assert code is not None
+            raise ComposerSettingsReadOnlyError(code, ERROR_TEXT[code][1])
 
     def _require_profile(self, name: str) -> ComposerSettings:
         profile = self._profiles.get(name)

@@ -234,7 +234,7 @@ def test_fresh_bootstrap_with_no_program_selection_converges_to_scenario():
         "projection_revision": {"retained_bundle_id": "empty-bundle", "graph_revision": "empty-graph"},
     }
     bootstrap["selected"] = {"scenarioId": None, "deploymentRevision": None,
-                             "activationOrder": None}
+                             "activationOrder": None, "lanes": []}
     bootstrap["program"] = HeadlessClientError("program_applied_selection_not_found", "empty")
     predecessor = _predecessor(bootstrap)
     predecessor["applied_status"] = None

@@ -28,11 +28,19 @@ enum class ActivationRuntimeKind {
   /// A simulator (`kind: simulator` model, e.g. Isaac Sim, OD-427): an
   /// owner-less adapter component that names the lane it simulates; its
   /// runtime row is in `sensors`, with its model's lane row as adapter row.
-  kSimulator = 8
+  kSimulator = 8,
+  /// A model-free data exchange adapter with effective lane settings in sensors.
+  kDataExchange = 9,
+  /// A perception component (`kind: perception` model, OD-460): like a
+  /// simulator, an owner-less adapter component with lanes and its runtime
+  /// row in `sensors`; its settings are its normalized perception
+  /// configuration and it has one command target, `perception` (OD-465 (1)).
+  kPerception = 10
 };
 
 /// I/O devices, pose sources, AI models, robot controller owners, sensors, the
-/// assistant and simulators select no model and no physical type.
+/// assistant, simulators and perception components select no model and no
+/// physical type.
 [[nodiscard]] constexpr bool
 is_model_free_runtime_kind(ActivationRuntimeKind kind) noexcept {
   return kind == ActivationRuntimeKind::kIoProvider ||
@@ -41,7 +49,9 @@ is_model_free_runtime_kind(ActivationRuntimeKind kind) noexcept {
          kind == ActivationRuntimeKind::kRobotController ||
          kind == ActivationRuntimeKind::kSensor ||
          kind == ActivationRuntimeKind::kAssistant ||
-         kind == ActivationRuntimeKind::kSimulator;
+         kind == ActivationRuntimeKind::kSimulator ||
+         kind == ActivationRuntimeKind::kDataExchange ||
+         kind == ActivationRuntimeKind::kPerception;
 }
 
 /// Exact repository-owned semantics selected by one authored component.
@@ -54,7 +64,7 @@ struct ActivationComponentProfile final {
   std::string component_profile_id;
   // Model identity fields are empty and model_family is null for model-free
   // kinds (kIoProvider, kPoseSource, kAiModel, kRobotController, kSensor, kAssistant,
-  // kSimulator); they never select a model or physical
+  // kSimulator, kPerception); they never select a model or physical
   // component type.
   std::string model_family_id;
   std::string model_asset_id;
@@ -95,6 +105,15 @@ struct ActivationComponentProfile final {
   /// generated tool's own (`generated_tool_semantics`), not the family's.
   std::optional<GeneratedToolComponent> generated_tool{};
   std::optional<std::string> derived_component_type_id{};
+  /// A camera (`kind: camera` model, spec 100 §6.9): its authored lane and
+  /// that lane's model row, which select its adapter only. It runs no
+  /// ros2_control lane, so `lane` and `lane_row` stay empty and it compiles
+  /// as a lane-free tool plus its `sensors` row.
+  struct CameraLane final {
+    std::string lane;
+    CanonicalValue lane_row;
+  };
+  std::optional<CameraLane> camera_lane{};
 };
 
 /// Resolve every authored component: `component_profile_id` names a
@@ -106,6 +125,11 @@ struct ActivationComponentProfile final {
 /// A sensor (`kind: sensor`, `runtime_kind: sensor`) is owner-less and names
 /// its lane; it has no lane row (its model's one `adapter_row` serves every
 /// lane).
+///
+/// A camera (`kind: camera`, `runtime_kind: ros2_control`, spec 100 §6.9) is
+/// an owner-less model-bearing component that names its lane, a key of its
+/// model's `lanes` (`component_lane_required`, `component_lane_unknown`); that
+/// row is its `camera_lane`, never its `lane_row`.
 ///
 /// A simulator (`kind: simulator`, `runtime_kind: simulator`, OD-427) is
 /// owner-less and names its lane, a key of its model's `lanes`

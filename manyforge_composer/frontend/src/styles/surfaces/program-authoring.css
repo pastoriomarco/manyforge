@@ -1488,6 +1488,22 @@
   overflow-y: auto;
 }
 
+/* A zero-height anchor under the inspector header: a transient notice floats
+   over the fields and never moves them (as .robot-control-preview-notice). */
+.program-inspector-overlay-anchor {
+  position: relative;
+  z-index: var(--mf-z-controls);
+  flex: 0 0 0;
+  height: 0;
+}
+
+.program-inspector-overlay-anchor > .notice {
+  position: absolute;
+  inset: 0.4rem 0.45rem auto;
+  margin: 0;
+  pointer-events: none;
+}
+
 .program-inspector-empty {
   min-height: 100%;
 }
@@ -1661,7 +1677,8 @@
   border-radius: var(--mf-radius-md-sm);
 }
 
-.program-grasp-lost-policy {
+.program-grasp-lost-policy,
+.program-schema-enum-set {
   display: grid;
   min-width: 0;
   gap: 0.45rem;
@@ -1670,7 +1687,8 @@
   border-radius: var(--mf-radius-md-sm);
 }
 
-.program-grasp-lost-policy > label {
+.program-grasp-lost-policy > label,
+.program-schema-enum-set > label {
   display: flex;
   align-items: flex-start;
   gap: 0.45rem;
@@ -1678,7 +1696,8 @@
   font-size: var(--mf-font-size-072);
 }
 
-.program-grasp-lost-policy input[type='checkbox'] {
+.program-grasp-lost-policy input[type='checkbox'],
+.program-schema-enum-set input[type='checkbox'] {
   flex: none;
   margin: 0.1rem 0 0;
 }
@@ -1775,6 +1794,11 @@
 
 .transport-confirmation .dialog-actions {
   margin-top: 0.2rem;
+}
+
+/* A stopped manual operation: what Reset Program clears too, and the smaller reset. */
+.transport-reset-manual p {
+  margin: 0;
 }
 
 /* Reset options: each checkbox with its effect underneath. */
@@ -1919,6 +1943,11 @@
 .workspace-switcher .program-attention-badge.tone-attention {
   color: var(--mf-text-neutral-96);
   background: var(--mf-bg-danger-37);
+}
+.workspace-switcher .program-attention-badge.tone-warning {
+  border-color: var(--mf-border-warning-62);
+  color: var(--mf-text-warning-92);
+  background: var(--mf-bg-warning-22);
 }
 .workspace-switcher .program-attention-badge.tone-unavailable {
   border-color: var(--mf-border-neutral-53);

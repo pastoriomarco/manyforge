@@ -1,5 +1,8 @@
 #pragma once
 
+#include <atomic>
+#include <limits>
+
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -43,43 +46,52 @@ public:
                               std::optional<std::chrono::nanoseconds> goal_result_bound = {});
 
   [[nodiscard]] core::ComponentState State(std::int64_t now_ns) const override;
+  /// OD-499 (57) F11: an open goal's result bound (`goal_result_bound`)
+  /// ends at a time; the handle's and the controller's reports are notified
+  /// where they are stored, the streams' classifications by their registry.
+  [[nodiscard]] std::optional<std::int64_t> NextStateChangeAt(std::int64_t now_ns) const override;
   [[nodiscard]] core::ActionResult Run(core::ComponentAction action,
                                        std::stop_token stop) override;
   [[nodiscard]] std::vector<core::Capability> capabilities() const override;
 
 private:
+  static constexpr std::int64_t kNoChange = std::numeric_limits<std::int64_t>::min();
   std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle_;
   std::chrono::nanoseconds lifecycle_command_timeout_;
   MockResetPositionPhaseCallback reset_phase_;
   StreamsFn streams_;
   bool simulated_;
   std::optional<std::chrono::nanoseconds> goal_result_bound_;
+  /// When the open goal's result becomes overdue, as the last State() read
+  /// it (`kNoChange`: none pending).
+  mutable std::atomic<std::int64_t> result_overdue_at_{kNoChange};
 };
 
 /// The component adapter of a ros2_control lane family without vendor steps
 /// (Mock, Isaac): the lane adapter, plus what an xArm robot controller does with its
-/// driver. Prepare and Recover with an exited launch (`launch_exited`) start
-/// it again through the host's driver-restart entry (`restart_driver`), then
+/// driver. Prepare and Recover restart an exited launch. Recover also restarts
+/// a launch whose controller load ended (OD-599). Both use the host's entry, then
 /// run Prepare's step on the new launch (its controllers spawned and loaded,
 /// within the lifecycle command time) and, for Recover, Recover's own step.
 /// The component ends prepared: nothing is enabled and nothing moves. A
-/// failed restart is the action's failure with its typed error; the exit
-/// fault stays and the action can be tried again. Without a restart entry it
+/// failed restart is the action's failure with its typed error. The action
+/// can be tried again. Without a restart entry it
 /// is the lane adapter.
 class Ros2ControlDriverRestartAdapter final : public core::IComponentAdapter {
 public:
   Ros2ControlDriverRestartAdapter(std::shared_ptr<core::IComponentAdapter> lane,
-                                  std::function<bool()> launch_exited,
+                                  std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle,
                                   std::function<core::Result<void>(std::stop_token)> restart_driver);
 
   [[nodiscard]] core::ComponentState State(std::int64_t now_ns) const override;
+  [[nodiscard]] std::optional<std::int64_t> NextStateChangeAt(std::int64_t now_ns) const override;
   [[nodiscard]] core::ActionResult Run(core::ComponentAction action,
                                        std::stop_token stop) override;
   [[nodiscard]] std::vector<core::Capability> capabilities() const override;
 
 private:
   std::shared_ptr<core::IComponentAdapter> lane_;
-  std::function<bool()> launch_exited_;
+  std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle_;
   std::function<core::Result<void>(std::stop_token)> restart_driver_;
 };
 

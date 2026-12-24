@@ -1,0 +1,1 @@
+{"api_version":"manyforge.engine_link.v2","ok":true,"request_id":18,"type":"result","value":{"part_class":"bracket","part_key":"camera.part.3.0","part_pose":{"frame_ref":{"kind":"cell_frame"},"orientation":{"xyzw":[0,0,0,1]},"position_m":[0.4,0,0.1]},"part_score":0.9}}

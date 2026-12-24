@@ -85,6 +85,8 @@ export interface IoSignalOutputDraft {
   topic: string;
   group: string;
   interfaceName: string;
+  /** Lag in seconds between a write and its effect (default 0); text until validated. */
+  lagS: string;
 }
 
 /** One editable boolean input declaration; numbers stay text until validated. */
@@ -264,6 +266,16 @@ const OUTPUT_ROW_KEYS = [
   'source_id', 'value_type', 'direction', 'provider',
 ];
 
+const OUTPUT_OPTIONAL_ROW_KEYS = ['lag_s'];
+
+/** A nonnegative finite decimal number of seconds, or null. */
+export function lagSecondsText(text: string): number | null {
+  const trimmed = text.trim();
+  if (!/^(\d+\.?\d*|\.\d+)$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  return Number.isFinite(value) ? value : null;
+}
+
 function outputDraft(row: Record<string, JsonValue>): IoSignalOutputDraft | null {
   const provider = object(row.provider);
   const profile = provider?.profile as IoOutputProfile | undefined;
@@ -271,7 +283,8 @@ function outputDraft(row: Record<string, JsonValue>): IoSignalOutputDraft | null
     provider === null || profile === undefined || !OUTPUT_PROFILES.includes(profile)
     || !exactKeys(provider, OUTPUT_PROVIDER_KEYS[profile])
     || OUTPUT_PROVIDER_KEYS[profile].some((key) => key !== 'profile' && typeof provider[key] !== 'string')
-    || !exactKeys(row, OUTPUT_ROW_KEYS)
+    || !exactKeys(row, [...OUTPUT_ROW_KEYS, ...OUTPUT_OPTIONAL_ROW_KEYS], OUTPUT_OPTIONAL_ROW_KEYS)
+    || (row.lag_s !== undefined && (typeof row.lag_s !== 'number' || !Number.isFinite(row.lag_s) || row.lag_s < 0))
     || row.value_type !== 'bool' || row.direction !== 'output'
   ) return null;
   const ids = [row.controllable_component_id, row.command_target_id, row.resource_role_id,
@@ -290,6 +303,7 @@ function outputDraft(row: Record<string, JsonValue>): IoSignalOutputDraft | null
     topic: text('topic'),
     group: text('group'),
     interfaceName: text('interface_name'),
+    lagS: typeof row.lag_s === 'number' ? String(row.lag_s) : '0',
   };
 }
 
@@ -387,7 +401,7 @@ export function withIoDirection(
   return direction === 'output'
     ? {
       kind: 'output',
-      draft: { ...shared, profile: 'ros_set_bool', service: '', channel: '', topic: '', group: '', interfaceName: '' },
+      draft: { ...shared, profile: 'ros_set_bool', service: '', channel: '', topic: '', group: '', interfaceName: '', lagS: '0' },
     }
     : { kind: 'input', draft: { ...newIoSignalInput(), ...shared } };
 }
@@ -435,6 +449,7 @@ export function validateIoSignalOutput(draft: IoSignalOutputDraft, index = 0): s
   const label = rowLabel(draft, index);
   const identity = identityProblem(draft, label);
   if (identity !== null) return identity;
+  if (lagSecondsText(draft.lagS) === null) return `${label}: the output lag must be a number of seconds, 0 or more.`;
   if (draft.profile === 'mock_output') {
     return PORTABLE_ID.test(draft.channel) ? null
       : `${label}: the Mock output channel must be 1–128 letters, digits, '.', '_' or '-', starting with a letter or digit.`;
@@ -667,6 +682,8 @@ export function ioSignalOutputValue(draft: IoSignalOutputDraft): Record<string, 
     value_type: 'bool',
     direction: 'output',
     provider,
+    // The schema default is absent (0).
+    ...(lagSecondsText(draft.lagS) !== 0 ? { lag_s: lagSecondsText(draft.lagS)! } : {}),
   };
 }
 
@@ -795,12 +812,13 @@ export function lifecycleTimeoutProblem(text: string): string | null {
 }
 
 /**
- * Provisional prefill of the device output acknowledgement timeout (contracts
- * 65, 68, 82): it covers ROS SetBool outputs, to be measured on
- * the live/real lanes. ros2_control GPIO outputs are submitted-only and Mock
- * outputs immediate: neither has an acknowledgement budget.
+ * The default lost-peer bound of a device's ROS SetBool output service
+ * (`output_service_lost_after_s`, OD-214, OD-495 (7)), as the Deployment
+ * materializes it: a sent write unanswered this long means the service is
+ * lost, and the write ends unknown. ros2_control GPIO outputs have no service
+ * and Mock outputs are immediate: neither has this bound.
  */
-export const IO_DEVICE_PROVISIONAL_OUTPUT_ACK_TIMEOUT_S = 0.5;
+export const IO_DEVICE_DEFAULT_OUTPUT_SERVICE_LOST_AFTER_S = 10;
 
 /** Whether a device's runtime configuration has an acknowledged ROS service output. */
 export function ioDeviceHasAcknowledgedOutput(runtimeConfiguration: Record<string, JsonValue> | null): boolean {
@@ -821,36 +839,36 @@ export function ioDeviceHasGpioOutput(runtimeConfiguration: Record<string, JsonV
   });
 }
 
-/** The problem with one authored output acknowledgement timeout (seconds text), or null. */
-export function outputAckTimeoutProblem(text: string): string | null {
+/** The problem with one authored output service lost-after time (seconds text), or null. */
+export function outputServiceLostAfterProblem(text: string): string | null {
   const trimmed = text.trim();
   const value = Number(trimmed);
   return /^\d+(\.\d+)?$/.test(trimmed) && Number.isFinite(value) && value > 0
     ? null
-    : 'The output acknowledgement timeout must be a finite number of seconds above 0.';
+    : 'The output service lost-after time must be a finite number of seconds above 0.';
 }
 
 /**
- * The one `io_provider_devices` row of an I/O device. The output
- * acknowledgement timeout is carried only when given (only devices with ROS
- * SetBool outputs may carry it).
+ * The one `io_provider_devices` row of an I/O device. The output service
+ * lost-after time is carried only when given (only devices with ROS SetBool
+ * outputs may carry it).
  */
 export function ioProviderDeviceValue(
   componentId: string,
   timeoutS: number,
-  outputAckTimeoutS?: number,
+  outputServiceLostAfterS?: number,
 ): Record<string, JsonValue> {
   return {
     controllable_component_id: componentId,
     lifecycle_command_timeout_s: timeoutS,
-    ...(outputAckTimeoutS === undefined ? {} : { output_source_ack_timeout_s: outputAckTimeoutS }),
+    ...(outputServiceLostAfterS === undefined ? {} : { output_service_lost_after_s: outputServiceLostAfterS }),
   };
 }
 
-const DEVICE_ROW_KEYS = new Set(['controllable_component_id', 'lifecycle_command_timeout_s', 'output_source_ack_timeout_s']);
+const DEVICE_ROW_KEYS = new Set(['controllable_component_id', 'lifecycle_command_timeout_s', 'output_service_lost_after_s']);
 
 /**
- * The authored lifecycle time limit and output acknowledgement timeout of one
+ * The authored lifecycle time limit and output service lost-after time of one
  * I/O device, or the materialized defaults when its row or value is absent.
  * `exact` is false when the rows are not exactly one row for the device (a
  * commit rewrites them to that row).
@@ -858,20 +876,20 @@ const DEVICE_ROW_KEYS = new Set(['controllable_component_id', 'lifecycle_command
 export function ioProviderDeviceTimeout(
   runtimeConfiguration: Record<string, JsonValue> | null,
   componentId: string,
-): { timeoutS: number; authored: boolean; exact: boolean; outputAckTimeoutS: number | null } {
+): { timeoutS: number; authored: boolean; exact: boolean; outputServiceLostAfterS: number | null } {
   const rows = runtimeConfiguration?.io_provider_devices;
   const only = Array.isArray(rows) && rows.length === 1 ? object(rows[0]) : null;
   const own = only !== null && only.controllable_component_id === componentId
     && Object.keys(only).every((key) => DEVICE_ROW_KEYS.has(key));
   const value = own ? only?.lifecycle_command_timeout_s : undefined;
-  const ack = own ? only?.output_source_ack_timeout_s : undefined;
+  const lostAfter = own ? only?.output_service_lost_after_s : undefined;
   const authored = typeof value === 'number' && Number.isFinite(value);
-  const ackAuthored = typeof ack === 'number' && Number.isFinite(ack);
+  const lostAfterAuthored = typeof lostAfter === 'number' && Number.isFinite(lostAfter);
   return {
     timeoutS: authored ? value : IO_DEVICE_DEFAULT_LIFECYCLE_TIMEOUT_S,
     authored,
-    exact: own && (value === undefined || authored) && (ack === undefined || ackAuthored),
-    outputAckTimeoutS: ackAuthored ? ack : null,
+    exact: own && (value === undefined || authored) && (lostAfter === undefined || lostAfterAuthored),
+    outputServiceLostAfterS: lostAfterAuthored ? lostAfter : null,
   };
 }
 

@@ -98,6 +98,8 @@ export interface WorkbenchNotice {
 export interface NoticeHistoryRef {
   programRunId?: number;
   operationId?: number;
+  /** The History key of an error's whole record (`error_reference` filter). */
+  errorReference?: string;
 }
 
 /**

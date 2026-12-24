@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -275,7 +276,20 @@ void expect_closed_schema_rejection(std::string_view policy_id,
       core::ContentDigest(sha256_digest(mutated_document));
   EXPECT_THROW(resolve_and_qualify_stop_evidence_policy(
                    reference, store_key, mutated_document),
-               ClosedSchemaError);
+               core::ProblemError);
+}
+
+/// Run `call` and assert it refuses with one typed problem.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path,
+                   const manyforge::core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal at " << path;
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind);
+  }
 }
 
 TEST(StopEvidencePolicyCodec,
@@ -521,9 +535,9 @@ TEST(StopEvidencePolicyCodec,
   const core::ContentAddressedStoreKey store_key{"sha256/unknown-observation"};
   auto reference = reference_for("application_stop", document, store_key);
   reference.content_digest = core::ContentDigest(sha256_digest(unknown));
-  EXPECT_THROW(resolve_and_qualify_stop_evidence_policy(reference, store_key,
-                                                        unknown),
-               ClosedSchemaError);
+  ExpectProblem([&] { (void)resolve_and_qualify_stop_evidence_policy(reference, store_key,
+                                                        unknown); },
+                "manyforge.stop_evidence_policy.v2.escalation_stages[0].evidence_requirements[0].observation_semantics.observation_kind", core::ProblemKind::unknown_member);
 }
 
 TEST(StopEvidencePolicyCodec,
@@ -633,11 +647,11 @@ TEST(StopEvidencePolicyCodec, AcceptsAndRejectsExactCollectionBoundaries) {
       {"overflow", "discrete_acknowledgement",
        "command_target_status", "post_command_sample"});
   const auto evidence_document = policy_document(too_many_evidence);
-  EXPECT_THROW(resolve_and_qualify_stop_evidence_policy(
+  ExpectProblem([&] { (void)resolve_and_qualify_stop_evidence_policy(
                    reference_for(too_many_evidence.policy_id,
                                  evidence_document, store_key),
-                   store_key, evidence_document),
-               ClosedSchemaError);
+                   store_key, evidence_document); },
+                "manyforge.stop_evidence_policy.v2.escalation_stages[0].evidence_requirements", core::ProblemKind::too_large);
 }
 
 TEST(StopEvidencePolicyCodec,
@@ -698,9 +712,9 @@ TEST(StopEvidencePolicyCodec,
   auto open_reference = reference_for(valid.policy_id, document, store_key);
   open_reference.content_digest =
       core::ContentDigest(sha256_digest(open_shape));
-  EXPECT_THROW(resolve_and_qualify_stop_evidence_policy(
-                   open_reference, store_key, open_shape),
-               ClosedSchemaError);
+  ExpectProblem([&] { (void)resolve_and_qualify_stop_evidence_policy(
+                   open_reference, store_key, open_shape); },
+                "manyforge.stop_evidence_policy.v2.unexpected", core::ProblemKind::unknown_member);
 
   auto not_stoppable_with_command = not_stoppable_document();
   const auto not_closing = not_stoppable_with_command.rfind('}');
@@ -712,18 +726,18 @@ TEST(StopEvidencePolicyCodec,
       reference_for("non_interruptible", not_stoppable_document(), store_key);
   presence_reference.content_digest =
       core::ContentDigest(sha256_digest(not_stoppable_with_command));
-  EXPECT_THROW(resolve_and_qualify_stop_evidence_policy(
-                   presence_reference, store_key, not_stoppable_with_command),
-               ClosedSchemaError);
+  ExpectProblem([&] { (void)resolve_and_qualify_stop_evidence_policy(
+                   presence_reference, store_key, not_stoppable_with_command); },
+                "manyforge.stop_evidence_policy.v2.escalation_stages", core::ProblemKind::unknown_member);
 
   PolicySpec zero_freshness;
   zero_freshness.stages.front().evidence.front().freshness_budget_ns = 0;
   const auto zero_document = policy_document(zero_freshness);
-  EXPECT_THROW(resolve_and_qualify_stop_evidence_policy(
+  ExpectProblem([&] { (void)resolve_and_qualify_stop_evidence_policy(
                    reference_for(zero_freshness.policy_id, zero_document,
                                  store_key),
-                   store_key, zero_document),
-               ClosedSchemaError);
+                   store_key, zero_document); },
+                "manyforge.stop_evidence_policy.v2.escalation_stages[0].evidence_requirements[0].source_requirement.freshness_budget_ns", core::ProblemKind::out_of_range);
 
   PolicySpec duplicate_authority;
   duplicate_authority.stages.front().evidence = {
@@ -731,11 +745,11 @@ TEST(StopEvidencePolicyCodec,
        "post_command_dwell", 25, 200, {"measured", "measured"}},
   };
   const auto duplicate_document = policy_document(duplicate_authority);
-  EXPECT_THROW(resolve_and_qualify_stop_evidence_policy(
+  ExpectProblem([&] { (void)resolve_and_qualify_stop_evidence_policy(
                    reference_for(duplicate_authority.policy_id,
                                  duplicate_document, store_key),
-                   store_key, duplicate_document),
-               ClosedSchemaError);
+                   store_key, duplicate_document); },
+                "manyforge.stop_evidence_policy.v2.escalation_stages[0].evidence_requirements[0].source_requirement.allowed_authority_classes", core::ProblemKind::duplicate);
 }
 
 TEST(StopEvidencePolicyCodec,

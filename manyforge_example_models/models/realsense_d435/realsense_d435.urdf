@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Intel RealSense D435 for ManyForge (spec 100 §6.9, OD-474, OD-477 N4). Frames
+  from xarm_ros2 xarm_description urdf/camera/realsense_d435i.urdf.xacro
+  (BSD-3-Clause, Copyright (c) 2018, UFACTORY Inc.). The root, `camera_link`,
+  is the mount: on UFACTORY's camera bracket (../d435_bracket) it
+  sits on the bracket's `camera_seat` at the attachment pose (identity = the
+  designed place, or the hand-eye result). The depth and colour optical frames
+  are under it as in the xacro (colour 15 mm from depth). A plain D435: no
+  IMU; the infrared frames are left out (the driver streams colour and aligned
+  depth only). Link names are the driver's defaults (camera_name `camera`), so
+  image headers name the frames ManyForge publishes. The bracket's mesh
+  draws the camera body (no visual here).
+  Collision (OD-350: a curated model carries its own): the body as a box of
+  the datasheet's 90 x 25 x 25 mm (Intel RealSense D400 series datasheet,
+  D435 module), at the centre of the body as the bracket's mesh places it.
+  Inertial (OD-477 N5): 72 g (Intel D400 datasheet), at that same centre
+  (uniform density).
+-->
+<robot name="realsense_d435">
+  <link name="camera_link">
+    <collision>
+      <origin xyz="-0.0082 -0.0175 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.025 0.09 0.025"/>
+      </geometry>
+    </collision>
+    <inertial>
+      <origin xyz="-0.0082 -0.0175 0" rpy="0 0 0"/>
+      <mass value="0.072"/>
+      <inertia ixx="5.235e-05" ixy="0" ixz="0" iyy="7.5e-06" iyz="0" izz="5.235e-05"/>
+    </inertial>
+  </link>
+  <joint name="camera_depth_joint" type="fixed">
+    <parent link="camera_link"/>
+    <child link="camera_depth_frame"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+  <link name="camera_depth_frame"/>
+  <joint name="camera_depth_optical_joint" type="fixed">
+    <parent link="camera_depth_frame"/>
+    <child link="camera_depth_optical_frame"/>
+    <origin xyz="0 0 0" rpy="-1.5707963267948966 0 -1.5707963267948966"/>
+  </joint>
+  <link name="camera_depth_optical_frame"/>
+  <joint name="camera_color_joint" type="fixed">
+    <parent link="camera_link"/>
+    <child link="camera_color_frame"/>
+    <origin xyz="0 0.015 0" rpy="0 0 0"/>
+  </joint>
+  <link name="camera_color_frame"/>
+  <joint name="camera_color_optical_joint" type="fixed">
+    <parent link="camera_color_frame"/>
+    <child link="camera_color_optical_frame"/>
+    <origin xyz="0 0 0" rpy="-1.5707963267948966 0 -1.5707963267948966"/>
+  </joint>
+  <link name="camera_color_optical_frame"/>
+</robot>

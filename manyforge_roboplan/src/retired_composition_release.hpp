@@ -1,21 +1,54 @@
 #pragma once
 
 #include "ros_host_composition.hpp"
-#include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_roboplan/data_exchange.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
+#include "execution_host_perception.hpp"
+#include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/error_code.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/types/retained_product.hpp>
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cstdio>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace manyforge::roboplan_backend::host_detail {
+
+/// History's condition `key` of a replaced composition whose owners did not
+/// end: it stays held (its pins with it) and is tried again until they do.
+inline void ReportCompositionNotReleased(const std::string &key, const std::string &component,
+                                         const std::string_view stage,
+                                         const std::optional<std::uint64_t> generation,
+                                         core::ErrorDTO cause) {
+  link::ErrorDetailsHostEventT details;
+  details.component_id = component;
+  details.stage = std::string(stage);
+  details.publication_generation = generation;
+  RaiseHostCondition(key, core::MakeError("retired_composition_not_released", std::move(details)),
+                     std::move(cause));
+}
+/// The error of the exception being handled.
+[[nodiscard]] inline core::ErrorDTO CaughtCause() {
+  try {
+    throw;
+  } catch (const std::exception &error) {
+    return core::CauseOf(error, core::error_codes::kInternalError, "kernel");
+  } catch (...) {
+    return core::MakeError(core::error_codes::kInternalError);
+  }
+}
+[[nodiscard]] inline std::string DiscardCondition(const std::string &component) {
+  return "discarded_composition:" + component;
+}
 
 struct RetainedComponentSnapshot final {
   std::shared_ptr<RetainedExecutionHost> runtime;
@@ -45,13 +78,21 @@ struct RetainedComponentSnapshot final {
   std::optional<RetainedMeasuredJointStateLane> measured_joint_state_lane{};
   /// A retained simulator keeps its Program requests with its adapter.
   std::shared_ptr<ISimulationRequests> simulation_requests{};
+  std::shared_ptr<IDataExchange> data_exchange{};
+  /// A retained perception component keeps its element (requests and part
+  /// list) with its adapter.
+  std::shared_ptr<engine_elements::PerceptionElement> perception{};
+  /// The component's occupancy map, if it has one. Only an exact view
+  /// refresh keeps it; a full Load makes a new one with a new adapter.
+  std::shared_ptr<OccupancyMapHost> occupancy_map{};
 };
 
 struct PendingDiscard final {
   std::unique_ptr<Composition> root;
   std::vector<RetainedComponentSnapshot> snapshots;
   std::string component_id;
-  bool logged{false};
+  /// Its DiscardCondition is raised.
+  bool reported{false};
 };
 
 // Owns the copied snapshots through all exits from an Apply.
@@ -266,6 +307,14 @@ bool RetryPendingCompositionDiscards(
         auto &pending = *it;
         const char *stage = "join";
         std::optional<std::size_t> current_group;
+        const auto failed = [&](core::ErrorDTO cause) {
+          if (cache && current_group)
+            cache->group_failures[*current_group] = {stage, "internal_error"};
+          if (!std::exchange(pending.reported, true))
+            ReportCompositionNotReleased(DiscardCondition(pending.component_id),
+                                         pending.component_id, stage, std::nullopt,
+                                         std::move(cause));
+        };
         try {
         auto *const owner = stable_addressed_kernel();
         if (!owner) throw std::runtime_error("addressed kernel unavailable");
@@ -294,6 +343,7 @@ bool RetryPendingCompositionDiscards(
           }
         }
         std::string code;
+        std::optional<core::ErrorDTO> cause;  // `code`'s own error, where it was seen here.
         for (const auto &pin : pins) {
           const auto handle = pin.handle;
           const bool unique_handle = handle && !protected_owners.handles.contains(handle.get());
@@ -366,7 +416,10 @@ bool RetryPendingCompositionDiscards(
             else {
               if (cache) cache->engines.emplace(engine, "internal_error");
               const auto result = engine->detach(deadline);
-              if (!result.ok()) code = result.error().code;
+              if (!result.ok()) {
+                code = result.error().code;
+                cause = result.error();
+              }
               if (cache) cache->engines.at(engine) = code;
             }
             if (!code.empty()) {
@@ -397,10 +450,14 @@ bool RetryPendingCompositionDiscards(
               if (cache) cache->subscriptions.emplace(engine, "internal_error");
               const auto result = owner->release_retired_engine(engine);
               if (!result.ok()) {
-                const auto reason = result.error().details.find("reason");
-                if (result.error().code != "missing_reference" || reason == result.error().details.end() ||
-                    reason->second != "retired_participant_engine_subscription_absent")
-                  code = result.error().code;
+                const auto *const error = &result.error();
+                if (error->code != "missing_reference" ||
+                    !core::HasReason(
+                        *error, core::ErrorReason::
+                                     retired_participant_engine_subscription_absent)) {
+                  code = error->code;
+                  cause = *error;
+                }
               }
               if (cache) cache->subscriptions.at(engine) = code;
             }
@@ -415,31 +472,26 @@ bool RetryPendingCompositionDiscards(
           }
         }
         if (effects_only) { ++it; continue; }
-        if (code.empty()) { it = pending_discards.erase(it); continue; }
-        if (!pending.logged) {
-          const auto component = content_identity::canonical_json(CanonicalValue(
-              pending.component_id.size() <= 256U ? pending.component_id : "<too_long>"));
-          const auto reason = content_identity::canonical_json(CanonicalValue(
-              code.size() <= 128U ? code : "internal_error"));
-          std::fprintf(stderr, "{\"code\":%s,\"component\":%s,\"stage\":\"%s\"}\n",
-                       reason.c_str(), component.c_str(), stage);
-          pending.logged = true;
+        if (code.empty()) {
+          const bool reported = pending.reported;
+          const auto component = std::move(pending.component_id);
+          it = pending_discards.erase(it);
+          // The component's condition ends with its last reported discard.
+          if (reported &&
+              std::none_of(pending_discards.begin(), pending_discards.end(),
+                           [&](const PendingDiscard &other) {
+                             return other.reported && other.component_id == component;
+                           }))
+            ClearHostCondition(DiscardCondition(component));
+          continue;
         }
+        if (!std::exchange(pending.reported, true))
+          ReportCompositionNotReleased(DiscardCondition(pending.component_id), pending.component_id,
+                                       stage, std::nullopt,
+                                       cause ? std::move(*cause) : core::MakeError(code));
         ++it;
         } catch (...) {
-          if (cache && current_group)
-            cache->group_failures[*current_group] = {stage, "internal_error"};
-          if (!pending.logged) {
-            try {
-              const auto component = content_identity::canonical_json(CanonicalValue(
-                  pending.component_id.size() <= 256U ? pending.component_id : "<too_long>"));
-              std::fprintf(stderr, "{\"code\":\"internal_error\",\"component\":%s,\"stage\":\"%s\"}\n",
-                           component.c_str(), stage);
-            } catch (...) {
-              std::fputs("{\"code\":\"internal_error\",\"component\":\"<unavailable>\",\"stage\":\"exception\"}\n", stderr);
-            }
-            pending.logged = true;
-          }
+          failed(CaughtCause());
           ++it;
         }
     }
@@ -528,18 +580,11 @@ void SettleApplyPendingSnapshots(
       snapshots, kernel, registrations, deadline, protection, &cache, false, false, settle_handle));
   } catch (...) {
     // A protection failure cannot safely release any unprocessed snapshot.
-    for (auto &entry : snapshots) {
-      if (entry.logged) continue;
-      try {
-        const auto component = content_identity::canonical_json(CanonicalValue(
-            entry.component_id.size() <= 256U ? entry.component_id : "<too_long>"));
-        std::fprintf(stderr, "{\"code\":\"internal_error\",\"component\":%s,\"stage\":\"join\"}\n",
-                     component.c_str());
-      } catch (...) {
-        std::fputs("{\"code\":\"internal_error\",\"component\":\"<unavailable>\",\"stage\":\"join\"}\n", stderr);
-      }
-      entry.logged = true;
-    }
+    const auto cause = CaughtCause();
+    for (auto &entry : snapshots)
+      if (!std::exchange(entry.reported, true))
+        ReportCompositionNotReleased(DiscardCondition(entry.component_id), entry.component_id,
+                                     "join", std::nullopt, cause);
   }
   for (auto &entry : snapshots) pending.push_back(std::move(entry));
 }
@@ -561,42 +606,72 @@ core::Result<void> ReleaseDiscardedCompositionSubscriptions(
     const auto released = owner.release_retired_engine(engine);
     if (released.ok()) continue;
     const auto &error = released.error();
-    const auto reason = error.details.find("reason");
-    if (error.code == "missing_reference" && reason != error.details.end() &&
-        reason->second == "retired_participant_engine_subscription_absent")
+    if (error.code == "missing_reference" &&
+        core::HasReason(
+            error,
+            core::ErrorReason::retired_participant_engine_subscription_absent))
       continue;
     return core::Result<void>::Err(error);
   }
   return core::Result<void>::Ok();
 }
 
-template <class KernelGetter, class Snapshot, class Index, class Retire, class Reclaim, class RequireFn>
+template <class ManagedMutex, class KernelGetter, class Snapshot, class Index, class Retire,
+          class Reclaim, class RequireFn>
 void TryReleaseRetiredComposition(
-    std::mutex &managed_composition_mutex,
+    ManagedMutex &managed_composition_mutex,
     std::unique_ptr<Composition> &active_managed_composition,
     std::unique_ptr<Composition> &prepared_managed_composition,
     std::unique_ptr<Composition> &failed_prepared_composition,
     std::unique_ptr<Composition> &retired_managed_composition,
     std::set<core::IResolvedParticipantExecutionEngine *> &retired_registration_engines,
-    const Composition *&retired_failure_logged_for,
+    const Composition *&retired_failure_reported_for,
+    std::optional<RetiringOccupancyMap> &retiring_occupancy_map,
     KernelGetter &&stable_addressed_kernel, Snapshot &&snapshot_registration_engines,
     Index &&IndexNativeComponentCompositions, Retire &&retire_process,
     Reclaim &&reclaim, RequireFn &&require,
     const std::vector<ProtectedCompositionPins> &extra = {},
     const std::set<core::IResolvedParticipantExecutionEngine *> &extra_exact = {}) {
+    // Keep an outgoing device until its late result is recorded. Drop the
+    // last reference after the lock so its worker can join outside the lock.
+    std::vector<std::shared_ptr<IDataExchange>> outgoing_devices;
     std::unique_lock lock(managed_composition_mutex);
+    // OD-649: the retiring-map hold, once nothing holds the map's source
+    // any more (that last release woke this thread): the control's final
+    // release, and its adapter's join, here on the owner thread, outside
+    // the lock. A source still held keeps only the hold, never a
+    // composition.
+    const auto settle_retiring_map = [&] {
+      if (!retiring_occupancy_map || retiring_occupancy_map->source->held()) return;
+      auto released = std::exchange(retiring_occupancy_map, std::nullopt);
+      lock.unlock();
+      released.reset();
+      lock.lock();
+    };
     auto *const owner = stable_addressed_kernel();
     if (owner == nullptr) {
       return;
     }
     if (retired_managed_composition == nullptr) {
-      retired_failure_logged_for = nullptr;
+      retired_failure_reported_for = nullptr;
       require(retired_registration_engines.empty(),
               "retired engine snapshot has no retired composition");
       reclaim();
+      settle_retiring_map();
       return;
     }
     const auto *const retiring = retired_managed_composition.get();
+    for (const auto &[id, view] : IndexNativeComponentCompositions(*retiring)) {
+      if (!view->data_exchange) continue;
+      if (active_managed_composition) {
+        const auto active = IndexNativeComponentCompositions(*active_managed_composition);
+        if (std::any_of(active.begin(), active.end(), [&](const auto &row) {
+              return row.first == id && row.second->data_exchange == view->data_exchange;
+            })) continue;
+      }
+      if (view->data_exchange->Busy()) return;
+      outgoing_devices.push_back(view->data_exchange);
+    }
     const auto protected_owners = BuildProtectedCompositionClosure(
         {active_managed_composition.get(), prepared_managed_composition.get(),
          failed_prepared_composition.get()}, retiring, snapshot_registration_engines, extra, {}, extra_exact);
@@ -633,26 +708,21 @@ void TryReleaseRetiredComposition(
     if (!collect_retired(retiring)) return;
     lock.unlock();
     bool owner_failed = false;
-    const auto log_retired_failure = [&](const RetiredOwner &item,
-                                         const char *stage,
-                                         const std::string &failure_code) {
-      if (retired_failure_logged_for == retiring) return;
-      const auto component = content_identity::canonical_json(CanonicalValue(
-          item.component.size() <= 256U ? item.component : "<too_long>"));
-      const auto code = content_identity::canonical_json(CanonicalValue(
-          failure_code.size() <= 128U ? failure_code : "internal_error"));
-      std::fprintf(stderr, "{\"code\":%s,\"component\":%s,\"generation\":%llu,\"stage\":\"%s\"}\n",
-                   code.c_str(), component.c_str(),
-                   static_cast<unsigned long long>(retiring->publication_generation.value()), stage);
-      retired_failure_logged_for = retiring;
+    const auto generation = retiring->publication_generation.value();
+    const auto condition = "retired_composition:" + std::to_string(generation);
+    // Without the lock.
+    const auto report_retired_failure = [&](const std::string &component, const char *stage,
+                                            core::ErrorDTO cause) {
+      if (std::exchange(retired_failure_reported_for, retiring) == retiring) return;
+      ReportCompositionNotReleased(condition, component, stage, generation, std::move(cause));
     };
     for (const auto &item : unique_owners) {
-      if (!item.handle) { log_retired_failure(item, "join", "internal_error"); owner_failed = true; break; }
+      if (!item.handle) { report_retired_failure(item.component, "join", core::MakeError(core::error_codes::kInternalError)); owner_failed = true; break; }
       const auto deadline = item.handle->OwnerShutdownDeadline().value();
       if (item.close_handle) {
         const auto result = item.handle->QuiesceForHostShutdown(deadline);
         if (result.outcome != RetainedRos2ControlRuntimeHandle::HostQuiesceOutcome::kSettled) {
-          log_retired_failure(item, result.stage, result.code);
+          report_retired_failure(item.component, result.stage, core::MakeError(result.code));
           owner_failed = true;
           break;
         }
@@ -660,7 +730,7 @@ void TryReleaseRetiredComposition(
       if (item.engine) {
         const auto detached = item.engine->detach(deadline);
         if (!detached.ok()) {
-          log_retired_failure(item, "join", detached.error().code);
+          report_retired_failure(item.component, "join", detached.error());
           owner_failed = true;
           break;
         }
@@ -708,15 +778,39 @@ void TryReleaseRetiredComposition(
         ++engine;
         continue;
       }
-      if (!owner->release_retired_engine(*engine).ok()) {
+      if (const auto released = owner->release_retired_engine(*engine); !released.ok()) {
+        lock.unlock();
+        report_retired_failure(retiring->controllable_component_id.value(), "subscription_release",
+                               released.error());
         return;
       }
       engine = retired_registration_engines.erase(engine);
     }
     retired_registration_engines.clear();
-    retired_managed_composition.reset();
-    retired_failure_logged_for = nullptr;
+    // OD-649: a retired map (one the active composition does not keep)
+    // leaves only its source owner and control in the retiring-map hold;
+    // the composition goes now, its projections, pins, publishers, mask
+    // authority and planner feed with it (each a holder of the source), and
+    // the reclaim drops the registry's projections it no longer pins. What
+    // still holds the source then is outside the composition (a cancelled
+    // pass, a tick's bundle, a planner request's feed copy, a projection
+    // job): its last release wakes this thread (the eventfd), which settles
+    // the hold. The commit's preflight keeps the hold to one.
+    if (const auto &map = retired_managed_composition->cell_occupancy_map;
+        map && (!active_managed_composition || active_managed_composition->cell_occupancy_map != map)) {
+      require(!retiring_occupancy_map, "a second retired occupancy map while one is still read");
+      retiring_occupancy_map = RetiringOccupancyMap{map->source, map->control};
+    }
+    // The root is destroyed outside the composition mutex (its components'
+    // destructors may post their open anomaly records to the Kernel).
+    auto released = std::move(retired_managed_composition);
+    const bool reported = std::exchange(retired_failure_reported_for, nullptr) == retiring;
+    lock.unlock();
+    if (reported) ClearHostCondition(condition);
+    released.reset();
+    lock.lock();
     reclaim();
+    settle_retiring_map();
 }
 
 } // namespace manyforge::roboplan_backend::host_detail

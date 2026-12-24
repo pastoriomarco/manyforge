@@ -13,12 +13,27 @@
 #include <manyforge_deployment/artifact_codec.hpp>
 
 #include <manyforge_core/types/carried_object_lost.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include "manyforge_headless/operator_alarm_catalog.hpp"
+#include "manyforge_headless/operator_alarm_owner.hpp"
 
 namespace manyforge::headless {
 namespace {
 
 using content_identity::CanonicalValue;
+
+/// Run a catalog refusal and check the typed problem it carries.
+template <typename Callback>
+void ExpectCatalogProblem(Callback &&callback, const std::string_view path,
+                          const manyforge::core::ProblemKind kind) {
+  try {
+    callback();
+    ADD_FAILURE() << "expected the alarm catalog to refuse the document";
+  } catch (const OperatorAlarmCatalogError &error) {
+    EXPECT_EQ(error.problem().path, path);
+    EXPECT_EQ(error.problem().problem, kind);
+  }
+}
 
 class TemporaryDirectory final {
 public:
@@ -85,6 +100,35 @@ std::string Redigest(std::string source) {
   return source;
 }
 
+constexpr std::string_view kRuntimeCollision = "manyforge.motion.runtime_collision";
+
+/// Address the definition in the source order the decoder uses for diagnostics.
+std::string RuntimeCollisionField(const std::string &source, const std::string_view field) {
+  const auto root = deployment::parse_strict_json_model_yaml(source).root();
+  const auto &definitions = root.find_object_member("definitions")->as_array();
+  for (std::size_t index = 0; index < definitions.size(); ++index) {
+    if (definitions[index].find_object_member("definition_id")->as_string() == kRuntimeCollision)
+      return "definitions[" + std::to_string(index) + "]." + std::string(field);
+  }
+  throw std::runtime_error("runtime collision definition is absent");
+}
+
+std::string ReplaceRuntimeCollisionText(std::string source, const std::string_view before,
+                                        const std::string_view after) {
+  constexpr std::string_view row_prefix = "  - definition_id: ";
+  const auto row = source.find(std::string(row_prefix) + std::string(kRuntimeCollision) + "\n");
+  if (row == std::string::npos) {
+    throw std::runtime_error("runtime collision definition is absent");
+  }
+  const auto end = source.find(row_prefix, row + row_prefix.size());
+  const auto field = source.find(before, row);
+  if (field == std::string::npos || field >= end) {
+    throw std::runtime_error("runtime collision definition lacks the expected text");
+  }
+  source.replace(field, before.size(), after);
+  return source;
+}
+
 // V2-5: acknowledgement never gates work. The Program failure alarm needs
 // acknowledgement for History but gates no motion (an automatic or operator
 // Retry is never refused because it is unacknowledged).
@@ -105,10 +149,10 @@ TEST(OperatorAlarmCatalog,
 TEST(OperatorAlarmCatalog, LoadsThePackagedDigestVerifiedClosedCatalog) {
   const auto catalog = OperatorAlarmCatalog::Load(PackagedCatalog());
   EXPECT_EQ(catalog.schema_version(), "manyforge.operator_alarm_catalog.v1");
-  EXPECT_EQ(catalog.catalog_version(), "2.13.0");
+  EXPECT_EQ(catalog.catalog_version(), "2.15.0");
   EXPECT_EQ(catalog.descriptor_digest(),
             "sha256:"
-            "91ecd935863feb4c6aa72700ab88b846cfd55a07d66f29efdbfae871254b9fde");
+            "97295e79593e308c4859640db1639c47b92d812971406cd346c6b418c8202c49");
   ASSERT_FALSE(catalog.definitions().empty());
   // The dedicated carried-object alarm repeats its error row's compact text,
   // needs acknowledgement and gates no motion.
@@ -159,6 +203,40 @@ TEST(OperatorAlarmCatalog, LoadsThePackagedDigestVerifiedClosedCatalog) {
   EXPECT_EQ(component_fault->clear_authority, component_fault->set_authority);
   EXPECT_EQ(component_fault->runtime_modes, (std::vector<std::string>{"all"}));
   EXPECT_EQ(component_fault->max_evidence_refs, 1U);
+  // An e-stop, an unexpected offline and a silent Program engine: shown until
+  // acknowledged, never a motion gate of their own.
+  for (const auto &[id, authority] :
+       {std::pair{"manyforge.runtime.component_estop",
+                  "manyforge.component_coordinator.fault_condition"},
+        std::pair{"manyforge.runtime.component_offline",
+                  "manyforge.component_coordinator.fault_condition"},
+        std::pair{"manyforge.runtime.program_engine_silent",
+                  "manyforge.headless.manager_fault_condition"}}) {
+    const auto *definition = catalog.Find(id);
+    ASSERT_NE(definition, nullptr) << id;
+    EXPECT_EQ(definition->priority, "high") << id;
+    EXPECT_TRUE(definition->acknowledgement_required) << id;
+    EXPECT_FALSE(definition->requires_motion_attention) << id;
+    EXPECT_EQ(definition->set_authority, authority) << id;
+    EXPECT_EQ(definition->clear_authority, authority) << id;
+    EXPECT_EQ(definition->adapter_id, "manyforge.alarm_adapter.runtime_health_condition") << id;
+  }
+  // The three I/O anomaly alarms: runtime health, acknowledged, no motion gate,
+  // set and cleared by Headless's I/O anomaly authority.
+  // OD-579: evidence carries the error reference and the History event ID.
+  for (const auto *id : {"manyforge.io.output_overwritten", "manyforge.io.wrong_io_seq_number",
+                         "manyforge.io.output_externally_set"}) {
+    const auto *definition = catalog.Find(id);
+    ASSERT_NE(definition, nullptr) << id;
+    EXPECT_EQ(definition->alarm_class, "runtime_health") << id;
+    EXPECT_EQ(definition->adapter_id, "manyforge.alarm_adapter.runtime_health_condition") << id;
+    EXPECT_EQ(definition->set_authority, "manyforge.headless.io_anomaly_condition") << id;
+    EXPECT_EQ(definition->clear_authority, definition->set_authority) << id;
+    EXPECT_TRUE(definition->acknowledgement_required) << id;
+    EXPECT_FALSE(definition->requires_motion_attention) << id;
+    EXPECT_EQ(definition->max_evidence_refs, 2U) << id;
+  }
+  EXPECT_EQ(catalog.Find("manyforge.io.wrong_io_seq_number")->priority, "high");
   // Lost operation records clear by themselves and gate no motion.
   const auto *records_lost =
       catalog.Find("manyforge.runtime.operation_journal_write_fault");
@@ -244,85 +322,88 @@ TEST(OperatorAlarmCatalog,
   ASSERT_NE(title, std::string::npos);
   tampered.replace(title, std::string("Runtime collision stop").size(),
                    "Changed collision stop");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(tampered),
-               OperatorAlarmCatalogError);
+  ExpectCatalogProblem(
+      [&]() { static_cast<void>(OperatorAlarmCatalog::Decode(tampered)); },
+      "descriptor_digest", manyforge::core::ProblemKind::integrity_failed);
 
   auto unknown = source;
   const auto definitions = unknown.find("definitions:");
   ASSERT_NE(definitions, std::string::npos);
   unknown.insert(definitions, "unknown: true\n");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(unknown),
-               OperatorAlarmCatalogError);
+  ExpectCatalogProblem(
+      [&]() { static_cast<void>(OperatorAlarmCatalog::Decode(unknown)); }, "",
+      manyforge::core::ProblemKind::unknown_member);
 
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(
-                   "schema_version: manyforge.operator_alarm_catalog.v1\n"
-                   "schema_version: duplicate\n"),
-               OperatorAlarmCatalogError);
-  EXPECT_THROW(
-      OperatorAlarmCatalog::Decode("base: &base {value: one}\ncopy: *base\n"),
-      OperatorAlarmCatalogError);
-  EXPECT_THROW(OperatorAlarmCatalog::Decode("value: !!str text\n"),
-               OperatorAlarmCatalogError);
+  ExpectCatalogProblem(
+      [&]() {
+        static_cast<void>(OperatorAlarmCatalog::Decode(
+            "schema_version: manyforge.operator_alarm_catalog.v1\n"
+            "schema_version: duplicate\n"));
+      },
+      "document", manyforge::core::ProblemKind::syntax);
+  ExpectCatalogProblem(
+      [&]() {
+        static_cast<void>(OperatorAlarmCatalog::Decode(
+            "base: &base {value: one}\ncopy: *base\n"));
+      },
+      "document", manyforge::core::ProblemKind::syntax);
+  ExpectCatalogProblem(
+      [&]() {
+        static_cast<void>(OperatorAlarmCatalog::Decode("value: !!str text\n"));
+      },
+      "document", manyforge::core::ProblemKind::syntax);
 
-  auto invalid_authority = source;
-  const auto authority =
-      invalid_authority.find("manyforge.kernel.runtime_collision_condition");
-  ASSERT_NE(authority, std::string::npos);
-  invalid_authority.replace(
-      authority,
-      std::string("manyforge.kernel.runtime_collision_condition").size(),
-      "InvalidAuthority");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(Redigest(invalid_authority)),
-               OperatorAlarmCatalogError);
+  const auto invalid_authority = ReplaceRuntimeCollisionText(
+      source, "set_authority: manyforge.kernel.runtime_collision_condition",
+      "set_authority: InvalidAuthority");
+  ExpectCatalogProblem(
+      [&]() { static_cast<void>(OperatorAlarmCatalog::Decode(Redigest(invalid_authority))); },
+      RuntimeCollisionField(source, "set_authority"),
+      manyforge::core::ProblemKind::invalid_identifier);
 
-  auto invalid_template = source;
-  const auto placeholder = invalid_template.find("{subject_id}");
-  ASSERT_NE(placeholder, std::string::npos);
-  invalid_template.replace(placeholder, std::string("{subject_id}").size(),
-                           "{unknown}");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(Redigest(invalid_template)),
-               OperatorAlarmCatalogError);
+  const auto invalid_template = ReplaceRuntimeCollisionText(
+      source, "Collision stop on {subject_id}", "Collision stop on {unknown}");
+  ExpectCatalogProblem(
+      [&]() { static_cast<void>(OperatorAlarmCatalog::Decode(Redigest(invalid_template))); },
+      RuntimeCollisionField(source, "message_template"),
+      manyforge::core::ProblemKind::unsupported);
 
-  auto invalid_mode = source;
-  const auto mode = invalid_mode.find("      - program\n");
-  ASSERT_NE(mode, std::string::npos);
-  invalid_mode.replace(mode, std::string("      - program\n").size(),
-                       "      - Invalid\n");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(Redigest(invalid_mode)),
-               OperatorAlarmCatalogError);
+  const auto invalid_mode = ReplaceRuntimeCollisionText(
+      source, "      - program\n", "      - Invalid\n");
+  ExpectCatalogProblem(
+      [&]() { static_cast<void>(OperatorAlarmCatalog::Decode(Redigest(invalid_mode))); },
+      RuntimeCollisionField(source, "runtime_modes"),
+      manyforge::core::ProblemKind::invalid_identifier);
 }
 
 TEST(OperatorAlarmCatalog, AcknowledgementPolicyIsPerDefinition) {
   const auto source = ReadFile(PackagedCatalog());
   constexpr std::string_view kRequired = "    acknowledgement_required: true\n";
-  constexpr std::string_view kNotRequired =
-      "    acknowledgement_required: false\n";
 
-  // The first definition may drop acknowledgement like the alarm-scope one.
-  auto no_ack = source;
-  const auto first = no_ack.find(kRequired);
-  ASSERT_NE(first, std::string::npos);
-  no_ack.replace(first, kRequired.size(), kNotRequired);
+  const auto no_ack = ReplaceRuntimeCollisionText(
+      source, kRequired, "    acknowledgement_required: false\n");
   const auto decoded = OperatorAlarmCatalog::Decode(Redigest(no_ack));
-  EXPECT_FALSE(
-      decoded.Find("manyforge.motion.runtime_collision")->acknowledgement_required);
+  const auto *collision = decoded.Find(kRuntimeCollision);
+  ASSERT_NE(collision, nullptr);
+  EXPECT_FALSE(collision->acknowledgement_required);
+  const auto *exchange = decoded.Find("manyforge.runtime.data_exchange_low");
+  ASSERT_NE(exchange, nullptr);
+  EXPECT_TRUE(exchange->acknowledgement_required);
 
-  // A required acknowledgement reason needs a required acknowledgement.
-  auto reason = no_ack;
-  constexpr std::string_view kNoReason =
-      "    acknowledgement_reason_required: false\n";
-  const auto reason_field = reason.find(kNoReason, first);
-  ASSERT_NE(reason_field, std::string::npos);
-  reason.replace(reason_field, kNoReason.size(),
-                 "    acknowledgement_reason_required: true\n");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(Redigest(reason)),
-               OperatorAlarmCatalogError);
+  const auto reason = ReplaceRuntimeCollisionText(
+      no_ack, "    acknowledgement_reason_required: false\n",
+      "    acknowledgement_reason_required: true\n");
+  ExpectCatalogProblem(
+      [&]() { static_cast<void>(OperatorAlarmCatalog::Decode(Redigest(reason))); },
+      RuntimeCollisionField(source, "acknowledgement_reason_required"),
+      manyforge::core::ProblemKind::invalid_value);
 
-  auto not_boolean = source;
-  not_boolean.replace(first, kRequired.size(),
-                      "    acknowledgement_required: until_acknowledged\n");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(Redigest(not_boolean)),
-               OperatorAlarmCatalogError);
+  const auto not_boolean = ReplaceRuntimeCollisionText(
+      source, kRequired, "    acknowledgement_required: until_acknowledged\n");
+  ExpectCatalogProblem(
+      [&]() { static_cast<void>(OperatorAlarmCatalog::Decode(Redigest(not_boolean))); },
+      RuntimeCollisionField(source, "acknowledgement_required"),
+      manyforge::core::ProblemKind::wrong_type);
 }
 
 TEST(OperatorAlarmCatalog, RejectsSymlinkAndNonCatalogFiles) {
@@ -334,11 +415,22 @@ TEST(OperatorAlarmCatalog, RejectsSymlinkAndNonCatalogFiles) {
   }
   const auto link = directory.path() / "catalog-link.yaml";
   std::filesystem::create_symlink(target.filename(), link);
-  EXPECT_THROW(OperatorAlarmCatalog::Load(link), OperatorAlarmCatalogError);
+  try {
+    static_cast<void>(OperatorAlarmCatalog::Load(link));
+    ADD_FAILURE() << "a symbolic link was accepted as the runtime catalog";
+  } catch (const OperatorAlarmCatalogError &error) {
+    EXPECT_EQ(error.problem().path, "catalog.open");
+    EXPECT_EQ(error.problem().problem,
+              manyforge::core::ProblemKind::not_allowed);
+    // The operating system's refusal (ELOOP) is the outside text.
+    EXPECT_FALSE(error.external_text().empty());
+  }
 
   const auto empty = directory.path() / "empty.yaml";
   { std::ofstream stream(empty); }
-  EXPECT_THROW(OperatorAlarmCatalog::Load(empty), OperatorAlarmCatalogError);
+  ExpectCatalogProblem(
+      [&]() { static_cast<void>(OperatorAlarmCatalog::Load(empty)); },
+      "document", manyforge::core::ProblemKind::empty);
 }
 
 } // namespace
@@ -347,14 +439,13 @@ TEST(OperatorAlarmCatalog, RejectsSymlinkAndNonCatalogFiles) {
 // (no acknowledgement) can gate motion.
 TEST(OperatorAlarmCatalog, RefusesAnAcknowledgementAlarmThatGatesMotion) {
   const auto source = ReadFile(PackagedCatalog());
-  // The first definition (runtime collision) requires acknowledgement.
-  constexpr std::string_view kNoMotion = "    requires_motion_attention: false\n";
-  auto gating = source;
-  const auto field = gating.find(kNoMotion);
-  ASSERT_NE(field, std::string::npos);
-  ASSERT_LT(field, gating.find("  - definition_id:", gating.find("  - definition_id:") + 1U));
-  gating.replace(field, kNoMotion.size(), "    requires_motion_attention: true\n");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(Redigest(gating)), OperatorAlarmCatalogError);
+  const auto gating = ReplaceRuntimeCollisionText(
+      source, "    requires_motion_attention: false\n",
+      "    requires_motion_attention: true\n");
+  ExpectCatalogProblem(
+      [&]() { static_cast<void>(OperatorAlarmCatalog::Decode(Redigest(gating))); },
+      RuntimeCollisionField(source, "requires_motion_attention"),
+      manyforge::core::ProblemKind::invalid_value);
 }
 
 } // namespace manyforge::headless

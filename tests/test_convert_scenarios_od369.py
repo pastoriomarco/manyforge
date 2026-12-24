@@ -1,4 +1,5 @@
-"""Tests for scripts/convert_scenarios_od369.py (retired Program profile)."""
+"""Tests for scripts/convert_scenarios_od369.py (retired Program profile,
+removed compatibility labels)."""
 
 from __future__ import annotations
 
@@ -112,11 +113,40 @@ def test_program_file_with_the_retired_profile_gets_a_current_revision(
     assert path.read_bytes() == before
 
 
-def test_program_file_lane_labels_are_removed(tmp_path: Path, capsys) -> None:
+def test_scenario_compatibility_labels_are_removed(tmp_path: Path, capsys) -> None:
+    catalog = build_node_environment().catalog
+    document = build_scenario_document(
+        scenario_id="labelled_cell", name="labelled_cell", description="",
+        program_draft=empty_authoring(catalog), deployment_draft=None,
+        manyforge_version="0.5.0", last_known_status="ready")
+    project = Path(save_scenario_artifact(document, str(tmp_path / "labelled_cell.scenario"),
+                                          allowed_roots=[str(tmp_path)], overwrite=False))
+    member = project / "program.yaml"
+    value = json.loads(member.read_text(encoding="utf-8"))
+    value["compatibility"] = {"assistant": "optional", "requires": [], "tags": ["pick"]}
+    member.write_text(json.dumps(value) + "\n", encoding="utf-8")
+
+    module = _module()
+    assert module.main(["--dry-run", str(project)]) == 0
+    assert "would convert: program.yaml: compatibility removed" in capsys.readouterr().out
+    assert "compatibility" in json.loads(member.read_text(encoding="utf-8"))
+    assert module.main([str(project)]) == 0
+    assert "program.yaml: compatibility removed" in capsys.readouterr().out
+    loaded, _, _ = capture_scenario_artifact(str(project), allowed_roots=[str(tmp_path)])
+    assert "compatibility" not in loaded["program_draft"]
+
+    snapshot = _snapshot(project)
+    assert module.main([str(project)]) == 0
+    assert "already current" in capsys.readouterr().out
+    assert _snapshot(project) == snapshot
+
+
+def test_program_file_compatibility_labels_are_removed(tmp_path: Path, capsys) -> None:
     source = _ROOT / "examples" / "pick_and_place_minimal.program.yaml"
     lines = source.read_text(encoding="utf-8").splitlines(keepends=True)
-    at = lines.index("compatibility:\n") + 1
-    lines[at:at] = ["  lanes:\n", "  - manyforge-only\n"]
+    at = next(index for index, line in enumerate(lines) if line.startswith("catalog:"))
+    lines[at:at] = ["compatibility:\n", "  assistant: optional\n", "  lanes:\n",
+                    "  - manyforge-only\n", "  tags:\n", "  - pick\n"]
     old = _load("".join(lines))
     lines = [f"program_revision: {_revision(old)}\n"
              if line.startswith("program_revision:") else line for line in lines]
@@ -125,9 +155,11 @@ def test_program_file_lane_labels_are_removed(tmp_path: Path, capsys) -> None:
 
     module = _module()
     assert module.main([str(path)]) == 0
-    assert "compatibility.lanes removed" in capsys.readouterr().out
+    assert "compatibility removed" in capsys.readouterr().out
     converted = _load(path.read_text(encoding="utf-8"))
-    expected = {**old, "compatibility": {key: value for key, value in old["compatibility"].items()
-                                          if key != "lanes"}}
+    expected = {key: value for key, value in old.items() if key != "compatibility"}
     assert converted == {**expected, "program_revision": converted["program_revision"]}
+    verify_content_identity(converted, own_field="program_revision",
+                            identity_domain="program-revision",
+                            api_version=converted["api_version"], label=str(path))
     Program(path, build_node_environment().catalog)

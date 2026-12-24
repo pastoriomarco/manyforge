@@ -1,6 +1,7 @@
 #pragma once
 
 #include <manyforge_component_manager/manager_active_runtime_coordinator.hpp>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_component_manager/manager_apply_fence_coordinator.hpp>
 #include <manyforge_component_manager/manager_apply_fence_release_coordinator.hpp>
 #include <manyforge_component_manager/manager_planned_maintenance_coordinator.hpp>
@@ -21,6 +22,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace manyforge::component_manager {
@@ -49,9 +51,9 @@ ValidateManagerPneumaticNoneProcessOwner(
     const ManagerComponentProcessInventoryRequestDTO &expected_inventory_request,
     const ManagerComponentProcessOccurrenceDTO &occurrence);
 
-class ManagerNamedApplyCoordinatorError : public std::runtime_error {
+class ManagerNamedApplyCoordinatorError : public ManagerProblemError {
 public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 /// Certain, pre-effect rejection of a new Apply while another Apply or an
@@ -79,6 +81,11 @@ struct ManagerNamedApplyRequestDTO final {
       parent_authoring_claim;
   ManagerSceneInitialization scene_initialization{
       ManagerSceneInitialization::kPreserve};
+  /// Required: a request without its kind is invalid.
+  std::optional<ManagerApplyKind> apply_kind{};
+  /// Required: the caller as the Apply's ingress stamped it. Kept in the
+  /// intent; not part of the replay match.
+  std::optional<manyforge::core::RequestAttributionDTO> request_attribution{};
 
   [[nodiscard]] bool valid() const noexcept;
 
@@ -121,12 +128,6 @@ struct ManagerNamedApplyResult final {
 /// interrupted operation as unknown rather than resuming it automatically.
 class ManagerNamedApplyCoordinator final {
 public:
-  /// Exact, verified Program/Binding projection captured before any Apply
-  /// effect. The source may read retained products; it must not select a
-  /// mutable public or authoring workspace.
-  using InitialSceneSource = std::function<std::vector<manyforge::core::AddObjectRequestDTO>(
-      const ManagerApplyPreparedActivationDTO &,
-      const manyforge::deployment::RetainedBundle &)>;
   /// Fresh caller continuation after the host accepted the Apply. It
   /// runs before Scene Begin and publication. Retained or recovered
   /// acceptance cannot reconstruct this callback.
@@ -142,6 +143,16 @@ public:
   /// This callback never authorizes release; the exact Kernel guards still run.
   using SuccessfulSettlementPreparation = std::function<bool(
       const ManagerApplyIntentDTO &, ManagerApplySettlementAttempt)>;
+  /// The Manager's writer of the errors it sends (OD-547 (1)): records a
+  /// terminal Apply failure's error whole once, when the failure is decided,
+  /// and returns it naming that record (its `reference`), as the journal
+  /// retains it and the Apply status carries it (`apply_terminal_failure`).
+  /// It also records, under its own event type, what an ended Apply could
+  /// not release: `apply_settlement_deferred` (its admission claim or fence;
+  /// once per distinct error) and `scene_adoption_not_ended`. Empty: no
+  /// History.
+  using FailureRecorder = std::function<manyforge::core::ErrorDTO(
+      const manyforge::core::ErrorDTO &, std::string_view event_type)>;
 
   ManagerNamedApplyCoordinator(
       SqliteManagerApplyJournal &apply_journal,
@@ -152,8 +163,6 @@ public:
           &artifact_source,
       manyforge::core::IActiveBundlePublicationStore &publication_store,
       manyforge::core::IManagerSceneProjectionMaintenancePort &scene_owner,
-      manyforge::core::IManagerSceneProjectionBootstrapPort
-          *bootstrap_scene_owner,
       manyforge::core::IManagerKernelApplyFencePort &kernel_fence,
       manyforge::core::IKernelCellAdmissionPort &cell_admission,
       IManagerSelectedRuntimeCompositionPort &runtime_composition,
@@ -164,11 +173,10 @@ public:
       std::vector<std::string> launch_environment_contracts,
       RuntimeObservationReducer::Clock clock_ns,
       ApplyIdFactory apply_id_factory,
-      InitialSceneSource initial_scene_source,
-      RuntimePreStartGuard pre_start_guard = {},
       ApplyProgressObserver apply_progress_observer = {},
       SuccessfulSettlementPreparation successful_settlement_preparation = {},
-      manyforge::deployment::SiteFacts site_facts = {});
+      manyforge::deployment::SiteFacts site_facts = {},
+      FailureRecorder failure_recorder = {});
 
   /// Validate and durably accept one exact request without advancing any
   /// runtime effect. Exact replay returns terminal evidence when it already
@@ -293,17 +301,20 @@ private:
   /// Retain a terminal failure; a known one also releases this Apply's own
   /// admission claim (or defers that release to the heartbeat).
   [[nodiscard]] ManagerNamedApplyResult RetainPreEffectFailure(
-      const PersistedManagerApplyIntent &durable, const std::string &code,
-      const manyforge::core::TypedCause &cause, ManagerApplyEffectDisposition disposition,
-      ManagerApplyEffectBoundary boundary, bool request_replayed);
+      const PersistedManagerApplyIntent &durable, manyforge::core::ErrorDTO error,
+      ManagerApplyEffectDisposition disposition, ManagerApplyEffectBoundary boundary,
+      bool request_replayed);
   /// The Manager ends this Apply itself (OD-188 P1, P2): before a fence
   /// attempt nothing outside the Manager's records changed, so it is a known
   /// before-effect failure that releases its claim; from the fence attempt
   /// on its effect is unknown.
   [[nodiscard]] ManagerNamedApplyResult EndApplyByManager(
-      const PersistedManagerApplyIntent &durable, const std::string &code,
-      const manyforge::core::TypedCause &cause);
-  /// Log a failed settlement retry once per distinct error.
+      const PersistedManagerApplyIntent &durable, manyforge::core::ErrorDTO error);
+  /// Records what an ended Apply could not release; without History one log
+  /// line.
+  void RecordNotReleased(const manyforge::core::ErrorDTO &error, std::string_view event_type,
+                         const manyforge::core::ApplyId &apply_id) const;
+  /// Record a failed settlement retry once per distinct error.
   std::optional<std::string> last_settlement_retry_error_;
   /// For a command that would wait for operation_mutex_: refused at once,
   /// `apply_busy` with `effect: none`, while an Apply step holds it (OD-145).
@@ -326,14 +337,13 @@ private:
   manyforge::core::IKernelCellAdmissionPort &cell_admission_;
   IManagerSelectedRuntimeCompositionPort &runtime_composition_port_;
   ApplyIdFactory apply_id_factory_;
-  InitialSceneSource initial_scene_source_;
   ApplyProgressObserver apply_progress_observer_;
   SuccessfulSettlementPreparation successful_settlement_preparation_;
   /// This machine's site facts: every component spec is derived with them.
   manyforge::deployment::SiteFacts site_facts_;
+  FailureRecorder failure_recorder_;
   ManagerApplyFenceCoordinator fence_coordinator_;
   ManagerPlannedMaintenanceCoordinator &planned_maintenance_;
-  ManagerActiveRuntimeCoordinator active_runtime_coordinator_;
   ManagerApplyRuntimeConvergenceCoordinator runtime_coordinator_;
   ManagerSelectedRuntimeCompositionCoordinator runtime_composition_coordinator_;
   ManagerSelectedBundleTransitionCoordinator selected_bundle_coordinator_;

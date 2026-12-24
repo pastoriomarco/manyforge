@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/types/operation_runtime.hpp>
 #include <string_view>
@@ -10,62 +12,93 @@ namespace {
 
 constexpr std::uint64_t kMaximumJsonInteger = 9'007'199'254'740'991ULL;
 
-[[nodiscard]] bool bounded_utf8(std::string_view value, std::size_t maximum) noexcept {
-  if (value.empty() || value.size() > maximum || value.find('\0') != std::string_view::npos) {
+template <std::size_t Maximum>
+[[nodiscard]] bool bounded_utf8(std::string_view value) noexcept {
+  if (value.empty() || value.size() > Maximum || value.find('\0') != std::string_view::npos) {
     return false;
   }
-  try {
-    return manyforge::content_identity::is_utf8_nfc(value);
-  } catch (...) {
-    return false;
-  }
+  std::array<std::int32_t, manyforge::content_identity::utf8_nfc_scratch_words(Maximum)> scratch;
+  return manyforge::content_identity::is_utf8_nfc(value, scratch);
 }
 
 [[nodiscard]] bool context_valid(const PublicRequestContextDTO& context) noexcept {
-  return bounded_utf8(context.source_label, kMaximumStopRequestLabelBytes);
+  return bounded_utf8<kMaximumStopRequestLabelBytes>(context.source_label);
+}
+
+[[nodiscard]] bool attribution_valid(const StopAttributionView& attribution) noexcept {
+  switch (attribution.transport) {
+    case RequestTransportDTO::kRos:
+    case RequestTransportDTO::kHttp:
+    case RequestTransportDTO::kInternal:
+    case RequestTransportDTO::kWs:   // OD-591 Q-10
+    case RequestTransportDTO::kMcp:  // OD-591 Q-10
+      break;
+    default:
+      return false;
+  }
+  switch (attribution.assurance) {
+    case RequestAssuranceDTO::kUnverified:
+      return !attribution.principal_id;
+    case RequestAssuranceDTO::kExternallyAuthenticated:
+      return !attribution.principal_id ||
+             bounded_utf8<kMaximumStopRequestLabelBytes>(*attribution.principal_id);
+  }
+  return false;
 }
 
 [[nodiscard]] bool attribution_valid(const RequestAttributionDTO& attribution) noexcept {
-  return attribution.locally_valid() &&
-         (!attribution.principal_id.has_value() ||
-          bounded_utf8(*attribution.principal_id, kMaximumStopRequestLabelBytes));
+  return attribution_valid(ViewStopAttribution(attribution));
 }
 
-template <typename StrongId>
-[[nodiscard]] bool bounded_identity(const StrongId& identity) noexcept {
-  return !identity.empty() && identity.value().size() <= kMaximumStopIdentityBytes &&
-         identity.value().find('\0') == std::string::npos;
+[[nodiscard]] bool bounded_identity(std::string_view identity) noexcept {
+  return !identity.empty() && identity.size() <= kMaximumStopIdentityBytes &&
+         identity.find('\0') == std::string_view::npos;
 }
 
 template <typename Targets, typename Key>
 [[nodiscard]] bool canonical_targets(const Targets& targets, Key&& key) {
   return !targets.empty() && targets.size() <= kMaximumStopSelectorTargets &&
-         std::is_sorted(
-             targets.begin(), targets.end(),
-             [&](const auto& left, const auto& right) { return key(left) < key(right); }) &&
-         std::adjacent_find(targets.begin(), targets.end(),
-                            [&](const auto& left, const auto& right) {
-                              return key(left) == key(right);
-                            }) == targets.end();
+         std::ranges::is_sorted(targets, {}, key) &&
+         std::ranges::adjacent_find(targets, {}, key) == targets.end();
 }
 
 }  // namespace
 
+StopIntentView ViewStopIntent(const StopIntentDTO& intent) noexcept {
+  const auto selector = std::visit([](const auto& rows) -> StopSelectorView {
+    const auto span = std::span(rows);
+    using Row = typename std::decay_t<decltype(rows)>::value_type;
+    if constexpr (std::is_same_v<Row, StopOperationTargetDTO>) return span;
+    else if constexpr (std::is_same_v<Row, StopComponentTargetDTO>) return StopComponentTargets(span);
+    else return StopResourceTargets(span);
+  }, intent.selector);
+  return {intent.request_context.request_key, intent.request_context.source_label,
+          selector, intent.reason, ViewStopAttribution(intent.attribution)};
+}
+
 std::optional<std::string_view> stop_intent_field_error(const StopIntentDTO& intent) noexcept {
-  if (!context_valid(intent.request_context)) {
+  return stop_intent_field_error(ViewStopIntent(intent));
+}
+
+std::optional<std::string_view> stop_intent_field_error(const StopIntentView& intent) noexcept {
+  if (!bounded_utf8<kMaximumStopRequestLabelBytes>(intent.source_label)) {
     return "stop_request_context_invalid";
   }
   if (!attribution_valid(intent.attribution)) {
     return "stop_request_attribution_invalid";
   }
-  if (intent.reason.has_value() && !bounded_utf8(*intent.reason, kMaximumStopReasonBytes)) {
+  if (intent.reason.has_value() && !bounded_utf8<kMaximumStopReasonBytes>(*intent.reason)) {
     return "stop_reason_invalid";
   }
+  return stop_selector_field_error(intent.selector);
+}
 
+std::optional<std::string_view> stop_selector_field_error(const StopSelectorView& selector) noexcept {
   return std::visit(
-      [](const auto& targets) -> std::optional<std::string_view> {
-        using Targets = std::decay_t<decltype(targets)>;
-        if constexpr (std::is_same_v<Targets, std::vector<StopOperationTargetDTO>>) {
+      [](const auto& view) -> std::optional<std::string_view> {
+        using Targets = std::decay_t<decltype(view)>;
+        if constexpr (std::is_same_v<Targets, std::span<const StopOperationTargetDTO>>) {
+          const auto targets = view;
           if (!canonical_targets(targets, [](const auto& target) { return target.operation_id; })) {
             return "stop_operation_targets_not_canonical";
           }
@@ -76,12 +109,13 @@ std::optional<std::string_view> stop_intent_field_error(const StopIntentDTO& int
             return "stop_operation_target_invalid";
           }
           return std::nullopt;
-        } else if constexpr (std::is_same_v<Targets, std::vector<StopComponentTargetDTO>>) {
+        } else if constexpr (std::is_same_v<Targets, StopComponentTargets>) {
+          const auto targets = view.rows();
           if (!canonical_targets(
                   targets, [](const auto& target) { return target.controllable_component_id; })) {
             return "stop_component_targets_not_canonical";
           }
-          if (std::any_of(targets.begin(), targets.end(), [](const auto& target) {
+          if (std::ranges::any_of(targets, [](const auto& target) {
                 return !bounded_identity(target.controllable_component_id) ||
                        !bounded_identity(target.expected_graph_revision) ||
                        !target.expected_component_lifecycle_generation.nonzero();
@@ -90,10 +124,11 @@ std::optional<std::string_view> stop_intent_field_error(const StopIntentDTO& int
           }
           return std::nullopt;
         } else {
+          const auto targets = view.rows();
           if (!canonical_targets(targets, [](const auto& target) { return target.resource_id; })) {
             return "stop_resource_targets_not_canonical";
           }
-          if (std::any_of(targets.begin(), targets.end(), [](const auto& target) {
+          if (std::ranges::any_of(targets, [](const auto& target) {
                 return !bounded_identity(target.resource_id) ||
                        !bounded_identity(target.expected_graph_revision);
               })) {
@@ -102,7 +137,7 @@ std::optional<std::string_view> stop_intent_field_error(const StopIntentDTO& int
           return std::nullopt;
         }
       },
-      intent.selector);
+      selector);
 }
 
 std::optional<std::string_view> full_stop_intent_field_error(
@@ -167,10 +202,10 @@ std::optional<std::string_view> recognized_stop_ingress_field_error(
   if (!attribution_valid(ingress.attribution)) {
     return "recognized_stop_ingress_attribution_invalid";
   }
-  if (!bounded_utf8(ingress.recognized_route, kMaximumStopRequestLabelBytes)) {
+  if (!bounded_utf8<kMaximumStopRequestLabelBytes>(ingress.recognized_route)) {
     return "recognized_stop_ingress_route_invalid";
   }
-  if (!bounded_utf8(ingress.reason, kMaximumStopMalformedReasonBytes) ||
+  if (!bounded_utf8<kMaximumStopMalformedReasonBytes>(ingress.reason) ||
       (ingress.reason != "recognized_stop_payload_invalid" &&
        ingress.reason != "recognized_stop_body_oversized" &&
        ingress.reason != "recognized_stop_start_not_current")) {
@@ -183,7 +218,7 @@ std::optional<std::string_view> recognized_stop_ingress_field_error(
 }
 
 bool stop_source_label_valid(const std::string_view label) noexcept {
-  return bounded_utf8(label, kMaximumStopRequestLabelBytes);
+  return bounded_utf8<kMaximumStopRequestLabelBytes>(label);
 }
 
 std::optional<std::string_view> operation_control_request_field_error(
@@ -196,7 +231,7 @@ std::optional<std::string_view> operation_control_request_field_error(
           static_cast<std::uint64_t>(kMaximumStopDurationNs)) {
     return "operation_control_target_invalid";
   }
-  if (request.reason.has_value() && !bounded_utf8(*request.reason, kMaximumStopReasonBytes)) {
+  if (request.reason.has_value() && !bounded_utf8<kMaximumStopReasonBytes>(*request.reason)) {
     return "operation_control_reason_invalid";
   }
   if (!attribution_valid(request.attribution)) {

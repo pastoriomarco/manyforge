@@ -27,7 +27,6 @@
 #include <manyforge_deployment/program_reference_diagnostics.hpp>
 #include <manyforge_deployment/retained_bundle.hpp>
 #include <manyforge_deployment/runtime_program_binding.hpp>
-#include <manyforge_deployment/scenario_program_admission.hpp>
 
 #include "activation_component_profile_internal.hpp"
 #include "build_manifest_internal.hpp"
@@ -45,8 +44,14 @@ namespace {
 namespace core = manyforge::core;
 namespace deployment = manyforge::deployment;
 
-// Headless enforces the same stdout bound, including the trailing newline.
-constexpr std::size_t kReferenceRefusalOutputBytes = 1024U * 1024U;
+// The typed refusal (OD-549 (3)): the first kept diagnostics and the total,
+// so the Apply record stays under the History record ceiling.
+[[nodiscard]] std::string encode_typed_refusal(
+    const std::vector<deployment::ProgramReferenceDiagnostic> &diagnostics) {
+  return core::ErrorJson(deployment::program_reference_refusal_error(
+      diagnostics, deployment::kRecordedReferenceDiagnosticsLimit,
+      "manyforge_prepare_activation"));
+}
 
 class ProgramReferenceRefusal final : public std::exception {
  public:
@@ -61,8 +66,7 @@ class ProgramReferenceRefusal final : public std::exception {
  private:
   static std::string encode(
       const std::vector<deployment::ProgramReferenceDiagnostic> &diagnostics) {
-    return deployment::bounded_program_reference_refusal(
-        diagnostics, kReferenceRefusalOutputBytes);
+    return encode_typed_refusal(diagnostics);
   }
   std::string output_;
 };
@@ -262,34 +266,6 @@ void require_exact_fields(const deployment::CanonicalValue &value,
   }
 }
 
-[[nodiscard]] deployment::ScenarioAssistantMode
-assistant_mode(const deployment::CanonicalValue &program) {
-  const auto &compatibility = member(program, "compatibility", "Program");
-  const auto &mode = text(member(compatibility, "assistant", "compatibility"),
-                          "compatibility.assistant");
-  if (mode == "required")
-    return deployment::ScenarioAssistantMode::kRequired;
-  if (mode == "optional")
-    return deployment::ScenarioAssistantMode::kOptional;
-  if (mode == "forbidden")
-    return deployment::ScenarioAssistantMode::kForbidden;
-  throw std::invalid_argument(
-      "Program has an unsupported assistant disposition");
-}
-
-[[nodiscard]] std::string_view
-assistant_mode_text(deployment::ScenarioAssistantMode value) {
-  switch (value) {
-  case deployment::ScenarioAssistantMode::kRequired:
-    return "required";
-  case deployment::ScenarioAssistantMode::kOptional:
-    return "optional";
-  case deployment::ScenarioAssistantMode::kForbidden:
-    return "forbidden";
-  }
-  throw std::logic_error("unknown assistant mode");
-}
-
 [[nodiscard]] std::vector<deployment::PreparedActivationArtifact> artifact_rows(
     const std::vector<deployment::detail::PreparedActivationArtifact> &artifacts) {
   std::vector<deployment::PreparedActivationArtifact> rows;
@@ -354,7 +330,8 @@ parse_scene_mesh_closure(const deployment::CanonicalValue &value) {
     auto decoded =
         deployment::detail::parse_activation_model_source_transfer_artifact(
             deployment::CanonicalValue(std::move(artifact)), uri,
-            deployment::kMaxModelSourceOpaqueArtifactBytes, "scene mesh " + uri);
+            deployment::kMaxModelSourceOpaqueArtifactBytes,
+            "scene_mesh_closure.meshes[" + uri + "]");
     if (decoded.media_type != "application/octet-stream") {
       throw std::invalid_argument("scene mesh " + uri +
                                   " must use application/octet-stream");
@@ -370,23 +347,24 @@ parse_scene_mesh_closure(const deployment::CanonicalValue &value) {
   return result;
 }
 
-/// Require the closure to capture exactly the Program's scene meshes.
-void require_program_scene_meshes(const std::vector<CapturedSceneMesh> &meshes,
-                                  const deployment::CanonicalValue &program) {
-  const auto wanted = deployment::program_scene_mesh_uris(program);
+/// Require the closure to capture exactly the Program's scene meshes and the
+/// perception components' workpiece meshes.
+void require_activation_scene_meshes(const std::vector<CapturedSceneMesh> &meshes,
+                                     const deployment::CanonicalValue &program,
+                                     const deployment::RetainedBundle &bundle) {
+  const auto wanted = deployment::activation_scene_mesh_uris(program, bundle);
   for (const auto &uri : wanted) {
     if (std::none_of(meshes.begin(), meshes.end(), [&](const auto &mesh) {
           return mesh.resource_uri == uri;
         })) {
-      throw std::invalid_argument(
-          "scene_mesh_closure does not capture the Program's scene mesh " + uri);
+      throw core::ProblemError("scene_mesh_closure.meshes[" + uri + "]",
+                               core::ProblemKind::missing);
     }
   }
   for (const auto &mesh : meshes) {
     if (!std::binary_search(wanted.begin(), wanted.end(), mesh.resource_uri)) {
-      throw std::invalid_argument("scene_mesh_closure captures " +
-                                  mesh.resource_uri +
-                                  ", which the Program does not name");
+      throw core::ProblemError("scene_mesh_closure.meshes[" + mesh.resource_uri + "]",
+                               core::ProblemKind::unknown_reference);
     }
   }
 }
@@ -473,14 +451,16 @@ void require_program_scene_meshes(const std::vector<CapturedSceneMesh> &meshes,
     throw std::invalid_argument("captured_input_digest does not match request");
   }
   const auto scene_meshes = parse_scene_mesh_closure(scene_mesh_closure);
+  // OD-477 (N2): the perception settings carry each workpiece mesh's digest.
+  deployment::detail::SceneMeshDigests mesh_digests;
+  for (const auto &mesh : scene_meshes)
+    mesh_digests.emplace(mesh.resource_uri, mesh.content_digest.value());
   const auto candidate = deployment::detail::build_prepared_activation_candidate(
       options.capability_root, deployment_value, model_source_closure,
-      prepared_model_closure, runtime_cell_id, options.publish_canonical_empty);
+      prepared_model_closure, runtime_cell_id, options.publish_canonical_empty,
+      mesh_digests);
   const auto &materialized = *candidate;
   std::shared_ptr<const deployment::ProgramBindingContract> program;
-  const auto mode = program_value.is_null()
-                        ? deployment::ScenarioAssistantMode::kOptional
-                        : assistant_mode(program_value);
   const deployment::detail::PreparedCatalogSource catalog_store(materialized.catalog_artifacts);
   // Bind the preserved authored Program to this candidate. Malformed input
   // and unexpected failures abort preparation before publication.
@@ -489,16 +469,15 @@ void require_program_scene_meshes(const std::vector<CapturedSceneMesh> &meshes,
     program = deployment::verify_program_binding_contract(
         deployment::canonical_json(program_value), *materialized.bundle,
         materialized.model_map, catalog_store);
-    deployment::verify_scenario_program_admission(
-        program->normalized_program_root(), materialized.bundle->value(),
-        materialized.deployment_compatibility, mode);
     outcome = deployment::compile_program_binding_outcome(
         *program, *materialized.bundle, materialized.model_map, catalog_store);
   }
   const auto &binding = outcome.binding;
-  require_program_scene_meshes(
-      scene_meshes, program != nullptr ? program->normalized_program_root()
-                                       : deployment::CanonicalValue(nullptr));
+  require_activation_scene_meshes(
+      scene_meshes,
+      program != nullptr ? program->normalized_program_root()
+                         : deployment::CanonicalValue(nullptr),
+      *materialized.bundle);
   auto raw_artifact_rows = artifact_rows(materialized.raw_artifacts);
   // Each captured mesh is one raw artifact (once per content), stored by
   // materialize_activation with the rest of the closure.
@@ -542,7 +521,7 @@ void require_program_scene_meshes(const std::vector<CapturedSceneMesh> &meshes,
     const auto stop_refs = deployment::required_program_io_stop_artifacts(
         *program, *binding, *materialized.bundle);
     if (!stop_refs.ok())
-      throw std::invalid_argument(stop_refs.error().details.at("reason"));
+      throw core::TypedError(stop_refs.error());
     if (!stop_refs.value().empty()) {
       if (!materialized.model_map)
         throw std::invalid_argument("io_rule_stop_model_map_mismatch");
@@ -550,7 +529,7 @@ void require_program_scene_meshes(const std::vector<CapturedSceneMesh> &meshes,
           *program, *binding, *materialized.bundle, *materialized.model_map,
           raw_artifact_rows);
       if (!valid.ok())
-        throw std::invalid_argument(valid.error().details.at("reason"));
+        throw core::TypedError(valid.error());
     }
     program_binding_payload = binding->normalized_root();
     program_outcome =
@@ -589,8 +568,15 @@ void require_program_scene_meshes(const std::vector<CapturedSceneMesh> &meshes,
                                  std::move(raw_artifact_rows))},
            {"retained_bundle", materialized.bundle->normalized_root()},
        })},
+      // Derived (OD-643): a Program with assistant nodes requires the
+      // assistant, which verify_program_binding_contract has checked.
       {"assistant_mode",
-       deployment::CanonicalValue(std::string(assistant_mode_text(mode)))},
+       deployment::CanonicalValue(
+           program != nullptr &&
+                   deployment::program_uses_assistant(
+                       program->normalized_program_root())
+               ? "required"
+               : "optional")},
       {"captured_input_digest", deployment::CanonicalValue(captured_digest)},
       {"deployment_revision",
        deployment::CanonicalValue(materialized.deployment_revision.value())},
@@ -725,45 +711,18 @@ int main(int argc, char **argv) {
     std::cout << error.output() << '\n';
     return 2;
   } catch (const deployment::ProgramReferenceValidationRefusal &error) {
-    std::cout << deployment::bounded_program_reference_refusal(
-        error.diagnostics(), kReferenceRefusalOutputBytes) << '\n';
-    return 2;
-  } catch (const deployment::ProgramContractError &error) {
-    if (error.unsupported_format()) {
-      const auto &format = *error.unsupported_format();
-      const deployment::CanonicalValue refusal(deployment::CanonicalValue::Object{
-          {"code", deployment::CanonicalValue(error.code())},
-          {"details", deployment::CanonicalValue(deployment::CanonicalValue::Object{
-              {"actual_api_version", deployment::CanonicalValue(format.actual_api_version)},
-              {"supported_api_version", deployment::CanonicalValue(format.supported_api_version)},
-          })},
-      });
-      std::cout << deployment::canonical_json(refusal) << '\n';
-    } else if (error.node_timing_unsupported()) {
-      const auto &timing = *error.node_timing_unsupported();
-      deployment::CanonicalValue::Array accepted;
-      for (const auto &value : timing.accepted)
-        accepted.emplace_back(value);
-      const deployment::CanonicalValue refusal(deployment::CanonicalValue::Object{
-          {"code", deployment::CanonicalValue(error.code())},
-          {"details", deployment::CanonicalValue(deployment::CanonicalValue::Object{
-              {"node_id", deployment::CanonicalValue(timing.node_id)},
-              {"instance_id", deployment::CanonicalValue(timing.instance_id)},
-              {"timing", deployment::CanonicalValue(timing.timing)},
-              {"accepted", deployment::CanonicalValue(std::move(accepted))},
-          })},
-      });
-      std::cout << deployment::canonical_json(refusal) << '\n';
-    }
-    std::cerr << "manyforge_prepare_activation: " << error.what() << '\n';
+    std::cout << encode_typed_refusal(error.diagnostics()) << '\n';
     return 2;
   } catch (const core::TypedError &error) {
-    // A typed refusal: its catalog code on stdout (nothing else is written
-    // there on failure) for the preparer; the same text on stderr.
-    deployment::CanonicalValue::Object cause;
-    cause.emplace_back("cause_code", deployment::CanonicalValue(error.code()));
-    std::cout << deployment::canonical_json(deployment::CanonicalValue(std::move(cause))) << '\n';
-    std::cerr << "manyforge_prepare_activation: " << error.what() << '\n';
+    // One typed refusal on stdout (nothing else is written there on failure)
+    // for the preparer; the catalog renders its text.
+    std::cout << core::ErrorJson(error.error()) << '\n';
+    return 2;
+  } catch (const core::ProblemError &error) {
+    std::cout << core::ErrorJson(
+                     error.AsError<manyforge::link::ErrorDetailsInvalidRequestT>(
+                         "invalid_request"))
+              << '\n';
     return 2;
   } catch (const std::exception &error) {
     std::cerr << "manyforge_prepare_activation: " << error.what() << '\n';

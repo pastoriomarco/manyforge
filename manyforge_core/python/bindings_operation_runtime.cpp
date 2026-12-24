@@ -2,7 +2,6 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
-#include <manyforge_core/resolved_stop_base_plan_codec.hpp>
 #include <manyforge_core/types/operation_runtime.hpp>
 
 #include "binding_registrations.hpp"
@@ -23,20 +22,6 @@ template <typename Targets>
 }  // namespace
 
 void register_operation_runtime_bindings(py::module_& module) {
-  module.def(
-      "verify_resolved_stop_base_plan_canonical_bytes",
-      [](const py::bytes& value) {
-        const auto decoded = DecodeResolvedStopBasePlan(value.cast<std::string>());
-        if (!decoded.ok()) {
-          const auto reason = decoded.error().details.find("reason");
-          throw py::value_error(reason == decoded.error().details.end() ? decoded.error().message
-                                                                        : reason->second);
-        }
-        return decoded.value().resolved_stop_base_plan_id;
-      },
-      py::arg("canonical_bytes"),
-      "Verify one exact canonical ResolvedStopBasePlan wire value and return its sole ID.");
-
   py::enum_<StopResolutionDispositionDTO>(module, "StopResolutionDispositionDTO")
       .value("kExact", StopResolutionDispositionDTO::kExact)
       .value("kStaleButUnambiguouslyResolved",

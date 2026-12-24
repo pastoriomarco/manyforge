@@ -20,11 +20,20 @@
 #   cd /workspace && ./scripts/test-all.sh retained
 
 # --- Stage 1: Build React frontend ---
-FROM node:22-slim AS frontend-builder
-WORKDIR /workspace/manyforge_composer/frontend
-COPY manyforge_composer/frontend/package.json manyforge_composer/frontend/package-lock.json* ./
-RUN npm ci --ignore-scripts
-COPY manyforge_composer/frontend/ ./
+# In the Lyrical image (Dockerfile.ros-lyrical-full; build it first with
+# `./scripts/compose-dev.sh build`): the one frontend build entry
+# (scripts/frontend-check.sh, OD-562 (2)) needs its pinned flatc and
+# FlatBuffers TypeScript runtime (/opt/manyforge/flatbuffers-25.12.19).
+ARG MANYFORGE_ROS_FULL_IMAGE=manyforge-ros-lyrical-full
+FROM ${MANYFORGE_ROS_FULL_IMAGE} AS frontend-builder
+WORKDIR /workspace
+COPY --chown=1000:1000 manyforge_composer/frontend/package.json manyforge_composer/frontend/package-lock.json* \
+     manyforge_composer/frontend/
+COPY --chown=1000:1000 scripts/frontend-check.sh scripts/frontend-check.sh
+RUN /usr/local/bin/docker-entrypoint.ros-jazzy-full.sh bash scripts/frontend-check.sh --install
+COPY --chown=1000:1000 manyforge_composer/frontend/ manyforge_composer/frontend/
+# The generator's inputs: the link schemas and their tool.
+COPY --chown=1000:1000 manyforge_link_schema/ manyforge_link_schema/
 # Frontend contract tests are compiled by `tsc -b` and intentionally consume
 # the owner-issued fixtures rather than maintaining browser-local copies. Keep
 # their repository-relative paths intact in this isolated build stage.
@@ -32,12 +41,13 @@ COPY manyforge_deployment/resources/program_binding_lite6_native.fixture.json \
      /workspace/manyforge_deployment/resources/program_binding_lite6_native.fixture.json
 COPY manyforge_headless_api/tests/fixtures/control-v2-local-delta.json \
      /workspace/manyforge_headless_api/tests/fixtures/control-v2-local-delta.json
-RUN npm run build
+RUN /usr/local/bin/docker-entrypoint.ros-jazzy-full.sh \
+        bash scripts/frontend-check.sh --generate --typecheck --bundle
 
 # --- Stage 2: Python/C++ runtime ---
 # Same pinned base as the ROS image (Dockerfile.ros-lyrical-full): one compiler
 # (GCC 13) and one system library set for every lane and CI job.
-FROM ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55
+FROM ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55 AS native-toolchain
 
 ARG ROBOPLAN_SOURCE_MODE=qualified
 ENV DEBIAN_FRONTEND=noninteractive
@@ -190,6 +200,27 @@ RUN PINOCCHIO_CMAKE_DIR=$(find /usr -name "pinocchioConfig.cmake" -printf '%h\n'
          /tmp/build-roboplan-source-stack.sh /tmp/build-roboplan-source-closure.sh \
          /tmp/verify-external-source-closure.py /tmp/external-delta-ledger.v1.json
 
+# FlatBuffers 25.12.19 (OD-470): flatc, which generates the link schemas'
+# readers at build time, and the header-only runtime, under
+# /opt/manyforge/flatbuffers-25.12.19 (manyforge_link_schema's
+# MANYFORGE_FLATBUFFERS_ROOT). Prepared on the host by scripts/setup-docker.sh.
+COPY scripts/ci/verify-external-source-closure.py /tmp/verify-external-source-closure.py
+COPY third_party/external_delta_ledger.v1.json /tmp/external-delta-ledger.v1.json
+RUN --mount=type=bind,source=.docker/flatbuffers,target=/tmp/flatbuffers \
+    python3 /tmp/verify-external-source-closure.py \
+      --ledger /tmp/external-delta-ledger.v1.json \
+      --source-id flatbuffers_25_12_19_dependency --root /tmp/flatbuffers \
+      --content-kind source --allow-stripped-git \
+    && cmake -S /tmp/flatbuffers -B /tmp/flatbuffers-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+         -DFLATBUFFERS_BUILD_TESTS=OFF -DFLATBUFFERS_BUILD_FLATHASH=OFF \
+         -DCMAKE_INSTALL_PREFIX=/opt/manyforge/flatbuffers-25.12.19 \
+    && cmake --build /tmp/flatbuffers-build --target flatc flatbuffers \
+    && cmake --install /tmp/flatbuffers-build \
+    && install -d /usr/share/licenses/manyforge-image/flatbuffers \
+    && cp /tmp/flatbuffers/LICENSE /usr/share/licenses/manyforge-image/flatbuffers/LICENSE \
+    && rm -rf /tmp/flatbuffers-build /tmp/verify-external-source-closure.py \
+         /tmp/external-delta-ledger.v1.json
+
 # Keep the inexpensive installed-stack check separate so corrections to the
 # verifier do not invalidate the exact, source-built dependency layer.
 COPY scripts/ci/check-roboplan-dependency-stack.py /tmp/check-roboplan-dependency-stack.py
@@ -214,6 +245,19 @@ RUN userdel --remove ubuntu \
     && mkdir -p /tmp/manyforge-build /workspace \
     && chown -R manyforge:manyforge /tmp/manyforge-build /home/manyforge /workspace
 
+# The source-mounted behavior package is exposed through PYTHONPATH by the
+# entrypoint; /workspace/scripts/manyforge is its container CLI shim.
+COPY docker-entrypoint.sh /usr/local/bin/
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+
+USER manyforge
+
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+CMD ["bash"]
+
+# Native CI jobs stop at the toolchain. Only the full dev image needs the browser.
+FROM native-toolchain
+USER root
 # Node.js 22 for frontend rebuilds in the dev container
 COPY --from=frontend-builder /usr/local/bin/node /usr/local/bin/node
 COPY --from=frontend-builder /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
@@ -224,12 +268,4 @@ RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 COPY --from=frontend-builder --chown=manyforge:manyforge \
      /workspace/manyforge_composer/frontend/dist/ /opt/manyforge-frontend/dist/
 
-# The source-mounted behavior package is exposed through PYTHONPATH by the
-# entrypoint; /workspace/scripts/manyforge is its container CLI shim.
-COPY docker-entrypoint.sh /usr/local/bin/
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh
-
 USER manyforge
-
-ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
-CMD ["bash"]

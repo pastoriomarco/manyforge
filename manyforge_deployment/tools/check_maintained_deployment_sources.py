@@ -108,17 +108,17 @@ _EXPECTED_ASSISTANT_REQUEST_CONTRACTS: Final = {
     },
 }
 _TEMPLATE_VARIABLE_TYPES: Final = frozenset(
-    {"bool", "float64", "int64", "string", "string_list"}
+    {"bool", "float64", "int64", "scene_context", "string", "string_list"}
 )
 _EXPECTED_ASSISTANT_PROMPT_CONTRACTS: Final = {
     ("semantic_shape_selection", "select_scene_object_v1"): {
         "version": "1",
         "template_text_sha256": (
-            "f5acfe169fa25ab07f94ec2711cf8872a96a869def7275a9b3be8f46418d83ef"
+            "78ea35261b3d6995a88f8e22d826bb662261a982d54402c4d43db02651a928f9"
         ),
         "variables": {
             "candidate_object_ids": "string_list",
-            "scene_context_json": "string",
+            "scene_context": "scene_context",
             "selection_request_text": "string",
         },
         "response_contract": {
@@ -138,9 +138,9 @@ _EXPECTED_ASSISTANT_PROMPT_CONTRACTS: Final = {
         "response_contract": {"response_mode": "json_object"},
     },
     ("vision_pose_selection", "infer_grasp_pose_v1"): {
-        "version": "1",
+        "version": "2",
         "template_text_sha256": (
-            "29888cd8ca46c597e6fae283d3f7e2512092fe9f1a9874781c46da5754516c49"
+            "3b866db0276131e7ab73d398745079ce45ea4a6c675e7e3265f90ac0c296bcf9"
         ),
         "variables": {},
         "response_contract": {"response_mode": "json_object"},
@@ -943,7 +943,9 @@ def _validate_component_models(
 ) -> None:
     """`component_models`: sorted, distinct descriptor paths of robot controllers,
     model-form I/O devices (an `io_device` with `lanes`), sensors, the
-    assistant and simulators (with `lanes`), each a distinct id."""
+    assistant, simulators (with `lanes`) and perception components (with
+    `lanes`, every row `adapter: perception`, the `mock` row with
+    `provider_launch {package, launch_file}`), each a distinct id."""
     if value is None:
         return
     paths = _array(value, path="$.component_models")
@@ -963,14 +965,58 @@ def _validate_component_models(
         kind = descriptor.get("kind")
         if model_id in model_ids or not (
             kind in ("robot_controller", "sensor", "assistant")
-            or (kind in ("io_device", "simulator")
+            or (kind in ("io_device", "simulator", "perception")
                 and isinstance(descriptor.get("lanes"), dict))
         ):
             raise SourceDescriptionError(
                 f"{path} must name one distinct robot controller, model-form io_device, sensor,"
-                " assistant or simulator"
+                " assistant, simulator or perception component"
             )
+        if kind == "perception":
+            _validate_perception_lanes(descriptor["lanes"], path=f"{path}.lanes")
         model_ids.add(model_id)
+
+
+def _validate_perception_lanes(lanes: dict[str, object], *, path: str) -> None:
+    """A perception model's lane rows (spec 100 §6.8): every row names the
+    `perception` adapter family; the Mock row names its provider process."""
+    for lane, row in lanes.items():
+        row = _object(row, path=f"{path}.{lane}")
+        if row.get("adapter") != "perception":
+            raise SourceDescriptionError(f"{path}.{lane}.adapter must be perception")
+        if lane == "mock":
+            launch = _object(row.get("provider_launch"), path=f"{path}.mock.provider_launch")
+            if sorted(launch) != ["launch_file", "package"] or not all(
+                isinstance(launch[key], str) and launch[key] for key in launch
+            ):
+                raise SourceDescriptionError(
+                    f"{path}.mock.provider_launch must be {{package, launch_file}}"
+                )
+        if lane in ("isaac", "real"):
+            # The perception container and the engines Prepare builds (OD-344).
+            container = _object(row.get("container"), path=f"{path}.{lane}.container")
+            launch = _object(container.get("launch"), path=f"{path}.{lane}.container.launch")
+            if (sorted(container) != ["image", "launch", "template"]
+                    or not isinstance(container["image"], str) or not container["image"]
+                    or not isinstance(container["template"], str) or not container["template"]
+                    or sorted(launch) != ["launch_file", "package"]
+                    or not all(isinstance(launch[key], str) and launch[key] for key in launch)):
+                raise SourceDescriptionError(
+                    f"{path}.{lane}.container must be "
+                    "{{template, image, launch {{package, launch_file}}}}"
+                )
+            engines = row.get("engines")
+            if not isinstance(engines, list) or not engines or any(
+                not isinstance(engine, dict)
+                or sorted(engine) != ["id", "source", "trtexec_arguments"]
+                or not isinstance(engine["id"], str) or not isinstance(engine["source"], str)
+                or not isinstance(engine["trtexec_arguments"], list)
+                for engine in engines
+            ) or len({engine["id"] for engine in engines}) != len(engines):
+                raise SourceDescriptionError(
+                    f"{path}.{lane}.engines must be distinct "
+                    "{id, source, trtexec_arguments} rows"
+                )
 
 
 def validate(source: Path, root: Path) -> None:

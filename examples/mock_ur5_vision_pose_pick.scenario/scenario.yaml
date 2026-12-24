@@ -6,14 +6,14 @@
   },
   "description": "Mock UR5 vision-guided pose pick. Needs one connected viewer snapshot source so assistant.query_model can attach a live scene snapshot. Load and Execute the Program.",
   "members": {
-    "deployment.yaml": "sha256:13937584763ce935db47d7e9bac5fa1e16b09ffbb03dcb85cbd5dcf2414bcfb8",
-    "program.yaml": "sha256:9282d9fa951145b4652d006a888c3c57315358944ec93e15e4904ff21528ae95"
+    "deployment.yaml": "sha256:99ba12e8c07e6e30154392c8e2cc16351c6ad4314a5c6a1b915310b556a1bc10",
+    "program.yaml": "sha256:ed7816e2818240f5fe4d1394af2b6b126cec3fe2aaced8e37b682173893c6a5d"
   },
   "name": "mock_ur5_vision_pose_pick",
   "saved_status": {
-    "checked_content_digest": "sha256:8c27eaec5cf884535356fe9e157ca15bae5c492a5b7da469bb55b10b645f6ba0",
+    "checked_content_digest": "sha256:3ef0a04a9bc03ed019e059990f1f635a993d9d1ecea867cadd568c3e4aa1232c",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "mock_ur5_vision_pose_pick",
   "source_snapshot": {
@@ -95,7 +95,7 @@
         "source_id": "component:robotiq_2f_85:srdf"
       },
       {
-        "content_digest": "sha256:c88964f9467edd60ee1f16d87d4f9848e4b6b93dccb2275ab77cb45c259cc3ff",
+        "content_digest": "sha256:ff089f68bcd4de2e8fbcde91c5e67de5346130cde61a7716d0050ea375f69502",
         "source_id": "component:robotiq_2f_85:urdf"
       },
       {
@@ -159,7 +159,7 @@
         "source_id": "component:ur5_robot:srdf"
       },
       {
-        "content_digest": "sha256:01457461c22185342757cd6be9df8c9e6d83003e15167924794c0b77cb5cb9b6",
+        "content_digest": "sha256:f6507d2886b8c300fd5adec043f6f1a511c407ef0d24fd6d3755f5829991b057",
         "source_id": "component:ur5_robot:urdf"
       }
     ],

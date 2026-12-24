@@ -70,13 +70,23 @@ def test_capture_rejects_missing_observer_and_invalid_owner_metadata() -> None:
         _URL,
         client=httpx.Client(
             transport=httpx.MockTransport(
-                lambda _request: httpx.Response(503, json={"detail": "absent"})
+                lambda _request: httpx.Response(
+                    503,
+                    json={
+                        "detail": {
+                            "code": "snapshot_observer_unavailable",
+                            "message": "no generation-matched browser snapshot was captured",
+                        }
+                    },
+                )
             )
         ),
     )
     with pytest.raises(ProgramSnapshotSourceError) as absent:
         _capture(unavailable)
     assert absent.value.reason_code == "model_snapshot_observer_unavailable"
+    # Composer's typed body is the cause (C18).
+    assert absent.value.cause == {"code": "snapshot_observer_unavailable", "producer": "composer"}
     assert "composer.test" not in str(absent.value)
 
     invalid = ComposerProgramSnapshotSource(

@@ -8,7 +8,10 @@
 // event record that the Kernel's projection worker took under the Kernel lock;
 // nothing here runs under a Kernel lock. There is no decoder: no owner reads
 // these rows back (recovery is gone, every start is clean); History validates
-// the rows it ingests itself.
+// the rows it ingests itself. The rows' shape is operation_journal.fbs
+// HistStopEventV1Accepted / HistStopEventV1Completed: the record is written
+// into those tables and the link schema's canonical writer makes the bytes
+// (C7, OD-497 (23)).
 
 #include <cstdint>
 #include <manyforge_core/stop_state.hpp>
@@ -21,13 +24,14 @@ namespace manyforge::core {
 /// Canonical JSON (RFC 8785) of the `stop_event_accepted` row: the request,
 /// its attribution, the hold change and the covered participants (contract
 /// §5.11 "Accepted"). Throws `content_identity::CanonicalValueError` on text
-/// that is not NFC UTF-8 and `std::invalid_argument` on a record that is not
+/// that is not NFC UTF-8 and `ProblemError` (a std::invalid_argument) on a record that is not
 /// an accepted event; the journal turns either into its typed failure.
 [[nodiscard]] std::string EncodeStopEventAccepted(const StopEventRecord& record);
 
 /// Canonical JSON of the `stop_event_completed` row: result, completion time
 /// and the outcome of every covered participant (contract §5.11 "Completed",
-/// with the containing stage as index and stage kind, coordinator N4).
+/// with the containing stage as index and stage kind, coordinator N4), and why
+/// a Stop ran differently than asked (`StopDeviation`), its errors whole.
 [[nodiscard]] std::string EncodeStopEventCompleted(const StopEventRecord& record);
 
 /// Text of an encoded error code (`StopCoveredEntry::error_code`,

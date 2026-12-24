@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +13,69 @@ from fastapi import HTTPException
 
 # Maximum WebSocket text message size (bytes).
 WS_MAX_MESSAGE_SIZE = 256
+
+
+# One browser origin as a browser sends it: http or https, a lowercase host
+# name, IPv4 address or bracketed IPv6 address, and a port that is not the
+# scheme's default. No user information, path, query or fragment. The same
+# rule is validated by the Manager (site_settings.cpp); the shared cases are
+# tests/client_origin_cases.json.
+_ORIGIN = re.compile(
+    r"(?P<scheme>https?)://"
+    r"(?P<host>\[[^\]]*\]|[^:/?#@\s\[\]]*)"
+    r"(?::(?P<port>[^\s]*))?"
+)
+_LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+_DEFAULT_PORTS = {"http": "80", "https": "443"}
+MAXIMUM_CLIENT_ORIGINS = 32
+
+
+def is_client_origin(origin: str) -> bool:
+    match = _ORIGIN.fullmatch(origin)
+    if match is None:
+        return False
+    host, port = match["host"], match["port"]
+    if host.startswith("["):
+        text = host[1:-1]
+        if not re.fullmatch(r"[0-9a-f:.]+", text):
+            return False
+        try:
+            ipaddress.IPv6Address(text)
+        except ValueError:
+            return False
+    elif re.fullmatch(r"[0-9.]+", host):
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            return False
+    elif len(host) > 253 or not all(_LABEL.fullmatch(label) for label in host.split(".")):
+        return False
+    if port is not None:
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
+            return False
+        if port == _DEFAULT_PORTS[match["scheme"]]:
+            return False
+    elif origin.endswith(":"):
+        return False
+    return True
+
+
+def parse_client_origins(raw: str) -> list[str]:
+    """The additional browser client origins of ``MANYFORGE_CLIENT_ORIGINS``
+    (comma separated; the site setting ``client_origins``, set by the launcher).
+
+    Refuses anything that is not exactly an origin, so a typo or a wildcard
+    never widens what browsers may call.
+    """
+    origins = [item.strip() for item in raw.split(",") if item.strip()]
+    if len(origins) > MAXIMUM_CLIENT_ORIGINS:
+        raise ValueError(f"at most {MAXIMUM_CLIENT_ORIGINS} client origins")
+    for origin in origins:
+        if not is_client_origin(origin):
+            raise ValueError(f"not a client origin (scheme://host[:port]): {origin!r}")
+    if len(set(origins)) != len(origins):
+        raise ValueError("duplicate client origin")
+    return origins
 
 
 @dataclass
@@ -22,7 +87,9 @@ class SecurityConfig:
     become ManyForge caller admission.
     """
 
-    # CORS allowed origins.  Empty list → deny all cross-origin requests.
+    # CORS allowed origins, also checked for the /ws/control session.  Empty
+    # list → deny all cross-origin requests.  The site setting
+    # ``client_origins`` adds to the default through MANYFORGE_CLIENT_ORIGINS.
     cors_origins: list[str] = field(default_factory=lambda: ["http://localhost:3000"])
 
     # Used only when the optional MCP HTTP transport is explicitly enabled.
@@ -47,8 +114,10 @@ class SecurityConfig:
             items = [s.strip() for s in raw.split(",") if s.strip()]
             return items
 
+        base = _csv("MANYFORGE_CORS_ORIGINS") or ["http://localhost:3000"]
+        extra = parse_client_origins(os.environ.get("MANYFORGE_CLIENT_ORIGINS", ""))
         return cls(
-            cors_origins=_csv("MANYFORGE_CORS_ORIGINS") or ["http://localhost:3000"],
+            cors_origins=base + [origin for origin in extra if origin not in base],
             mcp_allowed_hosts=(
                 _csv("MANYFORGE_MCP_ALLOWED_HOSTS")
                 if "MANYFORGE_MCP_ALLOWED_HOSTS" in os.environ

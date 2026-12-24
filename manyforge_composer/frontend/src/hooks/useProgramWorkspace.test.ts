@@ -291,6 +291,7 @@ async function mountHarness(
     const observed = currentSnapshot?.authoringWorkspace;
     const workspaceEpoch = observed?.workspaceEpoch;
     const workspaceRevision = observed?.workspaceRevision;
+    const programDraftId = observed?.programDraftId;
     const programDraftRevision = observed?.programDraftRevision;
     const deploymentDraftId = observed?.deploymentDraftId;
     const deploymentDraftRevision = observed?.deploymentDraftRevision;
@@ -303,7 +304,7 @@ async function mountHarness(
         ...published.snapshot,
         workspaceEpoch,
         workspaceRevision,
-        program: { draft: current.draft, saved: current.saved },
+        program: { draft: { ...current.draft, draftId: programDraftId ?? current.draft.draftId }, saved: current.saved },
         deployment: {
           ...published.snapshot.deployment,
           draftId: deploymentDraftId,
@@ -314,7 +315,7 @@ async function mountHarness(
         identity: authoringWorkspaceIdentity(nextSnapshot),
         snapshot: nextSnapshot,
       };
-    }, [workspaceEpoch, workspaceRevision, programDraftRevision, deploymentDraftId, deploymentDraftRevision]);
+    }, [workspaceEpoch, workspaceRevision, programDraftId, programDraftRevision, deploymentDraftId, deploymentDraftRevision]);
     const authoring = useMemo(
       () => testAuthoringController(currentPublication, currentSnapshot),
       [currentPublication, currentSnapshot],
@@ -351,10 +352,9 @@ function authoringSnapshot(
       schemaVersion: 'manyforge.component_overview.v3',
       overviewRevision: `sha256:${'a'.repeat(64)}`,
       readiness: 'ready',
-      summaryLabel: 'Ready',
+      summaryCode: 'overview_ready',
       profileLabel: 'standard',
       authorityLabel: 'owner-issued scoped facts',
-      userMessage: 'Current.',
       capabilities: [],
       components: [],
       maintenanceOperation: null,
@@ -473,7 +473,7 @@ describe('useProgramWorkspace Draft policy interaction', () => {
     await act(async () => initial.resolve(workspace(1)));
     const oldMutate = latest!.mutate;
     const count = onConsumerRender.mock.calls.length;
-    await rerender({ ...snapshot, componentOverview: { ...snapshot.componentOverview, userMessage: 'Updated status.' } });
+    await rerender({ ...snapshot, componentOverview: { ...snapshot.componentOverview, summaryCode: 'overview_waiting' } });
     expect(latest!.mutate).toBe(oldMutate);
     expect(onConsumerRender).toHaveBeenCalledTimes(count);
 
@@ -578,7 +578,7 @@ describe('useProgramWorkspace Draft policy interaction', () => {
     const initial = deferred<ProgramWorkspaceResponse>();
     await mountHarness(initial, authoringSnapshot(workspace(2)), testPublication(workspace(2)));
     await act(async () => initial.resolve(workspace(2)));
-    const cause = 'Program is missing compatibility with target role arm';
+    const cause = 'Program references an unknown frame of target role arm';
     apiMock.programWorkspace.apply.mockRejectedValueOnce(new ApiError(
       'candidate could not be prepared',
       409,
@@ -624,6 +624,160 @@ describe('useProgramWorkspace Draft policy interaction', () => {
       expect(latest?.state.workspace?.draft.draftRevision).toBe(2);
     },
   );
+
+  it('queues a field edit made while another saves and sends it, built on that save, in order', async () => {
+    const initial = deferred<ProgramWorkspaceResponse>();
+    const rerender = await mountHarness(
+      initial,
+      authoringSnapshot(workspace(1)),
+      testPublication(workspace(1)),
+    );
+    await act(async () => initial.resolve(workspace(1)));
+    const first = deferred<DraftMutationResponse>();
+    const second = deferred<DraftMutationResponse>();
+    apiMock.programWorkspace.mutate
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    apiMock.programWorkspace.get.mockResolvedValue(workspace(2));
+    const builtOn: number[] = [];
+    let firstResult: Promise<DraftMutationResponse | null> | undefined;
+    let secondResult: Promise<DraftMutationResponse | null> | undefined;
+
+    await act(async () => {
+      firstResult = latest!.mutate('tree_draft_update_node_params', { instance_id: 'root', parameters: { a: 1 } });
+    });
+    expect(latest!.fieldEditsSettling).toBe(true);
+    await act(async () => {
+      secondResult = latest!.mutate('tree_draft_update_node_params', (authoring) => {
+        builtOn.push(authoring.forest.length);
+        return { instance_id: 'root', parameters: { a: 1, b: 2 } };
+      });
+    });
+    // Queued, not refused: one request so far, and the fields stay editable.
+    expect(apiMock.programWorkspace.mutate).toHaveBeenCalledTimes(1);
+    expect(latest!.fieldEditsSettling).toBe(true);
+
+    await act(async () => first.resolve({
+      mutation: 'tree_draft_update_node_params', details: {}, workspace: workspace(2),
+      authoringWorkspace: testPublication(workspace(2)).snapshot,
+    }));
+    // Its fence comes from the publication: it waits until that holds the first edit.
+    expect(apiMock.programWorkspace.mutate).toHaveBeenCalledTimes(1);
+    expect(builtOn).toEqual([]);
+
+    await rerender(authoringSnapshot(workspace(2)));
+    expect(apiMock.programWorkspace.mutate).toHaveBeenCalledTimes(2);
+    expect(builtOn).toEqual([1]);
+    expect(apiMock.programWorkspace.mutate).toHaveBeenLastCalledWith(
+      expect.objectContaining({ expectedDraftRevision: 2 }),
+      'tree_draft_update_node_params',
+      { instance_id: 'root', parameters: { a: 1, b: 2 } },
+    );
+    await act(async () => second.resolve({
+      mutation: 'tree_draft_update_node_params', details: {}, workspace: workspace(3),
+      authoringWorkspace: testPublication(workspace(3)).snapshot,
+    }));
+    await expect(firstResult).resolves.not.toBeNull();
+    await expect(secondResult).resolves.not.toBeNull();
+    apiMock.programWorkspace.get.mockResolvedValue(workspace(3));
+    await rerender(authoringSnapshot(workspace(3)));
+    expect(latest!.fieldEditsSettling).toBe(false);
+  });
+
+  // One field edit saved (reply in, publication not yet) and one queued behind it.
+  async function editQueuedBehindSave() {
+    const initial = deferred<ProgramWorkspaceResponse>();
+    const rerender = await mountHarness(
+      initial,
+      authoringSnapshot(workspace(1)),
+      testPublication(workspace(1)),
+    );
+    await act(async () => initial.resolve(workspace(1)));
+    apiMock.programWorkspace.mutate.mockResolvedValueOnce({
+      mutation: 'tree_draft_update_node_params', details: {}, workspace: workspace(2),
+      authoringWorkspace: testPublication(workspace(2)).snapshot,
+    });
+    apiMock.programWorkspace.get.mockResolvedValue(workspace(2));
+    await act(async () => {
+      await latest!.mutate('tree_draft_update_node_params', { instance_id: 'root', parameters: { a: 1 } });
+    });
+    let queued: Promise<DraftMutationResponse | null> | undefined;
+    await act(async () => {
+      queued = latest!.mutate('tree_draft_update_node_params', { instance_id: 'root', parameters: { a: 1, b: 2 } });
+    });
+    expect(apiMock.programWorkspace.mutate).toHaveBeenCalledTimes(1);
+    // Saved but not yet published: the edit names itself as the busy operation.
+    expect(latest!.busyOperation?.command).toBe('edit');
+    return { rerender, queued: queued! };
+  }
+
+  it('refuses a queued edit visibly when its Draft is replaced, never sending it on the new one', async () => {
+    const { rerender, queued } = await editQueuedBehindSave();
+    const replaced = workspace(2);
+    replaced.draft = { ...replaced.draft, draftId: 'draft-2' };
+    replaced.authoringWorkspace = { ...replaced.authoringWorkspace, programDraftId: 'draft-2' };
+    // The new identity's workspace read is still in flight while this is checked.
+    apiMock.programWorkspace.get.mockReturnValue(deferred<ProgramWorkspaceResponse>().promise);
+
+    await rerender(authoringSnapshot(replaced));
+
+    await expect(queued).resolves.toBeNull();
+    expect(apiMock.programWorkspace.mutate).toHaveBeenCalledTimes(1);
+    expect(latest!.state.error).toContain('A queued edit was not sent: the Program Draft was replaced.');
+  });
+
+  it('refuses a queued edit at once when edits become unavailable while the save is unpublished', async () => {
+    const { rerender, queued } = await editQueuedBehindSave();
+
+    // The publication is lost: no post-image will arrive to release the queue.
+    await rerender(null);
+
+    await expect(queued).resolves.toBeNull();
+    expect(apiMock.programWorkspace.mutate).toHaveBeenCalledTimes(1);
+    expect(latest!.state.error).toContain('A queued edit was not sent:');
+    expect(latest!.busyOperation).toBeNull();
+  });
+
+  it('releases a queued edit unsent on unmount', async () => {
+    const { queued } = await editQueuedBehindSave();
+    await act(async () => root?.unmount());
+    root = null;
+    await expect(queued).resolves.toBeNull();
+    expect(apiMock.programWorkspace.mutate).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses the edits queued behind a refused edit, which were made on it', async () => {
+    const initial = deferred<ProgramWorkspaceResponse>();
+    await mountHarness(initial, authoringSnapshot(workspace(1)), testPublication(workspace(1)));
+    await act(async () => initial.resolve(workspace(1)));
+    const first = deferred<DraftMutationResponse>();
+    apiMock.programWorkspace.mutate.mockReturnValueOnce(first.promise);
+    let queued: Promise<DraftMutationResponse | null> | undefined;
+    await act(async () => {
+      void latest!.mutate('tree_draft_update_node_params', { instance_id: 'root', parameters: { a: 1 } });
+      queued = latest!.mutate('tree_draft_update_node_params', { instance_id: 'root', parameters: { a: 1, b: 2 } });
+    });
+    await act(async () => first.reject(new ApiError('refused', 409, {
+      detail: { code: 'authoring_not_ready', effect: 'none' },
+    })));
+
+    await expect(queued).resolves.toBeNull();
+    expect(apiMock.programWorkspace.mutate).toHaveBeenCalledTimes(1);
+    expect(latest!.state.error).toContain('Edit not applied');
+    expect(latest!.state.error).toContain('A queued edit was not sent: an earlier edit was not saved.');
+  });
+
+  it('keeps a structural edit locking the fields while it saves', async () => {
+    const initial = deferred<ProgramWorkspaceResponse>();
+    await mountHarness(initial, authoringSnapshot(workspace(1)), testPublication(workspace(1)));
+    await act(async () => initial.resolve(workspace(1)));
+    apiMock.programWorkspace.mutate.mockReturnValueOnce(deferred<DraftMutationResponse>().promise);
+    await act(async () => {
+      void latest!.mutate('tree_draft_delete_node', { instance_id: 'root' });
+    });
+    expect(latest!.state.pendingAction).toBe('mutate');
+    expect(latest!.fieldEditsSettling).toBe(false);
+  });
 
   it('uses the ordinary Draft mutation path for node policies', async () => {
     const initial = deferred<ProgramWorkspaceResponse>();
@@ -774,6 +928,34 @@ describe('useProgramWorkspace Draft policy interaction', () => {
       + 'The current Scenario could not be read: NetworkError when attempting to fetch resource. Nothing was retried.');
   });
 
+  it.each([true, false])('waits for the dialog to decide whether to offer an upgrade (%s)', async (offered) => {
+    const initial = deferred<ProgramWorkspaceResponse>();
+    await mountHarness(initial, authoringSnapshot(workspace(1)), testPublication(workspace(1)));
+    await act(async () => initial.resolve(workspace(1)));
+    apiMock.cellApply.load.mockRejectedValueOnce(new ApiError('invalid Deployment', 400, {
+      detail: { code: 'scenario_deployment_intent_invalid', message: 'invalid Deployment', effect: 'none' },
+    }));
+    const decision = deferred<boolean>();
+    const onRefusal = vi.fn(() => decision.promise);
+    let loading: ReturnType<NonNullable<typeof latest>['loadScenarioDocument']> | undefined;
+    await act(async () => { loading = latest?.loadScenarioDocument('/workspace/cell', onRefusal); });
+    expect(onRefusal).toHaveBeenCalledWith(
+      expect.stringContaining('Scenario Load refused:'), false, 'scenario_deployment_intent_invalid', [],
+    );
+    expect(latest?.state.error).toBeNull();
+    expect(latest?.state.pendingAction).toBe('load_scenario_document');
+
+    await act(async () => {
+      decision.resolve(offered);
+      await loading;
+    });
+    expect(latest?.state.pendingAction).toBeNull();
+    if (offered) expect(latest?.state.error).toBeNull();
+    else expect(latest?.state.error).toContain('Scenario Load refused:');
+    expect(apiMock.cellApply.load).toHaveBeenCalledOnce();
+    expect(scenarioOpened).not.toHaveBeenCalled();
+  });
+
   it('a Load refused as an incomplete Scenario document names the missing member and its cause', async () => {
     const initial = deferred<ProgramWorkspaceResponse>();
     await mountHarness(initial, authoringSnapshot(workspace(1)), testPublication(workspace(1)));
@@ -914,8 +1096,8 @@ describe('useProgramWorkspace Draft policy interaction', () => {
     const refusalCodes: Array<string | null | undefined> = [];
     apiMock.cellApply.load.mockResolvedValueOnce({
       kind: 'scenario_load', requestKey: 'e'.repeat(32), step: 'previewing', stepSource: null,
-      acceptedAtNs: '1', end: { outcome: 'refused', code: 'activation_preparation_failed',
-        details: null, finishedAtNs: '2' },
+      components: null, acceptedAtNs: '1', end: { outcome: 'refused', finishedAtNs: '2',
+        error: { code: 'activation_preparation_failed', details: {}, producer: 'headless_api' } },
     } satisfies ApplyCommandRow);
     await act(async () => {
       await latest?.loadScenarioDocument('/workspace/cell', (message, _failed, code) => {
@@ -986,7 +1168,7 @@ describe('useProgramWorkspace Draft policy interaction', () => {
     // one that ended refused shows its catalogue text as its refusal.
     const accepted: ApplyCommandRow = {
       kind: 'program_revert', requestKey: 'd'.repeat(32), step: 'previewing',
-      stepSource: null, acceptedAtNs: '1', end: null,
+      stepSource: null, components: null, acceptedAtNs: '1', end: null,
     };
     apiMock.programWorkspace.revert.mockResolvedValueOnce(accepted);
     await act(async () => {
@@ -997,7 +1179,8 @@ describe('useProgramWorkspace Draft policy interaction', () => {
     expect(apiMock.programWorkspace.revert).toHaveBeenCalledTimes(3);
     expect(latest?.state.error).toBeNull();
     await rerender({ ...snapshot, applyCommands: { inProgress: null, ended: [{ ...accepted,
-      end: { outcome: 'refused', code: 'scenario_revert_requires_deployment', details: null, finishedAtNs: '2' },
+      end: { outcome: 'refused', finishedAtNs: '2',
+        error: { code: 'scenario_revert_requires_deployment', details: {}, producer: 'composer' } },
     }] } });
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });
     expect(latest?.state.error).toBe(

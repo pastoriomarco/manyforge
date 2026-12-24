@@ -2,7 +2,9 @@
 // §11.3): duplicate recognition, invalid-Stop widening (PD-1), the ring's
 // read (K16, K19) and coverage of a moving operation. FakeClock, fake engines.
 
+#include <manyforge_core/stop_event_codec.hpp>
 #include <manyforge_core/testing/request_key_fixture.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include "resource_addressed_kernel_test_fixture.hpp"
 
 // Allocation counting (§9.2 test) uses the fixture's counting operator new:
@@ -36,13 +38,31 @@ TEST(StopStateCoreTest, StopAllWithNothingMovingHasNoEffectAndReplaysExactly) {
   EXPECT_EQ(first.widen_reason, StopWidenReason::kNone);
   EXPECT_TRUE(first.covered.empty());
   const auto status = harness.kernel.read_stop(first.event_id);
-  ASSERT_TRUE(status.ok()) << status.error().message;
+  ASSERT_TRUE(status.ok()) << ErrorJson(status.error());
   EXPECT_TRUE(status.value().complete);
   EXPECT_EQ(status.value().result, StopEventResult::kNoEffect);
 
   const auto repeat = harness.kernel.stop_all(full("stop.all.1"));
   EXPECT_EQ(repeat.replay_status, RequestReplayStatusDTO::kReplayedExact);
   EXPECT_EQ(repeat.event_id, first.event_id);
+}
+
+// An MCP Stop carries its client address; the content hash excludes it, so a
+// resend from another address is an exact replay (never a key conflict).
+TEST(StopStateCoreTest, McpStopWithClientAddressReplaysExactlyFromAnotherAddress) {
+  CoreHarness harness;
+  auto intent = full("stop.mcp.addr");
+  intent.attribution = RequestAttributionDTO{RequestTransportDTO::kMcp, RequestAssuranceDTO::kUnverified,
+                                             std::nullopt, *ParseClientAddress("192.168.1.7")};
+  const auto first = harness.kernel.stop_all(intent);
+  EXPECT_EQ(first.replay_status, RequestReplayStatusDTO::kAcceptedNew);
+  EXPECT_EQ(first.widen_reason, StopWidenReason::kNone);
+  auto elsewhere = intent;
+  elsewhere.attribution.client_address = *ParseClientAddress("2001:db8::1");
+  const auto repeat = harness.kernel.stop_all(elsewhere);
+  EXPECT_EQ(repeat.replay_status, RequestReplayStatusDTO::kReplayedExact);
+  EXPECT_EQ(repeat.event_id, first.event_id);
+  EXPECT_EQ(repeat.widen_reason, StopWidenReason::kNone);
 }
 
 TEST(StopStateCoreTest, KeyReuseWithOtherContentWidensAndIsRecordedUnderTheKey) {
@@ -92,7 +112,7 @@ TEST(StopStateCoreTest, StopOfAnotherStartIsRecordedAsStaleStartAndReplaysExactl
   EXPECT_EQ(first.applied, StopKind::kStopAll);
   EXPECT_EQ(first.widen_reason, StopWidenReason::kStaleStart);
   const auto status = harness.kernel.read_stop(first.event_id);
-  ASSERT_TRUE(status.ok()) << status.error().message;
+  ASSERT_TRUE(status.ok()) << ErrorJson(status.error());
   EXPECT_EQ(status.value().widen_reason, StopWidenReason::kStaleStart);
 
   // The same key and request is its exact replay, with the kept answer.
@@ -120,7 +140,7 @@ TEST(StopStateCoreTest, ReadStopAnswersNotResidentOnceOverwritten) {
     static_cast<void>(harness.kernel.stop_all(full(("ring." + std::to_string(index)).c_str())));
   const auto status = harness.kernel.read_stop(first.event_id);
   ASSERT_FALSE(status.ok());
-  EXPECT_EQ(status.error().details.at("reason"), "stop_status_not_resident");
+  EXPECT_TRUE(HasReason(status.error(), ErrorReason::stop_status_not_resident));
   // A resend after its record was overwritten is simply a new Stop.
   const auto resend = harness.kernel.stop_all(full("ring.0"));
   EXPECT_EQ(resend.replay_status, RequestReplayStatusDTO::kAcceptedNew);
@@ -142,7 +162,7 @@ TEST(StopStateCoreTest, CellStopActionNamesTheNewestEvent) {
 TEST(StopStateCoreTest, OperationStopStartsTheMovingParticipantAndOwnsTheOperation) {
   CoreHarness harness;
   const auto operation = harness.kernel.execute(motion_operation("request.core.execute"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
   // The participant must be moving (dispatched to its engine): a Stop that
   // lands before preparation retires the operation instead (OD-467 (ae)).
   ASSERT_TRUE(wait_until([&] {
@@ -222,11 +242,12 @@ struct TwoRobotHarness final {
 TEST(StopStateCoreTest, StopAcceptanceAllocatesNothing) {
   CoreHarness harness;
   const auto operation = harness.kernel.execute(motion_operation("request.alloc.execute"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
   const auto state = harness.kernel.get_operation_state(operation.value().operation_id).value();
   const std::vector<StopOperationTargetDTO> targets{
       {operation.value().operation_id, state.operation_revision}};
-  auto& handoff = StopControlExecutorTestAccess::ThreadHandoff(harness.kernel);  // sized first
+  auto scratch = StopControlExecutorTestAccess::AcquireStopScratch(harness.kernel);
+  auto& handoff = scratch.handoff();
   std::uint64_t sequence = 1U;
   for (const auto kind : {StopKind::kOperation, StopKind::kStopAll, StopKind::kHalt,
                           StopKind::kCellStop, StopKind::kGroups, StopKind::kComponentFault}) {
@@ -257,14 +278,15 @@ TEST(StopStateCoreTest, FenceCallOneUnderTheLockAndCallTwoAfterTheUnlockBeforePu
   CoreHarness harness;
   harness.engine.defer_prepared_dispatch_effect = true;
   const auto operation = harness.kernel.execute(motion_operation("request.fence.execute"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
   const auto state = harness.kernel.get_operation_state(operation.value().operation_id).value();
   const std::vector<StopOperationTargetDTO> targets{
       {operation.value().operation_id, state.operation_revision}};
   auto request = cell_request_of(StopKind::kOperation, TestRequestKey("fence.1"));
   request.selector = StopSelectorKind::kOperations;
   request.operations = targets;
-  auto& handoff = StopControlExecutorTestAccess::ThreadHandoff(harness.kernel);
+  auto scratch = StopControlExecutorTestAccess::AcquireStopScratch(harness.kernel);
+  auto& handoff = scratch.handoff();
   std::size_t locked_allocations = 0U;
   static_cast<void>(StopControlExecutorTestAccess::RequestStopLocked(harness.kernel, request,
                                                                      handoff, locked_allocations));
@@ -284,7 +306,7 @@ TEST(StopStateCoreTest, StopBetweenInsertionAndDispatchDecisionDispatchesNothing
   // call (1) closes its gate, so the participant is cancelled pre-dispatch.
   harness.engine.defer_prepared_dispatch_effect = true;
   const auto operation = harness.kernel.execute(motion_operation("request.predispatch.execute"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
   const auto state = harness.kernel.get_operation_state(operation.value().operation_id).value();
   const auto stopped = harness.kernel.stop(stop_request(
       "request.predispatch.stop", operation.value(), state.operation_revision.value()));
@@ -317,7 +339,7 @@ TEST(StopStateCoreTest, FenceDegradedRecordedNotPrinted) {
   }
   harness.journal.Block();
   const auto operation = harness.kernel.execute(motion_operation("request.degraded.execute"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
   ASSERT_TRUE(harness.journal.WaitBatchesEntered(batches + 1U));
   // The slot can no longer be fenced by its recorded owner.
   auto slots = std::const_pointer_cast<ResourceSlotTable>(harness.kernel.resource_admission_table());
@@ -346,7 +368,7 @@ TEST(StopStateCoreTest, FenceDegradedRecordedNotPrinted) {
 TEST(StopStateCoreTest, FreeListUnderflowFailsParticipantTyped) {
   CoreHarness harness;
   const auto operation = harness.kernel.execute(motion_operation("request.underflow.execute"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
   const auto state = harness.kernel.get_operation_state(operation.value().operation_id).value();
   const auto free = StopControlExecutorTestAccess::ExhaustStopLanes(harness.kernel);
   const auto stopped = harness.kernel.stop(stop_request(
@@ -372,7 +394,7 @@ TEST(StopStateCoreTest, FreeListUnderflowFailsParticipantTyped) {
 TEST(StopStateCoreTest, RingOverwriteOfPendingRecordKeepsStopping) {
   CoreHarness harness;  // R = 8
   const auto operation = harness.kernel.execute(motion_operation("request.ring.execute"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
   HeldSettlementCall stage;
   harness.engine.translate_stop_stage_hook = stage.Blocker();
   const auto state = harness.kernel.get_operation_state(operation.value().operation_id).value();
@@ -422,7 +444,7 @@ TEST(StopStateCoreTest, LaneReuseDoesNotCompleteOlderEvent) {
 TEST(StopStateCoreTest, HardStageTimesOutAtKernelDeadline) {
   CoreHarness harness;
   const auto operation = harness.kernel.execute(motion_operation("request.hard.execute"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
   HeldSettlementCall stage;  // the port never reports
   harness.engine.translate_stop_stage_hook = stage.Blocker();
   const auto state = harness.kernel.get_operation_state(operation.value().operation_id).value();
@@ -436,8 +458,8 @@ TEST(StopStateCoreTest, HardStageTimesOutAtKernelDeadline) {
                          harness.kernel, operation.value().operation_id, 0U)
                          .plan;
   ASSERT_NE(plan, nullptr);
-  ASSERT_EQ(plan->stage_commands.size(), 2U);
-  const auto controlled_deadline = controlled_stage_deadline_ns(plan->stage_commands.front());
+  ASSERT_EQ((*plan)->stage_commands.size(), 2U);
+  const auto controlled_deadline = controlled_stage_deadline_ns((*plan)->stage_commands.front());
   ASSERT_TRUE(controlled_deadline.has_value());
   harness.clock.advance(controlled_stage_watchdog_ns(*controlled_deadline) + 1);
   ASSERT_TRUE(wait_until([&] {
@@ -469,7 +491,7 @@ TEST(StopStateCoreTest, HardStageTimesOutAtKernelDeadline) {
 TEST(StopStateCoreTest, ApplyDuringStopLeavesStopWorkIntact) {
   CoreHarness harness;
   const auto operation = harness.kernel.execute(motion_operation("request.apply.execute"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
   HeldSettlementCall stage;
   harness.engine.translate_stop_stage_hook = stage.Blocker();
   const auto state = harness.kernel.get_operation_state(operation.value().operation_id).value();
@@ -515,21 +537,21 @@ TEST(StopStateCoreTest, BootstrapEmptyCellThenTwoRobotApplyThenStopBoth) {
   // published, and its component then reports enabled (as at an Apply).
   const auto published = kernel.publish_runtime_route_configuration(
       route_configuration_for(second_registration), {first_registration, second_registration});
-  ASSERT_TRUE(published.ok()) << published.error().message;
+  ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
   report_component_lifecycles(
       kernel, {{first.value().controllable_component_id, ComponentLifecycle::kEnabled},
                {second_registration.binding.value().controllable_component_id,
                 ComponentLifecycle::kEnabled}});
   // One motion per robot.
   const auto first_operation = kernel.execute(motion_operation("request.boot.execute.1"));
-  ASSERT_TRUE(first_operation.ok()) << first_operation.error().message;
+  ASSERT_TRUE(first_operation.ok()) << ErrorJson(first_operation.error());
   auto second_intent = motion_operation("request.boot.execute.2");
   retarget(second_intent.participants.front(), ControllableComponentId("robot.2"),
            CommandTargetId("arm"));
   std::get<MotionParticipantIntentDTO>(second_intent.participants.front().payload).move_id =
       MoveId("move.2");
   const auto second_operation = kernel.execute(second_intent);
-  ASSERT_TRUE(second_operation.ok()) << second_operation.error().message;
+  ASSERT_TRUE(second_operation.ok()) << ErrorJson(second_operation.error());
   const auto stopped = kernel.stop_all(full("request.boot.stop"));
   ASSERT_EQ(stopped.covered.size(), 2U);
   EXPECT_TRUE(stopped.covered[0].started);
@@ -604,17 +626,17 @@ TEST(StopStateCoreTest, StopUnconfirmedHoldsLatchUntilControllerIdle) {
   ASSERT_FALSE(latch.causes.empty());
   ASSERT_TRUE(latch.causes.front().reason.has_value());
   EXPECT_EQ(latch.causes.front().reason->code, kStopUnconfirmedReason);
-  // Its first idle report arriving after the failure clears the mark.
-  harness.kernel.observe_component_states(
-      {CellComponentState(component, ComponentLifecycle::kEnabled, ComponentActivity::kIdle)});
-  EXPECT_TRUE(harness.kernel.stop_unconfirmed_components().empty());
   // The failed-Stop Halt's stage attempts may still run on the stop-stage
-  // executor; they read the scripted results, so change them only once every
-  // participant Stop has ended.
+  // executor: each one that fails marks the component again, and they read the
+  // scripted results. Continue only once every participant Stop has ended.
   ASSERT_TRUE(wait_until([&] {
     StopControlExecutorTestAccess::WakeAfterClockAdvance(harness.kernel);
     return StopControlExecutorTestAccess::StoppingCount(harness.kernel) == 0U;
   }));
+  // Its first idle report arriving after the failure clears the mark.
+  harness.kernel.observe_component_states(
+      {CellComponentState(component, ComponentLifecycle::kEnabled, ComponentActivity::kIdle)});
+  EXPECT_TRUE(harness.kernel.stop_unconfirmed_components().empty());
   harness.first_engine.next_stop_result = StopResultDTO{true, std::nullopt};
   harness.second_engine.next_stop_result = StopResultDTO{true, std::nullopt};
 }
@@ -645,7 +667,7 @@ TEST(StopStateCoreTest, FailedStopDuringFailureHaltDoesNotRecurse) {
 TEST(StopStateCoreTest, OperationRowsAfterAStopCarryStoppingThenTerminalState) {
   CoreHarness harness;
   const auto operation = harness.kernel.execute(motion_operation("request.rows.execute"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
   HeldSettlementCall stage;
   harness.engine.translate_stop_stage_hook = stage.Blocker();
   const auto state = harness.kernel.get_operation_state(operation.value().operation_id).value();
@@ -681,7 +703,7 @@ TEST(StopStateCoreTest, OperationRowsAfterAStopCarryStoppingThenTerminalState) {
 TEST(StopStateCoreTest, FenceCallTwoRunsBeforeLanePublish) {
   CoreHarness harness;
   const auto operation = harness.kernel.execute(motion_operation("request.publish.execute"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
   const auto state = harness.kernel.get_operation_state(operation.value().operation_id).value();
   static_cast<void>(harness.kernel.stop(
       stop_request("request.publish.stop", operation.value(), state.operation_revision.value())));
@@ -693,7 +715,7 @@ TEST(StopStateCoreTest, FenceCallTwoRunsBeforeLanePublish) {
 TEST(StopStateCoreTest, FenceCallTwoRunsWhenNoGateClosed) {
   CoreHarness harness;  // dispatch already committed: call (1) closes no gate
   const auto operation = harness.kernel.execute(motion_operation("request.nogate.execute"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
   const auto state = harness.kernel.get_operation_state(operation.value().operation_id).value();
   static_cast<void>(harness.kernel.stop(
       stop_request("request.nogate.stop", operation.value(), state.operation_revision.value())));
@@ -753,10 +775,10 @@ TEST(StopStateCoreTest, StopWithMovingReplacementPendingCancelsIt) {
     return intent;
   };
   const auto incumbent = kernel.execute(intent_for(0U, "replacement.incumbent"));
-  ASSERT_TRUE(incumbent.ok()) << incumbent.error().message;
+  ASSERT_TRUE(incumbent.ok()) << ErrorJson(incumbent.error());
   engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
   const auto candidate = kernel.execute(intent_for(1U, "replacement.candidate"));
-  ASSERT_TRUE(candidate.ok()) << candidate.error().message;
+  ASSERT_TRUE(candidate.ok()) << ErrorJson(candidate.error());
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
   engine.replacement_phase.store(PreparedMotionReplacementPhaseDTO::kReadyToCommit);
 
@@ -780,6 +802,440 @@ TEST(StopStateCoreTest, StopWithMovingReplacementPendingCancelsIt) {
   for (const auto& slot : kernel.resource_snapshot()) {
     ASSERT_TRUE(slot.owner);
     EXPECT_EQ(slot.owner->operation_id, incumbent.value().operation_id);
+  }
+}
+
+namespace {
+struct EffectBoundaryAllocListener final : IStopListener {
+  std::atomic<std::size_t> seen{0U};
+  std::atomic<std::size_t> allocs_at_effect{0U};
+  void OnStopAccepted(const StopComponentInterrupts&) noexcept override {
+    allocs_at_effect.store(counted_allocations, std::memory_order_relaxed);
+    seen.fetch_add(1U, std::memory_order_relaxed);
+  }
+};
+
+ComponentState make_fault_component_state(const std::string& id, const FaultCode code,
+                                          const std::string& message) {
+  ComponentState state;
+  state.component_id = id;
+  state.lifecycle = ComponentLifecycle::kFault;
+  state.activity = ComponentActivity::kIdle;
+  Fault fault{code, std::nullopt, true, FaultOperatorAction::kRecover, std::nullopt, std::nullopt, {},
+              100, 100, {}};
+  ExternalText text;
+  text.text = message;
+  fault.external_text = std::move(text);
+  state.fault = std::make_shared<const Fault>(std::move(fault));
+  return state;
+}
+
+ComponentState make_healthy_component_state(const std::string& id) {
+  ComponentState state;
+  state.component_id = id;
+  state.lifecycle = ComponentLifecycle::kEnabled;
+  state.activity = ComponentActivity::kIdle;
+  return state;
+}
+}  // namespace
+
+TEST(StopStateCoreTest, StopPathAllFourEntryPointsZeroAllocationsColdAndWarm) {
+  // Run each entry point on a brand-new std::thread (cold first Stop on thread)
+  // AND a second time on the same thread (warm), asserting 0 allocations from
+  // Kernel acceptance until the Stop effect is sent (`OnStopAccepted` fires
+  // after engine fence completion and Stop lane publish, before reply DTO build).
+
+  // 1. Operator Stop (`kernel.stop`), cold + warm.
+  {
+    CoreHarness harness;
+    EffectBoundaryAllocListener listener;
+    harness.kernel.set_stop_listener(&listener);
+    const auto op1 = harness.kernel.execute(motion_operation("alloc.op.exec.1"));
+    ASSERT_TRUE(op1.ok()) << ErrorJson(op1.error());
+    const auto st1 = harness.kernel.get_operation_state(op1.value().operation_id).value();
+    const auto req1 = stop_request("alloc.op.stop.1", op1.value(), st1.operation_revision.value());
+
+    std::size_t cold_before = 999U;
+    std::size_t warm_before = 999U;
+    std::thread worker([&] {
+      listener.seen.store(0U);
+      static_cast<void>(AllocationsDuring([&] { static_cast<void>(harness.kernel.stop(req1)); }));
+      ASSERT_EQ(listener.seen.load(), 1U);
+      cold_before = listener.allocs_at_effect.load();
+
+      // Warm second Stop on the same thread.
+      const auto op2 = harness.kernel.execute(motion_operation("alloc.op.exec.2"));
+      if (op2.ok()) {
+        const auto st2 = harness.kernel.get_operation_state(op2.value().operation_id).value();
+        const auto req2 =
+            stop_request("alloc.op.stop.2", op2.value(), st2.operation_revision.value());
+        listener.seen.store(0U);
+        static_cast<void>(
+            AllocationsDuring([&] { static_cast<void>(harness.kernel.stop(req2)); }));
+        ASSERT_EQ(listener.seen.load(), 1U);
+        warm_before = listener.allocs_at_effect.load();
+      } else {
+        const auto req2 = full("alloc.op.stop.warm");
+        listener.seen.store(0U);
+        static_cast<void>(
+            AllocationsDuring([&] { static_cast<void>(harness.kernel.stop_all(req2)); }));
+        ASSERT_EQ(listener.seen.load(), 1U);
+        warm_before = listener.allocs_at_effect.load();
+      }
+    });
+    worker.join();
+    harness.kernel.set_stop_listener(nullptr);
+    EXPECT_EQ(cold_before, 0U) << "operator Stop cold thread";
+    EXPECT_EQ(warm_before, 0U) << "operator Stop warm thread";
+  }
+
+  // 2. Component-fault latch Stop (`observe_component_states`) with P=1, cold + warm.
+  {
+    CoreHarness harness;
+    EffectBoundaryAllocListener listener;
+    harness.kernel.set_stop_listener(&listener);
+    const auto op = harness.kernel.execute(motion_operation("alloc.fault.p1.exec"));
+    ASSERT_TRUE(op.ok()) << ErrorJson(op.error());
+    std::vector<ComponentState> fault_states{
+        make_fault_component_state("robot.1", FaultCode::kProtectiveStop, "protective stop fault")};
+    std::vector<ComponentState> clear_states{make_healthy_component_state("robot.1")};
+    std::vector<ComponentState> fault_states_warm{
+        make_fault_component_state("robot.1", FaultCode::kCommunication, "comm fault warm")};
+
+    std::size_t cold_total = 999U;
+    std::size_t warm_total = 999U;
+    std::thread worker([&] {
+      listener.seen.store(0U);
+      cold_total = AllocationsDuring(
+          [&] { harness.kernel.observe_component_states(std::move(fault_states)); });
+      ASSERT_EQ(listener.seen.load(), 1U);
+      harness.kernel.observe_component_states(std::move(clear_states));
+      listener.seen.store(0U);
+      warm_total = AllocationsDuring(
+          [&] { harness.kernel.observe_component_states(std::move(fault_states_warm)); });
+      ASSERT_EQ(listener.seen.load(), 1U);
+    });
+    worker.join();
+    harness.kernel.set_stop_listener(nullptr);
+    EXPECT_EQ(cold_total, 0U) << "component-fault latch Stop P=1 cold thread";
+    EXPECT_EQ(warm_total, 0U) << "component-fault latch Stop P=1 warm thread";
+  }
+
+  // 2b. Component-fault latch Stop (`observe_component_states`) with P=3, cold + warm.
+  {
+    FakeClock clock;
+    ManualScheduler scheduler;
+    FakeParticipantEngine engine1;
+    FakeParticipantEngine engine2;
+    FakeParticipantEngine engine3;
+    FakeOperationJournal journal;
+    RuntimeParticipantBinding first =
+        make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular);
+    auto kernel_owner = make_claimed_kernel(
+        {registration(first, engine1),
+         registration(coordinated_occurrence(first, "2"), engine2),
+         registration(coordinated_occurrence(first, "3"), engine3)},
+        clock, scheduler, journal, {kTestApplicationStartId, CellId("cell.p3"), 8U});
+    auto& kernel = *kernel_owner;
+    EffectBoundaryAllocListener listener;
+    kernel.set_stop_listener(&listener);
+
+    auto make_op = [](const char* key, const char* suffix) {
+      auto intent = motion_operation(key);
+      if (std::string(suffix) != "1") {
+        auto& participant = intent.participants.front();
+        retarget(participant, ControllableComponentId(std::string("robot.") + suffix),
+                 CommandTargetId("arm"));
+        std::get<MotionParticipantIntentDTO>(participant.payload).move_id =
+            MoveId(std::string("move.") + suffix);
+      }
+      return intent;
+    };
+    ASSERT_TRUE(kernel.execute(make_op("alloc.p3.1", "1")).ok());
+    ASSERT_TRUE(kernel.execute(make_op("alloc.p3.2", "2")).ok());
+    ASSERT_TRUE(kernel.execute(make_op("alloc.p3.3", "3")).ok());
+
+    std::vector<ComponentState> fault_cold{
+        make_fault_component_state("robot.1", FaultCode::kProtectiveStop, "p3 fault cold"),
+        make_healthy_component_state("robot.2"), make_healthy_component_state("robot.3")};
+    std::vector<ComponentState> clear_states{make_healthy_component_state("robot.1"),
+                                             make_healthy_component_state("robot.2"),
+                                             make_healthy_component_state("robot.3")};
+    std::vector<ComponentState> fault_warm{
+        make_fault_component_state("robot.1", FaultCode::kCommunication, "p3 fault warm"),
+        make_healthy_component_state("robot.2"), make_healthy_component_state("robot.3")};
+
+    std::size_t cold_total = 999U;
+    std::size_t warm_total = 999U;
+    std::thread worker([&] {
+      listener.seen.store(0U);
+      cold_total =
+          AllocationsDuring([&] { kernel.observe_component_states(std::move(fault_cold)); });
+      ASSERT_EQ(listener.seen.load(), 1U);
+      kernel.observe_component_states(std::move(clear_states));
+      listener.seen.store(0U);
+      warm_total =
+          AllocationsDuring([&] { kernel.observe_component_states(std::move(fault_warm)); });
+      ASSERT_EQ(listener.seen.load(), 1U);
+    });
+    worker.join();
+    kernel.set_stop_listener(nullptr);
+    EXPECT_EQ(cold_total, 0U) << "component-fault latch Stop P=3 cold thread";
+    EXPECT_EQ(warm_total, 0U) << "component-fault latch Stop P=3 warm thread";
+  }
+
+  // 3. Engine run Stop (`stop_program_selection` and `end_program_run`), cold + warm.
+  {
+    FakeClock clock;
+    ManualScheduler scheduler;
+    FakeParticipantEngine engine;
+    FakeOperationJournal journal;
+    ResourceAddressedExecutionKernelConfig config{kTestApplicationStartId, CellId("cell.run"), 8U};
+    config.manager_liveness_required_set = EmptyManagerLivenessSet();
+    auto kernel_owner = make_uncaptured_kernel(
+        {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                      engine)},
+        clock, scheduler, journal, std::move(config));
+    auto& kernel = *kernel_owner;
+    EffectBoundaryAllocListener listener;
+    kernel.set_stop_listener(&listener);
+    ASSERT_TRUE(claim_program_execution(kernel).ok());
+    auto capture = program_execution_capture();
+    {
+      auto table = std::make_shared<ProgramExecutionTableDTO>();
+      auto node = capture.table->nodes.front();
+      node.instance_id = ProgramNodeInstanceId("move.0");
+      table->nodes.push_back(std::move(node));
+      table->named_selections = {{"arm", {0U}}};
+      capture.table = std::move(table);
+    }
+    ASSERT_TRUE(kernel.register_program_run_capture(capture).ok());
+    start_program_motion(kernel);
+    auto intent = scoped_motion_operation("alloc.run.exec");
+    intent.participants.front().execution_scope =
+        ProgramNodeExecutionScopeDTO{ProgramNodeInstanceId("move.0"), NodeAttemptNumber(1U)};
+    ASSERT_TRUE(kernel.execute(intent).ok());
+
+    const ProgramExecutionSelectionRequestDTO sel_req{
+        {TestRequestKey("alloc.run.sel.1"), "test"}, capture.program_run_id, {"arm"}, {}};
+    const ProgramRunEndIntentDTO end_req{
+        {TestRequestKey("alloc.run.end.1"), "test"}, capture.program_run_id};
+
+    std::size_t cold_before = 999U;
+    std::size_t warm_before = 999U;
+    std::thread worker([&] {
+      listener.seen.store(0U);
+      static_cast<void>(
+          AllocationsDuring([&] { static_cast<void>(kernel.stop_program_selection(sel_req)); }));
+      ASSERT_EQ(listener.seen.load(), 1U);
+      cold_before = listener.allocs_at_effect.load();
+
+      listener.seen.store(0U);
+      static_cast<void>(
+          AllocationsDuring([&] { static_cast<void>(kernel.end_program_run(end_req)); }));
+      ASSERT_EQ(listener.seen.load(), 1U);
+      warm_before = listener.allocs_at_effect.load();
+    });
+    worker.join();
+    kernel.set_stop_listener(nullptr);
+    EXPECT_EQ(cold_before, 0U) << "engine run Stop (selection) cold thread";
+    EXPECT_EQ(warm_before, 0U) << "engine run Stop (end_program_run) warm thread";
+  }
+
+  // 4. Full Stop (`kernel.stop_all`), cold + warm.
+  {
+    CoreHarness harness;
+    EffectBoundaryAllocListener listener;
+    harness.kernel.set_stop_listener(&listener);
+    ASSERT_TRUE(harness.kernel.execute(motion_operation("alloc.full.exec")).ok());
+    const auto req_cold = full("alloc.full.stop.cold");
+    const auto req_warm = full("alloc.full.stop.warm");
+
+    std::size_t cold_before = 999U;
+    std::size_t warm_before = 999U;
+    std::thread worker([&] {
+      listener.seen.store(0U);
+      static_cast<void>(
+          AllocationsDuring([&] { static_cast<void>(harness.kernel.stop_all(req_cold)); }));
+      ASSERT_EQ(listener.seen.load(), 1U);
+      cold_before = listener.allocs_at_effect.load();
+
+      listener.seen.store(0U);
+      static_cast<void>(
+          AllocationsDuring([&] { static_cast<void>(harness.kernel.stop_all(req_warm)); }));
+      ASSERT_EQ(listener.seen.load(), 1U);
+      warm_before = listener.allocs_at_effect.load();
+    });
+    worker.join();
+    harness.kernel.set_stop_listener(nullptr);
+    EXPECT_EQ(cold_before, 0U) << "Full Stop cold thread";
+    EXPECT_EQ(warm_before, 0U) << "Full Stop warm thread";
+  }
+}
+
+TEST(StopStateCoreTest, ComponentFaultStopRetainsFullFaultDetailsAfterFaultClearsBeforeSettlement) {
+  CoreHarness harness;
+  const auto op = harness.kernel.execute(motion_operation("od491.fault.exec"));
+  ASSERT_TRUE(op.ok()) << ErrorJson(op.error());
+  harness.engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+
+  // Trigger component_fault Stop with rich Fault details.
+  harness.kernel.observe_component_states(
+      {make_fault_component_state("robot.1", FaultCode::kProtectiveStop,
+                                  "joint torque limit exceeded")});
+  // Immediately clear the component's fault before the Stop lane settles (OD-491).
+  harness.kernel.observe_component_states({make_healthy_component_state("robot.1")});
+
+  ASSERT_TRUE(
+      wait_phase(harness.kernel, op.value().operation_id, 0U, StopPhase::kStopped));
+  ASSERT_TRUE(wait_until([&] {
+    static_cast<void>(harness.kernel.reconcile_subordinate_state());
+    const auto current = harness.kernel.get_operation_state(op.value().operation_id);
+    return current.ok() && current.value().state != OperationStateKind::kStopping;
+  }));
+
+  const auto final_state = harness.kernel.get_operation_state(op.value().operation_id).value();
+  ASSERT_EQ(final_state.participants.size(), 1U);
+  const auto& row = final_state.participants.front();
+  EXPECT_EQ(row.state, OperationStateKind::kInterventionRequired);
+  ASSERT_TRUE(row.terminal_error.has_value());
+  EXPECT_EQ(row.terminal_error->code, error_codes::kComponentFault);
+  const auto* facts = DetailsOf<link::ErrorDetailsComponentFaultT>(*row.terminal_error);
+  ASSERT_NE(facts, nullptr);
+  EXPECT_EQ(facts->component_id, "robot.1");
+  ASSERT_TRUE(facts->fault_code.has_value());
+  EXPECT_EQ(static_cast<int>(facts->fault_code.value()), static_cast<int>(FaultCode::kProtectiveStop));
+  ASSERT_TRUE(row.terminal_error->external_text);
+  EXPECT_EQ(row.terminal_error->external_text->text, "joint torque limit exceeded");
+  EXPECT_FALSE(StopControlExecutorTestAccess::ParticipantStop(harness.kernel,
+                                                              op.value().operation_id, 0U)
+                   .error.has_value());
+}
+
+
+// OD-526 (1): a group Stop records each named group once, in first-seen order,
+// however many the run has (no 16-entry cut); the History row lists them all;
+// a later run open that widens the buffers keeps resident records whole; the
+// Stop path allocates nothing with many groups.
+TEST(StopStateCoreTest, GroupStopRecordsEveryGroupOnceInFirstSeenOrderAcrossRunOpens) {
+  constexpr std::size_t kGroups = 20U;
+  const auto name_of = [](const std::size_t index) {
+    return std::string(index < 10U ? "g0" : "g") + std::to_string(index);
+  };
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  ResourceAddressedExecutionKernelConfig config{kTestApplicationStartId, CellId("cell.groups"), 8U};
+  config.manager_liveness_required_set = EmptyManagerLivenessSet();
+  auto owner = make_uncaptured_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal, std::move(config));
+  auto& kernel = *owner;
+  EffectBoundaryAllocListener listener;
+  kernel.set_stop_listener(&listener);
+  ASSERT_TRUE(claim_program_execution(kernel).ok());
+  auto capture = program_execution_capture();
+  {
+    auto table = std::make_shared<ProgramExecutionTableDTO>();
+    auto node = capture.table->nodes.front();
+    node.instance_id = ProgramNodeInstanceId("move.0");
+    table->nodes.push_back(std::move(node));
+    for (std::size_t index = 0U; index < kGroups; ++index)
+      table->named_selections.push_back({name_of(index), {0U}});
+    capture.table = std::move(table);
+  }
+  ASSERT_TRUE(kernel.register_program_run_capture(capture).ok());
+
+  // Repeats (g19, g03) and `all`; 19 distinct groups, more than 16.
+  std::vector<std::string> names{name_of(19U), name_of(3U), name_of(19U), "all", name_of(7U)};
+  for (std::size_t index = 0U; index <= 16U; ++index) names.push_back(name_of(index));
+  names.push_back(name_of(3U));
+  std::vector<std::uint16_t> expected{19U, 3U, static_cast<std::uint16_t>(kGroups), 7U};
+  for (std::uint16_t index = 0U; index <= 16U; ++index)
+    if (index != 3U && index != 7U) expected.push_back(index);
+  ASSERT_EQ(expected.size(), 19U);
+
+  const ProgramExecutionSelectionRequestDTO request{
+      {TestRequestKey("groups.stop.1"), "test"}, capture.program_run_id, names, {}};
+  ProgramExecutionSelectionAcceptedDTO accepted;
+  std::size_t at_effect = 999U;
+  std::thread worker([&] {  // a cold thread
+    listener.seen.store(0U);
+    static_cast<void>(
+        AllocationsDuring([&] { accepted = kernel.stop_program_selection(request); }));
+    ASSERT_EQ(listener.seen.load(), 1U);
+    at_effect = listener.allocs_at_effect.load();
+  });
+  worker.join();
+  kernel.set_stop_listener(nullptr);
+  EXPECT_EQ(at_effect, 0U) << "group Stop with many groups, cold thread";
+  EXPECT_EQ(accepted.stop.widen_reason, StopWidenReason::kNone);
+
+  const auto first = StopControlExecutorTestAccess::RecordOf(kernel, accepted.stop.event_id);
+  ASSERT_TRUE(first.has_value());
+  ASSERT_EQ(first->group_count, expected.size());
+  EXPECT_EQ(std::vector<std::uint16_t>(first->groups.begin(),
+                                       first->groups.begin() + first->group_count),
+            expected);
+
+  // The History row (journal writer copy) names every group, once, in order.
+  ASSERT_TRUE(wait_until([&] {
+    std::lock_guard lock(journal.mutex);
+    return journal.last_stop_event_accepted.has_value() &&
+           journal.last_stop_event_accepted->event_id == accepted.stop.event_id;
+  }));
+  std::string encoded;
+  {
+    std::lock_guard lock(journal.mutex);
+    encoded = EncodeStopEventAccepted(*journal.last_stop_event_accepted);
+  }
+  EXPECT_NE(encoded.find("\"group_count\":19"), std::string::npos) << encoded;
+  auto cursor = encoded.find("\"groups\":");
+  ASSERT_NE(cursor, std::string::npos) << encoded;
+  for (const auto index : expected) {
+    const auto quoted = "\"" + (index == kGroups ? std::string("all") : name_of(index)) + "\"";
+    const auto at = encoded.find(quoted, cursor);
+    ASSERT_NE(at, std::string::npos) << quoted << " in " << encoded;
+    cursor = at + quoted.size();
+    EXPECT_EQ(encoded.find(quoted, cursor), std::string::npos) << quoted << " twice";
+  }
+
+  // A later run open with more groups widens the buffers; the resident
+  // record keeps its groups.
+  StopControlExecutorTestAccess::OpenRunStopGroupBuffers(kernel, 2U * kGroups);
+  const auto kept = StopControlExecutorTestAccess::RecordOf(kernel, accepted.stop.event_id);
+  ASSERT_TRUE(kept.has_value());
+  EXPECT_GE(kept->groups.size(), 2U * kGroups + 1U);
+  ASSERT_EQ(kept->group_count, expected.size());
+  EXPECT_EQ(std::vector<std::uint16_t>(kept->groups.begin(),
+                                       kept->groups.begin() + kept->group_count),
+            expected);
+
+  // Every group and `all`, reversed: recorded whole, no allocation under the lock.
+  std::vector<std::string> every{"all"};
+  for (std::size_t index = kGroups; index-- > 0U;) every.push_back(name_of(index));
+  auto scratch = StopControlExecutorTestAccess::AcquireStopScratch(kernel);
+  auto& handoff = scratch.handoff();
+  StopRequest every_request;
+  every_request.request_key = TestRequestKey("groups.stop.2");
+  every_request.kind = StopKind::kGroups;
+  every_request.selector = StopSelectorKind::kProgramGroups;
+  every_request.program_run_id = capture.program_run_id;
+  every_request.group_ids = every;
+  every_request.source_label = "test";
+  every_request.attribution_rank.attribution_class = StopAttributionClass::kOperator;
+  std::size_t locked_allocations = 999U;
+  const auto index = StopControlExecutorTestAccess::RequestStopLocked(kernel, every_request, handoff,
+                                                                      locked_allocations);
+  EXPECT_EQ(locked_allocations, 0U);
+  StopControlExecutorTestAccess::CompleteHandoff(kernel, handoff);
+  const auto second = StopControlExecutorTestAccess::Record(kernel, index);
+  ASSERT_EQ(second.group_count, kGroups + 1U);
+  EXPECT_EQ(second.groups[0], kGroups);
+  for (std::size_t position = 1U; position <= kGroups; ++position) {
+    EXPECT_EQ(second.groups[position], kGroups - position);
   }
 }
 

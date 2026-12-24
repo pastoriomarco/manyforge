@@ -13,6 +13,12 @@ namespace manyforge::core {
 [[nodiscard]] Result<std::uint64_t> ResolveIoRuleStopEntryIndex(
     std::span<const IoRuleStopEntryRowDTO> rows,
     const std::optional<StopEscalationStageId>& requested_stage_id);
+/// Whether a qualified chain offers an I/O-rule Stop at all: its default
+/// entry or any explicit stage passes ResolveIoRuleStopEntryIndex. Otherwise
+/// the default entry's own typed refusal (for example a gripper chain with
+/// only a logical cancel: io_rule_stop_entry_not_qualified).
+[[nodiscard]] Result<void> CheckIoRuleStopChainHasEntry(
+    std::span<const IoRuleStopEntryRowDTO> rows);
 /// Last acceptable containing stage in that same qualified suffix. Omission
 /// means the selected entry itself; stages after the software floor refuse.
 [[nodiscard]] Result<std::uint64_t> ResolveIoRuleSuccessThroughIndex(

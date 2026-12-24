@@ -13,6 +13,8 @@
 # pinned .docker/ sources, the entrypoint) and the build arguments. Base images,
 # apt packages and the upstream sources the Dockerfile pins by commit are not
 # files here; a change to any of them is a Dockerfile change.
+# The Rust image digest and zenoh-c Cargo.lock checksum are in the Dockerfile.
+# The rmw_zenoh vendor release selecting that lock is in third_party/ros_lyrical.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 

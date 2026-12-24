@@ -10,7 +10,9 @@ from tempfile import TemporaryDirectory
 import hashlib
 import os
 from pathlib import Path
+import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -19,6 +21,8 @@ import time
 from typing import Callable, Iterator
 
 import pytest
+
+from manyforge_headless_api.process_tests.manager_shutdown import wait_manager_exit
 from manyforge_headless_api.process_tests.control_client_fixture import composer_snapshot_stream
 
 from manyforge_headless_api.client import HeadlessClientError, HeadlessHttpClient
@@ -26,7 +30,14 @@ import manyforge_headless_py
 
 from manyforge_headless_api.manager import ManagerCommandClient
 from manyforge_headless_api.models import ManagerDeploymentCandidatePreviewRequest, PreparedScenarioOrigin
+from manyforge_headless_api.private_transport import PinnedRunRoot
 from manyforge_headless_api.program_runner_client import ProgramRunnerClient
+from manyforge_operator.application_processes import (
+    ApplicationProcess,
+    MANAGER_APPLICATION_PROCESS_EXITED,
+    START_AFTER_BASELINE,
+    write_document,
+)
 from manyforge_operator.filesystem_roots import (
     filesystem_roots_value,
     launch_filesystem_roots,
@@ -48,15 +59,6 @@ def _manager_client(manager_run_root: Path) -> ManagerCommandClient:
     return ManagerCommandClient(
         manyforge_headless_py.Gateway(None, str(manager_run_root), attribution="http")
     )
-
-
-def _application_start_id() -> str:
-    """16 lowercase hex, never all zeros (contract 1.1)."""
-
-    while True:
-        value = secrets.token_hex(8)
-        if int(value, 16) != 0:
-            return value
 
 
 def _request_key() -> str:
@@ -242,15 +244,11 @@ class ProcessStack:
             self.artifact_root,
         ):
             path.mkdir()
-        self.program_cycle_journal = root / "program-cycle.sqlite3"
         self.program_runner_liveness_socket = self.manager_run_root / "program-runner-liveness.sock"
         self.history_directory = root / "history"
         self.history_directory.mkdir()
-        # ``A`` handed to every application process this stack starts
-        # (contract 1.1). The Manager mints its own; a stack with the Program
-        # engine adopts the Manager's before it starts the engine (the
-        # engine's links compare it), and Headless checks requests.
-        self.application_start_id = _application_start_id()
+        # The Manager mints A and passes it to both supervised processes.
+        self.application_start_id: str
         self.manager_executable = _required_path("MANYFORGE_MANAGER_DAEMON")
         # The Program engine is built in the Manager's graph and installed
         # beside it (contract 1; S2.5): the Program runner of this stack.
@@ -272,8 +270,6 @@ class ProcessStack:
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.composer_url = f"http://127.0.0.1:{self.composer_port}"
         self.manager: subprocess.Popen[bytes] | None = None
-        self.api: subprocess.Popen[bytes] | None = None
-        self.program_runner: subprocess.Popen[bytes] | None = None
         self.composer: subprocess.Popen[bytes] | None = None
         self.log = (root / "process-stack.log").open("wb")
         self._log_drains: list[threading.Thread] = []
@@ -329,14 +325,20 @@ class ProcessStack:
 
     def start_manager(self) -> None:
         assert self.manager is None
-        # The launcher's process list: this stack starts each process itself.
-        application_processes = self.root / "application-processes.json"
-        application_processes.write_text(
-            json.dumps(
-                {"api_version": "manyforge.application_processes.v1", "processes": []}
-            ),
-            encoding="utf-8",
-        )
+        # OD-541: only the Manager can hand each producer its end of the
+        # execution host's urgent socketpair. Composer remains independent.
+        processes = [ApplicationProcess("headless", self._api_argv())]
+        # A native host sends Hello to both peers even without the HTTP
+        # Program surface. The canonical-empty fixture has no execution
+        # host and hence no execution-engine socket for a runner to join.
+        if self.manager_admission_filename is not None or self.enable_program_runner:
+            self.persistent_key_register_directory.mkdir(mode=0o700, exist_ok=True)
+            processes.append(
+                ApplicationProcess(
+                    "program_runner", self._program_runner_argv(), start=START_AFTER_BASELINE
+                )
+            )
+        application_processes = write_document(self.root / "application-processes.json", processes)
         command = [
             str(self.manager_executable),
             "--install-root",
@@ -398,8 +400,7 @@ class ProcessStack:
         drain.start()
         self._log_drains.append(drain)
 
-    def start_api(self) -> None:
-        assert self.api is None
+    def _api_argv(self) -> tuple[str, ...]:
         command = [
             sys.executable,
             "-m",
@@ -427,8 +428,6 @@ class ProcessStack:
             str(self.execution_run_root),
             "--cell-id",
             self.cell_id,
-            "--application-start-id",
-            self.application_start_id,
             "--freshness-ms",
             str(self.freshness_milliseconds),
         ]
@@ -460,12 +459,13 @@ class ProcessStack:
                     str(self.artifact_root),
                 )
             )
-        self.api = subprocess.Popen(
-            command,
-            stdout=self.log,
-            stderr=subprocess.STDOUT,
-            env=os.environ.copy(),
-        )
+        return tuple(command)
+
+    def start_api(self) -> dict:
+        """Join the Manager's immediate launch before using the API."""
+        if not self.enable_program_runner:
+            self.application_start_id = self._wait_engine_links()
+        return self.wait_manager_source()
 
     def _wait_engine_links(self, timeout_seconds: float = 30.0) -> str:
         """The Manager's ``A`` once the engine's links are served.
@@ -479,16 +479,19 @@ class ProcessStack:
         host = self.execution_run_root / "execution-engine.sock"
         manager = self.manager_run_root / "manager-engine.sock"
         status = self.manager_run_root / "manager-status.sock"
+        run_root = PinnedRunRoot(self.manager_run_root)
         deadline = time.monotonic() + timeout_seconds
         last_error: Exception | None = None
         while time.monotonic() < deadline:
-            if self.manager is not None and self.manager.poll() is not None:
-                raise RuntimeError(f"Manager exited with {self.manager.returncode}")
-            if host.is_socket() and manager.is_socket() and status.is_socket():
+            self._check_manager()
+            if status.is_socket() and (
+                not self.enable_program_runner or (host.is_socket() and manager.is_socket())
+            ):
                 try:
                     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
                         client.settimeout(1.0)
-                        client.connect(str(status))
+                        with run_root.socket_address(status.name) as address:
+                            client.connect(address)
                         snapshot = json.loads(client.recv(1024 * 1024))
                     return str(snapshot["application_start_id"])
                 except (OSError, ValueError, KeyError) as error:
@@ -529,51 +532,38 @@ class ProcessStack:
             f"the Program engine's links were not served: {last_error} (diag={json.dumps(diag, sort_keys=True)})"
         )
 
-    def start_program_runner(self) -> None:
-        assert self.enable_program_runner
-        assert self.program_runner is None
-        self.persistent_key_register_directory.mkdir(mode=0o700, exist_ok=True)
-        # The Manager's `A`, for the engine and every process this stack
-        # starts after it (Headless, Composer), as the supervisor hands it.
-        self.application_start_id = self._wait_engine_links()
-        # The engine's arguments, as the launchers give them (orchestrator.py).
-        self.program_runner = subprocess.Popen(
-            [
-                str(self.program_engine_executable),
-                "--manager-run-root",
-                str(self.manager_run_root),
-                "--execution-run-root",
-                str(self.execution_run_root),
-                "--cycle-journal-path",
-                str(self.program_cycle_journal),
-                "--persistent-key-register-directory",
-                str(self.persistent_key_register_directory),
-                "--manager-liveness-socket",
-                str(self.program_runner_liveness_socket),
-                "--cell-id",
-                self.cell_id,
-                # The Manager's supervisor hands the engine its `A`; this
-                # stack starts it itself, with the Manager's.
-                "--application-start-id",
-                self.application_start_id,
-            ],
-            stdout=self.log,
-            stderr=subprocess.STDOUT,
-            env=os.environ.copy(),
+    def _program_runner_argv(self) -> tuple[str, ...]:
+        command = (
+            str(self.program_engine_executable),
+            "--manager-run-root",
+            str(self.manager_run_root),
+            "--execution-run-root",
+            str(self.execution_run_root),
+            "--persistent-key-register-directory",
+            str(self.persistent_key_register_directory),
         )
+        if self.enable_program_runner:
+            command += (
+                "--manager-liveness-socket", str(self.program_runner_liveness_socket),
+                "--cell-id", self.cell_id,
+            )
+        return command
+
+    def start_program_runner(self) -> None:
+        """Join the Manager's baseline launch and adopt its A for clients."""
+        assert self.enable_program_runner
+        self.application_start_id = self._wait_engine_links()
 
     def wait_program_runner(self, timeout_seconds: float = 8.0) -> dict:
         assert self.enable_program_runner
         deadline = time.monotonic() + timeout_seconds
         last_error: Exception | None = None
         while time.monotonic() < deadline:
-            if self.program_runner is not None and self.program_runner.poll() is not None:
-                raise RuntimeError(
-                    "Program runner exited with " f"{self.program_runner.returncode}"
-                )
+            self._check_manager()
             try:
                 with ProgramRunnerClient(
                     self.manager_run_root,
+                    application_start_id=self.application_start_id,
                     timeout_seconds=0.25,
                 ) as client:
                     return client.runs(active_only=True, limit=1)
@@ -592,9 +582,7 @@ class ProcessStack:
         deadline = time.monotonic() + timeout_seconds
         last_error: Exception | None = None
         while time.monotonic() < deadline:
-            for process, name in ((self.manager, "Manager"), (self.api, "API")):
-                if process is not None and process.poll() is not None:
-                    raise RuntimeError(f"{name} exited with {process.returncode}")
+            self._check_manager()
             try:
                 with HeadlessHttpClient(
                     self.base_url,
@@ -612,12 +600,22 @@ class ProcessStack:
             time.sleep(0.01)
         raise RuntimeError(f"runtime did not reach complete={expected}: {last_error}")
 
+    def _check_manager(self) -> None:
+        # A supervised process exit ends this application (OD-122).
+        assert self.manager is not None
+        if self.manager.poll() is not None:
+            recent = (self.root / "process-stack.log").read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines()[-20:]
+            raise RuntimeError(
+                f"Manager exited with {self.manager.returncode}: " + " | ".join(recent)
+            )
+
     def wait_manager_source(self, timeout_seconds: float = 8.0) -> dict:
         deadline = time.monotonic() + timeout_seconds
         last_error: Exception | None = None
         while time.monotonic() < deadline:
-            if self.api is not None and self.api.poll() is not None:
-                raise RuntimeError(f"API exited with {self.api.returncode}")
+            self._check_manager()
             try:
                 with HeadlessHttpClient(
                     self.base_url,
@@ -638,9 +636,7 @@ class ProcessStack:
         deadline = time.monotonic() + timeout_seconds
         last_error: Exception | None = None
         while time.monotonic() < deadline:
-            for process, name in ((self.manager, "Manager"), (self.api, "API")):
-                if process is not None and process.poll() is not None:
-                    raise RuntimeError(f"{name} exited with {process.returncode}")
+            self._check_manager()
             try:
                 with HeadlessHttpClient(
                     self.base_url,
@@ -723,17 +719,63 @@ class ProcessStack:
         self.composer.wait(timeout=5)
         self.composer = None
 
+    def _kill_supervised(self, command: tuple[str, ...]) -> int:
+        """Kill the exact child of this Manager. Only the Manager can reap it."""
+        self._check_manager()
+        assert self.manager is not None
+        parent = self.manager.pid
+        argv = (*command, "--application-start-id", self.application_start_id)
+        expected = b"".join(os.fsencode(arg) + b"\0" for arg in argv)
+        # Thor's kernel does not expose /proc/.../children. Verify both
+        # the parent and the full command on the process pinned by pidfd.
+        for process in Path("/proc").glob("[0-9]*"):
+            try:
+                fd = os.pidfd_open(int(process.name))
+            except ProcessLookupError:
+                continue
+            try:
+                if f"PPid:\t{parent}" not in (process / "status").read_text().splitlines():
+                    continue
+                if (process / "cmdline").read_bytes() != expected:
+                    continue
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+                assert select.select([fd], [], [], 5)[0], f"child {process.name} did not exit"
+                return int(process.name)
+            except FileNotFoundError:
+                continue
+            finally:
+                os.close(fd)
+        raise AssertionError(f"Manager {parent} has no child with argv {argv!r}")
+
     def kill_api(self) -> None:
-        assert self.api is not None
-        self.api.kill()
-        self.api.wait(timeout=5)
-        self.api = None
+        self._kill_supervised(self._api_argv())
 
     def kill_program_runner(self) -> None:
-        assert self.program_runner is not None
-        self.program_runner.kill()
-        self.program_runner.wait(timeout=5)
-        self.program_runner = None
+        # The Manager's stop milestones start while the kill is still being
+        # confirmed; wait_for_runner_loss_exit reads them from here.
+        self._runner_loss_log_offset = (self.root / "process-stack.log").stat().st_size
+        self._killed_runner_pid = self._kill_supervised(self._program_runner_argv())
+
+    def wait_for_runner_loss_exit(self) -> None:
+        """OD-122 (1): the supervised runner's exit ends the application."""
+        assert self.manager is not None
+        with (self.root / "process-stack.log").open("rb") as log:
+            log.seek(self._runner_loss_log_offset)
+            wait_manager_exit(self.manager, log)
+        assert self.manager.returncode == MANAGER_APPLICATION_PROCESS_EXITED
+        end = json.loads((self.manager_run_root / "application-end.json").read_text("utf-8"))
+        assert end["ended_by"] == "process_exit", end
+        assert end["process"] == {
+            "role": "program_runner",
+            "pid": self._killed_runner_pid,
+            "signal": signal.SIGKILL,
+            "exit_status": None,
+            "core_dumped": False,
+        }, end
+        with HeadlessHttpClient(self.base_url) as headless:
+            with pytest.raises(HeadlessClientError) as unavailable:
+                headless.program_runs(active_only=True, limit=1)
+        assert unavailable.value.code == "headless_http_unavailable"
 
     def kill_manager(self) -> None:
         assert self.manager is not None
@@ -745,29 +787,37 @@ class ProcessStack:
         if self.manager is None or self.manager.poll() is not None:
             self.manager = None
             return
-        request = b'{"api_version":"manyforge.manager_command.v5",' b'"command":"shutdown_runtime"}'
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
-                client.settimeout(1.0)
-                client.connect(str(self.manager_run_root / "manager-command.sock"))
-                client.sendall(request)
-                response = client.recv(16 * 1024)
-                if b'"ok":true' not in response:
-                    raise RuntimeError("Manager shutdown was rejected")
-            self.manager.wait(timeout=5)
-        except (OSError, RuntimeError, subprocess.TimeoutExpired):
-            # Cleanup must still terminate a failed or unresponsive Manager,
-            # without replacing the process-boundary assertion that led here.
-            pass
-        finally:
-            if self.manager.poll() is None:
-                self.manager.terminate()
-                try:
-                    self.manager.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self.manager.kill()
-                    self.manager.wait(timeout=5)
-            self.manager = None
+        request = b'{"api_version":"manyforge.manager_command.v6",' b'"command":"shutdown_runtime"}'
+        already_failing = sys.exception() is not None
+        with (self.root / "process-stack.log").open("rb") as log:
+            log.seek(0, os.SEEK_END)
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+                    client.settimeout(1.0)
+                    client.connect(str(self.manager_run_root / "manager-command.sock"))
+                    client.sendall(request)
+                    # The Manager replies only after EndApplication. Keep the
+                    # socket open while following progress through process exit.
+                    wait_manager_exit(self.manager, log)
+                    if b'"ok":true' not in client.recv(16 * 1024):
+                        raise RuntimeError("Manager shutdown was rejected")
+            except (OSError, RuntimeError):
+                # The command channel may already be gone during cleanup.
+                pass
+            except subprocess.TimeoutExpired:
+                if not already_failing:
+                    raise
+            finally:
+                manager, self.manager = self.manager, None
+                if manager.poll() is None:
+                    manager.terminate()
+                    try:
+                        wait_manager_exit(manager, log)
+                    except subprocess.TimeoutExpired:
+                        manager.kill()
+                        manager.wait(timeout=5)
+                        if not already_failing:
+                            raise
 
     @staticmethod
     def _terminate(process: subprocess.Popen[bytes]) -> None:
@@ -780,28 +830,25 @@ class ProcessStack:
             process.kill()
             process.wait(timeout=5)
 
-    def close(self) -> None:
+    def close(self, *, close_log: bool = True) -> None:
         try:
             if self.composer is not None:
                 self._terminate(self.composer)
             self.composer = None
         finally:
             try:
-                if self.program_runner is not None:
-                    self._terminate(self.program_runner)
-                self.program_runner = None
+                self.private_shutdown_manager()
             finally:
-                try:
-                    self.private_shutdown_manager()
-                finally:
-                    if self.api is not None:
-                        self._terminate(self.api)
-                    self.api = None
-                    # The pipe ends when Manager and every inheriting
-                    # descendant have exited; a lingering one cannot block.
-                    for drain in self._log_drains:
-                        drain.join(timeout=10.0)
+                # The Manager stops both supervised processes before exiting.
+                for drain in self._log_drains:
+                    drain.join(timeout=10.0)
+                if close_log:
                     self.log.close()
+                    # OD-644: the real execution host's context never started
+                    # rclcpp's GraphListener (ros_managed_runtime_host.cpp).
+                    log_text = (self.root / "process-stack.log").read_text(
+                        encoding="utf-8", errors="replace")
+                    assert "manyforge_fault code=ros_graph_listener_started" not in log_text
 
 
 @contextmanager
@@ -817,7 +864,9 @@ def _stack(root: Path) -> Iterator[ProcessStack]:
 
 
 @contextmanager
-def _program_surface_stack() -> Iterator[ProcessStack]:
+def _program_surface_stack(
+    *, composer_fs_roots: tuple[Path, ...] | None = None,
+) -> Iterator[ProcessStack]:
     # The Program engine connects to the execution host's engine socket at its
     # start: the Manager starts the host from the installed native package
     # (prepare_native_manager_fixture). POSIX socket paths are bounded:
@@ -830,17 +879,26 @@ def _program_surface_stack() -> Iterator[ProcessStack]:
             stack_root,
             package_root=_required_path("MANYFORGE_MANAGER_APPLY_PACKAGE_ROOT"),
             cell_id=metadata["cell_id"], enable_program_runner=True,
+            composer_fs_roots=composer_fs_roots,
         )
+        failed = False
         try:
             stack.prepare_native_manager_fixture()
             stack.start_manager()
             stack.start_program_runner()
             stack.start_api()
-            stack.wait_manager_source()
             stack.wait_program_runner()
             yield stack
+        except BaseException:
+            failed = True
+            raise
         finally:
             stack.close()
+            # The stopped stack's logs and journals (the Manager's Apply
+            # record with its whole error) outlive the temporary root, as the
+            # managed cell's do.
+            if failed:
+                keep_failure_evidence(Path(short_root))
 
 
 @contextmanager
@@ -883,8 +941,7 @@ def _assistant_stack(
         assert stack.manager_package_root == stack.package_root
         stack.start_manager()
         stack.start_program_runner()
-        stack.start_api()
-        initial = stack.wait_manager_source()
+        initial = stack.start_api()
         stack.wait_program_runner()
         initial_admission = stack.wait_authoring_admission(expected_allowed=True)
         assert stack.fixture_metadata is not None
@@ -921,6 +978,7 @@ def _assistant_stack(
                     "retained_bundle_id": metadata["predecessor_retained_bundle_id"],
                 },
                 "reject_if_affected_busy": True,
+                "apply_kind": "apply",
                 "expected_admission_generation": initial_admission["admission_generation"],
                 "prepared_activation": prepared_activation,
             }
@@ -1433,6 +1491,7 @@ def test_real_assistant_callback_uses_headless_source_facts_and_only_edits_draft
                 "authoring_not_ready",
                 "composer_authoring_recovery_blocked",
                 "composer_draft_revision_stale",
+                "composer_workspace_stale",
                 "node_environment_projection_invalid",
                 "source_model_projection_invalid",
                 "stale_generation",
@@ -1491,12 +1550,7 @@ def test_program_runner_headless_and_composer_are_independent_processes() -> Non
         assert manager_after == manager_before
 
         stack.kill_program_runner()
-        with HeadlessHttpClient(stack.base_url) as headless:
-            with pytest.raises(HeadlessClientError) as unavailable:
-                headless.program_runs(active_only=True, limit=1)
-        assert unavailable.value.code == "program_runner_unavailable"
-        # An in-session runner replacement is gone with the takeover
-        # machinery (BS 5.1, OD-122 (1)): a runner exit ends the application.
+        stack.wait_for_runner_loss_exit()
 
 
 def test_manager_api_cli_and_replacements_preserve_headless_owners(
@@ -1504,6 +1558,9 @@ def test_manager_api_cli_and_replacements_preserve_headless_owners(
 ) -> None:
     with _stack(tmp_path) as stack:
         with HeadlessHttpClient(stack.base_url) as client:
+            with pytest.raises(HeadlessClientError) as unavailable:
+                client.program_runs(active_only=True, limit=1)
+            assert unavailable.value.code == "program_runner_unavailable"
             runtime_before_composer = client.runtime()
             alarms_before_composer = client.alarms(limit=128)
             owner_identity = _owner_identity(
@@ -1624,7 +1681,7 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
 
     from manyforge_headless_api.cell_admission import CellAdmissionClient
     from manyforge_headless_api.process_tests.host_probe import HostProbe
-    from manyforge_headless_api.models import OperationIntentRequest, StopIntentRequest
+    from manyforge_headless_api.models import OperationIntentRequest
     from manyforge_headless_api.process_tests.test_managed_execution_path import (
         TERMINAL_STATES, _direct_control_gripper_operation,
         _status_target, _status_observation,
@@ -1658,12 +1715,11 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
     assert len(graph["runtime_units"]) == 1
     configuration = graph["runtime_units"][0]["configuration"]
     # The model's `lanes.mock` row travels verbatim as `lane_row`; the tool's
-    # launched description and gripper joint are compiled into the row.
+    # launched description lives there and the target binds its joint by resource.
     [controller_profile] = configuration["controller_profiles"]
     assert "<robot" in controller_profile["description"]
-    assert controller_profile["gripper_joint_name"]
     assert {key: value for key, value in controller_profile.items()
-            if key not in {"lane_row", "description", "gripper_joint_name"}} == {
+            if key not in {"lane_row", "description"}} == {
         "controllable_component_id": component_id, "frame_prefix": "", "lane": "mock",
         "model_family_id": controller_profile["model_family_id"],
     }
@@ -1989,8 +2045,10 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
                 assert before_stop["operation"]["state"] not in TERMINAL_STATES or (
                     before_stop["operation"]["state"] == "completed"
                 ), before_stop
-                stopped = client.stop(
-                    StopIntentRequest.model_validate({
+                # Only supervised Headless owns the urgent Stop link.
+                with HeadlessHttpClient(stack.base_url, timeout_seconds=2.0) as headless:
+                    stopped = headless.stop_operations({
+                        "application_start_id": stack.application_start_id,
                         "request_context": {
                             "request_key": _request_key(),
                             "source_label": "native-gripper-only-test",
@@ -1999,9 +2057,7 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
                             "operation_id": started["accepted"]["operation_id"],
                             "expected_operation_revision": before_stop["operation"]["operation_revision"],
                         }],
-                    }),
-                    trusted_principal_id=None,
-                )
+                    })
                 assert stopped["ok"] is True, stopped
                 accepted_stop = stopped["accepted"]
                 event_id = accepted_stop["event_id"]
@@ -2067,7 +2123,7 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
                     ), trusted_principal_id=None,
                 )
                 assert refused["ok"] is False, refused
-                assert refused["error"]["details"]["reason"] == (
+                assert refused["error"]["reason"] == (
                     "component_not_enabled"
                 ), refused
                 assert client.diagnostics()["status"]["control_state"][
@@ -2095,6 +2151,543 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
             raise
 
 
+def test_mock_data_exchange_records_each_settlement_and_raises_the_declared_alarm(
+    tmp_path: Path,
+) -> None:
+    from manyforge_behavior.catalog import NodeCatalog
+    from manyforge_composer.backend.authoring_forest import empty_authoring
+    from manyforge_composer.backend.scenario_artifacts import (
+        build_scenario_document,
+        save_scenario_artifact,
+    )
+    from manyforge_headless_api.process_tests.test_managed_execution_path import (
+        _run_component_action,
+    )
+
+    scenario_id = "data_exchange_process"
+    scenario = tmp_path / f"{scenario_id}.scenario"
+    authoring = empty_authoring(NodeCatalog(NODE_CATALOG))
+    parameters = {
+        "target": "inspection", "operation": "inspect", "inputs": {},
+        "outputs": {"accepted": "inspection.accepted"},
+    }
+    authoring.update({
+        "blackboard": {
+            "namespaces": [{"namespace_id": "inspection", "owner": "program"}],
+            "keys": [{"key": "inspection.accepted", "type": "bool",
+                      "access": "read_write", "persistence": "run"}],
+        },
+        "forest": [{
+            "node_id": "sequence", "instance_id": "inspection.sequence", "parameters": {},
+            "children": [
+                {"node_id": "data.exchange", "instance_id": node, "parameters": parameters,
+                 "children": []}
+                for node in ("inspection.first", "inspection.second")
+            ],
+        }],
+    })
+    description = {
+        "interface": "manyforge.data_exchange.v1",
+        "device": {"vendor": "ManyForge", "model": "Process inspection", "adapter_version": "1.0.0"},
+        "operations": [{
+            "name": "inspect", "stop": "atomic",
+            "inputs": [{"key": "optional_input", "type": "bool", "presence": "omittable"}],
+            "outputs": [{"key": "accepted", "type": "bool"}, {"key": "serial", "type": "int64"}],
+            "errors": [{
+                "code": "inspection_reply_lost", "reasons": ["no_reply"],
+                "outcome": "effect_unknown", "alarm": "medium",
+                "details": [{"key": "trigger", "type": "int64"}],
+            }],
+        }],
+    }
+    save_scenario_artifact(
+        build_scenario_document(
+            scenario_id=scenario_id, name=scenario_id, description="",
+            program_draft=authoring,
+            deployment_draft={
+                "api_version": "manyforge.deployment_intent.v4",
+                "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
+                "components": [{
+                    "component_id": "inspection", "component_profile_id": "data_exchange_v0",
+                    "target_settings": {}, "lane": "mock",
+                    "configuration": {
+                        "runtime_kind": "data_exchange",
+                        "runtime_configuration": {"description": description},
+                    },
+                    "lanes": {"mock": {"mock_results": {"inspect": [
+                        {"outcome": "completed", "outputs": {
+                            "accepted": True, "serial": "9223372036854775807",
+                        }},
+                        {"outcome": "effect_unknown", "error": {
+                            "code": "inspection_reply_lost", "reason": "no_reply",
+                            "details": {"trigger": 2},
+                        }},
+                    ]}}},
+                }],
+                "attachments": [], "policies": {},
+            },
+            manyforge_version="0.5.0", last_known_status="ready",
+        ),
+        str(scenario), allowed_roots=[str(tmp_path)], overwrite=False,
+    )
+
+    with _program_surface_stack(composer_fs_roots=(tmp_path,)) as stack:
+        stack.wait_authoring_admission(expected_allowed=True)
+        stack.start_composer()
+        stack.wait_composer()
+        with (
+            HeadlessHttpClient(stack.composer_url, timeout_seconds=30.0) as composer,
+            HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless,
+        ):
+            loaded = _apply_command(
+                composer, "/api/scenario/load", {"path": str(scenario)}, timeout_seconds=30.0,
+            )
+            assert loaded["end"]["outcome"] == "succeeded", loaded
+            _run_component_action(stack.execution_run_root, "inspection", "prepare")
+            _run_component_action(stack.execution_run_root, "inspection", "enable")
+            applied = composer.program_applied()
+            draft = composer.request("GET", "/api/program/draft")["program"]
+            reply = headless.program_run_start({
+                "request_key": _request_key(), "source_label": "data_exchange_process_test",
+                "scenario_id": scenario_id,
+                "source_document_digest": applied["source_document_digest"],
+                "expected_applied_record_digest": applied["source"]["record_digest"],
+                "draft_program_revision": draft["program_revision"],
+            })
+            started = _started_run(*_runner_command_end(headless, reply, timeout_seconds=10.0))
+            run_id = started["capture"]["program_run_id"]
+
+            deadline = time.monotonic() + 10.0
+            while True:
+                terminal = headless.program_run(run_id, application_start_id=stack.application_start_id)
+                page = headless.history(params=(
+                    ("application_start_id", stack.application_start_id),
+                    ("program_run_id", str(run_id)),
+                    ("event_types", "data_exchange_finished"),
+                ))
+                alarms = [
+                    alarm for alarm in headless.alarms()["alarms"]
+                    if alarm["definition_id"] == "manyforge.runtime.data_exchange_medium"
+                ]
+                if terminal["state"] in {"succeeded", "failed", "stopped"} and len(page["events"]) >= 2 and alarms:
+                    break
+                assert time.monotonic() < deadline, (terminal, page, alarms)
+                time.sleep(0.05)
+
+            assert terminal["state"] == "failed", terminal
+            assert len(page["events"]) == 2, page
+            details = [
+                headless.history_detail(row["sequence"])["event"]["payload"]
+                for row in page["events"]
+            ]
+            success_record, failure_record = sorted(details, key=lambda row: row["native_sequence"])
+            success = success_record["journal_payload"]
+            failure = failure_record["journal_payload"]
+            assert success["component_id"] == failure["component_id"] == "inspection"
+            assert success["operation"] == failure["operation"] == "inspect"
+            assert success["program_run_id"] == failure["program_run_id"] == run_id
+            assert success["node_instance_id"] == "inspection.first"
+            assert failure["node_instance_id"] == "inspection.second"
+            assert success["outcome"] == "completed" and success["error"] is None
+            assert {row["name"]: row["value"] for row in success["outputs"]} == {
+                "accepted": True, "serial": "9223372036854775807",
+            }
+            assert failure["outcome"] == "effect_unknown" and failure["outputs"] == []
+            assert failure["error"]["details"]["adapter_code"] == "inspection_reply_lost"
+            assert failure["error_details"] == [{"name": "trigger", "value": 2}]
+            (alarm,) = alarms
+            assert alarm["subject"]["subject_kind"] == "data_exchange_occurrence"
+            assert alarm["subject"]["subject_id"].startswith("inspection/")
+            assert alarm["priority"] == "medium"
+            assert alarm["lifecycle_state"] == "returned_unacknowledged"
+            assert alarm["details"]["error_reference"] == failure_record["error_reference"]
+
+
+def test_lane_free_cell_runs_a_program_with_data_exchange_a_wait_and_a_stop(
+    tmp_path: Path,
+) -> None:
+    """OD-625: a cell of lane-free components alone (here one Mock data
+    exchange device, no control domain) Loads and runs a Program end to end:
+    a data exchange read, a check of its value, a wait, a data exchange write
+    of the read value and a check of its reply. An operator Stop during the
+    wait holds the run, and Resume finishes it. A second Scenario with the
+    same Deployment and another Program then Loads, keeping the component
+    enabled (a Program-only Apply refreshes the retained view), and runs
+    too."""
+
+    from manyforge_behavior.catalog import NodeCatalog
+    from manyforge_composer.backend.authoring_forest import empty_authoring
+    from manyforge_composer.backend.scenario_artifacts import (
+        build_scenario_document,
+        save_scenario_artifact,
+    )
+    from manyforge_headless_api.process_tests import example_runs as runs
+    from manyforge_headless_api.process_tests.test_managed_execution_path import (
+        _component_states,
+        _run_component_action,
+    )
+
+    description = {
+        "interface": "manyforge.data_exchange.v1",
+        "device": {"vendor": "ManyForge", "model": "Process batch station", "adapter_version": "1.0.0"},
+        "operations": [
+            {"name": "read_batch", "stop": "atomic", "inputs": [], "errors": [],
+             "outputs": [{"key": "batch", "type": "string", "max_length": 16}]},
+            {"name": "write_batch", "stop": "atomic", "errors": [],
+             "inputs": [{"key": "batch", "type": "string", "max_length": 16}],
+             "outputs": [{"key": "accepted", "type": "bool"}]},
+        ],
+    }
+    deployment = {
+        "api_version": "manyforge.deployment_intent.v4",
+        "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
+        "components": [{
+            "component_id": "station", "component_profile_id": "data_exchange_v0",
+            "target_settings": {}, "lane": "mock",
+            "configuration": {
+                "runtime_kind": "data_exchange",
+                "runtime_configuration": {"description": description},
+            },
+            "lanes": {"mock": {"mock_results": {
+                "read_batch": [{"outcome": "completed", "outputs": {"batch": "B-41"}}] * 2,
+                "write_batch": [{"outcome": "completed", "outputs": {"accepted": True}}],
+            }}},
+        }],
+        "attachments": [], "policies": {},
+    }
+
+    def read(instance_id: str) -> dict:
+        return {"node_id": "data.exchange", "instance_id": instance_id, "children": [],
+                "parameters": {"target": "station", "operation": "read_batch", "inputs": {},
+                               "outputs": {"batch": "cell.batch"}}}
+
+    def check(instance_id: str, key: str, value: object) -> dict:
+        return {"node_id": "logic.check_value", "instance_id": instance_id, "children": [],
+                "parameters": {"key": key, "value": value}}
+
+    def save(scenario_id: str, children: list[dict]) -> Path:
+        authoring = empty_authoring(NodeCatalog(NODE_CATALOG))
+        authoring.update({
+            "blackboard": {
+                "namespaces": [{"namespace_id": "cell", "owner": "program"}],
+                # Canonical-sorted by key, as a Program requires.
+                "keys": [
+                    {"key": "cell.accepted", "type": "bool", "access": "read_write", "persistence": "run"},
+                    {"key": "cell.batch", "type": "string", "access": "read_write", "persistence": "run"},
+                ],
+            },
+            "forest": [{"node_id": "sequence", "instance_id": "cell.sequence",
+                        "parameters": {}, "children": children}],
+        })
+        path = tmp_path / f"{scenario_id}.scenario"
+        save_scenario_artifact(
+            build_scenario_document(
+                scenario_id=scenario_id, name=scenario_id, description="",
+                program_draft=authoring, deployment_draft=deployment,
+                manyforge_version="0.5.0", last_known_status="ready",
+            ),
+            str(path), allowed_roots=[str(tmp_path)], overwrite=False,
+        )
+        return path
+
+    # The Stop is sent once the wait runs; the wait outlasts the Stop's round
+    # trip on a loaded machine (OD-240). Held time does not count.
+    first = save("lane_free_process", [
+        read("cell.read"),
+        check("cell.check_batch", "cell.batch", "B-41"),
+        {"node_id": "timer", "instance_id": "cell.wait", "children": [],
+         "parameters": {"duration_s": 30.0}},
+        {"node_id": "data.exchange", "instance_id": "cell.write", "children": [],
+         "parameters": {"target": "station", "operation": "write_batch", "inputs": {},
+                        "outputs": {"accepted": "cell.accepted"}},
+         "value_sources": {"inputs.batch": {"kind": "blackboard_key", "reference": "cell.batch"}}},
+        check("cell.check_accepted", "cell.accepted", True),
+    ])
+    second = save("lane_free_process_reloaded", [
+        read("cell.read_again"),
+        check("cell.check_batch_again", "cell.batch", "B-41"),
+    ])
+
+    with _program_surface_stack(composer_fs_roots=(tmp_path,)) as stack:
+        stack.wait_authoring_admission(expected_allowed=True)
+        stack.start_composer()
+        stack.wait_composer()
+        with (
+            HeadlessHttpClient(stack.composer_url, timeout_seconds=30.0) as composer,
+            HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless,
+        ):
+            def load(path: Path, *, kept: bool) -> dict:
+                loaded = _apply_command(
+                    composer, "/api/scenario/load", {"path": str(path)}, timeout_seconds=30.0,
+                )
+                assert loaded["end"]["outcome"] == "succeeded", loaded
+                graph = headless.manager_graph()["cell_graph"]
+                assert graph["control_domains"] == [] and graph["control_bindings"] == [], graph
+                assert [row["controllable_component_id"]
+                        for row in graph["controllable_components"]] == ["station"], graph
+                (state,) = [row for row in _component_states(stack.execution_run_root)
+                            if row["component_id"] == "station"]
+                if kept:
+                    # Kept by the host: Load disables it and, still
+                    # prepared, does not prepare it again (OD-488 (28),
+                    # OD-599 (2)). A replaced component is a finding.
+                    assert state["lifecycle"] == "prepared", state
+                    assert state["last_action"]["action"] == "disable", state
+                else:
+                    _run_component_action(stack.execution_run_root, "station", "prepare")
+                _run_component_action(stack.execution_run_root, "station", "enable")
+                return composer.program_applied()
+
+            def start(scenario_id: str, applied: dict) -> int:
+                stack.wait_authoring_admission(expected_allowed=True)
+                draft = composer.request("GET", "/api/program/draft")["program"]
+                reply = headless.program_run_start({
+                    "request_key": _request_key(), "source_label": "lane_free_process_test",
+                    "scenario_id": scenario_id,
+                    "source_document_digest": applied["source_document_digest"],
+                    "expected_applied_record_digest": applied["source"]["record_digest"],
+                    "draft_program_revision": draft["program_revision"],
+                })
+                started = _started_run(*_runner_command_end(headless, reply, timeout_seconds=10.0))
+                return started["capture"]["program_run_id"]
+
+            def exchanges(run_id: int, count: int) -> list[dict]:
+                # History follows the run asynchronously (the execution
+                # host's events are ingested after the run state moves):
+                # wait for the expected number of records.
+                deadline = time.monotonic() + 10.0
+                while True:
+                    page = headless.history(params=(
+                        ("application_start_id", stack.application_start_id),
+                        ("program_run_id", str(run_id)),
+                        ("event_types", "data_exchange_finished"),
+                    ))
+                    if len(page["events"]) >= count:
+                        break
+                    assert time.monotonic() < deadline, page
+                    time.sleep(0.05)
+                return sorted(
+                    (headless.history_detail(row["sequence"])["event"]["payload"]["journal_payload"]
+                     for row in page["events"]),
+                    key=lambda row: row["node_instance_id"],
+                )
+
+            def ended(run_id: int) -> dict:
+                # Bounds a true end (OD-240): the 30 s wait plus margin.
+                deadline = time.monotonic() + 120.0
+                while True:
+                    terminal = headless.program_run(run_id, application_start_id=stack.application_start_id)
+                    if terminal["state"] in {"succeeded", "failed", "stopped"}:
+                        return terminal
+                    assert time.monotonic() < deadline, terminal
+                    time.sleep(0.05)
+
+            applied = load(first, kept=False)
+            run_id = start("lane_free_process", applied)
+            # The run is in its wait (live run state, not History).
+            deadline = time.monotonic() + 30.0
+            while True:
+                run = headless.program_run(run_id, application_start_id=stack.application_start_id)
+                if "cell.wait" in run["node_running_since_utc_ns"]:
+                    break
+                assert run["state"] not in {"succeeded", "failed", "stopped"}, run
+                assert time.monotonic() < deadline, run
+                time.sleep(0.05)
+            stopped = composer.program_run_motion_stop(run_id, {
+                "request_key": _request_key(),
+                "application_start_id": stack.application_start_id,
+                "source_label": "lane_free_process_test",
+                "program_run_id": run_id,
+                "group_ids": ["all"],
+                "reason": "lane-free Stop during the wait",
+            })
+            # A selection Stop is answered by the Kernel's acceptance, not a runner row.
+            assert stopped["ok"] is True, stopped
+            assert runs.wait_held_or_ended(composer, run_id) == "held"
+            # Held, the run does not write.
+            assert [row["node_instance_id"] for row in exchanges(run_id, 1)] == ["cell.read"]
+            runs.resume_all(composer, run_id)
+            terminal = ended(run_id)
+            assert terminal["state"] == "succeeded", terminal
+            read_record, write_record = exchanges(run_id, 2)
+            assert read_record["node_instance_id"] == "cell.read", read_record
+            assert write_record["node_instance_id"] == "cell.write", write_record
+            for record in (read_record, write_record):
+                assert record["component_id"] == "station" and record["program_run_id"] == run_id
+                assert record["outcome"] == "completed" and record["error"] is None, record
+            assert {row["name"]: row["value"] for row in read_record["outputs"]} == {"batch": "B-41"}
+            assert {row["name"]: row["value"] for row in write_record["outputs"]} == {"accepted": True}
+
+            # Another Program on the same Deployment: the cell keeps its
+            # component and runs it.
+            applied = load(second, kept=True)
+            run_id = start("lane_free_process_reloaded", applied)
+            terminal = ended(run_id)
+            assert terminal["state"] == "succeeded", terminal
+            assert [row["node_instance_id"] for row in exchanges(run_id, 1)] == ["cell.read_again"]
+
+
+_PERCEPTION_SKIP = pytest.mark.skipif(
+    not (_REPOSITORY_ROOT / "components" / "perception").is_dir(),
+    reason="the perception component belongs to the bin-picking stack",
+)
+
+_PERCEPTION_CUBE = (
+    "v 0 0 0\nv 0.02 0 0\nv 0.02 0.02 0\nv 0 0.02 0\n"
+    "v 0 0 0.02\nv 0.02 0 0.02\nv 0.02 0.02 0.02\nv 0 0.02 0.02\n"
+    "f 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\n"
+    "f 2 3 7\nf 2 7 6\nf 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n"
+)
+
+
+def _stage_perception_scenario(
+    tmp_path: Path, scenario_id: str, *, with_arm: bool,
+    camera_binding: str | None = "bin_camera", camera_in_cell: bool = True,
+    camera_lane: str = "mock", scene_box: bool = False,
+) -> Path:
+    """A perception Scenario below ``tmp_path``. The shipped Mock Lite 6
+    bin-picking Deployment (its rows reach the example models as
+    ``../../manyforge_example_models``) is the base: the Scenario lives in
+    ``tmp_path/examples`` beside a copy of the model sources, so every model
+    path resolves inside the allowed root. The perception row is replaced
+    (nested workpiece model, the cube staged in the Scenario's own meshes
+    folder) and keeps the shipped camera binding. Without an arm the cell is
+    the Mock root camera and the perception component only."""
+
+    from manyforge_behavior.catalog import NodeCatalog
+    from manyforge_composer.backend.authoring_forest import empty_authoring
+    from manyforge_composer.backend.scenario_artifacts import (
+        build_scenario_document,
+        save_scenario_artifact,
+    )
+
+    models = tmp_path / "manyforge_example_models"
+    if not models.exists():
+        shutil.copytree(_REPOSITORY_ROOT / "manyforge_example_models", models)
+    shipped = json.loads(
+        (_REPOSITORY_ROOT / "examples" / "mock_lite6_bin_pick_parts.scenario"
+         / "deployment.yaml").read_text())
+    camera = next(row for row in shipped["components"] if row["component_id"] == "bin_camera")
+    if camera_lane != "mock":
+        # A camera of another lane; the Isaac lane names its image topics.
+        camera = {**camera, "lane": camera_lane, "configuration": {
+            "runtime_kind": "ros2_control",
+            "runtime_configuration": {"camera": {"topics": {
+                "color_camera_info": "/rgb/camera_info", "color_image": "/rgb/image",
+                "depth_camera_info": "/rgb/camera_info", "depth_image": "/depth"}}},
+        }}
+
+    def part(x: float) -> dict:
+        return {"class_name": "bracket",
+                "pose_in_cell": {"orientation_xyzw": [0.0, 0.0, 0.0, 1.0],
+                                 "position_m": [x, 0.0, 0.0075]}}
+
+    symmetry = {"continuous_axes": [], "discrete_rotations_xyzw": [[0.0, 0.0, 0.0, 1.0]]}
+    runtime = {
+        "failed_mark_match_tolerance_m": 0.01, "max_instances": 16,
+        "mock": {"bin_contents": [part(0.25), part(0.30), part(0.35)]},
+        "order_policy": "highest_first",
+        "workpiece_model": {
+            "model_id": "bracket", "model_revision": "1.0.0", "class_names": ["bracket"],
+            "meshes": [{"mesh_id": "bracket", "class_names": ["bracket"],
+                        "mesh_resource_uri": "meshes/bracket.obj", "symmetry": symmetry}],
+        },
+    }
+    if camera_binding is not None:
+        runtime["camera"] = {"component_id": camera_binding}
+    perception = {
+        "component_id": "bin_perception", "component_profile_id": "manyforge.perception",
+        "lane": "mock", "target_settings": {},
+        "configuration": {"runtime_kind": "perception", "runtime_configuration": runtime},
+    }
+    if with_arm:
+        rows = [perception if row["component_id"] == "bin_perception"
+                else camera if row["component_id"] == "bin_camera" else row
+                for row in shipped["components"]]
+        deployment = {**shipped, "components": rows}
+    else:
+        deployment = {
+            "api_version": "manyforge.deployment_intent.v4",
+            "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
+            "components": [*([camera] if camera_in_cell else []), perception],
+            "attachments": [], "policies": {},
+        }
+
+    target = {"component_id": "bin_perception", "command_target_id": "perception"}
+    authoring = empty_authoring(NodeCatalog(NODE_CATALOG))
+    authoring.update({
+        "blackboard": {
+            "namespaces": [{"namespace_id": "bin_pick", "owner": "program"}],
+            "keys": [
+                {"key": "bin_pick.observation", "type": "string", "access": "read_write",
+                 "persistence": "run"},
+                {"key": "bin_pick.part", "type": "scene_resource", "access": "read_write",
+                 "persistence": "run"},
+                {"key": "bin_pick.part_pose", "type": "stored_pose", "access": "read_write",
+                 "persistence": "run"},
+            ],
+        },
+        "forest": [{"node_id": "sequence", "instance_id": "cell.sequence", "parameters": {}, "children": [
+            {"node_id": "perception.observe_parts", "instance_id": "cell.observe", "children": [],
+             "parameters": {"target": target, "outcome_key": "bin_pick.observation"}},
+            {"node_id": "logic.check_value", "instance_id": "cell.check_observed", "children": [],
+             "parameters": {"key": "bin_pick.observation", "value": "observed"}},
+            {"node_id": "perception.select_next_part", "instance_id": "cell.select", "children": [],
+             "parameters": {"target": target, "part_key": "bin_pick.part",
+                            "part_pose_key": "bin_pick.part_pose"}},
+        ]}],
+    })
+    if scene_box:  # one world-fixed scene object (a table) in the cell frame
+        authoring["scene"] = [{
+            "scene_resource_id": "table",
+            "pose": {"frame_ref": {"kind": "cell_frame"},
+                     "orientation": {"rpy_deg": [0.0, 0.0, 0.0]},
+                     "position_m": [0.3, 0.0, -0.05]},
+            "shape": {"type": "box", "box_dimensions_m": [0.6, 0.6, 0.1]},
+        }]
+    path = tmp_path / "examples" / f"{scenario_id}.scenario"
+    path.parent.mkdir(exist_ok=True)
+    save_scenario_artifact(
+        build_scenario_document(
+            scenario_id=scenario_id, name=scenario_id, description="",
+            program_draft=authoring, deployment_draft=deployment,
+            manyforge_version="0.5.0", last_known_status="ready",
+        ),
+        str(path), allowed_roots=[str(tmp_path)], overwrite=False,
+    )
+    (path / "meshes").mkdir(exist_ok=True)
+    (path / "meshes" / "bracket.obj").write_text(_PERCEPTION_CUBE)
+    return path
+
+
+@_PERCEPTION_SKIP
+@pytest.mark.parametrize("fault", ["missing-camera", "camera-on-wrong-lane"])
+def test_perception_without_a_camera_on_its_lane_is_refused_at_load(
+    tmp_path: Path, fault: str
+) -> None:
+    """The perception component's camera is a camera component of the same
+    lane (OD-477 N3). A binding to a camera that is not in the cell, or to a
+    camera of another lane, is refused by Apply validation as
+    `perception_configuration_invalid`; the Load ends without activating."""
+
+    scenario_id = "perception_" + fault.replace("-", "_")
+    path = _stage_perception_scenario(
+        tmp_path, scenario_id, with_arm=False,
+        camera_in_cell=fault != "missing-camera",
+        camera_lane="isaac" if fault == "camera-on-wrong-lane" else "mock",
+    )
+    with _program_surface_stack(composer_fs_roots=(tmp_path,)) as stack:
+        stack.wait_authoring_admission(expected_allowed=True)
+        stack.start_composer()
+        stack.wait_composer()
+        with HeadlessHttpClient(stack.composer_url, timeout_seconds=30.0) as composer:
+            refused = _apply_command(
+                composer, "/api/scenario/load", {"path": str(path)}, timeout_seconds=30.0,
+            )
+            assert refused["end"]["outcome"] in {"refused", "failed"}, refused
+            assert "perception_configuration_invalid" in json.dumps(refused["end"]), refused
+
+
 def test_logical_zero_component_scenario_applies_and_runs_without_robot_launch(
     tmp_path: Path,
 ) -> None:
@@ -2109,8 +2702,6 @@ def test_logical_zero_component_scenario_applies_and_runs_without_robot_launch(
     # retention of the real empty model map; this test supplies no sealed DTO.
     authoring = empty_authoring(NodeCatalog(NODE_CATALOG))
     authoring.update({
-        # A Scenario's Program states its assistant disposition.
-        "compatibility": {"assistant": "forbidden"},
         "forest": [{"node_id": "timer", "instance_id": "logical.wait",
                     "parameters": {"duration_s": 0.05}, "children": []}],
     })
@@ -2121,7 +2712,7 @@ def test_logical_zero_component_scenario_applies_and_runs_without_robot_launch(
             scenario_id=scenario_id, name=scenario_id, description="",
             program_draft=authoring,
             deployment_draft={
-                "api_version": "manyforge.deployment_intent.v3",
+                "api_version": "manyforge.deployment_intent.v4",
                 "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
                 "attachments": [], "components": [], "policies": {},
             },
@@ -2145,7 +2736,6 @@ def test_logical_zero_component_scenario_applies_and_runs_without_robot_launch(
         stack.start_manager()
         stack.start_program_runner()
         stack.start_api()
-        stack.wait_manager_source()
         stack.wait_program_runner()
         stack.wait_authoring_admission(expected_allowed=True)
         stack.start_composer()

@@ -19,18 +19,20 @@ Values that are inherently per-run (monotonic times, per-process epochs,
 digests over them) are replaced by stable placeholders of the same type and
 format, so the files stay byte-stable and reviewable.
 
-The ``program_cycle`` files come from the C++ Program engine (OD-433): the
-test executable ``program_engine_generate_program_cycle_fixtures`` drives the
-real cycle owner on its test rig and prints each frame as the real P2 status
-publication encodes it (deterministic: a fake clock and fixed inputs). With
-the executable built (the engine's CMake build, in a container):
+The ``program_cycle`` files come from the real producers (OD-433, OD-499
+(62) B9): the Headless test executable ``generate_program_cycle_fixtures``
+drives the C++ engine's real cycle owner on its test rig, encodes its state
+with the real P2 status publication, and prints the ``program_cycle`` the
+Manager's Program status answers from it (deterministic: a fake clock and
+fixed inputs). With the executable built (Headless's CMake build, in a
+container):
 
     python manyforge_composer/tests/backend_snapshot_fixtures.py --write \
-        --engine-producer <build>/program_engine_generate_program_cycle_fixtures
+        --engine-producer <build>/generate_program_cycle_fixtures
 
 writes them and their manifest (the producer sources' and the files'
 digests); ``--engine-producer`` without ``--write`` checks them against the
-producer (the engine's ``ProgramCycleSnapshotFixturesFresh`` test). Without a
+producer (Headless's ``ProgramCycleSnapshotFixturesFresh`` test). Without a
 build, the default check verifies the manifest: the files are unedited and
 the producer sources unchanged since they were generated.
 
@@ -39,8 +41,10 @@ instant-node counts and flight recorder: the Headless test executable
 ``generate_program_history_fixtures`` builds the records with the engine's
 History recorder and makes them into History events with Headless's real
 P4 reader. ``--history-producer <build>/generate_program_history_fixtures``
-writes or checks them the same way (Headless's
-``ProgramHistorySnapshotFixturesFresh`` test).
+writes or checks them (Headless's
+``ProgramHistorySnapshotFixturesFresh`` test). The closed UTC-nanosecond
+rows feed the link-schema byte-identity vectors; Composer gets the same rows
+through Headless's production REST time projection.
 """
 
 from __future__ import annotations
@@ -61,6 +65,9 @@ _ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_DIR = (
     _ROOT / "manyforge_composer/frontend/src/testFixtures/backendSnapshots"
 )
+_CLOSED_HISTORY_DIR = _ROOT / "manyforge_link_schema/test/fixtures/history"
+_HISTORY_VECTORS = _ROOT / "manyforge_link_schema/test/history_byte_identity.vectors.json"
+_CLOSED_PREFIX = "closed/"
 
 
 def _test_module(relative: str, name: str) -> ModuleType:
@@ -143,8 +150,44 @@ def component_overview_ready() -> dict[str, Any]:
     return _stabilize(result)
 
 
+def initial_scene_failure_with_cause() -> dict[str, Any]:
+    """``initial_scene_failure`` of the runtime snapshot: Headless's real
+    service over the scene completion tests' fakes, for a typed failure with a
+    reason, a cause, external texts and History references."""
+
+    from manyforge_headless_api.program_runner_client import ProgramRunnerClientError
+
+    app_tests = _test_module(
+        "manyforge_headless_api/tests/test_app.py", "_contract_fixture_app_tests",
+    )
+    runner = app_tests._NotifiedRunner()
+    service, _core = app_tests._scene_completion_service(runner)
+
+    def failed(_body: Any) -> Any:
+        raise ProgramRunnerClientError(
+            "program_scene_preparation_failed",
+            reason="link_lost",
+            # The program_run arm as the engine encodes it: its nullable run members.
+            details={"claim_generation": None, "program_run_id": None},
+            cause={
+                "code": "program_runner_unavailable", "producer": "program_runner",
+                "external_text": {"text": "connection reset by peer", "cut": False},
+                "reference": {"writer_epoch": 3, "sequence": 17},
+            },
+            external_text={"text": "scene preparation interrupted", "cut": False},
+            reference={"writer_epoch": 3, "sequence": 18},
+        )
+
+    runner.prepare_applied_scene = failed
+    service.notify_committed_apply()
+    failure = service.initial_scene_status()["initial_scene_failure"]
+    assert failure is not None and "reference" in failure["reason"]["cause"]
+    return _stabilize(failure)
+
+
 FIXTURES: dict[str, Callable[[], Any]] = {
     "component-overview.ready.json": component_overview_ready,
+    "initial-scene-failure.cause.json": initial_scene_failure_with_cause,
 }
 # --- C++ producers: the Program engine's frames (OD-433) and History rows ----
 
@@ -161,6 +204,13 @@ class ProducerGroup:
     option: str
     # What the files depend on: the generator, its rig and the encoders.
     sources: tuple[str, ...]
+    closed_history: bool = False
+
+    @property
+    def outputs(self) -> tuple[str, ...]:
+        if not self.closed_history:
+            return self.fixtures
+        return (*self.fixtures, *(_CLOSED_PREFIX + name for name in self.fixtures))
 
     @property
     def regenerate(self) -> str:
@@ -176,12 +226,15 @@ ENGINE = ProducerGroup(
         "program-cycle.resetting-scene.json",
     ),
     manifest=Path(__file__).resolve().parent / "fixtures/program_cycle_producer_manifest.json",
-    producer="program_engine_generate_program_cycle_fixtures",
+    producer="generate_program_cycle_fixtures",
     option="--engine-producer",
     # The generator and its rig, the encoders of the frame (cycle owner, run
-    # owner, run, P2 publication) and the host's L1 samples it feeds in.
+    # owner, run, P2 publication), the Manager's Program status that answers
+    # `program_cycle`, and the host's L1 samples it feeds in.
     sources=(
-        "manyforge_program_engine/test/generate_program_cycle_fixtures.cpp",
+        "manyforge_headless/test/generate_program_cycle_fixtures.cpp",
+        "manyforge_headless/src/manager_program_state_internal.cpp",
+        "manyforge_program_engine/src/status_stream.cpp",
         "manyforge_program_engine/test/cycle_rig_support.hpp",
         "manyforge_program_engine/test/engine_test_support.hpp",
         "manyforge_program_engine/src/cycle_owner.cpp",
@@ -201,6 +254,7 @@ HISTORY = ProducerGroup(
     manifest=Path(__file__).resolve().parent / "fixtures/program_history_producer_manifest.json",
     producer="generate_program_history_fixtures",
     option="--history-producer",
+    closed_history=True,
     # The generator, the engine's History recorder (OD-455) and Headless's
     # P4 reader and History event encoder.
     sources=(
@@ -208,6 +262,11 @@ HISTORY = ProducerGroup(
         "manyforge_program_engine/src/history_records.cpp",
         "manyforge_headless/src/history_records.cpp",
         "manyforge_headless/src/event_historian.cpp",
+        "manyforge_link_schema/schema/p4.fbs",
+        "manyforge_link_schema/schema/manager_history_payloads.fbs",
+        "manyforge_headless_api/history_time.py",
+        "manyforge_headless_api/history_export.py",
+        "manyforge_composer/tests/backend_snapshot_fixtures.py",
     ),
 )
 ENGINE_FIXTURES = ENGINE.fixtures
@@ -232,15 +291,44 @@ def producer_fixture_texts(group: ProducerGroup, producer: Path) -> dict[str, st
     output = subprocess.run(
         [str(producer)], check=True, capture_output=True, text=True,
     ).stdout
-    texts: dict[str, str] = {}
+    rows: dict[str, Any] = {}
     for line in output.splitlines():
         name, value = line.split("\t", 1)
-        if name in texts:
+        if name in rows:
             raise SystemExit(f"duplicate {group.label} fixture: {name}")
-        texts[name] = _render_value(json.loads(value))
-    if sorted(texts) != sorted(group.fixtures):
-        raise SystemExit(f"{group.producer} wrote {sorted(texts)}, not {sorted(group.fixtures)}")
+        rows[name] = json.loads(value)
+    if sorted(rows) != sorted(group.fixtures):
+        raise SystemExit(f"{group.producer} wrote {sorted(rows)}, not {sorted(group.fixtures)}")
+    if not group.closed_history:
+        return {name: _render_value(row) for name, row in rows.items()}
+
+    from manyforge_headless_api.history_time import published_history_page
+
+    texts = {_CLOSED_PREFIX + name: _render_value(row) for name, row in rows.items()}
+    for name, row in rows.items():
+        page = published_history_page({"events": [{"event": row}]})
+        texts[name] = _render_value(page["events"][0]["event"])
     return texts
+
+
+def _producer_fixture_path(name: str) -> Path:
+    if name.startswith(_CLOSED_PREFIX):
+        return _CLOSED_HISTORY_DIR / name.removeprefix(_CLOSED_PREFIX)
+    return FIXTURE_DIR / name
+
+
+def _history_vectors_text(texts: dict[str, str]) -> str:
+    """Refresh the generated references without reformatting the coverage notes."""
+    original = _HISTORY_VECTORS.read_text(encoding="utf-8")
+    updated = original
+    data = json.loads(original)
+    for vector in data["vectors"]:
+        name = _CLOSED_PREFIX + Path(vector["file"]).name
+        path = _producer_fixture_path(name).relative_to(_ROOT).as_posix()
+        updated = updated.replace(json.dumps(vector["file"]), json.dumps(path), 1)
+        digest = _digest(texts[name].encode())
+        updated = updated.replace(json.dumps(vector["sha256"]), json.dumps(digest), 1)
+    return updated
 
 
 def producer_manifest(group: ProducerGroup, texts: dict[str, str]) -> dict[str, Any]:
@@ -264,10 +352,10 @@ def producer_manifest_problems(group: ProducerGroup) -> list[str]:
                          if sources.get(name) != manifest["sources"].get(name))
         problems.append(f"{group.label} producer sources changed ({', '.join(changed)}): "
                         + group.regenerate)
-    if sorted(manifest["fixtures"]) != sorted(group.fixtures):
+    if sorted(manifest["fixtures"]) != sorted(group.outputs):
         problems.append(f"the {group.label} manifest names other files")
     for name, digest in manifest["fixtures"].items():
-        path = FIXTURE_DIR / name
+        path = _producer_fixture_path(name)
         if not path.exists() or _digest(path.read_bytes()) != digest:
             problems.append(f"{name} differs from its producer manifest: " + group.regenerate)
     return problems
@@ -286,14 +374,22 @@ def _sync_group(group: ProducerGroup, producer: Path | None, write: bool) -> lis
     texts = producer_fixture_texts(group, producer)
     if write:
         for name, text in texts.items():
-            (FIXTURE_DIR / name).write_text(text, encoding="utf-8")
+            path = _producer_fixture_path(name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        if group.closed_history:
+            _HISTORY_VECTORS.write_text(_history_vectors_text(texts), encoding="utf-8")
         group.manifest.write_text(_render_value(producer_manifest(group, texts)), encoding="utf-8")
         return []
-    stale = [name for name, text in texts.items()
-             if not (FIXTURE_DIR / name).exists()
-             or (FIXTURE_DIR / name).read_text(encoding="utf-8") != text]
+    stale = []
+    for name, text in texts.items():
+        path = _producer_fixture_path(name)
+        if not path.exists() or path.read_text(encoding="utf-8") != text:
+            stale.append(name)
     if json.loads(group.manifest.read_bytes()) != producer_manifest(group, texts):
         stale.append(group.manifest.name)
+    if group.closed_history and _HISTORY_VECTORS.read_text(encoding="utf-8") != _history_vectors_text(texts):
+        stale.append(_HISTORY_VECTORS.name)
     return stale
 
 
@@ -301,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--write", action="store_true", help="rewrite the fixtures")
     parser.add_argument("--engine-producer", type=Path,
-                        help="the built program_engine_generate_program_cycle_fixtures")
+                        help="the built generate_program_cycle_fixtures (Headless)")
     parser.add_argument("--history-producer", type=Path,
                         help="the built generate_program_history_fixtures (Headless)")
     parser.add_argument("--program-cycle-only", action="store_true",
@@ -334,4 +430,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # CTest invokes the script by absolute path from the build directory.
+    sys.path.insert(0, str(_ROOT))
     raise SystemExit(main())

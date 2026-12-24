@@ -179,14 +179,16 @@ ros_prefix_path() {
     printf '%s' "${result}"
 }
 
-# The I/O bank messages first: the ros_io_bank adapter family links them, and
-# the overlay below carries them for sim_plc and at run time.
+# The I/O bank and perception messages first: the ros_io_bank and perception
+# adapter families (and the Mock perception provider) link them, and the
+# overlay below carries them for sim_plc and at run time.
 CMAKE_PREFIX_PATH="$(ros_prefix_path)" "${COLCON[@]}" --log-base "${ROS_OVERLAY}/log" build \
-    --base-paths "${WORKSPACE}/manyforge_io_interfaces" \
+    --base-paths "${WORKSPACE}/manyforge_io_interfaces" "${WORKSPACE}/manyforge_data_interfaces" \
+        "${WORKSPACE}/manyforge_perception_interfaces" \
     --build-base "${ROS_OVERLAY}/build" \
     --install-base "${ROS_OVERLAY}/install" \
     --symlink-install \
-    --packages-select manyforge_io_interfaces \
+    --packages-select manyforge_io_interfaces manyforge_data_interfaces manyforge_perception_interfaces \
     --cmake-args -DBUILD_TESTING=OFF
 # Source the overlay as the workbench does before it starts the host, and as
 # the image entrypoint sources the xArm and control overlays: the configured
@@ -196,7 +198,7 @@ set +u
 # shellcheck disable=SC1091
 source "${ROS_OVERLAY}/install/local_setup.bash"
 set -u
-export CMAKE_PREFIX_PATH="${ROS_OVERLAY}/install/manyforge_io_interfaces:${CMAKE_PREFIX_PATH}"
+export CMAKE_PREFIX_PATH="${ROS_OVERLAY}/install/manyforge_io_interfaces:${ROS_OVERLAY}/install/manyforge_data_interfaces:${ROS_OVERLAY}/install/manyforge_perception_interfaces:${CMAKE_PREFIX_PATH}"
 CMAKE_GENERATOR_ARGS=()
 if [[ -n "${CMAKE_GENERATOR:-}" ]]; then
     CMAKE_GENERATOR_ARGS=(-G "$CMAKE_GENERATOR")
@@ -226,17 +228,12 @@ export CMAKE_PREFIX_PATH
 unset BOOST_ROOT BOOST_INCLUDEDIR BOOST_LIBRARYDIR
 
 ROS_OVERLAY_BASE_PATHS=(
+    "${WORKSPACE}/manyforge_perception_interfaces"
     "${WORKSPACE}/manyforge_io_interfaces"
+    "${WORKSPACE}/manyforge_data_interfaces"
     "${WORKSPACE}/manyforge_ros_bringup"
 )
-ROS_OVERLAY_PACKAGES=(manyforge_io_interfaces manyforge_ros_bringup)
-if [[ "${MANYFORGE_ROS2_CONTROL_BUILD_TESTING:-OFF}" == ON ]]; then
-    ROS_OVERLAY_BASE_PATHS=(
-        "${WORKSPACE}/manyforge_perception_interfaces"
-        "${ROS_OVERLAY_BASE_PATHS[@]}"
-    )
-    ROS_OVERLAY_PACKAGES=(manyforge_perception_interfaces "${ROS_OVERLAY_PACKAGES[@]}")
-fi
+ROS_OVERLAY_PACKAGES=(manyforge_perception_interfaces manyforge_io_interfaces manyforge_data_interfaces manyforge_ros_bringup)
 
 "${COLCON[@]}" --log-base "${ROS_OVERLAY}/log" build \
     --base-paths "${ROS_OVERLAY_BASE_PATHS[@]}" \

@@ -14,13 +14,15 @@ converter scripts' own conversions, in their order:
    runs before the conversion to v3;
 2. ``collision_rules`` (``scripts/convert_scenario_od46.py``): Program v3 to
    v4 and Deployment intent v2 to v3;
-3. ``scenario_identity``, ``program_profile`` and ``lane_labels``
+3. ``scenario_identity``, ``program_profile`` and ``compatibility_labels``
    (``scripts/convert_scenarios_od369.py``): the Program and Deployment lose
    their own name and description, the Program profile
-   ``composable-cell-v1`` becomes ``manyforge-cell-v1``, and the lane labels
-   (Program ``compatibility.lanes``, Deployment ``compatibility.lane``) are
-   removed. This one reads the
-   Deployment in the current format, so it runs after the conversion to v3;
+   ``composable-cell-v1`` becomes ``manyforge-cell-v1``, and the
+   hand-authored ``compatibility`` member of the Program and of the
+   Deployment (with the lane labels it once held) is removed: what a Program
+   needs is checked against the cell itself. This one reads the
+   Deployment in the current format, so it runs after the Deployment format
+   conversions;
 4. ``execution_timing`` (:mod:`.scenario_convert_od411`): Program v4 to v5
    (OD-411) with every new setting left at its default, so the Program
    behaves as before, and a motion group's ``execution_policy: independent``
@@ -31,7 +33,10 @@ converter scripts' own conversions, in their order:
    whose Program uses the ``simulation.*`` nodes and whose Deployment has no
    simulator component gains the Isaac Sim component (OD-427), through which
    those nodes reach the simulator. It reads the Scenario as the conversions
-   before leave it, so it runs last.
+   before leave it;
+6. lane_blocks: move Deployment intent v3 settings to their v4 lane blocks.
+   The member is converted in memory after the collision rules step, before
+   later steps encode members with the current Save format.
 
 The check converts in memory and writes nothing. An upgrade copies the
 project folder next to it, converts the copy, then swaps the two folders in
@@ -63,14 +68,16 @@ import uuid
 
 import yaml
 
-from manyforge_behavior.canonical_artifact import StrictArtifactError
+from manyforge_behavior.canonical_artifact import StrictArtifactError, load_strict_json_yaml_bytes
 
 from . import scenario_artifacts as sa
+from . import scenario_convert_lane_blocks as lane_blocks
 from . import scenario_convert_od46 as od46
 from . import scenario_convert_od369 as od369
 from . import scenario_convert_od411 as od411
 from . import scenario_convert_od427 as od427
 from . import scenario_convert_od462 as od462
+from .deployment_intent import validate_deployment_intent
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -85,6 +92,7 @@ _OD369_ERRORS = (
 _OD411_ERRORS = (OSError, StrictArtifactError, KeyError, ValueError)
 _OD427_ERRORS = (OSError, StrictArtifactError, sa.ScenarioArtifactError, KeyError, ValueError)
 _OD462_ERRORS = (od46.ConversionError, OSError, ValueError, yaml.YAMLError)
+_LANE_BLOCK_ERRORS = (OSError, StrictArtifactError, sa.ScenarioArtifactError, KeyError, ValueError)
 
 
 def _conversion_failed(conversion: str, error: Exception) -> NoReturn:
@@ -135,16 +143,28 @@ def _convert(folder: Path, project: Path) -> tuple[list[dict[str, Any]], dict[st
         files.update(outputs)
         changed.update(outputs)
         conversions.append({"conversion": "collision_rules", "changes": notes})
+    deployment_path = sa.SCENARIO_PROJECT_MEMBERS["deployment_draft"]
+    try:
+        deployment = sa._load_project_member(
+            files[deployment_path], source=str(project / deployment_path), nullable=True
+        )
+    except _OD369_ERRORS as error:
+        _conversion_failed("scenario_identity", error)
+    try:
+        lane_changes = lane_blocks.convert_deployment(deployment)
+        if lane_changes:
+            files[deployment_path] = sa._json_bytes(deployment, label=deployment_path)
+    except _LANE_BLOCK_ERRORS as error:
+        _conversion_failed("lane_blocks", error)
     try:
         changes, outputs = od369.convert_scenario_files(project, files)
     except _OD369_ERRORS as error:
         _conversion_failed("scenario_identity", error)
     renamed = [change for change in changes if change.endswith(od369.RENAMED)]
-    lanes = [change for change in changes
-             if change.endswith((od369.LANES_REMOVED, od369.LANE_REMOVED))]
-    dropped = [change for change in changes if change not in renamed and change not in lanes]
+    labels = [change for change in changes if change.endswith(od369.COMPATIBILITY_REMOVED)]
+    dropped = [change for change in changes if change not in renamed and change not in labels]
     for conversion, rows in (("scenario_identity", dropped), ("program_profile", renamed),
-                             ("lane_labels", lanes)):
+                             ("compatibility_labels", labels)):
         if rows:
             conversions.append({"conversion": conversion, "changes": rows})
     files.update(outputs)
@@ -167,8 +187,49 @@ def _convert(folder: Path, project: Path) -> tuple[list[dict[str, Any]], dict[st
         _conversion_failed("simulator_component", error)
     if changes:
         conversions.append({"conversion": "simulator_component", "changes": changes})
+    files.update(outputs)
     changed.update(outputs)
+    if lane_changes:
+        try:
+            changed.update(_lane_block_payload(project, files))
+        except _LANE_BLOCK_ERRORS as error:
+            _conversion_failed("lane_blocks", error)
+        conversions.append({"conversion": "lane_blocks", "changes": lane_changes})
     return conversions, changed
+
+
+def _lane_block_payload(project: Path, files: dict[str, bytes]) -> dict[str, bytes]:
+    """Encode the final Scenario with the digests produced by Save."""
+
+    manifest = load_strict_json_yaml_bytes(
+        files[sa.SCENARIO_MANIFEST], source=str(project / sa.SCENARIO_MANIFEST)
+    )
+    values = {
+        member: sa._load_project_member(
+            files[filename], source=str(project / filename), nullable=True
+        )
+        for member, filename in sa.SCENARIO_PROJECT_MEMBERS.items()
+    }
+    values["deployment_draft"] = validate_deployment_intent(
+        values["deployment_draft"], source=str(project / "deployment.yaml")
+    )
+    document = {
+        "api_version": sa.SCENARIO_API_VERSION,
+        "scenario_id": manifest["scenario_id"],
+        "name": manifest["name"],
+        "description": manifest["description"],
+        **values,
+        "saved_status": {
+            **manifest["saved_status"],
+            "checked_content_digest": sa.scenario_content_digest(
+                values["program_draft"], values["deployment_draft"]
+            ),
+        },
+    }
+    member_bytes, manifest_raw = sa._project_payload(
+        document, source_snapshot=manifest["source_snapshot"]
+    )
+    return {**member_bytes, sa.SCENARIO_MANIFEST: manifest_raw}
 
 
 def _backup_pattern(project: Path, version: str) -> str:

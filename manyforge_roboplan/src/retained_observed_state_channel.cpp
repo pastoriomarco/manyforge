@@ -7,6 +7,8 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::roboplan_backend {
 /// Control-facing capabilities on one command target may have distinct graph
@@ -228,7 +230,8 @@ authority_profile(const core::StateAuthorityClass authority) {
   case core::StateAuthorityClass::kPredicted:
     return core::ObservedRobotStateAuthorityProfile::kPredictedNative;
   }
-  throw std::invalid_argument("unknown retained state authority class");
+  throw core::ProblemError("retained_state_authority_class",
+                           core::ProblemKind::unsupported);
 }
 
 [[nodiscard]] core::AddressedObservedStatePublicationConfig
@@ -237,11 +240,12 @@ publication_config(const core::RuntimeParticipantBinding &binding,
   auto context = core::make_observed_state_query_context(
       binding, config.freshness_budget_ns);
   if (!context.ok()) {
-    throw std::invalid_argument(context.error().message);
+    throw core::ProblemError("retained_state_binding.control_path",
+                             core::ProblemKind::missing);
   }
   if (config.source_id.empty() || config.authority_generation == 0U) {
-    throw std::invalid_argument(
-        "retained observed-state channel has incomplete source identity");
+    throw core::ProblemError("retained_observed_state_channel.source_id",
+                             core::ProblemKind::incomplete);
   }
   const auto profile = authority_profile(context.value().state_authority_class);
   auto sources = config.source_precedence;
@@ -252,27 +256,22 @@ publication_config(const core::RuntimeParticipantBinding &binding,
   } else if (sources.front().kind != numeric_source_kind(config.source_kind) ||
              sources.front().source_id != config.source_id ||
              sources.front().authority_profile != profile) {
-    throw std::invalid_argument(
-        "retained observed-state primary source differs from its addressed "
-        "authority");
+    throw core::ProblemError(
+        "retained_observed_state_channel.source_precedence",
+        core::ProblemKind::mismatch);
   }
   return core::AddressedObservedStatePublicationConfig{
       std::move(context.value()), std::move(sources),
       config.authority_generation, 256U};
 }
 
-[[nodiscard]] core::ErrorDTO channel_error(std::string reason,
-                                           std::string message) {
-  return core::ErrorDTO{
-      std::string(core::to_string(core::ErrorCode::kInvalidRequest)),
-      std::move(message),
-      {{"reason", std::move(reason)}}};
+[[nodiscard]] core::ErrorDTO channel_error(const core::ErrorReason reason) {
+  return core::MakeError(core::error_codes::kInvalidRequest, reason);
 }
 
-[[nodiscard]] bool
-publication_backpressured(const std::string_view reason) noexcept {
-  return reason == "source_writer_busy" ||
-         reason == "publication_slots_exhausted";
+[[nodiscard]] bool publication_backpressured(const core::ErrorReason reason) noexcept {
+  return reason == core::ErrorReason::source_writer_busy ||
+         reason == core::ErrorReason::publication_slots_exhausted;
 }
 
 [[nodiscard]] double
@@ -335,8 +334,9 @@ RetainedObservedStateChannel::RetainedObservedStateChannel(
                     [](const auto &resource) {
                       return resource.source_joint_name.has_value();
                     })) {
-      throw std::invalid_argument(
-          "component-local observed-state channel crosses a retained model");
+      throw core::ProblemError(
+          "retained_observed_state_channel.component_local_resources",
+          core::ProblemKind::mismatch);
     }
     return;
   }
@@ -345,14 +345,15 @@ RetainedObservedStateChannel::RetainedObservedStateChannel(
                   [](const auto &resource) {
                     return !resource.source_joint_name.has_value();
                   })) {
-    throw std::invalid_argument(
-        "projected observed-state channel contains a component-local resource");
+    throw core::ProblemError(
+        "retained_observed_state_channel.component_local_resources",
+        core::ProblemKind::mismatch);
   }
   const auto &context = publication_.query_context();
   const auto contexts = projector->query_contexts();
   if (std::count(contexts.begin(), contexts.end(), context) != 1) {
-    throw std::invalid_argument("retained observed-state channel target is not "
-                                "registered exactly once");
+    throw core::ProblemError("retained_observed_state_channel.target",
+                             core::ProblemKind::cardinality);
   }
   projection_ = std::make_shared<const KinematicProjection>(
       KinematicProjection{std::move(projector), context});
@@ -363,22 +364,19 @@ core::Result<void> RetainedObservedStateChannel::ReplaceKinematicProjector(
     const std::int64_t now_ns) {
   if (candidate == nullptr) {
     return core::Result<void>::Err(
-        channel_error("retained_state_projector_missing",
-                      "candidate kinematic state projector is absent"));
+        channel_error(core::ErrorReason::retained_state_projector_missing));
   }
   const auto context = publication_.query_context();
   const auto contexts = candidate->query_contexts();
   if (std::count(contexts.begin(), contexts.end(), context) != 1) {
-    return core::Result<void>::Err(channel_error(
-        "retained_state_projector_target_mismatch",
-        "candidate model does not register this source's current target"));
+    return core::Result<void>::Err(
+        channel_error(core::ErrorReason::retained_state_projector_target_mismatch));
   }
   {
     std::unique_lock lock(projection_mutex_);
     if (projection_ == nullptr) {
       return core::Result<void>::Err(channel_error(
-          "component_local_state_has_no_model_projection",
-          "component-local state has no model projection to replace"));
+          core::ErrorReason::component_local_state_has_no_model_projection));
     }
     projection_ = std::make_shared<const KinematicProjection>(
         KinematicProjection{std::move(candidate), context});
@@ -386,10 +384,8 @@ core::Result<void> RetainedObservedStateChannel::ReplaceKinematicProjector(
   auto projected =
       project_latest(now_ns, RetainedStateProjectionMode::kBlocking);
   if (!projected.applied()) {
-    return core::Result<void>::Err(
-        projected.error.value_or(channel_error(
-            "retained_state_projection_not_applied",
-            "latest owner state did not project into the candidate model")));
+    return core::Result<void>::Err(projected.error.value_or(
+        channel_error(core::ErrorReason::retained_state_projection_not_applied)));
   }
   return core::Result<void>::Ok();
 }
@@ -456,12 +452,10 @@ core::Result<void> RetainedObservedStateChannel::RebindRoute(
     return core::Result<void>::Ok();
   } catch (const std::exception &) {
     return core::Result<void>::Err(
-        channel_error("retained_state_route_rebind_failed",
-                      "native route-state binding could not be retained"));
+        channel_error(core::ErrorReason::retained_state_route_rebind_failed));
   } catch (...) {
     return core::Result<void>::Err(
-        channel_error("retained_state_route_rebind_failed",
-                      "native route-state binding could not be retained"));
+        channel_error(core::ErrorReason::retained_state_route_rebind_failed));
   }
 }
 
@@ -472,8 +466,7 @@ RetainedObservedStateChannel::initialize_from_projection(
   if (!projector) {
     return {
         RetainedStateProjectionStatus::kRejected,
-        channel_error("component_local_state_has_no_model_projection",
-                      "component-local state cannot be seeded from a model")};
+        channel_error(core::ErrorReason::component_local_state_has_no_model_projection)};
   }
   auto state = projector->current_state(
       publication_.query_context().control_binding_id,
@@ -531,8 +524,7 @@ RetainedStateProjectionResult RetainedObservedStateChannel::publish_commanded_in
           return std::isfinite(velocity) && velocity == 0.0;
         }))
       return {RetainedStateProjectionStatus::kRejected,
-              channel_error("commanded_initialization_invalid",
-                            "Simulator initialization requires a commanded pose with zero derivatives")};
+              channel_error(core::ErrorReason::commanded_initialization_invalid)};
     const auto published = publish_state_locked(positions_si, velocities_si,
                                                 initialized_at_ns, initialized_at_ns);
     if (!published.applied()) return published;
@@ -552,8 +544,7 @@ RetainedStateProjectionResult RetainedObservedStateChannel::publish_state_locked
       (!velocities_si.empty() &&
        velocities_si.size() != context.resources.size())) {
     return {RetainedStateProjectionStatus::kRejected,
-            channel_error("retained_state_channel_shape_mismatch",
-                          "native state does not match the retained target")};
+            channel_error(core::ErrorReason::retained_state_channel_shape_mismatch)};
   }
 
   const auto published = publication_.publish(
@@ -561,14 +552,12 @@ RetainedStateProjectionResult RetainedObservedStateChannel::publish_state_locked
       source_timestamp_ns, received_timestamp_ns);
   if (!published.published || !published.complete) {
     if (published.published) record_render_unavailable();
-    const std::string reason = published.reason == nullptr
-                                   ? "retained_state_publication_failed"
-                                   : published.reason;
-    return {
-        publication_backpressured(reason)
-            ? RetainedStateProjectionStatus::kBusy
-            : RetainedStateProjectionStatus::kRejected,
-        channel_error(reason, "native state publication was not committed")};
+    // Published but incomplete has no refusal reason of its own.
+    const auto reason = published.reason.value_or(core::ErrorReason::retained_state_publication_failed);
+    return {publication_backpressured(reason)
+                ? RetainedStateProjectionStatus::kBusy
+                : RetainedStateProjectionStatus::kRejected,
+            channel_error(reason)};
   }
   fresh_state_required_.store(false, std::memory_order_release);
   fresh_sample_generation_.fetch_add(1U, std::memory_order_acq_rel);
@@ -588,7 +577,8 @@ RetainedObservedStateChannel::publish_adapter_state(
   std::lock_guard route_lock(route_rebind_mutex_);
   if (source == core::ObservedRobotStateSourceKind::kCommandedState &&
       minimum_adapter_source_stamp_ && source_timestamp_ns <= *minimum_adapter_source_stamp_)
-    return {false, false, false, 0U, "commanded_sample_precedes_backend_initialization"};
+    return {false, false, false, 0U,
+            core::ErrorReason::commanded_sample_precedes_backend_initialization};
   const auto published = publication_.publish(
       addressed_source_kind(source), source_joint_names, positions_si,
       velocities_si, source_timestamp_ns, received_timestamp_ns);
@@ -627,35 +617,27 @@ RetainedObservedStateChannel::publish_state_bounded(
     return {
         RetainedStateProjectionStatus::kFailed,
         channel_error(cancellation.stop_requested()
-                          ? "retained_state_publication_cancelled"
-                          : "retained_state_publication_deadline_expired",
-                      cancellation.stop_requested()
-                          ? "native state publication was cancelled"
-                          : "native state publication missed its deadline")};
+                          ? core::ErrorReason::retained_state_publication_cancelled
+                          : core::ErrorReason::retained_state_publication_deadline_expired)};
   }
   std::unique_lock route_lock(route_rebind_mutex_, std::try_to_lock);
   if (!route_lock.owns_lock()) {
     return {RetainedStateProjectionStatus::kFailed,
-            channel_error("retained_state_route_busy",
-                          "native state publication route is busy")};
+            channel_error(core::ErrorReason::retained_state_route_busy)};
   }
   if (cancellation.stop_requested() || is_expired()) {
     return {
         RetainedStateProjectionStatus::kFailed,
         channel_error(cancellation.stop_requested()
-                          ? "retained_state_publication_cancelled"
-                          : "retained_state_publication_deadline_expired",
-                      cancellation.stop_requested()
-                          ? "native state publication was cancelled"
-                          : "native state publication missed its deadline")};
+                          ? core::ErrorReason::retained_state_publication_cancelled
+                          : core::ErrorReason::retained_state_publication_deadline_expired)};
   }
   const auto &context = projection_context_;
   if (positions_si.size() != context.resources.size() ||
       (!velocities_si.empty() &&
        velocities_si.size() != context.resources.size())) {
     return {RetainedStateProjectionStatus::kRejected,
-            channel_error("retained_state_channel_shape_mismatch",
-                          "native state does not match the retained target")};
+            channel_error(core::ErrorReason::retained_state_channel_shape_mismatch)};
   }
   const auto published = publication_.publish(
       config_.source_kind, context.joint_names, positions_si, velocities_si,
@@ -664,11 +646,8 @@ RetainedObservedStateChannel::publish_state_bounded(
     return {
         RetainedStateProjectionStatus::kFailed,
         channel_error(cancellation.stop_requested()
-                          ? "retained_state_publication_cancelled"
-                          : "retained_state_publication_deadline_expired",
-                      cancellation.stop_requested()
-                          ? "native state publication was cancelled"
-                          : "native state publication missed its deadline")};
+                          ? core::ErrorReason::retained_state_publication_cancelled
+                          : core::ErrorReason::retained_state_publication_deadline_expired)};
   }
   if (!published.published || !published.complete ||
       !published.velocities_complete) {
@@ -676,14 +655,12 @@ RetainedObservedStateChannel::publish_state_bounded(
       if (published.complete) record_render_positions(context.joint_names, positions_si);
       else record_render_unavailable();
     }
-    const std::string reason = published.reason == nullptr
-                                   ? "retained_state_publication_failed"
-                                   : published.reason;
-    return {
-        publication_backpressured(reason)
-            ? RetainedStateProjectionStatus::kBusy
-            : RetainedStateProjectionStatus::kFailed,
-        channel_error(reason, "native state publication was not committed")};
+    // Published but incomplete has no refusal reason of its own.
+    const auto reason = published.reason.value_or(core::ErrorReason::retained_state_publication_failed);
+    return {publication_backpressured(reason)
+                ? RetainedStateProjectionStatus::kBusy
+                : RetainedStateProjectionStatus::kFailed,
+            channel_error(reason)};
   }
   fresh_state_required_.store(false, std::memory_order_release);
   fresh_sample_generation_.fetch_add(1U, std::memory_order_acq_rel);
@@ -693,11 +670,8 @@ RetainedObservedStateChannel::publish_state_bounded(
     return {
         RetainedStateProjectionStatus::kFailed,
         channel_error(cancellation.stop_requested()
-                          ? "retained_state_publication_cancelled"
-                          : "retained_state_publication_deadline_expired",
-                      cancellation.stop_requested()
-                          ? "native state publication was cancelled"
-                          : "native state publication missed its deadline")};
+                          ? core::ErrorReason::retained_state_publication_cancelled
+                          : core::ErrorReason::retained_state_publication_deadline_expired)};
   }
   return {RetainedStateProjectionStatus::kApplied, std::nullopt};
 }
@@ -729,9 +703,8 @@ core::Result<core::ObservedStateSnapshotDTO>
 RetainedObservedStateChannel::current_state(const std::int64_t now_ns) const {
   std::lock_guard route_lock(route_rebind_mutex_);
   if (fresh_state_required_.load(std::memory_order_acquire)) {
-    return core::Result<core::ObservedStateSnapshotDTO>::Err(channel_error(
-        "retained_state_fresh_sample_unavailable",
-        "native route state requires a fresh current-binding sample"));
+    return core::Result<core::ObservedStateSnapshotDTO>::Err(
+        channel_error(core::ErrorReason::retained_state_fresh_sample_unavailable));
   }
   return publication_.current_state(publication_.query_context(), now_ns);
 }
@@ -741,9 +714,8 @@ RetainedObservedStateChannel::current_bound_state(
     const std::int64_t now_ns) const {
   std::lock_guard route_lock(route_rebind_mutex_);
   if (fresh_state_required_.load(std::memory_order_acquire)) {
-    return core::Result<RetainedBoundObservedState>::Err(channel_error(
-        "retained_state_fresh_sample_unavailable",
-        "native route state requires a fresh current-binding sample"));
+    return core::Result<RetainedBoundObservedState>::Err(
+        channel_error(core::ErrorReason::retained_state_fresh_sample_unavailable));
   }
   auto state =
       publication_.current_state(publication_.query_context(), now_ns);
@@ -760,9 +732,8 @@ core::Result<void> RetainedObservedStateChannel::update_render_positions(
     const std::span<const double> positions_si) {
   std::lock_guard route_lock(route_rebind_mutex_);
   if (expected_binding.value() != current_binding_.value()) {
-    return core::Result<void>::Err(channel_error(
-        "retained_render_binding_mismatch",
-        "render coordinates do not belong to the current retained binding"));
+    return core::Result<void>::Err(
+        channel_error(core::ErrorReason::retained_render_binding_mismatch));
   }
   const auto &canonical_names = projection_context_.joint_names;
   if (compiled_joint_names.size() != canonical_names.size() ||
@@ -774,9 +745,8 @@ core::Result<void> RetainedObservedStateChannel::update_render_positions(
                     return std::count(compiled_joint_names.begin(),
                                       compiled_joint_names.end(), name) != 1;
                   })) {
-    return core::Result<void>::Err(channel_error(
-        "retained_render_coordinates_mismatch",
-        "render coordinates must be finite and cover the exact retained names"));
+    return core::Result<void>::Err(
+        channel_error(core::ErrorReason::retained_render_coordinates_mismatch));
   }
   record_render_positions(compiled_joint_names, positions_si, true);
   return core::Result<void>::Ok();
@@ -802,9 +772,7 @@ bool RetainedObservedStateChannel::live_display_leads_locked(
   const auto addressed =
       publication_.current_state(publication_.query_context(), now_ns);
   if (addressed.ok()) return false;
-  const auto reason = addressed.error().details.find("reason");
-  return reason != addressed.error().details.end() &&
-         reason->second == "observation_stale";
+  return core::HasReason(addressed.error(), core::ErrorReason::observation_stale);
 }
 
 std::optional<RetainedBoundRenderState>
@@ -856,9 +824,8 @@ core::Result<RetainedBoundRenderState>
 RetainedObservedStateChannel::current_bound_render_state() const {
   std::lock_guard route_lock(route_rebind_mutex_);
   if (!render_positions_valid_) {
-    return core::Result<RetainedBoundRenderState>::Err(channel_error(
-        "retained_render_positions_unavailable",
-        "retained target has no render coordinates"));
+    return core::Result<RetainedBoundRenderState>::Err(
+        channel_error(core::ErrorReason::retained_render_positions_unavailable));
   }
   return core::Result<RetainedBoundRenderState>::Ok(RetainedBoundRenderState{
       current_binding_, projection_context_.joint_names, last_render_positions_,
@@ -878,30 +845,25 @@ RetainedObservedStateChannel::current_state_bounded(
     return now >= deadline_ns;
   };
   if (cancellation.stop_requested() || is_expired()) {
-    return core::Result<core::ObservedStateSnapshotDTO>::Err(channel_error(
-        cancellation.stop_requested() ? "retained_state_read_cancelled"
-                                      : "retained_state_read_deadline_expired",
-        cancellation.stop_requested()
-            ? "native state read was cancelled"
-            : "native state read missed its deadline"));
+    return core::Result<core::ObservedStateSnapshotDTO>::Err(
+        channel_error(cancellation.stop_requested()
+                          ? core::ErrorReason::retained_state_read_cancelled
+                          : core::ErrorReason::retained_state_read_deadline_expired));
   }
   std::unique_lock route_lock(route_rebind_mutex_, std::try_to_lock);
   if (!route_lock.owns_lock()) {
-    return core::Result<core::ObservedStateSnapshotDTO>::Err(channel_error(
-        "retained_state_route_busy", "native state route is busy"));
+    return core::Result<core::ObservedStateSnapshotDTO>::Err(
+        channel_error(core::ErrorReason::retained_state_route_busy));
   }
   if (cancellation.stop_requested() || is_expired()) {
-    return core::Result<core::ObservedStateSnapshotDTO>::Err(channel_error(
-        cancellation.stop_requested() ? "retained_state_read_cancelled"
-                                      : "retained_state_read_deadline_expired",
-        cancellation.stop_requested()
-            ? "native state read was cancelled"
-            : "native state read missed its deadline"));
+    return core::Result<core::ObservedStateSnapshotDTO>::Err(
+        channel_error(cancellation.stop_requested()
+                          ? core::ErrorReason::retained_state_read_cancelled
+                          : core::ErrorReason::retained_state_read_deadline_expired));
   }
   if (fresh_state_required_.load(std::memory_order_acquire)) {
-    return core::Result<core::ObservedStateSnapshotDTO>::Err(channel_error(
-        "retained_state_fresh_sample_unavailable",
-        "native route state requires a fresh current-binding sample"));
+    return core::Result<core::ObservedStateSnapshotDTO>::Err(
+        channel_error(core::ErrorReason::retained_state_fresh_sample_unavailable));
   }
   // The addressed owner selects context and sample together, with a try-lock.
   // No extra blocking context copy may enter this deadline-bounded path.
@@ -909,12 +871,10 @@ RetainedObservedStateChannel::current_state_bounded(
       projection_context_.control_binding_id,
       projection_context_.control_binding_revision, now_ns);
   if (cancellation.stop_requested() || is_expired()) {
-    return core::Result<core::ObservedStateSnapshotDTO>::Err(channel_error(
-        cancellation.stop_requested() ? "retained_state_read_cancelled"
-                                      : "retained_state_read_deadline_expired",
-        cancellation.stop_requested()
-            ? "native state read was cancelled"
-            : "native state read missed its deadline"));
+    return core::Result<core::ObservedStateSnapshotDTO>::Err(
+        channel_error(cancellation.stop_requested()
+                          ? core::ErrorReason::retained_state_read_cancelled
+                          : core::ErrorReason::retained_state_read_deadline_expired));
   }
   if (!result.ok())
     return core::Result<core::ObservedStateSnapshotDTO>::Err(result.error());
@@ -926,9 +886,8 @@ core::Result<core::ControlledStateDTO>
 RetainedObservedStateChannel::current_controlled_state() const {
   std::lock_guard route_lock(route_rebind_mutex_);
   if (fresh_state_required_.load(std::memory_order_acquire)) {
-    return core::Result<core::ControlledStateDTO>::Err(channel_error(
-        "retained_state_fresh_sample_unavailable",
-        "native route state requires a fresh current-binding sample"));
+    return core::Result<core::ControlledStateDTO>::Err(
+        channel_error(core::ErrorReason::retained_state_fresh_sample_unavailable));
   }
   const auto &context = publication_.query_context();
   auto current = publication_.publication(context.control_binding_id,

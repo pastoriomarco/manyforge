@@ -6,14 +6,14 @@
   },
   "description": "Isaac Sim UR10e example of a lost grasp: the cheese-box pose source reports the loss and a node-level Fallback recovers. Run the Program, then drop the part in Isaac to see the recovery.",
   "members": {
-    "deployment.yaml": "sha256:259ef598a2365caa6444e3eacb91f024017f656b7979a5c0d8566ccee27fe922",
-    "program.yaml": "sha256:f1be70ecffdefce9ab8d9068d4f24c449ce034b0c4a446a9ef87e1d7cc85b39d"
+    "deployment.yaml": "sha256:ba6c12e2d3ad47b00064725f12e34d08ed9d06170ff6c2324cfd6436a863669d",
+    "program.yaml": "sha256:893f6514d72c63b51fe7cb59f52e99c3778b56a5e98abf6369bd0410d810d5b1"
   },
   "name": "sim_ur10e_grasp_lost_recovery",
   "saved_status": {
-    "checked_content_digest": "sha256:559b028516e339701a836d78324309077cbeb8559d3f49c21f13556321f2d86b",
+    "checked_content_digest": "sha256:959acb99221adeb34b0157bfa3a6484e7eaca78ea43a9f70233dc40ba3628f21",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "sim_ur10e_grasp_lost_recovery",
   "source_snapshot": {
@@ -123,7 +123,7 @@
         "source_id": "component:robotiq_2f_140:srdf"
       },
       {
-        "content_digest": "sha256:cd275c8c8b4a8521eea39c793abc79710598cd22724be04f07c80b58eaba8808",
+        "content_digest": "sha256:e1f69bc005c89339fbe983ccfad7720a36625514902d636a8237a2b28b9d752d",
         "source_id": "component:robotiq_2f_140:urdf"
       }
     ],

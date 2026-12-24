@@ -1,0 +1,4 @@
+<?xml version="1.0"?>
+<!-- UFACTORY's camera bracket: no groups or states; the robot name its URDF shares. -->
+<robot name="d435_bracket">
+</robot>

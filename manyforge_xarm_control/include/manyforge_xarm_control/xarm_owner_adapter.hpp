@@ -15,6 +15,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -46,12 +47,6 @@ inline constexpr std::string_view kXArmArmRole = "arm";
 inline constexpr std::string_view kXArmControllerIoRole = "controller_io";
 inline constexpr std::string_view kXArmToolIoRole = "tool_io";
 
-/// Receives each I/O member's updates of one stream sample (the host
-/// publishes them to the core as one acquisition of that component).
-using XArmIoUpdateSink = std::function<void(const std::string &component_id,
-                                            const std::vector<core::IoSignalUpdateDTO> &updates,
-                                            std::int64_t received_at_ns)>;
-
 /// What the owner adapter runs on, all owned by the execution host.
 struct XArmOwnerAdapterPorts final {
   /// The driver's `robot_states`.
@@ -69,8 +64,6 @@ struct XArmOwnerAdapterPorts final {
   /// Waits this long (production: sleeps).
   std::function<void(std::chrono::nanoseconds)> wait;
   core::IClock *clock{};
-  /// Where the I/O members' stream updates go.
-  XArmIoUpdateSink io_sink;
   /// Reboot: the longest wait for the controller to go down and answer again
   /// (`vendor/manyforge_settings.yaml`, `reboot.controller_wait_s`).
   std::chrono::nanoseconds reboot_wait{};
@@ -80,12 +73,21 @@ struct XArmOwnerAdapterPorts final {
   /// restart: the component's lifecycle command timeout the host passes
   /// (`lifecycle_command_timeout_ns`).
   std::chrono::nanoseconds lifecycle_command_timeout{};
-  /// Whether the robot controller's launch is still starting (its process runs and its
-  /// controller spawners have not all finished, within its launch bound).
-  /// Prepare then waits for the driver's first report instead of restarting
-  /// it (a driver restart is for a reboot or shutdown). Empty:
-  /// never settling.
+  /// Whether the robot controller's launch is still starting (its process runs, within
+  /// its launch bound, and the host's load of its controllers has not ended).
+  /// Connect waits for the driver's first report while the launch is still
+  /// settling instead of restarting it. Empty: never settling.
   std::function<bool()> launch_settling;
+  /// Awaits the host handle's load of the launch's controllers (OD-488, OD-620):
+  /// none once loaded,
+  /// else the action's refusal.
+  std::function<std::optional<core::ActionResult>(core::ComponentAction, std::stop_token)>
+      load_controllers{};
+  /// An ended load needs a new launch at explicit Recover (OD-599).
+  std::function<bool()> controller_load_ended{};
+  /// Waits until a report after the observed receipt, the delay, or Stop.
+  std::function<void(std::optional<std::int64_t>, std::chrono::nanoseconds, std::stop_token)>
+      wait_for_report{};
 };
 
 /// After an answered `clean_error`, `get_err_warn_code` is read at these
@@ -160,6 +162,9 @@ public:
   [[nodiscard]] core::ActionResult Run(core::ComponentAction action,
                                        std::stop_token stop) override;
   [[nodiscard]] std::vector<core::Capability> capabilities() const override;
+  /// OD-499 (57) F11: the lane's next change, and a fresh `robot_states`
+  /// going stale just past its freshness bound.
+  [[nodiscard]] std::optional<std::int64_t> NextStateChangeAt(std::int64_t now_ns) const override;
 
   /// A member registers at its factory call; a member rebuilt later
   /// replaces its earlier registration (same `component_id`).
@@ -188,14 +193,16 @@ public:
   }
 
 private:
-  /// Prepare and Recover: reconnect when needed, clear the controller error
-  /// and its warning, release external control.
+  /// Prepare and Recover: connect and release external control. Recover
+  /// additionally clears the controller error and warning.
   [[nodiscard]] core::ActionResult Clear(core::ComponentAction action, std::stop_token stop);
   [[nodiscard]] core::ActionResult PowerAction(core::ComponentAction action, std::stop_token stop);
   /// Not connected or deliberately offline: restart the robot controller's process
   /// and wait for its first report; none on success.
   [[nodiscard]] std::optional<core::ActionResult> Connect(core::ComponentAction action,
-                                                          std::stop_token stop);
+                                                          std::stop_token stop, std::int64_t deadline_ns);
+  [[nodiscard]] bool ControllerLoadEnded() const;
+  void WaitForReport(const XArmObservedState &observed, std::stop_token stop, std::int64_t deadline_ns) const;
   /// `clean_error` and its reads until one shows the error gone; none on
   /// success, with the warning code read last in `warning`.
   [[nodiscard]] std::optional<core::ActionResult> ClearError(core::ComponentAction action,
@@ -216,12 +223,22 @@ private:
   const XArmOwnerAdapterPorts ports_;
   mutable std::mutex mutex_;
   std::vector<XArmMember> members_;
+  /// The I/O members, for the `xarm_io_states` callback without a lock.
+  std::atomic<std::shared_ptr<const std::vector<std::weak_ptr<XArmIoComponent>>>> io_members_;
   /// A successful prepare; cleared by the power actions.
   bool prepared_{false};
   /// Recover's clear in progress (from `clean_error` to its cleared report).
   int clearing_{0};
   std::optional<core::ComponentStateReason> reason_;
-  std::optional<XArmGpioModuleStatus> gpio_;
+  /// The GPIO module's state and error code of the latest rich report
+  /// (none yet: 0, 0), written by its callback without a lock (OD-111,
+  /// OD-499 (51) (g)).
+  struct GpioHealth final {
+    std::int32_t state{};
+    std::int32_t code{};
+  };
+  static_assert(std::atomic<GpioHealth>::is_always_lock_free);
+  std::atomic<GpioHealth> gpio_{};
   /// When the fault currently reported first appeared (code and vendor code).
   mutable std::optional<std::pair<std::string, std::int64_t>> fault_since_;
   /// Last observed emergency stop; stale reports cannot clear it.

@@ -17,34 +17,35 @@
 //   operator clears it with a Reset (`reset_cycle`, the one command that
 //   then passes; OD-121 (3), (17)); the Reset's acceptance by the engine
 //   clears it. Nothing restarts anything.
-// Threads: Observe on the runner lane, Refusal and Relayed on M1 workers.
-// One leaf lock for the few fields; no I/O under it.
+// Threads: Observe on the runner lane, Refusal and Relayed on the run
+// relay's loop. One leaf lock for the few fields; no I/O under it.
 
-#include "manyforge_headless/program_link.hpp"
+#include "manager_link_error_internal.hpp"
 
-#include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_link_schema/p1_generated.h>
 
 #include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <optional>
-#include <set>
-#include <string>
 #include <string_view>
 
 namespace manyforge::headless::detail {
 
 inline constexpr std::chrono::seconds kEngineSilenceBound{5};
 inline constexpr std::string_view kEngineSilentCode = "program_engine_silent";
+/// The producer of the Manager's own refusals on the run link.
+inline constexpr std::string_view kSilenceProducer = "manager";
 
-/// What an M1 relay asks of the engine's state before and after a request.
+/// What an M1 relay asks of the engine's state before and after a request,
+/// by the request's P1 command.
 class RelayGate {
  public:
   virtual ~RelayGate() = default;
-  /// The refusal reply for `command`, or nullopt to relay it.
-  [[nodiscard]] virtual std::optional<std::string> Refusal(std::string_view command) const = 0;
+  /// The refusal of `command`, or nullopt to relay it.
+  [[nodiscard]] virtual std::optional<LinkError> Refusal(link::P1Command command) const = 0;
   /// `command` was relayed and the engine answered it (`accepted`: ok).
-  virtual void Relayed(std::string_view command, bool accepted) = 0;
+  virtual void Relayed(link::P1Command command, bool accepted) = 0;
 };
 
 class EngineSilence final : public RelayGate {
@@ -84,7 +85,7 @@ class EngineSilence final : public RelayGate {
     return latched_;
   }
 
-  std::optional<std::string> Refusal(const std::string_view command) const override {
+  std::optional<LinkError> Refusal(const link::P1Command command) const override {
     if (IsRead(command)) return std::nullopt;
     bool silent = false;
     {
@@ -92,25 +93,17 @@ class EngineSilence final : public RelayGate {
       if (!latched_) return std::nullopt;
       silent = silent_;
     }
-    if (!silent && command == "reset_cycle") return std::nullopt;
-    using Value = content_identity::CanonicalValue;
-    return content_identity::canonical_json(Value(Value::Object{
-        {"api_version", Value(std::string(gateway::kProgramCommandResponseApiVersion))},
-        {"error",
-         Value(Value::Object{
-             {"code", Value(std::string(kEngineSilentCode))},
-             {"details", Value(Value::Object{{"engine_answering", Value(!silent)}})},
-             {"message",
-              Value(std::string(silent ? "the Program engine has work waiting but has made no "
-                                         "progress for 5 s"
-                                       : "the Program engine was not answering; a Reset "
-                                         "clears this"))},
-             {"producer", Value(std::string("manager"))}})},
-        {"ok", Value(false)}}));
+    if (!silent && command == link::P1Command::reset_cycle) return std::nullopt;
+    // The latch's two states are the code's two reasons: the engine is
+    // silent (work waiting, no progress) or it answers again and only the
+    // latch stands (a Reset clears it).
+    return ErrorOf(kEngineSilentCode,
+                   silent ? link::ErrorReason::silent : link::ErrorReason::latched,
+                   kSilenceProducer);
   }
 
-  void Relayed(const std::string_view command, const bool accepted) override {
-    if (command != "reset_cycle" || !accepted) return;
+  void Relayed(const link::P1Command command, const bool accepted) override {
+    if (command != link::P1Command::reset_cycle || !accepted) return;
     const std::lock_guard lock(mutex_);
     if (latched_ && !silent_) {
       latched_ = false;
@@ -128,12 +121,22 @@ class EngineSilence final : public RelayGate {
 
  private:
   /// P1's reads (app.py routes of kind `read`): always relayed.
-  [[nodiscard]] static bool IsRead(const std::string_view command) {
-    static const std::set<std::string_view> kReads{
-        "health", "diagnostic_health", "node_availability", "runs", "read_run",
-        "preview_node_correction", "read_runtime_controls", "read_runtime_blackboard",
-        "read_persistent_values", "cycle_status"};
-    return kReads.contains(command);
+  [[nodiscard]] static bool IsRead(const link::P1Command command) noexcept {
+    switch (command) {
+      case link::P1Command::health:
+      case link::P1Command::diagnostic_health:
+      case link::P1Command::node_availability:
+      case link::P1Command::runs:
+      case link::P1Command::read_run:
+      case link::P1Command::preview_node_correction:
+      case link::P1Command::read_runtime_controls:
+      case link::P1Command::read_runtime_blackboard:
+      case link::P1Command::read_persistent_values:
+      case link::P1Command::cycle_status:
+        return true;
+      default:
+        return false;
+    }
   }
 
   mutable std::mutex mutex_;

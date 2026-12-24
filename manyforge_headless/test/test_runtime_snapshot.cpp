@@ -8,9 +8,9 @@
 #include <string_view>
 #include <utility>
 #include <variant>
-#include <vector>
-
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+
 
 #include "manager_status_frames.hpp"
 #include "manyforge_headless/runtime_snapshot.hpp"
@@ -26,6 +26,7 @@ using test::StatusKeepaliveFrame;
 using test::StatusOversizedSectionFrame;
 using test::StatusSectionFrame;
 using test::StatusSnapshotFrame;
+using test::StatusSceneChangeFrame;
 using test::kStatusFrameStart;
 
 constexpr std::int64_t kSilenceNs = 2'000'000'000LL;
@@ -36,6 +37,11 @@ CanonicalValue ManagerPayload(const std::string &cell_id,
   return CanonicalValue(CanonicalValue::Object{
       {"active",
        CanonicalValue(CanonicalValue::Object{
+           {"alarm_resources",
+            CanonicalValue(CanonicalValue::Object{
+                {"resource_ids", CanonicalValue(CanonicalValue::Array{
+                                     CanonicalValue("robot-a.arm")})},
+            })},
            {"canonical_empty", CanonicalValue(false)},
            {"cell_graph",
             CanonicalValue(CanonicalValue::Object{
@@ -344,6 +350,25 @@ TEST(RuntimeSnapshotAggregator,
   EXPECT_GT(lost.projection_generation, known.projection_generation);
 }
 
+// The Manager's `fault` is one of its two typed ones, with that one's reason.
+TEST(RuntimeSnapshotAggregator, AManagerFaultIsItsDescriptorLimitOrASilentEngine) {
+  const auto accepted = [](const std::string_view code, const core::ErrorReason reason) {
+    auto fields = ManagerPayload(kCellId, "graph-1").as_object();
+    fields.emplace_back("fault", core::ErrorCanonicalValue(core::MakeError(code, reason)));
+    Harness h;
+    h.ConnectFullState(1U);
+    static_cast<void>(h.Apply(
+        StatusSectionFrame("manager", 2U, CanonicalValue(std::move(fields)), 1U, 20)));
+    const auto value = h.mirror.Load()->sections[ManagerStatusMirror::kManager].last_valid;
+    return value != nullptr && value->payload.find_object_member("fault") != nullptr;
+  };
+  EXPECT_TRUE(accepted("program_engine_silent", core::ErrorReason::silent));
+  EXPECT_TRUE(accepted("manager_descriptors_exhausted",
+                       core::ErrorReason::process_descriptor_limit));
+  EXPECT_FALSE(accepted("program_engine_silent", core::ErrorReason::process_descriptor_limit));
+  EXPECT_FALSE(accepted("apply_busy", core::ErrorReason::silent));
+}
+
 TEST(RuntimeSnapshotAggregator, SilenceMakesSectionsStaleUntilTheTickAdvances) {
   Harness h;
   h.ConnectFullState(1U);
@@ -549,9 +574,10 @@ TEST(ManagerStatusMirror, ChangeFlagsFollowWhatEachConsumerShows) {
   EXPECT_TRUE(resubscribed.tick_advanced);
 }
 
-/// One `scene_changes` record (OD-400) with `sequence`.
+/// One `scene_change` record (OD-400) with `sequence`.
 CanonicalValue SceneChangeRecordValue(const std::uint64_t sequence) {
   return CanonicalValue(CanonicalValue::Object{
+      {"client_address", CanonicalValue(nullptr)},
       {"duration_ms", CanonicalValue(1.5)},
       {"error", CanonicalValue(nullptr)},
       {"operation_kind", CanonicalValue("add_object")},
@@ -566,17 +592,10 @@ CanonicalValue SceneChangeRecordValue(const std::uint64_t sequence) {
   });
 }
 
-CanonicalValue SceneChangesPayload(const std::vector<std::uint64_t> &sequences) {
-  CanonicalValue::Array records;
-  for (const auto sequence : sequences)
-    records.push_back(SceneChangeRecordValue(sequence));
-  return CanonicalValue(
-      CanonicalValue::Object{{"records", CanonicalValue(std::move(records))}});
-}
-
-// OD-400: a usable `scene_changes` value is handed over with its Manager
-// start, never mirrored; an oversized or unusable one is skipped without
-// ending the subscription.
+// OD-400 amendment: each `scene_change` frame's record is handed over with
+// its Manager start, never mirrored; an oversized or unusable record is
+// handed over as null without ending the subscription; a frame of the wrong
+// shape is invalid.
 TEST(ManagerStatusMirror, SceneChangesAreHandedOverNotMirrored) {
   Harness h;
   h.ConnectFullState(1U);
@@ -585,52 +604,34 @@ TEST(ManagerStatusMirror, SceneChangesAreHandedOverNotMirrored) {
   const auto view_before = h.mirror.Load();
   const auto known = h.Evaluate();
 
-  std::vector<std::uint64_t> full;
-  for (std::uint64_t sequence = 9U; sequence <= 40U; ++sequence)
-    full.push_back(sequence);
-  const auto payload = SceneChangesPayload(full);
-  const auto result =
-      h.Apply(StatusSectionFrame("scene_changes", 1U, payload, 1U));
-  ASSERT_TRUE(result.scene_changes.has_value());
-  EXPECT_EQ(RequiredMember(*result.scene_changes, "application_start_id")
+  const auto record = SceneChangeRecordValue(9U);
+  const auto result = h.Apply(StatusSceneChangeFrame(9U, record, 1U));
+  ASSERT_TRUE(result.scene_change.has_value());
+  EXPECT_EQ(RequiredMember(*result.scene_change, "application_start_id")
                 .as_string(),
             kStatusFrameStart);
-  EXPECT_EQ(RequiredMember(*result.scene_changes, "records"),
-            RequiredMember(payload, "records"));
-  EXPECT_EQ(result.scene_changes->as_object().size(), 2U);
+  EXPECT_EQ(RequiredMember(*result.scene_change, "record"), record);
+  EXPECT_EQ(result.scene_change->as_object().size(), 2U);
   EXPECT_FALSE(result.control_changed);
   EXPECT_FALSE(result.viewer_changed);
   EXPECT_FALSE(result.tick_advanced);
 
-  const auto skipped = [&](const std::string &frame) {
+  const auto unusable = [&](const std::string &frame) {
     const auto applied = h.Apply(frame);
-    EXPECT_FALSE(applied.scene_changes.has_value()) << frame;
+    ASSERT_TRUE(applied.scene_change.has_value()) << frame;
+    EXPECT_TRUE(RequiredMember(*applied.scene_change, "record").is_null()) << frame;
     EXPECT_FALSE(applied.control_changed) << frame;
     EXPECT_FALSE(applied.viewer_changed) << frame;
   };
-  skipped(StatusOversizedSectionFrame("scene_changes", 2U, 1U));
-  // Non-consecutive sequences, more records than the ring holds, a record
-  // that is not the closed shape, and a payload that is not `{records}`.
-  skipped(StatusSectionFrame("scene_changes", 3U, SceneChangesPayload({1U, 3U}),
-                             1U));
-  skipped(StatusSectionFrame("scene_changes", 3U, SceneChangesPayload({0U}), 1U));
-  std::vector<std::uint64_t> too_many;
-  for (std::uint64_t sequence = 1U; sequence <= kSceneChangeRingCapacity + 1U;
-       ++sequence)
-    too_many.push_back(sequence);
-  skipped(StatusSectionFrame("scene_changes", 4U, SceneChangesPayload(too_many),
-                             1U));
-  auto short_record = SceneChangeRecordValue(1U).as_object();
+  unusable(StatusSceneChangeFrame(10U, CanonicalValue(nullptr), 1U));
+  // A record whose sequence is not the frame's, and one that is not the
+  // closed shape.
+  unusable(StatusSceneChangeFrame(11U, SceneChangeRecordValue(12U), 1U));
+  auto short_record = SceneChangeRecordValue(12U).as_object();
   short_record.pop_back();
-  skipped(StatusSectionFrame(
-      "scene_changes", 5U,
-      CanonicalValue(CanonicalValue::Object{
-          {"records", CanonicalValue(CanonicalValue::Array{
-                          CanonicalValue(std::move(short_record))})}}),
-      1U));
-  skipped(StatusSectionFrame(
-      "scene_changes", 6U,
-      WithMember(SceneChangesPayload({1U}), "extra", CanonicalValue(true)), 1U));
+  unusable(StatusSceneChangeFrame(12U, CanonicalValue(std::move(short_record)), 1U));
+  unusable(StatusSceneChangeFrame(
+      13U, WithMember(SceneChangeRecordValue(13U), "extra", CanonicalValue(true)), 1U));
 
   // The four mirrored sections are unchanged and the subscription goes on.
   const auto view_after = h.mirror.Load();
@@ -647,9 +648,52 @@ TEST(ManagerStatusMirror, SceneChangesAreHandedOverNotMirrored) {
   }
   EXPECT_EQ(h.Evaluate().root, known.root);
   EXPECT_TRUE(h.Apply(StatusKeepaliveFrame(2U)).tick_advanced);
-  const auto later = h.Apply(
-      StatusSectionFrame("scene_changes", 7U, SceneChangesPayload({41U}), 2U));
-  ASSERT_TRUE(later.scene_changes.has_value());
+  const auto later = h.Apply(StatusSceneChangeFrame(41U, SceneChangeRecordValue(41U), 2U));
+  ASSERT_TRUE(later.scene_change.has_value());
+  EXPECT_EQ(RequiredMember(*later.scene_change, "record"), SceneChangeRecordValue(41U));
+
+  // A frame of the wrong shape ends the subscription as invalid: an
+  // oversized flag that disagrees with its record, sequence 0, and the
+  // retired `scene_changes` section.
+  const auto invalid = [&](const std::string &frame) {
+    EXPECT_THROW(static_cast<void>(h.Apply(frame)), ManagerStatusStreamError) << frame;
+  };
+  const auto disagreeing = content_identity::parse_canonical_json(
+      StatusSceneChangeFrame(42U, SceneChangeRecordValue(42U), 2U));
+  invalid(content_identity::canonical_json(
+      WithMember(disagreeing, "oversized", CanonicalValue(true))));
+  invalid(StatusSceneChangeFrame(0U, CanonicalValue(nullptr), 2U));
+  invalid(StatusSectionFrame("scene_changes", 1U,
+                             CanonicalValue(CanonicalValue::Object{
+                                 {"records", CanonicalValue(CanonicalValue::Array{})}}),
+                             2U));
+}
+
+TEST(ManagerStatusMirror, HistoryWatermarkIsCurrentAndItsOwnChange) {
+  Harness h;
+  static_cast<void>(h.Apply(StatusSnapshotFrame(1U)));
+  EXPECT_FALSE(h.mirror.HistoryWatermark());
+  const auto mark = [](const double sequence) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"application_start_id", CanonicalValue(std::string(kStatusFrameStart))},
+        {"last_sequence", CanonicalValue(sequence)},
+    });
+  };
+  const auto first = h.Apply(StatusSectionFrame("history", 1U, mark(2.0), 1U));
+  EXPECT_TRUE(first.history_changed);
+  EXPECT_FALSE(first.control_changed);
+  EXPECT_FALSE(first.viewer_changed);
+  EXPECT_EQ(h.mirror.HistoryWatermark(), content_identity::canonical_json(mark(2.0)));
+  const auto later = h.Apply(StatusSectionFrame("history", 2U, mark(8.0), 1U));
+  EXPECT_TRUE(later.history_changed);
+  EXPECT_EQ(h.mirror.HistoryWatermark(), content_identity::canonical_json(mark(8.0)));
+  EXPECT_FALSE(h.Apply(StatusSectionFrame("history", 3U, mark(8.0), 1U)).history_changed);
+  EXPECT_TRUE(h.mirror.MarkDisconnected());
+  EXPECT_FALSE(h.mirror.HistoryWatermark());
+  static_cast<void>(h.Apply(StatusSnapshotFrame(2U)));
+  EXPECT_FALSE(h.mirror.HistoryWatermark());
+  EXPECT_TRUE(h.Apply(StatusSectionFrame("history", 3U, mark(8.0), 2U)).history_changed);
+  EXPECT_EQ(h.mirror.HistoryWatermark(), content_identity::canonical_json(mark(8.0)));
 }
 
 TEST(ManagerStatusMirror, ViewerPoseSourcesOnlyWhileAnsweringAndBothCurrent) {
@@ -738,10 +782,8 @@ TEST(ManagerStatusMirror, ErrorAndInvalidFramesEndTheSubscriptionWithACode) {
   Harness h;
   const auto error_frame = content_identity::canonical_json(StatusEnvelope(
       "error", 0U,
-      {{"error", CanonicalValue(CanonicalValue::Object{
-                     {"code", CanonicalValue("manager_status_subscribers_full")},
-                     {"message", CanonicalValue("full")},
-                 })}}));
+      {{"error", core::ErrorCanonicalValue(
+                     core::MakeError("manager_status_subscribers_full"))}}));
   EXPECT_EQ(StreamErrorCode(h.mirror, error_frame),
             "manager_status_subscribers_full");
   // Frames before the subscription's snapshot.
@@ -1026,6 +1068,54 @@ TEST(RuntimeSnapshotAggregator, RejectsMissingNonBooleanAndUnknownCanonicalEmpty
               Strings({"manager_source_invalid"}));
     EXPECT_TRUE(RequiredMember(section, "payload").is_null());
   }
+}
+
+/// OD-641: `active.alarm_resources` is `{resource_ids}` (at most
+/// kMaximumAlarmResourceRegistry strings) or `{error}` (a typed error).
+TEST(RuntimeSnapshotAggregator, ChecksTheAlarmResourceInventoryShape) {
+  const auto with_inventory = [](CanonicalValue inventory) {
+    return ManagerSectionAfter(ManagerWithActive([&](CanonicalValue::Object &active) {
+      for (auto &[key, field] : active) {
+        if (key == "alarm_resources") field = inventory;
+      }
+    }));
+  };
+  const auto ids = [](CanonicalValue::Array values) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"resource_ids", CanonicalValue(std::move(values))}});
+  };
+  auto failure = core::MakeError("operator_alarm_resource_registry_unavailable");
+  failure.producer = "component_manager";
+  const auto error = CanonicalValue(CanonicalValue::Object{
+      {"error", core::ErrorCanonicalValue(failure)}});
+  for (const auto &valid : {ids({}), ids({CanonicalValue("robot-a.arm")}), error}) {
+    const auto section = with_inventory(valid);
+    ASSERT_TRUE(RequiredBool(section, "available"));
+    EXPECT_EQ(RequiredMember(RequiredMember(RequiredMember(section, "payload"), "active"),
+                             "alarm_resources"),
+              valid);
+  }
+  CanonicalValue::Array too_many(kMaximumAlarmResourceRegistry + 1U,
+                                 CanonicalValue("robot-a.arm"));
+  auto both = error.as_object();
+  both.emplace_back("resource_ids", CanonicalValue(CanonicalValue::Array{}));
+  for (const auto &invalid :
+       {CanonicalValue(CanonicalValue::Object{}), ids({CanonicalValue(1.0)}),
+        ids(std::move(too_many)), CanonicalValue(std::move(both)),
+        CanonicalValue(CanonicalValue::Object{{"error", CanonicalValue("text")}})}) {
+    const auto section = with_inventory(invalid);
+    EXPECT_FALSE(RequiredBool(section, "available"));
+    EXPECT_EQ(RequiredMember(section, "known_gaps"),
+              Strings({"manager_source_invalid"}));
+  }
+  // A Manager value without the inventory is not a v3 value.
+  const auto section = ManagerSectionAfter(ManagerWithActive([](CanonicalValue::Object &active) {
+    CanonicalValue::Object kept;
+    for (auto &[key, field] : active)
+      if (key != "alarm_resources") kept.emplace_back(key, std::move(field));
+    active = std::move(kept);
+  }));
+  EXPECT_FALSE(RequiredBool(section, "available"));
 }
 
 CanonicalValue DependencyRow(const std::string &component,

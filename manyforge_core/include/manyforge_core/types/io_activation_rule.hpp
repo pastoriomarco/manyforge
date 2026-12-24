@@ -2,6 +2,7 @@
 
 #include <manyforge_core/io_condition_evaluator.hpp>
 #include <manyforge_core/types/io_rule_state.hpp>
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -68,6 +69,22 @@ struct IoActivationRulePolicyBindingDTO final {
   friend bool operator==(const IoActivationRulePolicyBindingDTO&,
                          const IoActivationRulePolicyBindingDTO&) = default;
 };
+
+/// The Program keys one installed global rule reads, sorted and unique: the
+/// keys a rule waiting for its Program declares and its condition's key
+/// inputs. F6 carries them per rule (`read_keys`); F8's rule catalog carries
+/// their union (OD-650 round 4).
+[[nodiscard]] inline std::vector<std::string> GlobalRuleReadKeys(
+    const IoActivationRulePolicyBindingDTO& rule) {
+  std::vector<std::string> keys = rule.waiting_for_program_keys;
+  if (rule.condition)
+    for (const auto& input : rule.condition->inputs())
+      if (const auto* key = std::get_if<IoConditionBlackboardKeyDTO>(&input.source))
+        keys.push_back(key->name);
+  std::sort(keys.begin(), keys.end());
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  return keys;
+}
 
 /// Immutable installed catalog, owned by the same Kernel activation lifetime.
 /// Catalog generation is the actual signal service generation, not a second

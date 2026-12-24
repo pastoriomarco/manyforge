@@ -1,4 +1,5 @@
 #include <manyforge_core/configured_robot_measured_state.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <map>
 
 #include <algorithm>
@@ -10,34 +11,13 @@
 namespace manyforge::core {
 namespace {
 
-ErrorDTO unavailable(std::string reason,
-                     const std::optional<ControllableComponentId>& component = std::nullopt) {
-  ErrorDTO error{"configured_robot_measured_state_unavailable",
-                 "configured robot measured position is unavailable",
-                 {{"reason", std::move(reason)}}};
-  if (component && !component->empty()) error.details.emplace("component_id", component->value());
-  return error;
-}
+constexpr std::string_view kUnavailableCode = "configured_robot_measured_state_unavailable";
 
-ErrorDTO source_error(ErrorDTO error,
-                      const ConfiguredRobotMeasuredStateRequirement& robot,
-                      const RequiredRobotMeasuredStateSource& source,
-                      const ObservedStateSnapshotDTO* actual = nullptr,
-                      const std::int64_t now_ns = 0) {
-  const auto& query = source.descriptor.publication.query_context;
-  // These name required configuration, never inferred observed authority.
-  error.details.emplace("required_component_id", robot.component_id.value());
-  error.details.emplace("required_source_id", source.descriptor.publication.source_precedence.front().source_id);
-  error.details.emplace("required_control_binding_id", query.control_binding_id.value());
-  error.details.emplace("required_control_binding_revision", query.control_binding_revision.value());
-  error.details.emplace("required_runtime_epoch", query.runtime_epoch.value());
-  if (actual != nullptr) {
-    error.details.emplace("observed_received_timestamp_ns", std::to_string(actual->received_timestamp_ns));
-    if (actual->received_timestamp_ns >= 0 && now_ns >= actual->received_timestamp_ns) {
-      error.details.emplace("observed_age_ns", std::to_string(now_ns - actual->received_timestamp_ns));
-    }
-  }
-  return error;
+ErrorDTO unavailable(const ErrorReason reason,
+                     const std::optional<ControllableComponentId>& component = std::nullopt) {
+  link::ErrorDetailsComponentReferenceT details;
+  if (component && !component->empty()) details.component_id = component->value();
+  return MakeError(kUnavailableCode, reason, std::move(details));
 }
 
 bool matches(const ObservedStateSnapshotDTO& state,
@@ -80,12 +60,12 @@ Result<void> MeasuredStateSourceDescriptor::validate() const {
   if (query.state_authority_class != StateAuthorityClass::kMeasured ||
       query.freshness_budget_ns <= 0 || publication.source_precedence.size() != 1U ||
       publication.source_precedence.front().kind != ObservedRobotStateSourceKind::kJointState) {
-    return Result<void>::Err(unavailable("continuous_measured_joint_source_required"));
+    return Result<void>::Err(unavailable(ErrorReason::continuous_measured_joint_source_required));
   }
   const std::set<std::string> source_names(source_joint_names.begin(), source_joint_names.end());
   if (source_joint_names.size() != query.resources.size() ||
       source_names.size() != source_joint_names.size() || source_names.contains("")) {
-    return Result<void>::Err(unavailable("measured_source_coordinate_mapping_invalid"));
+    return Result<void>::Err(unavailable(ErrorReason::measured_source_coordinate_mapping_invalid));
   }
   try {
     // Reuse the existing full construction grammar, without publishing or
@@ -94,7 +74,7 @@ Result<void> MeasuredStateSourceDescriptor::validate() const {
     static_cast<void>(checked);
     return Result<void>::Ok();
   } catch (const std::exception&) {
-    return Result<void>::Err(unavailable("measured_source_descriptor_invalid"));
+    return Result<void>::Err(unavailable(ErrorReason::measured_source_descriptor_invalid));
   }
 }
 
@@ -103,14 +83,15 @@ ConfiguredRobotMeasuredStateInventory::ConfiguredRobotMeasuredStateInventory(
     : robots_(std::move(robots)) {
   std::set<ControllableComponentId> components;
   for (const auto& robot : robots_) {
+    const auto at = "robots[" + std::to_string(&robot - robots_.data()) + "]";
     if (robot.component_id.empty() || !components.insert(robot.component_id).second ||
         robot.required_resources.empty()) {
-      throw std::invalid_argument("measured robot inventory has invalid membership");
+      throw ProblemError(at, ProblemKind::invalid_value);
     }
     const std::set<ResourceId> required(robot.required_resources.begin(), robot.required_resources.end());
     if (std::any_of(required.begin(), required.end(), [](const auto& resource) { return resource.empty(); }) ||
         required.size() != robot.required_resources.size()) {
-      throw std::invalid_argument("measured robot inventory has invalid geometry resources");
+      throw ProblemError(at + ".required_resources", ProblemKind::invalid_value);
     }
     std::map<ResourceId, const RuntimeResourceBindingDTO*> geometry;
     if (!robot.geometry_coordinates.empty()) {
@@ -122,31 +103,31 @@ ConfiguredRobotMeasuredStateInventory::ConfiguredRobotMeasuredStateInventory(
             !coordinate.source_joint_name || coordinate.source_joint_name->empty() ||
             (coordinate.coordinate_kind != CoordinateKind::kAngular &&
              coordinate.coordinate_kind != CoordinateKind::kLinear)) {
-          throw std::invalid_argument("measured robot inventory has invalid geometry coordinates");
+          throw ProblemError(at + ".geometry_coordinates", ProblemKind::invalid_value);
         }
       }
       if (geometry.size() != required.size()) {
-        throw std::invalid_argument("measured robot inventory has incomplete geometry coordinates");
+        throw ProblemError(at + ".geometry_coordinates", ProblemKind::incomplete);
       }
     }
     std::set<ResourceId> covered;
     for (const auto& source : robot.sources) {
       if (!source.descriptor.validate().ok() ||
           source.descriptor.publication.query_context.controllable_component_id != robot.component_id) {
-        throw std::invalid_argument("measured source does not name its configured robot");
+        throw ProblemError(at + ".sources", ProblemKind::mismatch);
       }
       const auto& query = source.descriptor.publication.query_context;
       for (std::size_t index = 0; index < query.resources.size(); ++index) {
         const auto& resource = query.resources[index];
         if (!required.contains(resource) || !covered.insert(resource).second) {
-          throw std::invalid_argument("measured robot sources overlap or exceed geometry resources");
+          throw ProblemError(at + ".sources", ProblemKind::invalid_value);
         }
         if (!geometry.empty()) {
           const auto& coordinate = *geometry.at(resource);
           if (coordinate.compiled_resource_name != query.joint_names[index] ||
               coordinate.coordinate_kind != query.coordinate_kinds[index] ||
               *coordinate.source_joint_name != source.descriptor.source_joint_names[index]) {
-            throw std::invalid_argument("measured source differs from verified geometry coordinates");
+            throw ProblemError(at + ".sources", ProblemKind::mismatch);
           }
         }
       }
@@ -165,31 +146,25 @@ Result<RobotMeasuredStateCapture> ConfiguredRobotMeasuredStateInventory::ReadReq
   observed.sources.reserve(sources.size());
   std::set<ResourceId> covered;
   for (const auto& source : sources) {
-    if (!source.reader) return RobotResult::Err(source_error(
-        unavailable("measured_source_missing", robot.component_id), robot, source));
+    if (!source.reader) return RobotResult::Err(unavailable(ErrorReason::measured_source_missing, robot.component_id));
     try {
       auto sample = source.reader->current_state(source.descriptor.publication.query_context, now_ns);
-      if (!sample.ok()) return RobotResult::Err(source_error(sample.error(), robot, source));
+      if (!sample.ok()) return RobotResult::Err(sample.error());
       if (!matches(sample.value(), source.descriptor)) {
-        return RobotResult::Err(source_error(
-            unavailable("measured_source_identity_mismatch", robot.component_id),
-            robot, source, &sample.value(), now_ns));
+        return RobotResult::Err(unavailable(ErrorReason::measured_source_identity_mismatch, robot.component_id));
       }
       auto valid = validate_observed_state_snapshot(sample.value(), now_ns);
       if (!valid.ok()) {
-        auto error = valid.error();
-        error.details.emplace("component_id", robot.component_id.value());
-        return RobotResult::Err(source_error(std::move(error), robot, source, &sample.value(), now_ns));
+        return RobotResult::Err(valid.error());
       }
       covered.insert(sample.value().resources.begin(), sample.value().resources.end());
       observed.sources.push_back(std::move(sample.value()));
     } catch (const std::exception&) {
-      return RobotResult::Err(source_error(
-          unavailable("measured_source_read_failed", robot.component_id), robot, source));
+      return RobotResult::Err(unavailable(ErrorReason::measured_source_read_failed, robot.component_id));
     }
   }
   if (covered != std::set<ResourceId>(robot.required_resources.begin(), robot.required_resources.end())) {
-    return RobotResult::Err(unavailable("measured_geometry_coordinates_missing", robot.component_id));
+    return RobotResult::Err(unavailable(ErrorReason::measured_geometry_coordinates_missing, robot.component_id));
   }
   return RobotResult::Ok(std::move(observed));
 }
@@ -197,7 +172,7 @@ Result<RobotMeasuredStateCapture> ConfiguredRobotMeasuredStateInventory::ReadReq
 Result<ConfiguredRobotMeasuredStateCapture> ConfiguredRobotMeasuredStateInventory::Read(
     const std::int64_t now_ns) const {
   using CaptureResult = Result<ConfiguredRobotMeasuredStateCapture>;
-  if (now_ns < 0) return CaptureResult::Err(unavailable("receiver_time_invalid"));
+  if (now_ns < 0) return CaptureResult::Err(unavailable(ErrorReason::receiver_time_invalid));
   ConfiguredRobotMeasuredStateCapture capture{now_ns, {}};
   capture.robots.reserve(robots_.size());
   for (const auto& robot : robots_) {
@@ -211,12 +186,12 @@ Result<ConfiguredRobotMeasuredStateCapture> ConfiguredRobotMeasuredStateInventor
 Result<RobotMeasuredStateCapture> ConfiguredRobotMeasuredStateInventory::ReadComponent(
     const RobotMeasuredStateSourceView& source_view, const std::int64_t now_ns) const {
   using RobotResult = Result<RobotMeasuredStateCapture>;
-  if (now_ns < 0) return RobotResult::Err(unavailable("receiver_time_invalid"));
+  if (now_ns < 0) return RobotResult::Err(unavailable(ErrorReason::receiver_time_invalid));
   const auto robot = std::find_if(robots_.begin(), robots_.end(), [&](const auto& requirement) {
     return requirement.component_id == source_view.component_id;
   });
   if (robot == robots_.end()) {
-    return RobotResult::Err(unavailable("configured_robot_missing", source_view.component_id));
+    return RobotResult::Err(unavailable(ErrorReason::configured_robot_missing, source_view.component_id));
   }
   // Static rows were qualified by construction. An explicit route-source
   // view must satisfy the same construction grammar before any provider read.
@@ -239,19 +214,19 @@ Result<RobotMeasuredStateCapture> ConfiguredRobotMeasuredStateInventory::ReadCom
   }
   std::set<ResourceId> covered;
   if (source_view.sources.size() > required.size()) {
-    return RobotResult::Err(unavailable("measured_source_view_invalid", robot->component_id));
+    return RobotResult::Err(unavailable(ErrorReason::measured_source_view_invalid, robot->component_id));
   }
   for (const auto& source : source_view.sources) {
     if (!source.descriptor.validate().ok() ||
         source.descriptor.publication.query_context.controllable_component_id !=
             robot->component_id) {
-      return RobotResult::Err(unavailable("measured_source_view_invalid", robot->component_id));
+      return RobotResult::Err(unavailable(ErrorReason::measured_source_view_invalid, robot->component_id));
     }
     const auto& query = source.descriptor.publication.query_context;
     for (std::size_t index = 0; index < query.resources.size(); ++index) {
       const auto& resource = query.resources[index];
       if (!required.contains(resource) || !covered.insert(resource).second) {
-        return RobotResult::Err(unavailable("measured_source_view_invalid", robot->component_id));
+        return RobotResult::Err(unavailable(ErrorReason::measured_source_view_invalid, robot->component_id));
       }
       const auto coordinate = coordinates.find(resource);
       const auto physical = std::find_if(robot->geometry_coordinates.begin(),
@@ -261,7 +236,7 @@ Result<RobotMeasuredStateCapture> ConfiguredRobotMeasuredStateInventory::ReadCom
           coordinate->second.second != query.coordinate_kinds[index] ||
           (physical != robot->geometry_coordinates.end() &&
            *physical->source_joint_name != source.descriptor.source_joint_names[index])) {
-        return RobotResult::Err(unavailable("measured_source_view_geometry_mismatch",
+        return RobotResult::Err(unavailable(ErrorReason::measured_source_view_geometry_mismatch,
                                            robot->component_id));
       }
     }

@@ -113,13 +113,10 @@ Value Intent(Array components, Array links = {}, Array streams = {}) {
     policies.emplace_back("scene_pose_sources", Value(std::move(links)));
   if (!streams.empty())
     policies.emplace_back("component_streams", Value(std::move(streams)));
-  return Value(Object{{"api_version", Value("manyforge.deployment_intent.v3")},
+  return Value(Object{{"api_version", Value("manyforge.deployment_intent.v4")},
       {"collision_rules",
        Value(Array{Value(Object{{"clearance_m", Value(0.001)},
                    {"rule_id", Value("everything")}})})},
-                      {"compatibility", Value(Object{
-                          {"provides", Value(Array{})},
-                          {"tags", Value(Array{})}})},
                       {"attachments", Value(Array{})},
                       {"components", Value(std::move(components))},
                       {"policies", Value(std::move(policies))}});
@@ -134,11 +131,17 @@ detail::PreparedActivationMaterialization Materialize(const Value &authored) {
       root, {}, intent, c::CellId("authored_pose_cell"), profiles, false);
 }
 
+/// The refusal's typed identity: the code, else its reason token, else the
+/// problem's path (OD-516 (3.1)): tests assert the identity, never text.
 std::string Refusal(const Value &authored) {
   try {
     (void)Materialize(authored);
-  } catch (const std::exception &error) {
-    return error.what();
+  } catch (const c::TypedError &error) {
+    if (error.error().reason)
+      return manyforge::link::EnumNameErrorReason(*error.error().reason);
+    return error.code();
+  } catch (const c::ProblemError &error) {
+    return error.problem().path;
   }
   return {};
 }
@@ -344,9 +347,8 @@ TEST(ActivationPoseSource, Detection3dLinkExpandsWithTheComponentTopic) {
 }
 
 TEST(ActivationPoseSource, InvalidLinksAndComponentsAreRefused) {
-  const auto refused = [](const Value &authored, std::string_view reason) {
-    const auto message = Refusal(authored);
-    EXPECT_NE(message.find(reason), std::string::npos) << message;
+  const auto refused = [](const Value &authored, std::string_view identity) {
+    EXPECT_EQ(Refusal(authored), identity);
   };
   const auto simulated = [](bool relative = false) {
     return Array{PoseSource("scene_objects",
@@ -357,26 +359,26 @@ TEST(ActivationPoseSource, InvalidLinksAndComponentsAreRefused) {
         PoseSource("scene_objects", Object{{"detection3d", Detection()}})};
   };
   refused(Intent(simulated(), Array{EntityLink("box", "continuous", "other")}),
-          "scene_pose_source_unknown_component");
+          "policies.scene_pose_sources.source_id");
   refused(Intent(detected(), Array{EntityLink("box", "continuous")}),
-          "scene_pose_source_mode_missing");
+          "simulation");
   refused(Intent(simulated(), Array{DetectionLink("part", "continuous")}),
-          "scene_pose_source_mode_missing");
+          "detection3d");
   refused(Intent(Array{PoseSource("scene_objects",
                                   Object{{"robot_overlay", Overlay()}})}),
-          "scene_pose_source_mode_missing");
+          "simulation");
   refused(Intent(simulated(false),
                  Array{EntityLink("box", "continuous_relative_to_attached")}),
-          "scene_pose_source_relative_reference_missing");
+          "simulation.relative_references");
   // A legacy source-wide reference cannot be mapped without a gripper target.
   refused(Intent(simulated(true), Array{EntityLink("box", "continuous")}),
-          "scene_pose_source_relative_references_required");
+          "simulation.relative_reference");
   refused(Intent(detected(),
                  Array{DetectionLink("part", "continuous_relative_to_attached")}),
-          "scene_pose_source_relative_requires_simulation");
+          "policies.scene_pose_sources.apply_policy");
   refused(Intent(simulated(), Array{EntityLink("box", "continuous"),
                                     EntityLink("box", "observe_only")}),
-          "scene_pose_source_duplicate_object");
+          "policies.scene_pose_sources[1].scene_resource_id");
   // The existing expanded-row checks still apply after the join.
   refused(Intent(simulated(), Array{EntityLink("Box", "continuous")}),
           "pose_source_binding_id_invalid");
@@ -398,6 +400,6 @@ TEST(ActivationPoseSource, InvalidLinksAndComponentsAreRefused) {
       value = Value("io_device_v0");
   EXPECT_THROW((void)detail::parse_activation_deployment_intent(
                    Intent(Array{Value(std::move(object))}), {}),
-               std::invalid_argument);
+               c::ProblemError);
 }
 } // namespace

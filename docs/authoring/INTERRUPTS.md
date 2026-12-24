@@ -214,7 +214,8 @@ configured as interrupt rules and do not appear in `interrupt_state.*`:
   robot's measured position stops arriving or becomes too old (for example
   after a robot controller fault). That Stop is reported as **Robot position
   feedback lost** (`runtime_monitor_observation_lost`), not as a collision; it
-  is otherwise handled like a runtime collision Stop.
+  the same Stop path contains the motion. Automatic retry requires an
+  eligible result for that specific move. See [Collision retries](../operations/STOP_PROFILES.md#automatic-retry-after-a-collision-stop).
 - **Component faults:** when a robot or I/O device faults, or its own stream
   goes stale, the component shows `fault`. An enabled I/O device whose ROS
   inputs lose every sender faults too; with an `inputs` budget, so does one
@@ -272,6 +273,11 @@ arrive before a detach commits, and the parallel branch is scheduled by the
 Program; this pattern does not guarantee an immediate payload update or stop
 motion. Automatic grasp-loss detach also updates the controller payload after
 commit. See [TCPs](TCPS.md#attach-to-the-active-tcp).
+
+To ask later whether the part is still carried, and by which gripper, use a
+**Check object** node (Scene) with **carried** ticked and the gripper as
+target. It reads the Scene once when it runs; it is not an event and does not
+wait.
 
 The Runner's key mirror is event-driven; it writes `true` for the loss and
 does not write `false`. Reset the key explicitly with a **Set value** node
@@ -360,6 +366,32 @@ during the current Run.
 Stop, a lost source, or an operator Stop, Stop all, Halt or Cell Stop that
 also covers the robot keeps the operation held for the operator. A Stop requested through the public Stop API is always an
 operator Stop.
+
+### React and continue after a trip
+
+Use the `tray_full` rule above with `after_stop: fail_node` and the motion's
+default recovery policy. Keep the parallel branch that resets the counter
+when the tray is swapped. Wrap the loader move like this.
+
+```text
+Retry (2 attempts)
+└ Fallback
+  ├ Move to joint target  load_position
+  └ Sequence
+    ├ Wait for value  interrupt_state.tray_full == clear
+    └ Check condition (false)
+```
+
+If the tray fills during the move, History records the motion as failed.
+The Fallback waits for the rule to clear. **Check condition (false)** then
+fails the branch so Retry runs the move again. The robot plans a fresh path
+from its stopped position to the same target. A successful move skips the
+reaction and the Program continues.
+
+Two attempts allow the original move and one retry. Any failure of the move
+enters this Fallback and counts toward the limit. If both attempts fail,
+Retry returns failure after the reaction. Wrap each motion that may be
+interrupted this way.
 
 ### Holding a failed node for the operator
 
@@ -527,6 +559,10 @@ A condition compares values. Each comparison reads one of these:
   (section 6). These never need `initial:`, because the system defines their
   start value. A global rule cannot read `interrupt_state.*` keys (section 4);
   node rules can, but may miss a very short trip of that rule (section 6).
+- **An I/O anomaly counter**: `io_anomaly.<component_id>.<anomaly>` (an
+  `int64`, see [I/O in ManyForge](../reference/IO_ARCHITECTURE.md#anomaly-keys)).
+  Node and global rules read it from the device itself, with no round trip
+  through the Program.
 
 Program parameters cannot be read by a condition. They never change during a
 run.
@@ -652,6 +688,29 @@ stops first and the line starts from rest:
 - When both moves watch the same signal, the robot stops either way; whether
   the earlier or the new rule acts depends on whether the signal comes before
   or after the switch.
+
+**Blending a Move until signal.** A Move until signal may carry a blend zone
+(`blend_zone_m`, see [Blending between
+moves](MOTION_DEFAULTS.md#6-blending-between-moves)), and a move may blend
+into a Move until signal. The joined path is a take-over as above, at the
+point where the controller accepts the joined path (the hand-over):
+
+- The first move's rule watches until the hand-over and the next move's rule
+  from then on. The two may watch the same signal or different ones; with the
+  same signal the watch is continuous.
+- A trip before the hand-over stops the robot with the first move's
+  `stop_mode`; the first node ends `signal_trip` and the next move does not
+  start.
+- Without a trip, the first node ends `no_signal_trip` at the hand-over and
+  the Program continues to the next move without stopping. A later trip
+  belongs to the next move.
+- The zone takes effect only when an end without a trip continues to the next
+  move: `on_no_signal` is `success` (the default) and `stop_pose_key` is
+  omitted (the robot does not stop, so there is no stop pose). Probe search
+  never blends. The property editor notes a zone that cannot take effect.
+- On the Mock lane, a blended-into Move until signal starts its
+  `mock_simulation` script when it is prepared to take over, while the first
+  move still runs.
 
 In the Composer node editor, **When the signal trips** sets these fields in
 one Draft edit:
@@ -838,8 +897,15 @@ name in the tree.
 | `preempted` | Another motion took over the robot during this move |
 | `superseded` | Another motion took over the robot before this move was sent |
 | `refused_by_priority` | The move was refused: a higher-priority motion holds the robot |
+| `stopped_by_earlier_failure` | The move was stopped because an earlier node's failure arrived while it ran; the failure belongs to that earlier node, not to this move |
 | `signal_trip` | Move until signal / Probe search only: the condition tripped |
 | `no_signal_trip` | Move until signal / Probe search only: the move ended without a trip |
+
+When a competing move arrives while the controller is deciding whether to
+accept a blend, ManyForge can admit the request before choosing which move
+it competes with. On acceptance, compare its priority with the second
+move. On rejection, compare it with the first. Admission alone does not
+mean the competing move took over. See [Motion defaults](MOTION_DEFAULTS.md).
 
 A Follow Cartesian path cannot take over a robot that is still moving (it
 starts at its first waypoint). Such a take-over is refused before anything is

@@ -6,16 +6,22 @@
 
 #include "execution_host_config.hpp"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <functional>
 #include <iostream>
 #include <limits>
 #include <manyforge_core/execution_interrupt_support.hpp>
 #include <manyforge_core/io_signal_descriptor.hpp>
 #include <manyforge_core/io_signal_ingress.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/runtime_participant_binding.hpp>
 #include <manyforge_core/time/ischeduler.hpp>
 #include <manyforge_core/types/component_lifecycle.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
+#include <manyforge_ros2_control_execution/signal_recorder.hpp>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -52,16 +58,21 @@ public:
          std::size_t compiled_blackboard_key_capacity = 0U,
          std::vector<deployment::RetainedIoSignalConfiguration> system_rows =
              {},
-         std::vector<deployment::RetainedIoSignalConfiguration> adapter_rows = {}) {
+         std::vector<deployment::RetainedIoSignalConfiguration> adapter_rows = {},
+         std::shared_ptr<ros2_control_execution::SignalRecorder> signal_recorder = {},
+         const std::map<core::IoSignalId, double> &rates = {}) {
     Require(clock && scheduler &&
                 (!sources.empty() || !system_rows.empty() || !adapter_rows.empty() ||
                  compiled_blackboard_key_capacity > 0U),
-            "I/O installation has no compiled source/time authority");
+            "io_signal_runtime.installation", core::ProblemKind::missing);
     // A robot controller's I/O member signals (profile
     // `component_adapter`): one in-process source per signal
     // (`<member>.<signal>`), fed by the family's I/O update sink; no driver.
     // Mock outputs (`mock_output`) are in-process sources too: each accepted
-    // write is published back as their sample.
+    // write is published back as their sample. So are GPIO outputs linked to
+    // their state interface (`ros2_control_gpio` with `state`): their I/O
+    // write model's read-back is published through `PublishAdapterUpdates`
+    // (OD-497 (32) B7).
     std::map<core::InterruptSourceId,
              std::vector<deployment::RetainedIoSignalConfiguration>>
         adapter_sources;
@@ -69,14 +80,15 @@ public:
       // An output row has no ingress queue: its source holds its latest
       // sample only.
       Require((row.provider.profile == deployment::kComponentAdapterIoProfile ||
-               (row.provider.profile == "mock_output" &&
+               ((row.provider.profile == "mock_output" ||
+                 (row.provider.profile == "ros2_control_gpio" && row.provider.state)) &&
                 row.descriptor.direction == core::IoSignalDirection::kOutput)) &&
                   !sources.contains(row.descriptor.source_id),
-              "adapter signal source is not one exact in-process source");
+              "io_signal_runtime.adapter_source", core::ProblemKind::mismatch);
       auto &rows = adapter_sources[row.descriptor.source_id];
       Require(rows.empty() || rows.front().descriptor.signal_id.controllable_component_id ==
                                   row.descriptor.signal_id.controllable_component_id,
-              "adapter signal source spans several components");
+              "io_signal_runtime.adapter_source.component", core::ProblemKind::mismatch);
       rows.push_back(row);
     }
     // Compiled system signals: one in-process source with no driver or
@@ -87,11 +99,11 @@ public:
                   row.provider.ingress_depth > 0U &&
                   (!system_source || *system_source == row.descriptor.source_id) &&
                   !sources.contains(row.descriptor.source_id),
-              "system signal source is not one exact in-process source");
+              "io_signal_runtime.system_source", core::ProblemKind::mismatch);
       system_source = row.descriptor.source_id;
     }
     Require(sources.size() < std::numeric_limits<std::size_t>::max(),
-            "I/O source capacity arithmetic overflow");
+            "io_signal_runtime.source_capacity", core::ProblemKind::too_large);
     core::IoSignalLimitsDTO limits{
         sources.size() + adapter_sources.size() + (system_source ? 1U : 0U) +
             (compiled_blackboard_key_capacity > 0U ? 1U : 0U),
@@ -99,25 +111,20 @@ public:
         compiled_blackboard_key_capacity > 0U ? 64U : 0U,
         core::kMaxProgramTreeNodes,
         kMaximumIdentityBytes,
-        core::kMaxLifecycleErrorCodeBytes +
-            core::kMaxLifecycleErrorMessageBytes +
-            core::kMaxLifecycleErrorDetails *
-                (core::kMaxLifecycleErrorDetailKeyBytes +
-                 core::kMaxLifecycleErrorDetailValueBytes),
         {}};
     core::IoSignalCatalogDTO catalog{generation, {}, {}};
     std::size_t drain_budget{};
     for (const auto &[source, input] : sources) {
       Require(!input.rows.empty() && input.driver &&
                   input.installation_occurrence == input.driver->runtime_unit_epoch(),
-              "I/O source has no exact actual driver occurrence");
+              "io_signal_runtime.source_driver_occurrence", core::ProblemKind::missing);
       const auto depth = input.rows.front().provider.ingress_depth;
       if (input.rows.front().provider.profile == "mock")
         catalog.authoritative_synthetic_sources.push_back(source);
       Require(depth > 0U && depth < std::numeric_limits<std::size_t>::max() &&
                   drain_budget <=
                       std::numeric_limits<std::size_t>::max() - depth - 1U,
-              "I/O source capacity arithmetic overflow");
+              "io_signal_runtime.source_capacity", core::ProblemKind::too_large);
       drain_budget +=
           depth + 1U; // Retained acquisition queue and its loss barrier.
       limits.records_per_source = std::max(limits.records_per_source, depth);
@@ -136,7 +143,7 @@ public:
     }
     for (const auto &[source, rows] : adapter_sources) {
       Require(!system_source || *system_source != source,
-              "adapter signal source repeats the system source");
+              "io_signal_runtime.adapter_source", core::ProblemKind::duplicate);
       const auto depth = std::max<std::size_t>(rows.front().provider.ingress_depth, 1U);
       drain_budget += depth + 1U;
       limits.records_per_source = std::max(limits.records_per_source, depth);
@@ -146,7 +153,7 @@ public:
     }
     Require(catalog.signals.size() <= std::numeric_limits<std::size_t>::max() -
                                           compiled_blackboard_key_capacity,
-            "I/O key capacity arithmetic overflow");
+            "io_signal_runtime.key_capacity", core::ProblemKind::too_large);
     // Each core-held `<output>.changed_outside` signal has its own core
     // source and counts against both bounds.
     const auto changed_outside = static_cast<std::size_t>(
@@ -155,9 +162,10 @@ public:
     limits.maximum_sources += changed_outside;
     limits.maximum_signals =
         catalog.signals.size() + changed_outside + compiled_blackboard_key_capacity;
+    auto io_recording = MakeIoRecording(std::move(signal_recorder), catalog.signals, limits, rates);
     auto made =
         core::IoSignalSubsystem::Create(std::move(catalog), limits, *clock);
-    Require(made.ok(), "sealed I/O signal catalog cannot be installed");
+    Require(made.ok(), "io_signal_runtime.catalog", core::ProblemKind::invalid_value);
     auto signals =
         std::shared_ptr<core::IoSignalSubsystem>(std::move(made.value()));
     auto result = std::shared_ptr<HostIoSignalRuntime>(
@@ -165,7 +173,7 @@ public:
                                 drain_budget, generation));
     for (const auto &[source, input] : sources) {
       Require(input.installation_occurrence.has_value(),
-              "I/O source has no actual runtime occurrence");
+              "io_signal_runtime.source_occurrence", core::ProblemKind::missing);
       const auto incarnation =
           core::IoSourceIncarnation(content_identity::framed_sha256(
               "manyforge.host-io-source", "manyforge.host-io-source.v2",
@@ -179,7 +187,7 @@ public:
                    CanonicalValue(input.installation_occurrence->runtime_epoch
                                       .value())}})));
       Require(signals->InstallSource(source, incarnation, std::nullopt).ok(),
-              "sealed I/O source incarnation cannot be installed");
+              "io_signal_runtime.source_incarnation", core::ProblemKind::invalid_value);
       result->incarnations_.emplace(source, incarnation);
     }
     std::optional<core::IoSourceIncarnation> system_incarnation;
@@ -193,7 +201,7 @@ public:
       Require(signals->InstallSource(*system_source, *system_incarnation,
                                      std::nullopt)
                   .ok(),
-              "system signal source incarnation cannot be installed");
+              "io_signal_runtime.system_source_incarnation", core::ProblemKind::invalid_value);
       result->incarnations_.emplace(*system_source, *system_incarnation);
     }
     for (const auto &[source, rows] : adapter_sources) {
@@ -204,19 +212,25 @@ public:
                   {"generation", CanonicalValue(std::to_string(generation))},
                   {"source_id", CanonicalValue(source.value())}})));
       Require(signals->InstallSource(source, incarnation, std::nullopt).ok(),
-              "adapter signal source incarnation cannot be installed");
+              "io_signal_runtime.adapter_source_incarnation", core::ProblemKind::invalid_value);
       result->incarnations_.emplace(source, incarnation);
       result->adapter_sources_.emplace(source, AdapterSource{source, incarnation, 0U});
-      for (const auto &row : rows)
-        result->adapter_signal_sources_.emplace(row.descriptor.signal_id, source);
+      for (const auto &row : rows) {
+        const auto &signal = row.descriptor.signal_id;
+        result->adapter_signal_sources_.emplace(signal, source);
+        if (row.descriptor.direction == core::IoSignalDirection::kInput)
+          Require(result->input_profiles_.emplace(signal, row.provider.profile).second,
+                  "io_signal_runtime.input_signal", core::ProblemKind::duplicate);
+      }
     }
     std::shared_ptr<IngressWake> wake;
     if (!sources.empty() || system_source || !adapter_sources.empty()) {
       auto ingress = core::IoSignalIngress::Create(signals);
-      Require(ingress.ok(), "sealed I/O ingress cannot be installed");
+      Require(ingress.ok(), "io_signal_runtime.ingress", core::ProblemKind::invalid_value);
       result->ingress_ =
           std::shared_ptr<core::IoSignalIngress>(std::move(ingress.value()));
-      wake = std::make_shared<IngressWake>(result->ingress_, result);
+      wake = std::make_shared<IngressWake>(result->ingress_, result,
+                                           std::move(io_recording));
       result->adapter_ingress_ = wake;
     }
     if (system_source) {
@@ -227,14 +241,14 @@ public:
       }
       auto provider =
           MockBooleanInputProvider::Create(wake, *result->clock_, std::move(source));
-      Require(provider.ok(), "system signal source cannot be created");
+      Require(provider.ok(), "io_signal_runtime.system_source", core::ProblemKind::invalid_value);
       result->system_provider_ = std::move(provider.value());
     }
     for (const auto &[source, input] : sources) {
       const auto &incarnation = result->incarnations_.at(source);
       const auto actual = input.driver->runtime_unit_epoch();
       Require(input.installation_occurrence == actual,
-              "I/O source does not name its actual driver occurrence");
+              "io_signal_runtime.source_driver_occurrence", core::ProblemKind::mismatch);
       auto [entry, inserted] = result->driver_inputs_.try_emplace(input.driver);
       if (inserted) result->drivers_.push_back(input.driver);
       entry->second.push_back({input.rows, input.node, wake, incarnation,
@@ -243,7 +257,7 @@ public:
         const auto signal = row.descriptor.signal_id;
         Require(result->input_profiles_.emplace(signal, row.provider.profile)
                     .second,
-                "I/O input repeats an installed signal");
+                "io_signal_runtime.input_signal", core::ProblemKind::duplicate);
         if (row.provider.profile == "mock")
           result->mock_inputs_.emplace(
               signal, MockInput{row.provider.ingress_depth, input.driver});
@@ -268,17 +282,18 @@ public:
   void AddMockOutput(std::shared_ptr<MockBooleanOutputProvider> output,
                      const core::IoSignalId &signal) {
     Require(!started_ && output && adapter_signal_sources_.contains(signal),
-            "Mock output has no installed in-process source");
+            "io_signal_runtime.mock_output_source", core::ProblemKind::missing);
     MockEchoChannel &channel = MockChannel(std::move(output));
     channel.written.push_back(signal);
   }
   void AddMockEcho(std::shared_ptr<MockBooleanOutputProvider> output,
                    const core::IoSignalId &signal, core::Duration delay) {
     Require(!started_ && output && mock_inputs_.contains(signal) && delay >= 0,
-            "Mock echo has no exact configured input/output");
+            "io_signal_runtime.mock_echo", core::ProblemKind::missing);
     for (const auto &channel : mock_echoes_)
       for (const auto &target : channel.targets)
-        Require(target.signal != signal, "Mock input repeats an echo source");
+        Require(target.signal != signal, "io_signal_runtime.mock_echo_source",
+                core::ProblemKind::duplicate);
     MockChannel(std::move(output)).targets.push_back({signal, delay, 0U, {}});
   }
   std::function<void()>
@@ -315,7 +330,7 @@ public:
       const auto self = weak.lock();
       if (!self)
         return core::Result<void>::Err(
-            {"invalid_state_transition", "Input lifecycle owner expired", {}});
+            core::MakeError("invalid_state_transition"));
       // Invoked by the driver record after it released its delivery lock.
       // Drain eligible prior evidence before declaring planned cessation,
       // without a Kernel callback.
@@ -361,13 +376,13 @@ public:
                               baseline.signals.end());
       std::sort(actual_signals.begin(), actual_signals.end());
       if (actual_signals != expected_signals)
-        return core::Result<void>::Err(
-            {"io_source_unavailable",
-             "Geometric contact source has no initial acquisition", {}});
+        return core::Result<void>::Err(core::MakeError(
+            "io_source_unavailable",
+            core::ErrorReason::initial_acquisition_not_enqueued));
       const auto self = weak.lock();
       if (!self)
         return core::Result<void>::Err(
-            {"invalid_state_transition", "I/O acquisition owner expired", {}});
+            core::MakeError("invalid_state_transition"));
       const auto drained = self->DrainPending();
       if (!drained.ok())
         return core::Result<void>::Err(drained.error());
@@ -395,16 +410,15 @@ public:
                 observed.value().availability ==
                     core::IoSignalAvailability::kUnavailable));
           if (!current)
-            return core::Result<void>::Err(
-                {"io_source_unavailable",
-                 "Geometric contact source has no initial acquisition",
-                 {{"signal_name", signal.name}}});
+            return core::Result<void>::Err(core::MakeError(
+                "io_source_unavailable",
+                core::ErrorReason::initial_acquisition_not_enqueued));
         }
       return core::Result<void>::Ok();
     };
   }
   core::Result<core::IoIngressDrainResultDTO> DrainPending() {
-    Require(ingress_ != nullptr, "I/O runtime has no input ingress");
+    Require(ingress_ != nullptr, "io_signal_runtime.ingress", core::ProblemKind::missing);
     auto drained = ingress_->Drain(drain_budget_);
     RequestRuleEvidenceProcessing();
     return drained;
@@ -417,7 +431,7 @@ public:
                                 InputLifecycleProcessor input_lifecycle = {}) {
     std::lock_guard lock(mutex_);
     Require(processor && !rule_evidence_processor_,
-            "I/O rule evidence processor has no unique actual owner");
+            "io_signal_runtime.rule_evidence_processor", core::ProblemKind::duplicate);
     rule_evidence_processor_ = std::move(processor);
     input_lifecycle_processor_ = std::move(input_lifecycle);
   }
@@ -448,6 +462,15 @@ public:
   core::Result<core::IoSignalObservationDTO>
   ReadSignal(const core::IoSignalId &signal) const override {
     return signals_->ReadSignal(signal);
+  }
+  /// OD-651: a blend arm's confirm items, bound at the arm and read once
+  /// at B's send (the subsystem's one lock; no allocation).
+  core::Result<std::shared_ptr<core::IoConfirmBinding>>
+  BindConfirm(std::span<const core::IoConfirmItemDTO> items) override {
+    return signals_->BindConfirm(items);
+  }
+  [[nodiscard]] std::size_t ReadConfirm(core::IoConfirmBinding &binding) noexcept override {
+    return signals_->ReadConfirm(binding);
   }
   core::Result<core::IoWatchResultDTO>
   ReadWatch(const core::IoWatchRegistrationDTO &token) const override {
@@ -504,8 +527,9 @@ public:
     if (std::holds_alternative<core::IoActivationRuleScopeDTO>(request.scope)) {
       if (request.search_expectation)
         return core::Result<core::IoRuleRegistrationDTO>::Err(
-            {"invalid_request", "A global guard cannot request a Mock search answer",
-             {{"reason", "io_global_rule_search_expectation_invalid"}}});
+            core::MakeError(
+                "invalid_request",
+                core::ErrorReason::io_global_rule_search_expectation_invalid));
       return signals_->ArmRule(request);
     }
     const auto armed = signals_->ArmRule(request);
@@ -545,13 +569,11 @@ public:
     // state lock, so the entry inserted below stays this start's own.
     const auto key = SimulationKey(request.scope);
     if (request.scope.node_start_index == 0U)
-      return Reply::Err(SimulationError("mock_simulation_invalid",
-                                        "Invalid node simulation shape"));
+      return Reply::Err(core::MakeError("mock_simulation_invalid"));
     {
       std::lock_guard lock(mutex_);
       if (!active_)
-        return Reply::Err(SimulationError("io_signal_service_unavailable",
-                                          "I/O runtime is retired"));
+        return Reply::Err(core::MakeError("io_signal_service_unavailable"));
       const auto previous = node_simulations_.find(key);
       if (previous != node_simulations_.end()) {
         // The original result is historical start evidence, not a current
@@ -564,8 +586,7 @@ public:
         const auto &old_scope = SimulationScope(previous->second);
         if (!started && old_scope == request.scope)
           return Reply::Err(
-              SimulationError("mock_simulation_ended",
-                              "Node attempt already ended before its start"));
+              core::MakeError("mock_simulation_ended"));
         auto expected = old_scope;
         expected.node = request.scope.node;
         expected.node_start_index = request.scope.node_start_index;
@@ -573,8 +594,7 @@ public:
             request.scope.node.node_attempt_id ==
                 old_scope.node.node_attempt_id ||
             expected != request.scope)
-          return Reply::Err(SimulationError(
-              "mock_simulation_stale", "Node start is stale or conflicting"));
+          return Reply::Err(core::MakeError("mock_simulation_stale"));
       } else {
         const auto in_run =
             std::count_if(node_simulations_.begin(), node_simulations_.end(),
@@ -582,33 +602,28 @@ public:
                             return row.first.first == key.first;
                           });
         if (static_cast<std::size_t>(in_run) >= maximum_node_entries)
-          return Reply::Err(SimulationError("mock_simulation_invalid",
-                                            "Captured node capacity exceeded"));
+          return Reply::Err(core::MakeError("mock_simulation_invalid"));
       }
     }
 
     if (maximum_node_entries == 0U || resolved.size() != request.signals.size())
-      return Reply::Err(SimulationError(
-          "mock_simulation_invalid", "Invalid resolved node simulation shape"));
+      return Reply::Err(core::MakeError("mock_simulation_invalid"));
     bool node_paused;
     {
       std::lock_guard lock(mutex_);
       const auto context =
           run_simulation_contexts_.find(RunKey(RunScope(request.scope)));
       if (context == run_simulation_contexts_.end())
-        return Reply::Err(SimulationError(
-            "mock_simulation_run_context_required",
-            "An explicit Run clock receipt is required before node start"));
+        return Reply::Err(core::MakeError("mock_simulation_run_context_required"));
       if (context->second.scope != RunScope(request.scope))
-        return Reply::Err(SimulationError("mock_simulation_stale",
-                                          "Run clock authority scope changed"));
+        return Reply::Err(core::MakeError("mock_simulation_stale"));
       node_paused =
           RunPausesNode(context->second, request.scope.node.node_instance_id);
     }
     const auto anchor = clock_->now();
     if (anchor < 0)
       return Reply::Err(
-          SimulationError("mock_simulation_invalid", "Invalid host time"));
+          core::MakeError("mock_simulation_invalid"));
     core::ProgramNodeMockSimulationAcknowledgementDTO acknowledgement{
         request.scope, anchor, {}};
     acknowledgement.signals.reserve(request.signals.size());
@@ -626,8 +641,7 @@ public:
       if (selector.first.empty() || selector.second.empty() ||
           (previous_selector && selector <= *previous_selector))
         return Reply::Err(
-            SimulationError("mock_simulation_invalid",
-                            "Selectors are not canonical and unique"));
+            core::MakeError("mock_simulation_invalid"));
       previous_selector = selector;
       std::optional<core::TimePoint> deadline;
       std::optional<core::Duration> delay;
@@ -637,15 +651,13 @@ public:
             static_cast<std::uint64_t>(
                 std::numeric_limits<core::Duration>::max()) /
                 ns_per_ms)
-          return Reply::Err(SimulationError("mock_simulation_invalid",
-                                            "Change offset overflows"));
+          return Reply::Err(core::MakeError("mock_simulation_invalid"));
         const auto offset =
             static_cast<core::Duration>(row.change->after_ms * ns_per_ms);
         delay = offset;
         if (!node_paused) {
           if (anchor > std::numeric_limits<core::TimePoint>::max() - offset)
-            return Reply::Err(SimulationError("mock_simulation_invalid",
-                                              "Change deadline overflows"));
+            return Reply::Err(core::MakeError("mock_simulation_invalid"));
           deadline = anchor + offset;
         }
       }
@@ -668,16 +680,15 @@ public:
           proof.signal_descriptor_digest != digest.value() ||
           !proof.source_incarnation ||
           proof.source_incarnation != observed.value().installed_incarnation)
-        return Reply::Err(SimulationError(
-            "mock_simulation_invalid", "Resolved input source proof changed"));
+        return Reply::Err(core::MakeError("mock_simulation_invalid"));
       const bool mock = profile->second == "mock";
       if (mock && (mock_inputs_.find(proof.signal_id) == mock_inputs_.end() ||
                    observed.value().availability !=
                        core::IoSignalAvailability::kFresh ||
                    !observed.value().latest_sample))
         return Reply::Err(
-            SimulationError("io_source_unavailable",
-                            "Mock input has no current actual reading"));
+            core::MakeError("io_source_unavailable",
+                            core::ErrorReason::observed_state_missing_or_stale));
       acknowledgement.signals.push_back(
           {row.signal,
            mock ? core::ProgramMockSimulationSignalDisposition::kApplied
@@ -687,8 +698,7 @@ public:
       if (!inserted && (actual->second.row.start_value != row.start_value ||
                         actual->second.row.change != row.change))
         return Reply::Err(
-            SimulationError("mock_simulation_invalid",
-                            "Aliases request conflicting signal values"));
+            core::MakeError("mock_simulation_invalid"));
     }
 
     // Allocate request, original result, receipt and all delayed entries before
@@ -696,8 +706,7 @@ public:
     auto success = Reply::Ok(std::move(acknowledgement));
     NodeSimulation prepared{
         request,
-        Reply::Err(SimulationError("mock_simulation_incomplete",
-                                   "Node start has not completed")),
+        Reply::Err(core::MakeError("mock_simulation_incomplete")),
         {}};
     prepared.changes.reserve(actual_rows.size());
     for (const auto &[signal, actual] : actual_rows) {
@@ -716,8 +725,7 @@ public:
     {
       std::lock_guard lock(mutex_);
       if (!active_)
-        return Reply::Err(SimulationError("io_signal_service_unavailable",
-                                          "I/O runtime is retired"));
+        return Reply::Err(core::MakeError("io_signal_service_unavailable"));
       const auto old = node_simulations_.find(key);
       if (old != node_simulations_.end())
         for (auto &change : old->second.changes)
@@ -736,17 +744,14 @@ public:
       const auto publish = [&](const core::IoSignalId &signal,
                                bool value) -> core::Result<void> {
         const auto result = PublishMockValue(
-            signal, value,
-            SimulationError("io_signal_service_unavailable",
-                            "I/O runtime is retired"));
+            signal, value, core::MakeError("io_signal_service_unavailable"));
         if (!result.ok())
           return core::Result<void>::Err(result.error());
         if (result.value().publication_error)
           return core::Result<void>::Err(*result.value().publication_error);
         if (!result.value().published_cursor)
           return core::Result<void>::Err(
-              SimulationError("io_signal_publication_unconfirmed",
-                              "Mock start produced no acquisition"));
+              core::MakeError("io_signal_publication_unconfirmed"));
         return core::Result<void>::Ok();
       };
       for (const auto &[signal, actual] : actual_rows) {
@@ -779,16 +784,14 @@ public:
         return *entry->result;
       };
       if (!active_)
-        return fail_locked(SimulationError("io_signal_service_unavailable",
-                                           "I/O runtime is retired"));
+        return fail_locked(core::MakeError("io_signal_service_unavailable"));
       for (auto &change : entry->changes) {
         if (node_paused)
           break; // 136: even a zero-offset change waits for Resume
         const auto *running =
             std::get_if<RunningSimulationDeadline>(&change.due);
         if (!running) // its driver cancelled it while the start ran
-          return fail_locked(SimulationError("io_signal_service_unavailable",
-                                             "I/O runtime is retired"));
+          return fail_locked(core::MakeError("io_signal_service_unavailable"));
         change.handle = scheduler_->schedule(
             running->value,
             [weak = weak_from_this(), key,
@@ -803,23 +806,20 @@ public:
     } catch (...) {
       // Previously published model/acquisition facts are not rolled back.
       // A failed entry fences even a callback already dequeued before cancel.
-      return fail(SimulationError("mock_simulation_start_failed",
-                                  "Node simulation setup failed"));
+      return fail(core::MakeError("mock_simulation_start_failed"));
     }
   }
 
   core::Result<void> SetProgramRunMockSimulationPaused(
       const core::ProgramRunMockSimulationPauseRequestDTO &request) override {
     if (request.run_revision == 0U)
-      return core::Result<void>::Err(SimulationError(
-          "mock_simulation_invalid", "Run revision is unnumbered"));
+      return core::Result<void>::Err(core::MakeError("mock_simulation_invalid"));
     std::optional<std::string> previous_node;
     for (const auto &node : request.held_node_instance_ids) {
       if (node.value().empty() || node.value().size() > 128U ||
           node.value().find('\0') != std::string::npos ||
           (previous_node && node.value() <= *previous_node))
-        return core::Result<void>::Err(SimulationError(
-            "mock_simulation_invalid", "Held-node mask is not canonical"));
+        return core::Result<void>::Err(core::MakeError("mock_simulation_invalid"));
       previous_node = node.value();
     }
     const auto key = RunKey(request.scope);
@@ -827,8 +827,7 @@ public:
         request; // allocate exact accepted scope before timer effects
     std::lock_guard lock(mutex_);
     if (!active_)
-      return core::Result<void>::Err(SimulationError(
-          "io_signal_service_unavailable", "I/O runtime is retired"));
+      return core::Result<void>::Err(core::MakeError("io_signal_service_unavailable"));
     const auto context = run_simulation_contexts_.find(key);
     if (context == run_simulation_contexts_.end()) {
       // First participation reports the actual Run state, including a Halt
@@ -837,8 +836,7 @@ public:
       return core::Result<void>::Ok();
     }
     if (context->second.scope != request.scope)
-      return core::Result<void>::Err(SimulationError(
-          "mock_simulation_stale", "Run clock authority scope changed"));
+      return core::Result<void>::Err(core::MakeError("mock_simulation_stale"));
     if (request.run_revision < context->second.run_revision)
       return core::Result<void>::Ok();
     if (request.run_revision == context->second.run_revision) {
@@ -846,8 +844,7 @@ public:
           request.held_node_instance_ids !=
               context->second.held_node_instance_ids)
         return core::Result<void>::Err(
-            SimulationError("mock_simulation_stale",
-                            "Run revision has conflicting pause snapshot"));
+            core::MakeError("mock_simulation_stale"));
       return core::Result<void>::Ok();
     }
     if (request.paused == context->second.paused &&
@@ -904,15 +901,14 @@ public:
     const auto now = clock_->now();
     if (now < 0)
       return core::Result<void>::Err(
-          SimulationError("mock_simulation_invalid", "Invalid host clock"));
+          core::MakeError("mock_simulation_invalid"));
     for (auto &item : plan) {
       if (item.pause) {
         item.remaining = item.deadline > now ? item.deadline - now : 0;
       } else {
         if (item.remaining < 0 ||
             now > std::numeric_limits<core::TimePoint>::max() - item.remaining)
-          return core::Result<void>::Err(SimulationError(
-              "mock_simulation_invalid", "Resumed deadline overflows"));
+          return core::Result<void>::Err(core::MakeError("mock_simulation_invalid"));
         item.deadline = now + item.remaining;
       }
     }
@@ -936,9 +932,7 @@ public:
       for (auto &item : plan)
         if (item.handle)
           scheduler_->cancel(*item.handle);
-      return core::Result<void>::Err(SimulationError(
-          "mock_simulation_resume_not_applied",
-          "Resume scheduling failed before clock/timer commit"));
+      return core::Result<void>::Err(core::MakeError("mock_simulation_resume_not_applied"));
     }
     for (auto &item : plan) {
       if (item.pause) {
@@ -958,7 +952,7 @@ public:
       std::size_t maximum_node_entries) override {
     if (scope.node_start_index == 0U || maximum_node_entries == 0U)
       return core::Result<void>::Err(
-          SimulationError("mock_simulation_invalid", "Invalid node end scope"));
+          core::MakeError("mock_simulation_invalid"));
     const auto key = SimulationKey(scope);
     NodeSimulation ended{scope, std::nullopt, {}};
     std::vector<const IoProviderDriverRecord *> cancelled_drivers;
@@ -966,8 +960,7 @@ public:
     const auto result = [&]() -> core::Result<void> {
       std::lock_guard lock(mutex_);
       if (!active_)
-        return core::Result<void>::Err(SimulationError(
-            "io_signal_service_unavailable", "I/O runtime is retired"));
+        return core::Result<void>::Err(core::MakeError("io_signal_service_unavailable"));
       const auto previous = node_simulations_.find(key);
       if (previous != node_simulations_.end()) {
         const auto &old_scope = SimulationScope(previous->second);
@@ -975,14 +968,12 @@ public:
         expected.node = scope.node;
         expected.node_start_index = scope.node_start_index;
         if (expected != scope)
-          return core::Result<void>::Err(SimulationError(
-              "mock_simulation_stale", "Node end authority scope changed"));
+          return core::Result<void>::Err(core::MakeError("mock_simulation_stale"));
         if (scope.node_start_index < old_scope.node_start_index)
           return core::Result<void>::Ok(); // older END cannot cancel newer work
         if (scope.node_start_index == old_scope.node_start_index) {
           if (scope.node.node_attempt_id != old_scope.node.node_attempt_id)
-            return core::Result<void>::Err(SimulationError(
-                "mock_simulation_stale", "Node end attempt conflicts"));
+            return core::Result<void>::Err(core::MakeError("mock_simulation_stale"));
           CollectChangeDriversLocked(previous->second, cancelled_drivers);
           for (auto &change : previous->second.changes)
             CancelChangeLocked(change);
@@ -991,8 +982,7 @@ public:
         }
         if (scope.node.node_attempt_id == old_scope.node.node_attempt_id)
           return core::Result<void>::Err(
-              SimulationError("mock_simulation_stale",
-                              "A higher node end needs a fresh attempt"));
+              core::MakeError("mock_simulation_stale"));
         CollectChangeDriversLocked(previous->second, cancelled_drivers);
         for (auto &change : previous->second.changes)
           CancelChangeLocked(change);
@@ -1003,8 +993,7 @@ public:
                             return row.first.first == key.first;
                           });
         if (static_cast<std::size_t>(in_run) >= maximum_node_entries)
-          return core::Result<void>::Err(SimulationError(
-              "mock_simulation_invalid", "Captured node capacity exceeded"));
+          return core::Result<void>::Err(core::MakeError("mock_simulation_invalid"));
       }
       node_simulations_.insert_or_assign(key, std::move(ended));
       return core::Result<void>::Ok();
@@ -1021,6 +1010,18 @@ public:
 
   core::Result<void> EvaluateRules() override {
     return signals_->EvaluateRules();
+  }
+  core::Result<void>
+  ReserveRuleStates(std::span<const core::InterruptPolicyId> rules) override {
+    return signals_->ReserveRuleStates(rules);
+  }
+  core::Result<void>
+  UpdateRuleStates(std::span<core::IoRuleStateSlotDTO> states) override {
+    return signals_->UpdateRuleStates(states);
+  }
+  core::Result<void>
+  UpdateIoAnomalies(std::span<const core::IoAnomalyRowDTO> rows) override {
+    return signals_->UpdateIoAnomalies(rows);
   }
   core::Result<std::optional<core::TimePoint>> NextRuleExpiry() const override {
     return signals_->NextRuleExpiry();
@@ -1062,7 +1063,7 @@ public:
   void Start() {
     {
       std::lock_guard lock(mutex_);
-      Require(!started_, "I/O activation already started");
+      Require(!started_, "io_signal_runtime.activation", core::ProblemKind::duplicate);
       started_ = true;
       active_ = true;
     }
@@ -1086,15 +1087,17 @@ public:
               if (std::find(system_signals_.begin(), system_signals_.end(),
                             signal) != system_signals_.end())
                 Require(system_provider_->SetValue(signal, true).ok(),
-                        "system signal initial level cannot be set");
+                        "io_signal_runtime.system_signal_initial_level",
+                        core::ProblemKind::invalid_value);
             Require(system_provider_->PublishInitial().ok(),
-                    "system signal initial acquisition was refused");
+                    "io_signal_runtime.system_signal_initial_acquisition",
+                    core::ProblemKind::invalid_value);
           });
     // Initial samples come only from actual DriverRecord Enable.
     if (ingress_) {
       const auto drained = ingress_->Drain(drain_budget_);
       Require(drained.ok() && !drained.value().blocked_error,
-              "I/O initial ingress admission failed");
+              "io_signal_runtime.initial_ingress", core::ProblemKind::invalid_value);
     }
     RequestRuleEvidenceProcessing();
   }
@@ -1109,9 +1112,8 @@ public:
         [weak = weak_from_this()](const core::IoSignalId &signal, bool value) {
           const auto self = weak.lock();
           return self ? self->PublishSystemSignal(signal, value)
-                      : std::optional<core::ErrorDTO>(core::ErrorDTO{
-                            "io_signal_service_unavailable",
-                            "System signal source is retired", {}});
+                      : std::optional<core::ErrorDTO>(
+                            core::MakeError("io_signal_service_unavailable"));
         },
         system_signals_,
         [this](const std::vector<core::IoSignalId> &lost) {
@@ -1122,7 +1124,8 @@ public:
                         ->SetValue(signal, std::find(lost.begin(), lost.end(),
                                                      signal) != lost.end())
                         .ok(),
-                    "system signal level cannot be set");
+                    "io_signal_runtime.system_signal_level",
+                    core::ProblemKind::invalid_value);
         });
   }
 
@@ -1133,15 +1136,15 @@ public:
     {
       std::lock_guard lock(mutex_);
       if (!active_)
-        return core::ErrorDTO{"io_signal_service_unavailable",
-                              "System signal source is retired", {}};
+        return core::MakeError("io_signal_service_unavailable");
     }
     if (!system_provider_ ||
         std::find(system_signals_.begin(), system_signals_.end(), signal) ==
-            system_signals_.end())
-      return core::ErrorDTO{"io_signal_unbound",
-                            "No compiled system signal has this identity",
-                            {{"signal_name", signal.name}}};
+            system_signals_.end()) {
+      link::ErrorDetailsIoSignalT arm;
+      arm.signal_name = signal.name;
+      return core::MakeError("io_signal_unbound", std::move(arm));
+    }
     const auto changed = system_provider_->SetValue(signal, value);
     if (!changed.ok())
       return changed.error();
@@ -1184,29 +1187,28 @@ public:
     {
       std::lock_guard lock(mutex_);
       if (!active_)
-        return Reply::Err(
-            {"io_signal_service_unavailable", "Mock source is retired", {}});
+        return Reply::Err(core::MakeError("io_signal_service_unavailable"));
     }
     const auto input = mock_inputs_.find(signal);
     if (input == mock_inputs_.end())
-      return Reply::Err({"io_mock_input_required",
-                         "Signal is not an installed Mock input",
-                         {}});
+      return Reply::Err(core::MakeError("io_mock_input_required"));
     const auto before = signals_->ReadSignal(signal);
     if (!before.ok())
       return Reply::Err(before.error());
     if (before.value().installed_incarnation != expected)
-      return Reply::Err(
-          {"io_signal_catalog_stale", "Mock source incarnation changed", {}});
+      return Reply::Err(core::MakeError("io_signal_catalog_stale"));
     return PublishMockValue(
         signal, value,
-        {"io_signal_service_unavailable", "Mock source is retired", {}});
+        core::MakeError("io_signal_service_unavailable"));
   }
 
 private:
-  static void Require(bool condition, const std::string &message) {
+  /// A ManyForge precondition of the runtime: it throws its typed problem (the
+  /// host's installation boundary reports it as `io_provider_installation_failed`).
+  static void Require(const bool condition, const std::string_view path,
+                      const core::ProblemKind kind) {
     if (!condition)
-      throw std::runtime_error(message);
+      throw core::ProblemError(std::string(path), kind);
   }
   struct MockInput final {
     std::size_t record_capacity;
@@ -1219,12 +1221,12 @@ private:
   /// retirement). Memory work only; the queue wakes the lane's drain.
   core::Result<MockBooleanInputSetReceipt>
   HandOverMockValue(const MockInput &input, const core::IoSignalId &signal,
-                    bool value, const core::ErrorDTO &retired) {
+                    bool value, core::ErrorDTO retired) {
     auto delivery = input.driver->AcquireDelivery();
     {
       std::lock_guard lock(mutex_);
       if (!active_)
-        return core::Result<MockBooleanInputSetReceipt>::Err(retired);
+        return core::Result<MockBooleanInputSetReceipt>::Err(std::move(retired));
     }
     return input.driver->SetMockValueLocked(signal, value);
   }
@@ -1233,15 +1235,16 @@ private:
   /// outside every lock, and its admitted record read back.
   core::Result<MockIoInputSetResult>
   PublishMockValue(const core::IoSignalId &signal, bool value,
-                   const core::ErrorDTO &retired) {
+                   core::ErrorDTO retired) {
     using Reply = core::Result<MockIoInputSetResult>;
     const auto input = mock_inputs_.find(signal);
     Require(input != mock_inputs_.end(),
-            "Mock publication has no installed input");
+            "io_signal_runtime.mock_input", core::ProblemKind::missing);
     const auto before = signals_->ReadSignal(signal);
     if (!before.ok())
       return Reply::Err(before.error());
-    const auto changed = HandOverMockValue(input->second, signal, value, retired);
+    const auto changed =
+        HandOverMockValue(input->second, signal, value, std::move(retired));
     if (!changed.ok())
       return Reply::Err(changed.error());
     auto publication_error = changed.value().publication_error;
@@ -1284,9 +1287,7 @@ private:
         }
       }
       if (!published_cursor && !publication_error)
-        publication_error = core::ErrorDTO{"io_signal_publication_unconfirmed",
-                                           "Mock acquisition was not admitted",
-                                           {}};
+        publication_error = core::MakeError("io_signal_publication_unconfirmed");
     }
     return Reply::Ok({changed.value().model_value, std::move(published_cursor),
                       observed.value(), std::move(publication_error)});
@@ -1338,6 +1339,10 @@ public:
         system_provider_->Shutdown();
     } catch (...) {
     } // Clock/ingress remain pinned until callback teardown completes.
+    // Its conditions end with it; a drain or evaluation still under way
+    // raises them no more.
+    ingress_condition_.End();
+    rules_condition_.End();
   }
 
 private:
@@ -1432,14 +1437,90 @@ private:
     // No runtime mutex here: the queue's wake takes it.
     static_cast<void>(driver->SetMockValueLocked(signal, value));
   }
+  /// The I/O rows of the host's signal recorder (OD-550 (4)): one section
+  /// per component's I/O signals (its bank), configured at Create; a signal's
+  /// index is its place among its component's signals, ordered by name.
+  struct IoRecording final {
+    struct Signal final {
+      ros2_control_execution::SignalRecorder::Section *bank{};
+      std::uint32_t index{};
+      std::atomic<std::uint64_t> last{0U};
+      std::atomic<bool> seen{false};
+    };
+    std::shared_ptr<ros2_control_execution::SignalRecorder> recorder;
+    std::vector<ros2_control_execution::SignalRecorder::SectionPtr> banks;
+    std::map<core::IoSignalId, Signal> signals;
+
+    /// An accepted acquisition: one row per signal whose value differs from
+    /// its last accepted one, stamped with the receipt time (the host clock).
+    /// Memory only: a lookup and a fixed row copy, no allocation or lock.
+    void Record(const core::IoSourceAcquisitionDTO &acquisition) noexcept {
+      for (const auto &update : acquisition.updates) {
+        if (!update.value) continue;
+        const auto found = signals.find(update.signal_id);
+        if (found == signals.end()) continue;
+        auto &signal = found->second;
+        const std::uint64_t bits = *update.value ? 1U : 0U;
+        const auto previous = signal.last.exchange(bits, std::memory_order_relaxed);
+        if (signal.seen.exchange(true, std::memory_order_relaxed) && previous == bits)
+          continue;
+        recorder->IoChange(*signal.bank, acquisition.trusted_received_at_ns, signal.index,
+                           bits);
+      }
+    }
+  };
+  /// Configuration, off every hot path: one I/O section per component.
+  static std::shared_ptr<IoRecording>
+  MakeIoRecording(std::shared_ptr<ros2_control_execution::SignalRecorder> recorder,
+                  const std::vector<core::IoSignalDescriptorDTO> &descriptors,
+                  const core::IoSignalLimitsDTO &limits,
+                  const std::map<core::IoSignalId, double> &rates) {
+    if (!recorder || descriptors.empty()) return {};
+    struct Bank {
+      std::vector<const core::IoSignalId *> ids;
+      double periodic_hz{};
+      std::size_t event_rows{};
+    };
+    std::map<std::string, Bank> components;
+    for (const auto &descriptor : descriptors) {
+      auto &bank = components[descriptor.signal_id.controllable_component_id.value()];
+      bank.ids.push_back(&descriptor.signal_id);
+      // Each accepted acquisition can change every signal on its source.
+      const auto rate = rates.find(descriptor.signal_id);
+      if (rate != rates.end()) bank.periodic_hz += rate->second;
+      else bank.event_rows += limits.records_per_source_overrides.at(descriptor.source_id);
+    }
+    auto recording = std::make_shared<IoRecording>();
+    recording->recorder = std::move(recorder);
+    for (auto &[component, layout] : components) {
+      auto &ids = layout.ids;
+      std::sort(ids.begin(), ids.end(),
+                [](const auto *left, const auto *right) { return left->name < right->name; });
+      std::vector<std::string> names;
+      names.reserve(ids.size());
+      for (const auto *id : ids) names.push_back(id->name);
+      auto bank = recording->recorder->ConfigureIo(component, std::move(names),
+                                                   layout.periodic_hz, layout.event_rows);
+      for (std::size_t index = 0; index < ids.size(); ++index) {
+        auto &signal = recording->signals.try_emplace(*ids[index]).first->second;
+        signal.bank = bank.get();
+        signal.index = static_cast<std::uint32_t>(index);
+      }
+      recording->banks.push_back(std::move(bank));
+    }
+    return recording;
+  }
   class IngressWake final : public core::IIoSignalIngress {
   public:
     IngressWake(std::shared_ptr<core::IoSignalIngress> ingress,
-                std::weak_ptr<HostIoSignalRuntime> runtime)
-        : ingress_(std::move(ingress)), runtime_(std::move(runtime)) {}
+                std::weak_ptr<HostIoSignalRuntime> runtime,
+                std::shared_ptr<IoRecording> recording)
+        : ingress_(std::move(ingress)), runtime_(std::move(runtime)),
+          recording_(std::move(recording)) {}
     bool
     TryEnqueue(const core::IoSourceAcquisitionDTO &value) noexcept override {
       const bool accepted = ingress_->TryEnqueue(value);
+      if (accepted && recording_) recording_->Record(value);
       Wake();
       return accepted;
     }
@@ -1461,6 +1542,7 @@ private:
     }
     std::shared_ptr<core::IoSignalIngress> ingress_;
     std::weak_ptr<HostIoSignalRuntime> runtime_;
+    std::shared_ptr<IoRecording> recording_;
   };
   struct ProviderDeliveryLocks final {
     std::vector<std::unique_lock<std::mutex>> drivers;
@@ -1537,10 +1619,6 @@ private:
   static NodeSimulationKey
   SimulationKey(const core::ProgramNodeMockSimulationScopeDTO &scope) {
     return {scope.program_run_id.value(), scope.node.node_instance_id.value()};
-  }
-  static core::ErrorDTO SimulationError(const std::string &reason,
-                                        const std::string &message) {
-    return {reason, message, {{"reason", reason}}};
   }
   void CancelChangeLocked(PendingSimulationChange &change) {
     if (change.handle)
@@ -1639,14 +1717,29 @@ private:
                 return;
             }
             const auto drained = self->ingress_->Drain(self->drain_budget_);
-            if (!drained.ok() || drained.value().blocked_error)
-              std::cerr << "native I/O ingress remains blocked by its original "
-                           "admission error\n";
+            if (!drained.ok())
+              self->ingress_condition_.Raise(core::MakeError("io_ingress_blocked"), drained.error());
+            else if (drained.value().blocked_error)
+              self->ingress_condition_.Raise(core::MakeError("io_ingress_blocked"),
+                                             *drained.value().blocked_error);
+            else
+              self->ingress_condition_.Clear();
             // Drain has returned: no ingress/provider/runtime lock is held.
             self->RequestRuleEvidenceProcessing();
           }
         },
         core::SchedulerPriority::RuntimeSafety);
+  }
+  /// How soon a failed rule evaluation runs again without a new sample, so a
+  /// rule's expiry is still seen.
+  static constexpr core::Duration kRuleRetry =
+      std::chrono::nanoseconds(std::chrono::seconds(1)).count();
+  /// The evaluation itself failed: recorded, and armed again (an earlier
+  /// deadline or a new sample still runs it sooner).
+  void RuleEvaluationFailed(core::ErrorDTO error) {
+    rules_condition_.Raise(core::MakeError("io_rule_evaluation_failed"), std::move(error));
+    std::lock_guard lock(mutex_);
+    ScheduleRuleEvidenceLocked(clock_->now() + kRuleRetry);
   }
   void ScheduleRuleEvidenceLocked(core::TimePoint deadline) {
     if (!active_ || !rule_evidence_processor_)
@@ -1673,9 +1766,7 @@ private:
           // The owner lease/callback runs with no provider or runtime locks.
           const auto processed = processor();
           if (!processed.ok()) {
-            std::cerr << "native I/O rule evidence processing failed: "
-                      << processed.error().code << " "
-                      << processed.error().message << '\n';
+            self->RuleEvaluationFailed(processed.error());
             return;
           }
           if (!processed.value()) return; // actual owner was retired/unavailable
@@ -1683,10 +1774,10 @@ private:
           // registrations cannot create a duplicate predecessor expiry timer.
           const auto next = self->signals_->NextRuleExpiry();
           if (!next.ok()) {
-            std::cerr << "native I/O rule expiry is unavailable: "
-                      << next.error().code << " " << next.error().message << '\n';
+            self->RuleEvaluationFailed(next.error());
             return;
           }
+          self->rules_condition_.Clear();
           if (next.value()) {
             std::lock_guard lock(self->mutex_);
             self->ScheduleRuleEvidenceLocked(*next.value());
@@ -1747,6 +1838,10 @@ private:
   bool started_{};
   std::optional<core::ScheduleHandle> drain_handle_;
   std::function<core::Result<bool>()> rule_evidence_processor_;
+  /// This runtime's conditions in History, raised with no provider or runtime
+  /// lock held.
+  HostCondition ingress_condition_{"io_ingress"};
+  HostCondition rules_condition_{"io_rules"};
   InputLifecycleProcessor input_lifecycle_processor_;
   std::optional<core::ScheduleHandle> rule_evidence_handle_;
   std::optional<core::TimePoint> rule_evidence_deadline_;

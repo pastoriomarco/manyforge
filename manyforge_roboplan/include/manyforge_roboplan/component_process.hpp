@@ -1,6 +1,8 @@
 #pragma once
 
 #include <functional>
+
+#include <manyforge_core/types/error_code.hpp>
 #include <memory>
 #include <optional>
 #include <string>
@@ -27,12 +29,28 @@ class IComponentProcess {
   virtual ~IComponentProcess() = default;
   /// Stops the process gracefully, with the supervisor's existing grace.
   /// Idempotent: returns at once when it was already stopped.
-  virtual void stop() = 0;
+  [[nodiscard]] virtual core::Result<void> stop() = 0;
   /// The exit reason once the process has exited; empty while it runs.
   [[nodiscard]] virtual std::optional<std::string> exited() = 0;
   /// The last lines of its retained output for a fault's `output_tail`
   /// (bounded, memory only); empty when none.
-  [[nodiscard]] virtual std::string output_tail() const = 0;
+  [[nodiscard]] virtual core::ExternalText output_tail() const = 0;
+  /// A typed code its starter reported with the exit, for the exit fault's
+  /// `vendor_code` (e.g. `starter_container_remove_failed`: the exited
+  /// container could not be removed); none by default.
+  [[nodiscard]] virtual std::optional<std::string> exit_vendor_code() const { return std::nullopt; }
+  /// Notify once at exit, or immediately if observed already. The caller owns
+  /// the callback, which must be non-blocking and must only wake the consumer.
+  virtual void watch_exit(std::weak_ptr<const std::function<void()>> on_exit) = 0;
+};
+
+/// OD-610 (2): the host retires removed or replaced components before
+/// releasing their adapters, serialized with actions and outside owner locks.
+/// A failed stop remains latched until the operator explicitly recovers.
+class IComponentProcessOwner {
+ public:
+  virtual ~IComponentProcessOwner() = default;
+  [[nodiscard]] virtual core::Result<void> RetireProcess() = 0;
 };
 
 /// Starts the process; throws `std::runtime_error` when it can't start.

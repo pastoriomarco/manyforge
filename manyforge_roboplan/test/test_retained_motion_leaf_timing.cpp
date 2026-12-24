@@ -1,6 +1,7 @@
 // Actual retained handle, participant, addressed Kernel and SQLite journal;
 // the ROS controller and prepared planning engine are existing test peers.
 #include "test_ros2_control_kernel_stop_integration.cpp"
+#include "fake_host_error_history.hpp"
 #include "retired_composition_release.hpp"
 #include <manyforge_ros2_control_execution/detail/leaf_timing.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
@@ -10,12 +11,18 @@
 namespace manyforge::roboplan_backend {
 class RetainedRos2ControlRuntimeHandleTestAccess final {
  public:
+  static bool HandoffEmpty(const RetainedRos2ControlRuntimeHandle &handle) {
+    std::lock_guard lock(handle.mutex_);
+    return handle.pending_late_cancel_handoff_.empty();
+  }
+
   static auto EpochResources(const RetainedRos2ControlRuntimeHandle &handle) {
     return handle.TestEpochResources();
   }
 };
 namespace {
-enum class ShutdownCase { kStuck, kHandoffFailure, kTimelyRelease, kRetiredRetry, kSnapshotRetry, kDuplicateSnapshot };
+enum class ShutdownCase { kStuck, kHandoffFailure, kTimelyRelease, kRetiredRetry, kSnapshotRetry, kDuplicateSnapshot,
+                          kStopOwnedShutdown, kStopOwnedRotation };
 void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
   namespace timing = manyforge::ros2_control_execution::detail;
   auto clock_owner = std::make_shared<WallClock>();
@@ -43,7 +50,7 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
   ASSERT_TRUE(handle->Bind(owner, clock, scheduler, arm,
       [&](std::shared_ptr<core::IExecutionPort> port) {
         return std::make_shared<core::ExecutionPortParticipant>(
-            binding, std::move(port), clock, scheduler, SamplePeriodWaiter(clock),
+            binding, std::move(port), clock, scheduler, ControllerReportWaiter(clock, arm.adapter.change_signal),
             core::ExecutionPortParticipantStateAuthority{&publication, [] { return core::Result<void>::Ok(); }},
             ParticipantConfig());
       }, nullptr, binding, std::nullopt, clock_owner).ok());
@@ -102,6 +109,74 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
     else handoff_error_code = result.error().code;
     return result;
   });
+  if (scenario == ShutdownCase::kStopOwnedShutdown || scenario == ShutdownCase::kStopOwnedRotation) {
+    // OD-583: the controller aborts a live goal with no physical outcome.
+    // Deliver that exact result before the activity loss so this case tests
+    // Stop ownership independently of a late action response.
+    const auto operation = ExecuteUntilActive(kernel, engine, binding, "leaf-shutdown");
+    ASSERT_EQ(operation.participants.size(), 1U);
+    const core::ControllerGoalId key = operation.participants.front().command_id;
+    ASSERT_TRUE(fake::WaitUntil([&] {
+      const auto goal = port->ReadGoal(key);
+      return goal && goal->phase == core::ExecutionGoalPhase::kExecuting && goal->latest_feedback;
+    }));
+    jtc.SetActive(false);
+    ASSERT_TRUE(fake::WaitUntil([&] {
+      const auto goal = port->ReadGoal(key);
+      return goal && goal->phase == core::ExecutionGoalPhase::kTerminal &&
+             goal->result == core::ExecutionGoalResult::kEndedUnknown;
+    }));
+    manager.SetControllerActive(false);
+    ASSERT_TRUE(fake::WaitUntil([&] { return !port->ReadReadiness().controller_active; }));
+    // The prepared-engine test peer has no completion worker. Consume the
+    // terminal report through the participant before reading its snapshot.
+    participant.WaitUntilQuiescent({});
+    ASSERT_EQ(participant.get_execution_snapshot().state, core::ExecutionState::kInterventionRequired);
+
+    const auto accepted = kernel.halt(core::FullStopIntentDTO{Context("halt.leaf-shutdown"), {}});
+    ASSERT_EQ(accepted.covered.size(), 1U);
+    ASSERT_EQ(accepted.covered.front().operation_id, operation.operation_id);
+    ASSERT_TRUE(accepted.covered.front().started);
+    const auto status = WaitForCompleteStop(kernel, accepted.event_id);
+    ASSERT_TRUE(status);
+    ASSERT_EQ(status->result, core::StopEventResult::kSomeFailed);
+    // A failed Halt starts one stop_failed_halt under the same Kernel
+    // lock. That second event owns the operation when retirement begins.
+    const auto failed = kernel.get_operation_state(operation.operation_id);
+    ASSERT_TRUE(failed.ok());
+    ASSERT_TRUE(failed.value().stop_event_id);
+    const auto recovery_halt = WaitForCompleteStop(kernel, *failed.value().stop_event_id);
+    ASSERT_TRUE(recovery_halt);
+    ASSERT_EQ(recovery_halt->requested, core::StopKind::kStopFailedHalt);
+    ASSERT_EQ(recovery_halt->result, core::StopEventResult::kSomeFailed);
+    ASSERT_FALSE(handoff_succeeded.load());
+
+    if (scenario == ShutdownCase::kStopOwnedRotation) {
+      ASSERT_EQ(handle->PrepareArmController({}, Soon()).outcome, RetainedRos2ControlSwitchOutcome::kSucceeded);
+      const auto activated = handle->ActivateArmController({}, Soon());
+      ASSERT_EQ(activated.outcome, RetainedRos2ControlSwitchOutcome::kSucceeded) << handoff_error_code;
+      const auto next = handle->current_port();
+      ASSERT_NE(next, port);
+      EXPECT_EQ(next->ReadReadiness().binding_epoch, core::ExecutionBindingEpoch(2U));
+      const auto observation = handle->ReadObservation(clock.now());
+      if (observation.guard_fault) {
+        EXPECT_NE(observation.guard_fault->reason, core::ErrorReason::old_epoch_goal_cancel_unresolved);
+      }
+    } else {
+      const auto stopped = handle->QuiesceForHostShutdown(std::chrono::steady_clock::now() + 3s);
+      EXPECT_EQ(stopped.outcome, RetainedRos2ControlRuntimeHandle::HostQuiesceOutcome::kSettled)
+          << stopped.stage << " " << stopped.code;
+      EXPECT_TRUE(owner->joined());
+      EXPECT_TRUE(epoch_owner->joined());
+    }
+    EXPECT_TRUE(handoff_succeeded.load()) << handoff_error_code;
+    EXPECT_TRUE(RetainedRos2ControlRuntimeHandleTestAccess::HandoffEmpty(*handle));
+    const auto state = kernel.get_operation_state(operation.operation_id);
+    ASSERT_TRUE(state.ok());
+    EXPECT_EQ(state.value().state, core::OperationStateKind::kInterventionRequired);
+    EXPECT_EQ(state.value().stop_event_id, failed.value().stop_event_id);
+    return;
+  }
   timing::goal_admitted_entered = false;
   timing::release_goal_admitted = false;
   timing::block_goal_admitted = true;
@@ -117,11 +192,12 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
   std::unique_ptr<host_detail::Composition> active, prepared, failed;
   std::set<core::IResolvedParticipantExecutionEngine *> retired_engines;
   const host_detail::Composition *logged = nullptr;
+  std::optional<manyforge::roboplan_backend::RetiringOccupancyMap> retiring_map;
   std::mutex composition_mutex;
   int reclaimed = 0;
   auto release_retired = [&] {
     host_detail::TryReleaseRetiredComposition(
-        composition_mutex, active, prepared, failed, retired, retired_engines, logged,
+        composition_mutex, active, prepared, failed, retired, retired_engines, logged, retiring_map,
         [&] { return &kernel; },
         [](const host_detail::Composition &) {
           return std::set<core::IResolvedParticipantExecutionEngine *>{};
@@ -150,7 +226,7 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
   };
   bool retained_same_slot_twice = false;
   std::size_t leaf_sample_start = 0;
-  std::string retirement_logs;
+  testing_support::ScopedHostErrorHistory history;
   if (entered && (scenario == ShutdownCase::kSnapshotRetry ||
                   scenario == ShutdownCase::kDuplicateSnapshot)) {
     // Planning-product fields are unused by the cleanup helper; this fixture
@@ -160,7 +236,6 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
         {core::ProductId("fixture-product"), core::RetainedProductKind::kPlanningCollisionModel,
          core::ProductContractId("fixture-contract"), core::ProductContractRevision("fixture-revision"), {}},
         std::nullopt, host_detail::CanonicalValue(nullptr), host_detail::CanonicalValue(nullptr), handle, nullptr};
-    ::testing::internal::CaptureStderr();
     if (scenario == ShutdownCase::kDuplicateSnapshot) {
       std::vector<host_detail::PendingDiscard> local;
       local.push_back(host_detail::PendingDiscard{nullptr, {snapshot}, "retired-arm", false});
@@ -181,7 +256,6 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
       retained_same_slot_twice = first_failed && same_pin_first && second_failed &&
           snapshot_pending.size() == 1U && snapshot_pending.front().snapshots.front().ros2_control_runtime_handle == handle;
     }
-    retirement_logs = ::testing::internal::GetCapturedStderr();
   } else if (entered && scenario == ShutdownCase::kRetiredRetry) {
     retired = std::make_unique<host_detail::Composition>(
         core::ControllableComponentId("retired-arm"), nullptr, nullptr, nullptr, nullptr, nullptr,
@@ -190,12 +264,10 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
         core::ActiveBundlePublicationGeneration(1U), std::nullopt, std::nullopt);
     retired->ros2_control_runtime_handle = handle;
     const auto *original = retired.get();
-    ::testing::internal::CaptureStderr();
     release_retired();
     const bool first_retained = retired.get() == original && logged == original;
     release_retired();
     retained_same_slot_twice = first_retained && retired.get() == original && logged == original;
-    retirement_logs = ::testing::internal::GetCapturedStderr();
   } else if (entered && scenario == ShutdownCase::kTimelyRelease) {
     auto closing = std::async(std::launch::async, [&] {
       return handle->QuiesceForHostShutdown(std::chrono::steady_clock::now() + 3s);
@@ -222,17 +294,23 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
     EXPECT_TRUE(owner_retained);
     EXPECT_TRUE(handoff_succeeded.load());
     EXPECT_FALSE(owner_joined_during_handoff.load());
-    const auto first = retirement_logs.find("\"component\":\"retired-arm\"");
-    EXPECT_NE(first, std::string::npos);
-    if (first != std::string::npos) {
-      EXPECT_EQ(retirement_logs.find("\"component\":\"retired-arm\"", first + 1),
-                std::string::npos);
+    // One condition per retiring slot, however often its release is tried.
+    unsigned reported = 0U;
+    for (const auto &report : history->reports()) {
+      if (report.error.code != "retired_composition_not_released") continue;
+      const auto *details = core::DetailsOf<link::ErrorDetailsHostEventT>(report.error);
+      ASSERT_NE(details, nullptr);
+      if (details->component_id != "retired-arm") continue;
+      ++reported;
+      EXPECT_EQ(report.kind, HostErrorReport::Kind::kRaised);
+      EXPECT_EQ(details->stage, "leaf");
+      if (scenario == ShutdownCase::kRetiredRetry) {
+        EXPECT_EQ(details->publication_generation.value_or(0U), 1U);
+      }
+      ASSERT_TRUE(report.source.has_value());
+      EXPECT_EQ(report.source->code, "component_quiesce_not_drained");
     }
-    EXPECT_NE(retirement_logs.find("\"code\":\"component_quiesce_not_drained\""), std::string::npos);
-    if (scenario == ShutdownCase::kRetiredRetry) {
-      EXPECT_NE(retirement_logs.find("\"generation\":1"), std::string::npos);
-    }
-    EXPECT_NE(retirement_logs.find("\"stage\":\"leaf\""), std::string::npos);
+    EXPECT_EQ(reported, 1U);
     EXPECT_TRUE(execution_returned);
     if (scenario == ShutdownCase::kRetiredRetry) {
       release_retired();
@@ -243,6 +321,9 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
       EXPECT_TRUE(retry_snapshots());
       EXPECT_TRUE(snapshot_pending.empty());
     }
+    // Released: the condition ends.
+    EXPECT_EQ(history->count(HostErrorReport::Kind::kCleared),
+              scenario == ShutdownCase::kDuplicateSnapshot ? 2U : 1U);
   }
   if (scenario == ShutdownCase::kHandoffFailure) {
     EXPECT_EQ(stopped.outcome, RetainedRos2ControlRuntimeHandle::HostQuiesceOutcome::kUnresolved);
@@ -321,6 +402,12 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
       EXPECT_EQ(barrier_attempts, 2U); // failed shared settle + successful retry
     }
   }
+}
+TEST(RetainedMotionLeafTiming, FailedStopOwnsUnknownGoalAtHostShutdown) {
+  RunRetainedMotionLeafShutdown(ShutdownCase::kStopOwnedShutdown);
+}
+TEST(RetainedMotionLeafTiming, FailedStopOwnsUnknownGoalAcrossEpochRotation) {
+  RunRetainedMotionLeafShutdown(ShutdownCase::kStopOwnedRotation);
 }
 TEST(RetainedMotionLeafTiming, StuckActionLeafRetainsOwnersAfterDurableUnknown) {
   RunRetainedMotionLeafShutdown(ShutdownCase::kStuck);

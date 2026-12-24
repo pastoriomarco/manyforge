@@ -12,9 +12,9 @@
 # the published cache always reflects rosdistro master, not the sync.
 # Version floors (third_party/ros_lyrical/floors.repos) then replace the
 # matching repositories with unmodified upstream release tags, and the
-# repositories listed in exclude.txt are dropped. Upstreams that
-# tag releases as v<version> (eProsima, iceoryx) get that tag; every tag is
-# checked to exist.
+# repositories listed in exclude.txt are dropped. The selected RMW package
+# roots include Fast DDS, Cyclone DDS and Zenoh. Upstreams that tag releases as
+# v<version> (such as eProsima) get that tag; every tag is checked to exist.
 set -euo pipefail
 
 sync_tag=${1:?usage: $0 <rosdistro sync tag, e.g. lyrical/2026-10-05>}
@@ -50,6 +50,7 @@ lines = [
     "# Upstream repositories at release version tags; version floors from",
     "# floors.repos override the sync (marked below); exclude.txt repositories",
     "# are dropped.",
+    "# The source set includes Fast DDS, Cyclone DDS (without Iceoryx) and Zenoh.",
 ]
 for name in excluded:
     if repos.pop(name, None) is None:

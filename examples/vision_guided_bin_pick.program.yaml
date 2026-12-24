@@ -97,17 +97,9 @@ blackboard:
     owner: program
 catalog:
   api_version: manyforge.node_catalog.v4
-  content_version: 5.1.0
-compatibility:
-  assistant: required
-  requires:
-  - vision_pose_inference
-  tags:
-  - bin-pick
-  - ur5
-  - vision-pick
+  content_version: 5.2.0
 program_profile: manyforge-cell-v1
-program_revision: sha256:d4b5702a97088a100acca63ce93810d65979837f9e8027ded58ee7b43a50e872
+program_revision: sha256:314395b6d72ccc5d46dfb59cb219b362bc9eaa968d7dafc52adc88d999419716
 scene:
 - pose:
     frame_ref:
@@ -172,7 +164,7 @@ scene:
     position_m:
     - 0.45
     - 0
-    - -0.021
+    - -0.023
   scene_resource_id: table
   shape:
     box_dimensions_m:
@@ -283,11 +275,11 @@ tree:
                 position_max_m:
                 - 0
                 - 0
-                - 0
+                - 0.165
                 position_min_m:
                 - 0
                 - 0
-                - 0
+                - 0.165
               search_strategy: first_feasible
             target:
               component_id: ur5_robot
@@ -295,8 +287,8 @@ tree:
             tcp_endpoint:
               kind: current
             tool_position:
-              kind: named_preset
-              name: closed
+              kind: angular_rad
+              value_rad: 0.6
             tool_target:
               component_id: robotiq_2f_85
               command_target_id: gripper
@@ -313,6 +305,7 @@ tree:
             tcp_endpoint:
               kind: current
             velocity_scale: 0.4
+            execution_timeout_s: 30.0
           children: []
           value_sources:
             goal:
@@ -344,6 +337,7 @@ tree:
             tcp_endpoint:
               kind: current
             velocity_scale: 0.4
+            execution_timeout_s: 30.0
           children: []
           value_sources:
             path:
@@ -393,6 +387,7 @@ tree:
             tcp_endpoint:
               kind: current
             velocity_scale: 0.4
+            execution_timeout_s: 30.0
           children: []
           value_sources:
             path:
@@ -436,7 +431,7 @@ tree:
               position_m:
               - 0.22
               - 0.26
-              - 0.28
+              - 0.185
             selected_object_id: left_part
             target:
               component_id: ur5_robot
@@ -462,6 +457,7 @@ tree:
             tcp_endpoint:
               kind: current
             velocity_scale: 0.4
+            execution_timeout_s: 30.0
           children: []
           value_sources:
             goal:
@@ -480,6 +476,7 @@ tree:
             tcp_endpoint:
               kind: current
             velocity_scale: 0.4
+            execution_timeout_s: 30.0
           children: []
           value_sources:
             path:
@@ -523,6 +520,7 @@ tree:
             tcp_endpoint:
               kind: current
             velocity_scale: 0.4
+            execution_timeout_s: 30.0
           children: []
           value_sources:
             path:
@@ -609,11 +607,11 @@ tree:
                 position_max_m:
                 - 0
                 - 0
-                - 0
+                - 0.165
                 position_min_m:
                 - 0
                 - 0
-                - 0
+                - 0.165
               search_strategy: first_feasible
             target:
               component_id: ur5_robot
@@ -621,8 +619,8 @@ tree:
             tcp_endpoint:
               kind: current
             tool_position:
-              kind: named_preset
-              name: closed
+              kind: angular_rad
+              value_rad: 0.6
             tool_target:
               component_id: robotiq_2f_85
               command_target_id: gripper
@@ -639,6 +637,7 @@ tree:
             tcp_endpoint:
               kind: current
             velocity_scale: 0.4
+            execution_timeout_s: 30.0
           children: []
           value_sources:
             goal:
@@ -670,6 +669,7 @@ tree:
             tcp_endpoint:
               kind: current
             velocity_scale: 0.4
+            execution_timeout_s: 30.0
           children: []
           value_sources:
             path:
@@ -719,6 +719,7 @@ tree:
             tcp_endpoint:
               kind: current
             velocity_scale: 0.4
+            execution_timeout_s: 30.0
           children: []
           value_sources:
             path:
@@ -762,7 +763,7 @@ tree:
               position_m:
               - 0.22
               - -0.26
-              - 0.28
+              - 0.185
             selected_object_id: right_part
             target:
               component_id: ur5_robot
@@ -788,6 +789,7 @@ tree:
             tcp_endpoint:
               kind: current
             velocity_scale: 0.4
+            execution_timeout_s: 30.0
           children: []
           value_sources:
             goal:
@@ -806,6 +808,7 @@ tree:
             tcp_endpoint:
               kind: current
             velocity_scale: 0.4
+            execution_timeout_s: 30.0
           children: []
           value_sources:
             path:
@@ -849,6 +852,7 @@ tree:
             tcp_endpoint:
               kind: current
             velocity_scale: 0.4
+            execution_timeout_s: 30.0
           children: []
           value_sources:
             path:

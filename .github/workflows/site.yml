@@ -28,9 +28,12 @@ jobs:
     name: Build the page
     # manyforge-image runs in main's context (head_branch is main), so the
     # release is recognised by its tag: vVERSION names the built commit.
+    # A candidate run (a manual run on dev) never deploys the page.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
+      (github.event.workflow_run.conclusion == 'success' &&
+       !(github.event.workflow_run.event == 'workflow_dispatch' &&
+         github.event.workflow_run.head_branch == 'dev'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:

@@ -10,6 +10,8 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+# Generated at build time from manyforge_link_schema (OD-470 (bb)).
+src/generated
 *.local
 
 # Editor directories and files

@@ -22,21 +22,20 @@ core::Result<SelectedProgramProducts> LoadSelectedProgramProducts(
     const std::filesystem::path &package_root,
     const std::filesystem::path &program_artifact_root) {
   using Reply = core::Result<SelectedProgramProducts>;
-  const auto rejected = [](const char *reason) {
-    return Reply::Err({"program_applied_selection_unavailable",
-                       "The selected Program source products are unavailable",
-                       {{"reason", reason}}});
+  const auto rejected = [](const core::ErrorReason reason) {
+    return Reply::Err(
+        core::MakeError("program_applied_selection_unavailable", reason));
   };
   if (package_root.empty() ||
       (model_map && model_map->query().retained_bundle_id != bundle.retained_bundle_id()))
-    return rejected("program_selected_product_mismatch");
+    return rejected(core::ErrorReason::program_selected_product_mismatch);
   if (!program)
     return Reply::Ok({nullptr, nullptr});
   try {
     const auto &catalog_root = program_artifact_root.empty() ? package_root : program_artifact_root;
     const deployment::FilesystemVerifiedCatalogArtifactSource catalog(catalog_root);
     if (!model_map)
-      return rejected("program_selected_products_unavailable");
+      return rejected(core::ErrorReason::program_selected_products_unavailable);
     const auto &revision = program->program_revision;
     SelectedProgramProducts products;
     const auto read = [&](const std::filesystem::path &root) {
@@ -56,10 +55,10 @@ core::Result<SelectedProgramProducts> LoadSelectedProgramProducts(
         products.binding->value().program_revision != revision ||
         products.binding->value().node_environment !=
             products.program->value().node_environment)
-      return rejected("program_selected_products_unavailable");
+      return rejected(core::ErrorReason::program_selected_products_unavailable);
     return Reply::Ok(std::move(products));
   } catch (const std::exception &) {
-    return rejected("program_selected_record_invalid");
+    return rejected(core::ErrorReason::program_selected_record_invalid);
   }
 }
 

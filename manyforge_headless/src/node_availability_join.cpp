@@ -4,23 +4,38 @@
 #include "manyforge_headless/node_availability_join.hpp"
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <array>
+#include <memory>
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 #include <utility>
 
 namespace manyforge::headless {
 namespace {
 
 using content_identity::CanonicalValue;
+namespace core = manyforge::core;
 
 constexpr std::string_view kResponseInvalid = "program_runner_response_invalid";
 
-[[noreturn]] void ResponseInvalid(const std::string &message) {
-  throw OperatorAlarmError(std::string(kResponseInvalid), message);
+/// A malformed availability answer: the answer's field path, as the host
+/// reply's parse refused it.
+[[noreturn]] void ResponseInvalid(std::string path,
+                                  const core::ProblemKind kind) {
+  throw OperatorAlarmError(core::ProblemError(std::move(path), kind)
+                               .AsError(std::string(kResponseInvalid)));
+}
+
+/// A digest as the typed member holds it (an absent or non-text value is
+/// empty, never a crash).
+std::string DigestText(const CanonicalValue &value) {
+  return value.is_string() ? value.as_string() : std::string();
 }
 
 /// `object.get(name)`: the member, or null when absent or not an object.
@@ -62,7 +77,7 @@ CanonicalValue::Array JoinNodeAvailability(const CanonicalValue &environment,
       !Get(availability, "source").is_object() ||
       Get(availability, "schema_version") !=
           CanonicalValue("manyforge.program_node_availability.v2"))
-    ResponseInvalid("Program runner returned an invalid node-availability projection");
+    ResponseInvalid("availability", core::ProblemKind::wrong_type);
   const auto &source = *availability.find_object_member("source");
   const auto &runner = *availability.find_object_member("availability");
   const auto applied_source = Get(applied, "source");
@@ -96,7 +111,7 @@ CanonicalValue::Array JoinNodeAvailability(const CanonicalValue &environment,
           CanonicalValue("manyforge.node_execution_availability.v2") ||
       !implementations.is_array() || !core_implementations.is_array() ||
       implementations.as_array().size() != core_implementations.as_array().size())
-    ResponseInvalid("Program node availability does not identify the active environment");
+    ResponseInvalid("source", core::ProblemKind::mismatch);
 
   std::set<std::string> stale;
   const std::array<std::pair<std::string_view, std::string_view>, 3> kActive{{
@@ -117,25 +132,32 @@ CanonicalValue::Array JoinNodeAvailability(const CanonicalValue &environment,
   if (Get(runner, "program_binding_id") != Get(source, "program_binding_id"))
     stale.emplace("availability.program_binding_id");
   if (!stale.empty()) {
-    std::string message =
-        "Program node availability has not reached the active environment: ";
-    CanonicalValue::Array fields;
-    for (const auto &field : stale) {
-      if (!fields.empty()) message += ", ";
-      message += field;
-      fields.emplace_back(field);
-    }
+    link::ErrorDetailsProgramNodeT details;
+    // Every stale field, sorted by name (the set's order).
+    using Field = link::ErrorDetailsProgramNodeMismatchedFieldsItem;
+    static const std::map<std::string, Field, std::less<>> kFields{
+        {"applied_record_digest", Field::applied_record_digest},
+        {"availability.environment_digest", Field::availability_environment_digest},
+        {"availability.program_binding_id", Field::availability_program_binding_id},
+        {"graph_revision", Field::graph_revision},
+        {"node_environment_digest", Field::node_environment_digest},
+        {"program_binding_id", Field::program_binding_id},
+        {"program_revision", Field::program_revision},
+        {"retained_bundle_id", Field::retained_bundle_id},
+        {"scenario_id", Field::scenario_id},
+    };
+    std::vector<Field> fields;
+    fields.reserve(stale.size());
+    for (const auto &name : stale) fields.push_back(kFields.at(name));
+    details.mismatched_fields = std::move(fields);
+    auto digests =
+        std::make_unique<link::ErrorDetailsProgramNodeNodeEnvironmentDigestT>();
+    digests->active = DigestText(Get(environment, "environment_digest"));
+    digests->applied = DigestText(Get(applied, "node_environment_digest"));
+    digests->runner = DigestText(Get(source, "node_environment_digest"));
+    details.node_environment_digest = std::move(digests);
     throw NodeAvailabilityRefusal(
-        "program_node_availability_stale", std::move(message),
-        CanonicalValue::Object{
-            {"mismatched_fields", CanonicalValue(std::move(fields))},
-            {"node_environment_digest",
-             CanonicalValue(CanonicalValue::Object{
-                 {"active", Get(environment, "environment_digest")},
-                 {"applied", Get(applied, "node_environment_digest")},
-                 {"runner", Get(source, "node_environment_digest")},
-             })},
-        });
+        core::MakeError("program_node_availability_stale", std::move(details)));
   }
 
   CanonicalValue::Array projected;
@@ -155,13 +177,13 @@ CanonicalValue::Array JoinNodeAvailability(const CanonicalValue &environment,
                       return Get(runner_row, field) == Get(core_row, field);
                     });
     if (!agree)
-      ResponseInvalid("Program node availability disagrees with the active registry");
+      ResponseInvalid("implementations", core::ProblemKind::mismatch);
     CanonicalValue::Object row;
     for (const auto &[name, value] : core_row.as_object()) {
       if (name == "reasons") continue;
       const auto *member = runner_row.find_object_member(name);
       if (member == nullptr)
-        ResponseInvalid("Program node availability disagrees with the active registry");
+        ResponseInvalid("implementations", core::ProblemKind::mismatch);
       row.emplace_back(name, *member);
     }
     projected.emplace_back(std::move(row));
@@ -169,8 +191,7 @@ CanonicalValue::Array JoinNodeAvailability(const CanonicalValue &environment,
   if (Get(environment, "environment_digest") !=
       CanonicalValue(installed_environment_digest))
     throw NodeAvailabilityRefusal(
-        "program_node_availability_stale",
-        "Installed palette catalog does not match the active environment", {});
+        core::MakeError("program_node_availability_stale"));
   return projected;
 }
 

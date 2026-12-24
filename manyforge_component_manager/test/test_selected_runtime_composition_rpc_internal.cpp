@@ -61,7 +61,7 @@ TEST(SelectedRuntimeCompositionRpcInternal, HostApplyRequestRoundTripsThroughThe
   ASSERT_TRUE(request.valid());
   const auto encoded = EncodeSelectedRuntimeCompositionRpcRequest(request);
   EXPECT_TRUE(IsSelectedRuntimeCompositionRpcPacket(encoded));
-  EXPECT_EQ(encoded.substr(0U, 8U), std::string("MFNSRC7\0", 8U));
+  EXPECT_EQ(encoded.substr(0U, 8U), std::string("MFNSRC8\0", 8U));
   const auto decoded = DecodeSelectedRuntimeCompositionRpcRequestVariant(encoded);
   ASSERT_TRUE(std::holds_alternative<HostApplyRequest>(decoded));
   EXPECT_EQ(std::get<HostApplyRequest>(decoded), request);
@@ -79,7 +79,7 @@ TEST(SelectedRuntimeCompositionRpcInternal, HostApplyRequestRoundTripsThroughThe
   trailing.push_back('\0');
   EXPECT_THROW((void)DecodeSelectedRuntimeCompositionRpcRequestVariant(trailing),
                std::invalid_argument);
-  for (const char version : {'4', '6'}) {
+  for (const char version : {'4', '6', '7'}) {
     auto old_version = encoded;
     old_version[6] = version;
     EXPECT_FALSE(IsSelectedRuntimeCompositionRpcPacket(old_version));
@@ -158,9 +158,12 @@ TEST(SelectedRuntimeCompositionRpcInternal, HostApplyResultRoundTripsBothOutcome
   const HostApplyResult succeeded{HostApplyOutcome::kSucceeded, std::nullopt};
   const HostApplyResult failed{
       HostApplyOutcome::kFailed,
-      ErrorDTO{"apply_requires_inactive_component",
-               "configuration Apply cannot replace or remove enabled component arm.1",
-               {{"component_id", "arm.1"}}}};
+      [] {
+        link::ErrorDetailsApplyT details;
+        details.component_id = "arm.1";
+        return core::MakeError("apply_requires_inactive_component",
+                               std::move(details));
+      }()};
   for (const auto &result : {succeeded, failed}) {
     ASSERT_TRUE(result.valid());
     const auto bytes = EncodeSelectedRuntimeCompositionRpcResponse(result);
@@ -171,7 +174,7 @@ TEST(SelectedRuntimeCompositionRpcInternal, HostApplyResultRoundTripsBothOutcome
   }
   const HostApplyResult succeeded_with_error{HostApplyOutcome::kSucceeded, failed.error};
   const HostApplyResult failed_without_error{HostApplyOutcome::kFailed, std::nullopt};
-  const HostApplyResult failed_with_empty_error{HostApplyOutcome::kFailed, ErrorDTO{"", "", {}}};
+  const HostApplyResult failed_with_empty_error{HostApplyOutcome::kFailed, ErrorDTO{}};
   for (const auto &invalid : {succeeded_with_error, failed_without_error, failed_with_empty_error}) {
     EXPECT_FALSE(invalid.valid());
     EXPECT_THROW((void)EncodeSelectedRuntimeCompositionRpcResponse(invalid),
@@ -258,7 +261,7 @@ TEST(SelectedRuntimeCompositionRpcInternal, ActualMockLaunchIdentitiesRoundtripI
     ManagerComponentProcessInventoryResultDTO inventory{InstalledInventoryRequest(),
         {{ControllableComponentId(component), launch, 42, ProcessPresenceState::kAbsent,
           ControllerLaunchCleanupState::kDrained,
-          ControllerLaunchGroupDrainReceipt{42, component, launch, "2026-10-13T19:02:00Z"},
+          ControllerLaunchGroupDrainReceipt{42, component, launch, 1791918120000000000LL},
           std::nullopt}}};
     ASSERT_TRUE(inventory.valid());
     EXPECT_EQ(std::get<ManagerComponentProcessInventoryResultDTO>(DecodeSelectedRuntimeCompositionRpcResponse(
@@ -278,18 +281,16 @@ TEST(SelectedRuntimeCompositionRpcInternal, ActualMockLaunchIdentitiesRoundtripI
 
 TEST(SelectedRuntimeCompositionRpcInternal,
      RoundTripsFailureAndRejectsMalformedOrOversizedPackets) {
+  link::ErrorDetailsApplyT details;
+  details.component_id = "arm.1";
   const SelectedRuntimeCompositionRpcFailure failure{
-      ErrorDTO{"composition_failed",
-               "candidate could not be built",
-               {{"reason", "invalid_product"}}}};
+      core::MakeError(kScenarioCompositionRefusedCode, std::move(details))};
   const auto decoded = DecodeSelectedRuntimeCompositionRpcResponse(
       EncodeSelectedRuntimeCompositionRpcResponse(failure));
   const auto *round_trip =
       std::get_if<SelectedRuntimeCompositionRpcFailure>(&decoded);
   ASSERT_NE(round_trip, nullptr);
-  EXPECT_EQ(round_trip->error.code, failure.error.code);
-  EXPECT_EQ(round_trip->error.message, failure.error.message);
-  EXPECT_EQ(round_trip->error.details, failure.error.details);
+  EXPECT_EQ(round_trip->error, failure.error);
 
   auto request = EncodeSelectedRuntimeCompositionRpcRequest(HostRequest());
   request.push_back('\0');
@@ -318,7 +319,7 @@ TEST(SelectedRuntimeCompositionRpcInternal,
       {{ControllableComponentId("component-1"), "launch-old", 101,
         ProcessPresenceState::kAbsent, ControllerLaunchCleanupState::kDrained,
         ControllerLaunchGroupDrainReceipt{101, "component-1", "launch-old",
-                                          "2026-10-13T12:00:00Z"},
+                                          1791892800000000000LL},
         ContentDigest(std::string(kDigestOne))},
        {ControllableComponentId("component-1"), "launch-target", 102,
         ProcessPresenceState::kPresent,
@@ -353,8 +354,7 @@ TEST(SelectedRuntimeCompositionRpcInternal,
       {{ControllableComponentId("component-1"), "exact-launch", 105,
         ProcessPresenceState::kUnknown,
         ControllerLaunchCleanupState::kUnknown}},
-      ErrorDTO{"process_inventory_owner_changing",
-               "actual current owner coverage is unsettled", {}}};
+      core::MakeError("process_inventory_owner_changing")};
   ASSERT_TRUE(result.valid());
   EXPECT_EQ(std::get<ManagerComponentProcessInventoryResultDTO>(
                 DecodeSelectedRuntimeCompositionRpcResponse(
@@ -379,7 +379,7 @@ TEST(SelectedRuntimeCompositionRpcInternal,
       {{ControllableComponentId("component-1"), "launch-old", 101,
         ProcessPresenceState::kAbsent, ControllerLaunchCleanupState::kDrained,
         ControllerLaunchGroupDrainReceipt{101, "component-1", "launch-old",
-                                          "2026-10-13T12:00:00Z"}}}};
+                                          1791892800000000000LL}}}};
   ASSERT_TRUE(result.valid());
   const auto exact = result;
   result.process_occurrences.front().process_presence =
@@ -429,8 +429,10 @@ TEST(SelectedRuntimeCompositionRpcInternal, PhysicalInventoryDefaultPreservesExa
   ManagerComponentProcessInventoryResultDTO result{InstalledInventoryRequest(),
       {{ControllableComponentId("component-1"), "exact-launch", 105,
         ProcessPresenceState::kUnknown, ControllerLaunchCleanupState::kUnknown}}};
+  // Version 8: the wire carries a typed failure as its LinkError table
+  // (OD-516 (3.2)); the physical branch bytes are unchanged.
   const std::string golden(
-      "\x4d\x46\x4e\x53\x52\x43\x37\x00\x11\x00\x00\x00\x08\x62\x75\x6e"
+      "\x4d\x46\x4e\x53\x52\x43\x38\x00\x11\x00\x00\x00\x08\x62\x75\x6e"
       "\x64\x6c\x65\x2d\x30\x00\x00\x00\x07\x67\x72\x61\x70\x68\x2d\x30"
       "\x00\x00\x00\x47\x73\x68\x61\x32\x35\x36\x3a\x31\x31\x31\x31\x31"
       "\x31\x31\x31\x31\x31\x31\x31\x31\x31\x31\x31\x31\x31\x31\x31\x31"
@@ -476,7 +478,7 @@ TEST(SelectedRuntimeCompositionRpcInternal, NoneInventoryRoundTripsActualOwnerWi
        NoneInventoryRow(),
        {ControllableComponentId("retired.1"), "retired-launch", 102,
         ProcessPresenceState::kAbsent, ControllerLaunchCleanupState::kDrained,
-        ControllerLaunchGroupDrainReceipt{102, "retired.1", "retired-launch", "observed"}}}};
+        ControllerLaunchGroupDrainReceipt{102, "retired.1", "retired-launch", 1LL}}}};
   ASSERT_TRUE(result.valid());
   const auto bytes = EncodeSelectedRuntimeCompositionRpcResponse(result);
   EXPECT_EQ(std::get<ManagerComponentProcessInventoryResultDTO>(
@@ -510,7 +512,7 @@ TEST(SelectedRuntimeCompositionRpcInternal, NoneRowsRejectPhysicalFactsForeignKi
       case 5: row.process_presence = ProcessPresenceState::kUnknown; break;
       case 6: row.cleanup_state = ControllerLaunchCleanupState::kDrained; break;
       case 7: row.cleanup_state = ControllerLaunchCleanupState::kPending; break;
-      case 8: row.receipt = ControllerLaunchGroupDrainReceipt{123, "gripper.1", "fake", "now"}; break;
+      case 8: row.receipt = ControllerLaunchGroupDrainReceipt{123, "gripper.1", "fake", 1LL}; break;
       case 9: row.installed_runtime_identity.reset(); break;
       case 10: row.installed_runtime_identity = ContentDigest("not-a-digest"); break;
       case 11: row.pneumatic_none_owner.reset(); break;
@@ -635,6 +637,41 @@ TEST(SelectedRuntimeCompositionRpcInternal,
                 std::get<ManagerComponentProcessInventoryResultDTO>(
                     DecodeSelectedRuntimeCompositionRpcResponse(old_bytes))),
             old_bytes);
+}
+
+TEST(SelectedRuntimeCompositionRpcInternal,
+     TypedFailureCarriesItsExternalTextByteForByte) {
+  auto failure_error = core::MakeError("scenario_composition_refused");
+  failure_error.producer = "component_manager";
+  auto cause = core::MakeError("execution_host_candidate_inconsistent");
+  cause.producer = "component_manager";
+  core::SetCause(failure_error, std::move(cause));
+  // A controller's text is not NFC: the blob carries the exact bytes together
+  // with its cut flag, and the error its reference (C19, OD-547 (1)).
+  // Set directly: SetExternalText would NFC-normalize it at entry (OD-552);
+  // the wire itself keeps whatever bytes it is given.
+  failure_error.external_text = std::make_unique<core::ExternalText>();
+  failure_error.external_text->text = "e\xCC\x81";
+  ASSERT_NE(failure_error.external_text, nullptr);
+  failure_error.external_text->cut = true;
+  {
+    manyforge::core::ErrorReference reference;
+    reference.writer_epoch = 0x30ULL;
+    reference.sequence = 3U;
+    manyforge::core::SetReference(failure_error, reference);
+  }
+  const auto encoded = EncodeSelectedRuntimeCompositionRpcResponse(
+      SelectedRuntimeCompositionRpcFailure{failure_error});
+  const auto decoded = DecodeSelectedRuntimeCompositionRpcResponse(encoded);
+  const auto *failure =
+      std::get_if<SelectedRuntimeCompositionRpcFailure>(&decoded);
+  ASSERT_NE(failure, nullptr);
+  ASSERT_NE(failure->error.external_text, nullptr);
+  EXPECT_EQ(failure->error.external_text->text, "e\xCC\x81");
+  EXPECT_TRUE(failure->error.external_text->cut);
+  ASSERT_NE(failure->error.reference, nullptr);
+  EXPECT_EQ(failure->error.reference->sequence, 3U);
+  EXPECT_EQ(failure->error, failure_error);
 }
 
 } // namespace

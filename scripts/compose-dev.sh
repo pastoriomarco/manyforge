@@ -17,78 +17,92 @@ container_name=${MANYFORGE_DEV_CONTAINER_NAME:-manyforge-development-workbench}
 image=${MANYFORGE_DEV_IMAGE:-${MANYFORGE_ROS_FULL_IMAGE:-manyforge-ros-lyrical-full}}
 cache_base=${MANYFORGE_DEV_CACHE_BASE:-"$repo_root/.manyforge-dev"}
 runtime_root=${MANYFORGE_DEV_RUNTIME_STATE_ROOT:-"$cache_base/runtime/$container_name"}
-retention_helper="$repo_root/scripts/lib/export_retention.py"
-session_helper="$repo_root/scripts/lib/workbench_session.py"
 project=
 bootstrap_project=
 ros2_control=true
 started_container=false
+starter_name="$container_name-container-starter"
+starter_id=
+starter_workbench_args=()
 stopped_container_receipt=
 operator_instance=${MANYFORGE_DEV_LAUNCH_INSTANCE_ID:-}
 operator_digest=${MANYFORGE_DEV_LAUNCH_INPUT_DIGEST:-}
 operator_mode=false
 # true for `run`: the prebuilt manyforge image, not the source checkout.
 product=false
+product_image_override=false
 # What status and stop messages call this installation (./manyforge sets it).
 display_name=${MANYFORGE_DEV_DISPLAY_NAME:-Development workbench}
 container_ref=${MANYFORGE_DEV_EXPECTED_CONTAINER_ID:-$container_name}
+# The image ID, read once (prepare_native_build, or `run` when present).
+image_id=
 
-# Read the host project folders from the same site file used by the Manager.
-read_project_folders() {
-  project_folders=()
-  [[ -n ${MANYFORGE_DEV_SITE_SETTINGS:-} ]] || return 0
-  local reader_fd reader_pid
-  exec {reader_fd}< <(python3 - "$MANYFORGE_DEV_SITE_SETTINGS" "$repo_root" <<'PY'
-import importlib.util, json, os, sys
+helper_image_id=
 
-try:
-    if not os.path.isabs(sys.argv[1]):
-        raise ValueError("site settings path must be absolute")
-    with open(sys.argv[1], encoding="utf-8") as stream:
-        site = json.load(stream)
-    # The schema line, the members and the disk limits: the launchers' one
-    # Python reader (manyforge_operator/run_session.py), loaded by file.
-    spec = importlib.util.spec_from_file_location(
-        "manyforge_run_session", os.path.join(sys.argv[2], "manyforge_operator/run_session.py"))
-    run_session = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = run_session
-    spec.loader.exec_module(run_session)
-    run_session.site_disk_limits(site)
-    folders = site.get("project_folders", [])
-    if not isinstance(folders, list):
-        raise ValueError("project_folders must be a list of absolute host paths")
-    seen = set()
-    for folder in folders:
-        if not isinstance(folder, str) or not os.path.isabs(folder) or not os.path.isdir(folder):
-            raise ValueError(f"project folder must be an existing absolute directory: {folder!r}")
-        if folder in seen:
-            raise ValueError(f"project_folders repeats {folder!r}")
-        seen.add(folder)
-        name = os.path.basename(os.path.normpath(folder)) or "/"
-        if ":" in folder or "," in name or name != name.strip():
-            raise ValueError(f"unsupported project folder {folder!r}: paths cannot contain ':', and folder names cannot contain ',' or start or end with whitespace; rename the folder")
-        sys.stdout.buffer.write(os.fsencode(folder) + b"\0")
-except json.JSONDecodeError as error:
-    print(f"project_folder_invalid: site settings file must be JSON: {error}", file=sys.stderr)
-    raise SystemExit(64)
-except (OSError, ValueError, TypeError, AttributeError) as error:
-    print(f"project_folder_invalid: {error}", file=sys.stderr)
-    raise SystemExit(64)
-PY
+# Emit one length-prefixed record for scripts.lib.launcher_helper stdin.
+emit_helper_block() {
+  local name=$1 data=$2 byte_len
+  byte_len=$(LC_ALL=C printf '%s' "$data" | wc -c)
+  printf '%s %d\n' "$name" "$byte_len"
+  printf '%s' "$data"
+}
+
+# Resolve the local image ID required for throwaway helper containers (OD-542).
+# No host-Python fallback: fail fast with pull guidance if absent.
+require_helper_image() {
+  if [[ -n "$helper_image_id" ]]; then
+    return 0
+  fi
+  if [[ -n ${image_id:-} ]]; then
+    helper_image_id=$image_id
+    return 0
+  fi
+  helper_image_id=$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null) || {
+    echo "ManyForge image is unavailable locally: $image" >&2
+    echo "Pull it first with: docker pull $image" >&2
+    [[ "$display_name" != ManyForge ]] ||
+      echo "or name the image that ran: MANYFORGE_IMAGE=<image reference> ./manyforge ..." >&2
+    return 69
+  }
+}
+
+# The helpers of an existing container run in its own image: `run <reference>`
+# starts another image than the default one, which may not be here.
+use_container_image() {
+  helper_image_id=$(docker inspect -f '{{.Image}}' "$container_ref" 2>/dev/null) || helper_image_id=
+}
+
+# Run scripts.lib.launcher_helper inside one isolated throwaway container
+# (--network none, --read-only, only explicitly mounted host paths).
+# Usage: run_helper_container [docker_extra_args...] -- <launcher_helper_args...>
+run_helper_container() {
+  require_helper_image || return $?
+  local -a docker_args=(
+    --rm --init --user "$(id -u):$(id -g)"
+    --network none --read-only --security-opt no-new-privileges
+    --entrypoint python3
+    -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1
   )
-  reader_pid=$!
-  mapfile -d '' -t project_folders <&"$reader_fd"
-  exec {reader_fd}<&-
-  wait "$reader_pid" || return 64
+  if [[ "$product" != true && "$display_name" != ManyForge ]]; then
+    docker_args+=(-v "$repo_root:/workspace:ro" -w /workspace)
+  else
+    docker_args+=(-w /workspace)
+  fi
+  while (($#)); do
+    if [[ "$1" == -- ]]; then
+      shift
+      break
+    fi
+    docker_args+=("$1")
+    shift
+  done
+  docker run "${docker_args[@]}" "$helper_image_id" -m scripts.lib.launcher_helper "$@"
 }
 
-project_root_taken() {
-  local root
-  for root in "${project_roots[@]}"; do
-    [[ "$root" != "$1" ]] || return 0
-  done
-  return 1
-}
+# OD-543: single launcher constant for the highest RT priority ManyForge
+# configures (ros2_control_node stock default 50 and Isaac lane setting 50;
+# enforced <= 90 by test_od543_rtprio_constant_covers_every_configured_thread_priority).
+readonly rtprio_limit=50
 
 if [[ -n "$operator_instance" ]]; then
   operator_mode=true
@@ -97,52 +111,41 @@ if [[ -n "$operator_instance" ]]; then
   [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Operator requires an explicit full image ID" >&2; exit 64; }
 fi
 
-assert_owned_container() {
-  [[ "$operator_mode" == true ]] || return 0
-  docker inspect --format '{{json .}}' "$container_ref" | python3 -c '
-import json,sys
-row=json.load(sys.stdin); labels=row["Config"].get("Labels") or {}
-expected_id, image, instance, digest=sys.argv[1:]
-if (expected_id and row["Id"] != expected_id) or row["Image"] != image or labels.get("manyforge.launch-instance") != instance or labels.get("manyforge.launch-input-digest") != digest:
-    raise SystemExit("Refusing foreign or changed operator container")
-' "${MANYFORGE_DEV_EXPECTED_CONTAINER_ID:-}" "$image" "$operator_instance" "$operator_digest"
+# One container inspection: sets `inspect` (the JSON) and `running` (State.Running).
+# In operator mode refuses a foreign or changed container (pure bash, OD-542).
+inspect_owned() {
+  local out fields actual_id actual_image actual_instance actual_digest
+  out=$(docker inspect --format '{{json .}}{{"\n"}}{{.State.Running}}|{{.Id}}|{{.Image}}|{{index .Config.Labels "manyforge.launch-input-digest"}}|{{index .Config.Labels "manyforge.launch-instance"}}' "$container_ref") || return $?
+  inspect=${out%%$'\n'*}
+  fields=${out#*$'\n'}
+  # The instance label is last: a "|" in it cannot shift the other fields.
+  IFS='|' read -r running actual_id actual_image actual_digest actual_instance <<<"$fields"
+  if [[ "$operator_mode" == true ]]; then
+    local expected_id=${MANYFORGE_DEV_EXPECTED_CONTAINER_ID:-}
+    if { [[ -n "$expected_id" && "$actual_id" != "$expected_id" ]]; } ||
+       [[ "$actual_image" != "$image" ]] ||
+       [[ "$actual_instance" != "$operator_instance" ]] ||
+       [[ "$actual_digest" != "$operator_digest" ]]; then
+      echo "Refusing foreign or changed operator container" >&2
+      return 1
+    fi
+  fi
 }
 
-assert_runtime_root_available() {
-  local running
-  running=$(docker container ls --filter status=running --filter status=paused --filter status=restarting \
-    --quiet --no-trunc) || return $?
-  [[ -n "$running" ]] || return 0
-  local -a running_ids
-  mapfile -t running_ids <<<"$running"
-  docker inspect "${running_ids[@]}" | python3 -c '
-import json,os,sys
-root=os.path.realpath(sys.argv[1])
-try:
-    rows=json.load(sys.stdin)
-    if not isinstance(rows,list):
-        raise ValueError("container inspection is not a list")
-except (ValueError,TypeError) as error:
-    raise SystemExit("Could not verify exclusive ManyForge state root: "+str(error))
-for row in rows:
-    if not any(row["State"].get(key, False) for key in ("Running", "Paused", "Restarting")):
-        continue
-    for mount in row["Mounts"]:
-        if mount.get("Type") == "bind":
-            source=os.path.realpath(mount["Source"])
-            if os.path.commonpath((source,root)) in (source,root):
-                raise SystemExit("Refusing overlapping live ManyForge state root: "+root+" already bound by "+row["Id"])
-' "$runtime_root"
+assert_owned_container() {
+  [[ "$operator_mode" == true ]] || return 0
+  local inspect running
+  inspect_owned
 }
 
 operator_status() {
   local require_ready=${1:-false}
-  assert_owned_container || return $?
-  local inspect current code
-  inspect=$(docker inspect --format '{{json .}}' "$container_ref") || return $?
+  local inspect running current code
+  # One inspection: the ownership check, the running state and the output.
+  inspect_owned || return $?
   current=null
   code=69
-  if [[ $(docker inspect -f '{{.State.Running}}' "$container_ref") == true ]]; then
+  if [[ "$running" == true ]]; then
     # `run --project`: ready also requires that Scenario to be current.
     if current=$(docker exec "$container_ref" python3 scripts/dev-workbench.py status --operator-runtime --composer-port 9000 ${project:+--project "$project"}); then
       code=0
@@ -150,12 +153,10 @@ operator_status() {
       code=$?
       [[ -n "$current" ]] || current=null
     fi
+    docker exec "$container_ref" python3 -m scripts.lib.launcher_helper operator-status "$inspect" "$current" || return $?
+  else
+    run_helper_container -- operator-status "$inspect" "$current" || return $?
   fi
-  python3 -c '
-import json,sys
-row=json.loads(sys.argv[1]);workbench=json.loads(sys.argv[2])
-print(json.dumps({"container_id":row["Id"],"image_id":row["Image"],"labels":row["Config"].get("Labels") or {},"running":row["State"]["Running"],"workbench":workbench,"log_reference":"docker logs "+row["Id"]},sort_keys=True,separators=(",",":")))
-' "$inspect" "$current" || return $?
   if [[ "$require_ready" == true ]]; then
     return "$code"
   fi
@@ -168,6 +169,71 @@ frontend_ready() {
     >/dev/null 2>&1
 }
 
+# The workbench has written the session's ROS configuration and is waiting
+# for its own Zenoh router (it asks only when Zenoh is the effective
+# middleware). The router gets that session's settings (router.env: generated
+# or rmw_zenoh's default configuration). Join only that container's PID
+# namespace: its init owns the lifetime even on abrupt shutdown. The daemon
+# keeps the exec'ing shell's PID.
+# The router needs only ROS, not the image's build-tree entrypoint, which
+# refuses a build root this user cannot write.
+start_zenoh_router() {
+  local discovery="$runtime_root/current/ros-discovery"
+  docker run -d --rm --name "$container_name-zenoh-$session_id" \
+    --network host --pid=container:"$container_ref" --user "$(id -u):$(id -g)" \
+    --log-opt max-size=50m --log-opt max-file=3 \
+    --env HOME=/tmp --env-file "$discovery/router.env" \
+    -v "$discovery/router.pid:/tmp/router.pid" \
+    --entrypoint /bin/bash "$image_id" \
+    -ec 'source /opt/ros/lyrical/setup.bash; echo "$$" > /tmp/router.pid; exec /opt/ros/lyrical/lib/rmw_zenoh_cpp/rmw_zenohd' >/dev/null
+}
+
+# With discovery listed_hosts, one ready-to-use folder per listed host.
+print_peer_kits() {
+  local kit
+  for kit in "$runtime_root/current/ros-discovery/peer-kits"/*/; do
+    [[ -d "$kit" ]] || continue
+    echo "ROS peer kit for $(basename "$kit"): ${kit%/} (copy it to that machine; source ros.env.sh there)"
+  done
+}
+
+# Follows the container's standard output until serve prints its ready
+# line (dev-workbench.py _report_ready: one JSON object, indent 2, whose
+# top-level `ready` is true), until $1 (in SECONDS) or until the output ends.
+# Returns 0 ready, 1 timed out, 2 output ended (the container stopped).
+wait_for_ready_line() {
+  local deadline=$1 log_fd log_pid line remaining result=1 in_object=false ready=false
+  exec {log_fd}< <(docker logs --follow "$container_ref" 2>/dev/null)
+  log_pid=$!
+  while remaining=$((deadline - SECONDS)); ((remaining > 0)); do
+    if IFS= read -r -t "$remaining" -u "$log_fd" line; then
+      :
+    else
+      # A status above 128 is the timeout; anything else is the end.
+      (($? > 128)) || result=2
+      break
+    fi
+    case "$line" in
+      manyforge-zenoh-router-required)
+        if ! start_zenoh_router; then
+          echo "Could not start the cell's Zenoh router" >&2
+          result=2
+          break
+        fi ;;
+      # The prebuilt image prints each start-up phase as serve reaches it.
+      '{"startup_phase":'*)
+        [[ "$product" != true ]] || echo "  $(docker exec -i "$container_ref" python3 -m scripts.lib.launcher_helper startup-progress <<<"$line")" ;;
+      '{') in_object=true ready=false ;;
+      '  "ready": true,') ready=$in_object ;;
+      '}') [[ "$ready" != true ]] || { result=0; break; }
+           in_object=false ;;
+    esac
+  done
+  kill "$log_pid" 2>/dev/null || true
+  exec {log_fd}<&-
+  return "$result"
+}
+
 cleanup_failed_start() {
   result=$?
   if [[ $result -ne 0 && "$started_container" == true && "$operator_mode" == true ]]; then
@@ -176,6 +242,8 @@ cleanup_failed_start() {
     operator_status || true
   elif [[ $result -ne 0 && "$started_container" == true ]]; then
     stop_with_evidence || true
+  elif [[ $result -ne 0 && -n "$starter_id" ]]; then
+    stop_container_starter || true
   fi
   exit "$result"
 }
@@ -188,11 +256,12 @@ usage() {
 # The native build container's image, image-keyed cache, identity, build and
 # ROS settings, and source/cache mounts; the serve container uses the same.
 prepare_native_build() {
-  image_id=$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null) || {
+  [[ -n "$image_id" ]] || image_id=$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null) || {
     echo "Development image is unavailable: $image" >&2
     echo "Get it once with: ./scripts/compose-dev.sh pull (published image) or ./scripts/compose-dev.sh build (from source)" >&2
     return 69
   }
+  helper_image_id=$image_id
   image_key=${image_id#sha256:}
   cache_root="$cache_base/images/$image_key"
   # The full ROS image has its own development UID. Keep all bind-mounted
@@ -213,11 +282,11 @@ prepare_native_build() {
       return 69
     fi
   done
-  # Fast DDS talks over UDP loopback, not shared memory: a process killed
+  # Fast DDS's built-in default here is UDPv4. A process killed
   # after a hang leaves its SHM port behind; long-lived participants (the
   # execution host) keep writing into the unlinked old port, so a
   # replacement that reuses its participant id never receives their
-  # requests (Fast DDS 3.6.2). An explicit value is kept. rmw_fastrtps
+  # requests. An explicit value is kept. rmw_fastrtps
   # always adds SHM under ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST.
   export FASTDDS_BUILTIN_TRANSPORTS="${FASTDDS_BUILTIN_TRANSPORTS-UDPv4}"
   native_container=(--network host --init --user "$(id -u):$(id -g)" --env HOME=/runner/home)
@@ -229,6 +298,7 @@ prepare_native_build() {
       ROS_STATIC_PEERS FASTRTPS_DEFAULT_PROFILES_FILE FASTDDS_DEFAULT_PROFILES_FILE \
       FASTDDS_BUILTIN_TRANSPORTS \
       ROS_DISCOVERY_SERVER ROS_SUPER_CLIENT CYCLONEDDS_URI \
+      ZENOH_ROUTER_CONFIG_URI ZENOH_SESSION_CONFIG_URI ZENOH_CONFIG_OVERRIDE \
       MANYFORGE_ROS2_CONTROL_BUILD_TESTING MANYFORGE_ROS_DEPENDENCY_SETUP_SCRIPTS; do
     if [[ -v "$variable" ]]; then
       native_container+=(--env "$variable")
@@ -257,6 +327,125 @@ run_native_build() {
   }
 }
 
+# OD-214: wait for the starter's socket-ready event or the end of its output.
+wait_for_container_starter() {
+  local log_fd log_pid line ready=false
+  exec {log_fd}< <(exec docker logs --follow "$starter_id" 2>/dev/null)
+  log_pid=$!
+  while IFS= read -r -u "$log_fd" line; do
+    if [[ "$line" == "manyforge_container_starter ready" ]]; then
+      ready=true
+      break
+    fi
+  done
+  kill "$log_pid" 2>/dev/null || true
+  exec {log_fd}<&-
+  wait "$log_pid" 2>/dev/null || true
+  [[ "$ready" == true ]]
+}
+
+build_handeye_image() {
+  docker build --file "$repo_root/manyforge_handeye/Dockerfile" \
+    --build-arg "MANYFORGE_ROS_IMAGE=$image" \
+    --tag "manyforge-handeye:$(<"$repo_root/VERSION")" "$repo_root"
+}
+
+ensure_handeye_image() {
+  local version selected_version target published
+  version=$(<"$repo_root/VERSION") || return
+  if [[ "$product_image_override" == true ]]; then
+    selected_version=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image_id") || return
+    if [[ "$selected_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      version=$selected_version
+    fi
+  fi
+  target="manyforge-handeye:$version"
+  if docker image inspect "$target" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ "$product" == true || "$operator_mode" == true ]]; then
+    published="ghcr.io/pastoriomarco/$target"
+    docker pull "$published" >&2 && docker image tag "$published" "$target"
+  else
+    build_handeye_image >&2
+  fi
+}
+
+# OD-344: use the same local image and UID as the workbench, with the Docker
+# socket only in this network-isolated sidecar. The host sees just its Unix socket.
+start_container_starter() {
+  local docker_socket=${MANYFORGE_DEV_DOCKER_SOCKET:-/var/run/docker.sock}
+  local docker_group starter_root engine_root workbench_root mesh_store root
+  local -a mounts=() arguments=() model_roots=()
+  docker_group=$(stat -Lc %g "$docker_socket") || {
+    echo "Docker socket unavailable: $docker_socket" >&2
+    return 69
+  }
+  starter_root=$(realpath -m "$cache_base/container-starter/$container_name") || return 69
+  engine_root=$(realpath -m "$cache_base/engines") || return 69
+  workbench_root=$(realpath -m "$runtime_root") || return 69
+  mesh_store="$workbench_root/current/artifacts/raw-artifacts/sha256"
+  mkdir -p "$starter_root/socket" "$starter_root/configuration" "$engine_root" || return 69
+  # The socket folder has one short path in the starter and the workbench alike:
+  # a Unix socket path is limited to 107 bytes, and the host cache path may be longer.
+  mounts+=(-v "$starter_root/socket:/run/manyforge-container-starter")
+  for root in "$starter_root/configuration" "$engine_root"; do
+    mounts+=(-v "$root:$root")
+  done
+  [[ "$product" == true ]] || mounts+=(-v "$repo_root:/workspace:ro")
+  arguments=(--socket /run/manyforge-container-starter/starter.sock --engine-root "$engine_root"
+    --configuration-root "$starter_root/configuration" --container-user "$(id -u):$(id -g)"
+    --mesh-store "$mesh_store")
+  if [[ -n ${MANYFORGE_DEV_MODEL_ROOTS:-} ]]; then
+    IFS=: read -r -a model_roots <<<"$MANYFORGE_DEV_MODEL_ROOTS"
+    for root in "${model_roots[@]}"; do
+      [[ "$root" == /* && -d "$root" ]] || {
+        echo "A model root must be an absolute folder: $root" >&2
+        return 64
+      }
+      arguments+=(--model-root "$root")
+    done
+  fi
+  # The session's ROS folder (start preparation created it; the workbench
+  # writes it after this start), read at each container creation.
+  mounts+=(-v "$workbench_root/current/ros-discovery:$workbench_root/current/ros-discovery:ro")
+  arguments+=(--ros-discovery "$workbench_root/current/ros-discovery")
+  starter_id=$(docker run --detach --rm --name "$starter_name" --network none --init \
+    --user "$(id -u):$(id -g)" --group-add "$docker_group" \
+    --label "manyforge.container-starter-of=$container_name" \
+    --security-opt no-new-privileges:true --log-opt max-size=10m --log-opt max-file=2 \
+    --entrypoint python3 -e PYTHONDONTWRITEBYTECODE=1 \
+    -v "$docker_socket:/var/run/docker.sock" "${mounts[@]}" -w /workspace \
+    "$image_id" -m manyforge_container_starter "${arguments[@]}") || {
+    echo "The container starter did not start." >&2
+    return 69
+  }
+  if ! wait_for_container_starter; then
+    echo "The container starter exited before its socket was ready." >&2
+    return 69
+  fi
+  starter_workbench_args=(-v "$starter_root/socket:/run/manyforge-container-starter"
+    -e MANYFORGE_CONTAINER_STARTER_SOCKET=/run/manyforge-container-starter/starter.sock)
+}
+
+# The workbench retires its components first. Stopping the sidecar does not
+# stop any containers it launched, including on an unexpected disconnect.
+stop_container_starter() {
+  local id=$starter_id record owner
+  if [[ -z "$id" ]]; then
+    record=$(docker inspect --format '{{.Id}} {{index .Config.Labels "manyforge.container-starter-of"}}' \
+      "$starter_name" 2>/dev/null) || return 0
+    read -r id owner <<<"$record"
+    [[ -n "$id" && "$owner" == "$container_name" ]] || return 0
+  fi
+  # Outlast the starter's 10 s child-stop grace and leave time for removal.
+  docker stop --time 15 "$id" >/dev/null || {
+    echo "Failed to stop the container starter $starter_name." >&2
+    return 69
+  }
+  starter_id=
+}
+
 stop_with_evidence() {
   assert_owned_container || return $?
   # The Manager's stop sequence has no time limit of its own (OD-187): the
@@ -280,44 +469,66 @@ stop_with_evidence() {
     return 69
   fi
 
+  local starter_status=0
+  stop_container_starter || starter_status=$?
   if ! capture_stopped_container; then
     enforce_retained_limit || true
     return 69
   fi
+  return "$starter_status"
 }
 
+# The container's runtime state mount, resolved; empty without one (pure bash, OD-542).
 container_state_mount() {
-  docker inspect --format '{{json .Mounts}}' "$container_ref" | python3 -c '
-import json,sys
-mounts=json.load(sys.stdin)
-roots=[row["Source"] for row in mounts if row.get("Type")=="bind" and row.get("Destination")=="/tmp/manyforge-state"]
-if len(roots)>1: raise SystemExit("Ambiguous runtime state mount")
-print(roots[0] if roots else "")
-'
+  local raw line count=0 found=
+  raw=$(docker inspect --format '{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/tmp/manyforge-state")}}{{.Source}}{{"\n"}}{{end}}{{end}}' "$container_ref") || return $?
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    ((count += 1))
+    if ((count > 1)); then
+      echo "Ambiguous runtime state mount" >&2
+      return 1
+    fi
+    found=$line
+  done <<<"$raw"
+  [[ -z "$found" ]] || found=$(realpath "$found") || return $?
+  printf '%s\n' "$found"
 }
 
-rotate_quiescent_root() {
-  local runtime_root=$1
-  local -a aggregate=()
-  if [[ -z ${MANYFORGE_DEV_RUNTIME_STATE_ROOT:-} ]] && python3 -c '
-import pathlib,sys
-raise SystemExit(0 if pathlib.Path(sys.argv[1]).resolve().parent == pathlib.Path(sys.argv[2]).resolve() else 1)
-' "$runtime_root" "$cache_base/runtime"; then
-    aggregate=(--default-roots "$cache_base/runtime")
-  fi
-  if assert_runtime_root_available; then
-    local -a site=()
-    [[ -z ${MANYFORGE_DEV_SITE_SETTINGS:-} ]] || site=(--site-settings "$MANYFORGE_DEV_SITE_SETTINGS")
-    python3 "$retention_helper" rotate "$runtime_root" "${aggregate[@]}" "${site[@]}" || echo "WARNING ManyForge retention helper failed; runtime remains available" >&2
-  else
-    echo "WARNING ManyForge retention skipped: state root has another live user or inspection failed" >&2
-  fi
+# Pure-bash check whether runtime_root sits directly inside $cache_base/runtime.
+is_default_runtime_root() {
+  local target=$1 parent_dir default_dir
+  [[ -z ${MANYFORGE_DEV_RUNTIME_STATE_ROOT:-} ]] || return 1
+  parent_dir=$(dirname "$(realpath -m "$target")")
+  default_dir=$(realpath -m "$cache_base/runtime")
+  [[ "$parent_dir" == "$default_dir" ]]
+}
+
+# The 0.4.2 rotation rule: evidence rotation is skipped only while a running
+# container binds this state folder (or one that contains it), or when that
+# cannot be inspected; not whenever any container runs.
+state_root_in_use() {
+  local root running source sources
+  root=$(realpath -m "$1")
+  running=$(docker container ls --filter status=running --filter status=paused --filter status=restarting \
+    --quiet --no-trunc) || return 0
+  [[ -n "$running" ]] || return 1
+  local -a running_ids
+  mapfile -t running_ids <<<"$running"
+  sources=$(docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{.Source}}{{"\n"}}{{end}}{{end}}' \
+    "${running_ids[@]}") || return 0
+  while IFS= read -r source; do
+    [[ -n "$source" ]] || continue
+    source=$(realpath -m "$source")
+    if [[ "$source" == / || "$source" == "$root" || "$root" == "$source"/* || "$source" == "$root"/* ]]; then
+      return 0
+    fi
+  done <<<"$sources"
+  return 1
 }
 
 capture_stopped_container() {
-  local mounted_root timestamp evidence_root evidence_path partial_path inspect_format kind
-  local inspect_summary tail_path
-  local -a prepare_options=()
+  local mounted_root timestamp evidence_root evidence_path inspect_format kind
   [[ $(docker inspect -f '{{.State.Running}}' "$container_ref") == false ]] || {
     echo "Container $container_ref is not confirmed stopped; capture/removal refused" >&2; return 69;
   }
@@ -327,10 +538,8 @@ capture_stopped_container() {
     echo "Container is stopped and retained: $container_ref; manually export or explicitly remove after investigation." >&2
     return 69
   fi
-  mounted_root=$(python3 -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve())' "$mounted_root") || return 69
   timestamp=$(date -u +%Y%m%dT%H%M%SZ.%N)
   evidence_root="$mounted_root/evidence"
-  prepare_options=(--state-root "$mounted_root")
   kind=console_tail
   evidence_path="$evidence_root/$timestamp"
   if [[ -e "$evidence_path" ]]; then
@@ -341,39 +550,40 @@ capture_stopped_container() {
   inspect_format='{"container_id":{{json .Id}},"manyforge_export_kind":"'"$kind"'","image":{{json .Image}},"mounts":{{json .Mounts}},'
   inspect_format+='"state":{"status":{{json .State.Status}},"running":{{json .State.Running}},'
   inspect_format+='"exit_code":{{json .State.ExitCode}},"finished_at":{{json .State.FinishedAt}}}}'
-  if ! inspect_summary=$(docker inspect --format "$inspect_format" "$container_ref" | python3 -c '
-import json,sys
-data=sys.stdin.buffer.read(65537)
-if len(data)>65536: raise SystemExit("Stopped-container summary exceeds 64KB")
-row=json.loads(data)
-if row["state"]["running"] is not False or row["state"]["status"] not in ("exited","dead","created"):
-    raise SystemExit("Container is no longer stopped")
-print(json.dumps(row,separators=(",",":")))
-'); then
+  if ! inspect_raw=$(docker inspect --format "$inspect_format" "$container_ref"); then
     echo "Could not inspect the stopped-container capture." >&2
     echo "Container is stopped, capture failed, container retained: $container_ref; manually export or explicitly remove after investigation" >&2
     return 69
   fi
-  if ! partial_path=$(python3 "$retention_helper" prepare "$evidence_root" --timestamp "$timestamp" "${prepare_options[@]}" <<<"$inspect_summary"); then
-    echo "Could not prepare the stopped-container capture. Partial evidence: $evidence_root" >&2
+  inspect_len=$(LC_ALL=C printf '%s' "$inspect_raw" | wc -c)
+  local -a helper_mounts=(-i -v "$mounted_root:$mounted_root")
+  local -a helper_args=(stop-capture --state-root "$mounted_root" --timestamp "$timestamp")
+  if state_root_in_use "$mounted_root"; then
+    echo "WARNING ManyForge retention skipped: state root has another live user or inspection failed" >&2
+  else
+    helper_args+=(--rotate)
+    if is_default_runtime_root "$mounted_root"; then
+      local default_roots
+      default_roots=$(realpath -m "$cache_base/runtime")
+      helper_mounts+=(-v "$default_roots:$default_roots")
+      helper_args+=(--default-roots "$default_roots")
+    fi
+    if [[ -n ${MANYFORGE_DEV_SITE_SETTINGS:-} && -f "$MANYFORGE_DEV_SITE_SETTINGS" ]]; then
+      local site_dir
+      site_dir=$(dirname "$MANYFORGE_DEV_SITE_SETTINGS")
+      helper_mounts+=(-v "$site_dir:$site_dir:ro")
+      helper_args+=(--site-settings "$MANYFORGE_DEV_SITE_SETTINGS")
+    fi
+  fi
+  if ! {
+    printf '%d\n' "$inspect_len"
+    printf '%s' "$inspect_raw"
+    if docker logs --timestamps "$container_ref" 2>&1; then
+      printf '\n__MANYFORGE_LOGS_EOF_OK__\n'
+    fi
+  } | run_helper_container "${helper_mounts[@]}" -- "${helper_args[@]}" >/dev/null; then
+    echo "Could not capture stopped container. Partial evidence: $evidence_root" >&2
     echo "Container is stopped, capture failed, container retained: $container_ref; manually export or explicitly remove after investigation" >&2
-    return 69
-  fi
-  tail_path="$partial_path/.docker.log.next"
-  # Docker's receive time on every line, to match the tail to History times.
-  if ! docker logs --timestamps "$container_ref" 2>&1 | python3 "$retention_helper" tail "$tail_path"; then
-    echo "Could not copy container logs. Partial evidence: $partial_path" >&2
-    echo "Container is stopped, capture failed, container retained: $container_ref; manually export or explicitly remove after investigation" >&2
-    return 69
-  fi
-  if ! mv --no-target-directory "$tail_path" "$partial_path/docker.log"; then
-    echo "Could not replace bounded console tail. Partial evidence: $partial_path" >&2
-    echo "Container is stopped, capture failed, container retained: $container_ref; prior tail preserved" >&2
-    return 69
-  fi
-  if ! mv --no-clobber --no-target-directory "$partial_path" "$evidence_path" || [[ -e "$partial_path" ]]; then
-    echo "Could not finalize evidence folder. Partial evidence: $partial_path" >&2
-    echo "Container is stopped, capture failed, container retained: $container_ref" >&2
     return 69
   fi
   [[ $(docker inspect -f '{{.State.Running}}' "$container_ref") == false ]] || return 69
@@ -383,23 +593,23 @@ print(json.dumps(row,separators=(",",":")))
   fi
   echo "Evidence preserved at $evidence_path"
   [[ -z "$mounted_root" ]] || stopped_container_receipt="$evidence_path/docker-inspect.json"
-  [[ -z "$mounted_root" ]] || rotate_quiescent_root "$mounted_root"
 }
 
 enforce_retained_limit() {
-  local current=$container_ref current_id ids candidates older mode
+  local current=$container_ref current_id ids candidates older mode legacy_evidence
   current_id=$(docker inspect --format '{{.Id}}' "$current") || return 69
   ids=$(docker container ls --all --filter label=manyforge.dev.ros2-control --quiet --no-trunc) || return 69
   [[ -n "$ids" ]] || return 0
   local -a stopped_ids
   mapfile -t stopped_ids <<<"$ids"
-  candidates=$(docker inspect "${stopped_ids[@]}" | python3 "$retention_helper" retained "$repo_root" \
-    --current-id "$current_id" --legacy-evidence "${MANYFORGE_DEV_EVIDENCE_ROOT:-$cache_base/evidence}") || return 69
+  legacy_evidence=${MANYFORGE_DEV_EVIDENCE_ROOT:-$cache_base/evidence}
+  candidates=$(docker inspect "${stopped_ids[@]}" | run_helper_container -i -- retained "$repo_root" \
+    --current-id "$current_id" --legacy-evidence "$legacy_evidence") || return 69
   while read -r older mode; do
     [[ -n "$older" ]] || continue
     # Requalify the actual stopped occurrence immediately before retrying it.
-    [[ $(docker inspect "$older" | python3 "$retention_helper" retained "$repo_root" \
-      --current-id "$current_id" --legacy-evidence "${MANYFORGE_DEV_EVIDENCE_ROOT:-$cache_base/evidence}") == "$older $mode" ]] || continue
+    [[ $(docker inspect "$older" | run_helper_container -i -- retained "$repo_root" \
+      --current-id "$current_id" --legacy-evidence "$legacy_evidence") == "$older $mode" ]] || continue
     container_ref=$older
     if capture_stopped_container; then
       echo "Retried older retained container $older once; capture succeeded and container was removed" >&2
@@ -414,6 +624,55 @@ enforce_retained_limit() {
     fi
     container_ref=$current
   done <<<"$candidates"
+}
+
+# Collect Docker state needed by start-prep without exposing docker.sock to the
+# helper container (OD-542).
+emit_start_prep_stdin() {
+  local root=$1
+  local running running_json=
+  running=$(docker container ls --filter status=running --filter status=paused --filter status=restarting \
+    --quiet --no-trunc) || return $?
+  if [[ -n "$running" ]]; then
+    local -a running_ids
+    mapfile -t running_ids <<<"$running"
+    running_json=$(docker inspect "${running_ids[@]}") || return $?
+    emit_helper_block running_inspect "$running_json"
+  fi
+  local marker_file="$root/current/session.json"
+  if [[ -f "$marker_file" && ! -L "$marker_file" ]]; then
+    local prev_cid prev_sid all_ids prev_inspect older_live session_all
+    prev_cid=$(sed -nE 's/.*"container_id"[[:space:]]*:[[:space:]]*"([0-9a-f]{64})".*/\1/p' "$marker_file" | head -n 1 || true)
+    prev_sid=$(sed -nE 's/.*"session_id"[[:space:]]*:[[:space:]]*"([0-9a-f]{32})".*/\1/p' "$marker_file" | head -n 1 || true)
+    if [[ -n "$prev_cid" ]]; then
+      if prev_inspect=$(docker inspect --format '{{json .}}' "$prev_cid" 2>/dev/null); then
+        emit_helper_block prev_inspect_id "$prev_cid"
+        emit_helper_block prev_inspect "$prev_inspect"
+      else
+        emit_helper_block prev_inspect_id "$prev_cid"
+        emit_helper_block prev_inspect ""
+        if all_ids=$(docker container ls --all --quiet --no-trunc 2>/dev/null); then
+          emit_helper_block all_container_ids "$all_ids"
+        fi
+      fi
+    fi
+    if [[ -n "$prev_sid" ]]; then
+      if older_live=$(docker ps --quiet --no-trunc --filter "label=manyforge.workbench-session=$prev_sid" 2>/dev/null); then
+        emit_helper_block older_session_id "$prev_sid"
+        emit_helper_block older_session_live "$older_live"
+      else
+        emit_helper_block older_session_id "$prev_sid"
+        emit_helper_block older_session_live "__FAIL__"
+      fi
+      # Every container of the session, running or stopped: none proves that a
+      # start which failed before its container existed never ran a process.
+      if session_all=$(docker ps --all --quiet --no-trunc --filter "label=manyforge.workbench-session=$prev_sid" 2>/dev/null); then
+        emit_helper_block session_containers "$session_all"
+      else
+        emit_helper_block session_containers "__FAIL__"
+      fi
+    fi
+  fi
 }
 
 command=${1:-}
@@ -443,9 +702,10 @@ if [[ "$command" == run ]]; then
   # (.github/workflows/manyforge-image.yml): this release's tag by default, or
   # an explicit reference or digest. Pulled once when absent.
   published=ghcr.io/pastoriomarco/manyforge
+  [[ -z "$reference" ]] || product_image_override=true
   image=${reference:-$published:$(<"$repo_root/VERSION")}
   [[ $image != sha256:* ]] || image=$published@$image
-  docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image" >&2
+  image_id=$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null) || docker pull "$image" >&2
   product=true
   command=start
   set -- "${start_args[@]}"
@@ -462,6 +722,7 @@ case "$command" in
     MANYFORGE_ROS_FULL_IMAGE="$image" \
       NVIDIA_ISAAC_ROS_RELEASE_SUITE="${NVIDIA_ISAAC_ROS_RELEASE_SUITE:-$suite}" \
       docker compose -f "$repo_root/docker-compose.yaml" --profile ros-full build ros-jazzy-full
+    build_handeye_image
     echo "Built $image. Start the workbench with: $0 start"
     ;;
   pull)
@@ -503,8 +764,7 @@ case "$command" in
       exit 64
     fi
     # Removed variables: the disk limits are site settings members now.
-    for removed in MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT:disk_max_percent \
-        MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES:disk_always_free_bytes; do
+    for removed in MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES:disk_always_free_bytes; do
       if [[ -v ${removed%%:*} ]]; then
         echo "${removed%%:*} is no longer read: set ${removed#*:} in the site settings file (MANYFORGE_DEV_SITE_SETTINGS) and unset the variable" >&2
         exit 64
@@ -532,7 +792,7 @@ case "$command" in
       exit 69
     done <<<"$running_workbenches"
     if docker inspect "$container_ref" >/dev/null 2>&1; then
-      assert_owned_container || return $?
+      assert_owned_container || exit $?
       if [[ $(docker inspect -f '{{.State.Running}}' "$container_ref") == true ]]; then
         existing_ros=$(docker inspect -f '{{index .Config.Labels "manyforge.dev.ros2-control"}}' "$container_ref")
         if [[ "$existing_ros" == true && "$ros2_control" != true ]] ||
@@ -584,11 +844,10 @@ case "$command" in
       runtime_root=${MANYFORGE_DEV_RUNTIME_STATE_ROOT:?explicit runtime state root required}
     fi
     [[ "$runtime_root" == /* ]] || { echo "Runtime state root must be an absolute host path" >&2; exit 64; }
-    # The selected container is already absent here. A different live owned
-    # container must never share these journals, even with an explicit override.
-    assert_runtime_root_available || exit 69
-    if [[ "$operator_mode" != true ]]; then
+    created_runtime_root=false
+    if [[ "$operator_mode" != true && ! -d "$runtime_root" ]]; then
       mkdir -p "$runtime_root"
+      created_runtime_root=true
     fi
     startup_mounts=()
     operator_labels=()
@@ -629,7 +888,7 @@ case "$command" in
       serve_args+=(--composer-port 9000 --composer-bind-host 0.0.0.0
         --composer-static-dir /workspace/manyforge_composer/frontend/dist)
     fi
-    # Generic machine site facts (manyforge.site.v2), independent of Isaac.
+    # The standard workbench's machine site facts.
     if [[ "$operator_mode" != true && -n ${MANYFORGE_DEV_SITE_SETTINGS:-} ]]; then
       path=$MANYFORGE_DEV_SITE_SETTINGS
       [[ "$path" == /* ]] || { echo "Development site settings must be an absolute path" >&2; exit 64; }
@@ -637,29 +896,6 @@ case "$command" in
       parent=$(dirname "$path")
       [[ " ${startup_mounts[*]} " == *" $parent:$parent:ro "* ]] || startup_mounts+=(-v "$parent:$parent:ro")
       serve_args+=(--site-settings "$path")
-    fi
-    # Project folders are user-selected host directories. Reordering folders
-    # with equal basenames may change their destination suffixes.
-    read_project_folders
-    project_roots=()
-    project_mapping_arguments=()
-    for folder in "${project_folders[@]}"; do
-      project_name=$(basename -- "$(realpath -s -- "$folder")")
-      project_root="/projects/$project_name"
-      project_suffix=2
-      while project_root_taken "$project_root"; do
-        project_root="/projects/$project_name-$project_suffix"
-        ((project_suffix+=1))
-      done
-      startup_mounts+=(-v "$folder:$project_root")
-      project_roots+=("$project_root")
-      project_mapping_arguments+=("$folder" "$project_root")
-    done
-    project_environment=()
-    if ((${#project_roots[@]})); then
-      project_environment=(-e "MANYFORGE_DEV_PROJECT_ROOTS=$(IFS=,; printf '%s' "${project_roots[*]}")")
-      project_mappings=$(python3 -c 'import json,sys; print(json.dumps([{"hostPath": a, "containerPath": b} for a,b in zip(sys.argv[1::2],sys.argv[2::2])], separators=(",", ":")))' "${project_mapping_arguments[@]}")
-      project_environment+=(-e "MANYFORGE_PROJECT_ROOT_MAPPINGS=$project_mappings")
     fi
     writable_state=("$runtime_root" "$composer_state" "$runner_state")
     [[ "$product" == true ]] || writable_state+=("$cache_root/node_modules")
@@ -677,24 +913,73 @@ case "$command" in
     fi
     # The readiness deadline below starts only after this build step.
     [[ "$product" == true ]] || run_native_build || exit $?
-    rotate_quiescent_root "$runtime_root"
-    # Same inode lock as the child launcher: hold it across the final old-
-    # process proof, durable session switch and creation of the new container.
+    # Same inode lock as the child launcher: hold it across overlap check,
+    # rotation, durable session switch and creation of the new container.
     exec {session_lock_fd}<"$runtime_root"
     flock --exclusive --nonblock "$session_lock_fd" || { echo "Another workbench owns the state-root lock" >&2; exit 69; }
-    assert_runtime_root_available || exit 69
-    session_id=$(python3 -c 'import uuid;print(uuid.uuid4().hex)')
-    session_proof=()
-    [[ -z "$stopped_container_receipt" ]] || session_proof=(--stopped-container-receipt "$stopped_container_receipt")
-    [[ -z ${MANYFORGE_DEV_SITE_SETTINGS:-} ]] || session_proof+=(--site-settings "$MANYFORGE_DEV_SITE_SETTINGS")
-    python3 "$session_helper" "$runtime_root" --session-id "$session_id" --lock-fd "$session_lock_fd" "${session_proof[@]}" >/dev/null
+    locked_identity=$(stat -L -c '%d:%i' "/proc/self/fd/$session_lock_fd")
+    session_id=$(tr -d '-' </proc/sys/kernel/random/uuid)
+
+    # One throwaway helper container for the entire start phase (OD-542):
+    # validates site settings/project folders, verifies no overlapping live
+    # bind mount, rotates quiescent logs/evidence, and prepares the session.
+    prep_mounts=(-i -v "$runtime_root:$runtime_root")
+    prep_args=(start-prep --runtime-root "$runtime_root" --session-id "$session_id"
+      --locked-identity "$locked_identity" --rotate)
+    if is_default_runtime_root "$runtime_root"; then
+      default_roots=$(realpath -m "$cache_base/runtime")
+      prep_mounts+=(-v "$default_roots:$default_roots")
+      prep_args+=(--default-roots "$default_roots")
+    fi
+    if [[ -n "$stopped_container_receipt" ]]; then
+      prep_args+=(--stopped-container-receipt "$stopped_container_receipt")
+    fi
+    if [[ -n ${MANYFORGE_DEV_SITE_SETTINGS:-} ]]; then
+      site_dir=$(dirname "$MANYFORGE_DEV_SITE_SETTINGS")
+      prep_mounts+=(-v "$site_dir:$site_dir:ro")
+      prep_args+=(--site-settings "$MANYFORGE_DEV_SITE_SETTINGS")
+    fi
+    prep_records=()
+    prep_fd=
+    exec {prep_fd}< <(emit_start_prep_stdin "$runtime_root" | run_helper_container "${prep_mounts[@]}" -- "${prep_args[@]}")
+    prep_pid=$!
+    mapfile -d '' -t prep_records <&"$prep_fd"
+    exec {prep_fd}<&-
+    prep_rc=0
+    wait "$prep_pid" || prep_rc=$?
+    if ((prep_rc != 0)); then
+      if [[ "$created_runtime_root" == true ]]; then
+        rmdir "$runtime_root" 2>/dev/null || true
+      fi
+      if ((prep_rc == 64)); then
+        exit 64
+      fi
+      exit 69
+    fi
+
+    project_mappings=${prep_records[0]:-}
+    project_roots=()
+    for ((i = 1; i + 1 < ${#prep_records[@]}; i += 2)); do
+      folder=${prep_records[i]}
+      project_root=${prep_records[i + 1]}
+      if [[ ! -d "$folder" ]]; then
+        echo "project_folder_invalid: project folder must be an existing absolute directory: '$folder'" >&2
+        exit 64
+      fi
+      startup_mounts+=(-v "$folder:$project_root")
+      project_roots+=("$project_root")
+    done
+    project_environment=()
+    if ((${#project_roots[@]})); then
+      project_environment=(-e "MANYFORGE_DEV_PROJECT_ROOTS=$(IFS=,; printf '%s' "${project_roots[*]}")")
+      project_environment+=(-e "MANYFORGE_PROJECT_ROOT_MAPPINGS=$project_mappings")
+    fi
+
     session_environment=(-e "MANYFORGE_DEV_COLD_SESSION_ID=$session_id")
-    # Motion-trace snapshots for the debug export are kept by default in the
-    # capped store (64 MiB, oldest first); set it empty to keep traces inline.
-    export MANYFORGE_MOTION_TRACE_DIR="${MANYFORGE_MOTION_TRACE_DIR-/tmp/manyforge-state/motion-traces}"
-    for variable in MANYFORGE_MOTION_TRACE_DIR \
-        MANYFORGE_EXPERIMENTAL_RELEASE_TIMER \
-        MANYFORGE_EXPERIMENTAL_MIDTICK_STAMP MANYFORGE_EXPERIMENTAL_V0_PAYLOAD \
+    if [[ -v MANYFORGE_DEV_ISAAC_HOST ]]; then
+      session_environment+=(--env MANYFORGE_DEV_ISAAC_HOST)
+    fi
+    for variable in MANYFORGE_EXPERIMENTAL_MIDTICK_STAMP MANYFORGE_EXPERIMENTAL_V0_PAYLOAD \
         MANYFORGE_EXPERIMENTAL_SCHEDULED_SPRING_BACK_FAST \
         MANYFORGE_EXPERIMENTAL_RELEASE_TIMER_LATENCY_MS \
         MANYFORGE_EXPERIMENTAL_REPLACEMENT_START_ALLOWANCE_MS; do
@@ -705,8 +990,17 @@ case "$command" in
     while IFS= read -r variable; do
       [[ $variable != MANYFORGE_AI_* ]] || session_environment+=(--env "$variable")
     done < <(compgen -e)
+    rt_args=(--ulimit "rtprio=${rtprio_limit}:${rtprio_limit}")
     start_seconds=$SECONDS
     [[ "$product" != true ]] || echo "ManyForge $(<"$repo_root/VERSION"): starting ($image)"
+    # PYTHONPYCACHEPREFIX for `docker exec` too, which skips the entrypoint
+    # that sets it: the status reads use the image's bytecode.
+    # Start after overlap validation so the sidecar's source bind does not
+    # appear to be a pre-existing runtime-root user.
+    if ! ensure_handeye_image; then
+      echo "Hand-eye calibration image is unavailable. The workbench will start without calibration." >&2
+    fi
+    start_container_starter || exit $?
     container_ref=$(docker run -d \
       --name "$container_name" \
       --label "manyforge.dev.ros2-control=$ros2_control" \
@@ -714,11 +1008,14 @@ case "$command" in
       --label "manyforge.workbench-session=$session_id" \
       "${operator_labels[@]}" \
       "${native_container[@]}" \
+      "${starter_workbench_args[@]}" \
       "${startup_mounts[@]}" \
       --ulimit memlock=-1:-1 \
+      "${rt_args[@]}" \
       --log-opt max-size=50m \
       --log-opt max-file=3 \
       -e MANYFORGE_STATE_DIR=/var/lib/manyforge \
+      -e PYTHONPYCACHEPREFIX=/tmp/manyforge-pycache \
       "${session_environment[@]}" \
       "${project_environment[@]}" \
       -v "$runtime_root:/tmp/manyforge-state" \
@@ -728,29 +1025,25 @@ case "$command" in
       python3 scripts/dev-workbench.py "${serve_args[@]}")
     started_container=true
     [[ "$product" != true ]] || echo "  container started"
-    shown_phases=()
-    python3 "$session_helper" "$runtime_root" --session-id "$session_id" --lock-fd "$session_lock_fd" --bind-container-id "$container_ref"
+    # Bind container ID inside the already-running container (0 throwaway containers).
+    docker exec "$container_ref" python3 -m scripts.lib.launcher_helper bind-container \
+      /tmp/manyforge-state --session-id "$session_id" --locked-identity "$locked_identity" \
+      --container-id "$container_ref"
     # The running container is now the process-set boundary. Its launcher
     # takes the root flock before opening any store; contenders recheck all
     # live overlapping mounts while holding the lock before any rotation.
     exec {session_lock_fd}<&-
     deadline=$((SECONDS + ${MANYFORGE_DEV_START_TIMEOUT_SECONDS:-900}))
-    while ((SECONDS < deadline)); do
-      if [[ $(docker inspect -f '{{.State.Running}}' "$container_ref") != true ]]; then
-        docker logs --timestamps --tail 200 "$container_ref" >&2
-        exit 69
-      fi
+    # OD-470 (z) W4: wait for serve's ready line in the container's output
+    # (no polling), printing the start-up phases serve writes there as they
+    # come (OD-485 (a)); then one status read gives the output (the development
+    # workbench also needs frontend_ready first, as 0.4.1, decision 123a).
+    ready=0
+    wait_for_ready_line "$deadline" || ready=$?
+    if ((ready == 0)); then
+      print_peer_kits >&2
       if [[ "$operator_mode" == true || "$product" == true ]]; then
-        # Not yet ready is expected while it starts: only a timeout reports.
-        current=$(operator_status true 2>/dev/null) && ready=true || ready=false
-        if [[ "$product" == true ]]; then
-          # One line per phase reached; the full row stays in `status`.
-          while IFS=$'\t' read -r phase text; do
-            echo "  $text"
-            shown_phases+=("$phase")
-          done < <(python3 "$repo_root/scripts/lib/startup_progress.py" "${shown_phases[@]}" <<<"$current")
-        fi
-        if [[ "$ready" == true ]]; then
+        if current=$(operator_status true 2>/dev/null); then
           if [[ "$product" == true ]]; then
             echo "ManyForge is ready in $((SECONDS - start_seconds)) s: http://localhost:9000"
             echo "  From another machine: http://<this machine's address>:9000"
@@ -761,23 +1054,24 @@ case "$command" in
           started_container=false
           exit 0
         fi
-        sleep 1
-        continue
+      else
+        status_args=(status)
+        if [[ -n "$project" ]]; then
+          status_args+=(--project "$project")
+        fi
+        if frontend_ready && current=$(docker exec "$container_ref" python3 scripts/dev-workbench.py "${status_args[@]}" 2>/dev/null); then
+          echo "$current"
+          echo "Development workbench: http://localhost:3000"
+          started_container=false
+          exit 0
+        fi
       fi
-      status_args=(status)
-      if [[ -n "$project" ]]; then
-        status_args+=(--project "$project")
-      fi
-      if frontend_ready && current=$(docker exec "$container_ref" python3 scripts/dev-workbench.py "${status_args[@]}" 2>/dev/null); then
-        echo "$current"
-        echo "Development workbench: http://localhost:3000"
-        started_container=false
-        exit 0
-      fi
-      sleep 1
-    done
+    fi
     docker logs --timestamps --tail 200 "$container_ref" >&2
-    echo "Development workbench did not become ready before its bounded startup timeout." >&2
+    # Timed out (1); else the output ended: the container stopped (2).
+    if ((ready == 1)); then
+      echo "Development workbench did not become ready before its bounded startup timeout." >&2
+    fi
     exit 69
     ;;
   status)
@@ -788,12 +1082,14 @@ case "$command" in
       else
         # A daemon/transport error is not proof of absence.
         candidates=$(docker container ls --all --no-trunc --format '{{.ID}} {{.Names}}')
-        present=$(python3 -c '
-import sys
-ref=sys.argv[1]
-print(any(ref in line.split() for line in sys.stdin), end="")
-' "$container_ref" <<<"$candidates")
-        [[ "$present" == False ]] || { echo "Container inspection failed despite listed occurrence" >&2; exit 75; }
+        present=false
+        while read -r cid cname; do
+          if [[ "$cid" == "$container_ref" || "$cname" == "$container_ref" ]]; then
+            present=true
+            break
+          fi
+        done <<<"$candidates"
+        [[ "$present" == false ]] || { echo "Container inspection failed despite listed occurrence" >&2; exit 75; }
         echo '{"container_id":null,"running":false,"workbench":null}'
       fi
       exit $?
@@ -821,10 +1117,13 @@ print(any(ref in line.split() for line in sys.stdin), end="")
     fi
     (($# == 0)) || { usage; exit 64; }
     if docker inspect "$container_ref" >/dev/null 2>&1; then
+      use_container_image
       stop_with_evidence
     elif [[ "$keep_evidence" == true || "$operator_mode" == true ]]; then
       echo "Cannot preserve evidence: the $display_name container does not exist." >&2
       exit 69
+    else
+      stop_container_starter
     fi
     if [[ "$display_name" == "Development workbench" ]]; then
       echo "Development workbench is stopped. Build and npm caches were retained."
@@ -837,9 +1136,52 @@ print(any(ref in line.split() for line in sys.stdin), end="")
     ;;
   collect)
     # One bounded bug-report bundle of one run (--list: one line per run),
-    # read from the state root on the host; the application need not run and
-    # nothing in it changes.
-    python3 "$repo_root/scripts/lib/collect_bundle.py" "$runtime_root" "$@"
+    # read from the state root on the host; runs inside one read-only helper
+    # container with scratch TMPDIR inside the mounted output folder (OD-542).
+    collect_mounts=(-v "$runtime_root:$runtime_root:ro")
+    collect_list=false
+    collect_out=
+    collect_args=()
+    while (($#)); do
+      case "$1" in
+        --list)
+          collect_list=true
+          collect_args+=("$1")
+          shift
+          ;;
+        --out)
+          if (($# >= 2)); then
+            collect_out=$(realpath -m "$2")
+            collect_args+=(--out "$collect_out")
+            shift 2
+          else
+            collect_args+=("$1")
+            shift
+          fi
+          ;;
+        --out=*)
+          collect_out=$(realpath -m "${1#--out=}")
+          collect_args+=(--out "$collect_out")
+          shift
+          ;;
+        *)
+          collect_args+=("$1")
+          shift
+          ;;
+      esac
+    done
+    if [[ "$collect_list" != true ]]; then
+      if [[ -n "$collect_out" ]]; then
+        out_dir=$(dirname "$collect_out")
+      else
+        out_dir=$(pwd)
+      fi
+      mkdir -p "$out_dir"
+      collect_mounts+=(-v "$out_dir:$out_dir" -e "TMPDIR=$out_dir")
+      [[ -n "$collect_out" ]] || collect_mounts+=(-w "$out_dir")
+    fi
+    use_container_image
+    run_helper_container "${collect_mounts[@]}" -- collect "$runtime_root" "${collect_args[@]}"
     ;;
   *) usage; exit 64 ;;
 esac

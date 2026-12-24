@@ -22,23 +22,13 @@
 
 namespace manyforge::headless {
 
-/// A join refusal with its structured details (`program_node_availability_stale`).
-/// Its text is the refusal's own message (the code is `code()`), as the
-/// Python Headless join raised it.
+/// A join refusal as the typed error whole (`program_runner_response_invalid`
+/// or `program_node_availability_stale`, with its typed members); the code is
+/// `code()`. The Python Headless join emits it as it is.
 class NodeAvailabilityRefusal final : public OperatorAlarmError {
  public:
-  NodeAvailabilityRefusal(std::string code, std::string message,
-                          content_identity::CanonicalValue::Object details)
-      : OperatorAlarmError(std::move(code), message), message_(std::move(message)),
-        details_(std::move(details)) {}
-  [[nodiscard]] const char *what() const noexcept override { return message_.c_str(); }
-  [[nodiscard]] const content_identity::CanonicalValue::Object &details() const noexcept {
-    return details_;
-  }
-
- private:
-  std::string message_;
-  content_identity::CanonicalValue::Object details_;
+  explicit NodeAvailabilityRefusal(manyforge::core::ErrorDTO error)
+      : OperatorAlarmError(std::move(error)) {}
 };
 
 /// The request body of the Program owner's `node_availability` read:

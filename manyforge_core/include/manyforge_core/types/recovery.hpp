@@ -103,7 +103,6 @@ enum class MotionRetryIneligibilityReason {
   kEffectUncertain,
   kEffectObserved,
   kValidationNotConclusiveCollision,
-  kStopOwnerActive,
   kStrongerAuthorityActive,
   kLatchPresent,
   kStopNotSettled,
@@ -260,9 +259,6 @@ struct KernelRecoveryActionResultDTO {
   std::optional<ErrorDTO> error;
 };
 
-const char* stop_owner_kind_name(StopOwnerKind kind);
-const char* stop_certificate_outcome_name(StopCertificateOutcome outcome);
-const char* at_rest_evidence_name(AtRestEvidence evidence);
 const char* recovery_class_name(RecoveryClass recovery_class);
 const char* recovery_action_name(RecoveryAction action);
 const char* recovery_assessment_status_name(RecoveryAssessmentStatus status);

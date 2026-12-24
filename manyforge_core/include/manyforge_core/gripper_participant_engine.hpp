@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+
 #include <atomic>
 #include <functional>
 #include <manyforge_core/execution_recovery_support.hpp>
@@ -35,6 +37,11 @@ using GripperOwnerRecoverySource = std::function<std::optional<GripperOwnerRecov
 /// exact dispatch and recovery facts; no motion FSM, planner, worker or timer.
 /// All aliases of one physical gripper share this instance. The addressed owner
 /// still reserves resources and owns physical Stop/certificates.
+/// OD-499 (57) F11: while a gripper owner recovery is pending, its rest
+/// evidence is sampled at this period (the former host tick's, so no
+/// recovery completes later than before); never while none is pending.
+inline constexpr std::chrono::milliseconds kGripperOwnerRecoveryEvidencePeriod{5};
+
 class GripperParticipantEngine final : public IResolvedParticipantExecutionEngine,
                                        public IResolvedPreparedParticipantExecutionEngine,
                                        public IControlDomainExecutionPort {
@@ -44,8 +51,11 @@ class GripperParticipantEngine final : public IResolvedParticipantExecutionEngin
 
   /// Installed once by the retained owner; never supplied by a public caller.
   void InstallGripperOwnerRecoverySource(GripperOwnerRecoverySource source);
-  /// Called by the existing observation wake/periodic path; no motion is sent.
-  void AdvanceGripperOwnerRecovery() const;
+  /// Called on the host's reads of its components; no motion is sent.
+  /// Returns whether an owner recovery is still pending: its rest evidence
+  /// can only be sampled, so the host reads again within
+  /// `kGripperOwnerRecoveryEvidencePeriod` (OD-499 (57) F11).
+  bool AdvanceGripperOwnerRecovery() const;
   void notify_gripper_owner_loss_recorded(const std::string&, std::uint64_t,
                                            std::uint64_t) override;
   bool notify_exact_gripper_owner_loss_recorded(const std::string&, std::uint64_t,
@@ -58,8 +68,6 @@ class GripperParticipantEngine final : public IResolvedParticipantExecutionEngin
   GripperCommandStatusDTO get_gripper_status(const std::string& gripper_id) const override;
   bool rebuilt_gripper_unknown_pending(const std::string& gripper_id, std::uint64_t command_id,
                                         std::uint64_t generation) const override;
-  Result<std::uint64_t> stop_gripper(const std::string& gripper_id, std::uint64_t command_id,
-                                     std::uint64_t generation) override;
   Result<void> reset_gripper(const std::string& gripper_id, std::uint64_t command_id,
                              std::uint64_t generation) override;
   Result<std::uint64_t> PrepareCapabilityCommand(
@@ -126,7 +134,8 @@ class GripperParticipantEngine final : public IResolvedParticipantExecutionEngin
   void emit_event(KernelEvent event);
   struct PreparedCapabilityCommandSession;
   std::shared_ptr<const void> recovery_identity_ = std::make_shared<const int>(0);
-  void AdvanceGripperOwnerRecoveryFor(
+  /// Returns whether this session's owner recovery is still pending.
+  bool AdvanceGripperOwnerRecoveryFor(
       const std::shared_ptr<PreparedCapabilityCommandSession>& session) const;
   IGripperCommandBackend& backend_;
   IClock& clock_;

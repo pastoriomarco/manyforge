@@ -1,6 +1,7 @@
 import {
-  useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject,
+  memo, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject,
 } from 'react';
+import { ErrorHistoryLink } from './ErrorHistoryLink';
 
 import {
   displayRunId,
@@ -12,6 +13,7 @@ import {
 } from '../hooks/useProgramRuntime';
 import { busyLabel, busyReason, type BusyOperation } from '../state/busyOperation';
 import { RELOAD_INITIAL_SCENE_NOTE } from '../state/initialSceneApplied';
+import { ruleHoldsMessage } from '../state/commandRefusal';
 import type { RobotControlController } from '../hooks/useRobotControl';
 import type {
   AutomaticRetryAuditEvent,
@@ -47,17 +49,18 @@ import { activeProgramWaits, programWaitLine, type ProgramWait } from '../state/
 import type { SignalSample } from '../types/components';
 import {
   blockedReasonText,
+  executeBlockedReasons,
   haltCauseText,
   latchCauseText,
   latchSummary,
   runEndPresentation,
   type PresentationTone,
-  ruleHoldMeeting,
-} from '../state/componentPresentation';
+  ruleHoldMeeting, typedErrorText } from '../state/componentPresentation';
 import { PendingApplyNote, SettingsSubheading } from './SettingsScope';
 import { ProgramRunSetup, type AdmittedSpeedsView } from './ProgramRunSetup';
 import { api } from '../api/client';
 import { errorMessage } from '../state/structuralResource';
+import { requestOpenSettings } from '../state/settingsNavigation';
 import { ERROR_CATALOG } from '../api/errorCatalog.generated';
 import {
   isAutomaticRetryAuditEvent,
@@ -72,8 +75,16 @@ import {
   blackboardValueEditable,
   parseBlackboardValueDraft,
 } from './BlackboardValueEditor';
+import { blendMissCauses, blendReasonWithNode, isBlendReasonCode } from './programLookAhead';
+import { useHistoryFollow, type HistoryMark } from './ExecutionHistoryPanel';
+import type { HistorianListQuery } from '../api/client';
+import type { HistorianDetail, HistorianPage } from '../types/headless';
+import type { RosDiscoveryStatus } from '../types/api';
+import { RosNetworkSection } from './RosNetworkSection';
 import { PersistentKeyResetNotice, PersistentKeyValuesSection } from './PersistentKeyValues';
 import {
+  BRIEF_NOTICE_MS,
+  recordRecentNotice,
   useBriefNotice,
   usePublishWorkbenchNotices,
   type NoticeAction,
@@ -82,7 +93,9 @@ import {
 import {
   formatStructuredError,
   humanizeReasonCode,
+  runReason,
   structuredErrorText,
+  typedErrorDisplay,
 } from '../state/structuredError';
 
 
@@ -277,6 +290,13 @@ function nodeActivitySummary(statuses: Record<string, string>): string {
   const running = values.filter((status) => status === 'running').length;
   const stopped = values.filter((status) => status === 'held').length;
   return `${running} node${running === 1 ? '' : 's'} running · ${stopped} stopped`;
+}
+
+// Defer only the progress count. Warnings and command availability use the
+// current run, including the current held and unavailable node statuses.
+function NodeActivity({ statuses }: { statuses: Record<string, string> }) {
+  const displayed = useDeferredValue(statuses);
+  return useMemo(() => nodeActivitySummary(displayed), [displayed]);
 }
 
 const AUTOMATIC_RETRY_CAUSE_LABELS: Readonly<Record<string, string>> = {
@@ -562,6 +582,108 @@ function useBriefNewestAuditEvent<E extends RuntimeControlAuditEvent>(
   });
 }
 
+/** The History reads the blend-miss notices use (api.history by default). */
+export interface BlendMissHistoryReader {
+  list: (query: HistorianListQuery, signal?: AbortSignal) => Promise<HistorianPage>;
+  detail: (sequence: number, signal?: AbortSignal) => Promise<HistorianDetail>;
+}
+
+/**
+ * The brief warning for one History `blend_not_possible` record (OD-652): its
+ * motion (A), its typed cause, the node the cause names when not A, and the
+ * catalog title of the original refusal behind the cause. Keyed by run, node
+ * and attempt: one notice per miss. Null for a record without those facts.
+ */
+export function blendMissNotice(programRunId: number, payload: Record<string, unknown>): WorkbenchNotice | null {
+  const facts = payload.run_event;
+  if (typeof facts !== 'object' || facts === null) return null;
+  const { node_instance_id: node, node_attempt_id: attempt, reason, reason_node_instance_id: reasonNode,
+    error_reason: errorReason, join_failure: joinFailure, join_part: joinPart, join_check: joinCheck,
+    join_measured: joinMeasured, join_allowed: joinAllowed } = facts as Record<string, unknown>;
+  if (typeof node !== 'string' || typeof attempt !== 'number' || typeof reason !== 'string'
+    || !isBlendReasonCode(reason)) return null;
+  const cause = blendReasonWithNode(reason, typeof reasonNode === 'string' ? reasonNode : null);
+  // The record's flat join members name the failing check and its numbers.
+  const check = { details: { join_failure: joinFailure, join_part: joinPart, join_check: joinCheck,
+    join_measured: joinMeasured, join_allowed: joinAllowed } };
+  const causes = blendMissCauses(typeof errorReason === 'string' ? errorReason : null, check).trim();
+  return {
+    id: `program.blend-miss.${programRunId}.${node}.${attempt}`,
+    severity: 'warning',
+    domain: 'runtime',
+    title: `Blend at ${node} not possible: ${cause.charAt(0).toLowerCase()}${cause.slice(1)} — stopped exactly.`,
+    message: causes === '' ? 'Recorded in the run History.' : `${causes} Recorded in the run History.`,
+    history: { programRunId },
+  };
+}
+
+/**
+ * The brief warnings for blend misses (OD-652): one per History
+ * `blend_not_possible` record of the run, read in History order as History
+ * moves (the existing follow), each recorded in Recent and shown for
+ * BRIEF_NOTICE_MS without acknowledgement. Records before the first History
+ * mark the panel sees are history and announce nothing; a later run's records
+ * are new. A read History no longer keeps (a cursor gap) announces nothing.
+ */
+export function useBriefBlendMiss(
+  programRunId: number | null,
+  mark: HistoryMark | null,
+  history: BlendMissHistoryReader = api.history,
+): WorkbenchNotice[] {
+  const [live, setLive] = useState<WorkbenchNotice[]>([]);
+  // The History sequence read up to; null until the first mark (the baseline).
+  const cursor = useRef<number | null>(null);
+  const timers = useRef(new Set<number>());
+  // Before the follow below: the first mark is the baseline, never read.
+  useEffect(() => {
+    if (cursor.current === null && mark !== null) cursor.current = mark.lastSequence;
+  }, [mark]);
+  const read = async (query: HistorianListQuery, current: HistoryMark, signal: AbortSignal) => {
+    const announce = (notice: WorkbenchNotice) => {
+      recordRecentNotice(notice);
+      setLive((shown) => [...shown, notice]);
+      const timer = window.setTimeout(() => {
+        timers.current.delete(timer);
+        setLive((shown) => shown.filter((item) => item !== notice));
+      }, BRIEF_NOTICE_MS);
+      timers.current.add(timer);
+    };
+    try {
+      while (!signal.aborted && cursor.current !== null && cursor.current < current.lastSequence) {
+        const page = await history.list({ ...query, afterSequence: cursor.current }, signal);
+        if (signal.aborted) return;
+        for (const row of page.gap === null ? page.events : []) {
+          if (row.event.eventType === 'blend_not_possible' && row.event.programRunId !== null) {
+            const detail = await history.detail(row.sequence, signal);
+            if (signal.aborted) return;
+            const notice = blendMissNotice(row.event.programRunId, detail.event.payload);
+            if (notice !== null) announce(notice);
+          }
+          cursor.current = row.sequence;
+        }
+        // A filtered scan can advance even when it returned no rows.
+        cursor.current = page.nextAfterSequence
+          ?? Math.max(current.lastSequence, page.events.at(-1)?.sequence ?? 0);
+      }
+    } catch {
+      // A failed read announces nothing more; the next History move reads on
+      // from the last record read. The miss stays in History.
+    }
+  };
+  useHistoryFollow(
+    programRunId === null ? null : { programRunId, eventTypes: ['blend_not_possible'] },
+    mark,
+    read,
+  );
+  useEffect(() => () => {
+    for (const timer of timers.current) window.clearTimeout(timer);
+  }, []);
+  return live;
+}
+
+const NO_HISTORY_SUBSCRIPTION = () => () => undefined;
+const NO_HISTORY_MARK = (): HistoryMark | null => null;
+
 /** The brief warning for a newly unavailable io wait source (see the retry notice). */
 export function useBriefIoSourceUnavailable(
   programRunId: number | null,
@@ -630,7 +752,7 @@ export function recoveryClassLabel(
 ): string {
   if (offer.recoveryClass === 'runtime_collision') {
     const reason = RUNTIME_MONITOR_NON_CONTACT_REASONS.find(
-      (code) => offer.reason.code === code || offer.reason.details?.reason === code,
+      (code) => offer.reason.code === code || offer.reason.reason === code,
     );
     if (reason !== undefined) return ERROR_CATALOG[reason][0];
   }
@@ -654,8 +776,8 @@ export function runKeyValueText(row: ProgramRunKeyValue): string {
 
 /**
  * The run's declared keys with their current values. Read while mounted,
- * again whenever the run's projection (its revision or node statuses)
- * changes; no timer.
+ * again whenever the run's projection (its revision, node statuses or values
+ * revision: every value change, OD-470 (z) W13) changes; no timer.
  */
 export function ProgramRunKeyValuesSection({
   runId,
@@ -912,6 +1034,7 @@ export function ProgramKeysPanel({
           projectPath={state.applied.projectPath}
           appliedRevision={state.applied.programRevision}
           runId={state.run?.capture.programRunId ?? null}
+          valuesRevision={state.run?.valuesRevision ?? null}
           applicationStartId={controller.applicationStartId}
           sceneResourceIds={sceneResourceIds}
           frameProgram={{
@@ -960,21 +1083,20 @@ export function ProgramRuntimePanel({
   const simulationHeld = state.run === null || controls === null
     ? []
     : simulationHeldNodes(controls.audit, state.run.nodeStatuses);
-  const runReason = state.run?.reason ? formatStructuredError(state.run.reason) : null;
+  const runReasonStructured = state.run === null ? null : runReason(state.run);
+  const runReasonShown = runReasonStructured === null ? null : formatStructuredError(runReasonStructured);
   const runEnd = state.run?.runEnd == null ? null : runEndPresentation(state.run.runEnd);
   // Present only while the run is halting or halted (its `halt` is null otherwise).
   const haltCause = haltCauseText(state.run?.halt ?? null);
-  // A run in progress is shown by the run itself, not as a blocked reason.
-  const blockedReasons = (controller.readiness?.blocked_reasons ?? [])
-    .filter((reason) => reason.code !== 'run_in_progress' && reason.code !== 'program_motion_running');
+  const blockedReasons = executeBlockedReasons(controller.readiness);
   // A Close whose required grasp confirmation saw no evidence: the run's
   // reason reads as a failure.
-  const graspNotConfirmed = state.run?.reason?.code === 'grasp_not_confirmed';
+  const graspNotConfirmed = runReasonStructured?.code === 'grasp_not_confirmed';
   // A held failure carries its cause on the offer; the run's failure is set
   // only once the cycle itself requires recovery.
   const failureHold = recoveryOffer !== null && !ordinaryMotionHeld;
   const recoveryCause = cycleFailureMessage(cycleFailure)
-    ?? (failureHold ? recoveryOffer.reason.message || humanizeReasonCode(recoveryOffer.reason.code) : null);
+    ?? (failureHold ? typedErrorDisplay(recoveryOffer.reason, recoveryOffer.reason.origin).message : null);
   // Live motion of the whole Program, from the owner's group projection
   // (the Kernel's active-operation count is only set while a Stop settles).
   const allMotion = state.controls?.executionSelections.groups
@@ -1116,7 +1238,10 @@ export function ProgramRuntimePanel({
             <strong>{motionSummary}</strong>
             <small>
               {state.run
-                ? nodeActivitySummary(state.run.nodeStatuses)
+                ? <NodeActivity
+                    key={state.run.capture.programRunId}
+                    statuses={state.run.nodeStatuses}
+                  />
                 : state.runnerAvailable
                   ? 'No run is active.'
                   : 'Runner unavailable: this never proves that robot work stopped.'}
@@ -1125,7 +1250,7 @@ export function ProgramRuntimePanel({
         </div>
       )}
 
-      {enabled && controller.readiness?.can_execute !== true && blockedReasons.length > 0 && (
+      {enabled && blockedReasons.length > 0 && (
         <section className="program-feedback" aria-label="Execute and Resume blocked">
           <span>Execute and Resume are blocked:</span>
           <ul>
@@ -1142,14 +1267,20 @@ export function ProgramRuntimePanel({
         <div className="program-feedback" role="status">
           <span>Program motion stopped and held. Resume Motion replans from current state.</span>
         </div>
-      ) : runReason !== null && (
+      ) : runReasonShown !== null && (
         <div className={`program-feedback${failureHold || graspNotConfirmed ? ' error-state' : ''}`} role="status">
           <span>
-            {graspNotConfirmed ? <strong>{runReason.title}</strong> : runReason.title}
-            {runReason.message ? `: ${runReason.message}` : ''}
-            {runReason.rows.map((row) => (
+            {graspNotConfirmed ? <strong>{runReasonShown.title}</strong> : runReasonShown.title}
+            {runReasonShown.message ? `: ${runReasonShown.message}` : ''}
+            {runReasonShown.rows.map((row) => (
               <small key={row.label}>{` · ${row.label}: ${row.value}`}</small>
             ))}
+            {runReasonShown.historyReference !== undefined && (
+              <>
+                {' · '}
+                <ErrorHistoryLink reference={runReasonShown.historyReference} />
+              </>
+            )}
           </span>
         </div>
       )}
@@ -1339,11 +1470,12 @@ function transportRecoveryFacts(
   // The backend's cell latch, derived from component states.
   const cellLatch = program.cellLatch?.latched === true ? program.cellLatch : null;
   const recoveryOffer = state.controls?.recoveryOffer;
+  const runReasonStructured = state.run == null ? null : runReason(state.run);
   // The held node's own failure first: parallel branches can hold several
   // nodes, and the run status names only the run's reason.
   const programRecoveryMessage = cycleFailureMessage(cycleFailure)
-    ?? (recoveryOffer == null ? null : structuredErrorText(recoveryOffer.reason))
-    ?? (state.run?.reason ? structuredErrorText(state.run.reason) : state.run?.message)
+    ?? (recoveryOffer == null ? null : structuredErrorText(typedErrorDisplay(recoveryOffer.reason, recoveryOffer.reason.origin)))
+    ?? (runReasonStructured === null ? null : structuredErrorText(runReasonStructured))
     ?? 'Review the backend recovery requirements before continuing.';
   const programRecovery = state.run?.state === 'intervention_required'
     && recoveryOffer != null && recoveryOffer.recoveryClass !== 'ordinary_operator_stop';
@@ -1520,8 +1652,9 @@ export function deriveTransportGuidance({
       domain: 'recovery',
       title: `Manual ${gripper ? 'gripper' : 'motion'} recovery required`,
       message: `${target?.controllableComponentId} / ${target?.commandTargetId}. ${
-        operation.terminalError ?? operation.state.replaceAll('_', ' ')
-      }. Program Run remains blocked. Use Robot control → Reset operation.`,
+        (operation.terminalError === null ? null : typedErrorText(operation.terminalError))
+          ?? operation.state.replaceAll('_', ' ')
+      }. Program Run remains blocked. Use Robot control → Reset operation, or Reset in the Program controls.`,
       actions: onOpenManualRecovery === undefined ? undefined : [{
         id: 'open-recovery',
         label: `Open ${gripper ? 'gripper' : 'robot'} recovery`,
@@ -1638,6 +1771,21 @@ function programWaitNotice(
   io: readonly SignalSample[] | null,
   nowMs: number,
 ): WorkbenchNotice | null {
+  const activeRun = program.state.run;
+  if (activeRun?.state === 'stopping') {
+    const peers = Object.values(activeRun.nodeWaitValues ?? {}).flatMap((wait) =>
+      wait.kind === 'data_exchange' ? [`${wait.componentId} ${wait.operation}`] : []);
+    if (peers.length > 0) {
+      return {
+        id: 'program.waiting',
+        severity: 'info',
+        domain: 'runtime',
+        title: 'Stopping',
+        message: '',
+        pinnedLines: [...new Set(peers)].map((peer) => `Waiting for ${peer}`),
+      };
+    }
+  }
   const waits = programWaitsShown(program);
   if (waits.length === 0) return null;
   const run = program.state.run!;
@@ -1681,6 +1829,7 @@ export function executionGroupFallbackMessage(fallback: ExecutionGroupFallback):
 }
 
 const NO_PROGRAM_RUNNING = 'No Program is running.';
+const HALT_ACTIVE = 'Halt active. Press Execute to release it.';
 // Speed changes are refused during an Apply (no motion runs then).
 const APPLY_IN_PROGRESS = 'A Manager Apply is in progress.';
 /** With no Program the All column stays: its Stop is Stop all (OP-3). */
@@ -1888,7 +2037,9 @@ const ACTIVE_OPERATION_STATES: ReadonlySet<OperationStateName> = new Set([
 ]);
 const TERMINAL_RUN_STATES: ReadonlySet<ProgramRunStateName> = new Set(['stopped', 'succeeded', 'failed']);
 
-export function ProgramTransportControls({
+// Memoized: the viewer renders it on every viewer render; it renders again
+// only when one of its own inputs changes.
+export const ProgramTransportControls = memo(function ProgramTransportControls({
   enabled,
   program,
   robot,
@@ -1897,6 +2048,7 @@ export function ProgramTransportControls({
   onOpenRuntimeHistory,
   onOpenRobotControls,
   onOpenViewerSettings,
+  rosDiscovery,
   viewerPreviewActive = false,
   resetReloadRequest = 0,
 }: {
@@ -1910,6 +2062,8 @@ export function ProgramTransportControls({
   onOpenRobotControls?: () => void;
   /** The gear opens the 3D viewer settings (which include these controls). */
   onOpenViewerSettings?: () => void;
+  /** The running session's ROS network; absent when unknown. */
+  rosDiscovery?: RosDiscoveryStatus;
   /** A Draft scene or target preview is visible in the viewer. */
   viewerPreviewActive?: boolean;
   resetReloadRequest?: number;
@@ -2174,6 +2328,9 @@ export function ProgramTransportControls({
     const { retryAction, offer } = controls;
     if (retryAction === null) return '';
     if (!retryAction.enabled) {
+      if (retryAction.disabledReasonCode === 'program_halt_active') {
+        return HALT_ACTIVE;
+      }
       return retryAction.disabledReasonCode === 'failure_pause_containment_unconfirmed'
         ? 'Retry waits until stopping the Program\'s other motion is confirmed.'
         : `Retry is unavailable: ${(retryAction.disabledReasonCode ?? 'not allowed').replaceAll('_', ' ')}.`;
@@ -2271,7 +2428,8 @@ export function ProgramTransportControls({
   const requestProgramReset = async () => {
     if (!canReset) return;
     setResetSelection(NO_RESET_OPTIONS);
-    if (idleReset) {
+    // A stopped manual move always asks: the window offers its own reset.
+    if (idleReset || (stoppedManualMoves.length > 0 && !executionActive)) {
       setResetIntent('confirm');
       return;
     }
@@ -2314,6 +2472,12 @@ export function ProgramTransportControls({
     resetRequired,
   } = transportRecoveryFacts(program, robot);
   const recoveryRequired = manualRecovery.length > 0 || cellLatch !== null || programRecovery;
+  const stoppedManualMoves = manualRecovery.map((operation) => {
+    const { target } = manualRecoveryTarget(robot, operation);
+    return { operation, name: target === undefined
+      ? `operation ${operation.operationId}`
+      : `${target.controllableComponentId} / ${target.commandTargetId}` };
+  });
   const groupScaleStopAffects = (groupId: string): boolean => {
     if (['stopping', 'halting'].includes(state.run?.state ?? '') || state.pending === 'stop-all') return true;
     if (selections.some((group) => group.groupId === groupId && group.state === 'stopping')) {
@@ -2329,7 +2493,7 @@ export function ProgramTransportControls({
   const blockedReason = !enabled
     ? 'Control status unavailable. Commands are disabled until a current backend status is received.'
     : manualRecovery.length > 0
-      ? 'A manual operation requires recovery. Open Robot recovery and Reset operation.'
+      ? 'A stopped manual operation blocks the cell. Press Reset operation in Robot control, or Reset here.'
       : cellLatch !== null
         ? latchSummary(cellLatch)
         : programRecovery
@@ -2342,6 +2506,8 @@ export function ProgramTransportControls({
   const openManualRecovery = (operation: ManualRecoveryOperation) => {
     selectManualRecoveryTarget(robot, operation);
     onOpenRobotControls?.();
+    // Once the panel is shown, put the focus on its Reset operation.
+    requestAnimationFrame(() => requestOpenSettings('robot-recovery'));
   };
   const briefRetry = useBriefAutomaticRetry(
     program.state.run?.capture.programRunId ?? null,
@@ -2352,6 +2518,14 @@ export function ProgramTransportControls({
     program.state.run?.capture.programRunId ?? null,
     program.state.run === null ? null : program.state.controls?.runtimeControls?.audit ?? null,
   );
+  // OD-652: one brief warning per History blend-miss record of the run.
+  const historyMark = useSyncExternalStore(
+    robot.controlSource?.subscribeHistory ?? NO_HISTORY_SUBSCRIPTION,
+    robot.controlSource?.getHistoryMark ?? NO_HISTORY_MARK,
+    robot.controlSource?.getHistoryMark ?? NO_HISTORY_MARK,
+  );
+  const briefBlendMiss = useBriefBlendMiss(program.state.run?.capture.programRunId ?? null, historyMark);
+  usePublishWorkbenchNotices('program-blend-miss', briefBlendMiss);
   usePublishWorkbenchNotices('program-io-source', briefIoSource === null ? [] : [briefIoSource]);
   const briefTakeover = useBriefTakeoverFallback(
     program.state.run?.capture.programRunId ?? null,
@@ -2392,6 +2566,7 @@ export function ProgramTransportControls({
       reason: focusedHoldControls.canContinue ? null
         : runnerBusy ?? program.composerRefusalReason
           ?? (focusedHoldControls.continueAction.enabled ? null
+            : focusedHoldControls.continueAction.disabledReasonCode === 'program_halt_active' ? HALT_ACTIVE
             : `Continue is unavailable: ${(focusedHoldControls.continueAction.disabledReasonCode ?? 'not allowed').replaceAll('_', ' ')}.`),
       run: () => requestContinue(focusedHoldControls),
     },
@@ -2532,7 +2707,7 @@ export function ProgramTransportControls({
             const scaleReason = (program.applyInProgress ? APPLY_IN_PROGRESS : null)
               ?? scale?.error
               ?? group.runtimeScaleUnavailableReason
-              ?? scale?.status?.reason
+              ?? (scale?.status?.reason ? typedErrorText(scale.status.reason) : null)
               ?? 'The group has no qualified runtime velocity control.';
             const requestedScale = scale?.draft ?? scale?.status?.requestedScale ?? 1;
             const effectiveScale = scale?.status?.effectiveScale ?? null;
@@ -2560,7 +2735,7 @@ export function ProgramTransportControls({
                   title={noProgramColumn
                     ? NO_PROGRAM_RUNNING
                     : ruleHold !== null
-                    ? ruleHold.message
+                    ? ruleHoldsMessage(ruleHold.rule_id ?? null)
                     : retry !== null && retryTarget !== null
                     ? retryTitle(retryTarget)
                     : waitsForHold
@@ -2572,7 +2747,8 @@ export function ProgramTransportControls({
                         : group.state === 'running'
                           ? `${group.groupId} motion is running.`
                           : runnerBusy ?? program.composerRefusalReason
-                            ?? group.resumeUnavailableReason?.replaceAll('_', ' ')
+                            ?? (group.resumeUnavailableReason === 'program_halt_active' ? HALT_ACTIVE
+                              : group.resumeUnavailableReason?.replaceAll('_', ' '))
                             ?? `${releaseLabel} is unavailable for this group.`}
                   onClick={() => {
                     if (retryTarget !== null && retry !== null) {
@@ -2590,7 +2766,8 @@ export function ProgramTransportControls({
                     type="button"
                     className="danger-button transport-group-stop"
                     disabled={!owner.canContinue || ruleHold !== null}
-                    title={ruleHold?.message ?? runnerBusy ?? 'Continuing fails the node'}
+                    title={(ruleHold === null ? undefined : ruleHoldsMessage(ruleHold.rule_id ?? null)) ?? runnerBusy
+                      ?? (owner.continueAction.disabledReasonCode === 'program_halt_active' ? HALT_ACTIVE : 'Continuing fails the node')}
                     aria-label={`Continue ${group.groupId}: fail held node ${owner.offer.nodeInstanceId}`}
                     onClick={() => requestContinue(owner)}
                   >{owner.continuePending ? 'Continuing' : 'Continue'}</button>
@@ -2711,7 +2888,9 @@ export function ProgramTransportControls({
             className={canReset ? 'transport-reset transport-unique-control meaningful' : 'transport-reset transport-unique-control'}
             disabled={!canReset || resetIntent !== null}
             title={busyReason(runtimeOperation) ?? (canReset
-              ? resetRequired ? 'Reset the completed Program cycle.'
+              ? stoppedManualMoves.length > 0 && !executionActive
+                ? 'Clear the stopped manual operation, or reset the Program too.'
+                : resetRequired ? 'Reset the completed Program cycle.'
                 : executionActive
                   ? 'Stop all Program motion, then confirm ending this run and resetting the Program.'
                   : idleReset ? 'Reload the initial Scene or reset robot positions.'
@@ -2940,6 +3119,7 @@ export function ProgramTransportControls({
             })}
           />
         </details>
+        {rosDiscovery !== undefined && <RosNetworkSection status={rosDiscovery} />}
         {onOpenRuntimeHistory && (
           <button
             type="button"
@@ -3030,6 +3210,22 @@ export function ProgramTransportControls({
                 <li>the next Execute starts the tree from the beginning.</li>
               </ul>
             </>}
+          {stoppedManualMoves.length > 0 && (
+            <div className="notice severity-warning transport-reset-manual">
+              <p>
+                <strong>A stopped manual operation blocks the cell</strong>
+                {' '}({stoppedManualMoves.map(({ name }) => name).join(', ')}).
+                {' '}Reset Program clears it too. To clear only the manual operation, use Reset operation in
+                {' '}Robot control.
+              </p>
+              {onOpenRobotControls !== undefined && (
+                <button type="button" onClick={() => {
+                  setResetIntent(null);
+                  openManualRecovery(stoppedManualMoves[0].operation);
+                }}>Go to Reset operation</button>
+              )}
+            </div>
+          )}
           <fieldset className="transport-reset-options">
             <label className="toggle-control" title={reloadUnavailableReason ?? undefined}>
               <input
@@ -3181,4 +3377,4 @@ export function ProgramTransportControls({
       </OverlayPanel>
     </>
   );
-}
+});

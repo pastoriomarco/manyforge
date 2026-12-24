@@ -11,12 +11,31 @@
 #include <manyforge_core/types/motion_interrupt.hpp>
 #include <manyforge_core/types/prepared_execution.hpp>
 #include <manyforge_core/types/prepared_participant_stop_plan.hpp>
+#include <manyforge_core/types/projection_common.hpp>
 #include <manyforge_core/types/stop_event.hpp>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <vector>
 
 namespace manyforge::core {
+
+/// Qualification of the optional join. Standalone preparation succeeded independently.
+/// kSourceUnreported: A's own execution (a fresh dispatch, or a path adopted
+/// at a blend) has published no progress yet, so the cut cannot be checked
+/// yet; not a missed deadline. A preparation reports such a built joined
+/// path ready (the arm awaits the report, OD-662); the arm and send checks
+/// refuse it.
+enum class PreparedJoin { kNone, kReady, kMissedDeadline, kCollision, kUnavailable, kSourceUnreported };
+using JoinFailure = link::ErrorDetailsPlanningFailureJoinFailure;
+struct PreparedJoinResult final {
+  PreparedJoin status{PreparedJoin::kNone};
+  std::optional<JoinFailure> failure{};
+  /// kUnavailable: the typed refusal of the joined path (the planner's, or
+  /// final validation's), when one refused it; its details name the check.
+  /// kCollision: the validation's error, whose details name the bodies.
+  std::optional<ErrorDTO> error{};
+};
 
 namespace detail {
 struct MotionResumeIntent;
@@ -47,6 +66,9 @@ struct ResolvedPreparedMotionReplacementContextDTO final {
   /// Optional cap measured from the same preparation start; connector and
   /// validation keep the whole preparation deadline.
   std::optional<std::int64_t> planning_budget_ns{};
+  /// OD-603: shared send gate and controller acceptance decision for a
+  /// validated join. No takeover budget, scale hold or D9 proof.
+  std::shared_ptr<ExecutionDispatchToken> blend_token{};
 };
 
 struct ResolvedMotionInterruptScopeActionDTO final {
@@ -65,14 +87,15 @@ struct ResolvedPreparedMotionExecutionRequestDTO final {
   double deployment_maximum_tcp_linear_speed_mps{};
   std::vector<HardStopResourceLimitDTO> retained_default_stop_limits;
   MotionInterruptNodeCategory stop_node_category{MotionInterruptNodeCategory::kGeneric};
-  std::shared_ptr<const PreparedParticipantStopPlanDTO> ordinary_stop_plan;
-  std::shared_ptr<const PreparedParticipantStopPlanDTO> fault_stop_plan;
+  VerifiedParticipantStopPlan ordinary_stop_plan;
+  std::optional<VerifiedParticipantStopPlan> fault_stop_plan;
   // Existing owner supplies semantic destinations only, never old dispatch authority.
   std::shared_ptr<const detail::MotionResumeIntent> continuation{};
   std::optional<ResolvedPreparedMotionReplacementContextDTO> replacement{};
   /// Exact sealed actions, supplied by the existing addressed admission owner.
   /// An empty/missing action cannot implicitly authorize a desired trip.
   std::vector<ResolvedMotionInterruptScopeActionDTO> interrupt_scope_actions{};
+  std::optional<std::uint64_t> prepared_request_id{};
 };
 
 enum class ResolvedPreparedMotionExecutionStateDTO : std::uint8_t {
@@ -114,6 +137,7 @@ struct ResolvedPreparedMotionExecutionSnapshotDTO final {
   std::shared_ptr<const PreparedOperationParticipantDTO> last_dispatched_participant{};
   std::optional<PreparedMotionReplacementObservationDTO> replacement{};
   std::optional<ResolvedPreparedMotionSpringColdResultDTO> spring_cold_result{};
+  bool prepared_used{};
 };
 
 /// Complete owner-issued authority for preparing one non-trajectory command
@@ -176,6 +200,21 @@ class IResolvedPreparedParticipantExecutionEngine {
  public:
   virtual ~IResolvedPreparedParticipantExecutionEngine() = default;
 
+  /// Qualification of the exact bound lane, read without a transport call.
+  virtual bool SupportsScheduledReplacement() const noexcept { return false; }
+
+  /// OD-603: computation on the preparation pool only. No execution identity,
+  /// backend preparation or dispatch. Only robot motion engines support it.
+  /// The last argument (OD-671): the predecessor asks B's goal to be
+  /// resolved again just before the blend is sent.
+  virtual Result<void> PrepareSpeculativeMotion(
+      std::uint64_t, ExecuteRequestDTO, std::optional<std::uint64_t>,
+      std::optional<SceneRevision>, std::stop_token = {}, double = 0.0, bool = false) {
+    return Result<void>::Err(ErrorCode::kUnsupportedCapability);
+  }
+  virtual PreparedJoinResult JoinedPathStatus(std::uint64_t) const noexcept { return {}; }
+  virtual void DiscardSpeculativeMotion(std::optional<std::uint64_t> = std::nullopt) noexcept {}
+
   virtual Result<std::uint64_t> PrepareMotion(
       ResolvedPreparedMotionExecutionRequestDTO request) = 0;
 
@@ -208,6 +247,13 @@ class IResolvedPreparedParticipantExecutionEngine {
                                                            std::uint64_t /*candidate_id*/) {
     return Result<bool>::Err(ErrorCode::kUnsupportedCapability);
   }
+
+  /// OD-662: true while the incumbent is otherwise capturable but has no
+  /// published progress sample yet (its only capture refusal). The engine then
+  /// emits `kReplacementSourceReported` once, at the publication that ends the
+  /// wait (or when the source stops awaiting it), or `kReplacementSourceEnded`
+  /// when the source ended first. Never blocks.
+  virtual bool AwaitMotionReplacementSource(std::uint64_t /*execution_id*/) { return false; }
 
   /// Read one exact incumbent source without changing preparation or effects.
   virtual Result<PreparedMotionReplacementSourceDTO> CaptureMotionReplacementSource(

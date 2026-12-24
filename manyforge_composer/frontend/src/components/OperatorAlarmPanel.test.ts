@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { ERROR_CATALOG } from '../api/errorCatalog.generated';
 import { OperatorAlarmPanel, operatorAlarmCause, operatorAlarmStatus } from './OperatorAlarmPanel';
+import { typedErrorText } from '../state/componentPresentation';
 
 describe('operator alarm presentation', () => {
   it('renders adapter-supplied lifecycle copy and exact-record action context', () => {
@@ -55,12 +56,16 @@ describe('operator alarm presentation', () => {
       message: 'Program operation failed',
       operatorResponse: 'Review the original operation failure.',
       details: {
-        failure: { code: 'ik_failed', message: 'RoboPlan could not resolve the pose goal' },
+        // The run owner's typed error whole (C19; live regression).
+        failure: {
+          code: 'ik_failed', details: {}, producer: 'candidate_worker', reason: 'native_ik_no_solution',
+        },
         node_instance_id: 'unreachable_hold',
         occurrence_count: 1,
       },
     };
-    const cause = 'RoboPlan could not resolve the pose goal';
+    const cause = typedErrorText({ code: 'ik_failed', reason: 'native_ik_no_solution' });
+    expect(cause).not.toBe('Program operation failed');
     const status = 'Program operation failed · node unreachable_hold · Active · '
       + 'Acknowledgement required · High priority · 1 occurrence';
     expect(operatorAlarmCause(alarm)).toBe(cause);
@@ -71,6 +76,9 @@ describe('operator alarm presentation', () => {
     expect(html).toContain('<p>Review the original operation failure.</p>');
     // The full details table stays, collapsed under Technical details.
     expect(html).toMatch(/<details class="kernel-error-technical"><summary>Technical details<\/summary>.*node instance id/);
+    // A composed failure message (session, disk) is the cause as written.
+    expect(operatorAlarmCause({ ...alarm, details: { failure: { message: 'Disk is full' } } }))
+      .toBe('Disk is full');
     // Without a failure message the alarm message is the cause.
     expect(operatorAlarmCause({ ...alarm, details: { failure: { message: '' } } }))
       .toBe('Program operation failed');

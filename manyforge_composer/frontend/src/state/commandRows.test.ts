@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import type { ApplyCommandRow, CommandEnd, CommandRow } from '../types/api';
+import type { ApplyCommandRow, CommandRow, CommandEnd, JsonValue, RunnerCommandRow } from '../types/api';
 import { authoringOperation, busyReason } from './busyOperation';
 import {
   awaitCommandSuccess,
@@ -13,12 +13,18 @@ import {
 
 const KEY = 'a'.repeat(32);
 
-function row(overrides: Partial<CommandRow> = {}): CommandRow {
+function row(overrides: Partial<RunnerCommandRow> = {}): RunnerCommandRow {
   return { kind: 'start', requestKey: KEY, step: 'claiming', acceptedAtNs: 1, end: null, ...overrides };
 }
 
-function ended(outcome: CommandEnd['outcome'], code: string | null, details: CommandEnd['details'] = null): CommandEnd {
-  return { outcome, code, details, finishedAtNs: 2 };
+function ended(
+  outcome: CommandEnd['outcome'], code: string | null, details: Record<string, JsonValue> = {},
+): CommandEnd {
+  return {
+    outcome,
+    error: code === null ? null : { code, details, producer: 'program_runner' },
+    finishedAtNs: 2,
+  };
 }
 
 describe('what the operator reads from a command row', () => {
@@ -51,10 +57,23 @@ describe('what the operator reads from a command row', () => {
     expect(error.message).toContain('Run: ');
   });
 
+  it('reads the code of an Apply-level row like any row\'s', () => {
+    const refused: ApplyCommandRow = {
+      kind: 'deployment_apply', requestKey: KEY, step: 'applying', stepSource: null, components: null,
+      acceptedAtNs: 1,
+      end: { outcome: 'refused', finishedAtNs: 2,
+        error: { code: 'rule_holds', details: { rule_id: 'door' }, producer: 'composer' } },
+    };
+    expect(commandEndText(refused)).toContain('Apply: ');
+    expect(new CommandEndedError(refused).structuredError)
+      .toEqual({ code: 'rule_holds', message: '', details: { rule_id: 'door' }, origin: null });
+  });
+
   it('adds the published step to the busy tooltip of this page\'s Apply-level command', () => {
     const applying: ApplyCommandRow = {
       kind: 'deployment_apply', requestKey: KEY, step: 'disabling',
-      stepSource: { status: 'component_action', componentId: 'arm' }, acceptedAtNs: 1, end: null,
+      stepSource: { status: 'component_action', componentId: 'arm' }, components: null,
+      acceptedAtNs: 1, end: null,
     };
     const rows = { inProgress: applying, ended: [] };
     expect(busyReason(withApplyStep(authoringOperation('apply'), rows)))

@@ -1,3 +1,4 @@
+#include "fake_host_error_history.hpp"
 #include "retired_composition_release.hpp"
 #include <manyforge_core/testing/heap_resource_addressed_kernel.hpp>
 #include <manyforge_core/sqlite_operation_journal.hpp>
@@ -176,7 +177,7 @@ commanded_binding(std::string component_id = "robot_1",
           core::RuntimeEpoch("runtime-epoch.1")}}};
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
   if (!sealed.ok()) {
-    throw std::logic_error(sealed.error().message);
+    throw core::TypedError(sealed.error());
   }
   return std::move(sealed.value());
 }
@@ -246,7 +247,7 @@ commanded_gripper_binding(std::string component_id = "robot_1") {
           core::RuntimeEpoch("runtime-epoch.1")}}};
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
   if (!sealed.ok()) {
-    throw std::logic_error(sealed.error().message);
+    throw core::TypedError(sealed.error());
   }
   return std::move(sealed.value());
 }
@@ -548,11 +549,10 @@ TEST(RetainedRos2ControlBackendFactoryTest,
       // Clock ownership must refuse before the missing-channel guard too.
       static_cast<void>(factory(motion, nullptr, clock, scheduler));
       FAIL() << "measured lane requires the exact owning receiver clock";
-    } catch (const std::invalid_argument &error) {
-      EXPECT_EQ(std::string(error.what()).substr(
-                    0U, std::string(error.what()).find(':')),
-                foreign_owner ? "measured_receiver_clock_mismatch"
-                              : "measured_receiver_clock_missing");
+    } catch (const core::ProblemError &error) {
+      EXPECT_EQ(error.problem().path, "measured_receiver_clock");
+      EXPECT_EQ(error.problem().problem,
+                foreign_owner ? core::ProblemKind::mismatch : core::ProblemKind::missing);
     }
     EXPECT_FALSE(handle->node());
     EXPECT_FALSE(handle->participant());
@@ -772,8 +772,8 @@ TEST(RetainedRos2ControlBackendFactoryTest,
       nullptr, commanded_binding(), std::nullopt,
       std::make_shared<core::FakeClock>());
   ASSERT_FALSE(bound.ok());
-  EXPECT_EQ(bound.error().details.at("reason"),
-            "ros2_control_handle_clock_owner_mismatch");
+  EXPECT_TRUE(core::HasReason(bound.error(),
+                              core::ErrorReason::ros2_control_handle_clock_owner_mismatch));
   EXPECT_FALSE(participant_constructed);
   EXPECT_FALSE(handle->node());
   EXPECT_FALSE(handle->participant());
@@ -817,7 +817,7 @@ struct InitialRosInstallationFixture final {
         resource.source_joint_name.reset();
       auto sealed = core::verify_runtime_participant_binding(std::move(value));
       if (!sealed.ok())
-        throw std::logic_error(sealed.error().message);
+        throw core::TypedError(sealed.error());
       tool = std::move(sealed.value());
     }
     std::shared_ptr<ros2_control_execution::Ros2TransportResources> resources =
@@ -837,14 +837,15 @@ struct InitialRosInstallationFixture final {
     if (!include_gripper)
       engine_backend_owner = std::move(owned_gripper);
     const auto timeout = handle->SetOwnerShutdownTimeout(kTestLifecycleCommandTimeoutNs);
-    if (!timeout.ok()) throw std::logic_error(timeout.error().message);
+    if (!timeout.ok()) throw core::TypedError(timeout.error());
     const auto bound = handle->Bind(
         std::move(resources), clock, scheduler,
         test_arm_transport("/initial_install_fixture"),
         [this](std::shared_ptr<core::IExecutionPort> port) {
           return std::make_shared<core::ExecutionPortParticipant>(
               motion, std::move(port), clock, scheduler,
-              [](core::TimePoint, const std::stop_token &) {},
+              core::StopStageWaiter{[] { return core::WakeGeneration{}; },
+        [](core::WakeGeneration, core::TimePoint, const std::stop_token &) {}, {}},
               core::ExecutionPortParticipantStateAuthority{
                   &publication, [] { return core::Result<void>::Ok(); }},
               test_participant_config());
@@ -853,7 +854,7 @@ struct InitialRosInstallationFixture final {
         include_gripper ? std::optional(tool) : std::nullopt, clock_owner);
     if (!bound.ok())
       throw std::logic_error("initial ROS fixture binding failed: " +
-                             bound.error().message);
+                             core::ErrorJson(bound.error()));
     backend = handle->participant().get();
     // The registrations carry exact identity, not motion.
     motion_engine = std::make_unique<core::GripperParticipantEngine>(
@@ -933,7 +934,7 @@ TEST(RetainedCompositionReleaseTest, SharedBackendDistinctEnginesRefuseInUseAndA
   const auto refused = host_detail::ReleaseDiscardedCompositionSubscriptions(
       *registered_kernel, discarded.get(), roots, snapshot);
   ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().details.at("reason"), "retired_participant_engine_in_use");
+  EXPECT_TRUE(core::HasReason(refused.error(), core::ErrorReason::retired_participant_engine_in_use));
   EXPECT_EQ(discarded.get(), original);
   EXPECT_FALSE(discarded_pin.expired());
   EXPECT_FALSE(RetainedRos2ControlRuntimeHandleTestAccess::Closing(*fixture.handle));
@@ -952,8 +953,8 @@ TEST(RetainedCompositionReleaseTest, SharedBackendDistinctEnginesRefuseInUseAndA
       discarded->gripper_runtime->participant_engine());
   ASSERT_FALSE(absent_direct.ok());
   EXPECT_EQ(absent_direct.error().code, "missing_reference");
-  EXPECT_EQ(absent_direct.error().details.at("reason"),
-            "retired_participant_engine_subscription_absent");
+  EXPECT_TRUE(core::HasReason(absent_direct.error(),
+                              core::ErrorReason::retired_participant_engine_subscription_absent));
   const auto absent = host_detail::ReleaseDiscardedCompositionSubscriptions(
       *empty_kernel, discarded.get(), roots, snapshot);
   EXPECT_TRUE(absent.ok());
@@ -1033,11 +1034,10 @@ TEST(RetainedCompositionReleaseTest, FailedHandleKeepsSharedBackendGroupPending)
     if (handle == independent) ++independent_calls;
     return handle->QuiesceForHostShutdown(deadline);
   };
-  ::testing::internal::CaptureStderr();
+  testing_support::ScopedHostErrorHistory reported;
   host_detail::SettleApplyPendingSnapshots(
       local, pending, {nullptr, nullptr, nullptr, nullptr}, [&] { return kernel.get(); },
       registrations, collect, &injected);
-  const auto logs = ::testing::internal::GetCapturedStderr();
   EXPECT_EQ(first_calls, 1);
   EXPECT_EQ(second_calls, 0); // same failed backend-owner group
   EXPECT_EQ(independent_calls, 1);
@@ -1047,22 +1047,26 @@ TEST(RetainedCompositionReleaseTest, FailedHandleKeepsSharedBackendGroupPending)
   ASSERT_EQ(pending.size(), 2U);
   EXPECT_EQ(pending[0].snapshots.front().gripper_runtime.get(), first_runtime.get());
   EXPECT_EQ(pending[1].snapshots.front().gripper_runtime.get(), second_runtime.get());
-  EXPECT_NE(logs.find("component_quiesce_not_drained"), std::string::npos);
+  // Each held composition is one condition of History, with its cause.
+  EXPECT_EQ(reported->count(HostErrorReport::Kind::kRaised, "retired_composition_not_released"), 2U);
+  for (const auto &report : reported->reports()) {
+    ASSERT_TRUE(report.source.has_value());
+    EXPECT_EQ(report.source->code, "component_quiesce_not_drained");
+  }
   const auto still_registered = kernel->release_retired_engine(first_runtime->participant_engine());
   ASSERT_FALSE(still_registered.ok());
-  EXPECT_EQ(still_registered.error().details.at("reason"), "retired_participant_engine_in_use");
+  EXPECT_TRUE(core::HasReason(still_registered.error(),
+                              core::ErrorReason::retired_participant_engine_in_use));
   EXPECT_EQ(first.gripper->get_gripper_status(first.tool.value().command_target_id.value()).state,
             core::GripperCommandState::kIdle);
 
   // Host persistent retry moves the whole batch into the same grouped settle.
   std::vector<host_detail::PendingDiscard> retry;
   retry.swap(pending);
-  ::testing::internal::CaptureStderr();
   host_detail::SettleApplyPendingSnapshots(
       retry, pending, {nullptr, nullptr, nullptr, nullptr}, [&] { return kernel.get(); },
       registrations, collect, &injected);
-  const auto retry_logs = ::testing::internal::GetCapturedStderr();
-  EXPECT_TRUE(retry_logs.empty());
+  EXPECT_EQ(reported->reports().size(), 2U);  // held already: not raised again
   ASSERT_EQ(pending.size(), 2U);
   EXPECT_EQ(first_calls, 2);
   EXPECT_EQ(second_calls, 0);
@@ -1070,7 +1074,8 @@ TEST(RetainedCompositionReleaseTest, FailedHandleKeepsSharedBackendGroupPending)
   EXPECT_EQ(pending[1].snapshots.front().gripper_runtime.get(), second_runtime.get());
   const auto still_registered_after_retry = kernel->release_retired_engine(first_runtime->participant_engine());
   ASSERT_FALSE(still_registered_after_retry.ok());
-  EXPECT_EQ(still_registered_after_retry.error().details.at("reason"), "retired_participant_engine_in_use");
+  EXPECT_TRUE(core::HasReason(still_registered_after_retry.error(),
+                              core::ErrorReason::retired_participant_engine_in_use));
   EXPECT_FALSE(RetainedRos2ControlRuntimeHandleTestAccess::Closing(*first.handle));
   EXPECT_FALSE(RetainedRos2ControlRuntimeHandleTestAccess::Closing(*second.handle));
 
@@ -1089,6 +1094,7 @@ TEST(RetainedCompositionReleaseTest, FailedHandleKeepsSharedBackendGroupPending)
       retry, pending, {nullptr, nullptr, nullptr, nullptr}, [&] { return empty_kernel.get(); },
       registrations, collect, &injected);
   EXPECT_TRUE(pending.empty());
+  EXPECT_EQ(reported->count(HostErrorReport::Kind::kCleared), 2U);
   EXPECT_EQ(first_calls, 3);
   EXPECT_EQ(second_calls, 1);
   empty_kernel.reset();
@@ -1141,9 +1147,10 @@ TEST(RetainedCompositionReleaseTest, SyntheticTwoHopProtectsThirdRealHandle) {
   std::mutex mutex;
   std::set<core::IResolvedParticipantExecutionEngine *> engines;
   const Composition *logged = nullptr;
+  std::optional<manyforge::roboplan_backend::RetiringOccupancyMap> retiring_map;
   int reclaimed = 0;
   host_detail::TryReleaseRetiredComposition(
-      mutex, active, prepared, failed, retired, engines, logged, [&] { return kernel.get(); },
+      mutex, active, prepared, failed, retired, engines, logged, retiring_map, [&] { return kernel.get(); },
       [](const Composition &) { return std::set<core::IResolvedParticipantExecutionEngine *>{}; },
       [](const Composition &v) { return std::vector<std::pair<int, const Composition *>>{{0, &v}}; },
       [](const auto &) { ADD_FAILURE() << "unexpected process"; return true; },
@@ -1269,7 +1276,7 @@ TEST(RetainedRos2ControlBackendFactoryTest,
   request.state_authority = "sim_observed";
   const auto receipt = backend->command_gripper(request);
   ASSERT_TRUE(receipt.accepted)
-      << (receipt.error ? receipt.error->message : "");
+      << (receipt.error ? core::ErrorJson(*receipt.error) : "");
   EXPECT_EQ(backend->get_gripper_status(request.gripper_id).state,
             core::GripperCommandState::kExecuting);
   ASSERT_TRUE(scheduler->DequeueOneAndHold());
@@ -1347,7 +1354,7 @@ TEST(RetainedRos2ControlBackendFactoryTest,
   value.retained_bundle_id = core::RetainedBundleId("candidate.bundle");
   value.graph_revision = core::GraphRevision("candidate.graph");
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
-  ASSERT_TRUE(sealed.ok()) << sealed.error().message;
+  ASSERT_TRUE(sealed.ok()) << core::ErrorJson(sealed.error());
   const auto candidate = std::move(sealed.value());
   const auto predecessor_channel = channel_for(fixture.tool);
   const auto candidate_channel = channel_for(candidate);
@@ -1360,7 +1367,7 @@ TEST(RetainedRos2ControlBackendFactoryTest,
   auto foreign_channel_binding = core::verify_runtime_participant_binding(
       std::move(foreign_channel_value));
   ASSERT_TRUE(foreign_channel_binding.ok())
-      << foreign_channel_binding.error().message;
+      << core::ErrorJson(foreign_channel_binding.error());
   const auto foreign_channel = channel_for(foreign_channel_binding.value());
   ASSERT_NE(foreign_channel->query_context(),
             candidate_channel->query_context());
@@ -1370,10 +1377,10 @@ TEST(RetainedRos2ControlBackendFactoryTest,
   const auto retained_channel_rebound =
       fixture.handle->RebindGripperRoute(candidate, predecessor_channel);
   ASSERT_TRUE(retained_channel_rebound.ok())
-      << retained_channel_rebound.error().message;
+      << core::ErrorJson(retained_channel_rebound.error());
   const auto rebound =
       fixture.handle->RebindGripperRoute(candidate, candidate_channel);
-  ASSERT_TRUE(rebound.ok()) << rebound.error().message;
+  ASSERT_TRUE(rebound.ok()) << core::ErrorJson(rebound.error());
   EXPECT_TRUE(fixture.handle->OwnsGripper(fixture.gripper, candidate));
   EXPECT_FALSE(fixture.handle->OwnsGripper(fixture.gripper, fixture.tool));
   EXPECT_EQ(fixture.handle->current_port(), port);
@@ -1390,7 +1397,7 @@ TEST(RetainedRos2ControlBackendFactoryTest,
     }
     auto foreign =
         core::verify_runtime_participant_binding(std::move(foreign_value));
-    ASSERT_TRUE(foreign.ok()) << foreign.error().message;
+    ASSERT_TRUE(foreign.ok()) << core::ErrorJson(foreign.error());
     EXPECT_FALSE(
         fixture.handle
             ->RebindGripperRoute(foreign.value(), channel_for(foreign.value()))
@@ -1548,7 +1555,7 @@ TEST(RetainedRos2ControlLaneConfigTest, ArmlessRobotControllersAreThoseNoArmMemb
   value.resources.front().compiled_resource_name = pair + "_joint";
   value.control_path->control_binding_id = core::ControlBindingId("binding." + pair);
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
-  if (!sealed.ok()) throw std::logic_error(sealed.error().message);
+  if (!sealed.ok()) throw core::TypedError(sealed.error());
   return std::move(sealed.value());
 }
 
@@ -1564,6 +1571,72 @@ TEST(RetainedRos2ControlLaneConfigTest, ArmlessRobotControllersAreThoseNoArmMemb
   config.gripper->group_id = "gripper_" + pair;
   config.gripper->joint_name = pair + "_joint";
   return config;
+}
+
+TEST(RetainedRos2ControlBackendFactoryTest, StockGripperTargetsBindTheirOwnControllerOnOneHandle) {
+  auto clock = std::make_shared<core::FakeClock>();
+  core::ManualScheduler scheduler;
+  const auto display = jaw_pair_binding("display");
+  const auto inner = jaw_pair_binding("inner");
+  const auto outer = jaw_pair_binding("outer");
+  ModelLaneRow row;
+  row.adapter = "mock";
+  row.adapter_keys.emplace("gripper_stop_finish_tolerance", "0.001");
+  ControllerLaunchArtifacts artifacts;
+  artifacts.hardware_component_name = "TestSystem";
+  artifacts.gripper_controller_names = {"inner_controller", "outer_controller"};
+  const std::string node_namespace = "/manyforge/tool_1";
+  const std::string controller_manager = node_namespace + "/controller_manager_g1";
+  const auto physical_config = [&](const core::RuntimeParticipantBinding &binding, std::size_t index) {
+    auto config = gripper_only_factory_config("tool_1");
+    configure_retained_mock_gripper_action(config, binding, row, artifacts, node_namespace, index);
+    // The host binds it to the started launch's manager.
+    EXPECT_TRUE(config.arm.gripper_controller->controller_manager.empty());
+    bind_started_controller_manager(config, controller_manager);
+    config.gripper->state_freshness_timeout_s = 1.0;
+    return config;
+  };
+  const auto inner_config = physical_config(inner, 0U);
+  const auto outer_config = physical_config(outer, 1U);
+  EXPECT_THROW(static_cast<void>(physical_config(outer, 2U)), std::invalid_argument);
+  ASSERT_TRUE(inner_config.arm.gripper_controller && outer_config.arm.gripper_controller);
+  EXPECT_EQ(inner_config.arm.gripper_controller->controller_name, "inner_controller");
+  EXPECT_EQ(outer_config.arm.gripper_controller->controller_name, "outer_controller");
+  EXPECT_EQ(inner_config.arm.gripper_controller->controller_manager, controller_manager);
+  EXPECT_EQ(outer_config.arm.gripper_controller->controller_manager, controller_manager);
+  EXPECT_EQ(inner_config.gripper->action_name, node_namespace + "/inner_controller/gripper_cmd");
+  EXPECT_EQ(outer_config.gripper->action_name, node_namespace + "/outer_controller/gripper_cmd");
+  EXPECT_EQ(inner_config.gripper->command_joint_names, std::vector<std::string>{"source_inner_joint"});
+  EXPECT_EQ(outer_config.gripper->command_joint_names, std::vector<std::string>{"source_outer_joint"});
+  EXPECT_EQ(inner_config.gripper->state_joint_name, "source_inner_joint");
+  EXPECT_EQ(outer_config.gripper->state_joint_name, "source_outer_joint");
+
+  const auto channel_for = [&](const core::RuntimeParticipantBinding &binding) {
+    return test_projected_channel(binding, retained_ros2_control_gripper_state_config(binding), clock);
+  };
+  const auto inner_channel = channel_for(inner);
+  const auto outer_channel = channel_for(outer);
+  auto duplicate = outer_config;
+  duplicate.arm.gripper_controller = inner_config.arm.gripper_controller;
+  EXPECT_THROW(static_cast<void>(make_retained_ros2_control_gripper_backends(
+                   {{inner_config, inner, inner_channel}, {duplicate, outer, outer_channel}},
+                   clock, scheduler, RetainedRos2ControlRuntimeHandle::Create())),
+               std::invalid_argument);
+
+  auto handle = RetainedRos2ControlRuntimeHandle::Create();
+  ASSERT_TRUE(handle->SetOwnerShutdownTimeout(kTestLifecycleCommandTimeoutNs).ok());
+  const auto backends = make_retained_ros2_control_gripper_backends(
+      {{jaw_pair_config("display"), display, channel_for(display)},
+       {inner_config, inner, inner_channel},
+       {outer_config, outer, outer_channel}},
+      clock, scheduler, handle);
+  ASSERT_EQ(backends.size(), 3U);
+  EXPECT_EQ(backends[0].get(), backends[1].get());
+  EXPECT_EQ(backends[0].get(), backends[2].get());
+  EXPECT_TRUE(handle->OwnsGripper(backends[0].get(), display));
+  EXPECT_TRUE(handle->OwnsGripper(backends[1].get(), inner));
+  EXPECT_TRUE(handle->OwnsGripper(backends[2].get(), outer));
+  EXPECT_EQ(backends[0]->gripper_output_mode("display"), core::GripperOutputMode::kNone);
 }
 
 // OD-467 (b): a tool with two gripper targets has one transport handle, one
@@ -1646,11 +1719,6 @@ TEST(RetainedRos2ControlBackendFactoryTest,
   EXPECT_EQ(membership->entries.front().handle, handle);
   EXPECT_EQ(membership->entries.front().grippers,
             (std::vector<std::shared_ptr<RetainedGripperRuntime>>{outer_runtime, inner_runtime}));
-  // The views of one component never have different transport handles.
-  auto split = view(handle, outer_runtime);
-  split->participant_compositions.push_back(
-      view(RetainedRos2ControlRuntimeHandle::Create(), inner_runtime));
-  EXPECT_ANY_THROW(static_cast<void>(host_detail::RetainedTransportMembershipOf(*split)));
 }
 
 } // namespace

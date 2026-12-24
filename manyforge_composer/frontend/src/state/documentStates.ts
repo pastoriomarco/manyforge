@@ -32,7 +32,8 @@ export function programDocumentStates(
   workspace: ProgramWorkspaceResponse | null,
 ): DocumentStates {
   const authoring = workspace?.draft.authoring ?? null;
-  const incomplete = authoring !== null && workspace?.draft.program === null;
+  // An empty Program is not incomplete: it can be applied and saved.
+  const incomplete = authoring !== null && workspace?.applicability.applyReady === false;
   const draft: DocumentStateName = incomplete
     ? 'incomplete'
     : workspace?.hasUnsavedChanges ? 'modified' : 'draft';

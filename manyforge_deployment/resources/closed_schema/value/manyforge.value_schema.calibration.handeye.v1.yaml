@@ -1,0 +1,828 @@
+api_version: manyforge.closed_schema.v1
+schema_id: manyforge.value_schema.calibration.handeye.v1
+schema_revision: sha256:913b0a04bb31d603fbdf0e04bc31588d5bf3be371b13976ec1bc4bbd2139d7b6
+schema_purpose: value
+root_definition_id: calibration_record
+definitions:
+- definition_id: calibration_record
+  value_schema:
+    kind: object
+    fields:
+    - field_id: acceptance
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: object
+        fields:
+        - field_id: max_method_deviation_deg
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: exclusive_minimum
+              value: 0
+        - field_id: max_method_deviation_mm
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: exclusive_minimum
+              value: 0
+        - field_id: max_validation_reprojection_px
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: exclusive_minimum
+              value: 0
+        - field_id: max_validation_rotation_deg
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: exclusive_minimum
+              value: 0
+        - field_id: max_validation_translation_mm
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: exclusive_minimum
+              value: 0
+        - field_id: min_calibration_samples
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: integer
+            constraints:
+            - kind: maximum
+              value: 64
+            - kind: minimum
+              value: 3
+        - field_id: min_validation_samples
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: integer
+            constraints:
+            - kind: maximum
+              value: 64
+            - kind: minimum
+              value: 1
+    - field_id: accepted
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: boolean
+        constraints: []
+    - field_id: agreement
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: object
+        fields:
+        - field_id: max_rotation_deg
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints: []
+        - field_id: max_translation_mm
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints: []
+    - field_id: board
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: object
+        fields:
+        - field_id: dictionary
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: string
+            constraints:
+            - kind: max_length
+              value: 64
+            - kind: min_length
+              value: 1
+        - field_id: marker_length_m
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: exclusive_minimum
+              value: 0
+            - kind: maximum
+              value: 0.5
+        - field_id: square_length_m
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: exclusive_minimum
+              value: 0
+            - kind: maximum
+              value: 0.5
+        - field_id: squares_x
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: integer
+            constraints:
+            - kind: maximum
+              value: 32
+            - kind: minimum
+              value: 3
+        - field_id: squares_y
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: integer
+            constraints:
+            - kind: maximum
+              value: 31
+            - kind: minimum
+              value: 3
+    - field_id: calibration
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: local_ref
+        definition_id: residuals
+    - field_id: calibration_id
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: string
+        constraints:
+        - kind: max_length
+          value: 32
+        - kind: min_length
+          value: 32
+    - field_id: camera
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: object
+        fields:
+        - field_id: d
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: array
+            min_items: 0
+            max_items: 14
+            collection:
+              kind: ordered
+            item_schema:
+              kind: scalar
+              scalar_type: number
+              constraints: []
+        - field_id: image_height
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: integer
+            constraints:
+            - kind: maximum
+              value: 16384
+            - kind: minimum
+              value: 1
+        - field_id: image_width
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: integer
+            constraints:
+            - kind: maximum
+              value: 16384
+            - kind: minimum
+              value: 1
+        - field_id: k
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: array
+            min_items: 9
+            max_items: 9
+            collection:
+              kind: ordered
+            item_schema:
+              kind: scalar
+              scalar_type: number
+              constraints: []
+    - field_id: fixed_pose
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: local_ref
+        definition_id: pose
+    - field_id: frames
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: object
+        fields:
+        - field_id: base_frame
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: string
+            constraints:
+            - kind: max_length
+              value: 256
+            - kind: min_length
+              value: 1
+        - field_id: flange_frame
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: string
+            constraints:
+            - kind: max_length
+              value: 256
+            - kind: min_length
+              value: 1
+        - field_id: mount_frame
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: string
+            constraints:
+            - kind: max_length
+              value: 256
+            - kind: min_length
+              value: 1
+        - field_id: mount_parent_frame
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: string
+            constraints:
+            - kind: max_length
+              value: 256
+            - kind: min_length
+              value: 1
+        - field_id: optical_frame
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: string
+            constraints:
+            - kind: max_length
+              value: 256
+            - kind: min_length
+              value: 1
+    - field_id: method
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: string
+        constraints:
+        - kind: enum
+          values:
+          - andreff
+          - daniilidis
+          - horaud
+          - li
+          - park
+          - poseloop
+          - reproj
+          - shah
+          - tsai
+    - field_id: methods
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: array
+        min_items: 0
+        max_items: 9
+        collection:
+          kind: ordered
+        item_schema:
+          kind: object
+          fields:
+          - field_id: deviation_deg
+            presence: optional
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: number
+              constraints: []
+          - field_id: deviation_mm
+            presence: optional
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: number
+              constraints: []
+          - field_id: failed
+            presence: required
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: boolean
+              constraints: []
+          - field_id: method
+            presence: required
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: string
+              constraints:
+              - kind: enum
+                values:
+                - andreff
+                - daniilidis
+                - horaud
+                - li
+                - park
+                - poseloop
+                - reproj
+                - shah
+                - tsai
+          - field_id: optical_pose
+            presence: optional
+            default:
+              kind: absent
+            value_schema:
+              kind: local_ref
+              definition_id: pose
+          - field_id: robot_correction_rms_deg
+            presence: optional
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: number
+              constraints: []
+          - field_id: robot_correction_rms_mm
+            presence: optional
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: number
+              constraints: []
+          - field_id: validation
+            presence: optional
+            default:
+              kind: absent
+            value_schema:
+              kind: local_ref
+              definition_id: residuals
+    - field_id: motion
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: object
+        fields:
+        - field_id: max_relative_rotation_deg
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints: []
+        - field_id: rotation_axis_spread
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints: []
+    - field_id: mount_pose
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: local_ref
+        definition_id: pose
+    - field_id: optical_pose
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: local_ref
+        definition_id: pose
+    - field_id: reasons
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: array
+        min_items: 0
+        max_items: 4
+        collection:
+          kind: ordered
+        item_schema:
+          kind: scalar
+          scalar_type: string
+          constraints:
+          - kind: enum
+            values:
+            - method_disagreement
+            - validation_reprojection_high
+            - validation_rotation_high
+            - validation_translation_high
+    - field_id: refinement
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: object
+        fields:
+        - field_id: sigma_px
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: exclusive_minimum
+              value: 0
+        - field_id: sigma_robot_deg
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: exclusive_minimum
+              value: 0
+        - field_id: sigma_robot_mm
+          presence: required
+          default:
+            kind: absent
+          value_schema:
+            kind: scalar
+            scalar_type: number
+            constraints:
+            - kind: exclusive_minimum
+              value: 0
+    - field_id: samples
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: array
+        min_items: 0
+        max_items: 64
+        collection:
+          kind: ordered
+        item_schema:
+          kind: object
+          fields:
+          - field_id: base_T_flange
+            presence: required
+            default:
+              kind: absent
+            value_schema:
+              kind: local_ref
+              definition_id: pose
+          - field_id: camera_T_board
+            presence: required
+            default:
+              kind: absent
+            value_schema:
+              kind: local_ref
+              definition_id: pose
+          - field_id: corner_count
+            presence: required
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: integer
+              constraints:
+              - kind: maximum
+                value: 1024
+              - kind: minimum
+                value: 0
+          - field_id: excluded
+            presence: required
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: boolean
+              constraints: []
+          - field_id: planned_index
+            presence: optional
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: integer
+              constraints:
+              - kind: maximum
+                value: 47
+              - kind: minimum
+                value: 0
+          - field_id: reprojection_px
+            presence: optional
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: number
+              constraints: []
+          - field_id: role
+            presence: required
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: string
+              constraints:
+              - kind: enum
+                values:
+                - calibration
+                - validation
+          - field_id: rotation_deg
+            presence: optional
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: number
+              constraints: []
+          - field_id: sample_id
+            presence: required
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: integer
+              constraints:
+              - kind: maximum
+                value: 1000000
+              - kind: minimum
+                value: 0
+          - field_id: stamp_s
+            presence: required
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: number
+              constraints:
+              - kind: minimum
+                value: 0
+          - field_id: translation_mm
+            presence: optional
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: number
+              constraints: []
+    - field_id: schema_version
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: string
+        constraints:
+        - kind: enum
+          values:
+          - manyforge.handeye_calibration.v1
+    - field_id: setup
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: string
+        constraints:
+        - kind: enum
+          values:
+          - eye_in_hand
+          - fixed_camera
+    - field_id: touch_points
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: array
+        min_items: 0
+        max_items: 4
+        collection:
+          kind: ordered
+        item_schema:
+          kind: object
+          fields:
+          - field_id: corner_id
+            presence: required
+            default:
+              kind: absent
+            value_schema:
+              kind: scalar
+              scalar_type: integer
+              constraints:
+              - kind: maximum
+                value: 1024
+              - kind: minimum
+                value: 0
+          - field_id: position_m
+            presence: required
+            default:
+              kind: absent
+            value_schema:
+              kind: array
+              min_items: 3
+              max_items: 3
+              collection:
+                kind: ordered
+              item_schema:
+                kind: scalar
+                scalar_type: number
+                constraints: []
+          - field_id: tcp_residual_m
+            presence: optional
+            default:
+              kind: absent
+            value_schema:
+              kind: array
+              min_items: 3
+              max_items: 3
+              collection:
+                kind: ordered
+              item_schema:
+                kind: scalar
+                scalar_type: number
+                constraints: []
+    - field_id: validation
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: local_ref
+        definition_id: residuals
+- definition_id: pose
+  value_schema:
+    kind: object
+    fields:
+    - field_id: orientation_xyzw
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: array
+        min_items: 4
+        max_items: 4
+        collection:
+          kind: ordered
+        item_schema:
+          kind: scalar
+          scalar_type: number
+          constraints: []
+    - field_id: position_m
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: array
+        min_items: 3
+        max_items: 3
+        collection:
+          kind: ordered
+        item_schema:
+          kind: scalar
+          scalar_type: number
+          constraints: []
+- definition_id: residuals
+  value_schema:
+    kind: object
+    fields:
+    - field_id: reprojection_rms_px
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: number
+        constraints: []
+    - field_id: rotation_max_deg
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: number
+        constraints: []
+    - field_id: rotation_rms_deg
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: number
+        constraints: []
+    - field_id: sample_count
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: integer
+        constraints:
+        - kind: maximum
+          value: 64
+        - kind: minimum
+          value: 0
+    - field_id: translation_max_mm
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: number
+        constraints: []
+    - field_id: translation_rms_mm
+      presence: required
+      default:
+        kind: absent
+      value_schema:
+        kind: scalar
+        scalar_type: number
+        constraints: []

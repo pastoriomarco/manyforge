@@ -14,27 +14,27 @@ namespace manyforge::core {
 /// a retired ID. A backend and its execution-ID owner share a lifetime.
 class PreparedExecutionMembership final {
  public:
-  [[nodiscard]] std::optional<std::string_view> prepare(
+  [[nodiscard]] std::optional<ErrorReason> prepare(
       std::uint64_t execution_id, const PreparedOperationParticipantDTO& participant) {
-    if (pending_) return "prepared_replacement_in_flight";
+    if (pending_) return ErrorReason::prepared_replacement_in_flight;
     if (execution_id == 0U ||
         (execution_id < highest_execution_id_ &&
          (!current_ || current_->execution_id != execution_id)) ||
         (execution_id == highest_execution_id_ && !current_)) {
-      return "prepared_execution_stale";
+      return ErrorReason::prepared_execution_stale;
     }
     if (execution_id > highest_execution_id_ && current_) {
-      return "prepared_execution_not_retired";
+      return ErrorReason::prepared_execution_not_retired;
     }
     if (current_) {
       if (current_->operation_id != participant.operation_id ||
           current_->participant_id != participant.participant_id ||
           participant.operation_revision.value() < current_->revision.value()) {
-        return "prepared_execution_context_mismatch";
+        return ErrorReason::prepared_execution_context_mismatch;
       }
       if (participant.operation_revision == current_->revision &&
           participant.prepared_contract_digest != current_->digest) {
-        return "prepared_contract_conflict";
+        return ErrorReason::prepared_contract_conflict;
       }
     }
     current_ = Entry{execution_id, participant.operation_id, participant.participant_id,
@@ -52,16 +52,16 @@ class PreparedExecutionMembership final {
 
   /// One replacement of the exact resident preparation. The high-watermark
   /// advances without changing the physical current membership.
-  [[nodiscard]] std::optional<std::string_view> prepare_replacement(
+  [[nodiscard]] std::optional<ErrorReason> prepare_replacement(
       std::uint64_t source_id, std::uint64_t candidate_id,
       const PreparedOperationParticipantDTO& participant) {
     if (!current_ || current_->execution_id != source_id || candidate_id <= source_id ||
         candidate_id < highest_execution_id_ ||
         (candidate_id == highest_execution_id_ && !pending_))
-      return "prepared_replacement_stale";
+      return ErrorReason::prepared_replacement_stale;
     if (pending_ &&
         (pending_->execution_id != candidate_id || !entry_matches(*pending_, participant)))
-      return "prepared_replacement_conflict";
+      return ErrorReason::prepared_replacement_conflict;
     pending_ = Entry{candidate_id, participant.operation_id, participant.participant_id,
                      participant.operation_revision, participant.prepared_contract_digest};
     highest_execution_id_ = candidate_id;

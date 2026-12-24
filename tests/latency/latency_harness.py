@@ -365,6 +365,7 @@ class Rig:
         """A run exists and every group is running (started or resumed)."""
         deadline = time.monotonic() + timeout_s
         last: Any = None
+        seen: list[Any] = []  # the last two distinct runtime-controls responses: [previous, current]
         while time.monotonic() < deadline:
             if self.run_id is None:
                 self.soak.reset_cycle()
@@ -374,8 +375,13 @@ class Rig:
                 last = {"state": run.get("state"), "reason_code": run.get("reason_code")}
                 self.run_id = None
                 continue
-            cc = self.soak.controls(self.run_id)
+            status, body = self.soak.get(f"/api/program/runs/{self.run_id}/runtime-controls")
+            cc = body if status == 200 else None
             groups = (cc or {}).get("execution_selections", {}).get("groups", [])
+            key = self.controls_key(self.run_id, run, status, cc)
+            if not seen or seen[-1][0] != key:
+                seen = [*seen[-1:], (key, time.monotonic(), cc)]
+            last = {"run": self.run_id, "groups": groups}
             ready = [g["group_id"] for g in groups if g.get("start_allowed") and g.get("state") == "ready"]
             if ready:
                 self.soak.motion_start(self.run_id, cc, ready)
@@ -386,7 +392,18 @@ class Rig:
             elif groups and all(g.get("state") == "running" for g in groups):
                 return
             time.sleep(0.3)
-        raise SampleError(f"the run is not running within {timeout_s} s; last run end: {last}")
+        keys = [entry[0] for entry in seen]
+        (self.args.out / "last_controls.json").write_text(json.dumps(
+            [{"key": k, "monotonic_s": t, "controls": c} for k, t, c in seen], default=str, indent=1))
+        raise SampleError(f"the run is not running within {timeout_s} s; last seen: {last}; "
+                          f"last distinct runtime-controls keys (previous, current): {keys}")
+
+    @staticmethod
+    def controls_key(run_id: Any, run: dict[str, Any], status: int, cc: Any) -> Any:
+        selections = (cc or {}).get("execution_selections", {})
+        return (run_id, run.get("state"), run.get("reason_code"), status, selections.get("hold_revision"),
+                tuple(sorted((g.get("group_id"), g.get("state"), g.get("start_allowed"), g.get("resume_allowed"),
+                              g.get("resume_unavailable_reason")) for g in selections.get("groups", []))))
 
     def set_edge(self, value: bool) -> tuple[int, int, int, Any]:
         route, body = self.api.mock_input(EDGE_SIGNAL, value)

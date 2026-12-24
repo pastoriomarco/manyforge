@@ -23,7 +23,7 @@ from typing import Any, Iterator
 
 from manyforge_headless_api.execution import COMPONENT_MODEL_STATE_FIELDS
 
-EVENT_STREAM_API_VERSION = "manyforge.execution_event_stream.v5"
+EVENT_STREAM_API_VERSION = "manyforge.execution_event_stream.v6"
 from manyforge_headless_api.native import HeadlessApiError
 
 # One re-read of the fake per period, like a heartbeat round.
@@ -45,6 +45,8 @@ def _state(page: dict[str, Any]) -> dict[str, Any]:
         "interrupt_rule_catalog": page.get("interrupt_rule_catalog"),
         "interrupt_rule_state_baseline": page.get("interrupt_rule_state_baseline"),
         "runtime_faults": page["runtime_faults"],
+        # OD-470 (bh) 115: the host's staging projection health (required).
+        "staging_projection": page.get("staging_projection", {"health_revision": 0}),
         # Kernel memory facts of stream v3 (OD-205 (b)), when the fake has them.
         **{
             name: page[name]
@@ -122,19 +124,42 @@ def paged_subscription(fake: Any, after_cursor: int) -> Iterator[_PagedSubscript
 
 class _Subscription:
     def __init__(self) -> None:
+        self.committed = 0
         self._changed = Condition()
         self._queue: deque[dict[str, Any]] = deque()
         self._closed = False
+        self._history_room = False
+
+    def history_committed(self, cursor: int) -> None:
+        self.committed = max(self.committed, cursor)
 
     def push(self, message: dict[str, Any]) -> None:
         with self._changed:
-            self._queue.append(message)
+            if message["type"] == "history_room":
+                self._history_room = True
+            else:
+                self._queue.append(message)
             self._changed.notify_all()
 
     def next(self, timeout_s: float) -> dict[str, Any] | None:
         with self._changed:
-            self._changed.wait_for(lambda: self._queue or self._closed, timeout=timeout_s)
+            self._changed.wait_for(
+                lambda: self._history_room or self._queue or self._closed, timeout=timeout_s
+            )
+            if self._closed:
+                return None
+            if self._history_room:
+                self._history_room = False
+                return {"type": "history_room"}
             return self._queue.popleft() if self._queue else None
+
+    def wait_history_room(self, timeout_s: float) -> bool:
+        with self._changed:
+            self._changed.wait_for(lambda: self._history_room or self._closed, timeout=timeout_s)
+            if self._closed or not self._history_room:
+                return False
+            self._history_room = False
+            return True
 
     def close(self) -> None:
         with self._changed:
@@ -150,7 +175,7 @@ class FollowedEventSource:
         self.__dict__.setdefault("_followed_subscriptions", []).append(subscription)
         return subscription
 
-    def start(self) -> None:
+    def start(self, after_cursor: int = 0) -> None:
         stop = self.__dict__.setdefault("_followed_stop", Event())
         if self.__dict__.get("_followed_thread") is None:
             thread = Thread(target=self._follow, args=(stop,), daemon=True)

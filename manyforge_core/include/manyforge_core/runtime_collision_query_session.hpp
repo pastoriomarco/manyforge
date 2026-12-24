@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <manyforge_core/collision/i_collision_query_engine.hpp>
 #include <manyforge_core/execution_collision_support.hpp>
@@ -64,6 +65,14 @@ enum class RuntimeContactRuleViolation {
 };
 
 const char* runtime_collision_tick_reason_name(RuntimeCollisionTickReason reason) noexcept;
+/// The tick reason as an error reason (`runtime_collision_reason`, OD-518
+/// C-3); nullopt for kNone.
+std::optional<ErrorReason> runtime_collision_tick_error_reason(
+    RuntimeCollisionTickReason reason) noexcept;
+/// The query failure as an error reason (`runtime_query_failure_reason`,
+/// OD-518 C-3); nullopt for kNone.
+std::optional<ErrorReason> runtime_collision_query_failure_error_reason(
+    RuntimeCollisionQueryFailureReason reason) noexcept;
 const char* runtime_collision_query_failure_reason_name(
     RuntimeCollisionQueryFailureReason reason) noexcept;
 const char* runtime_collision_query_prepare_status_name(
@@ -96,6 +105,11 @@ struct RuntimeCollisionTickOutcome {
   RuntimeContactRuleViolation contact_rule_violation = RuntimeContactRuleViolation::kNone;
   /// Set with kOtherComponentState*: the component, owned by the session.
   const ControllableComponentId* other_component = nullptr;
+  /// The engine's text of `engine_failure_reason`, owned by the engine until
+  /// its next runtime query.
+  std::string_view engine_failure_text;
+  /// The occupancy map revision the tick's query read (OD-649).
+  std::optional<std::uint64_t> occupancy_map_revision;
 };
 
 struct RuntimeContactReleaseStateEntry {
@@ -148,19 +162,21 @@ class RuntimeCollisionQuerySession final {
       RuntimeCollisionStateProjection projection, ICollisionWorldSnapshotPublisher& publisher,
       std::shared_ptr<ICollisionQueryEngine> engine, std::int64_t query_timeout_ns);
 
-  /// With keep_admitted_policy, the session keeps initial_bundle's policy (the
-  /// move's admitted operation-local policy) for its whole life, whatever the
-  /// published policy revision; acquire_bundle() pairs it with the latest
-  /// published world. Without it, every tick follows the published bundle.
+  /// Register the motion with the scene writer after preparing the admitted snapshot.
   [[nodiscard]] std::optional<ErrorDTO> prepare(
       const RuntimeCollisionQueryBundlePtr& initial_bundle,
-      bool keep_admitted_policy = false);
+      RuntimeCollisionPolicyResolver resolver = {});
   /// `now_ns`: the caller's receiver-clock time, for the other components'
   /// observed positions the projection reads at this check.
   [[nodiscard]] RuntimeCollisionTickOutcome tick(const RuntimeCollisionQueryBundlePtr& bundle,
                                                  std::span<const double> observed_positions_rad,
                                                  std::int64_t state_time_ns,
                                                  std::int64_t now_ns) noexcept;
+  /// The successor is prepared before the motion handover. Keep the old
+  /// publication alive in the caller until it can be retired off the tick.
+  void swap_policy_slot(std::shared_ptr<RuntimeCollisionPolicySlot>& successor) noexcept {
+    successor = policy_slot_.exchange(std::move(successor), std::memory_order_acq_rel);
+  }
   /// Single consumer (the monitor tick).
   [[nodiscard]] RuntimeCollisionQueryBundlePtr acquire_bundle();
   [[nodiscard]] const CollisionEngineCapabilityDescriptor& engine_capability() const noexcept {
@@ -206,10 +222,7 @@ class RuntimeCollisionQuerySession final {
   // sub-handles would hide their last-owner transition from NRT bundle
   // retirement and could move destruction onto RuntimeSafety during rebind.
   RuntimeCollisionQueryBundlePtr bound_bundle_;
-  // Admitted operation-local policy and the last bundle built from it with the
-  // latest published world. Empty for moves that follow the published policy.
-  std::shared_ptr<const CollisionPolicySnapshot> admitted_policy_;
-  RuntimeCollisionQueryBundlePtr admitted_policy_bundle_;
+  std::atomic<std::shared_ptr<RuntimeCollisionPolicySlot>> policy_slot_;
   const CollisionPolicySnapshot* bound_policy_ = nullptr;
   const CollisionPolicyIndex* bound_policy_index_ = nullptr;
   std::array<ContactReleaseState, kMaxSupportContacts> release_states_{};

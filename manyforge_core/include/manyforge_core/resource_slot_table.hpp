@@ -232,6 +232,12 @@ class ResourceSlotTable final {
       const ResourceSlotTableSnapshotDTO& expected,
       const std::vector<ResourceSlotOwnerTransferDTO>& transfers);
 
+  /// Same physical participant, all its dispatched resources, identity only.
+  /// A Stop observing a sent join can make the transfer without allocation.
+  [[nodiscard]] bool transfer_blend_owner(const ResourceSlotOwnerDTO& current,
+                                          const ResourceSlotOwnerDTO& next,
+                                          const std::vector<ResourceId>& resources) noexcept;
+
   /// Same exact batch CAS for a qualified moving handover or a settled cold
   /// handover. Settled transfers require Terminal and publish Reserved; the
   /// caller proves actual settlement/no-effect and local cleanup. Stop
@@ -252,13 +258,6 @@ class ResourceSlotTable final {
   [[nodiscard]] Result<std::vector<ResourceSlotOwnerDTO>> revise_owner_batch(
       const std::vector<ResourceSlotReservationOwnerDTO>& owners,
       OperationRevision next_operation_revision);
-
-  /// Atomically advance slot state and owning operation revision. This is the
-  /// acceptance primitive for controls such as scoped Stop whose state and
-  /// CAS fence must never be observably split.
-  [[nodiscard]] Result<ResourceSlotOwnerDTO> transition_and_revise_owner(
-      const ResourceSlotOwnerDTO& owner, const std::vector<ResourceId>& resources,
-      ResourceSlotState next_state, OperationRevision next_operation_revision);
 
   /// E1: atomically fence the participant rows of one Stop event. Every
   /// precondition is checked before any slot changes: each row's owner matches

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <manyforge_core/detail/qualification_timing.hpp>
 #include <manyforge_core/runtime_collision_query_session.hpp>
 #include <map>
 #include <string>
@@ -132,6 +133,100 @@ const char* runtime_collision_query_failure_reason_name(
   return "runtime_query_unknown";
 }
 
+std::optional<ErrorReason> runtime_collision_tick_error_reason(
+    RuntimeCollisionTickReason reason) noexcept {
+  switch (reason) {
+    case RuntimeCollisionTickReason::kNone:
+      return std::nullopt;
+    case RuntimeCollisionTickReason::kBundleUnavailable:
+      return ErrorReason::runtime_collision_snapshot_not_published;
+    case RuntimeCollisionTickReason::kBundleCapacityExceeded:
+      return ErrorReason::runtime_collision_bundle_capacity_exceeded;
+    case RuntimeCollisionTickReason::kBundleLookupOrderInvalid:
+      return ErrorReason::runtime_collision_bundle_lookup_order_invalid;
+    case RuntimeCollisionTickReason::kPolicyUnavailable:
+      return ErrorReason::missing_collision_policy_snapshot;
+    case RuntimeCollisionTickReason::kPolicyIndexMismatch:
+      return ErrorReason::runtime_collision_policy_index_mismatch;
+    case RuntimeCollisionTickReason::kPolicyCapacityExceeded:
+      return ErrorReason::runtime_collision_policy_capacity_exceeded;
+    case RuntimeCollisionTickReason::kDistanceRequestModeUnsupported:
+      return ErrorReason::runtime_collision_distance_request_mode_unsupported;
+    case RuntimeCollisionTickReason::kRequiredCapabilityUnsupported:
+      return ErrorReason::runtime_collision_required_capability_unsupported;
+    case RuntimeCollisionTickReason::kContactRuleInvalid:
+      return ErrorReason::runtime_contact_rule_invalid;
+    case RuntimeCollisionTickReason::kObservedStateShapeMismatch:
+      return ErrorReason::runtime_collision_projection_observed_shape_mismatch;
+    case RuntimeCollisionTickReason::kObservedStateNotFinite:
+      return ErrorReason::runtime_collision_projection_observed_value_not_finite;
+    case RuntimeCollisionTickReason::kOtherComponentStateStale:
+      return ErrorReason::component_stream_stale;
+    case RuntimeCollisionTickReason::kOtherComponentStateAbsent:
+      return ErrorReason::component_stream_absent;
+    case RuntimeCollisionTickReason::kObservationCapacityExceeded:
+      return ErrorReason::runtime_collision_query_observation_capacity_exceeded;
+    case RuntimeCollisionTickReason::kEngineInconclusive:
+      return ErrorReason::runtime_collision_monitor_inconclusive;
+    case RuntimeCollisionTickReason::kBlockingCollision:
+      return ErrorReason::runtime_collision_detected;
+    case RuntimeCollisionTickReason::kContactReleasePolicyInvalid:
+      return ErrorReason::runtime_contact_release_policy_invalid;
+    case RuntimeCollisionTickReason::kContactReleaseMissingClearance:
+      return ErrorReason::runtime_contact_release_missing_clearance;
+    case RuntimeCollisionTickReason::kContactReleaseNewContact:
+      return ErrorReason::runtime_contact_release_new_contact;
+    case RuntimeCollisionTickReason::kContactReleaseInitialPenetrationExceeded:
+      return ErrorReason::runtime_contact_release_initial_penetration_exceeds_policy;
+    case RuntimeCollisionTickReason::kContactReleaseRecontact:
+      return ErrorReason::runtime_contact_release_recontact;
+    case RuntimeCollisionTickReason::kContactReleaseRecontactPenetrationExceeded:
+      return ErrorReason::runtime_contact_release_recontact_penetration_exceeds_policy;
+    case RuntimeCollisionTickReason::kContactReleasePenetrationIncreased:
+      return ErrorReason::runtime_contact_release_penetration_increased;
+    case RuntimeCollisionTickReason::kContactPenetrationExceeded:
+      return ErrorReason::runtime_contact_penetration_exceeded;
+    case RuntimeCollisionTickReason::kContactCompressionStepExceeded:
+      return ErrorReason::runtime_contact_compression_step_exceeded;
+  }
+  return std::nullopt;
+}
+
+std::optional<ErrorReason> runtime_collision_query_failure_error_reason(
+    RuntimeCollisionQueryFailureReason reason) noexcept {
+  switch (reason) {
+    case RuntimeCollisionQueryFailureReason::kNone:
+      return std::nullopt;
+    case RuntimeCollisionQueryFailureReason::kUnsupported:
+      return ErrorReason::runtime_query_unsupported;
+    case RuntimeCollisionQueryFailureReason::kEngineBusy:
+      return ErrorReason::runtime_query_engine_busy;
+    case RuntimeCollisionQueryFailureReason::kSnapshotBodyLimitExceeded:
+      return ErrorReason::runtime_query_snapshot_body_limit_exceeded;
+    case RuntimeCollisionQueryFailureReason::kSnapshotInvalid:
+      return ErrorReason::runtime_query_snapshot_invalid;
+    case RuntimeCollisionQueryFailureReason::kSnapshotSyncFailed:
+      return ErrorReason::runtime_query_snapshot_sync_failed;
+    case RuntimeCollisionQueryFailureReason::kObservedStateShapeMismatch:
+      return ErrorReason::runtime_query_observed_state_shape_mismatch;
+    case RuntimeCollisionQueryFailureReason::kObservedStateNotFinite:
+      return ErrorReason::runtime_query_observed_state_not_finite;
+    case RuntimeCollisionQueryFailureReason::kPairDiagnosticsIncomplete:
+      return ErrorReason::runtime_query_pair_diagnostics_incomplete;
+    case RuntimeCollisionQueryFailureReason::kObservationCapacityExceeded:
+      return ErrorReason::runtime_query_observation_capacity_exceeded;
+    case RuntimeCollisionQueryFailureReason::kTimeout:
+      return ErrorReason::runtime_query_timeout;
+    case RuntimeCollisionQueryFailureReason::kEngineException:
+      return ErrorReason::runtime_query_engine_exception;
+    case RuntimeCollisionQueryFailureReason::kMeshNotClosed:
+      return ErrorReason::runtime_query_mesh_not_closed;
+    case RuntimeCollisionQueryFailureReason::kMeshDepthVertexCapReached:
+      return ErrorReason::runtime_query_mesh_depth_vertex_cap_reached;
+  }
+  return std::nullopt;
+}
+
 const char* runtime_collision_query_prepare_status_name(
     RuntimeCollisionQueryPrepareStatus status) noexcept {
   switch (status) {
@@ -180,22 +275,17 @@ RuntimeCollisionQuerySession::RuntimeCollisionQuerySession(
       query_positions_rad_(projection_.template_positions_rad) {}
 
 RuntimeCollisionQueryBundlePtr RuntimeCollisionQuerySession::acquire_bundle() {
-  auto published =
-      publisher_ != nullptr ? publisher_->published_runtime_collision_query_bundle() : nullptr;
-  if (!admitted_policy_ || !published || !published->world) {
-    return published;
-  }
-  // The world follows the latest publication (last arrival wins); the policy
-  // stays the one admitted for this move. Rebuild only when the world changes.
-  if (!admitted_policy_bundle_ || admitted_policy_bundle_->world != published->world) {
-    auto rebuilt = build_runtime_collision_query_bundle(
-        CollisionWorldPolicySnapshotBundle{published->world, *admitted_policy_},
-        published->projection_revision);
-    auto own = std::make_shared<RuntimeCollisionQueryBundle>(*rebuilt);
-    own->admitted_operation_policy = true;
-    admitted_policy_bundle_ = std::move(own);
-  }
-  return admitted_policy_bundle_;
+  // Reading the base publication exposes loss of
+  // projection health. While the writer resolves a new world, consume the
+  // previous complete world and policy together.
+  const auto published = publisher_->published_runtime_collision_query_bundle();
+  if (!published || !published->world) return published;
+  const auto slot = policy_slot_.load(std::memory_order_acquire);
+#ifdef MANYFORGE_QUALIFICATION_TIMING
+  // Observe the exact slot used below. A replacement can swap it at any time.
+  detail::acquired_slot = MF_TIMING_ID(slot.get());
+#endif
+  return slot->load();
 }
 
 namespace {
@@ -218,46 +308,100 @@ bool joint_names_unique(std::span<const std::string> names) noexcept {
 
 }  // namespace
 
+namespace {
+
+using CapabilityStatusMember = decltype(ValidationCollisionDetails::capability_status)::value_type;
+using PrepareStatusMember = decltype(ValidationCollisionDetails::prepare_status)::value_type;
+using RequiredCapabilityMember =
+    decltype(ValidationCollisionDetails::required_capability)::value_type;
+
+CapabilityStatusMember capability_status_member(
+    RuntimeCollisionQueryCapabilityStatus status) noexcept {
+  switch (status) {
+    using enum RuntimeCollisionQueryCapabilityStatus;
+    case kAdmitted:
+      return CapabilityStatusMember::admitted;
+    case kInvalidDistanceRequestModes:
+      return CapabilityStatusMember::invalid_distance_request_modes;
+    case kUnsupportedMemoryModel:
+      return CapabilityStatusMember::unsupported_memory_model;
+    case kMissingDimensionBound:
+      return CapabilityStatusMember::missing_dimension_bound;
+    case kMissingWarmWcet:
+      return CapabilityStatusMember::missing_warm_wcet;
+    case kPreallocatedDeclaresWarmAllocations:
+      return CapabilityStatusMember::preallocated_declares_warm_allocations;
+    case kMeasuredBoundedMissingWarmAllocationBound:
+      return CapabilityStatusMember::measured_bounded_missing_warm_allocation_bound;
+    case kSnapshotChangeDeclaresAllocationsWhenDisabled:
+      return CapabilityStatusMember::snapshot_change_declares_allocations_when_disabled;
+    case kSnapshotChangeMissingAllocationBound:
+      return CapabilityStatusMember::snapshot_change_missing_allocation_bound;
+    case kSnapshotChangeMissingWcet:
+      return CapabilityStatusMember::snapshot_change_missing_wcet;
+  }
+  return CapabilityStatusMember::admitted;
+}
+
+PrepareStatusMember prepare_status_member(RuntimeCollisionQueryPrepareStatus status) noexcept {
+  switch (status) {
+    case RuntimeCollisionQueryPrepareStatus::kReady:
+      return PrepareStatusMember::ready;
+    case RuntimeCollisionQueryPrepareStatus::kUnsupported:
+      return PrepareStatusMember::unsupported;
+    case RuntimeCollisionQueryPrepareStatus::kJointCountExceeded:
+      return PrepareStatusMember::joint_count_exceeded;
+    case RuntimeCollisionQueryPrepareStatus::kInvalidJointOrder:
+      return PrepareStatusMember::invalid_joint_order;
+    case RuntimeCollisionQueryPrepareStatus::kEngineBusy:
+      return PrepareStatusMember::engine_busy;
+    case RuntimeCollisionQueryPrepareStatus::kEngineError:
+      return PrepareStatusMember::engine_error;
+  }
+  return PrepareStatusMember::engine_error;
+}
+
+}  // namespace
+
 std::optional<ErrorDTO> RuntimeCollisionQuerySession::prepare(
-    const RuntimeCollisionQueryBundlePtr& initial_bundle, bool keep_admitted_policy) {
+    const RuntimeCollisionQueryBundlePtr& initial_bundle, RuntimeCollisionPolicyResolver resolver) {
   if (!engine_) {
-    return ErrorDTO{kErrorValidationCollision,
-                    "Runtime collision query engine is missing",
-                    {{"reason", "missing_runtime_collision_query_engine"}}};
+    return MakeError(kErrorValidationCollision,
+                     ErrorReason::missing_runtime_collision_query_engine);
   }
   const auto& capability = *capability_;
   const auto capability_status = runtime_collision_query_capability_status(capability);
   if (capability_status != RuntimeCollisionQueryCapabilityStatus::kAdmitted) {
-    return ErrorDTO{
-        kErrorValidationCollision,
-        "Collision engine is not admitted for runtime-safety queries",
-        {{"reason", "runtime_collision_query_capability_unsupported"},
-         {"capability_status", runtime_collision_query_capability_status_name(capability_status)},
-         {"engine_id", capability.engine_id}}};
+    ValidationCollisionDetails details;
+    details.capability_status = capability_status_member(capability_status);
+    details.engine_id = capability.engine_id;
+    return MakeError(kErrorValidationCollision,
+                     ErrorReason::runtime_collision_query_capability_unsupported,
+                     std::move(details));
   }
   if (query_timeout_ns_ <= 0 ||
       capability.runtime_query_qualified_wcet_ns > static_cast<std::uint64_t>(query_timeout_ns_) ||
       (capability.runtime_query_snapshot_change_qualified_wcet_ns > 0 &&
        capability.runtime_query_snapshot_change_qualified_wcet_ns >
            static_cast<std::uint64_t>(query_timeout_ns_))) {
-    return ErrorDTO{
-        kErrorValidationCollision,
-        "Runtime collision query budget is below the engine's qualified WCET",
-        {{"reason", "runtime_collision_query_budget_below_qualified_wcet"},
-         {"query_timeout_ns", std::to_string(query_timeout_ns_)},
-         {"warm_qualified_wcet_ns", std::to_string(capability.runtime_query_qualified_wcet_ns)},
-         {"snapshot_change_qualified_wcet_ns",
-          std::to_string(capability.runtime_query_snapshot_change_qualified_wcet_ns)},
-         {"engine_id", capability.engine_id}}};
+    ValidationCollisionDetails details;
+    details.query_timeout_ns = query_timeout_ns_;
+    details.warm_qualified_wcet_ns = capability.runtime_query_qualified_wcet_ns;
+    details.snapshot_change_qualified_wcet_ns =
+        capability.runtime_query_snapshot_change_qualified_wcet_ns;
+    details.engine_id = capability.engine_id;
+    return MakeError(kErrorValidationCollision,
+                     ErrorReason::runtime_collision_query_budget_below_qualified_wcet,
+                     std::move(details));
   }
   if (projection_.query_joint_names.size() > capability.runtime_query_max_joints ||
       projection_.source_joint_names.size() > capability.runtime_query_max_joints) {
-    return ErrorDTO{kErrorValidationCollision,
-                    "Runtime collision projection exceeds engine joint bound",
-                    {{"reason", "runtime_collision_query_joint_bound_exceeded"},
-                     {"query_joint_count", std::to_string(projection_.query_joint_names.size())},
-                     {"source_joint_count", std::to_string(projection_.source_joint_names.size())},
-                     {"joint_bound", std::to_string(capability.runtime_query_max_joints)}}};
+    ValidationCollisionDetails details;
+    details.query_joint_count = projection_.query_joint_names.size();
+    details.source_joint_count = projection_.source_joint_names.size();
+    details.joint_bound = capability.runtime_query_max_joints;
+    return MakeError(kErrorValidationCollision,
+                     ErrorReason::runtime_collision_query_joint_bound_exceeded, std::move(details));
   }
   if (projection_.query_joint_names.empty() || projection_.source_joint_names.empty() ||
       projection_.template_positions_rad.size() != projection_.query_joint_names.size() ||
@@ -267,69 +411,59 @@ std::optional<ErrorDTO> RuntimeCollisionQuerySession::prepare(
       !std::all_of(projection_.template_positions_rad.begin(),
                    projection_.template_positions_rad.end(),
                    [](double value) { return std::isfinite(value); })) {
-    return ErrorDTO{kErrorValidationCollision,
-                    "Runtime collision projection shape is invalid",
-                    {{"reason", "runtime_collision_projection_invalid_shape"}}};
+    return MakeError(kErrorValidationCollision,
+                     ErrorReason::runtime_collision_projection_invalid_shape);
   }
   for (std::size_t i = 0; i < projection_.source_joint_names.size(); ++i) {
     const auto query_index = projection_.source_to_query_indices[i];
     if (query_index >= projection_.query_joint_names.size() ||
         projection_.source_joint_names[i] != projection_.query_joint_names[query_index]) {
-      return ErrorDTO{kErrorValidationCollision,
-                      "Runtime collision projection joint mapping is invalid",
-                      {{"reason", "runtime_collision_projection_invalid_mapping"}}};
+      return MakeError(kErrorValidationCollision,
+                       ErrorReason::runtime_collision_projection_invalid_mapping);
     }
   }
   if (!initial_bundle || !initial_bundle->world) {
-    return ErrorDTO{kErrorValidationCollision,
-                    "Runtime collision snapshot is unavailable",
-                    {{"reason", "runtime_collision_snapshot_not_published"}}};
+    return MakeError(kErrorValidationCollision,
+                     ErrorReason::runtime_collision_snapshot_not_published);
   }
   if (initial_bundle->world->bodies.size() > capability.runtime_query_max_world_bodies) {
-    return ErrorDTO{kErrorValidationCollision,
-                    "Runtime collision bundle exceeds engine body bound",
-                    {{"reason", "runtime_collision_bundle_capacity_exceeded"},
-                     {"body_count", std::to_string(initial_bundle->world->bodies.size())},
-                     {"body_bound", std::to_string(capability.runtime_query_max_world_bodies)}}};
+    ValidationCollisionDetails details;
+    details.body_count = initial_bundle->world->bodies.size();
+    details.body_bound = capability.runtime_query_max_world_bodies;
+    return MakeError(kErrorValidationCollision,
+                     ErrorReason::runtime_collision_bundle_capacity_exceeded, std::move(details));
   }
   if (!initial_bundle->lookup_order_valid) {
-    return ErrorDTO{kErrorValidationCollision,
-                    "Runtime collision bundle lookup order is invalid",
-                    {{"reason", "runtime_collision_bundle_lookup_order_invalid"}}};
+    return MakeError(kErrorValidationCollision,
+                     ErrorReason::runtime_collision_bundle_lookup_order_invalid);
   }
-  if (keep_admitted_policy && initial_bundle->policy) {
-    auto own = std::make_shared<RuntimeCollisionQueryBundle>(*initial_bundle);
-    own->admitted_operation_policy = true;
-    admitted_policy_ = own->policy;
-    admitted_policy_bundle_ = std::move(own);
-  }
-  if (!bind_policy(admitted_policy_bundle_ ? admitted_policy_bundle_ : initial_bundle)) {
-    std::map<std::string, std::string> details{
-        {"reason", runtime_collision_tick_reason_name(policy_binding_error_)},
-        {"engine_id", capability.engine_id}};
+  if (!bind_policy(initial_bundle)) {
+    ValidationCollisionDetails details;
+    details.engine_id = capability.engine_id;
     if (policy_binding_required_capability_ != nullptr) {
-      details["required_capability"] = policy_binding_required_capability_;
+      details.required_capability = RequiredCapabilityMember::penetration_depth;
     }
-    return ErrorDTO{kErrorValidationCollision, "Runtime collision policy preparation failed",
-                    std::move(details)};
+    auto error = MakeError(kErrorValidationCollision, std::move(details));
+    error.reason = runtime_collision_tick_error_reason(policy_binding_error_);
+    return error;
   }
   const auto query_prepare = engine_->prepare_runtime_query(projection_.query_joint_names);
   if (query_prepare != RuntimeCollisionQueryPrepareStatus::kReady) {
-    return ErrorDTO{kErrorValidationCollision,
-                    "Runtime collision query preparation failed",
-                    {{"reason", "runtime_collision_query_prepare_failed"},
-                     {"prepare_status", runtime_collision_query_prepare_status_name(query_prepare)},
-                     {"engine_id", capability.engine_id}}};
+    ValidationCollisionDetails details;
+    details.prepare_status = prepare_status_member(query_prepare);
+    details.engine_id = capability.engine_id;
+    return MakeError(kErrorValidationCollision, ErrorReason::runtime_collision_query_prepare_failed,
+                     std::move(details));
   }
   const auto snapshot_prepare = engine_->prepare_runtime_snapshot(*initial_bundle->world);
   if (snapshot_prepare != RuntimeCollisionQueryPrepareStatus::kReady) {
-    return ErrorDTO{
-        kErrorValidationCollision,
-        "Runtime collision snapshot preparation failed",
-        {{"reason", "runtime_collision_snapshot_prepare_failed"},
-         {"prepare_status", runtime_collision_query_prepare_status_name(snapshot_prepare)},
-         {"engine_id", capability.engine_id}}};
+    ValidationCollisionDetails details;
+    details.prepare_status = prepare_status_member(snapshot_prepare);
+    details.engine_id = capability.engine_id;
+    return MakeError(kErrorValidationCollision,
+                     ErrorReason::runtime_collision_snapshot_prepare_failed, std::move(details));
   }
+  policy_slot_ = publisher_->register_runtime_collision_policy(initial_bundle, std::move(resolver));
   return std::nullopt;
 }
 
@@ -515,6 +649,7 @@ RuntimeCollisionTickOutcome RuntimeCollisionQuerySession::classify(
   out.query_executed = true;
   out.engine_status = query_result.engine_status;
   out.engine_failure_reason = query_result.failure_reason;
+  out.engine_failure_text = query_result.failure_text;
   const auto pair_bound = capability_->runtime_query_max_collision_pairs;
   if (query_result.collision_pairs.size() > pair_bound ||
       query_result.clearance_pairs.size() > pair_bound) {
@@ -898,6 +1033,7 @@ RuntimeCollisionTickOutcome RuntimeCollisionQuerySession::tick(
     out.evaluated_distance_pair_count = query_result.clearance_pairs.size();
     out.initial_contact_pair_count = initial_contact_pair_count_;
     out.current_contact_pair_count = current_pair_count;
+    out.occupancy_map_revision = query_result.occupancy_map_revision;
     if (out.pair != nullptr) {
       out.contact_present =
           std::any_of(query_result.collision_pairs.begin(), query_result.collision_pairs.end(),

@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py structural-rest
-  Last regenerated: 2026-12-02 17:14:22 UTC
+  Last regenerated: 2026-12-21 12:48:41 UTC
   Generator source: scripts/regen-public-contracts.py:gen_rest_api
 -->
 
@@ -11,7 +11,9 @@
 
 This is the structural, authoring, and thin runtime-client Composer surface. Catalog reads, sandboxed artifact browsing, structural URDF assets, health, and the strict revision-fenced Program Draft/Saved workflow remain available. When Headless and the independent Program runner are configured, Composer also forwards scenario, Applied, Program Run, status, Stops, component actions and the server-run Apply/Load/New requests without owning their state. Generic `/api/control/state` and `/api/control/commands` expose the same state-conditioned ingress used by the versioned `/ws/control` session; callers submit once and observe backend-owned lifecycle state. Complete product launch and remaining provider-specific capabilities remain unavailable. Build-owned skills are discovered and expanded into ordinary Program trees through `/api/skills`; expansion does not edit Draft or execute a command. The catch-all `/api/{unavailable_path}` operations return the typed runtime-unavailable response for former product routes.
 
-**Real robot.** A real robot's address is a site fact (`device_addresses` in the `manyforge.site.v2` site settings file); a Scenario names only its key (`configuration.device_address_ref` of the robot controller owner). Component states, faults, the cell latch and readiness are readable here; the site file, robot power, network and e-stop are the operator's. See [Real robot setup](../operations/REAL_ROBOT_SETUP.md).
+**Real robot.** A real robot's address is a site fact (`device_addresses` in the `manyforge.site.v4` site settings file); a Scenario names only its key (`lanes.real.device_address_ref` of the robot controller owner). Component states, faults, the cell latch and readiness are readable here; the site file, robot power, network and e-stop are the operator's. See [Real robot setup](../operations/REAL_ROBOT_SETUP.md).
+
+**Deployment lanes.** The Draft view groups readiness problems by lane in `laneReadiness`. An empty list means no missing settings or unsupported models were found. Apply still checks the selected configuration. `managerApplied.lanes` lists the distinct applied selections. Preview reports a changed component's `lane` with `from` and `to`. Changing a Draft selection takes effect only through Apply.
 
 The live schema is available at `/openapi.json` and `/docs` while the API process is running.
 
@@ -32,6 +34,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `GET` | `/api/authoring/workspace` | composer-authoring-workspace | Read Authoring Workspace |
 | `GET` | `/api/catalog` | catalog | Get Catalog |
 | `GET` | `/api/catalog/{entry_id}` | catalog | Get Catalog Entry |
+| `GET` | `/api/cell/authoring-admission` | headless-runtime-client | Authoring Admission |
 | `GET` | `/api/cell/latch` | headless-runtime-client | Cell Latch |
 | `GET` | `/api/components` | headless-runtime-client | Components |
 | `POST` | `/api/components/actions` | headless-runtime-client | Component Group Action |
@@ -55,6 +58,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `POST` | `/api/deployment/apply` | composer-deployment-draft | Apply Deployment |
 | `GET` | `/api/deployment/assistant-profiles` | composer-deployment-draft | Read Assistant Profiles |
 | `GET` | `/api/deployment/component-catalog` | composer-deployment-draft | Read Component Catalog |
+| `POST` | `/api/deployment/data-exchange-description/parse` | composer-deployment-draft | Parse Data Exchange Description |
 | `POST` | `/api/deployment/discard` | composer-deployment-draft | Discard |
 | `POST` | `/api/deployment/draft/components` | composer-deployment-draft | Add Components |
 | `POST` | `/api/deployment/draft/components/remove` | composer-deployment-draft | Remove Component |
@@ -71,6 +75,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `POST` | `/api/deployment/tool-parameters/export` | composer-tool-parameters | Export Tool |
 | `POST` | `/api/deployment/tool-parameters/preview` | composer-tool-parameters | Preview Tool |
 | `GET` | `/api/deployment/workspace` | composer-deployment-draft | Read Workspace |
+| `GET` | `/api/error-catalog` | headless-runtime-client | Error Catalog |
 | `GET` | `/api/execution/alarms` | headless-runtime-client | Alarms |
 | `POST` | `/api/execution/alarms/acknowledge-all` | headless-runtime-client | Acknowledge All |
 | `GET` | `/api/execution/alarms/metrics` | headless-runtime-client | Alarm Metrics |
@@ -78,10 +83,13 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `POST` | `/api/execution/capability-command-previews` | headless-runtime-client | Execution Preview Capability Command |
 | `GET` | `/api/execution/control-state` | headless-runtime-client | Execution Control State |
 | `GET` | `/api/execution/diagnostics` | headless-runtime-client | Execution Diagnostics |
+| `POST` | `/api/execution/frame-pose` | headless-runtime-client | Execution Read Frame Pose |
+| `GET` | `/api/execution/global-rules` | headless-runtime-client | Global Rules |
 | `POST` | `/api/execution/halt` | headless-runtime-client | Execution Halt |
 | `GET` | `/api/execution/history` | headless-runtime-client | History |
 | `GET` | `/api/execution/history/captures` | headless-runtime-client | History Captures |
 | `GET` | `/api/execution/history/discovery` | headless-runtime-client | History Discovery |
+| `GET` | `/api/execution/history/events/{event_id}` | headless-runtime-client | Historian Event |
 | `GET` | `/api/execution/history/export` | headless-runtime-client | History Export |
 | `GET` | `/api/execution/history/health` | headless-runtime-client | Historian Health |
 | `GET` | `/api/execution/history/{sequence}` | headless-runtime-client | Historian Detail |
@@ -90,6 +98,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `POST` | `/api/execution/io-signals/read` | headless-runtime-client | Execution Read Io Signal |
 | `POST` | `/api/execution/manual-handover` | headless-runtime-client | Execution Read Manual Handover |
 | `POST` | `/api/execution/motion-previews` | headless-runtime-client | Execution Preview Motion |
+| `GET` | `/api/execution/operation-progress` | headless-runtime-client | Operation Progress |
 | `POST` | `/api/execution/operations` | headless-runtime-client | Execution Submit |
 | `GET` | `/api/execution/operations/{operation_id}` | headless-runtime-client | Execution Read |
 | `POST` | `/api/execution/operations/{operation_id}/reset` | headless-runtime-client | Execution Reset |
@@ -101,10 +110,21 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `GET` | `/api/execution/program-runs/{program_run_id}/admitted-speeds` | headless-runtime-client | Program Run Admitted Speeds |
 | `GET` | `/api/execution/runtime-scale-control` | headless-runtime-client | Execution Get Runtime Scale Control |
 | `POST` | `/api/execution/runtime-scale-control` | headless-runtime-client | Execution Set Runtime Scale Control |
+| `POST` | `/api/execution/signal-recordings/marks` | headless-runtime-client | Execution Mark Signal Recording |
 | `POST` | `/api/execution/stop-all` | headless-runtime-client | Execution Stop All |
 | `POST` | `/api/execution/stops` | headless-runtime-client | Execution Stop |
 | `GET` | `/api/execution/targets` | headless-runtime-client | Execution Targets |
 | `GET` | `/api/files/browse` | files | Browse Filesystem |
+| `POST` | `/api/handeye/sessions` | handeye-calibration-client | Create |
+| `DELETE` | `/api/handeye/sessions/{session_id}` | handeye-calibration-client | Close |
+| `GET` | `/api/handeye/sessions/{session_id}` | handeye-calibration-client | Status |
+| `POST` | `/api/handeye/sessions/{session_id}/poses` | handeye-calibration-client | Poses |
+| `GET` | `/api/handeye/sessions/{session_id}/preview.jpg` | handeye-calibration-client | Preview |
+| `POST` | `/api/handeye/sessions/{session_id}/program` | handeye-calibration-client | Program |
+| `GET` | `/api/handeye/sessions/{session_id}/result` | handeye-calibration-client | Result |
+| `POST` | `/api/handeye/sessions/{session_id}/run` | handeye-calibration-client | Link Run |
+| `POST` | `/api/handeye/sessions/{session_id}/samples/{sample_id}/exclude` | handeye-calibration-client | Exclude |
+| `POST` | `/api/handeye/sessions/{session_id}/solve` | handeye-calibration-client | Solve |
 | `GET` | `/api/health` |  | Health |
 | `GET` | `/api/io` | headless-runtime-client | Io Signals |
 | `POST` | `/api/io/{signal_id}/set` | headless-runtime-client | Set Io Output |
@@ -115,6 +135,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `GET` | `/api/manager/status` | headless-runtime-client | Manager Status |
 | `GET` | `/api/node-environment` | headless-runtime-client | Node Environment |
 | `GET` | `/api/nodes/environment` | node-environment | Get Node Environment |
+| `GET` | `/api/observability` |  | Observability |
 | `GET` | `/api/program/applied` | headless-runtime-client | Program Applied |
 | `GET` | `/api/program/applied/status` | headless-runtime-client | Program Applied Status |
 | `POST` | `/api/program/apply` | composer-draft | Apply Draft |
@@ -142,6 +163,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `POST` | `/api/program/runs/{program_run_id}/manual-result` | headless-runtime-client | Stage Manual Result |
 | `POST` | `/api/program/runs/{program_run_id}/motion-start` | headless-runtime-client | Program Run Motion Start |
 | `POST` | `/api/program/runs/{program_run_id}/motion-stop` | headless-runtime-client | Program Run Motion Stop |
+| `GET` | `/api/program/runs/{program_run_id}/node-attempts/{node_attempt_id}/inputs` | headless-runtime-client | Node Attempt Inputs |
 | `POST` | `/api/program/runs/{program_run_id}/node-correction-previews` | headless-runtime-client | Program Node Correction Preview |
 | `POST` | `/api/program/runs/{program_run_id}/reset` | headless-runtime-client | Program Run Discard Halt |
 | `POST` | `/api/program/runs/{program_run_id}/resume-halt` | headless-runtime-client | Program Run Resume Halt |
@@ -152,6 +174,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `GET` | `/api/program/workspace` | composer-draft | Read Workspace |
 | `GET` | `/api/runtime` | headless-runtime-client | Runtime |
 | `GET` | `/api/scenario-documents` | composer-scenario-documents | List Documents |
+| `POST` | `/api/scenario-documents/derive` | composer-scenario-documents | Derive Document |
 | `POST` | `/api/scenario-documents/discard` | composer-scenario-documents | Discard Scenario |
 | `POST` | `/api/scenario-documents/export` | composer-scenario-documents | Export Document |
 | `POST` | `/api/scenario-documents/save` | composer-scenario-documents | Save Document |
@@ -173,9 +196,11 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `GET` | `/api/scene/urdf/models/{model_key}/collision-meshes/{link_name}/{collision_index}` | structural-urdf | Get Model Collision Mesh |
 | `GET` | `/api/scene/urdf/models/{model_key}/meshes/{link_name}/{visual_index}` | structural-urdf | Get Model Mesh |
 | `GET` | `/api/scene/viewer/status` | headless-viewer-observation-client | Viewer Status |
+| `GET` | `/api/site-settings` | headless-runtime-client | Site Settings |
 | `GET` | `/api/skills` | headless-runtime-client | Skills |
 | `POST` | `/api/skills/expand` | headless-runtime-client | Expand Skill |
 | `GET` | `/api/source-model` | headless-runtime-client | Source Model |
+| `GET` | `/api/versions` | headless-runtime-client | Running Versions |
 | `DELETE` | `/api/{unavailable_path}` |  | Unavailable Api |
 | `GET` | `/api/{unavailable_path}` |  | Unavailable Api |
 | `PATCH` | `/api/{unavailable_path}` |  | Unavailable Api |
@@ -215,7 +240,7 @@ Composer serves every path on this page at `http://<host>:9000` (the default `--
 
 | Field | Meaning | Read from |
 |---|---|---|
-| `expectedAdmissionGeneration` | The cell's authoring admission counter. | `admission_generation` of `GET /api/cell/authoring-admission` on the Headless API (port 9010; Composer does not serve it), or `shell.authoring_admission.admission_generation` of a `/ws/control` snapshot |
+| `expectedAdmissionGeneration` | The cell's authoring admission counter. | `admission_generation` of `GET /api/cell/authoring-admission` |
 | `applicationStartId` | This start of ManyForge (16 lowercase hex). It changes when ManyForge restarts. | `application_start_id` of `GET /api/runtime` |
 | `requestKey` | The request key of this attempt. | Make a new one: 32 random hex characters |
 | `expectedWorkspaceEpoch` | The authoring workspace instance. | `authoringWorkspace.workspaceEpoch` of `GET /api/program/workspace` or `GET /api/deployment/workspace` |
@@ -226,7 +251,7 @@ Composer serves every path on this page at `http://<host>:9000` (the default `--
 | `expectedDeploymentDraftRevision` | The Deployment Draft revision. | `authoringWorkspace.deploymentDraftRevision` of `GET /api/program/workspace` or `GET /api/deployment/workspace` |
 | `request_key` | The request key of this attempt. | Make a new one: 32 random hex characters |
 | `application_start_id` | This start of ManyForge (16 lowercase hex). | `application_start_id` of `GET /api/runtime` |
-| `expected_admission_generation` | The cell's authoring admission counter. | `admission_generation` of `GET /api/cell/authoring-admission` on the Headless API (port 9010; Composer does not serve it), or `shell.authoring_admission.admission_generation` of a `/ws/control` snapshot |
+| `expected_admission_generation` | The cell's authoring admission counter. | `admission_generation` of `GET /api/cell/authoring-admission` |
 | `expected_draft_id` | The Program Draft. | `authoringWorkspace.programDraftId` of `GET /api/program/workspace` or `GET /api/deployment/workspace` |
 | `expected_draft_revision` | The Program Draft revision. | `authoringWorkspace.programDraftRevision` of `GET /api/program/workspace` or `GET /api/deployment/workspace` |
 | `expected_authoring_workspace` | The whole authoring workspace identity. | The whole `authoringWorkspace` object, unchanged |
@@ -283,6 +308,7 @@ The Draft column of the next table says which Draft `draftId` and `expectedDraft
 | `POST` | `/api/program/runs/{program_run_id}/resume-halt` | — | `request_key`, `application_start_id` |
 | `POST` | `/api/program/runs/{program_run_id}/resume-motion` | — | `request_key`, `application_start_id` |
 | `POST` | `/api/program/scene-preparations` | — | `request_key`, `application_start_id`, `expected_admission_generation` |
+| `POST` | `/api/scenario-documents/derive` | — | `requestKey` |
 | `POST` | `/api/scenario-documents/discard` | Program and Deployment | `expectedAdmissionGeneration`, `applicationStartId`, `requestKey`, `expectedWorkspaceEpoch`, `expectedWorkspaceRevision`, `draftId`, `expectedDraftRevision`, `deploymentDraftId`, `expectedDeploymentDraftRevision` |
 | `POST` | `/api/scenario-documents/export` | Program and Deployment | `expectedAdmissionGeneration`, `applicationStartId`, `requestKey`, `expectedWorkspaceEpoch`, `expectedWorkspaceRevision`, `draftId`, `expectedDraftRevision`, `deploymentDraftId`, `expectedDeploymentDraftRevision` |
 | `POST` | `/api/scenario-documents/save` | Program and Deployment | `expectedAdmissionGeneration`, `applicationStartId`, `requestKey`, `expectedWorkspaceEpoch`, `expectedWorkspaceRevision`, `draftId`, `expectedDraftRevision`, `deploymentDraftId`, `expectedDeploymentDraftRevision` |
@@ -311,7 +337,7 @@ Where each value came from:
 
 - `draftId`: `authoringWorkspace.programDraftId` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
 - `expectedDraftRevision`: `authoringWorkspace.programDraftRevision` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
-- `expectedAdmissionGeneration`: `admission_generation` of `GET /api/cell/authoring-admission` on the Headless API (port 9010; Composer does not serve it), or `shell.authoring_admission.admission_generation` of a `/ws/control` snapshot
+- `expectedAdmissionGeneration`: `admission_generation` of `GET /api/cell/authoring-admission`
 - `applicationStartId`: `application_start_id` of `GET /api/runtime`
 - `requestKey`: Make a new one: 32 random hex characters
 - `expectedWorkspaceEpoch`: `authoringWorkspace.workspaceEpoch` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
@@ -335,7 +361,7 @@ Where each value came from:
 
 - `draftId`: `authoringWorkspace.deploymentDraftId` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
 - `expectedDraftRevision`: `authoringWorkspace.deploymentDraftRevision` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
-- `expectedAdmissionGeneration`: `admission_generation` of `GET /api/cell/authoring-admission` on the Headless API (port 9010; Composer does not serve it), or `shell.authoring_admission.admission_generation` of a `/ws/control` snapshot
+- `expectedAdmissionGeneration`: `admission_generation` of `GET /api/cell/authoring-admission`
 - `applicationStartId`: `application_start_id` of `GET /api/runtime`
 - `requestKey`: Make a new one: 32 random hex characters
 - `expectedWorkspaceEpoch`: `authoringWorkspace.workspaceEpoch` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
@@ -367,7 +393,7 @@ Where each value came from:
 - `expectedDeploymentDraftRevision`: `authoringWorkspace.deploymentDraftRevision` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
 - `expectedWorkspaceEpoch`: `authoringWorkspace.workspaceEpoch` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
 - `expectedWorkspaceRevision`: `authoringWorkspace.workspaceRevision` of `GET /api/program/workspace` or `GET /api/deployment/workspace`
-- `expectedAdmissionGeneration`: `admission_generation` of `GET /api/cell/authoring-admission` on the Headless API (port 9010; Composer does not serve it), or `shell.authoring_admission.admission_generation` of a `/ws/control` snapshot
+- `expectedAdmissionGeneration`: `admission_generation` of `GET /api/cell/authoring-admission`
 - `applicationStartId`: `application_start_id` of `GET /api/runtime`
 - `requestKey`: Make a new one: 32 random hex characters
 - `directory`: this route’s own field (see `/openapi.json`)
@@ -428,8 +454,8 @@ These requests answer as soon as the command is accepted. The answer is `{"schem
 
 Read the rows in `apply_commands` of `GET /api/deployment/workspace` (also in the `/ws/control` snapshot `shell`). `apply_commands` has `in_progress` (the command that runs now, or null) and `ended` (the last 8 ended rows, newest first). Find your row by its `request_key`.
 
-A row has `kind`, `request_key`, `step`, `accepted_at_ns`, `end`. `end` is null while the command runs. When the command has ended, `end` has `outcome`, `code`, `details`, `finished_at_ns`. `end.outcome` is one of `succeeded`, `refused`, `failed`, `unknown`, `interrupted`; `end.code` is null exactly when the outcome is `succeeded`.
+A row has `kind`, `request_key`, `step`, `accepted_at_ns`, `end`. `end` is null while the command runs. When the command has ended, `end` has `outcome`, `error`, `finished_at_ns`. `end.outcome` is one of `succeeded`, `refused`, `failed`, `unknown`, `interrupted`; `end.error` is the whole typed error (`code`, `details`, `producer`, and `reason`, `cause`, `external_text` when set) and is null exactly when the outcome is `succeeded`.
 
-An Apply command's row also has `step_source`: what the command waits for now, or null. When `step_source.status` is `manager_apply`, it names the Manager Apply (`apply_id`, `apply_generation`). Read that Apply's details at `GET /api/manager/apply/status?apply_id=...&apply_generation=...`.
+An Apply command's row also has `components`: the Apply's component rows (at most 256), also when it failed, or null. It also has `step_source`: what the command waits for now, or null. When `step_source.status` is `manager_apply`, it names the Manager Apply (`apply_id`, `apply_generation`). Read that Apply's details at `GET /api/manager/apply/status?apply_id=...&apply_generation=...`.
 
 Only one Apply command runs at a time.

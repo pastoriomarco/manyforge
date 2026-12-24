@@ -6,14 +6,14 @@
   },
   "description": "Mock UR5 pick and place with the smallest set of Program nodes. Load and Execute it to watch a single pick and place.",
   "members": {
-    "deployment.yaml": "sha256:0e537a722d9775a96d6aaed294cfb64d0fcd7418270c57e3cb4cf4017bfb4d28",
-    "program.yaml": "sha256:e684588ea26e1f8e8f74c3c9c58ee4d61fcb8187b11d5334015d5c891c91c76d"
+    "deployment.yaml": "sha256:745eadc2a0e2630ab1a349ff6a4dd028218cb507b97d2fdd8b03ebf6dd580137",
+    "program.yaml": "sha256:76a66b9400087e0cc8b58202e119d2965f014e4799c46361d412365ad9d98358"
   },
   "name": "mock_ur5_pick_and_place_minimal",
   "saved_status": {
-    "checked_content_digest": "sha256:64d79efa69ab1ac541614aca84924d1d5612a81bdb9785fb2c4b6dd997cfa775",
+    "checked_content_digest": "sha256:0938293b4cfda7a201efc9a1d51f3c545f42d468abe49944b022e044dc4318f7",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "mock_ur5_pick_and_place_minimal",
   "source_snapshot": {
@@ -95,7 +95,7 @@
         "source_id": "component:robotiq_2f_85:srdf"
       },
       {
-        "content_digest": "sha256:c88964f9467edd60ee1f16d87d4f9848e4b6b93dccb2275ab77cb45c259cc3ff",
+        "content_digest": "sha256:ff089f68bcd4de2e8fbcde91c5e67de5346130cde61a7716d0050ea375f69502",
         "source_id": "component:robotiq_2f_85:urdf"
       },
       {
@@ -159,7 +159,7 @@
         "source_id": "component:ur5_robot:srdf"
       },
       {
-        "content_digest": "sha256:01457461c22185342757cd6be9df8c9e6d83003e15167924794c0b77cb5cb9b6",
+        "content_digest": "sha256:f6507d2886b8c300fd5adec043f6f1a511c407ef0d24fd6d3755f5829991b057",
         "source_id": "component:ur5_robot:urdf"
       }
     ],

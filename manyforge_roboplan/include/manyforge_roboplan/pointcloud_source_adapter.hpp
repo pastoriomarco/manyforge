@@ -33,6 +33,10 @@ struct PointCloudSourceSettings final {
   std::string source_frame_id;
   std::int64_t max_points{};
   double minimum_period_s{};
+  /// Optional (both or neither): the driver node and its boolean parameter
+  /// the bridge turns on while a viewer shows the cloud.
+  std::string switch_node;
+  std::string switch_parameter;
   /// The `pointcloud` stream is fresh while a cloud arrived this recently.
   double stream_budget_s{};
 };
@@ -73,23 +77,28 @@ class IPointCloudBridgeLink {
 /// within the budget, `stale` otherwise.
 [[nodiscard]] core::ComponentState PointCloudSourceState(
     bool process_started, const std::optional<std::string> &exit_reason,
-    std::string output_tail, bool forwarding, const PointCloudBridgeObservation &observed, std::int64_t stream_budget_ns,
+    const core::ExternalText &output_tail, bool forwarding, const PointCloudBridgeObservation &observed, std::int64_t stream_budget_ns,
     std::int64_t now_ns);
 
 /// The adapter: `prepare`/`recover` (re)start the bridge with forwarding off,
 /// `enable`/`disable` switch forwarding. Nothing waits or retries.
-class PointCloudSourceAdapter final : public core::IComponentAdapter {
+class PointCloudSourceAdapter final : public core::IComponentAdapter, public IComponentProcessOwner {
  public:
   PointCloudSourceAdapter(PointCloudSourceSettings settings, std::string ros_namespace,
                           std::string cell_id, ComponentProcessLauncher start_process,
                           std::shared_ptr<IPointCloudBridgeLink> link);
 
   [[nodiscard]] core::ComponentState State(std::int64_t now_ns) const override;
+  /// OD-499 (57) F11: a fresh stream turns stale one nanosecond after its
+  /// budget; the bridge's reports are notified by its link.
+  [[nodiscard]] std::optional<std::int64_t> NextStateChangeAt(std::int64_t now_ns) const override;
   [[nodiscard]] core::ActionResult Run(core::ComponentAction action,
                                        std::stop_token stop) override;
   [[nodiscard]] std::vector<core::Capability> capabilities() const override;
+  [[nodiscard]] core::Result<void> RetireProcess() override;
 
  private:
+  [[nodiscard]] core::Result<void> StopProcess(bool retiring);
   PointCloudSourceSettings settings_;
   std::string ros_namespace_;
   std::string cell_id_;
@@ -97,6 +106,7 @@ class PointCloudSourceAdapter final : public core::IComponentAdapter {
   std::shared_ptr<IPointCloudBridgeLink> link_;
   mutable std::mutex mutex_;
   std::shared_ptr<IComponentProcess> process_;
+  std::shared_ptr<const core::ErrorDTO> stop_failure_;
   bool forwarding_{};
 };
 

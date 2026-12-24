@@ -1,5 +1,6 @@
 #include <manyforge_roboplan/roboplan_candidate_computer.hpp>
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/trajectory/trajectory_sampler.hpp>
 #include <manyforge_core/trajectory/trajectory_splice.hpp>
 #include <manyforge_roboplan/cartesian_planning_contract.hpp>
@@ -11,9 +12,9 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
-#include <map>
 #include <numbers>
 #include <optional>
 #include <set>
@@ -36,25 +37,13 @@
 namespace manyforge::roboplan_backend {
 namespace {
 
-using core::ErrorCode;
 using core::ErrorDTO;
 
 constexpr double kNominalScalingHeadroom = 0.20;
 
-[[nodiscard]] ErrorDTO
-make_error(ErrorCode code, std::string message, std::string reason,
-           std::map<std::string, std::string> details = {}) {
-  details["reason"] = std::move(reason);
-  return ErrorDTO{std::string(core::to_string(code)), std::move(message),
-                  std::move(details)};
-}
-
 template <typename Value>
-[[nodiscard]] core::Result<Value>
-fail(ErrorCode code, std::string message, std::string reason,
-     std::map<std::string, std::string> details = {}) {
-  return core::Result<Value>::Err(make_error(
-      code, std::move(message), std::move(reason), std::move(details)));
+[[nodiscard]] core::Result<Value> fail(ErrorDTO error) {
+  return core::Result<Value>::Err(std::move(error));
 }
 
 [[nodiscard]] bool finite(double value) noexcept {
@@ -86,16 +75,15 @@ fail(ErrorCode code, std::string message, std::string reason,
                                 original);
 }
 
-[[nodiscard]] std::map<std::string, std::string>
+
+/// The colliding pair of an already-failed state check (planning_failure).
+[[nodiscard]] link::ErrorDetailsPlanningFailureT
 collision_failure_details(const roboplan::Scene &scene,
                           const Eigen::VectorXd &positions,
-                          std::string failure_stage, std::string source_field,
-                          std::string source_value) {
+                          std::string failure_stage) {
   const bool start_state = failure_stage == "start_state";
-  std::map<std::string, std::string> details{
-      {"failure_stage", std::move(failure_stage)},
-      {std::move(source_field), std::move(source_value)},
-  };
+  link::ErrorDetailsPlanningFailureT details;
+  details.failure_stage = std::move(failure_stage);
   // RoboPlan's production broadphase query stops at the first collision but
   // does not populate Scene::getCollisionData().collisionResults. Recompute
   // distances only on this already-failed path so the diagnostic can name the
@@ -105,19 +93,22 @@ collision_failure_details(const roboplan::Scene &scene,
   const auto &data = scene.getCollisionData();
   const auto pair_count =
       std::min(model.collisionPairs.size(), data.collisionResults.size());
-  // Pairs the request's contact rules deactivated keep stale results.
+  // Pairs the request's contact rules deactivated keep stale results. A result
+  // also counts as a collision inside the pair's clearance: a pair still apart
+  // is left to the distance pass below, which looks for a contact first and
+  // names a clearance as one.
   for (std::size_t index = 0U; !start_state && index < pair_count; ++index) {
     if (!data.activeCollisionPairs[index] ||
-        !data.collisionResults[index].isCollision()) {
+        !data.collisionResults[index].isCollision() ||
+        (index < data.distanceResults.size() &&
+         data.distanceResults[index].min_distance > 0.0)) {
       continue;
     }
     const auto &pair = model.collisionPairs[index];
     if (pair.first < model.geometryObjects.size() &&
         pair.second < model.geometryObjects.size()) {
-      details.emplace("collision_body_a",
-                      model.geometryObjects[pair.first].name);
-      details.emplace("collision_body_b",
-                      model.geometryObjects[pair.second].name);
+      details.collision_body_a = model.geometryObjects[pair.first].name;
+      details.collision_body_b = model.geometryObjects[pair.second].name;
     }
     return details;
   }
@@ -140,35 +131,18 @@ collision_failure_details(const roboplan::Scene &scene,
       const auto &pair = model.collisionPairs[index];
       if (pair.first < model.geometryObjects.size() &&
           pair.second < model.geometryObjects.size()) {
-        details.emplace("collision_body_a",
-                        model.geometryObjects[pair.first].name);
-        details.emplace("collision_body_b",
-                        model.geometryObjects[pair.second].name);
-        details.emplace("collision_signed_distance_m", std::to_string(distance));
+        details.collision_body_a = model.geometryObjects[pair.first].name;
+        details.collision_body_b = model.geometryObjects[pair.second].name;
+        details.collision_signed_distance_m = std::to_string(distance);
       }
       if (clearance) {
-        details.emplace("classification", "clearance");
-        details.emplace("collision_clearance_m", std::to_string(margin));
+        details.classification = "clearance";
+        details.collision_clearance_m = std::to_string(margin);
       }
       return details;
     }
   }
   return details;
-}
-
-[[nodiscard]] std::string collision_failure_message(
-    std::string message, const std::map<std::string, std::string> &details) {
-  if (const auto classification = details.find("classification");
-      classification != details.end() && classification->second == "clearance") {
-    message += " (closer than the collision clearance)";
-  }
-  const auto body_a = details.find("collision_body_a");
-  const auto body_b = details.find("collision_body_b");
-  if (body_a != details.end() && body_b != details.end()) {
-    message += ": " + body_a->second.substr(0U, 256U) + " <-> " +
-               body_b->second.substr(0U, 256U);
-  }
-  return message;
 }
 
 template <typename Value>
@@ -236,16 +210,18 @@ standard_vector(const Eigen::VectorXd &values) {
 [[nodiscard]] std::optional<ErrorDTO>
 control_error(const RoboPlanCandidateControl &control, std::string stage) {
   if (control.cancellation_requested && control.cancellation_requested()) {
-    return make_error(ErrorCode::kPlanningFailed,
-                      "RoboPlan candidate computation was cancelled",
-                      "planning_cancelled_by_interrupt",
-                      {{"failure_stage", std::move(stage)}});
+    link::ErrorDetailsPlanningFailureT details;
+    details.failure_stage = std::move(stage);
+    return core::MakeError("planning_failed",
+                           core::ErrorReason::planning_cancelled_by_interrupt,
+                           std::move(details));
   }
   if (control.deadline_expired && control.deadline_expired()) {
-    return make_error(ErrorCode::kPlanningTimeout,
-                      "RoboPlan candidate computation exceeded its deadline",
-                      "planning_timeout",
-                      {{"failure_stage", std::move(stage)}});
+    link::ErrorDetailsPlanningJobT details;
+    details.failure_stage = std::move(stage);
+    return core::MakeError("planning_timeout",
+                           core::ErrorReason::planning_timeout,
+                           std::move(details));
   }
   return std::nullopt;
 }
@@ -343,11 +319,11 @@ portable_trajectory(const roboplan::JointTrajectory &native,
        native.velocities.size() != sample_count) ||
       (!native.accelerations.empty() &&
        native.accelerations.size() != sample_count)) {
-    return fail<core::TrajectoryDTO>(
-        ErrorCode::kPlanningFailed,
-        "RoboPlan returned a trajectory with an invalid bounded shape",
-        "native_trajectory_shape_invalid",
-        {{"sample_count", std::to_string(sample_count)}});
+    link::ErrorDetailsPlanningFailureT details;
+    details.sample_count = static_cast<std::int64_t>(sample_count);
+    return fail<core::TrajectoryDTO>(core::MakeError(
+        "planning_failed", core::ErrorReason::native_trajectory_shape_invalid,
+        std::move(details)));
   }
 
   core::TrajectoryDTO result;
@@ -374,11 +350,11 @@ portable_trajectory(const roboplan::JointTrajectory &native,
     const double time = native.times[index];
     if (!dimensions_valid || !finite_values || !finite(time) || time < 0.0 ||
         (index > 0U && time <= previous_time)) {
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kPlanningFailed,
-          "RoboPlan returned an invalid trajectory sample",
-          "native_trajectory_sample_invalid",
-          {{"sample_index", std::to_string(index)}});
+      link::ErrorDetailsPlanningFailureT details;
+      details.sample_index = static_cast<std::int64_t>(index);
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "planning_failed", core::ErrorReason::native_trajectory_sample_invalid,
+          std::move(details)));
     }
     core::TrajectoryWaypointDTO waypoint;
     waypoint.time_from_start_s = time;
@@ -459,18 +435,14 @@ validate_binding(const roboplan::Scene &scene,
       !finite_positive(config.trajectory_sample_period_s) ||
       !core::valid_planner_settings(config.planner_defaults())) {
     return core::Result<void>::Err(
-        make_error(ErrorCode::kInvalidRequest,
-                   "RoboPlan candidate binding is incomplete or inconsistent",
-                   "native_candidate_binding_invalid"));
+        core::MakeError("invalid_request", core::ErrorReason::native_candidate_binding_invalid));
   }
   const auto group = scene.getJointGroupInfo(binding.compiled_group_name);
   if (!group.has_value() ||
       group->joint_names != binding.compiled_joint_names ||
       group->nq_collapsed != binding.compiled_joint_names.size()) {
-    return core::Result<void>::Err(make_error(
-        ErrorCode::kInvalidRequest,
-        "RoboPlan group differs from the retained resource projection",
-        "native_candidate_group_mismatch"));
+    return core::Result<void>::Err(core::MakeError(
+        "invalid_request", core::ErrorReason::native_candidate_group_mismatch));
   }
   return core::Result<void>::Ok();
 }
@@ -486,10 +458,9 @@ validate_request_binding(const RoboPlanCandidateBindingDTO &binding,
       !contains_frame(binding.permitted_frames, request.base_frame) ||
       !contains_frame(binding.permitted_frames, request.tcp_frame)) {
     return core::Result<void>::Err(
-        make_error(ErrorCode::kInvalidRequest,
-                   "RoboPlan request does not match the exact retained "
-                   "participant binding",
-                   "native_candidate_request_binding_mismatch"));
+        core::MakeError(
+            "invalid_request",
+            core::ErrorReason::native_candidate_request_binding_mismatch));
   }
   const auto state_validation =
       core::validate_controlled_state(request.start_state);
@@ -501,10 +472,8 @@ validate_request_binding(const RoboPlanCandidateBindingDTO &binding,
       request.start_state.command_target_id != binding.command_target_id ||
       request.start_state.resources != binding.resources ||
       request.start_state.joint_names != binding.compiled_joint_names) {
-    return core::Result<void>::Err(make_error(
-        ErrorCode::kStartStateMismatch,
-        "RoboPlan start state does not match the exact retained participant",
-        "native_candidate_start_state_binding_mismatch"));
+    return core::Result<void>::Err(core::MakeError(
+        "start_state_mismatch", core::ErrorReason::native_candidate_start_state_binding_mismatch));
   }
   const auto &speed = request.speed_profile;
   const auto &tolerances = request.tolerances;
@@ -518,10 +487,8 @@ validate_request_binding(const RoboPlanCandidateBindingDTO &binding,
       !finite_nonnegative(tolerances.translation_tol_m) ||
       !finite_nonnegative(tolerances.rotation_tol_rad) ||
       !core::valid_planner_override(request.planner)) {
-    return core::Result<void>::Err(make_error(
-        ErrorCode::kInvalidRequest,
-        "RoboPlan request has invalid tolerances, limits, timeout, or planner",
-        "native_candidate_request_numeric_invalid"));
+    return core::Result<void>::Err(core::MakeError(
+        "invalid_request", core::ErrorReason::native_candidate_request_numeric_invalid));
   }
   return core::Result<void>::Ok();
 }
@@ -539,22 +506,23 @@ resolve_dynamics_caps(const RoboPlanCandidateBindingDTO &binding,
     const auto resource = std::find(binding.resources.begin(),
                                     binding.resources.end(), entry.resource_id);
     if (resource == binding.resources.end()) {
-      return fail<ResolvedDynamicsCaps>(
-          ErrorCode::kUnsupportedCapability,
-          "Dynamics cap names a resource outside the planning target",
-          "unsupported_joint_dynamics_limit",
-          {{"resource_id", entry.resource_id.value()}});
+      link::ErrorDetailsCartesianPathT details;
+      details.resource_id = entry.resource_id.value();
+      return fail<ResolvedDynamicsCaps>(core::MakeError(
+          "unsupported_capability",
+          core::ErrorReason::unsupported_joint_dynamics_limit,
+          std::move(details)));
     }
     const auto index = static_cast<std::size_t>(
         std::distance(binding.resources.begin(), resource));
     if (entry.compiled_joint_name != binding.compiled_joint_names[index] ||
         (previous_index.has_value() && index <= *previous_index)) {
-      return fail<ResolvedDynamicsCaps>(
-          ErrorCode::kInvalidRequest,
-          "Dynamics caps do not preserve the resolved resource/joint order",
-          "invalid_joint_dynamics_limit",
-          {{"resource_id", entry.resource_id.value()},
-           {"compiled_joint_name", entry.compiled_joint_name}});
+      link::ErrorDetailsInvalidRequestT details;
+      details.resource_id = entry.resource_id.value();
+      details.compiled_joint_name = entry.compiled_joint_name;
+      return fail<ResolvedDynamicsCaps>(core::MakeError(
+          "invalid_request", core::ErrorReason::invalid_joint_dynamics_limit,
+          std::move(details)));
     }
     previous_index = index;
     const auto &limit = entry.limit;
@@ -564,12 +532,12 @@ resolve_dynamics_caps(const RoboPlanCandidateBindingDTO &binding,
     if (malformed(limit.max_velocity_rad_s) ||
         malformed(limit.max_acceleration_rad_s2) ||
         malformed(limit.max_jerk_rad_s3)) {
-      return fail<ResolvedDynamicsCaps>(
-          ErrorCode::kInvalidRequest,
-          "Dynamics caps must be finite and strictly positive",
-          "invalid_joint_dynamics_limit",
-          {{"resource_id", entry.resource_id.value()},
-           {"compiled_joint_name", entry.compiled_joint_name}});
+      link::ErrorDetailsInvalidRequestT details;
+      details.resource_id = entry.resource_id.value();
+      details.compiled_joint_name = entry.compiled_joint_name;
+      return fail<ResolvedDynamicsCaps>(core::MakeError(
+          "invalid_request", core::ErrorReason::invalid_joint_dynamics_limit,
+          std::move(details)));
     }
     result.portable_by_joint.emplace(entry.compiled_joint_name, limit);
   }
@@ -721,11 +689,8 @@ densify_cartesian_path(const core::CartesianPathDTO &path,
        path.blend_radii_m.size() != path.waypoints.size()) ||
       std::any_of(path.blend_radii_m.begin(), path.blend_radii_m.end(),
                   invalid_radius)) {
-    return fail<DensifiedCartesianPath>(
-        ErrorCode::kInvalidRequest,
-        "Cartesian request shape, policy, steps, limits or blend radii are "
-        "invalid",
-        "cartesian_request_invalid");
+    return fail<DensifiedCartesianPath>(core::MakeError(
+        "invalid_request", core::ErrorReason::cartesian_request_invalid));
   }
 
   const std::size_t count = path.waypoints.size();
@@ -741,11 +706,11 @@ densify_cartesian_path(const core::CartesianPathDTO &path,
       }
     }
     if (!valid_pose(path.waypoints[index])) {
-      return fail<DensifiedCartesianPath>(
-          ErrorCode::kInvalidRequest,
-          "Cartesian waypoint contains a non-finite or zero-norm pose",
-          "cartesian_waypoint_not_finite",
-          {{"waypoint_index", std::to_string(index)}});
+      link::ErrorDetailsInvalidRequestT details;
+      details.waypoint_index = static_cast<std::uint64_t>(index);
+      return fail<DensifiedCartesianPath>(core::MakeError(
+          "invalid_request", core::ErrorReason::cartesian_waypoint_not_finite,
+          std::move(details)));
     }
     const Eigen::Matrix4d pose = native_pose(path.waypoints[index]);
     positions.push_back(pose.block<3, 1>(0, 3));
@@ -819,12 +784,13 @@ densify_cartesian_path(const core::CartesianPathDTO &path,
     if (finite(required) && required <= static_cast<double>(remaining)) {
       return std::optional<core::ErrorDTO>{};
     }
-    return std::optional<core::ErrorDTO>{make_error(
-        ErrorCode::kInvalidRequest,
-        "Cartesian path exceeds its bounded densification budget",
-        "cartesian_path_too_dense",
-        {{"segment_index", std::to_string(segment)},
-         {"maximum_waypoints", std::to_string(kMaximumDensifiedWaypoints)}})};
+    link::ErrorDetailsInvalidRequestT details;
+    details.segment_index = static_cast<std::uint64_t>(segment);
+    details.maximum_waypoints =
+        static_cast<std::int64_t>(kMaximumDensifiedWaypoints);
+    return std::optional<core::ErrorDTO>{core::MakeError(
+        "invalid_request", core::ErrorReason::cartesian_path_too_dense,
+        std::move(details))};
   };
   for (std::size_t segment = 0U; segment + 1U < count; ++segment) {
     if (auto error = control_error(control, "cartesian_path_densification");
@@ -982,10 +948,8 @@ prepare_candidate_time_law(
     std::vector<double>* cartesian_waypoint_times_s = nullptr,
     bool retain_moving_evidence = false) {
   const auto incomplete = [] {
-    return fail<core::TrajectoryRuntimeScaleBoundsDTO>(
-        ErrorCode::kValidationLimitsViolation,
-        "Trajectory lacks a complete runtime dynamics preparation",
-        "execution_host_scale_preparation_invalid");
+    return fail<core::TrajectoryRuntimeScaleBoundsDTO>(core::MakeError(
+        "validation_limits_violation", core::ErrorReason::execution_host_scale_preparation_invalid));
   };
   if (trajectory.positions.size() < 2U ||
       trajectory.times.size() != trajectory.positions.size() ||
@@ -1175,7 +1139,7 @@ struct MovingFinalizationMeasurements final {
   bool trace_stages{true};
 
   void Record(const char *stage) noexcept {
-    if (records++ >= 24U)
+    if (!input.moving_replacement || records++ >= 24U)
       return;
     char line[2048];
     const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1254,13 +1218,11 @@ native_trajectory(const core::TrajectoryDTO &trajectory) {
   const auto width = static_cast<Eigen::Index>(trajectory.joint_names.size());
   if (!positions || positions->first.size() != width ||
       positions->second.size() != width)
-    return fail<void>(ErrorCode::kValidationLimitsViolation,
-                      "Moving position limits are unavailable",
-                      "execution_host_scale_preparation_invalid");
+    return fail<void>(core::MakeError(
+        "validation_limits_violation", core::ErrorReason::execution_host_scale_preparation_invalid));
   const auto invalid = [] {
-    return fail<void>(ErrorCode::kValidationLimitsViolation,
-                      "Moving position bounds are not finite",
-                      "execution_host_scale_preparation_invalid");
+    return fail<void>(core::MakeError(
+        "validation_limits_violation", core::ErrorReason::execution_host_scale_preparation_invalid));
   };
   // Bernstein subdivision is bounded independently of numeric convergence.
   // Exhaustion is inconclusive and never an acceptance of a joint limit.
@@ -1284,9 +1246,8 @@ native_trajectory(const core::TrajectoryDTO &trajectory) {
         return core::Result<void>::Err(qualified.error());
       if (qualified.value() !=
           detail::QuinticPositionBoundResult::kProvenWithin)
-        return fail<void>(ErrorCode::kValidationLimitsViolation,
-                          "Moving trajectory position bounds were not proved",
-                          "native_moving_position_bounds_unqualified");
+        return fail<void>(core::MakeError(
+            "validation_limits_violation", core::ErrorReason::native_moving_position_bounds_unqualified));
     }
   }
   return core::Result<void>::Ok();
@@ -1304,10 +1265,8 @@ measure_fixed_piece(const detail::CartesianTrajectoryContractInput &contract,
     measurements.future_v_ratio = measurements.future_a_ratio =
         measurements.future_j_ratio = measurements.future_tcp_ratio = 0.0;
   const auto invalid = [] {
-    return fail<FixedPieceMeasurement>(
-        ErrorCode::kValidationLimitsViolation,
-        "Moving trajectory lacks a complete exact-curve qualification",
-        "execution_host_scale_preparation_invalid");
+    return fail<FixedPieceMeasurement>(core::MakeError(
+        "validation_limits_violation", core::ErrorReason::execution_host_scale_preparation_invalid));
   };
   // Both callers supply complete P/V/A curves already checked by the input
   // contract or shared splice builder. Keep absolute output times here: a
@@ -1469,11 +1428,8 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
                          core::CartesianFidelityMetricsDTO& fidelity_metrics) {
   if (!finite_positive(request.tolerances.translation_tol_m) ||
       !finite_positive(request.tolerances.rotation_tol_rad)) {
-    return fail<roboplan::JointTrajectory>(
-        ErrorCode::kInvalidRequest,
-        "Cartesian planning requires positive translation and rotation "
-        "tolerances",
-        "cartesian_numeric_option_invalid");
+    return fail<roboplan::JointTrajectory>(core::MakeError(
+        "invalid_request", core::ErrorReason::cartesian_numeric_option_invalid));
   }
   auto dense = detail::densify_cartesian_path(path, control);
   if (!dense.ok()) {
@@ -1498,12 +1454,12 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
                         dense.value().poses.front().block<3, 3>(0, 0));
   if (start_translation_error > request.tolerances.translation_tol_m ||
       start_rotation_error > request.tolerances.rotation_tol_rad) {
-    return fail<roboplan::JointTrajectory>(
-        ErrorCode::kInvalidRequest,
-        "Cartesian first waypoint does not match the captured start state",
-        "cartesian_start_waypoint_mismatch",
-        {{"translation_error_m", std::to_string(start_translation_error)},
-         {"rotation_error_rad", std::to_string(start_rotation_error)}});
+    link::ErrorDetailsInvalidRequestT details;
+    details.translation_error_m = start_translation_error;
+    details.rotation_error_rad = start_rotation_error;
+    return fail<roboplan::JointTrajectory>(core::MakeError(
+        "invalid_request", core::ErrorReason::cartesian_start_waypoint_mismatch,
+        std::move(details)));
   }
 
   const auto group = scene->getJointGroupInfo(binding.compiled_group_name);
@@ -1520,10 +1476,8 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
       model_acceleration_limits->second.size() !=
           static_cast<Eigen::Index>(binding.resources.size())) {
     return fail<roboplan::JointTrajectory>(
-        ErrorCode::kUnsupportedCapability,
-        "Cartesian planning requires a complete retained model dynamics "
-        "projection",
-        "cartesian_model_dynamics_limits_unavailable");
+        core::MakeError("unsupported_capability",
+                        core::ErrorReason::cartesian_model_dynamics_limits_unavailable));
   }
 
   const auto contract = cartesian_contract_input(binding, request, caps);
@@ -1540,10 +1494,8 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
   options.speed_mode = time_optimal ? roboplan::CartesianSpeedMode::TimeOptimal
                                     : roboplan::CartesianSpeedMode::Bounded;
   if (!request.speed_profile.max_tcp_linear_speed_mps.has_value()) {
-    return fail<roboplan::JointTrajectory>(
-        ErrorCode::kInvalidRequest,
-        "Cartesian planning requires the admitted TCP linear speed",
-        "cartesian_tcp_linear_speed_missing");
+    return fail<roboplan::JointTrajectory>(core::MakeError(
+        "invalid_request", core::ErrorReason::cartesian_tcp_linear_speed_missing));
   }
   options.position_tolerance = request.tolerances.translation_tol_m;
   options.orientation_tolerance = request.tolerances.rotation_tol_rad;
@@ -1585,10 +1537,8 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
     auto bound =
         detail::make_tcp_speed_path_velocity_bound(contract, &timed, scene);
     if (!bound)
-      return fail<roboplan::JointTrajectory>(
-          ErrorCode::kValidationLimitsViolation,
-          "Trajectory lacks a complete runtime dynamics preparation",
-          "execution_host_scale_preparation_invalid");
+      return fail<roboplan::JointTrajectory>(core::MakeError(
+          "validation_limits_violation", core::ErrorReason::execution_host_scale_preparation_invalid));
     options.toppra_max_path_velocity = std::move(*bound);
   }
 
@@ -1659,12 +1609,13 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
       interpolant.value().unsampled_rotation_bound_rad;
   if (!finite_positive(certified_translation) ||
       !finite_positive(certified_rotation)) {
-    return fail<roboplan::JointTrajectory>(
-        ErrorCode::kCartesianIncomplete,
-        "Cartesian continuous-path fidelity margin cannot be represented",
-        "cartesian_resource_budget_exceeded",
-        {{"failure_stage", "cartesian_output_validation"},
-         {"resource", "interpolant_fidelity_margin"}});
+    link::ErrorDetailsCartesianPathT details;
+    details.failure_stage = "cartesian_output_validation";
+    details.resource = "interpolant_fidelity_margin";
+    return fail<roboplan::JointTrajectory>(core::MakeError(
+        "cartesian_incomplete",
+        core::ErrorReason::cartesian_resource_budget_exceeded,
+        std::move(details)));
   }
   auto fidelity = verify_cartesian_path_fidelity_controlled(
       dense.value().poses, interpolant.value().poses, certified_translation,
@@ -1674,42 +1625,34 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
     return core::Result<roboplan::JointTrajectory>::Err(fidelity.error());
   }
   if (!fidelity.value().complete) {
-    std::map<std::string, std::string> details{
-        {"reason", "cartesian_path_tolerance_exceeded"},
-        {"failure_stage", "cartesian_output_validation"},
-        {"cartesian_timing",
-         std::string(core::cartesian_speed_mode_name(*timed.speed_mode))},
-        {"fraction_completed",
-         std::to_string(fidelity.value().fraction_completed)},
-        {"max_translation_error_m",
-         std::to_string(fidelity.value().max_translation_error_m)},
-        {"max_rotation_error_rad",
-         std::to_string(fidelity.value().max_rotation_error_rad)}};
+    link::ErrorDetailsCartesianPathT details;
+    details.failure_stage = "cartesian_output_validation";
+    details.cartesian_timing =
+        std::string(core::cartesian_speed_mode_name(*timed.speed_mode));
+    details.fraction_completed = fidelity.value().fraction_completed;
+    details.max_translation_error_m = fidelity.value().max_translation_error_m;
+    details.max_rotation_error_rad = fidelity.value().max_rotation_error_rad;
     if (fidelity.value().first_failing_path_sample_index.has_value()) {
-      details["first_failing_path_sample_index"] =
-          std::to_string(*fidelity.value().first_failing_path_sample_index);
+      details.first_failing_path_sample_index =
+          *fidelity.value().first_failing_path_sample_index;
     }
-    return core::Result<roboplan::JointTrajectory>::Err(
-        make_error(ErrorCode::kCartesianIncomplete,
-                   "Cartesian trajectory deviated from the requested path",
-                   "cartesian_path_tolerance_exceeded", std::move(details)));
+    return core::Result<roboplan::JointTrajectory>::Err(core::MakeError(
+        "cartesian_incomplete",
+        core::ErrorReason::cartesian_path_tolerance_exceeded,
+        std::move(details)));
   }
 
   const auto &matches = fidelity.value().waypoint_actual_sample_indices;
   if (matches.size() != path.waypoints.size() ||
       interpolant.value().times_s.size() != interpolant.value().poses.size())
-    return fail<roboplan::JointTrajectory>(
-        ErrorCode::kCartesianIncomplete,
-        "Cartesian source waypoint correspondence is incomplete",
-        "cartesian_waypoint_correspondence_invalid");
+    return fail<roboplan::JointTrajectory>(core::MakeError(
+        "cartesian_incomplete", core::ErrorReason::cartesian_waypoint_correspondence_invalid));
   waypoint_times_s.clear();
   waypoint_times_s.reserve(matches.size());
   for (std::size_t i = 0; i < matches.size(); ++i) {
     if (matches[i] >= interpolant.value().poses.size())
-      return fail<roboplan::JointTrajectory>(
-          ErrorCode::kCartesianIncomplete,
-          "Cartesian source waypoint has no reached trajectory sample",
-          "cartesian_waypoint_correspondence_invalid");
+      return fail<roboplan::JointTrajectory>(core::MakeError(
+          "cartesian_incomplete", core::ErrorReason::cartesian_waypoint_correspondence_invalid));
     const auto &actual = interpolant.value().poses[matches[i]];
     const auto &requested =
         dense.value().poses[dense.value().source_waypoint_dense_indices[i]];
@@ -1718,10 +1661,8 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
         rotation_distance(actual.block<3, 3>(0, 0),
                           requested.block<3, 3>(0, 0)) >
             request.tolerances.rotation_tol_rad)
-      return fail<roboplan::JointTrajectory>(
-          ErrorCode::kCartesianIncomplete,
-          "Cartesian waypoint milestone is outside its pose tolerance",
-          "cartesian_waypoint_correspondence_invalid");
+      return fail<roboplan::JointTrajectory>(core::MakeError(
+          "cartesian_incomplete", core::ErrorReason::cartesian_waypoint_correspondence_invalid));
     waypoint_times_s.push_back(interpolant.value().times_s[matches[i]]);
   }
   // Cartesian moves follow `cartesian_timing`, never `motion_timing`:
@@ -1781,23 +1722,19 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
     auto bound =
         detail::make_tcp_speed_path_velocity_bound(contract, nullptr, scene);
     if (!bound)
-      return fail<roboplan::JointTrajectory>(
-          ErrorCode::kValidationLimitsViolation,
-          "Trajectory lacks a complete runtime dynamics preparation",
-          "execution_host_scale_preparation_invalid");
+      return fail<roboplan::JointTrajectory>(core::MakeError(
+          "validation_limits_violation", core::ErrorReason::execution_host_scale_preparation_invalid));
     options.max_path_velocity = std::move(*bound);
   }
   auto generated = parameterizer.generate(path, options);
   if (auto error = control_error(control, "joint_time_parameterization");
       error.has_value())
     return core::Result<roboplan::JointTrajectory>::Err(std::move(*error));
-  if (!generated.has_value())
-    return fail<roboplan::JointTrajectory>(
-        ErrorCode::kPlanningFailed,
-        "RoboPlan TOPP-RA could not time-parameterize the candidate",
-        "native_time_parameterization_failed",
-        {{"planner_error", generated.error()}});
-
+  if (!generated.has_value()) {
+    auto failure = core::MakeError("planning_failed", core::ErrorReason::native_time_parameterization_failed);
+    core::SetExternalText(failure, generated.error());
+    return fail<roboplan::JointTrajectory>(std::move(failure));
+  }
   auto trajectory = std::move(generated.value());
   anchor_trajectory_endpoints(trajectory, start, goal);
   // The caller checks the samples and applies one common time dilation for
@@ -1821,9 +1758,7 @@ constexpr double kPoseGoalRefineAngularRad = 1e-4;
   if (!valid_pose(goal) || !finite_positive(timeout_s) ||
       !contains_frame(binding.permitted_frames, base_frame) ||
       !contains_frame(binding.permitted_frames, tcp_frame)) {
-    return fail<std::vector<double>>(ErrorCode::kInvalidRequest,
-                                     "RoboPlan IK input is malformed",
-                                     "native_ik_request_invalid");
+    return fail<std::vector<double>>(core::MakeError("invalid_request", core::ErrorReason::native_ik_request_invalid));
   }
   const auto state_validation = core::validate_controlled_state(seed_state);
   if (!state_validation.ok() ||
@@ -1832,10 +1767,8 @@ constexpr double kPoseGoalRefineAngularRad = 1e-4;
       seed_state.command_target_id != binding.command_target_id ||
       seed_state.resources != binding.resources ||
       seed_state.joint_names != binding.compiled_joint_names) {
-    return fail<std::vector<double>>(
-        ErrorCode::kStartStateMismatch,
-        "RoboPlan IK seed does not match the exact participant binding",
-        "native_ik_seed_binding_mismatch");
+    return fail<std::vector<double>>(core::MakeError(
+        "start_state_mismatch", core::ErrorReason::native_ik_seed_binding_mismatch));
   }
   auto positions = core::angular_position_projection(seed_state);
   if (!positions.ok()) {
@@ -1847,6 +1780,8 @@ constexpr double kPoseGoalRefineAngularRad = 1e-4;
 
   auto options = production_planning_ik_options(binding.compiled_group_name);
   options.max_time = std::min(options.max_time, timeout_s);
+  // A cancel stops the IK restarts too (patch 0020); refinement inherits it.
+  options.stop_requested = control.cancellation_requested;
   if (tolerances != nullptr) {
     if (finite_positive(tolerances->translation_tol_m)) {
       options.max_linear_error_norm = std::min(options.max_linear_error_norm,
@@ -1866,9 +1801,13 @@ constexpr double kPoseGoalRefineAngularRad = 1e-4;
   roboplan::JointConfiguration solution;
   const auto ik_started = std::chrono::steady_clock::now();
   if (!solver.solveIk(native_goal, native_seed, solution)) {
-    return fail<std::vector<double>>(ErrorCode::kIkFailed,
-                                     "RoboPlan could not resolve the pose goal",
-                                     "native_ik_no_solution");
+    // A cancelled solve reports the cancel, not a missing solution.
+    if (control.cancellation_requested && control.cancellation_requested()) {
+      if (auto error = control_error(control, "ik"); error.has_value()) {
+        return core::Result<std::vector<double>>::Err(std::move(*error));
+      }
+    }
+    return fail<std::vector<double>>(core::MakeError("ik_failed", core::ErrorReason::native_ik_no_solution));
   }
   if (tolerances != nullptr) {
     // The request tolerances stay the acceptance check above. The first
@@ -1909,10 +1848,8 @@ constexpr double kPoseGoalRefineAngularRad = 1e-4;
       solution.positions.size() !=
           static_cast<Eigen::Index>(binding.resources.size()) ||
       !solution.positions.allFinite()) {
-    return fail<std::vector<double>>(
-        ErrorCode::kInvariantViolation,
-        "RoboPlan IK returned a non-canonical result",
-        "native_ik_result_invalid");
+    return fail<std::vector<double>>(core::MakeError(
+        "invariant_violation", core::ErrorReason::native_ik_result_invalid));
   }
   return core::Result<std::vector<double>>::Ok(
       standard_vector(solution.positions));
@@ -1929,15 +1866,11 @@ moving_suffix_request(const RoboPlanCandidateBindingDTO &binding,
   // caller's stop-first fallback. A linear pose goal is joined below and its
   // connector is proven against its line (finalize_moving_candidate).
   if (std::holds_alternative<core::CartesianPathDTO>(input.motion))
-    return fail<RoboPlanCandidateRequestDTO>(
-        ErrorCode::kUnsupportedCapability,
-        "A Cartesian path cannot join a moving robot",
-        "native_moving_cartesian_blend_proof_unavailable");
+    return fail<RoboPlanCandidateRequestDTO>(core::MakeError(
+        "unsupported_capability", core::ErrorReason::native_moving_cartesian_blend_proof_unavailable));
   const auto invalid = [] {
-    return fail<RoboPlanCandidateRequestDTO>(
-        ErrorCode::kInvalidRequest,
-        "Moving replacement source differs from its captured planning context",
-        "native_moving_source_invalid");
+    return fail<RoboPlanCandidateRequestDTO>(core::MakeError(
+        "invalid_request", core::ErrorReason::native_moving_source_invalid));
   };
   const auto &moving = *input.moving_replacement;
   const auto &prefix = moving.source_prefix_trajectory;
@@ -2017,10 +1950,8 @@ moving_suffix_request(const RoboPlanCandidateBindingDTO &binding,
          std::abs(seam.accelerations_rad_s2[index]) >
              *cap.limit.max_acceleration_rad_s2 *
                  input.speed_profile.acceleration_scale))
-      return fail<RoboPlanCandidateRequestDTO>(
-          ErrorCode::kValidationLimitsViolation,
-          "Moving connector incoming derivatives exceed the successor limits",
-          "native_moving_incoming_limits_violated");
+      return fail<RoboPlanCandidateRequestDTO>(core::MakeError(
+          "validation_limits_violation", core::ErrorReason::native_moving_incoming_limits_violated));
   }
   auto suffix = input;
   suffix.moving_replacement.reset();
@@ -2053,107 +1984,247 @@ moving_suffix_request(const RoboPlanCandidateBindingDTO &binding,
   return core::Result<RoboPlanCandidateRequestDTO>::Ok(std::move(suffix));
 }
 
-// A moving linear pose goal's connector is proven against its line: every
-// sampled connector pose, plus the motion still possible between samples,
-// lies within the move's translation and rotation tolerances of one pose on
-// the straight segment start -> goal (position interpolated, orientation
-// slerped at the same parameter, as densify_cartesian_path does). Any
-// parameter that meets both tolerances proves the sample, so the translation
-// and the rotation projection are tried. The retained line after the entry is
-// already certified by plan_cartesian_candidate.
-struct LineConnectorProof final {
+// A straight segment start -> goal, interpolated as densify_cartesian_path
+// does: position linearly, orientation slerped at the same parameter.
+struct LineGeometry final {
+  Eigen::Vector3d origin;
+  Eigen::Vector3d direction;
+  Eigen::Matrix3d start_rotation;
+  Eigen::Quaterniond start_orientation;
+  Eigen::Quaterniond goal_orientation;
+  double length_squared{};
+  double turn{};
+};
+
+[[nodiscard]] LineGeometry line_geometry(const Eigen::Matrix4d &start,
+                                         const Eigen::Matrix4d &goal) {
+  LineGeometry line;
+  line.origin = start.block<3, 1>(0, 3);
+  line.direction = goal.block<3, 1>(0, 3) - line.origin;
+  line.start_rotation = start.block<3, 3>(0, 0);
+  line.start_orientation = Eigen::Quaterniond(line.start_rotation);
+  line.goal_orientation =
+      Eigen::Quaterniond(Eigen::Matrix3d(goal.block<3, 3>(0, 0)));
+  line.length_squared = line.direction.squaredNorm();
+  line.turn = rotation_distance(line.start_rotation, goal.block<3, 3>(0, 0));
+  return line;
+}
+
+// Translation and rotation error of `pose` from the closest pose on the line.
+// Any parameter that meets both tolerances proves the pose, so the
+// translation and the rotation projection are tried.
+[[nodiscard]] std::pair<double, double>
+line_error(const LineGeometry &line, const Eigen::Matrix4d &pose,
+           const core::TolerancesDTO &tolerances) {
+  const Eigen::Vector3d position = pose.block<3, 1>(0, 3);
+  const Eigen::Matrix3d orientation = pose.block<3, 3>(0, 0);
+  const std::array parameters{
+      line.length_squared > 0.0
+          ? std::clamp((position - line.origin).dot(line.direction) /
+                           line.length_squared,
+                       0.0, 1.0)
+          : 0.0,
+      line.turn > 0.0
+          ? std::clamp(rotation_distance(line.start_rotation, orientation) /
+                           line.turn,
+                       0.0, 1.0)
+          : 0.0};
+  std::pair best{std::numeric_limits<double>::infinity(),
+                 std::numeric_limits<double>::infinity()};
+  double best_score = std::numeric_limits<double>::infinity();
+  for (const double s : parameters) {
+    const double translation =
+        (position - (line.origin + s * line.direction)).norm();
+    const double rotation = rotation_distance(
+        line.start_orientation.slerp(s, line.goal_orientation)
+            .normalized()
+            .toRotationMatrix(),
+        orientation);
+    const double score = std::max(translation / tolerances.translation_tol_m,
+                                  rotation / tolerances.rotation_tol_rad);
+    if (score < best_score) {
+      best_score = score;
+      best = {translation, rotation};
+    }
+  }
+  return best;
+}
+
+// Where a TCP path must run. Inside the blend zone (a sphere of `zone_m`
+// about the shared target `center`) the TCP may leave the lines. Outside it,
+// before the zone the TCP stays within the move's tolerances of `approach`,
+// after it of `departure`; a null line leaves that side free (a joint move).
+// Without a zone (`zone_m` 0) the whole path is the approach.
+struct PathProofGeometry final {
+  const LineGeometry *approach = nullptr;
+  const LineGeometry *departure = nullptr;
+  Eigen::Vector3d center = Eigen::Vector3d::Zero();
+  double zone_m = 0.0;
+};
+
+using JoinFailure = link::ErrorDetailsPlanningFailureJoinFailure;
+using JoinPart = link::ErrorDetailsPlanningFailureJoinPart;
+using JoinCheck = link::ErrorDetailsPlanningFailureJoinCheck;
+
+// What a blend miss names: the check class, and where available the part of
+// the joined path, the failing check and its measured and allowed values
+// (m/s, m or rad by the check).
+struct JoinFinding final {
+  JoinFailure failure = JoinFailure::connector;
+  std::optional<JoinPart> part;
+  std::optional<JoinCheck> check;
+  double measured = 0.0;
+  double allowed = 0.0;
+};
+
+// A blend miss as one typed refusal: the finding in its details, and the
+// refusal behind it, when one refused the joined path, as its cause.
+[[nodiscard]] ErrorDTO join_refusal(const JoinFinding &finding,
+                                    std::optional<ErrorDTO> cause = std::nullopt) {
+  link::ErrorDetailsPlanningFailureT details;
+  details.join_failure = finding.failure;
+  if (finding.part)
+    details.join_part = *finding.part;
+  if (finding.check) {
+    details.join_check = *finding.check;
+    details.join_measured = finding.measured;
+    details.join_allowed = finding.allowed;
+  }
+  auto error = core::MakeError(
+      "planning_failed", core::ErrorReason::native_moving_connector_unqualified,
+      std::move(details));
+  if (cause)
+    core::SetCause(error, std::move(*cause));
+  return error;
+}
+
+struct PathProof final {
   bool within = true;
   double max_translation_error_m = 0.0;
   double max_rotation_error_rad = 0.0;
+  // The worst violation (largest error over its allowance), if any.
+  std::optional<JoinFinding> worst;
 };
 
-[[nodiscard]] core::Result<LineConnectorProof>
-prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
-                     const std::shared_ptr<roboplan::Scene> &scene,
-                     const core::TrajectoryDTO &connector,
-                     const core::CartesianPathDTO &line,
-                     const core::TolerancesDTO &tolerances,
-                     const CartesianPlanningControl &control) {
-  auto interpolant = detail::sample_cartesian_interpolant_path(
-      contract, scene, native_trajectory(connector),
-      tolerances.translation_tol_m, tolerances.rotation_tol_rad, control);
-  if (!interpolant.ok())
-    return core::Result<LineConnectorProof>::Err(interpolant.error());
-  const Eigen::Matrix4d start = native_pose(line.waypoints.front());
-  const Eigen::Matrix4d goal = native_pose(line.waypoints.back());
-  const Eigen::Vector3d origin = start.block<3, 1>(0, 3);
-  const Eigen::Vector3d direction = goal.block<3, 1>(0, 3) - origin;
-  const Eigen::Quaterniond start_orientation(
-      Eigen::Matrix3d(start.block<3, 3>(0, 0)));
-  const Eigen::Quaterniond goal_orientation(
-      Eigen::Matrix3d(goal.block<3, 3>(0, 0)));
-  const double length_squared = direction.squaredNorm();
-  const double turn = rotation_distance(start.block<3, 3>(0, 0),
-                                        goal.block<3, 3>(0, 0));
+// Every sampled pose, plus the motion still possible between samples, keeps
+// to `geometry`.
+[[nodiscard]] PathProof prove_path(const detail::CartesianInterpolantPath &path,
+                                   const PathProofGeometry &geometry,
+                                   const core::TolerancesDTO &tolerances) {
   const double translation_budget =
-      tolerances.translation_tol_m -
-      interpolant.value().unsampled_translation_bound_m;
-  const double rotation_budget = tolerances.rotation_tol_rad -
-                                 interpolant.value().unsampled_rotation_bound_rad;
-  LineConnectorProof proof;
+      tolerances.translation_tol_m - path.unsampled_translation_bound_m;
+  const double rotation_budget =
+      tolerances.rotation_tol_rad - path.unsampled_rotation_bound_rad;
+  PathProof proof;
   proof.within = finite_positive(translation_budget) &&
                  finite_positive(rotation_budget);
-  for (const auto &pose : interpolant.value().poses) {
-    const Eigen::Vector3d position = pose.block<3, 1>(0, 3);
-    const Eigen::Matrix3d orientation = pose.block<3, 3>(0, 0);
-    const std::array parameters{
-        length_squared > 0.0
-            ? std::clamp((position - origin).dot(direction) / length_squared,
-                         0.0, 1.0)
-            : 0.0,
-        turn > 0.0 ? std::clamp(rotation_distance(start.block<3, 3>(0, 0),
-                                                  orientation) /
-                                    turn,
-                                0.0, 1.0)
-                   : 0.0};
-    double best_translation = std::numeric_limits<double>::infinity();
-    double best_rotation = std::numeric_limits<double>::infinity();
-    double best_score = std::numeric_limits<double>::infinity();
-    for (const double s : parameters) {
-      const double translation =
-          (position - (origin + s * direction)).norm();
-      const double rotation = rotation_distance(
-          start_orientation.slerp(s, goal_orientation)
-              .normalized()
-              .toRotationMatrix(),
-          orientation);
-      const double score =
-          std::max(translation / tolerances.translation_tol_m,
-                   rotation / tolerances.rotation_tol_rad);
-      if (score < best_score) {
-        best_score = score;
-        best_translation = translation;
-        best_rotation = rotation;
+  double worst_ratio = 1.0;
+  bool entered = false;
+  for (const auto &pose : path.poses) {
+    if (geometry.zone_m > 0.0 &&
+        (pose.block<3, 1>(0, 3) - geometry.center).norm() +
+                path.unsampled_translation_bound_m <=
+            geometry.zone_m) {
+      entered = true;
+      continue;
+    }
+    const auto *line = entered ? geometry.departure : geometry.approach;
+    if (line == nullptr)
+      continue;
+    const auto [translation, rotation] = line_error(*line, pose, tolerances);
+    proof.max_translation_error_m =
+        std::max(proof.max_translation_error_m, translation);
+    proof.max_rotation_error_rad =
+        std::max(proof.max_rotation_error_rad, rotation);
+    if (!(translation <= translation_budget) ||
+        !(rotation <= rotation_budget)) {
+      proof.within = false;
+      const bool turned = rotation / rotation_budget > translation / translation_budget;
+      const double ratio = turned ? rotation / rotation_budget
+                                  : translation / translation_budget;
+      if (!proof.worst || ratio > worst_ratio) {
+        worst_ratio = ratio;
+        proof.worst = JoinFinding{
+            JoinFailure::connector,
+            entered ? JoinPart::departure : JoinPart::approach,
+            turned ? JoinCheck::line_rotation : JoinCheck::line_translation,
+            turned ? rotation : translation,
+            turned ? rotation_budget : translation_budget};
       }
     }
-    proof.max_translation_error_m =
-        std::max(proof.max_translation_error_m, best_translation);
-    proof.max_rotation_error_rad =
-        std::max(proof.max_rotation_error_rad, best_rotation);
-    if (!(best_translation <= translation_budget) ||
-        !(best_rotation <= rotation_budget))
-      proof.within = false;
   }
-  return core::Result<LineConnectorProof>::Ok(proof);
+  return proof;
+}
+
+// A path that leaves its line: the Cartesian proof refusal, its largest
+// errors in its details (a moving replacement's stop-first refusal).
+[[nodiscard]] ErrorDTO path_refusal(const PathProof &proof) {
+  link::ErrorDetailsCartesianPathT details;
+  details.max_translation_error_m = proof.max_translation_error_m;
+  details.max_rotation_error_rad = proof.max_rotation_error_rad;
+  return core::MakeError(
+      "unsupported_capability",
+      core::ErrorReason::native_moving_cartesian_blend_proof_unavailable,
+      std::move(details));
+}
+
+// A blend's joined path that leaves a line outside the zone: the worst
+// violation as the finding, the Cartesian proof refusal as the cause.
+[[nodiscard]] ErrorDTO blend_path_refusal(const PathProof &proof) {
+  return join_refusal(proof.worst.value_or(JoinFinding{}), path_refusal(proof));
+}
+
+// Whether the quintic connector from `from` to `to` (each knot's P/V/A, as
+// the sampler interpolates them) keeps every joint moving the way both its
+// ends move. A connector held longer than the path it bridges takes (the
+// duration search lengthens it at a fixed landing point) must slow below
+// both end speeds to cover the short distance: past about twice that time
+// its quintic turns back, and the robot reverses before the landing.
+[[nodiscard]] bool connector_keeps_direction(const core::TrajectoryWaypointDTO &from,
+                                             const core::TrajectoryWaypointDTO &to) {
+  const double duration = to.time_from_start_s - from.time_from_start_s;
+  if (!(duration > 0.0))
+    return false;
+  constexpr int kSamples = 64;
+  const auto at = [](const std::vector<double> &values, std::size_t j) {
+    return j < values.size() ? values[j] : 0.0;
+  };
+  for (std::size_t j = 0U; j < from.positions_rad.size(); ++j) {
+    const double v0 = at(from.velocities_rad_s, j) * duration;
+    const double v1 = at(to.velocities_rad_s, j) * duration;
+    if (v0 * v1 < 0.0 || (v0 == 0.0 && v1 == 0.0))
+      continue;  // no direction both ends share
+    const double sign = v0 + v1 > 0.0 ? 1.0 : -1.0;
+    const double h = at(to.positions_rad, j) - from.positions_rad[j];
+    const double a0 = at(from.accelerations_rad_s2, j) * duration * duration;
+    const double a1 = at(to.accelerations_rad_s2, j) * duration * duration;
+    const double c3 = 10.0 * h - 6.0 * v0 - 4.0 * v1 - 1.5 * a0 + 0.5 * a1;
+    const double c4 = -15.0 * h + 8.0 * v0 + 7.0 * v1 + 1.5 * a0 - a1;
+    const double c5 = 6.0 * h - 3.0 * v0 - 3.0 * v1 - 0.5 * a0 + 0.5 * a1;
+    const double tolerance = 1e-9 * (std::abs(v0) + std::abs(v1));
+    for (int k = 1; k < kSamples; ++k) {
+      const double t = static_cast<double>(k) / kSamples;
+      const double velocity =
+          v0 + t * (a0 + t * (3.0 * c3 + t * (4.0 * c4 + t * 5.0 * c5)));
+      if (sign * velocity < -tolerance)
+        return false;
+    }
+  }
+  return true;
 }
 
 [[nodiscard]] core::Result<core::TrajectoryDTO> finalize_moving_candidate(
     const RoboPlanCandidateBindingDTO &binding,
     const RoboPlanCandidateRequestDTO &input,
     const ResolvedDynamicsCaps &future_caps,
-    const std::shared_ptr<roboplan::Scene> &scene, core::TrajectoryDTO suffix,
+    const std::shared_ptr<roboplan::Scene> &scene,
+    const core::TrajectoryDTO &prefix, core::TrajectoryDTO suffix,
     std::size_t maximum_samples, const RoboPlanCandidateControl &control,
-    const core::CartesianPathDTO *line = nullptr) {
+    const PathProofGeometry *geometry = nullptr) {
+  const double divergence = prefix.waypoints.back().time_from_start_s;
   const auto &moving = *input.moving_replacement;
-  const auto &prefix = moving.source_prefix_trajectory;
-  const double divergence = moving.divergence_cursor_s - moving.source_cursor_s;
-  auto source_caps = resolve_dynamics_caps(
-      binding, moving.source_per_resource_dynamics_limits);
+  auto source_caps =
+      resolve_dynamics_caps(binding, moving.source_per_resource_dynamics_limits);
   if (!source_caps.ok())
     return core::Result<core::TrajectoryDTO>::Err(source_caps.error());
   const detail::CartesianTrajectoryContractInput source_contract{
@@ -2163,6 +2234,7 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
       moving.source_speed_profile, source_caps.value().portable_by_joint};
   const auto future_contract =
       cartesian_contract_input(binding, input, future_caps);
+  const auto &connector_contract = future_contract;
   const auto contract_control = cartesian_control(control);
   MovingFinalizationMeasurements measurements{input};
   if (prefix.runtime_scale_bounds) {
@@ -2189,19 +2261,15 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
   if (!source.ok())
     return core::Result<core::TrajectoryDTO>::Err(source.error());
   if (source.value().correction_ratio > 1.0)
-    return fail<core::TrajectoryDTO>(
-        ErrorCode::kValidationLimitsViolation,
-        "The retained source prefix violates its resolved motion limits",
-        "native_moving_source_limits_violated");
+    return fail<core::TrajectoryDTO>(core::MakeError(
+        "validation_limits_violation", core::ErrorReason::native_moving_source_limits_violated));
   // Final-time-law suffix evidence certifies retained intervals, never the
   // connector. Splice verifies literal PVA and the explicitly approved <=1ns
   // AND relative-span equivalence for every translated interval.
   if (!suffix.runtime_scale_bounds ||
       !valid_scale_evidence(*suffix.runtime_scale_bounds))
-    return fail<core::TrajectoryDTO>(
-        ErrorCode::kValidationLimitsViolation,
-        "Moving suffix lacks final time-law evidence",
-        "execution_host_scale_preparation_invalid");
+    return fail<core::TrajectoryDTO>(core::MakeError(
+        "validation_limits_violation", core::ErrorReason::execution_host_scale_preparation_invalid));
   const auto suffix_bounds = *suffix.runtime_scale_bounds;
   suffix.runtime_scale_bounds.reset();
   const auto velocity_limits =
@@ -2209,12 +2277,10 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
   const auto acceleration_limits =
       scene->getAccelerationLimitVectors(binding.compiled_group_name);
   if (!velocity_limits || !acceleration_limits)
-    return fail<core::TrajectoryDTO>(
-        ErrorCode::kUnsupportedCapability,
-        "Moving duration limits are unavailable",
-        "native_model_dynamics_limits_unavailable");
+    return fail<core::TrajectoryDTO>(core::MakeError(
+        "unsupported_capability", core::ErrorReason::native_model_dynamics_limits_unavailable));
   const auto endpoint_limits = resolved_runtime_joint_limits(
-      future_contract, suffix.joint_names, velocity_limits->second,
+      connector_contract, suffix.joint_names, velocity_limits->second,
       acceleration_limits->second);
   const double target_time = suffix.waypoints.back().time_from_start_s;
   std::vector<double> entries;
@@ -2242,11 +2308,8 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
   if (!sample_shape.ok())
     return core::Result<core::TrajectoryDTO>::Err(sample_shape.error());
   core::TrajectorySampleResult entry_state;
-  ErrorDTO last = make_error(
-      ErrorCode::kPlanningFailed,
-      "No qualified moving entry exists before the first successor target",
-      "native_moving_connector_unqualified");
-  // A linear connector within its limits that leaves the line: the caller's
+  ErrorDTO last = core::MakeError("planning_failed", core::ErrorReason::native_moving_connector_unqualified);
+  // A connector within its limits that leaves its line: the caller's
   // existing stop-first fallback then starts the line from rest.
   std::optional<ErrorDTO> line_refusal;
   for (const double entry : entries) {
@@ -2323,10 +2386,8 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
         break;
       }
       if (composite.value().waypoints.size() > maximum_samples) {
-        last = make_error(
-            ErrorCode::kPlanningFailed,
-            "Moving candidate exceeds the existing trajectory sample bound",
-            "native_trajectory_shape_invalid");
+        last = core::MakeError(
+            "planning_failed", core::ErrorReason::native_trajectory_shape_invalid);
         break;
       }
       core::TrajectoryDTO future;
@@ -2343,7 +2404,7 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
       measurements.future_points = future.waypoints.size();
       measurements.future_points_total += future.waypoints.size();
       auto changed =
-          measure_fixed_piece(future_contract, scene, native_trajectory(future),
+          measure_fixed_piece(connector_contract, scene, native_trajectory(future),
                               input.tolerances.joint_position_tol_rad,
                               contract_control, measurements,
                               core::cartesian_planned(input.motion));
@@ -2371,7 +2432,7 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
         duration = next;
         continue;
       }
-      if (line != nullptr) {
+      if (geometry != nullptr) {
         // The quintic connector is the two knots from the divergence on.
         core::TrajectoryDTO connector;
         connector.resources = composite.value().resources;
@@ -2380,26 +2441,28 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
           if (point.time_from_start_s >= divergence &&
               connector.waypoints.size() < 2U)
             connector.waypoints.push_back(point);
-        auto proof = prove_line_connector(future_contract, scene, connector,
-                                          *line, input.tolerances,
-                                          contract_control);
-        if (!proof.ok()) {
-          last = proof.error();
+        auto sampled = detail::sample_cartesian_interpolant_path(
+            future_contract, scene, native_trajectory(connector),
+            input.tolerances.translation_tol_m,
+            input.tolerances.rotation_tol_rad, contract_control);
+        if (!sampled.ok()) {
+          last = sampled.error();
           break;
         }
-        if (!proof.value().within) {
-          line_refusal = make_error(
-              ErrorCode::kUnsupportedCapability,
-              "Moving linear connector cannot be proven to stay on its line "
-              "within the move's tolerances",
-              "native_moving_cartesian_blend_proof_unavailable",
-              {{"max_translation_error_m",
-                std::to_string(proof.value().max_translation_error_m)},
-               {"max_rotation_error_rad",
-                std::to_string(proof.value().max_rotation_error_rad)}});
+        const auto proof =
+            prove_path(sampled.value(), *geometry, input.tolerances);
+        if (!proof.within) {
+          line_refusal = path_refusal(proof);
           break;
         }
       }
+      // A moving replacement's connector never reverses: a longer one only
+      // reverses more, so a later landing point is tried instead. Checked
+      // after the limits and the line, so a connector that leaves its line
+      // keeps that refusal.
+      if (future.waypoints.size() < 2U ||
+          !connector_keeps_direction(future.waypoints[0], future.waypoints[1]))
+        break;
       const std::array envelopes{
           core::detail::TrajectoryDynamicsEnvelope{
               source.value().derivatives, source.value().limits,
@@ -2444,6 +2507,1389 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
       line_refusal ? std::move(*line_refusal) : std::move(last));
 }
 
+// -- Blend corner: A fading out while B fades in -----------------------------
+
+// The group's TCP pose relative to the base frame, and its Jacobian, on the
+// blend's own Pinocchio data and buffers.
+class BlendKinematics final {
+public:
+  BlendKinematics(const roboplan::Scene &scene, std::string group, std::string tcp,
+                  std::string base, pinocchio::FrameIndex tcp_id,
+                  pinocchio::FrameIndex base_id, Eigen::VectorXi columns)
+      : scene_(scene), group_(std::move(group)), tcp_(std::move(tcp)),
+        base_(std::move(base)), tcp_id_(tcp_id), base_id_(base_id),
+        columns_(std::move(columns)),
+        data_(scene.getModel()), full_(6, scene.getModel().nv) {}
+
+  [[nodiscard]] Eigen::Matrix4d pose(const Eigen::VectorXd &q) const {
+    return scene_.forwardKinematics(data_, scene_.toFullJointPositions(group_, q), tcp_,
+                                    base_);
+  }
+  // The TCP twist relative to the base per joint rate (linear, then
+  // angular), in the base frame's orientation.
+  void jacobian(const Eigen::VectorXd &q, Eigen::Matrix<double, 6, Eigen::Dynamic> &out) const {
+    scene_.computeRelativeFrameJacobian(data_, scene_.toFullJointPositions(group_, q),
+                                        tcp_id_, base_, pinocchio::LOCAL_WORLD_ALIGNED, full_);
+    const Eigen::Matrix3d world_to_base = data_.oMf[base_id_].rotation().transpose();
+    out.resize(6, columns_.size());
+    for (Eigen::Index j = 0; j < columns_.size(); ++j) {
+      out.block<3, 1>(0, j) = world_to_base * full_.block<3, 1>(0, columns_[j]);
+      out.block<3, 1>(3, j) = world_to_base * full_.block<3, 1>(3, columns_[j]);
+    }
+  }
+  // TCP speed for joint rates `rate` at `q`.
+  [[nodiscard]] double tcp_rate(const Eigen::VectorXd &q, const Eigen::VectorXd &rate) const {
+    jacobian(q, scratch_);
+    return (scratch_.topRows<3>() * rate).norm();
+  }
+
+private:
+  const roboplan::Scene &scene_;
+  std::string group_, tcp_, base_;
+  pinocchio::FrameIndex tcp_id_, base_id_;
+  Eigen::VectorXi columns_;
+  mutable pinocchio::Data data_;
+  mutable Eigen::MatrixXd full_;
+  mutable Eigen::Matrix<double, 6, Eigen::Dynamic> scratch_;
+};
+
+// The knots `from`..`to` of one move, sampled from its own interpolant (each
+// interval split in four), with a path coordinate `sigma`: TCP travel for a
+// Cartesian corner, joint travel for a joint corner. `travel` starts at
+// `travel0`. Between nodes the path is the cubic Hermite through the nodes'
+// positions with their unit tangents (dq/dsigma), so it runs on the move's
+// own path; `speed` is the move's own dsigma/dt.
+struct BlendLeg final {
+  std::vector<double> time, travel, sigma, speed;
+  std::vector<Eigen::VectorXd> q, v, a, tangent;
+  std::vector<Eigen::Matrix4d> pose;
+  // The node of each knot `from + k` of the move.
+  std::vector<std::size_t> knot_node;
+
+  [[nodiscard]] std::size_t size() const { return time.size(); }
+
+  // Position, dq/dsigma and d2q/dsigma2 at `s`; straight on past either end.
+  void at(double s, Eigen::VectorXd &position, Eigen::VectorXd &first,
+          Eigen::VectorXd &second) const {
+    const auto n = sigma.size();
+    if (n < 2U || s <= sigma.front() || s >= sigma.back()) {
+      const std::size_t k = n < 2U || s <= sigma.front() ? 0U : n - 1U;
+      position = q[k] + (s - sigma[k]) * tangent[k];
+      first = tangent[k];
+      second = Eigen::VectorXd::Zero(q[k].size());
+      return;
+    }
+    const auto k = static_cast<std::size_t>(
+        std::upper_bound(sigma.begin(), sigma.end(), s) - sigma.begin() - 1);
+    const double h = sigma[k + 1U] - sigma[k];
+    const double x = (s - sigma[k]) / h;
+    const double x2 = x * x, x3 = x2 * x;
+    position = (2.0 * x3 - 3.0 * x2 + 1.0) * q[k] +
+               (x3 - 2.0 * x2 + x) * h * tangent[k] +
+               (-2.0 * x3 + 3.0 * x2) * q[k + 1U] +
+               (x3 - x2) * h * tangent[k + 1U];
+    first = (6.0 * x2 - 6.0 * x) / h * (q[k] - q[k + 1U]) +
+            (3.0 * x2 - 4.0 * x + 1.0) * tangent[k] +
+            (3.0 * x2 - 2.0 * x) * tangent[k + 1U];
+    second = (12.0 * x - 6.0) / (h * h) * (q[k] - q[k + 1U]) +
+             ((6.0 * x - 4.0) * tangent[k] + (6.0 * x - 2.0) * tangent[k + 1U]) / h;
+  }
+
+  // `values` at TCP travel `distance`, linear between nodes.
+  [[nodiscard]] double by_travel(const std::vector<double> &values,
+                                 double distance) const {
+    if (distance <= travel.front())
+      return values.front();
+    if (distance >= travel.back())
+      return values.back();
+    const auto k = static_cast<std::size_t>(
+        std::upper_bound(travel.begin(), travel.end(), distance) - travel.begin() - 1);
+    const double span = travel[k + 1U] - travel[k];
+    const double x = span > 0.0 ? (distance - travel[k]) / span : 0.0;
+    return values[k] + x * (values[k + 1U] - values[k]);
+  }
+};
+
+[[nodiscard]] core::Result<BlendLeg> blend_leg(const core::TrajectoryDTO &trajectory,
+                                               std::size_t from, std::size_t to,
+                                               double travel0,
+                                               const BlendKinematics &kinematics) {
+  BlendLeg leg;
+  const auto &points = trajectory.waypoints;
+  core::TrajectorySampleResult state;
+  for (std::size_t k = from; k <= to; ++k) {
+    leg.knot_node.push_back(leg.time.size());
+    const int parts = k < to ? 4 : 1;
+    for (int j = 0; j < parts; ++j) {
+      if (j == 0) {
+        leg.time.push_back(points[k].time_from_start_s);
+        leg.q.push_back(eigen_vector(points[k].positions_rad));
+        leg.v.push_back(eigen_vector(points[k].velocities_rad_s));
+        leg.a.push_back(eigen_vector(points[k].accelerations_rad_s2));
+      } else {
+        const double t = points[k].time_from_start_s +
+                         j * (points[k + 1U].time_from_start_s -
+                              points[k].time_from_start_s) / 4.0;
+        if (const auto sampled = core::sample_trajectory_prevalidated(trajectory, t, state);
+            !sampled.ok())
+          return core::Result<BlendLeg>::Err(sampled.error());
+        leg.time.push_back(t);
+        leg.q.push_back(eigen_vector(state.positions_rad));
+        leg.v.push_back(eigen_vector(state.velocities_rad_s));
+        leg.a.push_back(eigen_vector(state.accelerations_rad_s2));
+      }
+      leg.pose.push_back(kinematics.pose(leg.q.back()));
+      leg.travel.push_back(
+          leg.travel.empty()
+              ? travel0
+              : leg.travel.back() + (leg.pose.back().block<3, 1>(0, 3) -
+                                     leg.pose[leg.pose.size() - 2U].block<3, 1>(0, 3))
+                                        .norm());
+    }
+  }
+  return core::Result<BlendLeg>::Ok(std::move(leg));
+}
+
+// Set the leg's path coordinate (TCP or joint travel), its unit tangents and
+// its own path speed; nodes that do not advance are dropped.
+void set_blend_metric(BlendLeg &leg, bool tcp, const BlendKinematics &kinematics) {
+  const auto rate = [&](const Eigen::VectorXd &q, const Eigen::VectorXd &d) {
+    return tcp ? kinematics.tcp_rate(q, d) : d.norm();
+  };
+  const auto n = leg.time.size();
+  leg.sigma.assign(n, 0.0);
+  leg.speed.assign(n, 0.0);
+  leg.tangent.assign(n, Eigen::VectorXd());
+  for (std::size_t i = 1U; i < n; ++i)
+    leg.sigma[i] = leg.sigma[i - 1U] + (tcp ? leg.travel[i] - leg.travel[i - 1U]
+                                            : (leg.q[i] - leg.q[i - 1U]).norm());
+  for (std::size_t i = 0U; i < n; ++i) {
+    leg.speed[i] = rate(leg.q[i], leg.v[i]);
+    if (leg.speed[i] > 0.0) {
+      leg.tangent[i] = leg.v[i] / leg.speed[i];
+      continue;
+    }
+    // At rest the path leaves (or reaches) the node along the acceleration.
+    const std::size_t before = i > 0U ? i - 1U : i;
+    const std::size_t after = i + 1U < n ? i + 1U : i;
+    const Eigen::VectorXd chord = leg.q[after] - leg.q[before];
+    Eigen::VectorXd direction = leg.a[i];
+    if (direction.dot(chord) < 0.0)
+      direction = -direction;
+    const double norm = rate(leg.q[i], direction);
+    const double span = leg.sigma[after] - leg.sigma[before];
+    leg.tangent[i] = norm > 0.0 ? Eigen::VectorXd(direction / norm)
+                     : span > 0.0 ? Eigen::VectorXd(chord / span)
+                                  : Eigen::VectorXd::Zero(leg.q[i].size());
+  }
+  std::vector<std::size_t> index(n, 0U);
+  std::size_t kept = 0U;
+  for (std::size_t i = 0U; i < n; ++i) {
+    if (i > 0U && !(leg.sigma[i] > leg.sigma[kept - 1U])) {
+      index[i] = kept - 1U;
+      continue;
+    }
+    index[i] = kept;
+    leg.time[kept] = leg.time[i];
+    leg.travel[kept] = leg.travel[i];
+    leg.sigma[kept] = leg.sigma[i];
+    leg.speed[kept] = leg.speed[i];
+    leg.q[kept] = leg.q[i];
+    leg.v[kept] = leg.v[i];
+    leg.a[kept] = leg.a[i];
+    leg.tangent[kept] = leg.tangent[i];
+    leg.pose[kept] = leg.pose[i];
+    ++kept;
+  }
+  for (auto *values : {&leg.time, &leg.travel, &leg.sigma, &leg.speed})
+    values->resize(kept);
+  for (auto *values : {&leg.q, &leg.v, &leg.a, &leg.tangent})
+    values->resize(kept);
+  leg.pose.resize(kept);
+  for (auto &node : leg.knot_node)
+    node = index[node];
+}
+
+// The corner: with u in [0, 1], h = 3u^2 - 2u^3 and H = u^3 - u^4/2, A
+// advances from its trim (`da` before the target) by 2 da (u - H) and B from
+// the target by 2 db H; the corner is A's position plus B's offset from the
+// target. Each side's weight fades smoothly, so the corner leaves A and joins
+// B with their own tangent and curvature, and two collinear moves stay on
+// their line. A joint corner sums joint positions; a Cartesian corner sums
+// TCP positions (and composes B's rotation from the target onto A's), and
+// its joints follow by Gauss-Newton from the summed joint positions.
+struct BlendCorner final {
+  const BlendLeg &a;
+  const BlendLeg &b;
+  const BlendKinematics &kinematics;
+  double a_trim{};
+  double da{};
+  double db{};
+  Eigen::VectorXd target_q;
+  Eigen::Matrix4d target_pose;
+  bool cartesian{};
+  mutable Eigen::VectorXd qa, qb, first, second;
+  mutable Eigen::Matrix<double, 6, Eigen::Dynamic> jacobian;
+  mutable Eigen::CompleteOrthogonalDecomposition<Eigen::MatrixXd> solver;
+
+  [[nodiscard]] double length() const { return da + db; }
+  // The corner's own path coordinate, matching A's at u = 0 and B's at 1.
+  [[nodiscard]] double s_of(double u) const {
+    const double weight = u * u * u - 0.5 * u * u * u * u;
+    return 2.0 * (da * (u - weight) + db * weight);
+  }
+  [[nodiscard]] double u_of(double s) const {
+    double low = 0.0, high = 1.0;
+    for (int i = 0; i < 64; ++i) {
+      const double middle = 0.5 * (low + high);
+      (s_of(middle) < s ? low : high) = middle;
+    }
+    return 0.5 * (low + high);
+  }
+
+  // B's share of the limits at `s`: 0 at A's trim, 1 at B's, along h.
+  [[nodiscard]] double b_share(double s) const {
+    if (s <= 0.0)
+      return 0.0;
+    if (s >= length())
+      return 1.0;
+    const double u = u_of(s);
+    return u * u * (3.0 - 2.0 * u);
+  }
+
+  // The joints at `u`; false when they do not reach the summed pose.
+  [[nodiscard]] bool q_at(double u, Eigen::VectorXd &q) const {
+    const double weight = u * u * u - 0.5 * u * u * u * u;
+    a.at(a_trim + 2.0 * da * (u - weight), qa, first, second);
+    b.at(2.0 * db * weight, qb, first, second);
+    q = qa + qb - target_q;
+    if (!cartesian)
+      return true;
+    const Eigen::Matrix4d pa = kinematics.pose(qa);
+    const Eigen::Matrix4d pb = kinematics.pose(qb);
+    const Eigen::Vector3d position = pa.block<3, 1>(0, 3) + pb.block<3, 1>(0, 3) -
+                                     target_pose.block<3, 1>(0, 3);
+    const Eigen::Quaterniond rotation(
+        Eigen::Matrix3d(pb.block<3, 3>(0, 0) *
+                        target_pose.block<3, 3>(0, 0).transpose() *
+                        pa.block<3, 3>(0, 0)));
+    // Solved to FK precision (the corner's derivatives are differences of
+    // these joints), reached when within 1e-10 m and 1e-9 rad.
+    Eigen::Matrix<double, 6, 1> residual;
+    int iteration = 0;
+    for (;; ++iteration) {
+      const Eigen::Matrix4d pose = kinematics.pose(q);
+      residual.head<3>() = position - pose.block<3, 1>(0, 3);
+      residual.tail<3>() = detail::rotation_vector(
+          Eigen::Quaterniond(Eigen::Matrix3d(pose.block<3, 3>(0, 0))), rotation);
+      if (residual.norm() < 1e-14 || iteration == 8)
+        break;
+      kinematics.jacobian(q, jacobian);
+      solver.compute(jacobian);
+      q += solver.solve(residual);
+    }
+    return residual.head<3>().norm() < 1e-10 && residual.tail<3>().norm() < 1e-9;
+  }
+
+  // Position, dq/ds and d2q/ds2 at corner coordinate `s`; false when the
+  // joints do not reach the corner there.
+  [[nodiscard]] bool at(double s, Eigen::VectorXd &position, Eigen::VectorXd &first_out,
+                        Eigen::VectorXd &second_out) const {
+    const double u = u_of(s);
+    constexpr double kStep = 1e-4;
+    Eigen::VectorXd ahead, behind;
+    if (!q_at(u, position) || !q_at(u + kStep, ahead) || !q_at(u - kStep, behind))
+      return false;
+    const double h = 3.0 * u * u - 2.0 * u * u * u;
+    const double s_u = 2.0 * (da * (1.0 - h) + db * h);
+    const double s_uu = 2.0 * (db - da) * (6.0 * u - 6.0 * u * u);
+    first_out = (ahead - behind) / (2.0 * kStep) / s_u;
+    second_out = ((ahead - 2.0 * position + behind) / (kStep * kStep) - first_out * s_uu) /
+                 (s_u * s_u);
+    return true;
+  }
+};
+
+// A smooth change of path speed from v0 (path acceleration a0) to v1 (a1):
+// the cubic in time through both ends' speed and acceleration.
+struct SpeedChange final {
+  double v0{}, a0{}, c2{}, c3{}, duration{};
+
+  [[nodiscard]] double speed(double t) const {
+    return v0 + t * (a0 + t * (c2 + t * c3));
+  }
+  [[nodiscard]] double acceleration(double t) const {
+    return a0 + t * (2.0 * c2 + 3.0 * t * c3);
+  }
+  [[nodiscard]] double distance(double t) const {
+    return t * (v0 + t * (0.5 * a0 + t * (c2 / 3.0 + 0.25 * t * c3)));
+  }
+  [[nodiscard]] double length() const { return distance(duration); }
+  // The smallest and largest speed and the largest |acceleration| on it.
+  struct Extremes final {
+    double slowest, fastest, steepest;
+  };
+  [[nodiscard]] Extremes extremes() const {
+    Extremes result{std::min(speed(0.0), speed(duration)),
+                    std::max(speed(0.0), speed(duration)),
+                    std::max(std::abs(acceleration(0.0)), std::abs(acceleration(duration)))};
+    const auto visit = [&](double t) {
+      if (t > 0.0 && t < duration) {
+        result.slowest = std::min(result.slowest, speed(t));
+        result.fastest = std::max(result.fastest, speed(t));
+      }
+    };
+    if (c3 != 0.0) {
+      const double vertex = -c2 / (3.0 * c3);
+      if (vertex > 0.0 && vertex < duration)
+        result.steepest = std::max(result.steepest, std::abs(acceleration(vertex)));
+      // Zero acceleration: a0 + 2 c2 t + 3 c3 t^2 = 0.
+      const double discriminant = c2 * c2 - 3.0 * c3 * a0;
+      if (discriminant >= 0.0)
+        for (const double sign : {-1.0, 1.0})
+          visit((-c2 + sign * std::sqrt(discriminant)) / (3.0 * c3));
+    } else if (c2 != 0.0) {
+      visit(-a0 / (2.0 * c2));
+    }
+    return result;
+  }
+};
+
+// The change from (v0, a0) to (v1, a1) as short as the path acceleration
+// `acceleration` (and the path jerk `jerk`, when one is set) allow: peak
+// acceleration 1.5 |v1 - v0| / T and peak jerk 6 |v1 - v0| / T^2 without end
+// accelerations, then fitted once to the peak with them. An end acceleration
+// toward the new speed keeps the change monotone (T <= 3 |v1 - v0| / |a|),
+// so it never passes the new speed. A change with an end acceleration lasts
+// at least `minimum`.
+[[nodiscard]] SpeedChange speed_change(double v0, double a0, double v1, double a1,
+                                       double acceleration,
+                                       std::optional<double> jerk, double minimum) {
+  const double change = v1 - v0;
+  const auto make = [&](double duration) {
+    SpeedChange result{v0, a0, 0.0, 0.0, duration};
+    if (duration > 0.0) {
+      result.c2 = (3.0 * change - (2.0 * a0 + a1) * duration) / (duration * duration);
+      result.c3 = (-2.0 * change + (a0 + a1) * duration) /
+                  (duration * duration * duration);
+    }
+    return result;
+  };
+  const auto peak_jerk = [](const SpeedChange &result) {
+    return std::max(std::abs(2.0 * result.c2),
+                    std::abs(2.0 * result.c2 + 6.0 * result.c3 * result.duration));
+  };
+  double shortest = 0.0;
+  if (jerk)
+    shortest = std::max(std::sqrt(6.0 * std::abs(change) / *jerk),
+                        4.0 * std::max(std::abs(a0), std::abs(a1)) / *jerk);
+  if (a0 != 0.0 || a1 != 0.0)
+    shortest = std::max(shortest, minimum);
+  double duration = std::max(shortest, 1.5 * std::abs(change) / acceleration);
+  // No time to change (an unbounded acceleration: a model without
+  // acceleration limits): a step. A duration whose cube underflows is one
+  // too; its cubic would not be finite (its length NaN).
+  if (!(duration > 0.0) || !std::isnormal(duration * duration * duration))
+    return make(0.0);
+  // With the end accelerations the peak differs: fit the duration to it.
+  if (const double peak = make(duration).extremes().steepest; peak > 0.0)
+    duration = std::max(shortest, duration * peak / acceleration);
+  double monotone = std::numeric_limits<double>::infinity();
+  for (const double end : {a0, a1})
+    if (end * change > 0.0)
+      monotone = std::min(monotone, 3.0 * std::abs(change) / std::abs(end));
+  if (monotone >= shortest)
+    duration = std::min(duration, monotone);
+  auto result = make(duration);
+  if (const double peak = result.extremes().steepest; peak > acceleration)
+    result = make(duration *= peak / acceleration);
+  if (jerk)
+    if (const double peak = peak_jerk(result); peak > *jerk)
+      result = make(duration * std::sqrt(peak / *jerk));
+  return result;
+}
+
+// The window's path speed, in phases, each a SpeedChange (a steady phase is
+// one with no change): A's acceleration settles (`lead`), A's speed is kept,
+// it changes to `hold` (`first`), the hold, it changes to B's speed
+// (`last`), B's speed is kept, B's acceleration is taken up (`tail`).
+struct BlendTimeLaw final {
+  static constexpr std::size_t kLead = 0U, kCruiseA = 1U, kFirst = 2U, kHold = 3U,
+                               kLast = 4U, kCruiseB = 5U, kTail = 6U;
+  std::array<SpeedChange, 7> phases{};
+
+  [[nodiscard]] double duration() const {
+    double total = 0.0;
+    for (const auto &phase : phases)
+      total += phase.duration;
+    return total;
+  }
+  // Distance from the window start, path speed and path acceleration at `t`.
+  void at(double t, double &s, double &speed, double &acceleration) const {
+    s = 0.0;
+    for (std::size_t i = 0U; i < phases.size(); ++i) {
+      const auto &phase = phases[i];
+      if (t <= phase.duration || i + 1U == phases.size()) {
+        const double local = std::min(t, phase.duration);
+        s += phase.distance(local);
+        speed = phase.speed(local);
+        acceleration = phase.acceleration(local);
+        return;
+      }
+      t -= phase.duration;
+      s += phase.length();
+    }
+  }
+  // Path speed and path acceleration at distance `x` from the window start,
+  // and the phase there.
+  std::size_t state_at(double x, double &speed, double &acceleration) const {
+    for (std::size_t i = 0U; i < phases.size(); ++i) {
+      const auto &phase = phases[i];
+      const double length = phase.length();
+      if (x <= length || i + 1U == phases.size()) {
+        double low = 0.0, high = phase.duration;
+        for (int k = 0; k < 48; ++k) {
+          const double t = 0.5 * (low + high);
+          (phase.distance(t) < x ? low : high) = t;
+        }
+        speed = phase.speed(0.5 * (low + high));
+        acceleration = phase.acceleration(0.5 * (low + high));
+        return i;
+      }
+      x -= length;
+    }
+    return kTail;
+  }
+};
+
+// The limits at one point of a blend: each joint's, and the TCP speed.
+struct BlendLimits final {
+  std::vector<core::detail::TrajectoryDerivativeLimits> joints;
+  std::optional<double> tcp_speed;
+};
+
+// A's limits mixed into B's: B has the share `share`, A the rest. A limit
+// that only one move sets is that move's own.
+[[nodiscard]] BlendLimits mixed_limits(const BlendLimits &a, const BlendLimits &b,
+                                       double share) {
+  if (share <= 0.0)
+    return a;
+  if (share >= 1.0)
+    return b;
+  const auto mix = [share](double x, double y) {
+    if (!std::isfinite(x) || !std::isfinite(y))
+      return std::min(x, y);
+    return x + share * (y - x);
+  };
+  const auto optional_mix = [&](const std::optional<double> &x,
+                                const std::optional<double> &y) {
+    return x && y ? std::optional(mix(*x, *y)) : x ? x : y;
+  };
+  BlendLimits result;
+  result.joints.reserve(a.joints.size());
+  for (std::size_t j = 0U; j < a.joints.size(); ++j)
+    result.joints.push_back({mix(a.joints[j].velocity, b.joints[j].velocity),
+                             mix(a.joints[j].acceleration, b.joints[j].acceleration),
+                             optional_mix(a.joints[j].jerk, b.joints[j].jerk)});
+  result.tcp_speed = optional_mix(a.tcp_speed, b.tcp_speed);
+  return result;
+}
+
+// A steady phase at `speed` over `length`.
+[[nodiscard]] SpeedChange steady(double speed, double length) {
+  return SpeedChange{speed, 0.0, 0.0, 0.0, speed > 0.0 && length > 0.0 ? length / speed : 0.0};
+}
+
+// A change from v0 to v1 with no end accelerations over `length`: the
+// gentlest one that covers it (T = 2 length / (v0 + v1)).
+[[nodiscard]] SpeedChange gentle_ramp(double v0, double v1, double length) {
+  const double duration = length > 0.0 && v0 + v1 > 0.0 ? 2.0 * length / (v0 + v1) : 0.0;
+  SpeedChange result{v0, 0.0, 0.0, 0.0, duration};
+  if (duration > 0.0) {
+    result.c2 = 3.0 * (v1 - v0) / (duration * duration);
+    result.c3 = -2.0 * (v1 - v0) / (duration * duration * duration);
+  }
+  return result;
+}
+
+// The longest ramp from v0 to v1 (no end accelerations) that is down to
+// `limit` within `distance` of its start: with h = 3t^2 - 2t^3 and
+// g = v0 t + (v1 - v0)(t^3 - t^4/2) at the normalized time t where the speed
+// meets the limit, the ramp's length is at most distance (v0 + v1) / (2 g).
+[[nodiscard]] double longest_ramp(double v0, double v1, double limit, double distance) {
+  if (!(limit < v0))
+    return std::numeric_limits<double>::infinity();
+  const double share = std::min(1.0, (v0 - limit) / (v0 - v1));
+  double low = 0.0, high = 1.0;
+  for (int i = 0; i < 48; ++i) {
+    const double t = 0.5 * (low + high);
+    (3.0 * t * t - 2.0 * t * t * t < share ? low : high) = t;
+  }
+  const double t = high;
+  const double g = v0 * t + (v1 - v0) * (t * t * t - 0.5 * t * t * t * t);
+  return g > 0.0 ? std::max(0.0, distance) * (v0 + v1) / (2.0 * g) : 0.0;
+}
+
+// A blend joins the active move A (its own last move: after an earlier blend,
+// from that blend's rejoin on) and its successor B through one corner
+// (BlendCorner) trimmed at most the zone, half of A and half of B from the
+// shared target. Only the path speed along the joined path is planned: from
+// A's state where the window starts on A (its trim, or the start of A's final
+// deceleration when that comes first, or earlier when A must slow for the
+// corner, never before half of A) to B's state at a knot of B where it ends
+// (its trim, or the end of B's first acceleration, at most half of B). A runs
+// unchanged up to the window, B (shifted in time) after it.
+core::Result<core::TrajectoryDTO> blend_candidate(
+    const RoboPlanCandidateBindingDTO &binding,
+    const RoboPlanCandidateRequestDTO &input,
+    const ResolvedDynamicsCaps &caps,
+    const std::shared_ptr<roboplan::Scene> &scene,
+    const RoboPlanCandidateComputerConfig &config,
+    const RoboPlanCandidateControl &control, const core::CartesianPathDTO *line,
+    std::optional<core::BlendSplitDTO> *split) {
+  using Result = core::Result<core::TrajectoryDTO>;
+  const auto maximum_samples = config.maximum_trajectory_samples;
+  const auto &blend = *input.blend;
+  const auto &active = blend.active;
+  const auto &successor = blend.successor;
+  const auto valid = [&](const core::TrajectoryDTO &trajectory) {
+    return trajectory.resources == binding.resources &&
+           trajectory.joint_names == binding.compiled_joint_names &&
+           trajectory.waypoints.size() >= 2U &&
+           trajectory.waypoints.size() <= maximum_samples &&
+           trajectory.waypoints.front().time_from_start_s == 0.0 &&
+           trajectory.runtime_scale_bounds &&
+           valid_scale_evidence(*trajectory.runtime_scale_bounds) &&
+           core::validate_trajectory_for_sampling(trajectory).ok();
+  };
+  const auto start = core::angular_position_projection(input.start_state);
+  const auto &speed = blend.source_speed_profile;
+  if (input.moving_replacement || !finite_positive(blend.blend_zone_m) ||
+      !finite_positive(speed.velocity_scale) || speed.velocity_scale > 1.0 ||
+      !finite_positive(speed.acceleration_scale) || speed.acceleration_scale > 1.0 ||
+      (speed.max_tcp_linear_speed_mps &&
+       !finite_positive(*speed.max_tcp_linear_speed_mps)) ||
+      !finite_nonnegative(blend.minimum_cut_s) ||
+      !finite_nonnegative(blend.active_start_s) || !valid(active) ||
+      !(blend.active_start_s < active.waypoints.back().time_from_start_s) ||
+      !valid(successor) || !start.ok() ||
+      start.value() != active.waypoints.back().positions_rad ||
+      start.value() != successor.waypoints.front().positions_rad)
+    return fail<core::TrajectoryDTO>(core::MakeError(
+        "invalid_request", core::ErrorReason::native_moving_source_invalid));
+
+  const auto contract = cartesian_contract_input(binding, input, caps);
+  const auto contract_control = cartesian_control(control);
+  // A miss names its check, where known the part, and the refusal behind it
+  // as its typed cause.
+  const auto refused = [&](JoinFailure failure, std::optional<JoinPart> part = std::nullopt,
+                           std::optional<ErrorDTO> cause = std::nullopt) {
+    JoinFinding finding;
+    finding.failure = failure;
+    finding.part = part;
+    return fail<core::TrajectoryDTO>(join_refusal(finding, std::move(cause)));
+  };
+
+  // A's limits before the corner, B's after it; on it they pass from A's to
+  // B's along the curve that fades the positions (BlendCorner::b_share). Final
+  // validation mixes the TCP caps with the same shares (BlendSplitDTO).
+  auto source_caps =
+      resolve_dynamics_caps(binding, blend.source_per_resource_dynamics_limits);
+  if (!source_caps.ok())
+    return Result::Err(source_caps.error());
+  const std::array contracts{
+      detail::CartesianTrajectoryContractInput{
+          binding.compiled_group_name, contract.compiled_base_frame,
+          contract.compiled_tcp_frame, blend.source_speed_profile,
+          source_caps.value().portable_by_joint},
+      contract};
+  const auto model_velocity =
+      scene->getVelocityLimitVectors(binding.compiled_group_name);
+  const auto model_acceleration =
+      scene->getAccelerationLimitVectors(binding.compiled_group_name);
+  if (!model_velocity || !model_acceleration)
+    return fail<core::TrajectoryDTO>(core::MakeError(
+        "unsupported_capability",
+        core::ErrorReason::native_model_dynamics_limits_unavailable));
+  std::array<std::vector<core::detail::TrajectoryDerivativeLimits>, 2> limits;
+  for (std::size_t side = 0U; side < 2U; ++side)
+    limits[side] = resolved_runtime_joint_limits(
+        contracts[side], binding.compiled_joint_names, model_velocity->second,
+        model_acceleration->second);
+  std::array<BlendLimits, 2> move_limits;
+  for (std::size_t side = 0U; side < 2U; ++side) {
+    move_limits[side].joints = limits[side];
+    const auto &profile = contracts[side].speed_profile;
+    if (profile.max_tcp_linear_speed_mps)
+      move_limits[side].tcp_speed = *profile.max_tcp_linear_speed_mps * profile.velocity_scale;
+  }
+
+  const auto group = scene->getJointGroupInfo(binding.compiled_group_name);
+  const auto tcp_id = scene->getFrameId(contract.compiled_tcp_frame);
+  const auto base_id = scene->getFrameId(contract.compiled_base_frame);
+  if (!group || !tcp_id || !base_id ||
+      group->v_indices.size() != static_cast<Eigen::Index>(binding.compiled_joint_names.size()))
+    return refused(JoinFailure::frames);
+  const BlendKinematics kinematics{*scene,
+                                   binding.compiled_group_name,
+                                   contract.compiled_tcp_frame,
+                                   contract.compiled_base_frame,
+                                   *tcp_id,
+                                   *base_id,
+                                   group->v_indices};
+  if (auto error = control_error(control, "blend_corner"))
+    return Result::Err(*error);
+
+  // TCP poses and chord travel at the knots of A's own move and of B.
+  const auto &a_points = active.waypoints;
+  const auto &b_points = successor.waypoints;
+  std::size_t own = 0U;
+  while (a_points[own].time_from_start_s < blend.active_start_s)
+    ++own;
+  const auto knot_poses = [&](const core::TrajectoryDTO &trajectory, std::size_t from,
+                              std::vector<Eigen::Matrix4d> &poses,
+                              std::vector<double> &travel) {
+    const auto &points = trajectory.waypoints;
+    poses.assign(points.size(), Eigen::Matrix4d::Identity());
+    travel.assign(points.size(), 0.0);
+    for (std::size_t k = from; k < points.size(); ++k) {
+      poses[k] = kinematics.pose(eigen_vector(points[k].positions_rad));
+      if (k > from)
+        travel[k] = travel[k - 1U] +
+                    (poses[k].block<3, 1>(0, 3) - poses[k - 1U].block<3, 1>(0, 3)).norm();
+    }
+  };
+  std::vector<Eigen::Matrix4d> a_poses, b_poses;
+  std::vector<double> a_knot_travel, b_knot_travel;
+  knot_poses(active, own, a_poses, a_knot_travel);
+  knot_poses(successor, 0U, b_poses, b_knot_travel);
+  // Each move needs TCP travel of its own (a move that only rotates the TCP,
+  // or none at all, has nothing to blend).
+  const auto eligible = [&](const std::vector<Eigen::Matrix4d> &poses,
+                            const std::vector<double> &travel,
+                            std::size_t from) -> std::optional<JoinFailure> {
+    if (travel.back() > 1e-12)
+      return std::nullopt;
+    for (std::size_t k = from + 1U; k < poses.size(); ++k)
+      if (!(poses[k].block<3, 3>(0, 0) - poses[from].block<3, 3>(0, 0)).isZero(1e-12))
+        return JoinFailure::pure_rotation;
+    return JoinFailure::zero_translation;
+  };
+  if (const auto failure = eligible(a_poses, a_knot_travel, own))
+    return refused(*failure, JoinPart::approach);
+  if (const auto failure = eligible(b_poses, b_knot_travel, 0U))
+    return refused(*failure, JoinPart::departure);
+  const Eigen::Matrix4d target = a_poses.back();
+  const Eigen::Vector3d center = target.block<3, 1>(0, 3);
+  const double a_travel = a_knot_travel.back();
+  const double b_travel = b_knot_travel.back();
+
+  // A's final straight run: back from the target while its TCP stays within
+  // the move's tolerance of one line (the whole of a linear move).
+  std::size_t straight = a_points.size() - 1U;
+  {
+    std::size_t reference = straight;
+    while (reference > own && (a_poses[reference].block<3, 1>(0, 3) - center).norm() < 1e-3)
+      --reference;
+    const Eigen::Vector3d direction =
+        (center - a_poses[reference].block<3, 1>(0, 3)).normalized();
+    while (straight > own) {
+      const Eigen::Vector3d back = center - a_poses[straight - 1U].block<3, 1>(0, 3);
+      const double along = back.dot(direction);
+      if (!(along >= 0.0) ||
+          (back - along * direction).norm() > input.tolerances.translation_tol_m)
+        break;
+      --straight;
+    }
+  }
+  const double straight_travel = a_travel - a_knot_travel[straight];
+  // Half of B, at a knot of B: the window ends on a knot no later than it
+  // (B travels, so without one its knots leave the window no end).
+  std::size_t half_knot = 0U;
+  for (std::size_t k = 1U; k < b_points.size(); ++k)
+    if (b_knot_travel[k] <= 0.5 * b_travel)
+      half_knot = k;
+  if (half_knot == 0U)
+    return refused(JoinFailure::continuity, JoinPart::departure);
+  const double half_b = b_knot_travel[half_knot];
+  // A Cartesian corner joins A's straight run to B's line.
+  const bool cartesian =
+      line != nullptr &&
+      (straight == own || straight_travel >= 2.0 * std::min(blend.blend_zone_m, half_b));
+  // Half of A's run, at a knot of A: the window starts no earlier.
+  const std::size_t run_start = cartesian ? straight : own;
+  std::size_t half_a_knot = run_start;
+  while (half_a_knot + 1U < a_points.size() &&
+         a_knot_travel[half_a_knot] < 0.5 * (a_knot_travel[run_start] + a_travel))
+    ++half_a_knot;
+  const double half_a = a_travel - a_knot_travel[half_a_knot];
+  // Both travel: a window side without room is a knot spacing, not a lack of
+  // travel.
+  const double trim = std::min({blend.blend_zone_m, half_a, half_b});
+  if (!finite_positive(trim))
+    return refused(JoinFailure::continuity,
+                   finite_positive(half_a) ? JoinPart::departure : JoinPart::approach);
+
+  // Only the window's parts of A and B are sampled.
+  auto leg_a = blend_leg(active, half_a_knot, a_points.size() - 1U,
+                         a_knot_travel[half_a_knot], kinematics);
+  if (!leg_a.ok())
+    return Result::Err(leg_a.error());
+  auto leg_b = blend_leg(successor, 0U, half_knot, 0.0, kinematics);
+  if (!leg_b.ok())
+    return Result::Err(leg_b.error());
+  auto &la = leg_a.value();
+  auto &lb = leg_b.value();
+  set_blend_metric(la, cartesian, kinematics);
+  set_blend_metric(lb, cartesian, kinematics);
+  if (la.size() < 2U || lb.size() < 2U)
+    return refused(JoinFailure::zero_translation);
+  const double a_end = la.travel.back();
+  if (auto error = control_error(control, "blend_corner"))
+    return Result::Err(*error);
+
+  const auto approach_line = line_geometry(a_poses[straight], target);
+  std::optional<LineGeometry> departure_line;
+  if (line)
+    departure_line = line_geometry(native_pose(line->waypoints.front()),
+                                   native_pose(line->waypoints.back()));
+  const PathProofGeometry geometry{
+      straight == own || cartesian ? &approach_line : nullptr,
+      departure_line ? &*departure_line : nullptr, center, blend.blend_zone_m};
+
+  const double a_trim_sigma = la.by_travel(la.sigma, a_end - trim);
+  const BlendCorner corner{la,
+                           lb,
+                           kinematics,
+                           a_trim_sigma,
+                           la.sigma.back() - a_trim_sigma,
+                           lb.by_travel(lb.sigma, trim),
+                           la.q.back(),
+                           target,
+                           cartesian,
+                           {},
+                           {},
+                           {},
+                           {},
+                           {},
+                           {}};
+  if (!finite_positive(corner.da) || !finite_positive(corner.db))
+    return refused(JoinFailure::zero_translation, JoinPart::corner);
+
+  // Where the window may start on A: at the latest at A's trim or the start
+  // of A's final deceleration, at the earliest at half of A's run, after the
+  // earliest cut the request allows.
+  constexpr double kRampShare = 0.1;
+  const auto ramping = [&](const core::TrajectoryWaypointDTO &point, std::size_t side,
+                           double sign) {
+    const Eigen::VectorXd velocity = eigen_vector(point.velocities_rad_s);
+    const double rate = velocity.norm();
+    double smallest = std::numeric_limits<double>::infinity();
+    for (const auto &limit : limits[side])
+      smallest = std::min(smallest, (1.0 - kNominalScalingHeadroom) * limit.acceleration);
+    return rate == 0.0 || sign * velocity.dot(eigen_vector(point.accelerations_rad_s2)) >
+                              kRampShare * smallest * rate;
+  };
+  std::size_t ramp = a_points.size() - 1U;
+  while (ramp > half_a_knot && ramping(a_points[ramp], 0U, -1.0))
+    --ramp;
+  const double latest_cut =
+      std::min(la.by_travel(la.time, a_end - trim), a_points[ramp].time_from_start_s);
+  std::size_t first_cut = 0U;
+  while (first_cut < la.size() &&
+         (!(la.time[first_cut] > blend.minimum_cut_s) || !(la.time[first_cut] > 0.0)))
+    ++first_cut;
+  // A request after A's trim comes too late for a corner.
+  if (first_cut >= la.size() || la.sigma[first_cut] > corner.a_trim + 1e-9 * corner.da)
+    return refused(JoinFailure::continuity, JoinPart::approach);
+  std::size_t default_cut = first_cut;
+  while (default_cut + 1U < la.size() && la.time[default_cut + 1U] <= latest_cut + 1e-9)
+    ++default_cut;
+
+  // Where it ends on B: a knot of B at its trim or the end of B's first
+  // acceleration, at most half of B.
+  std::size_t rise = 0U;
+  while (rise + 1U < b_points.size() && ramping(b_points[rise], 1U, 1.0))
+    ++rise;
+  const double rejoin_time =
+      std::max(lb.by_travel(lb.time, trim),
+               std::min(b_points[rise].time_from_start_s,
+                        b_points[half_knot].time_from_start_s));
+  std::size_t rejoin = 1U;
+  while (rejoin < half_knot && b_points[rejoin].time_from_start_s < rejoin_time - 1e-9)
+    ++rejoin;
+  // Never where B decelerates: arriving at B's speed while slowing means
+  // passing it just before, above the faster of A's and B's speeds. A later
+  // knot up to half of B; past that the law's check refuses (`over_cap`).
+  while (rejoin < half_knot && ramping(b_points[rejoin], 1U, -1.0))
+    ++rejoin;
+  const std::size_t rejoin_node = lb.knot_node[rejoin];
+  if (lb.sigma[rejoin_node] < corner.db * (1.0 - 1e-9))
+    return refused(JoinFailure::continuity, JoinPart::departure);
+
+  // The window's path coordinate is 0 at A's trim: A's nodes before it, the
+  // corner, then B's nodes after its trim. At each corner node, the path
+  // speed the limits there allow: joint speed, TCP speed, half of each
+  // joint's acceleration for the path's curvature (a speed change uses what
+  // the curvature leaves, `tangential`) and, with a jerk limit, half of each
+  // joint's jerk for the curvature's change. The legs' own nodes keep their
+  // moves' own timing.
+  struct Node final {
+    double s{};
+    double cap{};    // what the hold may use (half shares for the curvature)
+    double limit{};  // what the speed may reach (the whole usable share)
+    double turn{};   // `cap` for the curvature alone
+    double own{};    // a leg's own speed
+    bool leg{};
+    double tcp_rate{};
+    BlendLimits limits;
+    Eigen::VectorXd q, first, second;
+    Eigen::Vector3d tcp;
+  };
+  std::vector<Node> nodes;
+  for (std::size_t i = first_cut; i < la.size() && la.sigma[i] < corner.a_trim; ++i) {
+    Node node;
+    node.s = la.sigma[i] - corner.a_trim;
+    la.at(la.sigma[i], node.q, node.first, node.second);
+    node.leg = true;
+    node.own = la.speed[i];
+    node.tcp = la.pose[i].block<3, 1>(0, 3);
+    nodes.push_back(std::move(node));
+  }
+  constexpr int kCornerNodes = 128;
+  for (int i = 0; i <= kCornerNodes; ++i) {
+    if (auto error = i % 16 == 0 ? control_error(control, "blend_corner") : std::nullopt)
+      return Result::Err(*error);
+    Node node;
+    node.s = corner.s_of(static_cast<double>(i) / kCornerNodes);
+    if (!corner.at(node.s, node.q, node.first, node.second))
+      return refused(JoinFailure::limit, JoinPart::corner);
+    node.tcp = kinematics.pose(node.q).block<3, 1>(0, 3);
+    nodes.push_back(std::move(node));
+  }
+  for (std::size_t i = 0U; i <= rejoin_node; ++i) {
+    if (!(lb.sigma[i] > corner.db))
+      continue;
+    Node node;
+    node.s = corner.length() + lb.sigma[i] - corner.db;
+    lb.at(lb.sigma[i], node.q, node.first, node.second);
+    node.leg = true;
+    node.own = lb.speed[i];
+    node.tcp = lb.pose[i].block<3, 1>(0, 3);
+    nodes.push_back(std::move(node));
+  }
+  std::optional<double> path_jerk;
+  for (std::size_t i = 0U; i < nodes.size(); ++i) {
+    auto &node = nodes[i];
+    const std::size_t before = i > 0U ? i - 1U : i;
+    const std::size_t after = i + 1U < nodes.size() ? i + 1U : i;
+    const double span = nodes[after].s - nodes[before].s;
+    node.tcp_rate = (nodes[after].tcp - nodes[before].tcp).norm() / span;
+    node.limits = mixed_limits(move_limits[0], move_limits[1], corner.b_share(node.s));
+    // Joint and TCP speed at their target share; the curvature's acceleration
+    // and jerk at half the usable share (`cap`) or all of it (`limit`).
+    double speed_cap = std::numeric_limits<double>::infinity();
+    double bend = std::numeric_limits<double>::infinity();
+    double twist = std::numeric_limits<double>::infinity();
+    for (std::size_t j = 0U; j < node.limits.joints.size(); ++j) {
+      const auto &limit = node.limits.joints[j];
+      const auto index = static_cast<Eigen::Index>(j);
+      const double usable = (1.0 - kNominalScalingHeadroom) * limit.acceleration;
+      const double first = std::abs(node.first[index]);
+      const double second = std::abs(node.second[index]);
+      if (first > 0.0) {
+        speed_cap = std::min(speed_cap, limit.velocity / first);
+        if (limit.jerk)
+          path_jerk = std::min(path_jerk.value_or(std::numeric_limits<double>::infinity()),
+                               0.25 * (1.0 - kNominalScalingHeadroom) * *limit.jerk / first);
+      }
+      if (second > 0.0)
+        bend = std::min(bend, std::sqrt(usable / second));
+      // Jerk at a steady speed: d3q/ds3 times the speed cubed.
+      if (limit.jerk && !node.leg && span > 0.0)
+        if (const double third =
+                std::abs(nodes[after].second[index] - nodes[before].second[index]) / span;
+            third > 0.0)
+          twist = std::min(twist, std::cbrt((1.0 - kNominalScalingHeadroom) * *limit.jerk / third));
+    }
+    if (node.limits.tcp_speed && node.tcp_rate > 0.0)
+      speed_cap = std::min(speed_cap, *node.limits.tcp_speed / node.tcp_rate);
+    // `limit`: what the measurement below refuses (joint and TCP speed, the
+    // usable acceleration and jerk); `cap`: the speeds' target share and half
+    // of the usable share for the curvature, leaving the rest to the changes.
+    node.limit = std::min({speed_cap, bend, twist});
+    node.turn = std::min(std::sqrt(0.5) * bend, std::cbrt(0.5) * twist);
+    node.cap = std::min(detail::kTcpSpeedTargetFraction * speed_cap, node.turn);
+    // A leg's own speed is within its move's limits.
+    if (node.leg) {
+      node.cap = std::max(node.cap, node.own);
+      node.turn = std::max(node.turn, node.own);
+      node.limit = std::max(node.limit, node.own);
+    }
+  }
+  if (path_jerk && !finite_positive(*path_jerk))
+    return refused(JoinFailure::limit, JoinPart::corner);
+  // The path acceleration a speed change may use on nodes [from, to): each
+  // joint's usable acceleration less what the path's curvature takes at the
+  // change's highest speed `speed`. A joint's jerk is the curvature's
+  // (d3q/ds3 v^3, half the usable share through the caps), the path jerk's
+  // (dq/ds j, a quarter through `path_jerk`) and the change's cross term
+  // (3 d2q/ds2 v a, the last quarter here).
+  const auto tangential = [&](double from, double to, double speed) {
+    double result = std::numeric_limits<double>::infinity();
+    for (const auto &node : nodes) {
+      if (node.s < from || node.s >= to)
+        continue;
+      const double rate = std::min(speed, node.cap);
+      for (std::size_t j = 0U; j < node.limits.joints.size(); ++j) {
+        const auto index = static_cast<Eigen::Index>(j);
+        const double first = std::abs(node.first[index]);
+        const double second = std::abs(node.second[index]);
+        if (first > 0.0)
+          result = std::min(result,
+                            detail::kTcpSpeedTargetFraction *
+                                ((1.0 - kNominalScalingHeadroom) * node.limits.joints[j].acceleration -
+                                 second * rate * rate) /
+                                first);
+        if (node.limits.joints[j].jerk && second > 0.0 && rate > 0.0)
+          result = std::min(result, detail::kTcpSpeedTargetFraction * 0.25 *
+                                        (1.0 - kNominalScalingHeadroom) *
+                                        *node.limits.joints[j].jerk / (3.0 * second * rate));
+      }
+    }
+    return result;
+  };
+
+  // A path state's path acceleration from its joint state, one-sided toward
+  // `side` (+1 after it, -1 before it): the side the window continues.
+  const auto path_acceleration = [&](const Eigen::VectorXd &q, const Eigen::VectorXd &v,
+                                     const Eigen::VectorXd &a, double side) {
+    if (!cartesian) {
+      const double rate = v.norm();
+      return rate > 0.0 ? v.dot(a) / rate : side * a.norm();
+    }
+    constexpr double kDt = 1e-6;
+    const Eigen::VectorXd moved = q + side * kDt * v + 0.5 * kDt * kDt * a;
+    return side * (kinematics.tcp_rate(moved, v + side * kDt * a) - kinematics.tcp_rate(q, v)) /
+           kDt;
+  };
+
+  // The time law for a window from A's node `cut`: A's speed changes to the
+  // lowest the corner allows (`hold`, never above the faster of A's and B's
+  // speeds) early enough that every corner node stays within its cap, and
+  // from it to B's speed late enough for the same.
+  const double end_s = nodes.back().s;
+  const double b_speed = lb.speed[rejoin_node];
+  const double b_acceleration =
+      path_acceleration(lb.q[rejoin_node], lb.v[rejoin_node], lb.a[rejoin_node], -1.0);
+  // B still decelerating at the rejoin (none of its knots up to half of B
+  // is free of it): the law reaches B's speed from above.
+  const bool b_slowing = ramping(b_points[rejoin], 1U, -1.0);
+  const double minimum_change = 2.0 * config.trajectory_sample_period_s;
+  struct Plan final {
+    BlendTimeLaw law;
+    double cut_s{};
+    double room{};  // the latest window start that fits, on the path coordinate
+    bool fits{};
+    bool over_cap{};  // B's deceleration into the rejoin passes the cap
+  };
+  // The gentlest law that meets every node: each change spreads over all
+  // the room it has. The first slows from A's speed to the hold over the
+  // longest ramp that is down to each node's limit by that node; the last
+  // rises from the hold to B's speed over the longest ramp that has not
+  // passed any node's limit before it (counted back from the tail); a change
+  // with no node to meet spans the window. A change whose gentle ramp misses
+  // a node takes its shortest instead, the lower of its speeds kept over the
+  // rest of its room; a change (or A's or B's acceleration taken up) that
+  // still misses a node's joint acceleration takes the share of its path
+  // acceleration that meets it.
+  // On B's leg (or A's) a node's speed cap shapes a ramp only when its limit
+  // is below the ramp's faster speed, the leg's own speed: a leg whose TCP
+  // travels slightly less per joint travel would otherwise squeeze the ramp.
+  // The curvature's share, which leaves the ramp its acceleration, stays.
+  constexpr int kRounds = 16;
+  const auto ramp_cap = [](const Node &node, double faster) {
+    return node.leg && node.limit >= faster ? node.turn : node.cap;
+  };
+  const auto plan_through = [&](std::size_t cut, bool direct) {
+    Plan result;
+    result.cut_s = la.sigma[cut] - corner.a_trim;
+    result.room = result.cut_s;
+    const double a_speed = la.speed[cut];
+    const double a_acceleration = path_acceleration(la.q[cut], la.v[cut], la.a[cut], 1.0);
+    double hold = std::max(a_speed, b_speed);
+    for (const auto &node : nodes)
+      if (node.s >= std::max(result.cut_s, 0.0))
+        hold = std::min(hold, node.cap);
+    if (direct)
+      hold = std::min({hold, a_speed, b_speed});
+    auto &phases = result.law.phases;
+    using Law = BlendTimeLaw;
+    // Each change's acceleration on its own move's leg (the whole window when
+    // that has no room). On the corner the exact check below governs.
+    const auto budget_on = [&](double from, double to, double speed) {
+      const double budget = tangential(from, to, speed);
+      return finite_positive(budget) ? budget : tangential(result.cut_s, end_s + 1.0, speed);
+    };
+    double first_budget = budget_on(result.cut_s, 0.0, std::max(a_speed, hold));
+    double last_budget = budget_on(corner.length(), end_s + 1.0, std::max(hold, b_speed));
+    if (!finite_positive(first_budget) || !finite_positive(last_budget) || !(hold > 0.0))
+      return result;
+    const bool falls = hold < a_speed;
+    const bool rises = b_speed > hold;
+    bool first_short = false;
+    bool last_short = false;
+    for (int round = 0; round < kRounds; ++round) {
+      phases[Law::kLead] = speed_change(a_speed, a_acceleration, a_speed, 0.0, first_budget,
+                                        path_jerk, minimum_change);
+      phases[Law::kTail] = speed_change(b_speed, 0.0, b_speed, b_acceleration, last_budget,
+                                        path_jerk, minimum_change);
+      if (b_slowing &&
+          phases[Law::kTail].extremes().fastest > std::max(a_speed, b_speed) * (1.0 + 1e-9)) {
+        result.over_cap = true;
+        return result;
+      }
+      // The shortest each change may be.
+      const double first_shortest =
+          speed_change(a_speed, 0.0, hold, 0.0, first_budget, path_jerk, minimum_change)
+              .length();
+      const double last_shortest =
+          speed_change(hold, 0.0, b_speed, 0.0, last_budget, path_jerk, minimum_change)
+              .length();
+      const double start = result.cut_s + phases[Law::kLead].length();
+      const double finish = end_s - phases[Law::kTail].length();
+      const double width = finish - start;
+      // Each change's longest ramp: the first down to each node's cap by that
+      // node and to the hold by the first node that needs it; the last up from
+      // the hold after the last node that needs it, past no node's cap before
+      // that node. Each keeps at least the other's shortest room.
+      double first_cap = std::numeric_limits<double>::infinity();
+      double last_cap = std::numeric_limits<double>::infinity();
+      const double needs = hold * (1.0 + 1e-12);
+      bool hold_seen = false;
+      std::optional<double> last_hold;
+      for (const auto &node : nodes) {
+        if (node.s < result.cut_s)
+          continue;
+        if (falls) {
+          first_cap = std::min(first_cap, longest_ramp(a_speed, hold, ramp_cap(node, a_speed),
+                                                       node.s - start));
+          if (!hold_seen && node.cap <= needs && node.s >= 0.0)
+            first_cap = std::min(first_cap, std::max(0.0, node.s - start));
+        }
+        if (rises) {
+          last_cap = std::min(last_cap, longest_ramp(b_speed, hold, ramp_cap(node, b_speed),
+                                                     finish - node.s));
+          if (node.cap <= needs && node.s >= 0.0)
+            last_hold = node.s;
+        }
+        hold_seen = hold_seen || (node.cap <= needs && node.s >= 0.0);
+      }
+      if (last_hold)
+        last_cap = std::min(last_cap, std::max(0.0, finish - *last_hold));
+      double first_length = 0.0;
+      double last_length = 0.0;
+      if (falls) {
+        first_length = std::min(first_cap, width - last_shortest);
+        last_length = rises ? std::max(std::min(last_cap, width - first_length), last_shortest)
+                            : width - first_length;
+      } else if (rises) {
+        last_length = std::max(std::min(last_cap, width - first_shortest), last_shortest);
+        first_length = a_speed < hold ? width - last_length : 0.0;
+      } else {
+        first_length = a_speed < hold ? width : 0.0;
+        last_length = width - first_length;
+      }
+      // A change that cannot be as short as it must: the window starts earlier
+      // on A by what it lacks.
+      const double lack = std::max(
+          {0.0, first_shortest - first_length, first_shortest + last_shortest - width});
+      if (lack > 1e-12) {
+        result.room = result.cut_s - lack;
+        return result;
+      }
+      // The changes, each over all its room or at its shortest with the lower
+      // of its speeds over the rest (the hold, or A's or B's speed).
+      const double first = first_short ? std::min(first_length, first_shortest) : first_length;
+      const double last = last_short ? std::min(last_length, last_shortest) : last_length;
+      const double first_rest = first_length - first;
+      const double last_rest = last_length - last;
+      const bool first_low = falls;
+      const bool last_low = rises;
+      phases[Law::kCruiseA] = steady(a_speed, first_low ? 0.0 : first_rest);
+      phases[Law::kFirst] = gentle_ramp(a_speed, hold, first);
+      phases[Law::kHold] = steady(hold, width - first_length - last_length +
+                                            (first_low ? first_rest : 0.0) +
+                                            (last_low ? last_rest : 0.0));
+      phases[Law::kLast] = gentle_ramp(hold, b_speed, last);
+      phases[Law::kCruiseB] = steady(b_speed, last_low ? 0.0 : last_rest);
+      // The first node off its limits (speed; on the corner, each joint's
+      // acceleration from the curvature and the law's path acceleration there
+      // within the usable share at the speeds' target share): its phase and
+      // the share of that phase's path acceleration that meets it (none when
+      // that cannot).
+      std::optional<std::pair<std::size_t, double>> miss;
+      for (const auto &node : nodes) {
+        if (node.s < result.cut_s)
+          continue;
+        double speed = 0.0;
+        double acceleration = 0.0;
+        const std::size_t phase =
+            result.law.state_at(node.s - result.cut_s, speed, acceleration);
+        if (speed > node.limit * (1.0 + 1e-9)) {
+          miss = std::pair{phase, 0.0};
+          break;
+        }
+        if (node.leg)
+          continue;
+        for (std::size_t j = 0U; j < node.limits.joints.size(); ++j) {
+          const auto index = static_cast<Eigen::Index>(j);
+          const double usable = detail::kTcpSpeedTargetFraction *
+                                (1.0 - kNominalScalingHeadroom) *
+                                node.limits.joints[j].acceleration;
+          const double bend = node.second[index] * speed * speed;
+          const double change = node.first[index] * acceleration;
+          if (std::abs(bend + change) > usable) {
+            miss = std::pair{phase, change != 0.0 ? (usable - std::abs(bend)) / std::abs(change)
+                                                  : 0.0};
+            break;
+          }
+        }
+        if (miss)
+          break;
+      }
+      if (!miss) {
+        result.fits = true;
+        return result;
+      }
+      const auto [phase, share] = *miss;
+      if (phase == Law::kHold)
+        return result;
+      const bool on_first = phase < Law::kHold;
+      bool &shortest = on_first ? first_short : last_short;
+      if ((phase == Law::kFirst || phase == Law::kLast) && !shortest &&
+          (on_first ? first_length > first_shortest : last_length > last_shortest))
+        shortest = true;
+      else if (share > 0.0)
+        (on_first ? first_budget : last_budget) *= share;
+      else
+        return result;
+    }
+    return result;
+  };
+  // Where no node needs less than the slower of A's and B's speeds, the law is
+  // either two changes, through the speed the nodes need, or one, straight from
+  // A's speed to B's: the gentler one that fits.
+  const auto plan = [&](std::size_t cut) {
+    auto through = plan_through(cut, false);
+    auto direct = plan_through(cut, true);
+    if (through.fits != direct.fits)
+      return through.fits ? through : direct;
+    if (!through.fits)
+      return through.room < direct.room ? direct : through;
+    const auto steepest = [](const Plan &candidate) {
+      double result = 0.0;
+      for (const auto phase : {BlendTimeLaw::kFirst, BlendTimeLaw::kLast}) {
+        const auto &change = candidate.law.phases[phase];
+        result = std::max(result, 0.5 * std::abs(change.c2) * change.duration);
+      }
+      return result;
+    };
+    return steepest(direct) < steepest(through) ? direct : through;
+  };
+  auto chosen = plan(default_cut);
+  std::size_t cut_node = default_cut;
+  // A arrives too fast: the window starts earlier on A, on A's own path, by
+  // the room the changes lack (never before A's first cut).
+  while (!chosen.fits && chosen.room < chosen.cut_s && cut_node > first_cut) {
+    while (cut_node > first_cut && la.sigma[cut_node] - corner.a_trim > chosen.room)
+      --cut_node;
+    chosen = plan(cut_node);
+  }
+  if (!chosen.fits)
+    return refused(JoinFailure::limit, chosen.over_cap ? JoinPart::departure : JoinPart::corner);
+  const auto &law = chosen.law;
+  if (std::any_of(law.phases.begin(), law.phases.end(),
+                  [](const SpeedChange &phase) { return phase.extremes().slowest < 0.0; }))
+    return refused(JoinFailure::limit, JoinPart::corner);
+
+  // Geometry along the whole window, by path coordinate.
+  const auto path_at = [&](double s, Eigen::VectorXd &q, Eigen::VectorXd &first,
+                           Eigen::VectorXd &second) {
+    if (s <= 0.0) {
+      la.at(corner.a_trim + s, q, first, second);
+      return true;
+    }
+    if (s >= corner.length()) {
+      lb.at(corner.db + s - corner.length(), q, first, second);
+      return true;
+    }
+    return corner.at(s, q, first, second);
+  };
+  const double cut = la.time[cut_node];
+  const double duration = law.duration();
+  const auto window_count = static_cast<std::size_t>(
+      std::max(1.0, std::ceil(duration / config.trajectory_sample_period_s)));
+  std::size_t prefix = 0U;
+  while (a_points[prefix].time_from_start_s < cut)
+    ++prefix;
+  if (prefix + window_count + b_points.size() - rejoin > maximum_samples)
+    return refused(JoinFailure::limit, JoinPart::corner);
+
+  core::TrajectoryDTO joined;
+  joined.resources = active.resources;
+  joined.joint_names = active.joint_names;
+  joined.waypoints.reserve(prefix + window_count + b_points.size() - rejoin);
+  joined.waypoints.assign(a_points.begin(), a_points.begin() + static_cast<std::ptrdiff_t>(prefix));
+  core::TrajectorySampleResult seam;
+  if (const auto sampled = core::sample_trajectory_prevalidated(active, cut, seam);
+      !sampled.ok())
+    return Result::Err(sampled.error());
+  if (eigen_vector(seam.velocities_rad_s).isZero(0.0))
+    return refused(JoinFailure::continuity, JoinPart::approach);
+  const std::size_t cut_index = joined.waypoints.size();
+  joined.waypoints.push_back(
+      {cut, seam.positions_rad, seam.velocities_rad_s, seam.accelerations_rad_s2});
+  // B's share of the limits at each knot from the cut to the rejoin.
+  std::vector<double> b_share{corner.b_share(chosen.cut_s)};
+  b_share.reserve(window_count + 1U);
+  Eigen::VectorXd q, first, second;
+  for (std::size_t k = 1U; k < window_count; ++k) {
+    if (auto error = k % 16U == 0U ? control_error(control, "blend_corner") : std::nullopt)
+      return Result::Err(*error);
+    const double t = duration * static_cast<double>(k) / static_cast<double>(window_count);
+    double s = 0.0, rate = 0.0, change = 0.0;
+    law.at(t, s, rate, change);
+    if (!path_at(chosen.cut_s + s, q, first, second))
+      return refused(JoinFailure::limit, JoinPart::corner);
+    b_share.push_back(corner.b_share(chosen.cut_s + s));
+    joined.waypoints.push_back({cut + t, standard_vector(q),
+                                standard_vector(first * rate),
+                                standard_vector(first * change + second * rate * rate)});
+  }
+  b_share.push_back(1.0);
+  const std::size_t rejoin_index = joined.waypoints.size();
+  const double shift = cut + duration - b_points[rejoin].time_from_start_s;
+  for (std::size_t k = rejoin; k < b_points.size(); ++k) {
+    auto point = b_points[k];
+    point.time_from_start_s += shift;
+    joined.waypoints.push_back(std::move(point));
+  }
+  for (std::size_t k = cut_index + 1U; k <= rejoin_index; ++k)
+    if (!(joined.waypoints[k].time_from_start_s >
+          joined.waypoints[k - 1U].time_from_start_s))
+      return refused(JoinFailure::limit, JoinPart::corner);
+
+  // The window keeps to the lines outside the zone.
+  const auto piece = [&](std::size_t from, std::size_t to) {
+    core::TrajectoryDTO part;
+    part.resources = joined.resources;
+    part.joint_names = joined.joint_names;
+    part.waypoints.assign(joined.waypoints.begin() + static_cast<std::ptrdiff_t>(from),
+                          joined.waypoints.begin() + static_cast<std::ptrdiff_t>(to) + 1);
+    return part;
+  };
+  auto window = detail::sample_cartesian_interpolant_path(
+      contract, scene, native_trajectory(piece(cut_index, rejoin_index)),
+      input.tolerances.translation_tol_m, input.tolerances.rotation_tol_rad,
+      contract_control);
+  if (!window.ok())
+    return Result::Err(window.error());
+  if (const auto proof = prove_path(window.value(), geometry, input.tolerances);
+      !proof.within)
+    return fail<core::TrajectoryDTO>(blend_path_refusal(proof));
+
+  // Within the limits (nominal share): A's before the corner, B's after it,
+  // on it segment by segment the larger mixed limits of the segment's two
+  // ends. The window's runtime scale bounds are intersected with A's and B's.
+  MovingFinalizationMeasurements measurements{input};
+  measurements.source = false;
+  std::vector<FixedPieceMeasurement> measured;
+  const auto measure = [&](const detail::CartesianTrajectoryContractInput &limits_of,
+                           std::size_t from, std::size_t to) -> std::optional<Result> {
+    auto result = measure_fixed_piece(limits_of, scene, native_trajectory(piece(from, to)),
+                                      input.tolerances.joint_position_tol_rad,
+                                      contract_control, measurements, true);
+    if (!result.ok()) {
+      if (auto error = control_error(control, "blend_corner"))
+        return Result::Err(*error);
+      return refused(JoinFailure::limit, JoinPart::corner, result.error());
+    }
+    if (result.value().correction_ratio > 1.0)
+      return refused(JoinFailure::limit, JoinPart::corner);
+    measured.push_back(std::move(result.value()));
+    return std::nullopt;
+  };
+  const auto corner_contract = [&](double from, double to) {
+    const auto x = mixed_limits(move_limits[0], move_limits[1], from);
+    const auto y = mixed_limits(move_limits[0], move_limits[1], to);
+    auto result = contract;
+    result.speed_profile = {1.0, 1.0, std::nullopt};
+    if (x.tcp_speed && y.tcp_speed)
+      result.speed_profile.max_tcp_linear_speed_mps = std::max(*x.tcp_speed, *y.tcp_speed);
+    result.per_joint_dynamics_limits.clear();
+    for (std::size_t j = 0U; j < x.joints.size(); ++j) {
+      core::JointDynamicsLimitDTO limit;
+      limit.max_velocity_rad_s = std::max(x.joints[j].velocity, y.joints[j].velocity);
+      limit.max_acceleration_rad_s2 =
+          std::max(x.joints[j].acceleration, y.joints[j].acceleration);
+      if (x.joints[j].jerk && y.joints[j].jerk)
+        limit.max_jerk_rad_s3 = std::max(*x.joints[j].jerk, *y.joints[j].jerk);
+      result.per_joint_dynamics_limits.emplace(binding.compiled_joint_names[j], limit);
+    }
+    return result;
+  };
+  std::size_t corner_from = 0U;
+  while (corner_from + 1U < b_share.size() && b_share[corner_from + 1U] <= 0.0)
+    ++corner_from;
+  std::size_t corner_to = b_share.size() - 1U;
+  while (corner_to > corner_from && b_share[corner_to - 1U] >= 1.0)
+    --corner_to;
+  measured.reserve(corner_to - corner_from + 2U);
+  if (corner_from > 0U)
+    if (auto miss = measure(contracts[0], cut_index, cut_index + corner_from))
+      return std::move(*miss);
+  for (std::size_t k = corner_from; k < corner_to; ++k)
+    if (auto miss = measure(corner_contract(b_share[k], b_share[k + 1U]), cut_index + k,
+                            cut_index + k + 1U))
+      return std::move(*miss);
+  if (cut_index + corner_to < rejoin_index)
+    if (auto miss = measure(contracts[1], cut_index + corner_to, rejoin_index))
+      return std::move(*miss);
+  // The envelopes borrow the measurements.
+  double velocity_ratio = 0.0;
+  std::vector<core::detail::TrajectoryDynamicsEnvelope> envelopes;
+  envelopes.reserve(measured.size());
+  for (const auto &part : measured) {
+    velocity_ratio = std::max(velocity_ratio, part.velocity_ratio);
+    envelopes.push_back({part.derivatives, part.limits, std::max(1.0, part.velocity_ratio)});
+  }
+  const auto prepared =
+      core::detail::prepare_fixed_runtime_scaling(envelopes, {4.0, 16.0});
+  if (!prepared)
+    return refused(JoinFailure::limit, JoinPart::corner);
+  const double raw_stop_path_rate = velocity_ratio > 0.0 ? 1.0 / velocity_ratio : 1.0;
+  if (!finite(raw_stop_path_rate))
+    return refused(JoinFailure::limit, JoinPart::corner);
+  joined.runtime_scale_bounds = core::TrajectoryRuntimeScaleBoundsDTO{
+      prepared->max_rate_per_s, prepared->max_rate_change_per_s2,
+      std::max(1.0, std::nextafter(raw_stop_path_rate, 0.0)), std::nullopt};
+  auto &combined = *joined.runtime_scale_bounds;
+  for (const auto *retained : {&*active.runtime_scale_bounds, &*successor.runtime_scale_bounds}) {
+    combined.max_rate_per_s = std::min(combined.max_rate_per_s, retained->max_rate_per_s);
+    combined.max_rate_change_per_s2 =
+        std::min(combined.max_rate_change_per_s2, retained->max_rate_change_per_s2);
+    combined.max_stop_path_rate =
+        std::min(combined.max_stop_path_rate, retained->max_stop_path_rate);
+  }
+  if (auto error = control_error(control, "blend_corner"))
+    return Result::Err(*error);
+  if (split)
+    *split = core::BlendSplitDTO{cut, joined.waypoints[rejoin_index].time_from_start_s,
+                                 std::move(b_share)};
+  return Result::Ok(std::move(joined));
+}
+
 } // namespace
 
 RoboPlanCandidateComputer::RoboPlanCandidateComputer(
@@ -2452,11 +3898,11 @@ RoboPlanCandidateComputer::RoboPlanCandidateComputer(
     : scene_(std::move(scene)), binding_(std::move(binding)),
       config_(std::move(config)) {
   if (!scene_) {
-    throw std::invalid_argument("RoboPlan candidate scene must not be null");
+    throw core::ProblemError("scene", core::ProblemKind::missing);
   }
-  const auto validation = validate_binding(*scene_, binding_, config_);
+  auto validation = validate_binding(*scene_, binding_, config_);
   if (!validation.ok()) {
-    throw std::invalid_argument(validation.error().message);
+    throw core::TypedError(std::move(validation.error()));
   }
 }
 
@@ -2477,13 +3923,13 @@ core::Result<std::vector<double>> RoboPlanCandidateComputer::solve_ik(
     const Eigen::VectorXd q = eigen_vector(result.value());
     const auto limits = scene_->getPositionLimitVectors(binding_.compiled_group_name, false);
     if (!limits || limits->first.size() != q.size() || limits->second.size() != q.size())
-      return fail<std::vector<double>>(ErrorCode::kIkFailed,
-          "Diagnostic IK limits unavailable", "native_diagnostic_ik_unqualified");
+      return fail<std::vector<double>>(core::MakeError(
+          "ik_failed", core::ErrorReason::native_diagnostic_ik_unqualified));
     for (Eigen::Index i = 0; i < q.size(); ++i) {
       if (std::isnan(limits->first[i]) || std::isnan(limits->second[i]) ||
           q[i] < limits->first[i] || q[i] > limits->second[i])
-        return fail<std::vector<double>>(ErrorCode::kIkFailed,
-            "Diagnostic IK violates model limits", "native_diagnostic_ik_unqualified");
+        return fail<std::vector<double>>(core::MakeError(
+            "ik_failed", core::ErrorReason::native_diagnostic_ik_unqualified));
     }
     const auto full = scene_->toFullJointPositions(binding_.compiled_group_name, q);
     const auto actual = scene_->forwardKinematics(full, core::compiled_frame_name(tcp_frame),
@@ -2497,23 +3943,48 @@ core::Result<std::vector<double>> RoboPlanCandidateComputer::solve_ik(
     if (!actual.allFinite() ||
         (actual.block<3, 1>(0, 3) - expected.block<3, 1>(0, 3)).norm() > options.max_linear_error_norm ||
         rotation_distance(actual.block<3, 3>(0, 0), expected.block<3, 3>(0, 0)) > options.max_angular_error_norm)
-      return fail<std::vector<double>>(ErrorCode::kIkFailed,
-          "Diagnostic IK does not reach its target", "native_diagnostic_ik_unqualified");
+      return fail<std::vector<double>>(core::MakeError(
+          "ik_failed", core::ErrorReason::native_diagnostic_ik_unqualified));
     if (auto expired = control_error(control, "diagnostic_ik_qualification"))
       return core::Result<std::vector<double>>::Err(std::move(*expired));
     return result;
   } catch (const std::exception &error) {
-    return fail<std::vector<double>>(ErrorCode::kPlanningFailed,
-                                     "RoboPlan IK adapter failed: " +
-                                         std::string(error.what()),
-                                     "native_ik_adapter_failure");
+    auto failure = core::MakeError("planning_failed", core::ErrorReason::native_ik_adapter_failure);
+    if (dynamic_cast<const core::TypedError *>(&error) != nullptr ||
+        dynamic_cast<const core::ProblemError *>(&error) != nullptr) {
+      core::SetCause(failure, core::CauseOf(error, failure.code, "kernel"));
+    } else {
+      core::SetExternalText(failure, error.what());
+    }
+    return fail<std::vector<double>>(std::move(failure));
   }
 }
 
 core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
     const RoboPlanCandidateRequestDTO &input,
+    const RoboPlanCandidateControl &control,
+    std::optional<core::ControlledStateDTO> *qualified_target,
+    std::optional<core::BlendSplitDTO> *blend_split) {
+  auto result = compute_candidate(input, control, qualified_target, blend_split);
+  if (!result.ok())
+    return result;
+  // Prepared data refuses -0.0 to keep its identity unique, and the planner's
+  // arithmetic gives it for a joint that stays still (0.0 * a negative rate).
+  for (auto &point : result.value().waypoints)
+    for (auto *values :
+         {&point.positions_rad, &point.velocities_rad_s, &point.accelerations_rad_s2})
+      for (double &value : *values)
+        if (value == 0.0)
+          value = 0.0;
+  return result;
+}
+
+core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute_candidate(
+    const RoboPlanCandidateRequestDTO &input,
     const RoboPlanCandidateControl &caller_control,
-    std::optional<core::ControlledStateDTO> *qualified_target) {
+    std::optional<core::ControlledStateDTO> *qualified_target,
+    std::optional<core::BlendSplitDTO> *blend_split) {
+  if (blend_split) blend_split->reset();
   if (qualified_target) qualified_target->reset();
   const auto whole_started = input.moving_replacement
                                  ? std::chrono::steady_clock::now()
@@ -2526,16 +3997,14 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
     if (!finite_positive(remaining) ||
         remaining >
             std::chrono::duration<double>(std::chrono::hours(24)).count())
-      return fail<core::TrajectoryDTO>(ErrorCode::kInvalidRequest,
-                                       "Moving preparation budget is invalid",
-                                       "native_moving_source_invalid");
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "invalid_request", core::ErrorReason::native_moving_source_invalid));
     const auto planning = input.moving_replacement->remaining_planning_budget_s;
     if (planning &&
         (!finite_positive(*planning) ||
          *planning > std::chrono::duration<double>(std::chrono::hours(24)).count()))
-      return fail<core::TrajectoryDTO>(ErrorCode::kInvalidRequest,
-                                       "Moving planning budget is invalid",
-                                       "native_moving_source_invalid");
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "invalid_request", core::ErrorReason::native_moving_source_invalid));
     const auto deadline =
         whole_started +
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -2576,9 +4045,7 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
                                         whole_started)
               .count();
       if (!finite_positive(remaining))
-        return fail<core::TrajectoryDTO>(ErrorCode::kPlanningTimeout,
-                                         "Moving preparation budget expired",
-                                         "planning_timeout");
+        return fail<core::TrajectoryDTO>(core::MakeError("planning_timeout", core::ErrorReason::planning_timeout));
       suffix_request->planning_timeout_s =
           std::min(input.planning_timeout_s, remaining);
       suffix_deadline =
@@ -2639,14 +4106,11 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
     const Eigen::VectorXd full_start = planning_scene->toFullJointPositions(
         binding_.compiled_group_name, native_start_positions);
     if (planning_scene->hasCollisions(full_start)) {
-      auto details = collision_failure_details(*planning_scene, full_start,
-                                               "start_state", "state_source",
-                                               "observed");
-      auto message = collision_failure_message(
-          "Planning start state is in collision", details);
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kPlanningFailed, std::move(message),
-          "native_start_state_collision", std::move(details));
+      auto details = collision_failure_details(*planning_scene, full_start, "start_state");
+      details.state_source = "observed";
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "planning_failed", core::ErrorReason::native_start_state_collision,
+          std::move(details)));
     }
     if (auto error = control_error(control, "start_collision_check");
         error.has_value()) {
@@ -2665,6 +4129,10 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
               core::compiled_frame_name(request.base_frame))),
           *pose);
     }
+    if (input.blend)
+      return blend_candidate(binding_, input, caps.value(), planning_scene,
+                             config_, control,
+                             linear_path ? &*linear_path : nullptr, blend_split);
     if (const auto *cartesian =
             linear_path ? &*linear_path
                         : std::get_if<core::CartesianPathDTO>(&request.motion)) {
@@ -2686,10 +4154,14 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
         // carries no milestones or fidelity certificate of the line itself;
         // the connector is proven against the line instead.
         log_moving_phase(input, "connector_begin", whole_started);
+        const auto line = line_geometry(native_pose(linear_path->waypoints.front()),
+                                        native_pose(linear_path->waypoints.back()));
+        const PathProofGeometry on_line{&line, &line};
         auto finalized = finalize_moving_candidate(
             binding_, input, caps.value(), planning_scene,
+            input.moving_replacement->source_prefix_trajectory,
             std::move(portable.value()), config_.maximum_trajectory_samples,
-            whole_control, &*linear_path);
+            whole_control, &on_line);
         log_moving_phase(input, "connector_return", whole_started);
         return finalized;
       }
@@ -2706,8 +4178,8 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
     bool resolved_from_pose = false;
     if (request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled) {
       if (!request.diagnostic_qualified_target) {
-        return fail<core::TrajectoryDTO>(ErrorCode::kInvalidRequest,
-            "Diagnostic planning requires a qualified target", "native_diagnostic_target_missing");
+        return fail<core::TrajectoryDTO>(core::MakeError(
+            "invalid_request", core::ErrorReason::native_diagnostic_target_missing));
       }
       auto expected = request.start_state;
       expected.positions = request.diagnostic_qualified_target->positions;
@@ -2715,8 +4187,8 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
       auto projected = core::angular_position_projection(*request.diagnostic_qualified_target);
       if (expected != *request.diagnostic_qualified_target || !projected.ok() ||
           request.diagnostic_qualified_target->velocities.has_value()) {
-        return fail<core::TrajectoryDTO>(ErrorCode::kInvalidRequest,
-            "Diagnostic target differs from the retained binding", "native_diagnostic_target_invalid");
+        return fail<core::TrajectoryDTO>(core::MakeError(
+            "invalid_request", core::ErrorReason::native_diagnostic_target_invalid));
       }
       native_goal.positions = eigen_vector(projected.value());
       resolved_from_pose = std::holds_alternative<core::PoseGoalDTO>(request.motion);
@@ -2726,10 +4198,8 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
           joint->resources.size() != joint->joint_names.size() ||
           joint->resources.size() != joint->positions_rad.size() ||
           joint->resources.size() > binding_.resources.size()) {
-        return fail<core::TrajectoryDTO>(
-            ErrorCode::kInvalidRequest,
-            "Resolved joint goal differs from the exact participant binding",
-            "native_joint_goal_binding_mismatch");
+        return fail<core::TrajectoryDTO>(core::MakeError(
+            "invalid_request", core::ErrorReason::native_joint_goal_binding_mismatch));
       }
       native_goal.positions = native_start.positions;
       std::set<std::size_t> selected_indices;
@@ -2739,20 +4209,16 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
                       joint->resources[index]);
         if (selected == binding_.resources.end() ||
             !finite(joint->positions_rad[index])) {
-          return fail<core::TrajectoryDTO>(
-              ErrorCode::kInvalidRequest,
-              "Resolved joint goal differs from the exact participant binding",
-              "native_joint_goal_binding_mismatch");
+          return fail<core::TrajectoryDTO>(core::MakeError(
+              "invalid_request", core::ErrorReason::native_joint_goal_binding_mismatch));
         }
         const auto selected_index = static_cast<std::size_t>(
             std::distance(binding_.resources.begin(), selected));
         if (binding_.compiled_joint_names[selected_index] !=
                 joint->joint_names[index] ||
             !selected_indices.insert(selected_index).second) {
-          return fail<core::TrajectoryDTO>(
-              ErrorCode::kInvalidRequest,
-              "Resolved joint goal differs from the exact participant binding",
-              "native_joint_goal_binding_mismatch");
+          return fail<core::TrajectoryDTO>(core::MakeError(
+              "invalid_request", core::ErrorReason::native_joint_goal_binding_mismatch));
         }
         native_goal.positions[static_cast<Eigen::Index>(selected_index)] =
             joint->positions_rad[index];
@@ -2761,9 +4227,7 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
                    std::get_if<core::PoseGoalDTO>(&request.motion)) {
       const double ik_timeout = remaining_planning_timeout();
       if (suffix_deadline && !finite_positive(ik_timeout))
-        return fail<core::TrajectoryDTO>(
-            ErrorCode::kPlanningTimeout,
-            "Moving suffix planning timeout expired", "planning_timeout");
+        return fail<core::TrajectoryDTO>(core::MakeError("planning_timeout", core::ErrorReason::planning_timeout));
       auto solution = solve_ik_locked(
           planning_scene, binding_, pose->goal, request.base_frame,
           request.tcp_frame, request.start_state, ik_timeout, control,
@@ -2777,23 +4241,16 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
                                    native_goal.positions);
       resolved_from_pose = true;
     } else if (std::holds_alternative<core::NamedTargetDTO>(request.motion)) {
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kInvalidRequest,
-          "Named targets must be resolved before candidate computation",
-          "unresolved_named_target");
+      return fail<core::TrajectoryDTO>(core::MakeError("invalid_request", core::ErrorReason::unresolved_named_target));
     } else {
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kUnsupportedCapability,
-          "RoboPlan candidate motion type is unsupported",
-          "native_motion_type_unsupported");
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "unsupported_capability", core::ErrorReason::native_motion_type_unsupported));
     }
 
     if (native_goal.positions.size() != native_start.positions.size() ||
         !native_goal.positions.allFinite()) {
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kInvalidRequest,
-          "Resolved goal configuration has an invalid shape",
-          "native_goal_shape_invalid");
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "invalid_request", core::ErrorReason::native_goal_shape_invalid));
     }
     // This evidence does not change ordinary planning or its errors. Only a
     // finite target within the retained limits may qualify for preview replan.
@@ -2811,8 +4268,8 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
       }
     }
     if (!within_limits && request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled)
-      return fail<core::TrajectoryDTO>(ErrorCode::kInvalidRequest,
-          "Diagnostic target is outside retained model limits", "native_diagnostic_target_invalid");
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "invalid_request", core::ErrorReason::native_diagnostic_target_invalid));
     if (within_limits && qualified_target) {
       auto target = request.start_state;
       target.positions.clear();
@@ -2824,14 +4281,11 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
     const Eigen::VectorXd full_goal = planning_scene->toFullJointPositions(
         binding_.compiled_group_name, native_goal.positions);
     if (planning_scene->hasCollisions(full_goal)) {
-      auto details = collision_failure_details(*planning_scene, full_goal,
-                                               "goal_state", "goal_source",
-                                               resolved_from_pose ? "pose" : "joint");
-      auto message = collision_failure_message(
-          "Planning goal state is in collision", details);
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kPlanningFailed, std::move(message),
-          "native_goal_state_collision", std::move(details));
+      auto details = collision_failure_details(*planning_scene, full_goal, "goal_state");
+      details.goal_source = resolved_from_pose ? "pose" : "joint";
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "planning_failed", core::ErrorReason::native_goal_state_collision,
+          std::move(details)));
     }
     if (auto error = control_error(control, "goal_collision_check");
         error.has_value()) {
@@ -2840,16 +4294,19 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
 
     const double rrt_timeout = remaining_planning_timeout();
     if (suffix_deadline && !finite_positive(rrt_timeout))
-      return fail<core::TrajectoryDTO>(ErrorCode::kPlanningTimeout,
-                                       "Moving suffix planning timeout expired",
-                                       "planning_timeout");
+      return fail<core::TrajectoryDTO>(core::MakeError("planning_timeout", core::ErrorReason::planning_timeout));
     const auto planner_settings = core::resolve_planner_settings(
         config_.planner_defaults(), request.planner);
-    roboplan::RRT planner(
-        planning_scene,
-        production_rrt_options(binding_.compiled_group_name, rrt_timeout,
-                               request.planning_attempt_index,
-                               planner_settings));
+    // A cancel stops RRT and shortcutting inside their loops (patch 0020).
+    const auto rrt_options = [&](double budget_s) {
+      auto options = production_rrt_options(binding_.compiled_group_name,
+                                            budget_s,
+                                            request.planning_attempt_index,
+                                            planner_settings);
+      options.stop_requested = control.cancellation_requested;
+      return options;
+    };
+    roboplan::RRT planner(planning_scene, rrt_options(rrt_timeout));
     // best_of_n: n first-path plans with distinct seeds (seed + run) sharing
     // the RRT budget; the shortest shortcut path wins. Other modes plan once.
     const auto search_started = std::chrono::steady_clock::now();
@@ -2867,9 +4324,7 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
                               std::chrono::steady_clock::now() - search_started)
                               .count();
         if (!finite_positive(remaining)) break;
-        planner.setOptions(production_rrt_options(
-            binding_.compiled_group_name, remaining,
-            request.planning_attempt_index, planner_settings));
+        planner.setOptions(rrt_options(remaining));
       }
       const auto run_seed =
           request_seed.has_value()
@@ -2888,10 +4343,11 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
       }
       auto run_path = std::move(path.value());
       if (shortcut_candidate_for_attempt(request.planning_attempt_index)) {
-        const auto shortcut_options = production_shortcutting_options(
+        auto shortcut_options = production_shortcutting_options(
             binding_.compiled_group_name, run_seed,
             request.planning_attempt_index,
             planner_settings.collision_check_step_rad);
+        shortcut_options.stop_requested = control.cancellation_requested;
         roboplan::PathShortcutter shortcutter(planning_scene, shortcut_options);
         run_path = shortcutter.shortcut(run_path);
         if (auto error = control_error(control, "shortcut"); error.has_value()) {
@@ -2910,10 +4366,9 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
       }
     }
     if (!candidate_path.has_value()) {
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kPlanningFailed,
-          "RoboPlan could not find a collision-free joint path",
-          "native_rrt_failed", {{"planner_error", planner_error}});
+      auto failure = core::MakeError("planning_failed", core::ErrorReason::native_rrt_failed);
+      core::SetExternalText(failure, planner_error);
+      return fail<core::TrajectoryDTO>(std::move(failure));
     }
     const auto contract =
         cartesian_contract_input(binding_, request, caps.value());
@@ -2932,10 +4387,8 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
     const auto model_acceleration = planning_scene->getAccelerationLimitVectors(
         binding_.compiled_group_name);
     if (!model_velocity || !model_acceleration) {
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kUnsupportedCapability,
-          "Runtime scaling requires retained model dynamics limits",
-          "native_model_dynamics_limits_unavailable");
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "unsupported_capability", core::ErrorReason::native_model_dynamics_limits_unavailable));
     }
     auto prepared = prepare_candidate_time_law(
         contract, nullptr,
@@ -2951,6 +4404,7 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
       log_moving_phase(input, "connector_begin", whole_started);
       auto finalized = finalize_moving_candidate(
           binding_, input, caps.value(), planning_scene,
+          input.moving_replacement->source_prefix_trajectory,
           std::move(portable.value()), config_.maximum_trajectory_samples,
           whole_control);
       log_moving_phase(input, "connector_return", whole_started);
@@ -2958,10 +4412,14 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
     }
     return portable;
   } catch (const std::exception &error) {
-    return fail<core::TrajectoryDTO>(ErrorCode::kPlanningFailed,
-                                     "RoboPlan candidate adapter failed: " +
-                                         std::string(error.what()),
-                                     "native_candidate_adapter_failure");
+    auto failure = core::MakeError("planning_failed", core::ErrorReason::native_candidate_adapter_failure);
+    if (dynamic_cast<const core::TypedError *>(&error) != nullptr ||
+        dynamic_cast<const core::ProblemError *>(&error) != nullptr) {
+      core::SetCause(failure, core::CauseOf(error, failure.code, "kernel"));
+    } else {
+      core::SetExternalText(failure, error.what());
+    }
+    return fail<core::TrajectoryDTO>(std::move(failure));
   }
 }
 

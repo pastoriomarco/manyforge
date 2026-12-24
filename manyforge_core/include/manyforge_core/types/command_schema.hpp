@@ -5,6 +5,7 @@
 #include <manyforge_core/types/capability_definition.hpp>
 #include <manyforge_core/types/coordinate_state.hpp>
 #include <manyforge_core/types/strong_id.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -149,7 +150,8 @@ inline constexpr std::string_view kGripperPositionCommandSchemaRevision =
 [[nodiscard]] inline CommandSchemaDTO builtin_gripper_position_command_schema() {
   const auto* capability = find_builtin_capability_definition("tool.gripper.command");
   if (capability == nullptr) {
-    throw std::logic_error("build-owned gripper command capability is missing");
+    throw TypedError(MakeError(ErrorCode::kInternalError,
+                                ErrorReason::builtin_gripper_command_capability_missing));
   }
   return CommandSchemaDTO{
       CommandSchemaId(std::string(kGripperPositionCommandSchemaId)),

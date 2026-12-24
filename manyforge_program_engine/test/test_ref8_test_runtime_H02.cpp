@@ -7,6 +7,7 @@
 
 #include "cycle_rig_support.hpp"
 
+#include "manyforge_program_engine/catalog_rules.hpp"
 #include "manyforge_program_engine/node_availability.hpp"
 #include "manyforge_program_engine/run_starter.hpp"
 
@@ -34,62 +35,66 @@ const std::string kH2Binding = "sha256:" + std::string(64, 'e');
 const std::string kH2Environment = "sha256:" + std::string(64, 'f');
 const std::string kH2Record = "sha256:" + std::string(64, '1');
 const std::string kH2Document = "sha256:" + std::string(64, '2');
-const std::string kH2Unavailable =
-    "Cannot start Program: required simulator is unavailable for the applied cell or configured owner";
 
 // --- Part 1: the cycle owner (native admission, failed start). ---
-
-// Refuses a host request from the cycle rig (as RefuseHost in test_ref_test_runtime.cpp does).
-void H2RefuseHost(CycleRig &rig, const std::string &command, const std::string &code, const std::string &message,
-                  CanonicalValue::Object details = {}) {
-  const el::Request *sent = rig.Last(command);
-  if (sent == nullptr) {
-    ADD_FAILURE() << "no host request `" << command << "` to refuse";
-    return;
-  }
-  el::Result result;
-  result.seq = ++rig.engine.seq;
-  result.request_id = sent->request_id;
-  result.outcome = el::LinkError{code, message, std::move(details), "kernel"};
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, result);
-  rig.engine.Settle();
-}
 
 // The answers between a start and its claim: the applied selection, the node
 // environment, the run readiness and the targets (CycleRig::StartToClaim, without
 // its Post, so a second start can reuse the same answers).
 void H2AnswerToClaim(CycleRig &rig) {
   rig.AnswerSelection();
-  rig.AnswerManager({{"read", Text("node_environment")}, {"value", CanonicalValue(CanonicalValue::Object{})}});
+  rig.AnswerManager(CycleRig::Environment());
   rig.AnswerManager({{"read", Text("run_readiness")},
                      {"value", CanonicalValue(CanonicalValue::Object{{"can_execute", CanonicalValue(true)}})}});
   rig.AnswerHost("targets", CycleRig::Targets(true));
 }
 
-// KEEP-AS-REFERENCE test_native_acquire_rejection_is_safe_to_recheck_without_retained_receipt:
-// a claim the native admission refuses (`authoring_not_ready`, a proven no-effect
-// refusal) leaves no claim and no receipt; the same start is rechecked, the
-// admission is asked again and refuses again.
-// DX 2026-11-27: disabled, expectation unverified, check (ledger H02).
-TEST(ProgramRuntimeH02, DISABLED_ARefusedNativeAdmissionLeavesNoReceiptAndTheSameStartIsRechecked) {
+// The ended row's `end` (the newest ended command; the frame is kept while
+// its rows are read).
+CanonicalValue::Object H2LastEnd(const CycleRig &rig) {
+  const CanonicalValue::Object frame = FrameOf(rig.owner);
+  const auto &ended = Member(Member(frame, "runner_commands").as_object(), "ended").as_array();
+  if (ended.empty()) {
+    ADD_FAILURE() << "no ended command row";
+    return {};
+  }
+  const CanonicalValue &end = Member(ended[0].as_object(), "end");
+  return end.is_object() ? end.as_object() : CanonicalValue::Object{};
+}
+
+// KEEP-AS-REFERENCE test_native_acquire_rejection_is_safe_to_recheck_without_retained_receipt,
+// to OD-214 / OD-467 (1) (a start is accepted at once; its refusal is the
+// ended row) and OD-411 R3 (a resent key gets its kept row back and runs
+// nothing): a claim the native admission refuses (`authoring_not_ready`, a
+// proven no-effect refusal) ends the start with that refusal and leaves no
+// claim; the same key resent asks nothing; a new start asks the admission
+// again and is refused again. (The row's end carries the typed code and
+// details, no text: CommandEndDTO.)
+TEST(ProgramRuntimeH02, ARefusedNativeAdmissionLeavesNoClaimAndANewStartIsRechecked) {
   CycleRig rig;
   rig.StartToClaim();
-  H2RefuseHost(rig, "cell_admission_acquire", "authoring_not_ready", "native authoring admission is closed",
-               {{"admission_generation", IntegerValue(1)}});
-  ASSERT_FALSE(rig.replies.refused.empty());
-  EXPECT_EQ(rig.replies.refused.back().first, 1U);
-  EXPECT_EQ(rig.replies.refused.back().second.code, "authoring_not_ready");
-  EXPECT_EQ(rig.replies.refused.back().second.message, "native authoring admission is closed");
+  rig.RefuseHost("cell_admission_acquire", "authoring_not_ready", {{"admission_generation", IntegerValue(1)}},
+                 "native authoring admission is closed");
+  EXPECT_TRUE(rig.replies.refused.empty());  // accepted at once (OD-214)
+  CanonicalValue::Object end = H2LastEnd(rig);
+  EXPECT_EQ(EndMember(end, "code"), Text("authoring_not_ready"));
+  EXPECT_EQ(EndMember(end, "details"), CanonicalValue(CanonicalValue::Object{{"admission_generation", IntegerValue(1)}}));
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  EXPECT_TRUE(Member(rig.owner.Frame().kernel_cycle_status, "cycle_claim_generation").is_null());
 
-  rig.Post(2U, "start_run", CycleRig::StartMembers(), "k-start");
+  rig.Post(2U, "start_run", CycleRig::StartMembers(), "k-start");  // the same key: its kept row
+  ASSERT_FALSE(rig.replies.accepted.empty());
+  EXPECT_EQ(rig.replies.accepted.back().first, 2U);
+  EXPECT_EQ(rig.Sent("cell_admission_acquire").size(), 1U);
+
+  rig.Post(3U, "start_run", CycleRig::StartMembers(), "k-start-2");
   H2AnswerToClaim(rig);
   EXPECT_EQ(rig.Sent("cell_admission_acquire").size(), 2U);  // asked again, not replayed
-  H2RefuseHost(rig, "cell_admission_acquire", "authoring_not_ready", "native authoring admission is closed",
-               {{"admission_generation", IntegerValue(1)}});
-  EXPECT_EQ(rig.replies.refused.back().first, 2U);
-  EXPECT_EQ(rig.replies.refused.back().second.code, "authoring_not_ready");
-  EXPECT_EQ(rig.replies.refused.back().second.message, "native authoring admission is closed");
+  rig.RefuseHost("cell_admission_acquire", "authoring_not_ready", {{"admission_generation", IntegerValue(1)}},
+                 "native authoring admission is closed");
+  end = H2LastEnd(rig);
+  EXPECT_EQ(EndMember(end, "code"), Text("authoring_not_ready"));
+  EXPECT_EQ(EndMember(end, "details"), CanonicalValue(CanonicalValue::Object{{"admission_generation", IntegerValue(1)}}));
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
 }
 
@@ -100,39 +105,18 @@ TEST(ProgramRuntimeH02, DISABLED_ARefusedNativeAdmissionLeavesNoReceiptAndTheSam
 TEST(ProgramRuntimeH02, AStartAfterAFailedStartIsRefusedUntilItsReset) {
   CycleRig rig;
   rig.starter.build_refusal =
-      TypedError{"program_run_admission_failed", "query_model has no retained assistant projection", {}, {}};
+      TypedError::Make("program_run_admission_failed", ErrorReason::assistant_projection_missing);
   rig.Start();
   EXPECT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
   const std::size_t acquires = rig.Sent("cell_admission_acquire").size();
   rig.Post(2U, "start_run", CycleRig::StartMembers(), "k-start-2");
   ASSERT_FALSE(rig.replies.refused.empty());
   EXPECT_EQ(rig.replies.refused.back().first, 2U);
-  EXPECT_EQ(rig.replies.refused.back().second.code, "program_cycle_reset_required");
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "program_cycle_reset_required");
   EXPECT_EQ(rig.Sent("cell_admission_acquire").size(), acquires);
 }
 
 // --- Part 2: node availability (the owner-port join). ---
-
-CanonicalValue H2AvailEntry(const char *id, const char *owner_api) {
-  return CanonicalValue(CanonicalValue::Object{
-      {"id", Text(id)},
-      {"parameters", CanonicalValue(CanonicalValue::Array{})},
-      {"execution", CanonicalValue(CanonicalValue::Object{{"awaits_result", CanonicalValue(true)},
-                                                          {"cancellable", CanonicalValue(true)},
-                                                          {"owner_api", Text(owner_api)}})}});
-}
-
-std::shared_ptr<const CatalogParameterRules> H2AvailRules() {
-  auto read = CatalogParameterRules::FromCatalog(CanonicalValue(CanonicalValue::Object{
-      {"api_version", Text("manyforge.node_catalog.v4")},
-      {"entries", CanonicalValue(CanonicalValue::Array{
-                      H2AvailEntry("sequence", "orchestration.control_flow"),
-                      H2AvailEntry("motion.move_to_pose", "kernel.operation"),
-                      H2AvailEntry("io.wait_for_input", "kernel.command_target"),
-                      H2AvailEntry("assistant.query_model", "assistant.model_request"),
-                      H2AvailEntry("operator.request_choice", "orchestration.operator")})}}));
-  return std::get<std::shared_ptr<const CatalogParameterRules>>(read);
-}
 
 CanonicalValue H2AvailRow(const char *node_id) {
   return CanonicalValue(CanonicalValue::Object{
@@ -144,14 +128,16 @@ CanonicalValue H2AvailRow(const char *node_id) {
       {"reason_codes", CanonicalValue(CanonicalValue::Array{Text("program_binding_unselected")})}});
 }
 
-CanonicalValue::Object H2AvailEnvironment() {
-  return {{"environment_digest", Text("sha256:env")},
+// The Manager's typed node environment (NodeEnvironmentProjection, completed).
+OwnedTable H2AvailEnvironment() {
+  return OwnedTable::Complete("NodeEnvironmentProjection", CanonicalValue(CanonicalValue::Object{
+          {"environment_digest", Text("sha256:env")},
           {"availability",
            CanonicalValue(CanonicalValue::Object{
                {"implementations", CanonicalValue(CanonicalValue::Array{
                                        H2AvailRow("sequence"), H2AvailRow("motion.move_to_pose"),
                                        H2AvailRow("io.wait_for_input"), H2AvailRow("assistant.query_model"),
-                                       H2AvailRow("operator.request_choice")})}})}};
+                                       H2AvailRow("operator.request_choice")})}})}}));
 }
 
 // The projection's row for a node (the rows are in environment order).
@@ -170,15 +156,18 @@ const CanonicalValue *H2FindRow(const CanonicalValue &projection, const char *no
 // KEEP-AS-REFERENCE test_node_availability_marks_only_native_ports_unavailable_without_owner:
 // only the rows whose owner port is absent or unhealthy go unavailable, with the
 // owner's reason; the owner-neutral rows (no owner port) stay available.
-// DX 2026-11-27: disabled, expectation unverified, check (ledger H02).
-TEST(ProgramRuntimeH02, DISABLED_OnlyTheRowsOfAnAbsentOwnerGoUnavailable) {
-  const auto rules = H2AvailRules();
+// `required_node_ids` is canonical (sorted unique), as node_availability.py
+// `project_node_execution_availability` requires.
+TEST(ProgramRuntimeH02, OnlyTheRowsOfAnAbsentOwnerGoUnavailable) {
+  // OD-493: the build's own catalog (no longer carried on L2).
+  const CatalogParameterRules &rules = CatalogParameterRules::Build();
+  const OwnedTable environment = H2AvailEnvironment();
   const std::map<std::string, AvailabilityFact, std::less<>> owners{
       {"assistant_requests", {true, {}}},
       {"io_watches", {true, {}}},
       {"kernel_operations", {false, {"program_runtime_owner_unavailable"}}}};
-  auto projected = ProjectNodeAvailability(H2AvailEnvironment(), *rules, "sha256:binding", owners,
-                                           {"sequence", "operator.request_choice", "io.wait_for_input"});
+  auto projected = ProjectNodeAvailability(*environment.as<link::NodeEnvironmentProjection>(), rules, "sha256:binding", owners,
+                                           {"io.wait_for_input", "operator.request_choice", "sequence"});
   ASSERT_TRUE(std::holds_alternative<CanonicalValue>(projected));
   const CanonicalValue &value = std::get<CanonicalValue>(projected);
   EXPECT_EQ(*value.find_object_member("execution_available"), CanonicalValue(true));
@@ -194,63 +183,13 @@ TEST(ProgramRuntimeH02, DISABLED_OnlyTheRowsOfAnAbsentOwnerGoUnavailable) {
     EXPECT_EQ(*row->find_object_member("execution_available"), CanonicalValue(true));
   }
   // A required node whose owner is absent makes the whole Program unavailable.
-  auto blocked = ProjectNodeAvailability(H2AvailEnvironment(), *rules, "sha256:binding", owners,
+  auto blocked = ProjectNodeAvailability(*environment.as<link::NodeEnvironmentProjection>(), rules, "sha256:binding", owners,
                                          {"motion.move_to_pose"});
   ASSERT_TRUE(std::holds_alternative<CanonicalValue>(blocked));
   EXPECT_EQ(*std::get<CanonicalValue>(blocked).find_object_member("execution_available"), CanonicalValue(false));
 }
 
 // --- Part 3: the Program's simulator dependency at Describe (run_starter.cpp). ---
-
-CanonicalValue H2CellGlobal(const char *capability) {
-  return CanonicalValue(CanonicalValue::Object{{"capability_id", Text(capability)}, {"scope", Text("cell_global")}});
-}
-
-CanonicalValue H2Param(const char *id) {
-  return CanonicalValue(CanonicalValue::Object{{"id", Text(id)}, {"required", CanonicalValue(true)}});
-}
-
-CanonicalValue H2ParamDefault(const char *id, CanonicalValue value) {
-  return CanonicalValue(CanonicalValue::Object{{"id", Text(id)}, {"required", CanonicalValue(false)},
-                                               {"default", std::move(value)}});
-}
-
-CanonicalValue H2Entry(const char *id, const char *owner_api, CanonicalValue::Array requirements = {},
-                       CanonicalValue::Array parameters = {}) {
-  return CanonicalValue(CanonicalValue::Object{
-      {"id", Text(id)},
-      {"parameters", CanonicalValue(std::move(parameters))},
-      {"required_capabilities", CanonicalValue(std::move(requirements))},
-      {"execution", CanonicalValue(CanonicalValue::Object{{"awaits_result", CanonicalValue(true)},
-                                                          {"cancellable", CanonicalValue(false)},
-                                                          {"owner_api", Text(owner_api)}})}});
-}
-
-CanonicalValue H2Catalog() {
-  // The motion node's target is bound to a component's command target; the
-  // gripper check's target is required only while its state is `moving`.
-  const CanonicalValue motion_target(CanonicalValue::Object{{"capability_id", Text("motion.target")},
-                                                            {"scope", Text("target_binding")},
-                                                            {"target_parameter", Text("target")}});
-  const CanonicalValue gripper_target(CanonicalValue::Object{{"capability_id", Text("gripper.status")},
-                                                             {"scope", Text("target_binding")},
-                                                             {"target_parameter", Text("target")},
-                                                             {"when_parameter", Text("expected_state")},
-                                                             {"when_equals", Text("moving")}});
-  CanonicalValue::Array entries{
-      H2Entry("sequence", "orchestration.control_flow"),
-      H2Entry("simulation.reset", "simulator.control", {H2CellGlobal("simulator.control.reset")}),
-      H2Entry("simulation.set_state", "simulator.control", {H2CellGlobal("simulator.control.play")}),
-      H2Entry("simulation.step", "simulator.control", {H2CellGlobal("simulator.control.step")}),
-      H2Entry("simulation.set_entity_pose", "simulator.control", {H2CellGlobal("simulator.entity_state.set")}),
-      H2Entry("motion.move_to_joint_target", "kernel.operation", {motion_target}, {H2Param("target")}),
-      H2Entry("gripper.check_status", "kernel.command_target", {gripper_target},
-              {H2ParamDefault("expected_state", Text("moving")),
-               H2ParamDefault("target", CanonicalValue(CanonicalValue::Object{{"component_id", Text("robot.other")},
-                                                                              {"command_target_id", Text("arm")}}))})};
-  return CanonicalValue(CanonicalValue::Object{{"api_version", Text("manyforge.node_catalog.v4")},
-                                               {"entries", CanonicalValue(std::move(entries))}});
-}
 
 CanonicalValue H2Node(const char *id, const char *kind, CanonicalValue::Array children = {},
                       CanonicalValue::Object parameters = {}) {
@@ -266,7 +205,7 @@ CanonicalValue H2Program(const CanonicalValue &tree) {
       {"blackboard", CanonicalValue(CanonicalValue::Object{{"keys", CanonicalValue(CanonicalValue::Array{})},
                                                            {"namespaces", CanonicalValue(CanonicalValue::Array{})}})},
       {"catalog", CanonicalValue(CanonicalValue::Object{{"api_version", Text("manyforge.node_catalog.v4")},
-                                                        {"content_version", Text("5.1.0")}})},
+                                                        {"content_version", Text("5.2.0")}})},
       {"program_revision", Text(kH2Revision)},
       {"tree", tree}});
 }
@@ -419,11 +358,11 @@ CanonicalValue H2BindingValue(const H2World &world, const CanonicalValue &progra
   return CanonicalValue(CanonicalValue::Object{
       {"graph_revision", Text(kH2Graph)},
       {"node_environment",
-       CanonicalValue(CanonicalValue::Object{{"catalog_id", Text("manyforge_builtin")},
-                                             {"content_version", Text("5.1.0")},
+       CanonicalValue(CanonicalValue::Object{{"catalog_id", Text(std::string(params::kCatalogId))},
+                                             {"content_version", Text(std::string(params::kContentVersion))},
                                              {"catalog_digest", Text(kH2Environment)},
                                              {"environment_digest", Text(kH2Environment)}})},
-      {"node_policies", CanonicalValue(NodePolicies(program))},
+      {"node_policies", CanonicalValue(NodePolicies(*OwnedTable::Complete("ProgramDocument", program).as<link::ProgramDocument>()))},
       {"program_binding_id", Text(kH2Binding)},
       {"program_revision", Text(kH2Revision)},
       {"retained_bundle_id", Text(kH2Bundle)},
@@ -433,11 +372,12 @@ CanonicalValue H2BindingValue(const H2World &world, const CanonicalValue &progra
       {"target_bindings", CanonicalValue(std::move(targets))}});
 }
 
-CanonicalValue::Object H2Applied(const CanonicalValue &program, const CanonicalValue &binding,
-                                 const std::optional<CanonicalValue> &manager_graph) {
-  CanonicalValue::Object applied{
+// The Applied selection (AppliedSelection: identities only, S1.10b).
+CanonicalValue H2Selection() {
+  return CanonicalValue(CanonicalValue::Object{
       {"assistant_mode", Text("optional")},
       {"assistant_projection", CanonicalValue()},
+      {"baseline_program_binding_id", Text(kH2Binding)},
       {"graph_revision", Text(kH2Graph)},
       {"node_environment_digest", Text(kH2Environment)},
       {"owner_identities",
@@ -445,43 +385,53 @@ CanonicalValue::Object H2Applied(const CanonicalValue &program, const CanonicalV
            CanonicalValue(CanonicalValue::Object{{"application_start_id", Text(kH2Start)}, {"role", Text("manager")}}),
            CanonicalValue(CanonicalValue::Object{{"application_start_id", Text(kH2Start)},
                                                  {"role", Text("headless_projection")}})})},
-      {"program", program},
-      {"program_binding", binding},
+      {"program", Text(kH2Revision)},
+      {"program_binding", Text(kH2Binding)},
       {"program_binding_id", Text(kH2Binding)},
       {"program_revision", Text(kH2Revision)},
       {"project_path", Text("/projects/cell")},
       {"retained_bundle_id", Text(kH2Bundle)},
       {"scenario_id", Text("cell")},
+      {"schema_version", Text("manyforge.applied_selection.v1")},
+      {"simulation_scene", CanonicalValue()},
       {"source", CanonicalValue(CanonicalValue::Object{{"record_digest", Text(kH2Record)},
                                                        {"source_generation", IntegerValue(4)}})},
-      {"source_document_digest", Text(kH2Document)}};
-  if (manager_graph.has_value())
-    applied.emplace_back("manager_graph", *manager_graph);
-  return applied;
+      {"source_document_digest", Text(kH2Document)}});
 }
 
 struct H2Outcome {
   bool described{false};
-  std::string code;
-  std::string message;
+  TypedError failure;
 };
 
 // Describe of one Program against one World (a new start reads its Manager graph
 // afresh, so `with_graph` false is the Applied Scenario with no graph read).
 H2Outcome H2Describe(const CanonicalValue &program, const H2World &world, const bool with_graph = true) {
-  const CanonicalValue binding = H2BindingValue(world, program);
-  std::optional<CanonicalValue> graph;
-  if (with_graph)
-    graph = H2GraphValue(world);
+  // The Applied Program as the engine reads it on L2 (applied_reads.hpp):
+  // the selection, the two artifacts and the Manager graph, typed. The
+  // catalog is the build's own (OD-493): the test's catalog is gone.
+  const OwnedTable selection = OwnedTable::Complete("AppliedSelection", H2Selection());
+  const OwnedTable artifact = OwnedTable::Complete("AppliedProgramArtifact",
+                         CanonicalValue(CanonicalValue::Object{{"program", program},
+                                                               {"program_revision", Text(kH2Revision)}}));
+  const OwnedTable binding = OwnedTable::Complete("AppliedBindingArtifact",
+                        CanonicalValue(CanonicalValue::Object{{"program_binding", H2BindingValue(world, program)},
+                                                              {"program_binding_id", Text(kH2Binding)}}));
+  std::optional<OwnedTable> graph;
+  AppliedProgram applied;
+  applied.Keep(AppliedProgram::Part::kSelection, selection.bytes(), selection.as<flatbuffers::Table>());
+  applied.Keep(AppliedProgram::Part::kProgram, artifact.bytes(), artifact.as<flatbuffers::Table>());
+  applied.Keep(AppliedProgram::Part::kBinding, binding.bytes(), binding.as<flatbuffers::Table>());
+  if (with_graph) {
+    graph.emplace(OwnedTable::Complete("ManagerGraphProjection", H2GraphValue(world)));
+    applied.Keep(AppliedProgram::Part::kManagerGraph, graph->bytes(), graph->as<flatbuffers::Table>());
+  }
   ProgramRunStarter starter{RunStarterConfig{kH2Start, nullptr}};
   const CanonicalValue::Object members{{"scenario_id", Text("cell")}, {"source_document_digest", Text(kH2Document)}};
-  const CanonicalValue::Object environment{{"catalog", H2Catalog()},
-                                           {"catalog_id", Text("manyforge_builtin")},
-                                           {"content_version", Text("5.1.0")}};
-  auto described = starter.Describe(5U, members, H2Applied(program, binding, graph), environment);
+  auto described = starter.Describe(5U, TypedStart(members), applied, {});
   if (const auto *refused = std::get_if<TypedError>(&described))
-    return H2Outcome{false, refused->code, refused->message};
-  return H2Outcome{true, "", ""};
+    return H2Outcome{false, *refused};
+  return H2Outcome{true, {}};
 }
 
 // KEEP-AS-REFERENCE test_actual_cell_global_simulator_capability_has_typed_cell_eligibility:
@@ -500,11 +450,11 @@ TEST(ProgramRuntimeH02, ASimulatorNodeNeedsAnIsaacComponentOfTheAppliedCell) {
       const H2World world = H2Cell(lanes[i].first, lanes[i].second);
       const H2Outcome outcome = H2Describe(H2SimulationProgram(node_id), world);
       if (eligible[i]) {
-        EXPECT_TRUE(outcome.described) << outcome.message;
+        EXPECT_TRUE(outcome.described) << ErrorJson(outcome.failure);
       } else {
         EXPECT_FALSE(outcome.described);
-        EXPECT_EQ(outcome.code, "program_run_admission_failed");
-        EXPECT_EQ(outcome.message, kH2Unavailable);
+        EXPECT_EQ(outcome.failure.code(), "program_run_admission_failed");
+        EXPECT_TRUE(outcome.failure.has_reason(ErrorReason::required_simulator_unavailable));
       }
     }
 }
@@ -514,54 +464,45 @@ TEST(ProgramRuntimeH02, ASimulatorNodeNeedsAnIsaacComponentOfTheAppliedCell) {
 // use is no simulator dependency, so the start is not refused for it.
 TEST(ProgramRuntimeH02, AnUnusedIsaacTargetIsNoSimulatorDependency) {
   const H2Outcome outcome = H2Describe(H2MotionProgram("lite6_robot"), H2Cell("mock", "isaac"));
-  EXPECT_TRUE(outcome.described) << outcome.code << ": " << outcome.message;
+  EXPECT_TRUE(outcome.described) << ErrorJson(outcome.failure);
 }
 
 // KEEP-AS-REFERENCE test_simulation_dependency_follows_only_actual_used_target_components
-// (the used Isaac target, no simulator owner): the Isaac component the Program uses
-// needs the simulator owner, so the start is refused as unavailable.
-// DIVERGENCE: run_starter.cpp:1584-1588 computes that `required` and drops it
-// (OD-427: "never refused for it"); runtime.py:4512-4516 refuses on it.
-// DX 2026-11-27: disabled, changed by OD-427: rewrite to admitted (ledger H02).
-TEST(ProgramRuntimeH02, DISABLED_AUsedIsaacTargetNeedsAConfiguredSimulatorOwner) {
+// (the used Isaac target, no simulator owner), to OD-427: a component that runs on
+// Isaac needs no simulator component in the Scenario, so a Program using it is
+// admitted without one (run_starter.cpp RequireSimulatorDependency).
+TEST(ProgramRuntimeH02, AUsedIsaacTargetNeedsNoSimulatorComponent) {
   const H2Outcome outcome = H2Describe(H2MotionProgram("robot.other"), H2Cell("mock", "isaac", false));
-  EXPECT_FALSE(outcome.described);
-  EXPECT_EQ(outcome.code, "program_run_admission_failed");
-  EXPECT_EQ(outcome.message, kH2Unavailable);
+  EXPECT_TRUE(outcome.described) << ErrorJson(outcome.failure);
 }
 
 // KEEP-AS-REFERENCE test_simulation_dependency_refuses_inexact_source_or_used_component_join:
 // a Program's simulator dependency whose Manager graph or used component join is
-// not exact is refused with its cause, whatever the lane.
+// not exact is refused with its cause, whatever the lane. OD-625 follow-up: a
+// used component without its own profile row has no simulator dependency
+// (Ref8H03SimulatorDependency.AMotionTargetWithoutItsProfileHasNoSimulatorDependency),
+// so `foreign_profile` keeps the used component's row and adds one naming a
+// component the published simulator dependencies do not list.
 TEST(ProgramRuntimeH02, AnInexactSimulatorJoinIsRefusedWithItsCause) {
-  const std::string no_fresh = "Program simulation dependency has no fresh captured Manager graph";
-  const std::string crosses = "Program simulation dependency crosses its component binding";
-  const std::string not_current = "Program simulation dependency component is not current";
-  const std::string runtime_not_current = "Program simulation dependency runtime is not current";
-  const std::string unique_profile = "Program simulation dependency has no unique ROS controller profile";
-  const std::string ambiguous_target = "Program simulation dependency has ambiguous target binding";
-  const std::string bad_ownership = "Program simulation dependency has invalid runtime ownership";
-  const std::string no_profile = "Program simulation dependency has no runtime profile";
-  const std::string no_captured = "Program simulation dependency has no captured retained graph";
-  const std::vector<std::pair<std::string, std::string>> cases{
-      {"stale", no_fresh},
-      {"unavailable", no_fresh},
-      {"gap", no_fresh},
-      {"bundle", no_fresh},
-      {"graph", no_fresh},
-      {"nested_graph", no_captured},
-      {"duplicate_profile", unique_profile},
-      {"foreign_profile", unique_profile},
-      {"missing_bound_component", crosses},
-      {"duplicate_component", crosses},
-      {"duplicate_target", ambiguous_target},
-      {"duplicate_graph_component", not_current},
-      {"foreign_graph_component", not_current},
-      {"duplicate_runtime", runtime_not_current},
-      {"foreign_runtime", runtime_not_current},
-      {"missing_runtime_profile", no_profile},
-      {"duplicate_runtime_owner", bad_ownership}};
-  for (const auto &[defect, message] : cases) {
+  const std::vector<std::pair<std::string, ErrorReason>> cases{
+      {"stale", ErrorReason::simulation_dependency_graph_unavailable},
+      {"unavailable", ErrorReason::simulation_dependency_graph_unavailable},
+      {"gap", ErrorReason::simulation_dependency_graph_unavailable},
+      {"bundle", ErrorReason::simulation_dependency_graph_unavailable},
+      {"graph", ErrorReason::simulation_dependency_graph_unavailable},
+      {"nested_graph", ErrorReason::simulation_dependency_graph_unavailable},
+      {"duplicate_profile", ErrorReason::simulation_dependency_invalid},
+      {"foreign_profile", ErrorReason::simulation_dependency_invalid},
+      {"missing_bound_component", ErrorReason::simulation_dependency_invalid},
+      {"duplicate_component", ErrorReason::simulation_dependency_invalid},
+      {"duplicate_target", ErrorReason::simulation_dependency_invalid},
+      {"duplicate_graph_component", ErrorReason::simulation_dependency_not_current},
+      {"foreign_graph_component", ErrorReason::simulation_dependency_not_current},
+      {"duplicate_runtime", ErrorReason::simulation_dependency_not_current},
+      {"foreign_runtime", ErrorReason::simulation_dependency_not_current},
+      {"missing_runtime_profile", ErrorReason::simulation_dependency_invalid},
+      {"duplicate_runtime_owner", ErrorReason::simulation_dependency_invalid}};
+  for (const auto &[defect, reason] : cases) {
     SCOPED_TRACE(defect);
     H2World world = H2Cell("mock", "isaac");
     if (defect == "stale") {
@@ -580,7 +521,7 @@ TEST(ProgramRuntimeH02, AnInexactSimulatorJoinIsRefusedWithItsCause) {
       const CanonicalValue::Object copy = world.units[0].profiles[0];
       world.units[0].profiles.push_back(copy);
     } else if (defect == "foreign_profile") {
-      H2Set(world.units[0].profiles[0], "controllable_component_id", Text("foreign.component"));
+      world.units[0].profiles.push_back(H2ProfileRow("foreign.component"));
     } else if (defect == "missing_bound_component") {
       world.bindings.erase(world.bindings.begin());
     } else if (defect == "duplicate_component") {
@@ -606,33 +547,46 @@ TEST(ProgramRuntimeH02, AnInexactSimulatorJoinIsRefusedWithItsCause) {
     }
     const H2Outcome outcome = H2Describe(H2MotionProgram("lite6_robot"), world);
     EXPECT_FALSE(outcome.described);
-    EXPECT_EQ(outcome.code, "program_run_admission_failed");
-    EXPECT_EQ(outcome.message, message);
+    EXPECT_EQ(outcome.failure.code(), "program_run_admission_failed");
+    EXPECT_TRUE(outcome.failure.has_reason(reason)) << defect;
   }
 }
 
 // KEEP-AS-REFERENCE test_simulation_dependency_respects_conditional_and_defaulted_target_requirements:
 // a target requirement that is conditional on a parameter holds only while its
-// condition does; without a Manager graph read when the condition is off.
-// DX 2026-11-27: disabled, changed by OD-427: rewrite (ledger H02).
-TEST(ProgramRuntimeH02, DISABLED_AConditionalTargetIsADependencyOnlyWhileItsConditionHolds) {
-  // Expected state `idle`: no requirement, so no Manager graph is read.
-  const H2Outcome idle = H2Describe(H2GripperProgram({{"expected_state", Text("idle")}}), H2Cell("mock", "isaac"),
-                                    /*with_graph=*/false);
-  EXPECT_TRUE(idle.described) << idle.code << ": " << idle.message;
-  // Moving, on a Mock target: no simulator dependency.
-  const H2Outcome mock = H2Describe(
-      H2GripperProgram({{"expected_state", Text("moving")},
-                        {"target", H2Target("lite6_robot", "arm")}}),
-      H2Cell("mock", "isaac"));
-  EXPECT_TRUE(mock.described) << mock.code << ": " << mock.message;
-  // DIVERGENCE: the defaulted target (robot.other, Isaac) is a dependency while
-  // moving, and with no simulator owner the runner refuses; run_starter.cpp:1584-1588
-  // drops that requirement (OD-427).
-  const H2Outcome defaulted = H2Describe(H2GripperProgram({}), H2Cell("mock", "isaac", false));
-  EXPECT_FALSE(defaulted.described);
-  EXPECT_EQ(defaulted.code, "program_run_admission_failed");
-  EXPECT_EQ(defaulted.message, kH2Unavailable);
+// condition does. OD-493: the catalog is the build's own; its
+// `gripper.check_status` declares the target requirement for every
+// `expected_state` (idle, moving, reached, failed), so no value turns the
+// condition off and the reference's "condition off: no Manager graph read"
+// half and its test-catalog default target (`robot.other`) have no build
+// counterpart: an `idle` check now needs the graph like `moving`.
+// OD-427: an Isaac target needs no simulator component.
+TEST(ProgramRuntimeH02, AConditionalTargetIsADependencyOnlyWhileItsConditionHolds) {
+  // Expected state `idle` with no Manager graph read: a target-bound
+  // dependency is then not checked (run_starter.cpp RequireSimulatorDependency),
+  // so it is admitted; without its required target it is refused.
+  const H2Outcome idle = H2Describe(H2GripperProgram({{"expected_state", Text("idle")},
+                                                      {"target", H2Target("lite6_robot", "arm")}}),
+                                    H2Cell("mock", "isaac"), /*with_graph=*/false);
+  EXPECT_TRUE(idle.described) << ErrorJson(idle.failure);
+  const H2Outcome no_target = H2Describe(H2GripperProgram({{"expected_state", Text("idle")}}),
+                                        H2Cell("mock", "isaac"), /*with_graph=*/false);
+  EXPECT_FALSE(no_target.described);
+  EXPECT_TRUE(no_target.failure.has_reason(ErrorReason::simulation_dependency_invalid));
+  // Idle and moving, on a Mock target: no simulator dependency.
+  for (const char *state : {"idle", "moving"}) {
+    SCOPED_TRACE(state);
+    const H2Outcome mock = H2Describe(
+        H2GripperProgram({{"expected_state", Text(state)}, {"target", H2Target("lite6_robot", "arm")}}),
+        H2Cell("mock", "isaac"));
+    EXPECT_TRUE(mock.described) << ErrorJson(mock.failure);
+  }
+  // An Isaac target (robot.other) while moving is a dependency; it needs no
+  // simulator component (OD-427), so it is admitted without one.
+  const H2Outcome isaac = H2Describe(
+      H2GripperProgram({{"expected_state", Text("moving")}, {"target", H2Target("robot.other", "arm")}}),
+      H2Cell("mock", "isaac", false));
+  EXPECT_TRUE(isaac.described) << ErrorJson(isaac.failure);
 }
 
 // KEEP-AS-REFERENCE test_one_runtime_rechecks_used_lane_after_each_current_graph_change
@@ -642,12 +596,12 @@ TEST(ProgramRuntimeH02, EachStartRechecksTheSimulatorAgainstTheCurrentGraph) {
   const CanonicalValue program = H2SimulationProgram("simulation.step");
   const H2Outcome mock = H2Describe(program, H2Cell("mock", "mock"));
   EXPECT_FALSE(mock.described);
-  EXPECT_EQ(mock.message, kH2Unavailable);
+  EXPECT_TRUE(mock.failure.has_reason(ErrorReason::required_simulator_unavailable));
   const H2Outcome isaac = H2Describe(program, H2Cell("mock", "isaac"));
-  EXPECT_TRUE(isaac.described) << isaac.code << ": " << isaac.message;
+  EXPECT_TRUE(isaac.described) << ErrorJson(isaac.failure);
   const H2Outcome removed = H2Describe(program, H2Cell("mock", "isaac", false));
   EXPECT_FALSE(removed.described);
-  EXPECT_EQ(removed.message, kH2Unavailable);
+  EXPECT_TRUE(removed.failure.has_reason(ErrorReason::required_simulator_unavailable));
 }
 
 }  // namespace

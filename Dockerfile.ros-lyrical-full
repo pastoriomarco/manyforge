@@ -9,7 +9,7 @@
 #   - Keep ROS (and its Python packages) in /opt/ros/lyrical while ManyForge
 #     application deps live in a pinned venv with --system-site-packages.
 #   - Provide the production-shaped integration image for Isaac Sim, ROS drivers,
-#     and simulator/robot adapter validation, including stock JTC >= 6.10.1
+#     and simulator/robot adapter validation, including stock JTC >= 6.11.1
 #     and the UFactory xArm driver.
 #
 # ROS base (build ARG ROS_BASE):
@@ -72,17 +72,17 @@ RUN set -eux; \
 # --- Stage 3a: ROS Lyrical from source (ROS_BASE=source) ---
 # Upstream repositories at release tags; no source is modified. Only the
 # packages in third_party/ros_lyrical/packages.txt and their dependencies are
-# built. Only Fast DDS is built as RMW, as in the apt base (exclude.txt); the
-# other RMWs that rmw_implementation names are rosdep-skipped here.
+# built. The native toolchain is mounted only for the Zenoh vendor build.
+FROM rust:1.93.0-slim-bookworm@sha256:776861219cd851131c1cec3bbd7cbeb16b99a794048097eb69ad9682a8ed0d57 AS zenoh-rust
 FROM os-base AS ros-source-build
 # rosdep rules from the same rosdistro sync as the source set.
 ARG ROSDISTRO_SYNC_TAG=lyrical/2026-10-05
 ARG ROSDISTRO_SYNC_COMMIT=df04dc94976c3fe616c39dec8851bc375c1d4fc1
-ARG ROS_SOURCE_SKIP_KEYS="rmw_connextdds rmw_connextdds_common rmw_connextddsmicro rti_connext_dds_cmake_module rmw_cyclonedds_cpp cyclonedds iceoryx_binding_c iceoryx_hoofs iceoryx_posh rmw_zenoh_cpp zenoh_cpp_vendor"
+ARG ROS_SOURCE_SKIP_KEYS="rmw_connextdds rmw_connextdds_common rmw_connextddsmicro rti_connext_dds_cmake_module cargo clang iceoryx_binding_c iceoryx_hoofs iceoryx_posh"
 ARG ROS_SOURCE_PARALLEL_WORKERS=8
 ARG ROS_SOURCE_JOBS_PER_PACKAGE=2
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential ccache cmake git python3-dev python3-pip \
+        build-essential clang libclang-dev pkg-config ccache cmake git python3-dev python3-pip \
         python3-colcon-common-extensions python3-rosdep python3-vcstool \
     && rm -rf /var/lib/apt/lists/*
 COPY third_party/ros_lyrical/ /opt/ros_src/manifest/
@@ -119,8 +119,17 @@ RUN set -euo pipefail; \
     xargs -a rosdep-apt.txt apt-get install -y --no-install-recommends; \
     rm -rf /var/lib/apt/lists/*
 RUN --mount=type=cache,id=manyforge-ros-lyrical-src-ccache,target=/root/.cache/ccache \
+    --mount=from=zenoh-rust,source=/usr/local/rustup/toolchains,target=/opt/rust \
     set -euo pipefail; \
     cd /opt/ros_src; \
+    # zenoh_cpp_vendor 0.10.6 selects zenoh-c 05bd3703. The main Release
+    # Cargo.lock is verified by hash after building. No --locked: zenoh-c's
+    # build script runs a nested offline build of build-resources/opaque-types
+    # on a copy of the main lock, which must add its own package entry;
+    # --locked refuses that silently.
+    export CARGO_HOME=/tmp/zenoh-cargo CARGO_BUILD_JOBS="${ROS_SOURCE_JOBS_PER_PACKAGE}"; \
+    rust_bin="/opt/rust/1.93.0-$(uname -m)-unknown-linux-gnu/bin"; \
+    export PATH="$rust_bin:$PATH"; \
     export CCACHE_DIR=/root/.cache/ccache CMAKE_BUILD_PARALLEL_LEVEL="${ROS_SOURCE_JOBS_PER_PACKAGE}" \
       MAKEFLAGS="-j${ROS_SOURCE_JOBS_PER_PACKAGE}"; \
     nice -n 10 colcon build --base-paths src extra --merge-install --install-base "/opt/ros/${ROS_DISTRO}" \
@@ -128,7 +137,10 @@ RUN --mount=type=cache,id=manyforge-ros-lyrical-src-ccache,target=/root/.cache/c
       --packages-up-to $(cat targets.txt) \
       --event-handlers console_cohesion- console_direct- console_stderr+ status- summary+ \
       --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+        -DENABLE_ICEORYX=OFF -DENABLE_ICEORYX2=OFF -DRMW_IMPLEMENTATION=rmw_fastrtps_cpp \
         -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache; \
+    lock=build/zenoh_cpp_vendor/zenoh_c_vendor-prefix/src/zenoh_c_vendor-build/release/Cargo.lock; \
+    echo "91ab5857596f18629e435f2c3f019773fde2af1e71d3f794be76b317abe5024e  $lock" | sha256sum -c -; \
     ccache -s | head -5; \
     # Owners' licence files, verbatim: repository roots, built packages (with
     # their bundled third-party directories) and the upstream sources that
@@ -145,6 +157,10 @@ RUN --mount=type=cache,id=manyforge-ros-lyrical-src-ccache,target=/root/.cache/c
     } | sort -u > licence-files.txt; \
     mkdir -p /usr/share/licenses/manyforge-image/ros-source; \
     xargs -a licence-files.txt cp --parents -t /usr/share/licenses/manyforge-image/ros-source; \
+    cargo_licenses=/usr/share/licenses/manyforge-image/cargo; mkdir -p "$cargo_licenses"; \
+    (cd "$CARGO_HOME"; find registry/src git/checkouts -type f "${names[@]}" -print0 | \
+      xargs -0 -r cp --parents -t "$cargo_licenses"); \
+    rm -rf "$CARGO_HOME"; \
     record="/opt/ros/${ROS_DISTRO}/manyforge-source"; mkdir -p "${record}"; \
     cp manifest/ros-lyrical.repos manifest/floors.repos manifest/packages.txt manifest-exact.repos \
       build-set.txt rosdep-apt.txt "${record}/"; \
@@ -218,14 +234,14 @@ RUN set -eux; \
         ros-${ROS_DISTRO}-urdf; \
     rm -rf /var/lib/apt/lists/* /tmp/nvidia-isaac-ros.key /tmp/nvidia-fprs.txt
 
-# Stock JTC 6.10.1 controller overlay: apt ros2_control plus source JTC and
-# parallel_gripper_controller 6.10.1 (ros2_controllers tag 6.10.1),
+# Stock JTC 6.11.1 controller overlay: apt ros2_control plus source JTC and
+# parallel_gripper_controller 6.11.1 (ros2_controllers tag 6.11.1),
 # realtime_tools 5.4.0 and ros2_control_cmake 1.0.0.
 # Like everything under /opt/manyforge, the overlays belong to the image user
 # (UID 1000) from the layer that creates them.
 ARG ROS2_CONTROL_CMAKE_COMMIT=10b9df0d804c2880e7dc50927f8fd82c7198bda4
 ARG REALTIME_TOOLS_COMMIT=f2f8ee08580659e0ee673a8cdbd1a83b274e9d4a
-ARG ROS2_CONTROLLERS_COMMIT=04b74a6f6a98920e97de4b5bc163ccb900839b95
+ARG ROS2_CONTROLLERS_COMMIT=2a0623e6570d062e15d41fc13d57a4bb8cdf347c
 RUN set -euo pipefail; \
     ws=/tmp/control_overlay_ws; mkdir -p "${ws}/src"; \
     fetch() { \
@@ -360,6 +376,8 @@ ENV VIRTUAL_ENV=/opt/manyforge/venv
 ENV PATH=/opt/manyforge/venv/bin:$PATH
 ENV LD_LIBRARY_PATH=/usr/local/lib
 
+# stress-ng: the stress and slow/loaded-machine edge tests load the machine
+# with it (OD-470 (aj), (ab); tests/ stress suites, per push short, nightly).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
@@ -389,6 +407,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libyaml-cpp-dev \
         liburdfdom-dev \
         liboctomap-dev \
+        stress-ng \
     && cd /usr/src/googletest && cmake . && make \
     && cp lib/*.a /usr/lib/ \
     && rm -rf /var/lib/apt/lists/*
@@ -618,6 +637,34 @@ RUN --mount=type=bind,source=.docker/roboplan,target=/tmp/roboplan,rw \
          /tmp/build-roboplan-source-stack.sh /tmp/build-roboplan-source-closure.sh \
          /tmp/verify-external-source-closure.py /tmp/external-delta-ledger.v1.json \
          /tmp/check-roboplan-dependency-stack.py /tmp/native-xml-needed.txt /tmp/native-xml-symbols.txt
+
+# FlatBuffers 25.12.19 (OD-470): flatc, which generates the link schemas'
+# readers at build time, and the header-only runtime, under
+# /opt/manyforge/flatbuffers-25.12.19 (manyforge_link_schema's
+# MANYFORGE_FLATBUFFERS_ROOT). Prepared on the host by scripts/setup-docker.sh.
+# Its TypeScript runtime is the same checked sources' `ts/` with the LICENSE,
+# in ts/ (OD-562 (3)): the Composer frontend's build entry
+# (scripts/frontend-check.sh --generate) compiles it as upstream's ES-module
+# build with the frontend's locked TypeScript; npm publishes no 25.12.19. `-L`: ts/package.json links to the
+# top-level one, which scripts/ci/frontend-bundle-licences.sh reads.
+COPY scripts/ci/verify-external-source-closure.py /tmp/verify-external-source-closure.py
+COPY third_party/external_delta_ledger.v1.json /tmp/external-delta-ledger.v1.json
+RUN --mount=type=bind,source=.docker/flatbuffers,target=/tmp/flatbuffers \
+    python /tmp/verify-external-source-closure.py \
+      --ledger /tmp/external-delta-ledger.v1.json \
+      --source-id flatbuffers_25_12_19_dependency --root /tmp/flatbuffers \
+      --content-kind source --allow-stripped-git \
+    && cmake -S /tmp/flatbuffers -B /tmp/flatbuffers-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+         -DFLATBUFFERS_BUILD_TESTS=OFF -DFLATBUFFERS_BUILD_FLATHASH=OFF \
+         -DCMAKE_INSTALL_PREFIX=/opt/manyforge/flatbuffers-25.12.19 \
+    && cmake --build /tmp/flatbuffers-build --target flatc flatbuffers \
+    && cmake --install /tmp/flatbuffers-build \
+    && cp -rL /tmp/flatbuffers/ts /opt/manyforge/flatbuffers-25.12.19/ts \
+    && cp /tmp/flatbuffers/LICENSE /opt/manyforge/flatbuffers-25.12.19/ts/LICENSE \
+    && install -d /usr/share/licenses/manyforge-image/flatbuffers \
+    && cp /tmp/flatbuffers/LICENSE /usr/share/licenses/manyforge-image/flatbuffers/LICENSE \
+    && rm -rf /tmp/flatbuffers-build /tmp/verify-external-source-closure.py \
+         /tmp/external-delta-ledger.v1.json
 
 # ROS workspaces built in the clean stage above (no venv/cmeel on any path).
 COPY --from=ros-workspaces --chown=1000:1000 /opt/manyforge/topic_based_ros2_control /opt/manyforge/topic_based_ros2_control

@@ -298,6 +298,7 @@ def _preparation(clear: bool) -> SimpleNamespace:
     body = {"request_key": "c1" * 16}
     return SimpleNamespace(
         request_key="c1" * 16,
+        source_label="composer_ui",
         clear_empty_scene=clear,
         expected_applied_record_digest=None if clear else _DIGEST,
         expected_publication_generation=1 if clear else None,

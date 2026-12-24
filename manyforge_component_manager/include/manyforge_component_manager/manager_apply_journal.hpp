@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <manyforge_component_manager/apply_completion.hpp>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_component_manager/runtime_convergence.hpp>
 #include <manyforge_component_manager/selected_bundle_transition.hpp>
 #include <manyforge_component_manager/selected_runtime_composition.hpp>
@@ -21,6 +22,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <functional>
 #include <string_view>
 #include <vector>
 
@@ -31,11 +33,16 @@ class SqliteRecordWriter;
 namespace manyforge::component_manager {
 
 inline constexpr std::string_view kManagerApplyJournalSchemaId =
-    "manyforge.internal.component-manager.apply-journal.v25";
+    "manyforge.internal.component-manager.apply-journal.v28";
+/// v28: the intent keeps its apply kind and its request attribution (both
+/// NULL only for an intent migrated from v25). A v26 or v27 store is refused.
+/// v27: the retained failure is one typed error (code, reason, typed details,
+/// typed cause, outside text), not a code/message/cause-details column set.
+/// v26: record digests use the shared content-identity scheme (OD-470).
 /// v25: no Deployment artifact id (OD-369).
 /// v24: metadata `records_lost`, set by the record writer when records of this
 /// start were not written.
-inline constexpr std::int64_t kManagerApplyJournalSchemaVersion = 25;
+inline constexpr std::int64_t kManagerApplyJournalSchemaVersion = 28;
 inline constexpr std::int64_t kManagerApplyJournalSqliteApplicationId =
     1296450128;
 inline constexpr std::size_t kMaximumManagerApplyIntents = 256U;
@@ -69,9 +76,9 @@ inline constexpr std::int64_t
 inline constexpr std::int64_t kManagerApplyJournalReservedFileBytes =
     1024LL * 1024LL;
 
-class ManagerApplyJournalError : public std::runtime_error {
+class ManagerApplyJournalError : public ManagerProblemError {
 public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 class ManagerApplyJournalConflictError final : public ManagerApplyJournalError {
@@ -134,6 +141,21 @@ enum class ManagerSceneInitialization { kPreserve, kInitialize };
 
 [[nodiscard]] const char *ToString(ManagerSceneInitialization value) noexcept;
 
+/// What the caller asked of the one named-Apply operation (OD-591 Q-6, a
+/// closed set): Load, New, Apply or Revert. The Manager keeps it in the
+/// intent and writes it into the Apply's History record.
+enum class ManagerApplyKind {
+  kLoad,
+  kNew,
+  kApply,
+  kRevert,
+};
+
+[[nodiscard]] const char *ToString(ManagerApplyKind value) noexcept;
+/// The kind named by its text; nullopt for any other text.
+[[nodiscard]] std::optional<ManagerApplyKind>
+ParseManagerApplyKind(std::string_view text) noexcept;
+
 /// Immutable named-Apply input for the first durable Apply boundary.
 ///
 /// The predecessor projection is the complete active composite expected by
@@ -160,6 +182,14 @@ struct ManagerApplyIntentDTO final {
       parent_authoring_claim;
   ManagerSceneInitialization scene_initialization{
       ManagerSceneInitialization::kPreserve};
+  /// Absent only for an intent migrated from a 0.4.2 (v25) journal, which
+  /// did not record it.
+  std::optional<ManagerApplyKind> apply_kind{};
+  /// Who asked (transport, assurance, principal, client address), as the
+  /// Apply's ingress stamped it. Absent only for an intent migrated from a
+  /// 0.4.2 (v25) journal. Not part of the intent digest nor of the replay
+  /// match: the same request from another caller is the same Apply.
+  std::optional<manyforge::core::RequestAttributionDTO> request_attribution{};
 
   [[nodiscard]] bool valid() const noexcept;
 
@@ -426,6 +456,12 @@ struct ManagerApplyJournalIntegrityReport final {
   std::int64_t terminal_outcome_count;
 };
 
+/// The journal's Apply statuses and the revision they were read at.
+struct ManagerApplyStatusInventory final {
+  std::uint64_t revision{};
+  std::vector<PersistedManagerApplyStatus> statuses;
+};
+
 /// Durable owner of bounded named-Apply ordering evidence.
 ///
 /// Records are immutable once written. The inventory is bounded by eviction,
@@ -453,6 +489,19 @@ struct ManagerApplyJournalIntegrityReport final {
 /// This journal owns no mutable phase row and performs no external Kernel,
 /// process, scene, publication, or robot effect. Those semantic owners return
 /// the exact evidence recorded here.
+/// Called once per Apply generation, with its complete status, on the record
+/// writer's thread after the record of the generation's first terminal
+/// outcome committed, with no journal lock held. A replay of the same
+/// terminal never calls it; a terminal record the writer did not write never
+/// calls it. Memory work only (it must not wait).
+using ManagerApplyTerminalObserver =
+    std::function<void(const PersistedManagerApplyStatus &)>;
+
+/// Called with the journal's lock held after every change of the held
+/// records (the inventory's revision rose): memory work only, never waits
+/// and takes no lock (audit R2: it wakes the Manager's observation).
+using ManagerApplyChangeObserver = std::function<void()>;
+
 class SqliteManagerApplyJournal final {
 public:
   /// Without a `record_writer` the journal owns one and drains it at Close;
@@ -480,6 +529,13 @@ public:
   /// order.
   [[nodiscard]] std::vector<PersistedManagerApplyStatus>
   ReadStatusInventory() const;
+  /// The same with the journal's revision at the read: it rises with each
+  /// change, so a reader that reads outside its own lock can order two
+  /// reads (OD-497 (20) M6).
+  [[nodiscard]] ManagerApplyStatusInventory ReadRevisedStatusInventory() const;
+  /// Whether an Apply generation has no terminal outcome yet; reads the
+  /// held records in place (no inventory copy).
+  [[nodiscard]] bool HasIncompleteApply() const;
   /// Number of records decoded and verified from the file at open.
   [[nodiscard]] std::uint64_t record_verification_count() const;
   /// The file bytes the held records can take, an over-count; deletion keeps
@@ -558,6 +614,10 @@ public:
                     manyforge::core::ApplyGeneration apply_generation) const;
   [[nodiscard]] ManagerApplyTerminalOutcomeWriteResult
   EnsureTerminalOutcome(const ManagerApplyTerminalOutcomeDTO &terminal_outcome);
+  /// Install the terminal observer; once, before the journal is used.
+  void SetTerminalObserver(ManagerApplyTerminalObserver observer);
+  /// Install the change observer; once, before the journal is used.
+  void SetChangeObserver(ManagerApplyChangeObserver observer);
   [[nodiscard]] std::optional<PersistedManagerApplyTerminalOutcome>
   ReadTerminalOutcome(const manyforge::core::ApplyId &apply_id,
                       manyforge::core::ApplyGeneration apply_generation) const;

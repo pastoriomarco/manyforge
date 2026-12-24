@@ -17,30 +17,32 @@ from manyforge_headless_api.tests.test_execution_events import _RecordingCore
 
 _APPLICATION_START_ID = "3f9a0000000000a1"
 
+# The host's FaultValue (execution_host_responses.cpp): no text of
+# ManyForge's own (OD-518 D-C4), the controller's text marked.
 _STALL = {
     "code": "component_owner_stalled",
-    "message": "The component's owner stopped answering",
     "clearable": True,
     "operator_action": "none",
     "since_ns": 11,
+    "since_utc_ns": 12,
 }
 _DRIVE = {
     "code": "fault_drive",
-    "message": "Joint 2 drive fault",
     "clearable": False,
     "operator_action": "none",
     "vendor_code": "C12",
-    "vendor_text": "Joint 2 overcurrent",
+    "external_text": {"text": "Joint 2 overcurrent", "cut": False},
     "concerns": ["lite6_arm", "lite6_io"],
     "since_ns": 5,
     "since_utc_ns": "1795122990477663500",
-    "details": {"output_tail": "driver: joint 2 overcurrent"},
 }
 
 
 class _ChangedCore(_RecordingCore):
-    def observe_component_faults(self, faults_json: str) -> dict[str, Any]:
-        super().observe_component_faults(faults_json)
+    def observe_component_faults(
+        self, faults_json: str, component_states_json: str = "[]",
+    ) -> dict[str, Any]:
+        super().observe_component_faults(faults_json, component_states_json)
         return {"status": "observed", "changed": True}
 
 
@@ -65,21 +67,31 @@ def test_faults_are_passed_without_their_times_details_and_simulators() -> None:
     assert core.component_faults == [[
         {"component_id": "lite6", "fault": {
             "code": "fault_drive",
-            "message": "Joint 2 drive fault",
             "clearable": False,
             "operator_action": "none",
             "vendor_code": "C12",
-            "vendor_text": "Joint 2 overcurrent",
+            "external_text": {"text": "Joint 2 overcurrent", "cut": False},
             "concerns": ["lite6_arm", "lite6_io"],
         }},
         {"component_id": "io", "fault": {
             "code": "component_owner_stalled",
-            "message": "The component's owner stopped answering",
             "clearable": True,
             "operator_action": "none",
         }},
     ]]
     assert changes == [None]  # A changed alarm wakes the control state.
+
+
+def test_an_estop_is_passed_with_its_component_and_never_a_simulators() -> None:
+    core = _RecordingCore()
+    stop = {"code": "estop", "vendor_code": "C2", "since_ns": 5, "since_utc_ns": "6"}
+    _pump(core)._observe_component_faults({"component_states": [  # noqa: SLF001
+        {**_state("lite6"), "stop": stop},
+        {**_state("isaac", capabilities=["sim_reset"]), "stop": stop},
+    ]})
+    [[robot, simulator]] = core.component_states
+    assert robot["stop"] == {"code": "estop", "vendor_code": "C2"}
+    assert "stop" not in simulator
 
 
 def test_a_model_without_faults_is_passed_as_an_empty_list() -> None:
@@ -90,6 +102,24 @@ def test_a_model_without_faults_is_passed_as_an_empty_list() -> None:
     pump._observe_component_faults({"component_states": [_state("lite6")]})  # noqa: SLF001
     assert core.component_faults == [[]]
     assert changes == []  # Nothing changed: no wake-up.
+
+
+def test_data_exchange_peer_reason_and_compatible_lifecycle_are_forwarded() -> None:
+    core = _RecordingCore()
+    pump = _pump(core)
+    for reason in ("data_exchange_peer_lost", "data_exchange_description_incompatible"):
+        state = {**_state("inspection", "offline"), "reason": {"code": reason}}
+        pump._observe_component_faults({"component_states": [state]})  # noqa: SLF001
+    pump._observe_component_faults(  # noqa: SLF001
+        {"component_states": [_state("inspection", "not_prepared")]}
+    )
+    assert core.component_faults == [[], [], []]
+    assert core.component_states == [
+        [{"component_id": "inspection", "lifecycle": "offline", "reason": "data_exchange_peer_lost"}],
+        [{"component_id": "inspection", "lifecycle": "offline",
+          "reason": "data_exchange_description_incompatible"}],
+        [{"component_id": "inspection", "lifecycle": "not_prepared", "reason": None}],
+    ]
 
 
 def test_a_model_without_component_states_is_not_observed() -> None:
@@ -125,7 +155,8 @@ def test_the_running_pump_observes_the_first_model_and_each_change() -> None:
     assert pump.last_error is None
     assert core.component_faults == [
         [{"component_id": "lite6", "fault": {
-            key: value for key, value in _STALL.items() if key != "since_ns"}}],
+            key: value for key, value in _STALL.items()
+            if key not in ("since_ns", "since_utc_ns")}}],
         [],
     ]
 

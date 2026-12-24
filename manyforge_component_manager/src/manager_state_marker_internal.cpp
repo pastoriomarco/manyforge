@@ -27,21 +27,19 @@ constexpr std::string_view kMarkerApiVersion =
 constexpr std::string_view kMarkerTemporaryFilename =
     ".manager-state-marker.json.tmp";
 
-[[noreturn]] void ThrowMarkerIntegrity(std::string reason) {
-  throw ManagerStateMarkerIntegrityError(core::ErrorDTO{
-      "manager_state_marker_integrity_error",
-      "Manager state marker is malformed or does not match the selected "
-      "canonical-empty admission",
-      {{"reason", std::move(reason)}, {"retryable", "false"}}});
+[[noreturn]] void ThrowMarkerIntegrity(std::string path,
+                                      const core::ProblemKind kind) {
+  throw ManagerStateMarkerIntegrityError(
+      core::ProblemError(std::move(path), kind)
+          .AsError("manager_state_marker_integrity_error"));
 }
 
 [[noreturn]] void ThrowMarkerMissing() {
-  throw ManagerStateMarkerMissingError(core::ErrorDTO{
-      "runtime_compatibility_manifest_missing",
-      "Manager state predates the manifest-native Manager runtime; a clean "
-      "canonical bootstrap is required",
-      {{"required_action", "clean_canonical_bootstrap"},
-       {"retryable", "false"}}});
+  link::ErrorDetailsLinkVersionT details;
+  details.required_action = "clean_canonical_bootstrap";
+  throw ManagerStateMarkerMissingError(
+      core::MakeError("runtime_compatibility_manifest_missing",
+                      std::move(details)));
 }
 
 [[nodiscard]] std::string ReadBoundedMarker(
@@ -49,8 +47,8 @@ constexpr std::string_view kMarkerTemporaryFilename =
   const int descriptor =
       ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (descriptor < 0) {
-    ThrowMarkerIntegrity("marker cannot be opened without following a "
-                         "symlink");
+    ThrowMarkerIntegrity(std::string(kManagerStateMarkerFilename),
+                         core::ProblemKind::not_allowed);
   }
   struct DescriptorCloser final {
     int value;
@@ -63,12 +61,14 @@ constexpr std::string_view kMarkerTemporaryFilename =
 
   struct stat status {};
   if (::fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode)) {
-    ThrowMarkerIntegrity("marker is not a regular file");
+    ThrowMarkerIntegrity(std::string(kManagerStateMarkerFilename),
+                         core::ProblemKind::wrong_type);
   }
   if (status.st_size < 0 ||
       static_cast<std::uintmax_t>(status.st_size) >
           kMaximumManagerStateMarkerBytes) {
-    ThrowMarkerIntegrity("marker exceeds its bounded size");
+    ThrowMarkerIntegrity(std::string(kManagerStateMarkerFilename),
+                         core::ProblemKind::too_large);
   }
 
   std::string bytes(static_cast<std::size_t>(status.st_size), '\0');
@@ -80,10 +80,12 @@ constexpr std::string_view kMarkerTemporaryFilename =
       if (errno == EINTR) {
         continue;
       }
-      ThrowMarkerIntegrity("marker read failed");
+      ThrowMarkerIntegrity(std::string(kManagerStateMarkerFilename),
+                           core::ProblemKind::integrity_failed);
     }
     if (count == 0) {
-      ThrowMarkerIntegrity("marker changed during bounded read");
+      ThrowMarkerIntegrity(std::string(kManagerStateMarkerFilename),
+                           core::ProblemKind::stale);
     }
     offset += static_cast<std::size_t>(count);
   }
@@ -95,12 +97,11 @@ constexpr std::string_view kMarkerTemporaryFilename =
     const std::string_view name) {
   const auto* member = object.find_object_member(name);
   if (member == nullptr) {
-    ThrowMarkerIntegrity("marker is missing " + std::string(name));
+    ThrowMarkerIntegrity(std::string(name), core::ProblemKind::missing);
   }
   const auto* text = std::get_if<std::string>(&member->storage());
   if (text == nullptr || text->empty()) {
-    ThrowMarkerIntegrity("marker field is not a non-empty string: " +
-                         std::string(name));
+    ThrowMarkerIntegrity(std::string(name), core::ProblemKind::wrong_type);
   }
   return *text;
 }
@@ -143,7 +144,7 @@ constexpr std::string_view kMarkerTemporaryFilename =
   std::error_code error;
   std::filesystem::directory_iterator entries(directory, error);
   if (error) {
-    ThrowMarkerIntegrity("cannot enumerate Manager state root");
+    ThrowMarkerIntegrity("manager_state_root", core::ProblemKind::integrity_failed);
   }
   return entries != std::filesystem::directory_iterator{};
 }
@@ -153,12 +154,12 @@ void VerifyNoUnknownManifestNativeEntries(
   std::error_code error;
   std::filesystem::directory_iterator entries(directory, error);
   if (error) {
-    ThrowMarkerIntegrity("cannot enumerate Manager state root");
+    ThrowMarkerIntegrity("manager_state_root", core::ProblemKind::integrity_failed);
   }
   for (const auto& entry : entries) {
     if (!IsRecognizedManagerEntry(entry.path().filename().string())) {
-      ThrowMarkerIntegrity("Manager state root contains an unrecognized "
-                           "entry");
+      ThrowMarkerIntegrity("manager_state_root",
+                           core::ProblemKind::unknown_member);
     }
   }
 }
@@ -172,7 +173,8 @@ void VerifyNoUnknownManifestNativeEntries(
     if (error == std::errc::no_such_file_or_directory) {
       return false;
     }
-    ThrowMarkerIntegrity("cannot inspect Manager state marker");
+    ThrowMarkerIntegrity(std::string(kManagerStateMarkerFilename),
+                         core::ProblemKind::integrity_failed);
   }
   return status->type() != std::filesystem::file_type::not_found;
 }
@@ -186,10 +188,12 @@ void WriteAll(const int descriptor, const std::string_view bytes) {
       if (errno == EINTR) {
         continue;
       }
-      ThrowMarkerIntegrity("cannot write Manager state marker");
+      ThrowMarkerIntegrity(std::string(kManagerStateMarkerFilename),
+                           core::ProblemKind::integrity_failed);
     }
     if (count == 0) {
-      ThrowMarkerIntegrity("Manager state marker write made no progress");
+      ThrowMarkerIntegrity(std::string(kManagerStateMarkerFilename),
+                           core::ProblemKind::integrity_failed);
     }
     offset += static_cast<std::size_t>(count);
   }
@@ -200,16 +204,20 @@ void FsyncDirectory(const std::filesystem::path& directory) {
       ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC |
                                   O_NOFOLLOW);
   if (descriptor < 0) {
-    ThrowMarkerIntegrity("cannot open Manager state root for marker fsync");
+    ThrowMarkerIntegrity("manager_state_root", core::ProblemKind::not_allowed);
   }
   if (::fsync(descriptor) != 0) {
     const auto detail = std::string(std::strerror(errno));
     static_cast<void>(::close(descriptor));
-    ThrowMarkerIntegrity("cannot fsync Manager state marker directory: " +
-                         detail);
+    auto error = core::ProblemError("manager_state_root",
+                                    core::ProblemKind::integrity_failed)
+                     .AsError("manager_state_marker_integrity_error");
+    core::SetExternalText(error, detail);
+    throw ManagerStateMarkerIntegrityError(std::move(error));
   }
   if (::close(descriptor) != 0) {
-    ThrowMarkerIntegrity("cannot close Manager state marker directory");
+    ThrowMarkerIntegrity("manager_state_root",
+                         core::ProblemKind::integrity_failed);
   }
 }
 
@@ -229,8 +237,8 @@ ManagerStateMarkerPreflightResult PreflightManagerStateMarker(
   }
   if (std::filesystem::is_symlink(marker_status) ||
       !std::filesystem::is_regular_file(marker_status)) {
-    ThrowMarkerIntegrity("Manager state marker is not a regular non-symlink "
-                         "file");
+    ThrowMarkerIntegrity(std::string(kManagerStateMarkerFilename),
+                         core::ProblemKind::wrong_type);
   }
 
   const auto bytes = ReadBoundedMarker(marker_path);
@@ -238,12 +246,13 @@ ManagerStateMarkerPreflightResult PreflightManagerStateMarker(
   try {
     root = deployment::parse_strict_json_model_yaml(bytes).root();
   } catch (const std::exception&) {
-    ThrowMarkerIntegrity("Manager state marker is not strict canonical JSON");
+    ThrowMarkerIntegrity(std::string(kManagerStateMarkerFilename),
+                         core::ProblemKind::syntax);
   }
   if (!root.is_object() || root.as_object().size() != 5U ||
       content_identity::canonical_json(root) != bytes) {
-    ThrowMarkerIntegrity("Manager state marker has an unknown field or "
-                         "non-canonical encoding");
+    ThrowMarkerIntegrity(std::string(kManagerStateMarkerFilename),
+                         core::ProblemKind::not_canonical);
   }
   if (MarkerString(root, "api_version") != kMarkerApiVersion ||
       MarkerString(root, "admission_digest") != expected.admission_digest ||
@@ -251,8 +260,7 @@ ManagerStateMarkerPreflightResult PreflightManagerStateMarker(
       MarkerString(root, "graph_revision") != expected.graph_revision ||
       MarkerString(root, "retained_bundle_id") !=
           expected.retained_bundle_id) {
-    ThrowMarkerIntegrity("Manager state marker identity does not match the "
-                         "selected canonical-empty admission");
+    ThrowMarkerIntegrity("identity", core::ProblemKind::mismatch);
   }
   VerifyNoUnknownManifestNativeEntries(stable_state_directory);
   return ManagerStateMarkerPreflightResult::kValid;
@@ -263,7 +271,8 @@ void WriteManagerStateMarker(
     const ManagerStateMarkerIdentity& identity) {
   const auto bytes = MarkerBytes(identity);
   if (bytes.empty() || bytes.size() > kMaximumManagerStateMarkerBytes) {
-    ThrowMarkerIntegrity("generated Manager state marker exceeds its bound");
+    ThrowMarkerIntegrity(std::string(kManagerStateMarkerFilename),
+                         core::ProblemKind::too_large);
   }
   const auto temporary_path =
       stable_state_directory / std::string(kMarkerTemporaryFilename);
@@ -274,20 +283,24 @@ void WriteManagerStateMarker(
              O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
              S_IRUSR | S_IWUSR);
   if (descriptor < 0) {
-    ThrowMarkerIntegrity("cannot create Manager state marker temporary file");
+    ThrowMarkerIntegrity(std::string(kMarkerTemporaryFilename),
+                         core::ProblemKind::not_allowed);
   }
   bool closed = false;
   try {
     WriteAll(descriptor, bytes);
     if (::fsync(descriptor) != 0) {
-      ThrowMarkerIntegrity("cannot fsync Manager state marker");
+      ThrowMarkerIntegrity(std::string(kMarkerTemporaryFilename),
+                           core::ProblemKind::integrity_failed);
     }
     if (::close(descriptor) != 0) {
-      ThrowMarkerIntegrity("cannot close Manager state marker");
+      ThrowMarkerIntegrity(std::string(kMarkerTemporaryFilename),
+                           core::ProblemKind::integrity_failed);
     }
     closed = true;
     if (::rename(temporary_path.c_str(), marker_path.c_str()) != 0) {
-      ThrowMarkerIntegrity("cannot publish Manager state marker");
+      ThrowMarkerIntegrity(std::string(kManagerStateMarkerFilename),
+                           core::ProblemKind::integrity_failed);
     }
     FsyncDirectory(stable_state_directory);
   } catch (...) {

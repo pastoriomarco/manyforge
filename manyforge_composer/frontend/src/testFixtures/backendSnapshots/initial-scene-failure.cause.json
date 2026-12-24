@@ -1,0 +1,35 @@
+{
+  "apply_generation": 1,
+  "apply_id": 2,
+  "reason": {
+    "cause": {
+      "code": "program_runner_unavailable",
+      "external_text": {
+        "cut": false,
+        "text": "connection reset by peer"
+      },
+      "producer": "program_runner",
+      "reference": {
+        "sequence": 17,
+        "writer_epoch": 3
+      }
+    },
+    "code": "program_scene_preparation_failed",
+    "details": {
+      "claim_generation": null,
+      "program_run_id": null
+    },
+    "external_text": {
+      "cut": false,
+      "text": "scene preparation interrupted"
+    },
+    "producer": "program_runner",
+    "reason": "link_lost",
+    "reference": {
+      "sequence": 18,
+      "writer_epoch": 3
+    }
+  },
+  "record_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+  "state": "unknown"
+}

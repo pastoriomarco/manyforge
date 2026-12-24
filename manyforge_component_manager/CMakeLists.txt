@@ -1,11 +1,26 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_component_manager VERSION 0.4.2 LANGUAGES CXX)
+project(manyforge_component_manager VERSION 0.5.0 LANGUAGES CXX)
 
 cmake_policy(SET CMP0077 NEW)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+# The link schemas (OD-470 (b)): the host channels' frames (host_management,
+# host_liveness). Added before this package's compile options, as
+# manyforge_private_stream does (whichever package comes first adds it).
+set(
+  MANYFORGE_LINK_SCHEMA_SOURCE_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_link_schema"
+  CACHE PATH
+  "Path to the link schema package")
+if(NOT TARGET manyforge::link_schema)
+  add_subdirectory(
+    "${MANYFORGE_LINK_SCHEMA_SOURCE_DIR}"
+    "${CMAKE_CURRENT_BINARY_DIR}/manyforge_link_schema"
+    EXCLUDE_FROM_ALL)
+endif()
 
 add_compile_options(-Wall -Wextra -Werror -pedantic)
 
@@ -184,6 +199,28 @@ if(NOT MANYFORGE_MANAGER_APPLY_JOURNAL_SCHEMA_DELIMITER_COLLISION
     "manager Apply-journal schema collides with its generated-header "
     "raw-string delimiter")
 endif()
+# The 0.4.2 (v25) schema, verbatim: the one-time v25 migration compares a
+# store's schema with it before it rewrites the store (OD-518 U).
+set(
+  MANYFORGE_MANAGER_APPLY_JOURNAL_V25_SCHEMA
+  "${CMAKE_CURRENT_SOURCE_DIR}/resources/003_manager_apply_journal_v25.sql")
+set_property(
+  DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${MANYFORGE_MANAGER_APPLY_JOURNAL_V25_SCHEMA}")
+file(READ
+  "${MANYFORGE_MANAGER_APPLY_JOURNAL_V25_SCHEMA}"
+  MANYFORGE_MANAGER_APPLY_JOURNAL_V25_SCHEMA_SQL)
+string(
+  FIND
+  "${MANYFORGE_MANAGER_APPLY_JOURNAL_V25_SCHEMA_SQL}"
+  ")mf_majs\""
+  MANYFORGE_MANAGER_APPLY_JOURNAL_V25_SCHEMA_DELIMITER_COLLISION)
+if(NOT MANYFORGE_MANAGER_APPLY_JOURNAL_V25_SCHEMA_DELIMITER_COLLISION
+   EQUAL -1)
+  message(FATAL_ERROR
+    "manager Apply-journal v25 schema collides with its generated-header "
+    "raw-string delimiter")
+endif()
 configure_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/src/embedded_manager_apply_journal_schema.hpp.in"
   "${CMAKE_CURRENT_BINARY_DIR}/generated/embedded_manager_apply_journal_schema.hpp"
@@ -199,6 +236,7 @@ add_library(manyforge_component_manager
   src/manager_apply_fence_coordinator.cpp
   src/manager_apply_fence_release_coordinator.cpp
   src/manager_apply_journal.cpp
+  src/manager_apply_journal_v25_internal.cpp
   src/manager_liveness_rpc_internal.cpp
   src/manager_named_apply_coordinator.cpp
   src/manager_active_runtime_coordinator.cpp
@@ -234,10 +272,17 @@ target_link_libraries(manyforge_component_manager PRIVATE
   manyforge::deployment_admission
   manyforge::persistence
   manyforge::scene_value_codec
-  manyforge_core
+  # The typed error's canonical JSON (ReadExecutionError).
+  manyforge::link_schema_canonical
 )
 target_link_libraries(manyforge_component_manager PUBLIC
-  manyforge::deployment_verification_core)
+  manyforge::deployment_verification_core
+  # Its public headers carry the one typed error (core::ErrorDTO, the
+  # generated object API, OD-516 (3.2)).
+  manyforge_core
+  # Its internal headers include the generated readers (host channels); the
+  # object-API readers' folder comes first.
+  manyforge::link_schema_object_api)
 get_target_property(
   MANYFORGE_COMPONENT_MANAGER_DIRECT_LINKS
   manyforge_component_manager
@@ -372,6 +417,19 @@ if(BUILD_TESTING)
   gtest_discover_tests(test_manager_apply_journal
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
+  add_executable(test_manager_apply_journal_v25
+    test/test_manager_apply_journal_v25.cpp)
+  target_include_directories(test_manager_apply_journal_v25 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_compile_definitions(test_manager_apply_journal_v25 PRIVATE
+    MANYFORGE_MANAGER_APPLY_JOURNAL_V25_STORE="${CMAKE_CURRENT_SOURCE_DIR}/test/data/manager_apply_journal_v25_store.sql")
+  target_link_libraries(test_manager_apply_journal_v25 PRIVATE
+    manyforge_component_manager
+    GTest::gtest_main
+    SQLite::SQLite3)
+  gtest_discover_tests(test_manager_apply_journal_v25
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
   add_executable(test_manager_apply_fence_coordinator
     test/test_manager_apply_fence_coordinator.cpp)
   target_include_directories(test_manager_apply_fence_coordinator PRIVATE
@@ -495,6 +553,7 @@ if(BUILD_TESTING)
   # The read-only native-plan join uses the same sealed products as the
   # existing named coordinator tests, with no additional fixture generator.
   target_compile_definitions(test_manager_apply_journal PRIVATE
+    MANYFORGE_MANAGER_APPLY_JOURNAL_V25_STORE="${CMAKE_CURRENT_SOURCE_DIR}/test/data/manager_apply_journal_v25_store.sql"
     MANYFORGE_LITE6_STRUCTURAL_FIXTURE_ROOT="${_MANYFORGE_MANAGER_LITE6_FIXTURE}"
     MANYFORGE_LITE6_STRUCTURAL_SOURCE_ROOT="${_MANYFORGE_MANAGER_LITE6_SOURCE}")
   target_include_directories(test_manager_apply_journal PRIVATE

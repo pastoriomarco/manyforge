@@ -1,5 +1,6 @@
 #pragma once
 
+#include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/types/cell_graph.hpp>
 #include <manyforge_core/types/collision_rule.hpp>
 #include <manyforge_core/types/deployment_applicability.hpp>
@@ -7,6 +8,7 @@
 #include <manyforge_core/types/json_value.hpp>
 #include <manyforge_core/types/program_reference.hpp>
 #include <manyforge_core/types/robot_defaults.generated.hpp>
+#include <compare>
 #include <optional>
 #include <span>
 #include <string>
@@ -21,6 +23,10 @@ namespace manyforge::deployment {
 inline constexpr core::Duration kDefaultLifecycleBudgetNs =
     static_cast<core::Duration>(core::kDefaultLifecycleCommandTimeoutS * 1'000'000'000.0);
 
+/// The default lost-peer bound of an I/O device's acknowledged output service
+/// (`output_service_lost_after_s`, OD-214, OD-495 (7)).
+inline constexpr double kDefaultOutputServiceLostAfterS = 10.0;
+
 /// The provider manifests of the model-free components: I/O devices, pose
 /// sources and AI models.
 inline constexpr std::string_view kIoProviderManifestId =
@@ -29,6 +35,16 @@ inline constexpr std::string_view kPoseSourceProviderManifestId =
     "manyforge.provider.pose_source";
 inline constexpr std::string_view kAiModelProviderManifestId =
     "manyforge.provider.ai_model";
+
+/// A ros2_control GPIO output's read-back: the state interface that shows it (OD-495 (7)).
+struct IoGpioOutputState final {
+  std::string topic;
+  std::string group;
+  std::string interface_name;
+  double rate_hz{};
+  friend bool operator==(const IoGpioOutputState &, const IoGpioOutputState &) = default;
+  friend auto operator<=>(const IoGpioOutputState &, const IoGpioOutputState &) = default;
+};
 
 struct IoSignalProviderConfiguration final {
   std::string profile;
@@ -43,6 +59,8 @@ struct IoSignalProviderConfiguration final {
   std::optional<std::string> channel{};
   std::optional<std::string> group{};
   std::optional<std::string> interface_name{};
+  /// A `ros2_control_gpio` output's read-back (`state`); absent: none.
+  std::optional<IoGpioOutputState> state{};
   std::optional<core::SceneResourceId> target_scene_resource_id{};
   /// Robot observed by geometric contact.
   std::optional<core::ControllableComponentId> robot_component_id{};
@@ -77,11 +95,10 @@ struct IoSignalProviderConfiguration final {
 /// the adapter serving it validates it.
 [[nodiscard]] bool IsGenericIoProviderProfile(std::string_view profile) noexcept;
 
-/// An output whose provider acknowledges each write (`ros_set_bool` and every
-/// adapter profile but a robot controller's I/O bank, `component_adapter`, whose
-/// vendor family reports the write result itself); its device carries
-/// `output_source_ack_timeout_s`.
-[[nodiscard]] bool IsAcknowledgedIoOutputProfile(std::string_view profile) noexcept;
+/// An output answered per write by a ROS SetBool service: its device carries
+/// `output_service_lost_after_s`, the lost-peer bound of that answer
+/// (OD-495 (7), OD-497 (32) B5).
+[[nodiscard]] bool IsSetBoolIoOutputProfile(std::string_view profile) noexcept;
 
 /// Resolved from the owning retained runtime unit's typed configuration, never
 /// from a Program request. Addresses stay in this sealed configuration value.
@@ -91,6 +108,10 @@ struct RetainedIoSignalConfiguration final {
   core::ResourceRoleId resource_role_id;
   core::IoSignalDescriptorDTO descriptor;
   IoSignalProviderConfiguration provider;
+  /// An output's declared lag in seconds between a write and its effect
+  /// (OD-607 (2), `lag_s` >= 0, default 0); 0 for an input. Trigger firing
+  /// compensates it.
+  double lag_s{0.0};
 };
 
 /// One exact direct Program-signal match. The retained configuration pointer
@@ -113,13 +134,22 @@ struct RetainedIoProviderDeviceConfiguration final {
   core::RuntimeUnitId runtime_unit_id;
   core::ControllableComponentId controllable_component_id;
   core::Duration lifecycle_command_timeout_ns;
-  /// Required after normalization for acknowledged ROS service outputs.
-  /// Mock outputs have immediate synthetic acceptance and no deadline budget.
-  std::optional<core::Duration> output_source_ack_timeout_ns{};
+  /// The lost-peer bound of the device's SetBool output services (OD-214,
+  /// OD-495 (7)): a sent call unanswered this long means the server is lost
+  /// and the write ends unknown. Required after normalization for a device
+  /// with `ros_set_bool` outputs (default 10 s); absent otherwise.
+  std::optional<core::Duration> output_service_lost_after_ns{};
   /// Set on a robot controller's I/O member (its owner's component id
   /// and its member role); absent otherwise.
   std::optional<std::string> owner_component_id{};
   std::optional<std::string> member_role{};
+  /// The device settings of its Deployment row (`send_period_factor`,
+  /// `anomaly_reactions`; OD-494 (9)), checked by its adapter family.
+  std::optional<content_identity::CanonicalValue> device_settings{};
+  /// Mock and Isaac, a model-form device with a real lane: the model's
+  /// `lanes.real` row (without `input_maximum_age_ms`); its Mock outputs
+  /// send at the period the real device's family declares for it.
+  std::optional<content_identity::CanonicalValue> real_lane_row{};
 };
 
 /// Applies the default component lifecycle budget (10 s,

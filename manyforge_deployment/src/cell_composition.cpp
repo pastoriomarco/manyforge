@@ -21,6 +21,7 @@
 #include <manyforge_core/types/typed_error.hpp>
 
 #include "mf1_name_internal.hpp"
+#include <manyforge_deployment/cell_static_frames.hpp>
 #include "mf2_joint_name_internal.hpp"
 #include "planning_resource_map_internal.hpp"
 #include <manyforge_core/types/typed_error.hpp>
@@ -46,15 +47,44 @@ using detail::StructuralPlacementSource;
 using detail::StructuralResourceResolution;
 using detail::StructurallyQualifiedCellGraph;
 
-[[noreturn]] void fail(std::string message) {
-  throw CellCompositionError(std::move(message));
+[[noreturn]] void fail(std::string_view path,
+                       const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
+}
+
+/// `parent[key]`: a row named by its ID.
+[[nodiscard]] std::string keyed(std::string_view parent, std::string_view key) {
+  return std::string(parent) + "[" + std::string(key) + "]";
+}
+
+[[nodiscard]] std::string member(std::string_view parent,
+                                 std::string_view name) {
+  return std::string(parent) + "." + std::string(name);
+}
+
+/// A graph model occurrence and a closure model asset, named by their IDs.
+[[nodiscard]] std::string model_path(const core::ModelInstanceId& id) {
+  return keyed("$.model_instances", id.value());
+}
+
+[[nodiscard]] std::string asset_path(const core::ModelAssetId& id) {
+  return keyed("model_assets", id.value());
+}
+
+/// A row of the composed cell (the compiler's output tables).
+[[nodiscard]] std::string composed(std::string_view table) {
+  return member("cell_composition", table);
+}
+
+[[nodiscard]] std::string composed(std::string_view table,
+                                   std::string_view key) {
+  return keyed(composed(table), key);
 }
 
 void require_room(std::size_t current, std::size_t added,
                   std::size_t maximum, std::string_view family) {
   if (added > maximum || current > maximum - added) {
-    fail("cell composition " + std::string(family) +
-         " exceeds its aggregate bound");
+    fail(composed(family), core::ProblemKind::too_large);
   }
 }
 
@@ -89,14 +119,17 @@ struct PlanningResourceRegistry final {
       }
       require_room(result.rewrites.size(), 1U,
                    core::kMaxModelAssetCollectionItems,
-                   "planning resource rewrite table");
+                   "planning_resource_rewrites");
       const std::string compiled =
           detail::compiled_planning_resource_uri(
               value.model_asset_id, value.model_revision,
               artifact.logical_uri);
       if (!resource_uris.emplace(artifact.logical_uri, compiled).second ||
           !compiled_uris.insert(compiled).second) {
-        fail("compiled planning resource URI collision");
+        fail(keyed(member(asset_path(value.model_asset_id),
+                          "expanded_source.artifacts"),
+                   artifact.logical_uri),
+             core::ProblemKind::duplicate);
       }
       result.rewrites.push_back(
           {value.model_asset_id,
@@ -125,8 +158,9 @@ void rewrite_resource_uri(std::string& logical_uri,
                           const ResourceUriMap& resource_uris) {
   const auto found = resource_uris.find(logical_uri);
   if (found == resource_uris.end()) {
-    fail("flattened URDF references a resource outside the exact "
-         "compiler-owned planning map");
+    // The URDF references a resource outside the planning resource map.
+    fail(composed("planning_resource_rewrites", logical_uri),
+         core::ProblemKind::unknown_reference);
   }
   logical_uri = found->second;
 }
@@ -162,7 +196,7 @@ void rewrite_geometry_resources(UrdfGeometryIr& geometry,
     case OccurrenceSymbolKind::kSrdfEndEffector:
       return "eef";
   }
-  fail("cell composition encountered an unknown source symbol kind");
+  fail(composed("symbols"), core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] SymbolTuple symbol_tuple(const OccurrenceSymbolKey& key) {
@@ -193,11 +227,12 @@ class SymbolRegistry final {
         existing != forward_.end()) {
       return existing->second;
     }
-    require_room(forward_.size(), 1U, kMaxCompositionSymbols, "symbol table");
+    require_room(forward_.size(), 1U, kMaxCompositionSymbols, "symbols");
     const auto tag = symbol_tag(kind);
     if ((kind == OccurrenceSymbolKind::kJoint) !=
         joint_parent_local_rank.has_value()) {
-      fail("internal occurrence joint rank does not match its symbol kind");
+      fail(composed("symbols", key.source_name),
+           core::ProblemKind::invalid_value);
     }
     const auto fields =
         std::vector<std::pair<std::string_view, std::string_view>>{
@@ -215,7 +250,7 @@ class SymbolRegistry final {
             : detail::make_mf1_generated_name(tag, fields);
     if (!all_names_.insert(compiled).second ||
         !reverse_.emplace(compiled, key).second) {
-      fail("generated occurrence-name collision for '" + compiled + "'");
+      fail(composed("symbols", compiled), core::ProblemKind::duplicate);
     }
     forward_.emplace(tuple, compiled);
     rewrites_.push_back({std::move(key), compiled});
@@ -231,7 +266,7 @@ class SymbolRegistry final {
                           std::string(scope), std::string(source)};
     const auto found = forward_.find(key);
     if (found == forward_.end()) {
-      fail("internal occurrence rewrite is missing a source symbol");
+      fail(composed("symbols", source), core::ProblemKind::missing);
     }
     return found->second;
   }
@@ -274,8 +309,7 @@ class SymbolRegistry final {
 void checked_add(std::uint64_t& value, std::uint64_t added,
                  std::string_view family) {
   if (value > std::numeric_limits<std::uint64_t>::max() - added) {
-    fail("cell composition " + std::string(family) +
-         " overflows its checked aggregate");
+    fail(composed(family), core::ProblemKind::too_large);
   }
   value += added;
 }
@@ -284,8 +318,7 @@ void checked_add_scaled(std::uint64_t& value, std::uint64_t count,
                         std::uint64_t scale, std::string_view family) {
   if (count != 0U &&
       scale > std::numeric_limits<std::uint64_t>::max() / count) {
-    fail("cell composition " + std::string(family) +
-         " overflows its checked aggregate");
+    fail(composed(family), core::ProblemKind::too_large);
   }
   checked_add(value, count * scale, family);
 }
@@ -306,39 +339,40 @@ struct CompositionPreflight final {
   for (const auto& model : structure.model_instances()) {
     const auto asset = assets.find(asset_key(model));
     if (asset == assets.end()) {
-      fail("composition preflight lost a source-verified asset");
+      fail(member(model_path(model.model_instance_id), "model_asset_id"),
+           core::ProblemKind::unknown_reference);
     }
     const auto& source = asset->second->source_ir();
     std::uint64_t symbols = 2U;  // model occurrence and source robot
     std::uint64_t references = 0U;
     checked_add(symbols, source.urdf().materials.size(),
-                "symbol preflight");
-    checked_add(symbols, source.urdf().links.size(), "symbol preflight");
-    checked_add(symbols, source.urdf().joints.size(), "symbol preflight");
+                "symbols");
+    checked_add(symbols, source.urdf().links.size(), "symbols");
+    checked_add(symbols, source.urdf().joints.size(), "symbols");
     for (const auto& link : source.urdf().links) {
       for (const auto& visual : link.visuals) {
         if (visual.name.has_value()) {
-          checked_add(symbols, 1U, "symbol preflight");
+          checked_add(symbols, 1U, "symbols");
         }
         if (visual.material.has_value() &&
             visual.material->name.has_value() &&
             !visual.material->resolved_reference.has_value()) {
-          checked_add(symbols, 1U, "symbol preflight");
+          checked_add(symbols, 1U, "symbols");
         }
         if (visual.material.has_value() &&
             visual.material->resolved_reference.has_value()) {
-          checked_add(references, 1U, "reference preflight");
+          checked_add(references, 1U, "references");
         }
       }
       for (const auto& collision : link.collisions) {
         if (collision.name.has_value()) {
-          checked_add(symbols, 1U, "symbol preflight");
+          checked_add(symbols, 1U, "symbols");
         }
       }
     }
     for (const auto& joint : source.urdf().joints) {
       checked_add(references, joint.mimic.has_value() ? 3U : 2U,
-                  "reference preflight");
+                  "references");
     }
 
     std::uint64_t flattened_rows =
@@ -346,82 +380,90 @@ struct CompositionPreflight final {
         source.urdf().joints.size();
     if (source.srdf().has_value()) {
       const auto& srdf = *source.srdf();
-      checked_add(symbols, srdf.groups.size(), "symbol preflight");
-      checked_add(symbols, srdf.group_states.size(), "symbol preflight");
-      checked_add(symbols, srdf.end_effectors.size(), "symbol preflight");
+      checked_add(symbols, srdf.groups.size(), "symbols");
+      checked_add(symbols, srdf.group_states.size(), "symbols");
+      checked_add(symbols, srdf.end_effectors.size(), "symbols");
       checked_add(flattened_rows, srdf.groups.size(),
-                  "flattened-row preflight");
+                  "flattened_rows");
       checked_add(flattened_rows, srdf.group_states.size(),
-                  "flattened-row preflight");
+                  "flattened_rows");
       checked_add(flattened_rows, srdf.end_effectors.size(),
-                  "flattened-row preflight");
+                  "flattened_rows");
       checked_add(flattened_rows, srdf.passive_joint_names.size(),
-                  "flattened-row preflight");
+                  "flattened_rows");
       checked_add(flattened_rows, srdf.disabled_collisions.size(),
-                  "flattened-row preflight");
+                  "flattened_rows");
       for (const auto& group : srdf.groups) {
         for (const auto& member : group.members) {
           checked_add(
               references,
               std::holds_alternative<SrdfChainGroupMemberIr>(member) ? 2U
                                                                     : 1U,
-              "reference preflight");
+              "references");
         }
       }
       for (const auto& state : srdf.group_states) {
         checked_add(references, 1U + state.joints.size(),
-                    "reference preflight");
+                    "references");
       }
       for (const auto& eef : srdf.end_effectors) {
         checked_add(references,
                     eef.parent_group_name.has_value() ? 3U : 2U,
-                    "reference preflight");
+                    "references");
       }
       checked_add(references, srdf.passive_joint_names.size(),
-                  "reference preflight");
+                  "references");
       checked_add_scaled(references, srdf.disabled_collisions.size(), 2U,
-                         "reference preflight");
+                         "references");
     }
-    checked_add(result.symbols, symbols, "symbol preflight");
-    checked_add(result.references, references, "reference preflight");
+    checked_add(result.symbols, symbols, "symbols");
+    checked_add(result.references, references, "references");
     checked_add(result.flattened_rows, flattened_rows,
-                "flattened-row preflight");
+                "flattened_rows");
     checked_add(result.coordinates, source.urdf().joints.size(),
-                "coordinate preflight");
+                "coordinates");
     checked_add(
         result.portable_frames,
         asset->second->value().frame_role_bindings.size(),
-        "portable-frame preflight");
+        "portable_frames");
     const auto urdf_bytes = emit_canonical_urdf(source).size();
     checked_add(result.estimated_flattened_bytes, urdf_bytes,
-                "flattened-byte preflight");
+                "flattened_xml_bytes");
     if (const auto srdf_bytes = emit_canonical_srdf(source);
         srdf_bytes.has_value()) {
       checked_add(result.estimated_flattened_bytes, srdf_bytes->size(),
-                  "flattened-byte preflight");
+                  "flattened_xml_bytes");
     }
     // An mf2 joint name is at most 81 bytes today. Ninety-six is a deliberate
     // version-local conservative allowance for XML quoting and separators.
     checked_add_scaled(result.estimated_flattened_bytes, symbols, 96U,
-                       "flattened-byte preflight");
+                       "flattened_xml_bytes");
     checked_add_scaled(result.estimated_flattened_bytes, references, 96U,
-                       "flattened-byte preflight");
+                       "flattened_xml_bytes");
   }
   checked_add(result.flattened_rows, structure.model_instances().size(),
-              "flattened-row preflight");
+              "flattened_rows");
   checked_add_scaled(result.estimated_flattened_bytes,
                      structure.model_instances().size(), 1024U,
-                     "flattened-byte preflight");
-  if (result.symbols > kMaxCompositionSymbols ||
-      result.references > kMaxCompositionReferences ||
-      result.flattened_rows > kMaxCompositionSymbols ||
-      result.coordinates > kMaxCompositionSymbols ||
-      result.portable_frames > kMaxCompositionFrameResolutions) {
-    fail("cell composition preflight exceeds a retained row bound");
+                     "flattened_xml_bytes");
+  if (result.symbols > kMaxCompositionSymbols) {
+    fail(composed("symbols"), core::ProblemKind::too_large);
+  }
+  if (result.references > kMaxCompositionReferences) {
+    fail(composed("references"), core::ProblemKind::too_large);
+  }
+  if (result.flattened_rows > kMaxCompositionSymbols) {
+    fail(composed("flattened_rows"), core::ProblemKind::too_large);
+  }
+  if (result.coordinates > kMaxCompositionSymbols) {
+    fail(composed("coordinates"), core::ProblemKind::too_large);
+  }
+  if (result.portable_frames > kMaxCompositionFrameResolutions) {
+    fail(composed("portable_frames"), core::ProblemKind::too_large);
   }
   if (result.estimated_flattened_bytes >
       kMaxCompositionFlattenedXmlBytes) {
-    fail("cell composition preflight exceeds the flattened XML byte bound");
+    fail(composed("flattened_xml_bytes"), core::ProblemKind::too_large);
   }
   return result;
 }
@@ -444,7 +486,8 @@ void register_source_symbols(const StructuralModelInstanceResolution& model,
                     urdf.robot_name);
   for (const auto& material : urdf.materials) {
     if (!material.name.has_value()) {
-      fail("source-qualified top-level material lost its required name");
+      fail(member(asset_path(model.model_asset_id), "urdf.materials"),
+           core::ProblemKind::missing);
     }
     (void)symbols.add(model, OccurrenceSymbolKind::kMaterial, {},
                       *material.name);
@@ -483,13 +526,18 @@ void register_source_symbols(const StructuralModelInstanceResolution& model,
       joint_ranks.emplace(std::move(name), rank);
     }
   } catch (const detail::Mf2JointOrderingError& error) {
-    fail("cell composition cannot generate dependency-ordered joint names: " +
-         std::string(error.what()));
+    // The occurrence's joints have no dependency order; the ordering's own
+    // text (an unconverted text class) rides along.
+    throw core::ProblemError(
+        member(asset_path(model.model_asset_id), "urdf.joints"),
+        core::ProblemKind::graph_shape, error.what());
   }
   for (const auto& joint : urdf.joints) {
     const auto rank = joint_ranks.find(joint.name);
     if (rank == joint_ranks.end()) {
-      fail("internal mf2 joint ordering omitted a source joint");
+      fail(keyed(member(asset_path(model.model_asset_id), "urdf.joints"),
+                 joint.name),
+           core::ProblemKind::missing);
     }
     (void)symbols.add(model, OccurrenceSymbolKind::kJoint, {}, joint.name,
                       rank->second);
@@ -518,7 +566,7 @@ void add_reference(
     std::string owner_source_name, std::size_t ordinal,
     OccurrenceSymbolKey source_target, const std::string& compiled_target) {
   require_room(references.size(), 1U, kMaxCompositionReferences,
-               "reference table");
+               "references");
   references.push_back(
       {model_instance_id, kind, std::move(owner_scope_name),
        std::move(owner_source_name), ordinal, std::move(source_target),
@@ -899,7 +947,7 @@ void add_reference(
     case UrdfCoordinateKind::kFloating:
       return CompositionCoordinateUnit::kFloatingMetersRadians;
   }
-  fail("cell composition encountered an unknown coordinate kind");
+  fail(composed("coordinates"), core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] UrdfOriginIr origin_from_pose(
@@ -998,7 +1046,8 @@ struct MimicProjection final {
 };
 
 [[nodiscard]] std::map<std::string, MimicProjection, std::less<>>
-build_mimic_projections(const UrdfDocumentIr& source) {
+build_mimic_projections(const UrdfDocumentIr& source,
+                        std::string_view joints_path) {
   std::map<std::string, const UrdfJointIr*, std::less<>> joints;
   for (const auto& joint : source.joints) {
     joints.emplace(joint.name, &joint);
@@ -1014,14 +1063,14 @@ build_mimic_projections(const UrdfDocumentIr& source) {
     while (!result.contains(current->name) &&
            current->mimic.has_value()) {
       if (!path.insert(current->name).second) {
-        fail("source-qualified mimic relation became cyclic during "
-             "composition");
+        fail(member(keyed(joints_path, current->name), "mimic"),
+             core::ProblemKind::graph_shape);
       }
       unresolved.push_back(current);
       const auto found = joints.find(current->mimic->joint_name);
       if (found == joints.end()) {
-        fail("source-qualified mimic relation lost its referent during "
-             "composition");
+        fail(member(keyed(joints_path, current->name), "mimic.joint_name"),
+             core::ProblemKind::unknown_reference);
       }
       current = found->second;
     }
@@ -1038,7 +1087,8 @@ build_mimic_projections(const UrdfDocumentIr& source) {
       const double offset =
           mimic.multiplier * target.offset + mimic.offset;
       if (!std::isfinite(multiplier) || !std::isfinite(offset)) {
-        fail("transitive mimic transform is not finite");
+        fail(member(keyed(joints_path, selected->name), "mimic"),
+             core::ProblemKind::not_finite);
       }
       result.emplace(
           selected->name,
@@ -1052,17 +1102,18 @@ build_mimic_projections(const UrdfDocumentIr& source) {
 [[nodiscard]] const StructuralComponentResolution& require_component(
     const std::map<std::string, const StructuralComponentResolution*,
                    std::less<>>& components,
-    const core::ControllableComponentId& component_id) {
+    const core::ControllableComponentId& component_id, std::string_view path) {
   const auto found = components.find(component_id.value());
   if (found == components.end()) {
-    fail("control binding selects a missing structurally qualified component");
+    fail(member(path, "controllable_component_id"),
+         core::ProblemKind::unknown_reference);
   }
   return *found->second;
 }
 
 [[nodiscard]] const StructuralCommandTargetResolution& require_target(
     const StructuralComponentResolution& component,
-    const core::CommandTargetId& target_id) {
+    const core::CommandTargetId& target_id, std::string_view path) {
   const auto found = std::lower_bound(
       component.command_targets.begin(), component.command_targets.end(),
       target_id,
@@ -1072,8 +1123,8 @@ build_mimic_projections(const UrdfDocumentIr& source) {
       });
   if (found == component.command_targets.end() ||
       found->command_target_id != target_id) {
-    fail("control binding selects a missing structurally qualified command "
-         "target");
+    fail(member(path, "command_target_id"),
+         core::ProblemKind::unknown_reference);
   }
   return *found;
 }
@@ -1092,7 +1143,8 @@ build_mimic_projections(const UrdfDocumentIr& source) {
     const core::ModelInstanceId& model_id) {
   const auto found = models.find(model_id.value());
   if (found == models.end()) {
-    fail("internal composition lost a structurally qualified model");
+    fail(keyed("$.model_instances", model_id.value()),
+         core::ProblemKind::unknown_reference);
   }
   return *found->second;
 }
@@ -1102,7 +1154,8 @@ build_mimic_projections(const UrdfDocumentIr& source) {
     const StructuralModelInstanceResolution& model) {
   const auto found = assets.find(asset_key(model));
   if (found == assets.end()) {
-    fail("internal composition lost a source-verified model asset");
+    fail(member(model_path(model.model_instance_id), "model_asset_id"),
+         core::ProblemKind::unknown_reference);
   }
   return *found->second;
 }
@@ -1133,9 +1186,9 @@ build_control_binding_maps(
   for (const auto& [model_id, model] : models) {
     mimic_by_model.emplace(
         model_id,
-        build_mimic_projections(require_asset(assets, *model)
-                                    .source_ir()
-                                    .urdf()));
+        build_mimic_projections(
+            require_asset(assets, *model).source_ir().urdf(),
+            member(asset_path(model->model_asset_id), "urdf.joints")));
   }
 
   std::vector<const core::ControlBindingDTO*> bindings;
@@ -1156,9 +1209,16 @@ build_control_binding_maps(
            std::less<>>
       coordinates_by_resource_id;
   for (const auto* binding : bindings) {
-    const auto& component =
-        require_component(components, binding->controllable_component_id);
-    const auto& target = require_target(component, binding->command_target_id);
+    const auto binding_path =
+        keyed("$.control_bindings", binding->control_binding_id.value());
+    const auto rows_path = member(binding_path, "resource_bindings");
+    const auto row_path = [&rows_path](std::size_t index) {
+      return rows_path + "[" + std::to_string(index) + "]";
+    };
+    const auto& component = require_component(
+        components, binding->controllable_component_id, binding_path);
+    const auto& target =
+        require_target(component, binding->command_target_id, binding_path);
 
     CompositionControlBindingCoordinateMap map{
         binding->control_binding_id, binding->controllable_component_id,
@@ -1179,17 +1239,22 @@ build_control_binding_maps(
       }
       const auto group_size = binding_cursor - group_begin;
       if (group_size == 0U) {
-        fail("control binding '" + binding->control_binding_id.value() +
-             "' resource roles are missing, extra, or reordered");
+        // The target's next resource role is missing here, or the rows are
+        // extra or reordered.
+        if (group_begin == binding->resource_bindings.size()) {
+          fail(rows_path, core::ProblemKind::missing);
+        }
+        fail(member(row_path(group_begin), "resource_role_id"),
+             core::ProblemKind::mismatch);
       }
       if (const auto* model_resource =
               std::get_if<StructuralModelResourceResolution>(
                   &target.resources[resource_index]);
           model_resource != nullptr) {
         if (group_size != model_resource->source_joint_names.size()) {
-          fail("control binding '" + binding->control_binding_id.value() +
-               "' resource group cardinality does not match the exact "
-               "source-coordinate order");
+          // The role's rows do not match its exact source-coordinate count.
+          fail(member(row_path(group_begin), "resource_role_id"),
+               core::ProblemKind::cardinality);
         }
         const auto& model = require_model(models, model_resource->model
                                                       .model_instance_id);
@@ -1205,22 +1270,26 @@ build_control_binding_maps(
               model_resource->source_joint_names[coordinate_slot];
           const auto coordinate = coordinate_index.find(
               {model.model_instance_id.value(), joint_name});
+          // The row binds the target resource's source coordinate
+          // `joint_name` of the model occurrence.
+          const auto bound_row = row_path(group_begin + coordinate_slot);
           if (coordinate == coordinate_index.end()) {
-            fail("target resource selects a missing model coordinate");
+            fail(bound_row, core::ProblemKind::unknown_reference);
           }
           if (coordinate->second->coordinate_kind ==
               UrdfCoordinateKind::kNone) {
-            fail("target resource attempts to bind a fixed model coordinate");
+            // A fixed model coordinate.
+            fail(bound_row, core::ProblemKind::not_allowed);
           }
           const auto mimic_row = mimic.find(joint_name);
           if (mimic_row == mimic.end() || mimic_row->second.derived) {
-            fail("target resource must bind an independent source coordinate, "
-                 "not a mimic coordinate");
+            // A mimic coordinate, not an independent source coordinate.
+            fail(bound_row, core::ProblemKind::not_allowed);
           }
           if (!selected_coordinates
                    .emplace(model.model_instance_id.value(), joint_name)
                    .second) {
-            fail("two target resources bind the same model coordinate");
+            fail(bound_row, core::ProblemKind::duplicate);
           }
           direct_rows.emplace(joint_name,
                               output_group_begin + coordinate_slot);
@@ -1230,7 +1299,7 @@ build_control_binding_maps(
               {expected_role, graph_resource.resource_id, {}, std::nullopt});
           require_room(projection_count, 1U,
                        kMaxCompositionCoordinateProjections,
-                       "coordinate projection");
+                       "coordinate_projections");
           ++projection_count;
           map.resources.back().coordinates.push_back(
               {model.model_instance_id,
@@ -1246,7 +1315,9 @@ build_control_binding_maps(
         for (const auto& source_joint : source.joints) {
           const auto projection = mimic.find(source_joint.name);
           if (projection == mimic.end()) {
-            fail("internal composition lost a model mimic projection");
+            fail(keyed(member(asset_path(model.model_asset_id), "urdf.joints"),
+                       source_joint.name),
+                 core::ProblemKind::missing);
           }
           if (!projection->second.derived) {
             continue;
@@ -1259,11 +1330,12 @@ build_control_binding_maps(
           const auto coordinate = coordinate_index.find(
               {model.model_instance_id.value(), source_joint.name});
           if (coordinate == coordinate_index.end()) {
-            fail("internal composition lost a model coordinate");
+            fail(composed("coordinates", source_joint.name),
+                 core::ProblemKind::missing);
           }
           require_room(projection_count, 1U,
                        kMaxCompositionCoordinateProjections,
-                       "coordinate projection");
+                       "coordinate_projections");
           ++projection_count;
           map.resources[direct_row->second].coordinates.push_back(
               {model.model_instance_id,
@@ -1290,21 +1362,25 @@ build_control_binding_maps(
       }
     }
     if (binding_cursor != binding->resource_bindings.size()) {
-      fail("control binding '" + binding->control_binding_id.value() +
-           "' resource roles are missing, extra, or noncontiguous");
+      // Rows beyond the target's resource roles: extra or noncontiguous.
+      fail(member(row_path(binding_cursor), "resource_role_id"),
+           core::ProblemKind::not_allowed);
     }
     std::set<std::string, std::less<>> binding_resource_ids;
-    for (const auto& resource : map.resources) {
+    // One output resource per binding row, in row order.
+    for (std::size_t index = 0U; index < map.resources.size(); ++index) {
+      const auto& resource = map.resources[index];
       if (!binding_resource_ids.insert(resource.resource_id.value()).second) {
-        fail("control binding '" + binding->control_binding_id.value() +
-             "' contains a duplicate ResourceId");
+        fail(member(row_path(index), "resource_id"),
+             core::ProblemKind::duplicate);
       }
       const auto [existing, inserted] = coordinates_by_resource_id.emplace(
           resource.resource_id.value(), resource.coordinates);
       if (!inserted && existing->second != resource.coordinates) {
-        fail("ResourceId '" + resource.resource_id.value() +
-             "' maps to conflicting model coordinates across control "
-             "bindings");
+        // The ResourceId maps to other model coordinates in another
+        // control binding.
+        fail(member(row_path(index), "resource_id"),
+             core::ProblemKind::mismatch);
       }
     }
     result.push_back(std::move(map));
@@ -1336,7 +1412,9 @@ build_control_binding_maps(
       if (!expanded_group_index
                .emplace(std::pair{model_id, group.group_name}, &group)
                .second) {
-        fail("source-qualified expanded SRDF group identity is duplicated");
+        fail(keyed(member(asset_path(model->model_asset_id), "srdf.groups"),
+                   group.group_name),
+             core::ProblemKind::duplicate);
       }
     }
   }
@@ -1344,39 +1422,41 @@ build_control_binding_maps(
   std::uint64_t target_projection_rows = 0U;
   for (const auto& component : structure.components()) {
     for (const auto& target : component.command_targets) {
-      checked_add(target_count, 1U, "target preflight");
-      checked_add(target_projection_rows, 1U, "target preflight");
+      checked_add(target_count, 1U, "target_projection_rows");
+      checked_add(target_projection_rows, 1U, "target_projection_rows");
       checked_add(target_projection_rows, target.frames.size(),
-                  "target preflight");
+                  "target_projection_rows");
       for (const auto& group : target.model_groups) {
         const auto expanded = expanded_group_index.find(
             {group.model.model_instance_id.value(),
              group.source_group_name});
         if (expanded == expanded_group_index.end()) {
-          fail("target preflight lost a source-qualified expanded SRDF "
-               "group");
+          fail(keyed(member(asset_path(group.model.model_asset_id),
+                            "srdf.groups"),
+                     group.source_group_name),
+               core::ProblemKind::unknown_reference);
         }
-        checked_add(target_projection_rows, 1U, "target preflight");
+        checked_add(target_projection_rows, 1U, "target_projection_rows");
         checked_add(target_projection_rows,
                     expanded->second->links.size(),
-                    "target preflight");
+                    "target_projection_rows");
         checked_add(target_projection_rows,
                     expanded->second->joints.size(),
-                    "target preflight");
+                    "target_projection_rows");
       }
       for (const auto& body : target.collision_bodies) {
-        checked_add(target_projection_rows, 1U, "target preflight");
+        checked_add(target_projection_rows, 1U, "target_projection_rows");
         checked_add(target_projection_rows,
                     body.source_link_names.size(),
-                    "target preflight");
+                    "target_projection_rows");
       }
     }
   }
-  if (target_count > kMaxCompositionTargetProjectionRows ||
-      target_projection_rows >
-          kMaxCompositionTargetProjectionRows) {
-    fail("cell composition target preflight exceeds its retained row "
-         "bound");
+  if (target_count > kMaxCompositionTargetProjectionRows) {
+    fail(composed("targets"), core::ProblemKind::too_large);
+  }
+  if (target_projection_rows > kMaxCompositionTargetProjectionRows) {
+    fail(composed("target_projection_rows"), core::ProblemKind::too_large);
   }
   std::vector<CompositionTargetResolution> result;
   result.reserve(static_cast<std::size_t>(target_count));
@@ -1385,7 +1465,7 @@ build_control_binding_maps(
     for (const auto& target : component.command_targets) {
       require_room(retained_semantic_rows, 1U,
                    kMaxCompositionTargetProjectionRows,
-                   "target semantic projection");
+                   "target_semantic_rows");
       ++retained_semantic_rows;
       CompositionTargetResolution resolved{
           component.controllable_component_id, target.command_target_id,
@@ -1396,15 +1476,16 @@ build_control_binding_maps(
         const auto expanded_found = expanded_group_index.find(
             {model.model_instance_id.value(), group.source_group_name});
         if (expanded_found == expanded_group_index.end()) {
-          fail("internal composition lost a source-qualified expanded SRDF "
-               "group");
+          fail(keyed(member(asset_path(model.model_asset_id), "srdf.groups"),
+                     group.source_group_name),
+               core::ProblemKind::unknown_reference);
         }
         const auto& expanded = *expanded_found->second;
         require_room(retained_semantic_rows,
                      1U + expanded.links.size() +
                          expanded.joints.size(),
                      kMaxCompositionTargetProjectionRows,
-                     "target semantic projection");
+                     "target_semantic_rows");
         retained_semantic_rows +=
             1U + expanded.links.size() + expanded.joints.size();
         CompositionTargetGroupResolution target_group{
@@ -1435,14 +1516,17 @@ build_control_binding_maps(
       for (const auto& frame : target.frames) {
         require_room(retained_semantic_rows, 1U,
                      kMaxCompositionTargetProjectionRows,
-                     "target semantic projection");
+                     "target_semantic_rows");
         ++retained_semantic_rows;
         const auto key = std::tuple{
             frame.source.model.model_instance_id.value(),
             frame.source.frame_role_id.value()};
         const auto found = frame_index.find(key);
         if (found == frame_index.end()) {
-          fail("internal composition lost a portable target frame");
+          fail(keyed(member(asset_path(frame.source.model.model_asset_id),
+                            "frame_role_bindings"),
+                     frame.source.frame_role_id.value()),
+               core::ProblemKind::unknown_reference);
         }
         resolved.frames.push_back({frame.frame_role_id, found->second});
       }
@@ -1457,15 +1541,13 @@ build_control_binding_maps(
                   return existing.frame_role_id == custom.frame_role_id;
                 });
             if (duplicate) {
-              fail("custom_tcp_name_collision: custom TCP '" +
-                   custom.frame_role_id.value() + "' of component '" +
-                   component.controllable_component_id.value() +
-                   "' collides with a frame role of target '" +
-                   target.command_target_id.value() + "'");
+              // A custom TCP named like a frame role of the target.
+              throw core::TypedError(
+                  core::MakeError("custom_tcp_name_collision"));
             }
             require_room(retained_semantic_rows, 1U,
                          kMaxCompositionTargetProjectionRows,
-                         "target semantic projection");
+                         "target_semantic_rows");
             ++retained_semantic_rows;
             resolved.frames.push_back(
                 {custom.frame_role_id,
@@ -1483,7 +1565,7 @@ build_control_binding_maps(
         require_room(retained_semantic_rows,
                      1U + body.source_link_names.size(),
                      kMaxCompositionTargetProjectionRows,
-                     "target semantic projection");
+                     "target_semantic_rows");
         retained_semantic_rows +=
             1U + body.source_link_names.size();
         CompositionTargetCollisionResolution collision{
@@ -1524,7 +1606,9 @@ build_control_binding_maps(
              .emplace(connection.compiled_child_link_name,
                       CompositionFixedPathSegment{index})
              .second) {
-      fail("flattened cell assigns more than one parent to a link");
+      // More than one parent for this link.
+      fail(composed("flattened_urdf.links", connection.compiled_child_link_name),
+           core::ProblemKind::ambiguous_reference);
     }
   }
 
@@ -1547,7 +1631,8 @@ build_control_binding_maps(
                        coordinate->source_joint_name, joint.name,
                        joint.parent_link_name, joint.child_link_name})
                .second) {
-        fail("flattened cell assigns more than one parent to a link");
+        fail(composed("flattened_urdf.links", joint.child_link_name),
+             core::ProblemKind::ambiguous_reference);
       }
     }
   }
@@ -1557,7 +1642,8 @@ build_control_binding_maps(
     link_names.insert(link.name);
   }
   if (!link_names.contains(cell_frame.compiled_frame_name)) {
-    fail("flattened cell lost its semantic cell frame");
+    fail(composed("flattened_urdf.links", cell_frame.compiled_frame_name),
+         core::ProblemKind::missing);
   }
 
   auto parent_link = [&](const Segment& segment) {
@@ -1579,7 +1665,8 @@ build_control_binding_maps(
   // linear graph work. Do not materialize a root path for every unexported
   // link: a deep chain would otherwise create quadratic validation work.
   if (parent_segments.size() + 1U != link_names.size()) {
-    fail("flattened cell link-parent cardinality is not a tree");
+    // Not one parent per link besides the cell frame: not a tree.
+    fail(composed("flattened_urdf.links"), core::ProblemKind::graph_shape);
   }
   enum class Visit : std::uint8_t { kUnseen = 0, kVisiting, kDone };
   std::map<std::string, Visit, std::less<>> visit;
@@ -1592,18 +1679,22 @@ build_control_binding_maps(
     std::string current = link;
     while (visit[current] != Visit::kDone) {
       if (visit[current] == Visit::kVisiting) {
-        fail("flattened cell contains a parent cycle");
+        fail(composed("flattened_urdf.links", current),
+             core::ProblemKind::graph_shape);
       }
       visit[current] = Visit::kVisiting;
       chain.push_back(current);
       const auto segment = parent_segments.find(current);
       if (segment == parent_segments.end()) {
-        fail("flattened cell contains a link disconnected from the cell "
-             "frame");
+        // Disconnected from the cell frame.
+        fail(composed("flattened_urdf.links", current),
+             core::ProblemKind::graph_shape);
       }
       current = parent_link(segment->second);
       if (!link_names.contains(current)) {
-        fail("flattened cell joint references an absent parent link");
+        // A joint names this absent parent link.
+        fail(composed("flattened_urdf.links", current),
+             core::ProblemKind::missing);
       }
     }
     for (const auto& visited_link : chain) {
@@ -1616,11 +1707,11 @@ build_control_binding_maps(
     while (terminal != cell_frame.compiled_frame_name) {
       const auto segment = parent_segments.find(terminal);
       if (segment == parent_segments.end()) {
-        fail("flattened cell contains a link disconnected from the cell "
-             "frame");
+        fail(composed("flattened_urdf.links", terminal),
+             core::ProblemKind::graph_shape);
       }
       if (reversed.size() >= remaining_budget) {
-        fail("cell composition frame path exceeds its aggregate bound");
+        fail(composed("frame_path_segments"), core::ProblemKind::too_large);
       }
       reversed.push_back(segment->second);
       terminal = parent_link(segment->second);
@@ -1639,7 +1730,7 @@ build_control_binding_maps(
         compiled_frame_name(frame.frame),
         kMaxCompositionPathSegments - aggregate_segments);
     require_room(aggregate_segments, segments.size(),
-                 kMaxCompositionPathSegments, "frame path");
+                 kMaxCompositionPathSegments, "frame_path_segments");
     aggregate_segments += segments.size();
     result.push_back({frame.frame, std::move(segments)});
   }
@@ -1656,16 +1747,16 @@ CompositionQualifiedCellIr compose_cell_occurrences(
       verified_graph, model_assets, component_types);
   const auto& graph = structure.graph();
   std::set<std::string> all_compiled_names;
-  const auto cell_link_name = detail::make_mf1_generated_name(
-      "cell", {{"cell_id", graph.cell_id.value()}, {"kind", "cell_frame"}});
+  const auto cell_link_name = compiled_cell_frame_name(graph.cell_id);
   if (!all_compiled_names.insert(cell_link_name).second) {
-    fail("generated semantic cell-frame name collided");
+    fail(composed("symbols", cell_link_name), core::ProblemKind::duplicate);
   }
   const CompositionCellFrame cell_frame{graph.cell_id, cell_link_name};
   const auto flattened_robot_name = detail::make_mf1_generated_name(
       "robot", {{"cell_id", graph.cell_id.value()}, {"kind", "cell_robot"}});
   if (!all_compiled_names.insert(flattened_robot_name).second) {
-    fail("generated flattened robot name collided");
+    fail(composed("symbols", flattened_robot_name),
+         core::ProblemKind::duplicate);
   }
 
   std::map<AssetKey, const SourceVerifiedModelAsset*> assets;
@@ -1707,7 +1798,9 @@ CompositionQualifiedCellIr compose_cell_occurrences(
     const auto& custom_tcps =
         graph_models.at(model->model_instance_id.value())->custom_tcps;
     if (!custom_tcps.empty() && !model->owner_component_id.has_value()) {
-      fail("custom TCPs belong to a component-owned model occurrence");
+      // Custom TCPs belong to a component-owned model occurrence.
+      fail(member(model_path(model->model_instance_id), "custom_tcps"),
+           core::ProblemKind::not_allowed);
     }
     try {
       occurrence_urdfs.emplace(
@@ -1716,8 +1809,10 @@ CompositionQualifiedCellIr compose_cell_occurrences(
               asset.source_ir().urdf(),
               occurrence_offset_frames(asset.value().frame_role_bindings,
                                        custom_tcps)));
-    } catch (const ModelSourceError& error) {
-      fail(error.what());
+    } catch (const core::ProblemError &error) {
+      // A typed error (custom_tcp_parent_unknown, custom_tcp_name_collision,
+      // tcp_*) passes whole.
+      throw error.Within(model_path(model->model_instance_id));
     }
   }
   SymbolRegistry symbols(graph.cell_id, all_compiled_names);
@@ -1751,7 +1846,8 @@ CompositionQualifiedCellIr compose_cell_occurrences(
     const auto resource_uris =
         planning_resources.by_asset.find(asset_key(*model));
     if (resource_uris == planning_resources.by_asset.end()) {
-      fail("planning resource registry is missing one exact ModelAsset");
+      fail(asset_path(model->model_asset_id),
+           core::ProblemKind::unknown_reference);
     }
     auto rewritten = rewrite_urdf_occurrence(
         *model, occurrence_urdf, symbols, references,
@@ -1761,19 +1857,19 @@ CompositionQualifiedCellIr compose_cell_occurrences(
     flattened_urdf.version_minor =
         std::max(flattened_urdf.version_minor, rewritten.version_minor);
     require_room(flattened_urdf.materials.size(), rewritten.materials.size(),
-                 kMaxCompositionSymbols, "flattened material");
+                 kMaxCompositionSymbols, "flattened_urdf.materials");
     flattened_urdf.materials.insert(
         flattened_urdf.materials.end(),
         std::make_move_iterator(rewritten.materials.begin()),
         std::make_move_iterator(rewritten.materials.end()));
     require_room(flattened_urdf.links.size(), rewritten.links.size(),
-                 kMaxCompositionSymbols, "flattened link");
+                 kMaxCompositionSymbols, "flattened_urdf.links");
     flattened_urdf.links.insert(
         flattened_urdf.links.end(),
         std::make_move_iterator(rewritten.links.begin()),
         std::make_move_iterator(rewritten.links.end()));
     require_room(flattened_urdf.joints.size(), rewritten.joints.size(),
-                 kMaxCompositionSymbols, "flattened joint");
+                 kMaxCompositionSymbols, "flattened_urdf.joints");
     flattened_urdf.joints.insert(
         flattened_urdf.joints.end(),
         std::make_move_iterator(rewritten.joints.begin()),
@@ -1783,35 +1879,35 @@ CompositionQualifiedCellIr compose_cell_occurrences(
       auto srdf = rewrite_srdf_occurrence(
           *model, *source.srdf(), symbols, references);
       require_room(flattened_srdf.groups.size(), srdf.groups.size(),
-                   kMaxCompositionSymbols, "flattened SRDF group");
+                   kMaxCompositionSymbols, "flattened_srdf.groups");
       flattened_srdf.groups.insert(
           flattened_srdf.groups.end(),
           std::make_move_iterator(srdf.groups.begin()),
           std::make_move_iterator(srdf.groups.end()));
       require_room(flattened_srdf.group_states.size(),
                    srdf.group_states.size(), kMaxCompositionSymbols,
-                   "flattened SRDF group-state");
+                   "flattened_srdf.group_states");
       flattened_srdf.group_states.insert(
           flattened_srdf.group_states.end(),
           std::make_move_iterator(srdf.group_states.begin()),
           std::make_move_iterator(srdf.group_states.end()));
       require_room(flattened_srdf.end_effectors.size(),
                    srdf.end_effectors.size(), kMaxCompositionSymbols,
-                   "flattened SRDF end-effector");
+                   "flattened_srdf.end_effectors");
       flattened_srdf.end_effectors.insert(
           flattened_srdf.end_effectors.end(),
           std::make_move_iterator(srdf.end_effectors.begin()),
           std::make_move_iterator(srdf.end_effectors.end()));
       require_room(flattened_srdf.passive_joint_names.size(),
                    srdf.passive_joint_names.size(), kMaxCompositionSymbols,
-                   "flattened SRDF passive joint");
+                   "flattened_srdf.passive_joints");
       flattened_srdf.passive_joint_names.insert(
           flattened_srdf.passive_joint_names.end(),
           std::make_move_iterator(srdf.passive_joint_names.begin()),
           std::make_move_iterator(srdf.passive_joint_names.end()));
       require_room(flattened_srdf.disabled_collisions.size(),
                    srdf.disabled_collisions.size(), kMaxCompositionSymbols,
-                   "flattened SRDF disabled collision");
+                   "flattened_srdf.disabled_collisions");
       flattened_srdf.disabled_collisions.insert(
           flattened_srdf.disabled_collisions.end(),
           std::make_move_iterator(srdf.disabled_collisions.begin()),
@@ -1833,7 +1929,7 @@ CompositionQualifiedCellIr compose_cell_occurrences(
          compiled_root(*model, symbols)});
 
     require_room(coordinates.size(), occurrence_urdf.joints.size(),
-                 kMaxCompositionSymbols, "model coordinate");
+                 kMaxCompositionSymbols, "coordinates");
     for (std::size_t index = 0; index < occurrence_urdf.joints.size();
          ++index) {
       const auto& joint = occurrence_urdf.joints[index];
@@ -1877,7 +1973,7 @@ CompositionQualifiedCellIr compose_cell_occurrences(
     for (const auto& [frame_role_id, link_name] : portable) {
       require_room(frames.size(), 1U,
                    kMaxCompositionFrameResolutions,
-                   "portable frame resolution");
+                   "portable_frames");
       const auto& compiled = symbols.require(
           model->model_instance_id, OccurrenceSymbolKind::kLink, {},
           link_name);
@@ -1887,9 +1983,8 @@ CompositionQualifiedCellIr compose_cell_occurrences(
                                    frame_role_id.value()},
                         resolved)
                .second) {
-        fail("custom_tcp_name_collision: frame role '" +
-             frame_role_id.value() + "' is defined twice on model '" +
-             model->model_instance_id.value() + "'");
+        // The frame role is defined twice on this model occurrence.
+        throw core::TypedError(core::MakeError("custom_tcp_name_collision"));
       }
       frames.push_back({std::move(resolved), link_name});
     }
@@ -1915,7 +2010,9 @@ CompositionQualifiedCellIr compose_cell_occurrences(
                .emplace(mount.child.model.model_instance_id.value(),
                         IndexedMount{&component, &mount})
                .second) {
-        fail("structurally qualified model has more than one internal mount");
+        // More than one internal mount for this model occurrence.
+        fail(model_path(mount.child.model.model_instance_id),
+             core::ProblemKind::ambiguous_reference);
       }
     }
   }
@@ -1926,8 +2023,10 @@ CompositionQualifiedCellIr compose_cell_occurrences(
              .emplace(attachment.child.controllable_component_id.value(),
                       &attachment)
              .second) {
-      fail("structurally qualified component has more than one attachment "
-           "parent");
+      // More than one attachment parent for this component.
+      fail(keyed("$.controllable_components",
+                 attachment.child.controllable_component_id.value()),
+           core::ProblemKind::ambiguous_reference);
     }
   }
 
@@ -1955,7 +2054,9 @@ CompositionQualifiedCellIr compose_cell_occurrences(
         const auto* graph_model = graph_models.at(
             model->model_instance_id.value());
         if (!graph_model->root_pose_in_cell.has_value()) {
-          fail("passive model lost its graph-owned root pose");
+          fail(member(model_path(model->model_instance_id),
+                      "root_pose_in_cell"),
+               core::ProblemKind::missing);
         }
         pose = *graph_model->root_pose_in_cell;
         source = CompositionDirectModelAnchor{
@@ -1966,12 +2067,16 @@ CompositionQualifiedCellIr compose_cell_occurrences(
       }
       case StructuralPlacementSource::kDirectComponentPoseInCell: {
         if (!model->owner_component_id.has_value()) {
-          fail("component-root placement lost its owner");
+          fail(model_path(model->model_instance_id),
+               core::ProblemKind::graph_shape);
         }
         const auto* graph_component = graph_components.at(
             model->owner_component_id->value());
         if (!graph_component->root_pose_in_cell.has_value()) {
-          fail("unattached component lost its graph-owned root pose");
+          fail(member(keyed("$.controllable_components",
+                            model->owner_component_id->value()),
+                      "root_pose_in_cell"),
+               core::ProblemKind::missing);
         }
         pose = *graph_component->root_pose_in_cell;
         source = CompositionDirectComponentAnchor{
@@ -1982,17 +2087,20 @@ CompositionQualifiedCellIr compose_cell_occurrences(
       }
       case StructuralPlacementSource::kDerivedFromComponentModelMount: {
         if (!model->owner_component_id.has_value()) {
-          fail("model mount lost its component owner");
+          fail(model_path(model->model_instance_id),
+               core::ProblemKind::graph_shape);
         }
         const auto& component =
             *components.at(model->owner_component_id->value());
         const auto found = mounts_by_child_model.find(
             model->model_instance_id.value());
         if (found == mounts_by_child_model.end()) {
-          fail("structurally qualified model mount lost its child relation");
+          fail(model_path(model->model_instance_id),
+               core::ProblemKind::graph_shape);
         }
         if (found->second.first != &component) {
-          fail("structurally qualified model mount changed component owner");
+          fail(model_path(model->model_instance_id),
+               core::ProblemKind::graph_shape);
         }
         const auto& mount = *found->second.second;
         pose = mount.child_frame_pose_in_parent_frame;
@@ -2008,13 +2116,15 @@ CompositionQualifiedCellIr compose_cell_occurrences(
       }
       case StructuralPlacementSource::kDerivedFromComponentAttachment: {
         if (!model->owner_component_id.has_value()) {
-          fail("component attachment lost its child owner");
+          fail(model_path(model->model_instance_id),
+               core::ProblemKind::graph_shape);
         }
         const auto found = attachments_by_child_component.find(
             model->owner_component_id->value());
         if (found == attachments_by_child_component.end()) {
-          fail("structurally qualified component attachment lost its child "
-               "relation");
+          fail(keyed("$.controllable_components",
+                     model->owner_component_id->value()),
+               core::ProblemKind::graph_shape);
         }
         const auto& attachment = *found->second;
         pose = attachment.child_interface_pose_in_parent_interface;
@@ -2056,7 +2166,7 @@ CompositionQualifiedCellIr compose_cell_occurrences(
          {"parent_link", pending.compiled_parent_link_name},
          {"child_link", pending.compiled_child_link_name}});
     if (!all_compiled_names.insert(joint_name).second) {
-      fail("generated fixed-connection name collided");
+      fail(composed("symbols", joint_name), core::ProblemKind::duplicate);
     }
     connections.push_back(
         {std::move(pending.source), joint_name,
@@ -2102,7 +2212,7 @@ CompositionQualifiedCellIr compose_cell_occurrences(
         if (!disabled_pairs.emplace(key.first, key.second).second) continue;
         require_room(flattened_srdf.disabled_collisions.size(), 1U,
                      kMaxCompositionSymbols,
-                     "flattened SRDF disabled collision");
+                     "flattened_srdf.disabled_collisions");
         flattened_srdf.disabled_collisions.push_back(
             {key.first, key.second, std::string("Adjacent")});
       }
@@ -2115,33 +2225,34 @@ CompositionQualifiedCellIr compose_cell_occurrences(
     const auto& attachment = *attachments_by_child_component.at(
         edge.child.controllable_component_id.value());
     const auto link = [&](const StructuralAttachmentEndpointResolution& end,
-                          std::string_view side, const std::string& source)
+                          const std::string& source)
         -> const std::string& {
       const auto* compiled = symbols.find(end.frame.model.model_instance_id,
                                           OccurrenceSymbolKind::kLink, source);
       if (compiled == nullptr) {
+        link::ErrorDetailsComponentReferenceT details;
+        details.component_id = end.controllable_component_id.value();
+        details.component_attachment_id =
+            edge.component_attachment_id.value();
+        details.link_name = source;
         throw core::TypedError(
-            "component_attachments",
-            "attachment " + edge.component_attachment_id.value() +
-                " collision exclusion names " + std::string(side) +
-                " link '" + source + "', which is not on " +
-                end.controllable_component_id.value() + "'s model");
+            core::MakeError("component_attachments", std::move(details)));
       }
       return *compiled;
     };
     for (const auto& pair : edge.collision_exclusions) {
-      auto key = std::minmax(link(attachment.child, "child", pair.child_link),
-                             link(attachment.parent, "parent", pair.parent_link));
+      auto key = std::minmax(link(attachment.child, pair.child_link),
+                             link(attachment.parent, pair.parent_link));
       if (!disabled_pairs.emplace(key.first, key.second).second) continue;
       require_room(flattened_srdf.disabled_collisions.size(), 1U,
-                   kMaxCompositionSymbols, "flattened SRDF disabled collision");
+                   kMaxCompositionSymbols, "flattened_srdf.disabled_collisions");
       flattened_srdf.disabled_collisions.push_back(
           {key.first, key.second, std::string("Never")});
     }
   }
   for (const auto& connection : connections) {
     require_room(flattened_urdf.joints.size(), 1U,
-                 kMaxCompositionSymbols, "flattened joint");
+                 kMaxCompositionSymbols, "flattened_urdf.joints");
     flattened_urdf.joints.push_back(fixed_joint(connection));
   }
 
@@ -2218,7 +2329,7 @@ CompositionQualifiedCellIr compose_cell_occurrences(
       emit_canonical_srdf_document(flattened_srdf).size();
   if (urdf_bytes > kMaxCompositionFlattenedXmlBytes ||
       srdf_bytes > kMaxCompositionFlattenedXmlBytes - urdf_bytes) {
-    fail("flattened cell XML exceeds its aggregate byte bound");
+    fail(composed("flattened_xml_bytes"), core::ProblemKind::too_large);
   }
 
   auto coordinate_maps = build_control_binding_maps(

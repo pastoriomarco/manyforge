@@ -120,11 +120,11 @@ pose_source_launch_survives(ControllerLaunchProcess *process,
 /// exit status 78 (directly, or `child_config_invalid`: its retained output
 /// contains `pose_source_child_config_invalid_text()`), otherwise
 /// `pose_source_exited`; for kAiModel `ai_model_config_invalid` /
-/// `ai_model_exited`. Each carries `output_tail` (the launch's
-/// `LaunchOutputTailDetail`) as detail `output_tail` (absent when empty).
+/// `ai_model_exited`. Each carries the launch's `LaunchOutputTailDetail` as
+/// its `external_text` (absent when empty and nothing was cut).
 [[nodiscard]] core::ErrorDTO
-pose_source_exit_fault(std::string reason, std::optional<int> exit_status,
-                       bool child_config_invalid, std::string output_tail,
+pose_source_exit_fault(std::optional<int> exit_status, bool child_config_invalid,
+                       const core::ExternalText &output_tail,
                        ControllerLaunchLane lane = ControllerLaunchLane::kPoseSource);
 
 /// The driver's supervised-process fault source for `process` (its lane

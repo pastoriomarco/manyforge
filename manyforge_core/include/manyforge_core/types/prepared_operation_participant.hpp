@@ -82,7 +82,7 @@ struct PreparedMotionInterruptScopeDTO final {
   std::optional<MotionInterruptStopProfileDTO> stop_profile;
   MotionInterruptNodeCategory node_category{MotionInterruptNodeCategory::kGeneric};
   InterruptStructuredValue metadata;
-  PreparedParticipantStopPlanDTO stop_plan;
+  VerifiedParticipantStopPlan stop_plan;
   InterruptPreemptionAction preemption_action{InterruptPreemptionAction::kCompleteMoveOnSignal};
   std::optional<IoRulePreparedStopEntryDTO> stop_entry{};
   /// Exact last qualified containing stage accepted by this desired response.
@@ -102,6 +102,10 @@ struct PreparedMotionExecutionDTO final {
   double deployment_maximum_tcp_linear_speed_mps{};
   std::vector<PreparedMotionInterruptScopeDTO> interrupt_scopes;
   double execution_timeout_s{};
+  std::optional<double> blend_cut_s{};
+  std::optional<double> blend_prefix_tcp_limit_mps{};
+  /// A joined path's rejoin: where B's own path starts on it.
+  std::optional<double> blend_rejoin_s{};
 };
 
 struct PreparedCapabilityCommandResourceBindingDTO final {
@@ -149,8 +153,8 @@ struct PreparedControllerExecutionAuthorityDTO final {
   ActiveControlConfigurationGeneration active_control_configuration_generation;
   StopEvidencePolicyId stop_evidence_policy_id;
   StopEvidencePolicyRevision stop_evidence_policy_revision;
-  PreparedParticipantStopPlanDTO ordinary_stop_plan;
-  std::optional<PreparedParticipantStopPlanDTO> fault_stop_plan;
+  VerifiedParticipantStopPlan ordinary_stop_plan;
+  std::optional<VerifiedParticipantStopPlan> fault_stop_plan;
 };
 
 
@@ -208,8 +212,8 @@ struct PreparedOperationParticipantDTO final {
       std::vector<RuntimeUnitEpochBindingDTO> runtime_unit_epochs,
       StopEvidencePolicyId stop_evidence_policy_id,
       StopEvidencePolicyRevision stop_evidence_policy_revision,
-      PreparedParticipantStopPlanDTO ordinary_stop_plan, PreparedParticipantPayloadDTO payload,
-      std::optional<PreparedParticipantStopPlanDTO> fault_stop_plan = {})
+      VerifiedParticipantStopPlan ordinary_stop_plan, PreparedParticipantPayloadDTO payload,
+      std::optional<VerifiedParticipantStopPlan> fault_stop_plan = {})
       : prepared_contract_digest(std::move(prepared_contract_digest)),
         operation_id(std::move(operation_id)),
         operation_revision(std::move(operation_revision)),

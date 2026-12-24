@@ -82,6 +82,33 @@
   border-style: dashed;
 }
 
+.bt-node.status-suspended {
+  border-color: var(--mf-status-suspended);
+}
+
+.bt-node-look-ahead {
+  position: absolute;
+  z-index: 1;
+  right: 0;
+  top: 0.35rem;
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.bt-node-look-ahead-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+}
+
+.bt-node-look-ahead-mark {
+  width: 0.4rem;
+  height: 0.4rem;
+  border: 1px solid currentColor;
+  transform: rotate(45deg);
+}
+
 /* Stopping: a Stop is ending its work; held once stopped (held colour,
    dashed while it settles). */
 .bt-node.status-stopping {
@@ -284,6 +311,14 @@
   --item-status: var(--mf-status-interrupted);
 }
 
+.bt-node-collapsed-item.status-suspended {
+  --item-status: var(--mf-status-suspended);
+}
+
+.bt-node-collapsed-row .bt-node-look-ahead {
+  position: static;
+}
+
 /* Only a running leaf glows; a running box would light its whole group. */
 .bt-node-collapsed-item.leaf.status-running {
   box-shadow: inset 4px 0 0 var(--item-status), 0 0 0.5rem var(--mf-shadow-warning-60-a28);
@@ -324,6 +359,9 @@
 }
 
 .bt-node-collapsed-count {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
   color: var(--mf-text-neutral-57);
   font-size: var(--mf-font-size-062);
 }
@@ -522,6 +560,8 @@
 .program-tree-react-flow .react-flow__controls {
   /* Same inset as every other command on a surface. */
   margin: var(--mf-surface-overlay-inset);
+  width: var(--program-canvas-zoom-width);
+  box-sizing: border-box;
   border: 1px solid var(--mf-border-neutral-32);
   box-shadow: 0 0.7rem 1.5rem var(--mf-shadow-neutral-00-a22);
 }
@@ -906,6 +946,11 @@
   height: 100%;
   min-height: 0;
   --program-canvas-control-height: var(--mf-toolbar-control-height);
+  /* The bottom band: zoom controls left, information and settings right, the
+     node action panel between them. Each side group has this fixed width. */
+  --program-canvas-zoom-width: 28px;
+  --program-canvas-corner-width: calc(2 * 2.2rem + 0.35rem);
+  --program-canvas-band-gap: 0.45rem;
 }
 
 .program-canvas-topbar {
@@ -940,6 +985,8 @@
   z-index: var(--mf-z-sticky);
   right: var(--mf-surface-overlay-inset);
   bottom: var(--mf-surface-overlay-inset);
+  width: var(--program-canvas-corner-width);
+  justify-content: flex-end;
 }
 
 .program-canvas-toolbar .canvas-view-controls {
@@ -1043,13 +1090,21 @@
   color: var(--mf-text-danger-81);
 }
 
+/* Between the zoom controls and the corner actions, never over either: it
+   keeps to the right and wraps its rows when the band is too narrow. */
 .program-tree-react-flow .program-tree-actions {
+  --program-canvas-band-left: calc(
+    var(--mf-surface-overlay-inset) + var(--program-canvas-zoom-width) + var(--program-canvas-band-gap)
+  );
+  --program-canvas-band-right: calc(
+    var(--mf-surface-overlay-inset) + var(--program-canvas-corner-width) + var(--program-canvas-band-gap)
+  );
   position: absolute;
   z-index: var(--mf-z-sticky);
-  right: var(--mf-surface-overlay-inset);
+  right: var(--program-canvas-band-right);
   bottom: var(--mf-surface-overlay-inset);
   width: max-content;
-  max-width: calc(100% - var(--program-canvas-control-height) - 1.9rem);
+  max-width: calc(100% - var(--program-canvas-band-left) - var(--program-canvas-band-right));
   border: 1px solid var(--mf-border-neutral-32);
   background: var(--mf-bg-neutral-07-a92);
   box-shadow: 0 0.7rem 1.5rem var(--mf-shadow-neutral-00-a22);
@@ -1275,6 +1330,10 @@
 .program-canvas-help-swatch.status-interrupted {
   border-color: var(--mf-status-interrupted);
   border-style: dashed;
+}
+
+.program-canvas-help-swatch.status-suspended {
+  border-color: var(--mf-status-suspended);
 }
 
 .program-canvas-help-swatch.invalid {

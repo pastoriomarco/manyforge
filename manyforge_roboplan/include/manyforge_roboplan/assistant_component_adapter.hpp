@@ -80,7 +80,7 @@ class IAssistantHostLink {
 /// `stale` otherwise. `endpoints` carries the bridge's URL only while enabled.
 [[nodiscard]] core::ComponentState AssistantComponentState(
     bool process_started, const std::optional<std::string> &exit_reason,
-    std::string output_tail, bool serving, const AssistantHostObservation &observed, std::int64_t stream_budget_ns,
+    const core::ExternalText &output_tail, bool serving, const AssistantHostObservation &observed, std::int64_t stream_budget_ns,
     std::int64_t now_ns);
 
 /// The adapter: `prepare`/`recover` (re)start the host with serving off;
@@ -88,7 +88,7 @@ class IAssistantHostLink {
 /// the host reports the bridge serving or stopped, the host exits, or a Stop
 /// interrupts it (no time limit). An Enable that does not complete withdraws
 /// its serving request.
-class AssistantComponentAdapter final : public core::IComponentAdapter {
+class AssistantComponentAdapter final : public core::IComponentAdapter, public IComponentProcessOwner {
  public:
   /// `pause` runs between two reads of the host's report (production:
   /// sleeps kAssistantPollPeriod).
@@ -99,11 +99,16 @@ class AssistantComponentAdapter final : public core::IComponentAdapter {
                             std::function<void()> pause = {});
 
   [[nodiscard]] core::ComponentState State(std::int64_t now_ns) const override;
+  /// OD-499 (57) F11: a fresh stream turns stale one nanosecond after its
+  /// budget; the bridge's reports are notified by its link.
+  [[nodiscard]] std::optional<std::int64_t> NextStateChangeAt(std::int64_t now_ns) const override;
   [[nodiscard]] core::ActionResult Run(core::ComponentAction action,
                                        std::stop_token stop) override;
   [[nodiscard]] std::vector<core::Capability> capabilities() const override;
+  [[nodiscard]] core::Result<void> RetireProcess() override;
 
  private:
+  [[nodiscard]] core::Result<void> StopProcess(bool retiring);
   AssistantSettings settings_;
   std::string ros_namespace_;
   ComponentProcessLauncher start_process_;
@@ -112,6 +117,7 @@ class AssistantComponentAdapter final : public core::IComponentAdapter {
   std::function<void()> pause_;
   mutable std::mutex mutex_;
   std::shared_ptr<IComponentProcess> process_;
+  std::shared_ptr<const core::ErrorDTO> stop_failure_;
   /// The last completed Enable (true) or Disable (false).
   bool serving_{};
 };

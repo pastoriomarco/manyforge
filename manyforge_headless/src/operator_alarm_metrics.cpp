@@ -25,20 +25,23 @@ constexpr std::int64_t kChatterWindowNs =
 constexpr std::size_t kAssessmentThreshold = 10U;
 constexpr std::size_t kMaximumAssessmentIdentities = 32U;
 
-[[noreturn]] void Fail(const std::string &message) {
-  throw OperatorAlarmError("operator_alarm_metrics_invalid", message);
+/// A metrics value that cannot enter the canonical JSON: `path`, `kind`.
+[[noreturn]] void Fail(const std::string_view path,
+                       const core::ProblemKind kind) {
+  throw OperatorAlarmError(core::ProblemError(std::string(path), kind)
+                               .AsError("operator_alarm_metrics_invalid"));
 }
 
-CanonicalValue Number(const std::uint64_t value, const std::string_view label) {
+CanonicalValue Number(const std::uint64_t value, const std::string_view path) {
   if (value > kMaximumSafeInteger) {
-    Fail(std::string(label) + " exceeds the I-JSON safe integer range");
+    Fail(path, core::ProblemKind::out_of_range);
   }
   return CanonicalValue(static_cast<double>(value));
 }
 
-CanonicalValue Number(const std::int64_t value, const std::string_view label) {
+CanonicalValue Number(const std::int64_t value, const std::string_view path) {
   if (value < 0) {
-    Fail(std::string(label) + " is not a nonnegative int64");
+    Fail(path, core::ProblemKind::out_of_range);
   }
   return content_identity::nonnegative_int64_value(value);
 }
@@ -80,7 +83,7 @@ CanonicalValue CountMap(const std::map<std::string, std::size_t> &values) {
   result.reserve(values.size());
   for (const auto &[key, value] : values) {
     result.emplace_back(
-        key, Number(static_cast<std::uint64_t>(value), "metric count"));
+        key, Number(static_cast<std::uint64_t>(value), "metric_count"));
   }
   return CanonicalValue(std::move(result));
 }
@@ -89,7 +92,7 @@ CanonicalValue TotalMap(const std::map<std::string, std::uint64_t> &values) {
   CanonicalValue::Object result;
   result.reserve(values.size());
   for (const auto &[key, value] : values) {
-    result.emplace_back(key, Number(value, "metric total"));
+    result.emplace_back(key, Number(value, "metric_total"));
   }
   return CanonicalValue(std::move(result));
 }

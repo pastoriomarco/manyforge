@@ -8,13 +8,15 @@
 
 namespace manyforge::deployment::reference_probe {
 
-[[noreturn]] void fail(std::string message) {
-  throw ProgramBindingCompilerError(std::move(message));
+/// A reference the probe cannot resolve, as its typed problem (OD-516
+/// (3.1)): `path` names the retained or catalog entry.
+[[noreturn]] void fail(std::string path, const core::ProblemKind kind) {
+  throw core::ProblemError(std::move(path), kind);
 }
 
 /// A role does not resolve only because of a candidate-dependent fact. The
-/// ordinary compiler reports it as ProgramBindingCompilerError with the same
-/// message; the outcome compiler records it as a named unresolved role.
+/// ordinary compiler reports it as a typed problem; the outcome compiler
+/// records it as a named unresolved role.
 
 
 [[noreturn]] void unavailable(const ProgramBindingUnresolvedReason reason,
@@ -35,7 +37,7 @@ template <typename Value, typename Predicate>
     const CanonicalValue& value, std::string_view path) {
   const auto* object = std::get_if<CanonicalValue::Object>(&value.storage());
   if (object == nullptr) {
-    fail(std::string(path) + ": expected object while selecting dependencies");
+    fail(std::string(path), core::ProblemKind::wrong_type);
   }
   return *object;
 }
@@ -44,7 +46,7 @@ template <typename Value, typename Predicate>
     const CanonicalValue& value, std::string_view path) {
   const auto* array = std::get_if<CanonicalValue::Array>(&value.storage());
   if (array == nullptr) {
-    fail(std::string(path) + ": expected array while selecting dependencies");
+    fail(std::string(path), core::ProblemKind::wrong_type);
   }
   return *array;
 }
@@ -56,8 +58,7 @@ template <typename Value, typename Predicate>
       object.begin(), object.end(),
       [name](const auto& member) { return member.first == name; });
   if (found == object.end()) {
-    fail(std::string(path) + ": missing '" + std::string(name) +
-         "' while selecting dependencies");
+    fail(std::string(path) + "." + std::string(name), core::ProblemKind::missing);
   }
   return found->second;
 }
@@ -66,7 +67,7 @@ template <typename Value, typename Predicate>
     const CanonicalValue& value, std::string_view path) {
   const auto* text = std::get_if<std::string>(&value.storage());
   if (text == nullptr) {
-    fail(std::string(path) + ": expected string while selecting dependencies");
+    fail(std::string(path), core::ProblemKind::wrong_type);
   }
   return *text;
 }
@@ -87,13 +88,12 @@ template <typename Record>
       continue;
     }
     if (exact != nullptr) {
-      fail(std::string(label) + ": duplicate exact retained catalog record");
+      fail(std::string(label), core::ProblemKind::duplicate);
     }
     exact = typed;
   }
   if (exact == nullptr || conflicting_revision) {
-    fail(std::string(label) +
-         ": missing, stale, or ambiguous retained catalog record");
+    fail(std::string(label), core::ProblemKind::unknown_reference);
   }
   return *exact;
 }
@@ -105,7 +105,7 @@ template <typename Record>
   auto bytes = store.get_verified(record.content_addressed_store_key,
                                   record.content_digest, std::nullopt);
   if (!bytes.has_value()) {
-    fail(std::string(label) + ": exact retained catalog bytes are unavailable");
+    fail(std::string(label), core::ProblemKind::unavailable);
   }
   return std::move(*bytes);
 }
@@ -122,7 +122,7 @@ template <typename Record>
                 &record);
         capability != nullptr) {
       const std::string bytes =
-          read_catalog_record(*capability, store, "capability definition");
+          read_catalog_record(*capability, store, "capability_definition");
       result.capabilities.push_back(resolve_and_qualify_capability_definition(
           *capability, capability->content_addressed_store_key, bytes));
     } else if (const auto* command =
@@ -130,7 +130,7 @@ template <typename Record>
                        &record);
                command != nullptr) {
       const std::string bytes =
-          read_catalog_record(*command, store, "command schema");
+          read_catalog_record(*command, store, "command_schema");
       result.command_schemas.push_back(resolve_and_qualify_command_schema(
           *command, command->content_addressed_store_key, bytes));
     }
@@ -163,29 +163,32 @@ select_component_capability_dependencies(
   std::vector<QualifiedCapabilityDefinition> selected;
   for (std::size_t target_index = 0U; target_index < targets.size();
        ++target_index) {
-    const auto& target = require_object(
-        targets[target_index], "component_type.command_targets[]");
+    const auto target_path =
+        "component_type.command_targets[" + std::to_string(target_index) + "]";
+    const auto& target = require_object(targets[target_index], target_path);
     const auto& capabilities = require_array(
-        require_member(target, "capabilities", "component_type target"),
-        "component_type target.capabilities");
-    for (const auto& candidate : capabilities) {
+        require_member(target, "capabilities", target_path),
+        target_path + ".capabilities");
+    for (std::size_t capability_index = 0U;
+         capability_index < capabilities.size(); ++capability_index) {
+      const auto capability_path = target_path + ".capabilities[" +
+                                   std::to_string(capability_index) + "]";
       const auto& capability =
-          require_object(candidate, "component_type target capability");
+          require_object(capabilities[capability_index], capability_path);
       const std::string& id = require_string(
-          require_member(capability, "capability_id", "component capability"),
-          "component capability.capability_id");
+          require_member(capability, "capability_id", capability_path),
+          capability_path + ".capability_id");
       const std::string& revision = require_string(
           require_member(capability, "capability_definition_revision",
-                         "component capability"),
-          "component capability.capability_definition_revision");
+                         capability_path),
+          capability_path + ".capability_definition_revision");
       if (!selected_keys.emplace(id, revision).second) {
         continue;
       }
       const auto* qualified = find_qualified_capability(
           retained_capabilities, id, revision);
       if (qualified == nullptr) {
-        fail("component type selects a missing or ambiguous retained "
-             "capability definition");
+        fail("capability_definitions[" + id + "]", core::ProblemKind::unknown_reference);
       }
       selected.push_back(*qualified);
     }
@@ -201,8 +204,8 @@ select_component_capability_dependencies(
   const auto& record =
       require_catalog_record<core::ComponentTypeCatalogRecordRefDTO>(
           bundle, component.component_type_id.value(),
-          component.component_type_revision.value(), "component type");
-  const std::string bytes = read_catalog_record(record, store, "component type");
+          component.component_type_revision.value(), "component_type");
+  const std::string bytes = read_catalog_record(record, store, "component_type");
   const auto dependencies = select_component_capability_dependencies(
       bytes, retained_capabilities);
   return resolve_and_qualify_component_type(record,
@@ -225,7 +228,7 @@ select_component_capability_dependencies(
                   "component role selects a missing or ambiguous retained "
                   "component");
     }
-    fail("component role selects a missing or ambiguous retained component");
+    fail("controllable_components[" + id.value() + "]", core::ProblemKind::ambiguous_reference);
   }
   return *component;
 }
@@ -236,7 +239,7 @@ select_component_capability_dependencies(
       graph.model_instances,
       [&](const auto& value) { return value.model_instance_id == id; });
   if (model == nullptr) {
-    fail("component role selects a missing or ambiguous retained model");
+    fail("model_instances[" + id.value() + "]", core::ProblemKind::unknown_reference);
   }
   return *model;
 }
@@ -274,7 +277,9 @@ template <typename Value, typename Id>
   for (const auto& role : component.model_role_bindings) {
     if (!contains_id<core::ComponentTypeModelRoleDTO>(type.model_roles,
                                                        role.model_role_id)) {
-      fail("retained component contains a model role absent from its type");
+      fail("controllable_components[" + component_id.value() +
+               "].model_role_bindings[" + role.model_role_id.value() + "]",
+           core::ProblemKind::unknown_reference);
     }
     const auto& model = require_model(graph, role.model_instance_id);
     models.push_back(core::ProgramModelRoleBindingDTO{
@@ -301,7 +306,7 @@ template <typename Value, typename Id>
                   "target role selects a missing or ambiguous component "
                   "target");
     }
-    fail("target role selects a missing or ambiguous component target");
+    fail("command_targets[" + target_id.value() + "]", core::ProblemKind::ambiguous_reference);
   }
   return *target;
 }
@@ -314,7 +319,7 @@ template <typename Value, typename Id>
   if (value == UrdfCoordinateKind::kLinear) {
     return core::CoordinateKind::kLinear;
   }
-  fail("command target contains a non-scalar coordinate kind");
+  fail("coordinate_kind", core::ProblemKind::unsupported);
 }
 
 
@@ -331,7 +336,7 @@ template <typename Value, typename Id>
         return core::resource_role_id(value) == resource_role_id;
       });
   if (declared_role == target_type.resource_roles.end()) {
-    fail("target resource role is absent from the component type");
+    fail("resource_roles[" + resource_role_id.value() + "]", core::ProblemKind::unknown_reference);
   }
   const auto* local_role =
       std::get_if<core::ComponentTypeLocalResourceRoleDTO>(&*declared_role);
@@ -356,16 +361,16 @@ template <typename Value, typename Id>
         if (local_role == nullptr ||
             row.component_local_coordinate_kind !=
                 local_role->coordinate_kind) {
-          fail("component-local resource coordinate kind differs from its "
-               "component type");
+          fail("resource_roles[" + resource_role_id.value() + "].coordinate_kind",
+               core::ProblemKind::mismatch);
         }
         candidate.coordinate_kinds.push_back(
             row.component_local_coordinate_kind);
       } else {
         if (local_role != nullptr ||
             row.component_local_coordinate_kind.has_value()) {
-          fail("model-backed resource carries component-local coordinate "
-               "semantics");
+          fail("resource_roles[" + resource_role_id.value() + "].coordinate_kind",
+               core::ProblemKind::not_allowed);
         }
         candidate.coordinate_kinds.push_back(
             coordinate_kind(row.coordinates.front().coordinate_kind));
@@ -375,12 +380,12 @@ template <typename Value, typename Id>
       continue;
     }
     if (result.has_value() && *result != candidate) {
-      fail("target resource role has conflicting retained control mappings");
+      fail("resource_roles[" + resource_role_id.value() + "]", core::ProblemKind::ambiguous_reference);
     }
     result = std::move(candidate);
   }
   if (!result.has_value()) {
-    fail("target resource role has no retained coordinate mapping");
+    fail("resource_roles[" + resource_role_id.value() + "]", core::ProblemKind::missing);
   }
   return std::move(*result);
 }
@@ -393,7 +398,7 @@ template <typename Value, typename Id>
         return value.collision_body_role_id == role;
       });
   if (body == nullptr) {
-    fail("target role requires a missing or ambiguous collision-body role");
+    fail("collision_body_roles[" + role.value() + "]", core::ProblemKind::unknown_reference);
   }
   return *body;
 }
@@ -422,7 +427,8 @@ template <typename Value, typename Id>
       binding->command_target_id != target.command_target_id ||
       binding->capability_id != capability.capability_id ||
       binding->capability_definition_revision != capability.capability_definition_revision)
-    fail("selected capability has no exact retained control binding");
+    fail("capabilities[" + capability.capability_id.value() + "].control_binding",
+         core::ProblemKind::unknown_reference);
   for (const auto& resource : binding->resource_bindings)
     roles.insert(resource.resource_role_id);
   return roles;
@@ -437,7 +443,9 @@ template <typename Value, typename Id>
     const auto matches = FindProgramSignalMatches(catalog, reference);
     if (matches.size() != 1U || reference.component_id != target.component_id ||
         matches.front().retained->command_target_id != target.command_target_id)
-      fail("Program signal has no unique retained association to its target");
+      fail("signals[" + reference.component_id.value() + "." +
+               reference.signal_name + "]",
+           core::ProblemKind::unknown_reference);
     roles.insert(matches.front().retained->resource_role_id);
   }
   return roles;
@@ -529,7 +537,7 @@ template <typename Value, typename Id>
     selected_roles = schema.value().resource_role_selectors;
   }
   if (selected_roles.empty())
-    fail("command schema selected no command-target resource roles");
+    fail("command_schema.resource_role_selectors", core::ProblemKind::empty);
   return selected_roles;
 }
 
@@ -541,7 +549,7 @@ void validate_command_schema_target(
   const auto* contract = std::get_if<core::GripperPositionCommandValueContractDTO>(
       &schema.value().command_value);
   if (contract == nullptr) {
-    fail("command schema uses an unsupported command-value contract");
+    fail("command_schema.command_value", core::ProblemKind::unsupported);
   }
 
   const auto selected_roles = command_schema_resource_roles(schema, target_type);
@@ -554,28 +562,22 @@ void validate_command_schema_target(
           return core::resource_role_id(value) == role;
         });
     if (declared_role == target_type.resource_roles.end()) {
-      fail("command schema selects a role absent from the command target");
+      fail("command_schema.resource_roles[" + role.value() + "]", core::ProblemKind::unknown_reference);
     }
-    const bool component_local =
-        std::holds_alternative<core::ComponentTypeLocalResourceRoleDTO>(
-            *declared_role);
     const auto resolved = resolve_resource_role(
         model_map, target_type, component_id,
         target_type.command_target_id, role);
     for (const auto& kind : resolved.coordinate_kinds) {
       if (!kind.has_value()) {
-        fail(component_local
-                 ? "scalar command schema requires an explicit "
-                   "component-local coordinate kind"
-                 : "scalar command schema has no exact model coordinate "
-                   "kind");
+        fail("command_schema.resource_roles[" + role.value() + "].coordinate_kind",
+             core::ProblemKind::missing);
       }
       coordinate_kinds.push_back(*kind);
     }
   }
   if (coordinate_kinds.size() < contract->minimum_resource_count ||
       coordinate_kinds.size() > contract->maximum_resource_count) {
-    fail("command target resource count violates its command schema");
+    fail("command_schema.resource_count", core::ProblemKind::out_of_range);
   }
   if (!std::all_of(coordinate_kinds.begin(), coordinate_kinds.end(),
                    [&](const auto kind) {
@@ -585,7 +587,7 @@ void validate_command_schema_target(
                 contract->accepted_position_kinds.end(),
                 coordinate_kinds.front()) ==
           contract->accepted_position_kinds.end()) {
-    fail("command target coordinate kinds violate its command schema");
+    fail("command_schema.accepted_position_kinds", core::ProblemKind::mismatch);
   }
 }
 
@@ -617,7 +619,7 @@ resolve_capability(
                   "Program capability is absent or ambiguous in the retained "
                   "catalog");
     }
-    fail("Program capability is absent or ambiguous in the retained catalog");
+    fail("capabilities[" + requirement.capability_id.value() + "]", core::ProblemKind::ambiguous_reference);
   }
   const auto& definition = qualified->value();
   if (definition.scope == core::CapabilityScope::kTargetBinding) {
@@ -654,7 +656,8 @@ resolve_capability(
         continue;
       }
       if (match != nullptr) {
-        fail("Program capability has ambiguous retained control bindings");
+        fail("capabilities[" + requirement.capability_id.value() + "].control_binding",
+             core::ProblemKind::ambiguous_reference);
       }
       match = &binding;
     }
@@ -673,7 +676,8 @@ resolve_capability(
         continue;
       }
       if (match != nullptr) {
-        fail("Program capability has ambiguous retained provider bindings");
+        fail("capabilities[" + requirement.capability_id.value() + "].provider_binding",
+             core::ProblemKind::ambiguous_reference);
       }
       match = &provider;
     }
@@ -705,15 +709,16 @@ resolve_capability(
       continue;
     }
     if (selected_schema != nullptr) {
-      fail("Program capability has ambiguous retained command schemas");
+      fail("capabilities[" + requirement.capability_id.value() + "].command_schema",
+           core::ProblemKind::ambiguous_reference);
     }
     selected_schema = &schema;
   }
   const bool requires_current_command_schema =
       requirement.capability_id.value() == "tool.gripper.command";
   if (requires_current_command_schema != (selected_schema != nullptr)) {
-    fail("Program capability command-schema closure is incomplete or "
-         "incompatible");
+    fail("capabilities[" + requirement.capability_id.value() + "].command_schema",
+         core::ProblemKind::incomplete);
   }
 
   std::optional<core::ProgramCommandSchemaRefDTO> command_schema;
@@ -747,7 +752,7 @@ resolve_target_frame_associations(
     const auto* qualified = find_exactly_one<core::ProgramFrameBindingDTO>(
         frames, [&](const auto& frame) { return frame.reference == reference; });
     if (!qualified)
-      fail("target frame has no unique qualified Program frame binding");
+      fail("frames", core::ProblemKind::ambiguous_reference);
     std::optional<CompositionComponentModelFrame> selected;
     std::optional<std::vector<core::CollisionBodyRoleId>> contacts;
     for (const auto& candidate : target.frames) {
@@ -773,7 +778,7 @@ resolve_target_frame_associations(
                                       candidate_contacts.begin())) {
         // Different retained names for this same qualified physical frame
         // agree only if their target-local contact sets agree.
-        fail("target frame has conflicting retained aliases or contact bodies");
+        fail("frames", core::ProblemKind::mismatch);
       }
     }
     if (!selected || !model_map.kinematic_index().carries(
@@ -840,7 +845,8 @@ resolve_target_frame_associations(
     const auto* composed = retained_model_map.find_target(
         owner.controllable_component_id, target_type.command_target_id);
     if (composed == nullptr) {
-      fail("robot TCP target has no exact retained model-map target");
+      fail("robot_tcps[" + owner.controllable_component_id.value() + "]",
+           core::ProblemKind::unknown_reference);
     }
     auto roles = target_tcp_roles(target_type, composed, robot_target_row);
     const auto* component_default =
@@ -849,14 +855,14 @@ resolve_target_frame_associations(
       const core::FrameRoleId role(role_name);
       const auto* frame = find_target_frame_role(*composed, role);
       if (frame == nullptr) {
-        fail("robot TCP role has no exact retained frame");
+        fail("robot_tcps[" + role_name + "]", core::ProblemKind::unknown_reference);
       }
       const auto* resolved =
           std::get_if<CompositionComponentModelFrame>(&frame->frame);
       if (resolved == nullptr ||
           resolved->controllable_component_id !=
               owner.controllable_component_id) {
-        fail("robot TCP frame does not belong to its declared owner");
+        fail("robot_tcps[" + role_name + "]", core::ProblemKind::mismatch);
       }
       const auto* declared =
           detail::declared_target_frame_role(target_type, role);
@@ -916,12 +922,13 @@ resolve_target_frame_associations(
     return std::tie(left.entry.target, left.entry.frame) <
            std::tie(right.entry.target, right.entry.frame);
   });
-  if (rows.size() > core::kMaxProgramNestedRoleBindings ||
-      std::adjacent_find(rows.begin(), rows.end(), [](const auto& left,
-                                                       const auto& right) {
+  if (rows.size() > core::kMaxProgramNestedRoleBindings)
+    fail("robot_tcps", core::ProblemKind::too_large);
+  if (std::adjacent_find(rows.begin(), rows.end(), [](const auto& left,
+                                                      const auto& right) {
         return left.entry == right.entry;
       }) != rows.end()) {
-    fail("robot TCP list is duplicate or exceeds its fixed bound");
+    fail("robot_tcps", core::ProblemKind::duplicate);
   }
   return rows;
 }
@@ -954,9 +961,9 @@ core::Result<const RobotTcp*> select_robot_tcp(
     for (const auto& candidate : rows) {
       if (candidate.frame.reference != entry.frame) continue;
       if (row)
-        return Selected::Err({std::string(core::to_string(core::ErrorCode::kExecutionRejected)),
-                              "TCP frame maps to multiple retained entries",
-                              {{"reason", "runtime_motion_endpoint_ambiguous"}}});
+        return Selected::Err(core::MakeError(
+            core::ErrorCode::kExecutionRejected,
+            core::ErrorReason::runtime_motion_endpoint_ambiguous));
       row = &candidate;
     }
   }
@@ -974,7 +981,7 @@ bool gripper_status_unavailable(const core::CellGraphDTO& graph,
     const auto rows = unit.configuration.find("gripper_target_configurations");
     if (rows == unit.configuration.end()) continue;
     const auto* array = std::get_if<core::JsonValueDTO::Array>(&rows->second.value);
-    if (!array) fail("retained gripper configuration is not an array");
+    if (!array) fail("gripper_target_configurations", core::ProblemKind::wrong_type);
     for (const auto& row : detail::decode_ros2_control_execution_gripper_target_configurations(*array))
       if (row.controllable_component_id == target.component_id &&
           row.command_target_id == target.command_target_id)
@@ -990,7 +997,7 @@ std::optional<ProgramBindingUnresolvedReason> probe_program_target(
     const RetainedBundle& retained_bundle,
     const ICatalogArtifactSource& catalog_artifact_store) {
   if (!verify_retained_bundle_identity(retained_bundle)) {
-    fail("reference target input is not a verified retained bundle");
+    fail("retained_bundle", core::ProblemKind::integrity_failed);
   }
   try {
     const auto& bundle = retained_bundle.value();
@@ -1011,7 +1018,7 @@ core::ComponentTypeDTO qualified_program_component_type(
     const RetainedBundle& retained_bundle,
     const ICatalogArtifactSource& catalog_artifact_store) {
   if (!verify_retained_bundle_identity(retained_bundle))
-    fail("selector input is not a verified retained bundle");
+    fail("retained_bundle", core::ProblemKind::integrity_failed);
   const auto& bundle = retained_bundle.value();
   const auto catalog = load_qualified_catalog_closure(bundle, catalog_artifact_store);
   const auto& component = require_component(bundle.cell_graph, component_id);
@@ -1027,14 +1034,13 @@ std::optional<ProgramBindingUnresolvedReason> probe_program_target_capability(
     const VerifiedRetainedModelMap& retained_model_map,
     const ICatalogArtifactSource& catalog_artifact_store) {
   if (requirement.disposition != core::ProgramCapabilityDisposition::kRequired) {
-    fail("reference capability probe requires a required capability");
+    fail("capability_requirement.disposition", core::ProblemKind::not_allowed);
   }
-  if (!verify_retained_bundle_identity(retained_bundle) ||
-      retained_model_map.query().retained_bundle_id !=
-          retained_bundle.retained_bundle_id()) {
-    fail("reference capability inputs do not share one verified retained "
-         "bundle");
-  }
+  if (!verify_retained_bundle_identity(retained_bundle))
+    fail("retained_bundle", core::ProblemKind::integrity_failed);
+  if (retained_model_map.query().retained_bundle_id !=
+      retained_bundle.retained_bundle_id())
+    fail("retained_model_map.retained_bundle_id", core::ProblemKind::mismatch);
   try {
     const auto& bundle = retained_bundle.value();
     const auto catalog =
@@ -1044,7 +1050,9 @@ std::optional<ProgramBindingUnresolvedReason> probe_program_target_capability(
         bundle, component, catalog.capabilities, catalog_artifact_store);
     const auto& target = require_target_type(component_type, target_id);
     if (retained_model_map.find_target(component_id, target_id) == nullptr) {
-      fail("target has no exact retained model-map target");
+      fail("retained_model_map.targets[" + component_id.value() + "." +
+               target_id.value() + "]",
+           core::ProblemKind::missing);
     }
     static_cast<void>(resolve_capability(requirement, target, component,
                                          bundle.cell_graph, bundle, catalog,
@@ -1063,12 +1071,13 @@ probe_program_target_capabilities(
     const RetainedBundle& retained_bundle,
     const VerifiedRetainedModelMap& retained_model_map,
     const ICatalogArtifactSource& catalog_artifact_store) {
-  if (!verify_retained_bundle_identity(retained_bundle) ||
-      retained_model_map.query().retained_bundle_id != retained_bundle.retained_bundle_id())
-    fail("reference capability inputs do not share one verified retained bundle");
+  if (!verify_retained_bundle_identity(retained_bundle))
+    fail("retained_bundle", core::ProblemKind::integrity_failed);
+  if (retained_model_map.query().retained_bundle_id != retained_bundle.retained_bundle_id())
+    fail("retained_model_map.retained_bundle_id", core::ProblemKind::mismatch);
   for (const auto& requirement : requirements)
     if (requirement.disposition != core::ProgramCapabilityDisposition::kRequired)
-      fail("reference capability probe requires required capabilities");
+      fail("capability_requirements.disposition", core::ProblemKind::not_allowed);
   const auto& bundle = retained_bundle.value();
   const auto catalog = load_qualified_catalog_closure(bundle, catalog_artifact_store);
   std::vector<std::optional<ProgramBindingUnresolvedReason>> result;
@@ -1079,7 +1088,9 @@ probe_program_target_capabilities(
                                           catalog_artifact_store);
     const auto& target = require_target_type(type, target_id);
     if (!retained_model_map.find_target(component_id, target_id))
-      fail("target has no exact retained model-map target");
+      fail("retained_model_map.targets[" + component_id.value() + "." +
+               target_id.value() + "]",
+           core::ProblemKind::missing);
     for (const auto& requirement : requirements) {
       try {
         static_cast<void>(resolve_capability(requirement, target, component,
@@ -1101,7 +1112,7 @@ bool probe_program_cell_capability(
     const RetainedBundle& retained_bundle,
     const ICatalogArtifactSource& catalog_artifact_store) {
   if (!verify_retained_bundle_identity(retained_bundle))
-    fail("reference capability input is not a verified retained bundle");
+    fail("retained_bundle", core::ProblemKind::integrity_failed);
   const auto& bundle = retained_bundle.value();
   const auto catalog = load_qualified_catalog_closure(bundle, catalog_artifact_store);
   const auto* definition = find_qualified_capability(
@@ -1112,11 +1123,14 @@ bool probe_program_cell_capability(
                     [&](const auto& value) {
                       return value.value().capability_id == requirement.capability_id;
                     }))
-      fail("cell capability retained definition revision does not match");
+      fail("capabilities[" + requirement.capability_id.value() +
+               "].capability_definition_revision",
+           core::ProblemKind::mismatch);
     return false;
   }
   if (definition->value().scope != core::CapabilityScope::kCellGlobal)
-    fail("cell capability selects a non-global retained definition");
+    fail("capabilities[" + requirement.capability_id.value() + "].scope",
+         core::ProblemKind::not_allowed);
   std::size_t count = 0U;
   for (const auto& provider : bundle.capability_provider_bindings) {
     const auto* target = std::get_if<core::CellGlobalCapabilityProviderTargetDTO>(&provider.target);
@@ -1125,7 +1139,9 @@ bool probe_program_cell_capability(
         provider.scope == core::CapabilityScope::kCellGlobal && target &&
         target->cell_id == bundle.cell_graph.cell_id) ++count;
   }
-  if (count > 1U) fail("ambiguous retained cell capability providers");
+  if (count > 1U)
+    fail("capability_provider_bindings[" + requirement.capability_id.value() + "]",
+         core::ProblemKind::ambiguous_reference);
   return count == 1U;
 }
 

@@ -1,0 +1,55 @@
+include "p2.fbs";
+
+namespace manyforge.link;
+
+// The browser's live Program status stream (OD-470 (aa): "the high-rate live
+// data to the browser (status deltas, ...) is binary FlatBuffers"; (bb):
+// "browser status as its own binary stream"). Composer -> browser, one
+// WebSocket per browser tab, binary messages.
+//
+// Its own root (own file identifier and schema version, checked by the
+// browser's Hello exchange, OD-470 (j), (v)) whose status messages carry the
+// P2 frame bytes unchanged: the engine's P2Frame (p2.fbs) as relayed by the
+// Manager on M2 and by Headless, so no hop decodes and re-encodes a delta
+// (each hop forwards the bytes it received). The browser verifies the inner
+// bytes with P2Frame's generated verifier and reads them zero-copy.
+//
+// Sequence numbers: the inner frames' P2 `sequence` values continue P2's
+// (common.fbs Hello): a browser that connects gets the snapshot of the state
+// Composer holds (P2Snapshot.sequence = the last P2 sequence applied), then
+// the relayed deltas in order.
+//
+// Today (0.4.1): Composer's `/ws/control` relays Headless's control session
+// JSON (`execution_control.v6`, inventory I-154); this root replaces its
+// Program status part. The non-status members of that session stay with S7's
+// control-session design.
+
+/// One relayed P2 frame: the exact bytes of a P2Frame message (file
+/// identifier "MFP2"), verified by the receiver with P2's verifier.
+table BrowserStatusRelay {
+  frame:[ubyte] (required);
+}
+
+/// Composer -> browser: Hello, then relayed P2 frames (the first a P2
+/// snapshot); browser -> Composer: its Hello only. An error frame ends the
+/// stream (a schema version mismatch, OD-470 (v)).
+union BrowserStatusMessage {
+  hello:Hello,
+  status:BrowserStatusRelay,
+  error:ErrorFrame
+}
+
+/// request_bytes: the browser sends only its Hello; P2's bound is reused
+/// (no new limit). answer_bytes: P2's bound, kMaximumProgramStatusMessageBytes
+/// 16 MiB + 1 KiB (program_link.hpp:100-101), plus this wrapper's fixed bytes
+/// (root offset, identifier, vtables, the union type, the vector length:
+/// under 64), so every P2 frame relays whole.
+/// path "hot": the status transitions of a running Program (OD-470 (u)).
+/// schema_version 2: the relayed P2 frames' version 3 (OD-516 (2)).
+table BrowserStatusFrame (schema_version: "2", json_api_version: "",
+                          request_bytes: "16778240", answer_bytes: "16778304", path: "hot") {
+  message:BrowserStatusMessage (required, json_tag: "");
+}
+
+root_type BrowserStatusFrame;
+file_identifier "MFBS";

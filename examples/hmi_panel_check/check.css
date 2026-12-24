@@ -1,0 +1,25 @@
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: #101418; color: #f0f0f0;
+  font-family: Arial, Helvetica, sans-serif; font-size: 20px; }
+#bar { overflow: hidden; background: #1c242c; }
+#bar button { float: left; width: 25%; height: 48px; font-size: 20px; color: #fff;
+  background: #2c3844; border: 1px solid #101418; }
+#bar button.on { background: #1565c0; }
+#bar button:active { background: #f9a825; color: #000; }
+.view { display: none; padding: 8px; }
+.view.on { display: block; }
+.big { font-size: 26px; font-weight: bold; line-height: 1.25; }
+.ok { color: #66ff66; } .bad { color: #ff6666; } .warn { color: #ffd54f; }
+pre { margin: 4px 0; font-size: 18px; white-space: pre-wrap; word-wrap: break-word; }
+button.act { height: 52px; min-width: 110px; font-size: 20px; margin: 3px;
+  color: #fff; background: #2e7d32; border: 1px solid #fff; }
+button.act:active { background: #f9a825; color: #000; }
+#tapbox { height: 90px; margin: 4px 0; background: #37474f; border: 2px solid #90a4ae;
+  text-align: center; line-height: 90px; font-size: 24px; }
+#tapbox:active { background: #f9a825; color: #000; }
+#scroller { height: 110px; overflow: auto; border: 2px solid #90a4ae; }
+#scroller div { height: 40px; line-height: 40px; padding-left: 8px; border-bottom: 1px solid #455a64; }
+#kbd { width: 70%; height: 44px; font-size: 22px; }
+#cells { overflow: hidden; }
+#cells span { float: left; width: 10%; height: 24px; font-size: 14px; overflow: hidden; }
+#banner { padding: 3px 8px; background: #263238; font-size: 16px; }

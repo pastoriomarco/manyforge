@@ -4,7 +4,7 @@ import type { JsonValue, ProgramTreeNode } from '../types/api';
 import { deploymentArmControlledStop, precisionContactStopWarnings } from './precisionContactStopWarnings';
 
 const intent = (stop: Record<string, JsonValue>): Record<string, JsonValue> => ({
-  api_version: 'manyforge.deployment_intent.v3',
+  api_version: 'manyforge.deployment_intent.v4',
   components: [{ component_id: 'robot', target_settings: { arm: { controlled_stop: stop } } }],
 });
 const compiled = (parameters: Record<string, JsonValue>): Record<string, JsonValue> => ({
@@ -40,8 +40,8 @@ describe('precisionContactStopWarnings', () => {
   });
 
   it('gives no warning where the setting does not apply to the mode', () => {
-    // Natural completion is not used by the hard stop; the substitution only by soft_on_path.
-    const settings = { allow_natural_completion_on_short_path: true, recoverable_substitution_mode: 'spring_back_hold' };
+    // Natural completion is not used by the hard stop; the fallbacks only by soft_on_path.
+    const settings = { allow_natural_completion_on_short_path: true, fallback_stop_modes: ['spring_back_hold'] };
     expect(precisionContactStopWarnings(probe('hard_deceleration'),
       compiled({ stop_mode: 'hard_deceleration', ...settings }))).toEqual([]);
     const fast = precisionContactStopWarnings(probe('spring_back_fast'),
@@ -50,10 +50,10 @@ describe('precisionContactStopWarnings', () => {
     expect(fast[0]).toContain(NATURAL);
   });
 
-  it('warns on a substitution with soft_on_path, from a compiled Deployment', () => {
+  it('warns on a fallback with soft_on_path, from a compiled Deployment', () => {
     const document = compiled({
       stop_mode: 'soft_on_path', allow_natural_completion_on_short_path: false,
-      recoverable_substitution_mode: 'spring_back_hold',
+      fallback_stop_modes: ['spring_back_hold'],
     });
     expect(deploymentArmControlledStop(document, 'robot', 'arm')).toEqual({
       stopMode: 'soft_on_path', allowNaturalCompletion: false, fallbackStopModes: ['spring_back_hold'],

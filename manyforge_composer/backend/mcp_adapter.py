@@ -19,17 +19,23 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.convertors import PathConvertor
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
-from manyforge_headless_api.client import REQUEST_ID_HEADER, TRANSPORT_HEADER
+from manyforge_headless_api.client import REQUEST_ID_HEADER
+from manyforge_headless_api.edge_rejections import invalid_request_rejection
 from manyforge_headless_api.control_protocol import is_stop_command
+from manyforge_headless_api.versions import software_version
 
-from .app import _LOGGED_ERROR_CODE
+from .app import _LOGGED_ERROR_CODE, IN_PROCESS_MCP_CALLER, McpCaller, count_edge_rejection
+from .observability_index import index_routes
+from .read_schemas import COMPOSER_READS
+from manyforge_headless_api.read_schemas import response_schema, schema_id
+from manyforge_headless_api.request_validation import request_validation_detail
 from .security import SecurityConfig
 
 logger = logging.getLogger(__name__)
@@ -38,8 +44,24 @@ logger = logging.getLogger(__name__)
 _OUTER_REQUEST_ID: ContextVar[str | None] = ContextVar(
     "manyforge_mcp_outer_request_id", default=None
 )
+# The address of the MCP client whose tool call is being carried out.
+_OUTER_CLIENT_ADDRESS: ContextVar[str | None] = ContextVar(
+    "manyforge_mcp_outer_client_address", default=None
+)
 # A tool answer larger than this is not read for its refusal code.
 _MAXIMUM_LOGGED_ANSWER_BYTES = 64 * 1024
+# JSON reads whose route answers 204 (no body) while there is no value yet. The
+# tool declares that state in its outputSchema and answers it as structured
+# content, so a client validating against the schema accepts it.
+_NO_RESULT_YET: dict[str, str] = {
+    "/api/handeye/sessions/{session_id}/result": "no calibration record before a solve",
+}
+_NO_RESULT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"available": {"const": False}},
+    "required": ["available"],
+    "additionalProperties": False,
+}
 
 
 def _tool_error_code(response: httpx.Response) -> str | None:
@@ -70,77 +92,34 @@ def _tool_error_code(response: httpx.Response) -> str | None:
 # One routing inventory, also used to generate the public tool contract.
 # Each action names an existing route; callers never supply a URL or method.
 TOOL_ROUTES: dict[str, dict[str, tuple[str, str]]] = {
-    "manyforge_scene_state": {"read": ("GET", "/api/scene")},
     "manyforge_scene_edit": {"transact": ("POST", "/api/scene/transactions")},
     "manyforge_program_load": {
         "open_draft": ("POST", "/api/program/open-draft"),
         "new_draft": ("POST", "/api/program/new-draft"),
         "apply": ("POST", "/api/program/apply"),
-        # Where the Program Apply's row (its step and end) is read (OD-214).
-        "apply_status": ("GET", "/api/deployment/workspace"),
     },
     "manyforge_program_tree": {
-        "read": ("GET", "/api/program/draft"),
         "mutate": ("POST", "/api/program/draft/mutations"),
     },
     "manyforge_program_validate": {
-        "current": ("GET", "/api/program/draft"),
         "source": ("POST", "/api/program/validate"),
     },
     "manyforge_cycle_control": {
-        "state": ("GET", "/api/control/state"),
         "command": ("POST", "/api/control/commands"),
-        # Where a command's row (its step and end) is read (OD-214).
-        "status": ("GET", "/api/cycle/status"),
-    },
-    "manyforge_capabilities": {
-        "environment": ("GET", "/api/node-environment"),
-        "targets": ("GET", "/api/execution/targets"),
     },
     "manyforge_skills": {
-        "catalog": ("GET", "/api/skills"),
         "expand": ("POST", "/api/skills/expand"),
-        "assistant_modes": ("GET", "/api/assistant/modes"),
     },
     "manyforge_intervention": {
-        "state": ("GET", "/api/cycle/status"),
         "recover": ("POST", "/api/cycle/recovery-actions"),
         "manual_result": ("POST", "/api/program/runs/{program_run_id}/manual-result"),
-        "runtime_controls": (
-            "GET",
-            "/api/program/runs/{program_run_id}/runtime-controls",
-        ),
         "blackboard": ("POST", "/api/program/runs/{program_run_id}/blackboard-values"),
         "node_preview": (
             "POST",
             "/api/program/runs/{program_run_id}/node-correction-previews",
         ),
     },
-    "manyforge_execution_status": {
-        "state": ("GET", "/api/control/state"),
-        "run": ("GET", "/api/program/runs/{program_run_id}"),
-        "operation": ("GET", "/api/execution/operations/{operation_id}"),
-    },
-    "manyforge_debug_export": {
-        "export": ("GET", "/api/debug/export"),
-        "trace": ("GET", "/api/debug/export/ros2-medkit"),
-        "history": ("GET", "/api/execution/history"),
-        "event": ("GET", "/api/execution/history/{sequence}"),
-        "health": ("GET", "/api/execution/history/health"),
-        "program_recorder": ("GET", "/api/program/diagnostics/health"),
-    },
-    "manyforge_catalog": {
-        "list": ("GET", "/api/catalog"),
-        "entry": ("GET", "/api/catalog/{entry_id}"),
-    },
-    "manyforge_scene_snapshot": {
-        "capture": ("GET", "/api/scene/snapshot/render"),
-        "status": ("GET", "/api/scene/snapshot/status"),
-    },
-    "manyforge_files": {"browse": ("GET", "/api/files/browse")},
     "manyforge_deployment": {
-        "workspace": ("GET", "/api/deployment/workspace"),
-        "component_catalog": ("GET", "/api/deployment/component-catalog"),
         "open_draft": ("POST", "/api/deployment/open-draft"),
         "mutate": ("POST", "/api/deployment/draft/mutations"),
         "add_components": ("POST", "/api/deployment/draft/components"),
@@ -148,12 +127,9 @@ TOOL_ROUTES: dict[str, dict[str, tuple[str, str]]] = {
         "motion_limit": ("POST", "/api/deployment/draft/motion-target-limit"),
         "preview": ("POST", "/api/deployment/preview"),
         "apply": ("POST", "/api/deployment/apply"),
-        "effective": ("GET", "/api/deployment/effective"),
         "discard": ("POST", "/api/deployment/discard"),
         "revert_preview": ("POST", "/api/deployment/revert/preview"),
         "revert": ("POST", "/api/deployment/revert"),
-        "manager": ("GET", "/api/manager/status"),
-        "graph": ("GET", "/api/manager/graph"),
     },
     # The same server-side Load and New as the GUI.
     "manyforge_scenario": {
@@ -161,95 +137,106 @@ TOOL_ROUTES: dict[str, dict[str, tuple[str, str]]] = {
         "new": ("POST", "/api/scenario/new"),
         # The one Save of the open Scenario (OD-369).
         "save": ("POST", "/api/scenario-documents/save"),
-        # Where a Load's or New's row (its step and end) is read (OD-214).
-        "status": ("GET", "/api/deployment/workspace"),
     },
     "manyforge_components": {
-        "list": ("GET", "/api/components"),
         "action": ("POST", "/api/components/{component_id}/actions"),
         "group_action": ("POST", "/api/components/actions"),
-        "cell_latch": ("GET", "/api/cell/latch"),
-        "readiness": ("GET", "/api/program/readiness"),
     },
     "manyforge_io": {
-        "list": ("GET", "/api/io"),
         "set": ("POST", "/api/io/{signal_id}/set"),
     },
     "manyforge_kernel": {
-        "identity": ("GET", "/api/execution/identity"),
-        "targets": ("GET", "/api/execution/targets"),
-        "state": ("GET", "/api/execution/control-state"),
-        "diagnostics": ("GET", "/api/execution/diagnostics"),
         "motion_preview": ("POST", "/api/execution/motion-previews"),
         "capability_preview": ("POST", "/api/execution/capability-command-previews"),
         "submit": ("POST", "/api/execution/operations"),
-        "operation": ("GET", "/api/execution/operations/{operation_id}"),
         "reset": ("POST", "/api/execution/operations/{operation_id}/reset"),
         "stop": ("POST", "/api/execution/stops"),
         "stop_all": ("POST", "/api/execution/stop-all"),
         "scale": ("POST", "/api/execution/runtime-scale-control"),
-        "read_scale": ("GET", "/api/execution/runtime-scale-control"),
+        "mark_signal_recording": ("POST", "/api/execution/signal-recordings/marks"),
     },
     "manyforge_session": {
-        "status": ("GET", "/api/program/workspace"),
         "discard": ("POST", "/api/program/discard"),
         "revert": ("POST", "/api/program/revert"),
-        # Where the Program Revert's row (its step and end) is read (OD-214).
-        "apply_status": ("GET", "/api/deployment/workspace"),
     },
 }
 
 
 # Tools whose commands answer at acceptance (OD-214): the reply is the
-# command's row, and its outcome is that row's `end` in a status the tool
-# reads. Added to the tool's description.
+# command's row. The tool description names the read that carries its `end`.
 _COMMAND_OUTCOMES: dict[str, str] = {
     "manyforge_cycle_control": (
         " `command` returns at acceptance: the receipt "
         "(`manyforge.execution_command_receipt.v3`) names the command's "
         "`request_key` and, for a Program command, the runner's row in "
         "`command`. The outcome is that row's `end` (null while it runs) in "
-        "`runner_commands` of `status`, found by `request_key`."
+        "`runner_commands` of `manyforge_read_cycle_status`, found by `request_key`."
     ),
     "manyforge_intervention": (
         " `recover`, `manual_result` and `blackboard` return at acceptance "
         "with the runner's row (`manyforge.program_command_reply.v1`). The "
         "outcome is that row's `end` (null while it runs) in `runner_commands` "
-        "of `state`, found by the row's `request_key`."
+        "of `manyforge_read_cycle_status`, found by the row's `request_key`."
     ),
     "manyforge_deployment": (
         " `apply` and `revert` return at acceptance with the Apply's row "
         "(`manyforge.apply_command_reply.v1`). The outcome is that row's `end` "
-        "(null while it runs) in `apply_commands` of `workspace`, found by "
-        "`request_key`."
+        "(null while it runs) in `apply_commands` of "
+        "`manyforge_read_deployment_workspace`, found by `request_key`."
     ),
     "manyforge_program_load": (
         " `apply` returns at acceptance with the Apply's row "
         "(`manyforge.apply_command_reply.v1`). The outcome is that row's `end` "
-        "(null while it runs) in `apply_commands` of `apply_status`, found by "
-        "`request_key`; it ends once the Manager accepted the Apply, named by "
-        "the row's `step_source`."
+        "(null while it runs) in `apply_commands` of "
+        "`manyforge_read_deployment_workspace`, found by `request_key`; "
+        "it ends once the Manager accepted the Apply, named by the row's `step_source`."
     ),
     "manyforge_session": (
         " `revert` returns at acceptance with the Apply's row "
         "(`manyforge.apply_command_reply.v1`). The outcome is that row's `end` "
-        "(null while it runs) in `apply_commands` of `apply_status`, found by "
-        "`request_key`; it ends once the Manager accepted the Apply, named by "
-        "the row's `step_source`."
+        "(null while it runs) in `apply_commands` of "
+        "`manyforge_read_deployment_workspace`, found by `request_key`; "
+        "it ends once the Manager accepted the Apply, named by the row's `step_source`."
     ),
     "manyforge_scenario": (
         " `load` and `new` return at acceptance with the Apply's row "
         "(`manyforge.apply_command_reply.v1`). The outcome is that row's `end` "
-        "(null while it runs) in `apply_commands` of `status`, found by "
-        "`request_key`."
+        "(null while it runs) in `apply_commands` of "
+        "`manyforge_read_deployment_workspace`, found by `request_key`."
     ),
 }
+
+
+def read_tool_routes(app: FastAPI) -> dict[str, tuple[str, str]]:
+    """One read tool per JSON or image GET of the observability index."""
+
+    return {
+        row["mcp_tool"]: ("GET", row["path"])
+        for row in index_routes(app)
+        if row["mcp_tool"] is not None
+    }
+
+
+def tool_route(
+    name: str, action: str | None, read_routes: dict[str, tuple[str, str]]
+) -> tuple[str, str] | None:
+    """The route of a tool call: a generated read tool takes no action, a
+    grouped tool names one."""
+
+    if name in read_routes:
+        return read_routes[name] if action is None else None
+    return TOOL_ROUTES.get(name, {}).get(action) if action is not None else None
+
+
+class _ToolCallRefused(ValueError):
+    """A tool call this adapter refuses itself; its text is the adapter's."""
 
 
 class ToolArguments(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
-    action: str = Field(min_length=1, max_length=64)
+    # Absent for a generated read tool (one route per tool).
+    action: str | None = Field(default=None, min_length=1, max_length=64)
     path: dict[str, str] = Field(default_factory=dict, max_length=4)
     query: dict[str, Any] = Field(default_factory=dict, max_length=32)
     # The route, not this transport envelope, owns payload validation. In
@@ -361,8 +348,72 @@ def _checked_envelope(body: bytes) -> bytes:
     raise ValueError("duplicate member or non-finite number in MCP request")
 
 
+def _read_tool_contract(
+    api: dict[str, Any], name: str, path: str
+) -> dict[str, Any] | None:
+    operation = api["paths"].get(path, {}).get("get")
+    if operation is None:
+        return None
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+    for location in ("path", "query"):
+        parameters = [p for p in operation.get("parameters", []) if p["in"] == location]
+        if not parameters:
+            continue
+        keys = [p["name"] for p in parameters if p.get("required")]
+        properties[location] = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                # URL path components are string-encoded, including counters.
+                p["name"]: (
+                    {"type": "string", "minLength": 1, "maxLength": 512}
+                    if location == "path"
+                    else p["schema"]
+                )
+                for p in parameters
+            },
+            "required": keys,
+        }
+        if keys:
+            required.append(location)
+    summary = operation.get("description") or operation.get("summary") or ""
+    identifier = schema_id(path, COMPOSER_READS)
+    output = {}
+    if identifier != "image":
+        result = response_schema(identifier)
+        if identifier.endswith("[]"):
+            definitions = result.pop("definitions", {})
+            result = {"type": "object", "properties": {"result": result},
+                      "required": ["result"], "additionalProperties": False,
+                      "definitions": definitions}
+        if path in _NO_RESULT_YET:
+            definitions = result.pop("definitions", {})
+            result = {"definitions": definitions, "oneOf": [result, _NO_RESULT_SCHEMA]}
+        output["outputSchema"] = {"type": "object", **result}
+    return {
+        "name": name,
+        **output,
+        "description": f"Read GET {path}. {summary}".strip(),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": properties,
+            "required": required,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    }
+
+
 def tool_contracts(app: FastAPI) -> list[dict[str, Any]]:
-    """Derive action schemas from actual routes, never a second DTO copy."""
+    """Derive action schemas from actual routes, never a second DTO copy:
+    the grouped tools, then one read tool per GET of the observability
+    index."""
     api = app.openapi()
     result = []
     for name, actions in TOOL_ROUTES.items():
@@ -424,7 +475,7 @@ def tool_contracts(app: FastAPI) -> list[dict[str, Any]]:
                 properties["body"] = body
                 if request.get("required"):
                     required.append("body")
-            read_only &= method == "GET" or path in {
+            read_only &= path in {
                 "/api/program/validate",
                 "/api/skills/expand",
             }
@@ -460,6 +511,10 @@ def tool_contracts(app: FastAPI) -> list[dict[str, Any]]:
                     },
                 }
             )
+    for name, (_method, path) in read_tool_routes(app).items():
+        contract = _read_tool_contract(api, name, path)
+        if contract is not None:
+            result.append(contract)
     return result
 
 
@@ -471,6 +526,8 @@ class ComposerMcpAdapter:
         from mcp.server.transport_security import TransportSecuritySettings
 
         self._app = app
+        # The generated read tools: one per GET of the observability index.
+        self._read_routes = read_tool_routes(app)
         # The real routes' `{name:path}` parameters (e.g. a member signal
         # `<member_id>/<signal>` in `/api/io/{signal_id:path}/set`): their
         # values hold `/`, and each segment is checked as a path component.
@@ -483,7 +540,7 @@ class ComposerMcpAdapter:
             for route in app.routes
             if isinstance(route, Route)
         }
-        server = Server("ManyForge", version="0.4.2")
+        server = Server("ManyForge", version=software_version())
         contracts = [types.Tool.model_validate(value) for value in tool_contracts(app)]
 
         @server.list_tools()
@@ -496,9 +553,12 @@ class ComposerMcpAdapter:
         async def call_tool(name: str, arguments: dict[str, Any]):
             outer = getattr(server.request_context.request, "state", None)
             token = _OUTER_REQUEST_ID.set(getattr(outer, "request_id", None))
+            peer = getattr(server.request_context.request, "client", None)
+            address_token = _OUTER_CLIENT_ADDRESS.set(getattr(peer, "host", None))
             try:
                 response = await self._logged_invoke(name, arguments)
             finally:
+                _OUTER_CLIENT_ADDRESS.reset(address_token)
                 _OUTER_REQUEST_ID.reset(token)
             if response.is_success and response.headers.get("content-type", "").startswith(
                 "image/"
@@ -510,14 +570,27 @@ class ComposerMcpAdapter:
                         data=base64.b64encode(response.content).decode("ascii"),
                     )
                 ]
-            route = TOOL_ROUTES[name][arguments["action"]][1]
+            route = tool_route(name, arguments.get("action"), self._read_routes)[1]
             text = (
                 response.content.decode("utf-8")
                 if _reserved_stop(route, arguments.get("body"))
                 else await run_in_threadpool(response.content.decode, "utf-8")
             )
+            structured = None
+            # A successful answer without a body (204: no result yet) is a read
+            # with no value: a read that declares it answers {"available": false}.
+            if response.status_code == 204 and route in _NO_RESULT_YET:
+                structured = {"available": False}
+            elif (
+                response.is_success
+                and response.status_code != 204
+                and name in self._read_routes
+            ):
+                value = await run_in_threadpool(json.loads, text)
+                structured = value if isinstance(value, dict) else {"result": value}
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=text)],
+                structuredContent=structured,
                 isError=not response.is_success,
             )
 
@@ -536,6 +609,7 @@ class ComposerMcpAdapter:
             try:
                 body = _checked_envelope(await Request(scope, receive).body())
             except (ValueError, UnicodeError, RecursionError):
+                self._refused(scope["client"][0] if scope.get("client") else None, "Invalid or ambiguous MCP JSON request")
                 await JSONResponse(
                     {
                         "jsonrpc": "2.0",
@@ -572,13 +646,25 @@ class ComposerMcpAdapter:
         async with manager.run():
             await manager.handle_request(scope, receive, send)
 
+    def _refused(self, client_address: str | None, message: str) -> None:
+        """Count one call this adapter refused itself, by its client."""
+
+        count_edge_rejection(
+            {"app": self._app, "client": None if client_address is None else (client_address, 0)},
+            invalid_request_rejection("invalid_request", "composer", message),
+        )
+
     async def _logged_invoke(
         self, name: str, arguments: dict[str, Any]
     ) -> httpx.Response:
         """Carry out one tool call and write its one log line."""
 
         action = arguments.get("action") if isinstance(arguments, dict) else None
-        route = TOOL_ROUTES.get(name, {}).get(action) if isinstance(action, str) else None
+        route = (
+            tool_route(name, action, self._read_routes)
+            if action is None or isinstance(action, str)
+            else None
+        )
         fields: dict[str, Any] = {
             "tool": name,
             "action": action,
@@ -592,6 +678,13 @@ class ComposerMcpAdapter:
             response = await self.invoke(name, arguments)
         except Exception as error:
             fields["error_type"] = type(error).__name__
+            # Refused here, before any route that would record it: why, never
+            # what the call carried.
+            if isinstance(error, _ToolCallRefused):
+                self._refused(_OUTER_CLIENT_ADDRESS.get(), str(error))
+            elif isinstance(error, ValidationError):
+                self._refused(_OUTER_CLIENT_ADDRESS.get(), request_validation_detail(
+                    error.errors(), producer="composer", request_id=None)["message"])
             raise
         else:
             fields["status_code"] = response.status_code
@@ -611,13 +704,13 @@ class ComposerMcpAdapter:
 
     async def invoke(self, name: str, arguments: dict[str, Any]) -> httpx.Response:
         args = ToolArguments.model_validate(arguments)
-        route = TOOL_ROUTES.get(name, {}).get(args.action)
+        route = tool_route(name, args.action, self._read_routes)
         if route is None:
-            raise ValueError("unknown ManyForge tool or action")
+            raise _ToolCallRefused("unknown ManyForge tool or action")
         method, path = route
         expected = set(re.findall(r"\{([^{}]+)\}", path))
         if set(args.path) != expected:
-            raise ValueError("path fields do not match this action")
+            raise _ToolCallRefused("path fields do not match this action")
         multi_segment = self._multi_segment.get(path, set())
         for key, value in args.path.items():
             segments = value.split("/") if key in multi_segment else [value]
@@ -626,10 +719,10 @@ class ComposerMcpAdapter:
                 or re.fullmatch(r"[A-Za-z0-9_.:-]+", segment) is None
                 for segment in segments
             ):
-                raise ValueError("invalid path component")
+                raise _ToolCallRefused("invalid path component")
             path = path.replace("{" + key + "}", value)
         if method == "GET" and args.body is not None:
-            raise ValueError("read actions do not accept a body")
+            raise _ToolCallRefused("read actions do not accept a body")
         # No network round trip or alternate route policy. The existing app
         # preserves sync-route offloading and execution/Stop lane selection.
         async with httpx.AsyncClient(
@@ -652,14 +745,19 @@ class ComposerMcpAdapter:
                         body = b"null"  # the Stop route forwards it as `{}`
                 else:
                     body = await run_in_threadpool(encode_body)
-            # Marked as the MCP adapter's, under the outer request's id.
-            headers = {"Content-Type": "application/json", TRANSPORT_HEADER: "mcp"}
+            # Under the outer request's id. The adapter's mark and the MCP
+            # client's address go to the app in-process, never as headers.
+            headers = {"Content-Type": "application/json"}
             if (outer_request_id := _OUTER_REQUEST_ID.get()) is not None:
                 headers[REQUEST_ID_HEADER] = outer_request_id
-            return await client.request(
-                method,
-                path,
-                params=args.query,
-                content=body,
-                headers=headers,
-            )
+            caller_token = IN_PROCESS_MCP_CALLER.set(McpCaller(_OUTER_CLIENT_ADDRESS.get()))
+            try:
+                return await client.request(
+                    method,
+                    path,
+                    params=args.query,
+                    content=body,
+                    headers=headers,
+                )
+            finally:
+                IN_PROCESS_MCP_CALLER.reset(caller_token)

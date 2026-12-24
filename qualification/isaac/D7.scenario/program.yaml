@@ -1,0 +1,220 @@
+{
+  "api_version": "manyforge.program.v5",
+  "catalog": {
+    "api_version": "manyforge.node_catalog.v4",
+    "content_version": "5.2.0"
+  },
+  "forest": [
+    {
+      "children": [
+        {
+          "children": [
+
+          ],
+          "instance_id": "remove_isaac_cheese_box",
+          "node_id": "scene.remove_object",
+          "parameters": {
+            "scene_resource_id": "isaac_cheese_box"
+          }
+        },
+        {
+          "children": [
+
+          ],
+          "instance_id": "set_cheese_initial_pose",
+          "node_id": "simulation.set_entity_pose",
+          "parameters": {
+            "pose": {
+              "frame_ref": {
+                "kind": "cell_frame"
+              },
+              "orientation": {
+                "rpy_deg": [
+                  92.340746,
+                  -1.76826,
+                  -90.093258
+                ]
+              },
+              "position_m": [
+                -0.475038,
+                0.076595,
+                0.087827
+              ]
+            },
+            "scene_resource_id": "isaac_cheese_box"
+          }
+        }
+      ],
+      "instance_id": "qual_simulation_pose_after_remove",
+      "node_id": "sequence",
+      "parameters": {
+      }
+    }
+  ],
+  "parameters": [
+    {
+      "constraints": {
+        "max_inclusive": 1,
+        "min_exclusive": 0
+      },
+      "default": 0.4,
+      "description": "Velocity scale for all moves.",
+      "parameter_id": "velocity_scale",
+      "type": "float64"
+    }
+  ],
+  "positions": {
+  },
+  "program_profile": "manyforge-cell-v1",
+  "scene": [
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            92.340746,
+            -1.76826,
+            -90.093258
+          ]
+        },
+        "position_m": [
+          -0.455038,
+          0.076595,
+          0.087827
+        ]
+      },
+      "resource_roles": [
+        "pick_object"
+      ],
+      "scene_resource_id": "isaac_cheese_box",
+      "shape": {
+        "mesh_resource_uri": "../../../examples/isaac_manipulator_scene_light/meshes/mac_n_cheese_centered_collider_cooked.obj",
+        "mesh_scale": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "type": "mesh"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            -7.6e-05,
+            0.162992,
+            0.006698
+          ]
+        },
+        "position_m": [
+          -0.561839,
+          -0.367252,
+          0.073459
+        ]
+      },
+      "scene_resource_id": "isaac_small_klt",
+      "shape": {
+        "mesh_resource_uri": "../../../examples/isaac_manipulator_scene_light/meshes/World__small_KLT_collider_primitives.obj",
+        "mesh_scale": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "type": "mesh"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            -2.1e-05,
+            -0.104678,
+            -4.0e-05
+          ]
+        },
+        "position_m": [
+          0.27161648869514465,
+          -0.35853588581085205,
+          0.07468909025192261
+        ]
+      },
+      "scene_resource_id": "isaac_small_klt_01",
+      "shape": {
+        "mesh_resource_uri": "../../../examples/isaac_manipulator_scene_light/meshes/World__small_KLT_01_collider_primitives.obj",
+        "mesh_scale": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "type": "mesh"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            89.988004,
+            0.106372,
+            173.509839
+          ]
+        },
+        "position_m": [
+          0.085370734333992,
+          -0.004780956543982029,
+          0.05248536914587021
+        ]
+      },
+      "scene_resource_id": "isaac_soup_can",
+      "shape": {
+        "mesh_resource_uri": "../../../examples/isaac_manipulator_scene_light/meshes/World__soup_can_collider_cooked.obj",
+        "mesh_scale": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "type": "mesh"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.0,
+          0.0,
+          -0.7695999827980996
+        ]
+      },
+      "scene_resource_id": "isaac_table_low_327",
+      "shape": {
+        "mesh_resource_uri": "../../../examples/isaac_manipulator_scene_light/meshes/background__table_low_327_collider_cooked.obj",
+        "mesh_scale": [
+          1.0,
+          1.5,
+          1.149999976
+        ],
+        "type": "mesh"
+      }
+    }
+  ],
+  "schema_version": "manyforge.composer_authoring_forest.v2"
+}

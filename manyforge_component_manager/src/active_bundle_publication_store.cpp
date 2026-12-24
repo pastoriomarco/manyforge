@@ -2,11 +2,12 @@
 
 #include "embedded_active_bundle_publication_schema.hpp"
 #include "sqlite_store_startup_internal.hpp"
+#include <manyforge_core/types/projection_common.hpp>
 #include <charconv>
 #include <manyforge_persistence/sqlite_read_only_preflight.hpp>
 #include <manyforge_persistence/sqlite_record_writer.hpp>
+#include <manyforge_content_identity/content_identity.hpp>
 
-#include <openssl/evp.h>
 #include <sqlite3.h>
 
 #if SQLITE_VERSION_NUMBER < 3037000
@@ -18,13 +19,11 @@
 #endif
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
-#include <span>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -47,8 +46,8 @@ using manyforge::core::ErrorDTO;
 using manyforge::core::NamedApplyPublicationTransactionDTO;
 using manyforge::core::Result;
 
-constexpr std::string_view kDigestPrefix =
-    "manyforge.active-bundle-publication-store.v1";
+constexpr std::string_view kDigestApiVersion =
+    "manyforge.active-bundle-publication-store.v2";
 constexpr int kBusyTimeoutMilliseconds = 10000;
 constexpr std::int64_t kWalCheckpointTargetBytes =
     16LL * 1024LL * 1024LL;
@@ -57,29 +56,35 @@ constexpr std::int64_t kExpectedSchemaObjectCardinality = 8;
 [[noreturn]] void ThrowSqlite(
     sqlite3* database,
     const int result,
-    const std::string_view context) {
+    const std::string_view operation) {
   const std::string detail =
       database == nullptr ? sqlite3_errstr(result) : sqlite3_errmsg(database);
   if (result == SQLITE_FULL || result == SQLITE_TOOBIG) {
     throw ActiveBundlePublicationLimitError(
-        std::string(context) + ": SQLite storage ceiling exhausted: " +
+        std::string(operation), core::ProblemKind::too_large, std::nullopt,
         detail);
   }
-  if (result == SQLITE_BUSY || result == SQLITE_LOCKED ||
-      result == SQLITE_CONSTRAINT) {
+  if (result == SQLITE_BUSY || result == SQLITE_LOCKED) {
     throw ActiveBundlePublicationConflictError(
-        std::string(context) + ": " + detail);
+        std::string(operation), core::ProblemKind::not_allowed, std::nullopt,
+        detail);
+  }
+  if (result == SQLITE_CONSTRAINT) {
+    throw ActiveBundlePublicationConflictError(
+        std::string(operation), core::ProblemKind::mismatch, std::nullopt,
+        detail);
   }
   throw ActiveBundlePublicationStoreError(
-      std::string(context) + ": " + detail);
+      std::string(operation), core::ProblemKind::integrity_failed,
+      std::nullopt, detail);
 }
 
 void Check(
     sqlite3* database,
     const int result,
-    const std::string_view context) {
+    const std::string_view operation) {
   if (result != SQLITE_OK && result != SQLITE_DONE && result != SQLITE_ROW) {
-    ThrowSqlite(database, result, context);
+    ThrowSqlite(database, result, operation);
   }
 }
 
@@ -92,13 +97,20 @@ void Exec(sqlite3* database, const std::string_view sql) {
         error == nullptr ? sqlite3_errmsg(database) : error;
     sqlite3_free(error);
     if (result == SQLITE_FULL || result == SQLITE_TOOBIG) {
-      throw ActiveBundlePublicationLimitError(detail);
+      throw ActiveBundlePublicationLimitError(
+          "sqlite.exec", core::ProblemKind::too_large, std::nullopt, detail);
     }
-    if (result == SQLITE_BUSY || result == SQLITE_LOCKED ||
-        result == SQLITE_CONSTRAINT) {
-      throw ActiveBundlePublicationConflictError(detail);
+    if (result == SQLITE_BUSY || result == SQLITE_LOCKED) {
+      throw ActiveBundlePublicationConflictError(
+          "sqlite.exec", core::ProblemKind::not_allowed, std::nullopt, detail);
     }
-    throw ActiveBundlePublicationStoreError(detail);
+    if (result == SQLITE_CONSTRAINT) {
+      throw ActiveBundlePublicationConflictError(
+          "sqlite.exec", core::ProblemKind::mismatch, std::nullopt, detail);
+    }
+    throw ActiveBundlePublicationStoreError(
+        "sqlite.exec", core::ProblemKind::integrity_failed, std::nullopt,
+        detail);
   }
 }
 
@@ -110,7 +122,7 @@ class Statement final {
         database_,
         sqlite3_prepare_v2(
             database_, std::string(sql).c_str(), -1, &statement_, nullptr),
-        "prepare SQLite statement");
+        "sqlite.prepare");
   }
 
   ~Statement() {
@@ -131,14 +143,14 @@ class Statement final {
             value.data(),
             static_cast<int>(value.size()),
             SQLITE_TRANSIENT),
-        "bind SQLite text");
+        "sqlite.bind");
   }
 
   void Bind(const int index, const std::int64_t value) {
     Check(
         database_,
         sqlite3_bind_int64(statement_, index, value),
-        "bind SQLite integer");
+        "sqlite.bind");
   }
 
   [[nodiscard]] bool Step() {
@@ -149,18 +161,16 @@ class Statement final {
     if (result == SQLITE_DONE) {
       return false;
     }
-    ThrowSqlite(database_, result, "step SQLite statement");
+    ThrowSqlite(database_, result, "sqlite.step");
   }
 
   [[nodiscard]] std::string Text(const int column) const {
     if (sqlite3_column_type(statement_, column) != SQLITE_TEXT) {
-      throw ActiveBundlePublicationIntegrityError(
-          "stored publication text column has an invalid SQLite type");
+      throw ActiveBundlePublicationIntegrityError("sqlite.column", core::ProblemKind::wrong_type);
     }
     const auto* text = sqlite3_column_text(statement_, column);
     if (text == nullptr) {
-      throw ActiveBundlePublicationIntegrityError(
-          "stored publication text column is null");
+      throw ActiveBundlePublicationIntegrityError("sqlite.column", core::ProblemKind::missing);
     }
     return {
         reinterpret_cast<const char*>(text),
@@ -170,8 +180,7 @@ class Statement final {
 
   [[nodiscard]] std::int64_t Integer(const int column) const {
     if (sqlite3_column_type(statement_, column) != SQLITE_INTEGER) {
-      throw ActiveBundlePublicationIntegrityError(
-          "stored publication integer column has an invalid SQLite type");
+      throw ActiveBundlePublicationIntegrityError("sqlite.column", core::ProblemKind::wrong_type);
     }
     return sqlite3_column_int64(statement_, column);
   }
@@ -210,13 +219,11 @@ class Transaction final {
 std::int64_t ScalarInteger(sqlite3* database, const std::string_view sql) {
   Statement statement(database, sql);
   if (!statement.Step()) {
-    throw ActiveBundlePublicationIntegrityError(
-        "SQLite scalar row is missing");
+    throw ActiveBundlePublicationIntegrityError("sqlite", core::ProblemKind::missing);
   }
   const auto result = statement.Integer(0);
   if (statement.Step()) {
-    throw ActiveBundlePublicationIntegrityError(
-        "SQLite scalar query returned multiple rows");
+    throw ActiveBundlePublicationIntegrityError("sqlite", core::ProblemKind::cardinality);
   }
   return result;
 }
@@ -248,9 +255,7 @@ SchemaObjects ReadSchemaObjects(sqlite3* database) {
   while (statement.Step()) {
     ++count;
     if (count > kExpectedSchemaObjectCardinality) {
-      throw ActiveBundlePublicationIntegrityError(
-          "publication-store schema object cardinality exceeds the "
-          "versioned artifact");
+      throw ActiveBundlePublicationIntegrityError("sqlite.schema", core::ProblemKind::cardinality);
     }
     objects.emplace(
         std::make_pair(statement.Text(0), statement.Text(1)),
@@ -275,15 +280,15 @@ const SchemaObjects& ExpectedSchemaObjects() {
         sqlite3_close(database);
       }
       throw ActiveBundlePublicationStoreError(
-          "open in-memory publication schema validator: " + detail);
+          "database_path", core::ProblemKind::integrity_failed, std::nullopt,
+          detail);
     }
     try {
       Exec(database, detail::kEmbeddedActiveBundlePublicationSchema);
       auto objects = ReadSchemaObjects(database);
       if (objects.size() !=
           static_cast<std::size_t>(kExpectedSchemaObjectCardinality)) {
-        throw ActiveBundlePublicationStoreError(
-            "embedded publication schema object cardinality is invalid");
+        throw ActiveBundlePublicationStoreError("sqlite.schema", core::ProblemKind::cardinality);
       }
       sqlite3_close(database);
       return objects;
@@ -304,29 +309,15 @@ void ValidateBoundedIdentity(
         const auto byte = static_cast<unsigned char>(character);
         return byte < 0x21U || byte > 0x7EU;
       })) {
-    throw std::invalid_argument(
-        std::string(label) +
-        " must be a bounded non-empty printable ASCII identity");
+    throw core::ProblemError(std::string(label), core::ProblemKind::invalid_identifier);
   }
-}
-
-bool IsSha256Digest(const std::string_view value) {
-  return value.size() == 71U && value.starts_with("sha256:") &&
-      std::all_of(
-             value.begin() + 7,
-             value.end(),
-             [](const char character) {
-               return (character >= '0' && character <= '9') ||
-                   (character >= 'a' && character <= 'f');
-             });
 }
 
 void ValidateDigest(
     const std::string_view value,
     const std::string_view label) {
-  if (!IsSha256Digest(value)) {
-    throw std::invalid_argument(
-        std::string(label) + " must be a lowercase sha256 digest");
+  if (!core::IsExactLowercaseSha256Digest(value)) {
+    throw core::ProblemError(std::string(label), core::ProblemKind::invalid_value);
   }
 }
 
@@ -337,109 +328,23 @@ std::int64_t CheckedSigned(
       value >
           static_cast<std::uint64_t>(
               std::numeric_limits<std::int64_t>::max())) {
-    throw std::invalid_argument(
-        std::string(label) +
-        " must fit the positive signed SQLite int64 range");
+    throw core::ProblemError(std::string(label), core::ProblemKind::out_of_range);
   }
   return static_cast<std::int64_t>(value);
 }
 
-std::string Hex(const std::span<const unsigned char> bytes) {
-  constexpr std::array<char, 16> kHex{
-      '0', '1', '2', '3', '4', '5', '6', '7',
-      '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-  };
-  std::string result;
-  result.reserve(bytes.size() * 2U);
-  for (const auto byte : bytes) {
-    result.push_back(kHex[byte >> 4U]);
-    result.push_back(kHex[byte & 0x0FU]);
-  }
-  return result;
-}
+using content_identity::CanonicalValue;
+using content_identity::nonnegative_int64_value;
 
-std::string RawDigest(const std::span<const std::byte> bytes) {
-  std::array<unsigned char, EVP_MAX_MD_SIZE> output{};
-  unsigned int output_length = 0;
-  auto* context = EVP_MD_CTX_new();
-  if (context == nullptr) {
-    throw ActiveBundlePublicationIntegrityError(
-        "cannot allocate SHA-256 context");
-  }
-  const auto release = [&]() { EVP_MD_CTX_free(context); };
-  if (EVP_DigestInit_ex(context, EVP_sha256(), nullptr) != 1 ||
-      EVP_DigestUpdate(context, bytes.data(), bytes.size()) != 1 ||
-      EVP_DigestFinal_ex(context, output.data(), &output_length) != 1) {
-    release();
-    throw ActiveBundlePublicationIntegrityError(
-        "SHA-256 computation failed");
-  }
-  release();
-  return "sha256:" +
-      Hex(std::span<const unsigned char>(output.data(), output_length));
-}
-
-std::string RawDigest(const std::string_view value) {
-  return RawDigest(
-      std::span<const std::byte>(
-          reinterpret_cast<const std::byte*>(value.data()), value.size()));
-}
-
-std::string JsonString(const std::string_view value) {
-  std::string result{"\""};
-  result.reserve(value.size() + 2U);
-  for (const char character : value) {
-    if (character == '"' || character == '\\') {
-      result.push_back('\\');
-    }
-    result.push_back(character);
-  }
-  result.push_back('"');
-  return result;
-}
-
-using JsonField = std::pair<std::string, std::string>;
-
-std::string JsonObject(std::vector<JsonField> fields) {
-  std::sort(
-      fields.begin(),
-      fields.end(),
-      [](const auto& lhs, const auto& rhs) {
-        return lhs.first < rhs.first;
-      });
-  std::string result{"{"};
-  for (std::size_t index = 0; index < fields.size(); ++index) {
-    if (index != 0U) {
-      result.push_back(',');
-    }
-    result += JsonString(fields[index].first);
-    result.push_back(':');
-    result += fields[index].second;
-  }
-  result.push_back('}');
-  return result;
-}
-
-JsonField StringField(std::string name, const std::string_view value) {
-  return {std::move(name), JsonString(value)};
-}
-
-JsonField IntegerField(std::string name, const std::int64_t value) {
-  return {std::move(name), std::to_string(value)};
+CanonicalValue Text(const std::string_view value) {
+  return CanonicalValue(std::string(value));
 }
 
 std::string SemanticDigest(
     const std::string_view domain,
-    const std::string& canonical_payload) {
-  std::string preimage;
-  preimage.reserve(
-      kDigestPrefix.size() + domain.size() + canonical_payload.size() + 2U);
-  preimage.append(kDigestPrefix);
-  preimage.push_back('\0');
-  preimage.append(domain);
-  preimage.push_back('\0');
-  preimage.append(canonical_payload);
-  return RawDigest(preimage);
+    CanonicalValue::Object members) {
+  return content_identity::framed_sha256(
+      domain, kDigestApiVersion, CanonicalValue(std::move(members)));
 }
 
 enum class TransactionKind {
@@ -454,7 +359,7 @@ enum class TransactionKind {
   const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
   if (error != std::errc{} || end != text.data() + text.size() || value == 0U ||
       std::to_string(value) != text)
-    throw std::runtime_error("stored Apply number is invalid");
+    throw ActiveBundlePublicationIntegrityError("manager_apply_publication_receipts.transaction_id", core::ProblemKind::invalid_value);
   return value;
 }
 
@@ -482,7 +387,7 @@ std::string_view ToString(const TransactionKind kind) {
     case TransactionKind::kNamedApply:
       return "named_apply";
   }
-  throw std::invalid_argument("unknown publication transaction kind");
+  throw core::ProblemError("publication_transaction.kind", core::ProblemKind::invalid_value);
 }
 
 TransactionKind ParseTransactionKind(const std::string_view value) {
@@ -492,15 +397,13 @@ TransactionKind ParseTransactionKind(const std::string_view value) {
   if (value == "named_apply") {
     return TransactionKind::kNamedApply;
   }
-  throw ActiveBundlePublicationIntegrityError(
-      "stored publication transaction kind is invalid");
+  throw ActiveBundlePublicationIntegrityError("manager_apply_publication_receipts.transaction_kind", core::ProblemKind::invalid_value);
 }
 
 RequestEncoding ValidateAndEncodeRequest(
     const ActiveBundlePublicationRequestDTO& request) {
   if (!request.valid()) {
-    throw std::invalid_argument(
-        "active-bundle publication request is structurally invalid");
+    throw core::ProblemError("publication_request", core::ProblemKind::invalid_value);
   }
   ValidateDigest(
       request.candidate_retained_bundle_id.value(),
@@ -567,41 +470,33 @@ std::string PublicationRequestDigest(
                  "stored compatibility retirement digest");
   return SemanticDigest(
       "publication-request",
-      JsonObject({
-          StringField(
-              "candidate_graph_revision",
-              request.candidate_graph_revision.value()),
-          StringField(
-              "candidate_retained_bundle_id",
-              request.candidate_retained_bundle_id.value()),
-          StringField(
-              "candidate_scene_content_hash",
-              request.candidate_projection_revision.scene_revision
-                  .content_hash.value()),
-          StringField(
-              "candidate_scene_id",
-              request.candidate_projection_revision.scene_revision.scene_id
-                  .value()),
-          IntegerField(
-              "candidate_scene_revision_id", encoded.scene_revision_id),
-          StringField("cell_id", cell_id.value()),
-          IntegerField(
-              "expected_previous_publication_generation",
-              encoded.expected_previous_generation),
-          StringField(
-              "obsolete_managed_command_surfaces_retired_evidence_digest",
-              compatibility_retirement_digest.value()),
-          StringField(
-              "private_materialization_content_digest",
-              request.private_materialization_content_digest.value()),
-          IntegerField(
-              "projection_stage_generation",
-              encoded.projection_stage_generation),
-          IntegerField(
-              "transaction_generation", encoded.transaction_generation),
-          StringField("transaction_id", encoded.transaction_id),
-          StringField("transaction_kind", ToString(encoded.kind)),
-      }));
+      {
+          {"candidate_graph_revision",
+           Text(request.candidate_graph_revision.value())},
+          {"candidate_retained_bundle_id",
+           Text(request.candidate_retained_bundle_id.value())},
+          {"candidate_scene_content_hash",
+           Text(request.candidate_projection_revision.scene_revision
+                    .content_hash.value())},
+          {"candidate_scene_id",
+           Text(request.candidate_projection_revision.scene_revision.scene_id
+                    .value())},
+          {"candidate_scene_revision_id",
+           nonnegative_int64_value(encoded.scene_revision_id)},
+          {"cell_id", Text(cell_id.value())},
+          {"expected_previous_publication_generation",
+           nonnegative_int64_value(encoded.expected_previous_generation)},
+          {"obsolete_managed_command_surfaces_retired_evidence_digest",
+           Text(compatibility_retirement_digest.value())},
+          {"private_materialization_content_digest",
+           Text(request.private_materialization_content_digest.value())},
+          {"projection_stage_generation",
+           nonnegative_int64_value(encoded.projection_stage_generation)},
+          {"transaction_generation",
+           nonnegative_int64_value(encoded.transaction_generation)},
+          {"transaction_id", Text(encoded.transaction_id)},
+          {"transaction_kind", Text(ToString(encoded.kind))},
+      });
 }
 
 std::string PublicPointerDigest(
@@ -610,45 +505,40 @@ std::string PublicPointerDigest(
     const std::string_view request_digest) {
   return SemanticDigest(
       "public-pointer",
-      JsonObject({
-          StringField("cell_id", cell_id.value()),
-          IntegerField("publication_generation", publication_generation),
-          StringField("request_digest", request_digest),
-      }));
+      {
+          {"cell_id", Text(cell_id.value())},
+          {"publication_generation",
+           nonnegative_int64_value(publication_generation)},
+          {"request_digest", Text(request_digest)},
+      });
 }
 
 std::filesystem::path ValidateDatabasePath(std::filesystem::path path) {
   if (path.empty() || path == ":memory:") {
-    throw std::invalid_argument(
-        "a durable filesystem publication-store path is required");
+    throw core::ProblemError("database_path", core::ProblemKind::empty);
   }
   std::error_code error;
   const auto status = std::filesystem::symlink_status(path, error);
   if (error &&
       error != std::make_error_code(std::errc::no_such_file_or_directory)) {
-    throw std::invalid_argument(
-        "cannot inspect publication-store database path");
+    throw core::ProblemError("database_path", core::ProblemKind::integrity_failed);
   }
   if (!error && std::filesystem::is_symlink(status)) {
-    throw std::invalid_argument(
-        "publication-store database path cannot be a symlink");
+    throw core::ProblemError("database_path", core::ProblemKind::wrong_type);
   }
   if (!error && std::filesystem::exists(status) &&
       !std::filesystem::is_regular_file(status)) {
-    throw std::invalid_argument(
-        "publication-store database path must be a regular file");
+    throw core::ProblemError("database_path", core::ProblemKind::wrong_type);
   }
   if (!error && std::filesystem::exists(status)) {
     const auto size = std::filesystem::file_size(path, error);
     if (error) {
-      throw std::invalid_argument(
-          "cannot inspect publication-store database size");
+      throw core::ProblemError("database_path", core::ProblemKind::integrity_failed);
     }
     if (size >
         static_cast<std::uintmax_t>(
             kMaximumActiveBundlePublicationDatabasePageImageBytes)) {
-      throw ActiveBundlePublicationLimitError(
-          "publication-store database file exceeds its ceiling");
+      throw ActiveBundlePublicationLimitError("database_path", core::ProblemKind::too_large);
     }
   }
   error.clear();
@@ -656,8 +546,7 @@ std::filesystem::path ValidateDatabasePath(std::filesystem::path path) {
       path.has_parent_path() ? path.parent_path() : std::filesystem::path{"."};
   if (!std::filesystem::exists(parent, error) ||
       !std::filesystem::is_directory(parent, error)) {
-    throw std::invalid_argument(
-        "publication-store database parent must exist");
+    throw core::ProblemError("database_path", core::ProblemKind::missing);
   }
   return path;
 }
@@ -670,23 +559,20 @@ void ValidatePublicationStoreMetadata(
       row.Text(1) != kActiveBundlePublicationStoreSchemaId ||
       row.Integer(2) != kActiveBundlePublicationStoreSchemaVersion ||
       row.Text(3) !=
-          RawDigest(detail::kEmbeddedActiveBundlePublicationSchema)) {
-    throw ActiveBundlePublicationIntegrityError(
-        "publication-store metadata mismatch");
+          content_identity::sha256_digest(
+              detail::kEmbeddedActiveBundlePublicationSchema)) {
+    throw ActiveBundlePublicationIntegrityError("publication_store_metadata", core::ProblemKind::mismatch);
   }
   if (row.Text(4) != cell_id.value()) {
-    throw ActiveBundlePublicationConflictError(
-        "active-bundle publication store belongs to a different cell");
+    throw ActiveBundlePublicationConflictError("cell_id", core::ProblemKind::mismatch);
   }
   if (row.Integer(5) != kMaximumActiveBundlePublicationReceipts ||
       row.Integer(6) !=
           kMaximumActiveBundlePublicationDatabasePageImageBytes) {
-    throw ActiveBundlePublicationIntegrityError(
-        "publication-store resource-limit metadata mismatch");
+    throw ActiveBundlePublicationIntegrityError("publication_store_metadata.limits", core::ProblemKind::mismatch);
   }
   if (row.Step()) {
-    throw ActiveBundlePublicationIntegrityError(
-        "publication-store metadata singleton is invalid");
+    throw ActiveBundlePublicationIntegrityError("publication_store_metadata", core::ProblemKind::cardinality);
   }
 }
 
@@ -700,24 +586,18 @@ void ValidatePublicationStoreIdentityAndSchema(
       ScalarInteger(database, "PRAGMA user_version");
   if (existing.empty()) {
     if (application_id != 0 || user_version != 0) {
-      throw ActiveBundlePublicationIntegrityError(
-          "schema-empty publication-store database has foreign SQLite "
-          "identity");
+      throw ActiveBundlePublicationIntegrityError("sqlite.application_id", core::ProblemKind::mismatch);
     }
     return;
   }
   if (application_id != kActiveBundlePublicationStoreSqliteApplicationId) {
-    throw ActiveBundlePublicationIntegrityError(
-        "publication-store SQLite application ID mismatch");
+    throw ActiveBundlePublicationIntegrityError("sqlite.application_id", core::ProblemKind::mismatch);
   }
   if (user_version != kActiveBundlePublicationStoreSchemaVersion) {
-    throw ActiveBundlePublicationIntegrityError(
-        "publication-store SQLite user version mismatch");
+    throw ActiveBundlePublicationIntegrityError("sqlite.user_version", core::ProblemKind::version_unsupported);
   }
   if (existing != ExpectedSchemaObjects()) {
-    throw ActiveBundlePublicationIntegrityError(
-        "publication-store schema objects differ from the versioned "
-        "artifact");
+    throw ActiveBundlePublicationIntegrityError("sqlite.schema", core::ProblemKind::mismatch);
   }
   ValidatePublicationStoreMetadata(database, cell_id);
 }
@@ -739,8 +619,8 @@ void PreflightPublicationStore(
         }));
   } catch (const persistence::SqliteReadOnlyPreflightError& error) {
     throw ActiveBundlePublicationIntegrityError(
-        "publication-store read-only preflight failed: " +
-        std::string(error.what()));
+        "sqlite.preflight", core::ProblemKind::integrity_failed, std::nullopt,
+        error.what());
   }
 }
 
@@ -760,19 +640,17 @@ class SqliteActiveBundlePublicationStore::Impl final {
       : database_path_(ValidateDatabasePath(std::move(database_path))),
         cell_id_(std::move(cell_id)),
         schema_artifact_digest_(
-            RawDigest(detail::kEmbeddedActiveBundlePublicationSchema)) {
+            content_identity::sha256_digest(
+              detail::kEmbeddedActiveBundlePublicationSchema)) {
     ValidateBoundedIdentity(cell_id_.value(), "cell_id");
     if (sqlite3_libversion_number() < 3037000) {
-      throw ActiveBundlePublicationStoreError(
-          "active-bundle publication storage requires SQLite 3.37.0 or "
-          "newer");
+      throw ActiveBundlePublicationStoreError("sqlite.version", core::ProblemKind::unsupported);
     }
     auto startup_lock =
         sqlite_startup_internal::TryAcquireManagerSqliteStoreStartupLock(
             std::chrono::milliseconds(kBusyTimeoutMilliseconds));
     if (!startup_lock.owns_lock()) {
-      throw ActiveBundlePublicationConflictError(
-          "timed out waiting for process-local publication-store startup");
+      throw ActiveBundlePublicationConflictError("startup_lock", core::ProblemKind::not_allowed);
     }
     PreflightPublicationStore(database_path_, cell_id_);
     const int flags =
@@ -789,13 +667,14 @@ class SqliteActiveBundlePublicationStore::Impl final {
         database_ = nullptr;
       }
       throw ActiveBundlePublicationStoreError(
-          "cannot open active-bundle publication store: " + detail);
+          "database_path", core::ProblemKind::integrity_failed, std::nullopt,
+          detail);
     }
     try {
       Check(
           database_,
           sqlite3_busy_timeout(database_, kBusyTimeoutMilliseconds),
-          "configure SQLite busy timeout");
+          "sqlite.busy_timeout");
       Configure();
       // Read schema and SQLite identity from one serialized WAL snapshot.  A
       // non-transactional first-open check can otherwise interleave those
@@ -836,8 +715,7 @@ class SqliteActiveBundlePublicationStore::Impl final {
 
   void RequireOpen() const {
     if (closed_ || database_ == nullptr) {
-      throw ActiveBundlePublicationStoreClosedError(
-          "active-bundle publication store is closed");
+      throw ActiveBundlePublicationStoreClosedError("journal", core::ProblemKind::not_allowed);
     }
   }
 
@@ -861,8 +739,7 @@ class SqliteActiveBundlePublicationStore::Impl final {
         nullptr);
     const auto result = sqlite3_close(database_);
     if (result != SQLITE_OK) {
-      ThrowSqlite(
-          database_, result, "close active-bundle publication store");
+      ThrowSqlite(database_, result, "sqlite.close");
     }
     database_ = nullptr;
     closed_ = true;
@@ -871,13 +748,12 @@ class SqliteActiveBundlePublicationStore::Impl final {
   void Configure() {
     Exec(database_, "PRAGMA foreign_keys = ON");
     if (ScalarInteger(database_, "PRAGMA foreign_keys") != 1) {
-      throw ActiveBundlePublicationIntegrityError(
-          "SQLite foreign-key enforcement is required");
+      throw ActiveBundlePublicationIntegrityError("sqlite.foreign_keys", core::ProblemKind::not_allowed);
     }
     Check(
         database_,
         sqlite3_busy_timeout(database_, kBusyTimeoutMilliseconds),
-        "configure SQLite busy timeout");
+        "sqlite.busy_timeout");
     const auto deadline =
         std::chrono::steady_clock::now() +
         std::chrono::milliseconds(kBusyTimeoutMilliseconds);
@@ -885,8 +761,7 @@ class SqliteActiveBundlePublicationStore::Impl final {
       try {
         Statement journal_mode(database_, "PRAGMA journal_mode = WAL");
         if (!journal_mode.Step() || journal_mode.Text(0) != "wal") {
-          throw ActiveBundlePublicationIntegrityError(
-              "SQLite WAL journal mode is required");
+          throw ActiveBundlePublicationIntegrityError("sqlite.journal_mode", core::ProblemKind::not_allowed);
         }
         break;
       } catch (const ActiveBundlePublicationConflictError&) {
@@ -898,51 +773,43 @@ class SqliteActiveBundlePublicationStore::Impl final {
     }
     Exec(database_, "PRAGMA synchronous = NORMAL");
     if (ScalarInteger(database_, "PRAGMA synchronous") != 1) {
-      throw ActiveBundlePublicationIntegrityError(
-          "SQLite NORMAL synchronous mode is required");
+      throw ActiveBundlePublicationIntegrityError("sqlite.synchronous", core::ProblemKind::not_allowed);
     }
     Exec(database_, "PRAGMA trusted_schema = OFF");
     if (ScalarInteger(database_, "PRAGMA trusted_schema") != 0) {
-      throw ActiveBundlePublicationIntegrityError(
-          "SQLite untrusted-schema mode is required");
+      throw ActiveBundlePublicationIntegrityError("sqlite.trusted_schema", core::ProblemKind::not_allowed);
     }
     Exec(database_, "PRAGMA recursive_triggers = OFF");
     if (ScalarInteger(database_, "PRAGMA recursive_triggers") != 0) {
-      throw ActiveBundlePublicationIntegrityError(
-          "SQLite recursive triggers must remain disabled");
+      throw ActiveBundlePublicationIntegrityError("sqlite.recursive_triggers", core::ProblemKind::not_allowed);
     }
     Exec(database_, "PRAGMA wal_autocheckpoint = 1000");
     if (ScalarInteger(database_, "PRAGMA wal_autocheckpoint") != 1000) {
-      throw ActiveBundlePublicationIntegrityError(
-          "SQLite WAL autocheckpoint policy is required");
+      throw ActiveBundlePublicationIntegrityError("sqlite.wal_autocheckpoint", core::ProblemKind::not_allowed);
     }
     const auto journal_size_limit = ScalarInteger(
         database_,
         "PRAGMA journal_size_limit = " +
             std::to_string(kWalCheckpointTargetBytes));
     if (journal_size_limit != kWalCheckpointTargetBytes) {
-      throw ActiveBundlePublicationIntegrityError(
-          "SQLite WAL journal-size policy is required");
+      throw ActiveBundlePublicationIntegrityError("sqlite.journal_size_limit", core::ProblemKind::not_allowed);
     }
     const auto page_size = ScalarInteger(database_, "PRAGMA page_size");
     if (page_size <= 0) {
-      throw ActiveBundlePublicationIntegrityError(
-          "SQLite page size is invalid");
+      throw ActiveBundlePublicationIntegrityError("sqlite.page_size", core::ProblemKind::invalid_value);
     }
     const auto maximum_pages = std::max<std::int64_t>(
         1,
         kMaximumActiveBundlePublicationDatabasePageImageBytes / page_size);
     const auto page_count = ScalarInteger(database_, "PRAGMA page_count");
     if (page_count < 0 || page_count > maximum_pages) {
-      throw ActiveBundlePublicationLimitError(
-          "SQLite publication database page image exceeds its ceiling");
+      throw ActiveBundlePublicationLimitError("sqlite.page_image", core::ProblemKind::too_large);
     }
     const auto effective_maximum_pages = ScalarInteger(
         database_,
         "PRAGMA max_page_count = " + std::to_string(maximum_pages));
     if (effective_maximum_pages != maximum_pages) {
-      throw ActiveBundlePublicationLimitError(
-          "SQLite publication database page ceiling could not be enforced");
+      throw ActiveBundlePublicationLimitError("sqlite.max_page_count", core::ProblemKind::too_large);
     }
     sqlite3_limit(
         database_,
@@ -959,9 +826,7 @@ class SqliteActiveBundlePublicationStore::Impl final {
     if (existing.empty()) {
       if (ScalarInteger(database_, "PRAGMA application_id") != 0 ||
           ScalarInteger(database_, "PRAGMA user_version") != 0) {
-        throw ActiveBundlePublicationIntegrityError(
-            "schema-empty publication-store database has foreign SQLite "
-            "identity");
+        throw ActiveBundlePublicationIntegrityError("sqlite.application_id", core::ProblemKind::mismatch);
       }
       Exec(database_, detail::kEmbeddedActiveBundlePublicationSchema);
       Statement metadata(
@@ -973,7 +838,8 @@ class SqliteActiveBundlePublicationStore::Impl final {
       metadata.Bind(1, kActiveBundlePublicationStoreSchemaId);
       metadata.Bind(2, kActiveBundlePublicationStoreSchemaVersion);
       metadata.Bind(
-          3, RawDigest(detail::kEmbeddedActiveBundlePublicationSchema));
+          3, content_identity::sha256_digest(
+              detail::kEmbeddedActiveBundlePublicationSchema));
       metadata.Bind(4, cell_id_.value());
       metadata.Bind(5, kMaximumActiveBundlePublicationReceipts);
       metadata.Bind(
@@ -987,14 +853,11 @@ class SqliteActiveBundlePublicationStore::Impl final {
           ") VALUES (1,0,'','')");
     } else if (
         !existing.contains({"table", "publication_store_metadata"})) {
-      throw ActiveBundlePublicationIntegrityError(
-          "non-empty database lacks publication-store metadata");
+      throw ActiveBundlePublicationIntegrityError("publication_store_metadata", core::ProblemKind::missing);
     }
     ValidateMetadataLocked();
     if (ReadSchemaObjects(database_) != ExpectedSchemaObjects()) {
-      throw ActiveBundlePublicationIntegrityError(
-          "publication-store schema objects differ from the versioned "
-          "artifact");
+      throw ActiveBundlePublicationIntegrityError("sqlite.schema", core::ProblemKind::mismatch);
     }
     transaction.Commit();
   }
@@ -1002,13 +865,11 @@ class SqliteActiveBundlePublicationStore::Impl final {
   void ValidateMetadataLocked() const {
     if (ScalarInteger(database_, "PRAGMA application_id") !=
         kActiveBundlePublicationStoreSqliteApplicationId) {
-      throw ActiveBundlePublicationIntegrityError(
-          "publication-store SQLite application ID mismatch");
+      throw ActiveBundlePublicationIntegrityError("sqlite.application_id", core::ProblemKind::mismatch);
     }
     if (ScalarInteger(database_, "PRAGMA user_version") !=
         kActiveBundlePublicationStoreSchemaVersion) {
-      throw ActiveBundlePublicationIntegrityError(
-          "publication-store SQLite user version mismatch");
+      throw ActiveBundlePublicationIntegrityError("sqlite.user_version", core::ProblemKind::version_unsupported);
     }
     ValidatePublicationStoreMetadata(database_, cell_id_);
   }
@@ -1032,8 +893,7 @@ class SqliteActiveBundlePublicationStore::Impl final {
     if (publication_generation <= 0 || transaction_generation <= 0 ||
         candidate_scene_revision_id <= 0 ||
         expected_previous_generation < 0 || projection_stage_generation < 0) {
-      throw ActiveBundlePublicationIntegrityError(
-          "stored publication contains an invalid generation");
+      throw ActiveBundlePublicationIntegrityError("manager_apply_publication_receipts.generation", core::ProblemKind::invalid_value);
     }
 
     core::ActiveBundlePublicationTransactionRefDTO transaction_ref =
@@ -1070,17 +930,19 @@ class SqliteActiveBundlePublicationStore::Impl final {
     RequestEncoding encoded;
     try {
       encoded = ValidateAndEncodeRequest(request);
-    } catch (const std::invalid_argument& error) {
+    } catch (const core::ProblemError& error) {
       throw ActiveBundlePublicationIntegrityError(
-          std::string("stored publication request is invalid: ") +
-          error.what());
+          core::ProblemError(error.problem())
+              .Within("manager_apply_publication_receipts.request")
+              .problem());
+    } catch (const std::invalid_argument&) {
+      throw ActiveBundlePublicationIntegrityError("manager_apply_publication_receipts.request", core::ProblemKind::integrity_failed);
     }
     if ((encoded.kind == TransactionKind::kBootstrap &&
          projection_stage_generation != 0) ||
         (encoded.kind == TransactionKind::kNamedApply &&
          projection_stage_generation <= 0)) {
-      throw ActiveBundlePublicationIntegrityError(
-          "stored compatibility stage coordinate is invalid");
+      throw ActiveBundlePublicationIntegrityError("manager_apply_publication_receipts.projection_stage_generation", core::ProblemKind::invalid_value);
     }
     encoded.projection_stage_generation = projection_stage_generation;
     const auto expected_request_digest =
@@ -1090,8 +952,7 @@ class SqliteActiveBundlePublicationStore::Impl final {
         cell_id_, publication_generation, expected_request_digest);
     if (request_digest != expected_request_digest ||
         public_pointer_digest != expected_pointer_digest) {
-      throw ActiveBundlePublicationIntegrityError(
-          "stored active-bundle publication digest is inconsistent");
+      throw ActiveBundlePublicationIntegrityError("manager_apply_publication_receipts.digest", core::ProblemKind::mismatch);
     }
     return StoredReceipt{
         ActiveBundlePublicationReceiptDTO{
@@ -1116,13 +977,11 @@ class SqliteActiveBundlePublicationStore::Impl final {
         "durable_public_pointer_content_digest "
         "FROM active_bundle_publication_head");
     if (!row.Step() || row.Integer(0) != 1) {
-      throw ActiveBundlePublicationIntegrityError(
-          "active-bundle publication head singleton is invalid");
+      throw ActiveBundlePublicationIntegrityError("active_bundle_publication_head", core::ProblemKind::cardinality);
     }
     const Head result{row.Integer(1), row.Text(2), row.Text(3)};
     if (row.Step()) {
-      throw ActiveBundlePublicationIntegrityError(
-          "active-bundle publication head singleton is invalid");
+      throw ActiveBundlePublicationIntegrityError("active_bundle_publication_head", core::ProblemKind::cardinality);
     }
     return result;
   }
@@ -1164,26 +1023,21 @@ class SqliteActiveBundlePublicationStore::Impl final {
     Statement integrity(database_, "PRAGMA integrity_check");
     if (!integrity.Step() || integrity.Text(0) != "ok" ||
         integrity.Step()) {
-      throw ActiveBundlePublicationIntegrityError(
-          "publication-store SQLite integrity_check failed");
+      throw ActiveBundlePublicationIntegrityError("sqlite", core::ProblemKind::integrity_failed);
     }
     Statement foreign_keys(database_, "PRAGMA foreign_key_check");
     if (foreign_keys.Step()) {
-      throw ActiveBundlePublicationIntegrityError(
-          "publication-store SQLite foreign-key integrity check failed");
+      throw ActiveBundlePublicationIntegrityError("sqlite.foreign_keys", core::ProblemKind::integrity_failed);
     }
     ValidateMetadataLocked();
     if (ReadSchemaObjects(database_) != ExpectedSchemaObjects()) {
-      throw ActiveBundlePublicationIntegrityError(
-          "publication-store schema objects differ from the versioned "
-          "artifact");
+      throw ActiveBundlePublicationIntegrityError("sqlite.schema", core::ProblemKind::mismatch);
     }
     const auto count = ScalarInteger(
         database_,
         "SELECT COUNT(*) FROM active_bundle_publication_receipts");
     if (count < 0 || count > kMaximumActiveBundlePublicationReceipts) {
-      throw ActiveBundlePublicationIntegrityError(
-          "publication receipt cardinality exceeds the fixed limit");
+      throw ActiveBundlePublicationIntegrityError("manager_apply_publication_receipts", core::ProblemKind::cardinality);
     }
 
     Statement rows(
@@ -1208,8 +1062,7 @@ class SqliteActiveBundlePublicationStore::Impl final {
     while (rows.Step()) {
       ++observed_count;
       if (observed_count > kMaximumActiveBundlePublicationReceipts) {
-        throw ActiveBundlePublicationIntegrityError(
-            "publication receipt cardinality exceeds the fixed limit");
+        throw ActiveBundlePublicationIntegrityError("manager_apply_publication_receipts", core::ProblemKind::cardinality);
       }
       auto receipt = ReceiptFromRow(rows);
       const auto generation = static_cast<std::int64_t>(
@@ -1228,22 +1081,19 @@ class SqliteActiveBundlePublicationStore::Impl final {
            receipt.receipt.request
                    .expected_previous_publication_generation->value() !=
                static_cast<std::uint64_t>(generation - 1))) {
-        throw ActiveBundlePublicationIntegrityError(
-            "publication receipt chain is not contiguous");
+        throw ActiveBundlePublicationIntegrityError("manager_apply_publication_receipts.apply_generation", core::ProblemKind::incomplete);
       }
       last = std::move(receipt);
     }
     if (observed_count != count) {
-      throw ActiveBundlePublicationIntegrityError(
-          "publication receipt inventory cardinality is inconsistent");
+      throw ActiveBundlePublicationIntegrityError("manager_apply_publication_receipts", core::ProblemKind::mismatch);
     }
 
     const auto head = HeadLocked();
     if (!last.has_value()) {
       if (head.generation != 0 || !head.request_digest.empty() ||
           !head.pointer_digest.empty()) {
-        throw ActiveBundlePublicationIntegrityError(
-            "empty publication history has a non-empty head");
+        throw ActiveBundlePublicationIntegrityError("active_bundle_publication_head", core::ProblemKind::mismatch);
       }
     } else if (
         head.generation !=
@@ -1252,8 +1102,7 @@ class SqliteActiveBundlePublicationStore::Impl final {
         head.request_digest != last->request_digest ||
         head.pointer_digest !=
             last->receipt.durable_public_pointer_content_digest.value()) {
-      throw ActiveBundlePublicationIntegrityError(
-          "active-bundle publication head does not match the last receipt");
+      throw ActiveBundlePublicationIntegrityError("active_bundle_publication_head", core::ProblemKind::mismatch);
     }
 
     const auto page_size = ScalarInteger(database_, "PRAGMA page_size");
@@ -1262,14 +1111,14 @@ class SqliteActiveBundlePublicationStore::Impl final {
         page_count >
             kMaximumActiveBundlePublicationDatabasePageImageBytes /
                 page_size) {
-      throw ActiveBundlePublicationIntegrityError(
-          "SQLite publication database page image exceeds its ceiling");
+      throw ActiveBundlePublicationIntegrityError("sqlite.page_image", core::ProblemKind::too_large);
     }
     return ActiveBundlePublicationStoreIntegrityReport{
         cell_id_,
         std::string(kActiveBundlePublicationStoreSchemaId),
         kActiveBundlePublicationStoreSchemaVersion,
-        RawDigest(detail::kEmbeddedActiveBundlePublicationSchema),
+        content_identity::sha256_digest(
+              detail::kEmbeddedActiveBundlePublicationSchema),
         count,
         ActiveBundlePublicationGeneration{
             static_cast<std::uint64_t>(head.generation)},
@@ -1297,26 +1146,20 @@ class SqliteActiveBundlePublicationStore::Impl final {
         existing != transaction_generations_.end()) {
       const auto& receipt = receipts_.at(existing->second).stored.receipt;
       if (receipt.request != request) {
-        throw ActiveBundlePublicationConflictError(
-            "publication transaction identity conflicts with its durable "
-            "request");
+        throw ActiveBundlePublicationConflictError("manager_apply_publication_receipts.transaction", core::ProblemKind::duplicate);
       }
       return receipt;
     }
     if (encoded.expected_previous_generation != current_generation) {
-      throw ActiveBundlePublicationConflictError(
-          "active-bundle publication compare-and-swap generation "
-          "conflict");
+      throw ActiveBundlePublicationConflictError("publication_generation", core::ProblemKind::stale);
     }
     if ((current_generation == 0) !=
         (encoded.kind == TransactionKind::kBootstrap)) {
-      throw ActiveBundlePublicationConflictError(
-          "canonical-empty bootstrap must be the first publication");
+      throw ActiveBundlePublicationConflictError("publication_transaction.kind", core::ProblemKind::not_allowed);
     }
     if (current_generation ==
         std::numeric_limits<std::int64_t>::max()) {
-      throw ActiveBundlePublicationLimitError(
-          "active-bundle publication generation is exhausted");
+      throw ActiveBundlePublicationLimitError("publication_generation", core::ProblemKind::too_large);
     }
     const auto publication_generation = current_generation + 1;
     const auto pointer_digest = PublicPointerDigest(
@@ -1328,8 +1171,7 @@ class SqliteActiveBundlePublicationStore::Impl final {
         ContentDigest{pointer_digest},
     };
     if (!receipt.valid()) {
-      throw ActiveBundlePublicationIntegrityError(
-          "publication store produced an invalid receipt");
+      throw ActiveBundlePublicationIntegrityError("manager_apply_publication_receipts", core::ProblemKind::integrity_failed);
     }
 
     persistence::SqliteRecord record;
@@ -1411,11 +1253,10 @@ class SqliteActiveBundlePublicationStore::Impl final {
         generation.value() >
             static_cast<std::uint64_t>(
                 std::numeric_limits<std::int64_t>::max())) {
-      return Result<ActiveBundlePublicationReceiptDTO>::Err(ErrorDTO{
-          "invalid_request",
-          "publication generation must fit the positive durable range",
-          {{"publication_generation", std::to_string(generation.value())}},
-      });
+      link::ErrorDetailsInvalidRequestT details;
+      details.publication_generation = generation.value();
+      return Result<ActiveBundlePublicationReceiptDTO>::Err(
+          core::MakeError("invalid_request", std::move(details)));
     }
     try {
       std::lock_guard lock(mutex_);
@@ -1424,31 +1265,27 @@ class SqliteActiveBundlePublicationStore::Impl final {
       const auto receipt = receipts_.find(requested);
       // An evicted older generation is still answered as stale.
       if (receipt == receipts_.end() && requested >= head_.generation) {
-        return Result<ActiveBundlePublicationReceiptDTO>::Err(ErrorDTO{
-            "missing_reference",
-            "active-bundle publication generation is not present",
-            {{"reference_type",
-              "active_bundle_publication_generation"},
-             {"reference_id", std::to_string(generation.value())}},
-        });
+        link::ErrorDetailsSceneObjectT details;
+        details.reference_type = "active_bundle_publication_generation";
+        details.reference_id = std::to_string(generation.value());
+        return Result<ActiveBundlePublicationReceiptDTO>::Err(
+            core::MakeError("missing_reference", std::move(details)));
       }
       if (head_.generation != requested) {
-        return Result<ActiveBundlePublicationReceiptDTO>::Err(ErrorDTO{
-            "stale_generation",
-            "requested publication generation is no longer the active "
-            "public pointer",
-            {{"expected_generation", std::to_string(generation.value())},
-             {"current_generation", std::to_string(head_.generation)}},
-        });
+        link::ErrorDetailsStateMismatchT details;
+        details.expected_generation = generation.value();
+        details.current_generation =
+            static_cast<std::uint64_t>(head_.generation);
+        return Result<ActiveBundlePublicationReceiptDTO>::Err(
+            core::MakeError("stale_generation", std::move(details)));
       }
       return Result<ActiveBundlePublicationReceiptDTO>::Ok(
           receipt->second.stored.receipt);
     } catch (const std::exception& error) {
-      return Result<ActiveBundlePublicationReceiptDTO>::Err(ErrorDTO{
-          "internal_error",
-          "durable active-bundle publication read failed",
-          {{"reason", error.what()}},
-      });
+      return Result<ActiveBundlePublicationReceiptDTO>::Err(
+          ManagerCauseOf<link::ErrorDetailsExecutionTimingT>(
+              error, "internal_error", "component_manager",
+              core::ErrorReason::durable_read_failed));
     }
   }
 

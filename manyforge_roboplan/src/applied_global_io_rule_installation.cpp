@@ -17,18 +17,15 @@ CompileGlobalIoRuleCatalog(
     const deployment::ProgramBinding *binding,
     const std::shared_ptr<core::IIoSignalService> &service) {
   using Reply = core::Result<CompiledGlobalIoRuleProduct>;
-  const auto rejected = [](const char *reason) {
-    return Reply::Err(
-        {"invalid_state_transition",
-         "Global interrupt rules differ from the actual source products",
-         {{"reason", reason}}});
+  const auto rejected = [](const core::ErrorReason reason) {
+    return Reply::Err(core::MakeError("invalid_state_transition", reason));
   };
   if (!context.active_publication_generation.nonzero() ||
       context.active_publication_generation.value() >
           9'007'199'254'740'991ULL ||
       context.retained_bundle_id != bundle.retained_bundle_id() ||
       context.graph_revision != bundle.value().cell_graph.graph_revision)
-    return rejected("io_global_rule_candidate_context_mismatch");
+    return rejected(core::ErrorReason::io_global_rule_candidate_context_mismatch);
   auto policies =
       deployment::compile_retained_io_policies(program, binding, bundle);
   if (!policies.ok())
@@ -47,16 +44,16 @@ CompileGlobalIoRuleCatalog(
     if (!signals.ok())
       return Reply::Err(signals.error());
     if (!signals.value().empty())
-      return rejected("io_global_rule_service_missing");
+      return rejected(core::ErrorReason::io_global_rule_service_missing);
     if (!policies.value().referenced_deployment_blackboard_keys.empty())
-      return rejected("io_global_rule_service_missing");
+      return rejected(core::ErrorReason::io_global_rule_service_missing);
     if (program) {
       const auto conditions =
           deployment::compile_program_io_conditions(*program, *binding, bundle);
       if (!conditions.ok())
         return Reply::Err(conditions.error());
       if (!conditions.value().referenced_program_blackboard_keys.empty())
-        return rejected("io_global_rule_service_missing");
+        return rejected(core::ErrorReason::io_global_rule_service_missing);
     }
     if (rules.empty())
       return Reply::Ok({});
@@ -65,7 +62,7 @@ CompileGlobalIoRuleCatalog(
           return rule.condition || rule.waiting_for_program_keys.empty() ||
                  !rule.required_signal_sources.empty();
         }))
-      return rejected("io_global_rule_service_missing");
+      return rejected(core::ErrorReason::io_global_rule_service_missing);
     return Reply::Ok(
         {nullptr,
          std::make_shared<const core::IoRuleWaitingForProgramCatalogDTO>(
@@ -76,7 +73,7 @@ CompileGlobalIoRuleCatalog(
   if (!actual.ok())
     return Reply::Err(actual.error());
   if (actual.value().catalog_generation == 0U)
-    return rejected("io_global_rule_service_context_mismatch");
+    return rejected(core::ErrorReason::io_global_rule_service_context_mismatch);
   std::vector<std::string> keys;
   keys.reserve(policies.value().referenced_deployment_blackboard_keys.size());
   for (const auto &key : policies.value().referenced_deployment_blackboard_keys)
@@ -120,9 +117,8 @@ core::Result<void> CommitAppliedGlobalIoRuleCatalog(
     core::IoRuleAppliedContextDTO context;
   };
   const auto stale = [] {
-    return Reply::Err({"stale_generation",
-                       "The actual global rule product changed",
-                       {{"reason", "io_global_rule_candidate_stale"}}});
+    return Reply::Err(core::MakeError(
+        "stale_generation", core::ErrorReason::io_global_rule_candidate_stale));
   };
   std::optional<Selection> selected;
   {

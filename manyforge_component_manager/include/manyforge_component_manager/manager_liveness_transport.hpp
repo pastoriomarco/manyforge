@@ -1,9 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_core/manager_liveness_receiver.hpp>
 #include <manyforge_core/types/active_bundle_publication.hpp>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -12,21 +12,19 @@ namespace manyforge::component_manager {
 /// The complete native receiver batch rejected a predecessor publication
 /// before accepting any heartbeat.  Callers may refresh the Manager snapshot
 /// immediately; this outcome carries no partial-renewal uncertainty.
-class ManagerLivenessPublicationSuperseded final : public std::runtime_error {
+class ManagerLivenessPublicationSuperseded final : public ManagerProblemError {
 public:
   ManagerLivenessPublicationSuperseded()
-      : std::runtime_error(
-            "Manager-liveness batch names a superseded active publication") {}
+      : ManagerProblemError("active_publication", core::ProblemKind::stale) {}
 };
 
 /// The Manager snapshot still names a predecessor process while convergence
 /// is replacing that process.  No heartbeat was sent, so callers can keep the
 /// cell closed and retry as soon as the converged snapshot advances.
-class ManagerLivenessRuntimeTransition final : public std::runtime_error {
+class ManagerLivenessRuntimeTransition final : public ManagerProblemError {
 public:
   ManagerLivenessRuntimeTransition()
-      : std::runtime_error(
-            "Manager-liveness snapshot is awaiting the current runtime epoch") {}
+      : ManagerProblemError("runtime_epoch", core::ProblemKind::stale) {}
 };
 
 /// One exact Manager-to-runtime renewal transaction.  The required set and

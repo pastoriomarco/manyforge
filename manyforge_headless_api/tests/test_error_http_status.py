@@ -1,7 +1,8 @@
-"""The generated code -> HTTP status table answers exactly what the rules
-of Headless's former ``_error_status`` answered, for every catalogued code;
-the catalog checker (scripts/ci/check-error-catalog.py) keeps every code the
-program produces catalogued."""
+"""Compare every catalogued HTTP status against the reference rules.
+
+The reference starts from Headless's former ``_error_status`` and includes
+later decisions. The catalog checker keeps every produced code catalogued.
+"""
 
 from __future__ import annotations
 
@@ -26,9 +27,10 @@ def _generator():
     return module
 
 
-# The reference: Headless's status rules as they were before the table
-# (``app._error_status`` and ``component_model.RUN_REFUSAL_CODES``), copied
-# unchanged.
+# The reference starts from Headless's status rules before the table
+# (``app._error_status`` and ``component_model.RUN_REFUSAL_CODES``).
+# CHANGED-BY OD-518 B3: `manager_unavailable` and `program_run_history_full`
+# left the run refusals with their rows (no producer in the tree).
 _REFERENCE_RUN_REFUSAL_CODES: frozenset[str] = frozenset(
     {
         "cell_latched",
@@ -41,11 +43,10 @@ _REFERENCE_RUN_REFUSAL_CODES: frozenset[str] = frozenset(
         "program_motion_running",
         "manual_operation_in_progress",
         "program_not_executable",
+        "cell_admission_pending",
         "execution_host_internal_fault",
-        "manager_unavailable",
         "program_scene_preparation_failed",
         "program_cycle_reset_required",
-        "program_run_history_full",
         "program_end_effector_tcp_unavailable",
         "program_motion_resume_incomplete",
         "io_manual_write_motion_executing",
@@ -53,16 +54,43 @@ _REFERENCE_RUN_REFUSAL_CODES: frozenset[str] = frozenset(
 )
 
 
+# The hand-eye container's refusals keep the status its own API answers
+# (manyforge_handeye/session.py); the container starter's refusals are
+# a socket protocol's: a refused request 400, a missing precondition or held
+# limit 409, an unreachable starter 503.
+_REFERENCE_HANDEYE_STATUS: dict[int, frozenset[str]] = {
+    404: frozenset({"session_unknown", "sample_unknown"}),
+    422: frozenset({"board_invalid", "pose_index_unknown", "method_unknown"}),
+    409: frozenset({
+        "session_active", "camera_info_missing", "camera_frames_unavailable", "seed_missing",
+        "poses_not_planned", "plan_changed", "program_not_built", "run_already_linked",
+        "solve_running", "too_few_calibration_samples", "too_few_validation_samples",
+        "method_failed",
+        "starter_container_name_in_use", "starter_camera_ambiguous", "starter_capacity_exceeded",
+        "starter_image_absent", "starter_engines_absent",
+    }),
+    400: frozenset({
+        "starter_action_unknown", "starter_template_unknown", "starter_action_not_offered",
+        "starter_value_missing", "starter_value_unexpected", "starter_image_not_allowed",
+    }),
+    503: frozenset({"starter_unreachable", "starter_connection_lost"}),
+}
+
+
 def _reference_status(code: str) -> int:
+    for status, codes in _REFERENCE_HANDEYE_STATUS.items():
+        if code in codes:
+            return status
     if code == "draft_candidate_response_too_large":
         return 413
     if code == "component_frame_lookup_invalid":
         return 400
     if code in {"component_frame_lookup_stale", "component_reference_missing", "frame_missing"}:
         return 409
-    if code == "program_run_started_then_failed":
+    if code in {"program_run_started_then_failed", "program_value_capacity_exceeded"}:
         return 422
-    if code == "full_stack_restart_required":
+    # OD-590: the published description conflicts with the Deployment.
+    if code == "data_exchange_description_incompatible":
         return 409
     if code in {
         "headless_projection_response_invalid",
@@ -84,6 +112,8 @@ def _reference_status(code: str) -> int:
     if code.endswith("_not_found") or code in {
         "missing_reference",
         "operator_alarm_not_found",
+        # OD-601 (1): History holds no resolved inputs for the addressed attempt.
+        "node_attempt_inputs_not_recorded",
         "planning_job_unknown",
     }:
         return 404
@@ -128,6 +158,8 @@ def _reference_status(code: str) -> int:
             # Pick/place planning jobs: a held name, a release before the end.
             "planning_job_exists",
             "planning_job_unfinished",
+            "carried_object_tcp_limit_reached",  # OD-541 (4)
+            "runtime_scale_control_superseded",  # OD-540
         }
         # RunReadiness reasons and run refusals.
         or code in _REFERENCE_RUN_REFUSAL_CODES
@@ -149,6 +181,7 @@ def _reference_status(code: str) -> int:
         "runtime_unit_launch_in_progress",
         # Another Apply, Load or New is running; try again (OD-417).
         "apply_in_progress",
+        "headless_connection_limit_reached",  # OD-541
     }:
         return 503
     if (
@@ -176,9 +209,11 @@ def _reference_status(code: str) -> int:
     return 500
 
 
-def test_the_table_names_every_catalogued_code_and_nothing_else() -> None:
+def test_the_table_names_every_live_catalogued_code_and_nothing_else() -> None:
     generator = _generator()
-    assert set(HTTP_STATUS) == {code for code, _compact, _full in generator.read_catalog()}
+    assert set(HTTP_STATUS) == {
+        code for code, _compact, _full, retired, kind in generator.read_catalog()
+        if not retired and kind == "code"}
     assert DEFAULT_HTTP_STATUS == 500
 
 
@@ -220,5 +255,7 @@ def test_every_code_the_rules_name_is_catalogued() -> None:
         and not node.value.endswith("_")
     }
     assert named - set(HTTP_STATUS) == set()
-    # The runner's refusal of a second Run keeps base's 409.
-    assert HTTP_STATUS["program_run_already_active"] == 409
+    # CHANGED-BY OD-518 B3: `program_run_already_active` (base's 409 for a second
+    # Run) left the catalog with no producer; the runner's admission refusal
+    # keeps its 409.
+    assert HTTP_STATUS["program_run_admission_failed"] == 409

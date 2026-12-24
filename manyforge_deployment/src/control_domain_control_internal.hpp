@@ -31,6 +31,9 @@ inline constexpr std::string_view kControlDomainControlMediaType =
     "application/vnd.manyforge.control-domain-control.v2+json";
 inline constexpr std::size_t kMaxControlDomainControlBytes = 16U * 1024U * 1024U;
 
+/// Shared by the desired-route projection at Apply and the live resolver at Enable.
+[[nodiscard]] core::JsonObjectDTO parse_stop_stage_parameters(const CanonicalValue &value);
+
 /// Stable bundle-local product identity for one exact control domain.
 [[nodiscard]] std::string control_domain_control_product_id(
     const core::ControlDomainId& control_domain_id);

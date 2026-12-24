@@ -1,0 +1,89 @@
+# syntax=docker/dockerfile:1
+# ManyForge perception image: the Isaac ROS graph of a perception component on
+# the isaac and real lanes (BIN_PICKING_PHASE2_PLAN §4.3), started by the
+# container starter (OD-344). Jetson (arm64, JetPack 7.2) only.
+#
+# It builds the provider in (OD-361 (5)): a provider change needs an image
+# rebuild, so the image is defined here, next to the provider source.
+#
+# Stage 1 (full): NVIDIA's Isaac ROS base plus the perception packages at one
+#   release, and ManyForge's manyforge_perception_interfaces and
+#   manyforge_perception_provider (sequencer, RF-DETR-Seg decoder, flip check
+#   in CUDA) built into /opt/manyforge.
+# Stage 2 (closure): scripts/perception-image/closure.py stages only the
+#   runtime files of closure.conf plus their recursive ldd closure.
+# Stage 3 (image): plain Ubuntu 24.04 with that closure (~9.4 GB instead of
+#   ~30 GB, P0.2). CUDA driver libraries come from the host through the NVIDIA
+#   container runtime.
+#
+# Isaac ROS release (OD-319): 5.1.0. The base and the package version below move
+# together; a plugin or package rename fails the build in closure.conf. After a
+# change of either, repeat the replay check (P0.2).
+#
+# Build (context = the ManyForge checkout; on the Thor, JetPack 7.2, arm64):
+#   docker buildx build -f Dockerfile.perception-isaac-ros \
+#     -t isaac-ros-perception-slim:0.5.0 --load .
+# (the repository name the container starter allows for the perception template;
+# the product version is the tag, the Isaac ROS release is in this file)
+#
+# ISAAC_ROS_BASE: NVIDIA's Isaac ROS 5.1 base image for Jetson (arm64-jetpack):
+# Ubuntu 24.04 with the Isaac ROS apt repository release-5.1 and the Jetson
+# repository configured, ROS_DISTRO=lyrical. NGC registry
+# nvcr.io/nvidia/isaac/ros, tag isaac_ros_<md5 of docker/Dockerfile.isaac_ros>-
+# arm64-jetpack, built by isaac-ros-cli v5.1-0
+# (https://github.com/NVIDIA-ISAAC-ROS/isaac-ros-cli, tag v5.1-0, 2026-11-17;
+# the image history names ISAAC_DEBIAN_REPOSITORY=.../isaac-ros/release-5.1).
+# Image created 2026-11-17, manifest digest read from the registry on 2026-12-18.
+# The Isaac ROS 5.0 base was ...isaac_ros_1742a705...-arm64-jetpack,
+# sha256:4b8dd4ed835c06a191775d0fef9d9dc9ac942d37a7cf5c042c9bd206afed877e.
+ARG ISAAC_ROS_BASE=nvcr.io/nvidia/isaac/ros:isaac_ros_d809a261531360c41d997bff5861281a-arm64-jetpack@sha256:16500cbfd1972bfb3ba95a7263f495a2164458638fa3a8120e07d6123102bfe9
+ARG RUNTIME_BASE=ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55
+
+FROM ${ISAAC_ROS_BASE} AS full
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ARG DEBIAN_FRONTEND=noninteractive
+ARG ISAAC_ROS_DEB_VERSION=5.1.0-0noble.20261116021426000
+# FoundationPose pulls the DNN image encoder, image processing, tensor
+# processing and TensorRT nodes; yolov8 gives YoloV8DecoderNode (the box
+# detector kind, OD-472 X2). RealSense millimetre depth is converted by the
+# sequencer (no depth-image-proc).
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    set -eu; \
+    test "${ROS_DISTRO:-lyrical}" = lyrical; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      "ros-lyrical-isaac-ros-foundationpose=${ISAAC_ROS_DEB_VERSION}" \
+      "ros-lyrical-isaac-ros-yolov8=${ISAAC_ROS_DEB_VERSION}"; \
+    rm -rf /var/lib/apt/lists/*
+COPY manyforge_perception_interfaces /tmp/mf_ws/src/manyforge_perception_interfaces
+COPY manyforge_perception_provider /tmp/mf_ws/src/manyforge_perception_provider
+# The Mock provider (mock/) is built in the ManyForge runtime image, not here.
+RUN set -e; \
+    source "/opt/ros/${ROS_DISTRO}/setup.bash"; \
+    cd /tmp/mf_ws; \
+    colcon build --merge-install --install-base /opt/manyforge \
+      --event-handlers console_direct- \
+      --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF; \
+    rm -rf /tmp/mf_ws
+
+FROM full AS closure
+# '*' keeps every TensorRT builder resource (any GPU arch, incl. Orin), which
+# the Prepare engine builds (trtexec) need; 'sm110 ptx' keeps only Thor's.
+ARG TRT_BUILDER_RESOURCES=*
+COPY scripts/perception-image/closure.py scripts/perception-image/closure.conf /tmp/slim/
+RUN python3 -I /tmp/slim/closure.py --conf /tmp/slim/closure.conf --out /slim-root \
+      --var "ROS_DISTRO=${ROS_DISTRO}" --var "TRT_BUILDER=${TRT_BUILDER_RESOURCES}"
+COPY scripts/perception-image/entrypoint.sh /slim-root/usr/local/bin/manyforge_perception_entrypoint.sh
+COPY scripts/perception-image/manyforge_build_engines /slim-root/usr/local/bin/manyforge_build_engines
+
+FROM ${RUNTIME_BASE} AS image
+ARG ROS_DISTRO=lyrical
+COPY --from=closure /slim-root/ /
+RUN ldconfig
+ENV ROS_DISTRO=${ROS_DISTRO} \
+    ROS_ROOT=/opt/ros/${ROS_DISTRO} \
+    PATH=/usr/local/cuda/bin:/usr/src/tensorrt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LANG=C.UTF-8
+LABEL org.opencontainers.image.title="ManyForge perception (Isaac ROS)"
+ENTRYPOINT ["/usr/local/bin/manyforge_perception_entrypoint.sh"]
+CMD ["bash"]

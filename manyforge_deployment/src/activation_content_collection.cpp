@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include "catalog_artifact_store_internal.hpp"
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::deployment {
 namespace {
@@ -83,13 +85,11 @@ void add_digest(std::string_view digest, Names &names) {
 [[nodiscard]] std::string read_file(const std::filesystem::path &path) {
   std::ifstream input(path, std::ios::binary);
   if (!input)
-    throw std::runtime_error("cannot open live activation content " +
-                             path.string());
+    throw core::ProblemError(path.string(), core::ProblemKind::unavailable);
   std::string bytes{std::istreambuf_iterator<char>(input),
                     std::istreambuf_iterator<char>()};
   if (input.bad())
-    throw std::runtime_error("cannot read live activation content " +
-                             path.string());
+    throw core::ProblemError(path.string(), core::ProblemKind::unavailable);
   return bytes;
 }
 
@@ -108,8 +108,8 @@ list_directory(const std::filesystem::path &directory) {
        !error && entry != end; entry.increment(error))
     result.push_back(entry->path());
   if (error && error != std::errc::no_such_file_or_directory)
-    throw std::filesystem::filesystem_error("cannot list activation content",
-                                            directory, error);
+    throw core::ProblemError(directory.string(), core::ProblemKind::unavailable,
+                             error.message());
   return result;
 }
 
@@ -161,8 +161,8 @@ committed_entries(const std::filesystem::path &root, const Namespace &space) {
   const int descriptor =
       ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
   if (descriptor < 0)
-    throw std::runtime_error("cannot open activation content lock " +
-                             path.string() + ": " + std::strerror(errno));
+    throw core::ProblemError(path.string(), core::ProblemKind::unavailable,
+                             std::strerror(errno));
   while (::flock(descriptor, operation) != 0) {
     const int saved = errno;
     if (saved == EINTR)
@@ -170,8 +170,8 @@ committed_entries(const std::filesystem::path &root, const Namespace &space) {
     ::close(descriptor);
     if (saved == EWOULDBLOCK)
       return -1;
-    throw std::runtime_error("cannot lock activation content " +
-                             path.string() + ": " + std::strerror(saved));
+    throw core::ProblemError(path.string(), core::ProblemKind::unavailable,
+                             std::strerror(saved));
   }
   return descriptor;
 }
@@ -336,6 +336,42 @@ ActivationContentCollection collect_unreferenced_activation_content(
   remove_unreferenced(activation_root, kRawArtifacts, live_raw, result);
   remove_unreferenced(activation_root, kCatalogArtifacts, live_catalog, result);
   return result;
+}
+
+bool trim_prepared_activations(const std::filesystem::path &activation_root,
+                               const std::vector<core::ContentDigest> &keep) {
+  const Flock writers(activation_root / std::string(kWriterLockFilename),
+                      LOCK_EX | LOCK_NB);
+  if (!writers.held())
+    return false;
+  Names kept;
+  for (const auto &prepared_activation_id : keep)
+    add_digest(prepared_activation_id.value(), kept);
+  std::vector<std::filesystem::path> stored;
+  std::optional<std::pair<std::filesystem::file_time_type, std::filesystem::path>>
+      newest;
+  for (auto &path : list_directory(activation_root / "prepared-activations")) {
+    const auto name = path.filename().string();
+    std::error_code error;
+    if (name.size() != kHexLength + 5U || !name.ends_with(".json") ||
+        std::filesystem::symlink_status(path, error).type() !=
+            std::filesystem::file_type::regular)
+      continue;
+    const auto written = std::filesystem::last_write_time(path, error);
+    if (error)
+      continue;
+    if (!newest.has_value() || newest->first < written)
+      newest.emplace(written, path);
+    stored.push_back(std::move(path));
+  }
+  for (const auto &path : stored) {
+    if (kept.contains(path.stem().string()) || path == newest->second)
+      continue;
+    // A file another remover took first is simply gone.
+    std::error_code error;
+    std::filesystem::remove(path, error);
+  }
+  return true;
 }
 
 ActivationContentWriterLock::ActivationContentWriterLock(

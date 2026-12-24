@@ -1,16 +1,19 @@
-#include "prepared_command_session_internal.hpp"
 #include <algorithm>
 #include <condition_variable>
 #include <limits>
-#include <manyforge_core/execution_recovery_support.hpp>
 #include <manyforge_core/execution_kernel.hpp>
+#include <manyforge_core/execution_recovery_support.hpp>
 #include <manyforge_core/gripper_participant_engine.hpp>
 #include <manyforge_core/prepared_operation_participant_codec.hpp>
 #include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/error_code_mapping.hpp>
 #include <manyforge_core/types/reason_codes.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 #include <tuple>
+
+#include "prepared_command_session_internal.hpp"
 
 namespace manyforge::core {
 namespace {
@@ -193,8 +196,8 @@ GripperParticipantEngine::~GripperParticipantEngine() = default;
 
 void GripperParticipantEngine::InstallGripperOwnerRecoverySource(GripperOwnerRecoverySource source) {
   std::lock_guard lock(owner_recovery_source_mutex_);
-  if (!source || owner_recovery_source_)
-    throw std::invalid_argument("gripper owner recovery source must be installed once");
+  if (!source) throw ProblemError("source", ProblemKind::missing);
+  if (owner_recovery_source_) throw ProblemError("source", ProblemKind::duplicate);
   owner_recovery_source_ = std::move(source);
 }
 
@@ -227,28 +230,30 @@ bool GripperParticipantEngine::notify_exact_gripper_owner_loss_recorded(
   return matched;
 }
 
-void GripperParticipantEngine::AdvanceGripperOwnerRecovery() const {
+bool GripperParticipantEngine::AdvanceGripperOwnerRecovery() const {
   auto pins = backend_.tracked_gripper_prepared_sessions();
   if (auto active = active_prepared_command_session_.load()) pins.push_back(active);
   std::vector<const PreparedCapabilityCommandSession*> seen;
+  bool pending = false;
   for (const auto& pin : pins) {
     const auto session = std::dynamic_pointer_cast<PreparedCapabilityCommandSession>(pin);
     if (!session || session->engine_owner.lock() != recovery_identity_ ||
         std::find(seen.begin(), seen.end(), session.get()) != seen.end()) continue;
     seen.push_back(session.get());
-    AdvanceGripperOwnerRecoveryFor(session);
+    pending = AdvanceGripperOwnerRecoveryFor(session) || pending;
   }
+  return pending;
 }
 
-void GripperParticipantEngine::AdvanceGripperOwnerRecoveryFor(
+bool GripperParticipantEngine::AdvanceGripperOwnerRecoveryFor(
     const std::shared_ptr<PreparedCapabilityCommandSession>& session) const {
-  if (!session) return;
+  if (!session) return false;
   std::string id;
   std::uint64_t command_id = 0, generation = 0;
   {
     std::lock_guard lock(session->mutex);
     if (!session->owner_loss_recorded || session->owner_retired || session->owner_retirement_in_flight ||
-        !session->dispatch_result || session->dispatch_result->command_id == 0U) return;
+        !session->dispatch_result || session->dispatch_result->command_id == 0U) return false;
     id = session->authority.gripper().command_request.gripper_id;
     command_id = session->dispatch_result->command_id;
     generation = session->dispatch_result->generation;
@@ -258,22 +263,22 @@ void GripperParticipantEngine::AdvanceGripperOwnerRecoveryFor(
     std::lock_guard lock(owner_recovery_source_mutex_);
     source = owner_recovery_source_;
   }
-  if (!source) return;
+  if (!source) return true;
   const auto owner = backend_.rebuilt_unknown_owner(id, command_id, generation);
-  if (!owner) return;
+  if (!owner) return true;
   std::optional<GripperOwnerRecoveryEvidence> evidence;
   try { evidence = source(id, command_id, generation, owner); } catch (...) {}
   if (!evidence || !evidence->owner || evidence->owner != owner) {
     std::lock_guard lock(session->mutex);
     if (!session->owner_retired) session->owner_rest_tracker.reset();
-    return;
+    return true;
   }
   bool qualified = false;
   {
     std::lock_guard lock(session->mutex);
     if (!session->owner_loss_recorded || session->owner_retired || session->owner_retirement_in_flight ||
         !session->dispatch_result || session->dispatch_result->command_id != command_id ||
-        session->dispatch_result->generation != generation) return;
+        session->dispatch_result->generation != generation) return true;
     if (session->owner_proof_identity != owner) {
       session->owner_proof_identity = owner;
       session->owner_proof_mode.reset();
@@ -281,28 +286,28 @@ void GripperParticipantEngine::AdvanceGripperOwnerRecoveryFor(
       session->owner_joint_order_token.clear();
       session->owner_rest_tracker.reset();
     }
-    if (session->owner_proof_mode && *session->owner_proof_mode != evidence->mode) return;
+    if (session->owner_proof_mode && *session->owner_proof_mode != evidence->mode) return true;
     if (!session->owner_proof_mode) session->owner_proof_mode = evidence->mode;
     if (evidence->mode == GripperOwnerRecoveryProofMode::kNoFeedback) {
       qualified = true;
     } else {
-      if (evidence->first_sequence == 0U) return;
+      if (evidence->first_sequence == 0U) return true;
       if (session->owner_first_sequence &&
           (*session->owner_first_sequence != evidence->first_sequence ||
-           session->owner_joint_order_token != evidence->joint_order_token)) return;
+           session->owner_joint_order_token != evidence->joint_order_token)) return true;
       session->owner_first_sequence = evidence->first_sequence;
       session->owner_joint_order_token = evidence->joint_order_token;
       if (!evidence->sample || evidence->sample->sequence < evidence->first_sequence) {
         session->owner_rest_tracker.reset();
-        return;
+        return true;
       }
       qualified = session->owner_rest_tracker.update(*evidence->sample, evidence->joint_order_token,
                                                       owner_recovery_policy_, clock_.now());
     }
-    if (!qualified) return;
+    if (!qualified) return true;
     session->owner_retirement_in_flight = true;
   }
-  Result<void> retired = Result<void>::Err(ErrorDTO{"recovery_unavailable", "Gripper retirement failed", {}});
+  Result<void> retired = Result<void>::Err(MakeError("recovery_unavailable"));
   try { retired = backend_.retire_rebuilt_unknown(id, command_id, generation, owner); } catch (...) {}
   {
     std::lock_guard lock(session->mutex);
@@ -316,12 +321,12 @@ void GripperParticipantEngine::AdvanceGripperOwnerRecoveryFor(
           ? std::string(kOwnerRebuildObservedAtRest) : std::string(kOwnerRebuildNoFeedback);
     }
   }
+  std::lock_guard lock(session->mutex);
+  return !session->owner_retired;
 }
 
 ErrorDTO GripperParticipantEngine::unsupported_error() {
-  return {kErrorUnsupportedCapability,
-          "Motion control is unavailable on a gripper participant",
-          {{"reason", "gripper_motion_control_unsupported"}}};
+  return MakeError(kErrorUnsupportedCapability, ErrorReason::gripper_motion_control_unsupported);
 }
 std::uint64_t GripperParticipantEngine::bump_control_command_epoch() {
   auto current = control_command_epoch_.load(std::memory_order_acquire);
@@ -356,9 +361,8 @@ AcknowledgeCompletedResultDTO GripperParticipantEngine::acknowledge_completed(
   }
   if (!session) return {false, unsupported_error()};
   const auto not_final = [] {
-    return AcknowledgeCompletedResultDTO{false, ErrorDTO{kErrorInvalidRequest,
-        "Pneumatic command has not reached its final exit condition",
-        {{"reason", "pneumatic_command_not_final"}}}};
+    return AcknowledgeCompletedResultDTO{
+        false, MakeError(kErrorInvalidRequest, ErrorReason::pneumatic_command_not_final)};
   };
   bool read_status = false;
   std::uint64_t command_id{};
@@ -412,28 +416,6 @@ bool GripperParticipantEngine::rebuilt_gripper_unknown_pending(
     const std::string& id, std::uint64_t command_id, std::uint64_t generation) const {
   return backend_.rebuilt_unknown_pending(id, command_id, generation);
 }
-Result<std::uint64_t> GripperParticipantEngine::stop_gripper(const std::string& id,
-                                                             const std::uint64_t command_id,
-                                                             const std::uint64_t generation) {
-  if (backend_.gripper_actuation_kind(id) == GripperActuationKind::kPneumatic)
-    return Result<std::uint64_t>::Err(ErrorDTO{kErrorInvalidRequest,
-        "Pneumatic output transactions do not participate in Stop containment",
-        {{"reason", "pneumatic_stop_not_applicable"}}});
-  const auto before = backend_.get_gripper_status(id);
-  if (before.gripper_id != id || command_id == 0U || before.command_id != command_id ||
-      before.generation != generation || before.state != GripperCommandState::kExecuting)
-    return Result<std::uint64_t>::Err(ErrorDTO{"stale_gripper_state",
-                                               "Gripper changed before scoped Stop",
-                                               {{"reason", "stale_gripper_state"}}});
-  backend_.invalidate_gripper_target_commands(id, GripperInvalidationReason::kStop);
-  const auto after = backend_.get_gripper_status(id);
-  if (after.gripper_id != id || after.command_id != command_id || after.generation == generation ||
-      after.state != GripperCommandState::kIdle)
-    return Result<std::uint64_t>::Err(ErrorDTO{"gripper_stop_unconfirmed",
-                                               "Gripper Stop has no new idle generation",
-                                               {{"reason", "gripper_stop_unconfirmed"}}});
-  return Result<std::uint64_t>::Ok(after.generation);
-}
 Result<void> GripperParticipantEngine::reset_gripper(const std::string& id,
                                                      const std::uint64_t command_id,
                                                      const std::uint64_t generation) {
@@ -448,9 +430,7 @@ Result<void> GripperParticipantEngine::close_gripper_generation(const std::strin
   if (before.gripper_id != id || command_id == 0U || before.command_id != command_id ||
       before.generation < generation || before.state == GripperCommandState::kExecuting ||
       (before.generation != generation && before.state != GripperCommandState::kIdle))
-    return Result<void>::Err(ErrorDTO{"stale_gripper_state",
-                                      "Gripper changed before scoped Reset",
-                                      {{"reason", "stale_gripper_state"}}});
+    return Result<void>::Err(MakeError("stale_gripper_state", ErrorReason::stale_gripper_state));
   backend_.invalidate_gripper_target_commands(id, GripperInvalidationReason::kReset);
   return Result<void>::Ok();
 }
@@ -492,29 +472,22 @@ Result<std::uint64_t> GripperParticipantEngine::PrepareCapabilityCommand(
     ResolvedPreparedCapabilityCommandExecutionRequestDTO request) {
   if (!request.participant) {
     return Result<std::uint64_t>::Err(
-        ErrorDTO{kErrorInvalidRequest,
-                 "Prepared capability command requires one immutable participant",
-                 {{"reason", "prepared_command_participant_missing"}}});
+        MakeError(kErrorInvalidRequest, ErrorReason::prepared_command_participant_missing));
   }
-  const auto verified = VerifyPreparedOperationParticipant(
-      *request.participant, request.binding, request.gripper().stop_readiness,
-      request.gripper().retained_default_stop_limits, request.gripper().stop_node_category);
-  if (!verified.ok()) {
-    return Result<std::uint64_t>::Err(verified.error());
-  }
+  // The participant is the Kernel's own immutable product of this same
+  // `execute` call (`resource_addressed_kernel_operations.cpp`, built by
+  // `build_prepared_capability_command_participant`); it is not rebuilt and
+  // compared again here (OD-470 workflow A1).
   const auto actuation = gripper_actuation_kind(request.binding.value().command_target_id.value());
   const auto output = gripper_output_mode(request.binding.value().command_target_id.value());
   if (output == GripperOutputMode::kNone && actuation != GripperActuationKind::kPneumatic)
-    return Result<std::uint64_t>::Err(ErrorDTO{kErrorInvalidRequest,
-        "No output is only supported for a strict pneumatic target",
-        {{"reason", "gripper_output_mode_invalid"}}});
+    return Result<std::uint64_t>::Err(
+        MakeError(kErrorInvalidRequest, ErrorReason::gripper_output_mode_invalid));
   if (!std::holds_alternative<PreparedCapabilityCommandDTO>(request.participant->payload) ||
       !prepared_command_matches_private_request(*request.participant, request.binding.value(),
                                                 request.gripper().command_request, actuation, output)) {
     return Result<std::uint64_t>::Err(
-        ErrorDTO{kErrorInvalidRequest,
-                 "Prepared capability command differs from its compiled private request",
-                 {{"reason", "prepared_command_authority_mismatch"}}});
+        MakeError(kErrorInvalidRequest, ErrorReason::prepared_command_authority_mismatch));
   }
   auto validated = validate_gripper_command(request.gripper().command_request);
   if (!validated.ok()) {
@@ -531,9 +504,7 @@ Result<std::uint64_t> GripperParticipantEngine::PrepareCapabilityCommand(
     session = std::make_shared<PreparedCapabilityCommandSession>(std::move(request));
   } catch (...) {
     return Result<std::uint64_t>::Err(
-        ErrorDTO{kErrorInternalError,
-                 "Prepared capability-command session allocation failed",
-                 {{"reason", "prepared_command_session_allocation_failed"}}});
+        MakeError(kErrorInternalError, ErrorReason::prepared_command_session_allocation_failed));
   }
   session->actuation = actuation;
   session->engine_owner = recovery_identity_;
@@ -572,16 +543,12 @@ GripperParticipantEngine::ObservePreparedCapabilityCommand(
   }
   if (!session) {
     return Result<ResolvedPreparedCapabilityCommandSnapshotDTO>::Err(
-        ErrorDTO{kErrorMissingReference,
-                 "Prepared capability-command session is not resident",
-                 {{"reason", "prepared_command_session_missing"}}});
+        MakeError(kErrorMissingReference, ErrorReason::prepared_command_session_missing));
   }
   std::lock_guard lock(session->mutex);
   if (session->preparation_id != preparation_id) {
     return Result<ResolvedPreparedCapabilityCommandSnapshotDTO>::Err(
-        ErrorDTO{kErrorMissingReference,
-                 "Prepared capability-command identity is stale",
-                 {{"reason", "prepared_command_identity_mismatch"}}});
+        MakeError(kErrorMissingReference, ErrorReason::prepared_command_identity_mismatch));
   }
   return Result<ResolvedPreparedCapabilityCommandSnapshotDTO>::Ok(
       ResolvedPreparedCapabilityCommandSnapshotDTO{
@@ -599,9 +566,7 @@ Result<GripperCommandResultDTO> GripperParticipantEngine::DispatchPreparedCapabi
   }
   if (!session) {
     return Result<GripperCommandResultDTO>::Err(
-        ErrorDTO{kErrorMissingReference,
-                 "Prepared capability-command session is not resident",
-                 {{"reason", "prepared_command_session_missing"}}});
+        MakeError(kErrorMissingReference, ErrorReason::prepared_command_session_missing));
   }
   {
     std::lock_guard lock(session->mutex);
@@ -657,19 +622,21 @@ Result<GripperCommandResultDTO> GripperParticipantEngine::DispatchPreparedCapabi
     }
     dispatched = command_gripper(command_request);
   } catch (const std::exception& exception) {
+    // A ManyForge error the backend threw is the cause; any other exception's
+    // text is outside text.
+    auto error =
+        MakeError(kErrorExecutionRejected, ErrorReason::prepared_command_dispatch_exception);
+    if (dynamic_cast<const TypedError*>(&exception) != nullptr ||
+        dynamic_cast<const ProblemError*>(&exception) != nullptr) {
+      SetCause(error, CauseOf(exception, kErrorExecutionRejected, {}));
+    } else {
+      SetExternalText(error, exception.what());
+    }
+    dispatched = GripperCommandResultDTO{false, 0U, 0U, std::move(error)};
+  } catch (...) {
     dispatched = GripperCommandResultDTO{
         false, 0U, 0U,
-        ErrorDTO{
-            kErrorExecutionRejected,
-            "Capability-command backend threw during dispatch",
-            {{"reason", "prepared_command_dispatch_exception"}, {"exception", exception.what()}}}};
-  } catch (...) {
-    dispatched =
-        GripperCommandResultDTO{false, 0U, 0U,
-                                ErrorDTO{kErrorExecutionRejected,
-                                         "Capability-command backend threw during dispatch",
-                                         {{"reason", "prepared_command_dispatch_exception"},
-                                          {"exception", reason_codes::kUnknownNonStdException}}}};
+        MakeError(kErrorExecutionRejected, ErrorReason::prepared_command_dispatch_exception)};
   }
   {
     std::lock_guard lock(session->mutex);
@@ -700,10 +667,11 @@ ParticipantStopStageResultDTO GripperParticipantEngine::TranslateStopStage(
     std::lock_guard lock(prepared_command_session_mutex_);
     session = active_prepared_command_session_.load();
   }
-  const auto refuse = [&](const std::string& reason, const std::string& message) {
-    result.error = ErrorDTO{kErrorExecutionRejected, message, {{"reason", reason}}};
-    if (stage.stage_index < stage.participant_stop_plan.stage_commands.size()) {
-      for (const auto& expected : stage.participant_stop_plan.stage_commands[stage.stage_index]
+  const auto refuse = [&](const ErrorReason reason, const ErrorDTO* cause = nullptr) {
+    result.error = MakeError(kErrorExecutionRejected, reason);
+    if (cause != nullptr) SetCause(*result.error, *cause);
+    if (stage.stage_index < stage.participant_stop_plan->stage_commands.size()) {
+      for (const auto& expected : stage.participant_stop_plan->stage_commands[stage.stage_index]
                                        .resolved_stage.evidence_requirements) {
         StopEvidenceItemDTO item{
             expected.requirement.evidence_item_id,
@@ -720,8 +688,7 @@ ParticipantStopStageResultDTO GripperParticipantEngine::TranslateStopStage(
     }
     return result;
   };
-  if (!session)
-    return refuse("gripper_stop_session_missing", "Gripper Stop has no resident preparation");
+  if (!session) return refuse(ErrorReason::gripper_stop_session_missing);
   std::unique_lock lock(session->mutex);
   session->stop_translation_done.wait(lock, [&] { return !session->stop_translating; });
   // authority (and participant) are immutable after admission; the session is
@@ -733,12 +700,11 @@ ParticipantStopStageResultDTO GripperParticipantEngine::TranslateStopStage(
       participant->operation_revision != stage.operation_revision ||
       participant->participant_id != stage.participant_id ||
       session->controller_goal_id != stage.controller_goal_id)
-    return refuse("gripper_stop_command_mismatch", "Gripper Stop names another prepared command");
+    return refuse(ErrorReason::gripper_stop_command_mismatch);
   const auto valid = ValidateResolvedParticipantStopStage(
-      stage, budget, authority.gripper().stop_readiness.value().resolved_stop_base_plan, authority.binding,
-      authority.gripper().retained_default_stop_limits, authority.gripper().stop_node_category, participant->resources);
+      stage, budget, authority.gripper().stop_readiness, authority.binding, participant->resources);
   if (!valid.ok()) {
-    return refuse("gripper_stop_stage_invalid", valid.error().message);
+    return refuse(ErrorReason::gripper_stop_stage_invalid, &valid.error());
   }
   if (session->translated_stop) {
     if (session->translated_stop->request == stage) return *session->translated_stop;
@@ -746,19 +712,17 @@ ParticipantStopStageResultDTO GripperParticipantEngine::TranslateStopStage(
     if (prior.request.stop_event_id != stage.stop_event_id ||
         prior.outcome == ParticipantStopStageOutcomeDTO::kSucceeded ||
         prior.request.stage_index >= stage.stage_index)
-      return refuse("gripper_stop_identity_conflict", "Another Stop already fenced this command");
+      return refuse(ErrorReason::gripper_stop_identity_conflict);
   }
   if (cancellation.stop_requested())
-    return refuse("gripper_stop_cancelled_before_effect", "Gripper Stop was cancelled before effect");
+    return refuse(ErrorReason::gripper_stop_cancelled_before_effect);
   const bool pneumatic = session->actuation == GripperActuationKind::kPneumatic;
-  if (pneumatic)
-    return refuse("pneumatic_stop_not_applicable",
-                  "Pneumatic output transactions do not participate in Stop containment");
+  if (pneumatic) return refuse(ErrorReason::pneumatic_stop_not_applicable);
   if (session->state != ResolvedPreparedCapabilityCommandStateDTO::kDispatchRequested &&
       session->state != ResolvedPreparedCapabilityCommandStateDTO::kDispatched &&
       !(pneumatic && session->state == ResolvedPreparedCapabilityCommandStateDTO::kDispatchFailed))
-    return refuse("gripper_stop_command_not_dispatched", "Gripper Stop has no dispatched command");
-  const auto& command = stage.participant_stop_plan.stage_commands.at(stage.stage_index).resolved_stage;
+    return refuse(ErrorReason::gripper_stop_command_not_dispatched);
+  const auto& command = stage.participant_stop_plan->stage_commands.at(stage.stage_index).resolved_stage;
   const bool logical = command.containment_command.command_kind == StopContainmentCommandKind::kLogicalCancel;
   const bool position_hard = !pneumatic &&
       command.stage_kind == StopEscalationStageKind::kSoftwareHard &&
@@ -775,7 +739,7 @@ ParticipantStopStageResultDTO GripperParticipantEngine::TranslateStopStage(
                            item.requirement.observation_semantics.observation_kind !=
                                StopEvidenceObservationKind::kCommandResult;
                   }))
-    return refuse("gripper_stop_policy_mismatch", "Gripper Stop requires its logical-cancellation policy");
+    return refuse(ErrorReason::gripper_stop_policy_mismatch);
   const auto& id = authority.gripper().command_request.gripper_id;
   // Capture what the backend checks need, mark this attempt in progress and
   // release the session mutex: no engine lock is held across the backend
@@ -805,13 +769,12 @@ ParticipantStopStageResultDTO GripperParticipantEngine::TranslateStopStage(
   } mark{*session};
   const auto started = clock_.now();
   const auto before = backend_.get_gripper_status(id);
-  if (before.gripper_id != id)
-    return refuse("gripper_stop_target_unavailable", "Gripper Stop target status is unavailable");
+  if (before.gripper_id != id) return refuse(ErrorReason::gripper_stop_target_unavailable);
   if (!pneumatic && dispatch_result &&
       (!dispatch_result->accepted || dispatch_result->error ||
        before.command_id != dispatch_result->command_id ||
        before.generation != dispatch_result->generation))
-    return refuse("gripper_stop_backend_command_mismatch", "Gripper Stop target names another backend command");
+    return refuse(ErrorReason::gripper_stop_backend_command_mismatch);
 
   // The maintained ROS backend's status locks are leaf map/runtime locks;
   // invalidation drops them before its cancel call, whose callbacks do not
@@ -829,8 +792,7 @@ ParticipantStopStageResultDTO GripperParticipantEngine::TranslateStopStage(
       : after.command_id == before.command_id && after.generation > before.generation &&
             after.state != GripperCommandState::kExecuting;
   if (after.gripper_id != id || !fenced || after.revision == 0U || observed < started) {
-    auto failed = refuse("gripper_stop_generation_unavailable",
-                         "Gripper command target did not publish its generation fence");
+    auto failed = refuse(ErrorReason::gripper_stop_generation_unavailable);
     mark.finish(&failed);
     return failed;
   }
@@ -869,8 +831,7 @@ ParticipantStopStageResultDTO GripperParticipantEngine::TranslateStopStage(
   // the actual logical command fence. Kernel retains the dispatch-return hold.
   result.outcome = ParticipantStopStageOutcomeDTO::kSucceeded;
   const auto checked = ValidateParticipantStopStageResult(
-      result, authority.gripper().stop_readiness.value().resolved_stop_base_plan, authority.binding,
-      authority.gripper().retained_default_stop_limits, authority.gripper().stop_node_category, participant->resources);
+      result, authority.gripper().stop_readiness, authority.binding, participant->resources);
   if (!checked.ok()) {
     result.outcome = ParticipantStopStageOutcomeDTO::kFailed;
     result.error = checked.error();
@@ -887,9 +848,8 @@ Result<void> GripperParticipantEngine::CancelPreparedCapabilityCommand(
     session = active_prepared_command_session_.load();
   }
   if (!session) {
-    return Result<void>::Err(ErrorDTO{kErrorMissingReference,
-                                      "Prepared capability-command session is not resident",
-                                      {{"reason", "prepared_command_session_missing"}}});
+    return Result<void>::Err(
+        MakeError(kErrorMissingReference, ErrorReason::prepared_command_session_missing));
   }
   std::lock_guard lock(session->mutex);
   return session->CancelBeforeDispatch(preparation_id);
@@ -921,10 +881,8 @@ GripperParticipantEngine::settle_addressed_participant_stop(
   if (request.execution_id == 0U || !stop_event_id.nonzero() ||
       (!dispatched_containment_complete && !no_effect_cancellation_complete) ||
       containment.request.stop_event_id != stop_event_id) {
-    return Result<AddressedParticipantStopSettlementDTO>::Err(
-        ErrorDTO{kErrorInvalidRequest,
-                 "Addressed Stop settlement handoff is incomplete",
-                 {{"reason", "addressed_participant_stop_settlement_handoff_invalid"}}});
+    return Result<AddressedParticipantStopSettlementDTO>::Err(MakeError(
+        kErrorInvalidRequest, ErrorReason::addressed_participant_stop_settlement_handoff_invalid));
   }
 
   // Capability commands share the addressed owner's physical Stop and
@@ -958,19 +916,18 @@ GripperParticipantEngine::settle_addressed_participant_stop(
         request.effect_prevented_before_dispatch && exact_participant &&
         command_session->state == ResolvedPreparedCapabilityCommandStateDTO::kCancelledPreDispatch;
     if (!exact_dispatch && !exact_no_effect) {
-      return Result<AddressedParticipantStopSettlementDTO>::Err(
-          ErrorDTO{kErrorMissingReference,
-                   "Addressed Stop names a stale prepared capability command",
-                   {{"reason", "addressed_participant_stop_execution_mismatch"},
-                    {"requested_execution_id", std::to_string(request.execution_id)},
-                    {"current_execution_id", std::to_string(command_session->preparation_id)}}});
+      return Result<AddressedParticipantStopSettlementDTO>::Err(MakeError(
+          kErrorMissingReference, ErrorReason::addressed_participant_stop_execution_mismatch, [&] {
+            link::ErrorDetailsStateMismatchT details;
+            details.requested_execution_id = request.execution_id;
+            details.current_execution_id = command_session->preparation_id;
+            return details;
+          }()));
     }
     if (!request.effect_prevented_before_dispatch) {
       const auto valid_containment = ValidateParticipantStopStageResult(
-          containment, command_session->authority.gripper().stop_readiness.value().resolved_stop_base_plan,
-          command_session->authority.binding,
-          command_session->authority.gripper().retained_default_stop_limits,
-          command_session->authority.gripper().stop_node_category, participant->resources);
+          containment, command_session->authority.gripper().stop_readiness,
+          command_session->authority.binding, participant->resources);
       if (!valid_containment.ok()) {
         return Result<AddressedParticipantStopSettlementDTO>::Err(valid_containment.error());
       }
@@ -982,10 +939,8 @@ GripperParticipantEngine::settle_addressed_participant_stop(
           command_session->stop_settlement->controller_goal_id == stage.controller_goal_id) {
         return Result<AddressedParticipantStopSettlementDTO>::Ok(*command_session->stop_settlement);
       }
-      return Result<AddressedParticipantStopSettlementDTO>::Err(
-          ErrorDTO{kErrorInvalidRequest,
-                   "A different Stop already owns the capability-command terminal",
-                   {{"reason", "addressed_participant_stop_identity_conflict"}}});
+      return Result<AddressedParticipantStopSettlementDTO>::Err(MakeError(
+          kErrorInvalidRequest, ErrorReason::addressed_participant_stop_identity_conflict));
     }
 
     if (!request.effect_prevented_before_dispatch) {
@@ -1023,7 +978,7 @@ GripperParticipantEngine::settle_addressed_participant_stop(
     assessment.stop_phase = std::string(to_string(StopPhase::kStopped));
     // A dispatched containment was validated above (stage index in its plan).
     if (!request.effect_prevented_before_dispatch)
-      assessment.containing_stage_id = stage.participant_stop_plan.stage_commands[stage.stage_index]
+      assessment.containing_stage_id = stage.participant_stop_plan->stage_commands[stage.stage_index]
                                            .resolved_stage.stop_escalation_stage_id.value();
     assessment.retry_admissible = true;
     assessment.allowed_actions = {RecoveryAction::kReplanFromStoppedState,
@@ -1058,10 +1013,8 @@ GripperParticipantEngine::settle_addressed_participant_stop(
     return Result<AddressedParticipantStopSettlementDTO>::Ok(std::move(settled));
   }
   if (request.payload_kind == OperationParticipantPayloadKind::kCapabilityCommand) {
-    return Result<AddressedParticipantStopSettlementDTO>::Err(
-        ErrorDTO{kErrorMissingReference,
-                 "Addressed Stop names no resident prepared capability command",
-                 {{"reason", "addressed_participant_stop_command_session_missing"}}});
+    return Result<AddressedParticipantStopSettlementDTO>::Err(MakeError(
+        kErrorMissingReference, ErrorReason::addressed_participant_stop_command_session_missing));
   }
 
   return Result<AddressedParticipantStopSettlementDTO>::Err(unsupported_error());
@@ -1183,7 +1136,6 @@ KernelRecoveryActionResultDTO GripperParticipantEngine::apply_recovery_action(
       if (rejection.has_value()) {
         event.type = KernelEventType::kRecoveryActionRejected;
         event.error = rejection;
-        event.details.insert(rejection->details.begin(), rejection->details.end());
         emit_event(std::move(event));
         return KernelRecoveryActionResultDTO{request.request_key, request.action, false,
                                              *addressed_assessment, std::move(rejection)};
@@ -1192,19 +1144,18 @@ KernelRecoveryActionResultDTO GripperParticipantEngine::apply_recovery_action(
       event.from_state = ExecutionState::kStopped;
       event.to_state = ExecutionState::kIdle;
       event.details["backend_reset_performed"] = "false";
-      event.details["reason_code"] = "recovery_action_accepted";
+      event.details["reason_code"] = std::string(core::event_codes::kRecoveryActionAccepted.token);
       emit_event(std::move(event));
       return KernelRecoveryActionResultDTO{request.request_key, request.action, true,
                                            *resulting_assessment, std::nullopt};
     }
   }
-  return KernelRecoveryActionResultDTO{request.request_key,
-                                       request.action,
-                                       false,
-                                       {},
-                                       ErrorDTO{"recovery_unavailable",
-                                                "No command recovery assessment is active",
-                                                {{"reason", "recovery_assessment_unavailable"}}}};
+  return KernelRecoveryActionResultDTO{
+      request.request_key,
+      request.action,
+      false,
+      {},
+      MakeError("recovery_unavailable", ErrorReason::recovery_assessment_unavailable)};
 }
 
 }  // namespace manyforge::core

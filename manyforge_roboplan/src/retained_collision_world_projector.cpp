@@ -8,28 +8,39 @@
 
 #include <Eigen/Geometry>
 
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/collision/collision_world_snapshot_builder.hpp>
 #include <manyforge_core/logical_scene_identity.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
 
 core::Result<core::CollisionWorldSnapshot> projection_error(
-    std::string message) {
-  return core::Result<core::CollisionWorldSnapshot>::Err(core::ErrorDTO{
-      std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-      std::move(message),
-      {},
-  });
+    const core::ErrorReason reason) {
+  return core::Result<core::CollisionWorldSnapshot>::Err(
+      core::MakeError(core::error_codes::kInvariantViolation, reason));
 }
 
 core::Result<core::CollisionPolicySnapshot> policy_projection_error(
-    std::string message) {
-  return core::Result<core::CollisionPolicySnapshot>::Err(core::ErrorDTO{
-      std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-      std::move(message),
-      {},
-  });
+    const core::ErrorReason reason) {
+  return core::Result<core::CollisionPolicySnapshot>::Err(
+      core::MakeError(core::error_codes::kInvariantViolation, reason));
+}
+
+/// The refusal with the engine's typed error as its cause (C18).
+core::Result<core::CollisionWorldSnapshot> projection_cause_error(
+    const core::ErrorReason reason, core::ErrorDTO cause) {
+  auto error = core::MakeError(core::error_codes::kInvariantViolation, reason);
+  core::SetCause(error, std::move(cause));
+  return core::Result<core::CollisionWorldSnapshot>::Err(std::move(error));
+}
+
+core::Result<core::CollisionPolicySnapshot> policy_projection_cause_error(
+    const core::ErrorReason reason, core::ErrorDTO cause) {
+  auto error = core::MakeError(core::error_codes::kInvariantViolation, reason);
+  core::SetCause(error, std::move(cause));
+  return core::Result<core::CollisionPolicySnapshot>::Err(std::move(error));
 }
 
 core::Pose3DTO identity_pose() {
@@ -42,8 +53,8 @@ core::Pose3DTO compose_pose(const core::Pose3DTO& parent_from_frame,
     Eigen::Quaterniond result(value.w, value.x, value.y, value.z);
     const double norm = result.norm();
     if (!std::isfinite(norm) || norm <= 0.0) {
-      throw RetainedCollisionWorldProjectionError(
-          "carried-object projection received an invalid quaternion");
+      throw core::ProblemError("carried_object.orientation",
+                               core::ProblemKind::invalid_value);
     }
     return result.normalized();
   };
@@ -173,8 +184,8 @@ CanonicalRetainedComponentBodies canonicalize_retained_component_bodies(
         const collision::RetainedComponentCollisionBodyProjectionInput>
         bodies) {
   if (bodies.empty()) {
-    throw RetainedCollisionWorldProjectionError(
-        "retained collision projection has no component bodies");
+    throw core::ProblemError("collision.component_bodies",
+                             core::ProblemKind::empty);
   }
   using Input = collision::RetainedComponentCollisionBodyProjectionInput;
   struct Selected final {
@@ -188,15 +199,15 @@ CanonicalRetainedComponentBodies canonicalize_retained_component_bodies(
         body.model_instance_id.empty() || body.model_revision.empty() ||
         body.collision_body_role_id.empty() ||
         body.compiled_frame_name.empty()) {
-      throw RetainedCollisionWorldProjectionError(
-          "retained collision-body alias input is incomplete");
+      throw core::ProblemError("collision.component_bodies[]",
+                               core::ProblemKind::incomplete);
     }
     const auto body_id = core::make_component_collision_body_id(
         body.controllable_component_id, body.model_instance_id,
         body.collision_body_role_id, body.collision_index);
     if (!semantic_ids.insert(body_id).second) {
-      throw RetainedCollisionWorldProjectionError(
-          "retained collision-body semantic identity is duplicated");
+      throw core::ProblemError("collision.component_bodies[]",
+                               core::ProblemKind::duplicate);
     }
     const auto [selected, inserted] = selected_by_frame.emplace(
         body.compiled_frame_name, Selected{body, body_id});
@@ -206,8 +217,8 @@ CanonicalRetainedComponentBodies canonicalize_retained_component_bodies(
               body.controllable_component_id ||
           existing.model_instance_id != body.model_instance_id ||
           existing.model_revision != body.model_revision) {
-        throw RetainedCollisionWorldProjectionError(
-            "one compiled collision frame crosses component/model identity");
+        throw core::ProblemError("collision.compiled_frame",
+                                 core::ProblemKind::mismatch);
       }
       if (body_id < selected->second.body_id) {
         selected->second = Selected{body, body_id};
@@ -228,8 +239,8 @@ CanonicalRetainedComponentBodies canonicalize_retained_component_bodies(
     const auto selected = selected_by_frame.find(body.compiled_frame_name);
     if (selected == selected_by_frame.end() ||
         !result.aliases.emplace(semantic, selected->second.body_id).second) {
-      throw RetainedCollisionWorldProjectionError(
-          "retained collision-body alias construction is incomplete");
+      throw core::ProblemError("collision.aliases",
+                               core::ProblemKind::incomplete);
     }
   }
   return result;
@@ -241,8 +252,8 @@ RetainedCollisionWorldProjector RetainedCollisionWorldProjector::create(
   if (model_map.retained_bundle_id.empty() ||
       model_map.graph_revision.empty() || model_map.cell_id.empty() ||
       model_map.compiled_cell_frame_name.empty()) {
-    throw RetainedCollisionWorldProjectionError(
-        "retained collision model map has no complete cell-frame identity");
+    throw core::ProblemError("collision.model_map",
+                             core::ProblemKind::incomplete);
   }
   std::sort(model_map.targets.begin(), model_map.targets.end(),
             [](const auto& left, const auto& right) {
@@ -259,8 +270,8 @@ RetainedCollisionWorldProjector RetainedCollisionWorldProjector::create(
       std::adjacent_find(model_map.dynamic_compiled_joint_names.begin(),
                          model_map.dynamic_compiled_joint_names.end()) !=
           model_map.dynamic_compiled_joint_names.end()) {
-    throw RetainedCollisionWorldProjectionError(
-        "retained collision dynamic-coordinate inventory is invalid");
+    throw core::ProblemError("collision.dynamic_joint_names",
+                             core::ProblemKind::unknown_reference);
   }
   for (std::size_t target_index = 0U; target_index < model_map.targets.size();
        ++target_index) {
@@ -272,19 +283,19 @@ RetainedCollisionWorldProjector RetainedCollisionWorldProjector::create(
              target.controllable_component_id &&
          model_map.targets[target_index - 1U].command_target_id ==
              target.command_target_id)) {
-      throw RetainedCollisionWorldProjectionError(
-          "retained collision target identity is incomplete or duplicated");
+      throw core::ProblemError("collision.targets[]",
+                               core::ProblemKind::duplicate);
     }
     for (const auto& frame : target.frames) {
       if (frame.controllable_component_id != target.controllable_component_id) {
-        throw RetainedCollisionWorldProjectionError(
-            "retained collision target contains a foreign frame");
+        throw core::ProblemError("collision.targets[].frames",
+                                 core::ProblemKind::mismatch);
       }
     }
     for (const auto& body : target.bodies) {
       if (body.controllable_component_id != target.controllable_component_id) {
-        throw RetainedCollisionWorldProjectionError(
-            "retained collision target contains a foreign body");
+        throw core::ProblemError("collision.targets[].bodies",
+                                 core::ProblemKind::mismatch);
       }
     }
   }
@@ -296,14 +307,14 @@ RetainedCollisionWorldProjector RetainedCollisionWorldProjector::create(
           shared_model, model_map.compiled_cell_frame_name,
           canonical_bodies.physical_bodies, model_map.component_frames);
   if (!projected.ok()) {
-    throw RetainedCollisionWorldProjectionError(projected.error().message);
+    throw core::TypedError(std::move(projected).error());
   }
   auto static_bodies =
       collision::ManyForgeCollisionEngine::select_retained_static_component_bodies(
           shared_model, canonical_bodies.physical_bodies,
           model_map.dynamic_compiled_joint_names);
   if (!static_bodies.ok()) {
-    throw RetainedCollisionWorldProjectionError(static_bodies.error().message);
+    throw core::TypedError(std::move(static_bodies).error());
   }
   return RetainedCollisionWorldProjector(std::move(shared_model),
                                          std::move(model_map),
@@ -321,7 +332,7 @@ RetainedCollisionWorldProjector::project_effective_policy(
   if (logical_scene.cell_id != model_map_.cell_id ||
       effective_policy_revision_id == 0U) {
     return policy_projection_error(
-        "effective collision policy has invalid cell or revision identity");
+        core::ErrorReason::collision_policy_scene_identity_invalid);
   }
 
   core::CollisionPolicySnapshot effective =
@@ -330,8 +341,7 @@ RetainedCollisionWorldProjector::project_effective_policy(
       !effective.allowed_touch_link_pairs.empty() ||
       !effective.contact_rules.empty()) {
     return policy_projection_error(
-        "configured collision policy contains authority-derived body pairs "
-        "or collision rules of a move");
+        core::ErrorReason::collision_policy_authority_derived_rows_present);
   }
   try {
     const auto configured_digest =
@@ -339,12 +349,12 @@ RetainedCollisionWorldProjector::project_effective_policy(
             effective);
     if (configured_digest.value() != effective.revision.content_hash) {
       return policy_projection_error(
-          "configured collision policy content identity is not exact");
+          core::ErrorReason::collision_policy_content_identity_mismatch);
     }
   } catch (const std::exception& error) {
-    return policy_projection_error(
-        "configured collision policy cannot be verified: " +
-        std::string(error.what()));
+    return policy_projection_cause_error(
+        core::ErrorReason::collision_policy_digest_failed,
+        core::CauseOf(error, core::error_codes::kInvariantViolation, "kernel"));
   }
 
   // The static bodies: the component bodies no dynamic coordinate moves and
@@ -380,7 +390,7 @@ RetainedCollisionWorldProjector::project_effective_policy(
         attachment->carried_object_attachment_id !=
             carried->carried_object_attachment_id) {
       return policy_projection_error(
-          "carried scene resource has no exact attachment row");
+          core::ErrorReason::carried_object_attachment_missing);
     }
     const auto* target =
         find_target(model_map_, attachment->controllable_component_id,
@@ -389,7 +399,7 @@ RetainedCollisionWorldProjector::project_effective_policy(
         &attachment->carrier_frame_ref);
     if (target == nullptr || carrier == nullptr) {
       return policy_projection_error(
-          "carried attachment names an unknown component/command target");
+          core::ErrorReason::carried_object_target_unknown);
     }
 
     const auto touch_bodies = carrier_bodies(model_map_, *target, *carrier);
@@ -410,8 +420,7 @@ RetainedCollisionWorldProjector::project_effective_policy(
             component_body_aliases_.find(semantic_body_id);
         if (physical_body == component_body_aliases_.end()) {
           return policy_projection_error(
-              "carried attachment touch role has no physical collision "
-              "projection");
+              core::ErrorReason::carried_object_physical_projection_missing);
         }
         for (std::size_t shape_index = 0U;
              shape_index < object.collision_shapes.size(); ++shape_index) {
@@ -423,8 +432,7 @@ RetainedCollisionWorldProjector::project_effective_policy(
       }
       if (!role_found) {
         return policy_projection_error(
-            "carried attachment touch role is absent from its addressed "
-            "command target");
+            core::ErrorReason::carried_object_touch_role_missing);
       }
     }
   }
@@ -449,9 +457,9 @@ RetainedCollisionWorldProjector::project_effective_policy(
             effective)
             .value();
   } catch (const std::exception& error) {
-    return policy_projection_error(
-        "effective collision policy cannot be normalized: " +
-        std::string(error.what()));
+    return policy_projection_cause_error(
+        core::ErrorReason::collision_policy_normalization_failed,
+        core::CauseOf(error, core::error_codes::kInvariantViolation, "kernel"));
   }
   return core::Result<core::CollisionPolicySnapshot>::Ok(std::move(effective));
 }
@@ -460,19 +468,20 @@ core::Result<core::CollisionWorldSnapshot>
 RetainedCollisionWorldProjector::project(
     const core::LogicalSceneSnapshotDTO& logical_scene,
     const std::uint64_t collision_world_revision_id,
-    const std::int64_t emitted_at_ns, std::string publisher_id) const {
+    const std::int64_t emitted_at_ns, std::string publisher_id,
+    const std::optional<core::OccupancyMapDeclaration>& occupancy_map) const {
   if (!logical_scene.locally_valid()) {
-    return projection_error(
-        "logical scene is not a valid immutable projection input");
+    return projection_error(core::ErrorReason::collision_scene_invalid);
   }
   if (logical_scene.cell_id != model_map_.cell_id) {
-    return projection_error(
-        "logical scene cell differs from the retained collision model map");
+    return projection_error(core::ErrorReason::collision_scene_cell_mismatch);
   }
 
   auto effective_policy = project_effective_policy(logical_scene, 1U);
   if (!effective_policy.ok()) {
-    return projection_error(effective_policy.error().message);
+    return projection_cause_error(
+        core::ErrorReason::collision_world_policy_projection_failed,
+        effective_policy.error());
   }
 
   core::CollisionWorldSnapshotBuilder builder;
@@ -492,7 +501,7 @@ RetainedCollisionWorldProjector::project(
     const auto* fixed =
         std::get_if<core::CellFixedSceneObjectPlacementDTO>(&object.placement);
     if (fixed != nullptr && fixed->cell_id != model_map_.cell_id) {
-      return projection_error("cell-fixed scene resource names a foreign cell");
+      return projection_error(core::ErrorReason::cell_fixed_resource_foreign_cell);
     }
     std::optional<collision::RetainedCarriedObjectParentProjection>
         carried_parent;
@@ -502,7 +511,7 @@ RetainedCollisionWorldProjector::project(
           std::get_if<core::CarriedSceneObjectPlacementDTO>(&object.placement);
       if (carried == nullptr) {
         return projection_error(
-            "scene resource has an unsupported placement variant");
+            core::ErrorReason::scene_resource_placement_unsupported);
       }
       const auto attachment =
           std::lower_bound(logical_scene.carried_object_attachments.begin(),
@@ -516,7 +525,7 @@ RetainedCollisionWorldProjector::project(
           attachment->carried_object_attachment_id !=
               carried->carried_object_attachment_id) {
         return projection_error(
-            "carried scene resource has no exact attachment row");
+            core::ErrorReason::carried_object_attachment_missing);
       }
       // A `continuous` pose source may keep updating a carried object's
       // carrier-relative pose; its evidence is provenance only here. The
@@ -525,14 +534,12 @@ RetainedCollisionWorldProjector::project(
           find_target(model_map_, attachment->controllable_component_id,
                       attachment->command_target_id);
       if (target == nullptr) {
-        return projection_error(
-            "carried attachment names an unknown component/command target");
+        return projection_error(core::ErrorReason::carried_object_target_unknown);
       }
       const auto* carrier = std::get_if<core::ComponentSceneFrameRefDTO>(
           &attachment->carrier_frame_ref);
       if (carrier == nullptr) {
-        return projection_error(
-            "carried attachment has no exact component carrier frame");
+        return projection_error(core::ErrorReason::carried_object_carrier_missing);
       }
       // The holder target's own frame, or (OD-372) a frame of the component
       // mounted on the holder's robot.
@@ -544,21 +551,22 @@ RetainedCollisionWorldProjector::project(
           *carrier);
       if (carrier_frame == nullptr) {
         return projection_error(
-            "carried attachment carrier frame is absent from its addressed "
-            "command target");
+            core::ErrorReason::carried_object_carrier_frame_missing);
       }
       auto resolved = collision::ManyForgeCollisionEngine::
           resolve_retained_carried_object_parent(
               shared_model_, carrier_frame->compiled_frame_name,
               carrier_bodies(model_map_, *target, *carrier));
       if (!resolved.ok()) {
-        return projection_error(resolved.error().message);
+        return projection_cause_error(
+            core::ErrorReason::collision_world_projection_failed,
+            resolved.error());
       }
       const auto physical_parent =
           component_body_aliases_.find(resolved.value().parent_body_id);
       if (physical_parent == component_body_aliases_.end()) {
         return projection_error(
-            "carried-object parent has no physical collision projection");
+            core::ErrorReason::carried_object_physical_parent_missing);
       }
       resolved.value().parent_body_id = physical_parent->second;
       carried_parent = std::move(resolved.value());
@@ -584,7 +592,25 @@ RetainedCollisionWorldProjector::project(
       builder.add_body(std::move(body));
     }
   }
-  return builder.build();
+  if (occupancy_map) {
+    // The map's cells are in the cell frame: the body sits at its origin.
+    // Its geometry is read per query from the source, never held here.
+    core::CollisionWorldBody body;
+    body.body_id = core::make_occupancy_collision_body_id(occupancy_map->map_id);
+    body.owner_kind = core::CollisionOwnerKind::kOccupancyMap;
+    body.frame_id = model_map_.compiled_cell_frame_name;
+    core::CollisionGeometryDescriptor geometry;
+    geometry.body_id = body.body_id;
+    geometry.owner_kind = body.owner_kind;
+    geometry.geometry_kind = core::CollisionGeometryKind::kOcTree;
+    body.geometries.push_back(std::move(geometry));
+    builder.add_body(std::move(body));
+  }
+  auto world = builder.build();
+  if (world.ok() && occupancy_map) {
+    world.value().occupancy_map_source = occupancy_map->source;
+  }
+  return world;
 }
 
 }  // namespace manyforge::roboplan_backend

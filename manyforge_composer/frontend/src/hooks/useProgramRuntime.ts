@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import { ApiError, api, apiErrorCode, type PersistentKeyValuesFence } from '../api/client';
 import {
@@ -6,7 +6,7 @@ import {
   type ApplicationStartId,
 } from '../api/applicationIdentity';
 import { errorMessage } from '../state/structuralResource';
-import { failureContextText } from '../state/structuredError';
+import { failureContextText, runReason, typedErrorDisplay } from '../state/structuredError';
 import { commandRefusalCause } from '../state/commandRefusal';
 import {
   awaitCommandSuccess,
@@ -29,7 +29,7 @@ import type {
   ProgramCycleStatus,
   ProgramRunStatus,
   ProgramWorkspaceResponse,
-  RunnerCommandRowKind,
+  RunnerCommandRow,
   StructuredError,
 } from '../types/api';
 import type { ComposerHeadlessState } from '../types/headless';
@@ -111,15 +111,17 @@ export function programCurrentStatusSummary(
       .map(([node, status]) => `${node}=${status}`);
   const recovery = controls?.recoveryOffer ?? null;
   const start = cycle?.applicationStartId;
-  const runContext = run?.reason ? failureContextText(run.reason) : null;
-  const recoveryContext = recovery === null ? null : failureContextText(recovery.reason);
+  const runReasonShown = run === null ? null : runReason(run);
+  const runContext = runReasonShown === null ? null : failureContextText(runReasonShown);
+  const recoveryReason = recovery === null ? null : typedErrorDisplay(recovery.reason, recovery.reason.origin);
+  const recoveryContext = recoveryReason === null ? null : failureContextText(recoveryReason);
   return [
     run === null
       ? 'Observed run: none.'
       : [
         `Observed run ${displayRunId(start, run.capture.programRunId)}: ${run.state}, revision ${run.runRevision}, tree ${run.treeStatus}, active operations ${run.activeOperationCount ?? 'unknown'}.`,
-        run.reason === null ? null : `Run reason: ${run.reason.code}.`,
-        run.message ? `Run message: ${run.message}.` : null,
+        runReasonShown === null ? null : `Run reason: ${runReasonShown.code}.`,
+        runReasonShown?.message ? `Run message: ${runReasonShown.message}.` : null,
         runContext === null ? null : `Run failure details: ${runContext}.`,
         activeNodes.length === 0 ? null : `Current nodes: ${activeNodes.join(', ')}.`,
       ].filter((value): value is string => value !== null).join(' '),
@@ -132,7 +134,7 @@ export function programCurrentStatusSummary(
         `Observed recovery ${recovery.recoveryClass}: ${recovery.status}, offer revision ${recovery.offerRevision}, node ${recovery.nodeInstanceId}, operation ${recovery.operationId === null || start === undefined
           ? recovery.operationId : displayId(start, 'op', recovery.operationId)}.`,
         `Recovery reason: ${recovery.reason.code}.`,
-        recovery.reason.message ? `Recovery message: ${recovery.reason.message}.` : null,
+        recoveryReason?.message ? `Recovery message: ${recoveryReason.message}.` : null,
         recoveryContext === null ? null : `Recovery failure details: ${recoveryContext}.`,
         `Allowed actions: ${recovery.actions.filter((action) => action.enabled).map((action) => action.actionId).join(', ') || 'none'}.`,
       ].filter((value): value is string => value !== null).join(' '),
@@ -302,7 +304,7 @@ export function programRunProjectionKey(value: ProgramRunStatus | null): string 
   return value === null
     ? 'none'
     : `${value.capture.programRunId}:`
-      + `${value.runRevision}:${value.nodeStatusRevision}`;
+      + `${value.runRevision}:${value.nodeStatusRevision}:${value.valuesRevision}`;
 }
 
 function controlsKey(value: ProgramRuntimeControlProjection | null): string {
@@ -517,14 +519,23 @@ export function buildProgramResetRequest(
   snapshot: ComposerHeadlessState | null,
   options: ProgramResetOptions = {},
 ): Record<string, JsonValue> | null {
-  const cycle = snapshot?.programCycle;
+  return programResetRequestForCycle(snapshot?.programCycle ?? null, options);
+}
+
+function programResetRequestForCycle(
+  cycle: ProgramCycleStatus | null,
+  options: ProgramResetOptions,
+): Record<string, JsonValue> | null {
   const allowed = cycle?.allowedCommands.some(
     (command) => command.commandKind === 'program_reset' && command.allowed,
   ) ?? false;
   if (
-    cycle === undefined
+    cycle === null
     || !allowed
-    || (cycle.programRunId === null && (cycle.state !== 'idle_after_reset'
+    // A run-less cycle is Idle, or terminal_awaiting_reset after a failed
+    // idle Reset: the owner allows a fresh Reset there with null identity.
+    || (cycle.programRunId === null && (
+      !['idle_after_reset', 'terminal_awaiting_reset'].includes(cycle.state)
       || cycle.cycleClaimGeneration !== null || cycle.terminalOrSettlementReference !== null))
   ) return null;
   return {
@@ -652,6 +663,109 @@ export function programRuntimeAfterSnapshot(
   return { run, controls };
 }
 
+/** Same groups in the same order with equal values (selectors by content). */
+function sameGroupRuntimeScales(
+  left: Record<string, ProgramGroupRuntimeScaleState>,
+  right: Record<string, ProgramGroupRuntimeScaleState>,
+): boolean {
+  const leftIds = Object.keys(left);
+  const rightIds = Object.keys(right);
+  return leftIds.length === rightIds.length && leftIds.every((groupId, index) => {
+    const a = left[groupId];
+    const b = right[groupId];
+    return groupId === rightIds[index]
+      && a.status === b.status
+      && a.draft === b.draft
+      && a.pending === b.pending
+      && a.error === b.error
+      && (a.selector === b.selector
+        || JSON.stringify(a.selector) === JSON.stringify(b.selector));
+  });
+}
+
+/**
+ * The runtime state after one shell projection of the Program cycle: run and
+ * controls, the pending flags it settles and the failed-run notice. Returns
+ * `current` when nothing changes. Applying it again with the same cycle and
+ * nothing else changed returns `current`.
+ */
+function programRuntimeStateAfterCycle(
+  current: ProgramRuntimeState,
+  cycle: ProgramCycleStatus,
+  cycleDebugProjection: ProgramCycleDebugProjection | null,
+): ProgramRuntimeState {
+  const projected = programRuntimeAfterSnapshot(
+    current.run,
+    current.controls,
+    cycle,
+  );
+  const pending = programPendingAfterProjection(
+    current.pending,
+    projected.run,
+    projected.controls,
+    cycleDebugProjection,
+    current.run,
+    current.pendingOrigin ?? null,
+  );
+  const controlPending = controlPendingAfterProjection(
+    current.controlPending,
+    current.controls,
+    projected.controls,
+    projected.run,
+  );
+  const selectionPending = selectionPendingAfterProjection(
+    current.selectionPending,
+    projected.run,
+    projected.controls,
+  );
+  // The failed-run notice is shown once per run revision: it clears when
+  // Reset reaches idle or another run is observed, and stays away after
+  // Dismiss or a Program command.
+  const failureKey = programFailureNoticeKey(projected.run);
+  let error = current.error;
+  let failureNoticeKey = current.failureNoticeKey ?? null;
+  if (failureNoticeKey !== null && (
+    cycle.state === 'idle_after_reset' || failureKey !== failureNoticeKey
+  )) {
+    error = null;
+    failureNoticeKey = null;
+  }
+  if (
+    cycle.state !== 'idle_after_reset'
+    && error === null
+    && failureKey !== null
+    && failureKey !== current.dismissedFailureKey
+  ) {
+    error = programTerminalFailureMessage(
+      projected.run,
+      projected.controls,
+      cycleDebugProjection,
+    );
+    failureNoticeKey = failureKey;
+  }
+  if (
+    programRunProjectionKey(current.run) === programRunProjectionKey(projected.run)
+    && controlsKey(current.controls) === controlsKey(projected.controls)
+    && current.runnerAvailable
+    && current.pending === pending
+    && sameSelectionPending(current.selectionPending, selectionPending)
+    && current.controlPending === controlPending
+    && current.error === error
+    && (current.failureNoticeKey ?? null) === failureNoticeKey
+  ) return current;
+  return {
+    ...current,
+    run: projected.run,
+    controls: projected.controls,
+    runnerAvailable: true,
+    pending,
+    selectionPending,
+    controlPending,
+    error,
+    failureNoticeKey,
+  };
+}
+
 /**
  * What one stored-value edit names as seen: the live run holding the values
  * at its current revision; without a run nothing (the last admitted edit
@@ -727,6 +841,7 @@ export function useProgramRuntime(
   const groupScaleIdentityRef = useRef('');
   const requestedWakeKey = useRef<string | null>(null);
   const applicationStartId = snapshot?.applicationStartId ?? null;
+  const programCycle = snapshot?.programCycle ?? null;
   const applicationStartIdRef = useRef(applicationStartId);
   applicationStartIdRef.current = applicationStartId;
   const wakeKey = programRuntimeWakeKey(snapshot);
@@ -841,86 +956,34 @@ export function useProgramRuntime(
     }
   }, [enabled, snapshotAvailable]);
 
-  useEffect(() => {
-    if (!enabled || snapshot === null) return;
+  // Each shell snapshot is projected while it renders, so the run, its
+  // controls and the pending flags it settles commit with that snapshot,
+  // not one commit later (an effect would re-render the whole App). The
+  // source is marked projected at commit: a render that is discarded
+  // projects again, and later renders of the same snapshot (a command's own
+  // update) never project it a second time.
+  const projectedSource = useRef<{
+    snapshot: ComposerHeadlessState | null;
+    cycleDebugProjection: ProgramCycleDebugProjection | null;
+    enabled: boolean;
+  } | null>(null);
+  const projectedNow = projectedSource.current;
+  if (
+    enabled && snapshot !== null && (
+      projectedNow === null
+      || projectedNow.snapshot !== snapshot
+      || projectedNow.cycleDebugProjection !== cycleDebugProjection
+      || projectedNow.enabled !== enabled
+    )
+  ) {
     const cycle = snapshot.programCycle;
-    setState((current) => {
-      const projected = programRuntimeAfterSnapshot(
-        current.run,
-        current.controls,
-        cycle,
-      );
-      const pending = programPendingAfterProjection(
-        current.pending,
-        projected.run,
-        projected.controls,
-        cycleDebugProjection,
-        current.run,
-        current.pendingOrigin ?? null,
-      );
-      const controlPending = controlPendingAfterProjection(
-        current.controlPending,
-        current.controls,
-        projected.controls,
-        projected.run,
-      );
-      const selectionPending = selectionPendingAfterProjection(
-        current.selectionPending,
-        projected.run,
-        projected.controls,
-      );
-      // The failed-run notice is shown once per run revision: it clears when
-      // Reset reaches idle or another run is observed, and stays away after
-      // Dismiss or a Program command.
-      const failureKey = programFailureNoticeKey(projected.run);
-      let error = current.error;
-      let failureNoticeKey = current.failureNoticeKey ?? null;
-      if (failureNoticeKey !== null && (
-        cycle.state === 'idle_after_reset' || failureKey !== failureNoticeKey
-      )) {
-        error = null;
-        failureNoticeKey = null;
-      }
-      if (
-        cycle.state !== 'idle_after_reset'
-        && error === null
-        && failureKey !== null
-        && failureKey !== current.dismissedFailureKey
-      ) {
-        error = programTerminalFailureMessage(
-          projected.run,
-          projected.controls,
-          cycleDebugProjection,
-        );
-        failureNoticeKey = failureKey;
-      }
-      if (
-        programRunProjectionKey(current.run) === programRunProjectionKey(projected.run)
-        && controlsKey(current.controls) === controlsKey(projected.controls)
-        && current.runnerAvailable
-        && current.pending === pending
-        && sameSelectionPending(current.selectionPending, selectionPending)
-        && current.controlPending === controlPending
-        && current.error === error
-        && (current.failureNoticeKey ?? null) === failureNoticeKey
-      ) return current;
-      return {
-        ...current,
-        run: projected.run,
-        controls: projected.controls,
-        runnerAvailable: true,
-        pending,
-        selectionPending,
-        controlPending,
-        error,
-        failureNoticeKey,
-      };
-    });
-  }, [
-    cycleDebugProjection,
-    enabled,
-    snapshot,
-  ]);
+    if (programRuntimeStateAfterCycle(state, cycle, cycleDebugProjection) !== state) {
+      setState((current) => programRuntimeStateAfterCycle(current, cycle, cycleDebugProjection));
+    }
+  }
+  useLayoutEffect(() => {
+    projectedSource.current = { snapshot, cycleDebugProjection, enabled };
+  }, [cycleDebugProjection, enabled, snapshot]);
 
   useEffect(() => {
     if (
@@ -1182,7 +1245,7 @@ export function useProgramRuntime(
   const reset = useCallback(async (
     options: ProgramResetCallOptions = {},
   ): Promise<ProgramResetOutcome> => {
-    const cycle = snapshot?.programCycle ?? null;
+    const cycle = programCycle;
     const { expected } = options;
     if (expected !== undefined && (
       cycle === null
@@ -1192,10 +1255,10 @@ export function useProgramRuntime(
       return {
         status: 'refused',
         message: `Program Reset was not sent: the observed cycle is no longer run ${expected.programRunId === null ? null
-          : displayRunId(snapshot?.applicationStartId, expected.programRunId)} at cycle generation ${expected.cycleGeneration}.`,
+          : displayRunId(applicationStartId, expected.programRunId)} at cycle generation ${expected.cycleGeneration}.`,
       };
     }
-    const request = buildProgramResetRequest(snapshot, options);
+    const request = programResetRequestForCycle(cycle, options);
     if (request === null || controlSource === null || cycle === null) {
       const message = request === null
         ? 'Program Reset was not sent because its backend permission or cycle identity changed. Controls were refreshed.'
@@ -1233,8 +1296,8 @@ export function useProgramRuntime(
         : { status: 'refused', message: errorMessage(reason, 'Program Reset was rejected.') };
     }
   }, [
-    beginProgramCommand, commandEnd, controlSource,
-    recordCommandFailure, refresh, snapshot,
+    applicationStartId, beginProgramCommand, commandEnd, controlSource,
+    programCycle, recordCommandFailure, refresh,
   ]);
 
   const selectionCommand = useCallback(async (
@@ -1499,16 +1562,21 @@ export function useProgramRuntime(
     groupScaleGeneration.current += 1;
     const generation = groupScaleGeneration.current;
     const rows = groupScaleRowsRef.current;
-    setGroupRuntimeScales((current) => Object.fromEntries(rows.map((row) => {
-      const previous = current[row.groupId];
-      return [row.groupId, {
-        selector: row.runtimeScaleSelector,
-        status: previous?.status ?? null,
-        draft: previous?.draft ?? 1,
-        pending: identityChanged ? false : previous?.pending ?? false,
-        error: row.runtimeScaleUnavailableReason,
-      } satisfies ProgramGroupRuntimeScaleState];
-    })));
+    setGroupRuntimeScales((current) => {
+      const next = Object.fromEntries(rows.map((row) => {
+        const previous = current[row.groupId];
+        return [row.groupId, {
+          selector: row.runtimeScaleSelector,
+          status: previous?.status ?? null,
+          draft: previous?.draft ?? 1,
+          pending: identityChanged ? false : previous?.pending ?? false,
+          error: row.runtimeScaleUnavailableReason,
+        } satisfies ProgramGroupRuntimeScaleState];
+      }));
+      // Unchanged rows keep the current object: a new one would render the
+      // whole App again for nothing.
+      return sameGroupRuntimeScales(current, next) ? current : next;
+    });
     if (!enabled || !snapshotAvailable || rows.length === 0) return undefined;
     let cancelled = false;
     void Promise.all(rows.map(async (row) => {
@@ -1850,7 +1918,7 @@ export function useProgramRuntime(
     });
     // Answered at acceptance: the values are read again once the edit's row
     // ended succeeded (null); any other end throws its reason.
-    const settled = async (row: CommandRow<RunnerCommandRowKind>): Promise<null> => {
+    const settled = async (row: RunnerCommandRow): Promise<null> => {
       await awaitCommandSuccess(row, runnerRows);
       return null;
     };
@@ -1929,18 +1997,20 @@ export function useProgramRuntime(
   const managerPayload = snapshot?.runtime.sections.manager.payload ?? null;
   const applyInProgress = managerPayload !== null && pendingManagerApply(managerPayload) === true;
   const resetRobotPositionAvailability = snapshot?.programCycle?.resetRobotPosition ?? null;
+  // Keyed on the Program cycle, the only part they read: a publication that
+  // leaves the cycle unchanged keeps this controller's identity.
   const runnerAllows = useCallback((commandKind: RunnerCommandKind): boolean => (
-    snapshot?.programCycle.allowedCommands.some(
+    programCycle?.allowedCommands.some(
       (command) => command.commandKind === commandKind && command.allowed,
     ) ?? false
-  ), [snapshot]);
+  ), [programCycle]);
   /** The Runner's reason a command is currently not allowed, if any. */
   const runnerRefusal = useCallback((commandKind: RunnerCommandKind): string | null => (
-    snapshot?.programCycle.allowedCommands.find(
+    programCycle?.allowedCommands.find(
       (command) => command.commandKind === commandKind,
     )?.disabledReason
     ?? null
-  ), [snapshot]);
+  ), [programCycle]);
   /** Set while the Runner publishes a command in progress (from any panel). */
   const runnerCommandInProgress = snapshot?.programCycle.runnerCommands.inProgress ?? null;
   const runnerBusyReason: string | null = runnerCommandInProgress === null

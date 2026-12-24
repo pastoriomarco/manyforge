@@ -165,8 +165,6 @@ void register_deployment_candidate_bindings(py::module_& module) {
                                                          PyExc_ValueError);
   py::register_exception<deployment::CellGraphCodecError>(module, "CellGraphCodecError",
                                                           PyExc_ValueError);
-  py::register_exception<deployment::ClosedSchemaError>(module, "ClosedSchemaError",
-                                                        PyExc_ValueError);
   py::register_exception<deployment::CapabilityDefinitionCodecError>(
       module, "CapabilityDefinitionCodecError", PyExc_ValueError);
   py::register_exception<deployment::CommandSchemaCodecError>(module, "CommandSchemaCodecError",
@@ -175,10 +173,6 @@ void register_deployment_candidate_bindings(py::module_& module) {
       module, "ControlInterfaceContractCodecError", PyExc_ValueError);
   py::register_exception<deployment::ControllerTopologyCodecError>(
       module, "ControllerTopologyCodecError", PyExc_ValueError);
-  py::register_exception<deployment::ComponentTypeCodecError>(module, "ComponentTypeCodecError",
-                                                              PyExc_ValueError);
-  py::register_exception<deployment::ModelAssetCodecError>(module, "ModelAssetCodecError",
-                                                           PyExc_ValueError);
   py::register_exception<deployment::ProviderManifestCodecError>(
       module, "ProviderManifestCodecError", PyExc_ValueError);
   py::register_exception<deployment::RuntimeProfileCodecError>(module, "RuntimeProfileCodecError",

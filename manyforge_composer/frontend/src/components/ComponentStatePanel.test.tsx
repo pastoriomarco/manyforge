@@ -6,6 +6,11 @@ import { reactPropsHost } from '../test/reactPropsHost';
 import type { ComponentState } from '../types/components';
 import { CellComponentsCard, ComponentStatePanel, requestErrorText } from './ComponentStatePanel';
 import { ApiError } from '../api/client';
+import { parseComponentStates } from '../api/parsers/components';
+import { errorCatalogRow } from '../state/commandRefusal';
+
+/** The catalogue's compact text of the `estop` stop code (the code itself without a row). */
+const ESTOP_TEXT = errorCatalogRow('estop')?.[0] ?? 'estop';
 
 const api = vi.hoisted(() => ({
   action: vi.fn(),
@@ -58,15 +63,16 @@ describe('ComponentStatePanel', () => {
   it('shows the fault with its catalogue text, operator action and vendor detail', () => {
     const html = renderToStaticMarkup(<ComponentStatePanel enabled state={state({
       lifecycle: 'fault',
-      fault: { code: 'fault_protective_stop', message: 'C31', clearable: true, operator_action: 'recover',
-        vendor_code: 'C31', vendor_text: 'Abnormal current', since_ns: 1 },
+      fault: { code: 'fault_protective_stop', clearable: true, operator_action: 'recover',
+        vendor_code: 'C31', external_text: { text: 'Abnormal current', cut: false }, since_ns: 1 },
     })} />);
     expect(html).toContain('Robot stopped itself');
     // The typed code beside the catalogue text, so the operator can quote it.
     expect(html).toContain('<strong>Robot stopped itself (fault_protective_stop)</strong>');
     expect(html).toContain('Check for an obstruction, then Recover.');
     expect(html).toContain('Operator action: Recover');
-    expect(html).toContain('Vendor: C31 · Abnormal current');
+    expect(html).toContain('Vendor: C31');
+    expect(html).toContain('&quot;Abnormal current&quot;');
     expect(html).toContain('status-error');
   });
 
@@ -74,8 +80,8 @@ describe('ComponentStatePanel', () => {
     vi.stubEnv('TZ', 'Asia/Kolkata');
     const html = renderToStaticMarkup(<ComponentStatePanel enabled state={state({
       lifecycle: 'fault',
-      fault: { code: 'fault_process_exited', message: 'exited', clearable: true, operator_action: 'recover',
-        since_ns: 1, since_utc_ns: '1795514400123000000', output_tail: 'line 1\nValueError: bad <config>' },
+      fault: { code: 'fault_process_exited', clearable: true, operator_action: 'recover',
+        since_ns: 1, since_utc_ns: '1795514400123000000', external_text: { text: 'line 1\nValueError: bad <config>', cut: false } },
     })} />);
     expect(html).toContain('<small class="muted" title="2026-11-24 10:00:00.123 UTC"> since 2026-11-24 15:30:00.123 (');
     expect(html).toContain('<details class="process-output-tail"><summary>Process output (last lines)</summary>');
@@ -87,7 +93,7 @@ describe('ComponentStatePanel', () => {
   it('shows reason, action in progress and the last result; buttons wait for the action', () => {
     const html = renderToStaticMarkup(<ComponentStatePanel enabled state={state({
       lifecycle: 'offline',
-      reason: { code: 'shutdown_by_operator', message: 'shut down by the operator' },
+      reason: { code: 'shutdown_by_operator' },
       action: { action: 'enable', started_at_ns: 5 },
       last_action: { action: 'prepare', outcome: 'unknown', started_at_ns: 1, finished_at_ns: 2 },
       streams: [{ stream_id: 'joint_states', freshness: 'stale', age_ns: 2_500_000_000 }],
@@ -129,15 +135,15 @@ it('names a refused component request by its catalogue text and its typed code',
 describe('ComponentStatePanel in a robot controller', () => {
   const owner = state({
     component_id: 'lite6', lifecycle: 'fault', capabilities: ['power_off', 'reboot'],
-    fault: { code: 'fault_protective_stop', message: 'C31', clearable: true, operator_action: 'recover',
+    fault: { code: 'fault_protective_stop', clearable: true, operator_action: 'recover',
       concerns: ['lite6_robot_controller_io'], since_ns: 1 },
   });
   const io = state({
     component_id: 'lite6_robot_controller_io', owner_id: 'lite6', role: 'controller_io', lifecycle: 'offline',
-    reason: { code: 'owner_unavailable', message: 'through lite6: C31' },
+    reason: { code: 'owner_unavailable' },
   });
   const arm = state({ component_id: 'lite6_robot', owner_id: 'lite6', role: 'arm', lifecycle: 'offline',
-    reason: { code: 'owner_unavailable', message: 'through lite6: C31' } });
+    reason: { code: 'owner_unavailable' } });
 
   it('offers an owner Prepare, Recover and its power actions only', () => {
     const html = renderToStaticMarkup(<ComponentStatePanel enabled state={owner} states={[owner, io]} />);
@@ -249,6 +255,63 @@ describe('ComponentActions busy label', () => {
   });
 });
 
+describe('Hand-eye calibration actions', () => {
+  const camera = state({
+    component_id: 'camera',
+    lifecycle: 'enabled',
+    capabilities: ['start_handeye_calibration', 'end_handeye_calibration'],
+  });
+
+  it.each([
+    ['start_handeye_calibration', 'Start hand-eye calibration', 'succeeded', true],
+    ['end_handeye_calibration', 'End hand-eye calibration', 'succeeded', false],
+    ['start_handeye_calibration', 'Start hand-eye calibration', 'failed', null],
+  ] as const)('reports %s only after a new successful result (%s)', async (action, label, outcome, active) => {
+    api.action.mockResolvedValueOnce({ action });
+    const onHandeyeSession = vi.fn();
+    const { host, find } = reactPropsHost();
+    const { createRoot } = await import('react-dom/client');
+    const root = createRoot(host as unknown as Element);
+    const render = (next: ComponentState) => root.render(
+      <ComponentStatePanel enabled state={next} onHandeyeSession={onHandeyeSession} />,
+    );
+    const last = { action, outcome: 'succeeded' as const, started_at_ns: 1, finished_at_ns: 2 };
+    await act(() => render({ ...camera, last_action: last }));
+    try {
+      await act(() => find((props) => props.type === 'button' && props.children === label).onClick?.());
+      expect(api.action).toHaveBeenCalledExactlyOnceWith('camera', action);
+      expect(onHandeyeSession).not.toHaveBeenCalled();
+      await act(() => render({ ...camera, last_action: last, action: { action, started_at_ns: 3 } }));
+      expect(onHandeyeSession).not.toHaveBeenCalled();
+      await act(() => render({ ...camera, last_action: { action, outcome, started_at_ns: 3, finished_at_ns: 4 } }));
+      if (active === null) expect(onHandeyeSession).not.toHaveBeenCalled();
+      else expect(onHandeyeSession).toHaveBeenCalledExactlyOnceWith('camera', active);
+    } finally { await act(() => root.unmount()); }
+  });
+
+  it('can end a starting calibration and can only start from Enabled', () => {
+    const starting = renderToStaticMarkup(<ComponentStatePanel enabled state={{
+      ...camera, action: { action: 'start_handeye_calibration', started_at_ns: 1 },
+    }} />);
+    expect(starting).toMatch(/<button[^>]+disabled=""[^>]*>Start hand-eye calibration<\/button>/);
+    expect(starting).toMatch(/<button type="button">End hand-eye calibration<\/button>/);
+
+    const prepared = renderToStaticMarkup(<ComponentStatePanel enabled state={{ ...camera, lifecycle: 'prepared' }} />);
+    expect(prepared).toMatch(/<button[^>]+disabled=""[^>]*>Start hand-eye calibration<\/button>/);
+  });
+
+  it('parses hand-eye capabilities and action state from the control stream', () => {
+    const row = {
+      ...camera,
+      action: { action: 'end_handeye_calibration', started_at_ns: 3 },
+      last_action: {
+        action: 'start_handeye_calibration', outcome: 'succeeded', started_at_ns: 1, finished_at_ns: 2,
+      },
+    };
+    expect(parseComponentStates([row])).toEqual([row]);
+  });
+});
+
 describe('CellComponentsCard', () => {
   it('enables the prepared members and owner-less components, never an owner, and groups members', async () => {
     api.groupAction.mockResolvedValueOnce({ action: 'enable' });
@@ -338,9 +401,9 @@ describe('CellComponentsCard', () => {
 });
 
 describe('Recover and enable (OD-54)', () => {
-  const stop = { code: 'estop' as const, message: 'E-stop pressed or not yet cleared', since_ns: 1, vendor_code: 'C2' };
+  const stop = { code: 'estop' as const, since_ns: 1, vendor_code: 'C2' };
   const robotController = state({ component_id: 'lite6', stop });
-  const arm = state({ owner_id: 'lite6', reason: { code: 'stopped_by_estop', message: '' } });
+  const arm = state({ owner_id: 'lite6', reason: { code: 'stopped_by_estop' } });
 
   it('labels Enable "Recover and enable" while the robot controller reports an e-stop, and shows the e-stop', () => {
     const armHtml = renderToStaticMarkup(<ComponentStatePanel enabled state={arm} states={[robotController, arm]} />);
@@ -348,7 +411,7 @@ describe('Recover and enable (OD-54)', () => {
     expect(armHtml).toContain('Stopped by e-stop');
     const robotControllerHtml = renderToStaticMarkup(<ComponentStatePanel enabled state={robotController} states={[robotController, arm]} />);
     expect(robotControllerHtml).toContain('<dd>E-stop</dd>');
-    expect(robotControllerHtml).toContain('E-stop pressed or not yet cleared (C2)');
+    expect(robotControllerHtml).toContain(`${ESTOP_TEXT} (C2)`);
     // Without a fault or e-stop it stays plain Enable.
     expect(renderToStaticMarkup(<ComponentStatePanel enabled state={state()} />)).toContain('>Enable</button>');
   });
@@ -356,7 +419,7 @@ describe('Recover and enable (OD-54)', () => {
   it('asks with the causes first, then sends exactly what was shown', async () => {
     api.recoverEnablePreflight.mockResolvedValue({ snapshot_id: 's1', components: [
       { component_id: 'lite6', owner_id: null, stop, eligibility: 'recover',
-        cause: { code: 'estop', message: 'E-stop', vendor_code: 'C2', vendor_text: null, clearable: true,
+        cause: { code: 'estop', vendor_code: 'C2', clearable: true,
           operator_action: 'recover', concerns: ['lite6_robot'] } },
       { component_id: 'lite6_robot', owner_id: 'lite6', cause: null, stop: null, eligibility: 'unknown' }] });
     api.recoverEnable.mockResolvedValue({ action: 'enable' });
@@ -372,7 +435,7 @@ describe('Recover and enable (OD-54)', () => {
       expect(api.action).not.toHaveBeenCalled();
       expect(all((props) => props.id === 'component-lite6_robot-recover-enable-title')[0]?.children)
         .toBe('Recover and enable lite6_robot?');
-      expect(all((props) => props.children === 'lite6: E-stop pressed or not yet cleared (C2)')).toHaveLength(1);
+      expect(all((props) => props.children === `lite6: ${ESTOP_TEXT} (C2)`)).toHaveLength(1);
       await act(() => find((props) => props.type === 'button' && props.className === 'transport-run'
         && props.children === 'Recover and enable').onClick?.());
       expect(api.recoverEnable).toHaveBeenCalledExactlyOnceWith('lite6_robot', expect.objectContaining({ snapshot_id: 's1' }),

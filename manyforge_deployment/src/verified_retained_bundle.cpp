@@ -1,4 +1,6 @@
 #include "manyforge_deployment/verified_retained_bundle.hpp"
+#include "manyforge_deployment/cell_kinematic_index.hpp"
+#include "manyforge_deployment/attached_object_limit_codec.hpp"
 #include "manyforge_deployment/scene_pose_source_policy_codec.hpp"
 #include <manyforge_deployment/io_provider_domain.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
@@ -24,6 +26,7 @@
 #include "deployment_catalog_codec_internal.hpp"
 #include "manyforge_core/runtime_contract_manifest_codec.hpp"
 #include "manyforge_core/types/command_schema.hpp"
+#include "manyforge_core/types/typed_error.hpp"
 #include "manyforge_deployment/artifact_codec.hpp"
 #include "manyforge_deployment/assistant_settings_codec.hpp"
 #include "manyforge_deployment/cell_graph_codec.hpp"
@@ -41,6 +44,16 @@
 
 namespace manyforge::deployment {
 namespace {
+
+/// A defect in this build's own product-contract state (never input).
+[[noreturn]] void invariant(
+    std::string path,
+    const core::ProblemKind kind = core::ProblemKind::invalid_value) {
+  throw core::TypedError(
+      core::ProblemError(std::move(path), kind)
+          .AsError("invariant_violation",
+                   core::ErrorReason::deployment_internal_invariant));
+}
 
 constexpr std::string_view kZeroDigest =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
@@ -271,8 +284,9 @@ qualified_product_contract_state(
                 .api_version = std::string(core::kProductContractApiVersion),
                 .own_field = "product_contract_revision",
             })) {
-      throw std::logic_error(
-          "built-in product contract has an invalid content identity");
+      invariant("product_contracts[" + std::string(contract_id) +
+                    "].product_contract_revision",
+                core::ProblemKind::mismatch);
     }
     return QualifiedProductContractState{
         core::ProductContractRevision(revision), std::move(descriptor)};
@@ -321,7 +335,8 @@ qualified_product_contract_state(
     static const QualifiedProductContractState state = build_state();
     return state;
   }
-  throw std::logic_error("unknown built-in product contract state");
+  invariant("product_contracts[" + std::string(contract_id) + "]",
+            core::ProblemKind::unknown_reference);
 }
 
 [[nodiscard]] CanonicalValue
@@ -461,12 +476,14 @@ parse_retained_product(const CanonicalValue &value, std::string_view field,
   const bool has_controller_domain = std::any_of(
       graph.control_domains.begin(), graph.control_domains.end(),
       [](const auto &domain) { return domain.provider() == nullptr; });
-  if (graph.controllable_components.empty() || graph.control_domains.empty() ||
+  // A cell of lane-free components alone (sensors, the assistant, data
+  // exchange devices) has no domain (OD-625).
+  if (graph.controllable_components.empty() ||
       (has_controller_domain &&
        (graph.model_instances.empty() || graph.control_bindings.empty()))) {
     detail::fail_retained_bundle(
-        "retained native control graph requires non-empty model, component, "
-        "domain, and binding tables");
+        "retained native control graph requires non-empty component tables "
+        "and, with a robot controller, non-empty model and binding tables");
   }
 
   std::set<core::RuntimeUnitId> execution_runtime_units;
@@ -489,7 +506,7 @@ parse_retained_product(const CanonicalValue &value, std::string_view field,
   const bool has_execution_runtime = !execution_runtime_units.empty();
   // A robot controller owner and a lane-free adapter component (a sensor, the
   // assistant) are model-free; their execution unit lists them under
-  // `robot_controllers` and `sensors`.
+  // `robot_controllers` and `sensors`. A lane-free camera binds its model.
   std::set<std::string> robot_controller_owners;
   for (const auto &unit : graph.runtime_units) {
     for (const char *name : {"robot_controllers", "sensors"}) {
@@ -506,6 +523,13 @@ parse_retained_product(const CanonicalValue &value, std::string_view field,
           robot_controller_owners.insert(*text);
       }
     }
+  }
+  // As at store (the materializer's controller-free subset, OD-625).
+  if (!has_controller_domain && !detail::lane_free_cell_shape(graph)) {
+    detail::fail_retained_bundle(
+        "retained native control graph without a control domain holds only "
+        "lane-free components, I/O provider components and the lane-free "
+        "components' models");
   }
 
   std::set<core::ModelInstanceId> owned_models;
@@ -991,7 +1015,7 @@ void require_retained_rule_signals(const CanonicalValue &rules,
                                    const core::CellGraphDTO &graph) {
   const auto signals = ResolveRetainedIoSignalCatalog(graph);
   if (!signals.ok())
-    detail::fail_retained_bundle(signals.error().message);
+    throw core::TypedError(signals.error());
   const auto verify_condition = [&](auto &&self,
                                     const CanonicalValue &condition) -> void {
     if (const auto *compare = condition.find_object_member("compare")) {
@@ -1129,7 +1153,9 @@ verify_structural_applicability_projection(
   }
   const auto &desired = verified.value().desired_control_configurations;
   const auto &providers = verified.value().capability_provider_bindings;
-  if (graph.control_domains.empty()) {
+  // Passive retention has no component (as at store); a cell of lane-free
+  // components has no domain but may hold cell-global providers (OD-625).
+  if (graph.controllable_components.empty()) {
     if (!desired.empty() || std::any_of(providers.begin(), providers.end(), [](const auto& provider) {
           return !std::holds_alternative<core::ComponentTargetCapabilityProviderTargetDTO>(provider.target);
         })) {
@@ -1298,7 +1324,7 @@ verify_structural_applicability_projection(
             }
           } else if constexpr (std::is_same_v<Target, core::ComponentTargetCapabilityProviderTargetDTO>) {
             const auto bound = ValidateNonCoordinateProviderTarget(graph, provider);
-            if (!bound.ok()) detail::fail_retained_bundle(bound.error().details.at("reason"));
+            if (!bound.ok()) throw core::TypedError(bound.error());
           } else {
             const auto component = std::find_if(
                 graph.controllable_components.begin(),
@@ -1366,6 +1392,41 @@ void verify_retained_component_streams(const CanonicalValue &value,
   }
 }
 
+// Attached-object limits (OD-541 (4)): the exact normalized, non-empty table
+// whose rows name retained controllable components.
+void verify_retained_attached_object_limits(const CanonicalValue &value,
+                                            const core::CellGraphDTO &graph) {
+  std::vector<core::CarriedObjectTargetLimitDTO> rows;
+  try {
+    rows = DecodeAttachedObjectLimits(value);
+  } catch (const core::ProblemError &error) {
+    detail::fail_retained_bundle(
+        std::string("retained attached_object_limits is invalid: ") +
+        error.what());
+  }
+  if (rows.empty()) {
+    detail::fail_retained_bundle(
+        "retained attached_object_limits must be omitted when empty");
+  }
+  if (EncodeAttachedObjectLimits(rows) != value) {
+    detail::fail_retained_bundle(
+        "retained attached_object_limits differs from its normalized "
+        "projection");
+  }
+  for (const auto &row : rows) {
+    if (std::none_of(graph.controllable_components.begin(),
+                     graph.controllable_components.end(),
+                     [&row](const auto &component) {
+                       return component.controllable_component_id ==
+                              row.controllable_component_id;
+                     })) {
+      detail::fail_retained_bundle(
+          "retained attached_object_limits references an unknown "
+          "controllable component");
+    }
+  }
+}
+
 [[nodiscard]] core::RetainedBundleDTO
 verify_current_retained_bundle_projection(const CanonicalValue &root) {
   const auto &object = require_object(root, "retained_bundle");
@@ -1379,7 +1440,7 @@ verify_current_retained_bundle_projection(const CanonicalValue &root) {
       {"site_overlay_ref", "external_resources", "assistant",
        "motion_takeover_preparation_budget_s",
        "motion_takeover_planning_budget_s", "interrupt_policy_configuration",
-       "scene_pose_sources", "component_streams"},
+       "scene_pose_sources", "component_streams", "attached_object_limits"},
       "retained_bundle");
   if (require_string(require_member(object, "api_version", "retained_bundle"),
                      "retained_bundle.api_version") !=
@@ -1497,6 +1558,9 @@ verify_current_retained_bundle_projection(const CanonicalValue &root) {
   if (const auto *streams = root.find_object_member("component_streams")) {
     verify_retained_component_streams(*streams, verified_graph.graph());
   }
+  if (const auto *limits = root.find_object_member("attached_object_limits")) {
+    verify_retained_attached_object_limits(*limits, verified_graph.graph());
+  }
   const auto applicability = verify_structural_applicability_projection(
       require_member(object, "desired_control_configurations",
                      "retained_bundle"),
@@ -1510,8 +1574,7 @@ verify_current_retained_bundle_projection(const CanonicalValue &root) {
       verified_graph.graph(),
       applicability.value().capability_provider_bindings, runtime_profiles);
   if (!provider_projection.ok())
-    detail::fail_retained_bundle(
-        provider_projection.error().details.at("reason"));
+    throw core::TypedError(provider_projection.error());
   require_structural_catalog_closure(
       verified_graph.graph(),
       applicability.value().capability_provider_bindings,
@@ -1935,12 +1998,77 @@ verify_current_retained_bundle_projection(const CanonicalValue &root) {
           ? DecodeScenePoseSources(
                 *root.find_object_member("scene_pose_sources"))
           : std::vector<core::ScenePoseSourcePolicyDTO>{},
+      root.find_object_member("attached_object_limits")
+          ? DecodeAttachedObjectLimits(
+                *root.find_object_member("attached_object_limits"))
+          : std::vector<core::CarriedObjectTargetLimitDTO>{},
   };
 }
 
 } // namespace
 
 namespace detail {
+
+bool lane_free_cell_shape(const core::CellGraphDTO &graph) {
+  // The component ids one runtime unit lists in its configuration array `name`.
+  const auto listed_by = [](const core::RuntimeUnitDTO &unit, std::string_view name) {
+    std::set<std::string> ids;
+    const auto listed = unit.configuration.find(name);
+    if (listed == unit.configuration.end()) return ids;
+    const auto *rows = std::get_if<core::JsonValueDTO::Array>(&listed->second.value);
+    if (rows == nullptr) return ids;
+    for (const auto &row : *rows) {
+      const auto *object = std::get_if<core::JsonObjectDTO>(&row.value);
+      if (object == nullptr) continue;
+      const auto id = object->find("controllable_component_id");
+      if (id == object->end()) continue;
+      if (const auto *text = std::get_if<std::string>(&id->second.value)) ids.insert(*text);
+    }
+    return ids;
+  };
+  // A lane-free component: its own execution unit (one of its
+  // `runtime_unit_ids`) lists it under `sensors` and not as a robot
+  // controller, and it binds no model or only a camera's (kCameraModelRoleId,
+  // the role a camera type declares, OD-471 F2). An arm (`arm_model`) or a
+  // tool (`tool_model`) is never lane-free, wherever it is listed.
+  const auto lane_free = [&](const core::ControllableComponentDTO &component) {
+    const auto &id = component.controllable_component_id.value();
+    const bool listed = std::any_of(
+        graph.runtime_units.begin(), graph.runtime_units.end(), [&](const auto &unit) {
+          return std::find(component.runtime_unit_ids.begin(),
+                           component.runtime_unit_ids.end(),
+                           unit.runtime_unit_id) != component.runtime_unit_ids.end() &&
+                 listed_by(unit, "sensors").contains(id) &&
+                 !listed_by(unit, "robot_controllers").contains(id);
+        });
+    return listed &&
+           std::all_of(component.model_role_bindings.begin(),
+                       component.model_role_bindings.end(), [](const auto &role) {
+                         return role.model_role_id.value() == kCameraModelRoleId;
+                       });
+  };
+  std::set<core::ModelInstanceId> lane_free_models;
+  for (const auto &component : graph.controllable_components) {
+    if (lane_free(component)) {
+      for (const auto &role : component.model_role_bindings)
+        lane_free_models.insert(role.model_instance_id);
+      continue;
+    }
+    const bool io_provider =
+        component.model_role_bindings.empty() &&
+        std::any_of(graph.control_domains.begin(), graph.control_domains.end(),
+                    [&](const auto &domain) {
+                      return domain.provider() != nullptr &&
+                             domain.provider()->controllable_component_id ==
+                                 component.controllable_component_id;
+                    });
+    if (!io_provider) return false;
+  }
+  return std::all_of(graph.model_instances.begin(), graph.model_instances.end(),
+                     [&](const auto &model) {
+                       return lane_free_models.contains(model.model_instance_id);
+                     });
+}
 
 std::string_view flattened_model_product_contract_id() noexcept {
   return kFlattenedModelContractId;
@@ -2344,11 +2472,9 @@ detail::RetainedBundleReloadAuthority::reload(
     fail_retained_bundle(
         std::string("retained-bundle repository bytes are invalid: ") +
         error.what());
-  } catch (const CellGraphCodecError &error) {
-    fail_retained_bundle(
-        std::string("retained-bundle repository bytes are invalid: ") +
-        error.what());
   }
+  // The cell-graph codec's refusals (core::ProblemError, core::TypedError)
+  // pass through whole.
 }
 
 } // namespace manyforge::deployment

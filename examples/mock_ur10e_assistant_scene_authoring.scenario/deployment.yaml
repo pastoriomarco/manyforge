@@ -1,5 +1,5 @@
 {
-  "api_version": "manyforge.deployment_intent.v3",
+  "api_version": "manyforge.deployment_intent.v4",
   "assistant_profile_id": null,
   "attachments": [
     {
@@ -19,17 +19,6 @@
       "rule_id": "everything"
     }
   ],
-  "compatibility": {
-    "provides": [
-      "robotiq_2f_140_gripper",
-      "scene_authoring_tools"
-    ],
-    "tags": [
-      "robotiq",
-      "scene-authoring",
-      "ur10e"
-    ]
-  },
   "components": [
     {
       "component_id": "assistant",
@@ -294,6 +283,13 @@
             }
           ],
           "execution_tick_hz": 100,
+          "planner_rng_seed": 12345
+        },
+        "runtime_kind": "ros2_control"
+      },
+      "frame_prefix": "",
+      "lanes": {
+        "mock": {
           "initial_joint_positions_rad": [
             0.0,
             -1.57,
@@ -301,12 +297,19 @@
             -1.57,
             -1.57,
             0.0
-          ],
-          "planner_rng_seed": 12345
+          ]
         },
-        "runtime_kind": "ros2_control"
+        "isaac": {
+          "initial_joint_positions_rad": [
+            0.0,
+            -1.57,
+            1.57,
+            -1.57,
+            -1.57,
+            0.0
+          ]
+        }
       },
-      "frame_prefix": "",
       "model_source": {
         "package_roots": {
           "manyforge_example_models": {

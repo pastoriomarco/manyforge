@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from manyforge_headless_api.control_dispatch import HeadlessExecutionControlDispatch
+from manyforge_headless_api.tests.ingress_fed_dispatch import IngressFedDispatch
 from manyforge_headless_api.control_protocol import (
     EXECUTION_COMMAND_SCHEMA,
     ControlFreshnessAuthority,
@@ -58,10 +58,8 @@ def _command(
     )
 
 
-def _dispatch(service: Any) -> HeadlessExecutionControlDispatch:
-    return HeadlessExecutionControlDispatch(
-        service, RequestAdmission(APPLICATION_START_ID)
-    )
+def _dispatch(service: Any) -> IngressFedDispatch:
+    return IngressFedDispatch(service, RequestAdmission(APPLICATION_START_ID))
 
 
 def _stamp(transport_kind: str) -> ExecutionIngressStamp:
@@ -186,7 +184,7 @@ def test_control_non_stop_with_invalid_payload_is_still_refused(transport_kind: 
         @staticmethod
         def program_cycle_status(*, before_command: bool = False) -> dict[str, Any]:
             del before_command
-            return {}
+            return {"execution_control_revision": 1}
 
     service = Available()
     dispatch = _dispatch(service)

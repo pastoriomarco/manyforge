@@ -235,9 +235,23 @@ RoboPlan itself has no jerk-limited timing.
 
 Planning runs in a separate candidate-worker process
 (`roboplan_candidate_worker_main.cpp`), started by
-`process_contained_candidate_client.cpp`. Each request has a deadline; a
-cancelled or overdue request ends the worker with `SIGKILL` through its pidfd,
-and the next request starts a fresh worker. The worker builds its RoboPlan
+`process_contained_candidate_client.cpp`. Each request has a deadline, a
+number and the caller's stop token (`IPlannerBackend::plan` and `solve_ik`
+take one per call). A stop stores the request's number in a cancel word the
+client shares with the worker (a memfd the worker inherits as FD 10). A stop
+requested before the client has numbered the request takes effect as soon as
+it has, so it is never lost. The worker checks it
+between planning phases and, through RoboPlan patch 0020, in every RRT and
+shortcut iteration and before every IK restart; TOPP-RA timing, Cartesian
+planning and a scene rebuild are checked only before and after they run. It
+then answers `planning_cancelled_by_interrupt` and
+stays warm for the next request. A cancel never reaches a later request,
+whose number differs. The client ends the worker with `SIGKILL` through its
+pidfd only when the worker's state is unknown: it has not answered a cancel
+within `request_transport_grace` (250 ms), a request in flight overran its
+deadline, or the transport or protocol failed. The next request then starts
+a fresh worker. A cancel that arrives while a worker starts lets the start
+finish, so the next request finds a warm worker. The worker builds its RoboPlan
 scene from the published ManyForge projection and keeps it until the projected
 scene changes:
 
@@ -256,6 +270,95 @@ IK request, like the clearance margins (per-pair margins, RoboPlan patch
 previous request's pairs back on, so a change of rules keeps the worker, the
 pair order and the margins. Depth limits and the end-of-move fraction are not
 planning constraints: pre-dispatch validation decides them.
+
+The occupancy map (OD-649) is one body of the collision world, recognised by
+its owner kind. The projection places it like any other body (its native name
+and parent frame come from the body), and its policy pairs, clearance margins
+and contact rules name it like any other. Its map revisions are not part of the
+projected scene, so a new map never restarts the worker.
+
+The client offers each map revision as a sealed memfd holding the serialized
+map on a second channel: a `SOCK_SEQPACKET` socketpair the worker inherits as
+FD 11. An offer never waits for a request.
+
+- **Ordered offers.** An offer is numbered and published as the newest in one
+  step, so a later offer always has a larger number. Every publication (an
+  offer, a model replacement's retirement, an admission's restore) goes
+  through that one step, under a leaf lock that holds only the choice and
+  the pointer swap; the offer it displaces is released after it, and
+  sending is separate. An offer made for
+  a model that has since been replaced is dropped; the map's owner offers
+  again after the Load. Each offer also carries the owner's order: its map
+  generation (one per Load that binds the planners to another map, to none,
+  or to the same map installed again), then the map's incarnation and
+  revision. An offer not later in that
+  order than the newest is dropped, so a caller that offers late never
+  brings back an older map.
+- **Map generations.** Each map datagram and each Plan or IK request names
+  its map generation. The channel carries only offers of the generation the
+  worker is in. When the newest offer is of a later generation, the next
+  request enters it: the request carries that offer's map (its memfd travels
+  with the request's first bytes), or none, and the worker removes the
+  previous map's geometry and puts the carried map in, at the request
+  boundary, before the request reads its scene. Later revisions of that
+  generation come on the channel again; a map of an earlier generation that
+  arrives late is dropped. The worker is not restarted and nothing waits for
+  an acknowledgement. A request the worker finds cancelled still enters the
+  generation: it keeps the carried map pending and puts it in (or a newer
+  map of that generation) before its next uncancelled Plan or IK.
+- **Admission.** The planner backend admits a request under its projection
+  lock: it compares the map binding the request was prepared for with the
+  installed one (a memory-only read). If a Load bound another map, or none,
+  since, it leaves the lock, prepares once more, and goes on. A Load that
+  keeps the map installs it again and also starts a new map generation, so
+  the planner never uses a previous Load's map. A Load after admission
+  counts as after the request. A model replacement takes the same lock and
+  retires the worker's offer. If one happened since the request was
+  prepared, admission makes the latest prepared map the newest offer when
+  the newest is the retired one or an earlier one (a caller racing the
+  replacement may have published it), in memory only (no sending, no
+  logging under the lock); an equal or later live offer is left alone. The worker that the replacement restarts is
+  initialized with that map. If another request already started a worker,
+  the map reaches it by the ordinary delivery, with the ordinary
+  one-request lag. A Load starts from an empty map. Its
+  encoding is made once, with the map, before the Load has any effect (if it
+  fails, the Load is refused and the previous map stays), and the map's
+  incarnation is attached when it is installed, so every first request of
+  the new binding shares it. So the first request after a Load that
+  replaces or removes the cell's map plans with the new map, or with none,
+  never with the previous one.
+- **One map in flight.** The worker acknowledges each map once it has prepared
+  it, or once its preparation failed. The client sends the next one, the
+  newest only, after the acknowledgement, at the next offer or request. So
+  the channel never holds more than one map descriptor. Delivery is driven by
+  those events only: with no further offer or request, a map behind an
+  unacknowledged one waits indefinitely, and the first request after the wait
+  may still use the older map. There is no timer.
+- **Swap between requests.** A worker thread deserializes the map with the
+  same OctoMap copy Coal links (cmeel) and wraps it in a `coal::OcTree`. The
+  request loop swaps it in when it starts its next Plan or IK that is not
+  already cancelled: `Scene::removeGeometry`, then `Scene::addOcTreeGeometry`,
+  then the group and policy pair filters again. It never swaps during a
+  request. A map with no occupied cell, or no map, removes the geometry. A
+  revision that changes no geometry keeps the scene's request state.
+- **Revisions in results.** An enforced plan or IK answered by the worker
+  reports the revision of the map in its scene
+  (`PlanResultDTO::occupancy_map_revision`, `IkResultDTO::occupancy_map_revision`).
+  Diagnostic requests, transport failures and replaced results carry none.
+- **New workers.** A new worker starts with the newest offer. A model
+  replacement drops the offer.
+- **Failures.** A map the worker cannot read ends its worker at the next
+  request, with the worker's typed failure as the cause; the worker's map
+  thread ends with it, so an offer made after that failure reaches only the
+  next worker, which starts with it. A failed map channel (a send error, an
+  end of channel or a wrong acknowledgement) fails the request that finds it
+  with the transport failure and retires its worker; the next request starts
+  a new one. A map larger than the client's `maximum_occupancy_map_bytes` is
+  refused (`occupancy_map_planner_bound_exceeded`): the previous offer of
+  its generation stays, and the first offer of a later generation leaves no
+  map. The host refuses such a map once, at its configuration, against the
+  default bound (64 MiB), which its planner clients use, so its offers are
+  never refused for their size.
 
 ### Frame-relative placement
 

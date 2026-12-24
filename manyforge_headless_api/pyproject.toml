@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "manyforge_headless_api"
-version = "0.4.2"
+version = "0.5.0"
 description = "Thin HTTP and CLI projections for ManyForge headless owners"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Marco Pastorio" }]
@@ -30,3 +30,6 @@ packages = ["manyforge_headless_api"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.setuptools.package-data]
+manyforge_headless_api = ["rest_schemas.json"]

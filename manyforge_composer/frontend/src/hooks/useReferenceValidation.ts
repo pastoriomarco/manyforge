@@ -1,18 +1,22 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { ProgramWorkspaceResponse } from '../types/api';
-import { referenceResult, type ReferenceIssue, type ReferenceSelectorFacts } from '../utils/referenceValidation';
+import { referenceResult, type ReferenceValidationResult } from '../utils/referenceValidation';
 
 export function useReferenceValidation(workspace: ProgramWorkspaceResponse | null) {
   const authoring = workspace?.draft.authoring ?? null;
-  const authoringBody = authoring === null ? null : JSON.stringify(authoring);
+  // Serialized once per value, not on every render (workflow item, OD-470 (z)):
+  // parsed workspace values are replaced, never mutated.
+  const authoringBody = useMemo(
+    () => (authoring === null ? null : JSON.stringify(authoring)), [authoring]);
   const generation = workspace?.authoringWorkspace;
-  const generationKey = generation === undefined ? null : JSON.stringify(generation);
+  const generationKey = useMemo(
+    () => (generation === undefined ? null : JSON.stringify(generation)), [generation]);
   const referenceCapture = useRef({ authoringBody, generationKey });
   useEffect(() => { referenceCapture.current = { authoringBody, generationKey }; });
   const [referenceSnapshot, setReferenceSnapshot] = useState<{
     authoringBody: string; generationKey: string;
-    result: { issues: ReferenceIssue[]; total: number; truncated: boolean; selectorFacts: ReferenceSelectorFacts };
+    result: ReferenceValidationResult;
   } | null>(null);
   const referenceAttention = referenceSnapshot?.authoringBody === authoringBody
     && referenceSnapshot.generationKey === generationKey ? referenceSnapshot.result : null;

@@ -20,6 +20,7 @@
 #include <manyforge_core/types/configuration_fence.hpp>
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/operation_runtime.hpp>
+#include <manyforge_core/types/participant_stop_stage.hpp>
 #include <manyforge_core/types/request_key.hpp>
 #include <manyforge_core/types/stop_event.hpp>
 #include <manyforge_core/types/stop_evidence_policy.hpp>
@@ -33,7 +34,7 @@
 
 namespace manyforge::core {
 
-struct PreparedParticipantStopPlanDTO;
+class VerifiedParticipantStopPlan;
 struct ProgramRunExecutionCaptureDTO;
 
 // ---------------------------------------------------------------------------
@@ -46,8 +47,6 @@ inline constexpr std::size_t kStopEventPrincipalBytes = 256U;
 inline constexpr std::size_t kStopEventReasonBytes = kMaximumStopRequestLabelBytes;
 /// Request-context label bytes kept for display; a longer label is cut.
 inline constexpr std::size_t kStopEventSourceLabelBytes = 64U;
-/// Group indexes stored per event; `group_count` keeps the total.
-inline constexpr std::size_t kStopEventGroupSlots = 16U;
 /// Duplicate-index bucket markers (`StopEventRing::index`).
 inline constexpr std::uint32_t kStopRingEmptyBucket = 0xFFFFFFFFU;
 inline constexpr std::uint32_t kStopRingTombstoneBucket = 0xFFFFFFFEU;
@@ -115,13 +114,14 @@ struct ParticipantStopState final {
   /// The event that moved the participant to `kStopping`; 0 while running.
   StopEventId started_by{0U};
   StopAttribution attribution{};
-  /// The executed plan: a pointer into immutable prepared data the
-  /// participant holds (`ordinary_stop_plan`, `fault_stop_plan`, or the rule's
-  /// prepared interrupt-scope plan); never a copy. Its
+  /// The executed plan: a pointer to the sealed plan the participant holds
+  /// (`ordinary_stop_plan`, `fault_stop_plan`, or the rule's prepared
+  /// interrupt-scope plan); never a copy. A Stop stage refers to the same
+  /// shared plan (`shared()`). Its
   /// `participant_stop_invocation_plan_digest` is the digest the interrupt
   /// node compares (§6.3.1); it is read through this pointer, not copied
   /// (ContentDigest is a heap string).
-  const PreparedParticipantStopPlanDTO* plan{};
+  const VerifiedParticipantStopPlan* plan{};
   /// Stop lane index held while `kStopping` (`kNoStopLane` otherwise) and its
   /// generation; together they identify this attempt in the event ring and
   /// form the Stop control executor token.
@@ -198,6 +198,28 @@ struct StopCausedBy final {
   std::uint32_t participant_ordinal{};
 };
 
+/// A Stop stage that was not carried out, with its error whole.
+struct StopFailedStage final {
+  std::uint8_t stage{};
+  StopEscalationStageKind kind{StopEscalationStageKind::kNominal};
+  ErrorDTO error{};
+};
+
+/// Why one participant's Stop ran differently than asked. Filled once, when
+/// the attempt has ended, and only if there is something to say; the events
+/// that cover the attempt share it.
+struct StopDeviation final {
+  /// In stage order, at most one per stage.
+  std::vector<StopFailedStage> failed_stages{};
+  /// The containing stage's `ParticipantStopStageResultDTO` members.
+  std::vector<StopRefusedMode> refused_modes{};
+  std::optional<MotionInterruptStopMode> executed_mode{};
+  std::optional<StopBrakeFallback> brake_fallback{};
+  /// The runtime collision checks were lost while this Stop ran: the rest of
+  /// it ran unmonitored. Absent when that loss is what started the Stop.
+  std::optional<ErrorDTO> monitoring_lost{};
+};
+
 /// One covered participant of an event. Outcome fields are filled at P4 so
 /// History and `read_stop` never need the (possibly retired) operation.
 struct StopCoveredEntry final {
@@ -223,6 +245,9 @@ struct StopCoveredEntry final {
   /// K2 adds the array); 0 = no error; `kStopErrorCodeUncatalogued` = a code
   /// not in the catalogue. Looked up at P4 without allocation.
   std::uint16_t error_code{};
+  /// Null: the Stop ran as asked. The journal writer takes it out of the ring
+  /// with the completed row, so no later Stop frees it.
+  std::shared_ptr<StopDeviation> deviation{};
 };
 
 /// One stale-metadata diagnostic (operation revision only).
@@ -232,10 +257,10 @@ struct StopStaleEntry final {
   OperationRevision actual{0U};
 };
 
-/// One accepted Stop request. Copied whole (bounded) by the reply builder and
-/// the journal writer; copy-assignment into a record of the same sizes
-/// does not allocate.
-struct StopEventRecord final {
+/// One accepted Stop request without its History group names: what the
+/// reply builder copies (bounded); copy-assignment into a value of the same
+/// sizes does not allocate.
+struct StopEventRecordBase {
   /// 0 = empty slot.
   StopEventId event_id{0U};
   RequestKey request_key{};
@@ -250,18 +275,16 @@ struct StopEventRecord final {
   StopWidenReason widen_reason{StopWidenReason::kNone};
   RequestTransportDTO transport{RequestTransportDTO::kInternal};
   RequestAssuranceDTO assurance{RequestAssuranceDTO::kUnverified};
+  /// Unknown (family 0) when the request names no client address.
+  ClientAddressDTO client_address{};
   /// Empty (length 0) when the request carries no principal.
   BoundedStopText<kStopEventPrincipalBytes> principal{};
   BoundedStopText<kStopEventReasonBytes> reason{};
   BoundedStopText<kStopEventSourceLabelBytes> source_label{};
   /// 0 when the Stop names no run (only S1, S10, S16 name one).
   ProgramRunNumber run_number{0U};
-  /// Indexes into the capture's named selections: the first 16, and the
-  /// total. `capture` lets the ordinary-thread writer print the names after
-  /// the claim is gone.
-  std::array<std::uint16_t, kStopEventGroupSlots> groups{};
+  /// Valid entries of `StopEventRecord::groups`.
   std::uint16_t group_count{};
-  std::shared_ptr<const ProgramRunExecutionCaptureDTO> capture{};
   /// Bit set of `StopHoldChange`.
   std::uint8_t hold_change{};
   std::uint64_t hold_revision_after{};
@@ -286,6 +309,17 @@ struct StopEventRecord final {
   std::int64_t accepted_at_ns{};
   std::int64_t completed_at_ns{};
   StopEventResult result{StopEventResult::kPending};
+};
+
+/// One accepted Stop request with the groups it named, as the ring keeps it
+/// and the journal writer copies it.
+struct StopEventRecord final : StopEventRecordBase {
+  /// Indexes into the capture's named selections, each stopped group once in
+  /// first-seen order; the first `group_count` valid. Sized at run open to
+  /// the run's named selections + 1 (`all`), off the Stop path. `capture`
+  /// lets the ordinary-thread writer print the names after the claim is gone.
+  std::vector<std::uint16_t> groups{};
+  std::shared_ptr<const ProgramRunExecutionCaptureDTO> capture{};
 };
 
 /// `R` records preallocated at construction, written at `head` (oldest
@@ -331,7 +365,7 @@ struct StopParticipantRef final {
 struct StopInterruptSelection final {
   OperationNumber operation_id{0U};
   std::uint32_t participant_ordinal{};
-  const PreparedParticipantStopPlanDTO* plan{};
+  const VerifiedParticipantStopPlan* plan{};
   std::uint8_t stop_entry{kNoStopStage};
   std::uint8_t success_through{kNoStopStage};
 };
@@ -354,6 +388,23 @@ enum class StopSelectorKind : std::uint8_t {
   kInterruptSelections,
 };
 
+/// Borrow the original group's bytes from an owning request or the verified
+/// frame. The hash, effect, history and reply all see the same ordered names.
+class StopGroupIds final {
+ public:
+  StopGroupIds() = default;
+  StopGroupIds(const std::vector<std::string>& names) noexcept : names_(names) {}
+  StopGroupIds(std::span<const std::string_view> views) noexcept : views_(views) {}
+  [[nodiscard]] std::size_t size() const noexcept { return names_.size() + views_.size(); }
+  [[nodiscard]] std::string_view operator[](std::size_t index) const noexcept {
+    return names_.empty() ? views_[index] : std::string_view(names_[index]);
+  }
+
+ private:
+  std::span<const std::string> names_{};
+  std::span<const std::string_view> views_{};
+};
+
 /// The value every Stop producer hands to `request_stop_locked`. Small: the
 /// spans and pointers name the caller's own data, valid for the call. No
 /// field is copied into Kernel state except into the event record.
@@ -365,14 +416,14 @@ struct StopRequest final {
   StopWidenReason preset_widen{StopWidenReason::kNone};
   StopSelectorKind selector{StopSelectorKind::kCell};
   std::span<const StopOperationTargetDTO> operations{};
-  std::span<const StopComponentTargetDTO> components{};
-  std::span<const StopResourceTargetDTO> resources{};
+  StopComponentTargets components{};
+  StopResourceTargets resources{};
   std::optional<ProgramRunNumber> program_run_id{};
-  std::span<const std::string> group_ids{};
+  StopGroupIds group_ids{};
   std::span<const StopParticipantRef> participants{};
   std::span<const StopInterruptSelection> interrupt_selections{};
-  /// Null for Kernel-internal Stops (transport internal, unverified).
-  const RequestAttributionDTO* attribution{};
+  /// Absent for Kernel-internal Stops (transport internal, unverified).
+  std::optional<StopAttributionView> attribution{};
   std::string_view source_label{};
   std::string_view reason{};
   StopAttribution attribution_rank{};
@@ -386,6 +437,9 @@ struct StopRequest final {
   /// S12: this Stop is the takeover's own forced Stop of the incumbent, so
   /// E13 does not cancel that incumbent's pending and queued candidates.
   bool own_takeover_stop{};
+  /// The normal end of a move: it ends on its own signal, or gives way to
+  /// another motion. Its node keeps its running state for the operator.
+  bool ends_move{};
   /// S18 only.
   StopCausedBy caused_by{};
 };

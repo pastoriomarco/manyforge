@@ -1,6 +1,7 @@
 #include <manyforge_deployment/program_reference_validator.hpp>
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <set>
@@ -12,18 +13,23 @@
 
 #include <manyforge_core/types/capability_definition.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
-#include <manyforge_deployment/program_binding_compiler.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/program_contract.hpp>
+#include <manyforge_deployment/program_reference_diagnostics.hpp>
 
 #include "activation_generated_tool_internal.hpp"
+#include "data_exchange_binding_internal.hpp"
 #include "program_io_condition_compiler_internal.hpp"
 #include "program_reference_probe_internal.hpp"
 
 namespace manyforge::deployment {
 namespace {
 
-[[noreturn]] void invalid(const std::string &message) {
-  throw ProgramContractError("reference validation: " + message);
+/// One ManyForge validation finding: the path of the checked fact and its
+/// closed kind (OD-518 D1/D2); the candidate facts are not reference gaps.
+[[noreturn]] void invalid(const std::string_view path,
+                          const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
 }
 
 const CanonicalValue &member(const CanonicalValue &value,
@@ -31,7 +37,7 @@ const CanonicalValue &member(const CanonicalValue &value,
   const auto *result =
       value.is_object() ? value.find_object_member(key) : nullptr;
   if (result == nullptr)
-    invalid("missing " + std::string(key));
+    invalid(std::string(key), core::ProblemKind::missing);
   return *result;
 }
 
@@ -56,46 +62,49 @@ class Validator final {
 public:
   Validator(const RetainedBundle &bundle,
             const std::optional<VerifiedRetainedModelMap> &map,
-            const ICatalogArtifactSource &catalog_source, bool draft)
+            const ICatalogArtifactSource &catalog_source, bool draft,
+            std::vector<ProgramReferenceNotice> *notices,
+            bool check_exchange_bindings)
       : bundle_(bundle), map_(map), source_(catalog_source), draft_(draft),
+        notices_(notices), check_exchange_bindings_(check_exchange_bindings),
         catalog_(qualified_program_catalog(
             bundle.value().catalogs.node_environment)) {
     if (!verify_retained_bundle_identity(bundle_))
-      invalid("invalid retained bundle");
+      invalid("retained_bundle", core::ProblemKind::integrity_failed);
     if (map_ &&
         map_->query().retained_bundle_id != bundle_.retained_bundle_id())
-      invalid("model map belongs to another retained bundle");
+      invalid("retained_model_map", core::ProblemKind::mismatch);
     const auto catalog =
         ResolveCompiledIoSignalCatalog(bundle_.value().cell_graph);
     if (!catalog.ok())
-      invalid(catalog.error().message);
+      throw core::TypedError(catalog.error());
     signals_ = catalog.value();
   }
 
   std::vector<ProgramReferenceDiagnostic> run(const CanonicalValue &program) {
     if (!program.is_object() || !member(program, "api_version").is_string() ||
         member(program, "api_version").as_string() != "manyforge.program.v5")
-      invalid("expected a structurally validated v5 Program");
+      invalid("program.api_version", core::ProblemKind::invalid_value);
     program_ = &program;
     if (const auto *scene = program.find_object_member("scene")) {
       if (!scene->is_array())
-        invalid("scene must be an array");
+        invalid("program.scene", core::ProblemKind::wrong_type);
       for (const auto &row : scene->as_array()) {
         const auto &id = member(row, "scene_resource_id");
         if (!id.is_string())
-          invalid("scene resource identity must be a string");
+          invalid("program.scene[].scene_resource_id", core::ProblemKind::wrong_type);
         scene_ids_.insert(id.as_string());
       }
     }
     if (const auto *forest = program.find_object_member("forest")) {
       if (!forest->is_array())
-        invalid("forest must be an array");
+        invalid("program.forest", core::ProblemKind::wrong_type);
       for (std::size_t i = 0; i < forest->as_array().size(); ++i)
         node(forest->as_array()[i], "/forest/" + std::to_string(i), 0);
     } else if (const auto *tree = program.find_object_member("tree")) {
       node(*tree, "/tree", 0);
     } else {
-      invalid("missing Program tree or forest");
+      invalid("program.tree", core::ProblemKind::missing);
     }
     non_node_references(program);
     sort_and_deduplicate();
@@ -103,6 +112,66 @@ public:
   }
 
 private:
+  using ElementKey = std::tuple<std::string_view, std::string, std::string>;
+  using Elements = std::set<ElementKey>;
+  struct Branch {
+    bool polling_only{};
+    Elements commands;
+  };
+
+  static bool polling_leaf(const std::string_view node_id) {
+    constexpr std::string_view kinds[]{
+        "logic.check_condition", "logic.check_value", "logic.set_value",
+        "io.get_input", "io.check_input", "gripper.check_status",
+        "model.get_frame_pose", "scene.get_object_pose", "scene.check_object",
+        "geometry.check_pose_distance",
+        "geometry.check_pose_bounds", "geometry.offset_pose"};
+    return std::find(std::begin(kinds), std::end(kinds), node_id) != std::end(kinds);
+  }
+
+  void notice(core::event_codes::EventCode code, const std::string &path,
+              const std::string &instance) {
+    notices_->push_back({code, {path, instance, std::nullopt}});
+  }
+
+  const detail::DataExchangeDevices &exchange_devices() {
+    if (!data_exchange_devices_) data_exchange_devices_ = detail::data_exchange_devices(bundle_);
+    return *data_exchange_devices_;
+  }
+
+  void inspect_data_exchange(const CanonicalValue &node, const CanonicalValue &parameters,
+                             Elements &commands) {
+    if (check_exchange_bindings_) {
+      const auto &devices = exchange_devices();
+      if (!data_exchange_keys_)
+        data_exchange_keys_ = detail::data_exchange_blackboard_keys(*program_);
+      auto binding = detail::bind_data_exchange(node, devices, *data_exchange_keys_);
+      if (notices_)
+        commands.emplace("data_exchange", std::move(binding.component_id), "");
+      return;
+    }
+    const auto *target = parameters.find_object_member("target");
+    const auto *operation = parameters.find_object_member("operation");
+    if (!target || !target->is_string() || !operation || !operation->is_string())
+      return;
+    const auto &devices = exchange_devices();
+    const auto device = devices.find(target->as_string());
+    if (device != devices.end() &&
+        std::any_of(device->second.operations.begin(), device->second.operations.end(),
+                    [&](const auto &row) { return row.name == operation->as_string(); }))
+      commands.emplace("data_exchange", device->first, "");
+  }
+
+  bool known_rule(const CanonicalValue &parameters) const {
+    const auto *selected = parameters.find_object_member("rule_id");
+    const auto *policy = bundle_.normalized_root().find_object_member("interrupt_policy_configuration");
+    if (!selected || !selected->is_string() || !policy) return false;
+    const auto &rules = member(*policy, "interrupt_rules").as_array();
+    return std::any_of(rules.begin(), rules.end(), [&](const auto &row) {
+      return member(row, "rule_id") == *selected;
+    });
+  }
+
   void sort_and_deduplicate() {
     struct OrderedRow final {
       ProgramReferenceDiagnostic row;
@@ -111,7 +180,7 @@ private:
     std::vector<OrderedRow> ordered;
     ordered.reserve(rows_.size());
     for (auto &row : rows_) {
-      auto payload = canonical_json(row.payload);
+      auto payload = canonical_json(program_reference_payload_value(row));
       ordered.push_back({std::move(row), std::move(payload)});
     }
     const auto key = [](const OrderedRow &entry) {
@@ -133,9 +202,10 @@ private:
   }
 
   void emit(std::string code, const ProgramReferenceLocation &location,
-            CanonicalValue::Object payload) {
-    rows_.push_back(
-        {std::move(code), location, CanonicalValue(std::move(payload))});
+            CanonicalValue::Object payload,
+            std::optional<core::ErrorDTO> cause = std::nullopt) {
+    rows_.push_back({std::move(code), location,
+                     CanonicalValue(std::move(payload)), std::move(cause)});
   }
 
   bool has_component(const std::string &component) const {
@@ -169,7 +239,7 @@ private:
         found != capability_status_.end())
       return found->second;
     if (!map_)
-      invalid("target capability requires retained model map");
+      invalid("retained_model_map", core::ProblemKind::missing);
     const auto result = probe_program_target_capability(
         core::ControllableComponentId(component), core::CommandTargetId(target),
         requirement, bundle_, *map_, source_);
@@ -215,7 +285,7 @@ private:
                               : kind == "frame_reference"  ? "frame_id"
                                                           : "collision_body_id";
     if (value != nullptr && !value->is_object())
-      invalid("reference must be an object");
+      invalid(location.path, core::ProblemKind::wrong_type);
     CanonicalValue::Array missing;
     if (value == nullptr || !value->is_object() ||
         value->find_object_member("component_id") == nullptr)
@@ -225,7 +295,7 @@ private:
       missing.emplace_back(field);
     if (!missing.empty()) {
       if (!draft_)
-        invalid("required reference member is absent");
+        invalid(location.path, core::ProblemKind::missing);
       emit("reference_required", location,
            {{"reference_kind", text(kind.substr(0, kind.size() - 10U))},
             {"missing_members", CanonicalValue(std::move(missing))}});
@@ -234,7 +304,7 @@ private:
     const auto &component_value = member(*value, "component_id");
     const auto &identity_value = member(*value, field);
     if (!component_value.is_string() || !identity_value.is_string())
-      invalid("reference members must be strings");
+      invalid(location.path, core::ProblemKind::wrong_type);
     const auto &component = component_value.as_string();
     const auto &identity = identity_value.as_string();
     if (!has_component(component)) {
@@ -262,7 +332,7 @@ private:
     std::vector<std::string> matches;
     CanonicalValue::Array qualified_candidates;
     if (!map_)
-      invalid("frame or collision body requires retained model map");
+      invalid("retained_model_map", core::ProblemKind::missing);
     if (kind == "frame_reference") {
       for (const auto &frame : find_program_frame_matches(
                {core::ControllableComponentId(component), core::FrameRoleId(identity)}, *map_)) {
@@ -300,7 +370,7 @@ private:
     const auto *component = value.is_object() ? value.find_object_member("component_id") : nullptr;
     const auto *element = value.is_object() ? value.find_object_member("element_id") : nullptr;
     if (!component || !element || !component->is_string() || !element->is_string()) {
-      if (!draft_) invalid("spring_slider must name component_id and element_id");
+      if (!draft_) invalid(location.path, core::ProblemKind::missing);
       return;
     }
     if (has_component(component->as_string()) &&
@@ -317,11 +387,11 @@ private:
   void condition(const CanonicalValue &value,
                  const ProgramReferenceLocation &location, std::size_t depth) {
     if (depth > 8U || !value.is_object() || value.as_object().size() != 1U)
-      invalid("invalid interrupt condition");
+      invalid(location.path, core::ProblemKind::invalid_value);
     const auto &[op, operand] = value.as_object().front();
     if (op == "all" || op == "any") {
       if (!operand.is_array())
-        invalid("invalid interrupt group");
+        invalid(location.path, core::ProblemKind::wrong_type);
       for (std::size_t i = 0; i < operand.as_array().size(); ++i) {
         auto nested = location;
         nested.path += "/" + op + "/" + std::to_string(i);
@@ -348,20 +418,25 @@ private:
             const auto checked = detail::check_program_signal_comparison(
                 matches.front().descriptor, member(operand, "op"), member(operand, "value"));
             if (!checked.ok()) {
-              const auto reason = checked.error().details.find("reason");
-              if (reason != checked.error().details.end() && reason->second == "io_signal_type_mismatch")
+              if (core::HasReason(checked.error(),
+                                  core::ErrorReason::io_signal_type_mismatch)) {
+                // The checker's error is the row's typed cause (C18); the
+                // payload carries only the decided members.
                 emit("signal_type_mismatch", nested,
                      {{"component_id", text(component->as_string())},
-                      {"signal_name", text(name->as_string())},
-                      {"message", text(checked.error().message)}});
-              else
-                invalid(checked.error().message);
+                      {"signal_name", text(name->as_string())}},
+                     checked.error().cause
+                         ? core::ErrorOf(*checked.error().cause)
+                         : checked.error());
+              } else {
+                throw core::TypedError(checked.error());
+              }
             }
           }
         }
       }
     } else {
-      invalid("invalid interrupt operator");
+      invalid(location.path, core::ProblemKind::invalid_value);
     }
   }
 
@@ -379,7 +454,7 @@ private:
         const auto *definition =
             catalog_.schema_types.find_object_member(schema_name);
         if (!definition)
-          invalid("missing tcp entry schema");
+          invalid(path, core::ProblemKind::missing);
         walk(value, *definition, {path + "/" + std::string(field), {}, {}}, 0U);
         mounted_frame(*value, {path + "/" + std::string(field), {}, {}});
       } else if (type->as_string() == "stored_pose") {
@@ -387,7 +462,7 @@ private:
         const auto *definition =
             catalog_.schema_types.find_object_member("pose_frame_ref");
         if (!definition)
-          invalid("missing pose frame schema");
+          invalid(path, core::ProblemKind::missing);
         if (pose_ref)
           walk(pose_ref, *definition,
                {path + "/" + std::string(field) + "/frame_ref", {}, {}}, 0U);
@@ -395,7 +470,7 @@ private:
     };
     if (const auto *parameters = program.find_object_member("parameters")) {
       if (!parameters->is_array())
-        invalid("Program parameters must be an array");
+        invalid("/parameters", core::ProblemKind::wrong_type);
       for (std::size_t i = 0; i < parameters->as_array().size(); ++i)
         check_typed(parameters->as_array()[i], "default",
                     "/parameters/" + std::to_string(i));
@@ -404,7 +479,7 @@ private:
       const auto *keys = blackboard->find_object_member("keys");
       if (keys) {
         if (!keys->is_array())
-          invalid("blackboard keys must be an array");
+          invalid("/blackboard/keys", core::ProblemKind::wrong_type);
         for (std::size_t i = 0; i < keys->as_array().size(); ++i) {
           const auto &row = keys->as_array()[i];
           const std::string path = "/blackboard/keys/" + std::to_string(i);
@@ -413,7 +488,7 @@ private:
             const auto *definition =
                 catalog_.schema_types.find_object_member("pose_frame_ref");
             if (!definition || !frames->is_array())
-              invalid("invalid allowed frames");
+              invalid(path, core::ProblemKind::invalid_value);
             for (std::size_t j = 0; j < frames->as_array().size(); ++j)
               walk(&frames->as_array()[j], *definition,
                    {path + "/allowed_frames/" + std::to_string(j), {}, {}}, 0U);
@@ -474,7 +549,7 @@ private:
         map_->find_target(core::ControllableComponentId(tc->as_string()),
                           core::CommandTargetId(ti->as_string()));
     if (!target_resolution)
-      invalid("missing exact retained target model map");
+      invalid(location.path, core::ProblemKind::missing);
     const auto lists_frame = [&](const CompositionTargetResolution &target) {
       return std::any_of(
           target.frames.begin(), target.frames.end(), [&](const auto &entry) {
@@ -532,7 +607,7 @@ private:
     if (matches.size() != 1U) return;
     const auto *selected = map_->find_target(core::ControllableComponentId(tc->as_string()),
                                              core::CommandTargetId(ti->as_string()));
-    if (!selected) invalid("missing exact retained target model map");
+    if (!selected) invalid(location.path, core::ProblemKind::missing);
     const auto &physical = matches.front();
     const auto provides = [&](const CompositionTargetResolution &target) {
       return !physical.compiled_collision_body_names.empty() &&
@@ -589,24 +664,25 @@ private:
     const CanonicalValue *current = &original;
     for (std::size_t i = 0; i < 64U; ++i) {
       if (!current->is_object())
-        invalid("catalog schema must be an object");
+        invalid("catalog.schema", core::ProblemKind::wrong_type);
       const auto *ref = current->find_object_member("schema_ref");
       if (!ref)
         return *current;
       constexpr std::string_view prefix = "#/schema_types/";
       if (!ref->is_string() || !ref->as_string().starts_with(prefix))
-        invalid("invalid catalog schema reference");
+        invalid("catalog.schema", core::ProblemKind::invalid_value);
       current = catalog_.schema_types.find_object_member(
           ref->as_string().substr(prefix.size()));
       if (!current)
-        invalid("missing catalog schema reference");
+        invalid("catalog.schema", core::ProblemKind::missing);
     }
-    invalid("catalog schema reference depth exceeded");
+    invalid("catalog.schema", core::ProblemKind::too_large);
   }
 
   bool condition_matches(const CanonicalValue &condition,
                          const CanonicalValue &object) const {
-    if (!condition.is_object()) invalid("invalid catalog requirement condition");
+    if (!condition.is_object())
+      invalid("catalog.requirements", core::ProblemKind::invalid_value);
     for (const auto &[key, expected] : condition.as_object()) {
       const auto *actual = object.find_object_member(key);
       if (!actual) return false;
@@ -624,7 +700,7 @@ private:
                          std::string_view name) const {
     if (const auto *required = parent_schema.find_object_member("required")) {
       if (!required->is_array())
-        invalid("invalid catalog required list");
+        invalid("catalog.requirements", core::ProblemKind::wrong_type);
       for (const auto &item : required->as_array())
         if (item.is_string() && item.as_string() == name)
           return true;
@@ -639,7 +715,7 @@ private:
   void walk(const CanonicalValue *value, const CanonicalValue &definition,
             const ProgramReferenceLocation &location, std::size_t depth) {
     if (depth > 256U)
-      invalid("reference schema depth exceeded");
+      invalid(location.path, core::ProblemKind::too_large);
     const auto &resolved = schema(definition);
     if (const auto *type = resolved.find_object_member("type");
         type && type->is_string() &&
@@ -715,11 +791,12 @@ private:
 
   void node_capabilities(const CanonicalValue &entry,
                          const CanonicalValue &parameters,
-                         const std::string &path, const std::string &instance) {
+                         const std::string &path, const std::string &instance,
+                         Elements &commands) {
     const auto &requirements = member(entry, "required_capabilities");
     const auto &definitions = member(entry, "parameters");
     if (!requirements.is_array() || !definitions.is_array())
-      invalid("invalid catalog capability requirements");
+      invalid(path, core::ProblemKind::wrong_type);
     const auto effective =
         [&](const std::string &id) -> const CanonicalValue * {
       if (const auto *selected = parameters.find_object_member(id))
@@ -729,13 +806,13 @@ private:
         if (name.is_string() && name.as_string() == id)
           return definition.find_object_member("default");
       }
-      invalid("capability selector is absent from catalog");
+      invalid(path, core::ProblemKind::missing);
     };
     for (const auto &requirement : requirements.as_array()) {
       if (const auto *when = requirement.find_object_member("when")) {
         const auto &id = member(*when, "parameter");
         if (!id.is_string())
-          invalid("invalid capability condition");
+          invalid(path, core::ProblemKind::invalid_value);
         const auto *selected = effective(id.as_string());
         if (!selected || *selected != member(*when, "equals"))
           continue;
@@ -743,12 +820,11 @@ private:
       const auto &id_value = member(requirement, "capability_id");
       const auto &scope_value = member(requirement, "scope");
       if (!id_value.is_string() || !scope_value.is_string())
-        invalid("invalid capability identity or scope");
+        invalid(path, core::ProblemKind::invalid_value);
       const auto &id = id_value.as_string();
       const auto *descriptor = core::find_builtin_capability_definition(id);
       if (!descriptor)
-        invalid("unknown catalog capability");
-      const CanonicalValue required_parameters(CanonicalValue::Object{});
+        invalid(path, core::ProblemKind::unknown_reference);
       if (scope_value.as_string() == "cell_global") {
         auto found = cell_capability_status_.find(id);
         if (found == cell_capability_status_.end()) {
@@ -762,35 +838,39 @@ private:
         }
         if (!found->second)
           emit("cell_capability_missing", {path, instance, {}},
-               {{"capability_id", text(id)},
-                {"required_parameters", required_parameters}});
+               {{"capability_id", text(id)}});
+        if (notices_ && found->second && id.starts_with("simulator.control."))
+          commands.emplace("simulator", "", "");
         continue;
       }
       const auto &selector = member(requirement, "target_parameter");
       if (!selector.is_string())
-        invalid("invalid target capability selector");
-      const auto check = [&](const CanonicalValue *selected, const std::string &parameter_path) {
+        invalid(path, core::ProblemKind::invalid_value);
+      const auto *effectful = requirement.find_object_member("effectful");
+      const bool command = notices_ && effectful && effectful->is_bool() && effectful->as_bool();
+      const auto check = [&](const CanonicalValue *selected, const std::string &parameter_path)
+          -> std::optional<ElementKey> {
         if (!selected || !selected->is_object())
-          return;
+          return std::nullopt;
         const auto *component = selected->find_object_member("component_id");
         if (!component || !component->is_string() ||
             !has_component(component->as_string()))
-          return;
+          return std::nullopt;
         const auto *target = selected->find_object_member("command_target_id");
         const auto *signal = selected->find_object_member("signal_name");
         std::optional<ProgramSignalMatch> signal_match;
         if (signal && signal->is_string()) {
           const auto matches = signal_matches(component->as_string(), signal->as_string());
           if (matches.size() != 1U)
-            return;
+            return std::nullopt;
           signal_match = matches.front();
         }
         if ((!target || !target->is_string()) && !signal_match)
-          return;
+          return std::nullopt;
         const auto &target_id = signal_match ? signal_match->retained->command_target_id.value()
                                              : target->as_string();
         if (target_status(component->as_string(), target_id))
-          return;
+          return std::nullopt;
         const ProgramReferenceLocation location{
             parameter_path, instance,
             selector.as_string()};
@@ -813,7 +893,7 @@ private:
                                                                   : "output")}});
           if (expected == core::IoSignalDirection::kInput &&
               signal_match->retained->provider.profile == kSystemCarriedObjectProfile)
-            return;
+            return std::nullopt;
         }
         const core::ProgramCapabilityRequirementDTO wanted{
             core::CapabilityId(id),
@@ -826,21 +906,32 @@ private:
           emit("capability_missing", location,
                {{"component_id", text(component->as_string())},
                 {"command_target_id", text(target_id)},
-                {"capability_id", text(id)},
-                {"required_parameters", required_parameters}});
+                {"capability_id", text(id)}});
+        if (!command || status) return std::nullopt;
+        if (!signal_match) return ElementKey{"target", component->as_string(), target_id};
+        if (signal_match->descriptor.direction != core::IoSignalDirection::kOutput)
+          return std::nullopt;
+        return ElementKey{"io", component->as_string(), ""};
       };
       // OD-432: with `target_item_field`, each item of a list parameter.
       const auto *item_field = requirement.find_object_member("target_item_field");
       const std::string parameter_path = path + "/parameters/" + pointer_token(selector.as_string());
       const auto *selected = effective(selector.as_string());
       if (item_field != nullptr && item_field->is_string()) {
-        if (selected != nullptr && selected->is_array())
-          for (std::size_t index = 0U; index < selected->as_array().size(); ++index)
-            check(selected->as_array()[index].find_object_member(item_field->as_string()),
-                  parameter_path + "/" + std::to_string(index) + "/" +
-                      pointer_token(item_field->as_string()));
+        if (selected != nullptr && selected->is_array()) {
+          std::optional<ElementKey> element;
+          bool same_element = command;
+          for (std::size_t index = 0U; index < selected->as_array().size(); ++index) {
+            auto item = check(selected->as_array()[index].find_object_member(item_field->as_string()),
+                              parameter_path + "/" + std::to_string(index) + "/" +
+                                  pointer_token(item_field->as_string()));
+            if (!item || (element && *element != *item)) same_element = false;
+            element = std::move(item);
+          }
+          if (same_element && element) commands.insert(std::move(*element));
+        }
       } else {
-        check(selected, parameter_path);
+        if (auto element = check(selected, parameter_path)) commands.insert(std::move(*element));
       }
     }
   }
@@ -896,7 +987,8 @@ private:
           {"frame_id", text(entry->frame.frame_id.value())},
           {"target_component_id", text(robot->component_id.value())},
           {"command_target_id", text(robot->command_target_id.value())}};
-      emit(selected.error().details.at("reason"), location, std::move(payload));
+      emit(link::EnumNameErrorReason(selected.error().reason.value()), location,
+           std::move(payload));
     }
   }
 
@@ -940,7 +1032,7 @@ private:
     if (const auto found = robot_tcps_.find(key); found != robot_tcps_.end())
       return found->second ? &*found->second : nullptr;
     const auto *descriptor = core::find_builtin_capability_definition("execution.trajectory.execute");
-    if (!descriptor) invalid("unknown catalog capability");
+    if (!descriptor) invalid("catalog.capability", core::ProblemKind::unknown_reference);
     const core::ProgramCapabilityRequirementDTO motion{
         core::CapabilityId("execution.trajectory.execute"),
         core::CapabilityDefinitionRevision(std::string(descriptor->capability_definition_revision)),
@@ -955,22 +1047,22 @@ private:
     return stored ? &*stored : nullptr;
   }
 
-  void node(const CanonicalValue &value, const std::string &path,
+  Branch node(const CanonicalValue &value, const std::string &path,
             std::size_t depth) {
     if (depth > 256U || ++nodes_ > core::kMaxProgramTreeNodes)
-      invalid("tree bound exceeded");
+      invalid(path, core::ProblemKind::too_large);
     const auto &node_id = member(value, "node_id");
     const auto &instance = member(value, "instance_id");
     const auto &parameters = member(value, "parameters");
     if (!node_id.is_string() || !instance.is_string() ||
         !parameters.is_object())
-      invalid("invalid node shape");
+      invalid(path, core::ProblemKind::wrong_type);
     const auto found = catalog_.entries.find(node_id.as_string());
     if (found == catalog_.entries.end())
-      invalid("unknown catalog node");
+      invalid(path, core::ProblemKind::unknown_reference);
     const auto &definitions = member(found->second, "parameters");
     if (!definitions.is_array())
-      invalid("invalid catalog parameter list");
+      invalid(path, core::ProblemKind::wrong_type);
     if (node_id.as_string() == "io.wait_for_input") {
       const auto *edge = parameters.find_object_member("edge");
       if (edge && edge->is_string() && edge->as_string() != "level")
@@ -981,7 +1073,7 @@ private:
     for (const auto &definition : definitions.as_array()) {
       const auto &id = member(definition, "id");
       if (!id.is_string())
-        invalid("invalid catalog parameter id");
+        invalid(path, core::ProblemKind::invalid_value);
       const auto *selected = parameters.find_object_member(id.as_string());
       if (!selected)
         selected = definition.find_object_member("default");
@@ -1015,7 +1107,7 @@ private:
             continue;
           const auto *frame = selected->find_object_member("frame_ref");
           const auto *definition = catalog_.schema_types.find_object_member("pose_frame_ref");
-          if (!definition) invalid("missing pose frame schema");
+          if (!definition) invalid(path, core::ProblemKind::missing);
           if (frame)
             walk(frame, *definition,
                  {path + "/parameters/" + pointer_token(id.as_string()) + "/frame_ref",
@@ -1090,7 +1182,8 @@ private:
         }
       }
     }
-    node_capabilities(found->second, parameters, path, instance.as_string());
+    Branch branch;
+    node_capabilities(found->second, parameters, path, instance.as_string(), branch.commands);
     tcp_selectors(definitions, parameters, path, instance.as_string());
     if (node_id.as_string() == "gripper.check_status" ||
         node_id.as_string() == "gripper.wait_for_status")
@@ -1108,14 +1201,53 @@ private:
                {path + "/parameters/signal", instance.as_string(), "signal"},
                {{"component_id", text(component->as_string())}, {"signal_name", text(name->as_string())},
                 {"expected_direction", text("output")}, {"actual_direction", text("input")}});
+        if (notices_ && matches.size() == 1U &&
+            matches.front().descriptor.direction == core::IoSignalDirection::kOutput)
+          branch.commands.emplace("io", component->as_string(), "");
       }
     }
     const auto &children = member(value, "children");
     if (!children.is_array())
-      invalid("node children must be an array");
-    for (std::size_t i = 0; i < children.as_array().size(); ++i)
-      node(children.as_array()[i], path + "/children/" + std::to_string(i),
-           depth + 1U);
+      invalid(path, core::ProblemKind::wrong_type);
+    const auto &kind = node_id.as_string();
+    const bool parallel = kind == "parallel";
+    bool shared_element = false;
+    if (notices_) {
+      const auto &execution = member(found->second, "execution");
+      const auto &owner = member(execution, "owner_api").as_string();
+      if (owner == "scene.transaction" || owner == "scene.carried_attachment")
+        branch.commands.emplace("scene", "", "");
+      if (kind == "rules.set_active" && known_rule(parameters))
+        branch.commands.emplace("rules", "", "");
+      if (kind == "kernel.cell_stop")
+        branch.commands.emplace("cell", "", "");
+      branch.polling_only = children.as_array().empty() ? polling_leaf(kind) : true;
+    }
+    if (kind == "data.exchange" && (notices_ || check_exchange_bindings_))
+      inspect_data_exchange(value, parameters, branch.commands);
+    for (std::size_t i = 0; i < children.as_array().size(); ++i) {
+      auto child = node(children.as_array()[i], path + "/children/" + std::to_string(i),
+                        depth + 1U);
+      if (notices_) {
+        branch.polling_only = branch.polling_only && child.polling_only;
+        branch.commands.merge(child.commands);
+        shared_element = shared_element || (parallel && !child.commands.empty());
+      }
+    }
+    if (notices_) {
+      if (shared_element)
+        notice(core::event_codes::kElementCommandedByTwoBranches, path, instance.as_string());
+      if (branch.polling_only && (kind == "repeat" || kind == "retry")) {
+        const auto limit = kind == "repeat" ? "num_cycles" : "num_attempts";
+        const auto *count = parameters.find_object_member(limit);
+        const auto *sources = value.find_object_member("value_sources");
+        const bool bound = sources && sources->is_object() && sources->find_object_member(limit);
+        if (bound || !count ||
+            (count->is_number() && (count->as_number() == -1.0 || count->as_number() > 1.0)))
+          notice(core::event_codes::kLoopWithoutWait, path, instance.as_string());
+      }
+    }
+    return branch;
   }
 
   const RetainedBundle &bundle_;
@@ -1123,6 +1255,8 @@ private:
   const std::optional<VerifiedRetainedModelMap> &map_;
   const ICatalogArtifactSource &source_;
   bool draft_;
+  std::vector<ProgramReferenceNotice> *notices_;
+  bool check_exchange_bindings_;
   QualifiedProgramCatalogView catalog_;
   std::vector<RetainedIoSignalConfiguration> signals_;
   std::map<std::pair<std::string, std::string>, std::vector<ProgramSignalMatch>>
@@ -1138,6 +1272,8 @@ private:
   std::set<std::string> scene_ids_;
   std::size_t nodes_{};
   std::vector<ProgramReferenceDiagnostic> rows_;
+  std::optional<detail::DataExchangeDevices> data_exchange_devices_;
+  std::optional<detail::DataExchangeBlackboardKeys> data_exchange_keys_;
 };
 
 } // namespace
@@ -1146,11 +1282,15 @@ std::vector<ProgramReferenceDiagnostic> validate_program_references(
     const CanonicalValue &program, bool draft,
     const RetainedBundle &retained_bundle,
     const std::optional<VerifiedRetainedModelMap> &retained_model_map,
-    const ICatalogArtifactSource &catalog_artifact_store) {
+    const ICatalogArtifactSource &catalog_artifact_store,
+    std::vector<ProgramReferenceNotice> *notices, bool check_exchange_bindings) {
   require_supported_program_format(program);
-  return Validator(retained_bundle, retained_model_map, catalog_artifact_store,
-                   draft)
-      .run(program);
+  std::vector<ProgramReferenceNotice> findings;
+  auto diagnostics = Validator(retained_bundle, retained_model_map, catalog_artifact_store,
+                               draft, notices == nullptr ? nullptr : &findings,
+                               check_exchange_bindings).run(program);
+  if (notices) *notices = std::move(findings);
+  return diagnostics;
 }
 
 } // namespace manyforge::deployment

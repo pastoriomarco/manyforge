@@ -33,13 +33,13 @@ describe('probe Stop warning', () => {
     };
     const program: ProgramAuthoringDocument = {
       api_version: 'manyforge.program.v5', program_profile: 'manyforge-cell-v1',
-      catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.1.0' },
+      catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.2.0' },
       parameters: [],
       blackboard: { namespaces: [], keys: [] },
       schema_version: 'manyforge.composer_authoring_forest.v2', forest: [node], positions: {},
     };
     const deployment = {
-      // Compiled v1: intent v2 cannot carry a recoverable substitution.
+      // Compiled v1 carrying the fallback list.
       draft: { document: {
         api_version: 'manyforge.deployment.v1',
         graph: { control_bindings: [
@@ -50,7 +50,7 @@ describe('probe Stop warning', () => {
           provider_contract_ref: { provider_contract_role_id: 'stop_contract' },
           default_contract_parameters: {
             stop_mode: 'soft_on_path', allow_natural_completion_on_short_path: true,
-            recoverable_substitution_mode: 'spring_back_hold',
+            fallback_stop_modes: ['spring_back_hold'],
           },
         }] },
       } },

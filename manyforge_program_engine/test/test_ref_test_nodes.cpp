@@ -123,6 +123,20 @@ TEST(NodesReference, PoseOffsetComposesIntrinsicRpyInPoseOrGivenAxes) {
 namespace manyforge::program_engine::test {
 namespace {
 
+/// The member the typed parameters of `node_id` refuse (OD-493: node
+/// parameters are typed by the catalog), empty when they are accepted.
+[[nodiscard]] std::string RefusedMember(const std::string &node_id, CanonicalValue::Object parameters) {
+  params::Parameters typed;
+  const auto problem = params::FromCanonicalValue(*params::KindOf(node_id), Obj(std::move(parameters)), typed);
+  return problem.has_value() ? std::string(problem->member) : std::string();
+}
+
+/// A submit's result with `outcome`: `ended_by` and `caused_by` are nullable
+/// members it always carries (l1_values.fbs SubmitResult).
+[[nodiscard]] CanonicalValue::Object Submitted(const std::string &outcome) {
+  return {{"outcome", Text(outcome)}, {"ended_by", CanonicalValue(nullptr)}, {"caused_by", CanonicalValue(nullptr)}};
+}
+
 [[nodiscard]] OwnerRigOptions TreeOptions(const OwnerRigOptions::Tree tree, std::set<std::string> continue_nodes = {}) {
   OwnerRigOptions options;
   options.tree = tree;
@@ -132,15 +146,15 @@ namespace {
 
 // KEEP-AS-REFERENCE test_boolean_condition_is_strict: only a boolean true
 // is true. (`expected=1` refused by type: the engine's node has no
-// `expected` parameter, its condition is compared with true.)
+// `expected` parameter, its condition is compared with true.) OD-493: the
+// condition is typed by the catalog (bool), so a number is refused where the
+// Program's parameters are read, before any attempt.
 TEST(NodesReference, BooleanConditionIsStrict) {
   Rig rig;
   auto yes = rig.Make("logic.check_condition", {{"condition", Flag(true)}}, "yes");
   auto yes_context = rig.Context("yes");
   EXPECT_TRUE(yes->Enter(yes_context).succeeded());
-  auto one = rig.Make("logic.check_condition", {{"condition", Num(1.0)}}, "one");
-  auto one_context = rig.Context("one");
-  EXPECT_TRUE(one->Enter(one_context).failed());
+  EXPECT_EQ(RefusedMember("logic.check_condition", {{"condition", Num(1.0)}}), "condition");
   auto no = rig.Make("logic.check_condition", {{"condition", Flag(false)}}, "no");
   auto no_context = rig.Context("no");
   EXPECT_TRUE(no->Enter(no_context).failed());
@@ -161,22 +175,38 @@ TEST(NodesReference, TypedComparisonNeverCoercesBetweenKeyTypes) {
     CanonicalValue::Object parameters{{"key", Text(key)}, {"operator", Text(op)}, {"value", value}};
     if (tolerance.has_value())
       parameters.emplace_back("tolerance", Num(*tolerance));
-    auto action = rig.Make("logic.check_value", std::move(parameters), id, {"key"});
+    auto action = rig.Make("logic.check_value", std::move(parameters), id);
     auto context = rig.Context(id);
     return action->Enter(context);
   };
   EXPECT_TRUE(check("lt", "f", "<", Num(3.5)).succeeded());
   EXPECT_TRUE(check("tol", "g", "==", Num(1.0000001), 1e-6).succeeded());
+  // A refused comparison names the node's parameter and the finding there
+  // (`program_node_failed` with reason `comparison_failed`).
   const auto refused = [&](const std::string &id, const std::string &key, const std::string &op,
-                           const CanonicalValue &value, const std::string &why) {
+                           const CanonicalValue &value, const std::string &parameter,
+                           const link::ProblemKind problem) {
     const LeafStep step = check(id, key, op, value);
     ASSERT_TRUE(step.failed()) << id;
-    EXPECT_NE(step.failure()->message.find(why), std::string::npos) << id << ": " << step.failure()->message;
+    EXPECT_EQ(step.failure()->code(), codes::kProgramNodeFailed) << id;
+    EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::comparison_failed)) << id;
+    const auto *details = step.failure()->error().details_as_program_node();
+    ASSERT_NE(details, nullptr) << id;
+    ASSERT_NE(details->key(), nullptr) << id;
+    EXPECT_EQ(details->key()->string_view(), key) << id;
+    ASSERT_NE(details->problem(), nullptr) << id;
+    // The path names the node by its kind id (node_preview.cpp's convention).
+    EXPECT_EQ(details->problem()->path()->string_view(), "node[logic.check_value].parameters." + parameter) << id;
+    EXPECT_EQ(details->problem()->problem(), problem) << id;
   };
-  refused("bool", "flag", "==", Int(1), "not both bool");
-  refused("float", "f", "==", Flag(true), "finite numbers");
-  refused("string", "name", "<", Text("b"), "only == and !=");
-  refused("pose", "pose", "==", Obj({}), "Check pose distance");
+  refused("bool", "flag", "==", Int(1), "value", link::ProblemKind::wrong_type);
+  refused("float", "f", "==", Flag(true), "value", link::ProblemKind::not_finite);
+  refused("string", "name", "<", Text("b"), "operator", link::ProblemKind::not_allowed);
+  // A pose key's value is a stored pose (OD-493: an empty object is no
+  // Program value and is refused where the parameters are read).
+  EXPECT_EQ(RefusedMember("logic.check_value", {{"key", Text("pose")}, {"operator", Text("==")}, {"value", Obj({})}}),
+            "value");
+  refused("pose", "pose", "==", Pose(), "value", link::ProblemKind::not_allowed);
 }
 
 // KEEP-AS-REFERENCE test_operator_stop_policy_holds_without_ticking_and_resumes_exact_run:
@@ -194,7 +224,7 @@ TEST(NodesReference, OperatorStopPolicyHoldsWithoutTickingAndResumesExactRun) {
   rig.Scope({}, {}, 2U);
   EXPECT_FALSE(rig.owner->Held(MotionLeaf("arm_move")));
   EXPECT_EQ(rig.Submits("arm_move"), 1U);  // the exact run goes on
-  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  rig.Result(rig.Submit("arm_move"), Submitted("succeeded"));
   EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "succeeded");
 }
 
@@ -255,7 +285,7 @@ TEST(NodesReference, HeldTransactionCompletesVisiblyWithoutStartingOrReplayingAc
     ASSERT_EQ(rig.Submits("tool_move"), 0U);
     rig.Scope({"arm_move", "tool_move"}, {}, 1U);
     if (success)
-      rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+      rig.Result(rig.Submit("arm_move"), Submitted("succeeded"));
     else
       rig.Refuse(rig.Submit("arm_move"), "planning_no_feasible_plan");
     EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), success ? "succeeded" : "failed") << success;
@@ -277,7 +307,7 @@ TEST(NodesReference, HeldRepeatConsumesEachCompletedActionOnlyOnce) {
   OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, TreeOptions(OwnerRigOptions::Tree::kRepeat));
   ASSERT_EQ(rig.Submits("arm_move"), 1U);
   rig.Scope({"arm_move"}, {}, 1U);
-  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  rig.Result(rig.Submit("arm_move"), Submitted("succeeded"));
   for (int i = 0; i < 3; ++i) {
     rig.engine.Settle();
     EXPECT_EQ(rig.Submits("arm_move"), 1U);
@@ -290,7 +320,7 @@ TEST(NodesReference, HeldRepeatConsumesEachCompletedActionOnlyOnce) {
   rig.Scope({}, {}, 2U);
   EXPECT_EQ(rig.Submits("arm_move"), 2U);
   rig.Scope({"arm_move"}, {}, 3U);
-  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  rig.Result(rig.Submit("arm_move"), Submitted("succeeded"));
   EXPECT_EQ(rig.owner->state(), RunState::kSucceeded);
 }
 
@@ -329,7 +359,7 @@ TEST(NodesReference, OperatorStopHoldsOnlyTheAuthoredBranchWhileParallelContinue
   rig.Scope({"arm_move", "tool_move"}, {}, 1U);
   EXPECT_TRUE(rig.owner->Held(MotionLeaf("arm_move")));
   EXPECT_FALSE(rig.owner->Held(MotionLeaf("tool_move")));
-  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
+  rig.Result(rig.Submit("tool_move"), Submitted("succeeded"));
   EXPECT_EQ(rig.owner->NodeStatuses().at("tool_move"), "succeeded");
   // OD-447: the held motion is stopping until its stopped operation is reported.
   EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "stopping");
@@ -350,7 +380,7 @@ TEST(NodesReference, OperatorStopMixedAncestorPreservesIndependentWorkAndSequenc
     EXPECT_EQ(rig.Submits("arm_move"), 1U) << parallel;
     EXPECT_EQ(rig.Submits("tool_move"), parallel ? 1U : 0U) << parallel;
     if (parallel) {
-      rig.Result(rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
+      rig.Result(rig.Submit("tool_move"), Submitted("succeeded"));
       EXPECT_EQ(rig.owner->NodeStatuses().at("tool_move"), "succeeded");
     }
     EXPECT_FALSE(RunStateTerminal(rig.owner->state())) << parallel;
@@ -372,7 +402,7 @@ TEST(NodesReference, OperatorStopMixedAncestorPreservesIndependentWorkAndSequenc
 TEST(NodesReference, ReadyNodesComeFromTheLatestPushedScope) {
   OwnerRig rig;
   const auto push = [&rig](const std::int64_t revision, CanonicalValue::Array indices) {
-    rig.engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(7)}},
+    PostFact(rig.engine, "run_scope", {{"program_run_id", IntegerValue(7)}},
                         {{"scope", Obj({{"hold_revision", IntegerValue(revision)},
                                         {"held_node_indices", Arr(indices)},
                                         {"stopping_node_indices", Arr({})},

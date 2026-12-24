@@ -31,8 +31,11 @@ caches and diagnosis. Despite its name, operating this workbench requires no
 private development docs.
 
 **Prerequisites.** A Linux host, amd64 or arm64 (Jetson AGX Thor and Orin
-with JetPack 7.2.1 included), with Docker Engine and Python 3, network access
-and at least 10 GB of free disk. Options 2 and 3 also need Git and 16 GB of
+with JetPack 7.2.1 included), with Docker Engine and bash (no host Python
+needed — launcher helpers run from the ManyForge image), network access
+and about 20 GB of disk for ManyForge's data besides its images: History up
+to 8 GiB, 10 GB that always stays free (a start is refused below it), and
+previous runs, recordings and logs. Options 2 and 3 also need Git and 16 GB of
 RAM for the C++ build; option 3 also needs the Compose v2 plugin and BuildKit.
 
 **Install options.** Use option 1 unless a row below says otherwise.
@@ -130,20 +133,24 @@ and the runbook's troubleshooting table before changing anything.
 ### Configure
 
 - **Site settings** (machine facts, never in a Scenario): a JSON file
-  `{"schema":"manyforge.site.v2","device_addresses":{"lite6_main":"192.168.1.31"}}`,
+  `{"schema":"manyforge.site.v4","device_addresses":{"lite6_main":"192.168.1.31"}}`,
   optionally with `project_folders` (absolute host paths) and the disk limits
-  (`disk_max_percent`, `disk_always_free_bytes`, `disk_machine_minimum_bytes`;
+  (`disk_always_free_bytes`, `disk_machine_minimum_bytes`;
   built-in defaults apply when absent) and `core_dumps`
   (`{"enabled": true, "max_bytes": …}`; off when absent). Export its absolute
   path as `MANYFORGE_SITE_SETTINGS` before `./manyforge run` (option 1) or as
   `MANYFORGE_DEV_SITE_SETTINGS` before `./scripts/compose-dev.sh start`; it is
   read only at start. A Real robot controller's card names the `device_addresses` key
   (`configuration.device_address_ref`), never the address.
-- **ROS/DDS**: `ROS_DOMAIN_ID` (default 0) must match Isaac Sim and other ROS
-  machines; leave `ROS_AUTOMATIC_DISCOVERY_RANGE` unset or `SUBNET` to reach
-  them on the LAN (`LOCALHOST` isolates a test machine unless
-  `ROS_STATIC_PEERS` lists the hosts). A running container keeps the values it
-  was started with.
+- **ROS**: the site settings' `ros` section (`manyforge.site.v4`: `middleware`,
+  `domain_id`, `discovery` `ros_default` (shipped default, plain ROS over the
+  subnet) | `this_host` | `listed_hosts`), fixed per session. The single
+  reference, with the "Which choice?" list, the peer kit for other ROS
+  machines and the manual override, is
+  [ROS middleware and discovery](docs/operations/DEVELOPMENT_WORKBENCH.md#ros-and-dds).
+  When helping put a cell into production, propose its checklist
+  ([Taking a cell to production: ROS network](docs/operations/DEVELOPMENT_WORKBENCH.md#taking-a-cell-to-production-ros-network)):
+  own `domain_id`, `this_host` or `listed_hosts`.
 - **Deployment**: each component has a `lane` (`mock`, `isaac`, `real`); a
   UFACTORY or UR arm comes with its robot controller (`kind:
   robot_controller`), the owner that carries the lane and address, with
@@ -156,7 +163,8 @@ and the runbook's troubleshooting table before changing anything.
 
 - Use Composer's Program, Scene, Components and Deployment workspaces. Apply
   changes runtime configuration; Save persists artifacts. **New** empties the
-  cell; **Load** is New then Apply, and leaves components prepared. Prepare /
+  cell; **Load** is one Apply of the file's differences, and leaves components
+  prepared. Prepare /
   Enable (or **Activate and execute**) bring components up; **Execute** starts
   the Program held, and **Run** starts each motion group. On a real xArm the
   motors switch on only at the arm's Enable. Inspect status and any

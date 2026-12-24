@@ -1,7 +1,11 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { DEPLOYMENT_LANES, LANE_LABELS } from '../types/deploymentLanes';
+import { LaneAddressField, setLaneField } from './DeploymentLaneFields';
+import { componentKindOf } from '../utils/componentManager';
 import { ComponentStreamsSection } from './ComponentStreamsSection';
 import { PoseSourceComponentSection } from './PoseSourceComponentForm';
 import { AiModelComponentSection } from './AiModelComponentForm';
+import { DataExchangeComponentSection } from './DataExchangeComponentForm';
 import { AssistantComponentSection } from './AssistantComponentForm';
 import { LifecycleBudgetField } from './LifecycleBudgetField';
 import { effectiveField, useEffectiveValues } from '../hooks/useEffectiveValues';
@@ -26,7 +30,7 @@ import {
 } from './IoSignalConfigurationSection';
 import {
   LIFECYCLE_TIMEOUT_HELP,
-  IO_DEVICE_PROVISIONAL_OUTPUT_ACK_TIMEOUT_S,
+  IO_DEVICE_DEFAULT_OUTPUT_SERVICE_LOST_AFTER_S,
   declaredIoInputs,
   declaredIoOutputs,
   ioDeviceComponentValue,
@@ -38,7 +42,7 @@ import {
   isIoProviderComponent,
   lifecycleTimeoutProblem,
   newIoDeviceDraft,
-  outputAckTimeoutProblem,
+  outputServiceLostAfterProblem,
   validateIoDeviceDraft,
   withIoDirection,
   type IoDeviceDraft,
@@ -56,6 +60,7 @@ import {
   globalRuleKeyNotes,
   GLOBAL_RULE_STATE_OPERAND_UNSUPPORTED,
   globalRuleProblem,
+  commonDefaultStopEntryAccepted,
   commonStopStages,
   globalRulesOf,
   newGlobalRule,
@@ -134,6 +139,7 @@ interface RuntimeConfiguration {
   poseSource: boolean;
   /** A model-free AI model endpoint (runtime_kind ai_model): edited in its own section. */
   aiModel: boolean;
+  dataExchange: boolean;
   /** A sensor (runtime_kind sensor, e.g. the point-cloud source): edited in its own section. */
   sensor: boolean;
   /** The AI assistant (runtime_kind assistant): edited in its own section. */
@@ -203,7 +209,7 @@ function numberValue(value: JsonValue | undefined): number | null {
 function runtimeConfigurations(
   document: Record<string, JsonValue> | null,
 ): RuntimeConfiguration[] {
-  if (document?.api_version === 'manyforge.deployment_intent.v3') {
+  if (document?.api_version === 'manyforge.deployment_intent.v4') {
     const components = document.components;
     if (!Array.isArray(components)) return [];
     return components.flatMap((value, index) => {
@@ -235,6 +241,7 @@ function runtimeConfigurations(
         ioProvider: isIoProviderComponent(component ?? undefined),
         poseSource: configuration.runtime_kind === POSE_SOURCE_RUNTIME_KIND,
         aiModel: configuration.runtime_kind === AI_MODEL_RUNTIME_KIND,
+        dataExchange: configuration.runtime_kind === 'data_exchange',
         sensor: configuration.runtime_kind === SENSOR_RUNTIME_KIND,
         assistant: configuration.runtime_kind === ASSISTANT_RUNTIME_KIND,
         simulator: configuration.runtime_kind === SIMULATOR_RUNTIME_KIND,
@@ -260,6 +267,7 @@ function runtimeConfigurations(
         ioProvider: false,
         poseSource: false,
         aiModel: false,
+        dataExchange: false,
         sensor: false,
         assistant: false,
         simulator: false,
@@ -467,7 +475,7 @@ interface ControlledStopTarget {
 }
 
 function controlledStopTargets(document: Record<string, JsonValue> | null): ControlledStopTarget[] {
-  if (document?.api_version === 'manyforge.deployment_intent.v3') {
+  if (document?.api_version === 'manyforge.deployment_intent.v4') {
     return (Array.isArray(document.components) ? document.components : []).flatMap((componentValue) => {
       const component = objectValue(componentValue);
       const componentId = component?.component_id;
@@ -638,8 +646,8 @@ function normalizedStopProfile(
     const maxStopTime = parameters?.max_stop_time_s === undefined
       ? undefined : numberValue(parameters.max_stop_time_s);
     if (maxStopTime === null) return [];
-    // Legacy `recoverable_substitution_mode` reads as [spring_back_hold];
-    // carrying both fields is ambiguous (the backend refuses it).
+    // A document carrying the deleted `recoverable_substitution_mode` is
+    // refused (null), as Core and the backend refuse it.
     const fallbacks = recordedFallbacks(parameters);
     if (fallbacks === null) return [];
     return [{
@@ -1530,7 +1538,7 @@ function ExecutionHostSection({
         {runtimes.length === 0 && <p className="muted">No execution host configuration is declared.</p>}
         {runtimes.map((runtime) => {
           const { settings, path: prefix } = runtimeSettingsAt(runtime);
-          const positions = settings.initial_joint_positions_rad;
+          const positions = runtime.intentTargetSettings === null ? settings.initial_joint_positions_rad : undefined;
           return (
             <section className="deployment-runtime-unit" key={runtime.runtimeUnitId}>
               <header><strong>{runtime.runtimeUnitId}</strong><small>Named authored inputs</small></header>
@@ -1650,41 +1658,6 @@ function ExecutionHostSection({
                     )}
                   </>
                 )}
-                {runtime.configuration.runtime_kind === 'ros2_control' && runtime.lane === 'real' && (
-                  <label className="deployment-focused-field"
-                    title="Where a soft Stop's 0.1 s lead-in starts. Commanded position continues what the controller already commands. Measured position starts where the robot is measured; it trails the command, so the Stop can fall back to the hard stop.">
-                    <span>Stop lead-in start</span>
-                    <select
-                      aria-label="Stop lead-in start"
-                      value={effectiveValue(effective, [...prefix, 'stop_lead_in_anchor']) === 'measured' ? 'measured' : 'commanded'}
-                      disabled={disabled}
-                      onChange={(event) => {
-                        void controller.mutate([...prefix, 'stop_lead_in_anchor'], 'set', event.target.value);
-                      }}
-                    >
-                      <option value="commanded">Commanded position</option>
-                      <option value="measured">Measured position</option>
-                    </select>
-                    <EffectiveReset controller={controller} effective={effective}
-                      path={[...prefix, 'stop_lead_in_anchor']} label="Stop lead-in start" disabled={disabled} />
-                  </label>
-                )}
-                {runtime.configuration.runtime_kind === 'ros2_control' && runtime.lane === 'real' && (
-                  <label className="toggle-control"
-                    title="Selected: before a motion that needs another TCP, the robot's controller is sent that TCP offset, and the motion starts once the robot has settled. Unselected: the controller's TCP offset is kept at zero (the flange) and no TCP is ever sent; the payload is still sent. Save and Apply are required.">
-                    <input type="checkbox"
-                      aria-label="Send TCP offset to controller"
-                      checked={effectiveValue(effective, [...prefix, 'controller_tcp_offset_sync']) !== false}
-                      disabled={disabled}
-                      onChange={(event) => {
-                        void controller.mutate([...prefix, 'controller_tcp_offset_sync'], 'set', event.target.checked);
-                      }} />
-                    Send TCP offset to controller
-                    <EffectiveReset controller={controller} effective={effective}
-                      path={[...prefix, 'controller_tcp_offset_sync']} label="Send TCP offset to controller"
-                      disabled={disabled} />
-                  </label>
-                )}
               </div>
               {pneumaticRows.filter((row) => runtime.configurationPath.every((part, index) => row.path[index] === part))
                 .map((row) => <PneumaticIoDraftFields key={JSON.stringify([row.componentId, row.targetId])}
@@ -1715,6 +1688,119 @@ function ExecutionHostSection({
       </div>
     </details>
   );
+}
+
+function RealArmFields({ controller, effective, prefix, block, disabled, set }: {
+  controller: DeploymentWorkspaceController;
+  effective: EffectiveValues | null;
+  prefix: Array<string | number>;
+  block: Record<string, JsonValue> | null;
+  disabled: boolean;
+  set: (field: string, value: JsonValue) => unknown;
+}) {
+  return (
+    <div className="deployment-focused-form-grid">
+      <label className="deployment-focused-field"
+        title="Where a soft Stop's 0.1 s lead-in starts. Commanded position continues what the controller already commands. Measured position starts where the robot is measured; it trails the command, so the Stop can fall back to the hard stop.">
+        <span>Stop lead-in start</span>
+        <select
+          aria-label="Stop lead-in start"
+          value={(block?.stop_lead_in_anchor ?? effectiveValue(effective, [...prefix, 'stop_lead_in_anchor'])) === 'measured' ? 'measured' : 'commanded'}
+          disabled={disabled}
+          onChange={(event) => {
+            void set('stop_lead_in_anchor', event.target.value);
+          }}
+        >
+          <option value="commanded">Commanded position</option>
+          <option value="measured">Measured position</option>
+        </select>
+        <EffectiveReset controller={controller} effective={effective}
+          path={[...prefix, 'stop_lead_in_anchor']} label="Stop lead-in start" disabled={disabled} />
+      </label>
+      <label className="toggle-control"
+        title="Selected: before a motion that needs another TCP, the robot's controller is sent that TCP offset, and the motion starts once the robot has settled. Unselected: the controller's TCP offset is kept at zero (the flange) and no TCP is ever sent; the payload is still sent. Save and Apply are required.">
+        <input type="checkbox"
+          aria-label="Send TCP offset to controller"
+          checked={(block?.controller_tcp_offset_sync ?? effectiveValue(effective, [...prefix, 'controller_tcp_offset_sync'])) !== false}
+          disabled={disabled}
+          onChange={(event) => {
+            void set('controller_tcp_offset_sync', event.target.checked);
+          }} />
+        Send TCP offset to controller
+        <EffectiveReset controller={controller} effective={effective}
+          path={[...prefix, 'controller_tcp_offset_sync']} label="Send TCP offset to controller"
+          disabled={disabled} />
+      </label>
+    </div>
+  );
+}
+
+function ComponentLaneSections({ controller, document, componentId, profiles, effective }: {
+  controller: DeploymentWorkspaceController;
+  document: Record<string, JsonValue>;
+  componentId: string | null;
+  profiles: Readonly<Record<string, ComponentProfileFacts>>;
+  effective: EffectiveValues | null;
+}) {
+  if (!Array.isArray(document.components)) return null;
+  const components = document.components.map(objectValue);
+  const owners = new Map(components.flatMap((row) =>
+    typeof row?.component_id === 'string' ? [[row.component_id, row] as const] : []));
+  const ownedArms = new Map(components.flatMap((row) =>
+    row?.role === 'arm' && typeof row.owner === 'string' ? [[row.owner, row] as const] : []));
+  const disabled = !controller.mutationAvailable || controller.busy || controller.loading;
+  return components.map((row, index) => {
+    const id = row?.component_id;
+    if (row === null || typeof id !== 'string' || ownedArms.has(id)
+      || (componentId !== null && componentId !== id)) return null;
+    const ownerId = typeof row.owner === 'string' ? row.owner : null;
+    const owner = ownerId === null ? undefined : owners.get(ownerId);
+    const active = owner?.lane ?? row.lane;
+    const profile = typeof row.component_profile_id === 'string' ? profiles[row.component_profile_id] : undefined;
+    const kind = componentKindOf(row, profile);
+    const arm = row.role === 'arm' || (ownerId === null && objectValue(row.target_settings)?.arm !== undefined);
+    const ownerlessIo = ownerId === null && kind === 'io_device' && !isIoProviderComponent(row);
+    const offeredLanes = profile?.lanes;
+    const blocks = objectValue(row.lanes);
+    const sections = DEPLOYMENT_LANES.flatMap((lane) => {
+      const block = objectValue(blocks?.[lane]);
+      const offered = active === lane || offeredLanes?.includes(lane) === true;
+      const realArm = lane === 'real' && arm && (offered || block !== null);
+      const realAddress = lane === 'real' && (ownerlessIo || (ownerId === null && arm)) && (offered || block !== null);
+      const positions = block?.initial_joint_positions_rad;
+      const initialJoints = lane !== 'real' && arm && Array.isArray(positions) ? positions : null;
+      if (!realArm && !realAddress && initialJoints === null) return [];
+      const prefix = ['components', index, 'lanes', lane];
+      const set = (field: string, value: JsonValue) => setLaneField(controller, index, blocks, lane, field, value);
+      return [(
+        <fieldset className="deployment-initial-joints" key={lane}>
+          <legend>{LANE_LABELS[lane]}{lane === active ? ' (active in Draft)' : ''}</legend>
+          {realArm && <RealArmFields controller={controller} effective={effective} prefix={prefix}
+            block={block} disabled={disabled} set={set} />}
+          {realAddress && <LaneAddressField controller={controller} componentId={id}
+            index={index} blocks={blocks} disabled={disabled} />}
+          {initialJoints !== null && (
+            <div className="deployment-focused-form-grid">
+              <strong>Initial joint positions</strong>
+              {initialJoints.map((position, jointIndex) => typeof position === 'number' && (
+                <NumberDraft key={jointIndex} label={`${LANE_LABELS[lane]} joint ${jointIndex + 1}`}
+                  value={position} unit="rad" disabled={disabled}
+                  onCommit={(value) => controller.mutate(
+                    [...prefix, 'initial_joint_positions_rad', jointIndex], 'set', value,
+                  )} />
+              ))}
+            </div>
+          )}
+        </fieldset>
+      )];
+    });
+    return sections.length === 0 ? null : (
+      <section className="dcard" key={id} aria-label={`${id} lane settings`}>
+        <h4>{componentId === null ? `${id} lane settings` : 'Lane settings'}</h4>
+        {sections}
+      </section>
+    );
+  });
 }
 
 function ControlledStopSection({
@@ -2140,7 +2226,7 @@ function GraspConfirmationFields({ controller, row, path, descriptor }: {
   );
 }
 
-function GripperTextDraftField({ label, value, disabled, validate, onCommit, type = 'text', min, max, step, unit }: {
+function ValidatedTextDraftField({ label, value, disabled, validate, onCommit, type = 'text', min, max, step, unit }: {
   label: string;
   value: string | number;
   disabled: boolean;
@@ -2330,7 +2416,7 @@ function GripperSection({
               <fieldset className="deployment-gripper-editor" key={`${descriptorKey(descriptor)}-${source.runtimeIndex}-${source.rowIndex}`}>
                 <legend>Deployment-owned tool inputs</legend>
                 <div className="deployment-focused-form-grid">
-                  <GripperTextDraftField label="Description" value={source.description} disabled={disabled}
+                  <ValidatedTextDraftField label="Description" value={source.description} disabled={disabled}
                     validate={(value) => textProblem('description', value)}
                     onCommit={(value) => { void commitField('description', value.trim()); }} />
                   <label className="deployment-focused-field">
@@ -2389,7 +2475,7 @@ function GripperSection({
                       ))}
                     </select>
                   </label>
-                  <GripperTextDraftField label={source.actuationKind === 'pneumatic' ? 'Program dwell' : 'Motion time'}
+                  <ValidatedTextDraftField label={source.actuationKind === 'pneumatic' ? 'Program dwell' : 'Motion time'}
                     type="number" min={source.actuationKind === 'pneumatic' ? 0 : 0.000001} max={60} step="any"
                     unit="s" value={source.commandDurationS} disabled={disabled} validate={durationProblem}
                     onCommit={(value) => { void commitField('commandDurationS', Number(value)); }} />
@@ -2398,7 +2484,7 @@ function GripperSection({
                     ['Attach frame', 'attachFrame'],
                     ['TCP frame', 'tcpFrame'],
                   ] as const).map(([label, field]) => (
-                    <GripperTextDraftField key={field} label={label} value={source[field]} disabled={disabled}
+                    <ValidatedTextDraftField key={field} label={label} value={source[field]} disabled={disabled}
                       validate={(value) => textProblem(field, value)}
                       onCommit={(value) => { void commitField(field, value); }} />
                   ))}
@@ -2456,7 +2542,7 @@ export function DeploymentFocusedEditor({
   const motionRuntimes = useMemo(
     () => runtimes.filter((runtime) => (
       !runtime.ioProvider && !runtime.poseSource && !runtime.aiModel && !runtime.sensor && !runtime.assistant
-      && !runtime.simulator)),
+      && !runtime.simulator && !runtime.dataExchange)),
     [runtimes]);
   const sensorRuntimes = useMemo(() => runtimes.filter((runtime) => runtime.sensor), [runtimes]);
   const simulatorRuntimes = useMemo(() => runtimes.filter((runtime) => runtime.simulator), [runtimes]);
@@ -2479,7 +2565,7 @@ export function DeploymentFocusedEditor({
   const effective = useEffectiveValues(controller);
   const ioRuntimes = useMemo(() => runtimes.filter((runtime) => (
     !runtime.poseSource && !runtime.aiModel && !runtime.sensor && !runtime.assistant
-    && !runtime.simulator)).map((runtime) => ({
+    && !runtime.simulator && !runtime.dataExchange)).map((runtime) => ({
     index: runtime.index,
     runtimeUnitId: runtime.runtimeUnitId,
     configuration: runtime.configuration,
@@ -2490,7 +2576,7 @@ export function DeploymentFocusedEditor({
   if (document === null) {
     return <div className="panel-state">Open a Deployment artifact to edit its Draft.</div>;
   }
-  const intent = document.api_version === 'manyforge.deployment_intent.v3';
+  const intent = document.api_version === 'manyforge.deployment_intent.v4';
   const all = scope === 'all';
   const cell = scope === 'all' || scope === 'cell';
   // One component's page shows only the sections that have its rows.
@@ -2533,12 +2619,15 @@ export function DeploymentFocusedEditor({
       <PoseSourceComponentSection controller={controller} effective={effective} programSceneIds={programSceneIds}
         scope={scope} />
       <AiModelComponentSection controller={controller} effective={effective} scope={scope} />
+      <DataExchangeComponentSection controller={controller} scope={scope} />
       <AssistantComponentSection controller={controller} effective={effective} scope={scope} />
       {simulatorRuntimes.length > 0 && scope !== 'cell' && <SimulatorSection runtimes={simulatorRuntimes} />}
       {sensorRuntimes.length > 0 && scope !== 'cell' && (
         <SensorSection controller={controller} runtimes={sensorRuntimes} effective={effective} />
       )}
       <ComponentStreamsSection controller={controller} scope={scope} />
+      {intent && scope !== 'cell' && <ComponentLaneSections controller={controller} document={document}
+        componentId={componentId} profiles={componentProfiles} effective={effective} />}
       {intent && cell && (
         <CollisionRulesSection controller={controller} document={document} sourceModel={sourceModel}
           componentProfiles={componentProfiles} />
@@ -2816,7 +2905,7 @@ function IoDeviceEditor({ controller, device, disabled }: {
   const current = ioProviderDeviceTimeout(device.runtimeConfiguration, device.componentId);
   const rosOutputs = ioDeviceHasAcknowledgedOutput(device.runtimeConfiguration);
   const gpioOutputs = ioDeviceHasGpioOutput(device.runtimeConfiguration);
-  const shownAck = current.outputAckTimeoutS ?? IO_DEVICE_PROVISIONAL_OUTPUT_ACK_TIMEOUT_S;
+  const shownAck = current.outputServiceLostAfterS ?? IO_DEVICE_DEFAULT_OUTPUT_SERVICE_LOST_AFTER_S;
   const [text, setText] = useState(String(current.timeoutS));
   const [ackText, setAckText] = useState(String(shownAck));
   const [error, setError] = useState<string | null>(null);
@@ -2828,8 +2917,8 @@ function IoDeviceEditor({ controller, device, disabled }: {
     setAckText(String(shownAck));
     setError(null);
   }, [shownAck]);
-  // Writes the device's one row; the acknowledgement timeout is kept only
-  // while the device has ROS SetBool outputs.
+  // Writes the device's one row; the output service lost-after time is kept
+  // only while the device has ROS SetBool outputs.
   const commitRow = async (timeoutS: number, ackS: number | null) => {
     setError(null);
     // A refusal shows once, in the yellow Deployment notice row.
@@ -2847,17 +2936,17 @@ function IoDeviceEditor({ controller, device, disabled }: {
     }
     const value = Number(text.trim());
     if (current.exact && current.authored && value === current.timeoutS) return;
-    await commitRow(value, current.outputAckTimeoutS);
+    await commitRow(value, current.outputServiceLostAfterS);
   };
   const commitAck = async () => {
-    const problem = outputAckTimeoutProblem(ackText);
+    const problem = outputServiceLostAfterProblem(ackText);
     if (problem !== null) {
       setError(problem);
       return;
     }
     const value = Number(ackText.trim());
-    if (current.exact && current.outputAckTimeoutS === value) return;
-    if (current.outputAckTimeoutS === null && value === IO_DEVICE_PROVISIONAL_OUTPUT_ACK_TIMEOUT_S) return;
+    if (current.exact && current.outputServiceLostAfterS === value) return;
+    if (current.outputServiceLostAfterS === null && value === IO_DEVICE_DEFAULT_OUTPUT_SERVICE_LOST_AFTER_S) return;
     await commitRow(current.timeoutS, value);
   };
   return (
@@ -2880,11 +2969,11 @@ function IoDeviceEditor({ controller, device, disabled }: {
           </label>
           {rosOutputs && (
             <label className="deployment-focused-field">
-              <span>Output acknowledgement timeout</span>
+              <span>Output service lost after</span>
               <span className="deployment-number-with-unit">
-                <input aria-label={`${device.componentId} output acknowledgement timeout`} inputMode="decimal"
+                <input aria-label={`${device.componentId} output service lost after`} inputMode="decimal"
                   value={ackText} disabled={disabled}
-                  title="How long a ROS SetBool output write waits for the service's acceptance. Without it in time the write's effect is unknown and the output stays blocked until the device is re-synced."
+                  title="How long a sent ROS SetBool output write may stay unanswered before its service counts as lost. The write then ends unknown and the output stays blocked until the device is re-synced."
                   onChange={(event) => { setAckText(event.target.value); setError(null); }}
                   onBlur={() => { void commitAck(); }}
                   onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} />
@@ -2897,11 +2986,11 @@ function IoDeviceEditor({ controller, device, disabled }: {
       {!current.authored && device.runtimeConfiguration !== null && (
         <p className="field-help">Not authored: the default {current.timeoutS} s applies.</p>
       )}
-      {rosOutputs && current.outputAckTimeoutS === null && device.runtimeConfiguration !== null && (
-        <p className="field-help">Output acknowledgement: provisional {IO_DEVICE_PROVISIONAL_OUTPUT_ACK_TIMEOUT_S} s (to be measured on the live lanes); Mock outputs are immediate.</p>
+      {rosOutputs && current.outputServiceLostAfterS === null && device.runtimeConfiguration !== null && (
+        <p className="field-help">Output service: lost after the default {IO_DEVICE_DEFAULT_OUTPUT_SERVICE_LOST_AFTER_S} s without an answer; Mock outputs are immediate.</p>
       )}
       {gpioOutputs && device.runtimeConfiguration !== null && (
-        <p className="field-help">ros2_control GPIO outputs are submitted only: the gpio command controller gives no acknowledgement, so they have no acknowledgement timeout.</p>
+        <p className="field-help">ros2_control GPIO outputs are submitted only: the gpio command controller gives no acknowledgement, so they have no output service time.</p>
       )}
       {error !== null && <p className="deployment-field-error inline-message severity-error" role="alert">{error}</p>}
       <div className="button-row">
@@ -2953,6 +3042,7 @@ export function GlobalInterruptRulesSection({
 }) {
   const rows = globalRulesOf(document);
   const stopStages = useMemo(() => commonStopStages(stopChains), [stopChains]);
+  const stopDefaultAccepted = useMemo(() => commonDefaultStopEntryAccepted(stopChains), [stopChains]);
   // Operands of a new rule; each rule's own list adds the keys it reads that no Program declares.
   const choices = useMemo(
     () => globalRuleChoices(document, programKeys, undefined, systemSignalChoices, changedOutsideOutputs),
@@ -3182,7 +3272,8 @@ export function GlobalInterruptRulesSection({
                 <span>Stop entry stage</span>
                 <StopStagePicker label={`${ruleId} stop entry stage`}
                   value={typeof rule.stop_entry_stage_id === 'string' ? rule.stop_entry_stage_id : undefined}
-                  stages={stopStages} omittedLabel="First stage (default)" disabled={disabled}
+                  stages={stopStages} omittedLabel="First stage (default)"
+                  defaultAccepted={stopDefaultAccepted} disabled={disabled}
                   onChange={(next) => update(index, { stop_entry_stage_id: next })} />
               </div>}
               <div className="button-row">

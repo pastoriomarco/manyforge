@@ -5,12 +5,25 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import App from './App';
 import { api } from './api/client';
-import type { HealthResponse } from './types/api';
+import type { DeploymentWorkspaceResponse, HealthResponse } from './types/api';
 import type { CellState, ComponentState } from './types/components';
 import { readStyleSource } from './styles/readStyleSource';
 
 const healthProjection = vi.hoisted(() => ({ value: null as HealthResponse | null }));
 const cellStateOverride = vi.hoisted(() => ({ value: null as CellState | null }));
+
+const deploymentProjection = vi.hoisted(() => ({ value: null as DeploymentWorkspaceResponse | null }));
+
+vi.mock('./hooks/useDeploymentWorkspace', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./hooks/useDeploymentWorkspace')>();
+  return {
+    ...actual,
+    useDeploymentWorkspace: (...args: Parameters<typeof actual.useDeploymentWorkspace>) => {
+      const controller = actual.useDeploymentWorkspace(...args);
+      return deploymentProjection.value === null ? controller : { ...controller, workspace: deploymentProjection.value };
+    },
+  };
+});
 
 vi.mock('./hooks/useHeadlessState', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./hooks/useHeadlessState')>();
@@ -41,6 +54,46 @@ vi.mock('./state/structuralResource', async (importOriginal) => {
 afterEach(() => {
   healthProjection.value = null;
   cellStateOverride.value = null;
+  deploymentProjection.value = null;
+});
+
+it('keeps the ROS network out of the header', () => {
+  healthProjection.value = {
+    status: 'ready', mode: 'headless_client', components: {},
+    runtimeAvailability: null, headless: null, timestamp: 0,
+    rosDiscovery: {
+      discovery: 'listed_hosts', rmw: 'rmw_zenoh_cpp', domainId: 7, hosts: ['isaac-laptop'],
+      interface: 'eth0', peers: ['192.168.10.7', '2001:db8::7'],
+      shm: 'off', duplicatesCollapsed: false, peerKits: ['isaac-laptop'],
+    },
+  };
+  const markup = renderToStaticMarkup(<App />);
+  expect(markup.slice(0, markup.indexOf('</header>'))).not.toContain('Zenoh');
+});
+
+it('shows only the Applied Deployment lane in the header', () => {
+  expect(renderToStaticMarkup(<App />)).not.toContain('applied-lane-badge');
+  deploymentProjection.value = {
+    schemaVersion: 'manyforge.composer_deployment_workspace.v2',
+    authoringWorkspace: {
+      workspaceEpoch: 'workspace.1', workspaceRevision: 1,
+      programDraftId: 'program.1', programDraftRevision: 1,
+      deploymentDraftId: 'deployment.1', deploymentDraftRevision: 1,
+    },
+    applyCommands: { inProgress: null, ended: [] },
+    draft: {
+      id: 'deployment.1', revision: 1, deploymentRevision: null, graphRevision: null, differsFromSaved: true,
+      document: { api_version: 'manyforge.deployment_intent.v4', components: [{ component_id: 'lite6', lane: 'real' }] },
+    },
+    saved: { path: null, deploymentRevision: null, differsFromApplied: null },
+    managerApplied: { activationOrder: null, deploymentRevision: `sha256:${'a'.repeat(64)}`, scenarioId: 'cell', lanes: ['mock'] },
+    laneReadiness: { real: [] },
+    runAdmission: { ready: false, reason: 'Deployment Draft differs from Manager Applied' },
+    binding: null, scenarioCandidates: [], savedScenarioCandidates: [], unavailableReasons: [],
+  };
+  expect(renderToStaticMarkup(<App />)).toContain('aria-label="Applied lane: Mock"');
+  deploymentProjection.value.managerApplied.lanes = ['mock', 'isaac'];
+  expect(renderToStaticMarkup(<App />)).toContain('aria-label="Applied lane: Mixed"');
 });
 
 describe('Composer shell continuity', () => {
@@ -54,9 +107,9 @@ describe('Composer shell continuity', () => {
     renderToStaticMarkup(<App />);
     await import('./components/StructuralViewer');
     await Promise.resolve();
-    const message = 'Startup project /p/cell.scenario was not opened: a Scenario is still applied. Start a New Scenario, then Load.';
+    const message = 'A Scenario is still applied. Start a New Scenario, then Load. Startup project: /p/cell.scenario';
     healthProjection.value = { ...health, startupScenarioNotice: {
-      path: '/p/cell.scenario', code: 'scenario_new_required', message,
+      path: '/p/cell.scenario', code: 'scenario_new_required', reason: null,
     } };
     const markup = renderToStaticMarkup(<App />);
     expect(markup).toContain('Startup project was not opened.');
@@ -67,7 +120,7 @@ describe('Composer shell continuity', () => {
     expect(renderToStaticMarkup(<App />)).not.toContain('Startup project was not opened.');
     // A restarted backend reports a new refusal: nothing earlier hides it.
     healthProjection.value = { ...health, startupScenarioNotice: {
-      path: '/p/cell.scenario', code: 'scenario_new_required', message,
+      path: '/p/cell.scenario', code: 'scenario_new_required', reason: null,
     } };
     expect(renderToStaticMarkup(<App />)).toContain(message);
   });
@@ -140,7 +193,7 @@ describe('Composer shell continuity', () => {
     expect(markup).toContain('title="plc_io: Prepared"');
     cellStateOverride.value = cell([healthy[0]!, state('lite6_robot', 'fault', {
       owner_id: 'lite6',
-      fault: { code: 'fault_stream_stale', message: '', clearable: true, operator_action: 'recover', since_ns: 1 },
+      fault: { code: 'fault_stream_stale', clearable: true, operator_action: 'recover', since_ns: 1 },
     }), healthy[2]!], true);
     markup = renderToStaticMarkup(<App />);
     expect(markup).toContain('class="components-status-button readiness-fault"');
@@ -211,9 +264,8 @@ describe('Composer shell continuity', () => {
     expect(source).toContain('scale={2}');
     expect(css).toMatch(/minmax\(0, var\(--inspector-width\)\)\s*0\.45rem\s*minmax\(0, 1fr\)/);
     expect(css).toMatch(/\.viewer-transport\s*\{[\s\S]*?display: grid;/);
-    expect(css).toMatch(
-      /\.viewer-transport\s*\{[\s\S]*?width: min\(58rem, calc\(100% - 2 \* 0\.45rem\)\);/,
-    );
+    // Motion and Program stand in the viewer's two bottom corners.
+    expect(css).toMatch(/\.viewer-transport\s*\{[^}]*right: 0\.45rem;[^}]*bottom: 0\.45rem;[^}]*left: 0\.45rem;/);
     expect(css).toMatch(/\.transport-control-layout\s*\{[\s\S]*?justify-content: space-between;/);
     expect(css).toContain('--inspector-control-height: 1.9rem');
     expect(css).toContain('.central-inspector-header > strong');

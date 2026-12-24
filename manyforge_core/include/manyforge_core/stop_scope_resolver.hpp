@@ -41,6 +41,8 @@ enum class StopTargetResolution : std::uint8_t {
 /// Kernel lock is taken.
 [[nodiscard]] std::optional<std::string_view> NormalizedStopIntentFieldError(
     const StopIntentDTO& intent);
+[[nodiscard]] std::optional<std::string_view> NormalizedStopIntentFieldError(
+    const StopIntentView& intent);
 
 /// An operation needs containment when it is not terminal, or terminal with
 /// an uncertain effect (`requires_containment`, unchanged).
@@ -57,11 +59,20 @@ enum class StopTargetResolution : std::uint8_t {
 /// The component in the Kernel's sorted component scope, or null.
 [[nodiscard]] const StopScopeComponentSnapshotDTO* find_stop_component(
     std::span<const StopScopeComponentSnapshotDTO> components,
-    const ControllableComponentId& component) noexcept;
+    std::string_view component) noexcept;
+[[nodiscard]] inline const StopScopeComponentSnapshotDTO* find_stop_component(
+    std::span<const StopScopeComponentSnapshotDTO> components,
+    const ControllableComponentId& component) noexcept {
+  return find_stop_component(components, component.value());
+}
 
 /// The component of the applied cell that owns `resource`, or null (a
 /// resource target naming no commandable resource is unknown).
 [[nodiscard]] const StopScopeComponentSnapshotDTO* find_stop_resource_owner(
-    std::span<const StopScopeComponentSnapshotDTO> components, const ResourceId& resource) noexcept;
+    std::span<const StopScopeComponentSnapshotDTO> components, std::string_view resource) noexcept;
+[[nodiscard]] inline const StopScopeComponentSnapshotDTO* find_stop_resource_owner(
+    std::span<const StopScopeComponentSnapshotDTO> components, const ResourceId& resource) noexcept {
+  return find_stop_resource_owner(components, resource.value());
+}
 
 }  // namespace manyforge::core

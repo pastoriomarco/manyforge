@@ -42,6 +42,8 @@
 
 #include <ament_index_cpp/get_package_share_path.hpp>
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/component_adapter_registry.hpp>
 #include <manyforge_roboplan/retained_ros2_control_runtime_handle.hpp>
 #include <manyforge_roboplan/ros2_control_component_adapter.hpp>
@@ -82,7 +84,7 @@ constexpr std::chrono::nanoseconds kXArmRearmBound = std::chrono::seconds(5);
 }
 
 template <typename Value> Value value_or_throw(core::Result<Value> made) {
-  if (!made.ok()) throw std::invalid_argument(made.error().message);
+  if (!made.ok()) throw core::TypedError(made.error());
   return std::move(made.value());
 }
 
@@ -103,7 +105,7 @@ struct RobotController final : manyforge::roboplan_backend::AdapterTransportCons
   xarm::XArmVendorSettings settings;
   xarm::XArmRobotController parts;
   std::string driver_namespace;
-  std::string controller_manager;
+  xarm::XArmPluginControllers::ControllerSwitchClient controller_switch;
   std::weak_ptr<Owner> transport_owner;
   mutable std::mutex mutex;
 
@@ -155,7 +157,7 @@ struct RobotController final : manyforge::roboplan_backend::AdapterTransportCons
     next->io = std::make_shared<xarm::XArmIoStatesTransport>(
         *ros.node, driver_namespace, *clock, parts.owner, &ros);
     next->plugin = std::make_shared<xarm::XArmPluginControllers>(
-        *ros.node, driver_namespace, controller_manager, &ros);
+        *ros.node, driver_namespace, controller_switch, &ros);
     return next;
   }
   bool Validate(const std::shared_ptr<void> &staged) const override {
@@ -194,6 +196,17 @@ std::shared_ptr<Adapter> member_of(std::shared_ptr<RobotController> robot_contro
   return manyforge::content_identity::canonical_json(context.lane_row);
 }
 
+/// An I/O member's `anomaly_reactions` (its Deployment row, §11.6); none:
+/// every anomaly `record`.
+[[nodiscard]] manyforge::roboplan_backend::IoAnomalyReactions
+io_reactions(const manyforge::content_identity::CanonicalValue &lane_row) {
+  const auto *reactions =
+      lane_row.is_object() ? lane_row.find_object_member("anomaly_reactions") : nullptr;
+  return reactions == nullptr ? manyforge::roboplan_backend::IoAnomalyReactions{}
+                              : manyforge::roboplan_backend::io_anomaly_reactions_from_value(
+                                    *reactions);
+}
+
 std::shared_ptr<RobotController> make_robot_controller(const ComponentAdapterContext &context) {
   if (!context.node || !context.clock || !context.lane_adapter || !context.restart_driver)
     throw std::invalid_argument("an xArm robot controller runs on its ros2_control lane");
@@ -201,9 +214,13 @@ std::shared_ptr<RobotController> make_robot_controller(const ComponentAdapterCon
   robot_controller->clock = context.clock;
   robot_controller->transport_owner = context.ros_entity_owner;
   robot_controller->driver_namespace = context.ros_namespace + "/xarm";
-  robot_controller->controller_manager =
-      context.ros_namespace + "/" +
-      std::string(manyforge::roboplan_backend::kControllerManagerNodeName);
+  // The switch client of the connection's running controller manager: each
+  // start of the launch (a driver restart too) has its own manager name.
+  if (context.ros2_control)
+    robot_controller->controller_switch = [handle = std::weak_ptr(context.ros2_control)] {
+      const auto locked = handle.lock();
+      return locked ? locked->ControllerSwitchClient() : nullptr;
+    };
   robot_controller->settings = value_or_throw(xarm::load_xarm_vendor_settings(vendor_dir()));
   // The callbacks are used only while constructing the family entities. The
   // retirement handle does not retain the transport owner.
@@ -228,7 +245,7 @@ std::shared_ptr<RobotController> make_robot_controller(const ComponentAdapterCon
   robot_controller->parts = xarm::make_xarm_robot_controller(
       *context.node, *context.clock,
       xarm::XArmRobotControllerInputs{robot_controller->driver_namespace, context.address, robot_controller->settings,
-                              context.lane_adapter, context.restart_driver, context.io_updates,
+                              context.lane_adapter, context.restart_driver,
                               context.lifecycle_command_timeout,
                               context.ros2_control
                                   ? std::function<bool()>(
@@ -237,7 +254,27 @@ std::shared_ptr<RobotController> make_robot_controller(const ComponentAdapterCon
                                           return locked && locked->ControllerLaunchSettling();
                                         })
                                   : std::function<bool()>{},
-                              robot_controller->controller_manager},
+                              context.ros2_control
+                                  ? std::function<std::optional<core::ActionResult>(
+                                        core::ComponentAction, std::stop_token)>(
+                                        [handle = std::weak_ptr(context.ros2_control)](
+                                            const core::ComponentAction action,
+                                            const std::stop_token stop)
+                                            -> std::optional<core::ActionResult> {
+                                          const auto locked = handle.lock();
+                                          if (!locked) return std::nullopt;
+                                          if (auto refused = locked->AwaitControllerLoad(stop))
+                                            return manyforge::roboplan_backend::
+                                                ros2_control_action_result(action, *refused);
+                                          return std::nullopt;
+                                        })
+                                  : std::function<std::optional<core::ActionResult>(
+                                        core::ComponentAction, std::stop_token)>{},
+                              robot_controller->controller_switch,
+                              context.ros2_control ? std::function<bool()>([handle = std::weak_ptr(context.ros2_control)] {
+                                const auto locked = handle.lock();
+                                return locked && locked->ControllerLoadEnded();
+                              }) : std::function<bool()>{}},
       context.ros_entity_owner ? &ros_owner : nullptr);
   return robot_controller;
 }
@@ -286,6 +323,18 @@ std::shared_ptr<xarm::XArmArmAdapter> make_arm(const ComponentAdapterContext &co
                std::string(manyforge::roboplan_backend::kJointStateBroadcasterControllerName)}](
               std::function<void()> answered) {
             return plugin->Deactivate(controllers, std::move(answered));
+          },
+          // OD-619: the robot's re-arm action (a motion's TCP offset send,
+          // run to its end even after the motion's Stop).
+          [handle = std::weak_ptr(context.ros2_control)] {
+            const auto locked = handle.lock();
+            return locked && locked->RearmInFlight();
+          },
+          [handle = std::weak_ptr(context.ros2_control)](
+              const std::stop_token stop,
+              const std::chrono::steady_clock::time_point deadline) {
+            const auto locked = handle.lock();
+            return !locked || locked->AwaitRearmAction(stop, deadline);
           }});
 }
 
@@ -303,10 +352,13 @@ ComponentAdapters with_arm_hooks(std::shared_ptr<core::IComponentAdapter> compon
           const std::optional<std::chrono::steady_clock::time_point> deadline,
           const std::stop_token stop) -> core::Result<bool> {
         const auto adapter = weak.lock();
-        if (!adapter)
-          return core::Result<bool>::Err(
-              {"execution_rejected", "the robot's adapter has retired",
-               {{"reason", "tool_context_not_applied"}, {"effect", "not_started"}}});
+        if (!adapter) {
+          manyforge::link::ErrorDetailsKernelRefusalT details;
+          details.effect = manyforge::link::ErrorDetailsControllerCallEffect::not_started;
+          return core::Result<bool>::Err(core::MakeError(
+              core::error_codes::kExecutionRejected,
+              core::ErrorReason::tool_context_not_applied, std::move(details)));
+        }
         return adapter->ApplyToolContext(offset, payload, at_enable,
                                          xarm::XArmToolContextBound{deadline, stop});
       },
@@ -345,26 +397,40 @@ ComponentAdapters make_xarm(const ComponentAdapterContext &context) {
   auto robot_controller = std::static_pointer_cast<RobotController>(context.owner);
   auto &owner = *robot_controller->parts.owner;
   if (context.role == xarm::kXArmArmRole) {
+    if (!context.scheduler)
+      throw core::ProblemError("xarm_arm.scheduler", core::ProblemKind::missing);
     const auto arm = member_of(robot_controller, make_arm(context, *robot_controller));
     owner.AddMember({context.role, id, arm, {}, arm});
-    // Each `robot_states` report goes to the arm's readiness rule.
+    // Each `robot_states` report goes to the arm's readiness rule, on the
+    // host scheduler: the subscription's callback only posts the wake, so it
+    // takes no lock and never waits (OD-111, OD-499 (51) (g)). The run reads
+    // the latest report and holds the arm (which holds the transport).
+    const auto *const states = robot_controller->parts.robot_states.get();
+    auto report = context.scheduler->make_wake(
+        [adapter = arm.get(), states] { adapter->OnReport(states->observe()); },
+        core::SchedulerPriority::ControllerCommand);
     robot_controller->parts.robot_states->SetReportListener(
-        [weak = std::weak_ptr(arm)](const xarm::XArmObservedState &report) {
-          if (const auto adapter = weak.lock()) adapter->OnReport(report);
+        [scheduler = context.scheduler, report = std::move(report),
+         weak = std::weak_ptr<const void>(arm)](const xarm::XArmObservedState &) {
+          report->post(weak);
         });
     auto result = with_arm_hooks(arm, context, arm);
     if (context.ros_entity_owner) result.ros_transport_consumer = robot_controller;
     return result;
   }
   if (context.role == xarm::kXArmControllerIoRole || context.role == xarm::kXArmToolIoRole) {
-    if (!context.clock) throw std::invalid_argument("an xArm I/O member needs the host clock");
+    if (!context.clock || !context.scheduler)
+      throw core::ProblemError("xarm_io.clock_scheduler", core::ProblemKind::missing);
     auto row = value_or_throw(xarm::parse_xarm_io_row(row_json(context)));
     const auto io = member_of(
         robot_controller,
         std::make_shared<xarm::XArmIoComponent>(
             xarm::XArmIoComponentConfig{id, row.bank, std::move(row.signals),
                                         robot_controller->settings.io, context.lifecycle_command_timeout,
-                                        [] { std::this_thread::sleep_for(kXArmPollInterval); }},
+                                        [] { std::this_thread::sleep_for(kXArmPollInterval); },
+                                        io_reactions(context.lane_row), {},
+                                        context.scheduler, context.io_updates, context.io_anomalies,
+                                        context.io_anomaly_changed},
             robot_controller->parts.driver,
             [owner = robot_controller->parts.owner](const std::int64_t now_ns) {
               return owner->Usable(now_ns);
@@ -378,8 +444,19 @@ ComponentAdapters make_xarm(const ComponentAdapterContext &context) {
   throw std::invalid_argument("an xArm robot controller has no member role '" + context.role + "'");
 }
 
+/// The send period of an xArm I/O member's Mock stand-in (OD-494 (9)): one
+/// period of its I/O stream, as the real adapter declares it.
+std::int64_t xarm_io_send_period_ns(const manyforge::content_identity::CanonicalValue &lane_row) {
+  static_cast<void>(value_or_throw(
+      xarm::parse_xarm_io_row(manyforge::content_identity::canonical_json(lane_row))));
+  static_cast<void>(io_reactions(lane_row));
+  const auto settings = value_or_throw(xarm::load_xarm_vendor_settings(vendor_dir()));
+  return xarm::xarm_io_capabilities(settings.io).send_period_ns;
+}
+
 constexpr ComponentAdapterFamily kFamily{xarm::kXArmAdapterFamily, &make_xarm,
-                                         &xarm_contribution, nullptr, &xarm_controllers};
+                                         &xarm_contribution, nullptr, &xarm_controllers,
+                                         &xarm_io_send_period_ns};
 
 } // namespace
 

@@ -449,6 +449,17 @@ export function flattenProgramTree(root: ProgramTreeNode): FlatProgramNode[] {
   return flattenProgramForest([root]);
 }
 
+/** Text of a validation location: the node's display label (its instance id,
+ *  as the tree and inspector show it) with the path as tooltip; the path alone
+ *  when no node exists. */
+export function programLocationText(
+  location: { node_instance_id: string | null; path: string },
+): { text: string; title: string | undefined } {
+  return location.node_instance_id === null
+    ? { text: location.path, title: undefined }
+    : { text: location.node_instance_id, title: location.path };
+}
+
 export function flattenProgramForest(roots: ProgramTreeNode[]): FlatProgramNode[] {
   const result: FlatProgramNode[] = [];
   const visit = (

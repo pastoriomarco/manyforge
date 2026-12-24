@@ -19,11 +19,13 @@ import type {
   ProgramUnresolvedReference,
   AppliedProgramStatus,
   ManagerDiffProjection,
+  ManagerFault,
   ManagerGraphProjection,
   ManagerRuntimeProjection,
   ManagerSourceMetadata,
   ManagerStatusProjection,
 } from '../../types/api';
+import { parseTypedError } from './components';
 import type { JsonObject } from './shared';
 import { isApplicationStartId, isRequestKey, type ApplicationStartId } from '../applicationIdentity';
 import {
@@ -118,10 +120,11 @@ function parseManagerActiveProjection(
   path: string,
 ): ManagerActiveProjection {
   const record = objectAt(value, path);
-  // The Manager's per-component simulator rows are runner-only; the GUI ignores them.
+  // The Manager's per-component simulator rows are runner-only and its alarm
+  // resource inventory (OD-641) is Headless's; the GUI ignores both.
   allowedKeysAt(
     record,
-    ['canonical_empty', 'cell_graph', 'graph_revision', 'publication', 'retained_bundle_id'],
+    ['alarm_resources', 'canonical_empty', 'cell_graph', 'graph_revision', 'publication', 'retained_bundle_id'],
     ['component_simulator_dependencies'],
     path,
   );
@@ -420,19 +423,20 @@ export function parseManagerStatusProjection(
     );
   }
   const status = objectAt(record.status, 'managerStatus.status');
-  exactKeysAt(
+  allowedKeysAt(
     status,
     ['active', 'api_version', 'apply', 'cell_id', 'manager_ready', 'runtime'],
+    ['fault'],
     'managerStatus.status',
   );
   const apiVersion = stringAt(
     status.api_version,
     'managerStatus.status.api_version',
   );
-  if (apiVersion !== 'manyforge.manager_source.v2') {
+  if (apiVersion !== 'manyforge.manager_source.v3') {
     return fail(
       'managerStatus.status.api_version',
-      'manyforge.manager_source.v2',
+      'manyforge.manager_source.v3',
     );
   }
   return {
@@ -457,7 +461,23 @@ export function parseManagerStatusProjection(
         status.runtime,
         'managerStatus.status.runtime',
       ),
+      ...(status.fault === undefined
+        ? {}
+        : { fault: parseManagerFault(status.fault, 'managerStatus.status.fault') }),
     },
+  };
+}
+
+/**
+ * OD-529: the Manager's own fault, raised once (its operator alarm shows it):
+ * the typed error's canonical form (C19), its code and the limit's reason.
+ */
+function parseManagerFault(value: unknown, path: string): ManagerFault {
+  const record = objectAt(value, path);
+  exactKeysAt(record, ['code', 'details', 'producer', 'reason'], path);
+  return {
+    code: stringAt(record.code, path + '.code'),
+    reason: stringAt(record.reason, path + '.reason'),
   };
 }
 
@@ -1015,20 +1035,11 @@ export function parseManagerApplyStatus(value: unknown): ManagerApplyStatus {
     : (() => {
       const failureRecord = objectAt(record.failure, 'managerApplyStatus.failure');
       exactKeysAt(failureRecord, [
-        'cause_code', 'cause_details', 'code', 'effect_boundary',
-        'effect_disposition', 'message', 'phase', 'producer',
+        'effect_boundary', 'effect_disposition', 'error', 'phase',
       ], 'managerApplyStatus.failure');
-      const causeDetailsRecord = objectAt(
-        failureRecord.cause_details,
-        'managerApplyStatus.failure.cause_details',
-      );
-      const causeDetails: Record<string, string> = {};
-      for (const [key, item] of Object.entries(causeDetailsRecord)) {
-        if (typeof item !== 'string') {
-          return fail(`managerApplyStatus.failure.cause_details.${key}`, 'a string');
-        }
-        causeDetails[key] = item;
-      }
+      const error = parseTypedError(failureRecord.error, 'managerApplyStatus.failure.error');
+      boundedText(error.code, 'managerApplyStatus.failure.error.code', 128);
+      boundedText(error.producer, 'managerApplyStatus.failure.error.producer', 64);
       // `before_effect`: no configuration, runtime, component or Scene change;
       // a claim, a fence and closed readiness may still exist.
       const effectBoundary = stringAt(
@@ -1053,29 +1064,9 @@ export function parseManagerApplyStatus(value: unknown): ManagerApplyStatus {
         );
       }
       return {
-        code: boundedText(
-          failureRecord.code,
-          'managerApplyStatus.failure.code',
-          128,
-        ),
-        message: boundedText(
-          failureRecord.message,
-          'managerApplyStatus.failure.message',
-          1024,
-        ),
+        error,
         phase: failurePhase,
         effectDisposition: effectDisposition as ManagerApplyFailure['effectDisposition'],
-        causeCode: boundedText(
-          failureRecord.cause_code,
-          'managerApplyStatus.failure.cause_code',
-          128,
-        ),
-        causeDetails,
-        producer: boundedText(
-          failureRecord.producer,
-          'managerApplyStatus.failure.producer',
-          64,
-        ),
         effectBoundary: effectBoundary as ManagerApplyFailure['effectBoundary'],
       };
     })();
@@ -1259,8 +1250,8 @@ export function parsePreparedActivationInput(
       `${path}.node_environment_digest`),
     assistantMode: (() => {
       const mode = stringAt(record.assistant_mode, `${path}.assistant_mode`);
-      if (mode !== 'required' && mode !== 'optional' && mode !== 'forbidden') {
-        return fail(`${path}.assistant_mode`, 'required, optional, or forbidden');
+      if (mode !== 'required' && mode !== 'optional') {
+        return fail(`${path}.assistant_mode`, 'required or optional');
       }
       return mode;
     })(),

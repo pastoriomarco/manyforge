@@ -1,6 +1,7 @@
 #pragma once
 
 #include <manyforge_core/types/io_rule_stop_response.hpp>
+#include <manyforge_core/types/program_contract.hpp>
 #include <manyforge_deployment/prepared_activation_input.hpp>
 #include <span>
 
@@ -29,6 +30,14 @@ read_qualified_io_stop_stage_rows(
     const core::ControlBindingRevision &binding_revision,
     const core::ControlRouteId &route_id,
     std::span<const PreparedActivationArtifact> raw_artifacts);
+
+/// Read the exact motion target's desired route and its ordered controlled
+/// defaults. This check is available before the first Enable.
+[[nodiscard]] core::Result<core::DesiredMotionStopDefaultsDTO>
+read_desired_motion_stop_defaults(
+    const ProgramBinding &binding, const core::ProgramTargetReferenceDTO &target,
+    const RetainedBundle &bundle, const VerifiedRetainedModelMap &model_map,
+    const IVerifiedRetainedProductArtifactSource &artifact_source);
 
 /// Read-only stage IDs in the exact qualified retained binding/route order.
 /// This is declarative metadata, not current readiness or Stop permission.

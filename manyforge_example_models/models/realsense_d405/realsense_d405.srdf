@@ -1,0 +1,5 @@
+<?xml version="1.0"?>
+<!-- Intel RealSense D405 for ManyForge: no groups or states; the robot name
+     its URDF shares. -->
+<robot name="realsense_d405">
+</robot>

@@ -19,7 +19,7 @@ TEST(RuntimeReference, ARecoveryIdentityThatDoesNotMatchTheAppliedGraphRefusesTh
   CycleRig rig;
   rig.Post(1U, "start_run", CycleRig::StartMembers(), "k-start");
   rig.AnswerSelection();
-  rig.AnswerManager({{"read", Text("node_environment")}, {"value", CanonicalValue(Object{})}});
+  rig.AnswerManager(CycleRig::Environment());
   rig.AnswerManager({{"read", Text("run_readiness")},
                      {"value", CanonicalValue(Object{{"can_execute", CanonicalValue(true)}})}});
   Object targets = CycleRig::Targets(true);
@@ -36,8 +36,9 @@ TEST(RuntimeReference, ARecoveryIdentityThatDoesNotMatchTheAppliedGraphRefusesTh
   const Object frame = FrameOf(rig.owner);
   const auto &failure = Member(frame, "failure").as_object();
   EXPECT_EQ(Member(failure, "code"), Text("program_run_started_then_failed"));
-  EXPECT_EQ(Member(Member(failure, "details").as_object(), "cause_code"),
-            Text("program_run_recovery_fence_unavailable"));
+  // The start's refusal, typed, as the failure's cause (C18).
+  const auto &cause = Member(failure, "cause").as_object();
+  EXPECT_EQ(Member(cause, "code"), Text("program_run_recovery_fence_unavailable"));
 }
 
 }  // namespace

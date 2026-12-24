@@ -1389,6 +1389,7 @@ NODE_ENDED_OUTCOMES: Final = (
     "refused_by_priority",
     "signal_trip",
     "no_signal_trip",
+    "stopped_by_earlier_failure",
 )
 # Every value a node outcome key can hold.
 NODE_OUTCOME_VALUES: Final = (*NODE_ENDED_OUTCOMES, NODE_OUTCOME_NONE)
@@ -1405,6 +1406,51 @@ def is_node_outcome_key(key: str) -> bool:
 
 
 ACTIVE_TCP_NAMESPACE: Final = "active_tcp"
+# `io_anomaly.<component_id>.<anomaly>`: the I/O devices' anomaly counters,
+# system-owned and read-only.
+IO_ANOMALY_NAMESPACE: Final = "io_anomaly"
+# The counters (int64).
+IO_ANOMALY_COUNTERS: Final = (
+    "output_overwritten",
+    "wrong_io_seq_number",
+    "output_externally_set",
+)
+_IO_ANOMALY_KEY_RE: Final = re.compile(
+    rf"{IO_ANOMALY_NAMESPACE}\.([a-z][a-z0-9_.-]*)\.("
+    + "|".join(IO_ANOMALY_COUNTERS)
+    + ")"
+)
+_IO_ANOMALY_REFERENCE_RE: Final = re.compile(
+    r"(?<![A-Za-z0-9_.])key\." + _IO_ANOMALY_KEY_RE.pattern
+)
+
+
+def is_io_anomaly_key(key: str) -> bool:
+    return key.startswith(f"{IO_ANOMALY_NAMESPACE}.")
+
+
+def io_anomaly_key(component_id: str, name: str) -> str:
+    """The reserved key of one I/O device's anomaly counter."""
+
+    if name not in IO_ANOMALY_COUNTERS:
+        raise ValueError(f"{name!r} is not an I/O anomaly key name")
+    return f"{IO_ANOMALY_NAMESPACE}.{component_id}.{name}"
+
+
+def io_anomaly_declaration(component_id: str, name: str) -> BlackboardKeyDeclaration:
+    """Read-only, system-written (the engine mirrors the host's counters): an
+    int64 from 0 at each run start."""
+
+    return BlackboardKeyDeclaration(
+        key=io_anomaly_key(component_id, name),
+        type="int64",
+        access="read",
+        persistence="run",
+        fields=MappingProxyType({}),
+        description=(
+            f"Number of {name} anomalies of I/O device {component_id} since the run started"
+        ),
+    )
 
 
 def active_tcp_key(component_id: str, command_target_id: str) -> str:
@@ -1632,6 +1678,62 @@ def _declare_interrupt_state_keys(
     return dict(sorted(keys.items()))
 
 
+def _io_anomaly_references(value: Any) -> set[tuple[str, str]]:
+    """The (component id, name) pairs one unvalidated value names: an exact
+    ``io_anomaly.<id>.<name>`` string or a ``key.io_anomaly.<id>.<name>``
+    inside an expression."""
+
+    found: set[tuple[str, str]] = set()
+    pending = [value]
+    seen = 0
+    while pending and seen <= _MAX_TREE_NODES:
+        item = pending.pop()
+        seen += 1
+        if type(item) is dict:
+            pending.extend(item.values())
+        elif type(item) is list:
+            pending.extend(item)
+        elif type(item) is str:
+            exact = _IO_ANOMALY_KEY_RE.fullmatch(item)
+            if exact is not None:
+                found.add((exact.group(1), exact.group(2)))
+                continue
+            for match in _IO_ANOMALY_REFERENCE_RE.finditer(item):
+                found.add((match.group(1), match.group(2)))
+    return found
+
+
+def _declare_io_anomaly_keys(
+    keys: dict[str, BlackboardKeyDeclaration], roots: Iterable[Any], blackboard: Any
+) -> dict[str, BlackboardKeyDeclaration]:
+    """Add the read-only ``io_anomaly.<component_id>.<name>`` key every
+    parameter, value source or computed key's expression names (a tolerant
+    pre-scan like ``_declare_interrupt_state_keys``; the device is checked at
+    the Program x Deployment join, where both are known)."""
+
+    pairs: set[tuple[str, str]] = set()
+    pending = list(roots)
+    seen = 0
+    while pending and seen <= _MAX_TREE_NODES:
+        node = pending.pop()
+        seen += 1
+        if type(node) is not dict:
+            continue
+        pairs |= _io_anomaly_references([node.get("parameters"), node.get("value_sources")])
+        children = node.get("children")
+        if type(children) is list:
+            pending.extend(children)
+    rows = blackboard.get("keys") if type(blackboard) is dict else None
+    if type(rows) is list:
+        pairs |= _io_anomaly_references(
+            [row.get("expression") for row in rows if type(row) is dict]
+        )
+    for component_id, name in pairs:
+        declaration = io_anomaly_declaration(component_id, name)
+        keys[declaration.key] = declaration
+    return dict(sorted(keys.items()))
+
+
 def require_interrupt_state_rules(program: "Program", rule_ids: Iterable[str]) -> None:
     """The Program x Deployment join: every
     ``interrupt_state.<rule_id>`` the Program reads and every rule its
@@ -1749,6 +1851,7 @@ _RESERVED_NAMESPACES: Final = MappingProxyType(
         INTERRUPT_STATE_NAMESPACE: "interrupt rule state keys",
         MOTION_GROUP_STATE_NAMESPACE: "motion group state keys",
         ACTIVE_TCP_NAMESPACE: "active TCP keys",
+        IO_ANOMALY_NAMESPACE: "I/O anomaly keys",
     }
 )
 
@@ -2195,7 +2298,6 @@ _TOP_LEVEL_FIELDS: Final = frozenset(
         "program_revision",
         "program_profile",
         "catalog",
-        "compatibility",
         "viewer",
         "component_roles",
         "target_roles",
@@ -2206,6 +2308,7 @@ _TOP_LEVEL_FIELDS: Final = frozenset(
         "tree",
         "look_ahead_motions",
         "min_background_cycle_s",
+        "value_capacity",
     }
 )
 # The Program settings of format v5 (spec 420 §9.2): constant during a run,
@@ -2214,6 +2317,10 @@ LOOK_AHEAD_MOTIONS_DEFAULT: Final = 2
 LOOK_AHEAD_MOTIONS_MAXIMUM: Final = 5
 MIN_BACKGROUND_CYCLE_S_DEFAULT: Final = 0.01
 MIN_BACKGROUND_CYCLE_S_RANGE: Final = (0.001, 1.0)
+# value_capacity (OD-470 (c)): the engine's list range (program_values.hpp
+# kValueCapacityListItems*). Text has one fixed bound, no setting (OD-642):
+# a `text_bytes` member is refused as unknown.
+VALUE_CAPACITY_RANGES: Final = {"list_items": (1, 65536)}
 # Motion kinds whose end is their result: a trigger point is measured from
 # their start only (spec 420 §9.2).
 # Value writes (spec 410 §4.11): they declare `in_flow`, and the compiler
@@ -2283,27 +2390,10 @@ _DYNAMIC_SOURCE_FORBIDDEN_PARAMETERS: Final = frozenset(
         "mock_simulation",
         # The attach node's grasp-lost response is literal-only.
         "on_grasp_lost",
+        # An I/O write's anomaly reactions are literal-only.
+        "anomaly_reactions",
     }
 )
-
-
-def _validate_compatibility(value: Any, *, path: str) -> None:
-    row = _program_mapping(value, path=path)
-    _program_closed(
-        row,
-        required=frozenset(),
-        optional=frozenset({"assistant", "requires", "tags"}),
-        path=path,
-    )
-    if "assistant" in row and row["assistant"] not in {
-        "required",
-        "optional",
-        "forbidden",
-    }:
-        _program_error(f"{path}.assistant", "must be required, optional, or forbidden")
-    for field_name in ("requires", "tags"):
-        if field_name in row:
-            _canonical_identifier_list(row[field_name], path=f"{path}.{field_name}")
 
 
 def _validate_viewer(value: Any, *, path: str) -> None:
@@ -3698,57 +3788,70 @@ def _validate_catalog_blackboard_bindings(
             ):
                 # An optional output key that is not set: nothing is written.
                 continue
-            key = parameters.get(key_parameter)
-            if type(key) is not str:
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    "must be one literal declared blackboard key",
+            supplied = parameters.get(key_parameter)
+            keys = supplied.values() if direction == "write" and isinstance(supplied, Mapping) else (supplied,)
+            written: set[str] = set()
+            for key in keys:
+                if isinstance(key, str):
+                    if key in written:
+                        _program_error(f"{path}.parameters.{key_parameter}", "writes a key more than once")
+                    written.add(key)
+                if type(key) is not str:
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        "must be one literal declared blackboard key",
+                    )
+                declaration = context.blackboard_keys.get(key)
+                if declaration is None:
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        "does not name a declared blackboard key",
+                    )
+                if declaration.type not in value_types:
+                    expected = " or ".join(repr(item) for item in value_types)
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        f"declares type {declaration.type!r}, expected {expected}",
+                    )
+                if direction == "write" and is_node_outcome_key(key):
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        f"names system-owned node outcome key {key!r}, which only "
+                        "its motion node writes",
+                    )
+                if direction == "write" and is_interrupt_state_key(key):
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        f"names system-owned interrupt rule state key {key!r}, "
+                        "which only its rule publishes",
+                    )
+                if direction == "write" and is_io_anomaly_key(key):
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        f"names system-owned I/O anomaly key {key!r}, which only "
+                        "the I/O device's counters write",
+                    )
+                if direction == "write" and is_motion_group_state_key(key):
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        f"names system-owned motion group state key {key!r}, "
+                        "which only the Program runner writes",
+                    )
+                if direction == "write" and declaration.expression is not None:
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        f"names computed key {key!r}, which nodes cannot write",
+                    )
+                permitted = (
+                    declaration.access in {"read", "read_write"}
+                    if direction == "read"
+                    else declaration.access in {"write", "read_write"}
                 )
-            declaration = context.blackboard_keys.get(key)
-            if declaration is None:
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    "does not name a declared blackboard key",
-                )
-            if declaration.type not in value_types:
-                expected = " or ".join(repr(item) for item in value_types)
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    f"declares type {declaration.type!r}, expected {expected}",
-                )
-            if direction == "write" and is_node_outcome_key(key):
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    f"names system-owned node outcome key {key!r}, which only "
-                    "its motion node writes",
-                )
-            if direction == "write" and is_interrupt_state_key(key):
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    f"names system-owned interrupt rule state key {key!r}, "
-                    "which only its rule publishes",
-                )
-            if direction == "write" and is_motion_group_state_key(key):
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    f"names system-owned motion group state key {key!r}, "
-                    "which only the Program runner writes",
-                )
-            if direction == "write" and declaration.expression is not None:
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    f"names computed key {key!r}, which nodes cannot write",
-                )
-            permitted = (
-                declaration.access in {"read", "read_write"}
-                if direction == "read"
-                else declaration.access in {"write", "read_write"}
-            )
-            if not permitted:
-                _program_error(
-                    f"{path}.parameters.{key_parameter}",
-                    f"does not permit {direction} access",
-                )
+                if not permitted:
+                    _program_error(
+                        f"{path}.parameters.{key_parameter}",
+                        f"does not permit {direction} access",
+                    )
 
 
 def _validate_key_typed_parameters(
@@ -3932,6 +4035,11 @@ def _validate_node_value_sources(
     for key, segments in source_paths.items():
         entry_path = f"{path}.value_sources.{key}"
         catalog_parameter = by_id[segments[0]]
+        if entry.id == "data.exchange":
+            source = _program_mapping(value_sources[key], path=entry_path)
+            if (len(segments) != 2 or segments[0] != "inputs" or
+                    type(segments[1]) is not str or source.get("kind") != "blackboard_key"):
+                _program_error(entry_path, "only an input may come from a Blackboard key")
         if entry.id == "motion.set_tcp" and segments == ("tcp",):
             source = _program_mapping(value_sources[key], path=entry_path)
             source_type = _source_declared_type(source, path=entry_path, context=context)
@@ -4049,6 +4157,7 @@ def _validate_on_grasp_lost(
         is_node_outcome_key(key)
         or is_interrupt_state_key(key)
         or is_motion_group_state_key(key)
+        or is_io_anomaly_key(key)
     ):
         _program_error(
             key_field,
@@ -4172,6 +4281,15 @@ def _validate_node_cross_fields(
         if len(selected) != 1:
             _program_error(f"{path}.parameters", "requires exactly one carrier frame selector")
         _validate_on_grasp_lost(parameters, path=path, context=context)
+    if node_id == "scene.check_object" and type(parameters.get("succeed_when")) is list:
+        states = parameters["succeed_when"]
+        if len(states) != len(set(states)):
+            _program_error(f"{path}.parameters.succeed_when", "contains a state twice")
+        if ("target" in parameters or "target" in sourced) and "carried" not in states:
+            _program_error(
+                f"{path}.parameters.target",
+                "applies only when succeed_when includes carried",
+            )
     goal = parameters.get("goal")
     if node_id == "motion.move_to_joint_target" and type(goal) is list:
         joints = [item.get("joint_name") for item in goal if type(item) is dict]
@@ -4818,9 +4936,8 @@ def _validate_motion_triggers(
                 )
 
 
-def _validate_program_settings(root: Mapping[str, Any], *, source: str) -> None:
-    """``look_ahead_motions`` (int64, 0 to 5) and ``min_background_cycle_s``
-    (float64, 1 ms to 1 s), both optional (spec 420 §9.2)."""
+def validate_execution_settings(root: Mapping[str, Any], *, source: str) -> None:
+    """Validate the two optional Program-wide execution settings."""
 
     if "look_ahead_motions" in root:
         value = root["look_ahead_motions"]
@@ -4839,6 +4956,36 @@ def _validate_program_settings(root: Mapping[str, Any], *, source: str) -> None:
                 f"{source}.min_background_cycle_s",
                 f"must be from {low:g} to {high:g} seconds",
             )
+
+
+def omit_default_execution_settings(root: dict[str, Any]) -> None:
+    """Omit authored execution settings equal to their defaults (OD-578)."""
+    count = root.get("look_ahead_motions")
+    if type(count) is int and count == LOOK_AHEAD_MOTIONS_DEFAULT:
+        root.pop("look_ahead_motions")
+    cycle = root.get("min_background_cycle_s")
+    if type(cycle) in (int, float) and cycle == MIN_BACKGROUND_CYCLE_S_DEFAULT:
+        root.pop("min_background_cycle_s")
+
+
+def _validate_program_settings(root: Mapping[str, Any], *, source: str) -> None:
+    validate_execution_settings(root, source=source)
+    if "value_capacity" in root:
+        setting = _program_mapping(root["value_capacity"], path=f"{source}.value_capacity")
+        _program_closed(
+            setting,
+            required=frozenset(),
+            optional=frozenset(VALUE_CAPACITY_RANGES),
+            path=f"{source}.value_capacity",
+        )
+        for name, (low, high) in VALUE_CAPACITY_RANGES.items():
+            if name in setting:
+                value = setting[name]
+                if type(value) is not int or not low <= value <= high:
+                    _program_error(
+                        f"{source}.value_capacity.{name}",
+                        f"must be an integer from {low} to {high}",
+                    )
 
 
 def program_value_declarations(
@@ -4889,7 +5036,8 @@ def program_value_declarations(
         keys = _declare_active_tcp_selector_keys(keys, roots)
     keys = _declare_node_outcome_keys(keys, roots)
     keys = _declare_motion_group_state_keys(keys, roots)
-    return parameters, _declare_interrupt_state_keys(keys, roots, root.get("blackboard"))
+    keys = _declare_interrupt_state_keys(keys, roots, root.get("blackboard"))
+    return parameters, _declare_io_anomaly_keys(keys, roots, root.get("blackboard"))
 
 
 def check_draft_formulas(
@@ -5075,8 +5223,6 @@ def _validate_program_document(
             "does not select a compatible active v4 catalog version (same "
             f"major, minor not above {catalog.content_version})",
         )
-    if "compatibility" in root:
-        _validate_compatibility(root["compatibility"], path=f"{source}.compatibility")
     _validate_program_settings(root, source=source)
     component_roles = (
         {} if direct_references else _validate_component_roles(
@@ -5129,6 +5275,9 @@ def _validate_program_document(
     blackboard_keys = _declare_interrupt_state_keys(
         blackboard_keys, [root.get("tree")], root.get("blackboard")
     )
+    blackboard_keys = _declare_io_anomaly_keys(
+        blackboard_keys, [root.get("tree")], root.get("blackboard")
+    )
     expressions = ExpressionEnvironment.from_declarations(parameters, blackboard_keys)
     computed_keys = _check_computed_keys(
         blackboard_keys, expressions, path=f"{source}.blackboard.keys"
@@ -5176,6 +5325,7 @@ def _validate_program_document(
                 )
     normalized_root = deepcopy(root)
     normalized_root["tree"] = tree.to_dict()
+    omit_default_execution_settings(normalized_root)
     if execution_group_ids:
         normalized_root["execution_groups"] = {name: {} for name in execution_group_ids}
     else:
@@ -5547,6 +5697,7 @@ __all__ = [
     "program_value_declarations",
     "INTERRUPT_MOTION_NODE_IDS",
     "ACTIVE_TCP_NAMESPACE",
+    "IO_ANOMALY_NAMESPACE",
     "active_tcp_key",
     "parse_active_tcp_key",
     "is_active_tcp_key",
@@ -5554,6 +5705,9 @@ __all__ = [
     "INTERRUPT_STATE_VALUES",
     "CHANGED_OUTSIDE_SUFFIX",
     "interrupt_state_declaration",
+    "io_anomaly_declaration",
+    "io_anomaly_key",
+    "is_io_anomaly_key",
     "require_interrupt_state_rules",
     "require_interrupt_key_initials",
     "require_global_rule_keys",

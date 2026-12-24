@@ -1,0 +1,138 @@
+diff --git a/roboplan_cartesian_planning/src/cartesian_path_planner.cpp b/roboplan_cartesian_planning/src/cartesian_path_planner.cpp
+index 456a936..ae294df 100644
+--- a/roboplan_cartesian_planning/src/cartesian_path_planner.cpp
++++ b/roboplan_cartesian_planning/src/cartesian_path_planner.cpp
+@@ -600,10 +600,11 @@ CartesianPathPlanner::timeBounded(const ResolvedPath& resolved) const {
+     // Joint path derivatives q' and q'' with respect to the path parameter at each sample of the
+     // run, by finite differences in the tangent space. Inside the run these are the three-point
+     // formulas for uneven spacing. The run's ends reuse the neighboring q'' and extrapolate q'.
+-    std::vector<Eigen::VectorXd> steps(count - 1);
++    std::vector<Eigen::VectorXd> full_steps(count - 1), steps(count - 1);
+     std::vector<double> spacing(count - 1);
+     for (size_t j = 0; j + 1 < count; ++j) {
+-      steps.at(j) = scene_->difference(samples.at(first + j), samples.at(first + j + 1))(v_indices);
++      full_steps.at(j) = scene_->difference(samples.at(first + j), samples.at(first + j + 1));
++      steps.at(j) = full_steps.at(j)(v_indices);
+       spacing.at(j) = s.at(first + j + 1) - s.at(first + j);
+     }
+     std::vector<Eigen::VectorXd> dq(count), ddq(count, Eigen::VectorXd::Zero(v_indices.size()));
+@@ -622,6 +623,20 @@ CartesianPathPlanner::timeBounded(const ResolvedPath& resolved) const {
+     dq.front() = steps.front() / spacing.front() - 0.5 * spacing.front() * ddq.front();
+     dq.back() = steps.back() / spacing.back() + 0.5 * spacing.back() * ddq.back();
+ 
++    // Between two samples the joints follow the cubic Hermite curve through both samples with the
++    // slopes q' above, in the tangent space at the span's first sample. With these slopes its q''
++    // runs linearly from 2 q''_j - q''_(j+1) to 2 q''_(j+1) - q''_j, and its q' differs from the
++    // linear blend of the two slopes by at most 3/8 of the span length times the change of q''.
++    // These are the largest |q'| and |q''| anywhere on each span.
++    std::vector<Eigen::ArrayXd> span_d1(count - 1), span_d2(count - 1);
++    for (size_t j = 0; j + 1 < count; ++j) {
++      const Eigen::VectorXd change = ddq.at(j + 1) - ddq.at(j);
++      span_d1.at(j) = dq.at(j).cwiseAbs().cwiseMax(dq.at(j + 1).cwiseAbs()).array() +
++                      0.375 * spacing.at(j) * change.cwiseAbs().array();
++      span_d2.at(j) =
++          (ddq.at(j) - change).cwiseAbs().cwiseMax((ddq.at(j + 1) + change).cwiseAbs()).array();
++    }
++
+     // The commanded Cartesian maxima, as rates of the path parameter, for the fastest-moving frame.
+     double linear_rate = 0.0;
+     double angular_rate = 0.0;
+@@ -680,18 +695,14 @@ CartesianPathPlanner::timeBounded(const ResolvedPath& resolved) const {
+     // The fastest allowed path speed and acceleration at each sample. Along the path, the joint
+     // velocity is q' * s_dot and the joint acceleration is q' * s_ddot + q'' * s_dot^2. The speed
+     // is capped so that the q'' term takes at most half of each joint's acceleration limit, and the
+-    // path acceleration gets the rest. Each sample takes the larger derivatives of itself and its
+-    // neighbors, so the limits also hold between samples.
++    // path acceleration gets the rest. Each sample takes the larger derivatives of the spans on
++    // both sides of it, so the limits also hold between samples.
+     std::vector<double> speeds(count), accelerations(count);
+     for (size_t j = 0; j < count; ++j) {
+       const size_t before = j > 0 ? j - 1 : j;
+-      const size_t after = j + 1 < count ? j + 1 : j;
+-      const Eigen::ArrayXd d1 =
+-          dq.at(before).cwiseAbs().cwiseMax(dq.at(j).cwiseAbs()).cwiseMax(dq.at(after).cwiseAbs());
+-      const Eigen::ArrayXd d2 = ddq.at(before)
+-                                    .cwiseAbs()
+-                                    .cwiseMax(ddq.at(j).cwiseAbs())
+-                                    .cwiseMax(ddq.at(after).cwiseAbs());
++      const size_t after = j + 1 < count ? j : j - 1;
++      const Eigen::ArrayXd d1 = span_d1.at(before).max(span_d1.at(after));
++      const Eigen::ArrayXd d2 = span_d2.at(before).max(span_d2.at(after));
+       // The tool's lateral acceleration on curves is held the same way, against the linear limit.
+       speeds.at(j) = std::min(
+           {speed, (v_max.array() / d1).minCoeff(), (0.5 * a_max.array() / d2).sqrt().minCoeff(),
+@@ -742,10 +753,17 @@ CartesianPathPlanner::timeBounded(const ResolvedPath& resolved) const {
+       const double path_speed = speeds.at(j) + path_acceleration * tau;
+       const double u =
+           std::clamp((speeds.at(j) * tau + 0.5 * path_acceleration * tau * tau) / h, 0.0, 1.0);
++      // The position and both derivatives come from the span's one Hermite curve, so that a
++      // controller interpolating the emitted points finds a motion that matches its velocities.
++      const double v = 1.0 - u;
++      Eigen::VectorXd offset = u * full_steps.at(j);
++      offset(v_indices) =
++          u * u * (3.0 - 2.0 * u) * steps.at(j) + h * u * v * (v * dq.at(j) - u * dq.at(j + 1));
+       const Eigen::VectorXd q =
+-          scene_->interpolate(samples.at(first + j), samples.at(first + j + 1), u);
+-      const Eigen::VectorXd d1 = (1.0 - u) * dq.at(j) + u * dq.at(j + 1);
+-      const Eigen::VectorXd d2 = (1.0 - u) * ddq.at(j) + u * ddq.at(j + 1);
++          u < 1.0 ? scene_->integrate(samples.at(first + j), offset) : samples.at(first + j + 1);
++      const Eigen::VectorXd d1 = 6.0 * u * v / h * steps.at(j) + v * (1.0 - 3.0 * u) * dq.at(j) +
++                                 u * (3.0 * u - 2.0) * dq.at(j + 1);
++      const Eigen::VectorXd d2 = (2.0 - 3.0 * u) * ddq.at(j) + (3.0 * u - 1.0) * ddq.at(j + 1);
+       trajectory.times.push_back(time);
+       trajectory.positions.push_back(q(joint_group_info_.q_indices));
+       trajectory.velocities.push_back(d1 * path_speed);
+diff --git a/roboplan_cartesian_planning/test/test_cartesian_path_planner.cpp b/roboplan_cartesian_planning/test/test_cartesian_path_planner.cpp
+index 335bc3e..452fd00 100644
+--- a/roboplan_cartesian_planning/test/test_cartesian_path_planner.cpp
++++ b/roboplan_cartesian_planning/test/test_cartesian_path_planner.cpp
+@@ -582,6 +582,49 @@ TEST_F(CartesianPlannerTest, BoundedModeSlowsOnlyOnCurves) {
+   EXPECT_NEAR(peak_speed, options.max_linear_speed, 0.002);
+ }
+ 
++// The emitted positions, velocities and accelerations describe one motion: at the constant cruise
++// speed, a controller that interpolates them with quintic polynomials sees almost no joint jerk.
++// Positions that disagree with the velocities by only 1e-5 rad already give hundreds of rad/s^3.
++TEST_F(CartesianPlannerTest, BoundedModePositionsMatchTheirDerivatives) {
++  JointConfiguration q_start;
++  q_start.positions = scene_->getCurrentJointPositions();
++  q_start.positions.head(6) << 0.0, -1.5708, 1.5708, -1.5708, -1.5708, 0.0;
++  scene_->setJointPositions(q_start.positions);
++
++  CartesianPlannerOptions options;
++  options.group_name = kGroup;
++  options.speed_mode = CartesianSpeedMode::Bounded;
++  CartesianPathPlanner planner(scene_, options);
++  const auto result = planner.plan(makeLinePath(q_start.positions, 2, 0.15), q_start);
++  ASSERT_TRUE(result.has_value()) << result.error();
++
++  // Leave out the ramps: the tool's acceleration steps where they start and end.
++  const double ramp = options.max_linear_speed / options.max_linear_acceleration + 0.05;
++  double peak_jerk = 0.0;
++  size_t checked = 0;
++  for (size_t i = 0; i + 1 < result->times.size(); ++i) {
++    if (result->times.at(i) < ramp || result->times.at(i + 1) > result->times.back() - ramp) {
++      continue;
++    }
++    const double span = result->times.at(i + 1) - result->times.at(i);
++    const Eigen::ArrayXd delta = (result->positions.at(i + 1) - result->positions.at(i)).array();
++    const Eigen::ArrayXd v0 = span * result->velocities.at(i).array();
++    const Eigen::ArrayXd v1 = span * result->velocities.at(i + 1).array();
++    const Eigen::ArrayXd a0 = span * span * result->accelerations.at(i).array();
++    const Eigen::ArrayXd a1 = span * span * result->accelerations.at(i + 1).array();
++    for (const double r : {0.0, 0.5, 1.0}) {
++      const Eigen::ArrayXd jerk =
++          (60.0 * delta - 36.0 * v0 - 24.0 * v1 - 9.0 * a0 + 3.0 * a1) +
++          r * (-360.0 * delta + 192.0 * v0 + 168.0 * v1 + 36.0 * a0 - 24.0 * a1) +
++          r * r * (360.0 * delta - 180.0 * v0 - 180.0 * v1 - 30.0 * a0 + 30.0 * a1);
++      peak_jerk = std::max(peak_jerk, jerk.abs().maxCoeff() / (span * span * span));
++    }
++    ++checked;
++  }
++  EXPECT_GT(checked, 50u);
++  EXPECT_LT(peak_jerk, 20.0);
++}
++
+ TEST_F(CartesianPlannerTest, PeakLimitRatiosSkipUnlimitedJoints) {
+   // Without the YAML config the URDF provides no acceleration limits.
+   const auto model_prefix = example_models::get_package_models_dir();

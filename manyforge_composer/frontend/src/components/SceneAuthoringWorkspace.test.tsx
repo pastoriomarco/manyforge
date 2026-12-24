@@ -88,7 +88,7 @@ describe('unavailable live Scene facts', () => {
       new URL('./SceneAuthoringWorkspace.tsx', import.meta.url),
       'utf8',
     );
-    const objectPanelStart = workspace.indexOf('const liveObjectPanel = objects.length === 0 ? undefined');
+    const objectPanelStart = workspace.indexOf('const liveObjectPanel = useMemo(() => objects.length === 0 ? undefined');
     const viewerSurfaceStart = workspace.indexOf('const viewerSurface = (', objectPanelStart);
     const objectPanel = workspace.slice(objectPanelStart, viewerSurfaceStart);
     const editorSurfaceStart = workspace.indexOf('const editorSurface = (', viewerSurfaceStart);

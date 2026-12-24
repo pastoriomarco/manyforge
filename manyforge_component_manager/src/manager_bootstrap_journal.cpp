@@ -2,10 +2,11 @@
 
 #include "embedded_manager_bootstrap_journal_schema.hpp"
 #include "sqlite_store_startup_internal.hpp"
+#include <manyforge_core/types/projection_common.hpp>
 #include <manyforge_persistence/sqlite_read_only_preflight.hpp>
 #include <manyforge_persistence/sqlite_record_writer.hpp>
+#include <manyforge_content_identity/content_identity.hpp>
 
-#include <openssl/evp.h>
 #include <sqlite3.h>
 
 #if SQLITE_VERSION_NUMBER < 3037000
@@ -17,12 +18,10 @@
 #endif
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <limits>
 #include <map>
 #include <mutex>
-#include <span>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -47,8 +46,8 @@ using manyforge::core::RuntimeUnitId;
 using manyforge::core::SceneId;
 using manyforge::core::SceneRevision;
 
-constexpr std::string_view kDigestPrefix =
-    "manyforge.component-manager-bootstrap-journal.v1";
+constexpr std::string_view kDigestApiVersion =
+    "manyforge.component-manager-bootstrap-journal.v2";
 constexpr int kBusyTimeoutMilliseconds = 10000;
 constexpr std::int64_t kWalCheckpointTargetBytes =
     16LL * 1024LL * 1024LL;
@@ -57,32 +56,35 @@ constexpr std::int64_t kExpectedSchemaObjectCardinality = 12;
 [[noreturn]] void ThrowSqlite(
     sqlite3* database,
     const int result,
-    const std::string_view context) {
+    const std::string_view operation) {
   const std::string detail =
       database == nullptr ? sqlite3_errstr(result) : sqlite3_errmsg(database);
   if (result == SQLITE_FULL || result == SQLITE_TOOBIG) {
     throw ManagerBootstrapJournalLimitError(
-        std::string(context) + ": SQLite storage ceiling exhausted: " +
+        std::string(operation), core::ProblemKind::too_large, std::nullopt,
         detail);
   }
   if (result == SQLITE_BUSY || result == SQLITE_LOCKED) {
     throw ManagerBootstrapJournalBusyError(
-        std::string(context) + ": " + detail);
+        std::string(operation), core::ProblemKind::not_allowed, std::nullopt,
+        detail);
   }
   if (result == SQLITE_CONSTRAINT) {
     throw ManagerBootstrapJournalConflictError(
-        std::string(context) + ": " + detail);
+        std::string(operation), core::ProblemKind::mismatch, std::nullopt,
+        detail);
   }
   throw ManagerBootstrapJournalError(
-      std::string(context) + ": " + detail);
+      std::string(operation), core::ProblemKind::integrity_failed,
+      std::nullopt, detail);
 }
 
 void Check(
     sqlite3* database,
     const int result,
-    const std::string_view context) {
+    const std::string_view operation) {
   if (result != SQLITE_OK && result != SQLITE_DONE && result != SQLITE_ROW) {
-    ThrowSqlite(database, result, context);
+    ThrowSqlite(database, result, operation);
   }
 }
 
@@ -95,15 +97,20 @@ void Exec(sqlite3* database, const std::string_view sql) {
         error == nullptr ? sqlite3_errmsg(database) : error;
     sqlite3_free(error);
     if (result == SQLITE_FULL || result == SQLITE_TOOBIG) {
-      throw ManagerBootstrapJournalLimitError(detail);
+      throw ManagerBootstrapJournalLimitError(
+          "sqlite.exec", core::ProblemKind::too_large, std::nullopt, detail);
     }
     if (result == SQLITE_BUSY || result == SQLITE_LOCKED) {
-      throw ManagerBootstrapJournalBusyError(detail);
+      throw ManagerBootstrapJournalBusyError(
+          "sqlite.exec", core::ProblemKind::not_allowed, std::nullopt, detail);
     }
     if (result == SQLITE_CONSTRAINT) {
-      throw ManagerBootstrapJournalConflictError(detail);
+      throw ManagerBootstrapJournalConflictError(
+          "sqlite.exec", core::ProblemKind::mismatch, std::nullopt, detail);
     }
-    throw ManagerBootstrapJournalError(detail);
+    throw ManagerBootstrapJournalError(
+        "sqlite.exec", core::ProblemKind::integrity_failed, std::nullopt,
+        detail);
   }
 }
 
@@ -115,7 +122,7 @@ class Statement final {
         database_,
         sqlite3_prepare_v2(
             database_, std::string(sql).c_str(), -1, &statement_, nullptr),
-        "prepare SQLite statement");
+        "sqlite.prepare");
   }
 
   ~Statement() {
@@ -136,14 +143,14 @@ class Statement final {
             value.data(),
             static_cast<int>(value.size()),
             SQLITE_TRANSIENT),
-        "bind SQLite text");
+        "sqlite.bind");
   }
 
   void Bind(const int index, const std::int64_t value) {
     Check(
         database_,
         sqlite3_bind_int64(statement_, index, value),
-        "bind SQLite integer");
+        "sqlite.bind");
   }
 
   [[nodiscard]] bool Step() {
@@ -154,18 +161,16 @@ class Statement final {
     if (result == SQLITE_DONE) {
       return false;
     }
-    ThrowSqlite(database_, result, "step SQLite statement");
+    ThrowSqlite(database_, result, "sqlite.step");
   }
 
   [[nodiscard]] std::string Text(const int column) const {
     if (sqlite3_column_type(statement_, column) != SQLITE_TEXT) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "stored bootstrap-journal text column has an invalid SQLite type");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.column", core::ProblemKind::wrong_type);
     }
     const auto* text = sqlite3_column_text(statement_, column);
     if (text == nullptr) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "stored bootstrap-journal text column is null");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.column", core::ProblemKind::missing);
     }
     return {
         reinterpret_cast<const char*>(text),
@@ -175,9 +180,7 @@ class Statement final {
 
   [[nodiscard]] std::int64_t Integer(const int column) const {
     if (sqlite3_column_type(statement_, column) != SQLITE_INTEGER) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "stored bootstrap-journal integer column has an invalid SQLite "
-          "type");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.column", core::ProblemKind::wrong_type);
     }
     return sqlite3_column_int64(statement_, column);
   }
@@ -216,13 +219,11 @@ class Transaction final {
 std::int64_t ScalarInteger(sqlite3* database, const std::string_view sql) {
   Statement statement(database, sql);
   if (!statement.Step()) {
-    throw ManagerBootstrapJournalIntegrityError(
-        "SQLite scalar row is missing");
+    throw ManagerBootstrapJournalIntegrityError("sqlite", core::ProblemKind::missing);
   }
   const auto result = statement.Integer(0);
   if (statement.Step()) {
-    throw ManagerBootstrapJournalIntegrityError(
-        "SQLite scalar query returned multiple rows");
+    throw ManagerBootstrapJournalIntegrityError("sqlite", core::ProblemKind::cardinality);
   }
   return result;
 }
@@ -254,9 +255,7 @@ SchemaObjects ReadSchemaObjects(sqlite3* database) {
   while (statement.Step()) {
     ++count;
     if (count > kExpectedSchemaObjectCardinality) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "bootstrap-journal schema object cardinality exceeds the "
-          "versioned artifact");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.schema", core::ProblemKind::cardinality);
     }
     objects.emplace(
         std::make_pair(statement.Text(0), statement.Text(1)),
@@ -281,15 +280,15 @@ const SchemaObjects& ExpectedSchemaObjects() {
         sqlite3_close(database);
       }
       throw ManagerBootstrapJournalError(
-          "open in-memory bootstrap schema validator: " + detail);
+          "database_path", core::ProblemKind::integrity_failed, std::nullopt,
+          detail);
     }
     try {
       Exec(database, detail::kEmbeddedManagerBootstrapJournalSchema);
       auto objects = ReadSchemaObjects(database);
       if (objects.size() !=
           static_cast<std::size_t>(kExpectedSchemaObjectCardinality)) {
-        throw ManagerBootstrapJournalError(
-            "embedded bootstrap schema object cardinality is invalid");
+        throw ManagerBootstrapJournalError("sqlite.schema", core::ProblemKind::cardinality);
       }
       sqlite3_close(database);
       return objects;
@@ -310,29 +309,15 @@ void ValidateBoundedIdentity(
         const auto byte = static_cast<unsigned char>(character);
         return byte < 0x21U || byte > 0x7EU;
       })) {
-    throw std::invalid_argument(
-        std::string(label) +
-        " must be a bounded non-empty printable ASCII identity");
+    throw core::ProblemError(std::string(label), core::ProblemKind::invalid_identifier);
   }
-}
-
-bool IsSha256Digest(const std::string_view value) {
-  return value.size() == 71U && value.starts_with("sha256:") &&
-      std::all_of(
-             value.begin() + 7,
-             value.end(),
-             [](const char character) {
-               return (character >= '0' && character <= '9') ||
-                   (character >= 'a' && character <= 'f');
-             });
 }
 
 void ValidateDigest(
     const std::string_view value,
     const std::string_view label) {
-  if (!IsSha256Digest(value)) {
-    throw std::invalid_argument(
-        std::string(label) + " must be a lowercase sha256 digest");
+  if (!core::IsExactLowercaseSha256Digest(value)) {
+    throw core::ProblemError(std::string(label), core::ProblemKind::invalid_value);
   }
 }
 
@@ -343,131 +328,38 @@ std::int64_t CheckedSigned(
       value >
           static_cast<std::uint64_t>(
               std::numeric_limits<std::int64_t>::max())) {
-    throw std::invalid_argument(
-        std::string(label) +
-        " must fit the positive signed SQLite int64 range");
+    throw core::ProblemError(std::string(label), core::ProblemKind::out_of_range);
   }
   return static_cast<std::int64_t>(value);
 }
 
-std::string Hex(const std::span<const unsigned char> bytes) {
-  constexpr std::array<char, 16> kHex{
-      '0', '1', '2', '3', '4', '5', '6', '7',
-      '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-  };
-  std::string result;
-  result.reserve(bytes.size() * 2U);
-  for (const auto byte : bytes) {
-    result.push_back(kHex[byte >> 4U]);
-    result.push_back(kHex[byte & 0x0FU]);
-  }
-  return result;
-}
+using content_identity::CanonicalValue;
+using content_identity::nonnegative_int64_value;
 
-std::string RawDigest(const std::span<const std::byte> bytes) {
-  std::array<unsigned char, EVP_MAX_MD_SIZE> output{};
-  unsigned int output_length = 0;
-  auto* context = EVP_MD_CTX_new();
-  if (context == nullptr) {
-    throw ManagerBootstrapJournalIntegrityError(
-        "cannot allocate SHA-256 context");
-  }
-  const auto release = [&]() { EVP_MD_CTX_free(context); };
-  if (EVP_DigestInit_ex(context, EVP_sha256(), nullptr) != 1 ||
-      EVP_DigestUpdate(context, bytes.data(), bytes.size()) != 1 ||
-      EVP_DigestFinal_ex(context, output.data(), &output_length) != 1) {
-    release();
-    throw ManagerBootstrapJournalIntegrityError(
-        "SHA-256 computation failed");
-  }
-  release();
-  return "sha256:" +
-      Hex(std::span<const unsigned char>(output.data(), output_length));
-}
-
-std::string RawDigest(const std::string_view value) {
-  return RawDigest(
-      std::span<const std::byte>(
-          reinterpret_cast<const std::byte*>(value.data()), value.size()));
-}
-
-std::string JsonString(const std::string_view value) {
-  std::string result{"\""};
-  result.reserve(value.size() + 2U);
-  for (const char character : value) {
-    if (character == '"' || character == '\\') {
-      result.push_back('\\');
-    }
-    result.push_back(character);
-  }
-  result.push_back('"');
-  return result;
-}
-
-using JsonField = std::pair<std::string, std::string>;
-
-std::string JsonObject(std::vector<JsonField> fields) {
-  std::sort(
-      fields.begin(),
-      fields.end(),
-      [](const auto& lhs, const auto& rhs) {
-        return lhs.first < rhs.first;
-      });
-  std::string result{"{"};
-  for (std::size_t index = 0; index < fields.size(); ++index) {
-    if (index != 0U) {
-      result.push_back(',');
-    }
-    result += JsonString(fields[index].first);
-    result.push_back(':');
-    result += fields[index].second;
-  }
-  result.push_back('}');
-  return result;
-}
-
-JsonField StringField(std::string name, const std::string_view value) {
-  return {std::move(name), JsonString(value)};
-}
-
-JsonField IntegerField(std::string name, const std::int64_t value) {
-  return {std::move(name), std::to_string(value)};
+CanonicalValue Text(const std::string_view value) {
+  return CanonicalValue(std::string(value));
 }
 
 std::string SemanticDigest(
     const std::string_view domain,
-    const std::string_view canonical_payload) {
-  std::string preimage;
-  preimage.reserve(
-      kDigestPrefix.size() + domain.size() + canonical_payload.size() + 2U);
-  preimage.append(kDigestPrefix);
-  preimage.push_back('\0');
-  preimage.append(domain);
-  preimage.push_back('\0');
-  preimage.append(canonical_payload);
-  return RawDigest(preimage);
+    const CanonicalValue& payload) {
+  return content_identity::framed_sha256(domain, kDigestApiVersion, payload);
 }
 
-std::string NativeBindingsProjection(
+CanonicalValue NativeBindingsProjection(
     const std::vector<ProjectionExecutionHostBindingDTO>& bindings) {
-  std::string result{"["};
-  for (std::size_t index = 0U; index < bindings.size(); ++index) {
-    if (index != 0U) {
-      result.push_back(',');
-    }
-    const auto& binding = bindings[index];
-    result += JsonObject({
-        StringField(
-            "provider_binding_id", binding.provider_binding_id.value()),
-        StringField(
-            "provider_binding_revision",
-            binding.provider_binding_revision.value()),
-        StringField("runtime_epoch", binding.runtime_epoch.value()),
-        StringField("runtime_unit_id", binding.runtime_unit_id.value()),
+  CanonicalValue::Array result;
+  result.reserve(bindings.size());
+  for (const auto& binding : bindings) {
+    result.emplace_back(CanonicalValue::Object{
+        {"provider_binding_id", Text(binding.provider_binding_id.value())},
+        {"provider_binding_revision",
+         Text(binding.provider_binding_revision.value())},
+        {"runtime_epoch", Text(binding.runtime_epoch.value())},
+        {"runtime_unit_id", Text(binding.runtime_unit_id.value())},
     });
   }
-  result.push_back(']');
-  return result;
+  return CanonicalValue(std::move(result));
 }
 
 struct EncodedIntent final {
@@ -478,8 +370,7 @@ struct EncodedIntent final {
 
 EncodedIntent EncodeIntent(const ManagerBootstrapIntentDTO& intent) {
   if (!intent.valid()) {
-    throw std::invalid_argument(
-        "manager bootstrap intent is structurally invalid");
+    throw core::ProblemError("bootstrap_intent", core::ProblemKind::invalid_value);
   }
   ValidateBoundedIdentity(intent.bootstrap_id.value(), "bootstrap_id");
   ValidateBoundedIdentity(intent.cell_id.value(), "cell_id");
@@ -501,24 +392,20 @@ EncodedIntent EncodeIntent(const ManagerBootstrapIntentDTO& intent) {
   }
   const auto generation =
       CheckedSigned(intent.bootstrap_generation.value(), "bootstrap_generation");
-  const auto bindings_projection =
-      NativeBindingsProjection(intent.execution_host_bindings);
-  const auto bindings_digest =
-      SemanticDigest("execution-host-binding-set", bindings_projection);
-  const auto intent_digest = SemanticDigest(
+  auto bindings_digest = SemanticDigest(
+      "execution-host-binding-set",
+      NativeBindingsProjection(intent.execution_host_bindings));
+  auto intent_digest = SemanticDigest(
       "bootstrap-intent",
-      JsonObject({
-          StringField("bootstrap_id", intent.bootstrap_id.value()),
-          IntegerField("bootstrap_generation", generation),
-          StringField(
-              "canonical_empty_graph_revision",
-              intent.canonical_empty_graph_revision.value()),
-          StringField(
-              "canonical_empty_retained_bundle_id",
-              intent.canonical_empty_retained_bundle_id.value()),
-          StringField("cell_id", intent.cell_id.value()),
-          StringField(
-              "execution_host_binding_set_digest", bindings_digest),
+      CanonicalValue(CanonicalValue::Object{
+          {"bootstrap_id", Text(intent.bootstrap_id.value())},
+          {"bootstrap_generation", nonnegative_int64_value(generation)},
+          {"canonical_empty_graph_revision",
+           Text(intent.canonical_empty_graph_revision.value())},
+          {"canonical_empty_retained_bundle_id",
+           Text(intent.canonical_empty_retained_bundle_id.value())},
+          {"cell_id", Text(intent.cell_id.value())},
+          {"execution_host_binding_set_digest", Text(bindings_digest)},
       }));
   return {
       generation,
@@ -537,8 +424,7 @@ EncodedAcceptedTarget EncodeAcceptedTarget(
     const CellId& cell_id,
     const ManagerBootstrapAcceptedTargetDTO& accepted_target) {
   if (!accepted_target.valid()) {
-    throw std::invalid_argument(
-        "manager bootstrap accepted target is structurally invalid");
+    throw core::ProblemError("accepted_target", core::ProblemKind::invalid_value);
   }
   ValidateBoundedIdentity(
       accepted_target.bootstrap_id.value(), "bootstrap_id");
@@ -565,66 +451,55 @@ EncodedAcceptedTarget EncodeAcceptedTarget(
       scene_revision_id,
       SemanticDigest(
           "accepted-target",
-          JsonObject({
-              StringField(
-                  "bootstrap_id", accepted_target.bootstrap_id.value()),
-              IntegerField(
-                  "bootstrap_generation", bootstrap_generation),
-              StringField("cell_id", cell_id.value()),
-              StringField(
-                  "candidate_graph_revision",
-                  accepted_target.canonical_empty_target.graph_revision
-                      .value()),
-              StringField(
-                  "candidate_retained_bundle_id",
-                  accepted_target.canonical_empty_target.retained_bundle_id
-                      .value()),
-              StringField(
-                  "candidate_scene_content_hash",
-                  accepted_target.canonical_empty_target.scene_revision
-                      .content_hash.value()),
-              StringField(
-                  "candidate_scene_id",
-                  accepted_target.canonical_empty_target.scene_revision
-                      .scene_id.value()),
-              IntegerField(
-                  "candidate_scene_revision_id", scene_revision_id),
+          CanonicalValue(CanonicalValue::Object{
+              {"bootstrap_id", Text(accepted_target.bootstrap_id.value())},
+              {"bootstrap_generation",
+               nonnegative_int64_value(bootstrap_generation)},
+              {"cell_id", Text(cell_id.value())},
+              {"candidate_graph_revision",
+               Text(accepted_target.canonical_empty_target.graph_revision
+                        .value())},
+              {"candidate_retained_bundle_id",
+               Text(accepted_target.canonical_empty_target.retained_bundle_id
+                        .value())},
+              {"candidate_scene_content_hash",
+               Text(accepted_target.canonical_empty_target.scene_revision
+                        .content_hash.value())},
+              {"candidate_scene_id",
+               Text(accepted_target.canonical_empty_target.scene_revision
+                        .scene_id.value())},
+              {"candidate_scene_revision_id",
+               nonnegative_int64_value(scene_revision_id)},
           })),
   };
 }
 
 std::filesystem::path ValidateDatabasePath(std::filesystem::path path) {
   if (path.empty() || path == ":memory:") {
-    throw std::invalid_argument(
-        "a durable filesystem bootstrap-journal path is required");
+    throw core::ProblemError("database_path", core::ProblemKind::empty);
   }
   std::error_code error;
   const auto status = std::filesystem::symlink_status(path, error);
   if (error &&
       error != std::make_error_code(std::errc::no_such_file_or_directory)) {
-    throw std::invalid_argument(
-        "cannot inspect bootstrap-journal database path");
+    throw core::ProblemError("database_path", core::ProblemKind::integrity_failed);
   }
   if (!error && std::filesystem::is_symlink(status)) {
-    throw std::invalid_argument(
-        "bootstrap-journal database path cannot be a symlink");
+    throw core::ProblemError("database_path", core::ProblemKind::wrong_type);
   }
   if (!error && std::filesystem::exists(status) &&
       !std::filesystem::is_regular_file(status)) {
-    throw std::invalid_argument(
-        "bootstrap-journal database path must be a regular file");
+    throw core::ProblemError("database_path", core::ProblemKind::wrong_type);
   }
   if (!error && std::filesystem::exists(status)) {
     const auto size = std::filesystem::file_size(path, error);
     if (error) {
-      throw std::invalid_argument(
-          "cannot inspect bootstrap-journal database size");
+      throw core::ProblemError("database_path", core::ProblemKind::integrity_failed);
     }
     if (size >
         static_cast<std::uintmax_t>(
             kMaximumBootstrapJournalDatabasePageImageBytes)) {
-      throw ManagerBootstrapJournalLimitError(
-          "bootstrap-journal database file exceeds its ceiling");
+      throw ManagerBootstrapJournalLimitError("database_path", core::ProblemKind::too_large);
     }
   }
   error.clear();
@@ -632,8 +507,7 @@ std::filesystem::path ValidateDatabasePath(std::filesystem::path path) {
       path.has_parent_path() ? path.parent_path() : std::filesystem::path{"."};
   if (!std::filesystem::exists(parent, error) ||
       !std::filesystem::is_directory(parent, error)) {
-    throw std::invalid_argument(
-        "bootstrap-journal database parent must exist");
+    throw core::ProblemError("database_path", core::ProblemKind::missing);
   }
   return path;
 }
@@ -643,20 +517,18 @@ void ValidateBootstrapJournalMetadata(
     const CellId& cell_id) {
   Statement row(database, "SELECT * FROM bootstrap_journal_metadata");
   if (!row.Step()) {
-    throw ManagerBootstrapJournalIntegrityError(
-        "bootstrap-journal metadata singleton is missing");
+    throw ManagerBootstrapJournalIntegrityError("bootstrap_journal_metadata", core::ProblemKind::missing);
   }
   if (row.Integer(0) != 1 ||
       row.Text(1) != kManagerBootstrapJournalSchemaId ||
       row.Integer(2) != kManagerBootstrapJournalSchemaVersion ||
       row.Text(3) !=
-          RawDigest(detail::kEmbeddedManagerBootstrapJournalSchema)) {
-    throw ManagerBootstrapJournalIntegrityError(
-        "bootstrap-journal metadata mismatch");
+          content_identity::sha256_digest(
+              detail::kEmbeddedManagerBootstrapJournalSchema)) {
+    throw ManagerBootstrapJournalIntegrityError("bootstrap_journal_metadata", core::ProblemKind::mismatch);
   }
   if (row.Text(4) != cell_id.value()) {
-    throw ManagerBootstrapJournalConflictError(
-        "bootstrap journal belongs to a different cell");
+    throw ManagerBootstrapJournalConflictError("cell_id", core::ProblemKind::mismatch);
   }
   if (row.Integer(5) !=
           static_cast<std::int64_t>(kMaximumBootstrapAttempts) ||
@@ -665,12 +537,10 @@ void ValidateBootstrapJournalMetadata(
               kMaximumBootstrapExecutionHostBindings) ||
       row.Integer(7) !=
           kMaximumBootstrapJournalDatabasePageImageBytes) {
-    throw ManagerBootstrapJournalIntegrityError(
-        "bootstrap-journal resource-limit metadata mismatch");
+    throw ManagerBootstrapJournalIntegrityError("bootstrap_journal_metadata.limits", core::ProblemKind::mismatch);
   }
   if (row.Step()) {
-    throw ManagerBootstrapJournalIntegrityError(
-        "bootstrap-journal metadata singleton is invalid");
+    throw ManagerBootstrapJournalIntegrityError("bootstrap_journal_metadata", core::ProblemKind::cardinality);
   }
 }
 
@@ -684,24 +554,18 @@ void ValidateBootstrapJournalIdentityAndSchema(
       ScalarInteger(database, "PRAGMA user_version");
   if (existing.empty()) {
     if (application_id != 0 || user_version != 0) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "schema-empty bootstrap-journal database has foreign SQLite "
-          "identity");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.application_id", core::ProblemKind::mismatch);
     }
     return;
   }
   if (application_id != kManagerBootstrapJournalSqliteApplicationId) {
-    throw ManagerBootstrapJournalIntegrityError(
-        "bootstrap-journal SQLite application ID mismatch");
+    throw ManagerBootstrapJournalIntegrityError("sqlite.application_id", core::ProblemKind::mismatch);
   }
   if (user_version != kManagerBootstrapJournalSchemaVersion) {
-    throw ManagerBootstrapJournalIntegrityError(
-        "bootstrap-journal SQLite user version mismatch");
+    throw ManagerBootstrapJournalIntegrityError("sqlite.user_version", core::ProblemKind::version_unsupported);
   }
   if (existing != ExpectedSchemaObjects()) {
-    throw ManagerBootstrapJournalIntegrityError(
-        "SQLite schema objects differ from the versioned bootstrap "
-        "artifact");
+    throw ManagerBootstrapJournalIntegrityError("sqlite.schema", core::ProblemKind::mismatch);
   }
   ValidateBootstrapJournalMetadata(database, cell_id);
 }
@@ -723,8 +587,8 @@ void PreflightBootstrapJournal(
         }));
   } catch (const persistence::SqliteReadOnlyPreflightError& error) {
     throw ManagerBootstrapJournalIntegrityError(
-        "bootstrap-journal read-only preflight failed: " +
-        std::string(error.what()));
+        "sqlite.preflight", core::ProblemKind::integrity_failed, std::nullopt,
+        error.what());
   }
 }
 
@@ -812,15 +676,13 @@ class SqliteManagerBootstrapJournal::Impl final {
         cell_id_(std::move(cell_id)) {
     ValidateBoundedIdentity(cell_id_.value(), "cell_id");
     if (sqlite3_libversion_number() < 3037000) {
-      throw ManagerBootstrapJournalError(
-          "manyforge_component_manager requires SQLite 3.37.0 or newer");
+      throw ManagerBootstrapJournalError("sqlite.version", core::ProblemKind::unsupported);
     }
     auto startup_lock =
         sqlite_startup_internal::TryAcquireManagerSqliteStoreStartupLock(
             std::chrono::milliseconds(kBusyTimeoutMilliseconds));
     if (!startup_lock.owns_lock()) {
-      throw ManagerBootstrapJournalBusyError(
-          "timed out waiting for process-local bootstrap-journal startup");
+      throw ManagerBootstrapJournalBusyError("startup_lock", core::ProblemKind::not_allowed);
     }
     PreflightBootstrapJournal(database_path_, cell_id_);
     const int flags =
@@ -837,13 +699,14 @@ class SqliteManagerBootstrapJournal::Impl final {
         database_ = nullptr;
       }
       throw ManagerBootstrapJournalError(
-          "cannot open bootstrap-journal database: " + error);
+          "database_path", core::ProblemKind::integrity_failed, std::nullopt,
+          error);
     }
     try {
       Check(
           database_,
           sqlite3_busy_timeout(database_, kBusyTimeoutMilliseconds),
-          "configure SQLite busy timeout");
+          "sqlite.busy_timeout");
       Configure();
       // Read schema and SQLite identity from one serialized WAL snapshot.  A
       // non-transactional first-open check can otherwise interleave those
@@ -883,8 +746,7 @@ class SqliteManagerBootstrapJournal::Impl final {
 
   void RequireOpen() const {
     if (closed_ || database_ == nullptr) {
-      throw ManagerBootstrapJournalClosedError(
-          "manager bootstrap journal is closed");
+      throw ManagerBootstrapJournalClosedError("journal", core::ProblemKind::not_allowed);
     }
   }
 
@@ -908,7 +770,7 @@ class SqliteManagerBootstrapJournal::Impl final {
         nullptr);
     const auto result = sqlite3_close(database_);
     if (result != SQLITE_OK) {
-      ThrowSqlite(database_, result, "close bootstrap-journal database");
+      ThrowSqlite(database_, result, "sqlite.close");
     }
     database_ = nullptr;
     closed_ = true;
@@ -917,13 +779,12 @@ class SqliteManagerBootstrapJournal::Impl final {
   void Configure() {
     Exec(database_, "PRAGMA foreign_keys = ON");
     if (ScalarInteger(database_, "PRAGMA foreign_keys") != 1) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "SQLite foreign-key enforcement is required");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.foreign_keys", core::ProblemKind::not_allowed);
     }
     Check(
         database_,
         sqlite3_busy_timeout(database_, kBusyTimeoutMilliseconds),
-        "configure SQLite busy timeout");
+        "sqlite.busy_timeout");
     const auto deadline =
         std::chrono::steady_clock::now() +
         std::chrono::milliseconds(kBusyTimeoutMilliseconds);
@@ -931,8 +792,7 @@ class SqliteManagerBootstrapJournal::Impl final {
       try {
         Statement journal_mode(database_, "PRAGMA journal_mode = WAL");
         if (!journal_mode.Step() || journal_mode.Text(0) != "wal") {
-          throw ManagerBootstrapJournalIntegrityError(
-              "SQLite WAL journal mode is required");
+          throw ManagerBootstrapJournalIntegrityError("sqlite.journal_mode", core::ProblemKind::not_allowed);
         }
         break;
       } catch (const ManagerBootstrapJournalBusyError&) {
@@ -944,51 +804,43 @@ class SqliteManagerBootstrapJournal::Impl final {
     }
     Exec(database_, "PRAGMA synchronous = NORMAL");
     if (ScalarInteger(database_, "PRAGMA synchronous") != 1) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "SQLite NORMAL synchronous mode is required");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.synchronous", core::ProblemKind::not_allowed);
     }
     Exec(database_, "PRAGMA trusted_schema = OFF");
     if (ScalarInteger(database_, "PRAGMA trusted_schema") != 0) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "SQLite untrusted-schema mode is required");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.trusted_schema", core::ProblemKind::not_allowed);
     }
     Exec(database_, "PRAGMA recursive_triggers = OFF");
     if (ScalarInteger(database_, "PRAGMA recursive_triggers") != 0) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "SQLite recursive triggers must remain disabled");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.recursive_triggers", core::ProblemKind::not_allowed);
     }
     Exec(database_, "PRAGMA wal_autocheckpoint = 1000");
     if (ScalarInteger(database_, "PRAGMA wal_autocheckpoint") != 1000) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "SQLite WAL autocheckpoint policy is required");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.wal_autocheckpoint", core::ProblemKind::not_allowed);
     }
     const auto journal_size_limit = ScalarInteger(
         database_,
         "PRAGMA journal_size_limit = " +
             std::to_string(kWalCheckpointTargetBytes));
     if (journal_size_limit != kWalCheckpointTargetBytes) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "SQLite WAL journal-size policy is required");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.journal_size_limit", core::ProblemKind::not_allowed);
     }
     const auto page_size = ScalarInteger(database_, "PRAGMA page_size");
     if (page_size <= 0) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "SQLite page size is invalid");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.page_size", core::ProblemKind::invalid_value);
     }
     const auto maximum_pages = std::max<std::int64_t>(
         1,
         kMaximumBootstrapJournalDatabasePageImageBytes / page_size);
     const auto page_count = ScalarInteger(database_, "PRAGMA page_count");
     if (page_count < 0 || page_count > maximum_pages) {
-      throw ManagerBootstrapJournalLimitError(
-          "SQLite main database page image exceeds its ceiling");
+      throw ManagerBootstrapJournalLimitError("sqlite.page_image", core::ProblemKind::too_large);
     }
     const auto effective_maximum_pages = ScalarInteger(
         database_,
         "PRAGMA max_page_count = " + std::to_string(maximum_pages));
     if (effective_maximum_pages != maximum_pages) {
-      throw ManagerBootstrapJournalLimitError(
-          "SQLite main database page ceiling could not be enforced");
+      throw ManagerBootstrapJournalLimitError("sqlite.max_page_count", core::ProblemKind::too_large);
     }
     sqlite3_limit(database_, SQLITE_LIMIT_LENGTH, 1024 * 1024);
   }
@@ -1000,9 +852,7 @@ class SqliteManagerBootstrapJournal::Impl final {
     if (existing.empty()) {
       if (ScalarInteger(database_, "PRAGMA application_id") != 0 ||
           ScalarInteger(database_, "PRAGMA user_version") != 0) {
-        throw ManagerBootstrapJournalIntegrityError(
-            "schema-empty bootstrap-journal database has foreign SQLite "
-            "identity");
+        throw ManagerBootstrapJournalIntegrityError("sqlite.application_id", core::ProblemKind::mismatch);
       }
       Exec(database_, detail::kEmbeddedManagerBootstrapJournalSchema);
       Statement metadata(
@@ -1016,7 +866,8 @@ class SqliteManagerBootstrapJournal::Impl final {
       metadata.Bind(1, kManagerBootstrapJournalSchemaId);
       metadata.Bind(2, kManagerBootstrapJournalSchemaVersion);
       metadata.Bind(
-          3, RawDigest(detail::kEmbeddedManagerBootstrapJournalSchema));
+          3, content_identity::sha256_digest(
+              detail::kEmbeddedManagerBootstrapJournalSchema));
       metadata.Bind(4, cell_id_.value());
       metadata.Bind(
           5,
@@ -1029,14 +880,11 @@ class SqliteManagerBootstrapJournal::Impl final {
       static_cast<void>(metadata.Step());
     } else if (
         !existing.contains({"table", "bootstrap_journal_metadata"})) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "non-empty database lacks bootstrap-journal metadata");
+      throw ManagerBootstrapJournalIntegrityError("bootstrap_journal_metadata", core::ProblemKind::missing);
     }
     ValidateMetadataLocked();
     if (ReadSchemaObjects(database_) != ExpectedSchemaObjects()) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "SQLite schema objects differ from the versioned bootstrap "
-          "artifact");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.schema", core::ProblemKind::mismatch);
     }
     transaction.Commit();
   }
@@ -1044,13 +892,11 @@ class SqliteManagerBootstrapJournal::Impl final {
   void ValidateMetadataLocked() const {
     if (ScalarInteger(database_, "PRAGMA application_id") !=
         kManagerBootstrapJournalSqliteApplicationId) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "bootstrap-journal SQLite application ID mismatch");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.application_id", core::ProblemKind::mismatch);
     }
     if (ScalarInteger(database_, "PRAGMA user_version") !=
         kManagerBootstrapJournalSchemaVersion) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "bootstrap-journal SQLite user version mismatch");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.user_version", core::ProblemKind::version_unsupported);
     }
     ValidateBootstrapJournalMetadata(database_, cell_id_);
   }
@@ -1065,8 +911,7 @@ class SqliteManagerBootstrapJournal::Impl final {
     }
     auto bootstrap_id = BootstrapId(row.Text(0));
     if (row.Step()) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "bootstrap identity query returned multiple rows");
+      throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_intents.apply_id", core::ProblemKind::cardinality);
     }
     return bootstrap_id;
   }
@@ -1083,8 +928,7 @@ class SqliteManagerBootstrapJournal::Impl final {
     }
     const auto generation = row.Integer(0);
     if (generation <= 0 || row.Step()) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "bootstrap generation high-water row is invalid");
+      throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_intents.apply_generation", core::ProblemKind::invalid_value);
     }
     return generation;
   }
@@ -1112,12 +956,10 @@ class SqliteManagerBootstrapJournal::Impl final {
     const auto stored_binding_digest = row.Text(4);
     const auto stored_intent_digest = row.Text(5);
     if (row.Step()) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "bootstrap intent identity is not unique");
+      throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_intents.apply_id", core::ProblemKind::duplicate);
     }
     if (generation <= 0) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "stored bootstrap generation is invalid");
+      throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_intents.apply_generation", core::ProblemKind::invalid_value);
     }
 
     Statement binding_rows(
@@ -1138,13 +980,11 @@ class SqliteManagerBootstrapJournal::Impl final {
     std::vector<ProjectionExecutionHostBindingDTO> bindings;
     while (binding_rows.Step()) {
       if (bindings.size() >= kMaximumBootstrapExecutionHostBindings) {
-        throw ManagerBootstrapJournalIntegrityError(
-            "stored execution host binding count exceeds its ceiling");
+        throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_intents.execution_host_bindings", core::ProblemKind::cardinality);
       }
       if (binding_rows.Integer(0) !=
           static_cast<std::int64_t>(bindings.size())) {
-        throw ManagerBootstrapJournalIntegrityError(
-            "stored execution host binding ordinals are not contiguous");
+        throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_intents.execution_host_bindings", core::ProblemKind::incomplete);
       }
       bindings.push_back(ProjectionExecutionHostBindingDTO{
           CapabilityProviderBindingId(binding_rows.Text(1)),
@@ -1165,14 +1005,17 @@ class SqliteManagerBootstrapJournal::Impl final {
     EncodedIntent encoded;
     try {
       encoded = EncodeIntent(intent);
-    } catch (const std::exception&) {
+    } catch (const core::ProblemError& error) {
       throw ManagerBootstrapJournalIntegrityError(
-          "stored bootstrap intent is invalid");
+          core::ProblemError(error.problem())
+              .Within("manager_bootstrap_intents.request")
+              .problem());
+    } catch (const std::exception&) {
+      throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_intents", core::ProblemKind::integrity_failed);
     }
     if (encoded.native_bindings_digest != stored_binding_digest ||
         encoded.intent_digest != stored_intent_digest) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "stored bootstrap intent digest is inconsistent");
+      throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_intents.intent_digest", core::ProblemKind::mismatch);
     }
     return PersistedManagerBootstrapIntent{
         std::move(intent), ContentDigest(stored_intent_digest)};
@@ -1207,12 +1050,10 @@ class SqliteManagerBootstrapJournal::Impl final {
     const auto scene_content_hash = row.Text(6);
     const auto stored_digest = row.Text(7);
     if (row.Step()) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "accepted bootstrap target identity is not unique");
+      throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_accepted_targets.apply_id", core::ProblemKind::duplicate);
     }
     if (generation <= 0 || scene_revision_id <= 0) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "stored accepted bootstrap target generation is invalid");
+      throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_accepted_targets.apply_generation", core::ProblemKind::invalid_value);
     }
     ManagerBootstrapAcceptedTargetDTO accepted_target{
         BootstrapId(bootstrap_id),
@@ -1230,9 +1071,13 @@ class SqliteManagerBootstrapJournal::Impl final {
     EncodedAcceptedTarget encoded;
     try {
       encoded = EncodeAcceptedTarget(cell_id_, accepted_target);
-    } catch (const std::exception&) {
+    } catch (const core::ProblemError& error) {
       throw ManagerBootstrapJournalIntegrityError(
-          "stored accepted bootstrap target is invalid");
+          core::ProblemError(error.problem())
+              .Within("manager_bootstrap_accepted_targets.request")
+              .problem());
+    } catch (const std::exception&) {
+      throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_accepted_targets", core::ProblemKind::integrity_failed);
     }
     if (accepted_target.bootstrap_id != intent.intent.bootstrap_id ||
         accepted_target.bootstrap_generation !=
@@ -1242,8 +1087,7 @@ class SqliteManagerBootstrapJournal::Impl final {
         accepted_target.canonical_empty_target.graph_revision !=
             intent.intent.canonical_empty_graph_revision ||
         encoded.accepted_target_digest != stored_digest) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "stored accepted bootstrap target is inconsistent");
+      throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_accepted_targets", core::ProblemKind::mismatch);
     }
     return PersistedManagerBootstrapAcceptedTarget{
         std::move(accepted_target), ContentDigest(stored_digest)};
@@ -1256,13 +1100,11 @@ class SqliteManagerBootstrapJournal::Impl final {
     if (bootstrap_id.has_value()) {
       const auto high_water = GenerationHighWaterLocked(*bootstrap_id);
       if (!high_water.has_value()) {
-        throw ManagerBootstrapJournalIntegrityError(
-            "bootstrap identity exists without a generation high-water mark");
+        throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_intents.apply_generation", core::ProblemKind::missing);
       }
       intent = IntentLocked(*bootstrap_id, *high_water);
       if (!intent.has_value()) {
-        throw ManagerBootstrapJournalIntegrityError(
-            "bootstrap generation high-water intent is missing");
+        throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_intents.apply_generation", core::ProblemKind::missing);
       }
       accepted = AcceptedTargetLocked(*intent);
     }
@@ -1279,8 +1121,7 @@ class SqliteManagerBootstrapJournal::Impl final {
       snapshot.phase = ManagerBootstrapJournalPhase::kIntentPersisted;
     }
     if (!snapshot.valid()) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "bootstrap-journal snapshot is internally inconsistent");
+      throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_intents", core::ProblemKind::mismatch);
     }
     return snapshot;
   }
@@ -1289,27 +1130,22 @@ class SqliteManagerBootstrapJournal::Impl final {
     Statement integrity(database_, "PRAGMA integrity_check");
     if (!integrity.Step() || integrity.Text(0) != "ok" ||
         integrity.Step()) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "bootstrap-journal SQLite integrity_check failed");
+      throw ManagerBootstrapJournalIntegrityError("sqlite", core::ProblemKind::integrity_failed);
     }
     Statement foreign_keys(database_, "PRAGMA foreign_key_check");
     if (foreign_keys.Step()) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "bootstrap-journal SQLite foreign-key integrity check failed");
+      throw ManagerBootstrapJournalIntegrityError("sqlite", core::ProblemKind::integrity_failed);
     }
     ValidateMetadataLocked();
     if (ReadSchemaObjects(database_) != ExpectedSchemaObjects()) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "SQLite schema objects differ from the versioned bootstrap "
-          "artifact");
+      throw ManagerBootstrapJournalIntegrityError("sqlite.schema", core::ProblemKind::mismatch);
     }
     const auto page_count = ScalarInteger(database_, "PRAGMA page_count");
     const auto page_size = ScalarInteger(database_, "PRAGMA page_size");
     if (page_count < 0 || page_size <= 0 ||
         page_count >
             kMaximumBootstrapJournalDatabasePageImageBytes / page_size) {
-      throw ManagerBootstrapJournalLimitError(
-          "SQLite main database page image exceeds its ceiling");
+      throw ManagerBootstrapJournalLimitError("sqlite.page_image", core::ProblemKind::too_large);
     }
     const auto intent_count = ScalarInteger(
         database_, "SELECT COUNT(*) FROM manager_bootstrap_intents");
@@ -1330,8 +1166,7 @@ class SqliteManagerBootstrapJournal::Impl final {
         binding_count < 0 ||
         binding_count > kMaximumBindingRows ||
         (intent_count == 0 && (binding_count != 0 || accepted_count != 0))) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "stored bootstrap-journal cardinality is invalid");
+      throw ManagerBootstrapJournalIntegrityError("bootstrap_journal_metadata", core::ProblemKind::cardinality);
     }
 
     Statement attempts(
@@ -1354,15 +1189,12 @@ class SqliteManagerBootstrapJournal::Impl final {
       }
       if (row_bootstrap_id != *bootstrap_id ||
           row_generation != expected_generation) {
-        throw ManagerBootstrapJournalIntegrityError(
-            "bootstrap attempts do not form one contiguous generation "
-            "sequence");
+        throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_intents.apply_generation", core::ProblemKind::incomplete);
       }
       const auto intent =
           IntentLocked(row_bootstrap_id, row_generation);
       if (!intent.has_value()) {
-        throw ManagerBootstrapJournalIntegrityError(
-            "bootstrap attempt inventory references a missing intent");
+        throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_intents", core::ProblemKind::missing);
       }
       observed_binding_count += static_cast<std::int64_t>(
           intent->intent.execution_host_bindings.size());
@@ -1374,8 +1206,7 @@ class SqliteManagerBootstrapJournal::Impl final {
     if (expected_generation - 1 != intent_count ||
         observed_binding_count != binding_count ||
         observed_accepted_count != accepted_count) {
-      throw ManagerBootstrapJournalIntegrityError(
-          "bootstrap attempt inventory is inconsistent");
+      throw ManagerBootstrapJournalIntegrityError("manager_bootstrap_intents", core::ProblemKind::mismatch);
     }
 
     const auto snapshot = SnapshotLocked();
@@ -1388,7 +1219,8 @@ class SqliteManagerBootstrapJournal::Impl final {
         cell_id_,
         std::string(kManagerBootstrapJournalSchemaId),
         kManagerBootstrapJournalSchemaVersion,
-        RawDigest(detail::kEmbeddedManagerBootstrapJournalSchema),
+        content_identity::sha256_digest(
+              detail::kEmbeddedManagerBootstrapJournalSchema),
         intent_count,
         binding_count,
         accepted_count,
@@ -1478,7 +1310,8 @@ class SqliteManagerBootstrapJournal::Impl final {
         cell_id_,
         std::string(kManagerBootstrapJournalSchemaId),
         kManagerBootstrapJournalSchemaVersion,
-        RawDigest(detail::kEmbeddedManagerBootstrapJournalSchema),
+        content_identity::sha256_digest(
+              detail::kEmbeddedManagerBootstrapJournalSchema),
         static_cast<std::int64_t>(held_.size()),
         held_binding_count_,
         held_accepted_count_,
@@ -1532,8 +1365,7 @@ SqliteManagerBootstrapJournal::EnsureIntent(
     const ManagerBootstrapIntentDTO& intent) {
   const auto encoded = EncodeIntent(intent);
   if (intent.cell_id != impl_->cell_id_) {
-    throw ManagerBootstrapJournalConflictError(
-        "bootstrap intent belongs to a different cell");
+    throw ManagerBootstrapJournalConflictError("cell_id", core::ProblemKind::mismatch);
   }
   std::lock_guard lock(impl_->mutex_);
   impl_->RequireOpen();
@@ -1542,8 +1374,7 @@ SqliteManagerBootstrapJournal::EnsureIntent(
       existing != nullptr) {
     if (existing->intent.intent != intent ||
         existing->intent.intent_digest.value() != encoded.intent_digest) {
-      throw ManagerBootstrapJournalConflictError(
-          "bootstrap intent conflicts with the durable intent");
+      throw ManagerBootstrapJournalConflictError("apply_id", core::ProblemKind::mismatch);
     }
     return {existing->intent, false};
   }
@@ -1551,25 +1382,20 @@ SqliteManagerBootstrapJournal::EnsureIntent(
   const auto stored_bootstrap_id = impl_->HeldBootstrapIdLocked();
   if (stored_bootstrap_id.has_value() &&
       *stored_bootstrap_id != intent.bootstrap_id) {
-    throw ManagerBootstrapJournalConflictError(
-        "bootstrap intent changes the durable bootstrap identity");
+    throw ManagerBootstrapJournalConflictError("bootstrap_id", core::ProblemKind::mismatch);
   }
   const auto high_water = impl_->HeldHighWaterLocked(intent.bootstrap_id);
   if (high_water.has_value() &&
       *high_water == std::numeric_limits<std::int64_t>::max()) {
-    throw ManagerBootstrapJournalLimitError(
-        "bootstrap generation high-water mark is exhausted");
+    throw ManagerBootstrapJournalLimitError("bootstrap_generation", core::ProblemKind::too_large);
   }
   const auto expected_generation =
       high_water.has_value() ? *high_water + 1 : 1;
   if (encoded.generation != expected_generation) {
-    throw ManagerBootstrapJournalConflictError(
-        "bootstrap generation must advance the durable high-water mark "
-        "by exactly one");
+    throw ManagerBootstrapJournalConflictError("bootstrap_generation", core::ProblemKind::mismatch);
   }
   if (impl_->held_.size() >= kMaximumBootstrapAttempts) {
-    throw ManagerBootstrapJournalLimitError(
-        "bootstrap attempt inventory reached its fixed limit");
+    throw ManagerBootstrapJournalLimitError("accept_intent", core::ProblemKind::too_large);
   }
 
   persistence::SqliteRecord record;
@@ -1624,8 +1450,7 @@ SqliteManagerBootstrapJournal::RecordAcceptedTarget(
   auto* const attempt = impl_->HeldAttemptLocked(
       accepted_target.bootstrap_id, encoded.bootstrap_generation);
   if (attempt == nullptr) {
-    throw ManagerBootstrapJournalConflictError(
-        "accepted bootstrap target cannot precede the durable intent");
+    throw ManagerBootstrapJournalConflictError("accepted_target.apply_generation", core::ProblemKind::stale);
   }
   const auto& intent = attempt->intent;
   if (accepted_target.bootstrap_id != intent.intent.bootstrap_id ||
@@ -1635,16 +1460,14 @@ SqliteManagerBootstrapJournal::RecordAcceptedTarget(
           intent.intent.canonical_empty_retained_bundle_id ||
       accepted_target.canonical_empty_target.graph_revision !=
           intent.intent.canonical_empty_graph_revision) {
-    throw ManagerBootstrapJournalConflictError(
-        "accepted bootstrap target does not match the durable intent");
+    throw ManagerBootstrapJournalConflictError("accepted_target.intent_digest", core::ProblemKind::mismatch);
   }
   if (attempt->accepted_target.has_value()) {
     const auto& existing = *attempt->accepted_target;
     if (existing.accepted_target != accepted_target ||
         existing.accepted_target_digest.value() !=
             encoded.accepted_target_digest) {
-      throw ManagerBootstrapJournalConflictError(
-          "accepted bootstrap target conflicts with the durable target");
+      throw ManagerBootstrapJournalConflictError("manager_bootstrap_accepted_targets.apply_generation", core::ProblemKind::duplicate);
     }
     return {existing, false};
   }
@@ -1653,8 +1476,7 @@ SqliteManagerBootstrapJournal::RecordAcceptedTarget(
       impl_->HeldHighWaterLocked(accepted_target.bootstrap_id);
   if (!high_water.has_value() ||
       *high_water != encoded.bootstrap_generation) {
-    throw ManagerBootstrapJournalConflictError(
-        "accepted bootstrap target belongs to a stale generation");
+    throw ManagerBootstrapJournalConflictError("accepted_target.apply_generation", core::ProblemKind::stale);
   }
 
   persistence::SqliteRecord record;
@@ -1697,8 +1519,7 @@ SqliteManagerBootstrapJournal::ReadBootstrapGenerationHighWater(
   const auto stored_bootstrap_id = impl_->HeldBootstrapIdLocked();
   if (stored_bootstrap_id.has_value() &&
       *stored_bootstrap_id != bootstrap_id) {
-    throw ManagerBootstrapJournalConflictError(
-        "bootstrap high-water query names a different bootstrap identity");
+    throw ManagerBootstrapJournalConflictError("bootstrap_id", core::ProblemKind::mismatch);
   }
   const auto high_water = impl_->HeldHighWaterLocked(bootstrap_id);
   if (!high_water.has_value()) {

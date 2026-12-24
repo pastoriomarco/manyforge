@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <manyforge_core/program_frame_identity.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/runtime_participant_binding.hpp>
 #include <manyforge_core/types/collision_world_snapshot.hpp>
 #include <optional>
@@ -82,7 +83,7 @@ using namespace manyforge::core;
 
 TEST(RuntimeParticipantBindingTest, SealsExactControlPathRuntimeUnitEpochJoin) {
   auto result = verify_runtime_participant_binding(valid_binding());
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_EQ(result.value().value().resources.size(), 2U);
   ASSERT_EQ(result.value().value().runtime_unit_epochs.size(), 1U);
   ASSERT_TRUE(result.value().value().control_path.has_value());
@@ -99,7 +100,7 @@ TEST(RuntimeParticipantBindingTest,
 
   const auto context = make_observed_state_query_context(sealed.value(), 50'000'000);
 
-  ASSERT_TRUE(context.ok()) << context.error().message;
+  ASSERT_TRUE(context.ok()) << ErrorJson(context.error());
   EXPECT_EQ(context.value().controllable_component_id,
             sealed.value().value().controllable_component_id);
   EXPECT_EQ(context.value().control_binding_id,
@@ -126,12 +127,12 @@ TEST(RuntimeParticipantBindingTest,
 
   auto result = verify_runtime_participant_binding(std::move(value));
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_TRUE(result.value().value().model_groups.empty());
   ASSERT_EQ(result.value().value().resources.size(), 1U);
   EXPECT_FALSE(result.value().value().resources.front().source_joint_name.has_value());
   const auto context = make_observed_state_query_context(result.value(), 0);
-  ASSERT_TRUE(context.ok()) << context.error().message;
+  ASSERT_TRUE(context.ok()) << ErrorJson(context.error());
   EXPECT_EQ(context.value().joint_names,
             (std::vector<std::string>{"robot.gripper.logical_position"}));
   EXPECT_EQ(context.value().coordinate_kinds,
@@ -142,7 +143,7 @@ TEST(RuntimeParticipantBindingTest, AcceptsFramelessGripperAndStillValidatesPres
   auto value = gripper_binding();
   value.frame_bindings.clear();
   auto frameless = verify_runtime_participant_binding(value);
-  ASSERT_TRUE(frameless.ok()) << frameless.error().message;
+  ASSERT_TRUE(frameless.ok()) << ErrorJson(frameless.error());
   EXPECT_TRUE(frameless.value().value().frame_bindings.empty());
   EXPECT_EQ(frameless.value().value().command_target_id, CommandTargetId("gripper"));
   EXPECT_EQ(frameless.value().value().resources.front().resource_role_id, ResourceRoleId("fingers"));
@@ -151,13 +152,13 @@ TEST(RuntimeParticipantBindingTest, AcceptsFramelessGripperAndStillValidatesPres
   value.frame_bindings.push_back(value.frame_bindings.front());
   auto duplicate = verify_runtime_participant_binding(value);
   ASSERT_FALSE(duplicate.ok());
-  EXPECT_EQ(duplicate.error().details.at("reason"), "runtime_frame_binding_invalid");
+  EXPECT_TRUE(HasReason(duplicate.error(), ErrorReason::runtime_frame_binding_invalid));
 
   value.frame_bindings.pop_back();
   value.frame_bindings.front().compiled_frame_name.clear();
   auto incomplete = verify_runtime_participant_binding(value);
   ASSERT_FALSE(incomplete.ok());
-  EXPECT_EQ(incomplete.error().details.at("reason"), "runtime_frame_binding_invalid");
+  EXPECT_TRUE(HasReason(incomplete.error(), ErrorReason::runtime_frame_binding_invalid));
 }
 
 TEST(RuntimeParticipantBindingTest, RejectsDuplicateResourceIdentity) {
@@ -166,7 +167,7 @@ TEST(RuntimeParticipantBindingTest, RejectsDuplicateResourceIdentity) {
 
   auto result = verify_runtime_participant_binding(std::move(value));
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "runtime_resource_binding_invalid");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::runtime_resource_binding_invalid));
 }
 
 TEST(RuntimeParticipantBindingTest, RejectsAmbiguousTargetScopedSourceJointName) {
@@ -175,7 +176,7 @@ TEST(RuntimeParticipantBindingTest, RejectsAmbiguousTargetScopedSourceJointName)
 
   auto result = verify_runtime_participant_binding(std::move(value));
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "runtime_resource_binding_invalid");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::runtime_resource_binding_invalid));
 }
 
 TEST(RuntimeParticipantBindingTest, RejectsMissingActiveOrProviderEpoch) {
@@ -184,13 +185,13 @@ TEST(RuntimeParticipantBindingTest, RejectsMissingActiveOrProviderEpoch) {
       ActiveControlConfigurationGeneration(0U);
   auto active_result = verify_runtime_participant_binding(std::move(missing_active));
   ASSERT_FALSE(active_result.ok());
-  EXPECT_EQ(active_result.error().details.at("reason"), "runtime_control_path_invalid");
+  EXPECT_TRUE(HasReason(active_result.error(), ErrorReason::runtime_control_path_invalid));
 
   auto missing_provider = valid_binding();
   missing_provider.control_path->provider_runtime_epoch = RuntimeEpoch("");
   auto provider_result = verify_runtime_participant_binding(std::move(missing_provider));
   ASSERT_FALSE(provider_result.ok());
-  EXPECT_EQ(provider_result.error().details.at("reason"), "runtime_control_path_invalid");
+  EXPECT_TRUE(HasReason(provider_result.error(), ErrorReason::runtime_control_path_invalid));
 }
 
 TEST(RuntimeParticipantBindingTest, RejectsMissingProviderRuntimeUnitJoin) {
@@ -198,7 +199,7 @@ TEST(RuntimeParticipantBindingTest, RejectsMissingProviderRuntimeUnitJoin) {
   mismatched_unit.runtime_unit_epochs.front().runtime_unit_id = RuntimeUnitId("runtime.other");
   auto unit_result = verify_runtime_participant_binding(std::move(mismatched_unit));
   ASSERT_FALSE(unit_result.ok());
-  EXPECT_EQ(unit_result.error().details.at("reason"), "runtime_provider_epoch_join_invalid");
+  EXPECT_TRUE(HasReason(unit_result.error(), ErrorReason::runtime_provider_epoch_join_invalid));
 }
 
 TEST(RuntimeParticipantBindingTest, RequiresAtLeastOneRuntimePath) {
@@ -207,20 +208,20 @@ TEST(RuntimeParticipantBindingTest, RequiresAtLeastOneRuntimePath) {
 
   auto result = verify_runtime_participant_binding(std::move(value));
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "runtime_participant_path_missing");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::runtime_participant_path_missing));
 }
 
 TEST(RuntimeParticipantBindingTest,
      PhysicalContainmentIgnoresProgramIdentityButFencesRuntimeFacts) {
   auto physical = verify_runtime_participant_binding(valid_binding());
-  ASSERT_TRUE(physical.ok()) << physical.error().message;
+  ASSERT_TRUE(physical.ok()) << ErrorJson(physical.error());
 
   auto alias_value = physical.value().value();
   alias_value.program_revision = ProgramRevision("program-place-revision");
   alias_value.program_binding_id = ProgramBindingId("program-place-binding");
   alias_value.resources.pop_back();
   auto alias = verify_runtime_participant_binding(std::move(alias_value));
-  ASSERT_TRUE(alias.ok()) << alias.error().message;
+  ASSERT_TRUE(alias.ok()) << ErrorJson(alias.error());
   EXPECT_TRUE(runtime_participant_binding_physically_contains(
       physical.value(), alias.value()));
 
@@ -229,7 +230,7 @@ TEST(RuntimeParticipantBindingTest,
       "mf2_other_joint_1";
   auto crossed_resource =
       verify_runtime_participant_binding(std::move(crossed_resource_value));
-  ASSERT_TRUE(crossed_resource.ok()) << crossed_resource.error().message;
+  ASSERT_TRUE(crossed_resource.ok()) << ErrorJson(crossed_resource.error());
   EXPECT_FALSE(runtime_participant_binding_physically_contains(
       physical.value(), crossed_resource.value()));
 
@@ -240,7 +241,7 @@ TEST(RuntimeParticipantBindingTest,
       RuntimeEpoch("runtime-epoch.2");
   auto crossed_epoch =
       verify_runtime_participant_binding(std::move(crossed_epoch_value));
-  ASSERT_TRUE(crossed_epoch.ok()) << crossed_epoch.error().message;
+  ASSERT_TRUE(crossed_epoch.ok()) << ErrorJson(crossed_epoch.error());
   EXPECT_FALSE(runtime_participant_binding_physically_contains(
       physical.value(), crossed_epoch.value()));
 }
@@ -257,16 +258,16 @@ TEST(RuntimeParticipantBindingTest, PhysicalContainmentKeepsRolesThatShareOneFra
   value.frame_bindings = {frame("base", "mf2_base"), frame("flange", "mf2_tool0"),
                           frame("tcp", "mf2_tool0")};
   auto physical = verify_runtime_participant_binding(value);
-  ASSERT_TRUE(physical.ok()) << physical.error().message;
+  ASSERT_TRUE(physical.ok()) << ErrorJson(physical.error());
   value.frame_bindings = {frame("base", "mf2_base"), frame("tcp", "mf2_tool0")};
   auto selected = verify_runtime_participant_binding(std::move(value));
-  ASSERT_TRUE(selected.ok()) << selected.error().message;
+  ASSERT_TRUE(selected.ok()) << ErrorJson(selected.error());
   EXPECT_TRUE(runtime_participant_binding_physically_contains(physical.value(), selected.value()));
 
   auto foreign = selected.value().value();
   foreign.frame_bindings.back().reference.frame_id = FrameRoleId("camera");
   auto crossed = verify_runtime_participant_binding(std::move(foreign));
-  ASSERT_TRUE(crossed.ok()) << crossed.error().message;
+  ASSERT_TRUE(crossed.ok()) << ErrorJson(crossed.error());
   EXPECT_FALSE(runtime_participant_binding_physically_contains(physical.value(), crossed.value()));
 }
 
@@ -315,7 +316,7 @@ TEST(RuntimeParticipantBindingTest, ResolvesOverlappingSemanticBodyRolesToOnePhy
       ModelRevision("model-revision"),
       {semantic}}};
   auto sealed = verify_runtime_participant_binding(std::move(value));
-  ASSERT_TRUE(sealed.ok()) << sealed.error().message;
+  ASSERT_TRUE(sealed.ok()) << ErrorJson(sealed.error());
 
   const std::vector<RuntimeCollisionBodyAliasDTO> aliases{
       {physical, physical},
@@ -324,7 +325,7 @@ TEST(RuntimeParticipantBindingTest, ResolvesOverlappingSemanticBodyRolesToOnePhy
   auto resolved =
       bind_runtime_participant_collision_body_aliases(std::move(sealed.value()), aliases);
 
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << ErrorJson(resolved.error());
   const auto& body = resolved.value().value().collision_rule_bodies.front();
   EXPECT_EQ(body.body.collision_body_id.value(), "tool_collision");
   EXPECT_EQ(body.collision_body_ids, (std::vector<std::string>{physical}));
@@ -340,7 +341,7 @@ TEST(RuntimeParticipantBindingTest, RejectsCollisionBodyAliasWithoutPhysicalFixe
       bind_runtime_participant_collision_body_aliases(std::move(sealed.value()), aliases);
 
   ASSERT_FALSE(resolved.ok());
-  EXPECT_EQ(resolved.error().details.at("reason"), "runtime_collision_body_alias_table_invalid");
+  EXPECT_TRUE(HasReason(resolved.error(), ErrorReason::runtime_collision_body_alias_table_invalid));
 }
 
 TEST(RuntimeParticipantBindingTest, RejectsUnsortedOrIncompleteCollisionRuleBodies) {
@@ -366,13 +367,13 @@ TEST(RuntimeParticipantBindingTest, RejectsUnsortedOrIncompleteCollisionRuleBodi
   unsorted.collision_rule_bodies = {body("b_body", 1U), body("a_body", 2U)};
   auto refused = verify_runtime_participant_binding(std::move(unsorted));
   ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().details.at("reason"), "runtime_collision_rule_body_invalid");
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::runtime_collision_rule_body_invalid));
 
   auto empty = valid_binding();
   empty.collision_rule_bodies = {body("a_body", 0U)};
   refused = verify_runtime_participant_binding(std::move(empty));
   ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().details.at("reason"), "runtime_collision_rule_body_invalid");
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::runtime_collision_rule_body_invalid));
 }
 
 TEST(RuntimeParticipantBindingTest, FrameAssociationsMustNameUniqueTargetLocalFrames) {
@@ -406,10 +407,10 @@ TEST(RuntimeParticipantBindingTest, MotionEndpointRetainsOneExactModelAndBodyAss
   };
   value.motion_endpoint = endpoint("left_tip", "left_finger");
   const auto left = verify_runtime_participant_binding(value);
-  ASSERT_TRUE(left.ok()) << left.error().message;
+  ASSERT_TRUE(left.ok()) << ErrorJson(left.error());
   value.motion_endpoint = endpoint("right_tip", "right_finger");
   const auto right = verify_runtime_participant_binding(value);
-  ASSERT_TRUE(right.ok()) << right.error().message;
+  ASSERT_TRUE(right.ok()) << ErrorJson(right.error());
   EXPECT_NE(left.value().value().motion_endpoint, right.value().value().motion_endpoint);
   EXPECT_EQ(left.value().value().resources, right.value().value().resources);
   EXPECT_EQ(left.value().value().command_target_id, CommandTargetId("arm"));
@@ -481,7 +482,7 @@ TEST(RuntimeParticipantBindingTest, MotionEndpointMayUseAMountedToolModel) {
         {body_id("lite_gripper")}}},
       {CollisionBodyRoleId("gripper_fingers")}};
   const auto accepted = verify_runtime_participant_binding(value);
-  ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   // Body ids keyed by the motion component instead of the body owner fail.
   value.motion_endpoint->contact_body_bindings.front().collision_body_ids.front() =
       body_id("robot.1");

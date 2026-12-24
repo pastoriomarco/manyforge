@@ -11,10 +11,17 @@
 #include <manyforge_core/types/program_execution_control.hpp>
 #include <manyforge_core/types/program_io.hpp>
 #include <manyforge_core/types/program_mock_simulation.hpp>
+#include <manyforge_roboplan/io_output_writer.hpp>
 #include <manyforge_roboplan/program_reset_position.hpp>
+#include <manyforge_link_schema/execution_command_generated.h>
+#include <span>
 #include <variant>
 
 namespace manyforge::roboplan_backend::host_detail {
+
+// --- JSON readers of the Manager's scene replies and the authored Program
+// (execution_host_scene_bridge.cpp, execution_host_surface.cpp); the
+// execution command itself is typed (DecodeCommand below, OD-470 (b)).
 
 void RequireExactObjectSize(const CanonicalValue &value, std::size_t size,
                             std::string_view label);
@@ -29,134 +36,37 @@ double Number(const CanonicalValue &root, std::string_view name);
 
 bool Boolean(const CanonicalValue &root, std::string_view name);
 
-/// A request key member: exactly 32 hex characters (contract 1.4).
-core::RequestKey RequestKeyMember(const CanonicalValue &root, std::string_view name);
-core::ApplicationStartId ApplicationStartIdMember(const CanonicalValue &root,
-                                                  std::string_view name);
 std::uint64_t Counter(const CanonicalValue &root, std::string_view name,
                       std::uint64_t minimum);
-
-std::optional<double> OptionalNumber(const CanonicalValue &root,
-                                     std::string_view name);
-
-std::optional<std::uint64_t> OptionalCounter(const CanonicalValue &root,
-                                             const std::string_view name,
-                                             const std::uint64_t minimum);
-
-std::optional<std::string> OptionalText(const CanonicalValue &root,
-                                        std::string_view name);
-
-std::optional<std::string> OptionalBoundedText(const CanonicalValue &root,
-                                               std::string_view name,
-                                               std::size_t maximum_bytes);
 
 const CanonicalValue::Array &Array(const CanonicalValue &root,
                                    std::string_view name);
 
-std::vector<std::string> TextArray(const CanonicalValue &root,
-                                   std::string_view name, std::size_t maximum);
-
-std::vector<double> NumberArray(const CanonicalValue &root,
-                                std::string_view name, std::size_t maximum);
-
-[[nodiscard]] core::Pose3DTO DecodePose(const CanonicalValue &value);
-
-/// Decode a direct component, scene, or inline-pose reference.
-[[nodiscard]] core::ReferenceDTO DecodeReference(const CanonicalValue &value);
-
-[[nodiscard]] std::optional<core::ReferenceDTO>
-DecodeOptionalReference(const CanonicalValue &root, const std::string_view name);
-
-[[nodiscard]] core::MotionSpecDTO
-DecodeMotionSpec(const CanonicalValue &value);
-
 [[nodiscard]] core::SceneRevision
 DecodeSceneRevision(const CanonicalValue &value);
+[[nodiscard]] core::SceneRevision DecodePreparationScene(const link::SceneRevision &value);
 
-[[nodiscard]] core::ActionSpanDTO
-DecodeActionSpan(const CanonicalValue &value);
-
-[[nodiscard]] core::PublicRequestContextDTO
-DecodeRequestContext(const CanonicalValue &value);
-/// An I/O watch's `registration` (the `register_io_watch` reply's member).
+/// An I/O watch's `registration` as this host's `register_io_watch` reply
+/// writes it (the reply value; replies stay JSON until they are typed).
 [[nodiscard]] core::IoWatchRegistrationDTO
 DecodeIoWatchRegistration(const CanonicalValue &value);
 
+// --- The typed execution command (execution_command.fbs; the exec sockets
+// and the L1 rows served by today's command, OD-470 (b), (s)). The caller
+// verified the buffer with the generated verifier (VerifyExecutionCommand);
+// every value refusal keeps today's message (a std::runtime_error, answered
+// `execution_command_invalid`).
+
 [[nodiscard]] core::RequestAttributionDTO
-DecodeRequestAttribution(const CanonicalValue &value);
+DecodeRequestAttribution(const link::RequestAttribution &value);
 
-[[nodiscard]] core::JointDynamicsLimitDTO
-DecodeDynamicsLimit(const CanonicalValue &value);
-
-[[nodiscard]] core::MotionParticipantIntentDTO
-DecodeMotionPayload(const CanonicalValue &value);
-
-[[nodiscard]] core::CoordinatePositionDTO
-DecodeCoordinatePosition(const CanonicalValue &value);
-
-[[nodiscard]] core::CoordinateEffortDTO
-DecodeCoordinateEffort(const CanonicalValue &value);
-
-[[nodiscard]] core::CapabilityCommandIntentDTO
-DecodeCapabilityCommandPayload(const CanonicalValue &value);
-
-[[nodiscard]] core::OperationParticipantPayloadDTO
-DecodeParticipantPayload(const CanonicalValue &value);
-
-[[nodiscard]] std::optional<core::ProgramNodeExecutionScopeDTO>
-DecodeProgramExecutionScope(const CanonicalValue &value,
-                            const core::RequestAttributionDTO &attribution);
+/// An I/O watch's `registration` as the engine sends it back.
+[[nodiscard]] core::IoWatchRegistrationDTO
+DecodeIoWatchRegistration(const link::IoWatchRegistration &value);
 
 [[nodiscard]] core::OperationIntentDTO
-DecodeOperation(const CanonicalValue &value,
+DecodeOperation(const link::OperationIntent &value,
                 const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] std::array<double, 3U> DecodeTriple(const CanonicalValue &root,
-                                                  const std::string_view name);
-
-[[nodiscard]] core::PickOffsetEnvelopeDTO
-DecodePickEnvelope(const CanonicalValue &value);
-
-[[nodiscard]] core::PickCandidateSynthesisIntentDTO
-DecodePickSynthesis(const CanonicalValue &value);
-
-[[nodiscard]] core::PickSequencePlanningIntentDTO
-DecodePickPlanningIntent(const CanonicalValue &value,
-                         const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] core::PlaceSequencePlanningIntentDTO
-DecodePlacePlanningIntent(const CanonicalValue &value,
-                          const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] core::OperationControlRequestDTO
-DecodeOperationControlRequest(const CanonicalValue &value,
-                              const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] core::StopIntentDTO
-DecodeStopIntent(const CanonicalValue &value,
-                 const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] core::ProgramRunEndIntentDTO
-DecodeProgramRunEndIntent(const CanonicalValue &value,
-                          const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] core::FullStopIntentDTO
-DecodeFullStopIntent(const CanonicalValue &value,
-                     const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] core::RuntimeScaleControlSelectorDTO
-DecodeRuntimeScaleControlSelector(const CanonicalValue &value);
-
-[[nodiscard]] core::RuntimeScaleControlRequestDTO
-DecodeRuntimeScaleControlRequest(
-    const CanonicalValue &value,
-    const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] core::RecoveryAction
-DecodeRecoveryAction(const std::string_view value);
-
-[[nodiscard]] core::KernelRecoveryActionRequestDTO
-DecodeOperationRecoveryRequest(const CanonicalValue &value);
 
 enum class CommandKind {
   kStatus,
@@ -193,6 +103,7 @@ enum class CommandKind {
   kStopProgramSelection,
   kReadProgramExecutionScope,
   kReadVolatileMotionTrace,
+  kMarkSignalRecording,
   kStartProgramSelection,
   kReleaseProgramSelection,
   kCheckProgramNodeMotionAttention,
@@ -222,7 +133,7 @@ enum class CommandKind {
   /// submission-ordered lane (OD-213 (1)).
   kPlanPick,
   kPlanPlace,
-  /// Planning-job read, cancel and release (control socket); memory only.
+  /// Planning-job read, cancel and release (observation socket); memory only.
   kReadPlanningJob,
   kCancelPlanningJob,
   kReleasePlanningJob,
@@ -234,11 +145,12 @@ enum class CommandKind {
   /// Active TCP: reset every robot to its End-effector
   /// TCP (Program Reset with reload, `simulation.reset`, world reload).
   kResetActiveTcp,
+  /// One of the six `cell_admission_*` commands (`Command::cell_admission`).
+  kCellAdmission,
 };
 
 enum class CommandLane {
   kOrdinary,
-  kStop,
   kObservation,
   kComponent,
 };
@@ -248,8 +160,9 @@ enum class CommandLane {
 /// ordering for its whole planning transaction, so these commands run on the
 /// submission-ordered lane, FIFO in host enqueue order, and never occupy the
 /// ordinary lane that serves Reset, events and cell admission.
-/// Shared closed row decoder, also used after normalizing actual sealed
-/// Program authoring omission/order. This never resolves/authorizes inputs.
+/// The authored Program's `mock_simulation` rows, after normalizing sealed
+/// authoring omission/order (the request's rows are typed). This never
+/// resolves/authorizes inputs.
 [[nodiscard]] std::vector<core::ProgramMockSimulationSignalDTO>
 DecodeProgramMockSimulationSignals(const CanonicalValue& rows);
 
@@ -264,9 +177,9 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows);
 /// on the Scene-read lane and never occupies the ordinary lane.
 [[nodiscard]] bool ReadsManagerScene(const CommandKind kind) noexcept;
 
-/// The in-memory Stop-progression read of the stable Kernel. It is served
-/// beside Stop on the independent control socket, never on the ordinary one.
-[[nodiscard]] bool IsStopLaneRead(const CommandKind kind) noexcept;
+/// The in-memory Stop-progression read of the stable Kernel. It is served on
+/// the observation socket (OD-537), never on the ordinary one.
+[[nodiscard]] bool IsStopStatusRead(const CommandKind kind) noexcept;
 
 /// Component actions (plain and recover-enable), their recovery preflight and
 /// the component model read. Served only on the independent component socket.
@@ -276,7 +189,7 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows);
 [[nodiscard]] bool IsPlanningJobCommand(const CommandKind kind) noexcept;
 
 /// `read_planning_job`, `cancel_planning_job`, `release_planning_job`: memory
-/// only, served on the control socket.
+/// only, served on the observation socket (OD-537).
 [[nodiscard]] bool IsPlanningJobControl(const CommandKind kind) noexcept;
 
 /// Every Stop form preempts advisory planning before it is dispatched: a
@@ -299,17 +212,11 @@ DecodeProgramMockSimulationSignals(const CanonicalValue& rows);
 /// `recognized_stop`: a Stop the transport recognized but does not forward as
 /// asked (its body cannot be read, or it names another application start or
 /// none); `source_label` is the caller's label where the transport has one.
-struct RecognizedStopCommand final {
-  core::RequestKey request_key;
-  core::RequestAttributionDTO attribution;
-  std::string recognized_route;
-  std::string reason;
-  std::optional<std::string> source_label;
-};
+using RecognizedStopCommand = core::RecognizedStopIngressDTO;
 
 /// `frame_transform`: express `pose` (given in `source_frame`) in
-/// `target_frame` through the cell frame resolver. The canonical request
-/// members are retained verbatim for the response echo.
+/// `target_frame` through the cell frame resolver. The request members'
+/// canonical JSON (the schema's view of them) is kept for the response echo.
 struct FrameTransformQuery final {
   core::Pose3DTO pose;
   core::ReferenceDTO source_frame;
@@ -380,19 +287,27 @@ struct Command final {
       blackboard_publication{};
   std::optional<ProgramOperationQuery> operation_query;
   std::optional<core::OperationIntentDTO> operation;
+  std::optional<std::uint64_t> preparation_id{};  // Private L1 Start only.
+  std::optional<core::OperationNumber> blend_predecessor{};
+  std::shared_ptr<core::ExecutionDispatchToken> blend_token{};
   std::optional<core::ProgramRunExecutionCaptureDTO> program_capture;
   std::optional<core::ProgramExecutionSelectionRequestDTO> program_selection;
+  std::span<const std::string_view> selection_groups{};
   std::optional<core::ProgramNodeMotionAttentionCheckDTO> program_node_attention;
   std::optional<ProgramResetPositionRequest> reset_robot_position;
   std::uint64_t expected_hold_revision{};
   std::optional<core::ContentDigest> operation_digest;
   std::optional<core::OperationNumber> operation_id;
   std::optional<core::StopEventId> stop_event_id;
+  /// `read_stop`'s held read (OD-499 (48)): the state the client knows
+  /// (true: complete); absent: answered at once.
+  std::optional<bool> stop_known_complete;
   std::optional<core::ProgramRunNumber> program_run_id;
   std::optional<core::OperationControlRequestDTO> control;
   std::optional<core::OperationRevision> expected_operation_revision;
   std::optional<core::KernelRecoveryActionRequestDTO> operation_recovery;
   std::optional<core::StopIntentDTO> stop;
+  const core::StopIntentView *stop_view{};
   /// Body of `stop_all`, `halt` and `cell_stop`.
   std::optional<core::FullStopIntentDTO> cell_wide_stop;
   std::optional<core::ProgramRunEndIntentDTO> program_run_end;
@@ -408,6 +323,9 @@ struct Command final {
   std::optional<core::IoSignalId> io_output_signal{};
   std::variant<bool, double> io_output_value{false};
   bool io_output_manual{};
+  /// A Program write's `automatic_retries` and `anomaly_reactions`, for
+  /// `set_io_output` and `set_io_outputs`.
+  IoWriteOptions io_write_options{};
   /// `set_io_outputs` (OD-432): several outputs of one component, one write.
   std::vector<std::pair<core::IoSignalId, std::variant<bool, double>>> io_outputs{};
   std::optional<core::RuntimeScaleControlRequestDTO> runtime_scale_control;
@@ -416,6 +334,11 @@ struct Command final {
   std::uint64_t after_sequence{};
   std::size_t event_limit{};
   std::size_t trace_allowance_bytes{};
+  /// `read_volatile_motion_trace`: the page's cursor text, checked at
+  /// decode (MotionTraceCursor::Parse); empty: the first page.
+  std::string trace_cursor;
+  /// `mark_signal_recording`: the operator's reason, 1..256 bytes.
+  std::string signal_mark_reason;
   std::optional<core::ApplicationStartId> observation_after_application_start_id;
   std::optional<std::string> observation_after_source_epoch;
   std::optional<std::uint64_t> observation_after_source_sequence;
@@ -428,9 +351,54 @@ struct Command final {
   /// Host-internal, never decoded: the ticket of the planning job a
   /// submission-ordered lane entry runs.
   std::uint64_t planning_job_ticket{};
+  /// `kCellAdmission`: today's cell-admission packet.
+  std::optional<component_manager::detail::KernelCellAdmissionRpcPacket> cell_admission{};
 };
 
-[[nodiscard]] Command DecodeCommand(std::string_view bytes);
+/// Stop decode storage. Prepare on the owning thread before serving requests.
+/// Consume the command and its group views synchronously, before the next
+/// decode or release of the verified frame. The command's owning group_ids
+/// stay empty on this path.
+class StopCommandDecoder final {
+ public:
+  void prepare();
+  [[nodiscard]] static bool handles(link::Command type) noexcept;
+  [[nodiscard]] Command &decode(link::Command type, const void *body);
+  [[nodiscard]] Command &decode(const link::ExecutionCommand &command) {
+    return decode(command.command_type(), command.command());
+  }
+
+ private:
+  [[nodiscard]] Command &decode_selection(const link::StopProgramSelectionCommand &wire);
+  [[nodiscard]] Command &decode_stop(const link::StopCommand &wire);
+
+  Command command_{CommandKind::kStopProgramSelection};
+  std::array<std::string_view, core::kMaxProgramExecutionGroups> groups_{};
+  core::StopIntentView stop_intent_{};
+  std::vector<core::StopOperationTargetDTO> operation_targets_;
+  std::vector<core::StopComponentTargetView> component_targets_;
+  std::vector<core::StopResourceTargetView> resource_targets_;
+  // Park reserved storage here when an optional field is absent.
+  std::string selection_principal_;
+  std::string stopped_by_storage_;
+  std::string cell_principal_;
+  std::string program_end_principal_;
+  std::string recognized_principal_;
+  std::string recognized_source_;
+};
+
+/// The exec sockets' request: `bytes` verified as an `ExecutionCommand`
+/// (generated verifier, its depth and table bounds and file identifier), or
+/// nullptr (a shape refusal: `execution_command_invalid`, OD-470 (s)).
+[[nodiscard]] const link::ExecutionCommand *VerifiedExecutionCommand(std::string_view bytes) noexcept;
+
+/// One command table of the `Command` union (`type`, `body`), as the exec
+/// sockets and the L1 rows served by today's command carry it.
+[[nodiscard]] Command DecodeCommand(link::Command type, const void *body);
+
+[[nodiscard]] inline Command DecodeCommand(const link::ExecutionCommand &command) {
+  return DecodeCommand(command.command_type(), command.command());
+}
 
 [[nodiscard]] core::ProjectionRevisionDTO
 DecodeProjectionRevision(const CanonicalValue &value);

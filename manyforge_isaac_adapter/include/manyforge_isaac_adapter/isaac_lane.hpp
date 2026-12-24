@@ -26,7 +26,8 @@ struct IsaacLaneSettings final {
   /// `controller_manager`: the manager's process parameters (YAML scalar
   /// text), added to every Isaac robot's manager block.
   std::map<std::string, std::string, std::less<>> controller_manager;
-  /// `world_parent_frame`: the cell frame `<prefix>world` hangs from.
+  /// The execution host publishes the cell frame at identity under this
+  /// scene frame (OD-471 F1).
   std::string world_parent_frame;
   double gripper_wait_for_action_server_timeout_s{};
 };
@@ -34,8 +35,8 @@ struct IsaacLaneSettings final {
 /// The installed lane folder (`share/manyforge_isaac_adapter/lane`).
 [[nodiscard]] std::filesystem::path installed_isaac_lane_dir();
 
-/// Reads the lane folder; throws std::invalid_argument naming the missing or
-/// invalid setting.
+/// Reads the lane folder; throws `core::ProblemError` (a std::invalid_argument)
+/// with the schema path and problem kind of the missing or invalid setting.
 [[nodiscard]] IsaacLaneSettings load_isaac_lane_settings(const std::filesystem::path &lane_dir);
 
 /// The lane's `LaunchContribution` for one model row: the topic-based
@@ -79,6 +80,7 @@ struct IsaacGripperFacts final {
   double stop_finish_tolerance{};
   /// The bridge parameters file (absolute); only for `ros_gripper_command`.
   std::optional<std::filesystem::path> bridge_parameters_file;
+  double feedback_rate_hz{};
 };
 
 [[nodiscard]] IsaacGripperFacts isaac_gripper_facts(const roboplan_backend::ModelLaneRow &row,

@@ -5,6 +5,7 @@ import { authoringOperation, type BusyOperation } from '../state/busyOperation';
 import { SAVE_UNAPPLIED_NOTE, ScenarioDocumentCommands } from './ScenarioDocumentCommands';
 import { errorCatalogRow } from '../state/commandRefusal';
 import { SCENARIO_UPGRADE_CONVERSION_TEXT, SCENARIO_UPGRADE_OFFER } from '../state/scenarioUpgrade';
+import { OperationalErrorProvider, useOperationalErrors } from '../state/operationalErrors';
 
 const apiMock = vi.hoisted(() => ({
   scenarioDocuments: { list: vi.fn(), upgradeCheck: vi.fn(), upgrade: vi.fn() }, files: { browse: vi.fn() },
@@ -78,13 +79,16 @@ async function mount(documentUnavailableReason: string | null = null, motionActi
   documentPath = '/projects/current.scenario', readOnly = false, hasChanges = true,
   cellComponents: readonly string[] | null = [], scenarioReplacementUnavailableReason: string | null = null,
   busyOperation: BusyOperation | null = null, authoringAdmissionAllowed: boolean | null = null,
-  stopActive = false, unapplied = false) {
+  stopActive = false, unapplied: boolean | null = false) {
   const dom = mountedHost();
   const controller = {
     busyOperation,
     documentUnavailableReason, scenarioReplacementUnavailableReason, state: { status: 'ready',
       pendingAction: busyOperation === null ? null : 'save_scenario_document', error: null, workspace: {
       authoringWorkspace: { revision: 1 }, draft: { authoring: null }, hasUnsavedChanges: hasChanges,
+      // Null: nothing was applied since the start.
+      applied: { unavailableReason: unapplied === null
+        ? { code: 'program_applied_selection_not_found', message: 'No Scenario loaded' } : null },
       hasUnappliedChanges: unapplied } }, scenarioDocumentPath: documentPath,
     scenarioDocument: { id: readOnly ? 'Untitled' : 'current', name: 'Current', description: '', readOnly },
     saveScenarioDocument: vi.fn(), exportScenarioDocument: vi.fn(),
@@ -96,10 +100,18 @@ async function mount(documentUnavailableReason: string | null = null, motionActi
   let moving = motionActive;
   let stopping = stopActive;
   let componentAction = false;
-  const render = async () => act(() => root.render(<ScenarioDocumentCommands controller={controller}
-    motionActive={moving} newWaitReason={stopping ? 'A Stop is in progress.' : undefined}
-    componentActionActive={componentAction} cellComponents={cellComponents}
-    authoringAdmissionAllowed={admissionAllowed} />));
+  let warnings: ReturnType<typeof useOperationalErrors>['errors'] = [];
+  function WatchWarnings() {
+    warnings = useOperationalErrors().errors;
+    return null;
+  }
+  const render = async () => act(() => root.render(<OperationalErrorProvider>
+    <WatchWarnings />
+    <ScenarioDocumentCommands controller={controller}
+      motionActive={moving} newWaitReason={stopping ? 'A Stop is in progress.' : undefined}
+      componentActionActive={componentAction} cellComponents={cellComponents}
+      authoringAdmissionAllowed={admissionAllowed} />
+  </OperationalErrorProvider>));
   await render();
   unmount = async () => { await act(() => root.unmount()); };
   const rerenderAdmission = async (allowed: boolean | null) => { admissionAllowed = allowed; await render(); };
@@ -117,7 +129,7 @@ async function mount(documentUnavailableReason: string | null = null, motionActi
   const primary = (label: string) => dom.find((p) => (p.className === 'primary-action' || p.className === 'danger-button') && p.children === label);
   const rerenderComponentAction = async (running: boolean) => { componentAction = running; await render(); };
   return { ...dom, controller, click, open, confirm, choose, primary, ack, rerenderAdmission, rerenderMotion,
-    rerenderComponentAction };
+    rerenderComponentAction, warnings: () => warnings };
 }
 
 it('disables New, Save, Save As and Load while robots are moving', async () => {
@@ -276,6 +288,22 @@ it('a failed Load offers Retry Load and Load empty scenario; neither runs by its
   expect(test.controller.newScenarioDocument).toHaveBeenCalledOnce();
 });
 
+it('a failed Load shows its first failure with the catalog text and the other lines expandable', async () => {
+  const test = await mount();
+  const code = 'site_settings_unavailable';
+  vi.mocked(test.controller.loadScenarioDocument).mockImplementation(async (_path, onRefusal) => {
+    onRefusal?.('Scenario Load: Apply failed: No site settings file.', true, code,
+      ['lite6 not in the cell', 'lite_gripper not in the cell']);
+    return null;
+  });
+  await test.open('Load Scenario'); await test.choose('other');
+  expect(() => test.find((p) => p.className === 'notice severity-error')).toThrow();
+  await test.click(test.primary('Load Scenario')); await test.ack();
+  expect(test.find((p) => p.className === 'hint').children).toBe(errorCatalogRow(code)![1]);
+  expect(test.find((p) => p.className === 'notice severity-error')).toBeDefined();
+  expect(test.find((p) => p.children === 'lite_gripper not in the cell')).toBeDefined();
+});
+
 it('a refused Load offers no Retry Load', async () => {
   const test = await mount();
   vi.mocked(test.controller.loadScenarioDocument).mockImplementation(async (_path, onRefusal) => {
@@ -364,6 +392,14 @@ it('with unapplied edits Save and Save As show the note and ask before saving th
   await test.click(test.primary('Save applied state'));
   expect(test.controller.saveScenarioDocument).toHaveBeenCalledTimes(2);
   expect(test.controller.saveScenarioDocument).toHaveBeenLastCalledWith(confirmed);
+});
+
+it('before the first Apply, Save As asks only when the open Untitled was edited', async () => {
+  const label = 'Save Scenario as';
+  const untouched = await mount(null, false, '/pkg/Untitled.scenario', true, false, [], null, null, null, false, null);
+  expect(untouched.find((p) => p['aria-label'] === label)['data-tooltip']).toBe(label);
+  const edited = await mount(null, false, '/pkg/Untitled.scenario', true, true, [], null, null, null, false, null);
+  expect(edited.find((p) => p['aria-label'] === label)['data-tooltip']).toBe(`${label}: ${SAVE_UNAPPLIED_NOTE}`);
 });
 
 it('without unapplied edits Save shows no note and saves at once', async () => {
@@ -635,21 +671,23 @@ const UPGRADE_CHECK = {
   conversions: [
     { conversion: 'collision_rules', changes: ['deployment.yaml: first collision rule: clearance 0.001 m'] },
     { conversion: 'scenario_identity', changes: ['removed program.yaml: program_id'] },
-    { conversion: 'lane_labels', changes: ['program.yaml: compatibility.lanes removed'] },
+    { conversion: 'compatibility_labels', changes: ['program.yaml: compatibility removed'] },
   ],
   backupPattern: '/projects/other.before-0.4.0-YYYYMMDDTHHMMSSZ', backupPath: null,
 };
 function refusedForOldFormat(test: Awaited<ReturnType<typeof mount>>, code = 'scenario_document_dropped_fields') {
+  const disposition = vi.fn();
   vi.mocked(test.controller.loadScenarioDocument).mockImplementationOnce(async (_path, onRefusal) => {
-    onRefusal?.(OLD_FORMAT, false, code);
+    disposition(await onRefusal?.(OLD_FORMAT, false, code));
     return null;
   });
+  return disposition;
 }
 const text = (test: Awaited<ReturnType<typeof mount>>, value: string) => test.find((p) => p.children === value);
 
 it('a Load refused for an older format offers Upgrade and load, confirms it, upgrades, then loads', async () => {
   const test = await mount();
-  refusedForOldFormat(test);
+  const disposition = refusedForOldFormat(test);
   apiMock.scenarioDocuments.upgradeCheck.mockResolvedValue(UPGRADE_CHECK);
   apiMock.scenarioDocuments.upgrade.mockResolvedValue({
     ...UPGRADE_CHECK, status: 'upgraded', backupPath: '/projects/other.before-0.4.0-20261125T101500Z',
@@ -658,6 +696,8 @@ it('a Load refused for an older format offers Upgrade and load, confirms it, upg
   await test.click(test.primary('Load Scenario')); await test.ack();
 
   expect(apiMock.scenarioDocuments.upgradeCheck).toHaveBeenCalledExactlyOnceWith('/projects/other');
+  expect(disposition).toHaveBeenCalledExactlyOnceWith(true);
+  expect(test.warnings()).toEqual([]);
   expect(text(test, OLD_FORMAT)).toBeDefined();
   expect(text(test, SCENARIO_UPGRADE_OFFER)).toBeDefined();
   // The offer replaces the converter-script guidance and the Load button.
@@ -669,7 +709,7 @@ it('a Load refused for an older format offers Upgrade and load, confirms it, upg
   expect(test.find((p) => p.role === 'dialog')).toBeDefined();
   expect(text(test, SCENARIO_UPGRADE_CONVERSION_TEXT.collision_rules)).toBeDefined();
   expect(text(test, SCENARIO_UPGRADE_CONVERSION_TEXT.scenario_identity)).toBeDefined();
-  expect(text(test, SCENARIO_UPGRADE_CONVERSION_TEXT.lane_labels)).toBeDefined();
+  expect(text(test, SCENARIO_UPGRADE_CONVERSION_TEXT.compatibility_labels)).toBeDefined();
   expect(() => text(test, SCENARIO_UPGRADE_CONVERSION_TEXT.program_profile)).toThrow();
   expect(text(test, '/projects/other.before-0.4.0-YYYYMMDDTHHMMSSZ')).toBeDefined();
   expect(text(test, 'removed program.yaml: program_id')).toBeDefined();
@@ -715,6 +755,10 @@ it('a refused upgrade is shown with its reason and nothing is loaded', async () 
 
   expect(text(test, `Scenario could not be upgraded: ${reason}`)).toBeDefined();
   expect(text(test, errorCatalogRow('scenario_upgrade_conversion_failed')![1])).toBeDefined();
+  expect(test.warnings()).toEqual([expect.objectContaining({
+    title: 'Scenario upgrade refused',
+    message: `Scenario could not be upgraded: ${reason}`,
+  })]);
   expect(test.controller.loadScenarioDocument).toHaveBeenCalledOnce();
   // No second offer: Load stays the primary action.
   expect(test.primary('Load Scenario')).toBeDefined();
@@ -722,7 +766,7 @@ it('a refused upgrade is shown with its reason and nothing is loaded', async () 
 
 it('a Scenario already in the current format is never offered an upgrade', async () => {
   const test = await mount();
-  refusedForOldFormat(test, 'scenario_deployment_intent_invalid');
+  const disposition = refusedForOldFormat(test, 'scenario_deployment_intent_invalid');
   apiMock.scenarioDocuments.upgradeCheck.mockResolvedValue({
     ...UPGRADE_CHECK, status: 'current', conversions: [],
   });
@@ -730,6 +774,7 @@ it('a Scenario already in the current format is never offered an upgrade', async
   await test.click(test.primary('Load Scenario')); await test.ack();
 
   expect(apiMock.scenarioDocuments.upgradeCheck).toHaveBeenCalledOnce();
+  expect(disposition).toHaveBeenCalledExactlyOnceWith(false);
   expect(() => test.primary('Upgrade and load')).toThrow();
   expect(() => text(test, SCENARIO_UPGRADE_OFFER)).toThrow();
   expect(text(test, errorCatalogRow('scenario_deployment_intent_invalid')![1])).toBeDefined();
@@ -749,21 +794,21 @@ it('another refused Load shows its catalog guidance and asks for no upgrade', as
   expect(apiMock.scenarioDocuments.upgradeCheck).not.toHaveBeenCalled();
 });
 
-it('a lanes-only Scenario refused as older offers Upgrade and load with the lane bullet only', async () => {
+it('a compatibility-only Scenario refused as older offers Upgrade and load with its bullet only', async () => {
   const test = await mount();
   refusedForOldFormat(test);
   apiMock.scenarioDocuments.upgradeCheck.mockResolvedValue({
-    ...UPGRADE_CHECK, conversions: [{ conversion: 'lane_labels', changes: ['program.yaml: compatibility.lanes removed'] }],
+    ...UPGRADE_CHECK, conversions: [{ conversion: 'compatibility_labels', changes: ['program.yaml: compatibility removed'] }],
   });
   apiMock.scenarioDocuments.upgrade.mockResolvedValue({
     ...UPGRADE_CHECK, status: 'upgraded', backupPath: '/projects/other.before-0.4.0-20261125T101500Z',
-    conversions: [{ conversion: 'lane_labels', changes: ['program.yaml: compatibility.lanes removed'] }],
+    conversions: [{ conversion: 'compatibility_labels', changes: ['program.yaml: compatibility removed'] }],
   });
   vi.mocked(test.controller.loadScenarioDocument).mockResolvedValue({} as never);
   await test.open('Load Scenario'); await test.choose('other');
   await test.click(test.primary('Load Scenario')); await test.ack();
   await test.click(test.primary('Upgrade and load'));
-  expect(text(test, SCENARIO_UPGRADE_CONVERSION_TEXT.lane_labels)).toBeDefined();
+  expect(text(test, SCENARIO_UPGRADE_CONVERSION_TEXT.compatibility_labels)).toBeDefined();
   expect(() => text(test, SCENARIO_UPGRADE_CONVERSION_TEXT.collision_rules)).toThrow();
 
   await test.click(test.primary('Upgrade and load'));

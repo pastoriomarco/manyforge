@@ -7,6 +7,8 @@
 //   model's source URDFs.
 #include <gtest/gtest.h>
 
+#include <manyforge_core/types/typed_error.hpp>
+
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/component_spec.hpp>
 #include <manyforge_deployment/model_source.hpp>
@@ -83,7 +85,13 @@ TEST(ComponentStaticFrames, DescriptionCarriesOffsetFramesAsFixedLinks) {
   EXPECT_EQ(parsed.urdf.joints.size(), 3U);
 
   EXPECT_EQ(append_fixed_links(urdf, {}), urdf);
-  EXPECT_THROW((void)append_fixed_links("<robot name=\"x\">", joints), ModelSourceError);
+  try {
+    (void)append_fixed_links("<robot name=\"x\">", joints);
+    ADD_FAILURE() << "URDF text without its </robot> end tag was accepted";
+  } catch (const manyforge::core::ProblemError& error) {
+    EXPECT_EQ(error.problem().path, "urdf");
+    EXPECT_EQ(error.problem().problem, manyforge::core::ProblemKind::syntax);
+  }
 }
 
 // A process-less tool's static part: the links fixed to its root, with
@@ -181,9 +189,17 @@ std::vector<UrdfJointIr> retained_component_static_frames(
     if (found == links.end()) fail("an attachment link has no source symbol");
     return found->second;
   };
+  // The mounts on the component and on each mounted child that runs no
+  // process (OD-478 Q5: the camera and the tool on the D435 bracket).
+  const auto publishes_mounts_of = [&](const core::ControllableComponentId &parent) {
+    return parent == component ||
+           std::any_of(spec.mounts.begin(), spec.mounts.end(), [&](const auto &row) {
+             return row.child_runs_no_process && row.child == parent;
+           });
+  };
   for (const auto &connection : model_map.fixed_connections()) {
     const auto *attachment = std::get_if<CompositionComponentAttachment>(&connection.source);
-    if (attachment == nullptr || attachment->parent_component_id != component) continue;
+    if (attachment == nullptr || !publishes_mounts_of(attachment->parent_component_id)) continue;
     const auto &[child_model, child_root] = source_link(connection.compiled_child_link_name);
     result.push_back(UrdfJointIr{
         "~mount/" + child_root, UrdfJointType::kFixed, UrdfCoordinateKind::kNone,
@@ -285,8 +301,8 @@ TEST(ComponentDescription, CompiledLaunchValuesEqualTheEarlierHostDerivationOnEv
     const auto &sources = planning->model_source_urdfs();
     for (const auto &unit : bundle.value().cell_graph.runtime_units) {
       if (unit.runtime_profile_id.value() != host_contract::kRuntimeProfileId) continue;
-      for (const auto &profile :
-           host_contract::require_configuration(bundle, unit.runtime_unit_id).controller_profiles) {
+      const auto configuration = host_contract::require_configuration(bundle, unit.runtime_unit_id);
+      for (const auto &profile : configuration.controller_profiles) {
         const auto &id = profile.controllable_component_id;
         SCOPED_TRACE(id.value());
         const auto spec = component_spec(bundle, SiteFacts{}, id);
@@ -306,13 +322,19 @@ TEST(ComponentDescription, CompiledLaunchValuesEqualTheEarlierHostDerivationOnEv
         if (!arm.empty()) {
           ++arms;
           EXPECT_EQ(profile.joint_names, arm);
-          EXPECT_FALSE(profile.gripper_joint_name.has_value());
         } else {
           ++tools;
-          const auto gripper = BindingSourceJoints(*model_map, id, "gripper");
-          ASSERT_EQ(gripper.size(), 1U);
-          EXPECT_EQ(profile.gripper_joint_name, std::optional(gripper.front()));
           EXPECT_TRUE(profile.joint_names.empty());
+          std::size_t grippers = 0;
+          for (const auto &target : configuration.gripper_target_configurations) {
+            if (target.controllable_component_id != id) continue;
+            ++grippers;
+            SCOPED_TRACE(target.command_target_id.value());
+            const auto joints = BindingSourceJoints(*model_map, id, target.command_target_id.value());
+            ASSERT_EQ(joints.size(), 1U);
+            EXPECT_FALSE(joints.front().empty());
+          }
+          EXPECT_GT(grippers, 0U);
         }
       }
     }

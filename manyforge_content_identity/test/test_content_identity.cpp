@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
+#include <utf8proc.h>
 
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <limits>
@@ -255,5 +257,86 @@ TEST(ContentIdentity, ValidatesAndComparesExactDigestSpelling) {
   EXPECT_FALSE(digest_equal(digest, "sha256:1234"));
 }
 
+
+// OD-552: outside text that is not valid UTF-8 is kept, each invalid byte as
+// `\xNN`; valid text is kept and NFC-normalized.
+TEST(Utf8NfcEscapingInvalid, ValidTextIsKept) {
+  EXPECT_EQ(utf8_nfc_escaping_invalid("plain ASCII"), "plain ASCII");
+  EXPECT_EQ(utf8_nfc_escaping_invalid("Gr\xC3\xBC\xC3\x9F \xE2\x82\xAC \xF0\x9F\x99\x82"),
+            "Gr\xC3\xBC\xC3\x9F \xE2\x82\xAC \xF0\x9F\x99\x82");
+  EXPECT_EQ(utf8_nfc_escaping_invalid(""), "");
+}
+
+TEST(Utf8NfcEscapingInvalid, ALoneInvalidByteIsEscaped) {
+  EXPECT_EQ(utf8_nfc_escaping_invalid("temp \xB0" "C"), "temp \\xB0C");
+  EXPECT_EQ(utf8_nfc_escaping_invalid("\xFF"), "\\xFF");
+}
+
+TEST(Utf8NfcEscapingInvalid, ATruncatedSequenceAtTheEndIsEscaped) {
+  // The first two bytes of a three-byte sequence (U+20AC).
+  EXPECT_EQ(utf8_nfc_escaping_invalid("cost \xE2\x82"), "cost \\xE2\\x82");
+}
+
+TEST(Utf8NfcEscapingInvalid, OverlongAndSurrogateEncodingsAreEscaped) {
+  // Overlong '/' (C0 AF) and the surrogate U+D800 (ED A0 80).
+  EXPECT_EQ(utf8_nfc_escaping_invalid("\xC0\xAF"), "\\xC0\\xAF");
+  EXPECT_EQ(utf8_nfc_escaping_invalid("\xED\xA0\x80"), "\\xED\\xA0\\x80");
+}
+
+TEST(Utf8NfcEscapingInvalid, TextIsNfcNormalized) {
+  // Already NFC: U+00E9; decomposed: 'e' + U+0301 composes to U+00E9.
+  EXPECT_EQ(utf8_nfc_escaping_invalid("caf\xC3\xA9"), "caf\xC3\xA9");
+  EXPECT_EQ(utf8_nfc_escaping_invalid("cafe\xCC\x81"), "caf\xC3\xA9");
+  EXPECT_EQ(utf8_nfc_escaping_invalid("cafe\xCC\x81 \xB0"), "caf\xC3\xA9 \\xB0");
+  EXPECT_TRUE(is_utf8_nfc(utf8_nfc_escaping_invalid("e\xCC\x81\xFE")));
+}
+
+TEST(Utf8NfcEscapingInvalid, ALiteralEscapeInValidTextIsKeptAsIs) {
+  // Not reversible-unique by design: valid "\xB0" text and an escaped 0xB0
+  // byte read the same (diagnostic text only).
+  EXPECT_EQ(utf8_nfc_escaping_invalid("\\xB0"), "\\xB0");
+}
+
+TEST(Utf8NfcScratch, MatchesTheExistingInspectionAtTheStopReasonBound) {
+  constexpr std::size_t bytes = 1024U;
+  std::array<std::int32_t, utf8_nfc_scratch_words(bytes)> scratch;
+  std::string greek;
+  // U+0390 uses two input bytes and three code points when decomposed.
+  for (std::size_t index = 0; index < bytes / 2U; ++index) greek += "\xCE\x90";
+  ASSERT_EQ(greek.size(), bytes);
+  EXPECT_TRUE(is_utf8_nfc(greek, scratch));
+
+  for (const std::string_view text : {"", "plain ASCII", "caf\xC3\xA9", "cafe\xCC\x81",
+                                     "\xE1\xBE\x82", "\xED\x95\x9C", "\xE1\x84\x92\xE1\x85\xA1",
+                                     "\xF0\x9F\x99\x82", "\xC0\xAF", "\xED\xA0\x80", "\xE2\x82"}) {
+    EXPECT_EQ(is_utf8_nfc(text, scratch), is_utf8_nfc(text));
+  }
+  const std::string_view with_nul("\xC3\xA9\0\xC3\xA9", 5U);
+  EXPECT_EQ(is_utf8_nfc(with_nul, scratch), is_utf8_nfc(with_nul));
+  EXPECT_FALSE(is_utf8_nfc(greek, std::span(scratch).first(1U)));
+}
+
+TEST(Utf8NfcScratch, LinkedCanonicalDecompositionFitsTheScratchFormula) {
+  constexpr auto options = static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE);
+  std::array<utf8proc_uint8_t, 4U> bytes;
+  for (utf8proc_int32_t scalar = 0; scalar <= 0x10FFFF; ++scalar) {
+    if (!utf8proc_codepoint_valid(scalar)) continue;
+    const auto length = utf8proc_encode_char(scalar, bytes.data());
+    const auto words = utf8proc_decompose(bytes.data(), length, nullptr, 0, options);
+    if (words <= 0 || static_cast<std::size_t>(words) >=
+                          utf8_nfc_scratch_words(static_cast<std::size_t>(length))) {
+      FAIL() << "canonical decomposition of scalar " << scalar << " needs " << words << " words";
+    }
+  }
+}
+
 }  // namespace
 }  // namespace manyforge::content_identity
+
+// OD-552: NFC runs after escaping, so an escape's last hex letter followed by
+// a combining mark composes with it ('A' + U+0301 = U+00C1); documented, the
+// escape being diagnostic text.
+TEST(Utf8NfcEscapingInvalid, AHexLetterComposesWithAFollowingCombiningMark) {
+  EXPECT_EQ(manyforge::content_identity::utf8_nfc_escaping_invalid("\xCA\xCC\x81"), "\\xC\xC3\x81");
+  EXPECT_EQ(manyforge::content_identity::utf8_nfc_escaping_invalid("\xC3\xCC\x81"), "\\xC3\xCC\x81");  // a digit does not compose
+}

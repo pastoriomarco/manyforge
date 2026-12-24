@@ -41,7 +41,7 @@ struct PlannerExpectedFailureCase {
   std::string id;
   PlanRequestDTO request;
   std::string expected_code;
-  std::string expected_reason;
+  ErrorReason expected_reason{};
 };
 
 struct PlannerIkConformanceCase {

@@ -40,7 +40,7 @@ struct SceneOwner final {
       kRequestKey,
       core::RequestReplayStatusDTO::kAcceptedNew,
       false,
-      core::ErrorDTO{"stale_revision", "revision changed", {}},
+      core::MakeError("stale_revision"),
       std::nullopt,
       std::nullopt,
       core::SceneProjectionCommitStatusDTO::kNotAttempted,
@@ -84,8 +84,7 @@ TEST(SceneAdmissionReconciliation,
      NotAttemptedWithRetainedOutcomeStillRequiresSettlement) {
   SceneOwner owner;
   owner.retained = true;
-  owner.result.error = core::ErrorDTO{
-      "authoring_not_ready", "claim acquisition was refused", {}};
+  owner.result.error = core::MakeError("authoring_not_ready");
   std::atomic<bool> reconciled{true};
   EXPECT_FALSE(
       detail::CommitSceneWithAdmissionObservation(owner, Request(), reconciled)
@@ -97,8 +96,7 @@ TEST(SceneAdmissionReconciliation,
 TEST(SceneAdmissionReconciliation,
      UnavailableReconciliationOfEarlierClaimsStaysClosedWithoutCurrentOutcome) {
   SceneOwner owner;
-  owner.result.error = core::ErrorDTO{
-      "kernel_owner_unavailable", "earlier claim settlement unavailable", {}};
+  owner.result.error = core::MakeError("kernel_owner_unavailable");
   std::atomic<bool> reconciled{true};
   static_cast<void>(detail::CommitSceneWithAdmissionObservation(
       owner, Request(), reconciled));
@@ -111,9 +109,7 @@ TEST(SceneAdmissionReconciliation,
   SceneOwner owner;
   owner.lookup_throws = true; // the owner refuses a lookup of another intent
   owner.result.replay_status = core::RequestReplayStatusDTO::kRequestIdConflict;
-  owner.result.error = core::ErrorDTO{
-      "request_id_conflict", "scene request ID was reused with different intent",
-      {}};
+  owner.result.error = core::MakeError("request_id_conflict");
   std::atomic<bool> reconciled{true};
   const auto result =
       detail::CommitSceneWithAdmissionObservation(owner, Request(), reconciled);

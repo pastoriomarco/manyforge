@@ -11,6 +11,7 @@
 #include <utility>
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/types/client_address.hpp>
 
 namespace manyforge::headless {
 namespace {
@@ -25,61 +26,78 @@ constexpr std::size_t kMetricSampleRetention = 4096U;
 constexpr std::size_t kActivationSampleRetention = 4096U;
 constexpr std::size_t kPerConditionActivationRetention = 64U;
 
-[[noreturn]] void AlarmFail(const std::string &code,
-                            const std::string &message) {
-  throw OperatorAlarmError(code, message);
+/// A refused alarm mutation: `code` with the typed problem of `path`.
+[[noreturn]] void AlarmFail(const std::string_view code,
+                            const std::string_view path,
+                            const core::ProblemKind kind) {
+  throw OperatorAlarmError(
+      core::ProblemError(std::string(path), kind).AsError(code));
 }
 
-void Require(const bool condition, const std::string &code,
-             const std::string &message) {
+void Require(const bool condition, const std::string_view code,
+             const std::string_view path, const core::ProblemKind kind) {
   if (!condition) {
-    AlarmFail(code, message);
+    AlarmFail(code, path, kind);
   }
 }
 
-void ValidateText(const std::string &value, const std::string_view label,
+void ValidateText(const std::string &value, const std::string_view path,
                   const std::size_t maximum_bytes,
                   const bool allow_empty = false) {
-  Require((allow_empty || !value.empty()) && value.size() <= maximum_bytes &&
-              content_identity::is_utf8_nfc(value),
-          "operator_alarm_value_invalid",
-          std::string(label) + " must be bounded NFC UTF-8");
+  Require(allow_empty || !value.empty(), "operator_alarm_value_invalid", path,
+          core::ProblemKind::empty);
+  Require(value.size() <= maximum_bytes, "operator_alarm_value_invalid", path,
+          core::ProblemKind::too_large);
+  Require(content_identity::is_utf8_nfc(value), "operator_alarm_value_invalid",
+          path, core::ProblemKind::not_canonical);
 }
 
-void ValidateSafeInteger(const std::uint64_t value,
-                         const std::string_view label,
+void ValidateSafeInteger(const std::uint64_t value, const std::string_view path,
                          const bool nonzero = false) {
-  Require(value <= kMaximumSafeInteger && (!nonzero || value != 0U),
-          "operator_alarm_value_invalid",
-          std::string(label) + " must be an I-JSON safe integer");
+  Require(value <= kMaximumSafeInteger, "operator_alarm_value_invalid", path,
+          core::ProblemKind::out_of_range);
+  Require(!nonzero || value != 0U, "operator_alarm_value_invalid", path,
+          core::ProblemKind::invalid_value);
 }
 
 void ValidateCaller(const AlarmCallerAttribution &caller) {
-  Require(caller.request_key.size() == 32U &&
-              std::ranges::all_of(caller.request_key,
-                                  [](const char character) {
-                                    return (character >= '0' &&
-                                            character <= '9') ||
-                                           (character >= 'a' &&
-                                            character <= 'f');
-                                  }),
-          "operator_alarm_value_invalid",
-          "request_key must be exactly 32 lowercase hex characters");
+  Require(caller.request_key.size() == 32U, "operator_alarm_value_invalid",
+          "request_key", core::ProblemKind::invalid_identifier);
+  Require(std::ranges::all_of(caller.request_key,
+                              [](const char character) {
+                                return (character >= '0' &&
+                                        character <= '9') ||
+                                       (character >= 'a' &&
+                                        character <= 'f');
+                              }),
+          "operator_alarm_value_invalid", "request_key",
+          core::ProblemKind::invalid_identifier);
   ValidateText(caller.source_label, "source_label", kMaximumIdentityBytes);
-  ValidateText(caller.transport_kind, "transport_kind", kMaximumIdentityBytes);
-  ValidateText(caller.adapter_id, "adapter_id", kMaximumIdentityBytes);
-  ValidateText(caller.assurance, "assurance", kMaximumIdentityBytes);
-  if (caller.trusted_principal_id.has_value()) {
-    ValidateText(*caller.trusted_principal_id, "trusted_principal_id",
-                 kMaximumIdentityBytes);
+  Require(caller.transport == "ros" || caller.transport == "http" ||
+              caller.transport == "internal" || caller.transport == "ws" ||
+              caller.transport == "mcp",
+          "operator_alarm_value_invalid", "transport",
+          core::ProblemKind::unsupported);
+  Require(caller.assurance == "unverified" ||
+              caller.assurance == "externally_authenticated",
+          "operator_alarm_value_invalid", "assurance",
+          core::ProblemKind::unsupported);
+  if (caller.principal_id.has_value()) {
+    ValidateText(*caller.principal_id, "principal_id", kMaximumIdentityBytes);
     Require(caller.assurance != "unverified", "operator_alarm_value_invalid",
-            "trusted_principal_id requires adapter-stamped assurance");
+            "principal_id", core::ProblemKind::invalid_value);
   }
+  if (caller.client_address.has_value())
+    Require(core::ParseClientAddress(*caller.client_address).has_value(),
+            "operator_alarm_value_invalid", "client_address",
+            core::ProblemKind::invalid_value);
+  if (caller.request_id.has_value())
+    ValidateText(*caller.request_id, "request_id", kMaximumIdentityBytes);
 }
 
-void Advance(std::uint64_t &value, const std::string_view label) {
-  Require(value < kMaximumSafeInteger, "operator_alarm_identity_exhausted",
-          std::string(label) + " is exhausted");
+void Advance(std::uint64_t &value, const std::string_view path) {
+  Require(value < kMaximumSafeInteger, "operator_alarm_identity_exhausted", path,
+          core::ProblemKind::out_of_range);
   ++value;
 }
 
@@ -117,10 +135,9 @@ CanonicalValue Number(const std::uint64_t value, const std::string_view label,
   return CanonicalValue(static_cast<double>(value));
 }
 
-CanonicalValue Number(const std::int64_t value, const std::string_view label) {
-  Require(value >= 0,
-          "operator_alarm_value_invalid",
-          std::string(label) + " must be a nonnegative int64");
+CanonicalValue Number(const std::int64_t value, const std::string_view path) {
+  Require(value >= 0, "operator_alarm_value_invalid", path,
+          core::ProblemKind::out_of_range);
   return content_identity::nonnegative_int64_value(value);
 }
 
@@ -252,27 +269,33 @@ AlarmLifecycleOwner::AlarmLifecycleOwner(
   ValidateText(owner_id_, "owner_id", kMaximumIdentityBytes);
   ValidateText(owner_host_boot_id_, "owner_host_boot_id",
                kMaximumIdentityBytes);
-  Require(static_cast<bool>(monotonic_clock_) && static_cast<bool>(wall_clock_),
-          "operator_alarm_configuration_invalid",
-          "both alarm-owner clocks are required");
-  Require(!required_domains_.empty() &&
-              std::none_of(required_domains_.begin(), required_domains_.end(),
-                           [](const auto &domain) { return domain.empty(); }),
-          "operator_alarm_configuration_invalid",
-          "required source domains must be non-empty");
+  Require(static_cast<bool>(monotonic_clock_),
+          "operator_alarm_configuration_invalid", "monotonic_clock",
+          core::ProblemKind::missing);
+  Require(static_cast<bool>(wall_clock_),
+          "operator_alarm_configuration_invalid", "wall_clock",
+          core::ProblemKind::missing);
+  Require(!required_domains_.empty(),
+          "operator_alarm_configuration_invalid", "required_domains",
+          core::ProblemKind::empty);
+  Require(std::none_of(required_domains_.begin(), required_domains_.end(),
+                       [](const auto &domain) { return domain.empty(); }),
+          "operator_alarm_configuration_invalid", "required_domains",
+          core::ProblemKind::invalid_value);
   Require(terminal_retention_ != 0U &&
               terminal_retention_ <= kDefaultTerminalAlarmRetention,
-          "operator_alarm_configuration_invalid",
-          "terminal retention must be between 1 and 4096");
+          "operator_alarm_configuration_invalid", "terminal_retention",
+          core::ProblemKind::out_of_range);
   Require(condition_capacity_ != 0U && condition_capacity_ <= 100000U,
-          "operator_alarm_configuration_invalid",
-          "condition capacity is invalid");
+          "operator_alarm_configuration_invalid", "condition_capacity",
+          core::ProblemKind::out_of_range);
   Require(live_alarm_capacity_ != 0U &&
-              live_alarm_capacity_ <= kMaximumLiveAlarmCapacity &&
-              live_alarm_capacity_ <= condition_capacity_,
-          "operator_alarm_configuration_invalid",
-          "live alarm capacity must be between 1 and 256 and cannot exceed "
-          "condition capacity");
+              live_alarm_capacity_ <= kMaximumLiveAlarmCapacity,
+          "operator_alarm_configuration_invalid", "live_alarm_capacity",
+          core::ProblemKind::out_of_range);
+  Require(live_alarm_capacity_ <= condition_capacity_,
+          "operator_alarm_configuration_invalid", "live_alarm_capacity",
+          core::ProblemKind::invalid_value);
   static_cast<void>(MonotonicNow());
   static_cast<void>(WallNow());
   metrics_.insert_or_assign("owner_restarts", 1U);
@@ -282,7 +305,7 @@ AlarmLifecycleOwner::AlarmLifecycleOwner(
 }
 
 void AlarmLifecycleOwner::AdvanceGenerationLocked() {
-  Advance(generation_, "owner generation");
+  Advance(generation_, "owner_generation");
   // Rebuilt under the owner lock, so it names exactly this generation's
   // state; only the pointer swap takes the publication lock.
   auto projection =
@@ -299,10 +322,10 @@ void AlarmLifecycleOwner::ReplaceResourceRegistry(
   ValidateText(registry.graph_revision, "graph_revision",
                kMaximumIdentityBytes);
   Require(registry.resource_ids.size() <= kMaximumAlarmResourceRegistry,
-          "operator_alarm_configuration_invalid",
-          "resource registry exceeds the 4096-resource bound");
+          "operator_alarm_configuration_invalid", "resource_ids",
+          core::ProblemKind::cardinality);
   for (const auto &resource : registry.resource_ids) {
-    ValidateText(resource, "resource_id", kMaximumIdentityBytes);
+    ValidateText(resource, "resource_ids", kMaximumIdentityBytes);
   }
   std::lock_guard lock(mutex_);
   const bool identity_changed =
@@ -313,28 +336,28 @@ void AlarmLifecycleOwner::ReplaceResourceRegistry(
   Increment(metrics_, "resource_registry_replacements");
   if (identity_changed) {
     AdvanceGenerationLocked();
-    Advance(state_revision_, "state revision");
+    Advance(state_revision_, "state_revision");
   }
 }
 
 std::int64_t AlarmLifecycleOwner::MonotonicNow() const {
   const auto value = monotonic_clock_();
-  Require(value >= 0,
-          "operator_alarm_clock_invalid",
-          "alarm monotonic clock returned an invalid value");
+  Require(value >= 0, "operator_alarm_clock_invalid", "monotonic_clock",
+          core::ProblemKind::out_of_range);
   return value;
 }
 
-std::string AlarmLifecycleOwner::WallNow() const {
-  auto value = wall_clock_();
-  ValidateText(value, "wall clock", 128U);
+std::int64_t AlarmLifecycleOwner::WallNow() const {
+  const auto value = wall_clock_();
+  Require(value >= 0, "operator_alarm_clock_invalid", "wall_clock",
+          core::ProblemKind::out_of_range);
   return value;
 }
 
 void AlarmLifecycleOwner::RegisterSource(
     std::string domain, std::string source_id, std::string adapter_id,
     std::string source_epoch, const std::uint64_t source_epoch_order) {
-  ValidateText(domain, "source domain", 128U);
+  ValidateText(domain, "domain", 128U);
   ValidateText(source_id, "source_id", kMaximumIdentityBytes);
   ValidateText(adapter_id, "adapter_id", kMaximumIdentityBytes);
   ValidateText(source_epoch, "source_epoch", kMaximumIdentityBytes);
@@ -348,22 +371,24 @@ void AlarmLifecycleOwner::RegisterSource(
     }
   }
   Require(adapter_matches, "operator_alarm_source_adapter_unknown",
-          "source adapter is not catalogued for this domain");
+          "adapter_id", core::ProblemKind::unknown_reference);
 
   std::lock_guard lock(mutex_);
   const auto found = sources_.find(source_id);
   if (found != sources_.end()) {
-    Require(found->second.domain == domain &&
-                found->second.adapter_id == adapter_id,
-            "operator_alarm_source_registration_conflict",
-            "source changed its domain or adapter authority");
+    Require(found->second.domain == domain,
+            "operator_alarm_source_registration_conflict", "domain",
+            core::ProblemKind::mismatch);
+    Require(found->second.adapter_id == adapter_id,
+            "operator_alarm_source_registration_conflict", "adapter_id",
+            core::ProblemKind::mismatch);
     Require(source_epoch_order >= found->second.source_epoch_order,
-            "operator_alarm_source_epoch_stale",
-            "source registered an older epoch");
+            "operator_alarm_source_epoch_stale", "source_epoch_order",
+            core::ProblemKind::stale);
     if (source_epoch_order == found->second.source_epoch_order) {
       Require(source_epoch == found->second.source_epoch,
-              "operator_alarm_source_epoch_conflict",
-              "source epoch order was reused");
+              "operator_alarm_source_epoch_conflict", "source_epoch_order",
+              core::ProblemKind::duplicate);
       return;
     }
   }
@@ -375,7 +400,7 @@ void AlarmLifecycleOwner::RegisterSource(
                          source_epoch_order, AlarmConditionQuality::kUnknown,
                          false});
   AdvanceGenerationLocked();
-  Advance(state_revision_, "state revision");
+  Advance(state_revision_, "state_revision");
 }
 
 void AlarmLifecycleOwner::CompleteSourceSnapshot(
@@ -384,10 +409,10 @@ void AlarmLifecycleOwner::CompleteSourceSnapshot(
   std::lock_guard lock(mutex_);
   const auto found = sources_.find(std::string(source_id));
   Require(found != sources_.end(), "operator_alarm_source_unregistered",
-          "source snapshot belongs to an unregistered source");
+          "source_id", core::ProblemKind::unknown_reference);
   Require(found->second.source_epoch == source_epoch,
-          "operator_alarm_source_epoch_stale",
-          "source snapshot belongs to a stale epoch");
+          "operator_alarm_source_epoch_stale", "source_epoch",
+          core::ProblemKind::stale);
   if (found->second.snapshot_complete && found->second.quality == quality) {
     return;
   }
@@ -397,7 +422,7 @@ void AlarmLifecycleOwner::CompleteSourceSnapshot(
     Increment(metrics_, "source_quality_unknown_observations");
   }
   AdvanceGenerationLocked();
-  Advance(state_revision_, "state revision");
+  Advance(state_revision_, "state_revision");
 }
 
 void AlarmLifecycleOwner::MarkSourceQualityUnknown(
@@ -405,10 +430,10 @@ void AlarmLifecycleOwner::MarkSourceQualityUnknown(
   std::lock_guard lock(mutex_);
   const auto found = sources_.find(std::string(source_id));
   Require(found != sources_.end(), "operator_alarm_source_unregistered",
-          "quality update belongs to an unregistered source");
+          "source_id", core::ProblemKind::unknown_reference);
   Require(found->second.source_epoch == source_epoch,
-          "operator_alarm_source_epoch_stale",
-          "quality update belongs to a stale epoch");
+          "operator_alarm_source_epoch_stale", "source_epoch",
+          core::ProblemKind::stale);
   if (!found->second.snapshot_complete &&
       found->second.quality == AlarmConditionQuality::kUnknown) {
     return;
@@ -417,7 +442,7 @@ void AlarmLifecycleOwner::MarkSourceQualityUnknown(
   found->second.quality = AlarmConditionQuality::kUnknown;
   Increment(metrics_, "source_quality_unknown_observations");
   AdvanceGenerationLocked();
-  Advance(state_revision_, "state revision");
+  Advance(state_revision_, "state_revision");
 }
 
 void AlarmLifecycleOwner::EnsureConditionCapacityLocked(
@@ -438,9 +463,9 @@ void AlarmLifecycleOwner::EnsureConditionCapacityLocked(
           "condition capacity is exhausted; existing live attention was "
           "retained");
       AdvanceGenerationLocked();
-      Advance(state_revision_, "state revision");
+      Advance(state_revision_, "state_revision");
       AlarmFail("operator_alarm_condition_capacity_exhausted",
-                "condition capacity is exhausted");
+                "condition_capacity", core::ProblemKind::cardinality);
     }
     condition_activations_ns_.erase(removable->first);
     points_.erase(removable);
@@ -468,9 +493,9 @@ void AlarmLifecycleOwner::EnsureLiveAlarmCapacityLocked(
       "live alarm capacity is exhausted; existing live attention was "
       "retained");
   AdvanceGenerationLocked();
-  Advance(state_revision_, "state revision");
+  Advance(state_revision_, "state_revision");
   AlarmFail("operator_alarm_condition_capacity_exhausted",
-            "live alarm capacity is exhausted");
+            "live_alarm_capacity", core::ProblemKind::cardinality);
 }
 
 void AlarmLifecycleOwner::AppendTerminalLocked(
@@ -545,18 +570,22 @@ AlarmLifecycleOwner::SubmitImpl(AlarmConditionUpdate update,
                                 const std::int64_t received_at_ns) {
   const auto *definition = catalog_.Find(update.definition_id);
   Require(definition != nullptr, "operator_alarm_definition_unknown",
-          "condition update names an unknown definition");
+          "definition_id", core::ProblemKind::unknown_reference);
   const auto condition_id =
       CanonicalAlarmConditionId(catalog_, *definition, update.subject);
   Require(update.subject.subject_kind != "cell" ||
-              (update.subject.subject_id == cell_id_ &&
-               update.subject.resource_ids.empty()),
-          "operator_alarm_scope_invalid", "cell-global alarm scope is invalid");
+              update.subject.subject_id == cell_id_,
+          "operator_alarm_scope_invalid", "subject.subject_id",
+          core::ProblemKind::mismatch);
+  Require(update.subject.subject_kind != "cell" ||
+              update.subject.resource_ids.empty(),
+          "operator_alarm_scope_invalid", "subject.resource_ids",
+          core::ProblemKind::invalid_value);
   if (update.subject.subject_kind != "cell" &&
       definition->requires_motion_attention) {
     Require(!update.subject.resource_ids.empty(),
-            "operator_alarm_scope_invalid",
-            "motion-attention scope requires canonical resources");
+            "operator_alarm_scope_invalid", "subject.resource_ids",
+            core::ProblemKind::empty);
   }
 
   std::lock_guard lock(mutex_);
@@ -565,35 +594,25 @@ AlarmLifecycleOwner::SubmitImpl(AlarmConditionUpdate update,
   // A return to normal of an already retained condition is accepted after
   // its resources leave the configuration, so a replaced configuration
   // neither erases nor strands the alarm it once admitted.
-  std::vector<std::string> inactive_resources;
-  for (const auto &resource : update.subject.resource_ids) {
-    if (!resource_registry_.has_value() ||
-        !resource_registry_->resource_ids.contains(resource)) {
-      inactive_resources.push_back(resource);
-    }
-  }
-  if (!inactive_resources.empty() &&
-      (update.active || found == points_.end())) {
-    std::string message =
-        "alarm scope names resources outside the active configuration (";
-    message += resource_registry_.has_value()
-                   ? "retained bundle " + resource_registry_->retained_bundle_id
-                   : std::string("no active configuration observed");
-    message += "):";
-    for (const auto &resource : inactive_resources) {
-      message += " " + resource;
-    }
-    AlarmFail("operator_alarm_scope_inactive", message);
+  const bool inactive_scope = std::any_of(
+      update.subject.resource_ids.begin(), update.subject.resource_ids.end(),
+      [this](const std::string &resource) {
+        return !resource_registry_.has_value() ||
+               !resource_registry_->resource_ids.contains(resource);
+      });
+  if (inactive_scope && (update.active || found == points_.end())) {
+    AlarmFail("operator_alarm_scope_inactive", "subject.resource_ids",
+              core::ProblemKind::unknown_reference);
   }
   const auto source = sources_.find(update.source_id);
   Require(source != sources_.end(), "operator_alarm_source_unregistered",
-          "condition update source is unregistered");
+          "source_id", core::ProblemKind::unknown_reference);
   Require(source->second.adapter_id == definition->adapter_id,
-          "operator_alarm_source_adapter_mismatch",
-          "source adapter cannot update this definition");
+          "operator_alarm_source_adapter_mismatch", "adapter_id",
+          core::ProblemKind::mismatch);
   Require(source->second.source_epoch == update.source_epoch,
-          "operator_alarm_source_epoch_stale",
-          "condition update belongs to a stale registered epoch");
+          "operator_alarm_source_epoch_stale", "source_epoch",
+          core::ProblemKind::stale);
   const auto point =
       found == points_.end()
           ? AlarmPointState{condition_id, 0U, std::nullopt, std::nullopt}
@@ -623,7 +642,7 @@ AlarmLifecycleOwner::SubmitImpl(AlarmConditionUpdate update,
   EnsureConditionCapacityLocked(condition_id);
   points_.insert_or_assign(condition_id, transition.point);
   if (transition.activation_changed) {
-    Advance(activation_serial_, "activation serial");
+    Advance(activation_serial_, "activation_serial");
   }
   if (transition.terminal_record.has_value()) {
     AppendTerminalLocked(*transition.terminal_record);
@@ -682,7 +701,7 @@ AlarmLifecycleOwner::SubmitImpl(AlarmConditionUpdate update,
   if (transition.status != "normal_observed" || reconciliation_changed) {
     AdvanceGenerationLocked();
   }
-  Advance(state_revision_, "state revision");
+  Advance(state_revision_, "state_revision");
   StampFactsLocked(transition.lifecycle_facts);
   RecordIngestLatencyLocked(ingest_started_ns);
   return {
@@ -719,23 +738,24 @@ AlarmMutation AlarmLifecycleOwner::AcknowledgeImpl(
     const AlarmCallerAttribution &caller, std::optional<std::string> reason,
     const bool confirmed) {
   Require(confirmed, "operator_alarm_acknowledgement_confirmation_required",
-          "alarm acknowledgement requires confirmation");
+          "confirmed", core::ProblemKind::not_allowed);
   ValidateCaller(caller);
   if (reason.has_value()) {
     ValidateText(*reason, "reason", kMaximumReasonBytes);
   }
   const auto acknowledged_at_ns = MonotonicNow();
-  auto acknowledged_at_wall = WallNow();
+  const auto acknowledged_at_utc_ns = WallNow();
   std::lock_guard lock(mutex_);
   const auto found = points_.find(std::string(condition_id));
   Require(found != points_.end() && found->second.record.has_value(),
-          "operator_alarm_not_found", "alarm condition is not live");
+          "operator_alarm_not_found", "condition_id",
+          core::ProblemKind::unknown_reference);
   const auto *definition = catalog_.Find(found->second.record->definition_id);
   Require(definition != nullptr, "operator_alarm_catalog_unavailable",
-          "live alarm definition is missing from the catalog");
+          "definition_id", core::ProblemKind::unknown_reference);
   auto transition = ReduceAlarmAcknowledgement(
       *definition, found->second, activation_id, expected_record_revision,
-      caller, reason, acknowledged_at_ns, std::move(acknowledged_at_wall));
+      caller, reason, acknowledged_at_ns, acknowledged_at_utc_ns);
   if (!transition.changed) {
     return {transition.status,       false, generation_, state_revision_,
             {*found->second.record}, {}};
@@ -755,7 +775,7 @@ AlarmMutation AlarmLifecycleOwner::AcknowledgeImpl(
     acknowledgement_latency_ns_.pop_front();
   }
   AdvanceGenerationLocked();
-  Advance(state_revision_, "state revision");
+  Advance(state_revision_, "state_revision");
   StampFactsLocked(transition.lifecycle_facts);
   return {transition.status,
           true,
@@ -803,28 +823,28 @@ AlarmMutation AlarmLifecycleOwner::AcknowledgeAllImpl(
     const AlarmCallerAttribution &caller, std::optional<std::string> reason,
     const bool confirmed) {
   Require(confirmed, "operator_alarm_acknowledge_all_confirmation_required",
-          "acknowledge-all requires confirmation");
+          "confirmed", core::ProblemKind::not_allowed);
   ValidateCaller(caller);
   Require(members.size() <= kMaximumAlarmBulkMembers,
-          "operator_alarm_acknowledge_all_members_invalid",
-          "acknowledge-all membership exceeds the 256-member bound");
+          "operator_alarm_acknowledge_all_members_invalid", "members",
+          core::ProblemKind::cardinality);
   if (reason.has_value()) {
     ValidateText(*reason, "reason", kMaximumReasonBytes);
   }
   std::sort(members.begin(), members.end());
   Require(std::adjacent_find(members.begin(), members.end()) == members.end(),
-          "operator_alarm_acknowledge_all_duplicate_member",
-          "acknowledge-all membership contains a duplicate");
+          "operator_alarm_acknowledge_all_duplicate_member", "members",
+          core::ProblemKind::duplicate);
   const auto acknowledged_at_ns = MonotonicNow();
-  auto acknowledged_at_wall = WallNow();
+  const auto acknowledged_at_utc_ns = WallNow();
 
   std::lock_guard lock(mutex_);
   Require(expected_generation == generation_,
-          "operator_alarm_owner_generation_stale",
-          "alarm membership changed before acknowledgement");
+          "operator_alarm_owner_generation_stale", "expected_generation",
+          core::ProblemKind::stale);
   const auto current = UnacknowledgedMembershipLocked(false);
-  Require(members == current, "operator_alarm_membership_mismatch",
-          "acknowledge-all must name the exact current membership");
+  Require(members == current, "operator_alarm_membership_mismatch", "members",
+          core::ProblemKind::mismatch);
   if (current.empty()) {
     return {"already_empty", false, generation_, state_revision_, {}, {}};
   }
@@ -835,11 +855,11 @@ AlarmMutation AlarmLifecycleOwner::AcknowledgeAllImpl(
     const auto point = points_.find(member.condition_id);
     const auto *definition = catalog_.Find(point->second.record->definition_id);
     Require(definition != nullptr, "operator_alarm_catalog_unavailable",
-            "live alarm definition is missing from the catalog");
+            "definition_id", core::ProblemKind::unknown_reference);
     transitions.push_back(ReduceAlarmAcknowledgement(
         *definition, point->second, member.activation_id,
         member.record_revision, caller, reason, acknowledged_at_ns,
-        acknowledged_at_wall));
+        acknowledged_at_utc_ns));
   }
   for (std::size_t index = 0U; index < current.size(); ++index) {
     auto &transition = transitions[index];
@@ -866,7 +886,7 @@ AlarmMutation AlarmLifecycleOwner::AcknowledgeAllImpl(
     acknowledgement_latency_ns_.pop_front();
   }
   AdvanceGenerationLocked();
-  Advance(state_revision_, "state revision");
+  Advance(state_revision_, "state_revision");
 
   std::vector<AlarmLifecycleFact> facts;
   std::vector<OperatorAlarmRecord> records;
@@ -890,7 +910,7 @@ AlarmMutation AlarmLifecycleOwner::AcknowledgeAllImpl(
       generation_,
       application_start_id_,
       acknowledged_at_ns,
-      acknowledged_at_wall,
+      acknowledged_at_utc_ns,
       std::nullopt,
       std::nullopt,
       std::nullopt,
@@ -942,7 +962,7 @@ AlarmLifecycleOwner::Snapshot(const std::optional<std::size_t> limit,
                               const AlarmSnapshotOrdering ordering) const {
   if (limit.has_value()) {
     Require(*limit <= kMaximumAlarmSnapshotPage, "operator_alarm_limit_invalid",
-            "alarm page limit exceeds 128");
+            "limit", core::ProblemKind::out_of_range);
   }
   const auto timestamp_ns = MonotonicNow();
   std::lock_guard lock(mutex_);
@@ -1067,12 +1087,22 @@ AlarmLifecycleOwner::Snapshot(const std::optional<std::size_t> limit,
   };
 }
 
+std::optional<std::uint64_t>
+AlarmLifecycleOwner::DefinitionVersion(
+    const std::string_view definition_id) const noexcept {
+  const auto *definition = catalog_.Find(definition_id);
+  if (definition == nullptr) {
+    return std::nullopt;
+  }
+  return definition->version;
+}
+
 std::optional<AlarmPointState>
 AlarmLifecycleOwner::ConditionPoint(const std::string_view definition_id,
                                     const AlarmSubject &subject) const {
   const auto *definition = catalog_.Find(definition_id);
   Require(definition != nullptr, "operator_alarm_definition_unknown",
-          "condition lookup names an unknown definition");
+          "definition_id", core::ProblemKind::unknown_reference);
   const auto condition_id =
       CanonicalAlarmConditionId(catalog_, *definition, subject);
   std::lock_guard lock(mutex_);
@@ -1082,8 +1112,8 @@ AlarmLifecycleOwner::ConditionPoint(const std::string_view definition_id,
 std::vector<OperatorAlarmRecord> AlarmLifecycleOwner::TerminalRecords(
     const std::optional<std::size_t> limit) const {
   if (limit.has_value()) {
-    Require(*limit <= terminal_retention_, "operator_alarm_limit_invalid",
-            "terminal record limit exceeds retention");
+    Require(*limit <= terminal_retention_, "operator_alarm_limit_invalid", "limit",
+            core::ProblemKind::out_of_range);
   }
   std::lock_guard lock(mutex_);
   const auto count = limit.has_value()
@@ -1105,8 +1135,8 @@ AlarmLifecycleOwner::MotionAttentionProjection() const {
 
 void AlarmLifecycleOwner::MarkHealthUnavailable(std::string code,
                                                 std::string message) {
-  ValidateText(code, "health code", 256U);
-  ValidateText(message, "health message", kMaximumHealthMessageBytes);
+  ValidateText(code, "health_code", 256U);
+  ValidateText(message, "health_message", kMaximumHealthMessageBytes);
   std::lock_guard lock(mutex_);
   MarkHealthUnavailableLocked(std::move(code), std::move(message));
 }
@@ -1114,8 +1144,8 @@ void AlarmLifecycleOwner::MarkHealthUnavailable(std::string code,
 void AlarmLifecycleOwner::MarkHealthUnavailableIf(
     std::string code, std::string message,
     const std::function<bool()> &still_unavailable) {
-  ValidateText(code, "health code", 256U);
-  ValidateText(message, "health message", kMaximumHealthMessageBytes);
+  ValidateText(code, "health_code", 256U);
+  ValidateText(message, "health_message", kMaximumHealthMessageBytes);
   std::lock_guard lock(mutex_);
   // Decided in the same critical section as `ReconcileHealth`, so a fact
   // reconciled concurrently is never re-marked from a stale observation.
@@ -1137,7 +1167,7 @@ void AlarmLifecycleOwner::MarkHealthUnavailableLocked(std::string code,
   }
   health_errors_.insert_or_assign(std::move(code), std::move(message));
   AdvanceGenerationLocked();
-  Advance(state_revision_, "state revision");
+  Advance(state_revision_, "state_revision");
 }
 
 void AlarmLifecycleOwner::ReconcileHealth(const std::string_view code) {
@@ -1147,7 +1177,7 @@ void AlarmLifecycleOwner::ReconcileHealth(const std::string_view code) {
       Increment(metrics_, "historian_delivery_recoveries");
     }
     AdvanceGenerationLocked();
-    Advance(state_revision_, "state revision");
+    Advance(state_revision_, "state_revision");
   }
 }
 

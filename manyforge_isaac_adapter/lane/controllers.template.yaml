@@ -31,7 +31,7 @@
     allow_partial_joints_goal: false
     interpolation_method: splines
     interpolate_from_desired_state: true
-    allow_trajectory_replacement: false
+    allow_trajectory_replacement: true
     set_last_command_interface_value_as_state_on_activation: true
     constraints:
       decelerate_on_cancel: true

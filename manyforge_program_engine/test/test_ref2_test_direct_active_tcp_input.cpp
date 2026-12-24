@@ -4,6 +4,7 @@
 // resolver's snapshot is the attempt inputs of ResolveAttemptInputs here; the
 // derived key is given (its derivation is the captured node's, S2.7).
 
+#include "link_frame_support.hpp"
 #include "value_test_support.hpp"
 
 #include "manyforge_program_engine/attempt_inputs.hpp"
@@ -13,19 +14,25 @@ namespace {
 
 using Object = CanonicalValue::Object;
 
-/// The timer kind's catalog parameter; every check passes.
-class TimerCatalog final : public NodeParameterRules {
- public:
-  const std::vector<CatalogParameter> *Parameters(const std::string_view node_id) const override {
-    return node_id == "timer" ? &parameters_ : nullptr;
-  }
-  std::optional<Problem> Check(std::string_view, const Object &, const ValueStore &) const override {
-    return std::nullopt;
-  }
+/// OD-493: the rules are the build's own catalog; the parameters are typed:
+/// the catalog defaults, then `literals`, as the captured Program reads them.
+AttemptInputRequest Request(const std::string &node_id, std::string instance, Object literals = {}) {
+  AttemptInputRequest request;
+  request.kind = params::KindOf(node_id).value_or(link::NodeParameters::NONE);
+  request.node_instance_id = std::move(instance);
+  if (const auto problem =
+          params::FromCanonicalValue(request.kind, CanonicalValue(std::move(literals)), request.parameters))
+    ADD_FAILURE() << node_id << " parameters refused at `" << problem->member << "`";
+  return request;
+}
 
- private:
-  std::vector<CatalogParameter> parameters_{CatalogParameter{"duration_s", true, std::nullopt}};
-};
+/// The Active TCP mirror's write of `entry` (F7 carries it typed).
+std::variant<InputWrite, TypedError> WriteEntry(ValueStore &store, const std::string_view component,
+                                                const std::string_view target, const CanonicalValue &entry,
+                                                bool &declared) {
+  const OwnedTable typed("TcpEntryReference", entry);
+  return store.WriteActiveTcp(component, target, typed.as<link::TcpEntryReference>(), declared);
+}
 
 CanonicalValue Target(const std::string &component) {
   return CanonicalValue(Object{{"component_id", Text(component)}, {"command_target_id", Text("arm")}});
@@ -39,10 +46,7 @@ CanonicalValue Entry(const std::string &component, const std::string &tool) {
 }
 
 AttemptInputRequest Timer(const std::string &derived_key) {
-  AttemptInputRequest request;
-  request.node_id = "timer";
-  request.node_instance_id = "timer";
-  request.parameters = {{"duration_s", CanonicalValue(1.0)}};
+  AttemptInputRequest request = Request("timer", "timer", {{"duration_s", CanonicalValue(1.0)}});
   request.derived_active_tcp_key = derived_key;
   return request;
 }
@@ -56,10 +60,10 @@ TEST(DirectActiveTcpInput, TwoRobotCurrentTcpInputsKeepTheirDirectKeys) {
   const CanonicalValue entry_a = Entry("robot_a", "tool_a");
   const CanonicalValue entry_b = Entry("robot_b", "tool_b");
   bool declared = false;
-  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteActiveTcp("robot_a", "arm", entry_a, declared)));
-  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteActiveTcp("robot_b", "arm", entry_b, declared)));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(WriteEntry(*store, "robot_a", "arm", entry_a, declared)));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(WriteEntry(*store, "robot_b", "arm", entry_b, declared)));
 
-  const TimerCatalog catalog;
+  const CatalogParameterRules &catalog = CatalogParameterRules::Build();
   auto snapshot_a = ResolveAttemptInputs(*store, catalog, Timer(key_a));
   auto snapshot_b = ResolveAttemptInputs(*store, catalog, Timer(key_b));
   ASSERT_TRUE(std::holds_alternative<AttemptInputs>(snapshot_a));

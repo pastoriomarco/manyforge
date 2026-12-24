@@ -1,4 +1,7 @@
 #include "selected_runtime_composition_rpc_internal.hpp"
+#include "rpc_link_error_internal.hpp"
+
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <array>
@@ -19,9 +22,9 @@ namespace core = manyforge::core;
 // request, its phases and receipts. Version 7 carries numeric Apply ids
 // in place of the request id, owner epoch and correlation id, has no
 // component process Stop messages, and the host Apply carries its bound
-// Program.
+// Program. Version 8 carries a typed failure as its LinkError table.
 constexpr std::array<std::uint8_t, 8U> kMagic{'M', 'F', 'N', 'S',
-                                              'R', 'C', '7', 0};
+                                              'R', 'C', '8', 0};
 constexpr std::size_t kMaximumCollectionEntries = 4096U;
 constexpr std::uint8_t kFailureTag = 4U;
 constexpr std::uint8_t kHostApplyRequestTag = 18U;
@@ -36,9 +39,25 @@ constexpr std::uint8_t kInstalledLifecycleRequestTail = 6U;
 constexpr std::string_view kInstalledLifecycleMagic =
     "MFNSRC4-INSTALLED-LIFECYCLE-V1";
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw std::invalid_argument("selected-runtime composition RPC codec: " +
-                              detail);
+// A packet that breaks its wire shape, or a value that breaks its rules:
+// the typed problem of the field at `path` (OD-516 (3.1)).
+[[noreturn]] void Fail(const std::string_view path,
+                       const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
+}
+
+[[nodiscard]] core::ErrorDTO UnpackError(const std::string &bytes,
+                                         const std::string_view path) {
+  if (bytes.empty()) Fail(path, core::ProblemKind::empty);
+  flatbuffers::Verifier verifier(
+      reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
+  if (!verifier.VerifyBuffer<manyforge::link::LinkError>(nullptr))
+    Fail(path, core::ProblemKind::syntax);
+  const auto *table =
+      flatbuffers::GetRoot<manyforge::link::LinkError>(bytes.data());
+  core::ErrorDTO error;
+  table->UnPackTo(&error);
+  return error;
 }
 
 class Writer final {
@@ -72,7 +91,7 @@ public:
 
   void String(const std::string_view value) {
     if (value.size() > std::numeric_limits<std::uint32_t>::max()) {
-      Fail("string exceeds the wire length domain");
+      Fail("packet", core::ProblemKind::too_large);
     }
     U32(static_cast<std::uint32_t>(value.size()));
     RequireSpace(value.size());
@@ -85,7 +104,7 @@ private:
   void RequireSpace(const std::size_t additional) const {
     if (additional >
         kMaximumSelectedRuntimeCompositionRpcPacketBytes - bytes_.size()) {
-      Fail("encoded packet exceeds its byte bound");
+      Fail("packet", core::ProblemKind::too_large);
     }
   }
 
@@ -97,12 +116,12 @@ public:
   explicit Reader(const std::string_view bytes) : bytes_(bytes) {
     if (bytes_.size() <= kMagic.size() ||
         bytes_.size() > kMaximumSelectedRuntimeCompositionRpcPacketBytes) {
-      Fail("packet is empty, incomplete, or oversized");
+      Fail("packet", core::ProblemKind::syntax);
     }
     if (bytes_.substr(0U, kMagic.size()) !=
         std::string_view(reinterpret_cast<const char *>(kMagic.data()),
                          kMagic.size()))
-      Fail("packet magic or version differs");
+      Fail("packet", core::ProblemKind::version_unsupported);
     offset_ = kMagic.size();
   }
 
@@ -114,7 +133,7 @@ public:
   [[nodiscard]] bool Boolean() {
     const auto value = Byte();
     if (value > 1U) {
-      Fail("boolean field is noncanonical");
+      Fail("packet", core::ProblemKind::not_canonical);
     }
     return value == 1U;
   }
@@ -152,14 +171,14 @@ public:
 
   void Finish() const {
     if (offset_ != bytes_.size()) {
-      Fail("packet has trailing fields");
+      Fail("packet", core::ProblemKind::not_canonical);
     }
   }
 
 private:
   void Require(const std::size_t size) const {
     if (size > bytes_.size() - offset_) {
-      Fail("packet ended inside a field");
+      Fail("packet", core::ProblemKind::incomplete);
     }
   }
 
@@ -206,7 +225,7 @@ template <typename Value, typename Encode>
 void WriteVector(Writer &writer, const std::vector<Value> &values,
                  Encode encode) {
   if (values.size() > kMaximumCollectionEntries) {
-    Fail("collection exceeds its entry bound");
+    Fail("packet", core::ProblemKind::cardinality);
   }
   writer.U32(static_cast<std::uint32_t>(values.size()));
   for (const auto &value : values) {
@@ -218,7 +237,7 @@ template <typename Value, typename Decode>
 [[nodiscard]] std::vector<Value> ReadVector(Reader &reader, Decode decode) {
   const auto count = static_cast<std::size_t>(reader.U32());
   if (count > kMaximumCollectionEntries) {
-    Fail("collection exceeds its entry bound");
+    Fail("packet", core::ProblemKind::cardinality);
   }
   std::vector<Value> values;
   values.reserve(count);
@@ -314,7 +333,7 @@ ReadInstalledInventoryRequest(Reader &reader) {
   if (!reader.AtEnd() && reader.Peek() == kInstalledLifecycleRequestTail) {
     static_cast<void>(reader.Byte());
     if (reader.String() != kInstalledLifecycleMagic)
-      Fail("installed lifecycle request extension is invalid");
+      Fail("request.installed_lifecycle", core::ProblemKind::invalid_value);
     result.include_component_lifecycles = true;
   }
   return result;
@@ -331,7 +350,7 @@ void WriteInstalledOccurrence(Writer &writer,
     writer.U32(static_cast<std::uint32_t>(row.receipt->leader_pid));
     writer.String(row.receipt->controllable_component_id);
     writer.String(row.receipt->launch_identity);
-    writer.String(row.receipt->observed_utc);
+    writer.U64(static_cast<std::uint64_t>(row.receipt->observed_utc_ns));
   }
   WriteOptionalStrong(writer, row.installed_runtime_identity);
 }
@@ -341,7 +360,7 @@ ManagerComponentProcessOccurrenceDTO ReadInstalledOccurrence(Reader &reader) {
   const auto pid = reader.U32();
   if (pid >
       static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()))
-    Fail("installed occurrence PID exceeds signed value domain");
+    Fail("request.installed_occurrence.pid", core::ProblemKind::out_of_range);
   ManagerComponentProcessOccurrenceDTO row{
       std::move(component), std::move(launch), static_cast<std::int32_t>(pid),
       static_cast<ProcessPresenceState>(reader.Byte()),
@@ -349,10 +368,17 @@ ManagerComponentProcessOccurrenceDTO ReadInstalledOccurrence(Reader &reader) {
   if (reader.Boolean()) {
     const auto leader = reader.U32();
     if (leader > static_cast<std::uint32_t>(std::numeric_limits<int>::max()))
-      Fail("installed drain receipt PID exceeds signed value domain");
+      Fail("response.installed_occurrence.pid", core::ProblemKind::out_of_range);
+    auto receipt_component = reader.String();
+    auto receipt_launch = reader.String();
+    const auto observed_utc_ns = reader.U64();
+    if (observed_utc_ns >
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+      Fail("response.installed_occurrence.observed_utc_ns",
+           core::ProblemKind::out_of_range);
     row.receipt = core::ControllerLaunchGroupDrainReceipt{
-        static_cast<int>(leader), reader.String(), reader.String(),
-        reader.String()};
+        static_cast<int>(leader), std::move(receipt_component),
+        std::move(receipt_launch), static_cast<std::int64_t>(observed_utc_ns)};
   }
   row.installed_runtime_identity =
       ReadOptionalStrong<core::ContentDigest>(reader);
@@ -395,54 +421,30 @@ void ReadInstalledNoneOwnersTail(Reader &reader,
   if (reader.AtEnd() || reader.Peek() == kInstalledLifecycleTail)
     return;
   if (reader.Byte() != kPneumaticNoneOwnersTail || reader.String() != kInstalledNoneOwnersMagic)
-    Fail("installed None owner extension is not a closed supported value");
+    Fail("installed_none_owners", core::ProblemKind::unsupported);
   const auto count = reader.U32();
   if (count == 0 || count > kMaximumCollectionEntries || count > rows.size())
-    Fail("installed None owner collection exceeds its exact row bounds");
+    Fail("installed_none_owners", core::ProblemKind::cardinality);
   std::optional<std::uint32_t> previous;
   for (std::uint32_t entry = 0; entry < count; ++entry) {
     const auto index = reader.U32();
     if (index >= rows.size() || (previous && index <= *previous))
-      Fail("installed None owner indexes are not unique canonical row references");
+      Fail("installed_none_owners", core::ProblemKind::not_canonical);
     previous = index;
     if (reader.Byte() != static_cast<std::uint8_t>(ManagerComponentProcessOwnerKindDTO::kPneumaticNoneLocal))
-      Fail("installed None owner kind is not supported");
+      Fail("installed_none_owners", core::ProblemKind::unsupported);
     rows[index].process_owner_kind = ManagerComponentProcessOwnerKindDTO::kPneumaticNoneLocal;
     rows[index].pneumatic_none_owner = ReadPneumaticNoneOwner(reader);
   }
 }
 
 void WriteError(Writer &writer, const core::ErrorDTO &error) {
-  if (error.code.empty() || error.message.empty() ||
-      error.details.size() > kMaximumCollectionEntries) {
-    Fail("cannot encode an invalid error");
-  }
-  writer.String(error.code);
-  writer.String(error.message);
-  writer.U32(static_cast<std::uint32_t>(error.details.size()));
-  for (const auto &[name, value] : error.details) {
-    writer.String(name);
-    writer.String(value);
-  }
+  // The typed error whole, as the schema's LinkError table (C7, C19).
+  writer.String(PackRpcLinkError(error));
 }
 
 [[nodiscard]] core::ErrorDTO ReadError(Reader &reader) {
-  core::ErrorDTO error{reader.String(), reader.String(), {}};
-  const auto count = static_cast<std::size_t>(reader.U32());
-  if (count > kMaximumCollectionEntries) {
-    Fail("error details exceed their entry bound");
-  }
-  for (std::size_t index = 0U; index < count; ++index) {
-    auto name = reader.String();
-    auto value = reader.String();
-    if (!error.details.emplace(std::move(name), std::move(value)).second) {
-      Fail("error details repeat a key");
-    }
-  }
-  if (error.code.empty() || error.message.empty()) {
-    Fail("decoded error is invalid");
-  }
-  return error;
+  return UnpackError(reader.String(), "error");
 }
 
 } // namespace
@@ -458,7 +460,7 @@ bool IsSelectedRuntimeCompositionRpcPacket(
 
 std::string EncodeSelectedRuntimeCompositionRpcRequest(
     const HostApplyRequest &request) {
-  if (!request.valid()) Fail("cannot encode an invalid host Apply request");
+  if (!request.valid()) Fail("request", core::ProblemKind::invalid_value);
   Writer writer(kHostApplyRequestTag);
   WriteHostApplyRequest(writer, request);
   return std::move(writer).Finish();
@@ -467,7 +469,7 @@ std::string EncodeSelectedRuntimeCompositionRpcRequest(
 std::string EncodeSelectedRuntimeCompositionRpcRequest(
     const ManagerComponentProcessInventoryRequestDTO &request) {
   if (!request.valid())
-    Fail("cannot encode invalid installed process inventory request");
+    Fail("request", core::ProblemKind::invalid_value);
   Writer writer(kInstalledInventoryRequestTag);
   WriteInstalledInventoryRequest(writer, request);
   return std::move(writer).Finish();
@@ -484,11 +486,11 @@ DecodeSelectedRuntimeCompositionRpcRequestVariant(
       return ReadInstalledInventoryRequest(reader);
     if (tag == kHostApplyRequestTag)
       return ReadHostApplyRequest(reader);
-    Fail("packet is not a request");
+    Fail("packet", core::ProblemKind::mismatch);
   }();
   reader.Finish();
   if (!std::visit([](const auto &value) { return value.valid(); }, request)) {
-    Fail("decoded request is invalid");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   return request;
 }
@@ -499,7 +501,7 @@ std::string EncodeSelectedRuntimeCompositionRpcResponse(
       [](const auto &value) {
         using Value = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<Value, HostApplyResult>) {
-          if (!value.valid()) Fail("cannot encode an invalid host Apply result");
+          if (!value.valid()) Fail("response", core::ProblemKind::invalid_value);
           Writer writer(kHostApplyResultTag);
           writer.Byte(static_cast<std::uint8_t>(value.outcome));
           writer.Boolean(value.error.has_value());
@@ -509,7 +511,7 @@ std::string EncodeSelectedRuntimeCompositionRpcResponse(
                                  Value,
                                  ManagerComponentProcessInventoryResultDTO>) {
           if (!value.valid())
-            Fail("cannot encode invalid installed process inventory result");
+            Fail("response", core::ProblemKind::invalid_value);
           Writer writer(kInstalledInventoryResultTag);
           WriteInstalledInventoryRequest(writer, value.request);
           WriteVector(writer, value.process_occurrences,
@@ -558,7 +560,7 @@ DecodeSelectedRuntimeCompositionRpcResponse(const std::string_view bytes) {
     if (!reader.AtEnd()) {
       if (reader.Byte() != kInstalledLifecycleTail ||
           reader.String() != kInstalledLifecycleMagic)
-        Fail("installed lifecycle extension is not a closed supported value");
+        Fail("response.installed_lifecycle", core::ProblemKind::unsupported);
       result.component_lifecycles =
           ReadVector<ManagerComponentLifecycleObservationDTO>(
               reader,
@@ -571,21 +573,21 @@ DecodeSelectedRuntimeCompositionRpcResponse(const std::string_view bytes) {
                     static_cast<core::ComponentLifecycleStateDTO>(in.Byte())};
               });
       if (result.component_lifecycles.empty())
-        Fail("installed lifecycle extension is empty");
+        Fail("response.installed_lifecycle", core::ProblemKind::empty);
     }
     reader.Finish();
     if (!result.valid())
-      Fail("decoded installed process inventory is invalid");
+      Fail("response", core::ProblemKind::invalid_value);
     return result;
   }
-  if (tag != kHostApplyResultTag) Fail("packet is not a response");
+  if (tag != kHostApplyResultTag) Fail("packet", core::ProblemKind::mismatch);
   const auto outcome = reader.Byte();
   if (outcome > static_cast<std::uint8_t>(HostApplyOutcome::kFailed))
-    Fail("host Apply outcome is unknown");
+    Fail("response.outcome", core::ProblemKind::unsupported);
   HostApplyResult result{static_cast<HostApplyOutcome>(outcome), std::nullopt};
   if (reader.Boolean()) result.error = ReadError(reader);
   reader.Finish();
-  if (!result.valid()) Fail("decoded host Apply result is invalid");
+  if (!result.valid()) Fail("response", core::ProblemKind::invalid_value);
   return result;
 }
 

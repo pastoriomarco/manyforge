@@ -1,0 +1,1 @@
+{"api_version":"manyforge.engine_link.v2","edge_count":0,"edges":[],"fact":"blend_not_possible","subject":{"request_id":17},"type":"fact","value":{"node_instance_id":"m1","reason":"speed_changed_before_commit"}}

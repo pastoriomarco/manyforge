@@ -53,7 +53,7 @@
             "type": "string_list"
           },
           {
-            "field": "scene_context_json",
+            "field": "scene_context_id",
             "type": "string"
           },
           {
@@ -135,17 +135,7 @@
   },
   "catalog": {
     "api_version": "manyforge.node_catalog.v4",
-    "content_version": "5.1.0"
-  },
-  "compatibility": {
-    "assistant": "required",
-    "requires": [
-      "semantic_shape_inference"
-    ],
-    "tags": [
-      "semantic-pick",
-      "ur5"
-    ]
+    "content_version": "5.2.0"
   },
   "forest": [
     {
@@ -183,8 +173,8 @@
               "kind": "blackboard_field",
               "reference": "selection.context"
             },
-            "template_variables.scene_context_json": {
-              "field": "scene_context_json",
+            "template_variables.scene_context": {
+              "field": "scene_context_id",
               "kind": "blackboard_field",
               "reference": "selection.context"
             },
@@ -288,12 +278,12 @@
                 "position_max_m": [
                   0.0,
                   0.0,
-                  0.04
+                  0.165
                 ],
                 "position_min_m": [
                   0.0,
                   0.0,
-                  0.04
+                  0.165
                 ]
               },
               "rotation_step_deg": 15.0,
@@ -309,8 +299,8 @@
             },
             "tool_completion_timeout_s": 15.0,
             "tool_position": {
-              "kind": "named_preset",
-              "name": "closed"
+              "kind": "angular_rad",
+              "value_rad": 0.6
             },
             "tool_target": {
               "command_target_id": "gripper",
@@ -334,6 +324,7 @@
               "component_id": "ur5_robot",
               "frame_id": "base"
             },
+            "execution_timeout_s": 30.0,
             "target": {
               "command_target_id": "arm",
               "component_id": "ur5_robot"
@@ -360,6 +351,7 @@
               "component_id": "ur5_robot",
               "frame_id": "base"
             },
+            "execution_timeout_s": 30.0,
             "target": {
               "command_target_id": "arm",
               "component_id": "ur5_robot"
@@ -384,8 +376,8 @@
           "parameters": {
             "completion_timeout_s": 15.0,
             "position": {
-              "kind": "named_preset",
-              "name": "closed"
+              "kind": "angular_rad",
+              "value_rad": 0.6
             },
             "target": {
               "command_target_id": "gripper",
@@ -430,6 +422,7 @@
               "component_id": "ur5_robot",
               "frame_id": "base"
             },
+            "execution_timeout_s": 30.0,
             "target": {
               "command_target_id": "arm",
               "component_id": "ur5_robot"
@@ -456,6 +449,7 @@
               "component_id": "ur5_robot",
               "frame_id": "base"
             },
+            "execution_timeout_s": 30.0,
             "goal": {
               "orientation": {
                 "rpy_deg": [
@@ -499,9 +493,9 @@
                   ]
                 },
                 "position_m": [
-                  0.22,
+                  0.4,
                   0.0,
-                  0.3
+                  0.185
                 ]
               },
               "type": "pose"
@@ -521,6 +515,7 @@
               "component_id": "ur5_robot",
               "frame_id": "base"
             },
+            "execution_timeout_s": 30.0,
             "goal": {
               "frame_ref": {
                 "frame": {
@@ -537,9 +532,9 @@
                 ]
               },
               "position_m": [
-                0.22,
+                0.4,
                 0.0,
-                0.3
+                0.185
               ]
             },
             "target": {
@@ -595,6 +590,7 @@
               "component_id": "ur5_robot",
               "frame_id": "base"
             },
+            "execution_timeout_s": 30.0,
             "goal": {
               "orientation": {
                 "rpy_deg": [
@@ -638,9 +634,9 @@
                   ]
                 },
                 "position_m": [
-                  0.22,
+                  0.4,
                   0.0,
-                  0.3
+                  0.185
                 ]
               },
               "type": "pose"
@@ -740,7 +736,7 @@
         "position_m": [
           0.45,
           0.0,
-          -0.121
+          -0.023
         ]
       },
       "scene_resource_id": "table",

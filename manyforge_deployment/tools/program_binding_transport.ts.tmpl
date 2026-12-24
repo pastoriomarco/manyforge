@@ -103,6 +103,50 @@ const policyId = (value: unknown, path: string): string => {
   if (!/^[a-z][a-z0-9_.-]*$/.test(result)) bad(path, 'portable lower-case ID');
   return result;
 };
+
+const dataExchangeBindings = (value: unknown, path: string): void => {
+  const index = (value: unknown, path: string): number => {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+      return bad(path, 'unsigned 32-bit index');
+    }
+    return value;
+  };
+  const bindings = array(value, path, 1, NODE_POLICY_MAX_ROWS).map((item, i) => {
+    const bp = `${path}[${i}]`;
+    const row = record(item, FIELDS.data_exchange_binding, bp);
+    const node = identity(row.node_instance_id, `${bp}.node_instance_id`);
+    identity(row.component_id, `${bp}.component_id`);
+    text(row.operation, `${bp}.operation`, IDENTITY_MAX_BYTES);
+    index(row.operation_index, `${bp}.operation_index`);
+    index(row.max_fields, `${bp}.max_fields`);
+    index(row.max_text_bytes, `${bp}.max_text_bytes`);
+    if (typeof row.cancellable !== 'boolean') bad(`${bp}.cancellable`, 'boolean');
+    for (const [field, name, kind] of [
+      ['inputs', 'name', 'data_exchange_input'],
+      ['outputs', 'key', 'data_exchange_output'],
+    ] as const) {
+      const pp = `${bp}.${field}`;
+      const names = new Set<string>();
+      const indices = array(row[field], pp, 0, NODE_POLICY_MAX_ROWS).map((item, j) => {
+        const rp = `${pp}[${j}]`;
+        const port = record(item, FIELDS[kind], rp);
+        const selected = text(port[name], `${rp}.${name}`, IDENTITY_MAX_BYTES);
+        if (names.has(selected)) bad(`${rp}.${name}`, 'distinct name');
+        names.add(selected);
+        if (port.type !== 'bool' && port.type !== 'int64' && port.type !== 'float64'
+          && port.type !== 'string' && port.type !== 'stored_pose') {
+          bad(`${rp}.type`, 'data exchange value type');
+        }
+        return index(port.index, `${rp}.index`);
+      });
+      if (indices.some((current, i) => i > 0 && indices[i - 1] >= current)) {
+        bad(pp, 'canonical sorted unique indexes');
+      }
+    }
+    return node;
+  });
+  sorted(bindings, (node) => node, path);
+};
 const nodePolicy = (value: unknown, path: string): Row => {
   const row = record(value, FIELDS.node_policy, path);
   policyId(row.instance_id, `${path}.instance_id`);
@@ -377,6 +421,9 @@ export function parseProgramBindingTransport(value: unknown, path: string): Prog
       return slider;
     });
     sorted(sliders, (row) => bodyKey(row.body as Row), `${path}.collision_rule_spring_sliders`);
+  }
+  if ('data_exchange_bindings' in root) {
+    dataExchangeBindings(root.data_exchange_bindings, `${path}.data_exchange_bindings`);
   }
   const provenance = record(root.provenance, FIELDS.provenance, `${path}.provenance`);
   ['binding_compiler_contract_digest']

@@ -41,7 +41,7 @@ import { CarriedObjectPoseCard } from './CarriedObjectPoseCard';
 import type { DeploymentWorkspaceController } from '../hooks/useDeploymentWorkspace';
 import { RobotControlPanelView } from './RobotControlPanel';
 import { ToolIoPanel } from './ToolIoPanel';
-import { MeshResourceBrowser } from './MeshResourceBrowser';
+import { SceneShapeFields } from './SceneShapeFields';
 import { OverlayPanel } from './OverlayPanel';
 import { useGizmoSettings } from './common/GizmoControls';
 import type { GizmoController } from './common/GizmoControls';
@@ -105,6 +105,7 @@ import type {
   ProgramSceneResource,
   ProgramViewerDefaultView,
   ProgramViewerMetadata,
+  RosDiscoveryStatus,
   SceneUrdfManifest,
   SceneRuntimePoseSource,
   SceneRuntimeProjection,
@@ -165,6 +166,8 @@ interface SceneAuthoringWorkspaceProps {
   onViewerInspectorMaximize?: () => void;
   onViewerInspectorPanelChange?: (panel: ViewerInspectorPanel) => void;
   onOpenRuntimeHistory?: () => void;
+  /** The running session's ROS network, for the run information. */
+  rosDiscovery?: RosDiscoveryStatus;
   runtimeOverlay?: ReactNode;
 }
 
@@ -589,188 +592,6 @@ function SceneHierarchy({
           {manifest === null && <span className="muted">Retained structure unavailable</span>}
         </div>
       </details>
-    </div>
-  );
-}
-
-/** A picked mesh's path relative to the allowed folder that holds it. */
-function meshPathInRoot(entryPath: string, roots: string[]): string {
-  const root = [...roots]
-    .sort((left, right) => right.length - left.length)
-    .find((candidate) => (
-      entryPath === candidate || entryPath.startsWith(`${candidate}/`)
-    ));
-  return root === undefined
-    ? entryPath
-    : entryPath.slice(root.length).replace(/^\/+/, '');
-}
-
-function SceneShapeFields({
-  shape,
-  disabled,
-  disabledTitle,
-  onChange,
-}: {
-  shape: ProgramSceneResource['shape'];
-  disabled: boolean;
-  disabledTitle?: string;
-  onChange: (shape: ProgramSceneResource['shape']) => void;
-}) {
-  const [meshBrowserOpen, setMeshBrowserOpen] = useState(false);
-  const setShapeType = (type: ProgramSceneResource['shape']['type']) => {
-    const next = type === 'box'
-      ? { type, box_dimensions_m: [0.1, 0.1, 0.1] as [number, number, number] }
-      : type === 'sphere'
-        ? { type, sphere_radius_m: 0.05 }
-        : type === 'cylinder'
-          ? { type, cylinder_radius_m: 0.05, cylinder_height_m: 0.1 }
-          : { type, mesh_resource_uri: '', mesh_scale: [1, 1, 1] as [number, number, number] };
-    setMeshBrowserOpen(false);
-    onChange(next);
-  };
-  const finite = (value: number, update: () => void) => {
-    if (Number.isFinite(value)) update();
-  };
-  return (
-    <div className="scene-shape-fields">
-      <label className="scene-shape-select">
-        <span>Shape</span>
-        <select
-          value={shape.type}
-          disabled={disabled}
-          title={disabled ? disabledTitle : undefined}
-          onChange={(event) => setShapeType(
-            event.target.value as ProgramSceneResource['shape']['type'],
-          )}
-        >
-          <option value="box">Box</option>
-          <option value="sphere">Sphere</option>
-          <option value="cylinder">Cylinder</option>
-          <option value="mesh">Mesh</option>
-        </select>
-      </label>
-      {shape.type === 'box' && (
-        <div className="scene-pose-grid dgrid">
-          {(['Width', 'Depth', 'Height'] as const).map((label, index) => (
-            <label key={label}>
-              <span>{label} (m)</span>
-              <input
-                type="number"
-                min={0.000001}
-                step={0.001}
-                value={shape.box_dimensions_m[index]}
-                disabled={disabled}
-                title={disabled ? disabledTitle : undefined}
-                onChange={(event) => finite(event.currentTarget.valueAsNumber, () => {
-                  const dimensions = [...shape.box_dimensions_m] as [number, number, number];
-                  dimensions[index] = event.currentTarget.valueAsNumber;
-                  onChange({ ...shape, box_dimensions_m: dimensions });
-                })}
-              />
-            </label>
-          ))}
-        </div>
-      )}
-      {shape.type === 'sphere' && (
-        <label className="scene-shape-select">
-          <span>Radius (m)</span>
-          <input
-            type="number"
-            min={0.000001}
-            step={0.001}
-            value={shape.sphere_radius_m}
-            disabled={disabled}
-            title={disabled ? disabledTitle : undefined}
-            onChange={(event) => finite(event.currentTarget.valueAsNumber, () => {
-              onChange({ ...shape, sphere_radius_m: event.currentTarget.valueAsNumber });
-            })}
-          />
-        </label>
-      )}
-      {shape.type === 'cylinder' && (
-        <div className="scene-pose-grid dgrid">
-          {(['Radius', 'Height'] as const).map((label) => (
-            <label key={label}>
-              <span>{label} (m)</span>
-              <input
-                type="number"
-                min={0.000001}
-                step={0.001}
-                value={label === 'Radius'
-                  ? shape.cylinder_radius_m
-                  : shape.cylinder_height_m}
-                disabled={disabled}
-                title={disabled ? disabledTitle : undefined}
-                onChange={(event) => finite(event.currentTarget.valueAsNumber, () => {
-                  onChange(label === 'Radius'
-                    ? { ...shape, cylinder_radius_m: event.currentTarget.valueAsNumber }
-                    : { ...shape, cylinder_height_m: event.currentTarget.valueAsNumber });
-                })}
-              />
-            </label>
-          ))}
-        </div>
-      )}
-      {shape.type === 'mesh' && (
-        <>
-          <label className="scene-shape-select">
-            <span>Mesh resource URI</span>
-            <input
-              type="text"
-              value={shape.mesh_resource_uri}
-              disabled={disabled}
-              title={disabled ? disabledTitle : undefined}
-              required
-              placeholder="examples/cell/meshes/object.glb"
-              onChange={(event) => onChange({
-                ...shape,
-                mesh_resource_uri: event.target.value,
-              })}
-            />
-          </label>
-          <button
-            type="button"
-            className="quiet-button"
-            aria-expanded={meshBrowserOpen}
-            disabled={disabled}
-            title={disabled ? disabledTitle : 'Pick the mesh for this object from the approved mesh files.'}
-            onPointerDown={(event) => event.preventDefault()}
-            onClick={() => setMeshBrowserOpen((current) => !current)}
-          >
-            {meshBrowserOpen ? 'Close mesh browser' : 'Browse approved meshes'}
-          </button>
-          {meshBrowserOpen && (
-            <MeshResourceBrowser
-              onSelect={(entryPath, roots) => {
-                onChange({ ...shape, mesh_resource_uri: meshPathInRoot(entryPath, roots) });
-                setMeshBrowserOpen(false);
-              }}
-            />
-          )}
-          <div className="scene-pose-grid dgrid">
-            {(['Scale X', 'Scale Y', 'Scale Z'] as const).map((label, index) => (
-              <label key={label}>
-                <span>{label}</span>
-                <input
-                  type="number"
-                  min={0.000001}
-                  step={0.01}
-                  value={shape.mesh_scale?.[index] ?? 1}
-                  disabled={disabled}
-                  title={disabled ? disabledTitle : undefined}
-                  onChange={(event) => finite(event.currentTarget.valueAsNumber, () => {
-                    const scale = [
-                      ...(shape.mesh_scale ?? [1, 1, 1]),
-                    ] as [number, number, number];
-                    scale[index] = event.currentTarget.valueAsNumber;
-                    onChange({ ...shape, mesh_scale: scale });
-                  })}
-                />
-              </label>
-            ))}
-          </div>
-        </>
-      )}
     </div>
   );
 }
@@ -1691,6 +1512,7 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
   onInspectorMaximize,
   onInspectorPanelChange,
   onOpenRuntimeHistory,
+  rosDiscovery,
   runtimeOverlay,
   resetReloadRequest,
   executionActive,
@@ -1747,6 +1569,8 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
   onInspectorMaximize?: () => void;
   onInspectorPanelChange?: (panel: ViewerInspectorPanel) => void;
   onOpenRuntimeHistory?: () => void;
+  /** The running session's ROS network, for the run information. */
+  rosDiscovery?: RosDiscoveryStatus;
   runtimeOverlay?: ReactNode;
   executionActive: boolean;
 }) {
@@ -1817,18 +1641,18 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
   // The facts come from this admitted snapshot's runtime, so its start
   // identity is captured with them.
   const factsApplicationStartId = headlessState.snapshot?.applicationStartId ?? null;
-  useLayoutEffect(() => {
-    if (!resetPresentationHeld && facts !== null && productIdentity !== null) {
-      setRetainedPresentation((current) => (
-        current?.productIdentity === productIdentity
-        && current.applicationStartId === factsApplicationStartId
-        && current.facts.sourceGeneration === facts.sourceGeneration
-        && current.facts.runtimeSourceGeneration === facts.runtimeSourceGeneration
-          ? current
-          : { productIdentity, applicationStartId: factsApplicationStartId, facts }
-      ));
-    }
-  }, [facts, factsApplicationStartId, productIdentity, resetPresentationHeld]);
+  // Retained while rendering the facts that replace it (React's "adjust state
+  // when a prop changes"), not in a layout effect that renders the viewer a
+  // second time before paint.
+  if (
+    !resetPresentationHeld && facts !== null && productIdentity !== null
+    && !(retainedPresentation?.productIdentity === productIdentity
+      && retainedPresentation.applicationStartId === factsApplicationStartId
+      && retainedPresentation.facts.sourceGeneration === facts.sourceGeneration
+      && retainedPresentation.facts.runtimeSourceGeneration === facts.runtimeSourceGeneration)
+  ) {
+    setRetainedPresentation({ productIdentity, applicationStartId: factsApplicationStartId, facts });
+  }
   const readyManifest = presentedManifest;
   const objects = presentationFacts?.logicalScene.snapshot?.objects
     ?? EMPTY_LOGICAL_SCENE_OBJECTS;
@@ -2298,6 +2122,7 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
       return {
         sceneResourceId: object.scene_resource_id,
         attached: object.placement.kind === 'carried',
+        observed: object.observed_set !== undefined,
         poseAvailable: visibleObjects.some(
           (visible) => visible.scene_resource_id === object.scene_resource_id,
         ),
@@ -2434,6 +2259,9 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
       viewerFrameIdentity={viewerFrameIdentity}
       readViewerFrameIdentity={source.getPresentedRuntimeFrame}
       pointCloudCellId={presentationFacts?.logicalScene.snapshot?.cell_id}
+      pointCloudDeploymentGeneration={
+        presentationFacts?.sceneRuntime.state.runtime_identity?.deployment_generation ?? null
+      }
       viewer={viewer}
       frameAxes={frameAxes}
       objectAxesVisibleIds={objectAxesVisibleIds}
@@ -2489,6 +2317,7 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
           observationTransport={observationTransport}
           onOpenRobotControls={openRobotControls}
           onOpenRuntimeHistory={onOpenRuntimeHistory}
+          rosDiscovery={rosDiscovery}
           onOpenViewerSettings={viewerSettings.open}
           viewerPreviewActive={viewerSettings.previewLayerActive}
           resetReloadRequest={resetReloadRequest}
@@ -2547,6 +2376,7 @@ export function SceneAuthoringWorkspace({
   onViewerInspectorMaximize,
   onViewerInspectorPanelChange,
   onOpenRuntimeHistory,
+  rosDiscovery,
   runtimeOverlay,
 }: SceneAuthoringWorkspaceProps) {
   const headlessState = useShellHeadlessState(headlessStateSource);
@@ -2687,14 +2517,19 @@ export function SceneAuthoringWorkspace({
     semanticStatus: headlessState.semanticStatus,
     transportError: headlessState.transportError,
   }), [headlessState.semanticStatus, headlessState.transportError, headlessState.transportStatus]);
+  // Detach reads only the Program cycle and the start of the snapshot: keyed
+  // on those, the editors that receive these callbacks keep their identity
+  // across other publications.
+  const shellProgramCycle = headlessState.snapshot?.programCycle ?? null;
+  const shellApplicationStartId = headlessState.snapshot?.applicationStartId ?? null;
   const detachUnavailableReasonFor = useCallback((attachment: CarriedObjectAttachment | null) => (
     sceneDetachUnavailableReason(
-      headlessState.snapshot,
+      shellProgramCycle === null ? null : { programCycle: shellProgramCycle },
       facts,
       attachment,
       detachControlFreshness,
     )
-  ), [detachControlFreshness, facts, headlessState.snapshot]);
+  ), [detachControlFreshness, facts, shellProgramCycle]);
   const detachUnavailableReason = detachUnavailableReasonFor(selectedCarriedAttachment);
   const detachCarriedObject = useCallback(async (attachment: NonNullable<typeof selectedCarriedAttachment>) => {
     const unavailable = detachUnavailableReasonFor(attachment);
@@ -2702,7 +2537,7 @@ export function SceneAuthoringWorkspace({
     if (facts === null) throw new Error('The current logical Scene owner is unavailable.');
     const expectedProjection = facts.logicalScene.access.active_projection;
     if (expectedProjection === null) throw new Error('The logical Scene has no active projection.');
-    const applicationStartId = headlessState.snapshot?.applicationStartId ?? null;
+    const applicationStartId = shellApplicationStartId;
     if (applicationStartId === null) throw new Error('Execution owner identity is unavailable.');
     const requestKey = newRequestKey();
     const response = await api.scene.commit(
@@ -2711,7 +2546,7 @@ export function SceneAuthoringWorkspace({
     if (!sceneDetachReceiptAccepted(response, requestKey, expectedProjection)) {
       throw new Error('The detach receipt does not confirm a successor Scene revision.');
     }
-  }, [detachUnavailableReasonFor, facts, headlessState.snapshot]);
+  }, [detachUnavailableReasonFor, facts, shellApplicationStartId]);
   const directControl = robotControl.selectedStatus?.directControl ?? null;
   const controlManifest = manifest.status === 'ready' ? manifest.data : null;
   const observedRobotForControl = useMemo(() => executionRobotPresentation(
@@ -2873,7 +2708,7 @@ export function SceneAuthoringWorkspace({
 
   // The viewer edits objects only through the Program Draft editor; the live
   // (Applied) Scene is shown read-only.
-  const renderProgramSceneEditor = (showRuntimeDetachAction = false) => program === null ? null : (
+  const renderProgramSceneEditor = useCallback((showRuntimeDetachAction = false) => program === null ? null : (
     <ProgramSceneEditor
       program={program}
       selectorFacts={selectorFacts}
@@ -2895,9 +2730,14 @@ export function SceneAuthoringWorkspace({
       onDetach={detachCarriedObject}
       showRuntimeDetachAction={showRuntimeDetachAction}
     />
-  );
+  ), [
+    deploymentController, detachCarriedObject, detachUnavailableReasonFor, draftEditBlockReason,
+    draftEditBlocked, draftRevision, facts?.logicalScene.snapshot?.carried_object_attachments,
+    objects, program, programController.mutate, runtimePresentation.attachedObjects, selection,
+    selectorFacts,
+  ]);
 
-  const liveObjectPanel = objects.length === 0 ? undefined : (
+  const liveObjectPanel = useMemo(() => objects.length === 0 ? undefined : (
     <div ref={ownerObjectPanel} className="viewer-object-owner-editor dpanel">
       {facts !== null && (
         <>
@@ -2987,7 +2827,76 @@ export function SceneAuthoringWorkspace({
         </>
       )}
     </div>
-  );
+  ), [
+    detachCarriedObject, detachUnavailableReason, draftEditBlockReason, draftEditBlocked, facts,
+    objects, ownerObjectPanel, programController.mutate, programController.mutationAvailable,
+    programController.mutationUnavailableReason, runtimePresentation.attachedObjects,
+    runtimeStatus, selectedCarriedAttachment, selectedObject, selectedOwnerObjectId,
+    selectionLocked,
+  ]);
+
+  // The viewer bridge is memoized: its callbacks keep their identity while
+  // what they read is unchanged.
+  const objectControlSurface = useCallback((editable: boolean) => (
+    editable ? renderProgramSceneEditor(true) : liveObjectPanel
+  ), [liveObjectPanel, renderProgramSceneEditor]);
+  const editSelection = useCallback((kind: 'owner_object' | 'program_resource', identity: string) => {
+    setSelection({ kind, id: identity });
+    setActiveSceneTool(kind === 'program_resource' ? 'program' : 'current');
+  }, []);
+  const changeObjectAxesSelection = useCallback((ids: string[], draftPreview: boolean) => {
+    const kind = draftPreview ? 'program_resource' : 'owner_object';
+    const currentObjectIds = new Set(
+      (draftPreview ? program?.scene ?? [] : objects)
+        .map((object) => object.scene_resource_id),
+    );
+    const selected = new Set(ids);
+    setObjectAxesSelectionKeys((current) => {
+      const next = new Set([...current].filter((key) => {
+        const prefix = `${kind}:`;
+        return !key.startsWith(prefix)
+          || !currentObjectIds.has(key.slice(prefix.length));
+      }));
+      for (const identity of selected) next.add(`${kind}:${identity}`);
+      return next;
+    });
+    if (program === null || !programController.mutationAvailable) return;
+    const presentation = viewerPresentationDraftFromProgram(program.viewer);
+    let changed = false;
+    for (const sceneResourceId of currentObjectIds) {
+      if (!stableProgramSceneIds.has(sceneResourceId)) continue;
+      const visible = selected.has(sceneResourceId);
+      if (presentation.sceneResourceAxesVisibility[sceneResourceId] !== visible) {
+        presentation.sceneResourceAxesVisibility[sceneResourceId] = visible;
+        changed = true;
+      }
+    }
+    if (changed) {
+      void programController.mutate('viewer_draft_replace', {
+        viewer: programViewerMetadata(presentation) as unknown as JsonValue,
+      });
+    }
+  }, [objects, program, programController, stableProgramSceneIds]);
+  const commitDefaultView = useCallback((view: ProgramViewerDefaultView | null) => {
+    if (program === null || !programController.mutationAvailable) return;
+    void programController.mutate('viewer_draft_replace', {
+      viewer: programViewerMetadata({
+        ...viewerPresentationDraftFromProgram(program.viewer),
+        defaultView: view,
+      }) as unknown as JsonValue,
+    });
+  }, [program, programController]);
+  const commitAxesSizes = useCallback((frameSizeM: number, objectSizeM: number) => {
+    if (program === null || !programController.mutationAvailable) return;
+    const presentation = viewerPresentationDraftFromProgram(program.viewer);
+    void programController.mutate('viewer_draft_replace', {
+      viewer: programViewerMetadata({
+        ...presentation,
+        frameGizmoSizeM: frameSizeM,
+        objectAxesGizmoSizeM: objectSizeM,
+      }) as unknown as JsonValue,
+    });
+  }, [program, programController]);
 
   const viewerSurface = (
     <SceneViewerBridge
@@ -3015,65 +2924,12 @@ export function SceneAuthoringWorkspace({
       onDuplicateProgramResource={duplicateProgramResource}
       onRemoveProgramResource={removeProgramResource}
       onCommitProgramTransform={commitProgramTransform}
-      onEditSelection={(kind, identity) => {
-        setSelection({ kind, id: identity });
-        setActiveSceneTool(kind === 'program_resource' ? 'program' : 'current');
-      }}
+      onEditSelection={editSelection}
       hiddenSelectionKeys={hiddenSelectionKeys}
       objectAxesSelectionKeys={objectAxesSelectionKeys}
-      onObjectAxesVisibleIdsChange={(ids, draftPreview) => {
-        const kind = draftPreview ? 'program_resource' : 'owner_object';
-        const currentObjectIds = new Set(
-          (draftPreview ? program?.scene ?? [] : objects)
-            .map((object) => object.scene_resource_id),
-        );
-        const selected = new Set(ids);
-        setObjectAxesSelectionKeys((current) => {
-          const next = new Set([...current].filter((key) => {
-            const prefix = `${kind}:`;
-            return !key.startsWith(prefix)
-              || !currentObjectIds.has(key.slice(prefix.length));
-          }));
-          for (const identity of selected) next.add(`${kind}:${identity}`);
-          return next;
-        });
-        if (program === null || !programController.mutationAvailable) return;
-        const presentation = viewerPresentationDraftFromProgram(program.viewer);
-        let changed = false;
-        for (const sceneResourceId of currentObjectIds) {
-          if (!stableProgramSceneIds.has(sceneResourceId)) continue;
-          const visible = selected.has(sceneResourceId);
-          if (presentation.sceneResourceAxesVisibility[sceneResourceId] !== visible) {
-            presentation.sceneResourceAxesVisibility[sceneResourceId] = visible;
-            changed = true;
-          }
-        }
-        if (changed) {
-          void programController.mutate('viewer_draft_replace', {
-            viewer: programViewerMetadata(presentation) as unknown as JsonValue,
-          });
-        }
-      }}
-      onDefaultViewCommit={(view) => {
-        if (program === null || !programController.mutationAvailable) return;
-        void programController.mutate('viewer_draft_replace', {
-          viewer: programViewerMetadata({
-            ...viewerPresentationDraftFromProgram(program.viewer),
-            defaultView: view,
-          }) as unknown as JsonValue,
-        });
-      }}
-      onAxesSizesCommit={(frameSizeM, objectSizeM) => {
-        if (program === null || !programController.mutationAvailable) return;
-        const presentation = viewerPresentationDraftFromProgram(program.viewer);
-        void programController.mutate('viewer_draft_replace', {
-          viewer: programViewerMetadata({
-            ...presentation,
-            frameGizmoSizeM: frameSizeM,
-            objectAxesGizmoSizeM: objectSizeM,
-          }) as unknown as JsonValue,
-        });
-      }}
+      onObjectAxesVisibleIdsChange={changeObjectAxesSelection}
+      onDefaultViewCommit={commitDefaultView}
+      onAxesSizesCommit={commitAxesSizes}
       motionPreview={previewGhost}
       programController={programController}
       programRuntime={programRuntime}
@@ -3083,15 +2939,14 @@ export function SceneAuthoringWorkspace({
       correctionGhost={correctionGhost}
       runtimeEnabled={runtimeEnabled}
       resetReloadRequest={resetReloadRequest}
-      objectControlSurface={(editable) => (
-        editable ? renderProgramSceneEditor(true) : liveObjectPanel
-      )}
+      objectControlSurface={objectControlSurface}
       inspectorTarget={viewerInspectorTarget}
       inspectorMinimized={viewerInspectorMinimized}
       onInspectorMinimizedChange={onViewerInspectorMinimizedChange}
       onInspectorMaximize={onViewerInspectorMaximize}
       onInspectorPanelChange={onViewerInspectorPanelChange}
       onOpenRuntimeHistory={onOpenRuntimeHistory}
+      rosDiscovery={rosDiscovery}
       runtimeOverlay={runtimeOverlay}
     />
   );

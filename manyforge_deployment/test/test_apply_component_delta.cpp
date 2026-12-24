@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/apply_affected_scope.hpp>
 #include <manyforge_deployment/apply_component_delta.hpp>
 #include <manyforge_deployment/cell_kinematic_index.hpp>
@@ -22,6 +23,7 @@
 #include "activation_deployment_compiler_internal.hpp"
 #include "content_identity_internal.hpp"
 #include "lite6_controllable_retention_fixture.hpp"
+#include "problem_actual_test.hpp"
 #include "retained_bundle_internal.hpp"
 #include "retention_store_fixtures.hpp"
 
@@ -246,11 +248,13 @@ TEST(ApplyComponentDelta,
         ros2_control_execution_runtime_contract::require_configuration(
             *bundle, unit.runtime_unit_id));
     FAIL() << "colliding topics must refuse before activation";
-  } catch (const RetainedBundleError &error) {
-    const std::string reason(error.what());
-    EXPECT_NE(reason.find(FirstArm().value()), std::string::npos);
-    EXPECT_NE(reason.find(SecondArm().value()), std::string::npos);
-    EXPECT_NE(reason.find("/isaac_joint_commands"), std::string::npos);
+  } catch (const core::ProblemError &error) {
+    // The second Isaac arm row (path key: its component) claiming the shared
+    // topics; the first arm that owns them is the offending value.
+    EXPECT_EQ(error.problem().path,
+              "controller_profiles[" + SecondArm().value() + "].lane");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::duplicate);
+    problem_actual::ExpectActualText(error, FirstArm().value());
   }
 }
 
@@ -315,13 +319,35 @@ TEST(ApplyComponentDelta, NonemptyRosHostStillRefusesEmptyRequiredRows) {
             false, false, 1U, kFixtureCellId, false, false, "resource",
             false, {}, {}, false, false, std::nullopt,
             test::kLite6ArmTargetId, std::nullopt, std::nullopt, "", true, field)),
-        CellGraphCodecError);
+        core::ProblemError);
+    try {
+      static_cast<void>(test::make_lite6_controllable_retention_fixture(
+          false, false, 1U, kFixtureCellId, false, false, "resource", false, {}, {}, false,
+          false, std::nullopt, test::kLite6ArmTargetId, std::nullopt, std::nullopt, "", true,
+          field));
+    } catch (const core::ProblemError &error) {
+      // Without controller profiles the measured-joints stream row is no
+      // longer required: the stream check (it runs first) refuses that row.
+      const bool profiles = field == "controller_profiles";
+      EXPECT_EQ(error.problem().path,
+                "$.runtime_units[0].configuration." +
+                    (profiles ? std::string("component_streams[0]") : std::string(field)));
+      EXPECT_EQ(error.problem().problem,
+                profiles ? core::ProblemKind::not_allowed : core::ProblemKind::empty);
+    }
     auto unit = graph.runtime_units.front();
     unit.configuration.at(std::string(field)).value = core::JsonValueDTO::Array{};
-    EXPECT_THROW(
-        static_cast<void>(detail::require_ros2_control_execution_runtime_required_rows(
-            graph, unit)),
-        RetainedBundleError);
+    try {
+      static_cast<void>(
+          detail::require_ros2_control_execution_runtime_required_rows(graph, unit));
+      ADD_FAILURE() << "an empty required row list must refuse";
+    } catch (const core::ProblemError &error) {
+      const bool profiles = field == "controller_profiles";
+      EXPECT_EQ(error.problem().path,
+                profiles ? std::string("component_streams[0]") : std::string(field));
+      EXPECT_EQ(error.problem().problem,
+                profiles ? core::ProblemKind::not_allowed : core::ProblemKind::empty);
+    }
   }
 }
 

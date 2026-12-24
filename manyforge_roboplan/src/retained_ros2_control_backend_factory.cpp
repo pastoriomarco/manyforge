@@ -1,20 +1,85 @@
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/retained_ros2_control_backend_factory.hpp>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iterator>
+#include <memory>
+#include <functional>
 #include <span>
 #include <mutex>
+#include <set>
+#include <string_view>
 #include <stdexcept>
 #include <thread>
 #include <utility>
 
 #include <manyforge_roboplan/host_component_stream_health.hpp>
 #include <manyforge_roboplan/retained_execution_state_sink.hpp>
+#include <tf2_msgs/msg/tf_message.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
+
+/// A tool's link frames on `/tf_static` at the position ManyForge assumes for
+/// it (no feedback): one latched set on the tool's own node, the whole set
+/// replaced at every publication. Bound to each transport generation.
+class AssumedToolFramePublisher final {
+ public:
+  explicit AssumedToolFramePublisher(RetainedAssumedToolFrames frames)
+      : frames_(std::move(frames)) {}
+
+  /// The current transport generation's publisher (tf2's static QoS),
+  /// created on its owner before it starts.
+  void Bind(ros2_control_execution::Ros2TransportResources &resources) {
+    rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr created;
+    rclcpp::Clock::SharedPtr clock;
+    resources.invoke_creation([&] {
+      created = resources.node()->create_publisher<tf2_msgs::msg::TFMessage>(
+          "/tf_static", rclcpp::QoS(1).reliable().transient_local());
+      clock = resources.node()->get_clock();
+    });
+    auto retained = resources.retain_entity(std::move(created));
+    const std::lock_guard lock(mutex_);
+    publisher_ = std::move(retained);
+    clock_ = std::move(clock);
+  }
+
+  void Publish(const double position_si) noexcept {
+    try {
+      const auto frames = frames_(position_si);
+      const std::lock_guard lock(mutex_);
+      if (!publisher_ || frames.empty()) return;
+      tf2_msgs::msg::TFMessage message;
+      message.transforms.reserve(frames.size());
+      const builtin_interfaces::msg::Time stamp = clock_->now();
+      for (const auto &frame : frames) {
+        auto &transform = message.transforms.emplace_back();
+        transform.header.stamp = stamp;
+        transform.header.frame_id = frame.parent_frame;
+        transform.child_frame_id = frame.frame;
+        const auto &pose = frame.pose_in_parent;
+        transform.transform.translation.x = pose.position_m.x_m;
+        transform.transform.translation.y = pose.position_m.y_m;
+        transform.transform.translation.z = pose.position_m.z_m;
+        transform.transform.rotation.x = pose.orientation.x;
+        transform.transform.rotation.y = pose.orientation.y;
+        transform.transform.rotation.z = pose.orientation.z;
+        transform.transform.rotation.w = pose.orientation.w;
+      }
+      publisher_->publish(message);
+    } catch (...) {
+      // The frames on TF never change a command's result.
+    }
+  }
+
+ private:
+  const RetainedAssumedToolFrames frames_;
+  std::mutex mutex_;
+  rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr publisher_;
+  rclcpp::Clock::SharedPtr clock_;
+};
 
 /// The gripper's `gripper_feedback` stream with the component's row
 /// budget/severity/recovery (carried in the gripper config). A gripper
@@ -45,7 +110,7 @@ void declare_gripper_feedback_stream(RetainedRos2ControlBackendConfig &config,
     return;
   auto declared = host_component_stream_health()->Declare(
       binding.value().controllable_component_id, std::move(defaults));
-  if (!declared.ok()) throw std::invalid_argument(declared.error().message);
+  if (!declared.ok()) throw core::TypedError(declared.error());
   gripper.feedback_stream = std::move(declared.value());
 }
 
@@ -78,8 +143,7 @@ compiled_resources(const core::RuntimeParticipantBinding &binding) {
   for (const auto &resource : binding.value().resources) {
     if (!resource.source_joint_name.has_value() ||
         resource.compiled_resource_name.empty()) {
-      throw std::invalid_argument(
-          "ros2_control motion binding contains a non-model resource");
+      throw core::ProblemError("motion_binding.resources", core::ProblemKind::not_allowed);
     }
     result.push_back(resource.compiled_resource_name);
   }
@@ -93,8 +157,7 @@ source_resources(const core::RuntimeParticipantBinding &binding) {
   for (const auto &resource : binding.value().resources) {
     if (!resource.source_joint_name.has_value() ||
         resource.source_joint_name->empty()) {
-      throw std::invalid_argument(
-          "ros2_control motion binding contains a non-model resource");
+      throw core::ProblemError("motion_binding.resources", core::ProblemKind::not_allowed);
     }
     result.push_back(*resource.source_joint_name);
   }
@@ -103,11 +166,10 @@ source_resources(const core::RuntimeParticipantBinding &binding) {
 
 [[nodiscard]] std::string
 sole_compiled_group(const core::RuntimeParticipantBinding &binding,
-                    const char *description) {
+                    const char *path) {
   if (binding.value().model_groups.size() != 1U ||
       binding.value().model_groups.front().compiled_group_name.empty()) {
-    throw std::invalid_argument(std::string(description) +
-                                " has no sole compiled model group");
+    throw core::ProblemError(std::string(path) + ".model_groups", core::ProblemKind::cardinality);
   }
   return binding.value().model_groups.front().compiled_group_name;
 }
@@ -115,35 +177,36 @@ sole_compiled_group(const core::RuntimeParticipantBinding &binding,
 /// The lane inputs that have no decided value yet refuse composition with
 /// their exact names (no default is chosen here).
 void require_decided_lane_inputs(const core::ExecutionPortParticipantConfig &config) {
-  std::string missing;
-  if (!config.stop.replacement_start_allowance_s.has_value()) {
-    missing += " replacement_start_allowance_s";
-  }
-  if (!(config.late_cycle_margin_s > 0.0)) {
-    missing += " late_cycle_margin_s";
-  }
-  if (!missing.empty()) {
-    throw std::invalid_argument(
-        "ros2_control lane has no decided value for required inputs:" + missing);
-  }
+  if (!config.stop.replacement_start_allowance_s.has_value())
+    throw core::ProblemError("stop.replacement_start_allowance_s", core::ProblemKind::missing);
+  if (!(config.late_cycle_margin_s > 0.0))
+    throw core::ProblemError("late_cycle_margin_s", core::ProblemKind::missing);
 }
 
-/// Waits until `deadline`, a cancellation, or the lane's next controller
-/// sample period, whichever comes first (the participant re-reads the port
-/// after every return).
-[[nodiscard]] core::StopStageWaiter make_sample_period_waiter(
-    std::shared_ptr<core::IClock> clock, const double state_rate_hz) {
-  if (!(state_rate_hz > 0.0)) {
-    throw std::invalid_argument("ros2_control lane has no controller state rate");
-  }
-  const auto period = static_cast<core::Duration>(1e9 / state_rate_hz);
-  return [clock = std::move(clock), period](
-             const core::TimePoint deadline,
-             const std::stop_token &cancellation) {
+/// The arm participant's waits (W10, OD-507 P5): until the controller reports
+/// something after the generation the participant read, `deadline` or a
+/// cancellation; no period. A Stop stage's end raises the same wake.
+/// `deadline` is on the host clock; the wake waits on the steady clock for the
+/// same remaining time (`kNoWaitDeadline`: no time limit).
+[[nodiscard]] core::StopStageWaiter make_controller_report_waiter(
+    std::shared_ptr<core::IClock> clock, std::shared_ptr<core::GenerationWake> changes) {
+  core::StopStageWaiter waiter;
+  waiter.generation = [changes] { return changes->Generation(); };
+  waiter.wait_after = [clock = std::move(clock), changes](const core::WakeGeneration seen,
+                                                          const core::TimePoint deadline,
+                                                          const std::stop_token &cancellation) {
     if (cancellation.stop_requested()) return;
-    const auto wait = std::clamp<core::Duration>(deadline - clock->now(), 0, period);
-    std::this_thread::sleep_for(std::chrono::nanoseconds(wait));
+    if (deadline == core::kNoWaitDeadline) {
+      static_cast<void>(changes->WaitAfter(seen, cancellation));
+      return;
+    }
+    const auto remaining = std::max<core::Duration>(deadline - clock->now(), 0);
+    static_cast<void>(changes->WaitAfter(
+        seen, std::chrono::steady_clock::now() + std::chrono::nanoseconds(remaining),
+        cancellation));
   };
+  waiter.notify = [changes] { changes->Notify(); };
+  return waiter;
 }
 
 } // namespace
@@ -161,9 +224,7 @@ RetainedObservedStateChannelConfig retained_ros2_control_motion_state_config(
         lane->measured_source_profile_id.empty() ||
         config.observed_state_authority_profile_id !=
             lane->measured_source_profile_id) {
-      throw std::invalid_argument(
-          "ros2_control measured arm state requires its qualified measured "
-          "joint-state lane");
+      throw core::ProblemError("arm.measured_joint_state_lane", core::ProblemKind::invalid_value);
     }
     return RetainedObservedStateChannelConfig{
         core::ObservedStateSourceKind::kJointState,
@@ -177,9 +238,7 @@ RetainedObservedStateChannelConfig retained_ros2_control_motion_state_config(
   }
   if (config.participant.stop.trip_authority != core::StateAuthorityClass::kCommanded ||
       config.observed_state_authority_profile_id.empty()) {
-    throw std::invalid_argument(
-        "ros2_control runtime composes commanded-simulation or measured arm "
-        "state only");
+    throw core::ProblemError("participant.stop.trip_authority", core::ProblemKind::unsupported);
   }
   // Non-expiring commanded source: the controller's own reference.
   const std::string source_id = "commanded_state";
@@ -199,8 +258,7 @@ RetainedObservedStateChannelConfig retained_ros2_control_gripper_state_config(
   if (!binding.value().control_path.has_value() ||
       binding.value().control_path->state_authority_class !=
           core::StateAuthorityClass::kCommanded) {
-    throw std::invalid_argument(
-        "ros2_control simulation gripper requires commanded state authority");
+    throw core::ProblemError("control_path.state_authority_class", core::ProblemKind::unsupported);
   }
   const std::string source_id =
       binding.value().command_target_id.value() + ".commanded_state";
@@ -233,40 +291,32 @@ RetainedRuntimeBackendFactory make_retained_ros2_control_backend_factory(
         auto selected = single_use->take();
         require_decided_lane_inputs(selected.participant);
         if (!clock) {
-          throw std::invalid_argument(
-              "ros2_control backend requires its shared host clock");
+          throw core::ProblemError("clock", core::ProblemKind::missing);
         }
         if (selected.arm.measured_joint_state_lane.has_value()) {
           if (!selected.measured_receiver_clock) {
-            throw std::invalid_argument(
-                "measured_receiver_clock_missing: measured lane requires its "
-                "owning receiver clock");
+            throw core::ProblemError("measured_receiver_clock", core::ProblemKind::missing);
           }
           if (selected.measured_receiver_clock.get() != clock.get()) {
-            throw std::invalid_argument(
-                "measured_receiver_clock_mismatch: measured lane requires the "
-                "exact factory receiver clock");
+            throw core::ProblemError("measured_receiver_clock", core::ProblemKind::mismatch);
           }
         }
         if (!motion_channel ||
             !motion_binding.value().control_path.has_value() ||
             motion_binding.value().control_path->state_authority_class !=
                 selected.participant.stop.trip_authority) {
-          throw std::invalid_argument(
-              "ros2_control backend differs from the retained state authority");
+          throw core::ProblemError("state_authority", core::ProblemKind::mismatch);
         }
         // The controller's joints are the binding's source joints, in the
         // binding's coordinate order; Core keeps the compiled names.
         const auto compiled = compiled_resources(motion_binding);
         if (source_resources(motion_binding) !=
             selected.arm.adapter.lane_facts.joint_names) {
-          throw std::invalid_argument(
-              "ros2_control controller joints differ from retained source "
-              "resources");
+          throw core::ProblemError("arm.controller_joints", core::ProblemKind::mismatch);
         }
         selected.arm.compiled_joint_names = compiled;
         const auto motion_group =
-            sole_compiled_group(motion_binding, "ros2_control motion binding");
+            sole_compiled_group(motion_binding, "motion_binding");
 
         std::vector<RetainedExecutionStateSinkBinding> sink_bindings{
             {motion_group, motion_channel, false}};
@@ -282,7 +332,11 @@ RetainedRuntimeBackendFactory make_retained_ros2_control_backend_factory(
                   *receiver_clock, provider);
             };
         auto resources = transport_factory();
-        const auto state_rate_hz = selected.arm.adapter.lane_facts.state_rate_hz;
+        if (!(selected.arm.adapter.lane_facts.state_rate_hz > 0.0))
+          throw core::ProblemError("arm.adapter.lane_facts.state_rate_hz", core::ProblemKind::missing);
+        // W10: every epoch's adapter wakes this arm's participant waits.
+        selected.arm.adapter.change_signal = std::make_shared<core::GenerationWake>();
+        const auto change_signal = selected.arm.adapter.change_signal;
         auto participant_config = selected.participant;
         if (const auto trace = selected.arm.adapter.motion_trace) {
           const auto action = selected.arm.adapter.action_name;
@@ -299,20 +353,31 @@ RetainedRuntimeBackendFactory make_retained_ros2_control_backend_factory(
           const std::weak_ptr<RetainedRos2ControlRuntimeHandle> owner =
               runtime_handle->weak_from_this();
           participant_config.apply_tool_context =
-              [owner](const core::PreparedOperationParticipantDTO& prepared) {
+              [owner](const core::PreparedOperationParticipantDTO& prepared,
+                      const std::stop_token stop) {
                 const auto handle = owner.lock();
                 if (!handle)
-                  return core::Result<void>::Err(
-                      {"execution_rejected", "the runtime handle has retired",
-                       {{"reason", "ros2_control_handle_retired"}}});
+                  return core::Result<void>::Err(core::MakeError(
+                      core::ErrorCode::kExecutionRejected, core::ErrorReason::ros2_control_handle_retired,
+                      link::ErrorDetailsKernelRefusalT{}));
                 const auto entry = core::prepared_motion_tcp_entry(prepared);
                 if (!entry)
-                  return core::Result<void>::Err(
-                      {"execution_rejected", "the motion has no TCP entry",
-                       {{"reason", "runtime_motion_endpoint_unresolved"}}});
+                  return core::Result<void>::Err(core::MakeError(
+                      core::ErrorCode::kExecutionRejected,
+                      core::ErrorReason::runtime_motion_endpoint_unresolved,
+                      link::ErrorDetailsKernelRefusalT{}));
+                // OD-619: the Start's one wait for a running re-arm action
+                // (a stopped motion's); its Stop ends only the wait. Then the
+                // rebind that action may have left.
+                if (!handle->AwaitRearmAction(stop, std::nullopt))
+                  return core::Result<void>::Err(core::MakeError(
+                      core::ErrorCode::kExecutionRejected,
+                      core::ErrorReason::execution_port_stop_in_flight,
+                      link::ErrorDetailsKernelRefusalT{}));
+                if (auto rebound = handle->RebindPendingRearm(); !rebound.ok()) return rebound;
                 const auto payload = handle->ApplyLatestCommittedToolPayload();
                 if (!payload.ok()) return payload;
-                return handle->ApplyMotionToolContext(*entry, prepared.program_binding_id);
+                return handle->ApplyMotionToolContext(*entry, prepared.program_binding_id, stop);
               };
         }
         // The same pre-motion hook one step earlier: before an admitted
@@ -325,9 +390,9 @@ RetainedRuntimeBackendFactory make_retained_ros2_control_backend_factory(
             [rearm_owner] {
               const auto handle = rearm_owner.lock();
               if (!handle)
-                return core::Result<void>::Err(
-                    {"execution_rejected", "the runtime handle has retired",
-                     {{"reason", "ros2_control_handle_retired"}}});
+                return core::Result<void>::Err(core::MakeError(
+                      core::ErrorCode::kExecutionRejected, core::ErrorReason::ros2_control_handle_retired,
+                      link::ErrorDetailsKernelRefusalT{}));
               return handle->RebindPendingRearm();
             }};
         const auto bound = runtime_handle->Bind(
@@ -335,13 +400,13 @@ RetainedRuntimeBackendFactory make_retained_ros2_control_backend_factory(
             [&](std::shared_ptr<core::IExecutionPort> port) {
               return std::make_shared<core::ExecutionPortParticipant>(
                   motion_binding, std::move(port), *clock, scheduler,
-                  make_sample_period_waiter(clock, state_rate_hz),
+                  make_controller_report_waiter(clock, change_signal),
                   state_authority, std::move(participant_config));
             },
             nullptr, motion_binding, std::nullopt,
             clock);
         if (!bound.ok()) {
-          throw std::invalid_argument(bound.error().message);
+          throw core::TypedError(bound.error());
         }
         runtime_handle->InstallTransportFactory(std::move(transport_factory));
 
@@ -444,9 +509,9 @@ RetainedRuntimeBackendFactory make_retained_ros2_control_backend_factory(
               [owner](const core::TcpEntryReferenceDTO& entry, const bool robot_control) {
                 const auto handle = owner.lock();
                 if (!handle)
-                  return core::Result<void>::Err(
-                      {"execution_rejected", "the runtime handle has retired",
-                       {{"reason", "ros2_control_handle_retired"}}});
+                  return core::Result<void>::Err(core::MakeError(
+                      core::ErrorCode::kExecutionRejected, core::ErrorReason::ros2_control_handle_retired,
+                      link::ErrorDetailsKernelRefusalT{}));
                 return handle->SetActiveTcp(
                     entry, robot_control ? core::ActiveTcpChangeSource::kRobotControl
                                          : core::ActiveTcpChangeSource::kProgram);
@@ -469,10 +534,20 @@ make_retained_ros2_control_gripper_backends(
     std::shared_ptr<core::IClock> clock, core::IScheduler& scheduler,
     const std::shared_ptr<RetainedRos2ControlRuntimeHandle>& handle) {
   if (targets.empty() || !handle || !clock)
-    throw std::invalid_argument("ROS gripper-only backend requires its exact commanded binding/transport");
+    throw core::ProblemError("gripper_only.targets", core::ProblemKind::missing);
   // Each target: its exact commanded binding and channel, its configuration.
   std::vector<RetainedExecutionStateSinkBinding> sinks;
   sinks.reserve(targets.size());
+  std::vector<RetainedRos2ControlArmController> controllers;
+  controllers.reserve(targets.size());
+  std::set<std::string_view> controller_names;
+  std::set<std::string_view> controller_joints;
+  struct FramePublisher final {
+    std::shared_ptr<AssumedToolFramePublisher> publisher;
+    std::string group;
+    std::string joint;
+  };
+  std::vector<FramePublisher> frame_publishers;
   for (auto &target : targets) {
     auto &config = target.config;
     const auto &binding = target.binding;
@@ -486,14 +561,31 @@ make_retained_ros2_control_gripper_backends(
         (no_output && config.arm.gripper_controller) || !binding.value().control_path ||
         binding.value().control_path->state_authority_class != core::StateAuthorityClass::kCommanded ||
         channel->binding().value() != binding.value() || binding.value().resources.size() != 1U)
-      throw std::invalid_argument("ROS gripper-only backend requires its exact commanded binding/transport");
-    const auto group = sole_compiled_group(binding, "ROS gripper-only binding");
+      throw core::ProblemError("gripper_only.target", core::ProblemKind::incomplete);
+    const auto group = sole_compiled_group(binding, "gripper_only.binding");
     if (config.gripper->group_id != group ||
         config.gripper->joint_name != binding.value().resources.front().compiled_resource_name)
-      throw std::invalid_argument("ROS gripper-only config differs from retained resources");
+      throw core::ProblemError("gripper_only.target.gripper", core::ProblemKind::mismatch);
+    if (const auto& controller = config.arm.gripper_controller) {
+      const auto& source = binding.value().resources.front().source_joint_name;
+      if (!source || !controller_joints.emplace(*source).second ||
+          !controller_names.emplace(controller->controller_name).second)
+        throw core::ProblemError("gripper_only.target.controller", core::ProblemKind::mismatch);
+    }
+    controllers.push_back(config.arm.gripper_controller.value_or(RetainedRos2ControlArmController{}));
     // The same sink publishes no-feedback pneumatic commanded positions;
-    // feedback paths retain their display-only callback.
-    sinks.push_back({group, channel, true});
+    // feedback paths retain their display-only callback. A tool whose moving
+    // links nobody publishes gets them on TF at each applied position.
+    std::function<void(const std::vector<double> &)> on_applied;
+    if (target.assumed_frames) {
+      auto publisher = std::make_shared<AssumedToolFramePublisher>(target.assumed_frames);
+      frame_publishers.push_back(
+          {publisher, group, binding.value().resources.front().compiled_resource_name});
+      on_applied = [publisher](const std::vector<double> &positions) {
+        publisher->Publish(positions.front());
+      };
+    }
+    sinks.push_back({group, channel, true, std::move(on_applied)});
     if (config.gripper->actuation_kind == core::GripperActuationKind::kPneumatic) {
       // Gripper callbacks run on the handle's executor: internal lease.
       const std::weak_ptr<RetainedRos2ControlRuntimeHandle> owner =
@@ -502,8 +594,7 @@ make_retained_ros2_control_gripper_backends(
           [owner, id = binding.value().command_target_id.value()](const double position) {
         const auto current = owner.lock();
         return current ? current->PublishGripperDisplayPosition(id, position)
-            : core::Result<void>::Err({"gripper_display_owner_unavailable",
-                "Display owner has retired", {}});
+            : core::Result<void>::Err(core::MakeError("gripper_display_owner_unavailable"));
       };
     }
   }
@@ -513,19 +604,34 @@ make_retained_ros2_control_gripper_backends(
   auto transport_factory =
       [sink, group = component.gripper->group_id, receiver_clock = clock,
        node_name = component.node_name, node_namespace = component.node_namespace,
-       threads = component.executor_thread_count, provider = component.ros_context_provider] {
-        return ros2_control_execution::Ros2TransportResources::create(
+       threads = component.executor_thread_count, provider = component.ros_context_provider,
+       frame_publishers] {
+        auto resources = ros2_control_execution::Ros2TransportResources::create(
             node_name, node_namespace, threads, sink, group, *receiver_clock, provider);
+        // Each generation publishes the assumed frames at once (the initial
+        // position before any command, or the last commanded one).
+        for (const auto &frames : frame_publishers) {
+          frames.publisher->Bind(*resources);
+          if (const auto position = sink->group_joint_position(frames.group, frames.joint))
+            frames.publisher->Publish(*position);
+        }
+        return resources;
       };
   auto resources = transport_factory();
   auto gripper = std::make_unique<ros2_control_execution::Ros2GripperCommandBackend>(
       resources, sink, *clock, scheduler, true);
   std::vector<core::RuntimeParticipantBinding> bindings;
   bindings.reserve(targets.size());
+  std::optional<RetainedMeasuredJointStateLane> measured_lane;
   for (auto &target : targets) {
     auto &config = target.config;
     const auto &binding = target.binding;
     declare_gripper_feedback_stream(config, binding);
+    if (config.gripper->output_mode != core::GripperOutputMode::kNone &&
+        config.arm.measured_joint_state_lane &&
+        (!measured_lane || (!measured_lane->gripper_feedback_stream &&
+                            config.arm.measured_joint_state_lane->gripper_feedback_stream)))
+      measured_lane = config.arm.measured_joint_state_lane;
     // OD-422 (1): the subject of this target's gripper status facts and the
     // binding part of their command scope (as the status read reports it),
     // taken by the target configured next.
@@ -539,22 +645,21 @@ make_retained_ros2_control_gripper_backends(
                                       config.gripper_lifecycle_timeout_ns);
     bindings.push_back(binding);
   }
-  const bool no_output = component.gripper->output_mode == core::GripperOutputMode::kNone &&
-      component.gripper->actuation_kind == core::GripperActuationKind::kPneumatic;
+  if (controller_names.empty()) controllers.clear();
   auto* const backend = gripper.get();
   const auto bound = handle->BindGripperOnly(
       std::move(resources), *clock, std::move(gripper), bindings,
-      component.arm.gripper_controller.value_or(RetainedRos2ControlArmController{}),
+      std::move(controllers),
       component.measured_receiver_clock
           ? std::move(component.measured_receiver_clock)
           : clock,
-      no_output ? std::nullopt : component.arm.measured_joint_state_lane);
-  if (!bound.ok()) throw std::invalid_argument(bound.error().message);
+      std::move(measured_lane));
+  if (!bound.ok()) throw core::TypedError(bound.error());
   handle->InstallTransportFactory(std::move(transport_factory));
   for (const auto &target : targets)
     if (target.config.gripper->actuation_kind == core::GripperActuationKind::kPneumatic) {
       const auto display = handle->BindGripperDisplayChannel(target.state_channel);
-      if (!display.ok()) throw std::invalid_argument(display.error().message);
+      if (!display.ok()) throw core::TypedError(display.error());
     }
   if (!component.defer_ros_start) handle->StartBackend();
   // Aliasing ownership keeps the actual transport, scheduler borrowing and

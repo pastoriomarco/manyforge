@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+import { parseProgramWorkspaceResponse } from '../api/parsers/workspace';
 import { statusFixture } from '../testFixtures/robotControl';
 
 import type { ProgramRuntimeController } from '../hooks/useProgramRuntime';
@@ -19,7 +20,6 @@ import type {
 import type { ReferenceSelectorFacts } from '../utils/referenceValidation';
 import { ProgramDeclarationsEditor } from './ProgramDeclarationsEditor';
 import { DocumentControls } from './DocumentControls';
-import { programDocumentHeader } from './ProgramDocumentControls';
 import { ScenarioActionControls } from './ScenarioActionControls';
 import type { DeploymentWorkspaceController } from '../hooks/useDeploymentWorkspace';
 import { ScenarioDocumentCommands } from './ScenarioDocumentCommands';
@@ -689,6 +689,45 @@ describe('Program authoring panels', () => {
     expect(markup).toContain('it also waits until command_duration_s has passed since the command started');
   });
 
+  it('shows the blend goal re-check after the blend zone, disabled without a zone (OD-671)', () => {
+    const entry: CatalogEntry = { ...timer, id: 'motion.move_to_pose', parameters: [
+      { id: 'blend_zone_m', required: false, hasDefault: true, default: 0,
+        schema: { type: 'number', minimum: 0 }, schemaHash: 'sha256:zone' },
+      { id: 'blend_recheck_goal', required: false, hasDefault: true, default: false,
+        schema: { type: 'boolean' }, schemaHash: 'sha256:recheck' },
+    ] };
+    const reason = 'Applies only with a blend zone above 0.';
+    const render = (parameters: ProgramTreeNode['parameters']) => {
+      const node: ProgramTreeNode = { node_id: entry.id, instance_id: 'move', parameters, children: [] };
+      return renderToStaticMarkup(<ProgramPropertyEditor
+        roots={[node]} selectedId="move" catalogEntries={[entry]}
+        program={authoringProgram([node], [])}
+        busy={false} onMutate={vi.fn()} onUpdateNodePolicies={vi.fn()}
+      />);
+    };
+    const field = (markup: string) => {
+      const start = markup.indexOf('id="property-move-blend_recheck_goal"');
+      expect(start).toBeGreaterThanOrEqual(0);
+      const end = markup.indexOf('class="program-property', start + 1);
+      return markup.slice(start, end < 0 ? undefined : end);
+    };
+    const off = render({});
+    expect(off.indexOf('Blend zone (m)</label>')).toBeGreaterThanOrEqual(0);
+    expect(off.indexOf('Re-check next goal before blending</label>'))
+      .toBeGreaterThan(off.indexOf('Blend zone (m)</label>'));
+    expect(off).toContain(reason);
+    expect(field(off)).toMatch(/disabled=""/);
+    const on = render({ blend_zone_m: 0.02 });
+    expect(on).not.toContain(reason);
+    expect(on).toContain('if any moved, the blend is not made');
+    expect(field(on)).not.toMatch(/<select[^>]*disabled=""/);
+    const node: ProgramTreeNode = {
+      node_id: entry.id, instance_id: 'move', parameters: { blend_zone_m: 0.02 }, children: [],
+    };
+    const mutation = buildProgramParameterMutation(node, 'blend_recheck_goal', { kind: 'literal', value: true });
+    expect(mutation.args.parameters).toEqual({ blend_zone_m: 0.02, blend_recheck_goal: true });
+  });
+
   it('disables automatic retry fields for a literal relative move, with the reason', () => {
     // Fixture entries declare the retry parameters ahead of the catalog 2.6.0 bump.
     const retryParameters: CatalogEntry['parameters'] = [
@@ -942,7 +981,8 @@ describe('Program authoring panels', () => {
         deploymentRevision: null, graphRevision: null,
         differsFromSaved: false },
       saved: { path: null, deploymentRevision: null, differsFromApplied: null },
-      managerApplied: { activationOrder: null, deploymentRevision: null, scenarioId: null },
+      laneReadiness: {},
+      managerApplied: { lanes: [], activationOrder: null, deploymentRevision: null, scenarioId: null },
       runAdmission: { ready: false, reason: 'not_applied' },
       binding: null, scenarioCandidates: [], savedScenarioCandidates: [], unavailableReasons: [],
     };
@@ -1543,6 +1583,7 @@ describe('Program authoring panels', () => {
       mutationAvailable: true,
       acceptedApply: null,
       mutationUnavailableReason: null,
+      fieldEditsSettling: false,
       documentUnavailableReason: null,
       scenarioReplacementUnavailableReason: null,
       admissionObserved: true,
@@ -1663,21 +1704,22 @@ describe('Program authoring panels', () => {
       cellLatch: null,
       applicationStartId: null,
     } satisfies ProgramRuntimeController;
+    const catalog = {
+      status: 'ready' as const,
+      data: {
+        apiVersion: 'manyforge.node_catalog.v4' as const,
+        contentVersion: 'v2',
+        catalogId: 'test-catalog',
+        entries: [sequence, timer],
+        catalogDigest: 'sha256:catalog',
+        environmentDigest: environment.environmentDigest,
+      },
+    };
     const markup = renderToStaticMarkup(
       <ProgramWorkspace
         controller={controller}
         runtime={runtime}
-        catalog={{
-          status: 'ready',
-          data: {
-            apiVersion: 'manyforge.node_catalog.v4',
-            contentVersion: 'v2',
-            catalogId: 'test-catalog',
-            entries: [sequence, timer],
-            catalogDigest: 'sha256:catalog',
-            environmentDigest: environment.environmentDigest,
-          },
-        }}
+        catalog={catalog}
         environment={{ status: 'ready', data: environment }}
         sourceModel={{ status: 'loading' }}
         onRetryCatalog={vi.fn()}
@@ -1693,6 +1735,61 @@ describe('Program authoring panels', () => {
     expect(markup).not.toContain('Resize Program inspector pane');
     expect(markup).not.toContain('Program actions ·');
     expect(markup).not.toContain('program-tree-node');
+
+    // The Drafts ManyForge starts with: Untitled is open and unchanged while
+    // nothing is applied, so the palette works without New.
+    const started = parseProgramWorkspaceResponse({
+      schemaVersion: 'manyforge.composer_program_workspace.v2',
+      authoringWorkspace: {
+        workspaceEpoch: 'workspace.epoch.1', workspaceRevision: 2,
+        programDraftId: 'untitled-draft', programDraftRevision: 1,
+        deploymentDraftId: 'deployment-draft-1', deploymentDraftRevision: 1,
+      },
+      draft: {
+        draftId: 'untitled-draft', draftRevision: 1, programLoaded: true,
+        authoring: {
+          schema_version: 'manyforge.composer_authoring_forest.v2',
+          api_version: 'manyforge.program.v5', program_profile: 'manyforge-cell-v1',
+          catalog: { api_version: 'manyforge.node_catalog.v4', content_version: 'fixture' },
+          forest: [], positions: {},
+        },
+        candidateAvailable: false, programRevision: null, program: null,
+        diagnostics: [{
+          code: 'program_root_count_invalid', message: 'Program requires exactly one root; found 0.',
+          path: 'forest',
+        }],
+        formulaReferences: { computedKeys: {}, nodes: {} },
+      },
+      applicability: {
+        applyReady: false,
+        unavailableReason: { code: 'composer_authoring_draft_incomplete', message: 'No root.' },
+      },
+      saved: {
+        available: true, matchesDraft: true,
+        path: '/opt/manyforge/resources/Untitled.scenario/program.yaml', programRevision: null,
+      },
+      applied: {
+        available: false, matchesDraft: null, programRevision: null,
+        unavailableReason: { code: 'program_applied_selection_not_found', message: 'No Program is applied.' },
+      },
+      hasUnsavedChanges: false,
+      hasUnappliedChanges: null,
+    });
+    const opened = renderToStaticMarkup(
+      <ProgramWorkspace
+        controller={{ ...controller, state: { ...controller.state, workspace: started } }}
+        runtime={runtime}
+        catalog={catalog}
+        environment={{ status: 'ready', data: environment }}
+        sourceModel={{ status: 'loading' }}
+        onRetryCatalog={vi.fn()}
+        onRetryEnvironment={vi.fn()}
+      />,
+    );
+    expect(opened).not.toContain('Open a Draft to use the palette');
+    expect(opened).not.toContain('No Program Draft is open');
+    expect(opened).toContain('placeholder="Find a node"');
+    expect(opened).toContain('Expand Control Flow nodes');
   });
 
   it('keeps editing available and gates the final Apply on the owner applicability reason', () => {
@@ -1766,6 +1863,7 @@ describe('Program authoring panels', () => {
       mutationAvailable: true,
       acceptedApply: null,
       mutationUnavailableReason: null,
+      fieldEditsSettling: false,
       documentUnavailableReason: null,
       scenarioReplacementUnavailableReason: null,
       admissionObserved: true,
@@ -1853,7 +1951,7 @@ describe('Program authoring panels', () => {
     const markup = renderToStaticMarkup(
       <div>
         <DocumentControls
-          {...programDocumentHeader(controller)}
+          label="Program document controls"
           scenarioPath={null}
           scenarioCommands={<ScenarioDocumentCommands controller={controller} />}
           actions={(

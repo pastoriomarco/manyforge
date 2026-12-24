@@ -31,7 +31,7 @@ from manyforge_behavior.model_source_preparation import (
 from manyforge_behavior.node_environment import BUILTIN_CATALOG_PATH
 from manyforge_behavior.program import Program, ProgramFormatUnsupported, ProgramValidationError, require_program_format
 
-from manyforge_behavior.reference_validation import validate_reference_refusal
+from manyforge_behavior.reference_validation import valid_reference_notices, validate_reference_refusal
 from .native import (
     HeadlessApiError,
     MAX_ACTIVATION_PREPARATION_REQUEST_BYTES,
@@ -74,6 +74,7 @@ _MODEL_FREE_PROFILES = {
     "io_device_v0": "io_provider",
     "pose_source_v0": "pose_source",
     "ai_model_v0": "ai_model",
+    "data_exchange_v0": "data_exchange",
 }
 # A robot controller (owner), a model-form I/O member model or a lane-free adapter
 # component model (a sensor, the assistant) (the description's
@@ -218,37 +219,65 @@ def _require_admitted_program(value: Mapping[str, Any]) -> None:
         )
 
 
-def _preparer_cause(output: bytes) -> dict[str, str]:
-    """`{"cause_code": code}` of a typed preparer refusal, else empty.
+def _typed_refusal(output: bytes) -> dict[str, Any] | None:
+    """The preparer's typed refusal, or None.
 
-    A typed refusal prints only that object on stdout; an untyped one nothing.
+    A typed refusal prints only its full ErrorJson (a LinkError: `code`,
+    `details`, `producer`, and `reason`, `external_text`, `cause` when set)
+    on stdout; an untyped one prints nothing there.
     """
 
     try:
-        cause = json.loads(output.decode("utf-8", errors="strict"))
+        value = json.loads(output.decode("utf-8", errors="strict"))
     except (UnicodeError, ValueError):
-        return {}
-    code = cause.get("cause_code") if isinstance(cause, dict) else None
-    if isinstance(code, str) and code:
-        return {"cause_code": code}
-    return {}
+        return None
+    if (
+        not isinstance(value, dict)
+        or not {"code", "details", "producer"} <= set(value)
+        or not set(value) <= _LINK_ERROR_MEMBERS
+        or not isinstance(value["code"], str)
+        or not value["code"]
+        or not isinstance(value["details"], dict)
+    ):
+        return None
+    return value
 
 
-def _reference_refusal(output: bytes, *, allow_empty: bool = False) -> dict[str, Any] | None:
-    """Accept the native validator's bounded structured refusal only."""
+_LINK_ERROR_MEMBERS = frozenset(
+    {"code", "reason", "details", "producer", "external_text", "cause", "reference"}
+)
+
+
+def _reference_check(output: bytes) -> dict[str, Any] | None:
+    """The Program check's accepted diagnostic and notice prefixes and totals."""
 
     try:
         value = json.loads(output.decode("utf-8", errors="strict"))
     except (UnicodeError, ValueError):
         return None
     if not isinstance(value, dict) or set(value) != {
-        "code", "diagnostics", "total_count", "truncated"
-    } or value["code"] != "program_reference_validation_failed":
+        "diagnostics", "diagnostics_total", "notices", "notices_total"
+    } or not valid_reference_notices(value["notices"], value["notices_total"]):
         return None
-    return validate_reference_refusal(
-        {key: value[key] for key in ("diagnostics", "total_count", "truncated")},
-        allow_empty=allow_empty,
+    diagnostics = validate_reference_refusal(
+        {key: value[key] for key in ("diagnostics", "diagnostics_total")},
+        allow_empty=True,
     )
+    return value if diagnostics is not None else None
+
+
+def _program_check_refusal(encoded: Any) -> dict[str, Any]:
+    """The Program check's typed refusal (its canonical JSON: code, reason,
+    details, cause), whole, as the cause of ``activation_preparation_failed``."""
+
+    try:
+        refusal = json.loads(encoded) if isinstance(encoded, str) else None
+    except ValueError:
+        refusal = None
+    if not isinstance(refusal, dict) or not isinstance(refusal.get("code"), str):
+        raise HeadlessApiError("activation_preparer_response_invalid", "Reference validation returned an invalid response")
+    # The refusal whole, as the subprocess path keeps its own as the cause.
+    return refusal
 
 
 def _typed_contract_details(code: Any, details: Any) -> dict[str, Any] | None:
@@ -281,15 +310,15 @@ _TYPED_CONTRACT_MESSAGES = {
 }
 
 
-def _contract_refusal(output: bytes) -> tuple[str, dict[str, Any]] | None:
-    try:
-        value = json.loads(output.decode("utf-8", errors="strict"))
-    except (UnicodeError, ValueError):
+def _contract_refusal(
+    refusal: Mapping[str, Any] | None,
+) -> tuple[str, dict[str, Any]] | None:
+    """A typed Program-contract refusal's code and details, or None."""
+
+    if refusal is None:
         return None
-    if not isinstance(value, dict) or set(value) != {"code", "details"}:
-        return None
-    details = _typed_contract_details(value["code"], value["details"])
-    return None if details is None else (value["code"], details)
+    details = _typed_contract_details(refusal["code"], refusal["details"])
+    return None if details is None else (refusal["code"], details)
 
 
 def _validate_raw_reference_program(program: Mapping[str, Any], draft: bool) -> None:
@@ -621,23 +650,33 @@ class ActivationPreparer:
                 )
                 with self._candidate_lock:
                     self._candidate = (key, candidate)
-            encoded = candidate.validate_program_references(program_bytes.decode(), draft)
-            selector_encoded = candidate.selector_facts_json()
+            # The Program check answers with a value (OD-549 (1)): the accepted
+            # diagnostics and notices, or its typed refusal.
+            encoded, refusal = candidate.validate_program_references(program_bytes.decode(), draft)
+            if refusal is None:
+                selector_encoded = candidate.selector_facts_json()
         except manyforge_core_py.PreparedActivationCandidateError as error:
             raise HeadlessApiError("activation_preparation_failed", "Candidate materialization failed", details={"preparer_detail": str(error)[:4096]}) from error
-        except manyforge_core_py.ProgramContractError as error:
-            code = getattr(error, "code", None)
-            details = _typed_contract_details(code, getattr(error, "details", None))
-            if details is not None:
-                raise HeadlessApiError(code, "Program validation failed", details=details) from error
-            raise HeadlessApiError("activation_preparation_failed", "Program validation failed", details={"preparer_detail": str(error)[:4096]}) from error
         except manyforge_core_py.ProgramReferenceValidationIncomplete as error:
             raise HeadlessApiError("activation_preparer_unavailable", "Reference validation is unavailable") from error
+        if refusal is not None:
+            raise HeadlessApiError("activation_preparation_failed", "Program validation failed",
+                                   cause=_program_check_refusal(refusal))
         if not isinstance(encoded, str) or len(encoded.encode("utf-8")) > _MAXIMUM_COMPILER_OUTPUT_BYTES:
             raise HeadlessApiError("activation_preparer_response_invalid", "Reference validation returned an invalid response")
-        result = _reference_refusal(encoded.encode("utf-8"), allow_empty=True)
-        if result is None:
+        checked = _reference_check(encoded.encode("utf-8"))
+        if checked is None:
             raise HeadlessApiError("activation_preparer_response_invalid", "Reference validation returned an invalid response")
+        # The endpoint's own result (no error): the rows, their total and
+        # whether the rows are a prefix.
+        total = checked["diagnostics_total"]
+        result: dict[str, Any] = {
+            "diagnostics": checked["diagnostics"],
+            "total_count": total,
+            "truncated": total > len(checked["diagnostics"]),
+            "notices": checked["notices"],
+            "notices_total_count": checked["notices_total"],
+        }
         if not isinstance(selector_encoded, str):
             raise HeadlessApiError("activation_preparer_response_invalid", "Candidate selectors are invalid")
         try:
@@ -859,32 +898,34 @@ class ActivationPreparer:
                 timeout_message="Activation preparation timed out",
             )
             if returncode != 0:
-                contract_refusal = _contract_refusal(output)
+                typed_refusal = _typed_refusal(output)
+                contract_refusal = _contract_refusal(typed_refusal)
                 if contract_refusal is not None:
                     code, details = contract_refusal
                     raise HeadlessApiError(code, _TYPED_CONTRACT_MESSAGES[code], details=details)
-                reference_refusal = _reference_refusal(output)
-                if reference_refusal is not None:
-                    raise HeadlessApiError(
-                        "program_reference_validation_failed",
-                        "Program references are invalid for the candidate Deployment",
-                        details=reference_refusal,
-                    )
+                if (typed_refusal is not None
+                        and typed_refusal["code"] == "program_reference_validation_failed"):
+                    # The preparer's typed refusal whole (its kept diagnostics
+                    # and their total, OD-549 (3)): the Apply's record keeps
+                    # it, carriers pass it (OD-547 (1)).
+                    raise HeadlessApiError.from_typed(typed_refusal)
                 logging.getLogger(__name__).error(
-                    "Activation preparation failed: runtime=%s origin_kind=%s origin_id=%s input=%s detail=%s",
+                    "Activation preparation failed: runtime=%s origin_kind=%s origin_id=%s "
+                    "input=%s refusal=%s refusal_details=%s detail=%s",
                     self._runtime_cell_id,
                     origin["kind"],
                     origin.get("scenario_id", origin.get("cell_id")),
                     captured_input_digest,
+                    typed_refusal["code"] if typed_refusal is not None else None,
+                    json.dumps(typed_refusal.get("details"), sort_keys=True)[:2048]
+                    if typed_refusal is not None else None,
                     detail[:4096],
                 )
                 raise HeadlessApiError(
                     "activation_preparation_failed",
                     "Activation preparation failed",
-                    details={
-                        "preparer_detail": detail[:4096],
-                        **_preparer_cause(output),
-                    },
+                    details={"preparer_detail": detail[:4096]},
+                    cause=typed_refusal,
                 )
             try:
                 receipt = json.loads(output.decode("utf-8", errors="strict"))

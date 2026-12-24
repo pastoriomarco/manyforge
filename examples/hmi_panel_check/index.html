@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>HMI panel check</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="check.css">
+</head>
+<body>
+<div id="banner">loading...</div>
+<div id="bar">
+  <button id="b-info" class="on">1 Engine</button>
+  <button id="b-ws">2 WebSocket</button>
+  <button id="b-touch">3 Touch</button>
+  <button id="b-load">4 Load</button>
+</div>
+<div id="v-info" class="view on"><pre id="info" class="big">...</pre></div>
+<div id="v-ws" class="view">
+  <div><button class="act" id="ws-start">Start</button><button class="act" id="ws-stop">Stop</button></div>
+  <pre id="ws-out" class="big"></pre>
+</div>
+<div id="v-touch" class="view">
+  <div id="tapbox">Tap / long press / double tap</div>
+  <div id="scroller"></div>
+  <div><input id="kbd" type="text" placeholder="tap: keyboard?">
+    <button class="act" id="kb-yes">KB opened</button><button class="act" id="kb-no">KB not</button></div>
+  <pre id="touch-out" class="big"></pre>
+</div>
+<div id="v-load" class="view">
+  <div><button class="act" id="ld-start">Start</button><button class="act" id="ld-stop">Stop</button></div>
+  <pre id="ld-out" class="big"></pre>
+  <div id="cells"></div>
+</div>
+<noscript>JavaScript is disabled.</noscript>
+<script src="check.js"></script>
+</body>
+</html>

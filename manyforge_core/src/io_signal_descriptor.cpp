@@ -6,9 +6,7 @@ namespace manyforge::core {
 Result<ContentDigest> ComputeIoSignalDescriptorDigest(const IoSignalDescriptorDTO& descriptor) {
   using content_identity::CanonicalValue;
   const auto invalid = [] {
-    return Result<ContentDigest>::Err({"invalid_request",
-                                       "I/O signal descriptor is invalid",
-                                       {{"reason", "io_signal_descriptor_invalid"}}});
+    return Result<ContentDigest>::Err(MakeError("invalid_request", ErrorReason::io_signal_descriptor_invalid));
   };
   const auto text_valid = [](const std::string& value) {
     return !value.empty() && value.size() <= 512U && value.find('\0') == std::string::npos;

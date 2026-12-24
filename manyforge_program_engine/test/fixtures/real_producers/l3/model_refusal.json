@@ -2,12 +2,15 @@
   "error": {
     "code": "model_confidence_below_threshold",
     "details": {
-      "authored_failure_policy": "pause_for_operator",
-      "authored_failure_policy_parameter": "model_low_confidence_policy",
-      "confidence": 0.42,
-      "minimum_confidence": 0.8
+      "problem": {
+        "actual": {
+          "kind": "number",
+          "value": 0.5
+        },
+        "path": "confidence",
+        "problem": "out_of_range"
+      }
     },
-    "message": "model confidence 0.42 is below minimum 0.80",
     "producer": "model_receiver"
   },
   "ok": false

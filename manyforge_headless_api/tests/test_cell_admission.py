@@ -11,6 +11,8 @@ from typing import Any
 
 import pytest
 
+import manyforge_headless_py  # type: ignore[import-not-found]
+
 from manyforge_headless_api import cell_admission
 from manyforge_headless_api.cell_admission import (
     CellAdmissionClient,
@@ -109,7 +111,6 @@ def test_a_refusal_is_its_typed_error_with_a_known_outcome(
     error = {
         "code": "stale_generation",
         "details": {"reason": "expected_generation_stale"},
-        "message": "stale admission generation",
     }
     if producer is not None:
         error["producer"] = producer
@@ -120,7 +121,6 @@ def test_a_refusal_is_its_typed_error_with_a_known_outcome(
     with pytest.raises(CellAdmissionError) as refused:
         client.get()
     assert refused.value.code == "stale_generation"
-    assert str(refused.value) == "stale admission generation"
     assert refused.value.details == {"reason": "expected_generation_stale"}
     assert refused.value.producer == expected_producer
     assert refused.value.outcome_unknown is False
@@ -140,13 +140,12 @@ def test_a_core_failure_keeps_its_code_and_says_whether_it_was_sent(
     tmp_path, caplog, code, outcome_unknown
 ) -> None:
     def fail(_command: dict[str, Any]) -> dict[str, Any]:
-        raise GatewayError(code, "the host link failed")
+        raise GatewayError(code, None, {}, "headless_api")
 
     client, _gateway = _client(tmp_path, fail)
     with pytest.raises(CellAdmissionError) as failed:
         client.acquire(_intent())
     assert failed.value.code == code
-    assert str(failed.value) == "the host link failed"
     assert failed.value.outcome_unknown is outcome_unknown
     assert failed.value.producer == "headless_api"
     assert f"command=cell_admission_acquire code={code}" in caplog.text
@@ -176,7 +175,7 @@ def test_operator_alarm_attention_is_published_on_its_own_exchange(
     assert cell_admission.EXECUTION_COMPONENT_SOCKET_FILE == "execution-component.sock"
     assert sent == [
         {
-            "api_version": "manyforge.execution_command.v5",
+            "api_version": "manyforge.execution_command.v6",
             "command": command,
             "request": projection,
         }
@@ -212,6 +211,7 @@ def _attention_projection(generation: int = 4) -> dict[str, Any]:
             "retained_bundle_id": "bundle.1",
         },
         "cell_id": "cell.test",
+        "disk_cannot_keep_records": False,
         "generation": generation,
         "members": [
             {
@@ -231,25 +231,6 @@ def _attention_projection(generation: int = 4) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [
-        b'{"api_version":"manyforge.execution_command_response.v5",'
-        b'"api_version":"manyforge.execution_command_response.v5"}',
-        b'{"ok":NaN}',
-        b'{ "ok":true}',
-        b"[]",
-        b"\xff",
-    ],
-)
-def test_strict_response_rejects_duplicate_nonfinite_noncanonical_packets(
-    payload: bytes,
-) -> None:
-    with pytest.raises(CellAdmissionError) as invalid:
-        CellAdmissionClient._strict_object(payload)
-    assert invalid.value.code == "execution_command_response_invalid"
-
-
 def test_publication_waits_for_its_answer_until_stopped(tmp_path) -> None:
     """OD-307: a peer that accepts but never answers is waited for; only the
     caller's stop pipe (or the peer closing) ends the wait."""
@@ -264,7 +245,7 @@ def test_publication_waits_for_its_answer_until_stopped(tmp_path) -> None:
     def serve() -> None:
         connection, _address = listener.accept()
         with connection:
-            connection.recv(cell_admission.MAXIMUM_PACKET_BYTES)
+            connection.recv(manyforge_headless_py.MAXIMUM_EXECUTION_PACKET_BYTES)
             received.set()
             done.wait()  # never answers
 
@@ -323,7 +304,7 @@ def _host_that_exits_before_answering(run_root, socket_file: str):
     def serve() -> None:
         connection, _address = listener.accept()
         with connection:
-            connection.recv(cell_admission.MAXIMUM_PACKET_BYTES)
+            connection.recv(manyforge_headless_py.MAXIMUM_EXECUTION_PACKET_BYTES)
 
     peer = threading.Thread(target=serve, daemon=True)
     peer.start()

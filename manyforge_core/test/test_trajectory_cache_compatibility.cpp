@@ -20,8 +20,7 @@ class FkOnlyKinematics final : public IRobotKinematics {
       const FkRequestDTO& request) const override {
     last_fk_request = request;
     if (throw_fk) {
-      return Result<Pose3DTO>::Err(ErrorDTO{
-          kErrorInvalidRequest, "fk failed", {{"reason", "fk_failed"}}});
+      return Result<Pose3DTO>::Err(MakeError(kErrorInvalidRequest));
     }
     return Result<Pose3DTO>::Ok(next_fk);
   }

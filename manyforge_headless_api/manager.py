@@ -22,7 +22,6 @@ from .models import (
 )
 from .native import HeadlessApiError
 from .activity_history import request_caller
-from manyforge_behavior.reference_validation import validate_reference_refusal
 
 
 _MAXIMUM_SAFE_INTEGER = 9_007_199_254_740_991
@@ -41,7 +40,9 @@ class ManagerPort(Protocol):
         self, request: ManagerDeploymentCandidatePreviewRequest
     ) -> dict[str, Any]: ...
 
-    def apply(self, request: ManagerApplyRequest) -> dict[str, Any]: ...
+    def apply(
+        self, request: ManagerApplyRequest, *, trusted_principal_id: str | None
+    ) -> dict[str, Any]: ...
 
     def observe_apply(
         self, apply_id: int, apply_generation: int
@@ -68,6 +69,24 @@ class ManagerPort(Protocol):
     ) -> dict[str, Any]: ...
 
 
+def _apply_attribution(trusted_principal_id: str | None) -> dict[str, Any]:
+    """The Apply's RequestAttribution: the request's transport (http when the
+    call serves no request) and client address, and the trusted principal;
+    the assurance follows from the principal, as for a Kernel command."""
+
+    caller = request_caller()
+    attribution: dict[str, Any] = {
+        "assurance": (
+            "unverified" if trusted_principal_id is None else "externally_authenticated"
+        ),
+        "principal_id": trusted_principal_id,
+        "transport": caller.get("transport", "http"),
+    }
+    if caller.get("client_address"):
+        attribution["client_address"] = caller["client_address"]
+    return attribution
+
+
 def _transaction_body(
     request: SceneTransactionRequest, mesh_content_digest: str | None
 ) -> dict[str, Any]:
@@ -90,23 +109,26 @@ def _transaction_body(
 
 
 _MANAGER_PRODUCER = "component_manager"
-_MANAGER_ERROR_KEYS = frozenset({"code", "details", "message", "producer", "reference_validation"})
+_MANAGER_ERROR_KEYS = frozenset(
+    {"code", "reason", "details", "producer", "cause", "external_text", "reference"}
+)
 
 
 def _manager_error(error: object) -> HeadlessApiError | None:
     """The typed Manager refusal, or None when the error object is malformed.
 
-    `{code, message}` with optional string `details` and the `producer` that
-    produced it (the Manager unless it forwards another owner's refusal).
+    The schema's one typed error (code, reason, lean typed details, the
+    `producer` that produced it, cause, external text; the Manager unless it
+    forwards another owner's refusal) and the `reference` to the Manager's
+    History record that keeps it whole (OD-547 (1)).
     """
 
     if (
         not isinstance(error, dict)
-        or not {"code", "message"} <= set(error) <= _MANAGER_ERROR_KEYS
+        or "code" not in error
+        or not set(error) <= _MANAGER_ERROR_KEYS
         or not isinstance(error["code"], str)
         or not error["code"]
-        or not isinstance(error["message"], str)
-        or not error["message"]
     ):
         return None
     details = error.get("details", {})
@@ -114,24 +136,11 @@ def _manager_error(error: object) -> HeadlessApiError | None:
     if (
         not isinstance(details, dict)
         or len(details) > 4096
-        or any(
-            not isinstance(key, str) or not isinstance(value, str)
-            for key, value in details.items()
-        )
         or not isinstance(producer, str)
         or not producer
     ):
         return None
-    if "reference_validation" in error:
-        if error["code"] != "program_reference_validation_failed":
-            return None
-        reference = validate_reference_refusal(error["reference_validation"])
-        if reference is None or set(details) & set(reference):
-            return None
-        details = {**details, **reference}
-    return HeadlessApiError(
-        error["code"], error["message"], details=details, producer=producer
-    )
+    return HeadlessApiError.from_typed({**error, "details": details, "producer": producer})
 
 
 def _invalid(message: str) -> HeadlessApiError:
@@ -186,7 +195,7 @@ class ManagerCommandClient:
 
     ``gateway`` is Headless's ``manyforge_headless_py.Gateway`` (HTTP
     attribution); its typed failures become ``HeadlessApiError`` with the
-    same code, message, details and producer.
+    the same typed members.
     """
 
     def __init__(self, gateway: Any) -> None:
@@ -203,9 +212,7 @@ class ManagerCommandClient:
 
     @staticmethod
     def _error(error: Any) -> HeadlessApiError:
-        return HeadlessApiError(
-            error.code, error.message, details=error.details, producer=error.producer
-        )
+        return HeadlessApiError.from_typed(error)
 
     def run_start_read(
         self, kind: str, members: dict[str, Any] | None = None
@@ -252,11 +259,17 @@ class ManagerCommandClient:
             },
         )
 
-    def apply(self, request: ManagerApplyRequest) -> dict[str, Any]:
+    def apply(
+        self, request: ManagerApplyRequest, *, trusted_principal_id: str | None
+    ) -> dict[str, Any]:
         response = self._call(
             "apply",
             {
                 "accepted_impact_digest": request.accepted_impact_digest,
+                "apply_kind": request.apply_kind,
+                # Who asked (g4-Q1), as the request's edge stamped it; the
+                # Manager keeps it in the Apply's intent and History record.
+                "attribution": _apply_attribution(trusted_principal_id),
                 "candidate_receipt": request.candidate_receipt.model_dump(),
                 "deployment_revision": request.deployment_revision,
                 "expected_current": request.expected_current.model_dump(),
@@ -281,8 +294,10 @@ class ManagerCommandClient:
             },
         )
         error = response.get("error")
-        if response["ok"] is False and isinstance(error, dict) and "reference_validation" in error:
-            # The reference diagnostics become the typed refusal's details.
+        if (response["ok"] is False and isinstance(error, dict)
+                and error.get("code") == "program_reference_validation_failed"):
+            # The reference refusal (lean diagnostics, its reference) is
+            # raised as the typed error.
             _raise_refusal(response, "Manager Apply")
         return response
 
@@ -377,7 +392,8 @@ class ManagerCommandClient:
             response = self._gateway.scene_commit(
                 _transaction_body(request, mesh_content_digest),
                 trusted_principal_id,
-                # History's caller of the change (OD-400).
+                # History's caller of the change (OD-400): the request, its
+                # transport and its client address.
                 **request_caller(),
             )
         except self._gateway_error as error:

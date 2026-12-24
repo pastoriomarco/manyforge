@@ -9,19 +9,28 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::roboplan_backend {
+
 namespace {
 
-[[nodiscard]] core::ErrorDTO projection_error(std::string reason,
-                                              std::string message) {
-  return core::ErrorDTO{
-      std::string(core::to_string(core::ErrorCode::kInvalidRequest)),
-      std::move(message), {{"reason", std::move(reason)}}};
+[[nodiscard]] core::ErrorDTO projection_error(const core::ErrorReason reason) {
+  return core::MakeError(core::error_codes::kInvalidRequest, reason);
 }
 
-[[noreturn]] void construction_fail(std::string message) {
-  throw std::invalid_argument(std::move(message));
+/// The refusal with the engine's typed error as its cause (C18).
+[[nodiscard]] core::ErrorDTO projection_cause_error(
+    const core::ErrorReason reason, core::ErrorDTO cause) {
+  auto error = projection_error(reason);
+  core::SetCause(error, std::move(cause));
+  return error;
+}
+
+[[noreturn]] void construction_fail(std::string path,
+                                    const core::ProblemKind kind) {
+  throw core::ProblemError(std::move(path), kind);
 }
 
 [[nodiscard]] double position_value(
@@ -80,13 +89,12 @@ namespace {
                                          const std::string& joint_name) {
   const auto& model = scene.getModel();
   if (joint_name.empty() || !model.existJointName(joint_name)) {
-    construction_fail("retained state coordinate is absent from RoboPlan");
+    construction_fail("retained_state.coordinate", core::ProblemKind::missing);
   }
   const auto joint_id = model.getJointId(joint_name);
   if (joint_id >= model.idx_qs.size() || joint_id >= model.nqs.size() ||
       model.nqs[joint_id] != 1) {
-    construction_fail(
-        "retained state coordinate is not a scalar RoboPlan joint");
+    construction_fail("retained_state.coordinate", core::ProblemKind::wrong_type);
   }
   return static_cast<std::size_t>(model.idx_qs[joint_id]);
 }
@@ -96,8 +104,7 @@ namespace {
   const auto names = scene.getJointNamesWithMimics();
   const auto found = std::find(names.begin(), names.end(), joint_name);
   if (found == names.end()) {
-    construction_fail(
-        "retained state coordinate is absent from RoboPlan expanded state");
+    construction_fail("retained_state.coordinate", core::ProblemKind::missing);
   }
   return static_cast<std::size_t>(std::distance(names.begin(), found));
 }
@@ -170,8 +177,7 @@ RetainedKinematicStateProjector::create(
       freshness_budgets_ns.size() != bindings.size() ||
       model_map.retained_bundle_id.empty() || model_map.graph_revision.empty() ||
       model_map.control_bindings.empty()) {
-    construction_fail(
-        "retained state projector requires verified model inputs");
+    construction_fail("retained_state_projector.inputs", core::ProblemKind::incomplete);
   }
 
   std::vector<TargetProjection> targets;
@@ -187,16 +193,16 @@ RetainedKinematicStateProjector::create(
              .emplace(row.controllable_component_id, row.command_target_id,
                       row.control_binding_id)
              .second) {
-      construction_fail(
-          "retained state model map has an incomplete or duplicate target");
+      construction_fail("retained_state_projector.control_bindings",
+                        core::ProblemKind::incomplete);
     }
     std::set<core::ResourceId> row_resources;
     std::set<std::pair<core::ModelInstanceId, std::string>> row_coordinates;
     for (const auto& resource : row.resources) {
       if (resource.resource_id.empty() ||
           !row_resources.insert(resource.resource_id).second) {
-        construction_fail(
-            "retained state model map has an incomplete or duplicate resource");
+        construction_fail("retained_state_projector.control_bindings.resources",
+                          core::ProblemKind::duplicate);
       }
       for (const auto& coordinate : resource.coordinates) {
         if (!row_coordinates
@@ -204,7 +210,8 @@ RetainedKinematicStateProjector::create(
                           coordinate.compiled_joint_name)
                  .second) {
           construction_fail(
-              "retained state model map repeats one model coordinate");
+              "retained_state_projector.control_bindings.resources.coordinates",
+              core::ProblemKind::duplicate);
         }
       }
     }
@@ -218,21 +225,21 @@ RetainedKinematicStateProjector::create(
     if (value.retained_bundle_id != model_map.retained_bundle_id ||
         value.graph_revision != model_map.graph_revision ||
         !value.control_path.has_value()) {
-      construction_fail(
-          "runtime state binding crosses its retained bundle or graph");
+      construction_fail("runtime_state_binding", core::ProblemKind::mismatch);
     }
     auto context_result = core::make_observed_state_query_context(
         binding, freshness_budgets_ns[binding_index]);
     if (!context_result.ok()) {
-      construction_fail(context_result.error().message);
+      construction_fail("runtime_state_binding.control_path",
+                        core::ProblemKind::missing);
     }
     auto context = std::move(context_result.value());
     if (!control_bindings
              .emplace(context.control_binding_id,
                       context.control_binding_revision)
              .second) {
-      construction_fail(
-          "retained state projector repeats one control binding");
+      construction_fail("retained_state_projector.control_bindings",
+                        core::ProblemKind::duplicate);
     }
     const auto coordinate_map = std::find_if(
         model_map.control_bindings.begin(), model_map.control_bindings.end(),
@@ -244,8 +251,8 @@ RetainedKinematicStateProjector::create(
         });
     if (coordinate_map == model_map.control_bindings.end() ||
         coordinate_map->resources.size() != context.resources.size()) {
-      construction_fail(
-          "runtime state binding has no exact retained target coordinate map");
+      construction_fail("runtime_state_binding.coordinate_map",
+                        core::ProblemKind::missing);
     }
 
     TargetProjection projection{std::move(context), {}};
@@ -259,8 +266,8 @@ RetainedKinematicStateProjector::create(
               projection.context.joint_names[index] ||
           row.coordinates.front().coordinate_kind !=
               projection.context.coordinate_kinds[index]) {
-        construction_fail(
-            "runtime state resource order or unit differs from retained map");
+        construction_fail("runtime_state_binding.resources",
+                          core::ProblemKind::mismatch);
       }
       std::vector<TargetProjection::Coordinate> coordinates;
       coordinates.reserve(row.coordinates.size());
@@ -276,8 +283,8 @@ RetainedKinematicStateProjector::create(
             coordinate.derived_mimic != (coordinate_index != 0U) ||
             (coordinate_index == 0U &&
              (coordinate.multiplier != 1.0 || coordinate.offset != 0.0))) {
-          construction_fail(
-              "retained state coordinate transform or unit is invalid");
+          construction_fail("runtime_state_binding.coordinates",
+                            core::ProblemKind::invalid_value);
         }
         coordinates.push_back(TargetProjection::Coordinate{
             coordinate.model_instance_id,
@@ -312,8 +319,7 @@ RetainedStateProjectionResult RetainedKinematicStateProjector::apply(
       });
   if (found == targets_.end() || !snapshot_matches_context(state, found->context)) {
     return {RetainedStateProjectionStatus::kRejected,
-            projection_error("retained_state_binding_mismatch",
-                             "observed state does not match a retained target")};
+            projection_error(core::ErrorReason::retained_state_binding_mismatch)};
   }
   if (auto valid = core::validate_observed_state_snapshot(state, now_ns);
       !valid.ok()) {
@@ -356,8 +362,7 @@ RetainedStateProjectionResult RetainedKinematicStateProjector::apply(
         }
         if (*coordinate.q_index >= static_cast<std::size_t>(q.size())) {
           return {RetainedStateProjectionStatus::kFailed,
-                  projection_error("retained_state_q_index_invalid",
-                                   "retained model coordinate index changed")};
+                  projection_error(core::ErrorReason::retained_state_q_index_invalid)};
         }
         q[static_cast<Eigen::Index>(*coordinate.q_index)] = direct;
       }
@@ -380,16 +385,11 @@ RetainedStateProjectionResult RetainedKinematicStateProjector::apply(
                 direct * coordinate.multiplier + coordinate.offset)) {
           if (!restore_previous()) {
             return {RetainedStateProjectionStatus::kFailed,
-                    projection_error(
-                        "retained_state_rollback_failed",
-                        "RoboPlan rejected the retained mimic projection and "
-                        "the previous state could not be restored")};
+                    projection_error(core::ErrorReason::retained_state_rollback_failed)};
           }
           return {RetainedStateProjectionStatus::kFailed,
                   projection_error(
-                      "retained_state_mimic_semantics_mismatch",
-                      "RoboPlan state differs from the retained coordinate "
-                      "projection")};
+                      core::ErrorReason::retained_state_mimic_semantics_mismatch)};
         }
       }
     }
@@ -398,23 +398,17 @@ RetainedStateProjectionResult RetainedKinematicStateProjector::apply(
   } catch (const std::exception& error) {
     const bool restored = restore_previous();
     return {RetainedStateProjectionStatus::kFailed,
-            projection_error(
-                restored ? "retained_state_projection_failed"
-                         : "retained_state_rollback_failed",
-                restored
-                    ? error.what()
-                    : "RoboPlan state projection failed and rollback did not "
-                      "restore the previous state")};
+            projection_cause_error(
+                restored ? core::ErrorReason::retained_state_projection_failed
+                         : core::ErrorReason::retained_state_rollback_failed,
+                core::CauseOf<link::ErrorDetailsInvalidRequestT>(
+                    error, core::error_codes::kInvalidRequest, "kernel"))};
   } catch (...) {
     const bool restored = restore_previous();
     return {RetainedStateProjectionStatus::kFailed,
             projection_error(
-                restored ? "retained_state_projection_failed"
-                         : "retained_state_rollback_failed",
-                restored
-                    ? "RoboPlan state projection failed"
-                    : "RoboPlan state projection failed and rollback did not "
-                      "restore the previous state")};
+                restored ? core::ErrorReason::retained_state_projection_failed
+                         : core::ErrorReason::retained_state_rollback_failed)};
   }
 }
 
@@ -430,8 +424,7 @@ RetainedKinematicStateProjector::current_state(
       });
   if (found == targets_.end()) {
     return core::Result<core::ControlledStateDTO>::Err(
-        projection_error("retained_state_binding_unknown",
-                         "retained state binding is not registered"));
+        projection_error(core::ErrorReason::retained_state_binding_unknown));
   }
   std::lock_guard<std::mutex> lock(*scene_mutex_);
   try {
@@ -443,8 +436,7 @@ RetainedKinematicStateProjector::current_state(
       if (!direct.q_index.has_value() ||
           *direct.q_index >= static_cast<std::size_t>(q.size())) {
         return core::Result<core::ControlledStateDTO>::Err(
-            projection_error("retained_state_q_index_invalid",
-                             "retained model coordinate index changed"));
+            projection_error(core::ErrorReason::retained_state_q_index_invalid));
       }
       positions.push_back(tagged_position(
           direct.coordinate_kind,
@@ -472,8 +464,10 @@ RetainedKinematicStateProjector::current_state(
     }
     return core::Result<core::ControlledStateDTO>::Ok(std::move(state));
   } catch (const std::exception& error) {
-    return core::Result<core::ControlledStateDTO>::Err(
-        projection_error("retained_state_read_failed", error.what()));
+    return core::Result<core::ControlledStateDTO>::Err(projection_cause_error(
+        core::ErrorReason::retained_state_read_failed,
+        core::CauseOf<link::ErrorDetailsInvalidRequestT>(
+                    error, core::error_codes::kInvalidRequest, "kernel")));
   }
 }
 
@@ -493,10 +487,8 @@ RetainedKinematicStateProjector::model_coordinate_state() const {
           }
           if (coordinate.expanded_index >=
               static_cast<std::size_t>(expanded.size())) {
-            return core::Result<
-                std::vector<RetainedModelCoordinateStateDTO>>::Err(
-                projection_error("retained_state_q_index_invalid",
-                                 "retained model coordinate index changed"));
+            return core::Result<std::vector<RetainedModelCoordinateStateDTO>>::Err(
+                projection_error(core::ErrorReason::retained_state_q_index_invalid));
           }
           result.push_back(RetainedModelCoordinateStateDTO{
               coordinate.model_instance_id,
@@ -517,7 +509,10 @@ RetainedKinematicStateProjector::model_coordinate_state() const {
         std::move(result));
   } catch (const std::exception& error) {
     return core::Result<std::vector<RetainedModelCoordinateStateDTO>>::Err(
-        projection_error("retained_state_read_failed", error.what()));
+        projection_cause_error(
+            core::ErrorReason::retained_state_read_failed,
+            core::CauseOf<link::ErrorDetailsInvalidRequestT>(
+                    error, core::error_codes::kInvalidRequest, "kernel")));
   }
 }
 

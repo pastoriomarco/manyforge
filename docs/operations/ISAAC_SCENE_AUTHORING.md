@@ -9,6 +9,8 @@ ManyForge does not include a tool that exports meshes from Isaac Sim. Export
 each object's mesh from your stage with your own tools, then reference the
 files from the Program scene as below.
 
+For an aligned RGB-D stream and an observed workpiece, see [Giotto bin picking](#giotto-bin-picking).
+
 ## 1. Place the mesh files
 
 Put the mesh files inside the Scenario project (for example under its
@@ -165,3 +167,17 @@ controller discovery) see [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
 - [`ISAAC_LITE6_TROCAR_FOUNDATIONPOSE.md`](ISAAC_LITE6_TROCAR_FOUNDATIONPOSE.md)
   — multi-machine Isaac + perception runbook.
 - [`STACK_SETUP.md`](STACK_SETUP.md) — lanes and setup overview.
+
+## Giotto bin picking
+
+The Lite6 Giotto example uses a camera and a perception component. Open
+`qualification/isaac/giotto.usda` in Isaac Sim and follow
+`qualification/isaac/GIOTTO.md` to stage the external assets and models.
+The camera publishes `/image_rect`, `/depth` and `/camera_info` in
+`camera_color_optical_frame`. ManyForge publishes the camera transform.
+Keep the simulator playing while the perception component prepares.
+
+Load `giotto-stale.scenario` to check observation without commanding motion.
+Load `giotto.scenario` for one simulated pick and place. The bin and table
+are declared in the Program. **Observe parts** supplies the marker pose.
+The separate trocar example consumes an external pose stream on `/output`.

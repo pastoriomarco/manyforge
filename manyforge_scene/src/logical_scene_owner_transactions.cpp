@@ -3,11 +3,6 @@
 
 namespace manyforge::scene::logical_scene_owner_detail {
 
-ErrorDTO SceneError(const std::string_view code, const std::string_view message,
-                    std::map<std::string, std::string> details) {
-  return {std::string(code), std::string(message), std::move(details)};
-}
-
 bool ExpectedProjectionAdmitsActive(const SceneTransactionRequestDTO &request,
                                     const ProjectionRevisionDTO &active) {
   const auto &expected = request.expected_projection_revision;
@@ -25,8 +20,7 @@ FailedSceneResult(const RequestKey &request_key,
       projection_status, std::nullopt,
   };
   if (!result.presence_valid()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "cannot construct a valid failed scene result");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_cannot_construct_a_valid_failed_scene_result);
   }
   return result;
 }
@@ -41,8 +35,8 @@ void ValidateBoundedText(const std::string_view value,
   if (value.empty() ||
       value.size() > kMaximumSceneStoreIdentifierBytes ||
       !manyforge::content_identity::is_utf8_nfc(value)) {
-    throw std::invalid_argument(std::string(label) +
-                                " must be bounded NFC text");
+    throw core::ProblemError(std::string(label),
+                             core::ProblemKind::invalid_identifier);
   }
 }
 
@@ -97,15 +91,10 @@ RequireCellFrame(const core::SceneTransactionFrameRefDTO &frame,
                  const CellId &cell_id) {
   const auto *cell = std::get_if<core::CellSceneFrameRefDTO>(&frame);
   if (cell == nullptr) {
-    throw LogicalSceneOwnerIntegrityError(
-        "cell-frame normalizer received another frame-reference kind");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_cell_frame_normalizer_received_another_frame_reference_kind);
   }
   if (cell->cell_id != cell_id) {
-    throw SceneRequestRejectionError(
-        "missing_reference",
-        "scene frame does not name the active semantic cell",
-        {{"reference_type", "cell_frame"},
-         {"reference_id", cell->cell_id.value()}});
+    throw SceneRequestRejectionError(SceneReferenceError("missing_reference", "cell_frame", cell->cell_id.value(), std::nullopt));
   }
   return *cell;
 }
@@ -159,8 +148,7 @@ NormalizeScenePose(const core::SceneTransactionFrameRefDTO &frame_ref,
   if (std::holds_alternative<core::CellSceneFrameRefDTO>(frame_ref)) {
     static_cast<void>(RequireCellFrame(frame_ref, current.cell_id));
     if (frame_resolution.has_value()) {
-      throw LogicalSceneOwnerIntegrityError(
-          "cell-frame normalization unexpectedly carries native evidence");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_cell_frame_normalization_unexpectedly_carries_native_evidence);
     }
     return {pose_in_frame,
             CellResolutionEvidence(request_digest, expected_projection)};
@@ -178,19 +166,14 @@ NormalizeScenePose(const core::SceneTransactionFrameRefDTO &frame_ref,
                          });
     if (reference == current.objects.end() ||
         reference->scene_resource_id != scene_resource->scene_resource_id) {
-      throw SceneRequestRejectionError(
-          "missing_reference", "scene-resource frame does not exist",
-          {{"reference_type", "scene_resource"},
-           {"reference_id", scene_resource->scene_resource_id.value()}});
+      throw SceneRequestRejectionError(SceneReferenceError("missing_reference", "scene_resource", scene_resource->scene_resource_id.value(), std::nullopt));
     }
     const auto *fixed =
         std::get_if<core::CellFixedSceneObjectPlacementDTO>(
             &reference->placement);
     if (fixed != nullptr) {
       if (frame_resolution.has_value()) {
-        throw LogicalSceneOwnerIntegrityError(
-            "fixed scene-resource normalization unexpectedly carries native "
-            "evidence");
+        throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_fixed_scene_resource_normalization_unexpectedly_carries_native_evidence);
       }
       return {core::multiply_poses(fixed->pose_in_cell, pose_in_frame),
               CellResolutionEvidence(request_digest, expected_projection)};
@@ -210,8 +193,7 @@ NormalizeScenePose(const core::SceneTransactionFrameRefDTO &frame_ref,
             carried.carried_object_attachment_id ||
         attachment->carried_object_attachment_revision !=
             carried.carried_object_attachment_revision) {
-      throw LogicalSceneOwnerIntegrityError(
-          "carried scene-resource frame has no exact attachment row");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_carried_scene_resource_frame_has_no_exact_attachment_row);
     }
     if (!frame_resolution.has_value() || !frame_resolution->valid() ||
         frame_resolution->projection_binding.projection_revision !=
@@ -220,12 +202,7 @@ NormalizeScenePose(const core::SceneTransactionFrameRefDTO &frame_ref,
             core::ToSceneTransactionFrameRef(
                 attachment->carrier_frame_ref),
             frame_resolution->resolved_frame)) {
-      throw SceneRequestRejectionError(
-          "missing_reference",
-          "carried scene-resource frame has no exact immutable retained "
-          "resolution",
-          {{"reason", "carried_scene_resource_resolution_missing_or_foreign"},
-           {"reference_id", scene_resource->scene_resource_id.value()}});
+      throw SceneRequestRejectionError(SceneError("missing_reference", core::ErrorReason::carried_scene_resource_resolution_missing_or_foreign));
     }
     const auto resource_pose_in_cell = core::multiply_poses(
         frame_resolution->frame_pose_in_cell,
@@ -238,10 +215,7 @@ NormalizeScenePose(const core::SceneTransactionFrameRefDTO &frame_ref,
           expected_projection ||
       !FrameReferenceMatchesResolved(frame_ref,
                                      frame_resolution->resolved_frame)) {
-    throw SceneRequestRejectionError(
-        "missing_reference",
-        "scene frame has no exact immutable retained resolution",
-        {{"reason", "scene_frame_resolution_missing_or_foreign"}});
+    throw SceneRequestRejectionError(SceneError("missing_reference", core::ErrorReason::scene_frame_resolution_missing_or_foreign));
   }
   return {
       core::multiply_poses(frame_resolution->frame_pose_in_cell, pose_in_frame),
@@ -274,16 +248,115 @@ std::string CurrentFrameId(const LogicalSceneSnapshotDTO &snapshot,
           carried.carried_object_attachment_id ||
       attachment->carried_object_attachment_revision !=
           carried.carried_object_attachment_revision) {
-    throw LogicalSceneOwnerIntegrityError(
-        "carried scene object has no exact attachment row");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_carried_scene_object_has_no_exact_attachment_row);
   }
   const auto *frame = std::get_if<core::ComponentSceneFrameRefDTO>(
       &attachment->carrier_frame_ref);
   if (frame == nullptr) {
-    throw LogicalSceneOwnerIntegrityError(
-        "carried scene object attachment has no component frame");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_carried_scene_object_attachment_has_no_component_frame);
   }
   return frame->frame_role_id.value();
+}
+
+// Spec 210 §3.9.3: checks the replacement and applies it to `objects` (the
+// candidate's rows, sorted by id): the component's members leave, the rows
+// enter cell-fixed with the component's workpiece shape and membership. Any
+// refusal throws before the candidate is used, so nothing changes.
+core::ResolvedReplaceObservedSetDTO ResolveObservedSetReplacement(
+    const core::ReplaceObservedSetRequestDTO &operation,
+    std::vector<SceneObjectSnapshotDTO> &objects, const CellId &cell_id) {
+  const auto &component_id = operation.perception_component_id;
+  if (component_id.empty() ||
+      component_id.value().size() > kMaximumSceneStoreIdentifierBytes ||
+      !manyforge::content_identity::is_utf8_nfc(component_id.value())) {
+    throw core::ProblemError("perception_component_id",
+                             core::ProblemKind::invalid_identifier);
+  }
+  // The Manager resolves the component from the active Deployment; without
+  // that resolution it is no active perception component.
+  if (!operation.component.has_value()) {
+    throw core::ProblemError("perception_component_id",
+                             core::ProblemKind::unknown_reference);
+  }
+  const auto &component = *operation.component;
+  if (operation.observation == 0U ||
+      operation.observation > kMaximumSafeIntegral) {
+    throw core::ProblemError("observation", core::ProblemKind::out_of_range);
+  }
+  const auto max_instances = std::min<std::size_t>(
+      component.max_instances, core::kMaximumObservedSetObjects);
+  if (operation.objects.size() > max_instances) {
+    auto problem = core::ProblemError::Problem("objects", core::ProblemKind::too_large);
+    link::ExpectedLimitT expected;
+    expected.limit = max_instances;
+    problem.expected.Set(std::move(expected));
+    throw core::ProblemError(std::move(problem));
+  }
+  for (const auto &shape : component.shapes) {
+    if (const auto *mesh = std::get_if<core::MeshShapeDTO>(&shape);
+        mesh != nullptr && mesh->content_digest.empty()) {
+      link::ErrorDetailsSceneMeshT details;
+      details.resource_uri = mesh->resource_uri;
+      details.problem = std::make_unique<core::ValidationProblem>(
+          core::ProblemError::Problem("perception_component_id",
+                                      core::ProblemKind::unavailable));
+      throw SceneRequestRejectionError(
+          core::MakeError("scene_mesh_unavailable", std::move(details)));
+    }
+  }
+  for (std::size_t index = 0U; index < operation.objects.size(); ++index) {
+    const auto &row = operation.objects[index];
+    const auto field = "objects[" + std::to_string(index) + "]";
+    if (row.scene_resource_id !=
+        core::ObservedObjectId(component_id, operation.observation, index)) {
+      throw core::ProblemError(field + ".scene_resource_id",
+                               core::ProblemKind::invalid_identifier);
+    }
+    if (!core::logical_scene_detail::FinitePose(row.pose_in_cell)) {
+      throw core::ProblemError(field + ".pose_in_cell",
+                               core::ProblemKind::invalid_value);
+    }
+    if (row.mesh_index >= component.shapes.size()) {
+      throw core::ProblemError(field + ".mesh_index", core::ProblemKind::out_of_range);
+    }
+  }
+
+  core::ResolvedReplaceObservedSetDTO resolved{component_id, {}, {}};
+  const auto member = [&](const SceneObjectSnapshotDTO &object) {
+    return object.observed_set.has_value() &&
+           object.observed_set->perception_component_id == component_id;
+  };
+  for (const auto &object : objects)
+    if (member(object)) resolved.removed.push_back(object.scene_resource_id);
+  std::erase_if(objects, member);
+  resolved.added.reserve(operation.objects.size());
+  for (const auto &row : operation.objects) {
+    const auto found = std::lower_bound(
+        objects.begin(), objects.end(), row.scene_resource_id,
+        [](const SceneObjectSnapshotDTO &object, const SceneResourceId &id) {
+          return object.scene_resource_id < id;
+        });
+    if (found != objects.end() &&
+        found->scene_resource_id == row.scene_resource_id) {
+      auto error = SceneObjectError("object_already_exists", row.scene_resource_id);
+      core::DetailsOf<link::ErrorDetailsSceneObjectT>(error)->component_id =
+          component_id.value();
+      throw SceneRequestRejectionError(std::move(error));
+    }
+    SceneObjectSnapshotDTO object{
+        row.scene_resource_id,
+        {component.shapes[row.mesh_index]},
+        core::CellFixedSceneObjectPlacementDTO{cell_id, row.pose_in_cell},
+        std::nullopt,
+        0.0,
+        core::ObservedSetMembershipDTO{component_id, row.mesh_index},
+    };
+    objects.insert(found, object);
+    resolved.added.push_back(std::move(object));
+  }
+  // Rows are in index order, ids in text order (".10" sorts before ".2").
+  std::ranges::sort(resolved.added, {}, &SceneObjectSnapshotDTO::scene_resource_id);
+  return resolved;
 }
 
 ResolvedSceneCandidate
@@ -292,7 +365,9 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                       const std::uint64_t transaction_sequence,
                       const ContentDigest &request_digest,
                       const std::optional<core::SceneFrameResolutionReceiptDTO>
-                          &frame_resolution) {
+                          &frame_resolution,
+                      const std::vector<core::CarriedObjectTargetLimitDTO>
+                          &attached_object_limits) {
   ResolvedSceneCandidate candidate{
       current,
       core::ResolvedRemoveSceneObjectDTO{SceneResourceId(std::string{})},
@@ -316,11 +391,9 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
           if (const auto *mesh =
                   std::get_if<core::MeshShapeDTO>(&operation.shape);
               mesh != nullptr && mesh->content_digest.empty()) {
-            throw SceneRequestRejectionError(
-                "scene_mesh_unavailable",
-                "scene mesh " + mesh->resource_uri + " was not captured",
-                {{"resource_uri", mesh->resource_uri},
-                 {"scene_resource_id", operation.scene_resource_id.value()}});
+            throw SceneRequestRejectionError(SceneMeshError(
+                "scene_mesh_unavailable", operation.scene_resource_id,
+                mesh->resource_uri));
           }
           const auto normalized =
               NormalizeScenePose(operation.frame_ref, operation.pose, current,
@@ -338,18 +411,12 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
               found->scene_resource_id == operation.scene_resource_id;
           if constexpr (std::is_same_v<T, core::AddObjectRequestDTO>) {
             if (exists) {
-              throw SceneRequestRejectionError(
-                  "object_already_exists", "scene resource already exists",
-                  {{"scene_resource_id", operation.scene_resource_id.value()}});
+              throw SceneRequestRejectionError(SceneObjectError("object_already_exists", core::SceneResourceId(operation.scene_resource_id.value()), std::nullopt));
             }
           } else if (exists && std::holds_alternative<
                                    core::CarriedSceneObjectPlacementDTO>(
                                    found->placement)) {
-            throw SceneRequestRejectionError(
-                "scene_object_state_conflict",
-                "a carried object cannot be replaced",
-                {{"reason", "scene_object_is_attached"},
-                 {"scene_resource_id", operation.scene_resource_id.value()}});
+            throw SceneRequestRejectionError(SceneObjectError("scene_object_state_conflict", core::SceneResourceId(operation.scene_resource_id.value()), core::ErrorReason::scene_object_is_attached));
           }
           SceneObjectSnapshotDTO object{
               operation.scene_resource_id,
@@ -385,14 +452,11 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
               });
           if (found == candidate.snapshot.objects.end() ||
               found->scene_resource_id != operation.scene_resource_id) {
-            throw SceneRequestRejectionError(
-                "object_not_found", "scene resource does not exist",
-                {{"scene_resource_id", operation.scene_resource_id.value()}});
+            throw SceneRequestRejectionError(SceneObjectError("object_not_found", core::SceneResourceId(operation.scene_resource_id.value()), std::nullopt));
           }
           if (std::holds_alternative<core::CarriedSceneObjectPlacementDTO>(
                   found->placement)) {
-            throw LogicalSceneOwnerConflictError(
-                "a carried object must be detached before removal");
+            throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_a_carried_object_must_be_detached_before_removal);
           }
           candidate.snapshot.objects.erase(found);
           candidate.operation =
@@ -417,32 +481,24 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                                         });
           if (found == candidate.snapshot.objects.end() ||
               found->scene_resource_id != operation.scene_resource_id) {
-            throw SceneRequestRejectionError(
-                "object_not_found", "scene resource does not exist",
-                {{"scene_resource_id", operation.scene_resource_id.value()}});
+            throw SceneRequestRejectionError(SceneObjectError("object_not_found", core::SceneResourceId(operation.scene_resource_id.value()), std::nullopt));
           }
           const bool attached =
               std::holds_alternative<core::CarriedSceneObjectPlacementDTO>(
                   found->placement);
           if (operation.expected_attached.has_value() &&
               *operation.expected_attached != attached) {
-            throw SceneRequestRejectionError(
-                "scene_object_state_conflict",
-                "scene object attachment precondition failed",
-                {{"reason", "scene_object_attachment_precondition_failed"},
-                 {"scene_resource_id", operation.scene_resource_id.value()},
-                 {"expected_attached",
-                  *operation.expected_attached ? "true" : "false"},
-                 {"current_attached", attached ? "true" : "false"},
-                 {"current_frame_id", CurrentFrameId(current, *found)}});
+            auto error = SceneObjectError("scene_object_state_conflict", core::SceneResourceId(operation.scene_resource_id.value()), core::ErrorReason::scene_object_attachment_precondition_failed);
+            if (auto *arm = core::DetailsOf<link::ErrorDetailsSceneObjectT>(error)) {
+              arm->current_attached = attached;
+              arm->expected_attached = *operation.expected_attached;
+              arm->current_frame_id = CurrentFrameId(current, *found);
+            }
+            throw SceneRequestRejectionError(std::move(error));
           }
           if (attached) {
             if (!operation.provider_evidence)
-              throw SceneRequestRejectionError(
-                  "scene_object_state_conflict",
-                  "a carried object pose is updated only by its runtime "
-                  "provider",
-                  {{"reason", "scene_object_is_attached"}});
+              throw SceneRequestRejectionError(SceneError("scene_object_state_conflict", core::ErrorReason::scene_object_is_attached));
             const auto &placement =
                 std::get<core::CarriedSceneObjectPlacementDTO>(
                     found->placement);
@@ -459,8 +515,7 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                     placement.carried_object_attachment_id ||
                 attachment->carried_object_attachment_revision !=
                     placement.carried_object_attachment_revision)
-              throw LogicalSceneOwnerIntegrityError(
-                  "attached pose update has no exact attachment");
+              throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_attached_pose_update_has_no_exact_attachment);
             // A pose in the attachment's own carrier frame is the carried
             // offset itself; a cell-frame pose is expressed on the carrier.
             const bool carrier_frame_pose =
@@ -470,10 +525,9 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                  !std::holds_alternative<core::CellSceneFrameRefDTO>(
                      operation.frame_ref)) ||
                 !frame_resolution || !frame_resolution->valid())
-              throw SceneRequestRejectionError(
+              throw SceneRequestRejectionError(SceneError(
                   "missing_reference",
-                  "attached pose update requires a cell-frame or carrier-frame "
-                  "pose and exact carrier resolution");
+                  core::ErrorReason::carrier_frame_resolution_missing));
             const auto next_pose =
                 carrier_frame_pose
                     ? operation.pose
@@ -537,10 +591,7 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
           if (!frame_resolution.has_value() || !frame_resolution->valid() ||
               frame_resolution->projection_binding.projection_revision !=
                   request.expected_projection_revision) {
-            throw SceneRequestRejectionError(
-                "missing_reference",
-                "carried-object attach has no exact carrier-frame resolution",
-                {{"reason", "carrier_frame_resolution_missing"}});
+            throw SceneRequestRejectionError(SceneError("missing_reference", core::ErrorReason::carrier_frame_resolution_missing));
           }
           const auto *carrier =
               std::get_if<core::ResolvedComponentModelFrameDTO>(
@@ -549,10 +600,7 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
               carrier->controllable_component_id !=
                   operation.carrier_component_id.value_or(
                       operation.controllable_component_id)) {
-            throw SceneRequestRejectionError(
-                "missing_reference",
-                "carrier target resolved to another component",
-                {{"reason", "carrier_frame_resolution_foreign"}});
+            throw SceneRequestRejectionError(SceneError("missing_reference", core::ErrorReason::carrier_frame_resolution_foreign));
           }
           // The carrier frame resolves against the current structural
           // attachments; expected_component_attachment_revisions is ignored.
@@ -562,9 +610,8 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
               !std::is_sorted(touch_roles.begin(), touch_roles.end()) ||
               std::adjacent_find(touch_roles.begin(), touch_roles.end()) !=
                   touch_roles.end()) {
-            throw std::invalid_argument(
-                "touch_body_roles must be sorted, unique, and non-empty "
-                "when present");
+            throw core::ProblemError("touch_body_roles",
+                                     core::ProblemKind::not_canonical);
           }
           const auto duplicate_attachment = std::lower_bound(
               candidate.snapshot.carried_object_attachments.begin(),
@@ -578,10 +625,7 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                   candidate.snapshot.carried_object_attachments.end() &&
               duplicate_attachment->carried_object_attachment_id ==
                   operation.carried_object_attachment_id) {
-            throw SceneRequestRejectionError(
-                "scene_object_state_conflict",
-                "carried-object attachment ID already exists",
-                {{"reason", "carried_attachment_already_exists"}});
+            throw SceneRequestRejectionError(SceneError("scene_object_state_conflict", core::ErrorReason::carried_attachment_already_exists));
           }
           auto object = std::lower_bound(candidate.snapshot.objects.begin(),
                                          candidate.snapshot.objects.end(),
@@ -592,24 +636,44 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                                          });
           if (object == candidate.snapshot.objects.end() ||
               object->scene_resource_id != operation.scene_resource_id) {
-            throw SceneRequestRejectionError(
-                "object_not_found", "scene resource does not exist",
-                {{"scene_resource_id", operation.scene_resource_id.value()}});
+            throw SceneRequestRejectionError(SceneObjectError("object_not_found", core::SceneResourceId(operation.scene_resource_id.value()), std::nullopt));
           }
           const auto *fixed =
               std::get_if<core::CellFixedSceneObjectPlacementDTO>(
                   &object->placement);
           if (fixed == nullptr) {
-            throw SceneRequestRejectionError(
-                "scene_object_state_conflict",
-                "scene resource is already carried",
-                {{"reason", "scene_object_is_attached"},
-                 {"scene_resource_id", operation.scene_resource_id.value()}});
+            throw SceneRequestRejectionError(SceneObjectError("scene_object_state_conflict", core::SceneResourceId(operation.scene_resource_id.value()), core::ErrorReason::scene_object_is_attached));
+          }
+          // OD-541 (4): the limit counts the holder component's attachments
+          // to the target whatever carrier frame each resolved through, in
+          // this candidate; preview and commit count the same rows.
+          const auto limit = core::AttachedObjectLimitOf(
+              attached_object_limits, operation.controllable_component_id,
+              operation.command_target_id);
+          const auto current_count = static_cast<std::uint64_t>(std::count_if(
+              candidate.snapshot.carried_object_attachments.begin(),
+              candidate.snapshot.carried_object_attachments.end(),
+              [&](const core::CarriedObjectAttachmentDTO &entry) {
+                return entry.controllable_component_id ==
+                           operation.controllable_component_id &&
+                       entry.command_target_id == operation.command_target_id;
+              }));
+          if (current_count >= limit) {
+            auto refusal = SceneError("carried_object_tcp_limit_reached");
+            if (auto *arm =
+                    core::DetailsOf<link::ErrorDetailsScenePoseT>(refusal)) {
+              arm->controllable_component_id =
+                  operation.controllable_component_id.value();
+              arm->command_target_id = operation.command_target_id.value();
+              arm->limit = limit;
+              arm->current_count = current_count;
+            }
+            throw SceneRequestRejectionError(std::move(refusal));
           }
           if (operation.grasp_lost_bound &&
               !operation.grasp_lost_bound->valid()) {
-            throw std::invalid_argument(
-                "grasp_lost_bound must be finite and positive");
+            throw core::ProblemError("grasp_lost_bound",
+                                     core::ProblemKind::out_of_range);
           }
           // The defaults are kept as absent: one form per attachment.
           const auto on_grasp_lost =
@@ -617,13 +681,12 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                   ? operation.on_grasp_lost
                   : std::nullopt;
           if (on_grasp_lost && !on_grasp_lost->valid()) {
-            throw std::invalid_argument(
-                "on_grasp_lost raise_alarm requires stop_motion and set_key "
-                "must be a non-empty key name");
+            throw core::ProblemError("on_grasp_lost",
+                                     core::ProblemKind::missing);
           }
           if (!operation.grasp_lost_bound && on_grasp_lost) {
-            throw std::invalid_argument(
-                "on_grasp_lost requires grasp_lost_bound");
+            throw core::ProblemError("grasp_lost_bound",
+                                     core::ProblemKind::missing);
           }
           const auto pose_in_carrier = core::multiply_poses(
               core::inverse_pose(frame_resolution->frame_pose_in_cell),
@@ -650,6 +713,9 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
               attachment.carried_object_attachment_id,
               attachment.carried_object_attachment_revision};
           object->provider_evidence = std::nullopt;
+          // Spec 210 §3.9.3: a carried object is never in an observed set,
+          // so a later replacement never touches it.
+          object->observed_set = std::nullopt;
           candidate.snapshot.carried_object_attachments.insert(
               duplicate_attachment, attachment);
           candidate.operation = core::ResolvedAttachCarriedObjectDTO{
@@ -678,8 +744,7 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                   candidate.snapshot.carried_object_attachments.end() ||
               attachment->carried_object_attachment_id !=
                   operation.carried_object_attachment_id) {
-            throw LogicalSceneOwnerConflictError(
-                "carried-object attachment precondition failed");
+            throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_carried_object_attachment_precondition_failed);
           }
           const auto object = std::lower_bound(
               candidate.snapshot.objects.begin(),
@@ -690,8 +755,7 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
               });
           if (object == candidate.snapshot.objects.end() ||
               object->scene_resource_id != attachment->scene_resource_id) {
-            throw LogicalSceneOwnerIntegrityError(
-                "carried attachment has no matching scene object");
+            throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_carried_attachment_has_no_matching_scene_object);
           }
           const auto removed_id = attachment->carried_object_attachment_id;
           const auto removed_revision =
@@ -739,17 +803,12 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                   operation.expected_controllable_component_id ||
               attachment->command_target_id !=
                   operation.expected_command_target_id) {
-            throw LogicalSceneOwnerConflictError(
-                "carried-object attachment precondition failed");
+            throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_carried_object_attachment_precondition_failed);
           }
           if (!frame_resolution.has_value() || !frame_resolution->valid() ||
               frame_resolution->projection_binding.projection_revision !=
                   request.expected_projection_revision) {
-            throw SceneRequestRejectionError(
-                "missing_reference",
-                "current carried-object pose has no exact carrier-frame "
-                "resolution",
-                {{"reason", "carrier_frame_resolution_missing"}});
+            throw SceneRequestRejectionError(SceneError("missing_reference", core::ErrorReason::carrier_frame_resolution_missing));
           }
           const auto *expected_frame =
               std::get_if<core::ComponentSceneFrameRefDTO>(
@@ -763,11 +822,7 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
               resolved_frame->model_instance_id !=
                   expected_frame->model_instance_id ||
               resolved_frame->frame_role_id != expected_frame->frame_role_id) {
-            throw SceneRequestRejectionError(
-                "missing_reference",
-                "current carrier frame resolved to another component, model, "
-                "or frame role",
-                {{"reason", "carrier_frame_resolution_foreign"}});
+            throw SceneRequestRejectionError(SceneError("missing_reference", core::ErrorReason::carrier_frame_resolution_foreign));
           }
           auto object = std::lower_bound(candidate.snapshot.objects.begin(),
                                          candidate.snapshot.objects.end(),
@@ -778,8 +833,7 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                                          });
           if (object == candidate.snapshot.objects.end() ||
               object->scene_resource_id != attachment->scene_resource_id) {
-            throw LogicalSceneOwnerIntegrityError(
-                "carried attachment has no matching scene object");
+            throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_carried_attachment_has_no_matching_scene_object);
           }
           const auto *carried =
               std::get_if<core::CarriedSceneObjectPlacementDTO>(
@@ -789,8 +843,7 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
                   attachment->carried_object_attachment_id ||
               carried->carried_object_attachment_revision !=
                   attachment->carried_object_attachment_revision) {
-            throw LogicalSceneOwnerIntegrityError(
-                "carried scene object does not identify its attachment");
+            throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_carried_scene_object_does_not_identify_its_attachment);
           }
           const auto removed_id = attachment->carried_object_attachment_id;
           const auto removed_revision =
@@ -805,7 +858,20 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
           candidate.resolution_evidence_digest =
               frame_resolution->resolution_evidence_digest;
           policy_changed = true;
+        } else if constexpr (std::is_same_v<
+                                 T, core::ReplaceObservedSetRequestDTO>) {
+          auto resolved = ResolveObservedSetReplacement(
+              operation, candidate.snapshot.objects, current.cell_id);
+          // An empty request replacing an empty set changes nothing.
+          if (resolved.removed.empty() && resolved.added.empty()) {
+            candidate.update_status = SceneUpdateStatusDTO::kNoOp;
+            content_expected_to_change = false;
+            topology_changed = false;
+          }
+          candidate.operation = std::move(resolved);
         } else {
+          static_assert(
+              std::is_same_v<T, core::SetCollisionPolicyRequestDTO>);
           topology_changed = false;
           // Last arrival wins: expected_configured_policy_revision is
           // ignored and the edit replaces the current configured policy.
@@ -813,12 +879,7 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
           if (!operation.configured_policy.static_body_ids.empty() ||
               !operation.configured_policy.allowed_touch_link_pairs.empty() ||
               !operation.configured_policy.contact_rules.empty()) {
-            throw SceneRequestRejectionError(
-                "invalid_request",
-                "configured collision policy cannot contain owner-derived "
-                "static bodies or touch allowances, or collision rules of a "
-                "move",
-                {{"reason", "derived_collision_policy_fields_are_read_only"}});
+            throw SceneRequestRejectionError(SceneError("invalid_request", core::ErrorReason::derived_collision_policy_fields_are_read_only));
           }
           auto next_policy = operation.configured_policy;
           const auto digest =
@@ -830,8 +891,7 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
             content_expected_to_change = false;
           } else {
             if (current_policy.revision.revision_id >= kMaximumSafeIntegral) {
-              throw LogicalSceneOwnerLimitError(
-                  "collision-policy revision is exhausted");
+              throw SceneRequestRejectionError(core::MakeError("scene_identity_exhausted", core::ErrorReason::scene_collision_policy_revision_is_exhausted));
             }
             next_policy.revision = {
                 current_policy.revision.revision_id + 1U,
@@ -850,21 +910,18 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
 
   if (content_expected_to_change) {
     if (candidate.snapshot.revision.revision_id >= kMaximumSafeIntegral) {
-      throw LogicalSceneOwnerLimitError(
-          "logical-scene revision is exhausted");
+      throw SceneRequestRejectionError(core::MakeError("scene_identity_exhausted", core::ErrorReason::scene_logical_scene_revision_is_exhausted));
     }
     candidate.snapshot.revision.revision_id += 1U;
     if (topology_changed) {
       if (candidate.snapshot.topology_epoch >= kMaximumSafeIntegral) {
-        throw LogicalSceneOwnerLimitError(
-            "logical-scene topology epoch is exhausted");
+        throw SceneRequestRejectionError(core::MakeError("scene_identity_exhausted", core::ErrorReason::scene_logical_scene_topology_epoch_is_exhausted));
       }
       candidate.snapshot.topology_epoch += 1U;
     }
     if (policy_changed) {
       if (candidate.snapshot.policy_epoch >= kMaximumSafeIntegral) {
-        throw LogicalSceneOwnerLimitError(
-            "logical-scene policy epoch is exhausted");
+        throw SceneRequestRejectionError(core::MakeError("scene_identity_exhausted", core::ErrorReason::scene_logical_scene_policy_epoch_is_exhausted));
       }
       candidate.snapshot.policy_epoch += 1U;
     }
@@ -873,8 +930,8 @@ ResolveSceneCandidate(const SceneTransactionRequestDTO &request,
             candidate.snapshot);
   }
   if (!candidate.snapshot.locally_valid()) {
-    throw std::invalid_argument(
-        "scene operation does not form a valid logical snapshot");
+    throw core::ProblemError("scene_operation",
+                             core::ProblemKind::invalid_value);
   }
   return candidate;
 }
@@ -925,13 +982,11 @@ PreparedSceneHistoryCompaction PrepareSceneHistoryCompaction(
       durable_state.unresolved_scene_transaction ||
       transactions.projection_desynchronized ||
       transactions.unresolved_native_attempt) {
-    throw LogicalSceneOwnerConflictError(
-        "logical-scene history compaction requires a settled quiescent head");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_logical_scene_history_compaction_requires_a_settled_quiescent_head);
   }
   const auto &history = memory.history;
   if (history.compaction_generation >= kMaximumSafeIntegral) {
-    throw LogicalSceneOwnerLimitError(
-        "logical-scene history compaction generation is exhausted");
+    throw SceneRequestRejectionError(core::MakeError("scene_identity_exhausted", core::ErrorReason::scene_logical_scene_history_compaction_generation_is_exhausted));
   }
   const auto next_compaction_generation = history.compaction_generation + 1U;
   static_cast<void>(
@@ -976,8 +1031,7 @@ void CompactSceneTransactionHistory(
       compacted.next_owner_event_sequence !=
           transactions.next_owner_event_sequence ||
       compacted.resident_transaction_count != 0U) {
-    throw LogicalSceneOwnerIntegrityError(
-        "logical-scene history compaction changed authoritative state");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_logical_scene_history_compaction_changed_authoritative_state);
   }
 }
 
@@ -1027,31 +1081,37 @@ namespace manyforge::scene::logical_scene_owner_detail {
 ResolveProjectionClient(const core::ProjectionExecutionHostBindingDTO &binding,
                         const core::IPlannerSceneProjectionResolver *resolver) {
   if (resolver == nullptr) {
-    throw LogicalSceneOwnerConflictError(
-        "native projection requires an installed projection resolver");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_native_projection_requires_an_installed_projection_resolver);
   }
   core::Result<std::shared_ptr<core::IPlannerSceneProjection>> resolved =
       [&]() {
         try {
           return resolver->ResolveProjection(binding);
+        } catch (const core::ProblemError &error) {
+          // A typed problem nests as the projection request's own failure
+          // (native_projection_request_failed, validation_problem arm).
+          auto failed = core::MakeError("native_projection_resolution_failed");
+          core::SetCause(failed, core::CauseOf(error, "native_projection_request_failed",
+                                               "scene"));
+          return core::Result<std::shared_ptr<core::IPlannerSceneProjection>>::
+              Err(std::move(failed));
         } catch (const std::exception &error) {
           return core::Result<std::shared_ptr<core::IPlannerSceneProjection>>::
-              Err(core::ErrorDTO{
-                  "native_projection_resolution_failed", error.what(), {}});
+              Err(core::CauseOf(error, "native_projection_resolution_failed",
+                                "scene"));
         } catch (...) {
           return core::Result<std::shared_ptr<core::IPlannerSceneProjection>>::
-              Err(core::ErrorDTO{
-                  "native_projection_resolution_failed",
-                  "projection resolver threw a non-standard exception",
-                  {}});
+              Err(core::MakeError("native_projection_resolution_failed"));
         }
       }();
   if (!resolved.ok() || !resolved.value()) {
-    const std::string detail =
-        resolved.ok() ? "projection resolver returned a null client"
-                      : resolved.error().message;
+    if (!resolved.ok()) {
+      throw LogicalSceneOwnerConflictError(
+          core::ErrorReason::scene_native_projection_is_unavailable,
+          resolved.error());
+    }
     throw LogicalSceneOwnerConflictError(
-        "native projection is unavailable: " + detail);
+        core::ErrorReason::scene_native_projection_is_unavailable);
   }
   return std::move(resolved.value());
 }
@@ -1060,15 +1120,12 @@ void RequireProjectionHealth(
     const core::ProjectionHealthDTO &health,
     const core::ProjectionExecutionHostBindingDTO &binding) {
   if (!health.valid() || health.source_sequence == 0U) {
-    throw LogicalSceneOwnerConflictError(
-        "native projection returned malformed health");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_native_projection_returned_malformed_health);
   }
   if (health.execution_host_binding != binding &&
       !SameExecutionHostBindingExceptEpoch(health.execution_host_binding,
                                             binding)) {
-    throw LogicalSceneOwnerConflictError(
-        "resolved native projection differs from the selected host "
-        "incarnation");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_resolved_native_projection_differs_from_the_selected_host_incarnation);
   }
 }
 
@@ -1083,8 +1140,7 @@ void RequireProjectionHealth(
     } catch (const std::bad_alloc &) {
       throw;
     } catch (const std::exception &error) {
-      throw LogicalSceneOwnerConflictError(
-          "native projection is unavailable: " + std::string(error.what()));
+      throw NativeProjectionUnavailable(error);
     }
   }();
   RequireProjectionHealth(health, binding);
@@ -1165,8 +1221,7 @@ FrameSelectorForRequest(const SceneTransactionRequestDTO &request,
                                           carried->carried_object_attachment_id;
                                  });
                 if (attachment == current.carried_object_attachments.end())
-                  throw LogicalSceneOwnerIntegrityError(
-                      "carried pose update has no attachment");
+                  throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_carried_pose_update_has_no_attachment);
                 return core::SceneFrameResolutionSelectorDTO{
                     std::in_place_type<core::SceneFrameRefDTO>,
                     attachment->carrier_frame_ref};
@@ -1213,9 +1268,7 @@ FrameSelectorForRequest(const SceneTransactionRequestDTO &request,
                           carried->carried_object_attachment_id ||
                       attachment->carried_object_attachment_revision !=
                           carried->carried_object_attachment_revision) {
-                    throw LogicalSceneOwnerIntegrityError(
-                        "carried scene-resource selector has no exact "
-                        "attachment row");
+                    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_carried_scene_resource_selector_has_no_exact_attachment_row);
                   }
                   return core::SceneFrameResolutionSelectorDTO{
                       std::in_place_type<core::SceneFrameRefDTO>,
@@ -1271,13 +1324,11 @@ FrameSelectorForRequest(const SceneTransactionRequestDTO &request,
 }
 
 [[nodiscard]] bool ProjectionDoesNotOwnFrame(const ErrorDTO &error) noexcept {
-  if (error.code != "missing_reference") {
-    return false;
-  }
-  const auto reason = error.details.find("reason");
-  return reason != error.details.end() &&
-         (reason->second == "scene_frame_reference_missing" ||
-          reason->second == "kinematic_state_source_unavailable");
+  return error.code == "missing_reference" &&
+         (core::HasReason(error,
+                          core::ErrorReason::scene_frame_reference_missing) ||
+          core::HasReason(error,
+                          core::ErrorReason::kinematic_state_source_unavailable));
 }
 
 } // namespace
@@ -1292,10 +1343,7 @@ ResolveFrameAcrossProjections(
     const std::vector<RequiredSceneProjection> &projections,
     const std::string_view lease_scope) {
   if (projections.empty()) {
-    throw SceneRequestRejectionError(
-        "missing_reference",
-        "scene-frame resolution has no active native projection",
-        {{"reason", "scene_frame_projection_unavailable"}});
+    throw SceneRequestRejectionError(SceneError("missing_reference", core::ErrorReason::scene_frame_projection_unavailable));
   }
 
   // One owner per frame, one answer per owner. The robot's kinematic view
@@ -1322,18 +1370,13 @@ ResolveFrameAcrossProjections(
     auto retained = projection.projection->RetainProjectionBinding(
         projection_revision, lease_id);
     if (!retained.ok()) {
-      throw SceneRequestRejectionError(retained.error().code,
-                                       retained.error().message,
-                                       retained.error().details);
+      throw SceneRequestRejectionError(retained.error());
     }
     const core::ProjectionLeaseBindingDTO expected_binding{projection_revision,
                                                            lease_id};
     if (retained.value() != expected_binding) {
       projection.projection->ReleaseProjection(lease_id);
-      throw SceneRequestRejectionError(
-          "live_scene_snapshot_unavailable",
-          "native projection retained a different scene revision",
-          {{"reason", "scene_frame_lease_binding_mismatch"}});
+      throw SceneRequestRejectionError(SceneError("live_scene_snapshot_unavailable", core::ErrorReason::scene_frame_lease_binding_mismatch));
     }
     leases.emplace_back(projection.projection, lease_id);
     const auto &runtime_unit_id = projection.binding.runtime_unit_id;
@@ -1344,9 +1387,7 @@ ResolveFrameAcrossProjections(
         core::SceneFrameResolutionQueryDTO{selector, expected_binding});
     if (!resolved.ok()) {
       if (!ProjectionDoesNotOwnFrame(resolved.error())) {
-        throw SceneRequestRejectionError(resolved.error().code,
-                                         resolved.error().message,
-                                         resolved.error().details);
+        throw SceneRequestRejectionError(resolved.error());
       }
       if (!first_missing.has_value()) {
         first_missing = resolved.error();
@@ -1356,10 +1397,7 @@ ResolveFrameAcrossProjections(
     if (!resolved.value().valid() ||
         resolved.value().projection_binding != expected_binding ||
         resolved.value().predicted_state_digest.has_value()) {
-      throw SceneRequestRejectionError(
-          "live_scene_snapshot_unavailable",
-          "native projection returned a malformed frame receipt",
-          {{"reason", "scene_frame_receipt_mismatch"}});
+      throw SceneRequestRejectionError(SceneError("live_scene_snapshot_unavailable", core::ErrorReason::scene_frame_receipt_mismatch));
     }
     answered_units.insert(runtime_unit_id);
     if (!owner_resolution.has_value()) {
@@ -1372,25 +1410,16 @@ ResolveFrameAcrossProjections(
     }
   }
   if (robot_frame_claimed_twice) {
-    throw SceneRequestRejectionError(
-        "missing_reference",
-        "more than one execution host unit owns this robot frame",
-        {{"reason", "scene_frame_owner_ambiguous"}});
+    throw SceneRequestRejectionError(SceneError("missing_reference", core::ErrorReason::scene_frame_owner_ambiguous));
   }
   if (static_frame_disagrees) {
-    throw SceneRequestRejectionError(
-        "missing_reference",
-        "execution host units disagree on a static scene frame",
-        {{"reason", "scene_frame_resolution_ambiguous"}});
+    throw SceneRequestRejectionError(SceneError("missing_reference", core::ErrorReason::scene_frame_resolution_ambiguous));
   }
   if (!owner_resolution.has_value()) {
     if (first_missing.has_value()) {
-      throw SceneRequestRejectionError(
-          first_missing->code, first_missing->message, first_missing->details);
+      throw SceneRequestRejectionError(*first_missing);
     }
-    throw SceneRequestRejectionError(
-        "missing_reference", "scene frame has no retained resolution",
-        {{"reason", "scene_frame_reference_missing"}});
+    throw SceneRequestRejectionError(SceneError("missing_reference", core::ErrorReason::scene_frame_reference_missing));
   }
   for (auto &lease : leases) {
     lease.Release();
@@ -1437,17 +1466,11 @@ namespace manyforge::scene::logical_scene_owner_detail {
   std::optional<core::CollisionPolicySnapshot> selected;
   for (auto &answer : projections) {
     if (!answer.has_value()) {
-      throw SceneRequestRejectionError(
-          "live_scene_snapshot_unavailable",
-          "a required native projection answered no effective collision "
-          "policy",
-          {{"reason", "effective_collision_policy_unavailable"}});
+      throw SceneRequestRejectionError(SceneError("live_scene_snapshot_unavailable", core::ErrorReason::effective_collision_policy_unavailable));
     }
     auto &projected = *answer;
     if (!projected.ok()) {
-      throw SceneRequestRejectionError(projected.error().code,
-                                       projected.error().message,
-                                       projected.error().details);
+      throw SceneRequestRejectionError(projected.error());
     }
     const auto &effective = projected.value();
     if (effective.revision.revision_id != effective_policy_revision_id ||
@@ -1456,34 +1479,23 @@ namespace manyforge::scene::logical_scene_owner_detail {
         !effective.contact_rules.empty() ||
         effective.require_full_diagnostics !=
             candidate.configured_collision_policy.require_full_diagnostics) {
-      throw SceneRequestRejectionError(
-          "scene_policy_projection_invalid",
-          "native projection changed configured collision-policy semantics",
-          {{"reason", "effective_collision_policy_contract_mismatch"}});
+      throw SceneRequestRejectionError(SceneError("scene_policy_projection_invalid", core::ErrorReason::effective_collision_policy_contract_mismatch));
     }
     try {
       if (core::logical_scene_identity::ComputeCollisionPolicyContentDigest(
               effective)
               .value() != effective.revision.content_hash) {
-        throw SceneRequestRejectionError(
-            "scene_policy_projection_invalid",
-            "native projection returned an inexact collision-policy digest",
-            {{"reason", "effective_collision_policy_digest_mismatch"}});
+        throw SceneRequestRejectionError(SceneError("scene_policy_projection_invalid", core::ErrorReason::effective_collision_policy_digest_mismatch));
       }
     } catch (const SceneRequestRejectionError &) {
       throw;
     } catch (const std::exception &error) {
-      throw SceneRequestRejectionError(
-          "scene_policy_projection_invalid", error.what(),
-          {{"reason", "effective_collision_policy_not_canonical"}});
+      throw SceneRequestRejectionError(SceneError("scene_policy_projection_invalid", core::ErrorReason::effective_collision_policy_not_canonical));
     }
     if (!selected.has_value()) {
       selected = std::move(projected.value());
     } else if (*selected != projected.value()) {
-      throw SceneRequestRejectionError(
-          "scene_policy_projection_ambiguous",
-          "active native projections disagree on effective collision policy",
-          {{"reason", "effective_collision_policy_mismatch"}});
+      throw SceneRequestRejectionError(SceneError("scene_policy_projection_ambiguous", core::ErrorReason::effective_collision_policy_mismatch));
     }
   }
   return std::move(*selected);
@@ -1526,8 +1538,7 @@ UncertainProjectionResult(const core::SceneTransactionDTO &transaction,
       std::move(error),
   };
   if (!result.presence_valid()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "cannot construct a fail-closed projection result");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_cannot_construct_a_fail_closed_projection_result);
   }
   return result;
 }
@@ -1535,10 +1546,17 @@ UncertainProjectionResult(const core::SceneTransactionDTO &transaction,
 // A typed refusal the projection client gave before it sent the transaction
 // (`effect: none`, e.g. its execution host is busy with an Apply step): the
 // native projection never saw it, so it is unchanged at the predecessor its
-// preflight proved healthy. Rollback is proven, not uncertain.
+// preflight proved healthy. Rollback is proven, not uncertain. The client's
+// exchange refusals carry `effect` in the peer_transport arm (the Manager's
+// execution-host adapter: busy, late, exited before send, stopping).
 [[nodiscard]] bool RefusedBeforeSend(const core::TypedError &error) {
-  const auto effect = error.details().find("effect");
-  return effect != error.details().end() && effect->second == "none";
+  const auto &value = error.error();
+  if (const auto *arm =
+          core::DetailsOf<link::ErrorDetailsPeerTransportT>(value)) {
+    return arm->effect.has_value() &&
+           *arm->effect == link::ErrorDetailsControllerCallEffect::none;
+  }
+  return false;
 }
 
 core::ProjectionCommitResultDTO
@@ -1556,8 +1574,7 @@ RefusedBeforeSendResult(const core::SceneTransactionDTO &transaction,
       std::move(error),
   };
   if (!result.presence_valid()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "cannot construct a refused-before-send projection result");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_cannot_construct_a_refused_before_send_projection_result);
   }
   return result;
 }
@@ -1569,9 +1586,7 @@ NormalizeProjectionResult(const core::SceneTransactionDTO &transaction,
   const auto contract_error = [&] {
     return UncertainProjectionResult(
         transaction, preflight_health,
-        SceneError("scene_projection_contract_violation",
-                   "native scene projection returned contradictory or "
-                   "incomplete acknowledgement evidence"));
+        SceneError("scene_projection_contract_violation"));
   };
   if (!result.presence_valid() ||
       result.transaction_sequence != transaction.transaction_sequence ||
@@ -1652,21 +1667,18 @@ BuildResolvedSceneCandidatePreview(
     const core::ProjectionRevisionDTO &predecessor,
     std::shared_ptr<const core::LogicalSceneSnapshotDTO> snapshot,
     const std::uint64_t transaction_sequence,
-    const CandidatePolicyProjector &project_policy) {
-  const auto reject = [](std::string code, std::string message,
-                         std::map<std::string, std::string> details = {}) {
-    return core::Result<core::SceneCandidatePreviewDTO>::Err(
-        SceneError(code, message, std::move(details)));
+    const CandidatePolicyProjector &project_policy,
+    const std::vector<core::CarriedObjectTargetLimitDTO>
+        &attached_object_limits) {
+  const auto reject = [](ErrorDTO error) {
+    return core::Result<core::SceneCandidatePreviewDTO>::Err(std::move(error));
   };
   const auto &request = preview.request;
   if (!std::holds_alternative<core::AttachCarriedObjectRequestDTO>(
           request.operation) &&
       !std::holds_alternative<core::DetachCarriedObjectRequestDTO>(
           request.operation)) {
-    return reject("invalid_request",
-                  "Candidate scene preview currently admits only carried-"
-                  "object attach or detach",
-                  {{"reason", "scene_candidate_operation_unsupported"}});
+    return reject(SceneError("invalid_request", core::ErrorReason::scene_candidate_operation_unsupported));
   }
   try {
   if (!snapshot || !snapshot->locally_valid() || !predecessor.valid() ||
@@ -1674,7 +1686,7 @@ BuildResolvedSceneCandidatePreview(
       request.expected_projection_revision != predecessor ||
       snapshot->revision.content_hash !=
           core::logical_scene_identity::ComputeLogicalSceneContentHash(*snapshot)) {
-    return reject("invalid_request", "Candidate snapshot does not match its planning projection");
+    return reject(SceneError("invalid_request", core::ErrorReason::scene_candidate_request_invalid));
   }
     ValidateBoundedText(request.request_context.source_label, "source_label");
     if (!request.attribution.locally_valid() ||
@@ -1684,12 +1696,12 @@ BuildResolvedSceneCandidatePreview(
         !preview.frame_resolution->predicted_state_digest.has_value() ||
         preview.frame_resolution->projection_binding.projection_revision !=
             request.expected_projection_revision) {
-      throw std::invalid_argument(
-          "candidate scene request or frame resolution is invalid");
+      throw core::ProblemError("candidate_scene_request",
+                               core::ProblemKind::invalid_value);
     }
   } catch (const std::exception &error) {
-    return reject("invalid_request", error.what(),
-                  {{"reason", "scene_candidate_request_invalid"}});
+    return reject(core::CauseOf<link::ErrorDetailsInvalidRequestT>(
+        error, "invalid_request", "scene", core::ErrorReason::scene_candidate_request_invalid));
   }
 
   std::string request_digest_input;
@@ -1700,14 +1712,15 @@ BuildResolvedSceneCandidatePreview(
     request_digest = ContentDigest(
         manyforge::content_identity::sha256_digest(request_digest_input));
   } catch (const std::exception &error) {
-    return reject("invalid_request", error.what(),
-                  {{"reason", "scene_candidate_request_not_canonical"}});
+    return reject(core::CauseOf<link::ErrorDetailsInvalidRequestT>(
+        error, "invalid_request", "scene", core::ErrorReason::scene_candidate_request_not_canonical));
   }
 
   try {
     auto candidate =
         ResolveSceneCandidate(request, *snapshot, transaction_sequence,
-                              request_digest, preview.frame_resolution);
+                              request_digest, preview.frame_resolution,
+                              attached_object_limits);
     auto effective_policy = project_policy(candidate.snapshot);
     if (!effective_policy.ok()) {
       return core::Result<core::SceneCandidatePreviewDTO>::Err(effective_policy.error());
@@ -1727,34 +1740,37 @@ BuildResolvedSceneCandidatePreview(
         candidate.update_status,
         candidate.resolution_evidence_digest};
     if (!result.valid()) {
-      return reject("invariant_violation",
-                    "Scene candidate reducer produced an invalid successor",
-                    {{"reason", "scene_candidate_result_invalid"}});
+      return reject(SceneError("invariant_violation", core::ErrorReason::scene_candidate_result_invalid));
     }
     return core::Result<core::SceneCandidatePreviewDTO>::Ok(std::move(result));
   } catch (const SceneRequestRejectionError &error) {
-    return reject(error.code(), error.what(), error.details());
+    return reject(error.error());
+  } catch (const core::TypedError &error) {
+    return reject(SceneErrorCausedBy("live_scene_snapshot_unavailable", error));
+  } catch (const LogicalSceneOwnerIntegrityError &error) {
+    return reject(SceneIntegrityRefusal(error));
   } catch (const LogicalSceneOwnerConflictError &error) {
-    return reject("scene_object_state_conflict", error.what());
-  } catch (const LogicalSceneOwnerLimitError &error) {
-    return reject("request_ledger_full", error.what());
-  } catch (const std::invalid_argument &error) {
-    return reject("invalid_request", error.what());
+    return reject(SceneConflictError(error));
+  } catch (const LogicalSceneOwnerLimitError &) {
+    return reject(core::MakeError("request_ledger_full"));
+  } catch (const core::ProblemError &error) {
+    return reject(
+        error.AsError<link::ErrorDetailsInvalidRequestT>("invalid_request"));
   } catch (const std::exception &error) {
-    return reject("live_scene_snapshot_unavailable", error.what());
+    return reject(
+        core::CauseOf(error, "live_scene_snapshot_unavailable", "scene"));
   } catch (...) {
-    return reject("live_scene_snapshot_unavailable",
-                  "Scene candidate preview raised a non-standard exception");
+    return reject(SceneError(
+        "live_scene_snapshot_unavailable",
+        core::ErrorReason::scene_candidate_snapshot_unavailable));
   }
 }
 
 core::Result<core::SceneCandidatePreviewDTO>
 LogicalSceneOwner::PreviewResolvedSceneCandidate(
     const core::ResolvedSceneCandidatePreviewRequestDTO &preview) const {
-  const auto reject = [](std::string code, std::string message,
-                         std::map<std::string, std::string> details = {}) {
-    return core::Result<core::SceneCandidatePreviewDTO>::Err(
-        SceneError(code, message, std::move(details)));
+  const auto reject = [](ErrorDTO error) {
+    return core::Result<core::SceneCandidatePreviewDTO>::Err(std::move(error));
   };
   const auto &request = preview.request;
   DurableState observed_state;
@@ -1767,22 +1783,15 @@ LogicalSceneOwner::PreviewResolvedSceneCandidate(
     if (!observed_state.active_projection.has_value() ||
         !observed_state.active_scene_snapshot.has_value() ||
         !observed_transactions.has_value()) {
-      return reject("live_scene_snapshot_unavailable",
-                    "Logical-scene bootstrap is not finalized",
-                    {{"reason", "scene_candidate_snapshot_unavailable"}});
+      return reject(SceneError("live_scene_snapshot_unavailable", core::ErrorReason::scene_candidate_snapshot_unavailable));
     }
     const auto access = AccessStatus(observed_state);
     if (!access.scene_writes_open) {
-      return reject("live_scene_snapshot_unavailable",
-                    "Logical-scene projection is unavailable or changing",
-                    {{"reason", "scene_candidate_writes_fenced"}});
+      return reject(SceneError("live_scene_snapshot_unavailable", core::ErrorReason::scene_candidate_writes_fenced));
     }
     if (!ExpectedProjectionAdmitsActive(request,
                                         *observed_state.active_projection)) {
-      return reject("stale_revision",
-                    "Candidate scene request names another Deployment or "
-                    "Scene",
-                    {{"reason", "scene_candidate_projection_stale"}});
+      return reject(SceneError("stale_revision", core::ErrorReason::scene_candidate_projection_stale));
     }
   }
   // A request may name any revision of this Scene; the candidate resolves
@@ -1805,22 +1814,13 @@ LogicalSceneOwner::PreviewResolvedSceneCandidate(
             binding, impl_->projection_resolver_, *observed_state.active_projection);
       if (!projection.preflight_health->healthy_for_target(
               *observed_state.active_projection)) {
-        return reject(
-            "live_scene_snapshot_unavailable",
-            "A required native projection is not healthy at the candidate "
-            "predecessor",
-            {{"reason", "scene_candidate_native_projection_unhealthy"}});
+        return reject(SceneError("live_scene_snapshot_unavailable", core::ErrorReason::scene_candidate_native_projection_unhealthy));
       }
       projections.push_back(std::move(projection));
     } catch (const std::exception &error) {
-      return reject(
-          "live_scene_snapshot_unavailable", error.what(),
-          {{"reason", "scene_candidate_native_projection_unavailable"}});
+      return reject(core::CauseOf(error, "live_scene_snapshot_unavailable", "scene", core::ErrorReason::scene_candidate_native_projection_unavailable));
     } catch (...) {
-      return reject(
-          "live_scene_snapshot_unavailable",
-          "Native scene projection raised a non-standard exception",
-          {{"reason", "scene_candidate_native_projection_unavailable"}});
+      return reject(SceneError("live_scene_snapshot_unavailable", core::ErrorReason::scene_candidate_native_projection_unavailable));
     }
   }
 
@@ -1831,34 +1831,36 @@ LogicalSceneOwner::PreviewResolvedSceneCandidate(
       [&](const LogicalSceneSnapshotDTO &candidate) {
         return core::Result<core::CollisionPolicySnapshot>::Ok(
             ProjectEffectivePolicy(candidate, projections));
-      });
+      },
+      *impl_->attached_object_limits_.load());
 }
 
 SceneCommitResultDTO
 LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
   const auto reject = [&](const core::RequestReplayStatusDTO replay_status,
-                          const std::string_view code,
-                          const std::string_view message,
-                          std::map<std::string, std::string> details = {}) {
+                          ErrorDTO error) {
     return FailedSceneResult(request.request_context.request_key, replay_status,
-                             SceneError(code, message, std::move(details)),
+                             std::move(error),
                              SceneProjectionCommitStatusDTO::kNotAttempted);
   };
 
   try {
     ValidateBoundedText(request.request_context.source_label, "source_label");
     if (!request.attribution.locally_valid()) {
-      throw std::invalid_argument("request attribution is invalid");
+      throw core::ProblemError("request_attribution",
+                               core::ProblemKind::invalid_value);
     }
     if (request.attribution.principal_id.has_value()) {
       ValidateBoundedText(*request.attribution.principal_id, "principal_id");
     }
     if (!request.expected_projection_revision.valid()) {
-      throw std::invalid_argument("expected projection revision is invalid");
+      throw core::ProblemError("expected_projection_revision",
+                               core::ProblemKind::invalid_value);
     }
-  } catch (const std::invalid_argument &error) {
-    return reject(core::RequestReplayStatusDTO::kAcceptedNew, "invalid_request",
-                  error.what());
+  } catch (const core::ProblemError &error) {
+    return reject(core::RequestReplayStatusDTO::kAcceptedNew,
+                  error.AsError<link::ErrorDetailsInvalidRequestT>(
+                      "invalid_request"));
   }
 
   const bool runtime_node = request.program_node_evidence.has_value();
@@ -1876,9 +1878,7 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
         evidence.owner_api !=
             (carried ? "scene.carried_attachment" : "scene.transaction") ||
         (!carried && !IsAuthoredSceneMutation(request))) {
-      return reject(
-          core::RequestReplayStatusDTO::kAcceptedNew, "invalid_request",
-          "runtime Scene transaction differs from its Program owner API");
+      return reject(core::RequestReplayStatusDTO::kAcceptedNew, SceneError("invalid_request", core::ErrorReason::scene_candidate_request_invalid));
     }
   }
   const bool authored_mutation =
@@ -1889,18 +1889,12 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
   if (authored_mutation &&
       (request.expected_admission_generation.has_value() ==
        program_reset_mutation)) {
-    return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                  "authoring_not_ready",
-                  "authored scene mutation requires exactly one ordinary or "
-                  "Program Reset authorization");
+    return reject(core::RequestReplayStatusDTO::kAcceptedNew, SceneError("authoring_not_ready", core::ErrorReason::scene_preparation_admission));
   }
   if (!authored_mutation &&
       (request.expected_admission_generation.has_value() ||
        request.program_reset_scene_authorization.has_value())) {
-    return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                  "invalid_request",
-                  "runtime-owned scene mutation cannot carry scene authoring "
-                  "authorization");
+    return reject(core::RequestReplayStatusDTO::kAcceptedNew, SceneError("invalid_request", core::ErrorReason::scene_candidate_request_invalid));
   }
 
   std::string request_json;
@@ -1919,8 +1913,7 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
       claim_intent = AuthoredSceneClaimIntent(request);
     }
   } catch (const std::exception &error) {
-    return reject(core::RequestReplayStatusDTO::kAcceptedNew, "invalid_request",
-                  error.what());
+    return reject(core::RequestReplayStatusDTO::kAcceptedNew, core::CauseOf(error, "invalid_request", "scene"));
   }
 
   // OD-376: the owner lock is held only to read and write owner state, never
@@ -1941,21 +1934,16 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
     observed_transactions = cached.transaction_state;
     if (!observed_state.active_projection.has_value() ||
         !observed_state.active_scene_snapshot.has_value()) {
-      return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                    "live_scene_snapshot_unavailable",
-                    "logical-scene bootstrap is not finalized");
+      return reject(core::RequestReplayStatusDTO::kAcceptedNew, SceneError("live_scene_snapshot_unavailable", core::ErrorReason::scene_candidate_snapshot_unavailable));
     }
     if (!observed_transactions.has_value()) {
-      throw LogicalSceneOwnerIntegrityError(
-          "finalized logical scene has no reconstructed transaction state");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_finalized_logical_scene_has_no_reconstructed_transaction_state);
     }
     if (const auto existing = ReadOutcomeForRequest(
             memory, request.request_context.request_key);
         existing.has_value()) {
       if (existing->request_digest != request_digest) {
-        return reject(core::RequestReplayStatusDTO::kRequestIdConflict,
-                      "request_id_conflict",
-                      "scene request key was reused with different intent");
+        return reject(core::RequestReplayStatusDTO::kRequestIdConflict, core::MakeError("request_id_conflict"));
       }
       auto replayed = ResultFromStoredOutcome(
           memory, *existing, core::RequestReplayStatusDTO::kReplayedExact);
@@ -1975,29 +1963,18 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
       return replayed;
     }
     if (authored_mutation && impl_->cell_admission_ == nullptr) {
-      return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                    "authoring_not_ready",
-                    "new authored scene mutation requires owner-local "
-                    "admission");
+      return reject(core::RequestReplayStatusDTO::kAcceptedNew, SceneError("authoring_not_ready", core::ErrorReason::scene_preparation_admission));
     }
     if (impl_->commit_in_flight_.has_value()) {
-      return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                    "stale_revision",
-                    "another Scene change is being committed",
-                    {{"reason", "scene_commit_in_progress"}});
+      return reject(core::RequestReplayStatusDTO::kAcceptedNew, SceneError("stale_revision", core::ErrorReason::scene_commit_in_progress));
     }
     const auto access = AccessStatus(observed_state);
     if (!access.scene_writes_open) {
-      return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                    "live_scene_snapshot_unavailable",
-                    "logical-scene projection is unavailable or "
-                    "desynchronized");
+      return reject(core::RequestReplayStatusDTO::kAcceptedNew, SceneError("live_scene_snapshot_unavailable", core::ErrorReason::scene_candidate_writes_fenced));
     }
     if (!ExpectedProjectionAdmitsActive(request,
                                         *observed_state.active_projection)) {
-      return reject(
-          core::RequestReplayStatusDTO::kAcceptedNew, "stale_revision",
-          "expected projection names another Deployment or Scene");
+      return reject(core::RequestReplayStatusDTO::kAcceptedNew, SceneError("stale_revision", core::ErrorReason::scene_candidate_projection_stale));
     }
     if (observed_transactions->resident_transaction_count >=
         kMaximumLogicalSceneTransactions) {
@@ -2010,8 +1987,7 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
         try {
           SettleRecoveredAuthoredSceneClaims(claims, *impl_->cell_admission_);
         } catch (const CellAdmissionTemporarilyUnavailable &error) {
-          return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                        "kernel_owner_unavailable", error.what());
+          return reject(core::RequestReplayStatusDTO::kAcceptedNew, error.error());
         }
         recovered_claims_settled = true;
         lock.lock();
@@ -2042,8 +2018,7 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
           {ResolveProjectionClient(binding, impl_->projection_resolver_),
            std::nullopt, binding});
     } catch (const std::exception &error) {
-      return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                    "live_scene_snapshot_unavailable", error.what());
+      return reject(core::RequestReplayStatusDTO::kAcceptedNew, core::CauseOf(error, "live_scene_snapshot_unavailable", "scene"));
     }
   }
 
@@ -2052,26 +2027,35 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
     try {
       throw;
     } catch (const SceneRequestRejectionError &error) {
-      return reject(core::RequestReplayStatusDTO::kAcceptedNew, error.code(),
-                    error.what(), error.details());
+      return reject(SceneRejectionReplayStatus(error.error()), error.error());
+    } catch (const core::TypedError &error) {
+      return reject(core::RequestReplayStatusDTO::kAcceptedNew,
+                    SceneErrorCausedBy("live_scene_snapshot_unavailable", error));
+    } catch (const LogicalSceneOwnerIntegrityError &error) {
+      return reject(core::RequestReplayStatusDTO::kAcceptedNew,
+                    SceneIntegrityRefusal(error));
     } catch (const LogicalSceneOwnerConflictError &error) {
       return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                    "scene_object_state_conflict", error.what());
-    } catch (const LogicalSceneOwnerLimitError &error) {
+                    SceneConflictError(error));
+    } catch (const LogicalSceneOwnerLimitError &) {
       return reject(core::RequestReplayStatusDTO::kRequestLedgerFull,
-                    "request_ledger_full", error.what());
-    } catch (const std::invalid_argument &error) {
-      return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                    "invalid_request", error.what());
+                    core::MakeError("request_ledger_full"));
+    } catch (const core::ProblemError &error) {
+      return reject(
+          core::RequestReplayStatusDTO::kAcceptedNew,
+          error.AsError<link::ErrorDetailsInvalidRequestT>("invalid_request"));
     } catch (const std::exception &error) {
       return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                    "live_scene_snapshot_unavailable", error.what());
+                    core::CauseOf(error, "live_scene_snapshot_unavailable",
+                                  "scene"));
     }
   };
 
   // The candidate is resolved, validated and digested once, here. Its
   // refusal waits for the preflight: an unhealthy projection is refused
   // first, as before.
+  // One table for this Commit, whatever a concurrent Apply swaps in.
+  const auto attached_limits = impl_->attached_object_limits_.load();
   std::optional<ResolvedSceneCandidate> candidate;
   std::optional<core::SceneTransactionDTO> scene_transaction;
   std::optional<SceneCommitResultDTO> candidate_refusal;
@@ -2085,7 +2069,7 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
     candidate = ResolveSceneCandidate(
         active_request, *observed_state.active_scene_snapshot,
         observed_transactions->next_transaction_sequence, request_digest,
-        frame_resolution);
+        frame_resolution, *attached_limits);
     // A Scene that could not be published in the Manager status stream is
     // refused here, before any claim or intent.
     if (candidate->snapshot.revision != active.scene_revision) {
@@ -2094,11 +2078,8 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
               .size();
       if (bytes > kMaximumLogicalSceneSnapshotBytes) {
         throw SceneRequestRejectionError(
-            "scene_too_large",
-            "the changed Scene would exceed its size limit",
-            {{"scene_bytes", std::to_string(bytes)},
-             {"maximum_scene_bytes",
-              std::to_string(kMaximumLogicalSceneSnapshotBytes)}});
+            SceneSizeError("scene_too_large", bytes,
+                           kMaximumLogicalSceneSnapshotBytes));
       }
     }
     scene_transaction = core::SceneTransactionDTO{
@@ -2139,36 +2120,25 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
         } catch (const std::bad_alloc &) {
           throw;
         } catch (const std::exception &error) {
-          throw LogicalSceneOwnerConflictError(
-              "native projection is unavailable: " +
-              std::string(error.what()));
+          throw NativeProjectionUnavailable(error);
         }
       }();
       // A typed refusal of the call itself, e.g. a transaction beyond the
       // transport bound (native_projection_rpc_bound_exceeded).
       if (!answer.ok()) {
-        return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                      answer.error().code, answer.error().message,
-                      answer.error().details);
+        return reject(core::RequestReplayStatusDTO::kAcceptedNew, answer.error());
       }
       auto &preflight = answer.value();
       RequireProjectionHealth(preflight.health, projection.binding);
       if (!preflight.health.healthy_for_target(active)) {
-        return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                      "live_scene_snapshot_unavailable",
-                      "a required native scene projection is not healthy at "
-                      "the exact predecessor revision");
+        return reject(core::RequestReplayStatusDTO::kAcceptedNew, SceneError("live_scene_snapshot_unavailable", core::ErrorReason::scene_candidate_native_projection_unhealthy));
       }
       projection.preflight_health = std::move(preflight.health);
       effective_policies.push_back(std::move(preflight.effective_policy));
     } catch (const std::exception &error) {
-      return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                    "live_scene_snapshot_unavailable", error.what());
+      return reject(core::RequestReplayStatusDTO::kAcceptedNew, core::CauseOf(error, "live_scene_snapshot_unavailable", "scene"));
     } catch (...) {
-      return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                    "live_scene_snapshot_unavailable",
-                    "native scene projection health threw a non-standard "
-                    "exception");
+      return reject(core::RequestReplayStatusDTO::kAcceptedNew, SceneError("live_scene_snapshot_unavailable", core::ErrorReason::scene_candidate_native_projection_unavailable));
     }
   }
   if (candidate_refusal.has_value()) {
@@ -2192,18 +2162,13 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
         impl_->cell_admission_->ValidateProgramResetSceneAuthorization(
             *request.program_reset_scene_authorization);
     if (!authorized.ok()) {
-      return reject(core::RequestReplayStatusDTO::kAcceptedNew,
-                    "authoring_not_ready",
-                    "Program Reset scene restoration is not current",
-                    authorized.error().details);
+      return reject(core::RequestReplayStatusDTO::kAcceptedNew, [&] { auto e = SceneError("authoring_not_ready", core::ErrorReason::program_reset_scene_not_selected); core::SetCause(e, authorized.error()); return e; }());
     }
   }
 
   lock.lock();
   if (impl_->state_generation_ != observed_generation) {
-    return reject(core::RequestReplayStatusDTO::kAcceptedNew, "stale_revision",
-                  "the Scene changed while this request was prepared",
-                  {{"reason", "scene_commit_concurrent_change"}});
+    return reject(core::RequestReplayStatusDTO::kAcceptedNew, SceneError("stale_revision", core::ErrorReason::scene_commit_concurrent_change));
   }
   impl_->InvalidateSceneCommitState();
   InsertSceneIntent(memory, request, request_digest, std::move(request_json),
@@ -2253,15 +2218,17 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
         auto claim =
             impl_->cell_admission_->AcquireCellAdmissionClaim(*claim_intent);
         if (!claim.ok() && AdmissionOwnerUnreachable(claim.error().code)) {
+          auto unavailable = SceneError(
+              "authoring_not_ready", core::ErrorReason::scene_preparation_admission);
+          core::SetCause(unavailable, claim.error());
           return core::Result<core::CellAdmissionClaimDTO>::Err(
-              SceneError("authoring_not_ready",
-                         "authored scene admission is unavailable: " +
-                             claim.error().message));
+              std::move(unavailable));
         }
         return claim;
       } catch (const std::exception &error) {
-        return core::Result<core::CellAdmissionClaimDTO>::Err(
-            SceneError("authoring_not_ready", error.what()));
+        return core::Result<core::CellAdmissionClaimDTO>::Err(core::CauseOf(
+            error, "authoring_not_ready", "scene",
+            core::ErrorReason::scene_preparation_admission));
       }
     }();
     lock.lock();
@@ -2301,17 +2268,15 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
         }
         return UncertainProjectionResult(
             transaction, *projection.preflight_health,
-            SceneError("scene_projection_call_failed", error.what()));
+            SceneErrorCausedBy("scene_projection_call_failed", error));
       } catch (const std::exception &error) {
         return UncertainProjectionResult(
             transaction, *projection.preflight_health,
-            SceneError("scene_projection_call_failed", error.what()));
+            core::CauseOf(error, "scene_projection_call_failed", "scene"));
       } catch (...) {
         return UncertainProjectionResult(
             transaction, *projection.preflight_health,
-            SceneError("scene_projection_call_failed",
-                       "native scene projection threw a non-standard "
-                       "exception"));
+            core::MakeError("scene_projection_call_failed"));
       }
     }();
     every_attempt_rolled_back =
@@ -2331,10 +2296,7 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
       ErrorDTO error =
           status == SceneProjectionCommitStatusDTO::kRejectedRollbackProven
               ? *projection_result.error
-              : SceneError(
-                    "scene_projection_commit_uncertain",
-                    "at least one invoked native projection cannot prove the "
-                    "predecessor state");
+              : SceneError("scene_projection_commit_uncertain");
       InsertSceneOutcome(memory, request.request_context.request_key,
                          request_digest, transaction.transaction_sequence,
                          false, status, ordinal + 1U, error);
@@ -2342,8 +2304,7 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
           SceneProjectionCommitStatusDTO::kFailedProjectionUncertain) {
         const auto failed_state = ReadCompleteDurableState(memory);
         if (AccessStatus(failed_state).projection_leases_open) {
-          throw LogicalSceneOwnerIntegrityError(
-              "uncertain projection result did not close projection leases");
+          throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_uncertain_projection_result_did_not_close_projection_leases);
         }
       }
       // Still in flight while the claim is settled, so no other writer can
@@ -2433,10 +2394,16 @@ LogicalSceneOwner::Commit(const SceneTransactionRequestDTO &request) {
       candidate->update_status,
   };
   if (!result.presence_valid()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "successful scene commit cannot form a valid public result");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_successful_scene_commit_cannot_form_a_valid_public_result);
   }
   return result;
+}
+
+void LogicalSceneOwner::ConfigureAttachedObjectLimits(
+    std::vector<core::CarriedObjectTargetLimitDTO> limits) {
+  impl_->attached_object_limits_.store(
+      std::make_shared<const std::vector<core::CarriedObjectTargetLimitDTO>>(
+          std::move(limits)));
 }
 
 } // namespace manyforge::scene

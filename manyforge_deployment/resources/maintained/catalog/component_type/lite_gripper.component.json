@@ -3,7 +3,8 @@
   "attachment_interfaces": [
     {
       "accepts_tags": [
-        "articulated-arm"
+        "articulated-arm",
+        "tool"
       ],
       "attachment_interface_id": "mount",
       "frame_role_id": "mount",
@@ -62,6 +63,7 @@
         }
       ],
       "grip_body_role_id": "gripper_collision",
+      "max_attached_objects": 1,
       "model_group_roles": [
         {
           "asset_model_group_role_id": "gripper",
@@ -84,7 +86,7 @@
     "model_role_id": "tool_model"
   },
   "component_type_id": "lite_gripper.component",
-  "component_type_revision": "sha256:070135432ddee64f2c7a50ca62a82cf6ad321fdc08a9776929cc4bb505e5bfec",
+  "component_type_revision": "sha256:b14d6959409e39700768c22bf9bcdc008bf693743535830d4be96732c1ff0e49",
   "model_mounts": [],
   "model_roles": [
     {

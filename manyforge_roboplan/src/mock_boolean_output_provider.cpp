@@ -22,13 +22,15 @@
 #include <set>
 #include <utility>
 
+#include <manyforge_core/types/typed_error.hpp>
+
 namespace manyforge::roboplan_backend {
 namespace {
 
 // The specific refusal code is the typed error code, as on the ROS lane.
 template <class T>
-core::Result<T> reject(std::string reason, std::string message) {
-  return core::Result<T>::Err({std::move(reason), std::move(message), {}});
+core::Result<T> reject(std::string code, const core::ErrorReason reason) {
+  return core::Result<T>::Err(core::MakeError(std::move(code), reason));
 }
 
 bool portable_channel(std::string_view value) {
@@ -66,7 +68,7 @@ struct MockBooleanOutputProvider::State final {
   PrepareAliases(const std::vector<MockBooleanOutputAlias> &configuration) {
     if (configuration.empty())
       return reject<AliasTable>("mock_output_alias_invalid",
-                                "Output alias table is empty");
+                                core::ErrorReason::alias_table_empty);
     AliasTable table;
     std::set<core::IoSignalId> signals;
     for (const auto &alias : configuration) {
@@ -75,9 +77,8 @@ struct MockBooleanOutputProvider::State final {
           !alias.prepared_driver_generation ||
           alias.actual_driver_owner.expired() ||
           !signals.insert(alias.signal_id).second)
-        return reject<AliasTable>(
-            "mock_output_alias_invalid",
-            "Output alias is missing, ambiguous or has no live actual owner");
+        return reject<AliasTable>("mock_output_alias_invalid",
+                                  core::ErrorReason::alias_invalid);
       const auto gate = std::find_if(
           table.gates.begin(), table.gates.end(),
           [&](const auto &row) { return row.provider == alias.provider; });
@@ -88,9 +89,8 @@ struct MockBooleanOutputProvider::State final {
       else if (gate->generation != alias.prepared_driver_generation ||
                !SameIoOutputDriverOwner(gate->actual_driver_owner,
                                         alias.actual_driver_owner))
-        return reject<AliasTable>(
-            "mock_output_generation_mismatch",
-            "Aliases disagree on their actual driver lifetime or observation");
+        return reject<AliasTable>("mock_output_generation_mismatch",
+                                  core::ErrorReason::alias_generation_mismatch);
       table.aliases.push_back({alias.signal_id, index});
     }
     std::sort(
@@ -147,7 +147,7 @@ MockBooleanOutputProvider::Create(core::IClock &clock,
       !channel.active_publication_generation.nonzero())
     return reject<std::unique_ptr<MockBooleanOutputProvider>>(
         "mock_output_configuration_invalid",
-        "Mock output requires one configured channel");
+        core::ErrorReason::channel_configuration_invalid);
   auto aliases = State::PrepareAliases(channel.aliases);
   if (!aliases.ok())
     return Reply::Err(aliases.error());
@@ -166,23 +166,27 @@ MockBooleanOutputProvider::~MockBooleanOutputProvider() = default;
 
 SetOutputResult MockBooleanOutputProvider::WriteOutput(const core::IoSignalId &signal,
                                                       const bool value) {
-  const auto failed = [](std::string code, std::string message) {
-    return SetOutputResult{core::ActionOutcome::kFailed,
-                           core::ActionError{std::move(code), std::move(message),
-                                             std::nullopt, std::nullopt}};
+  const auto failed = [](const std::string_view code, const core::ErrorReason reason) {
+    return SetOutputResult{core::ActionOutcome::kFailed, core::MakeError(code, reason)};
   };
   std::shared_ptr<const void> driver_pin;
   bool echo_not_scheduled = false;
   std::unique_lock lock(state_->mutex);
   const auto alias = std::find_if(state_->aliases.begin(), state_->aliases.end(),
                                   [&](const auto &row) { return row.signal_id == signal; });
-  if (alias == state_->aliases.end())
-    return failed("io_signal_unknown", "'" + signal.name + "' is not an output of this channel");
+  if (alias == state_->aliases.end()) {
+    // The signal it was asked for, as the old refusal named it.
+    link::ErrorDetailsIoSignalT arm;
+    arm.signal_name = signal.name;
+    return SetOutputResult{core::ActionOutcome::kFailed,
+                           core::MakeError("io_signal_unknown",
+                                           core::ErrorReason::signal_not_output, std::move(arm))};
+  }
   const auto &gate = state_->gates[alias->gate];
   driver_pin = gate.actual_driver_owner.lock();
   if (state_->retired || !driver_pin || !gate.accepting)
     return failed("io_output_not_submitted",
-                  "the output's I/O component is not enabled; nothing was sent");
+                  core::ErrorReason::output_component_not_enabled);
   state_->model = value;
   if (state_->model_observer) {
     try {
@@ -215,7 +219,7 @@ core::Result<void> MockBooleanOutputProvider::Pause(
       gate->terminal || generation == 0U || generation < gate->generation ||
       (generation == gate->generation && gate->accepting))
     return reject<void>("io_output_driver_generation_stale",
-                        "Mock output Disable is stale or retired");
+                        core::ErrorReason::disable_generation_stale);
   gate->generation = generation;
   gate->accepting = false;
   return core::Result<void>::Ok();
@@ -237,7 +241,7 @@ core::Result<void> MockBooleanOutputProvider::Resume(
       gate->terminal || generation == 0U || generation < gate->generation ||
       (generation == gate->generation && !gate->accepting))
     return reject<void>("io_output_driver_generation_stale",
-                        "Mock output Enable is stale or retired");
+                        core::ErrorReason::enable_generation_stale);
   gate->generation = generation;
   gate->accepting = true;
   return core::Result<void>::Ok();
@@ -254,9 +258,8 @@ core::Result<void> MockBooleanOutputProvider::ShutdownOccurrence(
                                        actual_driver_owner);
       });
   if (gate == state_->gates.end())
-    return reject<void>(
-        "io_output_provider_mismatch",
-        "Terminal fence does not name a configured output occurrence");
+    return reject<void>("io_output_provider_mismatch",
+                        core::ErrorReason::terminal_fence_occurrence_mismatch);
   gate->accepting = false;
   gate->terminal = true;
   return core::Result<void>::Ok();
@@ -279,9 +282,8 @@ core::Result<void> MockBooleanOutputProvider::RebindAliases(
     const std::vector<MockBooleanOutputAlias> &candidate_aliases,
     core::ActiveBundlePublicationGeneration publication) {
   if (!publication.nonzero())
-    return reject<void>(
-        "io_output_publication_invalid",
-        "Output alias replacement requires the actual publication");
+    return reject<void>("io_output_publication_invalid",
+                        core::ErrorReason::publication_missing);
   auto prepared = State::PrepareAliases(candidate_aliases);
   if (!prepared.ok())
     return core::Result<void>::Err(prepared.error());
@@ -294,22 +296,22 @@ core::Result<void> MockBooleanOutputProvider::RebindAliases(
     auto owner = gate.actual_driver_owner.lock();
     if (!owner)
       return reject<void>("io_output_driver_retired",
-                          "Candidate actual driver is retired");
+                          core::ErrorReason::candidate_driver_retired);
     driver_pins.push_back(std::move(owner));
   }
   std::lock_guard lock(state_->mutex);
   if (state_->retired || publication < state_->publication)
     return reject<void>("io_output_alias_rebind_stale",
-                        "Output channel or publication is retired");
+                        core::ErrorReason::channel_or_publication_retired);
   if (publication == state_->publication) {
     if (state_->Matches(table))
       return core::Result<void>::Ok();
     return reject<void>("io_output_publication_conflict",
-                        "The same publication cannot replace output aliases");
+                        core::ErrorReason::publication_alias_replacement_conflict);
   }
   if (!state_->Matches(expected_current_aliases))
     return reject<void>("io_output_alias_predecessor_mismatch",
-                        "The complete actual predecessor alias table changed");
+                        core::ErrorReason::alias_predecessor_changed);
   for (auto &gate : table.gates) {
     const auto retained = std::find_if(
         state_->gates.begin(), state_->gates.end(), [&](const auto &old) {

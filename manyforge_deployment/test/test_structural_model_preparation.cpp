@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <filesystem>
@@ -240,6 +241,19 @@ struct Fixture final {
         verified(verified_source()) {}
 };
 
+/// Run `call` and assert it refuses with one typed problem.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path,
+                   const manyforge::core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal at " << path;
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind);
+  }
+}
+
 TEST(StructuralModelPreparation,
      SealsExactBuildReceiptAgainstSourceVerifiedClosure) {
   const Fixture fixture;
@@ -264,16 +278,14 @@ TEST(StructuralModelPreparation,
 TEST(StructuralModelPreparation,
      RejectsWrongOriginalBytesAndNoncanonicalReceipt) {
   const Fixture fixture;
-  EXPECT_THROW(
-      verify_build_qualified_structural_model_preparation(
+  ExpectProblem([&] { (void)verify_build_qualified_structural_model_preparation(
           fixture.receipt, fixture.original_urdf + " ",
-          fixture.original_srdf, fixture.verified),
-      StructuralModelPreparationError);
-  EXPECT_THROW(
-      verify_build_qualified_structural_model_preparation(
+          fixture.original_srdf, fixture.verified); },
+                "preparation_receipt.original_source.urdf", core::ProblemKind::invalid_value);
+  ExpectProblem([&] { (void)verify_build_qualified_structural_model_preparation(
           fixture.receipt + "\n", fixture.original_urdf,
-          fixture.original_srdf, fixture.verified),
-      StructuralModelPreparationError);
+          fixture.original_srdf, fixture.verified); },
+                "preparation_receipt", core::ProblemKind::not_canonical);
 }
 
 TEST(StructuralModelPreparation,
@@ -286,11 +298,10 @@ TEST(StructuralModelPreparation,
   tampered.replace(offset, original.size(), "\"kind\":\"texture\"");
   tampered = resign_receipt(std::move(tampered));
 
-  EXPECT_THROW(
-      verify_build_qualified_structural_model_preparation(
+  ExpectProblem([&] { (void)verify_build_qualified_structural_model_preparation(
           tampered, fixture.original_urdf, fixture.original_srdf,
-          fixture.verified),
-      StructuralModelPreparationError);
+          fixture.verified); },
+                "preparation_receipt.resource_rewrites[0]", core::ProblemKind::stale);
 }
 
 TEST(StructuralModelPreparation,
@@ -303,11 +314,10 @@ TEST(StructuralModelPreparation,
   tampered.replace(offset, original.size(), "\"occurrence_count\":1");
   tampered = resign_receipt(std::move(tampered));
 
-  EXPECT_THROW(
-      verify_build_qualified_structural_model_preparation(
+  ExpectProblem([&] { (void)verify_build_qualified_structural_model_preparation(
           tampered, fixture.original_urdf, fixture.original_srdf,
-          fixture.verified),
-      StructuralModelPreparationError);
+          fixture.verified); },
+                "preparation_receipt.resource_rewrites[0]", core::ProblemKind::stale);
 }
 
 TEST(StructuralModelPreparation,
@@ -324,11 +334,10 @@ TEST(StructuralModelPreparation,
   tampered.replace(offset, original.size(), "\"srdf\":null");
   tampered = resign_receipt(std::move(tampered));
 
-  EXPECT_THROW(
-      verify_build_qualified_structural_model_preparation(
+  ExpectProblem([&] { (void)verify_build_qualified_structural_model_preparation(
           tampered, fixture.original_urdf, std::nullopt,
-          fixture.verified),
-      StructuralModelPreparationError);
+          fixture.verified); },
+                "preparation_receipt.original_source.srdf", core::ProblemKind::stale);
 }
 
 TEST(StructuralModelPreparation,
@@ -342,11 +351,10 @@ TEST(StructuralModelPreparation,
   tampered[digit] = tampered[digit] == '0' ? '1' : '0';
   tampered = resign_receipt(std::move(tampered));
 
-  EXPECT_THROW(
-      verify_build_qualified_structural_model_preparation(
+  ExpectProblem([&] { (void)verify_build_qualified_structural_model_preparation(
           tampered, fixture.original_urdf, fixture.original_srdf,
-          fixture.verified),
-      StructuralModelPreparationError);
+          fixture.verified); },
+                "preparation_receipt.build_digest", core::ProblemKind::invalid_value);
 }
 
 }  // namespace

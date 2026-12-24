@@ -14,16 +14,8 @@ namespace codes = core::error_codes;
 using Object = CanonicalValue::Object;
 using Array = CanonicalValue::Array;
 
-[[nodiscard]] const CanonicalValue *Get(const CanonicalValue *value, const std::string_view name) {
-  return value != nullptr && value->is_object() ? value->find_object_member(name) : nullptr;
-}
-
-[[nodiscard]] std::string Text(const CanonicalValue *value) {
-  return value != nullptr && value->is_string() ? value->as_string() : std::string();
-}
-
-[[nodiscard]] TypedError Incompatible(std::string message) {
-  return TypedError{std::string(codes::kProgramNodeAvailabilityIncompatible), std::move(message), {}, {}};
+[[nodiscard]] TypedError Incompatible(const ErrorReason reason) {
+  return TypedError::Make(codes::kProgramNodeAvailabilityIncompatible, reason);
 }
 
 /// One registry row and the engine's adapter disposition of it.
@@ -39,35 +31,38 @@ struct Row {
 
 /// The node environment's rows (`availability.implementations`), in row
 /// order (the resolver's `sorted(..., key=row)`).
-[[nodiscard]] std::variant<std::vector<Row>, TypedError> Rows(const Object &node_environment) {
-  const CanonicalValue environment(node_environment);
-  const CanonicalValue *rows = Get(Get(&environment, "availability"), "implementations");
-  if (rows == nullptr || !rows->is_array())
-    return Incompatible("the node environment carries no executable registry rows");
+[[nodiscard]] std::variant<std::vector<Row>, TypedError> Rows(const link::NodeEnvironmentProjection &node_environment) {
   std::vector<Row> result;
-  for (const auto &value : rows->as_array()) {
-    Row row{Text(Get(&value, "node_id")),          Text(Get(&value, "engine_id")),
-            Text(Get(&value, "implementation_id")), Text(Get(&value, "executable_package_id")),
-            true,                                  {}};
+  for (const link::NodeImplementationAvailability *value : *node_environment.availability()->implementations()) {
+    Row row{value->node_id()->str(),
+            value->engine_id()->str(),
+            value->implementation_id()->str(),
+            value->executable_package_id()->str(),
+            value->adapter_build_qualified(),
+            {}};
     if (row.node_id.empty() || row.engine_id.empty() || row.implementation_id.empty() ||
         row.executable_package_id.empty())
-      return Incompatible("a node environment registry row is incomplete");
-    const CanonicalValue *qualified = Get(&value, "adapter_build_qualified");
-    row.adapter_build_qualified = qualified == nullptr || !qualified->is_bool() || qualified->as_bool();
+      return Incompatible(ErrorReason::registry_row_incomplete);
     if (!row.adapter_build_qualified)
       // The deferred adapter's own reason (node_environment_projection.cpp
       // `DeferredDisposition`), beside the projection's two generic ones.
-      if (const CanonicalValue *reasons = Get(&value, "reason_codes"); reasons != nullptr && reasons->is_array())
-        for (const auto &reason : reasons->as_array())
-          if (reason.is_string() && reason.as_string() != "program_binding_unselected" &&
-              reason.as_string() != "program_runtime_owner_unavailable")
-            row.unavailable_reason = reason.as_string();
+      for (const flatbuffers::String *reason : *value->reason_codes())
+        if (reason->string_view() != "program_binding_unselected" &&
+            reason->string_view() != "program_runtime_owner_unavailable")
+          row.unavailable_reason = reason->str();
     if (!row.adapter_build_qualified && row.unavailable_reason.empty())
-      return Incompatible("node " + row.node_id + " lacks an adapter disposition reason");
+      return Incompatible(ErrorReason::disposition_reason_missing);
     result.push_back(std::move(row));
   }
   std::sort(result.begin(), result.end(), [](const Row &left, const Row &right) { return left.Key() < right.Key(); });
   return result;
+}
+
+/// The build catalog's execution facts of a registry row's node kind; null
+/// when the build does not have the kind.
+[[nodiscard]] const NodeKindExecution *ExecutionOf(const CatalogParameterRules &catalog, const std::string &node_id) {
+  const auto kind = params::KindOf(node_id);
+  return kind.has_value() ? catalog.Execution(*kind) : nullptr;
 }
 
 [[nodiscard]] Array Strings(const std::vector<std::string> &values) {
@@ -86,10 +81,13 @@ std::optional<std::string> NodeOwnerPort(const std::string_view node_id, const s
       {"assistant.scene_context", "assistant_requests"},
       {"assistant.scene_selection", "assistant_requests"},
       {"kernel.operation", "kernel_operations"},
+      {"data.exchange", "data_exchange"},
       {"kernel.reset", "kernel_controls"},
       {"kernel.stop", "kernel_controls"},
       {"kernel.cell_stop", "kernel_controls"},
       {"kernel.recovery", "kernel_controls"},
+      // Spec 410 §4.12 (OD-459): the execution host's perception elements.
+      {"perception.part_list", "perception_parts"},
       {"planning.pick_sequence", "kernel_operations"},
       {"planning.place_sequence", "kernel_operations"},
       {"simulator.control", "simulator_control"},
@@ -115,18 +113,19 @@ std::optional<std::string> NodeOwnerPort(const std::string_view node_id, const s
   return std::nullopt;
 }
 
-std::vector<std::string> NodeOwnerPorts(const Object &node_environment, const CatalogParameterRules &catalog) {
+std::vector<std::string> NodeOwnerPorts(const link::NodeEnvironmentProjection &node_environment, const CatalogParameterRules &catalog) {
   std::set<std::string> ports;
   if (auto rows = Rows(node_environment); std::holds_alternative<std::vector<Row>>(rows))
     for (const auto &row : std::get<std::vector<Row>>(rows))
-      if (const auto *execution = catalog.Execution(row.node_id))
+      if (const auto *execution = ExecutionOf(catalog, row.node_id))
         if (auto port = NodeOwnerPort(row.node_id, execution->owner_api))
           ports.insert(*port);
   return {ports.begin(), ports.end()};
 }
 
 std::variant<CanonicalValue, TypedError> ProjectNodeAvailability(
-    const Object &node_environment, const CatalogParameterRules &catalog, const std::string &program_binding_id,
+    const link::NodeEnvironmentProjection &node_environment, const CatalogParameterRules &catalog,
+    const std::string &program_binding_id,
     const std::map<std::string, AvailabilityFact, std::less<>> &owner_by_port,
     const std::vector<std::string> &required_node_ids) {
   auto read = Rows(node_environment);
@@ -137,9 +136,9 @@ std::variant<CanonicalValue, TypedError> ProjectNodeAvailability(
   std::set<std::string> ports;
   std::map<std::string, std::optional<std::string>, std::less<>> port_of;
   for (const auto &row : rows) {
-    const auto *execution = catalog.Execution(row.node_id);
+    const auto *execution = ExecutionOf(catalog, row.node_id);
     if (execution == nullptr)
-      return Incompatible("node " + row.node_id + " is not in the catalog");
+      return Incompatible(ErrorReason::node_not_in_catalog);
     node_ids.insert(row.node_id);
     auto port = NodeOwnerPort(row.node_id, execution->owner_api);
     if (port.has_value())
@@ -150,12 +149,12 @@ std::variant<CanonicalValue, TypedError> ProjectNodeAvailability(
   for (const auto &[port, fact] : owner_by_port)
     named.insert(port);
   if (named != ports)
-    return Incompatible("owner facts is not exact");
+    return Incompatible(ErrorReason::owner_facts_not_exact);
   if (!std::is_sorted(required_node_ids.begin(), required_node_ids.end()) ||
       std::adjacent_find(required_node_ids.begin(), required_node_ids.end()) != required_node_ids.end() ||
       std::any_of(required_node_ids.begin(), required_node_ids.end(),
                   [&](const std::string &id) { return id.empty() || !node_ids.contains(id); }))
-    return Incompatible("required_node_ids must be a unique canonical registry subset");
+    return Incompatible(ErrorReason::required_ids_not_canonical);
 
   Array implementations;
   std::map<std::string, std::pair<bool, std::vector<std::string>>, std::less<>> by_node;
@@ -198,13 +197,9 @@ std::variant<CanonicalValue, TypedError> ProjectNodeAvailability(
   }
   if (program_binding_id.empty())
     aggregate.insert("program_binding_unselected");
-  const CanonicalValue *digest = nullptr;
-  for (const auto &[name, value] : node_environment)
-    if (name == "environment_digest")
-      digest = &value;
   return CanonicalValue(Object{
       {"schema_version", CanonicalValue(std::string(kNodeExecutionAvailabilityApi))},
-      {"environment_digest", digest != nullptr ? *digest : CanonicalValue()},
+      {"environment_digest", CanonicalValue(node_environment.environment_digest()->str())},
       {"program_binding_id", program_binding_id.empty() ? CanonicalValue() : CanonicalValue(program_binding_id)},
       {"required_node_ids", CanonicalValue(Strings(required_node_ids))},
       {"portable_authoring_available", CanonicalValue(true)},

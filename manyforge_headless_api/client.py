@@ -15,7 +15,7 @@ import httpx
 from websockets.sync.client import ClientConnection, connect as connect_websocket
 
 from .control_protocol import CONTROL_RECEIVED_MONOTONIC_NS_HEADER
-from .identity import format_request_key, http_request_key
+from .identity import HISTORY_EVENT_ID_PATTERN, format_request_key, http_request_key
 from .internal_http import INTERNAL_HTTP_CLIENT_LIMITS
 from .native import (
     MAX_ASSISTANT_MODE_CONTEXT_RESPONSE_BYTES,
@@ -46,6 +46,9 @@ MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024
 # Composer MCP adapter) marks its requests with.
 REQUEST_ID_HEADER = "X-Request-ID"
 TRANSPORT_HEADER = "X-ManyForge-Transport"
+# The client's network address as the outermost edge saw it (the browser or
+# MCP client peer), which an in-process caller forwards.
+CLIENT_ADDRESS_HEADER = "X-ManyForge-Client-Address"
 # Headers every request of this context carries (Composer sets them for the
 # request it serves). Starlette copies the context into a sync route's
 # worker thread; background threads and executor lanes start without it.
@@ -95,6 +98,10 @@ class HeadlessClientError(RuntimeError):
         details: Mapping[str, Any] | None = None,
         response: Mapping[str, Any] | None = None,
         producer: str = "headless_api",
+        reason: str | None = None,
+        cause: Mapping[str, Any] | None = None,
+        external_text: Mapping[str, Any] | None = None,
+        reference: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -103,6 +110,11 @@ class HeadlessClientError(RuntimeError):
         self.response = dict(response) if response is not None else None
         # The owner that produced the refusal, as the headless API reported it.
         self.producer = producer
+        # The typed error's other members (C18, C19), as the owner sent them.
+        self.reason = reason
+        self.cause = None if cause is None else deepcopy(dict(cause))
+        self.external_text = None if external_text is None else deepcopy(dict(external_text))
+        self.reference = None if reference is None else deepcopy(dict(reference))
 
 
 class HeadlessExecutionObservationStream:
@@ -274,7 +286,10 @@ class HeadlessHttpClient:
         if not isinstance(carrier, dict):
             carrier = {}
         code = carrier.get("code")
-        message = carrier.get("message")
+        # A typed refusal without a text is named by its code: its text is the
+        # catalogue's, at the presentation. Only an untyped answer is named by
+        # its HTTP status.
+        message = carrier.get("message") or code
         details = carrier.get("details")
         producer = carrier.get("producer")
         normalized_details = dict(details) if isinstance(details, dict) else {}
@@ -289,6 +304,13 @@ class HeadlessHttpClient:
             details=normalized_details,
             response=value,
             producer=producer if isinstance(producer, str) and producer else "headless_api",
+            reason=carrier.get("reason") if isinstance(carrier.get("reason"), str) else None,
+            cause=carrier.get("cause") if isinstance(carrier.get("cause"), dict) else None,
+            external_text=(
+                carrier.get("external_text")
+                if isinstance(carrier.get("external_text"), dict) else None
+            ),
+            reference=carrier.get("reference") if isinstance(carrier.get("reference"), dict) else None,
         )
 
     @staticmethod
@@ -735,6 +757,18 @@ class HeadlessHttpClient:
     def io_signals(self) -> list[Any]:
         return self.request_array("/api/io")
 
+    def global_rules(self) -> dict[str, Any]:
+        return self.request("GET", "/api/execution/global-rules")
+
+    def operation_progress(self) -> dict[str, Any]:
+        return self.request("GET", "/api/execution/operation-progress")
+
+    def versions(self) -> dict[str, Any]:
+        return self.request("GET", "/api/versions")
+
+    def error_catalog(self) -> dict[str, Any]:
+        return self.request("GET", "/api/error-catalog")
+
     def set_io_output(self, signal_id: str, value: bool | float) -> dict[str, Any]:
         # `signal_id` is `<component_id>/<signal_name>`.
         component_id, _, signal_name = signal_id.partition("/")
@@ -774,6 +808,9 @@ class HeadlessHttpClient:
 
     def source_model_context(self) -> dict[str, Any]:
         return self.request("GET", "/api/source-model-context")
+
+    def site_settings(self) -> dict[str, Any]:
+        return self.request("GET", "/api/site-settings")
 
     def program_applied(self) -> dict[str, Any]:
         projection = self.request("GET", "/api/program/applied")
@@ -1198,9 +1235,16 @@ class HeadlessHttpClient:
         """Read one bound boolean signal (`query_target` kind `io_signal`)."""
         return self.request("POST", "/api/execution/io-signals/read", body=body)
 
+    def read_frame_pose(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        return self.request("POST", "/api/execution/frame-pose", body=body)
+
     def set_mock_io_input(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Set one installed Mock input; never a hardware command."""
         return self.request("POST", "/api/execution/io-signals/mock-input", body=body)
+
+    def mark_signal_recording(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """One operator mark: a signal recording follows."""
+        return self.request("POST", "/api/execution/signal-recordings/marks", body=body)
 
     def control_projection(self) -> dict[str, Any]:
         """Read the public transport-neutral execution-control projection."""
@@ -1431,20 +1475,35 @@ class HeadlessHttpClient:
             raise ValueError("history sequence must be a positive safe integer")
         return self.request("GET", f"/api/execution/history/{sequence}")
 
+    def history_event(self, event_id: str) -> dict[str, Any]:
+        if re.fullmatch(HISTORY_EVENT_ID_PATTERN, event_id) is None:
+            raise ValueError("history event id must be event-<32 hex>")
+        return self.request("GET", f"/api/execution/history/events/{event_id}")
+
     def historian_health(self) -> dict[str, Any]:
         return self.request("GET", "/api/execution/history/health")
-
-    def record_apply_outcome(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        """One Load/New/Apply/Revert terminal into History."""
-        return self.request(
-            "POST", "/api/execution/history/apply-outcomes", body=body
-        )
 
     def record_program_reset_outcome(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """One Program Reset terminal into History (OD-305)."""
         return self.request(
             "POST", "/api/execution/history/program-reset-outcomes", body=body
         )
+
+    def record_command_outcome(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """How one command Composer ran itself ended, into History."""
+        return self.request("POST", "/api/execution/history/command-outcomes", body=body)
+
+    def record_request_rejections(
+        self, *, source: str | None, window_start_ns: int, window_end_ns: int, count: int,
+        first_rejection: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """One client's requests Composer refused in one closed window, into
+        History (``EdgeRejectionWindows``' port)."""
+        return self.request("POST", "/api/execution/history/request-rejections", body={
+            "source": source, "window_start_ns": str(window_start_ns),
+            "window_end_ns": str(window_end_ns), "count": count,
+            "first_rejection": dict(first_rejection),
+        })
 
     def close(self) -> None:
         if self._owns_client:

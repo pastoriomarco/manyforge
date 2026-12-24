@@ -4,7 +4,7 @@ const DEFAULT_NODE_WIDTH = 180;
 const DEFAULT_NODE_HEIGHT = 64;
 const PRIMARY_GAP: Record<LayoutDirection, number> = {
   vertical: 72,
-  horizontal: 88,
+  horizontal: 30,
 };
 const DEPTH_GAP: Record<LayoutDirection, number> = {
   vertical: 84,

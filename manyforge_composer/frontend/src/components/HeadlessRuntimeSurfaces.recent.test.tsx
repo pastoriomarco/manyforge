@@ -21,6 +21,7 @@ it('lists the recent notices newest first; see History opens History filtered by
   const { host, find, all } = reactPropsHost();
   const list = vi.spyOn(api.history, 'list').mockResolvedValue({
     events: [], retention: null, truncated: false, nextBeforeSequence: null,
+    nextAfterSequence: null, gap: null, oldestKeptSequence: null,
     timeWindow: { startUtcNs: null, endUtcNs: null },
   } as unknown as Awaited<ReturnType<typeof api.history.list>>);
   vi.spyOn(api.history, 'discovery').mockResolvedValue({ kind: 'application_start_id', values: [] } as never);
@@ -51,5 +52,38 @@ it('lists the recent notices newest first; see History opens History filtered by
   await act(async () => { links[0].onClick!(); });
   expect(list).toHaveBeenCalledWith(
     expect.objectContaining({ programRunId: 3, applicationStartId: '3f9a0000000000a1' }), expect.anything());
+  await act(() => root.unmount());
+});
+
+it('appends after the shown sequence through empty scans and reports a retention gap', async () => {
+  const { host, find, all } = reactPropsHost();
+  const applicationStartId = '3f9a0000000000a1';
+  const page = (sequences: number[], next: number | null, expired = false) => ({
+    events: sequences.map(sequence => ({
+      sequence, applicationStartId,
+      event: { eventType: 'operation_completed', eventId: String(sequence),
+        component: 'runtime', conditionId: null, conditionSeverity: 'INFO' },
+    })),
+    retention: null, truncated: next !== null, nextBeforeSequence: null, nextAfterSequence: next,
+    oldestKeptSequence: expired ? 5 : 1, gap: expired ? 'history_cursor_expired' : null,
+    timeWindow: { startUtcNs: null, endUtcNs: null },
+  } as unknown as Awaited<ReturnType<typeof api.history.list>>);
+  const list = vi.spyOn(api.history, 'list')
+    .mockResolvedValueOnce(page([2], null))
+    .mockResolvedValueOnce(page([], 7, true))
+    .mockResolvedValueOnce(page([9, 12], null));
+  vi.spyOn(api.history, 'discovery').mockResolvedValue({ kind: 'application_start_id', values: [] } as never);
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(host as unknown as Element);
+  await act(() => root.render(<HeadlessRuntimeSurfacesView enabled expanded
+    historyMark={{ applicationStartId, lastSequence: 12 }}
+    headlessState={{ snapshot: {
+      applicationStartId, alarms: { alarms: [], generation: 1 }, programCycle: { programRunId: null },
+    }, error: null, reconnect: () => undefined } as never} />));
+  await act(async () => { find(props => props.children === 'History').onClick!(); });
+  await act(async () => { find(props => props['aria-label'] === 'Follow').onChange!({ target: { checked: true } }); });
+  expect(list.mock.calls.map(([query]) => query?.afterSequence)).toEqual([undefined, 2, 7]);
+  expect(all(props => String(props.className).startsWith('history-event severity-'))).toHaveLength(3);
+  expect(find(props => text(props).includes('oldest retained sequence is 5'))).toBeDefined();
   await act(() => root.unmount());
 });

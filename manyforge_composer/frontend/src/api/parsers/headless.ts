@@ -36,6 +36,7 @@ import { parseAuthoringWorkspaceContainment, parseAuthoringWorkspaceIdentity } f
 import { parseProgramCycleStatus } from './programRuntime';
 import { parseApplyCommands } from './commandRows';
 import { parseExecutionControlStatus } from './execution';
+import { parseTypedError } from './components';
 
 function parseHeadlessSourceSection(
   value: unknown,
@@ -64,6 +65,17 @@ function parseHeadlessSourceSection(
   };
 }
 
+/** Why the confirmed Apply's initial Scene is not loaded: its state and typed error. */
+export function parseInitialSceneFailure(
+  value: unknown,
+  path: string,
+): NonNullable<HeadlessRuntimeSnapshot['initialSceneFailure']> {
+  const failure = objectAt(value, path);
+  const state = stringAt(failure.state, `${path}.state`);
+  if (state !== 'failed' && state !== 'unknown') return fail(`${path}.state`, 'failed or unknown');
+  return { state, reason: parseTypedError(failure.reason, `${path}.reason`) };
+}
+
 export function parseHeadlessRuntimeSnapshot(
   value: unknown,
 ): HeadlessRuntimeSnapshot {
@@ -76,15 +88,10 @@ export function parseHeadlessRuntimeSnapshot(
     );
   }
   const sections = objectAt(record.sections, 'runtime.sections');
-  const reason = (value: unknown, path: string) => {
-    const row = objectAt(value, path);
-    return { code: stringAt(row.code, `${path}.code`), message: stringAt(row.message, `${path}.message`) };
-  };
-  const failure = record.initial_scene_failure == null ? null : objectAt(record.initial_scene_failure, 'runtime.initial_scene_failure');
-  const failureState = failure === null ? null : stringAt(failure.state, 'runtime.initial_scene_failure.state');
-  if (failureState !== null && failureState !== 'failed' && failureState !== 'unknown') return fail('runtime.initial_scene_failure.state', 'failed or unknown');
   return {
-    initialSceneFailure: failure === null ? null : { state: failureState as 'failed' | 'unknown', reason: reason(failure.reason, 'runtime.initial_scene_failure.reason') },
+    initialSceneFailure: record.initial_scene_failure == null
+      ? null
+      : parseInitialSceneFailure(record.initial_scene_failure, 'runtime.initial_scene_failure'),
     schemaVersion,
     activeConfiguration: parseActiveConfigurationPair(
       record.active_retained_bundle_id,
@@ -319,7 +326,7 @@ export function parseComponentOverviewProjection(
 ): ComponentOverviewProjection {
   const record = objectAt(value, path);
   exactKeysAt(record, [
-    'schema_version', 'overview_revision', 'readiness', 'summary_label',
+    'schema_version', 'overview_revision', 'readiness', 'summary_code', 'summary_label',
     'profile_label', 'authority_label', 'user_message', 'capabilities',
     'components', 'maintenance_operation', 'basis',
   ], path);
@@ -423,10 +430,9 @@ export function parseComponentOverviewProjection(
     schemaVersion,
     overviewRevision: digestAt(record.overview_revision, `${path}.overview_revision`),
     readiness: readiness as ComponentOverviewProjection['readiness'],
-    summaryLabel: stringAt(record.summary_label, `${path}.summary_label`),
+    summaryCode: stringAt(record.summary_code, `${path}.summary_code`),
     profileLabel: stringAt(record.profile_label, `${path}.profile_label`),
     authorityLabel: stringAt(record.authority_label, `${path}.authority_label`),
-    userMessage: stringAt(record.user_message, `${path}.user_message`),
     capabilities: stringArrayAt(record.capabilities, `${path}.capabilities`),
     components,
     maintenanceOperation,

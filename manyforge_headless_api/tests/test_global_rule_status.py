@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from manyforge_headless_api.error_render import render_error, typed_error
 from manyforge_headless_api.global_rule_status import (
     GlobalRuleStatusModel,
     InterruptStateWireError,
@@ -149,14 +150,16 @@ def test_notify_and_stop_rules_follow_the_baseline_alike() -> None:
     catalog = _catalog(["door", "light"])
     model.observe(catalog, _ready({"door": "tripped", "light": "inactive"}))
     assert _states(model) == {"door": "tripped", "light": "inactive"}
-    reason = {
-        "code": "motion_interrupt_arm_failed",
-        "message": "Notify rule input is unavailable",
-        "details": {"reason": "io_rule_source_unavailable", "source": "door"},
-    }
+    # The host's typed error; the row renders its message from the catalog.
+    reason = {"code": "motion_interrupt_arm_failed", "reason": "io_rule_source_unavailable",
+              "details": {}, "producer": "execution_host"}
     model.observe(catalog, _ready({"door": "unknown", "light": "clear"}, unavailable_reasons={"door": reason}))
     assert model.rows() == [
-        {"rule_id": "door", "state": "unknown", "keys": [], "unavailable_reason": reason},
+        {"rule_id": "door", "state": "unknown", "keys": [], "unavailable_reason": {
+            "code": "motion_interrupt_arm_failed",
+            "message": render_error(typed_error(reason)),
+            "details": {},
+        }},
         {"rule_id": "light", "state": "clear", "keys": []},
     ]
     # A fresh reading removes the reason.

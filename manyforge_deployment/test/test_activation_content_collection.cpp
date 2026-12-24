@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -48,6 +49,7 @@ using manyforge::deployment::RetainedModelMapQuery;
 using manyforge::deployment::ProgramBindingContract;
 using manyforge::deployment::RetainedBundle;
 using manyforge::deployment::sha256_digest;
+using manyforge::deployment::trim_prepared_activations;
 using manyforge::deployment::verify_program_binding_contract;
 using manyforge::deployment::test::make_program_root;
 using manyforge::deployment::test::materialize_lite6_composer_assistant_retained_consumer_fixture;
@@ -432,6 +434,47 @@ TEST(ActivationContentCollectionTest, APreparationInProgressDefersCollection) {
   EXPECT_EQ(collect_unreferenced_activation_content(root, active(*bundle))
                 .removed_entries,
             1U);
+}
+
+TEST(ActivationContentCollectionTest,
+     PreparedActivationTrimKeepsTheHeldTheAppliedAndTheNewest) {
+  // OD-507 (P2): the trim keeps what the Manager's receipts and the applied
+  // Deployment name, and the newest value (a preparation not yet previewed);
+  // everything else goes. Many held values all stay (no count bound).
+  ScopedRoot scoped;
+  const auto &root = scoped.path();
+  const auto path_of = [&](const std::string_view name) {
+    return root / "prepared-activations" / (hex(sha256_digest(name)) + ".json");
+  };
+  std::vector<std::string> names;
+  for (std::size_t index = 0U; index < 12U; ++index) {
+    names.push_back("prepared-" + std::to_string(index));
+    write_prepared(root, names.back(), "{}");
+    // Written in this order; the last one is the newest.
+    fs::last_write_time(path_of(names.back()),
+                        fs::file_time_type::clock::now() +
+                            std::chrono::seconds(static_cast<int>(index)));
+  }
+  std::vector<ContentDigest> keep;
+  for (std::size_t index = 0U; index < 10U; ++index)
+    if (index != 3U && index != 6U)
+      keep.emplace_back(sha256_digest(names[index]));  // held receipts
+  {
+    // A preparation writing defers the trim; nothing is removed.
+    const ActivationContentWriterLock writing(root);
+    EXPECT_FALSE(trim_prepared_activations(root, keep));
+    for (const auto &name : names)
+      EXPECT_TRUE(fs::exists(path_of(name))) << name;
+  }
+  EXPECT_TRUE(trim_prepared_activations(root, keep));
+  for (std::size_t index = 0U; index < names.size(); ++index)
+    EXPECT_EQ(fs::exists(path_of(names[index])),
+              index != 3U && index != 6U && index != 10U)
+        << names[index];
+  // With nothing held, only the newest stays.
+  EXPECT_TRUE(trim_prepared_activations(root, {}));
+  for (std::size_t index = 0U; index < names.size(); ++index)
+    EXPECT_EQ(fs::exists(path_of(names[index])), index == 11U) << names[index];
 }
 
 TEST(ActivationContentCollectionTest, NamedSceneMeshDigestsStayLive) {

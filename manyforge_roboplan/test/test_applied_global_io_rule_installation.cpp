@@ -138,7 +138,7 @@ protected:
     const auto configured =
         d::ResolveRetainedIoSignalCatalog(bundle->value().cell_graph);
     if (!configured.ok())
-      throw std::logic_error(configured.error().message);
+      throw std::logic_error(configured.error().code);
     std::vector<c::IoSignalDescriptorDTO> descriptors;
     std::set<c::InterruptSourceId> synthetic;
     for (const auto &row : configured.value()) {
@@ -149,9 +149,9 @@ protected:
     auto created = c::IoSignalSubsystem::Create(
         {19U, std::move(descriptors),
          std::vector<c::InterruptSourceId>(synthetic.begin(), synthetic.end())},
-        {16U, 32U, 8U, 8U, 256U, 1024U}, clock);
+        {16U, 32U, 8U, 8U, 256U}, clock);
     if (!created.ok())
-      throw std::logic_error(created.error().message);
+      throw std::logic_error(created.error().code);
     return std::shared_ptr<c::IoSignalSubsystem>(std::move(created.value()));
   }
 
@@ -168,14 +168,14 @@ TEST_F(AppliedGlobalIoRuleInstallationTest,
   Build(false);
   const auto empty =
       CompileGlobalIoRuleCatalog(Context(), *bundle, nullptr, nullptr, {});
-  ASSERT_TRUE(empty.ok()) << empty.error().message;
+  ASSERT_TRUE(empty.ok()) << empty.error().code;
   EXPECT_EQ(empty.value().catalog, nullptr);
   EXPECT_EQ(empty.value().waiting_for_program, nullptr);
   // A declared but unreferenced ordinary key does not invent BB demand.
   BindProgram();
   const auto with_program = CompileGlobalIoRuleCatalog(
       Context(), *bundle, program.get(), binding.get(), {});
-  ASSERT_TRUE(with_program.ok()) << with_program.error().message;
+  ASSERT_TRUE(with_program.ok()) << with_program.error().code;
   EXPECT_EQ(with_program.value().catalog, nullptr);
   EXPECT_EQ(with_program.value().waiting_for_program, nullptr);
 }
@@ -189,18 +189,17 @@ TEST_F(AppliedGlobalIoRuleInstallationTest,
   binding = fixture.binding;
   const auto conditions =
       d::compile_program_io_conditions(*program, *binding, *bundle);
-  ASSERT_TRUE(conditions.ok()) << conditions.error().message;
+  ASSERT_TRUE(conditions.ok()) << conditions.error().code;
   ASSERT_EQ(conditions.value().referenced_program_blackboard_keys.size(), 1U);
   EXPECT_EQ(conditions.value().referenced_program_blackboard_keys.front().name,
             "ready");
   const auto absent = CompileGlobalIoRuleCatalog(
       Context(), *bundle, program.get(), binding.get(), {});
   ASSERT_FALSE(absent.ok());
-  EXPECT_EQ(absent.error().details.at("reason"),
-            "io_global_rule_service_missing");
+  EXPECT_TRUE(core::HasReason(absent.error(), core::ErrorReason::io_global_rule_service_missing));
   const auto compiled = CompileGlobalIoRuleCatalog(
       Context(), *bundle, program.get(), binding.get(), Service());
-  ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+  ASSERT_TRUE(compiled.ok()) << compiled.error().code;
   ASSERT_NE(compiled.value().catalog, nullptr);
   EXPECT_EQ(compiled.value().waiting_for_program, nullptr);
   EXPECT_TRUE(compiled.value().catalog->rules.empty());
@@ -239,7 +238,7 @@ TEST_F(AppliedGlobalIoRuleInstallationTest,
            {{control.provider_instance_id, control.provider_runtime_unit_id,
              c::RuntimeEpoch("capture.fixture." +
                              control.provider_runtime_unit_id.value())}}}));
-  ASSERT_TRUE(prototype.ok()) << prototype.error().message;
+  ASSERT_TRUE(prototype.ok()) << prototype.error().code;
   ProductBackedRuntimeParticipantResolver resolver(
       fixture.package_root, fixture.bundle, fixture.model_map,
       {prototype.value()}, {}, fixture.program_artifact_root);
@@ -249,7 +248,7 @@ TEST_F(AppliedGlobalIoRuleInstallationTest,
       identity.program_revision, identity.program_binding_id,
       identity.retained_bundle_id, identity.graph_revision, {}};
   const auto captured = resolver.ResolveProgramCapture(request);
-  ASSERT_TRUE(captured.ok()) << captured.error().message;
+  ASSERT_TRUE(captured.ok()) << captured.error().code;
   ASSERT_NE(captured.value().table, nullptr);
   ASSERT_NE(captured.value().binding, nullptr);
   EXPECT_EQ(*captured.value().table, fixture.program->execution_table());
@@ -288,7 +287,7 @@ TEST_F(AppliedGlobalIoRuleInstallationTest,
   EXPECT_EQ(missing.value().availability, c::IoSignalAvailability::kMissing);
   const auto compiled = CompileGlobalIoRuleCatalog(
       Context(), *bundle, program.get(), binding.get(), service);
-  ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+  ASSERT_TRUE(compiled.ok()) << compiled.error().code;
   ASSERT_NE(compiled.value().catalog, nullptr);
   EXPECT_EQ(compiled.value().waiting_for_program, nullptr);
   const auto &catalog = *compiled.value().catalog;
@@ -323,20 +322,17 @@ TEST_F(AppliedGlobalIoRuleInstallationTest,
   const auto absent = CompileGlobalIoRuleCatalog(
       Context(), *bundle, program.get(), binding.get(), {});
   ASSERT_FALSE(absent.ok());
-  EXPECT_EQ(absent.error().details.at("reason"),
-            "io_global_rule_service_missing");
+  EXPECT_TRUE(core::HasReason(absent.error(), core::ErrorReason::io_global_rule_service_missing));
   const auto no_service_waiting =
       CompileGlobalIoRuleCatalog(Context(), *bundle, nullptr, nullptr, {});
   ASSERT_FALSE(no_service_waiting.ok());
-  EXPECT_EQ(no_service_waiting.error().details.at("reason"),
-            "io_global_rule_service_missing");
+  EXPECT_TRUE(core::HasReason(no_service_waiting.error(), core::ErrorReason::io_global_rule_service_missing));
   auto context = Context();
   context.graph_revision = c::GraphRevision("foreign.graph");
   const auto wrong_product = CompileGlobalIoRuleCatalog(
       context, *bundle, program.get(), binding.get(), service);
   ASSERT_FALSE(wrong_product.ok());
-  EXPECT_EQ(wrong_product.error().details.at("reason"),
-            "io_global_rule_candidate_context_mismatch");
+  EXPECT_TRUE(core::HasReason(wrong_product.error(), core::ErrorReason::io_global_rule_candidate_context_mismatch));
   EXPECT_FALSE(CompileGlobalIoRuleCatalog(Context(), *bundle, program.get(),
                                           nullptr, service)
                    .ok());
@@ -347,7 +343,7 @@ TEST_F(AppliedGlobalIoRuleInstallationTest,
   // independently authored signal-only sibling remains a checked rule.
   const auto waiting =
       CompileGlobalIoRuleCatalog(Context(), *bundle, nullptr, nullptr, service);
-  ASSERT_TRUE(waiting.ok()) << waiting.error().message;
+  ASSERT_TRUE(waiting.ok()) << waiting.error().code;
   ASSERT_NE(waiting.value().catalog, nullptr);
   EXPECT_EQ(waiting.value().waiting_for_program, nullptr);
   const auto &rules = waiting.value().catalog->rules;
@@ -376,7 +372,7 @@ TEST_F(AppliedGlobalIoRuleInstallationTest,
   ASSERT_TRUE(signals.value().empty());
   const auto compiled =
       CompileGlobalIoRuleCatalog(Context(), *bundle, nullptr, nullptr, {});
-  ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+  ASSERT_TRUE(compiled.ok()) << compiled.error().code;
   EXPECT_EQ(compiled.value().catalog, nullptr);
   ASSERT_NE(compiled.value().waiting_for_program, nullptr);
   const auto &waiting = *compiled.value().waiting_for_program;
@@ -396,21 +392,20 @@ TEST_F(AppliedGlobalIoRuleInstallationTest,
   BuildPureKeyRules();
   const auto before =
       CompileGlobalIoRuleCatalog(Context(), *bundle, nullptr, nullptr, {});
-  ASSERT_TRUE(before.ok()) << before.error().message;
+  ASSERT_TRUE(before.ok()) << before.error().code;
   const auto waiting = before.value().waiting_for_program;
   ASSERT_NE(waiting, nullptr);
   BindProgram();
   const auto absent = CompileGlobalIoRuleCatalog(
       Context(), *bundle, program.get(), binding.get(), {});
   ASSERT_FALSE(absent.ok());
-  EXPECT_EQ(absent.error().details.at("reason"),
-            "io_global_rule_service_missing");
+  EXPECT_TRUE(core::HasReason(absent.error(), core::ErrorReason::io_global_rule_service_missing));
   const auto service = Service();
   const auto actual = service->RuleServiceConfiguration();
   ASSERT_TRUE(actual.ok());
   const auto after = CompileGlobalIoRuleCatalog(
       Context(), *bundle, program.get(), binding.get(), service);
-  ASSERT_TRUE(after.ok()) << after.error().message;
+  ASSERT_TRUE(after.ok()) << after.error().code;
   ASSERT_NE(after.value().catalog, nullptr);
   EXPECT_EQ(after.value().waiting_for_program, nullptr);
   EXPECT_EQ(after.value().catalog->context.catalog_generation,
@@ -477,7 +472,7 @@ ProgramTcpResolution ResolveMaintainedProgram(const std::filesystem::path &root,
       {*target.desired_route(), c::ActiveControlConfigurationId("tcp.fixture.configuration"),
        c::ActiveControlConfigurationGeneration(1U), std::move(epochs), std::move(provider_epochs)},
       supporting));
-  if (!physical.ok()) throw std::logic_error(physical.error().message);
+  if (!physical.ok()) throw std::logic_error(physical.error().code);
   return {std::move(fixture), std::move(physical.value())};
 }
 
@@ -534,7 +529,7 @@ void ExpectToolTcpResolves(const std::filesystem::path &root, std::string_view t
   if (default_of_tool) selectors.push_back(*default_of_tool);
   for (const auto &selector : selectors) {
     const auto resolved = resolver.Resolve(JointMove(resolution.physical, selector), 0U, robot_tcps);
-    ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+    ASSERT_TRUE(resolved.ok()) << resolved.error().code;
     const auto &endpoint = resolved.value().value().motion_endpoint;
     ASSERT_TRUE(endpoint);
     EXPECT_EQ(endpoint->target, tool->entry.target);

@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Intel RealSense D405 for ManyForge (spec 100 §6.9). Geometry and frames from
+  realsense-ros 4.59.2 realsense2_description/urdf/_d405.urdf.xacro (Apache-2.0,
+  nominal extrinsics), without its mesh: the body is the xacro's collision box.
+  Link names are the driver's own (camera_name `camera`), so the image headers
+  name the frames ManyForge publishes; a component's frame_prefix is passed to
+  the driver as its tf_prefix. The root, camera_bottom_screw_frame (the 1/4"
+  mounting screw), is the mount: the attachment pose (designed offset or the
+  hand-eye result) places it.
+-->
+<robot name="realsense_d405">
+  <link name="camera_bottom_screw_frame"/>
+  <joint name="camera_link_joint" type="fixed">
+    <parent link="camera_bottom_screw_frame"/>
+    <child link="camera_link"/>
+    <origin xyz="0.01085 0.009 0.021" rpy="0 0 0"/>
+  </joint>
+  <link name="camera_link">
+    <visual>
+      <origin xyz="-0.0078 -0.009 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.023 0.042 0.042"/>
+      </geometry>
+    </visual>
+    <collision>
+      <origin xyz="-0.0078 -0.009 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.023 0.042 0.042"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="camera_depth_joint" type="fixed">
+    <parent link="camera_link"/>
+    <child link="camera_depth_frame"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+  <link name="camera_depth_frame"/>
+  <joint name="camera_depth_optical_joint" type="fixed">
+    <parent link="camera_depth_frame"/>
+    <child link="camera_depth_optical_frame"/>
+    <origin xyz="0 0 0" rpy="-1.5707963267948966 0 -1.5707963267948966"/>
+  </joint>
+  <link name="camera_depth_optical_frame"/>
+  <!-- The D405 takes colour from its depth module: the colour frame is the
+       depth frame (depth-to-colour offset 0 in the xacro). -->
+  <joint name="camera_color_joint" type="fixed">
+    <parent link="camera_link"/>
+    <child link="camera_color_frame"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+  <link name="camera_color_frame"/>
+  <joint name="camera_color_optical_joint" type="fixed">
+    <parent link="camera_color_frame"/>
+    <child link="camera_color_optical_frame"/>
+    <origin xyz="0 0 0" rpy="-1.5707963267948966 0 -1.5707963267948966"/>
+  </joint>
+  <link name="camera_color_optical_frame"/>
+</robot>

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <stop_token>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <manyforge_core/kernel_cell_admission_owner.hpp>
 #include <manyforge_core/ports/iaddressed_motion_preview.hpp>
 #include <manyforge_core/ports/iaddressed_operation_owner.hpp>
+#include <manyforge_core/ports/iexecution_port.hpp>
 #include <manyforge_core/ports/icontrol_domain_execution_port.hpp>
 #include <manyforge_core/ports/ioperation_journal.hpp>
 #include <manyforge_core/ports/iplanning_pool.hpp>
@@ -38,6 +40,7 @@
 #include <manyforge_core/types/program_blackboard_context.hpp>
 #include <manyforge_core/types/program_execution_control.hpp>
 #include <manyforge_core/types/program_io.hpp>
+#include <manyforge_core/types/program_io_condition.hpp>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -89,6 +92,10 @@ struct SetTcpStep final {
   std::function<Result<void>(const TcpEntryReferenceDTO& entry, bool robot_control)> apply;
 };
 
+enum class SpeculativePreparationInvalidation { kStopped, kExecutingMotionFailed };
+struct SpeculativeMotionSlot;
+/// kValueChanged (OD-651): a confirm item missed at B's send.
+enum class BlendDisposition { kWaiting, kCommitted, kRejected, kMissed, kDisarmed, kStopped, kValueChanged };
 struct RuntimeParticipantExecutionRegistration final {
   RuntimeParticipantBinding binding;
 
@@ -164,6 +171,7 @@ struct RuntimeParticipantExecutionRegistration final {
   std::optional<PreviewTcpCapture> preview_tcp_capture{};
   // Kernel-assigned event subscription identity; never supplied as authority by a resolver.
   std::uint64_t engine_subscription_id{};
+  std::shared_ptr<SpeculativeMotionSlot> speculation{};
 };
 
 /// The third argument is the held run's resolution context when the operation
@@ -183,7 +191,7 @@ using RuntimeParticipantAdmissionResolver =
 /// This fact grants no Stop, recovery or physical-effect authority.
 struct OperationJournalWriteFaultDTO final {
   std::string write_kind;
-  /// Bounded code/message only; arbitrary backend details are not retained.
+  /// The write's typed error.
   ErrorDTO error;
   std::optional<OperationNumber> operation_id{};
   std::optional<OperationRevision> operation_revision{};
@@ -210,9 +218,13 @@ struct KernelInternalFaultDTO final {
   std::string reason_code;
   /// Contained throws after the first one; they request no further Halt.
   std::uint64_t later_count{};
+  /// The first cause whole; its code is `reason_code`.
+  ErrorDTO error{};
 
   friend bool operator==(const KernelInternalFaultDTO&, const KernelInternalFaultDTO&) = default;
 };
+
+struct OperationRecoveryProjectionDTO;
 
 /// Atomic read-only projection of one retained operation. `resident` is the
 /// exact Kernel-owned distinction between the active set and retained history;
@@ -225,6 +237,9 @@ struct OperationReadProjectionDTO final {
   bool resident{};
   std::optional<OperationControlAcceptedDTO> last_control{};
   bool control_pending{};
+  /// The assessment at retirement, for the last operation fact only. It
+  /// confers no authority to recover the historical operation.
+  std::shared_ptr<const OperationRecoveryProjectionDTO> retirement_recovery{};
 
   friend bool operator==(const OperationReadProjectionDTO&,
                          const OperationReadProjectionDTO&) = default;
@@ -245,21 +260,18 @@ struct OperationTableRuntimeMonitorStopDTO final {
 /// entry carries its alarm facts only when every identity string is at most
 /// `kOperationTableMaximumIdentityBytes` and it has at most
 /// `kOperationTableMaximumParticipants` participants (else `complete` is
-/// false). The first participant's error message is cut at
-/// `kOperationTableMaximumMessageBytes` (the whole text stays in History).
+/// false). The first participant's error is shown by its code and reason
+/// (OD-511 (a)); the whole error stays in the participant's terminal error.
 inline constexpr std::size_t kOperationTableMaximumEntries = 32U;
 inline constexpr std::size_t kOperationTableMaximumIdentityBytes = 128U;
 inline constexpr std::size_t kOperationTableMaximumParticipants = 64U;
-inline constexpr std::size_t kOperationTableMaximumMessageBytes = 256U;
 /// The alarm subject's resource bound (`kMaximumOperatorAlarmSubjectResources`).
 inline constexpr std::size_t kOperationTableMaximumSubjectResources = 16U;
 
 /// The first participant's terminal error as an alarm shows it.
 struct OperationTableErrorDTO final {
   std::string code;
-  std::optional<std::string> reason;  // `details.reason`
-  std::string message;                // cut at kOperationTableMaximumMessageBytes
-  bool message_truncated{};
+  std::optional<ErrorReason> reason;
 };
 
 /// How a participant's terminal fact's error relates to its terminal error.
@@ -277,7 +289,7 @@ struct OperationTableParticipantDTO final {
   OperationStateKind state{};
   bool execution_scope{};
   bool terminal_error{};
-  std::optional<std::string> terminal_error_reason;  // `details.reason`
+  std::optional<ErrorReason> terminal_error_reason;
   std::optional<OperationTableTerminalFactDTO> terminal_fact;
 };
 
@@ -491,6 +503,39 @@ struct RevisionRequestKeySlot final {
   std::uint64_t detail{};
 };
 
+/// OD-594: the L1 writer expands the exact captured selection, even after
+/// the run has retired. Copy the mask into the queued answer's own storage.
+struct ProgramSelectionSnapshot final {
+  std::shared_ptr<const ProgramRunExecutionCaptureDTO> capture;
+  std::optional<std::uint64_t> hold_revision;
+  bool all{};
+  std::span<const std::uint8_t> groups{};
+  /// The writer sizes bits to ceil(nodes / 64) and reserves nodes indices.
+  void expand(std::span<std::uint64_t> bits, std::vector<std::uint32_t>& indices) const;
+};
+
+/// One persistent reply per selection reader. Prepare before serving with
+/// the same identity limit as the I/O rule catalog and reserve accepted.stop
+/// as for every other Stop. The reader owns its snapshot until its next use.
+struct UrgentProgramSelection final {
+  enum class Reader : std::size_t { kUrgent, kOrdinary };
+  ProgramExecutionSelectionAcceptedDTO accepted;
+  ProgramSelectionSnapshot snapshot;
+  void prepare(std::size_t maximum_identity_bytes, Reader reader = Reader::kUrgent) {
+    reader_ = reader;
+    if (reader == Reader::kOrdinary) rule_id_.reserve(maximum_identity_bytes);
+  }
+
+ private:
+  friend class ResourceAddressedExecutionKernel;
+  Reader reader_{Reader::kUrgent};
+  // Keep the storage even when the current request has no scope or rule.
+  ProgramExecutionScopeStateDTO scope_;
+  std::string rule_id_;
+  std::vector<std::uint8_t> mask_;
+  std::shared_ptr<const ProgramRunExecutionCaptureDTO> parked_capture_;
+};
+
 /// Resource-addressed Kernel owner.
 ///
 /// Independent operations own exact resource scopes and may remain active
@@ -504,11 +549,29 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
                                                private IStopStageAttemptCompletionReceiver,
                                                private IOperationControlEffectCompletionReceiver {
  public:
+  /// Zero-allocation cause kept by participants started by a `component_fault`
+  /// Stop (OD-379, OD-491). The full `ErrorDTO` is materialized off the Stop
+  /// hot path when settling/publishing `terminal_error`.
+  struct ComponentFaultCause final {
+    std::shared_ptr<const StopComponentTable> component_table{};
+    std::optional<std::size_t> component_index{};
+    BoundedStopText<128U> fallback_component_id{};
+    std::shared_ptr<const Fault> fault{};
+  };
+
   ResourceAddressedExecutionKernel(
       std::vector<RuntimeParticipantExecutionRegistration> registrations, IClock& clock,
       IOperationJournal& journal,
       ResourceAddressedExecutionKernelConfig config);
   ~ResourceAddressedExecutionKernel();
+
+  /// The Kernel's teardown before destruction (OD-589 (c)): closes engine
+  /// ingress, retires rules, then drains operation control, Stop attempts,
+  /// StopControl and the journal writer (each WaitForDrain keeps waiting:
+  /// no timer). Once it returns no Kernel row follows, so the owner may seal
+  /// the journal. Idempotent; the destructor runs it when no owner did. One
+  /// thread (the owner's teardown).
+  void Close() noexcept;
 
   ResourceAddressedExecutionKernel(const ResourceAddressedExecutionKernel&) = delete;
   ResourceAddressedExecutionKernel& operator=(const ResourceAddressedExecutionKernel&) = delete;
@@ -524,6 +587,13 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// for the disk; a row the queue cannot take or the writer cannot write is
   /// counted and alarmed as every other row. Wakes the event stream.
   void post_active_tcp_change(ActiveTcpChangeDTO change);
+  /// OD-579 (10): an I/O device's merged anomaly record as one non-operation
+  /// journal row (`io_anomaly_recorded`), posted by the device's background
+  /// flush. One short `state_mutex_` section, memory only, never waits for the
+  /// disk; an ordinary row: a full queue counts and alarms it as every other
+  /// row (the Stop reserve is not touched). Wakes the event stream.
+  void post_io_anomaly_recorded(JournalIoAnomalyRecorded record);
+  [[nodiscard]] std::optional<ErrorReference> post_data_exchange_completed(JournalDataExchangeCompleted completed);
   /// OD-422 (2): called with every confirmed Active TCP change, after the
   /// robot owner's lock, before the change signal; memory only, never
   /// blocks (the host hands it to the engine facts, F7). One atomic store.
@@ -553,6 +623,28 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// fixture hosts). Take-overs, capability commands and Set TCP still
   /// prepare on the caller.
   [[nodiscard]] Result<OperationAcceptedDTO> execute(const OperationIntentDTO& intent) override;
+  /// Called on the robot planning line. No admission, backend action or result row.
+  [[nodiscard]] Result<PreparedJoinResult> prepare_motion(const OperationIntentDTO& intent,
+      std::uint64_t prepare_request_id, std::optional<OperationNumber> predecessor,
+      const ProgramNodeInstanceId& node_id, std::stop_token stop = {}, double blend_zone_m = 0.0,
+      bool blend_recheck_goal = false);
+  /// Check the candidate Apply product before publication, without a live Run.
+  [[nodiscard]] static Result<void> check_blend_eligibility(
+      const ProgramExecutionTableDTO& table,
+      std::span<const RuntimeParticipantExecutionRegistration> registrations,
+      const ProgramIoConditionProjectionDTO& conditions,
+      const std::map<ProgramTargetReferenceDTO, DesiredMotionStopDefaultsDTO>& defaults);
+  void discard_motion(const ControllableComponentId& component, const CommandTargetId& target,
+                      std::optional<std::uint64_t> prepare_request_id = std::nullopt) noexcept;
+  [[nodiscard]] std::optional<SpeculativePreparationInvalidation> preparation_invalidation(
+      std::string_view component, std::string_view target, std::uint64_t prepare_request_id) const noexcept;
+  [[nodiscard]] Result<OperationAcceptedDTO> execute_with_preparation(
+      const OperationIntentDTO& intent, std::optional<std::uint64_t> prepared_request_id);
+  [[nodiscard]] Result<OperationAcceptedDTO> arm_motion(
+      const OperationIntentDTO& intent, std::uint64_t prepare_request_id,
+      OperationNumber predecessor, std::shared_ptr<ExecutionDispatchToken> token);
+  [[nodiscard]] BlendDisposition blend_disposition(
+      OperationNumber successor, const std::shared_ptr<ExecutionDispatchToken>& token) const;
 
   /// Installs the host's planning pool (OD-418 (1)); null removes it. Set
   /// once at host start and cleared before the pool is destroyed. Any
@@ -569,6 +661,22 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
 
   [[nodiscard]] Result<OperationControlAcceptedDTO> reset(
       const OperationControlRequestDTO& request);
+
+  /// Program Reset's release of the ended manual operations: `reset` for
+  /// each resident one that is terminal with its Stop settled. One still
+  /// moving or stopping is not touched. Returns at the acceptance the
+  /// operations being released, those the Kernel already retires included;
+  /// `manual_operation_released` reads their end. The manual claim admits one
+  /// manual operation at a time, so the one request key names one Reset.
+  /// A refused Reset is `operation_reset_failed` with the operation, the
+  /// refusal as its cause.
+  [[nodiscard]] Result<std::vector<OperationNumber>> release_ended_manual_operations(
+      const PublicRequestContextDTO& context);
+  /// Whether that release has ended: the operation is retired and its manual
+  /// claim released. False while it is in progress, `operation_reset_failed`
+  /// once its Reset ended and left it resident. Each change signals
+  /// `execution_event_change_signal`.
+  [[nodiscard]] Result<bool> manual_operation_released(const OperationNumber& operation_id) const;
 
   // ---- Stop requests (stop state model §3.2). A Stop is never refused: an
   // invalid request is widened (PD-1) and the reply says so. Each entry
@@ -602,6 +710,21 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// another application start or none: widened by its recognised route
   /// (PD-1).
   [[nodiscard]] StopAcceptedDTO recognized_stop(const RecognizedStopIngressDTO& ingress);
+
+  /// Same Stop entries for callers that reuse reply storage. Reserve covered
+  /// and stale_diagnostics before dispatch to avoid growing them on acceptance.
+  void stop_into(const StopIntentDTO& intent, StopAcceptedDTO& accepted);
+  void stop_into(const StopIntentView& intent, StopAcceptedDTO& accepted);
+  void stop_all_into(const FullStopIntentDTO& intent, StopAcceptedDTO& accepted);
+  void halt_into(const FullStopIntentDTO& intent, StopAcceptedDTO& accepted);
+  void cell_stop_into(const FullStopIntentDTO& intent, StopAcceptedDTO& accepted);
+  void end_program_run_into(const ProgramRunEndIntentDTO& intent, StopAcceptedDTO& accepted);
+  void recognized_stop_into(const RecognizedStopIngressDTO& ingress, StopAcceptedDTO& accepted);
+  void stop_program_selection_into(const ProgramExecutionSelectionRequestDTO& request,
+                                   ProgramExecutionSelectionAcceptedDTO& accepted);
+  void stop_program_selection_into(const ProgramExecutionSelectionRequestDTO& request,
+                                   std::span<const std::string_view> groups,
+                                   UrgentProgramSelection& selection);
 
   // ---- Reads (memory only).
   /// The scope read (`manyforge.program_execution_scope.v4`).
@@ -639,7 +762,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       const ProgramRunNumber& program_run_id, std::uint64_t expected_hold_revision);
   /// Component model v2: the execution host passes the
   /// current state of every component in the cell on every change. Components
-  /// absent from `states` no longer count. Nothing is stored or journaled.
+  /// absent from `states` no longer count. The journal writer records when the
+  /// cell latches and when the latch clears (`cell_latch_changed`).
   /// OD-379: a component entering `fault` while an operation executes also
   /// stops every robot in motion with its fault Stop profile (one
   /// `component_fault` Stop); the call never waits for that Stop.
@@ -668,6 +792,11 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// selected target. Setters still require that explicit returned selector.
   [[nodiscard]] Result<RuntimeScaleControlStatusDTO> present_runtime_scale_control(
       const RuntimeScaleControlSelectorDTO& selector) const;
+  /// The prequalified live Stop participants N_max (configuration; the
+  /// run's capacity `stop_participants`, OD-505 (72) A).
+  [[nodiscard]] std::size_t max_live_stop_participants() const noexcept {
+    return prequalified_max_live_stop_participants_;
+  }
 
   [[nodiscard]] AuthoringAdmissionDTO GetAuthoringAdmission() const override;
   [[nodiscard]] Result<void> SetRouteRecoveryPending(bool pending);
@@ -835,6 +964,18 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       const ProgramNodeMockSimulationScopeDTO& scope);
   [[nodiscard]] Result<IoWatchRegistrationDTO> RegisterProgramIoWatch(
       const ProgramIoWatchRequestDTO& request);
+  /// OD-651: one blend arm's confirm items bound on the current I/O service
+  /// (IIoSignalService::BindConfirm) for `run`, the run holding the cell
+  /// claim. Each I/O input must be a boolean input of the run's sealed
+  /// binding, or an output's core-held `changed_outside`. The service and
+  /// its binding: read once at B's send (IExecutionMotionEffects::
+  /// ConfirmAtSend). The service binds outside the Kernel lock.
+  struct BlendConfirmBinding final {
+    std::shared_ptr<IIoSignalService> service;
+    std::shared_ptr<IoConfirmBinding> binding;
+  };
+  [[nodiscard]] Result<BlendConfirmBinding> BindBlendConfirm(
+      ProgramRunNumber run, std::span<const IoConfirmItemDTO> items);
   [[nodiscard]] Result<IoWatchResultDTO> ReadProgramIoWatch(
       const IoWatchRegistrationDTO& registration) const;
   [[nodiscard]] Result<void> ReleaseProgramIoWatch(const IoWatchRegistrationDTO& registration);
@@ -855,6 +996,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// request identity, with `reason_code` as its reason, and writes one
   /// typed line. Later calls only count.
   void ContainInternalFault(std::string_view reason_code) noexcept;
+  /// As above, for a cause that has its own typed error: kept whole.
+  void ContainInternalFault(const ErrorDTO& error) noexcept;
   [[nodiscard]] Result<AuthoringAdmissionDTO> ReplaceManagerLivenessRequiredSet(
       const ManagerLivenessRequiredSetDTO& required_set);
 
@@ -924,6 +1067,10 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// Retire the exclusive manual claim only after exact operation cleanup.
   /// Reuses the ordinary owner reconciliation lane; Stop never waits for it.
   [[nodiscard]] Result<void> reconcile_manual_operation_admission();
+  /// Whether a Stopped operation's gripper cancel is still in flight: its Stop
+  /// has settled, but a Reset reopens the gripper only on the controller's
+  /// terminal for the cancelled goal. The caller holds `submission_mutex_`.
+  [[nodiscard]] bool stopped_gripper_cancel_pending(const OperationNumber& operation_id) const;
 
   [[nodiscard]] std::vector<ResourceSlotSnapshotDTO> resource_snapshot() const;
 
@@ -1026,6 +1173,17 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
     return config_.application_start_id;
   }
 
+  /// An I/O device's anomaly values changed (`io_anomaly.<component>.<name>`
+  /// in a rule condition): handed to the installed I/O services' slots, then
+  /// their evaluation pass is scheduled. No Kernel lock is held while the
+  /// service's own lock is taken. A row of a device no rule reads is ignored;
+  /// one invalid row does not stop the others. A real failure (a row no
+  /// device can produce) is returned and also contained once as the Kernel's
+  /// internal fault (`ContainInternalFault`, latched; repeats only count): an
+  /// unexplained internal failure is a defect, never skipped. The evidence
+  /// passes themselves are never held back by it.
+  [[nodiscard]] Result<void> update_io_anomalies(std::span<const IoAnomalyRowDTO> rows);
+
  private:
   friend class StopControlExecutorTestAccess;
   [[nodiscard]] Result<std::optional<ResolvedManualProgramHandover>>
@@ -1041,6 +1199,11 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   struct RuntimeScaleControlResolution;
   struct RuntimeScaleControlScope;
   struct ActiveOperation;
+  [[nodiscard]] std::shared_ptr<const OperationRecoveryProjectionDTO> retirement_recovery_locked(
+      const ActiveOperation& operation) const;
+  [[nodiscard]] Result<OperationRecoveryProjectionDTO> operation_recovery_locked(
+      const ActiveOperation& operation, const std::vector<KernelRecoveryAssessmentDTO>& assessments,
+      std::uint64_t inputs_changed) const;
   [[nodiscard]] MotionRetryEligibilityDTO operation_retry_eligibility_locked(
       const ActiveOperation& operation, const std::vector<KernelRecoveryAssessmentDTO>& assessments,
       bool recovery_owner = false) const;
@@ -1057,7 +1220,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       const OperationNumber& incumbent_id);
   [[nodiscard]] Result<void> retire_operation_ownership_locked(
       const OperationNumber& operation_id, bool clear_continuation,
-      bool discard_node_continuations = false);
+      bool discard_node_continuations = false,
+      std::shared_ptr<const OperationRecoveryProjectionDTO> recovery = {});
   [[nodiscard]] std::optional<std::vector<std::size_t>> fresh_motion_node_indices_locked(
       const ActiveOperation& operation) const;
   void mark_motion_retry_run_end_locked(const ProgramRunNumber& run_id);
@@ -1086,14 +1250,16 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// keep ManyForge's records, the refusal `reason` of a manual move or of a
   /// Reset's move back; nothing otherwise (other interlocks leave both).
   [[nodiscard]] std::optional<ErrorDTO> disk_cannot_keep_records_refusal_locked(
-      std::string_view reason, std::string message) const;
+      ErrorReason reason) const;
   /// The Reset's move back: `disk_cannot_keep_records_refusal_locked` with
-  /// its reason and message.
+  /// its reason.
   [[nodiscard]] std::optional<ErrorDTO> program_reset_position_disk_refusal_locked() const;
   /// Union of the resources that the captured Program Binding binds to every
   /// effectful target of the selected captured Program nodes.
   [[nodiscard]] std::vector<ResourceId> program_selection_resources_locked(
       const std::vector<std::uint32_t>& node_indices) const;
+  [[nodiscard]] bool program_selection_has_manual_operation_locked(
+      std::span<const std::uint32_t> node_indices) const;
   /// The one eligibility predicate shared by single, manual,
   /// Program, arm, gripper and output dispatch: the component must report
   /// `enabled` (`component_not_enabled`). A domain without route authority has
@@ -1108,10 +1274,12 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   [[nodiscard]] const RuntimeParticipantExecutionRegistration* registration_for(
       const RuntimeParticipantBinding& binding) const noexcept;
   [[nodiscard]] Result<RuntimeParticipantExecutionRegistration> resolve_registration(
-      const OperationIntentDTO& operation, std::size_t participant_index) const;
+      const OperationIntentDTO& operation, std::size_t participant_index,
+      const ProgramNodeInstanceId* prepared_node = nullptr) const;
   [[nodiscard]] Result<RuntimeParticipantExecutionRegistration> bind_captured_node_io_rule(
       const OperationIntentDTO& operation, std::size_t participant_index,
-      RuntimeParticipantExecutionRegistration registration) const;
+      RuntimeParticipantExecutionRegistration registration,
+      const ProgramNodeInstanceId* prepared_node = nullptr) const;
   [[nodiscard]] Result<void> validate_preview_participant(
       const OperationIntentDTO& intent,
       const RuntimeParticipantExecutionRegistration& registration);
@@ -1119,7 +1287,7 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       const ProgramNodeAdmissionEvidenceDTO& evidence) const;
   [[nodiscard]] Result<void> validate_program_execution_scope_locked(
       const OperationIntentDTO& intent, std::optional<bool> non_motion_only = {},
-      bool intrinsic_direct_control = false) const;
+      bool intrinsic_direct_control = false, const ProgramNodeInstanceId* prepared_node = nullptr) const;
   [[nodiscard]] bool program_node_effectively_running_locked(
       const ProgramRunNumber& program_run_id, std::size_t index) const;
   [[nodiscard]] bool program_node_non_motion_locked(
@@ -1178,12 +1346,14 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// Stop lane: appends without waking (no system call under the lock);
   /// `complete_stop_handoff` wakes the writer after the unlock.
   void post_stop_journal_record_locked(JournalRecord record) noexcept;
-  /// One operation state, latest-wins: an unwritten earlier state of the same
-  /// operation in the queue is marked skipped and this one is appended.
+  /// Append one operation state in capture order. Off the Stop lane, an
+  /// error the row is the first to hold gets the row's
+  /// identity as its reference in the row, in `operation.state` and in
+  /// `applied` (the state the caller applies after the post, OD-547 (4)).
   void post_operation_state_locked(ActiveOperation& operation, JournalOperationState state,
                                    const char* write_kind,
                                    std::optional<RequestKey> request_key = std::nullopt,
-                                   bool stop_lane = false);
+                                   bool stop_lane = false, OperationStateDTO* applied = nullptr);
   /// Producers outside the Kernel lock (cell admission): one short
   /// state_mutex_ section after their own unlock, then the wake.
   void post_journal_records(std::span<JournalRecord> records);
@@ -1199,6 +1369,10 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// (the operator alarm) and owes the episode's one log line. Memory only.
   void note_journal_records_lost_locked(const JournalRecord& first, std::uint64_t count,
                                         const ErrorDTO& error);
+  /// Writer thread: fills each posted latch row from its episode (one short
+  /// lock per row, the texts made after it); a row whose episode's ring place
+  /// was reused is skipped and noted lost. Returns the rows lost.
+  std::uint64_t copy_journal_cell_latch_rows(std::span<JournalRecord> taken) noexcept;
   /// Writer thread: takes the queue, copies Stop rows, writes, records
   /// losses, logs an episode start, ends an episode once the queue is written
   /// empty. False when nothing was posted.
@@ -1214,7 +1388,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   [[nodiscard]] Result<bool> record_operation_state_locked(
       OperationStateDTO& state, const RuntimeScaleStatusDTO* scale, const char* reason,
       std::span<const PreparedMotionDiagnosticsDTO> diagnostics = {},
-      std::optional<RequestKey> request_key = std::nullopt);
+      std::optional<RequestKey> request_key = std::nullopt,
+      bool runtime_scale_observation = false);
   [[nodiscard]] Result<bool> confirm_prepared_command_no_effect(
       const OperationNumber& operation_id, IResolvedParticipantExecutionEngine* engine,
       std::uint64_t preparation_id);
@@ -1223,6 +1398,14 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   [[nodiscard]] Result<void> discard_uncommitted_ordinary_preparations(
       const OperationNumber& operation_id, const ErrorDTO& failure);
   using ActiveOperationNode = std::map<OperationNumber, std::unique_ptr<ActiveOperation>>::node_type;
+  [[nodiscard]] Result<OperationAcceptedDTO> execute_motion_or_arm(
+      const OperationIntentDTO& intent, std::optional<std::uint64_t> prepared_request_id,
+      OperationNumber predecessor, std::shared_ptr<ExecutionDispatchToken> token);
+  void finish_blend_preparation_locked(const ActiveOperation& candidate);
+  [[nodiscard]] bool transfer_accepted_blend_locked(ActiveOperation& owner);
+  void post_accepted_blend_locked(ActiveOperation& source, ActiveOperation& next);
+  void post_deferred_preemption_locked(ActiveOperation& owner);
+  void apply_accepted_blend(OperationNumber source, std::uint64_t execution_id);
   /// Called under Execute's submission ordering; `end_admission` releases it
   /// once the takeover is durably published, before its cancel and advance.
   [[nodiscard]] Result<std::optional<OperationAcceptedDTO>> try_accept_motion_takeover(
@@ -1285,6 +1468,13 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   void set_global_io_rule_state_locked(std::size_t index, IoGlobalRuleState state,
       std::optional<IoRuleAcquisitionKeyDTO> acquisition = {},
       std::optional<ErrorDTO> unavailable_reason = {});
+  /// OD-515 (A1): row `index`'s current state is owed to the I/O service.
+  void owe_rule_state_locked(std::size_t index);
+  /// Hands the owed rule states to `io_signal_service_`; no Kernel lock held.
+  [[nodiscard]] Result<void> hand_over_rule_states();
+  /// After an entry's last unlock: when rule states are owed, schedule the
+  /// service's evaluation pass, which hands them over first.
+  void notify_rule_states_owed();
   /// The row can't watch: retire its registration, withdraw its key, gate.
   [[nodiscard]] Result<void> unwatch_global_io_rule_locked(std::size_t index, ErrorDTO reason);
   [[nodiscard]] std::optional<ErrorDTO> global_io_rule_hold_locked(std::size_t index,
@@ -1323,7 +1513,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
                                         std::size_t participant_ordinal);
   [[nodiscard]] Result<void> release_prepared_dispatch_barrier(
       const OperationNumber& operation_id, IResolvedParticipantExecutionEngine* engine,
-      std::uint64_t preparation_id, const PreparedOperationParticipantDTO& participant_product);
+      std::uint64_t preparation_id, const PreparedOperationParticipantDTO& participant_product,
+      bool prepared_used = false);
   /// The exact local settlement a completed Stop handed to this
   /// command's dispatch return. A failed settlement fails closed.
   void settle_deferred_capability_stop(const OperationNumber& operation_id,
@@ -1392,7 +1583,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       std::span<const OperationNumber> protected_operation_ids);
   [[nodiscard]] std::size_t resident_operation_count_locked() const noexcept;
   [[nodiscard]] bool make_operation_admission_capacity_locked();
-  void retain_historical_operation_locked(OperationStateDTO state);
+  void retain_historical_operation_locked(
+      OperationStateDTO state, std::shared_ptr<const OperationRecoveryProjectionDTO> recovery = {});
   [[nodiscard]] Result<void> reconfigure_runtime_participants_impl(
       std::vector<RuntimeParticipantExecutionRegistration> registrations,
       RuntimeParticipantAdmissionResolver participant_resolver,
@@ -1467,17 +1659,72 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   [[nodiscard]] Result<CellAdmissionClaimDTO> acquire_cell_admission_claim(
       const CellAdmissionClaimIntentDTO& intent,
       const ProgramCycleStatusDTO* program_reset_status);
+  /// Kernel-owned preallocated scratch for one accepting Stop thread
+  /// (handoff + record copy), sized at Kernel construction and grown at Apply
+  /// so even a thread's first Stop allocates nothing.
+  struct StopScratchSlot final {
+    StopHandoff handoff{};
+    /// The reply's copy: no group names, no capture reference.
+    StopEventRecordBase record_copy{};
+  };
+
+  class StopScratchLease final {
+   public:
+    StopScratchLease(ResourceAddressedExecutionKernel& kernel, std::size_t index,
+                     StopScratchSlot* slot) noexcept
+        : kernel_(&kernel), index_(index), slot_(slot) {}
+    ~StopScratchLease() noexcept;
+    StopScratchLease(const StopScratchLease&) = delete;
+    StopScratchLease& operator=(const StopScratchLease&) = delete;
+    StopScratchLease(StopScratchLease&& other) noexcept
+        : kernel_(other.kernel_), index_(other.index_), slot_(other.slot_) {
+      other.kernel_ = nullptr;
+      other.slot_ = nullptr;
+    }
+    StopScratchLease& operator=(StopScratchLease&&) = delete;
+
+    [[nodiscard]] StopHandoff& handoff() noexcept { return slot_->handoff; }
+    [[nodiscard]] StopEventRecordBase& record_copy() noexcept { return slot_->record_copy; }
+
+   private:
+    ResourceAddressedExecutionKernel* kernel_{};
+    std::size_t index_{};
+    StopScratchSlot* slot_{};
+  };
+
+  /// Structural count of fixed host/Kernel thread roles that can accept a Stop
+  /// concurrently (C17):
+  ///  1. operator control lane (`execution_host_surface.cpp:383`, `mf_control_lane`)
+  ///  2. engine link lane (`execution_host_surface.cpp:443`, `mf_engine_link`)
+  ///  3. component runtime / latch (`execution_host_surface.cpp:406`, `ros_managed_runtime_host.cpp:7986`)
+  ///  4. reconcile / I/O-rule / takeover lane (`execution_host_surface.cpp:410`, `mf_recon_lane`)
+  ///  5. host shutdown signal (`ros_managed_runtime_host.cpp:9968`)
+  ///  6. Kernel Stop-control worker (`resource_addressed_execution_kernel.cpp:529`, `ProgressStop`)
+  /// Plus at most `prequalified_max_live_stop_participants_` distinct engine
+  /// event callback threads (`resource_addressed_execution_kernel.cpp:598`).
+  static constexpr std::size_t kFixedStopAcceptingRoles = 6U;
+
   /// Cell latch, state_mutex_ held. `arm` arms the latch
   /// condition; the arm clears when every component is healthy and idle.
-  /// Returns the typed `component_fault` cause when a component entered
-  /// `fault` in this update while an operation executes (OD-379).
-  [[nodiscard]] std::optional<ErrorDTO> observe_component_states_locked(
+  /// Returns the zero-allocation `component_fault` cause when a component
+  /// entered `fault` in this update while an operation executes (OD-379).
+  [[nodiscard]] std::optional<ComponentFaultCause> observe_component_states_locked(
       std::vector<ComponentState> states);
   /// OD-379: the cell's `component_fault` Stop (fault Stop profiles) through
-  /// `request_stop_locked`; the participants it starts keep `cause`. The
-  /// caller completes `handoff` after the unlock.
-  void request_component_fault_stop_locked(const ErrorDTO& cause, StopHandoff& handoff);
-  void refresh_cell_latch_locked(bool arm);
+  /// `request_stop_locked`; the participants it starts keep `cause` (refcount
+  /// increment, zero allocations). The caller completes `handoff` after unlock.
+  void request_component_fault_stop_locked(const ComponentFaultCause& cause,
+                                           StopHandoff& handoff) noexcept;
+  /// Builds the full `component_fault` `ErrorDTO` from a retained cause,
+  /// off the Stop acceptance hot path.
+  [[nodiscard]] static ErrorDTO component_fault_error(const ComponentFaultCause& cause);
+  /// Recomputes the latch; when the cell latched or its latch cleared, posts
+  /// that row with this instant, without a wake: the caller wakes the journal
+  /// writer after its unlock. Allocates nothing (Stop acceptance path).
+  void refresh_cell_latch_locked(bool arm) noexcept;
+  /// Keeps the present causes in the episode, opening one at the first cause.
+  void note_cell_latch_causes_locked() noexcept;
+  void post_cell_latch_row_locked(bool latched, std::int64_t occurred_at_ns) noexcept;
   /// Every component in the cell is healthy and idle (or latch-exempt).
   [[nodiscard]] bool cell_settled_locked() const;
   [[nodiscard]] bool cell_latched_locked() const;
@@ -1492,23 +1739,35 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// `stop_events_`; the caller copies it under the same lock.
   [[nodiscard]] std::uint32_t request_stop_locked(const StopRequest& request,
                                                   StopHandoff& handoff) noexcept;
-  /// Lock, `request_stop_locked`, copy the record, unlock,
-  /// `complete_stop_handoff`, build the reply. Used by every public Stop
-  /// entry and by Kernel-internal producers that hold no Kernel lock.
-  [[nodiscard]] StopAcceptedDTO submit_stop(const StopRequest& request);
+  /// Snapshot the record under the Stop lock and fill the reply after the
+  /// handoff. Internal producers without a reply skip both copy steps.
+  void submit_stop(const StopRequest& request, StopAcceptedDTO* accepted = nullptr);
   /// The after-unlock steps 1-5 of §3.1: engine fence call (2), publish lane
   /// indexes, change signal, Stop listener, projection worker wake. Then
   /// clears the hand-off for reuse.
   void complete_stop_handoff(StopHandoff& handoff) noexcept;
-  /// The calling thread's hand-off and record copy, reserved to `N_max` and
-  /// the component table on the thread's first use (§7.2).
-  [[nodiscard]] StopHandoff& thread_stop_handoff();
-  [[nodiscard]] StopEventRecord& thread_stop_record_copy();
-  /// Bounded copy of one record (copy-assignment into equal sizes).
-  void copy_stop_event_locked(std::uint32_t record_index, StopEventRecord& out) const noexcept;
+  /// Acquires one pre-sized Stop scratch slot from the Kernel's pool
+  /// (lock-free, zero allocations on cold and warm threads).
+  [[nodiscard]] StopScratchLease acquire_stop_scratch() noexcept;
+  void release_stop_scratch(std::size_t index) noexcept;
+  void init_stop_scratch_pool(std::size_t lanes, std::size_t component_words);
+  void grow_stop_scratch_component_words_locked(std::size_t component_words);
+  /// Bounded copy of one record without its groups (copy-assignment into
+  /// equal sizes).
+  void copy_stop_event_locked(std::uint32_t record_index,
+                              StopEventRecordBase& out) const noexcept;
   /// The reply of K15 from a record copy, after the unlock.
-  [[nodiscard]] static StopAcceptedDTO stop_accepted_from_record(
-      const StopEventRecord& record, RequestReplayStatusDTO replay_status);
+  static void stop_accepted_from_record(const StopEventRecordBase& record,
+                                        RequestReplayStatusDTO replay_status,
+                                        StopAcceptedDTO& accepted);
+  /// OD-526 (1): grows every ring record's group buffer to the run's named
+  /// selections + 1 (`all`). Allocates before the lock; the caller swaps the
+  /// buffers in under it (`swap_stop_event_group_buffers_locked`) and frees
+  /// the old ones after it.
+  [[nodiscard]] std::vector<std::vector<std::uint16_t>> prepare_stop_event_group_buffers(
+      std::size_t named_selections) const;
+  void swap_stop_event_group_buffers_locked(
+      std::vector<std::vector<std::uint16_t>>& buffers) noexcept;
   /// P4 (and P5 with F1/F2): one participant's attempt ended. Phase, lane
   /// release, counters, per-operation completion, ring completion; a failure
   /// not itself started by a `kStopFailedHalt` raises one into `handoff`.
@@ -1541,7 +1800,11 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// Bit index of a component in `stop_component_table_`; absent when it is
   /// not in the applied cell. Binary search, no allocation.
   [[nodiscard]] std::optional<std::size_t> stop_component_index_locked(
-      const ControllableComponentId& component) const noexcept;
+      std::string_view component) const noexcept;
+  [[nodiscard]] std::optional<std::size_t> stop_component_index_locked(
+      const ControllableComponentId& component) const noexcept {
+    return stop_component_index_locked(component.value());
+  }
   /// Wake a stopping participant's Stop lane now (an event its Stop work
   /// waits for arrived): arms the lane's deadline at the current instant and
   /// returns the token the caller publishes after its unlock. Absent when the
@@ -1553,7 +1816,7 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// the Stop acceptance path.
   [[nodiscard]] std::vector<ComponentState> latch_component_states_locked() const;
   /// Posts a copy of the operation's current state (with its participants'
-  /// `stop` objects) to the journal writer, latest-wins, without a wake.
+  /// `stop` objects) to the journal writer without a wake.
   /// Stop lane only (P1, P4): the copy allocates there, never on acceptance.
   void capture_stop_operation_state_locked(ActiveOperation& operation, const char* reason);
   /// A component's stop is unconfirmed (F2).
@@ -1571,7 +1834,7 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// `run.hold.selected_nodes`. False when a group is unknown (invalid: Stop
   /// all).
   [[nodiscard]] bool select_program_groups_locked(ProgramCycleClaimRun& run,
-                                                  std::span<const std::string> group_ids) noexcept;
+                                                  const StopGroupIds& group_ids) noexcept;
   /// §4.2 counters: a participant scoped to a captured node of the claimed
   /// run changed phase (G4: running/failed/stopped → stopping; P4: stopping →
   /// stopped/failed; retire by Recover or Reset: failed → gone). Called by K1
@@ -1581,11 +1844,10 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// §4.2 node display state (stored hold, else derived stopping/faulted).
   [[nodiscard]] ProgramNodeHoldStateDTO node_display_state_locked(
       const ProgramCycleClaimRun& run, std::uint32_t node_index) const noexcept;
-  /// §4.2 "cell stopping": `stopping_count_ > 0`.
-  [[nodiscard]] bool cell_stopping_locked() const noexcept;
-  /// §4.2 Halt releasable: frozen at Halt or runner loss and nothing in the
-  /// run stopping or uncontained.
-  [[nodiscard]] bool halt_releasable_locked(const ProgramCycleClaimRun& run) const noexcept;
+  /// A stopping node no Stop holds, whose every stopping participant is at
+  /// its move's own normal end (`StopRequest::ends_move`).
+  [[nodiscard]] bool node_move_ending_locked(const ProgramCycleClaimRun& run,
+                                             std::uint32_t node_index) const noexcept;
   /// §4.2 manual handover allowed: `frozen == kNone` (plus the existing
   /// producer-held rule, checked by the caller).
   [[nodiscard]] bool manual_handover_allowed_locked() const noexcept;
@@ -1598,7 +1860,7 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// OD-446: the one predicate behind that check and the scope read's
   /// advisory `selection_release_block_reason` (over every node that is not
   /// running, the nodes a Resume releases): why a release of `scope_nodes`
-  /// is refused. Memory only; C4 allocates the released resource set.
+  /// is refused. Memory only; C4 checks resource overlap in place.
   [[nodiscard]] std::optional<ProgramSelectionReleaseBlockReasonDTO>
   program_release_blocker_locked(const ProgramCycleClaimRun& run,
                                  std::span<const std::uint32_t> scope_nodes,
@@ -1632,6 +1894,21 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   std::optional<IoRuleAppliedContextDTO> global_io_rule_applied_context_;
   std::shared_ptr<IIoSignalService> global_io_rule_service_;
   std::vector<GlobalIoRuleRuntime> global_io_rules_;
+  /// OD-515 (A1): each row's latest state not yet handed to the I/O service,
+  /// sized with `global_io_rules_` at install (guarded by `state_mutex_`);
+  /// the flag is set with an entry and cleared by the hand-over.
+  std::vector<std::optional<IoRuleStateSlotDTO>> rule_states_owed_;
+  std::atomic<bool> rule_states_owed_any_{false};
+  /// A failed anomaly hand-over, returned once by the next `ProcessIoRuleEvidence`.
+  /// The hand-over's buffer, reserved at install with the owed table (C2:
+  /// no allocation after configuration). Filled under `state_mutex_`, read
+  /// by the service after the unlock while `busy`; a replaced buffer lives
+  /// until its hand-over ends.
+  struct RuleStateHandover final {
+    std::vector<IoRuleStateSlotDTO> states;
+    std::atomic<bool> busy{false};
+  };
+  std::shared_ptr<RuleStateHandover> rule_state_handover_;
   /// D8: waits on rule states, by id (guarded by `state_mutex_`).
   std::map<std::uint64_t, RuleStateWatch> rule_state_watches_;
   std::uint64_t last_rule_state_watch_id_{};
@@ -1667,7 +1944,9 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   // 3.8); motion takeover acceptance still advances under it. Speed scaling
   // never takes it: Execute reads the speed setting in the state_mutex_
   // section that inserts its operation.
-  mutable KernelMutex<std::mutex> submission_mutex_;
+  /// OD-499 (57) F11: its release owes the reconcile lane a pass when the
+  /// lane's manual settlement found it held.
+  mutable KernelOwingMutex submission_mutex_;
   mutable KernelMutex<std::mutex> operation_recovery_mutex_;
   mutable KernelStateMutex state_mutex_;
   /// Raised (state_mutex_) at every change of an operation's state, residence
@@ -1684,6 +1963,17 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
     std::shared_ptr<const ProgramRunExecutionCaptureDTO> capture{};
     /// The run's hold state (§2.3); dropped with the claim.
     RunHoldState hold{};
+    /// Sized from this capture before installation. Each reader returns
+    /// its previous storage here for retirement outside the Stop path.
+    struct SelectionBuffers final {
+      ProgramExecutionScopeStateDTO scope;
+      std::vector<std::uint32_t> indices;
+      std::vector<std::uint8_t> mask;
+      std::shared_ptr<const ProgramRunExecutionCaptureDTO> previous_capture;
+      bool ordinary_pending{true};
+      bool urgent_pending{true};
+    };
+    SelectionBuffers selection_buffers{};
     struct MotionContinuation;
     // Aligned with the immutable captured node table, bounded by that table.
     std::vector<std::shared_ptr<const MotionContinuation>> motion_continuations{};
@@ -1711,10 +2001,13 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       bool allow_node_release = false) const;
   [[nodiscard]] ProgramExecutionScopeStateDTO program_execution_scope_locked(
       const ProgramCycleClaimRun& run) const;
-  // Whether a captured node can have physical effects. Unknown capture or
-  // index is treated as effectful, so containment is never skipped.
-  [[nodiscard]] bool program_node_effectful_locked(const ProgramRunNumber& program_run_id,
-                                                   std::size_t index) const;
+  void program_execution_scope_into_locked(const ProgramCycleClaimRun& run,
+                                           ProgramExecutionScopeStateDTO& result,
+                                           std::vector<std::uint32_t>& indices) const;
+  void submit_program_selection(const ProgramExecutionSelectionRequestDTO& request,
+                                StopGroupIds groups,
+                                ProgramExecutionSelectionAcceptedDTO& accepted,
+                                UrgentProgramSelection* scratch);
   // The request replay ledgers, indexed by request id. Each holds at most
   // `request_replay_capacity` entries: the runtime-scale ledger evicts its
   // oldest entry at capacity, the other two leave with the historical
@@ -1727,24 +2020,30 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
     using Key = RequestKey;
     static const RequestKey& key(const ControlReplayEntry& entry);
   };
+  IndexedLedger<ReplayEntry, ReplayRequestIndex> replay_ledger_;
   struct RuntimeScaleControlReplayRequestIndex final {
     using Key = RequestKey;
     static const RequestKey& key(const RuntimeScaleControlReplayEntry& entry);
   };
-  IndexedLedger<ReplayEntry, ReplayRequestIndex> replay_ledger_;
   IndexedLedger<ControlReplayEntry, ControlReplayRequestIndex> control_replay_ledger_;
   IndexedLedger<RuntimeScaleControlReplayEntry, RuntimeScaleControlReplayRequestIndex>
       runtime_scale_control_replay_ledger_;
   std::vector<RuntimeScaleControlSetting> runtime_scale_control_settings_;
   struct OperationRecoveryReplayEntry;
   std::vector<OperationRecoveryReplayEntry> operation_recovery_replay_ledger_;
+  struct HistoricalOperation final {
+    OperationStateDTO operation;
+    std::shared_ptr<const OperationRecoveryProjectionDTO> retirement_recovery;
+  };
   struct HistoricalOperationIndex final {
     using Key = OperationNumber;
-    static const OperationNumber& key(const OperationStateDTO& state) { return state.operation_id; }
+    static const OperationNumber& key(const HistoricalOperation& row) {
+      return row.operation.operation_id;
+    }
   };
   // Oldest first; at most `request_replay_capacity` operations (resident plus
   // historical).
-  IndexedLedger<OperationStateDTO, HistoricalOperationIndex> historical_operations_;
+  IndexedLedger<HistoricalOperation, HistoricalOperationIndex> historical_operations_;
   std::optional<ProgramRunNumber> pending_program_run_admission_;
   // OD-451: the captured node index of that admission (absent when the
   // intent names no captured node): a Resume is blocked only while it is in
@@ -1802,6 +2101,16 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// exact token after its unlock without reading Kernel state (§3.1 step 2).
   std::unique_ptr<std::atomic<std::uint32_t>[]> stop_lane_generations_;
   StopEventRing stop_events_;
+  /// Entries of every ring record's `groups` (OD-526 (1)): grown at run open,
+  /// never shrunk; written under state_mutex_, read by the journal writer
+  /// before it takes the lock.
+  std::atomic<std::size_t> stop_event_group_width_{0U};
+  /// Preallocated Stop hand-off + record-copy scratch slots, sized at Kernel
+  /// construction to `kFixedStopAcceptingRoles + prequalified_max_live_stop_participants_`
+  /// and grown at Apply so a thread's first Stop never allocates.
+  std::vector<StopScratchSlot> stop_scratch_pool_{};
+  std::unique_ptr<std::atomic<bool>[]> stop_scratch_in_use_{};
+  std::size_t stop_scratch_component_words_{0U};
   /// Operations touched by the Stop being accepted (G4 scratch, at most
   /// `N_max` started participants' operations), reserved at construction.
   std::vector<ActiveOperation*> stop_touched_operations_;
@@ -1817,8 +2126,6 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// state_mutex_; the writer swaps it with its own empty buffer. Both are
   /// reserved once at construction and never grown.
   std::vector<JournalRecord> journal_queue_;
-  /// Bumped at every take: a latest-wins ticket of an older take is void.
-  std::uint64_t journal_queue_generation_{1U};
   /// Records the full queue dropped since the last take.
   std::uint64_t journal_records_dropped_{};
   /// Records not written in this start (dropped, failed, reused Stop slot).
@@ -1827,7 +2134,17 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   bool journal_loss_line_owed_{};
   /// Records appended so far; the writer's drain compares it with what it wrote.
   std::atomic<std::uint64_t> journal_posted_count_{0U};
+  /// The last row sequence minted (JournalRecord::sequence, OD-549 (6)): a
+  /// plain counter under state_mutex_, bumped as a record is queued, so queue
+  /// order is sequence order. Starts at the journal's stored maximum.
+  std::uint64_t journal_last_sequence_{};
+  /// The journal writer's epoch (OD-547 (1), (4)), drawn once at this
+  /// Kernel's start: with a row's sequence, the reference of the errors the
+  /// row holds. Set in the constructor, read by the writer thread only.
+  std::uint64_t journal_writer_epoch_{};
   std::unique_ptr<JournalWriter> journal_writer_;
+  /// Close ran (teardown thread only).
+  bool closed_{false};
   std::unique_ptr<BoundedStopControlExecutor> stop_control_executor_;
   std::unique_ptr<BoundedStopStageAttemptExecutor> stop_stage_attempt_executor_;
   std::unique_ptr<BoundedOperationControlExecutor> operation_control_executor_;
@@ -1850,6 +2167,35 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// component in the cell, and whether a latch condition is armed.
   std::vector<ComponentState> component_states_;
   bool cell_latch_armed_{};
+  /// Causes kept of one latch episode, one per component and kind. That more
+  /// were present is kept as an approximate count.
+  static constexpr std::size_t kMaximumCellLatchCauses = 16U;
+  /// Latch episodes whose rows may wait for the journal writer.
+  static constexpr std::size_t kCellLatchEpisodeCapacity = 16U;
+  /// One latch episode's facts for History, of fixed size.
+  struct CellLatchEpisode final {
+    struct Cause final {
+      BoundedStopText<128U> component_id{};
+      CellLatchCauseKind kind{CellLatchCauseKind::kFault};
+      /// A name of the fixed wire tables; empty when the cause has none.
+      std::string_view code{};
+    };
+    std::uint64_t number{};
+    std::int64_t latched_at_ns{};
+    /// In the order they joined: the latched row has the first `latched_count`.
+    std::array<Cause, kMaximumCellLatchCauses> causes{};
+    std::size_t count{};
+    std::size_t latched_count{};
+    /// Not 0: more causes were present than kept; approximate
+    /// (JournalCellLatchChanged::more_causes).
+    std::uint32_t more{};
+    std::uint32_t latched_more{};
+  };
+  /// Episode `number` is at `number % kCellLatchEpisodeCapacity`; the newest
+  /// is `cell_latch_episode_`, open from its latched to its cleared row.
+  std::array<CellLatchEpisode, kCellLatchEpisodeCapacity> cell_latch_episodes_{};
+  std::uint64_t cell_latch_episode_{};
+  bool cell_latch_episode_open_{};
   /// Written once by `set_stop_listener`; read after unlock with no lock.
   std::atomic<IStopListener*> stop_listener_{nullptr};
   /// Engines held by a running immediate component step

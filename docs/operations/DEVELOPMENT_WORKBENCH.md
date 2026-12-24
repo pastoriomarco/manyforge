@@ -18,7 +18,11 @@ checkout is needed.
 - **Host**: Linux with Docker host networking, x86_64 (amd64) or arm64.
   Ubuntu 24.04 is the reference; Jetson AGX Thor and Orin run JetPack 7.2.1.
   Docker Desktop on macOS or Windows is not supported.
-- **Software**: Docker Engine and Python 3 (the launcher's helpers). Options 2
+- **Software**: Docker Engine and bash (launcher helpers run inside the
+  ManyForge image; no host Python is required). The launcher also grants
+  `--ulimit rtprio=50` (the highest real-time priority ManyForge configures)
+  so real-time kernels can schedule `ros2_control_node` as `SCHED_FIFO`.
+  Options 2
   and 3 also need Git; building the ROS image
   ([option 3](#option-3-build-the-ros-image-from-source)) also needs the
   Compose v2 plugin and BuildKit.
@@ -37,7 +41,7 @@ checkout is needed.
 
 | Option | For | You need | Commands |
 | --- | --- | --- | --- |
-| **1. Run the prebuilt ManyForge image** (default) | Using ManyForge: nothing compiles, no checkout. | Docker, Python 3, your Scenario folders | `./manyforge run` from the launcher folder ([option 1](#option-1-run-the-prebuilt-manyforge-image)) |
+| **1. Run the prebuilt ManyForge image** (default) | Using ManyForge: nothing compiles, no checkout. | Docker, bash, your Scenario folders | `./manyforge run` from the launcher folder ([option 1](#option-1-run-the-prebuilt-manyforge-image)) |
 | **2. Pull the ROS image, build ManyForge from the checkout** | Developing ManyForge: the GUI with hot reload, programs built from your source. | A release checkout (`main` or a `vX.Y.Z` tag) | `./scripts/compose-dev.sh pull`, then `./scripts/compose-dev.sh start` |
 | **3. Build the ROS image from source** | You changed `Dockerfile.ros-lyrical-full` or what it installs, your checkout is not a release, or the host cannot reach `ghcr.io`. About an hour. | Any checkout | `./scripts/compose-dev.sh build`, then `./scripts/compose-dev.sh start` |
 | **4. Operator launcher** (advanced) | A digest-checked package with Composer served on the LAN at port 9000, or a remote Docker host next to Isaac Sim. | The image from option 2 or 3, plus the package preparation | `manyforge-operator start …` ([operator runbook](MANYFORGE_OPERATOR_RUNBOOK.md)) |
@@ -95,7 +99,7 @@ runs like the operator mode: Composer serves the GUI and its API at
 one Scenario project at start through the ordinary Load, as `start --project`
 does: a bundled `examples/<name>.scenario`, or the absolute host path of a
 project inside one of the [project folders](#project-folders). Without it the
-workspace starts empty. The bundled `examples/` are read-only in the image:
+empty Untitled Scenario is open. The bundled `examples/` are read-only in the image:
 your Scenarios live, and are saved, in the host folders listed under
 `project_folders` in the [site settings](#site-settings) file. `status` prints
 the JSON of every owner (with `--project`, also the Scenario), `logs` passes
@@ -122,10 +126,10 @@ the `MANYFORGE_DEV_*` names:
 | `MANYFORGE_DATA_DIR` | `MANYFORGE_DEV_CACHE_BASE` | Where state, runtime and evidence are kept (default `.manyforge/` in the launcher folder). |
 | `MANYFORGE_RUNTIME_STATE_ROOT` | `MANYFORGE_DEV_RUNTIME_STATE_ROOT` | Absolute host path of the runtime state root. |
 | `MANYFORGE_CONTAINER_NAME` | `MANYFORGE_DEV_CONTAINER_NAME` | Container name (default `manyforge`). |
+| `MANYFORGE_IMAGE` | `MANYFORGE_DEV_IMAGE` | Image `collect` runs in once the container is removed (default: the image of the folder's `VERSION`). Set it to the reference given to `run <reference>`; `stop`, and `collect` while the container exists, use the container's own image. |
 | `MANYFORGE_START_TIMEOUT_SECONDS` | `MANYFORGE_DEV_START_TIMEOUT_SECONDS` | How long `run` waits for readiness (default 900). |
 
-The ROS/DDS variables, `MANYFORGE_AI_*` and `MANYFORGE_MOTION_TRACE_DIR`
-keep their names.
+The ROS/DDS variables and `MANYFORGE_AI_*` keep their names.
 
 To update: `./manyforge stop`, copy the launcher kit out of the new version's
 image into the same folder as above, then `./manyforge run`.
@@ -174,7 +178,10 @@ published image is built from, and it works on x86_64 and arm64. Run it
 again after a Dockerfile change; unchanged layers come from Docker's cache.
 
 ROS 2 Lyrical is built from source by default (`ROS_BASE=source`), the same
-way on every host, a Jetson included. `MANYFORGE_ROS_BASE=apt` installs ROS
+way on every host, a Jetson included. The source build uses Rust 1.93.0 to
+build Zenoh and fetches the Cargo registry and Git dependencies named by
+Zenoh's `Cargo.lock`. The Rust toolchain stays in the build stage.
+`MANYFORGE_ROS_BASE=apt` installs ROS
 from NVIDIA's Isaac ROS apt mirror instead and adds the pinned controller and
 `rmw_fastrtps` overlays. Only that apt base reads
 `NVIDIA_ISAAC_ROS_RELEASE_SUITE`: `noble` on x86_64, `noble-jetpack` on a
@@ -282,8 +289,9 @@ as described [there](#option-1-run-the-prebuilt-manyforge-image).
 
 The ROS image serves every lane. It holds Ubuntu 24.04, ROS 2 Lyrical built
 from source with ros2_control and the stock joint_trajectory_controller
-6.10.1, `topic_based_ros2_control` for Isaac, the UFACTORY xArm driver,
-RoboPlan with its dependencies, the Python environment, and Node.js with
+6.11.1, `topic_based_ros2_control` for Isaac, the UFACTORY xArm driver,
+Fast DDS, Cyclone DDS and Zenoh, RoboPlan with its dependencies, the Python
+environment, and Node.js with
 npm. It holds no ManyForge program and no built frontend: both are built
 from the mounted checkout. The owners' licence files are in the image under
 `/usr/share/licenses/manyforge-image/`, and
@@ -322,8 +330,8 @@ container:
   not part of the image and the workbench does not start it, open a stage or
   load a world. Start Isaac Sim, open the scene with its ROS 2 bridge and the
   ROS 2 Simulation Interfaces services (`simulation_interfaces`), then Load
-  the Scenario. ManyForge reaches it over DDS (see
-  [ROS and DDS](#ros-and-dds)).
+  the Scenario. ManyForge reaches it over ROS (see
+  [ROS middleware and discovery](#ros-and-dds)).
 - **Real**: a UFACTORY xArm-family robot on the LAN, addressed through the
   site settings ([Real robot setup](REAL_ROBOT_SETUP.md)). Lite 6 is the model
   measured on hardware; physical execution is not qualified and needs
@@ -353,20 +361,19 @@ container name and the data folder.
 | `MANYFORGE_DEV_CONTAINER_NAME` | `manyforge-development-workbench` | Container name; use it for diagnosis too. |
 | `MANYFORGE_DEV_BUILD_JOBS` | CPU count, at most 8 | Parallel C++ build jobs in the native build step at start; lower it if compilation runs out of memory. |
 | `MANYFORGE_DEV_START_TIMEOUT_SECONDS` | `900` | How long `start` waits for readiness after the native build step; build time does not count. |
-| `ROS_DOMAIN_ID`, `ROS_AUTOMATIC_DISCOVERY_RANGE`, `ROS_STATIC_PEERS`, `RMW_IMPLEMENTATION` | ROS defaults (domain 0, `SUBNET`) | DDS topology; see [ROS and DDS](#ros-and-dds). |
+| `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION` | the site settings' `ros` | Manual override of the ROS domain and middleware; normally set them in the site settings. See [ROS middleware and discovery](#ros-and-dds). |
 | `MANYFORGE_AI_*` | unset | Tokens for `ai_model` components, forwarded by name ([assistant cookbook](ASSISTANT_E2E_COOKBOOK.md)). |
-| `MANYFORGE_MOTION_TRACE_DIR` | `/tmp/manyforge-state/motion-traces` | Motion-trace snapshots for the debug export, in a capped store; empty keeps traces inline ([Reference](#reference)). |
 
 ### Site settings
 
-Machine facts live in one JSON file, `manyforge.site.v2`, never in a
+Machine facts live in one JSON file, `manyforge.site.v4`, never in a
 Scenario: robot addresses (`device_addresses`), the host project folders
-shown in Composer (`project_folders`), the [disk limits](#disk-limits) and
-whether processes may write core dumps (`core_dumps`).
-For example:
+shown in Composer (`project_folders`), the [disk limits](#disk-limits),
+whether processes may write core dumps (`core_dumps`) and the ROS
+middleware, domain and discovery (`ros`). For example:
 
 ```json
-{"schema":"manyforge.site.v2","device_addresses":{"lite6_main":"192.168.1.31"},"project_folders":["/home/USER/Projects"]}
+{"schema":"manyforge.site.v4","device_addresses":{"lite6_main":"192.168.1.31"},"project_folders":["/home/USER/Projects"],"ros":{"middleware":"fast_dds","domain_id":0,"discovery":"listed_hosts","hosts":["192.168.1.50"],"interface":"eth0"}}
 ```
 
 `schema` is required; every other member is optional, and no other field is
@@ -375,8 +382,9 @@ accepted:
 | Member | Default | Meaning |
 | --- | --- | --- |
 | `device_addresses` | none | Robot addresses by key. |
+| `client_origins` | none | Additional browser origins, such as `"http://hmi.example:8080"` (`http` or `https`, host, optional port; a list of at most 32), that are trusted to call Composer's REST API, open its `/ws/control` session and use its optional MCP transport, beside its own page. Each entry is exactly an origin (lowercase host, no trailing slash, no default port); IP addresses are checked as addresses. Schema v3 and v4. Not an access control: ManyForge does not authenticate callers; use the network perimeter. |
+| `ros` | Fast DDS, domain 0, plain ROS discovery (whole subnet; [restrict it for production](#taking-a-cell-to-production-ros-network)) | `middleware` (`fast_dds`, `cyclone_dds` or `zenoh`), `domain_id` (0 to 232) and `discovery` (`this_host`, `listed_hosts` or `ros_default`); with `listed_hosts`, also `hosts` (IPv4 addresses, IPv6 addresses or host names) and the local `interface`. Each member is optional. Schema v4 only. See [ROS middleware and discovery](#ros-and-dds). |
 | `project_folders` | none | Host folders shown in Composer. |
-| `disk_max_percent` | `10` | The largest share of the disk ManyForge's own files may take, in percent; an integer from 1 to 100. |
 | `disk_always_free_bytes` | `10000000000` (10 GB) | The space that always stays free, in bytes; an integer from 0 to 9007199254740991. |
 | `disk_machine_minimum_bytes` | `0` | The space the machine itself needs besides ManyForge, in bytes, added to the free space a start needs; not determined yet. Same range. |
 | `core_dumps` | off | `{"enabled": true, "max_bytes": 1073741824}` lets every ManyForge process write a core dump of at most `max_bytes` (an integer from 1 to 9007199254740991; capped at the host's hard limit); both members are required, and `"enabled": false` keeps them off. Where a core goes and how long it is kept are decided by the host's `kernel.core_pattern` and its crash handler, not by ManyForge ([Crash output](OBSERVABILITY.md#crash-output)). |
@@ -384,7 +392,8 @@ accepted:
 A missing member takes its default, so a file only needs the members it
 changes; without a file every default applies. A `manyforge.site.v1` file is
 still accepted and uses the default disk limits with core dumps off; a file
-with a disk member or `core_dumps` must say `manyforge.site.v2`. A Scenario names a `device_addresses` key (for
+with a disk member or `core_dumps` can use v2, v3 or v4. Only v3 and v4 accept `client_origins`, only v4 accepts `ros`.
+A Scenario names a `device_addresses` key (for
 example `lite6_main`), never the address. Set `MANYFORGE_DEV_SITE_SETTINGS`
 to the file's absolute host path before `start` (`MANYFORGE_SITE_SETTINGS`
 before `./manyforge run`). The file is read when the
@@ -393,33 +402,256 @@ a relative path, a missing file and an invalid file (see
 [Site file errors](TROUBLESHOOTING.md#site-file-errors)). Example:
 [`../examples/site/manyforge.site.example.json`](../examples/site/manyforge.site.example.json).
 
-### ROS and DDS
+<a id="ros-and-dds"></a>
 
-The container uses the host network, so DDS sees the host's interfaces. The
-launcher passes `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION`,
-`ROS_AUTOMATIC_DISCOVERY_RANGE`, `ROS_STATIC_PEERS`, the Fast DDS and Cyclone
-DDS profile variables (`FASTRTPS_DEFAULT_PROFILES_FILE`,
-`FASTDDS_DEFAULT_PROFILES_FILE`, `ROS_DISCOVERY_SERVER`, `ROS_SUPER_CLIENT`,
-`CYCLONEDDS_URI`) into the container unchanged, and only when they are set.
+### ROS middleware and discovery
 
-- `ROS_DOMAIN_ID`: ROS uses 0 when it is unset. Isaac Sim, any other ROS
-  machine and the workbench must use the same domain.
-- `ROS_AUTOMATIC_DISCOVERY_RANGE`: leave it unset, or `SUBNET` (the ROS
-  default), when Isaac Sim or another ROS machine on the LAN must be reached.
-  `LOCALHOST` keeps discovery on this machine: use it to isolate a test
-  machine, or together with `ROS_STATIC_PEERS` listing every host to reach.
+The site settings' `ros` section chooses the ROS middleware, the domain and
+how far ROS discovery reaches. The workbench generates the configuration once
+at start-up and gives the same one to all its ROS processes, to every
+component container (perception, camera driver, hand-eye calibration), to
+the optional medkit sidecar and, with Zenoh, to the cell's router. It is fixed
+for the session: to change it, `stop`, edit the file and `start` again.
+
+Without a `ros` section (or without its `discovery` member) the cell uses
+plain ROS. With Fast DDS or Cyclone DDS, every ROS machine on the subnet with
+the same middleware and domain finds the cell, with nothing to set, as long
+as the network passes multicast between them; Isaac Sim started with its
+defaults works too. With Zenoh, other machines reach the cell only once
+their router is connected to the cell's (standard rmw_zenoh behaviour, see
+below). Restrict it before production
+([Taking a cell to production: ROS network](#taking-a-cell-to-production-ros-network)).
+
+| `discovery` | What ROS reaches | Use it for |
+| --- | --- | --- |
+| `ros_default` (default) | Plain ROS: no generated discovery profile, `ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET` | Development and trials: with DDS, any machine on the subnet with the same domain and middleware whose network passes multicast, as ROS does out of the box; with Zenoh, machines whose router connects to the cell's |
+| `this_host` | Only this host, over loopback (generated profile) | Production: a cell whose ROS participants all run on this host |
+| `listed_hosts` | This host and the `hosts` over `interface` (generated unicast profile; no multicast) | Production: Isaac Sim, perception PCs or other ROS machines; each listed host gets a peer kit |
+| manual | The ROS variables set in the launching shell | Discovery servers, own profiles, other ranges (below) |
+
+`middleware` is `fast_dds` (default), `cyclone_dds` or `zenoh`; `domain_id`
+is 0 to 232 (default 0). Every ROS machine of the cell must use the same
+middleware and domain. Zenoh always runs the cell's router, whatever
+discovery is chosen. Startup, `status` and **ROS network** in Composer's
+run information show the effective middleware, domain and discovery.
+
+Zenoh is not release-tested and not yet suitable for long sessions. The
+router that rmw_zenoh 0.10.6 ships hands out at most 65,535 key-expression
+ids per connection, does not reuse the ids of processes that have ended, and
+searches them from the start for every new one. Each restart of a ROS
+process, for example a component's controller manager at a Load that
+changes it, uses about 90, so the router slows down as a session goes on:
+Loads take longer and a controller manager may wait a few seconds for its
+robot description. After roughly 700 such restarts in one session the router
+stops forwarding: Loads time out and new ROS processes hang at start-up.
+Restart ManyForge to recover. This is an upstream Zenoh defect
+([eclipse-zenoh/zenoh#2825](https://github.com/eclipse-zenoh/zenoh/issues/2825));
+use Fast DDS or Cyclone DDS until a fixed rmw_zenoh is available.
+
+Which choice?
+
+- Development, trials, Isaac Sim with its defaults: nothing to set (the
+  default `ros_default`) with Fast DDS or Cyclone DDS on a network that
+  passes multicast. With Zenoh, the default works across machines only after
+  the routers are connected: rmw_zenoh's default router (Lyrical: listens on
+  `tcp/[::]:7447`, multicast scouting off) does not search the network.
+  `listed_hosts` and its peer kit connect them.
+- Production, everything on one computer: `this_host`.
+- Production, other ROS computers (Isaac Sim, a perception PC):
+  `listed_hosts` with those computers in `hosts`, and the peer kit sourced
+  on each of them that restricts its own discovery
+  ([peer kit](#two-machines-the-peer-kit)).
+- A discovery server or your own profiles: manual variables
+  ([manual override](#manual-override)).
+
+For example, a production cell with Isaac Sim on a laptop at `192.168.1.50`:
+
+```json
+{"schema":"manyforge.site.v4","ros":{"middleware":"fast_dds","domain_id":0,"discovery":"listed_hosts","hosts":["192.168.1.50"],"interface":"eth0"}}
+```
+
+What the generated profiles do: Fast DDS uses UDP only, with shared memory
+off for ManyForge's own processes (component containers that share the
+host's IPC namespace keep shared memory among themselves). With
+`listed_hosts`, Cyclone DDS uses the selected interface for local and remote
+discovery. Zenoh: the workbench runs one `rmw_zenohd` router in its own
+container, listening on `127.0.0.1` (and on the interface's address with
+`listed_hosts`, where it also connects to each listed host's router); its processes are clients of that router. The workbench waits
+for the router on port 7447 before it starts the Manager and stops it
+with the cell. The router uses host networking, so one Zenoh workbench can
+use a host network at a time. With `ros_default` the router uses rmw_zenoh's
+own default configuration (listening on all interfaces, no multicast
+scouting), and the processes use rmw_zenoh's default session configuration.
+For Fast DDS the workbench also adds its service reply wait (a profile with
+only that setting) with `ros_default` and with manual discovery.
+
+`listed_hosts` selects where ManyForge sends discovery traffic. A remote
+host that lists this host can still initiate discovery. The integrator
+controls network access using network segmentation (zones and conduits).
+`hosts` are IPv4 or global IPv6 addresses, or names, of one family: IPv6
+link-local addresses and a list mixing IPv4 and IPv6 are refused. The
+launcher resolves host names at start-up (IPv4 when every host has an IPv4
+address, otherwise global IPv6) and reports the resolved addresses. Vendor TCP devices use their own address settings.
+
+#### Host UDP buffers
+
+With Fast DDS or Cyclone DDS, a ROS process that starts sends and receives
+every other process's endpoint announcements at once. Linux's default socket
+buffer limit (`net.core.rmem_max`, 212992 bytes) can overflow under that burst;
+a lost Fast DDS announcement is re-sent with the next discovery heartbeat
+(1 s), so a component's start (an Apply) can wait a second, for example
+`controller_manager` logging "Waiting for data on robot_description". This
+matches what was measured (host-wide `UdpRcvbufErrors`, one 1.136 s wait in
+60 Applies); larger buffers are a mitigation, not a proven cause. The
+generated Fast DDS profiles (the plain ROS default included, where only the
+socket sizes are added) ask for 4 MiB send and receive buffers, and the
+generated scoped Cyclone profiles (`this_host`, `listed_hosts`) for a 4 MiB
+receive buffer; Cyclone with `ros_default` has no generated profile and keeps
+its own defaults (1 MiB receive, 64 KiB send request). The kernel grants no
+more than its limit, so raise it on the host (once, for every container: the
+limit is global to the host, not per container). Only raise values below 4
+MiB, so a larger existing setting is kept:
+
+```bash
+for k in rmem_max wmem_max; do
+  if [ "$(sysctl -n net.core.$k)" -lt 4194304 ]; then
+    sudo sysctl -w net.core.$k=4194304
+    # persistent, only for a key that needed the increase:
+    echo "net.core.$k=4194304" | sudo tee -a /etc/sysctl.d/60-manyforge-ros.conf
+  fi
+done
+```
+
+Start-up never refuses: with smaller limits the `ROS:` line adds "Host UDP
+buffers are small" (not with Zenoh; with Cyclone only `rmem_max` is checked). Check for loss with
+`nstat -az UdpRcvbufErrors`; a count that grows while components start means
+the buffers still overflow
+([Troubleshooting](TROUBLESHOOTING.md#slow-apply-waiting-for-robot_description)).
+See also the [DDS tuning guide](https://docs.ros.org/en/rolling/How-To-Guides/DDS-tuning.html).
+
+#### Taking a cell to production: ROS network
+
+What the default does: with plain ROS discovery (`ros_default`, used when the
+site file names no `discovery`) and Fast DDS or Cyclone DDS, every machine on
+the subnet whose ROS uses the same middleware and domain, and whose network
+passes multicast, sees the cell's topics, services and actions, and the cell
+sees theirs. With Zenoh, the cell's router listens on all interfaces, so any
+machine whose router connects to it is part of the graph. It is the default
+because it works out of the box, also with several DDS machines: Isaac Sim,
+a perception PC or a laptop running `ros2` tools find the cell with nothing
+to set. The start-up `ROS:` line says so:
+`(default: unrestricted; restrict for production, ...)`.
+
+Why not to leave it in production:
+
+- Cells and laptops on the same network and domain mix: one cell's
+  topics, services and actions are visible to, and callable from, another.
+- A Mock or test cell, or a developer's laptop, can listen to a production
+  cell or command it, and a production cell can receive their messages.
+- The cell's discovery and data traffic reach other machines on the
+  network, and theirs reach the cell.
+
+Checklist:
+
+1. Give each cell its own `domain_id` (0 to 232), different from every other
+   cell and test setup on the same network.
+2. Set `discovery`: `this_host` if all the cell's ROS runs on the cell's
+   machine; otherwise `listed_hosts` with every other ROS machine of the
+   cell in `hosts` and the cell's network `interface` toward them.
+3. On each listed machine that restricts its own discovery, source the
+   peer kit the cell writes for it ([peer kit](#two-machines-the-peer-kit));
+   use the same middleware and domain on every listed machine.
+4. `stop` and `start`; check the start-up `ROS:` line (or `status`, or
+   **ROS network** in Composer's run information **i**, next to **Reset**) shows the chosen discovery and domain, and no
+   "default" note.
+5. On each host, raise the UDP buffer limits ([Host UDP buffers](#host-udp-buffers));
+   the start-up `ROS:` line has no "Host UDP buffers" note afterwards.
+6. On each intended host, in a fresh shell with the cell's middleware and
+   domain (and its peer kit, with `listed_hosts`), check the cell is
+   visible: `ros2 node list --no-daemon` shows the cell's nodes and
+   `ros2 topic echo --once <a cell topic>` receives a message.
+7. From a machine that is not part of the cell, in a fresh shell with the
+   same middleware and domain, check the cell is not visible:
+   `ros2 node list --no-daemon` shows none of the cell's nodes.
+
+Discovery scoping is not network security: it decides where ManyForge
+looks for ROS partners, not who can reach the machine. Segmenting the
+network (zones and conduits) and access control are the integrator's, as
+emergency stops are.
+
+#### Two machines: the peer kit
+
+With `listed_hosts`, the start-up names one folder per listed host, for
+example
+`ROS peer kit for 192.168.1.50: <runtime root>/current/ros-discovery/peer-kits/192.168.1.50`.
+It holds `ros.env.sh` (middleware, domain and discovery variables) and,
+with Fast DDS or Cyclone DDS, the middleware's file naming this host as its
+peer (`fastdds.xml` or `cyclonedds.xml`). With Zenoh, `ros.env.sh` sets
+`ZENOH_CONFIG_OVERRIDE` instead: it changes only the mode, the router
+addresses, multicast scouting (off) and shared memory (off) in rmw_zenoh's own
+default configuration.
+
+1. On the cell host, list the other machine in `ros.hosts`, set
+   `ros.interface`, and `stop` and `start` the cell: the kits are written at
+   start-up.
+2. Copy the newly printed folder to the other machine, replacing any older
+   copy, for example `ssh laptop 'mkdir -p ~/manyforge-peer'` and then
+   `scp -r <folder>/. laptop:~/manyforge-peer/` (the folder's contents, so an
+   existing destination is not nested).
+3. On the other machine, in every ROS shell (after its ROS setup):
+   `source ~/manyforge-peer/ros.env.sh`. With Zenoh, also run that
+   machine's router once, with the command written as a comment in
+   `ros.env.sh` (`ZENOH_CONFIG_OVERRIDE=... ros2 run rmw_zenoh_cpp rmw_zenohd`).
+4. Then start that machine's ROS participants (Isaac Sim, perception) from
+   those shells.
+5. Check from such a shell: `ros2 topic list --no-daemon` shows the cell's
+   topics.
+
+The kit is written at every start; copy it again after a restart that
+changed the middleware, the domain or the host list. It assumes the other
+machine's addresses are the ones its name resolves to on the cell host.
+
+#### Manual override
+
+ROS variables set in the shell that runs `start` (or `./manyforge run`)
+take precedence: `RMW_IMPLEMENTATION` over `middleware`, `ROS_DOMAIN_ID` over
+`domain_id`, and any of `ROS_AUTOMATIC_DISCOVERY_RANGE`, `ROS_STATIC_PEERS`,
+`FASTRTPS_DEFAULT_PROFILES_FILE`, `FASTDDS_DEFAULT_PROFILES_FILE`,
+`ROS_DISCOVERY_SERVER`, `ROS_SUPER_CLIENT`, `CYCLONEDDS_URI`,
+`ZENOH_ROUTER_CONFIG_URI`, `ZENOH_SESSION_CONFIG_URI` or
+`ZENOH_CONFIG_OVERRIDE` replaces the generated discovery (shown as manual).
+`RMW_IMPLEMENTATION` must be one of the three shipped middlewares
+(`rmw_fastrtps_cpp`, `rmw_cyclonedds_cpp`, `rmw_zenoh_cpp`) and
+`ROS_DOMAIN_ID` an integer from 0 to 232; otherwise the start is refused.
+Only a value you set counts: the default that ROS's own setup scripts put
+in `ROS_AUTOMATIC_DISCOVERY_RANGE` does not. Component containers get the
+manual values of `ROS_AUTOMATIC_DISCOVERY_RANGE`, `ROS_STATIC_PEERS`,
+`ROS_DISCOVERY_SERVER`, `ROS_SUPER_CLIENT` and `ZENOH_CONFIG_OVERRIDE`, not
+profile files of this host. With manual Zenoh settings, provide your own router.
+
+- With Fast DDS, `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` enables shared
+  memory even when `FASTDDS_BUILTIN_TRANSPORTS=UDPv4`. For manual loopback
+  UDP isolation, use a Fast DDS profile that binds UDP to loopback and
+  disables built-in transports.
 - `FASTDDS_BUILTIN_TRANSPORTS`: the launcher sets `UDPv4` unless it is set,
-  so Fast DDS uses UDP loopback instead of shared memory. A shared-memory port
+  so Fast DDS uses UDP instead of shared memory. A shared-memory port
   of a killed process (a hung `ros2_control_node` stopped by SIGKILL) stays
   behind: long-lived processes keep writing into the old port, and a
-  replacement that takes its port never receives their requests. With
-  `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, rmw_fastrtps always adds shared
-  memory and ignores this variable.
+  replacement that takes its port never receives their requests.
 - A DDS profile file must exist at the same path inside the container; a
   host-only path does not become visible by exporting it.
 
-Configure the topology before `start`; a running container keeps the values it
-was started with.
+<a id="choosing-the-ros-middleware"></a>
+
+#### Middleware availability
+
+The source-built Lyrical image provides Fast DDS, Cyclone DDS and Zenoh
+on x86_64 and arm64. Cyclone DDS is built without iceoryx shared memory.
+The apt-base build installs its middleware packages from the apt base and
+adds the pinned Fast DDS overlay. Isaac Sim 5.1's ROS 2 bridge supports
+Fast DDS and Cyclone DDS. Use one of those middleware choices for a cell
+with that bridge; for Isaac Sim, see
+[Isaac Sim](STACK_SETUP.md#isaac-sim-ros-environment).
 
 The launcher builds current C++ owners, the activation preparer and a small
 canonical-empty bootstrap from this checkout. It does not import a maintained
@@ -487,7 +719,7 @@ another folder rewrites the relative model-source and scene-mesh paths so they
 name the same files from the new project; absolute paths stay.
 
 The workbench owns one stable internal runtime identity, independent of which
-Scenario is selected. Portable `manyforge.deployment_intent.v3` documents do not
+Scenario is selected. Portable `manyforge.deployment_intent.v4` documents do not
 contain `cell_id`. Starting empty and starting with a project both establish
 the same command-closed ROS host before ordinary Load/Apply. Loading another
 Scenario changes its equipment, Scene and Program, not the runtime identity.
@@ -500,7 +732,7 @@ Startup builds the ROS execution host and shared candidate worker in the existin
 ROS graph and stages the Manager-owned installed targets. Starting without a
 project uses the canonical-empty ROS producer. `--project` requests ordinary
 startup Load/Apply; `--bootstrap-project` derives an empty predecessor from the
-intended Scenario and opens an empty workspace. The two project options remain
+intended Scenario and opens the empty Untitled Scenario. The two project options remain
 mutually exclusive. Either accepts a Scenario with at least one ros2_control
 execution component; I/O provider, pose source and AI model components may sit
 next to it. Startup refuses any other component kind.
@@ -588,9 +820,12 @@ is left `Exited`; run the start command again, which removes the stale
 container on its own. Durable journals, incidents and runtime files remain on
 the host as evidence. Every full development workbench restart creates a fresh
 empty cell; previous runtime state is never adopted or replayed. An explicitly
-supplied `--project` still uses the ordinary startup Load path. Without it, Load
-the Saved Scenario in Composer when ready, or press New for an empty Untitled
-Scenario; no Activate, Execute or Reset is submitted automatically.
+supplied `--project` still uses the ordinary startup Load path. Without it, the
+built-in Untitled Scenario is open as an editable Draft: compose at once, or Load
+a Saved Scenario; no Apply, Activate, Execute or Reset is submitted
+automatically. An opt-in
+automatic start after a reboot is described in
+[Start after a host reboot](START_AFTER_REBOOT.md).
 
 For a backend rollout that requires a restart, run `./scripts/compose-dev.sh stop`
 and then `./scripts/compose-dev.sh start` from the rollout checkout, with the
@@ -608,9 +843,12 @@ shows `<process> exited with status N`, then
 `development_workbench_unavailable: Manager ended the application with status 72`. Nothing is restarted on its
 own: read the log, then start again. `stop`, and every other end of the
 application, first asks for a Halt of the cell and waits until it is
-complete, then stops Composer, the Program runner and Headless and waits for
-each to exit, then the execution host, and last the Manager writes its own
-records. No step has a time limit: the log shows the step being waited for
+complete, then stops Composer and the Program runner and waits for each to
+exit, then the execution host. Headless keeps running until the Manager's
+History holds every operation record the execution host's journal kept
+(`application stop: waiting at history_delivery: …`); then Headless stops,
+and last the Manager writes its own records. No step has a time limit: the
+log shows the step being waited for
 (`application stop: waiting at <step>: …`, and the execution host's
 `native shutdown entering/waiting at <phase>`). A second stop request (a
 second SIGTERM or Ctrl+C to the workbench) ends the processes still running:
@@ -666,19 +904,12 @@ execution host is up. They are expected and stop once the start reports ready:
 
 ### Reference
 
-By default, `start` keeps motion-trace snapshots for debug exports in
-`/tmp/manyforge-state/motion-traces` (`MANYFORGE_MOTION_TRACE_DIR`). Set
-`MANYFORGE_MOTION_TRACE_DIR=` (empty) before starting for no disk snapshots;
-the export then carries the trace inline, newest goals first, bounded by the execution socket's send buffer (twice
-`net.core.wmem_max`, about 416 KiB at the Linux default). The directory survives Workbench restarts;
-files are limited to 5 MiB each and 64 MiB in total, with oldest-first eviction.
-With a store set, a failed or interrupted motion operation, or an escalated
-Stop, also writes a trace there automatically, and History names it
-(`motion_trace_captured`).
+The debug export carries the motion trace inline, newest goals first, bounded by the execution socket's send buffer (twice
+`net.core.wmem_max`, about 416 KiB at the Linux default).
 These are snapshots of the bounded volatile window (16 goals and the last 2,340
 controller samples: about 15 s at 150 Hz for one arm, about 8 s for two), with
 explicit coverage and omission counts, not complete Run journals.
-Unavailable or invalid diagnostic files do not fail motion or the debug export.
+An unavailable trace does not fail motion or the debug export.
 
 Frontend source edits update through HMR. Before it starts the workbench
 container, `start` runs the native build step,
@@ -761,8 +992,8 @@ ancestors; links leading to a unit folder remain protected, with an
 accounting-incomplete warning. Other independently eligible units can
 still rotate. Links inside a positively owned unit may be unlinked; their targets
 are never followed or deleted. The disk
-limits are the site settings' `disk_max_percent` (default 10) and
-`disk_always_free_bytes` (default 10 GB); see [Disk limits](#disk-limits).
+limit is the site setting `disk_always_free_bytes` (default 10 GB); see
+[Disk limits](#disk-limits).
 They are triggers for
 cleanup, not authority to delete useful traces. Usage accounts allocated
 log/evidence bytes across default roots under `.manyforge-dev/runtime/*` on
@@ -790,8 +1021,8 @@ examines at most 1,000 candidate units per pass, with sequenced sessions ahead
 of protected legacy names. A failed name listing protects
 all observed ROS sessions, while a limited deep inventory does not stop
 reclamation of independently qualified older sessions. The stable runtime-wide
-`current/execution-run/ros-home` preserves spawner lock coordination across controllers
-and epochs and is never rotated. Controller child logs retain their existing
+`current/execution-run/ros-home` is the ROS home of the host and of every
+process it launches, across epochs, and is never rotated. Controller child logs retain their existing
 per-artifact `ros` directory. The ROS 2 launch framework's `launch.log` is
 stored there and counted with its artifact epoch by pressure-based retention.
 External-library file logging is disabled for every ROS node ManyForge
@@ -826,14 +1057,16 @@ report describes and the current History file are never deleted. See
 
 #### Disk limits
 
-ManyForge's own files under the runtime state root take at most
-`disk_max_percent` (default 10) percent of the disk, and
-`disk_always_free_bytes` (default 10 GB) always stay free; both are
-[site settings](#site-settings). While
-either limit is exceeded, the start also deletes previous runs and older
+Each writer of ManyForge's files keeps within a fixed byte budget (for
+example five previous runs and 2 GiB of archived runs and older History
+files; the core dump size when `core_dumps` is enabled). The disk
+ManyForge needs is the sum of those budgets plus the space that always stays
+free: `disk_always_free_bytes` (default 10 GB), a
+[site setting](#site-settings). While
+free space is below that limit, the start also deletes previous runs and older
 History files below the five-run and 2 GiB limits, oldest first, at most
 eight per pass, with the same protections. While the workbench runs, it
-repeats this pass every 60 seconds, only when a limit is exceeded; the
+repeats this pass every 60 seconds, only when free space is below the limit; the
 current run's files are never deleted. Each deletion is one line in the
 container log, naming the folder and the limits.
 
@@ -846,9 +1079,8 @@ stops before anything is written, with exit status 69:
 disk_space_below_floor: Not started: the disk that holds <path> has 4 GB free. ManyForge needs at least 10 GB free (10 GB plus 0 GB for the machine). Free 6 GB and start again.
 ```
 
-`MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT` and
-`MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES` are no longer read: `start` refuses
-to run while either is set and names the site settings member to use. The report of the previous run lists up to 64 of its
+`MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES` is no longer read: `start` refuses
+to run while it is set and names the site settings member to use. The report of the previous run lists up to 64 of its
 unfinished operations, each marked `host_replaced`. In the execution host's
 operation journal it counts as unresolved an unfinished operation, an
 accepted Stop without a completion row, and a cell-admission claim with a
@@ -961,11 +1193,20 @@ exported references. Do not use Save As as an asset-collection operation.
   repeat New or Load. Save is disabled for
   Untitled; Save Scenario as writes it to a project folder and continues
   there. Unsaved Untitled changes are not recovered after a Composer restart.
+  Untitled is also what is open after a start: only its Drafts are opened,
+  nothing is applied. If the `--project` Load is refused, a notice names the
+  reason and Untitled is open instead. If Composer alone is started again
+  while a Scenario is applied, or what is applied cannot be read, no Draft is
+  open: use Load or New.
   Step by step: [Build a Scenario from scratch](../authoring/NEW_SCENARIO.md).
-- **Load Scenario** is New, then Apply of the chosen project. Its components
-  come up **prepared**, never enabled. When the cell is not empty, New and
-  Load ask once, listing what they stop; they also warn about unsaved Draft
-  changes.
+- **Load Scenario** applies the differences from the current cell once.
+  It keeps unchanged live components, including faulted ones. A kept Mock
+  robot keeps its joint positions. Load disables enabled components before
+  installation. If a kept component fails to disable or remains enabled,
+  Load stops there. Components already disabled stay disabled. After
+  installation, check the preparation results on the component rows.
+  A failure before any effect leaves the cell unchanged. New and Load ask
+  for confirmation when the cell is occupied and warn about unsaved edits.
 - A Scenario saved by an earlier version in an older file format is refused
   by Load, and the Load dialog offers **Upgrade and load**. Its confirmation
   lists what the upgrade converts; confirmed, the project folder is converted
@@ -979,12 +1220,20 @@ exported references. Do not use Save As as an asset-collection operation.
 - **Apply** (Deployment) makes the Draft the running configuration. Replaced
   and removed components are disabled and stopped first; affected components
   come back prepared. Apply is refused while a Program run is in progress.
+- **Empty Program.** Apply and Save accept a Program with no nodes and no
+  Scene content, for example to bring up a robot before writing any step.
+  Applying it removes the applied Program from the cell; Execute stays
+  unavailable until a Program is applied. When the Deployment is applied with
+  an empty Program, the Scene is emptied as by New (the confirmation names
+  attached parts); a Program-only Apply keeps the Scene. An unfinished Program (nodes or
+  Scene content that do not form a valid Program) is refused by Apply.
 - **Revert** is offered while the Saved Scenario differs from the Applied
   one. After New, the empty Program has nothing to revert until you edit it;
   then Revert is offered and does the same as Discard (both return to the
   empty Program).
 - **Apply** and **Revert**, of the Program or the Deployment, keep the live
-  Scene: objects stay where they are; only Load and New initialize it. The
+  Scene: objects stay where they are; only Load, New and a Deployment Apply
+  with an empty Program initialize it. The
   confirmation offers **Reload initial scene** (off by default) on every
   Deployment Apply and Revert, and on a Program Apply or Revert when the
   Program's initial scene changes. Once the Apply or Revert is Applied, a
@@ -1008,6 +1257,8 @@ exported references. Do not use Save As as an asset-collection operation.
   (**Prepare all**, **Enable all** in the Components list). On a robot
   controller, Prepare the owner first; Enable acts on members. On a real xArm
   the motors switch on only at Enable ([Real robot setup](REAL_ROBOT_SETUP.md)).
+- The **Motion** panel is in the bottom left corner of the 3D viewer, the
+  **Program** panel in the bottom right.
 - **Execute** (Program panel) starts the Applied Program tree. Every active
   component of the Deployment must be enabled. When some are not, Execute
   offers **Activate and execute**: it prepares and enables every active
@@ -1017,6 +1268,10 @@ exported references. Do not use Save As as an asset-collection operation.
   group, **Resume** continues it, the **All groups** row's **Stop** stops all
   motion in the cell, **Halt** also pauses the tree, and **Reset** ends the
   run ([Stop, Stop all and Halt](#stop-stop-all-and-halt)).
+- A manual operation that ends on a fault keeps the cell blocked until it is
+  reset. **Reset operation** in Robot control clears only that operation.
+  Program **Reset** clears it too; its window names the operation and has a
+  button to **Reset operation**.
 - **Reset robot position** (a Reset option, and **Reset position** on a robot's
   component page) sets the robots to the Deployment's initial joint positions.
   It is offered where every robot's adapter supports it: Mock and Isaac,
@@ -1221,7 +1476,7 @@ codes: [assistant cookbook](ASSISTANT_E2E_COOKBOOK.md).
 
 Scripts and assistants use the same routes: `GET
 /api/deployment/component-catalog` lists the entries (MCP
-`manyforge_deployment` action `component_catalog`); `POST
+`manyforge_read_deployment_component_catalog`); `POST
 /api/deployment/draft/components` adds `components` and `attachments` rows in
 one edit (action `add_components`); `POST /api/deployment/draft/mutations`
 changes or removes existing rows (action `mutate`); `POST
@@ -1231,8 +1486,8 @@ New, and `POST /api/scenario-documents/save` saves the whole Scenario (MCP
 `manyforge_scenario` actions `load`, `new` and `save`). Apply, Load and New answer when they are
 accepted; their outcome is the row with their `request_key` in `apply_commands`
 of `GET /api/deployment/workspace`. `GET /api/components` and `POST
-/api/components/{component_id}/actions` read states and run actions (MCP
-`manyforge_components`).
+/api/components/{component_id}/actions` read states and run actions (MCP `manyforge_read_components` and
+`manyforge_components` respectively).
 
 Inspect before restarting:
 
@@ -1311,7 +1566,7 @@ procedure for physical equipment.
 | `./manyforge run` fails to pull `ghcr.io/pastoriomarco/manyforge:<VERSION>` | No ManyForge image is published for the launcher folder's `VERSION`, or `ghcr.io` is unreachable. Copy the launcher kit out of a published version's image ([option 1](#option-1-run-the-prebuilt-manyforge-image)), or use option 2 or 3. |
 | `pull` fails (`manifest unknown`, `denied`, or a network error) | No image is published for the version in `VERSION` (a checkout that is not a release), or `ghcr.io` is unreachable. Check `cat VERSION` and the network, or use `./scripts/compose-dev.sh build` ([Fall back](#fall-back)). |
 | The first start on a new image compiles everything again | Expected: each image has its own build cache under `.manyforge-dev/images/<image id>/` ([Update](#update-to-a-new-version)). |
-| Start fails with `command failed with exit …: npm ci` | The first start on an image downloads the frontend's npm packages: check the network, then start again. |
+| Start fails with `command failed with exit …: bash /workspace/scripts/frontend-check.sh --install` | The first start on an image downloads the frontend's npm packages: check the network, then start again. |
 | Operator-mode start refused with `built Composer frontend is not a regular file: …/index.html` | The frontend build is missing: run the build step (`./scripts/compose-dev.sh build-native` in operator mode, which the operator launcher runs itself), or pass a built frontend with `--composer-static-dir` ([operator runbook](MANYFORGE_OPERATOR_RUNBOOK.md)). |
 | Site settings refused at start | See [Site file errors](TROUBLESHOOTING.md#site-file-errors). |
 | Project source missing, invalid or changed | Preserve the diagnostic, inspect the named project/source path, and review changes before retrying. Do not bypass identity checks or delete caches blindly. |

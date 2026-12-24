@@ -1,8 +1,8 @@
 # Built-in node catalog. Edit the entries here, then run manyforge_behavior/scripts/generate_effective_node_catalog.py to refresh catalog_digest.
 api_version: manyforge.node_catalog.v4
-content_version: 5.1.0
+content_version: 5.2.0
 catalog_id: manyforge_builtin
-catalog_digest: sha256:eca00404ba0e96fe1b701b37c920627eb9cfa6e75014cae88da526b816aa0799
+catalog_digest: sha256:e60871b4108a77c38f774b6b98b22b87678b90a6fb653459287ad2a935e0b9a9
 schema_types:
   tcp_selector:
     type: object
@@ -359,8 +359,8 @@ schema_types:
           type: scene_resource
       runtime_object_id:
         type: string
-        description: Runtime object id, the object bound to a scene resource during
-          a pick; required for type runtime_object.
+        description: Blackboard key of type scene_resource, read from the node attempt
+          snapshot. Required for type runtime_object.
         required_when:
           type: runtime_object
         allowed_when:
@@ -619,16 +619,18 @@ schema_types:
           min_exclusive: 0.0
       rotation_step_deg:
         type: float
-        description: 'Sampling step of the rotation offsets in degrees, above 0. Omitted:
-          15. Not used when force_vertical_pick is true.'
+        description: 'Sampling step in degrees, above 0. Applies to rotation offsets
+          when force_vertical_pick is false and to continuous symmetry rolls of a
+          part grasp set regardless of force_vertical_pick. Omitted: 15.'
         default: 15.0
         constraints:
           min_exclusive: 0.0
       force_vertical_pick:
         type: bool
-        description: 'When true, pick and approach orientations are a vertical-down
-          orientation derived from the object and no rotation offsets are sampled.
-          Omitted: false.'
+        description: 'When true, the default grasp uses a vertical-down orientation
+          derived from the object. Part grasp sets keep their own orientations and
+          symmetry sampling. No pick or approach rotation offsets are sampled. Omitted:
+          false.'
         default: false
       min_tcp_z_m:
         type: float
@@ -1325,6 +1327,38 @@ schema_types:
       value:
         type: bool
         description: Boolean level to write to the output signal.
+  io_anomaly_reactions:
+    type: object
+    description: 'What an I/O anomaly does beyond its counter and History record,
+      per anomaly: record (default, keys and History only), alarm (also an operator
+      alarm) or fail_node (the affected write node fails). On the device, an anomaly
+      left out is record; on a write node, an anomaly left out takes the device''s
+      setting.'
+    additional_properties: false
+    properties:
+      output_overwritten:
+        type: enum
+        description: A write replaced by a newer write to the same output before it
+          was sent. fail_node fails this write node with io_output_overwritten.
+        values:
+        - record
+        - alarm
+        - fail_node
+      output_externally_set:
+        type: enum
+        description: A confirmed output reads back another value. fail_node fails
+          this write node with io_output_externally_set.
+        values:
+        - record
+        - alarm
+        - fail_node
+      wrong_io_seq_number:
+        type: enum
+        description: The device rejected a command number; the writes concerned fail
+          anyway, so only record or alarm.
+        values:
+        - record
+        - alarm
   output_write_list:
     type: array
     description: 1 to 64 output_write entries, all outputs of one I/O device, each
@@ -1786,6 +1820,16 @@ entries:
       type: float
       constraints:
         min_inclusive: 0.0
+  - id: blend_recheck_goal
+    required: false
+    description: Re-check the next move's goal just before this move blends into it.
+      Every frame the next move's goal uses (target, offset, goal frame) is resolved
+      again against the latest Scene and robot states; if any moved, the blend is
+      not made and the next move is planned again from this move's exact end. Absent
+      or false uses the goal taken when the next move was prepared.
+    default: false
+    schema:
+      type: bool
   - id: triggers
     required: false
     description: Output triggers of this move, at most 8, in order. Each sets one
@@ -2107,6 +2151,16 @@ entries:
       type: float
       constraints:
         min_inclusive: 0.0
+  - id: blend_recheck_goal
+    required: false
+    description: Re-check the next move's goal just before this move blends into it.
+      Every frame the next move's goal uses (target, offset, goal frame) is resolved
+      again against the latest Scene and robot states; if any moved, the blend is
+      not made and the next move is planned again from this move's exact end. Absent
+      or false uses the goal taken when the next move was prepared.
+    default: false
+    schema:
+      type: bool
   - id: triggers
     required: false
     description: Output triggers of this move, at most 8, in order. Each sets one
@@ -2433,6 +2487,16 @@ entries:
       type: float
       constraints:
         min_inclusive: 0.0
+  - id: blend_recheck_goal
+    required: false
+    description: Re-check the next move's goal just before this move blends into it.
+      Every frame the next move's goal uses (target, offset, goal frame) is resolved
+      again against the latest Scene and robot states; if any moved, the blend is
+      not made and the next move is planned again from this move's exact end. Absent
+      or false uses the goal taken when the next move was prepared.
+    default: false
+    schema:
+      type: bool
   - id: triggers
     required: false
     description: Output triggers of this move, at most 8, in order. Each sets one
@@ -2755,6 +2819,30 @@ entries:
       type: array
       items:
         schema_ref: '#/schema_types/mock_signal_simulation'
+  - id: blend_zone_m
+    required: false
+    description: Blend zone in meters, a TCP distance from this move's target, 0 or
+      more; absent or 0 stops exactly at the target. A zone joins this move with the
+      next move of the same robot in the branch, best effort, and is shortened so
+      that neither path is left or joined beyond its middle. It takes effect only
+      when an end without a trip continues to that move (on_no_signal success) and
+      stop_pose_key is omitted. A trip before the joined path takes over stops the
+      robot and the next move does not start. Not blend_radius_m.
+    default: 0.0
+    schema:
+      type: float
+      constraints:
+        min_inclusive: 0.0
+  - id: blend_recheck_goal
+    required: false
+    description: Re-check the next move's goal just before this move blends into it.
+      Every frame the next move's goal uses (target, offset, goal frame) is resolved
+      again against the latest Scene and robot states; if any moved, the blend is
+      not made and the next move is planned again from this move's exact end. Absent
+      or false uses the goal taken when the next move was prepared.
+    default: false
+    schema:
+      type: bool
   - id: triggers
     required: false
     description: Output triggers of this move, at most 8, in order. Each sets one
@@ -3651,6 +3739,75 @@ entries:
       implementation_id: scene_get_object_pose_v1
   observability:
     event_family: manyforge.program.node
+- id: scene.check_object
+  name: Check object
+  category: scene
+  description: Asks the Scene once whether one scene resource is absent, present and
+    free, or carried, and succeeds when that state is one of succeed_when. With target,
+    carried counts only when that target carries the resource. Fails without waiting
+    when the state is another one, or when the Scene cannot be asked. The answer includes
+    this run's own earlier scene changes.
+  stability: stable
+  tags:
+  - scene
+  profiles:
+    min_program_profile: manyforge-cell-v1
+  kind: leaf
+  children:
+    min: 0
+    max: 0
+  parameters:
+  - id: scene_resource_id
+    required: true
+    description: Identifier of the scene resource to check; it may be absent from
+      the Scene.
+    schema:
+      type: string
+      semantic_type: scene_resource
+  - id: succeed_when
+    required: true
+    description: 'States in which the node succeeds, one or more of: absent (not in
+      the Scene), free (in the Scene and not carried) and carried.'
+    schema:
+      type: array
+      min_items: 1
+      max_items: 3
+      items:
+        type: enum
+        values:
+        - absent
+        - free
+        - carried
+  - id: target
+    required: false
+    description: Component and command target that must carry the resource for carried
+      to count; omitted means any carrier. Allowed only when succeed_when includes
+      carried.
+    schema:
+      schema_ref: '#/schema_types/target_reference'
+  required_capabilities:
+  - capability_id: scene.object.query
+    scope: cell_global
+  blackboard:
+    reads: []
+    writes: []
+  execution:
+    awaits_result: true
+    cancellable: false
+    owner_api: scene.query
+    timing:
+      accepted:
+      - stop_here
+      - decide_ahead
+      default: stop_here
+  outcomes:
+    success: matched
+    failure: not_matched
+  runners:
+    program_engine:
+      implementation_id: scene_check_object_v1
+  observability:
+    event_family: manyforge.program.node
 - id: logic.check_condition
   name: Check condition
   category: logic
@@ -3883,7 +4040,8 @@ entries:
   - id: operator
     required: false
     description: 'Comparison: ==, !=, <, <=, >, or >=. Omitted: ==. Ordering operators
-      need numeric keys; bool and string keys accept only == and !=.'
+      need numeric keys; bool, string and tcp_entry (active TCP) keys accept only
+      == and !=.'
     default: ==
     schema:
       type: enum
@@ -3905,6 +4063,7 @@ entries:
       - float64
       - int64
       - string
+      - tcp_entry
   - id: tolerance
     required: false
     description: 'Allowed absolute difference for == and != on numeric keys; 0 or
@@ -3947,6 +4106,9 @@ entries:
     - key_parameter: key
       value_type: string
       missing_key: wait
+    - key_parameter: key
+      value_type: tcp_entry
+      missing_key: wait
     writes: []
   execution:
     awaits_result: true
@@ -3970,8 +4132,8 @@ entries:
   name: Set output
   category: io
   description: Sets one boolean output signal of a component once. Fails when the
-    signal is not a declared output or the write is refused, and a failed write is
-    not resent.
+    signal is not a declared output or the write is refused. A write the device did
+    not apply is resent only as often as automatic_retries allows (default 0).
   stability: stable
   tags:
   - io
@@ -3992,6 +4154,24 @@ entries:
     description: Boolean level to write to the output signal.
     schema:
       type: bool
+  - id: automatic_retries
+    required: false
+    description: Automatic retries of a write the device did not apply (io_output_not_applied),
+      0 to 10; default 0. A retry sends the identical command again. A refused write,
+      an unknown result and a failure chosen by an anomaly reaction are never retried.
+    default: 0
+    schema:
+      type: int
+      constraints:
+        min_inclusive: 0
+        max_inclusive: 10
+  - id: anomaly_reactions
+    required: false
+    description: Reactions to the I/O anomalies for this write, overriding the I/O
+      device's setting anomaly by anomaly; an anomaly left out takes the device's
+      setting (record when the device sets none).
+    schema:
+      schema_ref: '#/schema_types/io_anomaly_reactions'
   required_capabilities:
   - capability_id: io.gpio.set_output
     scope: target_binding
@@ -4020,8 +4200,8 @@ entries:
   category: io
   description: Sets several boolean outputs of one I/O device in one write, applied
     together. Fails when an output is not declared, the outputs are on more than one
-    device, an output is named twice, or the device refuses; a failed write is not
-    resent.
+    device, an output is named twice, or the device refuses. A write the device did
+    not apply is resent only as often as automatic_retries allows (default 0).
   stability: stable
   tags:
   - io
@@ -4038,6 +4218,24 @@ entries:
       level; all on one I/O device, each named once.
     schema:
       schema_ref: '#/schema_types/output_write_list'
+  - id: automatic_retries
+    required: false
+    description: Automatic retries of a write the device did not apply (io_output_not_applied),
+      0 to 10; default 0. A retry sends the identical command again. A refused write,
+      an unknown result and a failure chosen by an anomaly reaction are never retried.
+    default: 0
+    schema:
+      type: int
+      constraints:
+        min_inclusive: 0
+        max_inclusive: 10
+  - id: anomaly_reactions
+    required: false
+    description: Reactions to the I/O anomalies for this write, overriding the I/O
+      device's setting anomaly by anomaly; an anomaly left out takes the device's
+      setting (record when the device sets none).
+    schema:
+      schema_ref: '#/schema_types/io_anomaly_reactions'
   required_capabilities:
   - capability_id: io.gpio.set_output
     scope: target_binding
@@ -5382,10 +5580,14 @@ entries:
 - id: assistant.build_scene_selection
   name: Build scene selection
   category: assistant
-  description: Builds the scene-selection context, which holds the request text and
-    the candidate scene objects, and writes it to output_key. Candidates are every
-    scene object unless candidate_object_ids narrows them; an unavailable scene is
-    handled by unavailable_policy.
+  description: Builds the scene-selection context and writes it to output_key. The
+    model service keeps the full candidate list (poses, shapes, sizes) for the run;
+    the context holds the request text, the candidate ids and scene_context_id, the
+    id of the kept list. The list lives until the node builds again or the run ends.
+    A newer build replaces it, and a value still holding the older scene_context_id
+    (for example a copied key) then fails with selection_context_unavailable. Candidates
+    are every scene object unless candidate_object_ids narrows them; an unavailable
+    scene is handled by unavailable_policy.
   stability: stable
   tags:
   - assistant
@@ -6125,6 +6327,303 @@ entries:
   runners:
     program_engine:
       implementation_id: recovery_apply_offered_action_v1
+  observability:
+    event_family: manyforge.program.node
+- id: data.exchange
+  name: Exchange data
+  category: data
+  description: Run one declared operation on a data exchange device and publish its
+    outputs together.
+  stability: stable
+  tags:
+  - data
+  profiles:
+    min_program_profile: manyforge-cell-v1
+  kind: leaf
+  children:
+    min: 0
+    max: 0
+  parameters:
+  - id: target
+    required: true
+    description: Data exchange component identifier.
+    schema:
+      type: string
+  - id: operation
+    required: true
+    description: Operation name in the imported device description.
+    schema:
+      type: string
+  - id: inputs
+    required: true
+    description: Literal inputs or Blackboard sources at inputs.<name>.
+    schema:
+      type: object
+      additional_properties:
+        type: key_value
+        value_types:
+        - bool
+        - float64
+        - int64
+        - stored_pose
+        - string
+  - id: outputs
+    required: true
+    description: Map each output to a different writable Blackboard key. An absent
+      omittable output clears that key.
+    schema:
+      type: object
+      additional_properties:
+        type: string
+        semantic_type: blackboard_key
+  required_capabilities: []
+  blackboard:
+    reads: []
+    writes:
+    - key_parameter: outputs
+      value_type: bool
+    - key_parameter: outputs
+      value_type: int64
+    - key_parameter: outputs
+      value_type: float64
+    - key_parameter: outputs
+      value_type: string
+    - key_parameter: outputs
+      value_type: stored_pose
+  execution:
+    awaits_result: true
+    cancellable: true
+    owner_api: data.exchange
+    timing:
+      accepted:
+      - stop_here
+      default: stop_here
+  outcomes:
+    success: command_succeeded
+    failure: command_failed
+    interrupted: command_terminal
+  runners:
+    program_engine:
+      implementation_id: data_exchange_v1
+  observability:
+    event_family: manyforge.program.node
+- id: perception.observe_parts
+  name: Observe parts
+  category: perception
+  description: Asks the perception component for one observation of the parts and
+    makes the posed parts scene objects, replacing the component's previous observed
+    parts. Then writes the outcome to outcome_key. observed when at least one part
+    was posed, empty when nothing was detected, nothing_recognised when detections
+    were found but no part was posed. All or nothing. A failed observation changes
+    neither the part list nor the scene and is never empty. A part that failed keeps
+    its failed mark when this observation has a part at the same place. With best_effort,
+    the provider returns the parts posed within best_effort_budget_s and they count
+    as the observation; detections not posed by then are not scene objects. Without
+    it, the observation is complete or fails.
+  stability: stable
+  tags:
+  - perception
+  - bin_picking
+  profiles:
+    min_program_profile: manyforge-cell-v1
+  kind: leaf
+  children:
+    min: 0
+    max: 0
+  parameters:
+  - id: target
+    required: true
+    description: Perception component and its command target that observes the parts.
+    schema:
+      schema_ref: '#/schema_types/target_reference'
+  - id: outcome_key
+    required: true
+    description: 'Blackboard key (string) that receives the outcome: observed, empty
+      or nothing_recognised.'
+    schema:
+      type: string
+      semantic_type: blackboard_key
+  - id: best_effort
+    required: false
+    description: When true, the observation is best effort within best_effort_budget_s
+      (opt-in). Omitted or false, a full observation.
+    default: false
+    schema:
+      type: bool
+  - id: best_effort_budget_s
+    required: false
+    description: Time in seconds, 1 to 600, that a best-effort observation may take.
+      Required when best_effort is true; set it only then.
+    schema:
+      type: float
+      constraints:
+        min_inclusive: 1.0
+        max_inclusive: 600.0
+  required_capabilities:
+  - capability_id: perception.part_list
+    scope: target_binding
+    target_parameter: target
+  blackboard:
+    reads: []
+    writes:
+    - key_parameter: outcome_key
+      value_type: string
+  execution:
+    awaits_result: true
+    cancellable: true
+    owner_api: perception.part_list
+    timing:
+      accepted:
+      - stop_here
+      default: stop_here
+  outcomes:
+    success: observation_applied
+    failure: observation_failed
+    interrupted: cancelled
+  runners:
+    program_engine:
+      implementation_id: perception_observe_parts_v1
+  observability:
+    event_family: manyforge.program.node
+- id: perception.select_next_part
+  name: Select next part
+  category: perception
+  description: Takes the next part of the component's latest observation, in the component's
+    order, and writes its scene object to part_key and its cell-frame pose to part_pose_key,
+    with its class and score when those keys are set. A taken or failed part is not
+    offered again until the next observation. Fails with no_part_pickable when no
+    part is left; the reason is empty, nothing_recognised, all_parts_tried or not_observed
+    (no Observe parts has succeeded in this run).
+  stability: stable
+  tags:
+  - perception
+  - bin_picking
+  profiles:
+    min_program_profile: manyforge-cell-v1
+  kind: leaf
+  children:
+    min: 0
+    max: 0
+  parameters:
+  - id: target
+    required: true
+    description: Perception component and its command target whose parts are selected.
+    schema:
+      schema_ref: '#/schema_types/target_reference'
+  - id: part_key
+    required: true
+    description: Blackboard key (scene resource) that receives the selected part's
+      scene object.
+    schema:
+      type: string
+      semantic_type: blackboard_key
+  - id: part_pose_key
+    required: true
+    description: Blackboard key (stored pose) that receives the selected part's pose
+      in the cell frame.
+    schema:
+      type: string
+      semantic_type: blackboard_key
+  - id: part_class_key
+    required: false
+    description: 'Blackboard key (string) that receives the selected part''s class.
+      Omitted: not written.'
+    schema:
+      type: string
+      semantic_type: blackboard_key
+  - id: part_score_key
+    required: false
+    description: 'Blackboard key (float) that receives the selected part''s score.
+      Omitted: not written.'
+    schema:
+      type: string
+      semantic_type: blackboard_key
+  required_capabilities:
+  - capability_id: perception.part_list
+    scope: target_binding
+    target_parameter: target
+  blackboard:
+    reads: []
+    writes:
+    - key_parameter: part_key
+      value_type: scene_resource
+    - key_parameter: part_pose_key
+      value_type: stored_pose
+    - key_parameter: part_class_key
+      value_type: string
+    - key_parameter: part_score_key
+      value_type: float64
+  execution:
+    awaits_result: true
+    cancellable: false
+    owner_api: perception.part_list
+    timing:
+      accepted:
+      - stop_here
+      default: stop_here
+  outcomes:
+    success: part_selected
+    failure: no_part_pickable
+  runners:
+    program_engine:
+      implementation_id: perception_select_next_part_v1
+  observability:
+    event_family: manyforge.program.node
+- id: perception.mark_part_failed
+  name: Mark part failed
+  category: perception
+  description: Marks the part in part_key failed, so Select next part skips it, also
+    after a new observation that has a part at the same place. Fails with part_not_listed
+    when the part is not in the latest observation. Place it on the failure branch
+    of the pick. A Stop of the Program's own that does not hold the pick fails it,
+    so the part is marked; Halt and the Stops that hold the pick mark nothing.
+  stability: stable
+  tags:
+  - perception
+  - bin_picking
+  profiles:
+    min_program_profile: manyforge-cell-v1
+  kind: leaf
+  children:
+    min: 0
+    max: 0
+  parameters:
+  - id: target
+    required: true
+    description: Perception component and its command target whose part is marked.
+    schema:
+      schema_ref: '#/schema_types/target_reference'
+  - id: part_key
+    required: true
+    description: Blackboard key (scene resource) that holds the part, usually the
+      part_key of Select next part.
+    schema:
+      type: string
+      semantic_type: blackboard_key
+  required_capabilities:
+  - capability_id: perception.part_list
+    scope: target_binding
+    target_parameter: target
+  blackboard:
+    reads:
+    - key_parameter: part_key
+      value_type: scene_resource
+      missing_key: failure
+    writes: []
+  execution:
+    awaits_result: true
+    cancellable: false
+    owner_api: perception.part_list
+    timing:
+      accepted:
+      - stop_here
+      default: stop_here
+  outcomes:
+    success: part_marked
+    failure: part_not_listed
+  runners:
+    program_engine:
+      implementation_id: perception_mark_part_failed_v1
   observability:
     event_family: manyforge.program.node
 skill_cross_references: []

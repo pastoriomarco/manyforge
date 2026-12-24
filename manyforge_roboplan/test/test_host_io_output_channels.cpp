@@ -85,8 +85,15 @@ protected:
       first["provider"].value.emplace<Object>(std::move(provider));
     }
     auto second = std::get<Object>(signals.front().value);
-    second["controllable_component_id"] =
-        core::JsonValueDTO{std::string("device.alias")};
+    if (profile == "ros_set_bool" && !distinct_channel) {
+      // One SetBool service serves one component (OD-497 (32) B10): its
+      // aliases are that component's own signals.
+      second["signal_name"] = core::JsonValueDTO{std::string("alias")};
+      second["resource_role_id"] = core::JsonValueDTO{std::string("alias")};
+    } else {
+      second["controllable_component_id"] =
+          core::JsonValueDTO{std::string("device.alias")};
+    }
     second["source_id"] = core::JsonValueDTO{std::string("source.alias")};
     if (distinct_channel) {
       auto &provider = std::get<Object>(second.at("provider").value);
@@ -192,15 +199,13 @@ TEST_F(HostIoOutputChannelsTest,
       aliases[0].row.descriptor.output_resource;
   auto result = CreateHostIoOutputChannels(std::move(aliases), {}, clock);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"),
-            "host_io_output_address_conflict");
+  EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::host_io_output_address_conflict));
   aliases = Aliases();
   aliases[1].row.descriptor.output_resource =
       core::ResourceId("different.resource");
   result = CreateHostIoOutputChannels(std::move(aliases), {}, clock);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"),
-            "host_io_output_resource_conflict");
+  EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::host_io_output_resource_conflict));
 }
 
 TEST_F(HostIoOutputChannelsTest,
@@ -252,8 +257,7 @@ TEST_F(HostIoOutputChannelsTest,
   aliases[1].provider = aliases[0].provider;
   const auto conflicting_owner = CreateHostIoOutputChannels(aliases, {}, clock);
   ASSERT_FALSE(conflicting_owner.ok());
-  EXPECT_EQ(conflicting_owner.error().details.at("reason"),
-            "host_io_output_occurrence_conflict");
+  EXPECT_TRUE(core::HasReason(conflicting_owner.error(), core::ErrorReason::host_io_output_occurrence_conflict));
 
   aliases[1].actual_driver_owner = aliases[0].actual_driver_owner;
   const auto shared_owner = CreateHostIoOutputChannels(aliases, {}, clock);
@@ -265,8 +269,7 @@ TEST_F(HostIoOutputChannelsTest,
       core::ActiveBundlePublicationGeneration(2U);
   const auto mixed_publications = CreateHostIoOutputChannels(aliases, {}, clock);
   ASSERT_FALSE(mixed_publications.ok());
-  EXPECT_EQ(mixed_publications.error().details.at("reason"),
-            "host_io_output_publication_conflict");
+  EXPECT_TRUE(core::HasReason(mixed_publications.error(), core::ErrorReason::host_io_output_publication_conflict));
 }
 
 TEST_F(HostIoOutputChannelsTest,
@@ -306,15 +309,15 @@ TEST_F(HostIoOutputChannelsTest,
     EXPECT_FALSE(CreateHostIoOutputChannels(aliases, {}, clock).ok());
     {
       auto channels = CreateHostIoOutputChannels(aliases, node, clock, {}, node_owner);
-      ASSERT_TRUE(channels.ok()) << channels.error().message;
+      ASSERT_TRUE(channels.ok()) << channels.error().code;
       ASSERT_EQ(channels.value().size(), 1U);
       const auto provider = std::get<std::shared_ptr<RosBooleanOutputProvider>>(
           channels.value().front().provider);
       EXPECT_EQ(static_cast<bool>(provider->gpio_topic()),
                 std::string_view(profile) == "ros2_control_gpio");
-      EXPECT_EQ(provider->WriteOutput(aliases[0].row.descriptor.signal_id, true, {})
-                    .outcome,
-                core::ActionOutcome::kFailed);
+      // Paused until its occurrence is enabled: nothing is sent.
+      EXPECT_EQ(provider->Send(aliases[0].row.descriptor.signal_id, true, {}).sent,
+                RosOutputSent::kNotSent);
     }
     {
       // A second service or GPIO interface is a distinct channel.
@@ -322,7 +325,7 @@ TEST_F(HostIoOutputChannelsTest,
       ASSERT_NE(distinct[0].row.descriptor.output_resource,
                 distinct[1].row.descriptor.output_resource);
       auto channels = CreateHostIoOutputChannels(distinct, node, clock, {}, node_owner);
-      ASSERT_TRUE(channels.ok()) << channels.error().message;
+      ASSERT_TRUE(channels.ok()) << channels.error().code;
       ASSERT_EQ(channels.value().size(), 2U);
     }
   }
@@ -345,28 +348,24 @@ TEST_F(HostIoOutputChannelsTest,
         aliases[0].row.descriptor.output_resource;
     auto result = CreateHostIoOutputChannels(aliases, node, clock, {}, node_owner);
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().details.at("reason"),
-              "host_io_output_address_conflict");
+    EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::host_io_output_address_conflict));
     aliases = Aliases(false, false, profile);
     aliases[1].row.descriptor.output_resource =
         core::ResourceId("different.resource");
     result = CreateHostIoOutputChannels(aliases, node, clock, {}, node_owner);
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().details.at("reason"),
-              "host_io_output_resource_conflict");
+    EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::host_io_output_resource_conflict));
     aliases = Aliases(false, false, profile);
     aliases[0].row.provider.adapter_fields["pin"] =
         core::JsonValueDTO{1.0}; // No generic profile has adapter fields.
     result = CreateHostIoOutputChannels(aliases, node, clock, {}, node_owner);
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().details.at("reason"),
-              "host_io_output_profile_unqualified");
+    EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::host_io_output_profile_unqualified));
     aliases = Aliases(false, false, profile);
     aliases[0].row.provider.channel = "extra.synthetic.channel";
     result = CreateHostIoOutputChannels(aliases, node, clock, {}, node_owner);
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().details.at("reason"),
-              "host_io_output_profile_unqualified");
+    EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::host_io_output_profile_unqualified));
   }
   node.reset();
   node_owner->quiesce();
@@ -386,7 +385,7 @@ TEST_F(HostIoOutputChannelsTest,
     ASSERT_NE(aliases[0].row.provider.group, aliases[1].row.provider.group);
     ASSERT_EQ(aliases[0].row.provider.topic, aliases[1].row.provider.topic);
     auto channels = CreateHostIoOutputChannels(aliases, node, clock, {}, node_owner);
-    ASSERT_TRUE(channels.ok()) << channels.error().message;
+    ASSERT_TRUE(channels.ok()) << channels.error().code;
     ASSERT_EQ(channels.value().size(), 2U);
     const auto first = std::get<std::shared_ptr<RosBooleanOutputProvider>>(
         channels.value()[0].provider);
@@ -445,7 +444,7 @@ TEST_F(HostIoOutputChannelsTest,
   {
     const auto aliases = Aliases(true, false, "ros2_control_gpio", true);
     auto retained = CreateHostIoOutputChannels({aliases[0]}, node, clock, {}, node_owner);
-    ASSERT_TRUE(retained.ok()) << retained.error().message;
+    ASSERT_TRUE(retained.ok()) << retained.error().code;
     const auto actual = std::get<std::shared_ptr<RosBooleanOutputProvider>>(
                             retained.value().front().provider)
                             ->gpio_topic();
@@ -455,7 +454,7 @@ TEST_F(HostIoOutputChannelsTest,
         {*aliases[0].row.provider.topic, actual}};
     // A different node in the SAME actual ROS context reuses the one pin.
     auto added = CreateHostIoOutputChannels({aliases[1]}, peer, clock, pins, peer_owner);
-    ASSERT_TRUE(added.ok()) << added.error().message;
+    ASSERT_TRUE(added.ok()) << added.error().code;
     ASSERT_EQ(added.value().size(), 1U);
     EXPECT_EQ(std::get<std::shared_ptr<RosBooleanOutputProvider>>(
                   added.value().front().provider)
@@ -467,7 +466,7 @@ TEST_F(HostIoOutputChannelsTest,
     ASSERT_FALSE(wrong_context.ok());
     EXPECT_EQ(wrong_context.error().code, "io_ros_output_setup_failed");
     auto unrelated = CreateHostIoOutputChannels({aliases[0]}, foreign, clock, {}, foreign_owner);
-    ASSERT_TRUE(unrelated.ok()) << unrelated.error().message;
+    ASSERT_TRUE(unrelated.ok()) << unrelated.error().code;
     const auto other = std::get<std::shared_ptr<RosBooleanOutputProvider>>(
                            unrelated.value().front().provider)
                            ->gpio_topic();
@@ -479,14 +478,12 @@ TEST_F(HostIoOutputChannelsTest,
     const auto refused =
         CreateHostIoOutputChannels({aliases[1]}, node, clock, conflict, node_owner);
     ASSERT_FALSE(refused.ok());
-    EXPECT_EQ(refused.error().details.at("reason"),
-              "host_io_output_gpio_topic_conflict");
+    EXPECT_TRUE(core::HasReason(refused.error(), core::ErrorReason::host_io_output_gpio_topic_conflict));
     const std::vector<HostIoGpioTopicPin> absent{
         {*aliases[0].row.provider.topic, {}}};
     const auto no_pin = CreateHostIoOutputChannels({}, node, clock, absent, node_owner);
     ASSERT_FALSE(no_pin.ok());
-    EXPECT_EQ(no_pin.error().details.at("reason"),
-              "host_io_output_gpio_topic_unqualified");
+    EXPECT_TRUE(core::HasReason(no_pin.error(), core::ErrorReason::host_io_output_gpio_topic_unqualified));
   }
   peer.reset();
   peer_owner->quiesce();
@@ -501,7 +498,7 @@ TEST_F(HostIoOutputChannelsTest,
   context->shutdown("GPIO predecessor topic helper complete");
 }
 
-// UR I/O profiles are gone (specs UR_IO_FACTS.md); a row naming one is refused.
+// A row naming a UR I/O profile is refused. See docs/reference/IO_ARCHITECTURE.md.
 TEST_F(HostIoOutputChannelsTest, UrSetIoProfileIsRefused) {
   auto context = std::make_shared<rclcpp::Context>();
   context->init(0, nullptr);
@@ -518,8 +515,7 @@ TEST_F(HostIoOutputChannelsTest, UrSetIoProfileIsRefused) {
     provider.adapter_fields["pin"] = core::JsonValueDTO{1.0};
     const auto result = CreateHostIoOutputChannels(aliases, node, clock, {}, node_owner);
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().details.at("reason"),
-              "host_io_output_profile_unqualified");
+    EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::host_io_output_profile_unqualified));
   }
   node.reset();
   node_owner->quiesce();

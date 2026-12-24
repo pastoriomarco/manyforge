@@ -40,7 +40,7 @@ Value Simulator(const std::string &id = "isaac_sim", const char *lane = "isaac",
 }
 
 Value Intent(Array components) {
-  return Value(Object{{"api_version", Value("manyforge.deployment_intent.v3")},
+  return Value(Object{{"api_version", Value("manyforge.deployment_intent.v4")},
                       {"collision_rules",
                        Value(Array{Value(Object{{"clearance_m", Value(0.001)},
                                                 {"rule_id", Value("everything")}})})},

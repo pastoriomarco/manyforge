@@ -13,6 +13,8 @@
 #include <control_msgs/msg/joint_trajectory_controller_state.hpp>
 #include <control_msgs/msg/speed_scaling_factor.hpp>
 #include <controller_manager_msgs/msg/controller_manager_activity.hpp>
+#include <controller_manager_msgs/srv/configure_controller.hpp>
+#include <controller_manager_msgs/srv/load_controller.hpp>
 #include <controller_manager_msgs/srv/list_controllers.hpp>
 #include <controller_manager_msgs/srv/list_hardware_components.hpp>
 #include <controller_manager_msgs/srv/set_hardware_component_state.hpp>
@@ -33,6 +35,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -76,6 +79,8 @@ public:
 
   void Start() {
     spin_ = std::thread([this] { executor_->spin(); });
+    // cancel() before spin() has started is overwritten by spin().
+    while (!executor_->is_spinning()) std::this_thread::yield();
   }
   void Stop() {
     if (stopped_.exchange(true)) return;
@@ -85,6 +90,10 @@ public:
     executor_->remove_node(node_);
   }
   [[nodiscard]] rclcpp::Node::SharedPtr node() const { return node_; }
+  /// Ends spinning without joining (a callback may still run; `Stop`
+  /// joins later): a waiting executor thread drops its entity references,
+  /// so endpoints released by the peer leave the graph.
+  void CancelSpin() { executor_->cancel(); }
 
 private:
   std::shared_ptr<rclcpp::Context> context_;
@@ -121,6 +130,7 @@ public:
         },
         [this](const std::shared_ptr<ServerGoal>) {
           ++cancel_requests_;
+          while (hold_cancel_answers_ && running_) std::this_thread::yield();
           return rclcpp_action::CancelResponse::ACCEPT;
         },
         [this](const std::shared_ptr<ServerGoal> goal) { Accept(goal); });
@@ -175,6 +185,9 @@ public:
     held->abort(result);
     return true;
   }
+
+  /// A cancel request gets no answer while held, as from a process that ended.
+  void HoldCancelAnswers(bool hold) { hold_cancel_answers_ = hold; }
 
   [[nodiscard]] std::size_t goals_received() const { return goals_received_.load(); }
   [[nodiscard]] std::size_t cancel_requests() const { return cancel_requests_.load(); }
@@ -326,6 +339,7 @@ private:
   std::vector<trajectory_msgs::msg::JointTrajectory> trajectories_;
   std::atomic<std::size_t> goals_received_{0U};
   std::atomic<std::size_t> cancel_requests_{0U};
+  std::atomic<bool> hold_cancel_answers_{false};
   std::atomic<std::uint64_t> samples_{0U};
   std::atomic<bool> running_{true};
   rclcpp::Publisher<control_msgs::msg::JointTrajectoryControllerState>::SharedPtr state_;
@@ -339,13 +353,16 @@ private:
 /// `--inactive`); `switch_controller` activates or deactivates it.
 class FakeControllerManager final : public PeerNode {
 public:
+  /// `activity_published` false: its endpoints are up, its first activity
+  /// report waits for SetActivityPublicationEnabled(true).
   FakeControllerManager(std::string manager, std::string controller,
                         std::string hardware, FakeJtc *jtc,
-                        std::string reset_writer = {})
+                        std::string reset_writer = {}, bool activity_published = true)
       : PeerNode("manyforge_fake_controller_manager"),
         controller_(std::move(controller)), hardware_(std::move(hardware)),
         jtc_(jtc), reset_writer_(std::move(reset_writer)) {
     manager_ = manager;
+    activity_publication_enabled_ = activity_published;
     activity_ = node()->create_publisher<controller_manager_msgs::msg::ControllerManagerActivity>(
         manager + "/activity", rclcpp::QoS(1).reliable().transient_local());
     switch_ = node()->create_service<controller_manager_msgs::srv::SwitchController>(
@@ -443,6 +460,7 @@ public:
           if (response->ok && active && hook) hook();
         });
     ServeListServices();
+    ServeLoadServices();
     if (!reset_writer_.empty()) {
       const auto manager_suffix = manager.rfind('/');
       reset_subscription_ =
@@ -462,6 +480,7 @@ public:
   ~FakeControllerManager() override {
     SetSwitchRepliesPaused(false);
     SetListRepliesPaused(false);
+    SetLoadRepliesPaused(false);
     Stop();
   }
 
@@ -483,6 +502,15 @@ public:
     list_controllers_.reset();
     list_hardware_.reset();
     activity_.reset();
+  }
+
+  /// The controller manager's process gone (OD-524 (3)): its endpoints
+  /// leave the graph, so the handle's activity subscription matches none,
+  /// while a paused switch callback still holds its request unanswered.
+  void Vanish() {
+    activity_publication_enabled_ = false;
+    activity_.reset();
+    CancelSpin();
   }
 
   /// Switch outside CCLC (an unrequested deactivation or restart).
@@ -563,6 +591,54 @@ public:
             },
             rclcpp::ServicesQoS(), list_group_);
   }
+  /// The host's load (OD-488): `load_controller` and `configure_controller`
+  /// answer ok unless the controller is refused; each call is recorded as
+  /// `load:<name>` or `configure:<name>`.
+  void ServeLoadServices() {
+    load_group_ = node()->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    const auto answer = [this](const char *call, const std::string &name) {
+      {
+        std::lock_guard lock(reset_mutex_);
+        load_history_.push_back(std::string(call) + ":" + name);
+      }
+      std::unique_lock lock(reply_mutex_);
+      reply_changed_.wait(lock, [&] { return !load_replies_paused_; });
+      return name != load_refused_ || (configure_only_refusal_ && std::string_view(call) != "configure");
+    };
+    load_ = node()->create_service<controller_manager_msgs::srv::LoadController>(
+        manager_ + "/load_controller",
+        [answer](const std::shared_ptr<controller_manager_msgs::srv::LoadController::Request> request,
+                 std::shared_ptr<controller_manager_msgs::srv::LoadController::Response> response) {
+          response->ok = answer("load", request->name);
+        },
+        rclcpp::ServicesQoS(), load_group_);
+    configure_ = node()->create_service<controller_manager_msgs::srv::ConfigureController>(
+        manager_ + "/configure_controller",
+        [answer](const std::shared_ptr<controller_manager_msgs::srv::ConfigureController::Request> request,
+                 std::shared_ptr<controller_manager_msgs::srv::ConfigureController::Response> response) {
+          response->ok = answer("configure", request->name);
+        },
+        rclcpp::ServicesQoS(), load_group_);
+  }
+  /// Refuse both calls for `name`, or just Configure when requested.
+  void SetLoadRefused(std::string name, bool configure_only = false) {
+    std::lock_guard lock(reply_mutex_);
+    load_refused_ = std::move(name);
+    configure_only_refusal_ = configure_only;
+  }
+  /// A received load or configure is not answered until released.
+  void SetLoadRepliesPaused(bool paused) {
+    {
+      std::lock_guard lock(reply_mutex_);
+      load_replies_paused_ = paused;
+    }
+    reply_changed_.notify_all();
+  }
+  [[nodiscard]] std::vector<std::string> load_history() const {
+    std::lock_guard lock(reset_mutex_);
+    return load_history_;
+  }
+
   /// The state queries are gone (not discovered).
   void DropListServices() {
     list_controllers_.reset();
@@ -683,8 +759,15 @@ private:
       list_hardware_;
   std::atomic<std::size_t> list_requests_{0U};
   bool list_replies_paused_{false};
+  bool load_replies_paused_{false};
+  std::string load_refused_;
+  bool configure_only_refusal_{false};
+  std::vector<std::string> load_history_;
+  rclcpp::Service<controller_manager_msgs::srv::LoadController>::SharedPtr load_;
+  rclcpp::Service<controller_manager_msgs::srv::ConfigureController>::SharedPtr configure_;
   std::string manager_;
   rclcpp::CallbackGroup::SharedPtr list_group_;
+  rclcpp::CallbackGroup::SharedPtr load_group_;
 
   void WaitWhileListRepliesPaused() {
     std::unique_lock lock(reply_mutex_);

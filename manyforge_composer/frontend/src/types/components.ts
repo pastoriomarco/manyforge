@@ -1,8 +1,14 @@
+import type { LaneChange } from './deploymentLanes';
 // Component model v2 wire types.
 // Field names are the contract's, unchanged; the backend owns every value and
 // the GUI only presents it.
+import type { ErrorReference } from '../state/errorReference';
 
-/** A typed error as it crosses every layer: a catalogue code and a message. */
+/**
+ * The Composer's ApplyResult row error (apply_orchestration.py `run_apply`):
+ * a catalogue code and the Composer's composed text. Every other wire error
+ * is a TypedError (LinkError).
+ */
 export interface CodedError {
   code: string;
   message: string;
@@ -17,54 +23,112 @@ export type ComponentActivity = typeof COMPONENT_ACTIVITIES[number];
 export const STREAM_FRESHNESS = ['fresh', 'stale', 'none'] as const;
 export type StreamFreshness = typeof STREAM_FRESHNESS[number];
 
+export const HANDEYE_ACTIONS = ['start_handeye_calibration', 'end_handeye_calibration'] as const;
+export type HandeyeAction = typeof HANDEYE_ACTIONS[number];
+
 /** The capabilities an adapter may declare. */
 export const COMPONENT_CAPABILITIES = [
   'reset_position', 'power_off', 'reboot', 'io_manual_write', 'io_output_readback',
   // Simulator reset (Enable plays, Disable pauses).
-  'sim_reset',
+  'sim_reset', ...HANDEYE_ACTIONS,
 ] as const;
-export type ComponentCapability = string;
+export type ComponentCapability = typeof COMPONENT_CAPABILITIES[number];
 
 /** The four lifecycle actions, offered on every component (Prepare not while enabled). */
 export const LIFECYCLE_ACTIONS = ['prepare', 'enable', 'disable', 'recover'] as const;
-export type ComponentAction = string;
+export const COMPONENT_ACTIONS = [
+  ...LIFECYCLE_ACTIONS, 'reset_position', 'power_off', 'reboot', 'sim_reset', ...HANDEYE_ACTIONS,
+] as const;
+export type ComponentAction = typeof COMPONENT_ACTIONS[number];
 
 export const FAULT_OPERATOR_ACTIONS = ['enable', 'recover', 'none'] as const;
 export type FaultOperatorAction = typeof FAULT_OPERATOR_ACTIONS[number];
 
+/**
+ * Text that entered ManyForge from outside (a controller's text, a process's
+ * output tail): bounded, with its cut marked. The whole text is in the History
+ * record of the error that carries it (its `reference`).
+ */
+export interface ExternalText {
+  text: string;
+  cut: boolean;
+}
+
+/** A state's or latch cause's reason: its typed code only; the catalogue renders the text. */
+export interface ReasonCode {
+  code: string;
+}
+
+/** The details of a `fault_process_exited` fault (the `component_fault` arm). */
+export interface FaultProcessExitedDetails {
+  component_id?: string;
+  controllers_sha256?: string;
+  core_dumped?: boolean;
+  exit_status?: number;
+  fault_code?: string;
+  fault_reason?: string;
+  missing_services?: string[];
+  missing_topic_samples?: string[];
+  pid?: number;
+  robot_description_sha256?: string;
+}
+
+/** A typed cause one level down: the component's fault or stop behind an error. */
+export interface TypedCause {
+  code: string;
+  reason?: string | null;
+  producer: string;
+  external_text?: ExternalText;
+  /** The record that holds this error whole (LinkError.reference). */
+  reference?: ErrorReference;
+}
+
+/** One typed error as the producer sends it: code, reason, typed details, producer and typed cause. */
+export interface TypedError extends TypedCause {
+  details: Record<string, unknown>;
+  cause?: TypedCause;
+}
+
 export interface Fault {
   code: string;
-  message: string;
+  /** The ErrorReason token behind the code. */
+  reason?: string;
   clearable: boolean;
   operator_action: FaultOperatorAction;
   vendor_code?: string;
-  vendor_text?: string;
+  /** The controller's text, or a launch's process output tail. */
+  external_text?: ExternalText;
   /** On an owner's fault, the members it concerns. */
   concerns?: string[];
   since_ns: number;
-  /** The UTC time of the same instant, nanoseconds as decimal text; absent from older owners. */
+  /** The UTC time of the same instant, nanoseconds as decimal text. */
   since_utc_ns?: string;
-  /** A launch fault's last lines of the launched process's output (details `output_tail`). */
-  output_tail?: string;
+  /** Only `fault_process_exited` carries details. */
+  details?: FaultProcessExitedDetails;
+  /** The ManyForge typed error behind the fault, one level (e.g. `fault_ros_transport_failed`
+   * whose executor callback threw `ros_graph_watch_failed`). */
+  cause?: TypedCause;
 }
 
 /** An emergency stop the component reports (a stop, not a fault). */
 export interface ComponentStop {
   code: 'estop';
-  message: string;
   since_ns: number;
-  /** The UTC time of the same instant, nanoseconds as decimal text; absent from older owners. */
+  /** The UTC time of the same instant, nanoseconds as decimal text. */
   since_utc_ns?: string;
   vendor_code?: string;
-  vendor_text?: string;
+  external_text?: ExternalText;
 }
 
 export const ACTION_OUTCOMES = ['succeeded', 'failed', 'unknown'] as const;
 export type ActionOutcome = typeof ACTION_OUTCOMES[number];
 
-export interface ActionError extends CodedError {
+export interface ActionError {
+  code: string;
+  reason?: string;
   vendor_code?: string;
-  vendor_text?: string;
+  external_text?: ExternalText;
+  cause?: TypedCause;
 }
 
 /** One step of a Recover-and-enable action, in order. */
@@ -94,6 +158,7 @@ export interface ComponentStream {
 /** The one view of a component. */
 export interface ComponentState {
   component_id: string;
+  launch_restart_required?: boolean;
   /** The robot controller (owner component) this component is a member of. */
   owner_id?: string;
   /** Its member slot (arm, controller_io, tool_io, ...). */
@@ -101,7 +166,7 @@ export interface ComponentState {
   lifecycle: ComponentLifecycle;
   fault?: Fault;
   stop?: ComponentStop;
-  reason?: CodedError;
+  reason?: ReasonCode;
   activity: ComponentActivity;
   streams: ComponentStream[];
   capabilities: ComponentCapability[];
@@ -144,7 +209,7 @@ export interface CellLatch {
     fault?: Fault;
     stop?: ComponentStop;
     /** Why its activity is unknown, e.g. `stop_unconfirmed` after a Stop that ended uncontained. */
-    reason?: CodedError;
+    reason?: ReasonCode;
   }[];
 }
 
@@ -154,12 +219,11 @@ export type RecoveryEligibility = typeof RECOVERY_ELIGIBILITIES[number];
 /** What stands between a component and Enable, as the operator confirms it. */
 export interface RecoveryCause {
   code: string;
-  message: string;
-  vendor_code: string | null;
-  vendor_text: string | null;
   clearable: boolean;
   operator_action: FaultOperatorAction;
   concerns: string[];
+  vendor_code?: string;
+  external_text?: ExternalText;
 }
 
 export interface RecoveryComponent {
@@ -207,9 +271,17 @@ export interface SignalSample {
   controller_owned?: boolean;
 }
 
+export type IoOutputWriteDetail = 'superseded' | 'effect_not_observed';
+
+export const IO_OUTPUT_WRITE_DETAIL_TEXT: Record<IoOutputWriteDetail, string> = {
+  superseded: 'A later write replaced a value before it was sent.',
+  effect_not_observed: 'The device provides no read-back for a value that was sent.',
+};
+
 export interface SetOutputResult {
   outcome: ActionOutcome;
-  error?: CodedError;
+  error?: TypedError;
+  details?: IoOutputWriteDetail[];
 }
 
 /** The core-held signal derived for every eligible output. */
@@ -223,7 +295,8 @@ export function ioSignalId(controllableComponentId: string, signalName: string):
   return `${controllableComponentId}/${signalName}`;
 }
 
-export interface RunBlockedReason extends CodedError {
+export interface RunBlockedReason {
+  code: string;
   component_id?: string;
   rule_id?: string;
   signal_id?: string;
@@ -231,6 +304,8 @@ export interface RunBlockedReason extends CodedError {
   scope?: string;
   /** `rule_holds` with scope execution_groups: the components it holds. */
   component_ids?: string[];
+  /** `component_unhealthy` / `cell_latched`: the component's fault or stop behind it. */
+  cause?: TypedCause;
 }
 
 export interface RunReadiness {
@@ -248,7 +323,7 @@ export interface ProgramRunEnd {
   end_reason: RunEndReason;
   details: {
     node_instance_id?: string;
-    error?: CodedError;
+    error?: TypedError;
     stopped_by?: 'operator' | 'rule';
     rule_id?: string;
     component_id?: string;
@@ -273,6 +348,7 @@ export interface ApplyPreview {
     disposition: ApplyDisposition;
     reasons: string[];
     restarts: boolean;
+    lane?: LaneChange;
   }[];
   /** What the Preview was computed from; sent back verbatim with its Apply. */
   scope: Record<string, unknown>;
@@ -334,6 +410,7 @@ export interface ApplyResult {
   components: {
     component_id: string;
     disposition: ApplyDisposition;
+    lane?: LaneChange;
     /** Absent for a removed component. */
     lifecycle_after?: ComponentLifecycle;
     /** This component's failed step; the Apply continued with the others. */

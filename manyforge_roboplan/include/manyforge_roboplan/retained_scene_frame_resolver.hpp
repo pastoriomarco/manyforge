@@ -596,7 +596,8 @@ private:
   ResolveFrameWithCandidateState(
       const core::SceneFrameRefDTO &reference,
       const core::SceneFrameResolutionContextDTO &context,
-      const core::ControlledStateDTO *predicted_state) const;
+      const core::ControlledStateDTO *predicted_state,
+      const core::ObservedStatePublicationDTO *captured = nullptr) const;
   std::shared_ptr<Impl> impl_;
 };
 

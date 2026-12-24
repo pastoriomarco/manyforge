@@ -23,7 +23,7 @@ function controller(customTcps: JsonValue[] = [pen]) {
       draft: {
         id: 'draft', revision: 1,
         document: {
-          api_version: 'manyforge.deployment_intent.v3',
+          api_version: 'manyforge.deployment_intent.v4',
           components: [{ component_id: 'lite6_robot', component_profile_id: 'lite6_mock_commanded_v0',
             custom_tcps: customTcps }],
           attachments: [],

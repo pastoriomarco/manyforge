@@ -44,6 +44,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          target: native-toolchain
           platforms: linux/amd64
           cache-from: type=gha,scope=manyforge-dev
           cache-to: type=gha,scope=manyforge-dev,mode=max,ignore-error=true
@@ -89,6 +90,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          target: native-toolchain
           platforms: linux/amd64
           load: true
           tags: manyforge-asan-ci:${{ github.sha }}

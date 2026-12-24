@@ -38,7 +38,9 @@ lanes:
 A model without a vendor adapter (UR, the tools) names its own
 `controllers_file` (in the model folder) instead. It is a controllers template:
 
-- one `/**/controller_manager:` block (the component's manager);
+- one `/**/controller_manager:` block (the component's manager; each start
+  of the component's launch runs it as `controller_manager_g<N>` and names
+  the block after it);
 - `__controller__` where the row's controller is named;
 - an arm's `joints: [__joint__]` and one
   `__joint__: {..., max_deceleration_on_cancel: null}` line, which becomes one

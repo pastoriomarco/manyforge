@@ -14,6 +14,7 @@ import unicodedata
 
 import rfc8785
 
+from .error_render import TypedFailure
 from .identity import ApplicationRole, parse_application_start_id
 
 
@@ -41,25 +42,30 @@ MAX_MANAGER_COMMAND_TIMEOUT_SECONDS = 60.0
 _SHA256_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
-class HeadlessApiError(RuntimeError):
+class HeadlessApiError(TypedFailure):
     """Stable failure returned by a headless owner or projection adapter.
 
     `producer` names the owner that produced the error (`headless_api` unless
     it forwards another owner's refusal, for example `component_manager`).
+    `reason`, `details`, `external_text`, `cause` and `reference` are the
+    typed error's members in the schema's JSON form (C18, C19, OD-547).
     """
 
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        *,
-        details: Mapping[str, Any] | None = None,
-        producer: str = "headless_api",
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.details = deepcopy(dict(details or {}))
-        self.producer = producer
+    default_producer = "headless_api"
+
+
+def program_run_details() -> dict[str, None]:
+    """The details of a ProgramRun-arm code (error_details.yaml `program_run`)
+    that names no run or claim: the arm's nullable members, null. The encoders
+    write them for every such error; a Headless-raised one carries them too."""
+
+    return {"claim_generation": None, "program_run_id": None}
+
+
+# The members of the schema's one error form (LinkError).
+_TYPED_ERROR_MEMBERS = frozenset(
+    {"code", "reason", "details", "producer", "cause", "external_text", "reference"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,8 +84,7 @@ class HeadlessApiConfig:
     # OD-216: the Manager is not answering when its status stream shows no new
     # tick of its main loop for this long (or the stream ended).
     freshness_milliseconds: int = 2_000
-    historian_queue_capacity: int = 1_024
-    historian_record_retention: int = 100_000
+    historian_queue_capacity: int | None = None
     # Limits connecting to the Manager's command socket only; a connected
     # command waits for the Manager's answer, ended by the reply or the
     # Manager closing the connection (OD-298 (a)).
@@ -252,8 +257,6 @@ class HeadlessCorePort(Protocol):
 
     def lookup_component_frame(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
 
-    def program_frame_facts(self, identities: Mapping[str, Any]) -> dict[str, Any]: ...
-
     def viewer_model_urdf(self) -> ViewerModelAsset: ...
 
     def viewer_model_resource(
@@ -290,9 +293,22 @@ class HeadlessCorePort(Protocol):
     ) -> dict[str, Any]: ...
     def history_captures(self, *, before_capture_id: int | None, limit: int) -> dict[str, Any]: ...
     def history_detail(self, sequence: int) -> dict[str, Any]: ...
+    def history_event(self, event_id: str) -> dict[str, Any]: ...
     def record_client_incident(self, **kwargs: Any) -> dict[str, Any]: ...
 
     def record_activity(self, record: Mapping[str, Any]) -> dict[str, Any]: ...
+
+    def record_request_rejections(
+        self,
+        *,
+        source: str | None,
+        window_start_ns: int,
+        window_end_ns: int,
+        count: int,
+        first_rejection: Mapping[str, Any],
+    ) -> dict[str, Any]: ...
+
+    def record_history_export(self, record: Mapping[str, Any]) -> dict[str, Any]: ...
 
     def historian_health(self) -> dict[str, Any]: ...
 
@@ -300,6 +316,10 @@ class HeadlessCorePort(Protocol):
         self,
         record: Mapping[str, Any],
     ) -> dict[str, Any]: ...
+
+    def set_operation_room_subscription(self, subscription: Any | None) -> None: ...
+
+    def committed_operation_sequence(self) -> int: ...
 
     def ingest_operation_event(self, **kwargs: Any) -> dict[str, Any]: ...
 
@@ -318,7 +338,9 @@ class HeadlessCorePort(Protocol):
 
     def observe_operation_table(self, operations_json: str) -> dict[str, Any]: ...
 
-    def observe_component_faults(self, faults_json: str) -> dict[str, Any]: ...
+    def observe_component_faults(
+        self, faults_json: str, component_states_json: str = "[]",
+    ) -> dict[str, Any]: ...
 
     def history_disk_signals(self) -> dict[str, Any]: ...
 
@@ -414,15 +436,9 @@ def native_rule(method: str, *arguments: Any) -> Any:
         and isinstance(error, dict)
         and isinstance(error.get("code"), str)
         and error["code"]
-        and isinstance(error.get("message"), str)
-        and set(error) <= {"code", "details", "message"}
+        and set(error) <= _TYPED_ERROR_MEMBERS
     ):
-        details = error.get("details")
-        raise HeadlessApiError(
-            error["code"],
-            error["message"],
-            details=details if isinstance(details, dict) else None,
-        )
+        raise HeadlessApiError.from_typed(error)
     raise HeadlessApiError(
         "headless_projection_response_invalid",
         f"native {method} returned an invalid envelope",
@@ -455,7 +471,6 @@ class NativeHeadlessCore:
                 config.application_start_id,
                 config.freshness_milliseconds,
                 config.historian_queue_capacity,
-                config.historian_record_retention,
                 # History is the Manager's (S1.10b, OD-416 D4): its
                 # manager-history.sock in the Manager run root.
                 str(config.manager_run_root),
@@ -579,13 +594,11 @@ class NativeHeadlessCore:
             error = envelope["error"]
             if (
                 isinstance(error, dict)
-                and set(error) == {"code", "message"}
-                and isinstance(error["code"], str)
+                and isinstance(error.get("code"), str)
                 and error["code"]
-                and isinstance(error["message"], str)
-                and error["message"]
+                and set(error) <= _TYPED_ERROR_MEMBERS
             ):
-                raise HeadlessApiError(error["code"], error["message"])
+                raise HeadlessApiError.from_typed(error)
         raise HeadlessApiError(
             "headless_projection_response_invalid",
             f"native {method} returned an invalid envelope",
@@ -607,13 +620,11 @@ class NativeHeadlessCore:
             error = envelope["error"]
             if (
                 isinstance(error, dict)
-                and set(error) == {"code", "message"}
                 and isinstance(error.get("code"), str)
                 and error["code"]
-                and isinstance(error.get("message"), str)
-                and error["message"]
+                and set(error) <= _TYPED_ERROR_MEMBERS
             ):
-                raise HeadlessApiError(error["code"], error["message"])
+                raise HeadlessApiError.from_typed(error)
         if ok is not True or set(envelope) != {"bytes", "metadata", "ok"}:
             raise HeadlessApiError(
                 "headless_projection_response_invalid",
@@ -750,9 +761,9 @@ class NativeHeadlessCore:
     def apply_manager_status_frame(self, frame: bytes) -> dict[str, Any]:
         """Apply one Manager status stream frame to the one mirror (OD-216).
 
-        Returns ``{control_changed, scene_changes, tick_advanced, viewer_changed}``
-        (``scene_changes``: a usable ``scene_changes`` value
-        ``{application_start_id, records}`` or None, OD-400); raises the frame's own code for
+        Returns ``{control_changed, history_changed, scene_change, tick_advanced, viewer_changed}``
+        (``scene_change``: a ``scene_change`` frame's record
+        ``{application_start_id, record}`` or None, OD-400); raises the frame's own code for
         an ``error`` frame and ``manager_status_stream_invalid`` for an
         invalid one."""
 
@@ -765,6 +776,11 @@ class NativeHeadlessCore:
         """The status subscription ended; True when it was connected."""
 
         return bool(self._native.mark_manager_status_disconnected())
+
+    def history_watermark(self) -> dict[str, Any] | None:
+        """Latest committed History sequence for the current Manager start."""
+        value = self._native.history_watermark()
+        return None if value is None else json.loads(value)
 
     def viewer_pose_sources(self) -> tuple[str, str] | None:
         """Scene-runtime payload and pose sessions (canonical JSON) while the
@@ -807,14 +823,6 @@ class NativeHeadlessCore:
         return self._require_object(
             self._invoke("assistant_mode_context", mode_id),
             method="assistant_mode_context",
-        )
-
-    def program_frame_facts(self, identities: Mapping[str, Any]) -> dict[str, Any]:
-        # The applied read's frame facts, made again from their identities by
-        # the same capture (S1.10).
-        encoded = rfc8785.dumps(dict(identities)).decode("utf-8")
-        return self._require_object(
-            self._invoke("program_frame_facts", encoded), method="program_frame_facts",
         )
 
     def lookup_component_frame(self, request: Mapping[str, Any]) -> dict[str, Any]:
@@ -911,6 +919,13 @@ class NativeHeadlessCore:
             method="history_detail",
         )
 
+    def history_event(self, event_id: str) -> dict[str, Any]:
+        """One record by its `event_id` (OD-547 (1))."""
+        return self._require_object(
+            self._invoke("history_event", event_id),
+            method="history_event",
+        )
+
     def history_captures(self, *, before_capture_id: int | None, limit: int) -> dict[str, Any]:
         return self._require_object(
             self._invoke(
@@ -940,16 +955,46 @@ class NativeHeadlessCore:
         )
 
     def record_activity(self, record: Mapping[str, Any]) -> dict[str, Any]:
-        """One component action or Apply terminal (``activity_history``)."""
+        """One component action or Apply terminal (``activity_history``):
+        the record keeps its error whole up to History's record ceiling (the
+        native check); the receipt's ``reference`` is the one Headless gave
+        the error (OD-547 (1))."""
 
         encoded = rfc8785.dumps(dict(record))
-        if len(encoded) > 64 * 1024:
-            raise HeadlessApiError(
-                "activity_record_invalid", "activity record exceeds its byte bound"
-            )
         return self._require_object(
             self._invoke("record_activity", encoded.decode("utf-8")),
             method="record_activity",
+        )
+
+    def record_request_rejections(
+        self,
+        *,
+        source: str | None,
+        window_start_ns: int,
+        window_end_ns: int,
+        count: int,
+        first_rejection: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """One source's edge rejections in one closed window (C25)."""
+
+        return self._require_object(
+            self._invoke(
+                "record_request_rejections",
+                source,
+                window_start_ns,
+                window_end_ns,
+                count,
+                rfc8785.dumps(dict(first_rejection)).decode("utf-8"),
+            ),
+            method="record_request_rejections",
+        )
+
+    def record_history_export(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        """One History export run (OD-550 (7)): its filters and its caller."""
+
+        return self._require_object(
+            self._invoke("record_history_export", rfc8785.dumps(dict(record)).decode("utf-8")),
+            method="record_history_export",
         )
 
     def historian_health(self) -> dict[str, Any]:
@@ -984,6 +1029,12 @@ class NativeHeadlessCore:
             method="commit_program_model_attempt",
         )
 
+    def set_operation_room_subscription(self, subscription: Any | None) -> None:
+        self._native.set_operation_room_subscription(subscription)
+
+    def committed_operation_sequence(self) -> int:
+        return int(self._native.committed_operation_sequence())
+
     def ingest_operation_event(self, **kwargs: Any) -> dict[str, Any]:
         return self._require_object(
             self._invoke("ingest_operation_event", **kwargs),
@@ -1013,9 +1064,14 @@ class NativeHeadlessCore:
             method="observe_operation_table",
         )
 
-    def observe_component_faults(self, faults_json: str) -> dict[str, Any]:
+    def observe_component_faults(
+        self, faults_json: str, component_states_json: str = "[]",
+    ) -> dict[str, Any]:
         return self._require_object(
-            self._invoke("observe_component_faults", faults_json=faults_json),
+            self._invoke(
+                "observe_component_faults",
+                faults_json=faults_json, component_states_json=component_states_json,
+            ),
             method="observe_component_faults",
         )
 

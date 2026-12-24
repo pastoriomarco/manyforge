@@ -4,6 +4,7 @@
 #include <manyforge_core/collision/collision_validation_coordinator.hpp>
 #include <manyforge_core/collision/ordered_contact_validation.hpp>
 #include <manyforge_core/types/reason_codes.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -787,6 +788,23 @@ void CollisionValidationCoordinator::apply_windowed_contact_constraints(
   (void)trajectory;
 }
 
+CollisionValidationCoordinator::OccupancyMapPassPin::OccupancyMapPassPin(
+    CollisionValidationCoordinator& coordinator, const CollisionWorldSnapshot& snapshot,
+    CollisionValidationDecisionBundle& bundle)
+    : coordinator_(coordinator) {
+  auto& pin = coordinator_.occupancy_map_;
+  pin = coordinator_.config_.occupancy_map ? coordinator_.config_.occupancy_map.Share()
+                                           : read_occupancy_map(snapshot);
+  bundle.decision.occupancy_map_revision.reset();
+  if (snapshot.occupancy_map_source && pin) {
+    bundle.decision.occupancy_map_revision = pin->revision;
+  }
+}
+
+CollisionValidationCoordinator::OccupancyMapPassPin::~OccupancyMapPassPin() {
+  coordinator_.occupancy_map_.reset();
+}
+
 CollisionQuery CollisionValidationCoordinator::make_query(
     const RobotStateDTO& state, std::int64_t waypoint_index,
     std::optional<std::int64_t> time_from_start_ns,
@@ -803,6 +821,7 @@ CollisionQuery CollisionValidationCoordinator::make_query(
   query.distance_request_mode = distance_request_mode_;
   query.selected_distance_pairs = selected_distance_pairs_;
   query.clearance_margins = config_.clearance_margins;
+  query.occupancy_map = occupancy_map_.Share();
   if (config_.per_state_timeout_ns > 0) {
     query.timeout_budget_ns = config_.per_state_timeout_ns;
   }
@@ -842,6 +861,7 @@ CollisionValidationCoordinator::run_pass_once(
   prepare_distance_selection();
   CollisionValidationDecisionBundle bundle;
   bundle.borrowed_world_revision = snapshot.revision;
+  const OccupancyMapPassPin occupancy_map_pin(*this, snapshot, bundle);
 
   evaluator_.reset();
 
@@ -1019,6 +1039,7 @@ CollisionValidationCoordinator::query_trajectory_range_unclassified(
   bundle.decision.severity = CollisionDecisionSeverity::kNone;
   bundle.decision.action = CollisionDecisionAction::kDispatch;
   bundle.decision.collision_world_revision = snapshot.revision;
+  const OccupancyMapPassPin occupancy_map_pin(*this, snapshot, bundle);
 
   begin_index = std::min(begin_index, trajectory.waypoints.size());
   end_index = std::min(end_index, trajectory.waypoints.size());
@@ -1087,7 +1108,7 @@ CollisionValidationDecisionBundle CollisionValidationCoordinator::finalize_prequ
   prepare_distance_selection();
   evaluator_.reset();
   if (!evaluator_.restore_support_contact_state(entering_support_state)) {
-    throw std::invalid_argument("ordered collision-validation support state does not match policy");
+    throw ProblemError("entering_support_state", ProblemKind::mismatch);
   }
 
   const bool was_cancelled = queried.cancelled;

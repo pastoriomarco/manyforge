@@ -117,8 +117,27 @@ struct ProgramFrameResolutionContextDTO final {
   std::vector<KinematicFramePathDTO> kinematic_paths;
   std::vector<KinematicStatePathViewDTO> kinematic_state_path_views;
   std::int64_t captured_at_ns{};
+  /// Local prediction only. The publication and captured views remain the
+  /// observations on which the predecessor's end coordinates are projected.
+  std::optional<ControlledStateDTO> speculative_start{};
+
+  [[nodiscard]] const ControlledStateDTO& resolution_start() const noexcept {
+    return speculative_start ? *speculative_start : start_state;
+  }
 
   [[nodiscard]] bool valid() const noexcept {
+    if (speculative_start) {
+      const auto& end = *speculative_start;
+      if (end.controllable_component_id != start_state.controllable_component_id ||
+          end.command_target_id != start_state.command_target_id ||
+          end.control_binding_id != start_state.control_binding_id ||
+          end.control_binding_revision != start_state.control_binding_revision ||
+          end.active_control_configuration_id != start_state.active_control_configuration_id ||
+          end.active_control_configuration_generation != start_state.active_control_configuration_generation ||
+          end.resources != start_state.resources || end.joint_names != start_state.joint_names ||
+          end.positions.size() != start_state.positions.size())
+        return false;
+    }
     const bool envelope_valid =
         !binding.program_revision.empty() &&
         !binding.program_binding_id.empty() &&

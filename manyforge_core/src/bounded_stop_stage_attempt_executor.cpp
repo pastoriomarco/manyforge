@@ -1,3 +1,5 @@
+#include <pthread.h>
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -5,13 +7,13 @@
 #include <limits>
 #include <manyforge_core/bounded_stop_stage_attempt_executor.hpp>
 #include <manyforge_core/time/stuck_drain_wait.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <mutex>
 #include <stdexcept>
 #include <stop_token>
 #include <thread>
 #include <utility>
 #include <vector>
-#include <pthread.h>
 
 namespace manyforge::core {
 
@@ -47,9 +49,7 @@ class BoundedStopStageAttemptExecutor::Impl final {
             kMaximumPrequalifiedStopStageAttemptLanes / kMaxStopEscalationStages ||
         capacity != prequalified_max_live_participants * kMaxStopEscalationStages ||
         capacity > kMaximumPrequalifiedStopStageAttemptLanes) {
-      throw std::invalid_argument(
-          "Stop-stage attempt capacity must equal the prequalified live "
-          "participant bound times eight stages");
+      throw ProblemError("capacity", ProblemKind::mismatch);
     }
     slots_.reserve(capacity_);
     for (std::size_t index = 0U; index < capacity_; ++index) {

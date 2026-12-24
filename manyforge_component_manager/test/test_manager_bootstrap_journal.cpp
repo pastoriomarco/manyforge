@@ -950,9 +950,10 @@ TEST(
     FAIL() << "pre-manifest state must require a clean canonical bootstrap";
   } catch (const ManagerStateMarkerMissingError& error) {
     EXPECT_EQ(error.error().code, "runtime_compatibility_manifest_missing");
-    EXPECT_EQ(error.error().details.at("retryable"), "false");
-    EXPECT_EQ(error.error().details.at("required_action"),
-              "clean_canonical_bootstrap");
+    const auto* details =
+        core::DetailsOf<link::ErrorDetailsLinkVersionT>(error.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->required_action, "clean_canonical_bootstrap");
   }
   EXPECT_EQ(DirectoryEntryNames(directory.path()), before_entries);
   EXPECT_EQ(ReadFileBytes(journal_path), before_journal);

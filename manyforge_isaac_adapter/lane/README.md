@@ -26,7 +26,9 @@ joint commands on ROS topics.
 - **Robots** run the ros2_control lane, like Mock and Real. This lane
   contributes the hardware section (`topic_based_ros2_control/TopicBasedSystem`),
   the controller manager's process settings (no memory locking, thread
-  priority 50) and the static transform `universe` → `<prefix>world`. A model
+  priority 50) and the scene frame `universe`. The execution host publishes
+  the cell frame at identity under `universe` and each root component at
+  its pose in the cell. A model
   of a vendor with an adapter (xArm, row key `vendor`) runs that vendor's
   controllers, as on the real lane; any other model (UR) runs this lane's
   template (`controllers.template.yaml`). The generic generator writes the run

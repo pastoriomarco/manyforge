@@ -24,11 +24,12 @@ for the commit(s) on this branch. See AGENTS.md and CONTRIBUTING.md.
 ## Checklist
 
 - [ ] PR targets `dev` (not `main`); topic branch name `feature/<x>`, `fix/<x>`, or `docs/<x>` if using one
+- [ ] Every commit carries a DCO sign-off (`git commit -s`; see CONTRIBUTING.md)
 - [ ] Tests added or updated for the behavior change
 - [ ] `CHANGELOG.md` updated under the upcoming release section if user-visible
 - [ ] `./scripts/ci/verify-version-sync.sh` passes locally
 - [ ] Bash files I touched pass `bash -n`
-- [ ] Frontend changes pass `cd manyforge_composer/frontend && npm run build`
+- [ ] Frontend changes pass `scripts/frontend-check.sh` (in the Lyrical image)
 - [ ] AGENTS.md / CONTRIBUTING.md / README updated if workflow changed
 - [ ] **Workbench behavior change** (`scripts/compose-dev.sh`, `scripts/dev-workbench.py`, `scripts/lib/workbench_session.py`, `scripts/lib/export_retention.py`): `docs/operations/DEVELOPMENT_WORKBENCH.md` updated in this PR
 - [ ] For non-trivial diffs: `/codex:review` run and findings addressed

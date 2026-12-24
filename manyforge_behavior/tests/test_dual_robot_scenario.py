@@ -186,7 +186,7 @@ def test_both_variants_are_registered_as_qualified_scenarios() -> None:
         manifest = load_strict_json_yaml(path / "scenario.yaml")
         assert manifest["scenario_id"] == SCENARIO_NAMES[variant]
         deployment = load_strict_json_yaml(path / "deployment.yaml")
-        assert deployment["api_version"] == "manyforge.deployment_intent.v3"
+        assert deployment["api_version"] == "manyforge.deployment_intent.v4"
         # Each robot's gripper is its own mounted component.
         # The Lite 6 and the UR5e are robot controllers: each owner and every member.
         assert {row["component_id"] for row in deployment["components"]} == {

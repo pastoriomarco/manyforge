@@ -44,12 +44,14 @@ from manyforge_operator.run_session import (
     read_disk,
 )
 
+from .activity_history import typed_members
 from .native import HeadlessApiError
 
 _LOGGER = logging.getLogger(__name__)
 
-#: The Halt's source label; the run status names its cause from it.
-HALT_SOURCE_LABEL = "headless.disk_cannot_keep_records"
+#: The Halt's source label, a catalog reason token; the run status names its
+#: cause from it.
+HALT_SOURCE_LABEL = "disk_cannot_keep_records"
 #: How often the writers' levels are read (memory only).
 SIGNAL_PERIOD_SECONDS = 0.1
 #: How often free space is read: a sampling period, not a timeout.
@@ -106,6 +108,7 @@ class DiskRecordsCheck:
         journal_signals: Callable[[], tuple[bool, bool]],
         halt: Callable[[], Mapping[str, Any]],
         observe_condition: Callable[[Mapping[str, Any]], Any],
+        record_halt_failure: Callable[[str, Mapping[str, Any]], Any] | None = None,
         reader: Callable[[Path], tuple[int, DiskReading]] | None = None,
         clock: Callable[[], float] = time.monotonic,
         signal_period: float = SIGNAL_PERIOD_SECONDS,
@@ -118,12 +121,15 @@ class DiskRecordsCheck:
         self._journal_signals = journal_signals
         self._halt = halt
         self._observe_condition = observe_condition
+        self._record_halt_failure = record_halt_failure
         self._reader = reader or fd_folder_reader()
         self._clock = clock
         self._signal_period = signal_period
         self._read_period = read_period
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # A Halt that was not accepted, until History was given it.
+        self._halt_failure: tuple[str, Mapping[str, Any]] | None = None
         # Owned by the check's thread (or by `step` in tests).
         self._next_read = float("-inf")
         # writer -> latest free bytes of its folder's file system (None when
@@ -190,6 +196,13 @@ class DiskRecordsCheck:
             self._leave()
         if self._published != self._wanted:
             self._publish()
+        if self._halt_failure is not None:
+            # After the alarm. The log line stays: this disk may not take the
+            # record.
+            outcome, error = self._halt_failure
+            self._halt_failure = None
+            if self._record_halt_failure is not None:
+                self._record_halt_failure(outcome, error)
 
     def _read_history(self) -> tuple[bool, bool]:
         try:
@@ -239,11 +252,21 @@ class DiskRecordsCheck:
         for writer, full in ((OPERATION_JOURNAL, journal_full), (EVENT_HISTORY, history_full)):
             folder = next((item for item in self._folders if item.writer == writer), None)
             if full and folder is not None:
-                return self._details(
-                    "queue_full", folder, self._free.get(writer), writer,
-                    f"Disk not taking records: {_WRITER_TEXT[writer]} could not write its "
-                    f"records ({folder.path}). Check the disk.",
+                # History's queue is full only when a record overflowed it
+                # (`historian_queue_overflow`): records arrived faster than
+                # they were written, from a stalled disk or from the cell's
+                # record rate; the text names both. A full disk is the floor
+                # rule above.
+                headline = (
+                    "History fell behind: records arrived faster than "
+                    f"{_WRITER_TEXT[writer]} could write them ({folder.path}). The disk "
+                    "may have stalled, or the cell is recording faster than History can "
+                    "write. The alarm clears once they are written; then press Execute."
+                    if writer == EVENT_HISTORY
+                    else f"Disk not taking records: {_WRITER_TEXT[writer]} could not write its "
+                    f"records ({folder.path}). Check the disk."
                 )
+                return self._details("queue_full", folder, self._free.get(writer), writer, headline)
         return None
 
     def _details(
@@ -276,8 +299,12 @@ class DiskRecordsCheck:
                 error = response.get("error")
                 code = error.get("code") if isinstance(error, dict) else None
                 _LOGGER.error("disk check Halt was refused (%s); not retried", code)
+                self._halt_failure = ("refused", error if isinstance(error, dict) else {})
         except HeadlessApiError as error:
-            _LOGGER.error("disk check Halt could not be sent (%s); not retried", error.code)
+            # Not sent, or sent on the urgent link and its outcome unknown
+            # (the link ended, OD-541 (5)): never resent (OD-214).
+            _LOGGER.error("disk check Halt failed (%s); not retried", error.code)
+            self._halt_failure = ("unknown", typed_members(error))
 
     def _leave(self) -> None:
         self.active = False

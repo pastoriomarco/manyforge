@@ -34,7 +34,12 @@ def test_retained_environment_manifest_is_fresh_and_build_owned() -> None:
     assert retained.catalog_digest == environment.catalog.catalog_digest
     assert retained.executable_registry == environment.registry.rows
     # + rules.set_active, io.clear_outside_change, operator.request_choice, motion.stop_groups
-    assert len(retained.executable_registry) == 53  # OD-432 io.set_outputs
+    # OD-432 io.set_outputs; content 5.2.0 the three perception nodes (OD-459); data.exchange
+    # + scene.check_object
+    assert len(retained.executable_registry) == 58
+    [exchange] = [row for row in retained.executable_registry if row.node_id == "data.exchange"]
+    assert exchange.engine_id == "program_engine"
+    assert exchange.implementation_id == "data_exchange_v1"
     assert len(retained.executable_packages) == 1
     assert retained.source_coverage
     assert any(
@@ -190,7 +195,7 @@ def test_environment_digest_changes_when_covered_source_changes(
 def test_source_package_version_comes_from_project_metadata() -> None:
     assert (
         generate_builtin_node_environment_manifest().executable_packages[0].package_version
-        == "0.4.2"
+        == "0.5.0"
     )
 
 

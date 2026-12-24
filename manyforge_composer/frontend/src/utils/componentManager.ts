@@ -52,21 +52,25 @@ export const COMPONENT_KIND_LABELS: Record<ComponentCatalogKind, string> = {
   robot: 'Robot',
   tool: 'Tool',
   io_device: 'I/O device',
+  data_exchange: 'Data exchange device',
   pose_source: 'Pose source',
   ai_model: 'AI model',
   sensor: 'Sensor',
   assistant: 'AI assistant',
   simulator: 'Simulator',
+  perception: 'Perception',
 };
 
 /** The kind a row's `runtime_kind` names (other rows carry a robot or tool model). */
 const RUNTIME_KINDS: Record<string, ComponentCatalogKind> = {
   io_provider: 'io_device',
+  data_exchange: 'data_exchange',
   pose_source: 'pose_source',
   ai_model: 'ai_model',
   sensor: 'sensor',
   assistant: 'assistant',
   simulator: 'simulator',
+  perception: 'perception',
 };
 
 /** The Deployment intent's component id rule (`deployment_intent.py`). */
@@ -128,9 +132,42 @@ export function withoutRobotController(
   };
 }
 
-/** The tool mounted on a component's `flange` in the Draft, or null. */
-export function toolOnFlange(document: Record<string, JsonValue> | null, componentId: string): string | null {
-  return fromDraft(document).toolOn(componentId, 'flange');
+/**
+ * The tool that carries a component's End-effector TCP in the Draft, or null
+ * (the GUI form of C++ `CellKinematicIndex::tool_on`): the primary child of
+ * its `flange`, else the first with a TCP, else the first. A camera is never
+ * the tool; a tool that carries a tool on its own `flange` (the D435 bracket)
+ * passes through to it.
+ */
+export function toolOnFlange(
+  document: Record<string, JsonValue> | null,
+  componentId: string,
+  profiles: Readonly<Record<string, ComponentProfileFacts>>,
+): string | null {
+  const factsOf = new Map(draftComponents(document).map((row) => [
+    row.component_id as string,
+    typeof row.component_profile_id === 'string' ? profiles[row.component_profile_id] : undefined,
+  ]));
+  const rows = draftAttachments(document).filter((row) => (
+    row.parent.interface === 'flange' && !factsOf.get(row.child.componentId)?.tags.includes('camera')
+  ));
+  // A Draft is unvalidated; `above` only ends a chain that loops.
+  const toolOn = (parent: string, above: readonly string[]): string | null => {
+    let first: string | null = null;
+    let withTcp: string | null = null;
+    for (const row of rows) {
+      if (row.parent.componentId !== parent) continue;
+      let child = row.child.componentId;
+      if (factsOf.get(child)?.tags.includes('tool') && !above.includes(child)) {
+        child = toolOn(child, [...above, child]) ?? child;
+      }
+      if (row.primary) return child;
+      first ??= child;
+      if (withTcp === null && (factsOf.get(child)?.tcpTargets.length ?? 0) > 0) withTcp = child;
+    }
+    return withTcp ?? first;
+  };
+  return toolOn(componentId, [componentId]);
 }
 
 /**
@@ -168,8 +205,9 @@ export function resolvedRobotTcp(
   document: Record<string, JsonValue> | null,
   componentId: string,
   appliedFrames: ReadonlyArray<{ frame_role_id: string; source_link_name: string | null }> | null,
+  profiles: Readonly<Record<string, ComponentProfileFacts>>,
 ): string | null {
-  const tool = toolOnFlange(document, componentId);
+  const tool = toolOnFlange(document, componentId, profiles);
   if (tool !== null) return `${tool} default TCP`;
   if (appliedFrames === null || !appliedFrames.some((frame) => frame.frame_role_id === 'base')) return null;
   const link = (role: string) => appliedFrames.find((frame) => frame.frame_role_id === role)?.source_link_name ?? null;
@@ -198,7 +236,7 @@ export function componentManagerRows(
   profiles: Readonly<Record<string, ComponentProfileFacts>> = {},
 ): ComponentManagerRow[] {
   const applied = new Set(appliedIds ?? []);
-  if (document?.api_version !== 'manyforge.deployment_intent.v3') {
+  if (document?.api_version !== 'manyforge.deployment_intent.v4') {
     return [...applied].sort().map((id): ComponentManagerRow => ({
       componentId: id, profileId: null, kind: null, mount: null, owner: null, role: null, active: true, change: 'applied',
       depth: 0,
@@ -420,6 +458,7 @@ export function componentFrameTargets(
   targets: readonly SourceModelTarget[] | null,
   document: Record<string, JsonValue> | null,
   componentId: string,
+  profiles: Readonly<Record<string, ComponentProfileFacts>>,
 ): ComponentFrameTarget[] {
   return (targets ?? []).filter((target) => target.component_id === componentId).map((target) => {
     const frames = target.frames.map((frame) => ({
@@ -428,14 +467,14 @@ export function componentFrameTargets(
     return {
       targetId: target.target_id,
       frames,
-      resolvedTcp: resolvedRobotTcp(document, componentId, target.frames),
+      resolvedTcp: resolvedRobotTcp(document, componentId, target.frames, profiles),
     };
   }).sort((left, right) => left.targetId.localeCompare(right.targetId));
 }
 
 /** The authored gripper rows of a Draft (intent components or compiled runtime units). */
 function gripperRows(document: Record<string, JsonValue> | null): Array<Record<string, JsonValue>> {
-  const holders = document?.api_version === 'manyforge.deployment_intent.v3'
+  const holders = document?.api_version === 'manyforge.deployment_intent.v4'
     ? document.components : record(document?.graph)?.runtime_units;
   return (Array.isArray(holders) ? holders : []).flatMap((holder) => {
     const configuration = record(record(holder)?.configuration);

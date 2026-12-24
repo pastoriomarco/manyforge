@@ -12,9 +12,11 @@ from manyforge_behavior import model_source_capture
 from manyforge_behavior.model_source_capture import (
     SCENE_MESH_CLOSURE_SCHEMA,
     SceneMeshPathError,
+    activation_scene_mesh_uris,
     capture_program_scene_meshes,
     decode_model_source_artifact,
     program_scene_mesh_uris,
+    rebase_scene_mesh_path,
     resolve_scene_mesh_path,
 )
 from manyforge_behavior.project_paths import ProjectPathError, ProjectPathRule
@@ -137,7 +139,7 @@ def test_capture_rows_are_sorted_unique_and_cover_node_parameters(layout) -> Non
     assert program_scene_mesh_uris(program) == sorted(
         {"meshes/part.stl", absolute, "../shared/meshes/table.obj"})
     closure = capture_program_scene_meshes(
-        program, project_folder=layout["project"], paths=_roots(layout))
+        program, {}, project_folder=layout["project"], paths=_roots(layout))
     assert closure["schema_version"] == SCENE_MESH_CLOSURE_SCHEMA
     rows = closure["meshes"]
     assert [row["resource_uri"] for row in rows] == program_scene_mesh_uris(program)
@@ -162,14 +164,14 @@ def test_capture_rows_are_sorted_unique_and_cover_node_parameters(layout) -> Non
 def test_capture_of_no_program_or_no_mesh_is_empty(layout) -> None:
     for program in (None, {"scene": {"objects": []}, "nodes": []}):
         assert capture_program_scene_meshes(
-            program, project_folder=layout["project"], paths=_roots(layout)
+            program, {}, project_folder=layout["project"], paths=_roots(layout)
         ) == {"schema_version": SCENE_MESH_CLOSURE_SCHEMA, "meshes": []}
 
 
 def test_capture_refuses_an_unresolvable_mesh(layout) -> None:
     with pytest.raises(SceneMeshPathError) as raised:
         capture_program_scene_meshes(
-            _program("../../outside/secret.stl"), project_folder=layout["project"],
+            _program("../../outside/secret.stl"), {}, project_folder=layout["project"],
             paths=_roots(layout))
     assert raised.value.uri == "../../outside/secret.stl"
 
@@ -179,20 +181,67 @@ def test_capture_bounds(layout, monkeypatch) -> None:
     monkeypatch.setattr(model_source_capture, "MAX_CLOSURE_BYTES", 12)
     with pytest.raises(SceneMeshPathError) as raised:
         capture_program_scene_meshes(
-            program, project_folder=layout["project"], paths=_roots(layout))
+            program, {}, project_folder=layout["project"], paths=_roots(layout))
     assert raised.value.code == "scene_mesh_bounds_exceeded"
     monkeypatch.setattr(model_source_capture, "MAX_CLOSURE_BYTES", 1 << 20)
     monkeypatch.setattr(model_source_capture, "MAX_SCENE_MESH_BYTES", 5)
     with pytest.raises(SceneMeshPathError) as raised:
         capture_program_scene_meshes(
-            program, project_folder=layout["project"], paths=_roots(layout))
+            program, {}, project_folder=layout["project"], paths=_roots(layout))
     assert raised.value.code == "scene_mesh_bounds_exceeded"
     monkeypatch.setattr(model_source_capture, "MAX_SCENE_MESH_BYTES", 1 << 20)
     monkeypatch.setattr(model_source_capture, "MAX_SCENE_MESHES", 1)
     with pytest.raises(SceneMeshPathError) as raised:
         capture_program_scene_meshes(
-            program, project_folder=layout["project"], paths=_roots(layout))
+            program, {}, project_folder=layout["project"], paths=_roots(layout))
     assert raised.value.code == "scene_mesh_bounds_exceeded"
+
+
+def _perception_deployment(*uris: str) -> dict:
+    # One perception component with multiple workpiece meshes, next to a
+    # model-free row.
+    return {"components": [
+        {"component_id": "io", "configuration": {"runtime_kind": "io_provider"}},
+        {"component_id": "bin", "lane": "mock", "configuration": {
+            "runtime_kind": "perception",
+            "runtime_configuration": {"workpiece_model": {
+                "meshes": [{"mesh_resource_uri": uri} for uri in uris],
+            }},
+        }},
+    ]}
+
+
+def test_capture_adds_the_perception_workpiece_meshes(layout) -> None:
+    # The union, sorted and unique: the deployment verifier's
+    # activation_scene_mesh_uris (Program URIs + workpiece URIs).
+    program = _program("meshes/part.stl", "meshes/part.stl")
+    deployment = _perception_deployment("../shared/meshes/table.obj", "meshes/part.stl")
+    assert activation_scene_mesh_uris(program, deployment) == [
+        "../shared/meshes/table.obj", "meshes/part.stl"]
+    assert activation_scene_mesh_uris(None, deployment) == [
+        "../shared/meshes/table.obj", "meshes/part.stl"]
+    closure = capture_program_scene_meshes(
+        None, deployment, project_folder=layout["project"], paths=_roots(layout))
+    assert [row["resource_uri"] for row in closure["meshes"]] == [
+        "../shared/meshes/table.obj", "meshes/part.stl"]
+    # A workpiece mesh follows the same project path rule.
+    with pytest.raises(SceneMeshPathError) as raised:
+        capture_program_scene_meshes(
+            None, _perception_deployment("../../outside/secret.stl"),
+            project_folder=layout["project"], paths=_roots(layout))
+    assert raised.value.uri == "../../outside/secret.stl"
+
+
+def test_rebase_scene_mesh_path(layout) -> None:
+    other = layout["tmp"] / "elsewhere" / "cell.scenario"
+    rebased = rebase_scene_mesh_path(
+        "meshes/part.stl", source_project_folder=layout["project"],
+        destination_project_folder=other)
+    assert os.path.normpath(other / rebased) == str(layout["project"] / "meshes/part.stl")
+    absolute = str(layout["other"] / "meshes/x.stl")
+    assert rebase_scene_mesh_path(
+        absolute, source_project_folder=layout["project"],
+        destination_project_folder=other) == absolute
 
 
 def test_example_programs_resolve_their_meshes() -> None:
@@ -206,7 +255,7 @@ def test_example_programs_resolve_their_meshes() -> None:
     ):
         program = load_strict_json_yaml(program_path)
         closure = capture_program_scene_meshes(
-            program, project_folder=folder, paths=ProjectPathRule([str(root)]))
+            program, {}, project_folder=folder, paths=ProjectPathRule([str(root)]))
         assert len(closure["meshes"]) == 5
 
 

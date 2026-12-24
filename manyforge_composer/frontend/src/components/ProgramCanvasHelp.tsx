@@ -1,4 +1,4 @@
-import type { RefObject } from 'react';
+import { memo, type RefObject } from 'react';
 
 import { OverlayPanel } from './OverlayPanel';
 import { ProgramCategoryIcon, ProgramHeldBadge, ProgramKindSymbol } from './programNodeGlyphs';
@@ -11,6 +11,7 @@ const STATUSES = [
   ['success', 'Success', 'Finished successfully.'],
   ['failure', 'Failure', 'Failed: its own work failed, or its inputs (a key, field, parameter or formula) were missing or invalid when it started; the parent decides what happens next.'],
   ['interrupted', 'Interrupted', 'A cancellable node stopped by a Program Stop, Reset or cancel while executing; not a failure. Halt only freezes it.'],
+  ['suspended', 'Suspended', 'Temporarily paused while a reaction scope runs.'],
 ] as const;
 
 const FAMILIES = [
@@ -33,7 +34,8 @@ const SHORTCUTS = [
  * Legend and short how-to for the Program tree editor, opened by its "?"
  * button. Presentation only.
  */
-export function ProgramCanvasHelp({
+// Static help: memoized, it renders again only when it opens or closes.
+export const ProgramCanvasHelp = memo(function ProgramCanvasHelp({
   open,
   onClose,
   returnFocusRef,
@@ -130,4 +132,4 @@ export function ProgramCanvasHelp({
       </div>
     </OverlayPanel>
   );
-}
+});

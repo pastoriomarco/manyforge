@@ -5,12 +5,8 @@
 #include <manyforge_core/execution_interrupt_support.hpp>
 #include <manyforge_core/types/operation_member_id_json.hpp>
 #include <manyforge_core/types/typed_error.hpp>
-#if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
-#include <manyforge_roboplan/controller_launch_process.hpp>
-#endif
 #include <iostream>
 #include <manyforge_deployment/artifact_codec.hpp>
-#include <mutex>
 #include <set>
 #include <cmath>
 #include <stdexcept>
@@ -18,46 +14,43 @@
 
 namespace manyforge::roboplan_backend::host_detail {
 
+/// The one typed error as this host's JSON error: the schema's canonical
+/// LinkError form (code, reason, details, producer, cause, external_text).
 [[nodiscard]] CanonicalValue ErrorValue(const core::ErrorDTO &error) {
-  CanonicalValue::Object details;
-  details.reserve(error.details.size());
-  for (const auto &[key, value] : error.details) {
-    details.emplace_back(key, CanonicalValue(value));
-  }
-  return CanonicalValue(CanonicalValue::Object{
-      {"code", CanonicalValue(error.code)},
-      {"details", CanonicalValue(std::move(details))},
-      {"message", CanonicalValue(error.message)},
-  });
+  return core::ErrorCanonicalValue(error);
 }
 
+/// `error` as its canonical value, its producer named as `producer` when it
+/// has none of its own.
 [[nodiscard]] CanonicalValue ErrorValue(const core::ErrorDTO &error,
                                         const std::string_view producer) {
-  auto value = ErrorValue(error);
-  auto object = value.as_object();
-  object.emplace_back("producer", CanonicalValue(std::string(producer)));
-  return CanonicalValue(std::move(object));
+  if (!error.producer.empty()) return core::ErrorCanonicalValue(error);
+  auto named = error;
+  named.producer = std::string(producer);
+  return core::ErrorCanonicalValue(named);
 }
 
-[[nodiscard]] CanonicalValue
-ErrorResponse(std::string code, std::string message,
-              std::map<std::string, std::string> details) {
+[[nodiscard]] CanonicalValue ErrorResponse(core::ErrorDTO error) {
   return CanonicalValue(CanonicalValue::Object{
       {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"error", ErrorValue(core::ErrorDTO{std::move(code), std::move(message),
-                                          std::move(details)}, "kernel")},
+      {"error", ErrorValue(error, "kernel")},
       {"ok", CanonicalValue(false)},
   });
 }
 
+/// `execution_command_invalid` for a command whose dispatch threw: a
+/// ManyForge problem or typed error stays typed (its problem in the error's
+/// arm, or as its cause); any other exception's text is outside text.
 [[nodiscard]] core::ErrorDTO ExecutionCommandExceptionError(
     const std::exception &error) {
-  core::ErrorDTO result{"execution_command_invalid", error.what(), {}};
-  if (dynamic_cast<const core::TypedError *>(&error) != nullptr) {
-    const auto cause = core::CauseOf(error, result.code, "kernel");
-    result.details.emplace("cause_code", cause.error.code);
-    result.details.emplace("cause_producer", cause.producer);
-  }
+  if (const auto *problem = dynamic_cast<const core::ProblemError *>(&error))
+    return problem->AsError<link::ErrorDetailsProgramRunT>("execution_command_invalid",
+                                                           std::nullopt, "kernel");
+  auto result = core::MakeError("execution_command_invalid");
+  if (dynamic_cast<const core::TypedError *>(&error) != nullptr)
+    core::SetCause(result, core::CauseOf(error, result.code, "kernel"));
+  else
+    core::SetExternalText(result, error.what());
   return result;
 }
 
@@ -68,11 +61,7 @@ ErrorResponse(std::string code, std::string message,
       {"admission_generation", CanonicalValue(static_cast<double>(
                                    admission.admission_generation.value()))},
       {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"error",
-       ErrorValue(core::ErrorDTO{
-           "execution_owner_not_ready",
-           "the managed execution owner has no active physical product",
-           {}}, "kernel")},
+      {"error", ErrorValue(core::MakeError("execution_owner_not_ready"), "kernel")},
       {"ok", CanonicalValue(false)},
   });
 }
@@ -102,97 +91,117 @@ SceneRevisionValue(const core::SceneRevision &value) {
   });
 }
 
+void CheckMotionPathPreview(const core::MotionPathPreview &path,
+                            const core::RuntimeParticipantBindingDTO &binding,
+                            const std::string *diagnostic_reason) {
+  if (!(!path.joint_names.empty() && path.joint_names.size() <= 256U &&
+        path.joint_names.size() == binding.resources.size() && path.pairs.size() <= 64U &&
+        !path.samples.empty() && path.samples.size() <= 32U))
+    throw core::ProblemError("motion_path_preview", core::ProblemKind::cardinality);
+  std::set<std::string> compiled_names, local_names;
+  for (std::size_t i = 0; i < path.joint_names.size(); ++i) {
+    const auto &resource = binding.resources[i];
+    if (!(resource.source_joint_name.has_value() && !resource.source_joint_name->empty() &&
+          path.joint_names[i] == resource.compiled_resource_name &&
+          compiled_names.insert(path.joint_names[i]).second &&
+          local_names.insert(*resource.source_joint_name).second))
+      throw core::ProblemError("motion_path_preview.joint_names", core::ProblemKind::mismatch);
+  }
+  std::optional<std::pair<std::string, std::string>> previous_pair;
+  for (const auto &pair : path.pairs) {
+    const auto pair_id = std::make_pair(pair.body_a, pair.body_b);
+    if (!(!pair.body_a.empty() && !pair.body_b.empty() && pair.body_a < pair.body_b &&
+          (!previous_pair.has_value() || *previous_pair < pair_id)))
+      throw core::ProblemError("motion_path_preview.pairs", core::ProblemKind::not_canonical);
+    previous_pair = pair_id;
+  }
+  double previous_time = -1.0;
+  for (const auto &sample : path.samples) {
+    if (!(std::isfinite(sample.time_from_start_s) && sample.time_from_start_s >= 0.0 &&
+          sample.time_from_start_s > previous_time &&
+          sample.positions_rad.size() == path.joint_names.size()))
+      throw core::ProblemError("motion_path_preview.samples", core::ProblemKind::not_canonical);
+    previous_time = sample.time_from_start_s;
+    for (const double position : sample.positions_rad)
+      if (!std::isfinite(position))
+        throw core::ProblemError("motion_path_preview.samples.positions_rad", core::ProblemKind::not_finite);
+    std::set<std::size_t> seen;
+    for (const auto &contact : sample.contacts) {
+      if (!(contact.pair_index < path.pairs.size() && seen.insert(contact.pair_index).second))
+        throw core::ProblemError("motion_path_preview.samples.contacts", core::ProblemKind::duplicate);
+      if (!(contact.disposition == core::MotionPreviewContactDisposition::kAllowed ||
+            contact.disposition == core::MotionPreviewContactDisposition::kRefused ||
+            contact.disposition == core::MotionPreviewContactDisposition::kUnknown))
+        throw core::ProblemError("motion_path_preview.samples.contacts.disposition",
+                                 core::ProblemKind::unsupported);
+    }
+    if (!(sample.status == core::MotionPreviewSampleStatus::kChecked ||
+          sample.status == core::MotionPreviewSampleStatus::kUnknown))
+      throw core::ProblemError("motion_path_preview.samples.status", core::ProblemKind::unsupported);
+    if (diagnostic_reason != nullptr) {
+      std::set<std::size_t> seen_violations;
+      for (const auto &violation : sample.clearance_violations)
+        if (!(violation.pair_index < path.pairs.size() &&
+              seen_violations.insert(violation.pair_index).second &&
+              std::isfinite(violation.distance_m) && std::isfinite(violation.required_clearance_m) &&
+              violation.distance_m > 0.0 && violation.distance_m < violation.required_clearance_m))
+          throw core::ProblemError("motion_path_preview.samples.clearance_violations",
+                                   core::ProblemKind::invalid_value);
+    }
+  }
+  if (diagnostic_reason != nullptr) {
+    const bool known_kind = path.diagnostic_kind == "validated_path" ||
+                            path.diagnostic_kind == "collision_disabled_path" ||
+                            path.diagnostic_kind == "collision_disabled_ik_pose" ||
+                            path.diagnostic_kind == "collision_disabled_ik_path";
+    if (diagnostic_reason->empty() || !known_kind)
+      throw core::ProblemError("motion_path_preview.diagnostic_kind", core::ProblemKind::unsupported);
+    if (path.diagnostic_kind == "collision_disabled_ik_pose" && path.samples.size() != 1U)
+      throw core::ProblemError("motion_path_preview.samples", core::ProblemKind::cardinality);
+    if (path.diagnostic_kind == "collision_disabled_ik_path" && path.samples.size() < 2U)
+      throw core::ProblemError("motion_path_preview.samples", core::ProblemKind::cardinality);
+  }
+}
+
 [[nodiscard]] CanonicalValue MotionPathPreviewValue(
     const core::MotionPathPreview &path,
     const core::RuntimeParticipantBindingDTO &binding,
     const std::string *diagnostic_reason) {
-  Require(!path.joint_names.empty() && path.joint_names.size() <= 256U &&
-              path.joint_names.size() == binding.resources.size() &&
-              path.pairs.size() <= 64U && !path.samples.empty() &&
-              path.samples.size() <= 32U,
-          "motion path preview exceeds its shape limits");
+  CheckMotionPathPreview(path, binding, diagnostic_reason);
   CanonicalValue::Array source_names;
-  std::set<std::string> compiled_names, local_names;
-  for (std::size_t i = 0; i < path.joint_names.size(); ++i) {
-    const auto &resource = binding.resources[i];
-    Require(resource.source_joint_name.has_value() &&
-                !resource.source_joint_name->empty() &&
-                path.joint_names[i] == resource.compiled_resource_name &&
-                compiled_names.insert(path.joint_names[i]).second &&
-                local_names.insert(*resource.source_joint_name).second,
-            "motion path preview crosses its source-local binding");
-    source_names.emplace_back(*resource.source_joint_name);
-  }
+  for (std::size_t i = 0; i < path.joint_names.size(); ++i)
+    source_names.emplace_back(*binding.resources[i].source_joint_name);
   CanonicalValue::Array pairs;
-  std::optional<std::pair<std::string, std::string>> previous_pair;
-  for (const auto &pair : path.pairs) {
-    const auto pair_id = std::make_pair(pair.body_a, pair.body_b);
-    Require(!pair.body_a.empty() && !pair.body_b.empty() &&
-                pair.body_a < pair.body_b &&
-                (!previous_pair.has_value() || *previous_pair < pair_id),
-            "motion path preview contains an invalid pair");
-    previous_pair = pair_id;
+  for (const auto &pair : path.pairs)
     pairs.emplace_back(CanonicalValue::Object{
         {"body_a", CanonicalValue(pair.body_a)},
         {"body_b", CanonicalValue(pair.body_b)}});
-  }
   CanonicalValue::Array samples;
-  double previous_time = -1.0;
   for (const auto &sample : path.samples) {
-    Require(std::isfinite(sample.time_from_start_s) &&
-                sample.time_from_start_s >= 0.0 &&
-                sample.time_from_start_s > previous_time &&
-                sample.positions_rad.size() == path.joint_names.size(),
-            "motion path preview contains an invalid sample");
-    previous_time = sample.time_from_start_s;
     CanonicalValue::Array positions, contacts;
-    for (const double position : sample.positions_rad) {
-      Require(std::isfinite(position), "motion path preview contains a nonfinite position");
-      positions.emplace_back(position);
-    }
-    std::set<std::size_t> seen;
+    for (const double position : sample.positions_rad) positions.emplace_back(position);
     for (const auto &contact : sample.contacts) {
-      Require(contact.pair_index < path.pairs.size() &&
-                  seen.insert(contact.pair_index).second,
-              "motion path preview contains an invalid contact");
-      const char *disposition = nullptr;
-      switch (contact.disposition) {
-        case core::MotionPreviewContactDisposition::kAllowed: disposition = "allowed"; break;
-        case core::MotionPreviewContactDisposition::kRefused: disposition = "refused"; break;
-        case core::MotionPreviewContactDisposition::kUnknown: disposition = "unknown"; break;
-      }
-      Require(disposition != nullptr, "motion path preview contains an invalid disposition");
+      const char *disposition =
+          contact.disposition == core::MotionPreviewContactDisposition::kAllowed   ? "allowed"
+          : contact.disposition == core::MotionPreviewContactDisposition::kRefused ? "refused"
+                                                                                   : "unknown";
       contacts.emplace_back(CanonicalValue::Object{
           {"pair_index", CanonicalValue(static_cast<double>(contact.pair_index))},
           {"disposition", CanonicalValue(disposition)}});
     }
-    const char *status = nullptr;
-    switch (sample.status) {
-      case core::MotionPreviewSampleStatus::kChecked: status = "checked"; break;
-      case core::MotionPreviewSampleStatus::kUnknown: status = "unknown"; break;
-    }
-    Require(status != nullptr, "motion path preview contains an invalid status");
     CanonicalValue::Object sample_value{
         {"time_from_start_s", CanonicalValue(sample.time_from_start_s)},
         {"positions_rad", CanonicalValue(std::move(positions))},
         {"contacts", CanonicalValue(std::move(contacts))},
-        {"status", CanonicalValue(status)}};
+        {"status", CanonicalValue(sample.status == core::MotionPreviewSampleStatus::kChecked ? "checked"
+                                                                                             : "unknown")}};
     if (diagnostic_reason != nullptr) {
       CanonicalValue::Array violations;
-      std::set<std::size_t> seen_violations;
-      for (const auto &violation : sample.clearance_violations) {
-        Require(violation.pair_index < path.pairs.size() &&
-                    seen_violations.insert(violation.pair_index).second &&
-                    std::isfinite(violation.distance_m) &&
-                    std::isfinite(violation.required_clearance_m) &&
-                    violation.distance_m > 0.0 &&
-                    violation.distance_m < violation.required_clearance_m,
-                "motion path preview contains an invalid clearance violation");
+      for (const auto &violation : sample.clearance_violations)
         violations.emplace_back(CanonicalValue::Object{
             {"pair_index", CanonicalValue(static_cast<double>(violation.pair_index))},
             {"distance_m", CanonicalValue(violation.distance_m)},
             {"required_clearance_m", CanonicalValue(violation.required_clearance_m)}});
-      }
       sample_value.emplace_back("clearance_violations", CanonicalValue(std::move(violations)));
     }
     samples.emplace_back(std::move(sample_value));
@@ -202,201 +211,11 @@ SceneRevisionValue(const core::SceneRevision &value) {
       {"pairs", CanonicalValue(std::move(pairs))},
       {"samples", CanonicalValue(std::move(samples))}};
   if (diagnostic_reason != nullptr) {
-    Require(!diagnostic_reason->empty() &&
-                (path.diagnostic_kind == "validated_path" ||
-                 path.diagnostic_kind == "collision_disabled_path" ||
-                 path.diagnostic_kind == "collision_disabled_ik_pose" ||
-                 path.diagnostic_kind == "collision_disabled_ik_path"),
-            "motion path preview contains an invalid diagnostic identity");
-    Require(path.diagnostic_kind != "collision_disabled_ik_pose" || path.samples.size() == 1U,
-            "motion IK diagnostic must contain exactly one sample");
-    Require(path.diagnostic_kind != "collision_disabled_ik_path" || path.samples.size() >= 2U,
-            "motion IK path diagnostic must contain at least two samples");
     value.emplace_back("schema_version", CanonicalValue("manyforge.motion_preview_diagnostic.v2"));
     value.emplace_back("kind", CanonicalValue(path.diagnostic_kind));
     value.emplace_back("reason", CanonicalValue(*diagnostic_reason));
   }
   return CanonicalValue(std::move(value));
-}
-
-[[nodiscard]] CanonicalValue MotionPreviewReceiptValue(
-    const core::MotionPreviewResultDTO &preview,
-    const core::OperationIntentDTO &intent,
-    const core::ContentDigest &intent_digest,
-    const core::RuntimeParticipantBindingDTO &direct_control_binding,
-    const CanonicalValue &path_preview) {
-  const auto &binding = direct_control_binding;
-  const auto &final_state = preview.final_controlled_state;
-  Require(preview.resolved_tcp.has_value(),
-          "motion preview has no exact Active TCP capture");
-  const auto &tcp = *preview.resolved_tcp;
-  constexpr std::uint64_t kMaxExactJsonInteger = 9007199254740991ULL;
-  Require(tcp.registration_generation > 0U &&
-              tcp.registration_generation <= kMaxExactJsonInteger &&
-              tcp.sequence <= kMaxExactJsonInteger,
-          "motion preview Active TCP capture is not representable");
-  Require(
-      final_state.resources.size() == binding.resources.size() &&
-          final_state.joint_names.size() == binding.resources.size() &&
-          final_state.positions.size() == binding.resources.size() &&
-          preview.start_state.joint_names.size() == binding.resources.size() &&
-          preview.start_state.positions_rad.size() == binding.resources.size(),
-      "motion preview result crosses its direct-control resource shape");
-
-  CanonicalValue::Array source_joint_names;
-  CanonicalValue::Array start_positions;
-  CanonicalValue::Array final_positions;
-  source_joint_names.reserve(binding.resources.size());
-  start_positions.reserve(binding.resources.size());
-  final_positions.reserve(binding.resources.size());
-  for (std::size_t index = 0U; index < binding.resources.size(); ++index) {
-    const auto &resource = binding.resources[index];
-    Require(resource.source_joint_name.has_value() &&
-                final_state.resources[index] == resource.resource_id &&
-                final_state.joint_names[index] ==
-                    resource.compiled_resource_name &&
-                preview.start_state.joint_names[index] ==
-                    resource.compiled_resource_name,
-            "motion preview result crosses its source-local binding");
-    const auto *angular =
-        std::get_if<core::AngularPositionDTO>(&final_state.positions[index]);
-    Require(angular != nullptr,
-            "joint motion preview returned a non-angular terminal state");
-    source_joint_names.emplace_back(*resource.source_joint_name);
-    start_positions.emplace_back(preview.start_state.positions_rad[index]);
-    final_positions.emplace_back(angular->value_rad);
-  }
-
-  CanonicalValue::Object receipt{
-      {"collision_world_revision",
-       CanonicalValue(CanonicalValue::Object{
-           {"content_hash",
-            CanonicalValue(preview.collision_world_revision.content_hash)},
-           {"revision_id", CanonicalValue(static_cast<double>(
-                               preview.collision_world_revision.revision_id))},
-       })},
-      {"commit_eligible", CanonicalValue(true)},
-      {"final_positions_rad", CanonicalValue(std::move(final_positions))},
-      {"final_tcp_pose", PoseValue(preview.final_tcp_pose)},
-      {"graph_revision", CanonicalValue(binding.graph_revision.value())},
-      {"intent_digest", CanonicalValue(intent_digest.value())},
-      {"program_binding_id",
-       CanonicalValue(binding.program_binding_id.value())},
-      {"program_revision", CanonicalValue(binding.program_revision.value())},
-      {"program_run_id", RunValue(intent.program_run_id)},
-      {"request_key", CanonicalValue(RequestKeyText(intent.request_context.request_key))},
-      {"required_capability_id",
-       CanonicalValue(
-           intent.participants.front().required_capability_id.value())},
-      {"retained_bundle_id",
-       CanonicalValue(binding.retained_bundle_id.value())},
-      {"scene_revision",
-       SceneRevisionValue(
-           preview.projection_binding.projection_revision.scene_revision)},
-      {"schema_version",
-       CanonicalValue("manyforge.direct_control_motion_preview.v5")},
-      {"resolved_tcp", CanonicalValue(CanonicalValue::Object{
-          {"entry", CanonicalValue(CanonicalValue::Object{
-              {"target", CanonicalValue(CanonicalValue::Object{
-                  {"component_id", CanonicalValue(tcp.entry.target.component_id.value())},
-                  {"command_target_id", CanonicalValue(tcp.entry.target.command_target_id.value())}})},
-              {"frame", CanonicalValue(CanonicalValue::Object{
-                  {"component_id", CanonicalValue(tcp.entry.frame.component_id.value())},
-                  {"frame_id", CanonicalValue(tcp.entry.frame.frame_id.value())}})}})},
-          {"source", CanonicalValue(
-              tcp.source == core::PreviewTcpCaptureSource::kJointFlangeFallback ? "joint_flange_fallback" :
-              tcp.source == core::PreviewTcpCaptureSource::kExplicitEntry ? "explicit_entry" : "active_tcp")},
-          {"registration_generation", CanonicalValue(static_cast<double>(tcp.registration_generation))},
-          {"sequence", CanonicalValue(static_cast<double>(tcp.sequence))}})},
-      {"path_preview", path_preview},
-      {"source_joint_names", CanonicalValue(std::move(source_joint_names))},
-      {"start_positions_rad", CanonicalValue(std::move(start_positions))},
-      {"target", CanonicalValue(CanonicalValue::Object{
-          {"component_id", CanonicalValue(binding.controllable_component_id.value())},
-          {"command_target_id", CanonicalValue(binding.command_target_id.value())}})},
-  };
-  const core::ContentDigest receipt_digest(content_identity::sha256_digest(
-      content_identity::canonical_json(CanonicalValue(receipt))));
-  receipt.emplace_back("receipt_digest",
-                       CanonicalValue(receipt_digest.value()));
-  return CanonicalValue(std::move(receipt));
-}
-
-[[nodiscard]] CanonicalValue CapabilityCommandPreviewReceiptValue(
-    const core::CapabilityCommandPreviewResultDTO &preview,
-    const core::OperationIntentDTO &intent,
-    const core::ContentDigest &intent_digest,
-    const std::optional<RetainedGripperPositionLimits> &limits) {
-  const auto &binding = preview.binding;
-  Require(binding.resources.size() == 1U,
-          "capability-command preview has no exact scalar resource");
-  const auto &resource = binding.resources.front();
-  const bool model_backed = resource.source_joint_name.has_value();
-  Require(
-      binding.command_schema.has_value() &&
-          preview.command_request.gripper_id ==
-              binding.command_target_id.value() &&
-          preview.command_request.joint_name ==
-              resource.compiled_resource_name &&
-          model_backed == limits.has_value() &&
-          (!limits.has_value() ||
-           (limits->coordinate_kind == resource.coordinate_kind &&
-            std::isfinite(limits->lower_position) &&
-            std::isfinite(limits->upper_position) &&
-            limits->lower_position <= limits->upper_position &&
-            limits->lower_position <= preview.command_request.target_position &&
-            preview.command_request.target_position <=
-                limits->upper_position)) &&
-          std::isfinite(preview.command_request.target_position),
-      "capability-command preview crosses its direct-control binding");
-  const auto coordinate_kind =
-      resource.coordinate_kind == core::CoordinateKind::kAngular ? "angular_rad"
-                                                                 : "linear_m";
-  const auto &source_coordinate_name = model_backed
-                                           ? *resource.source_joint_name
-                                           : resource.compiled_resource_name;
-  CanonicalValue::Object receipt{
-      {"command_schema_id",
-       CanonicalValue(binding.command_schema->command_schema_id.value())},
-      {"command_schema_revision",
-       CanonicalValue(binding.command_schema->command_schema_revision.value())},
-      {"commit_eligible", CanonicalValue(true)},
-      {"coordinate_kind", CanonicalValue(coordinate_kind)},
-      {"graph_revision", CanonicalValue(binding.graph_revision.value())},
-      {"intent_digest", CanonicalValue(intent_digest.value())},
-      {"max_position", limits.has_value()
-                           ? CanonicalValue(limits->upper_position)
-                           : CanonicalValue(nullptr)},
-      {"min_position", limits.has_value()
-                           ? CanonicalValue(limits->lower_position)
-                           : CanonicalValue(nullptr)},
-      {"program_binding_id",
-       CanonicalValue(binding.program_binding_id.value())},
-      {"program_revision", CanonicalValue(binding.program_revision.value())},
-      {"program_run_id", RunValue(intent.program_run_id)},
-      {"request_key", CanonicalValue(RequestKeyText(intent.request_context.request_key))},
-      {"required_capability_id",
-       CanonicalValue(
-           intent.participants.front().required_capability_id.value())},
-      {"retained_bundle_id",
-       CanonicalValue(binding.retained_bundle_id.value())},
-      {"schema_version",
-       CanonicalValue(
-           "manyforge.direct_control_capability_command_preview.v3")},
-      {"source_coordinate_name", CanonicalValue(source_coordinate_name)},
-      {"source_kind",
-       CanonicalValue(model_backed ? "model_role" : "component_local")},
-      {"target_position",
-       CanonicalValue(preview.command_request.target_position)},
-      {"target", CanonicalValue(CanonicalValue::Object{
-          {"component_id", CanonicalValue(binding.controllable_component_id.value())},
-          {"command_target_id", CanonicalValue(binding.command_target_id.value())}})},
-  };
-  const core::ContentDigest receipt_digest(content_identity::sha256_digest(
-      content_identity::canonical_json(CanonicalValue(receipt))));
-  receipt.emplace_back("receipt_digest",
-                       CanonicalValue(receipt_digest.value()));
-  return CanonicalValue(std::move(receipt));
 }
 
 [[nodiscard]] CanonicalValue
@@ -727,11 +546,9 @@ std::optional<CanonicalValue::Object> EngineControlEndValue(
     const core::Result<core::OperationReadProjectionDTO> &read, const core::RequestKey &request_key,
     const std::uint64_t revision_after_acceptance) {
   // production_ports.py 4446-4473, decided where the operation's state is.
-  const auto failed = [](const std::string_view code, const std::string_view message) {
-    return CanonicalValue::Object{
-        {"error", CanonicalValue(CanonicalValue::Object{{"code", CanonicalValue(std::string(code))},
-                                                        {"message", CanonicalValue(std::string(message))}})},
-        {"outcome", CanonicalValue("failed")}};
+  const auto failed = [](const std::string_view code, const core::ErrorReason reason) {
+    return CanonicalValue::Object{{"error", ErrorValue(core::MakeError(code, reason))},
+                                  {"outcome", CanonicalValue("failed")}};
   };
   if (!read.ok()) {
     // E4: a failed read is no proof of retirement; the outcome is unknown.
@@ -742,12 +559,13 @@ std::optional<CanonicalValue::Object> EngineControlEndValue(
   const auto &last = projection.last_control;
   if (!last.has_value() || last->request_key != request_key ||
       last->operation_revision_after_acceptance.value() != revision_after_acceptance)
-    return failed("operation_control_superseded", "another control replaced this Reset");
+    return failed("operation_control_superseded",
+                  core::ErrorReason::another_control_replaced_reset);
   if (projection.control_pending) return std::nullopt;
   if (!projection.resident)
     return CanonicalValue::Object{{"outcome", CanonicalValue("succeeded")},
                                   {"resident", CanonicalValue(false)}};
-  return failed("operation_reset_failed", "the operation is still resident after its Reset");
+  return failed("operation_reset_failed", core::ErrorReason::operation_still_resident);
 }
 
 [[nodiscard]] CanonicalValue
@@ -835,7 +653,7 @@ ProgramExecutionScopeValue(const core::ProgramExecutionScopeStateDTO &value) {
   for (const auto &group : value.group_release_block_reasons)
     group_blocks.emplace_back(CanonicalValue(CanonicalValue::Object{
         {"group_id", CanonicalValue(group.group_id)}, {"reason", block_reason(group.reason)}}));
-  return CanonicalValue(CanonicalValue::Object{
+  CanonicalValue::Object scope{
       {"schema_version",
        CanonicalValue(std::string(core::kProgramExecutionScopeSchema))},
       {"claim_generation",
@@ -856,7 +674,14 @@ ProgramExecutionScopeValue(const core::ProgramExecutionScopeStateDTO &value) {
       {"program_held_nodes", CanonicalValue(std::move(program_held))},
       {"frozen", CanonicalValue(std::string(core::to_string(value.frozen)))},
       {"frozen_by", StopEventIdValue(value.frozen_by)},
-      {"all_groups_held", CanonicalValue(value.all_groups_held)}});
+      {"all_groups_held", CanonicalValue(value.all_groups_held)}};
+  if (!value.ending_nodes.empty()) {
+    CanonicalValue::Array ending;
+    for (const auto index : value.ending_nodes)
+      ending.emplace_back(static_cast<double>(index));
+    scope.emplace_back("ending_node_indices", CanonicalValue(std::move(ending)));
+  }
+  return CanonicalValue(std::move(scope));
 }
 
 [[nodiscard]] CanonicalValue
@@ -911,33 +736,11 @@ CanonicalValue IoSignalResponseValue(const TargetObservationQuery &query,
            {"value", IoSignalObservationValue(observation)}})}});
 }
 
-CanonicalValue::Object EngineOpenRunValue(const std::uint64_t program_run_id,
-                                          const core::CellAdmissionClaimGeneration generation,
-                                          engine_facts::RunScopeRead scope) {
-  CanonicalValue::Object answer{
-      {"claim_generation", CanonicalValue(static_cast<double>(generation.value()))},
-      {"program_run_id", CanonicalValue(static_cast<double>(program_run_id))}};
-  if (scope.program_run_id == program_run_id)
-    answer.emplace_back("run_scope", CanonicalValue(std::move(scope.value)));
-  return answer;
-}
-
 CanonicalValue::Object EngineRunScopeValue(const core::ProgramExecutionScopeStateDTO &scope,
                                            const core::StopStreamFactsDTO &facts) {
   CanonicalValue::Object value{{"scope", ProgramExecutionScopeValue(scope)}};
   AppendStopStreamFacts(value, facts);
   return value;
-}
-
-CanonicalValue::Object EngineOperationAssessmentValue(const core::OperationStateDTO &operation,
-                                                       const bool resident,
-                                                       const CanonicalValue *assessment,
-                                                       const CanonicalValue *participants) {
-  return {{"operation", OperationTableStateValue(operation)},
-          {"operation_id", CanonicalValue(static_cast<double>(operation.operation_id.value()))},
-          {"recovery_assessment", assessment != nullptr ? *assessment : CanonicalValue(nullptr)},
-          {"recovery_participants", participants != nullptr ? *participants : CanonicalValue(CanonicalValue::Array{})},
-          {"resident", CanonicalValue(resident)}};
 }
 
 CanonicalValue::Object EngineMotionEndValue(const core::OperationStateDTO &state,
@@ -997,8 +800,7 @@ CanonicalValue::Object EngineMotionEndValue(const core::OperationStateDTO &state
       {"outcome", CanonicalValue(std::string(outcome))},
       {"prepared_used", CanonicalValue(false)},
       {"resident", CanonicalValue(resident)},
-      {"state", CanonicalValue(state_name)},
-      {"triggers", CanonicalValue(CanonicalValue::Array{})}};
+      {"state", CanonicalValue(state_name)}};
   if (!terminal_error.is_null()) result.emplace_back("terminal_error", std::move(terminal_error));
   if (!stop_state.is_null()) result.emplace_back("stop_state", std::move(stop_state));
   return result;
@@ -1013,9 +815,7 @@ CanonicalValue IoOutputWriteResponseValue(const SetOutputResult &written) {
   // Canonical objects list their keys in order.
   CanonicalValue::Object result;
   if (written.error)
-    result.emplace_back("error", CanonicalValue(CanonicalValue::Object{
-                                     {"code", CanonicalValue(written.error->code)},
-                                     {"message", CanonicalValue(written.error->message)}}));
+    result.emplace_back("error", ErrorValue(*written.error));
   result.emplace_back("outcome",
                       CanonicalValue(std::string(core::to_string(written.outcome))));
   return CanonicalValue(CanonicalValue::Object{
@@ -1066,24 +866,6 @@ EngineCellFactValue(const core::AuthoringAdmissionDTO &authoring, CanonicalValue
   return cell;
 }
 
-engine_facts::SubjectValue
-EngineActiveTcpFact(CanonicalValue component, CanonicalValue entry,
-                    CanonicalValue generation, CanonicalValue sequence) {
-  return {{{"kind", CanonicalValue("active_tcp")},
-           {"target", CanonicalValue(CanonicalValue::Object{{"component_id", std::move(component)}})}},
-          {{"entry", std::move(entry)}, {"registration_generation", std::move(generation)},
-           {"sequence", std::move(sequence)}}};
-}
-
-engine_facts::SubjectValue
-EngineGraspLostFact(CanonicalValue component, CanonicalValue target,
-                    CanonicalValue object, CanonicalValue sequence) {
-  return {{{"kind", CanonicalValue("grasp_lost")},
-           {"target", CanonicalValue(CanonicalValue::Object{{"command_target_id", std::move(target)},
-                                                           {"component_id", std::move(component)}})}},
-          {{"object", std::move(object)}, {"sequence", std::move(sequence)}}};
-}
-
 namespace {
 std::string_view RuleStateName(const core::IoGlobalRuleState state) noexcept {
   switch (state) {
@@ -1132,171 +914,8 @@ std::optional<CanonicalValue::Object> EngineIoWatchMatchValue(const CanonicalVal
   return std::nullopt;
 }
 
-#if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
-/// F18's subject and value for one gripper status (OD-422 (1)): the state,
-/// its revision, and the command scope today's Wait for gripper status
-/// compares (`gripper_wait_stale`, production_ports.py:4836-4847).
-engine_facts::SubjectValue GripperStatusFact(
-    const ros2_control_execution::Ros2GripperCommandBackend::GripperStatusChange &change) {
-  const char *state = change.state == core::GripperCommandState::kExecuting ? "executing"
-                      : change.state == core::GripperCommandState::kCompleted ? "completed"
-                      : change.state == core::GripperCommandState::kFailed    ? "failed"
-                                                                               : "idle";
-  return engine_facts::SubjectValue{
-      {{"command_target_id", CanonicalValue(change.gripper_id)},
-       {"component_id", CanonicalValue(change.identity.component_id)}},
-      {{"active_control_configuration_generation",
-        CanonicalValue(static_cast<double>(change.identity.active_control_configuration_generation))},
-       {"active_control_configuration_id",
-        CanonicalValue(change.identity.active_control_configuration_id)},
-       {"command_id", CanonicalValue(static_cast<double>(change.command_id))},
-       {"generation", CanonicalValue(static_cast<double>(change.generation))},
-       {"grasp_confirmed", change.grasp_confirmed ? CanonicalValue(*change.grasp_confirmed)
-                                                  : CanonicalValue(nullptr)},
-       {"revision", CanonicalValue(static_cast<double>(change.revision))},
-       {"source_epoch", CanonicalValue(change.identity.source_epoch)},
-       {"source_id", CanonicalValue(change.identity.source_id)},
-       {"source_revision", CanonicalValue(change.identity.source_revision)},
-       {"state", CanonicalValue(state)}}};
-}
-#endif
-
 CanonicalValue::Object EngineValueSourceReadyValue(const std::uint64_t program_run_id) {
   return {{"program_run_id", CanonicalValue(static_cast<double>(program_run_id))}};
-}
-
-namespace {
-
-[[nodiscard]] CanonicalValue OptionalText(const std::optional<std::string> &text) {
-  return text ? CanonicalValue(*text) : CanonicalValue(nullptr);
-}
-
-[[nodiscard]] std::string_view FactErrorName(const core::OperationTableFactError error) {
-  switch (error) {
-  case core::OperationTableFactError::kNone:
-    return "none";
-  case core::OperationTableFactError::kSameAsTerminalError:
-    return "same";
-  case core::OperationTableFactError::kDifferent:
-    return "different";
-  }
-  return "different";
-}
-
-[[nodiscard]] CanonicalValue
-OperationTableEntryValue(const core::OperationTableEntryDTO &entry) {
-  CanonicalValue monitor_stop(nullptr);
-  if (entry.runtime_monitor_stop) {
-    const auto &stop = *entry.runtime_monitor_stop;
-    monitor_stop = CanonicalValue(CanonicalValue::Object{
-        {"reason", CanonicalValue(std::string(stop.reason.view()))},
-        {"request_key", CanonicalValue(core::RequestKeyText(stop.request_key))},
-        {"source_label", CanonicalValue(std::string(stop.source_label.view()))},
-    });
-  }
-  CanonicalValue::Object value{
-      {"complete", CanonicalValue(entry.complete)},
-      {"operation_id", CanonicalValue(static_cast<double>(entry.operation_id.value()))},
-      {"operation_revision",
-       CanonicalValue(static_cast<double>(entry.operation_revision.value()))},
-      {"pending_control",
-       entry.pending_control
-           ? CanonicalValue(std::string(ControlName(*entry.pending_control)))
-           : CanonicalValue(nullptr)},
-      {"runtime_monitor_stop", std::move(monitor_stop)},
-      {"state", CanonicalValue(std::string(StateName(entry.state)))},
-      {"stop_event_id", StopEventIdValue(entry.stop_event_id)},
-  };
-  if (!entry.complete) return CanonicalValue(std::move(value));
-  CanonicalValue::Array resources;
-  for (const auto &resource : entry.resources) resources.emplace_back(resource.value());
-  CanonicalValue::Array participants;
-  for (const auto &participant : entry.participants) {
-    CanonicalValue fact(nullptr);
-    if (participant.terminal_fact) {
-      fact = CanonicalValue(CanonicalValue::Object{
-          {"effect", CanonicalValue(core::to_string(participant.terminal_fact->effect))},
-          {"error",
-           CanonicalValue(std::string(FactErrorName(participant.terminal_fact->error)))},
-          {"kind", CanonicalValue(core::to_string(participant.terminal_fact->kind))},
-      });
-    }
-    participants.emplace_back(CanonicalValue::Object{
-        {"execution_scope", CanonicalValue(participant.execution_scope)},
-        {"state", CanonicalValue(std::string(StateName(participant.state)))},
-        {"terminal_error",
-         participant.terminal_error
-             ? CanonicalValue(CanonicalValue::Object{
-                   {"reason", OptionalText(participant.terminal_error_reason)}})
-             : CanonicalValue(nullptr)},
-        {"terminal_fact", std::move(fact)},
-    });
-  }
-  CanonicalValue error(nullptr);
-  if (entry.terminal_error) {
-    error = CanonicalValue(CanonicalValue::Object{
-        {"code", CanonicalValue(entry.terminal_error->code)},
-        {"message", CanonicalValue(entry.terminal_error->message)},
-        {"message_truncated", CanonicalValue(entry.terminal_error->message_truncated)},
-        {"reason", OptionalText(entry.terminal_error->reason)},
-    });
-  }
-  value.emplace_back("participants", CanonicalValue(std::move(participants)));
-  value.emplace_back("program_binding_id", CanonicalValue(entry.program_binding_id));
-  value.emplace_back("program_run_id", RunValue(entry.program_run_id));
-  value.emplace_back("resource_total",
-                     CanonicalValue(static_cast<double>(entry.resource_total)));
-  value.emplace_back("resources", CanonicalValue(std::move(resources)));
-  value.emplace_back("terminal_error", std::move(error));
-  return CanonicalValue(std::move(value));
-}
-
-} // namespace
-
-CanonicalValue OperationTableValue(const core::OperationTableDTO &table) {
-  CanonicalValue::Array faulted;
-  faulted.reserve(table.faulted.size());
-  for (const auto &entry : table.faulted)
-    faulted.push_back(OperationTableEntryValue(entry));
-  // OD-213: every resident operation with the `read` reply's members but
-  // `resident` (true for each) and `active_tcp` (the state's own baseline).
-  // OD-396: and its published recovery assessment's revision, status and
-  // reason code (null before the first publication).
-  CanonicalValue::Array resident;
-  resident.reserve(table.resident.size());
-  for (const auto &row : table.resident) {
-    const auto &projection = row.projection;
-    auto operation = OperationTableStateValue(projection.operation);
-    if (content_identity::canonical_json(operation).size() >
-        core::kOperationTableMaximumResidentOperationBytes)
-      operation = CanonicalValue(nullptr);
-    CanonicalValue assessment(nullptr);
-    if (row.recovery_assessment.has_value())
-      assessment = CanonicalValue(CanonicalValue::Object{
-          {"assessment_revision",
-           CanonicalValue(static_cast<double>(row.recovery_assessment->assessment_revision))},
-          {"reason_code", CanonicalValue(row.recovery_assessment->reason_code)},
-          {"status", CanonicalValue(std::string(core::recovery_assessment_status_name(
-                         row.recovery_assessment->status)))},
-      });
-    resident.emplace_back(CanonicalValue::Object{
-        {"control_pending", CanonicalValue(projection.control_pending)},
-        {"last_control", projection.last_control.has_value()
-                             ? ControlAcceptedValue(*projection.last_control)
-                             : CanonicalValue(nullptr)},
-        {"operation", std::move(operation)},
-        {"operation_id",
-         CanonicalValue(static_cast<double>(projection.operation.operation_id.value()))},
-        {"recovery_assessment", std::move(assessment)},
-    });
-  }
-  return CanonicalValue(CanonicalValue::Object{
-      {"change", CanonicalValue(static_cast<double>(table.change))},
-      {"faulted", CanonicalValue(std::move(faulted))},
-      {"faulted_total", CanonicalValue(static_cast<double>(table.faulted_total))},
-      {"resident", CanonicalValue(std::move(resident))},
-      {"resident_total", CanonicalValue(static_cast<double>(table.resident_total))},
-  });
 }
 
 [[nodiscard]] CanonicalValue ProgramSelectionAcceptedValue(
@@ -1674,197 +1293,6 @@ ParticipantStopObservationValue(const core::ParticipantStopObservationDTO &value
   });
 }
 
-namespace {
-
-// `for_table`: the event stream's operations table (OD-213) leaves out what
-// changes at every progress sample (participants' `progress`, the update
-// time) and the collision log line (written by `read` replies only).
-[[nodiscard]] CanonicalValue
-EncodeOperationState(const core::OperationStateDTO &value, const bool for_table) {
-  CanonicalValue::Array participants;
-  participants.reserve(value.participants.size());
-  for (const auto &participant : value.participants) {
-#if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
-    // Durable operation details remain authoritative. This status-observed
-    // notice is best-effort; one last key suppresses consecutive repeats only.
-    if (!for_table && participant.terminal_error &&
-        participant.terminal_error->details.contains("runtime_collision_reason")) {
-      try {
-        const auto notice = content_identity::canonical_json(
-            CanonicalValue(CanonicalValue::Object{
-                {"operation_id", CanonicalValue(static_cast<double>(value.operation_id.value()))},
-                {"operation_revision", CanonicalValue(static_cast<double>(
-                                           value.operation_revision.value()))},
-                {"participant_id", core::OperationParticipantIdValue(participant.participant_id)},
-                {"error", ErrorValue(*participant.terminal_error)},
-            }));
-        const auto key = content_identity::sha256_digest(notice);
-        static std::mutex notice_mutex;
-        static std::string last_notice_key;
-        std::unique_lock lock(notice_mutex, std::try_to_lock);
-        if (lock.owns_lock() && last_notice_key != key) {
-          last_notice_key = key;
-          // Keep identity and decisive cause before context: enqueue caps the line.
-          host_controller_launch_supervisor().enqueue_host_log(
-              "ERROR manyforge runtime collision: operation=" +
-                  std::to_string(value.operation_id.value()) +
-              " revision=" + std::to_string(value.operation_revision.value()) +
-              " participant=" + std::to_string(participant.participant_id.ordinal) +
-              " reason=" + participant.terminal_error->details.at("runtime_collision_reason") +
-              " context=" + notice);
-        }
-      } catch (...) {
-        // Diagnostic formatting/output never changes a status response.
-      }
-    }
-#endif
-    CanonicalValue::Array resources;
-    resources.reserve(participant.resources.size());
-    for (const auto &resource : participant.resources) {
-      resources.emplace_back(resource.value());
-    }
-    const auto &controller = participant.binding_identity.controller;
-    const auto *provider = participant.binding_identity.capability_provider();
-    CanonicalValue::Object participant_value{
-        {"capability_id", CanonicalValue(participant.capability_id.value())},
-        {"capability_provider_binding_id",
-         provider != nullptr
-             ? CanonicalValue(provider->capability_provider_binding_id.value())
-             : CanonicalValue(nullptr)},
-        {"capability_provider_binding_revision",
-         provider != nullptr
-             ? CanonicalValue(
-                   provider->capability_provider_binding_revision.value())
-             : CanonicalValue(nullptr)},
-        {"command_target_id",
-         CanonicalValue(participant.command_target_id.value())},
-        {"controllable_component_id",
-         CanonicalValue(participant.controllable_component_id.value())},
-        {"control_binding_id",
-         CanonicalValue(controller.control_binding_id.value())},
-        {"control_binding_revision",
-         CanonicalValue(controller.control_binding_revision.value())},
-        {"control_domain_id",
-         CanonicalValue(
-             participant.binding_identity.control_domain_id.value())},
-        {"control_domain_revision",
-         CanonicalValue(
-             participant.binding_identity.control_domain_revision.value())},
-        {"command_id",
-         core::ControllerGoalIdValue(participant.command_id)},
-        {"participant_id", core::OperationParticipantIdValue(participant.participant_id)},
-        {"payload_kind",
-         CanonicalValue(participant.payload_kind ==
-                                core::OperationParticipantPayloadKind::kMotion
-                            ? "motion"
-                            : "capability_command")},
-        {"resources", CanonicalValue(std::move(resources))},
-        {"state", CanonicalValue(std::string(StateName(participant.state)))},
-        {"terminal_error", participant.terminal_error.has_value()
-                               ? ErrorValue(*participant.terminal_error)
-                               : CanonicalValue(nullptr)},
-        {"stop", participant.stop ? ParticipantStopObservationValue(*participant.stop)
-                                  : CanonicalValue(nullptr)},
-    };
-    if (!for_table)
-      participant_value.emplace_back("progress", CanonicalValue(participant.progress));
-    if (participant.terminal_fact) {
-      const auto &fact = *participant.terminal_fact;
-      participant_value.emplace_back(
-          "terminal_fact",
-          CanonicalValue(CanonicalValue::Object{
-              {"kind", CanonicalValue(core::to_string(fact.kind))},
-              {"effect", CanonicalValue(core::to_string(fact.effect))},
-              {"error", fact.error ? ErrorValue(*fact.error)
-                                   : CanonicalValue(nullptr)}}));
-    }
-    if (participant.execution_scope) {
-      participant_value.emplace_back(
-          "execution_scope",
-          CanonicalValue(CanonicalValue::Object{
-              {"node_instance_id",
-               CanonicalValue(
-                   participant.execution_scope->node_instance_id.value())},
-              {"node_attempt_id",
-               CanonicalValue(static_cast<double>(
-                   participant.execution_scope->node_attempt_id.value()))}}));
-    }
-    if (!participant.io_rule_outcomes.empty()) {
-      const auto qualified = core::ValidateIoRuleOutcomeParticipant(
-          value.operation_id, value.operation_revision, participant);
-      Require(qualified.ok(), "I/O rule outcome relabels its containing participant");
-      const auto encoded = core::EncodeIoRuleOutcomes(participant.io_rule_outcomes);
-      Require(encoded.ok(), "I/O rule outcome evidence is invalid");
-      participant_value.emplace_back("io_rule_outcomes",
-          content_identity::parse_canonical_json(encoded.value()));
-    }
-    participants.emplace_back(std::move(participant_value));
-  }
-  CanonicalValue::Object operation_value{
-      {"stop_event_id", StopEventIdValue(value.stop_event_id)},
-      {"operation_id", CanonicalValue(static_cast<double>(value.operation_id.value()))},
-      {"operation_revision",
-       CanonicalValue(static_cast<double>(value.operation_revision.value()))},
-      {"participants", CanonicalValue(std::move(participants))},
-      {"program_binding_id", CanonicalValue(value.program_binding_id.value())},
-      {"program_run_id", RunValue(value.program_run_id)},
-      {"runtime_scale_generation",
-       value.runtime_scale_generation.has_value()
-           ? CanonicalValue(
-                 static_cast<double>(value.runtime_scale_generation->value()))
-           : CanonicalValue(nullptr)},
-      {"state", CanonicalValue(std::string(StateName(value.state)))},
-  };
-  if (!for_table)
-    operation_value.emplace_back(
-        "updated_at_ns", manyforge::content_identity::nonnegative_int64_value(value.updated_at_ns));
-  if (value.preemption) {
-    const auto& fact = *value.preemption;
-    operation_value.emplace_back("preemption", CanonicalValue(CanonicalValue::Object{
-        {"kind", CanonicalValue(std::string(core::to_string(fact.kind)))},
-        {"by", CanonicalValue(CanonicalValue::Object{
-            {"operation_id", CanonicalValue(static_cast<double>(fact.by.operation_id.value()))},
-            {"node_instance_id", CanonicalValue(fact.by.node_instance_id.value())},
-            {"node_attempt_id",
-             CanonicalValue(static_cast<double>(fact.by.node_attempt_id.value()))}})}}));
-  }
-  if (value.motion_takeover) {
-    const auto &decision = *value.motion_takeover;
-    operation_value.emplace_back(
-        "motion_takeover",
-        CanonicalValue(CanonicalValue::Object{
-            {"incumbent_operation_id",
-             CanonicalValue(static_cast<double>(decision.incumbent_operation_id.value()))},
-            {"path", CanonicalValue(std::string(core::to_string(decision.path)))},
-            {"cause", decision.cause ? ErrorValue(*decision.cause)
-                                     : CanonicalValue(nullptr)},
-            {"decided_at_ns", content_identity::nonnegative_int64_value(
-                                  decision.decided_at_ns)},
-            {"elapsed_since_acceptance_ns",
-             content_identity::nonnegative_int64_value(
-                 decision.elapsed_since_acceptance_ns)},
-            {"preparation_budget_ns", content_identity::nonnegative_int64_value(
-                                          decision.preparation_budget_ns)},
-            {"planning_budget_ns", content_identity::nonnegative_int64_value(
-                                       decision.planning_budget_ns)},
-            {"stop_event_id", StopEventIdValue(decision.stop_event_id)},
-        }));
-  }
-  return CanonicalValue(std::move(operation_value));
-}
-
-} // namespace
-
-[[nodiscard]] CanonicalValue
-OperationStateValue(const core::OperationStateDTO &value) {
-  return EncodeOperationState(value, false);
-}
-
-[[nodiscard]] CanonicalValue
-OperationTableStateValue(const core::OperationStateDTO &value) {
-  return EncodeOperationState(value, true);
-}
-
 [[nodiscard]] CanonicalValue RuntimeFaultsValue(
     const core::ResourceAddressedExecutionKernel &owner) {
   const auto journal_fault = owner.get_operation_journal_write_fault();
@@ -1937,15 +1365,15 @@ OperationEventPageValue(const core::OperationJournalEventPageDTO &page) {
       payload =
           deployment::parse_strict_json_model_yaml(event.payload_json).root();
     } catch (const std::exception &error) {
-      Fail("durable operation event payload is not strict JSON: " +
-           std::string(error.what()));
+      throw core::ProblemError("operation_event.payload_json", core::ProblemKind::syntax, error.what());
     }
-    Require(content_identity::canonical_json(payload) == event.payload_json,
-            "durable operation event payload is not canonical JSON");
+    if (content_identity::canonical_json(payload) != event.payload_json)
+      throw core::ProblemError("operation_event.payload_json", core::ProblemKind::not_canonical);
     events.emplace_back(CanonicalValue::Object{
         {"occurred_at_ns", manyforge::content_identity::nonnegative_int64_value(
                                event.occurred_at_ns)},
-        {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
+        {"occurred_at_utc_ns", manyforge::content_identity::nonnegative_int64_value(
+                                   event.occurred_at_utc_ns)},
         {"operation_id", event.operation_id.has_value()
                              ? CanonicalValue(static_cast<double>(event.operation_id->value()))
                              : CanonicalValue(nullptr)},
@@ -1967,7 +1395,7 @@ OperationEventPageValue(const core::OperationJournalEventPageDTO &page) {
       {"has_more", CanonicalValue(page.has_more)},
       {"next_after_sequence",
        CanonicalValue(static_cast<double>(page.next_after_sequence))},
-      {"schema_version", CanonicalValue("manyforge.execution_event_page.v3")},
+      {"schema_version", CanonicalValue("manyforge.execution_event_page.v4")},
   });
 }
 
@@ -2000,8 +1428,8 @@ std::string_view IoQuality(core::IoSignalAvailability value) {
 
 CanonicalValue IoMatchedSampleValue(const core::IoSignalSampleDTO& sample) {
   const auto& publication = sample.publication;
-  Require(publication.validity == core::IoSampleValidity::kValid &&
-              publication.value.has_value(), "I/O watch matched sample is invalid");
+  if (!(publication.validity == core::IoSampleValidity::kValid && publication.value.has_value()))
+    throw core::ProblemError("io_signal_sample.publication", core::ProblemKind::invalid_value);
   return CanonicalValue(CanonicalValue::Object{
       {"controllable_component_id", CanonicalValue(publication.signal_id.controllable_component_id.value())},
       {"signal_name", CanonicalValue(publication.signal_id.name)},
@@ -2106,8 +1534,8 @@ CanonicalValue IoWatchResultValue(const core::IoWatchResultDTO& value) {
 
 namespace {
 CanonicalValue GlobalRuleContextValue(const core::IoRuleStateContextDTO &context) {
-  Require(!core::io_rule_state_context_field_error(context),
-          "global rule context is invalid");
+  if (core::io_rule_state_context_field_error(context))
+    throw core::ProblemError("interrupt_rule_catalog.context", core::ProblemKind::invalid_value);
   return CanonicalValue(CanonicalValue::Object{
       {"catalog_generation", CanonicalValue(std::to_string(context.catalog_generation))},
       {"active_publication_generation", CanonicalValue(static_cast<double>(
@@ -2117,8 +1545,8 @@ CanonicalValue GlobalRuleContextValue(const core::IoRuleStateContextDTO &context
 }
 CanonicalValue GlobalRuleStateValue(const core::IoRuleStateContextDTO &context,
                                     const core::IoRuleStateDTO &row) {
-  Require(!core::io_rule_state_field_error(context, row),
-          "global rule state is invalid");
+  if (core::io_rule_state_field_error(context, row))
+    throw core::ProblemError("interrupt_rule_state_baseline.states", core::ProblemKind::invalid_value);
   CanonicalValue acquisition(nullptr);
   if (row.triggering_acquisition) {
     const auto &a = *row.triggering_acquisition;
@@ -2147,12 +1575,10 @@ CanonicalValue::Object InterruptRuleEventMetadataFields(
     const auto identity = [](const auto &id) {
       return !id.empty() && id.value().find('\0') == std::string::npos;
     };
-    Require(identity(context.retained_bundle_id) &&
-                identity(context.graph_revision) &&
-                context.active_publication_generation.nonzero() &&
-                context.active_publication_generation.value() <=
-                    9'007'199'254'740'991ULL,
-            "rule metadata has no exact successful Applied context");
+    if (!(identity(context.retained_bundle_id) && identity(context.graph_revision) &&
+          context.active_publication_generation.nonzero() &&
+          context.active_publication_generation.value() <= 9'007'199'254'740'991ULL))
+      throw core::ProblemError("interrupt_rule_catalog.context", core::ProblemKind::missing);
     return CanonicalValue::Object{
         {"status", CanonicalValue(std::string(status))},
         {"active_publication_generation",
@@ -2166,25 +1592,23 @@ CanonicalValue::Object InterruptRuleEventMetadataFields(
     CanonicalValue::Array waiting;
     std::optional<core::InterruptPolicyId> previous;
     for (const auto &rule : rules) {
-      Require(!rule.policy_id.empty() &&
-                  rule.policy_id.value().find('\0') == std::string::npos &&
-                  (!previous || *previous < rule.policy_id),
-              "rule catalog IDs are not canonical");
+      if (!(!rule.policy_id.empty() && rule.policy_id.value().find('\0') == std::string::npos &&
+            (!previous || *previous < rule.policy_id)))
+        throw core::ProblemError("interrupt_rule_catalog.rules.policy_id", core::ProblemKind::not_canonical);
       ids.emplace_back(rule.policy_id.value());
       previous = rule.policy_id;
-      Require(!waiting_only ||
-                  (!rule.waiting_for_program_keys.empty() &&
-                   rule.required_signal_sources.empty()),
-              "no-service waiting rule has an actual signal dependency");
+      if (!(!waiting_only ||
+            (!rule.waiting_for_program_keys.empty() && rule.required_signal_sources.empty())))
+        throw core::ProblemError("waiting_rule.required_signal_sources", core::ProblemKind::not_allowed);
       if (rule.waiting_for_program_keys.empty())
         continue;
-      Require(!rule.condition, "waiting rule has a checked condition");
+      if (rule.condition)
+        throw core::ProblemError("waiting_rule.condition", core::ProblemKind::not_allowed);
       CanonicalValue::Array keys;
       std::string previous_key;
       for (const auto &key : rule.waiting_for_program_keys) {
-        Require(!key.empty() && key.find('\0') == std::string::npos &&
-                    previous_key < key,
-                "waiting rule keys are not canonical");
+        if (!(!key.empty() && key.find('\0') == std::string::npos && previous_key < key))
+          throw core::ProblemError("waiting_rule.waiting_for_program_keys", core::ProblemKind::not_canonical);
         keys.emplace_back(key);
         previous_key = key;
       }
@@ -2200,10 +1624,9 @@ CanonicalValue::Object InterruptRuleEventMetadataFields(
   };
   if (actual->waiting_for_program) {
     const auto &waiting = *actual->waiting_for_program;
-    Require(actual->status == core::IoRuleStateProjectionStatusDTO::kPending &&
-                !actual->catalog && !actual->baseline &&
-                !actual->verified_empty && !waiting.rules.empty(),
-            "waiting rule projection has an incompatible state snapshot");
+    if (!(actual->status == core::IoRuleStateProjectionStatusDTO::kPending && !actual->catalog &&
+          !actual->baseline && !actual->verified_empty && !waiting.rules.empty()))
+      throw core::ProblemError("interrupt_rule_state_projection", core::ProblemKind::mismatch);
     auto fields = applied_fields(waiting.context, "waiting_for_program");
     for (auto &field : rule_fields(waiting.rules, true))
       fields.push_back(std::move(field));
@@ -2214,32 +1637,32 @@ CanonicalValue::Object InterruptRuleEventMetadataFields(
   }
   if (actual->verified_empty) {
     const auto &context = *actual->verified_empty;
-    Require(actual->status == core::IoRuleStateProjectionStatusDTO::kReady &&
-                !actual->catalog && !actual->baseline,
-            "verified-empty rule projection has no exact successful Applied "
-            "context");
+    if (!(actual->status == core::IoRuleStateProjectionStatusDTO::kReady && !actual->catalog &&
+          !actual->baseline))
+      throw core::ProblemError("interrupt_rule_state_projection.verified_empty", core::ProblemKind::missing);
     return {{"interrupt_rule_catalog",
              CanonicalValue(applied_fields(context, "verified_empty"))},
             {"interrupt_rule_state_baseline", CanonicalValue(nullptr)}};
   }
-  Require(actual->catalog != nullptr, "rule projection has no actual catalog");
+  if (actual->catalog == nullptr)
+    throw core::ProblemError("interrupt_rule_catalog", core::ProblemKind::missing);
   const auto &catalog = *actual->catalog;
   const auto &context = catalog.context;
-  Require(!core::io_rule_state_context_field_error(context),
-          "rule catalog context is invalid");
+  if (core::io_rule_state_context_field_error(context))
+    throw core::ProblemError("interrupt_rule_catalog.context", core::ProblemKind::invalid_value);
   auto rules = rule_fields(catalog.rules, false);
   const bool waiting = std::any_of(
       catalog.rules.begin(), catalog.rules.end(),
       [](const auto &rule) { return !rule.waiting_for_program_keys.empty(); });
-  Require(!waiting ||
-              (!catalog.program_binding_id &&
-               actual->status == core::IoRuleStateProjectionStatusDTO::kPending),
-          "waiting rules have an Applied Program or a fabricated ready cut");
+  if (!(!waiting || (!catalog.program_binding_id &&
+                     actual->status == core::IoRuleStateProjectionStatusDTO::kPending)))
+    throw core::ProblemError("interrupt_rule_catalog.program_binding_id", core::ProblemKind::not_allowed);
   CanonicalValue::Array keys;
   std::string previous_key;
   for (const auto &key : catalog.referenced_program_blackboard_keys) {
-    Require(!key.empty() && key.find('\0') == std::string::npos && previous_key < key,
-            "rule catalog key union is not canonical");
+    if (!(!key.empty() && key.find('\0') == std::string::npos && previous_key < key))
+      throw core::ProblemError("interrupt_rule_catalog.referenced_program_blackboard_keys",
+                               core::ProblemKind::not_canonical);
     keys.emplace_back(key);
     previous_key = key;
   }
@@ -2250,19 +1673,22 @@ CanonicalValue::Object InterruptRuleEventMetadataFields(
   CanonicalValue metadata(std::move(catalog_fields));
   CanonicalValue baseline(nullptr);
   if (actual->status == core::IoRuleStateProjectionStatusDTO::kPending) {
-    Require(!actual->baseline, "pending rule projection has a ready baseline");
+    if (actual->baseline)
+      throw core::ProblemError("interrupt_rule_state_projection.baseline", core::ProblemKind::not_allowed);
     baseline = CanonicalValue(CanonicalValue::Object{{"status", CanonicalValue("projection_pending")}});
   } else {
-    Require(actual->status == core::IoRuleStateProjectionStatusDTO::kReady && actual->baseline &&
-                actual->baseline->context == context &&
-                !core::io_rule_state_baseline_field_error(*actual->baseline),
-            "ready rule baseline does not match its catalog");
+    if (!(actual->status == core::IoRuleStateProjectionStatusDTO::kReady && actual->baseline &&
+          actual->baseline->context == context &&
+          !core::io_rule_state_baseline_field_error(*actual->baseline)))
+      throw core::ProblemError("interrupt_rule_state_baseline", core::ProblemKind::mismatch);
     const auto &snapshot = *actual->baseline;
-    Require(snapshot.states.size() == catalog.rules.size(), "rule baseline omits actual catalog rows");
+    if (snapshot.states.size() != catalog.rules.size())
+      throw core::ProblemError("interrupt_rule_state_baseline.states", core::ProblemKind::incomplete);
     CanonicalValue::Array states;
     for (std::size_t index = 0; index < snapshot.states.size(); ++index) {
       const auto &row = snapshot.states[index];
-      Require(row.rule_id == catalog.rules[index].policy_id, "rule baseline relabels catalog membership");
+      if (row.rule_id != catalog.rules[index].policy_id)
+        throw core::ProblemError("interrupt_rule_state_baseline.states", core::ProblemKind::mismatch);
       states.emplace_back(GlobalRuleStateValue(context, row));
     }
     baseline = CanonicalValue(CanonicalValue::Object{
@@ -2288,6 +1714,37 @@ void OptionalText(CanonicalValue::Object &object, const char *name,
                   const std::optional<std::string> &value) {
   if (value) object.emplace_back(name, CanonicalValue(*value));
 }
+/// Outside text as its schema value (text, cut).
+[[nodiscard]] CanonicalValue ExternalTextValue(const core::ExternalText &text) {
+  CanonicalValue::Object object{{"cut", CanonicalValue(text.cut)},
+                                {"text", CanonicalValue(text.text)}};
+  return CanonicalValue(std::move(object));
+}
+/// A typed cause as the error it stands for (no cause of its own).
+[[nodiscard]] CanonicalValue CauseValue(const core::ErrorCause &cause) {
+  return core::ErrorCanonicalValue(core::ErrorOf(cause));
+}
+/// A fault's typed cause in its schema shape (shared.fbs ComponentFault.cause,
+/// an ErrorCause: no details; its record holds them).
+[[nodiscard]] CanonicalValue FaultCauseValue(const core::ErrorCause &cause) {
+  const auto error = CauseValue(cause);
+  CanonicalValue::Object object;
+  for (const auto &[key, value] : error.as_object())
+    if (key != "details") object.emplace_back(key, value);
+  return CanonicalValue(std::move(object));
+}
+/// A component action's error: code, reason and outside text, its typed
+/// cause when it has one.
+[[nodiscard]] CanonicalValue ActionErrorValue(const core::ActionError &error) {
+  CanonicalValue::Object object{{"code", CanonicalValue(error.code)}};
+  if (error.reason)
+    object.emplace_back("reason", Text(link::EnumNameErrorReason(*error.reason)));
+  OptionalText(object, "vendor_code", error.vendor_code);
+  if (error.external_text)
+    object.emplace_back("external_text", ExternalTextValue(*error.external_text));
+  if (error.cause) object.emplace_back("cause", CauseValue(*error.cause));
+  return CanonicalValue(std::move(object));
+}
 }  // namespace
 
 std::string SignalIdText(const core::IoSignalId &signal) {
@@ -2306,21 +1763,29 @@ CanonicalValue FaultValue(const core::Fault &fault) {
   CanonicalValue::Object object{
       {"clearable", CanonicalValue(fault.clearable)},
       {"code", Text(core::to_string(fault.code))},
-      {"message", CanonicalValue(fault.message)},
       {"operator_action", Text(core::to_string(fault.operator_action))},
       {"since_ns", Nanoseconds(fault.since_ns)},
       {"since_utc_ns", Nanoseconds(fault.since_utc_ns)}};
+  if (fault.reason)
+    object.emplace_back("reason", Text(link::EnumNameErrorReason(*fault.reason)));
   OptionalText(object, "vendor_code", fault.vendor_code);
-  OptionalText(object, "vendor_text", fault.vendor_text);
+  if (fault.external_text)
+    object.emplace_back("external_text", ExternalTextValue(*fault.external_text));
+  if (fault.cause) object.emplace_back("cause", FaultCauseValue(*fault.cause));
   if (!fault.concerns.empty()) {
     CanonicalValue::Array concerns;
     for (const auto &component_id : fault.concerns) concerns.emplace_back(component_id);
     object.emplace_back("concerns", CanonicalValue(std::move(concerns)));
   }
-  if (!fault.details.empty()) {
-    CanonicalValue::Object details;
-    for (const auto &[name, value] : fault.details) details.emplace_back(name, CanonicalValue(value));
-    object.emplace_back("details", CanonicalValue(std::move(details)));
+  if (fault.details.type != link::ErrorDetails::NONE) {
+    // The fault's typed details (HOST D-H10), in the schema's canonical arm
+    // form: rendered through a carrier error of the fault's own code.
+    core::ErrorDTO carrier;
+    carrier.code = std::string(core::to_string(fault.code));
+    carrier.details = fault.details;
+    const auto rendered = core::ErrorCanonicalValue(carrier);
+    if (const auto *details = rendered.find_object_member("details"))
+      object.emplace_back("details", *details);
   }
   return CanonicalValue(std::move(object));
 }
@@ -2331,26 +1796,15 @@ CanonicalValue ActionResultValue(const core::ActionResult &result) {
       {"finished_at_ns", Nanoseconds(result.finished_at_ns)},
       {"outcome", Text(core::to_string(result.outcome))},
       {"started_at_ns", Nanoseconds(result.started_at_ns)}};
-  if (result.error) {
-    CanonicalValue::Object error{{"code", CanonicalValue(result.error->code)},
-                                 {"message", CanonicalValue(result.error->message)}};
-    OptionalText(error, "vendor_code", result.error->vendor_code);
-    OptionalText(error, "vendor_text", result.error->vendor_text);
-    object.emplace_back("error", CanonicalValue(std::move(error)));
-  }
+  if (result.error)
+    object.emplace_back("error", ActionErrorValue(*result.error));
   if (!result.phases.empty()) {
     CanonicalValue::Array phases;
     for (const auto &phase : result.phases) {
       CanonicalValue::Object item{{"component_id", CanonicalValue(phase.component_id)},
                                   {"action", Text(core::to_string(phase.action))},
                                   {"outcome", Text(core::to_string(phase.outcome))}};
-      if (phase.error) {
-        CanonicalValue::Object error{{"code", CanonicalValue(phase.error->code)},
-                                     {"message", CanonicalValue(phase.error->message)}};
-        OptionalText(error, "vendor_code", phase.error->vendor_code);
-        OptionalText(error, "vendor_text", phase.error->vendor_text);
-        item.emplace_back("error", CanonicalValue(std::move(error)));
-      }
+      if (phase.error) item.emplace_back("error", ActionErrorValue(*phase.error));
       phases.emplace_back(std::move(item));
     }
     object.emplace_back("phases", CanonicalValue(std::move(phases)));
@@ -2360,11 +1814,11 @@ CanonicalValue ActionResultValue(const core::ActionResult &result) {
 
 CanonicalValue ComponentStopValue(const core::ComponentStop &stop) {
   CanonicalValue::Object object{{"code", Text(core::to_string(stop.code))},
-                                {"message", CanonicalValue(stop.message)},
                                 {"since_ns", Nanoseconds(stop.since_ns)},
                                 {"since_utc_ns", Nanoseconds(stop.since_utc_ns)}};
   OptionalText(object, "vendor_code", stop.vendor_code);
-  OptionalText(object, "vendor_text", stop.vendor_text);
+  if (stop.external_text)
+    object.emplace_back("external_text", ExternalTextValue(*stop.external_text));
   return CanonicalValue(std::move(object));
 }
 CanonicalValue ComponentStateValue(const core::ComponentState &state) {
@@ -2408,10 +1862,10 @@ CanonicalValue ComponentStateValue(const core::ComponentState &state) {
   OptionalText(object, "owner_id", state.owner_id);
   OptionalText(object, "role", state.role);
   if (state.last_action) object.emplace_back("last_action", ActionResultValue(*state.last_action));
+  if (state.launch_restart_required) object.emplace_back("launch_restart_required", CanonicalValue(true));
   if (state.reason)
-    object.emplace_back("reason", CanonicalValue(CanonicalValue::Object{
-                                      {"code", CanonicalValue(state.reason->code)},
-                                      {"message", CanonicalValue(state.reason->message)}}));
+    object.emplace_back("reason",
+                        CanonicalValue(CanonicalValue::Object{{"code", CanonicalValue(state.reason->code)}}));
   return CanonicalValue(std::move(object));
 }
 
@@ -2424,8 +1878,7 @@ CanonicalValue CellLatchValue(const core::CellLatch &latch) {
     if (cause.stop) row.emplace_back("stop", ComponentStopValue(*cause.stop));
     row.emplace_back("reason", cause.reason
                                    ? CanonicalValue(CanonicalValue::Object{
-                                         {"code", CanonicalValue(cause.reason->code)},
-                                         {"message", CanonicalValue(cause.reason->message)}})
+                                         {"code", CanonicalValue(cause.reason->code)}})
                                    : CanonicalValue(nullptr));
     causes.emplace_back(std::move(row));
   }
@@ -2471,4 +1924,4 @@ CanonicalValue SignalSampleValue(const core::SignalSample &sample,
   return CanonicalValue(std::move(object));
 }
 
-} // namespace manyforge::roboplan_backend::host_detail
+}  // namespace manyforge::roboplan_backend::host_detail

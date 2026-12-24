@@ -1,0 +1,85 @@
+{
+  "end": {
+    "component_id": null,
+    "end_reason": "completed",
+    "node_instance_id": null,
+    "rule_id": null,
+    "stopped_by": null
+  },
+  "history_record_kinds": [
+    "command_finished",
+    "operation_accepted",
+    "operation_acknowledge_completed_accepted",
+    "operation_completed",
+    "operation_executing",
+    "operation_planning",
+    "operation_prepared",
+    "operation_validating",
+    "program_node_attempt_finished",
+    "program_run_finished",
+    "program_run_started",
+    "runtime_scale_status_observed"
+  ],
+  "last_attempts": {
+    "attach_graspable": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "close_gripper": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "detach_graspable": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "drop_retreat": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "move_to_drop": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "move_to_drop_approach": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "move_to_pick": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "move_to_pick_approach": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "open_gripper": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "pick_retreat": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "return_rest": {
+      "error_code": null,
+      "outcome": "succeeded"
+    }
+  },
+  "node_statuses": {
+    "attach_graspable": "success",
+    "close_gripper": "success",
+    "detach_graspable": "success",
+    "drop_retreat": "success",
+    "move_to_drop": "success",
+    "move_to_drop_approach": "success",
+    "move_to_pick": "success",
+    "move_to_pick_approach": "success",
+    "open_gripper": "success",
+    "pick_and_place": "success",
+    "pick_retreat": "success",
+    "return_rest": "success"
+  },
+  "run_finished_records": 1,
+  "state": "succeeded"
+}

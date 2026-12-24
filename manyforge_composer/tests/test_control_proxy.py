@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from fastapi import WebSocketDisconnect
+from starlette.datastructures import Address
 
 from manyforge_composer.backend import headless_ws
 from manyforge_composer.backend.log_throttle import ThrottledLog
@@ -17,6 +18,7 @@ from manyforge_composer.backend.headless_ws import (
     serve_headless_state,
 )
 from manyforge_composer.backend.state import ComposerState
+from manyforge_headless_api.client import CLIENT_ADDRESS_HEADER
 from manyforge_headless_api.control_protocol import ExecutionControlDeltaDTO
 
 
@@ -44,7 +46,6 @@ def _source() -> HeadlessStateSource:
 def _owner_snapshot() -> str:
     return json.dumps(
         {
-            "schema_version": "manyforge.execution_control.v6",
             "message_kind": "snapshot",
             "control_session_number": 1,
             "server_sequence": "1",
@@ -58,7 +59,8 @@ def _owner_snapshot() -> str:
 
 def test_source_only_enriches_owner_frames_and_performs_no_http_reads() -> None:
     source = _source()
-    first = json.loads(source.enrich(_owner_snapshot()))
+    enriched, header = source.enrich(_owner_snapshot())
+    first = json.loads(enriched)
     second_value = json.loads(_owner_snapshot())
     second_value["message_kind"] = "delta"
     second_payload = json.dumps(second_value)
@@ -76,14 +78,20 @@ def test_source_only_enriches_owner_frames_and_performs_no_http_reads() -> None:
     assert first["shell"]["authoring_workspace"]["program_draft_revision"] == 0
     assert first["shell"]["authoring_workspace"]["workspace_revision"] == 1
     assert first["shell"]["complete"] is True
-    assert source.enrich(second_payload) == second_payload
+    # The session header the local deltas copy (no state frame parsed again).
+    owner = json.loads(_owner_snapshot())
+    assert header == {
+        name: owner[name]
+        for name in ("control_session_number", "server_sequence")
+    }
+    assert source.enrich(second_payload) == (second_payload, None)
 
 
 def test_source_forwards_receipts_without_reencoding_them() -> None:
     source = _source()
-    receipt = '{ "schema_version":"manyforge.execution_control.v6", "message_kind":"command_receipt" }'
+    receipt = '{ "schema_version":"manyforge.execution_control.v7", "message_kind":"command_receipt" }'
 
-    assert source.enrich(receipt) == receipt
+    assert source.enrich(receipt) == (receipt, None)
 
 
 def test_actual_local_delta_matches_the_public_dto_without_an_owner_claim() -> None:
@@ -91,7 +99,7 @@ def test_actual_local_delta_matches_the_public_dto_without_an_owner_claim() -> N
     template = json.loads(_owner_snapshot())
     template["state_sequence"] = "7"
     template["received_client_sequence"] = "11"
-    local = json.loads(source.local_delta(json.dumps(template)))
+    local = json.loads(source.local_delta(template))
     assert ExecutionControlDeltaDTO.model_validate(local).model_dump(mode="json") == local
     assert "state_sequence" not in local
     assert "received_client_sequence" not in local
@@ -103,7 +111,7 @@ def test_actual_local_delta_matches_the_public_dto_without_an_owner_claim() -> N
     expected = fixture["local_delta"]
     assert set(local) == set(expected)
     assert set(local["shell"]) == set(expected["shell"])
-    for key in ("schema_version", "message_kind", "event_class", "control"):
+    for key in ("message_kind", "event_class", "control"):
         assert local[key] == expected[key]
 
 
@@ -149,6 +157,8 @@ class _Browser:
         self.release_send = asyncio.Event()
         self.sent: list[dict[str, Any]] = []
         self.never = asyncio.Event()
+        # Starlette's peer address; the proxy forwards its host upstream.
+        self.client = Address("192.0.2.7", 50123)
 
     async def accept(self) -> None:
         self.accepted = True
@@ -198,6 +208,7 @@ def test_proxy_forwards_both_directions_and_releases_demand(
         assert browser.sent[0]["message_kind"] == "snapshot"
         assert browser.sent[0]["shell"]["application_start_id"] == "3f9a0000000000a1"
         assert connection_options["compression"] is None
+        assert connection_options["additional_headers"] == {CLIENT_ADDRESS_HEADER: "192.0.2.7"}
         assert not source._local_subscriptions  # noqa: SLF001
 
     asyncio.run(exercise())
@@ -215,7 +226,6 @@ def test_proxy_refuses_execution_start_that_bypasses_composer_admission(
             headless_ws, "connect_websocket", lambda *_args, **_kwargs: upstream
         )
         browser = _Browser(json.dumps({
-            "schema_version": "manyforge.execution_control.v6",
             "message_kind": "command",
             "command": {
                 "command_envelope": {"command_kind": command_kind},
@@ -319,7 +329,9 @@ def test_local_draft_wake_emits_one_resequenced_latest_shell(
         task = asyncio.create_task(
             serve_headless_state(browser, source)  # type: ignore[arg-type]
         )
-        while not browser.sent:
+        # A proxy that ends before its first frame ends the wait too; awaiting
+        # the task below then raises its error instead of spinning forever.
+        while not browser.sent and not task.done():
             await asyncio.sleep(0)
         source.notify_local_state_change()
         await asyncio.wait_for(task, 0.5)
@@ -514,7 +526,6 @@ def test_oversized_stop_frame_is_forwarded_before_the_size_check(
             headless_ws, "connect_websocket", lambda *_args, **_kwargs: upstream
         )
         frame = json.dumps({
-            "schema_version": "manyforge.execution_control.v6",
             "message_kind": "command",
             "command": {
                 "command_envelope": {"command_kind": command_kind},

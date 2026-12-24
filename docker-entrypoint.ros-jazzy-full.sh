@@ -9,6 +9,16 @@ export PYTHONPYCACHEPREFIX="/tmp/manyforge-pycache"
 ROS_DISTRO="${ROS_DISTRO:-lyrical}"
 MANYFORGE_VENV="${MANYFORGE_VENV:-/opt/manyforge/venv}"
 
+# ROS's ros_environment hook sets ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET when it
+# is unset. Only the operator's own value counts as a manual discovery setting
+# (scripts/lib/ros_discovery.py, OD-672): keep it, or its absence, across the
+# setups below.
+if [ -n "${ROS_AUTOMATIC_DISCOVERY_RANGE+set}" ]; then
+    manyforge_operator_discovery_range="set:${ROS_AUTOMATIC_DISCOVERY_RANGE}"
+else
+    manyforge_operator_discovery_range=unset
+fi
+
 if [ -f "/opt/ros/${ROS_DISTRO}/setup.bash" ]; then
     # shellcheck disable=SC1090
     set +u
@@ -24,7 +34,7 @@ if [ -f "/opt/manyforge/topic_based_ros2_control/install/setup.bash" ]; then
 fi
 
 # Pinned ROS dependency overlays of the full Lyrical image: xArm driver, then
-# the controller overlay (stock JTC 6.10.1) and the rmw_fastrtps 9.4.11 overlay
+# the controller overlay (stock JTC 6.11.1) and the rmw_fastrtps 9.4.11 overlay
 # last so that their packages take precedence. Local setups keep the order above
 # unchanged.
 for overlay in /opt/manyforge/xarm_ws/install /opt/manyforge/control_overlay /opt/manyforge/rmw_fastrtps_overlay; do
@@ -71,7 +81,8 @@ if [ -d "$MANYFORGE_BUILD_DIR" ] && [ ! -w "$MANYFORGE_BUILD_DIR" ]; then
     exit 1
 fi
 
-PINOCCHIO_CMAKE_DIR=$(find "$MANYFORGE_VENV" /usr -name "pinocchioConfig.cmake" -printf '%h\n' 2>/dev/null | head -1 || true)
+# The first match ends the search (-quit), as `head -1` took it before.
+PINOCCHIO_CMAKE_DIR=$(find "$MANYFORGE_VENV" /usr -name "pinocchioConfig.cmake" -printf '%h\n' -quit 2>/dev/null || true)
 if [ -n "${PINOCCHIO_CMAKE_DIR:-}" ]; then
     PINOCCHIO_PREFIX=$(dirname "$(dirname "$(dirname "$PINOCCHIO_CMAKE_DIR")")")
     export CMAKE_PREFIX_PATH="/usr/local:${PINOCCHIO_PREFIX}:${CMAKE_PREFIX_PATH:-}"
@@ -87,5 +98,12 @@ PYBIND_BUILD="$MANYFORGE_BUILD_DIR/pybind"
 if [ -d "$PYBIND_BUILD" ]; then
     export PYTHONPATH="$PYBIND_BUILD:${PYTHONPATH}"
 fi
+
+if [ "$manyforge_operator_discovery_range" = unset ]; then
+    unset ROS_AUTOMATIC_DISCOVERY_RANGE
+else
+    export ROS_AUTOMATIC_DISCOVERY_RANGE="${manyforge_operator_discovery_range#set:}"
+fi
+unset manyforge_operator_discovery_range
 
 exec "$@"

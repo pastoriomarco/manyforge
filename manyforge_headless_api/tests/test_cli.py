@@ -100,12 +100,37 @@ def test_an_unknown_action_and_the_old_apply_are_refused() -> None:
         cli.main(["apply"])
 
 
+def _app() -> Any:
+    """The served app's stand-in: only its connection admission is read."""
+
+    from types import SimpleNamespace
+
+    from manyforge_headless_api.connection_admission import HeadlessConnectionAdmission
+
+    return SimpleNamespace(
+        state=SimpleNamespace(connection_admission=HeadlessConnectionAdmission())
+    )
+
+
+def test_serve_admits_connections_at_the_listener(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OD-541 (2): the one listener serves through the admitting protocols."""
+
+    served: dict[str, Any] = {}
+    monkeypatch.setattr(cli, "create_app", lambda _config: _app())
+    monkeypatch.setattr(cli.uvicorn, "run", lambda _app, **kwargs: served.update(kwargs))
+    assert cli.main(_serve_args(tmp_path)) == 0
+    assert served["http"].__name__ == "AdmittedHttpProtocol"
+    assert served["ws"].__name__ == "AdmittedWebSocketProtocol"
+
+
 def test_serve_passes_the_disk_floor_and_margin_to_the_config(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """OD-215: both launchers pass them; the disk check reads them from the config."""
     observed: list[Any] = []
-    monkeypatch.setattr(cli, "create_app", lambda config: observed.append(config) or object())
+    monkeypatch.setattr(cli, "create_app", lambda config: observed.append(config) or _app())
     monkeypatch.setattr(cli.uvicorn, "run", lambda *_args, **_kwargs: None)
     args = ["serve", "--cell-id", "cell_a", "--application-start-id", "3f9a0000000000a1",
             "--disk-free-floor-bytes", "10000000000", "--disk-free-margin-bytes", "1000000000"]
@@ -157,7 +182,7 @@ def test_serve_configures_logging_before_the_app(
     monkeypatch.setattr(
         cli, "setup_logging", lambda level, *, process: order.append(f"log:{level}:{process}")
     )
-    monkeypatch.setattr(cli, "create_app", lambda _config: order.append("app") or object())
+    monkeypatch.setattr(cli, "create_app", lambda _config: order.append("app") or _app())
     monkeypatch.setattr(cli.uvicorn, "run", lambda *_args, **_kwargs: None)
     assert cli.main([*_serve_args(tmp_path), *extra]) == 0
     assert order == [f"log:{level}:headless_api", "app"]

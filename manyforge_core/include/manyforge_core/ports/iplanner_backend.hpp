@@ -3,6 +3,8 @@
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/geometry.hpp>
 #include <manyforge_core/types/plan_request.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -47,6 +49,9 @@ struct IkResultDTO {
   std::vector<double> positions_rad;
   /// Error details when !ok.
   std::optional<ErrorDTO> error;
+  /// The occupancy map revision the solver checked collisions against, when
+  /// it used one (OD-649).
+  std::optional<std::uint64_t> occupancy_map_revision{};
 };
 
 /// Planner backend interface
@@ -58,7 +63,11 @@ struct IkResultDTO {
 ///
 /// Threading:
 /// - The kernel MUST NOT issue concurrent Plan() calls to the same IPlannerBackend instance
-/// - A Plan() call in progress MUST be cancelable by the kernel
+/// - Each call is cancelled through its own `stop` token (OD-603). A stop
+///   requested before, during or after the backend registers the call reaches
+///   exactly that call and never a later one. Backends honor it cooperatively
+///   at their checkpoints; a callback they register on `stop` must be
+///   non-blocking and must not call back into the kernel
 /// - solve_ik() is not concurrency-safe against plan(); callers MUST serialize
 class IPlannerBackend {
  public:
@@ -67,19 +76,9 @@ class IPlannerBackend {
   /// Plan a trajectory from the current (or specified) state to the goal.
   ///
   /// @param request The planning request with goal and configuration
+  /// @param stop Cancels this call only
   /// @return PlanResultDTO containing the trajectory or error
-  virtual PlanResultDTO plan(const PlanRequestDTO& request) = 0;
-
-  /// Request cancellation of the currently active Plan() call, if any.
-  /// Backends that can interrupt planning work should honor this
-  /// cooperatively at their natural polling/checkpoint boundaries. The
-  /// method must be non-blocking, lock-light, and must not call back into the
-  /// kernel: stop/reset/interrupt paths may invoke it while holding lifecycle
-  /// state needed by a wedged plan() call.
-  ///
-  /// default no-op preserves source compatibility for simple deterministic
-  /// test backends.
-  virtual void request_cancel() {}
+  virtual PlanResultDTO plan(const PlanRequestDTO& request, std::stop_token stop) = 0;
 
   /// Single-shot IK for Cartesian-target resolution. Returns a joint target
   /// matching the requested pose, or an IK error if no solution is
@@ -89,13 +88,14 @@ class IPlannerBackend {
   /// Default implementation returns unsupported_capability so existing
   /// planner backends without IK keep building; backends that wrap a real
   /// IK solver override it.
-  virtual IkResultDTO solve_ik(const IkRequestDTO& /*request*/) {
+  /// `stop` cancels this call only, as for plan().
+  virtual IkResultDTO solve_ik(const IkRequestDTO& /*request*/, std::stop_token /*stop*/) {
     IkResultDTO result;
     result.ok = false;
-    result.error = ErrorDTO{
-        std::string(to_string(ErrorCode::kUnsupportedCapability)),
-        "single-shot IK not supported by this planner backend",
-        {{"reason", "single_shot_ik_unsupported"}, {"capability", "planning.ik.single_shot"}}};
+    link::ErrorDetailsCartesianPathT details;
+    details.capability = "planning.ik.single_shot";
+    result.error = MakeError(ErrorCode::kUnsupportedCapability,
+                             ErrorReason::single_shot_ik_unsupported, std::move(details));
     return result;
   }
 };

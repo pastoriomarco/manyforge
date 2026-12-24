@@ -1,0 +1,126 @@
+{
+  "end": {
+    "component_id": null,
+    "end_reason": "completed",
+    "node_instance_id": null,
+    "rule_id": null,
+    "stopped_by": null
+  },
+  "history_record_kinds": [
+    "command_finished",
+    "operation_accepted",
+    "operation_acknowledge_completed_accepted",
+    "operation_completed",
+    "operation_executing",
+    "operation_planning",
+    "operation_prepared",
+    "operation_validating",
+    "program_node_attempt_finished",
+    "program_run_finished",
+    "program_run_started",
+    "runtime_scale_status_observed"
+  ],
+  "last_attempts": {
+    "bin_is_empty": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "observe_parts": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "part_leaves_cell": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "pick_part.approach": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "pick_part.attach": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "pick_part.close": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "pick_part.descend": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "pick_part.plan": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "pick_part.retreat": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "place_part.approach": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "place_part.descend": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "place_part.detach": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "place_part.open": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "place_part.plan": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "place_part.retreat": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "return_clear": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "select_next_part": {
+      "error_code": "no_part_pickable",
+      "outcome": "failed"
+    }
+  },
+  "node_statuses": {
+    "bin_is_empty": "success",
+    "bin_picking": "failure",
+    "bin_picking_until_empty": "success",
+    "fail": "idle",
+    "mark_part_failed": "idle",
+    "observe_parts": "success",
+    "part_failed": "idle",
+    "part_leaves_cell": "idle",
+    "pick_and_place": "idle",
+    "pick_cycle": "failure",
+    "pick_or_mark_failed": "idle",
+    "pick_part": "idle",
+    "pick_part.approach": "idle",
+    "pick_part.attach": "idle",
+    "pick_part.close": "idle",
+    "pick_part.descend": "idle",
+    "pick_part.plan": "idle",
+    "pick_part.retreat": "idle",
+    "place_part": "idle",
+    "place_part.approach": "idle",
+    "place_part.descend": "idle",
+    "place_part.detach": "idle",
+    "place_part.open": "idle",
+    "place_part.plan": "idle",
+    "place_part.retreat": "idle",
+    "return_clear": "idle",
+    "select_next_part": "failure",
+    "try_next_part": "failure",
+    "try_parts": "failure"
+  },
+  "run_finished_records": 1,
+  "state": "succeeded"
+}

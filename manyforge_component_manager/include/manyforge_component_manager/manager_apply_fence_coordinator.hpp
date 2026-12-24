@@ -1,20 +1,21 @@
 #pragma once
 
 #include <manyforge_component_manager/manager_apply_journal.hpp>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_core/ports/imanager_kernel_apply_fence_port.hpp>
 #include <manyforge_deployment/component_spec.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <string>
 
 namespace manyforge::component_manager {
 
-class ManagerApplyFenceCoordinatorError : public std::runtime_error {
+class ManagerApplyFenceCoordinatorError : public ManagerProblemError {
 public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
+
 
 enum class ManagerApplyFenceUncertaintyPhase {
   kAttemptReconciliationCall,
@@ -35,13 +36,15 @@ class ManagerApplyFenceEffectUncertainError final
     : public ManagerApplyFenceCoordinatorError {
 public:
   ManagerApplyFenceEffectUncertainError(
-      std::string detail, ManagerApplyFenceUncertaintyPhase phase,
+      std::string path, core::ProblemKind kind,
+      ManagerApplyFenceUncertaintyPhase phase,
       bool acquire_invoked_in_this_call,
       manyforge::core::ApplyFenceAcquireAttemptQueryDTO recovery_query,
       std::optional<manyforge::core::ConfigurationFenceAcceptedDTO>
           observed_acceptance = std::nullopt,
       std::optional<manyforge::core::ApplyFenceAcquireAttemptReconcileResultDTO>
-          observed_reconciliation = std::nullopt);
+          observed_reconciliation = std::nullopt,
+      std::optional<manyforge::core::ErrorDTO> cause = std::nullopt);
 
   [[nodiscard]] ManagerApplyFenceUncertaintyPhase phase() const noexcept;
   [[nodiscard]] bool acquire_invoked_in_this_call() const noexcept;

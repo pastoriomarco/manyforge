@@ -1,4 +1,5 @@
 #include <manyforge_core/testing/request_key_fixture.hpp>
+#include "execution_command_frames.hpp"
 #include "execution_host_commands.hpp"
 #include "execution_host_posix.hpp"
 #include "execution_host_responses.hpp"
@@ -11,39 +12,146 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <limits>
 #include <stdexcept>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
 
 namespace manyforge::roboplan_backend::host_detail {
 namespace {
+using link::json_view::ViewError;
+
 TEST(ComponentRecoveryCommandCodec, AcceptsExactFactsAndRejectsIncompleteConfirmation) {
-  const auto preflight = DecodeCommand(
-      R"({"api_version":"manyforge.execution_command.v5","command":"component_recovery_preflight","request":{"component_id":"arm"}})");
+  const auto preflight = DecodeCommandJson(
+      R"({"api_version":"manyforge.execution_command.v6","command":"component_recovery_preflight","request":{"component_id":"arm"}})");
   EXPECT_EQ(preflight.kind, CommandKind::kComponentRecoveryPreflight);
   EXPECT_EQ(preflight.component_id, std::optional<std::string>("arm"));
-  const auto confirmed = DecodeCommand(
-      R"({"api_version":"manyforge.execution_command.v5","command":"component_action","request":{"action":"enable","component_id":"arm","recovery_preflight":{"confirmed":[{"cause_code":"fault_vendor","component_id":"arm","eligibility":"recover","stop_code":null,"stop_vendor_code":null,"vendor_code":"C31"}],"snapshot_id":"snapshot"}}})");
+  const auto confirmed = DecodeCommandJson(
+      R"({"api_version":"manyforge.execution_command.v6","command":"component_action","request":{"action":"enable","component_id":"arm","recovery_preflight":{"confirmed":[{"cause_code":"fault_vendor","component_id":"arm","eligibility":"recover","stop_code":null,"stop_vendor_code":null,"vendor_code":"C31"}],"snapshot_id":"snapshot"}}})");
   ASSERT_TRUE(confirmed.recovery_preflight);
   // Served only on the component socket, never beside Stop.
   for (const auto kind : {preflight.kind, confirmed.kind, CommandKind::kReadComponentModel}) {
     EXPECT_TRUE(IsComponentLaneCommand(kind));
-    EXPECT_FALSE(IsStopLaneRead(kind));
+    EXPECT_FALSE(IsStopStatusRead(kind));
     EXPECT_FALSE(PreemptsPlanning(kind));
   }
   ASSERT_EQ(confirmed.recovery_preflight->confirmed.size(), 1U);
   EXPECT_EQ(confirmed.recovery_preflight->confirmed[0].vendor_code, std::optional<std::string>("C31"));
-  EXPECT_THROW(DecodeCommand(
-      R"({"api_version":"manyforge.execution_command.v5","command":"component_action","request":{"action":"enable","component_id":"arm","recovery_preflight":{"confirmed":[{"cause_code":null,"component_id":"arm","eligibility":"ready","vendor_code":null}],"snapshot_id":"snapshot"}}})"), std::exception);
+  // OD-470 (s): a fact without its Stop codes does not match the schema.
+  EXPECT_THROW(CommandFrameText(
+      R"({"api_version":"manyforge.execution_command.v6","command":"component_action","request":{"action":"enable","component_id":"arm","recovery_preflight":{"confirmed":[{"cause_code":null,"component_id":"arm","eligibility":"ready","vendor_code":null}],"snapshot_id":"snapshot"}}})"), ViewError);
 }
+// Q-10: the request attribution a link command carries: ws and mcp transports
+// and a client address (the text parsed to its fixed form, a bad one refused).
+const link::RequestAttribution &BuildAttribution(flatbuffers::FlatBufferBuilder &b,
+                                                 const link::AttributionTransport transport,
+                                                 const link::AttributionAssurance assurance,
+                                                 const char *principal, const char *address) {
+  const auto principal_offset = principal == nullptr ? 0 : b.CreateString(principal).o;
+  const auto address_offset = address == nullptr ? 0 : b.CreateString(address).o;
+  b.Finish(link::CreateRequestAttribution(
+      b, assurance, flatbuffers::Offset<flatbuffers::String>(principal_offset), transport,
+      flatbuffers::Offset<flatbuffers::String>(address_offset)));
+  return *flatbuffers::GetRoot<link::RequestAttribution>(b.GetBufferPointer());
+}
+
+TEST(RequestAttributionCodec, WsAndMcpCarryAClientAddressAndABadOneIsRefused) {
+  for (const auto transport : {link::AttributionTransport::ws, link::AttributionTransport::mcp}) {
+    flatbuffers::FlatBufferBuilder b;
+    const auto &value = BuildAttribution(b, transport, link::AttributionAssurance::unverified,
+                                         nullptr, "192.168.1.7");
+    const auto decoded = DecodeRequestAttribution(value);
+    EXPECT_EQ(decoded.transport, transport == link::AttributionTransport::ws
+                                     ? core::RequestTransportDTO::kWs
+                                     : core::RequestTransportDTO::kMcp);
+    EXPECT_EQ(core::FormatClientAddress(decoded.client_address), "192.168.1.7");
+  }
+  flatbuffers::FlatBufferBuilder none;
+  EXPECT_FALSE(DecodeRequestAttribution(BuildAttribution(none, link::AttributionTransport::http,
+                                                         link::AttributionAssurance::unverified,
+                                                         nullptr, nullptr))
+                   .client_address.known());
+  flatbuffers::FlatBufferBuilder v6;
+  EXPECT_EQ(core::FormatClientAddress(
+                DecodeRequestAttribution(BuildAttribution(
+                                             v6, link::AttributionTransport::mcp,
+                                             link::AttributionAssurance::externally_authenticated,
+                                             "operator.1", "2001:DB8::1"))
+                    .client_address),
+            "2001:db8::1");
+  for (const char *bad : {"testclient", "300.1.1.1", "fe80::1%eth0"}) {
+    flatbuffers::FlatBufferBuilder b;
+    const auto &value = BuildAttribution(b, link::AttributionTransport::ws,
+                                         link::AttributionAssurance::unverified, nullptr, bad);
+    EXPECT_THROW(static_cast<void>(DecodeRequestAttribution(value)), core::ProblemError) << bad;
+  }
+}
+
 using Value = content_identity::CanonicalValue;
 
 TEST(ToolPayloadCommandCodec, RemovedBridgeCommandIsRejected) {
   const auto command = content_identity::canonical_json(Value(Value::Object{
       {"api_version", Value(std::string(kCommandApiVersion))},
       {"command", Value("apply_tool_payload")}}));
-  EXPECT_THROW(DecodeCommand(command), std::exception);
+  EXPECT_THROW(CommandFrameText(command), ViewError);
+}
+
+// The motion specification travels in a whole command (the decoder's own
+// DecodeMotionSpec is internal): a preview_motion of one motion participant.
+Value MotionSpecCommand(Value motion) {
+  const Value payload(Value::Object{
+      {"base_frame", Value(Value::Object{{"component_id", Value("robot")}, {"frame_id", Value("base")}})},
+      {"cache_mode", Value("default")},
+      {"collision_rules", Value(Value::Array{})},
+      {"kind", Value("motion")},
+      {"motion", std::move(motion)},
+      {"motion_interrupt_scopes", Value(Value::Array{})},
+      {"move_id", Value("move.spec")},
+      {"offset_reference", Value(nullptr)},
+      {"per_joint_dynamics_limits", Value(Value::Object{})},
+      {"runtime_object_bindings", Value(Value::Array{})},
+      {"speed_profile", Value(Value::Object{{"acceleration_scale", Value(1.0)},
+                                            {"max_tcp_linear_speed_mps", Value(nullptr)},
+                                            {"velocity_scale", Value(1.0)}})},
+      {"target_mode", Value("absolute")},
+      {"target_reference", Value(nullptr)},
+      {"tcp_endpoint", Value(Value::Object{{"kind", Value("current")}})},
+      {"timeouts", Value(Value::Object{{"execution_timeout_s", Value(5.0)},
+                                       {"planning_timeout_s", Value(2.0)}})},
+      {"tolerances", Value(Value::Object{{"joint_position_tol_rad", Value(0.01)},
+                                         {"rotation_tol_rad", Value(0.01)},
+                                         {"translation_tol_m", Value(0.001)}})}});
+  return Value(Value::Object{
+      {"api_version", Value(std::string(kCommandApiVersion))},
+      {"attribution", Value(Value::Object{{"assurance", Value("unverified")},
+                                          {"principal_id", Value(nullptr)},
+                                          {"transport", Value("internal")}})},
+      {"command", Value("preview_motion")},
+      {"operation",
+       Value(Value::Object{
+           {"expected_graph_revision", Value("graph")},
+           {"expected_retained_bundle_id", Value("bundle")},
+           {"expected_scene_revision", Value(nullptr)},
+           {"participants", Value(Value::Array{Value(Value::Object{
+                                {"action_span", Value(nullptr)},
+                                {"payload", payload},
+                                {"required_capability_id", Value("planning.motion.pose_goal")},
+                                {"target", Value(Value::Object{{"command_target_id", Value("arm")},
+                                                               {"component_id", Value("robot")}})}})})},
+           {"program_binding_id", Value("binding")},
+           {"program_revision", Value("revision")},
+           {"program_run_id", Value(107.0)},
+           {"request_context",
+            Value(Value::Object{{"request_key", Value(core::RequestKeyText(core::TestRequestKey("request.spec")))},
+                                {"source_label", Value("test")}})}})}});
+}
+core::MotionSpecDTO DecodeMotionSpecJson(Value motion) {
+  const auto command =
+      DecodeCommandJson(content_identity::canonical_json(MotionSpecCommand(std::move(motion))));
+  return std::get<core::MotionParticipantIntentDTO>(command.operation->participants.front().payload)
+      .motion;
 }
 
 // OD-341: a joint pose goal keeps its two-field shape; a linear one carries
@@ -54,7 +162,7 @@ TEST(MotionSpecCommandCodec, PoseGoalDecodesItsMotionType) {
                                           {"y", Value(0.0)}, {"z", Value(0.0)}})},
       {"position_m", Value(Value::Object{{"x_m", Value(0.3)}, {"y_m", Value(0.0)},
                                          {"z_m", Value(0.2)}})}});
-  const auto joint = DecodeMotionSpec(Value(Value::Object{
+  const auto joint = DecodeMotionSpecJson(Value(Value::Object{
       {"goal", goal}, {"kind", Value("pose_goal")}}));
   ASSERT_TRUE(std::holds_alternative<core::PoseGoalDTO>(joint));
   EXPECT_FALSE(std::get<core::PoseGoalDTO>(joint).linear.has_value());
@@ -67,7 +175,7 @@ TEST(MotionSpecCommandCodec, PoseGoalDecodesItsMotionType) {
                      {"max_rotation_step_rad", Value(0.02)},
                      {"max_translation_step_m", Value(0.002)},
                      {"motion_type", Value("linear")}};
-  const auto linear = DecodeMotionSpec(Value(line));
+  const auto linear = DecodeMotionSpecJson(Value(line));
   const auto &decoded = std::get<core::PoseGoalDTO>(linear);
   ASSERT_TRUE(decoded.linear.has_value());
   EXPECT_DOUBLE_EQ(decoded.linear->max_translation_step_m, 0.002);
@@ -79,7 +187,7 @@ TEST(MotionSpecCommandCodec, PoseGoalDecodesItsMotionType) {
 
   auto timed = line;
   timed.emplace_back("speed_mode", Value("time_optimal"));
-  EXPECT_EQ(std::get<core::PoseGoalDTO>(DecodeMotionSpec(Value(timed))).linear->speed_mode,
+  EXPECT_EQ(std::get<core::PoseGoalDTO>(DecodeMotionSpecJson(Value(timed))).linear->speed_mode,
             core::CartesianSpeedModeDTO::kTimeOptimal);
 
   auto missing = line;
@@ -88,21 +196,25 @@ TEST(MotionSpecCommandCodec, PoseGoalDecodesItsMotionType) {
                                  return member.first == "max_rotation_step_rad";
                                }),
                 missing.end());
-  EXPECT_THROW(DecodeMotionSpec(Value(missing)), std::exception);
+  EXPECT_TRUE(RefusedWith([&] { return DecodeMotionSpecJson(Value(missing)); },
+                          "motion.pose_goal", core::ProblemKind::missing));
+  // OD-470 (s): a motion type or speed mode outside its enum is a shape error.
   auto joint_type = line;
   for (auto &member : joint_type)
     if (member.first == "motion_type") member.second = Value("joint");
-  EXPECT_THROW(DecodeMotionSpec(Value(joint_type)), std::exception);
+  EXPECT_THROW(CommandFrame(MotionSpecCommand(Value(joint_type))), ViewError);
   auto bad_timing = line;
   bad_timing.emplace_back("speed_mode", Value("bounded"));
-  EXPECT_THROW(DecodeMotionSpec(Value(bad_timing)), std::exception);
+  EXPECT_THROW(CommandFrame(MotionSpecCommand(Value(bad_timing))), ViewError);
 }
 
+Value SetIoOutputCommand(Value request) {
+  return Value(Value::Object{{"api_version", Value(std::string(kCommandApiVersion))},
+                             {"command", Value("set_io_output")},
+                             {"request", std::move(request)}});
+}
 Command DecodeSetIoOutput(Value request) {
-  return DecodeCommand(content_identity::canonical_json(Value(Value::Object{
-      {"api_version", Value(std::string(kCommandApiVersion))},
-      {"command", Value("set_io_output")},
-      {"request", std::move(request)}})));
+  return DecodeCommandJson(content_identity::canonical_json(SetIoOutputCommand(std::move(request))));
 }
 
 TEST(SetIoOutputCommandCodec, DecodesTheContractShape) {
@@ -123,24 +235,25 @@ TEST(SetIoOutputCommandCodec, DecodesTheContractShape) {
 }
 
 TEST(SetIoOutputCommandCodec, RefusesMalformedRequests) {
-  EXPECT_THROW(DecodeSetIoOutput(Value(Value::Object{
-                   {"origin", Value("manual")}, {"signal_id", Value("no_slash")}, {"value", Value(true)}})),
-               std::exception);
-  EXPECT_THROW(DecodeSetIoOutput(Value(Value::Object{
-                   {"origin", Value("manual")}, {"signal_id", Value("plc/")}, {"value", Value(true)}})),
-               std::exception);
-  EXPECT_THROW(DecodeSetIoOutput(Value(Value::Object{
-                   {"origin", Value("manual")}, {"signal_id", Value("plc/DO0")}, {"value", Value("on")}})),
-               std::exception);
-  EXPECT_THROW(DecodeSetIoOutput(Value(Value::Object{{"signal_id", Value("plc/DO0")}})),
-               std::exception);
-  // `origin` is required and is `manual` or `program`.
-  EXPECT_THROW(DecodeSetIoOutput(Value(Value::Object{
-                   {"signal_id", Value("plc/DO0")}, {"value", Value(true)}})),
-               std::exception);
-  EXPECT_THROW(DecodeSetIoOutput(Value(Value::Object{
-                   {"origin", Value("operator")}, {"signal_id", Value("plc/DO0")}, {"value", Value(true)}})),
-               std::exception);
+  EXPECT_TRUE(RefusedWith([] { return DecodeSetIoOutput(Value(Value::Object{
+                   {"origin", Value("manual")}, {"signal_id", Value("no_slash")}, {"value", Value(true)}})); },
+               "set I/O output.signal_id", core::ProblemKind::invalid_identifier));
+  EXPECT_TRUE(RefusedWith([] { return DecodeSetIoOutput(Value(Value::Object{
+                   {"origin", Value("manual")}, {"signal_id", Value("plc/")}, {"value", Value(true)}})); },
+               "set I/O output.signal_id", core::ProblemKind::invalid_identifier));
+  // The value is any JSON scalar on the wire; the decoder takes a boolean or a number.
+  EXPECT_TRUE(RefusedWith([] { return DecodeSetIoOutput(Value(Value::Object{
+                   {"origin", Value("manual")}, {"signal_id", Value("plc/DO0")}, {"value", Value("on")}})); },
+               "set I/O output.value", core::ProblemKind::wrong_type));
+  // OD-470 (s): missing members and an origin outside `manual`/`program` are shape errors.
+  EXPECT_THROW(CommandFrame(SetIoOutputCommand(Value(Value::Object{{"signal_id", Value("plc/DO0")}}))),
+               ViewError);
+  EXPECT_THROW(CommandFrame(SetIoOutputCommand(Value(Value::Object{
+                   {"signal_id", Value("plc/DO0")}, {"value", Value(true)}}))),
+               ViewError);
+  EXPECT_THROW(CommandFrame(SetIoOutputCommand(Value(Value::Object{
+                   {"origin", Value("operator")}, {"signal_id", Value("plc/DO0")}, {"value", Value(true)}}))),
+               ViewError);
 }
 
 Value Row(std::string name, std::string type, Value value) {
@@ -158,7 +271,6 @@ Value Frame(Value::Array values = {}) {
       {"program_run_id", Value(nullptr)},
       {"kind", Value("baseline")},
       {"message_sequence", Value("1")},
-      {"previous_sequence", Value("0")},
       {"values", Value(std::move(values))}});
 }
 Value Replace(const Value &value, std::string key, Value replacement) {
@@ -171,14 +283,21 @@ Value Replace(const Value &value, std::string key, Value replacement) {
   rows.emplace_back(std::move(key), std::move(replacement));
   return Value(std::move(rows));
 }
-Command DecodeFrame(Value frame) {
-  return DecodeCommand(content_identity::canonical_json(Value(Value::Object{
+Value PublicationCommand(Value frame) {
+  return Value(Value::Object{
       {"api_version", Value(std::string(kCommandApiVersion))},
       {"command", Value("publish_program_bbkeys")},
       {"attribution", Value(Value::Object{{"transport", Value("internal")},
                                           {"assurance", Value("unverified")},
                                           {"principal_id", Value(nullptr)}})},
-      {"request", std::move(frame)}})));
+      {"request", std::move(frame)}});
+}
+Command DecodeFrame(Value frame) {
+  return DecodeCommandJson(content_identity::canonical_json(PublicationCommand(std::move(frame))));
+}
+::testing::AssertionResult FrameRefusedWith(Value frame, const std::string_view path,
+                                            const core::ProblemKind kind) {
+  return RefusedWith([&] { return DecodeFrame(frame); }, path, kind);
 }
 
 // These tests qualify the untrusted wire boundary only. Decoding an identity
@@ -221,54 +340,63 @@ TEST(ProgramBlackboardCommandCodecTest,
 }
 TEST(ProgramBlackboardCommandCodecTest,
      RejectsIntegerCoercionOverflowAndMalleableDecimals) {
+  constexpr std::string_view kValuePath = "program_blackboard_publication.values.value";
   for (const auto &bytes :
        {"+1", "01", "-0", "9223372036854775808", "-9223372036854775809"})
-    EXPECT_THROW(DecodeFrame(Frame({Row("key", "int64", Value(bytes))})),
-                 std::exception);
-  EXPECT_THROW(DecodeFrame(Frame({Row("key", "int64", Value(1.0))})),
-               std::exception);
-  EXPECT_THROW(DecodeFrame(Frame({Row("key", "bool", Value(0.0))})),
-               std::exception);
-  EXPECT_THROW(DecodeFrame(Frame({Row("key", "float64", Value(true))})),
-               std::exception);
+    EXPECT_TRUE(FrameRefusedWith(Frame({Row("key", "int64", Value(bytes))}),
+                                 kValuePath, core::ProblemKind::out_of_range))
+        << bytes;
+  // The row value is any JSON on the wire; its type follows `value_type`.
+  EXPECT_TRUE(FrameRefusedWith(Frame({Row("key", "int64", Value(1.0))}),
+                               kValuePath, core::ProblemKind::not_canonical));
+  EXPECT_TRUE(FrameRefusedWith(Frame({Row("key", "bool", Value(0.0))}),
+                               kValuePath, core::ProblemKind::wrong_type));
+  EXPECT_TRUE(FrameRefusedWith(Frame({Row("key", "float64", Value(true))}),
+                               kValuePath, core::ProblemKind::wrong_type));
 }
 TEST(ProgramBlackboardCommandCodecTest,
      RejectsDuplicateKeysUnknownFieldsRenewalAndPartialRun) {
-  EXPECT_THROW(DecodeFrame(Frame({Row("a", "bool", Value(true)),
-                                  Row("a", "bool", Value(false))})),
-               std::exception);
-  EXPECT_THROW(DecodeFrame(Frame({Row("z", "bool", Value(true)),
-                                  Row("a", "bool", Value(false))})),
-               std::exception);
-  EXPECT_THROW(DecodeFrame(Replace(Frame(), "kind", Value("renewal"))),
-               std::exception);
-  EXPECT_THROW(DecodeFrame(Replace(Frame(), "source_epoch",
-                                   Value("caller-grant-forbidden"))),
-               std::exception);
-  EXPECT_THROW(DecodeFrame(Replace(Frame(), "claim_generation", Value(1.0))),
-               std::exception);
+  EXPECT_TRUE(FrameRefusedWith(Frame({Row("a", "bool", Value(true)),
+                                      Row("a", "bool", Value(false))}),
+                               "program_blackboard_publication.values.name",
+                               core::ProblemKind::not_canonical));
+  EXPECT_TRUE(FrameRefusedWith(Frame({Row("z", "bool", Value(true)),
+                                      Row("a", "bool", Value(false))}),
+                               "program_blackboard_publication.values.name",
+                               core::ProblemKind::not_canonical));
+  // OD-470 (s): an unknown kind and an unknown member are shape errors.
+  EXPECT_THROW(CommandFrame(PublicationCommand(Replace(Frame(), "kind", Value("renewal")))),
+               ViewError);
+  EXPECT_THROW(CommandFrame(PublicationCommand(Replace(Frame(), "source_epoch",
+                                                       Value("caller-grant-forbidden")))),
+               ViewError);
+  EXPECT_TRUE(FrameRefusedWith(Replace(Frame(), "claim_generation", Value(1.0)),
+                               "program_blackboard_publication.claim_generation",
+                               core::ProblemKind::incomplete));
 }
 TEST(ProgramBlackboardCommandCodecTest,
      PreservesFullUnsignedWireSequenceWithoutDoubleCoercion) {
   auto frame = Replace(Frame(), "kind", Value("update"));
   frame = Replace(frame, "message_sequence", Value("18446744073709551615"));
-  frame = Replace(frame, "previous_sequence", Value("18446744073709551614"));
   auto decoded = DecodeFrame(frame);
   ASSERT_TRUE(decoded.blackboard_publication);
   EXPECT_EQ(decoded.blackboard_publication->message_sequence,
             std::numeric_limits<std::uint64_t>::max());
-  for (const auto &bytes : {"01", "+1", "18446744073709551616"})
-    EXPECT_THROW(
-        DecodeFrame(Replace(Frame(), "message_sequence", Value(bytes))),
-        std::exception);
-  EXPECT_THROW(DecodeFrame(Replace(Frame(), "message_sequence", Value(1.0))),
-               std::exception);
+  EXPECT_TRUE(FrameRefusedWith(Replace(Frame(), "message_sequence", Value("01")),
+                               "message_sequence", core::ProblemKind::not_canonical));
+  for (const auto &bytes : {"+1", "18446744073709551616"})
+    EXPECT_TRUE(FrameRefusedWith(Replace(Frame(), "message_sequence", Value(bytes)),
+                                 "message_sequence", core::ProblemKind::out_of_range))
+        << bytes;
+  // OD-470 (s): the sequence is decimal text; a JSON number is a shape error.
+  EXPECT_THROW(CommandFrame(PublicationCommand(Replace(Frame(), "message_sequence", Value(1.0)))),
+               ViewError);
 }
 Command DecodeCarriedObjectLost(Value level, Value attachment, Value object,
                                 std::string transport = "internal",
                                 Value loss_event_id = Value(nullptr),
                                 Value set_key = Value(nullptr)) {
-  return DecodeCommand(content_identity::canonical_json(Value(Value::Object{
+  return DecodeCommandJson(content_identity::canonical_json(Value(Value::Object{
       {"api_version", Value(std::string(kCommandApiVersion))},
       {"command", Value("set_carried_object_lost")},
       {"attribution", Value(Value::Object{{"transport", Value(transport)},
@@ -306,29 +434,38 @@ TEST(ProgramBlackboardCommandCodecTest,
   EXPECT_FALSE(DecodeCarriedObjectLost(Value(true), Value("attachment.1"),
                                        Value("box"), "internal", Value("loss.7"))
                    .carried_object_lost_set->set_key.has_value());
-  EXPECT_THROW(DecodeCarriedObjectLost(Value(true), Value("attachment.1"),
-                                       Value("box")),
-               std::exception);
+  // The attachment, object and loss event are named iff the level is true
+  // (and a key only then).
+  constexpr std::string_view kIff = "set_carried_object_lost";
+  EXPECT_TRUE(RefusedWith([] { return DecodeCarriedObjectLost(Value(true), Value("attachment.1"),
+                                                              Value("box")); },
+                          kIff, core::ProblemKind::incomplete));
   // `false` names no loss event and no key.
-  EXPECT_THROW(DecodeCarriedObjectLost(Value(false), Value(nullptr), Value(nullptr),
-                                       "internal", Value("loss.7")),
-               std::exception);
-  EXPECT_THROW(DecodeCarriedObjectLost(Value(false), Value(nullptr), Value(nullptr),
-                                       "internal", Value(nullptr), Value("part_lost")),
-               std::exception);
+  EXPECT_TRUE(RefusedWith([] { return DecodeCarriedObjectLost(Value(false), Value(nullptr), Value(nullptr),
+                                                              "internal", Value("loss.7")); },
+                          kIff, core::ProblemKind::incomplete));
+  EXPECT_TRUE(RefusedWith([] { return DecodeCarriedObjectLost(Value(false), Value(nullptr), Value(nullptr),
+                                                              "internal", Value(nullptr),
+                                                              Value("part_lost")); },
+                          kIff, core::ProblemKind::incomplete));
   const auto cleared =
       DecodeCarriedObjectLost(Value(false), Value(nullptr), Value(nullptr));
   EXPECT_FALSE(cleared.carried_object_lost_set->level);
   EXPECT_FALSE(cleared.carried_object_lost_set->scene_resource_id.has_value());
-  EXPECT_THROW(DecodeCarriedObjectLost(Value(true), Value(nullptr), Value("box"),
-                                       "internal", Value("loss.7")),
-               std::exception);
-  EXPECT_THROW(
-      DecodeCarriedObjectLost(Value(false), Value("attachment.1"), Value("box")),
-      std::exception);
+  EXPECT_TRUE(RefusedWith([] { return DecodeCarriedObjectLost(Value(true), Value(nullptr), Value("box"),
+                                                              "internal", Value("loss.7")); },
+                          kIff, core::ProblemKind::incomplete));
+  EXPECT_TRUE(RefusedWith([] { return DecodeCarriedObjectLost(Value(false), Value("attachment.1"),
+                                                              Value("box")); },
+                          kIff, core::ProblemKind::incomplete));
+  // OD-470 (s): a transport outside the enum is a shape error; a known
+  // non-internal transport is the decoder's attribution refusal.
   EXPECT_THROW(DecodeCarriedObjectLost(Value(true), Value("attachment.1"),
                                        Value("box"), "public", Value("loss.7")),
-               std::exception);
+               ViewError);
+  EXPECT_TRUE(RefusedWith([] { return DecodeCarriedObjectLost(Value(true), Value("attachment.1"),
+                                                              Value("box"), "http", Value("loss.7")); },
+                          "set_carried_object_lost.attribution", core::ProblemKind::not_allowed));
 }
 
 } // namespace
@@ -362,8 +499,11 @@ Value MockStartEnvelope(Value request) {
       {"request", std::move(request)}});
 }
 Command DecodeMockStart(Value request) {
-  return DecodeCommand(content_identity::canonical_json(MockStartEnvelope(std::move(request))));
+  return DecodeCommandJson(content_identity::canonical_json(MockStartEnvelope(std::move(request))));
 }
+// The Node and Run Mock simulation refusals of a scope the schema accepts.
+constexpr auto kCounterNotCanonical = core::ProblemKind::not_canonical;
+constexpr auto kCounterRange = core::ProblemKind::out_of_range;
 TEST(ProgramMockNodeStartCodecTest, PreservesFullWidthIndexAndLiteralRowsWithoutNewCaps) {
   const auto change = Value(Value::Object{{"after_ms", Value(0.0)}, {"value", Value(true)}});
   const auto decoded = DecodeMockStart(Replace(
@@ -394,53 +534,79 @@ TEST(ProgramMockNodeStartCodecTest, PreservesFullWidthIndexAndLiteralRowsWithout
                 .mock_node_simulation->signals.front().change->after_ms, 3'600'001U);
 }
 TEST(ProgramMockNodeStartCodecTest, RejectsCoercionNoncanonicalIndexAndUntrustedAttribution) {
-  for (const auto& value : {Value("0"), Value("01"), Value("+1"), Value("-1"),
-                             Value("1.0"), Value("1e0"), Value(""),
-                             Value("18446744073709551616"), Value(1.0),
-                             Value(true), Value(nullptr)}) {
+  // The index is decimal text: the decoder refuses a noncanonical one.
+  for (const auto& row :
+       {std::pair{"0", kCounterRange}, std::pair{"01", kCounterNotCanonical},
+        std::pair{"+1", kCounterRange}, std::pair{"-1", kCounterRange},
+        std::pair{"1.0", kCounterRange}, std::pair{"1e0", kCounterRange},
+        std::pair{"", kCounterNotCanonical}, std::pair{"18446744073709551616", kCounterRange}}) {
+    const Value text(row.first);
+    SCOPED_TRACE(row.first);
+    EXPECT_TRUE(RefusedWith(
+        [&] { return DecodeMockStart(Replace(MockStartRequest(), "node_start_index", text)); },
+        "node_start_index", row.second));
+  }
+  // OD-470 (s): a non-text index, a non-integer or text `after_ms` and a
+  // non-boolean `start_value` are shape errors.
+  for (const auto& value : {Value(1.0), Value(true), Value(nullptr)}) {
     SCOPED_TRACE(content_identity::canonical_json(value));
-    EXPECT_THROW(DecodeMockStart(Replace(MockStartRequest(), "node_start_index", value)),
-                 std::exception);
+    EXPECT_THROW(CommandFrame(MockStartEnvelope(Replace(MockStartRequest(), "node_start_index", value))),
+                 ViewError);
   }
   for (const auto& value : {Value(-1.0), Value(0.5), Value("0"), Value(true)}) {
     const auto change = Value(Value::Object{{"after_ms", value}, {"value", Value(true)}});
-    EXPECT_THROW(DecodeMockStart(MockStartRequest({MockStartRow("arm", "ready", change)})),
-                 std::exception);
+    EXPECT_THROW(CommandFrame(MockStartEnvelope(MockStartRequest({MockStartRow("arm", "ready", change)}))),
+                 ViewError);
   }
   for (const auto& value : {Value(0.0), Value("false"), Value(nullptr)})
-    EXPECT_THROW(DecodeMockStart(MockStartRequest({Replace(MockStartRow("arm", "ready"),
-                                                           "start_value", value)})), std::exception);
-  for (const auto& attribution : {
-           Value(Value::Object{{"transport", Value("socket")}, {"assurance", Value("unverified")},
-                               {"principal_id", Value(nullptr)}}),
-           Value(Value::Object{{"transport", Value("internal")}, {"assurance", Value("unverified")},
-                               {"principal_id", Value("caller")}})})
-    EXPECT_THROW(DecodeCommand(content_identity::canonical_json(Replace(
-                     MockStartEnvelope(MockStartRequest()), "attribution", attribution))), std::exception);
+    EXPECT_THROW(CommandFrame(MockStartEnvelope(MockStartRequest({Replace(MockStartRow("arm", "ready"),
+                                                                          "start_value", value)}))),
+                 ViewError);
+  EXPECT_THROW(CommandFrame(Replace(MockStartEnvelope(MockStartRequest()), "attribution",
+                                    Value(Value::Object{{"transport", Value("socket")},
+                                                        {"assurance", Value("unverified")},
+                                                        {"principal_id", Value(nullptr)}}))),
+               ViewError);
+  EXPECT_TRUE(CommandRefusedWith(
+      content_identity::canonical_json(Replace(
+          MockStartEnvelope(MockStartRequest()), "attribution",
+          Value(Value::Object{{"transport", Value("internal")}, {"assurance", Value("unverified")},
+                              {"principal_id", Value("caller")}}))),
+      "attribution", core::ProblemKind::invalid_value));
 }
 TEST(ProgramMockNodeStartCodecTest, RejectsOpenShapesPhysicalAuthorityAndSelectorConflicts) {
+  // OD-470 (s): another schema version, unknown members, a text attempt and
+  // a missing `change` are shape errors.
   for (const auto& request : {
            Replace(MockStartRequest(), "schema_version", Value("manyforge.mock_io_node_start.v2")),
            Replace(MockStartRequest(), "previous_node_attempt_id", Value(2.0)),
            Replace(MockStartRequest(), "source_incarnation", Value("caller-authority")),
-           Replace(MockStartRequest(), "node_attempt_id", Value(0.0)),
            Replace(MockStartRequest(), "node_attempt_id", Value("1")),
-           MockStartRequest({}),
-           MockStartRequest({MockStartRow("arm", "ready"), MockStartRow("arm", "ready")}),
-           MockStartRequest({MockStartRow("z", "ready"), MockStartRow("a", "ready")}),
            MockStartRequest({Replace(MockStartRow("arm", "ready"), "catalog_generation", Value(1.0))}),
            MockStartRequest({Replace(MockStartRow("arm", "ready"), "signal",
                Value(Value::Object{{"component_id", Value("arm")}, {"signal_name", Value("ready")},
                                    {"controllable_component_id", Value("caller")}}))}),
            MockStartRequest({MockStartRow("arm", "ready", Value(Value::Object{
                {"after_ms", Value(0.0)}, {"value", Value(true)}, {"repeat", Value(true)}}))})}) {
-    EXPECT_THROW(DecodeMockStart(request), std::exception);
+    EXPECT_THROW(CommandFrame(MockStartEnvelope(request)), ViewError);
   }
   auto missing_change = MockStartRow("arm", "ready").as_object();
   std::erase_if(missing_change, [](const auto& row) { return row.first == "change"; });
-  EXPECT_THROW(DecodeMockStart(MockStartRequest({Value(std::move(missing_change))})), std::exception);
-  EXPECT_THROW(DecodeCommand(content_identity::canonical_json(Replace(
-                   MockStartEnvelope(MockStartRequest()), "source_owner", Value("caller")))), std::exception);
+  EXPECT_THROW(CommandFrame(MockStartEnvelope(MockStartRequest({Value(std::move(missing_change))}))),
+               ViewError);
+  EXPECT_THROW(CommandFrame(Replace(MockStartEnvelope(MockStartRequest()), "source_owner", Value("caller"))),
+               ViewError);
+  EXPECT_TRUE(RefusedWith(
+      [] { return DecodeMockStart(Replace(MockStartRequest(), "node_attempt_id", Value(0.0))); },
+      "node_attempt_id", core::ProblemKind::out_of_range));
+  EXPECT_TRUE(RefusedWith([] { return DecodeMockStart(MockStartRequest({})); },
+                          "mock_simulation.signals", core::ProblemKind::cardinality));
+  EXPECT_TRUE(RefusedWith(
+      [] { return DecodeMockStart(MockStartRequest({MockStartRow("arm", "ready"), MockStartRow("arm", "ready")})); },
+      "mock_simulation.signals.signal", core::ProblemKind::not_canonical));
+  EXPECT_TRUE(RefusedWith(
+      [] { return DecodeMockStart(MockStartRequest({MockStartRow("z", "ready"), MockStartRow("a", "ready")})); },
+      "mock_simulation.signals.signal", core::ProblemKind::not_canonical));
 }
 }  // namespace
 }  // namespace manyforge::roboplan_backend::host_detail
@@ -452,9 +618,11 @@ Value MockEndRequest() {
   std::erase_if(rows, [](const auto& row) { return row.first == "signals"; });
   return Replace(Value(std::move(rows)), "schema_version", Value("manyforge.mock_io_node_end.v2"));
 }
+Value MockEndEnvelope(Value request) {
+  return Replace(MockStartEnvelope(std::move(request)), "command", Value("end_mock_io_node_simulation"));
+}
 Command DecodeMockEnd(Value request) {
-  return DecodeCommand(content_identity::canonical_json(Replace(
-      MockStartEnvelope(std::move(request)), "command", Value("end_mock_io_node_simulation"))));
+  return DecodeCommandJson(content_identity::canonical_json(MockEndEnvelope(std::move(request))));
 }
 TEST(ProgramMockNodeEndCodecTest, PreservesExactAttemptAndFullWidthIndexWithoutStartPayload) {
   const auto decoded = DecodeMockEnd(Replace(MockEndRequest(), "node_start_index",
@@ -470,26 +638,39 @@ TEST(ProgramMockNodeEndCodecTest, PreservesExactAttemptAndFullWidthIndexWithoutS
   EXPECT_EQ(scope.claim_generation.value(), 1U);
 }
 TEST(ProgramMockNodeEndCodecTest, RejectsRowsAuthorityCoercionAndOpenOrIncompleteScope) {
-  for (const auto& value : {Value("0"), Value("01"), Value("+1"), Value("-1"),
-                            Value("18446744073709551616"), Value(1.0), Value(true)})
-    EXPECT_THROW(DecodeMockEnd(Replace(MockEndRequest(), "node_start_index", value)), std::exception);
+  for (const auto& row :
+       {std::pair{"0", kCounterRange}, std::pair{"01", kCounterNotCanonical},
+        std::pair{"+1", kCounterRange}, std::pair{"-1", kCounterRange},
+        std::pair{"18446744073709551616", kCounterRange}}) {
+    const Value text(row.first);
+    SCOPED_TRACE(row.first);
+    EXPECT_TRUE(RefusedWith(
+        [&] { return DecodeMockEnd(Replace(MockEndRequest(), "node_start_index", text)); },
+        "node_start_index", row.second));
+  }
+  // OD-470 (s): a non-text index, unknown members, a start schema version, a
+  // text attempt and a missing member are shape errors.
   for (const auto& request : {
+      Replace(MockEndRequest(), "node_start_index", Value(1.0)),
+      Replace(MockEndRequest(), "node_start_index", Value(true)),
       Replace(MockEndRequest(), "signals", Value(Value::Array{MockStartRow("arm", "ready")})),
       Replace(MockEndRequest(), "started_at_ns", Value("123")),
       Replace(MockEndRequest(), "source_incarnation", Value("caller")),
       Replace(MockEndRequest(), "schema_version", Value("manyforge.mock_io_node_start.v3")),
-      Replace(MockEndRequest(), "node_attempt_id", Value(0.0)),
       Replace(MockEndRequest(), "node_attempt_id", Value("1"))})
-    EXPECT_THROW(DecodeMockEnd(request), std::exception);
+    EXPECT_THROW(CommandFrame(MockEndEnvelope(request)), ViewError);
+  EXPECT_TRUE(RefusedWith(
+      [] { return DecodeMockEnd(Replace(MockEndRequest(), "node_attempt_id", Value(0.0))); },
+      "node_attempt_id", core::ProblemKind::out_of_range));
   auto missing = MockEndRequest().as_object();
   std::erase_if(missing, [](const auto& row) { return row.first == "program_run_id"; });
-  EXPECT_THROW(DecodeMockEnd(Value(std::move(missing))), std::exception);
+  EXPECT_THROW(CommandFrame(MockEndEnvelope(Value(std::move(missing)))), ViewError);
   const auto foreign_attribution = Value(Value::Object{
       {"transport", Value("internal")}, {"assurance", Value("unverified")},
       {"principal_id", Value("caller")}});
-  const auto envelope = Replace(Replace(MockStartEnvelope(MockEndRequest()), "command",
-      Value("end_mock_io_node_simulation")), "attribution", foreign_attribution);
-  EXPECT_THROW(DecodeCommand(content_identity::canonical_json(envelope)), std::exception);
+  const auto envelope = Replace(MockEndEnvelope(MockEndRequest()), "attribution", foreign_attribution);
+  EXPECT_TRUE(CommandRefusedWith(content_identity::canonical_json(envelope), "attribution",
+                                 core::ProblemKind::invalid_value));
 }
 }  // namespace
 }  // namespace manyforge::roboplan_backend::host_detail
@@ -505,7 +686,7 @@ Value MockRunPauseRequest() {
       {"held_node_instance_ids", Value(Value::Array{})}});
 }
 Command DecodeMockRunPause(Value request) {
-  return DecodeCommand(content_identity::canonical_json(Replace(
+  return DecodeCommandJson(content_identity::canonical_json(Replace(
       MockStartEnvelope(std::move(request)), "command", Value("set_mock_io_run_paused"))));
 }
 TEST(ProgramMockRunPauseCodecTest, PreservesExplicitFalseTrueAndFullWidthRunnerRevision) {
@@ -543,7 +724,7 @@ TEST(ProgramMockRunPauseCodecTest, RejectsInferredRunningCoercionNodePayloadAndU
       {"principal_id", Value("caller")}});
   const auto envelope = Replace(Replace(MockStartEnvelope(MockRunPauseRequest()), "command",
       Value("set_mock_io_run_paused")), "attribution", foreign_attribution);
-  EXPECT_THROW(DecodeCommand(content_identity::canonical_json(envelope)), std::exception);
+  EXPECT_THROW(DecodeCommandJson(content_identity::canonical_json(envelope)), std::exception);
 }
 }  // namespace
 }  // namespace manyforge::roboplan_backend::host_detail
@@ -581,23 +762,67 @@ TEST(ProgramMockRunPauseCodecTest, RequiresExplicitCanonicalHeldNodeMaskInExisti
 TEST(VolatileMotionTraceCommandTest, OrdinaryReadHasBoundedAllowanceAndNoControlLaneEffects) {
   const auto request = [](double allowance) {
     return content_identity::canonical_json(Value(Value::Object{
-        {"api_version", Value("manyforge.execution_command.v5")},
+        {"api_version", Value("manyforge.execution_command.v6")},
         {"command", Value("read_volatile_motion_trace")},
         {"allowance_bytes", Value(allowance)},
         {"attribution", Value(Value::Object{
             {"transport", Value("internal")}, {"assurance", Value("unverified")},
             {"principal_id", Value(nullptr)}})}}));
   };
-  const auto command = DecodeCommand(request(5242880.0));
+  const auto command = DecodeCommandJson(request(5242880.0));
   EXPECT_EQ(command.kind, CommandKind::kReadVolatileMotionTrace);
   EXPECT_EQ(command.trace_allowance_bytes, 5242880U);
   EXPECT_FALSE(IsSubmissionOrdered(command.kind));
   EXPECT_FALSE(ReadsManagerScene(command.kind));
-  EXPECT_FALSE(IsStopLaneRead(command.kind));
+  EXPECT_FALSE(IsStopStatusRead(command.kind));
   EXPECT_FALSE(IsComponentLaneCommand(command.kind));
   EXPECT_FALSE(PreemptsPlanning(command.kind));
   for (const double invalid : {0.0, -1.0, 0.5, 5242881.0})
-    EXPECT_THROW((void)DecodeCommand(request(invalid)), std::exception);
+    EXPECT_THROW((void)DecodeCommandJson(request(invalid)), std::exception);
+}
+
+// A trace page's cursor is checked at decode: a well-formed one is kept as
+// given, absent is the first page, anything else is the decode's field
+// refusal (debug export paging).
+TEST(VolatileMotionTraceCommandTest, APageCursorIsCheckedAtDecode) {
+  const auto request = [](std::optional<std::string> cursor) {
+    Value::Object body{
+        {"api_version", Value("manyforge.execution_command.v6")},
+        {"command", Value("read_volatile_motion_trace")},
+        {"allowance_bytes", Value(4096.0)},
+        {"attribution", Value(Value::Object{
+            {"transport", Value("internal")}, {"assurance", Value("unverified")},
+            {"principal_id", Value(nullptr)}})}};
+    if (cursor)
+      body.emplace_back("cursor", Value(std::move(*cursor)));
+    return content_identity::canonical_json(Value(std::move(body)));
+  };
+  EXPECT_TRUE(DecodeCommandJson(request(std::nullopt)).trace_cursor.empty());
+  for (const char *cursor : {"g", "g.12", "s", "s.1500.1.880", "e", "e.2000.1.1.0"})
+    EXPECT_EQ(DecodeCommandJson(request(cursor)).trace_cursor, cursor);
+  for (const char *cursor : {"", "x", "g.", "g.1.2", "s.1", "e.1.2.3", "g.-1",
+                             "g.18446744073709551616"})
+    EXPECT_THROW((void)DecodeCommandJson(request(cursor)), std::exception) << cursor;
+}
+
+// The operator mark's reason is 1 to 256 bytes; an empty or longer one is
+// refused with the decode's existing field refusal (review g3, mark end to end).
+TEST(SignalRecordingMarkCommandTest, AReasonOfOneTo256BytesIsTakenAndOtherLengthsAreRefused) {
+  const auto request = [](std::string reason) {
+    return content_identity::canonical_json(Value(Value::Object{
+        {"api_version", Value("manyforge.execution_command.v6")},
+        {"command", Value("mark_signal_recording")},
+        {"reason", Value(std::move(reason))},
+        {"attribution", Value(Value::Object{
+            {"transport", Value("internal")}, {"assurance", Value("unverified")},
+            {"principal_id", Value(nullptr)}})}}));
+  };
+  const auto command = DecodeCommandJson(request("odd noise"));
+  EXPECT_EQ(command.kind, CommandKind::kMarkSignalRecording);
+  EXPECT_EQ(command.signal_mark_reason, "odd noise");
+  EXPECT_EQ(DecodeCommandJson(request(std::string(256U, 'x'))).signal_mark_reason.size(), 256U);
+  EXPECT_THROW((void)DecodeCommandJson(request("")), std::exception);
+  EXPECT_THROW((void)DecodeCommandJson(request(std::string(257U, 'x'))), std::exception);
 }
 
 // The trace export broke once a trace outgrew the default unix send buffer
@@ -674,12 +899,13 @@ TEST(MotionEndpointCommandCodecTest,
       {"collision_rules", Value(Value::Array{})},
       {"per_joint_dynamics_limits", Value(Value::Object{})},
       {"motion_interrupt_scopes", Value(Value::Array{})},
+      {"runtime_object_bindings", Value(Value::Array{})},
       {"motion", Value(Value::Object{
                      {"kind", Value("joint_goal")},
                      {"joint_names", Value(Value::Array{Value("joint")})},
                      {"positions_rad", Value(Value::Array{Value(0.2)})}})}});
   const auto decode = [&](Value motion) {
-    return DecodeOperation(
+    return DecodeOperationJson(
         Value(Value::Object{
             {"request_context",
              Value(Value::Object{{"request_key", Value(core::RequestKeyText(
@@ -877,25 +1103,29 @@ TEST(MotionEndpointCommandCodecTest,
                               Replace(endpoint, "frame",
                                       Replace(frame, "frame_id", Value(""))))),
                std::exception);
-  // The planner block: absent or null keeps the Deployment's; set members
-  // override; unknown members and out-of-range values are refused.
+  // OD-492 A1/A3 (C20): absence and null both keep the Deployment's planner
+  // settings. Set members override; unknown and out-of-range values are refused.
   EXPECT_EQ(std::get<core::MotionParticipantIntentDTO>(own.participants.front().payload)
                 .planner,
             core::PlannerOverrideDTO{});
-  EXPECT_EQ(std::get<core::MotionParticipantIntentDTO>(
-                decode(Replace(payload, "planner", Value(nullptr))).participants.front().payload)
+  const auto null_planner = decode(Replace(payload, "planner", Value(nullptr)));
+  EXPECT_EQ(std::get<core::MotionParticipantIntentDTO>(null_planner.participants.front().payload)
                 .planner,
             core::PlannerOverrideDTO{});
   const Value planner(Value::Object{{"search", Value("rrt")},
                                     {"optimize", Value("best_of_n")},
-                                    {"n", Value(5.0)},
-                                    {"max_nodes", Value(nullptr)}});
+                                    {"n", Value(5.0)}});
   const auto planned = decode(Replace(payload, "planner", planner));
+  const auto planned_with_null =
+      decode(Replace(payload, "planner", Replace(planner, "max_nodes", Value(nullptr))));
   EXPECT_EQ(std::get<core::MotionParticipantIntentDTO>(planned.participants.front().payload)
                 .planner,
             (core::PlannerOverrideDTO{core::PlannerSearchDTO::kRrt,
                                       core::PlannerOptimizeDTO::kBestOfN, 5U,
                                       std::nullopt, std::nullopt}));
+  EXPECT_EQ(std::get<core::MotionParticipantIntentDTO>(planned_with_null.participants.front().payload)
+                .planner,
+            std::get<core::MotionParticipantIntentDTO>(planned.participants.front().payload).planner);
   EXPECT_THROW(decode(Replace(payload, "planner", Replace(planner, "extra", Value(true)))),
                std::exception);
   EXPECT_THROW(decode(Replace(payload, "planner", Replace(planner, "n", Value(1.0)))),
@@ -911,7 +1141,7 @@ TEST(MotionEndpointCommandCodecTest,
 // Active TCP: the Set TCP payload carries a selector only.
 TEST(MotionEndpointCommandCodecTest, DecodesTheSetTcpPayload) {
   const auto decode = [](Value payload) {
-    return DecodeOperation(
+    return DecodeOperationJson(
         Value(Value::Object{
             {"request_context",
              Value(Value::Object{{"request_key", Value(core::RequestKeyText(
@@ -957,7 +1187,7 @@ TEST(MockIoInputCommandCodecTest,
       {"expected_source_epoch", Value("installation.io-wire")},
       {"value", Value("false")}});
   const auto decode = [](Value input) {
-    return DecodeCommand(content_identity::canonical_json(Value(Value::Object{
+    return DecodeCommandJson(content_identity::canonical_json(Value(Value::Object{
         {"api_version", Value(std::string(kCommandApiVersion))},
         {"command", Value("set_mock_io_input")},
         {"attribution", Value(Value::Object{{"transport", Value("internal")},
@@ -967,12 +1197,15 @@ TEST(MockIoInputCommandCodecTest,
   };
   // This exact malformed last field previously double-destroyed the nested
   // query's heap-backed owner during exception cleanup on the qualified GCC.
+  // A string Boolean is a shape error: the strict schema refuses it while
+  // the frame is built, before the decoder (OD-470 (s)).
   try {
     static_cast<void>(decode(request));
     FAIL() << "a string Boolean must be refused";
-  } catch (const std::runtime_error &error) {
-    EXPECT_STREQ(error.what(),
-                 "Execution host: command field value must be boolean");
+  } catch (const ViewError &error) {
+    EXPECT_EQ(error.kind(), link::ProblemKind::wrong_type);
+    EXPECT_EQ(error.table(), "MockIoInputRequest");
+    EXPECT_EQ(error.member(), "value");
   }
   for (const bool value : {false, true}) {
     const auto decoded = decode(Replace(request, "value", Value(value)));
@@ -991,15 +1224,15 @@ TEST(MockIoInputCommandCodecTest,
               core::IoSourceIncarnation("installation.io-wire"));
     EXPECT_EQ(input.value, value);
   }
-  // The last string field still takes precedence over the malformed Boolean.
+  // An empty source epoch in a well-formed request is the decoder's refusal:
+  // the typed problem of the field (OD-516 (3.1)).
   try {
-    static_cast<void>(
-        decode(Replace(request, "expected_source_epoch", Value(""))));
+    static_cast<void>(decode(Replace(Replace(request, "value", Value(false)),
+                                     "expected_source_epoch", Value(""))));
     FAIL() << "an empty source epoch must be refused";
-  } catch (const std::runtime_error &error) {
-    EXPECT_STREQ(error.what(),
-                 "Execution host: command field expected_source_epoch "
-                 "must be one bounded string");
+  } catch (const core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "expected_source_epoch");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::empty);
   }
 }
 
@@ -1014,7 +1247,7 @@ TEST(OperationRecoveryCommandCodecTest,
       {"expected_execution_id", Value(42.0)},
       {"reason", Value("codec validation only")}});
   const auto decode = [](Value selected) {
-    return DecodeCommand(content_identity::canonical_json(Value(
+    return DecodeCommandJson(content_identity::canonical_json(Value(
         Value::Object{{"api_version", Value(std::string(kCommandApiVersion))},
                       {"command", Value("apply_operation_recovery")},
                       {"operation_id", Value(1001.0)},
@@ -1087,9 +1320,7 @@ TEST(OperationRecoveryCommandCodecTest,
   const core::KernelRecoveryActionResultDTO rejected{
       core::TestRequestKey("recovery.codec.request"), core::RecoveryAction::kResetCycle, false,
       assessment,
-      core::ErrorDTO{"recovery_rejected",
-                     "reset belongs to Program control",
-                     {{"reason", "action_not_allowed"}}}};
+      core::MakeError("recovery_rejected", core::ErrorReason::recovery_action_not_offered)};
   const auto result = RecoveryActionResultValue(rejected);
   ASSERT_TRUE(result.is_object());
   EXPECT_EQ(result.as_object().size(), 5U);
@@ -1099,10 +1330,7 @@ TEST(OperationRecoveryCommandCodecTest,
   const auto *error = result.find_object_member("error");
   ASSERT_NE(error, nullptr);
   EXPECT_EQ(*error->find_object_member("code"), Value("recovery_rejected"));
-  const auto *details = error->find_object_member("details");
-  ASSERT_NE(details, nullptr);
-  EXPECT_EQ(*details->find_object_member("reason"),
-            Value("action_not_allowed"));
+  EXPECT_EQ(*error->find_object_member("reason"), Value("recovery_action_not_offered"));
 }
 
 TEST(ActiveTcpCommandCodecTest, OrderedReadRoutesOnlyExplicitTrueToSubmissionLane) {
@@ -1110,7 +1338,7 @@ TEST(ActiveTcpCommandCodecTest, OrderedReadRoutesOnlyExplicitTrueToSubmissionLan
     Value::Object root{{"api_version", Value(std::string(kCommandApiVersion))},
                        {"command", Value("read_active_tcp")}};
     root.insert(root.end(), extra.begin(), extra.end());
-    return DecodeCommand(content_identity::canonical_json(Value(std::move(root))));
+    return DecodeCommandJson(content_identity::canonical_json(Value(std::move(root))));
   };
   const auto ordinary = decode({});
   EXPECT_EQ(ordinary.kind, CommandKind::kReadActiveTcp);
@@ -1134,7 +1362,7 @@ TEST(RuntimeScaleCommandRoutingTest, SpeedScalingTakesNoSubmissionOrdering) {
 
 
 Command DecodeStopCommand(const std::string_view name, Value attribution, Value request) {
-  return DecodeCommand(content_identity::canonical_json(Value(Value::Object{
+  return DecodeCommandJson(content_identity::canonical_json(Value(Value::Object{
       {"api_version", Value(std::string(kCommandApiVersion))},
       {"attribution", std::move(attribution)},
       {"command", Value(std::string(name))},
@@ -1183,7 +1411,7 @@ TEST(ProgramStopCommandCodec, SelectionStopKeepsAnOperatorPrincipalAndRunStopSta
 
   for (const auto* command : {"start_program_selection", "release_program_selection"}) {
     SCOPED_TRACE(command);
-    EXPECT_THROW(DecodeCommand(content_identity::canonical_json(Value(Value::Object{
+    EXPECT_THROW(DecodeCommandJson(content_identity::canonical_json(Value(Value::Object{
                      {"api_version", Value(std::string(kCommandApiVersion))},
                      {"attribution", OperatorAttribution()},
                      {"command", Value(command)},
@@ -1211,7 +1439,7 @@ Value StopRequestContext(const std::string_view key) {
 
 Command DecodeRoot(Value::Object root) {
   root.emplace_back("api_version", Value(std::string(kCommandApiVersion)));
-  return DecodeCommand(content_identity::canonical_json(Value(std::move(root))));
+  return DecodeCommandJson(content_identity::canonical_json(Value(std::move(root))));
 }
 
 Value ProgramNodeStopRequest() {
@@ -1413,7 +1641,7 @@ TEST(StopCommandCodec, ReadStopNamesOneEventId) {
   const auto decoded = DecodeRoot(root);
   EXPECT_EQ(decoded.kind, CommandKind::kReadStop);
   EXPECT_EQ(decoded.stop_event_id, std::optional(core::StopEventId(1000U)));
-  EXPECT_TRUE(IsStopLaneRead(decoded.kind));
+  EXPECT_TRUE(IsStopStatusRead(decoded.kind));
   EXPECT_FALSE(IsComponentLaneCommand(decoded.kind));
   EXPECT_FALSE(PreemptsPlanning(decoded.kind));
   auto zero = root;
@@ -1706,79 +1934,6 @@ TEST(StopResponseCodec, ProgramRunHoldNullAndFilled) {
   EXPECT_EQ(value.find_object_member("held_by_rule")->as_string(), "rule.door");
 }
 
-// OD-205 (b): the stream's operations table: the alarm facts only, no
-// progress and no times; an incomplete entry carries no facts.
-TEST(StopResponseCodec, OperationTableCarriesTheAlarmFactsAndNamesTheRuntimeMonitorStop) {
-  core::OperationTableDTO table;
-  table.change = 9U;
-  table.faulted_total = 3U;
-  EXPECT_EQ(MemberNames(OperationTableValue(table)),
-            Sorted({"change", "faulted", "faulted_total", "resident", "resident_total"}));
-  core::OperationTableRuntimeMonitorStopDTO monitor{};
-  const std::string_view reason = "runtime_collision_fault";
-  const std::string_view label = "kernel.runtime_collision";
-  std::copy(reason.begin(), reason.end(), monitor.reason.bytes.begin());
-  monitor.reason.length = static_cast<std::uint16_t>(reason.size());
-  std::copy(label.begin(), label.end(), monitor.source_label.bytes.begin());
-  monitor.source_label.length = static_cast<std::uint16_t>(label.size());
-  monitor.request_key = core::TestRequestKey("request.collision");
-  core::OperationTableEntryDTO stopped{};
-  stopped.operation_id = core::OperationNumber(4U);
-  stopped.operation_revision = core::OperationRevision(2U);
-  stopped.state = core::OperationStateKind::kInterventionRequired;
-  stopped.stop_event_id = core::StopEventId(6U);
-  stopped.pending_control = core::OperationControlKind::kReset;
-  stopped.runtime_monitor_stop = monitor;
-  stopped.program_binding_id = "program-binding.test";
-  stopped.program_run_id = core::ProgramRunNumber(1U);
-  stopped.resources = {core::ResourceId("robot.arm")};
-  stopped.resource_total = 1U;
-  stopped.terminal_error = core::OperationTableErrorDTO{
-      "execution_aborted", std::string("runtime_collision_fault"), "stopped", true};
-  stopped.participants.push_back(core::OperationTableParticipantDTO{
-      core::OperationStateKind::kInterventionRequired, true, true,
-      std::string("runtime_collision_fault"),
-      core::OperationTableTerminalFactDTO{core::ParticipantExecutionFactKind::kLocalFailure,
-                                          core::ParticipantEffectKnowledge::kEffectSettled,
-                                          core::OperationTableFactError::kSameAsTerminalError}});
-  table.faulted.push_back(stopped);
-  core::OperationTableEntryDTO incomplete{};
-  incomplete.operation_id = core::OperationNumber(5U);
-  incomplete.operation_revision = core::OperationRevision(1U);
-  incomplete.state = core::OperationStateKind::kFailed;
-  incomplete.complete = false;
-  table.faulted.push_back(incomplete);
-  const auto value = OperationTableValue(table);
-  EXPECT_EQ(value.find_object_member("change")->as_number(), 9.0);
-  EXPECT_EQ(value.find_object_member("faulted_total")->as_number(), 3.0);
-  const auto &faulted = value.find_object_member("faulted")->as_array();
-  ASSERT_EQ(faulted.size(), 2U);
-  EXPECT_EQ(MemberNames(faulted[0]),
-            Sorted({"complete", "operation_id", "operation_revision", "participants",
-                    "pending_control", "program_binding_id", "program_run_id",
-                    "resource_total", "resources", "runtime_monitor_stop", "state",
-                    "stop_event_id", "terminal_error"}));
-  EXPECT_EQ(faulted[0].find_object_member("state")->as_string(), "intervention_required");
-  EXPECT_EQ(faulted[0].find_object_member("pending_control")->as_string(), "reset");
-  const auto &stop = *faulted[0].find_object_member("runtime_monitor_stop");
-  EXPECT_EQ(stop.find_object_member("reason")->as_string(), "runtime_collision_fault");
-  EXPECT_EQ(stop.find_object_member("source_label")->as_string(), "kernel.runtime_collision");
-  EXPECT_EQ(stop.find_object_member("request_key")->as_string(),
-            core::RequestKeyText(core::TestRequestKey("request.collision")));
-  const auto &error = *faulted[0].find_object_member("terminal_error");
-  EXPECT_EQ(MemberNames(error), Sorted({"code", "message", "message_truncated", "reason"}));
-  EXPECT_TRUE(error.find_object_member("message_truncated")->as_bool());
-  const auto &participant = faulted[0].find_object_member("participants")->as_array().front();
-  EXPECT_EQ(MemberNames(participant),
-            Sorted({"execution_scope", "state", "terminal_error", "terminal_fact"}));
-  EXPECT_EQ(participant.find_object_member("terminal_fact")
-                ->find_object_member("error")->as_string(), "same");
-  EXPECT_EQ(MemberNames(faulted[1]),
-            Sorted({"complete", "operation_id", "operation_revision", "pending_control",
-                    "runtime_monitor_stop", "state", "stop_event_id"}));
-  EXPECT_FALSE(faulted[1].find_object_member("complete")->as_bool());
-}
-
 TEST(StopResponseCodec, StreamStateCarriesHoldFactsNotTheRunFence) {
   Value::Object empty;
   AppendStopStreamFacts(empty, core::StopStreamFactsDTO{});
@@ -1886,6 +2041,13 @@ TEST(StopResponseCodec, ScopeReadCarriesHoldRevisionAndFrozenLevel) {
   EXPECT_EQ(pairs[0].as_array()[0].as_number(), 2.0);
   EXPECT_EQ(pairs[0].as_array()[1].as_number(), 5.0);
   EXPECT_EQ(pairs[1].as_array()[0].as_number(), 3.0);
+
+  // Stopping nodes whose move is only ending normally: present when any.
+  EXPECT_EQ(value.find_object_member("ending_node_indices"), nullptr);
+  scope.ending_nodes = {3U};
+  value = ProgramExecutionScopeValue(scope);
+  ASSERT_NE(value.find_object_member("ending_node_indices"), nullptr);
+  EXPECT_EQ(value.find_object_member("ending_node_indices")->as_array().at(0).as_number(), 3.0);
 }
 
 TEST(StopResponseCodec, ParticipantStopObservation) {

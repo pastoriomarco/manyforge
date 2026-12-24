@@ -1,0 +1,74 @@
+{
+  "end": {
+    "component_id": null,
+    "end_reason": "completed",
+    "node_instance_id": null,
+    "rule_id": null,
+    "stopped_by": null
+  },
+  "history_record_kinds": [
+    "command_finished",
+    "program_node_attempt_finished",
+    "program_node_mock_simulation",
+    "program_run_finished",
+    "program_run_started"
+  ],
+  "last_attempts": {
+    "check_part": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "clamp_off": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "clamp_on": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "lamp_on": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "plc_start_on": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "read_part_initial": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "record_ack_timeout": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "wait_operator_ack": {
+      "error_code": "io_wait_timeout",
+      "outcome": "failed"
+    },
+    "wait_part": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "wait_plc_ready": {
+      "error_code": null,
+      "outcome": "succeeded"
+    }
+  },
+  "node_statuses": {
+    "ack_or_timeout": "success",
+    "check_part": "success",
+    "clamp_off": "success",
+    "clamp_on": "success",
+    "lamp_on": "success",
+    "plc_start_on": "success",
+    "read_part_initial": "success",
+    "record_ack_timeout": "success",
+    "trial_d": "success",
+    "wait_operator_ack": "failure",
+    "wait_part": "success",
+    "wait_plc_ready": "success"
+  },
+  "run_finished_records": 1,
+  "state": "succeeded"
+}

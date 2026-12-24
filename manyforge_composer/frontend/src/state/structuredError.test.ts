@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   failureContextText,
   formatStructuredError,
+  historianEventText,
   humanizeReasonCode,
   structuredErrorRows,
   structuredErrorText,
@@ -151,5 +152,28 @@ describe('structured error display', () => {
       origin: { kind: 'program_node', nodeInstanceId: 'wait', ownerApi: null },
     })).toBe("node input unavailable (Origin: node 'wait')");
     expect(humanizeReasonCode(' stop_fault ')).toBe('stop fault');
+  });
+});
+
+describe('History row text', () => {
+  const row = { eventType: 'clock_anchor' } as const;
+
+  it('renders an event token from the catalogue, without a reason', () => {
+    expect(historianEventText({ ...row, code: 'history_clock_anchor' })).toBe('Clock anchor');
+  });
+
+  it('renders an error code with its reason', () => {
+    expect(historianEventText({ ...row, code: 'historian_queue_overflow', reason: 'member_over_capacity' }))
+      .toBe('History fell behind: Member too large');
+  });
+
+  it('names a completed Stop\'s stage that was not carried out', () => {
+    expect(historianEventText({
+      eventType: 'stop_event_completed', code: 'motion_interrupt_backend_stop_failed', reason: 'member_over_capacity',
+    })).toMatch(/^stop event completed · stage not carried out: .+: Member too large$/);
+  });
+
+  it('falls back to the humanized event type without a code', () => {
+    expect(historianEventText(row)).toBe('clock anchor');
   });
 });

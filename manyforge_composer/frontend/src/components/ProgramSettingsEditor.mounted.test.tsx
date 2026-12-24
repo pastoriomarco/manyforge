@@ -57,7 +57,7 @@ const program: ProgramAuthoringDocument = {
   program_profile: 'manyforge-cell-v1',
   catalog: {
     api_version: 'manyforge.node_catalog.v4',
-    content_version: '5.1.0',
+    content_version: '5.2.0',
   },
   schema_version: 'manyforge.composer_authoring_forest.v2',
   forest: [],
@@ -99,6 +99,35 @@ it('edits a direct-reference Program without obsolete role declarations', () => 
   expect(markup).not.toContain('Select component role');
   expect(markup).toContain('Identity');
   expect(markup).toContain('Current Binding');
+});
+
+it('edits bounded look-ahead and background cycle settings in the Draft', async () => {
+  const mounted = await mountSettings(program);
+  try {
+    const lookAhead = () => mounted.find((p) => p.id === 'program-settings-look-ahead');
+    const cycle = () => mounted.find((p) => p.id === 'program-settings-background-cycle');
+    const form = () => mounted.find((p) => p.className === 'program-settings-editor');
+    const edit = (field: Props, value: string) => act(() => (field.onChange as (event: unknown) => void)(
+      { target: { value } },
+    ));
+    const submit = () => act(() => (form().onBlur as () => void)());
+    expect(lookAhead().value).toBe('2');
+    expect(cycle().value).toBe('0.01');
+    await edit(lookAhead(), '6');
+    await submit();
+    expect(mounted.onMutate).not.toHaveBeenCalled();
+    await edit(lookAhead(), '0');
+    await edit(cycle(), '0.0005');
+    await submit();
+    expect(mounted.onMutate).not.toHaveBeenCalled();
+    await edit(cycle(), '0.15');
+    await submit();
+    expect(mounted.onMutate).toHaveBeenCalledOnce();
+    expect(mounted.onMutate).toHaveBeenCalledWith('program_draft_update_settings',
+      expect.objectContaining({ look_ahead_motions: 0, min_background_cycle_s: 0.15 }));
+    expect(mounted.onMutate).toHaveBeenCalledWith('program_draft_update_settings',
+      expect.not.objectContaining({ compatibility: expect.anything() }));
+  } finally { await mounted.unmount(); }
 });
 
 it('validates the Program corner blend radius as a non-negative distance', async () => {

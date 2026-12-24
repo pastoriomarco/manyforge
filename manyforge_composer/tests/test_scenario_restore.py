@@ -22,7 +22,7 @@ def test_revisions_decide_when_both_documents_carry_one() -> None:
 
 
 def test_documents_decide_without_revisions_and_absence_is_no_difference() -> None:
-    saved = {"api_version": "manyforge.deployment_intent.v3", "label": "cell"}
+    saved = {"api_version": "manyforge.deployment_intent.v4", "label": "cell"}
     assert saved_deployment_differs_from(_state(saved), dict(saved)) is False
     assert saved_deployment_differs_from(_state(saved), {**saved, "label": "edited"}) is True
     # Unknown, which the Revert guard treats as no proven difference.

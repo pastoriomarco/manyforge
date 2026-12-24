@@ -4,6 +4,7 @@
 #include <manyforge_core/motion_interrupt/stop_profile_mapper.hpp>
 #include <manyforge_core/types/interrupt.hpp>
 #include <manyforge_core/types/motion_interrupt.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include "binding_registrations.hpp"
 
@@ -67,7 +68,7 @@ void register_interrupt_bindings(py::module_& module) {
       "resolve_motion_interrupt_stop_jerk_limits",
       [](const MotionInterruptStopProfileDTO& profile) {
         auto resolved = resolve_motion_interrupt_stop_jerk_limits(profile);
-        if (!resolved.ok()) throw py::value_error(resolved.error().message);
+        if (!resolved.ok()) throw py::value_error(ErrorJson(resolved.error()));
         return resolved.value();
       },
       py::arg("profile"));

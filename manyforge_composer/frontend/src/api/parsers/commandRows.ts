@@ -8,19 +8,19 @@ import type {
   CommandOutcome,
   CommandRow,
   CommandRows,
+  RunnerCommandRow,
   RunnerCommandRowKind,
 } from '../../types/api';
 import type { ApplyResult } from '../../types/components';
 import type { Nanoseconds } from '../../types/nanoseconds';
 import { isApplicationStartId, isRequestKey } from '../applicationIdentity';
-import { parseApplyResultComponents } from './components';
+import { parseApplyResultComponents, parseTypedError } from './components';
 import {
   allowedKeysAt,
   boundedArrayAt,
   digestAt,
   exactKeysAt,
   fail,
-  jsonRecordAt,
   monotonicNanosecondsAt,
   nonEmptyStringAt,
   objectAt,
@@ -63,19 +63,19 @@ const APPLY_STEPS = [
 
 /** Each Apply-level kind's closed list of steps. */
 export const APPLY_COMMAND_STEPS: Readonly<Record<ApplyCommandRowKind, readonly string[]>> = {
-  deployment_apply: APPLY_STEPS,
+  // An Apply without a Program clears the Scene, as New does.
+  deployment_apply: [...APPLY_STEPS, 'clearing_scene'],
   deployment_revert: APPLY_STEPS,
   program_apply: APPLY_STEPS,
   program_revert: APPLY_STEPS,
   scenario_new: [...APPLY_STEPS, 'clearing_scene'],
-  scenario_load: ['emptying', ...APPLY_STEPS, 'clearing_scene'],
+  scenario_load: [...APPLY_STEPS, 'clearing_scene'],
 };
 
 const ACTIVATION_PREPARATION_STEPS = ['awaiting_admission', 'preparing'] as const;
 
 /** The status an Apply step names as the carrier of its detail. */
 const APPLY_STEP_SOURCE: Readonly<Record<string, ApplyStepSource['status'] | null>> = {
-  emptying: null,
   resetting_cycle: 'runner_command',
   previewing: 'activation_preparation',
   disabling: 'component_action',
@@ -86,10 +86,9 @@ const APPLY_STEP_SOURCE: Readonly<Record<string, ApplyStepSource['status'] | nul
 
 interface RowSpec<Kind extends string> {
   kinds: Readonly<Record<Kind, readonly string[]>>;
-  outcomes: readonly CommandOutcome[];
+  /** The row kind's end: its outcomes and its typed error. */
+  endAt: (value: unknown, path: string) => CommandEnd;
   extraKeys: readonly string[];
-  /** An Apply-level row keeps its component rows in `details` also when it succeeded. */
-  detailsWhenSucceeded?: true;
 }
 
 /**
@@ -100,25 +99,31 @@ function wallNanosecondsAt(value: unknown, path: string): Nanoseconds {
   return monotonicNanosecondsAt(value, path);
 }
 
-function commandEndAt(value: unknown, path: string, spec: RowSpec<string>): CommandEnd {
-  const { outcomes } = spec;
-  const record = objectAt(value, path);
-  exactKeysAt(record, ['outcome', 'code', 'details', 'finished_at_ns'], path);
-  const outcome = stringAt(record.outcome, `${path}.outcome`) as CommandOutcome;
-  if (!outcomes.includes(outcome)) return fail(`${path}.outcome`, outcomes.join(', '));
-  const code = record.code === null ? null : nonEmptyStringAt(record.code, `${path}.code`);
-  if ((code === null) !== (outcome === 'succeeded')) {
-    return fail(`${path}.code`, 'null exactly when the command succeeded');
-  }
-  const details = record.details === null ? null : jsonRecordAt(record.details, `${path}.details`);
-  if (outcome === 'succeeded' && details !== null && spec.detailsWhenSucceeded !== true) {
-    return fail(`${path}.details`, 'null when succeeded');
-  }
-  return {
-    outcome,
-    code,
-    details,
-    finishedAtNs: wallNanosecondsAt(record.finished_at_ns, `${path}.finished_at_ns`),
+function outcomeAt(value: unknown, path: string, outcomes: readonly CommandOutcome[]): CommandOutcome {
+  const outcome = stringAt(value, path) as CommandOutcome;
+  return outcomes.includes(outcome) ? outcome : fail(path, outcomes.join(', '));
+}
+
+/**
+ * Any command's end: `error` is the typed error whole, null exactly when it
+ * succeeded. `outcomes` are the ends the row's kind can have.
+ */
+function commandEndAt(
+  outcomes: readonly CommandOutcome[],
+): (value: unknown, path: string) => CommandEnd {
+  return (value, path) => {
+    const record = objectAt(value, path);
+    exactKeysAt(record, ['outcome', 'error', 'finished_at_ns'], path);
+    const outcome = outcomeAt(record.outcome, `${path}.outcome`, outcomes);
+    const error = record.error === null ? null : parseTypedError(record.error, `${path}.error`);
+    if ((error === null) !== (outcome === 'succeeded')) {
+      return fail(`${path}.error`, 'null exactly when the command succeeded');
+    }
+    return {
+      outcome,
+      error,
+      finishedAtNs: wallNanosecondsAt(record.finished_at_ns, `${path}.finished_at_ns`),
+    };
   };
 }
 
@@ -138,7 +143,7 @@ function commandRowAt<Kind extends string>(
   }
   const acceptedAtNs = record.accepted_at_ns === null
     ? null : wallNanosecondsAt(record.accepted_at_ns, `${path}.accepted_at_ns`);
-  const end = record.end === null ? null : commandEndAt(record.end, `${path}.end`, spec);
+  const end = record.end === null ? null : spec.endAt(record.end, `${path}.end`);
   // Before acceptance a row has no step, and ends only refused (a typed
   // refusal) or unknown (an untyped failure).
   if (acceptedAtNs === null && (step !== null
@@ -172,11 +177,11 @@ function commandRowsAt<Kind extends string, Row extends CommandRow<Kind>>(
 const RUNNER_ROW: RowSpec<RunnerCommandRowKind> = {
   kinds: RUNNER_COMMAND_STEPS,
   // A Stop never cuts a runner command off: no runner row ends interrupted.
-  outcomes: ['succeeded', 'refused', 'failed', 'unknown'],
+  endAt: commandEndAt(['succeeded', 'refused', 'failed', 'unknown']),
   extraKeys: [],
 };
 
-export function parseRunnerCommandRow(value: unknown, path = 'runnerCommand'): CommandRow<RunnerCommandRowKind> {
+export function parseRunnerCommandRow(value: unknown, path = 'runnerCommand'): RunnerCommandRow {
   return commandRowAt(value, path, RUNNER_ROW).row;
 }
 
@@ -184,7 +189,7 @@ export function parseRunnerCommandRow(value: unknown, path = 'runnerCommand'): C
 export function parseRunnerCommands(
   value: unknown,
   path = 'runnerCommands',
-): CommandRows<RunnerCommandRowKind> {
+): CommandRows<RunnerCommandRowKind, RunnerCommandRow> {
   return commandRowsAt(value, path, parseRunnerCommandRow);
 }
 
@@ -222,14 +227,22 @@ function applyStepSourceAt(value: unknown, path: string, step: string | null): A
 
 const APPLY_ROW: RowSpec<ApplyCommandRowKind> = {
   kinds: APPLY_COMMAND_STEPS,
-  outcomes: ['succeeded', 'refused', 'failed', 'unknown', 'interrupted'],
-  extraKeys: ['step_source'],
-  detailsWhenSucceeded: true,
+  endAt: commandEndAt(['succeeded', 'refused', 'failed', 'unknown', 'interrupted']),
+  extraKeys: ['step_source', 'components'],
 };
 
 export function parseApplyCommandRow(value: unknown, path = 'applyCommand'): ApplyCommandRow {
   const { row, record } = commandRowAt(value, path, APPLY_ROW);
-  return { ...row, stepSource: applyStepSourceAt(record.step_source, `${path}.step_source`, row.step) };
+  const components = record.components === null ? null
+    : parseApplyResultComponents(
+      boundedArrayAt(record.components, `${path}.components`, APPLY_COMPONENTS_MAXIMUM),
+      `${path}.components`,
+    );
+  return {
+    ...row,
+    stepSource: applyStepSourceAt(record.step_source, `${path}.step_source`, row.step),
+    components,
+  };
 }
 
 /** An Apply's component rows, at most 256 (the History record's bound). */
@@ -237,20 +250,16 @@ const APPLY_COMPONENTS_MAXIMUM = 256;
 
 /**
  * The ApplyResult an ended Apply-level row states: succeeded, or failed with
- * its typed code (any other end); its component rows are `details.components`.
+ * the typed code (any other end) of the error's innermost cause, as the
+ * Apply result names it; its component rows are the row's own.
  */
 export function applyResultOfRow(row: ApplyCommandRow, path = 'applyCommand'): ApplyResult {
   const end = row.end;
   if (end === null) return fail(`${path}.end`, 'the end of an ended Apply');
-  const components = end.details?.components;
-  const parsed = components === undefined ? []
-    : parseApplyResultComponents(
-      boundedArrayAt(components, `${path}.end.details.components`, APPLY_COMPONENTS_MAXIMUM),
-      `${path}.end.details.components`,
-    );
-  return end.code === null
-    ? { outcome: 'succeeded', components: parsed }
-    : { outcome: 'failed', components: parsed, error: { code: end.code, message: '' } };
+  const components = row.components ?? [];
+  return end.error === null
+    ? { outcome: 'succeeded', components }
+    : { outcome: 'failed', components, error: { code: (end.error.cause ?? end.error).code, message: '' } };
 }
 
 /** `apply_commands` in Composer's shell and Deployment workspace. */
@@ -260,7 +269,7 @@ export function parseApplyCommands(value: unknown, path = 'applyCommands'): Appl
 
 const ACTIVATION_PREPARATION_ROW: RowSpec<'activation_preparation'> = {
   kinds: { activation_preparation: ACTIVATION_PREPARATION_STEPS },
-  outcomes: ['succeeded', 'refused', 'failed'],
+  endAt: commandEndAt(['succeeded', 'refused', 'failed', 'unknown']),
   extraKeys: ['captured_input_digest'],
 };
 
@@ -287,7 +296,7 @@ export function parseActivationPreparationStatus(
  * A reply at acceptance: the command's row as it stands (a replayed key may
  * return a row that already ended, accepted or not).
  */
-function commandReplyAt<Row extends CommandRow>(
+function commandReplyAt<Row extends CommandRow<string>>(
   value: unknown,
   path: string,
   schemaVersion: string,
@@ -307,7 +316,7 @@ function commandReplyAt<Row extends CommandRow>(
 export function parseProgramCommandReply(
   value: unknown,
   path = 'programCommandReply',
-): CommandRow<RunnerCommandRowKind> {
+): RunnerCommandRow {
   const record = objectAt(value, path);
   if (record.application_start_id !== undefined && !isApplicationStartId(record.application_start_id)) {
     return fail(`${path}.application_start_id`, '16 lowercase hex characters');

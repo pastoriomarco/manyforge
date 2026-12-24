@@ -109,6 +109,10 @@ shutdown was unclean or could not be verified.
 - A package root (next section) and the node and alarm catalogs:
   `manyforge_behavior/resources/node_catalog.yaml` and
   `manyforge_headless/resources/operator-alarm-catalog.v1.yaml`.
+- For commissioning a production cell, a site file that restricts the
+  cell's ROS network and gives it its own domain (the default is plain ROS
+  discovery over the whole subnet):
+  [Taking a cell to production: ROS network](DEVELOPMENT_WORKBENCH.md#taking-a-cell-to-production-ros-network).
 
 ## Prepare the package root
 
@@ -208,7 +212,8 @@ the runtime host with
 | `--remote-target` | Required: your runtime host, as an SSH target (`user@host`). Key login must work without a prompt. |
 | `--advertised-host` | Required: your runtime host's address. Composer is at `http://<advertised-host>:9000/`. |
 | `--simulator-host` | Required: your Isaac host. Recorded in the launch identity. |
-| `--static-peer` | Required, repeatable: your Isaac host and your runtime host. Becomes `ROS_STATIC_PEERS`. |
+| `--site-settings` | Absolute path on the runtime host. Without a `ros` section the runtime uses plain ROS discovery (the Isaac host is found with nothing to set); a restricted cell uses `ros.discovery` `listed_hosts` with the Isaac host in `ros.hosts` and the cell `ros.interface`. The launcher's Fast DDS and domain take precedence over the file's `middleware` and `domain_id`. |
+| `--static-peer` | Repeatable manual override, required without a site file. List your Isaac host and your runtime host. Becomes `ROS_STATIC_PEERS`. |
 | `--remote-source-root` | Required. Clean checkout on the runtime host, same commit as `--source-root`. |
 | `--remote-container-image-id` | Required. Full `sha256:<64 hex>` ID of the Lyrical image on the runtime host. The launcher neither pulls nor builds images. |
 | `--remote-container-name` | Required. Docker container name. |
@@ -224,9 +229,16 @@ the runtime host with
 | `--joint-commands-topic` | Recorded in the launch identity only. |
 | `--readiness-timeout-s` (60, max 600), `--poll-interval-s` (0.25), `--manager-timeout-s` (60, max 60) | Validated and recorded but not used by the container; its build and start calls have the fixed bounds below. |
 
-The ROS topology is fixed: `ROS_DOMAIN_ID=0`, `rmw_fastrtps_cpp`,
-`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, and the static peers above. Isaac
-Sim's ROS bridge must use the same settings.
+The launcher always uses `rmw_fastrtps_cpp` and domain 0. With
+`--site-settings` and no `ros` section, Isaac Sim started with its defaults
+needs nothing. With `listed_hosts` and the Isaac host, the runtime host writes
+a peer kit for the Isaac host at start-up
+(`<remote runtime root>/current/ros-discovery/peer-kits/<isaac host>`): copy
+it to the Isaac host and source its `ros.env.sh` in the shell that starts
+Isaac Sim ([peer kit](DEVELOPMENT_WORKBENCH.md#two-machines-the-peer-kit)).
+With `--static-peer` instead (manual override), the runtime uses
+`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` and those peers, and Isaac Sim's ROS
+bridge must use the same values.
 
 Isaac Sim is attach-only. The launcher does not start, stop or play it. Start
 Isaac Sim on the Isaac host and open the scene before you Load the Scenario.
@@ -275,7 +287,7 @@ manyforge-operator --state-root "$STATE_ROOT" --instance-id workbench --json \
 | `--advertised-host` | Address used in the Composer URL (default `localhost`). |
 | `--composer-static-dir` | Optional built frontend with `index.html`. Default: `manyforge_composer/frontend/dist` in the source tree, if built (`npm ci && npm run build` there); without one Composer serves only its API. |
 | `--expected-source-fingerprint`, `--expected-head-commit`, `--expected-head-tree` | Optional; start refuses a source that differs. Also accepted by `isaac`. |
-| `--poll-interval-s` (0.25), `--reconciliation-period-ms` (500), `--manager-timeout-s` (60, max 60) | Timeouts. `--readiness-timeout-s` is accepted but not used by `standard`. |
+| `--poll-interval-s` (0.25), `--reconciliation-period-ms` (500), `--manager-timeout-s` (60, max 60) | Timeouts. `--reconciliation-period-ms` is only the wait before the Manager retries a failed runtime reconcile; its normal passes run on events. `--readiness-timeout-s` is accepted but not used by `standard`. |
 
 The `standard` start stays in the foreground for the application's whole
 life. It prints a `started` result once every owner reports ready, then waits;
@@ -291,7 +303,7 @@ The launcher keeps all files of an instance under `$STATE_ROOT/$INSTANCE_ID/`
 | `data/` | Saved data, kept across starts: persistent Program values (`data/program-runner/persistent-keys.v<N>.json`, named by its format version; an earlier-format file there is left in place and not read), Composer settings (`data/composer/`) and the Program workspace (`data/program-workspace/`). |
 | `history/` | History (`history.v<N>.sqlite3`); see [Observability](OBSERVABILITY.md#runtime-events). |
 | `operator/` | The launch record (`operator/launch_instance.json`) and the instance lock. |
-| `current/` | Everything one start writes while it runs: journals, sockets, published files, motion-trace snapshots for debug exports (`current/motion-traces/`, at most 64 MiB, oldest first; start with `MANYFORGE_MOTION_TRACE_DIR=` empty to keep traces inline) and, once it has ended, how the application ended (`current/manager-run/application-end.json`, see [Observability](OBSERVABILITY.md#how-the-application-ended)). |
+| `current/` | Everything one start writes while it runs: journals, sockets, published files and, once it has ended, how the application ended (`current/manager-run/application-end.json`, see [Observability](OBSERVABILITY.md#how-the-application-ended)). |
 | `previous-runs/`, `session-reports/` | Earlier runs and their reports. |
 
 At each start the previous `current/` moves to `previous-runs/<id>` before any
@@ -301,14 +313,21 @@ anything is written, previous runs are pruned to five runs, counting the
 together, oldest first; the newest archived run, the run the current report
 describes and the current History file are never deleted.
 
-Disk limits: the files under the instance take at most 10 % of the disk, and
-10 GB of it always stay free, unless `start --site-settings PATH` names a site
-settings file whose optional `disk_max_percent`, `disk_always_free_bytes` and
-`disk_machine_minimum_bytes` change them (see
+Disk limits: each writer keeps within a fixed byte budget (for example the
+History file at most 8 GiB, and five previous runs and 2 GiB of archived runs
+and older History files), and 10 GB of the disk always stay free; the disk
+ManyForge needs is the sum of the budgets plus that free space: plan about
+20 GB for its data (History 8 GiB, the 10 GB kept free, and previous runs,
+recordings and logs), besides the images. `start --site-settings PATH` names a site
+settings file whose optional `disk_always_free_bytes` and
+`disk_machine_minimum_bytes` change the free space (see
 [Site settings](DEVELOPMENT_WORKBENCH.md#site-settings); a missing member
-keeps its default). This launcher reads nothing else from that file and does
-not pass it on; `--site-settings` is refused with the `isaac` profile, and an
-invalid file refuses the start with `operator_configuration_invalid`. While either limit is exceeded, the same pass
+keeps its default). The standard profile reads the disk limits from the
+local file. The Isaac profile passes its remote site-file path to the
+container launcher for site configuration and disk limits. An invalid `ros`
+section, or an Isaac host missing from `ros.hosts`, refuses the Isaac startup
+with `site_settings_ros_discovery_invalid`.
+While free space is below the limit, the same pass
 also deletes previous runs and older History files below the five-run and
 2 GiB limits, oldest first, at most eight per pass, with the same
 protections. Then, if the disk that holds the instance (or its `history/`)
@@ -353,13 +372,16 @@ Run between that check and the Scene commit.
 Open `http://<advertised-host>:9000/` once `start` or `status` reports
 `ready`. The Composer flow is the same as with the workbench:
 
-1. **Load Scenario** to open a Scenario, or **New** to open the empty
-   Untitled Scenario. New empties the cell (Apply of the empty Untitled
-   Scenario); Load is New, then Apply of the file. New always works: a
-   finished or stopped Program run is Reset first, every component of the
-   current cell is disabled and its processes are stopped, and the Scene is
-   initialized. A loaded Scenario's components come back prepared, not
-   enabled. The result loads as a Draft. Robots and physically held parts
+1. After a start the empty Untitled Scenario is open, ready to edit. **Load
+   Scenario** opens a saved Scenario instead; **New** returns to Untitled. New empties the cell (Apply of the empty Untitled
+   Scenario). Load applies the differences from the current cell. Check the
+   component rows before enabling. A fault alone does not restart a component.
+   Correct the cause and use the offered recovery action. If controller
+   loading ended unsuccessfully, **Recover** or the next **Apply** starts
+   a fresh launch. **Prepare** alone cannot repeat that controller load.
+   If a kept component fails to disable, Load stops before installation.
+   After an Apply with unknown effects, use **New** before loading again.
+   The result loads as a Draft. Robots and physically held parts
    may remain; account for them before using the next cell.
 2. Review the Draft. **Discard** drops unapplied changes; **Revert** returns
    to the saved files.
@@ -371,7 +393,8 @@ Open `http://<advertised-host>:9000/` once `start` or `status` reports
    **Reset** as needed. A group's **Stop** stops that group, the **All
    groups** row's **Stop** stops all motion in the cell (Stop all), and
    **Halt** also pauses the Program and blocks new manual moves until
-   **Execute** or **Reset**; see
+   **Execute** or **Reset**. If a stopped manual operation blocks the cell,
+   press **Reset operation** in Robot control, or Program **Reset**; see
    [Stop, Stop all and Halt](DEVELOPMENT_WORKBENCH.md#stop-stop-all-and-halt).
    These are operational stops; emergency stops belong to the cell's own
    safety system.
@@ -393,6 +416,59 @@ Where Scenarios can be loaded and saved depends on the profile:
 - `isaac`: Composer shows the runtime host checkout's `examples/` folder. A
   Save there changes that checkout, and the next `start` refuses the dirty
   source. Commit or move the saved files before starting again.
+
+### Camera and perception
+
+1. In **Components**, check the camera and its colour and depth streams.
+   Prepare the perception component, then Enable it before running a Program
+   with **Observe parts**. A perception component showing **Awaiting camera**
+   (`camera_stream: awaiting_camera`) during Prepare or Recover is waiting
+   for camera data. Check the named camera's streams. Stop ends the wait.
+2. If **Observe parts** fails for lack of a fresh capture, restore the camera
+   stream before retrying the node. If the provider exited or stopped
+   answering while the camera stream was fresh, use **Recover** on the
+   perception component after correcting the cause.
+3. If Apply fails with `component_process_stop_failed`, check the faulted
+   component's details. Apply retains the installed configuration. Components
+   already retired may show **Not prepared**. Correct the stop failure and
+   choose **Recover** on the faulted component before attempting Apply again.
+
+See [Bin picking](../authoring/BIN_PICKING.md) for the camera and workpiece
+settings and [camera and perception troubleshooting](TROUBLESHOOTING.md#camera-and-perception).
+
+### Guided hand-eye calibration
+
+With an enabled non-Mock colour camera, choose **Start hand-eye calibration**
+from its Components card. Preview and keep the poses you want to measure,
+then derive the calibration Scenario. Load it with **Load Scenario**, create
+a Program run, link its run ID in the panel, and release motion with the
+ordinary Program **Run** control. Keep the camera configuration the same
+across Loads so the session survives.
+
+After the run, review the samples and solve. Check the held-out residuals.
+For a touch check, jog the measured TCP to the indicated board corner and
+press **Record touch**. Reload the original Scenario and use **Stage
+calibration in Draft** to stage the camera pose and record together. Review,
+Apply and Save normally. End calibration from the camera card when done.
+See [Hand-eye calibration](../authoring/BIN_PICKING.md#hand-eye-calibration).
+
+### Blended moves and retries
+
+Hover over the Program node's motion indicator to see **Blend ready**,
+**Will stop exactly**, or **Last blend was not possible** with the reason.
+A ready blend can still be lost before the next motion starts. A miss can
+lead to an exact stop and ordinary planning for the next move. Group
+**Stop**, **Stop all** and **Halt** remain available during blended moves.
+See [Stop, Stop all and Halt](DEVELOPMENT_WORKBENCH.md#stop-stop-all-and-halt)
+and [Stop profiles](STOP_PROFILES.md).
+
+When a node automatically retries, the Program runtime shows the failed
+attempt, cause and attempt count. An eligible clean collision Stop can use
+the node's configured retry budget and delay to replan from the stopped
+position. When the run offers recovery, read the reported cause and use the
+offered action after checking the cause. See
+[Alarm and recovery behavior](TROUBLESHOOTING.md#alarm-and-recovery-behavior)
+and [Collision rules](../authoring/COLLISION_RULES.md).
 
 ## Status and failures
 

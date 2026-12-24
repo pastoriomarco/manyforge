@@ -38,7 +38,7 @@ public:
   }
   static std::thread::id time_critical_thread(Ros2TransportResources &owner) {
     std::lock_guard lock(owner.dispatch_mutex_);
-    return owner.time_critical_thread_id_;
+    return owner.time_critical_.id;
   }
 };
 } // namespace manyforge::ros2_control_execution
@@ -317,8 +317,7 @@ TEST_F(RosBooleanInputProviderTest, ClosingOwnerRefusesRebindBeforeJoin) {
   ASSERT_TRUE(closing);
   ASSERT_TRUE(failure.has_value());
   EXPECT_EQ(failure->code, "component_not_ready");
-  ASSERT_TRUE(failure->details.contains("reason"));
-  EXPECT_EQ(failure->details.at("reason"), "owner_closing");
+  EXPECT_TRUE(core::HasReason(*failure, core::ErrorReason::owner_closing));
 }
 
 TEST_F(RosBooleanInputProviderTest, FaultedOwnerRefusesRebindBeforeJoin) {

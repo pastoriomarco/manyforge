@@ -48,7 +48,6 @@ class _Manager:
                     "error": {
                         "code": "frame_missing",
                         "details": {},
-                        "message": "component frame is absent from the retained model",
                         "producer": "component_manager",
                     },
                     "ok": False,

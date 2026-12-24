@@ -23,7 +23,7 @@ catalog_schemas:
     qualification: qualified
   - record_kind: component_type
     schema_id: manyforge.component_type.v1
-    schema_revision: sha256:4c1a934edc63d9da5eac2d1aef76d86142fcb797950a12306009e028d551c3fa
+    schema_revision: sha256:4f7ca918f4e7f2b784e1ae2e1c8c7793ec70f40298d135121392c95ba0528696
     relative_path: catalog/manyforge.component_type.v1.yaml
     qualification: qualified
   - record_kind: control_interface_contract
@@ -57,27 +57,39 @@ catalog_schemas:
     relative_path: catalog/manyforge.stop_evidence_policy.v2.yaml
     qualification: qualified
 value_schemas:
+  - schema_id: manyforge.value_schema.calibration.handeye.v1
+    schema_revision: sha256:913b0a04bb31d603fbdf0e04bc31588d5bf3be371b13976ec1bc4bbd2139d7b6
+    relative_path: value/manyforge.value_schema.calibration.handeye.v1.yaml
+    qualification: qualified
   - schema_id: manyforge.value_schema.provider_contract.empty.v1
     schema_revision: sha256:fb466dd341076cbdb6fc97558ad28bc46032d25daaf4d4bb9d548bf642b83270
     relative_path: value/manyforge.value_schema.provider_contract.empty.v1.yaml
     qualification: qualified
   - schema_id: manyforge.value_schema.provider_contract.motion_controlled_stop.v1
-    schema_revision: sha256:65e6f4462981225916834490d4e3cb4d42b70611a2287e1b76fdb1cbcabcb113
+    schema_revision: sha256:3091f21c31529cb1b386684fa603b6586b176b762bc24615e1fafc1b9df59e44
     relative_path: value/manyforge.value_schema.provider_contract.motion_controlled_stop.v1.yaml
+    qualification: qualified
+  - schema_id: manyforge.value_schema.runtime.camera.v1
+    schema_revision: sha256:d66bb7f5dbe4eb8af0f9cdd44456d3c5d5ae90c15878b048d974e7e5dd7bd2a6
+    relative_path: value/manyforge.value_schema.runtime.camera.v1.yaml
     qualification: qualified
   - schema_id: manyforge.value_schema.runtime.empty.v1
     schema_revision: sha256:03457d535d31818fedaa7e44f48432a08feb705e4d22c9a8f5e50977c8dbf785
     relative_path: value/manyforge.value_schema.runtime.empty.v1.yaml
     qualification: qualified
   - schema_id: manyforge.value_schema.runtime.io_provider_execution.v1
-    schema_revision: sha256:829e709117459cc5378ec20ceda9e3ea7ac6d1e8dda1d1798f9a1373ef9acc39
+    schema_revision: sha256:6361d1aba916492a795ee6206dceef5ccf79b514081b34436d26ac1fa367ca6f
     relative_path: value/manyforge.value_schema.runtime.io_provider_execution.v1.yaml
+    qualification: qualified
+  - schema_id: manyforge.value_schema.runtime.perception.v1
+    schema_revision: sha256:d5a6055cc8712a28ed4107d62417ab89a233c9979658e49c1643f89c837cb2bc
+    relative_path: value/manyforge.value_schema.runtime.perception.v1.yaml
     qualification: qualified
   - schema_id: manyforge.value_schema.runtime.pose_source.v2
     schema_revision: sha256:a7e77850ee255f3bfc989e5105e1c37ca7c767fa63768160e75e81bb8e6e7173
     relative_path: value/manyforge.value_schema.runtime.pose_source.v2.yaml
     qualification: qualified
   - schema_id: manyforge.value_schema.runtime.ros2_control_execution.v1
-    schema_revision: sha256:8f039f42fbeca1c48efb9d8afd0465a999bea30dcd24de50f2376c5c492c2958
+    schema_revision: sha256:119cae49ada8656bed681abfa60846b43a72237461b22b9165473cee767e39b3
     relative_path: value/manyforge.value_schema.runtime.ros2_control_execution.v1.yaml
     qualification: qualified

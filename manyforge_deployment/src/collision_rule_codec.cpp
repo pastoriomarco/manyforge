@@ -22,8 +22,8 @@ constexpr double kMaximumReleaseMetricM = 1000.0;
 
 [[noreturn]] void fail(std::string_view reason, std::string_view path,
                        std::string_view message) {
-  throw CollisionRuleCodecError(std::string(reason), std::string(path) + ": " +
-                                                         std::string(message));
+  throw CollisionRuleCodecError(std::string(reason), std::string(path),
+                                std::string(message));
 }
 
 [[nodiscard]] std::string child(std::string_view path, std::string_view name) {

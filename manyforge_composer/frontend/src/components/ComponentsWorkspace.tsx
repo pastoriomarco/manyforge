@@ -1,4 +1,6 @@
 import { useMemo, useState } from 'react';
+import { DEPLOYMENT_LANES, LANE_LABELS } from '../types/deploymentLanes';
+import { laneObject } from './DeploymentLaneFields';
 
 import type { ComponentCatalogState } from '../hooks/useComponentCatalog';
 import type { DeploymentWorkspaceController } from '../hooks/useDeploymentWorkspace';
@@ -27,6 +29,7 @@ import {
 import { toolsWithoutTcp, toolWithoutTcpWarning } from '../utils/componentTcpChoices';
 import { AddComponentPanel } from './AddComponentPanel';
 import { AddAiModelForm } from './AiModelComponentForm';
+import { AddDataExchangeForm } from './DataExchangeComponentForm';
 import { missingComponentStateText } from '../state/componentPresentation';
 import { CellComponentsCard, ComponentStatePanel } from './ComponentStatePanel';
 import { ComponentPlacementEditor } from './ComponentPlacementEditor';
@@ -68,6 +71,7 @@ export interface ComponentsWorkspaceProps {
   /** Components Robot Control addresses (a motion or gripper target). */
   robotControlIds: readonly string[];
   onOpenRobotControl: (componentId: string) => void;
+  onHandeyeSession?: (cameraId: string, active: boolean) => void;
   onOpenDeployment: (tab: ComponentManagerTab) => void;
 }
 
@@ -89,6 +93,7 @@ export function ComponentsWorkspace({
   sceneResourceIds = [],
   robotControlIds,
   onOpenRobotControl,
+  onHandeyeSession,
   onOpenDeployment,
   applicationStartId = null,
 }: ComponentsWorkspaceProps) {
@@ -127,6 +132,7 @@ export function ComponentsWorkspace({
     sceneResourceIds: sceneChoices,
     robotControl: robotControlIds.includes(pageRow.componentId),
     onOpenRobotControl,
+    onHandeyeSession,
     onOpenDeployment,
     onRemoved: () => setSelected(null),
     onReplaced: setSelected,
@@ -153,6 +159,7 @@ export function ComponentsWorkspace({
           <button type="button" className="quiet-button" onClick={controller.clearFeedback}>Dismiss</button>
         </div>
       )}
+      <CellLaneSwitch controller={controller} />
       <div className="components-layout">
         <div className="components-column">
           {enabled && <CellComponentsCard states={cellState.components} enabled={enabled} mounts={mounts} />}
@@ -195,6 +202,63 @@ export function ComponentsWorkspace({
   );
 }
 
+function CellLaneSwitch({ controller }: { controller: DeploymentWorkspaceController }) {
+  const workspace = controller.workspace;
+  const readiness = workspace?.laneReadiness;
+  const rawRows = workspace?.draft.document?.components;
+  if (readiness === undefined || !Array.isArray(rawRows) || Object.keys(readiness).length === 0) return null;
+  const disabled = !controller.mutationAvailable || controller.busy || controller.loading;
+  const hasSimulator = rawRows.some((value) =>
+    laneObject(laneObject(value)?.configuration)?.runtime_kind === 'simulator');
+  const isaacSources = hasSimulator ? rawRows.flatMap((value) => {
+    const row = laneObject(value);
+    const configuration = laneObject(row?.configuration);
+    const settings = laneObject(configuration?.runtime_configuration);
+    return configuration?.runtime_kind === 'pose_source'
+      && (settings?.simulation !== undefined || settings?.robot_overlay !== undefined)
+      && typeof row?.component_id === 'string' ? [row.component_id] : [];
+  }) : [];
+  return (
+    <section className="dcard" aria-labelledby="cell-lane-title">
+      <h3 id="cell-lane-title">All machines</h3>
+      <p className="field-help">Choose a lane in the Draft, then Preview and Apply the changes.</p>
+      <div className="cell-lane-options">
+        {DEPLOYMENT_LANES.map((lane) => {
+          const problems = readiness[lane];
+          const skipped = new Set(problems?.filter((problem) => problem.reason === 'lane_not_offered')
+            .map((problem) => problem.details.component_id));
+          let changed = false;
+          const rows = rawRows.map((value) => {
+            const row = laneObject(value);
+            if (row === null || typeof row.component_id !== 'string' || typeof row.lane !== 'string'
+              || row.lane === lane || skipped.has(row.component_id)) return value;
+            changed = true;
+            return { ...row, lane };
+          });
+          return (
+            <div key={lane}>
+              <button type="button" disabled={disabled || problems === undefined || !changed}
+                onClick={() => { void controller.mutate(['components'], 'set', rows); }}>
+                {LANE_LABELS[lane]}
+              </button>
+              {problems !== undefined && problems.length > 0 && (
+                <ul aria-label={`${LANE_LABELS[lane]} readiness`}>
+                  {problems.map(({ details, message }) => (
+                    <li key={`${details.component_id}:${details.field}`}>{message}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      {isaacSources.length > 0 && (
+        <p className="field-help">Isaac pose sources stay explicitly configured: {isaacSources.join(', ')}.</p>
+      )}
+    </section>
+  );
+}
+
 /**
  * One component: what it is, its live status, frames, I/O and settings. A
  * robot controller member's page follows its robot controller card, which shows its status.
@@ -202,7 +266,7 @@ export function ComponentsWorkspace({
 function ComponentPage({
   row, enabled, applicationStartId, controller, state, states, statesKnown, sourceModel, profileFacts, profiles, motionDescriptors,
   gripperDescriptors, programSceneIds, sceneResourceIds, robotControl, onOpenRobotControl, onOpenDeployment, onRemoved,
-  onReplaced, member = false,
+  onReplaced, onHandeyeSession, member = false,
 }: {
   row: ComponentManagerRow;
   enabled: boolean;
@@ -226,6 +290,7 @@ function ComponentPage({
   sceneResourceIds: readonly string[];
   robotControl: boolean;
   onOpenRobotControl: (componentId: string) => void;
+  onHandeyeSession?: (cameraId: string, active: boolean) => void;
   onOpenDeployment: (tab: ComponentManagerTab) => void;
   onRemoved: () => void;
   /** Shows the replacement's page after Replace tool. */
@@ -233,8 +298,8 @@ function ComponentPage({
 }) {
   const id = row.componentId;
   const document = controller.workspace?.draft.document ?? null;
-  const mountedTool = toolOnFlange(document, id);
-  const frames = componentFrameTargets(sourceModel.status === 'ready' ? sourceModel.data.targets : null, document, id);
+  const mountedTool = toolOnFlange(document, id, profiles);
+  const frames = componentFrameTargets(sourceModel.status === 'ready' ? sourceModel.data.targets : null, document, id, profiles);
   // A custom TCP's contact-body choices: the component type's bodies (Draft) and the Applied model's.
   const collisionBodies = [...new Set([
     ...(profileFacts?.collisionBodyTargets ?? []).flatMap((target) => target.collisionBodyRoleIds),
@@ -284,7 +349,8 @@ function ComponentPage({
         </section>
       ) : (
         <>
-          <ComponentStatePanel state={state} enabled={enabled} states={states} applicationStartId={applicationStartId} />
+          <ComponentStatePanel state={state} enabled={enabled} states={states} applicationStartId={applicationStartId}
+            onHandeyeSession={onHandeyeSession} />
           <ComponentDetailsCard state={state} />
         </>
       )}
@@ -341,6 +407,7 @@ function ComponentPage({
           controller={controller}
           scope={{ componentId: id }}
           sourceModel={sourceModel}
+          componentProfiles={profiles}
           motionDescriptors={motionDescriptors}
           gripperDescriptors={gripperDescriptors}
           programSceneIds={programSceneIds}
@@ -370,24 +437,25 @@ function SignalRows({ title, signals, own = false }: {
   );
 }
 
-/** I/O devices and AI models that no catalog entry has, written by hand. */
+/** Devices and endpoints that have no catalog entry. */
 function CustomComponentAdd({ controller, geometricContactRobots, sceneResourceIds }: {
   controller: DeploymentWorkspaceController;
   geometricContactRobots: ReturnType<typeof geometricContactRobotOptions>;
   sceneResourceIds: readonly string[];
 }) {
-  const [form, setForm] = useState<'io_device' | 'ai_model' | null>(null);
+  const [form, setForm] = useState<'io_device' | 'ai_model' | 'data_exchange' | null>(null);
   const document = controller.workspace?.draft.document ?? null;
   if (document === null) return null;
   const disabled = !controller.mutationAvailable || controller.busy || controller.loading;
-  const intent = document.api_version === 'manyforge.deployment_intent.v3';
+  const intent = document.api_version === 'manyforge.deployment_intent.v4';
   return (
     <details className="dcard" open={form !== null}>
-      <summary>Custom I/O device or AI model</summary>
+      <summary>Custom component</summary>
       {form === null && (
         <div className="dactions">
           {intent && <button type="button" disabled={disabled} onClick={() => setForm('io_device')}>Add I/O device</button>}
           <button type="button" disabled={disabled} onClick={() => setForm('ai_model')}>Add AI model</button>
+          <button type="button" disabled={disabled} onClick={() => setForm('data_exchange')}>Add data exchange device</button>
         </div>
       )}
       {form === 'io_device' && (
@@ -396,6 +464,11 @@ function CustomComponentAdd({ controller, geometricContactRobots, sceneResourceI
       )}
       {form === 'ai_model' && (
         <AddAiModelForm controller={controller}
+          existing={draftComponents(document).map((row) => row.component_id as string)}
+          onDone={() => setForm(null)} />
+      )}
+      {form === 'data_exchange' && (
+        <AddDataExchangeForm controller={controller}
           existing={draftComponents(document).map((row) => row.component_id as string)}
           onDone={() => setForm(null)} />
       )}

@@ -10,7 +10,10 @@
 #include <manyforge_core/types/runtime_scale.hpp>
 #include <manyforge_core/types/stop_event.hpp>
 #include <manyforge_core/types/strong_id.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <string>
@@ -94,6 +97,11 @@ struct OperationParticipantStateDTO final {
   /// for the stop pose of Move until signal and Probe search. Last field;
   /// the constructors leave it empty.
   std::optional<ParticipantFinalStateDTO> final_state{};
+  bool prepared_used{};  ///< A speculative trajectory passed fresh Start validation.
+  /// The terminal error is the final error of a pneumatic transaction (its
+  /// command reached a final result; the former `pneumatic_transaction_final`
+  /// detail, OD-518). The constructors leave it false.
+  bool pneumatic_transaction_final{};
 
   OperationParticipantStateDTO() = default;
 
@@ -132,7 +140,7 @@ struct OperationParticipantStateDTO final {
             kind, phase, supplied_progress, std::move(owned_resources), std::move(error), std::move(scope),
             std::move(fact), std::move(rules)) {
     if (provider.has_value() != provider_revision.has_value())
-      throw std::invalid_argument("participant capability provider identity is partial");
+      throw ProblemError("provider", ProblemKind::incomplete);
   }
 
   friend bool operator==(const OperationParticipantStateDTO&,
@@ -282,6 +290,55 @@ using StopSelectorDTO =
     std::variant<std::vector<StopOperationTargetDTO>, std::vector<StopComponentTargetDTO>,
                  std::vector<StopResourceTargetDTO>>;
 
+/// One row of a wire selector, borrowing the verified identity bytes.
+struct StopComponentTargetView final {
+  std::string_view controllable_component_id;
+  std::string_view expected_graph_revision;
+  ComponentLifecycleGeneration expected_component_lifecycle_generation;
+
+  static StopComponentTargetView From(const StopComponentTargetDTO& row) noexcept {
+    return {row.controllable_component_id.value(), row.expected_graph_revision.value(),
+            row.expected_component_lifecycle_generation};
+  }
+};
+
+struct StopResourceTargetView final {
+  std::string_view resource_id;
+  std::string_view expected_graph_revision;
+  std::uint64_t expected_operation_resource_generation{};
+
+  static StopResourceTargetView From(const StopResourceTargetDTO& row) noexcept {
+    return {row.resource_id.value(), row.expected_graph_revision.value(),
+            row.expected_operation_resource_generation};
+  }
+};
+
+/// The same rows from an owning in-process DTO or a verified wire request.
+/// Both span alternatives are borrowed for the synchronous Stop call.
+template <class DTO, class View>
+class StopTargets final {
+ public:
+  StopTargets() = default;
+  StopTargets(std::span<const DTO> rows) noexcept : owned_(rows) {}
+  StopTargets(std::span<const View> rows) noexcept : decoded_(rows) {}
+
+  [[nodiscard]] auto rows() const noexcept {
+    return std::views::iota(std::size_t{0U}, owned_.size() + decoded_.size()) |
+           std::views::transform([this](std::size_t index) {
+             return owned_.empty() ? decoded_[index] : View::From(owned_[index]);
+           });
+  }
+
+ private:
+  std::span<const DTO> owned_{};
+  std::span<const View> decoded_{};
+};
+
+using StopComponentTargets = StopTargets<StopComponentTargetDTO, StopComponentTargetView>;
+using StopResourceTargets = StopTargets<StopResourceTargetDTO, StopResourceTargetView>;
+using StopSelectorView = std::variant<std::span<const StopOperationTargetDTO>, StopComponentTargets,
+                                      StopResourceTargets>;
+
 /// Kernel-owned classification of one Stop target after bounded resolution
 /// against the current operation table. Stale caller metadata is diagnostic
 /// when the semantic target is still unique; an unresolvable target makes the
@@ -365,6 +422,28 @@ struct StopIntentDTO final {
   friend bool operator==(const StopIntentDTO&, const StopIntentDTO&) = default;
 };
 
+struct StopAttributionView final {
+  RequestTransportDTO transport{RequestTransportDTO::kInternal};
+  RequestAssuranceDTO assurance{RequestAssuranceDTO::kUnverified};
+  std::optional<std::string_view> principal_id;
+  ClientAddressDTO client_address{};
+};
+
+[[nodiscard]] inline StopAttributionView ViewStopAttribution(const RequestAttributionDTO& attribution) noexcept {
+  return {attribution.transport, attribution.assurance, attribution.principal_id, attribution.client_address};
+}
+
+/// All views and selector rows remain valid until the synchronous Stop returns.
+struct StopIntentView final {
+  RequestKey request_key;
+  std::string_view source_label;
+  StopSelectorView selector;
+  std::optional<std::string_view> reason;
+  StopAttributionView attribution{};
+};
+
+[[nodiscard]] StopIntentView ViewStopIntent(const StopIntentDTO& intent) noexcept;
+
 /// Body of the cell-wide Stops that name no target: Stop all, Halt and the
 /// Program node's cell Stop (`stop_all`, `halt`, `cell_stop`). The Kernel
 /// entry, not the body, says which level it is.
@@ -415,6 +494,8 @@ struct RecognizedStopIngressDTO final {
 /// remain Kernel authority decisions.
 [[nodiscard]] std::optional<std::string_view> stop_intent_field_error(
     const StopIntentDTO& intent) noexcept;
+[[nodiscard]] std::optional<std::string_view> stop_intent_field_error(const StopIntentView& intent) noexcept;
+[[nodiscard]] std::optional<std::string_view> stop_selector_field_error(const StopSelectorView& selector) noexcept;
 [[nodiscard]] std::optional<std::string_view> full_stop_intent_field_error(
     const FullStopIntentDTO& intent) noexcept;
 [[nodiscard]] std::optional<std::string_view> program_run_end_intent_field_error(

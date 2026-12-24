@@ -79,6 +79,7 @@ from .history import (
     RequestRecord,
     SessionHistory,
     compact_exchange,
+    edited_ids,
 )
 
 
@@ -1896,6 +1897,13 @@ class BridgeService:
                 "argumentsHash": call.raw_arguments_hash,
                 "status": completed["status"],
                 "draftMutated": completed["draftMutated"],
+                # The ids of the Draft items the edit touched: names, not
+                # prompt content.
+                **(
+                    {"touchedIds": edited_ids(call.arguments)}
+                    if completed["draftMutated"] is True
+                    else {}
+                ),
                 "turnIndex": turn,
                 **({"regenerated": True} if call.regenerated else {}),
             }

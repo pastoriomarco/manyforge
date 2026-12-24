@@ -183,7 +183,7 @@
         "source_id": "component:robotiq_2f_85:srdf"
       },
       {
-        "content_digest": "sha256:c88964f9467edd60ee1f16d87d4f9848e4b6b93dccb2275ab77cb45c259cc3ff",
+        "content_digest": "sha256:ff089f68bcd4de2e8fbcde91c5e67de5346130cde61a7716d0050ea375f69502",
         "source_id": "component:robotiq_2f_85:urdf"
       },
       {
@@ -247,7 +247,7 @@
         "source_id": "component:ur5e_robot:srdf"
       },
       {
-        "content_digest": "sha256:01457461c22185342757cd6be9df8c9e6d83003e15167924794c0b77cb5cb9b6",
+        "content_digest": "sha256:f6507d2886b8c300fd5adec043f6f1a511c407ef0d24fd6d3755f5829991b057",
         "source_id": "component:ur5e_robot:urdf"
       }
     ],

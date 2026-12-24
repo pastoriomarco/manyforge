@@ -49,12 +49,17 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
 
 namespace manyforge::program_engine {
+
+/// Whether a key of declared type `type` is published to the host (a value
+/// source carries bool, int64, float64 and string; ValueStore::Subscribe).
+[[nodiscard]] bool PublishedKeyType(std::string_view type) noexcept;
 
 /// Who wrote a value (the runner's record metadata), audited with a
 /// persistent change.
@@ -83,7 +88,27 @@ struct ValueRecord {
 
 struct KeyWrite {
   std::string key;
-  CanonicalValue value;
+  // Empty removes the current value without restoring the initial value.
+  std::optional<CanonicalValue> value;
+};
+
+/// One operator input edit: a value set, or nullopt for a Reset of a
+/// persistent key to `initial:`.
+struct InputEdit {
+  std::string key;
+  std::optional<CanonicalValue> value;
+};
+
+/// One motion group's state for `motion_group_state.<group>`.
+struct MotionGroupWrite {
+  std::string_view group;
+  std::string_view state;
+};
+
+struct PersistentValueEdit {
+  const KeyDeclaration *declaration;
+  // Null removes the stored row.
+  const CanonicalValue *value;
 };
 
 /// The register's side of one Scenario project (PersistentRegister binds
@@ -99,9 +124,14 @@ class PersistentValues {
       const WriteOrigin &origin) = 0;
   [[nodiscard]] virtual std::optional<TypedError> Forget(
       const KeyDeclaration &declaration, const WriteOrigin &origin) = 0;
+  /// A node result batch is preflighted before publication and rechecked at commit.
+  [[nodiscard]] virtual std::optional<TypedError> CheckBatch(
+      std::span<const PersistentValueEdit> edits) const = 0;
+  [[nodiscard]] virtual std::optional<TypedError> CommitBatch(
+      std::span<const PersistentValueEdit> edits, const WriteOrigin &origin) = 0;
   /// A restored value the committed Program refuses: forgotten with a notice.
   virtual void Drop(const KeyDeclaration &declaration, std::string_view reason,
-                    std::string detail) = 0;
+                    const TypedError &error) = 0;
 };
 
 /// Where a met watch is pushed: S2.4 binds it to the run (Run::DeliverLocal).
@@ -184,7 +214,6 @@ enum class ReadProblem : std::uint8_t {
 struct ReadFailure {
   ReadProblem problem{ReadProblem::kNoValue};
   std::string key;
-  std::string message;
   std::optional<ExpressionFailure> expression;
 };
 
@@ -198,7 +227,12 @@ class ValueStore {
   /// declared `initial:` values. Refused with `persistent_key_register_unavailable`
   /// when persistent keys are declared and there is no register, and with
   /// `persistent_key_value_invalid` when a restored value names a key that
-  /// is not persistent.
+  /// is not persistent. A restored value beyond the Program value bounds
+  /// (kProgramValueTextBytes, `value_capacity`) is loaded as it is (it was
+  /// valid under the rules it was recorded with); an `initial:` beyond it
+  /// refuses the open with `program_value_capacity_exceeded` for that key.
+  /// Every write below is checked against the capacity
+  /// (ProgramValues::CheckCapacity).
   [[nodiscard]] static std::variant<std::unique_ptr<ValueStore>, TypedError> Open(
       std::shared_ptr<const ProgramValues> program,
       std::optional<RunId> program_run_id, PersistentValues *persistent,
@@ -225,13 +259,32 @@ class ValueStore {
   [[nodiscard]] std::variant<ValueSnapshot, ReadFailure> Snapshot(
       const std::set<std::string, std::less<>> &keys,
       const std::set<std::string, std::less<>> &optional) const;
+  /// A key that held text in this run and the largest text it held
+  /// (LargestTextBytes of every value it was given: loaded, committed result,
+  /// input or system state; a prepared write that is abandoned never counts).
+  struct KeyTextSize {
+    std::string_view key;
+    std::size_t bytes{0U};
+  };
+  /// Every key that held text, key order. The slots are fixed at open; a
+  /// write only raises one.
+  [[nodiscard]] std::vector<KeyTextSize> TextSizes() const;
   /// Every declared key in key order, for display.
   [[nodiscard]] std::vector<CurrentValueRow> CurrentValues() const;
+  /// The values revision (W13, OD-470 (ao)): 0 at open, one more at each
+  /// commit of a node's result write or an input (a value set or removed);
+  /// a prepared write not committed yet leaves it.
+  [[nodiscard]] std::uint64_t revision() const noexcept { return revision_; }
 
   // --- Node writes (E3, D23). ---
 
-  /// Checks a node's result write (declared, stored, writable, its type;
-  /// a persistent value storable). `node_outcome.<id>` of the writing node
+  /// Whether this result key or one of its computed dependents is sent to
+  /// a host subscriber before the tree can take the result.
+  [[nodiscard]] bool PublishesResultOf(std::string_view key) const;
+
+  /// Checks a node's result write (declared, stored, writable, its type,
+  /// a scene_resource as a runtime value (OD-650 (1)); a persistent value
+  /// storable). `node_outcome.<id>` of the writing node
   /// is accepted as a system-owned key with an ended outcome. Nothing is
   /// visible until CommitAtResult. The failure is the node's
   /// (`blackboard_write_failed`, or the register's code).
@@ -239,8 +292,12 @@ class ValueStore {
       std::vector<KeyWrite> writes, WriteOrigin origin);
   /// Writes the prepared values in the step that records the node's result
   /// (also for a parent-ended node that completed, E4). A persistent value
-  /// the register cannot hold fails the node with the register's code.
-  [[nodiscard]] std::optional<NodeFailure> CommitAtResult(PreparedWrite write);
+  /// the register cannot hold fails the node with the register's code and
+  /// invalidates an admitted publication of the write. `changed_values`,
+  /// when given, is set to whether the commit changed a stored value (a
+  /// value written that differs from the one held, or a held value
+  /// forgotten; OD-673).
+  [[nodiscard]] std::optional<NodeFailure> CommitAtResult(PreparedWrite write, bool *changed_values = nullptr);
   /// The node ended without its result (its request not sent): the
   /// prepared write is forgotten.
   void Abandon(const PreparedWrite &write);
@@ -254,6 +311,14 @@ class ValueStore {
   /// forgotten and it starts again from `initial:` (or empty).
   [[nodiscard]] std::variant<InputWrite, TypedError> ResetToInitial(
       std::string_view key, WriteOrigin origin);
+  /// Several operator edits as one write (OD-494 (4): a stored-values Clear
+  /// is one store write and one publication update): every edit is checked
+  /// first (as WriteInput / ResetToInitial check it), a refused one changes
+  /// nothing; then the persistent rows, then all values at once with one
+  /// CaptureUpdate. Several edits are the between-runs mirror's, whose
+  /// register already holds them (its rows never refuse).
+  [[nodiscard]] std::variant<InputWrite, TypedError> WriteInputs(
+      std::vector<InputEdit> edits, const WriteOrigin &origin);
   /// A new attempt of a motion node: its outcome key is `none` again. A
   /// node whose outcome key the Program does not declare is a defect, refused
   /// with `blackboard_write_failed` (the runner raised; it is not ignored).
@@ -264,13 +329,29 @@ class ValueStore {
   [[nodiscard]] std::variant<InputWrite, TypedError> WriteInterruptState(
       std::string_view rule_id, const std::optional<std::string> &state,
       bool &declared);
-  [[nodiscard]] std::variant<InputWrite, TypedError> WriteMotionGroupState(
-      std::string_view group_id, std::string_view state);
-  /// The robot's confirmed TCP; nullopt makes the key unavailable. A target
-  /// the Program does not declare is ignored (`declared` false).
+  /// One engine step's motion group states (OD-510 (9)): every state is
+  /// checked first (a refused one changes nothing), then the changed keys
+  /// commit at once. Their publication is a level: one frame for all of
+  /// them, at most one in flight; while one is, later changes wait and the
+  /// latest values go at its answer (LevelAnswered).
+  [[nodiscard]] std::variant<InputWrite, TypedError> WriteMotionGroupStates(
+      std::span<const MotionGroupWrite> states);
+  /// The level frame was answered, lost or not sent: the changes that
+  /// waited go now, as one frame of their latest values.
+  void LevelAnswered();
+  /// The robot's confirmed TCP (F7 `entry`); null makes the key unavailable.
+  /// The key's value is the entry as a Program value {target, frame}. A
+  /// target the Program does not declare is ignored (`declared` false).
   [[nodiscard]] std::variant<InputWrite, TypedError> WriteActiveTcp(
       std::string_view component_id, std::string_view command_target_id,
-      const std::optional<CanonicalValue> &entry, bool &declared);
+      const link::TcpEntryReference *entry, bool &declared);
+
+  /// F7 `io_anomaly`: an I/O device's counters. Each key the Program
+  /// declares is written when its value changed; a device the Program
+  /// declares no key for is ignored (`declared` false).
+  [[nodiscard]] std::variant<InputWrite, TypedError> WriteIoAnomaly(
+      std::string_view component_id, std::int64_t output_overwritten,
+      std::int64_t wrong_io_seq_number, std::int64_t output_externally_set, bool &declared);
 
   // --- Waits on values (D8). ---
 
@@ -320,30 +401,65 @@ class ValueStore {
       std::string_view key) const;
   void Load(const KeyDeclaration &declaration, CanonicalValue value,
             std::string_view source);
-  /// Computed keys of `keys` and every computed key they read, from the
-  /// stored values (with `overlay` on top), in dependency order.
+  /// A value about to be held under `key` (load, result commit, input or
+  /// system mirror): raises the key's largest text. The one traversal of the
+  /// measurement, at the assignment; the capacity checks stay pure.
+  void NoteText(std::string_view key, const CanonicalValue &value);
+  /// The same for a text of `bytes` (a state text, no value built for it).
+  void NoteBytes(std::string_view key, std::size_t bytes);
+  /// One key of a change the host is to see: its new value, or null for
+  /// no value. Points into the change; nothing is copied (F3).
+  struct HostEdit {
+    std::string_view key;
+    const CanonicalValue *value{nullptr};
+  };
+  using HostOverlay = std::vector<HostEdit>;
+  /// One input committed with others (CommitInputs).
+  struct CommittedInput {
+    const KeyDeclaration *declaration{nullptr};
+    std::optional<CanonicalValue> value;
+    WriteOrigin origin;
+    /// An operator Reset to `initial:`: its stored row is forgotten.
+    bool reset{false};
+  };
+
+  /// Computed keys of `keys` and every computed key they read, in dependency
+  /// order, from the committed values, or, with `overlay`, from the host's
+  /// view (HostValue).
   void EvaluateComputed(const std::set<std::string, std::less<>> &keys,
-                        const KeyValues *overlay, KeyValues &results,
+                        const HostOverlay *overlay, KeyValues &results,
                         std::map<std::string, ExpressionFailure, std::less<>>
                             &failures) const;
-  /// The host's view of the stored keys: the committed values with every
-  /// prepared (sent, not yet committed) node write on top, and `extra`.
-  [[nodiscard]] KeyValues HostView(const std::vector<KeyWrite> &extra,
-                                   const std::set<std::string> &unset) const;
+  /// One stored key in the host's view: `overlay` first, then the prepared
+  /// (sent, not yet committed) node writes, newest first, then the committed
+  /// value; null when it has no value. Reads only the key (F3: no view of
+  /// all keys is built).
+  [[nodiscard]] const CanonicalValue *HostValue(std::string_view key,
+                                                const HostOverlay &overlay) const;
   /// The rows a change of `changed` stored keys publishes: each published
   /// stored key that changed, and each published computed key reading them
-  /// whose value changed (the last published value is updated).
+  /// whose value changed (the last published value is updated). Before is
+  /// the host's view, after is it with `after` on top.
   [[nodiscard]] std::vector<PublishedChange> PublishedChanges(
-      const std::set<std::string, std::less<>> &changed, const KeyValues &before,
-      const KeyValues &after);
+      const std::set<std::string, std::less<>> &changed, const HostOverlay &after);
+  /// The published computed keys of `dependents` whose value changed (the
+  /// last published value is updated), appended to `changes`.
+  void PublishedComputed(const std::set<std::string, std::less<>> &dependents,
+                         const HostOverlay &after, std::vector<PublishedChange> &changes);
+  /// OD-510 (9): the level frame of the changed motion group keys, unless
+  /// one is in flight.
+  void SendLevel();
   [[nodiscard]] std::vector<PublishedChange> Baseline();
   void SendOwnerFrames(std::vector<PublicationFrame> frames,
                        std::vector<std::uint64_t> *sequences);
   /// Evaluates the watches a change of these stored keys touches.
   void Changed(const std::set<std::string, std::less<>> &keys);
+  [[nodiscard]] std::vector<PersistentValueEdit> PersistentEdits(const std::vector<KeyWrite> &writes) const;
   [[nodiscard]] InputWrite CommitInput(const KeyDeclaration &declaration,
                                        std::optional<CanonicalValue> value,
                                        WriteOrigin origin);
+  /// Inputs committed at once: one publication update for all of them.
+  [[nodiscard]] InputWrite CommitInputs(std::vector<CommittedInput> inputs);
   void Evaluate(ValueWatchId id, Watched &watch);
 
   std::shared_ptr<const ProgramValues> program_;
@@ -354,6 +470,9 @@ class ValueStore {
   /// Stored key → the computed keys reading it (through computed keys).
   std::map<std::string, std::set<std::string>, std::less<>> dependents_;
   std::map<std::string, ValueRecord, std::less<>> values_;
+  /// One slot per stored key, made at open: the largest text the key held
+  /// (nullopt: none yet).
+  std::map<std::string, std::optional<std::size_t>, std::less<>> text_sizes_;
   /// Prepared node writes not committed yet (write id → values): only the
   /// publication frames are computed with them.
   std::map<std::uint64_t, std::vector<KeyWrite>> pending_;
@@ -363,17 +482,29 @@ class ValueStore {
   /// The last published value of each published computed key.
   std::map<std::string, std::optional<CanonicalValue>, std::less<>>
       published_computed_;
+  /// OD-510 (9): the motion group keys changed since the last level frame,
+  /// and whether that frame is in flight.
+  std::set<std::string, std::less<>> level_changed_;
+  bool level_in_flight_{false};
   std::map<ValueWatchId, Watched> watches_;
   std::map<std::string, std::set<ValueWatchId>, std::less<>> watchers_;
   ValueWatchId next_watch_{1U};
+  std::uint64_t revision_{0U};
 };
 
 /// The common diagnostic of one node input that could not be resolved
 /// (orchestration_values.py `input_failure_details`, `describe_input_failure`):
 /// code `node_input_unavailable`, details {input_problem, path, source_kind,
-/// source_reference}, the message bounded to 4 KiB.
-[[nodiscard]] NodeFailure InputFailure(std::string_view cause, bool missing,
+/// source_reference, problem} (and a captured-frame refusal's `frame`
+/// members). `problem` is the finding on the input value.
+[[nodiscard]] NodeFailure InputFailure(ProblemKind problem, bool missing,
                                        const std::optional<std::string> &path,
+                                       std::string_view source_kind,
+                                       const std::optional<std::string> &reference,
+                                       const FrameRefusal *frame = nullptr);
+/// The same invalid input under `motion_value_above_program_limit` (a sourced
+/// speed scale above the Program parameter of the same name).
+[[nodiscard]] NodeFailure LimitFailure(double value, double limit, const std::optional<std::string> &path,
                                        std::string_view source_kind,
                                        const std::optional<std::string> &reference);
 /// An expression failure attributed to the node input it was read for
@@ -385,8 +516,7 @@ class ValueStore {
 /// computed key which could not be computed reports that key's own failure,
 /// not merely "has no value".
 [[nodiscard]] ExpressionFailure WithDependency(
-    ExpressionFailure failure, std::string_view label, std::string_view text,
-    const std::map<std::string, ExpressionFailure, std::less<>> &failures);
+    ExpressionFailure failure, const std::map<std::string, ExpressionFailure, std::less<>> &failures);
 /// A read failure as a node's failure: `expression_evaluation_failed` for a
 /// computed key's formula, else `blackboard_read_failed`.
 [[nodiscard]] NodeFailure ReadFailureOf(const ReadFailure &failure);

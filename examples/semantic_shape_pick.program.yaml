@@ -1,16 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:e059a02e5927f6940c6195924267da85ed1d5bfc857b750934208a70a9688ba7
+program_revision: sha256:de1e6fe88f589063b0218b3bb50bb799840de79747c85102c9ccb25d4bc55c1c
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
-  content_version: 5.1.0
-compatibility:
-  assistant: required
-  requires:
-  - semantic_shape_inference
-  tags:
-  - semantic-pick
-  - ur5
+  content_version: 5.2.0
 scene:
 - scene_resource_id: cube_part
   shape:
@@ -73,7 +66,7 @@ scene:
     position_m:
     - 0.45
     - 0.0
-    - -0.121
+    - -0.023
     orientation:
       xyzw:
       - 0.0
@@ -118,7 +111,7 @@ blackboard:
     fields:
     - field: candidate_object_ids
       type: string_list
-    - field: scene_context_json
+    - field: scene_context_id
       type: string
     - field: selection_request_text
       type: string
@@ -183,10 +176,10 @@ tree:
         kind: blackboard_field
         reference: selection.context
         field: candidate_object_ids
-      template_variables.scene_context_json:
+      template_variables.scene_context:
         kind: blackboard_field
         reference: selection.context
-        field: scene_context_json
+        field: scene_context_id
       template_variables.selection_request_text:
         kind: blackboard_field
         reference: selection.context
@@ -223,11 +216,11 @@ tree:
           position_min_m:
           - 0.0
           - 0.0
-          - 0.04
+          - 0.165
           position_max_m:
           - 0.0
           - 0.0
-          - 0.04
+          - 0.165
           orientation_rpy_min_deg:
           - 0.0
           - 0.0
@@ -262,8 +255,8 @@ tree:
         retreat_velocity_scale: 0.3
         planning_timeout_s: 5.0
       tool_position:
-        kind: named_preset
-        name: closed
+        kind: angular_rad
+        value_rad: 0.6
       output_key: planning.pick_plan
       collision_rules:
       - rule_id: selected_object_grasp
@@ -297,6 +290,7 @@ tree:
       tcp_endpoint:
         kind: current
       velocity_scale: 0.3
+      execution_timeout_s: 30.0
     children: []
     value_sources:
       goal:
@@ -315,6 +309,7 @@ tree:
       tcp_endpoint:
         kind: current
       velocity_scale: 0.2
+      execution_timeout_s: 30.0
     children: []
     value_sources:
       goal:
@@ -329,8 +324,8 @@ tree:
         component_id: robotiq_2f_85
         command_target_id: gripper
       position:
-        kind: named_preset
-        name: closed
+        kind: angular_rad
+        value_rad: 0.6
     children: []
   - node_id: scene.attach_carried_object
     instance_id: attach_selected_object
@@ -362,6 +357,7 @@ tree:
       tcp_endpoint:
         kind: current
       velocity_scale: 0.3
+      execution_timeout_s: 30.0
     children: []
     value_sources:
       goal:
@@ -389,9 +385,9 @@ tree:
               component_id: ur5_robot
               frame_id: base
           position_m:
-          - 0.22
+          - 0.4
           - 0.0
-          - 0.3
+          - 0.185
           orientation:
             rpy_deg:
             - 180.0
@@ -413,6 +409,7 @@ tree:
           - 0.0
           - 0.0
       velocity_scale: 0.3
+      execution_timeout_s: 30.0
     children: []
   - node_id: motion.move_to_pose
     instance_id: move_to_place_pose
@@ -432,15 +429,16 @@ tree:
             component_id: ur5_robot
             frame_id: base
         position_m:
-        - 0.22
+        - 0.4
         - 0.0
-        - 0.3
+        - 0.185
         orientation:
           rpy_deg:
           - 180.0
           - 0.0
           - 0.0
       velocity_scale: 0.2
+      execution_timeout_s: 30.0
     children: []
   - node_id: gripper.command_position
     instance_id: open_gripper
@@ -486,9 +484,9 @@ tree:
               component_id: ur5_robot
               frame_id: base
           position_m:
-          - 0.22
+          - 0.4
           - 0.0
-          - 0.3
+          - 0.185
           orientation:
             rpy_deg:
             - 180.0
@@ -510,4 +508,5 @@ tree:
           - 0.0
           - 0.0
       velocity_scale: 0.3
+      execution_timeout_s: 30.0
     children: []

@@ -14,10 +14,12 @@ import pytest
 
 from manyforge_headless_api.disk_check import (
     EVENT_HISTORY,
+    HALT_SOURCE_LABEL,
     OPERATION_JOURNAL,
     DiskRecordsCheck,
     RecordFolder,
 )
+from manyforge_headless_api.error_codes import ERROR_TEXT
 from manyforge_headless_api.native import HeadlessApiError
 from manyforge_operator.run_session import DiskReading
 
@@ -46,6 +48,7 @@ class Harness:
             journal_signals=lambda: self.journal,
             halt=self.halt,
             observe_condition=self.observe,
+            record_halt_failure=lambda outcome, error: self.calls.append(("record", (outcome, error))),
             reader=self.read,
             clock=lambda: self.now,
         )
@@ -73,6 +76,13 @@ class Harness:
 
     def alarms(self) -> list[Any]:
         return [value for kind, value in self.calls if kind == "alarm"]
+
+
+def test_the_halt_source_label_is_a_catalog_reason() -> None:
+    # The run status names the Halt's cause from this label; the GUI renders
+    # its text from the catalog.
+    assert HALT_SOURCE_LABEL == "disk_cannot_keep_records"
+    assert HALT_SOURCE_LABEL in ERROR_TEXT
 
 
 def test_below_the_floor_sends_one_halt_then_raises_the_alarm() -> None:
@@ -115,13 +125,26 @@ def test_no_free_inode_counts_as_below_the_floor() -> None:
 
 
 @pytest.mark.parametrize(
-    ("full", "writer", "path", "text"),
+    ("full", "writer", "path", "message"),
     [
-        ("journal", OPERATION_JOURNAL, JOURNAL, "the operation journal"),
-        ("history", EVENT_HISTORY, HISTORY, "the event history"),
+        (
+            "journal", OPERATION_JOURNAL, JOURNAL,
+            f"Disk not taking records: the operation journal could not write its records "
+            f"({JOURNAL}). Check the disk.",
+        ),
+        # OD-673 (3): History's queue is full only after historian_queue_overflow,
+        # which a stalled disk or the cell's record rate can cause: the text
+        # names both without guessing.
+        (
+            "history", EVENT_HISTORY, HISTORY,
+            f"History fell behind: records arrived faster than the event history could "
+            f"write them ({HISTORY}). The disk may have stalled, or the cell is recording "
+            f"faster than History can write. The alarm clears once they are written; "
+            f"then press Execute.",
+        ),
     ],
 )
-def test_a_full_queue_enters(full: str, writer: str, path: Path, text: str) -> None:
+def test_a_full_queue_enters(full: str, writer: str, path: Path, message: str) -> None:
     harness = Harness()
     if full == "journal":
         harness.journal = (True, False)
@@ -133,9 +156,7 @@ def test_a_full_queue_enters(full: str, writer: str, path: Path, text: str) -> N
     assert details["cause"] == "queue_full"
     assert details["writer"] == writer
     assert details["path"] == str(path)
-    assert details["failure"]["message"] == (
-        f"Disk not taking records: {text} could not write its records ({path}). Check the disk."
-    )
+    assert details["failure"]["message"] == message
 
 
 def test_a_single_failed_record_does_not_enter_but_rereads_free_space_at_once() -> None:
@@ -205,6 +226,21 @@ def test_a_halt_that_cannot_be_sent_is_not_retried_and_the_alarm_still_rises() -
         harness.step()
     assert harness.halts() == 1
     assert harness.alarms()[0]["active"] is True
+    # One History record of it, after the alarm.
+    assert [kind for kind, _ in harness.calls] == ["halt", "alarm", "record"]
+    outcome, error = harness.calls[-1][1]
+    assert outcome == "unknown"
+    assert error["code"] == "execution_owner_unavailable"
+
+
+def test_a_refused_halt_is_recorded_with_its_error() -> None:
+    harness = Harness()
+    refusal = {"code": "execution_kernel_internal_fault", "producer": "kernel"}
+    harness.halt_response = {"ok": False, "error": refusal}
+    harness.journal = (True, False)
+    for _ in range(10):
+        harness.step()
+    assert [value for kind, value in harness.calls if kind == "record"] == [("refused", refusal)]
 
 
 def test_an_alarm_update_that_fails_is_retried_until_it_holds() -> None:

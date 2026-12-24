@@ -15,13 +15,23 @@
 #include <manyforge_collision/manyforge_collision_engine.hpp>
 #include <manyforge_core/collision/i_collision_world_snapshot_publisher.hpp>
 #include <manyforge_core/types/logical_scene_snapshot.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::roboplan_backend {
 
-class RetainedCollisionWorldProjectionError : public std::runtime_error {
+/// A retained input the collision projector cannot project: where (`path`)
+/// and what (`ProblemKind`), as core::ProblemError (OD-518; CORE, H-C 2).
+class RetainedCollisionWorldProjectionError : public core::ProblemError {
  public:
-  using std::runtime_error::runtime_error;
+  using core::ProblemError::ProblemError;
 };
+
+/// An identity's text for a problem path (strong ids and plain strings).
+template <typename Id>
+[[nodiscard]] std::string IdText(const Id& id) {
+  if constexpr (requires { id.value(); }) return std::string(id.value());
+  else return std::string(id);
+}
 
 /// Deployment-neutral copy of the compiler-owned collision namespace needed
 /// by the native projection boundary.
@@ -93,7 +103,7 @@ class RetainedCollisionWorldProjector final {
       const VerifiedRetainedPlanningModel& planning_model) {
     if (!verify_retained_bundle_identity(retained_bundle)) {
       throw RetainedCollisionWorldProjectionError(
-          "retained collision projector received an unverifiable bundle");
+          "retained_bundle", core::ProblemKind::integrity_failed);
     }
     model_map.require_same_bundle_as(planning_model);
     if (model_map.query().retained_bundle_id !=
@@ -101,7 +111,7 @@ class RetainedCollisionWorldProjector final {
         planning_model.query().retained_bundle_id !=
             retained_bundle.retained_bundle_id()) {
       throw RetainedCollisionWorldProjectionError(
-          "retained collision projector crosses bundle identity");
+          "retained_bundle.retained_bundle_id", core::ProblemKind::mismatch);
     }
 
     RetainedCollisionModelMapInput input{
@@ -118,8 +128,8 @@ class RetainedCollisionWorldProjector final {
     for (const auto& role : model_map.model_collision_bodies()) {
       if (!role.owner_component_id.has_value()) {
         throw RetainedCollisionWorldProjectionError(
-            "passive-model collision geometry has no normative public body "
-            "namespace in the selected collision contract");
+            "model_collision_bodies." + IdText(role.collision_body_role_id) + ".owner_component_id",
+            core::ProblemKind::unsupported);
       }
       for (std::size_t index = 0U;
            index < role.compiled_link_names.size(); ++index) {
@@ -167,8 +177,8 @@ class RetainedCollisionWorldProjector final {
                 if (resolved.controllable_component_id !=
                     target.controllable_component_id) {
                   throw RetainedCollisionWorldProjectionError(
-                      "retained target frame is owned by a different "
-                      "component");
+                      "targets." + IdText(target.command_target_id) + ".frames.controllable_component_id",
+                      core::ProblemKind::mismatch);
                 }
                 collision::RetainedComponentModelFrameProjectionInput row{
                     resolved.controllable_component_id,
@@ -187,8 +197,8 @@ class RetainedCollisionWorldProjector final {
                      found->second.compiled_frame_name !=
                          row.compiled_frame_name)) {
                   throw RetainedCollisionWorldProjectionError(
-                      "retained targets disagree on one component/model/frame "
-                      "projection");
+                      "targets." + IdText(target.command_target_id) + ".frames." + IdText(row.frame_role_id),
+                      core::ProblemKind::mismatch);
                 }
                 target_input.frames.push_back(std::move(row));
               }
@@ -213,8 +223,9 @@ class RetainedCollisionWorldProjector final {
               });
           if (body == input.component_bodies.end()) {
             throw RetainedCollisionWorldProjectionError(
-                "retained target collision role is absent from the exact "
-                "component collision inventory");
+                "targets." + IdText(target.command_target_id) + ".collision_bodies." +
+                    IdText(target_collision.collision_body_role_id),
+                core::ProblemKind::unknown_reference);
           }
           target_input.bodies.push_back(*body);
         }
@@ -229,11 +240,16 @@ class RetainedCollisionWorldProjector final {
     return create(std::move(shared_model), std::move(input));
   }
 
+  /// `occupancy_map`, when given, joins the world as the cell's occupancy-map
+  /// body (OD-649), beside the logical scene's objects, and becomes the
+  /// world's `occupancy_map_source`.
   [[nodiscard]] core::Result<core::CollisionWorldSnapshot> project(
       const core::LogicalSceneSnapshotDTO& logical_scene,
       std::uint64_t collision_world_revision_id,
       std::int64_t emitted_at_ns,
-      std::string publisher_id) const;
+      std::string publisher_id,
+      const std::optional<core::OccupancyMapDeclaration>& occupancy_map =
+          std::nullopt) const;
 
   /// Resolve configured policy plus carried-object touch-role allowances to
   /// exact public collision-body pairs for the same immutable scene.

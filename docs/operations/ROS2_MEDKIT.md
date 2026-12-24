@@ -1,63 +1,126 @@
 # ros2_medkit
 
-> **Status:** nothing runnable. ManyForge does not report faults to
-> [ros2_medkit](https://github.com/selfpatch/ros2_medkit) today. Both
-> effectful entrypoints, `python3 -m manyforge_medkit_adapter.adapter` and
-> `python3 -m manyforge_ros.diagnostics_bridge`, exit 78
-> (`runtime_unavailable`) before they parse arguments or touch
-> the network or ROS. No ManyForge image includes ros2_medkit.
+ManyForge can run [ros2_medkit](https://github.com/selfpatch/ros2_medkit)
+(0.7.2) beside the cell in one optional container. The container holds
+medkit's gateway and fault manager and ManyForge's bridge,
+`manyforge_medkit_adapter`. The bridge sits outside ManyForge's core and
+execution path. It reads ManyForge's state and never commands the cell:
+clearing a fault in medkit changes nothing in ManyForge.
 
-ManyForge core stays medkit-free. Only `manyforge_medkit_adapter` may depend
-on medkit, one-way.
+## Build
 
-## What is in the tree
-
-| Part | Today |
-| --- | --- |
-| `manyforge_medkit_adapter.forwarder` | Pure reducer, tested hermetically: one FAILED report per fault occurrence, then a PASSED stream on clear (`healing_passes`, default 5), severity mapping, bounded state. Its `FaultReport` fields match `ros2_medkit_msgs/srv/ReportFault` (`fault_code`, `event_type`, `severity`, `description`, `source_id`). |
-| `manyforge_ros.diagnostics_bridge` | Pure mapping from ManyForge faults to `diagnostic_msgs` statuses plus an OK heartbeat. Its process entrypoint exits 78. |
-| `manyforge_behavior.fault_taxonomy` | Fault classes and their external codes `MANYFORGE_<REASON_CODE>` (UPPER_SNAKE, ≤64 characters). Severities INFO/WARN/ERROR/CRITICAL map to medkit 0–3. |
-| `GET /api/debug/export/ros2-medkit` | A ManyForge-native trace export (schema `manyforge.ros2_medkit_trace.v2`). No medkit tool reads it; medkit has no trace import. |
-
-## Running ros2_medkit next to ManyForge
-
-ros2_medkit 0.7.0 is released as apt binaries for ROS 2 Lyrical, the distro of
-the ManyForge ROS lanes, so it installs from the ROS apt repository; no
-source build is needed. Run medkit in a ROS container, never on the host.
-
-Fault manager:
+The image is the released `ros2_medkit-lyrical:0.7.2` image plus the bridge
+and its configuration. Nothing of medkit is compiled or changed.
 
 ```bash
-ros2 run ros2_medkit_fault_manager fault_manager_node --ros-args \
-  -p database_path:=/tmp/medkit_faults.db \
-  -p healing_enabled:=true
+docker compose --profile medkit build medkit
 ```
 
-- Set `database_path` to a writable location. The default,
-  `/var/lib/ros2_medkit/faults.db`, fails for non-root users. The database
-  and any rosbag snapshots grow on disk, so bound them.
-- Set `healing_enabled:=true`. The default is `false`, and then a PASSED
-  stream never heals a confirmed fault.
-- Check: `ros2 service list | grep fault_manager` shows `report_fault`,
-  `list_faults` and `clear_fault`.
-- Build the adapter against the same `ros2_medkit_msgs` as the running fault
-  manager. The service hash changed after medkit 0.4.0.
+## Start and stop
 
-> **Gateway security warning.** `ros2_medkit_gateway` has authentication
-> **off** by default. With runtime discovery it exposes every ROS service,
-> action and parameter it finds as REST operations and configurations,
-> including trajectory, controller-manager and robot-driver services. A
-> client of the gateway can then move or reconfigure the robot outside
-> ManyForge's Stop, attribution and Apply checks. If you run the gateway,
-> bind it to `127.0.0.1` or enable authentication with viewer-only clients.
+Start ManyForge first, then:
+
+```bash
+docker compose --profile medkit up -d medkit
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `MANYFORGE_URL` | `http://127.0.0.1:9000` | ManyForge's address (the development workbench serves on `http://127.0.0.1:9020`) |
+| `MANYFORGE_DEV_RUNTIME_STATE_ROOT` | `./.manyforge-dev/runtime/manyforge-development-workbench` | ManyForge's runtime state root. Compose mounts only `current/ros-discovery` read-only. For `./manyforge run` the root is `<kit>/.manyforge/runtime/manyforge`. |
+| `MANYFORGE_MEDKIT_GATEWAY_HOST` | `127.0.0.1` | The gateway's bind address |
+| `MANYFORGE_MEDKIT_GATEWAY_PORT` | `8080` | The gateway's port |
+| `MANYFORGE_MEDKIT_IMAGE` | `manyforge-medkit` | The built image's name |
+
+`docker compose --profile medkit down` stops it. After ManyForge starts a new
+session, run `docker compose --profile medkit up -d --force-recreate medkit`
+to bind the new session's discovery directory.
+
+The container runs as `medkit` with UID 1000. The workbench runs under
+the launching user’s UID. For this sidecar, launch the workbench as UID 1000
+so the owner-only discovery files are readable through the read-only mount.
+The sidecar joins the cell’s ROS graph with the session's client settings in
+`environment.json` (the site settings' `ros` middleware, domain and
+discovery). Start ManyForge before starting medkit. Manual discovery variables are not passed
+to medkit. With manual discovery, medkit exits with status 78 and reports
+`medkit_manual_discovery_unsupported`. The main session can still use manual discovery.
+
+## What medkit shows
+
+| medkit | ManyForge |
+| --- | --- |
+| Area | The cell |
+| Component | Each component of the applied cell, plus `_manyforge` (ManyForge itself) |
+| App | Each ManyForge process (the Manager's runtime units), located on `_manyforge` |
+| Fault | Each component fault and each active alarm |
+
+The entities come from the applied cell. When an Apply completes, the bridge
+writes the gateway's manifest file (`/var/lib/manyforge-medkit/manifest.yaml`
+in the container). The gateway reads that file only when it starts, so when
+the content changed the bridge starts the gateway again. The gateway's
+clients are disconnected for that moment and connect again; an entity the
+cell no longer has then answers as unknown. An Apply that leaves the entities
+unchanged does not touch the gateway. The fault manager keeps running, so
+the new start does not touch faults: a fault of a removed component stays in medkit's
+fault list until it is cleared. Entity ids are ManyForge's
+ids; an id that medkit cannot use (it contains `.`) is written as `_` plus
+the hexadecimal of its bytes.
+
+### Faults
+
+| ManyForge | medkit fault |
+| --- | --- |
+| A component fault | Code `manyforge.<component>.<error code>`, severity CRITICAL, reported under the component |
+| An active alarm | Code `manyforge.<entity>.<alarm definition>`, severity from the alarm's priority (critical → CRITICAL, high → ERROR, medium → WARN, low → INFO), reported under its component, or under `_manyforge` for cell-wide and operation alarms (the latter add the alarm's condition id to the code) |
+
+A raised condition is reported FAILED and a cleared one PASSED. medkit
+confirms on the first FAILED and heals on the first PASSED. The description
+is the catalog text plus the History record (`[History: <activation id>]`),
+which finds the record in ManyForge's History search. The component-fault
+alarm is not reported separately: it is the History record of the component
+fault.
+
+When the bridge connects, it reconciles: it reports every active condition
+again, and reports PASSED for each open `manyforge.` fault in medkit that is
+no longer active.
+
+### Topics
+
+The bridge publishes canonical JSON in `std_msgs/msg/String`, each frame
+carrying its `schema_version`:
+
+| Topic | Schema | Published |
+| --- | --- | --- |
+| `/manyforge/cell/configuration` | `manyforge.medkit_cell_configuration.v1` | at Apply, latched |
+| `/manyforge/components/<id>/configuration` | `manyforge.medkit_component_configuration.v1` | at Apply, latched |
+| `/manyforge/processes/<id>/configuration` | `manyforge.medkit_process_configuration.v1` | at Apply, latched |
+| `/manyforge/cell/state` | `manyforge.medkit_cell_state.v1` (cell latch and run readiness) | on change, while subscribed |
+| `/manyforge/components/<id>/state` | `manyforge.medkit_component_state.v1` | on change, while subscribed |
+| `/manyforge/processes/<id>/state` | `manyforge.medkit_process_state.v1` | on change, while subscribed |
+
+Latched topics are transient local: a late subscriber receives the latest
+configuration. A state topic without a subscriber builds no frame; a new
+subscriber receives the entity's state at the next change in the cell.
+
+## Security
+
+The gateway binds `127.0.0.1` and refuses every write, operation and
+configuration: authentication is on for them and no client is configured.
+Reading needs no login. Out of the box the gateway exposes
+every ROS service and action it finds as an operation, including trajectory,
+controller-manager and robot-driver services; a client could otherwise move
+or reconfigure the robot outside ManyForge's Stop, attribution and Apply
+checks. Keep it bound to localhost unless the network is segmented.
+
+## Storage
+
+medkit's fault database, freeze frames and rosbag capture are medkit's own.
+ManyForge does not configure or bound them; see medkit's fault manager
+documentation.
 
 ## Tests
 
 | Layer | Command | Needs |
 | --- | --- | --- |
-| Hermetic (mapping, reducer) | `./scripts/test-ros.sh` in the ROS Lyrical container | nothing extra; the real-medkit test skips with a reason |
-| Real medkit lifecycle | `pytest manyforge_medkit_adapter/tests/test_medkit_integration.py` with ROS and medkit sourced | a running fault manager (above) |
-
-The integration test drives the reducer against a real fault manager:
-CRITICAL fault → FAILED → `CONFIRMED` → PASSED stream → the fault leaves
-`CONFIRMED`.
+| Hermetic (mapping, reconciliation, manifest, topics, stream, gateway process) | `pytest manyforge_medkit_adapter/tests/test_faults.py manyforge_medkit_adapter/tests/test_manifest_topics.py manyforge_medkit_adapter/tests/test_gateway.py` | pytest |
+| Real fault manager | `pytest manyforge_medkit_adapter/tests/test_medkit_integration.py` in the medkit container | a running fault manager with `/opt/manyforge/medkit/fault_manager.yaml` |

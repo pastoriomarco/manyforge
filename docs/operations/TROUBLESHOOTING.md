@@ -22,7 +22,11 @@ API, `http://127.0.0.1:9020`.
 | Tree runs but nothing moves | Motion groups still held (press **Run**), pending recovery offer, active alarm | See [`STACK_SETUP.md`](STACK_SETUP.md) §Troubleshooting |
 | Alarm remains after Isaac/provider returns | Condition returned but its activation still requires acknowledgement | Inspect `lifecycle_state` in `GET /api/execution/alarms`; acknowledge the returned activation |
 | Retry/Resume/Reset only works on the second press | Stale recovery offer or a lifecycle command still pending; this is not expected UX | Save cycle status, alarm snapshot, and execution history; see [§Alarm and recovery behavior](#alarm-and-recovery-behavior) |
-| Reset fails with **Program cycle needs recovery**, cause `program_run_cleanup_failed` | The ended run's resources could not be released (the message names the cause); the run stays finalizing and the cleanup is not retried by itself | Press Reset again: each Reset retries the cleanup once. If it keeps failing, save the logs and restart ManyForge |
+| Program node shows **Will stop exactly** or **Last blend was not possible** | The next move could not join the current path | Read the node's motion indicator tooltip and [Blend misses and Stop](#blend-misses-and-stop) |
+| Prepare or Recover waits at **Awaiting camera**, or **Observe parts** reports no fresh capture | The camera's colour or depth stream is absent or stale | See [Camera and perception](#camera-and-perception) |
+| Apply is slow, or `controller_manager` logs "Waiting for data on robot_description" | ROS discovery packets lost: host UDP buffers too small | `nstat -az UdpRcvbufErrors`; see [§Slow Apply](#slow-apply-waiting-for-robot_description) |
+| Apply reports `component_process_stop_failed` | ManyForge could not confirm the component's process stopped | Inspect the fault details and see [Component process failed to stop](#component-process-failed-to-stop) |
+| Reset fails with **Program cycle needs recovery**, cause `program_run_cleanup_failed` | The ended run's resources could not be released (the message names the cause); the Program cycle stays needing recovery and the cleanup is not retried by itself | Press Reset again: each Reset retries the cleanup once. If it keeps failing, save the logs and restart ManyForge |
 | Motion refused with `validation_collision` | Stale pose source, scene drift, or genuine collision | See [§Collision rejection](#collision-rejection) below |
 | Motion stopped with **Robot position feedback lost** (`runtime_monitor_observation_lost`) | The robot's measured joint states stopped arriving or became too old during motion, typically because the robot controller faulted or its connection dropped; nothing was detected in contact | Inspect the operation alarm in Runtime and its History entry; check the robot component's state and controller connection, then Recover the component |
 | Motion stopped with **Collision checks stopped** (`runtime_monitor_checks_stopped`) | The robot's collision checks did not run in time during motion, typically because the controller computer was overloaded; nothing was detected in contact, and the robot's position feedback was still arriving | Inspect the operation alarm in Runtime and its History entry; check the load on the controller computer (other programs, a model being served), then Recover |
@@ -32,12 +36,18 @@ API, `http://127.0.0.1:9020`.
 | Isaac robot shows **Simulation not playing**; the run holds with "Waiting for Run on <node>: Simulation not playing" | Simulation paused or stopped, or the workbench can't reach Isaac (DDS) | See [§Simulation not playing](#simulation-not-playing) below |
 | Isaac moves abort with `aborted_path_tolerance` ("State tolerances failed for joint …") although the plan is slow | Isaac runs slower than real time (overloaded host); the arm controller runs on wall-clock time | See [§Isaac slower than real time](#isaac-slower-than-real-time) |
 | Isaac arm stays not prepared or offline | Controller not active, DDS isolation | See [§Isaac controller discovery failing](#isaac-controller-discovery-failing) below |
+| Simulator unavailable ("The simulator doesn't answer") and no Isaac joint-state feedback, although Isaac Sim is running | Isaac's ROS 2 bridge did not start (Isaac log: `ROS2 Bridge startup failed`), or Isaac uses a different middleware or domain than the workbench | Start Isaac Sim with the [ROS environment](STACK_SETUP.md#isaac-sim-ros-environment), including `LD_LIBRARY_PATH` |
 | Real robot controller won't prepare; members show offline with `owner_unavailable` | Robot unreachable, wrong address key, site file not set | See [§Real robot does not connect](#real-robot-does-not-connect) below |
 | Robot controller e-stop with C2, before or after release | Normal: the controller keeps the error until it is cleared; it gates motion only | See [§Error left after an e-stop](#error-left-after-an-e-stop) below |
-| A component process dies with SIGSEGV (exit code -11) or aborts (exit code -6) while it is being stopped | Known Fast DDS 3.6.2 / rclcpp 32.0.x shutdown bugs; harmless to motion | See [§Component process crashes on shutdown](#component-process-crashes-on-shutdown) below |
-| Everything (components, Manager, Program state) goes stale for seconds at once on a Jetson | NVMe SSD lost an I/O completion (kernel waits 30 s) | See [§Everything goes stale for seconds at a time](#everything-goes-stale-for-seconds-at-a-time-jetson-nvme-stalls) below |
+| The controller process aborts with exit code -6 during shutdown | A race in rclcpp 32.0.x | See [Component process crashes on shutdown](#component-process-crashes-on-shutdown) |
+| Everything (components, Manager, Program state) goes stale for seconds at once on a Jetson | The Orin lost an NVMe completion interrupt (kernel waits 30 s) | See [§Everything goes stale for seconds at a time](#everything-goes-stale-for-seconds-at-a-time-jetson-nvme-stalls) below |
 | Load, Apply or Revert refused with **Manager data too large to send** (`manager_status_section_oversized`); the Manager tile is offline with the same reason | The active cell's Manager data (cell graph, runtime units, Apply records) is larger than the Manager's status frame of 409,600 bytes, the limit a default host's socket allows. Such a cell cannot be loaded; the example cells use less than a quarter of it | Save the logs and report it with the Scenario |
+| A real robot faults with **Connection lost** now and then and recovers by itself | The robot's messages were late: another large transfer on the same network interface, or the network adapter reset itself (`journalctl -k` shows link messages at that time) | Give the robot its own network interface, and don't copy large files over the robot's interface while it is in use; then **Recover** the component |
 | An I/O device faults with **Every sender of this I/O device's inputs has gone** (`io_device_senders_gone`) | The process publishing its inputs (PLC bridge, ROS I/O node) stopped or left the network | See [§I/O device senders gone](#io-device-senders-gone) below |
+| An I/O bank faults with **Device stopped reporting** (`fault_stream_stale`), or with the reason `cycle_stopped` | The bank's state stopped arriving (bridge or PLC down, DDS), or arrives with a frozen `cycle` (the PLC program stopped) | See [§I/O bank stream stale](#io-bank-stream-stale) below |
+| Output writes fail with `io_output_not_applied`, and `io_anomaly.<id>.wrong_io_seq_number` grows | Commands lost or reordered between ManyForge and the PLC; the PLC rejected the numbers that followed | See [§I/O commands rejected](#io-commands-rejected) below |
+| Outputs keep reading back another value (`output_externally_set`, `io_output_externally_set`) | The site's logic, an interlock or another client sets the output after ManyForge's write | See [§Outputs changed outside ManyForge](#outputs-changed-outside-manyforge) below |
+| An output write ends unknown (`io_output_acceptance_unknown`) | The device's stream went stale, it restarted, its link was lost, or (xArm) the controller did not answer: whether the write took effect can't be known; it is never resent | Check the output's read-back before relying on it; fix the stream or link as for a stale stream |
 | Composer scene mesh shows `missing` / `parse_failed` / `outside_allowed_roots` | Path resolution mismatch / malformed OBJ / allowlist | See [`ISAAC_SCENE_AUTHORING.md`](ISAAC_SCENE_AUTHORING.md) §Troubleshooting table |
 
 ## Detailed flows
@@ -71,7 +81,73 @@ capture both request responses plus the three surfaces above.
 `acknowledge_and_continue` is a non-moving action that leaves the cycle held,
 so a separate later Run/Resume press is required to plan and move.
 
+For an eligible clean collision Stop, the Program runtime can show an automatic
+retry with the failed attempt, cause and attempt count. The configured
+`automatic_retries` and `automatic_retry_delay_s` govern those attempts.
+After the budget is spent, follow the run's current recovery offer. A fault
+or uncertain Stop requires the recovery indicated by the runtime. Check
+[Collision rules](../authoring/COLLISION_RULES.md) before changing an
+authoring setting.
+
+### Blend misses and Stop
+
+The node's tooltip names the reason for an exact stop or a missed blend,
+such as a joined path in collision, a late speed change, a controller
+refusal or no following motion to blend into. For a joined path that could
+not be made, it and the History record name the failing check (TCP speed,
+distance from the line or rotation from it), the part of the path (before
+the corner, the corner, after it) and the measured and allowed values. The current move can end at its exact target and the Program can
+plan the following move normally. Use the actual motion state before
+releasing or restarting motion. If Apply reports
+`blend_stop_setup_incompatible`, check the configured Stop profiles and
+the node's blend zone. A literal zero requests an exact stop at that node.
+If it reports `blend_scheduled_replacement_unavailable`, the configured
+execution lane cannot schedule the replacement motion. See
+[Stop profiles](STOP_PROFILES.md).
+
+### Camera and perception
+
+- **Awaiting camera** during Prepare or Recover. Check the camera selected
+  by perception, the colour and depth streams, and the camera info. Stop
+  ends the pending wait.
+- **No fresh capture** during Observe parts (`NO_FRESH_CAPTURE`, provider
+  reason 5). Check that frames are still arriving with current timestamps.
+  The perception component stays available. Restore the stream, then retry
+  the observation using the Program's offered recovery.
+- **Pose not in cell frame** (`pose_not_in_cell_frame`). Check the
+  configured camera optical frame and its transform to the cell at the
+  capture timestamp.
+- **Invalid perception configuration**, **provider exited**, or
+  **provider not answering**. Check the component fault and provider output
+  for the configuration or process failure. Correct the cause and use
+  **Recover** to restart the provider.
+- **Hand-eye unavailable**. Check the camera's session state. If launcher
+  output reports that the calibration image was unavailable, check the
+  host's Docker and registry access and restart normally to provision it.
+  Use **End hand-eye calibration** to cancel a start still waiting for the
+  service.
+
+See [Bin picking](../authoring/BIN_PICKING.md) for configuration and
+[Guided hand-eye calibration](MANYFORGE_OPERATOR_RUNBOOK.md#guided-hand-eye-calibration)
+for the operator workflow.
+
+### Component process failed to stop
+
+`component_process_stop_failed` stays latched on the component. Read its
+fault details and correct the cause before choosing **Recover**, which
+retries the stop of the retained process. If this happened during Apply,
+the installed configuration remains in place. Components already retired
+may show **Not prepared**. Check those states before retrying Apply or
+running a Program.
+
 ### Collision rejection
+
+ManyForge prepares collision meshes before publishing an updated collision
+world. If you see `projection_state_uncertain` with reason
+`native_projection_collision_world_build_failed`, inspect the underlying
+cause for the affected mesh. Check its path, format and availability to
+the workbench before retrying Apply.
+
 
 **Symptom**: a motion is refused with the typed code `validation_collision`.
 The same code also covers cancellation or an inconclusive fail-closed query;
@@ -211,20 +287,56 @@ sources ROS):
 
 ```bash
 W=manyforge-development-workbench   # ./manyforge run: W=manyforge
-docker exec $W docker-entrypoint.ros-jazzy-full.sh ros2 topic list
-docker exec $W docker-entrypoint.ros-jazzy-full.sh ros2 control list_controllers
-docker exec $W docker-entrypoint.ros-jazzy-full.sh ros2 action list
+# The cell's own ROS settings of this session (middleware, domain, discovery):
+ros() { docker exec $W docker-entrypoint.ros-jazzy-full.sh bash -c \
+  '. /tmp/manyforge-state/current/ros-discovery/cell.env.sh && exec "$@"' ros "$@"; }
+ros ros2 topic list
+ros ros2 node list | grep controller_manager
+ros ros2 control list_controllers -c /manyforge/<component>/controller_manager_g<N>
+ros ros2 action list
 ```
+
+Each start of a component's controller launch (an Apply that starts or
+restarts it, a driver restart) runs its controller manager under a name of its
+own, `/manyforge/<component>/controller_manager_g<N>`, N counting the
+component's starts since the execution host started. The current name is in
+the execution host's log: `manyforge_controller_launch_start ...
+controller_manager=...`. A manager that ended abruptly can still be listed by
+`ros2 node list` for a while (until its DDS lease expires); the highest N is
+the running one.
 
 **Common causes**:
 
-- DDS discovery isolation: a different `ROS_DOMAIN_ID`, RMW or DDS profile in
-  Isaac Sim and in the shell that ran `./scripts/compose-dev.sh start`, or
-  `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` without `ROS_STATIC_PEERS` naming
-  the Isaac host.
+- ROS discovery isolation: a different middleware or domain in Isaac Sim and
+  in the cell (start-up line `ROS: ...`, `status`, **ROS network** in the
+  run information **i** next to **Reset**), or the
+  cell's `ros.discovery` is `this_host` (or `listed_hosts` without the Isaac
+  host, or without its peer kit sourced there) while Isaac runs on another
+  host
+  ([ROS middleware and discovery](DEVELOPMENT_WORKBENCH.md#ros-and-dds)).
 - The Isaac scene does not publish the joint-state topic named in the
   Deployment (for the UR10e example, `/isaac_joint_states`), or its ROS 2
   bridge is not enabled.
+
+### Slow Apply: "Waiting for data on robot_description"
+
+**Symptom**: now and then an Apply takes about a second longer, and the
+component's `controller_manager` log says `Waiting for data on robot_description`
+although the description is published.
+
+**Likely cause** (consistent with the evidence, not proven): with Fast DDS, a
+starting component's discovery burst overflows the host's UDP receive buffer
+(Linux default `net.core.rmem_max` 212992); the lost endpoint-discovery sample
+is re-sent on Fast DDS's 1 s heartbeat, which fits a wait of about 1.1 s. The
+start-up `ROS:` line notes "Host UDP buffers are small".
+
+**Check**: `nstat -az UdpRcvbufErrors` on the host, before and after a few Applies;
+a count that grows while components start fits it (it counts the whole host). `sysctl net.core.rmem_max net.core.wmem_max` shows
+the limits.
+
+**Fix**: raise the limits on the host
+([Host UDP buffers](DEVELOPMENT_WORKBENCH.md#host-udp-buffers)), then `stop` and
+`start` the cell.
 
 ### Site file errors
 
@@ -237,12 +349,13 @@ docker exec $W docker-entrypoint.ros-jazzy-full.sh ros2 action list
 | `Development site settings must be an absolute path` | Export the absolute host path, e.g. `export MANYFORGE_DEV_SITE_SETTINGS=$HOME/manyforge.site.json`. |
 | `Development site settings file is unavailable: <path>` | The file doesn't exist at that path on the host. |
 | `project_folder_invalid: site settings file must be JSON: …` | Fix the JSON syntax. |
-| `project_folder_invalid: site settings schema must be manyforge.site.v2` | Add `"schema": "manyforge.site.v2"`. |
+| `project_folder_invalid: site settings schema must be manyforge.site.v4, v3, v2 or v1` | Add `"schema": "manyforge.site.v4"`. |
 | `project_folder_invalid: site settings <member> needs schema manyforge.site.v2: …` | A `manyforge.site.v1` file has a disk limit or `core_dumps`: change the first line's schema to `manyforge.site.v2`. |
 | `project_folder_invalid: site settings <member> must be an integer from … to …` | Fix the disk limit; see [Site settings](DEVELOPMENT_WORKBENCH.md#site-settings). |
-| `project_folder_invalid: site settings has unknown fields: …` | Only `schema`, `device_addresses`, `project_folders`, `disk_max_percent`, `disk_always_free_bytes`, `disk_machine_minimum_bytes` and `core_dumps` are accepted. |
+| `project_folder_invalid: site settings has unknown fields: …` | Only `schema`, `device_addresses`, `project_folders`, `disk_always_free_bytes`, `disk_machine_minimum_bytes`, `core_dumps`, `client_origins` and `ros` are accepted. A former `ros_discovery` section becomes `"ros": {"discovery": "listed_hosts", "hosts": [...], "interface": "..."}` in a `manyforge.site.v4` file. |
+| `{"code":"site_settings_ros_discovery_invalid", … "path":"ros.<member>" …}` | The `ros` section is wrong at that member, a listed host does not resolve, or the interface has no address for it; see [ROS middleware and discovery](DEVELOPMENT_WORKBENCH.md#ros-and-dds). |
 | `project_folder_invalid: site settings core_dumps must be an object with exactly enabled (true or false) and max_bytes` / `… core_dumps.max_bytes must be an integer from 1 to …` | Write `"core_dumps": {"enabled": true, "max_bytes": 1073741824}` (or `"enabled": false`); see [Site settings](DEVELOPMENT_WORKBENCH.md#site-settings). |
-| `<variable> is no longer read: set <member> in the site settings file …` | Unset `MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT` / `MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES`; put the value in the named site settings member. |
+| `<variable> is no longer read: set <member> in the site settings file …` | Unset `MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES`; put the value in the named site settings member. |
 | `project_folder_invalid: project folder must be an existing absolute directory: …` | Create the folder, fix the path, or remove it from `project_folders`. |
 | `project_folder_invalid: project_folders repeats …` / `unsupported project folder …` | List each folder once; paths can't contain `:` and folder names can't contain `,`. |
 
@@ -279,15 +392,16 @@ blocks Execute. Robot and tool health still follows their own reported states.
 1. Press Play in Isaac Sim, or let the Program play it with a **Set simulation
    state** node (`play`) before its first motion. The reason clears when the
    samples are fresh again; then press **Run** to continue the held node.
-1. If the simulation is playing and the reason stays, check DDS: the same
-   `ROS_DOMAIN_ID` on both machines, and `ROS_AUTOMATIC_DISCOVERY_RANGE` unset
-   or `SUBNET` (or `LOCALHOST` with `ROS_STATIC_PEERS` listing the Isaac host)
-   in the shell that ran `start`. A running workbench keeps the values it was
-   started with: `stop`, export, `start`.
+1. If the simulation is playing and the reason stays, check ROS: the same
+   middleware and domain on both machines, and the cell's `ros.discovery`
+   reaching the Isaac host (`listed_hosts` with it, then its peer kit sourced
+   in Isaac's shell, or `ros_default`). A running workbench keeps its settings:
+   `stop`, edit the site file, `start`.
 1. Check that the topics arrive in the container:
 
    ```bash
-   docker exec manyforge-development-workbench docker-entrypoint.ros-jazzy-full.sh ros2 topic list
+   docker exec manyforge-development-workbench docker-entrypoint.ros-jazzy-full.sh bash -c \
+     '. /tmp/manyforge-state/current/ros-discovery/cell.env.sh && ros2 topic list'
    ```
 
 ### Real robot does not connect
@@ -324,29 +438,16 @@ by Recover: power-cycle the robot.
 
 ### Component process crashes on shutdown
 
-**Symptom**: a component process (an execution host, driver or ROS node)
-dies with SIGSEGV, exit code -11, while it is being stopped, for example at
-Close or Load. The backtrace ends in `~TypeLookupManager` and
-`pthread_mutex_lock`.
-
-**Cause**: a known Fast DDS 3.6.2 bug
-([eProsima/Fast-DDS #6599](https://github.com/eProsima/Fast-DDS/issues/6599)).
-A participant being destroyed can crash when another process asks it for
-type information at that moment. It has not been seen on a live cell.
-
-**Effect**: harmless to motion: the process was already being stopped.
-
-**Steps**: none. The fix comes with an upstream Fast DDS release; ManyForge
-updates Fast DDS when it ships.
-
-A second, similar case: a controller process (`ros2_control_node`) aborts with
-exit code -6 and `ExecutorNotifyWaitable::is_ready: Internal error, got index
-out of range` right after "Shutting down the controller manager". This is a
-race in rclcpp 32.0.x shutdown, fixed upstream in rclcpp 33.1.0
-([ros2/rclcpp #3174](https://github.com/ros2/rclcpp/pull/3174)). It only
-happens while the process is being stopped (about 1 in 50 teardowns), and
-ManyForge records no fault for it. ManyForge takes the fix with the next rclcpp
-update.
+`ros2_control_node` can abort with exit code -6 immediately after
+"Shutting down the controller manager". The message
+`ExecutorNotifyWaitable::is_ready: Internal error, got index out of range`
+identifies a race in rclcpp 32.0.x during shutdown. ManyForge records no
+fault for this shutdown error. The upstream fix is in rclcpp 33.1.0
+([ros2/rclcpp #3174](https://github.com/ros2/rclcpp/pull/3174)). The next
+start of the component's launch is not affected: its controller manager has
+a name of its own (`controller_manager_g<N>`), so the crashed one, which can
+stay on the ROS graph until its DDS lease expires, never receives its
+requests.
 
 ### I/O device senders gone
 
@@ -367,31 +468,102 @@ as `fault_stream_stale`.)
    `ros2 topic info <input topic>` that a publisher is back.
 1. Recover the device in Components, then Enable.
 
+### I/O bank stream stale
+
+**Symptom**: an I/O bank (`ros_io_bank`) faults with **Device stopped
+reporting** (`fault_stream_stale`); motion stops. With the reason
+`cycle_stopped` the samples still arrive but their `cycle` no longer grows.
+
+**Cause**: ten state periods passed without a new sample: the bridge or the
+PLC stopped, or DDS between them and ManyForge broke. `cycle_stopped`: the
+PLC's state block runs but its program stopped counting `cycle`.
+
+**Steps**:
+
+1. Check the bridge and the PLC; `ros2 topic hz /<component_id>/io_bank/state`
+   should show the bank's rate.
+1. On a host shared with the bridge, run the bridge with
+   `FASTDDS_BUILTIN_TRANSPORTS=UDPv4` ([I/O banks](../authoring/IO_BANKS.md#example-a-siemens-plc-through-roxsie)).
+1. The fault ends when new samples arrive. Writes that were waiting ended
+   `unknown`; check the outputs before relying on them, then recover the
+   stopped motion as for any component fault.
+
+### I/O commands rejected
+
+**Symptom**: output writes of an I/O bank fail with `io_output_not_applied`;
+the key `io_anomaly.<component_id>.wrong_io_seq_number` grows and History
+shows `wrong_io_seq_number` records with the numbers expected and received.
+
+**Cause**: the PLC applies commands only in their numbered order. A command
+dropped or reordered on the way (the bridge keeps only the latest message, so
+two commands within one PLC cycle can lose one) makes the PLC reject the
+following ones until ManyForge sends the number it expects, which it does at
+once.
+
+**Steps**:
+
+1. Raise the bank's `send_period_factor` (fewer commands per PLC cycle), or
+   check the bridge's and the PLC's rates against `rate_hz`.
+1. Check the link between ManyForge, the bridge and the PLC (load, DDS).
+1. Where an occasional loss is acceptable, give the write nodes
+   `automatic_retries`; the resend is the identical command and is applied
+   once.
+
+### Outputs changed outside ManyForge
+
+**Symptom**: `io_anomaly.<component_id>.output_externally_set` grows; writes
+with the reaction `fail_node` fail with `io_output_externally_set`.
+
+**Cause**: after the device applied ManyForge's write, the output's read-back
+showed another value: the site's logic, an interlock, a manual mode or another
+client drove it. ManyForge reports what the device reads back and never
+overrides it.
+
+**Steps**:
+
+1. Find what else drives the output (the PLC program, an HMI, another ROS
+   client). On a PLC, the site's logic should drive the physical output from
+   ManyForge's image and refuse an output it won't drive instead of holding
+   it off ([I/O banks](../authoring/IO_BANKS.md#what-manyforge-expects-of-the-device)).
+1. Choose the reaction: `record`, `alarm` or `fail_node`
+   ([I/O in ManyForge](../reference/IO_ARCHITECTURE.md#reactions)).
+
 ### Everything goes stale for seconds at a time (Jetson NVMe stalls)
 
-**Symptom**: on a Jetson host (seen on an Orin with an NVMe SSD), every
-component, the Manager and the Program state go stale together for several
+**Symptom**: on a Jetson host (seen on an Orin with an NVMe SSD),
+components, the Manager and the Program state can go stale for several
 seconds up to about 30 s; New or Load may be refused meanwhile
 (`manager_projection_unavailable`). The host's kernel log shows
 `nvme nvme0: I/O tag … timeout, completion polled`.
 
-**Cause**: the SSD lost an I/O completion and the kernel waits for its 30 s
-I/O timeout. Every process waiting on that disk stalls, including the ManyForge
+**Cause**: most likely a fault in how the Orin's PCIe controller delivers
+interrupts, seen with SSDs of several makes; it is not a ManyForge fault. The
+drive finishes the I/O, its completion interrupt is lost, and the kernel only
+looks again after its 30 s I/O timeout. Every process waiting on that disk stalls, including the ManyForge
 Manager, which writes its status files with a sync every 500 ms. A move already
 sent to the controller keeps executing; ManyForge's supervision may be delayed
-while it waits on the disk (being reviewed). The execution host's actions and
+while it waits on the disk. The execution host's actions and
 Stops never wait for its operation journal; during a stall its rows, and
 History, appear late. A stall long enough to fill the journal's queue drops
-records: the alarm "Operation records are being lost" shows, History and the
-previous-session report have gaps, and motion is not affected. The alarm
-clears by itself when the journal writes again.
+records: the alarm "Operation records are being lost" shows, and History and
+the previous-session report have gaps. The alarm
+clears by itself when the journal writes again. History's own queue fills the same way: a cell
+that records steadily (for example about 90 records/s) fills it in about
+11 s, and ManyForge then halts operation because the disk is not taking
+records (`historian_queue_overflow`).
 
 **Steps**:
 
-1. Disable NVMe power saving: add `nvme_core.default_ps_max_latency_us=0` to the
-   kernel command line (Jetson: `/boot/extlinux/extlinux.conf`, `APPEND` line)
-   and reboot; check with `cat /sys/module/nvme_core/parameters/default_ps_max_latency_us`.
-1. If it still happens, update the SSD firmware or use another drive.
+1. Confirm it: `journalctl -k | grep nvme` shows the `completion polled` lines
+   at the times of the stalls, and in `/proc/interrupts` every `nvme0q…` row
+   counts on CPU 0 only.
+1. Keep JetPack current: NVIDIA has acknowledged the fault for JetPack 7.2 on
+   Orin and is working on it
+   ([NVIDIA forum](https://forums.developer.nvidia.com/t/nvme-timeout-completion-polled/380388)).
+   Users there report that a kernel patch that routes these interrupts another
+   way (GICv2m) ends the stalls; NVIDIA has not released it.
+1. Don't expect a cure from the drive's power saving
+   (`nvme_core.default_ps_max_latency_us=0`): stalls continued without it.
 1. Until fixed, don't run a real robot on that host.
 
 ### Lite6 trocar FoundationPose stream is unstable or missing
@@ -399,23 +571,21 @@ clears by itself when the journal writes again.
 Use [`ISAAC_LITE6_TROCAR_FOUNDATIONPOSE.md`](ISAAC_LITE6_TROCAR_FOUNDATIONPOSE.md)
 as the primary runbook. The short diagnostic order is:
 
-1. Confirm the DDS environment is set in all three contexts: Isaac Sim host,
-   Isaac ROS container, and the shell that runs `./scripts/compose-dev.sh start`.
+1. Confirm each participant's ROS settings: the ManyForge start-up line (or
+   `status`) shows the intended discovery (plain ROS by default, or
+   `listed hosts <isaac-sim-ip> on <interface>` for a restricted cell), not
+   `manual` (no ROS variables in the shell that starts it). For a restricted
+   cell, the Isaac Sim shell sourced the cell's current peer kit and the
+   Isaac ROS container sourced
+   `config/ros/isaac_lite6_trocar_foundationpose.env.sh`. In the Isaac Sim
+   shell and the container:
 
    ```bash
-   echo "$ROS_DOMAIN_ID"
-   echo "$RMW_IMPLEMENTATION"
-   echo "$ROS_AUTOMATIC_DISCOVERY_RANGE"
-   echo "$ROS_STATIC_PEERS"
+   echo "$ROS_DOMAIN_ID $RMW_IMPLEMENTATION $ROS_AUTOMATIC_DISCOVERY_RANGE"
+   echo "${ROS_STATIC_PEERS-} ${FASTDDS_DEFAULT_PROFILES_FILE-}"
    ```
 
-   If any value is empty or different from the runbook baseline, source the
-   profile before launching that participant:
-
-   ```bash
-   MANYFORGE_ROOT="${MANYFORGE_ROOT:-${HOME}/workspaces/dev_ws/src/manyforge}"
-   source "${MANYFORGE_ROOT}/config/ros/isaac_lite6_trocar_foundationpose.env.sh"
-   ```
+   The domain and middleware must be the cell's everywhere.
 
 1. Check low-payload graph info before subscribing to raw image topics:
 

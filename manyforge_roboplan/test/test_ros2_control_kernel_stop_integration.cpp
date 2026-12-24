@@ -13,6 +13,7 @@
 // Prepare/Dispatch. The Kernel's Stop-stage port is the real participant (its
 // Core Stop-stage helper), observed through a forwarding recorder.
 #include "held_program_run.hpp"
+#include "resolved_stop_base_plan_fixture.hpp"
 #include "ros2_control_fake_controller.hpp"
 
 #include <gtest/gtest.h>
@@ -41,10 +42,8 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <future>
-#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -165,7 +164,7 @@ private:
           core::RuntimeEpoch("runtime-epoch.1")}}};
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
   if (!sealed.ok()) {
-    throw std::logic_error(sealed.error().message);
+    throw core::TypedError(sealed.error());
   }
   return std::move(sealed.value());
 }
@@ -226,7 +225,7 @@ template <typename Predicate>
           path.provider_runtime_unit_id, path.provider_runtime_epoch}};
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
   if (!sealed.ok()) {
-    throw std::logic_error(sealed.error().message);
+    throw core::TypedError(sealed.error());
   }
   return std::move(sealed.value());
 }
@@ -293,32 +292,19 @@ ExpectedDomain(const core::RuntimeParticipantBinding &binding) {
   auto domain =
       core::verify_controller_lifecycle_expected_domain(std::move(expected));
   if (!domain.ok()) {
-    throw std::logic_error(domain.error().message);
+    throw core::TypedError(domain.error());
   }
   return std::move(domain.value());
 }
 
-// The codec golden plan rebound to this binding. Its nominal stage becomes
+// The reference base plan rebound to this binding. Its nominal stage becomes
 // the exact controller-goal cancel the ros2_control Stop port realizes
 // (FollowJointTrajectory cancel + goal-terminal evidence); the retained
 // software-hard stage remains the escalation floor.
 [[nodiscard]] core::RuntimeParticipantStopReadiness
 StopReadiness(const core::RuntimeParticipantBinding &binding,
               const core::ControllerLifecycleExpectedDomain &domain) {
-  const auto golden =
-      std::filesystem::path(MANYFORGE_CORE_TEST_GOLDEN_DIR) /
-      "resolved_stop_base_plan.v1.json";
-  std::ifstream stream(golden);
-  std::string bytes{std::istreambuf_iterator<char>(stream),
-                    std::istreambuf_iterator<char>()};
-  if (bytes.ends_with('\n')) {
-    bytes.pop_back();
-  }
-  auto decoded = core::DecodeResolvedStopBasePlan(bytes);
-  if (!decoded.ok()) {
-    throw std::logic_error(decoded.error().message);
-  }
-  auto plan = std::move(decoded.value());
+  auto plan = core::stop_base_plan_fixture::GoldenResolvedStopBasePlan();
   const auto &value = binding.value();
   const auto &path = *value.control_path;
   plan.retained_bundle_id = value.retained_bundle_id;
@@ -397,14 +383,14 @@ StopReadiness(const core::RuntimeParticipantBinding &binding,
 
   auto sealed = core::MakeResolvedStopBasePlan(std::move(plan));
   if (!sealed.ok()) {
-    throw std::logic_error(sealed.error().message);
+    throw core::TypedError(sealed.error());
   }
   auto readiness = core::verify_runtime_participant_stop_readiness(
       {value.controllable_component_id, core::ComponentLifecycleGeneration(1U),
        domain.value(), std::move(sealed.value())},
       binding, domain);
   if (!readiness.ok()) {
-    throw std::logic_error(readiness.error().message);
+    throw core::TypedError(readiness.error());
   }
   return std::move(readiness.value());
 }
@@ -466,9 +452,7 @@ public:
     if (backend_prepared.state !=
         core::PrepareParticipantResultStateDTO::kPrepared) {
       return core::Result<std::uint64_t>::Err(backend_prepared.error.value_or(
-          core::ErrorDTO{"ros2_control_prepare_rejected",
-                         "ros2_control backend rejected the prepared motion",
-                         {}}));
+          core::MakeError("ros2_control_prepare_rejected")));
     }
     {
       std::lock_guard lock(mutex_);
@@ -493,9 +477,7 @@ public:
     std::lock_guard lock(mutex_);
     if (!snapshot_.has_value() || snapshot_->execution_id != execution_id) {
       return core::Result<core::ResolvedPreparedMotionExecutionSnapshotDTO>::
-          Err({"prepared_motion_missing",
-               "ros2_control prepared motion is unavailable",
-               {{"reason", "prepared_motion_missing"}}});
+          Err(core::MakeError("prepared_motion_missing"));
     }
     return core::Result<core::ResolvedPreparedMotionExecutionSnapshotDTO>::Ok(
         *snapshot_);
@@ -512,10 +494,7 @@ public:
           !snapshot_->participant || snapshot_->execution_id != execution_id ||
           snapshot_->participant->prepared_contract_digest !=
               prepared_contract_digest) {
-        return core::Result<void>::Err(
-            {"prepared_motion_dispatch_mismatch",
-             "ros2_control prepared dispatch identity differs",
-             {{"reason", "prepared_dispatch_mismatch"}}});
+        return core::Result<void>::Err(core::MakeError("prepared_motion_dispatch_mismatch"));
       }
       participant = snapshot_->participant;
       goal_id = request_->execution_request.binding.controller_goal_id;
@@ -524,17 +503,12 @@ public:
     if (const auto invalid = core::prepared_execution_handle_field_error(
             handle, *participant, *goal_id);
         invalid.has_value()) {
-      return core::Result<void>::Err(
-          {"ros2_control_dispatch_rejected",
-           "ros2_control backend rejected the prepared dispatch",
-           {{"reason", std::string(*invalid)}}});
+      return core::Result<void>::Err(core::MakeError("ros2_control_dispatch_rejected"));
     }
     const auto dispatched = handle.get_snapshot();
     if (dispatched.state == core::ExecutionState::kFailed) {
       return core::Result<void>::Err(dispatched.error.value_or(
-          core::ErrorDTO{"ros2_control_dispatch_failed",
-                         "ros2_control prepared dispatch failed",
-                         {}}));
+          core::MakeError("ros2_control_dispatch_failed")));
     }
     {
       std::lock_guard lock(mutex_);
@@ -552,18 +526,11 @@ public:
   CancelPreparedMotion(std::uint64_t execution_id) override {
     std::lock_guard lock(mutex_);
     if (!snapshot_.has_value() || snapshot_->execution_id != execution_id) {
-      return core::Result<void>::Err(
-          {"prepared_motion_missing",
-           "ros2_control prepared motion is unavailable",
-           {{"reason", "prepared_motion_missing"}}});
+      return core::Result<void>::Err(core::MakeError("prepared_motion_missing"));
     }
     if (snapshot_->state ==
         core::ResolvedPreparedMotionExecutionStateDTO::kDispatched) {
-      return core::Result<void>::Err(
-          {std::string(core::to_string(
-               core::ErrorCode::kInvalidStateTransition)),
-           "ros2_control prepared motion already dispatched",
-           {{"reason", "prepared_motion_already_dispatched"}}});
+      return core::Result<void>::Err(core::MakeError(core::ErrorCode::kInvalidStateTransition));
     }
     snapshot_->state =
         core::ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch;
@@ -620,11 +587,9 @@ public:
         request.containment.outcome !=
             core::ParticipantStopStageOutcomeDTO::kSucceeded ||
         !expected_disposition || stage.stop_event_id != request.stop_event_id ||
-        stage.stage_index >= stage.participant_stop_plan.stage_commands.size()) {
+        stage.stage_index >= stage.participant_stop_plan->stage_commands.size()) {
       return core::Result<core::AddressedParticipantStopSettlementDTO>::Err(
-          {"addressed_motion_stop_execution_mismatch",
-           "ros2_control addressed Stop identity is stale",
-           {}});
+          core::MakeError("addressed_motion_stop_execution_mismatch"));
     }
     std::lock_guard lock(mutex_);
     ++settlements_;
@@ -640,7 +605,7 @@ public:
     recovery_.retry_admissible = true;
     recovery_.stop_event_id = request.stop_event_id.value();
     recovery_.stop_phase = std::string(core::to_string(core::StopPhase::kStopped));
-    recovery_.containing_stage_id = stage.participant_stop_plan.stage_commands[stage.stage_index]
+    recovery_.containing_stage_id = stage.participant_stop_plan->stage_commands[stage.stage_index]
                                         .resolved_stage.stop_escalation_stage_id.value();
     recovery_.backend_stop_confirmed = true;
     recovery_.allowed_actions = {core::RecoveryAction::kReplanFromStoppedState,
@@ -672,8 +637,7 @@ public:
   [[nodiscard]] core::GripperCommandResultDTO
   command_gripper(const core::GripperCommandRequestDTO &) override {
     return {false, 0U, 0U,
-            core::ErrorDTO{
-                "unsupported_capability", "test engine has no gripper", {}}};
+            core::MakeError(core::ErrorCode::kUnsupportedCapability)};
   }
   [[nodiscard]] core::Result<void> validate_gripper_command(
       const core::GripperCommandRequestDTO &) const override {
@@ -682,10 +646,6 @@ public:
   [[nodiscard]] core::GripperCommandStatusDTO
   get_gripper_status(const std::string &) const override {
     return {};
-  }
-  [[nodiscard]] core::Result<std::uint64_t>
-  stop_gripper(const std::string &, std::uint64_t, std::uint64_t) override {
-    return Unsupported<std::uint64_t>();
   }
   [[nodiscard]] core::Result<void>
   reset_gripper(const std::string &, std::uint64_t, std::uint64_t) override {
@@ -744,8 +704,7 @@ public:
 private:
   template <typename Value>
   [[nodiscard]] static core::Result<Value> Unsupported() {
-    return core::Result<Value>::Err(
-        {"unsupported_capability", "test engine path is unsupported", {}});
+    return core::Result<Value>::Err(core::MakeError(core::ErrorCode::kUnsupportedCapability));
   }
 
   void Deliver(const core::KernelEvent &event) {
@@ -771,9 +730,7 @@ private:
     const auto &control = *binding.control_path;
     if (!request.motion_interrupt_scopes.empty()) {
       return core::Result<core::PreparedOperationParticipantDTO>::Err(
-          {"motion_interrupt_policy_not_admitted",
-           "test prepared motion admits no interrupt scopes",
-           {}});
+          core::MakeError("motion_interrupt_policy_not_admitted"));
     }
     std::vector<CoordinatePositionDTO> positions;
     positions.reserve(binding.resources.size());
@@ -947,15 +904,11 @@ private:
         binding.runtime_unit_epochs,
         control.stop_evidence_policy_id,
         control.stop_evidence_policy_revision,
-        *authority.ordinary_stop_plan,
+        authority.ordinary_stop_plan,
         std::move(payload),
-        authority.fault_stop_plan
-            ? std::optional<
-                  PreparedParticipantStopPlanDTO>{*authority.fault_stop_plan}
-            : std::nullopt};
+        authority.fault_stop_plan};
     return MakePreparedOperationParticipant(
-        std::move(candidate), authority.binding, authority.stop_readiness,
-        authority.retained_default_stop_limits, authority.stop_node_category);
+        std::move(candidate), authority.binding, authority.stop_readiness);
   }
 
   [[nodiscard]] std::uint64_t current_execution_id() const noexcept {
@@ -1084,10 +1037,7 @@ WaitForCompleteStop(const core::ResourceAddressedExecutionKernel &kernel,
   if (!result.error.has_value()) {
     return "no diagnostic";
   }
-  const auto reason = result.error->details.find("reason");
-  return reason == result.error->details.end()
-             ? result.error->message
-             : reason->second + ": " + result.error->message;
+  return core::ErrorJson(*result.error);
 }
 
 void RemoveJournalFiles(const std::filesystem::path &path) {
@@ -1127,15 +1077,30 @@ AdapterConfig(const std::string &controller) {
   config.lane_facts.feedback_rate_hz = 100.0;
   config.lane_facts.state_rate_hz = 100.0;
   config.lane_facts.controller_update_rate_hz = 100.0;
+  config.change_signal = std::make_shared<core::GenerationWake>();
   return config;
 }
 
-/// Sleeps until the deadline or the next controller sample period.
-[[nodiscard]] core::StopStageWaiter SamplePeriodWaiter(const core::IClock &clock) {
-  return [&clock](const core::TimePoint deadline, const std::stop_token &) {
-    std::this_thread::sleep_for(std::chrono::nanoseconds(
-        std::clamp<core::Duration>(deadline - clock.now(), 0, 10'000'000)));
-  };
+/// The production arm wait (OD-507 P5): until a controller report after the
+/// generation the participant read, or the deadline; no period. A Stop
+/// stage's end raises the same wake.
+[[nodiscard]] core::StopStageWaiter ControllerReportWaiter(
+    const core::IClock &clock, std::shared_ptr<core::GenerationWake> reports) {
+  return core::StopStageWaiter{
+      [reports] { return reports->Generation(); },
+      [&clock, reports](const core::WakeGeneration seen, const core::TimePoint deadline,
+                        const std::stop_token &cancellation) {
+        if (deadline == core::kNoWaitDeadline) {
+          static_cast<void>(reports->WaitAfter(seen, cancellation));
+          return;
+        }
+        static_cast<void>(reports->WaitAfter(
+            seen,
+            std::chrono::steady_clock::now() +
+                std::chrono::nanoseconds(std::max<core::Duration>(deadline - clock.now(), 0)),
+            cancellation));
+      },
+      [reports] { reports->Notify(); }};
 }
 
 /// The participant binding's compiled names over the controller's names (the
@@ -1149,8 +1114,9 @@ public:
   }
   core::ExecutionPortCommandResultDTO Replace(
       const core::ControllerGoalId &active, const core::ControllerGoalId &next,
-      const core::TrajectoryDTO &trajectory, std::shared_ptr<core::ExecutionDispatchToken> token = {}) override {
-    return adapter_.Replace(active, next, Rename(trajectory), std::move(token));
+      const core::TrajectoryDTO &trajectory, core::ExecutionReplacementPurpose purpose,
+      std::shared_ptr<core::ExecutionDispatchToken> token = {}) override {
+    return adapter_.Replace(active, next, Rename(trajectory), purpose, std::move(token));
   }
   core::ExecutionPortCommandResultDTO Cancel(const core::ControllerGoalId &key, std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()) override {
     return adapter_.Cancel(key, deadline);
@@ -1205,7 +1171,9 @@ void RunStopDuringActiveRos2ControlMotion(const StopForm form) {
   auto resources = ros2_control_execution::Ros2TransportResources::create(
       "manyforge_kernel_ros2_control_stop_" + fake::unique_suffix(), "/", 3U, sink,
       "arm", clock);
-  Ros2ControlExecutionBackend adapter(resources, clock_owner, scheduler, AdapterConfig(controller));
+  auto adapter_config = AdapterConfig(controller);
+  const auto reports = adapter_config.change_signal;
+  Ros2ControlExecutionBackend adapter(resources, clock_owner, scheduler, std::move(adapter_config));
   // The component's Enable activated this binding (the readiness the host
   // feeds the adapter).
   adapter.ObserveReadiness({true, true, true, core::ExecutionBindingEpoch(1U)});
@@ -1216,7 +1184,7 @@ void RunStopDuringActiveRos2ControlMotion(const StopForm form) {
           core::ObservedRobotStateSourceKind::kCommandedState, "commanded_state",
           core::ObservedRobotStateAuthorityProfile::kCommandedSimulation, 0}}};
   core::ExecutionPortParticipant backend(
-      binding, port, clock, scheduler, SamplePeriodWaiter(clock),
+      binding, port, clock, scheduler, ControllerReportWaiter(clock, reports),
       {&publication, [] { return core::Result<void>::Ok(); }}, ParticipantConfig());
   RecordingRos2ControlStopPort stop_port(backend);
   Ros2ControlPreparedMotionEngine engine(backend);
@@ -1255,7 +1223,7 @@ void RunStopDuringActiveRos2ControlMotion(const StopForm form) {
 
     // 1. A real Kernel motion dispatches a live FollowJointTrajectory goal.
     const auto operation = kernel.execute(MotionOperation(binding));
-    ASSERT_TRUE(operation.ok()) << operation.error().message;
+    ASSERT_TRUE(operation.ok()) << core::ErrorJson(operation.error());
     const auto &operation_id = operation.value().operation_id;
     ASSERT_TRUE(fake::WaitUntil([&] { return server.goals_received() >= 1U; }, 30s))
         << "Kernel dispatch did not reach the ros2_control action server";
@@ -1373,9 +1341,9 @@ void RunStopDuringActiveRos2ControlMotion(const StopForm form) {
     EXPECT_EQ(stage.control_binding_id, path.control_binding_id);
     EXPECT_EQ(stage.stage_index, 0U);
     ASSERT_LT(stage.stage_index,
-              stage.participant_stop_plan.stage_commands.size());
+              stage.participant_stop_plan->stage_commands.size());
     const auto &resolved_stage =
-        stage.participant_stop_plan.stage_commands[stage.stage_index]
+        stage.participant_stop_plan->stage_commands[stage.stage_index]
             .resolved_stage;
     EXPECT_EQ(resolved_stage.stage_kind, core::StopEscalationStageKind::kNominal);
     EXPECT_EQ(resolved_stage.containment_command.command_kind,
@@ -1427,7 +1395,7 @@ void RunStopDuringActiveRos2ControlMotion(const StopForm form) {
     // 6. The operation itself is terminally stopped by this Stop, and its
     // participant's stop observation names the same event.
     const auto after = kernel.get_operation_state(operation_id);
-    ASSERT_TRUE(after.ok()) << after.error().message;
+    ASSERT_TRUE(after.ok()) << core::ErrorJson(after.error());
     EXPECT_EQ(after.value().state, core::OperationStateKind::kStopped);
     EXPECT_EQ(after.value().stop_event_id, std::optional(event_id));
     ASSERT_EQ(after.value().participants.size(), 1U);
@@ -1466,7 +1434,7 @@ ExecuteUntilActive(core::ResourceAddressedExecutionKernel &kernel,
                    const core::RuntimeParticipantBinding &binding,
                    const std::string &suffix) {
   const auto operation = kernel.execute(MotionOperation(binding, suffix));
-  if (!operation.ok()) throw std::logic_error(operation.error().message);
+  if (!operation.ok()) throw core::TypedError(operation.error());
   engine.EmitTransition(core::ExecutionState::kPlanning, core::ExecutionState::kExecuting);
   std::optional<core::OperationStateDTO> state;
   if (!WaitUntil([&] {
@@ -1527,7 +1495,7 @@ TEST(Ros2ControlKernelStopIntegrationTest,
                          [&](std::shared_ptr<core::IExecutionPort> port) {
                            return std::make_shared<core::ExecutionPortParticipant>(
                                binding, std::move(port), clock, scheduler,
-                               SamplePeriodWaiter(clock),
+                               ControllerReportWaiter(clock, arm.adapter.change_signal),
                                core::ExecutionPortParticipantStateAuthority{
                                    &publication, [] { return core::Result<void>::Ok(); }},
                                ParticipantConfig());
@@ -1727,7 +1695,7 @@ TEST(Ros2ControlKernelStopIntegrationTest,
                          [&](std::shared_ptr<core::IExecutionPort> port) {
                            return std::make_shared<core::ExecutionPortParticipant>(
                                binding, std::move(port), clock, scheduler,
-                               SamplePeriodWaiter(clock),
+                               ControllerReportWaiter(clock, arm.adapter.change_signal),
                                core::ExecutionPortParticipantStateAuthority{
                                    &publication, [] { return core::Result<void>::Ok(); }},
                                ParticipantConfig());

@@ -9,6 +9,7 @@
 
 #include <manyforge_deployment/model_source.hpp>
 #include <manyforge_roboplan/retained_tool_context.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
@@ -89,7 +90,7 @@ void ExpectNear(const std::array<double, 3> &actual, const std::array<double, 3>
 TEST(RetainedToolContext, DefaultTcpAndToolPayloadInTheFlangeFrame) {
   const RetainedToolContextSource source(CellUrdf(), Frames(), nullptr);
   const auto context = source.Compose(std::nullopt);
-  ASSERT_TRUE(context.ok()) << context.error().message;
+  ASSERT_TRUE(context.ok()) << core::ErrorJson(context.error());
   const auto &tcp = context.value().tcp_pose_in_flange;
   EXPECT_NEAR(tcp.position_m.x_m, 0.0, 1e-12);
   EXPECT_NEAR(tcp.position_m.y_m, 0.0, 1e-12);
@@ -115,8 +116,11 @@ TEST(RetainedToolContext, TcpSwitchChangesTheTcpAndAMovingFrameIsRefused) {
   for (const std::string frame : {"finger_tip", "link5", "no_such_link"}) {
     const auto refused = source.Compose(frame);
     ASSERT_FALSE(refused.ok()) << frame;
-    EXPECT_EQ(refused.error().details.at("reason"), "tool_context_frame_not_rigid");
-    EXPECT_EQ(refused.error().details.at("frame"), frame);
+    EXPECT_TRUE(core::HasReason(refused.error(),
+                                core::ErrorReason::tool_context_frame_not_rigid));
+    const auto *arm = core::DetailsOf<link::ErrorDetailsKernelRefusalT>(refused.error());
+    ASSERT_NE(arm, nullptr);
+    EXPECT_EQ(arm->frame_id, frame);
   }
 }
 
@@ -139,14 +143,14 @@ TEST(RetainedToolContext, NoEndEffectorMarkIsTheFlangeAndAnExplicitTcpStillCompo
   frames.end_effector_tcp_frame.reset();
   const RetainedToolContextSource source(CellUrdf(), frames, nullptr);
   const auto none = source.Compose(std::nullopt);
-  ASSERT_TRUE(none.ok()) << none.error().message;
+  ASSERT_TRUE(none.ok()) << core::ErrorJson(none.error());
   EXPECT_EQ(none.value().tcp_pose_in_flange, core::Pose3DTO{});
   EXPECT_DOUBLE_EQ(none.value().payload_mass_kg, 0.5);
   const auto tool_tcp = source.Compose(std::string("tool_tcp"));
-  ASSERT_TRUE(tool_tcp.ok()) << tool_tcp.error().message;
+  ASSERT_TRUE(tool_tcp.ok()) << core::ErrorJson(tool_tcp.error());
   EXPECT_NEAR(tool_tcp.value().tcp_pose_in_flange.position_m.z_m, 0.11, 1e-12);
   const auto flange = source.Compose(std::string("flange"));
-  ASSERT_TRUE(flange.ok()) << flange.error().message;
+  ASSERT_TRUE(flange.ok()) << core::ErrorJson(flange.error());
   EXPECT_EQ(flange.value().tcp_pose_in_flange, core::Pose3DTO{});
 }
 
@@ -159,7 +163,7 @@ TEST(RetainedToolContext, AttachAddsTheObjectAtItsPoseAndDetachRemovesIt) {
   scene = Carrying(1.0);
   const auto carrying = source.Compose(std::nullopt);
   ASSERT_TRUE(empty.ok());
-  ASSERT_TRUE(carrying.ok()) << carrying.error().message;
+  ASSERT_TRUE(carrying.ok()) << core::ErrorJson(carrying.error());
   EXPECT_EQ(carrying.value().tcp_pose_in_flange, empty.value().tcp_pose_in_flange);
   EXPECT_DOUBLE_EQ(carrying.value().payload_mass_kg, 1.5);
   // 0.5 kg at (0, 0.02, 0.05) and 1 kg at (0, 0, 0.13).
@@ -178,11 +182,13 @@ TEST(RetainedToolContext, AttachAddsTheObjectAtItsPoseAndDetachRemovesIt) {
   scene = Carrying(1.0, kTool, "finger");
   const auto moving = source.Compose(std::nullopt);
   ASSERT_FALSE(moving.ok());
-  EXPECT_EQ(moving.error().details.at("reason"), "tool_context_frame_not_rigid");
+  EXPECT_TRUE(core::HasReason(moving.error(),
+                              core::ErrorReason::tool_context_frame_not_rigid));
   scene = Carrying(1.0, kTool, "cup");
   const auto unknown = source.Compose(std::nullopt);
   ASSERT_FALSE(unknown.ok());
-  EXPECT_EQ(unknown.error().details.at("reason"), "tool_context_frame_unknown");
+  EXPECT_TRUE(core::HasReason(unknown.error(),
+                              core::ErrorReason::tool_context_frame_unknown));
 }
 
 // OD-372: an object the robot's arm target holds on the mounted tool's frame
@@ -194,7 +200,7 @@ TEST(RetainedToolContext, ArmHeldObjectOnAToolFrameAddsItsMass) {
   const RetainedToolContextSource source(CellUrdf(), Frames(), nullptr);
   const auto by_arm = source.Compose(std::nullopt, held);
   const auto by_tool = source.Compose(std::nullopt, *Carrying(1.0));
-  ASSERT_TRUE(by_arm.ok()) << by_arm.error().message;
+  ASSERT_TRUE(by_arm.ok()) << core::ErrorJson(by_arm.error());
   ASSERT_TRUE(by_tool.ok());
   EXPECT_EQ(by_arm.value(), by_tool.value());
 }
@@ -223,6 +229,53 @@ TEST(RetainedToolContext, NoToolPayloadIsZeroAndAMovingMountIsRefusedAtBind) {
   frames.tool_payloads = {{"finger", {0.5, {0.0, 0.0, 0.0}}}};
   EXPECT_THROW(RetainedToolContextSource(CellUrdf(), frames, nullptr),
                std::invalid_argument);
+}
+
+// OD-478 and OD-479. The D435 sits beside the gripper on the passive
+// bracket. Both branches contribute payload at their own mounts.
+TEST(RetainedToolContext, AGripperThroughTheBracketCarriesTheBracketAndCameraMass) {
+  constexpr const char *kChain = R"(<?xml version="1.0"?>
+<robot name="cell">
+  <link name="link5"/><link name="flange"/><link name="d435_bracket_mount"/>
+  <link name="d435_bracket_flange"/><link name="d435_bracket_camera_seat"/>
+  <link name="camera_link"/><link name="grip_mount"/><link name="grip_tcp"/>
+  <joint name="j6" type="revolute"><parent link="link5"/><child link="flange"/>
+    <axis xyz="0 0 1"/><limit lower="-3" upper="3" effort="1" velocity="1"/></joint>
+  <joint name="bracket" type="fixed"><parent link="flange"/><child link="d435_bracket_mount"/></joint>
+  <joint name="pass" type="fixed"><parent link="d435_bracket_mount"/>
+    <child link="d435_bracket_flange"/></joint>
+  <joint name="seat" type="fixed"><parent link="d435_bracket_mount"/>
+    <child link="d435_bracket_camera_seat"/>
+    <origin xyz="0.06746 -0.0175 0.0237" rpy="3.141592653589793 -1.5707963267948966 0"/></joint>
+  <joint name="camera" type="fixed"><parent link="d435_bracket_camera_seat"/>
+    <child link="camera_link"/></joint>
+  <joint name="grip" type="fixed"><parent link="d435_bracket_flange"/><child link="grip_mount"/></joint>
+  <joint name="tcp" type="fixed"><parent link="grip_mount"/><child link="grip_tcp"/>
+    <origin xyz="0 0 0.1"/></joint>
+</robot>
+)";
+  const core::ControllableComponentId bracket("bracket");
+  const core::ControllableComponentId camera("d435");
+  RetainedToolContextFrames frames;
+  frames.flange_link = "flange";
+  frames.end_effector_tcp_frame = "grip_tcp";
+  frames.carriers = {kRobot, bracket, camera, kTool};
+  frames.tool_payloads = {{"d435_bracket_mount", {0.009, {0.022, 0.0001, 0.0015}}},
+                          {"camera_link", {0.072, {-0.0082, -0.0175, 0.0}}},
+                          {"grip_mount", {0.28, {0.0, 0.0, 0.03}}}};
+  const RetainedToolContextSource source(
+      deployment::parse_model_documents_for_projection(kChain, std::nullopt).urdf,
+      std::move(frames), nullptr);
+  const auto context = source.Compose(std::nullopt);
+  ASSERT_TRUE(context.ok()) << core::ErrorJson(context.error());
+  EXPECT_NEAR(context.value().tcp_pose_in_flange.position_m.z_m, 0.1, 1e-12);
+  EXPECT_NEAR(context.value().payload_mass_kg, 0.361, 1e-12);
+  // The camera centre in the flange frame is the seat (0.06746, -0.0175, 0.0237)
+  // + R(π, -π/2, 0) (-0.0082, -0.0175, 0) = (0.06746, 0, 0.0155).
+  const double mass = 0.361;
+  ExpectNear(context.value().payload_center_of_mass_m,
+             {(0.009 * 0.022 + 0.072 * 0.06746) / mass, (0.009 * 0.0001) / mass,
+              (0.009 * 0.0015 + 0.072 * 0.0155 + 0.28 * 0.03) / mass});
 }
 
 TEST(RetainedToolContext, UrdfOriginIsFixedAxisRollPitchYaw) {

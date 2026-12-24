@@ -16,8 +16,10 @@ from typing import Any
 import rfc8785
 
 from .component_model import ComponentModel, owner_ids
+from .error_codes import ERROR_TEXT
 from .error_codes import MANAGER_STATUS_SECTION_OVERSIZED as _OVERSIZED_SECTION
 from .error_codes import MANAGER_STATUS_UNAVAILABLE as _MANAGER_NOT_ANSWERING
+from .error_render import render_error, typed_error
 
 
 COMPONENT_OVERVIEW_VERSION = "manyforge.component_overview.v3"
@@ -217,15 +219,15 @@ def _component_state_tiles(
     owners = owner_ids(model.component_states)
     for state in model.component_states:
         lifecycle = state["lifecycle"]
-        if lifecycle == "fault":
-            reason = state.get("fault", {}).get("code")
-            detail = state.get("fault", {}).get("message", "fault")
-        elif "stop" in state:
-            reason = state["stop"]["code"]
-            detail = state["stop"]["message"]
-        else:
-            reason = state.get("reason", {}).get("code")
-            detail = state.get("reason", {}).get("message", lifecycle.replace("_", " "))
+        # Fault, Stop and reason are typed (OD-518 D-C4): their text renders
+        # from the catalog here, with the controller's own text.
+        cause = state.get("fault") if lifecycle == "fault" else state.get("stop", state.get("reason"))
+        reason = None if cause is None else cause["code"]
+        detail = (
+            ("fault" if lifecycle == "fault" else lifecycle.replace("_", " "))
+            if cause is None
+            else render_error(typed_error(cause))
+        )
         tile_id = f"component:{state['component_id']}"
         components.append(
             _component(
@@ -345,6 +347,38 @@ def _current_empty_physical_graph(
             )
         )
         and graph.get("graph_revision") == active.get("graph_revision")
+    )
+
+
+_NO_ROBOT_DETAIL = "No robot in this Scenario"
+
+
+def _applied_cell_has_no_robot(
+    runtime: Mapping[str, Any],
+    manager_source: Mapping[str, Any],
+    active: Mapping[str, Any],
+) -> bool:
+    """Whether the applied Deployment positively has no robot.
+
+    A robot (arm or motion component) has a controller control domain and
+    control bindings; a cell of I/O devices, sensors and other components, or
+    an empty cell, has only provider domains and no binding. A graph that
+    cannot be read or isn't the active one proves nothing.
+    """
+
+    graph = _mapping(active.get("cell_graph"))
+    revision = active.get("graph_revision")
+    domains = graph.get("control_domains")
+    return (
+        manager_source.get("available") is True
+        and isinstance(revision, str)
+        and bool(revision)
+        and runtime.get("active_graph_revision") == revision
+        and graph.get("graph_revision") == revision
+        and isinstance(graph.get("controllable_components"), list)
+        and graph.get("control_bindings") == []
+        and isinstance(domains, list)
+        and all(_mapping(domain).get("kind") == "provider" for domain in domains)
     )
 
 
@@ -880,6 +914,23 @@ def build_component_overview(
         )
     )
 
+    # A robot-less cell has no planner, motion target or motion Stop: those
+    # rows are not applicable, not faults. A failed owner read, or a host that
+    # doesn't report the cell Stop as available, stays an error.
+    no_robot = _applied_cell_has_no_robot(runtime, manager_section, active)
+    if no_robot:
+        absent = {"planner_collision"}
+        if not targets_error and not commandable_rows:
+            absent.add("execution_target")
+        if not control_error and cell_stop_action.get("available") is True:
+            absent.add("stop_capability")
+        for component in components:
+            if component["id"] in absent:
+                component.update(
+                    required=False, status=_NOT_APPLICABLE,
+                    detail=_NO_ROBOT_DETAIL, reason_code=None,
+                )
+
     # A verified zero-physical graph has no equipment prerequisites.
     # Keep the ordinary reduction intact if any actual source/owner fault is
     # present; in particular, no missing or unexpected error proves absence.
@@ -941,7 +992,7 @@ def build_component_overview(
                     status=(_NOT_APPLICABLE if component["id"] in {
                         "execution_target", "planner_collision", "stop_capability"
                     } else _OFFLINE),
-                    detail=("No robot in this Scenario" if component["id"] in {
+                    detail=(_NO_ROBOT_DETAIL if component["id"] in {
                         "execution_target", "planner_collision", "stop_capability"
                     } else "No components"), reason_code=empty_reason,
                 )
@@ -982,9 +1033,12 @@ def build_component_overview(
     scope_components: list[dict[str, Any]] = []
     for tile_id, label, contributors in scopes:
         empty_scope = quiet_empty and tile_id in {"plan_preview", "execute_control"}
+        # Plan / Preview moves a robot; Execute / Control still runs a Program.
+        absent_scope = no_robot and tile_id == "plan_preview" and not empty_scope
         status = (
             _NOT_APPLICABLE if empty_scope and tile_id == "execute_control"
             else _OFFLINE if empty_scope
+            else _NOT_APPLICABLE if absent_scope
             else _scope_status(components_by_id, contributors)
         )
         scope_components.append(
@@ -993,19 +1047,22 @@ def build_component_overview(
                 label,
                 status,
                 (
-                    "No robot in this Scenario"
+                    _NO_ROBOT_DETAIL
                     if empty_scope and tile_id == "execute_control"
                     else "No components"
                     if empty_scope
+                    else _NO_ROBOT_DETAIL
+                    if absent_scope
                     else f"{label} prerequisites are current"
                     if status == _HEALTHY
                     else f"one or more {label} prerequisites are not current"
                 ),
-                required=not empty_scope,
+                required=not (empty_scope or absent_scope),
                 required_for=(label,),
                 reason_code=(
                     empty_reason if empty_scope else
-                    None if status == _HEALTHY else f"{tile_id}_unavailable"
+                    None if status == _HEALTHY or absent_scope
+                    else f"{tile_id}_unavailable"
                 ),
                 scope="functional_scope",
                 contributor_ids=contributors,
@@ -1015,7 +1072,7 @@ def build_component_overview(
     if quiet_empty:
         components_by_id["viewer_model"].update(
             required=False, status=_NOT_APPLICABLE,
-            detail="No robot in this Scenario", reason_code=empty_reason,
+            detail=_NO_ROBOT_DETAIL, reason_code=empty_reason,
         )
 
     functional_statuses = [
@@ -1032,29 +1089,15 @@ def build_component_overview(
     else:
         readiness = "ready"
 
-    labels = {
-        "ready": "Application surfaces ready",
-        "waiting": "Runtime convergence in progress",
-        "degraded": "Some functional scopes unavailable",
-        "fault": "Functional intervention required",
-        "offline": "Required runtime is off",
-    }
-    messages = {
-        "ready": "Observe, plan, and execute scopes are current for the active composition.",
-        "waiting": "Required owners are converging automatically; no operator retry is required.",
-        "degraded": "A named scope is unavailable while the remaining healthy scopes stay usable.",
-        "fault": "An owner-issued fault or exact-coordinate mismatch affects a required scope.",
-        "offline": "No complete current projection exists for the required runtime scopes.",
-    }
-    if quiet_empty:
-        labels["ready"] = "No components"
-        messages["ready"] = "No components are loaded. The empty workspace is ready for authoring."
-    if maintenance_operation is not None and readiness == "waiting":
-        labels["waiting"] = "Deployment maintenance in progress"
-        messages["waiting"] = (
-            "Controls remain disabled while Manager applies the admitted "
-            "Deployment transition."
-        )
+    if readiness == "ready" and quiet_empty:
+        summary_code = "overview_empty"
+    elif readiness == "waiting" and maintenance_operation is not None:
+        summary_code = "overview_maintenance"
+    else:
+        summary_code = f"overview_{readiness}"
+    # The sentences render here, at the edge, from the catalog; the GUI renders
+    # its own from ``summary_code``.
+    summary_label, user_message = ERROR_TEXT[summary_code]
     profile_label = ", ".join(runtime_profiles)
     if not profile_label:
         profile_label = str(active_graph.get("cell_id") or manager_payload.get("cell_id") or "No active profile")
@@ -1062,10 +1105,11 @@ def build_component_overview(
     overview = {
         "schema_version": COMPONENT_OVERVIEW_VERSION,
         "readiness": readiness,
-        "summary_label": labels[readiness],
+        "summary_code": summary_code,
+        "summary_label": summary_label,
         "profile_label": profile_label,
         "authority_label": "owner-issued scoped facts",
-        "user_message": messages[readiness],
+        "user_message": user_message,
         "capabilities": [label for _tile_id, label, _contributors in scopes],
         "components": [*scope_components, *components],
         "maintenance_operation": maintenance_operation,

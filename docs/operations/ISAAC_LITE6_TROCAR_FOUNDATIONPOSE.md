@@ -15,39 +15,50 @@ through ROS 2/DDS.
 
 ## Network and DDS Baseline
 
-The DDS profile's default topology is (override the IPs for your hosts, see
-below):
+Example topology (use your own addresses):
 
 - Jetson Thor (ManyForge and Isaac ROS host): `192.168.1.136`
 - Isaac Sim host: `192.168.1.132`
 - ROS domain: `0`
 - RMW: Fast DDS (`rmw_fastrtps_cpp`)
 
-Set these in every shell that launches a ROS participant: Isaac Sim on the
-laptop, the Isaac ROS 4.4 container on Thor, and the ManyForge workbench shell
-on Thor. Set `MANYFORGE_ROOT` to the checkout visible in that shell; do not copy a
-user-specific absolute path between hosts.
+By default nothing needs to be set anywhere: ManyForge uses plain ROS
+discovery (Fast DDS, domain 0, whole subnet), which also is what Isaac Sim
+and the Isaac ROS container use when started with their defaults. Start
+each one in a shell without ROS discovery variables.
 
-```bash
-export MANYFORGE_ROOT="${MANYFORGE_ROOT:-${HOME}/workspaces/dev_ws/src/manyforge}"
-source "${MANYFORGE_ROOT}/config/ros/isaac_lite6_trocar_foundationpose.env.sh"
-```
+For a restricted, production-style network
+([Taking a cell to production: ROS network](DEVELOPMENT_WORKBENCH.md#taking-a-cell-to-production-ros-network)),
+each participant gets its ROS settings one way:
 
-That profile expands to the known-good commissioning environment:
-`ROS_DOMAIN_ID=0`, `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`,
-`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, and
-`ROS_STATIC_PEERS='192.168.1.136;192.168.1.132'`, while unsetting stale Fast
-DDS discovery-server/profile and Cyclone DDS variables. If the Thor/Jetson or
-laptop IP changes, override `MANYFORGE_THOR_IP` and
-`MANYFORGE_ISAAC_SIM_IP` before sourcing the profile. The profile overwrites
-stale ROS environment values by design; use `MANYFORGE_ROS_DOMAIN_ID`,
-`MANYFORGE_RMW_IMPLEMENTATION`, `MANYFORGE_ROS_AUTOMATIC_DISCOVERY_RANGE`, or
-`MANYFORGE_ROS_STATIC_PEERS` only when intentionally qualifying a different
-topology.
+- ManyForge on Thor: the site settings file, nothing exported in the shell
+  that starts it. List the Isaac Sim host:
 
-If the ManyForge checkout is not visible inside a container, mount or copy
-`config/ros/isaac_lite6_trocar_foundationpose.env.sh` into that container, or
-apply the equivalent values manually:
+  ```json
+  {"schema":"manyforge.site.v4","ros":{"middleware":"fast_dds","domain_id":0,"discovery":"listed_hosts","hosts":["192.168.1.132"],"interface":"eth0"}}
+  ```
+
+  Use Thor's interface toward the Isaac Sim host for `interface`.
+- Isaac Sim host: the peer kit ManyForge writes for it at start-up
+  (`<runtime root>/current/ros-discovery/peer-kits/192.168.1.132`, printed
+  by `start`); copy it to that host and source its `ros.env.sh`
+  ([peer kit](DEVELOPMENT_WORKBENCH.md#two-machines-the-peer-kit)).
+- Isaac ROS 4.4 container on Thor: the profile
+  `config/ros/isaac_lite6_trocar_foundationpose.env.sh` (below).
+
+If Isaac Sim runs on the ManyForge host itself, use `this_host` instead; Isaac
+Sim then needs nothing.
+
+The container profile sets `ROS_DOMAIN_ID=0`,
+`RMW_IMPLEMENTATION=rmw_fastrtps_cpp`,
+`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` and
+`ROS_STATIC_PEERS='192.168.1.136;192.168.1.132'`, and unsets stale Fast DDS
+discovery-server/profile and Cyclone DDS variables. If an address changes,
+override `MANYFORGE_THOR_IP` and `MANYFORGE_ISAAC_SIM_IP` before sourcing it.
+Never source it in the shell that starts ManyForge: that would switch the
+cell to manual discovery (the start-up line and **ROS network** in the run information show
+"manual"). If the ManyForge checkout is not visible inside the container,
+mount or copy the profile into it, or apply the equivalent values manually:
 
 ```bash
 unset FASTRTPS_DEFAULT_PROFILES_FILE FASTDDS_DEFAULT_PROFILES_FILE
@@ -75,12 +86,13 @@ not change the raw bandwidth cost of RGB + depth images.
 
 ## Isaac Sim Laptop
 
-Open a fresh shell on the laptop and export the DDS variables before launching
-Isaac Sim:
+With the default plain ROS discovery, launch Isaac Sim in a fresh shell as
+is. With a restricted cell (`listed_hosts`), start ManyForge first (it writes
+the peer kit), copy the kit to the laptop and source it in that shell before
+launching Isaac Sim:
 
 ```bash
-export MANYFORGE_ROOT="${MANYFORGE_ROOT:-${HOME}/workspaces/dev_ws/src/manyforge}"
-source "${MANYFORGE_ROOT}/config/ros/isaac_lite6_trocar_foundationpose.env.sh"
+source ~/manyforge-peer/ros.env.sh    # restricted cell only
 cd ~/isaac-sim
 ./isaac-sim.sh
 ```
@@ -106,7 +118,8 @@ must be best-effort/sensor-data style; a reliable raw image publisher can create
 retransmit storms when any reliable subscriber or graph tool attaches on a
 loaded link.
 
-Press Play only after the DDS environment and QoS are set.
+Press Play only after the QoS is set (and, with a restricted cell, the peer
+kit is sourced).
 
 ## Isaac ROS 4.4 Perception Container
 
@@ -129,6 +142,7 @@ cd /workspaces/isaac_ros-dev
 source /opt/ros/${ROS_DISTRO}/setup.bash
 source install/setup.bash 2>/dev/null || true
 
+# Restricted cell only (listed_hosts); skip with the default plain ROS discovery:
 source /workspaces/manyforge/config/ros/isaac_lite6_trocar_foundationpose.env.sh
 
 colcon build --packages-select isaac_ros_custom_bringup
@@ -187,15 +201,17 @@ period plus bounded scheduling jitter for the specific cell.
 
 ## ManyForge Runtime
 
-Start from the ManyForge checkout on Thor. The DDS variables must be exported in
-the shell that runs `./scripts/compose-dev.sh start`; the workbench passes them
-into its container unchanged (see
-[`DEVELOPMENT_WORKBENCH.md`](DEVELOPMENT_WORKBENCH.md)).
+Start from the ManyForge checkout on Thor, in a shell without ROS variables.
+For a restricted cell, set the site file of the Network and DDS Baseline
+section (`MANYFORGE_DEV_SITE_SETTINGS`; see
+[ROS middleware and discovery](DEVELOPMENT_WORKBENCH.md#ros-and-dds)); the
+start-up then prints the peer kit for the Isaac Sim host.
 
 ```bash
 export MANYFORGE_ROOT="${MANYFORGE_ROOT:-${HOME}/workspaces/dev_ws/src/manyforge}"
 cd "${MANYFORGE_ROOT}"
-source config/ros/isaac_lite6_trocar_foundationpose.env.sh
+# Restricted cell only:
+# export MANYFORGE_DEV_SITE_SETTINGS=/absolute/path/manyforge.site.json
 
 ./scripts/compose-dev.sh start --project examples/sim_lite6_foundationpose_trocar_pick.scenario
 ./scripts/compose-dev.sh status

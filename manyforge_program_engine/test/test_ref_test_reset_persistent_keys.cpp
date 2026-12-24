@@ -9,9 +9,15 @@
 namespace manyforge::program_engine::test {
 namespace {
 
+/// The Reset's refusal a register refusal causes: the register's typed error
+/// (the OS text as its external text) kept whole as the cause
+/// (run_starter.cpp `ResetStoredValues`).
 [[nodiscard]] TypedError StorageRefusal() {
-  return TypedError{"program_cycle_reset_persistent_keys_failed", "read-only file system",
-                    {{"cause_code", Text("persistent_key_storage_unavailable")}}, {}};
+  const TypedError register_refusal = TypedError::Make(codes::kPersistentKeyStorageUnavailable,
+                                                       ErrorReason::register_unreadable,
+                                                       {.external_text = "Read-only file system"});
+  return TypedError::Make(codes::kProgramCycleResetPersistentKeysFailed, std::nullopt,
+                          {.cause = &register_refusal.error()});
 }
 
 [[nodiscard]] bool ManagerReadsTheAppliedScene(const CycleRig &rig, const std::size_t from) {
@@ -39,6 +45,7 @@ namespace {
 // Scene, and ends idle.
 TEST(ResetPersistentKeysReference, AKeyResetThatCannotBeStoredRefusesTheResetBeforeTheScene) {
   CycleRig rig;
+  rig.WithHistory();
   rig.Start();
   rig.starter.reset_refusal = StorageRefusal();
   const Object options{{"reload_initial_scene", CanonicalValue(true)},
@@ -48,8 +55,17 @@ TEST(ResetPersistentKeysReference, AKeyResetThatCannotBeStoredRefusesTheResetBef
   rig.ProgramEnd();
   rig.AnswerHost("close_run", {});  // the run's terminal work retires first
   const Object end = LastEnd(rig);
-  EXPECT_EQ(Member(end, "code"), Text("program_cycle_reset_persistent_keys_failed"));
-  EXPECT_EQ(Member(Member(end, "details").as_object(), "cause_code"), Text("persistent_key_storage_unavailable"));
+  EXPECT_EQ(EndMember(end, "code"), Text("program_cycle_reset_persistent_keys_failed"));
+  // The accepted Reset ends failed; its History record keeps the register's
+  // error whole as its typed cause.
+  ASSERT_FALSE(rig.ResetRecords().empty());
+  const CanonicalValue *error = rig.ResetRecords().back().find_object_member("error");
+  ASSERT_NE(error, nullptr);
+  ASSERT_TRUE(error->is_object());
+  const CanonicalValue *cause = error->find_object_member("cause");
+  ASSERT_NE(cause, nullptr);
+  ASSERT_TRUE(cause->is_object());
+  EXPECT_EQ(*cause->find_object_member("code"), Text(std::string(codes::kPersistentKeyStorageUnavailable)));
   EXPECT_FALSE(ManagerReadsTheAppliedScene(rig, reads));  // the Scene is untouched
   rig.starter.reset_refusal.reset();
   rig.Post(3U, "reset_cycle", options, "k-reset-2");
@@ -69,7 +85,7 @@ TEST(ResetPersistentKeysReference, AStoredValuesOnlyIdleResetThatCannotBeStoredI
   // The committed Applied Program first (runtime.py `_committed_projection`).
   rig.AnswerAppliedArtifacts();
   EXPECT_EQ(rig.starter.stored_value_resets, 1);
-  EXPECT_EQ(Member(LastEnd(rig), "code"), Text("program_cycle_reset_persistent_keys_failed"));
+  EXPECT_EQ(EndMember(LastEnd(rig), "code"), Text("program_cycle_reset_persistent_keys_failed"));
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   rig.starter.reset_refusal.reset();
   rig.Post(2U, "reset_cycle", {{"reset_stored_values", CanonicalValue(true)}},
@@ -86,6 +102,7 @@ TEST(ResetPersistentKeysReference, AStoredValuesOnlyIdleResetThatCannotBeStoredI
 // with no scene work.
 TEST(ResetPersistentKeysReference, AStoredValuesOnlyRunResetThatCannotBeStoredResumesItsPhase) {
   CycleRig rig;
+  rig.WithHistory();
   rig.Start();
   rig.starter.reset_refusal = StorageRefusal();
   const Object options{{"reset_stored_values", CanonicalValue(true)}};
@@ -95,8 +112,17 @@ TEST(ResetPersistentKeysReference, AStoredValuesOnlyRunResetThatCannotBeStoredRe
   rig.AnswerHost("close_run", {});  // the run's terminal work retires first
   EXPECT_EQ(rig.starter.stored_value_resets, 1);
   const Object end = LastEnd(rig);
-  EXPECT_EQ(Member(end, "code"), Text("program_cycle_reset_persistent_keys_failed"));
-  EXPECT_EQ(Member(Member(end, "details").as_object(), "cause_code"), Text("persistent_key_storage_unavailable"));
+  EXPECT_EQ(EndMember(end, "code"), Text("program_cycle_reset_persistent_keys_failed"));
+  // The accepted Reset ends failed; its History record keeps the register's
+  // error whole as its typed cause.
+  ASSERT_FALSE(rig.ResetRecords().empty());
+  const CanonicalValue *error = rig.ResetRecords().back().find_object_member("error");
+  ASSERT_NE(error, nullptr);
+  ASSERT_TRUE(error->is_object());
+  const CanonicalValue *cause = error->find_object_member("cause");
+  ASSERT_NE(cause, nullptr);
+  ASSERT_TRUE(cause->is_object());
+  EXPECT_EQ(*cause->find_object_member("code"), Text(std::string(codes::kPersistentKeyStorageUnavailable)));
   EXPECT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
   EXPECT_EQ(rig.Last("cell_admission_release"), nullptr);  // the claim is kept
   rig.starter.reset_refusal.reset();

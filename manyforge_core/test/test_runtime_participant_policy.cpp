@@ -2,6 +2,7 @@
 
 #include <limits>
 #include <manyforge_core/runtime_participant_policy.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/types/resolved_frame.hpp>
 #include <optional>
 #include <string>
@@ -58,7 +59,7 @@ using namespace manyforge::core;
       std::nullopt,
       {},
       {RuntimeUnitEpochBindingDTO{RuntimeUnitId("runtime"), RuntimeEpoch("runtime.epoch")}}});
-  EXPECT_TRUE(result.ok()) << result.error().message;
+  EXPECT_TRUE(result.ok()) << ErrorJson(result.error());
   return std::move(result.value());
 }
 
@@ -120,7 +121,7 @@ TEST(RuntimeParticipantPolicy, RefusesEveryMotionInterruptScope) {
   const auto rejected = validate_motion_interrupt_scope_admission({&scope, 1U});
   ASSERT_FALSE(rejected.ok());
   EXPECT_EQ(rejected.error().code, std::string(to_string(ErrorCode::kInvalidRequest)));
-  EXPECT_EQ(rejected.error().details.at("reason"), "motion_interrupt_policy_not_admitted");
+  EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::motion_interrupt_policy_not_admitted));
 }
 
 TEST(RuntimeParticipantPolicy, OrdinaryJerkPolicyFillsOmissionsAndRejectsWeakerRequests) {
@@ -140,7 +141,7 @@ TEST(RuntimeParticipantPolicy, OrdinaryJerkPolicyFillsOmissionsAndRejectsWeakerR
   requested.at("joint_1").max_jerk_rad_s3 = 11.0;
   const auto rejected = apply_runtime_participant_motion_jerk_policy(selected.value(), requested);
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"), "ordinary_motion_jerk_limit_exceeded");
+  EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::ordinary_motion_jerk_limit_exceeded));
   EXPECT_FALSE(base.value().ordinary_motion_jerk);
 }
 
@@ -154,7 +155,7 @@ TEST(RuntimeParticipantPolicy, OrdinaryJerkOffDoesNotActivateRetainedValues) {
   const auto rejected =
       apply_runtime_participant_motion_jerk_policy(selected.value(), {{"joint_1", {{}, {}, 5.0}}});
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"), "ordinary_motion_jerk_disabled");
+  EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::ordinary_motion_jerk_disabled));
 }
 
 TEST(RuntimeParticipantPolicy, OrdinaryJerkPolicyRejectsIncompleteCrossedAndWrongUnitLimits) {

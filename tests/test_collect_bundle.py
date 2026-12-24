@@ -75,12 +75,6 @@ def state_root(tmp_path: Path) -> Path:
         (folder / "docker.log").write_bytes(b"2026-11-24T00:00:00.000000000Z console line\n")
     (root / "history").mkdir()
     history_file(root / "history", [(OLD_START, 1, 10), (NEW_START, 1, 20), (OLD_START, 1, 30)])
-    traces = root / "motion-traces"
-    traces.mkdir()
-    for index, wall in enumerate((OLD_WALL + 10, NEW_WALL + 10)):
-        trace = traces / f"trace-{index:064x}.json"
-        trace.write_text("{}")
-        os.utime(trace, (wall, wall))
     # The archive is sealed read-only, as the launcher leaves it.
     for directory, _, names in os.walk(old, topdown=False):
         for name in names:
@@ -114,14 +108,13 @@ def test_last_bundles_the_current_run_without_touching_the_state_root(tmp_path: 
         "current", NEW_SESSION, NEW_START)
     assert set(members) == {
         "manifest.json", "run/session.json", "run/workbench-startup-timing.json",
-        "run/execution-state/operation-journal.sqlite3", "history.ndjson",
-        "motion-traces/trace-" + f"{1:064x}" + ".json"}
+        "run/execution-state/operation-journal.sqlite3", "history.ndjson"}
     assert [json.loads(line)["sequence"] for line in members["history.ndjson"].decode().splitlines()] == [2]
     # The live database is copied through SQLite's backup.
     copy = tmp_path / "copy.sqlite3"
     copy.write_bytes(members["run/execution-state/operation-journal.sqlite3"])
     assert sqlite3.connect(copy).execute("SELECT application_start_id FROM journal_metadata").fetchone() == (NEW_START,)
-    assert manifest["history"] == {"file": "history/history.v9.sqlite3", "rows": 1, "stopped_at": None}
+    assert manifest["history"] == {"file": "history/history.v11.sqlite3", "rows": 1, "stopped_at": None}
 
 
 def test_start_bundles_an_archived_run_with_its_report_and_evidence(tmp_path: Path) -> None:
@@ -135,8 +128,7 @@ def test_start_bundles_an_archived_run_with_its_report_and_evidence(tmp_path: Pa
         "manifest.json", "run/session.json", "session-reports/" + OLD_SESSION + ".json",
         "evidence/20261124T000000Z.000000001/docker-inspect.json", "evidence/20261124T000000Z.000000001/docker.log",
         "history.ndjson", "run/execution-state/operation-journal.sqlite3",
-        "run/execution-run/assistant-audit.jsonl", "run/execution-run/ros/host.log",
-        "motion-traces/trace-" + f"{0:064x}" + ".json"}
+        "run/execution-run/assistant-audit.jsonl", "run/execution-run/ros/host.log"}
     assert [json.loads(line)["sequence"] for line in members["history.ndjson"].decode().splitlines()] == [1, 3]
     # Priority order: identity, report and evidence first, then History.
     order = [row["path"] for row in manifest["included"]]
@@ -173,6 +165,48 @@ def test_refusals(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert collect_bundle.main([str(tmp_path / "absent"), "--out", str(tmp_path / "c.tar.gz")]) == 66
 
 
+def _fake_docker_for_collect(tmp_path: Path) -> str:
+    fake_bin = tmp_path / "fake-docker-bin"
+    fake_bin.mkdir(exist_ok=True)
+    docker = fake_bin / "docker"
+    docker.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+cmd=${{1:-}}
+shift || true
+case "$cmd" in
+  image)
+    printf 'sha256:0000000000000000000000000000000000000000000000000000000000000000\\n'
+    ;;
+  run)
+    args=("$@")
+    for ((i = 0; i < ${{#args[@]}}; i++)); do
+      if [[ "${{args[i]}}" == "-m" && "${{args[i+1]:-}}" == "scripts.lib.launcher_helper" ]]; then
+        helper_tmpdir=${{TMPDIR:-}}
+        for ((j = 0; j < i; j++)); do
+          if [[ "${{args[j]}}" == "-e" && "${{args[j+1]:-}}" == TMPDIR=* ]]; then
+            helper_tmpdir=${{args[j+1]#TMPDIR=}}
+          fi
+        done
+        if [[ -n "$helper_tmpdir" ]]; then
+          PYTHONPATH="{REPOSITORY}" TMPDIR="$helper_tmpdir" python3 -m scripts.lib.launcher_helper "${{args[@]:i+2}}"
+        else
+          PYTHONPATH="{REPOSITORY}" python3 -m scripts.lib.launcher_helper "${{args[@]:i+2}}"
+        fi
+        exit $?
+      fi
+    done
+    exit 98
+    ;;
+  *) exit 98 ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    return str(fake_bin) + os.pathsep + os.environ.get("PATH", "")
+
+
 @pytest.mark.parametrize("command,variable", [
     (["bash", str(REPOSITORY / "scripts/compose-dev.sh")], "MANYFORGE_DEV_RUNTIME_STATE_ROOT"),
     (["bash", str(REPOSITORY / "manyforge")], "MANYFORGE_RUNTIME_STATE_ROOT"),
@@ -181,6 +215,7 @@ def test_launchers_collect_from_their_runtime_state_root(tmp_path: Path, command
     root = state_root(tmp_path)
     out = tmp_path / "bundle.tar.gz"
     environment = {key: value for key, value in os.environ.items() if not key.startswith("MANYFORGE_")}
+    environment["PATH"] = _fake_docker_for_collect(tmp_path)
     completed = subprocess.run(
         [*command, "collect", "--start", OLD_START, "--out", str(out)], cwd=tmp_path,
         env={**environment, variable: str(root)}, capture_output=True, text=True, check=False)
@@ -227,6 +262,7 @@ def test_list_refusals(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> No
 def test_launchers_list_the_runs_of_their_runtime_state_root(tmp_path: Path, command: list[str], variable: str) -> None:
     root = state_root(tmp_path)
     environment = {key: value for key, value in os.environ.items() if not key.startswith("MANYFORGE_")}
+    environment["PATH"] = _fake_docker_for_collect(tmp_path)
     completed = subprocess.run(
         [*command, "collect", "--list"], cwd=tmp_path,
         env={**environment, variable: str(root)}, capture_output=True, text=True, check=False)

@@ -13,11 +13,9 @@ CompileAppliedProgramBlackboardContext(
     std::shared_ptr<const deployment::ProgramBinding> binding,
     const deployment::RetainedBundle &bundle) {
   using Reply = core::Result<core::AppliedProgramBlackboardContextDTO>;
-  const auto rejected = [](std::string reason) {
+  const auto rejected = [](const core::ErrorReason reason) {
     return Reply::Err(
-        {"program_applied_selection_unavailable",
-         "The actual Applied Program differs from its sealed source products",
-         {{"reason", std::move(reason)}}});
+        core::MakeError("program_applied_selection_unavailable", reason));
   };
   if (!applied.publication_generation.nonzero() || !program || !binding ||
       program->value().program_revision != applied.program_revision ||
@@ -26,7 +24,7 @@ CompileAppliedProgramBlackboardContext(
       binding->value().retained_bundle_id != bundle.retained_bundle_id() ||
       binding->value().graph_revision !=
           bundle.value().cell_graph.graph_revision)
-    return rejected("program_bb_applied_product_stale");
+    return rejected(core::ErrorReason::program_bb_applied_product_stale);
   auto conditions =
       deployment::compile_program_io_conditions(*program, *binding, bundle);
   if (!conditions.ok())
@@ -46,7 +44,7 @@ CompileAppliedProgramBlackboardContext(
   };
   if (!append(conditions.value().referenced_program_blackboard_keys) ||
       !append(policies.value().referenced_deployment_blackboard_keys))
-    return rejected("program_bb_required_key_type_mismatch");
+    return rejected(core::ErrorReason::program_bb_required_key_type_mismatch);
   std::vector<core::IoBlackboardKeyDescriptorDTO> required;
   required.reserve(keys.size());
   for (const auto &[name, kind] : keys)

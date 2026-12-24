@@ -1,13 +1,13 @@
 #include "manyforge_component_manager/execution_host_unit_admission.hpp"
+#include "manager_liveness_rpc_internal.hpp"
 #include <manyforge_deployment/execution_runtime_contract.hpp>
 
 #include <algorithm>
-#include <limits>
 #include <manyforge_core/runtime_contract_manifest_codec.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 #include <manyforge_deployment/runtime_contract_registry.hpp>
-#include <sstream>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <string>
 #include <utility>
 
@@ -20,43 +20,16 @@ namespace ros2_control_contract =
 
 constexpr std::string_view kLaunchApiVersion =
     "manyforge.installed_target_launch.v1";
-constexpr std::string_view kReadyApiVersion =
-    "manyforge.execution-host-ready.v2";
-constexpr std::string_view kStatusApiVersion =
-    "manyforge.execution-host-status.v2";
-
-[[noreturn]] void Fail(const std::string &detail) {
-  throw ExecutionHostUnitAdmissionError(detail);
-}
-
-[[nodiscard]] std::uint64_t
-ParseCanonicalUnsigned(const std::string_view value,
-                       const std::string_view label) {
-  if (value.empty() || (value.size() > 1U && value.front() == '0')) {
-    Fail(std::string(label) + " is not a canonical unsigned integer");
-  }
-  std::uint64_t result = 0U;
-  for (const char digit : value) {
-    if (digit < '0' || digit > '9') {
-      Fail(std::string(label) + " is not a canonical unsigned integer");
-    }
-    const auto next = static_cast<std::uint64_t>(digit - '0');
-    if (result > (std::numeric_limits<std::uint64_t>::max() - next) / 10U) {
-      Fail(std::string(label) + " overflows");
-    }
-    result = result * 10U + next;
-  }
-  return result;
-}
 
 [[nodiscard]] const manyforge::deployment::CanonicalValue::Object &
 RequireObject(const manyforge::deployment::CanonicalValue &value,
-              const std::string_view label) {
+              const std::string_view path) {
   const auto *object =
       std::get_if<manyforge::deployment::CanonicalValue::Object>(
           &value.storage());
   if (object == nullptr) {
-    Fail(std::string(label) + " must be an object");
+    throw ExecutionHostUnitAdmissionError(std::string(path),
+                                          core::ProblemKind::wrong_type);
   }
   return *object;
 }
@@ -68,12 +41,13 @@ RequireText(const manyforge::deployment::CanonicalValue::Object &object,
       std::find_if(object.begin(), object.end(),
                    [&](const auto &member) { return member.first == name; });
   if (found == object.end()) {
-    Fail("native execution launch descriptor is missing " + std::string(name));
+    throw ExecutionHostUnitAdmissionError(
+        "launch_descriptor." + std::string(name), core::ProblemKind::missing);
   }
   const auto *text = std::get_if<std::string>(&found->second.storage());
   if (text == nullptr || text->empty()) {
-    Fail("native execution launch descriptor field is not text: " +
-         std::string(name));
+    throw ExecutionHostUnitAdmissionError("launch_descriptor." + std::string(name),
+                                          core::ProblemKind::wrong_type);
   }
   return *text;
 }
@@ -108,7 +82,8 @@ struct RuntimeContractFacts final {
         return offer.runtime_implementation_id.value() == implementation_id;
       });
   if (found == offers.end()) {
-    Fail("execution runtime has no component-owned contract offer");
+    throw ExecutionHostUnitAdmissionError("runtime_implementation_id",
+                                          core::ProblemKind::unknown_reference);
   }
   return found->offer_digest.value();
 }
@@ -128,7 +103,8 @@ RequireRuntimeContract(const std::string_view product_contract_id) {
             ros2_control_contract::kRetrievalContractId,
             OfferDigestForFamily(ros2_control_contract::kImplementationId)};
   }
-  Fail("execution admission received an unsupported runtime product");
+  throw ExecutionHostUnitAdmissionError("product_contract_id",
+                                        core::ProblemKind::unsupported);
 }
 
 [[nodiscard]] LaunchDescriptor
@@ -137,26 +113,41 @@ ParseLaunchDescriptor(const std::string_view bytes,
   manyforge::deployment::CanonicalValue root;
   try {
     root = manyforge::deployment::parse_strict_json_model_yaml(bytes).root();
-  } catch (const std::exception &error) {
-    Fail("execution launch descriptor is invalid: " +
-         std::string(error.what()));
+  } catch (const std::exception &) {
+    // The strict decoder's own problem (DEPLOY's ArtifactCodecError) is the
+    // finding; the launch descriptor is refused at `launch_descriptor` as not
+    // parsing, its prose is not outside text.
+    throw ExecutionHostUnitAdmissionError("launch_descriptor",
+                                          core::ProblemKind::syntax);
   }
   if (manyforge::deployment::canonical_json(root) != bytes) {
-    Fail("execution launch descriptor is not canonical JSON");
+    throw ExecutionHostUnitAdmissionError("launch_descriptor",
+                                          core::ProblemKind::not_canonical);
   }
   const auto &object =
-      RequireObject(root, "native execution launch descriptor");
-  if (object.size() != 4U ||
-      RequireText(object, "api_version") != kLaunchApiVersion ||
-      RequireText(object, "implementation_id") != contract.implementation_id ||
-      RequireText(object, "target_id") != contract.installed_target_id) {
-    Fail("execution launch descriptor differs from its closed shape");
+      RequireObject(root, "launch_descriptor");
+  if (object.size() != 4U) {
+    throw ExecutionHostUnitAdmissionError("launch_descriptor",
+                                          core::ProblemKind::cardinality);
+  }
+  if (RequireText(object, "api_version") != kLaunchApiVersion) {
+    throw ExecutionHostUnitAdmissionError("launch_descriptor.api_version",
+                                          core::ProblemKind::mismatch);
+  }
+  if (RequireText(object, "implementation_id") != contract.implementation_id) {
+    throw ExecutionHostUnitAdmissionError("launch_descriptor.implementation_id",
+                                          core::ProblemKind::mismatch);
+  }
+  if (RequireText(object, "target_id") != contract.installed_target_id) {
+    throw ExecutionHostUnitAdmissionError("launch_descriptor.target_id",
+                                          core::ProblemKind::mismatch);
   }
   const auto implementation_revision =
       RequireText(object, "implementation_revision");
   if (implementation_revision != contract.implementation_revision) {
-    Fail("execution launch descriptor selects another implementation "
-         "revision");
+    throw ExecutionHostUnitAdmissionError(
+        "launch_descriptor.implementation_revision",
+        core::ProblemKind::mismatch);
   }
   return {implementation_revision, RequireText(object, "target_id")};
 }
@@ -166,9 +157,13 @@ ParseLaunchDescriptor(const std::string_view bytes,
 std::vector<std::string> ExecutionHostUnitAdmission::launch_arguments(
     const int inherited_channel_fd,
     const manyforge::core::RuntimeEpoch &runtime_epoch) const {
-  if (inherited_channel_fd < 0 || runtime_epoch.empty()) {
-    throw std::invalid_argument(
-        "native execution launch channel or runtime epoch is invalid");
+  if (inherited_channel_fd < 0) {
+    throw ExecutionHostUnitAdmissionError("inherited_channel_fd",
+                                          core::ProblemKind::out_of_range);
+  }
+  if (runtime_epoch.empty()) {
+    throw ExecutionHostUnitAdmissionError("runtime_epoch",
+                                          core::ProblemKind::empty);
   }
   return {
       "--manyforge-managed-runtime-channel-fd",
@@ -185,81 +180,38 @@ std::vector<std::string> ExecutionHostUnitAdmission::launch_arguments(
   };
 }
 
-std::string ExecutionHostUnitAdmission::expected_ready_packet(
-    const manyforge::core::RuntimeEpoch &runtime_epoch) const {
+bool ExecutionHostUnitAdmission::ready_matches(
+    const manyforge::core::RuntimeEpoch &runtime_epoch,
+    const manyforge::link::HostReady &ready) const {
   if (runtime_epoch.empty()) {
-    throw std::invalid_argument("native execution ready epoch is empty");
+    throw ExecutionHostUnitAdmissionError("runtime_epoch",
+                                          core::ProblemKind::empty);
   }
-  return std::string(kReadyApiVersion) + " " +
-         product_.runtime_unit_id().value() + " " + runtime_epoch.value() +
-         " " + runtime_contract_offer_digest_ + " " +
-         product_.product_identity().value() + " " +
-         product_.configuration_identity().value();
+  return detail::HelloMatches(*ready.hello(), manyforge::link::Role::execution_host,
+                              runtime_epoch.value(),
+                              manyforge::link::catalog::kHostManagementFrameSchemaVersion) &&
+         ready.runtime_unit_id()->str() == product_.runtime_unit_id().value() &&
+         ready.runtime_contract_offer_digest()->str() ==
+             runtime_contract_offer_digest_ &&
+         ready.product_identity()->str() == product_.product_identity().value() &&
+         ready.configuration_identity()->str() ==
+             product_.configuration_identity().value();
 }
 
-std::string ExecutionHostUnitAdmission::expected_status_packet(
+RuntimeUnitSourceReport ExecutionHostUnitAdmission::source_report(
     const manyforge::core::RuntimeEpoch &runtime_epoch,
-    const std::uint64_t source_report_sequence) const {
-  if (runtime_epoch.empty() || source_report_sequence == 0U) {
-    throw std::invalid_argument("native execution status identity is invalid");
-  }
-  return std::string(kStatusApiVersion) + " " +
-         product_.runtime_unit_id().value() + " " + runtime_epoch.value() +
-         " " + std::to_string(source_report_sequence) + " 1 serving healthy " +
-         runtime_contract_offer_digest_ + " " +
-         product_.product_identity().value() +
-         " " + product_.configuration_identity().value() + " " +
-         std::string(product_.runtime_role_id()) +
-         " closed_no_active_effect";
-}
-
-RuntimeUnitSourceReport
-ExecutionHostUnitAdmission::parse_status_packet(
-    const manyforge::core::RuntimeEpoch &runtime_epoch,
-    const std::string_view packet) const {
-  std::istringstream stream{std::string(packet)};
-  std::vector<std::string> fields;
-  std::string field;
-  while (stream >> field) {
-    fields.push_back(std::move(field));
-  }
-  if (fields.size() != 12U && fields.size() != 14U) {
-    Fail("native execution child emitted a malformed status field count");
-  }
-  const auto sequence =
-      ParseCanonicalUnsigned(fields[3], "native source-report sequence");
-  if (sequence == 0U) {
-    Fail("native execution child emitted a malformed or foreign status");
-  }
-  std::optional<std::uint64_t> lines;
-  std::optional<std::uint64_t> bytes;
-  auto expected = expected_status_packet(runtime_epoch, sequence);
-  if (fields.size() == 14U) {
-    constexpr std::string_view line_prefix = "dropped_host_notice_lines=";
-    constexpr std::string_view byte_prefix = "dropped_host_notice_bytes=";
-    if (!fields[12].starts_with(line_prefix) ||
-        !fields[13].starts_with(byte_prefix)) {
-      Fail("execution host notice drop counter pair is malformed");
-    }
-    lines = ParseCanonicalUnsigned(
-        std::string_view(fields[12]).substr(line_prefix.size()),
-        "dropped_host_notice_lines");
-    bytes = ParseCanonicalUnsigned(
-        std::string_view(fields[13]).substr(byte_prefix.size()),
-        "dropped_host_notice_bytes");
-    expected += " " + fields[12] + " " + fields[13];
-  }
-  if (packet != expected) {
-    Fail("native execution child emitted a malformed or foreign status");
-  }
+    const std::uint64_t source_report_sequence,
+    const std::optional<std::uint64_t> dropped_host_notice_lines,
+    const std::optional<std::uint64_t> dropped_host_notice_bytes) const {
   return RuntimeUnitSourceReport(
-      product_.runtime_unit_id().value(), runtime_epoch.value(), sequence, 1U,
-      RuntimeSourcePhase::kServing, RuntimeSourceHealth::kHealthy,
-      product_.product_identity().value(),
+      product_.runtime_unit_id().value(), runtime_epoch.value(),
+      source_report_sequence, 1U, RuntimeSourcePhase::kServing,
+      RuntimeSourceHealth::kHealthy, product_.product_identity().value(),
       product_.configuration_identity().value(),
       {std::string(product_.runtime_role_id())},
       ManagedCommandSurfaceState::kClosedNoActiveEffect, {},
-      runtime_contract_offer_digest_, lines, bytes);
+      runtime_contract_offer_digest_, dropped_host_notice_lines,
+      dropped_host_notice_bytes);
 }
 
 std::optional<ExecutionHostUnitAdmission>
@@ -312,34 +264,61 @@ VerifyExecutionHostUnitForHost(
                       runtime_unit->runtime_profile_revision,
                       product->product_contract_id(),
                       product->product_contract_revision());
-  if (qualified == nullptr ||
-      requirement == bundle.value().runtime_contract_requirements.end() ||
-      qualified->offer().offer_digest.value() !=
-          contract.runtime_contract_offer_digest ||
-      !manyforge::core::CheckRuntimeContractCompatibility(
+  if (qualified == nullptr) {
+    throw ExecutionHostUnitAdmissionError("runtime_profile_id",
+                                          core::ProblemKind::unknown_reference);
+  }
+  if (requirement == bundle.value().runtime_contract_requirements.end()) {
+    throw ExecutionHostUnitAdmissionError("runtime_contract_requirements",
+                                          core::ProblemKind::missing);
+  }
+  if (qualified->offer().offer_digest.value() !=
+      contract.runtime_contract_offer_digest) {
+    throw ExecutionHostUnitAdmissionError("runtime_contract_offer_digest",
+                                          core::ProblemKind::mismatch);
+  }
+  if (!manyforge::core::CheckRuntimeContractCompatibility(
            qualified->offer(), requirement->requirement)
            .ok()) {
-    Fail("execution runtime contract admission is not qualified");
+    throw ExecutionHostUnitAdmissionError("runtime_contract_requirement",
+                                          core::ProblemKind::mismatch);
   }
-  const bool launch_environment_matches = std::find(
-      launch_environment_contracts.begin(), launch_environment_contracts.end(),
-      product->launch_environment_contract()) !=
-                                          launch_environment_contracts.end();
-  if (operating_system != product->operating_system() ||
-      !launch_environment_matches) {
-    Fail("execution runtime product is incompatible with the selected "
-         "host");
+  if (operating_system != product->operating_system()) {
+    throw ExecutionHostUnitAdmissionError("operating_system",
+                                          core::ProblemKind::mismatch);
   }
-  if (product->runtime_role_id() != contract.runtime_role_id ||
-      product->status_endpoint_role_id() != contract.status_endpoint_role_id ||
-      product->status_endpoint_contract_id() !=
-          contract.status_endpoint_contract_id ||
-      product->status_transport() != "adapter_private" ||
-      product->process_adapter_contract_id() !=
-          contract.process_adapter_contract_id ||
-      product->retrieval_contract_id() != contract.retrieval_contract_id) {
-    Fail("execution runtime product does not select the closed Manager "
-         "adapter");
+  if (std::find(launch_environment_contracts.begin(),
+                launch_environment_contracts.end(),
+                product->launch_environment_contract()) ==
+      launch_environment_contracts.end()) {
+    throw ExecutionHostUnitAdmissionError("launch_environment_contract",
+                                          core::ProblemKind::unsupported);
+  }
+  if (product->runtime_role_id() != contract.runtime_role_id) {
+    throw ExecutionHostUnitAdmissionError("runtime_role_id",
+                                          core::ProblemKind::mismatch);
+  }
+  if (product->status_endpoint_role_id() != contract.status_endpoint_role_id) {
+    throw ExecutionHostUnitAdmissionError("status_endpoint_role_id",
+                                          core::ProblemKind::mismatch);
+  }
+  if (product->status_endpoint_contract_id() !=
+      contract.status_endpoint_contract_id) {
+    throw ExecutionHostUnitAdmissionError("status_endpoint_contract_id",
+                                          core::ProblemKind::mismatch);
+  }
+  if (product->status_transport() != "adapter_private") {
+    throw ExecutionHostUnitAdmissionError("status_transport",
+                                          core::ProblemKind::unsupported);
+  }
+  if (product->process_adapter_contract_id() !=
+      contract.process_adapter_contract_id) {
+    throw ExecutionHostUnitAdmissionError("process_adapter_contract_id",
+                                          core::ProblemKind::mismatch);
+  }
+  if (product->retrieval_contract_id() != contract.retrieval_contract_id) {
+    throw ExecutionHostUnitAdmissionError("retrieval_contract_id",
+                                          core::ProblemKind::mismatch);
   }
   auto descriptor = ParseLaunchDescriptor(product->launchable_bytes(), contract);
   return ExecutionHostUnitAdmission(

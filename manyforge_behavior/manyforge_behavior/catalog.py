@@ -32,12 +32,12 @@ from manyforge_behavior.catalog_schema import (
 
 
 EXPECTED_API_VERSION = "manyforge.node_catalog.v4"
-EXPECTED_CONTENT_VERSION = "5.1.0"
+EXPECTED_CONTENT_VERSION = "5.2.0"
 BUILTIN_CATALOG_ID = "manyforge_builtin"
 # The one engine key of `runners` (catalog v4; `py_trees` in v3, OD-412).
 RUNNER_ENGINE_ID = "program_engine"
 EXPECTED_BUILTIN_CATALOG_DIGEST = (
-    "sha256:eca00404ba0e96fe1b701b37c920627eb9cfa6e75014cae88da526b816aa0799"
+    "sha256:e60871b4108a77c38f774b6b98b22b87678b90a6fb653459287ad2a935e0b9a9"
 )
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _PROGRAM_PROFILE_RE = re.compile(r"^manyforge-cell-v(\d+)$")
@@ -45,6 +45,7 @@ _ID_RE = re.compile(r"^[a-z][a-z0-9_.-]*$")
 _ENTRY_KINDS = {"leaf", "decorator", "composite"}
 _STABILITY_LEVELS = {"stable", "experimental", "deprecated"}
 _CATEGORIES = {
+    "data",
     "assistant",
     "control_flow",
     "controller",
@@ -63,6 +64,7 @@ _CATEGORIES = {
     "state",
 }
 _OWNER_APIS = {
+    "data.exchange",
     "assistant.model_request",
     "assistant.scene_context",
     "assistant.scene_selection",
@@ -82,6 +84,8 @@ _OWNER_APIS = {
     # Program's own motion-group Stop (Kernel selection Stop).
     "orchestration.operator",
     "orchestration.selection_stop",
+    # Spec 410 §4.12 (content 5.2.0): the perception component's part list.
+    "perception.part_list",
     "planning.pick_sequence",
     "planning.place_sequence",
     "scene.carried_attachment",
@@ -109,6 +113,8 @@ _TARGET_CAPABILITIES = {
     "io.gpio.wait_for_input",
     "model.kinematics.fk",
     "model.limits.joint",
+    # Spec 410 §4.12: the perception component's one command target.
+    "perception.part_list",
     "planning.motion.cartesian_path",
     "planning.motion.joint_goal",
     "planning.motion.named_target",
@@ -149,6 +155,19 @@ _CELL_CAPABILITIES = {
     "simulator.control.step",
     "simulator.entity_state.set",
 }
+# OD-505 (73) R3: the cell-global capabilities a `simulator.control` node may
+# require (the configured simulator owner's; activation_deployment_compiler_internal.cpp:94-98).
+# A catalog naming any other cell-global capability for that owner is refused
+# here, where the catalog is built, so the engine never meets one at a run.
+SIMULATOR_CELL_CAPABILITIES = frozenset(
+    {
+        "simulator.control.pause",
+        "simulator.control.play",
+        "simulator.control.reset",
+        "simulator.control.step",
+        "simulator.entity_state.set",
+    }
+)
 _DOMAIN_CAPABILITIES = {
     "component.lifecycle.disable",
     "component.lifecycle.enable",
@@ -844,6 +863,16 @@ class NodeCatalog:
             label=f"{label}.required_capabilities",
         )
         execution = self._parse_execution(raw["execution"], f"{label}.execution")
+        if execution.owner_api == "simulator.control":
+            for index, requirement in enumerate(requirements):
+                if (
+                    requirement.scope == "cell_global"
+                    and requirement.capability_id not in SIMULATOR_CELL_CAPABILITIES
+                ):
+                    raise CatalogValidationError(
+                        f"{label}.required_capabilities[{index}]: the simulator owner "
+                        f"declares no cell-global capability {requirement.capability_id!r}"
+                    )
         if kind != "leaf" and execution.timing_accepted:
             raise CatalogValidationError(
                 f"{label}.execution.timing: composites and decorators accept no timing"
@@ -1417,10 +1446,10 @@ class NodeCatalog:
                     raise CatalogValidationError(
                         f"{binding_label}.key_parameter references unknown parameter"
                     )
-                if (
-                    _schema_semantic_type(parameter.schema, self._schema_registry)
-                    != "blackboard_key"
-                ):
+                target = self._schema_registry.resolve(parameter.schema)
+                if direction == "writes" and target.additional_property_schema is not None:
+                    target = target.additional_property_schema
+                if _schema_semantic_type(target, self._schema_registry) != "blackboard_key":
                     raise CatalogValidationError(
                         f"{binding_label}.key_parameter must select a " "blackboard_key parameter"
                     )

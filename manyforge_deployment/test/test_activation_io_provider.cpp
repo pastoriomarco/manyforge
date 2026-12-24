@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/closed_schema.hpp>
 #include <manyforge_deployment/content_identity.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
@@ -82,13 +83,10 @@ Value Device(std::string id, std::optional<double> timeout = std::nullopt) {
 }
 
 Value Intent(Array devices) {
-  return Value(Object{{"api_version", Value("manyforge.deployment_intent.v3")},
+  return Value(Object{{"api_version", Value("manyforge.deployment_intent.v4")},
       {"collision_rules",
        Value(Array{Value(Object{{"clearance_m", Value(0.001)},
                    {"rule_id", Value("everything")}})})},
-                      {"compatibility", Value(Object{
-                          {"provides", Value(Array{})},
-                          {"tags", Value(Array{})}})},
                       {"attachments", Value(Array{})},
                       {"components", Value(std::move(devices))},
                       {"policies", Value(Object{})}});
@@ -226,7 +224,7 @@ TEST(ActivationIoProvider, DeviceLimitIsTheComponentsLifecycleBudget) {
                      "lifecycle_command_timeout_s", Value(120.0)));
   EXPECT_THROW(
       detail::parse_activation_deployment_intent(Intent(Array{device}), {}),
-      std::invalid_argument);
+      c::ProblemError);
 }
 
 TEST(ActivationIoProvider,
@@ -235,7 +233,7 @@ TEST(ActivationIoProvider,
     auto device = With(Device("station"), key, Value(Object{}));
     EXPECT_THROW(
         detail::parse_activation_deployment_intent(Intent(Array{device}), {}),
-        std::invalid_argument);
+        c::ProblemError);
   }
   auto device = Device("station");
   const auto configuration = *device.find_object_member("configuration");
@@ -244,7 +242,7 @@ TEST(ActivationIoProvider,
            With(configuration, "default_fault_stop_profile", Value(Object{})));
   EXPECT_THROW(
       detail::parse_activation_deployment_intent(Intent(Array{device}), {}),
-      std::invalid_argument);
+      c::ProblemError);
 }
 TEST(ActivationIoProvider,
      InputOnlySelectsActualManifestOffersWithoutInstallingOutputCommandSchema) {
@@ -279,6 +277,8 @@ TEST(ActivationIoProvider,
     auto configuration = *device.find_object_member("configuration");
     auto runtime = *configuration.find_object_member("runtime_configuration");
     auto signals = runtime.find_object_member("io_signals")->as_array();
+    const auto signal_name =
+        signals.front().find_object_member("signal_name")->as_string();
     if (arm_provider) {
       auto row = With(signals.front(), "update_mode", Value("sampled"));
       row = With(row, "freshness",
@@ -306,17 +306,19 @@ TEST(ActivationIoProvider,
       (void)detail::materialize_prepared_activation(
           root, {}, intent, c::CellId("invalid_io_cell"), profiles, false);
       FAIL() << "foreign/arm I/O source accepted on generic device";
-    } catch (const d::ClosedSchemaError &error) {
-      EXPECT_TRUE(arm_provider);
-      EXPECT_NE(std::string(error.what()).find(
-                    "unknown discriminator controller_input"),
-                std::string::npos);
-    } catch (const std::invalid_argument &error) {
-      EXPECT_FALSE(arm_provider);
-      EXPECT_NE(std::string(error.what())
-                    .find("I/O-only component has an invalid signal owner "
-                          "or name"),
-                std::string::npos);
+    } catch (const c::ProblemError &error) {
+      if (arm_provider) {
+        // The generic device's closed schema has no controller_input arm.
+        EXPECT_EQ(error.problem().path,
+                  "manyforge.value_schema.runtime.io_provider_execution.v1."
+                  "io_signals[0].provider.profile");
+        EXPECT_EQ(error.problem().problem, c::ProblemKind::unknown_member);
+      } else {
+        EXPECT_EQ(error.problem().path,
+                  "components[station].configuration.runtime_configuration."
+                  "io_signals[" + signal_name + "].controllable_component_id");
+        EXPECT_EQ(error.problem().problem, c::ProblemKind::mismatch);
+      }
     }
   }
 }

@@ -79,12 +79,12 @@ def _removed_runtime_option(argv: Sequence[str]) -> str | None:
 def _open_startup_scenario_document(
     state: ComposerState, headless_client: Any, project_path: str
 ) -> None:
-    """Open the startup project through the one Load path, or start empty.
+    """Open the startup project through the one Load path.
 
     Any refusal (for example a Scenario still applied in Manager) logs one
     warning and records the notice the GUI shows; Composer still starts
-    serving. A refusal before the workspace commit leaves it empty. There is
-    no retry; it runs once the headless API listens.
+    serving. A refusal before the workspace commit leaves no Draft open. There
+    is no retry; it runs once the headless API listens.
     """
 
     try:
@@ -98,21 +98,36 @@ def _open_startup_scenario_document(
         end = row["end"]
         if end["outcome"] != "succeeded":
             # The orchestrated Load ended at a failed step; nothing is retried.
-            raise _StartupLoadFailed({"code": end["code"], "message": end["code"]})
+            raise _StartupLoadFailed(end["error"])
     except Exception as error:  # Every refused startup load takes this one path.
         detail = getattr(error, "detail", None)
         code = detail.get("code") if isinstance(detail, dict) else None
-        reason = (
-            str(detail.get("message") if isinstance(detail, dict) else error)
-            or type(error).__name__
+        reason = detail.get("reason") if isinstance(detail, dict) else None
+        logging.getLogger(__name__).warning(
+            "Startup project %s was not activated: %s; typed error: %s",
+            project_path, detail.get("message") if isinstance(detail, dict) else error,
+            getattr(error, "typed", None), exc_info=code is None,
         )
-        message = f"Startup project {project_path} was not activated: {reason}"
-        logging.getLogger(__name__).warning("%s", message, exc_info=code is None)
         state.startup_scenario_notice = {
             "path": project_path,
             "code": code if isinstance(code, str) else "startup_scenario_load_failed",
-            "message": message,
+            "reason": reason if isinstance(reason, str) else None,
         }
+
+
+def _open_start_workspace(
+    state: ComposerState, headless_client: Any, startup_project: str | None
+) -> None:
+    """Load the startup project, if one is given; without an open Draft after
+    that, open the Drafts of the built-in Untitled Scenario."""
+
+    if startup_project is not None:
+        _open_startup_scenario_document(state, headless_client, startup_project)
+    from manyforge_composer.backend.routes_scenario_documents import (
+        open_untitled_drafts,
+    )
+
+    open_untitled_drafts(state)
 
 
 def _wait_for_headless_listening(headless_client: Any) -> None:
@@ -144,8 +159,11 @@ class _StartupLoadFailed(RuntimeError):
     """The startup Load's row ended other than `succeeded`; carries its code."""
 
     def __init__(self, error: dict) -> None:
-        super().__init__(error.get("message", ""))
-        self.detail = error
+        super().__init__(error["code"])
+        # The row's typed error whole (cause, producer, external_text), logged;
+        # the notice names its code.
+        self.typed = error
+        self.detail = {"code": error["code"], "reason": error.get("reason"), "message": error["code"]}
 
 
 def _application_start_id(text: str) -> int:
@@ -181,8 +199,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--mcp-http",
-        action="store_true",
-        help="enable the optional stateless MCP adapter at /mcp/ (requires the mcp extra)",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "serve the stateless MCP adapter at /mcp/ (on by default; requires the"
+            " mcp extra, which the image has); --no-mcp-http turns it off"
+        ),
     )
     parser.add_argument(
         "--settings-dir",
@@ -230,12 +252,10 @@ def main() -> None:
             enable_mcp=args.mcp_http,
             settings_store=ComposerSettingsStore(settings_dir),
         )
-        if args.startup_scenario_document is not None:
-            if headless_client is None:
-                parser.error("--startup-scenario-document requires --headless-api-url")
-            _open_startup_scenario_document(
-                state, headless_client, args.startup_scenario_document
-            )
+        if headless_client is not None:
+            _open_start_workspace(state, headless_client, args.startup_scenario_document)
+        elif args.startup_scenario_document is not None:
+            parser.error("--startup-scenario-document requires --headless-api-url")
         # The application middleware already emits bounded structured access
         # records. Uvicorn's per-request duplicate is unbounded hot-path I/O
         # and can delay the control WebSocket under read-heavy workloads.

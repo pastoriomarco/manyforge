@@ -1,6 +1,7 @@
 #pragma once
 
 #include <manyforge_component_manager/manager_apply_journal.hpp>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_component_manager/selected_runtime_composition.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 #include <mutex>
@@ -9,9 +10,9 @@
 namespace manyforge::component_manager {
 
 class ManagerSelectedRuntimeCompositionCoordinatorError final
-    : public std::runtime_error {
+    : public ManagerProblemError {
 public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 /// Sends the Apply's one host call to the execution host that

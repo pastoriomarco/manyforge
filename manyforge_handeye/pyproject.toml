@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "manyforge_handeye"
+version = "0.5.0"
+description = "Hand-eye calibration of a ManyForge camera component (offline, its own container)"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Marco Pastorio" }]
+requires-python = ">=3.11"
+# rclpy, tf2_ros and sensor_msgs come from the ROS install of the base image.
+dependencies = [
+    "fastapi>=0.111",
+    "numpy>=2.0",
+    "opencv-python-headless==4.12.0.88",
+    "pydantic>=2.7",
+    "uvicorn[standard]>=0.30",
+    "websockets==16.0",
+]
+
+[tool.setuptools]
+# Flat layout: the directory containing this pyproject.toml IS the package.
+package-dir = { "manyforge_handeye" = "." }
+packages = ["manyforge_handeye"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

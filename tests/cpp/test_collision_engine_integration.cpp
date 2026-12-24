@@ -238,7 +238,7 @@ TEST(CollisionEngineSelfCoverage, MasterOnlyGroupIncludesItsCrossBranchMimic) {
        core::ModelRevision("r1"), core::FrameRoleId("base"), "base"}};
   const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "base", bodies, frames);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   auto snapshot = minimal_snapshot();
   snapshot.bodies = projection.value().component_bodies;
   snapshot.component_model_frames = projection.value().component_model_frames;
@@ -419,7 +419,7 @@ TEST(CollisionEngineSelfCoverage, NamedStateMapsByNameEvenWhenItsCountEqualsTheM
        core::ModelRevision("r1"), core::FrameRoleId("base"), "base"}};
   const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "base", bodies, frames);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   auto snapshot = minimal_snapshot();
   snapshot.bodies = projection.value().component_bodies;
   snapshot.component_model_frames = projection.value().component_model_frames;
@@ -517,7 +517,7 @@ TEST(CollisionEngineSelfCoverage, RetainsEverySrdfEnabledSelfPairAndMatchesIndep
        core::ModelRevision("model-1"), core::FrameRoleId("base"), "base_link"}};
   const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "base_link", bodies, model_frames);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   auto snapshot = minimal_snapshot();
   snapshot.bodies = projection.value().component_bodies;
   snapshot.component_model_frames = projection.value().component_model_frames;
@@ -1022,7 +1022,7 @@ TEST(ManyForgeCollisionEngineTest,
        core::ModelRevision("model-1"), core::FrameRoleId("base"), "base_link"}};
   const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "base_link", bodies, model_frames);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
 
   // A box 4 m from the robot base: clear at margin 0, inside a 10 m margin.
   auto snapshot = minimal_snapshot();
@@ -1106,6 +1106,18 @@ TEST(ManyForgeCollisionEngineTest,
     EXPECT_FALSE(touches_box(*observation.pair));
   }
 
+  // A snapshot the engine cannot take says why.
+  auto broken = snapshot;
+  ++broken.revision.revision_id;
+  broken.revision.content_hash = "sha256:broken";
+  broken.bodies.push_back(broken.bodies.front());
+  const auto refused = engine.check_runtime(
+      broken, {positions, 0, 50'000'000, core::CollisionDistanceRequestMode::kNone, {}});
+  EXPECT_EQ(refused.status, core::RuntimeCollisionQueryStatus::kInconclusive);
+  EXPECT_EQ(refused.failure_reason, core::RuntimeCollisionQueryFailureReason::kSnapshotSyncFailed);
+  EXPECT_EQ(refused.failure_text,
+            "duplicate collision body id: " + broken.bodies.front().body_id);
+
   // A later query without margins is back at margin 0.
   query.query_id = "clearance-reset";
   query.clearance_margins.reset();
@@ -1149,7 +1161,7 @@ TEST(ManyForgeCollisionEngineTest, ClearanceMarginClassifiesAFingerMeshNearAnObs
        core::ModelRevision("model-1"), core::FrameRoleId("base"), "link_base"}};
   const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "link_base", bodies, model_frames);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
 
   // The arm pose, and every geometry's world bounding sphere at it (the
   // fingers stay at their neutral position, as the engine keeps them).
@@ -1338,10 +1350,13 @@ TEST(CollisionEngineSelfCoverage, PassiveToolCollisionLinksProjectThroughTheDefa
   const auto uncovered = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "base", bodies, passive_tool_frames());
   ASSERT_FALSE(uncovered.ok());
-  EXPECT_NE(uncovered.error().message.find(
-                "retained native geometry has no compiler-owned collision-body mapping"),
-            std::string::npos)
-      << uncovered.error().message;
+  EXPECT_EQ(uncovered.error().code, "invariant_violation");
+  const auto* problem = uncovered.error().details.Asvalidation_problem();
+  ASSERT_NE(problem, nullptr);
+  ASSERT_NE(problem->problem, nullptr);
+  EXPECT_EQ(problem->problem->problem, manyforge::link::ProblemKind::missing);
+  EXPECT_NE(problem->problem->path.find(".collision_body"), std::string::npos)
+      << problem->problem->path;
 
   std::size_t index = 0;
   for (const auto* link : {"tool_body", "tool_jaw"}) {
@@ -1351,7 +1366,7 @@ TEST(CollisionEngineSelfCoverage, PassiveToolCollisionLinksProjectThroughTheDefa
   }
   const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "base", bodies, passive_tool_frames());
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   const auto& projected = projection.value();
   ASSERT_EQ(projected.component_bodies.size(), 4U);
   for (const auto& expected_body :
@@ -1412,7 +1427,7 @@ TEST(CollisionEngineSelfCoverage, VisualOnlyToolFrameProjectsWithoutACollisionBo
   const auto bodies = passive_tool_robot_bodies();
   const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "base", bodies, passive_tool_frames());
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   const auto& projected = projection.value();
   EXPECT_EQ(projected.component_bodies.size(), 2U);
   ASSERT_EQ(projected.component_model_frames.size(), 2U);
@@ -1436,6 +1451,139 @@ TEST(CollisionEngineSelfCoverage, VisualOnlyToolFrameProjectsWithoutACollisionBo
   const auto result = check(engine, snapshot, query);
   ASSERT_EQ(result.engine_status, CollisionEngineStatus::kOk);
   EXPECT_FALSE(result.in_collision);
+}
+
+// OD-650 (4c): a root camera has a collision box and no command target, so
+// the projection receives frames for the robot only (or for nothing). Its
+// body is placed by its compiled frame, like every component body, and stays
+// in the collision world at its cell pose (base is the cell frame; the camera
+// sits at x 0.5, z 0.3 and spans 0.1 m). The camera is static, and the engine
+// skips static/static pairs (OD-359), so the arm link carries its box out to
+// x 0.5: it overlaps the camera at q=0 and is clear of it at q=1.
+ManyForgeCollisionEngine::SharedModelPtr load_camera_cell_model(const TemporaryModel& temporary) {
+  const auto urdf = temporary.root / "camera_cell.urdf";
+  const auto srdf = temporary.root / "camera_cell.srdf";
+  {
+    std::ofstream model(urdf);
+    model << R"(<robot name="camera_cell">
+      <link name="base"><collision><geometry><box size="0.1 0.1 0.1"/></geometry></collision></link>
+      <link name="arm_link"><collision><origin xyz="0.5 0 0.25"/><geometry><box size="0.05 0.05 0.4"/></geometry></collision></link>
+      <link name="camera_link"><collision><geometry><box size="0.1 0.1 0.1"/></geometry></collision></link>
+      <joint name="joint" type="revolute"><parent link="base"/><child link="arm_link"/>
+        <origin xyz="0 0 0.05"/><axis xyz="0 0 1"/><limit lower="-1" upper="1" effort="1" velocity="1"/></joint>
+      <joint name="camera_mount" type="fixed"><parent link="base"/><child link="camera_link"/>
+        <origin xyz="0.5 0 0.3"/></joint></robot>)";
+    std::ofstream semantic(srdf);
+    semantic << R"(<robot name="camera_cell"><group name="arm"><joint name="joint"/></group></robot>)";
+  }
+  return ManyForgeCollisionEngine::load_shared_model(
+      "camera_cell", urdf, srdf, {}, "arm");
+}
+
+std::vector<manyforge::collision::RetainedComponentCollisionBodyProjectionInput>
+camera_cell_bodies() {
+  namespace core = manyforge::core;
+  std::vector<manyforge::collision::RetainedComponentCollisionBodyProjectionInput> bodies;
+  for (const auto* link : {"base", "arm_link"}) {
+    bodies.push_back({core::ControllableComponentId("robot"), core::ModelInstanceId("robot"),
+                      core::ModelRevision("r1"), core::CollisionBodyRoleId(link), 0, link});
+  }
+  bodies.push_back({core::ControllableComponentId("camera"), core::ModelInstanceId("camera"),
+                    core::ModelRevision("c1"), core::CollisionBodyRoleId("camera_link"), 0,
+                    "camera_link"});
+  return bodies;
+}
+
+constexpr const char* kCameraBodyId =
+    "component/camera/model/camera/body/camera_link/collision/0";
+
+TEST(CollisionEngineSelfCoverage, TargetLessCameraBodyProjectsAndCollidesAtItsCellPose) {
+  namespace core = manyforge::core;
+  TemporaryModel temporary;
+  const auto shared = load_camera_cell_model(temporary);
+  const auto bodies = camera_cell_bodies();
+  // Frames exist only for the robot: the camera occurrence has none.
+  const std::vector<manyforge::collision::RetainedComponentModelFrameProjectionInput> robot_frames{
+      {core::ControllableComponentId("robot"), core::ModelInstanceId("robot"),
+       core::ModelRevision("r1"), core::FrameRoleId("base"), "base"}};
+
+  const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
+      shared, "base", bodies, robot_frames);
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
+  const auto& projected = projection.value();
+  ASSERT_EQ(projected.component_bodies.size(), 3U);
+  ASSERT_EQ(projected.component_model_frames.size(), 1U);
+  const auto camera = std::find_if(projected.component_bodies.begin(),
+                                   projected.component_bodies.end(), [](const auto& candidate) {
+                                     return candidate.body_id == kCameraBodyId;
+                                   });
+  ASSERT_NE(camera, projected.component_bodies.end());
+  EXPECT_EQ(camera->frame_id, "camera_link");
+  EXPECT_EQ(camera->geometries.size(), 1U);
+
+  // The arm box overlaps the camera at q=0 and is clear of it at q=1. The
+  // pair is canonical: the camera's id sorts before the robot's.
+  ManyForgeCollisionEngine engine(shared,
+                                  ManyForgeCollisionEngine::make_shared_scene_cache(shared));
+  auto snapshot = minimal_snapshot();
+  snapshot.bodies = projected.component_bodies;
+  snapshot.component_model_frames = projected.component_model_frames;
+  snapshot.body_count = snapshot.bodies.size();
+  snapshot.geometry_count = snapshot.bodies.size();
+  const core::CollisionPairId expected{
+      kCameraBodyId, "component/robot/model/robot/body/arm_link/collision/0"};
+  const auto has_pair = [&](const CollisionResult& result) {
+    return std::find(result.normalized_pairs.begin(), result.normalized_pairs.end(), expected) !=
+           result.normalized_pairs.end();
+  };
+  CollisionQuery query;
+  query.query_id = "target-less-camera-q0";
+  query.robot_state.joint_names = {"joint"};
+  query.robot_state.positions_rad = {0.0};
+  const auto hit = check(engine, snapshot, query);
+  ASSERT_EQ(hit.engine_status, CollisionEngineStatus::kOk);
+  EXPECT_TRUE(hit.in_collision);
+  EXPECT_TRUE(has_pair(hit));
+
+  query.query_id = "target-less-camera-q1";
+  query.robot_state.positions_rad = {1.0};
+  const auto clear = check(engine, snapshot, query);
+  ASSERT_EQ(clear.engine_status, CollisionEngineStatus::kOk);
+  EXPECT_FALSE(clear.in_collision);
+  EXPECT_FALSE(has_pair(clear));
+}
+
+TEST(CollisionEngineSelfCoverage, CollisionBodiesProjectWithoutAnyModelFrame) {
+  namespace core = manyforge::core;
+  TemporaryModel temporary;
+  const auto shared = load_camera_cell_model(temporary);
+  const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
+      shared, "base", camera_cell_bodies(), {});
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
+  const auto& projected = projection.value();
+  EXPECT_EQ(projected.component_bodies.size(), 3U);
+  EXPECT_TRUE(projected.component_model_frames.empty());
+
+  // Component bodies live in the engine's model, so the world loads and
+  // checks without a frame.
+  ManyForgeCollisionEngine engine(shared,
+                                  ManyForgeCollisionEngine::make_shared_scene_cache(shared));
+  auto snapshot = minimal_snapshot();
+  snapshot.bodies = projected.component_bodies;
+  snapshot.body_count = snapshot.bodies.size();
+  snapshot.geometry_count = snapshot.bodies.size();
+  CollisionQuery query;
+  query.query_id = "no-model-frames-q0";
+  query.robot_state.joint_names = {"joint"};
+  query.robot_state.positions_rad = {0.0};
+  const auto hit = check(engine, snapshot, query);
+  ASSERT_EQ(hit.engine_status, CollisionEngineStatus::kOk);
+  EXPECT_TRUE(hit.in_collision);  // the arm box meets the camera body
+  query.query_id = "no-model-frames-q1";
+  query.robot_state.positions_rad = {1.0};
+  const auto clear = check(engine, snapshot, query);
+  ASSERT_EQ(clear.engine_status, CollisionEngineStatus::kOk);
+  EXPECT_FALSE(clear.in_collision);
 }
 
 }  // namespace

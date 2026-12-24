@@ -56,7 +56,8 @@ constexpr char kDigest5[] =
           std::make_shared<const LogicalSceneSnapshotDTO>(std::move(logical_scene)),
           10,
           {std::move(world),
-           testing::make_test_logical_scene(binding)->configured_collision_policy}};
+           testing::make_test_logical_scene(binding)->configured_collision_policy},
+          {}};
 }
 
 [[nodiscard]] CollisionWorldLeaseInventory successor_projection(
@@ -161,8 +162,7 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
   Result<RuntimeParticipantBindingDTO> resolve_binding(
       const OperationIntentDTO& operation) const override {
     if (operation.participants.size() != 1U) {
-      return Result<RuntimeParticipantBindingDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture requires one participant", {}});
+      return Result<RuntimeParticipantBindingDTO>::Err(MakeError("invalid_request"));
     }
     return Result<RuntimeParticipantBindingDTO>::Ok(
         std::holds_alternative<CapabilityCommandIntentDTO>(operation.participants.front().payload)
@@ -172,27 +172,23 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
 
   Result<ExecuteRequestDTO> prepare_motion(const OperationIntentDTO& operation) override {
     if (operation.participants.size() != 1U) {
-      return Result<ExecuteRequestDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture requires one participant", {}});
+      return Result<ExecuteRequestDTO>::Err(MakeError("invalid_request"));
     }
     const auto* motion =
         std::get_if<MotionParticipantIntentDTO>(&operation.participants.front().payload);
     if (motion == nullptr) {
-      return Result<ExecuteRequestDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture requires motion", {}});
+      return Result<ExecuteRequestDTO>::Err(MakeError("invalid_request"));
     }
     auto request =
         testing::make_test_execute_request({"joint1", "joint2"}, operation.program_run_id);
     const auto binding = motion_binding_ ? *motion_binding_ : arm_runtime_binding();
     if (!binding.motion_endpoint) {
-      return Result<ExecuteRequestDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture motion endpoint capture is absent", {}});
+      return Result<ExecuteRequestDTO>::Err(MakeError("invalid_request"));
     }
     {
       const auto& endpoint = *binding.motion_endpoint;
       if (!tcp_selector_admits(motion->tcp_endpoint, endpoint, std::nullopt))
-        return Result<ExecuteRequestDTO>::Err(
-            ErrorDTO{"invalid_request", "fixture endpoint capture differs from motion", {}});
+        return Result<ExecuteRequestDTO>::Err(MakeError("invalid_request"));
       request.binding.tcp_frame = ResolvedComponentModelFrameDTO{
           binding.controllable_component_id, endpoint.frame.model_instance_id,
           endpoint.frame.reference.frame_id, endpoint.frame.compiled_frame_name,
@@ -213,8 +209,7 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
     } else if (const auto* path = std::get_if<CartesianPathDTO>(&motion->motion)) {
       request.motion = *path;
     } else {
-      return Result<ExecuteRequestDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture motion is unsupported", {}});
+      return Result<ExecuteRequestDTO>::Err(MakeError("invalid_request"));
     }
     // The fixture admits a rule the way the kernel does: bodies become ids.
     for (const auto& rule : motion->collision_rules) {
@@ -266,10 +261,8 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
     if (!operation.expected_scene_revision.has_value() ||
         *operation.expected_scene_revision !=
             projection_inventory.projection_binding.projection_revision.scene_revision) {
-      return Result<MotionPreviewResultDTO>::Err(
-          ErrorDTO{"scene_changed_during_validation",
-                   "fixture preview intent does not name its exact projection",
-                   {{"reason", "motion_preview_scene_revision_mismatch"}}});
+      return Result<MotionPreviewResultDTO>::Err(MakeError(
+          "scene_changed_during_validation", ErrorReason::motion_preview_scene_revision_mismatch));
     }
     auto prepared = prepare_motion(operation);
     if (!prepared.ok()) {
@@ -282,8 +275,11 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
     expected_scene_revisions.push_back(*operation.expected_scene_revision);
     planning_attempt_indices.push_back(planning_attempt_index);
     if (fail_first_with_start_collision && requests.size() == 1U) {
-      return Result<MotionPreviewResultDTO>::Err(ErrorDTO{
-          "collision", "fixture start state is in collision", {{"failure_stage", "start_state"}}});
+      // The planner's start-state collision refusal (planning_failed, stage start_state).
+      link::ErrorDetailsPlanningFailureT details;
+      details.failure_stage = "start_state";
+      return Result<MotionPreviewResultDTO>::Err(
+          MakeError(kErrorPlanningFailed, std::move(details)));
     }
 
     std::vector<double> final_positions(start_state.positions_rad.size(),
@@ -404,8 +400,7 @@ class FakeSceneCandidatePreview final : public ISceneCandidatePreview, public IS
     const auto* attach = std::get_if<AttachCarriedObjectRequestDTO>(&request.request.operation);
     const auto* detach = std::get_if<DetachCarriedObjectRequestDTO>(&request.request.operation);
     if ((attach == nullptr) == (detach == nullptr) || !request.frame_resolution.has_value()) {
-      return Result<SceneCandidatePreviewDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture candidate is incomplete", {}});
+      return Result<SceneCandidatePreviewDTO>::Err(MakeError("invalid_request"));
     }
 
     auto logical_scene = *predecessor_.logical_scene;
@@ -453,8 +448,7 @@ class FakeSceneCandidatePreview final : public ISceneCandidatePreview, public IS
                                        SceneUpdateStatusDTO::kGeometryChanged,
                                        ContentDigest(kDigest5)};
     if (!candidate.valid()) {
-      return Result<SceneCandidatePreviewDTO>::Err(
-          ErrorDTO{"invariant_violation", "fixture candidate is invalid", {}});
+      return Result<SceneCandidatePreviewDTO>::Err(MakeError("invariant_violation"));
     }
     return Result<SceneCandidatePreviewDTO>::Ok(std::move(candidate));
   }
@@ -496,7 +490,7 @@ class FakeSceneCandidatePreview final : public ISceneCandidatePreview, public IS
         predecessor_.logical_scene->objects.begin(), predecessor_.logical_scene->objects.end(),
         [&](const auto& object) { return object.scene_resource_id == id; });
     if (found == predecessor_.logical_scene->objects.end()) {
-      return Result<Pose3DTO>::Err(ErrorDTO{"object_not_found", "fixture object is absent", {}});
+      return Result<Pose3DTO>::Err(MakeError("object_not_found"));
     }
     if (const auto* fixed = std::get_if<CellFixedSceneObjectPlacementDTO>(&found->placement)) {
       return Result<Pose3DTO>::Ok(fixed->pose_in_cell);
@@ -529,8 +523,7 @@ class FakeSceneCandidateProjection final : public IPlannerSceneProjection {
                                                         ProjectionLeaseId lease_id) override {
     ++retain_call_count;
     if (revision != predecessor_.projection_binding.projection_revision) {
-      return Result<CollisionWorldLeaseInventory>::Err(
-          ErrorDTO{"stale_revision", "fixture projection is stale", {}});
+      return Result<CollisionWorldLeaseInventory>::Err(MakeError("stale_revision"));
     }
     auto retained = predecessor_;
     retained.projection_binding.projection_lease_id = std::move(lease_id);
@@ -573,8 +566,7 @@ class FakeSceneCandidateProjection final : public IPlannerSceneProjection {
       const SceneFrameResolutionQueryDTO& query) const override {
     ++current_frame_call_count;
     if (!query.valid()) {
-      return Result<SceneFrameResolutionReceiptDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture frame query is invalid", {}});
+      return Result<SceneFrameResolutionReceiptDTO>::Err(MakeError("invalid_request"));
     }
     const auto& selector = std::get<TargetCarrierSceneFrameRefDTO>(query.selector);
     return Result<SceneFrameResolutionReceiptDTO>::Ok(SceneFrameResolutionReceiptDTO{
@@ -614,8 +606,7 @@ class FakeSceneCandidateProjection final : public IPlannerSceneProjection {
     last_predecessor_binding = predecessor_binding;
     last_candidate_lease_id = candidate_lease_id;
     if (!candidate.valid()) {
-      return Result<CollisionWorldLeaseInventory>::Err(
-          ErrorDTO{"invalid_request", "fixture candidate is invalid", {}});
+      return Result<CollisionWorldLeaseInventory>::Err(MakeError("invalid_request"));
     }
     auto projected = predecessor_;
     projected.projection_binding = {candidate.proposed_projection_revision,
@@ -750,7 +741,7 @@ TEST(PickCandidateGrid, PreservesDeterministicPickThenApproachOrdering) {
 
   auto grid = PickCandidateGrid::Create(box_object(), object_pose, value);
 
-  ASSERT_TRUE(grid.ok()) << grid.error().message;
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
   ASSERT_EQ(grid.value().size(), 6U);
   auto first = grid.value().candidate(0U);
   auto second = grid.value().candidate(1U);
@@ -778,7 +769,7 @@ TEST(PickCandidateGrid, DefaultApproachEnvelopePreservesHistoricalFiveToTenCenti
 
   auto grid = PickCandidateGrid::Create(box_object(), Pose3DTO{}, value);
 
-  ASSERT_TRUE(grid.ok()) << grid.error().message;
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
   ASSERT_EQ(grid.value().size(), 6U);
   auto first = grid.value().candidate(0U);
   auto last = grid.value().candidate(5U);
@@ -801,10 +792,10 @@ TEST(PickCandidateGrid, VerticalPickPreservesObjectHeadingAndIgnoresRpyGrid) {
 
   auto grid = PickCandidateGrid::Create(box_object(), object_pose, value);
 
-  ASSERT_TRUE(grid.ok()) << grid.error().message;
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
   ASSERT_EQ(grid.value().size(), 1U);
   auto candidate = grid.value().candidate(0U);
-  ASSERT_TRUE(candidate.ok()) << candidate.error().message;
+  ASSERT_TRUE(candidate.ok()) << candidate.error().code;
   const auto& orientation = candidate.value().pick_pose.orientation;
   const auto rotate = [&](const std::array<double, 3U>& vector) {
     const double xx = orientation.x * orientation.x;
@@ -843,9 +834,9 @@ TEST(PickCandidateGrid, AppliesMinimumTcpHeightToEveryLinkedPose) {
 
   auto grid = PickCandidateGrid::Create(box_object(), Pose3DTO{{0.0, 0.0, 0.1}, {}}, value);
 
-  ASSERT_TRUE(grid.ok()) << grid.error().message;
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
   auto candidate = grid.value().candidate(0U);
-  ASSERT_TRUE(candidate.ok()) << candidate.error().message;
+  ASSERT_TRUE(candidate.ok()) << candidate.error().code;
   EXPECT_TRUE(candidate.value().min_tcp_z_applied);
   EXPECT_DOUBLE_EQ(candidate.value().pick_pose.position_m.z_m, 0.8);
   EXPECT_DOUBLE_EQ(candidate.value().approach_pose.position_m.z_m, 0.85);
@@ -867,8 +858,8 @@ TEST(PickCandidateGrid, UsesTheDeclaredResolvedOrCandidateTcpOffsetBasis) {
   auto resolved_grid = PickCandidateGrid::Create(box_object(), Pose3DTO{}, resolved);
   auto candidate_grid = PickCandidateGrid::Create(box_object(), Pose3DTO{}, candidate_tcp);
 
-  ASSERT_TRUE(resolved_grid.ok()) << resolved_grid.error().message;
-  ASSERT_TRUE(candidate_grid.ok()) << candidate_grid.error().message;
+  ASSERT_TRUE(resolved_grid.ok()) << resolved_grid.error().code;
+  ASSERT_TRUE(candidate_grid.ok()) << candidate_grid.error().code;
   auto resolved_pose = resolved_grid.value().candidate(0U);
   auto candidate_pose = candidate_grid.value().candidate(0U);
   ASSERT_TRUE(resolved_pose.ok());
@@ -885,7 +876,7 @@ TEST(PickCandidateGrid, RejectsInvalidOrOversizedGridsBeforePlanning) {
   reversed.pick_offset_envelope.position_max_m = {0.0, 0.0, 0.0};
   auto invalid = PickCandidateGrid::Create(box_object(), Pose3DTO{}, reversed);
   ASSERT_FALSE(invalid.ok());
-  EXPECT_EQ(invalid.error().details.at("reason"), "pick_candidate_grid_axis_reversed");
+  EXPECT_TRUE(HasReason(invalid.error(), ErrorReason::pick_candidate_grid_axis_reversed));
 
   auto oversized = config();
   oversized.maximum_candidate_count = 100U;
@@ -894,7 +885,293 @@ TEST(PickCandidateGrid, RejectsInvalidOrOversizedGridsBeforePlanning) {
   oversized.approach_offset_envelope.position_max_m = {};
   auto rejected = PickCandidateGrid::Create(box_object(), Pose3DTO{}, oversized);
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"), "pick_candidate_count_exceeded");
+  EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::pick_candidate_count_exceeded));
+}
+
+// OD-469 P2-6: grasp set x symmetry x the offset grid.
+
+[[nodiscard]] QuaternionDTO multiply(const QuaternionDTO& left, const QuaternionDTO& right) {
+  return {left.w * right.x + left.x * right.w + left.y * right.z - left.z * right.y,
+          left.w * right.y - left.x * right.z + left.y * right.w + left.z * right.x,
+          left.w * right.z + left.x * right.y - left.y * right.x + left.z * right.w,
+          left.w * right.w - left.x * right.x - left.y * right.y - left.z * right.z};
+}
+
+[[nodiscard]] std::array<double, 3U> rotate(const QuaternionDTO& q,
+                                            const std::array<double, 3U>& v) {
+  const auto r = multiply(multiply(q, QuaternionDTO{v[0], v[1], v[2], 0.0}),
+                          QuaternionDTO{-q.x, -q.y, -q.z, q.w});
+  return {r.x, r.y, r.z};
+}
+
+[[nodiscard]] QuaternionDTO axis_rotation(const std::array<double, 3U>& axis,
+                                          const double radians) {
+  const double s = std::sin(radians / 2.0);
+  return {axis[0] * s, axis[1] * s, axis[2] * s, std::cos(radians / 2.0)};
+}
+
+void expect_direction(const std::array<double, 3U>& actual,
+                      const std::array<double, 3U>& expected, const double tolerance = 1e-9) {
+  EXPECT_NEAR(actual[0], expected[0], tolerance);
+  EXPECT_NEAR(actual[1], expected[1], tolerance);
+  EXPECT_NEAR(actual[2], expected[2], tolerance);
+}
+
+// A Giotto-marker-like part: x along the axis, a fingers grasp across the
+// barrel from the part's +z side (TCP x along the part axis, TCP z = -part z).
+[[nodiscard]] PartGraspModelDTO marker_model() {
+  PartGraspModelDTO model;
+  model.grasps.push_back({Pose3DTO{{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0, 0.0}}, {0.0, 0.0, 1.0}});
+  model.discrete_rotations.push_back({});
+  model.continuous_axes.push_back({1.0, 0.0, 0.0});
+  return model;
+}
+
+TEST(PickCandidateGrid, MissingGraspModelIsTheOneDefaultGraspOfTheBaseToolOrientation) {
+  auto value = config();
+  value.base_tool_orientation_rpy_deg = {180.0, 0.0, 30.0};
+  value.approach_offset_envelope.position_min_m = {0.0, 0.0, 0.08};
+  value.approach_offset_envelope.position_max_m = {0.0, 0.0, 0.08};
+  // The base tool orientation stays in the base frame: a turned and tilted
+  // object changes neither the orientation nor the approach direction.
+  const Pose3DTO object_pose{{0.3, -0.1, 0.05}, axis_rotation({0.6, 0.0, 0.8}, 1.0)};
+  auto with_flag = value;
+  with_flag.approach_offset_basis.use_grasp_approach_frame = true;
+
+  auto grid = PickCandidateGrid::Create(box_object(), object_pose, value);
+  auto flagged = PickCandidateGrid::Create(box_object(), object_pose, with_flag);
+
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
+  ASSERT_TRUE(flagged.ok()) << flagged.error().code;
+  ASSERT_EQ(grid.value().size(), 1U);
+  ASSERT_EQ(flagged.value().size(), 1U);
+  const auto candidate = grid.value().candidate(0U);
+  const auto same = flagged.value().candidate(0U);
+  ASSERT_TRUE(candidate.ok());
+  ASSERT_TRUE(same.ok());
+  EXPECT_EQ(candidate.value().pick_pose, same.value().pick_pose);
+  EXPECT_EQ(candidate.value().approach_pose, same.value().approach_pose);
+  const double s = std::sin(kPi / 12.0);
+  const double c = std::cos(kPi / 12.0);
+  // rpy (180, 0, 30) = yaw 30 deg x roll 180 deg.
+  const auto expected = multiply(QuaternionDTO{0.0, 0.0, s, c}, QuaternionDTO{1.0, 0.0, 0.0, 0.0});
+  EXPECT_NEAR(candidate.value().pick_pose.orientation.x, expected.x, 1e-12);
+  EXPECT_NEAR(candidate.value().pick_pose.orientation.y, expected.y, 1e-12);
+  EXPECT_NEAR(candidate.value().pick_pose.orientation.z, expected.z, 1e-12);
+  EXPECT_NEAR(candidate.value().pick_pose.orientation.w, expected.w, 1e-12);
+  EXPECT_NEAR(candidate.value().pick_pose.position_m.x_m, 0.3, 1e-12);
+  EXPECT_NEAR(candidate.value().approach_pose.position_m.x_m, 0.3, 1e-12);
+  EXPECT_NEAR(candidate.value().approach_pose.position_m.z_m -
+                  candidate.value().pick_pose.position_m.z_m,
+              0.08, 1e-12);
+}
+
+TEST(PickCandidateGrid, ContinuousSymmetryStartsAtTheStraightDownGraspAndStepsTheRoll) {
+  auto value = config();
+  value.force_vertical_pick = true;
+  value.pick_offset_envelope.orientation_rpy_min_deg = {-15.0, 0.0, 0.0};
+  value.pick_offset_envelope.orientation_rpy_max_deg = {15.0, 0.0, 0.0};
+  value.approach_offset_envelope.orientation_rpy_min_deg = {0.0, 0.0, -15.0};
+  value.approach_offset_envelope.orientation_rpy_max_deg = {0.0, 0.0, 15.0};
+  value.approach_offset_envelope.position_min_m = {0.0, 0.0, 0.08};
+  value.approach_offset_envelope.position_max_m = {0.0, 0.0, 0.08};
+  value.approach_offset_basis.use_grasp_approach_frame = true;
+  // A marker lying in the bin: yawed 50 deg and rolled 70 deg about its own
+  // axis (the estimator's roll of a round part is arbitrary).
+  const auto object_orientation =
+      multiply(yaw_quaternion(50.0 * kPi / 180.0), axis_rotation({1.0, 0.0, 0.0}, 70.0 * kPi / 180.0));
+  const Pose3DTO object_pose{{0.25, -0.05, 0.0075}, object_orientation};
+  const auto model = marker_model();
+
+  auto grid = PickCandidateGrid::Create(box_object(), object_pose, value, {}, {}, &model);
+
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
+  ASSERT_EQ(grid.value().size(), 24U);  // 360 / 15 rolls x 1 grasp x 1 x 1 offsets.
+  const auto first = grid.value().candidate(0U);
+  ASSERT_TRUE(first.ok()) << first.error().code;
+  const auto& pick = first.value().pick_pose;
+  // Straight down, closing across the marker, TCP on the part axis.
+  expect_direction(rotate(pick.orientation, {0.0, 0.0, 1.0}), {0.0, 0.0, -1.0});
+  const auto axis = rotate(object_orientation, {1.0, 0.0, 0.0});
+  const auto tool_x = rotate(pick.orientation, {1.0, 0.0, 0.0});
+  EXPECT_NEAR(std::abs(tool_x[0] * axis[0] + tool_x[1] * axis[1] + tool_x[2] * axis[2]), 1.0, 1e-9);
+  EXPECT_NEAR(pick.position_m.x_m, 0.25, 1e-12);
+  EXPECT_NEAR(pick.position_m.y_m, -0.05, 1e-12);
+  EXPECT_NEAR(pick.position_m.z_m, 0.0075, 1e-12);
+  // The approach lies back along the grasp's approach direction: straight up.
+  EXPECT_NEAR(first.value().approach_pose.position_m.x_m, 0.25, 1e-12);
+  EXPECT_NEAR(first.value().approach_pose.position_m.z_m, 0.0875, 1e-12);
+  EXPECT_EQ(first.value().approach_pose.orientation, pick.orientation);
+  // The next grasps are 15 deg rolls about the marker axis, least tilted first.
+  const auto second = grid.value().candidate(1U);
+  const auto third = grid.value().candidate(2U);
+  ASSERT_TRUE(second.ok());
+  ASSERT_TRUE(third.ok());
+  const auto down_angle = [](const Pose3DTO& pose) {
+    const auto z = rotate(pose.orientation, {0.0, 0.0, 1.0});
+    return std::acos(std::clamp(-z[2], -1.0, 1.0)) * 180.0 / kPi;
+  };
+  EXPECT_NEAR(down_angle(second.value().pick_pose), 15.0, 1e-6);
+  EXPECT_NEAR(down_angle(third.value().pick_pose), 15.0, 1e-6);
+  const auto last = grid.value().candidate(23U);
+  ASSERT_TRUE(last.ok());
+  EXPECT_NEAR(down_angle(last.value().pick_pose), 180.0, 1e-6);
+  // A tilted grasp approaches along its own axis: approach - pick = 0.08 x
+  // (-approach direction).
+  const auto tilted = second.value();
+  const auto back = rotate(tilted.pick_pose.orientation, {0.0, 0.0, -0.08});
+  EXPECT_NEAR(tilted.approach_pose.position_m.x_m - tilted.pick_pose.position_m.x_m, back[0], 1e-12);
+  EXPECT_NEAR(tilted.approach_pose.position_m.y_m - tilted.pick_pose.position_m.y_m, back[1], 1e-12);
+  EXPECT_NEAR(tilted.approach_pose.position_m.z_m - tilted.pick_pose.position_m.z_m, back[2], 1e-12);
+}
+
+TEST(PickCandidateGrid, DiscreteSymmetryTimesGraspsIsGraspMajorOverTheOffsetGrid) {
+  auto value = config();
+  value.pick_offset_envelope.position_min_m = {0.0, 0.0, -0.01};
+  value.pick_offset_envelope.position_max_m = {0.0, 0.0, 0.0};
+  value.approach_offset_envelope.position_min_m = {0.0, 0.0, 0.05};
+  value.approach_offset_envelope.position_max_m = {0.0, 0.0, 0.05};
+  // A bar with a half-turn symmetry about z; one grasp 3 cm along x, straight
+  // down, and one from the side (approach along part +y), tilted 90 deg.
+  PartGraspModelDTO model;
+  model.grasps.push_back({Pose3DTO{{0.03, 0.0, 0.01}, {1.0, 0.0, 0.0, 0.0}}, {0.0, 0.0, 1.0}});
+  model.grasps.push_back(
+      {Pose3DTO{{0.0, -0.02, 0.0}, axis_rotation({1.0, 0.0, 0.0}, -kPi / 2.0)}, {0.0, 0.0, 1.0}});
+  model.discrete_rotations = {QuaternionDTO{}, QuaternionDTO{0.0, 0.0, 1.0, 0.0}};
+  const Pose3DTO object_pose{{0.5, 0.0, 0.1}, yaw_quaternion(kPi / 2.0)};
+
+  auto grid = PickCandidateGrid::Create(box_object(), object_pose, value, {}, {}, &model);
+
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
+  ASSERT_EQ(grid.value().size(), 8U);  // 2 grasps x 2 rotations x 2 pick x 1 approach.
+  std::vector<PickPoseCandidateDTO> candidates;
+  for (std::size_t index = 0U; index < grid.value().size(); ++index) {
+    auto candidate = grid.value().candidate(index);
+    ASSERT_TRUE(candidate.ok());
+    EXPECT_EQ(candidate.value().candidate_index, index + 1U);
+    candidates.push_back(candidate.value());
+  }
+  // Straight-down grasps first (grasp 0 under the identity, then under the
+  // half turn), each over its two pick offsets; the side grasps last.
+  EXPECT_NEAR(candidates[0].pick_pose.position_m.x_m, 0.5, 1e-12);
+  EXPECT_NEAR(candidates[0].pick_pose.position_m.y_m, 0.03, 1e-12);
+  EXPECT_NEAR(candidates[0].pick_pose.position_m.z_m, 0.10, 1e-12);
+  EXPECT_NEAR(candidates[1].pick_pose.position_m.y_m, 0.03, 1e-12);
+  EXPECT_NEAR(candidates[1].pick_pose.position_m.z_m, 0.11, 1e-12);
+  EXPECT_NEAR(candidates[2].pick_pose.position_m.y_m, -0.03, 1e-12);
+  EXPECT_NEAR(candidates[3].pick_pose.position_m.y_m, -0.03, 1e-12);
+  for (std::size_t index = 0U; index < 4U; ++index) {
+    expect_direction(rotate(candidates[index].pick_pose.orientation, {0.0, 0.0, 1.0}),
+                     {0.0, 0.0, -1.0});
+  }
+  for (std::size_t index = 4U; index < 8U; ++index) {
+    EXPECT_NEAR(rotate(candidates[index].pick_pose.orientation, {0.0, 0.0, 1.0})[2], 0.0, 1e-9);
+  }
+  // Pick offsets are in the base frame (no reference): the side grasp's
+  // pick pose moves along base z, its approach (base frame, no flag) too.
+  EXPECT_NEAR(candidates[5].pick_pose.position_m.z_m - candidates[4].pick_pose.position_m.z_m,
+              0.01, 1e-12);
+  EXPECT_NEAR(candidates[4].approach_pose.position_m.z_m - candidates[4].pick_pose.position_m.z_m,
+              0.05, 1e-12);
+}
+
+TEST(PickCandidateGrid, AddsRotationOffsetsToTheGraspRollPitchYaw) {
+  auto value = config();
+  value.approach_offset_envelope.position_min_m = {};
+  value.approach_offset_envelope.position_max_m = {};
+  value.pick_offset_envelope.orientation_rpy_min_deg = {0.0, 0.0, 30.0};
+  value.pick_offset_envelope.orientation_rpy_max_deg = {0.0, 0.0, 30.0};
+  PartGraspModelDTO model;
+  model.grasps.push_back({Pose3DTO{{}, {1.0, 0.0, 0.0, 0.0}}, {0.0, 0.0, 1.0}});
+  model.discrete_rotations.push_back({});
+
+  auto grid = PickCandidateGrid::Create(box_object(), Pose3DTO{}, value, {}, {}, &model);
+
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
+  ASSERT_EQ(grid.value().size(), 1U);
+  const auto candidate = grid.value().candidate(0U);
+  ASSERT_TRUE(candidate.ok());
+  // Grasp rpy (180, 0, 0) + (0, 0, 30): the same rule as for the base tool
+  // orientation.
+  const auto expected = multiply(yaw_quaternion(kPi / 6.0), QuaternionDTO{1.0, 0.0, 0.0, 0.0});
+  const auto& actual = candidate.value().pick_pose.orientation;
+  const double sign = actual.x * expected.x + actual.y * expected.y + actual.z * expected.z +
+                                  actual.w * expected.w <
+                              0.0
+                          ? -1.0
+                          : 1.0;
+  EXPECT_NEAR(sign * actual.x, expected.x, 1e-12);
+  EXPECT_NEAR(sign * actual.y, expected.y, 1e-12);
+  EXPECT_NEAR(sign * actual.z, expected.z, 1e-12);
+  EXPECT_NEAR(sign * actual.w, expected.w, 1e-12);
+}
+
+TEST(PickCandidateGrid, NonzeroModelDirectionsAreIndependentOfMagnitude) {
+  auto value = config();
+  value.approach_offset_envelope.position_min_m = {0.0, 0.0, 0.05};
+  value.approach_offset_envelope.position_max_m = value.approach_offset_envelope.position_min_m;
+  value.approach_offset_basis.use_grasp_approach_frame = true;
+  auto model = marker_model();
+  model.continuous_axes.clear();
+  model.grasps.front().tcp_pose_in_part.orientation.x = 1.0e-200;
+  model.grasps.front().approach_direction = {0.0, 0.0, 1.0e-200};
+  model.discrete_rotations.front().w = 1.0e200;
+  const auto grid = PickCandidateGrid::Create(box_object(), Pose3DTO{}, value, {}, {}, &model);
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
+  const auto candidate = grid.value().candidate(0U);
+  ASSERT_TRUE(candidate.ok());
+  EXPECT_NEAR(candidate.value().approach_pose.position_m.z_m, 0.05, 1e-12);
+  expect_direction(rotate(candidate.value().pick_pose.orientation, {0.0, 0.0, 1.0}),
+                   {0.0, 0.0, -1.0});
+}
+
+TEST(PickCandidateGrid, AlmostUpwardApproachPreservesTheSmallHorizontalComponent) {
+  auto value = config();
+  value.approach_offset_envelope.position_min_m = {0.0, 0.0, 0.1};
+  value.approach_offset_envelope.position_max_m = value.approach_offset_envelope.position_min_m;
+  value.approach_offset_basis.use_grasp_approach_frame = true;
+  auto model = marker_model();
+  model.continuous_axes.clear();
+  model.grasps.front().approach_direction = {1.0e-6, 0.0, -1.0};
+  const auto grid = PickCandidateGrid::Create(box_object(), Pose3DTO{}, value, {}, {}, &model);
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
+  const auto candidate = grid.value().candidate(0U);
+  ASSERT_TRUE(candidate.ok());
+  EXPECT_NEAR(candidate.value().approach_pose.position_m.x_m, -1.0e-7, 1.0e-12);
+  EXPECT_NEAR(candidate.value().approach_pose.position_m.z_m, -0.1, 1.0e-12);
+}
+
+TEST(PickCandidateGrid, BoundsGraspsTimesSymmetryTimesOffsetsByTheCandidateCount) {
+  auto value = config();
+  value.approach_offset_envelope.position_min_m = {0.0, 0.0, 0.05};
+  value.approach_offset_envelope.position_max_m = {0.0, 0.0, 0.06};  // 2 approach offsets.
+  auto model = marker_model();
+  model.grasps.push_back(model.grasps.front());  // 2 grasps x 24 rolls x 2 = 96.
+  value.maximum_candidate_count = 96U;
+  auto exact = PickCandidateGrid::Create(box_object(), Pose3DTO{}, value, {}, {}, &model);
+  ASSERT_TRUE(exact.ok()) << exact.error().code;
+  EXPECT_EQ(exact.value().size(), 96U);
+
+  value.maximum_candidate_count = 95U;
+  auto over = PickCandidateGrid::Create(box_object(), Pose3DTO{}, value, {}, {}, &model);
+  ASSERT_FALSE(over.ok());
+  EXPECT_TRUE(HasReason(over.error(), ErrorReason::pick_candidate_count_exceeded));
+
+  // Per-axis rolls multiply, so another continuous axis overflows a
+  // bound that still fits the original axis.
+  model.continuous_axes.push_back({0.0, 1.0, 0.0});
+  value.maximum_candidate_count = 96U;
+  const auto two_axes = PickCandidateGrid::Create(box_object(), Pose3DTO{}, value, {}, {}, &model);
+  ASSERT_FALSE(two_axes.ok());
+  EXPECT_TRUE(HasReason(two_axes.error(), ErrorReason::pick_candidate_count_exceeded));
+  model.continuous_axes.pop_back();
+
+  // A tiny roll step is refused before any grasp is built.
+  value.maximum_candidate_count = 4096U;
+  value.rotation_step_deg = 1.0e-6;
+  auto tiny = PickCandidateGrid::Create(box_object(), Pose3DTO{}, value, {}, {}, &model);
+  ASSERT_FALSE(tiny.ok());
+  EXPECT_TRUE(HasReason(tiny.error(), ErrorReason::pick_candidate_count_exceeded));
 }
 
 TEST(AddressedPickCandidatePlanner,
@@ -908,11 +1185,11 @@ TEST(AddressedPickCandidatePlanner,
   value.approach_offset_envelope.position_min_m = {0.0, 0.0, 0.05};
   value.approach_offset_envelope.position_max_m = {0.0, 0.0, 0.05};
   auto grid = PickCandidateGrid::Create(box_object(), Pose3DTO{}, value);
-  ASSERT_TRUE(grid.ok()) << grid.error().message;
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
 
   auto result = planner.Search(pick_request(std::move(grid.value()), std::move(predecessor)));
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_TRUE(result.value().selected.has_value());
   EXPECT_EQ(result.value().attempted_candidate_count, 1U);
   ASSERT_EQ(motion.requests.size(), 3U);
@@ -952,12 +1229,12 @@ TEST(AddressedPickCandidatePlanner, StopsTheGridOnRoboPlanStartStateCollisionEvi
   value.approach_offset_envelope.position_min_m = {0.0, 0.0, 0.05};
   value.approach_offset_envelope.position_max_m = {0.0, 0.0, 0.05};
   auto grid = PickCandidateGrid::Create(box_object(), Pose3DTO{}, value);
-  ASSERT_TRUE(grid.ok()) << grid.error().message;
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
   ASSERT_GT(grid.value().size(), 1U);
 
   auto result = planner.Search(pick_request(std::move(grid.value()), std::move(predecessor)));
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   EXPECT_FALSE(result.value().selected.has_value());
   EXPECT_TRUE(result.value().stopped_on_invariant_failure);
   EXPECT_EQ(result.value().attempted_candidate_count, 1U);
@@ -977,7 +1254,7 @@ TEST(AddressedPlacePlanner,
 
   auto result = planner.Plan(place_request(std::move(predecessor)));
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_TRUE(result.value().selected.has_value());
   ASSERT_EQ(motion.requests.size(), 3U);
   EXPECT_EQ(motion.start_states[0].positions_rad, std::vector<double>({0.0, 0.0}));
@@ -1041,8 +1318,8 @@ TEST(AddressedPickPlacePlanningOwner,
   auto result = owner.PlanPick(request);
   auto repeated = owner.PlanPick(request);
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
-  ASSERT_TRUE(repeated.ok()) << repeated.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
+  ASSERT_TRUE(repeated.ok()) << repeated.error().code;
   EXPECT_EQ(result.value().status, PickPlacePlanningStatusDTO::kPlanned);
   EXPECT_EQ(repeated.value().status, PickPlacePlanningStatusDTO::kPlanned);
   ASSERT_TRUE(result.value().plan.has_value());
@@ -1066,6 +1343,18 @@ TEST(AddressedPickPlacePlanningOwner,
   EXPECT_TRUE(std::holds_alternative<PoseGoalDTO>(result.value().plan->approach_motion));
   EXPECT_TRUE(std::holds_alternative<CartesianPathDTO>(result.value().plan->descend_motion));
   EXPECT_TRUE(std::holds_alternative<CartesianPathDTO>(result.value().plan->retreat_motion));
+
+  auto missing = request;
+  missing.sequence_id = "public-pick-missing";
+  missing.selected_object_id = SceneResourceId("missing-workpiece");
+  std::get<MotionParticipantIntentDTO>(missing.descend_operation.participants.front().payload)
+      .runtime_object_bindings.front().scene_resource_id = missing.selected_object_id;
+  const auto refused = owner.PlanPick(missing);
+  ASSERT_FALSE(refused.ok());
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::pick_selected_object_not_detached));
+  const auto* details = DetailsOf<link::ErrorDetailsSceneObjectT>(refused.error());
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->scene_resource_id, "missing-workpiece");
 }
 
 TEST(AddressedPickPlacePlanningOwner, QualifiedSiblingTcpKeepsTheExplicitCarrierFrameAndOwner) {
@@ -1118,13 +1407,13 @@ TEST(AddressedPickPlacePlanningOwner, QualifiedSiblingTcpKeepsTheExplicitCarrier
     const auto result = owner.PlanPick(request);
     if (carrier_identity != 0) {
       ASSERT_FALSE(result.ok());
-      EXPECT_EQ(result.error().details.at("reason"), "pick_carrier_touch_roles_unresolved");
+      EXPECT_TRUE(HasReason(result.error(), ErrorReason::pick_carrier_touch_roles_unresolved));
       EXPECT_EQ(projection.retain_call_count, 1U);
       EXPECT_EQ(projection.release_call_count, 1U);
       EXPECT_FALSE(projection.retained_lease.has_value());
       EXPECT_EQ(scene.call_count, 0U);
     } else {
-      ASSERT_TRUE(result.ok()) << result.error().message;
+      ASSERT_TRUE(result.ok()) << result.error().code;
       EXPECT_EQ(result.value().status, PickPlacePlanningStatusDTO::kPlanned);
       ASSERT_TRUE(scene.last_request);
       const auto& attach =
@@ -1181,7 +1470,7 @@ TEST(AddressedPickPlacePlanningOwner, AcceptsNewerSameLineageProjectionBeyondCap
   ASSERT_TRUE(latched.ok());
   const auto result = owner.PlanPick(request, {}, latched.value());
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_TRUE(result.value().plan.has_value());
   EXPECT_EQ(synchronizer.call_count, 1U);
   const auto& planned = *result.value().plan;
@@ -1223,7 +1512,7 @@ TEST(AddressedPickPlacePlanningOwner, PreservesPortableAndCandidateTcpOffsetRefe
       tool_operation("reference.tool", 0.0),
       motion_operation("reference.retreat", "retreat", CartesianPathDTO{})});
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   EXPECT_EQ(motion.reference_resolution_count, 1U);
   ASSERT_TRUE(result.value().last_attempted_pick_candidate.has_value());
   const auto& candidate = *result.value().last_attempted_pick_candidate;
@@ -1247,7 +1536,7 @@ TEST(AddressedPickPlacePlanningOwner, PreservesPortableAndCandidateTcpOffsetRefe
       tool_operation("reference.inverse.tool", 0.0),
       motion_operation("reference.inverse.retreat", "retreat", CartesianPathDTO{})});
 
-  ASSERT_TRUE(inverse_result.ok()) << inverse_result.error().message;
+  ASSERT_TRUE(inverse_result.ok()) << inverse_result.error().code;
   EXPECT_EQ(motion.reference_resolution_count, 2U);
   ASSERT_TRUE(inverse_result.value().last_attempted_pick_candidate.has_value());
   const auto& inverse_candidate = *inverse_result.value().last_attempted_pick_candidate;
@@ -1255,6 +1544,71 @@ TEST(AddressedPickPlacePlanningOwner, PreservesPortableAndCandidateTcpOffsetRefe
   EXPECT_NEAR(inverse_candidate.pick_pose.position_m.y_m, 0.0, 1.0e-9);
   EXPECT_NEAR(inverse_candidate.approach_pose.position_m.x_m, 0.02, 1.0e-9);
   EXPECT_NEAR(inverse_candidate.approach_pose.position_m.y_m, 0.05, 1.0e-9);
+}
+
+// OD-469 P2-5, P2-6: a pick of an object in a perception component's
+// observed set takes the grasp set of its workpiece mesh; any other object
+// (another mesh, another component, not observed) keeps the one default grasp.
+TEST(AddressedPickPlacePlanningOwner, PicksAnObservedPartWithItsMeshsGraspSet) {
+  const auto plan = [](const std::optional<std::string>& member_of,
+                       const std::uint32_t mesh_index) {
+    auto predecessor = predecessor_projection();
+    auto logical_scene = *predecessor.logical_scene;
+    for (auto& object : logical_scene.objects) {
+      if (object.scene_resource_id == SceneResourceId("workpiece") && member_of.has_value()) {
+        object.observed_set = ObservedSetMembershipDTO{ControllableComponentId(*member_of)};
+        object.observed_set->mesh_index = mesh_index;
+      }
+    }
+    predecessor.logical_scene =
+        std::make_shared<const LogicalSceneSnapshotDTO>(std::move(logical_scene));
+    FakeMotionPreviewOwner motion;
+    FakeSceneCandidatePreview scene(predecessor);
+    FakeSceneCandidateProjection projection(predecessor);
+    PartGraspModelDTO model;
+    model.grasps.push_back({Pose3DTO{{0.0, 0.0, 0.05}, {1.0, 0.0, 0.0, 0.0}}, {0.0, 0.0, 1.0}});
+    model.discrete_rotations.push_back({});
+    AddressedPickPlacePlanningOwner owner(
+        motion, scene, scene, projection,
+        {PerceptionGraspModelDTO{ControllableComponentId("bin_camera"), 1U, std::move(model)}});
+    auto synthesis = PickCandidateSynthesisIntentDTO{};
+    synthesis.base_tool_orientation_rpy_deg = {180.0, 0.0, 90.0};
+    synthesis.approach_offset_envelope.position_min_m = {0.0, 0.0, 0.05};
+    synthesis.approach_offset_envelope.position_max_m = {0.0, 0.0, 0.05};
+    auto result = owner.PlanPick(PickSequencePlanningIntentDTO{
+        "public-pick-grasp-set", SceneResourceId("workpiece"), RuntimeObjectId("selected_object"),
+        ProgramFrameReferenceDTO{ControllableComponentId("component:test"),
+                                 FrameRoleId("frame-role:tcp")},
+        synthesis, motion_operation("grasp.approach", "approach", PoseGoalDTO{Pose3DTO{}}),
+        motion_operation("grasp.descend", "descend", CartesianPathDTO{}, pick_contact_rules(),
+                         {RuntimeObjectReferenceBindingDTO{RuntimeObjectId("selected_object"),
+                                                           SceneResourceId("workpiece")}}),
+        tool_operation("grasp.tool", 0.0),
+        motion_operation("grasp.retreat", "retreat", CartesianPathDTO{})});
+    EXPECT_TRUE(result.ok()) << (result.ok() ? "" : result.error().code);
+    return result.ok() && result.value().last_attempted_pick_candidate.has_value()
+               ? std::optional(*result.value().last_attempted_pick_candidate)
+               : std::nullopt;
+  };
+
+  const auto observed = plan("bin_camera", 1U);
+  ASSERT_TRUE(observed.has_value());
+  EXPECT_NEAR(observed->pick_pose.position_m.z_m, 0.05, 1.0e-9);
+  // The grasp's orientation in the part frame (a half turn about x).
+  expect_direction(rotate(observed->pick_pose.orientation, {1.0, 0.0, 0.0}), {1.0, 0.0, 0.0});
+  expect_direction(rotate(observed->pick_pose.orientation, {0.0, 0.0, 1.0}), {0.0, 0.0, -1.0});
+  EXPECT_NEAR(observed->approach_pose.position_m.z_m, 0.10, 1.0e-9);
+
+  for (const auto& [member_of, mesh_index] :
+       {std::pair{std::optional<std::string>{}, 1U},
+        std::pair{std::optional<std::string>("other"), 1U},
+        std::pair{std::optional<std::string>("bin_camera"), 0U}}) {
+    const auto plain = plan(member_of, mesh_index);
+    ASSERT_TRUE(plain.has_value());
+    // The default grasp: the box top (0.4 / 2) and the base tool orientation.
+    EXPECT_NEAR(plain->pick_pose.position_m.z_m, 0.2, 1.0e-9);
+    expect_direction(rotate(plain->pick_pose.orientation, {1.0, 0.0, 0.0}), {0.0, 1.0, 0.0});
+  }
 }
 
 // C-P7 (G7): an offset whose reference is the move's TCP entry keeps the
@@ -1307,13 +1661,13 @@ TEST(AddressedPickPlacePlanningOwner, OffsetReferenceEqualToAToolTcpEntryUsesThe
   synthesis.pick_offset_reference = ReferenceDTO(ProgramFrameReferenceDTO{
       ControllableComponentId("component:test"), FrameRoleId("frame-role:fingertip")});
   const auto candidate = owner.PlanPick(request("tool-entry-offset", synthesis));
-  ASSERT_TRUE(candidate.ok()) << candidate.error().message;
+  ASSERT_TRUE(candidate.ok()) << candidate.error().code;
   EXPECT_EQ(motion.reference_resolution_count, 0U);
 
   synthesis.pick_offset_reference = ReferenceDTO(ProgramFrameReferenceDTO{
       ControllableComponentId("component:test"), FrameRoleId("frame-role:base")});
   const auto other_entry = owner.PlanPick(request("other-entry-offset", synthesis));
-  ASSERT_TRUE(other_entry.ok()) << other_entry.error().message;
+  ASSERT_TRUE(other_entry.ok()) << other_entry.error().code;
   EXPECT_EQ(motion.reference_resolution_count, 1U);
 }
 
@@ -1344,7 +1698,7 @@ TEST(AddressedPickPlacePlanningOwner, AcceptsAnyFrameOffsetReferenceAndNamesAnUn
       ReferenceDTO(ProgramFrameReferenceDTO{ControllableComponentId("observer.component"),
                                             FrameRoleId("frame-role:tcp")});
   const auto accepted = owner.PlanPick(request("any-frame-offsets", synthesis));
-  ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+  ASSERT_TRUE(accepted.ok()) << accepted.error().code;
   EXPECT_EQ(motion.reference_resolution_count, 1U);
 
   // A runtime object other than the selected one is refused by name.
@@ -1354,20 +1708,24 @@ TEST(AddressedPickPlacePlanningOwner, AcceptsAnyFrameOffsetReferenceAndNamesAnUn
   const auto unbound = owner.PlanPick(request("unbound-offset-object", synthesis));
   ASSERT_FALSE(unbound.ok());
   EXPECT_EQ(unbound.error().code, "missing_reference");
-  EXPECT_EQ(unbound.error().details.at("reason"), "pick_offset_runtime_object_unbound");
-  EXPECT_EQ(unbound.error().details.at("reference_type"), "runtime_object");
-  EXPECT_EQ(unbound.error().details.at("reference_id"), "other_object");
+  EXPECT_TRUE(HasReason(unbound.error(), ErrorReason::pick_offset_runtime_object_unbound));
+  const auto* unbound_reference = DetailsOf<link::ErrorDetailsStateMismatchT>(unbound.error());
+  ASSERT_NE(unbound_reference, nullptr);
+  EXPECT_EQ(unbound_reference->reference_type, "runtime_object");
+  EXPECT_EQ(unbound_reference->reference_id, "other_object");
   EXPECT_EQ(motion.reference_resolution_count, 1U);
 }
 
 TEST(AddressedPickPlacePlanningOwner, NamesAnUnresolvedCarrierFrameWithTheToolTargetRole) {
-  const auto expect_carrier_named = [](const ErrorDTO& error, const char* reason) {
+  const auto expect_carrier_named = [](const ErrorDTO& error, const ErrorReason reason) {
     EXPECT_EQ(error.code, "missing_reference");
-    EXPECT_EQ(error.details.at("reason"), reason);
-    EXPECT_EQ(error.details.at("reference_type"), "frame_role");
-    EXPECT_EQ(error.details.at("reference_id"), "frame-role:absent");
-    EXPECT_EQ(error.details.at("component_id"), "component:test");
-    EXPECT_EQ(error.details.at("command_target_id"), "target:test");
+    EXPECT_TRUE(HasReason(error, reason));
+    const auto* reference = DetailsOf<link::ErrorDetailsStateMismatchT>(error);
+    ASSERT_NE(reference, nullptr);
+    EXPECT_EQ(reference->reference_type, "frame_role");
+    EXPECT_EQ(reference->reference_id, "frame-role:absent");
+    EXPECT_EQ(reference->component_id, "component:test");
+    EXPECT_EQ(reference->command_target_id, "target:test");
   };
   {
     auto predecessor = predecessor_projection();
@@ -1386,7 +1744,7 @@ TEST(AddressedPickPlacePlanningOwner, NamesAnUnresolvedCarrierFrameWithTheToolTa
         tool_operation("absent-carrier-pick.tool", 0.0),
         motion_operation("absent-carrier-pick.retreat", "retreat", CartesianPathDTO{})});
     ASSERT_FALSE(pick.ok());
-    expect_carrier_named(pick.error(), "pick_carrier_frame_unresolved");
+    expect_carrier_named(pick.error(), ErrorReason::pick_carrier_frame_unresolved);
   }
   {
     auto predecessor = carried_predecessor_projection();
@@ -1406,7 +1764,7 @@ TEST(AddressedPickPlacePlanningOwner, NamesAnUnresolvedCarrierFrameWithTheToolTa
             "absent-carrier-place.retreat", "place.retreat",
             CartesianPathDTO{.waypoints = {Pose3DTO{{0.0, 0.0, 0.2}, {}}, Pose3DTO{{0.0, 0.0, 0.3}, {}}}})});
     ASSERT_FALSE(place.ok());
-    expect_carrier_named(place.error(), "place_carrier_frame_unresolved");
+    expect_carrier_named(place.error(), ErrorReason::place_carrier_frame_unresolved);
   }
 }
 
@@ -1449,13 +1807,13 @@ TEST(AddressedPickPlacePlanningOwner, TakesTouchBodiesOnlyFromDescendContactRule
 
   // A descend contact rule names the body that touches the picked object.
   const auto ruled = plan("ruled-pick", pick_contact_rules(), false);
-  ASSERT_TRUE(ruled.result.ok()) << ruled.result.error().message;
+  ASSERT_TRUE(ruled.result.ok()) << ruled.result.error().code;
   EXPECT_EQ(ruled.touch_body_roles, tool);
 
   // Without a descend contact rule the pick plans with no touch body, also
   // when the TCP has contact bodies.
   const auto unruled = plan("unruled-pick", {}, true);
-  ASSERT_TRUE(unruled.result.ok()) << unruled.result.error().message;
+  ASSERT_TRUE(unruled.result.ok()) << unruled.result.error().code;
   EXPECT_TRUE(unruled.touch_body_roles.empty());
 
   // A rule about another object names no touch body for this pick.
@@ -1466,14 +1824,14 @@ TEST(AddressedPickPlacePlanningOwner, TakesTouchBodiesOnlyFromDescendContactRule
                               CollisionBodyRoleId("collision-body-role:tool")}},
                          "other_object"),
       false);
-  ASSERT_TRUE(other_object.result.ok()) << other_object.result.error().message;
+  ASSERT_TRUE(other_object.result.ok()) << other_object.result.error().code;
   EXPECT_TRUE(other_object.touch_body_roles.empty());
 
   // A release rule on the descend is not a contact allowance.
   auto release = pick_contact_rules();
   release.front().value = CollisionReleaseRule{};
   const auto released = plan("release-pick", std::move(release), false);
-  ASSERT_TRUE(released.result.ok()) << released.result.error().message;
+  ASSERT_TRUE(released.result.ok()) << released.result.error().code;
   EXPECT_TRUE(released.touch_body_roles.empty());
 
   // A body the carrier binding does not hold is refused.
@@ -1483,7 +1841,7 @@ TEST(AddressedPickPlacePlanningOwner, TakesTouchBodiesOnlyFromDescendContactRule
           {ControllableComponentId("component:test"), CollisionBodyRoleId("body-role:absent")}}),
       false);
   ASSERT_FALSE(stale.result.ok());
-  EXPECT_EQ(stale.result.error().details.at("reason"), "pick_touch_body_binding_stale");
+  EXPECT_TRUE(HasReason(stale.result.error(), ErrorReason::pick_touch_body_binding_stale));
 }
 
 TEST(AddressedPickPlacePlanningOwner, FailedPlanningRetainsOneBoundedLinkedMotionDiagnostic) {
@@ -1507,7 +1865,7 @@ TEST(AddressedPickPlacePlanningOwner, FailedPlanningRetainsOneBoundedLinkedMotio
       tool_operation("failed.tool", 0.0),
       motion_operation("failed.retreat", "retreat", CartesianPathDTO{})});
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   EXPECT_EQ(result.value().status, PickPlacePlanningStatusDTO::kNoFeasibleCandidate);
   EXPECT_FALSE(result.value().plan.has_value());
   ASSERT_TRUE(result.value().last_attempted_pick_candidate.has_value());
@@ -1548,7 +1906,7 @@ TEST(AddressedPickPlacePlanningOwner, RejectsInvalidOrCancelledPickBeforeRetaini
   oversized.sequence_id = std::string(kMaxPickPlaceSequenceIdBytes + 1U, 'x');
   auto oversized_result = owner.PlanPick(std::move(oversized));
   ASSERT_FALSE(oversized_result.ok());
-  EXPECT_EQ(oversized_result.error().details.at("reason"), "pick_place_public_intent_invalid");
+  EXPECT_TRUE(HasReason(oversized_result.error(), ErrorReason::pick_place_public_intent_invalid));
   EXPECT_EQ(motion.begin_count, 0U);
   EXPECT_EQ(projection.retain_call_count, 0U);
 
@@ -1556,7 +1914,7 @@ TEST(AddressedPickPlacePlanningOwner, RejectsInvalidOrCancelledPickBeforeRetaini
   cancellation.request_stop();
   auto cancelled = owner.PlanPick(make_intent(), cancellation.get_token());
   ASSERT_FALSE(cancelled.ok());
-  EXPECT_EQ(cancelled.error().details.at("reason"), "pick_planning_cancelled");
+  EXPECT_TRUE(HasReason(cancelled.error(), ErrorReason::pick_planning_cancelled));
   EXPECT_EQ(motion.begin_count, 0U);
   EXPECT_EQ(projection.retain_call_count, 0U);
 }
@@ -1576,12 +1934,13 @@ TEST(AddressedPickPlacePlanningOwner, ResolvesThePublicInversePlaceWithoutCommit
       "public.place.retreat", "place.retreat",
       CartesianPathDTO{.waypoints = {Pose3DTO{{0.0, 0.0, 0.2}, {}}, Pose3DTO{{0.0, 0.0, 0.3}, {}}}});
 
-  auto result = owner.PlanPlace(PlaceSequencePlanningIntentDTO{
+  const PlaceSequencePlanningIntentDTO request{
       "public-place-1", SceneResourceId("workpiece"), ProgramFrameReferenceDTO{ControllableComponentId("component:test"), FrameRoleId("frame-role:tcp")},
       std::move(approach), std::move(descend), tool_operation("public.place.tool", 0.04),
-      std::move(retreat)});
+      std::move(retreat)};
+  auto result = owner.PlanPlace(request);
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   EXPECT_EQ(result.value().status, PickPlacePlanningStatusDTO::kPlanned);
   ASSERT_TRUE(result.value().plan.has_value());
   EXPECT_EQ(scene.commit_count, 0U);
@@ -1592,6 +1951,16 @@ TEST(AddressedPickPlacePlanningOwner, ResolvesThePublicInversePlaceWithoutCommit
   EXPECT_TRUE(std::holds_alternative<PoseGoalDTO>(result.value().plan->approach_motion));
   EXPECT_TRUE(std::holds_alternative<CartesianPathDTO>(result.value().plan->descend_motion));
   EXPECT_TRUE(std::holds_alternative<CartesianPathDTO>(result.value().plan->retreat_motion));
+
+  auto missing = request;
+  missing.sequence_id = "public-place-missing";
+  missing.selected_object_id = SceneResourceId("missing-workpiece");
+  const auto refused = owner.PlanPlace(missing);
+  ASSERT_FALSE(refused.ok());
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::place_selected_attachment_unresolved));
+  const auto* details = DetailsOf<link::ErrorDetailsSceneObjectT>(refused.error());
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->scene_resource_id, "missing-workpiece");
 }
 
 TEST(AddressedPickPlacePlanningOwner, AcceptsNewerSameLineageProjectionBeyondCaptureFloorForPlace) {
@@ -1620,7 +1989,7 @@ TEST(AddressedPickPlacePlanningOwner, AcceptsNewerSameLineageProjectionBeyondCap
       std::move(approach), std::move(descend), tool_operation("floor.place.tool", 0.04),
       std::move(retreat)}, {}, latched.value());
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_TRUE(result.value().plan.has_value());
   EXPECT_EQ(result.value().status, PickPlacePlanningStatusDTO::kPlanned);
   EXPECT_EQ(synchronizer.call_count, 1U);

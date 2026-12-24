@@ -13,11 +13,8 @@
 namespace manyforge::core {
 namespace {
 
-[[nodiscard]] Result<RuntimeParticipantBinding> invalid(std::string message, std::string reason) {
-  return Result<RuntimeParticipantBinding>::Err(
-      ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-               std::move(message),
-               {{"reason", std::move(reason)}}});
+[[nodiscard]] Result<RuntimeParticipantBinding> invalid(ErrorReason reason) {
+  return Result<RuntimeParticipantBinding>::Err(MakeError(ErrorCode::kInvalidRequest, reason));
 }
 
 template <typename Range, typename Projection>
@@ -168,9 +165,7 @@ Result<ParticipantBindingIdentityDTO> runtime_participant_binding_identity(
                                                 std::move(provider)}};
     if (result.locally_valid()) return Result<ParticipantBindingIdentityDTO>::Ok(std::move(result));
   }
-  return Result<ParticipantBindingIdentityDTO>::Err({"invalid_request",
-      "runtime participant has no exact execution binding identity",
-      {{"reason", "runtime_participant_binding_identity_invalid"}}});
+  return Result<ParticipantBindingIdentityDTO>::Err(MakeError("invalid_request", ErrorReason::runtime_participant_binding_identity_invalid));
 }
 
 Result<RuntimeParticipantBinding> verify_runtime_participant_binding(
@@ -181,16 +176,14 @@ Result<RuntimeParticipantBinding> verify_runtime_participant_binding(
       value.component_type_id.empty() || value.component_type_revision.empty() ||
       value.command_target_id.empty() || value.capability_id.empty() ||
       value.capability_definition_revision.empty()) {
-    return invalid("runtime participant has an empty required identity",
-                   "runtime_participant_identity_empty");
+    return invalid(ErrorReason::runtime_participant_identity_empty);
   }
   if (!unique_nonempty(value.model_bindings, [](const auto& item) { return item.model_role_id; }) ||
       std::any_of(value.model_bindings.begin(), value.model_bindings.end(), [](const auto& item) {
         return item.model_role_id.empty() || item.model_instance_id.empty() ||
                item.model_revision.empty();
       })) {
-    return invalid("runtime participant model bindings are incomplete or duplicate",
-                   "runtime_model_binding_invalid");
+    return invalid(ErrorReason::runtime_model_binding_invalid);
   }
   if ((!value.model_groups.empty() && !unique_nonempty(value.model_groups,
                                                        [](const auto& item) {
@@ -206,8 +199,7 @@ Result<RuntimeParticipantBinding> verify_runtime_participant_binding(
                                return model.model_instance_id == item.model_instance_id;
                              }) != 1;
       })) {
-    return invalid("runtime participant model groups are incomplete or duplicate",
-                   "runtime_model_group_invalid");
+    return invalid(ErrorReason::runtime_model_group_invalid);
   }
   if ((!value.frame_bindings.empty() &&
        !unique_nonempty(value.frame_bindings, [](const auto& item) { return item.reference; })) ||
@@ -215,8 +207,7 @@ Result<RuntimeParticipantBinding> verify_runtime_participant_binding(
         return item.reference.component_id.empty() || item.reference.frame_id.empty() || item.model_instance_id.empty() ||
                item.model_revision.empty() || item.compiled_frame_name.empty();
       })) {
-    return invalid("runtime participant frame bindings are incomplete or duplicate",
-                   "runtime_frame_binding_invalid");
+    return invalid(ErrorReason::runtime_frame_binding_invalid);
   }
   if ((!value.frame_associations.empty() &&
        !sorted_unique(value.frame_associations, [](const auto& association) {
@@ -232,8 +223,7 @@ Result<RuntimeParticipantBinding> verify_runtime_participant_binding(
                std::none_of(value.frame_bindings.begin(), value.frame_bindings.end(),
                             [&](const auto& frame) { return frame.reference == association.frame; });
       })) {
-    return invalid("runtime participant frame associations are incomplete or duplicate",
-                   "runtime_frame_binding_invalid");
+    return invalid(ErrorReason::runtime_frame_binding_invalid);
   }
   if (value.motion_endpoint) {
     const auto& endpoint = *value.motion_endpoint;
@@ -250,8 +240,7 @@ Result<RuntimeParticipantBinding> verify_runtime_participant_binding(
         !sorted_unique(roles, [](const auto& role) { return role; }) ||
         std::any_of(roles.begin(), roles.end(), [](const auto& role) { return role.empty(); }) ||
         endpoint.contact_body_bindings.size() != roles.size()) {
-      return invalid("motion endpoint is outside the exact motion component/model",
-                     "runtime_motion_endpoint_invalid");
+      return invalid(ErrorReason::runtime_motion_endpoint_invalid);
     }
     for (std::size_t index = 0; index < roles.size(); ++index) {
       const auto& body = endpoint.contact_body_bindings[index];
@@ -261,15 +250,13 @@ Result<RuntimeParticipantBinding> verify_runtime_participant_binding(
           body.model_instance_id != frame.model_instance_id ||
           body.model_revision != frame.model_revision || body.collision_body_ids.empty() ||
           body.collision_body_ids.size() > kMaxProgramNestedRoleBindings) {
-        return invalid("motion endpoint body is outside its exact frame owner/model",
-                       "runtime_motion_endpoint_body_invalid");
+        return invalid(ErrorReason::runtime_motion_endpoint_body_invalid);
       }
       for (std::size_t body_index = 0; body_index < body.collision_body_ids.size(); ++body_index) {
         if (body.collision_body_ids[body_index] !=
             make_component_collision_body_id(body.body.component_id,
                                              frame.model_instance_id, roles[index], body_index)) {
-          return invalid("motion endpoint body does not retain its exact semantic identity",
-                         "runtime_motion_endpoint_body_invalid");
+          return invalid(ErrorReason::runtime_motion_endpoint_body_invalid);
         }
       }
     }
@@ -285,19 +272,16 @@ Result<RuntimeParticipantBinding> verify_runtime_participant_binding(
                 (item.source_joint_name->empty() ||
                  !source_joint_names.insert(*item.source_joint_name).second));
       })) {
-    return invalid("runtime participant resources are incomplete or duplicate",
-                   "runtime_resource_binding_invalid");
+    return invalid(ErrorReason::runtime_resource_binding_invalid);
   }
   if (value.control_path.has_value() && !valid_control_path(*value.control_path)) {
-    return invalid("runtime participant control path is incomplete",
-                   "runtime_control_path_invalid");
+    return invalid(ErrorReason::runtime_control_path_invalid);
   }
   if (value.capability_provider_path.has_value()) {
     const auto& provider = *value.capability_provider_path;
     if (!valid_provider_path(provider) || provider.capability_id != value.capability_id ||
         provider.capability_definition_revision != value.capability_definition_revision) {
-      return invalid("runtime participant provider path is incomplete",
-                     "runtime_provider_path_invalid");
+      return invalid(ErrorReason::runtime_provider_path_invalid);
     }
   }
   if (!sorted_unique(value.supporting_capability_provider_paths,
@@ -321,14 +305,10 @@ Result<RuntimeParticipantBinding> verify_runtime_participant_binding(
                                                    provider.capability_provider_binding_id;
                                           }) == 1;
                    })) {
-    return invalid(
-        "runtime supporting capability providers are incomplete, unsorted, "
-        "or duplicate",
-        "runtime_supporting_provider_path_invalid");
+    return invalid(ErrorReason::runtime_supporting_provider_path_invalid);
   }
   if (!value.control_path.has_value() && !value.capability_provider_path.has_value()) {
-    return invalid("runtime participant has no control or provider path",
-                   "runtime_participant_path_missing");
+    return invalid(ErrorReason::runtime_participant_path_missing);
   }
   if (!sorted_unique(value.runtime_unit_epochs,
                      [](const auto& item) { return item.runtime_unit_id; }) ||
@@ -336,8 +316,7 @@ Result<RuntimeParticipantBinding> verify_runtime_participant_binding(
                   [](const auto& item) {
                     return item.runtime_unit_id.empty() || item.runtime_epoch.empty();
                   })) {
-    return invalid("runtime participant epochs are incomplete, unsorted, or duplicate",
-                   "runtime_epoch_binding_invalid");
+    return invalid(ErrorReason::runtime_epoch_binding_invalid);
   }
   const auto has_exact_provider_runtime = [&](const auto& provider) {
     return std::count_if(value.runtime_unit_epochs.begin(), value.runtime_unit_epochs.end(),
@@ -350,13 +329,11 @@ Result<RuntimeParticipantBinding> verify_runtime_participant_binding(
        !has_exact_provider_runtime(*value.capability_provider_path)) ||
       !std::all_of(value.supporting_capability_provider_paths.begin(),
                    value.supporting_capability_provider_paths.end(), has_exact_provider_runtime)) {
-    return invalid("runtime capability provider does not join one exact runtime-unit epoch",
-                   "runtime_provider_epoch_join_invalid");
+    return invalid(ErrorReason::runtime_provider_epoch_join_invalid);
   }
   if (value.command_schema.has_value() && (value.command_schema->command_schema_id.empty() ||
                                            value.command_schema->command_schema_revision.empty())) {
-    return invalid("runtime participant command schema is incomplete",
-                   "runtime_command_schema_invalid");
+    return invalid(ErrorReason::runtime_command_schema_invalid);
   }
   if (!sorted_unique(value.collision_rule_bodies, [](const auto& body) { return body.body; }) ||
       std::any_of(
@@ -377,10 +354,7 @@ Result<RuntimeParticipantBinding> verify_runtime_participant_binding(
             }
             return false;
           })) {
-    return invalid(
-        "runtime collision-rule bodies are incomplete, unsorted, "
-        "or inconsistent",
-        "runtime_collision_rule_body_invalid");
+    return invalid(ErrorReason::runtime_collision_rule_body_invalid);
   }
   return Result<RuntimeParticipantBinding>::Ok(RuntimeParticipantBinding(std::move(value)));
 }
@@ -393,10 +367,7 @@ Result<RuntimeParticipantBinding> bind_runtime_participant_collision_body_aliase
       std::any_of(aliases.begin(), aliases.end(), [](const auto& alias) {
         return alias.semantic_body_id.empty() || alias.projected_body_id.empty();
       })) {
-    return invalid(
-        "runtime collision-body alias table is incomplete or "
-        "ambiguous",
-        "runtime_collision_body_alias_table_invalid");
+    return invalid(ErrorReason::runtime_collision_body_alias_table_invalid);
   }
 
   std::map<CollisionBodyId, CollisionBodyId> by_semantic;
@@ -407,10 +378,7 @@ Result<RuntimeParticipantBinding> bind_runtime_participant_collision_body_aliase
         const auto physical = by_semantic.find(alias.projected_body_id);
         return physical == by_semantic.end() || physical->second != alias.projected_body_id;
       })) {
-    return invalid(
-        "runtime collision-body alias table has no exact physical "
-        "fixed point",
-        "runtime_collision_body_alias_table_invalid");
+    return invalid(ErrorReason::runtime_collision_body_alias_table_invalid);
   }
 
   auto value = binding.value();
@@ -428,12 +396,10 @@ Result<RuntimeParticipantBinding> bind_runtime_participant_collision_body_aliase
     return true;
   };
   if (!project_bodies(value.collision_rule_bodies)) {
-    return invalid("runtime collision-rule body has no unique exact physical projection",
-                   "runtime_collision_body_alias_unresolved");
+    return invalid(ErrorReason::runtime_collision_body_alias_unresolved);
   }
   if (value.motion_endpoint && !project_bodies(value.motion_endpoint->contact_body_bindings)) {
-    return invalid("runtime motion-endpoint body has no unique exact physical projection",
-                   "runtime_collision_body_alias_unresolved");
+    return invalid(ErrorReason::runtime_collision_body_alias_unresolved);
   }
   return Result<RuntimeParticipantBinding>::Ok(RuntimeParticipantBinding(std::move(value)));
 }
@@ -443,9 +409,7 @@ Result<ObservedStateQueryContextDTO> make_observed_state_query_context(
   const auto& value = binding.value();
   if (!value.control_path.has_value()) {
     return Result<ObservedStateQueryContextDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                 "runtime participant has no observed-state control path",
-                 {{"reason", "observed_state_control_path_missing"}}});
+        MakeError(ErrorCode::kInvalidRequest, ErrorReason::observed_state_control_path_missing));
   }
   const auto& path = *value.control_path;
   std::vector<ResourceId> resources;

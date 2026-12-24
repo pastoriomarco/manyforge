@@ -42,7 +42,7 @@ function triple(value: JsonValue | undefined): [number, number, number] | null {
 
 /** The component's row index in an intent Draft, or -1. */
 export function componentRowIndex(document: Record<string, JsonValue> | null, componentId: string): number {
-  const rows = document?.api_version === 'manyforge.deployment_intent.v3' ? document.components : null;
+  const rows = document?.api_version === 'manyforge.deployment_intent.v4' ? document.components : null;
   return Array.isArray(rows)
     ? rows.findIndex((row) => record(row)?.component_id === componentId)
     : -1;

@@ -23,6 +23,7 @@
 namespace {
 
 using namespace manyforge::roboplan_backend;
+namespace core = manyforge::core;
 
 [[nodiscard]] std::string read_file(const std::filesystem::path &path) {
   std::ifstream stream(path, std::ios::binary);
@@ -188,7 +189,7 @@ TEST(LaunchArtifacts, MockRowWritesTheDescriptionControllersAndWriter) {
   EXPECT_EQ(written.controller_profile, "mock");
   EXPECT_EQ(written.runtime_namespace, "/manyforge/lite6_robot");
   EXPECT_EQ(written.arm_controller_name, "lite6_traj_controller");
-  EXPECT_FALSE(written.gripper_controller_name.has_value());
+  EXPECT_TRUE(written.gripper_controller_names.empty());
   EXPECT_EQ(written.hardware_component_name, kHardwareComponentName);
   EXPECT_TRUE(written.driver_parameters_file.empty());
 
@@ -237,16 +238,51 @@ TEST(LaunchArtifacts, MockRowWritesTheDescriptionControllersAndWriter) {
             std::string::npos);
   EXPECT_NE(controllers.find("/**/" + writer.controller_name + ":\n"), std::string::npos);
 
+  // The launch runs the started controllers file; each start writes it and
+  // adds the manager's started name (ControllerLaunchSupervisor::ensure).
+  EXPECT_EQ(written.started_controllers_file,
+            written.directory / "started_controllers.yaml");
+  EXPECT_FALSE(std::filesystem::exists(written.started_controllers_file));
   EXPECT_EQ(written.launch_arguments,
             (std::vector<std::string>{
                 "robot_description_file:=" + written.robot_description_file.string(),
-                "controllers_file:=" + written.controllers_file.string(),
+                "controllers_file:=" + written.started_controllers_file.string(),
                 "runtime_namespace:=/manyforge/lite6_robot",
-                "controller_manager_name:=controller_manager",
                 "hardware_plugin:=mock_components/GenericSystem",
-                "arm_controller_name:=lite6_traj_controller",
-                "reset_position_controller_name:=" + writer.controller_name,
             }));
+}
+
+// Each start names its controller manager `controller_manager_g<N>`; its
+// controllers file has the manager block under that name and nothing else
+// changed. The configured file (the launch identity's bytes) stays as written.
+TEST(LaunchArtifacts, AStartedOccurrenceNamesItsManagerBlockAfterItsGeneration) {
+  EXPECT_EQ(controller_manager_occurrence_name(1U), "controller_manager_g1");
+  EXPECT_EQ(controller_manager_occurrence_name(12U), "controller_manager_g12");
+  EXPECT_THROW(static_cast<void>(controller_manager_occurrence_name(0U)), core::ProblemError);
+  TemporaryRoot root;
+  const std::string configured =
+      "/manyforge/arm/controller_manager:\n"
+      "  ros__parameters:\n"
+      "    update_rate: 100\n"
+      "\n"
+      "/**/arm_controller:\n"
+      "  ros__parameters:\n"
+      "    joints: [joint1]\n";
+  const auto path = root.path() / "started_controllers.yaml";
+  write_started_controllers(path, configured, "/manyforge/arm", "controller_manager_g3");
+  EXPECT_EQ(read_file(path),
+            "/manyforge/arm/controller_manager_g3:\n"
+            "  ros__parameters:\n"
+            "    update_rate: 100\n"
+            "\n"
+            "/**/arm_controller:\n"
+            "  ros__parameters:\n"
+            "    joints: [joint1]\n");
+  // Another component's block, or none, is refused.
+  EXPECT_THROW(write_started_controllers(path, configured, "/manyforge/tool", "controller_manager_g3"),
+               core::ProblemError);
+  EXPECT_THROW(write_started_controllers(path, configured, "/manyforge/arm", "bad name"),
+               core::ProblemError);
 }
 
 TEST(LaunchArtifacts, MockToolRowWritesItsGripperController) {
@@ -261,20 +297,65 @@ TEST(LaunchArtifacts, MockToolRowWritesItsGripperController) {
   instance.artifacts_root = root.path();
   instance.controllable_component_id = "lite_gripper";
   instance.model_urdf = urdf;
-  instance.gripper = MockGripperBinding{"right_finger_joint", 0.0};
+  instance.grippers = {{"right_finger_joint", 0.0}};
   const auto written =
       write_launch_artifacts(row, mock_launch_contribution(row, false), instance);
   EXPECT_TRUE(written.arm_controller_name.empty());
-  EXPECT_EQ(written.gripper_controller_name, std::optional<std::string>("lite_gripper_controller"));
+  EXPECT_EQ(written.gripper_controller_names, std::vector<std::string>{"lite_gripper_controller"});
+  EXPECT_EQ(written.gripper_feedback_rate_hz, 150.0);
   EXPECT_FALSE(written.mock_reset_position.has_value());
   EXPECT_FALSE(written.rates.has_value());
   EXPECT_NE(written.controllers_yaml.find("joint: right_finger_joint"), std::string::npos);
   EXPECT_NE(written.controllers_yaml.find(
                 "type: parallel_gripper_action_controller/GripperActionController"),
             std::string::npos);
-  EXPECT_NE(std::find(written.launch_arguments.begin(), written.launch_arguments.end(),
-                      "gripper_controller_name:=lite_gripper_controller"),
-            written.launch_arguments.end());
+  // The host loads the controllers (OD-488): the launch names none.
+  for (const auto &argument : written.launch_arguments)
+    EXPECT_EQ(argument.find("controller_name:="), std::string::npos) << argument;
+}
+
+TEST(LaunchArtifacts, ToolTargetsShareOneDescriptionAndManagerWithDistinctControllers) {
+  TemporaryRoot root;
+  ModelLaneRow row;
+  row.adapter = "mock";
+  row.controller = "jaw";
+  row.controllers_file =
+      repository("manyforge_example_models/models/lite_gripper/mock_controllers.yaml");
+  auto contribution = mock_launch_contribution(row, false);
+  LaunchInstance instance;
+  instance.artifacts_root = root.path();
+  instance.controllable_component_id = "tool";
+  instance.model_urdf = R"(<robot name="tool">
+    <link name="base"/><link name="left"/><link name="right"/>
+    <joint name="first" type="prismatic"><parent link="base"/><child link="left"/></joint>
+    <joint name="second" type="prismatic"><parent link="base"/><child link="right"/></joint>
+  </robot>)";
+  // Binding order, independent of source-joint order in the model.
+  instance.grippers = {{"second", 0.02}, {"first", 0.01}};
+  const auto tool = write_launch_artifacts(row, contribution, instance);
+  EXPECT_EQ(tool.gripper_controller_names, (std::vector<std::string>{"jaw_1", "jaw_2"}));
+  EXPECT_EQ(tool.gripper_feedback_rate_hz, 150.0);
+  const auto yaml = read_file(tool.controllers_file);
+  EXPECT_EQ(yaml, tool.controllers_yaml);
+  EXPECT_EQ(tool.controllers_sha256, manyforge::content_identity::sha256_digest(yaml));
+  EXPECT_EQ(count(yaml, "/manyforge/tool/controller_manager:"), 1U);
+  EXPECT_EQ(count(yaml, "joint_state_broadcaster:"), 1U);
+  EXPECT_EQ(count(yaml, "type: parallel_gripper_action_controller/GripperActionController"), 2U);
+  EXPECT_EQ(count(yaml, "    jaw_1:\n"), 1U);
+  EXPECT_EQ(count(yaml, "    jaw_2:\n"), 1U);
+  EXPECT_EQ(count(yaml, "/**/jaw_1:\n  ros__parameters:\n    joint: second\n"), 1U);
+  EXPECT_EQ(count(yaml, "/**/jaw_2:\n  ros__parameters:\n    joint: first\n"), 1U);
+  EXPECT_EQ(count(yaml, "allow_stalling: false"), 2U);
+  const auto description = read_file(tool.robot_description_file);
+  EXPECT_EQ(tool.robot_description_sha256, manyforge::content_identity::sha256_digest(description));
+  EXPECT_EQ(count(description, "<ros2_control "), 1U);
+  EXPECT_EQ(count(description, "<command_interface name=\"position\""), 2U);
+  // A malformed template cannot leave a partial replacement on disk.
+  contribution.controllers_yaml += "/**/__controller__:\n  ros__parameters: {}\n";
+  EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, contribution, instance)),
+               core::ProblemError);
+  EXPECT_EQ(read_file(tool.controllers_file), yaml);
+  EXPECT_EQ(read_file(tool.robot_description_file), description);
 }
 
 TEST(LaunchArtifacts, VendorContributionGetsItsInstanceValues) {
@@ -317,7 +398,7 @@ TEST(LaunchArtifacts, VendorContributionGetsItsInstanceValues) {
             written.launch_arguments.end());
 }
 
-TEST(LaunchArtifacts, HardwareCommandInterfacesAndWorldParentFrameReachTheRunFiles) {
+TEST(LaunchArtifacts, HardwareCommandInterfacesReachTheRunFilesAndHostOwnsTheWorldTransform) {
   TemporaryRoot root;
   const auto urdf = read_file(repository("manyforge_example_models/models/lite6/lite6.urdf"));
   ModelLaneRow row;
@@ -337,12 +418,18 @@ TEST(LaunchArtifacts, HardwareCommandInterfacesAndWorldParentFrameReachTheRunFil
   const auto written = write_launch_artifacts(row, contribution, instance);
   EXPECT_NE(written.controllers_yaml.find(explicit_interfaces + "\n"), std::string::npos);
   EXPECT_EQ(written.controllers_yaml.find("__command_interfaces__"), std::string::npos);
-  EXPECT_NE(std::find(written.launch_arguments.begin(), written.launch_arguments.end(),
-                      "world_parent_frame:=universe"),
-            written.launch_arguments.end());
-  contribution.world_parent_frame = "not a frame";
-  EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, contribution, instance)),
-               ControllerLaunchArtifactError);
+  EXPECT_TRUE(std::none_of(written.launch_arguments.begin(), written.launch_arguments.end(),
+                           [](const auto &arg) { return arg.starts_with("world_parent_frame:="); }));
+  // OD-549 (2). The rejected launch token is the problem's actual value.
+  row.controller = "not a controller";
+  try {
+    static_cast<void>(write_launch_artifacts(row, contribution, instance));
+    FAIL() << "expected a ProblemError";
+  } catch (const core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "lane_row.controller");
+    EXPECT_EQ(error.problem().actual.type, manyforge::link::ProblemActualForm::text);
+    EXPECT_EQ(error.problem().actual.Astext()->value, "not a controller");
+  }
 }
 
 /// The vendor contribution of a robot controller whose arm is deactivated (the xArm
@@ -386,7 +473,7 @@ TEST(LaunchArtifacts, ArmDeactivatedRobotControllerProcessLoadsNoArmController) 
   EXPECT_NE(written.controllers_yaml.find("inactive: [manyforge_hardware]"), std::string::npos);
   EXPECT_EQ(written.controllers_yaml.find("lite6_traj_controller"), std::string::npos);
   EXPECT_TRUE(written.arm_controller_name.empty());
-  EXPECT_FALSE(written.gripper_controller_name.has_value());
+  EXPECT_TRUE(written.gripper_controller_names.empty());
   EXPECT_FALSE(written.rates.has_value());
   EXPECT_FALSE(written.driver_parameters_file.empty());
   for (const auto &argument : written.launch_arguments) {
@@ -401,17 +488,17 @@ TEST(LaunchArtifacts, ArmDeactivatedRobotControllerProcessLoadsNoArmController) 
   // An arm controller in the contribution, controller values or no arm
   // joints are refused.
   EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, vendor_contribution(), instance)),
-               ControllerLaunchArtifactError);
+               core::ProblemError);
   auto with_stop = instance;
   with_stop.max_deceleration_on_cancel_rad_s2 = decelerations(8.0);
   EXPECT_THROW(static_cast<void>(
                    write_launch_artifacts(row, armless_vendor_contribution(), with_stop)),
-               ControllerLaunchArtifactError);
+               core::ProblemError);
   auto jointless = instance;
   jointless.arm_joint_names.clear();
   EXPECT_THROW(static_cast<void>(
                    write_launch_artifacts(row, armless_vendor_contribution(), jointless)),
-               ControllerLaunchArtifactError);
+               core::ProblemError);
 }
 
 // A lane's own `lock_memory` (Isaac's `false`) is kept as written: the
@@ -448,23 +535,29 @@ TEST(LaunchArtifacts, MissingInstanceValuesFailClosed) {
   auto instance = lite6_instance(root, urdf);
   instance.initial_joint_positions_rad.clear();
   EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, vendor_contribution(), instance)),
-               ControllerLaunchArtifactError);  // no address
+               core::ProblemError);  // no address
   instance.address = "192.168.1.150";
   instance.max_deceleration_on_cancel_rad_s2.erase("joint4");
-  EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, vendor_contribution(), instance)),
-               ControllerLaunchArtifactError);  // no Stop deceleration
+  try {
+    static_cast<void>(write_launch_artifacts(row, vendor_contribution(), instance));
+    FAIL() << "expected a ProblemError (no Stop deceleration)";
+  } catch (const core::ProblemError &error) {
+    // The joint is a path key (OD-549 (2)).
+    EXPECT_EQ(error.problem().path,
+              "operator_stop.max_deceleration_on_cancel_rad_s2[joint4]");
+  }
   instance.max_deceleration_on_cancel_rad_s2 = decelerations(8.0);
   auto unknown = vendor_contribution();
   unknown.controllers_yaml += "/**/__unknown__:\n  ros__parameters: {}\n";
   EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, unknown, instance)),
-               ControllerLaunchArtifactError);  // a placeholder nobody fills
+               core::ProblemError);  // a placeholder nobody fills
   row.arrival_tolerance_rad.reset();
   EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, vendor_contribution(), instance)),
-               ControllerLaunchArtifactError);  // a robot row without its arrival tolerance
+               core::ProblemError);  // a robot row without its arrival tolerance
   row.arrival_tolerance_rad = 0.01;
   row.runtime_scale_supported.reset();
   EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, vendor_contribution(), instance)),
-               ControllerLaunchArtifactError);  // a robot row without its runtime_scale
+               core::ProblemError);  // a robot row without its runtime_scale
 }
 
 /// The written arm controller must match the row's declared `runtime_scale`
@@ -561,7 +654,7 @@ TEST(LaunchArtifacts, TheResetPositionWriterJoinsTheManagerBlock) {
             "\n/**/__reset_writer__:\n  ros__parameters:\n    joints: [__joint__]\n"
             "    interface_name: position\n");
   EXPECT_THROW(static_cast<void>(with_reset_position_writer("/**/arm:\n")),
-               ControllerLaunchArtifactError);
+               core::ProblemError);
 }
 
 // The Mock lane folder documents exactly the values its contribution uses.
@@ -634,6 +727,20 @@ TEST(LaunchArtifacts, ClaimedCommandInterfacesDecideSpeedScaling) {
   EXPECT_FALSE(jtc_accepts_speed_scaling({"position", "acceleration"}));
   EXPECT_FALSE(jtc_accepts_speed_scaling({"effort"}));
   EXPECT_FALSE(jtc_accepts_speed_scaling({}));
+}
+
+TEST(LaunchArtifacts, TheArmControllersReplacementModeDecidesTheReanchor) {
+  constexpr std::string_view rates = "    update_rate: 150\n"
+                                     "    state_publish_rate: 25.0\n"
+                                     "    action_monitor_rate: 20.0\n";
+  const auto with = [&](const std::string_view extra) {
+    return controller_lane_rates(std::string(rates) + std::string(extra));
+  };
+  ASSERT_TRUE(with(""));
+  EXPECT_TRUE(with("")->replacement_reanchors);  // stock JTC default
+  EXPECT_TRUE(with("    allow_trajectory_replacement: true\n")->replacement_reanchors);
+  EXPECT_FALSE(with("    allow_trajectory_replacement: false\n")->replacement_reanchors);
+  EXPECT_ANY_THROW(with("    allow_trajectory_replacement: maybe\n"));
 }
 
 } // namespace

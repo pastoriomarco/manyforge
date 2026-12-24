@@ -30,10 +30,15 @@ from manyforge_behavior.model_source_capture import (
 )
 from manyforge_behavior.model_source_capture import (
     SceneMeshPathError,
+    perception_workpiece_models,
     program_scene_mesh_shapes,
     read_scene_mesh,
 )
-from manyforge_behavior.project_paths import ProjectPathRule
+from manyforge_behavior.project_paths import (
+    SCENARIO_NAME_MAX,
+    SCENARIO_NAME_PATTERN,
+    ProjectPathRule,
+)
 from .security import (
     SCENARIO_PROJECT_READ_ONLY_MESSAGE,
     UNTITLED_SCENARIO_PATH,
@@ -96,13 +101,6 @@ SCENARIO_SAVE_MARKER = ".manyforge-save-pending.json"
 # Save failed after it created the project or published a file in it.
 SCENARIO_SAVE_INCOMPLETE = "scenario_artifact_save_incomplete"
 SCENARIO_SOURCE_SNAPSHOT_VERSION = "manyforge.scenario.source_snapshot.v1"
-# One Scenario name: the project folder name without its ``.scenario``
-# suffix, which Save also writes as the scenario_id and manifest name.
-# Letters, digits, "_" and "-", starting with a letter or digit; no dots or
-# spaces. The frontend twin is ``SCENARIO_NAME_PATTERN`` in
-# ``frontend/src/state/newScenario.ts``.
-SCENARIO_NAME_MAX = 128
-SCENARIO_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
 SCENARIO_PROJECT_SUFFIX = ".scenario"
 _SCENARIO_NAME = re.compile(SCENARIO_NAME_PATTERN)
 # Folders Upgrade and load leaves next to a project (scenario_upgrade): the
@@ -300,7 +298,6 @@ _DROPPED_DOCUMENT_FIELDS = {
     "program_draft": ("program_id", "name", "description"),
     "deployment_draft": ("deployment_artifact_id", "name", "description"),
 }
-_DROPPED_LANE_LABELS = {"program_draft": "lanes", "deployment_draft": "lane"}
 
 
 def _refuse_dropped_fields(value: dict[str, Any], *, source: str) -> None:
@@ -311,19 +308,19 @@ def _refuse_dropped_fields(value: dict[str, Any], *, source: str) -> None:
         for field in fields
         if field in value[member]
     ]
-    # Scenario lane labels were removed (0.4.0, OD-392): the Program's
-    # compatibility.lanes and the Deployment's compatibility.lane, refused
-    # here with the same code.
-    for member, field in _DROPPED_LANE_LABELS.items():
-        document = value.get(member)
-        compatibility = document.get("compatibility") if isinstance(document, dict) else None
-        if isinstance(compatibility, dict) and field in compatibility:
-            found.append(f"{SCENARIO_PROJECT_MEMBERS[member]}: compatibility.{field}")
+    # The hand-authored compatibility labels were removed (OD-643): what a
+    # Program needs is checked against the cell itself. The member (with the
+    # lane labels it once held) is refused here with the same code.
+    found += [
+        f"{SCENARIO_PROJECT_MEMBERS[member]}: compatibility"
+        for member in _DROPPED_DOCUMENT_FIELDS
+        if isinstance(value.get(member), dict) and "compatibility" in value[member]
+    ]
     if found:
         _fail(
             "scenario_document_dropped_fields",
             f"{source}: {', '.join(found)} are no longer part of a Scenario; "
-            "convert it with scripts/convert_scenarios_od369.py",
+            "use Upgrade and load, or convert it with scripts/convert_scenarios_od369.py",
         )
 
 
@@ -1213,21 +1210,118 @@ def export_scenario_artifact(
     require_scenario_project_identity(
         target, document.get("scenario_id"), document.get("name"), source=str(target)
     )
+    prepared = validate_scenario_document(deepcopy(document), source="<export>")
+    deployment = prepared.get("deployment_draft")
+    # The published form (OD-479 Export): every model source rewritten to its
+    # copy below sources/ and assets/models/, every scene mesh to
+    # assets/scene/; `members` holds the copied files by project path.
+    members: dict[str, bytes] = {}
+    source_snapshot = None
+    if deployment is not None:
+        source_snapshot, closure = _source_snapshot(
+            deployment, project_root=source_project, roots=roots
+        )
+        if closure is None:
+            raise AssertionError("Deployment source capture returned no closure")
+        components = {row["component_id"]: row for row in closure["components"]}
+        for component in deployment["components"]:
+            component_id = component["component_id"]
+            if "model_source" not in component:
+                continue  # A model-free I/O device has no source to export.
+            captured = components[component_id]
+            source_root = _export_relative_path("sources", component_id)
+            urdf_relative = _export_relative_path(source_root, "model.urdf")
+            members[urdf_relative] = decode_model_source_artifact(
+                captured["entrypoints"]["urdf"],
+                maximum_bytes=MAX_XML_BYTES,
+                label=f"{component_id} URDF",
+            )
+            model_source: dict[str, Any] = {
+                "urdf": {"project_path": urdf_relative},
+                "package_roots": {},
+            }
+            if "srdf" in captured["entrypoints"]:
+                srdf_relative = _export_relative_path(source_root, "model.srdf")
+                members[srdf_relative] = decode_model_source_artifact(
+                    captured["entrypoints"]["srdf"],
+                    maximum_bytes=MAX_XML_BYTES,
+                    label=f"{component_id} SRDF",
+                )
+                model_source["srdf"] = {"project_path": srdf_relative}
+            for resource in captured["resources"]:
+                package_ref = resource["logical_uri"].removeprefix("package://")
+                package_name, separator, relative = package_ref.partition("/")
+                if not separator:
+                    _fail(
+                        "scenario_export_asset_invalid",
+                        f"Invalid package resource URI: {resource['logical_uri']!r}",
+                    )
+                package_root = _export_relative_path(
+                    "assets", "models", component_id, package_name
+                )
+                # A resource row is its logical URI plus the transfer
+                # artifact; only the artifact is decoded.
+                members[_export_relative_path(package_root, relative)] = (
+                    decode_model_source_artifact(
+                        {
+                            key: value
+                            for key, value in resource.items()
+                            if key != "logical_uri"
+                        },
+                        maximum_bytes=MAX_ARTIFACT_BYTES,
+                        label=resource["logical_uri"],
+                    )
+                )
+                model_source["package_roots"][package_name] = {
+                    "project_path": package_root
+                }
+            component["model_source"] = model_source
+
+    scene_assets: dict[tuple[str, str], str] = {}
+    # The Program's scene meshes and the perception workpiece meshes.
+    for shape in (*program_scene_mesh_shapes(prepared.get("program_draft")),
+                  *perception_workpiece_models(deployment)):
+        uri = shape["mesh_resource_uri"]
+        try:
+            source, value = read_scene_mesh(
+                uri, project_folder=source_project, paths=ProjectPathRule(roots)
+            )
+        except SceneMeshPathError as error:
+            _fail("scenario_export_asset_invalid", str(error))
+        digest = raw_sha256_digest(value)
+        key = (digest, source.name)
+        relative = scene_assets.get(key)
+        if relative is None:
+            relative = _export_relative_path(
+                "assets", "scene", f"{digest[7:23]}-{source.name}"
+            )
+            members[relative] = value
+            scene_assets[key] = relative
+        shape["mesh_resource_uri"] = relative
+
     if target.exists() or target.is_symlink():
+        # A repeated request whose published form is already there (a lost
+        # response) is answered without writing again.
+        member_bytes, manifest_raw = _project_payload(prepared, source_snapshot=source_snapshot)
+        expected_digest = prepared_scenario_source_digest(member_bytes, manifest_raw)
+        try:
+            _, _, published_digest, diagnostics = capture_scenario_artifact_with_diagnostics(
+                str(target), allowed_roots=[str(target)]
+            )
+            if published_digest == expected_digest and not diagnostics and all(
+                read_scene_mesh(
+                    relative, project_folder=target, paths=ProjectPathRule([str(target)])
+                )[1] == members[relative]
+                for relative in scene_assets.values()
+            ):
+                return str(target)
+        except (ScenarioArtifactError, SceneMeshPathError, OSError):
+            pass
         _fail(
             "scenario_artifact_overwrite_confirmation_required",
             "Export destination already exists; choose a new project directory",
             status_code=409,
         )
-    prepared = validate_scenario_document(deepcopy(document), source="<export>")
-    deployment = prepared.get("deployment_draft")
-    closure: dict[str, Any] | None = None
-    if deployment is not None:
-        _, closure = _source_snapshot(
-            deployment, project_root=source_project, roots=roots
-        )
-        if closure is None:
-            raise AssertionError("Deployment source capture returned no closure")
 
     # The staged copy already carries its final folder name, so it reopens
     # under the one-name rule before it is published.
@@ -1236,93 +1330,8 @@ def export_scenario_artifact(
     temporary = staging / target.name
     try:
         temporary.mkdir(mode=0o755)
-        if deployment is not None and closure is not None:
-            components = {
-                row["component_id"]: row for row in closure["components"]
-            }
-            for component in deployment["components"]:
-                component_id = component["component_id"]
-                if "model_source" not in component:
-                    continue  # A model-free I/O device has no source to export.
-                captured = components[component_id]
-                source_root = _export_relative_path("sources", component_id)
-                urdf_relative = _export_relative_path(source_root, "model.urdf")
-                _write_export_member(
-                    temporary,
-                    urdf_relative,
-                    decode_model_source_artifact(
-                        captured["entrypoints"]["urdf"],
-                        maximum_bytes=MAX_XML_BYTES,
-                        label=f"{component_id} URDF",
-                    ),
-                )
-                model_source: dict[str, Any] = {
-                    "urdf": {"project_path": urdf_relative},
-                    "package_roots": {},
-                }
-                if "srdf" in captured["entrypoints"]:
-                    srdf_relative = _export_relative_path(source_root, "model.srdf")
-                    _write_export_member(
-                        temporary,
-                        srdf_relative,
-                        decode_model_source_artifact(
-                            captured["entrypoints"]["srdf"],
-                            maximum_bytes=MAX_XML_BYTES,
-                            label=f"{component_id} SRDF",
-                        ),
-                    )
-                    model_source["srdf"] = {"project_path": srdf_relative}
-                for resource in captured["resources"]:
-                    package_ref = resource["logical_uri"].removeprefix("package://")
-                    package_name, separator, relative = package_ref.partition("/")
-                    if not separator:
-                        _fail(
-                            "scenario_export_asset_invalid",
-                            f"Invalid package resource URI: {resource['logical_uri']!r}",
-                        )
-                    package_root = _export_relative_path(
-                        "assets", "models", component_id, package_name
-                    )
-                    destination = _export_relative_path(package_root, relative)
-                    _write_export_member(
-                        temporary,
-                        destination,
-                        # A resource row is its logical URI plus the transfer
-                        # artifact; only the artifact is decoded.
-                        decode_model_source_artifact(
-                            {
-                                key: value
-                                for key, value in resource.items()
-                                if key != "logical_uri"
-                            },
-                            maximum_bytes=MAX_ARTIFACT_BYTES,
-                            label=resource["logical_uri"],
-                        ),
-                    )
-                    model_source["package_roots"][package_name] = {
-                        "project_path": package_root
-                    }
-                component["model_source"] = model_source
-
-        scene_assets: dict[tuple[str, str], str] = {}
-        for shape in program_scene_mesh_shapes(prepared.get("program_draft")):
-            uri = shape["mesh_resource_uri"]
-            try:
-                source, value = read_scene_mesh(
-                    uri, project_folder=source_project, paths=ProjectPathRule(roots)
-                )
-            except SceneMeshPathError as error:
-                _fail("scenario_export_asset_invalid", str(error))
-            digest = raw_sha256_digest(value)
-            key = (digest, source.name)
-            relative = scene_assets.get(key)
-            if relative is None:
-                relative = _export_relative_path(
-                    "assets", "scene", f"{digest[7:23]}-{source.name}"
-                )
-                _write_export_member(temporary, relative, value)
-                scene_assets[key] = relative
-            shape["mesh_resource_uri"] = relative
+        for relative, value in members.items():
+            _write_export_member(temporary, relative, value)
 
         save_scenario_artifact(
             prepared,

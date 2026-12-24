@@ -19,6 +19,8 @@ if [[ "${UBSAN_OPTIONS}" != *"exitcode="* ]]; then
 fi
 export UBSAN_OPTIONS
 
+# gcc 13's -O1 sanitizer build reports false "may be used uninitialized" warnings inside its
+# own library headers; they still print but do not fail the build.
 cmake \
   -S "${REPO_ROOT}/manyforge_core" \
   -B "${BUILD_DIR}" \
@@ -26,7 +28,7 @@ cmake \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O1 -g1 -DNDEBUG" \
   -DMANYFORGE_GTEST_TIMEOUT_SECONDS="${GTEST_TIMEOUT_SECONDS}" \
-  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g -Wno-error=maybe-uninitialized" \
   -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
   -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
 

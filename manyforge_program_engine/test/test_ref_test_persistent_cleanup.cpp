@@ -1,5 +1,5 @@
-// S2.8: reference tests ported after their slices (PHASE0-TEST-INVENTORY.md,
-// area "Blackboard, keys and values"): the rest of
+// S2.8: reference tests ported after their slices (reference test area
+// "Blackboard, keys and values"): the rest of
 // manyforge_program_runner/tests/test_persistent_cleanup.py. Stored values
 // follow the Manager's committed Scenario Applies; none ever revives. Each
 // keeps its reference's expected result. Mechanism words drop: a run start
@@ -52,9 +52,7 @@ class PersistentCleanupReference : public RegisterDirectory {
     started.binding = registry.Bind(kProject, run);
     started.store = OpenStore(activation.program, nullptr, nullptr, started.binding.get(),
                               registry.Restore(kProject, *activation.program), run);
-    started.notices = registry.TakeNotices();
-    for (const auto &notice : started.reconciliation.dropped)
-      started.notices.push_back(notice);
+    started.notices = registry.TakeNotices();  // the reconciliation's drops too
     return started;
   }
   static void NodeWrites(ValueStore &store, const std::string &key, const std::int64_t value) {
@@ -179,7 +177,7 @@ TEST_F(PersistentCleanupReference, AnotherRegisterVersionRefusesTheEngineByName)
   WriteFile(v1);
   auto opened = PersistentRegister::Open(directory_, std::string(kStartA), log_);
   ASSERT_TRUE(std::holds_alternative<TypedError>(opened));
-  EXPECT_EQ(std::get<TypedError>(opened).code, codes::kPersistentKeyRegisterVersionUnsupported);
+  EXPECT_EQ(std::get<TypedError>(opened).code(), codes::kPersistentKeyRegisterVersionUnsupported);
   EXPECT_EQ(ReadFile(), v1);
 }
 

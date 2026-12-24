@@ -7,6 +7,7 @@
 #include <limits>
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/logical_scene_identity.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/types/projection_common.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_scene/logical_scene_value_codec.hpp>
@@ -26,14 +27,15 @@ using ci::CanonicalValue;
 
 constexpr std::uint64_t kMaximumSafeIntegral = 9007199254740991ULL;
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw std::invalid_argument("logical-scene codec: " + detail);
+[[noreturn]] void Fail(const std::string_view path,
+                       const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
 }
 
 CanonicalValue Unsigned(const std::uint64_t value,
                         const std::string_view label) {
   if (value > kMaximumSafeIntegral) {
-    Fail(std::string(label) + " exceeds the safe-integral range");
+    Fail(label, core::ProblemKind::too_large);
   }
   return CanonicalValue(static_cast<double>(value));
 }
@@ -42,7 +44,7 @@ const CanonicalValue &Member(const CanonicalValue &object,
                              const std::string_view name) {
   const auto *value = object.find_object_member(name);
   if (value == nullptr) {
-    Fail("missing field " + std::string(name));
+    Fail(name, core::ProblemKind::missing);
   }
   return *value;
 }
@@ -50,7 +52,7 @@ const CanonicalValue &Member(const CanonicalValue &object,
 void ExactObject(const CanonicalValue &value, const std::size_t count,
                  const std::string_view label) {
   if (!value.is_object() || value.as_object().size() != count) {
-    Fail(std::string(label) + " has an unknown or missing field");
+    Fail(label, core::ProblemKind::unknown_member);
   }
 }
 
@@ -58,7 +60,7 @@ const std::string &String(const CanonicalValue &value,
                           const std::string_view label) {
   const auto *text = std::get_if<std::string>(&value.storage());
   if (text == nullptr) {
-    Fail(std::string(label) + " must be a string");
+    Fail(label, core::ProblemKind::wrong_type);
   }
   return *text;
 }
@@ -66,7 +68,7 @@ const std::string &String(const CanonicalValue &value,
 bool Boolean(const CanonicalValue &value, const std::string_view label) {
   const auto *flag = std::get_if<bool>(&value.storage());
   if (flag == nullptr) {
-    Fail(std::string(label) + " must be boolean");
+    Fail(label, core::ProblemKind::wrong_type);
   }
   return *flag;
 }
@@ -74,7 +76,7 @@ bool Boolean(const CanonicalValue &value, const std::string_view label) {
 double Number(const CanonicalValue &value, const std::string_view label) {
   const auto *number = std::get_if<double>(&value.storage());
   if (number == nullptr || !std::isfinite(*number)) {
-    Fail(std::string(label) + " must be finite numeric data");
+    Fail(label, core::ProblemKind::wrong_type);
   }
   return *number;
 }
@@ -84,16 +86,28 @@ std::uint64_t DecodeUnsigned(const CanonicalValue &value,
   const auto number = Number(value, label);
   if (number < 0.0 || number > static_cast<double>(kMaximumSafeIntegral) ||
       std::floor(number) != number) {
-    Fail(std::string(label) + " must be an unsigned safe integer");
+    Fail(label, core::ProblemKind::out_of_range);
   }
   return static_cast<std::uint64_t>(number);
+}
+
+// A workpiece mesh index (OD-469 P2-5): the scene owner checks it against
+// the component's meshes; the codec only keeps it a uint32.
+std::uint32_t DecodeMeshIndex(const CanonicalValue *value,
+                              const std::string_view label) {
+  if (value == nullptr) return 0U;
+  const auto index = DecodeUnsigned(*value, label);
+  if (index > std::numeric_limits<std::uint32_t>::max()) {
+    Fail(label, core::ProblemKind::out_of_range);
+  }
+  return static_cast<std::uint32_t>(index);
 }
 
 const CanonicalValue::Array &Array(const CanonicalValue &value,
                                    const std::string_view label) {
   const auto *array = std::get_if<CanonicalValue::Array>(&value.storage());
   if (array == nullptr) {
-    Fail(std::string(label) + " must be an array");
+    Fail(label, core::ProblemKind::wrong_type);
   }
   return *array;
 }
@@ -234,16 +248,14 @@ DecodeShape(const CanonicalValue &value,
         value.is_object() &&
         value.find_object_member("mesh_content_digest") != nullptr;
     if (!has_digest && digest == MeshDigestField::kRequired) {
-      Fail("mesh shape requires mesh_content_digest");
+      Fail("mesh_content_digest", core::ProblemKind::missing);
     }
     ExactObject(value, has_digest ? 4U : 3U, "mesh shape");
     std::string content_digest;
     if (has_digest) {
       content_digest =
           String(Member(value, "mesh_content_digest"), "mesh_content_digest");
-      if (!core::IsExactLowercaseSha256Digest(content_digest)) {
-        Fail("mesh_content_digest must be an exact sha256 digest");
-      }
+      CheckMeshContentDigest(content_digest);
     }
     return core::MeshShapeDTO{
         String(Member(value, "mesh_resource_uri"), "mesh_resource_uri"),
@@ -251,7 +263,7 @@ DecodeShape(const CanonicalValue &value,
         std::move(content_digest),
     };
   }
-  Fail("shape.type is unsupported");
+  Fail("shape.type", core::ProblemKind::unsupported);
 }
 
 CanonicalValue Pair(const core::CollisionPairId &value) {
@@ -311,7 +323,7 @@ std::vector<core::CollisionBodyId> DecodeBodies(const CanonicalValue &value) {
 // one move and the kernel installs them at admission.
 CanonicalValue Policy(const core::CollisionPolicySnapshot &policy) {
   if (!policy.contact_rules.empty()) {
-    Fail("a scene collision policy cannot carry collision rules");
+    Fail("collision_rules", core::ProblemKind::not_allowed);
   }
   return CanonicalValue(CanonicalValue::Object{
       {"allowed_touch_link_pairs", Pairs(policy.allowed_touch_link_pairs)},
@@ -405,7 +417,7 @@ core::SceneFrameRefDTO DecodeFrame(const CanonicalValue &value) {
             String(Member(value, "frame_role_id"), "frame_role_id")),
     };
   }
-  Fail("scene frame kind is unsupported");
+  Fail("scene_frame.kind", core::ProblemKind::unsupported);
 }
 
 CanonicalValue RequestFrame(const core::SceneTransactionFrameRefDTO &frame) {
@@ -511,7 +523,7 @@ core::SceneObjectPlacementDTO DecodePlacement(const CanonicalValue &value) {
                    "carried_object_attachment_revision")),
     };
   }
-  Fail("scene placement kind is unsupported");
+  Fail("scene_placement.kind", core::ProblemKind::unsupported);
 }
 
 // Mass is encoded only when positive so massless rows keep their bytes; a
@@ -527,11 +539,7 @@ double DecodeMass(const CanonicalValue &value) {
   if (mass == nullptr) {
     return 0.0;
   }
-  const auto result = Number(*mass, "mass_kg");
-  if (result <= 0.0) {
-    Fail("mass_kg must be positive when present");
-  }
-  return result;
+  return CheckedMass(Number(*mass, "mass_kg"));
 }
 
 std::size_t MassFieldCount(const CanonicalValue &value) {
@@ -556,6 +564,16 @@ CanonicalValue Object(const core::SceneObjectSnapshotDTO &object) {
                        ProviderEvidence(*object.provider_evidence));
   }
   AppendMass(value, object.mass_kg);
+  // Spec 210 §3.9.3: present only for a member of an observed set.
+  if (object.observed_set.has_value()) {
+    CanonicalValue::Object membership{
+        {"perception_component_id",
+         CanonicalValue(object.observed_set->perception_component_id.value())}};
+    if (const auto mesh = object.observed_set->mesh_index; mesh != 0U) {
+      membership.emplace_back("mesh_index", Unsigned(mesh, "observed_set.mesh_index"));
+    }
+    value.emplace_back("observed_set", CanonicalValue(std::move(membership)));
+  }
   return CanonicalValue(std::move(value));
 }
 
@@ -565,8 +583,9 @@ core::SceneObjectSnapshotDTO DecodeObject(const CanonicalValue &value) {
           3U + MassFieldCount(value) +
               (value.find_object_member("provider_evidence") != nullptr
                    ? 1U
-                   : 0U)) {
-    Fail("scene object has an unknown or missing field");
+                   : 0U) +
+              (value.find_object_member("observed_set") != nullptr ? 1U : 0U)) {
+    Fail("scene_object", core::ProblemKind::unknown_member);
   }
   core::SceneObjectSnapshotDTO result{
       core::SceneResourceId(
@@ -582,6 +601,15 @@ core::SceneObjectSnapshotDTO DecodeObject(const CanonicalValue &value) {
   }
   if (const auto *evidence = value.find_object_member("provider_evidence")) {
     result.provider_evidence = DecodeProviderEvidence(*evidence);
+  }
+  if (const auto *membership = value.find_object_member("observed_set")) {
+    const auto *mesh = membership->find_object_member("mesh_index");
+    ExactObject(*membership, mesh == nullptr ? 1U : 2U, "observed_set");
+    result.observed_set = core::ObservedSetMembershipDTO{
+        core::ControllableComponentId(
+            String(Member(*membership, "perception_component_id"),
+                   "observed_set.perception_component_id")),
+        DecodeMeshIndex(mesh, "observed_set.mesh_index")};
   }
   return result;
 }
@@ -634,13 +662,7 @@ core::GraspLostResponseDTO DecodeGraspLostResponse(const CanonicalValue &value) 
                     : std::optional(String(key, "on_grasp_lost.set_key")),
       Boolean(Member(value, "detach"), "on_grasp_lost.detach"),
   };
-  if (result.is_default()) {
-    Fail("on_grasp_lost equal to the defaults must be omitted");
-  }
-  if (!result.valid()) {
-    Fail("on_grasp_lost raise_alarm requires stop_motion and set_key must be "
-         "a non-empty key name");
-  }
+  CheckGraspLostResponse(result);
   return result;
 }
 
@@ -736,7 +758,7 @@ core::ProjectionRevisionDTO DecodeProjection(const CanonicalValue &value) {
       },
   };
   if (!projection.valid()) {
-    Fail("projection revision is invalid");
+    Fail("projection_revision", core::ProblemKind::invalid_value);
   }
   return projection;
 }
@@ -748,11 +770,7 @@ CanonicalValue RequestKeyValue(const core::RequestKey &key) {
 // A request key (contract 1.4): exactly 32 lowercase hexadecimal characters.
 core::RequestKey DecodeRequestKey(const CanonicalValue &value,
                                   const std::string_view label) {
-  const auto key = core::ParseRequestKey(String(value, label));
-  if (!key.has_value()) {
-    Fail(std::string(label) + " is not a request key");
-  }
-  return *key;
+  return CheckedRequestKey(String(value, label), label);
 }
 
 CanonicalValue RequestContext(const core::PublicRequestContextDTO &value) {
@@ -769,7 +787,7 @@ core::PublicRequestContextDTO
 DecodeSceneRequestContext(const CanonicalValue &value,
                           core::SceneTransactionRequestDTO &request) {
   if (!value.is_object()) {
-    Fail("request context is not an object");
+    Fail("request_context", core::ProblemKind::wrong_type);
   }
   const auto *request_id = value.find_object_member("request_id");
   const auto *transport = value.find_object_member("transport");
@@ -779,20 +797,12 @@ DecodeSceneRequestContext(const CanonicalValue &value,
               "request context");
   if (request_id != nullptr) {
     const auto &text = String(*request_id, "request_id");
-    if (text.empty() || text.size() > 64U ||
-        !std::all_of(text.begin(), text.end(), [](const char c) {
-          return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                 (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
-        })) {
-      Fail("request context request_id is invalid");
-    }
+    CheckRequestId(text);
     request.request_id = text;
   }
   if (transport != nullptr) {
     const auto &text = String(*transport, "transport");
-    if (text != "http" && text != "ws" && text != "mcp") {
-      Fail("request context transport is unsupported");
-    }
+    CheckRequestTransport(text);
     request.request_transport = text;
   }
   return {
@@ -809,6 +819,10 @@ std::string_view Transport(const core::RequestTransportDTO value) {
     return "http";
   case core::RequestTransportDTO::kInternal:
     return "internal";
+  case core::RequestTransportDTO::kWs:
+    return "ws";
+  case core::RequestTransportDTO::kMcp:
+    return "mcp";
   }
   return {};
 }
@@ -824,51 +838,35 @@ std::string_view Assurance(const core::RequestAssuranceDTO value) {
 }
 
 CanonicalValue Attribution(const core::RequestAttributionDTO &value) {
-  return CanonicalValue(CanonicalValue::Object{
+  CanonicalValue::Object members{
       {"assurance", CanonicalValue(std::string(Assurance(value.assurance)))},
       {"principal_id", value.principal_id.has_value()
                            ? CanonicalValue(*value.principal_id)
                            : CanonicalValue(nullptr)},
       {"transport", CanonicalValue(std::string(Transport(value.transport)))},
-  });
+  };
+  if (value.client_address.known())
+    members.emplace_back("client_address",
+                         CanonicalValue(core::FormatClientAddress(value.client_address)));
+  return CanonicalValue(std::move(members));
 }
 
 core::RequestAttributionDTO DecodeAttribution(const CanonicalValue &value) {
-  ExactObject(value, 3U, "request attribution");
-  const auto transport_text = String(Member(value, "transport"), "transport");
-  const auto assurance_text = String(Member(value, "assurance"), "assurance");
-  core::RequestTransportDTO transport;
-  if (transport_text == "ros") {
-    transport = core::RequestTransportDTO::kRos;
-  } else if (transport_text == "http") {
-    transport = core::RequestTransportDTO::kHttp;
-  } else if (transport_text == "internal") {
-    transport = core::RequestTransportDTO::kInternal;
-  } else {
-    Fail("request attribution transport is invalid");
-  }
-  core::RequestAssuranceDTO assurance;
-  if (assurance_text == "unverified") {
-    assurance = core::RequestAssuranceDTO::kUnverified;
-  } else if (assurance_text == "externally_authenticated") {
-    assurance = core::RequestAssuranceDTO::kExternallyAuthenticated;
-  } else {
-    Fail("request attribution assurance is invalid");
-  }
-  std::optional<std::string> principal_id;
+  const bool with_address =
+      value.is_object() && value.find_object_member("client_address") != nullptr;
+  ExactObject(value, with_address ? 4U : 3U, "request attribution");
+  std::optional<std::string> client_address;
+  if (with_address)
+    client_address = String(Member(value, "client_address"), "client_address");
+  const auto &transport_text = String(Member(value, "transport"), "transport");
+  const auto &assurance_text = String(Member(value, "assurance"), "assurance");
   const auto &principal = Member(value, "principal_id");
-  if (!std::holds_alternative<std::nullptr_t>(principal.storage())) {
-    principal_id = String(principal, "principal_id");
-  }
-  core::RequestAttributionDTO result{
-      transport,
-      assurance,
-      std::move(principal_id),
-  };
-  if (!result.locally_valid()) {
-    Fail("request attribution is invalid");
-  }
-  return result;
+  return CheckedAttribution(
+      transport_text, assurance_text,
+      std::holds_alternative<std::nullptr_t>(principal.storage())
+          ? std::nullopt
+          : std::optional<std::string>(String(principal, "principal_id")),
+      std::move(client_address));
 }
 
 CanonicalValue RequestOperation(const core::SceneOperationRequestDTO &value,
@@ -982,7 +980,35 @@ CanonicalValue RequestOperation(const core::SceneOperationRequestDTO &value,
                CanonicalValue(request.expected_scene_resource_id.value())},
               {"kind", CanonicalValue("detach_carried_object_at_current_pose")},
           });
+        } else if constexpr (std::is_same_v<
+                                 T, core::ReplaceObservedSetRequestDTO>) {
+          // The Manager's `component` resolution is never encoded: it is
+          // not the caller's intent (spec 210 §3.9.3).
+          static_cast<void>(mesh_digest);
+          if (request.objects.size() > core::kMaximumObservedSetObjects) {
+            Fail("objects", core::ProblemKind::too_large);
+          }
+          CanonicalValue::Array objects;
+          objects.reserve(request.objects.size());
+          for (const auto &object : request.objects) {
+            CanonicalValue::Object row{
+                {"pose_in_cell", Pose(object.pose_in_cell)},
+                {"scene_resource_id", CanonicalValue(object.scene_resource_id.value())}};
+            if (object.mesh_index != 0U) {
+              row.emplace_back("mesh_index", Unsigned(object.mesh_index, "mesh_index"));
+            }
+            objects.emplace_back(std::move(row));
+          }
+          return CanonicalValue(CanonicalValue::Object{
+              {"kind", CanonicalValue("replace_observed_set")},
+              {"objects", CanonicalValue(std::move(objects))},
+              {"observation", Unsigned(request.observation, "observation")},
+              {"perception_component_id",
+               CanonicalValue(request.perception_component_id.value())},
+          });
         } else {
+          static_assert(
+              std::is_same_v<T, core::SetCollisionPolicyRequestDTO>);
           return CanonicalValue(CanonicalValue::Object{
               {"configured_policy", Policy(request.configured_policy)},
               {"expected_configured_policy_revision",
@@ -1005,7 +1031,7 @@ CanonicalValue RequestOperation(const core::SceneOperationRequestDTO &value,
 core::SceneOperationRequestDTO
 DecodeRequestOperation(const CanonicalValue &value) {
   if (!value.is_object()) {
-    Fail("scene operation must be an object");
+    Fail("resolved_operation", core::ProblemKind::wrong_type);
   }
   const auto kind = String(Member(value, "kind"), "operation kind");
   if (kind == "add_object") {
@@ -1125,6 +1151,32 @@ DecodeRequestOperation(const CanonicalValue &value) {
                    "expected_command_target_id")),
     };
   }
+  if (kind == "replace_observed_set") {
+    ExactObject(value, 4U, "replace-observed-set request");
+    const auto &rows = Array(Member(value, "objects"), "objects");
+    if (rows.size() > core::kMaximumObservedSetObjects) {
+      Fail("objects", core::ProblemKind::too_large);
+    }
+    core::ReplaceObservedSetRequestDTO request{
+        core::ControllableComponentId(String(
+            Member(value, "perception_component_id"),
+            "perception_component_id")),
+        DecodeUnsigned(Member(value, "observation"), "observation"),
+        {},
+    };
+    request.objects.reserve(rows.size());
+    for (const auto &row : rows) {
+      const auto *mesh = row.find_object_member("mesh_index");
+      ExactObject(row, mesh == nullptr ? 2U : 3U, "observed object");
+      request.objects.push_back(core::ObservedObjectDTO{
+          core::SceneResourceId(
+              String(Member(row, "scene_resource_id"), "scene_resource_id")),
+          DecodePose(Member(row, "pose_in_cell")),
+          DecodeMeshIndex(mesh, "mesh_index"),
+      });
+    }
+    return request;
+  }
   if (kind == "set_collision_policy") {
     ExactObject(value, 3U, "set-collision-policy request");
     const auto &expected = Member(value, "expected_configured_policy_revision");
@@ -1139,7 +1191,7 @@ DecodeRequestOperation(const CanonicalValue &value) {
         },
     };
   }
-  Fail("scene operation kind is unsupported");
+  Fail("scene_operation.kind", core::ProblemKind::unsupported);
 }
 
 CanonicalValue ResolvedOperation(const core::ResolvedSceneOperationDTO &value) {
@@ -1178,7 +1230,22 @@ CanonicalValue ResolvedOperation(const core::ResolvedSceneOperationDTO &value) {
               {"removed_attachment_revision",
                CanonicalValue(operation.removed_attachment_revision.value())},
           });
+        } else if constexpr (std::is_same_v<
+                                 T, core::ResolvedReplaceObservedSetDTO>) {
+          CanonicalValue::Array added;
+          added.reserve(operation.added.size());
+          for (const auto &object : operation.added) {
+            added.emplace_back(Object(object));
+          }
+          return CanonicalValue(CanonicalValue::Object{
+              {"added", CanonicalValue(std::move(added))},
+              {"kind", CanonicalValue("replace_observed_set")},
+              {"perception_component_id",
+               CanonicalValue(operation.perception_component_id.value())},
+              {"removed", StrongArray(operation.removed)},
+          });
         } else {
+          static_assert(std::is_same_v<T, core::ResolvedCollisionPolicyDTO>);
           return CanonicalValue(CanonicalValue::Object{
               {"configured_policy", Policy(operation.configured_policy)},
               {"effective_policy", Policy(operation.effective_policy)},
@@ -1223,13 +1290,38 @@ DecodeResolvedOperation(const CanonicalValue &value) {
             Member(value, "removed_attachment_revision"),
             "removed_attachment_revision"))};
   }
+  if (kind == "replace_observed_set") {
+    ExactObject(value, 4U, "resolved replace-observed-set operation");
+    const auto &added = Array(Member(value, "added"), "added");
+    auto removed = DecodeStrongArray<core::SceneResourceId>(
+        Member(value, "removed"), "removed");
+    // A replacement removes at most the set's members and adds at most one
+    // set's rows.
+    if (added.size() > core::kMaximumObservedSetObjects ||
+        removed.size() > core::kMaximumObservedSetObjects) {
+      Fail(added.size() > core::kMaximumObservedSetObjects ? "added" : "removed",
+           core::ProblemKind::too_large);
+    }
+    core::ResolvedReplaceObservedSetDTO result{
+        core::ControllableComponentId(String(
+            Member(value, "perception_component_id"),
+            "perception_component_id")),
+        std::move(removed),
+        {},
+    };
+    result.added.reserve(added.size());
+    for (const auto &object : added) {
+      result.added.push_back(DecodeObject(object));
+    }
+    return result;
+  }
   if (kind == "set_collision_policy") {
     ExactObject(value, 3U, "resolved collision-policy operation");
     return core::ResolvedCollisionPolicyDTO{
         DecodePolicy(Member(value, "configured_policy")),
         DecodePolicy(Member(value, "effective_policy"))};
   }
-  Fail("resolved scene operation kind is unsupported");
+  Fail("resolved_operation.kind", core::ProblemKind::unsupported);
 }
 
 CanonicalValue ResolvedFrame(const core::ResolvedFrameDTO &value) {
@@ -1309,13 +1401,13 @@ core::ResolvedFrameDTO DecodeResolvedFrame(const CanonicalValue &value) {
         core::ModelRevision(
             String(Member(value, "model_revision"), "model_revision"))};
   }
-  Fail("resolved frame kind is unsupported");
+  Fail("resolved_frame.kind", core::ProblemKind::unsupported);
 }
 
 CanonicalValue
 ProjectionLeaseBinding(const core::ProjectionLeaseBindingDTO &value) {
   if (!value.valid()) {
-    Fail("cannot encode an invalid projection lease binding");
+    Fail("projection_lease_binding", core::ProblemKind::invalid_value);
   }
   return CanonicalValue(CanonicalValue::Object{
       {"projection_lease_id",
@@ -1332,7 +1424,7 @@ DecodeProjectionLeaseBinding(const CanonicalValue &value) {
       core::ProjectionLeaseId(String(Member(value, "projection_lease_id"),
                                      "projection_lease_id"))};
   if (!result.valid()) {
-    Fail("decoded projection lease binding is invalid");
+    Fail("projection_lease_binding", core::ProblemKind::integrity_failed);
   }
   return result;
 }
@@ -1340,7 +1432,7 @@ DecodeProjectionLeaseBinding(const CanonicalValue &value) {
 CanonicalValue SceneFrameResolutionReceipt(
     const core::SceneFrameResolutionReceiptDTO &value) {
   if (!value.valid()) {
-    Fail("cannot encode an invalid scene-frame resolution receipt");
+    Fail("scene_frame_resolution_receipt", core::ProblemKind::invalid_value);
   }
   return CanonicalValue(CanonicalValue::Object{
       {"component_attachment_revisions",
@@ -1377,7 +1469,7 @@ DecodeSceneFrameResolutionReceipt(const CanonicalValue &value) {
       core::ContentDigest(String(Member(value, "resolution_evidence_digest"),
                                  "resolution_evidence_digest"))};
   if (!result.valid()) {
-    Fail("decoded scene-frame resolution receipt is invalid");
+    Fail("scene_frame_resolution_receipt", core::ProblemKind::integrity_failed);
   }
   return result;
 }
@@ -1394,12 +1486,12 @@ core::SceneUpdateStatusDTO DecodeSceneUpdateStatus(
   if (status == "no_op") {
     return core::SceneUpdateStatusDTO::kNoOp;
   }
-  Fail("scene update status is unsupported");
+  Fail("update_status", core::ProblemKind::unsupported);
 }
 
 CanonicalValue Snapshot(const core::LogicalSceneSnapshotDTO &snapshot) {
   if (!snapshot.locally_valid()) {
-    Fail("cannot encode an invalid logical snapshot");
+    Fail("logical_scene", core::ProblemKind::invalid_value);
   }
   CanonicalValue::Array objects;
   objects.reserve(snapshot.objects.size());
@@ -1468,22 +1560,10 @@ core::ProgramCycleStatusDTO DecodeProgramCycleStatus(const CanonicalValue &value
     return member.is_null() ? std::optional<std::uint64_t>{}
                             : std::optional{DecodeUnsigned(member, label)};
   };
-  const auto &state_text = String(Member(value, "state"), "state");
-  std::optional<core::ProgramCycleStateDTO> state;
-  for (const auto candidate : {core::ProgramCycleStateDTO::kIdleAfterReset,
-                               core::ProgramCycleStateDTO::kStarting,
-                               core::ProgramCycleStateDTO::kRunning,
-                               core::ProgramCycleStateDTO::kStopping,
-                               core::ProgramCycleStateDTO::kTerminalAwaitingReset,
-                               core::ProgramCycleStateDTO::kInterventionOrRecovery,
-                               core::ProgramCycleStateDTO::kResetting,
-                               core::ProgramCycleStateDTO::kRecoveryRequired}) {
-    if (core::to_string(candidate) == state_text) state = candidate;
-  }
-  if (!state) Fail("Program cycle status has an unknown state");
+  const auto state = CheckedProgramCycleState(String(Member(value, "state"), "state"));
   core::ProgramCycleStatusDTO result;
   result.cycle_generation = DecodeUnsigned(Member(value, "cycle_generation"), "cycle_generation");
-  result.state = *state;
+  result.state = state;
   if (const auto run = optional_unsigned(Member(value, "program_run_id"), "program_run_id"))
     result.program_run_id = core::ProgramRunNumber(*run);
   if (const auto claim = optional_unsigned(Member(value, "cycle_claim_generation"),
@@ -1512,7 +1592,7 @@ core::ProgramCycleStatusDTO DecodeProgramCycleStatus(const CanonicalValue &value
 CanonicalValue ProgramResetSceneAuthorization(
     const core::ProgramResetSceneAuthorizationDTO &authorization) {
   if (!core::ValidateProgramResetSceneAuthorization(authorization).ok()) {
-    Fail("cannot encode an invalid Program Reset scene authorization");
+    Fail("program_reset_scene_authorization", core::ProblemKind::invalid_value);
   }
   if (authorization.reset_claim) {
     const auto& reset = *authorization.reset_claim;
@@ -1551,9 +1631,7 @@ core::ProgramResetSceneAuthorizationDTO DecodeProgramResetSceneAuthorization(
             core::ContentDigest(String(Member(reset, "request_payload_digest"), "request_payload_digest")),
             core::CellAdmissionClaimGeneration(DecodeUnsigned(Member(reset, "reset_claim_generation"), "reset_claim_generation"))},
         DecodeProgramCycleStatus(Member(value, "program_cycle_status"))};
-    if (!core::ValidateProgramResetSceneAuthorization(result).ok()) {
-      Fail("idle Program Reset scene authorization is invalid");
-    }
+    CheckProgramResetSceneAuthorization(result);
     return result;
   }
   ExactObject(value, 4U, "Program Reset scene authorization");
@@ -1568,9 +1646,7 @@ core::ProgramResetSceneAuthorizationDTO DecodeProgramResetSceneAuthorization(
       std::nullopt,
       DecodeProgramCycleStatus(Member(value, "program_cycle_status")),
   };
-  if (!core::ValidateProgramResetSceneAuthorization(result).ok()) {
-    Fail("Program Reset scene authorization is invalid");
-  }
+  CheckProgramResetSceneAuthorization(result);
   return result;
 }
 
@@ -1662,8 +1738,12 @@ core::SceneTransactionRequestDTO DecodeRequest(const std::string_view bytes) {
   const auto parsed = deployment::parse_strict_json_model_yaml(bytes);
   const auto &root = parsed.root();
   if (ci::canonical_json(root) != bytes) {
-    Fail("scene transaction request is not canonical JSON");
+    Fail("scene_transaction_request", core::ProblemKind::not_canonical);
   }
+  return DecodeRequest(root);
+}
+
+core::SceneTransactionRequestDTO DecodeRequest(const CanonicalValue &root) {
   const auto *node_evidence = root.find_object_member("program_node_evidence");
   ExactObject(root, node_evidence == nullptr ? 6U : 7U,
               "scene transaction request");
@@ -1695,12 +1775,10 @@ core::SceneTransactionRequestDTO DecodeRequest(const std::string_view bytes) {
   };
   request.request_context =
       DecodeSceneRequestContext(Member(root, "request_context"), request);
-  if (!request.attribution.locally_valid() ||
-      !request.expected_projection_revision.valid()) {
-    Fail("scene transaction request is invalid");
-  }
+  CheckRequest(request);
   return request;
 }
+
 
 std::string
 EncodeResolvedOperation(const core::ResolvedSceneOperationDTO &operation) {
@@ -1715,7 +1793,7 @@ core::LogicalSceneSnapshotDTO DecodeSnapshot(const std::string_view bytes) {
   const auto parsed = deployment::parse_strict_json_model_yaml(bytes);
   const auto &root = parsed.root();
   if (ci::canonical_json(root) != bytes) {
-    Fail("stored snapshot is not canonical JSON");
+    Fail("logical_scene", core::ProblemKind::not_canonical);
   }
   ExactObject(root, 8U, "logical scene snapshot");
   const auto &revision = Member(root, "revision");
@@ -1752,18 +1830,152 @@ core::LogicalSceneSnapshotDTO DecodeSnapshot(const std::string_view bytes) {
           snapshot.configured_collision_policy)
               .value() !=
           snapshot.configured_collision_policy.revision.content_hash) {
-    Fail("stored snapshot identity or local invariants are invalid");
+    Fail("logical_scene", core::ProblemKind::integrity_failed);
   }
   for (const auto &attachment : snapshot.carried_object_attachments) {
     if (core::logical_scene_identity::ComputeCarriedObjectAttachmentRevision(
             attachment) != attachment.carried_object_attachment_revision) {
-      Fail("stored carried attachment revision is invalid");
+      Fail("logical_scene.carried_object_attachments", core::ProblemKind::stale);
     }
   }
   return snapshot;
 }
 
 } // namespace manyforge::scene::logical_scene_codec_internal
+
+namespace manyforge::scene::transaction_rules {
+namespace {
+
+namespace core = manyforge::core;
+
+[[noreturn]] void Fail(const std::string_view path,
+                       const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
+}
+
+} // namespace
+
+core::RequestAttributionDTO
+CheckedAttribution(const std::string_view transport_text,
+                   const std::string_view assurance_text,
+                   std::optional<std::string> principal_id,
+                   std::optional<std::string> client_address) {
+  core::RequestTransportDTO transport;
+  if (transport_text == "ros") {
+    transport = core::RequestTransportDTO::kRos;
+  } else if (transport_text == "http") {
+    transport = core::RequestTransportDTO::kHttp;
+  } else if (transport_text == "internal") {
+    transport = core::RequestTransportDTO::kInternal;
+  } else if (transport_text == "ws") {
+    transport = core::RequestTransportDTO::kWs;
+  } else if (transport_text == "mcp") {
+    transport = core::RequestTransportDTO::kMcp;
+  } else {
+    Fail("attribution.transport", core::ProblemKind::unsupported);
+  }
+  core::RequestAssuranceDTO assurance;
+  if (assurance_text == "unverified") {
+    assurance = core::RequestAssuranceDTO::kUnverified;
+  } else if (assurance_text == "externally_authenticated") {
+    assurance = core::RequestAssuranceDTO::kExternallyAuthenticated;
+  } else {
+    Fail("attribution.assurance", core::ProblemKind::unsupported);
+  }
+  core::RequestAttributionDTO result{
+      transport,
+      assurance,
+      std::move(principal_id),
+  };
+  if (client_address.has_value()) {
+    const auto parsed = core::ParseClientAddress(*client_address);
+    if (!parsed.has_value()) {
+      Fail("attribution.client_address", core::ProblemKind::invalid_value);
+    }
+    result.client_address = *parsed;
+  }
+  if (!result.locally_valid()) {
+    Fail("attribution", core::ProblemKind::invalid_value);
+  }
+  return result;
+}
+
+void CheckRequestTransport(const std::string_view transport) {
+  if (transport != "http" && transport != "ws" && transport != "mcp") {
+    Fail("request_context.transport", core::ProblemKind::unsupported);
+  }
+}
+
+core::ProgramCycleStateDTO CheckedProgramCycleState(const std::string_view text) {
+  for (const auto candidate : {core::ProgramCycleStateDTO::kIdleAfterReset,
+                               core::ProgramCycleStateDTO::kStarting,
+                               core::ProgramCycleStateDTO::kRunning,
+                               core::ProgramCycleStateDTO::kStopping,
+                               core::ProgramCycleStateDTO::kTerminalAwaitingReset,
+                               core::ProgramCycleStateDTO::kInterventionOrRecovery,
+                               core::ProgramCycleStateDTO::kResetting,
+                               core::ProgramCycleStateDTO::kRecoveryRequired}) {
+    if (core::to_string(candidate) == text) return candidate;
+  }
+  Fail("program_cycle_status", core::ProblemKind::unsupported);
+}
+
+void CheckProgramResetSceneAuthorization(
+    const core::ProgramResetSceneAuthorizationDTO &authorization) {
+  if (!core::ValidateProgramResetSceneAuthorization(authorization).ok()) {
+    Fail("program_reset_scene_authorization", core::ProblemKind::invalid_value);
+  }
+}
+
+void CheckRequestId(const std::string_view text) {
+  if (text.empty() || text.size() > 64U ||
+      !std::all_of(text.begin(), text.end(), [](const char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+      })) {
+    Fail("request_context.request_id", core::ProblemKind::invalid_identifier);
+  }
+}
+
+double CheckedMass(const double mass_kg) {
+  if (mass_kg <= 0.0) {
+    Fail("payload.mass_kg", core::ProblemKind::out_of_range);
+  }
+  return mass_kg;
+}
+
+void CheckGraspLostResponse(const core::GraspLostResponseDTO &response) {
+  if (response.is_default()) {
+    Fail("on_grasp_lost", core::ProblemKind::not_canonical);
+  }
+  if (!response.valid()) {
+    Fail("on_grasp_lost", core::ProblemKind::missing);
+  }
+}
+
+void CheckMeshContentDigest(const std::string_view digest) {
+  if (!core::IsExactLowercaseSha256Digest(std::string(digest))) {
+    Fail("mesh_content_digest", core::ProblemKind::invalid_identifier);
+  }
+}
+
+core::RequestKey CheckedRequestKey(const std::string_view text,
+                                   const std::string_view label) {
+  const auto key = core::ParseRequestKey(std::string(text));
+  if (!key.has_value()) {
+    Fail(label, core::ProblemKind::invalid_identifier);
+  }
+  return *key;
+}
+
+void CheckRequest(const core::SceneTransactionRequestDTO &request) {
+  if (!request.attribution.locally_valid() ||
+      !request.expected_projection_revision.valid()) {
+    Fail("scene_transaction_request", core::ProblemKind::invalid_value);
+  }
+}
+
+} // namespace manyforge::scene::transaction_rules
 
 namespace manyforge::scene {
 
@@ -1793,8 +2005,7 @@ DecodeResolvedSceneOperation(const std::string_view bytes) {
   const auto parsed = deployment::parse_strict_json_model_yaml(bytes);
   const auto &root = parsed.root();
   if (ci::canonical_json(root) != bytes) {
-    throw std::invalid_argument(
-        "logical-scene codec: resolved operation is not canonical JSON");
+    throw core::ProblemError("resolved_operation", core::ProblemKind::not_canonical);
   }
   return logical_scene_codec_internal::DecodeResolvedOperation(root);
 }
@@ -1834,8 +2045,7 @@ DecodeSceneTransaction(const std::string_view bytes) {
   const auto parsed = deployment::parse_strict_json_model_yaml(bytes);
   const auto &root = parsed.root();
   if (ci::canonical_json(root) != bytes) {
-    throw std::invalid_argument(
-        "logical-scene codec: scene transaction is not canonical JSON");
+    throw core::ProblemError("scene_transaction", core::ProblemKind::not_canonical);
   }
   logical_scene_codec_internal::ExactObject(root, 8U, "scene transaction");
   std::optional<core::ContentDigest> resolution;
@@ -1874,8 +2084,7 @@ DecodeSceneTransaction(const std::string_view bytes) {
       !transaction.prior_projection_revision.valid() ||
       !transaction.proposed_projection_revision.valid() ||
       transaction.original_request_digest.empty()) {
-    throw std::invalid_argument(
-        "logical-scene codec: decoded scene transaction is invalid");
+    throw core::ProblemError("scene_transaction", core::ProblemKind::invalid_value);
   }
   return transaction;
 }
@@ -1901,9 +2110,13 @@ DecodeResolvedSceneCandidatePreviewRequest(const std::string_view bytes) {
   const auto parsed = deployment::parse_strict_json_model_yaml(bytes);
   const auto &root = parsed.root();
   if (ci::canonical_json(root) != bytes) {
-    throw std::invalid_argument(
-        "logical-scene codec: scene candidate request is not canonical JSON");
+    throw core::ProblemError("scene_candidate_request", core::ProblemKind::not_canonical);
   }
+  return DecodeResolvedSceneCandidatePreviewRequest(root);
+}
+
+core::ResolvedSceneCandidatePreviewRequestDTO
+DecodeResolvedSceneCandidatePreviewRequest(const CanonicalValue &root) {
   logical_scene_codec_internal::ExactObject(root, 2U,
                                              "scene candidate request");
   std::optional<core::SceneFrameResolutionReceiptDTO> frame_resolution;
@@ -1915,16 +2128,15 @@ DecodeResolvedSceneCandidatePreviewRequest(const std::string_view bytes) {
             encoded_frame);
   }
   return core::ResolvedSceneCandidatePreviewRequestDTO{
-      logical_scene_codec_internal::DecodeRequest(ci::canonical_json(
-          logical_scene_codec_internal::Member(root, "request"))),
+      logical_scene_codec_internal::DecodeRequest(
+          logical_scene_codec_internal::Member(root, "request")),
       std::move(frame_resolution)};
 }
 
 std::string EncodeSceneCandidatePreview(
     const core::SceneCandidatePreviewDTO &preview) {
   if (!preview.valid()) {
-    throw std::invalid_argument(
-        "logical-scene codec: cannot encode an invalid scene candidate");
+    throw core::ProblemError("scene_candidate", core::ProblemKind::invalid_value);
   }
   return ci::canonical_json(CanonicalValue(CanonicalValue::Object{
       {"effective_collision_policy",
@@ -1956,8 +2168,7 @@ DecodeSceneCandidatePreview(const std::string_view bytes) {
   const auto parsed = deployment::parse_strict_json_model_yaml(bytes);
   const auto &root = parsed.root();
   if (ci::canonical_json(root) != bytes) {
-    throw std::invalid_argument(
-        "logical-scene codec: scene candidate is not canonical JSON");
+    throw core::ProblemError("scene_candidate", core::ProblemKind::not_canonical);
   }
   logical_scene_codec_internal::ExactObject(root, 8U, "scene candidate");
   std::optional<core::ContentDigest> resolution_evidence_digest;
@@ -1992,8 +2203,7 @@ DecodeSceneCandidatePreview(const std::string_view bytes) {
           logical_scene_codec_internal::Member(root, "update_status")),
       std::move(resolution_evidence_digest)};
   if (!result.valid()) {
-    throw std::invalid_argument(
-        "logical-scene codec: decoded scene candidate is invalid");
+    throw core::ProblemError("scene_candidate", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -2010,6 +2220,11 @@ std::string EncodeCanonicalSceneTransactionRequest(
 core::SceneTransactionRequestDTO
 DecodeCanonicalSceneTransactionRequest(const std::string_view bytes) {
   return logical_scene_codec_internal::DecodeRequest(bytes);
+}
+
+core::SceneTransactionRequestDTO
+DecodeSceneTransactionRequest(const CanonicalValue &value) {
+  return logical_scene_codec_internal::DecodeRequest(value);
 }
 
 } // namespace manyforge::scene

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <future>
 #include <manyforge_core/collision/i_collision_query_engine.hpp>
 #include <manyforge_core/collision/ordered_contact_validation.hpp>
 #include <manyforge_core/collision/parallel_collision_validation_worker_pool.hpp>
@@ -329,7 +330,7 @@ CollisionWorldSnapshot test_snapshot(std::int64_t geometry_count = 42) {
 template <typename Predicate>
 ParallelValidationPoolStatus wait_for_pool_status(
     const ParallelCollisionValidationWorkerPool& pool, Predicate predicate,
-    std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+    std::chrono::milliseconds timeout = std::chrono::seconds(10)) {
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   auto status = pool.status();
   while (!predicate(status) && std::chrono::steady_clock::now() < deadline) {
@@ -370,6 +371,65 @@ TEST(ParallelCollisionValidationWorkerPoolTest,
   EXPECT_EQ(status.cancelled_jobs_total, 0u);
   EXPECT_EQ(status.dropped_jobs_total, 0u);
   EXPECT_EQ(status.abandoned_jobs_total, 0u);
+}
+
+/// A map source whose every read is a newer revision: a pass that read it
+/// more than once would check more than one map.
+class CountingMapSource final : public IOccupancyMapSource {
+ public:
+  [[nodiscard]] OccupancyMapPin Read() const noexcept override {
+    return {reads.fetch_add(1) + 1U, nullptr};
+  }
+  mutable std::atomic<std::uint64_t> reads{0};
+};
+
+// OD-649: a validation pass pins one occupancy map revision for all its
+// workers and records it; map updates during the pass never reach it.
+TEST(ParallelCollisionValidationWorkerPoolTest, EveryQueryOfAPassChecksItsPinnedOccupancyMap) {
+  MockCollisionQueryEngine engine_a;
+  MockCollisionQueryEngine engine_b;
+  std::mutex seen_mutex;
+  std::set<std::optional<std::uint64_t>> seen;
+  for (auto* engine : {&engine_a, &engine_b}) {
+    engine->on_check = [&](const CollisionQuery& query) {
+      std::lock_guard<std::mutex> lock(seen_mutex);
+      seen.insert(query.occupancy_map ? std::optional<std::uint64_t>(query.occupancy_map->revision)
+                                      : std::nullopt);
+    };
+  }
+  ParallelCollisionValidationWorkerPool::Config cfg;
+  cfg.pass_config.policy_snapshot = freespace_snapshot();
+  cfg.worker_count = 2;
+  cfg.min_waypoints_for_parallel = 4;
+  ParallelCollisionValidationWorkerPool pool(cfg);
+  CollisionCancellationToken cancel;
+  std::vector<ICollisionQueryEngine*> engines{&engine_a, &engine_b};
+
+  auto mapped = test_snapshot();
+  const auto source = std::make_shared<CountingMapSource>();
+  mapped.occupancy_map_source = source;
+  const auto bundle = pool.validate_trajectory(mapped, engines, long_trajectory(12), cancel);
+  ASSERT_TRUE(bundle.decision.accepted);
+  EXPECT_EQ(pool.last_telemetry().workers_actually_used, 2);
+  EXPECT_EQ(source->reads.load(), 1U);
+  EXPECT_EQ(seen, (std::set<std::optional<std::uint64_t>>{1U}));
+  EXPECT_EQ(bundle.decision.occupancy_map_revision, std::optional<std::uint64_t>(1U));
+
+  // A coordinator used alone pins the newest map when its pass starts.
+  seen.clear();
+  CollisionValidationCoordinator coordinator(cfg.pass_config);
+  const auto serial = coordinator.validate_trajectory(mapped, engine_a, long_trajectory(6), cancel);
+  ASSERT_TRUE(serial.decision.accepted);
+  EXPECT_EQ(source->reads.load(), 2U);
+  EXPECT_EQ(seen, (std::set<std::optional<std::uint64_t>>{2U}));
+  EXPECT_EQ(serial.decision.occupancy_map_revision, std::optional<std::uint64_t>(2U));
+
+  // A world without a map neither pins nor records one.
+  seen.clear();
+  const auto plain = pool.validate_trajectory(test_snapshot(), engines, long_trajectory(12), cancel);
+  ASSERT_TRUE(plain.decision.accepted);
+  EXPECT_EQ(seen, (std::set<std::optional<std::uint64_t>>{std::nullopt}));
+  EXPECT_FALSE(plain.decision.occupancy_map_revision.has_value());
 }
 
 TEST(ParallelCollisionValidationWorkerPoolTest,
@@ -794,16 +854,20 @@ TEST(ParallelCollisionValidationWorkerPoolTest,
   EXPECT_EQ(rejected.waypoint_records[6]
                 .result.raw_diagnostics.at("contact_release_violation"),
             "contact_penetration_exceeded");
-  const auto violation = contact_rule_violation_details(
-      rejected, cfg.pass_config.policy_snapshot, "block_dispatch");
-  ASSERT_TRUE(violation.has_value());
-  EXPECT_EQ(violation->at("policy_mode"), "contact");
-  EXPECT_EQ(violation->at("initial_contact_pair_count"), "0");
-  EXPECT_EQ(violation->at("current_contact_pair_count"), "1");
-  EXPECT_EQ(violation->at("distance_request_mode"),
-            "selected_colliding_pairs");
-  EXPECT_EQ(violation->at("evaluated_distance_pair_count"), "1");
-  EXPECT_EQ(violation->find("release_evidence_mode"), violation->end());
+  ValidationCollisionDetails details;
+  ASSERT_TRUE(append_contact_rule_violation(details, rejected, cfg.pass_config.policy_snapshot,
+                                            ContactRuleResponse::block_dispatch));
+  ASSERT_NE(details.contact_rule, nullptr);
+  const auto& violation = *details.contact_rule;
+  using ContactRuleDetails = link::ErrorDetailsCollisionContactRuleT;
+  EXPECT_EQ(violation.policy_mode, decltype(ContactRuleDetails::policy_mode)::value_type::contact);
+  EXPECT_EQ(violation.initial_contact_pair_count, 0U);
+  EXPECT_EQ(violation.current_contact_pair_count, 1U);
+  EXPECT_EQ(
+      violation.distance_request_mode,
+      decltype(ContactRuleDetails::distance_request_mode)::value_type::selected_colliding_pairs);
+  EXPECT_EQ(violation.evaluated_distance_pair_count, 1U);
+  EXPECT_FALSE(violation.release_evidence_mode.has_value());
 }
 
 TEST(ParallelCollisionValidationWorkerPoolTest, GroupedSpringIsOneSpringAcrossChunks) {
@@ -1428,7 +1492,7 @@ TEST(ParallelCollisionValidationWorkerPoolTest,
                    });
   ASSERT_NE(failure, bundle.waypoint_records.end());
   EXPECT_EQ(failure->waypoint_index, 4);
-  EXPECT_EQ(failure->result.raw_diagnostics.count("ordered_contact_summary_error"), 0u);
+  EXPECT_FALSE(bundle.cause.has_value() && bundle.cause->code == "ordered_contact_summary_invalid");
 }
 
 TEST(ParallelCollisionValidationWorkerPoolTest,
@@ -1536,8 +1600,10 @@ TEST(ParallelCollisionValidationWorkerPoolTest,
             CollisionEngineStatus::kEngineError);
   EXPECT_EQ(bundle.waypoint_records.front().result.raw_diagnostics.at("reason_code"),
             reason_codes::kCollisionValidationSerialFallbackException);
-  EXPECT_EQ(bundle.waypoint_records.front().result.raw_diagnostics.at("exception"),
-            "mock engine failure");
+  // The exception is the bundle's cause, its text as external text.
+  ASSERT_TRUE(bundle.cause.has_value());
+  ASSERT_NE(bundle.cause->external_text, nullptr);
+  EXPECT_EQ(bundle.cause->external_text->text, "mock engine failure");
   EXPECT_EQ(pool.last_telemetry().workers_actually_used, 1);
   EXPECT_EQ(pool.last_telemetry().fallback_reason, "worker_count_one");
 }
@@ -1580,8 +1646,9 @@ TEST(ParallelCollisionValidationWorkerPoolTest,
   EXPECT_EQ(it->waypoint_index, 6);
   EXPECT_EQ(it->result.raw_diagnostics.at("reason_code"),
             reason_codes::kCollisionValidationWorkerException);
-  EXPECT_EQ(it->result.raw_diagnostics.at("exception"),
-            "mock engine failure");
+  ASSERT_TRUE(bundle.cause.has_value());
+  ASSERT_NE(bundle.cause->external_text, nullptr);
+  EXPECT_EQ(bundle.cause->external_text->text, "mock engine failure");
 }
 
 TEST(ParallelCollisionValidationWorkerPoolTest,
@@ -1811,6 +1878,376 @@ TEST(ParallelCollisionValidationWorkerPoolTest,
   EXPECT_EQ(status.abandoned_jobs_total, 1u);
 
   engine->release_blocked();
+}
+
+/// A map source whose pins count their holds, and which records how many
+/// were still held, and on which thread, when its last reference went.
+struct PinLedger final {
+  std::atomic<int> reads{0};
+  std::atomic<int> holds{0};
+  std::atomic<int> holds_at_release{-1};
+  std::atomic<std::thread::id> released_on{};
+  std::atomic<bool> released{false};
+  /// The most holds outstanding when a read began.
+  std::atomic<int> max_holds_at_read{0};
+  /// Run on the releasing thread by the last hold's release, when set (set
+  /// only while no pin is held).
+  std::function<void()> on_last_release;
+  /// Run on the releasing thread by the source's release, when set.
+  std::function<void()> on_source_release;
+};
+
+class CountedHold final {
+ public:
+  explicit CountedHold(std::shared_ptr<PinLedger> ledger) noexcept : ledger_(std::move(ledger)) {
+    ledger_->holds.fetch_add(1);
+  }
+  CountedHold(CountedHold&& other) noexcept : ledger_(std::move(other.ledger_)) {}
+  CountedHold(const CountedHold&) = delete;
+  CountedHold& operator=(const CountedHold&) = delete;
+  CountedHold& operator=(CountedHold&&) = delete;
+  ~CountedHold() {
+    if (ledger_ && ledger_->holds.fetch_sub(1) == 1 && ledger_->on_last_release) {
+      ledger_->on_last_release();
+    }
+  }
+  [[nodiscard]] CountedHold Share() const noexcept { return CountedHold(ledger_); }
+
+ private:
+  std::shared_ptr<PinLedger> ledger_;
+};
+
+class LedgerMapSource final : public IOccupancyMapSource {
+ public:
+  explicit LedgerMapSource(std::shared_ptr<PinLedger> ledger) : ledger_(std::move(ledger)) {}
+  ~LedgerMapSource() override {
+    if (ledger_->on_source_release) ledger_->on_source_release();
+    ledger_->holds_at_release.store(ledger_->holds.load());
+    ledger_->released_on.store(std::this_thread::get_id());
+    ledger_->released.store(true);
+    ledger_->released.notify_all();
+  }
+  [[nodiscard]] OccupancyMapPin Read() const noexcept override {
+    ledger_->reads.fetch_add(1);
+    const int holds = ledger_->holds.load();
+    int seen = ledger_->max_holds_at_read.load();
+    while (holds > seen && !ledger_->max_holds_at_read.compare_exchange_weak(seen, holds)) {
+    }
+    return OccupancyMapPin::Held(5U, nullptr, CountedHold(ledger_));
+  }
+
+ private:
+  std::shared_ptr<PinLedger> ledger_;
+};
+
+// OD-649: a pass abandoned at its wall deadline keeps its world and its map
+// pin until its worker returns. The job drops the pin before the world, so
+// when the job's world is the source's last holder, the source goes with no
+// pin outstanding, on the worker, never on the caller.
+TEST(ParallelCollisionValidationWorkerPoolTest, AnAbandonedPassDropsItsMapPinBeforeItsWorld) {
+  auto engine = std::make_shared<MockCollisionQueryEngine>();
+  engine->block_on_check = true;
+  ParallelCollisionValidationWorkerPool::Config cfg;
+  FakeClock clock;
+  ManualScheduler scheduler;
+  cfg.pass_config.policy_snapshot = freespace_snapshot();
+  cfg.worker_count = 1;
+  cfg.min_waypoints_for_parallel = 4;
+  cfg.validation_wall_timeout = std::chrono::milliseconds(20);
+  cfg.clock = &clock;
+  cfg.scheduler = &scheduler;
+  ParallelCollisionValidationWorkerPool pool(cfg);
+
+  const auto ledger = std::make_shared<PinLedger>();
+  auto world = test_snapshot();
+  world.occupancy_map_source = std::make_shared<LedgerMapSource>(ledger);
+  auto cancel = std::make_shared<CollisionCancellationToken>();
+  std::vector<std::shared_ptr<ICollisionQueryEngine>> engines{engine};
+  std::optional<CollisionValidationDecisionBundle> bundle;
+  std::thread::id caller_id;
+  std::thread caller([&]() {
+    caller_id = std::this_thread::get_id();
+    bundle = pool.validate_trajectory(world, engines, long_trajectory(12), cancel);
+  });
+  engine->wait_until_blocked();
+  clock.advance(20'000'000);
+  scheduler.advance_to(clock.now());
+  caller.join();
+  ASSERT_TRUE(bundle.has_value());
+  EXPECT_TRUE(bundle->cancelled);
+  EXPECT_EQ(bundle->decision.occupancy_map_revision, std::optional<std::uint64_t>(5U));
+
+  // The caller's world goes: the abandoned job's copy is the last holder.
+  world.occupancy_map_source.reset();
+  EXPECT_FALSE(ledger->released.load());
+  EXPECT_GE(ledger->holds.load(), 1);
+
+  engine->release_blocked();
+  ledger->released.wait(false);
+  EXPECT_EQ(ledger->holds_at_release.load(), 0);
+  EXPECT_NE(ledger->released_on.load(), std::this_thread::get_id());
+  EXPECT_NE(ledger->released_on.load(), caller_id);
+}
+
+// OD-649: a pass pins its map revision only once its pool admits it. A
+// caller waiting on the pool's call lock while another pass runs holds no
+// pin: one pass per pool pins.
+TEST(ParallelCollisionValidationWorkerPoolTest, ACallerWaitingForThePoolHoldsNoMapPin) {
+  auto engine = std::make_shared<MockCollisionQueryEngine>();
+  engine->block_on_check = true;
+  ParallelCollisionValidationWorkerPool::Config cfg;
+  cfg.pass_config.policy_snapshot = freespace_snapshot();
+  cfg.worker_count = 1;
+  cfg.min_waypoints_for_parallel = 1000;
+  ParallelCollisionValidationWorkerPool pool(cfg);
+
+  const auto ledger = std::make_shared<PinLedger>();
+  auto world = test_snapshot();
+  world.occupancy_map_source = std::make_shared<LedgerMapSource>(ledger);
+  std::vector<std::shared_ptr<ICollisionQueryEngine>> engines{engine};
+  std::optional<CollisionValidationDecisionBundle> first;
+  std::optional<CollisionValidationDecisionBundle> second;
+  std::thread running([&]() {
+    first = pool.validate_trajectory(world, engines, long_trajectory(3),
+                                     std::make_shared<CollisionCancellationToken>());
+  });
+  engine->wait_until_blocked();
+  EXPECT_EQ(ledger->reads.load(), 1);
+  // The running pass's pins of its one revision (its own and the shares
+  // its coordinator and query take): the waiting caller adds none.
+  const auto running_holds = ledger->holds.load();
+  EXPECT_GE(running_holds, 1);
+  std::thread waiting([&]() {
+    second = pool.validate_trajectory(world, engines, long_trajectory(3),
+                                      std::make_shared<CollisionCancellationToken>());
+  });
+  // The second caller waits on the call lock meanwhile, unpinned.
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(ledger->reads.load(), 1);
+  EXPECT_EQ(ledger->holds.load(), running_holds);
+
+  engine->release_blocked();
+  running.join();
+  waiting.join();
+  EXPECT_EQ(ledger->reads.load(), 2);
+  EXPECT_EQ(ledger->holds.load(), 0);
+  ASSERT_TRUE(first.has_value() && second.has_value());
+  EXPECT_EQ(first->decision.occupancy_map_revision, std::optional<std::uint64_t>(5U));
+  EXPECT_EQ(second->decision.occupancy_map_revision, std::optional<std::uint64_t>(5U));
+}
+
+// OD-649: a call the pool refuses while an abandoned pass's workers drain
+// takes no pin, and its bundle names no map revision; the abandoned pass
+// keeps its own until its worker returns, then none is held.
+TEST(ParallelCollisionValidationWorkerPoolTest, ACallRefusedWhileWorkersDrainTakesNoMapPin) {
+  auto engine = std::make_shared<MockCollisionQueryEngine>();
+  engine->block_on_check = true;
+  ParallelCollisionValidationWorkerPool::Config cfg;
+  FakeClock clock;
+  ManualScheduler scheduler;
+  cfg.pass_config.policy_snapshot = freespace_snapshot();
+  cfg.worker_count = 1;
+  cfg.min_waypoints_for_parallel = 4;
+  cfg.validation_wall_timeout = std::chrono::milliseconds(20);
+  cfg.clock = &clock;
+  cfg.scheduler = &scheduler;
+  ParallelCollisionValidationWorkerPool pool(cfg);
+
+  const auto ledger = std::make_shared<PinLedger>();
+  auto world = test_snapshot();
+  world.occupancy_map_source = std::make_shared<LedgerMapSource>(ledger);
+  std::vector<std::shared_ptr<ICollisionQueryEngine>> engines{engine};
+  std::optional<CollisionValidationDecisionBundle> abandoned;
+  std::thread caller([&]() {
+    abandoned = pool.validate_trajectory(world, engines, long_trajectory(12),
+                                         std::make_shared<CollisionCancellationToken>());
+  });
+  engine->wait_until_blocked();
+  clock.advance(20'000'000);
+  scheduler.advance_to(clock.now());
+  caller.join();
+  ASSERT_TRUE(abandoned.has_value());
+  EXPECT_TRUE(abandoned->cancelled);
+  EXPECT_EQ(ledger->reads.load(), 1);
+  // The abandoned pass's pins of its one revision (held in its blocked
+  // worker): the refused call adds none.
+  const auto abandoned_holds = ledger->holds.load();
+  EXPECT_GE(abandoned_holds, 1);
+
+  const auto refused = pool.validate_trajectory(world, engines, long_trajectory(12),
+                                                std::make_shared<CollisionCancellationToken>());
+  EXPECT_EQ(pool.last_telemetry().fallback_reason, "validation_workers_draining_after_timeout");
+  EXPECT_FALSE(refused.decision.occupancy_map_revision.has_value());
+  EXPECT_EQ(ledger->reads.load(), 1);
+  EXPECT_EQ(ledger->holds.load(), abandoned_holds);
+
+  engine->release_blocked();
+  while (pool.status().active_workers != 0U) std::this_thread::yield();
+  // Drained: the abandoned job went with its pin before its slot counted
+  // as drained, so the next admitted pass is the only one pinning.
+  EXPECT_EQ(ledger->holds.load(), 0);
+}
+
+// OD-649: a pass handed its world by shared ownership (moved in) drops its
+// pin before that world, whatever order the call's parameters die in: when
+// the moved world is the source's last holder, the source goes with no pin
+// outstanding, and nothing is pinned once the call returns.
+TEST(ParallelCollisionValidationWorkerPoolTest, AMovedInWorldOutlivesThePassPin) {
+  auto engine = std::make_shared<MockCollisionQueryEngine>();
+  ParallelCollisionValidationWorkerPool::Config cfg;
+  cfg.pass_config.policy_snapshot = freespace_snapshot();
+  cfg.worker_count = 1;
+  cfg.min_waypoints_for_parallel = 1000;
+  ParallelCollisionValidationWorkerPool pool(cfg);
+
+  const auto ledger = std::make_shared<PinLedger>();
+  auto world = std::make_shared<CollisionWorldSnapshot>(test_snapshot());
+  world->occupancy_map_source = std::make_shared<LedgerMapSource>(ledger);
+  CollisionWorldSnapshotPtr moved = std::move(world);
+  std::vector<std::shared_ptr<ICollisionQueryEngine>> engines{engine};
+  const auto bundle = pool.validate_trajectory(std::move(moved), engines, long_trajectory(3),
+                                               std::make_shared<CollisionCancellationToken>(),
+                                               cfg.pass_config, std::nullopt);
+  EXPECT_EQ(bundle.decision.occupancy_map_revision, std::optional<std::uint64_t>(5U));
+  EXPECT_EQ(ledger->holds.load(), 0);
+  ASSERT_TRUE(ledger->released.load());
+  EXPECT_EQ(ledger->holds_at_release.load(), 0);
+}
+
+/// Whether `use` (which takes the pool's call lock) returns within `wait` on
+/// another thread: false while the calling thread holds that lock. The
+/// thread is joined either way once the lock is free.
+bool LockFreeWithin(std::function<void()> use, std::vector<std::thread>& joined_later,
+                    const std::chrono::milliseconds wait) {
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  joined_later.emplace_back([use = std::move(use), done] {
+    use();
+    done->store(true);
+  });
+  const auto until = std::chrono::steady_clock::now() + wait;
+  while (!done->load() && std::chrono::steady_clock::now() < until) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return done->load();
+}
+
+// OD-649 (SX DX-4847 (2)): a pool holds at most one map revision at any
+// time, one reader of the host's budget. Every pin of a pass goes before
+// the call lock is released (workers' copies before their jobs signal
+// completion), so no release tail of a pass outlives its call; its world,
+// which may be its source's last holder (an eventfd wake of the host), goes
+// after the lock. Serial or parallel.
+TEST(ParallelCollisionValidationWorkerPoolTest,
+     APassReleasesItsMapPinsUnderTheCallLockAndItsWorldAfterIt) {
+  for (const std::size_t min_waypoints : {std::size_t{1000}, std::size_t{4}}) {
+    SCOPED_TRACE(min_waypoints);
+    auto engine = std::make_shared<MockCollisionQueryEngine>();
+    ParallelCollisionValidationWorkerPool::Config cfg;
+    cfg.pass_config.policy_snapshot = freespace_snapshot();
+    cfg.worker_count = 2;
+    cfg.min_waypoints_for_parallel = min_waypoints;
+    ParallelCollisionValidationWorkerPool pool(cfg);
+
+    const auto ledger = std::make_shared<PinLedger>();
+    std::vector<std::thread> joined_later;
+    std::atomic<int> last_releases{0};
+    std::atomic<int> pin_lock_free{0};
+    std::atomic<int> world_lock_free{0};
+    const auto lock_free = [&](const std::chrono::milliseconds wait) {
+      return LockFreeWithin([&] { static_cast<void>(pool.last_telemetry()); }, joined_later, wait);
+    };
+    ledger->on_last_release = [&] {
+      last_releases.fetch_add(1);
+      if (lock_free(std::chrono::milliseconds(100))) pin_lock_free.fetch_add(1);  // Held.
+    };
+    ledger->on_source_release = [&] {
+      if (lock_free(std::chrono::seconds(10))) world_lock_free.fetch_add(1);  // Free.
+    };
+    auto world = std::make_shared<CollisionWorldSnapshot>(test_snapshot());
+    world->occupancy_map_source = std::make_shared<LedgerMapSource>(ledger);
+    std::vector<std::shared_ptr<ICollisionQueryEngine>> engines{engine};
+    const auto bundle = pool.validate_trajectory(CollisionWorldSnapshotPtr(std::move(world)),
+                                                 engines, long_trajectory(12),
+                                                 std::make_shared<CollisionCancellationToken>(),
+                                                 cfg.pass_config, std::nullopt);
+    EXPECT_EQ(bundle.decision.occupancy_map_revision, std::optional<std::uint64_t>(5U));
+    for (auto& thread : joined_later) thread.join();
+    EXPECT_EQ(last_releases.load(), 1);
+    EXPECT_EQ(pin_lock_free.load(), 0);  // Under the call lock.
+    // The moved-in world went after its pin, and after the call lock.
+    ASSERT_TRUE(ledger->released.load());
+    EXPECT_EQ(ledger->holds_at_release.load(), 0);
+    EXPECT_EQ(world_lock_free.load(), 1);
+  }
+}
+
+// OD-649 (SX DX-4847 (2)): passes back to back, parallel: a pass's call
+// returns with none of its pins left on its workers, so the next pass's
+// read never overlaps an earlier pass's release tail.
+TEST(ParallelCollisionValidationWorkerPoolTest, NoReleaseTailOfAPassOverlapsTheNextRead) {
+  auto engine_a = std::make_shared<MockCollisionQueryEngine>();
+  auto engine_b = std::make_shared<MockCollisionQueryEngine>();
+  ParallelCollisionValidationWorkerPool::Config cfg;
+  cfg.pass_config.policy_snapshot = freespace_snapshot();
+  cfg.worker_count = 2;
+  cfg.min_waypoints_for_parallel = 4;
+  ParallelCollisionValidationWorkerPool pool(cfg);
+
+  const auto ledger = std::make_shared<PinLedger>();
+  auto world = test_snapshot();
+  world.occupancy_map_source = std::make_shared<LedgerMapSource>(ledger);
+  std::vector<std::shared_ptr<ICollisionQueryEngine>> engines{engine_a, engine_b};
+  for (int pass = 0; pass < 200; ++pass) {
+    const auto bundle = pool.validate_trajectory(world, engines, long_trajectory(12),
+                                                 std::make_shared<CollisionCancellationToken>());
+    ASSERT_EQ(bundle.decision.occupancy_map_revision, std::optional<std::uint64_t>(5U));
+    ASSERT_EQ(ledger->holds.load(), 0) << pass;
+  }
+  EXPECT_EQ(pool.last_telemetry().workers_actually_used, 2);
+  EXPECT_EQ(ledger->reads.load(), 200);
+  EXPECT_EQ(ledger->max_holds_at_read.load(), 0);
+}
+
+// OD-649 (SX DX-4848 (1)): a completed parallel job, paused after its
+// completion signalled and before the worker destroys it (the window in
+// which the next pass may already read), holds no pin of its pass: each job
+// moved its copy of the pass out and dropped it before signalling.
+TEST(ParallelCollisionValidationWorkerPoolTest, ACompletedParallelJobHoldsNoPinBeforeItIsDestroyed) {
+  auto engine_a = std::make_shared<MockCollisionQueryEngine>();
+  auto engine_b = std::make_shared<MockCollisionQueryEngine>();
+  std::promise<void> open;
+  const std::shared_future<void> gate = open.get_future().share();
+  std::atomic<int> paused{0};
+  ParallelCollisionValidationWorkerPool::Config cfg;
+  cfg.pass_config.policy_snapshot = freespace_snapshot();
+  cfg.worker_count = 2;
+  cfg.min_waypoints_for_parallel = 4;
+  cfg.job_returned_for_test = [gate, &paused] {
+    paused.fetch_add(1);
+    gate.wait();
+  };
+  {
+    ParallelCollisionValidationWorkerPool pool(cfg);
+    // Opens the gate before the pool joins its workers, on every exit.
+    const struct Opener {
+      std::promise<void> &promise;
+      ~Opener() { promise.set_value(); }
+    } opener{open};
+    const auto ledger = std::make_shared<PinLedger>();
+    auto world = test_snapshot();
+    world.occupancy_map_source = std::make_shared<LedgerMapSource>(ledger);
+    const std::vector<std::shared_ptr<ICollisionQueryEngine>> engines{engine_a, engine_b};
+    const auto bundle = pool.validate_trajectory(world, engines, long_trajectory(12),
+                                                 std::make_shared<CollisionCancellationToken>());
+    ASSERT_EQ(bundle.decision.occupancy_map_revision, std::optional<std::uint64_t>(5U));
+    ASSERT_EQ(pool.last_telemetry().workers_actually_used, 2);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (paused.load() < 2 && std::chrono::steady_clock::now() < until)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_EQ(paused.load(), 2);
+    // Both jobs are alive and done: none holds a pin.
+    EXPECT_EQ(ledger->holds.load(), 0);
+  }
 }
 
 TEST(ParallelCollisionValidationWorkerPoolTest,

@@ -1,393 +1,229 @@
 #include <manyforge_core/collision_rule_codec.hpp>
 
-#include <initializer_list>
+#include <manyforge_link_schema/schema_json.hpp>
+#include <manyforge_link_schema/shared_generated.h>
+
+#include <cstddef>
+#include <cstdint>
 #include <optional>
-#include <stdexcept>
 #include <string>
-#include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace manyforge::core {
 namespace {
 
+namespace sj = link::schema_json;
 using content_identity::CanonicalValue;
+using Fbb = flatbuffers::FlatBufferBuilder;
 
-void append_attached_object(CanonicalValue::Object& fields,
-                            const CollisionRuleAttachedObjectSelection& selected) {
-  fields.emplace_back("kind", CanonicalValue("attached_object"));
-  fields.emplace_back("component_id", CanonicalValue(selected.component_id.value()));
-  if (selected.collision_body_role_id) {
-    fields.emplace_back("collision_body_role_id", CanonicalValue(*selected.collision_body_role_id));
-  }
-}
+// --- The schema form (shared.fbs CollisionRule; C7, OD-497 (23)) -------------
 
-[[nodiscard]] CanonicalValue selection_value(const CollisionRuleSelectionDTO& selection) {
-  return std::visit(
-      [](const auto& selected) {
-        using Selected = std::decay_t<decltype(selected)>;
-        CanonicalValue::Object fields;
-        if constexpr (std::is_same_v<Selected, CollisionRuleComponentSelection>) {
-          fields.emplace_back("kind", CanonicalValue("component"));
-          fields.emplace_back("component_id", CanonicalValue(selected.component_id.value()));
-        } else if constexpr (std::is_same_v<Selected, CollisionRuleCollisionBodySelection>) {
-          fields.emplace_back("kind", CanonicalValue("collision_body"));
-          fields.emplace_back("component_id", CanonicalValue(selected.body.component_id.value()));
-          fields.emplace_back("collision_body_id",
-                              CanonicalValue(selected.body.collision_body_id.value()));
-        } else if constexpr (std::is_same_v<Selected, CollisionRuleLinkSelection>) {
-          fields.emplace_back("kind", CanonicalValue("link"));
-          fields.emplace_back("component_id", CanonicalValue(selected.component_id.value()));
-          fields.emplace_back("link", CanonicalValue(selected.link));
-        } else if constexpr (std::is_same_v<Selected, CollisionRuleAttachedObjectSelection>) {
-          append_attached_object(fields, selected);
-        } else if constexpr (std::is_same_v<Selected, CollisionRuleSceneObjectsSelection>) {
-          fields.emplace_back("kind", CanonicalValue("scene_objects"));
-        } else if constexpr (std::is_same_v<Selected, CollisionRuleSceneObjectSelection>) {
-          fields.emplace_back("kind", CanonicalValue("scene_object"));
-          fields.emplace_back("scene_resource_id",
-                              CanonicalValue(selected.scene_resource_id.value()));
-        } else if constexpr (std::is_same_v<Selected, CollisionRuleModelGroupSelection>) {
-          fields.emplace_back("kind", CanonicalValue("model_group"));
-          fields.emplace_back("component_id", CanonicalValue(selected.component_id.value()));
-          fields.emplace_back("group", CanonicalValue(selected.group));
-        } else {
-          fields.emplace_back("kind", CanonicalValue("active_tcp_contact_bodies"));
-        }
-        return CanonicalValue(std::move(fields));
-      },
-      selection);
-}
-
-[[nodiscard]] CanonicalValue selection_value(const CollisionRuleSelection& selection) {
-  return std::visit(
-      [](const auto& selected) {
-        using Selected = std::decay_t<decltype(selected)>;
-        CanonicalValue::Object fields;
-        if constexpr (std::is_same_v<Selected, CollisionRuleComponentSelection>) {
-          fields.emplace_back("kind", CanonicalValue("component"));
-          fields.emplace_back("component_id", CanonicalValue(selected.component_id.value()));
-        } else if constexpr (std::is_same_v<Selected, CollisionRuleResolvedBodiesSelection>) {
-          CanonicalValue::Array ids;
-          ids.reserve(selected.collision_body_ids.size());
-          for (const auto& id : selected.collision_body_ids) ids.emplace_back(id);
-          fields.emplace_back("kind", CanonicalValue("collision_bodies"));
-          fields.emplace_back("collision_body_ids", CanonicalValue(std::move(ids)));
-        } else if constexpr (std::is_same_v<Selected, CollisionRuleLinkSelection>) {
-          fields.emplace_back("kind", CanonicalValue("link"));
-          fields.emplace_back("component_id", CanonicalValue(selected.component_id.value()));
-          fields.emplace_back("link", CanonicalValue(selected.link));
-        } else if constexpr (std::is_same_v<Selected, CollisionRuleAttachedObjectSelection>) {
-          append_attached_object(fields, selected);
-        } else if constexpr (std::is_same_v<Selected,
-                                            CollisionRuleResolvedAttachedObjectSelection>) {
-          CanonicalValue::Array ids;
-          ids.reserve(selected.parent_body_ids.size());
-          for (const auto& id : selected.parent_body_ids) ids.emplace_back(id);
-          fields.emplace_back("kind", CanonicalValue("attached_object"));
-          fields.emplace_back("parent_body_ids", CanonicalValue(std::move(ids)));
-        } else if constexpr (std::is_same_v<Selected, CollisionRuleSceneObjectsSelection>) {
-          fields.emplace_back("kind", CanonicalValue("scene_objects"));
-        } else {
-          fields.emplace_back("kind", CanonicalValue("scene_object"));
-          fields.emplace_back("scene_resource_id",
-                              CanonicalValue(selected.scene_resource_id.value()));
-        }
-        return CanonicalValue(std::move(fields));
-      },
-      selection);
-}
-
-[[nodiscard]] std::string_view evidence_name(const ContactReleaseEvidenceMode mode) noexcept {
-  return mode == ContactReleaseEvidenceMode::kSignedPenetration ? "signed_penetration"
-                                                               : "binary_contact";
-}
-
-void append_value(CanonicalValue::Object& fields, const CollisionRuleValue& value) {
-  if (const auto* clearance = std::get_if<CollisionClearanceRule>(&value)) {
-    fields.emplace_back("clearance_m", CanonicalValue(clearance->clearance_m));
-  } else if (const auto* contact = std::get_if<CollisionContactRule>(&value)) {
-    CanonicalValue::Object contact_fields;
-    if (contact->max_penetration_m) {
-      contact_fields.emplace_back("max_penetration_m", CanonicalValue(*contact->max_penetration_m));
-    }
-    contact_fields.emplace_back("end_from_fraction", CanonicalValue(contact->end_from_fraction));
-    if (contact->max_compression_step_m) {
-      contact_fields.emplace_back("max_compression_step_m",
-                                  CanonicalValue(*contact->max_compression_step_m));
-    }
-    if (contact->spring_group) {
-      const auto& group = *contact->spring_group;
-      // RFC 8785 has no negative zero.
-      const auto axis = [&](const std::size_t index) {
-        return CanonicalValue(group.axis[index] == 0.0 ? 0.0 : group.axis[index]);
-      };
-      contact_fields.emplace_back(
-          "spring_group",
-          CanonicalValue(CanonicalValue::Object{
-              {"component_id", CanonicalValue(group.component_id.value())},
-              {"element_id", CanonicalValue(group.element_id)},
-              {"axis", CanonicalValue(CanonicalValue::Array{axis(0U), axis(1U), axis(2U)})}}));
-    }
-    fields.emplace_back("contact", CanonicalValue(std::move(contact_fields)));
-  } else {
-    const auto& release = std::get<CollisionReleaseRule>(value);
-    fields.emplace_back(
-        "release",
-        CanonicalValue(CanonicalValue::Object{
-            {"release_evidence_mode",
-             CanonicalValue(std::string(evidence_name(release.release_evidence_mode)))},
-            {"enforce_max_start_penetration",
-             CanonicalValue(release.enforce_max_start_penetration)},
-            {"max_start_penetration_m", CanonicalValue(release.max_start_penetration_m)},
-            {"release_tolerance_m", CanonicalValue(release.release_tolerance_m)},
-            {"min_release_progress_m", CanonicalValue(release.min_release_progress_m)},
-            {"require_separation_by_end", CanonicalValue(release.require_separation_by_end)},
-            {"require_strictly_decreasing_penetration",
-             CanonicalValue(release.require_strictly_decreasing_penetration)},
-            {"allow_recontact", CanonicalValue(release.allow_recontact)}}));
-  }
-}
-
-template <typename Rule>
-[[nodiscard]] CanonicalValue rules_value(const std::vector<Rule>& rules) {
-  CanonicalValue::Array rows;
-  rows.reserve(rules.size());
-  for (const auto& rule : rules) {
-    CanonicalValue::Object fields{{"rule_id", CanonicalValue(rule.rule_id)}};
-    if (!rule.a.empty() || !rule.b.empty()) {
-      for (const auto& [name, side] : {std::pair{"a", &rule.a}, std::pair{"b", &rule.b}}) {
-        CanonicalValue::Array selections;
-        selections.reserve(side->size());
-        for (const auto& selection : *side) selections.push_back(selection_value(selection));
-        fields.emplace_back(name, CanonicalValue(std::move(selections)));
-      }
-    }
-    append_value(fields, rule.value);
-    rows.emplace_back(std::move(fields));
-  }
-  return CanonicalValue(std::move(rows));
-}
-
-struct DecodeFailure final : std::invalid_argument {
-  using std::invalid_argument::invalid_argument;
+/// One side (`a` or `b`) written as the union vector's types and values.
+struct Side final {
+  flatbuffers::Offset<flatbuffers::Vector<link::CollisionRuleSelection>> types;
+  flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<void>>> values;
 };
 
-[[noreturn]] void fail(const std::string_view reason) { throw DecodeFailure(std::string(reason)); }
+using Written = std::pair<link::CollisionRuleSelection, flatbuffers::Offset<void>>;
 
-/// The object's members are exactly `required` plus any of `optional`.
-void require_members(const CanonicalValue& value, std::initializer_list<std::string_view> required,
-                     std::initializer_list<std::string_view> optional,
-                     const std::string_view reason) {
-  if (!value.is_object()) fail(reason);
-  std::size_t known = 0U;
-  for (const auto name : required) {
-    if (value.find_object_member(name) == nullptr) fail(reason);
-    ++known;
-  }
-  for (const auto name : optional) {
-    if (value.find_object_member(name) != nullptr) ++known;
-  }
-  if (value.as_object().size() != known) fail(reason);
-}
-
-[[nodiscard]] const std::string& text(const CanonicalValue& value, const std::string_view name,
-                                      const std::string_view reason) {
-  const auto* member = value.find_object_member(name);
-  if (member == nullptr || !member->is_string()) fail(reason);
-  return member->as_string();
-}
-
-[[nodiscard]] CollisionRuleSelectionDTO decode_selection(const CanonicalValue& value) {
-  constexpr std::string_view reason = "collision_rule_selection_invalid";
-  if (!value.is_object()) fail(reason);
-  const auto& kind = text(value, "kind", reason);
-  if (kind == "component") {
-    require_members(value, {"kind", "component_id"}, {}, reason);
-    return CollisionRuleComponentSelection{
-        ControllableComponentId(text(value, "component_id", reason))};
-  }
-  if (kind == "collision_body") {
-    require_members(value, {"kind", "component_id", "collision_body_id"}, {}, reason);
-    return CollisionRuleCollisionBodySelection{ProgramCollisionBodyReferenceDTO{
-        ControllableComponentId(text(value, "component_id", reason)),
-        CollisionBodyRoleId(text(value, "collision_body_id", reason))}};
-  }
-  if (kind == "link") {
-    require_members(value, {"kind", "component_id", "link"}, {}, reason);
-    return CollisionRuleLinkSelection{ControllableComponentId(text(value, "component_id", reason)),
-                                      text(value, "link", reason)};
-  }
-  if (kind == "model_group") {
-    require_members(value, {"kind", "component_id", "group"}, {}, reason);
-    return CollisionRuleModelGroupSelection{
-        ControllableComponentId(text(value, "component_id", reason)), text(value, "group", reason)};
-  }
-  if (kind == "attached_object") {
-    require_members(value, {"kind", "component_id"}, {"collision_body_role_id"}, reason);
-    CollisionRuleAttachedObjectSelection selection{
-        ControllableComponentId(text(value, "component_id", reason))};
-    if (value.find_object_member("collision_body_role_id") != nullptr) {
-      selection.collision_body_role_id = text(value, "collision_body_role_id", reason);
-    }
-    return selection;
-  }
-  if (kind == "scene_objects") {
-    require_members(value, {"kind"}, {}, reason);
-    return CollisionRuleSceneObjectsSelection{};
-  }
-  if (kind == "scene_object") {
-    require_members(value, {"kind", "scene_resource_id"}, {}, reason);
-    return CollisionRuleSceneObjectSelection{
-        SceneResourceId(text(value, "scene_resource_id", reason))};
-  }
-  if (kind == "active_tcp_contact_bodies") {
-    require_members(value, {"kind"}, {}, reason);
-    return CollisionRuleActiveTcpContactBodiesSelection{};
-  }
-  fail(reason);
-}
-
-[[nodiscard]] std::vector<CollisionRuleSelectionDTO> decode_side(const CanonicalValue& row,
-                                                                 const std::string_view name) {
-  const auto* side = row.find_object_member(name);
-  if (side == nullptr) return {};
-  if (!side->is_array() || side->as_array().empty()) fail("collision_rule_selection_invalid");
-  std::vector<CollisionRuleSelectionDTO> selections;
-  selections.reserve(side->as_array().size());
-  for (const auto& selection : side->as_array()) selections.push_back(decode_selection(selection));
-  return selections;
-}
-
-[[nodiscard]] double number(const CanonicalValue& value) {
-  if (!value.is_number()) fail("collision_rule_value_invalid");
-  return value.as_number();
-}
-
-[[nodiscard]] bool boolean(const CanonicalValue& value) {
-  if (!value.is_bool()) fail("collision_rule_value_invalid");
-  return value.as_bool();
-}
-
-[[nodiscard]] CollisionRuleValue decode_value(const CanonicalValue& row) {
-  constexpr std::string_view reason = "collision_rule_value_invalid";
-  const auto* clearance = row.find_object_member("clearance_m");
-  const auto* contact = row.find_object_member("contact");
-  const auto* release = row.find_object_member("release");
-  if ((clearance != nullptr ? 1 : 0) + (contact != nullptr ? 1 : 0) +
-          (release != nullptr ? 1 : 0) !=
-      1) {
-    fail(reason);
-  }
-  if (clearance != nullptr) {
-    return CollisionClearanceRule{number(*clearance)};
-  }
-  if (contact != nullptr) {
-    require_members(*contact, {},
-                    {"max_penetration_m", "end_from_fraction", "max_compression_step_m",
-                     "spring_group"},
-                    reason);
-    CollisionContactRule rule;
-    if (const auto* limit = contact->find_object_member("max_penetration_m")) {
-      rule.max_penetration_m = number(*limit);
-    }
-    if (const auto* fraction = contact->find_object_member("end_from_fraction")) {
-      rule.end_from_fraction = number(*fraction);
-    }
-    if (const auto* step = contact->find_object_member("max_compression_step_m")) {
-      rule.max_compression_step_m = number(*step);
-    }
-    if (const auto* group = contact->find_object_member("spring_group")) {
-      require_members(*group, {"component_id", "element_id", "axis"}, {}, reason);
-      const auto* axis = group->find_object_member("axis");
-      if (!axis->is_array() || axis->as_array().size() != 3U) fail(reason);
-      rule.spring_group = CollisionSpringGroup{
-          ControllableComponentId(text(*group, "component_id", reason)),
-          text(*group, "element_id", reason),
-          {number(axis->as_array()[0]), number(axis->as_array()[1]),
-           number(axis->as_array()[2])}};
-    }
-    return rule;
-  }
-  require_members(*release,
-                  {"release_evidence_mode", "enforce_max_start_penetration",
-                   "max_start_penetration_m", "release_tolerance_m", "min_release_progress_m",
-                   "require_separation_by_end", "require_strictly_decreasing_penetration",
-                   "allow_recontact"},
-                  {}, reason);
-  CollisionReleaseRule rule;
-  const auto& mode = text(*release, "release_evidence_mode", reason);
-  if (mode == "signed_penetration") {
-    rule.release_evidence_mode = ContactReleaseEvidenceMode::kSignedPenetration;
-  } else if (mode == "binary_contact") {
-    rule.release_evidence_mode = ContactReleaseEvidenceMode::kBinaryContact;
+/// One selection of a kind the schema has (the authored kinds; the admitted
+/// form shares all but its resolved ones).
+template <class Selected>
+[[nodiscard]] Written WriteSelected(Fbb& fbb, const Selected& selected) {
+  using Kind = link::CollisionRuleSelection;
+  if constexpr (std::is_same_v<Selected, CollisionRuleComponentSelection>) {
+    const auto component = fbb.CreateString(selected.component_id.value());
+    return {Kind::component, link::CreateCollisionRuleComponentSelection(fbb, component).Union()};
+  } else if constexpr (std::is_same_v<Selected, CollisionRuleCollisionBodySelection>) {
+    const auto component = fbb.CreateString(selected.body.component_id.value());
+    const auto body = fbb.CreateString(selected.body.collision_body_id.value());
+    return {Kind::collision_body, link::CreateCollisionRuleCollisionBodySelection(fbb, component, body).Union()};
+  } else if constexpr (std::is_same_v<Selected, CollisionRuleLinkSelection>) {
+    const auto component = fbb.CreateString(selected.component_id.value());
+    const auto link_name = fbb.CreateString(selected.link);
+    return {Kind::link, link::CreateCollisionRuleLinkSelection(fbb, component, link_name).Union()};
+  } else if constexpr (std::is_same_v<Selected, CollisionRuleAttachedObjectSelection>) {
+    const auto component = fbb.CreateString(selected.component_id.value());
+    const auto role = selected.collision_body_role_id ? fbb.CreateString(*selected.collision_body_role_id)
+                                                      : flatbuffers::Offset<flatbuffers::String>{};
+    return {Kind::attached_object, link::CreateCollisionRuleAttachedObjectSelection(fbb, component, role).Union()};
+  } else if constexpr (std::is_same_v<Selected, CollisionRuleSceneObjectsSelection>) {
+    return {Kind::scene_objects, link::CreateCollisionRuleSceneObjectsSelection(fbb).Union()};
+  } else if constexpr (std::is_same_v<Selected, CollisionRuleSceneObjectSelection>) {
+    const auto resource = fbb.CreateString(selected.scene_resource_id.value());
+    return {Kind::scene_object, link::CreateCollisionRuleSceneObjectSelection(fbb, resource).Union()};
+  } else if constexpr (std::is_same_v<Selected, CollisionRuleModelGroupSelection>) {
+    const auto component = fbb.CreateString(selected.component_id.value());
+    const auto group = fbb.CreateString(selected.group);
+    return {Kind::model_group, link::CreateCollisionRuleModelGroupSelection(fbb, component, group).Union()};
   } else {
-    fail(reason);
+    static_assert(std::is_same_v<Selected, CollisionRuleActiveTcpContactBodiesSelection>);
+    return {Kind::active_tcp_contact_bodies, link::CreateCollisionRuleActiveTcpContactBodiesSelection(fbb).Union()};
   }
-  rule.enforce_max_start_penetration =
-      boolean(*release->find_object_member("enforce_max_start_penetration"));
-  rule.max_start_penetration_m = number(*release->find_object_member("max_start_penetration_m"));
-  rule.release_tolerance_m = number(*release->find_object_member("release_tolerance_m"));
-  rule.min_release_progress_m = number(*release->find_object_member("min_release_progress_m"));
-  rule.require_separation_by_end =
-      boolean(*release->find_object_member("require_separation_by_end"));
-  rule.require_strictly_decreasing_penetration =
-      boolean(*release->find_object_member("require_strictly_decreasing_penetration"));
-  rule.allow_recontact = boolean(*release->find_object_member("allow_recontact"));
-  return rule;
 }
 
-[[nodiscard]] ErrorDTO decode_error(const std::string& reason,
-                                    const std::optional<std::size_t> rule_index) {
-  ErrorDTO error{kErrorInvalidCollisionRule, "Collision rules are malformed: " + reason,
-                 {{"reason", reason}}};
-  if (rule_index) {
-    error.details.emplace("rule_index", std::to_string(*rule_index));
+[[nodiscard]] Side WriteSide(Fbb& fbb, const std::vector<CollisionRuleSelectionDTO>& side) {
+  std::vector<link::CollisionRuleSelection> types;
+  std::vector<flatbuffers::Offset<void>> values;
+  types.reserve(side.size());
+  values.reserve(side.size());
+  for (const auto& selection : side) {
+    const auto [type, value] = std::visit([&](const auto& selected) { return WriteSelected(fbb, selected); }, selection);
+    types.push_back(type);
+    values.push_back(value);
   }
-  return error;
+  return {fbb.CreateVector(types), fbb.CreateVector(values)};
+}
+
+[[nodiscard]] link::ContactReleaseEvidenceMode EvidenceMode(const ContactReleaseEvidenceMode mode) noexcept {
+  return mode == ContactReleaseEvidenceMode::kSignedPenetration ? link::ContactReleaseEvidenceMode::signed_penetration
+                                                               : link::ContactReleaseEvidenceMode::binary_contact;
+}
+
+/// The rule without its sides (`a`, `b` given or not), finished in `fbb`.
+void WriteRule(Fbb& fbb, const std::string& rule_id, const std::optional<std::pair<Side, Side>>& sides,
+               const CollisionRuleValue& value) {
+  const auto id = fbb.CreateString(rule_id);
+  flatbuffers::Offset<link::CollisionContactRule> contact;
+  flatbuffers::Offset<link::CollisionReleaseRule> release;
+  if (const auto* rule = std::get_if<CollisionContactRule>(&value)) {
+    flatbuffers::Offset<link::CollisionSpringGroup> spring_group;
+    if (rule->spring_group) {
+      const auto& group = *rule->spring_group;
+      // RFC 8785 has no negative zero.
+      std::vector<double> axis;
+      for (const double component : group.axis) axis.push_back(component == 0.0 ? 0.0 : component);
+      const auto component = fbb.CreateString(group.component_id.value());
+      const auto element = fbb.CreateString(group.element_id);
+      spring_group = link::CreateCollisionSpringGroup(fbb, component, element, fbb.CreateVector(axis));
+    }
+    link::CollisionContactRuleBuilder builder(fbb);
+    if (rule->max_penetration_m) builder.add_max_penetration_m(*rule->max_penetration_m);
+    builder.add_end_from_fraction(rule->end_from_fraction);
+    if (rule->max_compression_step_m) builder.add_max_compression_step_m(*rule->max_compression_step_m);
+    if (!spring_group.IsNull()) builder.add_spring_group(spring_group);
+    contact = builder.Finish();
+  } else if (const auto* rule = std::get_if<CollisionReleaseRule>(&value)) {
+    link::CollisionReleaseRuleBuilder builder(fbb);
+    builder.add_release_evidence_mode(EvidenceMode(rule->release_evidence_mode));
+    builder.add_enforce_max_start_penetration(rule->enforce_max_start_penetration);
+    builder.add_max_start_penetration_m(rule->max_start_penetration_m);
+    builder.add_release_tolerance_m(rule->release_tolerance_m);
+    builder.add_min_release_progress_m(rule->min_release_progress_m);
+    builder.add_require_separation_by_end(rule->require_separation_by_end);
+    builder.add_require_strictly_decreasing_penetration(rule->require_strictly_decreasing_penetration);
+    builder.add_allow_recontact(rule->allow_recontact);
+    release = builder.Finish();
+  }
+  link::CollisionRuleBuilder builder(fbb);
+  builder.add_rule_id(id);
+  if (sides) {
+    builder.add_a_type(sides->first.types);
+    builder.add_a(sides->first.values);
+    builder.add_b_type(sides->second.types);
+    builder.add_b(sides->second.values);
+  }
+  if (const auto* clearance = std::get_if<CollisionClearanceRule>(&value)) {
+    builder.add_clearance_m(clearance->clearance_m);
+  }
+  if (!contact.IsNull()) builder.add_contact(contact);
+  if (!release.IsNull()) builder.add_release(release);
+  fbb.Finish(builder.Finish());
+}
+
+[[nodiscard]] CanonicalValue RuleJson(const Fbb& fbb) {
+  static const int kTable = sj::TableIndex("CollisionRule");
+  return sj::ToCanonicalValue(
+      reinterpret_cast<const flatbuffers::Table*>(flatbuffers::GetRoot<link::CollisionRule>(fbb.GetBufferPointer())),
+      kTable);
+}
+
+// --- The admitted form, for identities and records only (not an interface) ---
+
+/// One selection the schema has, as its union value with `kind` (the same
+/// member and token as an authored rule's side).
+[[nodiscard]] CanonicalValue SchemaSelectionValue(Fbb& fbb, const Written& written) {
+  static const int kUnion = sj::EnumIndex("CollisionRuleSelection");
+  fbb.Finish(written.second);
+  const auto& selections = sj::EnumAt(kUnion);
+  std::size_t i = 1;
+  while (selections.values[i].value != static_cast<std::int64_t>(written.first)) ++i;
+  auto members = sj::ToCanonicalValue(flatbuffers::GetRoot<flatbuffers::Table>(fbb.GetBufferPointer()),
+                                      selections.values[i].table)
+                     .take_object();
+  members.emplace_back("kind", CanonicalValue(selections.values[i].json));
+  return CanonicalValue(std::move(members));
+}
+
+[[nodiscard]] CanonicalValue ResolvedIds(const std::vector<std::string>& ids) {
+  CanonicalValue::Array values;
+  values.reserve(ids.size());
+  for (const auto& id : ids) values.emplace_back(id);
+  return CanonicalValue(std::move(values));
+}
+
+/// `fbb` is cleared and reused.
+[[nodiscard]] CanonicalValue selection_value(Fbb& fbb, const CollisionRuleSelection& selection) {
+  return std::visit(
+      [&](const auto& selected) {
+        using Selected = std::decay_t<decltype(selected)>;
+        if constexpr (std::is_same_v<Selected, CollisionRuleResolvedBodiesSelection>) {
+          return CanonicalValue(CanonicalValue::Object{{"kind", CanonicalValue("collision_bodies")},
+                                                       {"collision_body_ids", ResolvedIds(selected.collision_body_ids)}});
+        } else if constexpr (std::is_same_v<Selected, CollisionRuleResolvedAttachedObjectSelection>) {
+          return CanonicalValue(CanonicalValue::Object{{"kind", CanonicalValue("attached_object")},
+                                                       {"parent_body_ids", ResolvedIds(selected.parent_body_ids)}});
+        } else {
+          fbb.Clear();
+          return SchemaSelectionValue(fbb, WriteSelected(fbb, selected));
+        }
+      },
+      selection);
 }
 
 }  // namespace
 
 content_identity::CanonicalValue CollisionRulesValue(const std::vector<CollisionRuleDTO>& rules) {
-  return rules_value(rules);
+  CanonicalValue::Array rows;
+  rows.reserve(rules.size());
+  Fbb fbb;
+  for (const auto& rule : rules) {
+    fbb.Clear();
+    std::optional<std::pair<Side, Side>> sides;
+    if (!rule.a.empty() || !rule.b.empty()) {
+      const auto a = WriteSide(fbb, rule.a);
+      sides.emplace(a, WriteSide(fbb, rule.b));
+    }
+    WriteRule(fbb, rule.rule_id, sides, rule.value);
+    rows.push_back(RuleJson(fbb));
+  }
+  return CanonicalValue(std::move(rows));
 }
 
 content_identity::CanonicalValue CollisionRulesValue(const std::vector<CollisionRule>& rules) {
-  return rules_value(rules);
-}
-
-Result<std::vector<CollisionRuleDTO>> DecodeCollisionRules(
-    const content_identity::CanonicalValue& value) {
-  using Decoded = Result<std::vector<CollisionRuleDTO>>;
-  if (!value.is_array()) {
-    return Decoded::Err(decode_error("collision_rules_bound_exceeded", std::nullopt));
-  }
-  const auto& rows = value.as_array();
-  if (rows.size() > kMaxCollisionRules) {
-    return Decoded::Err(decode_error("collision_rules_bound_exceeded", std::nullopt));
-  }
-  std::vector<CollisionRuleDTO> rules;
-  rules.reserve(rows.size());
-  for (std::size_t index = 0U; index < rows.size(); ++index) {
-    try {
-      const auto& row = rows[index];
-      require_members(row, {"rule_id"}, {"a", "b", "clearance_m", "contact", "release"},
-                      "collision_rule_selection_invalid");
-      CollisionRuleDTO rule;
-      rule.rule_id = text(row, "rule_id", "collision_rule_id_invalid");
-      rule.a = decode_side(row, "a");
-      rule.b = decode_side(row, "b");
-      rule.value = decode_value(row);
-      rules.push_back(std::move(rule));
-    } catch (const DecodeFailure& failure) {
-      return Decoded::Err(decode_error(failure.what(), index));
+  // The rule's value and the selections the schema has are the schema's; the
+  // resolved selections (ids) have no schema form: they are written here.
+  CanonicalValue::Array rows;
+  rows.reserve(rules.size());
+  Fbb fbb;
+  for (const auto& rule : rules) {
+    fbb.Clear();
+    WriteRule(fbb, rule.rule_id, std::nullopt, rule.value);
+    auto fields = RuleJson(fbb).take_object();
+    if (rule.has_selections()) {
+      for (const auto& [name, side] : {std::pair{"a", &rule.a}, std::pair{"b", &rule.b}}) {
+        CanonicalValue::Array selections;
+        selections.reserve(side->size());
+        for (const auto& selection : *side) selections.push_back(selection_value(fbb, selection));
+        fields.emplace_back(name, CanonicalValue(std::move(selections)));
+      }
     }
+    rows.emplace_back(std::move(fields));
   }
-  if (const auto violation = collision_rules_shape_violation(rules); !violation.empty()) {
-    return Decoded::Err(decode_error(std::string(violation), std::nullopt));
-  }
-  return Decoded::Ok(std::move(rules));
+  return CanonicalValue(std::move(rows));
 }
 
 }  // namespace manyforge::core

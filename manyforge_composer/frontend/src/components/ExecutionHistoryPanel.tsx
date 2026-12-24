@@ -7,10 +7,12 @@ import {
   fullId, isApplicationStartId, parseIdFilter, type ApplicationStartId, type DisplayIdKind,
 } from '../api/applicationIdentity';
 import type { HistorianDetail, HistorianEvent, HistorianRetention, ProgramNodeCounts } from '../types/headless';
-import { parseProgramRunEnd } from '../api/parsers/components';
+import { parseProgramRunEnd, parseTypedError } from '../api/parsers/components';
 import { parseProgramNodeCounts } from '../api/parsers/historian';
-import { NodeCountsTable } from './ProgramHistoryRecords';
-import { localText, runEndPresentation, utcText, type RunEndPresentation } from '../state/componentPresentation';
+import { ErrorCutHint, NodeCountsTable } from './ProgramHistoryRecords';
+import { codedErrorText, localText, runEndPresentation, utcText, type RunEndPresentation } from '../state/componentPresentation';
+import { humanizeReasonCode, structuredErrorText, typedErrorDisplay } from '../state/structuredError';
+import { historyRecordLines } from './historyRecordFacts';
 import { copyToClipboard } from '../utils/clipboard';
 import type { NoticeHistoryRef } from '../state/workbenchNotices';
 
@@ -50,8 +52,6 @@ export interface ExecutionHistoryEventView {
 }
 
 const MAXIMUM_MOUNTED_HISTORY_ROWS = 32;
-/** Follow reads the newest page this long after the previous read ended. */
-export const HISTORY_FOLLOW_INTERVAL_MS = 2_000;
 
 /** A recorded UTC time with date and milliseconds: `2026-11-24 14:02:03.123 UTC`. */
 export function historyUtcText(utcNs: string): string {
@@ -160,29 +160,49 @@ export function historyRawEvent(
   };
 }
 
-/**
- * Follow: `read` now, then again HISTORY_FOLLOW_INTERVAL_MS after each read
- * ends (never two at once), while `active` and the browser page is visible.
- */
-export function useHistoryFollow(active: boolean, read: () => Promise<void> | undefined): void {
-  const latest = useRef(read);
+export interface HistoryMark { applicationStartId: string; lastSequence: number }
+type FollowRead = (query: HistorianListQuery, mark: HistoryMark, signal: AbortSignal) => Promise<void>;
+
+// Coalesce commits during a read. Only a new filter or leaving Follow cancels a read.
+export function useHistoryFollow(
+  query: HistorianListQuery | null, mark?: HistoryMark | null, read?: FollowRead,
+): void {
+  const latest = useRef({ query, mark, read });
+  const wake = useRef<() => void>(() => {});
+  const filter = JSON.stringify(query);
+  useEffect(() => { latest.current = { query, mark, read }; });
   useEffect(() => {
-    latest.current = read;
-  });
-  useEffect(() => {
-    if (!active) return undefined;
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const tick = async () => {
-      if (!document.hidden) await latest.current();
-      if (!stopped) timer = setTimeout(() => { void tick(); }, HISTORY_FOLLOW_INTERVAL_MS);
+    if (!latest.current.query) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let busy = false;
+    let seen: HistoryMark | undefined;
+    const drain = async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        while (!signal.aborted && !document.hidden) {
+          const next = latest.current;
+          if (!next.mark || !next.query || !next.read ||
+              (seen?.applicationStartId === next.mark.applicationStartId &&
+               seen.lastSequence >= next.mark.lastSequence)) break;
+          seen = next.mark;
+          await next.read(next.query, seen, signal);
+        }
+      } finally {
+        busy = false;
+      }
     };
-    void tick();
+    wake.current = () => { void drain(); };
+    document.addEventListener('visibilitychange', wake.current);
+    wake.current();
     return () => {
-      stopped = true;
-      clearTimeout(timer);
+      controller.abort();
+      document.removeEventListener('visibilitychange', wake.current);
+      wake.current = () => {};
     };
-  }, [active]);
+  }, [filter]);
+  useEffect(() => { wake.current(); }, [mark?.applicationStartId, mark?.lastSequence]);
 }
 
 /**
@@ -211,6 +231,18 @@ export function historyTimeline(
 export function historyRunEnd(payload: Record<string, unknown>): RunEndPresentation | null {
   if (payload.run_end === undefined || payload.run_end === null) return null;
   return runEndPresentation(parseProgramRunEnd(payload.run_end, 'history.run_end'));
+}
+
+/**
+ * The motion a finished motion's blend joined into (its attempt row's
+ * `blend_joined_into`), if this is such a row; null when no blend joined.
+ */
+export function historyBlendJoinedInto(eventType: string, payload: Record<string, unknown>): string | null {
+  if (eventType !== 'program_node_attempt_finished') return null;
+  const { attempt } = payload;
+  if (typeof attempt !== 'object' || attempt === null) return null;
+  const into = (attempt as Record<string, unknown>).blend_joined_into;
+  return typeof into === 'string' && into !== '' ? into : null;
 }
 
 export function historySeverityGroup(
@@ -351,8 +383,9 @@ interface ExecutionHistoryPanelProps {
   applicationStartId?: ApplicationStartId | null;
   embedded?: boolean;
   onReload?: (query: HistorianListQuery) => void;
-  /** Reads the newest page for Follow without replacing the open detail; settles when the read ends. */
-  onFollow?: (query: HistorianListQuery) => Promise<void>;
+  historyMark?: HistoryMark | null;
+  gapOldest?: number | null;
+  onFollow?: FollowRead;
   /** The Program run the shown page is filtered to, if one: the page also shows as its timeline. */
   timelineRunId?: number | null;
   onLoadOlder?: () => void;
@@ -368,6 +401,12 @@ interface ExecutionHistoryPanelProps {
    * "see History"); its page is read once when shown. Remount to apply another.
    */
   preset?: NoticeHistoryRef;
+}
+
+/** A mark's reason: 1..256 UTF-8 bytes (the host's bound). */
+export function signalMarkReasonValid(reason: string): boolean {
+  const bytes = new TextEncoder().encode(reason).length;
+  return bytes >= 1 && bytes <= 256;
 }
 
 /**
@@ -387,6 +426,8 @@ export function ExecutionHistoryPanel({
   embedded = false,
   onReload,
   onFollow,
+  historyMark,
+  gapOldest,
   timelineRunId = null,
   onLoadOlder,
   onLoadNewer,
@@ -410,10 +451,15 @@ export function ExecutionHistoryPanel({
   const [follow, setFollow] = useState(false);
   const [copied, setCopied] = useState<{ sequence: number; ok: boolean } | null>(null);
   const [currentOnly, setCurrentOnly] = useState(false);
-  const [correlations, setCorrelations] = useState<Partial<HistorianListQuery>>({});
+  const [correlations, setCorrelations] = useState<Partial<HistorianListQuery>>(
+    preset?.errorReference === undefined ? {} : { errorReference: preset.errorReference });
   const [startFilter, setStartFilter] = useState<ApplicationStartId | null>(null);
   const [earlierStarts, setEarlierStarts] = useState<string[]>([]);
   const [startsError, setStartsError] = useState<string | null>(null);
+  const [markReason, setMarkReason] = useState('');
+  const [markState, setMarkState] = useState<{ sending: boolean; done: boolean; error: string | null }>(
+    { sending: false, done: false, error: null },
+  );
   const [lastEventUtcNs, setLastEventUtcNs] = useState<Record<string, string | null>>({});
   // The starts with History rows, one bounded page, read when the page opens;
   // then each listed start's last event (one row), one query at a time. A
@@ -457,8 +503,7 @@ export function ExecutionHistoryPanel({
   // The start a run or operation filter names, else the current start: run
   // numbers, the run list and rows are read against it.
   const selectedStart = query?.applicationStartId ?? applicationStartId;
-  useHistoryFollow(open && follow, () => (
-    !loading && validSearch && query !== null ? onFollow?.(query) : undefined));
+  useHistoryFollow(open && follow && !loading && validSearch ? query : null, historyMark, onFollow);
   const presetRead = useRef(preset === undefined);
   useEffect(() => {
     if (!open || presetRead.current || query === null) return;
@@ -494,6 +539,18 @@ export function ExecutionHistoryPanel({
     }
   };
 
+  // One operator mark: the host takes it and the signal recording follows.
+  const sendMark = () => {
+    if (!signalMarkReasonValid(markReason) || markState.sending) return;
+    setMarkState({ sending: true, done: false, error: null });
+    api.execution.markSignalRecording(markReason).then(
+      () => { setMarkReason(''); setMarkState({ sending: false, done: true, error: null }); },
+      (reason: unknown) => setMarkState({
+        sending: false, done: false, error: reason instanceof Error ? reason.message : String(reason),
+      }),
+    );
+  };
+
   return (
     <section
       className={`history-panel${embedded ? ' history-panel-embedded' : ''}`}
@@ -506,11 +563,24 @@ export function ExecutionHistoryPanel({
         </div>
         <div className="button-row">
           {onFollow && (
-            <label className="history-follow-toggle" title="Read the newest page every 2 s while this tab is open.">
-              <input type="checkbox" checked={follow} onChange={(event) => setFollow(event.target.checked)} />
+            <label className="history-follow-toggle" title="Append new records when History changes.">
+              <input type="checkbox" aria-label="Follow" checked={follow} onChange={(event) => setFollow(event.target.checked)} />
               Follow
             </label>
           )}
+          <input
+            aria-label="Mark reason"
+            placeholder="Mark reason"
+            value={markReason}
+            onChange={(event) => { setMarkReason(event.target.value); setMarkState({ sending: false, done: false, error: null }); }}
+          />
+          <button
+            type="button"
+            title="Start a signal recording now, with this reason."
+            disabled={markState.sending || !signalMarkReasonValid(markReason)}
+            onClick={sendMark}
+          >Mark</button>
+          {markState.done && <span role="status">Marked</span>}
           {onReload && <button type="button" disabled={loading || !validSearch || query === null} onClick={() => { if (query !== null) onReload(query); }}>Refresh</button>}
           {!embedded && <button type="button" onClick={onClose}>Close</button>}
         </div>
@@ -634,6 +704,7 @@ export function ExecutionHistoryPanel({
         else if (kind === 'event_type') setEventType(value);
         else setCorrelations({ ...correlations, channel: value });
       }} />
+      {markState.error && <p role="alert" className="error-state notice severity-error">{markState.error}</p>}
       {startsError && <p role="alert" className="error-state notice severity-error">{startsError}</p>}
       {validSearch && query !== null && <p>
         <a href={api.history.exportUrl(query)} download="manyforge-debug.json">Export filtered diagnostic bundle</a>
@@ -644,7 +715,7 @@ export function ExecutionHistoryPanel({
         <summary>Exact causal references</summary>
         <div className="history-filters">
           {([
-            ['channel', 'Exact component / channel'],
+            ['channel', 'Exact component / channel'], ['errorReference', 'Error reference'],
             ['actionSpanId', 'Action span'], ['nodeInstanceId', 'Node instance'], ['stopEventId', 'Stop'],
             ['interventionSessionId', 'Intervention'], ['ruleId', 'Rule'],
             ['incidentId', 'Incident'], ['conditionId', 'Condition'],
@@ -677,9 +748,18 @@ export function ExecutionHistoryPanel({
       </details>}
       <div className="history-events">
         {loading && <p className="muted">Loading history…</p>}
+        {gapOldest != null && (
+          <p role="status" className="notice severity-warning">
+            Some history expired before it could be read. The oldest retained sequence is {gapOldest}.
+          </p>
+        )}
         {error && <p className="error-state notice severity-error" role="alert">{error}</p>}
         {!loading && !error && events.length === 0 && (
-          <p className="muted">No events match these filters.</p>
+          <p className="muted">
+            {hasOlder
+              ? 'No events matched in this part of the history. Use Older to continue.'
+              : 'No events match these filters.'}
+          </p>
         )}
         {timelineRunId !== null && events.length > 0 && (
           <details className="history-timeline">
@@ -760,7 +840,13 @@ export function ExecutionHistoryPanel({
                   >{copied?.sequence !== selectedDetail.sequence ? 'Copy' : copied.ok ? 'Copied' : 'Copy failed'}</button>
                 </span>
               </header>
+              {typeof selectedDetail.event.payload.code === 'string'
+                && <p><strong>{codedErrorText({ code: selectedDetail.event.payload.code })}</strong></p>}
               <HistoryRunEnd payload={selectedDetail.event.payload} />
+              {historyRecordLines(selectedDetail.event).map((line, index) => <p role="status" key={index}>{line}</p>)}
+              <HistoryBlendJoined event={selectedDetail.event} />
+              <HistoryStopDeviations event={selectedDetail.event} />
+              <HistoryErrorCut payload={selectedDetail.event.payload} />
               <HistoryNodeCounts event={selectedDetail.event} />
               <HistoryReferences payload={selectedDetail.event.payload} onUse={applyReference} />
               <div className="history-detail-sections">
@@ -810,7 +896,7 @@ function HistoryReferences({ payload, onUse }: {
   );
 }
 
-/** OD-455: a count row of instant nodes shows its nodes as a table. */
+/** OD-455, OD-673: a count row shows its counted nodes as a table (number, first and last time). */
 function HistoryNodeCounts({ event }: { event: HistorianEvent }) {
   if (event.eventType !== 'program_node_counts') return null;
   let counts: ProgramNodeCounts;
@@ -820,6 +906,86 @@ function HistoryNodeCounts({ event }: { event: HistorianEvent }) {
     return <p className="error-state notice severity-error" role="alert">{reason instanceof Error ? reason.message : String(reason)}</p>;
   }
   return <NodeCountsTable counts={counts} />;
+}
+
+/** OD-498 (e): a recorded error whose text History marked `truncated`. */
+function HistoryErrorCut({ payload }: { payload: Record<string, unknown> }) {
+  const { error } = payload;
+  if (typeof error !== 'object' || error === null || (error as Record<string, unknown>).truncated !== true) return null;
+  return <p className="muted">Error text <ErrorCutHint /></p>;
+}
+
+function HistoryBlendJoined({ event }: { event: HistorianEvent }) {
+  const into = historyBlendJoinedInto(event.eventType, event.payload);
+  if (into === null) return null;
+  return <p role="status">Blended into <code>{into}</code></p>;
+}
+
+const STOP_STAGE_LABELS: Record<string, string> = {
+  nominal: 'Gentle stop',
+  controlled_fallback: 'Fallback stop',
+  software_hard: 'Hard stop',
+  safety_system_request: 'Safety system stop',
+};
+
+const STOP_MODE_LABELS: Record<string, string> = {
+  soft_on_path: 'soft stop on the path',
+  spring_back_hold: 'spring back and hold',
+  spring_back_fast: 'fast spring back',
+  hard_deceleration: 'hard stop',
+};
+
+const HARD_STOP_LEVEL_LABELS: Record<string, string> = {
+  goal_already_terminal: 'the motion had already ended',
+  controlled_hard_stop: 'the controlled brake was used',
+  jtc_cancel_decelerate_on_cancel: "the controller's own cancel was used",
+};
+
+const memberRecord = (value: unknown): Record<string, unknown> => (
+  typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {});
+const memberRecords = (value: unknown): Record<string, unknown>[] => (
+  Array.isArray(value) ? value.map(memberRecord) : []);
+const labelled = (labels: Record<string, string>, token: unknown): string => (
+  labels[String(token)] ?? humanizeReasonCode(String(token)));
+
+/** Why a completed Stop ran differently than asked: one line per deviation, none when it ran as asked. */
+export function historyStopDeviations(eventType: string, payload: Record<string, unknown>): string[] {
+  if (eventType !== 'stop_event_completed') return [];
+  const covered = memberRecords(memberRecord(payload.journal_payload).covered);
+  return covered.flatMap((entry) => {
+    const deviation = memberRecord(entry.deviation);
+    const lines = memberRecords(deviation.failed_stages).map((failed) => (
+      `${labelled(STOP_STAGE_LABELS, failed.stage_kind)} not carried out: ${
+        structuredErrorText(typedErrorDisplay(parseTypedError(failed.error, 'history.failed_stage.error'), null))}`));
+    const refused = memberRecords(deviation.refused_modes);
+    if (refused.length > 0) {
+      const modes = refused.map(({ mode, reason }) => `${labelled(STOP_MODE_LABELS, mode)}${
+        typeof reason === 'string' ? ` (${codedErrorText({ code: reason, message: humanizeReasonCode(reason) })})` : ''}`);
+      lines.push(`Stopped with ${labelled(STOP_MODE_LABELS, deviation.executed_mode)} instead of ${modes.join(', then ')}`);
+    }
+    if (typeof deviation.hard_stop_fallback_reason === 'string') {
+      lines.push(`Hard stop brake not used, ${labelled(HARD_STOP_LEVEL_LABELS, deviation.hard_stop_level)}: ${
+        codedErrorText({
+          code: deviation.hard_stop_fallback_reason, message: humanizeReasonCode(deviation.hard_stop_fallback_reason),
+        })}`);
+    }
+    if (deviation.monitoring_lost !== undefined) {
+      lines.push(`Collision checks lost while stopping, the rest of the Stop ran without them: ${structuredErrorText(
+        typedErrorDisplay(parseTypedError(deviation.monitoring_lost, 'history.monitoring_lost'), null))}`);
+    }
+    if (entry.stop_path_collision === true) lines.push('Collision reported while stopping');
+    return covered.length > 1 ? lines.map((line) => `Operation ${String(entry.operation_id)}: ${line}`) : lines;
+  });
+}
+
+function HistoryStopDeviations({ event }: { event: HistorianEvent }) {
+  let lines: string[];
+  try {
+    lines = historyStopDeviations(event.eventType, event.payload);
+  } catch (reason) {
+    return <p className="error-state notice severity-error" role="alert">{reason instanceof Error ? reason.message : String(reason)}</p>;
+  }
+  return <>{lines.map((line, index) => <p role="status" key={index}>{line}</p>)}</>;
 }
 
 function HistoryRunEnd({ payload }: { payload: Record<string, unknown> }) {

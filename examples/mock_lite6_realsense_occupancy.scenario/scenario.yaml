@@ -1,0 +1,132 @@
+{
+  "api_version": "manyforge.scenario.project.v3",
+  "content": {
+    "deployment_present": true,
+    "program_present": true
+  },
+  "description": "Mock Lite6 with a real RealSense D435 on UFACTORY's camera bracket at the wrist, building the occupancy map (shown in the 3D view and used for collision checks) while the simulated arm sweeps the camera pose slowly over the table in front of it. Needs exactly one RealSense camera connected (with several, enter the camera's label serial in wrist_camera's camera.serial) and no robot. The camera itself does not move with the simulated arm, so keep it still and expect the map to follow the arm's displayed pose. Hand-eye calibration is not required for this test (require_accepted_handeye is off): the camera pose is the bracket's designed seat.",
+  "members": {
+    "deployment.yaml": "sha256:d2b19d54e2ed487e9d60cbd1e718dc27ccb10f703af39323e19606c3eb5d28c2",
+    "program.yaml": "sha256:fd5367106084697376d999d82fb8ee77a5e34e1bd8b0467564be11109fbee810"
+  },
+  "name": "mock_lite6_realsense_occupancy",
+  "saved_status": {
+    "checked_content_digest": "sha256:93a4e7e1d449602f8e77357f195392f87303b40e5c2643c5d6c34911b4437e2e",
+    "last_known_status": "unknown",
+    "manyforge_version": "0.5.0"
+  },
+  "scenario_id": "mock_lite6_realsense_occupancy",
+  "source_snapshot": {
+    "entries": [
+      {
+        "content_digest": "sha256:ac91231b9338ecc99dc4f318854f3288d427dbf7d36d5f1a916b7cdb00e0ee8b",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/collision/link1.stl"
+      },
+      {
+        "content_digest": "sha256:2945b39ecc4154da30d1ebe5a9b380e742a379fb0902148f2e286672f46ee1db",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/collision/link2.stl"
+      },
+      {
+        "content_digest": "sha256:9af8b412d1f9bc5714be78f4473f28f4ffa91caa0455f215e24e132c8ef433cd",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/collision/link3.stl"
+      },
+      {
+        "content_digest": "sha256:17ff580ba7a4477c120374b2e6396940bab2cdc8fad07a34af9ae44b08ee1515",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/collision/link4.stl"
+      },
+      {
+        "content_digest": "sha256:f69ec2478819438078db12412597d51bb815acb66d0e1aaa57d4d0f93630fc9c",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/collision/link5.stl"
+      },
+      {
+        "content_digest": "sha256:6c2492bd20f3b7216626f00f7e8b63cda12e3faec9b64c6216d1d53022f2ee18",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/collision/link6.stl"
+      },
+      {
+        "content_digest": "sha256:728a2e960227fe8b781e7220e0c9a171e2f746524c5db7875bb15b3a2ce2ff92",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/collision/link_base.stl"
+      },
+      {
+        "content_digest": "sha256:41d28af66c2fbd6a93b9fb5f9cfceb3c1de1f021928006871ae4e9d813f8459a",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/visual/link1.stl"
+      },
+      {
+        "content_digest": "sha256:d082d23629f1fe619bfc664208039e177cf774a6f953c2c1722aec20edd73ca4",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/visual/link2.stl"
+      },
+      {
+        "content_digest": "sha256:ff11c8164bb932cfdfedf27f875e5d5bd3ae13df128c44809da1bf15b712d759",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/visual/link3.stl"
+      },
+      {
+        "content_digest": "sha256:902ef2e6c6f66f0fa72b8b7e242ea75ea85af7dfd35581997ceaf475e25a4954",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/visual/link4.stl"
+      },
+      {
+        "content_digest": "sha256:3e0c201146a4444a08493d83a273f81b0298a723186a2bb27ede21c574237a41",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/visual/link5.stl"
+      },
+      {
+        "content_digest": "sha256:36a7bad22997a0938884485997f026b602bd952674a22d3a8e47cc160cde70d8",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/visual/link6.stl"
+      },
+      {
+        "content_digest": "sha256:84f69488a1de60c76c23f83b1759ed76e9235bd56b4b98b4c997c24c18ba7b42",
+        "source_id": "component:lite6_robot:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/lite6/visual/link_base.stl"
+      },
+      {
+        "content_digest": "sha256:a4be77f1dc363ff0dfd0102f7921a81e09c838ca2d0e2581a829e081ee2f4f9e",
+        "source_id": "component:lite6_robot:srdf"
+      },
+      {
+        "content_digest": "sha256:71ab0f5c34f27aebd8dd84ef7da1fb80e6bd250bff0926d801d1dc5578b91349",
+        "source_id": "component:lite6_robot:urdf"
+      },
+      {
+        "content_digest": "sha256:2a153d0e80df1f94240904daa83bed8e95e35a4b23aa81936828c49b57b13dbc",
+        "source_id": "component:lite_gripper:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/gripper/lite/collision/gripper_lite_body.stl"
+      },
+      {
+        "content_digest": "sha256:dde70561a6ad271f8482971079a0df3624c03e66b53a957a3b38fb27aaf1a9ff",
+        "source_id": "component:lite_gripper:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/gripper/lite/collision/gripper_lite_finger.stl"
+      },
+      {
+        "content_digest": "sha256:8a5d093619ff306ba55453158e76b2fc0c15c895f1f175da0bf9d434c6f2aabc",
+        "source_id": "component:lite_gripper:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/gripper/lite/visual/gripper_lite_body.stl"
+      },
+      {
+        "content_digest": "sha256:5ef3546569f512f8c39b7b2b8d9c5f3bb1a61feb64ad50f3603c7676a001c66e",
+        "source_id": "component:lite_gripper:resource:package://manyforge_example_models/models/lite6_lite_gripper/meshes/gripper/lite/visual/gripper_lite_finger.stl"
+      },
+      {
+        "content_digest": "sha256:8f8b5daf8860c6a63f6806bab50772f914ba3503c322ffc96a8af303da41ab90",
+        "source_id": "component:lite_gripper:srdf"
+      },
+      {
+        "content_digest": "sha256:7b1d335778d48bf01e24c96a6ef1281f24f4efd105eb27b49bb9c29e6a3e573b",
+        "source_id": "component:lite_gripper:urdf"
+      },
+      {
+        "content_digest": "sha256:87724a2ca35d852e2b99a60f6f9567db938c7a4dac3b94bb4d8715ff12ba00d7",
+        "source_id": "component:wrist_bracket:resource:package://d435_bracket/meshes/visual/d435_with_cam_stand.stl"
+      },
+      {
+        "content_digest": "sha256:3dd9d96887dc1153a8ad3ac686c73f64b8e251b1d0a279022c7f2ba586e3d621",
+        "source_id": "component:wrist_bracket:srdf"
+      },
+      {
+        "content_digest": "sha256:3b68f537907d010b8ab59fca12f6615e51d3c276eab3cb9f0e1890a6e75d8f66",
+        "source_id": "component:wrist_bracket:urdf"
+      },
+      {
+        "content_digest": "sha256:2f6dd2c8b41d7387faf730a95721f4ee985b3947992d97d99964b557636eaf84",
+        "source_id": "component:wrist_camera:srdf"
+      },
+      {
+        "content_digest": "sha256:b0dde69df22fc8aab5fd52277edd54d116c3387c2ee6ffc958849e04789da81d",
+        "source_id": "component:wrist_camera:urdf"
+      }
+    ],
+    "schema_version": "manyforge.scenario.source_snapshot.v1"
+  }
+}

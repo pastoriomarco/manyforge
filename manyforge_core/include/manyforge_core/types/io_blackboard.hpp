@@ -3,6 +3,8 @@
 #include <manyforge_core/types/cell_admission.hpp>
 #include <manyforge_core/types/io_condition.hpp>
 #include <memory>
+#include <optional>
+#include <string_view>
 
 namespace manyforge::core {
 
@@ -25,6 +27,17 @@ struct IoBlackboardKeyDescriptorDTO final {
   friend bool operator==(const IoBlackboardKeyDescriptorDTO&,
                          const IoBlackboardKeyDescriptorDTO&) = default;
 };
+
+/// The value kind a Program key of `declared_type` has in a value source;
+/// nullopt for a type no source carries (poses, records, lists).
+[[nodiscard]] inline std::optional<IoConditionValueKind> DeclaredBlackboardValueKind(
+    const std::string_view declared_type) noexcept {
+  if (declared_type == "bool") return IoConditionValueKind::kBoolean;
+  if (declared_type == "int64") return IoConditionValueKind::kInt64;
+  if (declared_type == "float64") return IoConditionValueKind::kFloat64;
+  if (declared_type == "string") return IoConditionValueKind::kString;
+  return std::nullopt;
+}
 
 /// Trusted host installation from the actual compiled condition-key union,
 /// with scalar types resolved against sealed Program declarations. Source IDs
@@ -111,18 +124,22 @@ struct IoBlackboardSourceLossEvidenceDTO final {
                          const IoBlackboardSourceLossEvidenceDTO&) = default;
 };
 
-enum class IoBlackboardPublicationKind { kBaseline, kUpdate };
+/// `kLost`: the sender declares its own source lost (its publication fault);
+/// it carries no values. The host loses the source and answers with the typed
+/// loss proof `program_bb_source_lost`.
+enum class IoBlackboardPublicationKind { kBaseline, kUpdate, kLost };
 
 /// One serialized sender. Baseline supplies the exact installed typed key set;
-/// update supplies only changed subscribed keys. Every actual frame advances
-/// the same sequence. ACK follows synchronous whole-frame Core admission.
+/// update supplies only changed subscribed keys. Frames arrive on one ordered,
+/// lossless link (model §8.1): no per-frame sequence guard (C22); the
+/// sequence names the frame in ACKs and rule evidence. ACK follows synchronous
+/// whole-frame Core admission.
 /// trusted_received_at_ns is captured by the in-process host receiver and is
 /// evidence only, never an externally asserted freshness/health entitlement.
 struct IoProgramBlackboardPublicationDTO final {
   IoProgramBlackboardScopeDTO scope;
   IoBlackboardPublicationKind kind;
   std::uint64_t message_sequence;
-  std::uint64_t previous_sequence;
   std::vector<IoBlackboardValueDTO> values;
   TimePoint trusted_received_at_ns;
 };

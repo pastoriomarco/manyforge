@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <manyforge_core/time/fake_clock.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
@@ -64,7 +65,7 @@ class MockBooleanOutputProviderTest : public ::testing::Test {
 protected:
   void Build() {
     auto created = MockBooleanOutputProvider::Create(clock, channel());
-    ASSERT_TRUE(created.ok()) << created.error().message;
+    ASSERT_TRUE(created.ok()) << created.error().code;
     provider = std::move(created.value());
   }
   bool Write(bool value, std::string component = "component.a",
@@ -331,8 +332,11 @@ TEST_F(MockBooleanOutputProviderTest, ManualWriteTakesTheValueOnlyWhileItsOccurr
   // component.b's alias of the same name has its own, disabled occurrence.
   EXPECT_EQ(provider->WriteOutput(signal("component.b"), false).error->code,
             "io_output_not_submitted");
-  EXPECT_EQ(provider->WriteOutput(signal("component.a", "absent"), false).error->code,
-            "io_signal_unknown");
+  const auto absent = provider->WriteOutput(signal("component.a", "absent"), false);
+  EXPECT_EQ(absent.error->code, "io_signal_unknown");
+  const auto *absent_signal = core::DetailsOf<link::ErrorDetailsIoSignalT>(*absent.error);
+  ASSERT_NE(absent_signal, nullptr);
+  EXPECT_EQ(absent_signal->signal_name, "absent");
   EXPECT_EQ(provider->model_value(), std::optional<bool>(true));
 }
 

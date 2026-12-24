@@ -33,9 +33,7 @@ class IMotionPreview {
     static_cast<void>(projection_inventory);
     static_cast<void>(start_state);
     return Result<std::vector<Pose3DTO>>::Err(
-        ErrorDTO{"missing_reference",
-                 "motion preview reference resolution is unavailable",
-                 {{"reason", "motion_preview_reference_resolver_unavailable"}}});
+        MakeError("missing_reference", ErrorReason::motion_preview_reference_resolver_unavailable));
   }
 
   [[nodiscard]] virtual Result<MotionPreviewResultDTO> preview_motion(

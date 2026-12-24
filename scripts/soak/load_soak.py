@@ -91,7 +91,7 @@ def call(method: str, path: str, body: Any = None, timeout: float = 60) -> tuple
 
 # Program run and cycle routes name the application start they act on
 # (`start_identity_required` otherwise), as the GUI's requests do.
-_START_SCOPED = ("/api/program/runs", "/api/program/cycle")
+_START_SCOPED = ("/api/program/runs", "/api/program/cycle", "/api/cycle/recovery-actions")
 
 
 def application_start_id() -> str:
@@ -120,9 +120,12 @@ def rid(prefix: str) -> str:
 
 def err(js: Any) -> Any:
     """The typed error of a response: {code, message} where present; of an
-    ended command row (OD-214): its end's {outcome, code, details}."""
+    ended command row (OD-214): its end's {outcome, code, error (whole)}."""
     if isinstance(js, dict) and isinstance(js.get("end"), dict):
-        return {k: js["end"].get(k) for k in ("outcome", "code", "details")}
+        end = js["end"]
+        # The typed error whole (code, details, producer, cause, external_text).
+        error = end.get("error")
+        return {"outcome": end.get("outcome"), "code": (error or {}).get("code"), "error": error}
     if isinstance(js, dict) and isinstance(js.get("error"), dict):
         return js["error"]
     d = js.get("detail", js) if isinstance(js, dict) else js
@@ -193,12 +196,24 @@ def snapshot() -> dict[str, Any]:
     return out
 
 
-def apply_command(path: str, body: dict[str, Any], timeout: float) -> tuple[int, Any]:
+def apply_command(path: str, body: dict[str, Any], timeout: float, step: str | None = None) -> tuple[int, Any]:
     """Apply, Revert, Load or New (OD-214): answered at acceptance, the row
-    followed in the Deployment workspace's ``apply_commands`` to its end."""
+    followed in the Deployment workspace's ``apply_commands`` to its end.
+    The row's own times are kept in ``APPLY_ROWS`` (the attempt's
+    ``apply_rows``): the Apply time is end.finished_at_ns - accepted_at_ns."""
     st, js, _ = command(path, {**body, "request_key": uuid.uuid4().hex},
                         "/api/deployment/workspace", "apply_commands", timeout)
+    row = js if isinstance(js, dict) else {}
+    end = row.get("end") if isinstance(row.get("end"), dict) else {}
+    APPLY_ROWS.append({"step": step or path, "http": st, "kind": row.get("kind"),
+                       "request_key": row.get("request_key"), "accepted_at_ns": row.get("accepted_at_ns"),
+                       "finished_at_ns": end.get("finished_at_ns"), "outcome": end.get("outcome"),
+                       "code": (end.get("error") or {}).get("code") if end else err(js)})
     return st, js
+
+
+# The Apply-level rows of the current attempt (reset per attempt).
+APPLY_ROWS: list[dict[str, Any]] = []
 
 
 def load_outcome(step: str, st: int, js: Any) -> None:
@@ -207,7 +222,7 @@ def load_outcome(step: str, st: int, js: Any) -> None:
         return
     end = js.get("end") if isinstance(js, dict) and isinstance(js.get("end"), dict) else {}
     failed = [{k: c.get(k) for k in ("component_id", "outcome", "error", "disposition")}
-              for c in (end.get("details") or {}).get("components", [])
+              for c in (js.get("components") if isinstance(js, dict) else None) or []
               if c.get("outcome") not in (None, "succeeded")]
     raise StepFailed(step, {"http": st, "outcome": end.get("outcome"),
                             "error": err(js), "failed_components": failed,
@@ -216,7 +231,7 @@ def load_outcome(step: str, st: int, js: Any) -> None:
 
 def do_new(step: str = "new") -> None:
     with teardown():
-        st, js = apply_command("/api/scenario/new", {"discard_unsaved": True}, timeout=300)
+        st, js = apply_command("/api/scenario/new", {"discard_unsaved": True}, timeout=300, step=step)
     LAST["new"] = time.time()
     load_outcome(step, st, js)
     # New empties the Scene: the clear succeeded, no objects remain, and the
@@ -237,7 +252,7 @@ def do_new(step: str = "new") -> None:
 def do_load(scenario: str, step: str = "load") -> None:
     with teardown():
         st, js = apply_command("/api/scenario/load", {
-            "path": f"/workspace/examples/{scenario}.scenario", "discard_unsaved": True}, timeout=400)
+            "path": f"/workspace/examples/{scenario}.scenario", "discard_unsaved": True}, timeout=400, step=step)
     LAST["load"] = time.time()
     load_outcome(step, st, js)
 
@@ -449,8 +464,10 @@ def provoke_failed_apply() -> dict[str, Any]:
     st, ws = get("/api/deployment/workspace")
     doc = ws["draft"]["document"]
     target = None
+    selections = {row["component_id"]: row.get("lane") for row in doc["components"]}
     for i, comp in enumerate(doc["components"]):
-        rc = (comp.get("configuration") or {}).get("runtime_configuration")
+        lane = selections[comp.get("owner", comp["component_id"])]
+        rc = comp.get("lanes", {}).get(lane)
         if isinstance(rc, dict) and rc.get("initial_joint_positions_rad"):
             target = (i, comp["component_id"], rc["initial_joint_positions_rad"])
             break
@@ -458,7 +475,7 @@ def provoke_failed_apply() -> dict[str, Any]:
         raise StepFailed("e_unavailable", {"note": "no arm with initial_joint_positions_rad"})
     i, arm, original = target
     before = {p for p, _ in component_processes(arm)}
-    path = ["components", i, "configuration", "runtime_configuration", "initial_joint_positions_rad"]
+    path = ["components", i, "lanes", lane, "initial_joint_positions_rad"]
     mutate(path, [round(original[0] + 0.01, 4), *original[1:]])
     st, pv = post("/api/deployment/preview", {}, timeout=120)
     if st != 200:
@@ -718,11 +735,21 @@ def switch_unanswered_capture(out: Path, attempt: str, container: str, component
     retried Enable succeeds without a new Load."""
     d = out / f"{attempt}-switch-unanswered-{component_id}"
     d.mkdir(parents=True, exist_ok=True)
-    service = f"/manyforge/{component_id}/controller_manager/switch_controller"
-    r = subprocess.run(["docker", "exec", container, "bash", "-lc",
-                        f"source /opt/ros/lyrical/setup.bash; timeout 30 ros2 service info --verbose {service} --no-daemon"],
-                       capture_output=True, text=True, timeout=60)
-    (d / "service-info-verbose.txt").write_text(r.stdout + r.stderr)
+    # Each start of the component's launch names its manager
+    # `controller_manager_g<N>`: every listed one (a stopped one can linger).
+    prefix = f"/manyforge/{component_id}/controller_manager_g"
+    listed = subprocess.run(["docker", "exec", container, "bash", "-lc",
+                             "source /opt/ros/lyrical/setup.bash; timeout 30 ros2 service list --no-daemon"],
+                            capture_output=True, text=True, timeout=60)
+    services = [name for name in listed.stdout.split()
+                if name.startswith(prefix) and name.endswith("/switch_controller")]
+    info = []
+    for service in services:
+        r = subprocess.run(["docker", "exec", container, "bash", "-lc",
+                            f"source /opt/ros/lyrical/setup.bash; timeout 30 ros2 service info --verbose {service} --no-daemon"],
+                           capture_output=True, text=True, timeout=60)
+        info.append(f"## {service}\n{r.stdout}{r.stderr}")
+    (d / "service-info-verbose.txt").write_text("\n".join(info) or f"no {prefix}<N>/switch_controller listed\n")
     stamp = datetime.fromtimestamp(since - 30, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     logs = subprocess.run(["docker", "logs", "--timestamps", "--since", stamp, container],
                           capture_output=True, timeout=60)
@@ -1049,6 +1076,7 @@ class Soak:
         t: dict[str, float] = {"_t0": time.time()}
         start = time.time()
         n = len(self.rows.read_text().splitlines()) if self.rows.exists() else 0
+        APPLY_ROWS.clear()
         if WATCH:
             WATCH.begin(f"{n:05d}-{case}-{s}")
         try:
@@ -1062,6 +1090,7 @@ class Soak:
         row["duration_s"] = round(time.time() - start, 2)
         row["setup"] = setup
         row["timings"] = {k: v for k, v in t.items() if not k.startswith("_")}
+        row["apply_rows"] = list(APPLY_ROWS)
         row["end"] = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         row["crashes"] = self.crashes(start)
         if self.args.container:

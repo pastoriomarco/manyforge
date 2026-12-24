@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_deployment VERSION 0.4.2 LANGUAGES CXX)
+project(manyforge_deployment VERSION 0.5.0 LANGUAGES CXX)
 
 if(CMAKE_CONFIGURATION_TYPES)
   message(FATAL_ERROR
@@ -168,6 +168,22 @@ if(NOT TARGET manyforge::content_identity)
     "manyforge_deployment could not resolve the shared content-identity target")
 endif()
 
+# The one generated typed error (OD-516 (3.2)): core's headers, which the
+# public headers include, carry the link schema's LinkError in its object-API
+# form. Guarded as the other packages add it (whichever comes first); its own
+# tests stay off as a subdirectory.
+set(
+  MANYFORGE_LINK_SCHEMA_SOURCE_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_link_schema"
+  CACHE PATH
+  "Path to the link schema package")
+if(NOT TARGET manyforge::link_schema)
+  add_subdirectory(
+    "${MANYFORGE_LINK_SCHEMA_SOURCE_DIR}"
+    "${CMAKE_CURRENT_BINARY_DIR}/manyforge_link_schema"
+    EXCLUDE_FROM_ALL)
+endif()
+
 file(
   GLOB_RECURSE
   MANYFORGE_COMPILER_SOURCE_INPUTS
@@ -191,7 +207,7 @@ list(
   MANYFORGE_COMPILER_SOURCE_INPUTS
   # These transport/test artifacts are downstream of the native compiler
   # and must not feed its own build identity through the recursive glob above.
-# Retain the shared Program-binding fixture under its existing native name.
+  # Retain the shared Program-binding fixture under its existing native name.
   "${CMAKE_CURRENT_SOURCE_DIR}/resources/program_binding_lite6_native.fixture.json"
   "${CMAKE_CURRENT_SOURCE_DIR}/resources/program_binding_transport.v4.json"
   "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_program_binding_transport.py"
@@ -554,6 +570,21 @@ manyforge_embed_closed_schema(
   resources/closed_schema/value/manyforge.value_schema.runtime.pose_source.v2.yaml
   mf_pose_cfg)
 manyforge_embed_closed_schema(
+  kEmbeddedHandEyeCalibrationRecordSchema
+  handeye_calibration_record
+  resources/closed_schema/value/manyforge.value_schema.calibration.handeye.v1.yaml
+  mf_cal_rec)
+manyforge_embed_closed_schema(
+  kEmbeddedCameraComponentConfigurationSchema
+  camera_component_configuration
+  resources/closed_schema/value/manyforge.value_schema.runtime.camera.v1.yaml
+  mf_cam_cfg)
+manyforge_embed_closed_schema(
+  kEmbeddedPerceptionComponentConfigurationSchema
+  perception_component_configuration
+  resources/closed_schema/value/manyforge.value_schema.runtime.perception.v1.yaml
+  mf_perc_cfg)
+manyforge_embed_closed_schema(
   kEmbeddedEmptyProviderContractSchema
   empty_provider_contract
   resources/closed_schema/value/manyforge.value_schema.provider_contract.empty.v1.yaml
@@ -587,7 +618,8 @@ else()
     "${_MANYFORGE_WORKSPACE_ROOT}/manyforge_core/src/io_signal_descriptor.cpp"
     "${_MANYFORGE_WORKSPACE_ROOT}/manyforge_core/src/io_condition_evaluator.cpp"
     "${_MANYFORGE_WORKSPACE_ROOT}/manyforge_core/src/io_rule_stop_response.cpp"
-    "${_MANYFORGE_WORKSPACE_ROOT}/manyforge_core/src/component_lifecycle.cpp")
+    "${_MANYFORGE_WORKSPACE_ROOT}/manyforge_core/src/component_lifecycle.cpp"
+    "${_MANYFORGE_WORKSPACE_ROOT}/manyforge_core/src/typed_error.cpp")
   set_target_properties(manyforge_deployment_runtime_contract_codec
     PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_include_directories(manyforge_deployment_runtime_contract_codec
@@ -595,7 +627,8 @@ else()
     "${MANYFORGE_CORE_INCLUDE_DIR}"
     "${MANYFORGE_CONTENT_IDENTITY_SOURCE_DIR}/include")
   target_link_libraries(manyforge_deployment_runtime_contract_codec PUBLIC
-    manyforge::content_identity)
+    manyforge::content_identity manyforge::link_schema_object_api
+    manyforge::link_schema_canonical)
   set(MANYFORGE_RUNTIME_CONTRACT_CODEC_TARGET
     manyforge_deployment_runtime_contract_codec)
 endif()
@@ -634,12 +667,14 @@ add_library(manyforge_deployment_verification_core
   src/closed_schema.cpp
   src/collision_rule_codec.cpp
   src/content_identity.cpp
+  src/data_exchange_binding_internal.cpp
   src/deployment_applicability_codec.cpp
   src/deployment_artifact_codec.cpp
   src/deployment_authoring.cpp
   src/deployment_catalog_codec.cpp
   src/model_asset_codec.cpp
   src/model_source.cpp
+  src/perception_component.cpp
   src/execution_runtime_contract.cpp
   src/execution_host_unit_internal.cpp
   src/native_component_configuration.cpp
@@ -679,6 +714,7 @@ target_include_directories(manyforge_deployment_verification_core PUBLIC
   ${MANYFORGE_DEPLOYMENT_PUBLIC_INCLUDE_DIRECTORIES})
 target_include_directories(manyforge_deployment_verification_core PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_data_interfaces/include"
   "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(manyforge_deployment_verification_core PUBLIC
   manyforge::content_identity
@@ -767,6 +803,7 @@ add_library(manyforge_deployment
   src/activation_content_collection.cpp
   src/activation_generated_tool_internal.cpp
   src/activation_io_provider_internal.cpp
+  src/activation_camera_internal.cpp
   src/activation_pose_source_internal.cpp
   src/activation_component_profile_internal.cpp
   src/activation_deployment_compiler_internal.cpp
@@ -779,6 +816,7 @@ add_library(manyforge_deployment
   src/cell_applicability.cpp
   src/cell_compiler.cpp
   src/cell_composition.cpp
+  src/cell_static_frames.cpp
   src/cell_structure.cpp
   src/component_static_frames.cpp
   src/composed_model_symbol_role_map_internal.cpp
@@ -793,7 +831,6 @@ add_library(manyforge_deployment
   src/retained_bundle_materializer.cpp
   src/retained_bundle_store.cpp
   src/retention_qualified_deployment.cpp
-  src/scenario_program_admission.cpp
   src/site_overlay_resolution.cpp
   src/stop_deceleration_coherence_internal.cpp
   src/structural_model_preparation.cpp
@@ -804,6 +841,8 @@ target_include_directories(manyforge_deployment PUBLIC
   ${MANYFORGE_DEPLOYMENT_PUBLIC_INCLUDE_DIRECTORIES})
 target_include_directories(manyforge_deployment PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_data_interfaces/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_private_stream/include"
   "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_link_libraries(manyforge_deployment PUBLIC
   manyforge_deployment_verification_core)
@@ -899,7 +938,8 @@ target_include_directories(
 target_link_libraries(
   manyforge_generate_canonical_empty_package PRIVATE
   manyforge_deployment_canonical_package_generator
-  manyforge::deployment_admission)
+  manyforge::deployment_admission
+  manyforge::link_schema_object_api)
 
 option(BUILD_TESTING "Build unit tests" ON)
 if(BUILD_TESTING)
@@ -989,135 +1029,51 @@ if(BUILD_TESTING)
     DualRobotScenarioSemantics
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
-  function(manyforge_try_public_header result_variable source_file)
-    unset(${result_variable} CACHE)
-    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
-    try_compile(
-      ${result_variable}
-      "${CMAKE_CURRENT_BINARY_DIR}/compile_surface/${result_variable}"
-      SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/test/compile_surface/${source_file}"
-      COMPILE_DEFINITIONS
-        "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
-        "-I${MANYFORGE_CORE_INCLUDE_DIR}"
-        "-I${MANYFORGE_CONTENT_IDENTITY_SOURCE_DIR}/include"
-      CXX_STANDARD 20
-      CXX_STANDARD_REQUIRED ON
-      CXX_EXTENSIONS OFF
-      OUTPUT_VARIABLE compile_output)
-    set(${result_variable} "${${result_variable}}" PARENT_SCOPE)
-    set(${result_variable}_OUTPUT "${compile_output}" PARENT_SCOPE)
+  # Public-header compile surface. The public headers include generated
+  # link-schema headers, so the checks run at build time: the controls compile
+  # as part of the test build, and each probe that names a private API is a
+  # test that builds it and expects the build to fail.
+  set(_MANYFORGE_COMPILE_SURFACE_DIR
+      "${CMAKE_CURRENT_SOURCE_DIR}/test/compile_surface")
+  function(manyforge_compile_surface_target target)
+    add_library(${target} OBJECT ${ARGN})
+    target_include_directories(${target} PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/include"
+      "${MANYFORGE_CORE_INCLUDE_DIR}"
+      "${MANYFORGE_CONTENT_IDENTITY_SOURCE_DIR}/include")
+    target_link_libraries(${target} PRIVATE manyforge::link_schema_object_api)
+    set_target_properties(${target} PROPERTIES
+      CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   endfunction()
 
-  manyforge_try_public_header(
-    MANYFORGE_RETAINED_BUNDLE_PUBLIC_HEADER_COMPILES
-    retained_bundle_public_header_compiles.cpp)
-  if(NOT MANYFORGE_RETAINED_BUNDLE_PUBLIC_HEADER_COMPILES)
-    message(FATAL_ERROR
-      "The retained-bundle public-header compile control failed:\n"
-      "${MANYFORGE_RETAINED_BUNDLE_PUBLIC_HEADER_COMPILES_OUTPUT}")
-  endif()
+  manyforge_compile_surface_target(manyforge_deployment_public_header_controls
+    "${_MANYFORGE_COMPILE_SURFACE_DIR}/retained_bundle_public_header_compiles.cpp"
+    "${_MANYFORGE_COMPILE_SURFACE_DIR}/assistant_settings_public_header_compiles.cpp"
+    "${_MANYFORGE_COMPILE_SURFACE_DIR}/verified_retained_bundle_public_header_compiles.cpp"
+    "${_MANYFORGE_COMPILE_SURFACE_DIR}/structural_model_preparation_public_header_compiles.cpp"
+    "${_MANYFORGE_COMPILE_SURFACE_DIR}/canonical_empty_admission_public_header_compiles.cpp")
 
-  manyforge_try_public_header(
-    MANYFORGE_ASSISTANT_SETTINGS_PUBLIC_HEADER_COMPILES
-    assistant_settings_public_header_compiles.cpp)
-  if(NOT MANYFORGE_ASSISTANT_SETTINGS_PUBLIC_HEADER_COMPILES)
-    message(FATAL_ERROR
-      "The assistant-settings public-header compile control failed:\n"
-      "${MANYFORGE_ASSISTANT_SETTINGS_PUBLIC_HEADER_COMPILES_OUTPUT}")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_VERIFIED_RETAINED_BUNDLE_PUBLIC_HEADER_COMPILES
-    verified_retained_bundle_public_header_compiles.cpp)
-  if(NOT MANYFORGE_VERIFIED_RETAINED_BUNDLE_PUBLIC_HEADER_COMPILES)
-    message(FATAL_ERROR
-      "The verified retained-bundle public-header compile control failed:\n"
-      "${MANYFORGE_VERIFIED_RETAINED_BUNDLE_PUBLIC_HEADER_COMPILES_OUTPUT}")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_STRUCTURAL_MODEL_PREPARATION_PUBLIC_HEADER_COMPILES
-    structural_model_preparation_public_header_compiles.cpp)
-  if(NOT MANYFORGE_STRUCTURAL_MODEL_PREPARATION_PUBLIC_HEADER_COMPILES)
-    message(FATAL_ERROR
-      "The structural-model preparation public-header compile control "
-      "failed:\n"
-      "${MANYFORGE_STRUCTURAL_MODEL_PREPARATION_PUBLIC_HEADER_COMPILES_OUTPUT}")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_VERIFIED_RETAINED_BUNDLE_WRITER_API_IS_PUBLIC
-    verified_retained_bundle_writer_api_is_private.cpp)
-  if(MANYFORGE_VERIFIED_RETAINED_BUNDLE_WRITER_API_IS_PUBLIC)
-    message(FATAL_ERROR
-      "The narrow verified retained-bundle header exposes writer APIs")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_CANONICAL_EMPTY_ADMISSION_PUBLIC_HEADER_COMPILES
-    canonical_empty_admission_public_header_compiles.cpp)
-  if(NOT MANYFORGE_CANONICAL_EMPTY_ADMISSION_PUBLIC_HEADER_COMPILES)
-    message(FATAL_ERROR
-      "The canonical-empty admission public-header compile control failed:\n"
-      "${MANYFORGE_CANONICAL_EMPTY_ADMISSION_PUBLIC_HEADER_COMPILES_OUTPUT}")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_CANONICAL_EMPTY_ADMISSION_PRODUCER_IS_PUBLIC
-    canonical_empty_admission_producer_is_private.cpp)
-  if(MANYFORGE_CANONICAL_EMPTY_ADMISSION_PRODUCER_IS_PUBLIC)
-    message(FATAL_ERROR
-      "canonical-empty admission producer remains callable from the public "
-      "header")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_RETAINED_ARTIFACT_INPUT_IS_PUBLIC
-    retained_artifact_input_is_private.cpp)
-  if(MANYFORGE_RETAINED_ARTIFACT_INPUT_IS_PUBLIC)
-    message(FATAL_ERROR
-      "RetainedArtifactInput remains nameable from the public header")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_BUILD_AND_RETAIN_PRODUCT_IS_PUBLIC
-    build_and_retain_product_is_private.cpp)
-  if(MANYFORGE_BUILD_AND_RETAIN_PRODUCT_IS_PUBLIC)
-    message(FATAL_ERROR
-      "build_and_retain_product remains callable from the public header")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_RETAINED_PRODUCT_PROJECTION_IS_PUBLIC
-    retained_product_projection_is_private.cpp)
-  if(MANYFORGE_RETAINED_PRODUCT_PROJECTION_IS_PUBLIC)
-    message(FATAL_ERROR
-      "retained_product_projection remains callable from the public header")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_RETAINED_PRODUCT_OUTPUT_DIGEST_IS_PUBLIC
-    retained_product_output_digest_is_private.cpp)
-  if(MANYFORGE_RETAINED_PRODUCT_OUTPUT_DIGEST_IS_PUBLIC)
-    message(FATAL_ERROR
-      "retained_product_output_digest remains callable from the public header")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_BUILD_QUALIFIED_RETENTION_CONTEXT_IS_PUBLIC
-    build_qualified_retention_context_is_private.cpp)
-  if(MANYFORGE_BUILD_QUALIFIED_RETENTION_CONTEXT_IS_PUBLIC)
-    message(FATAL_ERROR
-      "BuildQualifiedRetentionContext remains nameable from the public header")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_RETAINED_BUNDLE_MATERIALIZER_IS_PUBLIC
-    retained_bundle_materializer_is_private.cpp)
-  if(MANYFORGE_RETAINED_BUNDLE_MATERIALIZER_IS_PUBLIC)
-    message(FATAL_ERROR
-      "RetainedBundleMaterializer remains callable from the public header")
-  endif()
+  foreach(probe IN ITEMS
+      verified_retained_bundle_writer_api_is_private
+      canonical_empty_admission_producer_is_private
+      retained_artifact_input_is_private
+      build_and_retain_product_is_private
+      retained_product_projection_is_private
+      retained_product_output_digest_is_private
+      build_qualified_retention_context_is_private
+      retained_bundle_materializer_is_private)
+    manyforge_compile_surface_target(manyforge_deployment_probe_${probe}
+      "${_MANYFORGE_COMPILE_SURFACE_DIR}/${probe}.cpp")
+    set_target_properties(manyforge_deployment_probe_${probe} PROPERTIES
+      EXCLUDE_FROM_ALL ON)
+    add_test(
+      NAME CompileSurface.${probe}
+      COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
+        --target manyforge_deployment_probe_${probe})
+    # The probes build in the one shared build tree: one at a time.
+    set_tests_properties(CompileSurface.${probe} PROPERTIES
+      WILL_FAIL TRUE RESOURCE_LOCK manyforge_deployment_build_tree)
+  endforeach()
 
   add_executable(test_io_provider_domain test/test_io_provider_domain.cpp)
   target_compile_definitions(test_io_provider_domain PRIVATE
@@ -1197,6 +1153,29 @@ if(BUILD_TESTING)
   target_link_libraries(test_activation_simulator PRIVATE
     manyforge_preparation_support manyforge_deployment GTest::gtest_main)
   gtest_discover_tests(test_activation_simulator
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  # OD-460, OD-465 (1): a perception component (the `manyforge.perception`
+  # model), its configuration checks and the Manager's accessor.
+  add_executable(test_activation_perception test/test_activation_perception.cpp)
+  target_compile_definitions(test_activation_perception PRIVATE
+    MANYFORGE_WORKSPACE_ROOT="${_MANYFORGE_WORKSPACE_ROOT}"
+    MANYFORGE_LITE6_STRUCTURAL_FIXTURE_ROOT="${CMAKE_CURRENT_BINARY_DIR}/generated/lite6_lite_gripper_structural")
+  target_include_directories(test_activation_perception PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(test_activation_perception PRIVATE
+    manyforge_preparation_support manyforge_deployment GTest::gtest_main)
+  gtest_discover_tests(test_activation_perception
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  # Spec 100 §6.9, spec 430 §3.2: a camera component's `sensors` row and its
+  # per-lane configuration rules.
+  add_executable(test_activation_camera test/test_activation_camera.cpp)
+  target_include_directories(test_activation_camera PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(test_activation_camera PRIVATE
+    manyforge_deployment GTest::gtest_main)
+  gtest_discover_tests(test_activation_camera
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
   add_executable(test_io_signal_catalog test/test_io_signal_catalog.cpp)
@@ -1290,6 +1269,7 @@ if(BUILD_TESTING)
   add_executable(test_program_contract
     test/test_program_contract.cpp)
   target_compile_definitions(test_program_contract PRIVATE
+    MANYFORGE_WORKSPACE_ROOT="${_MANYFORGE_WORKSPACE_ROOT}"
     MANYFORGE_PROGRAM_CAPTURE_PACKAGE_ROOT="${CMAKE_CURRENT_BINARY_DIR}/program_capture_package"
     MANYFORGE_LITE6_STRUCTURAL_FIXTURE_ROOT="${CMAKE_CURRENT_BINARY_DIR}/generated/lite6_lite_gripper_structural"
     MANYFORGE_LITE6_STRUCTURAL_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_example_models/models/lite6_lite_gripper"
@@ -1298,7 +1278,7 @@ if(BUILD_TESTING)
   target_include_directories(test_program_contract PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_link_libraries(test_program_contract PRIVATE
-    manyforge_deployment GTest::gtest_main)
+    manyforge_preparation_support manyforge_deployment GTest::gtest_main)
   gtest_discover_tests(test_program_contract
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS}
       FIXTURES_REQUIRED ProgramCapturePackage)
@@ -1765,6 +1745,15 @@ if(BUILD_TESTING)
   manyforge_add_prepare_activation_test(
     PrepareActivationVisionPosePick
     "examples/mock_ur5_vision_pose_pick.scenario")
+  # OD-460: the perception workpiece mesh is captured with the Program's
+  # scene meshes and the verifier accepts the union.
+  manyforge_add_prepare_activation_test(
+    PrepareActivationBinPickParts
+    "examples/mock_lite6_bin_pick_parts.scenario")
+  manyforge_add_prepare_activation_test(
+    PrepareActivationPerceptionMeshParity
+    "examples/mock_lite6_bin_pick_parts.scenario"
+    --perception-mesh-parity)
 
   add_executable(test_model_source
     test/test_model_source.cpp)
@@ -1969,6 +1958,20 @@ if(BUILD_TESTING)
   target_link_libraries(test_component_description PRIVATE
     manyforge_deployment GTest::gtest_main)
   gtest_discover_tests(test_component_description
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  # OD-471 F1: the cell's static transforms the execution host publishes
+  # (synthetic roots, then every example and a root pose edit).
+  add_executable(test_cell_static_frames
+    test/test_cell_static_frames.cpp)
+  add_dependencies(test_cell_static_frames manyforge_example_bundles)
+  target_compile_definitions(test_cell_static_frames PRIVATE
+    MANYFORGE_EXAMPLE_BUNDLE_ROOT="${MANYFORGE_EXAMPLE_BUNDLE_ROOT}")
+  target_include_directories(test_cell_static_frames PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(test_cell_static_frames PRIVATE
+    manyforge_deployment GTest::gtest_main)
+  gtest_discover_tests(test_cell_static_frames
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
   # The cell kinematic index and its equivalence oracle against verbatim

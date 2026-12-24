@@ -18,6 +18,7 @@ namespace {
 
 [[nodiscard]] CanonicalValue RetryPolicy(const std::string &node, const std::int64_t max_retries) {
   return CanonicalValue(Object{{"instance_id", Text(node)},
+                               {"operator_stop_policy", Text("inherit")},  // ProgramNodePolicy: every member
                                {"recovery_policy", CanonicalValue(Object{{"allow_intervention", CanonicalValue(true)},
                                                                         {"max_retries", IntegerValue(max_retries)}})}});
 }
@@ -55,33 +56,11 @@ struct RetryCycle {
   /// The host pushes the failed operation's facts, then refuses the leaf's
   /// request: the failure pause (as PausedCycle in test_ref_test_failure_release_revision.cpp).
   void FailTheLeaf() {
-    const std::uint64_t request = rig.Last("test_command")->request_id;
-    Object participant{{"state", Text("failed")},
-                       {"resources", CanonicalValue(CanonicalValue::Array{Text("robot.arm")})},
-                       {"terminal_fact", CanonicalValue(Object{{"kind", Text("local_failure")},
-                                                               {"effect", Text("no_effect")}})}};
-    rig.engine.PostFact(std::string(el::kFactOperationAssessment),
-                        {{"request_id", IntegerValue(static_cast<std::int64_t>(request))}},
-                        {{"operation", CanonicalValue(Object{
-                                           {"state", Text("failed")},
-                                           {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
-                                           {"operation_revision", IntegerValue(1)},
-                                           {"participants", CanonicalValue(CanonicalValue::Array{
-                                                                CanonicalValue(std::move(participant))})}})},
-                         {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
-                         {"recovery_assessment", CanonicalValue(Object{{"recovery_class", Text("failed_validation")},
-                                                                       {"status", Text("action_required")},
-                                                                       {"eligible_close", CanonicalValue(true)},
-                                                                       {"acknowledged_non_moving", CanonicalValue(true)},
-                                                                       {"assessment_revision", IntegerValue(1)}})},
-                         {"recovery_participants", CanonicalValue(CanonicalValue::Array{})}});
-    rig.engine.Settle();
-    el::Result result;
-    result.seq = ++rig.engine.seq;
-    result.request_id = request;
-    result.outcome = el::LinkError{"planning_failed", "original failure", {}, "kernel"};
-    rig.engine.inbox.PostFrame(LinkId::kExecutionHost, result);
-    rig.engine.Settle();
+    // The host refuses the request, then pushes its failed operation's F4
+    // (CycleRig::FailOperations: an F4 of an open request before its
+    // `accepted` breaks the link rules, event_loop.cpp Admit). The closed
+    // RecoveryAssessment has no `acknowledged_non_moving` (test input).
+    rig.FailOperations({rig.Last("clear_outside_change")->request_id});
   }
   [[nodiscard]] RunOwner &Run() { return *rig.owner.run_owner(); }
   /// The single held node's offer, as it is now.
@@ -132,7 +111,7 @@ TEST(RuntimeControlsReference, PositiveBudgetIsExhaustedExplicitlyForOfferAndCom
   const std::size_t refusals = cycle.rig.replies.refused.size();
   cycle.Retry(static_cast<std::uint64_t>(2 + key), key);
   ASSERT_EQ(cycle.rig.replies.refused.size(), refusals + 1U);
-  EXPECT_EQ(cycle.rig.replies.refused.back().second.code, "cycle_recovery_offer_stale");
+  EXPECT_EQ(cycle.rig.replies.refused.back().second.code(), "cycle_recovery_offer_stale");
   EXPECT_EQ(RetriesUsed(cycle.Offer()), 2U);
 }
 

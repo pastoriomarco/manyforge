@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
 import signal
 import os
 import shutil
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 import time
@@ -23,7 +24,7 @@ import pytest
 from manyforge_headless_api.client import HeadlessClientError, HeadlessHttpClient
 from manyforge_headless_api.component_model import enable_all_targets, owner_ids
 from manyforge_headless_api.process_tests.host_probe import HostProbe
-from manyforge_headless_api.models import OperationIntentRequest, TargetObservationQuery
+from manyforge_headless_api.models import TargetObservationQuery
 from manyforge_headless_api.process_tests.test_process_stack import (
     keep_failure_evidence,
     ProcessStack,
@@ -313,7 +314,7 @@ def observe_applied_activation_projection(
         else:
             assert prior_program is None, predecessor
             assert prior_selected == {"scenarioId": None, "deploymentRevision": None,
-                                      "activationOrder": None}, predecessor
+                                      "activationOrder": None, "lanes": []}, predecessor
         if prior_program is not None:
             assert prior_program["origin"]["kind"] == "scenario", predecessor
             assert prior_selected["scenarioId"] == prior_program["origin"]["scenario_id"], predecessor
@@ -349,7 +350,7 @@ def observe_applied_activation_projection(
                               and not selection_is_candidate)
         if order is None and not selection_is_prior:
             absent = selected == {"scenarioId": None, "deploymentRevision": None,
-                                  "activationOrder": None}
+                                  "activationOrder": None, "lanes": []}
             assert absent or (selected["scenarioId"] == scenario_id
                               and selected["deploymentRevision"] == deployment_revision), selected
         if order is not None and not selection_is_prior:
@@ -621,7 +622,8 @@ def _start_run(
                     raise
                 continue
             row, cycle = _runner_command_end(composer, reply, timeout_seconds=20.0)
-            if row["end"]["code"] in retried and attempt < 7:
+            # CommandEndDTO: the refusal is the end's typed `error`.
+            if (row["end"].get("error") or {}).get("code") in retried and attempt < 7:
                 continue
             return _started_run(row, cycle)
         raise AssertionError("unreachable")
@@ -1051,7 +1053,7 @@ def _write_mixed_variants(
         elif kind == "replace":
             ur5e = next(row for row in components if row["component_id"] == "ur5e_robot")
             # Change only B's controller input; A must survive unchanged.
-            ur5e["configuration"]["runtime_configuration"]["initial_joint_positions_rad"][0] = 0.1
+            ur5e["lanes"]["mock"]["initial_joint_positions_rad"][0] = 0.1
         elif kind != "isolation":
             assert kind == "single", kind
         target = variants / kind / f"{GROUPED_SCENARIO}.scenario"
@@ -1636,17 +1638,29 @@ def test_grouped_dual_robot_run_scales_stops_and_resumes() -> None:
             _reset_cycle(client, program_run_id)
 
 
-def test_runner_loss_during_admitted_motion_alarms_stops_the_program_run_and_keeps_admission_closed() -> None:
-    # This fixture has no production Workbench supervisor: it keeps the API
-    # alive to inspect the process chain, not browser visibility during teardown.
+def _runner_loss_journal(stack: ProcessStack) -> list[tuple[str, int | None, dict[str, Any]]]:
+    """Read the stopped host's durable operation and Stop rows."""
+    journal = stack.execution_state_root / "operation-journal.sqlite3"
+    with closing(sqlite3.connect(f"{journal.as_uri()}?mode=ro", uri=True)) as database:
+        return [
+            (kind, operation_id, json.loads(payload))
+            for kind, operation_id, payload in database.execute(
+                """
+                SELECT record_kind, operation_id, payload_json FROM journal_records
+                WHERE record_kind IN ('operation_accepted', 'state_observed',
+                                      'stop_event_accepted', 'stop_event_completed')
+                ORDER BY sequence
+                """
+            )
+        ]
+
+
+def test_runner_exit_during_motion_ends_the_application_and_stops_both_operations() -> None:
     with _dual_robot_stack() as stack:
         _load_scenario(stack, GROUPED_SCENARIO)
         applied = _save_and_reopen_current_scenario(stack, GROUPED_SCENARIO)
         selector = _group_selector(applied["program_binding_id"])
-        with (
-            HeadlessHttpClient(stack.composer_url, timeout_seconds=30.0) as composer,
-            HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless,
-        ):
+        with HeadlessHttpClient(stack.composer_url, timeout_seconds=30.0) as composer:
             started = _start_run(
                 stack, scenario_id=applied["scenario_id"],
                 source_document_digest=applied["source_document_digest"], applied=applied,
@@ -1657,183 +1671,64 @@ def test_runner_loss_during_admitted_motion_alarms_stops_the_program_run_and_kee
             accepted = _operation_acceptances(stack, program_run_id)
             original_ids = {event["operation_id"] for event in accepted}
             assert len(original_ids) == 2
-            # Reuse the genuine fixture's runtime scale control to keep the
-            # authored motions active well past the former 1 s lease.
+            # Keep the authored moves active while witnessing their execution.
             _set_scale(composer, selector, 0.05, "r5.runner-loss.slow-active-motion")
             _wait_scale_applied(composer, selector, 0.05)
             native = HostProbe(stack.execution_run_root, timeout_seconds=5.0)
-            native_start = native.identity()["identity"]["application_start_id"]
-            deadline = time.monotonic() + 20.0
-            while True:
-                before_loss = {operation_id: native.read(operation_id)["operation"]
-                               for operation_id in original_ids}
-                executing_ids = {operation_id for operation_id, operation in before_loss.items()
-                                 if operation["state"] == "executing"}
-                if executing_ids:
-                    break
-                assert time.monotonic() < deadline, before_loss
-                time.sleep(0.01)
+            assert native.identity()["identity"]["application_start_id"] == stack.application_start_id
+            executing_ids = _executing_operation_ids(native, original_ids, require_all=True)
             cycle_before = composer.program_cycle_status()
             assert cycle_before["program_run_id"] == program_run_id
             assert cycle_before["state"] == "running", cycle_before
-            # This read is the final execution witness before the real process
-            # kill; mere admission/planning is not enough for this regression.
+            # The final witness before the actual process exit must show motion
+            # executing, beyond admission and planning.
             executing_ids = {operation_id for operation_id in executing_ids
                              if native.read(operation_id)["operation"]["state"] == "executing"}
-            assert executing_ids, before_loss
-            killed_at = time.monotonic()
-            stack.kill_program_runner()
+            assert executing_ids == original_ids
 
-            alarm_deadline = killed_at + 20.0
-            while True:
-                alarms = headless.alarms()
-                loss = [alarm for alarm in alarms["alarms"]
-                        if alarm["definition_id"] == "manyforge.runtime.program_runner_loss"]
-                if loss:
-                    break
-                assert time.monotonic() < alarm_deadline, alarms
-                time.sleep(0.01)
-            alarm_observed_after_s = time.monotonic() - killed_at
-            assert len(loss) == 1, loss
-            first_alarm = loss[0]
-            assert first_alarm["active"] is True
-            assert first_alarm["lifecycle_state"] == "active_unacknowledged"
-            assert first_alarm["acknowledgement_required"] is True
-            assert first_alarm["priority"] == "high"
-            assert first_alarm["activation_count"] == 1
-            # History files the alarm under its start; no correlation repeats it.
-            assert "source_owner_epoch" not in first_alarm["correlations"]
-            established = first_alarm["details"]["established_cycle"]
-            assert established["program_run_id"] == program_run_id
-            # The cycle status names no runner owner epoch (1.16.4).
-            for key in ("cycle_generation", "cycle_claim_generation"):
-                assert established[key] == cycle_before[key], (first_alarm, cycle_before)
-            assert first_alarm["details"]["failure_predicate"] in {
-                "program_runner_liveness_probe", "program_runner_liveness_renewal",
-                "program_runner_reconciliation_renewal",
-            }
-            # OD-296 (a): a lost contact is typed end to end.
-            assert first_alarm["details"]["fault_code"] == "program_runner_contact_lost"
-            # With the Runner silent, the Kernel stops this Program run's
-            # motion once (one `runner_loss` Stop event, no operator level)
-            # when it latches the Runner loss.
-            containment_deadline = time.monotonic() + 20.0
-            while True:
-                events = _native_events(stack)
-                run_stops = [event for event in events
-                             if event["record_kind"] == "stop_event_accepted"
-                             and event["payload"]["requested"] == "runner_loss"
-                             and event["payload"]["source_label"]
-                             == "kernel.program_runner_loss"]
-                terminals = []
-                if run_stops:
-                    assert len(run_stops) == 1, run_stops
-                    event_id = run_stops[0]["payload"]["event_id"]
-                    terminals = [event for event in events
-                                 if event["record_kind"] == "stop_event_completed"
-                                 and event["payload"]["event_id"] == event_id]
-                if terminals:
-                    break
-                assert time.monotonic() < containment_deadline, events
-                time.sleep(0.01)
-            assert not [event for event in events
-                        if event["record_kind"] == "stop_event_accepted"
-                        and event["payload"]["requested"] in {"stop_all", "halt", "cell_stop"}
-                        ], events
-            stop = run_stops[0]["payload"]
-            assert stop["reason"] == "program_runner_loss", stop
-            assert executing_ids <= {entry["operation_id"] for entry in stop["covered"]}
-            terminal = terminals[0]["payload"]
-            assert terminal["result"] == "stopped", terminal
-            for operation_id in executing_ids:
-                contained = native.read(operation_id)["operation"]
-                assert contained["state"] == "stopped", contained
-                assert contained["stop_event_id"] == terminal["event_id"]
-            # No host exit: the same execution owner still answers.
-            assert native.identity()["identity"]["application_start_id"] == native_start
+        killed_at = time.monotonic()
+        stack.kill_program_runner()
+        stack.wait_for_runner_loss_exit()
+        exited_after_s = time.monotonic() - killed_at
+        with HeadlessHttpClient(stack.base_url) as headless:
+            with pytest.raises(HeadlessClientError) as unavailable:
+                headless.authoring_admission()
+        assert unavailable.value.code == "headless_http_unavailable"
 
-            assert headless.authoring_admission()["authoring_allowed"] is False
-            # A distinct valid Execute is refused by readiness (Runner loss),
-            # not by a Manager lease.
-            # It is built as a request: the journal is a record (it leaves out
-            # empty optional fields), not a replay source. It names this run's
-            # identity facts and one of its motion targets, with a joint goal
-            # at that arm's observed position.
-            from manyforge_headless_api.tests.test_models import _planning_motion
-
-            recorded = accepted[0]["payload"]["intent"]
-            recorded_target = recorded["participants"][0]["target"]
-            status = native.diagnostics()["status"]
-            component = next(row for row in status["targets"]["components"]
-                             if row["controllable_component_id"]
-                             == recorded_target["component_id"])
-            # A command target lists one row per capability; the motion row
-            # is the one with a direct command and an observed joint state.
-            target = next(row for row in component["targets"]
-                          if row["command_target_id"] == recorded_target["command_target_id"]
-                          and row["presentation"] == "motion" and row["command"] is not None)
-            command = target["command"]
-            observed = next(
-                row["observed"] for row in status["control_state"]["observed_targets"]
-                if (row["controllable_component_id"], row["command_target_id"],
-                    row["operation_capability_id"]) == (
-                        recorded_target["component_id"], recorded_target["command_target_id"],
-                        target["operation_capability_id"]))
-            refused_run_id = 9_000_001
-            refused_key = _request_key()
-            refused_request = {
-                "request_context": {"request_key": refused_key,
-                                    "source_label": "dual_robot_grouped_process_test"},
-                "program_revision": recorded["program_revision"],
-                "program_binding_id": recorded["program_binding_id"],
-                "program_run_id": refused_run_id,
-                "expected_graph_revision": recorded["expected_graph_revision"],
-                "expected_retained_bundle_id": recorded["expected_retained_bundle_id"],
-                "expected_scene_revision": recorded["expected_scene_revision"],
-                "participants": [{
-                    "target": command["target"],
-                    "required_capability_id": target["operation_capability_id"],
-                    "action_span": None,
-                    "payload": _planning_motion("runner-loss-refused", {
-                        "kind": "joint_goal",
-                        "joint_names": [joint["source_joint_name"] for joint in command["joints"]],
-                        "positions_rad": list(observed["positions_rad"]),
-                    }) | {"base_frame": command["base_frame"], "tcp_endpoint": {"kind": "current"}},
-                }],
-            }
-            refused = native.submit(OperationIntentRequest.model_validate(refused_request),
-                                    trusted_principal_id=None)
-            assert refused["ok"] is False, refused
-            assert refused["error"]["code"] != "manager_liveness_not_current", refused
-            after_events = _native_events(stack)
-            assert not any(
-                event["record_kind"] == "operation_accepted"
-                and (event["request_key"] == refused_key
-                     or event["payload"]["intent"]["program_run_id"] == refused_run_id)
-                for event in after_events
-            )
-            assert {event["operation_id"] for event in after_events
-                    if event["record_kind"] == "operation_accepted"
-                    and event["payload"]["intent"]["program_run_id"] == program_run_id} == original_ids
-            retained = [alarm for alarm in headless.alarms()["alarms"]
-                        if alarm["definition_id"] == "manyforge.runtime.program_runner_loss"]
-            assert len(retained) == 1
-            for key in ("condition_id", "activation_id", "activation_count", "lifecycle_state"):
-                assert retained[0][key] == first_alarm[key]
-            print(json.dumps({"runner_loss_alarm_observed_after_s": alarm_observed_after_s,
-                              "stopped_operation_ids": sorted(executing_ids),
-                              "stop_event_id": terminal["event_id"],
-                              "refused_code": refused["error"]["code"]}, sort_keys=True))
-            # No ACK, Reset, replacement Runner or recovery: this sticky fault
-            # requires Workbench restart. Fixture teardown owns process cleanup.
+        journal = _runner_loss_journal(stack)
+        accepted_stops = [payload for kind, _, payload in journal if kind == "stop_event_accepted"]
+        completed_stops = [payload for kind, _, payload in journal if kind == "stop_event_completed"]
+        # OD-122 (1): the death is recorded in application-end. The host
+        # journal records the application Stop that contained the motion.
+        assert len(accepted_stops) == 1, accepted_stops
+        (stop,) = accepted_stops
+        assert stop["requested"] == stop["applied"] == "planned_stop", stop
+        assert stop["source_label"] == "kernel.planned_application_stop", stop
+        assert executing_ids <= {entry["operation_id"] for entry in stop["covered"]}, stop
+        terminals = [entry for entry in completed_stops if entry["event_id"] == stop["event_id"]]
+        assert len(terminals) == 1, completed_stops
+        (terminal,) = terminals
+        assert terminal["result"] == "stopped", terminal
+        for operation_id in executing_ids:
+            stopped = [payload["operation_state"] for kind, row_operation, payload in journal
+                       if kind == "state_observed" and row_operation == operation_id
+                       and payload["operation_state"]["state"] == "stopped"]
+            assert stopped, (operation_id, terminal)
+            assert stopped[-1]["stop_event_id"] == terminal["event_id"], stopped
+        assert {operation_id for kind, operation_id, payload in journal
+                if kind == "operation_accepted"
+                and payload["intent"]["program_run_id"] == program_run_id} == original_ids
+        print(json.dumps({"application_exited_after_s": exited_after_s,
+                          "stopped_operation_ids": sorted(executing_ids),
+                          "stop_event_id": terminal["event_id"]}, sort_keys=True))
 
 
-def _executing_operation_ids(native: HostProbe, operation_ids: set[int]) -> set[int]:
+def _executing_operation_ids(native: HostProbe, operation_ids: set[int], *, require_all: bool = False) -> set[int]:
     deadline = time.monotonic() + 20.0
     while True:
         executing = {operation_id for operation_id in operation_ids
                      if native.read(operation_id)["operation"]["state"] == "executing"}
-        if executing:
+        if executing and (not require_all or executing == operation_ids):
             return executing
         assert time.monotonic() < deadline, {
             operation_id: native.read(operation_id)["operation"]["state"]
@@ -2082,7 +1977,7 @@ def _assert_stored_authoring_apply_without_linked_children(
         assert connection.execute(
             "SELECT schema_id,schema_version,cell_id FROM apply_journal_metadata WHERE singleton=1"
         ).fetchone() == (
-            "manyforge.internal.component-manager.apply-journal.v25", 25, stack.cell_id
+            "manyforge.internal.component-manager.apply-journal.v28", 28, stack.cell_id
         )
         key = (status["apply_id"], status["apply_generation"])
         rows = connection.execute(
@@ -2355,7 +2250,7 @@ def _deployment_apply_retention_case(stack: ProcessStack, kind: str) -> None:
         components = draft["document"]["components"]
         index = next(i for i, row in enumerate(components) if row["component_id"] == "ur5e_robot")
         if kind == "replace":
-            path = ["components", index, "configuration", "runtime_configuration", "initial_joint_positions_rad", 0]
+            path = ["components", index, "lanes", "mock", "initial_joint_positions_rad", 0]
             value: Any = 0.1
         else:
             path = ["components", index, "root_pose_in_cell", "position_m"]

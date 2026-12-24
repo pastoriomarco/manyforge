@@ -9,7 +9,8 @@ import {
   type ReactNode,
 } from 'react';
 
-import { api, composerSettingsConflict } from '../api/client';
+import { api, ApiError, composerSettingsConflict } from '../api/client';
+import { commandRefusalText } from '../state/commandRefusal';
 import { errorMessage } from '../state/structuralResource';
 import {
   DEFAULT_COMPOSER_SETTINGS,
@@ -125,7 +126,11 @@ export function rebaseSettings(
   ) as unknown as ComposerSettings;
 }
 
+/** A refusal's typed error through the catalogue presenter; any other failure's own message. */
 function message(error: unknown): string {
+  if (error instanceof ApiError && error.structuredError !== null) {
+    return commandRefusalText(error.structuredError);
+  }
   return errorMessage(error, 'Settings request failed.');
 }
 

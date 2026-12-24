@@ -1,10 +1,8 @@
 """On-demand diagnostics never infer missing effects or compare foreign clocks."""
 
 from copy import deepcopy
-import hashlib
 
 import pytest
-import rfc8785
 from pydantic import ValidationError
 
 from manyforge_headless_api.history_diagnostics import (
@@ -46,7 +44,7 @@ def record(
             "occurred_at_ns": str(time_ns),
             "occurred_at_wall": "2026-09-06T12:00:00Z",
             "payload": {
-                "schema_version": "manyforge.operation_history_event.v2",
+                "schema_version": "manyforge.operation_history_event.v3",
                 "operation_id": operation,
                 "native_sequence": sequence,
                 "operation_revision": revision,
@@ -283,7 +281,8 @@ def test_history_queries_pin_server_time_and_validate_identifiers_before_work():
 @pytest.mark.parametrize(
     "events,cursor,truncated",
     [
-        ([], 1, True),
+        ([], None, True),
+        ([record(2)], None, True),
         ([record(2), record(2)], 2, True),
         ([record(2)], 3, True),
         ([record(2)], 2, False),
@@ -303,6 +302,25 @@ def test_invalid_native_cursor_never_drives_a_debug_export_loop(events, cursor, 
         )
 
 
+@pytest.mark.parametrize(
+    "events,cursor",
+    [
+        # The page ended at the store's scan bound: short, or empty.
+        ([], 1),
+        ([record(5)], 3),
+        ([record(5)], 5),
+    ],
+)
+def test_a_page_the_scan_bound_ended_continues_at_its_cursor(events, cursor):
+    page = {
+        "schema_version": "page",
+        "events": events,
+        "next_before_sequence": cursor,
+        "truncated": True,
+    }
+    assert _history_page(page, "page") == page
+
+
 # --- volatile motion trace debug-export member -------------------------------
 
 from starlette.responses import JSONResponse
@@ -318,7 +336,7 @@ from manyforge_headless_api.service import (
 
 _MEMBER_OVERHEAD = len(',"volatile_motion_trace":') + VOLATILE_MOTION_TRACE_MARGIN_BYTES
 _TRACE = {
-    "schema_version": "manyforge.volatile_motion_trace.v2",
+    "schema_version": "manyforge.volatile_motion_trace.v3",
     "volatile": True,
     "coverage": {"truncated": False, "exported_bytes": 1},
     "goals": [{"goal_key": "g.1", "points": [{"sec": -1, "nanosec": 5}]}],
@@ -329,9 +347,11 @@ class _TraceExecution:
     def __init__(self, result):
         self.result = result
         self.allowances = []
+        self.cursors = []
 
-    def read_volatile_motion_trace(self, allowance_bytes):
+    def read_volatile_motion_trace(self, allowance_bytes, cursor=None):
         self.allowances.append(allowance_bytes)
+        self.cursors.append(cursor)
         if isinstance(self.result, Exception):
             raise self.result
         return deepcopy(self.result)
@@ -439,7 +459,7 @@ def _trace_client(response):
 
 def test_execution_client_reads_volatile_trace_with_attributed_allowance():
     ok = {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "ok": True,
         "command": "read_volatile_motion_trace",
         "trace": _TRACE,
@@ -448,7 +468,7 @@ def test_execution_client_reads_volatile_trace_with_attributed_allowance():
     assert client.read_volatile_motion_trace(4096) is _TRACE
     assert sent == [
         {
-            "api_version": "manyforge.execution_command.v5",
+            "api_version": "manyforge.execution_command.v6",
             "command": "read_volatile_motion_trace",
             "allowance_bytes": 4096,
         }
@@ -463,65 +483,42 @@ def test_execution_client_reads_volatile_trace_with_attributed_allowance():
         client.read_volatile_motion_trace(0)
 
 
-def _file_trace_client(tmp_path):
-    trace = deepcopy(_TRACE)
-    payload = rfc8785.dumps(trace)
-    digest = hashlib.sha256(payload).hexdigest()
-    path = tmp_path / f"trace-{digest}.json"
-    path.write_bytes(payload)
-    path.chmod(0o600)
-    metadata = {
-        "schema_version": "manyforge.motion_trace_file.v2",
-        "file": path.name,
-        "bytes": len(payload),
-        "sha256": f"sha256:{digest}",
-        "status": "complete",
-    }
-    client, sent = _trace_client({
-        "api_version": "manyforge.execution_command_response.v7",
+def test_execution_client_sends_the_trace_page_cursor_only_when_given():
+    ok = {
+        "api_version": "manyforge.execution_command_response.v8",
         "ok": True,
         "command": "read_volatile_motion_trace",
-        "trace_file": metadata,
-    })
-    return client, sent, trace, path
+        "trace": _TRACE,
+    }
+    client, sent = _trace_client(ok)
+    client.read_volatile_motion_trace(4096, "g.12")
+    client.read_volatile_motion_trace(4096)
+    assert [command.get("cursor") for command in sent] == ["g.12", None]
+    assert "cursor" not in sent[1]
 
 
-def test_debug_export_loads_opted_in_file_without_changing_historian(monkeypatch, tmp_path):
-    monkeypatch.setenv("MANYFORGE_MOTION_TRACE_DIR", str(tmp_path))
-    client, sent, trace, _path = _file_trace_client(tmp_path)
-    baseline = _baseline(monkeypatch)
-    service = _export_service(monkeypatch, client)
-    bundle = service.debug_export(HistorianQueryRequest())
-    assert bundle["volatile_motion_trace"] == {"available": True, "trace": trace}
-    assert _body(bundle).startswith(baseline[:-1] + b',"volatile_motion_trace":')
-    assert len(sent) == 1
-    assert sent[0]["allowance_bytes"] == VOLATILE_MOTION_TRACE_MAX_BYTES
-    # The normalized-trace-only route still performs no trace/file request.
-    without = service.debug_export(HistorianQueryRequest(), include_volatile_motion_trace=False)
-    assert _body(without) == baseline
-    assert len(sent) == 1
+def test_debug_export_reads_the_trace_page_at_the_route_cursor(monkeypatch):
+    execution = _TraceExecution(_TRACE)
+    service = _export_service(monkeypatch, execution)
+    service.debug_export(HistorianQueryRequest())
+    service.debug_export(HistorianQueryRequest(), trace_cursor="s.1500.1.880")
+    assert execution.cursors == [None, "s.1500.1.880"]
 
 
-@pytest.mark.parametrize("condition,reason", [
-    ("unconfigured", "motion_trace_file_invalid"),
-    ("missing", "motion_trace_file_unavailable"),
-    ("digest_changed", "motion_trace_file_invalid"),
-])
-def test_file_trace_failures_leave_export_available_with_explicit_reason(
-    monkeypatch, tmp_path, condition, reason
-):
-    monkeypatch.setenv("MANYFORGE_MOTION_TRACE_DIR", str(tmp_path))
-    client, _sent, _trace, path = _file_trace_client(tmp_path)
-    if condition == "unconfigured":
-        monkeypatch.delenv("MANYFORGE_MOTION_TRACE_DIR")
-    elif condition == "missing":
-        path.unlink()
-    else:
-        payload = path.read_bytes()
-        path.write_bytes(payload.replace(b"g.1", b"g.2", 1))
-    bundle = _export_service(monkeypatch, client).debug_export(HistorianQueryRequest())
-    assert bundle["schema_version"] == "manyforge.debug_export.v1"
-    assert bundle["volatile_motion_trace"] == {"available": False, "reason": reason}
+@pytest.mark.parametrize("cursor", ["g", "g.0", "g.12", "s", "s.1.2.3", "e", "e.1.0.2.3",
+                                    "e." + ".".join(["18446744073709551615"] * 4)])
+def test_debug_route_accepts_trace_cursors(cursor):
+    request = HistorianDebugRequest.model_validate({"trace_cursor": cursor})
+    assert request.trace_cursor == cursor
+    # The History query never carries the trace cursor.
+    assert "trace_cursor" not in request.history_query().model_dump()
+
+
+@pytest.mark.parametrize("cursor", ["", "x", "g.", "g.1.2", "s.1", "s.1.2", "e.1.2.3",
+                                    "g.-1", "g.1a", "G.1", "g.123456789012345678901"])
+def test_debug_route_refuses_malformed_trace_cursors(cursor):
+    with pytest.raises(ValidationError):
+        HistorianDebugRequest.model_validate({"trace_cursor": cursor})
 
 
 def _stop_row(sequence, kind, journal_payload):
@@ -564,3 +561,124 @@ def test_stop_latency_comes_from_the_stop_event_completion_row():
     # The Stop event id is a causal reference of each row.
     references = bundle["normalized_trace"]["records"][1]["causal_references"]
     assert references["stop_event_id"] == ["3"]
+
+
+def test_debug_export_keeps_why_a_stop_ran_differently_than_asked():
+    deviation = {
+        "executed_mode": None,
+        "failed_stages": [{
+            "error": {
+                "cause": {
+                    "code": "motion_interrupt_backend_stop_failed", "producer": "kernel",
+                    "reason": "soft_on_path_retimer_not_dispatchable",
+                },
+                "code": "motion_interrupt_backend_stop_failed",
+                "details": {"joint": "joint2", "limit": 10.0, "peak_value": 12.5},
+                "producer": "kernel",
+                "reason": "controlled_stop_planner_failed",
+            },
+            "stage_index": 0, "stage_kind": "nominal",
+        }],
+        "hard_stop_fallback_reason": None,
+        "hard_stop_level": None,
+        "refused_modes": [],
+    }
+    row = _stop_row(1, "stop_event_completed", {
+        "schema_version": "manyforge.stop_event.v1", "row": "completed",
+        "event_id": 3, "applied": "stop_all", "result": "stopped",
+        "accepted_at_ns": 1_000, "completed_at_ns": 251_000,
+        "covered": [{"operation_id": 4, "participant_ordinal": 1, "deviation": deviation}],
+    })
+    bundle = forensic_bundle(
+        {"events": [row], "truncated": False, "next_before_sequence": None},
+        program_run_id=None,
+        exported_at_ns=1,
+    )
+    exported = bundle["normalized_trace"]["records"][0]["attributes"]
+    assert exported["journal_payload"]["covered"][0]["deviation"] == deviation
+
+
+def test_debug_export_stops_after_eight_pages_empty_ones_counting(monkeypatch):
+    monkeypatch.setattr(service_module.time, "time_ns", lambda: 1_000)
+    service = HeadlessService(object(), object(), execution=None, application_start_id="3f9a0000000000a1")
+    asked = []
+
+    def export(query):
+        asked.append(query.before_sequence)
+        cursor = 1000 - len(asked)
+        return {
+            "schema_version": "manyforge.historian_export_page.v1",
+            "events": [],
+            "truncated": True,
+            "next_before_sequence": cursor,
+            "time_window": {"start_utc_ns": None, "end_utc_ns": None},
+        }
+
+    service.history_export = export
+    bundle = service.debug_export(HistorianQueryRequest(), include_volatile_motion_trace=False)
+    assert len(asked) == 8
+    assert bundle["coverage"]["truncated"] is True
+    assert bundle["coverage"]["next_before_sequence"] == 992
+
+
+def test_debug_export_follows_pages_the_scan_bound_ended_without_events(monkeypatch):
+    monkeypatch.setattr(service_module.time, "time_ns", lambda: 1_000)
+    service = HeadlessService(object(), object(), execution=None, application_start_id="3f9a0000000000a1")
+    window = {"start_utc_ns": None, "end_utc_ns": None}
+    pages = {
+        None: {"events": [], "truncated": True, "next_before_sequence": 900},
+        900: {"events": [], "truncated": True, "next_before_sequence": 400},
+        400: {"events": [record(300)], "truncated": True, "next_before_sequence": 300},
+        300: {"events": [record(100)], "truncated": False, "next_before_sequence": None},
+    }
+    asked = []
+
+    def export(query):
+        asked.append(query.before_sequence)
+        return {
+            "schema_version": "manyforge.historian_export_page.v1",
+            **pages[query.before_sequence],
+            "time_window": window,
+        }
+
+    service.history_export = export
+    bundle = service.debug_export(HistorianQueryRequest(), include_volatile_motion_trace=False)
+    assert asked == [None, 900, 400, 300]
+    assert bundle["coverage"]["truncated"] is False
+
+    # A cursor that does not go below the one before it ends the export.
+    stuck = {
+        None: {"events": [], "truncated": True, "next_before_sequence": 900},
+        900: {"events": [], "truncated": True, "next_before_sequence": 900},
+    }
+    pages = stuck
+    with pytest.raises(HeadlessApiError):
+        service.debug_export(HistorianQueryRequest(), include_volatile_motion_trace=False)
+
+
+def test_every_debug_export_is_recorded_with_its_typed_filters(monkeypatch):
+    # OD-598 (5): the debug export (and the MCP tool built on it) is a
+    # History export, recorded once as `history_exported`.
+    monkeypatch.setattr(service_module.time, "time_ns", lambda: 1_000)
+    recorded = []
+
+    class _Core:
+        def record_history_export(self, record):
+            recorded.append(record)
+            return {"recorded": True}
+
+    service = HeadlessService(_Core(), object(), execution=None, application_start_id="3f9a0000000000a1")
+    service.history_export = lambda _query: {
+        "schema_version": "manyforge.historian_export_page.v1",
+        "events": [record(1)],
+        "truncated": False,
+        "next_before_sequence": None,
+        "time_window": {"start_utc_ns": None, "end_utc_ns": None},
+    }
+    service.debug_export(
+        HistorianQueryRequest(components=["manyforge.headless"], start_utc_ns=9_007_199_254_740_993,
+                              before_sequence=5),
+        include_volatile_motion_trace=False,
+    )
+    assert recorded == [{"filters": {"start_utc_ns": "9007199254740993",
+                                     "components": ["manyforge.headless"]}}]

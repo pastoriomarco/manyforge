@@ -94,6 +94,27 @@ def test_streamed_source_answers_identity_and_pages_from_its_buffer() -> None:
     assert source.events(3, limit=2)["events"] == []
 
 
+def test_streamed_source_hands_over_the_last_rows_before_the_disconnect() -> None:
+    # The host's last rows and the end of its stream arrive together.
+    subscription = _Subscription()
+    source = StreamedExecutionEvents(subscription, _APPLICATION_START_ID)
+    subscription.push(_host_snapshot())
+    for sequence in (1, 2, 3):
+        subscription.push(_host_row(sequence))
+    subscription.push({"type": "disconnected", "code": "execution_owner_unavailable"})
+    assert source.identity()["ok"] is True
+    first = source.events(0, limit=2)
+    assert [event["sequence"] for event in first["events"]] == [1, 2] and first["has_more"]
+    last = source.events(2, limit=2)
+    assert [event["sequence"] for event in last["events"]] == [3] and not last["has_more"]
+    # Every row was consumed: now the source is unavailable.
+    with pytest.raises(HeadlessApiError) as error:
+        source.events(3, limit=2)
+    assert error.value.code == "execution_owner_unavailable"
+    with pytest.raises(HeadlessApiError):
+        source.identity()
+
+
 def test_streamed_source_buffer_is_bounded_and_loses_nothing() -> None:
     # A full buffer takes no more messages: they stay in the core
     # subscription (which resumes on its own connection when it fills).
@@ -187,6 +208,13 @@ def test_event_pump_ingests_rows_and_progress_from_the_subscription_only() -> No
         deadline = time.monotonic() + 3.0
         while (len(core.ingested) < 2 or not samples) and time.monotonic() < deadline:
             time.sleep(0.01)
+        subscription = execution.__dict__["_followed_subscriptions"][0]
+        assert subscription.committed == 0
+        # The writer catches up while the stream stays idle.
+        core.committed = 1
+        while subscription.committed != 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert subscription.committed == 1
     finally:
         pump.shutdown()
     assert pump.last_error is None
@@ -195,3 +223,39 @@ def test_event_pump_ingests_rows_and_progress_from_the_subscription_only() -> No
     assert core.completed_calls[-1]["through_source_sequence"] == 2
     assert samples and samples[-1] == rows
     assert execution.subscriptions == [0]
+
+
+def test_event_pump_ingests_the_last_rows_of_a_host_that_ended() -> None:
+    """The Manager's stop waits for these rows in History: the host sealed
+    its journal and exited, so no later connection sends them again."""
+
+    subscription = _Subscription()
+
+    class _EndedHost:
+        def subscribe(self) -> _Subscription:
+            return subscription
+
+        def start(self, _after_cursor: int) -> None:
+            # The whole stream is delivered before the pump's first read.
+            subscription.push(_host_snapshot())
+            for sequence in (1, 2, 3):
+                subscription.push(_host_row(sequence))
+            subscription.push(
+                {"type": "disconnected", "code": "execution_owner_unavailable"})
+
+        def close(self) -> None:
+            subscription.close()
+
+    core = _RecordingCore()
+    pump = ExecutionEventPump(  # type: ignore[arg-type]
+        core, _EndedHost(), application_start_id=_APPLICATION_START_ID,
+        poll_seconds=0.01, page_limit=2,
+    )
+    pump.start()
+    try:
+        # The end of the stream is still reported, after its last row.
+        assert core.unknown.wait(timeout=3.0)
+        assert [row["source_sequence"] for row in core.ingested] == [1, 2, 3]
+        assert "execution event stream is not connected" in (pump.last_error or "")
+    finally:
+        pump.shutdown()

@@ -5,6 +5,11 @@
 // turn), with the changed reference test
 // test_program_run_owner.py::test_tick_host_does_not_let_one_slow_run_starve_another_run
 // (D19/E3: no worker pool; a tick never blocks).
+//
+// OD-470 (aw) B1: a woken run is stepped until it is quiescent (rounds of
+// one node step per ready branch, D37 within the run) before the next run;
+// D19's one tick per turn is gone. The tests of fairness between runs are
+// changed accordingly (named B1).
 
 #include "engine_test_support.hpp"
 
@@ -62,11 +67,14 @@ TEST(Turns, ALongInstantChainDoesNotDelayASiblingsFirstRequest) {
   ::manyforge::program_engine::Run &run = engine.Open(
       1, Parallel("p", "all",
                   {Sequence("x", Chain("x", 50)), Sequence("y", {Leaf("m")})}));
-  ASSERT_TRUE(engine.loop.Turn());  // Tick 1: the Parallel is entered.
-  ASSERT_TRUE(engine.loop.Turn());  // Tick 2: one step of each branch.
+  // B1: one turn runs the run until it waits; round 2 gave each branch one
+  // step, so m's request left before x2 was entered.
+  ASSERT_TRUE(engine.loop.Turn());
   ASSERT_EQ(engine.host.sent.size(), 1U);
-  EXPECT_EQ(engine.journal, (Journal{"enter:x1", "enter:m"}));
-  engine.Settle();
+  ASSERT_GE(engine.journal.size(), 3U);
+  EXPECT_EQ(engine.journal[0], "enter:x1");
+  EXPECT_EQ(engine.journal[1], "enter:m");
+  EXPECT_EQ(engine.journal[2], "enter:x2");
   engine.Answer(1);
   engine.Settle();
   EXPECT_EQ(run.tree_end(), TreeEnd::kSucceeded);
@@ -90,13 +98,14 @@ TEST(Turns, TheSameEventsGiveTheSameInterleaving) {
   EXPECT_FALSE(first.empty());
 }
 
-TEST(Fairness, WokenRunsAreServedInWakeOrderOneTickPerTurn) {
+// B1: in wake order, each until it is quiescent (was: one tick per turn).
+TEST(Fairness, WokenRunsAreServedInWakeOrderEachUntilQuiescent_B1) {
   Engine engine;
   ::manyforge::program_engine::Run &a = engine.Open(1, Sequence("s", Chain("a", 3)));
   ::manyforge::program_engine::Run &b = engine.Open(2, Sequence("s", Chain("b", 3)));
   engine.Settle();
-  EXPECT_EQ(engine.journal, (Journal{"enter:a1", "enter:b1", "enter:a2",
-                                     "enter:b2", "enter:a3", "enter:b3"}));
+  EXPECT_EQ(engine.journal, (Journal{"enter:a1", "enter:a2", "enter:a3",
+                                     "enter:b1", "enter:b2", "enter:b3"}));
   EXPECT_EQ(a.tree_end(), TreeEnd::kSucceeded);
   EXPECT_EQ(b.tree_end(), TreeEnd::kSucceeded);
 }
@@ -116,22 +125,19 @@ TEST(Fairness, TheRunWokenFirstIsTickedFirst) {
 }
 
 // test_tick_host_does_not_let_one_slow_run_starve_another_run (changed by
-// D19/E3): a run with a long chain gets one tick per turn, so a short run
-// woken after it finishes long before it.
-TEST(Fairness, ALongRunDoesNotStarveAnotherRun) {
+// D19/E3, then by B1): a run's chain of instant nodes completes before the
+// next run is stepped; the bound is the Program's work up to its next wait
+// (LateSeries measures it as wake-to-quiescence).
+TEST(Fairness, ARunsInstantChainCompletesBeforeTheNextRunIsStepped_B1) {
   Engine engine;
   ::manyforge::program_engine::Run &first = engine.Open(1, Sequence("s", Chain("long", 1000)));
   ::manyforge::program_engine::Run &second = engine.Open(2, Sequence("s", Chain("short", 2)));
-  // Turns: long1, short1, long2, short2.
-  for (int turn = 0; turn < 4; ++turn)
-    ASSERT_TRUE(engine.loop.Turn());
-  EXPECT_EQ(second.tree_end(), TreeEnd::kSucceeded);
-  EXPECT_FALSE(first.tree_end().has_value());
-  EXPECT_EQ(std::count(engine.journal.begin(), engine.journal.end(),
-                       std::string("enter:long2")),
-            1);
-  engine.Settle();
+  ASSERT_TRUE(engine.loop.Turn());
   EXPECT_EQ(first.tree_end(), TreeEnd::kSucceeded);
+  EXPECT_EQ(second.tree_end(), TreeEnd::kSucceeded);
+  EXPECT_LT(std::find(engine.journal.begin(), engine.journal.end(), "enter:long1000"),
+            std::find(engine.journal.begin(), engine.journal.end(), "enter:short1"));
+  EXPECT_FALSE(engine.loop.Turn());
 }
 
 }  // namespace

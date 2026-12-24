@@ -83,23 +83,8 @@ namespace {
 
 [[nodiscard]] core::StopContainmentCommandKind parse_command_kind(
     std::string_view token) {
-  if (token == "controller_goal_cancel") {
-    return core::StopContainmentCommandKind::kControllerGoalCancel;
-  }
-  if (token == "motion_controlled_stop") {
-    return core::StopContainmentCommandKind::kMotionControlledStop;
-  }
-  if (token == "capability_command_cancel") {
-    return core::StopContainmentCommandKind::kCapabilityCommandCancel;
-  }
-  if (token == "safe_output_command") {
-    return core::StopContainmentCommandKind::kSafeOutputCommand;
-  }
-  if (token == "logical_cancel") {
-    return core::StopContainmentCommandKind::kLogicalCancel;
-  }
-  if (token == "registered") {
-    return core::StopContainmentCommandKind::kRegistered;
+  if (const auto kind = core::parse_stop_containment_command_kind(token)) {
+    return *kind;
   }
   fail("unknown containment command kind");
 }

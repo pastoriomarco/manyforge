@@ -21,8 +21,7 @@ namespace manyforge::scene::logical_scene_owner_detail {
 [[nodiscard]] core::CellAdmissionClaimIntentDTO AuthoredSceneClaimIntent(
     const SceneTransactionRequestDTO &request) {
   if (!request.expected_admission_generation.has_value()) {
-    throw LogicalSceneOwnerConflictError(
-        "authored scene mutation lacks its admission generation");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_authored_scene_mutation_lacks_its_admission_generation);;
   }
   core::CellAdmissionClaimIntentDTO intent{
       core::CellAdmissionClaimKindDTO::kAuthoredScene,
@@ -36,8 +35,7 @@ namespace manyforge::scene::logical_scene_owner_detail {
       request.program_node_evidence,
   };
   if (!core::ValidateCellAdmissionClaimIntent(intent).ok()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "authored scene mutation formed an invalid admission intent");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_authored_scene_mutation_formed_an_invalid_admission_intent);;
   }
   return intent;
 }
@@ -94,8 +92,7 @@ void SettleAuthoredSceneClaimIfHeld(
   if (receipt.value().status !=
           core::CellAdmissionRecoveryReceiptStatusDTO::kHeldExact ||
       !receipt.value().matched_claim.has_value()) {
-    throw LogicalSceneOwnerConflictError(
-        "authored scene recovery claim is conflicting");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_authored_scene_recovery_claim_is_conflicting);;
   }
   ReleaseAuthoredSceneClaim(
       admission, *receipt.value().matched_claim, request_digest,
@@ -139,8 +136,7 @@ core::Result<void>
 LogicalSceneOwner::ReconcileAuthoredSceneAdmissionClaims() {
   if (impl_->cell_admission_ == nullptr) {
     return core::Result<void>::Err(
-        {"kernel_owner_unavailable",
-         "authored scene admission owner is not configured", {}});
+        core::MakeError("kernel_owner_unavailable"));
   }
   try {
     // The settlements are copied under the lock and made without it: no
@@ -152,17 +148,16 @@ LogicalSceneOwner::ReconcileAuthoredSceneAdmissionClaims() {
     SettleRecoveredAuthoredSceneClaims(claims, *impl_->cell_admission_);
     return core::Result<void>::Ok();
   } catch (const CellAdmissionTemporarilyUnavailable &error) {
+    return core::Result<void>::Err(error.error());
+  } catch (const core::TypedError &error) {
     return core::Result<void>::Err(
-        {"kernel_owner_unavailable", error.what(), {}});
+        SceneErrorCausedBy("authored_scene_admission_reconciliation_failed", error));
   } catch (const std::exception &error) {
-    return core::Result<void>::Err(
-        {"authored_scene_admission_reconciliation_failed", error.what(), {}});
+    return core::Result<void>::Err(core::CauseOf(
+        error, "authored_scene_admission_reconciliation_failed", "scene"));
   } catch (...) {
     return core::Result<void>::Err(
-        {"authored_scene_admission_reconciliation_failed",
-         "authored scene admission reconciliation raised a non-standard "
-         "exception",
-         {}});
+        core::MakeError("authored_scene_admission_reconciliation_failed"));
   }
 }
 

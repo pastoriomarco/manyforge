@@ -1,3 +1,5 @@
+import { parseTypedError } from '../api/parsers/components';
+import type { TypedError } from '../types/components';
 /** The server hashes the exact authoring body using RFC 8785 canonical JSON. */
 export function canonical(value: unknown): string {
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
@@ -16,11 +18,34 @@ export interface ReferenceIssue {
   payload: Record<string, unknown>;
 }
 
+/** The notice events of a reference validation (catalog `event` rows, never errors). */
+const NOTICE_EVENTS = ['loop_without_wait', 'element_commanded_by_two_branches'] as const;
+
+export interface ReferenceNotice {
+  code: (typeof NOTICE_EVENTS)[number];
+  location: ReferenceIssue['location'];
+}
+
+function isNoticeEvent(value: unknown): value is ReferenceNotice['code'] {
+  return (NOTICE_EVENTS as readonly unknown[]).includes(value);
+}
+
+export interface ReferenceValidationResult {
+  issues: ReferenceIssue[];
+  total: number;
+  truncated: boolean;
+  notices: ReferenceNotice[];
+  noticesTotal: number;
+  selectorFacts: ReferenceSelectorFacts;
+}
+
 export interface CandidateTarget { component_id: string; command_target_id: string }
 export interface CandidateTcpEntry { target: CandidateTarget; frame: { component_id: string; frame_id: string } }
 export interface CandidateStopRoute { capability_id: string; control_binding_id: string; control_binding_revision: string; control_route_id: string;
-  available: boolean; reason: { code: string; message: string; details: Record<string, string> } | null;
-  stages: { stage_id: string; stage_kind: string; command_kind: string; stop_action_class: string }[] }
+  available: boolean; reason: TypedError | null;
+  /** `entry`: the I/O-rule Stop response accepts the stage as the entry (the
+   * Core's rule, published per stage); the first stage's is the default's. */
+  stages: { stage_id: string; stage_kind: string; command_kind: string; stop_action_class: string; entry: boolean }[] }
 export interface ReferenceSelectorFacts {
   components: { component_id: string }[];
   targets: { target: CandidateTarget; capabilities: { capability_id: string; available: boolean; reason: string | null }[]; source_joint_names: string[];
@@ -36,7 +61,7 @@ export interface ReferenceSelectorFacts {
   rules: { rule_id: string; scope: string | { execution_groups: string[] }; on_trip: 'stop' | 'notify'; active_at_start: boolean; condition: Record<string, unknown> }[];
 }
 
-export function referenceResult(value: unknown, generation: Record<string, unknown>): { issues: ReferenceIssue[]; total: number; truncated: boolean; selectorFacts: ReferenceSelectorFacts } {
+export function referenceResult(value: unknown, generation: Record<string, unknown>): ReferenceValidationResult {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid reference validation');
   const row = value as Record<string, unknown>;
   const reference = row.reference_validation;
@@ -46,8 +71,10 @@ export function referenceResult(value: unknown, generation: Record<string, unkno
   if (!actual || typeof actual !== 'object' || Array.isArray(actual)
     || Object.keys(generation).some((key) => (actual as Record<string, unknown>)[key] !== generation[key])
     || Object.keys(actual).length !== Object.keys(generation).length
-    || result.schema_version !== 'manyforge.program_reference_validation_response.v2'
+    || result.schema_version !== 'manyforge.program_reference_validation_response.v3'
     || !Array.isArray(result.diagnostics) || !Number.isSafeInteger(result.total_count)
+    || !Array.isArray(result.notices) || !Number.isSafeInteger(result.notices_total_count)
+    || (result.notices_total_count as number) < result.notices.length
     || (result.total_count as number) < result.diagnostics.length || typeof result.truncated !== 'boolean'
     || result.truncated !== ((result.total_count as number) > result.diagnostics.length)) throw new Error('Reference validation capture differs');
   const issues = result.diagnostics.map((raw): ReferenceIssue => {
@@ -62,7 +89,22 @@ export function referenceResult(value: unknown, generation: Record<string, unkno
       node_instance_id: (loc.node_instance_id as string | null | undefined) ?? null,
       parameter: (loc.parameter as string | null | undefined) ?? null }, payload: item.payload as Record<string, unknown> };
   });
-  return { issues, total: result.total_count as number, truncated: result.truncated, selectorFacts: selectorFacts(result.selector_facts) };
+  const notices = result.notices.map((raw): ReferenceNotice => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid reference notice');
+    const item = raw as Record<string, unknown>;
+    const loc = item.location as Record<string, unknown> | null;
+    if (Object.keys(item).length !== 2
+      || !isNoticeEvent(item.code)
+      || !loc || typeof loc !== 'object' || Array.isArray(loc) || Object.keys(loc).length !== 4
+      || loc.document !== 'program' || typeof loc.path !== 'string'
+      || (loc.path !== '' && !loc.path.startsWith('/'))
+      || !(loc.node_instance_id === null || typeof loc.node_instance_id === 'string')
+      || !(loc.parameter === null || typeof loc.parameter === 'string')) throw new Error('Invalid reference notice');
+    return { code: item.code, location: { document: 'program', path: loc.path,
+      node_instance_id: loc.node_instance_id, parameter: loc.parameter } };
+  });
+  return { issues, total: result.total_count as number, truncated: result.truncated, notices,
+    noticesTotal: result.notices_total_count as number, selectorFacts: selectorFacts(result.selector_facts) };
 }
 
 function selectorFacts(value: unknown): ReferenceSelectorFacts {
@@ -109,15 +151,14 @@ function selectorFacts(value: unknown): ReferenceSelectorFacts {
         if (typeof route.available !== 'boolean') throw new Error('Invalid Stop route availability');
         let reason: CandidateStopRoute['reason'] = null;
         if (route.reason !== null) {
-          const refusal = object(route.reason, ['code', 'message', 'details']);
-          if (!refusal.details || typeof refusal.details !== 'object' || Array.isArray(refusal.details)
-            || Object.values(refusal.details).some((value) => typeof value !== 'string')) throw new Error('Invalid Stop route refusal');
-          reason = { code: text(refusal.code), message: text(refusal.message), details: refusal.details as Record<string, string> };
+          reason = parseTypedError(route.reason, 'stop_routes.reason');
         }
         return { capability_id: text(route.capability_id), control_binding_id: text(route.control_binding_id), control_binding_revision: text(route.control_binding_revision),
           control_route_id: text(route.control_route_id), available: route.available, reason, stages: list(route.stages, (item3) => {
-            const stage = object(item3, ['stage_id', 'stage_kind', 'command_kind', 'stop_action_class']);
-            return { stage_id: text(stage.stage_id), stage_kind: text(stage.stage_kind), command_kind: text(stage.command_kind), stop_action_class: text(stage.stop_action_class) };
+            const stage = object(item3, ['stage_id', 'stage_kind', 'command_kind', 'stop_action_class', 'entry']);
+            if (typeof stage.entry !== 'boolean') throw new Error('Invalid Stop stage entry');
+            return { stage_id: text(stage.stage_id), stage_kind: text(stage.stage_kind), command_kind: text(stage.command_kind),
+              stop_action_class: text(stage.stop_action_class), entry: stage.entry };
           }) };
       }),
       capabilities: list(row.capabilities, (item2) => {

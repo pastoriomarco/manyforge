@@ -14,11 +14,16 @@ from typing import Final, Sequence
 POINTCLOUD_OBSERVATION_MAGIC: Final = b"MFOB"
 POINTCLOUD_OBSERVATION_VERSION: Final = 1
 POINTCLOUD_PROTOCOL_ID: Final = "manyforge.pointcloud_observation.v1"
-POINTCLOUD_STATUS_SCHEMA: Final = "manyforge.viewer_pointcloud_status.v3"
+POINTCLOUD_STATUS_SCHEMA: Final = "manyforge.viewer_pointcloud_status.v4"
 POINTCLOUD_RECEIPT_SCHEMA: Final = "manyforge.pointcloud_observation_receipt.v1"
 # The one point-cloud sender the Composer accepts unless
 # MANYFORGE_POINTCLOUD_OWNER_ID names another (the same setting on both sides).
 POINTCLOUD_DEFAULT_OWNER_ID: Final = "manyforge.pointcloud"
+# The one occupancy-map sender (voxel packets, below) the Composer accepts
+# unless MANYFORGE_OCCUPANCY_OWNER_ID names another (the same setting on both
+# sides). Its packets travel the same ingress and browser socket as point
+# clouds, under their own owner id and stream.
+OCCUPANCY_DEFAULT_OWNER_ID: Final = "manyforge.occupancy_map"
 POINTCLOUD_MAX_POINTS: Final = 200_000
 POINTCLOUD_MAX_PACKET_BYTES: Final = 3_002_048
 POINTCLOUD_MEDIA_TYPE: Final = (
@@ -27,6 +32,14 @@ POINTCLOUD_MEDIA_TYPE: Final = (
 
 _FLAG_COLORS: Final = 1 << 0
 _FLAG_CLEAR: Final = 1 << 1
+# Occupancy-map packet: the payload starts with a 16-byte voxel prefix (below),
+# then one XYZ float32 triple per occupied voxel centre, in the cell frame.
+# A map with no occupied voxel is a valid packet (count 0); the CLEAR flag is
+# not used with it (the map's "cleared" state is an empty voxel packet).
+_FLAG_VOXELS: Final = 1 << 2
+_VOXEL_PREFIX: Final = struct.Struct("<fIQ")  # resolution_m, reserved 0, map_revision
+POINTCLOUD_VOXEL_PREFIX_BYTES: Final = _VOXEL_PREFIX.size
+OCCUPANCY_MAX_RESOLUTION_M: Final = 10.0
 _HEADER: Final = struct.Struct("<4sBBHHHHHQQQII")
 _IDENTITY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
 _U64_MAX: Final = (1 << 64) - 1
@@ -47,6 +60,10 @@ class PointCloudObservation:
     clear: bool
     positions_f32le: memoryview
     colors_rgb8: memoryview | None
+    # Set only on an occupancy-map packet: the edge length of every voxel and
+    # the map's own revision (it changes whenever the map changes).
+    voxel_size_m: float | None = None
+    map_revision: int | None = None
 
 
 def _u64(value: object, label: str) -> int:
@@ -93,6 +110,7 @@ def _header_and_payload(
     positions_f32le: bytes,
     colors_rgb8: bytes | None,
     clear: bool,
+    voxel_prefix: bytes | None = None,
 ) -> bytes:
     if type(point_count) is not int or point_count < 0:
         raise ValueError("point_count must be a non-negative integer")
@@ -102,7 +120,15 @@ def _header_and_payload(
         raise ValueError("positions_f32le must be immutable bytes")
     if colors_rgb8 is not None and type(colors_rgb8) is not bytes:
         raise ValueError("colors_rgb8 must be immutable bytes")
-    if clear:
+    if voxel_prefix is not None:
+        if clear or colors_rgb8 is not None:
+            raise ValueError("an occupancy-map packet has no clear flag and no colors")
+        if len(positions_f32le) != point_count * 12:
+            raise ValueError("position payload shape is inconsistent")
+        for (coordinate,) in struct.iter_unpack("<f", positions_f32le):
+            if not math.isfinite(coordinate):
+                raise ValueError("position payload contains a non-finite coordinate")
+    elif clear:
         if point_count != 0 or positions_f32le or colors_rgb8 is not None:
             raise ValueError("clear observation cannot carry point data")
     else:
@@ -118,9 +144,11 @@ def _header_and_payload(
 
     identity, lengths = _identity_block(owner_id, owner_epoch, cell_id)
     header_bytes = _HEADER.size + len(identity)
-    payload = positions_f32le + (colors_rgb8 or b"")
-    flags = (_FLAG_CLEAR if clear else 0) | (
-        _FLAG_COLORS if colors_rgb8 is not None else 0
+    payload = (voxel_prefix or b"") + positions_f32le + (colors_rgb8 or b"")
+    flags = (
+        (_FLAG_CLEAR if clear else 0)
+        | (_FLAG_COLORS if colors_rgb8 is not None else 0)
+        | (_FLAG_VOXELS if voxel_prefix is not None else 0)
     )
     packet = _HEADER.pack(
         POINTCLOUD_OBSERVATION_MAGIC,
@@ -225,6 +253,65 @@ def encode_pointcloud_clear(
     )
 
 
+def encode_occupancy_voxels(
+    *,
+    owner_id: str,
+    owner_epoch: str,
+    cell_id: str,
+    stream_generation: int,
+    sequence: int,
+    timestamp_ns: int,
+    centres: Sequence[Sequence[float]],
+    resolution_m: float,
+    map_revision: int,
+    max_voxels: int = POINTCLOUD_MAX_POINTS,
+) -> bytes:
+    """Encode the occupied voxel centres of one occupancy-map revision.
+
+    `centres` are finite XYZ in the cell frame; every voxel is a cube of edge
+    `resolution_m`. An empty map is encoded with no centre.
+    """
+    if type(max_voxels) is not int or max_voxels < 1 or max_voxels > POINTCLOUD_MAX_POINTS:
+        raise ValueError("max_voxels is outside the protocol range")
+    if type(resolution_m) not in (int, float) or not (
+        0.0 < float(resolution_m) <= OCCUPANCY_MAX_RESOLUTION_M
+    ):
+        raise ValueError("resolution_m must be in (0, 10] metres")
+    count = len(centres)
+    if count > max_voxels:
+        raise ValueError(f"occupancy map has {count} voxels; limit is {max_voxels}")
+    positions = array("f")
+    for index, centre in enumerate(centres):
+        try:
+            if len(centre) != 3:
+                raise ValueError
+            xyz = (float(centre[0]), float(centre[1]), float(centre[2]))
+        except (IndexError, TypeError, ValueError) as error:
+            raise ValueError(f"voxel {index} is not an xyz triple") from error
+        if not all(math.isfinite(value) for value in xyz):
+            raise ValueError(f"voxel {index} is not finite")
+        positions.extend(xyz)
+    if positions.itemsize != 4:
+        raise RuntimeError("platform float array is not IEEE-754 float32")
+    if os.sys.byteorder != "little":
+        positions.byteswap()
+    return _header_and_payload(
+        owner_id=owner_id,
+        owner_epoch=owner_epoch,
+        cell_id=cell_id,
+        stream_generation=stream_generation,
+        sequence=sequence,
+        timestamp_ns=timestamp_ns,
+        point_count=count,
+        positions_f32le=positions.tobytes(),
+        colors_rgb8=None,
+        clear=False,
+        voxel_prefix=_VOXEL_PREFIX.pack(
+            float(resolution_m), 0, _u64(map_revision, "map_revision")
+        ),
+    )
+
+
 def decode_pointcloud_observation(packet: bytes) -> PointCloudObservation:
     """Strictly validate one MFOB packet and return no-copy payload views."""
     if type(packet) is not bytes:
@@ -250,7 +337,7 @@ def decode_pointcloud_observation(packet: bytes) -> PointCloudObservation:
     ) = _HEADER.unpack_from(packet)
     if magic != POINTCLOUD_OBSERVATION_MAGIC or version != POINTCLOUD_OBSERVATION_VERSION:
         raise ValueError("unsupported point-cloud observation protocol")
-    if flags & ~(_FLAG_COLORS | _FLAG_CLEAR):
+    if flags & ~(_FLAG_COLORS | _FLAG_CLEAR | _FLAG_VOXELS):
         raise ValueError("unsupported point-cloud observation flags")
     lengths = (owner_id_bytes, owner_epoch_bytes, cell_id_bytes, frame_id_bytes)
     if any(length == 0 for length in lengths):
@@ -281,16 +368,32 @@ def decode_pointcloud_observation(packet: bytes) -> PointCloudObservation:
         raise ValueError("point_count exceeds the protocol limit")
     has_colors = bool(flags & _FLAG_COLORS)
     clear = bool(flags & _FLAG_CLEAR)
+    voxels = bool(flags & _FLAG_VOXELS)
     expected_payload = point_count * (15 if has_colors else 12)
-    if clear:
+    if voxels:
+        if clear or has_colors:
+            raise ValueError("occupancy-map packet carries clear or color flags")
+        if payload_bytes != POINTCLOUD_VOXEL_PREFIX_BYTES + point_count * 12:
+            raise ValueError("point-cloud observation payload shape is inconsistent")
+    elif clear:
         if point_count != 0 or payload_bytes != 0 or has_colors:
             raise ValueError("clear observation carries point data")
     elif point_count == 0 or payload_bytes != expected_payload:
         raise ValueError("point-cloud observation payload shape is inconsistent")
     if len(packet) != header_bytes + payload_bytes:
         raise ValueError("point-cloud observation packet length is inconsistent")
-    positions_end = header_bytes + point_count * 12
-    positions = memoryview(packet)[header_bytes:positions_end]
+    voxel_size_m: float | None = None
+    map_revision: int | None = None
+    positions_start = header_bytes
+    if voxels:
+        voxel_size_m, reserved, map_revision = _VOXEL_PREFIX.unpack_from(
+            packet, header_bytes
+        )
+        if reserved != 0 or not (0.0 < voxel_size_m <= OCCUPANCY_MAX_RESOLUTION_M):
+            raise ValueError("occupancy-map voxel prefix is invalid")
+        positions_start += POINTCLOUD_VOXEL_PREFIX_BYTES
+    positions_end = positions_start + point_count * 12
+    positions = memoryview(packet)[positions_start:positions_end]
     for (coordinate,) in struct.iter_unpack("<f", positions):
         if not math.isfinite(coordinate):
             raise ValueError("position payload contains a non-finite coordinate")
@@ -307,10 +410,14 @@ def decode_pointcloud_observation(packet: bytes) -> PointCloudObservation:
         clear=clear,
         positions_f32le=positions,
         colors_rgb8=colors,
+        voxel_size_m=voxel_size_m,
+        map_revision=map_revision,
     )
 
 
 __all__ = [
+    "OCCUPANCY_DEFAULT_OWNER_ID",
+    "OCCUPANCY_MAX_RESOLUTION_M",
     "POINTCLOUD_DEFAULT_OWNER_ID",
     "POINTCLOUD_MAX_PACKET_BYTES",
     "POINTCLOUD_MAX_POINTS",
@@ -320,8 +427,10 @@ __all__ = [
     "POINTCLOUD_PROTOCOL_ID",
     "POINTCLOUD_RECEIPT_SCHEMA",
     "POINTCLOUD_STATUS_SCHEMA",
+    "POINTCLOUD_VOXEL_PREFIX_BYTES",
     "PointCloudObservation",
     "decode_pointcloud_observation",
+    "encode_occupancy_voxels",
     "encode_pointcloud_clear",
     "encode_pointcloud_observation",
 ]

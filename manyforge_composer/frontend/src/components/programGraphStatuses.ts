@@ -1,64 +1,77 @@
 import type { NodePresentationStatus } from '../store/composerStore';
 import type { CollapsedProgramItem } from '../utils/programCollapse';
+import type { ProgramRunStatus } from '../types/api';
+import { IO_OUTPUT_WRITE_DETAIL_TEXT } from '../types/components';
+import { sameLookAheadIndicators, type ProgramLookAheadIndicators } from './programLookAhead';
 
 type Statuses = Record<string, NodePresentationStatus>;
+type LookAhead = ReadonlyMap<string, ProgramLookAheadIndicators>;
+type WriteDetails = ProgramRunStatus['nodeIoWriteDetails'];
 type NodeWithPresentation = {
   id: string;
-  data: { presentation: { status: NodePresentationStatus; collapsedItems?: CollapsedProgramItem[] | null } };
+  data: { presentation: {
+    status: NodePresentationStatus;
+    lookAhead?: ProgramLookAheadIndicators;
+    ioWriteDetail?: string;
+    collapsedItems?: CollapsedProgramItem[] | null;
+  } };
 };
 type EdgeWithStatus = {
   target: string;
   data?: { targetStatus: NodePresentationStatus };
 };
 
-function itemStatuses(items: CollapsedProgramItem[], statuses: Statuses, result: NodePresentationStatus[]) {
-  for (const item of items) {
-    result.push(statuses[item.id] ?? 'idle');
-    itemStatuses(item.children, statuses, result);
-  }
+function writeDetailText(details: WriteDetails | undefined, id: string, status: NodePresentationStatus): string | undefined {
+  if (status !== 'success' || details === undefined || !Object.hasOwn(details, id)) return undefined;
+  return details[id].map((detail) => IO_OUTPUT_WRITE_DETAIL_TEXT[detail]).join(' ');
 }
 
-function applyItemStatuses(items: CollapsedProgramItem[], statuses: Statuses): CollapsedProgramItem[] {
-  return items.map((item) => ({
-    ...item,
-    status: statuses[item.id] ?? 'idle',
-    children: applyItemStatuses(item.children, statuses),
-  }));
-}
-
-// Each projector belongs to one stable graph. Its cache only reuses objects
-// whose complete displayed status values match the current input.
-export function projectNodeStatuses<T extends NodeWithPresentation>(base: T[]): (statuses: Statuses) => T[] {
-  let previous: T[] = base;
-  let previousStatuses = base.map((node) => {
-    const values: NodePresentationStatus[] = ['idle'];
-    itemStatuses(node.data.presentation.collapsedItems ?? [], {}, values);
-    return values;
+// Items keep their identity unless their own status or a descendant's
+// changed, so a collapsed list re-renders only the rows on the changed path.
+function applyItemStatuses(
+  items: CollapsedProgramItem[], statuses: Statuses, ahead: LookAhead | undefined, writeDetails: WriteDetails | undefined,
+): CollapsedProgramItem[] {
+  let changed = false;
+  const next = items.map((item) => {
+    const status = statuses[item.id] ?? 'idle';
+    const children = applyItemStatuses(item.children, statuses, ahead, writeDetails);
+    const lookAhead = ahead?.get(item.id);
+    const ioWriteDetail = writeDetailText(writeDetails, item.id, status);
+    if (status === item.status && children === item.children && item.ioWriteDetail === ioWriteDetail
+      && sameLookAheadIndicators(item.lookAhead, lookAhead)) return item;
+    changed = true;
+    return { ...item, status, lookAhead, ioWriteDetail, children };
   });
-  return (statuses) => {
+  return changed ? next : items;
+}
+
+// Each projector belongs to one stable graph. It reuses every node (and every
+// collapsed item) whose displayed status values match the current input.
+export function projectNodeStatuses<T extends NodeWithPresentation>(base: T[]):
+  (statuses: Statuses, ahead?: LookAhead, writeDetails?: WriteDetails) => T[] {
+  let previous: T[] = base;
+  return (statuses, ahead, writeDetails) => {
     let changed = false;
-    const nextStatuses: NodePresentationStatus[][] = [];
-    const next = base.map((node, index) => {
-      const values: NodePresentationStatus[] = [statuses[node.id] ?? 'idle'];
-      const items = node.data.presentation.collapsedItems;
-      itemStatuses(items ?? [], statuses, values);
-      nextStatuses.push(values);
-      if (values.every((value, i) => value === previousStatuses[index][i])) return previous[index];
+    const next = previous.map((node) => {
+      const { presentation } = node.data;
+      const status = statuses[node.id] ?? 'idle';
+      const items = presentation.collapsedItems;
+      const nextItems = items ? applyItemStatuses(items, statuses, ahead, writeDetails) : items;
+      const lookAhead = ahead?.get(node.id);
+      const ioWriteDetail = writeDetailText(writeDetails, node.id, status);
+      if (status === presentation.status && nextItems === items
+        && presentation.ioWriteDetail === ioWriteDetail
+        && sameLookAheadIndicators(presentation.lookAhead, lookAhead)) return node;
       changed = true;
       return {
         ...node,
         data: {
           ...node.data,
-          presentation: {
-            ...node.data.presentation,
-            status: values[0],
-            collapsedItems: items ? applyItemStatuses(items, statuses) : items,
-          },
+          presentation: { ...presentation, status, lookAhead, ioWriteDetail, collapsedItems: nextItems },
         },
       } as T;
     });
     if (changed) previous = next;
-    previousStatuses = nextStatuses;
     return previous;
   };
 }

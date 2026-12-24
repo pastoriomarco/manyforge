@@ -68,9 +68,6 @@ void KeepOnlyTool(CanonicalValue::Object &root, const std::string_view tool) {
   std::erase_if(root, [](const auto &member) {
     return member.first == "assistant_model_components";
   });
-  // A ROS runtime unit always carries its (here empty) arm start positions.
-  cell_settings.emplace_back("initial_joint_positions_rad",
-                             CanonicalValue(CanonicalValue::Array{}));
   for (auto &[name, value] : root) {
     if (name == "attachments") {
       value = CanonicalValue(CanonicalValue::Array{});
@@ -107,11 +104,64 @@ void KeepOnlyRobotiq(CanonicalValue::Object &root) {
   KeepOnlyTool(root, "robotiq_2f_85");
 }
 
+void AddSceneObservers(CanonicalValue::Object &root) {
+  const auto authored = deployment::parse_strict_json_model_yaml(R"({
+    "components": [
+      {
+        "component_id": "pose_observer", "component_profile_id": "pose_source_v0",
+        "target_settings": {},
+        "configuration": {"runtime_kind": "pose_source", "runtime_configuration": {
+          "stream_budget_ns": 1000000000,
+          "simulation": {"poll_period_ms": 250, "source_coordinate_frame_id": "universe", "target_frame_id": "universe"},
+          "robot_overlay": {"robot_component_id": "lite6_robot", "joint_state": {
+            "topic": "/scene_observer_process_test/joint_states",
+            "required_joint_names": ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"]
+          }}
+        }}
+      },
+      {
+        "component_id": "pose_planning_observer", "component_profile_id": "pose_source_v0",
+        "target_settings": {},
+        "configuration": {"runtime_kind": "pose_source", "runtime_configuration": {
+          "stream_budget_ns": 1000000000,
+          "simulation": {"poll_period_ms": 250, "source_coordinate_frame_id": "universe", "target_frame_id": "universe"}
+        }}
+      },
+      {
+        "component_id": "pose_writer", "component_profile_id": "pose_source_v0",
+        "target_settings": {},
+        "configuration": {"runtime_kind": "pose_source", "runtime_configuration": {
+          "stream_budget_ns": 1000000000,
+          "simulation": {"poll_period_ms": 250, "source_coordinate_frame_id": "universe", "target_frame_id": "universe"}
+        }}
+      }
+    ],
+    "scene_pose_sources": [
+      {"source_id": "pose_observer", "scene_resource_id": "registration-box", "apply_policy": "observe_only",
+       "source_key": {"simulation_entity": {"entity": "/registration-box", "source_header_frame_id": "universe"}}},
+      {"source_id": "pose_planning_observer", "scene_resource_id": "scene-process-box", "apply_policy": "observe_only",
+       "source_key": {"simulation_entity": {"entity": "/box", "source_header_frame_id": "universe"}}},
+      {"source_id": "pose_writer", "scene_resource_id": "scene_object", "apply_policy": "continuous",
+       "source_key": {"simulation_entity": {"entity": "/scene_object", "source_header_frame_id": "universe"}}}
+    ]
+  })").root();
+  const auto &additional_components = Member(authored, "components").as_array();
+  for (auto &[name, value] : root) {
+    if (name == "components") {
+      auto components = value.as_array();
+      components.insert(components.end(), additional_components.begin(), additional_components.end());
+      value = CanonicalValue(std::move(components));
+    } else if (name == "policies") {
+      value = With(value, "scene_pose_sources", Member(authored, "scene_pose_sources"));
+    }
+  }
+}
+
 constexpr std::string_view kUsage =
     "usage: generate_manager_apply_package --package-root <path> "
     "--metadata <path> --profile ros2-control|assistant-ros2-control|"
     "assistant-ros2-control-stoppable-motion|"
-    "gripper-pneumatic-commanded|gripper-only-robotiq-position";
+    "gripper-pneumatic-commanded|gripper-only-robotiq-position|scene-observers";
 
 /// The profile whose Program's one joint move runs long enough to be stopped:
 /// the assistant-ros2-control cell with that Program instead of the probe.
@@ -123,6 +173,8 @@ constexpr std::string_view kStoppableMotionProfile =
   // mounted pneumatic Lite gripper.
   if (name == "ros2-control")
     return {"examples/mock_lite6_pick_and_place.scenario", nullptr, "lite6_robot", "arm", true};
+  if (name == "scene-observers")
+    return {"examples/mock_lite6_pick_and_place.scenario", AddSceneObservers, "lite6_robot", "arm", false};
   // The UR10e + Robotiq 2F-140 cell with its scene-authoring assistant.
   if (name == "assistant-ros2-control" || name == kStoppableMotionProfile)
     return {"examples/mock_ur10e_assistant_scene_authoring.scenario", nullptr, "ur10e_robot", "arm", false};

@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -33,17 +34,33 @@
 
 #include "proof_root_transfer_test.hpp"
 #include "gripper_only_retention_fixture.hpp"
+#include "problem_actual_test.hpp"
 #include "lite6_controllable_retention_fixture.hpp"
 
 namespace manyforge::deployment {
 namespace {
+
+// Asserts the refusal names the offending input row and the problem kind.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path, core::ProblemKind kind,
+                   int line) {
+  try {
+    call();
+    ADD_FAILURE_AT(__FILE__, line) << "accepted; expected problem at " << path;
+  } catch (const core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, path) << "at line " << line;
+    EXPECT_EQ(error.problem().problem, kind) << "at line " << line;
+  }
+}
+#define EXPECT_PROBLEM(statement, path, kind) \
+  ExpectProblem([&] { statement; }, path, kind, __LINE__)
 
 constexpr std::string_view kZeroDigest =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 constexpr std::string_view kCapabilitySchemaRevision =
     "sha256:2de23ede0e941349e90f0a3a344b7d240426703d250234f86e788343213727e0";
 constexpr std::string_view kComponentTypeSchemaRevision =
-    "sha256:4c1a934edc63d9da5eac2d1aef76d86142fcb797950a12306009e028d551c3fa";
+    "sha256:4f7ca918f4e7f2b784e1ae2e1c8c7793ec70f40298d135121392c95ba0528696";
 constexpr std::string_view kControlInterfaceSchemaRevision =
     "sha256:4abdf2c402d8e6e818bc26df59ce1c9cdc911d1e807144bdf525d2f69d0a449d";
 constexpr std::string_view kControllerTopologySchemaRevision =
@@ -235,6 +252,7 @@ builtin_capability(std::string_view id) {
            CanonicalValue(CanonicalValue::Array{CanonicalValue(
                CanonicalValue::Object{
                    {"command_target_id", CanonicalValue("axis_target")},
+                   {"max_attached_objects", CanonicalValue(1.0)},
                    {"model_group_roles",
                     CanonicalValue(CanonicalValue::Array{})},
                    {"resource_roles", CanonicalValue(std::move(resource_roles))},
@@ -3094,21 +3112,17 @@ TEST(CellApplicability,
 
 TEST(CellApplicability,
      QualifiedTopologyRouteCannotSelectAnotherBindingContractRevision) {
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .topology_contract_mismatch = true,
-      })),
-      CellApplicabilityError);
+      })), "controller_topologies[axis_topology].legal_routes[route_a].control_interface_contract_id", core::ProblemKind::mismatch);
 }
 
 TEST(CellApplicability,
      CommandOnlyBindingRejectsStateAuthorityStopEvidenceRequirement) {
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .binding_has_state_interfaces = false,
           .stop_form = StopForm::kBindingStateAuthority,
-      })),
-      CellApplicabilityError);
+      })), "control_interface_contracts[axis_position].state_interfaces", core::ProblemKind::empty);
 }
 
 TEST(CellApplicability,
@@ -3119,19 +3133,16 @@ TEST(CellApplicability,
        }) {
     FixtureOptions options;
     options.control_endpoint_projection_case = projection_case;
-    EXPECT_THROW((void)qualify(make_fixture(options)),
-                 CellApplicabilityError);
+    EXPECT_PROBLEM((void)qualify(make_fixture(options)), "control_bindings[binding_a].route_endpoint_projections[route_a]", core::ProblemKind::mismatch);
   }
 }
 
 TEST(CellApplicability,
      ControlBindingProviderManifestMustOfferTheSelectedCapability) {
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .control_provider_offer_case =
               ControlProviderOfferCase::kMissingCapability,
-      })),
-      CellApplicabilityError);
+      })), "provider_manifests[primary_provider_manifest].offered_capabilities[state.observed.current]", core::ProblemKind::missing);
 }
 
 TEST(CellApplicability,
@@ -3153,7 +3164,7 @@ TEST(CellApplicability,
   });
   static_assert(256U * 256U + 1U ==
                 kMaxExpandedControlInterfaceClaimsPerDirection + 1U);
-  EXPECT_THROW((void)qualify(exact_plus_one), CellApplicabilityError);
+  EXPECT_PROBLEM((void)qualify(exact_plus_one), "control_interface_contracts[axis_position].command_interfaces", core::ProblemKind::too_large);
 }
 
 TEST(CellApplicability,
@@ -3201,26 +3212,22 @@ TEST(CellApplicability,
           .reverse_contract_role_order = true,
       })),
       ControlInterfaceContractCodecError);
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_THROW((void)qualify(make_fixture({
           .resource_count = 2U,
           .interface_count = 2U,
           .include_plus_one_role = true,
           .expand_second_role = true,
           .resource_binding_case =
               ResourceBindingCase::kMisorderedRoleGroups,
-      })),
-      CellCompositionError);
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+      })), core::ProblemError);
+  EXPECT_THROW((void)qualify(make_fixture({
           .resource_count = 2U,
           .interface_count = 2U,
           .include_plus_one_role = true,
           .expand_second_role = true,
           .resource_binding_case =
               ResourceBindingCase::kReopenedRoleGroup,
-      })),
-      CellCompositionError);
+      })), core::ProblemError);
 }
 
 TEST(CellApplicability,
@@ -3340,38 +3347,46 @@ TEST(CellApplicability,
 TEST(CellApplicability,
      ExactQualifiedClosuresRejectMissingDuplicateAndUnusedReferents) {
   const auto fixture = make_fixture();
-  EXPECT_THROW(
-      (void)qualify_cell_applicability(
+  EXPECT_PROBLEM((void)qualify_cell_applicability(
           fixture.composition, fixture.inputs, fixture.runtime_profiles,
           {}, fixture.capabilities,
           std::span<const QualifiedControlInterfaceContract>{},
           fixture.topologies, fixture.manifests, fixture.stop_policies,
           {}, {},
-          fixture.selected_overlay),
-      CellApplicabilityError);
+          fixture.selected_overlay), "control_interface_contracts[axis_position]", core::ProblemKind::missing);
 
   auto duplicate_contracts = fixture.contracts;
   duplicate_contracts.push_back(fixture.contracts.front());
-  EXPECT_THROW(
-      (void)qualify_cell_applicability(
+  EXPECT_PROBLEM((void)qualify_cell_applicability(
           fixture.composition, fixture.inputs, fixture.runtime_profiles,
           {}, fixture.capabilities, duplicate_contracts,
           fixture.topologies,
           fixture.manifests, fixture.stop_policies,
           {}, {},
-          fixture.selected_overlay),
-      CellApplicabilityError);
+          fixture.selected_overlay), "control_interface_contracts[axis_position]", core::ProblemKind::duplicate);
 
   auto extra_contracts = fixture.contracts;
   extra_contracts.push_back(qualify_contract("unused_axis_contract"));
-  EXPECT_THROW(
-      (void)qualify_cell_applicability(
+  EXPECT_PROBLEM((void)qualify_cell_applicability(
           fixture.composition, fixture.inputs, fixture.runtime_profiles,
           {}, fixture.capabilities, extra_contracts, fixture.topologies,
           fixture.manifests, fixture.stop_policies,
           {}, {},
-          fixture.selected_overlay),
-      CellApplicabilityError);
+          fixture.selected_overlay), "control_interface_contracts[unused_axis_contract]", core::ProblemKind::invalid_value);
+  // The id is the path key; the exact revision is the offending value.
+  const auto unused = problem_actual::CaughtProblem(
+      [&] {
+        (void)qualify_cell_applicability(
+            fixture.composition, fixture.inputs, fixture.runtime_profiles,
+            {}, fixture.capabilities, extra_contracts, fixture.topologies,
+            fixture.manifests, fixture.stop_policies, {}, {},
+            fixture.selected_overlay);
+      },
+      "control_interface_contracts[unused_axis_contract]",
+      core::ProblemKind::invalid_value);
+  ASSERT_TRUE(unused.has_value());
+  problem_actual::ExpectActualText(
+      *unused, extra_contracts.back().value().control_interface_revision.value());
 }
 
 TEST(CellApplicability,
@@ -3384,12 +3399,10 @@ TEST(CellApplicability,
          const std::vector<QualifiedControllerTopology>& topologies,
          const std::vector<QualifiedProviderManifest>& manifests,
          const std::vector<QualifiedStopEvidencePolicy>& stop_policies) {
-        EXPECT_THROW(
-            (void)qualify_cell_applicability(
+        EXPECT_THROW((void)qualify_cell_applicability(
                 fixture.composition, fixture.inputs, runtime_profiles,
                 {}, capabilities, contracts, topologies, manifests,
-                stop_policies, {}, {}, fixture.selected_overlay),
-            CellApplicabilityError);
+                stop_policies, {}, {}, fixture.selected_overlay), core::ProblemError);
       };
 
   const auto runtime_fixture =
@@ -3429,11 +3442,9 @@ TEST(CellApplicability,
   reject(fixture, fixture.runtime_profiles, unused_capabilities,
          fixture.contracts, fixture.topologies, fixture.manifests,
          fixture.stop_policies);
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .stale_control_capability_revision = true,
-      })),
-      CellApplicabilityError);
+      })), "capability_definitions[state.observed.current]", core::ProblemKind::missing);
 
   reject(fixture, fixture.runtime_profiles, fixture.capabilities, {},
          fixture.topologies, fixture.manifests, fixture.stop_policies);
@@ -3513,7 +3524,7 @@ TEST(CellApplicability,
 
 TEST(CellApplicability, DesiredConfigurationCoverageMustBeExact) {
   const auto fixture = make_fixture({.omit_desired = true});
-  EXPECT_THROW((void)qualify(fixture), CellApplicabilityError);
+  EXPECT_PROBLEM((void)qualify(fixture), "desired_control_configurations", core::ProblemKind::cardinality);
 }
 
 TEST(CellApplicability,
@@ -3521,13 +3532,9 @@ TEST(CellApplicability,
   EXPECT_THROW(
       (void)qualify(make_fixture({.duplicate_desired = true})),
       DeploymentApplicabilityCodecError);
-  EXPECT_THROW(
-      (void)qualify(
-          make_fixture({.stale_desired_binding_revision = true})),
-      CellApplicabilityError);
-  EXPECT_THROW(
-      (void)qualify(make_fixture({.extra_desired_binding_route = true})),
-      CellApplicabilityError);
+  EXPECT_PROBLEM((void)qualify(
+          make_fixture({.stale_desired_binding_revision = true})), "desired_control_configurations[axis_domain].binding_routes[binding_a].control_binding_revision", core::ProblemKind::stale);
+  EXPECT_PROBLEM((void)qualify(make_fixture({.extra_desired_binding_route = true})), "desired_control_configurations[axis_domain].binding_routes", core::ProblemKind::unknown_reference);
 }
 
 TEST(CellApplicability,
@@ -3538,25 +3545,21 @@ TEST(CellApplicability,
            DesiredSelectionCase::kUnknownActivationSet,
            DesiredSelectionCase::kUnknownRoute,
        }) {
-    EXPECT_THROW(
-        (void)qualify(make_fixture({
+    EXPECT_THROW((void)qualify(make_fixture({
             .desired_selection_case = selection_case,
-        })),
-        CellApplicabilityError);
+        })), core::ProblemError);
   }
 }
 
 TEST(CellApplicability,
      DesiredConfigurationRejectsIndividuallyLegalRoutesWithoutOneCommonActivationSet) {
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .binding_count = 2U,
           .repeated_routes_and_activation_sets = true,
           .incompatible_route_activation_sets = true,
           .desired_selection_case =
               DesiredSelectionCase::kNoCommonActivationSet,
-      })),
-      CellApplicabilityError);
+      })), "desired_control_configurations[axis_domain].activation_set_id", core::ProblemKind::mismatch);
 }
 
 TEST(CellApplicability,
@@ -3564,27 +3567,23 @@ TEST(CellApplicability,
   const auto fixture = make_fixture();
   const std::vector<QualifiedControlInterfaceContract> stale_contract{
       qualify_contract("axis_position", 2U)};
-  EXPECT_THROW(
-      (void)qualify_cell_applicability(
+  EXPECT_PROBLEM((void)qualify_cell_applicability(
           fixture.composition, fixture.inputs, fixture.runtime_profiles,
           {}, fixture.capabilities, stale_contract, fixture.topologies,
           fixture.manifests, fixture.stop_policies,
           {}, {},
-          fixture.selected_overlay),
-      CellApplicabilityError);
+          fixture.selected_overlay), "control_interface_contracts[axis_position]", core::ProblemKind::missing);
 
   const auto runtime_fixture =
       make_fixture({.include_provider_binding = true});
-  EXPECT_THROW(
-      (void)qualify_cell_applicability(
+  EXPECT_PROBLEM((void)qualify_cell_applicability(
           runtime_fixture.composition, runtime_fixture.inputs,
           std::span<const QualifiedRuntimeProfile>{},
           {}, runtime_fixture.capabilities, runtime_fixture.contracts,
           runtime_fixture.topologies, runtime_fixture.manifests,
           runtime_fixture.stop_policies,
           {}, {},
-          runtime_fixture.selected_overlay),
-      CellApplicabilityError);
+          runtime_fixture.selected_overlay), "runtime_profiles[planner_runtime_profile]", core::ProblemKind::missing);
 }
 
 TEST(CellApplicability,
@@ -3593,7 +3592,7 @@ TEST(CellApplicability,
       .provider_instance_conflict =
           ProviderInstanceConflictCase::kControlExternal,
   });
-  EXPECT_THROW((void)qualify(fixture), CellApplicabilityError);
+  EXPECT_PROBLEM((void)qualify(fixture), "provider_instances[provider_a]", core::ProblemKind::ambiguous_reference);
 }
 
 TEST(CellApplicability,
@@ -3616,13 +3615,11 @@ TEST(CellApplicability,
 
 TEST(CellApplicability,
      ProviderTargetRejectsAnOtherwiseRevisionVerifiedStaleOccurrenceRevision) {
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .include_provider_binding = true,
           .provider_target_case =
               ProviderTargetCase::kStaleTargetRevision,
-      })),
-      CellApplicabilityError);
+      })), "controllable_components[component_a].command_targets[axis_target].capabilities[planning.motion.joint_goal]", core::ProblemKind::cardinality);
 }
 
 TEST(CellApplicability,
@@ -3912,62 +3909,50 @@ TEST(CellApplicability,
 
 TEST(CellApplicability,
      CapabilityProviderTargetsRejectWrongScopeWrongTargetAndCoverageGaps) {
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .include_provider_binding = true,
           .provider_target_case = ProviderTargetCase::kWrongScope,
-      })),
-      CellApplicabilityError);
+      })), "controllable_components[component_a].command_targets[axis_target].capabilities[planning.motion.joint_goal]", core::ProblemKind::cardinality);
   for (const auto scope : {
            ProviderCapabilityScopeCase::kTargetBinding,
            ProviderCapabilityScopeCase::kCellGlobal,
            ProviderCapabilityScopeCase::kControlDomain,
        }) {
-    EXPECT_THROW(
-        (void)qualify(make_fixture({
+    EXPECT_THROW((void)qualify(make_fixture({
             .include_provider_binding = true,
             .provider_scope = scope,
             .provider_target_case = ProviderTargetCase::kWrongTarget,
-        })),
-        CellApplicabilityError);
+        })), core::ProblemError);
   }
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .include_provider_binding = true,
           .provider_coverage_case = ProviderCoverageCase::kMissing,
-      })),
-      CellApplicabilityError);
+      })), "controllable_components[component_a].command_targets[axis_target].capabilities[planning.motion.joint_goal]", core::ProblemKind::cardinality);
   for (const auto scope : {
            ProviderCapabilityScopeCase::kTargetBinding,
            ProviderCapabilityScopeCase::kCellGlobal,
            ProviderCapabilityScopeCase::kControlDomain,
        }) {
-    EXPECT_THROW(
-        (void)qualify(make_fixture({
+    EXPECT_PROBLEM((void)qualify(make_fixture({
             .include_provider_binding = true,
             .provider_scope = scope,
             .provider_coverage_case =
                 ProviderCoverageCase::kDuplicateSemanticTarget,
-        })),
-        CellApplicabilityError);
+        })), "capability_provider_bindings[planning_provider_binding_duplicate]", core::ProblemKind::duplicate);
   }
 }
 
 TEST(CellApplicability,
      CapabilityProviderEndpointRoleClosureRejectsMissingAndExtraRoles) {
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .include_provider_binding = true,
           .provider_endpoint_case =
               ProviderEndpointCase::kMissingRequiredRole,
-      })),
-      CellApplicabilityError);
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+      })), "capability_provider_bindings[planning_provider_binding_0].endpoint_bindings", core::ProblemKind::mismatch);
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .include_provider_binding = true,
           .provider_endpoint_case = ProviderEndpointCase::kExtraRole,
-      })),
-      CellApplicabilityError);
+      })), "capability_provider_bindings[planning_provider_binding_0].endpoint_bindings", core::ProblemKind::mismatch);
 }
 
 TEST(CellApplicability,
@@ -3980,20 +3965,16 @@ TEST(CellApplicability,
            ProviderEndpointCase::kExistingExternalAliasAsRuntimeUnit,
            ProviderEndpointCase::kExistingRuntimeUnitAsExternalResource,
        }) {
-    EXPECT_THROW(
-        (void)qualify(make_fixture({
+    EXPECT_THROW((void)qualify(make_fixture({
             .include_provider_binding = true,
             .provider_endpoint_case = endpoint_case,
-        })),
-        CellApplicabilityError);
+        })), core::ProblemError);
   }
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .include_provider_binding = true,
           .external_resource_case =
               ExternalResourceCase::kEndpointRoleOutsideManifest,
-      })),
-      CellApplicabilityError);
+      })), "external_resources[planning_service].endpoint_role_id", core::ProblemKind::out_of_range);
   EXPECT_THROW(
       (void)make_fixture({
           .include_provider_binding = true,
@@ -4005,17 +3986,13 @@ TEST(CellApplicability,
 
 TEST(CellApplicability,
      DefinitionDerivedProviderBindingKindRejectsBothCrossedOwnershipPaths) {
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .control_uses_provider_capability = true,
-      })),
-      CellApplicabilityError);
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+      })), "control_bindings[binding_a].capability_id", core::ProblemKind::invalid_value);
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .include_provider_binding = true,
           .provider_uses_control_capability = true,
-      })),
-      CellApplicabilityError);
+      })), "external_resources[planning_service].endpoint_role_id", core::ProblemKind::out_of_range);
 }
 
 TEST(CellApplicability,
@@ -4027,15 +4004,13 @@ TEST(CellApplicability,
     FixtureOptions options;
     options.include_provider_binding = true;
     options.provider_instance_conflict = conflict_case;
-    EXPECT_THROW((void)qualify(make_fixture(options)),
-                 CellApplicabilityError);
+    EXPECT_THROW((void)qualify(make_fixture(options)), core::ProblemError);
   }
 
   FixtureOptions external_external;
   external_external.provider_instance_conflict =
       ProviderInstanceConflictCase::kExternalExternal;
-  EXPECT_THROW((void)qualify(make_fixture(external_external)),
-               CellApplicabilityError);
+  EXPECT_PROBLEM((void)qualify(make_fixture(external_external)), "provider_instances[external_shared]", core::ProblemKind::ambiguous_reference);
 }
 
 TEST(CellApplicability,
@@ -4239,12 +4214,10 @@ TEST(CellApplicability,
            CommissionedSafetyCase::kWrongRoute,
            CommissionedSafetyCase::kUnknownExternalResource,
        }) {
-    EXPECT_THROW(
-        (void)qualify(make_fixture({
+    EXPECT_THROW((void)qualify(make_fixture({
             .stop_form = StopForm::kProviderDefined,
             .commissioned_safety_case = commissioned_case,
-        })),
-        CellApplicabilityError);
+        })), core::ProblemError);
   }
 }
 
@@ -4282,13 +4255,11 @@ TEST(CellApplicability,
 
 TEST(CellApplicability,
      MotionBindingRejectsAStoppablePolicyWithoutSoftwareHardFloor) {
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .stop_form = StopForm::kIntrinsic,
           .stop_parameter_case = StopParameterCase::kMissingHardStage,
           .omit_policy_software_hard_floor = true,
-      })),
-      CellApplicabilityError);
+      })), "stop_evidence_policies[test_intrinsic_stop].escalation_stages", core::ProblemKind::cardinality);
 }
 
 TEST(CellApplicability,
@@ -4296,7 +4267,7 @@ TEST(CellApplicability,
   auto missing = make_fixture({.stop_form = StopForm::kProviderDefined});
   ASSERT_EQ(missing.value_schemas.size(), 2U);
   missing.value_schemas.pop_back();
-  EXPECT_THROW((void)qualify(missing), CellApplicabilityError);
+  EXPECT_PROBLEM((void)qualify(missing), "value_schemas[manyforge.value_schema.provider_contract.motion_controlled_stop.v1]", core::ProblemKind::missing);
 
   auto extra = make_fixture({.stop_form = StopForm::kProviderDefined});
   const auto* unrelated =
@@ -4311,7 +4282,7 @@ TEST(CellApplicability,
               return std::tie(left.schema_id(), left.schema_revision()) <
                      std::tie(right.schema_id(), right.schema_revision());
             });
-  EXPECT_THROW((void)qualify(extra), CellApplicabilityError);
+  EXPECT_PROBLEM((void)qualify(extra), "value_schemas[manyforge.value_schema.runtime.empty.v1]", core::ProblemKind::invalid_value);
 }
 
 TEST(CellApplicability,
@@ -4321,30 +4292,24 @@ TEST(CellApplicability,
            StopParameterCase::kUnusedStage,
            StopParameterCase::kStalePolicyRevision,
        }) {
-    EXPECT_THROW(
-        (void)qualify(make_fixture({
+    EXPECT_PROBLEM((void)qualify(make_fixture({
             .stop_form = StopForm::kProviderDefined,
             .stop_parameter_case = parameter_case,
-        })),
-        CellApplicabilityError);
+        })), "stop_evidence_policies[test_provider_stop].escalation_stages[software_hard].containment_command.provider_contract_ref", core::ProblemKind::missing);
   }
 }
 
 TEST(CellApplicability,
      StopV2RejectsIncompleteResourceCoverageAndUnitKindMismatch) {
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .resource_count = 2U,
           .stop_form = StopForm::kProviderDefined,
           .stop_parameter_case = StopParameterCase::kMissingResource,
-      })),
-      CellApplicabilityError);
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+      })), "stop_stage_parameters[0].default_contract_parameters.per_resource_limits", core::ProblemKind::mismatch);
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .stop_form = StopForm::kProviderDefined,
           .stop_parameter_case = StopParameterCase::kWrongCoordinateKind,
-      })),
-      CellApplicabilityError);
+      })), "stop_stage_parameters[0].default_contract_parameters.per_resource_limits[0].settle_velocity_threshold.coordinate_kind", core::ProblemKind::mismatch);
 }
 
 TEST(CellApplicability,
@@ -4382,13 +4347,11 @@ TEST(CellApplicability,
 
 TEST(CellApplicability,
      EndpointlessProviderEvidenceRejectsEndpointRequiringManifestSupport) {
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .stop_form = StopForm::kProviderDefined,
           .provider_stop_compatibility_case =
               ProviderStopCompatibilityCase::kEndpointlessForbidden,
-      })),
-      CellApplicabilityError);
+      })), "stop_evidence_policies[test_provider_stop].escalation_stages[nominal].evidence_requirements[nominal_evidence].source_requirement.endpoint_role_id", core::ProblemKind::out_of_range);
 }
 
 TEST(CellApplicability,
@@ -4402,8 +4365,7 @@ TEST(CellApplicability,
     FixtureOptions options;
     options.stop_form = StopForm::kProviderDefined;
     options.provider_stop_compatibility_case = compatibility_case;
-    EXPECT_THROW((void)qualify(make_fixture(options)),
-                 CellApplicabilityError);
+    EXPECT_THROW((void)qualify(make_fixture(options)), core::ProblemError);
   }
 }
 
@@ -4415,12 +4377,10 @@ TEST(CellApplicability,
            ProviderStopEndpointCase::kEvidenceWrongSide,
            ProviderStopEndpointCase::kEvidenceOutsideSupport,
        }) {
-    EXPECT_THROW(
-        (void)qualify(make_fixture({
+    EXPECT_THROW((void)qualify(make_fixture({
             .stop_form = StopForm::kProviderDefined,
             .provider_stop_endpoint_case = endpoint_case,
-        })),
-        CellApplicabilityError);
+        })), core::ProblemError);
   }
 }
 
@@ -4459,40 +4419,32 @@ TEST(CellApplicability,
 
 TEST(CellApplicability,
      BindingStateStopRejectsDisallowedAuthorityClassAndCommandSideRole) {
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .stop_form = StopForm::kBindingStateAuthority,
           .binding_state_stop_case =
               BindingStateStopCase::kDisallowedAuthorityClass,
-      })),
-      CellApplicabilityError);
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+      })), "stop_evidence_policies[test_binding_state_stop].escalation_stages[nominal].evidence_requirements[nominal_evidence].source_requirement.allowed_authority_classes", core::ProblemKind::out_of_range);
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .stop_form = StopForm::kBindingStateAuthority,
           .binding_state_stop_case =
               BindingStateStopCase::kCommandSideEndpoint,
-      })),
-      CellApplicabilityError);
+      })), "stop_evidence_policies[test_binding_state_stop].escalation_stages[nominal].evidence_requirements[nominal_evidence].source_requirement.endpoint_role_id", core::ProblemKind::missing);
 }
 
 TEST(CellApplicability,
      StopGranularityRejectsPolicyMismatchAndBindingFinerThanDomain) {
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .stop_form = StopForm::kIntrinsic,
           .policy_containment_granularity = "resource",
           .binding_containment_granularity = "controller_set",
           .domain_containment_granularity = "controller_set",
-      })),
-      CellApplicabilityError);
-  EXPECT_THROW(
-      (void)qualify(make_fixture({
+      })), "control_bindings[binding_a].containment_granularity", core::ProblemKind::mismatch);
+  EXPECT_PROBLEM((void)qualify(make_fixture({
           .stop_form = StopForm::kIntrinsic,
           .policy_containment_granularity = "resource",
           .binding_containment_granularity = "resource",
           .domain_containment_granularity = "controller_set",
-      })),
-      CellApplicabilityError);
+      })), "control_bindings[binding_a].containment_granularity", core::ProblemKind::invalid_value);
 }
 
 }  // namespace
@@ -4577,9 +4529,12 @@ TEST(CellApplicability, TypedRosGripperRejectsAFalsePositionFloorAndForeignConfi
     (void)test::make_lite_gripper_only_retention_fixture(
                    {}, "pneumatic", 0.8, "commanded", false, position_without_floor);
     FAIL() << "position-commanded gripper accepted a nominal-only policy";
-  } catch (const CellApplicabilityError &error) {
-    EXPECT_NE(std::string(error.what()).find("exactly one distinct software-hard floor"),
-              std::string::npos);
+  } catch (const core::ProblemError &error) {
+    EXPECT_TRUE(error.problem().path.starts_with("stop_evidence_policies["))
+        << error.problem().path;
+    EXPECT_TRUE(error.problem().path.ends_with("].escalation_stages"))
+        << error.problem().path;
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::cardinality);
   }
   const auto pneumatic_with_floor = +[](CanonicalValue::Object &graph) {
     test::map_lite_gripper_only_graph(graph);
@@ -4590,17 +4545,19 @@ TEST(CellApplicability, TypedRosGripperRejectsAFalsePositionFloorAndForeignConfi
     (void)test::make_lite_gripper_only_retention_fixture(
                    {}, "position_commanded", 0.8, "commanded", false, pneumatic_with_floor);
     FAIL() << "pneumatic gripper accepted a software-hard floor";
-  } catch (const CellApplicabilityError &error) {
-    EXPECT_NE(std::string(error.what())
-                  .find("must not contain a software-hard floor"),
-              std::string::npos);
+  } catch (const core::ProblemError &error) {
+    EXPECT_TRUE(error.problem().path.starts_with("stop_evidence_policies["))
+        << error.problem().path;
+    EXPECT_TRUE(error.problem().path.ends_with("].escalation_stages"))
+        << error.problem().path;
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::not_allowed);
   }
   const auto foreign_target = +[](CanonicalValue::Object &graph) {
     test::map_lite_gripper_only_graph(graph);
     rewrite_authored_gripper_row(graph, "command_target_id", CanonicalValue("foreign_gripper"));
   };
   EXPECT_THROW((void)test::make_lite_gripper_only_retention_fixture(
-                   {}, "pneumatic", 0.8, "commanded", false, foreign_target), CellApplicabilityError);
+                   {}, "pneumatic", 0.8, "commanded", false, foreign_target), core::ProblemError);
   const auto missing_row = +[](CanonicalValue::Object &graph) {
     test::map_lite_gripper_only_graph(graph);
     for (auto &[name, value] : graph) {
@@ -4634,13 +4591,13 @@ TEST(CellApplicability, TypedRosGripperRejectsAFalsePositionFloorAndForeignConfi
     }
   };
   EXPECT_THROW((void)test::make_lite_gripper_only_retention_fixture(
-                   {}, "pneumatic", 0.8, "commanded", false, missing_row), CellApplicabilityError);
+                   {}, "pneumatic", 0.8, "commanded", false, missing_row), core::ProblemError);
   const auto unknown_kind = +[](CanonicalValue::Object &graph) {
     test::map_lite_gripper_only_graph(graph);
     rewrite_authored_gripper_row(graph, "actuation_kind", CanonicalValue("unknown"));
   };
   EXPECT_THROW((void)test::make_lite_gripper_only_retention_fixture(
-                   {}, "pneumatic", 0.8, "commanded", false, unknown_kind), CellGraphCodecError);
+                   {}, "pneumatic", 0.8, "commanded", false, unknown_kind), core::ProblemError);
 }
 
 } // namespace

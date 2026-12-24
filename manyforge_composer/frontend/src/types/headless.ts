@@ -1,6 +1,7 @@
 import type { ApplicationStartId } from '../api/applicationIdentity';
 import type { ApplyCommandRows, ManagerApplyPhase, ProgramCycleStatus } from './api';
 import type { Nanoseconds } from './nanoseconds';
+import type { TypedError } from './components';
 import type { ExecutionOwnerStatus } from './robotControl';
 
 export type SourceFreshness = 'fresh' | 'stale' | 'unavailable';
@@ -26,7 +27,7 @@ export interface HeadlessRuntimeSnapshot {
   /** The configuration Manager publishes as active; null before one. */
   activeConfiguration: ActiveConfigurationIdentity | null;
   complete: boolean;
-  initialSceneFailure?: { state: 'failed' | 'unknown'; reason: { code: string; message: string } } | null;
+  initialSceneFailure?: { state: 'failed' | 'unknown'; reason: TypedError } | null;
   projectionGeneration: number;
   projectionOwnerId: string;
   reasons: string[];
@@ -152,10 +153,10 @@ export interface ComponentOverviewProjection {
   schemaVersion: 'manyforge.component_overview.v3';
   overviewRevision: string;
   readiness: ComponentOverviewReadiness;
-  summaryLabel: string;
+  /** Catalog row of the readiness state: compact text is the label, full text the message. */
+  summaryCode: string;
   profileLabel: string;
   authorityLabel: string;
-  userMessage: string;
   capabilities: string[];
   components: ComponentOverviewComponent[];
   maintenanceOperation: {
@@ -267,6 +268,9 @@ export interface HistorianPage {
   schemaVersion: 'manyforge.historian_summary_page.v3';
   events: HistorianStoredEvent[];
   nextBeforeSequence: number | null;
+  nextAfterSequence: number | null;
+  oldestKeptSequence: number | null;
+  gap: 'history_cursor_expired' | null;
   truncated: boolean;
   timeWindow: { startUtcNs: string | null; endUtcNs: string | null };
   retention: HistorianRetention | null;
@@ -287,6 +291,7 @@ export interface HistorianCaptureRetention {
 
 export type HistorianCaptureUncertainty =
   | 'context_pruned_before_capture'
+  | 'context_sequence_gap'
   | 'writer_delivery_loss_before_capture'
   | 'writer_delivery_loss_during_capture'
   | 'context_spans_writer_restart'
@@ -334,9 +339,8 @@ export interface HistorianCapturePage {
 }
 
 export interface HistorianRetention {
-  schemaVersion: 'manyforge.historian_retention.v4';
+  schemaVersion: 'manyforge.historian_retention.v6';
   captures: HistorianCaptureRetention;
-  partitionRowLimit: string;
   databasePageByteLimit: string;
   durationGuaranteed: false;
   priorPruningKnown: boolean;
@@ -347,7 +351,7 @@ export interface HistorianRetention {
     format: string | null;
   }>;
   partitions: Array<{
-    partition: 'routine' | 'important' | 'node_attempts';
+    partition: 'routine' | 'important' | 'node_attempts' | 'change_log' | 'signal_recordings';
     retainedCount: string;
     retainedBytes: string;
     prunedCount: string;
@@ -364,14 +368,13 @@ export interface HistorianRetention {
 }
 
 export interface HistorianEventSummary {
-  schemaVersion: 'manyforge.historian_event_summary.v3';
+  schemaVersion: 'manyforge.historian_event_summary.v4';
   eventId: string;
   component: string;
   eventType: string;
   severity: string;
   occurredAtNs: string;
   occurredAtWall: string;
-  message: string;
   programRunId: number | null;
   operationId: number | null;
   conditionId: string | null;
@@ -379,6 +382,10 @@ export interface HistorianEventSummary {
   occurredAtUtcNs: string | null;
   clockOwner: string | null;
   wallClockRegressed: boolean;
+  /** The record's one typed error's code, or its event token when it is an event; absent when it has neither. */
+  code?: string;
+  /** That error's reason token, when it has one; never on an event. */
+  reason?: string;
 }
 
 export type HistorianDetailSectionName =
@@ -410,7 +417,7 @@ export interface ProgramNodeCountRow {
   lastFinishedUtcNs: string;
 }
 
-/** The counts of a run's instant nodes in one window (a count row, or a flight recorder's `counts`). */
+/** The counted repeats of a run's nodes in one window (a count row, or a flight recorder's `counts`; OD-673). */
 export interface ProgramNodeCounts {
   fromUtcNs: string;
   toUtcNs: string;
@@ -431,6 +438,8 @@ export interface ProgramFlightRecorderAttempt {
   startedUtcNs: string;
   finishedUtcNs: string;
   errorCode: string | null;
+  /** Its error text is a cut copy (`truncated`, OD-498 (e)). */
+  errorCut: boolean;
 }
 
 /** A run's last attempts saved at a failure, Stop, Halt or alarm (OD-455, `program_flight_recorder.v1`). */

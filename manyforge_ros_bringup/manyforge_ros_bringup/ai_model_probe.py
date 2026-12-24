@@ -2,7 +2,7 @@
 
 The execution host writes the site document from the Deployment row and
 supervises ``ai_model.launch.py``. Every probe period this process GETs
-``{base_url}/models`` and records one ``endpoint`` stream sample only when the
+``{base_url}/models`` on its own probe thread (never in a ROS callback) and records one ``endpoint`` stream sample only when the
 server answers 2xx and lists the configured model; otherwise the stream goes
 stale (a warning, never a fault) and the reason is logged when it changes
 (also when the token variable named by ``api_key_env`` is unset). A bad site
@@ -19,6 +19,8 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
+import time
 from typing import Any
 import urllib.request
 
@@ -142,16 +144,37 @@ class ProbeLoop:
                 )
         self._last = reason
 
+    def run(self, stopping: threading.Event, clock: Callable[[], float] = time.monotonic) -> None:
+        """Probes at once, then once per period on the period's own grid (a
+        probe that overruns skips the missed slots, as a ROS timer does),
+        until ``stopping`` is set. Runs on its own thread: the HTTP request
+        blocks for up to one period."""
+
+        period = self._site.probe_period_s
+        due = clock()
+        while not stopping.is_set():
+            self.step()
+            due += period
+            now = clock()
+            while due <= now:
+                due += period
+            stopping.wait(due - now)
+
 
 def main(args: list[str] | None = None) -> int:
     import rclpy
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
+    from rclpy.signals import SignalHandlerOptions
 
     context = Context()
-    rclpy.init(args=args, context=context)
+    # rclpy installs no signal handler for a non-default context unless asked;
+    # without one, SIGINT never wakes the executor's wait.
+    rclpy.init(args=args, context=context, signal_handler_options=SignalHandlerOptions.ALL)
     node = rclpy.create_node("manyforge_ai_model_probe", context=context)
     executor = SingleThreadedExecutor(context=context)
+    stopping = threading.Event()
+    probing: threading.Thread | None = None
     result = 0
     try:
         node.declare_parameter("site_config_path", "")
@@ -162,13 +185,20 @@ def main(args: list[str] | None = None) -> int:
             return CONFIG_INVALID_EXIT_STATUS
         sink = ComponentStreamSink(node, site.component_id, site.stream_id)
         loop = ProbeLoop(site, os.environ, sink, node.get_logger())
-        loop.step()  # Probe at once: the stream is live within one period.
-        node.create_timer(site.probe_period_s, loop.step)
+        # Probes at once (the stream is live within one period), then every
+        # period; its own thread, so no ROS callback blocks on HTTP.
+        probing = threading.Thread(
+            target=loop.run, args=(stopping,), name="ai_model_probe", daemon=True
+        )
+        probing.start()
         executor.add_node(node)
-        executor.spin()
+        executor.spin()  # Returns when the signal shuts the context down.
     except KeyboardInterrupt:
         result = 0
     finally:
+        stopping.set()
+        if probing is not None:
+            probing.join()
         executor.shutdown(timeout_sec=2.0)
         node.destroy_node()
         if context.ok():

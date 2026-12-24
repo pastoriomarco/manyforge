@@ -1,7 +1,115 @@
 schema_version: manyforge.operator_alarm_catalog.v1
-catalog_version: 2.13.0
-descriptor_digest: sha256:91ecd935863feb4c6aa72700ab88b846cfd55a07d66f29efdbfae871254b9fde
+catalog_version: 2.15.0
+descriptor_digest: sha256:97295e79593e308c4859640db1639c47b92d812971406cd346c6b418c8202c49
 definitions:
+  - definition_id: manyforge.runtime.data_exchange_low
+    version: 1
+    title: External device exchange failed
+    message_template: "An exchange failed on {subject_id}"
+    alarm_class: runtime_health
+    priority: low
+    priority_rationale: "The device description assigns low priority to this error."
+    consequence: "The Program receives the failed exchange outcome."
+    operator_response: "Read the exchange record for the device's error and follow its recovery procedure."
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.kernel.runtime_fault_condition
+    clear_authority: manyforge.kernel.runtime_fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_fault_condition
+    runtime_modes: [program]
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+  - definition_id: manyforge.runtime.data_exchange_medium
+    version: 1
+    title: External device exchange failed
+    message_template: "An exchange failed on {subject_id}"
+    alarm_class: runtime_health
+    priority: medium
+    priority_rationale: "The device description assigns medium priority to this error."
+    consequence: "The Program receives the failed exchange outcome."
+    operator_response: "Read the exchange record for the device's error and follow its recovery procedure."
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.kernel.runtime_fault_condition
+    clear_authority: manyforge.kernel.runtime_fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_fault_condition
+    runtime_modes: [program]
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+  - definition_id: manyforge.runtime.data_exchange_high
+    version: 1
+    title: External device exchange failed
+    message_template: "An exchange failed on {subject_id}"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: "The device description assigns high priority to this error."
+    consequence: "The Program receives the failed exchange outcome."
+    operator_response: "Read the exchange record for the device's error and follow its recovery procedure."
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.kernel.runtime_fault_condition
+    clear_authority: manyforge.kernel.runtime_fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_fault_condition
+    runtime_modes: [program]
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+  - definition_id: manyforge.runtime.data_exchange_critical
+    version: 1
+    title: External device exchange failed
+    message_template: "An exchange failed on {subject_id}"
+    alarm_class: runtime_health
+    priority: critical
+    priority_rationale: "The device description assigns critical priority to this error."
+    consequence: "The Program receives the failed exchange outcome."
+    operator_response: "Read the exchange record for the device's error and follow its recovery procedure."
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.kernel.runtime_fault_condition
+    clear_authority: manyforge.kernel.runtime_fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_fault_condition
+    runtime_modes: [program]
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+  - definition_id: manyforge.runtime.data_exchange_peer_lost
+    version: 1
+    title: External device adapter disconnected
+    message_template: "ManyForge lost the connection to {subject_id}"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: "The exchange may already have affected the device."
+    consequence: "The component is unavailable. An exchange that was in progress has an unknown outcome."
+    operator_response: "Check the adapter and device. Confirm the device state before repeating an exchange."
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.component_coordinator.fault_condition
+    clear_authority: manyforge.component_coordinator.fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes: [program]
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+  - definition_id: manyforge.runtime.data_exchange_description_incompatible
+    version: 1
+    title: External device description is incompatible
+    message_template: "The adapter description for {subject_id} does not cover the Deployment"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: "Programs that depend on the component cannot start."
+    consequence: "The component remains unavailable until a compatible adapter is ready."
+    operator_response: "Compare the adapter's published description with the description in the Deployment."
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.component_coordinator.fault_condition
+    clear_authority: manyforge.component_coordinator.fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes: [program]
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
   - definition_id: manyforge.motion.runtime_collision
     version: 2
     title: Runtime collision stop
@@ -320,22 +428,20 @@ definitions:
   - definition_id: manyforge.runtime.program_runner_loss
     version: 1
     title: Program Runner lost or failed during a run
-    message_template: "The Program Runner stopped answering or failed during a run, and the run was halted. The alarm clears when the Program Runner works again."
+    message_template: "The Program Runner stopped answering or failed during a run, and the run was halted. The alarm stays until ManyForge is started again."
     alarm_class: runtime_health
     priority: high
     priority_rationale: >-
       A running Program was halted because its Program Runner stopped
       answering or failed; the operator must act to continue.
     consequence: >-
-      The run was halted and stays halted until the operator continues or
-      resets it. While the Program Runner does not answer or has failed, the
-      Program cannot be continued. Acknowledgement never gates motion.
+      The run was halted. The loss of the engine link is a latched component
+      fault: it stays until the next application start, and the Program
+      cannot be continued or run meanwhile. Acknowledgement never gates
+      motion.
     operator_response: >-
-      Wait for the alarm to clear: it clears by itself when the Program Runner
-      answers again. Then press Execute to continue the halted Program, and
-      Resume or Run to restart its motion, or Reset the Program. If the alarm
-      stays, stop ManyForge and start it again. Acknowledge the alarm to move
-      it to History.
+      Acknowledge the alarm, then stop ManyForge and start it again; the alarm
+      stays until then. After the start, run the Program again.
     scope_fields: [subject_kind, subject_id, resource_ids]
     set_authority: manyforge.kernel.runtime_fault_condition
     clear_authority: manyforge.kernel.runtime_fault_condition
@@ -407,6 +513,61 @@ definitions:
     requires_motion_attention: true
     max_evidence_refs: 1
 
+  - definition_id: manyforge.runtime.manager_descriptors_exhausted
+    version: 1
+    title: Manager ran out of file descriptors
+    message_template: "The Manager ran out of file descriptors and stopped accepting new commands; restart ManyForge"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: >-
+      A ManyForge defect stops the Manager from taking new commands; the
+      operator must restart ManyForge to restore them.
+    consequence: >-
+      One of ManyForge's parts held more file descriptors than its limit
+      allows, so the Manager stopped accepting new commands. Commands already
+      accepted finish. The details carry the typed error; its reason says
+      whether the process or the system limit was reached.
+    operator_response: >-
+      Collect the logs and report the defect, then restart ManyForge.
+      Acknowledge the alarm to move it to History. Acknowledgement does not
+      clear the fault.
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.headless.manager_fault_condition
+    clear_authority: manyforge.headless.manager_fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes:
+      - all
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+
+  - definition_id: manyforge.runtime.program_engine_silent
+    version: 1
+    title: Program engine not answering
+    message_template: "The Program engine stopped making progress; new Program commands are refused until a Reset"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: >-
+      No Program can be started or continued until the operator resets it.
+    consequence: >-
+      The Program engine had work waiting but made no progress for 5 s. New
+      Program commands are refused until a Reset. Running motions continue and
+      Stop still works.
+    operator_response: >-
+      Wait for the Program engine to answer again, then press Reset. If it
+      stays silent, collect the logs, then stop and start ManyForge.
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.headless.manager_fault_condition
+    clear_authority: manyforge.headless.manager_fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes:
+      - all
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+
   - definition_id: manyforge.runtime.kernel_internal_fault
     version: 1
     title: Internal fault
@@ -468,6 +629,63 @@ definitions:
     requires_motion_attention: false
     max_evidence_refs: 1
 
+  - definition_id: manyforge.runtime.component_estop
+    version: 1
+    title: E-stop active
+    message_template: "E-stop active on {subject_id}"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: >-
+      The robot controller reports an e-stop, so the component cannot move
+      until the operator releases it and enables the component again. Priority
+      does not imply a safety-rated annunciator.
+    consequence: >-
+      Motion of the component is blocked and Execute is blocked. An e-stop
+      while something is executing also latches the cell. The details carry
+      the controller's own code and text when it gives them.
+    operator_response: >-
+      Check why the e-stop was pressed. Release it when it is safe, then
+      Enable or Recover the component. The alarm stays listed until you
+      acknowledge it; acknowledging clears nothing.
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.component_coordinator.fault_condition
+    clear_authority: manyforge.component_coordinator.fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes:
+      - all
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+
+  - definition_id: manyforge.runtime.component_offline
+    version: 1
+    title: Component went offline
+    message_template: "{subject_id} went offline"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: >-
+      An enabled component became unavailable without an operator action, so
+      it needs prompt attention.
+    consequence: >-
+      The component cannot be used and Execute is blocked while it is
+      offline. If something was executing, the cell is also latched. The
+      details name the reason.
+    operator_response: >-
+      Check the component's power, network and process, then Prepare and
+      Enable it. The alarm returns once the component stayed back for 10 s
+      and stays listed until you acknowledge it.
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.component_coordinator.fault_condition
+    clear_authority: manyforge.component_coordinator.fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes:
+      - all
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+
   - definition_id: scene.carried_object_lost
     version: 1
     title: Carried object lost
@@ -494,3 +712,72 @@ definitions:
     acknowledgement_reason_required: false
     requires_motion_attention: false
     max_evidence_refs: 1
+
+  - definition_id: manyforge.io.output_overwritten
+    version: 1
+    title: I/O output write replaced before sending
+    message_template: "Output write replaced before it was sent on {subject_id}"
+    alarm_class: runtime_health
+    priority: medium
+    priority_rationale: >-
+      A write to an I/O output was replaced by a newer write to the same output before it was sent, and the device's setting asks for an alarm. It needs operator awareness; it does not stop work.
+    consequence: >-
+      The replaced value never reached the device; the newer write was sent. Acknowledgement never gates motion.
+    operator_response: >-
+      Check which writers drive the same output at the same time (parallel branches, rules, operator writes) and change the Program or the rules, or change the device's reaction. Acknowledge the alarm to move it to History.
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.headless.io_anomaly_condition
+    clear_authority: manyforge.headless.io_anomaly_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes:
+      - all
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 2
+
+  - definition_id: manyforge.io.output_externally_set
+    version: 1
+    title: I/O output changed outside ManyForge
+    message_template: "Output changed outside ManyForge on {subject_id}"
+    alarm_class: runtime_health
+    priority: medium
+    priority_rationale: >-
+      A confirmed I/O output read back another value than ManyForge wrote, and the device's setting asks for an alarm. It needs operator awareness; it does not stop work.
+    consequence: >-
+      Something outside ManyForge set the output: the site's logic, an interlock or another client. Acknowledgement never gates motion.
+    operator_response: >-
+      Check what else drives the output and whether the site's logic or an interlock changed it. Acknowledge the alarm to move it to History.
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.headless.io_anomaly_condition
+    clear_authority: manyforge.headless.io_anomaly_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes:
+      - all
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 2
+
+  - definition_id: manyforge.io.wrong_io_seq_number
+    version: 1
+    title: I/O device rejected a command number
+    message_template: "Command rejected out of order by {subject_id}"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: >-
+      The I/O device rejected a command that arrived lost or out of order, so the writes concerned failed; on a healthy link at the chosen rate this should not happen.
+    consequence: >-
+      The writes the device did not apply failed with io_output_not_applied; later writes continue from the number the device expects. Acknowledgement never gates motion.
+    operator_response: >-
+      Check the link and the device's rate, the send period setting and the bridge between ManyForge and the device. Acknowledge the alarm to move it to History.
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.headless.io_anomaly_condition
+    clear_authority: manyforge.headless.io_anomaly_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes:
+      - all
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 2

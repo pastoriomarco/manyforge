@@ -4,18 +4,20 @@
 import type {
   ActionResult,
   CellLatch,
-  CodedError,
   ComponentLifecycle,
   ComponentState,
   ComponentStop,
+  ExternalText,
   Fault,
   ProgramRunEnd,
   RecoveryComponent,
   RunBlockedReason,
+  RunReadiness,
   SignalSample,
   SignalSource,
+  TypedCause,
 } from '../types/components';
-import { LIFECYCLE_ACTIONS, OWNER_UNAVAILABLE, STOPPED_BY_ESTOP } from '../types/components';
+import { LIFECYCLE_ACTIONS, OWNER_UNAVAILABLE, STOPPED_BY_ESTOP, type ComponentAction } from '../types/components';
 import { errorCatalogRow } from './commandRefusal';
 
 export type PresentationTone = 'ok' | 'neutral' | 'warning' | 'error';
@@ -37,10 +39,9 @@ const ACTION_LABELS: Readonly<Record<string, string>> = {
   power_off: 'Power off',
   reboot: 'Reboot',
   sim_reset: 'Reset simulation',
+  start_handeye_calibration: 'Start hand-eye calibration',
+  end_handeye_calibration: 'End hand-eye calibration',
 };
-
-/** Capabilities that are behaviours, not actions. */
-const BEHAVIOUR_CAPABILITIES = new Set(['io_manual_write', 'io_output_readback']);
 
 export function actionLabel(action: string): string {
   return ACTION_LABELS[action] ?? action.replaceAll('_', ' ');
@@ -55,6 +56,8 @@ const ACTION_BUSY_LABELS: Readonly<Record<string, string>> = {
   power_off: 'Powering off…',
   reboot: 'Rebooting…',
   sim_reset: 'Resetting simulation…',
+  start_handeye_calibration: 'Starting hand-eye calibration…',
+  end_handeye_calibration: 'Ending hand-eye calibration…',
 };
 
 /** The busy label of an action's button while its request runs. */
@@ -103,11 +106,11 @@ export function ownerIds(states: readonly ComponentState[]): Set<string> {
  * An enabled component isn't offered Prepare: the host refuses it
  * (`component_enabled`); Disable takes it back to prepared.
  */
-export function offeredActions(state: ComponentState, owner = false): string[] {
-  const lifecycle = (owner ? ['prepare', 'recover'] : [...LIFECYCLE_ACTIONS])
+export function offeredActions(state: ComponentState, owner = false): ComponentAction[] {
+  const lifecycle = (owner ? ['prepare', 'recover'] as const : LIFECYCLE_ACTIONS)
     .filter((action) => action !== 'prepare' || state.lifecycle !== 'enabled');
   return [...lifecycle,
-    ...state.capabilities.filter((capability) => !BEHAVIOUR_CAPABILITIES.has(capability))];
+    ...state.capabilities.filter((capability) => capability !== 'io_manual_write' && capability !== 'io_output_readback')];
 }
 
 /** One component of the cell's tree with the components under it. */
@@ -182,16 +185,70 @@ export function enableAllTargets(states: readonly ComponentState[]): string[] {
     .map((state) => state.component_id);
 }
 
-/** The catalogue's compact text for a typed error; its own message without a row. */
-export function codedErrorText(error: CodedError): string {
-  return errorCatalogRow(error.code)?.[0] ?? (error.message || error.code);
+function compactText(code: string): string {
+  return errorCatalogRow(code)?.[0] ?? code;
 }
 
-/** The catalogue's full text (the operator action), then the producer's message. */
-export function codedErrorDetail(error: CodedError): string {
-  const full = errorCatalogRow(error.code)?.[1] ?? '';
-  if (full === '') return error.message;
-  return error.message === '' || full.includes(error.message) ? full : `${full} ${error.message}`;
+/** What an error's text can be built from: its code, the reason token behind it and, for the REST
+ * carriers that still render one, a message (used only for a code without a catalogue row). */
+interface ErrorTextSource {
+  code: string;
+  reason?: string | null;
+  message?: string;
+}
+
+/** The catalogue's compact text for a typed error (`code: reason` when it has a reason);
+ * a code without a row falls back to the code itself. */
+export function codedErrorText(error: ErrorTextSource): string {
+  const head = errorCatalogRow(error.code)?.[0] ?? (error.message || error.code);
+  // A reason that repeats its code adds nothing.
+  return error.reason && error.reason !== error.code ? `${head}: ${compactText(error.reason)}` : head;
+}
+
+/** The catalogue's full text (the operator action) of the code, then of its reason; the
+ * compact text for a code without a full text. */
+export function codedErrorDetail(error: ErrorTextSource): string {
+  const fulls = [errorCatalogRow(error.code)?.[1], error.reason ? errorCatalogRow(error.reason)?.[1] : undefined]
+    .filter((full): full is string => full !== undefined && full !== '');
+  return fulls.length === 0 ? codedErrorText(error) : fulls.join(' ');
+}
+
+/** The mark of a cut external text: ` (cut)`; empty when whole. */
+export function externalTextMark(external: ExternalText): string {
+  return external.cut ? ' (cut)' : '';
+}
+
+/** The marked outside text after an error's text: ` · "text" (cut)`; empty without one. */
+export function externalTextSuffix(external: ExternalText | undefined): string {
+  return external === undefined ? '' : ` · "${external.text}"${externalTextMark(external)}`;
+}
+
+/** The text of a typed cause: `compact(code): compact(reason)`, then its marked outside text. */
+function causeText(cause: TypedCause): string {
+  return `${codedErrorText(cause)}${externalTextSuffix(cause.external_text)}`;
+}
+
+/** The component fault behind a stopped motion: `lite6: Connection lost`; null when unnamed. */
+function namedComponentFault(error: { code: string; details?: Record<string, unknown> | null }): string | null {
+  if (error.code !== 'component_fault') return null;
+  const { component_id: component, fault_code: fault } = error.details ?? {};
+  return typeof component === 'string' && component !== '' && typeof fault === 'string' && fault !== ''
+    ? `${component}: ${compactText(fault)}` : null;
+}
+
+/** One typed error: its catalogue text (a component fault names its component and fault),
+ * then ` — cause: <cause text>` and its marked outside text. */
+export function typedErrorText(error: {
+  code: string; reason?: string | null; cause?: TypedCause; external_text?: ExternalText;
+  details?: Record<string, unknown> | null;
+}): string {
+  const cause = error.cause === undefined ? '' : ` — cause: ${causeText(error.cause)}`;
+  return `${namedComponentFault(error) ?? codedErrorText(error)}${cause}${externalTextSuffix(error.external_text)}`;
+}
+
+/** The vendor code in brackets: ` (C31)`; empty without one. */
+function vendorSuffix(vendorCode: string | undefined | null): string {
+  return vendorCode === undefined || vendorCode === null ? '' : ` (${vendorCode})`;
 }
 
 export interface FaultPresentation {
@@ -200,6 +257,13 @@ export interface FaultPresentation {
   code: string;
   detail: string;
   vendor: string | null;
+  /** The controller's outside text, marked (`"Abnormal current"`); null without it, or when
+   * it is a launch's process output (`outputTail`). */
+  externalText: string | null;
+  /** A launch fault's last process output lines (its outside text); null without them. */
+  outputTail: string | null;
+  /** The typed error behind the fault (`Cause: <cause text>`); null without one. */
+  cause: string | null;
   /** The action the fault names for the operator; null for `none`. */
   operatorAction: string | null;
   /** When it began, in local time (`since 2026-11-24 15:02:03.123 (5 min ago)`);
@@ -207,21 +271,26 @@ export interface FaultPresentation {
   since: string | null;
   /** The same time in UTC, for the tooltip; null with `since`. */
   sinceUtc: string | null;
-  /** A launch fault's last process output lines; null without them. */
-  outputTail: string | null;
 }
 
+/** The code of a fault whose outside text is the exited process's output tail. */
+const FAULT_PROCESS_EXITED = 'fault_process_exited';
+
 export function faultPresentation(fault: Fault, nowMs = Date.now()): FaultPresentation {
-  const vendor = [fault.vendor_code, fault.vendor_text].filter((part) => part !== undefined && part !== '');
+  const external = fault.external_text;
+  const isOutputTail = external !== undefined && fault.code === FAULT_PROCESS_EXITED;
   return {
     title: codedErrorText(fault),
     code: fault.code,
     detail: codedErrorDetail(fault),
-    vendor: vendor.length === 0 ? null : `Vendor: ${vendor.join(' · ')}`,
+    vendor: fault.vendor_code === undefined || fault.vendor_code === '' ? null : `Vendor: ${fault.vendor_code}`,
+    externalText: external === undefined || isOutputTail ? null : `"${external.text}"${externalTextMark(external)}`,
+    outputTail: isOutputTail && external.text !== ''
+      ? `${external.text}${external.cut ? `\n${externalTextMark(external).trim()}` : ''}` : null,
+    cause: fault.cause === undefined ? null : `Cause: ${causeText(fault.cause)}`,
     operatorAction: fault.operator_action === 'none' ? null : actionLabel(fault.operator_action),
     since: fault.since_utc_ns === undefined ? null : sinceText(fault.since_utc_ns, nowMs),
     sinceUtc: fault.since_utc_ns === undefined ? null : utcText(fault.since_utc_ns),
-    outputTail: fault.output_tail ?? null,
   };
 }
 
@@ -255,7 +324,7 @@ export function sinceText(utcNs: string, nowMs: number): string {
 
 /** An e-stop as the operator reads it: "E-stop pressed or not yet cleared (C2)". */
 export function stopText(stop: ComponentStop): string {
-  return stop.vendor_code === undefined ? stop.message : `${stop.message} (${stop.vendor_code})`;
+  return `${codedErrorText(stop)}${vendorSuffix(stop.vendor_code)}${externalTextSuffix(stop.external_text)}`;
 }
 
 /** The state's label: "E-stop" while the component reports one (it's a stop, not a fault). */
@@ -279,9 +348,9 @@ export function needsRecovery(state: ComponentState, states: readonly ComponentS
 
 /** One preflight row: "xarm: E-stop pressed or not yet cleared (C2)" or its fault. */
 export function recoveryCauseText(row: RecoveryComponent): string {
-  const vendor = row.cause?.vendor_code ?? null;
-  const cause = row.stop !== null ? stopText({ ...row.stop })
-    : row.cause !== null ? `${codedErrorText(row.cause)}${vendor === null ? '' : ` (${vendor})`}`
+  const cause = row.stop !== null ? stopText(row.stop)
+    : row.cause !== null
+      ? `${codedErrorText(row.cause)}${vendorSuffix(row.cause.vendor_code)}${externalTextSuffix(row.cause.external_text)}`
       : row.eligibility === 'unknown' ? 'state unknown until its robot controller recovers' : 'ready';
   return `${row.component_id}: ${cause}`;
 }
@@ -302,13 +371,13 @@ export function componentTone(state: ComponentState): PresentationTone {
  * Why a component is offline or not prepared, or why an enabled simulated
  * one doesn't move (`simulation_not_playing`). A member offline through its
  * owner shows the owner's own fault or reason, read from the owner's
- * state when `states` has it, else the producer's "through <owner>: ..." text.
+ * state when `states` has it, else the catalogue's text of the code.
  */
 export function reasonText(state: ComponentState, states: readonly ComponentState[] = []): string | null {
   if (state.reason === undefined) return null;
   if (state.reason.code !== OWNER_UNAVAILABLE || state.owner_id === undefined) return codedErrorText(state.reason);
   const owner = states.find((candidate) => candidate.component_id === state.owner_id);
-  if (owner === undefined) return state.reason.message || codedErrorText(state.reason);
+  if (owner === undefined) return codedErrorText(state.reason);
   const cause = owner.fault !== undefined ? codedErrorText(owner.fault)
     : owner.reason !== undefined ? codedErrorText(owner.reason) : LIFECYCLE_LABELS[owner.lifecycle];
   return `through ${owner.component_id}: ${cause}`;
@@ -352,7 +421,10 @@ export function actionResultText(result: ActionResult): string {
   const name = actionLabel(result.action);
   if (result.outcome === 'succeeded') return `${name} succeeded`;
   if (result.outcome === 'unknown') return `${name}: outcome unknown (not resent)`;
-  return result.error === undefined ? `${name} failed` : `${name} failed: ${codedErrorText(result.error)}`;
+  // The typed cause in full, e.g. a failed Prepare's starter code and its text (OD-653 (C)).
+  return result.error === undefined ? `${name} failed`
+    : `${name} failed: ${codedErrorText(result.error)}${vendorSuffix(result.error.vendor_code)}`
+      + externalTextSuffix(result.error.external_text);
 }
 
 /**
@@ -378,11 +450,25 @@ export function latchSummary(latch: CellLatch): string | null {
   return latch.causes.length === 1 ? leading : `${latch.causes.length} errors require attention · ${leading}`;
 }
 
+/**
+ * The reasons readiness blocks Execute, in the order Headless sends them; a
+ * run in progress is shown by the run itself, not as a blocked reason. While
+ * the Kernel has yet to accept the cell's new state nothing else blocks, and it
+ * clears by itself: nothing is listed.
+ */
+export function executeBlockedReasons(readiness: RunReadiness | null): RunBlockedReason[] {
+  if (readiness === null || readiness.can_execute
+    || readiness.blocked_reasons.some((reason) => reason.code === 'cell_admission_pending')) return [];
+  return readiness.blocked_reasons
+    .filter((reason) => reason.code !== 'run_in_progress' && reason.code !== 'program_motion_running');
+}
+
 /** One Execute/Resume blocked reason, with the ids it names. */
 export function blockedReasonText(reason: RunBlockedReason): string {
   const subject = reason.component_id ?? reason.rule_id ?? reason.signal_id;
   const text = codedErrorText(reason);
-  return subject === undefined ? text : `${subject}: ${text}`;
+  const cause = reason.cause === undefined ? '' : ` — cause: ${causeText(reason.cause)}`;
+  return `${subject === undefined ? text : `${subject}: ${text}`}${cause}`;
 }
 
 /**
@@ -407,35 +493,34 @@ export interface RunEndPresentation {
   text: string;
 }
 
-/** The disk check's Halt (Headless source label, OD-215). */
-const DISK_CANNOT_KEEP_RECORDS_SOURCE = 'headless.disk_cannot_keep_records';
+/** The disk check's Halt: its source label, a catalogue reason token. */
+const DISK_CANNOT_KEEP_RECORDS_SOURCE = 'disk_cannot_keep_records';
+
+/** The catalogue reason of each Stop kind with an operator text, as the cause of a Halt. */
+const HALT_CAUSE_REASONS: Readonly<Record<string, string>> = {
+  halt: 'halt_by_operator',
+  internal_fault: 'halt_internal_fault',
+  stop_failed_halt: 'halt_stop_failed',
+  runner_loss: 'halt_runner_loss',
+};
 
 /**
- * Why the run is halted, from the Stop that froze it (run status `halt`);
- * null for a kind with no operator text (planned stop, Program end, unknown).
+ * Why the run is halted, from the Stop that froze it (run status `halt`), in the catalogue's
+ * compact text; null for a kind with no operator text (planned stop, Program end, unknown).
  */
 export function haltCauseText(halt: { kind: string; sourceLabel: string | null } | null): string | null {
-  switch (halt?.kind) {
-    case 'halt':
-      if (halt.sourceLabel === DISK_CANNOT_KEEP_RECORDS_SOURCE) {
-        return "Halted: the disk cannot keep ManyForge's records.";
-      }
-      return 'Halted by the operator.';
-    case 'internal_fault':
-      return 'Halted: internal fault.';
-    case 'stop_failed_halt':
-      return 'Halted: a stop was not confirmed.';
-    case 'runner_loss':
-      return 'Halted: the Program runner stopped answering.';
-    default:
-      return null;
+  if (halt === null || !Object.hasOwn(HALT_CAUSE_REASONS, halt.kind)) {
+    return null;
   }
+  const reason = halt.kind === 'halt' && halt.sourceLabel === DISK_CANNOT_KEEP_RECORDS_SOURCE
+    ? DISK_CANNOT_KEEP_RECORDS_SOURCE : HALT_CAUSE_REASONS[halt.kind];
+  return compactText(reason);
 }
 
 /** Why a run ended. */
 export function runEndPresentation(end: ProgramRunEnd): RunEndPresentation {
   const { details } = end;
-  const error = details.error === undefined ? null : codedErrorText(details.error);
+  const error = details.error === undefined ? null : typedErrorText(details.error);
   switch (end.end_reason) {
     case 'completed':
       return { label: 'Completed', tone: 'neutral', text: 'Completed' };

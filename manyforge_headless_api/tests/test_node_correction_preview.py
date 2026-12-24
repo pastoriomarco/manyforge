@@ -104,7 +104,6 @@ def _operation() -> dict[str, Any]:
                         "positions_rad": [0.1],
                     },
                     "collision_rules": [],
-                    "planner": None,
                     "per_joint_dynamics_limits": {},
                     "motion_interrupt_scopes": [],
                     "runtime_object_bindings": [],
@@ -114,7 +113,7 @@ def _operation() -> dict[str, Any]:
     }
 
 
-def _built(*, unavailable: dict[str, str] | None = None) -> dict[str, Any]:
+def _built(*, unavailable: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "schema_version": "manyforge.program_node_correction_preview_intent.v3",
         "request_key": _KEY,
@@ -181,11 +180,15 @@ def test_preview_sends_the_runner_intent_through_the_manual_preview_path() -> No
     assert execution.principals == [("preview_motion", "operator.7")]
 
 
+_TYPED_REASON = {
+    "code": "goal_frame_motion_preview_unsupported",
+    "details": {},
+    "producer": "program_engine",
+}
+
+
 def test_unavailable_preview_names_its_reason_and_skips_the_native_owner() -> None:
-    reason = {
-        "code": "goal_frame_motion_preview_unsupported",
-        "message": "the native motion preview cannot resolve this goal frame",
-    }
+    reason = {"error": _TYPED_REASON}
     execution = FakeExecution()
     service = _service(
         FakeCore(), FakeManager(), execution, program_runner=_Runner(_built(unavailable=reason))
@@ -201,6 +204,32 @@ def test_unavailable_preview_names_its_reason_and_skips_the_native_owner() -> No
     assert result["preview"] is None
     assert result["preview_check"] is None
     assert execution.requests == []
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        {"code": "goal_frame_motion_preview_unsupported", "message": "retired form"},
+        {"error": {"code": "goal_frame_motion_preview_unsupported", "message": "no"}},
+        {"error": _TYPED_REASON, "message": "extra"},
+        _TYPED_REASON,
+    ],
+)
+def test_unavailable_preview_refuses_anything_but_one_wrapped_typed_error(
+    reason: dict[str, Any],
+) -> None:
+    service = _service(
+        FakeCore(), FakeManager(), FakeExecution(), program_runner=_Runner(_built(unavailable=reason))
+    )
+
+    with pytest.raises(HeadlessApiError) as raised:
+        service.program_node_correction_preview(
+            _RUN,
+            ProgramNodeCorrectionPreviewRequest.model_validate(_body()),
+            TrustedAttribution(),
+        )
+
+    assert raised.value.code == "program_runner_response_invalid"
 
 
 @pytest.mark.parametrize(

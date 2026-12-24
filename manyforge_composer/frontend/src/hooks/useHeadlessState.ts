@@ -17,7 +17,7 @@ import {
   parseSignalSamples,
 } from '../api/parsers/components';
 import type { CellState } from '../types/components';
-import type { CommandRow, RunnerCommandRowKind } from '../types/api';
+import type { RunnerCommandRow } from '../types/api';
 import {
   parseApiErrorDto,
   parseAuthoringWorkspaceContainment,
@@ -71,39 +71,6 @@ function isObservationText(value: unknown): value is string {
   // need no per-coordinate buffer allocation to enforce the wire byte limit.
   return typeof value === 'string' && value.length > 0 && value.length <= 2048
     && (value.length <= 682 || observationTextEncoder.encode(value).length <= 2048);
-}
-
-function sameExecutionObservationTargets(
-  current: readonly ExecutionObservationTarget[],
-  candidate: readonly ExecutionObservationTarget[],
-): boolean {
-  return current.length === candidate.length
-    && current.every((target, index) => {
-      const next = candidate[index];
-      return target.controllableComponentId === next.controllableComponentId
-        && target.commandTargetId === next.commandTargetId
-        && target.sourceEpoch === next.sourceEpoch
-        && sameStrings(target.sourceJointNames, next.sourceJointNames)
-        && sameStrings(target.compiledJointNames, next.compiledJointNames)
-        && sameStrings(target.coordinateKinds, next.coordinateKinds)
-        && target.positionsSi.length === next.positionsSi.length
-        && target.positionsSi.every((value, joint) => value === next.positionsSi[joint]);
-    });
-}
-
-function sameExecutionObservationFrame(
-  current: ExecutionObservationFrame,
-  candidate: ExecutionObservationFrame,
-): boolean {
-  return current.applicationStartId === candidate.applicationStartId
-    && current.sourceEpoch === candidate.sourceEpoch
-    && current.sourceSequence === candidate.sourceSequence
-    && current.cellId === candidate.cellId
-    && current.retainedBundleId === candidate.retainedBundleId
-    && current.graphRevision === candidate.graphRevision
-    && sameExecutionObservationTargets(current.targets, candidate.targets)
-    && sameExecutionObservationTargets(current.measuredTargets, candidate.measuredTargets)
-    && JSON.stringify(current.springCompressions ?? []) === JSON.stringify(candidate.springCompressions ?? []);
 }
 
 export function parseExecutionObservationFrame(raw: unknown): ExecutionObservationFrame {
@@ -293,7 +260,7 @@ export interface HeadlessStateAdmission {
   reason: string | null;
 }
 
-const CONTROL_PROTOCOL_VERSION = 'manyforge.execution_control.v6';
+const CONTROL_PROTOCOL_VERSION = 'manyforge.execution_control.v7';
 const EXECUTION_COMMAND_SCHEMA = 'manyforge.execution_command.v2';
 // Starts, resumes and recovery actions are admitted by Composer, which checks
 // the shared Draft (an unapplied Draft refuses Execute/Run/Resume/Retry).
@@ -302,7 +269,7 @@ const HTTP_ADMITTED_COMMANDS = new Set<ExecutionControlCommandKind>([
   'program_resume_halt', 'operation_start', 'execution_recovery',
 ]);
 /** A receipt's runner row (OD-214), or null for a command the runner does not own. */
-function receiptCommandRow(value: unknown): CommandRow<RunnerCommandRowKind> | null {
+function receiptCommandRow(value: unknown): RunnerCommandRow | null {
   if (value === undefined) throw new Error('Execution command receipt omitted its command row.');
   return value === null ? null : parseRunnerCommandRow(value, 'receipt.command');
 }
@@ -449,7 +416,7 @@ export interface ExecutionCommandReceipt {
    * A runner command's row as it stood at acceptance (OD-214): its end is
    * read from `runner_commands` in the cycle status. Null for other kinds.
    */
-  command: CommandRow<RunnerCommandRowKind> | null;
+  command: RunnerCommandRow | null;
 }
 
 export interface RuntimeFrameIdentity {
@@ -477,9 +444,6 @@ export function admitHeadlessState(
   // A different application start is accepted at once (the browser's resync
   // on a new start); within one start snapshots are ordered by sequence.
   if (candidate.applicationStartId === current.applicationStartId) {
-    if (candidate.snapshotSequence < current.snapshotSequence) {
-      return { accepted: false, reason: 'Headless snapshot sequence regressed.' };
-    }
     if (candidate.snapshotSequence === current.snapshotSequence
       && !sameAuthoringWorkspaceIdentity(
         candidate.authoringWorkspace,
@@ -545,6 +509,19 @@ function recordField(value: unknown): Record<string, unknown> | null {
     ? value as Record<string, unknown>
     : null;
 }
+type HistoryMark = Readonly<{ applicationStartId: string; lastSequence: number }>;
+
+function parseHistoryMark(value: unknown): HistoryMark | null {
+  if (value === null) return null;
+  const row = recordField(value);
+  if (!row || !isApplicationStartId(row.application_start_id)
+    || typeof row.last_sequence !== 'number' || !Number.isSafeInteger(row.last_sequence)
+    || row.last_sequence < 0) {
+    throw new Error('Invalid History watermark.');
+  }
+  return { applicationStartId: row.application_start_id, lastSequence: row.last_sequence };
+}
+
 
 /** What one Scene-runtime pose source contributes to the viewer. */
 function poseSourceViewerKey(value: unknown): unknown {
@@ -855,7 +832,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
   private controlStaleReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private controlSessionNumber: number | null = null;
   private controlSnapshotBarrierPending = true;
-  private controlServerSequence = 0n;
   private controlClientSequence = 0;
   private controlHeartbeatConfirmed = false;
   private lastControlEchoSequence = 0;
@@ -911,7 +887,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
   private observationReceivedOnSocket = false;
   private shellTimer: ReturnType<typeof setTimeout> | null = null;
   private viewerFrame: number | ReturnType<typeof setTimeout> | null = null;
-  private observationFrame: number | ReturnType<typeof setTimeout> | null = null;
   private latest: ComposerHeadlessState | null = null;
   private latestExecutionObservation: ExecutionObservationFrame | null = null;
   private appliedExecutionObservation: ExecutionObservationFrame | null = null;
@@ -949,6 +924,9 @@ export class HeadlessStateSource implements ExecutionObservationReader {
     return () => this.operationProgressListeners.delete(listener);
   };
   readonly subscribeGlobalRules = this.subscribeOperationProgress;
+  private historyMark: HistoryMark | null = null;
+  readonly getHistoryMark = () => this.historyMark;
+  readonly subscribeHistory = this.subscribeOperationProgress;
   // The pushed cell facts; they share the
   // progress listeners (all are event-pump facts beside the shell).
   private cellState: CellState = EMPTY_CELL_STATE;
@@ -1021,7 +999,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
       'synchronizing',
       'Updating the live robot view for the current model.',
     );
-    this.cancelObservationFrame();
     this.appliedExecutionObservation = frame;
     this.sendObservationCredit(frame);
   };
@@ -1246,7 +1223,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
       clientSequence,
     };
     const command = {
-      schema_version: CONTROL_PROTOCOL_VERSION,
       message_kind: 'command',
       control_session_number: sessionNumber,
       client_sequence: clientSequence,
@@ -1515,11 +1491,11 @@ export class HeadlessStateSource implements ExecutionObservationReader {
   private clearControlSession(reason: string): void {
     this.operationProgress = EMPTY_OPERATION_PROGRESS;
     this.globalRules = null;
+    this.historyMark = null;
     this.cellState = EMPTY_CELL_STATE;
     for (const listener of this.operationProgressListeners) listener();
     this.controlSessionNumber = null;
     this.controlSnapshotBarrierPending = true;
-    this.controlServerSequence = 0n;
     this.executionControl = null;
     this.executionTargetsWire = null;
     this.controlClientSequence = 0;
@@ -1604,11 +1580,12 @@ export class HeadlessStateSource implements ExecutionObservationReader {
         }
         const record = raw as Record<string, unknown>;
         incidentMessage = controlIncidentMessage(record);
-        if (record.schema_version !== CONTROL_PROTOCOL_VERSION) {
-          throw new Error('Control protocol version is unsupported.');
-        }
         const kind = record.message_kind;
         if (kind === 'server_hello') {
+          // The version is checked once, at the first frame (C22, OD-509).
+          if (record.schema_version !== CONTROL_PROTOCOL_VERSION) {
+            throw new Error('Control protocol version is unsupported.');
+          }
           if (this.controlSessionNumber !== null
             || !Number.isSafeInteger(record.control_session_number)
             || (record.control_session_number as number) < 1
@@ -1623,7 +1600,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
           }
           this.controlSessionNumber = record.control_session_number as number;
           this.controlSnapshotBarrierPending = true;
-          this.controlServerSequence = 0n;
           this.controlClientSequence = 0;
           this.controlHeartbeatConfirmed = false;
           this.lastControlEchoSequence = 0;
@@ -1643,13 +1619,20 @@ export class HeadlessStateSource implements ExecutionObservationReader {
           this.scheduleControlHeartbeatWatch(serial, socket);
           return;
         }
+        if (kind === 'error') {
+          // The one typed frame sent before the server closes the link (C21).
+          const typed = record.error;
+          const text = typed !== null && typeof typed === 'object'
+            && typeof (typed as Record<string, unknown>).message === 'string'
+            ? (typed as Record<string, string>).message : 'Control connection closed.';
+          this.publishError(text);
+          return;
+        }
         if (this.controlSessionNumber === null
           || record.control_session_number !== this.controlSessionNumber
-          || !canonicalPositiveU64(record.server_sequence)
-          || BigInt(record.server_sequence) <= this.controlServerSequence) {
+          || !canonicalPositiveU64(record.server_sequence)) {
           throw new Error('Control server sequence or session is invalid.');
         }
-        this.controlServerSequence = BigInt(record.server_sequence);
         if (kind === 'heartbeat_challenge') {
           const semanticStatus = record.semantic_status;
           const semanticReason = record.semantic_reason;
@@ -1702,7 +1685,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
           this.controlClientSequence += 1;
           this.lastControlEchoSequence = this.controlClientSequence;
           socket.send(JSON.stringify({
-            schema_version: CONTROL_PROTOCOL_VERSION,
             message_kind: 'heartbeat_echo',
             control_session_number: this.controlSessionNumber,
             client_sequence: String(this.controlClientSequence),
@@ -1740,25 +1722,31 @@ export class HeadlessStateSource implements ExecutionObservationReader {
           const clientSequence = receipt.client_sequence;
           const disposition = receipt.disposition;
           const code = receipt.code;
-          if (!canonicalPositiveU64(clientSequence) || typeof code !== 'string'
-            || receipt.schema_version !== 'manyforge.execution_command_receipt.v3'
-            || (receipt.request_key !== null && !isRequestKey(receipt.request_key))
-            || receipt.control_session_number !== this.controlSessionNumber
-            || !canonicalPositiveU64(record.received_client_sequence)
-            || BigInt(record.received_client_sequence as string)
-              < BigInt(receipt.client_sequence as string)
-            || !canonicalPositiveU64(receipt.received_server_sequence)
-            || !canonicalPositiveU64(receipt.received_monotonic_ns)
-            || !Number.isSafeInteger(receipt.execution_control_revision)
-            || (receipt.execution_control_revision as number) < 1
-            || !canonicalPositiveU64(record.emitted_monotonic_ns)
-            || BigInt(record.emitted_monotonic_ns)
-              < BigInt(receipt.received_monotonic_ns)
-            || !['received', 'rejected', 'joined', 'already_current', 'no_effect']
-              .includes(String(disposition))) {
-            throw new Error('Control command receipt is invalid.');
+          let command: RunnerCommandRow | null;
+          try {
+            if (!canonicalPositiveU64(clientSequence) || typeof code !== 'string'
+              || receipt.schema_version !== 'manyforge.execution_command_receipt.v3'
+              || (receipt.request_key !== null && !isRequestKey(receipt.request_key))
+              || receipt.control_session_number !== this.controlSessionNumber
+              || !canonicalPositiveU64(record.received_client_sequence)
+              || BigInt(record.received_client_sequence as string)
+                < BigInt(receipt.client_sequence as string)
+              || !canonicalPositiveU64(receipt.received_server_sequence)
+              || !canonicalPositiveU64(receipt.received_monotonic_ns)
+              || !Number.isSafeInteger(receipt.execution_control_revision)
+              || (receipt.execution_control_revision as number) < 1
+              || !canonicalPositiveU64(record.emitted_monotonic_ns)
+              || BigInt(record.emitted_monotonic_ns)
+                < BigInt(receipt.received_monotonic_ns)
+              || !['received', 'rejected', 'joined', 'already_current', 'no_effect']
+                .includes(String(disposition))) {
+              throw new Error('Control command receipt is invalid.');
+            }
+            command = receiptCommandRow(receipt.command);
+          } catch (reason) {
+            this.settleUnreadableReceipt(receipt);
+            throw reason;
           }
-          const command = receiptCommandRow(receipt.command);
           const pending = this.commandReceipts.get(clientSequence);
           this.admitControlWatermark(record.received_client_sequence);
           if (pending !== undefined) {
@@ -1784,11 +1772,12 @@ export class HeadlessStateSource implements ExecutionObservationReader {
             };
             if (parsed.disposition === 'rejected') {
               const cause = record.result;
-              // Only a result addressed to this exact receipt is its cause.
+              // The receipt is this command's (matched by its client
+              // sequence above); its result is its cause when it names the
+              // receipt's code (C24: the one typed settlement keeps its details).
               const addressed = cause !== null && typeof cause === 'object'
                 && !Array.isArray(cause)
                 && (cause as Record<string, unknown>).code === code
-                && (cause as Record<string, unknown>).client_sequence === clientSequence
                 && typeof (cause as Record<string, unknown>).message === 'string';
               const refusal = new CommandRefusalError(
                 receiptRefusal(code, addressed ? cause : null), { withCode: true },
@@ -1854,9 +1843,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
       throw new Error('Control client watermark is invalid.');
     }
     const watermark = value === null ? 0n : BigInt(value as string);
-    if (watermark < this.lastReceivedClientSequence) {
-      throw new Error('Control client watermark regressed.');
-    }
     this.lastReceivedClientSequence = watermark;
     if (this.deliveryWatermarkLatch !== null && watermark >= this.deliveryWatermarkLatch) {
       this.deliveryWatermarkLatch = null;
@@ -1933,8 +1919,8 @@ export class HeadlessStateSource implements ExecutionObservationReader {
     if (['starting', 'running', 'resetting'].includes(cycle.state)) {
       return true;
     }
-    if (['running', 'intervention_required', 'halting', 'halted', 'stopping',
-      'finalizing'].includes(cycle.run?.state ?? '')) {
+    if (['running', 'intervention_required', 'halting', 'halted', 'stopping']
+      .includes(cycle.run?.state ?? '')) {
       return true;
     }
     return (snapshot.executionControlStatus?.manualOperations ?? [])
@@ -1972,6 +1958,29 @@ export class HeadlessStateSource implements ExecutionObservationReader {
     if (this.controlStateInvalidCause !== null) return;
     this.controlStateInvalidCause = cause;
     this.refreshControlCondition();
+  }
+
+  /**
+   * A receipt that cannot be read still names its command (session and
+   * client sequence): that command settles as unconfirmed instead of staying
+   * pending, so a Stop does not show Stopping forever. The latch that
+   * follows keeps commands other than Stop disabled until Reconnect.
+   */
+  private settleUnreadableReceipt(receipt: Record<string, unknown>): void {
+    const clientSequence = receipt.client_sequence;
+    if (typeof clientSequence !== 'string'
+      || receipt.control_session_number !== this.controlSessionNumber) return;
+    const pending = this.commandReceipts.get(clientSequence);
+    if (pending === undefined) return;
+    this.commandReceipts.delete(clientSequence);
+    if (pending.deliveryTimer !== null) clearTimeout(pending.deliveryTimer);
+    if (this.ordinaryControlPending === clientSequence) this.ordinaryControlPending = null;
+    if (this.runtimeScaleControlPending === clientSequence) {
+      this.runtimeScaleControlPending = null;
+    }
+    pending.reject(new CommandDeliveryUnconfirmedError(
+      COMMAND_DELIVERY_UNCONFIRMED, { command: pending.command },
+    ));
   }
 
   private replaceControlConnection(reason: string): void {
@@ -2019,10 +2028,13 @@ export class HeadlessStateSource implements ExecutionObservationReader {
       const globalRules = globalRulesPresent
         ? parseGlobalRuleStatus(shellRecord.global_rules) : null;
       delete shellRecord.global_rules;
+      const historyPresent = 'history' in shellRecord;
+      const history = historyPresent ? parseHistoryMark(shellRecord.history) : null;
+      delete shellRecord.history;
       const cellFacts = parseCellFacts(shellRecord);
       for (const name of CELL_FACT_KEYS) delete shellRecord[name];
       const cellFactsPresent = Object.keys(cellFacts).length > 0;
-      const progressOnly = kind === 'delta' && (progressPresent || globalRulesPresent || cellFactsPresent)
+      const progressOnly = kind === 'delta' && (progressPresent || globalRulesPresent || historyPresent || cellFactsPresent)
         && Object.keys(shellRecord).every((name) => name === 'complete');
       let candidate: ComposerHeadlessState;
       let candidateExecutionTargetsWire = this.executionTargetsWire;
@@ -2193,21 +2205,23 @@ export class HeadlessStateSource implements ExecutionObservationReader {
         this.deliveryRevisionLatch = null;
         this.resolveCommandDeliveryLatch();
       }
-      if (progressPresent || globalRulesPresent || cellFactsPresent || kind === 'snapshot') {
+      if (progressPresent || globalRulesPresent || historyPresent || cellFactsPresent || kind === 'snapshot') {
         if (progressPresent || kind === 'snapshot') {
           this.operationProgress = progress ?? EMPTY_OPERATION_PROGRESS;
         }
         if (globalRulesPresent || kind === 'snapshot') this.globalRules = globalRules;
+        if (historyPresent || kind === 'snapshot') this.historyMark = history;
         if (cellFactsPresent || kind === 'snapshot') {
-          this.cellState = kind === 'snapshot'
+          const nextCellState: CellState = kind === 'snapshot'
             ? { ...EMPTY_CELL_STATE, ...cellFacts }
             : { ...this.cellState, ...cellFacts };
+          // Unchanged facts keep the previous object, so consumers don't re-render.
+          if (!sameCellState(this.cellState, nextCellState)) this.cellState = nextCellState;
         }
         for (const listener of this.operationProgressListeners) listener();
       }
       if (canonicalPositiveU64(record.state_sequence)) {
         socket.send(JSON.stringify({
-          schema_version: CONTROL_PROTOCOL_VERSION,
           message_kind: 'state_applied',
           control_session_number: this.controlSessionNumber,
           state_sequence: record.state_sequence,
@@ -2304,7 +2318,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
     );
     try {
       socket.send(JSON.stringify({
-        schema_version: CONTROL_PROTOCOL_VERSION,
         message_kind: 'client_incident',
         control_session_number: sessionNumber,
         client_sequence: String(this.controlClientSequence),
@@ -2390,7 +2403,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
       // not request or replay motion missed while hidden or disconnected.
       this.sendObservationCredit(null);
     };
-    let lastDelivery: ExecutionObservationFrame | null = null;
     socket.onmessage = (message) => {
       if (serial !== this.observationSerial) return;
       try {
@@ -2399,36 +2411,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
           JSON.parse(String(message.data)) as unknown,
         );
         const current = this.latestExecutionObservation;
-        if (lastDelivery !== null && candidate.deliverySequence! <= lastDelivery.deliverySequence!) {
-          if (candidate.deliverySequence !== lastDelivery.deliverySequence
-            || JSON.stringify(candidate) !== JSON.stringify(lastDelivery)) {
-            socket.close(4002, 'invalid viewer delivery sequence');
-            return;
-          }
-          if (this.appliedExecutionObservation === current) this.sendObservationCredit(current);
-          return;
-        }
-        lastDelivery = candidate;
-        if (
-          current !== null
-          && candidate.applicationStartId === current.applicationStartId
-          && candidate.sourceEpoch === current.sourceEpoch
-          && candidate.sourceSequence < current.sourceSequence
-        ) {
-          socket.close(4002, 'non-monotonic execution observation');
-          return;
-        }
-        if (
-          current !== null
-          && candidate.sourceSequence === current.sourceSequence
-          && candidate.applicationStartId === current.applicationStartId
-          && candidate.sourceEpoch === current.sourceEpoch
-        ) {
-          if (!sameExecutionObservationFrame(current, candidate)) {
-            socket.close(4002, 'changed execution observation at one sequence');
-            return;
-          }
-        }
         recordViewerObservationReceived(
           {
             applicationStartId: candidate.applicationStartId,
@@ -2443,14 +2425,15 @@ export class HeadlessStateSource implements ExecutionObservationReader {
         this.latestExecutionObservation = delivered;
         this.scheduleOutsideExpiry(delivered, receivedAt);
         this.publishObservationTransportStatus('live', null);
-        this.scheduleExecutionObservation();
       } catch {
         this.publishObservationTransportStatus(
           'reconnecting',
           'The live measured-state viewer received an invalid sample and is reconnecting.',
         );
         socket.close(4002, 'invalid execution observation');
+        return;
       }
+      for (const listener of this.executionObservationListeners) listener();
     };
     socket.onerror = () => {
       if (
@@ -2699,28 +2682,11 @@ export class HeadlessStateSource implements ExecutionObservationReader {
     }
   }
 
-  private scheduleExecutionObservation(): void {
-    if (this.observationFrame !== null) return;
-    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-      this.observationFrame = window.requestAnimationFrame(
-        () => this.flushExecutionObservation(),
-      );
-    } else {
-      this.observationFrame = setTimeout(() => this.flushExecutionObservation(), 16);
-    }
-  }
-
-  private flushExecutionObservation(): void {
-    this.observationFrame = null;
-    for (const listener of this.executionObservationListeners) listener();
-  }
-
   private clearExecutionObservation(): void {
     this.invalidateOutsideObservation();
     if (this.latestExecutionObservation === null) return;
     this.latestExecutionObservation = null;
     this.appliedExecutionObservation = null;
-    this.cancelObservationFrame();
     for (const listener of this.executionObservationListeners) listener();
   }
 
@@ -2797,7 +2763,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
   }
 
   private discardUnappliedExecutionObservation(): void {
-    this.cancelObservationFrame();
     if (this.latestExecutionObservation === this.appliedExecutionObservation) return;
     this.latestExecutionObservation = this.appliedExecutionObservation;
     for (const listener of this.executionObservationListeners) listener();
@@ -2833,18 +2798,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
     this.viewerFrame = null;
   }
 
-  private cancelObservationFrame(): void {
-    if (this.observationFrame === null) return;
-    if (typeof this.observationFrame === 'number'
-      && typeof window !== 'undefined'
-      && typeof window.cancelAnimationFrame === 'function') {
-      window.cancelAnimationFrame(this.observationFrame);
-    } else {
-      clearTimeout(this.observationFrame as ReturnType<typeof setTimeout>);
-    }
-    this.observationFrame = null;
-  }
-
   private cancelStatePublications(): void {
     if (this.shellTimer !== null) clearTimeout(this.shellTimer);
     this.shellTimer = null;
@@ -2855,6 +2808,26 @@ export class HeadlessStateSource implements ExecutionObservationReader {
 }
 
 const EMPTY_CELL_STATE: CellState = { components: null, latch: null, io: null, readiness: null };
+/** Value equality of parsed (plain JSON-shaped) cell facts. */
+function sameCellFact(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, index) => sameCellFact(item, b[index]));
+  }
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length
+    && keys.every((key) => key in right && sameCellFact(left[key], right[key]));
+}
+
+function sameCellState(a: CellState, b: CellState): boolean {
+  return sameCellFact(a.components, b.components) && sameCellFact(a.latch, b.latch)
+    && sameCellFact(a.io, b.io) && sameCellFact(a.readiness, b.readiness);
+}
+
 /** `/ws/control` event names, carried as shell facts. */
 const CELL_FACT_KEYS = ['component_state', 'cell_latch', 'io_signals', 'run_readiness'] as const;
 

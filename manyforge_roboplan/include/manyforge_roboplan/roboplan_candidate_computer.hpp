@@ -104,12 +104,16 @@ struct RoboPlanCandidateRequestDTO final {
   std::optional<std::int64_t> diagnostic_deadline_ns{};
   /// Filled by the process client from the cell's observed-state sources.
   RoboPlanOtherCoordinatesDTO other_coordinates{};
+  std::optional<core::BlendInputDTO> blend{};
 };
 
-/// Caller-owned bounded-control hooks. The production wrapper supplies these
-/// from the Kernel clock and its killable worker lifecycle. RoboPlan 0.8 has no
-/// cooperative cancellation hook inside every opaque numerical phase, so the
-/// process wrapper remains the final cancellation authority.
+/// Caller-owned bounded-control hooks. The production worker supplies these
+/// from its request deadlines and the client's cancel word. They are checked
+/// between phases; `cancellation_requested` is also RoboPlan's stop request
+/// inside every RRT and shortcut iteration and before every IK try (patch
+/// 0020). TOPP-RA and Cartesian planning and timing are checked at their
+/// boundaries only; the process client kills a worker that does not answer a
+/// cancel in time.
 struct RoboPlanCandidateControl final {
   std::function<bool()> cancellation_requested;
   std::function<bool()> deadline_expired;
@@ -148,10 +152,10 @@ struct RoboPlanCandidateComputerConfig final {
 
 /// Serialized native candidate computation over one exact worker-owned
 /// retained model projection. The worker never shares this mutable RoboPlan
-/// Scene with another computation; its process supervisor provides hard
-/// cancellation for opaque planner calls. Planning, IK, shortcutting and
-/// TOPP-RA are RoboPlan-owned; authoritative validation, collision admission
-/// and dispatch remain Kernel responsibilities.
+/// Scene with another computation; its process supervisor kills a worker that
+/// does not answer a cancel (RoboPlanCandidateControl). Planning, IK,
+/// shortcutting and TOPP-RA are RoboPlan-owned; authoritative validation,
+/// collision admission and dispatch remain Kernel responsibilities.
 class RoboPlanCandidateComputer final {
  public:
   RoboPlanCandidateComputer(
@@ -166,7 +170,8 @@ class RoboPlanCandidateComputer final {
   [[nodiscard]] core::Result<core::TrajectoryDTO> compute(
       const RoboPlanCandidateRequestDTO& request,
       const RoboPlanCandidateControl& control = {},
-      std::optional<core::ControlledStateDTO>* qualified_target = nullptr);
+      std::optional<core::ControlledStateDTO>* qualified_target = nullptr,
+      std::optional<core::BlendSplitDTO>* blend_split = nullptr);
 
   [[nodiscard]] core::Result<std::vector<double>> solve_ik(
       const core::Pose3DTO& goal,
@@ -182,6 +187,12 @@ class RoboPlanCandidateComputer final {
   }
 
  private:
+  [[nodiscard]] core::Result<core::TrajectoryDTO> compute_candidate(
+      const RoboPlanCandidateRequestDTO& request,
+      const RoboPlanCandidateControl& control,
+      std::optional<core::ControlledStateDTO>* qualified_target,
+      std::optional<core::BlendSplitDTO>* blend_split);
+
   std::shared_ptr<roboplan::Scene> scene_;
   RoboPlanCandidateBindingDTO binding_;
   RoboPlanCandidateComputerConfig config_;

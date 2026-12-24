@@ -41,7 +41,6 @@ from .held_run_authoring import held_run_draft_edit_allowed
 from .native import HeadlessApiError
 from .identity import causal_display
 from .program_cycle import (
-    PROGRAM_CONTROL_STATE_SCHEMA,
     ProgramCycleFrameDTO,
     program_cycle_control_key,
     program_operation_failures,
@@ -123,7 +122,14 @@ class ControlStateSubscription:
 
 
 class ControlStateUnavailableError(RuntimeError):
-    """The owner inputs do not yet form one coherent control snapshot."""
+    """The owner inputs do not yet form one coherent control snapshot.
+
+    ``code`` is the catalog token the semantic status carries as its reason.
+    """
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,6 +327,20 @@ def _without_ages(value: Any) -> Any:
     return value
 
 
+def _node_policies_text(run: dict[str, Any]) -> str | None:
+    """A run capture's node policies as exact JSON text (types kept: ``1``,
+    ``1.0`` and ``true`` differ), or ``None`` when they are not plain JSON."""
+
+    capture = run.get("capture")
+    policies = capture.get("node_policies") if isinstance(capture, dict) else None
+    if not isinstance(policies, list):
+        return None
+    try:
+        return json.dumps(policies, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return None
+
+
 def _shell_key(shell: dict[str, Any]) -> tuple[Any, ...]:
     return (
         control_shell_fact_key(shell, "runtime"),
@@ -424,7 +444,7 @@ def _component_model_events(facts: ComponentOverviewFacts) -> dict[str, Any]:
 
     Values are the complete current values (all components, all signals);
     while the host's model can't be read each is null ("unavailable"), never
-    the last values.
+    the last values. Readiness uses the admission this same shell publishes.
     """
 
     model = facts.component_model
@@ -442,6 +462,9 @@ def _component_model_events(facts: ComponentOverviewFacts) -> dict[str, Any]:
                 manual_operation_in_progress=manual_operation_resident(
                     facts.execution_control_response
                 ),
+                authoring_allowed=(
+                    facts.authoring_admission.get("authoring_allowed") is True
+                ),
             )
         ),
     }
@@ -456,6 +479,7 @@ class HeadlessControlStateSource:
         ingress: ExecutionControlIngress,
         *,
         program_status: Callable[[], ProgramStatusSubscriptionPort] | None,
+        history_watermark: Callable[[], dict[str, Any] | None] | None = None,
         incident_recorder: Callable[..., dict[str, Any]] | None = None,
         program_failure_observer: Callable[[str], dict[str, Any]] | None = None,
         runner_command_observer: Callable[[dict[str, Any]], None] | None = None,
@@ -466,6 +490,7 @@ class HeadlessControlStateSource:
         # Opens one pushed Program control-state subscription; None: the
         # Program state is read on demand instead.
         self._program_status = program_status
+        self._history_watermark = history_watermark
         self._incident_recorder = incident_recorder
         self._diagnostic_origin_ns = time.monotonic_ns()
         self._diagnostics = {
@@ -507,6 +532,7 @@ class HeadlessControlStateSource:
         self._published_observation_key: str | None = None
         self._observation_refresh_requested = False
         self._cold_wake: asyncio.Event | None = None
+        self._owner_refresh_requested = False
         self._program_wake: asyncio.Event | None = None
         self._program_source_current = False
         self._program_source_log_ns: int | None = None
@@ -529,6 +555,10 @@ class HeadlessControlStateSource:
         # The caller of a hold-releasing command, by its key (OD-457).
         self._release_caller = release_caller
         self._program_failure_control_revision: int | None = None
+        # The node policies of the last validated run capture, as exact JSON
+        # text, and their digest: a frame repeating them is not re-encoded in
+        # RFC 8785 (workflow item, OD-470 (z)).
+        self._verified_node_policies: tuple[str, str] | None = None
         self._program_failures: dict[str, _ProgramFailureOccurrence] = {}
         self._program_failures_resend = False
         self._program_failure_observer_failed = False
@@ -548,6 +578,15 @@ class HeadlessControlStateSource:
         if loop is not None and not loop.is_closed():
             if not scheduled:
                 loop.call_soon_threadsafe(self._drain_pump_facts)
+
+    def pump_fact(self, name: str) -> Any:
+        """The newest ``operation_progress`` or ``global_rules`` value, the
+        one the next shell carries (memory only; for the REST reads)."""
+
+        with self._progress_lock:
+            if name in self._pending_pump_facts:
+                return self._pending_pump_facts[name]
+        return self._pump_facts[name]
 
     def _drain_pump_facts(self) -> None:
         with self._progress_lock:
@@ -731,7 +770,6 @@ class HeadlessControlStateSource:
                 return
             first, count = now, 1
             self._source_incidents[source] = (first, count)
-            _LOGGER.warning("Control source unavailable: %s", source)
         else:
             if active is None:
                 return
@@ -899,6 +937,7 @@ class HeadlessControlStateSource:
         self._shell = None
         self._shell_key = None
         self._cold_wake = None
+        self._owner_refresh_requested = False
         self._semantic_reason = None
         if self._program_demand:
             return
@@ -910,9 +949,19 @@ class HeadlessControlStateSource:
 
     def notify_cold(self) -> None:
         loop = self._loop
+        if loop is not None:
+            loop.call_soon_threadsafe(self._request_owner_refresh)
+
+    def notify_history(self) -> None:
+        loop = self._loop
         wake = self._cold_wake
         if loop is not None and wake is not None:
             loop.call_soon_threadsafe(wake.set)
+
+    def _request_owner_refresh(self) -> None:
+        self._owner_refresh_requested = True
+        if self._cold_wake is not None:
+            self._cold_wake.set()
 
     def notify_motion_settled(self) -> None:
         """Publish the rest pose once after any motion operation settles.
@@ -930,8 +979,7 @@ class HeadlessControlStateSource:
 
     def _request_observation_refresh(self) -> None:
         self._observation_refresh_requested = True
-        if self._cold_wake is not None:
-            self._cold_wake.set()
+        self._request_owner_refresh()
 
     def notify_control(self) -> None:
         """Refresh non-Program facts after one accepted control effect.
@@ -966,7 +1014,7 @@ class HeadlessControlStateSource:
 
     def current(self) -> ControlStateFrame:
         if not self._is_synchronized():
-            raise ControlStateUnavailableError("control state is not synchronized")
+            raise ControlStateUnavailableError("control_projection_synchronizing")
         return self._frame("critical")
 
     def semantic_context(self) -> ControlSemanticContext:
@@ -1033,22 +1081,37 @@ class HeadlessControlStateSource:
             and facts.program_cycle == cycle
         )
 
-    def _frame(self, event_class: str) -> ControlStateFrame:
+    def _frame(
+        self,
+        event_class: str,
+        control: ExecutionControlProjectionDTO | None = None,
+    ) -> ControlStateFrame:
+        """``control``: the projection of the current cycle the caller
+        already built (an accepted Program frame); else it is built here."""
+
         assert self._cycle is not None
         assert self._shell is not None
         return ControlStateFrame(
             generation=self._generation,
             event_class=event_class,
-            control=build_control_projection(self._cycle, self._ingress),
+            control=(
+                build_control_projection(self._cycle, self._ingress)
+                if control is None
+                else control
+            ),
             shell={**self._shell, **self._pump_facts},
         )
 
-    def _publish(self, event_class: str) -> None:
+    def _publish(
+        self,
+        event_class: str,
+        control: ExecutionControlProjectionDTO | None = None,
+    ) -> None:
         if not self._is_synchronized():
             return
         self._generation += 1
         self._publications[event_class] += 1
-        frame = self._frame(event_class)
+        frame = self._frame(event_class, control)
         self._published_observation_key = execution_observation_values_key(
             frame.shell.get("execution_control_state")
         )
@@ -1080,8 +1143,25 @@ class HeadlessControlStateSource:
         # identity must not poison recovery or publish new command freshness.
         ProgramCycleFrameDTO.model_validate(cycle)
         if cycle["run"] is not None:
-            HeadlessService._validate_program_run_snapshot(cycle["run"])
-        build_control_projection(cycle, self._ingress)
+            policies = _node_policies_text(cycle["run"])
+            HeadlessService._validate_program_run_snapshot(
+                cycle["run"],
+                node_policy_digest=(
+                    self._verified_node_policies[1]
+                    if policies is not None
+                    and self._verified_node_policies is not None
+                    and self._verified_node_policies[0] == policies
+                    else None
+                ),
+            )
+            if policies is not None:
+                # Validated: the capture's digest is these policies' digest.
+                self._verified_node_policies = (
+                    policies, cycle["run"]["capture"]["node_policy_digest"]
+                )
+        # Built once: it validates the cycle here and is this publication's
+        # projection (its freshness issued once).
+        control = build_control_projection(cycle, self._ingress)
         self._program_source_current = True
         self._source_transition("program", failed=False)
         self._cycle = cycle
@@ -1100,14 +1180,15 @@ class HeadlessControlStateSource:
                     facts, application_start_id=self._ingress.application_start_id
                 )
             except ControlStateUnavailableError as error:
-                self._semantic_reason = str(error)
+                self._semantic_reason = error.code
                 return
+            shell["history"] = None if self._shell is None else self._shell.get("history")
             self._facts = facts
             self._diagnostics["reductions"] += 1
             self._shell = shell
             self._shell_key = _shell_key(shell)
             self._semantic_reason = None
-        self._publish(event_class)
+        self._publish(event_class, control)
         if (
             event_class == "critical"
             and self._facts is not None
@@ -1289,7 +1370,6 @@ class HeadlessControlStateSource:
             subscription: ProgramStatusSubscriptionPort | None = None
             try:
                 subscription = await _drained_owner_read(self._program_status)
-                previous_sequence = 0
                 while True:
                     value = await _next_program_frame(subscription)
                     if value is None:
@@ -1302,26 +1382,12 @@ class HeadlessControlStateSource:
                             "server_sequence",
                             "event_class",
                         }
-                        or value.get("schema_version")
-                        != PROGRAM_CONTROL_STATE_SCHEMA
                         or value.get("event_class")
                         not in ("critical", "node_progress")
                     ):
                         raise ValueError(
                             "Program control frame has an invalid shape"
                         )
-                    sequence_text = value.get("server_sequence")
-                    if (
-                        not isinstance(sequence_text, str)
-                        or not sequence_text.isascii()
-                        or not sequence_text.isdigit()
-                        or sequence_text.startswith("0")
-                    ):
-                        raise ValueError("Program control sequence is invalid")
-                    sequence = int(sequence_text)
-                    if sequence <= previous_sequence:
-                        raise ValueError("Program control sequence regressed")
-                    previous_sequence = sequence
                     cycle = value.get("program_cycle")
                     if not isinstance(cycle, dict):
                         raise ValueError("Program control state omitted its cycle")
@@ -1433,11 +1499,15 @@ class HeadlessControlStateSource:
             or targets.get("identity") != control.get("identity")
         ):
             targets = control = None
+        # The captured fact objects themselves (never mutated): a shell
+        # rebuilt for a new Program frame keeps their identity, so a session's
+        # delta skips them without comparing their keys (workflow item,
+        # OD-470 (z)).
         return {
-            "runtime": dict(facts.runtime),
-            "alarms": dict(facts.alarms),
+            "runtime": facts.runtime,
+            "alarms": facts.alarms,
             "component_overview": facts.reduce(),
-            "authoring_admission": dict(facts.authoring_admission),
+            "authoring_admission": facts.authoring_admission,
             # Beside the Kernel's Idle admission: whether the existing
             # Program run leaves the Draft editable (one rule, also applied
             # by Composer to every Draft edit).
@@ -1467,6 +1537,7 @@ class HeadlessControlStateSource:
         shell = self._shell_from_facts(
             facts, application_start_id=self._ingress.application_start_id
         )
+        shell["history"] = None if self._history_watermark is None else self._history_watermark()
         return facts, shell, _shell_key(shell)
 
     async def _run_cold_assembler(self) -> None:
@@ -1475,14 +1546,22 @@ class HeadlessControlStateSource:
         retry_seconds = _SOURCE_RETRY_INITIAL_SECONDS
         while self._subscriptions and not self._closed:
             await wake.wait()
-            wake.clear()
             await asyncio.sleep(CONTROL_COLD_COMBINE_NS / 1_000_000_000)
+            wake.clear()
+            owner_refresh = self._owner_refresh_requested
+            self._owner_refresh_requested = False
+            if not owner_refresh and self._shell is not None:
+                history = self._history_watermark() if self._history_watermark is not None else None
+                if self._shell.get("history") != history:
+                    self._shell = {**self._shell, "history": history}
+                    self._publish("cold")
+                continue
             observation_refresh = self._observation_refresh_requested
             self._observation_refresh_requested = False
             try:
                 facts, shell, key = await self._assemble_shell()
             except ControlStateUnavailableError as error:
-                self._semantic_reason = str(error)
+                self._semantic_reason = error.code
                 if self._cycle is not None:
                     # Normal owner read failures are captured as missing facts
                     # by HeadlessService. They are an incident too, not just
@@ -1491,7 +1570,7 @@ class HeadlessControlStateSource:
                 self._observation_refresh_requested |= observation_refresh
                 await asyncio.sleep(retry_seconds)
                 retry_seconds = min(retry_seconds * 2, _SOURCE_RETRY_MAX_SECONDS)
-                wake.set()
+                self._request_owner_refresh()
                 continue
             except (HeadlessApiError, OSError, ValueError):
                 self._semantic_reason = "control_projection_source_unavailable"
@@ -1499,7 +1578,7 @@ class HeadlessControlStateSource:
                 self._observation_refresh_requested |= observation_refresh
                 await asyncio.sleep(retry_seconds)
                 retry_seconds = min(retry_seconds * 2, _SOURCE_RETRY_MAX_SECONDS)
-                wake.set()
+                self._request_owner_refresh()
                 continue
             except Exception:
                 self._semantic_reason = "control_projection_assembly_failed"
@@ -1515,6 +1594,7 @@ class HeadlessControlStateSource:
             )
             changed = (
                 key != self._shell_key
+                or shell["history"] != (self._shell or {}).get("history")
                 or self._facts is None
                 or (
                     observation_refresh

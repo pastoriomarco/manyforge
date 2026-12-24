@@ -13,6 +13,12 @@
 
 namespace manyforge::deployment {
 
+/// The model role of a camera's one model (spec 100 §6.9, OD-471 F2): a
+/// component bound through it is mounted beside a tool and is never the tool.
+inline constexpr std::string_view kCameraModelRoleId = "camera_model";
+/// The model role of a tool's one model (a gripper or a passive tool).
+inline constexpr std::string_view kToolModelRoleId = "tool_model";
+
 /// The cell graph's mount and ownership index, plus the retained kinematic
 /// frame paths built beside it. It is derived data: no state, authority,
 /// lifecycle, id or digest of its own. The Deployment (compiled into the
@@ -47,14 +53,19 @@ class CellKinematicIndex final {
   /// The components mounted directly on `parent`, in graph edge order.
   [[nodiscard]] std::vector<core::ControllableComponentId> children_of(
       const core::ControllableComponentId& parent) const;
-  /// The tool on `parent`'s `interface`: the primary child there (graph
+  /// The tool on `parent`'s `interface`, never a camera (a child bound
+  /// through `kCameraModelRoleId`, OD-471 F2). A tool (bound through
+  /// `kToolModelRoleId`) that carries a tool on its own `flange` passes
+  /// through to that tool (OD-478 Q5: arm flange → D435 bracket, a passive
+  /// tool → gripper), which then stands for it below. Otherwise the primary
+  /// child there (graph
   /// validation requires exactly one primary, on a tool, when two or more
   /// components tagged `tool` share the interface); else the first child that
   /// has a default TCP, so a sibling without a TCP (a camera that is no tool)
   /// needs no mark; else the first child. The graph carries no tags, so two
   /// cases follow from "has a default TCP" rather than from the `tool` tag:
   /// a primary mark on a non-tool beside at most one tool is still honoured,
-  /// and beside a tool without a TCP (a bracket) a non-tool that has one (a
+  /// and beside a tool without a TCP a non-tool that has one (a
   /// camera with a TCP) is chosen, so its TCP becomes the End-effector TCP.
   [[nodiscard]] const core::ControllableComponentId* tool_on(
       const core::ControllableComponentId& parent,
@@ -98,6 +109,9 @@ class CellKinematicIndex final {
   // Parallel to `components_`.
   std::vector<std::optional<core::ComponentDefaultTcpDTO>> default_tcps_;
   std::vector<core::ComponentAttachmentEdgeDTO> edges_;    // graph order
+  // Sorted: the cameras (never a tool) and the tools.
+  std::vector<core::ControllableComponentId> cameras_;
+  std::vector<core::ControllableComponentId> tools_;
   // Sorted by model id; the first owner in graph order per model.
   std::vector<std::pair<core::ModelInstanceId, core::ControllableComponentId>>
       owners_;

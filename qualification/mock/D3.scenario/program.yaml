@@ -1,0 +1,365 @@
+{
+  "api_version": "manyforge.program.v5",
+  "catalog": {
+    "api_version": "manyforge.node_catalog.v4",
+    "content_version": "5.2.0"
+  },
+  "forest": [
+    {
+      "children": [
+        {
+          "children": [
+
+          ],
+          "instance_id": "remove_part",
+          "node_id": "scene.remove_object",
+          "parameters": {
+            "scene_resource_id": "graspable"
+          }
+        },
+        {
+          "children": [
+
+          ],
+          "instance_id": "plan_pick_for_removed_part",
+          "node_id": "planning.plan_pick_sequence",
+          "parameters": {
+            "base_frame": {
+              "component_id": "lite6_robot",
+              "frame_id": "base"
+            },
+            "carrier_frame_ref": {
+              "component_id": "lite_gripper",
+              "frame_id": "tcp"
+            },
+            "motion_options": {
+              "approach_velocity_scale": 0.4,
+              "descend_velocity_scale": 0.2,
+              "retreat_velocity_scale": 0.4
+            },
+            "no_feasible_plan_policy": "condition_failure",
+            "output_key": "pick_place.pick",
+            "synthesis": {
+              "approach_offset_envelope": {
+                "orientation_rpy_max_deg": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "orientation_rpy_min_deg": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "position_max_m": [
+                  0.0,
+                  0.0,
+                  0.08
+                ],
+                "position_min_m": [
+                  0.0,
+                  0.0,
+                  0.08
+                ]
+              },
+              "force_vertical_pick": true,
+              "pick_offset_envelope": {
+                "orientation_rpy_max_deg": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "orientation_rpy_min_deg": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "position_max_m": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "position_min_m": [
+                  0.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "search_strategy": "first_feasible"
+            },
+            "target": {
+              "command_target_id": "arm",
+              "component_id": "lite6_robot"
+            },
+            "tcp_endpoint": {
+              "kind": "current"
+            },
+            "tool_position": {
+              "kind": "linear_m",
+              "value_m": 0.0
+            },
+            "tool_target": {
+              "command_target_id": "gripper",
+              "component_id": "lite_gripper"
+            },
+            "selected_object_id": "graspable"
+          }
+        }
+      ],
+      "instance_id": "lite6_pick_and_place",
+      "node_id": "sequence",
+      "parameters": {
+      }
+    }
+  ],
+  "parameters": [
+    {
+      "constraints": {
+        "max_inclusive": 1.0,
+        "min_exclusive": 0.0
+      },
+      "default": 1.0,
+      "description": "Acceleration scale for all Lite6 pick-and-place moves.",
+      "parameter_id": "acceleration_scale",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "min_inclusive": 0.0
+      },
+      "default": 0.0,
+      "description": "Default Cartesian corner blend radius (m); 0 keeps exact corners.",
+      "parameter_id": "blend_radius_m",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "min_exclusive": 0.0
+      },
+      "default": 0.15,
+      "description": "Maximum TCP linear speed for all Lite6 pick-and-place moves.",
+      "parameter_id": "max_tcp_linear_speed_mps",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "min_exclusive": 0.0
+      },
+      "default": 0.005,
+      "description": "Default Cartesian translation tolerance for motion nodes.",
+      "parameter_id": "translation_tol_m",
+      "type": "float64"
+    },
+    {
+      "constraints": {
+        "max_inclusive": 1.0,
+        "min_exclusive": 0.0
+      },
+      "default": 0.4,
+      "description": "Velocity scale for all Lite6 pick-and-place moves.",
+      "parameter_id": "velocity_scale",
+      "type": "float64"
+    }
+  ],
+  "positions": {
+  },
+  "program_profile": "manyforge-cell-v1",
+  "scene": [
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "xyzw": [
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ]
+        },
+        "position_m": [
+          0.18,
+          -0.25,
+          0.08
+        ]
+      },
+      "resource_roles": [
+        "pick_object"
+      ],
+      "scene_resource_id": "graspable",
+      "shape": {
+        "box_dimensions_m": [
+          0.06,
+          0.015,
+          0.015
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.0,
+          0.0,
+          -0.051
+        ]
+      },
+      "scene_resource_id": "ground",
+      "shape": {
+        "box_dimensions_m": [
+          1.0,
+          1.0,
+          0.1
+        ],
+        "type": "box"
+      }
+    },
+    {
+      "pose": {
+        "frame_ref": {
+          "kind": "cell_frame"
+        },
+        "orientation": {
+          "rpy_deg": [
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "position_m": [
+          0.0,
+          -0.15,
+          0.1
+        ]
+      },
+      "scene_resource_id": "wall",
+      "shape": {
+        "box_dimensions_m": [
+          1.0,
+          0.02,
+          0.2
+        ],
+        "type": "box"
+      }
+    }
+  ],
+  "schema_version": "manyforge.composer_authoring_forest.v2",
+  "blackboard": {
+    "keys": [
+      {
+        "access": "read_write",
+        "description": "Outcome of the latest Observe parts: observed, empty or nothing_recognised.",
+        "key": "bin_pick.observation",
+        "persistence": "run",
+        "type": "string"
+      },
+      {
+        "access": "read_write",
+        "description": "Scene object of the part Select next part chose; the pick, the place and Mark part failed use it.",
+        "key": "bin_pick.part",
+        "persistence": "run",
+        "type": "scene_resource"
+      },
+      {
+        "access": "read_write",
+        "description": "Cell-frame pose of the part Select next part chose.",
+        "key": "bin_pick.part_pose",
+        "persistence": "run",
+        "type": "stored_pose"
+      },
+      {
+        "access": "read_write",
+        "fields": [
+          {
+            "field": "approach_pose",
+            "type": "stored_pose"
+          },
+          {
+            "field": "descend_path",
+            "type": "cartesian_path"
+          },
+          {
+            "field": "pick_pose",
+            "type": "stored_pose"
+          },
+          {
+            "field": "retreat_path",
+            "type": "cartesian_path"
+          },
+          {
+            "field": "retreat_pose",
+            "type": "stored_pose"
+          },
+          {
+            "field": "selected_object_id",
+            "type": "scene_resource"
+          },
+          {
+            "field": "tool_position",
+            "type": "coordinate_position"
+          }
+        ],
+        "key": "pick_place.pick",
+        "persistence": "run",
+        "type": "pick_planning_result"
+      },
+      {
+        "access": "read_write",
+        "fields": [
+          {
+            "field": "approach_pose",
+            "type": "stored_pose"
+          },
+          {
+            "field": "descend_path",
+            "type": "cartesian_path"
+          },
+          {
+            "field": "pick_pose",
+            "type": "stored_pose"
+          },
+          {
+            "field": "retreat_path",
+            "type": "cartesian_path"
+          },
+          {
+            "field": "retreat_pose",
+            "type": "stored_pose"
+          },
+          {
+            "field": "selected_object_id",
+            "type": "scene_resource"
+          },
+          {
+            "field": "tool_position",
+            "type": "coordinate_position"
+          }
+        ],
+        "key": "pick_place.place",
+        "persistence": "run",
+        "type": "pick_planning_result"
+      }
+    ],
+    "namespaces": [
+      {
+        "namespace_id": "bin_pick",
+        "owner": "program"
+      },
+      {
+        "namespace_id": "pick_place",
+        "owner": "program"
+      }
+    ]
+  }
+}

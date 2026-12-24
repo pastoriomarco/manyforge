@@ -604,8 +604,8 @@ def _edit_compiled_controlled_stop_profile(
         if max_stop_time is not None:
             row["default_contract_parameters"]["max_stop_time_s"] = float(max_stop_time)
         # Fallback sequence (stop_fallback_sequence.py).  Writes are canonical:
-        # only a non-empty `fallback_stop_modes`; a legacy Soft substitution
-        # is normalized to [spring_back_hold].  A profile without the field
+        # only a non-empty `fallback_stop_modes`; a document carrying the deleted
+        # `recoverable_substitution_mode` is refused.  A profile without the field
         # keeps the recorded sequence, minus modes no longer below the primary.
         try:
             recorded = recorded_fallback_stop_modes(current)
@@ -690,17 +690,15 @@ def _rename_scene_resource(
         ("graph.runtime_units", graph.get("runtime_units") if isinstance(graph, dict) else None),
     ):
         for index, row in enumerate(rows if isinstance(rows, list) else []):
-            mock_inputs = row.get("mock_inputs") if isinstance(row, dict) else None
-            for input_index, mock_input in enumerate(
-                mock_inputs if isinstance(mock_inputs, list) else []
-            ):
-                input_path = f"{collection}[{index}].mock_inputs[{input_index}]"
-                if isinstance(mock_input, dict) and "geometric_contact" in mock_input:
-                    rename_selections(
-                        mock_input["geometric_contact"], f"{input_path}.geometric_contact"
-                    )
-                else:
-                    rename_selections(mock_input, input_path)
+            for lane, block in row.get("lanes", {}).items():
+                for input_index, mock_input in enumerate(block.get("mock_inputs", [])):
+                    input_path = f"{collection}[{index}].lanes.{lane}.mock_inputs[{input_index}]"
+                    if "geometric_contact" in mock_input:
+                        rename_selections(
+                            mock_input["geometric_contact"], f"{input_path}.geometric_contact"
+                        )
+                    else:
+                        rename_selections(mock_input, input_path)
             configuration = row.get("configuration") if isinstance(row, dict) else None
             path = f"{collection}[{index}].configuration"
             if isinstance(configuration, dict) and isinstance(

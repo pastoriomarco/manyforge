@@ -1,4 +1,5 @@
 #include <manyforge_core/testing/request_key_fixture.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <gtest/gtest.h>
 #include <sqlite3.h>
 #include <unistd.h>
@@ -182,6 +183,9 @@ class ScopedConfigurationCommitFailure final {
 std::function<void(std::span<JournalRecord>)> WriteThrough(SqliteOperationJournal& journal,
                                                            JournalBatchResult* last = nullptr) {
   return [&journal, last](const std::span<JournalRecord> records) {
+    // The Kernel mints each record's sequence as it queues it.
+    static std::uint64_t last_sequence = 0U;
+    for (auto& record : records) record.sequence = ++last_sequence;
     auto result = journal.WriteBatch(records, 0U);
     if (last != nullptr) *last = std::move(result);
   };
@@ -209,7 +213,7 @@ TEST(KernelCellAdmissionSqlite, ConfigurationApplyClaimIsNeverRefusedForStorage)
   failure.armed = true;
   const auto result = owner.AcquireConfigurationApplyClaim(
       intent, [](const auto&, auto, const auto&) { return Result<void>::Ok(); });
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_EQ(failure.commit_failures, 1);
   ASSERT_EQ(written.failures.size(), 1U);
   EXPECT_TRUE(owner.has_unresolved_claims());
@@ -227,6 +231,7 @@ TEST(KernelCellAdmissionSqlite, V12ClaimsAreRefusedNotConvertedAfterTheStopTimin
     SqliteOperationJournal journal(database, CellId("cell.1"));
     ASSERT_TRUE(journal.BeginStart(kTestApplicationStartId, 1, 8U).ok());
     std::array records{JournalRecord{JournalCellClaimAcquired{claim}, "test"}};
+    records[0].sequence = 1U;
     ASSERT_TRUE(journal.WriteBatch(records, 0U).failures.empty());
   }
   sqlite3* legacy = nullptr;
@@ -295,6 +300,7 @@ TEST(KernelCellAdmissionSqlite, ReleaseRecordsTheCausingRequestKey) {
   std::array records{JournalRecord{JournalCellClaimAcquired{claim}, "test"},
                      JournalRecord{JournalCellClaimReleased{claim, wrong_generation, 11}, "test"},
                      JournalRecord{JournalCellClaimReleased{claim, release, 12}, "test"}};
+  for (std::size_t index = 0U; index < records.size(); ++index) records[index].sequence = index + 1U;
   const auto written = journal.WriteBatch(records, 0U);
   ASSERT_EQ(written.failures.size(), 1U);
   EXPECT_EQ(written.failures.front().index, 1U);

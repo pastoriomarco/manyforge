@@ -1,5 +1,6 @@
+import type { DeploymentLane, LaneReadinessProblem } from './deploymentLanes';
 import type { ApplicationStartId } from '../api/applicationIdentity';
-import type { ProgramRunEnd } from './components';
+import type { ApplyResult, IoOutputWriteDetail, ProgramRunEnd, TypedError } from './components';
 import type { ProgramBindingDocument } from './programBindingTransport.generated';
 import type { Nanoseconds } from './nanoseconds';
 import type { AuthoringWorkspaceIdentity } from './headless';
@@ -31,12 +32,30 @@ export interface HealthResponse {
   timestamp: number;
   /** The startup project was not opened; cleared by the next Load or New. */
   startupScenarioNotice?: StartupScenarioNotice | null;
+  rosDiscovery?: RosDiscoveryStatus;
+}
+
+/** The session's effective ROS middleware, domain and discovery (fixed until a restart). */
+export interface RosDiscoveryStatus {
+  discovery: 'this_host' | 'listed_hosts' | 'ros_default' | 'manual';
+  rmw: string;
+  domainId: number;
+  /** The listed hosts as written (discovery `listed_hosts`). */
+  hosts: string[];
+  /** Their resolved addresses. */
+  peers: string[];
+  interface: string | null;
+  shm: 'off' | 'on' | 'unknown';
+  duplicatesCollapsed: boolean;
+  /** One peer kit folder per listed host. */
+  peerKits: string[];
 }
 
 export interface StartupScenarioNotice {
   path: string;
   code: string;
-  message: string;
+  /** The typed reason token behind the code; null without one. */
+  reason: string | null;
 }
 
 export interface CatalogJsonSchema {
@@ -335,7 +354,6 @@ export interface ProgramDocument {
     api_version: 'manyforge.node_catalog.v4';
     content_version: string;
   };
-  compatibility?: Record<string, JsonValue>;
   viewer?: ProgramViewerMetadata;
   scene?: ProgramSceneResource[];
   parameters?: ProgramParameterDeclaration[];
@@ -364,7 +382,6 @@ export interface ProgramAuthoringDiagnostic {
   code: string;
   path: string;
   message: string;
-  severity: 'error';
 }
 
 /**
@@ -544,7 +561,8 @@ export type ScenarioUpgradeConversionKind =
   | 'collision_rules'
   | 'scenario_identity'
   | 'program_profile'
-  | 'lane_labels'
+  | 'compatibility_labels'
+  | 'lane_blocks'
   | 'execution_timing'
   | 'simulator_component';
 
@@ -597,7 +615,9 @@ export interface DeploymentWorkspaceResponse {
     /** The server's Saved-vs-Applied comparison; null while either is unknown. */
     differsFromApplied: boolean | null;
   };
+  laneReadiness: Partial<Record<DeploymentLane, LaneReadinessProblem[]>>;
   managerApplied: {
+    lanes: DeploymentLane[];
     activationOrder: {
       retainedBundleId: string;
       graphRevision: string;
@@ -661,7 +681,7 @@ export interface PreparedActivationInput {
    * candidate; the named references are in the preview impact. */
   programBindingId: string | null;
   nodeEnvironmentDigest: string;
-  assistantMode: 'required' | 'optional' | 'forbidden';
+  assistantMode: 'required' | 'optional';
   /** The captured Program scene meshes, sorted by URI; empty with no mesh. */
   sceneMeshes: PreparedSceneMesh[];
 }
@@ -753,7 +773,6 @@ export type ProgramRunStateName =
   | 'halting'
   | 'halted'
   | 'stopping'
-  | 'finalizing'
   | 'stopped'
   | 'succeeded'
   | 'failed';
@@ -781,6 +800,10 @@ export interface StructuredError {
   origin: FailureOrigin | null;
   /** The owner that produced the error (`headless_api`, `component_manager`, ...), when reported. */
   producer?: string;
+  /** The History key of the writer's whole record of this error, when it has a reference (OD-547). */
+  historyReference?: string;
+  /** The typed error behind this one (C18): its code, when the owner sent one. */
+  cause?: { code: string };
 }
 
 /** The typed `{code, message, details}` carrier without run-origin context. */
@@ -814,13 +837,13 @@ export interface ProgramRunOperationFailure {
   operatorFacingRunRevision: number;
   operation: { operationId: number; operationRevision: number };
   resourceIds: string[];
-  failure: { code: string; message: string };
+  failure: TypedError;
   recoveryClass: string;
   terminalFacts: Array<{ kind: string; effect: string }>;
 }
 
 /** The value a running wait node waits on, as the runner last read it. */
-export interface ProgramNodeWaitValue {
+export type ProgramNodeWaitValue = {
   kind: 'key' | 'gripper';
   key?: string;
   /** A JSON scalar, or text of at most 256 bytes. */
@@ -829,7 +852,12 @@ export interface ProgramNodeWaitValue {
   state?: string;
   /** UTC nanoseconds as decimal text. */
   observedAtUtcNs?: string;
-}
+} | {
+  kind: 'data_exchange';
+  componentId: string;
+  operation: string;
+  observedAtUtcNs: string;
+};
 
 /** Why a robot's look-ahead in one branch stops where it does. */
 export type ProgramLookAheadStopCode =
@@ -839,7 +867,12 @@ export type ProgramLookAheadStopCode =
 /** Why a motion will stop exactly instead of blending (spec 400 §7.4.4). */
 export type ProgramBlendReasonCode =
   | 'look_ahead_stopped' | 'tree_not_there_yet' | 'not_prepared_in_time'
-  | 'joined_path_in_collision' | 'value_changed_too_late' | 'speed_changed_before_commit';
+  | 'joined_path_in_collision' | 'value_changed_too_late' | 'speed_changed_before_commit'
+  | 'joined_path_unavailable' | 'controller_rejected'
+  | 'scene_changed_before_send' | 'collision_monitoring_changed_before_send'
+  | 'send_window_missed' | 'controller_state_unconfirmed'
+  | 'motion_changed_before_send' | 'send_refused' | 'preparation_not_started'
+  | 'goal_moved_before_send' | 'preparation_failed';
 
 export interface ProgramBlendReason {
   code: ProgramBlendReasonCode;
@@ -860,35 +893,54 @@ export interface ProgramLookAheadEntry {
   };
 }
 
-/** A prepared motion's blend state; display only. */
+/** A motion's preparation and blend indications; display only. */
 export interface ProgramMotionMark {
-  prepared: true;
-  blend: { status: 'ready' | 'will_stop_exactly'; reason: ProgramBlendReason } | null;
-  /** Kept until the node is entered again. */
-  lastBlendNotPossible: ProgramBlendReason | null;
+  prepared: boolean;
+  blend:
+    | { status: 'ready'; reason: null }
+    | { status: 'will_stop_exactly'; reason: ProgramBlendReason }
+    | null;
+  /** This motion's last blend result in the run (OD-652). */
+  lastBlend: ProgramBlendResult | null;
 }
 
+/**
+ * One motion's last blend result; `misses` counts the run's misses at the node and never resets.
+ * `errorReason`: the original typed refusal (an ErrorReason token) behind a miss's class, or null.
+ * `error`: the joined path's typed refusal whole (its details name the failing check and its
+ * numbers, `planning_failure` `join_*` members), or null.
+ */
+export type ProgramBlendResult =
+  | { joined: true; reason: null; prepared: boolean; misses: number; errorReason: null; error: null }
+  | {
+    joined: false; reason: ProgramBlendReason; prepared: boolean; misses: number;
+    errorReason: string | null; error: TypedError | null;
+  };
+
+export type ProgramNodeStatus =
+  | 'idle' | 'running' | 'stopping' | 'held' | 'success' | 'failure' | 'interrupted' | 'suspended';
+
 export interface ProgramRunStatus {
-  /** v7 added the look-ahead and the motion marks; v8 the node status `stopping`. */
-  schemaVersion: 'manyforge.program_run_status.v8';
+  /** v10: a motion mark's last blend result (OD-652). */
+  schemaVersion: 'manyforge.program_run_status.v11';
   ownerId: string;
   runRevision: number;
   state: ProgramRunStateName;
   capture: ProgramRunCapture;
   treeStatus: 'invalid' | 'running' | 'success' | 'failure';
   nodeStatusRevision: number;
-  nodeStatuses: Record<
-    string,
-    'idle' | 'running' | 'stopping' | 'held' | 'success' | 'failure' | 'interrupted'
-  >;
+  nodeStatuses: Record<string, ProgramNodeStatus>;
+  nodeIoWriteDetails: Record<string, IoOutputWriteDetail[]>;
+  /** The run's Program values revision: raised on every value change (OD-470 (ao), W13). */
+  valuesRevision: number;
   activeOperationCount: number | null;
   operationFailures: ProgramRunOperationFailure[];
-  /**
-   * Why the run is in its state (a failure, a Stop or a pause), null when the
-   * owner names no reason. Its message is the status `message`.
-   */
-  reason: StructuredError | null;
-  message: string;
+  /** The node's or the owner's failure, its typed error whole; null when there is none. */
+  error: TypedError | null;
+  /** A hold's outcome code alone: set only when `error` is null. */
+  reasonCode: string | null;
+  /** Where the failure came from; null when the run names no failure. */
+  origin: FailureOrigin | null;
   /** Why the run ended; null while it has not. */
   runEnd: ProgramRunEnd | null;
   /**
@@ -921,12 +973,13 @@ export interface ProgramResetRobotPositionAvailability {
 /** How a command ended (PLCopen Done, Error, CommandAborted). */
 export type CommandOutcome = 'succeeded' | 'refused' | 'failed' | 'unknown' | 'interrupted';
 
+/**
+ * How a command ended, for every kind of row: its typed error whole, null
+ * exactly when it succeeded. Text comes from the error catalogue.
+ */
 export interface CommandEnd {
   outcome: CommandOutcome;
-  /** The command's typed code; null exactly when it succeeded. */
-  code: string | null;
-  /** The typed error's own details; never message text. */
-  details: Record<string, JsonValue> | null;
+  error: TypedError | null;
   /** Wall clock, ns since the epoch, exact as sent. */
   finishedAtNs: Nanoseconds;
 }
@@ -949,7 +1002,10 @@ export interface CommandRow<Kind extends string = string> {
 }
 
 /** The command in progress and the last ended ones, newest first (at most 8). */
-export interface CommandRows<Kind extends string = string, Row extends CommandRow<Kind> = CommandRow<Kind>> {
+export interface CommandRows<
+  Kind extends string = string,
+  Row extends CommandRow<Kind> = CommandRow<Kind>,
+> {
   inProgress: Row | null;
   ended: Row[];
 }
@@ -959,6 +1015,8 @@ export type RunnerCommandRowKind =
   | 'manual_result_stage' | 'recovery_action' | 'resume_halt' | 'start_motion'
   | 'resume_motion' | 'prepare_manual_handover' | 'persistent_value_set'
   | 'persistent_value_reset' | 'persistent_values_clear';
+
+export type RunnerCommandRow = CommandRow<RunnerCommandRowKind>;
 
 export type ApplyCommandRowKind =
   | 'deployment_apply' | 'deployment_revert' | 'scenario_load' | 'scenario_new'
@@ -973,6 +1031,8 @@ export type ApplyStepSource =
 
 export interface ApplyCommandRow extends CommandRow<ApplyCommandRowKind> {
   stepSource: ApplyStepSource | null;
+  /** The Apply's component rows (at most 256), also when it failed; null when none. */
+  components: ApplyResult['components'] | null;
 }
 
 export type ApplyCommandRows = CommandRows<ApplyCommandRowKind, ApplyCommandRow>;
@@ -1216,7 +1276,7 @@ export interface CycleRecoveryAction {
 }
 
 export interface CycleRecoveryOffer {
-  schemaVersion: 'manyforge.cycle_recovery_offer.v6';
+  schemaVersion: 'manyforge.cycle_recovery_offer.v7';
   offerId: string;
   offerRevision: number;
   generatedAtNs: Nanoseconds;
@@ -1245,9 +1305,15 @@ export interface CycleRecoveryOffer {
   };
   /**
    * The held node's own failure (or the Stop that holds it). Several nodes can
-   * be held at once (see `recoveryHolds`), so each offer carries its full reason.
+   * be held at once (see `recoveryHolds`), so each offer carries its full reason:
+   * the code, its reason token, the typed details (null for an operator Stop) and the origin.
    */
-  reason: StructuredError;
+  reason: {
+    code: string;
+    reason?: string;
+    details: Record<string, JsonValue> | null;
+    origin: FailureOrigin | null;
+  };
   evidenceRefs: string[];
   /** The captured node policy; `maxRetries` 0 is Unlimited. */
   policy: {
@@ -1551,6 +1617,14 @@ export interface LogicalSceneObject {
   provider_evidence: Record<string, JsonValue> | null;
   /** Present only when positive (kg). */
   mass_kg?: number;
+  /** Present only on a part a perception component observed and nobody has picked yet. */
+  observed_set?: ObservedSetMembership;
+}
+
+export interface ObservedSetMembership {
+  perception_component_id: string;
+  /** Index into the workpiece meshes. Omitted for mesh zero. */
+  mesh_index?: number;
 }
 
 export interface CarriedObjectAttachment {
@@ -1770,8 +1844,15 @@ export interface SceneRuntimeCarriedObjectLoss {
     stop_motion: boolean;
   };
   scene_resource_id: string;
+  /**
+   * The gripper signal's answer (OD-499 (53) W2-2): `sent` until the host
+   * answers; absent when no signal was sent.
+   */
+  signal?: 'sent' | 'published' | 'not_applicable' | 'failed';
   /** The non-empty publication error code, present only when signal publication failed. */
   signal_error?: string;
+  /** A carrier Stop that never reached the Kernel: its typed error code (W2-1). */
+  stop_error?: string;
 }
 
 export interface SceneRuntimeProjection {
@@ -2137,13 +2218,21 @@ export interface ManagerStatusProjection {
   schemaVersion: 'manyforge.manager_status_projection.v2';
   source: ManagerSourceMetadata;
   status: {
-    apiVersion: 'manyforge.manager_source.v2';
+    apiVersion: 'manyforge.manager_source.v3';
     active: ManagerActiveProjection;
     apply: ManagerApplyAvailability;
     cellId: string;
     managerReady: boolean;
     runtime: ManagerRuntimeProjection;
+    /** OD-529: absent unless the Manager raised its own fault. */
+    fault?: ManagerFault;
   };
+}
+
+/** The Manager's typed error (C19): its code and the limit's reason. */
+export interface ManagerFault {
+  code: string;
+  reason: string;
 }
 
 export interface ManagerGraphProjection {
@@ -2185,17 +2274,10 @@ export interface ManagerApplyPreparedActivation {
 }
 
 export interface ManagerApplyFailure {
-  /** The failed Apply step. */
-  code: string;
-  /** The producer's message. */
-  message: string;
+  /** The failed Apply step's typed error (its `cause`, when present, is the innermost). */
+  error: TypedError;
   phase: ManagerApplyLifecyclePhase;
   effectDisposition: 'known' | 'unknown';
-  /** The typed inner cause: its own code (the step code when it had none). */
-  causeCode: string;
-  causeDetails: Record<string, string>;
-  /** The owner that produced the cause (`component_manager`, `kernel`, ...). */
-  producer: string;
   /**
    * Stated by the source. `before_effect`: the Apply made no configuration,
    * runtime, component or Scene change; an admission claim, a Kernel fence and
@@ -2314,7 +2396,7 @@ export interface ProgramNodeCorrectionPreview {
     componentId: string;
     commandTargetId: string;
   } | null;
-  unavailableReason: { code: string; message: string } | null;
+  unavailableReason: TypedError | null;
   previewCheck: 'trajectory_planned_and_collision_validated' | null;
   /** The unchanged native motion-preview result, when one was requested. */
   preview:

@@ -29,6 +29,7 @@
 #include <mutex>
 #include <rclcpp/client.hpp>
 #include <rclcpp/publisher.hpp>
+#include <rclcpp/subscription.hpp>
 #include <rclcpp/qos.hpp>
 #include <set>
 #include <std_srvs/srv/set_bool.hpp>
@@ -41,20 +42,14 @@ using Service = std_srvs::srv::SetBool;
 using Client = rclcpp::Client<Service>;
 using GpioMessage = control_msgs::msg::DynamicInterfaceGroupValues;
 using GpioPublisher = rclcpp::Publisher<GpioMessage>;
+using GpioSubscription = rclcpp::Subscription<GpioMessage>;
 using Wire = std::variant<std::shared_ptr<Service::Request>, GpioMessage>;
-
-[[nodiscard]] SetOutputResult write_failed(std::string code, std::string message,
-                                           const core::ActionOutcome outcome =
-                                               core::ActionOutcome::kFailed) {
-  return {outcome, core::ActionError{std::move(code), std::move(message), std::nullopt,
-                                     std::nullopt}};
-}
 
 // The specific refusal code is the typed error code; it is not wrapped in a
 // generic umbrella code.
 template <class T>
-core::Result<T> reject(std::string reason, std::string message) {
-  return core::Result<T>::Err({std::move(reason), std::move(message), {}});
+core::Result<T> reject(std::string code, const core::ErrorReason reason) {
+  return core::Result<T>::Err(core::MakeError(std::move(code), reason));
 }
 
 bool absolute_service(std::string_view service) {
@@ -105,7 +100,7 @@ struct RosBooleanOutputProvider::State final {
   PrepareAliases(const std::vector<RosBooleanOutputAlias> &configuration) {
     if (configuration.empty())
       return reject<AliasTable>("ros_output_alias_invalid",
-                                "Output alias table is empty");
+                                core::ErrorReason::alias_table_empty);
     AliasTable table;
     std::set<core::IoSignalId> signals;
     for (const auto &alias : configuration) {
@@ -114,9 +109,8 @@ struct RosBooleanOutputProvider::State final {
           !alias.prepared_driver_generation ||
           alias.actual_driver_owner.expired() ||
           !signals.insert(alias.signal_id).second)
-        return reject<AliasTable>(
-            "ros_output_alias_invalid",
-            "Output alias is missing, ambiguous or has no live actual owner");
+        return reject<AliasTable>("ros_output_alias_invalid",
+                                  core::ErrorReason::alias_invalid);
       const auto gate = std::find_if(
           table.gates.begin(), table.gates.end(),
           [&](const auto &row) { return row.provider == alias.provider; });
@@ -127,9 +121,8 @@ struct RosBooleanOutputProvider::State final {
       else if (gate->generation != alias.prepared_driver_generation ||
                !SameIoOutputDriverOwner(gate->actual_driver_owner,
                                         alias.actual_driver_owner))
-        return reject<AliasTable>(
-            "ros_output_generation_mismatch",
-            "Aliases disagree on their actual driver lifetime or observation");
+        return reject<AliasTable>("ros_output_generation_mismatch",
+                                  core::ErrorReason::alias_generation_mismatch);
       table.aliases.push_back({alias.signal_id, index});
     }
     std::sort(
@@ -201,9 +194,11 @@ struct RosBooleanOutputProvider::State final {
   std::atomic<std::shared_ptr<host_detail::CachedRosContext>> cached_context;
   std::vector<Gate> gates;
   std::vector<Alias> aliases;
-  core::Duration ack_timeout_ns{};
+  core::Duration lost_after_ns{};
   std::weak_ptr<ros2_control_execution::Ros2TransportResources> owner;
   bool retired = false;
+  /// The SetBool server left the ROS graph (read lock-free on the executor).
+  std::atomic<std::shared_ptr<const std::function<void()>>> service_lost;
 };
 
 // This bounded table is the provider write model, not another membership or
@@ -216,6 +211,8 @@ struct RosBooleanOutputProvider::GpioTopic final {
   struct TopicEntities final {
     rclcpp::Node::SharedPtr node;
     GpioPublisher::SharedPtr publisher;
+    /// The linked state topic's subscription (OD-495 (7)); none without one.
+    GpioSubscription::SharedPtr state_subscription;
     std::weak_ptr<ros2_control_execution::Ros2TransportResources> owner;
     bool owner_required{false};
     // Exact publisher leaf: aggregate and last-written model move together.
@@ -223,10 +220,60 @@ struct RosBooleanOutputProvider::GpioTopic final {
     std::atomic<bool> accepting{true};
     std::map<core::ResourceId, Model> written_model;
   };
+  struct StateListener final {
+    std::uint64_t id{};
+    std::vector<RosGpioStateSelector> selectors;
+    std::function<void(std::uint64_t, std::uint64_t)> listener;
+  };
+  using StateListeners = std::vector<StateListener>;
   std::shared_ptr<TopicEntities> entities;
   std::string name;
   std::mutex mutex;
   std::map<core::ResourceId, Model> model;
+  /// The state topic every linked output of this command topic reads back
+  /// from (one per controller); set once, under `mutex`.
+  std::optional<RosGpioStateAddress> state;
+  /// Read lock-free by the state callback; replaced whole under `mutex`.
+  std::atomic<std::shared_ptr<const StateListeners>> state_listeners;
+  std::uint64_t next_listener{1U};
+  /// Creates the state subscription on `entities` (inside the owner's
+  /// creation call).
+  static void Subscribe(const std::shared_ptr<GpioTopic> &topic, TopicEntities &entities,
+                        const RosGpioStateAddress &state) {
+    entities.state_subscription = entities.node->create_subscription<GpioMessage>(
+        state.topic, rclcpp::SystemDefaultsQoS(),
+        [weak = std::weak_ptr<GpioTopic>(topic)](const GpioMessage::ConstSharedPtr message) {
+          if (const auto held = weak.lock()) held->Dispatch(*message);
+        });
+  }
+  /// One state message to every listener: memory only, no lock.
+  void Dispatch(const GpioMessage &message) const {
+    const auto listeners = state_listeners.load(std::memory_order_acquire);
+    if (!listeners) return;
+    for (const auto &row : *listeners) {
+      std::uint64_t values = 0U;
+      std::uint64_t present = 0U;
+      for (std::size_t i = 0U; i < row.selectors.size(); ++i) {
+        const auto &selector = row.selectors[i];
+        for (std::size_t g = 0U; g < message.interface_groups.size() &&
+                                 g < message.interface_values.size();
+             ++g) {
+          if (message.interface_groups[g] != selector.group) continue;
+          const auto &group = message.interface_values[g];
+          for (std::size_t k = 0U; k < group.interface_names.size() && k < group.values.size();
+               ++k) {
+            if (group.interface_names[k] != selector.interface_name) continue;
+            const double value = group.values[k];
+            if (value == 0.0 || value == 1.0) {
+              present |= std::uint64_t{1} << i;
+              if (value == 1.0) values |= std::uint64_t{1} << i;
+            }
+          }
+        }
+      }
+      row.listener(values, present);
+    }
+  }
 };
 std::unique_lock<std::mutex>
 RosBooleanOutputProvider::State::LockTopic() const {
@@ -247,12 +294,12 @@ Wire RosBooleanOutputProvider::State::BuildWire(
     return message;
   }
   auto leaf = std::static_pointer_cast<GpioTopic::TopicEntities>(publisher_leaf);
-  if (!leaf) throw std::invalid_argument("GPIO publisher is unavailable");
+  if (!leaf) throw core::ProblemError("gpio.publisher", core::ProblemKind::missing);
   std::map<std::string, std::map<std::string, bool>> groups;
   auto &model = leaf->written_model;
   channel_pins.reserve(model.size());
   writer_pins.reserve(model.size());
-  if (!own_facts) throw std::invalid_argument("GPIO channel retired");
+  if (!own_facts) throw core::ProblemError("gpio.channel", core::ProblemKind::stale);
   for (auto row = model.begin(); row != model.end();) {
     auto actual = row->second.channel.lock();
     if (!actual) { row = model.erase(row); continue; }
@@ -307,19 +354,33 @@ struct RosBooleanOutputProvider::Entities final {
   std::shared_ptr<host_detail::CachedRosContext> context;
   std::shared_ptr<std::atomic<int>> service_ready;
   std::shared_ptr<ros2_control_execution::GraphEventObserver> service_observer;
-  void InstallServiceObserver(const std::shared_ptr<ros2_control_execution::Ros2TransportResources> &owner) {
+  void InstallServiceObserver(const std::shared_ptr<ros2_control_execution::Ros2TransportResources> &owner,
+                              const std::weak_ptr<State> &channel) {
     service_ready = std::make_shared<std::atomic<int>>(-1);
-    auto refresh = [weak = std::weak_ptr<Client>(client), ready = service_ready] {
+    auto refresh = [weak = std::weak_ptr<Client>(client), ready = service_ready, channel] {
+      int now = -1;
       try {
         const auto selected = weak.lock();
-        ready->store(selected ? static_cast<int>(selected->service_is_ready()) : -1,
-                     std::memory_order_release);
+        now = selected ? static_cast<int>(selected->service_is_ready()) : -1;
       } catch (...) {
-        ready->store(-1, std::memory_order_release);
       }
+      // The server left the graph: the writes it holds end unknown at once
+      // (OD-495 (7)).
+      if (ready->exchange(now, std::memory_order_acq_rel) == 1 && now != 1)
+        if (const auto state = channel.lock())
+          if (const auto lost = state->service_lost.load(std::memory_order_acquire); lost && *lost)
+            (*lost)();
+    };
+    // OD-644: re-check while the output service is listed but not matched.
+    auto recheck = [weak = std::weak_ptr<Client>(client), graph = std::weak_ptr(node)] {
+      const auto selected = weak.lock();
+      const auto reader = graph.lock();
+      return selected && reader &&
+             ros2_control_execution::ListedButUnready(
+                 *reader, selected->service_is_ready(), selected->get_service_name());
     };
     auto observer = std::make_shared<ros2_control_execution::GraphEventObserver>(
-        node, callback_group, refresh);
+        node, callback_group, refresh, recheck);
     service_observer = owner ? owner->retain_entity(std::move(observer)) : std::move(observer);
     refresh();
   }
@@ -385,7 +446,7 @@ RosBooleanOutputProvider::StageGpioTransportRecovery(
   using Reply = core::Result<std::shared_ptr<GpioTransportRecoveryStage>>;
   if (!topic || !owner || !owner->node())
     return reject<std::shared_ptr<GpioTransportRecoveryStage>>(
-        "invalid_request", "GPIO recovery requires a topic and owner");
+        "invalid_request", core::ErrorReason::recovery_requirement_missing);
   try {
     auto stage = std::make_shared<GpioTransportRecoveryStage>();
     stage->topic = topic;
@@ -401,16 +462,21 @@ RosBooleanOutputProvider::StageGpioTransportRecovery(
       entities->owner_required = true;
       if (entities->node->get_node_topics_interface()->resolve_topic_name(
               topic->name) != topic->name)
-        throw std::invalid_argument(
-            "GPIO recovery topic differs from the sealed address");
+        throw core::ProblemError("gpio_recovery.topic", core::ProblemKind::mismatch);
       entities->publisher = entities->node->create_publisher<GpioMessage>(
           topic->name, rclcpp::SystemDefaultsQoS());
       if (entities->publisher->get_topic_name() != topic->name)
-        throw std::invalid_argument(
-            "GPIO recovery publisher differs from the sealed address");
+        throw core::ProblemError("gpio_recovery.publisher", core::ProblemKind::mismatch);
+      std::optional<RosGpioStateAddress> state;
+      {
+        std::lock_guard lock(topic->mutex);
+        state = topic->state;
+      }
+      if (state) GpioTopic::Subscribe(topic, *entities, *state);
       stage->entities = stage->owner->retain_entity(std::move(entities));
     });
-    if (!stage->expected) throw std::invalid_argument("GPIO predecessor missing");
+    if (!stage->expected)
+      throw core::ProblemError("gpio_recovery.predecessor", core::ProblemKind::missing);
     stage->expected->accepting.store(false, std::memory_order_release);
     stage->closed = true;
 #ifdef MANYFORGE_LEAF_TIMING
@@ -426,7 +492,7 @@ RosBooleanOutputProvider::StageGpioTransportRecovery(
   } catch (const core::TypedError &error) {
     return Reply::Err(error.error());
   } catch (const std::exception &error) {
-    return Reply::Err({"io_ros_output_setup_failed", error.what(), {}});
+    return Reply::Err(core::CauseOf(error, "io_ros_output_setup_failed", "kernel"));
   }
 }
 core::Result<std::shared_ptr<RosBooleanOutputProvider::TransportRecoveryStage>>
@@ -441,7 +507,7 @@ RosBooleanOutputProvider::StageTransportRecovery(
         gpio->expected != snapshot->topic_entities || gpio->owner != owner)) ||
       (!snapshot->topic && gpio))
     return reject<std::shared_ptr<TransportRecoveryStage>>(
-        "invalid_request", "Output recovery snapshot or topic does not match");
+        "invalid_request", core::ErrorReason::recovery_snapshot_mismatch);
   try {
     auto stage = std::make_shared<TransportRecoveryStage>();
     stage->snapshot = std::move(snapshot);
@@ -462,9 +528,8 @@ RosBooleanOutputProvider::StageTransportRecovery(
         entities->client = entities->node->create_client<Service>(
             address.service, rclcpp::ServicesQoS(), entities->callback_group);
         if (entities->client->get_service_name() != address.service)
-          throw std::invalid_argument(
-              "Recovery service differs from the sealed address");
-        entities->InstallServiceObserver(stage->owner);
+          throw core::ProblemError("recovery.service", core::ProblemKind::mismatch);
+        entities->InstallServiceObserver(stage->owner, stage->snapshot->state);
       }
       stage->entities = stage->owner->retain_entity(std::move(entities));
     });
@@ -472,7 +537,7 @@ RosBooleanOutputProvider::StageTransportRecovery(
   } catch (const core::TypedError &error) {
     return Reply::Err(error.error());
   } catch (const std::exception &error) {
-    return Reply::Err({"io_ros_output_setup_failed", error.what(), {}});
+    return Reply::Err(core::CauseOf(error, "io_ros_output_setup_failed", "kernel"));
   }
 }
 void RosBooleanOutputProvider::CommitGpioTransportRecovery(
@@ -524,10 +589,10 @@ RosBooleanOutputProvider::Create(
       channel.aliases.empty() ||
       !channel.active_publication_generation.nonzero() ||
       (std::holds_alternative<RosSetBoolOutputAddress>(channel.address) &&
-       channel.ack_timeout_ns <= 0))
+       channel.lost_after_ns <= 0))
     return reject<std::unique_ptr<RosBooleanOutputProvider>>(
         "ros_output_configuration_invalid",
-        "ROS output requires a resolved service and actual host channel");
+        core::ErrorReason::channel_configuration_invalid);
   try {
     auto aliases = State::PrepareAliases(channel.aliases);
     if (!aliases.ok())
@@ -537,7 +602,7 @@ RosBooleanOutputProvider::Create(
     state->gates = std::move(aliases.value().gates);
     state->aliases = std::move(aliases.value().aliases);
     state->RefreshModelFacts();
-    state->ack_timeout_ns = channel.ack_timeout_ns;
+    state->lost_after_ns = channel.lost_after_ns;
     state->owner = owner;
     auto entities = std::make_shared<Entities>();
     entities->node = std::move(node);
@@ -578,12 +643,24 @@ RosBooleanOutputProvider::Create(
                           : std::move(topic_entities);
               });
             }
+            if (address.state) {
+              // One state topic per command topic (one controller).
+              bool subscribe = false;
+              {
+                std::lock_guard lock(topic->mutex);
+                if (topic->state && !(*topic->state == *address.state))
+                  throw core::ProblemError("gpio.state", core::ProblemKind::mismatch);
+                subscribe = !topic->state;
+                topic->state = address.state;
+              }
+              if (subscribe)
+                invoke([&] { GpioTopic::Subscribe(topic, *topic->entities, *address.state); });
+            }
             if (topic->name != address.topic ||
                 topic->entities->node->get_node_base_interface()
                         ->get_context() !=
                     entities->node->get_node_base_interface()->get_context())
-              throw std::invalid_argument(
-                  "GPIO topic pin belongs to another context/address");
+              throw core::ProblemError("gpio.topic", core::ProblemKind::mismatch);
             state->topic = topic;
             state->transport = GpioPublisher::SharedPtr(
                 topic->entities, topic->entities->publisher.get());
@@ -597,7 +674,7 @@ RosBooleanOutputProvider::Create(
               entities->client = entities->node->create_client<Service>(
                   address.service, rclcpp::ServicesQoS(),
                   entities->callback_group);
-              entities->InstallServiceObserver(owner);
+              entities->InstallServiceObserver(owner, state);
               exact = address.service == entities->client->get_service_name();
               state->transport =
                   Client::SharedPtr(entities, entities->client.get());
@@ -608,8 +685,7 @@ RosBooleanOutputProvider::Create(
         channel.address);
     if (!exact_address)
       return reject<std::unique_ptr<RosBooleanOutputProvider>>(
-          "ros_output_service_remapped",
-          "ROS output address differs from the sealed address");
+          "ros_output_service_remapped", core::ErrorReason::address_remapped);
     if (topic) {
       auto lock = state->LockTopic();
       for (auto row = topic->model.begin(); row != topic->model.end();) {
@@ -625,7 +701,7 @@ RosBooleanOutputProvider::Create(
              selected.interface_name == requested.interface_name))
           return reject<std::unique_ptr<RosBooleanOutputProvider>>(
               "ros_output_gpio_channel_duplicate",
-              "GPIO channel already has an actual provider");
+              core::ErrorReason::gpio_channel_duplicate);
         ++row;
       }
       topic->model.emplace(channel.resource_id,
@@ -638,12 +714,13 @@ RosBooleanOutputProvider::Create(
   } catch (const core::TypedError &error) {
     if (error.code() == "ros_transport_executor_failed" ||
         (error.code() == "component_not_ready" &&
-         error.details().contains("reason") &&
-         error.details().at("reason") == "owner_closing"))
+         core::HasReason(error.error(), core::ErrorReason::owner_closing)))
       return Reply::Err(error.error());
-    return Reply::Err({"io_ros_output_setup_failed", error.what(), {}});
+    auto refused = core::MakeError("io_ros_output_setup_failed");
+    core::SetCause(refused, error.error());
+    return Reply::Err(std::move(refused));
   } catch (const std::exception &error) {
-    return Reply::Err({"io_ros_output_setup_failed", error.what(), {}});
+    return Reply::Err(core::CauseOf(error, "io_ros_output_setup_failed", "kernel"));
   }
 }
 
@@ -657,10 +734,10 @@ RosBooleanOutputProvider::gpio_topic() const noexcept {
 
 RosBooleanOutputProvider::~RosBooleanOutputProvider() { Shutdown(); }
 
-SetOutputResult
-RosBooleanOutputProvider::WriteOutput(const core::IoSignalId &signal,
-                                      const bool value,
-                                      const std::stop_token stop) {
+RosOutputSendResult
+RosBooleanOutputProvider::Send(const core::IoSignalId &signal, const bool value,
+                               std::function<void(bool)> answered) {
+  constexpr RosOutputSendResult kNotSent{RosOutputSent::kNotSent, std::nullopt};
   std::shared_ptr<const void> driver_pin;
   std::vector<std::shared_ptr<State>> channel_pins;
   std::vector<std::shared_ptr<const void>> writer_pins;
@@ -678,22 +755,16 @@ RosBooleanOutputProvider::WriteOutput(const core::IoSignalId &signal,
     auto topic_lock = state_->LockTopic();
     const auto alias = std::find_if(state_->aliases.begin(), state_->aliases.end(),
         [&](const auto &row) { return row.signal_id == signal; });
-    if (alias == state_->aliases.end())
-      return write_failed("io_signal_unknown", "'" + signal.name + "' is not an output of this channel");
+    if (alias == state_->aliases.end()) return kNotSent;
     const auto &gate = state_->gates[alias->gate];
     driver_pin = gate.actual_driver_owner.lock();
-    if (state_->retired || !driver_pin || !gate.accepting)
-      return write_failed("io_output_not_submitted",
-                          "the output's I/O component is not enabled; nothing was sent");
+    if (state_->retired || !driver_pin || !gate.accepting) return kNotSent;
+    own_facts = state_->model_facts.load(std::memory_order_acquire);
+    selected_gate = gate;
     if (!state_->Gpio()) {
       service_owner = state_->owner.lock();
-      if (service_owner && service_owner->on_owner_thread())
-        return write_failed("io_output_not_submitted",
-                            "the output cannot wait on its ROS owner; nothing was sent");
       client_borrow = std::get<Client::SharedPtr>(state_->transport);
       service_entities = entities_;
-      own_facts = state_->model_facts.load(std::memory_order_acquire);
-      selected_gate = gate;
       observer_borrow = entities_->service_observer;
       auto request = std::make_shared<Service::Request>();
       request->data = value;
@@ -701,18 +772,27 @@ RosBooleanOutputProvider::WriteOutput(const core::IoSignalId &signal,
     } else {
       gpio_selected = true;
       gpio_entities = state_->topic->entities;
-      own_facts = state_->model_facts.load(std::memory_order_acquire);
-      selected_gate = gate;
     }
   }
+  const auto admitted = [&](const auto &entities, const auto &owner) {
+    const auto current = state_->model_facts.load(std::memory_order_acquire);
+    return entities->accepting.load(std::memory_order_acquire) &&
+           (!owner || !owner->executor_failure_started()) && current && !current->retired &&
+           own_facts && current->publication == own_facts->publication &&
+           std::any_of(current->gates.begin(), current->gates.end(), [&](const auto &gate) {
+             return gate.accepting && !gate.terminal &&
+                    gate.generation == selected_gate->generation &&
+                    gate.provider == selected_gate->provider &&
+                    SameIoOutputDriverOwner(gate.actual_driver_owner,
+                                            selected_gate->actual_driver_owner);
+           });
+  };
   if (gpio_selected) {
     if (!gpio_entities || !gpio_entities->publisher ||
         !gpio_entities->node->get_node_base_interface()->get_context()->is_valid())
-      return write_failed("io_output_not_submitted",
-                          "the output's service is not available; nothing was sent");
+      return kNotSent;
     const auto gpio_owner = gpio_entities->owner.lock();
-    if (gpio_entities->owner_required && !gpio_owner)
-      return write_failed("io_output_not_submitted", "the output owner is unavailable; nothing was sent");
+    if (gpio_entities->owner_required && !gpio_owner) return kNotSent;
     std::optional<State::Written> committed_model;
     bool sent = false;
     bool prepared = false;
@@ -720,18 +800,7 @@ RosBooleanOutputProvider::WriteOutput(const core::IoSignalId &signal,
       MANYFORGE_LEAF_LOCK(leaf, gpio_entities->send_mutex,
           ros2_control_execution::detail::LeafEntity::kGpioPublish);
       try {
-        const auto current = state_->model_facts.load(std::memory_order_acquire);
-        const bool admitted = gpio_entities->accepting.load(std::memory_order_acquire) &&
-            (!gpio_owner || !gpio_owner->executor_failure_started()) &&
-            current && !current->retired && current->publication == own_facts->publication &&
-            std::any_of(current->gates.begin(), current->gates.end(), [&](const auto &gate) {
-              return gate.accepting && !gate.terminal &&
-                     gate.generation == selected_gate->generation &&
-                     gate.provider == selected_gate->provider &&
-                     SameIoOutputDriverOwner(gate.actual_driver_owner,
-                                             selected_gate->actual_driver_owner);
-            });
-        if (!admitted) throw std::invalid_argument("GPIO admission closed");
+        if (!admitted(gpio_entities, gpio_owner)) throw std::invalid_argument("GPIO admission closed");
         MANYFORGE_GPIO_ADMITTED_TEST_POINT();
         wire = State::BuildWire(state_, value, *selected_gate, gpio_entities, own_facts,
                                 channel_pins, writer_pins, committed_model);
@@ -748,81 +817,96 @@ RosBooleanOutputProvider::WriteOutput(const core::IoSignalId &signal,
           gpio_entities->written_model.erase(state_->resource);
       }
     }
-    if (!prepared)
-      return write_failed("io_output_not_submitted",
-                          "the output write could not be prepared; nothing was sent");
-    if (!sent)
-      return write_failed("io_output_acceptance_unknown", "the output publish's outcome is unknown",
-                          core::ActionOutcome::kUnknown);
-    return {core::ActionOutcome::kSucceeded, std::nullopt};
+    if (!prepared) return kNotSent;
+    // A publish that threw may still have left: unknown, never resent.
+    if (!sent) return {RosOutputSent::kUnknown, std::nullopt};
+    return {RosOutputSent::kSent, std::nullopt};
   }
-  // Check the exact captured client without holding the channel or topic lock.
-  if (!client_borrow || !client_borrow->service_is_ready())
-    return write_failed("io_output_not_submitted",
-                        "the output's service is not available; nothing was sent");
-  // One request, its answer awaited outside the channel lock.
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::nanoseconds(state_->ack_timeout_ns);
-  const auto await = [&](const auto &client, const auto &request) -> SetOutputResult {
-    const auto &owner = service_owner;
-    if (service_entities->owner_required && !owner)
-      return write_failed("io_output_not_submitted", "the output owner is unavailable; nothing was sent");
-    using Pending = decltype(client->async_send_request(request));
-    std::optional<Pending> submitted;
-    {
-#ifdef MANYFORGE_LEAF_TIMING
-      ros2_control_execution::detail::io_service_waiting.store(true, std::memory_order_release);
-#endif
-      MANYFORGE_LEAF_LOCK(leaf, service_entities->send_mutex,
-          ros2_control_execution::detail::LeafEntity::kIoServiceSend);
-      const auto current = state_->model_facts.load(std::memory_order_acquire);
-      const bool admitted = service_entities->accepting.load(std::memory_order_acquire) &&
-          (!owner || !owner->executor_failure_started()) && current && !current->retired &&
-          current->publication == own_facts->publication &&
-          std::any_of(current->gates.begin(), current->gates.end(), [&](const auto &gate) {
-            return gate.accepting && !gate.terminal &&
-                   gate.generation == selected_gate->generation &&
-                   gate.provider == selected_gate->provider &&
-                   SameIoOutputDriverOwner(gate.actual_driver_owner,
-                                           selected_gate->actual_driver_owner);
-          });
-      if (!admitted)
-        return write_failed("io_output_not_submitted", "the output admission is closed; nothing was sent");
-      if (std::chrono::steady_clock::now() >= deadline)
-        return write_failed("io_output_not_submitted", "the output deadline expired; nothing was sent");
-      MANYFORGE_IO_SERVICE_ADMITTED_TEST_POINT();
-      submitted.emplace(client->async_send_request(request));
-    }
-    auto &future = *submitted;
-    while (future.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready) {
-      if (stop.stop_requested() || std::chrono::steady_clock::now() >= deadline) {
-        client->remove_pending_request(future);
-        return write_failed(stop.stop_requested() ? "component_action_interrupted_by_stop"
-                                                  : "io_output_acceptance_unknown",
-                            "the output write got no answer; its outcome is unknown",
-                            core::ActionOutcome::kUnknown);
-      }
-    }
-    const auto response = future.get();
-    if (!response)
-      return write_failed("io_output_acceptance_unknown",
-                          "the output write got no answer; its outcome is unknown",
-                          core::ActionOutcome::kUnknown);
-    if (!response->success)
-      return write_failed("io_output_source_rejected", "the output's service refused the write");
-    return {core::ActionOutcome::kSucceeded, std::nullopt};
-  };
+  // The exact captured client, without holding the channel or topic lock.
+  if (!client_borrow || !client_borrow->service_is_ready()) return kNotSent;
+  if (service_entities->owner_required && !service_owner) return kNotSent;
+  RosOutputSendResult result{RosOutputSent::kSent, std::nullopt};
   try {
-    auto result = await(client_borrow,
-                        std::get<std::shared_ptr<Service::Request>>(wire));
-    if (observer_borrow) (void)observer_borrow->request_refresh();
-    return result;
+#ifdef MANYFORGE_LEAF_TIMING
+    ros2_control_execution::detail::io_service_waiting.store(true, std::memory_order_release);
+#endif
+    MANYFORGE_LEAF_LOCK(leaf, service_entities->send_mutex,
+        ros2_control_execution::detail::LeafEntity::kIoServiceSend);
+    if (!admitted(service_entities, service_owner)) return kNotSent;
+    MANYFORGE_IO_SERVICE_ADMITTED_TEST_POINT();
+    // The answer is the outcome (OD-495 (7)); the request never waits here.
+    auto pending = client_borrow->async_send_request(
+        std::get<std::shared_ptr<Service::Request>>(wire),
+        [answered = std::move(answered)](Client::SharedFuture future) {
+          bool success = false;
+          try {
+            const auto response = future.get();
+            success = response && response->success;
+          } catch (const std::exception &) {
+          }
+          if (answered) answered(success);
+        });
+    result.request = pending.request_id;
   } catch (const std::exception &) {
-    if (observer_borrow) (void)observer_borrow->request_refresh();
     // A send that threw may still have left: unknown, never resent.
-    return write_failed("io_output_acceptance_unknown",
-                        "the output write's outcome is unknown", core::ActionOutcome::kUnknown);
+    result = {RosOutputSent::kUnknown, std::nullopt};
   }
+  if (observer_borrow) (void)observer_borrow->request_refresh();
+  return result;
+}
+
+void RosBooleanOutputProvider::Forget(const std::int64_t request) {
+  Client::SharedPtr client;
+  {
+    std::lock_guard lock(state_->mutex);
+    if (state_->Gpio()) return;
+    client = std::get<Client::SharedPtr>(state_->transport);
+  }
+  try {
+    if (client) static_cast<void>(client->remove_pending_request(request));
+  } catch (const std::exception &) {
+  }
+}
+
+void RosBooleanOutputProvider::SetServiceLost(std::function<void()> lost) {
+  state_->service_lost.store(
+      lost ? std::make_shared<const std::function<void()>>(std::move(lost)) : nullptr,
+      std::memory_order_release);
+}
+
+std::uint64_t RosBooleanOutputProvider::AddGpioStateListener(
+    const std::shared_ptr<GpioTopic> &topic, std::vector<RosGpioStateSelector> selectors,
+    std::function<void(std::uint64_t, std::uint64_t)> listener) {
+  if (!topic || selectors.empty() || selectors.size() > 64U || !listener)
+    throw core::ProblemError("gpio.state_listener", core::ProblemKind::invalid_value);
+  std::lock_guard lock(topic->mutex);
+  auto listeners = std::make_shared<GpioTopic::StateListeners>();
+  if (const auto current = topic->state_listeners.load(std::memory_order_acquire))
+    *listeners = *current;
+  const auto id = topic->next_listener++;
+  listeners->push_back({id, std::move(selectors), std::move(listener)});
+  topic->state_listeners.store(std::move(listeners), std::memory_order_release);
+  return id;
+}
+
+void RosBooleanOutputProvider::RemoveGpioStateListener(const std::shared_ptr<GpioTopic> &topic,
+                                                       const std::uint64_t id) {
+  if (!topic) return;
+  std::lock_guard lock(topic->mutex);
+  const auto current = topic->state_listeners.load(std::memory_order_acquire);
+  if (!current) return;
+  auto listeners = std::make_shared<GpioTopic::StateListeners>();
+  for (const auto &row : *current)
+    if (row.id != id) listeners->push_back(row);
+  topic->state_listeners.store(std::move(listeners), std::memory_order_release);
+}
+
+const RosBooleanOutputAddress &RosBooleanOutputProvider::address() const noexcept {
+  return state_->address;
+}
+
+core::Duration RosBooleanOutputProvider::lost_after_ns() const noexcept {
+  return state_->lost_after_ns;
 }
 
 std::optional<bool> RosBooleanOutputProvider::CachedServiceReady() const noexcept {
@@ -872,7 +956,7 @@ core::Result<void> RosBooleanOutputProvider::Pause(
       gate->terminal || generation == 0U || generation < gate->generation ||
       (generation == gate->generation && gate->accepting))
     return reject<void>("io_output_driver_generation_stale",
-                        "ROS output Disable is stale or retired");
+                        core::ErrorReason::disable_generation_stale);
   gate->generation = generation;
   gate->accepting = false;
   state_->RefreshModelFacts();
@@ -896,7 +980,7 @@ core::Result<void> RosBooleanOutputProvider::Resume(
       gate->terminal || generation == 0U || generation < gate->generation ||
       (generation == gate->generation && !gate->accepting))
     return reject<void>("io_output_driver_generation_stale",
-                        "ROS output Enable is stale or retired");
+                        core::ErrorReason::enable_generation_stale);
   gate->generation = generation;
   gate->accepting = true;
   state_->RefreshModelFacts();
@@ -915,9 +999,8 @@ core::Result<void> RosBooleanOutputProvider::ShutdownOccurrence(
                                        actual_driver_owner);
       });
   if (gate == state_->gates.end())
-    return reject<void>(
-        "io_output_provider_mismatch",
-        "Terminal fence does not name a configured output occurrence");
+    return reject<void>("io_output_provider_mismatch",
+                        core::ErrorReason::terminal_fence_occurrence_mismatch);
   gate->accepting = false;
   gate->terminal = true;
   state_->RefreshModelFacts();
@@ -941,9 +1024,8 @@ core::Result<void> RosBooleanOutputProvider::RebindAliases(
     const std::vector<RosBooleanOutputAlias> &candidate_aliases,
     core::ActiveBundlePublicationGeneration publication) {
   if (!publication.nonzero())
-    return reject<void>(
-        "io_output_publication_invalid",
-        "Output alias replacement requires the actual publication");
+    return reject<void>("io_output_publication_invalid",
+                        core::ErrorReason::publication_missing);
   auto prepared = State::PrepareAliases(candidate_aliases);
   if (!prepared.ok())
     return core::Result<void>::Err(prepared.error());
@@ -956,23 +1038,23 @@ core::Result<void> RosBooleanOutputProvider::RebindAliases(
     auto owner = gate.actual_driver_owner.lock();
     if (!owner)
       return reject<void>("io_output_driver_retired",
-                          "Candidate actual driver is retired");
+                          core::ErrorReason::candidate_driver_retired);
     driver_pins.push_back(std::move(owner));
   }
   std::lock_guard lock(state_->mutex);
   auto topic_lock = state_->LockTopic();
   if (state_->retired || publication < state_->publication)
     return reject<void>("io_output_alias_rebind_stale",
-                        "Output channel or publication is retired");
+                        core::ErrorReason::channel_or_publication_retired);
   if (publication == state_->publication) {
     if (state_->Matches(table))
       return core::Result<void>::Ok();
     return reject<void>("io_output_publication_conflict",
-                        "The same publication cannot replace output aliases");
+                        core::ErrorReason::publication_alias_replacement_conflict);
   }
   if (!state_->Matches(expected_current_aliases))
     return reject<void>("io_output_alias_predecessor_mismatch",
-                        "The complete actual predecessor alias table changed");
+                        core::ErrorReason::alias_predecessor_changed);
   for (auto &gate : table.gates) {
     const auto retained = std::find_if(
         state_->gates.begin(), state_->gates.end(), [&](const auto &old) {

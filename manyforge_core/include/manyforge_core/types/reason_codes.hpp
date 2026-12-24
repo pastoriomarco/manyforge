@@ -35,7 +35,7 @@ inline constexpr char kRecoveryNoneActive[] = "no_recovery_active";
 inline constexpr char kRecoveryStopNotCertified[] = "stop_not_certified";
 inline constexpr char kRecoveryStopCertified[] = "stop_certified";
 inline constexpr char kRecoveryTerminalCleanupPending[] = "terminal_cleanup_pending";
-inline constexpr char kRecoveryStopOwnerActive[] = "stop_owner_active";
+inline constexpr char kRecoveryOperationCloseUnavailable[] = "operation_close_unavailable";
 inline constexpr char kRecoveryObservedStateUnavailable[] =
     "observed_state_unavailable";
 inline constexpr char kRecoveryObservedStateStale[] = "observed_state_stale";

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { typedErrorText } from '../state/componentPresentation';
 import { useCardPanelLayout } from '../hooks/useCardPanelLayout';
 
 import type {
@@ -12,6 +13,7 @@ import type {
   JsonValue,
   ProgramAuthoringDiagnostic,
   ProgramAuthoringDocument,
+  ProgramNodeTiming,
   ProgramNodeRecoveryPolicy,
   ProgramOperatorStopPolicy,
   ProgramParameterDeclaration,
@@ -36,6 +38,7 @@ import {
   interruptKeyInitialProblem,
   INTERRUPT_NODE_IDS,
   candidateStopStages,
+  defaultStopEntryAccepted,
   nodeConditionChoices,
   successThroughStages,
 } from '../utils/interruptAuthoring';
@@ -64,6 +67,8 @@ import {
   programSourceJointInventory,
 } from '../utils/programSourceJoints';
 import { valueSourceMenuModel } from '../utils/valueSourceMenu';
+import type { ProgramDraftEditArgs } from '../hooks/useProgramWorkspace';
+import { findProgramNode } from '../state/heldNodePreview';
 import {
   buildMotionEndpointMutation,
   motionEndpointKeyOfNode,
@@ -83,6 +88,7 @@ import { formatBlackboardValue } from './BlackboardValueEditor';
 import { CanvasContextMenu } from './CanvasContextMenu';
 import { DraftTextInput, DraftTextarea } from './common/DraftInputs';
 import { FormulaEditor } from './property/FormulaEditor';
+import { DataExchangeNodeEditor } from './DataExchangeNodeEditor';
 import {
   defaultSchemaValue,
   ProgramSchemaValueEditor,
@@ -120,6 +126,7 @@ import {
   robotControlPreviewApprovable,
   selectedTcpOf,
 } from '../state/robotControl';
+import { blendZoneNotes } from './blendZoneNotes';
 
 interface ProgramPropertyEditorProps {
   embedded?: boolean;
@@ -137,7 +144,7 @@ interface ProgramPropertyEditorProps {
   busy: boolean;
   onMutate: (
     mutation: string,
-    args: Record<string, JsonValue>,
+    args: ProgramDraftEditArgs,
   ) => Promise<DraftMutationResponse | null> | DraftMutationResponse | null | void;
   onCreateReference?: ProgramSchemaValueEditorContext['onCreateReference'];
   onCreateGroup?: () => void;
@@ -166,6 +173,22 @@ function isProgramMotionCeilingField(field: string): boolean {
     field as typeof PROGRAM_MOTION_CEILING_FIELDS[number],
   );
 }
+
+const NODE_TIMING_LABELS: Record<ProgramNodeTiming, string> = {
+  stop_here: 'Stop here',
+  blocking: 'Blocking',
+  in_flow: 'In flow',
+  decide_ahead: 'Decide ahead',
+  confirm_at_blend: 'Confirm at blend',
+};
+
+const NODE_TIMING_CONSEQUENCES: Record<ProgramNodeTiming, string> = {
+  stop_here: 'Runs at the preceding motion’s exact stop. Look-ahead stops here too.',
+  blocking: 'Runs at the preceding motion’s exact stop. Look-ahead stops here too.',
+  in_flow: 'At the start of the blend, the node is sent and the run continues while its answer is pending. With an exact stop it runs in tree order.',
+  decide_ahead: 'Takes the value when the preceding motion starts. Changing input can give a different result than reading at the stop.',
+  confirm_at_blend: 'Confirms the value at the start of the blend, or at the exact stop if the blend cannot take place. A wait may then still need to wait.',
+};
 
 type ManualFillSource = 'robot_pose' | 'move_preview';
 
@@ -302,6 +325,37 @@ function diagnosticTargetsParameter(path: string, parameterId: string): boolean 
     const next = path[at + prefix.length];
     return at >= 0 && (next === undefined || next === '.' || next === '[');
   });
+}
+
+function triggerPointFrom(value: JsonValue | undefined): 'start' | 'end' | null {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+  return value.from === 'start' || value.from === 'end' ? value.from : null;
+}
+
+/**
+ * Display-only notes on a motion's trigger rows (contract section 3.3): a point
+ * from the end that a blend may cut off, and an alternative point on the side
+ * its trigger never uses. Never refuses; the user owns the Program logic.
+ */
+function motionTriggerNotes(triggers: JsonValue | undefined, blendZone: JsonValue | undefined): string[] {
+  if (!Array.isArray(triggers)) return [];
+  const blends = typeof blendZone === 'number' && blendZone > 0;
+  const notes: string[] = [];
+  triggers.forEach((trigger, index) => {
+    if (trigger === null || typeof trigger !== 'object' || Array.isArray(trigger)) return;
+    const row = `Trigger ${index + 1}`;
+    const from = triggerPointFrom(trigger.point);
+    if (blends && from === 'end' && trigger.point_if_blending_out === undefined) {
+      notes.push(`${row}: if the blend cuts off its point, it fires when the blend is committed. Set an alternative for blending out to choose another point.`);
+    }
+    if (from === 'end' && trigger.point_if_not_blended_in !== undefined) {
+      notes.push(`${row}: the not-blended-into alternative is only used by a point from the start.`);
+    }
+    if (from === 'start' && trigger.point_if_blending_out !== undefined) {
+      notes.push(`${row}: the blending-out alternative is only used by a point from the end.`);
+    }
+  });
+  return notes;
 }
 
 export function ProgramPropertyEditor({
@@ -565,17 +619,46 @@ export function ProgramPropertyEditor({
     );
   }
 
+  // A whole-node update is built from the Draft it is sent on, so an edit
+  // queued behind another field's save keeps that field's new value.
+  const editSelectedNode = (
+    build: (node: ProgramTreeNode) => { mutation: string; args: Record<string, JsonValue> },
+  ) => {
+    const instanceId = selected.instance_id;
+    void onMutate(build(selected).mutation, (current) => {
+      const node = findProgramNode(current.forest, instanceId);
+      return node === null ? null : build(node).args;
+    });
+  };
+  // The preview shown now, copied onto the node as it is when the edit is sent.
+  const copyManualPreview = () => {
+    if (manualPreviewController === null) return;
+    const { state, selectedStatus } = manualPreviewController;
+    const binding = appliedProgram !== null
+      && appliedProgram.graphRevision === selectedStatus?.graphRevision
+      && appliedProgram.retainedBundleId === selectedStatus?.retainedBundleId
+      ? appliedProgram.programBinding : null;
+    const instanceId = selected.instance_id;
+    void onMutate('tree_draft_update_node_params', (current) => {
+      const copy = manualPreviewToNode(state, selectedStatus, findProgramNode(current.forest, instanceId), binding);
+      return copy.ok ? copy.args : null;
+    });
+  };
   const applyTransition = (
     path: string,
     transition: ProgramParameterTransition,
   ) => {
-    const request = buildProgramParameterMutation(selected, path, transition);
-    void onMutate(request.mutation, request.args);
+    editSelectedNode((node) => buildProgramParameterMutation(node, path, transition));
   };
 
   const motionBindingOf = (parameterId: string) => isProgramMotionField(parameterId)
     ? motionBindings?.[parameterId] ?? null
     : null;
+
+  const timing = entry.execution.timing;
+  const deploymentTimingDefault = selected.node_id === 'logic.set_value' || selected.node_id === 'geometry.offset_pose';
+  const timingSupported = selected.timing === undefined || timing?.accepted.includes(selected.timing) === true;
+  const effectiveTiming = selected.timing ?? timing?.default;
 
   // Candidate-qualified ActiveTCP keys are supplied when the Draft result is available.
   const tcpSourceKeys = [...blackboardKeys];
@@ -855,21 +938,68 @@ export function ProgramPropertyEditor({
         }}
         disabled={busy}
         invalidEdit={hasInvalidEdit}
-        onReplace={(replacement) => {
+        onReplace={(replace) => {
           // The preset's parameter and recovery policy change in one Draft edit.
-          void onMutate('tree_draft_replace_subtree', {
-            instance_id: selected.instance_id,
-            subtree: replacement as unknown as JsonValue,
-          });
+          editSelectedNode((node) => ({
+            mutation: 'tree_draft_replace_subtree',
+            args: { instance_id: node.instance_id, subtree: replace(node) as unknown as JsonValue },
+          }));
         }}
       />
+      {(timing !== null || selected.timing !== undefined) && (
+        <section className="dcard" aria-label="Node timing">
+          <label htmlFor={`timing-${selected.instance_id}`}>Timing</label>
+          <select
+            id={`timing-${selected.instance_id}`}
+            aria-describedby={`timing-hint-${selected.instance_id}`}
+            value={selected.timing ?? ''}
+            disabled={busy}
+            onChange={(event) => void onMutate('program_draft_update_node_timing', {
+              instance_id: selected.instance_id,
+              expected_node_id: selected.node_id,
+              timing: event.target.value || null,
+            })}
+          >
+            <option value="">{timing === null ? 'No timing' : deploymentTimingDefault
+              ? 'Use Deployment default' : `Default — ${NODE_TIMING_LABELS[timing.default]}`}</option>
+            {!timingSupported && selected.timing !== undefined && (
+              <option value={selected.timing} disabled>{NODE_TIMING_LABELS[selected.timing]} (unavailable)</option>
+            )}
+            {timing?.accepted.map((option) => (
+              <option key={option} value={option}>{NODE_TIMING_LABELS[option]}</option>
+            ))}
+          </select>
+          <p id={`timing-hint-${selected.instance_id}`} className="program-form-hint">
+            {!timingSupported ? 'This node kind does not accept the saved timing.'
+              : deploymentTimingDefault && selected.timing === undefined
+                ? 'Runs in flow by default, or at an exact stop if a rule reads the written key.'
+                : effectiveTiming === undefined ? null : NODE_TIMING_CONSEQUENCES[effectiveTiming]}
+          </p>
+        </section>
+      )}
       <ValueSourceContext.Provider value={sourceController}>
       <section className="dcard" aria-label="Parameters">
         <h4>Parameters</h4>
         {entry.parameters.length === 0 && (
           <p className="muted">This node has no authored parameters.</p>
         )}
-        {entry.parameters.map((parameter) => {
+        {selected.node_id === 'data.exchange' ? (
+          <DataExchangeNodeEditor key={selected.instance_id} node={selected}
+            deployment={deploymentDocument} blackboardKeys={blackboardKeys} disabled={busy}
+            onCommit={(edit) => editSelectedNode((node) => {
+              const { parameters, sources } = edit(node);
+              return {
+                mutation: 'tree_draft_update_node_params',
+                args: {
+                  instance_id: node.instance_id,
+                  expected_node_id: node.node_id,
+                  merge: false,
+                  parameters,
+                  value_sources: sources as unknown as JsonValue,
+                },
+              };
+            })} />
+        ) : entry.parameters.map((parameter) => {
           const hasMotionTcpEndpoint = parameter.id === 'tcp_endpoint'
             || (selected.node_id === 'motion.set_tcp' && parameter.id === 'tcp');
           const source = selected.value_sources?.[parameter.id];
@@ -919,7 +1049,10 @@ export function ProgramPropertyEditor({
           });
           const frameFacts = selectorFacts?.frames ?? [];
           const bodyFacts = selectorFacts?.bodies ?? [];
-          const ioChoices = ioSignalChoices(selected.node_id, selectorFacts?.signals ?? null);
+          const ioChoices = ioSignalChoices(
+            parameter.id === 'triggers' ? 'io.set_output' : selected.node_id,
+            selectorFacts?.signals ?? null,
+          );
           const frameNeedsTarget = parameter.id === 'base_frame';
           // A carried object's touch bodies: those moving with the selected target (its own and its mounted tools').
           const bodyNeedsTarget = parameter.id === 'touch_bodies' && movingTarget !== null;
@@ -987,6 +1120,12 @@ export function ProgramPropertyEditor({
             ? 'Collision rules'
             : parameter.id === 'wait_for_duration'
             ? 'Wait for command duration'
+            : parameter.id === 'blend_zone_m'
+            ? 'Blend zone (m)'
+            : parameter.id === 'blend_recheck_goal'
+            ? 'Re-check next goal before blending'
+            : parameter.id === 'triggers'
+            ? 'Motion triggers'
             : parameter.id;
           const parameterPreviewValue = manualFillPreviewValues.get(parameter.id);
           const resetLabel = isProgramMotionField(parameter.id)
@@ -1000,7 +1139,8 @@ export function ProgramPropertyEditor({
             program,
             // Unknown until the Draft is validated: the editors then show the value unchecked, not invalid.
             ...(selectorFacts === null ? {} : { directReferenceChoices }),
-            frameScope: {
+            // Without facts the frame editors show a stored component frame unchecked.
+            frameScope: selectorFacts === null ? { program } : {
               program,
               frames: frameFacts.filter((row) => !row.ambiguous && (!frameNeedsTarget || row.moving_targets.some(isMovingTarget))).map((row) => row.reference),
               movingFrames,
@@ -1079,6 +1219,31 @@ export function ProgramPropertyEditor({
                   Corner blend radius (m). 0 keeps exact corners; the tool stops at sharp corners. A waypoint may set its own radius.
                 </p>
               )}
+              {parameter.id === 'blend_zone_m' && (
+                <p className="program-form-hint">
+                  Zero stops exactly. A positive TCP distance allows the move to blend into the next move of the same robot in the branch when possible.
+                  {selected.node_id === 'motion.move_until_signal'
+                    && ' A trip before the blended path takes over stops the robot and the next move does not start; without a trip this move ends there and a later trip is the next move\'s.'}
+                </p>
+              )}
+              {parameter.id === 'blend_zone_m' && blendZoneNotes(roots, selectedId).map((note) => (
+                <p key={note} className="inline-message severity-warning" role="note">{note}</p>
+              ))}
+              {parameter.id === 'blend_recheck_goal' && (
+                <p className="program-form-hint">
+                  On: just before this move blends into the next, every frame the next move&apos;s goal uses (target, offset, goal frame) is resolved again against the latest Scene and robot states; if any moved, the blend is not made and the next move is planned again from this move&apos;s exact end. Off: the goal taken when the next move was prepared is used.
+                </p>
+              )}
+              {parameter.id === 'triggers' && (
+                <p className="program-form-hint">
+                  Each trigger sets a boolean output at a distance or time along the move. A start-side alternative applies when the move is not blended into. An end-side alternative applies when the move blends out. If a blend cuts off the selected point, the trigger fires when the blend is committed.
+                </p>
+              )}
+              {parameter.id === 'triggers' && motionTriggerNotes(
+                selected.parameters.triggers, selected.parameters.blend_zone_m,
+              ).map((note) => (
+                <p key={note} className="inline-message severity-warning" role="note">{note}</p>
+              ))}
               {parameter.id === 'cartesian_timing' && (
                 <p className="muted">
                   Optional. Omitted, the path uses the Deployment&apos;s Cartesian timing.
@@ -1220,6 +1385,8 @@ export function ProgramPropertyEditor({
                         : successThroughStages(qualifiedStopStages, storedText('stop_entry_stage_id'))}
                     omittedLabel={interruptField === 'stop_entry_stage_id'
                       ? 'First stage (default)' : 'Only the entry stage counts (default)'}
+                    defaultAccepted={interruptField !== 'stop_entry_stage_id'
+                      || defaultStopEntryAccepted(qualifiedStopStages)}
                     disabled={busy}
                     onChange={(next) => (next === undefined
                       ? removeLiteral(parameter) : commitLiteral(parameter, next))}
@@ -1227,8 +1394,7 @@ export function ProgramPropertyEditor({
                   {stopResolution.reason && <p className="program-form-hint">{stopResolution.reason}</p>}
                   {stopResolution.routes.length > 1 || stopResolution.routes.some((route) => !route.available) ? <ul className="program-form-hint">
                     {stopResolution.routes.map((route) => <li key={`${route.control_binding_id}:${route.control_binding_revision}:${route.control_route_id}`}>
-                      {route.control_binding_id} · {route.control_binding_revision} · {route.control_route_id}: {route.available ? 'Available' : route.reason?.message ?? 'Unavailable'}
-                      {route.reason && <> ({route.reason.code}){Object.entries(route.reason.details).map(([key, value]) => <span key={key}> · {key}: {value}</span>)}</>}
+                      {route.control_binding_id} · {route.control_binding_revision} · {route.control_route_id}: {route.available ? 'Available' : route.reason === null ? 'Unavailable' : typedErrorText(route.reason)}
                     </li>)}
                   </ul> : null}
                   {interruptField === 'success_through_stage_id' && (
@@ -1283,8 +1449,7 @@ export function ProgramPropertyEditor({
                         className="text-button"
                         disabled={busy || rule.locked !== undefined}
                         onClick={() => {
-                          const request = buildMotionEndpointMutation(selected, null, parameter.id);
-                          void onMutate(request.mutation, request.args);
+                          editSelectedNode((node) => buildMotionEndpointMutation(node, null, parameter.id));
                         }}
                       >Remove dynamic endpoint value</button>
                     </>
@@ -1308,10 +1473,9 @@ export function ProgramPropertyEditor({
                               (candidate) => candidate.key === event.currentTarget.value,
                             );
                             if (!choice || choice.disabled) return;
-                            const request = buildMotionEndpointMutation(
-                              selected, choice.selector, parameter.id,
-                            );
-                            void onMutate(request.mutation, request.args);
+                            editSelectedNode((node) => buildMotionEndpointMutation(
+                              node, choice.selector, parameter.id,
+                            ));
                           }}
                         >
                           {currentKey === '' && <option value="">Select a TCP</option>}
@@ -1425,7 +1589,7 @@ export function ProgramPropertyEditor({
                               return;
                             }
                             setFillNotices({ nodeId: selected.instance_id, notices: manualPreviewCopy.notices });
-                            void onMutate('tree_draft_update_node_params', manualPreviewCopy.args);
+                            copyManualPreview();
                           }}
                         >
                           <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none">
@@ -1457,7 +1621,7 @@ export function ProgramPropertyEditor({
                               setRobotChangePending(null);
                               if (!manualPreviewCopy.ok || manualPreviewCopyReason !== null) return;
                               setFillNotices({ nodeId: selected.instance_id, notices: manualPreviewCopy.notices });
-                              void onMutate('tree_draft_update_node_params', manualPreviewCopy.args);
+                              copyManualPreview();
                             }}
                           >
                             Switch robot and copy

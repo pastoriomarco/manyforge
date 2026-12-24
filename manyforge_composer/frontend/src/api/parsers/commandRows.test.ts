@@ -19,8 +19,28 @@ function runnerRow(overrides: Record<string, unknown> = {}): Record<string, unkn
   };
 }
 
-function end(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return { outcome: 'succeeded', code: null, details: null, finished_at_ns: '1763112345700000000', ...overrides };
+/** An Apply-level or preparation end: the typed error whole, null when it succeeded. */
+function end(
+  outcome = 'succeeded', code: string | null = null, extra: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    outcome,
+    error: code === null ? null : { code, details: {}, producer: 'composer', ...extra },
+    finished_at_ns: '1763112345700000000',
+  };
+}
+
+/** A runner row's end: the typed error whole, null when it succeeded. */
+function runnerEnd(
+  outcome = 'succeeded', code: string | null = null, details: Record<string, unknown> = {},
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    outcome,
+    error: code === null ? null : { code, details, producer: 'program_runner' },
+    finished_at_ns: '1763112345700000000',
+    ...overrides,
+  };
 }
 
 describe('runner command rows (OD-214)', () => {
@@ -28,15 +48,15 @@ describe('runner command rows (OD-214)', () => {
     const rows = parseRunnerCommands({
       in_progress: runnerRow(),
       ended: [
-        runnerRow({ kind: 'reset', request_key: 'b'.repeat(32), step: 'releasing', end: end() }),
+        runnerRow({ kind: 'reset', request_key: 'b'.repeat(32), step: 'releasing', end: runnerEnd() }),
         runnerRow({
           kind: 'start_motion', request_key: 'c'.repeat(32), step: 'admitting',
-          end: end({ outcome: 'refused', code: 'rule_holds', details: { rule_id: 'door' } }),
+          end: runnerEnd('refused', 'rule_holds', { rule_id: 'door' }),
         }),
         // Refused before acceptance: no step, no acceptance time.
         runnerRow({
           kind: 'resume_halt', request_key: 'e'.repeat(32), step: null, accepted_at_ns: null,
-          end: end({ outcome: 'refused', code: 'program_run_revision_stale' }),
+          end: runnerEnd('refused', 'program_run_revision_stale'),
         }),
       ],
     });
@@ -44,12 +64,12 @@ describe('runner command rows (OD-214)', () => {
       kind: 'start', requestKey: KEY, step: 'claiming',
       acceptedAtNs: '1763112345678901234', end: null,
     });
-    expect(rows.ended.map((row) => [row.kind, row.end?.outcome, row.end?.code])).toEqual([
+    expect(rows.ended.map((row) => [row.kind, row.end?.outcome, row.end?.error?.code ?? null])).toEqual([
       ['reset', 'succeeded', null],
       ['start_motion', 'refused', 'rule_holds'],
       ['resume_halt', 'refused', 'program_run_revision_stale'],
     ]);
-    expect(rows.ended[1].end?.details).toEqual({ rule_id: 'door' });
+    expect(rows.ended[1].end).toMatchObject({ error: { details: { rule_id: 'door' }, producer: 'program_runner' } });
   });
 
   it('accepts every published step of a kind and refuses any other', () => {
@@ -71,9 +91,9 @@ describe('runner command rows (OD-214)', () => {
     const invalid: Array<[unknown, RegExp]> = [
       [{ in_progress: null }, /exactly/],
       [{ in_progress: null, ended: [], extra: 1 }, /exactly/],
-      [{ in_progress: runnerRow({ end: end() }), ended: [] }, /in_progress\.end/],
+      [{ in_progress: runnerRow({ end: runnerEnd() }), ended: [] }, /in_progress\.end/],
       [{ in_progress: null, ended: [runnerRow()] }, /end of an ended command/],
-      [{ in_progress: null, ended: Array.from({ length: 9 }, () => runnerRow({ end: end() })) }, /at most 8/],
+      [{ in_progress: null, ended: Array.from({ length: 9 }, () => runnerRow({ end: runnerEnd() })) }, /at most 8/],
       [{ in_progress: runnerRow({ kind: 'deployment_apply' }), ended: [] }, /kind/],
       [{ in_progress: runnerRow({ request_key: 'request.1' }), ended: [] }, /request_key/],
       [{ in_progress: runnerRow({ accepted_at_ns: -1 }), ended: [] }, /accepted_at_ns/],
@@ -82,18 +102,24 @@ describe('runner command rows (OD-214)', () => {
       [{ in_progress: runnerRow({ accepted_at_ns: Number('1763112345678901234') }), ended: [] }, /accepted_at_ns/],
       // No step before acceptance, and no end there other than refused.
       [{ in_progress: runnerRow({ accepted_at_ns: null }), ended: [] }, /before acceptance/],
-      [{ in_progress: null, ended: [runnerRow({ step: null, accepted_at_ns: null, end: end() })] },
+      [{ in_progress: null, ended: [runnerRow({ step: null, accepted_at_ns: null, end: runnerEnd() })] },
         /before acceptance/],
       [{ in_progress: null, ended: [runnerRow({ step: null, accepted_at_ns: null,
-        end: end({ outcome: 'failed', code: 'program_run_started_then_failed' }) })] }, /before acceptance/],
-      // A code exactly when the command did not succeed; no details on success.
-      [{ in_progress: null, ended: [runnerRow({ end: end({ code: 'x' }) })] }, /code/],
-      [{ in_progress: null, ended: [runnerRow({ end: end({ outcome: 'failed' }) })] }, /code/],
-      [{ in_progress: null, ended: [runnerRow({ end: end({ details: { a: 1 } }) })] }, /details/],
+        end: runnerEnd('failed', 'program_run_started_then_failed') })] }, /before acceptance/],
+      // A typed error exactly when the command did not succeed.
+      [{ in_progress: null, ended: [runnerRow({ end: runnerEnd('succeeded', 'x') })] }, /error/],
+      [{ in_progress: null, ended: [runnerRow({ end: runnerEnd('failed') })] }, /error/],
+      // The error is whole: its required members, no others.
+      [{ in_progress: null, ended: [runnerRow({ end: runnerEnd('failed', 'x', {}, {
+        error: { code: 'x', details: {} } }) })] }, /error/],
+      [{ in_progress: null, ended: [runnerRow({ end: runnerEnd('failed', 'x', {}, {
+        error: { code: 'x', details: {}, producer: 'p', message: 'text' } }) })] }, /error/],
+      // The old shape is gone.
+      [{ in_progress: null, ended: [runnerRow({ end: { outcome: 'failed', code: 'x', details: null,
+        finished_at_ns: '2' } })] }, /exactly/],
       // A Stop never cuts a runner command off.
-      [{ in_progress: null, ended: [runnerRow({ end: end({ outcome: 'interrupted', code: 'x' }) })] },
-        /outcome/],
-      [{ in_progress: null, ended: [runnerRow({ end: { ...end(), message: 'text' } })] }, /exactly/],
+      [{ in_progress: null, ended: [runnerRow({ end: runnerEnd('interrupted', 'x') })] }, /outcome/],
+      [{ in_progress: null, ended: [runnerRow({ end: { ...runnerEnd(), message: 'text' } })] }, /exactly/],
     ];
     for (const [value, error] of invalid) {
       expect(() => parseRunnerCommands(value), JSON.stringify(value)).toThrow(error);
@@ -104,14 +130,16 @@ describe('runner command rows (OD-214)', () => {
     const reply = (command: unknown) => ({ schema_version: 'manyforge.program_command_reply.v1', command });
     expect(parseProgramCommandReply(reply(runnerRow())).end).toBeNull();
     // An idle Reset without effects ends in the same change as its acceptance.
-    expect(parseProgramCommandReply(reply(runnerRow({ kind: 'reset', step: 'admitting', end: end() })))
+    expect(parseProgramCommandReply(reply(runnerRow({ kind: 'reset', step: 'admitting', end: runnerEnd() })))
       .end?.outcome).toBe('succeeded');
     // A replayed key may return a row that ended unknown before acceptance
     // (an untyped failure), with the start and the key's display added.
     expect(parseProgramCommandReply({
       ...reply(runnerRow({ step: null, accepted_at_ns: null,
-        end: end({ outcome: 'unknown', code: 'program_runtime_control_outcome_unknown',
-          details: { command_kind: 'start', cause_code: 'RuntimeError' } }) })),
+        end: runnerEnd('unknown', 'program_runtime_control_outcome_unknown',
+          { command_kind: 'start' }, { error: { code: 'program_runtime_control_outcome_unknown',
+            details: { command_kind: 'start' }, producer: 'program_runner',
+            cause: { code: 'RuntimeError', producer: 'program_runner' } } }) })),
       application_start_id: '3f9a0000000000a1', display: '3f9a/s4.118',
     })).toMatchObject({ acceptedAtNs: null, step: null, end: { outcome: 'unknown' } });
     expect(() => parseProgramCommandReply({ ...reply(runnerRow()), application_start_id: 'A' }))
@@ -126,14 +154,14 @@ function applyRow(overrides: Record<string, unknown> = {}): Record<string, unkno
   return {
     kind: 'deployment_apply', request_key: KEY, step: 'applying',
     step_source: { status: 'manager_apply', apply_id: 4, apply_generation: 2 },
-    accepted_at_ns: 10, end: null, ...overrides,
+    components: null, accepted_at_ns: 10, end: null, ...overrides,
   };
 }
 
 describe('Apply-level command rows (OD-214)', () => {
   it('parses each step with the status that carries its detail', () => {
     const sources: Array<[string, string, unknown]> = [
-      ['scenario_load', 'emptying', null],
+      ['scenario_load', 'applying', null],
       ['scenario_new', 'resetting_cycle', { status: 'runner_command', kind: 'reset', request_key: 'b'.repeat(32) }],
       ['deployment_revert', 'previewing', { status: 'activation_preparation', captured_input_digest: DIGEST }],
       ['deployment_apply', 'disabling', { status: 'component_action', component_id: 'arm' }],
@@ -151,8 +179,8 @@ describe('Apply-level command rows (OD-214)', () => {
 
   it('refuses a step of another kind or a status that does not carry the step', () => {
     for (const row of [
-      applyRow({ kind: 'deployment_apply', step: 'emptying', step_source: null }),
-      applyRow({ kind: 'deployment_apply', step: 'clearing_scene', step_source: null }),
+      applyRow({ kind: 'scenario_load', step: 'emptying', step_source: null }),
+      applyRow({ kind: 'program_apply', step: 'clearing_scene', step_source: null }),
       applyRow({ step: 'disabling', step_source: { status: 'manager_apply', apply_id: 4, apply_generation: 2 } }),
       applyRow({ step_source: { status: 'manager_apply', apply_id: 4 } }),
       applyRow({ kind: 'scenario_open' }),
@@ -164,26 +192,36 @@ describe('Apply-level command rows (OD-214)', () => {
   it('keeps the component rows of an ended Apply, also when it succeeded', () => {
     const succeeded = parseApplyCommandReply({
       schema_version: 'manyforge.apply_command_reply.v1',
-      command: applyRow({ end: end({ details: { components: [
+      command: applyRow({ end: end(), components: [
         { component_id: 'old_arm', disposition: 'remove' },
         { component_id: 'arm', disposition: 'add', lifecycle_after: 'prepared' },
-      ] } }) }),
+      ] }),
     });
     expect(applyResultOfRow(succeeded)).toEqual({ outcome: 'succeeded', components: [
       { component_id: 'old_arm', disposition: 'remove' },
       { component_id: 'arm', disposition: 'add', lifecycle_after: 'prepared' },
     ] });
-    // Interrupted, unknown and refused state a failure with their typed code.
+    // Interrupted, unknown and refused state a failure with their typed code;
+    // a failed row keeps its component rows.
     for (const outcome of ['failed', 'interrupted', 'unknown', 'refused']) {
       const row = parseApplyCommands({ in_progress: null, ended: [applyRow({
-        end: end({ outcome, code: 'component_action_interrupted_by_stop', details: null }),
+        end: end(outcome, 'component_action_interrupted_by_stop'),
+        components: outcome === 'failed' ? [{ component_id: 'arm', disposition: 'retain' }] : null,
       })] }).ended[0];
-      expect(applyResultOfRow(row)).toEqual({ outcome: 'failed', components: [],
+      expect(applyResultOfRow(row)).toEqual({ outcome: 'failed',
+        components: outcome === 'failed' ? [{ component_id: 'arm', disposition: 'retain' }] : [],
         error: { code: 'component_action_interrupted_by_stop', message: '' } });
     }
-    expect(() => applyResultOfRow(parseApplyCommands({ in_progress: null, ended: [applyRow({
-      end: end({ details: { components: [{ component_id: 'arm', disposition: 'moved' }] } }),
-    })] }).ended[0])).toThrow(/disposition/);
+    // The error is the whole typed error, its cause included; the old code/details form is gone.
+    const whole = parseApplyCommands({ in_progress: null, ended: [applyRow({
+      end: end('refused', 'activation_preparation_failed', {
+        cause: { code: 'pneumatic_io_presets_coincident', producer: 'deployment' } }),
+    })] }).ended[0];
+    expect(whole.end?.error?.cause?.code).toBe('pneumatic_io_presets_coincident');
+    expect(() => parseApplyCommands({ in_progress: null, ended: [applyRow({
+      end: { outcome: 'failed', code: 'x', details: null, finished_at_ns: '2' } })] })).toThrow(/exactly/);
+    expect(() => parseApplyCommands({ in_progress: null, ended: [applyRow({
+      components: [{ component_id: 'arm', disposition: 'moved' }] })] })).toThrow(/disposition/);
   });
 });
 
@@ -202,8 +240,12 @@ describe('activation preparation status (OD-214)', () => {
       .toThrow(/step/);
     expect(() => parseActivationPreparationStatus({ in_progress: { ...row, captured_input_digest: 'x' }, ended: [] }))
       .toThrow(/captured_input_digest/);
+    // Headless ends an untyped failure `unknown`; an Apply-level `interrupted` is no preparation end.
+    expect(parseActivationPreparationStatus({ in_progress: null, ended: [{
+      ...row, end: end('unknown', 'program_runtime_control_outcome_unknown'),
+    }] }).ended[0].end?.outcome).toBe('unknown');
     expect(() => parseActivationPreparationStatus({ in_progress: null, ended: [{
-      ...row, end: end({ outcome: 'unknown', code: 'activation_preparation_failed' }),
+      ...row, end: end('interrupted', 'activation_preparation_failed'),
     }] })).toThrow(/outcome/);
   });
 });

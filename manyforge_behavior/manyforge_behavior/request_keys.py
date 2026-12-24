@@ -54,6 +54,7 @@ class Minter(enum.IntEnum):
     KERNEL = 3
     RUNNER = 4
     HEADLESS = 5
+    EXECUTION_HOST = 6
 
 
 class Part(enum.IntEnum):
@@ -104,6 +105,9 @@ class Phase(enum.IntEnum):
     PROGRAM_CLOSE = 15
     PNEUMATIC_CLOSE = 16
     AUTOMATIC_RETRY = 17
+    # Reserved for the model receiver's scene-selection build (one per node
+    # attempt; its History summary's `selection_build_id`, OD-642). Never
+    # reuse for another action.
     ASSISTANT_TASK = 18
     # 256-511: model attempts, MODEL_ATTEMPT_BASE + the model call's ordinal
     # within its node attempt (model_attempt_phase).

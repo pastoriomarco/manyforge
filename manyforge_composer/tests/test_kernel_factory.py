@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
+from types import SimpleNamespace
+
 import pytest
 
 from manyforge_composer import __main__ as composer_main
@@ -144,3 +146,38 @@ def test_the_application_start_id_reaches_the_composer_state(
         composer_main.main()
 
     assert received["application_start_id"] == 0x3F9A0000000000A1
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"), [((), True), (("--mcp-http",), True), (("--no-mcp-http",), False)]
+)
+def test_mcp_is_on_by_default(
+    monkeypatch: pytest.MonkeyPatch, arguments: tuple[str, ...], expected: bool
+) -> None:
+    class Started(Exception):
+        pass
+
+    received: dict[str, object] = {}
+
+    def create_app(*_args: object, **kwargs: object) -> None:
+        received.update(kwargs)
+        raise Started
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["manyforge_composer", "--application-start-id", "3f9a0000000000a1", *arguments],
+    )
+    monkeypatch.setattr(composer_main, "setup_logging", lambda _level: None)
+    monkeypatch.setattr(
+        composer_main.ComposerState,
+        "from_paths",
+        lambda **_kwargs: SimpleNamespace(assistant_client=None),
+    )
+    monkeypatch.setattr(composer_main, "create_app", create_app)
+
+    with pytest.raises(Started):
+        composer_main.main()
+
+    assert received["enable_mcp"] is expected
+    assert composer_main._removed_runtime_option(("--no-mcp-http",)) is None

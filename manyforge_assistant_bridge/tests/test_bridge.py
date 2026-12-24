@@ -447,6 +447,7 @@ def test_bridge_verifies_projection_and_runs_only_draft_callback(tmp_path: Path)
     assert [row["kind"] for row in audit] == ["tool_call", "request"]
     assert all(type(row["timestampNs"]) is int for row in audit)
     assert all(row["timestampNs"] > 9_007_199_254_740_991 for row in audit)
+    assert "touchedIds" not in audit[0]  # a read touches nothing
     assert "message" not in audit[-1]
     assert audit[-1]["assistantComponentId"] == "assistant"
     assert {"providerAlias", "providerKind"}.isdisjoint(audit[-1])
@@ -563,6 +564,10 @@ def test_bridge_assigns_one_composer_idempotency_key_per_mutating_tool_call(
         for index in range(2)
     ]
     assert callback_ids == expected_ids
+    audit = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
+    edits = [row for row in audit if row["kind"] == "tool_call"]
+    # A committed Draft edit names what it touched (here: no ids in "{}").
+    assert [row["touchedIds"] for row in edits] == [[], []]
 
 
 def test_callback_transport_uncertainty_stops_before_another_model_turn(
@@ -2071,6 +2076,15 @@ def test_change_summary_names_what_each_committed_edit_touched() -> None:
     )
 
 
+def test_edited_ids_lists_each_touched_draft_item_once_in_order() -> None:
+    from manyforge_assistant_bridge.history import edited_ids
+
+    assert edited_ids({"instance_id": "wait", "parameters": {"key": "x"}}) == ["wait"]
+    assert edited_ids({"scene_resource_ids": ["box_a", "box_b", "box_a"]}) == ["box_a", "box_b"]
+    assert edited_ids({"value_sources": {"instance_id": "bound"}}) == []
+    assert edited_ids(None) == []
+
+
 def test_json_parse_errors_say_where_the_text_breaks() -> None:
     from manyforge_assistant_bridge.bridge import _decode_typed_arguments
 
@@ -2556,7 +2570,7 @@ def test_a_missing_capability_names_the_targets_that_provide_it() -> None:
          "capabilities": [{"capability_id": "tool.gripper.command", "available": True}]}]}
     row = {"code": "capability_missing", "location": {"path": "/x"}, "payload": {
         "component_id": "robotiq_2f_140", "command_target_id": "gripper",
-        "capability_id": "state.observed.current", "required_parameters": {}}}
+        "capability_id": "state.observed.current"}}
     assert _reference_row(row, facts)["message"].endswith(
         "; state.observed.current is provided by: ur10e_robot/arm")
     row["payload"]["capability_id"] = "planning.motion.pose_goal"

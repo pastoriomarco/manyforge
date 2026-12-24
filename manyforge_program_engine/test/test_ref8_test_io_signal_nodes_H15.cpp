@@ -14,19 +14,41 @@ namespace {
   return Obj({{"component_id", Text("plc")}, {"signal_name", Text("di1")}});
 }
 
-[[nodiscard]] const CanonicalValue &M(const OutgoingRequest &request, const std::string_view name) {
+[[nodiscard]] const CanonicalValue &M(const SentRequest &request, const std::string_view name) {
   return Member(request.members, name);
 }
 
 /// The host's I/O observation for the query `request` sent: it echoes the
-/// query (production_ports.py checks the echo) and carries the value.
-[[nodiscard]] CanonicalValue::Object Observed(const OutgoingRequest &request, const CanonicalValue &value,
+/// query (production_ports.py checks the echo) and carries the value
+/// (IoSignalTargetObservation; the reading as the host reports it,
+/// fixtures/real_producers/l1/query_target_io_fresh.json).
+[[nodiscard]] CanonicalValue::Object Observed(const SentRequest &request, const CanonicalValue &value,
                                               const std::string &quality) {
   CanonicalValue::Object observation;
   for (const auto &[name, member] : Member(request.members, "query").as_object())
     observation.emplace_back(name, name == "schema_version" ? Text("manyforge.target_observation.v3") : member);
-  observation.emplace_back("value", Obj({{"value", value}, {"quality", Text(quality)}}));
+  observation.emplace_back("evaluated_at_ns", Int(110));
+  observation.emplace_back(
+      "value", Obj({{"continuity_loss_generation", Text("0")},
+                    {"error", CanonicalValue()},
+                    {"liveness", Obj({{"mode", Text("periodic")}, {"warning", CanonicalValue()}})},
+                    {"quality", Text(quality)},
+                    {"receipt_age_ns", Int(10)},
+                    {"signal_name", Text("di1")},
+                    {"source_epoch", Text("incarnation.fixture")},
+                    {"source_id", Text("source.fixture")},
+                    {"source_sequence", Text("8")},
+                    {"value", value},
+                    {"value_type", Text("bool")}}));
   return {{"target_observation", CanonicalValue(std::move(observation))}};
+}
+
+/// The member the typed parameters of `node_id` refuse (OD-493: node
+/// parameters are typed by the catalog), empty when they are accepted.
+[[nodiscard]] std::string RefusedMember(const std::string &node_id, CanonicalValue::Object parameters) {
+  params::Parameters typed;
+  const auto problem = params::FromCanonicalValue(*params::KindOf(node_id), Obj(std::move(parameters)), typed);
+  return problem.has_value() ? std::string(problem->member) : std::string();
 }
 
 [[nodiscard]] CanonicalValue::Object WaitParameters() {
@@ -53,7 +75,7 @@ TEST(IoSignalReferenceH15, FreshGetInputWritesTheExactBoolean) {
     EXPECT_EQ(Member(query, "kind"), Text("io_signal"));
     EXPECT_EQ(Member(query, "signal"), Signal());
     const LeafStep done =
-        action->Resume(context, ResultOf(context.LastRef(), Observed(context.Last(), Flag(value), "fresh")));
+        JudgeAct(*action, context, ResultOf(context, context.LastRef(), Observed(context.Last(), Flag(value), "fresh")));
     ASSERT_TRUE(done.succeeded()) << "value " << value;
     EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("part")), Flag(value));
     EXPECT_EQ(context.sent.size(), 1U);  // one read, never a second
@@ -77,12 +99,12 @@ TEST(IoSignalReferenceH15, FreshCheckInputComparesOnce) {
     ASSERT_TRUE(action->Enter(context).running());
     ASSERT_EQ(context.sent.size(), 1U);
     const LeafStep step =
-        action->Resume(context, ResultOf(context.LastRef(), Observed(context.Last(), Flag(c.observed), "fresh")));
+        JudgeAct(*action, context, ResultOf(context, context.LastRef(), Observed(context.Last(), Flag(c.observed), "fresh")));
     if (c.succeeded) {
       EXPECT_TRUE(step.succeeded()) << "observed " << c.observed << " expected " << c.expected;
     } else {
       ASSERT_TRUE(step.failed()) << "observed " << c.observed << " expected " << c.expected;
-      EXPECT_EQ(step.failure()->code, "io_input_not_matched");
+      EXPECT_EQ(step.failure()->code(), "io_input_not_matched");
     }
     EXPECT_EQ(context.sent.size(), 1U);
   }
@@ -96,15 +118,13 @@ TEST(IoSignalReferenceH15, FreshCheckInputComparesOnce) {
 // edge`), before any request is sent. The test keeps the reference's code and
 // its "nothing registered" outcome; the timing is the engine's.
 TEST(IoSignalReferenceH15, AnEdgeWaitIsRefusedBeforeAnyRequest) {
-  Rig rig;
+  // OD-493: `edge` is typed by the catalog (its enum offers only `level`):
+  // the refusal moved to where the Program's parameters are read, before any
+  // attempt and any request (0.4.1: io_watch_condition_unsupported at the
+  // attempt's start).
   CanonicalValue::Object parameters = WaitParameters();
   parameters.emplace_back("edge", Text("rising"));
-  auto action = rig.Make("io.wait_for_input", std::move(parameters));
-  auto context = rig.Context();
-  const LeafStep refused = action->Enter(context);
-  ASSERT_TRUE(refused.failed());
-  EXPECT_EQ(refused.failure()->code, "io_watch_condition_unsupported");
-  EXPECT_TRUE(context.sent.empty());
+  EXPECT_EQ(RefusedMember("io.wait_for_input", std::move(parameters)), "edge");
 }
 
 // DIVERGENCE test_io_signal_nodes.py::test_program_validation_refuses_edge_waits: the runner's Program
@@ -114,16 +134,13 @@ TEST(IoSignalReferenceH15, AnEdgeWaitIsRefusedBeforeAnyRequest) {
 // the refusal is the wait's own (node_actions.cpp:813-815), with the same
 // code, and nothing is sent.
 TEST(IoSignalReferenceH15, AFallingEdgeWaitIsRefusedAndSendsNothing) {
-  Rig rig;
+  // OD-493: `edge` is typed by the catalog (its enum offers only `level`):
+  // the refusal moved to where the Program's parameters are read, before any
+  // attempt and any request (0.4.1: io_watch_condition_unsupported at the
+  // attempt's start).
   CanonicalValue::Object parameters = WaitParameters();
   parameters.emplace_back("edge", Text("falling"));
-  auto action = rig.Make("io.wait_for_input", std::move(parameters));
-  auto context = rig.Context();
-  const LeafStep refused = action->Enter(context);
-  ASSERT_TRUE(refused.failed());
-  EXPECT_EQ(refused.failure()->code, "io_watch_condition_unsupported");
-  EXPECT_TRUE(context.sent.empty());
-  EXPECT_TRUE(rig.after.requests.empty());
+  EXPECT_EQ(RefusedMember("io.wait_for_input", std::move(parameters)), "edge");
 }
 
 }  // namespace

@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <manyforge_core/testing/request_key_fixture.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include "native_stop_qualification_fixture.hpp"
 
@@ -140,7 +141,7 @@ RetainedCellRuntimeInput EmptyCellInput() {
   }
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
   if (!sealed.ok()) {
-    throw std::runtime_error(sealed.error().message);
+    throw std::runtime_error(core::ErrorJson(sealed.error()));
   }
   return std::move(sealed.value());
 }
@@ -190,22 +191,15 @@ public:
   }
   [[nodiscard]] core::Result<void> validate_gripper_command(
       const core::GripperCommandRequestDTO &) const override {
-    return core::Result<void>::Err(
-        {"unused_test_engine", "cell transition test admits no commands", {}});
+    return core::Result<void>::Err(core::MakeError("unused_test_engine"));
   }
   [[nodiscard]] core::GripperCommandStatusDTO
   get_gripper_status(const std::string &) const override {
     return {};
   }
-  [[nodiscard]] core::Result<std::uint64_t>
-  stop_gripper(const std::string &, std::uint64_t,
-               std::uint64_t) override {
-    return unused<std::uint64_t>();
-  }
   [[nodiscard]] core::Result<void> reset_gripper(
       const std::string &, std::uint64_t, std::uint64_t) override {
-    return core::Result<void>::Err(
-        {"unused_test_engine", "cell transition test admits no commands", {}});
+    return core::Result<void>::Err(core::MakeError("unused_test_engine"));
   }
   [[nodiscard]] core::ExecutionStatus get_status() const override {
     return {};
@@ -226,8 +220,7 @@ public:
 
 private:
   template <typename T> [[nodiscard]] static core::Result<T> unused() {
-    return core::Result<T>::Err(
-        {"unused_test_engine", "cell transition test admits no commands", {}});
+    return core::Result<T>::Err(core::MakeError("unused_test_engine"));
   }
 
   std::size_t subscriptions_{};
@@ -346,7 +339,7 @@ TEST(RetainedCellRuntimeTest,
   value.retained_bundle_id = core::RetainedBundleId("candidate.bundle");
   value.graph_revision = core::GraphRevision("candidate.graph");
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
-  ASSERT_TRUE(sealed.ok()) << sealed.error().message;
+  ASSERT_TRUE(sealed.ok()) << core::ErrorJson(sealed.error());
   const auto candidate = std::move(sealed.value());
   EXPECT_TRUE(retained_bindings_preserve_physical_owner_after_product_reseal(
       before, candidate));
@@ -395,7 +388,7 @@ TEST(RetainedCellRuntimeTest,
     foreign_facts[index](foreign_value);
     auto foreign =
         core::verify_runtime_participant_binding(std::move(foreign_value));
-    ASSERT_TRUE(foreign.ok()) << foreign.error().message;
+    ASSERT_TRUE(foreign.ok()) << core::ErrorJson(foreign.error());
     EXPECT_FALSE(retained_bindings_preserve_physical_owner_after_product_reseal(
         before, foreign.value()));
   }
@@ -425,7 +418,7 @@ TEST(RetainedCellRuntimeTest,
         core::ModelRevision(std::string(model) + ".revision"),
         {std::string(body_name)}}};
     auto sealed = core::verify_runtime_participant_binding(std::move(value));
-    if (!sealed.ok()) throw std::logic_error(sealed.error().message);
+    if (!sealed.ok()) throw std::logic_error(core::ErrorJson(sealed.error()));
     return std::move(sealed.value());
   };
   const auto before =
@@ -449,7 +442,7 @@ TEST(RetainedCellRuntimeTest,
   auto own_value = candidate.value();
   own_value.frame_bindings.front().compiled_frame_name = "foreign.base";
   auto own = core::verify_runtime_participant_binding(std::move(own_value));
-  ASSERT_TRUE(own.ok()) << own.error().message;
+  ASSERT_TRUE(own.ok()) << core::ErrorJson(own.error());
   EXPECT_EQ(retained_product_reseal_physical_owner_difference(before, own.value()),
             "frame_bindings");
 }
@@ -484,7 +477,7 @@ TEST(RetainedCellRuntimeTest,
   gripper_value.control_path->runtime_scale_qualification = std::nullopt;
   gripper_value.supporting_capability_provider_paths.clear();
   auto gripper = core::verify_runtime_participant_binding(gripper_value);
-  ASSERT_TRUE(gripper.ok()) << gripper.error().message;
+  ASSERT_TRUE(gripper.ok()) << core::ErrorJson(gripper.error());
   const auto before = std::move(gripper.value());
 
   // Every Deployment mints a new bundle and graph revision.
@@ -494,7 +487,7 @@ TEST(RetainedCellRuntimeTest,
   resealed_value.program_binding_id =
       core::ProgramBindingId("candidate.program-binding");
   auto resealed = core::verify_runtime_participant_binding(resealed_value);
-  ASSERT_TRUE(resealed.ok()) << resealed.error().message;
+  ASSERT_TRUE(resealed.ok()) << core::ErrorJson(resealed.error());
   EXPECT_TRUE(retained_bindings_preserve_physical_owner_after_product_reseal(
       before, resealed.value()));
   // The whole-binding check the gripper branch used before refuses it.
@@ -543,7 +536,7 @@ TEST(RetainedCellRuntimeTest,
     change(foreign_value);
     auto foreign =
         core::verify_runtime_participant_binding(std::move(foreign_value));
-    ASSERT_TRUE(foreign.ok()) << foreign.error().message;
+    ASSERT_TRUE(foreign.ok()) << core::ErrorJson(foreign.error());
     EXPECT_EQ(retained_product_reseal_physical_owner_difference(
                   before, foreign.value()),
               field);
@@ -582,8 +575,7 @@ TEST(RetainedCellRuntimeTest,
         [](const core::OperationIntentDTO &, const std::size_t,
            const core::ProgramRunResolutionContext &) {
           return core::Result<
-              core::RuntimeParticipantExecutionRegistration>::Err(
-              {"test_resolver", "test resolver is not invoked", {}});
+              core::RuntimeParticipantExecutionRegistration>::Err(core::MakeError("test_resolver"));
         };
     static_assert(noexcept(cell.AdoptVerifiedComponentReadinessSnapshot(
         std::move(registrations), std::move(resolver))));
@@ -649,7 +641,7 @@ TEST(RetainedCellRuntimeTest,
        {"tool_body"}}};
   const auto physical_binding =
       core::verify_runtime_participant_binding(std::move(physical_value));
-  ASSERT_TRUE(physical_binding.ok()) << physical_binding.error().message;
+  ASSERT_TRUE(physical_binding.ok()) << core::ErrorJson(physical_binding.error());
   auto program_value = physical_binding.value().value();
   program_value.program_revision =
       core::ProgramRevision("rules-program-revision");
@@ -666,7 +658,7 @@ TEST(RetainedCellRuntimeTest,
           core::CollisionBodyRoleId("tool_collision"), 0U)}}};
   const auto program_binding =
       core::verify_runtime_participant_binding(std::move(program_value));
-  ASSERT_TRUE(program_binding.ok()) << program_binding.error().message;
+  ASSERT_TRUE(program_binding.ok()) << core::ErrorJson(program_binding.error());
   CellTestExecutionEngine engine;
   const auto physical = TestRegistration(physical_binding.value(), &engine);
   const core::OperationIntentDTO intent{
@@ -691,7 +683,7 @@ TEST(RetainedCellRuntimeTest,
   // The ordinary first node carries the Program's collision-rule bodies even
   // when that node has no rule. It must keep the same owner.
   const auto resolved = resolve(program_binding.value());
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << core::ErrorJson(resolved.error());
   EXPECT_EQ(resolved.value().engine, &engine);
   EXPECT_EQ(resolved.value().binding.value(), program_binding.value().value());
 
@@ -699,11 +691,12 @@ TEST(RetainedCellRuntimeTest,
   crossed.resources.front().compiled_resource_name = "another_robot_joint";
   const auto crossed_binding =
       core::verify_runtime_participant_binding(std::move(crossed));
-  ASSERT_TRUE(crossed_binding.ok()) << crossed_binding.error().message;
+  ASSERT_TRUE(crossed_binding.ok()) << core::ErrorJson(crossed_binding.error());
   const auto rejected = resolve(crossed_binding.value());
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"),
-            "runtime_participant_stop_port_missing");
+  EXPECT_EQ(rejected.error().code, "missing_reference");
+  EXPECT_TRUE(core::HasReason(
+      rejected.error(), core::ErrorReason::runtime_participant_stop_port_missing));
 }
 
 TEST(RetainedCellRuntimeTest,
@@ -718,7 +711,7 @@ TEST(RetainedCellRuntimeTest,
       body("arm_collision", "arm_body"), body("tool_collision", "tool_body")};
   const auto physical_binding =
       core::verify_runtime_participant_binding(std::move(physical_value));
-  ASSERT_TRUE(physical_binding.ok()) << physical_binding.error().message;
+  ASSERT_TRUE(physical_binding.ok()) << core::ErrorJson(physical_binding.error());
   auto program_value = physical_binding.value().value();
   program_value.program_revision = core::ProgramRevision("arm-only-revision");
   program_value.program_binding_id =
@@ -726,7 +719,7 @@ TEST(RetainedCellRuntimeTest,
   program_value.collision_body_bindings = {body("arm_collision", "arm_body")};
   const auto program_binding =
       core::verify_runtime_participant_binding(std::move(program_value));
-  ASSERT_TRUE(program_binding.ok()) << program_binding.error().message;
+  ASSERT_TRUE(program_binding.ok()) << core::ErrorJson(program_binding.error());
   CellTestExecutionEngine engine;
   const auto physical = TestRegistration(physical_binding.value(), &engine);
   const core::OperationIntentDTO intent{
@@ -749,7 +742,7 @@ TEST(RetainedCellRuntimeTest,
     return resolver(intent, 0U, {});
   };
   const auto resolved = resolve(program_binding.value());
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << core::ErrorJson(resolved.error());
   EXPECT_EQ(resolved.value().engine, &engine);
   EXPECT_EQ(resolved.value().binding.value(), program_binding.value().value());
 
@@ -758,11 +751,12 @@ TEST(RetainedCellRuntimeTest,
   widened.collision_body_bindings = {body("arm_collision", "another_body")};
   const auto widened_binding =
       core::verify_runtime_participant_binding(std::move(widened));
-  ASSERT_TRUE(widened_binding.ok()) << widened_binding.error().message;
+  ASSERT_TRUE(widened_binding.ok()) << core::ErrorJson(widened_binding.error());
   const auto rejected = resolve(widened_binding.value());
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"),
-            "runtime_participant_stop_port_missing");
+  EXPECT_EQ(rejected.error().code, "missing_reference");
+  EXPECT_TRUE(core::HasReason(
+      rejected.error(), core::ErrorReason::runtime_participant_stop_port_missing));
 }
 
 // mock_lite6_pick_and_place (merge 6 tool split): the robot's direct-control
@@ -780,10 +774,10 @@ TEST(RetainedCellRuntimeTest,
           core::ModelRevision("model-revision"), "link_eef"});
   const auto physical_binding =
       core::verify_runtime_participant_binding(std::move(physical_value));
-  ASSERT_TRUE(physical_binding.ok()) << physical_binding.error().message;
+  ASSERT_TRUE(physical_binding.ok()) << core::ErrorJson(physical_binding.error());
   const auto program_binding =
       core::verify_runtime_participant_binding(core::RuntimeParticipantBindingDTO(program_value));
-  ASSERT_TRUE(program_binding.ok()) << program_binding.error().message;
+  ASSERT_TRUE(program_binding.ok()) << core::ErrorJson(program_binding.error());
   CellTestExecutionEngine engine;
   const auto physical = TestRegistration(physical_binding.value(), &engine);
   const core::OperationIntentDTO intent{
@@ -806,7 +800,7 @@ TEST(RetainedCellRuntimeTest,
     return resolver(intent, 0U, {});
   };
   const auto resolved = resolve(program_binding.value());
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << core::ErrorJson(resolved.error());
   EXPECT_EQ(resolved.value().engine, &engine);
   EXPECT_EQ(resolved.value().binding.value(), program_binding.value().value());
 
@@ -815,11 +809,12 @@ TEST(RetainedCellRuntimeTest,
   foreign.frame_bindings.back().compiled_frame_name = "another_tcp";
   const auto foreign_binding =
       core::verify_runtime_participant_binding(std::move(foreign));
-  ASSERT_TRUE(foreign_binding.ok()) << foreign_binding.error().message;
+  ASSERT_TRUE(foreign_binding.ok()) << core::ErrorJson(foreign_binding.error());
   const auto rejected = resolve(foreign_binding.value());
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"),
-            "runtime_participant_stop_port_missing");
+  EXPECT_EQ(rejected.error().code, "missing_reference");
+  EXPECT_TRUE(core::HasReason(
+      rejected.error(), core::ErrorReason::runtime_participant_stop_port_missing));
 }
 
 // mock_lite6_pick_and_place (merge 6 tool split): the robot's Program `tcp` is the
@@ -1041,7 +1036,7 @@ TEST(RetainedCellRuntimeTest,
         std::nullopt,
         {}};
     const auto resolved = resolver(intent, 0U, {});
-    ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+    ASSERT_TRUE(resolved.ok()) << core::ErrorJson(resolved.error());
     EXPECT_EQ(resolved.value().motion_takeover_preparation_budget_s, budget);
     EXPECT_EQ(resolved.value().motion_takeover_planning_budget_s,
               physical.motion_takeover_planning_budget_s);
@@ -1074,21 +1069,19 @@ public:
   core::Result<core::ObservedStateSnapshotDTO>
   current_state(const core::ObservedStateQueryContextDTO &,
                 std::int64_t) const override {
-    return core::Result<core::ObservedStateSnapshotDTO>::Err(
-        {"unexpected_read", "", {}});
+    return core::Result<core::ObservedStateSnapshotDTO>::Err(core::MakeError("unexpected_read"));
   }
   core::Result<core::ObservedStatePublicationDTO>
   publication(const core::ControlBindingId &,
               const core::ControlBindingRevision &) const override {
-    return core::Result<core::ObservedStatePublicationDTO>::Err(
-        {"unexpected_read", "", {}});
+    return core::Result<core::ObservedStatePublicationDTO>::Err(core::MakeError("unexpected_read"));
   }
 };
 
 std::shared_ptr<const RetainedPreparedRobotMeasuredSources>
 PreparedMotionSource(const core::RuntimeParticipantBinding &binding) {
   auto query = core::make_observed_state_query_context(binding, 100);
-  if (!query.ok()) throw std::runtime_error(query.error().message);
+  if (!query.ok()) throw std::runtime_error(core::ErrorJson(query.error()));
   query.value().state_authority_class = core::StateAuthorityClass::kMeasured;
   query.value().state_authority_id = core::StateAuthorityId("cell.test.measured");
   std::vector<std::string> transport_names;

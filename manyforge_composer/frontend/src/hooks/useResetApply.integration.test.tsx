@@ -266,7 +266,7 @@ function deploymentWorkspace(environment: Environment): DeploymentWorkspaceRespo
     draft: {
       id: 'deployment-draft-1',
       revision: environment.deploymentRevision,
-      document: { api_version: 'manyforge.deployment_intent.v3' },
+      document: { api_version: 'manyforge.deployment_intent.v4' },
       deploymentRevision: environment.deploymentContent,
       graphRevision: digest('9'),
       differsFromSaved: environment.deploymentContent !== APPLIED_DEPLOYMENT,
@@ -276,7 +276,8 @@ function deploymentWorkspace(environment: Environment): DeploymentWorkspaceRespo
       deploymentRevision: environment.savedDeployment ?? APPLIED_DEPLOYMENT,
       differsFromApplied: (environment.savedDeployment ?? APPLIED_DEPLOYMENT) !== APPLIED_DEPLOYMENT,
     },
-    managerApplied: { activationOrder: null, deploymentRevision: APPLIED_DEPLOYMENT, scenarioId: 'cell' },
+    laneReadiness: {},
+    managerApplied: { lanes: [], activationOrder: null, deploymentRevision: APPLIED_DEPLOYMENT, scenarioId: 'cell' },
     runAdmission: { ready: environment.deploymentContent === APPLIED_DEPLOYMENT, reason: null },
     binding: null,
     scenarioCandidates: [],
@@ -305,10 +306,10 @@ function publication(environment: Environment): PublishedAuthoringWorkspace {
     program: { draft: current.draft, saved: current.saved },
     deployment: {
       draftId: 'deployment-draft-1', draftRevision: environment.deploymentRevision,
-      document: { api_version: 'manyforge.deployment_intent.v3' },
+      document: { api_version: 'manyforge.deployment_intent.v4' },
       savedPath: environment.savedDeployment === undefined ? null : '/cell/cell.deployment.yaml',
       savedDocument: environment.savedDeployment === undefined ? null
-        : { api_version: 'manyforge.deployment_intent.v3', deployment_revision: environment.savedDeployment },
+        : { api_version: 'manyforge.deployment_intent.v4', deployment_revision: environment.savedDeployment },
       differsFromSaved: environment.deploymentContent !== APPLIED_DEPLOYMENT
         || environment.savedDeployment !== undefined,
     },
@@ -514,6 +515,27 @@ describe('A refused stale Deployment fence', () => {
   });
 });
 
+describe('A Deployment edit that overtakes a workspace read', () => {
+  it('ends the loading state of the read it replaced and keeps its own result', async () => {
+    await mount({ ...HELD, hold: 'operator_stop' });
+    let answer: (value: DeploymentWorkspaceResponse) => void = () => undefined;
+    apiMock.deploymentWorkspace.get.mockImplementationOnce(() => new Promise((resolve) => {
+      answer = resolve;
+    }));
+    await act(async () => { void hooks!.deployment.refresh(); });
+    expect(hooks!.deployment.loading).toBe(true);
+    const edited = deploymentWorkspace({ ...HELD, deploymentRevision: 2, deploymentContent: digest('e') });
+    apiMock.deploymentWorkspace.mutate.mockResolvedValueOnce(edited);
+    await act(async () => { await hooks!.deployment.mutate(['tick'], 'set', 1); });
+    expect(hooks!.deployment.loading).toBe(false);
+    expect(hooks!.deployment.workspace).toEqual(edited);
+    // The late answer changes nothing.
+    await act(async () => { answer(deploymentWorkspace(HELD)); });
+    expect(hooks!.deployment.loading).toBe(false);
+    expect(hooks!.deployment.workspace).toEqual(edited);
+  });
+});
+
 describe('Deployment Apply through the server', () => {
   const preview = applyPreviewFixture([
     { component_id: 'arm', disposition: 'replace', reasons: ['mount'], restarts: true },
@@ -584,7 +606,7 @@ describe('Deployment Apply through the server', () => {
     apiMock.cellApply.preview.mockResolvedValue(preview);
     const row: ApplyCommandRow = {
       kind: 'deployment_apply', requestKey: 'f'.repeat(32), step: 'resetting_cycle',
-      stepSource: null, acceptedAtNs: 1, end: null,
+      stepSource: null, components: null, acceptedAtNs: 1, end: null,
     };
     apiMock.cellApply.apply.mockResolvedValueOnce(row);
     await act(async () => { await hooks!.deployment.applyDraft(); });
@@ -597,8 +619,8 @@ describe('Deployment Apply through the server', () => {
     expect(hooks!.deployment.applying).toBe(true);
     expect(settled).toBe(false);
     await render({ ...edited, applyCommands: { inProgress: null, ended: [{
-      ...row, step: 'preparing_components', end: { outcome: 'succeeded', code: null, finishedAtNs: 2,
-        details: { components: [{ component_id: 'arm', disposition: 'replace', lifecycle_after: 'prepared' }] } },
+      ...row, step: 'preparing_components', end: { outcome: 'succeeded', error: null, finishedAtNs: 2 },
+      components: [{ component_id: 'arm', disposition: 'replace', lifecycle_after: 'prepared' }],
     }] } });
     await flush();
     expect(settled).toBe(true);
@@ -611,8 +633,9 @@ describe('Deployment Apply through the server', () => {
     apiMock.cellApply.preview.mockResolvedValue(preview);
     apiMock.cellApply.apply.mockResolvedValueOnce({
       kind: 'deployment_apply', requestKey: 'e'.repeat(32), step: 'preparing_components',
-      stepSource: null, acceptedAtNs: 1,
-      end: { outcome: 'interrupted', code: 'component_action_interrupted_by_stop', details: null, finishedAtNs: 2 },
+      stepSource: null, components: null, acceptedAtNs: 1,
+      end: { outcome: 'interrupted', finishedAtNs: 2,
+        error: { code: 'component_action_interrupted_by_stop', details: {}, producer: 'composer' } },
     } satisfies ApplyCommandRow);
     await act(async () => { await hooks!.deployment.applyDraft(); });
     await act(async () => { await hooks!.deployment.confirmApply(); });
@@ -626,9 +649,10 @@ describe('Deployment Apply through the server', () => {
     apiMock.cellApply.preview.mockResolvedValue(preview);
     apiMock.cellApply.apply.mockResolvedValueOnce({
       kind: 'deployment_apply', requestKey: 'c'.repeat(32), step: 'previewing',
-      stepSource: null, acceptedAtNs: '1',
-      end: { outcome: 'refused', code: 'activation_preparation_failed',
-        details: { cause_code: 'program_binding_unresolved' }, finishedAtNs: '2' },
+      stepSource: null, components: null, acceptedAtNs: '1',
+      end: { outcome: 'refused', finishedAtNs: '2', error: {
+        code: 'activation_preparation_failed', details: {}, producer: 'headless_api',
+        cause: { code: 'program_binding_unresolved', producer: 'deployment' } } },
     } satisfies ApplyCommandRow);
     await act(async () => { await hooks!.deployment.applyDraft(); });
     await act(async () => { await hooks!.deployment.confirmApply(); });

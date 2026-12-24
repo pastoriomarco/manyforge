@@ -24,14 +24,14 @@ a structured diagnosis.
 1. **Confirm stopped state** — Call `manyforge_cycle_control(command="status")`.
    If still `running`, stop first with `manyforge_cycle_control(command="stop")`.
 
-2. **Get execution digest** — Call `manyforge_execution_status(include="all")`.
+2. **Get execution digest** — Call `manyforge_read_control_state()`.
    Extract:
    - `state`: should be "stopped"
    - `errors`: list of error messages
    - `current_node`: the node that was active when failure occurred
    - `completed_nodes` / `remaining_nodes`: progress at failure time
 
-3. **Get scene state** — Call `manyforge_scene_state()`.
+3. **Get scene state** — Call `manyforge_read_scene()`.
    Check:
    - Robot position: is it in an expected location?
    - Objects: are all expected objects still present?
@@ -44,7 +44,7 @@ a structured diagnosis.
    - `trigger_node_instance`: which node triggered it
    - `allowed_recovery_actions`: what the program allows
 
-5. **Export debug bundle** — Call `manyforge_debug_export()`.
+5. **Export debug bundle** — Call `manyforge_read_debug_export()`.
    This captures the full diagnostic state for the report.
 
 6. **Produce diagnosis** — Classify the failure:

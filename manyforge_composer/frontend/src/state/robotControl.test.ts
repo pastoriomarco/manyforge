@@ -227,7 +227,7 @@ describe('addressed Robot Control state', () => {
         ...completed.operation,
         resident: false,
         state: 'failed',
-        terminalError: 'execution failed',
+        terminalError: { code: 'execution_aborted', details: {}, producer: 'kernel' },
       },
     }, true)).toBe(false);
   });
@@ -976,12 +976,12 @@ describe('addressed Robot Control state', () => {
   it('keeps resident fault evidence on local Revert and does not authorize a new edit', () => {
     let state = executingState();
     state = robotControlReducer(state, { type: 'operation_observed', operation: {
-      ...state.operation!, state: 'intervention_required', terminalError: 'physical rest unproven',
+      ...state.operation!, state: 'intervention_required', terminalError: { code: 'execution_aborted', details: {}, producer: 'kernel' },
     } });
     const reverted = robotControlReducer(state, { type: 'revert' });
     expect(reverted.operation).toBe(state.operation);
     expect(reverted.phase).toBe('intervention_required');
-    expect(reverted.error).toBe('physical rest unproven');
+    expect(reverted.error).toBe('Motion aborted');
     expect(reverted.ghost).toBeNull();
     expect(robotControlReducer(reverted, { type: 'edit', positionsRad: [0.2, 0.3] })).toBe(reverted);
   });

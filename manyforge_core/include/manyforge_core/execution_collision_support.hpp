@@ -30,10 +30,6 @@ std::string comma_join_strings(const std::vector<std::string>& values);
 std::string comma_join_doubles(const std::vector<double>& values);
 std::string format_double(double value);
 
-bool snapshot_too_old(std::int64_t now_ns, std::int64_t timestamp_ns, std::int64_t max_age_ns,
-                      std::map<std::string, std::string>& details, const std::string& timestamp_key,
-                      const std::string& age_key, const std::string& budget_key);
-
 struct RuntimeCollisionStateProjection {
   std::vector<std::string> source_joint_names;
   std::vector<std::string> query_joint_names;
@@ -83,8 +79,6 @@ enum class RuntimeCollisionUnavailableReason : std::size_t {
 static_assert(static_cast<std::size_t>(RuntimeCollisionUnavailableReason::kOther) + 1 ==
               RuntimeCollisionStopCoverageSummary::kUnavailableReasonCount);
 
-RuntimeCollisionUnavailableReason classify_runtime_collision_unavailable_reason(
-    std::string_view reason) noexcept;
 const char* runtime_collision_unavailable_reason_name(
     RuntimeCollisionUnavailableReason reason) noexcept;
 
@@ -151,45 +145,71 @@ class RuntimeCollisionStopCoverageTracker final {
   std::atomic<std::uint64_t> unavailable_events_suppressed_{0};
 };
 
-Result<CollisionWorldPolicySnapshotBundle> load_collision_world_policy_snapshot_bundle(
-    const ICollisionWorldSnapshotPublisher& publisher);
 Result<RuntimeCollisionQueryBundlePtr> load_published_runtime_collision_query_bundle(
     const ICollisionWorldSnapshotPublisher& publisher);
 
 RuntimeCollisionQueryBundlePtr build_runtime_collision_query_bundle(
     CollisionWorldPolicySnapshotBundle bundle,
-    std::optional<ProjectionRevisionDTO> projection_revision = std::nullopt);
+    std::optional<ProjectionRevisionDTO> projection_revision = std::nullopt,
+    RuntimeCollisionQueryBundlePtr source_publication = {});
 bool runtime_collision_lookup_order_is_valid(const CollisionWorldSnapshot& world) noexcept;
 
-/// `clearance_margins`: the move's clearance margins. With them a clearance
-/// refusal names the rule that holds the pair (`collision_rule_id`, `clearance_m`).
+/// The collision members of the two codes that carry them: the
+/// `validation_collision` arm (pre-dispatch validation) and the
+/// `execution_aborted` arm (runtime lookahead and monitor). Both arms hold the
+/// same nested members (`collision_result`, `contact_rule`); their enum types
+/// are shared, named here.
+using ValidationCollisionDetails = link::ErrorDetailsCollisionT;
+using ExecutionAbortedDetails = link::ErrorDetailsExecutionAbortT;
+using CollisionEngineStatusMember =
+    decltype(link::ErrorDetailsCollisionCollisionResultT::engine_status)::value_type;
+using CollisionDecisionMember =
+    decltype(link::ErrorDetailsCollisionCollisionResultT::decision)::value_type;
+using CollisionPairClassificationMember =
+    decltype(link::ErrorDetailsCollisionCollisionResultT::first_failure_classification)::
+        value_type;
+using ContactRuleResponse =
+    decltype(link::ErrorDetailsCollisionContactRuleT::response)::value_type;
+using CollisionSurfaceMember =
+    decltype(link::ErrorDetailsCollisionContactRuleT::surface)::value_type;
+
+[[nodiscard]] CollisionEngineStatusMember collision_engine_status_member(
+    CollisionEngineStatus status) noexcept;
+[[nodiscard]] CollisionPairClassificationMember collision_pair_classification_member(
+    CollisionPairClassification classification) noexcept;
+
+/// Sets `details.collision_result` from the first failing record of `bundle`
+/// (engine, decision, pairs, the release violation and at most 8 of the
+/// engine's raw diagnostics with their total). `clearance_margins`: the move's
+/// clearance margins; with them a clearance refusal names the rule that holds
+/// the pair (`clearance_rule_id`, `clearance_m`). The bundle's `cause` is the
+/// caller's to attach (SetCause).
 void append_collision_failure_diagnostics(
-    std::map<std::string, std::string>& details,
-    const CollisionValidationDecisionBundle& bundle,
+    ValidationCollisionDetails& details, const CollisionValidationDecisionBundle& bundle,
     const CollisionClearanceMargins* clearance_margins = nullptr);
-/// Build the contact-violation payload for the selected failing record when
-/// its failure is one of a pair under a contact or release rule: reason
-/// (`contact_rule_violation`), `collision_rule_id`, `policy_mode` (`contact` or
-/// `release`), the pair and the measured values. Returns nullopt for ordinary
-/// collisions.
-std::optional<std::map<std::string, std::string>> contact_rule_violation_details(
-    const CollisionValidationDecisionBundle& bundle, const CollisionPolicySnapshot& policy,
-    std::string_view response,
+void append_collision_failure_diagnostics(
+    ExecutionAbortedDetails& details, const CollisionValidationDecisionBundle& bundle,
+    const CollisionClearanceMargins* clearance_margins = nullptr);
+/// Sets `details.contact_rule` when the selected failing record's failure is
+/// one of a pair under a contact or release rule: the violation
+/// (`contact_rule_violation`), `collision_rule_id`, `policy_mode` (`contact`
+/// or `release`), the pair and the measured values. Returns false (and sets
+/// nothing) for ordinary collisions.
+bool append_contact_rule_violation(
+    ValidationCollisionDetails& details, const CollisionValidationDecisionBundle& bundle,
+    const CollisionPolicySnapshot& policy, ContactRuleResponse response,
     std::optional<std::size_t> initial_contact_pair_count = std::nullopt);
-std::string pre_dispatch_collision_validation_message(
-    const std::map<std::string, std::string>& details, CollisionDecisionAction action);
-void append_collision_compare_diagnostics(std::map<std::string, std::string>& details,
+bool append_contact_rule_violation(
+    ExecutionAbortedDetails& details, const CollisionValidationDecisionBundle& bundle,
+    const CollisionPolicySnapshot& policy, ContactRuleResponse response,
+    std::optional<std::size_t> initial_contact_pair_count = std::nullopt);
+/// Sets the `collision_compare` member of `error` (a `validation_collision`
+/// error) from `comparator`'s answer for the selected failing record. A
+/// comparator that throws becomes the error's cause (C18).
+void append_collision_compare_diagnostics(ErrorDTO& error,
                                           const CollisionValidationDecisionBundle& bundle,
                                           const TrajectoryDTO& trajectory,
                                           const ICollisionDiagnosticComparator& comparator);
-CollisionCheckResultDTO collision_check_result_from_bundle(
-    const CollisionValidationDecisionBundle& bundle);
-
-bool collision_world_revision_is_set(const CollisionWorldRevision& revision);
-bool engines_require_single_context_exclusivity(
-    const std::vector<std::shared_ptr<ICollisionQueryEngine>>& engines);
-bool runtime_monitor_may_hold_collision_engine(ExecutionState state);
-
 /// True when a contact rule of the policy declares a spring
 /// (`max_compression_step_m`, OD-356).
 [[nodiscard]] bool collision_policy_has_spring_rule(const CollisionPolicySnapshot& policy) noexcept;
@@ -199,9 +219,9 @@ bool runtime_monitor_may_hold_collision_engine(ExecutionState state);
 /// fewest that keep the tool's travel between two samples at most
 /// `max_travel_m`, so each original waypoint keeps its fraction of the move.
 /// `tcp_position` gives the tool position of a joint state. Fails with
-/// `validation_collision` (`spring_sample_densification_failed` when a tool
-/// position is unavailable, `spring_sample_budget_exceeded` above
-/// `max_samples`).
+/// `validation_collision` (`spring_sample_densification_failed` with the tool
+/// position's error as cause when a tool position is unavailable,
+/// `spring_sample_budget_exceeded` with `max_samples` above `max_samples`).
 Result<TrajectoryDTO> densify_for_spring_contact(
     const TrajectoryDTO& trajectory,
     const std::function<Result<Vector3DTO>(const RobotStateDTO&)>& tcp_position,

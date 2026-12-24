@@ -215,6 +215,11 @@ def test_graph_library_types_survive_identical_reconfigure(
             perf.parent.mkdir(parents=True)
             perf.write_text("int main() { return 0; }\n")
         targets.append(package)
+    # The graph also adds the Mock perception provider; its libraries are
+    # explicitly STATIC, so an empty stand-in directory suffices here.
+    mock = source / "manyforge_perception_provider/mock"
+    mock.mkdir(parents=True)
+    (mock / "CMakeLists.txt").write_text("")
     with (graph / "CMakeLists.txt").open("a") as out:
         output = "".join(f"{target}=$<TARGET_PROPERTY:{target},TYPE>\n"
                          for target in targets)

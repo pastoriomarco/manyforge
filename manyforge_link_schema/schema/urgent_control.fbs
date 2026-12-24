@@ -1,0 +1,91 @@
+// The urgent-control links (OD-541): three anonymous socketpairs
+// (AF_UNIX, SOCK_SEQPACKET) the Manager creates before it starts any child,
+// one per producer, each with the execution host at the other end:
+// Manager <-> host, Headless <-> host, Program engine <-> host. One frame
+// per datagram; ordered and lossless (model §8.1, OD-487): no sequence or
+// version guard beyond the Hello (C22). The host reads all three on its
+// `mf_urgent_links` thread (OD-541 (6)): one frame per ready source per turn.
+//
+// What travels here: the Stop forms and the speed override, nothing else
+// (OD-537, OD-541). Each producer has at most one request awaiting acceptance
+// (OD-541 (2)); the host answers each request once with its acceptance or
+// typed refusal (OD-541 amendment (a): acceptance only; a result too large
+// for one frame travels on its existing carrier, correlated to the
+// acceptance). A link closed for a peer defect is first sent one UrgentClose
+// (C21). Losing a link between live processes is a component fault that ends
+// the application (OD-541 (5)).
+include "execution_command.fbs";
+include "execution_reply.fbs";
+include "error_details.fbs";
+
+namespace manyforge.link;
+
+/// The producer at the far end of one link (fixed by the socketpair it holds).
+enum UrgentProducer : ubyte { manager, headless, engine }
+
+/// The first frame each way (C22): the producer sends its own; the host
+/// answers with the producer it serves on that link. A version other than
+/// UrgentFrame's `schema_version`, or another producer than the link's, is a
+/// peer defect (UrgentClose, then the link closes).
+table UrgentHello {
+  schema_version:uint;
+  producer:UrgentProducer;
+}
+
+/// Engine Stops only (OD-541, Engine cross-link): the L1 route the engine
+/// reserved for the Stop before it sent it here. The host checks the route's
+/// L1 session (`l1_session_epoch`: the application start the L1 link was
+/// held for, its 64-bit value) and its open run, keeps the route until the
+/// Stop is complete, and sends the Stop's one terminal result on L1 under
+/// `l1_request_id`.
+table UrgentEngineCorrelation {
+  l1_request_id:ulong;
+  l1_session_epoch:ulong;
+  program_run_id:ulong;
+}
+
+/// Producer -> host. `request_seq`: monotonic per link, the reply's
+/// correlation. `command`: the bytes of one ExecutionCommand message (file
+/// identifier "MFXC"), verified by the host with ExecutionCommand's own
+/// verifier; one of stop, stop_all, halt, cell_stop, recognized_stop,
+/// stop_program_run, stop_program_selection, set_runtime_scale_control.
+table UrgentRequest {
+  request_seq:ulong;
+  command:[ubyte] (required);
+  engine:UrgentEngineCorrelation (omittable);
+}
+
+/// Host -> producer: the answer to the request `request_seq`. `reply`: the
+/// bytes of one ExecutionReply message (file identifier "MFXR"): a Stop's
+/// StopAccepted (never the full ProgramSelectionAccepted, OD-541 amendment
+/// (a)) or its typed refusal; the speed override's runtime-scale reply.
+table UrgentReply {
+  request_seq:ulong;
+  reply:[ubyte] (required);
+}
+
+/// C21: the one typed error frame sent (non-blocking) before a link is
+/// closed for a peer defect.
+table UrgentClose {
+  error:LinkError (required);
+}
+
+union UrgentBody {
+  hello:UrgentHello,
+  request:UrgentRequest,
+  reply:UrgentReply,
+  close:UrgentClose
+}
+
+/// request_bytes, answer_bytes: kMaxUrgentFrameBytes, the one frame bound of
+/// these links (OD-541 (6): a received datagram above it is a peer defect).
+/// The links' capacities are counted in frames of this size against the
+/// measured socket buffer (C16, C17).
+/// path "hot": every Stop form and the speed override.
+table UrgentFrame (schema_version: "1", json_api_version: "",
+                   request_bytes: "16384", answer_bytes: "16384", path: "hot") {
+  body:UrgentBody (required, json_tag: "");
+}
+
+root_type UrgentFrame;
+file_identifier "MFUC";

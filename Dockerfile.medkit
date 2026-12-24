@@ -1,0 +1,40 @@
+# Optional ros2_medkit container (OD-522): medkit's gateway and fault manager
+# on the upstream ROS 2 Lyrical image, plus ManyForge's bridge
+# (manyforge_medkit_adapter). It runs beside ManyForge, outside its core and
+# execution path, and is started only on request:
+#
+#   docker compose --profile medkit up -d medkit
+#
+# The upstream image carries rclpy, std_msgs and ros2_medkit_msgs, which the
+# bridge needs, so the bridge runs here rather than in ManyForge's own image.
+# docs/operations/ROS2_MEDKIT.md describes the deployment.
+ARG MEDKIT_IMAGE=ghcr.io/selfpatch/ros2_medkit-lyrical:0.7.2
+
+FROM ${MEDKIT_IMAGE}
+
+USER root
+# The bridge's WebSocket client for ManyForge's control stream.
+# The image's `medkit` user (a system user, UID 999 in 0.7.2) takes UID/GID
+# 1000, ManyForge's runtime UID: the mounted discovery files are 0400 and
+# owned by it (scripts/lib/ros_discovery.py). UID 1000 is the base image's
+# unused `ubuntu` login, which goes. The paths the upstream image gives to
+# `medkit` (its home with the workspace, configuration, plugins and the
+# fault manager's storage) follow the new UID.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3-websockets \
+    && rm -rf /var/lib/apt/lists/* \
+    && userdel --remove ubuntu \
+    && groupmod --gid 1000 medkit \
+    && usermod --uid 1000 --gid 1000 medkit \
+    && chown -R medkit:medkit /home/medkit /etc/ros2_medkit /opt/ros2_medkit /var/lib/ros2_medkit \
+    && mkdir -p /var/lib/manyforge-medkit \
+    && chown medkit:medkit /var/lib/manyforge-medkit
+
+COPY manyforge_medkit_adapter/manyforge_medkit_adapter /opt/manyforge/manyforge_medkit_adapter
+COPY manyforge_medkit_adapter/medkit /opt/manyforge/medkit
+# The fault descriptions' catalog text.
+COPY manyforge_core/resources/error_catalog.tsv /opt/manyforge/error_catalog.tsv
+
+ENV HOME=/var/lib/manyforge-medkit
+USER medkit
+ENTRYPOINT ["/opt/manyforge/medkit/entrypoint.sh"]

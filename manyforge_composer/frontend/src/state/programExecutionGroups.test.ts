@@ -52,7 +52,7 @@ function appliedProgram(): AppliedProgramSelection {
       api_version: 'manyforge.program.v5',
       program_revision: digest('b'),
       program_profile: 'manyforge-cell-v1',
-      catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.1.0' },
+      catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.2.0' },
       execution_groups: { robots: {} },
       tree: {
         node_id: 'parallel',

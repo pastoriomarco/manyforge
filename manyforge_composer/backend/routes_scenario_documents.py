@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import dataclass
 import logging
 from pathlib import Path
-from typing import Any, Callable, NoReturn
+from typing import Any, NoReturn
 import uuid
 
 from fastapi import APIRouter, HTTPException, Query
@@ -44,6 +46,7 @@ from .authoring_admission import (
 from .authoring_forest import (
     AuthoringForestError,
     derive_candidate,
+    empty_authoring,
     validate_invariants,
 )
 from .authoring_identity import canonical_digest
@@ -62,13 +65,11 @@ from .authoring_workspace_fence import (
 from .deployment_draft import DeploymentDraftError
 from .deployment_intent import DeploymentIntentError, rebase_deployment_intent_sources
 from manyforge_behavior.model_source_capture import rebase_program_scene_mesh_paths
-from .draft_session import DraftSessionError
+from .draft_session import ComposerDraftSession, DraftSessionError, is_empty_program
 from .apply_orchestration import (
     ApplyRefused,
     Preview,
     apply_accepted,
-    apply_command,
-    apply_steps_hidden,
     candidate_preview,
     require_no_motion,
 )
@@ -245,6 +246,23 @@ class ExportScenarioDocumentRequest(_ScenarioFence):
     )
 
 
+class DeriveScenarioDocumentRequest(BaseModel):
+    """`POST /api/scenario-documents/derive` body (OD-473): a new Scenario
+    project at ``destination`` (``<directory>/<name>.scenario``) from the
+    Applied Deployment and ``program``, the root node of its Program (the node
+    shape ``tree_draft_insert_node`` takes). The workspace never changes, so
+    no Draft fence; Loading the result is an ordinary Load."""
+
+    model_config = _DTO
+
+    destination: str = Field(min_length=1, max_length=4096)
+    program: dict[str, Any]
+    description: str = Field(default="", max_length=4096)
+    # The command's identity: the same content again at the same destination
+    # answers `derived` without writing.
+    request_key: RequestKeyText = Field(alias="requestKey")
+
+
 def _raise(error: Exception) -> NoReturn:
     if isinstance(error, ModelSourceCaptureError):
         raise scenario_artifact_http_exception(ScenarioArtifactError(
@@ -349,6 +367,135 @@ def _workspace_post_state(
         "program": _program_post_state(state, authoring, program, diagnostics),
         "deployment": _deployment_post_state(state, deployment),
     }
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenedScenario:
+    """One Scenario document read, checked and derived for the Drafts; no
+    owner state was changed."""
+
+    document: dict[str, Any]
+    source_path: str
+    source_digest: str
+    source_diagnostics: list[dict[str, str]]
+    program: Program | None
+    diagnostics: list[dict[str, str]]
+    # The Program and Deployment Draft states that open it, with the captured
+    # files as their Saved baselines.
+    post_state: dict[str, Any]
+
+    def project_facts(self) -> dict[str, Any]:
+        return scenario_project_facts(
+            self.document,
+            document_path=self.source_path,
+            source_document_digest=self.source_digest,
+            source_diagnostics=self.source_diagnostics,
+        )
+
+
+def _capture_scenario_drafts(state: ComposerState, path: str) -> _OpenedScenario:
+    """Read the Scenario at ``path`` and prepare the Drafts that open it."""
+
+    authoring_catalog = state.node_catalog
+    (document, source_path, source_digest, source_diagnostics) = (
+        capture_scenario_artifact_with_diagnostics(
+            path, allowed_roots=state.allowed_fs_roots
+        )
+    )
+    authoring = document["program_draft"]
+    deployment = document["deployment_draft"]
+    program: Program | None = None
+    diagnostics: list[dict[str, str]] = []
+    if authoring is not None:
+        try:
+            require_program_format(authoring, supported_api_version="manyforge.program.v5")
+            adopt_active_catalog(authoring, authoring_catalog)
+            validate_invariants(authoring, authoring_catalog)
+            program, diagnostics = derive_candidate(authoring, authoring_catalog)
+        except ProgramFormatUnsupported as error:
+            raise ScenarioArtifactError(
+                error.code, str(error), details=error.details
+            ) from error
+        except AuthoringForestError as error:
+            raise ScenarioArtifactError(
+                "scenario_program_draft_invalid",
+                f"{source_path}: program_draft: {error}",
+            ) from error
+    program_missing = program is None and not is_empty_program(authoring)
+    if program_missing or deployment is None:
+        # The missing member and the first typed diagnostic of a
+        # Program that cannot be built, sent under ``details`` where
+        # the panel reads them.
+        incomplete_details: dict[str, Any] = {
+            "member": SCENARIO_PROJECT_MEMBERS[
+                "program_draft" if program_missing else "deployment_draft"
+            ],
+            "diagnostic_count": len(diagnostics) if program_missing else 0,
+        }
+        if program_missing and diagnostics:
+            incomplete_details["cause_code"] = diagnostics[0]["code"]
+            incomplete_details["path"] = diagnostics[0]["path"]
+        raise refused_before_effect(409, {
+            "code": "scenario_activation_incomplete",
+            "message": "only a complete v2 Scenario document can be loaded",
+            "details": incomplete_details,
+        })
+    post_state = _workspace_post_state(
+        state, authoring, program, diagnostics, deployment
+    )
+    # Load establishes Saved from the exact captured source, independently
+    # of whether the subsequent Apply succeeds.
+    post_state["program"].update(
+        saved_path=str(Path(source_path) / SCENARIO_PROJECT_MEMBERS["program_draft"]),
+        saved_program_revision=program.program_revision if program is not None else None,
+        saved_document=program.to_dict() if program is not None else deepcopy(authoring),
+    )
+    post_state["deployment"].update(
+        saved_path=str(Path(source_path) / SCENARIO_PROJECT_MEMBERS["deployment_draft"]),
+        saved_document=deepcopy(deployment),
+    )
+    return _OpenedScenario(
+        document=document,
+        source_path=source_path,
+        source_digest=source_digest,
+        source_diagnostics=source_diagnostics,
+        program=program,
+        diagnostics=diagnostics,
+        post_state=post_state,
+    )
+
+
+def _prepare_scenario_drafts(
+    state: ComposerState, opened: _OpenedScenario
+) -> Callable[[], bool]:
+    """The no-I/O install that opens the captured Scenario's Drafts.
+
+    Both retained Draft replacements are validated here, outside every owner
+    lock; the caller commits them with the project facts as one workspace
+    replacement: the successor Program and Deployment identities and the
+    Scenario project facts land in a single fenced commit.
+    """
+
+    program_replacement = state.draft_session.prepare_load_replacement(
+        opened.post_state["program"], state.node_catalog
+    )
+    deployment_replacement = state.deployment_draft_session.prepare_load_replacement(
+        opened.post_state["deployment"],
+        source_project_root=opened.source_path,
+    )
+
+    def install() -> bool:
+        program_changed = state.draft_session.install_prepared_replacement(
+            program_replacement
+        )
+        deployment_changed = (
+            state.deployment_draft_session.install_prepared_replacement(
+                deployment_replacement
+            )
+        )
+        return program_changed or deployment_changed
+
+    return install
 
 
 def _document_content_digest(document: dict[str, Any]) -> str:
@@ -482,6 +629,12 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
 
     @router.post("/api/scenario-documents/save")
     def save_document(body: SaveScenarioDocumentRequest) -> dict[str, Any]:
+        with state.command_records.recording(
+            "scenario_save", scenario_id=body.name, path=body.directory
+        ):
+            return save_scenario(body)
+
+    def save_scenario(body: SaveScenarioDocumentRequest) -> dict[str, Any]:
         saved_path: str | None = None
         # The one effect record of this Save: the HTTP outcome and the claim
         # settlement both come from it, never from an error code.
@@ -514,17 +667,33 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
             deployment_view = deployment_workspace(state)
             program_unapplied = program_view.get("hasUnappliedChanges") is True
             deployment_differs = deployment_unapplied(deployment_view)
+            # Before the first Apply the cell is empty: what is applied is the
+            # empty Untitled Scenario, as after New.
+            empty_cell = None
+            unavailable = program_view["applied"]["unavailableReason"] or {}
+            if unavailable.get("code") == "program_applied_selection_not_found":
+                empty_cell = _capture_scenario_drafts(
+                    state, str(UNTITLED_SCENARIO_PATH)
+                ).document
+                program_unapplied = authoring != empty_cell["program_draft"]
+                deployment_differs = deployment != empty_cell["deployment_draft"]
             require_unapplied_edits_excluded(
                 program_unapplied or deployment_differs,
                 body.confirm_unapplied_excluded,
             )
             draft_authoring, draft_deployment = authoring, deployment
             if program_unapplied:
-                authoring = applied_program_authoring(state)
+                authoring = (
+                    applied_program_authoring(state) if empty_cell is None
+                    else empty_cell["program_draft"]
+                )
             written_source_root = source_project_root
-            if deployment_differs:
+            if deployment_differs and empty_cell is None:
                 deployment, applied_root, _identity = read_applied_deployment(state)
                 written_source_root = applied_root or source_project_root
+            elif deployment_differs:
+                deployment = empty_cell["deployment_draft"]
+                written_source_root = str(UNTITLED_SCENARIO_PATH)
             complete = (
                 isinstance(authoring, dict)
                 and isinstance(deployment, dict)
@@ -625,8 +794,7 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                 program_replacement = state.draft_session.prepare_load_replacement(
                     retained, state.node_catalog
                 )
-            elif (isinstance(authoring, dict) and authoring.get("forest") == []
-                    and not authoring.get("scene")):
+            elif is_empty_program(authoring):
                 retained = state.draft_session.retained_state()
                 retained.update(
                     saved_path=str(Path(target) / SCENARIO_PROJECT_MEMBERS["program_draft"]),
@@ -787,45 +955,32 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
 
     @router.post("/api/scenario/load", response_model=None)
     def load_document(body: ScenarioLoadRequest) -> dict[str, Any]:
-        """New, then Apply of the file. Answers at acceptance with its row
+        """One Apply of the file's differences from the current cell
+        (OD-488 (28)). Answers at acceptance with its row
         (``manyforge.apply_command_reply.v1``): once the document is read
-        and checked and the New's own checks passed; the row's end carries
-        the ApplyResult's outcome.
+        and checked and the before-effect checks passed; the row's end
+        carries the ApplyResult's outcome.
 
-        The document is read and its basic structure checked before New; a
-        failure at that stage leaves the cell as it is. New (an Apply of the
-        empty cell, with the unsaved-Draft protection) then removes every
-        component if it succeeds. The requested Scenario is prepared and
-        applied afterward; if that later preparation fails, the cell remains
-        empty. A failed New is the Load's result. A Manager Apply that fails
-        before any effect restores the Drafts its commit replaced.
+        Unchanged components are kept (a kept Mock robot keeps its joint
+        positions, as a real one does); every enabled component is disabled
+        first and every component ends ``prepared``. Like New, it is refused
+        while motion executes, a Stop is in progress or a component action
+        runs. A failure before any effect leaves the cell as it is, and a
+        Manager Apply that fails before any effect restores the Drafts its
+        commit replaced.
 
         A Load whose workspace install failed contains the workspace: its
         row ends ``failed`` with ``composer_workspace_failed_closed``.
         """
-        def empty_first() -> dict[str, Any]:
-            # Load's New step waits exactly as New does, before it releases or
-            # disables anything. Its row shows ``emptying`` from its
-            # acceptance until the New ends.
-            refuse_new_during_motion()
-            command = apply_command()
-            if command is not None:
-                command.accept_step = "emptying"
-            with apply_steps_hidden():
-                return activate_document(
-                    str(UNTITLED_SCENARIO_PATH),
-                    discard_unsaved=body.discard_unsaved,
-                )
-
         def run() -> dict[str, Any] | JSONResponse:
             try:
                 with apply_slot():
+                    refuse_new_during_motion()
                     return activate_document(
                         body.path,
-                        # The New removes every component; the Apply of the file
-                        # then adds and prepares each one fresh.
-                        discard_unsaved=True,
-                        empty_first=empty_first,
+                        discard_unsaved=body.discard_unsaved,
+                        apply_kind="load",
+                        load=True,
                     )
             except (AuthoringWorkspaceError, HTTPException) as error:
                 detail = getattr(error, "detail", None)
@@ -842,7 +997,7 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                 })
 
         return state.apply_commands.run(
-            state.headless_client, "scenario_load", body.request_key, run
+            "scenario_load", body.request_key, run, lambda: {"path": body.path}
         )
 
     @router.post("/api/scenario/new")
@@ -855,17 +1010,19 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
             with apply_slot():
                 refuse_new_during_motion()
                 return activate_document(
-                    str(UNTITLED_SCENARIO_PATH), discard_unsaved=body.discard_unsaved
+                    str(UNTITLED_SCENARIO_PATH),
+                    discard_unsaved=body.discard_unsaved,
+                    apply_kind="new",
                 )
 
         return state.apply_commands.run(
-            state.headless_client, "scenario_new", body.request_key, run
+            "scenario_new", body.request_key, run
         )
 
     def refuse_new_during_motion() -> None:
-        """New, and Load's New step, wait while motion executes, a Stop is in
-        progress or a component action runs: refused before anything is
-        released or changed (:func:`require_no_motion`)."""
+        """New and Load wait while motion executes, a Stop is in progress or
+        a component action runs: refused before anything is released or
+        changed (:func:`require_no_motion`)."""
 
         if state.headless_client is None:
             return
@@ -883,11 +1040,13 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
         path: str,
         *,
         discard_unsaved: bool,
-        empty_first: Callable[[], dict[str, Any]] | None = None,
+        apply_kind: str,
+        load: bool = False,
     ) -> dict[str, Any]:
         """One orchestrated Apply of a Scenario document (apply_orchestration).
-        The caller holds the Apply slot. ``empty_first`` (Load) runs the New
-        once the document is read and checked; a failed New is returned.
+        The caller holds the Apply slot. With ``load``, Apply uses the
+        Scenario Load lifecycle rules. ``apply_kind`` identifies the Apply
+        in History.
 
         Every Apply initializes the Scene. The workspace (Program and
         Deployment Drafts, Saved baselines, project facts) is replaced in one
@@ -896,80 +1055,25 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
         committed_snapshot = None
         effects = OperationEffects()
         try:
-            authoring_catalog = state.node_catalog
-            (scenario_document, source_path, source_digest, source_diagnostics) = capture_scenario_artifact_with_diagnostics(
-                path, allowed_roots=state.allowed_fs_roots)
-            scenario_document_id = scenario_document["scenario_id"]
+            opened = _capture_scenario_drafts(state, path)
+            scenario_document = opened.document
+            source_path = opened.source_path
+            source_digest = opened.source_digest
+            source_diagnostics = opened.source_diagnostics
             authoring = scenario_document["program_draft"]
-            deployment = deepcopy(scenario_document["deployment_draft"])
-            program: Program | None = None
-            diagnostics: list[dict[str, str]] = []
-            if authoring is not None:
-                try:
-                    require_program_format(authoring, supported_api_version="manyforge.program.v5")
-                    adopt_active_catalog(authoring, authoring_catalog)
-                    validate_invariants(authoring, authoring_catalog)
-                    program, diagnostics = derive_candidate(
-                        authoring, authoring_catalog
-                    )
-                except ProgramFormatUnsupported as error:
-                    raise ScenarioArtifactError(
-                        error.code, str(error), details=error.details
-                    ) from error
-                except AuthoringForestError as error:
-                    raise ScenarioArtifactError(
-                        "scenario_program_draft_invalid",
-                        f"{source_path}: program_draft: {error}",
-                    ) from error
-            post_state = _workspace_post_state(
-                state, authoring, program, diagnostics, deployment
-            )
-            no_program = authoring is not None and authoring.get("forest") == [] and not authoring.get("scene")
-            program_missing = program is None and not no_program
-            if program_missing or deployment is None:
-                # The missing member and the first typed diagnostic of a
-                # Program that cannot be built, sent under ``details`` where
-                # the panel reads them (OD-260).
-                incomplete_details: dict[str, Any] = {
-                    "member": SCENARIO_PROJECT_MEMBERS[
-                        "program_draft" if program_missing else "deployment_draft"
-                    ],
-                    "diagnostic_count": len(diagnostics) if program_missing else 0,
-                }
-                if program_missing and diagnostics:
-                    incomplete_details["cause_code"] = diagnostics[0]["code"]
-                    incomplete_details["path"] = diagnostics[0]["path"]
-                raise refused_before_effect(409, {
-                    "code": "scenario_activation_incomplete",
-                    "message": "only a complete v2 Scenario document can be loaded",
-                    "details": incomplete_details,
-                })
-            # Load establishes Saved from the exact captured source, independently
-            # of whether the subsequent Apply succeeds.
-            post_state["program"].update(
-                saved_path=str(Path(source_path) / SCENARIO_PROJECT_MEMBERS["program_draft"]),
-                saved_program_revision=program.program_revision if program is not None else None,
-                saved_document=program.to_dict() if program is not None else deepcopy(authoring),
-            )
-            post_state["deployment"].update(
-                saved_path=str(Path(source_path) / SCENARIO_PROJECT_MEMBERS["deployment_draft"]),
-                saved_document=deepcopy(deployment),
-            )
+            program = opened.program
+            diagnostics = opened.diagnostics
             if state.headless_client is None:
                 raise ScenarioArtifactError(
                     "scenario_activation_unavailable",
                     "Scenario Load requires the configured Manager",
                     status_code=503,
                 )
-            if empty_first is not None:
-                emptied = empty_first()
-                if emptied["outcome"] != "succeeded":
-                    return emptied
             captured_workspace = state.authoring_workspace.snapshot()
             body = _server_load_request(state, path, captured_workspace.identity)
             # Absent defaulted fields are filled only in what is compiled; the
             # Drafts keep the document as authored.
-            deployment = with_defaults(deployment)
+            deployment = with_defaults(scenario_document["deployment_draft"])
             source_closure = capture_deployment_model_sources(
                 deployment, project_root=Path(source_path),
                 paths=state.project_paths,
@@ -978,7 +1082,7 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
             project_path = canonical_project_path(source_path)
             program_document = program.to_dict() if program is not None else None
             scene_mesh_closure = state.capture_scene_mesh_closure(
-                program_document, project_path=project_path
+                program_document, deployment, project_path=project_path
             )
             captured_digest = raw_sha256_digest(
                 canonical_json_bytes(
@@ -1029,30 +1133,7 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                     intent, None, apply=True, prepare_only=True, confirmed=True,
                 )
 
-            # Both retained Draft replacements are validated outside every
-            # owner lock, and the whole load commits as one workspace
-            # replacement: the successor Program and Deployment identities and
-            # the Scenario project facts land in a single fenced commit.
-            program_replacement = state.draft_session.prepare_load_replacement(
-                post_state["program"], authoring_catalog
-            )
-            deployment_replacement = (
-                state.deployment_draft_session.prepare_load_replacement(
-                    post_state["deployment"],
-                    source_project_root=source_path,
-                )
-            )
-
-            def install_load() -> bool:
-                program_changed = state.draft_session.install_prepared_replacement(
-                    program_replacement
-                )
-                deployment_changed = (
-                    state.deployment_draft_session.install_prepared_replacement(
-                        deployment_replacement
-                    )
-                )
-                return program_changed or deployment_changed
+            install_load = _prepare_scenario_drafts(state, opened)
 
             coordinator = state.authoring_admission
             if coordinator is None:
@@ -1136,12 +1217,7 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                 committed_snapshot = state.authoring_workspace.replace(
                     expected_identity=captured_workspace.identity,
                     install=install_load,
-                    project=scenario_project_facts(
-                        scenario_document,
-                        document_path=source_path,
-                        source_document_digest=source_digest,
-                        source_diagnostics=source_diagnostics,
-                    ),
+                    project=opened.project_facts(),
                     notify=False,
                 )
                 # An opened Scenario supersedes a refused startup project.
@@ -1154,7 +1230,7 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                 assert committed_snapshot is not None
                 program_restore = state.draft_session.prepare_load_replacement(
                     {**previous["program"], "draft_id": f"draft-scenario-{uuid.uuid4().hex}"},
-                    authoring_catalog,
+                    state.node_catalog,
                 )
                 deployment_restore = state.deployment_draft_session.prepare_load_replacement(
                     {
@@ -1187,7 +1263,8 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                 except AuthoringWorkspaceError as error:
                     # A Draft edit after the Load's commit is newer than the
                     # captured workspace: keep it.
-                    _LOGGER.warning("Load workspace not restored: %s", error)
+                    state.command_records.command(
+                        "workspace_restore", "refused", error, path=path)
                     return
                 state.startup_scenario_notice = previous["notice"]
 
@@ -1197,6 +1274,7 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                     claim,
                     apply=True,
                     prepared=current["prepared"],
+                    apply_kind=apply_kind,
                 )
 
             class _LoadPorts(HeadlessApplyPorts):
@@ -1271,13 +1349,13 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                     raise
                 if release.get("released") is not None:
                     effects.submitted()
-            result = orchestrated_apply(_LoadPorts(state))
+            result = orchestrated_apply(_LoadPorts(state), load=load)
             return {
                 **result,
                 "diagnostics": diagnostics,
                 "source_diagnostics": source_diagnostics,
                 "path": source_path,
-                "scenario_id": scenario_document_id,
+                "scenario_id": scenario_document["scenario_id"],
                 "workspace": program_workspace(state),
                 # The composite post-image this Load committed, or the current
                 # one when the Apply failed before the workspace commit.
@@ -1329,13 +1407,8 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                 manyforge_version=_version(),
                 last_known_status="unknown",
             )
-            destination = str(Path(body.destination_path).expanduser().resolve())
-            if _published_content_digest(state, destination) == (
-                _document_content_digest(document)
-            ):
-                # The exact content is already published at the destination, so
-                # a lost response is resolved without repeating the export.
-                return {"status": "exported", "path": destination}
+            # A repeated request (a lost response) whose published form is
+            # already at the destination is answered by the Export itself.
             exported_path = export_scenario_artifact(
                 document,
                 body.destination_path,
@@ -1346,6 +1419,67 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                 effects=effects,
             )
             return {"status": "exported", "path": exported_path}
+        except Exception as error:
+            raise_operation_failure(error, effects, _raise)
+
+    @router.post("/api/scenario-documents/derive")
+    def derive_document(body: DeriveScenarioDocumentRequest) -> dict[str, Any]:
+        """Write a self-contained Scenario from the Applied Deployment and the
+        given Program, as Export writes one (same path rules, source capture,
+        pins and digests), without touching the workspace."""
+        effects = OperationEffects()
+        try:
+            destination = Path(body.destination)
+            name = scenario_project_stem(destination)
+            # The project path rule: <directory>/<name>.scenario, valid name.
+            try:
+                directory = destination.parent.expanduser()
+            except RuntimeError as error:
+                raise ScenarioArtifactError(
+                    "scenario_artifact_path_invalid", str(error)
+                ) from error
+            target = scenario_project_path(str(directory), name)
+            deployment, applied_root, _identity = read_applied_deployment(state)
+            catalog = state.node_catalog
+            authoring = empty_authoring(catalog)
+            authoring["forest"] = [deepcopy(body.program)]
+            validate_invariants(authoring, catalog)
+            # As inserting the subtree would: unset motion defaults inherit
+            # the Program parameter of the same name.
+            ComposerDraftSession._inherit_program_motion_defaults(
+                authoring, authoring["forest"], catalog
+            )
+            program, _diagnostics = derive_candidate(authoring, catalog)
+            if program is None:
+                raise DraftSessionError(
+                    "composer_authoring_draft_incomplete",
+                    "the derived Scenario's Program is not a complete Program",
+                    status_code=409,
+                )
+            if not isinstance(applied_root, str):
+                raise ScenarioArtifactError(
+                    "scenario_export_source_unavailable",
+                    "Save the Scenario project before deriving one from it",
+                    status_code=409,
+                )
+            document = build_scenario_document(
+                scenario_id=name,
+                name=name,
+                description=body.description.strip(),
+                program_draft=authoring,
+                deployment_draft=deployment,
+                manyforge_version=_version(),
+                last_known_status="unknown",
+            )
+            # The Export answers a repeated request itself (its published form).
+            derived_path = export_scenario_artifact(
+                document,
+                target,
+                source_project_path=applied_root,
+                allowed_roots=state.allowed_fs_roots,
+                effects=effects,
+            )
+            return {"status": "derived", "path": derived_path}
         except Exception as error:
             raise_operation_failure(error, effects, _raise)
 
@@ -1406,6 +1540,41 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
     return router
 
 
+def open_untitled_drafts(state: ComposerState) -> None:
+    """Open the built-in Untitled Scenario as the Drafts Composer starts with.
+
+    Only the Drafts are opened, through the capture and the workspace commit of
+    Load and New; nothing is applied and no component or Scene is touched. A
+    Draft that is already open is kept, and so is the workspace while the
+    Manager runs an applied Scenario, which Untitled would misname.
+    """
+
+    if state.draft_session.program_loaded or state.deployment_draft_session.loaded:
+        return
+    try:
+        applied = state.headless_client.program_applied_status()
+    except HeadlessClientError as error:
+        if error.code != "program_applied_selection_not_found":
+            _LOGGER.warning(
+                "Untitled Scenario not opened at start: the applied Scenario "
+                "could not be read: %s: %s", error.code, error,
+            )
+            return
+    else:
+        _LOGGER.info(
+            "Untitled Scenario not opened at start: Scenario %s is applied",
+            applied["origin"]["scenario_id"],
+        )
+        return
+    identity = state.authoring_workspace.identity()
+    opened = _capture_scenario_drafts(state, str(UNTITLED_SCENARIO_PATH))
+    state.authoring_workspace.replace(
+        expected_identity=identity,
+        install=_prepare_scenario_drafts(state, opened),
+        project=opened.project_facts(),
+    )
+
+
 def require_empty_cell(state: ComposerState) -> None:
     """Startup never replaces an applied Scenario: the Manager's
     current cell must be empty (no model instances, no components)."""
@@ -1459,4 +1628,5 @@ def load_exact_scenario_document(state: ComposerState, path: str) -> dict[str, A
 __all__ = [
     "create_scenario_document_router",
     "load_exact_scenario_document",
+    "open_untitled_drafts",
 ]

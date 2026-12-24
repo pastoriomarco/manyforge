@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <memory>
 #include <stop_token>
 #include <string>
@@ -49,15 +50,18 @@ struct XArmRobotControllerInputs final {
   /// The ros2_control lane adapter of the robot controller's connection.
   std::shared_ptr<core::IComponentAdapter> lane;
   std::function<core::Result<void>(std::stop_token)> restart_driver;
-  XArmIoUpdateSink io_sink;
   /// The robot controller's compiled lifecycle command time (its owner's `prepare`).
   std::chrono::nanoseconds lifecycle_command_timeout{};
   /// Whether the robot controller's launch is still starting (owner port of the same
   /// name).
   std::function<bool()> launch_settling;
-  /// The robot controller's controller manager node
-  /// (`<component namespace>/controller_manager`).
-  std::string controller_manager;
+  /// The host's load of that launch's controllers (owner port of the same name).
+  std::function<std::optional<core::ActionResult>(core::ComponentAction, std::stop_token)>
+      load_controllers;
+  /// The `switch_controller` client of the robot controller's running
+  /// controller manager (its ros2_control connection's).
+  XArmPluginControllers::ControllerSwitchClient controller_switch;
+  std::function<bool()> controller_load_ended{};
 };
 
 /// One robot controller: the owner adapter with the driver services

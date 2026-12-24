@@ -1,5 +1,7 @@
 #pragma once
 
+#include <manyforge_core/types/error_code.hpp>
+#include <exception>
 #include "execution_host_config.hpp"
 #include <manyforge_core/ports/iscene_authority.hpp>
 #include <manyforge_core/ports/iscene_candidate_preview.hpp>
@@ -21,8 +23,12 @@ struct ManagerSceneRead final {
 class ManagerSceneAuthorityProxy final : public core::ISceneAuthority,
                                          public core::ISceneCandidatePreview {
 public:
-  ManagerSceneAuthorityProxy(std::filesystem::path manager_run_root,
-                             std::shared_ptr<core::IPlannerSceneProjection> projection);
+  /// `attached_object_limits`: the installed bundle's limits, the table the
+  /// Scene owner's Commit applies (OD-541 (4)).
+  ManagerSceneAuthorityProxy(
+      std::filesystem::path manager_run_root,
+      std::shared_ptr<core::IPlannerSceneProjection> projection,
+      std::vector<core::CarriedObjectTargetLimitDTO> attached_object_limits);
 
   [[nodiscard]] core::SceneCommitResultDTO
   Commit(const core::SceneTransactionRequestDTO &request) override;
@@ -56,6 +62,7 @@ public:
 private:
   std::filesystem::path manager_run_root_;
   std::shared_ptr<core::IPlannerSceneProjection> projection_;
+  std::vector<core::CarriedObjectTargetLimitDTO> attached_object_limits_;
 };
 
 /// Process-local, non-authoritative join from fresh planning admission to the
@@ -80,8 +87,12 @@ private:
   [[nodiscard]] core::Result<core::ProjectionRevisionDTO>
   Latch(std::span<const core::SceneResourceId> between_nodes_resources);
 
+  /// The scene synchronization refusal `code` with `reason` and, when the
+  /// Manager exchange raised one (`caught`, null: none), the failure that
+  /// caused it typed: a validator's problem, a peer's error as the cause, or
+  /// any other exception's text as outside text.
   [[nodiscard]] core::Result<core::ProjectionRevisionDTO>
-  Failure(std::string code, std::string message) const;
+  Failure(std::string code, core::ErrorReason reason, const std::exception *caught) const;
 
   [[nodiscard]] CanonicalValue RuntimeIdentityValue() const;
 

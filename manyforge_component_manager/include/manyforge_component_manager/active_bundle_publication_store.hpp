@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_core/ports/iactive_bundle_publication_store.hpp>
 
 namespace manyforge::persistence {
@@ -17,12 +18,13 @@ class SqliteRecordWriter;
 namespace manyforge::component_manager {
 
 inline constexpr std::string_view kActiveBundlePublicationStoreSchemaId =
-    "manyforge.internal.active-bundle-publication-store.v4";
+    "manyforge.internal.active-bundle-publication-store.v5";
 /// v3: a named Apply's `transaction_id` is its decimal Apply number (contract
 /// 1.16.1). v4: metadata `records_lost`, set by the record writer when records
-/// of this start were not written. A store of any other version is refused,
+/// of this start were not written. v5: record digests use the shared
+/// content-identity scheme (OD-470). A store of any other version is refused,
 /// never converted.
-inline constexpr std::int64_t kActiveBundlePublicationStoreSchemaVersion = 4;
+inline constexpr std::int64_t kActiveBundlePublicationStoreSchemaVersion = 5;
 inline constexpr std::int64_t kActiveBundlePublicationStoreSqliteApplicationId =
     1296449872;
 inline constexpr std::int64_t kMaximumActiveBundlePublicationReceipts = 4096;
@@ -32,9 +34,9 @@ inline constexpr std::int64_t
 inline constexpr std::size_t
     kMaximumActiveBundlePublicationIdentifierBytes = 256U;
 
-class ActiveBundlePublicationStoreError : public std::runtime_error {
+class ActiveBundlePublicationStoreError : public ManagerProblemError {
  public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 class ActiveBundlePublicationConflictError final

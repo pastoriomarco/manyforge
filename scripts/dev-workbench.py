@@ -49,7 +49,9 @@ from manyforge_operator.filesystem_roots import (
     launch_filesystem_roots,
 )
 from scripts.lib.export_retention import create_host_ros_log_session, run_session
+from scripts.lib import startup_progress
 from scripts.lib.workbench_session import Session
+from scripts.lib import ros_discovery
 
 
 WORKSPACE = Path("/workspace")
@@ -58,7 +60,6 @@ BUILD_ROOT = CACHE_ROOT / "build"
 STATE_ROOT = Path(os.environ.get("MANYFORGE_DEV_STATE_ROOT", "/tmp/manyforge-state"))
 # Removed disk-limit variables and the site settings member that replaced each.
 REMOVED_DISK_VARIABLES = {
-    "MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT": "disk_max_percent",
     "MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES": "disk_always_free_bytes",
 }
 # The one CMake graph of the native closure: the ROS execution host and
@@ -104,6 +105,7 @@ ALARM_CATALOG = (
     WORKSPACE / "manyforge_headless/resources/operator-alarm-catalog.v1.yaml"
 )
 FRONTEND_ROOT = WORKSPACE / "manyforge_composer/frontend"
+FRONTEND_CHECK = WORKSPACE / "scripts/frontend-check.sh"
 # The built GUI Composer serves without Vite (its first static candidate).
 FRONTEND_DIST = FRONTEND_ROOT / "dist"
 # Inside dist: the frontend source hash it was built from. Vite empties dist
@@ -336,6 +338,7 @@ def _ensure_current_ros_backend() -> tuple[Path, Path]:
         "manyforge_program_engine",
         "manyforge_headless_py",
         "manyforge_core_py",
+        "perception_mock_provider",
     )
     _run(
         (
@@ -508,6 +511,7 @@ def _capture_ros_bootstrap_project(
     the folders Composer and Headless read below."""
 
     from manyforge_behavior.model_source_capture import (
+        PERCEPTION_RUNTIME_KIND,
         ModelSourceCaptureError,
         SceneMeshPathError,
         capture_deployment_model_sources,
@@ -548,17 +552,19 @@ def _capture_ros_bootstrap_project(
             for component in (deployment or {}).get("components", [])
             if "runtime_kind" in component.get("configuration", {})
         }
-        # Model-free components (I/O providers, pose sources, AI models) and a
-        # simulator (OD-427) run inside the same ROS execution host. The
+        # Model-free components (I/O providers, pose sources, AI models), a
+        # simulator (OD-427) and perception components (OD-460) run inside
+        # the same ROS execution host. The
         # activation preparer remains the real gate; this only refuses what
         # ROS startup cannot run.
         if "ros2_control" not in runtime_kinds or not runtime_kinds <= (
-            {"ros2_control", SIMULATOR_RUNTIME_KIND} | MODEL_FREE_RUNTIME_KINDS
+            {"ros2_control", SIMULATOR_RUNTIME_KIND, PERCEPTION_RUNTIME_KIND}
+            | MODEL_FREE_RUNTIME_KINDS
         ):
             raise WorkbenchError(
                 "ROS startup requires an intended first Scenario with a "
                 "ros2_control execution component and otherwise only I/O "
-                "provider, pose source, AI model or simulator components"
+                "provider, pose source, AI model, simulator or perception components"
             )
         catalog = build_node_environment().catalog
         authoring = scenario["program_draft"]
@@ -584,6 +590,7 @@ def _capture_ros_bootstrap_project(
             "program": program_document,
             "scene_mesh_closure": capture_program_scene_meshes(
                 program_document,
+                deployment,
                 project_folder=project,
                 paths=paths,
             ),
@@ -677,14 +684,24 @@ def _remove_stale_socket(path: Path, label: str) -> None:
     path.unlink()
 
 
+def _frontend_check(*steps: str) -> None:
+    """Run steps of the one frontend build entry (OD-562 (2))."""
+
+    _run(("bash", str(FRONTEND_CHECK), *steps))
+
+
 def _ensure_frontend_dependencies() -> None:
     lock_path = FRONTEND_ROOT / "package-lock.json"
     marker = FRONTEND_ROOT / "node_modules/.manyforge-lock.sha256"
     digest = hashlib.sha256(lock_path.read_bytes()).hexdigest()
-    if marker.is_file() and marker.read_text(encoding="utf-8").strip() == digest:
-        return
-    _run(("npm", "ci"), cwd=FRONTEND_ROOT)
-    marker.write_text(digest + "\n", encoding="utf-8")
+    if not (marker.is_file() and marker.read_text(encoding="utf-8").strip() == digest):
+        _frontend_check("--install")
+        marker.write_text(digest + "\n", encoding="utf-8")
+    # Then the generated TypeScript, never checked in (OD-470 (bb)): the link
+    # schemas' readers and descriptors, and the FlatBuffers runtime compiled
+    # with the installed TypeScript (OD-562 (3)). The frontend source hash
+    # below covers src/generated.
+    _frontend_check("--generate")
 
 
 def _frontend_source_hash() -> str:
@@ -709,7 +726,7 @@ def _ensure_frontend_build() -> None:
         and FRONTEND_DIST_SOURCE_HASH.read_text(encoding="utf-8").strip() == source_hash
     ):
         return
-    _run(("npm", "run", "build"), cwd=FRONTEND_ROOT)
+    _frontend_check("--typecheck", "--bundle")
     FRONTEND_DIST_SOURCE_HASH.write_text(source_hash + "\n", encoding="utf-8")
 
 
@@ -772,8 +789,9 @@ def _operator_manager_ready(manager: dict[str, Any]) -> bool:
             and source.get("known_gaps") == [] and payload.get("manager_ready") is True)
 
 
-def _program_runner_health() -> dict[str, Any]:
-    """The runner's health over its command socket in the Manager run root."""
+def _program_runner_health(application_start_id: str) -> dict[str, Any]:
+    """The runner's health over its command socket in the Manager run root;
+    its Hello names ``application_start_id``, the one Headless reports."""
 
     if str(HEADLESS_BUILD) not in sys.path:
         sys.path.insert(0, str(HEADLESS_BUILD))
@@ -784,7 +802,9 @@ def _program_runner_health() -> dict[str, Any]:
 
     try:
         return ProgramRunnerClient(
-            STATE_ROOT / "current/manager-run", timeout_seconds=1.0
+            STATE_ROOT / "current/manager-run",
+            application_start_id=application_start_id,
+            timeout_seconds=1.0,
         ).health()
     except ProgramRunnerClientError as error:
         raise WorkbenchError(f"{error.code}: {error}") from error
@@ -812,7 +832,11 @@ def query_operator_status(*, headless_port: int,
     with HeadlessHttpClient(f"http://127.0.0.1:{headless_port}", timeout_seconds=1.0) as client:
         headless = _owner_answer(client.health)
         manager = _owner_answer(client.manager_status)
-    runner = _owner_answer(_program_runner_health)
+    # Headless first: its health names the application start the runner's
+    # Hello carries (OD-516 (1)); the runner is probed only after it answered.
+    start = headless.get("application_start_id") if headless is not None else None
+    runner = (_owner_answer(lambda: _program_runner_health(start))
+              if isinstance(start, str) else None)
     with HeadlessHttpClient(f"http://127.0.0.1:{composer_port}", timeout_seconds=1.0) as client:
         composer = _owner_answer(client.health)
     services = {
@@ -879,24 +903,38 @@ class Workbench:
         self.alarm_catalog_path = alarm_catalog_path or ALARM_CATALOG
         self.scenario_id: str | None = None
         self.manager: subprocess.Popen[bytes] | None = None
+        self.zenoh_router: int | None = None
+        self.ros_discovery_environment: dict[str, str] = {}
         # Dev mode only: Vite HMR, this launcher's own child (not listed).
         self._vite_command: tuple[str, ...] | None = None
         self.vite: subprocess.Popen[bytes] | None = None
         self._ready_reported = False
+        # Start-up phases already written to the output (OD-485 (a)).
+        self._phases_reported: set[str] = set()
         self.stop_requested = False
         # SIGTERM/SIGINT received; each one after the first is passed on to
         # the Manager, where a second stop request forces its stop (OD-187).
         self.stop_requests = 0
         self.session: Session | None = None
+        # For the next start's report of this session.
+        self.launch_failure: dict[str, Any] | None = None
+        self.removed_files = run_session.RemovedFiles()
         for variable, member in REMOVED_DISK_VARIABLES.items():
             if variable in os.environ:
                 raise WorkbenchError(
                     f"{variable} is no longer read: set {member} in the site settings file "
                     "(MANYFORGE_DEV_SITE_SETTINGS) and unset the variable")
         # The disk limits: the site settings file's, or the defaults.
-        self.disk_limits = run_session.read_site_disk_limits(site_settings)
+        site = run_session.read_site_document(site_settings) if site_settings else {
+            "schema": run_session.SITE_SETTINGS_SCHEMA,
+        }
+        self.disk_limits = run_session.site_disk_limits(site)
         # Soft core-file limit of the Manager (site `core_dumps`; 0 when off).
-        self.core_dump_limit_bytes = run_session.read_site_core_dump_limit(site_settings)
+        self.core_dump_limit_bytes = run_session.site_core_dump_limit(site)
+        # Middleware, domain and discovery: fixed for the session (OD-672).
+        self.ros_setting = run_session.site_ros(site)
+        # Additional browser client origins (site `client_origins`).
+        self.client_origins = run_session.site_client_origins(site)
         self.runtime_root = STATE_ROOT / "current"
 
     def _paths(self) -> dict[str, Path]:
@@ -912,8 +950,8 @@ class Workbench:
             path.mkdir(parents=True, exist_ok=True)
         if self.ros2_control:
             # One runtime-wide ROS home for the Manager and the processes it
-            # starts. Each component launch has its own ROS home and log
-            # directory below its artifact root (its spawner lock is its own).
+            # starts. Each component launch has its own log directory below
+            # its artifact root.
             ros_home = paths["execution_run"] / "ros-home"
             ros_home.mkdir(parents=True, exist_ok=True)
             os.environ["ROS_HOME"] = str(ros_home)
@@ -1053,7 +1091,7 @@ class Workbench:
                 )
         if self.ros2_control:
             # One actual workbench session owns host logs. Controller children
-            # retain their per-artifact ROS_LOG_DIR and ROS_HOME overrides.
+            # retain their per-artifact ROS_LOG_DIR override.
             # Session-local lock, distinct from the installation root flock
             # held by this launcher for its entire owner lifetime.
             ros_logs = create_host_ros_log_session(self.runtime_root)
@@ -1067,6 +1105,8 @@ class Workbench:
                 f"http://127.0.0.1:{self.frontend_port}"
             ),
         }
+        if self.client_origins:
+            composer_environment["MANYFORGE_CLIENT_ORIGINS"] = ",".join(self.client_origins)
         read_roots = filesystem_roots_value(_read_filesystem_roots(self.artifact_root))
         composer_environment["MANYFORGE_FS_ROOTS"] = read_roots
         # The Manager starts, watches and stops every application process
@@ -1141,8 +1181,6 @@ class Workbench:
                 str(paths["manager_run"]),
                 "--execution-run-root",
                 str(paths["execution_run"]),
-                "--cycle-journal-path",
-                str(self.runtime_root / "program-cycle.sqlite3"),
                 "--manager-liveness-socket",
                 str(runner_socket),
                 "--cell-id",
@@ -1260,7 +1298,8 @@ class Workbench:
         )
 
     def _report_ready(self) -> None:
-        """Print the ready line once the owners report ready.
+        """Print each start-up phase as reached, then the ready line once the
+        owners report ready.
 
         Reporting only: it never decides anything about the application and
         never stops a process; the Manager supervises them (spec 3.3).
@@ -1270,9 +1309,16 @@ class Workbench:
             return
         try:
             if self._built_gui:
-                if not query_operator_status(headless_port=self.headless_port,
-                                             composer_port=self.composer_port,
-                                             scenario_id=self.scenario_id)["ready"]:
+                status = query_operator_status(headless_port=self.headless_port,
+                                               composer_port=self.composer_port,
+                                               scenario_id=self.scenario_id)
+                # Each start-up phase once, as this read first shows it
+                # reached; the launcher prints them live (OD-485 (a)).
+                for phase in startup_progress.reached(status):
+                    if phase["startup_phase"] not in self._phases_reported:
+                        self._phases_reported.add(phase["startup_phase"])
+                        print(startup_progress.line(phase), flush=True)
+                if not status["ready"]:
                     return
                 self._timing["readiness_elapsed_seconds"] = time.monotonic() - self._readiness_started
                 self._timing_path.write_text(_json(self._timing) + "\n", encoding="utf-8")
@@ -1315,7 +1361,7 @@ class Workbench:
         print(f"starting Manager: {' '.join(command)}", flush=True)
         self.manager = subprocess.Popen(
             command,
-            env={**os.environ, **environment},
+            env={**os.environ, **self.ros_discovery_environment, **environment},
             preexec_fn=parent_death_preexec(self.core_dump_limit_bytes),
         )
 
@@ -1364,6 +1410,46 @@ class Workbench:
             vite.wait(timeout=5)
             return False
 
+    def _start_ros_discovery(self) -> None:
+        """Generate the session's ROS configuration once, before any ROS process starts."""
+        discovery = ros_discovery.configure(
+            self.ros_setting, os.environ, self.runtime_root / ros_discovery.FOLDER,
+            isaac_host=os.environ.get("MANYFORGE_DEV_ISAAC_HOST"),
+        )
+        # The Manager and every process it starts: these win over whatever a
+        # ROS setup script sourced later (the overlay import) put in os.environ.
+        self.ros_discovery_environment = {
+            **discovery.environment,
+            "MANYFORGE_ROS_DISCOVERY_STATUS": str(discovery.directory / "status.json"),
+        }
+        print(discovery.summary(), flush=True)
+        if not discovery.starts_router:
+            return
+        # compose-dev starts the router container only after this session's
+        # generated configuration exists. The startup PID crosses a dedicated
+        # bind mount, never the Docker socket or the workbench state tree.
+        pid_path = discovery.directory / "router.pid"
+        pid_path.touch(mode=0o600, exist_ok=False)
+        print("manyforge-zenoh-router-required", flush=True)
+        pid = None
+        until = time.monotonic() + 10
+        while not self.stop_requested:
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                break
+            if pid is None:
+                marker = pid_path.read_text(encoding="ascii")
+                if marker.endswith("\n"):
+                    pid = int(marker)
+                    self.zenoh_router = os.pidfd_open(pid)
+            if pid is not None and self.zenoh_router is not None:
+                if ros_discovery.router_exited(self.zenoh_router):
+                    break
+                if ros_discovery.router_listening(pid):
+                    return
+            time.sleep(min(remaining, 0.1))
+        raise WorkbenchError("Zenoh router did not start listening on loopback")
+
     def close(self) -> None:
         verified = (self.stop_requested and self.manager is not None and self.manager.poll() is None
                     and (self.vite is None or self.vite.poll() is None))
@@ -1371,11 +1457,22 @@ class Workbench:
         # waits for nothing else (OD-187); Vite serves only the frontend.
         verified = self._stop_manager() and verified
         verified = self._stop_vite() and verified
+        if self.zenoh_router is not None:
+            try:
+                signal.pidfd_send_signal(self.zenoh_router, signal.SIGTERM)
+                if not ros_discovery.router_exited(self.zenoh_router, timeout_ms=5000):
+                    signal.pidfd_send_signal(self.zenoh_router, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # The router already exited.
+            finally:
+                os.close(self.zenoh_router)
+                self.zenoh_router = None
         if self.session is not None:
             try:
                 self.session.stopped(
                     verified=verified,
-                    manager_returncode=None if self.manager is None else self.manager.returncode)
+                    manager_returncode=None if self.manager is None else self.manager.returncode,
+                    failure=self.launch_failure, removed=self.removed_files)
             finally:
                 self.session.close()
                 self.session = None
@@ -1391,7 +1488,12 @@ class Workbench:
             STATE_ROOT.mkdir(parents=True, exist_ok=True)
             selected = os.environ.get("MANYFORGE_DEV_COLD_SESSION_ID")
             self.session = Session(STATE_ROOT, selected) if selected else Session.direct(STATE_ROOT, self.disk_limits)
-            self.start()
+            try:
+                self._start_ros_discovery()
+                self.start()
+            except Exception as error:
+                self.launch_failure = run_session.launch_failure("native_start_failed", str(error))
+                raise
             next_prune = time.monotonic() + run_session.DISK_PRUNE_PERIOD_SECONDS
             # Wait on the Manager for its whole life. It ends the application
             # when any application process exits and has printed which one.
@@ -1399,16 +1501,23 @@ class Workbench:
                 try:
                     status = self.manager.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
+                    if self.zenoh_router is not None and ros_discovery.router_exited(self.zenoh_router):
+                        self.launch_failure = run_session.launch_failure(
+                            "application_exited", "Zenoh router exited")
+                        raise WorkbenchError("Zenoh router exited")
                     # A Vite exit ends the session as before: close() stops
                     # the Manager, which ends the application.
                     if self.vite is not None and self.vite.poll() is not None:
-                        raise WorkbenchError(f"Vite HMR exited with status {self.vite.returncode}")
+                        ended = f"Vite HMR exited with status {self.vite.returncode}"
+                        self.launch_failure = run_session.launch_failure("application_exited", ended)
+                        raise WorkbenchError(ended)
                     self._start_vite_when_composer_ready()
                     self._report_ready()
                     # ManyForge's own obsolete files, only above their limits.
                     if time.monotonic() >= next_prune:
                         next_prune = time.monotonic() + run_session.DISK_PRUNE_PERIOD_SECONDS
-                        run_session.prune_while_running(self.session.root, self.session.fd, self.disk_limits)
+                        run_session.prune_while_running(self.session.root, self.session.fd, self.disk_limits,
+                                                        removed=self.removed_files)
                     continue
                 if status != MANAGER_STOPPED:
                     raise WorkbenchError(f"Manager ended the application with status {status}")
@@ -1476,6 +1585,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     scenario_id=scenario_id,
                     composer_port=args.composer_port,
                 )
+            discovery_status = STATE_ROOT / "current/ros-discovery/status.json"
+            if discovery_status.is_file():
+                result["ros_discovery"] = json.loads(discovery_status.read_text(encoding="utf-8"))
             print(_json(result))
             return 0 if result["ready"] else 69
         if args.operator_runtime != (args.operator_install_root is not None):
@@ -1498,6 +1610,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             alarm_catalog_path=args.alarm_catalog_path,
         ).serve()
         return 0
+    except run_session.RosDiscoverySettingsError as error:
+        # The typed refusal, as the Manager prints the same code (read by the Isaac launcher).
+        print(error.refusal_json(), file=sys.stderr)
+        return 64
     except run_session.DiskBelowFloor as error:
         print(f"{error.code}: {error}", file=sys.stderr)
         return 69

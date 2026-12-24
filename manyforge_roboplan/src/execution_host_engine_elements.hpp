@@ -4,14 +4,23 @@
 // and §5; industrial execution model E4, E5; slice S1.7 (b)).
 //
 // `EngineElements` supplies the router's `Handlers` (S1.5). Each request the
-// contract lists for the host has a row in `HostRequestCatalog()`: its
-// element, its E4 class (completes by itself, or opens something), how the
-// host serves it (today's host command, an element of its own, or a typed
-// refusal naming the slice that builds it) and the lane today's command uses.
-// A row served by today's command is that command's canonical text (its
-// members plus `api_version` and `command`) run through the same decode and
-// the same Kernel or surface call as on its socket, so its outcome and typed
-// codes are today's (contract §5, rows marked "today").
+// host serves has a row in the generated L1 catalog
+// (link::catalog::kL1Rows, from l1.fbs; the router hands it with the
+// request): its element, its E4 class (completes by itself, or opens
+// something), how the host serves it (today's host command, or an element
+// of its own) and the lane today's command uses. Rows are told apart by
+// their typed body (`L1Request`), never by a command name.
+// A row served by today's command hands its typed body table to the host's
+// typed decoder and handler (`EngineHost::Run`), the same decode and the
+// same Kernel or surface call as on its socket, so its outcome and typed
+// codes are today's (contract §5, rows marked "today"). The handler writes
+// its value into the answering thread's builder (ReplyOutcome) and the
+// element embeds that table as the row's `L1Accepted` / `L1Result` arm.
+//
+// Answers (OD-470 (ax), C2): each answering thread encodes with its own
+// encoder (one per thread, reused); an answer leaves as one encoded frame
+// (`Reply::Accepted` / `Reply::Result`). A refusal from a Kernel ErrorDTO is
+// the result frame's typed `LinkError` (typed_values::WriteLinkError).
 //
 // A request that opens something is kept here until it ends (`opened_`): a
 // motion until its operation is terminal, a Stop until it is complete, a
@@ -26,9 +35,9 @@
 // completed operation itself (the pneumatic logical record included).
 //
 // Rules (AGENTS.md, "Concurrency and real-time rules"):
-// - One mutex guards `opened_` only: map work, never a host call, a reply,
-//   a router call or a second lock (a `Reply` is taken out and answered
-//   after the unlock).
+// - One mutex guards the open and retired routes, `mock_ends_`, `mock_kept_` and
+//   `route_slots_` only: map work, never a host call, a reply, a router call
+//   or a second lock (a `Reply` is taken out and answered after the unlock).
 // - At-once handlers run on the link thread: memory or stable-Kernel work,
 //   the composition only by try_lock (the port refuses `apply_in_progress`
 //   while an Apply holds it). Lines and the pool may wait for the
@@ -39,113 +48,132 @@
 
 #include "execution_host_engine_facts.hpp"
 #include "execution_host_engine_routing.hpp"
+#include "execution_host_reply.hpp"
 
 #include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_core/ports/iexecution_port.hpp>
+#include <manyforge_core/ports/iio_signal_service.hpp>
+#include <manyforge_core/types/io_confirm.hpp>
+#include <manyforge_core/stop_state.hpp>
+#include <manyforge_core/types/error_code.hpp>
+#include <manyforge_core/types/geometry.hpp>
+#include <manyforge_core/types/io_rule_state.hpp>
+#include <manyforge_core/types/operation_runtime.hpp>
+#include <manyforge_core/types/program_binding.hpp>
+#include <manyforge_core/types/program_execution_control.hpp>
 #include <manyforge_core/types/request_key.hpp>
+#include <manyforge_link_schema/execution_command_generated.h>
+#include <manyforge_link_schema/l1_generated.h>
+#include <manyforge_link_schema/l1_values_generated.h>
 
+#include <flatbuffers/flatbuffers.h>
+
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
-#include <tuple>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <variant>
 #include <vector>
 
+namespace manyforge::core {
+struct ProgramSelectionSnapshot;
+class ExecutionDispatchToken;
+enum class BlendDisposition;
+struct PreparedJoinResult;
+}
+
+namespace manyforge::engine_link {
+struct SelectionAnswer;
+}
+
+namespace manyforge::roboplan_backend {
+class IDataExchange;
+}
+
 namespace manyforge::roboplan_backend::host_detail::engine_elements {
 
-using engine_link::CanonicalValue;
-using engine_link::LinkError;
 using engine_routing::ElementKind;
 using engine_routing::Reply;
 using engine_routing::RoutedRequest;
 
-/// E4 (contract §3): a request that completes by itself, or one that opens
-/// something that keeps going until it is cancelled or released.
-enum class E4 : std::uint8_t { kCompletes, kOpens };
+using ExchangeDevices = std::map<std::string, std::weak_ptr<IDataExchange>, std::less<>>;
 
-/// How the host serves a catalog row.
-enum class Serving : std::uint8_t {
-  /// Today's host command (`host_command`), its decode and its call.
-  kToday,
-  /// An element request of its own (cancel, run scope, watches, the
-  /// pneumatic gripper, the simulator).
-  kElement,
-  /// Not built in this slice: a typed refusal `engine_request_not_available`
-  /// naming the slice (`host_command` holds it).
-  kNotYet,
-};
+/// OD-567 (15): readiness is a property of the devices this Program uses.
+/// Check the live publication at Run admission, before registering the capture.
+[[nodiscard]] std::optional<core::ErrorDTO> CheckExchangeReadiness(
+    std::span<const core::ProgramDataExchangeBindingDTO> bindings, const ExchangeDevices &devices);
 
-/// Where today's command runs (its socket lane today).
-enum class Lane : std::uint8_t {
-  /// The stable Kernel without the composition (the control and component
-  /// lanes' way): at once.
-  kStableKernel,
-  /// Needs the composition. At once: try_lock, busy -> `apply_in_progress`.
-  kComposition,
-  /// A pool or line request that may wait for the composition's shared lock
-  /// (the deferred lanes' way): planning, a motion's admission.
-  kPlanning,
-};
+/// OD-652: the typed blend reason of an arm whose B was refused at its send
+/// (or at the send's preparation): the class of the check that refused it,
+/// from the token's refusal (core::ExecutionDispatchToken::refusal);
+/// `send_refused` for a refusal no class names, one whose check does not
+/// prove its class (several causes behind one reason), or none. The refusal
+/// itself travels beside the class (F13 `error_reason`).
+/// `not_prepared_in_time` only when B's preparation for the send ran out of
+/// time.
+[[nodiscard]] link::P2BlendReasonCode BlendSendRefusalReason(std::optional<core::ErrorReason> refusal) noexcept;
 
-struct CatalogRow {
-  ElementKind kind{};
-  std::string_view command;
-  E4 e4{E4::kCompletes};
-  Serving serving{Serving::kToday};
-  /// kToday: today's host command; kNotYet: the slice that builds it.
-  std::string_view host_command;
-  Lane lane{Lane::kStableKernel};
-};
+/// Where today's command runs (its socket lane today; the catalog's `lane`
+/// column, generated from l1.fbs, OD-470 R2): the stable Kernel without the
+/// composition (the control and component lanes' way: at once); the
+/// composition (at once: try_lock, busy -> `apply_in_progress`); or a pool
+/// or line request that may wait for the composition's shared lock (the
+/// deferred lanes' way: planning, a motion's admission).
+using Lane = link::catalog::Lane;
+using engine_routing::CatalogRow;
+using Builder = flatbuffers::FlatBufferBuilder;
 
-/// The host's rows of contract §3.1 and §3.2, one per (element, command) the
-/// router serves.
-[[nodiscard]] std::span<const CatalogRow> HostRequestCatalog() noexcept;
-[[nodiscard]] const CatalogRow *FindCatalogRow(ElementKind kind, std::string_view command) noexcept;
+/// The motion `outcome` (contract §3.1) from its terminal operation state and
+/// preemption: `succeeded` (completed), `preempted`, `superseded` (superseded
+/// unsent), `interrupted` (stopped, interrupted or cancelled before
+/// dispatch), `failed` (failed, intervention required).
+/// A deferred priority decision after admission carries refused_by_priority
+/// on the failed participant. Immediate refusals stay admission errors.
+[[nodiscard]] link::MotionOutcome MotionOutcomeOf(
+    core::OperationStateKind state, std::optional<core::OperationPreemptionKind> preemption) noexcept;
 
-/// A request's answer: its value (`ok:true`) or its typed refusal.
-using Answer = std::variant<CanonicalValue::Object, LinkError>;
-
-/// Today's reply as an answer: the value without `api_version`, `command`
-/// and `ok`; `ok:false` gives its `error` as the typed refusal.
-[[nodiscard]] Answer AnswerOf(const CanonicalValue &response);
-
-/// Today's canonical command text: `members` plus `api_version`
-/// (`manyforge.execution_command.v5`) and `command`. Members that repeat the
-/// envelope are refused (nullopt).
-[[nodiscard]] std::optional<std::string> TodayCommandText(std::string_view command,
-                                                          const CanonicalValue::Object &members);
-
-/// The host's typed refusal on L1.
-[[nodiscard]] LinkError HostRefusal(std::string code, std::string message,
-                                    CanonicalValue::Object details = {});
-
-/// A motion's `outcome` (contract §3.1) from its terminal operation state and
-/// preemption kind (empty for none): `succeeded` (completed), `preempted`,
-/// `superseded` (superseded unsent), `interrupted` (stopped, interrupted or
-/// cancelled before dispatch), `failed` (failed, intervention required).
-/// `refused_by_priority` stays the admission's typed refusal (OD-411 R8).
-[[nodiscard]] std::string_view MotionOutcome(std::string_view state,
-                                             std::string_view preemption_kind) noexcept;
+/// The Stop context of an invalidated Program motion (production_ports.py
+/// 3538-3555): the submitted key's operation-Stop part, this source label and
+/// reason.
+[[nodiscard]] std::string MotionCancelStopKey(const core::RequestKey &submit_key);
+inline constexpr std::string_view kMotionCancelSourceLabel = "manyforge_behavior";
+inline constexpr std::string_view kMotionCancelReason = "Program node was invalidated";
 
 // ---------------------------------------------------------------------------
-// The pneumatic gripper (D22, O3, O17; contract §3.2 `gripper_command`)
+// What the port reads and returns (typed DTOs)
 
+/// A node of a run (the request frame's `node`).
+struct NodeKey {
+  std::string node_instance_id;
+  std::uint64_t node_attempt_id{};
+  friend auto operator<=>(const NodeKey &, const NodeKey &) = default;
+};
+
+/// A signal reference {component_id, signal_name}.
+struct SignalKey {
+  std::string component_id;
+  std::string signal_name;
+};
+
+/// The pneumatic gripper (D22, O3, O17; contract §3.2 `gripper_command`).
 struct PneumaticValve {
-  /// `signal_reference` {component_id, signal_name}.
-  CanonicalValue signal;
+  SignalKey signal;
   std::string device;
   bool value{};
 };
 
 struct PneumaticInput {
-  CanonicalValue signal;
+  SignalKey signal;
   bool expected{};
 };
 
@@ -158,129 +186,331 @@ struct PneumaticPlan {
   std::optional<PneumaticInput> grasp_evidence;
 };
 
-// ---------------------------------------------------------------------------
-/// The Stop context of an invalidated Program motion, from its submitted key.
-[[nodiscard]] CanonicalValue::Object MotionCancelStopMembers(const core::RequestKey &submit_key);
+/// The logical position's end (its operation's outcome and typed cause).
+struct LogicalPositionEnd {
+  link::MotionOutcome outcome{link::MotionOutcome::unknown};
+  std::optional<core::ErrorDTO> terminal_error;
+};
 
+/// A simulator request's end (execution_host_simulation_requests.hpp).
+struct SimulationEnd {
+  link::SimulationOutcome outcome{link::SimulationOutcome::failed};
+  std::optional<core::ErrorDTO> terminal_error;
+};
+
+/// A motion's terminal operation; `error` alone: its read failed, the
+/// outcome is unknown (E4: shown, never re-sent).
+struct MotionEndRead {
+  std::optional<core::OperationStateDTO> state;
+  /// `resident` (the operation table's name): false once the Kernel retired
+  /// the operation.
+  bool resident{};
+  std::optional<core::ErrorDTO> error;
+  bool prepared_used{};
+  bool blend_committed{};
+};
+
+/// A complete Stop's status; `error` alone: its read failed (B2: the outcome
+/// is unknown, its typed error carried).
+struct StopEndRead {
+  std::optional<core::StopEventStatusDTO> status;
+  std::optional<core::ErrorDTO> error;
+};
+
+/// A targeted control's end (production_ports.py 4446-4473).
+struct ControlEndRead {
+  link::ControlOutcome outcome{link::ControlOutcome::unknown};
+  std::optional<bool> resident;
+  std::optional<core::ErrorDTO> error;
+};
+
+/// O16: a servo gripper's grasp check of one Close.
+struct ServoGraspCheck {
+  std::string program_binding_id;
+  std::string component_id;
+  std::string command_target_id;
+};
+
+/// `open_run`'s capture as registered.
+struct OpenRunRead {
+  std::uint64_t claim_generation{};
+  /// The run's starting scope (F3's value, OD-429), read after the
+  /// registration that created its node holds.
+  engine_facts::RunScopeRead scope;
+  /// The captured Program's nodes (the facts publisher's F3 edge bound).
+  std::uint32_t nodes{};
+  /// Bytes of named-selection membership per queued L1 Stop acceptance.
+  std::size_t selection_mask_bytes{};
+};
+
+struct SelectionAnswerResources;
+
+/// Snapshots the accepted Stop for the ordered writer. The sink copies the
+/// borrowed mask before returning from the enqueue.
+[[nodiscard]] engine_link::SelectionAnswer MakeSelectionAnswer(
+    std::uint64_t request_id, const core::ProgramSelectionSnapshot &selection,
+    const SelectionAnswerResources &resources);
+
+/// OD-651: one arm confirm item as the host checks it when it sends B: its
+/// I/O condition (the wire's source and condition), its node, and for a
+/// reading the value B was prepared with (the commit result's evidence).
+struct BlendConfirmItem {
+  NodeKey node;
+  std::optional<core::IoConditionValueDTO> reading;
+};
+struct BlendConfirmItems {
+  std::vector<core::IoConfirmItemDTO> conditions;
+  std::vector<BlendConfirmItem> items;
+};
+/// OD-651: the arm's `confirm[]` as I/O conditions, in its order, or the
+/// typed refusal of an item no condition expresses (a non-level I/O
+/// condition, an operand the key's comparison cannot take, a reading that
+/// is no scalar). Allocates: at the arm only.
+[[nodiscard]] std::variant<BlendConfirmItems, core::ErrorDTO> BlendConfirmItemsOf(const link::ArmMembers &members);
+
+/// OD-651: an arm's confirm items bound on the I/O service (BindConfirm).
+struct ConfirmBinding {
+  std::shared_ptr<core::IIoSignalService> service;
+  std::shared_ptr<core::IoConfirmBinding> binding;
+};
+
+/// OD-651: B's motion effects behind its dispatch token: the one read of its
+/// confirm items at B's send (ConfirmAtSend, called by the dispatch port
+/// before TryAdmit, outside its leaf), and what the host reports of it after
+/// the token's decision (the missed node; the evidence of a commit).
+class BlendConfirmEffects final : public core::IExecutionMotionEffects {
+ public:
+  BlendConfirmEffects(ConfirmBinding bound, std::vector<BlendConfirmItem> items);
+  /// Bounded: the I/O layer's one lock, no allocation, logging or wait.
+  [[nodiscard]] bool ConfirmAtSend() noexcept override;
+  /// After the token's decision: the node of the first item that missed;
+  /// null when the read passed or never ran.
+  [[nodiscard]] const NodeKey *MissedNode() const noexcept;
+  [[nodiscard]] const std::vector<BlendConfirmItem> &items() const noexcept { return items_; }
+  /// After a commit: item `index`'s evidence of the read that passed.
+  [[nodiscard]] core::IoConfirmEvidenceDTO Evidence(std::size_t index) const noexcept;
+
+ private:
+  ConfirmBinding bound_;
+  std::vector<BlendConfirmItem> items_;
+  std::atomic<std::size_t> missed_{core::kIoConfirmPassed};
+};
+
+/// What an ended motion's pool step adds to its result (FinishOnPool).
+struct MotionFinish {
+  /// OD-651: A's commit result: what each confirm item read when B was sent
+  /// (`confirmed`); null without confirm items.
+  std::shared_ptr<const BlendConfirmEffects> confirmed;
+  /// D27: the stop pose was read (with its TCP pose, if any); unread or
+  /// failed: no stop pose.
+  bool pose_read{false};
+  std::optional<core::Pose3DTO> tcp_pose;
+  /// O16: the grasp evidence of a succeeded Close.
+  std::optional<bool> grasp_confirmed;
+  /// The pool refused the step: the outcome is unknown.
+  bool unposted{false};
+};
+
+// ---------------------------------------------------------------------------
 // The host port the tables call. Implemented by the surface; tests use a
-// fake. Never throws; every failure is a typed refusal.
+// fake. Never throws; every failure is a typed refusal (an ErrorDTO).
+
+struct PerceptionElement;
+class PerceptionScene;
+/// A host without a scene owner for perception: every call refused
+/// `program_runtime_owner_unavailable` (execution_host_perception.cpp).
+[[nodiscard]] PerceptionScene &NoPerceptionScene() noexcept;
+
+using PerceptionAccess = std::variant<std::shared_ptr<PerceptionElement>, core::ErrorDTO>;
 
 class EngineHost {
  public:
   virtual ~EngineHost() = default;
-  /// Today's command `command` with `members`, on `lane` (see Lane).
-  virtual Answer Run(std::string_view command, const CanonicalValue::Object &members, Lane lane,
-                     std::stop_token stop) noexcept = 0;
-  /// A motion's `result` value once its operation is terminal; nullopt while
-  /// it runs. Memory only.
-  virtual std::optional<CanonicalValue::Object> MotionEnd(std::uint64_t operation_id) noexcept = 0;
+  /// Only devices captured when this run opened. No new composition lookup.
+  virtual std::shared_ptr<IDataExchange> ExchangeDevice(std::uint64_t, std::string_view) { return {}; }
+  /// Today's command `type` with its typed body table `body`, on `lane` (see
+  /// Lane): the host's typed decode and handler. The value is written into
+  /// `builder` (the caller's encoder's builder).
+  virtual ReplyOutcome Run(link::Command type, const void *body, Lane lane, Builder &builder,
+                           std::stop_token stop) noexcept = 0;
+  /// Prepare without admitting or dispatching a motion. The boolean tells
+  /// whether the prepared result also contains a qualified joined path.
+  virtual std::variant<core::PreparedJoinResult, core::ErrorDTO> PrepareTarget(
+      std::uint64_t program_run_id, std::uint64_t prepare_request_id,
+      const link::PrepareMembers &members, std::optional<std::uint64_t> predecessor_operation,
+      std::stop_token stop) noexcept;
+  virtual std::optional<core::ErrorDTO> DiscardTargetPreparation(
+      std::uint64_t program_run_id, std::uint64_t prepare_request_id,
+      std::string_view component_id, std::string_view command_target_id) noexcept;
+  virtual ReplyOutcome SubmitTarget(std::uint64_t program_run_id, const link::SubmitCommand &submit,
+                                    std::optional<std::uint64_t> preparation_id, Lane lane, Builder &builder,
+                                    std::stop_token stop) noexcept;
+  /// Memory-only read of the owner's invalidation evidence, also after
+  /// invalidation and until this preparation is released.
+  virtual std::optional<link::PreparationDiscardReason> ReadPreparationDiscard(
+      std::uint64_t, std::uint64_t, std::string_view, std::string_view) noexcept {
+    return std::nullopt;
+  }
+  /// An arm admits B but publishes no B operation progress until A's
+  /// commit result. The returned payload is the usual SubmitReply receipt.
+  virtual ReplyOutcome ArmTarget(std::uint64_t run, std::uint64_t arm_request_id,
+                                 std::uint64_t predecessor_operation, const link::ArmMembers &members,
+                                 std::shared_ptr<core::ExecutionDispatchToken> dispatch, Builder &builder,
+                                 std::stop_token stop) noexcept;
+  virtual core::BlendDisposition BlendState(
+      std::uint64_t operation_id,
+      const std::shared_ptr<core::ExecutionDispatchToken> &dispatch) noexcept;
+  /// OD-651: bind an arm's confirm items on the cell's I/O service for the
+  /// run (the Kernel's BindBlendConfirm). Memory only; allocates.
+  virtual std::variant<ConfirmBinding, core::ErrorDTO> BindConfirm(
+      std::uint64_t program_run_id, std::span<const core::IoConfirmItemDTO> items) noexcept;
+  /// A motion's end once its operation is terminal; nullopt while it runs.
+  /// Memory only.
+  virtual std::optional<MotionEndRead> MotionEnd(std::uint64_t operation_id) noexcept = 0;
   /// `cancel` of a motion: the Stop of its operation at its current
-  /// revision (production_ports.py:3538-3555), with the submitted key's
-  /// Stop context, the attribution and reason. Never queued.
-  virtual Answer CancelMotion(std::uint64_t operation_id,
-                              const CanonicalValue::Object &cancel_members) noexcept = 0;
+  /// revision (production_ports.py:3538-3555), with the Stop context of
+  /// `submit_key` (MotionCancelStopKey), and `attribution` (null: internal).
+  /// Never queued.
+  virtual std::optional<core::ErrorDTO> CancelMotion(std::uint64_t operation_id,
+                                                     const core::RequestKey &submit_key,
+                                                     const link::RequestAttribution *attribution) noexcept = 0;
   /// O16: a servo gripper `submit`'s grasp check, decided from the target
   /// descriptor as today's runner does (a Close with a `required` policy);
-  /// nullopt when none applies. A pool worker (may wait for the
-  /// composition's shared lock).
-  virtual std::optional<CanonicalValue::Object> ServoGraspCheck(
-      const CanonicalValue::Object &submit_members) noexcept = 0;
-  /// The check's evidence after the Close succeeded: value {confirmed}. A
-  /// pool worker.
-  virtual Answer ReadServoGrasp(const CanonicalValue::Object &check) noexcept = 0;
-  /// D27: the stop pose of a Move until signal or Probe search from the
-  /// `stop_state` `MotionEnd` gave: the joint positions and the TCP pose by
-  /// forward kinematics in the motion's base frame. A pool worker.
-  virtual Answer StopPose(const CanonicalValue &stop_state,
-                          std::string_view component_id) noexcept = 0;
-  /// A Stop's `result` value once it is complete; nullopt before. Memory only.
-  virtual std::optional<CanonicalValue::Object> StopEnd(std::uint64_t event_id) noexcept = 0;
-  /// A targeted control's end (production_ports.py 4446-4473): nullopt while
-  /// the Kernel holds the control pending, then its outcome: `succeeded`
-  /// once the operation is retired, `failed` with `operation_reset_failed`
-  /// when it settled still resident, or `operation_control_superseded` when
-  /// another control replaced it.
-  virtual std::optional<CanonicalValue::Object> ControlEnd(std::uint64_t operation_id,
-                                                           const core::RequestKey &request_key,
-                                                           std::uint64_t revision_after_acceptance) noexcept = 0;
+  /// nullopt when none applies. A pool worker.
+  virtual std::optional<ServoGraspCheck> GraspCheckOf(const link::SubmitCommand &submit) noexcept = 0;
+  /// The check's evidence after the Close succeeded (a failed read is no
+  /// evidence). A pool worker.
+  virtual bool ReadServoGrasp(const ServoGraspCheck &check) noexcept = 0;
+  /// D27: the TCP pose of a Move until signal's or Probe search's final joint
+  /// state, by forward kinematics in the motion's base frame (nullopt when
+  /// the robot's model gives none). A pool worker.
+  virtual std::variant<std::optional<core::Pose3DTO>, core::ErrorDTO> StopTcpPose(
+      const core::ParticipantFinalStateDTO &final_state, std::string_view component_id) noexcept = 0;
+  /// A Stop's end once it is complete; nullopt before. Memory only.
+  virtual std::optional<StopEndRead> StopEnd(std::uint64_t event_id) noexcept = 0;
+  /// A targeted control's end: nullopt while the Kernel holds the control
+  /// pending, then `succeeded` once the operation is retired, `failed` with
+  /// `operation_reset_failed` when it settled still resident, or
+  /// `operation_control_superseded` when another control replaced it.
+  virtual std::optional<ControlEndRead> ControlEnd(std::uint64_t operation_id,
+                                                   const core::RequestKey &request_key,
+                                                   std::uint64_t revision_after_acceptance) noexcept = 0;
   /// A planning job (`plan_pick`, `plan_place`), planned on the calling pool
-  /// worker: `accepted` is called with the job once it is admitted, and the
-  /// return is the job's result.
-  virtual Answer PlanJob(std::string_view command, const CanonicalValue::Object &members,
-                         const std::function<void(CanonicalValue::Object)> &accepted,
-                         std::stop_token stop) noexcept = 0;
+  /// worker. Once admitted, the job is written into `builder` and `accepted`
+  /// is called with it; `accepted` restarts the builder, and the job's
+  /// result is written into it after.
+  using JobAccepted = std::function<void(flatbuffers::Offset<link::PlanningJob> job, std::string_view job_id)>;
+  virtual std::variant<flatbuffers::Offset<link::PlanningJob>, core::ErrorDTO> PlanJob(
+      link::Command type, const void *body, Builder &builder, const JobAccepted &accepted,
+      std::stop_token stop) noexcept = 0;
   /// `open_run`: the capture registered (`register_program_run_capture`), the
   /// composition by try_lock, and `capacities` sized from its table.
-  virtual Answer OpenRun(std::uint64_t program_run_id, const CanonicalValue::Object &members,
-                         engine_routing::RunCapacities &capacities) noexcept = 0;
+  virtual std::variant<OpenRunRead, core::ErrorDTO> OpenRun(std::uint64_t program_run_id,
+                                                            const link::OpenRunMembers &members,
+                                                            engine_routing::RunCapacities &capacities) noexcept = 0;
   /// OD-429: `open_run`'s answer is on the link; the run's F3 may follow it.
   virtual void RunAnswered(std::uint64_t /*program_run_id*/) noexcept {}
   /// `close_run`'s composition gate: try_lock; busy -> `apply_in_progress`.
-  virtual std::optional<LinkError> CloseRunGate() noexcept = 0;
+  virtual std::optional<core::ErrorDTO> CloseRunGate() noexcept = 0;
   /// Reset the exact run's resident terminal operations on its line and wait
   /// for the Kernel to retire them. No host lock is held across the wait.
-  virtual std::optional<LinkError> RetireRunOperations(std::uint64_t program_run_id,
-                                                       std::stop_token stop) noexcept = 0;
-  /// `watch_value` on `interrupt_state.<rule>`: value {watch_id}.
-  virtual Answer RegisterRuleWatch(std::uint64_t program_run_id, std::string_view rule_id,
-                                   std::string_view expected_state, bool not_equal,
-                                   bool edge) noexcept = 0;
+  virtual std::optional<core::ErrorDTO> RetireRunOperations(std::uint64_t program_run_id,
+                                                            std::stop_token stop) noexcept = 0;
+  /// Program Reset's release of the ended manual operations, on the run
+  /// element's line: Reset under `context` (the Program Reset's) and waited
+  /// for as RetireRunOperations does. None resident: returns at once.
+  virtual std::optional<core::ErrorDTO> ReleaseManualOperations(const core::PublicRequestContextDTO &context,
+                                                                std::stop_token stop) noexcept = 0;
+  /// `watch_value` on `interrupt_state.<rule>`: the watch id.
+  virtual std::variant<std::uint64_t, core::ErrorDTO> RegisterRuleWatch(
+      std::uint64_t program_run_id, std::string_view rule_id, core::IoGlobalRuleState expected,
+      bool not_equal, bool edge) noexcept = 0;
   virtual void ReleaseRuleWatch(std::uint64_t watch_id) noexcept = 0;
   virtual void ReleaseRunRuleWatches(std::uint64_t program_run_id) noexcept = 0;
   /// The F1 readers (S1.6): memory only.
   virtual engine_facts::WatchRead RuleWatchReader(std::uint64_t watch_id) = 0;
-  virtual engine_facts::WatchRead IoWatchReader(const CanonicalValue &registration) = 0;
-  /// O20: the probe of a run's value-publication source, for the frame
-  /// (`members`) it refused `bb_source_not_ready`. Memory only.
+  virtual engine_facts::WatchRead IoWatchReader(const link::IoWatchRegistration &registration) = 0;
+  /// O20: the probe of a run's value-publication source, for the frame it
+  /// refused `bb_source_not_ready`. Memory only.
   virtual engine_facts::ReadyProbe ValueSourceProbe(std::uint64_t program_run_id,
-                                                    const CanonicalValue::Object &members) = 0;
+                                                    const link::PublishProgramBbkeysCommand &frame) = 0;
   /// The pneumatic route of `gripper_command`'s target in the run's capture.
-  virtual std::variant<PneumaticPlan, LinkError> ResolvePneumatic(
-      std::uint64_t program_run_id, const CanonicalValue::Object &members) noexcept = 0;
+  virtual std::variant<PneumaticPlan, core::ErrorDTO> ResolvePneumatic(
+      std::uint64_t program_run_id, const link::GripperCommandMembers &members) noexcept = 0;
   /// The admission of the plan's valve writes before `accepted`, as
   /// `set_io_output` admits a Program write (`admit_output_write`): the cell
   /// latch (`cell_latched`) and an `everything` rule's hold (`rule_holds`).
   /// Effect-free, memory only.
-  virtual std::optional<LinkError> AdmitValves(const PneumaticPlan &plan) noexcept = 0;
+  virtual std::optional<core::ErrorDTO> AdmitValves(const PneumaticPlan &plan) noexcept = 0;
   /// The Kernel no longer runs `node` of the run: a Stop, Stop all, Halt or
   /// rule hold covering it holds it (its scope read, §5.2 row 3). Memory only.
-  virtual bool NodeHeld(std::uint64_t program_run_id,
-                        const engine_link::NodeAddress &node) noexcept = 0;
-  /// One valve write, run on the valve's device line: value {outcome, error}.
-  virtual Answer WriteValve(std::uint64_t program_run_id, const engine_link::NodeAddress &node,
-                            const PneumaticValve &valve) noexcept = 0;
+  virtual bool NodeHeld(std::uint64_t program_run_id, const NodeKey &node) noexcept = 0;
+  /// One valve write, run on the valve's device line: its outcome.
+  virtual std::variant<link::ActionOutcome, core::ErrorDTO> WriteValve(
+      std::uint64_t program_run_id, const NodeKey &node, const PneumaticValve &valve) noexcept = 0;
   /// Waits until `input` reads its expected value (a level watch at the
-  /// source), or `cancel`: value {met}.
-  virtual Answer AwaitInput(std::uint64_t program_run_id, const engine_link::NodeAddress &node,
-                            const PneumaticInput &input, std::stop_token cancel) noexcept = 0;
-  /// The grasp evidence read: value {value}.
-  virtual Answer ReadInput(std::uint64_t program_run_id, const engine_link::NodeAddress &node,
-                           const PneumaticInput &input) noexcept = 0;
+  /// source), `deadline` (none: no time limit) or `cancel`: whether it was met.
+  virtual std::variant<bool, core::ErrorDTO> AwaitInput(
+      std::uint64_t program_run_id, const NodeKey &node, const PneumaticInput &input,
+      std::optional<std::chrono::steady_clock::time_point> deadline, std::stop_token cancel) noexcept = 0;
+  /// The input read once, as the runner's io.check_input does: its level
+  /// (only a fresh boolean reads; anything else is `io_input_unavailable`).
+  virtual std::variant<bool, core::ErrorDTO> ReadInput(std::uint64_t program_run_id, const NodeKey &node,
+                                                       const PneumaticInput &input) noexcept = 0;
   /// The logical position: today's logical gripper command (a Kernel
-  /// operation), submitted and waited for; value {operation_id, outcome,
-  /// operation (its end's state, revision and participants), terminal_error?}.
-  virtual Answer RecordLogicalPosition(const CanonicalValue::Object &logical_operation,
-                                       std::stop_token cancel) noexcept = 0;
+  /// operation), submitted and waited for.
+  virtual std::variant<LogicalPositionEnd, core::ErrorDTO> RecordLogicalPosition(
+      const link::SubmitCommand &logical_operation, std::stop_token cancel) noexcept = 0;
   /// The Program's dwell (D22): false when `cancel` ended it first.
   virtual bool Dwell(std::chrono::nanoseconds dwell, std::stop_token cancel) noexcept = 0;
-  /// One simulator request (`simulation_*`) through the host's simulator
-  /// interface; value: today's reply.
-  virtual Answer Simulate(std::string_view command, const CanonicalValue::Object &members,
-                          std::stop_token cancel) noexcept = 0;
+  /// One simulator request (a `simulator_simulation_*` row, its typed body)
+  /// through the host's simulator interface.
+  virtual std::variant<SimulationEnd, core::ErrorDTO> Simulate(link::L1Request row, const void *body,
+                                                               std::stop_token cancel) noexcept = 0;
+  /// The perception element of `component_id` (contract §5.11): the
+  /// component's request path and part list, made with its adapter; null
+  /// when the Scenario has no such perception component. The composition
+  /// lock only to take it, never across a call.
+  virtual PerceptionAccess Perception(const std::string & /*component_id*/, bool /*at_once*/) noexcept {
+    return std::shared_ptr<PerceptionElement>{};
+  }
+  /// The scene owner's side of the perception elements (the observed-set
+  /// commit and the observation number's read).
+  virtual PerceptionScene &PerceptionSceneOwner() noexcept { return NoPerceptionScene(); }
+  /// `close_run` (OD-465 (3)): every perception element releases the run's
+  /// claims. Memory only.
+  virtual void ClosePerceptionRun() noexcept {}
 };
 
-/// Read the captured signal once, as the runner's io.check_input does.
-[[nodiscard]] Answer ReadPneumaticInput(EngineHost &host, const std::string &program_binding_id,
-                                       const CanonicalValue &signal);
-
-/// The facts publisher's bindings (S1.6), memory hand-offs.
+/// The facts publisher's and the link's bindings (S1.6, R4), memory hand-offs.
 struct FactHooks {
   std::function<void(std::uint64_t request_id, std::uint64_t operation_id)> bind_operation;
   std::function<void(std::uint64_t request_id, engine_facts::WatchRead read)> bind_watch;
   std::function<void(std::uint64_t request_id, std::string job_id)> bind_planning_job;
   std::function<void(std::uint64_t program_run_id, engine_facts::ReadyProbe probe)>
       note_value_source_pending;
+  /// `open_run`, before its answer: the run's subjects (EngineFactPublisher::OpenRun).
+  std::function<void(std::uint64_t program_run_id, std::uint32_t nodes)> open_run;
   std::function<void(std::uint64_t program_run_id)> close_run;
+  /// R4: the link's frame slots of an open run's routes
+  /// (engine_facts::RunFrameSlots of its `route_capacity`): added before
+  /// `open_run`'s answer is sent (EngineLinkReceiver::AddFrameSlots),
+  /// released after `close_run`'s result
+  /// is handed over (EngineFactPublisher::ReleaseFrameSlots: removed once that
+  /// result is on the link).
+  std::function<void(std::size_t frames)> add_frame_slots;
+  std::function<void(std::size_t frames)> remove_frame_slots;
+  /// OD-470 (bg) 111 `run_current_facts`: served by the facts publisher
+  /// (EngineFactPublisher::CurrentFacts), which answers `reply`.
+  std::function<void(RoutedRequest request, Reply reply)> current_facts;
+  std::function<void(std::uint64_t request_id, link::PreparationDiscardReason reason)>
+      preparation_discarded;
+  std::function<void(std::uint64_t request_id, link::P2BlendStatus status,
+                     std::optional<link::P2BlendReasonT> reason)> blend_status;
+  /// F13; `error_reason` (OD-652): the original typed refusal behind `reason`.
+  std::function<void(std::uint64_t request_id, link::P2BlendReasonCode reason,
+                     std::string node_instance_id, std::optional<link::ErrorReason> error_reason)>
+      blend_not_possible;
 };
 
 class EngineElements final {
@@ -302,9 +532,28 @@ class EngineElements final {
   void Start();
   void Stop() noexcept;
   /// One pass on the calling thread (tests): ends every opened motion, Stop
-  /// and planning job that ended, and cancels every pneumatic command whose
-  /// node a Stop holds. True when one ended.
+  /// and control that ended, and cancels every pneumatic command whose node
+  /// a Stop holds. True when one ended.
   bool Pump();
+
+  // OD-541, Engine cross-link: an engine Stop arrives on the engine's urgent
+  // link with the L1 route it reserved; its one terminal result goes on L1
+  // under that route, from the completion scan, as before. Called on the
+  // `mf_urgent_links` thread; memory only under `mutex_`.
+
+  /// Keeps `l1_request_id` as a Stop of the open run `program_run_id`, to be
+  /// answered on L1 as `row`'s. False: the run is not open here, or the
+  /// route is already kept. Before the Stop is submitted.
+  [[nodiscard]] bool ReserveUrgentStop(std::uint64_t l1_request_id, std::uint64_t program_run_id,
+                                       link::L1Request row);
+  /// Binds the accepted Stop's event to its kept route and wakes the
+  /// completion scan. A Program selection's acceptance is queued first on
+  /// L1, from its captured selection snapshot (OD-594).
+  void BindUrgentStop(std::uint64_t l1_request_id, std::uint64_t event_id,
+                      const core::ProgramSelectionSnapshot *selection);
+  /// A refused or unknown acceptance: the kept route is released, unanswered
+  /// on L1 (the engine settles it from the urgent reply).
+  void ReleaseUrgentStop(std::uint64_t l1_request_id) noexcept;
 
   /// The handlers (public for tests driving them without a router).
   void AtOnce(RoutedRequest request, Reply reply);
@@ -312,12 +561,55 @@ class EngineElements final {
   void OnPool(RoutedRequest request, Reply reply, std::stop_token stop);
 
  private:
-  enum class OpenedKind : std::uint8_t { kOperation, kStop, kControl, kIoWatch, kRuleWatch, kJob, kLine };
+  enum class OpenedKind : std::uint8_t { kOperation, kBlend, kStop, kControl, kIoWatch, kRuleWatch, kJob, kLine, kExchange };
+  /// An I/O watch's registration, kept as its own small buffer (its
+  /// release names it again).
+  struct Registration {
+    std::string catalog_generation;
+    std::string registration_id;
+    flatbuffers::DetachedBuffer bytes;
+    [[nodiscard]] const link::IoWatchRegistration &table() const;
+  };
+  /// A started input script's END (the START's occurrence).
+  struct MockEnd {
+    std::optional<std::uint64_t> program_run_id;
+    link::MockIoNodeEndSchema schema_version{};
+    std::string program_binding_id;
+    std::uint64_t claim_generation{};
+    std::uint64_t script_run_id{};
+    std::string node_instance_id;
+    std::uint64_t node_attempt_id{};
+    std::string node_start_index;
+  };
+  /// Single producer (family completion), single consumer (Pump). No
+  /// callback holds a request, router, composition or EngineElements pointer.
+  struct ExchangeEnd {
+    std::vector<std::uint8_t> result;
+    std::optional<core::ErrorDTO> error;
+    std::atomic<bool> ready{false};
+  };
+  struct PreparationScope;
   struct Opened {
+    std::shared_ptr<ExchangeEnd> exchange;
+    bool run_closed{};
     OpenedKind kind{OpenedKind::kOperation};
     std::optional<std::uint64_t> program_run_id;
+    /// The request's own row: its answer arms.
+    link::L1Request row{link::L1Request::NONE};
     /// Operation id, Stop event id, or rule watch id.
     std::uint64_t id{};
+    /// Before dispatch B keeps a reference to A's ordinary request. A's
+    /// terminal route is held until the Kernel decides this arm.
+    std::optional<std::uint64_t> predecessor_request;
+    /// The outgoing blend belongs to this predecessor's node.
+    std::string blend_source_node;
+    /// The standalone preparation may survive rejection of the joined goal.
+    std::shared_ptr<const PreparationScope> blend_preparation;
+    std::optional<std::uint64_t> successor_request;
+    std::shared_ptr<core::ExecutionDispatchToken> dispatch;
+    /// OD-651: a blend arm's confirm items (the token's motion effects).
+    std::shared_ptr<BlendConfirmEffects> confirm;
+    bool stop_when_admitted{};
     /// The original submit key for the motion's addressed Stop; a targeted
     /// control's own key.
     std::optional<core::RequestKey> submit_key;
@@ -328,70 +620,108 @@ class EngineElements final {
     /// A planning job's id.
     std::string job_id;
     /// An I/O watch's registration.
-    CanonicalValue registration;
+    std::shared_ptr<const Registration> registration;
     /// The kept reply; empty for a line request (its worker answers).
     std::optional<Reply> reply;
     /// A line request's cancel.
-    std::stop_source cancel;
+    std::stop_source cancel{std::nostopstate};
     /// A pneumatic command's node: a Stop that holds it ends the command as
     /// its cancel does (`Pump`, contract §5.2 row 3). An I/O watch's node:
     /// its script is kept by that attempt (ReleaseIoWatch).
-    std::optional<engine_link::NodeAddress> node;
+    std::optional<NodeKey> node;
     /// O16: a servo gripper's grasp check, read after a successful Close on
     /// the gripper's pool line, and that element.
-    std::optional<CanonicalValue::Object> grasp_check;
+    std::optional<ServoGraspCheck> grasp_check;
     std::string component_id;
     std::string command_target_id;
   };
+  // The uncounted reply can be recreated from the route IDs on demand.
+  struct UrgentStopRoute {
+    std::uint64_t program_run_id{};
+    std::uint64_t event_id{};
+    link::L1Request row{link::L1Request::NONE};
+    std::shared_ptr<const SelectionAnswerResources> selection;
+  };
+  using UrgentStopRoutes = std::map<std::uint64_t, UrgentStopRoute>;
+  struct RunRouteSlots {
+    std::size_t frames{};
+    std::size_t stop_capacity{};
+    std::shared_ptr<const SelectionAnswerResources> selection;
+    /// Same node type as the active map. Free nodes all have the same key.
+    std::multimap<std::uint64_t, UrgentStopRoute> free_stops;
+  };
+  /// Recovers a Stop's map node while its run still owns storage (mutex held).
+  void RecycleUrgentStopLocked(UrgentStopRoutes::node_type node) noexcept;
   /// The steps of an ended motion that read beyond memory, on its robot's or
   /// gripper's pool line (never on the ends thread), then its one result:
   /// D27's stop pose, O16's grasp evidence of a succeeded Close.
-  /// A targeted robot control (`reset`): accepted at the Kernel's
-  /// acceptance, its one result at the control's end (OD-214).
-  void ControlRequest(const CatalogRow &row, RoutedRequest request, Reply reply);
-  void FinishOnPool(Opened opened, CanonicalValue::Object end);
+  void FinishOnPool(Opened opened, MotionEndRead end);
 
-  void Serve(const CatalogRow &row, RoutedRequest request, Reply reply, std::stop_token stop);
-  void ServeToday(const CatalogRow &row, RoutedRequest request, Reply reply, std::stop_token stop);
-  void Submit(const CatalogRow &row, RoutedRequest request, Reply reply, std::stop_token stop);
-  void StopRequest(const CatalogRow &row, RoutedRequest request, Reply reply);
-  void PlanJob(RoutedRequest request, Reply reply, std::stop_token stop);
-  void Cancel(RoutedRequest request, Reply reply);
-  void OpenRun(RoutedRequest request, Reply reply);
-  void CloseRun(RoutedRequest request, Reply reply, std::stop_token stop);
-  void RegisterIoWatch(RoutedRequest request, Reply reply);
-  void ReleaseIoWatch(RoutedRequest request, Reply reply);
-  void WatchValue(RoutedRequest request, Reply reply);
-  void PublishValues(const CatalogRow &row, RoutedRequest request, Reply reply);
-  void GripperCommand(RoutedRequest request, Reply reply, std::stop_token line_stop);
-  void Simulate(RoutedRequest request, Reply reply, std::stop_token line_stop);
+  void Serve(RoutedRequest request, Reply reply, std::stop_token stop);
+  /// Today's command `type` with `body` (the request's, or one the element
+  /// built), its value the row's result.
+  void ServeToday(const RoutedRequest &request, Reply reply, link::Command type, const void *body,
+                  std::stop_token stop);
+  void TargetControl(const RoutedRequest &request, Reply reply, std::stop_token stop);
+  void PrepareTarget(const RoutedRequest &request, Reply reply, std::stop_token stop);
+  void DiscardTargetPreparation(const RoutedRequest &request, Reply reply);
+  void Arm(RoutedRequest request, Reply reply, std::stop_token stop);
+  void AdmitArm(const RoutedRequest &request, Reply reply, std::uint64_t predecessor,
+                std::shared_ptr<core::ExecutionDispatchToken> dispatch, bool joined,
+                std::stop_token stop);
+  void ReleaseArm(std::uint64_t id, std::uint64_t source);
+  void Disarm(const RoutedRequest &request, Reply reply);
+  bool FinishBlend(std::uint64_t request_id);
+  void Submit(const RoutedRequest &request, Reply reply, std::stop_token stop);
+  void StopRequest(const RoutedRequest &request, Reply reply, link::Command type, const void *body);
+  /// A targeted Reset: accepted at the Kernel's acceptance, its one result
+  /// at the control's end (OD-214).
+  void ControlRequest(const RoutedRequest &request, Reply reply, link::Command type, const void *body);
+  void PlanJob(const RoutedRequest &request, Reply reply, std::stop_token stop);
+  void Cancel(const RoutedRequest &request, Reply reply);
+  void OpenRun(const RoutedRequest &request, Reply reply);
+  void CloseRun(const RoutedRequest &request, Reply reply, std::stop_token stop);
+  void ReleaseManualOperations(const RoutedRequest &request, Reply reply, std::stop_token stop);
+  void RegisterIoWatch(const RoutedRequest &request, Reply reply);
+  void ReleaseIoWatch(const RoutedRequest &request, Reply reply);
+  void WatchValue(const RoutedRequest &request, Reply reply);
+  void PublishValues(const RoutedRequest &request, Reply reply);
+  void GripperCommand(const RoutedRequest &request, Reply reply, std::stop_token line_stop);
+  void Exchange(const RoutedRequest &request, Reply reply);
+  void FinishExchange(Opened opened);
+  void Perceive(const RoutedRequest &request, Reply reply, std::stop_token stop);
+  void Simulate(const RoutedRequest &request, Reply reply, std::stop_token line_stop);
+  /// The ended motion's one result (SubmitResult).
+  bool AnswerMotionEnd(Reply &reply, link::L1Request row, const MotionEndRead &end, const MotionFinish &finish);
 
   /// Keeps `opened` under `request_id` (memory only under the lock).
   void Keep(std::uint64_t request_id, Opened opened);
   /// Stops the motion `request_id` once it is admitted, if a cancel met it
   /// still in admission (E4, contract §5.1 row 14). False: no such motion kept.
-  bool CancelAdmitted(std::uint64_t request_id, const CanonicalValue *attribution);
+  bool CancelAdmitted(std::uint64_t request_id, const link::RequestAttribution *attribution,
+                      std::optional<core::ErrorDTO> *refusal = nullptr);
   /// Takes `request_id` out, if kept.
-  [[nodiscard]] std::optional<Opened> Take(std::uint64_t request_id);
+  [[nodiscard]] std::optional<Opened> Take(std::uint64_t request_id, bool allow_armed_predecessor = true);
   /// The request id of the I/O watch kept with `registration`.
-  [[nodiscard]] std::optional<std::uint64_t> FindIoWatch(const CanonicalValue &registration);
+  [[nodiscard]] std::optional<std::uint64_t> FindIoWatch(const link::IoWatchRegistration &registration);
   /// The watch's own result at its release or cancel (R7: a met watch's
   /// match is its result).
-  void EndWatch(Opened opened, std::string_view released_by);
-  /// O4 (contract §3.1 `io.*`, interrupt motions on the Mock lane): the
-  /// input script riding with a node request is started as today's
-  /// `start_mock_io_node_simulation` before the request, and ended
-  /// (`end_mock_io_node_simulation`, the start's occurrence) once the request
-  /// has its result. A refused start is the request's refusal
-  /// `mock_simulation_refused` with the start's reason. An acknowledged
-  /// start's answer (its applied and inactive rows, `started_at_ns`) rides
-  /// as `mock_simulation` on the request's first answer frame: the run's
-  /// History record of it (spec 260).
-  [[nodiscard]] std::optional<LinkError> StartMock(std::uint64_t request_id,
-                                                   std::optional<std::uint64_t> program_run_id,
-                                                   const CanonicalValue &script, Reply &reply);
+  void EndWatch(Opened opened, link::WatchReleasedBy released_by);
+  /// O4 (contract §3.1 `io.*`): the input script riding with a watch
+  /// registration is started as today's `start_mock_io_node_simulation`
+  /// before the registration, and ended (`end_mock_io_node_simulation`, the
+  /// start's occurrence) once the request has its result. A refused start
+  /// is the request's refusal `mock_simulation_refused` with the start's
+  /// code and message. An acknowledged start's answer (its applied and
+  /// inactive rows, `started_at_ns`) is the accepted answer's typed
+  /// `mock_simulation` (written into `builder`): the run's History record of
+  /// it (spec 260).
+  [[nodiscard]] std::variant<flatbuffers::Offset<link::StartMockIoNodeSimulationReply>, core::ErrorDTO>
+  StartMock(std::uint64_t request_id, std::optional<std::uint64_t> program_run_id,
+            const link::MockIoNodeStart &script, Builder &builder);
   void EndMock(std::uint64_t request_id);
   void EndRunMocks(std::uint64_t program_run_id);
+  void SendEndMock(const MockEnd &end);
   void Run(std::stop_token stop);
 
   EngineHost &host_;
@@ -399,16 +729,30 @@ class EngineElements final {
   core::ExecutionEventChangeSignal &signal_;
   engine_routing::EngineRequestRouter *router_{};
 
-  std::mutex mutex_;  // guards opened_ and mock_ends_ only
+  std::mutex mutex_;
+  struct PreparationScope {
+    engine_routing::ElementKey target;
+  };
+  struct ReadyPreparation {
+    std::uint64_t run{};
+    std::uint64_t request{};
+    std::shared_ptr<const PreparationScope> scope;
+    bool watch_discard{};
+    bool joined{};
+  };
+  std::map<engine_routing::ElementKey, ReadyPreparation> preparations_;
   std::map<std::uint64_t, Opened> opened_;
-  /// The END of each started input script, by its node request, with its run.
-  std::map<std::uint64_t, std::pair<std::optional<std::uint64_t>, CanonicalValue::Object>> mock_ends_;
+  UrgentStopRoutes urgent_stops_;
+  /// Pool pins from closed or replaced runs, released by the ends thread.
+  std::multimap<std::uint64_t, UrgentStopRoute> retired_urgent_stops_;
+  /// The END of each started input script, by its node request.
+  std::map<std::uint64_t, MockEnd> mock_ends_;
   /// A script kept across a watch registered again after a Halt (the
   /// release names `keep_mock_simulation`), by the released watch's (run,
   /// node, attempt), until that attempt's next registration adopts it.
-  std::map<std::tuple<std::uint64_t, std::string, std::uint64_t>,
-           std::pair<std::optional<std::uint64_t>, CanonicalValue::Object>>
-      mock_kept_;
+  std::map<std::tuple<std::uint64_t, std::string, std::uint64_t>, MockEnd> mock_kept_;
+  /// R4: the frame slots and Stop route storage reserved at run open.
+  std::map<std::uint64_t, RunRouteSlots> route_slots_;
 
   std::jthread thread_;
 };

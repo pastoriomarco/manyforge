@@ -12,8 +12,10 @@ name or describe its parts:
 - `deployment.yaml`: `deployment_artifact_id`, `name`, `description`.
 
 It also renames the retired Program profile in `program_profile`:
-`composable-cell-v1` becomes `manyforge-cell-v1`, and removes the lane labels:
-the Program's `compatibility.lanes` and the Deployment's `compatibility.lane`.
+`composable-cell-v1` becomes `manyforge-cell-v1`, and removes the
+hand-authored `compatibility` member of the Program and of the Deployment
+(with the lane labels it once held): what a Program needs is checked against
+the cell itself.
 
 A Scenario folder is rewritten in place the way Save writes it: its members
 and `scenario.yaml` with the member digests and the checked-content digest

@@ -8,6 +8,7 @@ import pytest
 from sensor_msgs.msg import PointCloud2, PointField
 
 from manyforge_ros_bringup.pointcloud_observer_bridge import (
+    occupancy_voxel_centres,
     pointcloud2_samples,
 )
 
@@ -111,6 +112,20 @@ def test_bridge_source_keeps_qos_demand_and_worker_bounds_explicit() -> None:
         assert absent not in text
 
 
+def test_demand_is_read_per_kind_and_the_rate_only_lengthens_the_period() -> None:
+    pytest.importorskip("rclpy")
+    from manyforge_ros_bringup.pointcloud_observer_bridge import demand_from_status
+
+    status = {"points_demand_active": True, "voxels_demand_active": False, "points_rate_hz": 5.0}
+    assert demand_from_status(status, voxels=False, minimum_period_s=0.1) == (True, 0.2)
+    # The component's own minimum period stays the floor.
+    assert demand_from_status(status, voxels=False, minimum_period_s=0.5) == (True, 0.5)
+    assert demand_from_status(status, voxels=True, minimum_period_s=0.0) == (False, 0.0)
+    unpaced = {"points_demand_active": False, "voxels_demand_active": True, "points_rate_hz": None}
+    assert demand_from_status(unpaced, voxels=False, minimum_period_s=0.1) == (False, 0.1)
+    assert demand_from_status(unpaced, voxels=True, minimum_period_s=0.0) == (True, 0.0)
+
+
 def test_launch_runs_the_bridge_with_the_component_settings() -> None:
     pytest.importorskip("launch_ros")
     spec = importlib.util.spec_from_file_location(
@@ -130,8 +145,84 @@ def test_launch_runs_the_bridge_with_the_component_settings() -> None:
         "cell_id": "cell",
         "max_points": 5000,
         "minimum_period_s": 0.2,
+        "mode": "cloud",
+        "resolution_m": 0.0,
+        "switch_node": "",
+        "switch_parameter": "",
     }]
+    switched = module.node_kwargs(
+        "/manyforge/cloud", "/camera/points", "world", "cell", "5000", "0.2",
+        switch_node="/camera/driver", switch_parameter="pointcloud.enable",
+    )
+    assert switched["parameters"][0]["switch_node"] == "/camera/driver"
+    assert switched["parameters"][0]["switch_parameter"] == "pointcloud.enable"
+    voxels = module.node_kwargs(
+        "/manyforge/map", "/manyforge/map/occupancy_voxels", "cell_frame", "cell",
+        "200000", "0.0", "voxels", "0.05",
+    )
+    assert voxels["parameters"][0]["mode"] == "voxels"
+    assert voxels["parameters"][0]["resolution_m"] == 0.05
     with pytest.raises(ValueError, match="topic"):
         module.node_kwargs("/ns", "camera/points", "world", "cell", "1", "0.1")
     with pytest.raises(ValueError, match="source_frame_id"):
         module.node_kwargs("/ns", "/camera/points", "", "cell", "1", "0.1")
+
+
+def _leaves(records: list[tuple[float, float, float, float]], *, frame_id: str = "cell") -> PointCloud2:
+    message = PointCloud2()
+    message.header.frame_id = frame_id
+    message.height = 1
+    message.width = len(records)
+    message.fields = [
+        _field("x", 0, PointField.FLOAT32),
+        _field("y", 4, PointField.FLOAT32),
+        _field("z", 8, PointField.FLOAT32),
+        _field("size", 12, PointField.FLOAT32),
+    ]
+    message.is_bigendian = False
+    message.point_step = 16
+    message.row_step = 16 * len(records)
+    message.data = b"".join(struct.pack("<ffff", *record) for record in records)
+    message.is_dense = True
+    return message
+
+
+def test_occupancy_leaves_expand_to_resolution_voxels() -> None:
+    centres = occupancy_voxel_centres(
+        _leaves([(0.25, 0.25, 0.25, 0.5), (1.125, 0.125, 0.125, 0.25)]),
+        expected_frame_id="cell",
+        resolution_m=0.25,
+        max_voxels=100,
+    )
+    assert len(centres) == 9
+    assert centres[0] == (0.125, 0.125, 0.125)
+    assert centres[7] == (0.375, 0.375, 0.375)
+    assert centres[8] == (1.125, 0.125, 0.125)
+    # The empty map is an empty message.
+    assert occupancy_voxel_centres(
+        _leaves([]), expected_frame_id="cell", resolution_m=0.25, max_voxels=1
+    ) == []
+
+
+def test_occupancy_leaves_are_refused_never_truncated() -> None:
+    with pytest.raises(ValueError, match="more than"):
+        occupancy_voxel_centres(
+            _leaves([(0.25, 0.25, 0.25, 0.5)]),
+            expected_frame_id="cell",
+            resolution_m=0.25,
+            max_voxels=7,
+        )
+    with pytest.raises(ValueError, match="resolution cube"):
+        occupancy_voxel_centres(
+            _leaves([(0.0, 0.0, 0.0, 0.75)]),
+            expected_frame_id="cell",
+            resolution_m=0.25,
+            max_voxels=100,
+        )
+    with pytest.raises(ValueError, match="configured cell frame"):
+        occupancy_voxel_centres(
+            _leaves([], frame_id="other"),
+            expected_frame_id="cell",
+            resolution_m=0.25,
+            max_voxels=1,
+        )

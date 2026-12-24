@@ -56,6 +56,7 @@ ALLOWLIST=(
   "scripts/dev-agent-session-start.sh" # dev-only: seeds an OpenClaw agent sandbox with specs context
   "scripts/regen-public-contracts.py" # mentions specs in its own docstring (explaining why mirrors exist)
   "scripts/ci/check-private-spec-boundary.sh" # this file (mentions manyforge_specs in its own docstring/messages)
+  "tests/test_private_spec_boundary.py" # this file's tests: they write sample specs references and document names
 )
 
 validate_relative_path() {
@@ -109,6 +110,8 @@ RUNTIME_PATHS=(
   "docs/reference"
   "manyforge_assistant_bridge"
   "manyforge_composer/backend"
+  "manyforge_composer/frontend"
+  "manyforge_link_schema"
   "manyforge_behavior"
   "manyforge_core"
   "manyforge_roboplan"
@@ -131,6 +134,8 @@ if ! HITS_FILE="$(mktemp /tmp/manyforge-private-spec-boundary-hits.XXXXXX)"; the
   fail_internal "cannot create the bounded grep inventory"
 fi
 ERROR_FILE=""
+NAMES_FILE=""
+NAME_HITS_FILE=""
 cleanup() {
   local original_status=$?
   local cleanup_failed=0
@@ -139,6 +144,9 @@ cleanup() {
     cleanup_failed=1
   fi
   if [[ -n "${ERROR_FILE}" ]] && ! rm -f -- "${ERROR_FILE}"; then
+    cleanup_failed=1
+  fi
+  if ! rm -f -- "${NAMES_FILE:-/dev/null/none}" "${NAME_HITS_FILE:-/dev/null/none}" 2>/dev/null; then
     cleanup_failed=1
   fi
   if (( cleanup_failed )); then
@@ -182,9 +190,9 @@ for path in "${RUNTIME_PATHS[@]}"; do
     if ! ulimit -f "${MAX_GREP_OUTPUT_BLOCKS}"; then
       exit 125
     fi
-    exec grep -rFlZ \
+    exec grep -riElZ \
       --include='*.py' --include='*.sh' --include='*.md' \
-      --include='*.yaml' --include='*.yml' --include='*.json' \
+      --include='*.fbs' --include='*.yaml' --include='*.yml' --include='*.json' \
       --include='*.ts' --include='*.tsx' --include='*.js' \
       --include='*.c' --include='*.cc' --include='*.cpp' \
       --include='*.h' --include='*.hh' --include='*.hpp' \
@@ -192,7 +200,7 @@ for path in "${RUNTIME_PATHS[@]}"; do
       --exclude-dir='.git' --exclude-dir='node_modules' \
       --exclude-dir='__pycache__' --exclude-dir='.venv' \
       --exclude-dir='.pytest_cache' --exclude-dir='build' \
-      --exclude-dir='dist' -- "manyforge_specs" "${path}"
+      --exclude-dir='dist' -- 'manyforge_specs|docs/(specs?|plans|decisions)/' "${path}"
   ) >"${HITS_FILE}" 2>"${ERROR_FILE}"; then
     search_status=0
   else
@@ -240,6 +248,78 @@ for path in "${RUNTIME_PATHS[@]}"; do
   fi
 done
 
+# Names of private specs documents (OD-597 (11)). A public file must not name
+# one: the document is not in this tree. The names come from the specs
+# checkout's documents when it is available (MANYFORGE_SPECS_DIR, else the
+# sibling checkout ../manyforge_specs; read only), otherwise the pattern
+# `*_DESIGN.md` / `*_PLAN.md`. A name that is also a file of this public tree
+# is not private and never counts.
+if ! NAMES_FILE="$(mktemp /tmp/manyforge-private-spec-boundary-names.XXXXXX)"; then
+  fail_internal "cannot create the private document name list"
+fi
+if ! NAME_HITS_FILE="$(mktemp /tmp/manyforge-private-spec-boundary-namehits.XXXXXX)"; then
+  fail_internal "cannot create the private document name inventory"
+fi
+SPECS_DIR="${MANYFORGE_SPECS_DIR:-${REPO_ROOT}/../manyforge_specs}"
+NAME_PATTERN_MODE=1
+PUBLIC_NAMES="$(find . \( -name .git -o -name node_modules -o -name build -o -name dist \) -prune \
+  -o -type f -name '*.md' -print | sed 's|.*/||' | sort -u)" ||
+  fail_internal "cannot list the public document names"
+if [[ -d "${SPECS_DIR}/docs" ]]; then
+  NAME_PATTERN_MODE=0
+  find "${SPECS_DIR}" \( -name .git -o -name node_modules \) -prune \
+    -o -type f -name '*.md' -print | sed 's|.*/||' | sort -u >"${NAMES_FILE}" ||
+    fail_internal "cannot list the specs document names"
+fi
+if (( NAME_PATTERN_MODE )); then
+  NAME_GREP=(grep -rIlZ -E -e '[A-Za-z0-9_]+_(DESIGN|PLAN)\.md')
+else
+  NAME_GREP=(grep -rIlZ -F -w -f "${NAMES_FILE}")
+fi
+NAME_VIOLATIONS=()
+NAME_FAILED=0
+name_status=0
+"${NAME_GREP[@]}" \
+  --exclude-dir='.git' --exclude-dir='node_modules' --exclude-dir='__pycache__' \
+  --exclude-dir='.venv' --exclude-dir='.pytest_cache' --exclude-dir='build' \
+  --exclude-dir='dist' --exclude-dir='.manyforge-dev' -- . \
+  >"${NAME_HITS_FILE}" 2>"${ERROR_FILE}" || name_status=$?
+if (( name_status != 0 && name_status != 1 )); then
+  fail_internal "grep failed while scanning for specs document names (status ${name_status})"
+fi
+while IFS= read -r -d '' file; do
+  file="${file#./}"
+  validate_relative_path "${file}" "grep result"
+  if is_allowlisted "${file}"; then
+    continue
+  fi
+  # Which names does this file carry? Public files of that name do not count.
+  if (( NAME_PATTERN_MODE )); then
+    found="$(grep -hoE '[A-Za-z0-9_]+_(DESIGN|PLAN)\.md' -- "${file}" | sort -u)"
+  else
+    found="$(grep -hoFw -f "${NAMES_FILE}" -- "${file}" | sort -u)"
+  fi
+  while IFS= read -r name; do
+    [[ -n "${name}" ]] || continue
+    if ! grep -qxF -- "${name}" <<<"${PUBLIC_NAMES}"; then
+      NAME_VIOLATIONS+=("${file} (${name})")
+      break
+    fi
+  done <<<"${found}"
+  if (( ${#NAME_VIOLATIONS[@]} >= MAX_VIOLATION_FILES )); then
+    break
+  fi
+done <"${NAME_HITS_FILE}"
+
+if (( ${#NAME_VIOLATIONS[@]} > 0 )); then
+  echo "ERROR: manyforge file(s) name a private specs document." >&2
+  echo "       Point at a public docs/ section or drop the mention." >&2
+  echo "" >&2
+  echo "Violating files:" >&2
+  printf '  %s\n' "${NAME_VIOLATIONS[@]}" >&2
+  NAME_FAILED=1
+fi
+
 if (( ${#VIOLATIONS[@]} > 0 )); then
   echo "ERROR: manyforge runtime path(s) reference 'manyforge_specs' (private dev repo)." >&2
   echo "       The deployment-side repo must remain self-sufficient." >&2
@@ -256,6 +336,10 @@ if (( ${#VIOLATIONS[@]} > 0 )); then
   echo "  (b) Pointing at a public mirror in docs/reference/ instead." >&2
   echo "  (c) Moving the file into a clearly dev-only location and" >&2
   echo "      adding it to the ALLOWLIST in this script with a reason." >&2
+  exit 1
+fi
+
+if (( NAME_FAILED )); then
   exit 1
 fi
 

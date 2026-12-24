@@ -1,9 +1,13 @@
 #include "activation_deployment_compiler_internal.hpp"
+#include "manyforge_deployment/attached_object_limit_codec.hpp"
+#include "activation_camera_internal.hpp"
+#include "frame_publisher_internal.hpp"
 #include "component_static_frames_internal.hpp"
 #include "execution_host_unit_internal.hpp"
 #include "ros2_control_execution_runtime_unit_internal.hpp"
 #include "stop_deceleration_coherence_internal.hpp"
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_deployment/perception_component.hpp>
 #include <manyforge_deployment/io_provider_domain.hpp>
 
 #include <algorithm>
@@ -24,12 +28,14 @@
 #include <utility>
 #include <variant>
 
+#include <manyforge_core/types/native_projection_capability.hpp>
 #include <manyforge_core/types/cell_graph.hpp>
 #include <manyforge_core/types/command_schema.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/cell_composition.hpp>
 #include <manyforge_deployment/cell_graph_codec.hpp>
+#include <manyforge_deployment/cell_kinematic_index.hpp>
 #include <manyforge_deployment/collision_rule_codec.hpp>
 #include <manyforge_deployment/component_spec.hpp>
 #include <manyforge_deployment/deployment_artifact_codec.hpp>
@@ -105,37 +111,60 @@ constexpr std::array<std::string_view, 4U> kLifecycleCapabilities{{
     "component.lifecycle.observe", "component.lifecycle.prepare",
 }};
 
-[[noreturn]] void fail(std::string message) {
-  throw std::invalid_argument("Activation Deployment compiler: " +
-                              std::move(message));
+/// A build invariant of this file: the compiler's own qualified catalog.
+[[noreturn]] void invariant() {
+  throw core::TypedError(core::MakeError(
+      "invariant_violation", core::ErrorReason::deployment_internal_invariant));
+}
+
+[[noreturn]] void fail(std::string path, const core::ProblemKind kind) {
+  throw core::ProblemError(std::move(path), kind);
+}
+
+/// The same refusal with the offending value (OD-549 (2)).
+[[noreturn]] void fail(std::string path, const core::ProblemKind kind,
+                       std::string actual) {
+  throw core::ProblemError(std::move(path), kind).WithActual(std::move(actual));
+}
+
+/// A catalog code whose `component_reference` arm names the component and,
+/// when given, its command target.
+[[noreturn]] void refuse_component(const std::string_view code,
+                                   const std::string &component_id,
+                                   const std::string &command_target_id = {}) {
+  link::ErrorDetailsComponentReferenceT details;
+  details.component_id = component_id;
+  if (!command_target_id.empty()) details.command_target_id = command_target_id;
+  throw core::TypedError(core::MakeError(code, std::move(details)));
 }
 
 [[nodiscard]] const CanonicalValue &member(const CanonicalValue &value,
                                            std::string_view name,
                                            std::string_view label) {
   const auto *result = value.find_object_member(name);
-  if (result == nullptr) fail(std::string(label) + " is missing " + std::string(name));
+  if (result == nullptr)
+    fail(std::string(label) + "." + std::string(name), core::ProblemKind::missing);
   return *result;
 }
 
 [[nodiscard]] const Object &object(const CanonicalValue &value,
                                    std::string_view label) {
   const auto *result = std::get_if<Object>(&value.storage());
-  if (result == nullptr) fail(std::string(label) + " must be an object");
+  if (result == nullptr) fail(std::string(label), core::ProblemKind::wrong_type);
   return *result;
 }
 
 [[nodiscard]] const Array &array(const CanonicalValue &value,
                                  std::string_view label) {
   const auto *result = std::get_if<Array>(&value.storage());
-  if (result == nullptr) fail(std::string(label) + " must be an array");
+  if (result == nullptr) fail(std::string(label), core::ProblemKind::wrong_type);
   return *result;
 }
 
 [[nodiscard]] const std::string &text(const CanonicalValue &value,
                                       std::string_view label) {
   const auto *result = std::get_if<std::string>(&value.storage());
-  if (result == nullptr) fail(std::string(label) + " must be text");
+  if (result == nullptr) fail(std::string(label), core::ProblemKind::wrong_type);
   return *result;
 }
 
@@ -216,7 +245,7 @@ class CatalogSelection final {
                               std::get<1>(same_id->first) == std::get<1>(key);
       if ((id_present && kind != core::CatalogRecordKind::kModelAsset) ||
           !records_.emplace(key, &record).second) {
-        fail("qualified catalog repeats " + std::get<1>(key));
+        fail("catalog[" + std::get<1>(key) + "]", core::ProblemKind::duplicate);
       }
     }
   }
@@ -227,11 +256,11 @@ class CatalogSelection final {
     auto found = records_.lower_bound(Key{kind, std::string(id), {}});
     if (found == records_.end() || std::get<0>(found->first) != kind ||
         std::get<1>(found->first) != id)
-      fail("qualified catalog lacks " + std::string(id));
+      fail("catalog." + std::string(id), core::ProblemKind::missing);
     const auto next = std::next(found);
     if (next != records_.end() && std::get<0>(next->first) == kind &&
         std::get<1>(next->first) == id)
-      fail("qualified catalog has several revisions of " + std::string(id));
+      fail("catalog." + std::string(id), core::ProblemKind::ambiguous_reference);
     selected_.insert(found->second);
     return *found->second;
   }
@@ -242,7 +271,7 @@ class CatalogSelection final {
     const auto found =
         records_.find(Key{kind, std::string(id), std::string(record_revision)});
     if (found == records_.end())
-      fail("qualified catalog lacks " + std::string(id) + " revision " +
+      fail("catalog." + std::string(id), core::ProblemKind::missing,
            std::string(record_revision));
     selected_.insert(found->second);
     return *found->second;
@@ -317,7 +346,7 @@ class CatalogSelection final {
 source_joints(const ActivationComponentProfile &profile,
               std::string_view role) {
   if (is_model_free_runtime_kind(profile.runtime_kind))
-    throw std::logic_error("model-free profile has no physical model source");
+    invariant();
   const auto &semantics = member(profile.model_family, "semantics", "model family");
   for (const auto &binding : array(member(semantics, "resource_role_bindings",
                                           "model semantics"),
@@ -348,9 +377,7 @@ source_joints(const ActivationComponentProfile &profile,
 component_type_id(const ActivationComponentProfile &profile,
                   const bool has_gripper) {
   if (is_model_free_runtime_kind(profile.runtime_kind))
-    throw std::logic_error(
-        "model-free type must come from its actual qualified structural "
-        "artifact");
+    invariant();
   // A Real combined arm+gripper model without an authored gripper remains
   // arm-only. An authored Real pneumatic gripper uses the same model-backed
   // target as the Mock component. Split arm models have no fingers.
@@ -372,8 +399,8 @@ component_type_id(const ActivationComponentProfile &profile,
       text(member(*profile.lane_row, "runtime_scale", profile.component_profile_id + " lane row"),
            "runtime_scale");
   if (declared != "supported" && declared != "unsupported")
-    fail(profile.component_profile_id + " lane row runtime_scale must be supported or "
-         "unsupported");
+    fail(profile.component_profile_id + ".lane.runtime_scale",
+         core::ProblemKind::invalid_value);
   return declared == "supported";
 }
 
@@ -448,32 +475,46 @@ gripper_targets(const ActivationDeploymentComponent &component,
                 const ActivationComponentProfile &profile) {
   auto declared = declared_gripper_targets(profile);
   if (declared.empty() || !without_gripper_controller(profile)) return declared;
-  const bool real = real_controller_profile(profile);
   const auto *configuration =
       component.configuration.find_object_member("runtime_configuration");
   const auto *grippers = configuration == nullptr
                              ? nullptr
                              : configuration->find_object_member("gripper_target_configurations");
   if (grippers == nullptr) return {};
+  // Real: the Real controller's gripper; otherwise a lane-free tool.
+  const bool real = real_controller_profile(profile);
+  const auto rows_path = "components[" + component.component_id +
+                         "].configuration.runtime_configuration."
+                         "gripper_target_configurations";
   std::vector<GripperTarget> result;
   for (auto &target : declared) {
-    for (const auto &row : array(*grippers, "gripper_target_configurations")) {
-      if (text(member(row, "controllable_component_id", "gripper target"),
-               "gripper component") != component.component_id ||
-          text(member(row, "command_target_id", "gripper target"), "gripper target") !=
-              target.command_target_id)
+    const auto &rows = array(*grippers, rows_path);
+    for (std::size_t index = 0; index != rows.size(); ++index) {
+      const auto &row = rows[index];
+      const auto row_path = rows_path + "[" + std::to_string(index) + "]";
+      if (text(member(row, "controllable_component_id", row_path),
+               row_path + ".controllable_component_id") != component.component_id ||
+          text(member(row, "command_target_id", row_path),
+               row_path + ".command_target_id") != target.command_target_id)
         continue;
-      if (text(member(row, "actuation_kind", "gripper target"), "gripper actuation") !=
-          "pneumatic")
-        fail(real ? component.component_id + " Real gripper must be pneumatic"
-                  : "tool_lane_required: " + component.component_id +
-                        " only a pneumatic tool may omit its controller lane");
-      if (text(member(row, "output_mode", "gripper target"), "gripper output") ==
+      const auto &actuation = text(member(row, "actuation_kind", row_path),
+                                   row_path + ".actuation_kind");
+      if (actuation != "pneumatic") {
+        if (!real)
+          refuse_component("tool_lane_required", component.component_id,
+                           target.command_target_id);
+        link::ErrorDetailsComponentReferenceT details;
+        details.component_id = component.component_id;
+        details.command_target_id = target.command_target_id;
+        details.actuation_kind = actuation;
+        throw core::TypedError(
+            core::MakeError("real_gripper_not_pneumatic", std::move(details)));
+      }
+      if (text(member(row, "output_mode", row_path), row_path + ".output_mode") ==
               "commanded" && row.find_object_member("pneumatic_io") == nullptr)
-        fail(real ? "real_pneumatic_io_not_wired: " + component.component_id +
-                        " commanded pneumatic I/O is not yet wired"
-                  : "tool_pneumatic_io_required: " + component.component_id +
-                        " a commanded lane-free pneumatic tool needs pneumatic_io");
+        refuse_component(real ? "real_pneumatic_io_not_wired"
+                              : "tool_pneumatic_io_required",
+                         component.component_id, target.command_target_id);
       result.push_back(std::move(target));
       break;
     }
@@ -541,8 +582,10 @@ controlled_targets(const ActivationDeploymentComponent &component,
                             component, target.command_target_id, index))},
     });
   }
-  if (result.empty()) fail(std::string(component) + " has no " +
-                           target.command_target_id + " resources");
+  if (result.empty())
+    fail("components[" + std::string(component) + "].target_settings[" +
+             target.command_target_id + "]",
+         core::ProblemKind::missing);
   return CanonicalValue(std::move(result));
 }
 
@@ -592,8 +635,8 @@ motion_limits(const ActivationDeploymentComponent &component) {
   for (const auto &[name, value] :
        object(authored, "configuration.default_fault_stop_profile")) {
     if (std::find(kFields.begin(), kFields.end(), name) == kFields.end()) {
-      fail(component.component_id + " default_fault_stop_profile field " +
-           name + " is not supported");
+      fail(component.component_id + ".configuration.default_fault_stop_profile." + name,
+           core::ProblemKind::unsupported);
     }
     if (name != "per_joint_max_deceleration_rad_s2") {
       row.emplace_back(name, value);
@@ -630,35 +673,54 @@ controlled_stop_limits(const ActivationDeploymentComponent &component,
   const auto &controlled = member(settings, "controlled_stop", "arm settings");
   const auto joints = source_joints(profile, "arm_joints");
   std::map<std::string, const CanonicalValue *, std::less<>> limit_by_joint;
-  for (const auto &row : array(member(controlled, "per_joint_limits", "controlled stop"),
-                               "per_joint_limits")) {
+  const auto &limit_rows = array(member(controlled, "per_joint_limits", "controlled stop"),
+                                 "per_joint_limits");
+  for (std::size_t row_index = 0U; row_index < limit_rows.size(); ++row_index) {
+    const auto &row = limit_rows[row_index];
+    const auto row_path = "configuration.controlled_stop_limits[" +
+                          std::to_string(row_index) + "].source_joint_name";
     const auto *name = row.find_object_member("source_joint_name");
-    if (name == nullptr) fail("controlled Stop limit row lacks source_joint_name");
+    if (name == nullptr)
+      fail(row_path, core::ProblemKind::missing);
     const auto &joint = text(*name, "source_joint_name");
-    if (joint.empty()) fail("controlled Stop limit row lacks source_joint_name");
+    if (joint.empty())
+      fail(row_path, core::ProblemKind::empty);
     if (std::find(joints.begin(), joints.end(), joint) == joints.end()) {
-      fail("controlled Stop limits name unknown arm joint " + joint);
+      fail("configuration.controlled_stop_limits[" + joint + "]",
+           core::ProblemKind::unknown_reference);
     }
     if (!limit_by_joint.emplace(joint, &row).second) {
-      fail("controlled Stop limits repeat joint " + joint);
+      fail("configuration.controlled_stop_limits[" + joint + "]",
+           core::ProblemKind::duplicate);
     }
   }
   const auto &urdf = model.verified_asset.source_ir().urdf();
   for (const auto &joint : joints) {
     const auto found = limit_by_joint.find(joint);
-    if (found == limit_by_joint.end()) fail("controlled Stop limits miss joint " + joint);
+    if (found == limit_by_joint.end())
+      fail("configuration.controlled_stop_limits[" + joint + "]",
+           core::ProblemKind::missing);
     // The one Stop deceleration limit per joint (the runtime derives both the
     // operator and the fault Stop from it) must not be lower than the
     // acceleration ordinary planning may use for that joint.
     const auto *deceleration = std::get_if<double>(
         &member(*found->second, "max_deceleration_rad_s2", "limit").storage());
-    if (deceleration == nullptr) fail("controlled Stop max_deceleration_rad_s2 for joint " +
-                                      joint + " must be a number");
-    if (const auto error = stop_deceleration_coherence_error(
-            component.component_id + ".arm.controlled_stop", joint, *deceleration,
-            planning_joint_acceleration_limit_rad_s2(urdf, joint));
-        error.has_value()) {
-      fail(*error);
+    if (deceleration == nullptr)
+      fail("configuration.controlled_stop_limits[" + joint + "].max_deceleration_rad_s2",
+           core::ProblemKind::wrong_type);
+    const auto planning = planning_joint_acceleration_limit_rad_s2(urdf, joint);
+    if (stop_deceleration_coherence_error(component.component_id + ".arm.controlled_stop",
+                                          joint, *deceleration, planning)
+            .has_value()) {
+      // The Stop must decelerate at least as hard as planning accelerates:
+      // the planning limit is the minimum.
+      auto problem = core::ProblemError::Problem(
+          "configuration.controlled_stop_limits[" + joint + "].max_deceleration_rad_s2",
+          core::ProblemKind::out_of_range);
+      link::ExpectedRangeT range;
+      range.minimum = *planning;
+      problem.expected.Set(std::move(range));
+      throw core::ProblemError(std::move(problem));
     }
   }
   return limit_by_joint;
@@ -683,6 +745,8 @@ struct ComponentProjection final {
   CanonicalValue component;
   Array domains;
   Array bindings;
+  /// The effective attached-object limit of each command target (OD-541 (4)).
+  std::vector<core::CarriedObjectTargetLimitDTO> attached_object_limits{};
 };
 
 [[nodiscard]] std::string_view gripper_stop_policy_id(
@@ -699,12 +763,14 @@ struct ComponentProjection final {
       continue;
     }
     if (selected != nullptr) {
-      fail(component.component_id + " repeats its gripper target configuration");
+      fail("components[" + component.component_id + "].gripper_target_configurations",
+           core::ProblemKind::duplicate);
     }
     selected = &row;
   }
   if (selected == nullptr) {
-    fail(component.component_id + " has no exact authored gripper target configuration");
+      fail("components[" + component.component_id + "].gripper_target_configurations",
+           core::ProblemKind::missing);
   }
   const auto &fields = object(*selected, "gripper target configuration");
   const auto &actuation = text(member(*selected, "actuation_kind", "gripper target"),
@@ -722,7 +788,8 @@ struct ComponentProjection final {
       duration == nullptr ||
       !execution_gripper_command_duration_is_valid(actuation, *duration) ||
       !ros_gripper_output_mode_is_valid(actuation, output)) {
-    fail(component.component_id + " has invalid authored gripper target semantics");
+    fail("components[" + component.component_id + "].gripper_target_configurations",
+         core::ProblemKind::invalid_value);
   }
   // The normal graph schema and strict applicability decoder verify the
   // complete row before any retained product or runtime admission is published.
@@ -730,49 +797,47 @@ struct ComponentProjection final {
                                  : "manyforge.gripper_position_cancellation";
 }
 
-// Measured joints remain required. A pneumatic gripper without its own
-// controller (Real robot, lane-free tool) has no gripper-feedback stream; the
-// other lanes retain their existing requirement.
-void require_component_stream_rows(const ActivationDeploymentComponent &component,
-                                   const CanonicalValue &configuration,
-                                   const ActivationComponentProfile &profile) {
+// Keep budgets only for streams provided by the selected controller and tool.
+[[nodiscard]] CanonicalValue selected_component_stream_rows(
+    const ActivationDeploymentComponent &component,
+    const CanonicalValue &configuration,
+    const ActivationComponentProfile &profile) {
   namespace contract = ros2_control_execution_runtime_contract;
   const auto rows = [&](std::string_view name) {
     const auto *selected = configuration.find_object_member(name);
     return selected == nullptr ? Array{} : array(*selected, name);
   };
-  // A lane-free tool runs no controller manager: it publishes no joint
-  // states and no gripper feedback, so it declares no stream.
-  std::set<std::string> expected;
-  if (!lane_free_tool(profile))
-    expected.insert(std::string(contract::kMeasuredJointsStreamId));
+  const bool measured_joints = !lane_free_tool(profile);
+  bool gripper_feedback = false;
   for (const auto &row : rows("gripper_target_configurations")) {
     if (text(member(row, "controllable_component_id", "gripper target"),
-             "gripper component") == component.component_id) {
-      if (!without_gripper_controller(profile) ||
-          text(member(row, "actuation_kind", "gripper target"), "gripper actuation") !=
-              "pneumatic")
-        expected.insert(std::string(contract::kGripperFeedbackStreamId));
-    }
+             "gripper component") == component.component_id &&
+        (!without_gripper_controller(profile) ||
+         text(member(row, "actuation_kind", "gripper target"), "gripper actuation") !=
+             "pneumatic"))
+      gripper_feedback = true;
   }
+  Array selected;
   std::set<std::string> declared;
+  const auto path =
+      "components[" + component.component_id + "].runtime_configuration.component_streams";
   for (const auto &row : rows("component_streams")) {
     if (text(member(row, "controllable_component_id", "component stream"),
-             "stream component") != component.component_id ||
-        !declared.insert(text(member(row, "stream_id", "component stream"),
-                              "stream id")).second) {
-      fail(component.component_id + " has a foreign or repeated component stream");
+             "stream component") != component.component_id)
+      fail(path, core::ProblemKind::not_allowed);
+    const auto &stream = text(member(row, "stream_id", "component stream"), "stream id");
+    if (!declared.insert(stream).second)
+      fail(path, core::ProblemKind::not_allowed);
+
+    if (stream == contract::kMeasuredJointsStreamId) {
+      if (measured_joints) selected.push_back(row);
+    } else if (stream == contract::kGripperFeedbackStreamId) {
+      if (gripper_feedback) selected.push_back(row);
+    } else {
+      fail(path, core::ProblemKind::mismatch, stream);
     }
   }
-  if (declared != expected) {
-    fail(component.component_id +
-         (expected.empty() ? " is a lane-free tool: component_streams must "
-                             "declare no stream"
-                           : " component_streams must declare exactly measured_joints" +
-                                 std::string(expected.size() == 2U
-                                                 ? " and gripper_feedback"
-                                                 : "")));
-  }
+  return CanonicalValue(std::move(selected));
 }
 
 void validate_mapped_pneumatic_presets(
@@ -818,9 +883,7 @@ void validate_mapped_pneumatic_presets(
       const auto closed = value_for(text(member(row, "closed_state_ref", "gripper target"), "closed preset"));
       if (open && closed && *open == *closed)
         // Typed: the GUI explains it by its catalog code; the text is unchanged.
-        throw core::TypedError("pneumatic_io_presets_coincident",
-            "Activation Deployment compiler: pneumatic_io_presets_coincident: " +
-                component.component_id + " Open and Close resolve to the same gripper coordinate");
+        throw core::TypedError(core::MakeError("pneumatic_io_presets_coincident"));
     }
   }
 }
@@ -898,11 +961,9 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
   };
   Array rows;
   for (const auto &custom : component.custom_tcps) {
-    const std::string label =
-        component.component_id + " custom TCP '" + custom.tcp_id + "'";
+    // Codes of their own (catalog); the authored custom TCP is the item.
     if (role(custom.tcp_id) != bindings.end() || link(custom.tcp_id))
-      fail("custom_tcp_name_collision: " + label +
-           " names an existing frame of the component");
+      throw core::TypedError(core::MakeError("custom_tcp_name_collision"));
     const bool chained = std::any_of(
         component.custom_tcps.begin(), component.custom_tcps.end(),
         [&](const auto &other) { return other.tcp_id == custom.parent_frame; });
@@ -912,9 +973,7 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
     else if (!chained && link(custom.parent_frame))
       parent_link = custom.parent_frame;
     else
-      fail("custom_tcp_parent_unknown: " + label + " has parent '" +
-           custom.parent_frame + "', which is " +
-           (chained ? "another custom TCP" : "no frame of the component"));
+      throw core::TypedError(core::MakeError("custom_tcp_parent_unknown"));
     Object row{
         {"frame_role_id", CanonicalValue(custom.tcp_id)},
         {"parent_link_name", CanonicalValue(std::move(parent_link))},
@@ -925,10 +984,14 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
     if (!contact_bodies.empty()) {
       Array bodies;
       for (const auto &body : contact_bodies) {
-        if (!declares_body(body))
-          fail("custom_tcp_contact_body_unknown: " + label +
-               " names contact body '" + body +
-               "', which is no collision body of the component");
+        if (!declares_body(body)) {
+          link::ErrorDetailsComponentReferenceT details;
+          details.component_id = component.component_id;
+          details.tcp_id = custom.tcp_id;
+          details.collision_body_id = body;
+          throw core::TypedError(core::MakeError("custom_tcp_contact_body_unknown",
+                                                 std::move(details)));
+        }
         bodies.emplace_back(body);
       }
       row.emplace_back("contact_body_role_ids", CanonicalValue(std::move(bodies)));
@@ -946,7 +1009,7 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
     for (const auto &artifact : model.source_artifacts)
       if (artifact.logical_uri == row.logical_uri) return artifact.bytes;
   }
-  fail(model.verified_asset.value().model_asset_id.value() + " has no source URDF");
+  fail(model.verified_asset.value().model_asset_id.value() + ".model_source", core::ProblemKind::missing);
 }
 
 [[nodiscard]] ComponentProjection project_component(
@@ -955,10 +1018,12 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
     const ActivationPreparedModel &model, CatalogSelection &catalog,
     std::string_view runtime_unit_id,
     std::span<const QualifiedProviderManifest> provider_manifests,
-    std::span<const QualifiedComponentType> component_types) {
+    std::span<const QualifiedComponentType> component_types,
+    const ActivationDeploymentIntent &intent,
+    std::span<const ActivationComponentProfile> component_profiles) {
   // A mounted child has no root pose: the attachment places it.
   if (!component.model_source)
-    fail("physical component projection requires its actual captured model");
+    invariant();
   const bool ros2_control =
       profile.runtime_kind == ActivationRuntimeKind::kRos2Control;
   const bool tool = is_tool(profile);
@@ -970,9 +1035,7 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
       for (const auto &row : array(*grippers, "gripper_target_configurations"))
         if (text(member(row, "controllable_component_id", "gripper target"), "gripper component") ==
                 component.component_id && row.find_object_member("pneumatic_io"))
-          throw core::TypedError("pneumatic_io_unsupported_on_isaac",
-              "Activation Deployment compiler: pneumatic_io_unsupported_on_isaac: Isaac uses "
-              "its existing gripper transport");
+        throw core::TypedError(core::MakeError("pneumatic_io_unsupported_on_isaac"));
     }
     validate_mapped_pneumatic_presets(component, profile, model);
   }
@@ -985,7 +1048,8 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
   // existing Isaac controller namespace. Refuse it before runtime launch.
   if (ros2_control &&
       component.component_id.find_first_of(".-") != std::string::npos) {
-    fail(component.component_id + " must be one ROS name token");
+    fail("components[" + component.component_id + "].lane",
+         core::ProblemKind::invalid_identifier);
   }
   const auto &component_ref = catalog.require(
       core::CatalogRecordKind::kComponentType, component_type_id(profile, has_gripper));
@@ -996,8 +1060,8 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
                type.value().component_type_revision.value() == revision(component_ref);
       });
   if (component_type == component_types.end())
-    fail(core::catalog_record_id_value(component_ref) +
-         " has no qualified component type");
+    fail("components[" + component.component_id + "].component_type_id",
+         core::ProblemKind::unknown_reference, core::catalog_record_id_value(component_ref));
   const auto &runtime_ref =
       catalog.require(core::CatalogRecordKind::kRuntimeProfile,
                       "manyforge.ros2_control_execution_runtime");
@@ -1008,16 +1072,15 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
   const auto &configuration = member(component.configuration,
                                      "runtime_configuration", "configuration");
   if (configuration.find_object_member("tool_payload") != nullptr) {
-    fail(component.component_id +
-         " runtime_configuration.tool_payload moved: a tool's payload comes "
-         "from its model (tool descriptor payload) and attached objects' "
-         "mass_kg");
+    fail("components[" + component.component_id +
+             "].configuration.runtime_configuration.tool_payload",
+         core::ProblemKind::not_allowed);
   }
   std::optional<CanonicalValue> controller_profile_row;
   if (ros2_control && !lane_free) {
     if (!profile.lane.has_value() || !profile.lane_row.has_value()) {
-      fail(component.component_id + " (model " +
-           profile.component_profile_id + ") names no lane");
+      fail("components[" + component.component_id + "].lane",
+           core::ProblemKind::missing, profile.component_profile_id);
     }
     // The model's `lanes.<lane>` row travels
     // verbatim as canonical JSON, so the execution host builds the
@@ -1033,10 +1096,6 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
     // reference (never an address); the other lanes carry none. A robot controller's
     // arm member takes its owner's and has none of its own.
     if (profile.owner_component_id.has_value()) {
-      if (configuration.find_object_member("device_address_ref") != nullptr)
-        fail(component.component_id + " is a member of " +
-             *profile.owner_component_id +
-             ": its device_address_ref belongs to the owner");
       row.emplace_back("owner_component_id",
                        CanonicalValue(*profile.owner_component_id));
       row.emplace_back("member_role", CanonicalValue(*profile.member_role));
@@ -1048,11 +1107,10 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
                    : nullptr)
             : configuration.find_object_member("device_address_ref");
     const bool real = *profile.lane == "real";
-    if (real != (device_address_ref != nullptr)) {
-      fail(component.component_id +
-           (device_address_ref == nullptr
-                ? " lane real requires a device_address_ref"
-                : " device_address_ref belongs to lane real only"));
+    if (real && device_address_ref == nullptr) {
+      fail("components[" + component.component_id +
+               "].configuration.device_address_ref",
+           core::ProblemKind::missing);
     }
     if (device_address_ref != nullptr) {
       row.emplace_back("device_address_ref", *device_address_ref);
@@ -1067,13 +1125,10 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
     }
     // What the host launches the component with, so it reads no model
     // or planning product for it: an arm's source joints in controller order
-    // (its `arm_joints`), a tool's gripper joint, and its description (the
-    // model URDF; compile_activation_deployment adds the cell's static
-    // frames once the cell is composed).
-    if (tool) {
-      row.emplace_back("gripper_joint_name",
-                       CanonicalValue(source_joints(profile, "fingers").front()));
-    } else {
+    // and the component's description. Gripper joints come from the retained
+    // binding of each target. compile_activation_deployment adds the cell's
+    // static frames once the cell is composed.
+    if (!tool) {
       Array joints;
       for (auto &joint : source_joints(profile, "arm_joints"))
         joints.emplace_back(std::move(joint));
@@ -1087,7 +1142,7 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
                            controlled_stop_limits(component, profile, model)));
     controller_profile_row = CanonicalValue(std::move(row));
   }
-  if (!tool) {
+  if (!tool && profile.lane != "real") {
     const auto arm_resource_count =
         array(resource_bindings(component.component_id,
                                 ControlledTarget{"arm", true, "arm_joints"}, profile),
@@ -1098,40 +1153,46 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
                "runtime configuration"),
         "initial_joint_positions_rad");
     if (initial_joint_positions.size() != arm_resource_count) {
-      fail(component.component_id +
-           " initial_joint_positions_rad count does not match its "
-           "arm resource bindings");
+      fail("components[" + component.component_id + "].configuration.initial_joint_positions_rad",
+           core::ProblemKind::cardinality);
     }
   }
   const auto limits = motion_limits(component);
   if (ros2_control) {
     if (configuration.find_object_member("motion_target_limits") != nullptr) {
-      fail("runtime_configuration.motion_target_limits must be authored "
-           "through target_settings");
+      fail("components[" + component.component_id + "].configuration.motion_target_limits",
+           core::ProblemKind::not_allowed);
     }
     if (configuration.find_object_member("default_fault_stop_profiles") !=
         nullptr) {
-      fail("runtime_configuration.default_fault_stop_profiles must be "
-           "authored as configuration.default_fault_stop_profile");
+      fail("components[" + component.component_id + "].configuration.default_fault_stop_profiles",
+           core::ProblemKind::not_allowed);
     }
     if (configuration.find_object_member("lifecycle_command_timeouts") !=
         nullptr) {
-      fail("runtime_configuration.lifecycle_command_timeouts must be "
-           "authored as configuration.lifecycle_command_timeout_s");
+      fail("components[" + component.component_id + "].configuration.lifecycle_command_timeouts",
+           core::ProblemKind::not_allowed);
     }
-    require_component_stream_rows(component, configuration, profile);
     const auto &rows = array(limits, "motion limits");
     if (tool && !rows.empty())
-      fail(component.component_id + " is a tool: it has no TCP-speed maximum");
+      fail("components[" + component.component_id + "].configuration.tcp_speed_maximum",
+           core::ProblemKind::not_allowed);
     if (!tool && (rows.size() != 1U ||
                   text(member(rows.front(), "command_target_id", "motion limit"),
                        "target") != "arm")) {
-      fail("authored ROS requires exactly one TCP-speed maximum for arm and no "
-           "unknown target");
+      fail("components[" + component.component_id + "].configuration.tcp_speed_maximum",
+           core::ProblemKind::cardinality);
     }
   }
   CanonicalValue runtime_configuration =
       object_with(configuration, "motion_target_limits", limits);
+  // A tool contributes no arm joints to the runtime unit's seed.
+  if (ros2_control && tool)
+    runtime_configuration = object_without(runtime_configuration, "initial_joint_positions_rad");
+  if (ros2_control && configuration.find_object_member("component_streams") != nullptr)
+    runtime_configuration = object_with(
+        runtime_configuration, "component_streams",
+        selected_component_stream_rows(component, configuration, profile));
   if (controller_profile_row.has_value()) {
     // The unit carries each component's own controller profile.
     for (const std::string_view field :
@@ -1151,6 +1212,45 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
         CanonicalValue(Array{fault_stop_profile_row(component, *fault_profile)}));
   }
   runtime_configuration = with_lifecycle_budget(runtime_configuration, component);
+  // A camera's own configuration (`camera`) becomes its `sensors` row, which
+  // its adapter is made from (spec 430 §3.2); the ROS runtime schema has no
+  // `camera` field.
+  if (const auto *camera = configuration.find_object_member("camera");
+      camera != nullptr && !profile.camera_lane)
+    fail("components[" + component.component_id + "].configuration.runtime_configuration.camera",
+         core::ProblemKind::not_allowed);
+  if (profile.camera_lane) {
+    const auto &optical_link = text(
+        member(member(profile.model_descriptor, "camera", "camera model"), "optical_frame",
+               "camera model"),
+        "camera.optical_frame");
+    const auto row = camera_sensor_row(
+        component.component_id, profile.camera_lane->lane, profile.camera_lane->lane_row,
+        published_frame_prefix(intent, component_profiles, component.component_id), optical_link,
+        configuration.find_object_member("camera"));
+    runtime_configuration = object_with(object_without(runtime_configuration, "camera"),
+                                        "sensors", CanonicalValue(Array{row}));
+  }
+  // OD-479 V2: a root lane-free tool runs no process that publishes its
+  // frames; the host publishes them under its frame prefix, carried here (the
+  // frame-collision check reads the same prefix, published_frame_prefix).
+  if (lane_free && component.root_pose_in_cell) {
+    runtime_configuration = object_with(
+        runtime_configuration, "root_frame_prefixes",
+        CanonicalValue(Array{CanonicalValue(Object{
+            {"controllable_component_id", CanonicalValue(component.component_id)},
+            {"frame_prefix", CanonicalValue(component.frame_prefix)}})}));
+  }
+  // OD-649: the prefix this component's frames are published under on TF
+  // (its own, or the publishing parent's for a mounted child without a
+  // process of its own); the occupancy mask joins it with the model map's
+  // source link names, so nothing recomputes the publisher at runtime.
+  runtime_configuration = object_with(
+      runtime_configuration, "published_frame_prefixes",
+      CanonicalValue(Array{CanonicalValue(Object{
+          {"controllable_component_id", CanonicalValue(component.component_id)},
+          {"frame_prefix", CanonicalValue(published_frame_prefix(
+                               intent, component_profiles, component.component_id))}})}));
   // A gripper target's grip body links come from its component type, never
   // from the authored row.
   if (const auto *authored_grippers = runtime_configuration.find_object_member(
@@ -1165,19 +1265,18 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
           text(member(gripper_row, "command_target_id", "gripper target"),
                "gripper target");
       if (row_owner != component.component_id)
-        fail(component.component_id + " authors a gripper target of " +
-             row_owner);
+        fail("components[" + component.component_id + "].target_settings.gripper_targets[" +
+                 row_target + "]",
+             core::ProblemKind::not_allowed, row_owner);
       if (gripper_row.find_object_member("grip_body_links") != nullptr)
-        fail(component.component_id + " gripper target '" + row_target +
-             "' authors grip_body_links; the grip body comes from the "
-             "component type");
+        fail("components[" + component.component_id + "].target_settings.gripper_targets[" +
+                 row_target + "]",
+             core::ProblemKind::not_allowed);
       const auto grip_links =
           grip_body_links(component_type->value(), model.verified_asset.value(),
                           row_target);
       if (grip_links.empty())
-        fail("grip_body_missing: the component type of " +
-             component.component_id + " names no grip body for target '" +
-             row_target + "'");
+        refuse_component("grip_body_missing", component.component_id, row_target);
       Array link_values;
       link_values.reserve(grip_links.size());
       for (const auto &link : grip_links) link_values.emplace_back(link);
@@ -1190,40 +1289,45 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
   }
   if (component.configuration.find_object_member(
           "native_lifecycle_management") != nullptr) {
-    fail("native_lifecycle_management is obsolete; native component lifecycle "
-         "is selected by the qualified provider product");
+    fail("components[" + component.component_id + "].configuration.native_lifecycle_management",
+         core::ProblemKind::unsupported);
   }
 
   // The Real arm is measured; its pneumatic gripper has only commanded
   // expected-position display until a physical feedback source is configured.
   // A lane-free tool's gripper is the same commanded display.
   const bool real = real_controller_profile(profile);
-  const std::string arm_provider_id(kRos2ControlProviderId);
-  const auto &arm_provider_ref = catalog.require(
-      core::CatalogRecordKind::kProviderManifest, arm_provider_id);
-  const auto arm_provider_manifest = std::find_if(
-      provider_manifests.begin(), provider_manifests.end(),
-      [&](const auto &manifest) {
-        return manifest.value().provider_manifest_id.value() == arm_provider_id &&
-               manifest.value().provider_manifest_revision.value() ==
-                   revision(arm_provider_ref);
-      });
-  if (arm_provider_manifest == provider_manifests.end())
-    fail(arm_provider_id + " manifest has no exact qualified source");
-  // The manifest's whole offer closure is part of the selected compiler
-  // catalog even when this arm-only model does not instantiate a gripper.
-  for (const auto &offer : arm_provider_manifest->value().offered_capabilities) {
-    const auto selected = selector(catalog, offer.capability_id.value());
-    if (member(selected, "capability_definition_revision", "capability")
-            .as_string() != offer.capability_definition_revision.value())
-      fail(arm_provider_id +
-           " manifest capability differs from its exact qualified definition");
+  // OD-625: only a component with a command target creates a control domain,
+  // and only a domain's bindings reference the ros2_control provider. A
+  // target-less model component (a camera) selects no provider manifest.
+  if (!targets.empty()) {
+    const std::string arm_provider_id(kRos2ControlProviderId);
+    const auto &arm_provider_ref = catalog.require(
+        core::CatalogRecordKind::kProviderManifest, arm_provider_id);
+    const auto arm_provider_manifest = std::find_if(
+        provider_manifests.begin(), provider_manifests.end(),
+        [&](const auto &manifest) {
+          return manifest.value().provider_manifest_id.value() == arm_provider_id &&
+                 manifest.value().provider_manifest_revision.value() ==
+                     revision(arm_provider_ref);
+        });
+    if (arm_provider_manifest == provider_manifests.end())
+      fail(arm_provider_id + ".source", core::ProblemKind::missing);
+    // The manifest's whole offer closure is part of the selected compiler
+    // catalog even when this arm-only model does not instantiate a gripper.
+    for (const auto &offer : arm_provider_manifest->value().offered_capabilities) {
+      const auto selected = selector(catalog, offer.capability_id.value());
+      if (member(selected, "capability_definition_revision", "capability")
+              .as_string() != offer.capability_definition_revision.value())
+        fail(arm_provider_id + ".capabilities", core::ProblemKind::mismatch);
+    }
+    // The selected ROS provider manifest still offers the gripper
+    // capabilities; its offer closure needs their exact definitions without a
+    // gripper target.
+    if (!has_gripper)
+      for (const auto capability : kGripperCapabilities)
+        static_cast<void>(selector(catalog, capability));
   }
-  // The selected ROS provider manifest still offers the gripper capabilities;
-  // its offer closure needs their exact definitions without a gripper target.
-  if (!has_gripper)
-    for (const auto capability : kGripperCapabilities)
-      static_cast<void>(selector(catalog, capability));
   Array domains;
   Array bindings;
   // Arm-only models expose no synthetic gripper target or resource. A tool
@@ -1357,7 +1461,12 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
       {"component_type_revision", CanonicalValue(revision(component_ref))},
       {"model_role_bindings",
        CanonicalValue(Array{CanonicalValue(Object{
-           {"model_role_id", CanonicalValue(tool ? "tool_model" : "arm_model")},
+           // A camera's model is bound as `camera_model`: it is never the
+           // tool on its parent's flange (OD-471 F2).
+           {"model_role_id",
+            CanonicalValue(profile.camera_lane ? std::string(kCameraModelRoleId)
+                           : tool              ? std::string(kToolModelRoleId)
+                                               : std::string("arm_model"))},
            {"model_instance_id",
             CanonicalValue(component.component_id + ".model")},
        })})},
@@ -1386,7 +1495,8 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
       std::move(runtime_configuration),
       CanonicalValue(std::move(model_instance)),
       CanonicalValue(std::move(component_record)),
-      std::move(domains), std::move(bindings)};
+      std::move(domains), std::move(bindings),
+      compiled_attached_object_limits(component, component_type->value())};
 }
 
 [[nodiscard]] const CanonicalValue &find_record(const Array &rows,
@@ -1395,7 +1505,8 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
   const auto found = std::find_if(rows.begin(), rows.end(), [&](const auto &row) {
     return text(member(row, field, "record"), field) == value;
   });
-  if (found == rows.end()) fail("computed graph lacks " + std::string(value));
+  if (found == rows.end())
+    fail("computed_graph." + std::string(value), core::ProblemKind::missing);
   return *found;
 }
 
@@ -1422,8 +1533,8 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
                              "fb466dd341076cbdb6fc97558ad28bc46032d25daaf4d4bb9"
                              "d548bf642b83270"
                            : "sha256:"
-                             "65e6f4462981225916834490d4e3cb4d42b70611a2287e1b7"
-                             "6fdb1cbcabcb113")},
+                             "3091f21c31529cb1b386684fa603b6586b176b762bc24615e"
+                             "1fafc1b9df59e44")},
   });
 }
 
@@ -1456,8 +1567,7 @@ constexpr std::string_view kChatModelAlias = "assistant_model";
                 "model_endpoint_alias");
   };
   if (const auto found = mapping.find(kChatModelAlias); found != mapping.end())
-    fail("assistant_model_component_unresolved: " + std::string(kChatModelAlias) +
-         " is the chat alias; the assistant component binds it");
+    throw core::TypedError(core::MakeError("assistant_model_component_unresolved"));
   if (profiles.runtime) {
     const auto &endpoints =
         array(member(profiles.runtime->profile, "model_endpoints", "assistant profile"),
@@ -1466,25 +1576,24 @@ constexpr std::string_view kChatModelAlias = "assistant_model";
       static_cast<void>(unused);
       if (std::none_of(endpoints.begin(), endpoints.end(),
                        [&](const auto &endpoint) { return alias_of(endpoint) == alias; }))
-        fail("assistant_model_component_unresolved: " + alias +
-             " is not a model alias of the assistant profile");
+        throw core::TypedError(
+            core::MakeError("assistant_model_component_unresolved"));
     }
     for (const auto &endpoint : endpoints) {
       const auto &alias = alias_of(endpoint);
       if (alias == kChatModelAlias) continue;
       const auto mapped = mapping.find(alias);
       if (mapped == mapping.end() && ai_models.empty())
-        fail("assistant_ai_model_component_missing: the assistant profile needs "
-             "an AI model component");
+        throw core::TypedError(core::MakeError("assistant_ai_model_component_missing"));
       if (mapped == mapping.end() && ai_models.size() != 1U)
-        fail("assistant_model_component_unresolved: " + alias +
-             " needs an assistant_model_components entry");
+        throw core::TypedError(
+            core::MakeError("assistant_model_component_unresolved"));
       const auto selected = mapped == mapping.end()
                                 ? ai_models.begin()
                                 : ai_models.find(mapped->second);
       if (selected == ai_models.end())
-        fail("assistant_model_component_unresolved: " + mapped->second +
-             " is not an AI model component");
+        throw core::TypedError(
+            core::MakeError("assistant_model_component_unresolved"));
       model_aliases.emplace_back(
           alias, CanonicalValue(Object{
                      {"external_resource_alias", CanonicalValue(selected->first)},
@@ -1499,8 +1608,8 @@ constexpr std::string_view kChatModelAlias = "assistant_model";
     const auto &chat = *profiles.chat;
     const auto model = ai_models.find(chat.model_component_id);
     if (model == ai_models.end())
-      fail("assistant_model_component_unresolved: " + chat.model_component_id +
-           " is not an AI model component");
+      throw core::TypedError(
+          core::MakeError("assistant_model_component_unresolved"));
     const auto &endpoints =
         array(member(chat.profile.profile, "model_endpoints", "assistant profile"),
               "assistant profile.model_endpoints");
@@ -1509,7 +1618,7 @@ constexpr std::string_view kChatModelAlias = "assistant_model";
                                          return alias_of(row) == kChatModelAlias;
                                        });
     if (endpoint == endpoints.end())
-      fail("assistant profile has incomplete mode aliases");
+      fail("assistant_profile.mode_aliases", core::ProblemKind::incomplete);
     model_aliases.emplace_back(
         std::string(kChatModelAlias),
         CanonicalValue(Object{
@@ -1542,6 +1651,56 @@ constexpr std::string_view kChatModelAlias = "assistant_model";
   });
 }
 
+// The exact component types of the graph's components (models and
+// model-free; authored and derived).
+[[nodiscard]] std::vector<QualifiedComponentType> selected_component_types(
+    const GraphRevisionVerifiedCellGraph &graph,
+    const std::vector<ActivationPreparedIoType> &io_types,
+    std::span<const QualifiedComponentType> component_types) {
+  std::vector<QualifiedComponentType> types;
+  for (const auto &component : graph.graph().controllable_components) {
+    const auto same = [&](const QualifiedComponentType &type) {
+      return type.value().component_type_id == component.component_type_id &&
+             type.value().component_type_revision == component.component_type_revision;
+    };
+    if (std::any_of(types.begin(), types.end(), same)) continue;
+    if (const auto found = std::find_if(component_types.begin(), component_types.end(), same);
+        found != component_types.end()) {
+      types.push_back(*found);
+      continue;
+    }
+    const auto derived = std::find_if(io_types.begin(), io_types.end(),
+                                      [&](const auto &row) { return same(row.type); });
+    if (derived == io_types.end())
+      fail("components[" + component.controllable_component_id.value() + "].component_type_id",
+           core::ProblemKind::unknown_reference);
+    types.push_back(derived->type);
+  }
+  return types;
+}
+
+// Whether a selected command target names a model planning group. The
+// cell-global native projections (collision.query.*) select a planning group,
+// so a cell whose targets have none (no robot, body-only components) cannot
+// prepare them and does not offer them.
+[[nodiscard]] bool any_model_group_role(
+    std::span<const QualifiedComponentType> types) {
+  return std::any_of(types.begin(), types.end(), [](const auto &type) {
+    const auto &targets = type.value().command_targets;
+    return std::any_of(targets.begin(), targets.end(), [](const auto &target) {
+      return !target.model_group_roles.empty();
+    });
+  });
+}
+
+// The cell capabilities that need a native projection of a planning group:
+// members of core's closed native-projection set.
+[[nodiscard]] bool needs_planning_group_projection(std::string_view capability) {
+  return std::find(core::kNativeProjectionCapabilityIds.begin(),
+                   core::kNativeProjectionCapabilityIds.end(),
+                   capability) != core::kNativeProjectionCapabilityIds.end();
+}
+
 // Every controller profile's description (its model URDF so far) with
 // the static frames of the composed cell appended: its own
 // offset frames, the mounts on it and a process-less mounted child's fixed
@@ -1569,24 +1728,7 @@ constexpr std::string_view kChatModelAlias = "assistant_model";
                        std::move(offset_frame_roles), asset.payload});
   }
   // The exact type closure of the graph's components (models and model-free).
-  std::vector<QualifiedComponentType> types;
-  for (const auto &component : graph.graph().controllable_components) {
-    const auto same = [&](const QualifiedComponentType &type) {
-      return type.value().component_type_id == component.component_type_id &&
-             type.value().component_type_revision == component.component_type_revision;
-    };
-    if (std::any_of(types.begin(), types.end(), same)) continue;
-    if (const auto found = std::find_if(component_types.begin(), component_types.end(), same);
-        found != component_types.end()) {
-      types.push_back(*found);
-      continue;
-    }
-    const auto derived = std::find_if(io_types.begin(), io_types.end(),
-                                      [&](const auto &row) { return same(row.type); });
-    if (derived == io_types.end())
-      fail(component.controllable_component_id.value() + " has no qualified component type");
-    types.push_back(derived->type);
-  }
+  const auto types = selected_component_types(graph, io_types, component_types);
   const auto composition = compose_cell_occurrences(graph, assets, types);
   Array profiles;
   for (const auto &row : array(member(configuration, "controller_profiles", "configuration"),
@@ -1605,6 +1747,47 @@ constexpr std::string_view kChatModelAlias = "assistant_model";
 }
 
 } // namespace
+
+std::string published_frame_prefix(const ActivationDeploymentIntent &intent,
+                                   std::span<const ActivationComponentProfile> profiles,
+                                   const std::string &component_id) {
+  const auto index_of = [&](const std::string &id) {
+    const auto found = std::find_if(intent.components.begin(), intent.components.end(),
+                                    [&](const auto &row) { return row.component_id == id; });
+    if (found == intent.components.end())
+      throw std::logic_error("published frame prefix: " + id + " is not a component");
+    return static_cast<std::size_t>(found - intent.components.begin());
+  };
+  // The intent validated the rows: each has `parent` and `child` with a
+  // `component_id`, and a component is the child of at most one row.
+  const auto parent_of = [&](const std::string &id) -> std::optional<std::string> {
+    for (const auto &row : intent.attachments.as_array()) {
+      if (row.find_object_member("child")->find_object_member("component_id")->as_string() == id)
+        return row.find_object_member("parent")->find_object_member("component_id")->as_string();
+    }
+    return std::nullopt;
+  };
+  const auto publishes_own_frames = [&](const std::string &id) {
+    const auto index = index_of(id);
+    const auto &profile = profiles[index];
+    if (profile.runtime_kind != ActivationRuntimeKind::kRos2Control || !profile.lane)
+      return false;
+    if (!is_tool(profile)) return true;
+    const auto *runtime =
+        intent.components[index].configuration.find_object_member("runtime_configuration");
+    const auto *grippers = runtime == nullptr
+        ? nullptr : runtime->find_object_member("gripper_target_configurations");
+    return grippers != nullptr && std::ranges::any_of(
+        array(*grippers, "gripper_target_configurations"), [&](const auto &row) {
+          return text(member(row, "controllable_component_id", "gripper target"),
+                      "gripper component") == id && gripper_target_publishes_frames(row);
+        });
+  };
+  return intent.components[index_of(frame_publisher(component_id, parent_of,
+                                                    publishes_own_frames))]
+      .frame_prefix;
+}
+
 
 std::vector<std::string> grip_body_links(const core::ComponentTypeDTO &type,
                                          const core::ModelAssetDTO &asset,
@@ -1673,21 +1856,35 @@ std::optional<core::ComponentDefaultTcpDTO> compiled_default_tcp(
   // Typed: the GUI explains both by their catalog code; the text is unchanged.
   if (component.default_tcp.has_value()) {
     if (std::find(tcps.begin(), tcps.end(), *component.default_tcp) == tcps.end())
-      throw core::TypedError("component_default_tcp_unknown",
-          "Activation Deployment compiler: component_default_tcp_unknown: " +
-              component.component_id + " default_tcp {" +
-              component.default_tcp->command_target_id.value() + ", " +
-              component.default_tcp->frame_role_id.value() +
-              "} is not a TCP of its targets");
+      throw core::TypedError(core::MakeError("component_default_tcp_unknown"));
     return component.default_tcp;
   }
   if (declared.size() == 1U) return declared.front();
   if (!tcps.empty())
-    throw core::TypedError("component_default_tcp_required",
-        "Activation Deployment compiler: component_default_tcp_required: " +
-            component.component_id + " has TCPs on " +
-            std::to_string(declared.size()) + " targets; choose its default_tcp");
+    throw core::TypedError(core::MakeError("component_default_tcp_required"));
   return std::nullopt;
+}
+
+std::vector<core::CarriedObjectTargetLimitDTO> compiled_attached_object_limits(
+    const ActivationDeploymentComponent &component,
+    const core::ComponentTypeDTO &type) {
+  std::vector<core::CarriedObjectTargetLimitDTO> limits;
+  limits.reserve(type.command_targets.size());
+  for (const auto &target : type.command_targets) {
+    auto limit = target.max_attached_objects;
+    // The Deployment's override of the type's limit (validated at parse).
+    if (const auto *settings = component.target_settings.find_object_member(
+            target.command_target_id.value())) {
+      if (const auto *authored =
+              settings->find_object_member("max_attached_objects")) {
+        limit = static_cast<std::uint64_t>(
+            std::get<double>(authored->storage()));
+      }
+    }
+    limits.push_back({core::ControllableComponentId(component.component_id),
+                      target.command_target_id, limit});
+  }
+  return limits;
 }
 
 CanonicalValue compile_activation_deployment(
@@ -1709,14 +1906,40 @@ CanonicalValue compile_activation_deployment(
   if (authored_intent.components.size() != component_profiles.size() ||
       physical_count != prepared_models.size() ||
       io_types.size() + physical_count != authored_intent.components.size()) {
-    fail("component/profile/model joins differ in size");
+    invariant();
   }
   const auto &intent = authored_intent;
   // Each authored mount becomes one graph attachment, identified by its child
   // (one parent per child). The cell graph and structural validation own
   // references, interfaces, accepted tags and capacity.
+  // A camera's hand-eye record sits beside the mount pose it was made for
+  // (OD-471 F4): checked here, never compiled into the graph (no runtime
+  // effect, so editing only the record restarts nothing).
+  const auto camera_profile = [&](const std::string &component_id) {
+    const auto found = std::find_if(
+        component_profiles.begin(), component_profiles.end(),
+        [&](const auto &profile) { return profile.component_id == component_id; });
+    if (found == component_profiles.end() || !found->camera_lane)
+      fail("components[" + component_id + "].calibration", core::ProblemKind::not_allowed);
+  };
+  for (const auto &component : intent.components) {
+    if (!component.calibration) continue;
+    camera_profile(component.component_id);
+    check_camera_calibration(*component.calibration,
+                             component.root_pose_in_cell ? &*component.root_pose_in_cell
+                                                         : nullptr,
+                             component.component_id + ".calibration");
+  }
   Array attachments;
   for (const auto &row : array(intent.attachments, "attachments")) {
+    if (const auto *calibration = row.find_object_member("calibration")) {
+      const auto &child = text(
+          member(member(row, "child", "attachment"), "component_id", "attachment"),
+          "attachment child");
+      camera_profile(child);
+      check_camera_calibration(*calibration, row.find_object_member("pose"),
+                               "attachment of " + child + ".calibration");
+    }
     const auto endpoint = [&](std::string_view end) {
       const auto &value = member(row, end, "attachment");
       return CanonicalValue(Object{
@@ -1800,23 +2023,19 @@ CanonicalValue compile_activation_deployment(
                            !is_model_free_runtime_kind(profile.runtime_kind);
                   })) {
     const auto lacking = lacking_ros_controller_profile();
-    fail("mixed native and ROS runtime compositions are not yet supported: "
-         "component " +
-         lacking->component_id + " (profile " + lacking->component_profile_id +
-         ") has no ROS controller profile in the catalog");
+    fail("components[" + lacking->component_id + "].configuration.runtime_kind",
+         core::ProblemKind::unsupported, lacking->component_profile_id);
   }
   if (!ros2_control) {
     const auto lacking = lacking_ros_controller_profile();
-    fail("component " + lacking->component_id + " (profile " +
-         lacking->component_profile_id +
-         ") has no ROS controller profile in the catalog");
+    fail("components[" + lacking->component_id + "].component_profile_id",
+         core::ProblemKind::missing, lacking->component_profile_id);
   }
   if (ros2_control) {
     if (const auto lacking = lacking_ros_controller_profile();
         lacking != component_profiles.end()) {
-      fail("component " + lacking->component_id + " (profile " +
-           lacking->component_profile_id +
-           ") has no ROS controller profile in the catalog");
+      fail("components[" + lacking->component_id + "].component_profile_id",
+           core::ProblemKind::missing, lacking->component_profile_id);
     }
   }
   const std::string runtime_profile_id =
@@ -1830,29 +2049,28 @@ CanonicalValue compile_activation_deployment(
     }
   }
   if (selected_profiles.size() != 1U)
-    fail("execution runtime profile selection is not exact");
+    fail("runtime_profiles", core::ProblemKind::cardinality);
   if (intent.components.empty()) {
     if (!object(intent.policies, "policies").empty()) {
-      fail("empty Deployment has no component policies");
+    fail("components", core::ProblemKind::empty);
     }
     if (intent.assistant_profile_id.has_value()) {
-      fail("assistant_ai_model_component_missing: an empty Deployment has no "
-           "AI model component");
+      throw core::TypedError(core::MakeError("assistant_ai_model_component_missing"));
     }
-    auto authored = ros2_control_execution_runtime_contract::empty_host_deployment(
-        runtime_cell_id, catalog_value(runtime_ref)).as_object();
-    authored.emplace_back("compatibility", CanonicalValue(Object{
-        {"provides", CanonicalValue(Array{})},
-        {"tags", CanonicalValue(Array{})},
-    }));
+    const auto authored = ros2_control_execution_runtime_contract::empty_host_deployment(
+        runtime_cell_id, catalog_value(runtime_ref));
     return compute_deployment_artifact_revision(
-        parse_strict_json_model_yaml(canonical_json(CanonicalValue(std::move(authored)))), selected_profiles).normalized_authored_root();
+        parse_strict_json_model_yaml(canonical_json(authored)), selected_profiles).normalized_authored_root();
   }
   const std::string runtime_id =
       std::string(ros2_control_execution_runtime_contract::kCellHostRuntimeUnitId);
   if (ros2_control) {
+    // OD-475 (I2, I3): every published frame has one owner. The execution
+    // host publishes cell → <prefix><root link> for every root component
+    // (OD-471 F1), so two roots publishing the same root frame (two
+    // unprefixed URDFs rooted at `world`, or a root passive tool) collide
+    // like any other frame; no root frame is shared.
     std::map<std::string, std::string> frame_owners;
-    bool shared_world_seen = false;
     for (std::size_t index = 0; index < intent.components.size(); ++index) {
       const auto &component = intent.components[index];
       if (is_model_free_runtime_kind(component_profiles[index].runtime_kind))
@@ -1867,21 +2085,20 @@ CanonicalValue compile_activation_deployment(
       }
       for (const auto &custom : component.custom_tcps)
         urdf.links.push_back({custom.tcp_id, std::nullopt, {}, {}});
+      // Under the prefix of the component whose launch publishes them.
+      const auto prefix =
+          published_frame_prefix(intent, component_profiles, component.component_id);
       for (const auto &link : urdf.links) {
-        // Only the unprefixed root world is the shared global parent. A
-        // prefixed link named world is still a component-owned published frame.
-        const bool shared_world = component.frame_prefix.empty() && link.name == "world" &&
-            std::none_of(urdf.joints.begin(), urdf.joints.end(), [&](const auto &joint) {
-              return joint.child_link_name == link.name;
-            });
-        const auto frame = component.frame_prefix + link.name;
-        if (shared_world && shared_world_seen) continue;
+        const auto frame = prefix + link.name;
         const auto [owner, inserted] = frame_owners.emplace(frame, component.component_id);
         if (!inserted) {
-          fail("published TF frame collision: " + frame + " between " +
-               owner->second + " and " + component.component_id);
+          link::ErrorDetailsComponentReferenceT details;
+          details.frame_id = frame;
+          details.component_id = component.component_id;
+          details.target_component_id = owner->second;
+          throw core::TypedError(
+              core::MakeError("deployment_frame_collision", std::move(details)));
         }
-        if (shared_world) shared_world_seen = true;
       }
     }
   }
@@ -1899,14 +2116,15 @@ CanonicalValue compile_activation_deployment(
                         [&](const auto &value) {
                           return value.component_id == component.component_id;
                         }) != 1)
-        fail("model-free component has no exact qualified derived type");
+        fail("components[" + component.component_id + "].component_type_id",
+             core::ProblemKind::missing);
       const auto &type_ref =
           catalog.require(core::CatalogRecordKind::kComponentType,
                           found->type.value().component_type_id.value());
       if (revision(type_ref) !=
           found->type.value().component_type_revision.value())
-        fail("model-free derived component type differs from actual catalog "
-             "referent");
+        fail("components[" + component.component_id + "].component_type_id",
+             core::ProblemKind::integrity_failed);
       auto configuration =
           ros2_control_execution_runtime_contract::empty_host_configuration();
       // The normalized wrapper holds exactly the unit rows of its kind.
@@ -1929,12 +2147,14 @@ CanonicalValue compile_activation_deployment(
                {"runtime_unit_ids",
                 CanonicalValue(Array{CanonicalValue(runtime_id)})}}),
            {},
-           {}});
+           {},
+           compiled_attached_object_limits(component, found->type.value())});
     } else {
       projections.push_back(
           project_component(component, component_profiles[index],
                             prepared_model(index), catalog, runtime_id,
-                            provider_manifests, component_types));
+                            provider_manifests, component_types, intent,
+                            component_profiles));
     }
   }
 
@@ -1958,8 +2178,8 @@ CanonicalValue compile_activation_deployment(
     const auto *ref = row.find_object_member("device_address_ref");
     if (ref != nullptr &&
         !device_address_refs.insert(text(*ref, "device_address_ref")).second) {
-      fail("real_device_address_duplicate: more than one Real component names "
-           "device_address_ref " + text(*ref, "device_address_ref"));
+      // Its own catalog code; the repeated reference is a value (no member yet).
+      throw core::TypedError(core::MakeError("real_device_address_duplicate"));
     }
   }
 
@@ -1995,11 +2215,13 @@ CanonicalValue compile_activation_deployment(
         const auto &projection = projections[index];
         if (member(projection.runtime_configuration, name,
                    "runtime configuration") != expected) {
-          fail("grouped native components disagree on " + std::string(name));
+          fail("components[" + component_profiles[index].component_id +
+                   "].runtime_configuration." + std::string(name),
+               core::ProblemKind::mismatch);
         }
       }
     }
-    using MergedFields = std::array<std::string_view, 13U>;
+    using MergedFields = std::array<std::string_view, 15U>;
     // One ROS runtime unit hosts every component and each component
     // keeps its own controller profile, fault Stop profile, authored
     // gripper target rows and stream defaults; the ROS runtime schema has no
@@ -2011,7 +2233,8 @@ CanonicalValue compile_activation_deployment(
         "io_provider_devices",         "pose_sources",
         "ai_models",                   "component_streams",
         "lifecycle_command_timeouts",  "robot_controllers",
-        "sensors"};
+        "sensors",                     "root_frame_prefixes",
+        "published_frame_prefixes"};
     for (const std::string_view name : merged_fields) {
       if (name.empty()) continue;
       Array combined;
@@ -2045,6 +2268,14 @@ CanonicalValue compile_activation_deployment(
       runtime_configuration = object_with(runtime_configuration, std::string(name),
                                           CanonicalValue(std::move(combined)));
     }
+  }
+  // A merged unit or a standalone tool needs an empty seed when no
+  // component supplies one. A single measured arm may omit it (OD-564).
+  if (runtime_configuration.find_object_member("initial_joint_positions_rad") == nullptr &&
+      (projections.size() > 1U ||
+       (physical != component_profiles.end() && is_tool(*physical)))) {
+    runtime_configuration = object_with(runtime_configuration, "initial_joint_positions_rad",
+                                        CanonicalValue(Array{}));
   }
 
   Array models;
@@ -2119,13 +2350,13 @@ CanonicalValue compile_activation_deployment(
                          [&](const auto &component) {
                            return component.component_id == *selected;
                          }))
-          throw core::TypedError(
-              "collision_rule_selection_unresolved",
-              "Activation Deployment compiler: "
-              "collision_rule_selection_unresolved: collision rule '" +
-                  rule.rule_id + "' selects component '" + *selected +
-                  "', which is no component of the Deployment",
-              {{"collision_rule_id", rule.rule_id}, {"component_id", *selected}});
+        {
+          link::ErrorDetailsCollisionT details;
+          details.collision_rule_id = rule.rule_id;
+          details.component_id = *selected;
+          throw core::TypedError(core::MakeError(
+              "collision_rule_selection_unresolved", std::move(details)));
+        }
       }
     }
   }
@@ -2309,7 +2540,8 @@ CanonicalValue compile_activation_deployment(
               ++joint_index;
             }
             if (joint_index == joints.size())
-              fail("arm resource " + resource_id + " has no source joint");
+              fail("resources[" + resource_id + "].source_joint_name",
+                   core::ProblemKind::missing);
             const auto &joint = joints[joint_index];
             const auto &limit = *limits.at(joint);
             Object resource_limit{
@@ -2329,8 +2561,8 @@ CanonicalValue compile_activation_deployment(
                 jerk != nullptr) {
               const auto *value = std::get_if<double>(&jerk->storage());
               if (value == nullptr || !std::isfinite(*value) || *value <= 0.0) {
-                fail("controlled Stop max_jerk_rad_s3 for joint " + joint +
-                     " must be a finite positive number");
+                fail("configuration.controlled_stop_limits[" + joint + "].max_jerk_rad_s3",
+                     core::ProblemKind::out_of_range);
               }
               resource_limit.emplace_back(
                   "max_jerk", CanonicalValue(Object{
@@ -2347,26 +2579,13 @@ CanonicalValue compile_activation_deployment(
               {"per_resource_limits", CanonicalValue(std::move(resource_limits))},
               {"allow_natural_completion_on_short_path", member(controlled, "allow_natural_completion_on_short_path", "controlled stop")},
           };
-          const auto *legacy_fallback =
-              controlled.find_object_member("recoverable_substitution_mode");
           const auto *fallback_modes =
               controlled.find_object_member("fallback_stop_modes");
-          if (legacy_fallback && fallback_modes)
-            fail("controlled Stop has conflicting fallback fields");
-          if (legacy_fallback) {
-            if (text(member(controlled, "stop_mode", "controlled stop"),
-                     "stop mode") != "soft_on_path" ||
-                text(*legacy_fallback, "legacy fallback") != "spring_back_hold")
-              fail("invalid legacy Stop fallback");
-            controlled_parameters.emplace_back(
-                "fallback_stop_modes",
-                CanonicalValue(Array{CanonicalValue("spring_back_hold")}));
-          }
           if (fallback_modes) {
             const auto &modes =
                 array(*fallback_modes, "controlled Stop fallbacks");
             if (modes.size() > 2U)
-              fail("too many Stop fallbacks");
+              fail("configuration.stop_fallbacks", core::ProblemKind::too_large);
             const auto &primary =
                 text(member(controlled, "stop_mode", "controlled stop"),
                      "stop mode");
@@ -2380,8 +2599,7 @@ CanonicalValue compile_activation_deployment(
                                   : mode == "spring_back_fast" ? 2
                                                                : -1;
               if (current <= previous)
-                fail("Stop fallbacks must be ordered below primary, excluding "
-                     "hard");
+                fail("configuration.stop_fallbacks", core::ProblemKind::not_canonical);
               previous = current;
             }
             if (!modes.empty())
@@ -2393,7 +2611,8 @@ CanonicalValue compile_activation_deployment(
               max_stop != nullptr) {
             const auto *seconds = std::get_if<double>(&max_stop->storage());
             if (seconds == nullptr || !std::isfinite(*seconds) || *seconds <= 0.0) {
-              fail("controlled Stop max_stop_time_s must be a finite positive number");
+              fail("configuration.controlled_stop_limits.max_stop_time_s",
+                   core::ProblemKind::out_of_range);
             }
             controlled_parameters.emplace_back("max_stop_time_s", CanonicalValue(*seconds));
           }
@@ -2416,16 +2635,23 @@ CanonicalValue compile_activation_deployment(
         }
       }
     }
-    // Every native component uses the generic component lifecycle provider.
-    for (const auto capability : kLifecycleCapabilities) {
-      static_cast<void>(selector(catalog, capability));
-    }
-    if (ros2_control) {
-      static_cast<void>(selector(catalog, "component.lifecycle.recover"));
+    // Every native component with a command target uses the generic
+    // component lifecycle provider: its control domain's bindings require
+    // these definitions. A target-less model component (a camera, OD-625)
+    // has no domain and selects none; the cell's applicability closure
+    // refuses a definition nothing requires.
+    if (!targets.empty()) {
+      for (const auto capability : kLifecycleCapabilities) {
+        static_cast<void>(selector(catalog, capability));
+      }
+      if (ros2_control) {
+        static_cast<void>(selector(catalog, "component.lifecycle.recover"));
+      }
     }
   }
   // Model-free provider families: the I/O signal provider, the pose
-  // source and the AI model. Each selects its exact maintained manifest once.
+  // source, the AI model and the perception part list. Each selects its
+  // exact maintained manifest once.
   struct ModelFreeProvider final {
     std::string_view manifest_id;
     std::string_view instance_prefix;
@@ -2441,6 +2667,9 @@ CanonicalValue compile_activation_deployment(
   ModelFreeProvider ai_model_provider{kAiModelProviderManifestId,
                                       "provider.ai_model.",
                                       "ai_model.binding.", {}, {}};
+  ModelFreeProvider perception_provider{kPerceptionProviderManifestId,
+                                        "provider.perception.",
+                                        "perception.binding.", {}, {}};
   const auto provider_for =
       [&](std::string_view component_id) -> ModelFreeProvider & {
     const auto profile = std::find_if(
@@ -2452,6 +2681,9 @@ CanonicalValue compile_activation_deployment(
     if (profile != component_profiles.end() &&
         profile->runtime_kind == ActivationRuntimeKind::kAiModel)
       return ai_model_provider;
+    if (profile != component_profiles.end() &&
+        profile->runtime_kind == ActivationRuntimeKind::kPerception)
+      return perception_provider;
     return io_provider;
   };
   const auto select_manifest = [&](ModelFreeProvider &provider) {
@@ -2466,7 +2698,7 @@ CanonicalValue compile_activation_deployment(
                      revision(*provider.manifest);
         });
     if (actual == provider_manifests.end())
-      fail(manifest_id + " manifest has no exact qualified source");
+      fail(manifest_id + ".source", core::ProblemKind::missing);
     provider.offers = actual->value().offered_capabilities;
     // The manifest's complete offer closure remains selected even when this
     // device only instantiates inputs. A capability offer does not install an
@@ -2475,9 +2707,7 @@ CanonicalValue compile_activation_deployment(
       const auto selected = selector(catalog, offer.capability_id.value());
       if (member(selected, "capability_definition_revision", "capability")
               .as_string() != offer.capability_definition_revision.value())
-        fail(manifest_id +
-             " manifest capability differs from its exact qualified "
-             "definition");
+        fail(manifest_id + ".capabilities", core::ProblemKind::mismatch);
     }
   };
   // A robot controller owner, a sensor, the assistant and a simulator have no
@@ -2489,7 +2719,8 @@ CanonicalValue compile_activation_deployment(
                                 (row.runtime_kind == ActivationRuntimeKind::kRobotController ||
                                  row.runtime_kind == ActivationRuntimeKind::kSensor ||
                                  row.runtime_kind == ActivationRuntimeKind::kAssistant ||
-                                 row.runtime_kind == ActivationRuntimeKind::kSimulator);
+                                 row.runtime_kind == ActivationRuntimeKind::kSimulator ||
+                                 row.runtime_kind == ActivationRuntimeKind::kDataExchange);
                        });
   };
   for (const auto &prepared : io_types) {
@@ -2513,11 +2744,11 @@ CanonicalValue compile_activation_deployment(
                             "capability").as_string();
         });
     if (offer == provider.offers.end())
-      fail("model-free binding has no exact qualified capability offer");
+      fail("binding.capability_id", core::ProblemKind::missing);
     Array endpoint_bindings;
     for (const auto &role : offer->required_endpoint_role_ids) {
       if (role.value() != "io_signal_service")
-        fail("I/O offer endpoint role has no qualified runtime projection");
+        fail("provider_manifests.endpoint_role_ids", core::ProblemKind::missing);
       endpoint_bindings.emplace_back(Object{
           {"endpoint_role_id", CanonicalValue(role.value())},
           {"source_kind", CanonicalValue("runtime_unit")},
@@ -2572,14 +2803,17 @@ CanonicalValue compile_activation_deployment(
                      prepared.type.value().component_type_revision.value())},
                 {"command_target_id",
                  CanonicalValue(target.command_target_id.value())}})));
-    for (const auto capability :
-         {"component.lifecycle.observe", "component.lifecycle.prepare",
-          "component.lifecycle.enable", "component.lifecycle.disable",
-          "component.lifecycle.recover"})
-      static_cast<void>(selector(catalog, capability));
+    // The lifecycle definitions come with the provider manifest's offer
+    // closure (select_manifest): the I/O, pose-source and AI-model providers
+    // offer them, the perception provider does not, and the cell's
+    // applicability closure refuses a definition nothing requires (OD-625).
   }
   const auto &logical = catalog.require(core::CatalogRecordKind::kProviderManifest,
                                         "manyforge.provider.logical_scene");
+  // The two native-projection bindings need a planning group of a selected
+  // command target (actual types, derived ones included).
+  const bool has_planning_group = any_model_group_role(
+      selected_component_types(computed, io_types, component_types));
   for (const auto capability : kCellCapabilities) {
     std::string normalized(capability);
     std::replace(normalized.begin(), normalized.end(), '.', '-');
@@ -2588,7 +2822,11 @@ CanonicalValue compile_activation_deployment(
             runtime_cell_id.value() + "." + normalized + ".provider")},
         {"capability_provider_binding_revision", CanonicalValue(std::string(kZeroDigest))},
     };
+    // Selected for every row: the logical scene manifest's offer closure keeps
+    // all its definitions (OD-625), the binding is what is omitted.
     const auto selected_capability = selector(catalog, capability);
+    if (!has_planning_group && needs_planning_group_projection(capability))
+      continue;
     for (const auto &selected : object(selected_capability, "selector")) {
       row.push_back(selected);
     }
@@ -2649,7 +2887,7 @@ CanonicalValue compile_activation_deployment(
     }
   std::optional<CanonicalValue> assistant;
   if (intent.assistant_profile_id.has_value() != assistant_profiles.runtime.has_value())
-    fail("assistant profile has no repository-owned source");
+    fail("assistant_profiles.source", core::ProblemKind::missing);
   if (assistant_profiles.runtime || assistant_profiles.chat) {
     // Component id -> served model of every AI model component.
     std::map<std::string, std::string, std::less<>> ai_models;
@@ -2662,7 +2900,8 @@ CanonicalValue compile_activation_deployment(
             return value.component_id == component_profiles[index].component_id;
           });
       if (found == io_types.end())
-        fail("AI model component has no prepared configuration");
+        fail("components[" + component_profiles[index].component_id + "].configuration",
+             core::ProblemKind::missing);
       ai_models.emplace(
           found->component_id,
           text(member(array(member(found->normalized_configuration,
@@ -2744,8 +2983,14 @@ CanonicalValue compile_activation_deployment(
                       text(member(right, "stop_escalation_stage_id", "stage"), "stage"));
   });
 
-  const bool has_policies =
-      physical_count != 0U || !intent.policies.as_object().empty();
+  std::vector<core::CarriedObjectTargetLimitDTO> attached_object_limits;
+  for (const auto &projection : projections)
+    attached_object_limits.insert(attached_object_limits.end(),
+                                  projection.attached_object_limits.begin(),
+                                  projection.attached_object_limits.end());
+  const bool has_policies = physical_count != 0U ||
+                            !attached_object_limits.empty() ||
+                            !intent.policies.as_object().empty();
   Object policies;
   if (has_policies) {
     policies = {
@@ -2760,6 +3005,11 @@ CanonicalValue compile_activation_deployment(
     if (const auto *sources =
             intent.policies.find_object_member("scene_pose_sources"))
       policies.emplace_back("scene_pose_sources", *sources);
+    // The one carrier of the effective limits to the retained bundle; the
+    // shared Deployment decoder below owns row validation and ordering.
+    if (!attached_object_limits.empty())
+      policies.emplace_back("attached_object_limits",
+                            EncodeAttachedObjectLimits(attached_object_limits));
     // The shared Deployment decoder below owns row and graph validation.
     if (const auto *streams =
             intent.policies.find_object_member("component_streams"))
@@ -2791,8 +3041,6 @@ CanonicalValue compile_activation_deployment(
   };
   if (has_policies)
     root.emplace_back("policies", CanonicalValue(std::move(policies)));
-  if (intent.compatibility.has_value())
-    root.emplace_back("compatibility", *intent.compatibility);
   if (assistant.has_value())
     root.emplace_back("assistant", std::move(*assistant));
   CanonicalValue authored(std::move(root));
@@ -2804,8 +3052,7 @@ CanonicalValue compile_activation_deployment(
       preliminary.applicability_inputs().value().capability_provider_bindings,
       selected_profiles, provider_manifests);
   if (!derived.ok())
-    fail("model-free provider derivation: " +
-         derived.error().details.at("reason"));
+    throw core::TypedError(derived.error());
   if (!derived.value().provider_domains.empty()) {
     auto graph_value = member(authored, "graph", "Deployment");
     auto domains = member(graph_value, "control_domains", "graph").as_array();

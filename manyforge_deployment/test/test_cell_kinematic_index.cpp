@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <optional>
@@ -832,6 +833,139 @@ TEST(CellKinematicIndexToolQueries, EndEffectorEntryIsTheDefaultMark) {
             Entry("base", "arm", "flange"));
   EXPECT_EQ(d::CellKinematicIndex(chained).end_effector_entry(Id("arm"), arm),
             Entry("tool", "gripper", "tcp"));
+}
+
+// OD-471 F2: a camera (its model bound as `camera_model`) on the flange beside
+// the tool is never the tool, primary mark or not; alone on the flange it
+// leaves the robot's own End-effector TCP.
+c::CellGraphDTO WithCamera(c::CellGraphDTO graph, std::string_view camera) {
+  for (auto& row : graph.controllable_components)
+    if (row.controllable_component_id == Id(camera))
+      for (auto& role : row.model_role_bindings)
+        role.model_role_id = c::ModelRoleId(std::string(d::kCameraModelRoleId));
+  return graph;
+}
+
+TEST(CellKinematicIndexToolQueries, ACameraBesideTheToolIsNeverTheTool) {
+  const c::CommandTargetId arm("arm");
+  // Camera first in edge order, the tool second, neither primary.
+  const auto camera_first = WithDefault(
+      WithCamera(Graph({{"arm", {"arm.model"}},
+                        {"camera", {"camera.model"}},
+                        {"nozzle", {"nozzle.model"}}},
+                       {{"arm", "flange", "camera"}, {"arm", "flange", "nozzle"}}),
+                 "camera"),
+      "nozzle", "nozzle", "tip");
+  const d::CellKinematicIndex index(camera_first);
+  ASSERT_NE(index.tool_on(Id("arm"), "flange"), nullptr);
+  EXPECT_EQ(*index.tool_on(Id("arm"), "flange"), Id("nozzle"));
+  EXPECT_EQ(index.end_effector_entry(Id("arm"), arm), Entry("nozzle", "nozzle", "tip"));
+  // A primary mark on the camera is not honoured as the tool.
+  const d::CellKinematicIndex marked(WithPrimary(camera_first, "camera"));
+  EXPECT_EQ(*marked.tool_on(Id("arm"), "flange"), Id("nozzle"));
+  // The camera is still mounted and carried.
+  EXPECT_EQ(index.children_of(Id("arm")),
+            (std::vector<c::ControllableComponentId>{Id("camera"), Id("nozzle")}));
+  EXPECT_TRUE(index.carries(Id("arm"), Id("camera")));
+  // A camera alone: no tool, so the robot's own default TCP.
+  const auto camera_only = WithDefault(
+      WithCamera(Graph({{"arm", {"arm.model"}}, {"camera", {"camera.model"}}},
+                       {{"arm", "flange", "camera"}}),
+                 "camera"),
+      "arm", "arm", "tcp");
+  const d::CellKinematicIndex alone(camera_only);
+  EXPECT_EQ(alone.tool_on(Id("arm"), "flange"), nullptr);
+  EXPECT_EQ(alone.end_effector_entry(Id("arm"), arm), Entry("arm", "arm", "tcp"));
+}
+
+// Components whose models are bound as tools (`tool_model`).
+c::CellGraphDTO WithTools(c::CellGraphDTO graph,
+                          const std::vector<std::string_view>& tools) {
+  for (auto& row : graph.controllable_components)
+    for (const auto tool : tools)
+      if (row.controllable_component_id == Id(tool))
+        for (auto& role : row.model_role_bindings)
+          role.model_role_id = c::ModelRoleId(std::string(d::kToolModelRoleId));
+  return graph;
+}
+
+// OD-478 Q5: arm flange -> D435 bracket (a passive tool with its own TCP) ->
+// gripper on the bracket's `flange`, the camera on its `camera_seat`. A tool
+// carrying a tool on its `flange` passes through to it: the arm's tool and
+// End-effector TCP are the gripper's; with nothing on its flange the bracket
+// is the tool, its TCP the End-effector TCP; a primary mark beside it decides
+// between two tools on the arm's flange.
+TEST(CellKinematicIndexToolQueries, TheToolOnAPassiveToolsFlangeIsTheArmsTool) {
+  const c::CommandTargetId arm("arm");
+  const auto chain = WithDefault(
+      WithDefault(WithCamera(WithTools(Graph({{"arm", {"arm.model"}},
+                                              {"bracket", {"bracket.model"}},
+                                              {"camera", {"camera.model"}},
+                                              {"gripper", {"gripper.model"}}},
+                                             {{"arm", "flange", "bracket"},
+                                              {"bracket", "camera_seat", "camera"},
+                                              {"bracket", "flange", "gripper"}}),
+                                       {"bracket", "gripper"}),
+                             "camera"),
+                  "bracket", "tool", "tcp"),
+      "gripper", "gripper", "tcp");
+  const d::CellKinematicIndex index(chain);
+  ASSERT_NE(index.tool_on(Id("arm"), "flange"), nullptr);
+  EXPECT_EQ(*index.tool_on(Id("arm"), "flange"), Id("gripper"));
+  ASSERT_NE(index.tool_on(Id("bracket"), "flange"), nullptr);
+  EXPECT_EQ(*index.tool_on(Id("bracket"), "flange"), Id("gripper"));
+  EXPECT_EQ(index.end_effector_entry(Id("arm"), arm), Entry("gripper", "gripper", "tcp"));
+  EXPECT_TRUE(index.carries(Id("arm"), Id("gripper")));
+  EXPECT_TRUE(index.carries(Id("arm"), Id("camera")));
+  EXPECT_TRUE(index.carries(Id("bracket"), Id("gripper")));
+  EXPECT_EQ(index.ancestors_of(Id("camera")),
+            (std::vector<c::ControllableComponentId>{Id("bracket"), Id("arm")}));
+  // A gripper without a TCP on the bracket's flange is still the tool: the
+  // robot has no End-effector TCP (no fallback to the bracket's).
+  const d::CellKinematicIndex no_tcp(WithDefault(
+      WithTools(Graph({{"arm", {"arm.model"}}, {"bracket", {"bracket.model"}},
+                       {"gripper", {"gripper.model"}}},
+                      {{"arm", "flange", "bracket"}, {"bracket", "flange", "gripper"}}),
+                {"bracket", "gripper"}),
+      "bracket", "tool", "tcp"));
+  EXPECT_EQ(*no_tcp.tool_on(Id("arm"), "flange"), Id("gripper"));
+  EXPECT_FALSE(no_tcp.end_effector_entry(Id("arm"), arm).has_value());
+  // The bracket with nothing on its flange is the tool.
+  const d::CellKinematicIndex bare(WithDefault(
+      WithTools(Graph({{"arm", {"arm.model"}}, {"bracket", {"bracket.model"}}},
+                      {{"arm", "flange", "bracket"}}),
+                {"bracket"}),
+      "bracket", "tool", "tcp"));
+  EXPECT_EQ(*bare.tool_on(Id("arm"), "flange"), Id("bracket"));
+  EXPECT_EQ(bare.end_effector_entry(Id("arm"), arm), Entry("bracket", "tool", "tcp"));
+  // Two tools on the arm's flange: the primary decides, through the bracket.
+  const auto beside = WithDefault(
+      WithDefault(WithTools(Graph({{"arm", {"arm.model"}},
+                                   {"bracket", {"bracket.model"}},
+                                   {"gripper", {"gripper.model"}},
+                                   {"nozzle", {"nozzle.model"}}},
+                                  {{"arm", "flange", "bracket"},
+                                   {"bracket", "flange", "gripper"},
+                                   {"arm", "flange", "nozzle"}}),
+                            {"bracket", "gripper", "nozzle"}),
+                  "gripper", "gripper", "tcp"),
+      "nozzle", "nozzle", "tip");
+  EXPECT_EQ(*d::CellKinematicIndex(WithPrimary(beside, "nozzle")).tool_on(Id("arm"), "flange"),
+            Id("nozzle"));
+  EXPECT_EQ(*d::CellKinematicIndex(WithPrimary(beside, "bracket")).tool_on(Id("arm"), "flange"),
+            Id("gripper"));
+  // Only a tool passes through: an arm on a rail is the rail's child, never
+  // the tool on its own flange.
+  const d::CellKinematicIndex rail(WithTools(Chained(), {"tool"}));
+  EXPECT_EQ(*rail.tool_on(Id("base"), "rail"), Id("arm"));
+  // A camera's own children are never the arm's tool (a camera carries none).
+  const auto under_camera = WithDefault(
+      WithCamera(Graph({{"arm", {"arm.model"}}, {"camera", {"camera.model"}},
+                        {"gripper", {"gripper.model"}}},
+                       {{"arm", "flange", "camera"}, {"camera", "flange", "gripper"}}),
+                 "camera"),
+      "gripper", "gripper", "tcp");
+  EXPECT_EQ(d::CellKinematicIndex(under_camera).tool_on(Id("arm"), "flange"), nullptr);
 }
 
 }  // namespace

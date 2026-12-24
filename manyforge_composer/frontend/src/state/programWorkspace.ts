@@ -64,8 +64,9 @@ export type ProgramWorkspaceStateAction =
       generation: number;
       error: string;
     }
-  | { type: 'request_refused'; generation: number; message: string }
+  | { type: 'request_refused'; generation: number; message: string | null }
   | { type: 'clear_feedback' }
+  | { type: 'edits_refused'; message: string }
   | {
       type: 'authoring_synced';
       workspace: ProgramWorkspaceResponse;
@@ -117,6 +118,15 @@ export function programWorkspaceReducer(
     }
     return state;
   }
+  if (action.type === 'edits_refused') {
+    // Queued Draft edits refused before any request of their own: the reason
+    // joins the current feedback and leaves any request in progress as it is.
+    if (state.status === 'loading') return state;
+    return {
+      ...state,
+      error: state.error === null ? action.message : `${state.error} ${action.message}`,
+    };
+  }
   if (action.type === 'authoring_synced') {
     // Publishing the shared authoring half is not a user request, so it must
     // not be fenced by a request generation: it replaces only the authoring
@@ -127,10 +137,12 @@ export function programWorkspaceReducer(
   }
   if (action.generation !== state.requestGeneration) return state;
   if (action.type === 'request_refused') {
-    if (state.workspace === null) return {
-      ...state, status: 'error', pendingAction: null, message: null,
-      transitionStatus: null, error: action.message,
-    };
+    if (state.workspace === null) return action.message === null
+      ? { ...INITIAL_PROGRAM_WORKSPACE_STATE, requestGeneration: action.generation }
+      : {
+          ...state, status: 'error', pendingAction: null, message: null,
+          transitionStatus: null, error: action.message,
+        };
     return {
       status: 'ready', requestGeneration: action.generation,
       pendingAction: null, workspace: state.workspace,

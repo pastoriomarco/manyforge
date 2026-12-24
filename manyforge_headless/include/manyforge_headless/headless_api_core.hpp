@@ -7,6 +7,7 @@
 #include <functional>
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/types/cell_admission.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/program_binding.hpp>
 #include <manyforge_deployment/program_contract.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
@@ -42,7 +43,7 @@ inline constexpr std::size_t kMaximumViewerModelResourceUriBytes = 4096U;
 /// runtime-fault snapshot. Per-field owner contracts remain independently checked.
 inline constexpr std::size_t kMaximumRuntimeFaultSnapshotBytes =
     manyforge::core::kMaximumCellAdmissionJsonResponseBytes;
-/// The event stream's frame bound (`execution_event_stream.v5`) also bounds
+/// The event stream's frame bound (`execution_event_stream.v6`) also bounds
 /// the operations table it carries.
 inline constexpr std::size_t kMaximumOperationTableBytes = 4U * 1024U * 1024U;
 inline constexpr std::string_view kAlarmSourceRefreshSchemaVersion =
@@ -52,6 +53,9 @@ inline constexpr std::string_view kAlarmSourceRefreshSchemaVersion =
 /// are re-evaluated by `RefreshAlarmSources` at most once per period R; the
 /// execution event pump calls it on every pump iteration.
 inline constexpr std::int64_t kAlarmSourceRefreshPeriodNs = 250'000'000;
+/// How long a component that went offline must be back before its alarm
+/// returns: one that flaps faster is one occurrence.
+inline constexpr std::int64_t kComponentBackOnlineNs = 10'000'000'000;
 /// Bound C on the age of the last completed alarm-source refresh. A read of
 /// the motion-attention projection that finds the refresh older than C names
 /// owner health `operator_alarm_source_refresh_overdue`, so the projection
@@ -172,7 +176,6 @@ struct HeadlessApiCoreConfig final {
   std::string application_start_id;
   RuntimeSnapshotFreshnessPolicy freshness_policy;
   std::size_t historian_queue_capacity{kDefaultHistorianQueueCapacity};
-  std::size_t historian_record_retention{kDefaultHistorianRecordRetention};
   /// The Manager run root, where the Manager serves History
   /// (`manager-history.sock`, S1.10b, OD-416 D4): Headless's records,
   /// queries, health and disk signals go there.
@@ -183,15 +186,18 @@ struct HeadlessApiCoreConfig final {
 };
 
 struct HeadlessApiCoreClocks final {
+  /// UTC nanoseconds since the epoch (History's and the alarms' UTC times).
   std::function<std::int64_t()> wall_time_ns;
   std::function<std::int64_t()> monotonic_time_ns;
-  std::function<std::string()> wall_time_text;
 };
 
 /// C++ semantic core hosted by the independently restartable FastAPI process.
 /// HTTP and CLI layers consume canonical values and cannot instantiate an
 /// alternate alarm reducer or historian.
 class HeadlessApiCore final {
+  // Tests wait for the History writer to be idle before reading History.
+  friend class HeadlessApiCoreTestAccess;
+
 public:
   explicit HeadlessApiCore(
       HeadlessApiCoreConfig config,
@@ -212,10 +218,6 @@ public:
   AssistantModeContext(std::string_view mode_id);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   AppliedProgramSelection();
-  /// The frame facts of a read that names them by identity (S1.10; the
-  /// capture the applied selection carries).
-  [[nodiscard]] manyforge::content_identity::CanonicalValue
-  ProgramFrameFacts(const manyforge::content_identity::CanonicalValue &identities);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   LookupComponentFrame(const manyforge::content_identity::CanonicalValue &request);
   /// Derived executable/non-executable status of the active Applied Program.
@@ -257,8 +259,8 @@ public:
   RefreshAlarmSources();
   /// OD-216: applies one frame of the Manager's status stream to the one
   /// mirror (the stream's follower thread only; no core lock). Returns
-  /// `{control_changed, tick_advanced, viewer_changed}`; throws `ManagerStatusStreamError` for an
-  /// `error` or invalid frame.
+  /// `{control_changed, scene_change, tick_advanced, viewer_changed}`;
+  /// throws `ManagerStatusStreamError` for an `error` or invalid frame.
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   ApplyManagerStatusFrame(std::string_view frame);
   /// The status subscription ended: the Manager is not answering at once.
@@ -268,6 +270,9 @@ public:
   /// answers (no core lock).
   [[nodiscard]] std::optional<std::pair<std::string, std::string>>
   ViewerPoseSources() const;
+
+  /// Current committed History watermark, as canonical JSON.
+  [[nodiscard]] std::optional<std::string> HistoryWatermark() const;
   /// The logical scene's active projection revision (canonical JSON) from
   /// the mirror's last valid value, whatever its freshness (no core lock;
   /// OD-378).
@@ -295,6 +300,9 @@ public:
                      std::size_t limit);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   HistoryDetail(std::uint64_t sequence);
+  /// The record of one `event_id` (OD-547 (1)), as HistoryDetail.
+  [[nodiscard]] manyforge::content_identity::CanonicalValue
+  HistoryEvent(const std::string &event_id);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   RecordClientIncident(std::string incident_id, std::string incident_kind,
                        std::string phase,
@@ -305,6 +313,25 @@ public:
                        std::uint64_t first_observed_ns,
                        std::uint64_t last_observed_ns,
                        std::map<std::string, std::string> causal_context = {});
+  /// C25, OD-549 (9): one source's requests rejected at Headless's edge in
+  /// one closed window (`requests_rejected` under `manyforge.headless`,
+  /// WARN): the source's client address (none: the "other sources" entry),
+  /// the window's start and end (wall ns), the count and the window's first
+  /// rejection whole as it was answered (no reference: edge rejections are
+  /// not recorded one by one). Memory work under the core lock; the record
+  /// is written behind.
+  [[nodiscard]] manyforge::content_identity::CanonicalValue
+  RecordRequestRejections(std::optional<std::string> source,
+                          std::uint64_t window_start_ns,
+                          std::uint64_t window_end_ns, std::uint32_t count,
+                          manyforge::content_identity::CanonicalValue first_rejection);
+  /// OD-550 (7), OD-591 Q-13: one History export run (the export route's first
+  /// page), recorded as `history_exported` under `manyforge.headless` (class 3,
+  /// INFO): the run's filters (`filters`: up to 32 `{name, value}` texts) and
+  /// the request's caller (`caller`, the ManagerHistoryCaller members, when
+  /// known). Memory work under the core lock; the record is written behind.
+  [[nodiscard]] manyforge::content_identity::CanonicalValue
+  RecordHistoryExport(manyforge::content_identity::CanonicalValue record);
   [[nodiscard]] manyforge::content_identity::CanonicalValue HistorianHealth();
   /// Startup-only launcher evidence, committed before a pending file is finalized.
   /// Never opens or imports an archived owner journal.
@@ -315,24 +342,32 @@ public:
   ObserveWorkbenchPreviousSessionReport(manyforge::content_identity::CanonicalValue report);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   CommitProgramModelAttempt(manyforge::content_identity::CanonicalValue record);
-  /// One finished component action, Apply or Program Reset terminal, Program
+  /// One finished component action, Program Reset terminal, Program
   /// node attempt (stamped at its end on the Runner's clocks) or scene change
   /// outside a Program node
   /// (`manyforge.activity_event.v2`): `component_action_finished` under the
-  /// component's id, `apply_finished` under `manyforge.composer`,
-  /// `program_reset_finished` under `manyforge.program_runner` (OD-305),
+  /// component's id, `program_reset_finished` under `manyforge.program_runner` (OD-305),
   /// `program_node_attempt_finished` under `manyforge.program_runner` (WARN
   /// when failed, else INFO) and `scene_change_finished` under
-  /// `manyforge.scene` (OD-375, OD-378).
+  /// `manyforge.scene` (OD-375, OD-378). The record keeps its error whole;
+  /// an error without a reference gets Headless's next one, written as the
+  /// record's top-level `error_reference` and returned as `reference` when
+  /// recorded (OD-547 (1), OD-549 (4)).
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   RecordActivity(manyforge::content_identity::CanonicalValue record);
+  void SetOperationRoomWake(std::function<void()> wake) {
+    historian_.SetOperationRoomWake(std::move(wake));
+  }
+  [[nodiscard]] std::uint64_t CommittedOperationSequence() const noexcept {
+    return historian_.CommittedOperationSequence();
+  }
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   IngestOperationEvent(
       std::uint64_t source_sequence,
       std::string record_kind, std::optional<std::string> request_key,
       std::optional<std::uint64_t> operation_id,
       std::optional<std::uint64_t> operation_revision,
-      std::int64_t occurred_at_ns, std::string occurred_at_wall,
+      std::int64_t occurred_at_ns, std::int64_t occurred_at_utc_ns,
       manyforge::content_identity::CanonicalValue journal_payload,
       std::string payload_digest);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
@@ -359,9 +394,17 @@ public:
   /// component, raised on its fault and returned to normal when the fault
   /// ends; a changed code while the fault lasts returns the earlier
   /// occurrence and raises a new one. Submits on edges only; returns
-  /// `{changed}`.
+  /// `{changed}`. A complete `component_states` snapshot, each
+  /// `{component_id, lifecycle, reason, stop?}`, also observes data-exchange
+  /// peer conditions, e-stops (`stop`, the published stop without its times:
+  /// raised while it is there) and an enabled component that goes offline
+  /// unasked (returned once it was back for kComponentBackOnlineNs, so a
+  /// flapping one stays one occurrence).
   [[nodiscard]] manyforge::content_identity::CanonicalValue
-  ObserveComponentFaults(manyforge::content_identity::CanonicalValue faults);
+  ObserveComponentFaults(
+      manyforge::content_identity::CanonicalValue faults,
+      std::optional<manyforge::content_identity::CanonicalValue>
+          component_states = std::nullopt);
   /// OD-215, for the disk check's own thread: History's "queue full" level
   /// and whether its loss episode's cause is a full disk
   /// (`{queue_full, storage_full}`). Deliberately outside the core lock: it
@@ -393,11 +436,38 @@ private:
   };
 
   [[nodiscard]] HeadlessRuntimeSnapshot RefreshLocked();
+  /// OD-529: raises the Manager's fault alarm once its status section
+  /// carries `fault` (follower thread; memory work under the core lock).
+  void ObserveManagerFault();
+  /// The Headless products of one Manager publication (OD-640): its
+  /// retained bundle is its run-start object's one verification; the viewer
+  /// model and source model are read from it once, outside the core lock;
+  /// the assistant mode projections are made from it. Replaced, never
+  /// carried over, when the publication changes. Under the core mutex.
+  struct PublicationAssets;
+  /// A publication product a read needs and its assets lack: built outside
+  /// the core lock (BuildPublicationProduct), then installed while that
+  /// publication is still the one read.
+  struct PublicationProductMissing;
+  struct PublicationProduct;
+  /// The current publication's assets (a new publication starts empty);
+  /// RunStartMissing when its run-start object is not built.
+  [[nodiscard]] PublicationAssets &
+  PublicationAssetsLocked(const HeadlessRuntimeSnapshot &runtime);
+  /// The publication's bundle as its one verification read it, with the
+  /// read's own refusal codes; checked against the Manager's selection.
   [[nodiscard]] std::shared_ptr<const manyforge::deployment::RetainedBundle>
-  VerifiedActiveBundleLocked(std::string_view retained_bundle_id,
-                             std::string_view graph_revision,
-                             std::string_view invalid_code,
-                             std::string_view unavailable_code);
+  PublicationBundleOf(const AppliedRunStart &run,
+                      std::string_view retained_bundle_id,
+                      std::string_view graph_revision,
+                      std::string_view invalid_code,
+                      std::string_view unavailable_code) const;
+  /// Outside the core lock: the immutable sources only.
+  [[nodiscard]] PublicationProduct
+  BuildPublicationProduct(const PublicationProductMissing &need) const;
+  /// Installs `built` when the current assets are still of its publication.
+  bool InstallPublicationProductLocked(PublicationProduct &built,
+                                       const PublicationProductMissing &need);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   NodeEnvironmentProjectionLocked(const HeadlessRuntimeSnapshot &runtime);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
@@ -413,6 +483,13 @@ private:
                                 std::string_view mode_id);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   ActiveProgramSelectionLocked(const HeadlessRuntimeSnapshot &runtime);
+  /// `read` of the refreshed runtime under the core lock. A read missing its
+  /// publication's run-start object (RunStartMissing) or one of its
+  /// Headless products (PublicationProductMissing) is answered once that is
+  /// built outside the lock (OD-640: the publication's retained products
+  /// verified once, never under the core lock) and installed while that
+  /// publication is still the one read; counters stay under the lock.
+  template <class Read> [[nodiscard]] auto WithAppliedRunStart(Read &&read);
   [[nodiscard]] const manyforge::content_identity::CanonicalValue &
   ActiveAppliedRecordLocked(const HeadlessRuntimeSnapshot &runtime);
   void
@@ -447,6 +524,8 @@ private:
     std::string tracking_id;
   };
 
+  /// Installs the alarm resource inventory Manager publishes with the active
+  /// identity (`active.alarm_resources`, OD-641); memory only.
   void SynchronizeAlarmResourceRegistryLocked(
       const HeadlessRuntimeSnapshot &runtime);
   /// Submit one operation-derived condition. A scope the alarm owner refuses
@@ -478,10 +557,24 @@ private:
   void SynchronizeAlarmScopeConditionLocked();
   void RegisterAdapterEpochLocked(AdapterCursor &cursor,
                                   std::string source_epoch);
+  /// OD-579 (10): the operator alarm of one committed anomaly record
+  /// (reaction `alarm`), on the I/O anomaly source, active then returned.
+  /// Takes `mutex_`. A refused activation is counted by the alarm owner and
+  /// dropped here; the committed row stays.
+  void RaiseIoAnomalyAlarm(const std::string &component_id, const std::string &anomaly,
+                           const std::string &error_reference, const std::string &event_id);
   [[nodiscard]] AlarmMutation SubmitAdapterUpdateLocked(
       AdapterCursor &cursor, std::string definition_id, AlarmSubject subject,
       bool active, manyforge::content_identity::CanonicalValue details,
-      manyforge::content_identity::CanonicalValue correlations);
+      manyforge::content_identity::CanonicalValue correlations,
+      std::vector<std::string> evidence_refs = {});
+  /// One component's condition on the component-fault source: whether it
+  /// changed, nullopt when the owner refused it (submitted again later).
+  [[nodiscard]] std::optional<bool> SubmitComponentConditionLocked(
+      std::string_view definition, const std::string &component, bool active,
+      manyforge::content_identity::CanonicalValue::Object details);
+  /// Returns the offline alarms whose component stayed back; true: changed.
+  bool ReturnComponentOfflinesLocked();
   [[nodiscard]] std::vector<std::string>
   DeliverFactsLocked(const std::vector<AlarmLifecycleFact> &facts);
   /// Hold the cell-scoped "History is missing records" alarm active exactly
@@ -496,8 +589,6 @@ private:
   HeadlessApiCoreClocks clocks_;
   std::unique_ptr<HeadlessApiOwnerLock> owner_lock_;
   std::unique_ptr<PackageRootDescriptor> package_root_descriptor_;
-  manyforge::deployment::FilesystemVerifiedRetainedBundleSource
-      retained_bundle_source_;
   // The applied selection, status, committed activation and node
   // environment (the one implementation the Manager also runs), under the
   // core mutex.
@@ -507,24 +598,29 @@ private:
   ActiveSourceModelProjection source_model_projection_;
   manyforge::deployment::FilesystemVerifiedRetainedViewerModelSource
       viewer_model_source_;
-  std::shared_ptr<const manyforge::deployment::RetainedBundle>
-      verified_active_bundle_;
-  std::shared_ptr<const manyforge::deployment::VerifiedRetainedViewerModel>
-      verified_viewer_model_;
-  std::optional<manyforge::content_identity::CanonicalValue>
-      source_model_projection_cache_;
-  std::optional<manyforge::content_identity::CanonicalValue>
-      assistant_mode_index_cache_;
-  std::map<std::string, manyforge::content_identity::CanonicalValue>
-      assistant_mode_projection_cache_;
+  std::unique_ptr<PublicationAssets> publication_assets_;
+  /// Headless as an error writer (OD-547 (1), OD-549 (4)): its own epoch,
+  /// drawn at start, and its record sequence. An error a Headless record
+  /// keeps whole without a writer's reference gets the next one. Before the store,
+  /// which sends the epoch with its losses.
+  manyforge::core::ErrorReferenceSource error_references_{
+      manyforge::core::DrawWriterEpoch()};
   std::shared_ptr<IRetainedHistoryStore> history_store_;
+  /// OD-589 (c): the Manager's written watermark W, answered when the
+  /// operation writer's connection opened (before the writer's thread runs:
+  /// the connection is that thread's afterwards); none without a Manager.
+  std::optional<std::uint64_t> history_written_at_open_;
   AsyncEventHistorian historian_;
   ManagerStatusMirror manager_status_;
   RuntimeSnapshotAggregator runtime_aggregator_;
   AlarmLifecycleOwner alarm_owner_;
   /// (retained bundle, graph revision) whose resources the alarm owner
-  /// currently admits; empty until Manager publishes an active configuration.
+  /// currently admits (none when its inventory failed); empty until Manager
+  /// publishes an active configuration.
   std::optional<std::pair<std::string, std::string>> alarm_registry_identity_;
+  /// The active configuration whose published inventory was last judged
+  /// (installed or named unavailable, OD-641).
+  std::optional<std::pair<std::string, std::string>> alarm_registry_judged_;
   std::map<std::string, RefusedOperationCondition> refused_operation_conditions_;
   AdapterCursor runtime_health_adapter_;
   AdapterCursor runtime_fault_adapter_;
@@ -533,6 +629,15 @@ private:
   AdapterCursor component_fault_adapter_;
   /// The fault code currently alarmed, per component id.
   std::map<std::string, std::string> active_component_faults_;
+  /// Active data-exchange peer conditions, keyed by component id and code.
+  std::set<std::pair<std::string, std::string>> active_data_exchange_peer_faults_;
+  /// Components whose e-stop is alarmed.
+  std::set<std::string> active_component_stops_;
+  /// Components last seen enabled: only these can go offline unexpectedly.
+  std::set<std::string> enabled_components_;
+  /// The alarmed unexpected offlines: since when each is back, if it is.
+  std::map<std::string, std::optional<std::int64_t>> active_component_offlines_;
+  AdapterCursor data_exchange_occurrence_adapter_;
   bool runtime_health_baseline_observed_{};
   AdapterCursor scene_adapter_;
   /// Scene-domain alarm source: `scene.carried_object_lost` events.
@@ -550,9 +655,12 @@ private:
   /// OD-215: "the disk cannot keep ManyForge's records", raised and cleared
   /// by the Headless disk check.
   AdapterCursor disk_records_adapter_;
+  /// OD-529: the Manager's own fault, from its status section.
+  AdapterCursor manager_fault_adapter_;
+  bool engine_silence_alarmed_{};
+  /// OD-579 (9): the I/O anomaly alarms' own source (not the component faults').
+  AdapterCursor io_anomaly_adapter_;
   std::optional<std::string> workbench_previous_session_id_;
-  std::uint64_t operation_native_sequence_{};
-  std::string operation_native_record_digest_;
   std::map<std::string, AlarmSubject> active_operation_faults_;
   /// The last observed operations-table entry per listed operation (its
   /// canonical JSON): an unchanged entry is not re-evaluated. At most the

@@ -6,7 +6,8 @@ OD-214). The core owns the wire: envelope, attribution, lane socket, version
 and the command kind a reply names. This module keeps only what decides an
 outcome or reshapes a reply into what the routes return. The event pump
 follows the core's ``ExecutionEvents`` subscription. The viewer's long-lived
-observation session (``execution-observation.sock``) stays here.
+observation session (``execution-observation.sock``) keeps its own connection
+here; the core's codec encodes its command frames and decodes the replies.
 """
 
 from __future__ import annotations
@@ -15,8 +16,6 @@ from collections import deque
 import hashlib
 import logging
 import math
-import os
-import re
 import socket
 import sys
 import threading
@@ -43,10 +42,15 @@ from .models import (
     StopIntentRequest,
     TargetObservationQuery,
 )
-from .activity_history import component_action_record, record_activity
+from .activity_history import (
+    ComponentActionCallers,
+    component_action_record,
+    record_activity,
+    request_caller,
+)
+from .error_render import error_json, typed_error
 from .global_rule_status import GlobalRuleStatusModel
-from .motion_trace_history import MotionTraceCapture
-from .native import HeadlessApiError, HeadlessCorePort, strict_json_object
+from .native import HeadlessApiError, HeadlessCorePort, program_run_details
 from manyforge_behavior.json_scalars import nonnegative_int64
 from .private_transport import (
     PinnedRunRoot,
@@ -67,12 +71,11 @@ COMPONENT_MODEL_STATE_FIELDS = (
     "rule_holds",
     "signal_samples",
 )
-EXECUTION_COMMAND_VERSION = "manyforge.execution_command.v5"
-EXECUTION_RESPONSE_VERSION = "manyforge.execution_command_response.v7"
+EXECUTION_COMMAND_VERSION = "manyforge.execution_command.v6"
+EXECUTION_RESPONSE_VERSION = "manyforge.execution_command_response.v8"
 # The Kernel's selection-request schema, bumped with the removal of the
 # runner owner epoch and claim generation (contract 1.9).
 PROGRAM_EXECUTION_SELECTION_VERSION = "manyforge.program_execution_selection.v3"
-VOLATILE_MOTION_TRACE_VERSION = "manyforge.volatile_motion_trace.v2"
 MAXIMUM_SAFE_INTEGER = 9_007_199_254_740_991
 # The host bounds a job name as it bounds a pick/place `sequence_id`.
 _MAXIMUM_PLANNING_JOB_ID_BYTES = 96
@@ -88,7 +91,6 @@ def _require_planning_job_id(job_id: Any) -> str:
     return job_id
 
 
-MAX_EXECUTION_RESPONSE_BYTES = 4 * 1024 * 1024
 MOTION_PREVIEW_RESPONSE_KEYS = frozenset(
     {"api_version", "command", "ok", "preview_receipt"}
 )
@@ -369,9 +371,11 @@ class ExecutionPort(Protocol):
         self, selector: RuntimeScaleControlSelectorRequest
     ) -> dict[str, Any]: ...
 
-    def read_volatile_motion_trace(self, allowance_bytes: int) -> dict[str, Any]: ...
+    def read_volatile_motion_trace(
+        self, allowance_bytes: int, cursor: str | None = None
+    ) -> dict[str, Any]: ...
 
-    def capture_motion_trace_file(self, allowance_bytes: int) -> dict[str, Any]: ...
+    def mark_signal_recording(self, reason: str) -> dict[str, Any]: ...
 
 
 def _canonical_json(value: Any) -> bytes:
@@ -381,11 +385,27 @@ def _canonical_json(value: Any) -> bytes:
         raise HeadlessApiError(
             "execution_command_invalid",
             f"execution command is not canonically encodable: {exc}",
+            details=program_run_details(),
         ) from exc
 
 
+def _execution_command_frame(command: dict[str, Any]) -> bytes:
+    """One command of the observation session as its typed frame, encoded by
+    the gateway core's codec (OD-470 (br))."""
+
+    import manyforge_headless_py as core  # type: ignore[import-not-found]
+
+    try:
+        return core.encode_execution_command(command)
+    except core.GatewayError as error:
+        raise gateway_api_error(error) from error
+
+
 def _decode_observation_response(payload: bytes, flags: int) -> dict[str, Any]:
-    """One packet of the viewer's observation session (not a gateway call)."""
+    """One reply packet of the viewer's observation session (not a gateway
+    call), decoded by the gateway core's codec (OD-470 (br))."""
+
+    import manyforge_headless_py as core  # type: ignore[import-not-found]
 
     if flags & socket.MSG_TRUNC or not payload:
         raise HeadlessApiError(
@@ -393,38 +413,13 @@ def _decode_observation_response(payload: bytes, flags: int) -> dict[str, Any]:
             "execution response is empty or oversized",
         )
     try:
-        text = payload.decode("utf-8", errors="strict")
-    except UnicodeDecodeError as exc:
-        raise HeadlessApiError(
-            "execution_command_response_invalid",
-            "execution response is not UTF-8",
-        ) from exc
-    response = strict_json_object(text, label="execution command response")
-    try:
-        canonical_response = rfc8785.dumps(response)
-    except (
-        rfc8785.CanonicalizationError,
-        UnicodeError,
-        ValueError,
-    ) as exc:
-        raise HeadlessApiError(
-            "execution_command_response_invalid",
-            "execution response is not canonically encodable",
-        ) from exc
-    if canonical_response != payload:
-        raise HeadlessApiError(
-            "execution_command_response_invalid",
-            "execution response is not canonical JSON",
-        )
-    if response.get("api_version") != EXECUTION_RESPONSE_VERSION:
+        response = core.decode_execution_reply(payload)
+    except core.GatewayError as error:
+        raise gateway_api_error(error) from error
+    if response["api_version"] != EXECUTION_RESPONSE_VERSION:
         raise HeadlessApiError(
             "execution_command_response_invalid",
             "execution response version is unsupported",
-        )
-    if type(response.get("ok")) is not bool:
-        raise HeadlessApiError(
-            "execution_command_response_invalid",
-            "execution response has no boolean result",
         )
     return response
 
@@ -439,8 +434,11 @@ class ExecutionObservationSession(
         run_root: PinnedRunRoot,
         socket_path: Path,
     ) -> None:
+        import manyforge_headless_py as core  # type: ignore[import-not-found]
+
         self._run_root = run_root
         self._socket_path = socket_path
+        self._maximum_response_bytes: int = core.MAXIMUM_EXECUTION_RESPONSE_BYTES
         self._address_context: Any | None = None
         self._socket: socket.socket | None = None
         self._close_lock = threading.Lock()
@@ -458,7 +456,7 @@ class ExecutionObservationSession(
             client.setsockopt(
                 socket.SOL_SOCKET,
                 socket.SO_RCVBUF,
-                MAX_EXECUTION_RESPONSE_BYTES,
+                self._maximum_response_bytes,
             )
             # A short receive timeout only makes cancellation observable. It
             # never causes another request or owner read.
@@ -523,7 +521,7 @@ class ExecutionObservationSession(
             ),
             "command": "observation",
         }
-        encoded = _canonical_json(command)
+        encoded = _execution_command_frame(command)
         client = self._socket
         if client is None:
             raise HeadlessApiError(
@@ -542,7 +540,7 @@ class ExecutionObservationSession(
                 try:
                     operation = "recvmsg"
                     payload, _ancillary, flags, _address = client.recvmsg(
-                        MAX_EXECUTION_RESPONSE_BYTES
+                        self._maximum_response_bytes
                     )
                     response = _decode_observation_response(payload, flags)
                     if response.get("ok") is True and (
@@ -596,30 +594,11 @@ def _sparse_request_with_complete_context(request: Any) -> dict[str, Any]:
     return payload
 
 
-def _motion_trace_file_metadata(metadata: Any, allowance_bytes: int) -> dict[str, Any]:
-    """The native trace-file metadata, validated. No metadata (disk traces
-    unconfigured) is refused like invalid metadata."""
-    if (not isinstance(metadata, dict)
-            or set(metadata) != {"schema_version", "file", "bytes", "sha256", "status"}
-            or metadata.get("schema_version") != "manyforge.motion_trace_file.v2"
-            or not isinstance(metadata.get("file"), str)
-            or re.fullmatch(r"trace-[0-9a-f]{64}\.json", metadata["file"]) is None
-            or type(metadata.get("bytes")) is not int
-            or not 0 < metadata["bytes"] <= min(allowance_bytes, 5 * 1024 * 1024)
-            or metadata.get("sha256") != "sha256:" + metadata["file"][6:-5]
-            or not isinstance(metadata.get("status"), str)
-            or metadata.get("status") not in {"complete", "partial"}):
-        raise HeadlessApiError("motion_trace_file_invalid", "native trace file metadata is invalid or disk traces are unconfigured")
-    return metadata
-
-
 def gateway_api_error(error: Any) -> HeadlessApiError:
-    """A core ``GatewayError`` as the stable Headless error (same code,
-    message, details and producer)."""
+    """A core ``GatewayError`` as the stable Headless error (the same typed
+    members)."""
 
-    return HeadlessApiError(
-        error.code, error.message, details=error.details, producer=error.producer
-    )
+    return HeadlessApiError.from_typed(error)
 
 
 class ExecutionCommandClient:
@@ -659,22 +638,25 @@ class ExecutionCommandClient:
     ) -> dict[str, Any]:
         """One host call; the reply as the host sent it (ok true or false)."""
 
+        # The request's transport and client address, as its edge stamped
+        # them; none for a call made outside a request.
+        caller = request_caller()
         try:
-            return self._gateway.host(command, members or {}, trusted_principal_id)
+            return self._gateway.host(
+                command, members or {}, trusted_principal_id,
+                caller.get("transport"), caller.get("client_address"),
+            )
         except self._gateway_error as error:
             _LOGGER.warning(
-                "Execution host call failed: command=%s code=%s message=%s",
-                command, error.code, error.message,
+                "Execution host call failed: command=%s code=%s reason=%s",
+                command, error.code, error.reason,
             )
             raise gateway_api_error(error) from error
 
     @staticmethod
     def _raise_error_response(response: dict[str, Any]) -> None:
         error = response["error"]
-        raise HeadlessApiError(
-            error["code"], error["message"], details=error.get("details"),
-            producer=error.get("producer", "kernel"),
-        )
+        raise HeadlessApiError.from_typed({"producer": "kernel", **error})
 
     @classmethod
     def require_success(cls, response: dict[str, Any]) -> dict[str, Any]:
@@ -703,8 +685,14 @@ class ExecutionCommandClient:
 
     def observation(self) -> dict[str, Any]:
         # A one-shot snapshot on the ordinary command lane: it never queues
-        # behind the long-poll observation session's own lane.
-        return self._host("observation")
+        # behind the long-poll observation session's own lane. No cursor: the
+        # three cursor members are null (execution_command.fbs
+        # ObservationCommand, nullable).
+        return self._host("observation", {
+            "after_application_start_id": None,
+            "after_source_epoch": None,
+            "after_source_sequence": None,
+        })
 
     def open_observation_session(self) -> ExecutionObservationSession:
         if self._observation_root is None:
@@ -737,9 +725,15 @@ class ExecutionCommandClient:
         accepted it but ingress failed. A null cursor is not a failure.
         """
 
-        return self.require_success(
+        response = self.require_success(
             self._host("set_mock_io_input", {"request": request.model_dump(mode="json")})
         )
+        if "publication_error" in response:
+            # The host's typed error, with its text rendered here (C19).
+            response["publication_error"] = error_json(
+                typed_error(response["publication_error"])
+            )
+        return response
 
     def submit(
         self,
@@ -993,57 +987,27 @@ class ExecutionCommandClient:
     def read(self, operation_id: int) -> dict[str, Any]:
         return self._host("read", {"operation_id": operation_id})
 
-    def read_volatile_motion_trace(self, allowance_bytes: int) -> dict[str, Any]:
-        """Return the native volatile motion-trace object, unchanged.
+    def mark_signal_recording(self, reason: str) -> dict[str, Any]:
+        """One operator mark: the host takes it in memory and the signal
+        recording follows when its window has elapsed."""
+        return self._host("mark_signal_recording", {"reason": reason})
+
+    def read_volatile_motion_trace(
+        self, allowance_bytes: int, cursor: str | None = None
+    ) -> dict[str, Any]:
+        """Return one page of the native volatile motion-trace object, unchanged.
 
         Diagnostic only: ``allowance_bytes`` caps the encoded trace object the
-        native host may return. A trace written to disk is read and checked
-        here; failures raise ``HeadlessApiError``.
+        native host may return; ``cursor`` is a previous page's
+        ``next_cursor`` (absent: the first page). The host checks it.
         """
         if type(allowance_bytes) is not int or allowance_bytes <= 0:
             raise ValueError("trace allowance must be a positive integer")
-        response = self.require_success(
-            self._host("read_volatile_motion_trace", {"allowance_bytes": allowance_bytes})
-        )
-        if "trace_file" in response:
-            return self._read_motion_trace_file(response["trace_file"], allowance_bytes)
+        body: dict[str, Any] = {"allowance_bytes": allowance_bytes}
+        if cursor is not None:
+            body["cursor"] = cursor
+        response = self.require_success(self._host("read_volatile_motion_trace", body))
         return response["trace"]
-
-    def capture_motion_trace_file(self, allowance_bytes: int) -> dict[str, Any]:
-        """Have the native host write one snapshot to its trace store and
-        return the file's metadata (``manyforge.motion_trace_file.v2``)
-        without reading the file back.
-
-        The host copies the volatile ring under the trace's own lock and
-        writes the file on its motion-trace lane; this call waits for that
-        answer, so only an ordinary worker makes it. Failures raise
-        ``HeadlessApiError`` with the native code.
-        """
-        if type(allowance_bytes) is not int or allowance_bytes <= 0:
-            raise ValueError("trace allowance must be a positive integer")
-        response = self.require_success(
-            self._host("read_volatile_motion_trace", {"allowance_bytes": allowance_bytes})
-        )
-        return _motion_trace_file_metadata(response.get("trace_file"), allowance_bytes)
-
-    def _read_motion_trace_file(self, metadata: Any, allowance_bytes: int) -> dict[str, Any]:
-        directory = os.environ.get("MANYFORGE_MOTION_TRACE_DIR", "")
-        _motion_trace_file_metadata(metadata if directory else None, allowance_bytes)
-        try:
-            payload = PinnedRunRoot(Path(directory)).read_file(metadata["file"], metadata["bytes"])
-        except PrivateTransportCapabilityError as error:
-            raise HeadlessApiError("motion_trace_file_unavailable", str(error)) from error
-        if (len(payload) != metadata["bytes"]
-                or "sha256:" + hashlib.sha256(payload).hexdigest() != metadata["sha256"]):
-            raise HeadlessApiError("motion_trace_file_invalid", "trace file size or digest differs")
-        try:
-            trace = strict_json_object(payload.decode("utf-8", errors="strict"), label="motion trace file")
-            if (rfc8785.dumps(trace) != payload
-                    or trace.get("schema_version") != VOLATILE_MOTION_TRACE_VERSION):
-                raise ValueError("trace schema or canonical bytes differ")
-        except (HeadlessApiError, ValueError, UnicodeError, rfc8785.CanonicalizationError) as error:
-            raise HeadlessApiError("motion_trace_file_invalid", "trace file content is invalid") from error
-        return trace
 
 
     def plan_pick(
@@ -1162,10 +1126,13 @@ class ExecutionCommandClient:
         *,
         trusted_principal_id: str | None,
     ) -> dict[str, Any]:
-        """Stop (level 1) of named groups of one Program run, on the Stop lane.
+        """Stop (level 1) of named groups of one Program run, on the urgent
+        link (OD-541).
 
         Headless sends it straight to the Kernel with the operator's
         attribution (contract 1.8; K-10 accepts non-internal callers).
+        The gateway answers with the full ProgramSelectionAccepted (the
+        urgent acceptance, then the ordinary lane's result).
         """
 
         return self._host(
@@ -1238,8 +1205,10 @@ class ExecutionCommandClient:
         *,
         trusted_principal_id: str | None,
     ) -> dict[str, Any]:
-        # Beside Stop on the control socket: the execution host queues it on
-        # its speed-scaling lane, never behind planning or Submit.
+        # On the urgent link, through its speed slot (OD-541 (3), OD-540): a
+        # newer value of the same selector replaces it while it is unsent
+        # (`runtime_scale_control_superseded`); the execution host queues it
+        # on its speed-scaling lane, never behind planning or Submit.
         return self._host(
             "set_runtime_scale_control",
             {"request": request.model_dump(mode="json")},
@@ -1318,6 +1287,7 @@ class StreamedExecutionEvents:
         self._progress: list[Any] = []
         self._events: deque[dict[str, Any]] = deque()
         self._connected = False
+        self._history_room = False
 
     def _apply(self, message: dict[str, Any]) -> None:
         kind = message["type"]
@@ -1333,6 +1303,8 @@ class StreamedExecutionEvents:
             self._events.append(message["event"])
         elif kind == "disconnected":
             self._connected = False
+        elif kind == "history_room":
+            self._history_room = True
 
     def _take_delivered(self, timeout: float = 0.0) -> None:
         """Take the delivered messages (waiting up to ``timeout`` for the
@@ -1347,7 +1319,10 @@ class StreamedExecutionEvents:
 
     def _require_connected(self) -> dict[str, Any]:
         self._take_delivered()
-        if not self._connected or self._state is None:
+        # A disconnect counts only behind the rows received before it: a host
+        # that seals its journal and exits sends its last rows and the end of
+        # the stream together, and no later connection sends them again.
+        if self._state is None or not (self._connected or self._events):
             raise HeadlessApiError(
                 "execution_owner_unavailable", "execution event stream is not connected"
             )
@@ -1367,7 +1342,6 @@ class StreamedExecutionEvents:
             "ok": False,
             "error": {
                 "code": "execution_owner_not_ready",
-                "message": "the managed execution owner has no active physical product",
                 "details": {"application_start_id": self._application_start_id},
             },
         }
@@ -1389,12 +1363,28 @@ class StreamedExecutionEvents:
             progress=list(self._progress),
         )
 
+    def history_committed(self, cursor: int) -> None:
+        self._subscription.history_committed(cursor)
+
     def close(self) -> None:
         self._subscription.close()
 
-    def wait(self, timeout: float) -> None:
-        """Until a new stream message, the subscription's close or ``timeout``."""
+    def take_history_room(self) -> bool:
+        ready = self._history_room
+        self._history_room = False
+        return ready
 
+    def wait(self, timeout: float, *, awaiting_history_room: bool = False) -> None:
+        """Wait for stream activity, or for History when staging is full."""
+
+        if awaiting_history_room:
+            if self._history_room:
+                return
+            if len(self._events) == self.MAX_BUFFERED_EVENTS:
+                # The staged stream is full. Wait for the out-of-band signal
+                # without asking the subscription for another journal row.
+                self._history_room = self._subscription.wait_history_room(timeout)
+                return
         self._take_delivered(timeout)
 
 
@@ -1409,7 +1399,8 @@ class ExecutionEventPump:
         application_start_id: str,
         poll_seconds: float = 0.1,
         page_limit: int = 16,
-        motion_trace_source: ExecutionPort | None = None,
+        set_history_room_subscription: Callable[[Any], None] | None = None,
+        action_callers: ComponentActionCallers | None = None,
     ) -> None:
         if not 0.01 <= poll_seconds <= 5.0:
             raise ValueError("operation event polling period is outside [0.01, 5]")
@@ -1420,12 +1411,17 @@ class ExecutionEventPump:
         # and wake-ups come from one subscription to it; the request/reply
         # `events` command is never polled. The pump starts and closes it.
         self._events = events
+        self._set_history_room_subscription = set_history_room_subscription
         self._application_start_id = application_start_id
+        # Who asked for each accepted component action (the service's).
+        self._action_callers = action_callers or ComponentActionCallers()
         self._poll_seconds = poll_seconds
         self._stop = threading.Event()
         self._stream: StreamedExecutionEvents | None = None
         self._page_limit = page_limit
         self._thread: threading.Thread | None = None
+        # The Manager's written watermark when the pump started (OD-589 (c)).
+        self._written_at_start = 0
         self._last_error: str | None = None
         self._health_lock = threading.Lock()
         self._change_observer: Callable[[], None] | None = None
@@ -1445,16 +1441,6 @@ class ExecutionEventPump:
         # Each component's last recorded `last_action`; None until the first
         # model of this Headless (a baseline, not recorded again).
         self._recorded_actions: dict[str, Any] | None = None
-        # With a trace store configured (MANYFORGE_MOTION_TRACE_DIR), a newly
-        # ingested failure or escalated Stop of a motion participant is handed
-        # to the capture worker (memory only), which has the host export the
-        # trace through ``motion_trace_source``; the export never runs here.
-        self._motion_traces = (
-            MotionTraceCapture(core, motion_trace_source)
-            if motion_trace_source is not None
-            and os.environ.get("MANYFORGE_MOTION_TRACE_DIR")
-            else None
-        )
         # OD-215: the Kernel journal's (queue full, storage failure) levels
         # from the latest runtime faults, for the disk check's own thread
         # (one tuple assignment; no lock).
@@ -1587,12 +1573,15 @@ class ExecutionEventPump:
         self._stop.clear()
         # Subscribed before the follower starts, so its first snapshot is
         # this subscription's first message.
-        self._stream = StreamedExecutionEvents(
-            self._events.subscribe(), self._application_start_id
-        )
-        self._events.start()
-        if self._motion_traces is not None:
-            self._motion_traces.start()
+        subscription = self._events.subscribe()
+        self._stream = StreamedExecutionEvents(subscription, self._application_start_id)
+        if self._set_history_room_subscription is not None:
+            self._set_history_room_subscription(subscription)
+        # OD-589 (c): History already holds every operation record through
+        # the Manager's written watermark W (the writer's seed when it opened
+        # its writes connection): the stream resumes after it.
+        self._written_at_start = self._core.committed_operation_sequence()
+        self._events.start(self._written_at_start)
         self._thread = threading.Thread(
             target=self._run,
             name="manyforge-operation-event-pump",
@@ -1601,8 +1590,6 @@ class ExecutionEventPump:
 
     def shutdown(self) -> None:
         self._stop.set()
-        if self._motion_traces is not None:
-            self._motion_traces.shutdown()
         stream = self._stream
         if stream is not None:
             # Ends the pump thread's wait at once.
@@ -1614,6 +1601,8 @@ class ExecutionEventPump:
                 raise RuntimeError("operation event pump did not stop in time")
         self._thread = None
         self._events.close()
+        if self._set_history_room_subscription is not None:
+            self._set_history_room_subscription(None)
 
     def _record_error(self, error: Exception | None) -> bool:
         with self._health_lock:
@@ -1655,12 +1644,12 @@ class ExecutionEventPump:
             return
         for component_id, last in current.items():
             if recorded.get(component_id) != last:
-                record_activity(
-                    self._core,
-                    component_action_record(
-                        component_id, last["action"], last["outcome"], last.get("error")
-                    ),
+                record = component_action_record(
+                    component_id, last["action"], last["outcome"], last.get("error")
                 )
+                if (named := self._action_callers.take(component_id, last)) is not None:
+                    record["caller"] = named
+                record_activity(self._core, record)
 
     @staticmethod
     def _idle_application_start_id(response: dict[str, Any]) -> str | None:
@@ -1673,8 +1662,6 @@ class ExecutionEventPump:
         if (
             not isinstance(error, dict)
             or error.get("code") != "execution_owner_not_ready"
-            or not isinstance(error.get("message"), str)
-            or not error["message"]
             or not isinstance(details, dict)
             or set(details) != {"application_start_id"}
             or not isinstance(start_id, str)
@@ -1708,12 +1695,15 @@ class ExecutionEventPump:
             self._notify_change()
 
     def _observe_component_faults(self, model: dict[str, Any]) -> None:
-        """OD-247: one operator alarm per component in fault.
+        """OD-247: one operator alarm per component in fault, in an e-stop or
+        offline unasked.
 
         Passes every component whose published state shows a fault, except
         the simulators (`sim_reset`), as they are left out of the cell latch
-        too. The core raises and returns the alarms on edges only. A model
-        without component states (no host) is not observed.
+        too, and every component's state, with its `stop` (an e-stop) unless it
+        is a simulator. The core
+        raises and returns the alarms on edges only. A model without component
+        states (no host) is not observed.
         """
 
         states = model.get("component_states")
@@ -1725,7 +1715,7 @@ class ExecutionEventPump:
                 "fault": {
                     key: value
                     for key, value in state["fault"].items()
-                    if key not in ("since_ns", "since_utc_ns", "details")
+                    if key not in ("since_ns", "since_utc_ns")
                 },
             }
             for state in states
@@ -1734,6 +1724,19 @@ class ExecutionEventPump:
         ]
         result = self._core.observe_component_faults(
             faults_json=_canonical_json(faults).decode("utf-8"),
+            component_states_json=_canonical_json([
+                {
+                    "component_id": state["component_id"],
+                    "lifecycle": state["lifecycle"],
+                    "reason": (state.get("reason") or {}).get("code"),
+                    **({"stop": {
+                        key: value for key, value in state["stop"].items()
+                        if key not in ("since_ns", "since_utc_ns")
+                    }} if isinstance(state.get("stop"), dict)
+                        and "sim_reset" not in state.get("capabilities", ()) else {}),
+                }
+                for state in states
+            ]).decode("utf-8"),
         )
         if not isinstance(result, dict) or type(result.get("changed")) is not bool:
             raise HeadlessApiError(
@@ -1767,6 +1770,7 @@ class ExecutionEventPump:
         after_sequence = 0
         source_read = False
         source_high_water = 0
+        awaiting_history_room = False
         last_source_identity: tuple[str, str] | None = None
         # The panel's wake key from the stream `state` (Kernel memory, OD-205
         # (b)): the operations change counter, the Stop facts and the robots'
@@ -1793,6 +1797,9 @@ class ExecutionEventPump:
         while not self._stop.is_set():
             self._refresh_alarm_sources()
             try:
+                # The asynchronous writer may finish after the final row.
+                # Sample on idle turns and while disconnected as well.
+                source.history_committed(self._core.committed_operation_sequence())
                 if application_start_id is None:
                     identity_response = source.identity()
                     if identity_response.get("ok") is not True:
@@ -1818,8 +1825,8 @@ class ExecutionEventPump:
                     # event series; a later one resumes at the high water.
                     if not source_read:
                         source_read = True
-                        source_high_water = 0
-                        after_sequence = 0
+                        source_high_water = self._written_at_start
+                        after_sequence = self._written_at_start
                         self._global_rules.reset()
                         stream_facts = None
                         self._progress_rows.clear()
@@ -1827,7 +1834,12 @@ class ExecutionEventPump:
                     else:
                         after_sequence = source_high_water
                     application_start_id = next_start_id
-                page = source.events(after_sequence, limit=self._page_limit)
+                if awaiting_history_room and source.take_history_room():
+                    awaiting_history_room = False
+                page = source.events(
+                    after_sequence,
+                    limit=0 if awaiting_history_room else self._page_limit,
+                )
                 source_mode = "active" if page["execution_owner_ready"] else "idle"
                 self._observe_runtime_fault_snapshot(page["runtime_faults"])
                 next_admission_generation = page["admission_generation"]
@@ -1869,20 +1881,21 @@ class ExecutionEventPump:
                         operation_id=event["operation_id"],
                         operation_revision=event["operation_revision"],
                         occurred_at_ns=nonnegative_int64(event["occurred_at_ns"]),
-                        occurred_at_wall=event["occurred_at_wall"],
+                        occurred_at_utc_ns=nonnegative_int64(event["occurred_at_utc_ns"]),
                         payload_json=_canonical_json(event["payload"]).decode("utf-8"),
                         payload_digest=event["payload_digest"],
                     )
-                    if (
-                        self._motion_traces is not None
-                        and ingested.get("status") == "ingested"
-                    ):
-                        self._motion_traces.observe(event)
+                    if ingested.get("status") == "awaiting_room":
+                        awaiting_history_room = True
+                        break
                     after_sequence = event["sequence"]
                     source_high_water = after_sequence
                 self._capture_progress(page["operation_progress"])
                 self._publish_progress(time.monotonic())
-                if not page["has_more"]:
+                if awaiting_history_room:
+                    publish_if_changed(application_start_id, source_mode)
+                    source.wait(self._poll_seconds, awaiting_history_room=True)
+                elif not page["has_more"]:
                     self._core.complete_operation_event_snapshot(
                         through_source_sequence=after_sequence,
                     )

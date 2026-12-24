@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_scene VERSION 0.4.2 LANGUAGES CXX)
+project(manyforge_scene VERSION 0.5.0 LANGUAGES CXX)
 
 cmake_policy(SET CMP0077 NEW)
 
@@ -114,6 +114,7 @@ target_link_libraries(manyforge_scene PUBLIC manyforge_core)
 target_link_libraries(manyforge_scene PRIVATE
   manyforge::content_identity
   manyforge::deployment_admission
+  manyforge::deployment_verification_core
   manyforge::scene_value_codec)
 set_target_properties(manyforge_scene PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

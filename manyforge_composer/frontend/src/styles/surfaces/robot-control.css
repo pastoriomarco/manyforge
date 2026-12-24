@@ -259,6 +259,19 @@
   background: var(--mf-bg-danger-23);
 }
 
+/* The way out of a stopped manual move: the Program Reset's warning colour, filled. */
+.robot-control-actions .reset-operation-button:not(:disabled) {
+  border-color: var(--mf-text-warning-79);
+  padding-inline: 1.6rem;
+  color: var(--mf-bg-neutral-08);
+  background: var(--mf-text-warning-79);
+  font-weight: 700;
+}
+
+.robot-control-actions .reset-operation-button:hover:not(:disabled) {
+  filter: brightness(1.12);
+}
+
 .robot-control-boundary {
   margin-bottom: 0;
   line-height: 1.45;

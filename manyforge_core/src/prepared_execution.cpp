@@ -30,17 +30,11 @@ template <typename Counter>
   return value.nonzero() && value.operation_id.value() <= kMaximumIJsonInteger;
 }
 
+/// A backend's typed error: its code is a stable identity (the schema's
+/// identity capacity); every other member is bounded by its typed shape.
 [[nodiscard]] bool stable_error(const ErrorDTO& value) noexcept {
-  if (value.code.empty() || value.code.size() > 128U ||
-      value.code.find('\0') != std::string::npos || value.message.size() > 1024U ||
-      value.message.find('\0') != std::string::npos || value.details.size() > 8U) {
-    return false;
-  }
-  return std::all_of(value.details.begin(), value.details.end(), [](const auto& detail) {
-    return !detail.first.empty() && detail.first.size() <= 64U &&
-           detail.first.find('\0') == std::string::npos && detail.second.size() <= 256U &&
-           detail.second.find('\0') == std::string::npos;
-  });
+  return !value.code.empty() && value.code.size() <= 128U &&
+         value.code.find('\0') == std::string::npos;
 }
 
 [[nodiscard]] bool digest(const ContentDigest& value) noexcept {
@@ -186,15 +180,13 @@ template <typename Available, typename Selected, typename Matches>
          status.resources == participant.resources;
 }
 
-[[nodiscard]] ErrorDTO invalid_projection(std::string_view reason) {
-  return ErrorDTO{std::string(kErrorInvalidRequest),
-                  "prepared backend projection is not an exact closed value",
-                  {{"reason", std::string(reason)}}};
+[[nodiscard]] ErrorDTO invalid_projection(const ErrorReason reason) {
+  return MakeError(ErrorCode::kInvalidRequest, reason);
 }
 
 [[nodiscard]] bool stop_plan_matches_participant(
     const PreparedOperationParticipantDTO& participant) noexcept {
-  const auto& stop_plan = participant.controller().ordinary_stop_plan;
+  const auto& stop_plan = *participant.controller().ordinary_stop_plan;
   const bool ordinary_plan =
       stop_plan.participant_stop_profile_purpose ==
           ParticipantStopProfilePurposeDTO::kOrdinary &&
@@ -223,87 +215,87 @@ PreparedParticipantPayloadKindDTO prepared_participant_payload_kind(
              : PreparedParticipantPayloadKindDTO::kCapabilityCommand;
 }
 
-std::optional<std::string_view> prepared_participant_backend_binding_field_error(
+std::optional<ErrorReason> prepared_participant_backend_binding_field_error(
     const PreparedOperationParticipantDTO& participant,
     const RuntimeParticipantBinding& backend_binding,
     PreparedParticipantPayloadKindDTO expected_payload_kind) noexcept {
   const auto& binding = backend_binding.value();
   if (!participant_identity_shape(participant) || !binding.control_path.has_value() ||
       prepared_participant_payload_kind(participant) != expected_payload_kind) {
-    return "prepared_participant_backend_shape_invalid";
+    return ErrorReason::prepared_participant_backend_shape_invalid;
   }
   const auto& path = *binding.control_path;
   const auto expected_capability_provider =
       binding.capability_provider_path ? std::optional(provider(*binding.capability_provider_path))
                                        : std::nullopt;
   if (participant.program_revision != binding.program_revision)
-    return "prepared_participant_backend_program_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_program_revision_mismatch;
   if (participant.program_binding_id != binding.program_binding_id)
-    return "prepared_participant_backend_program_binding_id_mismatch";
+    return ErrorReason::prepared_participant_backend_program_binding_id_mismatch;
   if (participant.retained_bundle_id != binding.retained_bundle_id)
-    return "prepared_participant_backend_retained_bundle_id_mismatch";
+    return ErrorReason::prepared_participant_backend_retained_bundle_id_mismatch;
   if (participant.graph_revision != binding.graph_revision)
-    return "prepared_participant_backend_graph_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_graph_revision_mismatch;
   if (participant.controllable_component_id != binding.controllable_component_id)
-    return "prepared_participant_backend_component_id_mismatch";
+    return ErrorReason::prepared_participant_backend_component_id_mismatch;
   if (participant.component_type_id != binding.component_type_id)
-    return "prepared_participant_backend_component_type_id_mismatch";
+    return ErrorReason::prepared_participant_backend_component_type_id_mismatch;
   if (participant.component_type_revision != binding.component_type_revision)
-    return "prepared_participant_backend_component_type_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_component_type_revision_mismatch;
   if (participant.command_target_id != binding.command_target_id)
-    return "prepared_participant_backend_command_target_id_mismatch";
+    return ErrorReason::prepared_participant_backend_command_target_id_mismatch;
   if (participant.capability_id != binding.capability_id)
-    return "prepared_participant_backend_capability_id_mismatch";
+    return ErrorReason::prepared_participant_backend_capability_id_mismatch;
   if (participant.capability_definition_revision != binding.capability_definition_revision)
-    return "prepared_participant_backend_capability_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_capability_revision_mismatch;
   if (participant.model_bindings != binding.model_bindings)
-    return "prepared_participant_backend_model_bindings_mismatch";
+    return ErrorReason::prepared_participant_backend_model_bindings_mismatch;
   if (participant.frame_bindings != binding.frame_bindings)
-    return "prepared_participant_backend_frame_bindings_mismatch";
+    return ErrorReason::prepared_participant_backend_frame_bindings_mismatch;
   if (participant.binding_identity.control_domain_id != path.control_domain_id)
-    return "prepared_participant_backend_control_domain_id_mismatch";
+    return ErrorReason::prepared_participant_backend_control_domain_id_mismatch;
   if (participant.binding_identity.control_domain_revision != path.control_domain_revision)
-    return "prepared_participant_backend_control_domain_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_control_domain_revision_mismatch;
   if (participant.binding_identity.controller.control_binding_id != path.control_binding_id)
-    return "prepared_participant_backend_control_binding_id_mismatch";
+    return ErrorReason::prepared_participant_backend_control_binding_id_mismatch;
   if (participant.binding_identity.controller.control_binding_revision != path.control_binding_revision)
-    return "prepared_participant_backend_control_binding_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_control_binding_revision_mismatch;
   if (participant.controller().control_interface_contract_id != path.control_interface_contract_id)
-    return "prepared_participant_backend_interface_contract_id_mismatch";
+    return ErrorReason::prepared_participant_backend_interface_contract_id_mismatch;
   if (participant.controller().control_interface_revision != path.control_interface_revision)
-    return "prepared_participant_backend_interface_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_interface_revision_mismatch;
   if (participant.controller().controller_topology_id != path.controller_topology_id)
-    return "prepared_participant_backend_controller_topology_id_mismatch";
+    return ErrorReason::prepared_participant_backend_controller_topology_id_mismatch;
   if (participant.controller().topology_revision != path.topology_revision)
-    return "prepared_participant_backend_topology_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_topology_revision_mismatch;
   if (participant.controller().control_route_id != path.control_route_id)
-    return "prepared_participant_backend_control_route_id_mismatch";
+    return ErrorReason::prepared_participant_backend_control_route_id_mismatch;
   if (participant.controller().activation_set_id != path.activation_set_id)
-    return "prepared_participant_backend_activation_set_id_mismatch";
+    return ErrorReason::prepared_participant_backend_activation_set_id_mismatch;
   if (participant.controller().control_provider != provider(path))
-    return "prepared_participant_backend_control_provider_mismatch";
+    return ErrorReason::prepared_participant_backend_control_provider_mismatch;
   if (participant.controller().capability_provider != expected_capability_provider)
-    return "prepared_participant_backend_capability_provider_mismatch";
+    return ErrorReason::prepared_participant_backend_capability_provider_mismatch;
   if (participant.resources != binding_resources(binding))
-    return "prepared_participant_backend_resources_mismatch";
+    return ErrorReason::prepared_participant_backend_resources_mismatch;
   if (participant.controller().active_control_configuration_id != path.active_control_configuration_id)
-    return "prepared_participant_backend_active_configuration_id_mismatch";
+    return ErrorReason::prepared_participant_backend_active_configuration_id_mismatch;
   if (participant.controller().active_control_configuration_generation !=
       path.active_control_configuration_generation)
-    return "prepared_participant_backend_active_configuration_generation_mismatch";
+    return ErrorReason::prepared_participant_backend_active_configuration_generation_mismatch;
   if (participant.runtime_unit_epochs != binding.runtime_unit_epochs)
-    return "prepared_participant_backend_runtime_unit_epochs_mismatch";
+    return ErrorReason::prepared_participant_backend_runtime_unit_epochs_mismatch;
   if (participant.controller().stop_evidence_policy_id != path.stop_evidence_policy_id)
-    return "prepared_participant_backend_stop_evidence_policy_id_mismatch";
+    return ErrorReason::prepared_participant_backend_stop_evidence_policy_id_mismatch;
   if (participant.controller().stop_evidence_policy_revision != path.stop_evidence_policy_revision)
-    return "prepared_participant_backend_stop_evidence_policy_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_stop_evidence_policy_revision_mismatch;
   if (!stop_plan_matches_participant(participant)) {
-    return "prepared_participant_backend_stop_plan_mismatch";
+    return ErrorReason::prepared_participant_backend_stop_plan_mismatch;
   }
   return std::nullopt;
 }
 
-std::optional<std::string_view>
+std::optional<ErrorReason>
 prepared_participant_backend_physical_binding_field_error(
     const PreparedOperationParticipantDTO& participant,
     const RuntimeParticipantBinding& physical_backend_binding,
@@ -311,111 +303,111 @@ prepared_participant_backend_physical_binding_field_error(
   const auto& binding = physical_backend_binding.value();
   if (!participant_identity_shape(participant) || !binding.control_path.has_value() ||
       prepared_participant_payload_kind(participant) != expected_payload_kind) {
-    return "prepared_participant_backend_shape_invalid";
+    return ErrorReason::prepared_participant_backend_shape_invalid;
   }
   const auto& path = *binding.control_path;
   const auto expected_capability_provider =
       binding.capability_provider_path ? std::optional(provider(*binding.capability_provider_path))
                                        : std::nullopt;
   if (participant.retained_bundle_id != binding.retained_bundle_id)
-    return "prepared_participant_backend_retained_bundle_id_mismatch";
+    return ErrorReason::prepared_participant_backend_retained_bundle_id_mismatch;
   if (participant.graph_revision != binding.graph_revision)
-    return "prepared_participant_backend_graph_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_graph_revision_mismatch;
   if (participant.controllable_component_id != binding.controllable_component_id)
-    return "prepared_participant_backend_component_id_mismatch";
+    return ErrorReason::prepared_participant_backend_component_id_mismatch;
   if (participant.component_type_id != binding.component_type_id)
-    return "prepared_participant_backend_component_type_id_mismatch";
+    return ErrorReason::prepared_participant_backend_component_type_id_mismatch;
   if (participant.component_type_revision != binding.component_type_revision)
-    return "prepared_participant_backend_component_type_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_component_type_revision_mismatch;
   if (participant.command_target_id != binding.command_target_id)
-    return "prepared_participant_backend_command_target_id_mismatch";
+    return ErrorReason::prepared_participant_backend_command_target_id_mismatch;
   if (participant.capability_id != binding.capability_id)
-    return "prepared_participant_backend_capability_id_mismatch";
+    return ErrorReason::prepared_participant_backend_capability_id_mismatch;
   if (participant.capability_definition_revision != binding.capability_definition_revision)
-    return "prepared_participant_backend_capability_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_capability_revision_mismatch;
   if (!unambiguous_subset(
           binding.model_bindings, participant.model_bindings,
           [](const auto& available, const auto& selected) {
             return available.model_instance_id == selected.model_instance_id &&
                    available.model_revision == selected.model_revision;
           }))
-    return "prepared_participant_backend_model_bindings_mismatch";
+    return ErrorReason::prepared_participant_backend_model_bindings_mismatch;
   if (!unambiguous_subset(
           binding.frame_bindings, participant.frame_bindings,
           [](const auto& available, const auto& selected) {
             return same_program_frame(available, selected);
           }))
-    return "prepared_participant_backend_frame_bindings_mismatch";
+    return ErrorReason::prepared_participant_backend_frame_bindings_mismatch;
   if (participant.binding_identity.control_domain_id != path.control_domain_id)
-    return "prepared_participant_backend_control_domain_id_mismatch";
+    return ErrorReason::prepared_participant_backend_control_domain_id_mismatch;
   if (participant.binding_identity.control_domain_revision != path.control_domain_revision)
-    return "prepared_participant_backend_control_domain_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_control_domain_revision_mismatch;
   if (participant.binding_identity.controller.control_binding_id != path.control_binding_id)
-    return "prepared_participant_backend_control_binding_id_mismatch";
+    return ErrorReason::prepared_participant_backend_control_binding_id_mismatch;
   if (participant.binding_identity.controller.control_binding_revision != path.control_binding_revision)
-    return "prepared_participant_backend_control_binding_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_control_binding_revision_mismatch;
   if (participant.controller().control_interface_contract_id != path.control_interface_contract_id)
-    return "prepared_participant_backend_interface_contract_id_mismatch";
+    return ErrorReason::prepared_participant_backend_interface_contract_id_mismatch;
   if (participant.controller().control_interface_revision != path.control_interface_revision)
-    return "prepared_participant_backend_interface_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_interface_revision_mismatch;
   if (participant.controller().controller_topology_id != path.controller_topology_id)
-    return "prepared_participant_backend_controller_topology_id_mismatch";
+    return ErrorReason::prepared_participant_backend_controller_topology_id_mismatch;
   if (participant.controller().topology_revision != path.topology_revision)
-    return "prepared_participant_backend_topology_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_topology_revision_mismatch;
   if (participant.controller().control_route_id != path.control_route_id)
-    return "prepared_participant_backend_control_route_id_mismatch";
+    return ErrorReason::prepared_participant_backend_control_route_id_mismatch;
   if (participant.controller().activation_set_id != path.activation_set_id)
-    return "prepared_participant_backend_activation_set_id_mismatch";
+    return ErrorReason::prepared_participant_backend_activation_set_id_mismatch;
   if (participant.controller().control_provider != provider(path))
-    return "prepared_participant_backend_control_provider_mismatch";
+    return ErrorReason::prepared_participant_backend_control_provider_mismatch;
   if (participant.controller().capability_provider != expected_capability_provider)
-    return "prepared_participant_backend_capability_provider_mismatch";
+    return ErrorReason::prepared_participant_backend_capability_provider_mismatch;
   if (!unambiguous_subset(
           binding.resources, participant.resources,
           [](const auto& available, const auto& selected) {
             return available.resource_id == selected;
           }))
-    return "prepared_participant_backend_resources_mismatch";
+    return ErrorReason::prepared_participant_backend_resources_mismatch;
   if (participant.controller().active_control_configuration_id != path.active_control_configuration_id)
-    return "prepared_participant_backend_active_configuration_id_mismatch";
+    return ErrorReason::prepared_participant_backend_active_configuration_id_mismatch;
   if (participant.controller().active_control_configuration_generation !=
       path.active_control_configuration_generation)
-    return "prepared_participant_backend_active_configuration_generation_mismatch";
+    return ErrorReason::prepared_participant_backend_active_configuration_generation_mismatch;
   if (participant.runtime_unit_epochs != binding.runtime_unit_epochs)
-    return "prepared_participant_backend_runtime_unit_epochs_mismatch";
+    return ErrorReason::prepared_participant_backend_runtime_unit_epochs_mismatch;
   if (participant.controller().stop_evidence_policy_id != path.stop_evidence_policy_id)
-    return "prepared_participant_backend_stop_evidence_policy_id_mismatch";
+    return ErrorReason::prepared_participant_backend_stop_evidence_policy_id_mismatch;
   if (participant.controller().stop_evidence_policy_revision != path.stop_evidence_policy_revision)
-    return "prepared_participant_backend_stop_evidence_policy_revision_mismatch";
+    return ErrorReason::prepared_participant_backend_stop_evidence_policy_revision_mismatch;
   if (!stop_plan_matches_participant(participant))
-    return "prepared_participant_backend_stop_plan_mismatch";
+    return ErrorReason::prepared_participant_backend_stop_plan_mismatch;
   return std::nullopt;
 }
 
-std::optional<std::string_view> prepare_participant_result_field_error(
+std::optional<ErrorReason> prepare_participant_result_field_error(
     const PrepareParticipantResultDTO& result,
     const PreparedOperationParticipantDTO& participant) noexcept {
   if (!participant_identity_shape(participant) || !prepare_identity_matches(result, participant) ||
       !capability_provider_pair_valid(result.capability_provider_binding_id,
                                       result.capability_provider_binding_revision)) {
-    return "prepare_participant_result_identity_invalid";
+    return ErrorReason::prepare_participant_result_identity_invalid;
   }
   switch (result.state) {
     case PrepareParticipantResultStateDTO::kPrepared:
       if (!result.prepared_contract_digest.has_value() ||
           *result.prepared_contract_digest != participant.prepared_contract_digest ||
           !digest(*result.prepared_contract_digest) || result.error.has_value()) {
-        return "prepare_participant_result_presence_invalid";
+        return ErrorReason::prepare_participant_result_presence_invalid;
       }
       return std::nullopt;
     case PrepareParticipantResultStateDTO::kRejected:
       if (result.prepared_contract_digest.has_value() || !result.error.has_value() ||
           !stable_error(*result.error)) {
-        return "prepare_participant_result_presence_invalid";
+        return ErrorReason::prepare_participant_result_presence_invalid;
       }
       return std::nullopt;
   }
-  return "prepare_participant_result_state_invalid";
+  return ErrorReason::prepare_participant_result_state_invalid;
 }
 
 Result<PrepareParticipantResultDTO> MakePrepareParticipantResult(
@@ -459,29 +451,29 @@ Result<PrepareParticipantResultDTO> MakePrepareParticipantResult(
   return Result<PrepareParticipantResultDTO>::Ok(std::move(result));
 }
 
-std::optional<std::string_view> prepared_execution_handle_field_error(
+std::optional<ErrorReason> prepared_execution_handle_field_error(
     const ExecutionHandle& handle, const PreparedOperationParticipantDTO& participant,
     const ControllerGoalId& controller_goal_id) noexcept {
   if (!participant_identity_shape(participant) || !identity(controller_goal_id)) {
-    return "prepared_execution_handle_request_identity_invalid";
+    return ErrorReason::prepared_execution_handle_request_identity_invalid;
   }
   if (!handle.wait_for_completion || !handle.get_snapshot) {
-    return "prepared_execution_handle_observer_missing";
+    return ErrorReason::prepared_execution_handle_observer_missing;
   }
   if (!handle.controller_goal_id.has_value() || *handle.controller_goal_id != controller_goal_id ||
       !handle.prepared_contract_digest.has_value() ||
       *handle.prepared_contract_digest != participant.prepared_contract_digest) {
-    return "prepared_execution_handle_membership_mismatch";
+    return ErrorReason::prepared_execution_handle_membership_mismatch;
   }
   return std::nullopt;
 }
 
-std::optional<std::string_view> execution_backend_status_field_error(
+std::optional<ErrorReason> execution_backend_status_field_error(
     const ExecutionBackendStatusDTO& status, const PreparedOperationParticipantDTO& participant,
     const ControllerGoalId& controller_goal_id) noexcept {
   if (!participant_identity_shape(participant) || !identity(controller_goal_id) ||
       !backend_identity_matches(status, participant, controller_goal_id)) {
-    return "execution_backend_status_identity_invalid";
+    return ErrorReason::execution_backend_status_identity_invalid;
   }
   if (!std::isfinite(status.accepted_trajectory_time_s) ||
       status.accepted_trajectory_time_s < 0.0 || !std::isfinite(status.progress) ||
@@ -489,23 +481,23 @@ std::optional<std::string_view> execution_backend_status_field_error(
       status.source_sequence > kMaximumIJsonInteger ||
       status.receiver_local_receipt_timestamp_ns < 0 ||
       (status.error.has_value() && !stable_error(*status.error))) {
-    return "execution_backend_status_shape_invalid";
+    return ErrorReason::execution_backend_status_shape_invalid;
   }
   switch (status.state) {
     case ExecutionBackendStateDTO::kAccepted:
     case ExecutionBackendStateDTO::kExecuting:
     case ExecutionBackendStateDTO::kCompleted:
       return status.error.has_value()
-                 ? std::optional<std::string_view>("execution_backend_status_error_invalid")
+                 ? std::optional(ErrorReason::execution_backend_status_error_invalid)
                  : std::nullopt;
     case ExecutionBackendStateDTO::kFailed:
       return !status.error.has_value()
-                 ? std::optional<std::string_view>("execution_backend_status_error_missing")
+                 ? std::optional(ErrorReason::execution_backend_status_error_missing)
                  : std::nullopt;
     case ExecutionBackendStateDTO::kCancelled:
       return std::nullopt;
   }
-  return "execution_backend_status_state_invalid";
+  return ErrorReason::execution_backend_status_state_invalid;
 }
 
 Result<ExecutionBackendStatusDTO> MakeExecutionBackendStatus(

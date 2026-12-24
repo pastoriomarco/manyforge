@@ -50,11 +50,14 @@ struct Pause {
 // (the ordering part): a Halt while the first pause (revision 1, paused
 // false) has no reply is sent after it, as revision 2, paused true; an
 // unchanged snapshot is not sent again. The runner's sender-thread race is
-// not modelled: the engine is one event loop, and its pause sends do not
-// wait for an acknowledgement (run_owner.cpp SendMockPause, kStopGroups).
+// not modelled: the engine is one event loop; one pause is in flight, the
+// latest snapshot sent at its answer (OD-497 (29c), run_owner.cpp SendMockPause).
 TEST(MockSimulationRunnerH17, AHaltWhileTheFirstPauseIsUnansweredIsSentAfterIt) {
   OwnerRig rig = MockRig();
   rig.Scope({}, {}, 2U, "halt");  // Halt while revision 1 has no reply.
+  // OD-497 (29c): one pause in flight; the Halt's goes at revision 1's answer.
+  EXPECT_EQ(Pauses(rig), (std::vector<Pause>{{"1", false, {}}}));
+  rig.AnswerMockPauses();
   EXPECT_EQ(Pauses(rig), (std::vector<Pause>{{"1", false, {}}, {"2", true, {}}}));
   rig.Scope({}, {}, 2U, "halt");  // The same snapshot: nothing sent again.
   EXPECT_EQ(Pauses(rig), (std::vector<Pause>{{"1", false, {}}, {"2", true, {}}}));

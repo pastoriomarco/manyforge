@@ -1,4 +1,5 @@
 #include <manyforge_core/testing/request_key_fixture.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <gtest/gtest.h>
 
 #include <manyforge_core/runtime_participant_registry.hpp>
@@ -75,7 +76,7 @@ using namespace manyforge::core;
       {value.controllable_component_id, value.command_target_id}, value.frame_bindings.back(), {}};
   auto sealed = verify_runtime_participant_binding(std::move(value));
   if (!sealed.ok()) {
-    throw std::logic_error(sealed.error().message);
+    throw TypedError(sealed.error());
   }
   return std::move(sealed.value());
 }
@@ -119,7 +120,7 @@ TEST(RuntimeParticipantRegistryTest, ResolvesExactAddressWithoutRobotOrGroupFall
   const auto operation = operation_for("arm", "planning.motion.joint_goal", motion_payload());
 
   auto resolved = registry.resolve(operation, 0U);
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << ErrorJson(resolved.error());
   EXPECT_EQ(resolved.value().value().controllable_component_id.value(), "robot.1");
   EXPECT_EQ(resolved.value().value().model_groups.front().compiled_group_name, "mf2_robot_group");
   EXPECT_EQ(registry.resource_inventory().size(), 1U);
@@ -133,7 +134,7 @@ TEST(RuntimeParticipantRegistryTest, RejectsWrongProgramBindingContext) {
 
   auto resolved = registry.resolve(operation, 0U);
   ASSERT_FALSE(resolved.ok());
-  EXPECT_EQ(resolved.error().details.at("reason"), "runtime_participant_unavailable");
+  EXPECT_TRUE(HasReason(resolved.error(), ErrorReason::runtime_participant_unavailable));
 }
 
 TEST(RuntimeParticipantRegistryTest, RejectsTrajectoryMotionAgainstPrismaticCommandTarget) {
@@ -144,7 +145,7 @@ TEST(RuntimeParticipantRegistryTest, RejectsTrajectoryMotionAgainstPrismaticComm
 
   auto resolved = registry.resolve(operation, 0U);
   ASSERT_FALSE(resolved.ok());
-  EXPECT_EQ(resolved.error().details.at("reason"), "runtime_motion_resource_not_angular");
+  EXPECT_TRUE(HasReason(resolved.error(), ErrorReason::runtime_motion_resource_not_angular));
 }
 
 TEST(RuntimeParticipantRegistryTest, RejectsCommandCoordinateUnitMismatch) {
@@ -163,7 +164,7 @@ TEST(RuntimeParticipantRegistryTest, RejectsCommandCoordinateUnitMismatch) {
 
   auto resolved = registry.resolve(operation, 0U);
   ASSERT_FALSE(resolved.ok());
-  EXPECT_EQ(resolved.error().details.at("reason"), "runtime_command_resource_unit_mismatch");
+  EXPECT_TRUE(HasReason(resolved.error(), ErrorReason::runtime_command_resource_unit_mismatch));
 }
 
 TEST(RuntimeParticipantRegistryTest, RejectsAmbiguousRegistrationAtStartup) {
@@ -183,7 +184,7 @@ TEST(RuntimeParticipantRegistryTest,
                                        ModelRevision("model-revision"), "mf2_fingertip"},
                                       {}};
   auto selected = verify_runtime_participant_binding(value);
-  ASSERT_TRUE(selected.ok()) << selected.error().message;
+  ASSERT_TRUE(selected.ok()) << ErrorJson(selected.error());
   RuntimeParticipantRegistry registry({selected.value()});
   const TcpEntryReferenceDTO fingertip{{ControllableComponentId("robot.1"), CommandTargetId("arm")},
                                       {ControllableComponentId("tool.1"), FrameRoleId("fingertip")}};
@@ -191,7 +192,7 @@ TEST(RuntimeParticipantRegistryTest,
   motion.tcp_endpoint = fingertip;
   auto operation = operation_for("arm", "planning.motion.joint_goal", motion);
   const auto resolved = registry.resolve(operation, 0U);
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << ErrorJson(resolved.error());
   EXPECT_EQ(resolved.value().value().command_target_id, CommandTargetId("arm"));
   EXPECT_EQ(resolved.value().value().resources, value.resources);
   auto& requested = std::get<MotionParticipantIntentDTO>(operation.participants.front().payload);
@@ -220,7 +221,7 @@ TEST(RuntimeParticipantRegistryTest, SetTcpResolvesToTheRobotMotionTargetLikeAMo
   auto operation = operation_for("arm", "planning.motion.joint_goal", motion_payload());
   operation.participants.front().payload = SetTcpParticipantIntentDTO{own};
   const auto resolved = registry.resolve(operation, 0U);
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << ErrorJson(resolved.error());
   EXPECT_EQ(tcp_entry_of(*resolved.value().value().motion_endpoint,
                          resolved.value().value().controllable_component_id),
             own);
@@ -229,7 +230,7 @@ TEST(RuntimeParticipantRegistryTest, SetTcpResolvesToTheRobotMotionTargetLikeAMo
   operation.participants.front().payload = SetTcpParticipantIntentDTO{other};
   const auto refused = registry.resolve(operation, 0U);
   ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().details.at("reason"), "runtime_motion_mapping_incomplete");
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::runtime_motion_mapping_incomplete));
 }
 
 }  // namespace

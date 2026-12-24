@@ -42,3 +42,10 @@ Documented divergences in the deployable projection:
 
 `STATIC_MANIFEST.json` binds all retained source, license and mesh bytes.
 Redistribution must retain the notices above.
+
+## Joint acceleration limits
+
+The arm joints carry the same `acceleration` values as the bare model `../ur5e`
+(`<limit acceleration>`); the derivation and its caveats are in the
+"Joint acceleration limits" section of `../ur5e/README.md`. The gripper joints
+declare none.

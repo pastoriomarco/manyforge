@@ -1,0 +1,234 @@
+{
+  "endpoints": {
+    "127.0.0.1:8000": {
+      "response": {
+        "data": [
+          {
+            "aliases": [
+              "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge"
+            ],
+            "created": 1797955664,
+            "id": "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge",
+            "meta": {
+              "ftype": "Q4_K - Medium",
+              "n_ctx": 16384,
+              "n_ctx_train": 262144,
+              "n_embd": 4096,
+              "n_params": 8190735360,
+              "n_vocab": 151936,
+              "size": 5021827072,
+              "vocab_type": 2
+            },
+            "object": "model",
+            "owned_by": "llamacpp",
+            "tags": []
+          }
+        ],
+        "models": [
+          {
+            "capabilities": [
+              "completion",
+              "multimodal"
+            ],
+            "description": "",
+            "details": {
+              "families": [
+                ""
+              ],
+              "family": "",
+              "format": "gguf",
+              "parameter_size": "",
+              "parent_model": "",
+              "quantization_level": ""
+            },
+            "digest": "",
+            "model": "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge",
+            "modified_at": "",
+            "name": "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge",
+            "parameters": "",
+            "size": "",
+            "tags": [
+              ""
+            ],
+            "type": "model"
+          }
+        ],
+        "object": "list"
+      },
+      "status": 200
+    },
+    "127.0.0.1:8200": {
+      "response": {
+        "data": [
+          {
+            "aliases": [
+              "cosmos-reason2-8b",
+              "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge"
+            ],
+            "created": 1797955664,
+            "id": "cosmos-reason2-8b",
+            "meta": {
+              "ftype": "Q4_K - Medium",
+              "n_ctx": 16384,
+              "n_ctx_train": 262144,
+              "n_embd": 4096,
+              "n_params": 8190735360,
+              "n_vocab": 151936,
+              "size": 5021827072,
+              "vocab_type": 2
+            },
+            "object": "model",
+            "owned_by": "llamacpp",
+            "tags": []
+          }
+        ],
+        "models": [
+          {
+            "capabilities": [
+              "completion",
+              "multimodal"
+            ],
+            "description": "",
+            "details": {
+              "families": [
+                ""
+              ],
+              "family": "",
+              "format": "gguf",
+              "parameter_size": "",
+              "parent_model": "",
+              "quantization_level": ""
+            },
+            "digest": "",
+            "model": "cosmos-reason2-8b",
+            "modified_at": "",
+            "name": "cosmos-reason2-8b",
+            "parameters": "",
+            "size": "",
+            "tags": [
+              ""
+            ],
+            "type": "model"
+          }
+        ],
+        "object": "list"
+      },
+      "status": 200
+    }
+  },
+  "exchanges": {
+    "sha256:32541aecb684780ff39362b431202cc70f555953985f8c8022187606a1074535": {
+      "address": "127.0.0.1:8000",
+      "request": {
+        "max_tokens": 384,
+        "messages": [
+          {
+            "content": "You are selecting the next object for a perception-guided pick cycle. Use the authoritative backend scene manifest as the primary source of truth for object IDs, poses, shapes, sizes, and spatial semantics. If an image is attached, use it only as auxiliary evidence for attributes that are not already explicit in the manifest. Selection request: `Select the sphere object.`\nAuthoritative scene context JSON: {\n  \"selection_request_text\": \"Select the sphere object.\",\n  \"authoritative_source\": \"logical_scene_owner\",\n  \"base_frame\": \"dual_robot_wall_cell\",\n  \"spatial_semantics\": {\n    \"frame_id\": \"dual_robot_wall_cell\",\n    \"assumptions\": [\n      \"object_ids_and_poses_come_from_the_logical_scene_owner\",\n      \"left_means_greater_positive_y_in_cell_frame\",\n      \"right_means_more_negative_y_in_cell_frame\",\n      \"front_means_greater_positive_x_in_cell_frame\",\n      \"back_means_more_negative_x_in_cell_frame\",\n      \"up_means_greater_positive_z_in_cell_frame\",\n      \"down_means_more_negative_z_in_cell_frame\",\n      \"if_an_image_is_attached_it_is_auxiliary_evidence_only\"\n    ],\n    \"rankings\": {\n      \"left_to_right_by_base_y_desc\": [\n        \"cube_part\",\n        \"sphere_part\"\n      ],\n      \"front_to_back_by_base_x_desc\": [\n        \"cube_part\",\n        \"sphere_part\"\n      ],\n      \"high_to_low_by_top_z_desc\": [\n        \"cube_part\",\n        \"sphere_part\"\n      ]\n    }\n  },\n  \"image_context\": {\n    \"source\": \"none\",\n    \"role\": \"none\",\n    \"is_canonical_view\": false,\n    \"view_semantics\": \"no_image_used\"\n  },\n  \"candidate_object_ids\": [\n    \"cube_part\",\n    \"sphere_part\"\n  ],\n  \"candidate_count\": 2,\n  \"candidates\": [\n    {\n      \"object_id\": \"cube_part\",\n      \"shape\": {\n        \"type\": \"box\",\n        \"box_dimensions_m\": [\n          0.02,\n          0.02,\n          0.02\n        ],\n        \"max_dimension_m\": 0.02,\n        \"min_dimension_m\": 0.02\n      },\n      \"pose\": {\n        \"frame_id\": \"dual_robot_wall_cell\",\n        \"position_m\": [\n          0.4,\n          0.14,\n          0.009\n        ],\n        \"orientation_xyzw\": [\n          0.0,\n          0.0,\n          0.0,\n          1.0\n        ],\n        \"orientation_rpy_deg\": [\n          0.0,\n          0.0,\n          0.0\n        ]\n      },\n      \"attached\": false,\n      \"frame_id\": \"dual_robot_wall_cell\",\n      \"top_z_m\": 0.019,\n      \"spatial\": {\n        \"distance_from_base_xy_m\": 0.42379240200834184,\n        \"distance_from_base_m\": 0.42388795689427183\n      }\n    },\n    {\n      \"object_id\": \"sphere_part\",\n      \"shape\": {\n        \"type\": \"sphere\",\n        \"sphere_radius_m\": 0.01,\n        \"diameter_m\": 0.02,\n        \"max_dimension_m\": 0.02,\n        \"min_dimension_m\": 0.02\n      },\n      \"pose\": {\n        \"frame_id\": \"dual_robot_wall_cell\",\n        \"position_m\": [\n          0.4,\n          -0.14,\n          0.009\n        ],\n        \"orientation_xyzw\": [\n          0.0,\n          0.0,\n          0.0,\n          1.0\n        ],\n        \"orientation_rpy_deg\": [\n          0.0,\n          0.0,\n          0.0\n        ]\n      },\n      \"attached\": false,\n      \"frame_id\": \"dual_robot_wall_cell\",\n      \"top_z_m\": 0.019,\n      \"spatial\": {\n        \"distance_from_base_xy_m\": 0.42379240200834184,\n        \"distance_from_base_m\": 0.42388795689427183\n      }\n    }\n  ]\n}\nYou must answer by calling the `select_scene_object` tool. Use the exact candidate object ID when outcome=`selected`. Use an empty string for `selected_object_id` when outcome is `no_match` or `ambiguous`.",
+            "role": "user"
+          }
+        ],
+        "model": "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge",
+        "stream": false,
+        "tool_choice": {
+          "function": {
+            "name": "select_scene_object"
+          },
+          "type": "function"
+        },
+        "tools": [
+          {
+            "function": {
+              "description": "Choose one candidate object from the current runtime scene context.",
+              "name": "select_scene_object",
+              "parameters": {
+                "additionalProperties": false,
+                "properties": {
+                  "confidence": {
+                    "type": "number"
+                  },
+                  "matched_attributes": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "maxItems": 4096,
+                    "type": "array"
+                  },
+                  "outcome": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "selected_object_id": {
+                    "enum": [
+                      "cube_part",
+                      "sphere_part",
+                      ""
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "confidence",
+                  "matched_attributes",
+                  "outcome",
+                  "reason",
+                  "selected_object_id"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      },
+      "response": {
+        "choices": [
+          {
+            "finish_reason": "tool_calls",
+            "index": 0,
+            "message": {
+              "content": "",
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "function": {
+                    "arguments": "{\"confidence\": 1.0, \"matched_attributes\": [\"sphere_part\", \"sphere\", \"radius_0.01m\", \"position_0.4_-0.14_0.009\"], \"outcome\": \"selected\", \"reason\": \"The sphere object is explicitly identified in the scene manifest with the ID 'sphere_part'. It matches the selection request for a sphere and has distinct attributes like radius and position that differentiate it from the cube part.\", \"selected_object_id\": \"sphere_part\"}",
+                    "name": "select_scene_object"
+                  },
+                  "id": "dbhvZ2uv10JlLatHXJW0KrAvezSk9XiA",
+                  "type": "function"
+                }
+              ]
+            }
+          }
+        ],
+        "created": 1797955670,
+        "id": "chatcmpl-XyNPcid5dZZdvqq73HmakRDKaz6FVVDu",
+        "model": "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge",
+        "object": "chat.completion",
+        "system_fingerprint": "b10373-38406d597",
+        "timings": {
+          "cache_n": 1249,
+          "predicted_ms": 4938.723,
+          "predicted_n": 121,
+          "predicted_per_second": 24.50026049243904,
+          "predicted_per_token_ms": 40.81589256198347,
+          "prompt_ms": 62.581,
+          "prompt_n": 1,
+          "prompt_per_second": 15.979290839072561,
+          "prompt_per_token_ms": 62.581
+        },
+        "usage": {
+          "completion_tokens": 121,
+          "prompt_tokens": 1250,
+          "prompt_tokens_details": {
+            "cached_tokens": 1249
+          },
+          "total_tokens": 1371
+        }
+      },
+      "status": 200
+    }
+  }
+}

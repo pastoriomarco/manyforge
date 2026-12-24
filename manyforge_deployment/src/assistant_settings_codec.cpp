@@ -419,7 +419,7 @@ parse_template_variables(const CanonicalValue& value, std::string_view path) {
     const std::string& value_type = require_string(type, entry_path);
     if (value_type != "bool" && value_type != "float64" &&
         value_type != "int64" && value_type != "string" &&
-        value_type != "string_list") {
+        value_type != "string_list" && value_type != "scene_context") {
       fail(entry_path, "is outside the closed template variable types");
     }
     result.push_back({parse_portable_token(CanonicalValue(variable_id), entry_path),

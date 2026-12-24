@@ -9,6 +9,7 @@
 #include <manyforge_core/types/provider_manifest.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
 #include <manyforge_roboplan/geometric_contact_input_provider.hpp>
+#include <manyforge_roboplan/io_scheduled_device.hpp>
 #include <manyforge_roboplan/io_output_writer.hpp>
 #include <manyforge_roboplan/mock_boolean_input_provider.hpp>
 #include <manyforge_roboplan/mock_boolean_output_provider.hpp>
@@ -29,6 +30,9 @@ inline constexpr std::string_view kPoseSourceProviderManifestId =
 inline constexpr std::string_view kAiModelProviderManifestId = "manyforge.provider.ai_model";
 /// IO-1: a generic I/O device's optional silence stream (its ROS inputs).
 inline constexpr std::string_view kIoDeviceInputsStreamId = "inputs";
+/// A generic I/O device's GPIO state streams, one per read-back command
+/// topic in topic order: `gpio_state`, `gpio_state.1`, ... (OD-497 (32) B8).
+inline constexpr std::string_view kIoGpioStateStreamId = "gpio_state";
 
 struct IoProviderInputSourceInstallation final {
   std::vector<deployment::RetainedIoSignalConfiguration> rows;
@@ -125,6 +129,12 @@ public:
       std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner = {});
   core::Result<MockBooleanInputSetReceipt>
   SetMockValueLocked(const core::IoSignalId &signal, bool value);
+  // Each Apply: the I/O write models in front of this device's outputs, one
+  // per declared evidence (OD-490, OD-494 (9), OD-495 (7), OD-496 (16)).
+  // Returns the replaced ones, which the caller ends (`Shutdown`) after
+  // releasing the delivery barrier.
+  [[nodiscard]] std::vector<std::shared_ptr<IoScheduledDevice>>
+  ReplaceModelDevicesLocked(std::vector<std::shared_ptr<IoScheduledDevice>> devices);
 
   // Same exact qualified occurrence/membership only. The host fences/drains
   // old runtime timers first. New host incarnations bind actual new Apply;
@@ -146,11 +156,18 @@ public:
   // `io_device_senders_gone`) otherwise; prepare, enable and recover are
   // refused with that code until a sender is back. Matched-publisher counts
   // (ROS matched events) are read on the host's component tick. A stale
-  // `inputs` stream is `fault_stream_stale`.
+  // `fault` stream (`inputs`, `gpio_state[.n]`) is `fault_stream_stale`
+  // with operator action `recover`, held until Recover or Disable (Prepare
+  // clears it too); prepare, enable and recover are refused with that code
+  // while it is stale, and enable while it is held (OD-498 (g)). A model
+  // device whose inbox lost an item is `fault_communication` until Prepare
+  // or Recover, which restart its model (OD-498 (h)).
   // Actions: prepare (installed, reachable), enable (from prepared: resumes
   // the leaves), disable (pauses them), recover (clears a driver fault and
   // pauses). Capability `io_manual_write` when the component has outputs,
-  // plus `io_output_readback` when some are Mock outputs.
+  // plus `io_output_readback` when some are Mock outputs or GPIO outputs
+  // linked to their state interface. A read-back GPIO device's `gpio_state`
+  // stream going stale is `fault_stream_stale` (OD-497 (32) B8) as above.
   [[nodiscard]] core::ComponentState State(std::int64_t now_ns) const override;
   // Test observation: the matched compatible publisher count summed over the
   // installed ROS input leaves, the count IO-1 reads.
@@ -159,18 +176,36 @@ public:
                                        std::stop_token stop) override;
   [[nodiscard]] std::vector<core::Capability> capabilities() const override;
 
-  // A manual write of one of this component's outputs,
-  // through the output provider of its channel (Mock or ROS bool). The
+  // A manual or Program write of one of this component's outputs, through
+  // the I/O write model in front of its channel (OD-490: the loop-back for
+  // Mock outputs, the ROS boolean adapter for SetBool and GPIO outputs). The
   // channel's own gate refuses it while the component isn't enabled; a
   // controller-owned output is refused before sending.
   [[nodiscard]] SetOutputResult SetOutput(std::string_view signal_name,
                                           std::variant<bool, double> value,
-                                          std::stop_token stop) override;
-  /// OD-432: several Mock outputs, all checked before any is written, then
-  /// written together in memory. A provider whose writes are separate device
-  /// calls (ROS services) cannot apply them atomically and refuses.
+                                          std::stop_token stop,
+                                          const IoWriteOptions &options = {}) override;
+  /// OD-432: several Mock outputs in one command of their loop-back. A
+  /// provider whose writes are separate device calls (ROS services, GPIO
+  /// publishes) cannot apply them atomically and refuses.
   [[nodiscard]] SetOutputResult SetOutputs(std::span<const OutputWrite> writes,
-                                           std::stop_token stop) override;
+                                           std::stop_token stop,
+                                           const IoWriteOptions &options = {}) override;
+  /// Run start: the counters of every write model of this component.
+  void ResetAnomalyCounters() override;
+  /// The counters of this component's write models, summed.
+  [[nodiscard]] std::optional<IoAnomalyCountersRead> AnomalyCounters() const override;
+  /// Host shutdown: every write model's open anomaly records are posted and
+  /// its record sink detached (outside the delivery barrier).
+  void DetachAnomalyRecords() override;
+
+private:
+  /// One write of one or several outputs (`several`: `SetOutputs`) through
+  /// the write model in front of them.
+  [[nodiscard]] SetOutputResult Write(std::span<const OutputWrite> writes, std::stop_token stop,
+                                      bool several, const IoWriteOptions &options);
+
+public:
 
   // sim-plc / pose source: the exact supervised process serving this
   // component. Its typed exit fault (absent while it runs or after an ordered
@@ -194,6 +229,9 @@ public:
   // inputs, a sender is matched again (IO-1), so Prepare and Recover can run.
   // Takes the delivery barrier.
   [[nodiscard]] bool TransportReported() const;
+  /// A `fault` stream of this component that is stale now (OD-498 (g)).
+  /// Reads the stream registry: call without the delivery lock.
+  [[nodiscard]] std::optional<std::string> StaleFaultStream() const;
 
   // CP9 model-free stream observers: pose source
   // (`kPoseSourceProviderManifestId`) and AI model

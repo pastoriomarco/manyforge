@@ -61,7 +61,8 @@ BoxObject(std::string id, SceneObjectPlacementDTO placement) {
       std::make_shared<const LogicalSceneSnapshotDTO>(std::move(logical_scene)),
       10,
       {std::move(world),
-       testing::make_test_logical_scene(binding)->configured_collision_policy}};
+       testing::make_test_logical_scene(binding)->configured_collision_policy},
+      {}};
 }
 
 /// The fixture's admission of a motion's rules: a collision body and the
@@ -146,8 +147,7 @@ public:
   Result<RuntimeParticipantBindingDTO>
   resolve_binding(const OperationIntentDTO &operation) const override {
     if (operation.participants.size() != 1U) {
-      return Result<RuntimeParticipantBindingDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture requires one participant", {}});
+      return Result<RuntimeParticipantBindingDTO>::Err(MakeError("invalid_request"));
     }
     return Result<RuntimeParticipantBindingDTO>::Ok(
         std::holds_alternative<CapabilityCommandIntentDTO>(
@@ -159,14 +159,12 @@ public:
   Result<ExecuteRequestDTO>
   prepare_motion(const OperationIntentDTO &operation) override {
     if (operation.participants.size() != 1U) {
-      return Result<ExecuteRequestDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture requires one participant", {}});
+      return Result<ExecuteRequestDTO>::Err(MakeError("invalid_request"));
     }
     const auto *motion = std::get_if<MotionParticipantIntentDTO>(
         &operation.participants.front().payload);
     if (motion == nullptr) {
-      return Result<ExecuteRequestDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture requires motion", {}});
+      return Result<ExecuteRequestDTO>::Err(MakeError("invalid_request"));
     }
     auto request = testing::make_test_execute_request(
         {"joint1", "joint2"}, operation.program_run_id);
@@ -188,8 +186,7 @@ public:
                    std::get_if<CartesianPathDTO>(&motion->motion)) {
       request.motion = *path;
     } else {
-      return Result<ExecuteRequestDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture motion is unsupported", {}});
+      return Result<ExecuteRequestDTO>::Err(MakeError("invalid_request"));
     }
     return Result<ExecuteRequestDTO>::Ok(std::move(request));
   }
@@ -227,11 +224,10 @@ public:
     const auto ordinal = ++preview_count_;
     auto request = std::move(prepared.value());
     if (request.move_id.find("fixture_no_feasible") != std::string::npos) {
+      link::ErrorDetailsPlanningFailureT details;
+      details.failure_stage = "planning";
       return Result<MotionPreviewResultDTO>::Err(
-          ErrorDTO{"planning_failed",
-                   "fixture candidate is intentionally infeasible",
-                   {{"failure_stage", "planning"},
-                    {"reason", "fixture_no_feasible_candidate"}}});
+          MakeError("planning_failed", std::move(details)));
     }
     std::vector<double> final_positions(start_state.positions_rad.size(),
                                         static_cast<double>(ordinal));
@@ -278,8 +274,7 @@ public:
         std::get_if<DetachCarriedObjectRequestDTO>(&request.request.operation);
     if ((attach == nullptr) == (detach == nullptr) ||
         !request.frame_resolution.has_value()) {
-      return Result<SceneCandidatePreviewDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture candidate is incomplete", {}});
+      return Result<SceneCandidatePreviewDTO>::Err(MakeError("invalid_request"));
     }
 
     auto logical_scene = *predecessor_.logical_scene;
@@ -303,8 +298,7 @@ public:
         });
     if (selected == logical_scene.objects.end() ||
         selected->scene_resource_id != selected_id) {
-      return Result<SceneCandidatePreviewDTO>::Err(ErrorDTO{
-          "missing_reference", "fixture selected object is absent", {}});
+      return Result<SceneCandidatePreviewDTO>::Err(MakeError("missing_reference"));
     }
 
     auto proposed = predecessor_.projection_binding.projection_revision;
@@ -350,8 +344,7 @@ public:
                                 detach->carried_object_attachment_id;
                        });
       if (attachment == logical_scene.carried_object_attachments.end()) {
-        return Result<SceneCandidatePreviewDTO>::Err(ErrorDTO{
-            "missing_reference", "fixture carried attachment is absent", {}});
+        return Result<SceneCandidatePreviewDTO>::Err(MakeError("missing_reference"));
       }
       const auto attachment_revision =
           attachment->carried_object_attachment_revision;
@@ -374,8 +367,7 @@ public:
         SceneUpdateStatusDTO::kGeometryChanged,
         ContentDigest(kDigest5)};
     if (!candidate.valid()) {
-      return Result<SceneCandidatePreviewDTO>::Err(
-          ErrorDTO{"invariant_violation", "fixture candidate is invalid", {}});
+      return Result<SceneCandidatePreviewDTO>::Err(MakeError("invariant_violation"));
     }
     last_preview_ = candidate;
     return Result<SceneCandidatePreviewDTO>::Ok(std::move(candidate));
@@ -391,9 +383,7 @@ public:
       return {request.request_context.request_key,
               RequestReplayStatusDTO::kAcceptedNew,
               false,
-              ErrorDTO{"scene_commit_failed",
-                       "fixture scene preview is stale",
-                       {{"reason", "fixture_scene_preview_stale"}}},
+              MakeError("scene_commit_failed"),
               std::nullopt,
               std::nullopt,
               SceneProjectionCommitStatusDTO::kFailedProjectionUncertain,
@@ -460,8 +450,7 @@ public:
                          });
     if (found == predecessor_.logical_scene->objects.end() ||
         found->scene_resource_id != id) {
-      return Result<Pose3DTO>::Err(
-          ErrorDTO{"object_not_found", "fixture object is absent", {}});
+      return Result<Pose3DTO>::Err(MakeError("object_not_found"));
     }
     if (const auto *fixed =
             std::get_if<CellFixedSceneObjectPlacementDTO>(&found->placement)) {
@@ -489,8 +478,7 @@ public:
   RetainProjection(const ProjectionRevisionDTO &revision,
                    ProjectionLeaseId lease_id) override {
     if (revision != predecessor_.projection_binding.projection_revision) {
-      return Result<CollisionWorldLeaseInventory>::Err(
-          ErrorDTO{"stale_revision", "fixture projection is stale", {}});
+      return Result<CollisionWorldLeaseInventory>::Err(MakeError("stale_revision"));
     }
     auto retained = predecessor_;
     retained.projection_binding.projection_lease_id = std::move(lease_id);
@@ -530,8 +518,7 @@ public:
     if (!query.valid() ||
         !std::holds_alternative<TargetCarrierSceneFrameRefDTO>(
             query.selector)) {
-      return Result<SceneFrameResolutionReceiptDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture frame query is invalid", {}});
+      return Result<SceneFrameResolutionReceiptDTO>::Err(MakeError("invalid_request"));
     }
     const auto &selector =
         std::get<TargetCarrierSceneFrameRefDTO>(query.selector);
@@ -555,8 +542,7 @@ public:
       const CandidateSceneFrameResolutionQueryDTO &query) const override {
     if (!std::holds_alternative<TargetCarrierSceneFrameRefDTO>(
             query.selector)) {
-      return Result<SceneFrameResolutionReceiptDTO>::Err(ErrorDTO{
-          "invalid_request", "fixture candidate frame query is invalid", {}});
+      return Result<SceneFrameResolutionReceiptDTO>::Err(MakeError("invalid_request"));
     }
     const auto &selector =
         std::get<TargetCarrierSceneFrameRefDTO>(query.selector);
@@ -580,8 +566,7 @@ public:
     if (!candidate.valid() ||
         predecessor_binding.projection_revision !=
             predecessor_.projection_binding.projection_revision) {
-      return Result<CollisionWorldLeaseInventory>::Err(
-          ErrorDTO{"invalid_request", "fixture candidate is invalid", {}});
+      return Result<CollisionWorldLeaseInventory>::Err(MakeError("invalid_request"));
     }
     auto projected = predecessor_;
     projected.projection_binding = {candidate.proposed_projection_revision,

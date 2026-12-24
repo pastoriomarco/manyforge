@@ -1,0 +1,128 @@
+{
+  "endpoints": {
+    "127.0.0.1:8000": {
+      "response": {
+        "data": [
+          {
+            "aliases": [
+              "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge"
+            ],
+            "created": 1797955690,
+            "id": "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge",
+            "meta": {
+              "ftype": "Q4_K - Medium",
+              "n_ctx": 16384,
+              "n_ctx_train": 262144,
+              "n_embd": 4096,
+              "n_params": 8190735360,
+              "n_vocab": 151936,
+              "size": 5021827072,
+              "vocab_type": 2
+            },
+            "object": "model",
+            "owned_by": "llamacpp",
+            "tags": []
+          }
+        ],
+        "models": [
+          {
+            "capabilities": [
+              "completion",
+              "multimodal"
+            ],
+            "description": "",
+            "details": {
+              "families": [
+                ""
+              ],
+              "family": "",
+              "format": "gguf",
+              "parameter_size": "",
+              "parent_model": "",
+              "quantization_level": ""
+            },
+            "digest": "",
+            "model": "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge",
+            "modified_at": "",
+            "name": "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge",
+            "parameters": "",
+            "size": "",
+            "tags": [
+              ""
+            ],
+            "type": "model"
+          }
+        ],
+        "object": "list"
+      },
+      "status": 200
+    }
+  },
+  "exchanges": {
+    "sha256:215c0d070f6eab805f6eccba3f537c918ca4b08dedbbc04cc5c8df0de808022a": {
+      "address": "127.0.0.1:8000",
+      "request": {
+        "max_tokens": 512,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "You are selecting the next object for a pick-and-place cycle. Inspect the attached scene snapshot and choose exactly one target: the left object (`left_part`) or the right object (`right_part`). Prefer a target that is clearly visible and isolated. Return JSON only with: - `pick_left_bin`: boolean - `selected_object_id`: string, one of `left_part` or `right_part` - `confidence`: number from 0.0 to 1.0 - `reason`: short string",
+                "type": "text"
+              },
+              {
+                "image_url": {
+                  "url": "sha256:2f926f9e3bf841d0a44b32707c3a5062fda43b147ea02141f560c6422e393b2c"
+                },
+                "type": "image_url"
+              }
+            ],
+            "role": "user"
+          }
+        ],
+        "model": "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge",
+        "response_format": {
+          "type": "json_object"
+        },
+        "stream": false
+      },
+      "response": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "```json\n{\n  \"pick_left_bin\": false,\n  \"selected_object_id\": \"right_part\",\n  \"confidence\": 0.98,\n  \"reason\": \"The right part is more distinct and isolated compared to the left part, making it easier to identify and grasp.\"\n}\n```",
+              "role": "assistant"
+            }
+          }
+        ],
+        "created": 1797955697,
+        "id": "chatcmpl-h6soYqHJnnljZzX0fR0a5RURDN8WtTdf",
+        "model": "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge",
+        "object": "chat.completion",
+        "system_fingerprint": "b10373-38406d597",
+        "timings": {
+          "cache_n": 411,
+          "predicted_ms": 2507.188,
+          "predicted_n": 62,
+          "predicted_per_second": 24.72889946824889,
+          "predicted_per_token_ms": 40.43851612903226,
+          "prompt_ms": 67.929,
+          "prompt_n": 1,
+          "prompt_per_second": 14.721253073061579,
+          "prompt_per_token_ms": 67.929
+        },
+        "usage": {
+          "completion_tokens": 62,
+          "prompt_tokens": 412,
+          "prompt_tokens_details": {
+            "cached_tokens": 411
+          },
+          "total_tokens": 474
+        }
+      },
+      "status": 200
+    }
+  }
+}

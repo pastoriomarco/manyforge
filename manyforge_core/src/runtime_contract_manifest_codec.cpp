@@ -5,28 +5,37 @@
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/runtime_contract_manifest_codec.hpp>
 #include <manyforge_core/types/capability_definition.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
+#include <manyforge_link_schema/shared_generated.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace manyforge::core {
 namespace {
 
+namespace sj = link::schema_json;
 using content_identity::CanonicalValue;
 
+/// A decoder's refusal: its reason under the caller's decode code.
 class Invalid final : public std::invalid_argument {
  public:
-  using std::invalid_argument::invalid_argument;
+  explicit Invalid(const ErrorReason reason)
+      : std::invalid_argument(link::EnumNameErrorReason(reason)), reason_(reason) {}
+  [[nodiscard]] ErrorReason reason() const noexcept { return reason_; }
+
+ private:
+  ErrorReason reason_;
 };
 
-[[noreturn]] void fail(std::string reason) { throw Invalid(std::move(reason)); }
+[[noreturn]] void fail(const ErrorReason reason) { throw Invalid(reason); }
 
 template <typename Value>
-[[nodiscard]] Result<Value> reject(std::string code, std::string message,
-                                    std::string reason) {
-  return Result<Value>::Err(
-      ErrorDTO{std::move(code), std::move(message), {{"reason", std::move(reason)}}});
+[[nodiscard]] Result<Value> reject(const std::string_view code, const ErrorReason reason) {
+  return Result<Value>::Err(MakeError(code, reason));
 }
 
 [[nodiscard]] bool portable_identifier(std::string_view value) noexcept {
@@ -52,7 +61,7 @@ template <typename Value>
 
 const CanonicalValue::Object& object(const CanonicalValue& value) {
   if (!value.is_object()) {
-    fail("object_required");
+    fail(ErrorReason::object_required);
   }
   return value.as_object();
 }
@@ -60,7 +69,7 @@ const CanonicalValue::Object& object(const CanonicalValue& value) {
 const CanonicalValue& member(const CanonicalValue& value, std::string_view name) {
   const auto* found = value.find_object_member(name);
   if (found == nullptr) {
-    fail("required_member_missing");
+    fail(ErrorReason::required_member_missing);
   }
   return *found;
 }
@@ -69,7 +78,7 @@ void exact(const CanonicalValue& value,
            std::initializer_list<std::string_view> names) {
   const auto& fields = object(value);
   if (fields.size() != names.size()) {
-    fail("unknown_or_missing_member");
+    fail(ErrorReason::unknown_or_missing_member);
   }
   for (const auto name : names) {
     static_cast<void>(member(value, name));
@@ -78,7 +87,7 @@ void exact(const CanonicalValue& value,
 
 std::string text(const CanonicalValue& value) {
   if (!value.is_string()) {
-    fail("string_required");
+    fail(ErrorReason::string_required);
   }
   return value.as_string();
 }
@@ -127,24 +136,54 @@ CanonicalValue offer_value(const RuntimeContractOfferDTO& offer) {
   return CanonicalValue(std::move(value));
 }
 
-CanonicalValue requirement_content_value(
-    const RuntimeContractRequirementDTO& requirement) {
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version",
-       CanonicalValue(std::string(kRuntimeContractRequirementApiVersion))},
-      {"required_api_contract_ids",
-       CanonicalValue(api_contract_ids_value(requirement.required_api_contract_ids))},
-      {"required_capabilities",
-       CanonicalValue(capability_refs_value(requirement.required_capabilities))},
-      {"runtime_implementation_id",
-       CanonicalValue(requirement.runtime_implementation_id.value())}});
+// The requirement is a stored document (Apply journal, retained bundle): its
+// form is shared.fbs RuntimeContractRequirement (C7, OD-497 (23)); the DTO is
+// written into that table and the schema's canonical writer and reader give
+// and take the JSON.
+
+[[nodiscard]] int requirement_table() {
+  static const int index = sj::TableIndex("RuntimeContractRequirement");
+  return index;
 }
 
 CanonicalValue requirement_value(
     const RuntimeContractRequirementDTO& requirement) {
-  auto value = requirement_content_value(requirement).as_object();
-  value.emplace_back("requirement_digest",
-                     CanonicalValue(requirement.requirement_digest.value()));
+  flatbuffers::FlatBufferBuilder fbb;
+  std::vector<flatbuffers::Offset<flatbuffers::String>> ids;
+  ids.reserve(requirement.required_api_contract_ids.size());
+  for (const auto& id : requirement.required_api_contract_ids) {
+    ids.push_back(fbb.CreateString(id.value()));
+  }
+  const auto api_contract_ids = fbb.CreateVector(ids);
+  std::vector<flatbuffers::Offset<link::RuntimeCapabilityContractRef>> refs;
+  refs.reserve(requirement.required_capabilities.size());
+  for (const auto& ref : requirement.required_capabilities) {
+    const auto capability = fbb.CreateString(ref.capability_id.value());
+    const auto revision = fbb.CreateString(ref.capability_definition_revision.value());
+    refs.push_back(link::CreateRuntimeCapabilityContractRef(fbb, capability, revision));
+  }
+  const auto capabilities = fbb.CreateVector(refs);
+  const auto digest = fbb.CreateString(requirement.requirement_digest.value());
+  const auto implementation =
+      fbb.CreateString(requirement.runtime_implementation_id.value());
+  link::RuntimeContractRequirementBuilder builder(fbb);
+  builder.add_api_version(link::RuntimeContractRequirementApiVersion::v1);
+  builder.add_required_api_contract_ids(api_contract_ids);
+  builder.add_required_capabilities(capabilities);
+  builder.add_requirement_digest(digest);
+  builder.add_runtime_implementation_id(implementation);
+  fbb.Finish(builder.Finish());
+  return sj::ToCanonicalValue(
+      reinterpret_cast<const flatbuffers::Table*>(
+          flatbuffers::GetRoot<link::RuntimeContractRequirement>(fbb.GetBufferPointer())),
+      requirement_table());
+}
+
+/// The digest's content: the document without `requirement_digest`.
+CanonicalValue requirement_content_value(
+    const RuntimeContractRequirementDTO& requirement) {
+  auto value = requirement_value(requirement).as_object();
+  std::erase_if(value, [](const auto& member) { return member.first == "requirement_digest"; });
   return CanonicalValue(std::move(value));
 }
 
@@ -159,14 +198,6 @@ CanonicalValue manifest_set_content_value(
       {"api_version",
        CanonicalValue(std::string(kRuntimeContractManifestSetApiVersion))},
       {"offers", CanonicalValue(std::move(offers))}});
-}
-
-CanonicalValue manifest_set_value(
-    const RuntimeContractManifestSetDTO& manifest_set) {
-  auto value = manifest_set_content_value(manifest_set).as_object();
-  value.emplace_back("manifest_set_digest",
-                     CanonicalValue(manifest_set.manifest_set_digest.value()));
-  return CanonicalValue(std::move(value));
 }
 
 [[nodiscard]] bool capability_ref_less(
@@ -296,10 +327,10 @@ RuntimeCapabilityContractRefDTO decode_capability_ref(
 std::vector<RuntimeCapabilityContractRefDTO> decode_capability_refs(
     const CanonicalValue& value) {
   if (!value.is_array()) {
-    fail("array_required");
+    fail(ErrorReason::array_required);
   }
   if (value.as_array().size() > kMaxRuntimeContractCapabilityRefs) {
-    fail("capability_reference_limit_exceeded");
+    fail(ErrorReason::capability_reference_limit_exceeded);
   }
   std::vector<RuntimeCapabilityContractRefDTO> result;
   result.reserve(value.as_array().size());
@@ -312,10 +343,10 @@ std::vector<RuntimeCapabilityContractRefDTO> decode_capability_refs(
 template <typename Id>
 std::vector<Id> decode_api_contract_ids(const CanonicalValue& value) {
   if (!value.is_array()) {
-    fail("array_required");
+    fail(ErrorReason::array_required);
   }
   if (value.as_array().size() > kMaxRuntimeContractApiContractIds) {
-    fail("api_contract_limit_exceeded");
+    fail(ErrorReason::api_contract_limit_exceeded);
   }
   std::vector<Id> result;
   result.reserve(value.as_array().size());
@@ -329,7 +360,7 @@ RuntimeContractOfferDTO decode_offer_value(const CanonicalValue& value) {
   exact(value, {"api_version", "offer_digest", "provided_api_contract_ids",
                 "provided_capabilities", "runtime_implementation_id"});
   if (text(member(value, "api_version")) != kRuntimeContractOfferApiVersion) {
-    fail("api_version_mismatch");
+    fail(ErrorReason::api_version_mismatch);
   }
   return {
       RuntimeContractOfferDigest(text(member(value, "offer_digest"))),
@@ -340,66 +371,71 @@ RuntimeContractOfferDTO decode_offer_value(const CanonicalValue& value) {
       decode_capability_refs(member(value, "provided_capabilities"))};
 }
 
-RuntimeContractRequirementDTO decode_requirement_value(
-    const CanonicalValue& value) {
-  exact(value, {"api_version", "required_api_contract_ids",
-                "required_capabilities", "requirement_digest",
-                "runtime_implementation_id"});
-  if (text(member(value, "api_version")) !=
-      kRuntimeContractRequirementApiVersion) {
-    fail("api_version_mismatch");
+/// The decode reason of a schema refusal (the reasons the requirement's
+/// decode code carries, error_details.fbs).
+[[nodiscard]] ErrorReason requirement_refusal(const sj::SchemaJsonError& error) {
+  const std::string_view member = error.member();
+  const bool list = member == "required_api_contract_ids" || member == "required_capabilities";
+  const bool item = !error.path().empty() && error.path().back() == ']';
+  switch (error.kind()) {
+    case ProblemKind::missing:
+      return ErrorReason::required_member_missing;
+    case ProblemKind::unknown_member:
+      return ErrorReason::unknown_or_missing_member;
+    case ProblemKind::invalid_value:
+      return member == "api_version" ? ErrorReason::api_version_mismatch
+                                     : ErrorReason::string_required;
+    case ProblemKind::too_large:  // only the two lists have a capacity
+      return member == "required_api_contract_ids" ? ErrorReason::api_contract_limit_exceeded
+                                                   : ErrorReason::capability_reference_limit_exceeded;
+    case ProblemKind::wrong_type:
+      if (member.empty() || (member == "required_capabilities" && item)) return ErrorReason::object_required;
+      return list && !item ? ErrorReason::array_required : ErrorReason::string_required;
+    default:
+      return ErrorReason::unknown_or_missing_member;
   }
-  return {
-      RuntimeContractRequirementDigest(
-          text(member(value, "requirement_digest"))),
-      RuntimeImplementationFamilyId(
-          text(member(value, "runtime_implementation_id"))),
-      decode_api_contract_ids<ApiContractId>(
-          member(value, "required_api_contract_ids")),
-      decode_capability_refs(member(value, "required_capabilities"))};
 }
 
-RuntimeContractManifestSetDTO decode_manifest_set_value(
+RuntimeContractRequirementDTO decode_requirement_value(
     const CanonicalValue& value) {
-  exact(value, {"api_version", "manifest_set_digest", "offers"});
-  if (text(member(value, "api_version")) !=
-      kRuntimeContractManifestSetApiVersion) {
-    fail("api_version_mismatch");
+  flatbuffers::FlatBufferBuilder fbb;
+  try {
+    fbb.Finish(flatbuffers::Offset<link::RuntimeContractRequirement>(
+        sj::FromCanonicalValue(fbb, requirement_table(), value).o));
+  } catch (const sj::SchemaJsonError& error) {
+    fail(requirement_refusal(error));
   }
-  const auto& encoded_offers = member(value, "offers");
-  if (!encoded_offers.is_array()) {
-    fail("array_required");
+  const auto& row = *flatbuffers::GetRoot<link::RuntimeContractRequirement>(
+      fbb.GetBufferPointer());
+  RuntimeContractRequirementDTO requirement{
+      RuntimeContractRequirementDigest(row.requirement_digest()->str()),
+      RuntimeImplementationFamilyId(row.runtime_implementation_id()->str()),
+      {},
+      {}};
+  requirement.required_api_contract_ids.reserve(row.required_api_contract_ids()->size());
+  for (const auto* id : *row.required_api_contract_ids()) {
+    requirement.required_api_contract_ids.emplace_back(id->str());
   }
-  if (encoded_offers.as_array().size() > kMaxRuntimeContractManifestOffers) {
-    fail("manifest_offer_limit_exceeded");
+  requirement.required_capabilities.reserve(row.required_capabilities()->size());
+  for (const auto* ref : *row.required_capabilities()) {
+    requirement.required_capabilities.push_back(
+        {CapabilityId(ref->capability_id()->str()),
+         CapabilityDefinitionRevision(ref->capability_definition_revision()->str())});
   }
-  std::vector<RuntimeContractOfferDTO> offers;
-  offers.reserve(encoded_offers.as_array().size());
-  for (const auto& item : encoded_offers.as_array()) {
-    offers.push_back(decode_offer_value(item));
-  }
-  return {RuntimeContractManifestSetDigest(
-              text(member(value, "manifest_set_digest"))),
-          std::move(offers)};
+  return requirement;
 }
 
 template <typename Value, typename Decoder>
 Result<Value> decode(std::string_view bytes, Decoder&& decoder,
-                     std::string code) {
+                     const std::string_view code) {
   try {
     const auto value = content_identity::parse_canonical_json(bytes);
     return Result<Value>::Ok(decoder(value));
+  } catch (const Invalid& invalid) {
+    return reject<Value>(code, invalid.reason());
   } catch (const std::exception& exception) {
-    return reject<Value>(std::move(code),
-                         "runtime contract manifest is not exact and closed",
-                         exception.what());
+    return Result<Value>::Err(CauseOf(exception, code, {}));
   }
-}
-
-template <typename Value>
-Result<Value> canonical_failure(const char* code, const char* reason) {
-  return reject<Value>(code, "runtime contract manifest is not canonical",
-                       reason);
 }
 
 }  // namespace
@@ -417,16 +453,12 @@ Result<RuntimeContractOfferDTO> MakeRuntimeContractOffer(
       std::move(provided_api_contract_ids),
       std::move(provided_capabilities)};
   if (!offer_fields_valid(offer, false)) {
-    return reject<RuntimeContractOfferDTO>(
-        "runtime_contract_offer_invalid",
-        "runtime contract offer fields are not valid",
-        "offer_not_locally_valid");
+    return reject<RuntimeContractOfferDTO>("runtime_contract_offer_invalid", ErrorReason::offer_not_locally_valid);
   }
   try {
     offer.offer_digest = computed_offer_digest(offer);
   } catch (const std::exception&) {
-    return canonical_failure<RuntimeContractOfferDTO>(
-        "runtime_contract_offer_not_canonical", "offer_content_not_canonical");
+    return reject<RuntimeContractOfferDTO>("runtime_contract_offer_not_canonical", ErrorReason::offer_content_not_canonical);
   }
   return Result<RuntimeContractOfferDTO>::Ok(std::move(offer));
 }
@@ -435,22 +467,16 @@ Result<void> VerifyRuntimeContractOffer(
     const RuntimeContractOfferDTO& offer) {
   if (!offer_fields_valid(offer, true)) {
     return Result<void>::Err(
-        ErrorDTO{"runtime_contract_offer_invalid",
-                 "runtime contract offer fields are not valid",
-                 {{"reason", "offer_not_locally_valid"}}});
+        MakeError("runtime_contract_offer_invalid", ErrorReason::offer_not_locally_valid));
   }
   try {
     if (computed_offer_digest(offer) != offer.offer_digest) {
       return Result<void>::Err(
-          ErrorDTO{"runtime_contract_offer_digest_mismatch",
-                   "runtime contract offer digest does not match its content",
-                   {{"reason", "offer_digest_mismatch"}}});
+          MakeError("runtime_contract_offer_digest_mismatch", ErrorReason::offer_digest_mismatch));
     }
   } catch (const std::exception&) {
     return Result<void>::Err(
-        ErrorDTO{"runtime_contract_offer_not_canonical",
-                 "runtime contract offer cannot be represented canonically",
-                 {{"reason", "offer_content_not_canonical"}}});
+        MakeError("runtime_contract_offer_not_canonical", ErrorReason::offer_content_not_canonical));
   }
   return Result<void>::Ok();
 }
@@ -465,8 +491,7 @@ Result<std::string> EncodeRuntimeContractOffer(
     return Result<std::string>::Ok(
         content_identity::canonical_json(offer_value(offer)));
   } catch (const std::exception&) {
-    return canonical_failure<std::string>("runtime_contract_offer_not_canonical",
-                                           "offer_encoding_failed");
+    return reject<std::string>("runtime_contract_offer_not_canonical", ErrorReason::offer_encoding_failed);
   }
 }
 
@@ -497,17 +522,12 @@ Result<RuntimeContractRequirementDTO> MakeRuntimeContractRequirement(
       std::move(required_api_contract_ids),
       std::move(required_capabilities)};
   if (!requirement_fields_valid(requirement, false)) {
-    return reject<RuntimeContractRequirementDTO>(
-        "runtime_contract_requirement_invalid",
-        "runtime contract requirement fields are not valid",
-        "requirement_not_locally_valid");
+    return reject<RuntimeContractRequirementDTO>("runtime_contract_requirement_invalid", ErrorReason::requirement_not_locally_valid);
   }
   try {
     requirement.requirement_digest = computed_requirement_digest(requirement);
   } catch (const std::exception&) {
-    return canonical_failure<RuntimeContractRequirementDTO>(
-        "runtime_contract_requirement_not_canonical",
-        "requirement_content_not_canonical");
+    return reject<RuntimeContractRequirementDTO>("runtime_contract_requirement_not_canonical", ErrorReason::requirement_content_not_canonical);
   }
   return Result<RuntimeContractRequirementDTO>::Ok(std::move(requirement));
 }
@@ -516,24 +536,17 @@ Result<void> VerifyRuntimeContractRequirement(
     const RuntimeContractRequirementDTO& requirement) {
   if (!requirement_fields_valid(requirement, true)) {
     return Result<void>::Err(
-        ErrorDTO{"runtime_contract_requirement_invalid",
-                 "runtime contract requirement fields are not valid",
-                 {{"reason", "requirement_not_locally_valid"}}});
+        MakeError("runtime_contract_requirement_invalid", ErrorReason::requirement_not_locally_valid));
   }
   try {
     if (computed_requirement_digest(requirement) !=
         requirement.requirement_digest) {
       return Result<void>::Err(
-          ErrorDTO{
-              "runtime_contract_requirement_digest_mismatch",
-              "runtime contract requirement digest does not match its content",
-              {{"reason", "requirement_digest_mismatch"}}});
+          MakeError("runtime_contract_requirement_digest_mismatch", ErrorReason::requirement_digest_mismatch));
     }
   } catch (const std::exception&) {
     return Result<void>::Err(
-        ErrorDTO{"runtime_contract_requirement_not_canonical",
-                 "runtime contract requirement cannot be represented canonically",
-                 {{"reason", "requirement_content_not_canonical"}}});
+        MakeError("runtime_contract_requirement_not_canonical", ErrorReason::requirement_content_not_canonical));
   }
   return Result<void>::Ok();
 }
@@ -548,9 +561,7 @@ Result<std::string> EncodeRuntimeContractRequirement(
     return Result<std::string>::Ok(
         content_identity::canonical_json(requirement_value(requirement)));
   } catch (const std::exception&) {
-    return canonical_failure<std::string>(
-        "runtime_contract_requirement_not_canonical",
-        "requirement_encoding_failed");
+    return reject<std::string>("runtime_contract_requirement_not_canonical", ErrorReason::requirement_encoding_failed);
   }
 }
 
@@ -590,17 +601,12 @@ Result<RuntimeContractManifestSetDTO> MakeRuntimeContractManifestSet(
             return left.runtime_implementation_id ==
                    right.runtime_implementation_id;
           }) != manifest_set.offers.end()) {
-    return reject<RuntimeContractManifestSetDTO>(
-        "runtime_contract_manifest_set_invalid",
-        "runtime contract manifest set offers are not valid",
-        "manifest_set_offers_not_locally_valid");
+    return reject<RuntimeContractManifestSetDTO>("runtime_contract_manifest_set_invalid", ErrorReason::manifest_set_offers_not_locally_valid);
   }
   try {
     manifest_set.manifest_set_digest = computed_manifest_set_digest(manifest_set);
   } catch (const std::exception&) {
-    return canonical_failure<RuntimeContractManifestSetDTO>(
-        "runtime_contract_manifest_set_not_canonical",
-        "manifest_set_content_not_canonical");
+    return reject<RuntimeContractManifestSetDTO>("runtime_contract_manifest_set_not_canonical", ErrorReason::manifest_set_content_not_canonical);
   }
   return Result<RuntimeContractManifestSetDTO>::Ok(std::move(manifest_set));
 }
@@ -609,9 +615,7 @@ Result<void> VerifyRuntimeContractManifestSet(
     const RuntimeContractManifestSetDTO& manifest_set) {
   if (!manifest_set_fields_valid(manifest_set)) {
     return Result<void>::Err(
-        ErrorDTO{"runtime_contract_manifest_set_invalid",
-                 "runtime contract manifest set fields are not valid",
-                 {{"reason", "manifest_set_not_locally_valid"}}});
+        MakeError("runtime_contract_manifest_set_invalid", ErrorReason::manifest_set_not_locally_valid));
   }
   for (const auto& offer : manifest_set.offers) {
     const auto verified = VerifyRuntimeContractOffer(offer);
@@ -623,49 +627,13 @@ Result<void> VerifyRuntimeContractManifestSet(
     if (computed_manifest_set_digest(manifest_set) !=
         manifest_set.manifest_set_digest) {
       return Result<void>::Err(
-          ErrorDTO{
-              "runtime_contract_manifest_set_digest_mismatch",
-              "runtime contract manifest set digest does not match its content",
-              {{"reason", "manifest_set_digest_mismatch"}}});
+          MakeError("runtime_contract_manifest_set_digest_mismatch", ErrorReason::manifest_set_digest_mismatch));
     }
   } catch (const std::exception&) {
     return Result<void>::Err(
-        ErrorDTO{"runtime_contract_manifest_set_not_canonical",
-                 "runtime contract manifest set cannot be represented canonically",
-                 {{"reason", "manifest_set_content_not_canonical"}}});
+        MakeError("runtime_contract_manifest_set_not_canonical", ErrorReason::manifest_set_content_not_canonical));
   }
   return Result<void>::Ok();
-}
-
-Result<std::string> EncodeRuntimeContractManifestSet(
-    const RuntimeContractManifestSetDTO& manifest_set) {
-  const auto verified = VerifyRuntimeContractManifestSet(manifest_set);
-  if (!verified.ok()) {
-    return Result<std::string>::Err(verified.error());
-  }
-  try {
-    return Result<std::string>::Ok(
-        content_identity::canonical_json(manifest_set_value(manifest_set)));
-  } catch (const std::exception&) {
-    return canonical_failure<std::string>(
-        "runtime_contract_manifest_set_not_canonical",
-        "manifest_set_encoding_failed");
-  }
-}
-
-Result<RuntimeContractManifestSetDTO> DecodeRuntimeContractManifestSet(
-    std::string_view canonical_bytes) {
-  auto result = decode<RuntimeContractManifestSetDTO>(
-      canonical_bytes, decode_manifest_set_value,
-      "runtime_contract_manifest_set_decode_failed");
-  if (!result.ok()) {
-    return result;
-  }
-  const auto verified = VerifyRuntimeContractManifestSet(result.value());
-  if (!verified.ok()) {
-    return Result<RuntimeContractManifestSetDTO>::Err(verified.error());
-  }
-  return result;
 }
 
 Result<void> CheckRuntimeContractCompatibility(
@@ -682,11 +650,11 @@ Result<void> CheckRuntimeContractCompatibility(
   for (const auto& required : requirement.required_api_contract_ids) {
     if (!std::binary_search(offer.provided_api_contract_ids.begin(),
                             offer.provided_api_contract_ids.end(), required)) {
-      return Result<void>::Err(
-          ErrorDTO{"runtime_contract_incompatible",
-                   "runtime contract offer is missing a required API contract",
-                   {{"reason", "required_api_contract_missing"},
-                    {"api_contract_id", required.value()}}});
+      link::ErrorDetailsLinkVersionT details;
+      details.api_contract_id = required.value();
+      return Result<void>::Err(MakeError("runtime_contract_incompatible",
+                                         ErrorReason::required_api_contract_missing,
+                                         std::move(details)));
     }
   }
   for (const auto& required : requirement.required_capabilities) {
@@ -699,12 +667,11 @@ Result<void> CheckRuntimeContractCompatibility(
         });
     if (offered == offer.provided_capabilities.end() ||
         offered->capability_id != required.capability_id) {
-      return Result<void>::Err(
-          ErrorDTO{
-              "runtime_contract_incompatible",
-              "runtime contract offer is missing a required capability",
-              {{"reason", "required_capability_missing"},
-               {"capability_id", required.capability_id.value()}}});
+      link::ErrorDetailsLinkVersionT details;
+      details.capability_id = required.capability_id.value();
+      return Result<void>::Err(MakeError("runtime_contract_incompatible",
+                                         ErrorReason::required_capability_missing,
+                                         std::move(details)));
     }
   }
   return Result<void>::Ok();

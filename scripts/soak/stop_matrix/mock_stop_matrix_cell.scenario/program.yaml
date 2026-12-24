@@ -40,17 +40,7 @@
   },
   "catalog": {
     "api_version": "manyforge.node_catalog.v4",
-    "content_version": "5.1.0"
-  },
-  "compatibility": {
-    "assistant": "forbidden",
-    "requires": [],
-    "tags": [
-      "dual-robot",
-      "lite6",
-      "stop-matrix",
-      "ur5e"
-    ]
+    "content_version": "5.2.0"
   },
   "execution_groups": {
     "lite6_arm": {},

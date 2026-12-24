@@ -1,6 +1,7 @@
 #pragma once
 
 #include <manyforge_core/types/configuration_fence.hpp>
+#include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/projection_common.hpp>
 #include <manyforge_core/types/strong_id.hpp>
 
@@ -100,22 +101,16 @@ inline constexpr std::size_t kMaximumManagerApplyFailureCauseDetailValueBytes = 
 
 /// The first meaningful failure retained by one terminal Apply operation.
 ///
-/// `failure_code` names the Apply phase that failed. The inner cause keeps its
-/// own typed code and details: `cause_code` equals `failure_code` when the
-/// inner failure carried no code. `failure_message` is the producer's message
-/// and `producer` the owner that produced the cause (`component_manager`,
-/// `kernel`, ...).
+/// `error.code` names the Apply phase that failed; its typed cause, details
+/// and external text are the inner failure's own, and its producer the owner
+/// that produced it (`component_manager`, `kernel`, ...).
 struct ManagerApplyFailureEvidenceDTO final {
   /// Exact intent of the operation that retained this failure.
   manyforge::core::ContentDigest intent_digest;
   /// Deepest durably reached phase at the moment the failure was retained.
   ManagerApplyPhase phase;
-  std::string failure_code;
-  std::string failure_message;
+  manyforge::core::ErrorDTO error;
   ManagerApplyEffectDisposition effect_disposition;
-  std::string cause_code;
-  std::map<std::string, std::string> cause_details;
-  std::string producer;
   ManagerApplyEffectBoundary effect_boundary;
 
   [[nodiscard]] bool valid() const noexcept;

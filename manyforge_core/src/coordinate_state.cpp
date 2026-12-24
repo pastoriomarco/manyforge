@@ -11,9 +11,8 @@
 namespace manyforge::core {
 namespace {
 
-[[nodiscard]] ErrorDTO invalid(std::string reason) {
-  return ErrorDTO{"invalid_request", "coordinate state is invalid",
-                  {{"reason", std::move(reason)}}};
+[[nodiscard]] ErrorDTO invalid(ErrorReason reason) {
+  return MakeError("invalid_request", reason);
 }
 
 [[nodiscard]] bool finite(const CoordinatePositionDTO& value) {
@@ -53,13 +52,13 @@ template <typename State>
       state.control_route_id.empty() ||
       state.active_control_configuration_id.empty() ||
       !state.active_control_configuration_generation.nonzero()) {
-    return invalid("addressed_identity_missing");
+    return invalid(ErrorReason::addressed_identity_missing);
   }
   if (state.resources.empty() || state.resources.size() != state.joint_names.size() ||
       state.resources.size() != state.positions.size() ||
       (state.velocities.has_value() &&
        state.velocities->size() != state.resources.size())) {
-    return invalid("coordinate_dimension_mismatch");
+    return invalid(ErrorReason::coordinate_dimension_mismatch);
   }
   std::set<std::string> resources;
   std::set<std::string> names;
@@ -67,18 +66,18 @@ template <typename State>
     if (state.resources[index].empty() || state.joint_names[index].empty() ||
         !resources.insert(state.resources[index].value()).second ||
         !names.insert(state.joint_names[index]).second) {
-      return invalid("coordinate_identity_missing_or_duplicate");
+      return invalid(ErrorReason::coordinate_identity_missing_or_duplicate);
     }
     if (!finite(state.positions[index])) {
-      return invalid("coordinate_position_nonfinite");
+      return invalid(ErrorReason::coordinate_position_nonfinite);
     }
     if (state.velocities.has_value()) {
       const auto& velocity = (*state.velocities)[index];
       if (!finite_velocity(velocity)) {
-        return invalid("coordinate_velocity_nonfinite");
+        return invalid(ErrorReason::coordinate_velocity_nonfinite);
       }
       if (coordinate_kind(state.positions[index]) != coordinate_kind(velocity)) {
-        return invalid("coordinate_unit_mismatch");
+        return invalid(ErrorReason::coordinate_unit_mismatch);
       }
     }
   }
@@ -103,33 +102,33 @@ Result<void> validate_observed_state_snapshot(
       state.source_epoch.empty() || state.state_authority_id.empty() ||
       state.authority_generation == 0U || state.received_timestamp_ns < 0 ||
       state.freshness_budget_ns < 0) {
-    return Result<void>::Err(invalid("observation_metadata_invalid"));
+    return Result<void>::Err(invalid(ErrorReason::observation_metadata_invalid));
   }
   if (state.state_authority_class == StateAuthorityClass::kMeasured &&
       state.freshness_budget_ns <= 0) {
     return Result<void>::Err(
-        invalid("measured_freshness_budget_required"));
+        invalid(ErrorReason::measured_freshness_budget_required));
   }
   if (state.freshness_budget_ns > 0 &&
       !received_sample_current(state.received_timestamp_ns, now_ns,
                                state.freshness_budget_ns)) {
-    return Result<void>::Err(invalid("observation_stale"));
+    return Result<void>::Err(invalid(ErrorReason::observation_stale));
   }
   if (state.state_authority_class == StateAuthorityClass::kMeasured &&
       (state.source_kind == ObservedStateSourceKind::kCommandedState ||
        state.source_kind == ObservedStateSourceKind::kPredictedState)) {
-    return Result<void>::Err(invalid("source_authority_class_mismatch"));
+    return Result<void>::Err(invalid(ErrorReason::source_authority_class_mismatch));
   }
   if (state.state_authority_class == StateAuthorityClass::kCommanded &&
       state.source_kind != ObservedStateSourceKind::kCommandedState) {
-    return Result<void>::Err(invalid("source_authority_class_mismatch"));
+    return Result<void>::Err(invalid(ErrorReason::source_authority_class_mismatch));
   }
   if (state.state_authority_class == StateAuthorityClass::kPredicted &&
       state.source_kind != ObservedStateSourceKind::kPredictedState) {
-    return Result<void>::Err(invalid("source_authority_class_mismatch"));
+    return Result<void>::Err(invalid(ErrorReason::source_authority_class_mismatch));
   }
   if (!state.complete) {
-    return Result<void>::Err(invalid("observation_incomplete"));
+    return Result<void>::Err(invalid(ErrorReason::observation_incomplete));
   }
   return Result<void>::Ok();
 }
@@ -145,7 +144,7 @@ Result<std::vector<double>> angular_position_projection(
     const auto* angular = std::get_if<AngularPositionDTO>(&position);
     if (angular == nullptr) {
       return Result<std::vector<double>>::Err(
-          invalid("angular_projection_requires_all_angular_resources"));
+          invalid(ErrorReason::angular_projection_requires_all_angular_resources));
     }
     positions.push_back(angular->value_rad);
   }

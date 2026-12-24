@@ -11,6 +11,9 @@ namespace host_detail {
 class IoProviderDriverRecord;
 using IoProviderDriverGroup =
     std::vector<std::shared_ptr<IoProviderDriverRecord>>;
+// Host shutdown (OD-579 (10)): the write models of these drivers post their
+// open anomaly records and detach their record sinks.
+void DetachIoAnomalyRecords(const IoProviderDriverGroup &drivers);
 
 // A lifetime pin for the complete actual component, not another runtime owner.
 // Physical-only components retain their established identity. When I/O joins

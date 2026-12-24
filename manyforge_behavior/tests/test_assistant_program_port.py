@@ -64,7 +64,7 @@ def _scene_object(
 
 
 def test_pure_selection_restores_deterministic_context_and_closed_validation() -> None:
-    context = build_scene_selection_context(
+    fields, encoded = build_scene_selection_context(
         selection_request_text="Select the sphere object.",
         scene_objects=[
             {
@@ -90,13 +90,16 @@ def test_pure_selection_restores_deterministic_context_and_closed_validation() -
         frame_id="cell-a",
     )
 
+    assert set(fields) == {"candidate_object_ids", "selection_request_text"}
+    context = {**fields, "scene_context_id": "scene-selection-1"}
     assert context["candidate_object_ids"] == ["cube_part", "sphere_part"]
-    manifest = json.loads(context["scene_context_json"])
+    manifest = json.loads(encoded)
     assert manifest["spatial_semantics"]["rankings"][
         "left_to_right_by_base_y_desc"
     ] == ["cube_part", "sphere_part"]
     assert validate_scene_selection(
         selection_context=context,
+        scene_context_json=encoded,
         selection_response={
             "confidence": 0.92,
             "matched_attributes": ["shape=sphere"],
@@ -110,6 +113,7 @@ def test_pure_selection_restores_deterministic_context_and_closed_validation() -
     with pytest.raises(SceneSelectionError, match="manifest disagrees"):
         validate_scene_selection(
             selection_context=tampered,
+            scene_context_json=encoded,
             selection_response={
                 "confidence": 0.92,
                 "matched_attributes": [],
@@ -149,7 +153,7 @@ def test_selection_validation_preserves_authored_failure_policy(
     response: dict[str, Any],
     reason_code: str,
 ) -> None:
-    context = build_scene_selection_context(
+    fields, encoded = build_scene_selection_context(
         selection_request_text="Select the sphere object.",
         scene_objects=[
             {
@@ -168,9 +172,11 @@ def test_selection_validation_preserves_authored_failure_policy(
         candidate_object_ids=["sphere_part"],
         frame_id="cell-a",
     )
+    context = {**fields, "scene_context_id": "scene-selection-1"}
     with pytest.raises(SceneSelectionError) as captured:
         validate_scene_selection(
             selection_context=context,
+            scene_context_json=encoded,
             selection_response=response,
         )
     assert captured.value.reason_code == reason_code
@@ -178,6 +184,7 @@ def test_selection_validation_preserves_authored_failure_policy(
     if response["outcome"] == "no_match":
         assert validate_scene_selection(
             selection_context=context,
+            scene_context_json=encoded,
             selection_response=response,
             allow_no_match=True,
         )["outcome"] == "no_match"

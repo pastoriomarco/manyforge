@@ -44,11 +44,13 @@ the rows (and a tool's attachment row), and the Apply compiler checks them.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 from functools import cache
 import json
 import logging
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import yaml
@@ -58,8 +60,11 @@ from manyforge_behavior.canonical_artifact import (
     canonical_json_bytes,
     load_strict_json_yaml_bytes,
 )
+from manyforge_behavior.model_source_capture import (
+    perception_workpiece_models,
+    rebase_scene_mesh_path,
+)
 
-from .deployment_defaults import default_collision_rules
 from .deployment_intent import (
     DEPLOYMENT_INTENT_API_VERSION,
     DeploymentIntentError,
@@ -68,6 +73,7 @@ from .deployment_intent import (
     resolve_source_reference,
     validate_deployment_intent,
 )
+from .robot_defaults import CELL_DEFAULTS
 
 _LOGGER = logging.getLogger(__name__)
 _REPOSITORY = Path(__file__).resolve().parents[2]
@@ -88,10 +94,11 @@ _RUNTIME_KINDS = {
     "sensor": "sensor",
     "assistant": "assistant",
     "simulator": "simulator",
+    "perception": "perception",
 }
 _KIND_ORDER = (
     "robot", "tool", "io_device", "pose_source", "ai_model", "sensor", "assistant",
-    "simulator",
+    "simulator", "perception",
 )
 # Model kinds of lane-free adapter components; each is its runtime_kind.
 _LANE_FREE_KINDS = ("sensor", "assistant")
@@ -148,24 +155,56 @@ def _descriptor(path: str) -> dict[str, Any]:
     return yaml.safe_load((_REPOSITORY / path).read_text(encoding="utf-8"))
 
 
-@cache
 def tool_profile_ids() -> frozenset[str]:
-    """The component models that are tools (``kind: tool``): the only ones a
-    Deployment Draft may hold unmounted (OD-366)."""
-
-    sources = json.loads(_SOURCES.read_text(encoding="utf-8"))
-    return frozenset(
-        model["id"]
-        for family_row in sources["model_families"]
-        if "component_descriptor" in family_row
-        and (model := _descriptor(family_row["component_descriptor"])).get("kind") == "tool"
-    )
+    """Tool models that a Draft may hold unmounted."""
+    return _profile_selections()[0]
 
 
 def profile_facts() -> dict[str, dict[str, Any]]:
     """Every component model's catalog facts (``componentProfiles``)."""
 
     return _profiles()[2]
+
+
+def profile_lanes() -> Mapping[str, tuple[str, ...]]:
+    """Lane offers from the same maintained descriptors as the tool set."""
+    return _profile_selections()[1]
+
+
+def profile_sensor_kinds() -> Mapping[str, str]:
+    """Each sensor model's ``sensor`` kind (``pointcloud``, ``occupancy_map``)."""
+    return _profile_selections()[2]
+
+
+@cache
+def _profile_selections() -> tuple[
+    frozenset[str], Mapping[str, tuple[str, ...]], Mapping[str, str]
+]:
+    """Read the installed catalog once, outside repeated Draft projections."""
+
+    sources = json.loads(_SOURCES.read_text(encoding="utf-8"))
+    descriptors = [
+        _descriptor(family["component_descriptor"])
+        for family in sources["model_families"] if "component_descriptor" in family
+    ]
+    tools = frozenset(model["id"] for model in descriptors if model.get("kind") == "tool")
+    descriptors.extend(_descriptor(path) for path in sources.get("component_models", []))
+    offers = {
+        model["id"]: tuple(sorted(model.get("lanes") or {}))
+        for model in descriptors
+    }
+    for model in descriptors:
+        if model.get("kind") == "io_device" and model.get("lanes"):
+            offers[model["id"]] = tuple(sorted({*offers[model["id"]], *_MOCK_IO_LANES}))
+        elif model.get("kind") == "robot_controller":
+            arm = next((member["model"] for member in model["members"] if member["role"] == "arm"), None)
+            offers[model["id"]] = offers.get(arm, ())
+    sensors = {
+        model["id"]: model["sensor"]
+        for model in descriptors
+        if model.get("kind") == "sensor" and isinstance(model.get("sensor"), str)
+    }
+    return tools, MappingProxyType(offers), MappingProxyType(sensors)
 
 
 def _arm_row(
@@ -210,6 +249,11 @@ def _arm_row(
                 ],
             },
         }},
+        "lanes": {
+            lane: ({"initial_joint_positions_rad": list(defaults["initial_joint_positions_rad"])}
+                   if lane != "real" and "initial_joint_positions_rad" in defaults else {})
+            for lane in model.get("lanes", {})
+        },
         "configuration": {
             "runtime_kind": "ros2_control",
             # The fault Stop a runtime collision Stop uses (without it the
@@ -230,8 +274,6 @@ def _arm_row(
                     {"budget_ns": 250000000, "controllable_component_id": component_id,
                      "stream_id": "measured_joints"}
                 ],
-                **({"initial_joint_positions_rad": list(defaults["initial_joint_positions_rad"])}
-                   if "initial_joint_positions_rad" in defaults else {}),
             },
         },
     }
@@ -269,6 +311,7 @@ def _robot_controller_entries(
             None,
         )
         owner_id = controller["default_owner_id"]
+        lanes = sorted(models[arm["model"]].get("lanes") or {}) if arm else []
         members = []
         for member in controller["members"]:
             model = models[member["model"]]
@@ -286,10 +329,10 @@ def _robot_controller_entries(
             "kind": "robot_controller",
             "model_id": model_id,
             "title": controller["title"],
-            "lanes": sorted(models[arm["model"]].get("lanes") or {}) if arm else [],
+            "lanes": lanes,
             "default_owner_id": owner_id,
             "owner_row": {"component_id": owner_id, "component_profile_id": model_id,
-                          "configuration": {}},
+                          "configuration": {}, "lanes": {lane: {} for lane in lanes}},
             "members": members,
         })
     return entries
@@ -355,6 +398,7 @@ def _owner_less_io_entries(sources: dict[str, Any]) -> list[dict[str, Any]]:
                 "component_profile_id": model["id"],
                 "configuration": {},
                 "lane": "mock",
+                "lanes": {lane: {} for lane in sorted({*model["lanes"], *_MOCK_IO_LANES})},
             }],
         })
     return entries
@@ -545,7 +589,7 @@ def _has_motion_target(component_type: dict[str, Any]) -> bool | None:
 
 
 # Model-free components name these constant ids (no model, no family).
-_MODEL_FREE_PROFILES = ("ai_model_v0", "io_device_v0", "pose_source_v0")
+_MODEL_FREE_PROFILES = ("ai_model_v0", "data_exchange_v0", "io_device_v0", "pose_source_v0")
 
 
 def _title(descriptor: dict[str, Any]) -> dict[str, str]:
@@ -626,7 +670,23 @@ def _profiles() -> tuple[list[str], dict[str, str], dict[str, dict[str, Any]]]:
             "attachmentInterfaces": [],
             "tcpTargets": [],
         }
+    facts["data_exchange_v0"] = {
+        "title": "Data exchange device",
+        "lanes": ["isaac", "mock", "real"],
+        "tags": [],
+        "attachmentInterfaces": [],
+        "tcpTargets": [],
+    }
     return sorted([*families, *_MODEL_FREE_PROFILES]), families, facts
+
+
+def default_collision_rules() -> list[dict[str, Any]]:
+    """`collision_rules` of a new Deployment: the first rule alone. It holds
+    every robot x environment pair at the default clearance."""
+
+    return [
+        {"rule_id": "everything", "clearance_m": CELL_DEFAULTS["collision_clearance_m"]}
+    ]
 
 
 def _located_rows(
@@ -668,6 +728,13 @@ def _located_rows(
                 resolve_source_reference(reference, project_root=scenario_root)
             )
         }
+    # A perception workpiece mesh (a scene mesh path) becomes absolute too.
+    for model in perception_workpiece_models(located):
+        model["mesh_resource_uri"] = rebase_scene_mesh_path(
+            model["mesh_resource_uri"],
+            source_project_folder=scenario_root,
+            destination_project_folder=None,
+        )
     return located["components"]
 
 

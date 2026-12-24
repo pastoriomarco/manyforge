@@ -1,16 +1,17 @@
 import { errorCatalogRow } from '../state/commandRefusal';
+import { codedErrorText } from '../state/componentPresentation';
 import { errorMessage } from '../state/structuralResource';
 import {
   parseApplyPreview,
   parseCellLatch,
+  parseComponentAction,
   parseComponentStates,
   parseEffectiveValues,
   parseRecoveryPreflight,
-  parseRunReadiness,
   parseSetOutputResult,
   parseSignalSamples,
 } from './parsers/components';
-import { objectAt, stringAt } from './parsers/shared';
+import { objectAt } from './parsers/shared';
 import { newRequestKey as executionRequestKey, type ApplicationStartId } from './applicationIdentity';
 import { sameClientRequestKey } from './parsers/execution';
 import { parseApplyCommandReply, parseProgramCommandReply } from './parsers/commandRows';
@@ -22,13 +23,12 @@ import type {
   EffectiveValues,
   RecoveryConfirmation,
   RecoveryPreflight,
-  RunReadiness,
   SetOutputResult,
   SignalSample,
 } from '../types/components';
 
 function parseAcceptedAction(value: unknown): { action: ComponentAction } {
-  return { action: stringAt(objectAt(value, 'accepted').action, 'accepted.action') };
+  return { action: parseComponentAction(objectAt(value, 'accepted').action, 'accepted.action') };
 }
 import {
   parseAuthoringSubmissionOutcome,
@@ -101,8 +101,7 @@ import type {
   PersistentKeyValues,
   ProgramRunKeyValues,
   ApplyCommandRow,
-  CommandRow,
-  RunnerCommandRowKind,
+  RunnerCommandRow,
   ExpressionCheckRequest,
   ExpressionCheckResult,
   AuthoringWorkspaceSnapshot,
@@ -174,6 +173,7 @@ export interface HistorianListQuery {
   components?: string[];
   eventTypes?: string[];
   beforeSequence?: number;
+  afterSequence?: number;
   limit?: number;
   startUtcNs?: string;
   endUtcNs?: string;
@@ -196,6 +196,8 @@ export interface HistorianListQuery {
   incidentId?: string;
   conditionId?: string;
   channel?: string;
+  /** The History key of an error's whole record: `<16 lowercase hex epoch>-<decimal sequence>`. */
+  errorReference?: string;
   alarmPhase?: 'all' | 'activated' | 'returned' | 'acknowledged' | 'raw';
   search?: string;
   /** Restrict to one retained failure capture's protected range. */
@@ -238,7 +240,7 @@ export function historianListPath(query: HistorianListQuery = {}): string {
     ['node_attempt_id', query.nodeAttemptId], ['stop_event_id', query.stopEventId],
     ['intervention_session_id', query.interventionSessionId], ['rule_id', query.ruleId],
     ['incident_id', query.incidentId], ['condition_id', query.conditionId],
-    ['channel', query.channel],
+    ['channel', query.channel], ['error_reference', query.errorReference],
     ['alarm_phase', query.alarmPhase], ['search', query.search],
   ] as const) {
     if (value !== undefined) parameters.set(key, String(value));
@@ -255,6 +257,12 @@ export function historianListPath(query: HistorianListQuery = {}): string {
   for (const severity of query.severities ?? []) parameters.append('severities', severity);
   if (query.beforeSequence !== undefined) {
     parameters.set('before_sequence', String(query.beforeSequence));
+  }
+  if (query.afterSequence !== undefined) {
+    if (!Number.isSafeInteger(query.afterSequence) || query.afterSequence < 0 || query.beforeSequence !== undefined) {
+      throw new Error('History requires a single nonnegative after cursor');
+    }
+    parameters.set('after_sequence', String(query.afterSequence));
   }
   for (const component of query.components ?? []) parameters.append('components', component);
   for (const eventType of query.eventTypes ?? []) parameters.append('event_types', eventType);
@@ -287,11 +295,13 @@ function errorMessageFromPayload(payload: unknown, fallback: string): string {
     !Array.isArray(record.detail)
   ) {
     const detail = record.detail as Record<string, unknown>;
-    if (typeof detail.message === 'string' && detail.message.trim()) {
+    const code = typeof detail.code === 'string' ? detail.code.trim() : '';
+    // An owner's refusal without its own text carries its code there.
+    if (typeof detail.message === 'string' && detail.message.trim() && detail.message !== code) {
       return detail.message;
     }
-    if (typeof detail.code === 'string' && detail.code.trim()) {
-      return detail.code;
+    if (code) {
+      return codedErrorText({ code, reason: typeof detail.reason === 'string' ? detail.reason : undefined });
     }
   }
   if (typeof record.message === 'string' && record.message.trim()) {
@@ -373,9 +383,13 @@ export class ApiError extends Error {
  * request settled, so the browser's submission guard is released.
  */
 export class KnownOutcomeError extends Error {
-  constructor(message: string) {
-    super(message);
+  /** The reply's follow-on lines under its first failure; shown expandable. */
+  readonly detail: readonly string[];
+
+  constructor(message: string, options: { cause?: unknown; detail?: readonly string[] } = {}) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = 'KnownOutcomeError';
+    this.detail = options.detail ?? [];
   }
 }
 
@@ -462,12 +476,11 @@ export function authoringRefusalMessage(error: unknown): string | null {
 
 /**
  * The typed cause the activation preparer named for a refused preparation
- * (`details.cause_code`, a catalog code), or null.
+ * (the refusal's `cause.code`, a catalog code), or null.
  */
 export function preparationCauseCode(error: unknown): string | null {
   if (!(error instanceof ApiError) || apiErrorCode(error) !== 'activation_preparation_failed') return null;
-  const cause = error.structuredError?.details?.cause_code;
-  return typeof cause === 'string' && cause !== '' ? cause : null;
+  return error.structuredError?.cause?.code ?? null;
 }
 
 /**
@@ -644,7 +657,7 @@ async function sendKeyedCommand<T>(
   }
 }
 
-async function requestJson<T>(
+export async function requestJson<T>(
   path: string,
   parser: (value: unknown) => T,
   signal?: AbortSignal,
@@ -830,10 +843,6 @@ export const api = {
     setOutput: (signalId: string, value: boolean | number): Promise<SetOutputResult> =>
       requestJson(`/api/io/${encodeURIComponent(signalId)}/set`, parseSetOutputResult, undefined,
         { method: 'POST', body: JSON.stringify({ value }) }),
-  },
-  readiness: {
-    get: (signal?: AbortSignal): Promise<RunReadiness> =>
-      requestJson('/api/program/readiness', parseRunReadiness, signal),
   },
   /** The one server-side Apply path for Apply, Load and New. */
   cellApply: {
@@ -1051,6 +1060,10 @@ export const api = {
       sendKeyedCommand('/api/scenario-documents/upgrade', { path }, parseScenarioUpgradeResponse),
   },
   deploymentWorkspace: {
+    parseDataExchangeDescription: (text: string): Promise<unknown> =>
+      requestJson('/api/deployment/data-exchange-description/parse', (value) => value, undefined, {
+        method: 'POST', body: JSON.stringify({ text }),
+      }),
     assistantProfiles: (signal?: AbortSignal): Promise<AssistantProfiles> =>
       requestJson('/api/deployment/assistant-profiles', parseAssistantProfiles, signal),
     get: (signal?: AbortSignal): Promise<DeploymentWorkspaceResponse> =>
@@ -1240,7 +1253,7 @@ export const api = {
      */
     editPersistentValue: (
       body: PersistentKeyValueEditBody,
-    ): Promise<CommandRow<RunnerCommandRowKind>> => sendKeyedCommand(
+    ): Promise<RunnerCommandRow> => sendKeyedCommand(
       persistentValuesPath('value' in body ? '' : '/reset'),
       body,
       parseProgramCommandReply,
@@ -1248,7 +1261,7 @@ export const api = {
     ),
     clearPersistentValues: (
       body: PersistentKeyRequestIdentity & { project_path: string },
-    ): Promise<CommandRow<RunnerCommandRowKind>> => sendKeyedCommand(
+    ): Promise<RunnerCommandRow> => sendKeyedCommand(
       persistentValuesPath('/clear'),
       body,
       parseProgramCommandReply,
@@ -1463,6 +1476,17 @@ export const api = {
       (response) => parseMockIoInputReceipt(response, selector, value),
       signal,
       { method: 'POST', body: JSON.stringify(mockIoInputBody(selector, expectedSourceEpoch, value)) },
+    ),
+    /** One operator mark: the host takes it and a signal recording follows. */
+    markSignalRecording: (reason: string, signal?: AbortSignal): Promise<void> => requestJson(
+      '/api/execution/signal-recordings/marks',
+      (response) => {
+        if (response === null || typeof response !== 'object' || (response as { ok?: unknown }).ok !== true) {
+          throw new Error('Invalid mark reply');
+        }
+      },
+      signal,
+      { method: 'POST', body: JSON.stringify({ reason }) },
     ),
     /** Each robot's latest owner-admitted TCP speed in one Program run (history evidence). */
     admittedSpeeds: (

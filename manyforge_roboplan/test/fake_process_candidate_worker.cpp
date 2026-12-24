@@ -1,8 +1,10 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -142,7 +144,15 @@ void set_integer(std::array<unsigned char, kHeaderBytes> &header,
   if (!payload.empty()) {
     read_all(descriptor, payload.data(), payload.size());
   }
-  return {static_cast<MessageType>(u16(header, 6U)), std::move(payload)};
+  const auto type = static_cast<MessageType>(u16(header, 6U));
+  // A Plan or IK starts with its map generation (OD-649), which the fake
+  // ignores (read(2) also drops a carried map descriptor).
+  if (type == MessageType::kPlan || type == MessageType::kIk) {
+    std::string_view request;
+    static_cast<void>(worker_protocol::decode_request_map(payload, &request));
+    payload = std::string(request);
+  }
+  return {type, std::move(payload)};
 }
 
 void send_frame(int descriptor, MessageType type, std::string_view payload,
@@ -213,6 +223,25 @@ trajectory(const RoboPlanCandidateRequestDTO &request) {
       core::TrajectoryRuntimeScaleBoundsDTO{4.0, 16.0}};
 }
 
+void append_line(const std::string &path, std::string_view text) {
+  const int log =
+      ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+  if (log < 0 ||
+      ::write(log, text.data(), text.size()) != static_cast<ssize_t>(text.size()) ||
+      ::close(log) != 0) {
+    fail("fake worker could not record an event");
+  }
+}
+
+[[nodiscard]] const worker_protocol::CancelWord &map_cancel_word() {
+  void *mapped = ::mmap(nullptr, sizeof(worker_protocol::CancelWord), PROT_READ,
+                        MAP_SHARED, worker_protocol::kCancelWordDescriptor, 0);
+  if (mapped == MAP_FAILED) {
+    fail("fake worker could not map the cancel word");
+  }
+  return *static_cast<const worker_protocol::CancelWord *>(mapped);
+}
+
 int run() {
   const int descriptor = worker_protocol::kProtocolDescriptor;
   const auto initialize = receive_frame(descriptor);
@@ -220,6 +249,122 @@ int run() {
     fail("fake worker did not receive initialization");
   }
   const auto input = worker_protocol::decode_initialization(initialize.payload);
+  // Cooperative cancel: records "start" per generation and "planning" when
+  // its first request arrives, then plans until the client cancels that
+  // request and answers it cancelled, like the real worker. Later requests
+  // are answered at once; a stale cancel word must not stop them.
+  constexpr std::string_view kCooperativeCancelPrefix = "cooperative-cancel:";
+  if (input.model.native_scene_name.starts_with(kCooperativeCancelPrefix)) {
+    const std::string events(
+        input.model.native_scene_name.substr(kCooperativeCancelPrefix.size()));
+    const auto &word = map_cancel_word();
+    append_line(events, "start\n");
+    send_frame(descriptor, MessageType::kReady, {},
+               worker_protocol::kProtocolVersion);
+    bool first = true;
+    for (;;) {
+      const auto frame = receive_frame(descriptor);
+      if (frame.type == MessageType::kShutdown) {
+        return 0;
+      }
+      if (frame.type != MessageType::kPlan) {
+        fail("fake worker received an unsupported request");
+      }
+      const auto number = worker_protocol::sent_request(word);
+      const auto request =
+          worker_protocol::decode_candidate_request(frame.payload);
+      if (first) {
+        first = false;
+        append_line(events, "planning\n");
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!worker_protocol::cancel_requested(word, number)) {
+          if (std::chrono::steady_clock::now() >= give_up) {
+            fail("fake worker was never cancelled");
+          }
+          ::usleep(1000);
+        }
+        send_frame(descriptor, MessageType::kPlanResult,
+                   worker_protocol::encode_trajectory_result(
+                       core::Result<core::TrajectoryDTO>::Err(core::MakeError(
+                           "planning_failed",
+                           core::ErrorReason::planning_cancelled_by_interrupt))));
+        continue;
+      }
+      send_frame(descriptor, MessageType::kPlanResult,
+                 worker_protocol::encode_trajectory_result(
+                     worker_protocol::cancel_requested(word, number)
+                         ? core::Result<core::TrajectoryDTO>::Err(core::MakeError(
+                               "planning_failed",
+                               core::ErrorReason::planning_cancelled_by_interrupt))
+                         : core::Result<core::TrajectoryDTO>::Ok(trajectory(request))));
+    }
+  }
+  // Occupancy map channel (OD-649). "occupancy-record:<file>": at each plan
+  // the worker reads every map datagram queued on its channel, appends its
+  // offer number to <file> and acknowledges it, so a test sees exactly what
+  // the client sent and when. "occupancy-bad-ack:<marker>": the first
+  // generation (no <marker> yet) acknowledges an offer it never received,
+  // before it answers ready, while its request stream stays healthy.
+  constexpr std::string_view kOccupancyRecordPrefix = "occupancy-record:";
+  constexpr std::string_view kOccupancyBadAckPrefix = "occupancy-bad-ack:";
+  const bool occupancy_record =
+      input.model.native_scene_name.starts_with(kOccupancyRecordPrefix);
+  if (occupancy_record ||
+      input.model.native_scene_name.starts_with(kOccupancyBadAckPrefix)) {
+    const int channel = worker_protocol::kOccupancyMapDescriptor;
+    const auto acknowledge = [channel](std::uint64_t offer) {
+      const auto bytes = worker_protocol::encode_occupancy_map_acknowledgement(offer);
+      if (::send(channel, bytes.data(), bytes.size(), MSG_NOSIGNAL | MSG_DONTWAIT) !=
+          static_cast<ssize_t>(bytes.size()))
+        fail("fake worker could not acknowledge a map");
+    };
+    const std::string path(input.model.native_scene_name.substr(
+        occupancy_record ? kOccupancyRecordPrefix.size() : kOccupancyBadAckPrefix.size()));
+    if (!occupancy_record) {
+      const int marker = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+      if (marker >= 0) {
+        static_cast<void>(::close(marker));
+        acknowledge(7U);
+      }
+    }
+    send_frame(descriptor, MessageType::kReady, {}, worker_protocol::kProtocolVersion);
+    for (;;) {
+      const auto frame = receive_frame(descriptor);
+      if (frame.type == MessageType::kShutdown) {
+        return 0;
+      }
+      if (frame.type != MessageType::kPlan) {
+        fail("fake worker received an unsupported request");
+      }
+      for (; occupancy_record;) {
+        std::array<char, worker_protocol::kOccupancyMapMessageBytes> payload{};
+        alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
+        iovec data{payload.data(), payload.size()};
+        msghdr message{};
+        message.msg_iov = &data;
+        message.msg_iovlen = 1U;
+        message.msg_control = control.data();
+        message.msg_controllen = control.size();
+        const auto count = ::recvmsg(channel, &message, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (count <= 0) fail("fake worker could not read its map channel");
+        for (cmsghdr *header = CMSG_FIRSTHDR(&message); header != nullptr;
+             header = CMSG_NXTHDR(&message, header)) {
+          int received = -1;
+          std::memcpy(&received, CMSG_DATA(header), sizeof(int));
+          static_cast<void>(::close(received));
+        }
+        const auto offer = worker_protocol::decode_occupancy_map_message(
+            std::string_view(payload.data(), static_cast<std::size_t>(count)));
+        append_line(path, std::to_string(offer.offer) + "\n");
+        acknowledge(offer.offer);
+      }
+      const auto request = worker_protocol::decode_candidate_request(frame.payload);
+      send_frame(descriptor, MessageType::kPlanResult,
+                 worker_protocol::encode_trajectory_result(
+                     core::Result<core::TrajectoryDTO>::Ok(trajectory(request))));
+    }
+  }
   constexpr std::string_view kCrashOncePrefix = "crash-once:";
   constexpr std::string_view kCountGenerationsPrefix = "count-generations:";
   const bool crash_once =
@@ -321,8 +466,8 @@ int run() {
       if (!(remaining > 0.0 && remaining <= 2.0)) fail("diagnostic deadline restarted");
       send_frame(descriptor, MessageType::kPlanResult,
           worker_protocol::encode_trajectory_result(
-              core::Result<core::TrajectoryDTO>::Err(core::ErrorDTO{
-                  "planning_failed", "injected diagnostic failure", {{"reason", "test_failure"}}}),
+              core::Result<core::TrajectoryDTO>::Err(core::MakeError(
+                  "planning_failed", core::ErrorReason::validation_failed)),
               request.diagnostic_qualified_target));
       continue;
     }
@@ -370,10 +515,9 @@ int run() {
           fail("fake worker failure gate was not released");
         send_frame(descriptor, MessageType::kPlanResult,
                    worker_protocol::encode_trajectory_result(
-                       core::Result<core::TrajectoryDTO>::Err(core::ErrorDTO{
+                       core::Result<core::TrajectoryDTO>::Err(core::MakeError(
                            "planning_failed",
-                           "injected gated native planner failure",
-                           {{"reason", "test_planner_failure"}}})));
+                           core::ErrorReason::replacement_preparation_exception))));
         continue;
       }
       for (;;) {

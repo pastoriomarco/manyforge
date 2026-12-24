@@ -32,9 +32,10 @@ import {
   blackboardValueDraftIssue,
   parseBlackboardValueDraft,
 } from '../BlackboardValueEditor';
-import { DraftTextInput, DraftTextarea } from '../common/DraftInputs';
+import { DraftTextInput, DraftTextarea, useDraftInputResetSignal } from '../common/DraftInputs';
 import {
   defaultMotionPoseValue,
+  defaultSceneShapeValue,
   ProgramManualFillPreviewContext,
   ProgramSpecializedEditor,
   isMotionReferenceSchema,
@@ -222,6 +223,8 @@ export function defaultSchemaValue(schema: CatalogJsonSchema): JsonValue {
   if (schema.enum?.length) return schema.enum[0] as JsonValue;
   const pose = defaultMotionPoseValue(schema);
   if (pose !== undefined) return pose;
+  const shape = defaultSceneShapeValue(schema);
+  if (shape !== undefined) return shape;
   if (schema.type === 'boolean') return false;
   if (schema.type === 'number' || schema.type === 'integer') return 0;
   if (schema.type === 'array') return [];
@@ -232,6 +235,18 @@ export function defaultSchemaValue(schema: CatalogJsonSchema): JsonValue {
     ])) as JsonValue;
   }
   return '';
+}
+
+const TRIGGER_POINT_PATH = /^triggers\[\d+\]\.(point|point_if_not_blended_in|point_if_blending_out)$/;
+
+function editorDefault(schema: CatalogJsonSchema, parameterId: string, path: string): JsonValue {
+  const value = defaultSchemaValue(schema);
+  if (parameterId !== 'triggers') return value;
+  if (TRIGGER_POINT_PATH.test(path)) return { ...plainObject(value), distance_m: 0 };
+  if (/^triggers\[\d+\]$/.test(path) && schema.properties?.point !== undefined) {
+    return { ...plainObject(value), point: editorDefault(schema.properties.point, parameterId, `${path}.point`) };
+  }
+  return value;
 }
 
 function numericLabels(path: string, length: number): string[] {
@@ -348,7 +363,37 @@ function FixedTupleEditor({
   onInvalidChange,
 }: ProgramSchemaValueEditorProps) {
   const length = schema.minItems ?? schema.maxItems ?? 0;
-  const values = Array.isArray(value) ? value : Array.from({ length }, () => 0);
+  // A stored list shorter than the tuple (e.g. one just added as []) leaves its
+  // missing positions empty; the tuple commits once every position holds a number.
+  const fromValue = (current: JsonValue | undefined): Array<number | undefined> => (
+    Array.isArray(current)
+      ? Array.from({ length }, (_unused, index) => (
+        typeof current[index] === 'number' ? current[index] as number : undefined))
+      : Array.from({ length }, () => 0)
+  );
+  const stored = fromValue(value);
+  // Positions committed here that the stored value does not hold yet: a
+  // publication of an earlier commit must not undo a later one, so each stays
+  // until the stored value reflects it (or a Draft reset rebases the fields).
+  const { scenarioResetKey, scopedResetKey } = useDraftInputResetSignal();
+  const [pending, setPending] = useState<{
+    reset: [unknown, unknown];
+    positions: ReadonlyMap<number, number>;
+  }>(() => ({ reset: [scenarioResetKey, scopedResetKey], positions: new Map() }));
+  const [seen, setSeen] = useState(value);
+  if (pending.reset[0] !== scenarioResetKey || pending.reset[1] !== scopedResetKey) {
+    setPending({ reset: [scenarioResetKey, scopedResetKey], positions: new Map() });
+  } else if (seen !== value && JSON.stringify(seen) !== JSON.stringify(value)) {
+    setSeen(value);
+    const unreflected = [...pending.positions].filter(([index, item]) => stored[index] !== item);
+    if (unreflected.length !== pending.positions.size) {
+      setPending({ ...pending, positions: new Map(unreflected) });
+    }
+  }
+  const values = stored.map((item, index) => pending.positions.get(index) ?? item);
+  const complete = (candidate: Array<number | undefined>): candidate is number[] => (
+    candidate.every((item) => item !== undefined)
+  );
   const labels = numericLabels(path, length);
   const { firstError, report } = useChildErrors();
   useInvalidReport(firstError, onInvalidChange);
@@ -374,19 +419,71 @@ function FixedTupleEditor({
                   );
                   if (itemMessage) return itemMessage;
                   candidate[index] = Number(text);
-                  return firstCatalogSchemaValidationMessage(schema, candidate, path);
+                  return complete(candidate)
+                    ? firstCatalogSchemaValidationMessage(schema, candidate, path)
+                    : null;
                 }}
                 onInvalidChange={(message) => report(String(index), message)}
                 onCommit={(text) => {
                   const candidate = [...values];
                   candidate[index] = Number(text);
-                  onCommit(candidate);
+                  setPending((current) => {
+                    const positions = new Map(current.positions);
+                    if (stored[index] === candidate[index]) positions.delete(index);
+                    else positions.set(index, candidate[index]!);
+                    return { ...current, positions };
+                  });
+                  if (complete(candidate)) onCommit(candidate);
                 }}
               />
             </SourceableLeaf>
           </label>
         ))}
       </div>
+    </fieldset>
+  );
+}
+
+/** A set of enum values (a list of enum items, e.g. Check object's states):
+ * one checkbox per value, written in the schema's order. */
+function EnumSetEditor({
+  schema,
+  value,
+  disabled,
+  path = 'value',
+  onCommit,
+  onInvalidChange,
+}: ProgramSchemaValueEditorProps) {
+  const options = (schema.items?.enum ?? []) as JsonValue[];
+  const chosen = new Set((Array.isArray(value) ? value : []).map((item) => JSON.stringify(item)));
+  const [error, setError] = useState<string | null>(null);
+  useInvalidReport(error, onInvalidChange);
+  return (
+    <fieldset className="program-schema-enum-set">
+      {options.map((option) => {
+        const encoded = JSON.stringify(option);
+        const selected = chosen.has(encoded);
+        return (
+          <label key={encoded}>
+            <input
+              type="checkbox"
+              checked={selected}
+              // As the execution-group choice: the last required item stays chosen.
+              disabled={disabled || (selected && chosen.size <= (schema.minItems ?? 0))}
+              onChange={(event) => {
+                const next = options.filter((candidate) => (candidate === option
+                  ? event.target.checked
+                  : chosen.has(JSON.stringify(candidate))));
+                const message = firstCatalogSchemaValidationMessage(schema, next, path);
+                setError(message);
+                if (message === null) onCommit(next);
+              }}
+            />
+            {String(option)}
+          </label>
+        );
+      })}
+      {error && <p className="program-form-error inline-message severity-error" role="alert">{error}</p>}
     </fieldset>
   );
 }
@@ -467,7 +564,10 @@ function ArrayEditor(props: ProgramSchemaValueEditorProps) {
           disabled={disabled || (schema.maxItems !== undefined && draft.length >= schema.maxItems)}
           onClick={() => {
             setExpanded(true);
-            const candidate = [...rows, { id: nextId.current++, value: defaultSchemaValue(itemSchema) }];
+            const candidate = [...rows, {
+              id: nextId.current++,
+              value: editorDefault(itemSchema, context.parameterId, `${path}[${rows.length}]`),
+            }];
             if (itemSchema['x-manyforge-semantic-type']) {
               setRows(candidate);
               setOwnError(`${path}[${candidate.length - 1}]: select a declared ${itemSchema['x-manyforge-semantic-type'].replaceAll('_', ' ')}.`);
@@ -488,8 +588,10 @@ function ObjectEditor(props: ProgramSchemaValueEditorProps) {
   const { schema, value, disabled, context, path = 'value', onCommit, onInvalidChange } = props;
   const previewValues = useContext(ProgramManualFillPreviewContext);
   const defaults = useMemo(() => Object.fromEntries(
-    Object.entries(schema.properties ?? {}).map(([name, child]) => [name, defaultSchemaValue(child)]),
-  ), [schema]);
+    Object.entries(schema.properties ?? {}).map(([name, child]) => [
+      name, editorDefault(child, context.parameterId, `${path}.${name}`),
+    ]),
+  ), [schema, context.parameterId, path]);
   const incoming = objectDraftValue(schema, value);
   const [draft, setDraft] = useState<Record<string, JsonValue>>(incoming);
   const [ownError, setOwnError] = useState<string | null>(null);
@@ -522,7 +624,7 @@ function ObjectEditor(props: ProgramSchemaValueEditorProps) {
               key={name}
               disabled={disabled}
               onClick={() => {
-                submit({ ...draft, [name]: defaultSchemaValue(childSchema) });
+                submit({ ...draft, [name]: defaults[name] });
               }}
             >
               Add {name.replaceAll('_', ' ')}
@@ -843,6 +945,42 @@ function leafLabel(path: string): string {
   return path.split('.').at(-1)?.replaceAll('_', ' ') ?? path;
 }
 
+function TriggerPointEditor(props: ProgramSchemaValueEditorProps) {
+  const { schema, value, disabled, context, path = 'point', onCommit } = props;
+  const point = plainObject(value);
+  const measure = Object.hasOwn(point, 'time_s') ? 'time_s' : 'distance_m';
+  const from = schema.properties?.from ?? {};
+  const startOnly = context.node.node_id === 'motion.move_until_signal' || context.node.node_id === 'motion.probe_search';
+  const originSchema = startOnly ? { ...from, enum: ['start'] } : from;
+  const { firstError, report } = useChildErrors();
+  useInvalidReport(firstError, props.onInvalidChange);
+  return (
+    <fieldset className="program-schema-object">
+      <legend>{leafLabel(path)}</legend>
+      <ProgramSchemaValueEditor {...props} schema={originSchema} path={`${path}.from`}
+        value={point.from} onCommit={(origin) => onCommit({ ...point, from: origin })}
+        onInvalidChange={(message) => report('from', message)} />
+      <label>
+        Measure by
+        <select value={measure} disabled={disabled} onChange={(event) => {
+          const next = { ...point };
+          delete next[measure];
+          next[event.target.value] = 0;
+          report(measure, null);
+          onCommit(next);
+        }}>
+          <option value="distance_m">TCP distance (m)</option>
+          <option value="time_s">Trajectory time (s)</option>
+        </select>
+      </label>
+      <ProgramSchemaValueEditor {...props} key={measure} schema={schema.properties?.[measure] ?? {}}
+        path={`${path}.${measure}`} value={point[measure]}
+        onCommit={(amount) => onCommit({ ...point, [measure]: amount })}
+        onInvalidChange={(message) => report(measure, message)} />
+    </fieldset>
+  );
+}
+
 export function ProgramSchemaValueEditor(props: ProgramSchemaValueEditorProps) {
   const { schema, value: incoming, disabled, context, path = 'value', onCommit, onInvalidChange } = props;
   // Owner readback may reconstruct equal JSON. It is not a local-input reset.
@@ -946,7 +1084,11 @@ export function ProgramSchemaValueEditor(props: ProgramSchemaValueEditorProps) {
       />,
     );
   }
+  if (schema.type === 'array' && schema.items?.enum) return whole(<EnumSetEditor {...stableProps} />);
   if (schema.type === 'array') return whole(<ArrayEditor {...stableProps} />);
+  if (context.parameterId === 'triggers' && TRIGGER_POINT_PATH.test(path)) {
+    return whole(<TriggerPointEditor {...stableProps} />);
+  }
   if (schema.type === 'object' && typeof schema.additionalProperties === 'object') {
     return whole(<MapEditor {...stableProps} />);
   }

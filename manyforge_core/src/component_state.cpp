@@ -29,16 +29,18 @@ constexpr WireNames<StreamFreshness, 3U> kFreshnessNames{{
     {StreamFreshness::kNone, "none"},
 }};
 
-constexpr WireNames<Capability, 6U> kCapabilityNames{{
+constexpr WireNames<Capability, 8U> kCapabilityNames{{
     {Capability::kResetPosition, "reset_position"},
     {Capability::kPowerOff, "power_off"},
     {Capability::kReboot, "reboot"},
     {Capability::kIoManualWrite, "io_manual_write"},
     {Capability::kIoOutputReadback, "io_output_readback"},
     {Capability::kSimReset, "sim_reset"},
+    {Capability::kStartHandEyeCalibration, "start_handeye_calibration"},
+    {Capability::kEndHandEyeCalibration, "end_handeye_calibration"},
 }};
 
-constexpr WireNames<ComponentAction, 8U> kActionNames{{
+constexpr WireNames<ComponentAction, 10U> kActionNames{{
     {ComponentAction::kPrepare, "prepare"},
     {ComponentAction::kEnable, "enable"},
     {ComponentAction::kDisable, "disable"},
@@ -47,6 +49,8 @@ constexpr WireNames<ComponentAction, 8U> kActionNames{{
     {ComponentAction::kPowerOff, "power_off"},
     {ComponentAction::kReboot, "reboot"},
     {ComponentAction::kSimReset, "sim_reset"},
+    {ComponentAction::kStartHandEyeCalibration, "start_handeye_calibration"},
+    {ComponentAction::kEndHandEyeCalibration, "end_handeye_calibration"},
 }};
 
 constexpr WireNames<ActionOutcome, 3U> kOutcomeNames{{
@@ -55,7 +59,7 @@ constexpr WireNames<ActionOutcome, 3U> kOutcomeNames{{
     {ActionOutcome::kUnknown, "unknown"},
 }};
 
-constexpr WireNames<FaultCode, 13U> kFaultCodeNames{{
+constexpr WireNames<FaultCode, 18U> kFaultCodeNames{{
     {FaultCode::kProtectiveStop, "fault_protective_stop"},
     {FaultCode::kSafeguardStop, "fault_safeguard_stop"},
     {FaultCode::kLimitViolation, "fault_limit_violation"},
@@ -69,6 +73,11 @@ constexpr WireNames<FaultCode, 13U> kFaultCodeNames{{
     {FaultCode::kVendorFault, "fault_vendor"},
     {FaultCode::kOwnerStalled, "component_owner_stalled"},
     {FaultCode::kRosTransportFailed, "fault_ros_transport_failed"},
+    {FaultCode::kIoInboxFull, "io_inbox_full"},
+    {FaultCode::kProviderNotAnswering, "fault_provider_not_answering"},
+    {FaultCode::kConfigurationInvalid, "fault_perception_configuration_invalid"},
+    {FaultCode::kProcessStopFailed, "component_process_stop_failed"},
+    {FaultCode::kComponentOwnerFailed, "component_owner_failed"},
 }};
 
 constexpr WireNames<FaultOperatorAction, 3U> kOperatorActionNames{{
@@ -123,31 +132,33 @@ ComponentState presented_member_state(ComponentState member, const ComponentStat
   if (owner.stop && owner.lifecycle != ComponentLifecycle::kFault &&
       owner.lifecycle != ComponentLifecycle::kOffline) {
     member.lifecycle = ComponentLifecycle::kPrepared;
-    member.reason = ComponentStateReason{std::string(kStoppedByEstopReason),
-                                         "Stopped by e-stop"};
+    member.reason = ComponentStateReason{std::string(kStoppedByEstopReason)};
     return member;
   }
   if (owner_usable(owner)) return member;
-  const auto why = owner.reason   ? owner.reason->message
-                   : owner.fault  ? owner.fault->message
-                                  : std::string("not prepared");
+  // The owner is the member's `owner_id`; its own state says why.
   member.lifecycle = ComponentLifecycle::kOffline;
   member.fault.reset();
-  member.reason = ComponentStateReason{std::string(kOwnerUnavailableReason),
-                                       "through " + owner.component_id + ": " + why};
+  member.reason = ComponentStateReason{std::string(kOwnerUnavailableReason)};
   return member;
 }
 
 namespace {
 
-[[nodiscard]] bool offline_by_operator(const ComponentState& state) noexcept {
-  return state.lifecycle == ComponentLifecycle::kOffline && state.reason &&
-         (state.reason->code == kShutdownByOperatorReason ||
-          state.reason->code == kComponentRebootingReason);
+/// The component state's reason code; empty without one.
+[[nodiscard]] std::string_view stated_reason(const ComponentState& state) noexcept {
+  return state.reason ? std::string_view(state.reason->code) : std::string_view{};
 }
 
-[[nodiscard]] bool through_owner(const ComponentState& state) noexcept {
-  return state.owner_id && state.reason && state.reason->code == kOwnerUnavailableReason;
+[[nodiscard]] bool offline_by_operator(const ComponentState& state,
+                                       const std::string_view reason) noexcept {
+  return state.lifecycle == ComponentLifecycle::kOffline &&
+         (reason == kShutdownByOperatorReason || reason == kComponentRebootingReason);
+}
+
+[[nodiscard]] bool through_owner(const ComponentState& state,
+                                 const std::string_view reason) noexcept {
+  return state.owner_id && reason == kOwnerUnavailableReason;
 }
 
 [[nodiscard]] const ComponentState* owner_of(const ComponentState& member,
@@ -158,59 +169,87 @@ namespace {
   return owner == states.end() ? nullptr : &*owner;
 }
 
-}  // namespace
-
-bool latch_exempt(const ComponentState& state, const std::vector<ComponentState>& states) {
+/// `reason_of(state)` is the reason code each state counts with.
+template <typename ReasonOf>
+[[nodiscard]] bool latch_exempt_by(const ComponentState& state,
+                                   const std::vector<ComponentState>& states,
+                                   const ReasonOf& reason_of) {
   if (std::find(state.capabilities.begin(), state.capabilities.end(), Capability::kSimReset) !=
       state.capabilities.end()) return true;
   if (state.stop) return false;
-  if (offline_by_operator(state)) return true;
-  if (!through_owner(state)) return false;
+  const auto reason = reason_of(state);
+  if (offline_by_operator(state, reason)) return true;
+  if (!through_owner(state, reason)) return false;
   const auto* owner = owner_of(state, states);
   return owner != nullptr && (owner->lifecycle == ComponentLifecycle::kNotPrepared ||
-                              offline_by_operator(*owner));
+                              offline_by_operator(*owner, reason_of(*owner)));
 }
 
-std::vector<CellLatchCause> cell_latch_causes(const std::vector<ComponentState>& states) {
-  std::vector<CellLatchCause> causes;
-  const auto listed = [&](const std::string& id) {
-    return std::any_of(causes.begin(), causes.end(),
-                       [&](const auto& cause) {
-                         return cause.component_id == id && cause.kind != CellLatchCauseKind::kStop;
-                       });
+}  // namespace
+
+bool latch_exempt(const ComponentState& state, const std::vector<ComponentState>& states) {
+  return latch_exempt_by(state, states, stated_reason);
+}
+
+void visit_cell_latch_causes(const std::vector<ComponentState>& states,
+                             CellLatchCauseVisitor& visitor) {
+  const auto reason_of = [&visitor](const ComponentState& state) noexcept {
+    return visitor.stop_unconfirmed(state.component_id) ? kStopUnconfirmedReason
+                                                        : stated_reason(state);
   };
   for (const auto& state : states) {
-    if (latch_exempt(state, states)) continue;
-    if (state.stop && std::none_of(causes.begin(), causes.end(), [&](const auto& cause) {
-          return cause.component_id == state.component_id && cause.kind == CellLatchCauseKind::kStop;
-        }))
-      causes.push_back({state.component_id, CellLatchCauseKind::kStop, std::nullopt, state.stop});
-    if (through_owner(state)) {
-      // One cause, one entry: the owner, not its members.
-      if (listed(*state.owner_id)) continue;
+    if (latch_exempt_by(state, states, reason_of)) continue;
+    if (state.stop)
+      visitor.cause(state.component_id, CellLatchCauseKind::kStop, nullptr, &*state.stop, false);
+    const auto reason = reason_of(state);
+    if (through_owner(state, reason)) {
+      // The owner is the cause, not its members.
       const auto* owner = owner_of(state, states);
       if (owner != nullptr && owner->stop) continue;
       if (owner != nullptr && owner->lifecycle == ComponentLifecycle::kFault)
-        causes.push_back({owner->component_id, CellLatchCauseKind::kFault, owner->fault});
+        visitor.cause(owner->component_id, CellLatchCauseKind::kFault, owner->fault.get(), nullptr,
+                      false);
       else
-        causes.push_back({*state.owner_id, CellLatchCauseKind::kOffline, std::nullopt});
+        visitor.cause(*state.owner_id, CellLatchCauseKind::kOffline, nullptr, nullptr, false);
       continue;
     }
-    if (listed(state.component_id)) continue;
     if (state.lifecycle == ComponentLifecycle::kFault) {
-      causes.push_back({state.component_id, CellLatchCauseKind::kFault, state.fault});
+      visitor.cause(state.component_id, CellLatchCauseKind::kFault, state.fault.get(), nullptr,
+                    false);
     } else if (state.lifecycle == ComponentLifecycle::kOffline) {
-      causes.push_back({state.component_id, CellLatchCauseKind::kOffline, std::nullopt});
-    } else if (state.activity == ComponentActivity::kUnknown) {
+      visitor.cause(state.component_id, CellLatchCauseKind::kOffline, nullptr, nullptr, false);
+    } else if (state.activity == ComponentActivity::kUnknown ||
+               visitor.stop_unconfirmed(state.component_id)) {
       // A failed Stop's "stop unconfirmed" (§3.6 F2) names its reason.
-      const bool stop_unconfirmed =
-          state.reason.has_value() && state.reason->code == kStopUnconfirmedReason;
-      causes.push_back({state.component_id, CellLatchCauseKind::kActivityUnknown, std::nullopt,
-                        std::nullopt,
-                        stop_unconfirmed ? state.reason : std::optional<ComponentStateReason>{}});
+      visitor.cause(state.component_id, CellLatchCauseKind::kActivityUnknown, nullptr, nullptr,
+                    reason == kStopUnconfirmedReason);
     }
   }
-  return causes;
+}
+
+std::vector<CellLatchCause> cell_latch_causes(const std::vector<ComponentState>& states) {
+  struct List final : CellLatchCauseVisitor {
+    void cause(const std::string& component_id, const CellLatchCauseKind kind, const Fault* fault,
+               const ComponentStop* stop, const bool unconfirmed) override {
+      // One entry per component for its stop, and one for anything else.
+      const bool is_stop = kind == CellLatchCauseKind::kStop;
+      if (std::any_of(causes.begin(), causes.end(), [&](const auto& listed) {
+            return listed.component_id == component_id &&
+                   (listed.kind == CellLatchCauseKind::kStop) == is_stop;
+          }))
+        return;
+      CellLatchCause row;
+      row.component_id = component_id;
+      row.kind = kind;
+      if (fault != nullptr) row.fault = *fault;
+      if (stop != nullptr) row.stop = *stop;
+      if (unconfirmed) row.reason = ComponentStateReason{std::string(kStopUnconfirmedReason)};
+      causes.push_back(std::move(row));
+    }
+    std::vector<CellLatchCause> causes;
+  } list;
+  visit_cell_latch_causes(states, list);
+  return std::move(list.causes);
 }
 
 std::string_view to_string(const ComponentLifecycle value) noexcept {
@@ -247,26 +286,11 @@ std::string_view to_string(const CellLatchCauseKind value) noexcept {
 std::optional<ComponentLifecycle> parse_component_lifecycle(const std::string_view wire) noexcept {
   return parse(kLifecycleNames, wire);
 }
-std::optional<ComponentActivity> parse_component_activity(const std::string_view wire) noexcept {
-  return parse(kActivityNames, wire);
-}
-std::optional<StreamFreshness> parse_stream_freshness(const std::string_view wire) noexcept {
-  return parse(kFreshnessNames, wire);
-}
-std::optional<Capability> parse_capability(const std::string_view wire) noexcept {
-  return parse(kCapabilityNames, wire);
-}
 std::optional<ComponentAction> parse_component_action(const std::string_view wire) noexcept {
   return parse(kActionNames, wire);
 }
-std::optional<ActionOutcome> parse_action_outcome(const std::string_view wire) noexcept {
-  return parse(kOutcomeNames, wire);
-}
 std::optional<FaultCode> parse_fault_code(const std::string_view wire) noexcept {
   return parse(kFaultCodeNames, wire);
-}
-std::optional<StopCode> parse_stop_code(const std::string_view wire) noexcept {
-  return parse(kStopCodeNames, wire);
 }
 std::optional<FaultOperatorAction> parse_fault_operator_action(
     const std::string_view wire) noexcept {

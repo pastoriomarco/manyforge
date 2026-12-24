@@ -12,7 +12,7 @@ namespace {
 ParticipantExecutionFact local_failure() {
   return ParticipantExecutionFact{ParticipantExecutionFactKind::kLocalFailure,
                                   ParticipantEffectKnowledge::kNoEffect,
-                                  ErrorDTO{"planning_failed", "no path", {}}};
+                                  MakeError("planning_failed")};
 }
 
 class StateMachineTest : public ::testing::Test {

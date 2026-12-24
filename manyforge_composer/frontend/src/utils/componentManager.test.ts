@@ -18,6 +18,7 @@ import {
   nextFreeComponentId,
   renameComponentRows,
   resolvedRobotTcp,
+  toolOnFlange,
   toolMountRow,
   withMountRobot,
 } from './componentManager';
@@ -51,7 +52,7 @@ const device = {
 };
 
 function document(...components: JsonValue[]): Record<string, JsonValue> {
-  return { api_version: 'manyforge.deployment_intent.v3', components, attachments: [], policies: {} };
+  return { api_version: 'manyforge.deployment_intent.v4', components, attachments: [], policies: {} };
 }
 
 describe('Component Manager rows', () => {
@@ -120,21 +121,52 @@ describe('Tools mounted on a robot flange', () => {
     });
   });
 
+  it('finds the end-effector tool: never a camera, through a bracket to the tool on its flange', () => {
+    const facts = (tags: string[]) => ({ tags, attachmentInterfaces: [], tcpTargets: [] });
+    const profiles = { arm: facts(['robot']), cam: facts(['camera']), bracket: facts(['tool']), hand: facts(['tool']) };
+    const component = (id: string, profile: string) => ({ component_id: id, component_profile_id: profile });
+    const attach = (parent: string, iface: string, child: string, primary = false) => ({
+      parent: { component_id: parent, interface: iface },
+      child: { component_id: child, interface: 'mount' },
+      ...(primary ? { primary: true } : {}),
+    });
+    const doc = (attachments: JsonValue[]) => ({
+      components: [component('arm', 'arm'), component('cam', 'cam'), component('bracket', 'bracket'), component('hand', 'hand')],
+      attachments,
+    }) as Record<string, JsonValue>;
+    // A camera alone on the flange is never the tool; the robot keeps its own TCP.
+    expect(toolOnFlange(doc([attach('arm', 'flange', 'cam')]), 'arm', profiles)).toBeNull();
+    // Beside a tool, even marked primary, the camera is skipped.
+    expect(toolOnFlange(doc([attach('arm', 'flange', 'cam', true), attach('arm', 'flange', 'hand')]), 'arm', profiles))
+      .toBe('hand');
+    // The bracket alone carries the TCP; with a gripper on its flange, the gripper does (camera on its seat).
+    expect(toolOnFlange(doc([attach('arm', 'flange', 'bracket')]), 'arm', profiles)).toBe('bracket');
+    expect(toolOnFlange(doc([
+      attach('arm', 'flange', 'bracket'), attach('bracket', 'camera_seat', 'cam'), attach('bracket', 'flange', 'hand'),
+    ]), 'arm', profiles)).toBe('hand');
+    // Without a primary mark, the tool with a TCP comes before one without.
+    const withTcp = { ...profiles, hand: { ...profiles.hand, tcpTargets: [{ commandTargetId: 'hand', tcpFrameRoleIds: ['tcp'], defaultTcpFrameRoleId: 'tcp' }] } };
+    expect(toolOnFlange(doc([attach('arm', 'flange', 'bracket'), attach('arm', 'flange', 'hand')]), 'arm', withTcp)).toBe('hand');
+    // An unvalidated Draft whose mounts loop still ends.
+    expect(toolOnFlange(doc([attach('arm', 'flange', 'hand'), attach('hand', 'flange', 'bracket'), attach('bracket', 'flange', 'hand')]), 'arm', profiles))
+      .not.toBeNull();
+  });
+
   it('resolves the robot tcp: mounted tool, else own tcp, else flange (D1)', () => {
     const frames = (tcp: string | null) => [
       { frame_role_id: 'base', source_link_name: 'link_base' },
       { frame_role_id: 'flange', source_link_name: 'link_eef' },
       ...(tcp === null ? [] : [{ frame_role_id: 'tcp', source_link_name: tcp }]),
     ];
-    expect(resolvedRobotTcp(mounted(robot, hand), 'lite6_robot', frames('link_tcp'))).toBe('lite_gripper default TCP');
-    expect(resolvedRobotTcp(mounted(robot, hand), 'lite6_robot', null)).toBe('lite_gripper default TCP');
-    expect(resolvedRobotTcp(document(robot), 'lite6_robot', frames('link_tcp'))).toBe('robot TCP (link_tcp)');
-    expect(resolvedRobotTcp(document(robot), 'lite6_robot', frames('link_eef'))).toBe('flange (link_eef)');
-    expect(resolvedRobotTcp(document(robot), 'lite6_robot', frames(null))).toBe('flange');
+    expect(resolvedRobotTcp(mounted(robot, hand), 'lite6_robot', frames('link_tcp'), {})).toBe('lite_gripper default TCP');
+    expect(resolvedRobotTcp(mounted(robot, hand), 'lite6_robot', null, {})).toBe('lite_gripper default TCP');
+    expect(resolvedRobotTcp(document(robot), 'lite6_robot', frames('link_tcp'), {})).toBe('robot TCP (link_tcp)');
+    expect(resolvedRobotTcp(document(robot), 'lite6_robot', frames('link_eef'), {})).toBe('flange (link_eef)');
+    expect(resolvedRobotTcp(document(robot), 'lite6_robot', frames(null), {})).toBe('flange');
     // Not a robot motion target (no base frame), or nothing Applied: no annotation.
-    expect(resolvedRobotTcp(document(robot), 'lite6_robot', [{ frame_role_id: 'tcp', source_link_name: 'link_tcp' }]))
+    expect(resolvedRobotTcp(document(robot), 'lite6_robot', [{ frame_role_id: 'tcp', source_link_name: 'link_tcp' }], {}))
       .toBeNull();
-    expect(resolvedRobotTcp(document(robot), 'lite6_robot', null)).toBeNull();
+    expect(resolvedRobotTcp(document(robot), 'lite6_robot', null, {})).toBeNull();
   });
 });
 
@@ -207,7 +239,7 @@ describe('Component page facts', () => {
     configuration: { runtime_kind: 'io_provider', runtime_configuration: { io_signals: signals } },
   });
   const cell = {
-    api_version: 'manyforge.deployment_intent.v3',
+    api_version: 'manyforge.deployment_intent.v4',
     components: [
       { component_id: 'lite6_robot', component_profile_id: 'lite6_mock_commanded_v0',
         configuration: { runtime_kind: 'ros2_control', runtime_configuration: {} } },
@@ -288,7 +320,7 @@ describe('Component page facts', () => {
       target('other', 'arm', [['base', 'b']]),
     ];
     // The mounted tool's default TCP is the robot's tcp (D1).
-    expect(componentFrameTargets(targets, cell, 'lite6_robot')).toEqual([{
+    expect(componentFrameTargets(targets, cell, 'lite6_robot', {})).toEqual([{
       targetId: 'arm',
       frames: [
         { frameRoleId: 'base', sourceLinkName: 'link_base' },
@@ -299,8 +331,8 @@ describe('Component page facts', () => {
     }]);
     // Without the tool: the flange, named by its link.
     const bare = { ...cell, attachments: [] } as Record<string, JsonValue>;
-    expect(componentFrameTargets(targets, bare, 'lite6_robot')[0].resolvedTcp).toBe('flange (link_eef)');
-    expect(componentFrameTargets(null, cell, 'lite6_robot')).toEqual([]);
+    expect(componentFrameTargets(targets, bare, 'lite6_robot', {})[0].resolvedTcp).toBe('flange (link_eef)');
+    expect(componentFrameTargets(null, cell, 'lite6_robot', {})).toEqual([]);
   });
 
 

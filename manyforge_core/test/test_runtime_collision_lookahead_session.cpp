@@ -11,6 +11,7 @@
 #include <functional>
 #include <manyforge_core/execution_collision_support.hpp>
 #include <manyforge_core/runtime_collision_lookahead_session.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/time/fake_clock.hpp>
 #include <manyforge_core/time/manual_scheduler.hpp>
 #include <limits>
@@ -25,6 +26,9 @@
 
 namespace manyforge::core {
 namespace {
+
+using ContactRuleDetails = link::ErrorDetailsExecutionAbortContactRuleT;
+using LookaheadDetails = link::ErrorDetailsExecutionAbortLookaheadT;
 
 class TestPublisher final : public ICollisionWorldSnapshotPublisher {
  public:
@@ -485,6 +489,32 @@ TEST(RuntimeCollisionLookaheadSelectionTest,
   EXPECT_EQ(reduced.covered_until_time_ns, 350'000'000);
 }
 
+// OD-658: a joined path's successor rules govern it from the hand-over knot,
+// and a contact rule's end window ("from fraction f of the move") runs over
+// the successor's own part, from that knot to the end: the whole path's 0.75
+// is the successor's 0.5.
+TEST(RuntimeCollisionLookaheadSelectionTest, AJoinedPathsWindowFractionsStartAtTheHandOverKnot) {
+  const auto joined =
+      select_runtime_collision_lookahead_samples(trajectory(), 150'000'000, 200'000'000, 3, 2U);
+  ASSERT_EQ(joined.termination, RuntimeCollisionLookaheadTermination::kTimeHorizon);
+  EXPECT_EQ(joined.sample_times_ns,
+            (std::vector<std::int64_t>{200'000'000, 300'000'000, 350'000'000}));
+  ASSERT_EQ(joined.original_trajectory_sample_fractions.size(), 3u);
+  EXPECT_DOUBLE_EQ(joined.original_trajectory_sample_fractions[0], 0.0);
+  EXPECT_DOUBLE_EQ(joined.original_trajectory_sample_fractions[1], 0.5);
+  EXPECT_DOUBLE_EQ(joined.original_trajectory_sample_fractions[2], 0.75);
+  const auto whole =
+      select_runtime_collision_lookahead_samples(trajectory(), 150'000'000, 200'000'000, 3);
+  EXPECT_DOUBLE_EQ(whole.original_trajectory_sample_fractions[2], 0.875);
+  // The knot must leave the successor a part.
+  const auto outside =
+      select_runtime_collision_lookahead_samples(trajectory(), 150'000'000, 200'000'000, 3, 5U);
+  EXPECT_EQ(outside.error_reason, ErrorReason::lookahead_selection_invalid_arguments);
+  EXPECT_THROW(static_cast<void>(RuntimeCollisionLookaheadSession::prepare_arm(
+                   1U, 0U, std::make_shared<const TrajectoryDTO>(trajectory()), {}, 5U)),
+               ProblemError);
+}
+
 TEST(RuntimeCollisionLookaheadSelectionTest, ReusedOutputDoesNotRetainSamplesFromThePreviousCursor) {
   RuntimeCollisionLookaheadSelection output;
   select_runtime_collision_lookahead_samples(trajectory(), 50'000'000, 200'000'000, 3, output);
@@ -603,7 +633,7 @@ TEST(RuntimeCollisionLookaheadSelectionTest,
       nonfinite, 0, 200'000'000, 4);
   EXPECT_EQ(invalid.termination,
             RuntimeCollisionLookaheadTermination::kInvalidInput);
-  EXPECT_EQ(invalid.error_reason, "lookahead_trajectory_malformed");
+  EXPECT_EQ(invalid.error_reason, ErrorReason::lookahead_trajectory_malformed);
 
   auto regressing = trajectory();
   regressing.waypoints[2].time_from_start_s = 0.05;
@@ -616,8 +646,7 @@ TEST(RuntimeCollisionLookaheadSelectionTest,
       trajectory(), 0, 200'000'000, 1);
   EXPECT_EQ(undersized_cap.termination,
             RuntimeCollisionLookaheadTermination::kInvalidInput);
-  EXPECT_EQ(undersized_cap.error_reason,
-            "lookahead_selection_invalid_arguments");
+  EXPECT_EQ(undersized_cap.error_reason, ErrorReason::lookahead_selection_invalid_arguments);
 }
 
 TEST(RuntimeCollisionLookaheadSelectionTest,
@@ -757,9 +786,8 @@ TEST(RuntimeCollisionLookaheadSessionTest, AnotherComponentsLostStateEndsTheCycl
   // checked.
   const auto result = sink.wait();
   EXPECT_EQ(result.status, RuntimeCollisionLookaheadResultStatus::kInconclusive);
-  EXPECT_EQ(result.reason, kComponentStreamStaleCode);
-  ASSERT_TRUE(result.checked_input_details.contains("peer_component_id"));
-  EXPECT_EQ(result.checked_input_details.at("peer_component_id"), "robot_b");
+  EXPECT_EQ(result.reason, ErrorReason::component_stream_stale);
+  EXPECT_EQ(result.details.peer_component_id, "robot_b");
   EXPECT_EQ(engine->check_calls.load(), 0U);
 }
 
@@ -859,11 +887,10 @@ TEST(RuntimeCollisionLookaheadSessionTest,
             RuntimeCollisionLookaheadTermination::kTrajectoryEnd);
   EXPECT_EQ(terminal.status,
             RuntimeCollisionLookaheadResultStatus::kCollision);
-  EXPECT_EQ(terminal.reason, "runtime_lookahead_collision");
-  const auto terminal_violation = terminal.failure_details.find(
-      "collision_result_contact_release_violation");
-  ASSERT_NE(terminal_violation, terminal.failure_details.end());
-  EXPECT_EQ(terminal_violation->second, "final_sample_not_separated");
+  EXPECT_EQ(terminal.reason, ErrorReason::runtime_lookahead_collision);
+  ASSERT_NE(terminal.details.collision_result, nullptr);
+  EXPECT_EQ(terminal.details.collision_result->contact_release_violation,
+            ErrorReason::final_sample_not_separated);
 }
 
 CollisionResult clear_lookahead_result() {
@@ -928,12 +955,12 @@ RuntimeCollisionLookaheadResult run_release_handoff_case(
   return sink.wait();
 }
 
-std::optional<std::string> release_violation(const RuntimeCollisionLookaheadResult& result) {
-  const auto violation = result.failure_details.find("collision_result_contact_release_violation");
-  if (violation == result.failure_details.end()) {
+std::optional<ErrorReason> release_violation(const RuntimeCollisionLookaheadResult& result) {
+  const auto* failure = result.details.collision_result.get();
+  if (failure == nullptr || !failure->contact_release_violation.has_value()) {
     return std::nullopt;
   }
-  return violation->second;
+  return *failure->contact_release_violation;
 }
 
 TEST(RuntimeCollisionLookaheadSessionTest,
@@ -957,8 +984,9 @@ TEST(RuntimeCollisionLookaheadSessionTest,
   const auto planned = run_release_handoff_case(
       release, separated, {-0.001, std::nullopt, -0.001}, 150'000'000, 3);
   EXPECT_EQ(planned.status, RuntimeCollisionLookaheadResultStatus::kCollision);
-  EXPECT_EQ(planned.reason, "runtime_lookahead_collision");
-  EXPECT_EQ(release_violation(planned), std::optional<std::string>{"recontact_after_release"});
+  EXPECT_EQ(planned.reason, ErrorReason::runtime_lookahead_collision);
+  EXPECT_EQ(release_violation(planned),
+            std::optional<ErrorReason>{ErrorReason::recontact_after_release});
 }
 
 TEST(RuntimeCollisionLookaheadSessionTest,
@@ -982,13 +1010,15 @@ TEST(RuntimeCollisionLookaheadSessionTest,
   const auto increase = run_release_handoff_case(
       release, observed, {-0.00098, -0.00100, -0.00047, std::nullopt}, 1'000'000'000, 4);
   EXPECT_EQ(increase.status, RuntimeCollisionLookaheadResultStatus::kCollision);
-  EXPECT_EQ(release_violation(increase), std::optional<std::string>{"penetration_increased"});
+  EXPECT_EQ(release_violation(increase),
+            std::optional<ErrorReason>{ErrorReason::penetration_increased});
 
   // The plan must still separate by its end.
   const auto stays = run_release_handoff_case(
       release, observed, {-0.00098, -0.00083, -0.00047, -0.0002}, 1'000'000'000, 4);
   EXPECT_EQ(stays.status, RuntimeCollisionLookaheadResultStatus::kCollision);
-  EXPECT_EQ(release_violation(stays), std::optional<std::string>{"final_sample_not_separated"});
+  EXPECT_EQ(release_violation(stays),
+            std::optional<ErrorReason>{ErrorReason::final_sample_not_separated});
 }
 
 TEST(RuntimeCollisionLookaheadSessionTest,
@@ -999,9 +1029,10 @@ TEST(RuntimeCollisionLookaheadSessionTest,
             RuntimeCollisionLookaheadTermination::kTrajectoryEnd);
   EXPECT_EQ(result.checked_samples, 4u);
   EXPECT_EQ(result.status, RuntimeCollisionLookaheadResultStatus::kClear);
-  EXPECT_EQ(result.reason, "runtime_lookahead_clear");
+  EXPECT_EQ(result.reason, ErrorReason::runtime_lookahead_clear);
   EXPECT_FALSE(result.first_failing_waypoint.has_value());
-  EXPECT_TRUE(result.failure_details.empty());
+  EXPECT_EQ(result.details.collision_result, nullptr);
+  EXPECT_EQ(result.details.contact_rule, nullptr);
 }
 
 TEST(RuntimeCollisionLookaheadSessionTest,
@@ -1013,37 +1044,33 @@ TEST(RuntimeCollisionLookaheadSessionTest,
   EXPECT_EQ(result.checked_samples, 4u);
   EXPECT_EQ(result.status,
             RuntimeCollisionLookaheadResultStatus::kCollision);
-  EXPECT_EQ(result.reason, "runtime_lookahead_collision");
+  EXPECT_EQ(result.reason, ErrorReason::runtime_lookahead_collision);
   ASSERT_TRUE(result.first_failing_waypoint.has_value());
   EXPECT_EQ(*result.first_failing_waypoint, 4);
-  const auto violation = result.failure_details.find(
-      "collision_result_contact_release_violation");
-  ASSERT_NE(violation, result.failure_details.end());
-  EXPECT_EQ(violation->second, "contact_penetration_exceeded");
-  EXPECT_EQ(result.failure_details.at("contact_rule_violation"),
-            "contact_penetration_exceeded");
-  EXPECT_EQ(result.failure_details.at("collision_rule_id"),
-            "bounded-lookahead-handoff");
-  EXPECT_EQ(result.failure_details.at("policy_mode"), "contact");
-  EXPECT_EQ(result.failure_details.at("contact_body_a"), "gripper");
-  EXPECT_EQ(result.failure_details.at("contact_body_b"), "object");
-  EXPECT_EQ(result.failure_details.at("contact_present"), "true");
-  EXPECT_EQ(result.failure_details.at("initial_contact_pair_count"), "0");
-  EXPECT_EQ(result.failure_details.at("current_contact_pair_count"), "1");
-  EXPECT_EQ(result.failure_details.at("distance_request_mode"),
-            "selected_colliding_pairs");
-  EXPECT_EQ(result.failure_details.at("evaluated_distance_pair_count"), "1");
-  EXPECT_DOUBLE_EQ(
-      std::stod(result.failure_details.at("penetration_depth_m")), 0.006);
-  EXPECT_DOUBLE_EQ(
-      std::stod(result.failure_details.at("max_penetration_m")),
-      0.005);
-  EXPECT_EQ(result.failure_details.at("within_penetration_bound"), "false");
-  EXPECT_EQ(result.failure_details.at("response"), "preempt_trajectory");
-  EXPECT_EQ(result.failure_details.at("surface"),
-            "observed_runtime_lookahead");
-  EXPECT_EQ(result.failure_details.find("release_evidence_mode"),
-            result.failure_details.end());
+  EXPECT_EQ(release_violation(result), ErrorReason::contact_penetration_exceeded);
+  ASSERT_NE(result.details.contact_rule, nullptr);
+  EXPECT_EQ(result.details.contact_rule->contact_rule_violation,
+            ErrorReason::contact_penetration_exceeded);
+  EXPECT_EQ(result.details.contact_rule->collision_rule_id, "bounded-lookahead-handoff");
+  EXPECT_EQ(result.details.contact_rule->policy_mode,
+            decltype(ContactRuleDetails::policy_mode)::value_type::contact);
+  EXPECT_EQ(result.details.contact_rule->contact_body_a, "gripper");
+  EXPECT_EQ(result.details.contact_rule->contact_body_b, "object");
+  EXPECT_EQ(result.details.contact_rule->contact_present, true);
+  EXPECT_EQ(result.details.contact_rule->initial_contact_pair_count, 0U);
+  EXPECT_EQ(result.details.contact_rule->current_contact_pair_count, 1U);
+  EXPECT_EQ(
+      result.details.contact_rule->distance_request_mode,
+      decltype(ContactRuleDetails::distance_request_mode)::value_type::selected_colliding_pairs);
+  EXPECT_EQ(result.details.contact_rule->evaluated_distance_pair_count, 1U);
+  EXPECT_DOUBLE_EQ(*result.details.contact_rule->penetration_depth_m, 0.006);
+  EXPECT_DOUBLE_EQ(*result.details.contact_rule->max_penetration_m, 0.005);
+  EXPECT_EQ(result.details.contact_rule->within_penetration_bound, false);
+  EXPECT_EQ(result.details.contact_rule->response,
+            decltype(ContactRuleDetails::response)::value_type::preempt_trajectory);
+  EXPECT_EQ(result.details.contact_rule->surface,
+            decltype(ContactRuleDetails::surface)::value_type::observed_runtime_lookahead);
+  EXPECT_FALSE(result.details.contact_rule->release_evidence_mode.has_value());
 }
 
 TEST(RuntimeCollisionLookaheadSessionTest,
@@ -1205,8 +1232,9 @@ TEST(RuntimeCollisionLookaheadSessionTest, FailsClosedWhenSnapshotPreparationFai
 
   const auto result = sink.wait();
   EXPECT_EQ(result.status, RuntimeCollisionLookaheadResultStatus::kInconclusive);
-  EXPECT_EQ(result.reason, "runtime_lookahead_snapshot_prepare_failed");
-  EXPECT_EQ(result.failure_details.at("runtime_lookahead_prepare_status"), "engine_error");
+  EXPECT_EQ(result.reason, ErrorReason::runtime_lookahead_snapshot_prepare_failed);
+  EXPECT_EQ(result.details.lookahead->prepare_status,
+            decltype(LookaheadDetails::prepare_status)::value_type::engine_error);
   EXPECT_EQ(engine->prepare_calls.load(std::memory_order_relaxed), 1u);
 }
 
@@ -1245,14 +1273,17 @@ TEST(RuntimeCollisionLookaheadSessionTest,
 
   const auto result = sink.wait();
   EXPECT_EQ(result.status, RuntimeCollisionLookaheadResultStatus::kInconclusive);
-  EXPECT_EQ(result.reason, "runtime_lookahead_query_timeout");
-  EXPECT_EQ(result.failure_details.at("collision_result_engine_status"),
-            "timeout");
-  EXPECT_EQ(result.failure_details.at(
-                "collision_result_raw_timeout_includes_snapshot_sync"),
-            "false");
-  EXPECT_STREQ(runtime_collision_lookahead_error_message(result.reason),
-               "Runtime trajectory lookahead collision query exceeded its time budget");
+  EXPECT_EQ(result.reason, ErrorReason::runtime_lookahead_query_timeout);
+  ASSERT_NE(result.details.collision_result, nullptr);
+  EXPECT_EQ(result.details.collision_result->engine_status, CollisionEngineStatusMember::timeout);
+  const auto& raw = result.details.collision_result->raw_diagnostics;
+  const auto sync = std::find_if(raw.begin(), raw.end(), [](const auto& entry) {
+    return entry->key == "timeout_includes_snapshot_sync";
+  });
+  ASSERT_NE(sync, raw.end());
+  EXPECT_EQ((*sync)->value, "false");
+  // CHANGED-BY: error-text slice (OD-516/518): runtime_collision_lookahead_error_message is
+  // deleted; the reason above is the result's identity.
 }
 
 TEST(RuntimeCollisionLookaheadSessionTest,
@@ -1298,29 +1329,29 @@ TEST(RuntimeCollisionLookaheadSessionTest,
   EXPECT_EQ(result.status, RuntimeCollisionLookaheadResultStatus::kCollision);
   ASSERT_TRUE(result.first_failing_waypoint.has_value());
   EXPECT_EQ(*result.first_failing_waypoint, 3);
-  EXPECT_EQ(result.failure_details.at("contact_rule_violation"),
-            "grasp_contact_before_terminal_window");
-  EXPECT_EQ(result.failure_details.at("collision_rule_id"), "finger_on_part");
-  EXPECT_EQ(result.failure_details.at("policy_mode"), "contact");
-  EXPECT_EQ(result.failure_details.at("contact_body_a"),
+  ASSERT_NE(result.details.contact_rule, nullptr);
+  EXPECT_EQ(result.details.contact_rule->contact_rule_violation,
+            ErrorReason::grasp_contact_before_terminal_window);
+  EXPECT_EQ(result.details.contact_rule->collision_rule_id, "finger_on_part");
+  EXPECT_EQ(result.details.contact_rule->policy_mode,
+            decltype(ContactRuleDetails::policy_mode)::value_type::contact);
+  EXPECT_EQ(result.details.contact_rule->contact_body_a,
             "component/arm/model/arm_model/body/finger_left/collision/0");
-  EXPECT_EQ(result.failure_details.at("contact_body_b"), "scene/part/shape/0");
-  EXPECT_EQ(result.failure_details.at("contact_present"), "true");
-  EXPECT_EQ(result.failure_details.at("distance_request_mode"),
-            "selected_colliding_pairs");
-  EXPECT_EQ(result.failure_details.at("evaluated_distance_pair_count"), "1");
-  EXPECT_DOUBLE_EQ(
-      std::stod(result.failure_details.at("penetration_depth_m")), 0.001);
-  EXPECT_DOUBLE_EQ(
-      std::stod(result.failure_details.at("max_penetration_m")), 0.003);
-  EXPECT_EQ(result.failure_details.at("inside_window"), "false");
-  EXPECT_EQ(result.failure_details.at("response"), "preempt_trajectory");
-  EXPECT_EQ(result.failure_details.at("surface"),
-            "observed_runtime_lookahead");
-  EXPECT_EQ(result.failure_details.find("initial_contact_pair_count"),
-            result.failure_details.end());
-  EXPECT_EQ(result.failure_details.find("release_evidence_mode"),
-            result.failure_details.end());
+  EXPECT_EQ(result.details.contact_rule->contact_body_b, "scene/part/shape/0");
+  EXPECT_EQ(result.details.contact_rule->contact_present, true);
+  EXPECT_EQ(
+      result.details.contact_rule->distance_request_mode,
+      decltype(ContactRuleDetails::distance_request_mode)::value_type::selected_colliding_pairs);
+  EXPECT_EQ(result.details.contact_rule->evaluated_distance_pair_count, 1U);
+  EXPECT_DOUBLE_EQ(*result.details.contact_rule->penetration_depth_m, 0.001);
+  EXPECT_DOUBLE_EQ(*result.details.contact_rule->max_penetration_m, 0.003);
+  EXPECT_EQ(result.details.contact_rule->inside_window, false);
+  EXPECT_EQ(result.details.contact_rule->response,
+            decltype(ContactRuleDetails::response)::value_type::preempt_trajectory);
+  EXPECT_EQ(result.details.contact_rule->surface,
+            decltype(ContactRuleDetails::surface)::value_type::observed_runtime_lookahead);
+  EXPECT_FALSE(result.details.contact_rule->initial_contact_pair_count.has_value());
+  EXPECT_FALSE(result.details.contact_rule->release_evidence_mode.has_value());
 }
 
 TEST(RuntimeCollisionLookaheadSessionTest,
@@ -1377,33 +1408,32 @@ TEST(RuntimeCollisionLookaheadSessionTest,
   const auto result = sink.wait();
   EXPECT_EQ(result.status,
             RuntimeCollisionLookaheadResultStatus::kInconclusive);
-  EXPECT_EQ(result.reason, "runtime_lookahead_diagnostic_incomplete");
-  EXPECT_EQ(result.failure_details.at("contact_rule_violation"),
-            "missing_grasp_contact_clearance");
-  EXPECT_EQ(result.failure_details.at("collision_rule_id"), "finger_on_part");
-  EXPECT_EQ(result.failure_details.at("policy_mode"), "contact");
-  EXPECT_EQ(result.failure_details.at("contact_body_a"),
+  EXPECT_EQ(result.reason, ErrorReason::runtime_lookahead_diagnostic_incomplete);
+  ASSERT_NE(result.details.contact_rule, nullptr);
+  EXPECT_EQ(result.details.contact_rule->contact_rule_violation,
+            ErrorReason::missing_grasp_contact_clearance);
+  EXPECT_EQ(result.details.contact_rule->collision_rule_id, "finger_on_part");
+  EXPECT_EQ(result.details.contact_rule->policy_mode,
+            decltype(ContactRuleDetails::policy_mode)::value_type::contact);
+  EXPECT_EQ(result.details.contact_rule->contact_body_a,
             "component/arm/model/arm_model/body/finger_left/collision/0");
-  EXPECT_EQ(result.failure_details.at("contact_body_b"), "scene/part/shape/0");
-  EXPECT_EQ(result.failure_details.at("classification"),
-            "diagnostic_incomplete");
-  EXPECT_EQ(result.failure_details.at("contact_present"), "true");
-  EXPECT_EQ(result.failure_details.at("distance_request_mode"),
-            "selected_colliding_pairs");
-  EXPECT_EQ(result.failure_details.at("evaluated_distance_pair_count"), "0");
-  EXPECT_DOUBLE_EQ(
-      std::stod(result.failure_details.at("max_penetration_m")), 0.003);
-  EXPECT_EQ(result.failure_details.at("response"), "preempt_trajectory");
-  EXPECT_EQ(result.failure_details.at("surface"),
-            "observed_runtime_lookahead");
-  EXPECT_EQ(result.failure_details.find("penetration_depth_m"),
-            result.failure_details.end());
-  EXPECT_EQ(result.failure_details.find("current_penetration_m"),
-            result.failure_details.end());
-  EXPECT_EQ(result.failure_details.find("initial_contact_pair_count"),
-            result.failure_details.end());
-  EXPECT_EQ(result.failure_details.find("release_evidence_mode"),
-            result.failure_details.end());
+  EXPECT_EQ(result.details.contact_rule->contact_body_b, "scene/part/shape/0");
+  EXPECT_EQ(result.details.contact_rule->classification,
+            decltype(ContactRuleDetails::classification)::value_type::diagnostic_incomplete);
+  EXPECT_EQ(result.details.contact_rule->contact_present, true);
+  EXPECT_EQ(
+      result.details.contact_rule->distance_request_mode,
+      decltype(ContactRuleDetails::distance_request_mode)::value_type::selected_colliding_pairs);
+  EXPECT_EQ(result.details.contact_rule->evaluated_distance_pair_count, 0U);
+  EXPECT_DOUBLE_EQ(*result.details.contact_rule->max_penetration_m, 0.003);
+  EXPECT_EQ(result.details.contact_rule->response,
+            decltype(ContactRuleDetails::response)::value_type::preempt_trajectory);
+  EXPECT_EQ(result.details.contact_rule->surface,
+            decltype(ContactRuleDetails::surface)::value_type::observed_runtime_lookahead);
+  EXPECT_FALSE(result.details.contact_rule->penetration_depth_m.has_value());
+  EXPECT_FALSE(result.details.contact_rule->current_penetration_m.has_value());
+  EXPECT_FALSE(result.details.contact_rule->initial_contact_pair_count.has_value());
+  EXPECT_FALSE(result.details.contact_rule->release_evidence_mode.has_value());
 }
 
 TEST(RuntimeCollisionLookaheadSessionTest, ClearResultCannotCertifyARevisionPublishedDuringTheJob) {
@@ -1437,7 +1467,7 @@ TEST(RuntimeCollisionLookaheadSessionTest, ClearResultCannotCertifyARevisionPubl
 
   const auto result = sink.wait();
   EXPECT_EQ(result.status, RuntimeCollisionLookaheadResultStatus::kSupersededRevision);
-  EXPECT_EQ(result.reason, "runtime_lookahead_revision_superseded");
+  EXPECT_EQ(result.reason, ErrorReason::runtime_lookahead_revision_superseded);
 }
 
 TEST(RuntimeCollisionLookaheadSessionTest,
@@ -1465,7 +1495,12 @@ TEST(RuntimeCollisionLookaheadSessionTest,
       },
       accept_test_authority());
   session.arm(7, 9, std::make_shared<const TrajectoryDTO>(trajectory()));
-  ASSERT_TRUE(request_until_started(session, clock, publisher));
+  // A resolved motion bundle differs from its source even with no later publication.
+  auto resolved = std::make_shared<RuntimeCollisionQueryBundle>(*publisher.bundle);
+  resolved->source_publication = publisher.bundle;
+  TestPublisher motion;
+  motion.bundle = std::move(resolved);
+  ASSERT_TRUE(request_until_started(session, clock, motion));
 
   const auto result = sink.wait();
   EXPECT_EQ(result.status, RuntimeCollisionLookaheadResultStatus::kClear);
@@ -1512,7 +1547,7 @@ TEST(RuntimeCollisionLookaheadSessionTest,
   const auto result = sink.wait();
   EXPECT_EQ(result.status,
             RuntimeCollisionLookaheadResultStatus::kSupersededRevision);
-  EXPECT_EQ(result.reason, "runtime_lookahead_revision_superseded");
+  EXPECT_EQ(result.reason, ErrorReason::runtime_lookahead_revision_superseded);
 }
 
 TEST(RuntimeCollisionLookaheadSessionTest,
@@ -1586,6 +1621,77 @@ TEST(RuntimeCollisionLookaheadSessionTest, PreparingReplacementArmDoesNotReplace
   EXPECT_THROW((void)RuntimeCollisionLookaheadSession::prepare_arm(0, 11, curve),
                std::invalid_argument);
   EXPECT_EQ(session.status().execution_id, 8U);
+}
+
+// A motion joined at a blend has no cursor until its first report. The checks
+// requested before it start no cycle, stop nothing and leave the lookahead
+// open: the motion is checked ahead from its first report on.
+TEST(RuntimeCollisionLookaheadSessionTest, AJoinedMotionIsCheckedAheadFromItsFirstReport) {
+  FakeClock clock;
+  clock.set(1'000'000'000);
+  ManualScheduler scheduler;
+  TestPublisher publisher;
+  publisher.bundle = make_bundle(42);
+  ExecutionProgressPublication progress(ExecutionProgressSourceKind::kBackendCommanded,
+                                        ExecutionProgressAuthorityProfile::kCommandedSimulation,
+                                        "isaac", 0);
+  auto engine = std::make_shared<TestLookaheadEngine>("lookahead-joined");
+  ResultSink sink;
+  std::atomic<int> refused{0};
+  std::atomic<int> stops{0};
+  RuntimeCollisionLookaheadSession::Config config;
+  config.workers = 1;
+  RuntimeCollisionLookaheadSession session(
+      config, clock, scheduler, publisher, progress, {engine},
+      [&sink](const RuntimeCollisionLookaheadSession*, RuntimeCollisionLookaheadResult result) {
+        sink.push(std::move(result));
+      },
+      // As the Kernel: only a claim on the motion's own progress stops it.
+      [&](const RuntimeCollisionLookaheadSession*, RuntimeCollisionLookaheadResult& result) {
+        ++refused;
+        if (progress.claim_hazard_authority(result.execution_generation) !=
+            ExecutionProgressHazardClaimResult::kClaimed)
+          return RuntimeCollisionLookaheadAuthorityDisposition::kStale;
+        ++stops;
+        return RuntimeCollisionLookaheadAuthorityDisposition::kAccepted;
+      });
+  const auto curve = std::make_shared<const TrajectoryDTO>(trajectory());
+  ASSERT_TRUE(progress.publish(9, 30'000'000, clock.now(), clock.now()).published);
+  session.arm(7, 9, curve);
+  // The blend: the predecessor's progress is retired, then the motion is armed.
+  progress.invalidate();
+  session.publish_prepared_arm(RuntimeCollisionLookaheadSession::prepare_arm(8, 10, curve));
+
+  const auto gap = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+  while (std::chrono::steady_clock::now() < gap) {
+    session.request(clock.now(), publisher.bundle, {});
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_EQ(session.status().jobs_started_total, 0U);
+  EXPECT_EQ(refused.load(), 0);
+  EXPECT_TRUE(session.status().accepting_clear_permits);
+
+  ASSERT_TRUE(progress.publish(10, 30'000'000, clock.now(), clock.now()).published);
+  const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (session.status().jobs_started_total == 0U && std::chrono::steady_clock::now() < limit) {
+    session.request(clock.now(), publisher.bundle, {});
+    std::this_thread::yield();
+  }
+  const auto result = sink.wait();
+  EXPECT_EQ(result.execution_id, 8U);
+  EXPECT_TRUE(result.selection_computed);
+  EXPECT_GT(engine->check_calls.load(), 0U);
+  EXPECT_EQ(stops.load(), 0);
+
+  // Only the time before the first report is exempt: its own cursor lost
+  // afterwards still stops the motion.
+  progress.invalidate();
+  const auto lost = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (stops.load() == 0 && std::chrono::steady_clock::now() < lost) {
+    session.request(clock.now(), publisher.bundle, {});
+    std::this_thread::yield();
+  }
+  EXPECT_EQ(stops.load(), 1);
 }
 
 TEST(RuntimeCollisionLookaheadSessionTest, RejectsQueryBudgetLongerThanTheCycleBudget) {
@@ -1933,8 +2039,13 @@ TEST(RuntimeCollisionLookaheadSessionTest, DetachClosesIdleSessionAndIsIdempoten
       accept_test_authority());
   session.detach();
   session.detach();
-  EXPECT_THROW(session.arm(7, 9, std::make_shared<const TrajectoryDTO>(trajectory())),
-               std::logic_error);
+  try {
+    session.arm(7, 9, std::make_shared<const TrajectoryDTO>(trajectory()));
+    FAIL() << "arm after detach must throw";
+  } catch (const TypedError& error) {
+    EXPECT_EQ(error.code(), kErrorInvariantViolation);
+    EXPECT_TRUE(HasReason(error.error(), ErrorReason::runtime_collision_lookahead_detached));
+  }
 }
 
 TEST(RuntimeCollisionLookaheadSessionTest,
@@ -2139,7 +2250,7 @@ TEST(RuntimeCollisionLookaheadSessionTest,
 
   const auto result = sink.wait();
   EXPECT_EQ(result.status, RuntimeCollisionLookaheadResultStatus::kCollision);
-  EXPECT_EQ(result.reason, "runtime_lookahead_collision");
+  EXPECT_EQ(result.reason, ErrorReason::runtime_lookahead_collision);
   EXPECT_EQ(result.cycle_duration_ns, 105'000'000);
   EXPECT_TRUE(result.cycle_deadline_exceeded);
   const auto status = session.status();
@@ -2190,7 +2301,7 @@ TEST(RuntimeCollisionLookaheadSessionTest,
   const auto query_overrun = run_case(61'000'000, 1, 50'000'000, 100'000'000);
   EXPECT_EQ(query_overrun.result.status,
             RuntimeCollisionLookaheadResultStatus::kInconclusive);
-  EXPECT_EQ(query_overrun.result.reason, "runtime_lookahead_query_timeout");
+  EXPECT_EQ(query_overrun.result.reason, ErrorReason::runtime_lookahead_query_timeout);
   EXPECT_EQ(query_overrun.status.jobs_inconclusive_total, 1u);
   EXPECT_EQ(query_overrun.status.jobs_query_timeout_total, 1u);
   EXPECT_EQ(query_overrun.status.jobs_cycle_timeout_total, 0u);
@@ -2198,8 +2309,7 @@ TEST(RuntimeCollisionLookaheadSessionTest,
   const auto cycle_overrun = run_case(60'000'000, 2, 75'000'000, 100'000'000);
   EXPECT_EQ(cycle_overrun.result.status,
             RuntimeCollisionLookaheadResultStatus::kInconclusive);
-  EXPECT_EQ(cycle_overrun.result.reason,
-            "runtime_lookahead_deadline_exceeded");
+  EXPECT_EQ(cycle_overrun.result.reason, ErrorReason::runtime_lookahead_deadline_exceeded);
   EXPECT_EQ(cycle_overrun.status.jobs_inconclusive_total, 1u);
   EXPECT_EQ(cycle_overrun.status.jobs_query_timeout_total, 0u);
   EXPECT_EQ(cycle_overrun.status.jobs_cycle_timeout_total, 1u);
@@ -2207,9 +2317,10 @@ TEST(RuntimeCollisionLookaheadSessionTest,
 
 }  // namespace
 TEST(RuntimeCollisionLookaheadSessionTest, EarlyFailureDiagnosticsDoNotInventWorldOrSelection) {
-  for (const auto& reason : {"runtime_lookahead_deadline_exceeded", "progress_cursor_invalid",
-                             "progress_generation_mismatch", "progress_cursor_stale"}) {
-    SCOPED_TRACE(reason);
+  for (const auto reason :
+       {ErrorReason::runtime_lookahead_deadline_exceeded, ErrorReason::progress_cursor_invalid,
+        ErrorReason::progress_generation_mismatch, ErrorReason::progress_cursor_stale}) {
+    SCOPED_TRACE(link::EnumNameErrorReason(reason));
     FakeClock clock;
     clock.set(1'000'000'000);
     ManualScheduler scheduler;
@@ -2218,10 +2329,12 @@ TEST(RuntimeCollisionLookaheadSessionTest, EarlyFailureDiagnosticsDoNotInventWor
     ExecutionProgressPublication progress(ExecutionProgressSourceKind::kBackendCommanded,
                                           ExecutionProgressAuthorityProfile::kCommandedSimulation,
                                           "isaac", 100'000'000);
-    const auto expected_reason = std::string(reason);
-    if (expected_reason != "progress_cursor_invalid") {
-      const auto generation = expected_reason == "progress_generation_mismatch" ? 8U : 9U;
-      const auto received = expected_reason == "progress_cursor_stale" ? 700'000'000 : clock.now();
+    const auto expected_reason = reason;
+    if (expected_reason != ErrorReason::progress_cursor_invalid) {
+      const auto generation =
+          expected_reason == ErrorReason::progress_generation_mismatch ? 8U : 9U;
+      const auto received =
+          expected_reason == ErrorReason::progress_cursor_stale ? 700'000'000 : clock.now();
       ASSERT_TRUE(progress.publish(generation, 30'000'000, received, received).published);
     }
     auto engine = std::make_shared<TestLookaheadEngine>("early-diagnostics");
@@ -2234,8 +2347,9 @@ TEST(RuntimeCollisionLookaheadSessionTest, EarlyFailureDiagnosticsDoNotInventWor
           sink.push(std::move(result));
         }, accept_test_authority());
     session.arm(7, 9, std::make_shared<const TrajectoryDTO>(trajectory()));
-    const auto requested_at = expected_reason == "runtime_lookahead_deadline_exceeded"
-                                  ? clock.now() - config.cycle_budget_ns : clock.now();
+    const auto requested_at = expected_reason == ErrorReason::runtime_lookahead_deadline_exceeded
+                                  ? clock.now() - config.cycle_budget_ns
+                                  : clock.now();
     const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (session.status().jobs_started_total == 0 && std::chrono::steady_clock::now() < limit) {
       session.request(requested_at, publisher.bundle, {});
@@ -2249,22 +2363,19 @@ TEST(RuntimeCollisionLookaheadSessionTest, EarlyFailureDiagnosticsDoNotInventWor
     EXPECT_FALSE(result.validation_completed);
     EXPECT_EQ(result.requested_at_ns, requested_at);
     EXPECT_EQ(result.cycle_deadline_ns, requested_at + config.cycle_budget_ns);
-    EXPECT_FALSE(result.checked_input_details.contains("collision_world_revision_id"));
-    EXPECT_FALSE(result.checked_input_details.contains("lookahead_bundle_present"));
-    if (expected_reason == "runtime_lookahead_deadline_exceeded") {
-      EXPECT_EQ(result.checked_input_details.at("lookahead_deadline_checked_at_ns"),
-                std::to_string(clock.now()));
-      EXPECT_FALSE(result.checked_input_details.contains("lookahead_cursor_valid"));
+    ASSERT_NE(result.details.lookahead, nullptr);
+    const auto& inputs = *result.details.lookahead;
+    EXPECT_FALSE(inputs.collision_world_revision_id.has_value());
+    EXPECT_FALSE(inputs.bundle_present.has_value());
+    if (expected_reason == ErrorReason::runtime_lookahead_deadline_exceeded) {
+      EXPECT_EQ(inputs.deadline_checked_at_ns, clock.now());
+      EXPECT_FALSE(inputs.cursor_valid.has_value());
     } else {
-      EXPECT_EQ(result.checked_input_details.at("lookahead_cursor_valid"),
-                expected_reason == "progress_cursor_invalid" ? "false" : "true");
-      if (expected_reason == "progress_cursor_stale") {
-        EXPECT_EQ(result.checked_input_details.at("lookahead_cursor_received_timestamp_ns"),
-                  "700000000");
-        EXPECT_EQ(result.checked_input_details.at("lookahead_cursor_freshness_checked_at_ns"),
-                  "1000000000");
-        EXPECT_EQ(result.checked_input_details.at("lookahead_cursor_freshness_budget_ns"),
-                  "100000000");
+      EXPECT_EQ(inputs.cursor_valid, expected_reason != ErrorReason::progress_cursor_invalid);
+      if (expected_reason == ErrorReason::progress_cursor_stale) {
+        EXPECT_EQ(inputs.cursor_received_timestamp_ns, 700'000'000);
+        EXPECT_EQ(inputs.cursor_freshness_checked_at_ns, 1'000'000'000);
+        EXPECT_EQ(inputs.cursor_freshness_budget_ns, 100'000'000);
       }
     }
     EXPECT_EQ(engine->check_calls.load(), 0U);
@@ -2295,12 +2406,14 @@ TEST(RuntimeCollisionLookaheadSessionTest, BundleRefusalRetainsOnlyObservedBundl
   session.arm(7, 9, std::make_shared<const TrajectoryDTO>(trajectory()));
   ASSERT_TRUE(request_until_started(session, clock, publisher));
   const auto result = sink.wait();
-  EXPECT_EQ(result.reason, "runtime_lookahead_bundle_invalid");
-  EXPECT_EQ(result.checked_input_details.at("collision_world_revision_id"), "42");
-  EXPECT_EQ(result.checked_input_details.at("collision_world_content_hash"), "world-42");
-  EXPECT_EQ(result.checked_input_details.at("lookahead_world_present"), "true");
-  EXPECT_EQ(result.checked_input_details.at("lookahead_policy_present"), "false");
-  EXPECT_FALSE(result.checked_input_details.contains("lookahead_observed_projection_present"));
+  EXPECT_EQ(result.reason, ErrorReason::runtime_lookahead_bundle_invalid);
+  ASSERT_NE(result.details.lookahead, nullptr);
+  EXPECT_EQ(result.details.lookahead->collision_world_revision_id, 42U);
+  EXPECT_EQ(result.details.lookahead->collision_world_content_hash, "world-42");
+  EXPECT_EQ(result.details.lookahead->world_present, true);
+  EXPECT_EQ(result.details.lookahead->policy_present, false);
+  // CHANGED-BY: error-text slice (OD-516/518): the typed lookahead inputs have no
+  // observed-projection member, so its absence needs no check.
   EXPECT_FALSE(result.selection_computed);
   EXPECT_FALSE(result.validation_completed);
   EXPECT_EQ(engine->check_calls.load(), 0U);
@@ -2381,6 +2494,119 @@ TEST(RuntimeCollisionLookaheadSessionTest,
               std::vector<std::string>{"runtime_collision_lookahead_result_observer_exception"});
   }  // Joins the worker, which survived the throw.
   EXPECT_EQ(authority_calls.load(std::memory_order_relaxed), 1);
+}
+
+// OD-649: the occupancy map is read per pass, never part of the world.
+namespace {
+
+class LookaheadMapSource final : public IOccupancyMapSource {
+ public:
+  [[nodiscard]] OccupancyMapPin Read() const noexcept override {
+    return {revision.load(std::memory_order_acquire), nullptr};
+  }
+  std::atomic<std::uint64_t> revision{1};
+};
+
+RuntimeCollisionQueryBundlePtr make_mapped_bundle(std::uint64_t revision,
+                                                  std::shared_ptr<const IOccupancyMapSource> map) {
+  auto source = make_bundle(revision);
+  auto bundle = std::make_shared<RuntimeCollisionQueryBundle>(*source);
+  auto world = std::make_shared<CollisionWorldSnapshot>(*source->world);
+  world->occupancy_map_source = std::move(map);
+  bundle->world = std::move(world);
+  return bundle;
+}
+
+struct MappedLookahead {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  TestPublisher publisher;
+  std::shared_ptr<LookaheadMapSource> map = std::make_shared<LookaheadMapSource>();
+  ExecutionProgressPublication progress{ExecutionProgressSourceKind::kBackendCommanded,
+                                        ExecutionProgressAuthorityProfile::kCommandedSimulation,
+                                        "isaac", 0};
+  std::shared_ptr<TestLookaheadEngine> engine =
+      std::make_shared<TestLookaheadEngine>("lookahead-map");
+  std::mutex seen_mutex;
+  std::vector<std::optional<std::uint64_t>> seen;
+
+  MappedLookahead() {
+    clock.set(1'000'000'000);
+    publisher.bundle = make_mapped_bundle(10, map);
+    engine->result_for_query = [this](const CollisionQuery& query) -> std::optional<CollisionResult> {
+      std::lock_guard<std::mutex> lock(seen_mutex);
+      seen.push_back(query.occupancy_map ? std::optional<std::uint64_t>(query.occupancy_map->revision)
+                                         : std::nullopt);
+      return std::nullopt;
+    };
+  }
+
+  RuntimeCollisionLookaheadResult run() {
+    if (!progress.publish(9, 0, clock.now(), clock.now()).published) {
+      throw std::runtime_error("progress not published");
+    }
+    ResultSink sink;
+    RuntimeCollisionLookaheadSession::Config config;
+    config.workers = 1;
+    RuntimeCollisionLookaheadSession session(
+        config, clock, scheduler, publisher, progress, {engine},
+        [&sink](const RuntimeCollisionLookaheadSession*, RuntimeCollisionLookaheadResult result) {
+          sink.push(std::move(result));
+        },
+        accept_test_authority());
+    session.arm(7, 9, std::make_shared<const TrajectoryDTO>(trajectory()));
+    if (!request_until_started(session, clock, publisher)) {
+      throw std::runtime_error("lookahead job not started");
+    }
+    return sink.wait();
+  }
+};
+
+}  // namespace
+
+TEST(RuntimeCollisionLookaheadSessionTest, AMapUpdateDuringAPassNeitherSupersedesItNorChangesItsMap) {
+  MappedLookahead lookahead;
+  // The map updates while the pass runs; the world does not.
+  lookahead.engine->on_check = [&lookahead] {
+    lookahead.map->revision.store(2, std::memory_order_release);
+  };
+  const auto result = lookahead.run();
+  EXPECT_EQ(result.status, RuntimeCollisionLookaheadResultStatus::kClear);
+  EXPECT_EQ(result.occupancy_map_revision, std::optional<std::uint64_t>(1U));
+  ASSERT_FALSE(lookahead.seen.empty());
+  for (const auto& revision : lookahead.seen) {
+    EXPECT_EQ(revision, std::optional<std::uint64_t>(1U));
+  }
+}
+
+TEST(RuntimeCollisionLookaheadSessionTest, AWorldReplacementDuringAMappedPassStillSupersedesIt) {
+  MappedLookahead lookahead;
+  std::atomic<bool> replaced{false};
+  lookahead.engine->on_check = [&] {
+    if (!replaced.exchange(true)) {
+      std::lock_guard<std::mutex> lock(lookahead.publisher.mutex);
+      lookahead.publisher.bundle = make_mapped_bundle(11, lookahead.map);
+    }
+  };
+  const auto result = lookahead.run();
+  EXPECT_EQ(result.status, RuntimeCollisionLookaheadResultStatus::kSupersededRevision);
+  EXPECT_EQ(result.reason, ErrorReason::runtime_lookahead_revision_superseded);
+  EXPECT_EQ(result.occupancy_map_revision, std::optional<std::uint64_t>(1U));
+}
+
+TEST(RuntimeCollisionLookaheadSessionTest, ARejectedPassRecordsTheMapRevisionItChecked) {
+  MappedLookahead lookahead;
+  lookahead.map->revision.store(4, std::memory_order_release);
+  lookahead.engine->collision_local_waypoint = 0;
+  const auto result = lookahead.run();
+  EXPECT_EQ(result.status, RuntimeCollisionLookaheadResultStatus::kCollision);
+  EXPECT_EQ(result.occupancy_map_revision, std::optional<std::uint64_t>(4U));
+
+  // A world without a map records none.
+  MappedLookahead plain;
+  plain.publisher.bundle = make_bundle(10);
+  plain.engine->collision_local_waypoint = 0;
+  EXPECT_FALSE(plain.run().occupancy_map_revision.has_value());
 }
 
 }  // namespace manyforge::core

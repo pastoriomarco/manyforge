@@ -2,9 +2,9 @@
 
 #include <algorithm>
 #include <atomic>
-#include <manyforge_core/external_observed_state_provider.hpp>
 #include <manyforge_core/kinematic_state_view_provider.hpp>
 #include <manyforge_core/types/projection_common.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <map>
 #include <memory>
 #include <utility>
@@ -189,44 +189,6 @@ class FakeObservedStateProvider final : public IObservedStateProvider {
   return source;
 }
 
-[[nodiscard]] ExternalObservedStateSourceContractDTO external_contract() {
-  return ExternalObservedStateSourceContractDTO{
-      CellId("cell-a"),
-      RetainedBundleId("bundle-a"),
-      GraphRevision("graph-a"),
-      ProjectionStageGeneration(5U),
-      RuntimeUnitId("local-projection-runtime-a"),
-      RuntimeEpoch("local-projection-epoch-a"),
-      RuntimeUnitId("peer-runtime-a"),
-      {ModelInstanceId("model-a")},
-      ObservedStateQueryContextDTO{ControllableComponentId("robot-a"),
-                                   CommandTargetId("arm"),
-                                   CapabilityId("state.observed.current"),
-                                   ControlDomainId("domain-a"),
-                                   ControlDomainRevision("domain-rev-a"),
-                                   ControlBindingId("binding-a"),
-                                   ControlBindingRevision("binding-rev-a"),
-                                   ControllerTopologyId("topology-a"),
-                                   TopologyRevision("topology-rev-a"),
-                                   ControlRouteId("route-a"),
-                                   {ResourceId("resource-1"), ResourceId("resource-2")},
-                                   {"joint_1", "joint_2"},
-                                   {CoordinateKind::kAngular, CoordinateKind::kLinear},
-                                   ControlInterfaceContractId("control-contract-a"),
-                                   ControlInterfaceRevision("control-contract-rev-a"),
-                                   ActiveControlConfigurationId("active-a"),
-                                   ActiveControlConfigurationGeneration(7U),
-                                   ProviderInstanceId("state-provider-a"),
-                                   ProviderManifestId("state-manifest"),
-                                   ProviderManifestRevision("state-manifest-rev"),
-                                   RuntimeEpoch("runtime-epoch-a"),
-                                   StateAuthorityId("authority-a"),
-                                   StateAuthorityClass::kMeasured,
-                                   200},
-      "local-controller",
-      ObservedStateSourceKind::kControllerState};
-}
-
 TEST(ImmutableKinematicStateViewProviderTest,
      ProducesExactImmutableModelViewWithOneReadPerBinding) {
   const auto source = valid_source();
@@ -235,7 +197,7 @@ TEST(ImmutableKinematicStateViewProviderTest,
 
   const auto result = provider.current_kinematic_state_path(query(), 1000);
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   EXPECT_EQ(source->publication_reads.load(), 1U);
   ASSERT_EQ(result.value().resource_states.size(), 2U);
   ASSERT_EQ(result.value().model_states.size(), 1U);
@@ -273,7 +235,7 @@ TEST(ImmutableKinematicStateViewProviderTest,
       {KinematicObservedStateSourceBinding{key.first, key.second, source}});
   const auto result = provider.current_kinematic_state_path(query(), 100);
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   EXPECT_EQ(source->as_of_reads.load(), 1U);
   EXPECT_EQ(source->publication_reads.load(), 0U);
   EXPECT_DOUBLE_EQ(
@@ -297,30 +259,8 @@ TEST(ImmutableKinematicStateViewProviderTest,
   const auto result = provider.current_kinematic_state_path(query(), 100);
 
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"),
-            "observed_state_unavailable_at_evaluation_time");
-}
-
-TEST(ImmutableKinematicStateViewProviderTest,
-     ExternalTransportAdapterFeedsTheUnchangedPathViewContract) {
-  auto external = std::make_shared<ExternalObservedStateProvider>(external_contract());
-  const auto ingested = external->ingest(ExternalObservedStatePublicationDTO{
-      external->contract_digest(),
-      publication({ResourceId("resource-1"), ResourceId("resource-2")},
-                  {AngularPositionDTO{0.5}, LinearPositionDTO{0.2}}, 100),
-      900});
-  ASSERT_TRUE(ingested.ok()) << ingested.error().message;
-  const ImmutableKinematicStateViewProvider provider({KinematicObservedStateSourceBinding{
-      ControlBindingId("binding-a"), ControlBindingRevision("binding-rev-a"), external}});
-
-  const auto result = provider.current_kinematic_state_path(query(), 1000);
-
-  ASSERT_TRUE(result.ok()) << result.error().message;
-  ASSERT_EQ(result.value().resource_states.size(), 2U);
-  EXPECT_EQ(result.value().resource_states.front().snapshot_received_timestamp_ns, 900);
-  EXPECT_EQ(result.value().resource_states.front().publication_received_timestamp_ns, 900);
-  EXPECT_DOUBLE_EQ(
-      std::get<AngularPositionDTO>(result.value().resource_states.front().position).value_rad, 0.5);
+  EXPECT_TRUE(
+      HasReason(result.error(), ErrorReason::observed_state_unavailable_at_evaluation_time));
 }
 
 TEST(ImmutableKinematicStateViewProviderTest,
@@ -336,7 +276,7 @@ TEST(ImmutableKinematicStateViewProviderTest,
 
   const auto result = provider.current_kinematic_state_path(selected, 1000);
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_EQ(result.value().model_states.size(), 1U);
   const auto& model = result.value().model_states.front();
   ASSERT_EQ(model.coordinate_projection.size(), 2U);
@@ -358,7 +298,7 @@ TEST(ImmutableKinematicStateViewProviderTest, FixedCellPathNeedsNoRuntimeSource)
 
   const auto result = provider.current_kinematic_state_path(fixed, 0);
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   EXPECT_TRUE(result.value().resource_states.empty());
   EXPECT_TRUE(result.value().model_states.empty());
   EXPECT_TRUE(IsExactLowercaseSha256Digest(result.value().view_digest.value()));
@@ -372,9 +312,12 @@ TEST(ImmutableKinematicStateViewProviderTest, RejectsStaleOrForeignPublicationBe
       ControlBindingId("binding-a"), ControlBindingRevision("binding-rev-a"), stale_source}});
   const auto stale = stale_provider.current_kinematic_state_path(query(), 1000);
   ASSERT_FALSE(stale.ok());
-  EXPECT_EQ(stale.error().details.at("reason"), "kinematic_state_publication_mismatch");
-  EXPECT_EQ(stale.error().details.at("mismatch_field"),
-            "publication_invalid:observation_stale");
+  EXPECT_TRUE(HasReason(stale.error(), ErrorReason::kinematic_state_publication_mismatch));
+  EXPECT_EQ(
+      DetailsOf<link::ErrorDetailsInvalidRequestT>(stale.error())->mismatch_field,
+      decltype(link::ErrorDetailsInvalidRequestT::mismatch_field)::value_type::publication_invalid);
+  ASSERT_NE(stale.error().cause, nullptr);
+  EXPECT_TRUE(HasReason(ErrorOf(*stale.error().cause), ErrorReason::observation_stale));
 
   auto foreign_source = valid_source();
   foreign_source->publications.begin()->second.provider_instance_id =
@@ -385,8 +328,10 @@ TEST(ImmutableKinematicStateViewProviderTest, RejectsStaleOrForeignPublicationBe
       ControlBindingId("binding-a"), ControlBindingRevision("binding-rev-a"), foreign_source}});
   const auto foreign = foreign_provider.current_kinematic_state_path(query(), 1000);
   ASSERT_FALSE(foreign.ok());
-  EXPECT_EQ(foreign.error().details.at("reason"), "kinematic_state_publication_mismatch");
-  EXPECT_EQ(foreign.error().details.at("mismatch_field"), "provider_instance_id");
+  EXPECT_TRUE(HasReason(foreign.error(), ErrorReason::kinematic_state_publication_mismatch));
+  EXPECT_EQ(DetailsOf<link::ErrorDetailsInvalidRequestT>(foreign.error())->mismatch_field,
+            decltype(link::ErrorDetailsInvalidRequestT::mismatch_field)::value_type::
+                provider_instance_id);
 }
 
 TEST(ImmutableKinematicStateViewProviderTest, RejectsMissingAndCallerAddedResourceCoverage) {
@@ -452,7 +397,7 @@ TEST(ImmutableKinematicStateViewProviderTest,
 
   const auto accepted = provider.current_kinematic_state_path(selected, 1000);
 
-  ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+  ASSERT_TRUE(accepted.ok()) << accepted.error().code;
   EXPECT_EQ(first->publication_reads.load(), 1U);
   EXPECT_EQ(second->publication_reads.load(), 1U);
 
@@ -491,7 +436,7 @@ TEST(ImmutableKinematicStateViewProviderTest, AdmitsFreshBindingsReceivedFarApar
                                        ControlBindingRevision("binding-rev-b")};
 
   const auto accepted = provider.current_kinematic_state_path(selected, 1000);
-  ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+  ASSERT_TRUE(accepted.ok()) << accepted.error().code;
   ASSERT_EQ(accepted.value().resource_states.size(), 2U);
   EXPECT_EQ(accepted.value().resource_states[0].publication_received_timestamp_ns, 900);
   EXPECT_EQ(accepted.value().resource_states[1].publication_received_timestamp_ns, 810);

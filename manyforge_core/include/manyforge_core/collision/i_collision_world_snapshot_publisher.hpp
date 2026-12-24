@@ -1,13 +1,17 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <manyforge_core/types/collision.hpp>
 #include <manyforge_core/types/collision_world_snapshot.hpp>
+#include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/logical_scene_snapshot.hpp>
 #include <manyforge_core/types/projection_common.hpp>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -50,14 +54,29 @@ struct RuntimeCollisionQueryBundle {
   /// Publication-time proof that world bodies are sorted and unique by body
   /// id, enabling allocation-free lookup per tick.
   bool lookup_order_valid = false;
-  /// Set only on a runtime-query session's own bundle: the latest published
-  /// world paired with the move's admitted operation-local policy. Never set by
-  /// a publisher.
-  bool admitted_operation_policy = false;
+  /// Exact base publication behind a motion-specific policy or refusal.
+  std::shared_ptr<const RuntimeCollisionQueryBundle> source_publication;
+  std::shared_ptr<const ErrorDTO> resolution_error;
 };
 
 using RuntimeCollisionQueryBundlePtr =
     std::shared_ptr<const RuntimeCollisionQueryBundle>;
+
+using RuntimeCollisionPolicyResolver =
+    std::function<RuntimeCollisionQueryBundlePtr(RuntimeCollisionQueryBundlePtr)>;
+
+class RuntimeCollisionPolicySlot final {
+public:
+  [[nodiscard]] RuntimeCollisionQueryBundlePtr load() const noexcept {
+    return current_.load(std::memory_order_acquire);
+  }
+
+private:
+  friend class ICollisionWorldSnapshotPublisher;
+  RuntimeCollisionPolicyResolver resolver_;
+  std::atomic<RuntimeCollisionQueryBundlePtr> current_;
+  bool published_ = false;  // Under the publisher's registration lock.
+};
 
 struct CollisionWorldLeaseInventory {
   ProjectionLeaseBindingDTO projection_binding;
@@ -67,6 +86,7 @@ struct CollisionWorldLeaseInventory {
   std::shared_ptr<const LogicalSceneSnapshotDTO> logical_scene;
   std::int64_t captured_at_ns = 0;
   CollisionWorldPolicySnapshotBundle bundle;
+  std::vector<CollisionPairId> discovered_start_contact_pairs;
 };
 
 struct CollisionWorldLeaseRetentionStats {
@@ -212,6 +232,27 @@ public:
   /// bundle before exposing the new revision to runtime monitors.
   [[nodiscard]] virtual RuntimeCollisionQueryBundlePtr
   published_runtime_collision_query_bundle() const = 0;
+
+  /// Admission only. A session owns its slot; releasing it unregisters the
+  /// immutable selector set. An empty resolver follows the base directly.
+  [[nodiscard]] std::shared_ptr<RuntimeCollisionPolicySlot>
+  register_runtime_collision_policy(RuntimeCollisionQueryBundlePtr initial,
+                                    RuntimeCollisionPolicyResolver resolver) const;
+
+protected:
+  /// NRT writer, after exposing the new base. Never run on a monitor tick.
+  void publish_runtime_collision_policies(RuntimeCollisionQueryBundlePtr base,
+                                          bool check_current = false) const;
+
+private:
+  void prune_runtime_collision_policies_locked() const;
+  mutable std::mutex policy_mutex_;
+  mutable std::atomic<bool> policy_registered_{false};
+  mutable std::vector<std::shared_ptr<RuntimeCollisionPolicySlot>> policy_slots_;
+  // Keep the last release off the monitor even across a session handoff.
+  // One anchor per distinct handle, independent of how many sessions bind it.
+  mutable std::map<const RuntimeCollisionQueryBundle *, RuntimeCollisionQueryBundlePtr>
+      policy_anchors_;
 };
 
 } // namespace manyforge::core

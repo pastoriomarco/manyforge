@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <manyforge_core/types/typed_error.hpp>
+
 #include <latch>
 #include <manyforge_core/io_condition_evaluator.hpp>
 #include <manyforge_core/io_signal_ingress.hpp>
@@ -32,7 +34,7 @@ std::unique_ptr<IoSignalSubsystem> signals(FakeClock& clock, bool same_source = 
                                            std::size_t registrations = 8, std::size_t records = 8) {
   auto created = IoSignalSubsystem::Create(
       {1, {descriptor("a", kA), descriptor("b", same_source ? kA : kB)}},
-      {2, 2, records, registrations, 128, 1024}, clock);
+      {2, 2, records, registrations, 128}, clock);
   if (!created.ok()) return {};
   auto service = std::move(created.value());
   if (!service->InstallSource(kA, kIncarnation, std::nullopt).ok()) return {};
@@ -170,7 +172,7 @@ TEST(IoSignalRuleTest, RequiredSourceLossSurvivesRecoveryAndCannotManufactureTri
   rule.required_sources = {kA, kB};
   const auto registration = service->ArmRule(rule);
   ASSERT_TRUE(registration.ok());
-  const ErrorDTO disconnected{"offline", "source lost", {}};
+  const ErrorDTO disconnected = MakeError("offline");
   ASSERT_TRUE(service->MarkSourceUnavailable(kB, kIncarnation, 1, disconnected).ok());
   ASSERT_TRUE(service->Publish(frame(2, 0, true)).ok());
   ASSERT_TRUE(service->Publish(frame(2, 0, false, kB, "b")).ok());
@@ -245,7 +247,7 @@ TEST(IoSignalRuleTest, SequenceGapLatchesBeforeSameEnvelopeRecoveryAndHistoryOve
   const auto registration = service->ArmRule(request());
   ASSERT_TRUE(registration.ok());
   ASSERT_TRUE(service->Publish(frame(3, 0, true)).ok());
-  ASSERT_TRUE(service->ReportIngressOverflow(kA, kIncarnation, {"overflow", "", {}}).ok());
+  ASSERT_TRUE(service->ReportIngressOverflow(kA, kIncarnation, MakeError("overflow")).ok());
   ASSERT_TRUE(service->Publish(frame(4, 0, false)).ok());
   const auto evidence = service->ReadRuleEvidence(registration.value()).value();
   EXPECT_FALSE(evidence.trip);
@@ -326,7 +328,7 @@ TEST(IoSignalRuleTest, UnsupportedModesInputsUnknownBaselineAndRequiredSourceMis
   const auto missing_baseline = service->ArmRule(bb_request);
   ASSERT_FALSE(missing_baseline.ok());
   EXPECT_EQ(missing_baseline.error().code, kErrorMotionInterruptArmFailed);
-  EXPECT_EQ(missing_baseline.error().details.at("reason"), "io_rule_baseline_unavailable");
+  EXPECT_TRUE(HasReason(missing_baseline.error(), ErrorReason::io_rule_baseline_unavailable));
   const auto accepted = service->ArmRule(request());
   ASSERT_TRUE(accepted.ok());
   EXPECT_EQ(accepted.value().registration_id, 1U);  // refusals consume no registration
@@ -476,7 +478,7 @@ TEST(IoSignalRuleTest,
   synthetic.freshness = {IoFreshnessMode::kProviderValidity, std::nullopt};
   synthetic.liveness = IoSignalLivenessMode::kInProcess;
   auto created = IoSignalSubsystem::Create({2, {synthetic}, {kA}},
-                                           {1, 1, 8, 8, 128, 1024}, clock);
+                                           {1, 1, 8, 8, 128}, clock);
   ASSERT_TRUE(created.ok());
   auto stable = std::move(created.value());
   ASSERT_TRUE(stable->InstallSource(kA, kIncarnation, std::nullopt).ok());
@@ -646,10 +648,10 @@ TEST(IoSignalRuleTest, LargestProductGrammarConditionRetainsEveryAcquiredSourceS
   definition.nodes.emplace_back(std::in_place_type<IoConditionAllDTO>, std::move(children));
   auto checked = CheckIoCondition(std::move(definition),
       {maximum_inputs, maximum_nodes, maximum_nodes - 1U, 8U, 128U, 1024U});
-  ASSERT_TRUE(checked.ok()) << checked.error().message;
+  ASSERT_TRUE(checked.ok()) << ErrorJson(checked.error());
   auto created = IoSignalSubsystem::Create({1U, descriptors},
-      {maximum_inputs, maximum_inputs, 4U, 1U, 128U, 1024U}, clock);
-  ASSERT_TRUE(created.ok()) << created.error().message;
+      {maximum_inputs, maximum_inputs, 4U, 1U, 128U}, clock);
+  ASSERT_TRUE(created.ok()) << ErrorJson(created.error());
   auto service = std::move(created.value());
   for (std::size_t index = 0; index < maximum_inputs; ++index) {
     ASSERT_TRUE(service->InstallSource(sources[index], kIncarnation, std::nullopt).ok());
@@ -659,7 +661,7 @@ TEST(IoSignalRuleTest, LargestProductGrammarConditionRetainsEveryAcquiredSourceS
   const auto token = service->ArmRule({InterruptPolicyId("largest_product_condition"), activation_scope(),
       std::make_shared<const CheckedIoCondition>(std::move(checked.value())),
       MotionInterruptActivationMode::kRequireInactiveAtArm, sources});
-  ASSERT_TRUE(token.ok()) << token.error().message;
+  ASSERT_TRUE(token.ok()) << ErrorJson(token.error());
   for (std::size_t index = 0; index + 1U < maximum_inputs; ++index) {
     ASSERT_TRUE(service->Publish({sources[index], kIncarnation, 2U, clock.now(),
         {{descriptors[index].signal_id, IoSampleValidity::kValid, true, std::nullopt}}}).ok());
@@ -685,6 +687,267 @@ TEST(IoSignalRuleTest, LargestProductGrammarConditionRetainsEveryAcquiredSourceS
   }
   EXPECT_TRUE(evidence.value().source_losses.empty());
   EXPECT_FALSE(evidence.value().evaluation_error);
+}
+
+// OD-515 (A1): a node condition reading `interrupt_state.<rule>` reads the
+// rule's slot, reserved at Apply and written by the Kernel's hand-over.
+const InterruptPolicyId kCurtain("light_curtain");
+
+std::shared_ptr<const CheckedIoCondition> rule_state_condition(const char* expected) {
+  IoConditionDefinitionDTO definition;
+  definition.inputs.push_back({IoConditionRuleStateDTO{kCurtain}, IoConditionValueKind::kString});
+  definition.nodes.push_back(IoConditionCompareDTO{IoConditionComparison::kEqual,
+                                                   IoConditionInputReferenceDTO{0U},
+                                                   IoConditionValueDTO{std::string(expected)}});
+  auto checked = CheckIoCondition(std::move(definition), {1, 1, 1, 1, 128, 128});
+  if (!checked.ok()) return {};
+  return std::make_shared<const CheckedIoCondition>(std::move(checked.value()));
+}
+
+IoRuleArmRequestDTO rule_state_request(const char* expected = "tripped") {
+  return {InterruptPolicyId("node.rule"), operation_scope(), rule_state_condition(expected),
+          MotionInterruptActivationMode::kRequireInactiveAtArm, {}};
+}
+
+Result<void> hand_over(IoSignalSubsystem& service, IoGlobalRuleState state,
+                       std::uint64_t sequence, std::optional<ErrorDTO> reason = std::nullopt) {
+  std::vector<IoRuleStateSlotDTO> states{{1U, state, sequence, std::move(reason)}};
+  return service.UpdateRuleStates(states);
+}
+
+std::unique_ptr<IoSignalSubsystem> rule_state_signals(FakeClock& clock) {
+  auto service = signals(clock);
+  const std::vector<InterruptPolicyId> rules{InterruptPolicyId("door"), kCurtain};
+  if (!service || !service->ReserveRuleStates(rules).ok()) return {};
+  return service;
+}
+
+TEST(IoSignalRuleTest, RuleStateInputReadsTheHandedOverSlotAndTripsOnItsChange) {
+  FakeClock clock;
+  auto service = rule_state_signals(clock);
+  ASSERT_TRUE(service);
+  // Reserved but never handed over: unavailable, as an unpublished key was.
+  const auto early = service->ArmRule(rule_state_request());
+  ASSERT_FALSE(early.ok());
+  EXPECT_EQ(early.error().code, kErrorMotionInterruptArmFailed);
+  EXPECT_TRUE(HasReason(early.error(), ErrorReason::io_rule_baseline_unavailable));
+  ASSERT_TRUE(hand_over(*service, IoGlobalRuleState::kClear, 0U).ok());
+  const auto registration = service->ArmRule(rule_state_request());
+  ASSERT_TRUE(registration.ok()) << ErrorJson(registration.error());
+  ASSERT_TRUE(service->EvaluateRules().ok());
+  EXPECT_FALSE(service->ReadRuleEvidence(registration.value()).value().trip);
+  ASSERT_TRUE(hand_over(*service, IoGlobalRuleState::kTripped, 1U).ok());
+  ASSERT_TRUE(service->EvaluateRules().ok());
+  const auto evidence = service->ReadRuleEvidence(registration.value()).value();
+  ASSERT_TRUE(evidence.trip);
+  EXPECT_TRUE(evidence.source_losses.empty());
+  EXPECT_TRUE(evidence.trip->matched_samples.empty());
+  ASSERT_EQ(evidence.trip->source_cursors.size(), 1U);
+  EXPECT_EQ(evidence.trip->source_cursors.front(),
+            (IoSourceCursorDTO{1U, InterruptSourceId("light_curtain"), 1U}));
+  // A rule the catalog does not hold has no slot: unavailable.
+  auto foreign = rule_state_request();
+  IoConditionDefinitionDTO definition;
+  definition.inputs.push_back(
+      {IoConditionRuleStateDTO{InterruptPolicyId("absent")}, IoConditionValueKind::kString});
+  definition.nodes.push_back(IoConditionCompareDTO{IoConditionComparison::kEqual,
+                                                   IoConditionInputReferenceDTO{0U},
+                                                   IoConditionValueDTO{std::string("clear")}});
+  auto checked = CheckIoCondition(std::move(definition), {1, 1, 1, 1, 128, 128});
+  ASSERT_TRUE(checked.ok());
+  foreign.condition = std::make_shared<const CheckedIoCondition>(std::move(checked.value()));
+  const auto absent = service->ArmRule(foreign);
+  ASSERT_FALSE(absent.ok());
+  EXPECT_TRUE(HasReason(absent.error(), ErrorReason::io_rule_baseline_unavailable));
+}
+
+TEST(IoSignalRuleTest, UnknownRuleStateFailsTheEvaluationWithTheRulesOwnCause) {
+  FakeClock clock;
+  auto service = rule_state_signals(clock);
+  ASSERT_TRUE(service);
+  ASSERT_TRUE(hand_over(*service, IoGlobalRuleState::kClear, 2U).ok());
+  const auto registration = service->ArmRule(rule_state_request());
+  ASSERT_TRUE(registration.ok()) << ErrorJson(registration.error());
+  const ErrorDTO reason =
+      MakeError(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_source_disabled);
+  // An unknown state needs its typed cause; refused before any mutation.
+  EXPECT_FALSE(hand_over(*service, IoGlobalRuleState::kUnknown, 3U).ok());
+  std::vector<IoRuleStateSlotDTO> out_of_table{{2U, IoGlobalRuleState::kClear, 9U, std::nullopt}};
+  EXPECT_FALSE(service->UpdateRuleStates(out_of_table).ok());
+  clock.advance(5);
+  ASSERT_TRUE(hand_over(*service, IoGlobalRuleState::kUnknown, 3U, reason).ok());
+  ASSERT_TRUE(service->EvaluateRules().ok());
+  // An unknown state at arm refuses the arm, as an unpublished key did.
+  const auto unknown_at_arm = service->ArmRule(rule_state_request("clear"));
+  ASSERT_FALSE(unknown_at_arm.ok());
+  EXPECT_TRUE(HasReason(unknown_at_arm.error(), ErrorReason::io_rule_baseline_unavailable));
+  // A later known state does not revive the failed evaluation, nor trip.
+  ASSERT_TRUE(hand_over(*service, IoGlobalRuleState::kTripped, 4U).ok());
+  ASSERT_TRUE(service->EvaluateRules().ok());
+  const auto evidence = service->ReadRuleEvidence(registration.value()).value();
+  EXPECT_FALSE(evidence.trip);
+  EXPECT_FALSE(evidence.evaluation_error);
+  ASSERT_EQ(evidence.source_losses.size(), 1U);
+  const auto& loss = evidence.source_losses.front();
+  EXPECT_EQ(loss.registration, registration.value());
+  EXPECT_EQ(loss.source_id, InterruptSourceId("light_curtain"));
+  EXPECT_EQ(loss.kind, IoRuleSourceFailureKind::kUnavailable);
+  EXPECT_EQ(loss.cursor, (IoSourceCursorDTO{1U, InterruptSourceId("light_curtain"), 3U}));
+  EXPECT_EQ(loss.incarnation, IoSourceIncarnation("1"));
+  EXPECT_EQ(loss.evaluated_at_ns, 5);
+  EXPECT_FALSE(loss.sample);
+  EXPECT_FALSE(loss.blackboard);
+  ASSERT_TRUE(loss.source_loss);
+  EXPECT_EQ(loss.source_loss->error, std::optional(reason));
+  EXPECT_EQ(loss.source_loss->last_accepted_source_sequence, 3U);
+}
+
+TEST(IoSignalRuleTest, StaleRuleStateSequenceIsInertAndTheNewerStateWins) {
+  FakeClock clock;
+  auto service = rule_state_signals(clock);
+  ASSERT_TRUE(service);
+  ASSERT_TRUE(hand_over(*service, IoGlobalRuleState::kClear, 5U).ok());
+  const auto registration = service->ArmRule(rule_state_request());
+  ASSERT_TRUE(registration.ok()) << ErrorJson(registration.error());
+  // A concurrent older hand-over arriving late, and a repeat of the same
+  // sequence, change nothing.
+  ASSERT_TRUE(hand_over(*service, IoGlobalRuleState::kTripped, 4U).ok());
+  ASSERT_TRUE(hand_over(*service, IoGlobalRuleState::kTripped, 5U).ok());
+  ASSERT_TRUE(service->EvaluateRules().ok());
+  EXPECT_FALSE(service->ReadRuleEvidence(registration.value()).value().trip);
+  EXPECT_EQ(service->ReadRuleConditionSnapshot(registration.value()).value().value,
+            std::optional(false));
+  ASSERT_TRUE(hand_over(*service, IoGlobalRuleState::kTripped, 6U).ok());
+  ASSERT_TRUE(service->EvaluateRules().ok());
+  const auto evidence = service->ReadRuleEvidence(registration.value()).value();
+  ASSERT_TRUE(evidence.trip);
+  EXPECT_EQ(evidence.trip->source_cursors.front().record_sequence, 6U);
+}
+
+// A device's anomaly values (`io_anomaly.<component>.<name>`) are read from
+// the device's slot of the catalog, written by the host's hand-over.
+std::shared_ptr<const CheckedIoCondition> anomaly_condition(const char* name,
+                                                           IoConditionValueDTO expected) {
+  IoConditionDefinitionDTO definition;
+  definition.inputs.push_back(
+      {IoConditionIoAnomalyDTO{ControllableComponentId("io"), name}, IoConditionValueKind::kInt64});
+  definition.nodes.push_back(IoConditionCompareDTO{
+      IoConditionComparison::kGreater, IoConditionInputReferenceDTO{0U}, std::move(expected)});
+  auto checked = CheckIoCondition(std::move(definition), {1, 1, 1, 1, 128, 128});
+  if (!checked.ok()) return {};
+  return std::make_shared<const CheckedIoCondition>(std::move(checked.value()));
+}
+
+IoRuleArmRequestDTO anomaly_request(const char* name, IoConditionValueDTO expected) {
+  return {InterruptPolicyId("node.rule"), operation_scope(),
+          anomaly_condition(name, std::move(expected)),
+          MotionInterruptActivationMode::kRequireInactiveAtArm, {}};
+}
+
+Result<void> hand_anomalies(IoSignalSubsystem& service, std::int64_t overwritten,
+                            const char* component = "io") {
+  const std::vector<IoAnomalyRowDTO> rows{{ControllableComponentId(component), overwritten, 0, 0}};
+  return service.UpdateIoAnomalies(rows);
+}
+
+TEST(IoSignalRuleTest, AnomalyCounterInputReadsTheDevicesSlotAndTripsOnItsChange) {
+  FakeClock clock;
+  auto service = signals(clock);
+  ASSERT_TRUE(service);
+  ASSERT_TRUE(anomaly_condition("output_overwritten", IoConditionValueDTO{std::int64_t{0}}));
+  const auto registration =
+      service->ArmRule(anomaly_request("output_overwritten", IoConditionValueDTO{std::int64_t{0}}));
+  ASSERT_TRUE(registration.ok()) << ErrorJson(registration.error());
+  ASSERT_TRUE(service->EvaluateRules().ok());
+  EXPECT_FALSE(service->ReadRuleEvidence(registration.value()).value().trip);
+  // The host's hand-over raises the counter; no engine value is involved.
+  ASSERT_TRUE(hand_anomalies(*service, 1).ok());
+  ASSERT_TRUE(service->EvaluateRules().ok());
+  const auto evidence = service->ReadRuleEvidence(registration.value()).value();
+  ASSERT_TRUE(evidence.trip);
+  EXPECT_TRUE(evidence.source_losses.empty());
+  EXPECT_TRUE(evidence.trip->matched_samples.empty());
+  ASSERT_EQ(evidence.trip->source_cursors.size(), 1U);
+  EXPECT_EQ(evidence.trip->source_cursors.front(),
+            (IoSourceCursorDTO{1U, InterruptSourceId("io_anomaly.io"), 1U}));
+}
+
+TEST(IoSignalRuleTest, AnomalyHandOverIgnoresAnUnknownDeviceAndAnUnchangedRowKeepsItsPosition) {
+  FakeClock clock;
+  auto service = signals(clock);
+  ASSERT_TRUE(service);
+  EXPECT_TRUE(hand_anomalies(*service, 1, "absent").ok());
+  ASSERT_TRUE(hand_anomalies(*service, 2).ok());
+  ASSERT_TRUE(hand_anomalies(*service, 2).ok());
+  const auto registration =
+      service->ArmRule(anomaly_request("output_overwritten", IoConditionValueDTO{std::int64_t{5}}));
+  ASSERT_TRUE(registration.ok()) << ErrorJson(registration.error());
+  ASSERT_TRUE(hand_anomalies(*service, 6).ok());
+  ASSERT_TRUE(service->EvaluateRules().ok());
+  const auto evidence = service->ReadRuleEvidence(registration.value()).value();
+  ASSERT_TRUE(evidence.trip);
+  // The repeat of the same row was no change: the position is the second.
+  EXPECT_EQ(evidence.trip->source_cursors.front().record_sequence, 2U);
+  // A device the catalog does not hold has no slot.
+  auto foreign = anomaly_request("output_overwritten", IoConditionValueDTO{std::int64_t{0}});
+  IoConditionDefinitionDTO definition;
+  definition.inputs.push_back({IoConditionIoAnomalyDTO{ControllableComponentId("absent"),
+                                                       "output_overwritten"},
+                               IoConditionValueKind::kInt64});
+  definition.nodes.push_back(IoConditionCompareDTO{IoConditionComparison::kGreater,
+                                                   IoConditionInputReferenceDTO{0U},
+                                                   IoConditionValueDTO{std::int64_t{0}}});
+  auto checked = CheckIoCondition(std::move(definition), {1, 1, 1, 1, 128, 128});
+  ASSERT_TRUE(checked.ok());
+  foreign.condition = std::make_shared<const CheckedIoCondition>(std::move(checked.value()));
+  EXPECT_FALSE(service->ArmRule(foreign).ok());
+}
+
+// `last_output` is retired: the name is not an anomaly value, with either kind.
+TEST(IoSignalRuleTest, TheRetiredLastOutputNameIsNotAnAnomalyValue) {
+  for (const auto kind : {IoConditionValueKind::kString, IoConditionValueKind::kInt64}) {
+    IoConditionDefinitionDTO definition;
+    definition.inputs.push_back({IoConditionIoAnomalyDTO{ControllableComponentId("io"), "last_output"}, kind});
+    definition.nodes.push_back(IoConditionCompareDTO{IoConditionComparison::kGreater,
+                                                     IoConditionInputReferenceDTO{0U},
+                                                     IoConditionValueDTO{std::int64_t{0}}});
+    EXPECT_FALSE(CheckIoCondition(std::move(definition), {1, 1, 1, 1, 128, 128}).ok());
+  }
+}
+
+// A device with no slot has no consumer: its row is ignored, the others apply.
+TEST(IoSignalRuleTest, AnomalyHandOverIgnoresADeviceWithoutASlot) {
+  FakeClock clock;
+  auto service = signals(clock);
+  ASSERT_TRUE(service);
+  const auto registration =
+      service->ArmRule(anomaly_request("output_overwritten", IoConditionValueDTO{std::int64_t{0}}));
+  ASSERT_TRUE(registration.ok()) << ErrorJson(registration.error());
+  const std::vector<IoAnomalyRowDTO> rows{
+      {ControllableComponentId("absent"), 4, 0, 0},  // No consumer: ignored.
+      {ControllableComponentId("io"), 3, 0, 0}};     // Applied.
+  EXPECT_TRUE(service->UpdateIoAnomalies(rows).ok());
+  ASSERT_TRUE(service->EvaluateRules().ok());
+  EXPECT_TRUE(service->ReadRuleEvidence(registration.value()).value().trip);
+}
+
+TEST(IoSignalRuleTest, RuleStateTableIsReservedOncePerCatalogGeneration) {
+  FakeClock clock;
+  auto service = rule_state_signals(clock);
+  ASSERT_TRUE(service);
+  const std::vector<InterruptPolicyId> same{InterruptPolicyId("door"), kCurtain};
+  EXPECT_TRUE(service->ReserveRuleStates(same).ok());
+  const std::vector<InterruptPolicyId> other{InterruptPolicyId("door")};
+  EXPECT_FALSE(service->ReserveRuleStates(other).ok());
+  const std::vector<InterruptPolicyId> unsorted{kCurtain, InterruptPolicyId("door")};
+  auto fresh = signals(clock);
+  ASSERT_TRUE(fresh);
+  EXPECT_FALSE(fresh->ReserveRuleStates(unsorted).ok());
+  // A rule-state input is a string; any other kind is refused at check.
+  IoConditionDefinitionDTO definition;
+  definition.inputs.push_back({IoConditionRuleStateDTO{kCurtain}, IoConditionValueKind::kBoolean});
+  definition.nodes.push_back(comparison(0));
+  EXPECT_FALSE(CheckIoCondition(std::move(definition), {1, 1, 1, 1, 128, 128}).ok());
 }
 
 }  // namespace

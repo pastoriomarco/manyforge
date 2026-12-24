@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseComponentOverviewProjection } from './parsers/headless';
+import { parseComponentOverviewProjection, parseInitialSceneFailure } from './parsers/headless';
 import {
   parseHistorianEvent,
   parseProgramFlightRecorder,
@@ -23,6 +23,10 @@ const parsers: Record<string, (value: unknown) => unknown> = {
   'component-overview': (value) => parseComponentOverviewProjection(
     value,
     'headlessState.component_overview',
+  ),
+  'initial-scene-failure': (value) => parseInitialSceneFailure(
+    value,
+    'runtime.initial_scene_failure',
   ),
   'program-cycle': parseProgramCycleStatus,
   // OD-455: History events of a Program's instant-node counts and flight recorder.

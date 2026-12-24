@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 from typing import Annotated, Any, Callable, Literal, Protocol
 import hashlib
 import json
@@ -32,15 +33,28 @@ from .activity_history import (
     STOP_ROUTE_COMMANDS,
     bind_request_caller,
     caller,
+    client_address_text,
+    request_caller,
+    typed_members,
     unbind_request_caller,
 )
-from .client import TRANSPORT_HEADER
-from .component_model import RunReadinessRequest
+from .client import CLIENT_ADDRESS_HEADER, TRANSPORT_HEADER
+from .component_model import RunReadinessRequest, rendered_readiness
+from .edge_rejections import (
+    EdgeRefusal,
+    EdgeRejectionWindows,
+    record_windows,
+    invalid_request_rejection,
+    refusal_rejection,
+)
+from .error_codes import ERROR_TEXT
 from .error_http_status import DEFAULT_HTTP_STATUS, HTTP_STATUS
+from .error_render import error_members, typed_error
 from .execution import ExecutionCommandClient, ExecutionEventPump
 from .manager_status_stream import ManagerStatusChanges, ManagerStatusFollower
 from .control_dispatch import HeadlessExecutionControlDispatch
 from .identity import (
+    HISTORY_EVENT_ID_PATTERN,
     RequestKeyInvalid,
     RequestKeyRequired,
     StartIdentityMismatch,
@@ -50,6 +64,7 @@ from .identity import (
 from .control_protocol import (
     CONTROL_RECEIVED_MONOTONIC_NS_HEADER,
     ControlProtocolError,
+    ExecutionCommandEnvelopeDTO,
     ExecutionCommandRequestDTO,
     is_stop_command,
 )
@@ -59,11 +74,20 @@ from .control_state import (
     HeadlessControlStateSource,
     build_control_projection,
 )
+from .connection_admission import (
+    HeadlessConnectionAdmission,
+    admitted_connection,
+    headless_connection_capacity,
+)
 from .execution_control import (
+    CommandFormer,
     ExecutionControlBusyError,
     ExecutionControlClient,
     ExecutionControlIngress,
+    ExecutionStopRunner,
 )
+from .urgent_link import open_urgent_link
+from .versions import software_version, versions
 from .manager import ManagerCommandClient
 from .request_validation import request_validation_detail
 from .scene_change_history import (
@@ -74,25 +98,29 @@ from .scene_change_history import (
 from .history_query import (
     HistorianCaptureRequest,
     HistorianQueryRequest,
+    HistorianReadQuery,
     HistorianDiscoveryRequest,
     HistorianDebugRequest,
 )
 from .models import (
     AcknowledgeAlarmRequest,
-    ApplyOutcomeRequest,
     ProgramNodeAttemptBatchRequest,
     ProgramResetOutcomeRequest,
+    CommandOutcomeRequest,
+    RequestRejectionsRequest,
     ComponentActionRequest,
     ComponentGroupActionRequest,
     RecoveryPreflightConfirmation,
     RecoveryGroupRequest,
     SetOutputRequest,
+    SignalRecordingMarkRequest,
     AcknowledgeAllAlarmsRequest,
     ActivationPreparationRequest,
     ProgramReferenceValidationRequest,
     ComponentFrameLookupRequest,
     FullStopIntentRequest,
     RequestContext,
+    FramePoseReadRequest,
     IoSignalReadRequest,
     ManagerApplyRequest,
     ManagerApplyAcknowledgementRequest,
@@ -137,6 +165,7 @@ from .native import (
     MAX_PROGRAM_MODEL_ATTEMPT_BYTES,
     NativeHeadlessCore,
     ViewerModelAsset,
+    program_run_details,
     strict_json_object,
 )
 from .service import HeadlessService, TrustedAttribution, warm_builtin_node_environment
@@ -169,6 +198,7 @@ _MAXIMUM_SAFE_INTEGER = 9_007_199_254_740_991
 _MAXIMUM_SIGNED_64 = 9_223_372_036_854_775_807
 _MAXIMUM_ALARM_PAGE = 128
 _MAXIMUM_HISTORY_PAGE = 32
+ERROR_CATALOG_SCHEMA = "manyforge.error_catalog.v1"
 _OBSERVATION_CREDIT_SCHEMA = "manyforge.execution_observation_credit.v2"
 SOURCE_MODEL_REFERENCE_NOTE = (
     "The applied cell's source-local model facts, schema "
@@ -242,8 +272,11 @@ class RequestBodyLimitMiddleware:
         error_code: str = "headless_request_body_oversized",
         error_message: str = "request body exceeds the configured byte bound",
         recognized_stop_paths: frozenset[str] = frozenset(),
+        on_rejected: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.app = app
+        # Counts a refused body (on the event loop).
+        self.on_rejected = on_rejected
         self.maximum_bytes = maximum_bytes
         self.path_maximum_bytes = path_maximum_bytes or {}
         self.error_code = error_code
@@ -343,6 +376,8 @@ class RequestBodyLimitMiddleware:
         await self.app(scope, replay_receive, send)
 
     async def _reject(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if self.on_rejected is not None:
+            self.on_rejected({"code": self.error_code, "producer": "headless_api"})
         response = JSONResponse(
             status_code=413,
             content={
@@ -409,7 +444,7 @@ def _trusted_attribution(
             "trusted_authentication_adapter_invalid",
             "trusted authentication adapter returned incomplete attribution",
         )
-    return TrustedAttribution(principal.principal_id, principal.assurance)
+    return TrustedAttribution(principal.principal_id)
 
 
 def create_app(
@@ -438,6 +473,10 @@ def create_app(
         # Headless's gateway core: its owner commands, HTTP attribution.
         import manyforge_headless_py
 
+        # The process's one urgent-control link (OD-541): every Stop, the
+        # speed override and the disk Halt go on it, through the gateways
+        # that share it.
+        urgent_link = open_urgent_link(manyforge_headless_py)
         # Two gateways for base's two connect limits: the Manager client's
         # and the execution client's.
         manager = ManagerCommandClient(
@@ -454,12 +493,14 @@ def create_app(
                 str(config.manager_run_root),
                 attribution="http",
                 connect_limit_s=config.execution_timeout_seconds,
+                urgent=urgent_link,
             ),
             observation_run_root=config.execution_run_root,
         )
         if config.program_runner_socket_root is not None:
             program_runner_client = ProgramRunnerClient(
                 config.program_runner_socket_root,
+                application_start_id=config.application_start_id,
                 timeout_seconds=config.program_runner_timeout_seconds,
             )
         activation_preparer = None
@@ -502,8 +543,9 @@ def create_app(
         scene_change_recorder = ManagerSceneChangeRecorder(
             core,
             last_recorded=last_recorded_scene_change(
-                lambda: service.history_export(HistorianQueryRequest(
-                    event_types=[SCENE_CHANGE_EVENT_TYPE], limit=32
+                lambda before: service.history_export(HistorianQueryRequest(
+                    event_types=[SCENE_CHANGE_EVENT_TYPE], limit=32,
+                    before_sequence=before,
                 ))
             ),
         )
@@ -512,19 +554,22 @@ def create_app(
             config.manager_run_root,
             silence_seconds=config.freshness_milliseconds / 1_000.0,
             on_control_change=manager_control_changed,
+            on_history_change=lambda: control_state_source.notify_history(),
             on_viewer_change=manager_status_changes.notify,
             on_disconnect=service.manager_status_disconnected,
-            on_scene_changes=scene_change_recorder.observe,
+            on_scene_change=scene_change_recorder.observe,
         )
         viewer_pose_sources = core.viewer_pose_sources
         event_pump = ExecutionEventPump(
             core,
             # The core's one event follower of this process.
-            manyforge_headless_py.ExecutionEvents(str(config.execution_run_root)),
+            manyforge_headless_py.ExecutionEvents(
+                str(config.execution_run_root), config.application_start_id
+            ),
             application_start_id=config.application_start_id,
             poll_seconds=config.execution_event_poll_milliseconds / 1_000.0,
-            # Motion-trace exports after a failure, on the capture's worker.
-            motion_trace_source=execution,
+            set_history_room_subscription=core.set_operation_room_subscription,
+            action_callers=service.component_action_callers,
         )
         # Its own thread, reading the owner's published projection without the
         # core lock: neither event-pump work nor any core call can delay the
@@ -539,19 +584,22 @@ def create_app(
         )
         if config.disk_free_floor_bytes is not None:
             assert config.disk_free_margin_bytes is not None
-            # OD-215: its own thread. The Halt goes on the Kernel's Stop
-            # socket with the internal transport, as the Manager's Halt for a
-            # late execution host; the journal's level comes from the pump.
+            # OD-215: its own thread, Headless's one disk-Halt slot. The Halt
+            # goes on the urgent link with the internal transport, as the
+            # Manager's Halt for a late execution host; the journal's level
+            # comes from the pump.
             disk_halt = ExecutionCommandClient(
                 manyforge_headless_py.Gateway(
                     str(config.execution_run_root),
                     None,
                     attribution="internal",
                     connect_limit_s=min(config.execution_timeout_seconds, 1.0),
+                    urgent=urgent_link,
                 )
             )
             pump = event_pump
             disk_admission = service.admission
+            disk_commands = service.command_history
             disk_check = DiskRecordsCheck(
                 folders=(
                     RecordFolder(OPERATION_JOURNAL, config.execution_run_root.parent),
@@ -571,19 +619,28 @@ def create_app(
                     trusted_principal_id=None,
                 ),
                 observe_condition=core.observe_disk_records_condition,
+                record_halt_failure=lambda outcome, error: disk_commands.finished(
+                    "halt", outcome, error, None, {"source_label": DISK_HALT_SOURCE_LABEL}
+                ),
             )
     assert service is not None
     # One ``A`` check and one Headless key minter, shared with the service.
     admission = service.admission
     execution_controls = ExecutionControlClient(
+        stop=None,
         thread_name_prefix="manyforge_headless_control",
     )
+    # The listener's one connection admission (OD-541 (2)) and the Stop
+    # workers it sizes (one per admitted connection), both at serve start.
+    connection_admission = HeadlessConnectionAdmission()
+    stop_workers = ExecutionStopRunner(thread_name_prefix="manyforge_headless_control")
     control_dispatch = HeadlessExecutionControlDispatch(service, admission)
     control_ingress = ExecutionControlIngress(
-        projection=control_dispatch.control_revision,
+        projection=control_dispatch.control_cycle,
         dispatch=control_dispatch,
         application_start_id=admission.application_start_id,
         lanes=execution_controls,
+        stops=stop_workers,
     )
     program_status = getattr(
         getattr(service, "program_runner", None),
@@ -596,6 +653,7 @@ def create_app(
         service,
         control_ingress,
         program_status=program_status,
+        history_watermark=service.core.history_watermark if owns_core else None,
         incident_recorder=getattr(service, "record_client_incident", None),
         # The owned native core raises the ordinary Program-failure alarm from
         # the accepted Run; an injected service keeps the demand-only reader.
@@ -620,31 +678,41 @@ def create_app(
         service.kernel_attention_source = alarm_attention.kernel_held_attention
         alarm_attention.set_kernel_held_observer(control_state_source.notify_cold)
     if event_pump is not None:
-        event_pump.set_change_observer(control_state_source.notify_cold)
+        def execution_changed() -> None:
+            service.execution_status_changed(disconnected=event_pump.last_error is not None)
+            control_state_source.notify_cold()
+
+        event_pump.set_change_observer(execution_changed)
         event_pump.set_settled_observer(control_state_source.notify_motion_settled)
         event_pump.set_progress_observer(control_state_source.notify_operation_progress)
         event_pump.set_global_rules_observer(control_state_source.notify_global_rules)
-    async def control_call(callback, *, stop: bool = False):
-        try:
-            lane = execution_controls.stop if stop else execution_controls.ordinary
-            return await lane(callback)
-        except ExecutionControlBusyError as error:
-            raise HeadlessApiError(
-                "execution_control_ingress_busy",
-                str(error),
-                details={
-                    "lane": error.lane.value,
-                    "maximum_admitted": error.maximum_admitted,
-                },
-            ) from error
+    def ingress_busy(error: ExecutionControlBusyError) -> HeadlessApiError:
+        return HeadlessApiError(
+            "execution_control_ingress_busy",
+            str(error),
+            details={
+                "lane": error.lane.value,
+                "maximum_admitted": error.maximum_admitted,
+            },
+        )
 
-    async def json_control_call(callback, *, stop: bool = False) -> JSONResponse:
+    async def control_call(callback, *, stop_on: Request | None = None):
+        """``stop_on``: the request of a Stop, run on the Stop workers with its
+        connection's slot; otherwise the ordinary lane."""
+
+        if stop_on is not None:
+            return await stop_workers.run(
+                callback, connection=admitted_connection(stop_on.scope)
+            )
+        try:
+            return await execution_controls.ordinary(callback)
+        except ExecutionControlBusyError as error:
+            raise ingress_busy(error) from error
+
+    async def json_control_call(callback) -> JSONResponse:
         """Run and encode one JSON-native result inside its bounded lane."""
 
-        return await control_call(
-            lambda: JSONResponse(content=callback()),
-            stop=stop,
-        )
+        return await control_call(lambda: JSONResponse(content=callback()))
 
     def start_identity(value: str | None) -> None:
         """The one ``A`` check of a request naming a start-minted value."""
@@ -652,7 +720,7 @@ def create_app(
         try:
             admission.start_identity(value)
         except StartIdentityMismatch as mismatch:
-            raise HeadlessApiError(
+            raise EdgeRefusal(
                 mismatch.code,
                 "the request names a value of another application start",
             ) from mismatch
@@ -689,12 +757,12 @@ def create_app(
         try:
             return admission.http_key(raw, stop=False)
         except RequestKeyRequired as error:
-            raise HeadlessApiError(
+            raise EdgeRefusal(
                 "request_key_required",
                 "an effectful request must carry its request_key",
             ) from error
         except RequestKeyInvalid as error:
-            raise HeadlessApiError(
+            raise EdgeRefusal(
                 "request_key_invalid",
                 "request_key must be exactly 32 hex characters",
             ) from error
@@ -766,29 +834,42 @@ def create_app(
         )
 
     async def submit_rest_command(
-        command: ExecutionCommandRequestDTO,
+        command: ExecutionCommandRequestDTO | CommandFormer,
         transport_request: Request,
         received_monotonic_ns: int | None = None,
+        *,
+        recorded: Callable[[], ExecutionCommandRequestDTO] | None = None,
     ):
         """Submit one REST command; its History row once it is answered
-        (``record_activity`` never waits)."""
+        (``record_activity`` never waits). A named route's ordinary command
+        is a former (decision 129) and ``recorded`` names its History
+        request."""
 
+        formed = not isinstance(command, ExecutionCommandRequestDTO)
         attribution = _trusted_attribution(transport_request, trusted_principal_adapter)
         try:
             submission = await control_ingress.submit(
                 command,
                 transport_kind="rest",
                 trusted_principal_id=attribution.principal_id,
-                assurance=attribution.assurance,
                 received_monotonic_ns=received_monotonic_ns,
+                connection=admitted_connection(transport_request.scope),
             )
         except Exception as error:
-            service.command_history.control_command(
-                command, error=error, principal_id=attribution.principal_id
+            refusal = (
+                ingress_busy(error)
+                if formed and isinstance(error, ExecutionControlBusyError) else error
             )
+            service.command_history.control_command(
+                recorded() if recorded else command,
+                error=refusal,
+                principal_id=attribution.principal_id,
+            )
+            if refusal is not error:
+                raise refusal from error
             raise
         service.command_history.control_command(
-            command,
+            recorded() if recorded else command,
             receipt=submission.receipt,
             result=submission.result,
             principal_id=attribution.principal_id,
@@ -809,35 +890,60 @@ def create_app(
         the owner was called) as an ``ok: false`` reply instead of raising.
         """
 
+        envelope = {
+            "schema_version": "manyforge.execution_command.v2",
+            "command_kind": command_kind,
+            "source_label": request_context.source_label,
+            "control_session_number": None,
+            "client_sequence": None,
+        }
+
+        def request_with(freshness: Any) -> ExecutionCommandRequestDTO:
+            # The payload keeps the client's key and ``A``: the dispatch
+            # checks ``A`` and forms the key once, for every session-less
+            # command.
+            return ExecutionCommandRequestDTO.model_validate(
+                {
+                    "command_envelope": {
+                        **envelope,
+                        "freshness": freshness.model_dump(mode="json"),
+                        "expected_execution_control_revision": (
+                            freshness.execution_control_revision
+                        ),
+                    },
+                    "payload": dict(payload),
+                }
+            )
+
         if is_stop_command(command_kind):
-            # Stop must reach its reserved lane without first waiting on an
-            # owner projection. Its freshness is never validated; these
-            # envelope fields grant no authority.
-            control_revision = 1
+            # Stop must reach its reserved lane without waiting on an owner
+            # projection. Its freshness is never validated; these envelope
+            # fields grant no authority.
+            submission = await submit_rest_command(
+                request_with(control_ingress.freshness_for(1)), transport_request
+            )
         else:
-            # This synchronous Program Runner read can itself make a REST
-            # request. Keep it off the ASGI event loop and within the existing
-            # bounded ordinary-control lane. Recognized Stop retains its
-            # projection-free reserved path above.
-            control_revision = await control_call(control_dispatch.control_revision)
-        freshness = control_ingress.freshness_for(control_revision)
-        # The payload keeps the client's key and ``A``: the dispatch checks
-        # ``A`` and forms the key once, for every session-less command.
-        command = ExecutionCommandRequestDTO.model_validate(
-            {
-                "command_envelope": {
-                    "schema_version": "manyforge.execution_command.v2",
-                    "command_kind": command_kind,
-                    "source_label": request_context.source_label,
-                    "control_session_number": None,
-                    "client_sequence": None,
-                    "freshness": freshness.model_dump(mode="json"),
-                    "expected_execution_control_revision": control_revision,
-                },
-                "payload": dict(payload),
-            }
-        )
-        submission = await submit_rest_command(command, transport_request)
+            # Formed in its lane job from the command's one Program status
+            # read and the one freshness context issued from it (W5, decision
+            # 129).
+            requests: list[ExecutionCommandRequestDTO] = []
+
+            def form(freshness: Any) -> ExecutionCommandRequestDTO:
+                requests.append(request_with(freshness))
+                return requests[0]
+
+            def recorded() -> ExecutionCommandRequestDTO:
+                # Before it was formed (its read failed), History gets a
+                # stand-in without a freshness stamp: History reads only the
+                # kind, source label, session, sequence and payload.
+                return requests[0] if requests else ExecutionCommandRequestDTO.model_construct(
+                    command_envelope=ExecutionCommandEnvelopeDTO.model_construct(**envelope),
+                    payload=dict(payload),
+                )
+
+            submission = await submit_rest_command(
+                form, transport_request, recorded=recorded
+            )
         control_state_source.notify_control()
         if submission.receipt.disposition == "rejected" and not (
             isinstance(submission.result, dict) and submission.result.get("ok") is False
@@ -854,8 +960,35 @@ def create_app(
             )
         return {} if submission.result is None else shown(dict(submission.result))
 
+    # The requests refused before any owner, counted per client in one-minute
+    # windows while the application runs (event loop only).
+    edge_windows: EdgeRejectionWindows | None = None
+
+    def edge_rejected(source: str | None, rejection: Any) -> None:
+        if edge_windows is not None:
+            edge_windows.rejected(source, rejection)
+
+    def request_rejected(rejection: dict[str, Any]) -> None:
+        """One rejection of the request being served."""
+
+        edge_rejected(request_caller().get("client_address"), rejection)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        nonlocal edge_windows
+        # OD-541 (2), C16: the connection limit from the descriptor budget
+        # once every standing descriptor is open (the listener opens after
+        # this); none left refuses the start.
+        # W2-STOP-3: the urgent link's send capacity is not checked against
+        # (limit + 2) largest urgent frames (C17); see the lane report.
+        connection_admission.configure(headless_connection_capacity())
+        stop_workers.configure(connection_admission.limit)
+        edge_windows = EdgeRejectionWindows(
+            connection_admission.limit, partial(record_windows, service.core)
+        )
+        connection_admission.refused_observer = lambda address, rejection: edge_rejected(
+            client_address_text(address), rejection
+        )
         if manager_status_follower is not None:
             manager_status_follower.start()
         if event_pump is not None:
@@ -872,6 +1005,10 @@ def create_app(
             yield
         finally:
             try:
+                # The open window's counts, while History still takes them.
+                connection_admission.refused_observer = None
+                edge_windows.close()
+                edge_windows = None
                 # Stop following Applies before their owners' clients close.
                 service.close()
                 await control_state_source.close()
@@ -898,12 +1035,15 @@ def create_app(
             finally:
                 control_ingress.close()
                 execution_controls.close()
+                stop_workers.close()
 
     app = FastAPI(
         title="ManyForge Headless Runtime API",
-        version="0.4.2",
+        version=software_version(),
         lifespan=lifespan,
     )
+    # The listener admits connections through it (cli.py, admitted_protocols).
+    app.state.connection_admission = connection_admission
     maximum_body = (
         config.maximum_request_body_bytes if config is not None else 1024 * 1024
     )
@@ -922,6 +1062,7 @@ def create_app(
             "/api/program/model-attempts": MAX_PROGRAM_MODEL_ATTEMPT_BYTES,
         },
         recognized_stop_paths=_EXECUTION_STOP_ROUTES,
+        on_rejected=request_rejected,
     )
 
     @app.middleware("http")
@@ -929,11 +1070,14 @@ def create_app(
         raw_id = request.headers.get("x-request-id", "")
         request_id = _REQUEST_ID_PATTERN.sub("", raw_id)[:64]
         request.state.request_id = request_id or uuid.uuid4().hex[:16]
-        # The caller History records built while serving it name; the
-        # Composer MCP adapter marks its in-process requests.
+        # The caller History records and owner commands built while serving
+        # it name; the Composer MCP adapter marks its in-process requests,
+        # and Composer forwards the client's address (else the peer is it).
         token = bind_request_caller(
             request.state.request_id,
             "mcp" if request.headers.get(TRANSPORT_HEADER) == "mcp" else "http",
+            request.headers.get(CLIENT_ADDRESS_HEADER)
+            or (request.client.host if request.client else None),
         )
         try:
             response = await call_next(request)
@@ -947,18 +1091,17 @@ def create_app(
         request: Request,
         error: HeadlessApiError,
     ) -> JSONResponse:
-        return JSONResponse(
-            status_code=_error_status(error.code),
-            content={
-                "detail": {
-                    "code": error.code,
-                    "details": error.details,
-                    "message": str(error),
-                    "producer": error.producer,
-                    "request_id": getattr(request.state, "request_id", None),
-                }
-            },
-        )
+        # The typed error as carriers pass it (code, reason, details,
+        # producer, cause, external text, reference; OD-547) and the text
+        # REST keeps (C19).
+        if isinstance(error, EdgeRefusal) and error.reference is None:
+            request_rejected(refusal_rejection(error))
+        detail = {
+            **error_members(typed_error(error)),
+            "message": str(error),
+            "request_id": getattr(request.state, "request_id", None),
+        }
+        return JSONResponse(status_code=_error_status(error.code), content={"detail": detail})
 
     @app.exception_handler(Exception)
     async def internal_error_handler(
@@ -1028,7 +1171,7 @@ def create_app(
                         source_label=source_label,
                         attribution=attribution,
                     ),
-                    stop=True,
+                    stop_on=request,
                 )
             )
         except HeadlessApiError as execution_error:
@@ -1036,15 +1179,12 @@ def create_app(
                 request,
                 execution_error,
             )
-            # A refused Stop's row, once its answer is formed.
+            # A refused Stop's row, once its answer is formed: its typed
+            # error whole (OD-547 (1)).
             service.command_history.finished(
                 STOP_ROUTE_COMMANDS[recognized_route],
                 "refused",
-                {
-                    "code": execution_error.code,
-                    "message": str(execution_error),
-                    "details": execution_error.details,
-                },
+                typed_members(execution_error),
                 {"recognized_route": recognized_route, "reason": reason},
                 caller(
                     request_key=request_key,
@@ -1069,16 +1209,15 @@ def create_app(
         )
         if request.method == "POST" and recognized_route is not None:
             return await recognized_malformed_stop(request, recognized_route)
-        return JSONResponse(
-            status_code=422,
-            content={
-                "detail": request_validation_detail(
-                    error.errors(),
-                    producer="headless_api",
-                    request_id=getattr(request.state, "request_id", None),
-                )
-            },
+        detail = request_validation_detail(
+            error.errors(),
+            producer="headless_api",
+            request_id=getattr(request.state, "request_id", None),
         )
+        request_rejected(invalid_request_rejection(
+            detail["code"], detail["producer"], detail["message"]
+        ))
+        return JSONResponse(status_code=422, content={"detail": detail})
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -1131,6 +1270,41 @@ def create_app(
     def cell_latch() -> dict[str, Any]:
         return service.cell_latch()
 
+    @app.get("/api/execution/global-rules")
+    def global_rules() -> dict[str, Any]:
+        """Every global interrupt rule's state: the control shell's
+        `global_rules` (null until the rule catalogue is known)."""
+        return {
+            "schema_version": "manyforge.global_rules.v1",
+            "global_rules": control_state_source.pump_fact("global_rules"),
+        }
+
+    @app.get("/api/execution/operation-progress")
+    def operation_progress() -> dict[str, Any]:
+        """The executing manual operations' progress: the control shell's
+        `operation_progress` (latest only; empty when none executes)."""
+        return {
+            "schema_version": "manyforge.operation_progress.v1",
+            "operation_progress": control_state_source.pump_fact("operation_progress"),
+        }
+
+    @app.get("/api/versions")
+    def running_versions() -> dict[str, Any]:
+        """The running software version and the image's build facts."""
+        return versions()
+
+    @app.get("/api/error-catalog")
+    def error_catalog() -> dict[str, Any]:
+        """Every catalog text (code, reason or event token) with its compact
+        and full text: what Composer renders, for any other client."""
+        return {
+            "schema_version": ERROR_CATALOG_SCHEMA,
+            "rows": [
+                {"code": code, "compact": compact, "full": full}
+                for code, (compact, full) in sorted(ERROR_TEXT.items())
+            ],
+        }
+
     @app.get("/api/io")
     def io_signals() -> list[Any]:
         """Every SignalSample."""
@@ -1148,7 +1322,7 @@ def create_app(
     def program_readiness() -> dict[str, Any]:
         """RunReadiness: can_execute, can_resume, blocked_reasons; the
         Manager's, from its own inputs (S1.10, M3)."""
-        return service.manager.run_start_read("run_readiness")
+        return rendered_readiness(service.manager.run_start_read("run_readiness"))
 
     @app.post("/api/program/readiness")
     def program_runner_readiness(body: RunReadinessRequest) -> dict[str, Any]:
@@ -1217,6 +1391,10 @@ def create_app(
     def source_model_context() -> dict[str, Any]:
         return service.source_model_context()
 
+    @app.get("/api/site-settings")
+    def site_settings() -> dict[str, Any]:
+        return service.site_settings()
+
     @app.get("/api/program/applied")
     def program_applied() -> dict[str, Any]:
         return service.program_applied()
@@ -1275,6 +1453,19 @@ def create_app(
         request = admitted(request)
         return await json_control_call(lambda: service.program_scene_prepare(request))
 
+    @app.get("/api/program/runs/{program_run_id}/node-attempts/{node_attempt_id}/inputs")
+    def node_attempt_inputs(
+        program_run_id: Annotated[int, Path(ge=1, le=_MAXIMUM_SAFE_INTEGER)],
+        node_attempt_id: Annotated[int, Path(ge=1, le=_MAXIMUM_SAFE_INTEGER)],
+        application_start_id: Annotated[
+            str | None,
+            Query(min_length=16, max_length=16, pattern=r"^[0-9a-f]*[1-9a-f][0-9a-f]*$"),
+        ] = None,
+    ) -> dict[str, Any]:
+        return service.node_attempt_inputs(
+            program_run_id, node_attempt_id, application_start_id or admission.application_start_id
+        )
+
     @app.get("/api/program/runs/{program_run_id}")
     def program_run_read(
         program_run_id: Annotated[int, Path(ge=1, le=_MAXIMUM_SAFE_INTEGER)],
@@ -1282,7 +1473,9 @@ def create_app(
     ) -> dict[str, Any]:
         read_start_identity(
             application_start_id,
-            HeadlessApiError("program_run_not_found", "Program run is not known"),
+            HeadlessApiError(
+                "program_run_not_found", "Program run is not known", details=program_run_details(),
+            ),
         )
         return shown(service.program_run_read(program_run_id))
 
@@ -1299,6 +1492,9 @@ def create_app(
                 _PROGRAM_STOP_ROUTES["/api/program/runs/{program_run_id}/motion-stop"],
                 body.source_label,
             )
+        # The gateway takes the Stop on the urgent link and answers with the
+        # full ProgramSelectionAccepted read from the ordinary lane (OD-541
+        # amendment (a)).
         return await rest_execution_command(
             command_kind="program_motion_stop",
             payload=command_payload(body),
@@ -1443,6 +1639,7 @@ def create_app(
             control_state_source,
             control_ingress,
             command_history=service.command_history,
+            rejected=edge_rejected,
         )
 
     @app.get("/api/control/diagnostics")
@@ -1468,7 +1665,9 @@ def create_app(
     ) -> dict[str, Any]:
         read_start_identity(
             application_start_id,
-            HeadlessApiError("program_run_not_found", "Program run is not known"),
+            HeadlessApiError(
+                "program_run_not_found", "Program run is not known", details=program_run_details(),
+            ),
         )
         return shown(service.program_runtime_controls(program_run_id))
 
@@ -1511,7 +1710,9 @@ def create_app(
         """Read-only: the run's declared keys with their current values."""
         read_start_identity(
             application_start_id,
-            HeadlessApiError("program_run_not_found", "Program run is not known"),
+            HeadlessApiError(
+                "program_run_not_found", "Program run is not known", details=program_run_details(),
+            ),
         )
         return shown(service.program_runtime_blackboard_values(program_run_id))
 
@@ -1731,9 +1932,12 @@ def create_app(
         return service.prepared_activation(captured_input_digest)
 
     @app.post("/api/manager/apply")
-    def manager_apply(request: ManagerApplyRequest) -> JSONResponse:
+    def manager_apply(body: ManagerApplyRequest, request: Request) -> JSONResponse:
         return manager_reply(
-            service.manager_apply(admitted(request)), "Manager rejection"
+            service.manager_apply(
+                admitted(body), _trusted_attribution(request, trusted_principal_adapter)
+            ),
+            "Manager rejection",
         )
 
     @app.get("/api/manager/apply/status")
@@ -1816,10 +2020,20 @@ def create_app(
         """Read one bound boolean signal; no claim, no effect."""
         return execution_response(service.execution_read_io_signal(body))
 
+    @app.post("/api/execution/frame-pose")
+    def execution_read_frame_pose(body: FramePoseReadRequest) -> JSONResponse:
+        """Read a frame pose from the current measured state of one bound target."""
+        return execution_response(service.execution_read_frame_pose(body))
+
     @app.post("/api/execution/io-signals/mock-input")
     def execution_set_mock_io_input(body: MockIoInputRequest) -> JSONResponse:
         """Set one Mock input (simulation; never a hardware command)."""
         return execution_response(service.execution_set_mock_io_input(body))
+
+    @app.post("/api/execution/signal-recordings/marks")
+    def execution_mark_signal_recording(body: SignalRecordingMarkRequest) -> JSONResponse:
+        """One operator mark: a signal recording follows."""
+        return execution_response(service.execution_mark_signal_recording(body))
 
     @app.get("/api/execution/control-state")
     def execution_control_state() -> JSONResponse:
@@ -2233,8 +2447,14 @@ def create_app(
 
     @app.get("/api/execution/history")
     def history(
-        query: Annotated[HistorianQueryRequest, Query()],
+        query: Annotated[HistorianReadQuery, Query()],
     ) -> JSONResponse:
+        """Read committed History summaries.
+
+        To follow finished node attempts, request event_types=program_node_attempt_finished
+        with after_sequence and continue with next_after_sequence when present. Read a
+        summary's sequence through the History detail route for the full record.
+        """
         history_start_identity(query)
         # Encode this potentially large bounded page in the synchronous route
         # worker instead of blocking the shared ASGI event loop.
@@ -2245,8 +2465,11 @@ def create_app(
         query: Annotated[HistorianQueryRequest, Query()]
     ) -> JSONResponse:
         history_start_identity(query)
+        page = service.history_export(query)
+        if query.before_sequence is None:
+            service.record_history_export(query)
         return JSONResponse(
-            content=service.history_export(query),
+            content=page,
             headers={
                 "Content-Disposition": 'attachment; filename="manyforge-events.json"'
             },
@@ -2270,7 +2493,9 @@ def create_app(
     def debug_export(query: Annotated[HistorianDebugRequest, Query()]) -> JSONResponse:
         history_start_identity(query.history_query())
         return JSONResponse(
-            content=service.debug_export(query.history_query()),
+            content=service.debug_export(
+                query.history_query(), trace_cursor=query.trace_cursor
+            ),
             headers={
                 "Content-Disposition": 'attachment; filename="manyforge-debug.json"'
             },
@@ -2297,7 +2522,9 @@ def create_app(
     ) -> JSONResponse:
         read_start_identity(
             application_start_id,
-            HeadlessApiError("program_run_not_found", "Program run is not known"),
+            HeadlessApiError(
+                "program_run_not_found", "Program run is not known", details=program_run_details(),
+            ),
         )
         return JSONResponse(
             content=shown(service.program_run_admitted_speeds(program_run_id))
@@ -2313,11 +2540,13 @@ def create_app(
     ) -> dict[str, Any]:
         return service.history_detail(sequence)
 
-    @app.post("/api/execution/history/apply-outcomes")
-    def history_apply_outcome(body: ApplyOutcomeRequest) -> dict[str, Any]:
-        """One Scenario Load/New, Deployment or Program Apply/Revert terminal
-        (outcome, typed error, component rows), recorded as `apply_finished`."""
-        return service.record_apply_outcome(body)
+    @app.get("/api/execution/history/events/{event_id}")
+    def history_event(
+        event_id: Annotated[str, Path(pattern=HISTORY_EVENT_ID_PATTERN)],
+    ) -> dict[str, Any]:
+        """One record by its `event_id` (OD-547 (1)): the record an error's
+        History id names, whole."""
+        return service.history_event(event_id)
 
     @app.post("/api/execution/history/program-reset-outcomes")
     def history_program_reset_outcome(
@@ -2328,6 +2557,22 @@ def create_app(
         Runner as `program_reset_finished` (OD-305)."""
         return service.record_program_reset_outcome(body)
 
+    @app.post("/api/execution/history/command-outcomes")
+    def history_command_outcome(body: CommandOutcomeRequest) -> dict[str, Any]:
+        """How one command Composer ran itself ended (a Load, New, Apply,
+        Revert or Save, a setting, a calibration), recorded as
+        `command_finished` with the request's caller."""
+        return service.record_command_outcome(body)
+
+    @app.post("/api/execution/history/request-rejections")
+    def history_request_rejections(body: RequestRejectionsRequest) -> dict[str, Any]:
+        """One client's requests Composer refused in one closed window
+        (`requests_rejected`)."""
+        return service.record_request_rejections(body)
+
+    from .read_schemas import describe_reads
+
+    describe_reads(app, {})
     return app
 
 

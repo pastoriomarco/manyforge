@@ -33,14 +33,13 @@ TEST(CycleResetReference, AResetCompletesAfterAFaultedForcedEnd) {
   ASSERT_NE(rig.Last("stop_program_run"), nullptr);
   const CanonicalValue none(CanonicalValue::Array{});
   // The forced end: node 0 faulted, nothing stopping; the run ends.
-  rig.engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(1)}},
+  rig.PostFact("run_scope", {{"program_run_id", IntegerValue(1)}},
                       {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(2)},
                                                        {"held_node_indices", none},
                                                        {"stopping_node_indices", none},
                                                        {"faulted_node_indices", CanonicalValue(CanonicalValue::Array{IntegerValue(0)})},
                                                        {"ready_node_indices", none}})},
                        {"program_run_hold", CanonicalValue(Object{{"frozen", Text("program_end")}})}});
-  rig.engine.Settle();
   rig.AnswerReleases();
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
 }

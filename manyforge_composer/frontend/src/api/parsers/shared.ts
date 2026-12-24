@@ -27,6 +27,13 @@ export function objectAt(value: unknown, path: string): JsonObject {
   return value as JsonObject;
 }
 
+export function oneOf<T extends string>(values: readonly T[], value: unknown, path: string): T {
+  if (typeof value !== 'string' || !(values as readonly string[]).includes(value)) {
+    return fail(path, `one of ${values.join(', ')}`);
+  }
+  return value as T;
+}
+
 export function exactKeysAt(
   value: JsonObject,
   expected: readonly string[],
@@ -108,6 +115,18 @@ function positiveUint64TextAt(value: unknown, path: string): string {
     return fail(path, 'a canonical positive uint64 decimal string');
   }
   return text;
+}
+
+/**
+ * A positive id the owner sends as canonical decimal text (History summary
+ * `program_run_id`, `operation_id`), as a number; refused above 2^53-1.
+ */
+export function positiveIntegerTextAt(value: unknown, path: string): number {
+  const text = stringAt(value, path);
+  if (text.length > 16 || !/^[1-9]\d*$/.test(text) || !Number.isSafeInteger(Number(text))) {
+    return fail(path, 'a canonical positive safe-integer decimal string');
+  }
+  return Number(text);
 }
 
 export function nullablePositiveUint64TextAt(

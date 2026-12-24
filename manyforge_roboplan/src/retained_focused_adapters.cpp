@@ -11,18 +11,19 @@
 #include <numbers>
 #include <set>
 #include <shared_mutex>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
+
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
 
-[[nodiscard]] core::ErrorDTO adapter_error(
-    core::ErrorCode code, std::string message, std::string reason) {
-  return core::ErrorDTO{std::string(core::to_string(code)),
-                        std::move(message),
-                        {{"reason", std::move(reason)}}};
+/// The adapter's own refusal: `code` with its typed reason (the catalog's arm
+/// for that code, no member set).
+[[nodiscard]] core::ErrorDTO adapter_error(const core::ErrorCode code,
+                                           const core::ErrorReason reason) {
+  return core::MakeError(code, reason);
 }
 
 [[nodiscard]] Eigen::VectorXd vector_from_std(
@@ -49,14 +50,42 @@ namespace {
   return pose;
 }
 
-[[nodiscard]] core::ValidationResultDTO validation_error(
-    core::ErrorCode code, std::string message, std::string reason,
-    std::map<std::string, std::string> details = {}) {
-  details.insert_or_assign("reason", std::move(reason));
-  return core::ValidationResultDTO{
-      false,
-      core::ErrorDTO{std::string(core::to_string(code)), std::move(message),
-                     std::move(details)}};
+/// The validator's refusal: `invalid_request` with `reason`.
+[[nodiscard]] core::ValidationResultDTO invalid_request(
+    const core::ErrorReason reason) {
+  return {false, core::MakeError(core::ErrorCode::kInvalidRequest, reason)};
+}
+
+/// The validator's refusal: `invalid_request` with its typed members.
+[[nodiscard]] core::ValidationResultDTO invalid_request(
+    const core::ErrorReason reason, link::ErrorDetailsInvalidRequestT details) {
+  return {false, core::MakeError(core::ErrorCode::kInvalidRequest, reason,
+                                 std::move(details))};
+}
+
+/// The validator's refusal: a trajectory limit the trajectory breaks.
+[[nodiscard]] core::ValidationResultDTO limitation(
+    const core::ErrorReason reason, link::ErrorDetailsTrajectoryLimitsT limits) {
+  return {false, core::MakeError(core::ErrorCode::kValidationLimitsViolation,
+                                 reason, std::move(limits))};
+}
+
+/// The validator's refusal: the validation was cancelled.
+[[nodiscard]] core::ValidationResultDTO validation_cancelled(
+    std::string cancellation_reason) {
+  link::ErrorDetailsValidationDeferralT details;
+  details.cancellation_reason = std::move(cancellation_reason);
+  return {false,
+          core::MakeError(core::ErrorCode::kValidationDeferred,
+                          core::ErrorReason::noncollision_validation_cancelled,
+                          std::move(details))};
+}
+
+/// The projector's refusal: `validation_collision` with its typed members.
+[[nodiscard]] core::ErrorDTO collision_error(
+    const core::ErrorReason reason, link::ErrorDetailsCollisionT details) {
+  return core::MakeError(core::ErrorCode::kValidationCollision, reason,
+                         std::move(details));
 }
 
 [[nodiscard]] const core::RuntimeModelGroupBindingDTO&
@@ -64,13 +93,12 @@ exact_angular_group(const core::RuntimeParticipantBinding& binding) {
   const auto& value = binding.value();
   if (!value.control_path.has_value() || value.model_groups.size() != 1U ||
       value.resources.empty()) {
-    throw std::invalid_argument(
-        "focused native adapter requires one exact motion target");
+    throw core::ProblemError("binding.model_groups", core::ProblemKind::cardinality);
   }
   const auto& group = value.model_groups.front();
   if (group.compiled_group_name.empty()) {
-    throw std::invalid_argument(
-        "focused native adapter has an invalid retained model group");
+    throw core::ProblemError("binding.model_group.name",
+                             core::ProblemKind::invalid_value);
   }
   for (const auto& resource : value.resources) {
     if (resource.coordinate_kind !=
@@ -78,8 +106,7 @@ exact_angular_group(const core::RuntimeParticipantBinding& binding) {
         std::count(group.expanded_compiled_joint_names.begin(),
                    group.expanded_compiled_joint_names.end(),
                    resource.compiled_resource_name) != 1) {
-      throw std::invalid_argument(
-          "focused native adapter requires an all-angular resource order");
+      throw core::ProblemError("binding.resources", core::ProblemKind::mismatch);
     }
   }
   return group;
@@ -121,8 +148,7 @@ RetainedRoboPlanKinematicsAdapter::RetainedRoboPlanKinematicsAdapter(
       scene_(std::move(scene)),
       scene_mutex_(std::move(scene_mutex)) {
   if (!scene_ || !scene_mutex_) {
-    throw std::invalid_argument(
-        "retained kinematics requires a scene and shared mutex");
+    throw core::ProblemError("kinematics.scene", core::ProblemKind::missing);
   }
   const auto& group = exact_angular_group(binding_);
   compiled_group_name_ = group.compiled_group_name;
@@ -138,15 +164,14 @@ RetainedRoboPlanKinematicsAdapter::RetainedRoboPlanKinematicsAdapter(
       std::unique(permitted_frames_.begin(), permitted_frames_.end()),
       permitted_frames_.end());
   if (permitted_frames_.empty()) {
-    throw std::invalid_argument(
-        "retained kinematics requires exact frame bindings");
+    throw core::ProblemError("kinematics.frame_bindings",
+                             core::ProblemKind::empty);
   }
 
   std::lock_guard<std::mutex> lock(*scene_mutex_);
   const auto scene_group = scene_->getJointGroupInfo(compiled_group_name_);
   if (!scene_group || scene_group->joint_names != compiled_joint_names_) {
-    throw std::invalid_argument(
-        "RoboPlan group differs from the retained target");
+    throw core::ProblemError("kinematics.group", core::ProblemKind::mismatch);
   }
 }
 
@@ -160,10 +185,9 @@ RetainedRoboPlanKinematicsAdapter::forward_kinematics(
       (!is_world_frame(request.base_frame) &&
        !std::binary_search(permitted_frames_.begin(), permitted_frames_.end(),
                            request.base_frame))) {
-    return core::Result<core::Pose3DTO>::Err(adapter_error(
-        core::ErrorCode::kInvalidRequest,
-        "Forward kinematics request crosses its retained target",
-        "retained_fk_binding_mismatch"));
+    return core::Result<core::Pose3DTO>::Err(
+        adapter_error(core::ErrorCode::kInvalidRequest,
+                      core::ErrorReason::retained_fk_binding_mismatch));
   }
   try {
     std::lock_guard<std::mutex> lock(*scene_mutex_);
@@ -185,9 +209,9 @@ RetainedRoboPlanKinematicsAdapter::forward_kinematics(
     return core::Result<core::Pose3DTO>::Ok(
         matrix_to_pose(root_from_base.inverse() * root_from_target));
   } catch (const std::exception& error) {
-    return core::Result<core::Pose3DTO>::Err(adapter_error(
-        core::ErrorCode::kInvalidRequest, error.what(),
-        "forward_kinematics_failed"));
+    return core::Result<core::Pose3DTO>::Err(
+        core::CauseOf(error, "invalid_request", "kernel",
+                      core::ErrorReason::forward_kinematics_failed));
   }
 }
 
@@ -208,8 +232,7 @@ RetainedRoboPlanKinematicsAdapter::forward_kinematics_batch(
                   })) {
     return core::Result<std::map<std::string, core::Pose3DTO>>::Err(
         adapter_error(core::ErrorCode::kInvalidRequest,
-                      "Batch kinematics request crosses its retained target",
-                      "retained_fk_binding_mismatch"));
+                      core::ErrorReason::retained_fk_binding_mismatch));
   }
   try {
     std::map<std::string, core::Pose3DTO> result;
@@ -236,8 +259,8 @@ RetainedRoboPlanKinematicsAdapter::forward_kinematics_batch(
         std::move(result));
   } catch (const std::exception &error) {
     return core::Result<std::map<std::string, core::Pose3DTO>>::Err(
-        adapter_error(core::ErrorCode::kInvalidRequest, error.what(),
-                      "forward_kinematics_batch_failed"));
+        core::CauseOf(error, "invalid_request", "kernel",
+                      core::ErrorReason::forward_kinematics_batch_failed));
   }
 }
 
@@ -249,8 +272,7 @@ RetainedRoboPlanKinematicsAdapter::joint_limits(
       command_target_id != binding_.value().command_target_id.value()) {
     return core::Result<core::JointLimitsDTO>::Err(
         adapter_error(core::ErrorCode::kInvalidRequest,
-                      "Joint-limit query crosses its retained target",
-                      "retained_joint_limits_binding_mismatch"));
+                      core::ErrorReason::retained_joint_limits_binding_mismatch));
   }
   try {
     std::lock_guard<std::mutex> lock(*scene_mutex_);
@@ -261,7 +283,9 @@ RetainedRoboPlanKinematicsAdapter::joint_limits(
                                                         /*collapsed=*/false)) {
       if (static_cast<std::size_t>(position->first.size()) != expected_size ||
           static_cast<std::size_t>(position->second.size()) != expected_size) {
-        throw std::runtime_error("retained position-limit dimension mismatch");
+        throw core::TypedError(
+            adapter_error(core::ErrorCode::kInvalidRequest,
+                          core::ErrorReason::retained_position_limit_dimension_mismatch));
       }
       limits.position_lower_rad.assign(position->first.data(),
                                        position->first.data() +
@@ -274,15 +298,21 @@ RetainedRoboPlanKinematicsAdapter::joint_limits(
             !std::isfinite(limits.position_upper_rad[index]) ||
             limits.position_lower_rad[index] >
                 limits.position_upper_rad[index]) {
-          throw std::runtime_error("retained position limits are invalid");
+          throw core::TypedError(
+              adapter_error(core::ErrorCode::kInvalidRequest,
+                            core::ErrorReason::retained_position_limits_invalid));
         }
       }
     } else {
-      throw std::runtime_error("retained position limits are unavailable");
+      throw core::TypedError(
+          adapter_error(core::ErrorCode::kInvalidRequest,
+                        core::ErrorReason::retained_position_limits_unavailable));
     }
     if (auto velocity = scene_->getVelocityLimitVectors(compiled_group_name_)) {
       if (static_cast<std::size_t>(velocity->second.size()) != expected_size) {
-        throw std::runtime_error("retained velocity-limit dimension mismatch");
+        throw core::TypedError(
+            adapter_error(core::ErrorCode::kInvalidRequest,
+                          core::ErrorReason::retained_velocity_limit_dimension_mismatch));
       }
       limits.velocity_max_rad_s.assign(velocity->second.data(),
                                        velocity->second.data() +
@@ -291,10 +321,14 @@ RetainedRoboPlanKinematicsAdapter::joint_limits(
                       limits.velocity_max_rad_s.end(), [](double value) {
                         return !std::isfinite(value) || value <= 0.0;
                       })) {
-        throw std::runtime_error("retained velocity limits are invalid");
+        throw core::TypedError(
+            adapter_error(core::ErrorCode::kInvalidRequest,
+                          core::ErrorReason::retained_velocity_limits_invalid));
       }
     } else {
-      throw std::runtime_error("retained velocity limits are unavailable");
+      throw core::TypedError(
+          adapter_error(core::ErrorCode::kInvalidRequest,
+                        core::ErrorReason::retained_velocity_limits_unavailable));
     }
     if (auto acceleration =
             scene_->getAccelerationLimitVectors(compiled_group_name_)) {
@@ -302,8 +336,9 @@ RetainedRoboPlanKinematicsAdapter::joint_limits(
                                               acceleration->second.data() +
                                                   acceleration->second.size());
       if (acceleration_values.size() != expected_size) {
-        throw std::runtime_error(
-            "retained acceleration-limit dimension mismatch");
+        throw core::TypedError(
+            adapter_error(core::ErrorCode::kInvalidRequest,
+                          core::ErrorReason::retained_acceleration_limit_dimension_mismatch));
       }
       const auto missing = [](double value) {
         return value == std::numeric_limits<double>::max();
@@ -313,24 +348,34 @@ RetainedRoboPlanKinematicsAdapter::joint_limits(
       const bool all_missing = std::all_of(acceleration_values.begin(),
                                            acceleration_values.end(), missing);
       if (any_missing && !all_missing) {
-        throw std::runtime_error(
-            "retained acceleration limits are only partially declared");
+        throw core::TypedError(
+            adapter_error(core::ErrorCode::kInvalidRequest,
+                          core::ErrorReason::retained_acceleration_limits_partial));
       }
       if (!all_missing) {
         if (std::any_of(acceleration_values.begin(), acceleration_values.end(),
                         [](double value) {
                           return !std::isfinite(value) || value <= 0.0;
                         })) {
-          throw std::runtime_error("retained acceleration limits are invalid");
+          throw core::TypedError(
+              adapter_error(core::ErrorCode::kInvalidRequest,
+                            core::ErrorReason::retained_acceleration_limits_invalid));
         }
         limits.acceleration_max_rad_s2 = std::move(acceleration_values);
       }
     }
     return core::Result<core::JointLimitsDTO>::Ok(std::move(limits));
+  } catch (const core::TypedError &typed) {
+    // The query's refusal is `invalid_request` + `joint_limits_unavailable`;
+    // the internal reason the limits failed on is its typed cause (C18).
+    auto refused = core::MakeError(core::ErrorCode::kInvalidRequest,
+                                   core::ErrorReason::joint_limits_unavailable);
+    core::SetCause(refused, typed.error());
+    return core::Result<core::JointLimitsDTO>::Err(std::move(refused));
   } catch (const std::exception &error) {
     return core::Result<core::JointLimitsDTO>::Err(
-        adapter_error(core::ErrorCode::kInvalidRequest, error.what(),
-                      "joint_limits_unavailable"));
+        core::CauseOf(error, "invalid_request", "kernel",
+                      core::ErrorReason::joint_limits_unavailable));
   }
 }
 
@@ -340,8 +385,7 @@ RetainedRoboPlanKinematicsAdapter::group_joint_names(
   if (command_target_id != binding_.value().command_target_id.value()) {
     return core::Result<std::vector<std::string>>::Err(adapter_error(
         core::ErrorCode::kInvalidRequest,
-        "Joint-name query crosses its retained target",
-        "retained_joint_names_binding_mismatch"));
+        core::ErrorReason::retained_joint_names_binding_mismatch));
   }
   return core::Result<std::vector<std::string>>::Ok(compiled_joint_names_);
 }
@@ -358,8 +402,7 @@ RoboPlanTrajectoryValidator::create(
           std::move(scene), group.compiled_group_name,
           std::move(scene_mutex)));
   if (result->model_joint_names_ != resource_joint_names) {
-    throw std::invalid_argument(
-        "RoboPlan validation group differs from the retained target");
+    throw core::ProblemError("validator.group", core::ProblemKind::mismatch);
   }
   return result;
 }
@@ -372,8 +415,7 @@ RoboPlanCollisionTrajectoryProjector::create(
   const auto& group = exact_angular_group(binding);
   const auto resource_joint_names = exact_resource_joint_names(binding);
   if (!scene || !scene_mutex) {
-    throw std::invalid_argument(
-        "collision trajectory projection requires a scene and mutex");
+    throw core::ProblemError("projection.scene", core::ProblemKind::missing);
   }
   {
     std::lock_guard<std::mutex> lock(*scene_mutex);
@@ -381,8 +423,7 @@ RoboPlanCollisionTrajectoryProjector::create(
         scene->getJointGroupInfo(group.compiled_group_name);
     if (!scene_group || scene_group->joint_names !=
                             resource_joint_names) {
-      throw std::invalid_argument(
-          "RoboPlan collision group differs from the retained target");
+      throw core::ProblemError("projection.group", core::ProblemKind::mismatch);
     }
   }
   return std::unique_ptr<RoboPlanCollisionTrajectoryProjector>(
@@ -398,14 +439,13 @@ RoboPlanTrajectoryValidator::RoboPlanTrajectoryValidator(
       group_name_(std::move(group_name)),
       scene_mutex_(std::move(scene_mutex)) {
   if (!scene_ || !scene_mutex_ || group_name_.empty()) {
-    throw std::invalid_argument(
-        "trajectory validator requires a scene, mutex, and group name");
+    throw core::ProblemError("validator.scene", core::ProblemKind::missing);
   }
   std::lock_guard<std::mutex> lock(*scene_mutex_);
   const auto group = scene_->getJointGroupInfo(group_name_);
   if (!group) {
-    throw std::invalid_argument("trajectory validator group is unavailable: " +
-                                group.error());
+    throw core::ProblemError("validator.group", core::ProblemKind::missing,
+                             group.error());
   }
   model_joint_names_ = group->joint_names;
   if (auto position =
@@ -430,8 +470,7 @@ RoboPlanTrajectoryValidator::RoboPlanTrajectoryValidator(
       position_upper_rad_.size() != model_joint_names_.size() ||
       velocity_limits_rad_s_.size() != model_joint_names_.size() ||
       acceleration_limits_rad_s2_.size() != model_joint_names_.size()) {
-    throw std::invalid_argument(
-        "trajectory validator requires complete qualified joint limits");
+    throw core::ProblemError("validator.limits", core::ProblemKind::incomplete);
   }
   continuous_joints_.reserve(model_joint_names_.size());
   for (std::size_t index = 0; index < model_joint_names_.size(); ++index) {
@@ -442,8 +481,8 @@ RoboPlanTrajectoryValidator::RoboPlanTrajectoryValidator(
                   model_joint_names_[index]) !=
             model_joint_names_.begin() +
                 static_cast<std::ptrdiff_t>(index)) {
-      throw std::invalid_argument(
-          "trajectory validator requires nonempty, unique model joints");
+      throw core::ProblemError("validator.joint_names",
+                               core::ProblemKind::invalid_identifier);
     }
     velocity_limits_rad_s_[index] =
         std::abs(velocity_limits_rad_s_[index]);
@@ -461,11 +500,7 @@ RoboPlanTrajectoryValidator::validate_non_collision(
     const core::ValidationOptionsDTO& options,
     const core::CollisionCancellationToken& cancel) const {
   const auto cancelled = [&]() {
-    return validation_error(
-        core::ErrorCode::kValidationDeferred,
-        "Non-collision validation was cancelled",
-        "noncollision_validation_cancelled",
-        {{"cancellation_reason", cancel.reason()}});
+    return validation_cancelled(cancel.reason());
   };
   if (cancel.is_cancel_requested()) {
     return cancelled();
@@ -473,33 +508,21 @@ RoboPlanTrajectoryValidator::validate_non_collision(
 
   if (!std::isfinite(options.max_tcp_linear_speed_mps) ||
       options.max_tcp_linear_speed_mps < 0.0) {
-    return validation_error(
-        core::ErrorCode::kInvalidRequest,
-        "TCP linear speed limit must be finite and non-negative",
-        "tcp_linear_speed_limit_invalid");
+    return invalid_request(core::ErrorReason::tcp_linear_speed_limit_invalid);
   }
   if (options.max_tcp_linear_speed_mps > 0.0 &&
       (options.tcp_frame.empty() || options.base_frame.empty())) {
-    return validation_error(
-        core::ErrorCode::kInvalidRequest,
-        "TCP speed validation requires nonempty TCP and base frames",
-        "tcp_speed_frames_missing");
+    return invalid_request(core::ErrorReason::tcp_speed_frames_missing);
   }
 
   if (trajectory.joint_names.empty() || trajectory.waypoints.empty()) {
-    return validation_error(
-        core::ErrorCode::kInvalidRequest,
-        "Trajectory must contain joints and at least one waypoint",
-        "trajectory_empty");
+    return invalid_request(core::ErrorReason::trajectory_empty);
   }
   if (trajectory.cartesian_fidelity_metrics &&
       (trajectory.cartesian_waypoint_times_s.empty() ||
        !core::valid_cartesian_fidelity_metrics(
            *trajectory.cartesian_fidelity_metrics))) {
-    return validation_error(
-        core::ErrorCode::kInvalidRequest,
-        "Cartesian candidate fidelity evidence is invalid",
-        "cartesian_fidelity_evidence_invalid");
+    return invalid_request(core::ErrorReason::cartesian_fidelity_evidence_invalid);
   }
   std::optional<core::MovingReplacementValidationEvidenceDTO> moving_metrics;
   if (options.retained_prefix) {
@@ -510,13 +533,14 @@ RoboPlanTrajectoryValidator::validate_non_collision(
         trajectory.waypoints.front().time_from_start_s != 0.0 ||
         !std::isfinite(prefix.max_tcp_linear_speed_mps) ||
         !(prefix.max_tcp_linear_speed_mps > 0.0) ||
+        prefix.successor_share.size() == 1U ||
+        prefix.successor_share.size() > trajectory.waypoints.size() ||
+        !std::ranges::all_of(prefix.successor_share,
+                             [](double share) { return share >= 0.0 && share <= 1.0; }) ||
         !(options.max_tcp_linear_speed_mps > 0.0) || prefix.tcp_frame.empty() ||
         prefix.base_frame.empty() || options.tcp_frame.empty() ||
         options.base_frame.empty()) {
-      return validation_error(core::ErrorCode::kInvalidRequest,
-                              "Moving replacement requires an interior prefix "
-                              "boundary and resolved TCP limits",
-                              "trajectory_retained_prefix_invalid");
+      return invalid_request(core::ErrorReason::trajectory_retained_prefix_invalid);
     }
     moving_metrics.emplace();
     moving_metrics->unchanged_prefix.trajectory_duration_s = prefix.end_time_s;
@@ -544,20 +568,17 @@ RoboPlanTrajectoryValidator::validate_non_collision(
                     joint_name) !=
               trajectory.joint_names.begin() +
                   static_cast<std::ptrdiff_t>(index)) {
-        return validation_error(
-            core::ErrorCode::kInvalidRequest,
-            "Trajectory joint names must be nonempty and unique",
-            "trajectory_joint_names_invalid");
+        return invalid_request(core::ErrorReason::trajectory_joint_names_invalid);
       }
       const auto model_joint =
           std::find(model_joint_names_.begin(), model_joint_names_.end(),
                     joint_name);
       if (model_joint == model_joint_names_.end()) {
-        return validation_error(
-            core::ErrorCode::kInvalidRequest,
-            "Trajectory contains a joint outside the qualified group",
-            "trajectory_joint_not_in_group",
-            {{"joint", joint_name}, {"group_id", group_name_}});
+        link::ErrorDetailsInvalidRequestT details;
+        details.joint = joint_name;
+        details.group_id = group_name_;
+        return invalid_request(core::ErrorReason::trajectory_joint_not_in_group,
+                               std::move(details));
       }
       trajectory_to_model.push_back(static_cast<std::size_t>(
           std::distance(model_joint_names_.begin(), model_joint)));
@@ -603,11 +624,10 @@ RoboPlanTrajectoryValidator::validate_non_collision(
         waypoint.time_from_start_s < 0.0 ||
         (waypoint_index > 0 &&
          waypoint.time_from_start_s <= previous_time)) {
-      return validation_error(
-          core::ErrorCode::kInvalidRequest,
-          "Trajectory waypoint times must be finite and strictly increasing",
-          "trajectory_time_invalid",
-          {{"waypoint_index", std::to_string(waypoint_index)}});
+      link::ErrorDetailsInvalidRequestT details;
+      details.waypoint_index = waypoint_index;
+      return invalid_request(core::ErrorReason::trajectory_time_invalid,
+                             std::move(details));
     }
     if (waypoint.positions_rad.size() != trajectory.joint_names.size() ||
         (!waypoint.velocities_rad_s.empty() &&
@@ -615,11 +635,10 @@ RoboPlanTrajectoryValidator::validate_non_collision(
         (!waypoint.accelerations_rad_s2.empty() &&
          waypoint.accelerations_rad_s2.size() !=
              trajectory.joint_names.size())) {
-      return validation_error(
-          core::ErrorCode::kInvalidRequest,
-          "Trajectory waypoint dimensions do not match its joint order",
-          "trajectory_waypoint_shape_mismatch",
-          {{"waypoint_index", std::to_string(waypoint_index)}});
+      link::ErrorDetailsInvalidRequestT details;
+      details.waypoint_index = waypoint_index;
+      return invalid_request(core::ErrorReason::trajectory_waypoint_shape_mismatch,
+                             std::move(details));
     }
 
     const auto* previous =
@@ -640,40 +659,37 @@ RoboPlanTrajectoryValidator::validate_non_collision(
       const auto model_joint_index = model_index_for(joint_index);
       const double position = waypoint.positions_rad[joint_index];
       if (!std::isfinite(position)) {
-        return validation_error(
-            core::ErrorCode::kInvalidRequest,
-            "Trajectory contains a non-finite joint position",
-            "trajectory_value_not_finite",
-            {{"waypoint_index", std::to_string(waypoint_index)},
-             {"joint", trajectory.joint_names[joint_index]},
-             {"dimension", "position"}});
+        link::ErrorDetailsInvalidRequestT details;
+        details.waypoint_index = waypoint_index;
+        details.joint = trajectory.joint_names[joint_index];
+        details.dimension = "position";
+        return invalid_request(core::ErrorReason::trajectory_value_not_finite,
+                               std::move(details));
       }
       const double lower_limit = position_lower_rad_[model_joint_index];
       const double upper_limit = position_upper_rad_[model_joint_index];
       const bool continuous = continuous_joints_[model_joint_index] != 0U;
       if (position < lower_limit - kLimitTolerance ||
           position > upper_limit + kLimitTolerance) {
-        return validation_error(
-            core::ErrorCode::kValidationLimitsViolation,
-            "Trajectory joint position exceeds the model limit",
-            "trajectory_position_limit_exceeded",
-            {{"waypoint_index", std::to_string(waypoint_index)},
-             {"joint", trajectory.joint_names[joint_index]},
-             {"limit_type", "joint_position"},
-             {"measured", std::to_string(position)},
-             {"lower_limit", std::to_string(lower_limit)},
-             {"upper_limit", std::to_string(upper_limit)}});
+        link::ErrorDetailsTrajectoryLimitsT limits;
+        limits.waypoint_index = waypoint_index;
+        limits.joint = trajectory.joint_names[joint_index];
+        limits.limit_type = "joint_position";
+        limits.measured = position;
+        limits.lower_limit = lower_limit;
+        limits.upper_limit = upper_limit;
+        return limitation(core::ErrorReason::trajectory_position_limit_exceeded,
+                          std::move(limits));
       }
       if (!waypoint.velocities_rad_s.empty()) {
         const double velocity = waypoint.velocities_rad_s[joint_index];
         if (!std::isfinite(velocity)) {
-          return validation_error(
-              core::ErrorCode::kInvalidRequest,
-              "Trajectory contains a non-finite joint velocity",
-              "trajectory_value_not_finite",
-              {{"waypoint_index", std::to_string(waypoint_index)},
-               {"joint", trajectory.joint_names[joint_index]},
-               {"dimension", "velocity"}});
+          link::ErrorDetailsInvalidRequestT details;
+          details.waypoint_index = waypoint_index;
+          details.joint = trajectory.joint_names[joint_index];
+          details.dimension = "velocity";
+          return invalid_request(core::ErrorReason::trajectory_value_not_finite,
+                                 std::move(details));
         }
         const double velocity_limit =
             velocity_limits_rad_s_[model_joint_index];
@@ -682,28 +698,26 @@ RoboPlanTrajectoryValidator::validate_non_collision(
         record_piece_joint_peak(joint_index, velocity, false,
                                 waypoint.time_from_start_s, true);
         if (std::abs(velocity) > velocity_limit + kLimitTolerance) {
-          return validation_error(
-              core::ErrorCode::kValidationLimitsViolation,
-              "Trajectory joint velocity exceeds the model limit",
-              "trajectory_velocity_limit_exceeded",
-              {{"waypoint_index", std::to_string(waypoint_index)},
-               {"joint", trajectory.joint_names[joint_index]},
-               {"limit_type", "joint_velocity"},
-               {"measured", std::to_string(velocity)},
-               {"limit", std::to_string(velocity_limit)}});
+          link::ErrorDetailsTrajectoryLimitsT limits;
+          limits.waypoint_index = waypoint_index;
+          limits.joint = trajectory.joint_names[joint_index];
+          limits.limit_type = "joint_velocity";
+          limits.measured = velocity;
+          limits.limit = velocity_limit;
+          return limitation(core::ErrorReason::trajectory_velocity_limit_exceeded,
+                            std::move(limits));
         }
       }
       if (!waypoint.accelerations_rad_s2.empty()) {
         const double acceleration =
             waypoint.accelerations_rad_s2[joint_index];
         if (!std::isfinite(acceleration)) {
-          return validation_error(
-              core::ErrorCode::kInvalidRequest,
-              "Trajectory contains a non-finite joint acceleration",
-              "trajectory_value_not_finite",
-              {{"waypoint_index", std::to_string(waypoint_index)},
-               {"joint", trajectory.joint_names[joint_index]},
-               {"dimension", "acceleration"}});
+          link::ErrorDetailsInvalidRequestT details;
+          details.waypoint_index = waypoint_index;
+          details.joint = trajectory.joint_names[joint_index];
+          details.dimension = "acceleration";
+          return invalid_request(core::ErrorReason::trajectory_value_not_finite,
+                                 std::move(details));
         }
         const double acceleration_limit =
             acceleration_limits_rad_s2_[model_joint_index];
@@ -714,15 +728,14 @@ RoboPlanTrajectoryValidator::validate_non_collision(
         joint_acceleration_measured = true;
         if (std::abs(acceleration) >
             acceleration_limit + kLimitTolerance) {
-          return validation_error(
-              core::ErrorCode::kValidationLimitsViolation,
-              "Trajectory joint acceleration exceeds the model limit",
-              "trajectory_acceleration_limit_exceeded",
-              {{"waypoint_index", std::to_string(waypoint_index)},
-               {"joint", trajectory.joint_names[joint_index]},
-               {"limit_type", "joint_acceleration"},
-               {"measured", std::to_string(acceleration)},
-               {"limit", std::to_string(acceleration_limit)}});
+          link::ErrorDetailsTrajectoryLimitsT limits;
+          limits.waypoint_index = waypoint_index;
+          limits.joint = trajectory.joint_names[joint_index];
+          limits.limit_type = "joint_acceleration";
+          limits.measured = acceleration;
+          limits.limit = acceleration_limit;
+          return limitation(core::ErrorReason::trajectory_acceleration_limit_exceeded,
+                            std::move(limits));
         }
       }
 
@@ -741,15 +754,14 @@ RoboPlanTrajectoryValidator::validate_non_collision(
                                 waypoint.time_from_start_s, false);
         if (std::abs(segment_velocity) >
             velocity_limit + kLimitTolerance) {
-          return validation_error(
-              core::ErrorCode::kValidationLimitsViolation,
-              "Trajectory segment exceeds the model velocity limit",
-              "trajectory_segment_velocity_limit_exceeded",
-              {{"segment_index", std::to_string(waypoint_index - 1)},
-               {"joint", trajectory.joint_names[joint_index]},
-               {"limit_type", "joint_velocity"},
-               {"measured", std::to_string(segment_velocity)},
-               {"limit", std::to_string(velocity_limit)}});
+          link::ErrorDetailsTrajectoryLimitsT limits;
+          limits.segment_index = waypoint_index - 1;
+          limits.joint = trajectory.joint_names[joint_index];
+          limits.limit_type = "joint_velocity";
+          limits.measured = segment_velocity;
+          limits.limit = velocity_limit;
+          return limitation(core::ErrorReason::trajectory_segment_velocity_limit_exceeded,
+                            std::move(limits));
         }
 
         if (before_previous != nullptr) {
@@ -776,15 +788,15 @@ RoboPlanTrajectoryValidator::validate_non_collision(
           joint_acceleration_measured = true;
           if (std::abs(acceleration) >
               acceleration_limit + kLimitTolerance) {
-            return validation_error(
-                core::ErrorCode::kValidationLimitsViolation,
-                "Trajectory segments exceed the model acceleration limit",
-                "trajectory_segment_acceleration_limit_exceeded",
-                {{"segment_index", std::to_string(waypoint_index - 1)},
-                 {"joint", trajectory.joint_names[joint_index]},
-                 {"limit_type", "joint_acceleration"},
-                 {"measured", std::to_string(acceleration)},
-                 {"limit", std::to_string(acceleration_limit)}});
+            link::ErrorDetailsTrajectoryLimitsT limits;
+            limits.segment_index = waypoint_index - 1;
+            limits.joint = trajectory.joint_names[joint_index];
+            limits.limit_type = "joint_acceleration";
+            limits.measured = acceleration;
+            limits.limit = acceleration_limit;
+            return limitation(
+                core::ErrorReason::trajectory_segment_acceleration_limit_exceeded,
+                std::move(limits));
           }
         }
       }
@@ -792,10 +804,7 @@ RoboPlanTrajectoryValidator::validate_non_collision(
     previous_time = waypoint.time_from_start_s;
   }
   if (options.retained_prefix && !prefix_boundary_seen) {
-    return validation_error(
-        core::ErrorCode::kInvalidRequest,
-        "Moving replacement prefix boundary must be an exact knot",
-        "trajectory_retained_prefix_boundary_missing");
+    return invalid_request(core::ErrorReason::trajectory_retained_prefix_boundary_missing);
   }
 
   std::optional<double> peak_tcp_linear_speed_mps;
@@ -803,11 +812,10 @@ RoboPlanTrajectoryValidator::validate_non_collision(
   if (options.max_tcp_linear_speed_mps > 0.0 &&
       !options.tcp_frame.empty() && trajectory.waypoints.size() >= 2) {
     if (trajectory.joint_names.size() != model_joint_names_.size()) {
-      return validation_error(
-          core::ErrorCode::kInvalidRequest,
-          "TCP-speed validation requires every qualified group joint by name",
-          "trajectory_joint_group_incomplete",
-          {{"group_id", group_name_}});
+      link::ErrorDetailsInvalidRequestT details;
+      details.group_id = group_name_;
+      return invalid_request(core::ErrorReason::trajectory_joint_group_incomplete,
+                             std::move(details));
     }
     // The admitted limit holds at the active TCP; the retained prefix of a
     // moving replacement keeps the source's own TCP.
@@ -836,10 +844,24 @@ RoboPlanTrajectoryValidator::validate_non_collision(
         double segment_duration_s{};
         const std::string *frame{};
         const std::string *frame_role_id{};
+        double limit{};
       };
       SpeedPeak whole;
       SpeedPeak prefix;
+      // A blend's corner after the cut: the cap mixed from the prefix's to the
+      // successor's (successor_share), in the successor's frames. Its segment
+      // nearest to, or furthest over, its own cap.
+      SpeedPeak corner;
+      double corner_speed = 0.0;
       SpeedPeak future;
+      std::size_t cut_index = 0U;
+      const auto corner_cap = [&](std::size_t knot) {
+        const auto &retained = *options.retained_prefix;
+        const double share = retained.successor_share[knot - cut_index];
+        return retained.max_tcp_linear_speed_mps +
+               share * (options.max_tcp_linear_speed_mps -
+                        retained.max_tcp_linear_speed_mps);
+      };
       std::vector<Eigen::VectorXd> full_positions;
       full_positions.reserve(trajectory.waypoints.size());
       for (const auto &waypoint : trajectory.waypoints) {
@@ -876,10 +898,7 @@ RoboPlanTrajectoryValidator::validate_non_collision(
         const Eigen::Vector3d tcp_position =
             position_in_frames(q, frame, base_frame);
         if (moving_metrics && !tcp_position.allFinite()) {
-          return validation_error(
-              core::ErrorCode::kInvalidRequest,
-              "Moving replacement TCP position is non-finite",
-              "tcp_speed_validation_nonfinite");
+          return invalid_request(core::ErrorReason::tcp_speed_validation_nonfinite);
         }
         if (have_previous) {
           const double duration =
@@ -888,22 +907,33 @@ RoboPlanTrajectoryValidator::validate_non_collision(
           const double speed =
               (tcp_position - previous_position).norm() / duration;
           if (moving_metrics && !std::isfinite(speed)) {
-            return validation_error(
-                core::ErrorCode::kInvalidRequest,
-                "Moving replacement TCP speed is non-finite",
-                "tcp_speed_validation_nonfinite");
+            return invalid_request(core::ErrorReason::tcp_speed_validation_nonfinite);
           }
-          const SpeedPeak sample{speed, waypoint_index - 1, duration, &frame,
-                                 &frame_role_id};
+          SpeedPeak sample{speed, waypoint_index - 1, duration, &frame,
+                           &frame_role_id};
           if (speed > whole.speed || whole.frame == nullptr)
             whole = sample;
           if (moving_metrics) {
-            auto &piece = prefix_point ? prefix : future;
-            if (speed > piece.speed || piece.frame == nullptr)
-              piece = sample;
+            if (!prefix_point &&
+                waypoint_index - cut_index <
+                    options.retained_prefix->successor_share.size()) {
+              sample.limit = std::max(corner_cap(waypoint_index - 1),
+                                      corner_cap(waypoint_index));
+              corner_speed = std::max(corner_speed, speed);
+              if (corner.frame == nullptr ||
+                  speed - sample.limit > corner.speed - corner.limit)
+                corner = sample;
+            } else {
+              auto &piece = prefix_point ? prefix : future;
+              if (speed > piece.speed || piece.frame == nullptr)
+                piece = sample;
+            }
           }
         }
         previous_position = tcp_position;
+        if (options.retained_prefix &&
+            waypoint.time_from_start_s == options.retained_prefix->end_time_s)
+          cut_index = waypoint_index;
         if (options.retained_prefix &&
             waypoint.time_from_start_s == options.retained_prefix->end_time_s &&
             (options.retained_prefix->tcp_frame != options.tcp_frame ||
@@ -913,10 +943,7 @@ RoboPlanTrajectoryValidator::validate_non_collision(
           previous_position =
               position_in_frames(q, options.tcp_frame, options.base_frame);
           if (!previous_position.allFinite()) {
-            return validation_error(
-                core::ErrorCode::kInvalidRequest,
-                "Moving replacement seam TCP position is non-finite",
-                "tcp_speed_validation_nonfinite");
+            return invalid_request(core::ErrorReason::tcp_speed_validation_nonfinite);
           }
         }
         have_previous = true;
@@ -928,7 +955,7 @@ RoboPlanTrajectoryValidator::validate_non_collision(
         moving_metrics->unchanged_prefix.peak_tcp_linear_speed_mps =
             prefix.speed;
         moving_metrics->changed_future.peak_tcp_linear_speed_mps =
-            future.speed;
+            std::max(corner_speed, future.speed);
       }
       SpeedPeak measured = whole;
       double speed_limit = options.max_tcp_linear_speed_mps;
@@ -942,6 +969,9 @@ RoboPlanTrajectoryValidator::validate_non_collision(
           speed_limit = options.retained_prefix->max_tcp_linear_speed_mps;
           measured_tcp_frame = options.retained_prefix->tcp_frame;
           measured_base_frame = options.retained_prefix->base_frame;
+        } else if (corner.speed > corner.limit + kLimitTolerance) {
+          measured = corner;
+          speed_limit = corner.limit;
         } else {
           measured = future;
         }
@@ -951,36 +981,31 @@ RoboPlanTrajectoryValidator::validate_non_collision(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - speed_started)
                 .count();
-        std::map<std::string, std::string> details{
-            {"limit_type", "tcp_linear_speed"},
-            {"segment_index", std::to_string(measured.segment_index)},
-            {"max_segment_index", std::to_string(measured.segment_index)},
-            {"max_segment_dt_s", std::to_string(measured.segment_duration_s)},
-            {"tcp_frame", measured_tcp_frame},
-            {"base_frame", measured_base_frame},
-            {"frame", *measured.frame},
-            {"measured", std::to_string(measured.speed)},
-            {"limit", std::to_string(speed_limit)},
-            {"units", "m/s"},
-            {"waypoint_count", std::to_string(trajectory.waypoints.size())},
-            {"trajectory_duration_s",
-             std::to_string(trajectory.waypoints.back().time_from_start_s)},
-            {"speed_validation_duration_ns",
-             std::to_string(speed_duration_ns)},
-            {"collision_validation_duration_ns", "0"}};
+        link::ErrorDetailsTrajectoryLimitsT limits;
+        limits.limit_type = "tcp_linear_speed";
+        limits.segment_index = measured.segment_index;
+        limits.max_segment_index = measured.segment_index;
+        limits.max_segment_dt_s = measured.segment_duration_s;
+        limits.tcp_frame = measured_tcp_frame;
+        limits.base_frame = measured_base_frame;
+        limits.frame = *measured.frame;
+        limits.measured = measured.speed;
+        limits.limit = speed_limit;
+        limits.units = "m/s";
+        limits.waypoint_count = trajectory.waypoints.size();
+        limits.trajectory_duration_s =
+            trajectory.waypoints.back().time_from_start_s;
+        limits.speed_validation_duration_ns = speed_duration_ns;
+        limits.collision_validation_duration_ns = 0;
         if (!measured.frame_role_id->empty())
-          details.emplace("frame_role", *measured.frame_role_id);
-        return validation_error(
-            core::ErrorCode::kValidationLimitsViolation,
-            "TCP linear speed exceeds the configured limit",
-            "tcp_linear_speed_limit_exceeded", std::move(details));
+          limits.frame_role = *measured.frame_role_id;
+        return limitation(core::ErrorReason::tcp_linear_speed_limit_exceeded,
+                          std::move(limits));
       }
     } catch (const std::exception& error) {
-      return validation_error(
-          core::ErrorCode::kInternalError,
-          "TCP speed validation could not evaluate forward kinematics",
-          "tcp_speed_validation_failed",
-          {{"exception", error.what()}});
+      return core::ValidationResultDTO{
+          false, core::CauseOf(error, "internal_error", "kernel",
+                               core::ErrorReason::tcp_speed_validation_failed)};
     }
   }
 
@@ -1043,32 +1068,32 @@ RoboPlanCollisionTrajectoryProjector::expand_for_collision(
 
     const auto group = scene_->getJointGroupInfo(group_name_);
     if (!group) {
-      return core::Result<core::TrajectoryDTO>::Err(core::ErrorDTO{
-          core::kErrorValidationCollision,
-          "Collision projection robot group is unavailable",
-          {{"reason", "active_group_unavailable"},
-           {"group", group_name_},
-           {"detail", group.error()}}});
+      link::ErrorDetailsCollisionT details;
+      details.group_id = group_name_;
+      auto refused = collision_error(core::ErrorReason::active_group_unavailable,
+                                     std::move(details));
+      core::SetExternalText(refused, group.error());
+      return core::Result<core::TrajectoryDTO>::Err(std::move(refused));
     }
     if (group->joint_names.size() !=
         static_cast<std::size_t>(group->q_indices.size())) {
-      return core::Result<core::TrajectoryDTO>::Err(core::ErrorDTO{
-          core::kErrorValidationCollision,
-          "Collision projection group has unsupported mimic/fixed entries",
-          {{"reason", "active_group_contains_mimic_or_fixed_entries"},
-           {"group", group_name_}}});
+      link::ErrorDetailsCollisionT details;
+      details.group_id = group_name_;
+      return core::Result<core::TrajectoryDTO>::Err(collision_error(
+          core::ErrorReason::active_group_contains_mimic_or_fixed_entries,
+          std::move(details)));
     }
     std::map<std::string, Eigen::Index> q_index_by_joint;
     for (std::size_t index = 0; index < group->joint_names.size(); ++index) {
       const auto q_index =
           group->q_indices[static_cast<Eigen::Index>(index)];
       if (q_index < 0 || q_index >= current_q.size()) {
-        return core::Result<core::TrajectoryDTO>::Err(core::ErrorDTO{
-            core::kErrorValidationCollision,
-            "Collision projection joint index is out of range",
-            {{"reason", "active_group_q_index_out_of_range"},
-             {"group", group_name_},
-             {"joint", group->joint_names[index]}}});
+        link::ErrorDetailsCollisionT details;
+        details.group_id = group_name_;
+        details.joint = group->joint_names[index];
+        return core::Result<core::TrajectoryDTO>::Err(collision_error(
+            core::ErrorReason::active_group_q_index_out_of_range,
+            std::move(details)));
       }
       q_index_by_joint.emplace(group->joint_names[index], q_index);
     }
@@ -1095,13 +1120,12 @@ RoboPlanCollisionTrajectoryProjector::expand_for_collision(
       observed_valid = false;
     }
     if (!observed_valid || !baseline.allFinite()) {
-      return core::Result<core::TrajectoryDTO>::Err(core::ErrorDTO{
-          core::kErrorValidationCollision,
-          "Observed start state cannot seed full collision coordinates",
-          {{"reason", "collision_projection_observed_state_invalid"},
-           {"expected_position_count", std::to_string(full_q_size)},
-           {"observed_position_count",
-            std::to_string(observed_positions.size())}}});
+      link::ErrorDetailsCollisionT details;
+      details.expected_position_count = full_q_size;
+      details.observed_position_count = observed_positions.size();
+      return core::Result<core::TrajectoryDTO>::Err(collision_error(
+          core::ErrorReason::collision_projection_observed_state_invalid,
+          std::move(details)));
     }
 
     if (trajectory.joint_names == full_joint_names) {
@@ -1113,13 +1137,12 @@ RoboPlanCollisionTrajectoryProjector::expand_for_collision(
     expanded.waypoints.reserve(trajectory.waypoints.size());
     for (const auto& waypoint : trajectory.waypoints) {
       if (waypoint.positions_rad.size() != trajectory.joint_names.size()) {
-        return core::Result<core::TrajectoryDTO>::Err(core::ErrorDTO{
-            core::kErrorValidationCollision,
-            "Collision projection waypoint shape is inconsistent",
-            {{"reason", "waypoint_position_count_mismatch"},
-             {"joint_count", std::to_string(trajectory.joint_names.size())},
-             {"position_count",
-              std::to_string(waypoint.positions_rad.size())}}});
+        link::ErrorDetailsCollisionT details;
+        details.joint_count = trajectory.joint_names.size();
+        details.position_count = waypoint.positions_rad.size();
+        return core::Result<core::TrajectoryDTO>::Err(collision_error(
+            core::ErrorReason::waypoint_position_count_mismatch,
+            std::move(details)));
       }
       auto expanded_waypoint = waypoint;
       expanded_waypoint.positions_rad.assign(
@@ -1129,12 +1152,12 @@ RoboPlanCollisionTrajectoryProjector::expand_for_collision(
         const auto q_index =
             q_index_by_joint.find(trajectory.joint_names[index]);
         if (q_index == q_index_by_joint.end()) {
-          return core::Result<core::TrajectoryDTO>::Err(core::ErrorDTO{
-              core::kErrorValidationCollision,
-              "Collision projection trajectory joint is outside the active group",
-              {{"reason", "trajectory_joint_not_in_active_group"},
-               {"group", group_name_},
-               {"joint", trajectory.joint_names[index]}}});
+          link::ErrorDetailsCollisionT details;
+          details.group_id = group_name_;
+          details.joint = trajectory.joint_names[index];
+          return core::Result<core::TrajectoryDTO>::Err(collision_error(
+              core::ErrorReason::trajectory_joint_not_in_active_group,
+              std::move(details)));
         }
         expanded_waypoint.positions_rad[static_cast<std::size_t>(
             q_index->second)] = waypoint.positions_rad[index];
@@ -1143,11 +1166,9 @@ RoboPlanCollisionTrajectoryProjector::expand_for_collision(
     }
     return core::Result<core::TrajectoryDTO>::Ok(std::move(expanded));
   } catch (const std::exception& error) {
-    return core::Result<core::TrajectoryDTO>::Err(core::ErrorDTO{
-        core::kErrorValidationCollision,
-        "Failed to expand trajectory for collision validation",
-        {{"reason", "collision_projection_exception"},
-         {"exception", error.what()}}});
+    return core::Result<core::TrajectoryDTO>::Err(
+        core::CauseOf(error, "validation_collision", "kernel",
+                      core::ErrorReason::collision_projection_exception));
   }
 }
 
@@ -1159,8 +1180,7 @@ make_retained_motion_model_generation(
     std::shared_ptr<RetainedKinematicStateProjector> state_projector,
     std::vector<std::string> mounted_frame_names) {
   if (!scene || !scene_mutex || !state_projector) {
-    throw std::invalid_argument(
-        "retained model generation requires one scene, mutex and projector");
+    throw core::ProblemError("model_generation", core::ProblemKind::missing);
   }
   auto generation = std::make_shared<RetainedKinematicModelGeneration>();
   generation->kinematics = std::make_shared<RetainedRoboPlanKinematicsAdapter>(
@@ -1182,8 +1202,8 @@ RetainedKinematicModelProxy::RetainedKinematicModelProxy(
   if (!generation_ || !generation_->kinematics ||
       !generation_->trajectory_validator ||
       !generation_->collision_trajectory_projector) {
-    throw std::invalid_argument(
-        "retained kinematic model proxy requires one complete generation");
+    throw core::ProblemError("model_proxy.generation",
+                             core::ProblemKind::incomplete);
   }
 }
 
@@ -1192,8 +1212,8 @@ void RetainedKinematicModelProxy::ReplaceGeneration(
   if (!candidate || !candidate->kinematics ||
       !candidate->trajectory_validator ||
       !candidate->collision_trajectory_projector) {
-    throw std::invalid_argument(
-        "retained kinematic model replacement is incomplete");
+    throw core::ProblemError("model_proxy.replacement",
+                             core::ProblemKind::incomplete);
   }
   std::unique_lock lock(mutex_);
   generation_ = std::move(candidate);

@@ -78,6 +78,21 @@ def run_xacro(source: Path, output: Path, prefix: Path, *arguments: str) -> None
         )
 
 
+def apply_joint_accelerations(root: ET.Element, bundle_id: str) -> None:
+    """Declare the recorded per-joint acceleration limits (URDF 1.2 `<limit acceleration>`)."""
+    recorded = json.loads(
+        (Path(__file__).with_name("joint_acceleration_limits.json")).read_text(encoding="utf-8")
+    )[bundle_id]["joints"]
+    root.set("version", "1.2")
+    limits = {
+        joint.get("name"): joint.find("limit") for joint in root.findall("joint")
+    }
+    for name, acceleration in recorded.items():
+        if limits.get(name) is None:
+            raise ValueError(f"{bundle_id}: joint {name} has no <limit> for its acceleration")
+        limits[name].set("acceleration", str(acceleration))
+
+
 def write_xml(root: ET.Element, target: Path) -> None:
     ET.indent(root, space="  ")
     ET.ElementTree(root).write(
@@ -404,6 +419,7 @@ def export_ur5e(
         file_roots=(robotiq_package,),
     )
     bound_ur5e_robotiq_mimic_joints(urdf_root)
+    apply_joint_accelerations(urdf_root, "ur5e_robotiq_2f_85")
     write_xml(urdf_root, urdf)
     expanded_srdf = upstream / "ur5e_robotiq_2f_85.expanded.srdf"
     srdf = target / "ur5e_robotiq_2f_85.srdf"
@@ -484,6 +500,7 @@ def export_uf850(
         bundle_id="uf850_xarm_gripper",
         package_roots={"xarm_description": xarm / "xarm_description"},
     )
+    apply_joint_accelerations(urdf_root, "uf850_xarm_gripper")
     write_xml(urdf_root, urdf)
     expanded_srdf = upstream / "uf850_xarm_gripper.expanded.srdf"
     srdf = target / "uf850_xarm_gripper.srdf"

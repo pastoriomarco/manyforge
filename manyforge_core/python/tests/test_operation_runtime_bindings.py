@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-from pathlib import Path
-
 import pytest
 
 import manyforge_core_py as mf
@@ -200,30 +197,6 @@ def test_stop_accepted_and_full_stop_round_trip_their_fields() -> None:
         hold_revision=7,
     )
     assert accepted != _accepted()
-
-
-def test_resolved_stop_base_plan_golden_is_shared_exactly_with_cpp() -> None:
-    golden_path = (
-        Path(__file__).resolve().parents[2]
-        / "test"
-        / "golden"
-        / "resolved_stop_base_plan.v1.json"
-    )
-    carrier = golden_path.read_bytes()
-    assert carrier.endswith(b"\n")
-    canonical_bytes = carrier[:-1]
-
-    plan_id = mf.verify_resolved_stop_base_plan_canonical_bytes(canonical_bytes)
-    assert plan_id == mf.ResolvedStopBasePlanId(
-        # Same golden id as test_resolved_stop_base_plan_codec.cpp.
-        "sha256:7fce11a5a4d9b14157cfd341eeefd7c1f34a4ca88cdef384a2b517600a050662"
-    )
-    assert hashlib.sha256(canonical_bytes).hexdigest() == (
-        "9d76981b81e07bf90cf983988df44250948fd45bf553057e7daa0b48674620fa"
-    )
-
-    with pytest.raises(ValueError):
-        mf.verify_resolved_stop_base_plan_canonical_bytes(b" " + canonical_bytes)
 
 
 def test_request_key_is_sixteen_bytes_and_lowercase_hex_on_the_wire() -> None:

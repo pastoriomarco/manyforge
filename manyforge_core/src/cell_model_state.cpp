@@ -67,17 +67,9 @@ PeerStateVerdict peer_state_verdict(const ObservedRobotStatePublication::ReadVie
                                                           : PeerStateVerdict::kUse;
 }
 
-ErrorDTO peer_state_unavailable_error(const PeerStateUnavailable& unavailable,
-                                      const std::string_view code) {
-  const bool stale = unavailable.verdict == PeerStateVerdict::kStale;
-  const std::string component =
-      unavailable.source != nullptr ? unavailable.source->component_id.value() : std::string{};
-  return ErrorDTO{std::string(code),
-                  "Component " + component + " observed state " +
-                      (stale ? "is stale" : "has no sample"),
-                  {{"reason",
-                    std::string(stale ? kComponentStreamStaleCode : kComponentStreamAbsentCode)},
-                   {"peer_component_id", component}}};
+ErrorReason peer_state_unavailable_reason(const PeerStateUnavailable& unavailable) noexcept {
+  return unavailable.verdict == PeerStateVerdict::kStale ? ErrorReason::component_stream_stale
+                                                         : ErrorReason::component_stream_absent;
 }
 
 PeerStateUnavailable overlay_cell_model_state(

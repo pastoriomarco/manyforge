@@ -1,0 +1,27 @@
+name: Pinned FlatBuffers
+description: Restore or build the exact flatc and headers used by the link schemas
+runs:
+  using: composite
+  steps:
+    # The link schemas need the pinned FlatBuffers (flatc and headers) as the
+    # images build it (Dockerfile; scripts/setup-docker.sh
+    # FLATBUFFERS_PINNED_REF), installed under the workspace.
+    - name: Restore the pinned FlatBuffers
+      id: flatbuffers
+      uses: actions/cache@v4
+      with:
+        path: .flatbuffers-25.12.19
+        key: flatbuffers-25.12.19-7e163021e59cca4f8e1e35a7c828b5c6b7915953-${{ runner.os }}-${{ runner.arch }}
+    - name: Build the pinned FlatBuffers
+      if: ${{ steps.flatbuffers.outputs.cache-hit != 'true' }}
+      shell: bash
+      run: |
+        git init -q /tmp/flatbuffers
+        git -C /tmp/flatbuffers fetch -q --depth 1 https://github.com/google/flatbuffers.git \
+          7e163021e59cca4f8e1e35a7c828b5c6b7915953
+        git -C /tmp/flatbuffers checkout -q FETCH_HEAD
+        cmake -S /tmp/flatbuffers -B /tmp/flatbuffers-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          -DFLATBUFFERS_BUILD_TESTS=OFF -DFLATBUFFERS_BUILD_FLATHASH=OFF \
+          -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/.flatbuffers-25.12.19"
+        cmake --build /tmp/flatbuffers-build --target flatc flatbuffers
+        cmake --install /tmp/flatbuffers-build

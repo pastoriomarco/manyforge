@@ -41,13 +41,25 @@ blackboard:
 | Field | Meaning |
 | --- | --- |
 | `key` | Name, unique in the Program; dots group related keys (`perception.grasp_plan`) |
-| `type` | Value type (`bool`, `int64`, `float64`, `string`, `stored_pose` for a pose, or a structured type with `fields`) |
+| `type` | Value type (`bool`, `int64`, `float64`, `string`, `stored_pose` for a pose, `scene_resource` for a Scene object, or a structured type with `fields`) |
 | `access` | `read`, `write` or `read_write`: which node and operator operations are allowed |
 | `persistence` | How long the value lives (section 3) |
 | `initial` | Optional starting value, checked against `type` |
 | `expression` | Optional formula making this a **computed key** (section 5) |
 | `allowed_frames` | Optional, for pose keys: the frames the pose may be expressed in (section 6) |
 | `description` | Optional text shown in the editor |
+
+A `scene_resource` key holds a Scene object id. Its `initial:` value and a
+value an operator enters must name a Scene resource the Program declares. A
+node's result may also write the id of an object created during the run, for
+example the part Select next part takes. The node that uses the key looks the
+object up in the live Scene and fails with its typed error when it is not
+there (a planning node with `program_scene_resource_missing`), so let the
+Program use the key only after the node that fills it succeeded. Such an id
+does not outlive its run: a `persistent` key still holding it at the next
+Run is reset (to its `initial:` value, or empty) with a
+`persistent_key_value_invalid` notice. A pose a node writes may likewise be
+expressed in the frame of an object created during the run.
 
 ## 3. How long a value lives (`persistence`)
 
@@ -79,6 +91,17 @@ the Program runner itself, so a key declared `read` still receives its
 - A stored value that the applied Program no longer accepts (for example a
   pose outside a narrowed `allowed_frames`) is dropped with a notice when the
   run starts, and the run still starts from `initial:`.
+- A value is bounded in size: one text holds at most 16 KiB (16384 bytes) of
+  UTF-8 (a list of texts: all its texts together), a fixed limit, and one
+  list at most 4096 items by default (the Program setting
+  `value_capacity.list_items`, 1 to 65536). A write or an edit beyond that
+  is refused (`program_value_capacity_exceeded`) and nothing is written.
+  Keys hold identifiers, codes and short answers; keep long content (a long
+  model answer, a document, an image) where it already is, in History, a
+  file or a scene resource, and pass its identifier. A stored value
+  that is already beyond the limits (it was stored under earlier limits) is
+  neither dropped nor refused: it loads as it is, and a later write to that
+  key is checked against the limits.
 - Stored values follow the Program the runner actually activates. An Apply
   that a later one replaced before the runner activated it has no effect on
   them.
@@ -128,7 +151,12 @@ goal ← `key.place_pose`). A number can be a formula using keys:
 key using operators that suit its type; Wait for value waits until the value
 matches, or within an optional timeout. Check condition succeeds when a
 boolean (typed, from a key or a formula) is true. Check pose distance and
-Check pose bounds (Geometry) test poses.
+Check pose bounds (Geometry) test poses. Check object (Scene) asks the Scene
+once whether an object is absent, free or carried (optionally by a given
+robot or gripper) and succeeds in the states you tick; otherwise it fails
+with **Object not as expected**, naming the state found and any carrier. The object can come
+from a key, for example one a perception node wrote. It writes no key; branch
+on its outcome with a Fallback, or read `node_outcome.<node>`.
 
 **Poses and frames:** a pose carries its frame: the cell, a frame of one of
 the robots (shown as robot · frame), or a Scene object. A pose key may limit
@@ -165,7 +193,7 @@ read with `GET /api/program/runs/{program_run_id}/blackboard-values?application_
 
 ## 7. System keys
 
-The system writes four families of read-only keys: `node_outcome.<node>`
+The system writes five families of read-only keys: `node_outcome.<node>`
 (each motion node's last outcome, `none` until it ends in this Run and
 again while it runs a new attempt),
 `interrupt_state.<rule_id>` (each Deployment global rule's state: `inactive`,
@@ -173,9 +201,12 @@ again while it runs a new attempt),
 `motion_group_state.<group>` (each motion group's state, as its row in the
 Motion panel shows it) and
 `active_tcp/<component_id>/<command_target_id>` (the
-[Active TCP](TCPS.md#the-active-tcp) of that robot target, as a `tcp_entry`). You never declare or write
+[Active TCP](TCPS.md#the-active-tcp) of that robot target, as a `tcp_entry`) and
+`io_anomaly.<component_id>.<name>` (an I/O device's anomaly counters, see
+[I/O in ManyForge](../reference/IO_ARCHITECTURE.md#anomaly-keys)). You never declare or write
 these keys, and no key, namespace or Program parameter may use the names
-`node_outcome`, `interrupt_state`, `motion_group_state` or `active_tcp`. The
+`node_outcome`, `interrupt_state`, `motion_group_state`, `active_tcp` or
+`io_anomaly`. The
 values of the first three are listed in
 [Interrupts](INTERRUPTS.md#6-system-keys-and-their-values).
 
@@ -190,7 +221,7 @@ example to test whether one robot is stopped while another keeps working.
 | Value | Motion panel | Meaning |
 | --- | --- | --- |
 | `ready` | Waiting for Run | The group's work has not been released yet: it starts when Run is pressed |
-| `running` | Running | Released; none of its nodes is held |
+| `running` | Running | Released; none of its nodes is held. A move that ends on its own signal, or gives way to a higher-priority motion, is still running |
 | `stopping` | Stopping | A Stop of the group is in progress (until each motion it stopped is recorded), or a Halt is settling |
 | `held` | Stopped | Every node of the group is stopped (Resume continues it), or the run is halted (Execute continues it) |
 | `mixed` | Mixed | Some of its nodes are held, others are not |

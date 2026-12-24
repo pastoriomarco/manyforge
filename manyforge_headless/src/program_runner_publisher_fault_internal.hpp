@@ -1,73 +1,53 @@
 #pragma once
 
 #include <manyforge_content_identity/canonical_value.hpp>
-#include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/types/cell_admission.hpp>
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/manager_liveness.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_link_schema/p3_generated.h>
 
-#include <map>
 #include <optional>
-#include <string>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace manyforge::headless::detail {
 
-/// An acknowledged real Manager heartbeat can report only these existing
-/// states. Never normalize a foreign state before validating its digest.
-[[nodiscard]] inline core::ManagerLivenessStateDTO
-DecodeProgramRunnerManagerState(std::string_view state) {
-  if (state == "current")
-    return core::ManagerLivenessStateDTO::kCurrent;
-  if (state == "unreconciled")
-    return core::ManagerLivenessStateDTO::kUnreconciled;
-  throw std::invalid_argument("Program Runner liveness state is invalid");
-}
+/// The producer of the engine's own latched fault, kept on the fault's error.
+inline constexpr std::string_view kRunnerFaultProducer = "program_runner";
 
-/// A Program engine fault (OD-267; liveness v3): a failed value
-/// publication, or the engine's internal error (OD-411 R19). The tick-worker
-/// fault is gone with the tick pool (D19, OD-411 R25).
-[[nodiscard]] inline bool IsProgramRunnerFaultCode(std::string_view code) {
-  return code == "program_bbkey_publication_failed" ||
-         code == "program_engine_internal_error";
-}
-
+/// The fault's typed error: its code, reason, and the publication or link
+/// error behind it as the one-level cause (C18). A code outside the closed
+/// enum has no name and is refused like any other malformed fault.
 /// Decode only after the existing heartbeat receiver/set/sequence identity
 /// checks. The body supplies no predicate or operation/Run authority.
 [[nodiscard]] inline std::optional<core::ErrorDTO>
-DecodeProgramRunnerFault(const content_identity::CanonicalValue &value) {
-  if (value.is_null())
+DecodeProgramRunnerFault(const link::P3RunnerFault *fault) {
+  if (fault == nullptr)
     return std::nullopt;
-  const auto invalid = [] {
+  const std::string code = link::EnumNameP3RunnerFaultCode(fault->code());
+  if (code.empty())
     throw std::invalid_argument(
         "Program Runner fault has an invalid closed shape");
-  };
-  if (!value.is_object() || value.as_object().size() != 3U)
-    invalid();
-  const auto *code = value.find_object_member("code");
-  const auto *message = value.find_object_member("message");
-  const auto *details = value.find_object_member("details");
-  if (!code || !code->is_string() ||
-      !IsProgramRunnerFaultCode(code->as_string()) || !message ||
-      !message->is_string() || message->as_string().size() > 1024U ||
-      !content_identity::is_utf8_nfc(message->as_string()) || !details ||
-      !details->is_object())
-    invalid();
-  // v3: an engine fault carries no details.
-  std::map<std::string, std::string> kept;
-  if (!details->as_object().empty())
-    invalid();
-  return core::ErrorDTO{code->as_string(), message->as_string(),
-                        std::move(kept)};
+  core::ErrorDTO error = core::MakeError(code);
+  if (fault->reason().has_value()) error.reason = fault->reason();
+  error.producer = std::string(kRunnerFaultProducer);
+  if (const link::ErrorCause *cause = fault->cause(); cause != nullptr) {
+    link::ErrorCauseT typed;
+    cause->UnPackTo(&typed);
+    core::SetCause(error, core::ErrorOf(typed));
+  }
+  return error;
 }
 
-/// The Runner fault keeps its typed error; the text is only the diagnostic.
+/// The Runner fault keeps its typed error; `what()` is that error's JSON.
 class ProgramRunnerFault final : public std::runtime_error {
 public:
   ProgramRunnerFault(core::ErrorDTO error,
                               core::ProgramCycleStatusDTO cycle)
-      : std::runtime_error(error.code + ": " + error.message),
+      : std::runtime_error(core::ErrorJson(error)),
         error_(std::move(error)), cycle_(std::move(cycle)) {}
   const core::ErrorDTO &error() const noexcept { return error_; }
   const core::ProgramCycleStatusDTO &cycle() const noexcept { return cycle_; }
@@ -78,10 +58,11 @@ private:
 };
 
 /// This check precedes ordinary current/reconciliation acceptance and effects.
-inline void CheckProgramRunnerHealth(
-    const content_identity::CanonicalValue &value,
-    const core::ProgramCycleStatusDTO &cycle,
-    bool command_fenced) {
+/// `cycle`: the Program cycle status the Manager holds from P2 (p3.fbs: no
+/// longer in the acknowledgement).
+inline void CheckProgramRunnerHealth(const link::P3RunnerFault *value,
+                                     const core::ProgramCycleStatusDTO &cycle,
+                                     bool command_fenced) {
   if (auto fault = DecodeProgramRunnerFault(value)) {
     if (!command_fenced)
       throw std::invalid_argument("Program Runner fault must fence commands");

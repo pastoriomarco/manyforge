@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from manyforge_headless_api.error_render import render_error, typed_error
 from manyforge_headless_api.app import create_app
 from manyforge_headless_api.execution import ExecutionCommandClient
 from manyforge_headless_api.tests.fake_gateway import FakeGateway
@@ -63,7 +64,7 @@ def _value(value: bool | None = True, quality: str = "fresh") -> dict[str, Any]:
 def _observation(command: str, value: dict[str, Any] | None = None) -> dict[str, Any]:
     echo = {key: item for key, item in _read().items() if key != "schema_version"}
     return {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "ok": True,
         "command": command,
         "target_observation": {
@@ -166,7 +167,7 @@ def test_mock_input_wire_is_the_request_and_returns_the_receipt() -> None:
     assert response["published_cursor"]["record_sequence"] == "10"
     assert sent == [
         {
-            "api_version": "manyforge.execution_command.v5",
+            "api_version": "manyforge.execution_command.v6",
             "command": "set_mock_io_input",
             "request": _mock(False),
         }
@@ -183,10 +184,11 @@ def test_disabled_mock_toggle_is_an_accepted_model_without_delivery() -> None:
 
 
 def test_mock_ingress_failure_is_a_publication_error_receipt() -> None:
-    error = {"code": "io_ingress_failed", "message": "ingress full", "details": {}}
+    # The host's typed error (LinkError, no text); REST adds its rendered text.
+    error = {"code": "io_inbox_full", "details": {}, "producer": "execution_host"}
     client, _sent = _client(_receipt(_unavailable(), cursor=None, publication_error=error))
     response = client.set_mock_io_input(MockIoInputRequest.model_validate(_mock()))
-    assert response["publication_error"] == error
+    assert response["publication_error"] == {**error, "message": render_error(typed_error(error))}
 
 
 _CURSOR = {
@@ -199,7 +201,7 @@ _CURSOR = {
 def test_mock_input_refusal_keeps_the_host_error_code() -> None:
     client, _sent = _client(
         {
-            "api_version": "manyforge.execution_command_response.v7",
+            "api_version": "manyforge.execution_command_response.v8",
             "ok": False,
             "command": "set_mock_io_input",
             "error": {
@@ -255,7 +257,7 @@ def test_routes_forward_one_typed_request_each() -> None:
 def test_mock_route_refusal_is_the_existing_error_envelope() -> None:
     execution = _IoExecution()
     execution.mock_reply = {
-        "api_version": "manyforge.execution_command_response.v7",
+        "api_version": "manyforge.execution_command_response.v8",
         "ok": False,
         "command": "set_mock_io_input",
         "error": {"code": "io_signal_catalog_stale", "message": "stale", "details": {}},

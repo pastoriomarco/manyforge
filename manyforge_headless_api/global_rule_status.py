@@ -14,6 +14,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
+from .error_render import render_error, typed_error
+
 
 STATE_EVENT_KIND: Final = "interrupt_rule_state_changed"
 # `inactive | clear | tripped`; `unknown` is an active rule
@@ -202,11 +204,13 @@ def _state_row(value: Any, fields: set[str]) -> Mapping[str, Any]:
     if unknown:
         if row["triggering_acquisition"] is not None:
             raise InterruptStateWireError("unknown state has an acquisition")
-        reason = _closed(row["unavailable_reason"], {"code", "message", "details"})
-        _text(reason["code"])
-        if type(reason["message"]) is not str or not isinstance(reason["details"], Mapping):
+        reason = row["unavailable_reason"]
+        if (not isinstance(reason, Mapping) or not {"code", "details"} <= set(reason)
+                or not set(reason) <= {"code", "reason", "details", "producer", "cause",
+                                       "external_text"}):
             raise InterruptStateWireError("invalid unavailable reason")
-        if any(type(k) is not str or type(v) is not str for k, v in reason["details"].items()):
+        _text(reason["code"])
+        if not isinstance(reason["details"], Mapping):
             raise InterruptStateWireError("invalid unavailable reason details")
     return row
 
@@ -215,9 +219,10 @@ def _unavailable_reason(row: Mapping[str, Any]) -> Mapping[str, Any] | None:
     if row["state"] != "unknown":
         return None
     reason = row["unavailable_reason"]
+    # The REST projection renders its message from the catalog (C19).
     return {
         "code": reason["code"],
-        "message": reason["message"],
+        "message": render_error(typed_error(reason)),
         "details": dict(reason["details"]),
     }
 

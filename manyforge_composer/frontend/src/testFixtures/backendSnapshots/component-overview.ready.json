@@ -290,6 +290,7 @@
   "profile_label": "manyforge.ros2_control_execution_runtime",
   "readiness": "ready",
   "schema_version": "manyforge.component_overview.v3",
+  "summary_code": "overview_ready",
   "summary_label": "Application surfaces ready",
   "user_message": "Observe, plan, and execute scopes are current for the active composition."
 }

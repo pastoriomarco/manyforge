@@ -357,8 +357,7 @@ def _no_project_ros_workbench(
     """A no-project ROS Workbench whose native artifacts are fixtures."""
 
     monkeypatch.setenv("MANYFORGE_STATE_DIR", str(tmp_path / "installation-state"))
-    for variable in ("MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT", "MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES"):
-        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.delenv("MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES", raising=False)
     monkeypatch.setattr(dev_workbench, "WORKSPACE", REPOSITORY_ROOT)
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path / "state")
     monkeypatch.setattr(dev_workbench, "BOOTSTRAP_ROOT", tmp_path / "bootstrap")
@@ -421,7 +420,7 @@ def test_no_project_ros_start_selects_repository_empty_with_original_identity(
         "manyforge_roboplan_candidate_worker", "manyforge_ros2_control_execution_host",
     }
     runner = commands["Program runner"]
-    assert runner[runner.index("--cycle-journal-path") + 1] == str(tmp_path / "state/current/program-cycle.sqlite3")
+    assert "--cycle-journal-path" not in runner  # OD-498 (b): no cycle journal
     assert runner[0] == str(installed / "manyforge_program_engine")
     assert "--snapshot-url" not in runner and "--headless-url" not in runner
     headless = commands["Headless API"]
@@ -631,6 +630,30 @@ def test_ros_bootstrap_captures_io_provider_scenario(monkeypatch: Any) -> None:
     ) == ["io_provider", "ros2_control", "ros2_control"]
 
 
+def test_ros_bootstrap_captures_the_perception_workpiece_mesh(monkeypatch: Any) -> None:
+    """OD-460: a perception component runs in the ROS host, and its workpiece
+    mesh is captured with the Program's scene meshes, as the deployment
+    verifier requires (Program URIs and workpiece URIs)."""
+
+    monkeypatch.setattr(dev_workbench, "WORKSPACE", REPOSITORY_ROOT)
+    captured, _source = dev_workbench._capture_ros_bootstrap_project(
+        str(REPOSITORY_ROOT / "examples/mock_lite6_bin_pick_parts.scenario"),
+        allowed_roots=[REPOSITORY_ROOT / "examples"],
+    )
+    components = {component["component_id"]: component
+                  for component in captured["deployment"]["components"]}
+    assert components["bin_camera"]["component_profile_id"] == "intel.realsense_d405"
+    assert components["bin_camera"]["lane"] == "mock"
+    settings = components["bin_perception"]["configuration"]["runtime_configuration"]
+    assert settings["camera"] == {"component_id": "bin_camera"}
+    assert any(row["component_id"] == "bin_camera"
+               for row in captured["model_source_closure"]["components"])
+    uris = [row["resource_uri"] for row in captured["scene_mesh_closure"]["meshes"]]
+    assert ("../../manyforge_example_models/models/giotto_marker/giotto_marker_capped.obj"
+            in uris)
+    assert uris == sorted(set(uris))
+
+
 def test_ros_bootstrap_captures_authored_program_and_uses_production_preparer(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
@@ -808,6 +831,8 @@ def test_ros_build_stages_current_products_and_imports_overlay_before_spawn(
         "--target", "manyforge_program_engine",
         "--target", "manyforge_headless_py",
         "--target", "manyforge_core_py",
+        # The Mock perception provider (OD-464 (3)).
+        "--target", "perception_mock_provider",
         "--cmake-arg", "-DMANYFORGE_BUILD_PYTHON_MODULES=ON",
         "--cmake-arg", "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG -g",
         "--cmake-arg", "-Dpybind11_DIR=/pybind11/cmake",
@@ -1026,7 +1051,7 @@ def test_close_asks_the_manager_to_end_the_application_then_waits(monkeypatch: A
     monkeypatch.setattr(dev_workbench, "request_manager_shutdown", shutdown)
     stopped: list[tuple[bool, int | None]] = []
     workbench.session = SimpleNamespace(
-        stopped=lambda *, verified, manager_returncode: stopped.append((verified, manager_returncode)),
+        stopped=lambda *, verified, manager_returncode, **_facts: stopped.append((verified, manager_returncode)),
         close=lambda: None)
 
     workbench.close()
@@ -1111,7 +1136,7 @@ def test_vite_starts_after_composer_answers_and_its_exit_ends_the_session(
                         lambda path, *, timeout_seconds: observed.append("shutdown_runtime"))
     monkeypatch.setattr(dev_workbench, "Session", SimpleNamespace(
         direct=lambda _root, _disk_limits: SimpleNamespace(
-            stopped=lambda *, verified, manager_returncode: observed.append(
+            stopped=lambda *, verified, manager_returncode, **_facts: observed.append(
                 f"stopped {verified} {manager_returncode}"),
             close=lambda: None)))
 
@@ -1126,6 +1151,7 @@ def test_vite_starts_after_composer_answers_and_its_exit_ends_the_session(
 
     monkeypatch.setattr(workbench, "start", start)
     monkeypatch.setattr(workbench, "_report_ready", report)
+    workbench.runtime_root.mkdir(parents=True)
 
     with pytest.raises(dev_workbench.WorkbenchError, match="Vite HMR exited with status 1"):
         workbench.serve()
@@ -1138,6 +1164,96 @@ def test_vite_starts_after_composer_answers_and_its_exit_ends_the_session(
     ]
 
 
+def test_generated_zenoh_waits_for_the_router_container_and_stops_it_after_manager(
+    tmp_path: Path, monkeypatch: Any, capsys: Any,
+) -> None:
+    monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
+    for key in (*dev_workbench.ros_discovery.MANUAL_VARIABLES, "MANYFORGE_DEV_ISAAC_HOST"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("RMW_IMPLEMENTATION", "rmw_zenoh_cpp")
+    workbench = dev_workbench.Workbench(project_path=None, headless_port=1, composer_port=3, frontend_port=4)
+    workbench.ros_setting = dev_workbench.run_session.RosSetting(discovery="this_host")
+    workbench.runtime_root.mkdir()
+    directory = workbench.runtime_root / "ros-discovery"
+    actions = []
+
+    def router_started(_delay):
+        assert "ZENOH_CONFIG_OVERRIDE=" in (directory / "router.env").read_text()
+        assert "manyforge-zenoh-router-required" in capsys.readouterr().out
+        (directory / "router.pid").write_text("123\n")
+
+    monkeypatch.setattr(dev_workbench.time, "sleep", router_started)
+    monkeypatch.setattr(dev_workbench.os, "pidfd_open", lambda pid: pid + 1)
+    monkeypatch.setattr(dev_workbench.ros_discovery, "router_listening",
+                        lambda pid: actions.append(("listening", pid)) or True)
+    monkeypatch.setattr(dev_workbench.ros_discovery, "router_exited",
+                        lambda fd, timeout_ms=0: timeout_ms > 0)
+    monkeypatch.setattr(dev_workbench.signal, "pidfd_send_signal",
+                        lambda fd, sig: actions.append((fd, sig)))
+    monkeypatch.setattr(workbench, "_stop_manager", lambda: actions.append("halt") or True)
+    workbench._start_ros_discovery()
+    assert 'connect/endpoints=["tcp/127.0.0.1:7447"]' in workbench.ros_discovery_environment["ZENOH_CONFIG_OVERRIDE"]
+    assert workbench.ros_discovery_environment["RMW_IMPLEMENTATION"] == "rmw_zenoh_cpp"
+    with monkeypatch.context() as closing:
+        closing.setattr(dev_workbench.os, "close", lambda fd: actions.append(("close", fd)))
+        workbench.close()
+    assert actions == [("listening", 123), "halt", (124, dev_workbench.signal.SIGTERM), ("close", 124)]
+
+
+@pytest.mark.parametrize(("middleware", "router"), [("zenoh", True), ("fast_dds", False), ("cyclone_dds", False)])
+def test_the_router_follows_the_sites_effective_middleware(
+    tmp_path: Path, monkeypatch: Any, capsys: Any, middleware: str, router: bool,
+) -> None:
+    """OD-672: the router is asked for when Zenoh is effective, whatever the launcher's own shell holds."""
+    monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
+    for key in (*dev_workbench.ros_discovery.MANUAL_VARIABLES, "MANYFORGE_DEV_ISAAC_HOST",
+                "RMW_IMPLEMENTATION", "ROS_DOMAIN_ID"):
+        monkeypatch.delenv(key, raising=False)
+    site = tmp_path / "site.json"
+    site.write_text(json.dumps({"schema": "manyforge.site.v4",
+                                "ros": {"middleware": middleware, "domain_id": 12, "discovery": "ros_default"}}))
+    workbench = dev_workbench.Workbench(project_path=None, headless_port=1, composer_port=3, frontend_port=4,
+                                        site_settings=site)
+    workbench.runtime_root.mkdir()
+    if router:
+        def router_started(_delay):
+            (workbench.runtime_root / "ros-discovery/router.pid").write_text("123\n")
+        monkeypatch.setattr(dev_workbench.time, "sleep", router_started)
+        monkeypatch.setattr(dev_workbench.os, "pidfd_open", lambda pid: pid + 1)
+        monkeypatch.setattr(dev_workbench.ros_discovery, "router_listening", lambda pid: True)
+        monkeypatch.setattr(dev_workbench.ros_discovery, "router_exited", lambda fd, timeout_ms=0: False)
+    workbench._start_ros_discovery()
+    output = capsys.readouterr().out
+    assert ("manyforge-zenoh-router-required" in output) is router
+    assert "ROS: rmw=" in output and "domain=12" in output
+    environment = workbench.ros_discovery_environment
+    assert environment["ROS_DOMAIN_ID"] == "12"
+    assert environment["ROS_AUTOMATIC_DISCOVERY_RANGE"] == "SUBNET"
+    workbench.zenoh_router = None
+
+
+def test_generated_variables_win_over_a_later_ros_setup(tmp_path: Path, monkeypatch: Any) -> None:
+    """The overlay import (`_ros_setup_environment`) may put ROS's SUBNET default into os.environ after the
+    configuration was generated; the Manager still gets the generated values."""
+    monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
+    for key in (*dev_workbench.ros_discovery.MANUAL_VARIABLES, "MANYFORGE_DEV_ISAAC_HOST",
+                "RMW_IMPLEMENTATION", "ROS_DOMAIN_ID"):
+        monkeypatch.delenv(key, raising=False)
+    workbench = dev_workbench.Workbench(project_path=None, headless_port=1, composer_port=3, frontend_port=4)
+    workbench.ros_setting = dev_workbench.run_session.RosSetting(discovery="this_host")
+    workbench.runtime_root.mkdir()
+    workbench._start_ros_discovery()
+    monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "SUBNET")
+    spawned: dict[str, str] = {}
+    monkeypatch.setattr(dev_workbench.subprocess, "Popen",
+                        lambda command, env, preexec_fn: spawned.update(env) or SimpleNamespace())
+    workbench._spawn_manager(["manager"], environment={})
+    assert spawned["ROS_AUTOMATIC_DISCOVERY_RANGE"] == "SYSTEM_DEFAULT"
+    assert spawned["RMW_IMPLEMENTATION"] == "rmw_fastrtps_cpp"
+    assert spawned["ROS_DOMAIN_ID"] == "0"
+    assert spawned["FASTDDS_DEFAULT_PROFILES_FILE"].endswith("ros-discovery/fastdds.xml")
+
+
 def test_serve_waits_on_the_manager_and_reports_its_exit(tmp_path: Path, monkeypatch: Any) -> None:
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path / "state")
     monkeypatch.delenv("MANYFORGE_DEV_COLD_SESSION_ID", raising=False)
@@ -1147,15 +1263,20 @@ def test_serve_waits_on_the_manager_and_reports_its_exit(tmp_path: Path, monkeyp
     observed: list[str] = []
     monkeypatch.setattr(dev_workbench, "Session", SimpleNamespace(
         direct=lambda _root, _disk_limits: SimpleNamespace(
-            stopped=lambda *, verified, manager_returncode: observed.append(
+            stopped=lambda *, verified, manager_returncode, **_facts: observed.append(
                 f"stopped {verified} {manager_returncode}"),
             close=lambda: None)))
 
     def start() -> None:
+        discovery_path = Path(workbench.ros_discovery_environment["MANYFORGE_ROS_DISCOVERY_STATUS"])
+        assert json.loads(discovery_path.read_text())["discovery"] == "ros_default"  # The shipped default.
         workbench.manager = _FakeManager(observed, status=72, timeouts=1)
 
     monkeypatch.setattr(workbench, "start", start)
     monkeypatch.setattr(workbench, "_report_ready", lambda: observed.append("report"))
+    workbench.runtime_root.mkdir(parents=True)
+    for key in dev_workbench.ros_discovery.MANUAL_VARIABLES:
+        monkeypatch.delenv(key, raising=False)
 
     with pytest.raises(dev_workbench.WorkbenchError, match="status 72"):
         workbench.serve()
@@ -1209,11 +1330,13 @@ def test_g_status_uses_fresh_manager_health_without_cccl_apply_permission(tmp_pa
         def manager_status(self):
             return manager
         def health(self):
-            return {"status": "ready", "headless_projection_ready": True}
+            return {"status": "ready", "headless_projection_ready": True,
+                    "application_start_id": "0123456789abcdef"}
     monkeypatch.setattr(dev_workbench, "HeadlessHttpClient", Client)
     # The runner answers its health over its command socket.
     monkeypatch.setattr(
-        dev_workbench, "_program_runner_health", lambda: {"started": True, "closed": False}
+        dev_workbench, "_program_runner_health",
+        lambda start: {"started": True, "closed": False} if start == "0123456789abcdef" else None
     )
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
     (tmp_path / "current").mkdir()
@@ -1242,13 +1365,15 @@ def test_operator_status_with_a_scenario_requires_it_current_and_ready(
             return {"source": {"available": True, "freshness": "fresh", "known_gaps": []},
                     "status": {"manager_ready": True}}
         def health(self):
-            return {"status": "ready", "headless_projection_ready": True}
+            return {"status": "ready", "headless_projection_ready": True,
+                    "application_start_id": "0123456789abcdef"}
         def request(self, method, path):
             assert path == "/api/scenarios/current"
             return {"ready": scenario_ready, "current_scenario": {"scenario_id": current}}
     monkeypatch.setattr(dev_workbench, "HeadlessHttpClient", Client)
     monkeypatch.setattr(
-        dev_workbench, "_program_runner_health", lambda: {"started": True, "closed": False}
+        dev_workbench, "_program_runner_health",
+        lambda start: {"started": True, "closed": False} if start == "0123456789abcdef" else None
     )
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
     status = dev_workbench.query_operator_status(
@@ -1361,10 +1486,12 @@ def test_g_owner_start(tmp_path, monkeypatch):
         def authoring_admission(self):
             pytest.fail("G READY must not imply authoring permission")
         def health(self):
-            return {"status": "ready", "headless_projection_ready": True}
+            return {"status": "ready", "headless_projection_ready": True,
+                    "application_start_id": "0123456789abcdef"}
     monkeypatch.setattr(dev_workbench, "HeadlessHttpClient", Client)
     monkeypatch.setattr(
-        dev_workbench, "_program_runner_health", lambda: {"started": True, "closed": False}
+        dev_workbench, "_program_runner_health",
+        lambda start: {"started": True, "closed": False} if start == "0123456789abcdef" else None
     )
 
     workbench.start()
@@ -1568,9 +1695,8 @@ def test_frontend_build_is_skipped_while_dist_matches_the_source(
     monkeypatch.setattr(dev_workbench, "_frontend_source_hash", lambda: source[0])
     builds: list[tuple[str, ...]] = []
 
-    def npm(command: Any, *, cwd: Path) -> None:
+    def npm(command: Any) -> None:
         # Vite empties dist before it writes the new build.
-        assert cwd == dev_workbench.FRONTEND_ROOT
         builds.append(tuple(command))
         if dist.exists():
             for child in dist.iterdir():
@@ -1581,7 +1707,7 @@ def test_frontend_build_is_skipped_while_dist_matches_the_source(
     monkeypatch.setattr(dev_workbench, "_run", npm)
 
     dev_workbench._ensure_frontend_build()
-    assert builds == [("npm", "run", "build")]
+    assert builds == [("bash", str(dev_workbench.FRONTEND_CHECK), "--typecheck", "--bundle")]
     assert marker.read_text().strip() == "a" * 64
     dev_workbench._ensure_frontend_build()
     assert len(builds) == 1
@@ -1667,7 +1793,6 @@ def test_serve_refuses_missing_native_artifacts_with_the_build_step(
 
 
 @pytest.mark.parametrize("variable, member", [
-    ("MANYFORGE_LOG_EVIDENCE_MAX_DISK_PERCENT", "disk_max_percent"),
     ("MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES", "disk_always_free_bytes"),
 ])
 def test_serve_refuses_the_removed_disk_variables(
@@ -1709,13 +1834,13 @@ def test_the_program_runner_probe_ends_within_its_second(tmp_path, monkeypatch) 
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
     root = tmp_path / "current/manager-run"
     root.mkdir(parents=True, mode=0o700)
-    # The Manager's relay of the engine's command socket (OD-416 M1, S1.10).
-    server = core.ProgramCommandServer(str(root), core.MANAGER_RUN_SOCKET)
-    server.start()
+    # The Manager's end of its relay of the engine's command socket (OD-416
+    # M1, S1.10): the core's stand-in, real frames (OD-470 (br)).
+    server = core.ManagerRunStandIn(str(root), "0123456789abcdef")
     try:
         started = time.monotonic()
         with pytest.raises(dev_workbench.WorkbenchError, match="program_runner_unavailable"):
-            dev_workbench._program_runner_health()
+            dev_workbench._program_runner_health("0123456789abcdef")
         assert 1.0 <= time.monotonic() - started < 10.0
         assert server.next(10.0) is not None
     finally:
@@ -1737,9 +1862,10 @@ def test_operator_status_reports_each_owner_while_others_do_not_answer(tmp_path,
         def health(self):
             if self.composer:
                 raise OSError("connection refused")
-            return {"status": "starting", "headless_projection_ready": False}
+            return {"status": "starting", "headless_projection_ready": False,
+                    "application_start_id": "0123456789abcdef"}
     monkeypatch.setattr(dev_workbench, "HeadlessHttpClient", Client)
-    def runner_down():
+    def runner_down(start):
         raise dev_workbench.WorkbenchError("program_runner_unavailable")
     monkeypatch.setattr(dev_workbench, "_program_runner_health", runner_down)
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
@@ -1748,3 +1874,60 @@ def test_operator_status_reports_each_owner_while_others_do_not_answer(tmp_path,
     assert status["services"] == {"manager": True, "headless_api": False,
                                   "program_runner": False, "composer": False}
     assert status["composer"] is None and status["program_runner"] is None
+
+
+def test_operator_status_probes_the_runner_only_after_headless_answered(tmp_path, monkeypatch):
+    # OD-516 (1): the runner's Hello names the start Headless reports.
+    class Client:
+        def __init__(self, url, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def manager_status(self):
+            raise OSError("connection refused")
+        def health(self):
+            raise OSError("connection refused")
+    monkeypatch.setattr(dev_workbench, "HeadlessHttpClient", Client)
+    def runner_probed(start):
+        raise AssertionError("the runner is probed before Headless answered")
+    monkeypatch.setattr(dev_workbench, "_program_runner_health", runner_probed)
+    monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
+    status = dev_workbench.query_operator_status(headless_port=9010, composer_port=9000)
+    assert status["services"]["program_runner"] is False
+    assert status["program_runner"] is None
+
+
+# OD-485 (a): serve writes each start-up phase to its output once, as its
+# status read first shows it reached, before the ready line; the launcher
+# follows that output (test_compose_dev_launcher).
+def test_operator_serve_writes_each_start_up_phase_once_as_reached(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path / "state")
+    workbench = dev_workbench.Workbench(project_path=None, ros2_control=False,
+        headless_port=1, composer_port=3, frontend_port=4)
+    workbench._built_gui = True
+    workbench._timing = {}
+    workbench._timing_path = tmp_path / "timing.json"
+    workbench._readiness_started = 0.0
+    services = {"manager": False, "headless_api": False, "program_runner": False, "composer": False}
+    reads = [
+        {"ready": False, "services": {**services, "manager": True}},
+        {"ready": False, "services": {**services, "manager": True, "headless_api": True}},
+        {"ready": False, "services": {key: True for key in services}},
+        {"ready": True, "services": {key: True for key in services},
+         "scenario": {"ready": True, "current_scenario": {"scenario_id": "cell"}}},
+    ]
+    monkeypatch.setattr(dev_workbench, "query_operator_status", lambda **_: reads.pop(0))
+    for _ in range(4):
+        workbench._report_ready()
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:5] == [
+        '{"startup_phase":"manager"}',
+        '{"startup_phase":"headless_api"}',
+        '{"startup_phase":"program_runner"}',
+        '{"startup_phase":"composer"}',
+        '{"startup_phase":"scenario","scenario_id":"cell"}',
+    ]
+    assert lines[5] == "{" and '  "ready": true,' in lines
+    assert workbench._ready_reported is True

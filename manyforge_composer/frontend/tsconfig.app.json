@@ -16,6 +16,9 @@
     "moduleDetection": "force",
     "noEmit": true,
     "jsx": "react-jsx",
+    /* The FlatBuffers TypeScript runtime: the Lyrical image's pinned sources,
+       compiled by scripts/frontend-check.sh --generate (OD-562 (3)) */
+    "paths": { "flatbuffers": ["./src/generated/flatbuffers/flatbuffers"] },
 
     /* Linting */
     "strict": true,
@@ -25,5 +28,7 @@
     "noFallthroughCasesInSwitch": true,
     "noUncheckedSideEffectImports": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  "exclude": ["src/generated"],
+  "references": [{ "path": "./tsconfig.generated.json" }]
 }

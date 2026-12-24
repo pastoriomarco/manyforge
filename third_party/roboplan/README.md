@@ -149,7 +149,33 @@ dependency-internal changes are carried:
    constant_speed rounded-corner rows pass without it. Dossier:
    `upstream/roboplan-080-bounded-cartesian-curvature-speed-cap.md`.
 
-Patches 0010, 0011, 0013, 0015, 0016, 0017, 0018 and 0019 are offered upstream. The 0.7 series
+10. `0020-planner-stop-request.patch` adds an optional `stop_requested`
+   callback to `RRTOptions`, `PathShortcuttingOptions` and `SimpleIkOptions`.
+   RRT checks it beside its time limit in every planning iteration and in
+   every step of a tree extension, and ends with an error; the shortcutter
+   checks it in every iteration and returns the path shortened so far;
+   SimpleIk checks it before every try and ends as on its timeout. The
+   ManyForge worker passes its cancel check, so a cancel stops planning
+   within one iteration (one IK try for pose goals) and the worker stays
+   warm (OD-603). Carried locally, not offered upstream. Remove after an
+   upstream release provides an equivalent stop condition for the three
+   loops and the RoboPlan stop tests and the candidate-computer and client
+   cancellation rows pass without it. Notes:
+   `upstream/roboplan-080-planner-stop-request.md`.
+
+11. `0021-bounded-cartesian-consistent-samples.patch` makes Bounded Cartesian
+   timing emit positions, velocities and accelerations of one motion. Between
+   two resolved samples all three come from one cubic Hermite curve; 0.8
+   interpolates the position linearly while the derivatives follow the
+   finite-difference slopes, which a controller's quintic interpolation sees
+   as hundreds of rad/s³ of joint jerk. The speed and acceleration caps use
+   the largest derivatives of that curve, so the joint limits also hold
+   between samples. Remove after an upstream release emits consistent Bounded
+   samples and the RoboPlan consistency test and the candidate-computer
+   constant-speed Stop row pass without it. Dossier:
+   `upstream/roboplan-080-bounded-cartesian-consistent-samples.md`.
+
+Patches 0010, 0011, 0013, 0015, 0016, 0017, 0018 and 0019 are offered upstream; 0021 is not offered yet and 0020 is carried locally only. The 0.7 series
 (same numbers, `070` names) and the retired 0012 DynoTree initialization patch
 (RoboPlan 0.8 replaced DynoTree with nanoflann) are bound to their exact Git
 blobs by the external-delta ledger. Patches 0010 through 0013 descend from the

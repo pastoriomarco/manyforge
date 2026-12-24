@@ -2,6 +2,7 @@
 
 #include <manyforge_core/configured_robot_measured_state.hpp>
 #include <manyforge_core/runtime_participant_binding.hpp>
+#include <manyforge_core/types/error_code.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 
 #include <algorithm>
@@ -34,28 +35,22 @@ QualifyRetainedRobotMeasuredGeometry(
   using BindingKey = std::tuple<core::ControllableComponentId,
                                 core::CommandTargetId, core::ControlBindingId>;
   const auto fail =
-      [](std::string reason,
+      [](const core::ErrorReason reason,
          const std::optional<core::ControllableComponentId> &component =
              std::nullopt,
          std::string target_id = {}, std::string binding_id = {},
          std::string source_joint_name = {},
-         std::string compiled_joint_name = {}) {
-        core::ErrorDTO error{"retained_measured_robot_geometry_invalid",
-                             "retained robot measured geometry does not match",
-                             {{"reason", std::move(reason)}}};
+         std::string compiled_joint_name = {}) -> Result {
+        link::ErrorDetailsRobotJointT details;
         if (component && !component->empty())
-          error.details.emplace("component_id", component->value());
-        if (!target_id.empty())
-          error.details.emplace("command_target_id", std::move(target_id));
-        if (!binding_id.empty())
-          error.details.emplace("control_binding_id", std::move(binding_id));
-        if (!source_joint_name.empty())
-          error.details.emplace("source_joint_name",
-                                std::move(source_joint_name));
-        if (!compiled_joint_name.empty())
-          error.details.emplace("compiled_joint_name",
-                                std::move(compiled_joint_name));
-        return Result::Err(std::move(error));
+          details.component_id = component->value();
+        details.command_target_id = std::move(target_id);
+        details.control_binding_id = std::move(binding_id);
+        details.source_joint_name = std::move(source_joint_name);
+        details.compiled_joint_name = std::move(compiled_joint_name);
+        return Result::Err(
+            core::MakeError("retained_measured_robot_geometry_invalid", reason,
+                            std::move(details)));
       };
   const auto kind_of =
       [](const deployment::CompositionCoordinateProjection &coordinate)
@@ -72,7 +67,7 @@ QualifyRetainedRobotMeasuredGeometry(
   std::set<core::ControllableComponentId> membership;
   for (const auto &component : configured_robot_ids) {
     if (component.empty() || !membership.insert(component).second)
-      return fail("configured_robot_membership_invalid", component);
+      return fail(core::ErrorReason::configured_robot_membership_invalid, component);
   }
 
   std::vector<core::ConfiguredRobotMeasuredStateRequirement> robots;
@@ -86,7 +81,7 @@ QualifyRetainedRobotMeasuredGeometry(
       const auto &value = binding.value();
       if (value.controllable_component_id != component)
         continue;
-      const auto fail_physical = [&](std::string reason,
+      const auto fail_physical = [&](const core::ErrorReason reason,
                                      std::string source_joint_name = {},
                                      std::string compiled_joint_name = {}) {
         return fail(
@@ -97,12 +92,12 @@ QualifyRetainedRobotMeasuredGeometry(
       };
       if (value.retained_bundle_id != model_map.query().retained_bundle_id ||
           !value.control_path)
-        return fail_physical("physical_binding_scope_mismatch");
+        return fail_physical(core::ErrorReason::physical_binding_scope_mismatch);
       const auto *map =
           model_map.find_binding(component, value.command_target_id,
                                  value.control_path->control_binding_id);
       if (map == nullptr)
-        return fail_physical("physical_binding_map_missing");
+        return fail_physical(core::ErrorReason::physical_binding_map_missing);
       const bool local_only =
           std::all_of(map->resources.begin(), map->resources.end(),
                       [](const auto &row) { return row.coordinates.empty(); });
@@ -112,14 +107,14 @@ QualifyRetainedRobotMeasuredGeometry(
                .emplace(component, value.command_target_id,
                         value.control_path->control_binding_id)
                .second)
-        return fail_physical("physical_binding_duplicate");
+        return fail_physical(core::ErrorReason::physical_binding_duplicate);
       if (map->resources.size() != value.resources.size())
-        return fail_physical("physical_resource_coverage_mismatch");
+        return fail_physical(core::ErrorReason::physical_resource_coverage_mismatch);
       for (std::size_t index = 0; index < map->resources.size(); ++index) {
         const auto &row = map->resources[index];
         const auto &physical = value.resources[index];
         if (row.coordinates.empty())
-          return fail_physical("physical_model_coordinate_missing");
+          return fail_physical(core::ErrorReason::physical_model_coordinate_missing);
         const auto &direct = row.coordinates.front();
         const auto kind = kind_of(direct);
         if (!kind || row.resource_id != physical.resource_id ||
@@ -127,7 +122,7 @@ QualifyRetainedRobotMeasuredGeometry(
             physical.source_joint_name != direct.source_joint_name ||
             physical.compiled_resource_name != direct.compiled_joint_name ||
             physical.coordinate_kind != *kind)
-          return fail_physical("physical_direct_coordinate_mismatch",
+          return fail_physical(core::ErrorReason::physical_direct_coordinate_mismatch,
                                physical.source_joint_name.value_or(""),
                                physical.compiled_resource_name);
         for (std::size_t coordinate_index = 0;
@@ -139,7 +134,8 @@ QualifyRetainedRobotMeasuredGeometry(
               coordinate.derived_mimic != (coordinate_index != 0) ||
               (coordinate_index == 0 &&
                (coordinate.multiplier != 1.0 || coordinate.offset != 0.0)))
-            return fail_physical("physical_coordinate_transform_mismatch", coordinate.source_joint_name,
+            return fail_physical(core::ErrorReason::physical_coordinate_transform_mismatch,
+                                 coordinate.source_joint_name,
                                  coordinate.compiled_joint_name);
           const auto occurrence = std::find_if(
               model_map.model_occurrences().begin(),
@@ -158,7 +154,7 @@ QualifyRetainedRobotMeasuredGeometry(
                                     model.model_role_id ==
                                         *occurrence->owner_model_role_id;
                            }))
-            return fail_physical("physical_model_occurrence_mismatch",
+            return fail_physical(core::ErrorReason::physical_model_occurrence_mismatch,
                                  coordinate.source_joint_name,
                                  coordinate.compiled_joint_name);
           const auto retained = std::find_if(
@@ -174,7 +170,7 @@ QualifyRetainedRobotMeasuredGeometry(
               retained->source_joint_name != coordinate.source_joint_name ||
               retained->coordinate_kind != coordinate.coordinate_kind ||
               retained->unit != coordinate.unit)
-            return fail_physical("physical_retained_coordinate_mismatch",
+            return fail_physical(core::ErrorReason::physical_retained_coordinate_mismatch,
                                  coordinate.source_joint_name,
                                  coordinate.compiled_joint_name);
           covered_coordinates.emplace(coordinate.model_instance_id,
@@ -189,7 +185,7 @@ QualifyRetainedRobotMeasuredGeometry(
               previous->source_joint_name != physical.source_joint_name ||
               previous->compiled_resource_name != physical.compiled_resource_name ||
               previous->coordinate_kind != physical.coordinate_kind)
-            return fail_physical("physical_geometry_resource_mismatch");
+            return fail_physical(core::ErrorReason::physical_geometry_resource_mismatch);
         }
       }
     }
@@ -234,7 +230,7 @@ QualifyRetainedRobotMeasuredGeometry(
                            [](const auto &resource) {
                              return !resource.coordinates.empty();
                            });
-          return fail("physical_geometry_binding_missing", component,
+          return fail(core::ErrorReason::physical_geometry_binding_missing, component,
                       map.command_target_id.value(),
                       map.control_binding_id.value(),
                       row == map.resources.end()
@@ -251,12 +247,12 @@ QualifyRetainedRobotMeasuredGeometry(
           coordinate.coordinate_kind != deployment::UrdfCoordinateKind::kNone &&
           !covered_coordinates.contains(
               {coordinate.model_instance_id, coordinate.compiled_joint_name}))
-        return fail("physical_geometry_coordinate_missing", component, {}, {},
+        return fail(core::ErrorReason::physical_geometry_coordinate_missing, component, {}, {},
                     coordinate.source_joint_name,
                     coordinate.compiled_joint_name);
     }
     if (required_resources.empty())
-      return fail("configured_robot_geometry_missing", component);
+      return fail(core::ErrorReason::configured_robot_geometry_missing, component);
     std::sort(geometry_coordinates.begin(), geometry_coordinates.end(),
               [](const auto &left, const auto &right) {
                 return left.resource_id < right.resource_id;
@@ -274,7 +270,7 @@ QualifyRetainedRobotMeasuredGeometry(
     const auto &query = source.descriptor.publication.query_context;
     const auto &component = query.controllable_component_id;
     if (!membership.contains(component))
-      return fail("descriptor_robot_not_configured", component);
+      return fail(core::ErrorReason::descriptor_robot_not_configured, component);
     const auto valid = source.descriptor.validate();
     if (!valid.ok())
       return Result::Err(valid.error());
@@ -284,12 +280,12 @@ QualifyRetainedRobotMeasuredGeometry(
         !matched_bindings.contains(
             {component, query.command_target_id, query.control_binding_id}) ||
         map->resources.size() != query.resources.size())
-      return fail("descriptor_geometry_binding_mismatch", component);
+      return fail(core::ErrorReason::descriptor_geometry_binding_mismatch, component);
     if (!supplied_sources
              .emplace(component, query.command_target_id,
                       query.control_binding_id)
              .second)
-      return fail("descriptor_duplicate", component);
+      return fail(core::ErrorReason::descriptor_duplicate, component);
     for (std::size_t index = 0; index < map->resources.size(); ++index) {
       const auto &row = map->resources[index];
       if (row.coordinates.empty() ||
@@ -298,7 +294,7 @@ QualifyRetainedRobotMeasuredGeometry(
               query.joint_names[index] ||
           kind_of(row.coordinates.front()) != query.coordinate_kinds[index] ||
           !source_resources.emplace(component, row.resource_id).second)
-        return fail("descriptor_geometry_coordinate_mismatch", component);
+        return fail(core::ErrorReason::descriptor_geometry_coordinate_mismatch, component);
     }
     const auto robot =
         std::find_if(robots.begin(), robots.end(), [&](const auto &row) {
@@ -319,7 +315,8 @@ QualifyRetainedRobotMeasuredGeometry(
             value.control_path->control_binding_id).second ||
         std::none_of(compiled_physical_bindings.begin(), compiled_physical_bindings.end(),
             [&](const auto& physical) { return physical.value() == value; }))
-      return fail("pneumatic_display_binding_not_exact", value.controllable_component_id);
+      return fail(core::ErrorReason::pneumatic_display_binding_not_exact,
+                  value.controllable_component_id);
     for (const auto& resource : value.resources) {
       if (std::any_of(compiled_physical_bindings.begin(), compiled_physical_bindings.end(),
           [&](const auto& other) {
@@ -328,7 +325,8 @@ QualifyRetainedRobotMeasuredGeometry(
                 std::any_of(other.value().resources.begin(), other.value().resources.end(),
                     [&](const auto& row) { return row.resource_id == resource.resource_id; });
           }))
-        return fail("pneumatic_display_resource_aliases_other_target", value.controllable_component_id);
+        return fail(core::ErrorReason::pneumatic_display_resource_aliases_other_target,
+                    value.controllable_component_id);
       display_resources.emplace(value.controllable_component_id, resource.resource_id);
     }
   }
@@ -338,7 +336,8 @@ QualifyRetainedRobotMeasuredGeometry(
           source.descriptor.publication.query_context.resources.end(), [&](const auto& resource) {
             return display_resources.contains({robot.component_id, resource});
           }))
-        return fail("pneumatic_display_has_measured_source", robot.component_id);
+        return fail(core::ErrorReason::pneumatic_display_has_measured_source,
+                    robot.component_id);
     std::erase_if(robot.required_resources, [&](const auto& resource) {
       return display_resources.contains({robot.component_id, resource});
     });

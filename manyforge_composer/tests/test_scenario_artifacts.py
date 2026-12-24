@@ -61,7 +61,7 @@ _PROGRAM_FIXTURE = from_program(
 
 def _deployment_intent() -> dict:
     return {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
         "components": [
             {
@@ -131,9 +131,6 @@ def test_capture_refuses_a_project_with_dropped_document_fields(tmp_path: Path) 
         path = target / member
         value = json.loads(path.read_text(encoding="utf-8"))
         value[field] = "old_cell"
-        if member == "deployment.yaml":
-            # Scenario lane labels were removed (0.4.0): the same refusal.
-            value["compatibility"] = {"lane": "manyforge-only", "tags": []}
         path.write_text(json.dumps(value) + "\n", encoding="utf-8")
 
     with pytest.raises(ScenarioArtifactError) as error:
@@ -141,8 +138,34 @@ def test_capture_refuses_a_project_with_dropped_document_fields(tmp_path: Path) 
     assert error.value.code == "scenario_document_dropped_fields"
     assert "program.yaml: program_id" in str(error.value)
     assert "deployment.yaml: name" in str(error.value)
-    assert "deployment.yaml: compatibility.lane" in str(error.value)
     assert "scripts/convert_scenarios_od369.py" in str(error.value)
+
+
+@pytest.mark.parametrize("member", ["program.yaml", "deployment.yaml"])
+def test_capture_refuses_a_project_with_the_removed_compatibility_member(
+    tmp_path: Path, member: str,
+) -> None:
+    """The hand-authored compatibility labels were removed: a Scenario whose
+    Program or Deployment still carries them is refused as an older format
+    (the Load dialog then offers Upgrade and load)."""
+
+    target = Path(
+        save_scenario_artifact(
+            _document("old_cell"),
+            str(tmp_path / "old_cell.scenario"),
+            allowed_roots=[str(tmp_path)],
+            overwrite=False,
+        )
+    )
+    path = target / member
+    value = json.loads(path.read_text(encoding="utf-8"))
+    value["compatibility"] = {"tags": []}
+    path.write_text(json.dumps(value) + "\n", encoding="utf-8")
+
+    with pytest.raises(ScenarioArtifactError) as error:
+        capture_scenario_artifact(str(target), allowed_roots=[str(tmp_path)])
+    assert error.value.code == "scenario_document_dropped_fields"
+    assert f"{member}: compatibility" in str(error.value)
 
 
 def test_capture_refuses_a_project_with_the_retired_program_profile(tmp_path: Path) -> None:
@@ -211,7 +234,7 @@ def test_scenario_save_adopts_both_baselines_and_a_resave_keeps_rebased_sources(
     })
     assert response.status_code == 200, response.text
     program_state = state.draft_session.retained_state()
-    program_state["authoring"]["compatibility"]["tags"] = ["edited-program"]
+    program_state["authoring"]["parameters"][0]["description"] = "edited-program"
     edited, diagnostics = derive_candidate(program_state["authoring"], state.node_catalog)
     assert edited is not None
     program_state["program"] = edited.to_dict()
@@ -236,7 +259,7 @@ def test_scenario_save_adopts_both_baselines_and_a_resave_keeps_rebased_sources(
     })
     assert response.status_code == 200, response.text
     disk, _ = load_scenario_artifact(str(copy), allowed_roots=[str(tmp_path)])
-    assert disk["program_draft"]["compatibility"]["tags"] == ["edited-program"]
+    assert disk["program_draft"]["parameters"][0]["description"] == "edited-program"
     assert disk["deployment_draft"]["collision_rules"][0]["clearance_m"] == 0.002
     reference = disk["deployment_draft"]["components"][0]["model_source"]["urdf"]["project_path"]
     assert (copy / reference).resolve() == tmp_path / "model.urdf"
@@ -257,6 +280,7 @@ def _applied_views(
 
     monkeypatch.setattr(routes_scenario_documents, "program_workspace", lambda s: {
         "hasUnappliedChanges": program_unapplied,
+        "applied": {"unavailableReason": None},
         "authoringWorkspace": s.authoring_workspace.identity().as_dict(),
     })
     monkeypatch.setattr(routes_scenario_documents, "deployment_workspace", lambda s: {
@@ -301,7 +325,7 @@ def test_scenario_save_with_unapplied_edits_writes_the_applied_state_on_confirma
 
     state = _complete_drafts_state(tmp_path)
     applied_program = deepcopy(_PROGRAM_FIXTURE)
-    applied_program["compatibility"]["tags"] = ["applied-program"]
+    applied_program["parameters"][0]["description"] = "applied-program"
     applied_deployment = _deployment_intent()
     applied_deployment["collision_rules"][0]["clearance_m"] = 0.005
     monkeypatch.setattr(routes_scenario_documents, "applied_program_authoring",
@@ -331,8 +355,9 @@ def test_scenario_save_with_unapplied_edits_writes_the_applied_state_on_confirma
     assert saved.json()["last_known_status"] == "ready"
     disk, _ = load_scenario_artifact(str(target), allowed_roots=[str(tmp_path)])
     assert disk["saved_status"]["last_known_status"] == "ready"
-    assert disk["program_draft"]["compatibility"]["tags"] == (
-        ["applied-program"] if program_unapplied else draft_program["compatibility"]["tags"]
+    assert disk["program_draft"]["parameters"][0]["description"] == (
+        "applied-program" if program_unapplied
+        else draft_program["parameters"][0]["description"]
     )
     assert disk["deployment_draft"]["collision_rules"][0]["clearance_m"] == (
         0.005 if deployment_unapplied else 0.001
@@ -372,6 +397,81 @@ def test_scenario_save_records_ready_only_for_the_applied_content(
     assert response.json()["last_known_status"] == expected
     disk, _ = load_scenario_artifact(str(target), allowed_roots=[str(tmp_path)])
     assert disk["saved_status"]["last_known_status"] == expected
+
+
+class _NothingApplied:
+    """A Manager that has applied no Scenario since it started."""
+
+    def _refuse(self) -> dict:
+        raise HeadlessClientError(
+            "program_applied_selection_not_found", "No Scenario loaded", status_code=404
+        )
+
+    program_applied = program_applied_status = _refuse
+
+    def record_command_outcome(self, _body: dict) -> dict:
+        return {"recorded": True}
+
+
+def _started_state(tmp_path: Path) -> ComposerState:
+    state = ComposerState(
+        application_start_id=0x3F9A0000000000A1,
+        allowed_fs_roots=[str(tmp_path)],
+        headless_client=_NothingApplied(),  # type: ignore[arg-type]
+    )
+    state.authoring_admission = _PassThroughAdmission()  # type: ignore[assignment]
+    routes_scenario_documents.open_untitled_drafts(state)
+    return state
+
+
+def test_save_as_of_the_untouched_start_writes_an_empty_scenario_that_loads(
+    tmp_path: Path,
+) -> None:
+    state = _started_state(tmp_path)
+    target = tmp_path / "Empty_Cell.scenario"
+    saved = _scenario_client(state).post("/api/scenario-documents/save", json={
+        **_fence(state), **_save_target(target), "description": "", "confirmOverwrite": False,
+    })
+    assert saved.status_code == 200, saved.text
+    disk, _ = load_scenario_artifact(str(target), allowed_roots=[str(tmp_path)])
+    assert disk["scenario_id"] == "Empty_Cell"
+    assert disk["program_draft"]["forest"] == []
+    assert disk["deployment_draft"]["components"] == []
+    assert routes_scenario_documents._capture_scenario_drafts(state, str(target)).program is None
+
+
+def test_save_as_before_the_first_apply_leaves_unapplied_edits_out(tmp_path: Path) -> None:
+    """The cell is still empty: an edited Draft is saved only after Apply."""
+
+    state = _started_state(tmp_path)
+    draft = state.deployment_draft_session.retained_state()
+    edited = _deployment_intent()
+    state.deployment_draft_session.install_prepared_replacement(
+        state.deployment_draft_session.prepare_load_replacement(
+            {**draft, "document": edited, "draft_revision": draft["draft_revision"] + 1},
+            source_project_root=str(tmp_path),
+        )
+    )
+    target = tmp_path / "Early_Save.scenario"
+    client = _scenario_client(state)
+    body = {**_fence(state), **_save_target(target), "description": "", "confirmOverwrite": False}
+
+    refused = client.post("/api/scenario-documents/save", json=body)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "scenario_save_unapplied_edits"
+    assert not target.exists()
+
+    saved = client.post("/api/scenario-documents/save", json={**body, "confirmUnappliedExcluded": True})
+    assert saved.status_code == 200, saved.text
+    disk, _ = load_scenario_artifact(str(target), allowed_roots=[str(tmp_path)])
+    assert disk["deployment_draft"]["components"] == []
+    # The Draft keeps the edit, still shown as not saved.
+    kept = state.authoring_workspace.snapshot().as_dict()["deployment"]
+    [component] = kept["document"]["components"]
+    assert component["component_id"] == "fixture_robot"
+    # Rebased with the project, so it still names the same file.
+    assert component["model_source"]["urdf"] == {"project_path": "../../model.urdf"}
+    assert kept["differsFromSaved"] is True
 
 
 @pytest.fixture(autouse=True)
@@ -488,7 +588,7 @@ def _preparation_reply(request: dict) -> dict:
             "kind": "activation_preparation", "request_key": request["request_key"],
             "captured_input_digest": request["captured_input_digest"],
             "step": "preparing", "accepted_at_ns": "1",
-            "end": {"outcome": "succeeded", "code": None, "details": None,
+            "end": {"outcome": "succeeded", "error": None,
                     "finished_at_ns": "2"},
         },
     }
@@ -769,7 +869,7 @@ def test_listing_reports_history_not_current_content_validation(tmp_path: Path) 
         )
     )
     edited = deepcopy(_document("cell")["program_draft"])
-    edited["compatibility"]["tags"] = ["edited-outside"]
+    edited["parameters"][0]["description"] = "edited-outside"
     (target / "program.yaml").write_text(json.dumps(edited), encoding="utf-8")
 
     _, changed = discover_scenario_artifacts(
@@ -1105,6 +1205,7 @@ def test_scenario_load_uses_one_claim_for_workspace_commit_and_activation(
         prepared=None,
         prepare_only=False,
         confirmed=False,
+        apply_kind=None,
     ):
         if preparation_fails:
             raise HeadlessClientError(
@@ -1112,6 +1213,10 @@ def test_scenario_load_uses_one_claim_for_workspace_commit_and_activation(
                 "Activation preparation failed",
                 status_code=409,
                 details={"preparer_detail": "invalid candidate geometry"},
+                # The preparer's typed refusal, kept whole as the cause (C18).
+                cause={"code": "invalid_request", "reason": "invalid_request",
+                       "details": {"path": "/deployment/components/0"},
+                       "producer": "deployment"},
             )
         acquired_generation = (
             None
@@ -1137,7 +1242,7 @@ def test_scenario_load_uses_one_claim_for_workspace_commit_and_activation(
             "program_revision": "program-revision",
             "program_outcome": {"kind": "bound", "program_binding_id": "binding-load-test"},
             "node_environment_digest": "sha256:" + "a" * 64,
-            "assistant_mode": "forbidden",
+            "assistant_mode": "optional",
             "scene_meshes": [],
         }
         if prepare_only:
@@ -1171,9 +1276,10 @@ def test_scenario_load_uses_one_claim_for_workspace_commit_and_activation(
     monkeypatch.setattr(
         routes_scenario_documents,
         "program_workspace",
-        lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}},
+        lambda _state: {"applied": {"unavailableReason": None},
+                                        "authoringWorkspace": {"workspaceEpoch": "test"}},
     )
-    refused_startup = {"path": "/p/other.scenario", "code": "scenario_load_failed", "message": "m"}
+    refused_startup = {"path": "/p/other.scenario", "code": "scenario_load_failed", "reason": None}
     state.startup_scenario_notice = refused_startup
     response, response_row = client.command("/api/scenario/load", {"path": str(target)})
 
@@ -1181,10 +1287,17 @@ def test_scenario_load_uses_one_claim_for_workspace_commit_and_activation(
         # The preparation runs after the Load was accepted (OD-214): its
         # definite refusal ends the row ``refused``, with no effect.
         assert response.status_code == 200, response.text
+        # The end is the typed error whole, the preparer's typed cause included.
         assert response_row["end"] == {
             "outcome": "refused",
-            "code": "activation_preparation_failed",
-            "details": {"preparer_detail": "invalid candidate geometry"},
+            "error": {
+                "code": "activation_preparation_failed",
+                "details": {"preparer_detail": "invalid candidate geometry"},
+                "producer": "headless_api",
+                "cause": {"code": "invalid_request", "reason": "invalid_request",
+                          "details": {"path": "/deployment/components/0"},
+                          "producer": "deployment"},
+            },
             "finished_at_ns": response_row["end"]["finished_at_ns"],
         }
         assert admission.events == []
@@ -1196,12 +1309,12 @@ def test_scenario_load_uses_one_claim_for_workspace_commit_and_activation(
     assert response_row["end"]["outcome"] == "succeeded"
     # A succeeded Apply-level row keeps the ApplyResult's component rows
     # (OD-214 contract §3.1); this Scenario has no components.
-    assert response_row["end"]["details"] == {"components": []}
+    assert response_row["components"] == []
     assert response_row["kind"] == "scenario_load"
-    # Load = Close, then Apply of the file: two orchestrated Applies.
-    assert admission.events == ["validate", "commit", "submit", "wake"] * 2
-    # Each: Preview, then the Apply's own preparation and its submission.
-    assert observed_generations == [(1, None), (1, None), (1, 2)] * 2
+    # Load = one Apply of the file's differences (OD-488 (28)).
+    assert admission.events == ["validate", "commit", "submit", "wake"]
+    # Preview, then the Apply's own preparation and its submission.
+    assert observed_generations == [(1, None), (1, None), (1, 2)]
     assert state.scenario_document_id == "loaded-project"
     assert state.startup_scenario_notice is None  # An opened Scenario clears it.
     loaded = state.authoring_workspace.snapshot().as_dict()
@@ -1266,7 +1379,7 @@ def test_scenario_load_settles_only_proven_preacceptance_rejection(
             "program_binding_id": "binding-load-test",
         },
         "node_environment_digest": "sha256:" + "a" * 64,
-        "assistant_mode": "forbidden",
+        "assistant_mode": "optional",
         "scene_meshes": [],
     }
 
@@ -1278,6 +1391,7 @@ def test_scenario_load_settles_only_proven_preacceptance_rejection(
         prepared=None,
         prepare_only=False,
         confirmed=False,
+        apply_kind=None,
     ):
         assert apply is True
         if prepare_only:
@@ -1318,7 +1432,7 @@ def test_scenario_load_settles_only_proven_preacceptance_rejection(
     # here it is the Close's, so the file's Apply never starts.
     assert response.status_code == 200, response.text
     assert response_row["end"]["outcome"] == "failed"
-    assert response_row["end"]["code"] == failure_code
+    assert response_row["end"]["error"]["code"] == failure_code
     if settled:
         # The row carries the code only; its text comes from the catalogue.
         assert "message" not in response_row["end"]
@@ -1364,11 +1478,12 @@ def test_new_after_a_failed_apply_with_a_lost_answer_works_end_to_end(
     state.headless_client = cell  # type: ignore[assignment]
     monkeypatch.setattr(state, "_manager_current", lambda _status, **_kw: ("bundle", "graph"))
     monkeypatch.setattr(routes_scenario_documents, "program_workspace",
-                        lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}})
+                        lambda _state: {"applied": {"unavailableReason": None},
+                                        "authoringWorkspace": {"workspaceEpoch": "test"}})
 
     def submit_through_manager(intent_key: str, claim: dict) -> dict:
         accepted = state.apply_manager_deployment_candidate(
-            {"manager_apply": {"request_key": intent_key}}, claim
+            {"manager_apply": {"request_key": intent_key}}, claim, apply_kind="load"
         )
         return {
             "status": "accepted",
@@ -1398,7 +1513,8 @@ def test_new_after_a_failed_apply_with_a_lost_answer_works_end_to_end(
     cell.calls.clear()
 
     def prepare_or_apply(
-        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False
+        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False,
+        apply_kind=None,
     ):
         if prepare_only:
             # The real preparation first settles a lost answer's claim
@@ -1452,18 +1568,14 @@ def test_new_after_a_failed_apply_with_a_lost_answer_works_end_to_end(
         session="scenario",
     )
 
-    # A Load works: its New has nothing left to release, then the file applies.
+    # A Load works: one Apply of the file's differences (OD-488 (28)).
     cell.calls.clear()
     loaded, loaded_row = client.command("/api/scenario/load", {"path": str(target)})
     assert loaded.status_code == 200, loaded.text
     assert loaded_row["end"]["outcome"] == "succeeded"
     assert [call[0] for call in cell.calls if call[0] in {
         "release_for_new", "acquire", "settle", "manager_apply", "manager_release",
-    }] == [
-        "release_for_new",
-        "acquire", "manager_apply", "manager_release",  # the New inside Load
-        "acquire", "manager_apply", "manager_release",  # the file's Apply
-    ]
+    }] == ["acquire", "manager_apply", "manager_release"]
     assert cell.held == {}
     assert coordinator.local_claim_pending is False
 
@@ -1487,7 +1599,8 @@ def test_scenario_load_partial_contained_install_keeps_the_claim(
     client = _scenario_client(state)
     submitted: list[bool] = []
 
-    def prepare_or_apply(intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False):
+    def prepare_or_apply(intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False,
+                         apply_kind=None):
         if not prepare_only:
             submitted.append(True)
         return {
@@ -1517,7 +1630,7 @@ def test_scenario_load_partial_contained_install_keeps_the_claim(
     # ends ``failed`` with the containment's code.
     assert response.status_code == 200, response.text
     assert response_row["end"]["outcome"] == "failed"
-    assert response_row["end"]["code"] == "composer_workspace_failed_closed"
+    assert response_row["end"]["error"]["code"] == "composer_workspace_failed_closed"
     assert state.authoring_workspace.failed_closed is not None
     assert submitted == []
     # Never settled as proven no effect: the claim is retained, admission blocked.
@@ -1527,10 +1640,9 @@ def test_scenario_load_partial_contained_install_keeps_the_claim(
 
 
 _UNTITLED_DEPLOYMENT = {
-    "api_version": "manyforge.deployment_intent.v3",
+    "api_version": "manyforge.deployment_intent.v4",
     "collision_rules": [{"rule_id": "everything", "clearance_m": 0.001}],
     "components": [], "attachments": [], "policies": {},
-    "compatibility": {"provides": [], "tags": []},
 }
 
 
@@ -1545,7 +1657,7 @@ def test_untitled_scenario_resource_is_the_canonical_empty_project(tmp_path: Pat
     document = build_scenario_document(
         scenario_id="Untitled", name="Untitled", description="",
         program_draft=authoring, deployment_draft=deepcopy(_UNTITLED_DEPLOYMENT),
-        manyforge_version="0.4.2", last_known_status="incomplete",
+        manyforge_version="0.5.0", last_known_status="incomplete",
     )
     members, manifest = scenario_artifacts._project_payload(document, source_snapshot={
         "schema_version": scenario_artifacts.SCENARIO_SOURCE_SNAPSHOT_VERSION, "entries": [],
@@ -1577,11 +1689,13 @@ def test_new_loads_the_read_only_untitled_scenario_and_save_as_places_it(
     state.headless_client = _ManagerStub()  # type: ignore[assignment]
     monkeypatch.setattr(state, "_manager_current", lambda _status, **_kw: ("bundle", "graph"))
     monkeypatch.setattr(routes_scenario_documents, "program_workspace",
-                        lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}})
+                        lambda _state: {"applied": {"unavailableReason": None},
+                                        "authoringWorkspace": {"workspaceEpoch": "test"}})
     intents: list[dict] = []
 
     def prepare_or_apply(
-        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False
+        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False,
+        apply_kind=None,
     ):
         intents.append(intent)
         if prepare_only:
@@ -1591,7 +1705,7 @@ def test_new_loads_the_read_only_untitled_scenario_and_save_as_places_it(
         return {"status": "accepted", "apply_id": 1, "apply_generation": 1}
 
     monkeypatch.setattr(state, "execute_authored_deployment_candidate", prepare_or_apply)
-    state.startup_scenario_notice = {"path": "/p/x.scenario", "code": "scenario_load_failed", "message": "m"}
+    state.startup_scenario_notice = {"path": "/p/x.scenario", "code": "scenario_load_failed", "reason": None}
     before = state.authoring_workspace.snapshot()
     client = _scenario_client(state)
     response, response_row = client.command("/api/scenario/new", {"discard_unsaved": True})
@@ -1646,10 +1760,12 @@ def test_save_as_moves_the_deployment_source_folder_to_the_saved_project(
     state.headless_client = _ManagerStub()  # type: ignore[assignment]
     monkeypatch.setattr(state, "_manager_current", lambda _status, **_kw: ("bundle", "graph"))
     monkeypatch.setattr(routes_scenario_documents, "program_workspace",
-                        lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}})
+                        lambda _state: {"applied": {"unavailableReason": None},
+                                        "authoringWorkspace": {"workspaceEpoch": "test"}})
 
     def prepare_or_apply(
-        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False
+        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False,
+        apply_kind=None,
     ):
         if prepare_only:
             return {"confirmation_required": False, "prepared_activation": {},
@@ -1740,10 +1856,12 @@ def test_save_as_into_another_folder_rebases_program_scene_mesh_paths(
     state.headless_client = _ManagerStub()  # type: ignore[assignment]
     monkeypatch.setattr(state, "_manager_current", lambda _status, **_kw: ("bundle", "graph"))
     monkeypatch.setattr(routes_scenario_documents, "program_workspace",
-                        lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}})
+                        lambda _state: {"applied": {"unavailableReason": None},
+                                        "authoringWorkspace": {"workspaceEpoch": "test"}})
 
     def prepare_or_apply(
-        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False
+        intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False,
+        apply_kind=None,
     ):
         if prepare_only:
             return {"confirmation_required": False, "prepared_activation": {},
@@ -1784,7 +1902,7 @@ def test_save_as_into_another_folder_rebases_program_scene_mesh_paths(
     state.draft_session.install_prepared_replacement(
         state.draft_session.prepare_load_replacement(retained, state.node_catalog))
     original = capture_program_scene_meshes(
-        authoring, project_folder=first, paths=ProjectPathRule([str(tmp_path)]))
+        authoring, {}, project_folder=first, paths=ProjectPathRule([str(tmp_path)]))
     assert len(original["meshes"]) == 2
 
     second = tmp_path / "elsewhere" / "deeper" / "cell_b.scenario"
@@ -1803,7 +1921,8 @@ def test_save_as_into_another_folder_rebases_program_scene_mesh_paths(
     assert program_scene_mesh_uris(adopted) == uris
     # Apply (relative to the saved project) captures the same mesh bytes.
     captured = state.capture_scene_mesh_closure(
-        written["program_draft"], project_path=str(second.resolve()))
+        written["program_draft"], written["deployment_draft"],
+        project_path=str(second.resolve()))
     assert sorted(row["content_digest"] for row in captured["meshes"]) == sorted(
         row["content_digest"] for row in original["meshes"])
 
@@ -1862,7 +1981,7 @@ class _RunnerKernelCell:
         return {"schema_version": "manyforge.program_command_reply.v1", "command": {
             "kind": "reset", "request_key": body["request_key"], "step": "releasing",
             "accepted_at_ns": "1",
-            "end": {"outcome": "succeeded", "code": None, "details": None,
+            "end": {"outcome": "succeeded", "error": None,
                     "finished_at_ns": "2"}}}
 
     # Kernel authoring admission
@@ -1917,7 +2036,7 @@ class _RunnerKernelCell:
             "program_outcome": ({"kind": "bound", "program_binding_id": _sha("6")}
                                 if program else {"kind": "no_program"}),
             "node_environment_digest": _sha("7"),
-            "assistant_mode": "forbidden",
+            "assistant_mode": "optional",
             "scene_meshes": [],
         }}
         return _preparation_reply(request)
@@ -1982,7 +2101,8 @@ def _runner_kernel_client(
     state.headless_client = cell  # type: ignore[assignment]
     monkeypatch.setattr(state, "published_scenario", lambda: {"published_scenario": None})
     monkeypatch.setattr(routes_scenario_documents, "program_workspace",
-                        lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}})
+                        lambda _state: {"applied": {"unavailableReason": None},
+                                        "authoringWorkspace": {"workspaceEpoch": "test"}})
     from manyforge_composer.backend.routes_deployment_draft import HeadlessApplyPorts
 
     monkeypatch.setattr(HeadlessApplyPorts, "_POLL_SECONDS", 0.0)
@@ -2010,9 +2130,9 @@ def test_load_after_a_finished_or_held_run_resets_it_first(
     assert client.state.scenario_document_id == "loaded-project"
     [reset] = cell.resets
     assert (reset["program_run_id"], reset["expected_cycle_generation"]) == (1, 4)
-    # The New (its Preview, then the Apply's own preparation), then the file.
-    assert cell.prepared == ["Untitled", "Untitled", "loaded-project", "loaded-project"]
-    assert len(cell.applies) == 2 and cell.claimed is False
+    # One Apply of the file (its Preview, then the Apply's own preparation).
+    assert cell.prepared == ["loaded-project", "loaded-project"]
+    assert len(cell.applies) == 1 and cell.claimed is False
 
 
 def test_new_after_a_finished_run_resets_it_first(
@@ -2032,7 +2152,7 @@ def test_new_releases_an_unknown_effect_apply_and_load_works_again(
 ) -> None:
     # An Apply that failed after it started changing
     # the cell leaves its claim held, so authoring is refused; New releases
-    # it and empties the cell, and Load (New plus Apply) works again.
+    # it and empties the cell, and Load (one Apply) works again.
     target = save_scenario_artifact(
         _document("loaded-project"), str(tmp_path / "loaded-project.scenario"),
         allowed_roots=[str(tmp_path)], overwrite=False,
@@ -2050,8 +2170,8 @@ def test_new_releases_an_unknown_effect_apply_and_load_works_again(
     assert failed_row["end"]["outcome"] == "unknown"
     assert cell.held_by_failed_apply and cell.claimed
     assert cell.authoring_admission()["authoring_allowed"] is False
-    # That Load's own New had nothing to release yet.
-    assert len(cell.release_requests) == 1
+    # A Load releases nothing: only New does.
+    assert cell.release_requests == []
 
     response, response_row = client.command("/api/scenario/new", {"discard_unsaved": True})
     assert response.status_code == 200, response.text
@@ -2070,8 +2190,7 @@ def test_new_releases_an_unknown_effect_apply_and_load_works_again(
     assert loaded.status_code == 200, loaded.text
     assert loaded_row["end"]["outcome"] == "succeeded", loaded.json()
     assert client.state.scenario_document_id == "loaded-project"
-    # Its New found nothing left to release.
-    assert len(cell.release_requests) == 3 and len(cell.applies) == applies + 2
+    assert len(cell.release_requests) == 1 and len(cell.applies) == applies + 1
 
 
 @pytest.mark.parametrize("boundary", ["before_effect", "unknown"])
@@ -2092,7 +2211,8 @@ def test_load_failed_before_any_effect_restores_the_previous_drafts(
     state.headless_client = cell  # type: ignore[assignment]
     monkeypatch.setattr(state, "published_scenario", lambda: {"published_scenario": None})
     monkeypatch.setattr(routes_scenario_documents, "program_workspace",
-                        lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}})
+                        lambda _state: {"applied": {"unavailableReason": None},
+                                        "authoringWorkspace": {"workspaceEpoch": "test"}})
     from manyforge_composer.backend.routes_deployment_draft import HeadlessApplyPorts
 
     monkeypatch.setattr(HeadlessApplyPorts, "_POLL_SECONDS", 0.0)
@@ -2109,11 +2229,18 @@ def test_load_failed_before_any_effect_restores_the_previous_drafts(
 
     before = drafts()
     assert before[2]["document_id"] == "loaded-project"
+    # The Manager's retained failure (ApplyFailure): its typed error with the
+    # Kernel's refusal as typed cause (C18), the owner's text marked.
+    cause = {"code": "kernel_apply_fence_request_failed", "reason": None, "details": {},
+             "producer": "kernel", "external_text": {
+                 "text": "the execution owner has no reconciled active configuration",
+                 "cut": False}}
     cell.apply_failure = {
-        "code": "apply_fence_evidence_failed", "effect_boundary": boundary,
-        "message": "Managed Kernel Apply-fence owner: no reconciled active configuration",
-        "cause_details": {"cause_code": "kernel_apply_fence_request_failed",
-                          "cause": "the execution owner has no reconciled active configuration"},
+        "error": {"code": "apply_fence_evidence_failed", "reason": None, "details": {},
+                  "producer": "manager", "cause": cause},
+        "effect_boundary": boundary,
+        "effect_disposition": "known" if boundary == "before_effect" else "unknown",
+        "phase": "accepted",
     }
     failed, failed_row = client.command("/api/scenario/load", {"path": target, "discard_unsaved": True})
     assert failed.status_code == 200, failed.text
@@ -2122,15 +2249,21 @@ def test_load_failed_before_any_effect_restores_the_previous_drafts(
     assert failed_row["end"]["outcome"] == (
         "failed" if boundary == "before_effect" else "unknown"
     )
-    assert failed_row["end"]["code"] == "kernel_apply_fence_request_failed"
+    # The Manager's error whole: its phase code, its producer and the Kernel's
+    # typed cause with the owner's marked text.
+    assert failed_row["end"]["error"]["code"] == "apply_fence_evidence_failed"
+    assert failed_row["end"]["error"]["producer"] == "manager"
+    assert failed_row["end"]["error"]["cause"] == cause
     if boundary == "before_effect":
         assert drafts() == before
         assert state.authoring_workspace.snapshot().as_dict()["project"][
             "document_id"] == "loaded-project"
         assert cell.authoring_admission()["authoring_allowed"] is True
     else:
-        assert drafts() != before
-        assert state.authoring_workspace.project_facts()["document_id"] != "loaded-project"
+        # An unknown effect restores nothing: the Load's own commit stays
+        # (one Apply of the differences, OD-488 (28): no New emptied it).
+        assert state.authoring_workspace.project_facts()["document_id"] == "loaded-project"
+        assert cell.authoring_admission()["authoring_allowed"] is False
 
 
 def test_load_while_run_motion_executes_is_refused_before_any_effect(
@@ -2271,10 +2404,10 @@ def test_new_during_a_component_action_is_refused_before_any_disable_or_claim(
     assert cell.acquires >= 1 and len(cell.applies) == 1
 
 
-def test_load_during_a_component_action_is_refused_before_its_new_disables_or_claims(
+def test_load_during_a_component_action_is_refused_before_it_disables_or_claims(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # OD-194: Load's New step shares New's refusal.
+    # OD-194: Load shares New's refusal.
     target = save_scenario_artifact(
         _document("loaded-project"), str(tmp_path / "loaded-project.scenario"),
         allowed_roots=[str(tmp_path)], overwrite=False,
@@ -2288,9 +2421,9 @@ def test_load_during_a_component_action_is_refused_before_its_new_disables_or_cl
     response, response_row = client.command("/api/scenario/load", {"path": target, "discard_unsaved": True})
     assert response.status_code == 200, response.text
     assert response_row["end"]["outcome"] == "succeeded", response.json()
-    # The New disables both arms; the file's Apply finds them already gone.
+    # The Load disables both enabled arms, then applies once (OD-488 (28)).
     assert sorted(cell.component_actions) == [("arm_a", "disable"), ("arm_b", "disable")]
-    assert cell.acquires >= 1 and len(cell.applies) == 2
+    assert cell.acquires >= 1 and len(cell.applies) == 1
 
 _INVALID_SCENARIO_NAMES = [
     "New cell", "new\tcell", " new_cell", "new_cell ", "-leading", "_leading",
@@ -2579,7 +2712,7 @@ def test_valid_hand_edit_is_loaded_without_rechecking_during_discovery(tmp_path:
         )
     )
     edited = deepcopy(_document("edited")["program_draft"])
-    edited["compatibility"]["tags"] = ["edited-outside"]
+    edited["parameters"][0]["description"] = "edited-outside"
     (target / "program.yaml").write_text(json.dumps(edited) + "\n", encoding="utf-8")
 
     loaded, _ = load_scenario_artifact(
@@ -2766,7 +2899,7 @@ def test_export_copies_scene_meshes_under_the_one_path_rule(tmp_path: Path) -> N
     shapes[0]["mesh_resource_uri"] = str(site / "meshes" / "x.stl")
     shapes[1]["mesh_resource_uri"] = os.path.relpath(site / "meshes" / "x.stl", project)
     original = capture_program_scene_meshes(
-        document["program_draft"], project_folder=project, paths=ProjectPathRule(roots))
+        document["program_draft"], document["deployment_draft"], project_folder=project, paths=ProjectPathRule(roots))
 
     exported = Path(export_scenario_artifact(
         document, str(tmp_path / "out" / "sim_ur10e_pick_and_place.scenario"),
@@ -2774,7 +2907,7 @@ def test_export_copies_scene_meshes_under_the_one_path_rule(tmp_path: Path) -> N
     ))
     reopened, _ = load_scenario_artifact(str(exported), allowed_roots=[str(exported)])
     copied = capture_program_scene_meshes(
-        reopened["program_draft"], project_folder=exported,
+        reopened["program_draft"], reopened["deployment_draft"], project_folder=exported,
         paths=ProjectPathRule([str(exported)]))
     assert all(
         row["resource_uri"].startswith("assets/scene/") for row in copied["meshes"])
@@ -2846,10 +2979,10 @@ def test_export_of_package_model_resources_reloads_to_the_same_activation_input(
     assert content(exported_sources) == content(original_sources)
 
     original_meshes = capture_program_scene_meshes(
-        document["program_draft"], project_folder=project,
+        document["program_draft"], document["deployment_draft"], project_folder=project,
         paths=ProjectPathRule(roots))
     exported_meshes = capture_program_scene_meshes(
-        reloaded["program_draft"], project_folder=exported,
+        reloaded["program_draft"], reloaded["deployment_draft"], project_folder=exported,
         paths=ProjectPathRule([str(out)]))
     assert original_meshes["meshes"]
     assert {row["content_digest"] for row in exported_meshes["meshes"]} == {
@@ -2911,7 +3044,7 @@ def test_load_confirmation_accepts_a_disruptive_impact_in_one_preparation(
         "program_revision": "program-revision",
         "program_outcome": {"kind": "bound", "program_binding_id": "binding"},
         "node_environment_digest": "sha256:" + "3" * 64,
-        "assistant_mode": "forbidden",
+        "assistant_mode": "optional",
         "scene_meshes": [],
     }
 
@@ -3035,6 +3168,7 @@ def test_preparation_admission_refusal_is_marked_only_before_the_claim(
         assert refused.value.detail == {
             "code": code,
             "message": "admission changed",
+            "producer": "headless_api",
             "effect": "none",
         }
     assert Headless.manager_calls == 0
@@ -3631,3 +3765,188 @@ def test_grasp_confirmed_example_requires_confirmation_on_its_mounted_tool() -> 
     assert "required_inputs" not in close
     (base_close,) = _gripper_closes(base["program_draft"]["forest"])
     assert base_close["required_inputs"] == [{"input": "workpiece_grasped", "value": True}]
+
+
+class _PublishingCell(_RunnerKernelCell):
+    """A cell that publishes each Applied activation."""
+
+    def __init__(self) -> None:
+        super().__init__("idle_after_reset")
+        self.requests: list[dict] = []
+        self.apply_initializations: list[str] = []
+        self.publication: dict | None = None
+
+    def prepare_activation(self, request: dict) -> dict:
+        self.requests.append(deepcopy(request))
+        return super().prepare_activation(request)
+
+    def manager_apply(self, body: dict) -> dict:
+        activation = self.prepared_activations[
+            self.requests[-1]["captured_input_digest"]]["prepared_activation"]
+        self.publication = {
+            **{name: activation[name] for name in (
+                "deployment_revision", "retained_bundle_id", "graph_revision",
+                "program_revision", "program_outcome")},
+            "scenario_id": activation["origin"]["scenario_id"],
+            "source_document_digest": activation["origin"]["source_document_digest"],
+        }
+        self.apply_initializations.append(body.get("scene_initialization", "preserve"))
+        reply = super().manager_apply(body)
+        self.current = {name: activation[name]
+                        for name in ("retained_bundle_id", "graph_revision")}
+        if (self.apply_initializations[-1] == "initialize"
+                and activation["program_revision"] is None):
+            self.cycle["scene_clear"] = {
+                "apply_id": reply["apply_id"], "apply_generation": 1, "state": "succeeded"}
+            reply["replay_status"] = "accepted_new"
+        return reply
+
+    def program_applied(self) -> dict:
+        outcome = (self.publication or {}).get("program_outcome")
+        code = ("program_not_selected" if outcome == {"kind": "no_program"}
+                else "program_applied_selection_not_found")
+        raise HeadlessClientError(code, "no Applied Program selection", status_code=409)
+
+
+def _empty_program_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[_PublishingCell, _CommandClient]:
+    from manyforge_composer.backend import routes_draft
+    from manyforge_composer.backend.routes_deployment_draft import (
+        HeadlessApplyPorts,
+        create_deployment_draft_router,
+    )
+
+    cell = _PublishingCell()
+    state = ComposerState(application_start_id=0x3F9A0000000000A1, allowed_fs_roots=[str(tmp_path), str(UNTITLED_SCENARIO_PATH.parent)])
+    state.authoring_admission = AuthoringAdmissionCoordinator(cell, 0x3F9A0000000000A1)  # type: ignore[arg-type]
+    state.headless_client = cell  # type: ignore[assignment]
+    monkeypatch.setattr(state, "published_scenario",
+                        lambda: {"published_scenario": deepcopy(cell.publication)})
+    monkeypatch.setattr(routes_scenario_documents, "program_workspace", routes_draft._workspace)
+    monkeypatch.setattr(routes_draft, "_active_catalog", lambda state: state.node_catalog)
+    monkeypatch.setattr(HeadlessApplyPorts, "_POLL_SECONDS", 0.0)
+    app = FastAPI()
+    for factory in (create_scenario_document_router, create_deployment_draft_router,
+                    routes_draft.create_draft_router):
+        app.include_router(factory(state))
+    return cell, _CommandClient(app, state)
+
+
+def _program_body(client: _CommandClient, cell: _PublishingCell) -> dict:
+    state = client.state
+    identity = state.authoring_workspace.identity()
+    return {
+        "draftId": state.draft_session.draft_id,
+        "expectedDraftRevision": state.draft_session.revision,
+        "expectedAdmissionGeneration": cell.generation,
+        "applicationStartId": _fence(state)["applicationStartId"],
+        "expectedWorkspaceEpoch": identity.workspace_epoch,
+        "expectedWorkspaceRevision": identity.workspace_revision,
+    }
+
+
+def _add_robot(client: _CommandClient) -> None:
+    session = client.state.deployment_draft_session
+    retained = session.retained_state()
+    session.commit_compiled(
+        session.preview_source(json.dumps(_deployment_intent())),
+        draft_id=retained["draft_id"], expected_revision=retained["draft_revision"],
+    )
+
+
+def test_a_robot_applies_saves_and_loads_with_an_empty_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cell, client = _empty_program_client(tmp_path, monkeypatch)
+    # An empty cell (as after New, in a folder the robot's model sits next to).
+    empty = save_scenario_artifact(
+        build_scenario_document(
+            scenario_id="empty_cell", name="empty_cell", description="",
+            program_draft=empty_authoring(client.state.node_catalog),
+            deployment_draft=deepcopy(_UNTITLED_DEPLOYMENT),
+            manyforge_version="1.0.0", last_known_status="unknown"),
+        str(tmp_path / "empty_cell.scenario"), allowed_roots=[str(tmp_path)],
+        overwrite=False)
+    (tmp_path / "model.urdf").write_text('<robot name="fixture"/>\n', encoding="utf-8")
+    response, row = client.command(
+        "/api/scenario/load", {"path": empty, "discard_unsaved": True})
+    assert row["end"]["outcome"] == "succeeded", response.text
+    _add_robot(client)
+
+    response, row = client.command("/api/deployment/apply", {})
+    assert response.status_code == 200, response.text
+    assert row["end"]["outcome"] == "succeeded", row
+    assert cell.requests[-1]["program"] is None
+    assert cell.requests[-1]["deployment"]["components"]
+    # The Manager Apply empties the Scene, through the existing no_program path.
+    assert cell.apply_initializations[-1] == "initialize"
+    program = client.get("/api/program/workspace").json()
+    assert program["applicability"]["applyReady"] is True
+    assert program["applied"]["matchesDraft"] is True
+    assert cell.publication["program_outcome"] == {"kind": "no_program"}
+
+    applies = len(cell.applies)
+    response, row = client.command("/api/deployment/apply", {})
+    assert "deployment_apply_nothing_to_apply" in (response.text + json.dumps(row))
+    assert len(cell.applies) == applies
+
+    target = tmp_path / "robot_only.scenario"
+    saved = client.post("/api/scenario-documents/save", json={
+        **_fence(client.state), **_save_target(target), "description": "",
+        "confirmOverwrite": False})
+    assert saved.status_code == 200, saved.text
+    written, _path, _digest = capture_scenario_artifact(str(target), allowed_roots=[str(tmp_path)])
+    assert written["program_draft"]["forest"] == []
+    assert written["deployment_draft"]["components"]
+
+    response, row = client.command(
+        "/api/scenario/load", {"path": str(target), "discard_unsaved": True})
+    assert row["end"]["outcome"] == "succeeded", response.text
+    assert cell.requests[-1]["program"] is None
+
+
+def test_an_empty_program_replaces_the_applied_one_and_a_partial_one_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cell, client = _empty_program_client(tmp_path, monkeypatch)
+    target = save_scenario_artifact(
+        _document("loaded-project"), str(tmp_path / "loaded-project.scenario"),
+        allowed_roots=[str(tmp_path)], overwrite=False)
+    _response, row = client.command(
+        "/api/scenario/load", {"path": target, "discard_unsaved": True})
+    assert row["end"]["outcome"] == "succeeded", row
+    assert cell.publication["program_outcome"]["kind"] == "bound"
+
+    session = client.state.draft_session
+    session.install_prepared_replacement(
+        session.prepare_new_replacement(client.state.node_catalog))
+    response, row = client.command("/api/program/apply", _program_body(client, cell))
+    assert response.status_code == 200, response.text
+    assert row["end"]["outcome"] == "succeeded", row
+    assert cell.requests[-1]["program"] is None
+    assert cell.publication["program_outcome"] == {"kind": "no_program"}
+    # A Program-only Apply keeps the Scene.
+    assert cell.apply_initializations[-1] == "preserve"
+    applies = len(cell.applies)
+    response, row = client.command("/api/program/apply", _program_body(client, cell))
+    assert "program_apply_nothing_to_apply" in (response.text + json.dumps(row))
+
+    # Scene content without nodes does not form a Program.
+    retained = session.retained_state()
+    retained["authoring"]["scene"] = deepcopy(_PROGRAM_FIXTURE["scene"])
+    retained["draft_revision"] += 1
+    program, diagnostics = derive_candidate(
+        deepcopy(retained["authoring"]), client.state.node_catalog)
+    assert program is None
+    retained["diagnostics"] = diagnostics
+    session.restore_retained_state(retained, client.state.node_catalog)
+    assert client.get("/api/program/workspace").json()["applicability"]["applyReady"] is False
+    for path, body, code in (
+        ("/api/deployment/apply", {}, "activation_input_incomplete"),
+        ("/api/program/apply", _program_body(client, cell),
+         "composer_authoring_draft_incomplete"),
+    ):
+        response, row = client.command(path, body)
+        assert code in (response.text + json.dumps(row)), (path, response.text, row)
+    assert len(cell.applies) == applies

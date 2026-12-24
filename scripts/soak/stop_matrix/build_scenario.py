@@ -4,7 +4,7 @@
 The Scenario ``mock_stop_matrix_cell`` (next to this file) is the two-robot
 Mock bench of ``mock_dual_arm_separate_groups`` (UR5e and Lite 6 behind a
 wall, one motion group per robot) with every node kind the Stop matrix stops
-(plan INDUSTRIAL_EXECUTION_PLAN §5, OD-401), each taken unchanged from the
+(OD-401), each taken unchanged from the
 example that already runs it, except where noted:
 
 - station I/O before the robots (``mock_lite6_io_nodes``): Get input, Wait for
@@ -159,8 +159,6 @@ def _program() -> dict[str, Any]:
         "api_version": workbench["api_version"],
         "blackboard": blackboard,
         "catalog": workbench["catalog"],
-        "compatibility": {"assistant": "forbidden", "requires": [],
-                          "tags": ["dual-robot", "lite6", "stop-matrix", "ur5e"]},
         "execution_groups": GROUPS,
         "forest": [root],
         "parameters": workbench["parameters"],
@@ -199,7 +197,6 @@ def _deployment() -> dict[str, Any]:
     rows["station_io"] = deepcopy(next(row for row in io["components"] if row["component_id"] == "station_io"))
     document = deepcopy(bench)
     document["components"] = [rows[key] for key in sorted(rows)]
-    document["compatibility"] = {"provides": [], "tags": ["dual-robot", "mock", "stop-matrix"]}
     return _relocated(document)
 
 

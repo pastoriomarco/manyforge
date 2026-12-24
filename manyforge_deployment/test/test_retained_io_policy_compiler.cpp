@@ -28,6 +28,7 @@
 namespace {
 namespace c = manyforge::core;
 namespace d = manyforge::deployment;
+namespace l = manyforge::link;
 using V = d::CanonicalValue;
 struct Root final {
   inline static std::atomic<unsigned> sequence{};
@@ -96,6 +97,32 @@ auto logical_arm(const std::filesystem::path &root, const V &config) {
 }
 auto arm(const std::filesystem::path &root, const V &config) {
   return d::test::MaterializeMaintainedInterruptDeployment(root, config);
+}
+
+/// Run `call` and assert it refuses with one typed problem.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path,
+                   const manyforge::core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal at " << path;
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind);
+  }
+}
+
+/// Run `call` and assert it refuses with one typed error of `code` and `reason`.
+template <typename Call>
+void ExpectTypedError(Call call, std::string_view code,
+                      const manyforge::core::ErrorReason reason) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal with " << code;
+  } catch (const manyforge::core::TypedError &error) {
+    EXPECT_EQ(error.code(), std::string(code));
+    EXPECT_TRUE(manyforge::core::HasReason(error.error(), reason));
+  }
 }
 
 TEST(RetainedTcpInventoryTest, MountedToolIsMarkedElsewhereFromTheOtherRobot) {
@@ -358,11 +385,7 @@ TEST(RetainedIoPolicyCompilerTest, PneumaticMappedCoincidentPresetsFailAtActivat
         coincident_gripper_presets);
     FAIL() << "coincident mapped presets must be refused";
   } catch (const c::TypedError &error) {
-    // Typed for the GUI; the message text is unchanged.
     EXPECT_EQ(error.code(), "pneumatic_io_presets_coincident");
-    EXPECT_EQ(std::string(error.what()).rfind(
-                  "Activation Deployment compiler: pneumatic_io_presets_coincident: ", 0),
-              0U);
   }
 }
 
@@ -382,8 +405,13 @@ TEST(RetainedIoPolicyCompilerTest, PneumaticReloadRejectsDuplicatePhysicalValve)
   auto &outputs = gripper->pneumatic_io->outputs;
   ASSERT_EQ(outputs.size(), 2U);
   outputs.back() = outputs.front();
-  EXPECT_THROW((void)d::detail::ProgramBindingConstructionAuthority::seal(std::move(forged)),
-               d::ProgramBindingError);
+  try {
+    (void)d::detail::ProgramBindingConstructionAuthority::seal(std::move(forged));
+    ADD_FAILURE() << "a repeated physical valve was sealed";
+  } catch (const c::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "pneumatic_io.outputs");
+    EXPECT_EQ(error.problem().problem, c::ProblemKind::duplicate);
+  }
 
   // A structurally valid route with changed valve polarity must also fail
   // contextual reload against the exact retained Deployment mapping.
@@ -398,9 +426,9 @@ TEST(RetainedIoPolicyCompilerTest, PneumaticReloadRejectsDuplicatePhysicalValve)
   first.open_value = !first.open_value;
   first.close_value = !first.close_value;
   const auto resealed = d::detail::ProgramBindingConstructionAuthority::seal(std::move(changed));
-  EXPECT_THROW((void)d::reload_verified_program_binding(resealed->canonical_bytes(),
-                  *product.bundle, *product.model_map, catalog_source),
-               d::ProgramBindingError);
+  ExpectProblem([&] { (void)d::reload_verified_program_binding(resealed->canonical_bytes(),
+                  *product.bundle, *product.model_map, catalog_source); },
+                "target_bindings.pneumatic_io", c::ProblemKind::mismatch);
 }
 
 TEST(RetainedIoPolicyCompilerTest,
@@ -416,7 +444,7 @@ TEST(RetainedIoPolicyCompilerTest,
   ASSERT_NE(reloaded, nullptr);
   const auto compiled =
       d::compile_retained_io_policies(nullptr, nullptr, *reloaded);
-  ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+  ASSERT_TRUE(compiled.ok()) << c::ErrorJson(compiled.error());
   ASSERT_EQ(compiled.value().activation_policies.size(), 2U);
   EXPECT_TRUE(std::holds_alternative<c::IoActivationEverythingScopeDTO>(
       compiled.value().activation_policies[0].scope));
@@ -476,8 +504,8 @@ TEST(RetainedIoPolicyCompilerTest,
       d::compile_retained_io_policies(nullptr, nullptr, *defaults.bundle);
   const auto failing_compiled =
       d::compile_retained_io_policies(nullptr, nullptr, *reloaded);
-  ASSERT_TRUE(stop_compiled.ok()) << stop_compiled.error().message;
-  ASSERT_TRUE(failing_compiled.ok()) << failing_compiled.error().message;
+  ASSERT_TRUE(stop_compiled.ok()) << c::ErrorJson(stop_compiled.error());
+  ASSERT_TRUE(failing_compiled.ok()) << c::ErrorJson(failing_compiled.error());
   ASSERT_EQ(stop_compiled.value().activation_policies.size(), 1U);
   ASSERT_EQ(failing_compiled.value().activation_policies.size(), 1U);
   const auto &stop = stop_compiled.value().activation_policies.front();
@@ -503,7 +531,7 @@ TEST(RetainedIoPolicyCompilerTest, GlobalNotifyCompilesWithoutAfterStop) {
   EXPECT_EQ(sealed->as_array().front().find_object_member("after_stop"),
             nullptr);
   const auto compiled = d::compile_retained_io_policies(nullptr, nullptr, *retained.bundle);
-  ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+  ASSERT_TRUE(compiled.ok()) << c::ErrorJson(compiled.error());
   ASSERT_EQ(compiled.value().activation_policies.size(), 1U);
   const auto &notify = compiled.value().activation_policies.front();
   EXPECT_EQ(notify.on_trip, c::IoRuleOnTripDTO::kNotify);
@@ -518,7 +546,7 @@ TEST(RetainedIoPolicyCompilerTest,
   auto selected = select(root.path, *fixture.bundle);
   const auto compiled = d::compile_retained_io_policies(
       *selected.program, *selected.binding, *fixture.bundle);
-  ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+  ASSERT_TRUE(compiled.ok()) << c::ErrorJson(compiled.error());
   ASSERT_EQ(compiled.value().referenced_deployment_blackboard_keys.size(), 1U);
   EXPECT_EQ(compiled.value().referenced_deployment_blackboard_keys[0].name,
             "ready");
@@ -549,7 +577,7 @@ TEST(RetainedIoPolicyCompilerTest,
                    .ok());
   const auto no_program =
       d::compile_retained_io_policies(nullptr, nullptr, *fixture.bundle);
-  ASSERT_TRUE(no_program.ok()) << no_program.error().message;
+  ASSERT_TRUE(no_program.ok()) << c::ErrorJson(no_program.error());
   ASSERT_EQ(no_program.value().activation_policies.size(), 1U);
   EXPECT_EQ(no_program.value().activation_policies.front().condition, nullptr);
   EXPECT_EQ(
@@ -567,9 +595,9 @@ TEST(RetainedIoPolicyCompilerTest,
                          authored, {"program-revision", "manyforge.program.v5",
                                     "program_revision"})));
   d::FilesystemCatalogArtifactStore catalog(root.path);
-  EXPECT_THROW(d::verify_program_binding_contract(d::canonical_json(authored),
-                                                  *fixture.bundle, selected.map, catalog),
-               d::ProgramContractError);
+  ExpectProblem([&] { (void)d::verify_program_binding_contract(d::canonical_json(authored),
+                                                  *fixture.bundle, selected.map, catalog); },
+                "program.blackboard.keys[interrupt_state.guard]", c::ProblemKind::not_allowed);
 }
 
 TEST(RetainedIoPolicyCompilerTest,
@@ -580,7 +608,7 @@ TEST(RetainedIoPolicyCompilerTest,
   auto selected = select(root.path, *fixture.bundle, true);
   const auto compiled = d::compile_retained_io_policies(
       *selected.program, *selected.binding, *fixture.bundle);
-  ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+  ASSERT_TRUE(compiled.ok()) << c::ErrorJson(compiled.error());
   const auto *scope = std::get_if<c::IoActivationExecutionGroupsScopeDTO>(
       &compiled.value().activation_policies[0].scope);
   ASSERT_NE(scope, nullptr);
@@ -606,12 +634,15 @@ TEST(RetainedIoPolicyCompilerTest,
   const auto unknown = d::compile_retained_io_policies(
       *logical.program, *logical.binding, *fixture.bundle);
   ASSERT_FALSE(unknown.ok());
-  EXPECT_EQ(unknown.error().details.at("reason"),
-            "global_interrupt_group_unbound");
-  EXPECT_EQ(unknown.error().details.at("rule_id"), "guard");
-  EXPECT_EQ(unknown.error().details.at("group_id"), "arm_group");
-  EXPECT_NE(unknown.error().message.find("rule guard"), std::string::npos);
-  EXPECT_NE(unknown.error().message.find("group arm_group"), std::string::npos);
+  EXPECT_EQ(unknown.error().code, "invalid_request");
+  ASSERT_TRUE(unknown.error().reason.has_value());
+  EXPECT_EQ(l::EnumNameErrorReason(*unknown.error().reason),
+            std::string_view("global_interrupt_group_unbound"));
+  const auto *unknown_details =
+      c::DetailsOf<l::ErrorDetailsInvalidRequestT>(unknown.error());
+  ASSERT_NE(unknown_details, nullptr);
+  EXPECT_EQ(unknown_details->rule_id, "guard");
+  EXPECT_EQ(unknown_details->group_id, "arm_group");
   Root io_root;
   auto io_rules = V(V::Array{rule(groups("inspect"), true)});
   const auto io = d::test::materialize_boolean_io_retained_fixture(
@@ -619,12 +650,15 @@ TEST(RetainedIoPolicyCompilerTest,
   const auto no_program =
       d::compile_retained_io_policies(nullptr, nullptr, *io.bundle);
   ASSERT_FALSE(no_program.ok());
-  EXPECT_EQ(no_program.error().details.at("reason"),
-            "global_interrupt_program_binding_missing");
-  EXPECT_EQ(no_program.error().details.at("rule_id"), "guard");
-  EXPECT_EQ(no_program.error().details.at("group_id"), "inspect");
-  EXPECT_NE(no_program.error().message.find("Applied Program"), std::string::npos);
-  EXPECT_NE(no_program.error().message.find("group inspect"), std::string::npos);
+  EXPECT_EQ(no_program.error().code, "invalid_request");
+  ASSERT_TRUE(no_program.error().reason.has_value());
+  EXPECT_EQ(l::EnumNameErrorReason(*no_program.error().reason),
+            std::string_view("global_interrupt_program_binding_missing"));
+  const auto *no_program_details =
+      c::DetailsOf<l::ErrorDetailsInvalidRequestT>(no_program.error());
+  ASSERT_NE(no_program_details, nullptr);
+  EXPECT_EQ(no_program_details->rule_id, "guard");
+  EXPECT_EQ(no_program_details->group_id, "inspect");
   const auto nonmoving = select(io_root.path, *io.bundle);
   const auto empty = d::compile_retained_io_policies(
       *nonmoving.program, *nonmoving.binding, *io.bundle);
@@ -649,8 +683,10 @@ TEST(RetainedIoPolicyCompilerTest,
       explicit_compiled.value(), *explicit_io.bundle, &explicit_selected.map,
       {});
   ASSERT_FALSE(unavailable.ok());
-  EXPECT_EQ(unavailable.error().details.at("reason"),
-            "io_rule_stop_entry_target_unqualified");
+  EXPECT_EQ(unavailable.error().code, "invalid_request");
+  ASSERT_TRUE(unavailable.error().reason.has_value());
+  EXPECT_EQ(l::EnumNameErrorReason(*unavailable.error().reason),
+            std::string_view("io_rule_stop_entry_target_unqualified"));
 }
 
 TEST(RetainedIoPolicyCompilerTest,
@@ -678,7 +714,7 @@ TEST(RetainedIoPolicyCompilerTest,
   }
   const auto valid = d::validate_global_io_stop_entries(
       compiled.value(), *fixture.bundle, &selected.map, artifacts);
-  ASSERT_TRUE(valid.ok()) << valid.error().details.at("reason");
+  ASSERT_TRUE(valid.ok()) << c::ErrorJson(valid.error());
   EXPECT_FALSE(d::validate_global_io_stop_entries(
                    compiled.value(), *fixture.bundle, &selected.map, {})
                    .ok());
@@ -703,16 +739,15 @@ TEST(RetainedIoPolicyCompilerTest,
   auto wrong_selected = select(invalid_root.path, *wrong.bundle, true);
   d::FilesystemCatalogArtifactStore wrong_catalog(invalid_root.path);
   d::FilesystemRawArtifactStore wrong_raw(invalid_root.path);
-  EXPECT_THROW(
-      d::assemble_prepared_activation(
+  ExpectTypedError([&] { (void)d::assemble_prepared_activation(
           {d::PreparedScenarioOrigin{
                "global.apply.fixture",
                c::ContentDigest("sha256:" + std::string(64U, 'a')),
                "/fixtures/global-apply.scenario"},
            c::ContentDigest("sha256:" + std::string(64U, 'b')), "optional"},
           *wrong.bundle, wrong_selected.map, *wrong_selected.program,
-          wrong_catalog, wrong_raw),
-      d::PreparedActivationInputError);
+          wrong_catalog, wrong_raw); },
+                "invalid_request", c::ErrorReason::io_rule_stop_entry_not_qualified);
 }
 
 TEST(RetainedIoPolicyCompilerTest,
@@ -730,9 +765,14 @@ TEST(RetainedIoPolicyCompilerTest,
     ASSERT_FALSE(qualification.ok());
     const std::string expected = missing_group ? "global_interrupt_group_unbound"
                                                : "global_rule_key_undeclared";
-    EXPECT_EQ(qualification.error().details.at("reason"), expected);
-    EXPECT_EQ(qualification.error().details.at("rule_id"), "guard");
-    EXPECT_EQ(qualification.error().details.at(missing_group ? "group_id" : "key"),
+    EXPECT_EQ(qualification.error().code, "invalid_request");
+    ASSERT_TRUE(qualification.error().reason.has_value());
+    EXPECT_EQ(l::EnumNameErrorReason(*qualification.error().reason), expected);
+    const auto *qualified =
+        c::DetailsOf<l::ErrorDetailsInvalidRequestT>(qualification.error());
+    ASSERT_NE(qualified, nullptr);
+    EXPECT_EQ(qualified->rule_id, "guard");
+    EXPECT_EQ(missing_group ? qualified->group_id : qualified->key,
               missing_group ? "arm_group" : "ready");
     d::FilesystemCatalogArtifactStore catalog(root.path);
     d::FilesystemRawArtifactStore raw(root.path);
@@ -746,12 +786,16 @@ TEST(RetainedIoPolicyCompilerTest,
           *fixture.bundle, selected.map, *selected.program,
           catalog, raw));
       FAIL() << "A selected Program without the required group/key must refuse";
-    } catch (const d::PreparedActivationInputError &error) {
-      const std::string message = error.what();
-      EXPECT_NE(message.find(expected), std::string::npos);
-      EXPECT_NE(message.find("rule guard"), std::string::npos);
-      EXPECT_NE(message.find(missing_group ? "group arm_group" : "key ready"),
-                std::string::npos);
+    } catch (const c::TypedError &error) {
+      // The qualification's own typed refusal, names kept in its details.
+      EXPECT_EQ(error.code(), "invalid_request");
+      ASSERT_TRUE(error.error().reason.has_value());
+      EXPECT_EQ(l::EnumNameErrorReason(*error.error().reason), expected);
+      const auto *details = c::DetailsOf<l::ErrorDetailsInvalidRequestT>(error.error());
+      ASSERT_NE(details, nullptr);
+      EXPECT_EQ(details->rule_id, "guard");
+      EXPECT_EQ(missing_group ? details->group_id : details->key,
+                missing_group ? "arm_group" : "ready");
     }
   }
 }
@@ -876,13 +920,12 @@ TEST(RetainedIoPolicyCompilerTest,
       const auto compiled = d::compile_retained_io_policies(
           *selected.program, *selected.binding, *fixture.bundle);
       if (declared) {
-        ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+        ASSERT_TRUE(compiled.ok()) << c::ErrorJson(compiled.error());
         ASSERT_EQ(compiled.value().referenced_deployment_blackboard_keys.size(),
                   1U);
       } else {
         ASSERT_FALSE(compiled.ok());
-        EXPECT_EQ(compiled.error().details.at("reason"),
-                  "interrupt_key_initial_required");
+        EXPECT_EQ(compiled.error().code, "interrupt_key_initial_required");
       }
     }
   }
@@ -921,12 +964,11 @@ TEST(RetainedIoPolicyCompilerTest,
       const auto compiled = d::compile_program_io_conditions(
           *selected.program, *selected.binding, *fixture.bundle);
       if (declared) {
-        ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+        ASSERT_TRUE(compiled.ok()) << c::ErrorJson(compiled.error());
         ASSERT_EQ(compiled.value().program_node_conditions.size(), 1U);
       } else {
         ASSERT_FALSE(compiled.ok());
-        EXPECT_EQ(compiled.error().details.at("reason"),
-                  "interrupt_key_initial_required");
+        EXPECT_EQ(compiled.error().code, "interrupt_key_initial_required");
       }
     }
   }
@@ -963,7 +1005,7 @@ TEST(RetainedIoPolicyCompilerTest, NodeRuleOnALinearMoveCompilesLikeAJointMove) 
       const auto selected = select(root.path, *fixture.bundle, true, true, &actual);
       const auto compiled = d::compile_program_io_conditions(
           *selected.program, *selected.binding, *fixture.bundle);
-      ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+      ASSERT_TRUE(compiled.ok()) << c::ErrorJson(compiled.error());
       ASSERT_EQ(compiled.value().program_node_conditions.size(), 1U);
       const auto &node_rule = compiled.value().program_node_conditions.front().node_rule;
       ASSERT_TRUE(node_rule.has_value());
@@ -996,15 +1038,14 @@ TEST(RetainedIoPolicyCompilerTest,
     const auto compiled = d::compile_retained_io_policies(
         *selected.program, *selected.binding, *fixture.bundle);
     ASSERT_FALSE(compiled.ok());
-    EXPECT_EQ(compiled.error().details.at("reason"),
-              "global_rule_state_operand_unsupported");
-    EXPECT_EQ(compiled.error().details.at("key"),
-              actual ? "interrupt_state.guard" : "interrupt_state.foreign");
+    EXPECT_EQ(compiled.error().code, "global_rule_state_operand_unsupported");
+    const auto *operand = c::DetailsOf<l::ErrorDetailsBlackboardT>(compiled.error());
+    ASSERT_NE(operand, nullptr);
+    EXPECT_EQ(operand->key, actual ? "interrupt_state.guard" : "interrupt_state.foreign");
     const auto no_program =
         d::compile_retained_io_policies(nullptr, nullptr, *fixture.bundle);
     ASSERT_FALSE(no_program.ok());
-    EXPECT_EQ(no_program.error().details.at("reason"),
-              "global_rule_state_operand_unsupported");
+    EXPECT_EQ(no_program.error().code, "global_rule_state_operand_unsupported");
   }
 }
 
@@ -1029,7 +1070,7 @@ TEST(
                                *fixture.bundle, true, true, &authored);
   const auto compiled = d::compile_program_io_conditions(
       *selected.program, *selected.binding, *fixture.bundle);
-  ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+  ASSERT_TRUE(compiled.ok()) << c::ErrorJson(compiled.error());
   ASSERT_EQ(compiled.value().program_node_conditions.size(), 1U);
   ASSERT_EQ(compiled.value().referenced_program_blackboard_keys.size(), 1U);
   EXPECT_EQ(compiled.value().referenced_program_blackboard_keys.front().name,
@@ -1057,15 +1098,21 @@ TEST(
   const auto missing = d::compile_retained_io_policies(
       *selected.program, *selected.binding, *fixture.bundle);
   ASSERT_FALSE(missing.ok());
-  EXPECT_EQ(missing.error().details.at("reason"), "global_rule_key_undeclared");
-  EXPECT_EQ(missing.error().details.at("rule_id"), "guard");
-  EXPECT_EQ(missing.error().details.at("key"), "count");
-  EXPECT_EQ(missing.error().details.at("condition_reason"),
-            "interrupt_condition_key_refused");
+  EXPECT_EQ(missing.error().code, "invalid_request");
+  ASSERT_TRUE(missing.error().reason.has_value());
+  EXPECT_EQ(l::EnumNameErrorReason(*missing.error().reason),
+            std::string_view("global_rule_key_undeclared"));
+  const auto *missing_details =
+      c::DetailsOf<l::ErrorDetailsInvalidRequestT>(missing.error());
+  ASSERT_NE(missing_details, nullptr);
+  EXPECT_EQ(missing_details->rule_id, "guard");
+  EXPECT_EQ(missing_details->key, "count");
+  ASSERT_NE(missing.error().cause, nullptr);
+  EXPECT_EQ(missing.error().cause->code, "interrupt_condition_key_refused");
   // Without a Program, the entire rule waits without any inferred key kind.
   const auto absent =
       d::compile_retained_io_policies(nullptr, nullptr, *fixture.bundle);
-  ASSERT_TRUE(absent.ok()) << absent.error().message;
+  ASSERT_TRUE(absent.ok()) << c::ErrorJson(absent.error());
   ASSERT_EQ(absent.value().activation_policies.size(), 1U);
   EXPECT_EQ(absent.value().activation_policies.front().condition, nullptr);
   EXPECT_EQ(absent.value().activation_policies.front().waiting_for_program_keys,
@@ -1094,7 +1141,7 @@ TEST(
     const auto compiled = d::compile_retained_io_policies(
         *actual.program, *actual.binding, *fixture.bundle);
     if (initialized) {
-      ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+      ASSERT_TRUE(compiled.ok()) << c::ErrorJson(compiled.error());
       ASSERT_EQ(compiled.value().referenced_deployment_blackboard_keys.size(),
                 2U);
       EXPECT_EQ(compiled.value().referenced_deployment_blackboard_keys[0].name,
@@ -1104,8 +1151,7 @@ TEST(
           c::IoConditionValueKind::kInt64);
     } else {
       ASSERT_FALSE(compiled.ok());
-      EXPECT_EQ(compiled.error().details.at("reason"),
-                "interrupt_key_initial_required");
+      EXPECT_EQ(compiled.error().code, "interrupt_key_initial_required");
     }
   }
 }
@@ -1129,10 +1175,10 @@ TEST(RetainedIoPolicyCompilerTest,
         select(root.path, *fixture.bundle, false, true, &authored);
     const auto global = d::compile_retained_io_policies(
         *selected.program, *selected.binding, *fixture.bundle);
-    ASSERT_TRUE(global.ok()) << global.error().message;
+    ASSERT_TRUE(global.ok()) << c::ErrorJson(global.error());
     const auto nodes = d::compile_program_io_conditions(
         *selected.program, *selected.binding, *fixture.bundle);
-    ASSERT_TRUE(nodes.ok()) << nodes.error().message;
+    ASSERT_TRUE(nodes.ok()) << c::ErrorJson(nodes.error());
     EXPECT_TRUE(nodes.value().program_node_conditions.empty());
     EXPECT_EQ(selected.program->normalized_program_root(), authored);
   }
@@ -1153,7 +1199,7 @@ TEST(
       root.path, true, false, false, false, false, &rules);
   const auto waiting =
       d::compile_retained_io_policies(nullptr, nullptr, *fixture.bundle);
-  ASSERT_TRUE(waiting.ok()) << waiting.error().message;
+  ASSERT_TRUE(waiting.ok()) << c::ErrorJson(waiting.error());
   ASSERT_EQ(waiting.value().activation_policies.size(), 2U);
   const auto &guard = waiting.value().activation_policies[0];
   const auto &independent = waiting.value().activation_policies[1];
@@ -1172,7 +1218,7 @@ TEST(
   const auto selected = select(root.path, *fixture.bundle);
   const auto complete = d::compile_retained_io_policies(
       *selected.program, *selected.binding, *fixture.bundle);
-  ASSERT_TRUE(complete.ok()) << complete.error().message;
+  ASSERT_TRUE(complete.ok()) << c::ErrorJson(complete.error());
   ASSERT_EQ(complete.value().activation_policies.size(), 2U);
   for (const auto &policy : complete.value().activation_policies) {
     EXPECT_NE(policy.condition, nullptr);
@@ -1188,9 +1234,15 @@ TEST(
   const auto refused = d::compile_retained_io_policies(
       *missing.program, *missing.binding, *fixture.bundle);
   ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().details.at("reason"), "global_rule_key_undeclared");
-  EXPECT_EQ(refused.error().details.at("rule_id"), "guard");
-  EXPECT_EQ(refused.error().details.at("key"), "ready");
+  EXPECT_EQ(refused.error().code, "invalid_request");
+  ASSERT_TRUE(refused.error().reason.has_value());
+  EXPECT_EQ(l::EnumNameErrorReason(*refused.error().reason),
+            std::string_view("global_rule_key_undeclared"));
+  const auto *refused_details =
+      c::DetailsOf<l::ErrorDetailsInvalidRequestT>(refused.error());
+  ASSERT_NE(refused_details, nullptr);
+  EXPECT_EQ(refused_details->rule_id, "guard");
+  EXPECT_EQ(refused_details->key, "ready");
 }
 
 TEST(RetainedIoPolicyCompilerTest,
@@ -1240,7 +1292,7 @@ TEST(RetainedIoPolicyCompilerTest,
     EXPECT_EQ(found->value_type, c::IoSignalValueType::kBoolean);
   }
   const auto checked = d::compile_program_io_conditions(*program, *binding, bundle);
-  ASSERT_TRUE(checked.ok()) << checked.error().message;
+  ASSERT_TRUE(checked.ok()) << c::ErrorJson(checked.error());
   ASSERT_EQ(checked.value().program_node_conditions.size(), 2U);
   const auto find_node = [&](std::string_view id) {
     return std::find_if(checked.value().program_node_conditions.begin(),

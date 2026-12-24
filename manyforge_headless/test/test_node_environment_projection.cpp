@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -122,17 +123,26 @@ TEST(NodeEnvironmentProjection,
             std::string::npos);
   EXPECT_NE(bytes.find("\"adapter_build_qualified\":true"), std::string::npos);
   EXPECT_EQ(bytes.find("\"adapter_build_qualified\":false"), std::string::npos);
-  // motion.set_tcp, rules.set_active, io.clear_outside_change, Ask operator
-  // and Stop motion groups (53 nodes: 52 since the node example's removal,
-  // and io.set_outputs since catalog 5.1.0, OD-432);
-  // only the nodes the Program runner executes itself (pure ones and the
-  // OD-342 pair) have a healthy owner in the empty package.
-  EXPECT_EQ(Count(bytes, "\"adapter_build_qualified\":true"), 53U);
+  // Exchange data is build-qualified. The empty package has no device
+  // owner or binding for it.
+  EXPECT_EQ(Count(bytes, "\"adapter_build_qualified\":true"), 58U);
   EXPECT_EQ(Count(bytes, "\"adapter_build_qualified\":false"), 0U);
   EXPECT_NE(bytes.find("\"binding_available\":false"), std::string::npos);
-  EXPECT_NE(bytes.find("\"owner_health_available\":false"), std::string::npos);
   EXPECT_EQ(Count(bytes, "\"owner_health_available\":true"), 16U);
-  EXPECT_EQ(Count(bytes, "\"owner_health_available\":false"), 37U);
+  EXPECT_EQ(Count(bytes, "\"owner_health_available\":false"), 42U);
+  const auto *availability = available.find_object_member("availability");
+  ASSERT_NE(availability, nullptr);
+  const auto *implementations = availability->find_object_member("implementations");
+  ASSERT_NE(implementations, nullptr);
+  const auto &rows = implementations->as_array();
+  const auto exchange = std::find_if(rows.begin(), rows.end(), [](const auto &row) {
+    return row.find_object_member("node_id")->as_string() == "data.exchange";
+  });
+  ASSERT_NE(exchange, rows.end());
+  EXPECT_EQ(exchange->find_object_member("implementation_id")->as_string(), "data_exchange_v1");
+  EXPECT_TRUE(exchange->find_object_member("adapter_build_qualified")->as_bool());
+  EXPECT_FALSE(exchange->find_object_member("binding_available")->as_bool());
+  EXPECT_FALSE(exchange->find_object_member("owner_health_available")->as_bool());
   EXPECT_EQ(bytes.find("\"cclc_node_adapter_unavailable_until_i7\""),
             std::string::npos);
   EXPECT_EQ(bytes.find("\"kernel_policy_node_adapter_unavailable_until_i8\""),

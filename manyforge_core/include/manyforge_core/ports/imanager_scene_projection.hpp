@@ -3,6 +3,7 @@
 #include <manyforge_core/types/configuration_fence.hpp>
 #include <manyforge_core/types/projection_bootstrap.hpp>
 #include <manyforge_core/types/projection_maintenance.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 
 namespace manyforge::core {
@@ -26,6 +27,10 @@ struct QualifiedSceneConfigurationAdoptionRequestDTO final {
   LogicalSceneSnapshotIdentityDTO expected_snapshot_identity;
   RetainedBundleDTO candidate_retained_bundle;
   std::vector<ProjectionExecutionHostBindingDTO> execution_host_bindings;
+  /// Sorted, distinct retained component ids whose observed sets this Apply
+  /// removes. The original Manager captures this from its component delta and
+  /// the camera placement in the verified bundles.
+  std::vector<ControllableComponentId> invalidated_perception_components{};
 
   friend bool operator==(const QualifiedSceneConfigurationAdoptionRequestDTO&,
                          const QualifiedSceneConfigurationAdoptionRequestDTO&) = default;
@@ -76,23 +81,27 @@ class IManagerSceneProjectionMaintenancePort {
   StageOriginalManagerConfigurationAdoption(
       const QualifiedSceneConfigurationAdoptionRequestDTO&,
       const ApplyFenceAcquireAttemptQueryDTO&) {
-    throw std::runtime_error("original Manager Scene configuration staging is unavailable");
+    throw TypedError(MakeError(ErrorCode::kUnsupportedCapability,
+                                ErrorReason::original_manager_configuration_adoption_unsupported));
   }
   [[nodiscard]] virtual std::vector<ProjectionHealthDTO>
   ReadOriginalManagerConfigurationAdoptionProjectionHealth(
       const QualifiedSceneConfigurationAdoptionRequestDTO&,
       const ApplyFenceAcquireAttemptQueryDTO&) {
-    throw std::runtime_error("original Manager Scene configuration staging read is unavailable");
+    throw TypedError(MakeError(ErrorCode::kUnsupportedCapability,
+                                ErrorReason::original_manager_configuration_adoption_unsupported));
   }
   [[nodiscard]] virtual ProjectionMaintenanceInitializationStatusDTO
   BeginOriginalManagerConfigurationAdoption(const QualifiedSceneConfigurationAdoptionRequestDTO&) {
-    throw std::runtime_error("original Manager Scene configuration adoption is unavailable");
+    throw TypedError(MakeError(ErrorCode::kUnsupportedCapability,
+                                ErrorReason::original_manager_configuration_adoption_unsupported));
   }
   [[nodiscard]] virtual ProjectionMaintenanceInitializationStatusDTO
   CompleteOriginalManagerConfigurationAdoption(
       const QualifiedSceneConfigurationAdoptionRequestDTO&,
       const ActiveBundlePublicationReceiptDTO&) {
-    throw std::runtime_error("original Manager Scene configuration adoption is unavailable");
+    throw TypedError(MakeError(ErrorCode::kUnsupportedCapability,
+                                ErrorReason::original_manager_configuration_adoption_unsupported));
   }
   /// Ends the configuration adoption of an Apply that ended failed: completes
   /// it with the Apply's recorded publication, or ends it without one. Local
@@ -100,7 +109,8 @@ class IManagerSceneProjectionMaintenancePort {
   virtual void EndOriginalManagerConfigurationAdoption(
       const ApplyId&, ApplyGeneration,
       const std::optional<ActiveBundlePublicationReceiptDTO>&) {
-    throw std::runtime_error("original Manager Scene configuration adoption end is unavailable");
+    throw TypedError(MakeError(ErrorCode::kUnsupportedCapability,
+                                ErrorReason::original_manager_configuration_adoption_unsupported));
   }
 
   /// Observes the exact current native set. It never creates or replaces a

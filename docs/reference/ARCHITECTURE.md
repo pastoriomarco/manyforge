@@ -49,7 +49,7 @@ when any of them exits:
 
 | Process | Started as | Port | Role |
 | --- | --- | --- | --- |
-| Program runner | `manyforge_program_engine` (started by the Manager under the role `program_runner`) | (local sockets) | Program cycle: tree ticking, Run/Reset, cycle journal; Headless sends its commands and follows its control state over two private sockets in the Manager run root |
+| Program runner | `manyforge_program_engine` (started by the Manager under the role `program_runner`) | (local sockets) | Program cycle: tree ticking, Run/Reset; Headless sends its commands and follows its control state over two private sockets in the Manager run root |
 | Headless API | `python -m manyforge_headless_api serve` (started by the Manager) | 9010 | REST/WebSocket over the owners: components, cell latch, readiness, I/O, cycle, history, alarms |
 | Manager | `manyforge_manager_daemon` | (local sockets) | The application's one supervisor: mints the application start identity, starts and stops the other processes and the execution host; Apply journal and convergence |
 | Execution host | `manyforge_ros2_control_execution_host` (started by the Manager) | — | Kernel, planner, collision, component adapters and their processes (`ros2_control.launch.py`, drivers, bridges, the AI assistant's host and bridge) |
@@ -657,8 +657,15 @@ used alike by the GUI, REST and MCP:
   `disable` fails is stopped the same way, and the failure shows on its
   row. Affected components end `prepared`, not enabled, on every lane;
 - `POST /api/scenario/new` empties the cell (Apply of the built-in Untitled
-  Scenario); it always works;
-- `POST /api/scenario/load` is New, then Apply of the Scenario file.
+  Scenario); it always works. At start Composer opens only the Drafts of that
+  Scenario, without an Apply, unless a Scenario is applied or a Draft is open;
+- `POST /api/scenario/load` applies the differences from the current cell once.
+  It disables enabled components first and refuses installation if a kept
+  component fails to disable or remains enabled. A fault alone does not
+  replace a live component. Apply rebuilds exited processes and restarts
+  launches whose controller load ended unsuccessfully. Preparation follows
+  installation. Check the component rows for individual failures. A failure
+  before any effect leaves the current cell unchanged.
 
 Apply is refused while a Program run is in progress
 (`apply_refused_run_in_progress`) and allowed during a cell latch. Global
@@ -670,10 +677,10 @@ checks that refuse before any effect have passed, with
 `step`, `accepted_at_ns`, `end`). A refusal before any effect is the reply
 itself. The row then shows the step the command is in (`resetting_cycle`,
 `previewing`, `disabling`, `applying`, `clearing_scene`,
-`preparing_components`, and `emptying` for Load's New) with `step_source`
+`preparing_components`) with `step_source`
 naming the status that carries the step's detail, and ends `succeeded`,
-`refused`, `failed`, `interrupted` or `unknown` with a typed code and the
-component rows. The command in progress and the last 8 ended rows are
+`refused`, `failed`, `interrupted` or `unknown` with the typed error whole
+(`end.error`); the component rows are the row's `components`. The command in progress and the last 8 ended rows are
 published as `apply_commands` in the Composer's control state and in
 `GET /api/deployment/workspace`. The same `request_key` sent again returns the
 same row and runs nothing.
@@ -843,8 +850,8 @@ blocks motion and clears by itself once a batch writes everything and leaves
 the queue empty. The journal's `journal_metadata.records_lost` becomes 1 once
 records of that start were lost, and shutdown logs one
 `operation_journal_records_lost` line with the count of records not written.
-A row's `occurred_at_wall` is the wall time of its
-action, not of the write. A cell-admission claim is two rows,
+A row's `occurred_at_utc_ns` (integer UTC nanoseconds) is the wall time of
+its action, not of the write. A cell-admission claim is two rows,
 `cell_claim_acquired` and `cell_claim_released`. The writer removes old
 finished operations and keeps unfinished ones; only after records were lost
 (a full queue or a failed write) does it bound the unfinished ones as well,
@@ -866,7 +873,7 @@ Exposed through:
 - `GET /api/execution/alarms` — current four-state alarm snapshot, manager/
   source reconciliation, and bounded lifecycle history; acknowledgement routes
   are revision/activation fenced.
-- MCP `manyforge_execution_status` — the same, for assistant/debug tooling.
+- MCP `manyforge_read_control_state` — the same, for assistant/debug tooling.
 
 ### Typed errors and the error catalog
 
@@ -906,9 +913,13 @@ A refusal carries one carrier everywhere: `{code, message, details}` plus the
 The error catalog `manyforge_core/resources/error_catalog.tsv` has one line per
 code: `code`, compact text, full text. The area is the code prefix. The
 generator `manyforge_core/tools/generate_error_catalog.py` renders C++, Python
-and TypeScript constants (nothing reads the file at runtime), and
+and TypeScript constants (nothing reads the file at runtime; clients read the
+same compact and full texts at `GET /api/error-catalog`, built from the
+generated Python table), and
 `scripts/ci/check-error-catalog.py` refuses a code used at an error-construction
-site that has no row. Codes built at runtime are not seen by that check. The GUI
+site that has no row, and an informational `event` row used as an error code
+(or an error code used as an event). A History row's `code` is its typed error's
+code or its event token. Codes built at runtime are not seen by that check. The GUI
 shows a refusal's compact text, with the full text and the producer's message as
 detail; a code without a row shows the producer's message.
 

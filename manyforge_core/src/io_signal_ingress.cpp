@@ -102,7 +102,7 @@ Result<std::unique_ptr<IoSignalIngress>> IoSignalIngress::Create(
     std::shared_ptr<IoSignalSubsystem> signals) {
   using Reply = Result<std::unique_ptr<IoSignalIngress>>;
   if (!signals)
-    return Reply::Err({"invalid_request", "I/O ingress requires its signal subsystem", {}});
+    return Reply::Err(MakeError(ErrorCode::kInvalidRequest, ErrorReason::io_ingress_signal_subsystem_required));
   const auto configuration = signals->IngressConfiguration();
   if (!configuration.ok()) return Reply::Err(configuration.error());
   return Reply::Ok(std::unique_ptr<IoSignalIngress>(
@@ -166,7 +166,7 @@ void IoSignalIngress::NotifyLoss(const IoIngressLossNotificationDTO& loss) noexc
 Result<IoIngressDrainResultDTO> IoSignalIngress::Drain(std::size_t maximum_events) {
   using Reply = Result<IoIngressDrainResultDTO>;
   if (maximum_events == 0)
-    return Reply::Err({"invalid_request", "I/O drain work bound must be positive", {}});
+    return Reply::Err(MakeError(ErrorCode::kInvalidRequest, ErrorReason::io_drain_bound_invalid));
   std::lock_guard drain_lock(state_->drain_mutex);
   IoIngressDrainResultDTO result;
   while (result.attempted < maximum_events) {

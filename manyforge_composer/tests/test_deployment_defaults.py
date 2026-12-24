@@ -1,7 +1,7 @@
 """Backend-owned Deployment defaults and effective values."""
 
+from manyforge_composer.backend.component_catalog import default_collision_rules
 from manyforge_composer.backend.deployment_defaults import (
-    default_collision_rules,
     effective_fields,
     with_defaults,
 )
@@ -9,7 +9,7 @@ from manyforge_composer.backend.deployment_defaults import (
 
 def _document() -> dict:
     return {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "components": [
             {
                 "component_id": "lite6_robot",
@@ -78,7 +78,7 @@ def test_effective_values_name_value_default_and_whether_set() -> None:
     assert fields[f"{runtime}.motion_timing"] == {
         "value": "smooth", "default": "smooth", "set": False,
     }
-    assert fields[f"{runtime}.stop_lead_in_anchor"]["value"] == "commanded"
+    assert fields["components.0.lanes.real.stop_lead_in_anchor"]["value"] == "commanded"
     assert fields["policies.interrupt_rules.0.active_at_start"] == {
         "value": True, "default": False, "set": True,
     }
@@ -93,12 +93,32 @@ def test_effective_values_name_value_default_and_whether_set() -> None:
     assert not any(path.startswith(("components.1.", "components.2.")) for path in fields)
     mock = "components.3.configuration.runtime_configuration"
     assert f"{mock}.execution_tick_hz" in fields
-    assert f"{mock}.stop_lead_in_anchor" not in fields
+    assert "components.3.lanes.real.stop_lead_in_anchor" not in fields
 
 
 def test_a_new_deployment_starts_with_the_first_collision_rule_alone() -> None:
     # robot_defaults.tsv (table `cell`): 1 mm for every robot x environment pair.
     assert default_collision_rules() == [{"rule_id": "everything", "clearance_m": 0.001}]
+
+
+def test_real_defaults_describe_an_inactive_lane_of_an_owned_arm() -> None:
+    document = _document()
+    arm = document["components"][0]
+    arm.pop("lane")
+    arm.update(
+        owner="lite6", role="arm", component_profile_id="ufactory.lite6",
+        lanes={"real": {"controller_tcp_offset_sync": False}},
+    )
+    document["components"].append({"component_id": "lite6", "lane": "mock", "configuration": {}})
+
+    fields = effective_fields(document)["fields"]
+    assert fields["components.0.lanes.real.stop_lead_in_anchor"] == {
+        "value": "commanded", "default": "commanded", "set": False,
+    }
+    assert fields["components.0.lanes.real.controller_tcp_offset_sync"] == {
+        "value": False, "default": True, "set": True,
+    }
+    assert with_defaults(document)["components"][0]["lanes"] == arm["lanes"]
 
 
 def test_no_document_has_no_fields() -> None:
@@ -128,7 +148,8 @@ def test_lifecycle_budget_is_reported_for_every_component_with_its_own_lifecycle
                 "component_id": "lite6",
                 "component_profile_id": "ufactory.lite6_controller",
                 "lane": "real",
-                "configuration": {"device_address_ref": "lite6_main"},
+                "configuration": {},
+                "lanes": {"real": {"device_address_ref": "lite6_main"}},
             },
             {
                 "component_id": "lite6_robot",
@@ -187,7 +208,7 @@ def test_takeover_planning_budget_defaults_to_four_fifths_of_the_total() -> None
 
 def _sensor_document(runtime: dict) -> dict:
     return {
-        "api_version": "manyforge.deployment_intent.v3",
+        "api_version": "manyforge.deployment_intent.v4",
         "components": [{
             "component_id": "front_points",
             "component_profile_id": "manyforge.pointcloud_source",
@@ -211,6 +232,19 @@ def test_pointcloud_source_effective_values_without_frame_default() -> None:
     filled = with_defaults(_sensor_document({"topic": "/p", "source_frame_id": "f"}))
     assert filled["components"][0]["configuration"]["runtime_configuration"] == {
         "topic": "/p", "source_frame_id": "f", "max_points": 200000, "minimum_period_s": 0.1,
+    }
+
+
+def test_the_occupancy_map_gets_no_point_cloud_defaults() -> None:
+    document = _sensor_document({"cameras": ["wrist_camera"]})
+    document["components"][0]["component_profile_id"] = "manyforge.occupancy_map"
+    runtime = "components.0.configuration.runtime_configuration"
+    fields = effective_fields(document)["fields"]
+    assert f"{runtime}.max_points" not in fields
+    assert f"{runtime}.minimum_period_s" not in fields
+    filled = with_defaults(document)
+    assert filled["components"][0]["configuration"]["runtime_configuration"] == {
+        "cameras": ["wrist_camera"],
     }
 
 

@@ -6,9 +6,9 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -45,35 +45,34 @@ bool finite_positive(double value) {
 std::optional<core::ErrorDTO> planning_control_error(
     const CartesianPlanningControl& control) {
   if (control.cancellation_requested && control.cancellation_requested()) {
-    return core::ErrorDTO{
-        core::kErrorPlanningFailed,
-        "Cartesian dynamics certification cancelled by interrupt",
-        {{"reason", "planning_cancelled_by_interrupt"},
-         {"failure_stage", "cartesian_dynamics_validation"}}};
+    link::ErrorDetailsPlanningFailureT details;
+    details.failure_stage = "cartesian_dynamics_validation";
+    return core::MakeError(core::kErrorPlanningFailed,
+                           core::ErrorReason::planning_cancelled_by_interrupt,
+                           std::move(details));
   }
   if (control.deadline_expired && control.deadline_expired()) {
-    return core::ErrorDTO{
-        core::kErrorPlanningTimeout,
-        "Cartesian dynamics certification timed out",
-        {{"reason", "planning_timeout"},
-         {"failure_stage", "cartesian_dynamics_validation"}}};
+    link::ErrorDetailsPlanningJobT details;
+    details.failure_stage = "cartesian_dynamics_validation";
+    return core::MakeError(core::kErrorPlanningTimeout,
+                           core::ErrorReason::planning_timeout,
+                           std::move(details));
   }
   return std::nullopt;
 }
 
 core::ErrorDTO dynamics_resource_error(std::size_t segment_index,
                                        std::size_t interval_checks) {
-  return core::ErrorDTO{
-      core::kErrorCartesianIncomplete,
-      "Cartesian dynamics could not be certified within the bounded work "
-      "budget",
-      {{"reason", "cartesian_resource_budget_exceeded"},
-       {"failure_stage", "cartesian_dynamics_validation"},
-       {"resource", "cartesian_dynamics_interval_checks"},
-       {"max_interval_checks",
-        std::to_string(kMaxDynamicsIntervalChecks)},
-       {"interval_checks", std::to_string(interval_checks)},
-       {"segment_index", std::to_string(segment_index)}}};
+  link::ErrorDetailsCartesianPathT details;
+  details.failure_stage = "cartesian_dynamics_validation";
+  details.resource = "cartesian_dynamics_interval_checks";
+  details.max_interval_checks =
+      static_cast<std::uint64_t>(kMaxDynamicsIntervalChecks);
+  details.interval_checks = static_cast<std::uint64_t>(interval_checks);
+  details.segment_index = static_cast<std::uint64_t>(segment_index);
+  return core::MakeError(core::kErrorCartesianIncomplete,
+                         core::ErrorReason::cartesian_resource_budget_exceeded,
+                         std::move(details));
 }
 
 template <std::size_t N>
@@ -335,17 +334,19 @@ resolve_cartesian_kinematic_motion_bounds(
     const std::shared_ptr<roboplan::Scene>& scene,
     const std::string& group_id,
     const std::vector<std::string>& trajectory_joint_names) {
-  const auto fail = [](std::string message,
-                       std::map<std::string, std::string> details = {}) {
-    details["reason"] =
-        "cartesian_trajectory_interpolant_joint_mapping_invalid";
-    details["failure_stage"] = "cartesian_output_validation";
-    return core::Result<CartesianKinematicMotionBounds>::Err(
-        core::ErrorDTO{core::kErrorCartesianIncomplete, std::move(message),
-                       std::move(details)});
+  const auto fail = [](std::optional<std::string> group_id = std::nullopt) {
+    link::ErrorDetailsCartesianPathT details;
+    details.failure_stage = "cartesian_output_validation";
+    if (group_id.has_value()) {
+      details.group_id = std::move(*group_id);
+    }
+    return core::Result<CartesianKinematicMotionBounds>::Err(core::MakeError(
+        core::kErrorCartesianIncomplete,
+        core::ErrorReason::cartesian_trajectory_interpolant_joint_mapping_invalid,
+        std::move(details)));
   };
   if (!scene || trajectory_joint_names.empty()) {
-    return fail("Cartesian kinematic motion model is unavailable");
+    return fail();
   }
   const auto group_info = scene->getJointGroupInfo(group_id);
   if (!group_info.has_value() ||
@@ -355,16 +356,12 @@ resolve_cartesian_kinematic_motion_bounds(
           static_cast<Eigen::Index>(trajectory_joint_names.size()) ||
       group_info->v_indices.size() !=
           static_cast<Eigen::Index>(trajectory_joint_names.size())) {
-    return fail("Cartesian trajectory cannot be mapped to one scalar per "
-                "qualified group joint",
-                {{"group_id", group_id}});
+    return fail(group_id);
   }
   auto resolved =
       resolve_motion_amplification(*scene, trajectory_joint_names);
   if (!resolved.has_value()) {
-    return fail("Cartesian trajectory mimic chain or kinematic radius cannot "
-                "be conservatively bounded",
-                {{"group_id", group_id}});
+    return fail(group_id);
   }
   return core::Result<CartesianKinematicMotionBounds>::Ok(
       std::move(*resolved));
@@ -974,10 +971,9 @@ core::Result<double> measure_tcp_chord_speed_mps(
     const CartesianPlanningControl &control,
     double timestamp_multiplier) {
   const auto invalid = [] {
-    return core::Result<double>::Err(core::ErrorDTO{
+    return core::Result<double>::Err(core::MakeError(
         core::kErrorValidationLimitsViolation,
-        "TCP chord speed could not be measured",
-        {{"reason", "execution_host_scale_preparation_invalid"}}});
+        core::ErrorReason::execution_host_scale_preparation_invalid));
   };
   if (!scene || !finite_positive(timestamp_multiplier) || trajectory.positions.size() < 2U ||
       trajectory.times.size() != trajectory.positions.size())
@@ -1035,18 +1031,16 @@ core::Result<double> measure_tcp_chord_speed_ratio(
   const double limit = request.speed_profile.max_tcp_linear_speed_mps.value_or(0.0) *
                        request.speed_profile.velocity_scale;
   if (!finite_positive(limit))
-    return core::Result<double>::Err(core::ErrorDTO{
+    return core::Result<double>::Err(core::MakeError(
         core::kErrorValidationLimitsViolation,
-        "TCP chord speed limit is invalid",
-        {{"reason", "execution_host_scale_preparation_invalid"}}});
+        core::ErrorReason::execution_host_scale_preparation_invalid));
   const auto speed = measure_tcp_chord_speed_mps(request, scene, trajectory, control, 1.0);
   if (!speed.ok()) return core::Result<double>::Err(speed.error());
   const double ratio = speed.value() / limit;
   if (!std::isfinite(ratio))
-    return core::Result<double>::Err(core::ErrorDTO{
+    return core::Result<double>::Err(core::MakeError(
         core::kErrorValidationLimitsViolation,
-        "TCP chord speed ratio is invalid",
-        {{"reason", "execution_host_scale_preparation_invalid"}}});
+        core::ErrorReason::execution_host_scale_preparation_invalid));
   return core::Result<double>::Ok(ratio);
 }
 

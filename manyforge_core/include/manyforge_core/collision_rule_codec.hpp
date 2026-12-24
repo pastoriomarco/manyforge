@@ -9,7 +9,9 @@
 namespace manyforge::core {
 
 /// The one JSON shape of collision rules (authored rows, the motion payload
-/// and compiled configuration):
+/// and compiled configuration), shared.fbs CollisionRule: the rules are
+/// written into that table and the link schema's canonical writer gives the
+/// JSON (C7, OD-497 (23)):
 /// `{rule_id, a?, b?, clearance_m | contact{max_penetration_m?,
 /// end_from_fraction?, max_compression_step_m?, spring_group?{component_id,
 /// element_id, axis[3]}} | release{...}}`; selections
@@ -31,10 +33,5 @@ namespace manyforge::core {
 /// parent_body_ids}`.
 [[nodiscard]] content_identity::CanonicalValue CollisionRulesValue(
     const std::vector<CollisionRule>& rules);
-
-/// Closed-shape decode followed by `collision_rules_shape_violation`. The
-/// error is `invalid_collision_rule` with `reason` and, for a row, `rule_index`.
-[[nodiscard]] Result<std::vector<CollisionRuleDTO>> DecodeCollisionRules(
-    const content_identity::CanonicalValue& value);
 
 }  // namespace manyforge::core

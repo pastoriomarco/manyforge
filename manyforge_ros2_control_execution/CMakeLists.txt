@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_ros2_control_execution VERSION 0.4.2 LANGUAGES CXX)
+project(manyforge_ros2_control_execution VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,23 +19,38 @@ find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(trajectory_msgs REQUIRED)
 find_package(builtin_interfaces REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_ros REQUIRED)
 
 if(NOT TARGET manyforge_core)
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_core
                    ${CMAKE_CURRENT_BINARY_DIR}/manyforge_core)
 endif()
 
-add_library(manyforge_ros2_control_execution
-  src/controller_binding.cpp
-  src/package.cpp
-  src/ros2_control_capability.cpp
+# One source and dependency list for the product adapter and its separately
+# compiled leaf-timing test copy, so the two cannot drift apart.
+set(_manyforge_ros2_control_execution_sources
   src/ros2_control_execution_backend.cpp
-  src/volatile_motion_trace.cpp
-  src/volatile_motion_trace_file.cpp
+  src/signal_recorder.cpp
   src/ros2_gripper_command_backend.cpp
   src/ros2_transport_resources.cpp
-  src/scene_projection_worker.cpp
-)
+  src/graph_watcher.cpp
+  src/scene_projection_worker.cpp)
+set(_manyforge_ros2_control_execution_ros_deps
+  rclcpp::rclcpp
+  rclcpp_action::rclcpp_action
+  tf2::tf2
+  tf2_ros::tf2_ros
+  ${control_msgs_TARGETS}
+  ${action_msgs_TARGETS}
+  ${controller_manager_msgs_TARGETS}
+  ${lifecycle_msgs_TARGETS}
+  ${sensor_msgs_TARGETS}
+  ${std_msgs_TARGETS}
+  ${trajectory_msgs_TARGETS}
+  ${builtin_interfaces_TARGETS})
+
+add_library(manyforge_ros2_control_execution ${_manyforge_ros2_control_execution_sources})
 
 target_include_directories(manyforge_ros2_control_execution PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -47,16 +62,7 @@ target_link_libraries(manyforge_ros2_control_execution
 )
 
 target_link_libraries(manyforge_ros2_control_execution
-  rclcpp::rclcpp
-  rclcpp_action::rclcpp_action
-  ${control_msgs_TARGETS}
-  ${action_msgs_TARGETS}
-  ${controller_manager_msgs_TARGETS}
-  ${lifecycle_msgs_TARGETS}
-  ${sensor_msgs_TARGETS}
-  ${std_msgs_TARGETS}
-  ${trajectory_msgs_TARGETS}
-  ${builtin_interfaces_TARGETS})
+  ${_manyforge_ros2_control_execution_ros_deps})
 
 option(BUILD_TESTING "Build unit tests" ON)
 if(BUILD_TESTING)
@@ -70,26 +76,14 @@ if(BUILD_TESTING)
   find_package(GTest QUIET)
   if(GTest_FOUND)
     include(GoogleTest)
-    # Each test process runs in its own ROS domain (Fast DDS #6599);
-    # same launcher as the planning backend's tests.
+    # Give each test process its own ROS domain so parallel tests and
+    # other local ROS processes cannot discover its nodes.
     find_program(MANYFORGE_RUN_RMW_ISOLATED run_rmw_isolated
       PATHS ENV AMENT_PREFIX_PATH
       PATH_SUFFIXES lib/rmw_test_fixture_implementation
       NO_DEFAULT_PATH REQUIRED)
     set(CMAKE_CROSSCOMPILING_EMULATOR
       env ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST "${MANYFORGE_RUN_RMW_ISOLATED}")
-    add_executable(test_ros2_control_execution_package
-      test/test_package.cpp)
-    target_link_libraries(test_ros2_control_execution_package PRIVATE
-      manyforge_ros2_control_execution GTest::gtest_main)
-    gtest_discover_tests(test_ros2_control_execution_package)
-
-    add_executable(test_ros2_capability
-      test/test_ros2_capability.cpp)
-    target_link_libraries(test_ros2_capability PRIVATE
-      manyforge_ros2_control_execution GTest::gtest_main)
-    gtest_discover_tests(test_ros2_capability)
-
     add_executable(test_ros2_control_execution_backend
       test/test_ros2_control_execution_backend.cpp)
     target_link_libraries(test_ros2_control_execution_backend PRIVATE
@@ -98,20 +92,14 @@ if(BUILD_TESTING)
 
     # Separately compiled adapter: timing hooks never enter the product target.
     add_library(manyforge_ros2_control_leaf_timing_test_support STATIC
-      src/controller_binding.cpp src/package.cpp src/ros2_control_capability.cpp
-      src/ros2_control_execution_backend.cpp src/volatile_motion_trace.cpp
-      src/volatile_motion_trace_file.cpp src/ros2_gripper_command_backend.cpp
-      src/ros2_transport_resources.cpp src/scene_projection_worker.cpp)
+      ${_manyforge_ros2_control_execution_sources})
     target_include_directories(manyforge_ros2_control_leaf_timing_test_support PUBLIC
       ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_definitions(manyforge_ros2_control_leaf_timing_test_support PUBLIC
       MANYFORGE_LEAF_TIMING)
     target_link_libraries(manyforge_ros2_control_leaf_timing_test_support manyforge_core)
     target_link_libraries(manyforge_ros2_control_leaf_timing_test_support
-      rclcpp::rclcpp rclcpp_action::rclcpp_action
-      ${control_msgs_TARGETS} ${action_msgs_TARGETS} ${controller_manager_msgs_TARGETS}
-      ${lifecycle_msgs_TARGETS} ${sensor_msgs_TARGETS} ${std_msgs_TARGETS}
-      ${trajectory_msgs_TARGETS} ${builtin_interfaces_TARGETS})
+      ${_manyforge_ros2_control_execution_ros_deps})
     add_executable(test_od55_gripper_shutdown test/test_od55_gripper_shutdown.cpp)
     target_link_libraries(test_od55_gripper_shutdown PRIVATE
       manyforge_ros2_control_leaf_timing_test_support GTest::gtest_main)
@@ -143,6 +131,11 @@ if(BUILD_TESTING)
               $<TARGET_FILE:test_od55_motion_leaf_timing>
               --gtest_filter=Od55LeafTiming.CancelStampUsesClockAfterLeafSendReturns)
     set_tests_properties(od55_cancel_leaf_stamp PROPERTIES TIMEOUT 15)
+    add_test(NAME od582_terminal_before_cancel_admission
+      COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR}
+              $<TARGET_FILE:test_od55_motion_leaf_timing>
+              --gtest_filter=Od55LeafTiming.ExactTerminalResultClosesCancelBeforeSdkSend)
+    set_tests_properties(od582_terminal_before_cancel_admission PROPERTIES TIMEOUT 15)
     add_test(NAME od55_goal_leaf_stop_deadline
       COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR}
               $<TARGET_FILE:test_od55_motion_leaf_timing>
@@ -180,12 +173,13 @@ if(BUILD_TESTING)
     add_executable(test_ros2_transport_owner test/test_ros2_transport_owner.cpp)
     target_link_libraries(test_ros2_transport_owner PRIVATE
       manyforge_ros2_control_execution GTest::gtest_main)
-    gtest_discover_tests(test_ros2_transport_owner PROPERTIES TIMEOUT 10)
+    # The graph fan-out test opens one context per registration order.
+    gtest_discover_tests(test_ros2_transport_owner PROPERTIES TIMEOUT 30)
 
-    add_executable(test_volatile_motion_trace test/test_volatile_motion_trace.cpp)
-    target_link_libraries(test_volatile_motion_trace PRIVATE
+    add_executable(test_signal_recorder test/test_signal_recorder.cpp)
+    target_link_libraries(test_signal_recorder PRIVATE
       manyforge_ros2_control_execution GTest::gtest_main)
-    gtest_discover_tests(test_volatile_motion_trace)
+    gtest_discover_tests(test_signal_recorder)
 
     add_executable(test_ros2_gripper_command_backend
       test/test_ros2_gripper_command_backend.cpp)

@@ -5,11 +5,51 @@
 #include <limits>
 #include <manyforge_core/motion_interrupt/soft_on_path_stop_planner.hpp>
 #include <manyforge_core/trajectory/trajectory_sampler.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <optional>
 
 #include "../src/soft_on_path_stop_planner_internal.hpp"
 
 namespace manyforge::core {
 namespace {
+
+using StopFailed = link::ErrorDetailsStopFailureT;
+using InvalidRequest = link::ErrorDetailsInvalidRequestT;
+using SpringBackPhase = decltype(StopFailed::spring_back_phase)::value_type;
+using StopMode = decltype(StopFailed::requested_stop_mode)::value_type;
+using Disposition = decltype(StopFailed::recommended_disposition)::value_type;
+using Fallback = decltype(StopFailed::recommended_fallback)::value_type;
+
+// The Stop-failure members of a planner refusal (none when it has another arm).
+const StopFailed& stop_failed(const ErrorDTO& error) {
+  static const StopFailed none;
+  const auto* details = DetailsOf<StopFailed>(error);
+  return details != nullptr ? *details : none;
+}
+
+// A forward-phase refusal of the spring-back may be an invalid_request; the
+// phase members are on whichever arm the refusal has.
+template <typename Member>
+Member phase_member(const ErrorDTO& error, Member StopFailed::*stop,
+                    Member InvalidRequest::*request) {
+  if (const auto* details = DetailsOf<StopFailed>(error)) return details->*stop;
+  if (const auto* details = DetailsOf<InvalidRequest>(error)) return details->*request;
+  return {};
+}
+
+std::optional<SpringBackPhase> spring_back_phase(const ErrorDTO& error) {
+  return phase_member(error, &StopFailed::spring_back_phase, &InvalidRequest::spring_back_phase);
+}
+
+std::optional<StopMode> requested_stop_mode(const ErrorDTO& error) {
+  return phase_member(error, &StopFailed::requested_stop_mode,
+                      &InvalidRequest::requested_stop_mode);
+}
+
+std::optional<Disposition> recommended_disposition(const ErrorDTO& error) {
+  return phase_member(error, &StopFailed::recommended_disposition,
+                      &InvalidRequest::recommended_disposition);
+}
 
 TrajectoryDTO linear_trajectory_1d() {
   TrajectoryDTO trajectory;
@@ -95,7 +135,7 @@ TEST(SoftOnPathStopPlannerTest, JerkOffKeepsTheSmoothRampAndAccelerationGate) {
   ASSERT_FALSE(plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config).ok());
   config.jerk_limits_enabled = false;
   const auto off = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
-  ASSERT_TRUE(off.ok()) << off.error().message;
+  ASSERT_TRUE(off.ok()) << ErrorJson(off.error());
   EXPECT_EQ(off.value().jerk_limit_source, "disabled");
   EXPECT_DOUBLE_EQ(off.value().replacement_trajectory.waypoints.back().velocities_rad_s[0], 0.0);
   EXPECT_DOUBLE_EQ(off.value().replacement_trajectory.waypoints.back().accelerations_rad_s2[0],
@@ -113,7 +153,7 @@ TEST(SpringBackOnPathStopPlannerTest, JerkOffAppliesToBothPhasesWithoutInventing
   config.jerk_limits_enabled = false;
   const auto off = plan_spring_back_on_path_stop(linear_trajectory_1d(), spring_back_profile(1.0),
                                                  measured_state_1d(0.2, 0.5), config);
-  ASSERT_TRUE(off.ok()) << off.error().message;
+  ASSERT_TRUE(off.ok()) << ErrorJson(off.error());
   EXPECT_EQ(off.value().jerk_limit_source, "disabled");
   EXPECT_NEAR(off.value().replacement_trajectory.waypoints.back().positions_rad[0], 0.2, 1e-8);
 }
@@ -144,7 +184,7 @@ TEST(SoftOnPathStopPlannerTest, CoarseRampChecksJerkBetweenKnots) {
   config.per_joint_max_jerk_rad_s3 = {{"joint_1", 5.0}};
   const auto result =
       plan_soft_on_path_stop(linear_trajectory_1d(), profile, measured_state_1d(0.0, 1.0), config);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   const auto& trajectory = result.value().replacement_trajectory;
   EXPECT_DOUBLE_EQ(trajectory.waypoints.back().time_from_start_s, 1.0);
   // The old two-point ramp has zero averaged jerk but 6 rad/s³ at its ends.
@@ -181,7 +221,7 @@ TEST(SpringBackOnPathStopPlannerTest, CoarseReturnChecksInteriorLimitsInBothJerk
     const auto result = plan_spring_back_on_path_stop(linear_trajectory_1d(), profile,
                                                       measured_state_1d(0.2, 1.0), config);
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().details.at("spring_back_phase"), "reverse_return");
+    EXPECT_EQ(spring_back_phase(result.error()), SpringBackPhase::reverse_return);
     EXPECT_TRUE(soft_on_path_error_recommends_hard_stop(result.error()));
   }
 }
@@ -218,7 +258,7 @@ TEST(SpringBackOnPathStopPlannerTest, ReturnWithinStopPathRateKeepsTheQuintic) {
   trajectory.runtime_scale_bounds->max_stop_path_rate = 1.125 + 1e-6;
   const auto result = plan_spring_back_on_path_stop(trajectory, spring_back_profile(0.2),
                                                     cruise_trip_state(), cruise_trip_config());
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   const auto& diagnostics = result.value().diagnostics;
   EXPECT_EQ(interrupt_structured_scalar_text(diagnostics.at("spring_back_return_profile")),
             "quintic_rest_to_rest");
@@ -240,7 +280,7 @@ TEST(SpringBackOnPathStopPlannerTest, ReturnAboveStopPathRateIsCappedWithSameTar
     trajectory.runtime_scale_bounds->max_stop_path_rate = cap;
     const auto result = plan_spring_back_on_path_stop(trajectory, spring_back_profile(0.2),
                                                       cruise_trip_state(), cruise_trip_config());
-    ASSERT_TRUE(result.ok()) << result.error().message;
+    ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
     const auto& diagnostics = result.value().diagnostics;
     EXPECT_EQ(interrupt_structured_scalar_text(diagnostics.at("spring_back_return_profile")),
               "ramp_cruise_ramp_rate_capped");
@@ -273,8 +313,9 @@ TEST(SpringBackOnPathStopPlannerTest, CappedReturnStillEscalatesJointLimitFailur
   const auto result =
       plan_spring_back_on_path_stop(trajectory, profile, cruise_trip_state(), cruise_trip_config());
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "spring_back_return_acceleration_limit_exceeded");
-  EXPECT_EQ(result.error().details.at("spring_back_phase"), "reverse_return");
+  EXPECT_TRUE(
+      HasReason(result.error(), ErrorReason::spring_back_return_acceleration_limit_exceeded));
+  EXPECT_EQ(spring_back_phase(result.error()), SpringBackPhase::reverse_return);
   EXPECT_TRUE(soft_on_path_error_recommends_hard_stop(result.error()));
 }
 
@@ -351,7 +392,7 @@ TEST(SpringBackOnPathStopPlannerTest, ReturnStaysOnTheOriginalPathAtTheTripOccur
   config.jerk_limits_enabled = false;
   const auto quintic =
       plan_spring_back_on_path_stop(retracing, spring_back_profile(1.0), state, config);
-  ASSERT_TRUE(quintic.ok()) << quintic.error().message;
+  ASSERT_TRUE(quintic.ok()) << ErrorJson(quintic.error());
   EXPECT_EQ(interrupt_structured_scalar_text(
                 quintic.value().diagnostics.at("spring_back_return_profile")),
             "quintic_rest_to_rest");
@@ -362,7 +403,7 @@ TEST(SpringBackOnPathStopPlannerTest, ReturnStaysOnTheOriginalPathAtTheTripOccur
   const auto capped =
       plan_spring_back_on_path_stop(prepared_cruise_trajectory(), spring_back_profile(0.2),
                                     cruise_trip_state(), cruise_trip_config());
-  ASSERT_TRUE(capped.ok()) << capped.error().message;
+  ASSERT_TRUE(capped.ok()) << ErrorJson(capped.error());
   EXPECT_EQ(
       interrupt_structured_scalar_text(capped.value().diagnostics.at("spring_back_return_profile")),
       "ramp_cruise_ramp_rate_capped");
@@ -386,7 +427,7 @@ TEST(SpringBackOnPathStopPlannerTest, ReturnUsesTheExactOccurrenceOnARetracingPa
   config.jerk_limits_enabled = false;
   const auto result =
       plan_spring_back_on_path_stop(trajectory, spring_back_profile(1.0), state, config);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_DOUBLE_EQ(result.value().command_path_time_s, 2.5);
   EXPECT_GT(result.value().forward_stop_path_time_s, 2.5);
   EXPECT_LT(result.value().forward_stop_path_time_s, 3.0);
@@ -400,7 +441,7 @@ TEST(JerkLimitedStopProfileTest, RisingSeamAccelerationCannotOverspeedTheEnvelop
   const auto fallback =
       compute_jerk_limited_stop_profile(prepared_cruise_trajectory(), 1.7, 0.9, 1.6, 1.0,
                                         {{"joint_1", 100.0}}, {{"joint_1", 2.0}}, 0.01);
-  ASSERT_TRUE(fallback.ok()) << fallback.error().message;
+  ASSERT_TRUE(fallback.ok()) << ErrorJson(fallback.error());
   EXPECT_FALSE(fallback.value().dispatchable);
 }
 
@@ -413,7 +454,7 @@ TEST(SoftOnPathStopPlannerTest, BuildsDerivativeCompleteWallTimeRampFromMeasured
 
   auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
 
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << ErrorJson(planned.error());
   const auto& plan = planned.value();
   EXPECT_FALSE(plan.used_model_velocity);
   EXPECT_EQ(plan.velocity_source, "measured_feedback");
@@ -443,7 +484,7 @@ TEST(SoftOnPathStopPlannerTest, OneSecondOperatorCurveHasExactMidpointAndEndpoin
 
   auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
 
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << ErrorJson(planned.error());
   const auto& plan = planned.value();
   EXPECT_NEAR(plan.effective_ramp_s, 0.95, 1e-9);
 
@@ -491,7 +532,7 @@ TEST(SpringBackOnPathStopPlannerTest, BuildsTwoPhaseOnPathReturnToTripCursor) {
 
   auto planned = plan_spring_back_on_path_stop(linear_trajectory_1d(), profile, state, config);
 
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << ErrorJson(planned.error());
   const auto& plan = planned.value();
   EXPECT_EQ(interrupt_structured_scalar_text(plan.diagnostics.at("spring_back_mode")),
             "on_path_two_phase");
@@ -564,19 +605,19 @@ TEST(SpringBackOnPathStopPlannerTest, WholeStopMustFitItsDeadline) {
   config.sample_period_s = 0.05;
   config.stop_deadline_s = 1.0;  // exactly the requested deceleration time
   auto fits = plan_spring_back_on_path_stop(linear_trajectory_1d(), profile, state, config);
-  ASSERT_TRUE(fits.ok()) << fits.error().message;
+  ASSERT_TRUE(fits.ok()) << ErrorJson(fits.error());
   EXPECT_NEAR(fits.value().replacement_trajectory.waypoints.back().time_from_start_s, 1.0, 1e-12);
 
   config.stop_deadline_s = 0.99;
   auto late = plan_spring_back_on_path_stop(linear_trajectory_1d(), profile, state, config);
   ASSERT_FALSE(late.ok());
-  EXPECT_EQ(late.error().details.at("reason"), "spring_back_stop_deadline_exceeded");
+  EXPECT_TRUE(HasReason(late.error(), ErrorReason::spring_back_stop_deadline_exceeded));
   EXPECT_TRUE(soft_on_path_error_recommends_hard_stop(late.error()));
 
   config.stop_deadline_s = std::numeric_limits<double>::infinity();
   auto invalid = plan_spring_back_on_path_stop(linear_trajectory_1d(), profile, state, config);
   ASSERT_FALSE(invalid.ok());
-  EXPECT_EQ(invalid.error().details.at("reason"), "invalid_stop_deadline_s");
+  EXPECT_TRUE(HasReason(invalid.error(), ErrorReason::invalid_stop_deadline_s));
 }
 
 TEST(SpringBackOnPathStopPlannerTest, RejectsWhenForwardHalfCannotContainLeadIn) {
@@ -589,8 +630,9 @@ TEST(SpringBackOnPathStopPlannerTest, RejectsWhenForwardHalfCannotContainLeadIn)
   auto planned = plan_spring_back_on_path_stop(linear_trajectory_1d(), profile, state, config);
 
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "spring_back_phase_time_not_larger_than_handoff");
-  EXPECT_EQ(planned.error().details.at("recommended_disposition"), "hard_stop");
+  EXPECT_TRUE(
+      HasReason(planned.error(), ErrorReason::spring_back_phase_time_not_larger_than_handoff));
+  EXPECT_EQ(recommended_disposition(planned.error()), Disposition::hard_stop);
 }
 
 TEST(SpringBackOnPathStopPlannerTest, ForwardPhaseFailureEscalatesToHardStop) {
@@ -605,10 +647,10 @@ TEST(SpringBackOnPathStopPlannerTest, ForwardPhaseFailureEscalatesToHardStop) {
   auto planned = plan_spring_back_on_path_stop(linear_trajectory_1d(), profile, state, config);
 
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("spring_back_phase"), "forward_deceleration");
-  EXPECT_EQ(planned.error().details.at("requested_stop_mode"), "spring_back_hold");
-  EXPECT_EQ(planned.error().details.at("recommended_disposition"), "hard_stop");
-  EXPECT_FALSE(planned.error().details.contains("recommended_fallback"));
+  EXPECT_EQ(spring_back_phase(planned.error()), SpringBackPhase::forward_deceleration);
+  EXPECT_EQ(requested_stop_mode(planned.error()), StopMode::spring_back_hold);
+  EXPECT_EQ(recommended_disposition(planned.error()), Disposition::hard_stop);
+  EXPECT_FALSE(stop_failed(planned.error()).recommended_fallback.has_value());
 }
 
 TEST(SpringBackOnPathStopPlannerTest, RejectsReturnAccelerationLimitExceeded) {
@@ -623,9 +665,10 @@ TEST(SpringBackOnPathStopPlannerTest, RejectsReturnAccelerationLimitExceeded) {
   auto planned = plan_spring_back_on_path_stop(linear_trajectory_1d(), profile, state, config);
 
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "spring_back_return_acceleration_limit_exceeded");
-  EXPECT_EQ(planned.error().details.at("spring_back_phase"), "reverse_return");
-  EXPECT_EQ(planned.error().details.at("recommended_disposition"), "hard_stop");
+  EXPECT_TRUE(
+      HasReason(planned.error(), ErrorReason::spring_back_return_acceleration_limit_exceeded));
+  EXPECT_EQ(spring_back_phase(planned.error()), SpringBackPhase::reverse_return);
+  EXPECT_EQ(recommended_disposition(planned.error()), Disposition::hard_stop);
 }
 
 TEST(SpringBackOnPathStopPlannerTest, RejectsReturnJerkLimitExceeded) {
@@ -639,9 +682,9 @@ TEST(SpringBackOnPathStopPlannerTest, RejectsReturnJerkLimitExceeded) {
   auto planned = plan_spring_back_on_path_stop(linear_trajectory_1d(), profile, state, config);
 
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "spring_back_return_jerk_limit_exceeded");
-  EXPECT_EQ(planned.error().details.at("spring_back_phase"), "reverse_return");
-  EXPECT_EQ(planned.error().details.at("recommended_disposition"), "hard_stop");
+  EXPECT_TRUE(HasReason(planned.error(), ErrorReason::spring_back_return_jerk_limit_exceeded));
+  EXPECT_EQ(spring_back_phase(planned.error()), SpringBackPhase::reverse_return);
+  EXPECT_EQ(recommended_disposition(planned.error()), Disposition::hard_stop);
 }
 
 TEST(SoftOnPathStopPlannerTest, CommandFrameSeamUsesOnPathVelocityAndReportsMeasuredDrift) {
@@ -670,7 +713,7 @@ TEST(SoftOnPathStopPlannerTest, CommandFrameSeamUsesOnPathVelocityAndReportsMeas
 
   auto planned = plan_soft_on_path_stop(linear_trajectory_2d(), profile, state, config);
 
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << ErrorJson(planned.error());
   const auto& plan = planned.value();
   ASSERT_GE(plan.replacement_trajectory.waypoints.size(), 2u);
   EXPECT_EQ(interrupt_structured_scalar_text(plan.diagnostics.at("seam")), "command_frame_lead_in");
@@ -700,10 +743,10 @@ TEST(SoftOnPathStopPlannerTest, CanRejectMeasuredVelocityThatIsNotPathCoherent) 
   auto planned = plan_soft_on_path_stop(linear_trajectory_2d(), profile, state, config);
 
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "initial_velocity_deviation_exceeds_limit");
+  EXPECT_TRUE(HasReason(planned.error(), ErrorReason::initial_velocity_deviation_exceeds_limit));
   // A deviation trigger goes straight to the hard stop.
   EXPECT_TRUE(soft_on_path_error_recommends_hard_stop(planned.error()));
-  EXPECT_FALSE(planned.error().details.contains("recommended_fallback"));
+  EXPECT_FALSE(stop_failed(planned.error()).recommended_fallback.has_value());
 }
 
 TEST(SoftOnPathStopPlannerTest, UsesModelDerivedVelocityOnlyWhenExplicitlyAuthorized) {
@@ -721,11 +764,11 @@ TEST(SoftOnPathStopPlannerTest, UsesModelDerivedVelocityOnlyWhenExplicitlyAuthor
 
   auto rejected = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"), "model_velocity_not_authorized");
+  EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::model_velocity_not_authorized));
 
   config.allow_model_velocity_fallback = true;
   auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << ErrorJson(planned.error());
   EXPECT_TRUE(planned.value().used_model_velocity);
   EXPECT_EQ(planned.value().velocity_source, "model_derived");
   EXPECT_NEAR(planned.value().replacement_trajectory.waypoints.back().positions_rad.at(0), 0.26875,
@@ -753,7 +796,7 @@ TEST(SoftOnPathStopPlannerTest, CommandFrameSeamRidesProjectedPathNotMeasuredDri
 
   auto planned = plan_soft_on_path_stop(linear_trajectory_2d(), profile, state, config);
 
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << ErrorJson(planned.error());
   const auto& plan = planned.value();
   EXPECT_TRUE(plan.used_model_velocity);
   EXPECT_EQ(interrupt_structured_scalar_text(plan.diagnostics.at("seam")), "command_frame_lead_in");
@@ -784,7 +827,7 @@ TEST(SoftOnPathStopPlannerTest, SeamAnchorsAtCommandCursorNotLaggingMeasured) {
 
   auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
 
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << ErrorJson(planned.error());
   const auto& plan = planned.value();
   // Lead-in opens at the command cursor (q(0.3) = 0.3), not the measured 0.2.
   EXPECT_NEAR(plan.replacement_trajectory.waypoints.front().positions_rad.at(0), 0.3, 1e-9);
@@ -798,7 +841,7 @@ TEST(SoftOnPathStopPlannerTest, LeadInConsumesTheDecelerationTime) {
   config.stop_traj_delta_s = 0.05;
 
   auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), soft_profile(0.5), state, config);
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << ErrorJson(planned.error());
   EXPECT_DOUBLE_EQ(planned.value().effective_ramp_s, 0.45);
   EXPECT_NEAR(planned.value().replacement_trajectory.waypoints.back().time_from_start_s, 0.5,
               1e-12);
@@ -813,9 +856,9 @@ TEST(SoftOnPathStopPlannerTest, RejectsWhenHandoffConsumesDecelerationWindow) {
   auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
 
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "deceleration_time_not_larger_than_handoff");
-  EXPECT_EQ(planned.error().details.at("recommended_disposition"), "hard_stop");
-  EXPECT_FALSE(planned.error().details.contains("recommended_fallback"));
+  EXPECT_TRUE(HasReason(planned.error(), ErrorReason::deceleration_time_not_larger_than_handoff));
+  EXPECT_EQ(recommended_disposition(planned.error()), Disposition::hard_stop);
+  EXPECT_FALSE(stop_failed(planned.error()).recommended_fallback.has_value());
 }
 
 TEST(SoftOnPathStopPlannerTest, UsesJerkLimitedRetimerWhenQuinticJerkWouldExceedLimit) {
@@ -832,7 +875,7 @@ TEST(SoftOnPathStopPlannerTest, UsesJerkLimitedRetimerWhenQuinticJerkWouldExceed
 
   auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
 
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << ErrorJson(planned.error());
   EXPECT_EQ(
       interrupt_structured_scalar_text(planned.value().diagnostics.at("soft_on_path_retimer")),
       "jerk_limited");
@@ -861,14 +904,15 @@ TEST(SoftOnPathStopPlannerTest, EscalatesAccelBindWhenRetimerCannotProveDispatch
   auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
 
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "soft_on_path_retimer_not_dispatchable");
-  EXPECT_EQ(planned.error().details.at("trigger_reason"),
-            "soft_on_path_acceleration_limit_exceeded");
-  EXPECT_EQ(planned.error().details.at("recommended_disposition"), "hard_stop");
-  EXPECT_FALSE(planned.error().details.contains("recommended_fallback"));
-  EXPECT_NEAR(std::stod(planned.error().details.at("handoff_path_time_s")), 0.225, 1e-12);
-  EXPECT_TRUE(planned.error().details.contains("ali_validation_failure_reason"));
-  EXPECT_TRUE(planned.error().details.contains("ali_motion_stop_time_s"));
+  EXPECT_TRUE(HasReason(planned.error(), ErrorReason::soft_on_path_retimer_not_dispatchable));
+  EXPECT_EQ(stop_failed(planned.error()).trigger_reason,
+            ErrorReason::soft_on_path_acceleration_limit_exceeded);
+  EXPECT_EQ(recommended_disposition(planned.error()), Disposition::hard_stop);
+  EXPECT_FALSE(stop_failed(planned.error()).recommended_fallback.has_value());
+  EXPECT_NEAR(stop_failed(planned.error()).handoff_path_time_s.value_or(-1.0), 0.225, 1e-12);
+  ASSERT_NE(stop_failed(planned.error()).ali, nullptr);
+  EXPECT_FALSE(stop_failed(planned.error()).ali->validation_failure_reason.empty());
+  EXPECT_TRUE(stop_failed(planned.error()).ali->motion_stop_time_s.has_value());
 }
 
 TEST(SoftOnPathStopPlannerTest, UsesAliBacktrackingToStopBeforeFutureCornerAndHold) {
@@ -897,7 +941,7 @@ TEST(SoftOnPathStopPlannerTest, UsesAliBacktrackingToStopBeforeFutureCornerAndHo
 
   auto planned = plan_soft_on_path_stop(curved_corner_2d(), profile, state, config);
 
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << ErrorJson(planned.error());
   const auto& plan = planned.value();
   EXPECT_EQ(interrupt_structured_scalar_text(plan.diagnostics.at("soft_on_path_retimer")),
             "ali_backtracking");
@@ -929,7 +973,7 @@ TEST(SoftOnPathStopPlannerTest, MeasuresInitialPathDriftAndCanEnforceDeploymentL
 
   auto planned = plan_soft_on_path_stop(linear_trajectory_2d(), profile, state, config);
 
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << ErrorJson(planned.error());
   EXPECT_NEAR(planned.value().initial_path_deviation_rad, 0.1, 1e-9);
   EXPECT_NEAR(planned.value().path_deviation_max_rad, 0.1, 1e-9);
   EXPECT_EQ(interrupt_structured_scalar_text(planned.value().diagnostics.at("position_source")),
@@ -938,11 +982,11 @@ TEST(SoftOnPathStopPlannerTest, MeasuresInitialPathDriftAndCanEnforceDeploymentL
   config.max_initial_path_deviation_rad = 0.05;
   auto rejected = plan_soft_on_path_stop(linear_trajectory_2d(), profile, state, config);
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"), "initial_path_deviation_exceeds_limit");
+  EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::initial_path_deviation_exceeds_limit));
   // A deviation trigger goes straight to the hard stop, never to the
   // spring-back fallback, even though this profile allows that fallback.
   EXPECT_TRUE(soft_on_path_error_recommends_hard_stop(rejected.error()));
-  EXPECT_FALSE(rejected.error().details.contains("recommended_fallback"));
+  EXPECT_FALSE(stop_failed(rejected.error()).recommended_fallback.has_value());
 }
 
 TEST(SpringBackOnPathStopPlannerTest, DeviationTriggersEscalateToHardStop) {
@@ -955,16 +999,16 @@ TEST(SpringBackOnPathStopPlannerTest, DeviationTriggersEscalateToHardStop) {
   SoftOnPathPlannerConfig velocity_config;
   velocity_config.max_initial_velocity_deviation_rad_s = 0.1;
   for (const auto& [config, reason] :
-       {std::pair{path_config, "initial_path_deviation_exceeds_limit"},
-        std::pair{velocity_config, "initial_velocity_deviation_exceeds_limit"}}) {
-    SCOPED_TRACE(reason);
+       {std::pair{path_config, ErrorReason::initial_path_deviation_exceeds_limit},
+        std::pair{velocity_config, ErrorReason::initial_velocity_deviation_exceeds_limit}}) {
+    SCOPED_TRACE(link::EnumNameErrorReason(reason));
     auto profile = spring_back_profile(1.0);
     const auto result =
         plan_spring_back_on_path_stop(linear_trajectory_2d(), profile, state, config);
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().details.at("reason"), reason);
+    EXPECT_TRUE(HasReason(result.error(), reason));
     EXPECT_TRUE(soft_on_path_error_recommends_hard_stop(result.error()));
-    EXPECT_FALSE(result.error().details.contains("recommended_fallback"));
+    EXPECT_FALSE(stop_failed(result.error()).recommended_fallback.has_value());
   }
 }
 
@@ -975,7 +1019,7 @@ TEST(SoftOnPathStopPlannerTest, MeasuresFeedbackPathDeviationWithJointNameOrderi
 
   auto measured = measure_soft_on_path_path_deviation(linear_trajectory_2d(), observed);
 
-  ASSERT_TRUE(measured.ok()) << measured.error().message;
+  ASSERT_TRUE(measured.ok()) << ErrorJson(measured.error());
   EXPECT_NEAR(measured.value(), 0.25, 1e-9);
 }
 
@@ -1014,7 +1058,7 @@ TEST(SoftOnPathStopPlannerTest, MissingJerkIsDerivedPerPhaseFromTheLanesLeadIn) 
     // Soft ramp: deceleration time minus this lane's lead-in.
     const auto soft =
         plan_soft_on_path_stop(linear_trajectory_1d(), soft_profile(0.5), state, config);
-    ASSERT_TRUE(soft.ok()) << soft.error().message;
+    ASSERT_TRUE(soft.ok()) << ErrorJson(soft.error());
     EXPECT_EQ(soft.value().jerk_limit_source, "default");
     EXPECT_DOUBLE_EQ(std::stod(interrupt_structured_scalar_text(
                          soft.value().diagnostics.at("jerk_reference_s"))),
@@ -1022,7 +1066,7 @@ TEST(SoftOnPathStopPlannerTest, MissingJerkIsDerivedPerPhaseFromTheLanesLeadIn) 
     // Spring-back: forward half minus the lead-in, return half on its own.
     const auto spring = plan_spring_back_on_path_stop(linear_trajectory_1d(),
                                                       spring_back_profile(1.0), state, config);
-    ASSERT_TRUE(spring.ok()) << spring.error().message;
+    ASSERT_TRUE(spring.ok()) << ErrorJson(spring.error());
     EXPECT_DOUBLE_EQ(std::stod(interrupt_structured_scalar_text(
                          spring.value().diagnostics.at("jerk_reference_s"))),
                      0.5 - lead_in_s);
@@ -1034,11 +1078,11 @@ TEST(SoftOnPathStopPlannerTest, MissingJerkIsDerivedPerPhaseFromTheLanesLeadIn) 
   config.per_joint_max_jerk_rad_s3 = {{"joint_1", 100.0}};
   const auto authored =
       plan_soft_on_path_stop(linear_trajectory_1d(), soft_profile(0.5), state, config);
-  ASSERT_TRUE(authored.ok()) << authored.error().message;
+  ASSERT_TRUE(authored.ok()) << ErrorJson(authored.error());
   EXPECT_EQ(authored.value().jerk_limit_source, "deployment");
   config.jerk_limits_enabled = false;
   const auto off = plan_soft_on_path_stop(linear_trajectory_1d(), soft_profile(0.5), state, config);
-  ASSERT_TRUE(off.ok()) << off.error().message;
+  ASSERT_TRUE(off.ok()) << ErrorJson(off.error());
   EXPECT_EQ(off.value().jerk_limit_source, "disabled");
 }
 
@@ -1054,8 +1098,8 @@ TEST(SoftOnPathStopPlannerTest, RejectsRampThatWouldPassAcceptedTrajectoryEnd) {
   auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
 
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "soft_on_path_remaining_time_short");
-  EXPECT_EQ(planned.error().details.at("recommended_fallback"), "spring_back_hold");
+  EXPECT_TRUE(HasReason(planned.error(), ErrorReason::soft_on_path_remaining_time_short));
+  EXPECT_EQ(stop_failed(planned.error()).recommended_fallback, Fallback::spring_back_hold);
 }
 
 TEST(SoftOnPathStopPlannerTest, RecommendsNaturalCompletionWhenShortPathPolicyAllowsIt) {
@@ -1071,14 +1115,14 @@ TEST(SoftOnPathStopPlannerTest, RecommendsNaturalCompletionWhenShortPathPolicyAl
   auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
 
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "soft_on_path_remaining_time_short");
-  EXPECT_EQ(planned.error().details.at("recommended_disposition"), "natural_completion");
-  EXPECT_FALSE(planned.error().details.contains("recommended_fallback"));
+  EXPECT_TRUE(HasReason(planned.error(), ErrorReason::soft_on_path_remaining_time_short));
+  EXPECT_EQ(recommended_disposition(planned.error()), Disposition::natural_completion);
+  EXPECT_FALSE(stop_failed(planned.error()).recommended_fallback.has_value());
 
   // A ramp that ends on the path is not natural completion, flag or not.
   auto stoppable =
       plan_soft_on_path_stop(linear_trajectory_1d(), profile, measured_state_1d(0.5, 0.8), config);
-  ASSERT_TRUE(stoppable.ok()) << stoppable.error().message;
+  ASSERT_TRUE(stoppable.ok()) << ErrorJson(stoppable.error());
 }
 
 TEST(SpringBackOnPathStopPlannerTest, NaturalCompletionIsNotReCheckedInsideSpringBack) {
@@ -1095,10 +1139,10 @@ TEST(SpringBackOnPathStopPlannerTest, NaturalCompletionIsNotReCheckedInsideSprin
     const auto result = plan_spring_back_on_path_stop(linear_trajectory_1d(), profile,
                                                       measured_state_1d(0.9, 0.8), config);
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().details.at("spring_back_phase"), "forward_deceleration");
+    EXPECT_EQ(spring_back_phase(result.error()), SpringBackPhase::forward_deceleration);
     EXPECT_TRUE(soft_on_path_error_recommends_hard_stop(result.error()));
     EXPECT_FALSE(soft_on_path_error_recommends_natural_completion(result.error()));
-    EXPECT_FALSE(result.error().details.contains("recommended_fallback"));
+    EXPECT_FALSE(stop_failed(result.error()).recommended_fallback.has_value());
   }
 }
 
@@ -1110,12 +1154,12 @@ TEST(SoftOnPathStopPlannerTest, MissingRuntimeScaleBoundsIsRefused) {
   const auto soft =
       plan_soft_on_path_stop(trajectory, soft_profile(0.5), measured_state_1d(0.2, 0.5), config);
   ASSERT_FALSE(soft.ok());
-  EXPECT_EQ(soft.error().details.at("reason"), "runtime_scale_bounds_required");
+  EXPECT_TRUE(HasReason(soft.error(), ErrorReason::runtime_scale_bounds_required));
   EXPECT_TRUE(soft_on_path_error_recommends_hard_stop(soft.error()));
   const auto spring = plan_spring_back_on_path_stop(trajectory, spring_back_profile(1.0),
                                                     measured_state_1d(0.2, 0.5), config);
   ASSERT_FALSE(spring.ok());
-  EXPECT_EQ(spring.error().details.at("reason"), "runtime_scale_bounds_required");
+  EXPECT_TRUE(HasReason(spring.error(), ErrorReason::runtime_scale_bounds_required));
   EXPECT_TRUE(soft_on_path_error_recommends_hard_stop(spring.error()));
 
   trajectory = linear_trajectory_1d();
@@ -1123,7 +1167,7 @@ TEST(SoftOnPathStopPlannerTest, MissingRuntimeScaleBoundsIsRefused) {
   const auto invalid =
       plan_soft_on_path_stop(trajectory, soft_profile(0.5), measured_state_1d(0.2, 0.5), config);
   ASSERT_FALSE(invalid.ok());
-  EXPECT_EQ(invalid.error().details.at("reason"), "runtime_scale_bounds_invalid");
+  EXPECT_TRUE(HasReason(invalid.error(), ErrorReason::runtime_scale_bounds_invalid));
 }
 
 TEST(SpringBackOnPathStopPlannerTest, DecelerationTimeIsRequiredNotDefaultedByThePlanner) {
@@ -1134,7 +1178,7 @@ TEST(SpringBackOnPathStopPlannerTest, DecelerationTimeIsRequiredNotDefaultedByTh
   const auto result = plan_spring_back_on_path_stop(linear_trajectory_1d(), profile,
                                                     measured_state_1d(0.2, 0.5), config);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "spring_back_deceleration_time_required");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::spring_back_deceleration_time_required));
   EXPECT_TRUE(soft_on_path_error_recommends_hard_stop(result.error()));
 }
 
@@ -1158,7 +1202,7 @@ TEST(SoftOnPathStopPlannerTest, RampIsAccelerationAndJerkContinuousAtSeamAndTerm
   config.per_joint_max_jerk_rad_s3 = {{"joint_1", 1e9}};
 
   auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << ErrorJson(planned.error());
   const auto& wps = planned.value().replacement_trajectory.waypoints;
   ASSERT_GE(wps.size(), 4u);
 
@@ -1186,72 +1230,6 @@ TEST(SoftOnPathStopPlannerTest, RampIsAccelerationAndJerkContinuousAtSeamAndTerm
   // Seam and terminus jerk → 0 (within a tolerance scaled by the fine dt).
   EXPECT_LT(std::abs(jerk.front()), 0.05 * max_abs_jerk + 1e-6);
   EXPECT_LT(std::abs(jerk.back()), 0.05 * max_abs_jerk + 1e-6);
-}
-
-// ---- Dispatch-latency shift (compute-latency preemption) ----
-
-// A planned stop: t=0 anchor + ramp points at 0.1 .. 1.0 s (11 waypoints).
-TrajectoryDTO planned_stop_1d() {
-  TrajectoryDTO t;
-  t.joint_names = {"joint_1"};
-  for (int i = 0; i <= 10; ++i) {
-    const double tt = 0.1 * static_cast<double>(i);
-    t.waypoints.push_back(TrajectoryWaypointDTO{tt, {0.5 * tt}, {i == 10 ? 0.0 : 0.5}, {0.0}});
-  }
-  return t;
-}
-
-TEST(SoftStopDispatchLatencyTest, ShiftsDropsConsumedAndPrependsCommandPin) {
-  // accepted q(t)=t (vel 1); command cursor 0.2, rate 1.0, latency 0.05 ->
-  // advanced cursor 0.25. The pin is the COMMAND state there (full q,qdot,qddot
-  // sampled from the accepted trajectory), not a measured/partial state.
-  auto r = shift_soft_stop_for_dispatch_latency(planned_stop_1d(), /*compute_latency_s=*/0.05,
-                                                /*lead_in_budget_s=*/0.5, linear_trajectory_1d(),
-                                                /*command_cursor_s=*/0.2, /*path_time_rate=*/1.0);
-  ASSERT_TRUE(r.ok()) << r.error().message;
-  const auto& wps = r.value().waypoints;
-  EXPECT_NEAR(wps.front().time_from_start_s, -0.010, 1e-9);
-  EXPECT_NEAR(wps.front().positions_rad[0], 0.25, 1e-9);        // q(0.25)
-  EXPECT_NEAR(wps.front().velocities_rad_s[0], 1.0, 1e-9);      // rate * dq/dt
-  EXPECT_NEAR(wps.front().accelerations_rad_s2[0], 0.0, 1e-9);  // straight: qddot=0
-  // The t=0 planned point (< Δ=0.05) is dropped; first future = 0.10 − 0.05.
-  ASSERT_GE(wps.size(), 2u);
-  EXPECT_NEAR(wps[1].time_from_start_s, 0.05, 1e-9);
-  EXPECT_EQ(wps.size(), 11u);  // pin + 10 (the t=0 planned point dropped)
-  for (size_t i = 1; i < wps.size(); ++i) {
-    EXPECT_GT(wps[i].time_from_start_s, wps[i - 1].time_from_start_s);
-  }
-}
-
-TEST(SoftStopDispatchLatencyTest, TinyLatencyKeepsAllFuturePoints) {
-  auto r = shift_soft_stop_for_dispatch_latency(planned_stop_1d(), /*compute_latency_s=*/0.02,
-                                                /*lead_in_budget_s=*/0.5, linear_trajectory_1d(),
-                                                /*command_cursor_s=*/0.0, /*path_time_rate=*/1.0);
-  ASSERT_TRUE(r.ok()) << r.error().message;
-  const auto& wps = r.value().waypoints;
-  EXPECT_EQ(wps.size(), 11u);  // pin + 10 (only the t=0 planned point dropped)
-  EXPECT_NEAR(wps[1].time_from_start_s, 0.08, 1e-9);  // 0.10 − 0.02
-}
-
-TEST(SoftStopDispatchLatencyTest, GuardEscalatesWhenLatencyConsumesLeadIn) {
-  // Δ = 0.25 ≥ lead-in budget 0.2 → reject, recommend hard stop.
-  auto r = shift_soft_stop_for_dispatch_latency(planned_stop_1d(), 0.25, 0.2,
-                                                linear_trajectory_1d(), 0.1, 1.0);
-  ASSERT_FALSE(r.ok());
-  EXPECT_EQ(r.error().details.at("reason"), "dispatch_latency_exceeds_lead_in");
-  EXPECT_EQ(r.error().details.at("recommended_disposition"), "hard_stop");
-}
-
-TEST(SoftStopDispatchLatencyTest, RejectsInvalidInputs) {
-  EXPECT_FALSE(shift_soft_stop_for_dispatch_latency(planned_stop_1d(), -0.01, 0.5,
-                                                    linear_trajectory_1d(), 0.1, 1.0)
-                   .ok());  // negative latency
-  EXPECT_FALSE(shift_soft_stop_for_dispatch_latency(planned_stop_1d(), 0.05, 0.0,
-                                                    linear_trajectory_1d(), 0.1, 1.0)
-                   .ok());  // zero lead-in budget
-  EXPECT_FALSE(shift_soft_stop_for_dispatch_latency(planned_stop_1d(), 0.05, 0.5,
-                                                    linear_trajectory_1d(), 0.1, -1.0)
-                   .ok());  // negative rate
 }
 
 // compute_soft_on_path_min_stop_time — the exact-time feasibility gate. On a
@@ -1303,7 +1281,7 @@ TEST(SoftOnPathMinStopTimeTest, RejectsInvalidInputs) {
   auto nan_time = compute_soft_on_path_min_stop_time(
       linear_trajectory_1d(), std::numeric_limits<double>::quiet_NaN(), 1.0, {{"joint_1", 4.0}});
   ASSERT_FALSE(nan_time.ok());
-  EXPECT_EQ(nan_time.error().details.at("reason"), "invalid_trip_path_time");
+  EXPECT_TRUE(HasReason(nan_time.error(), ErrorReason::invalid_trip_path_time));
   EXPECT_FALSE(
       compute_soft_on_path_min_stop_time(linear_trajectory_1d(), -0.1, 1.0, {{"joint_1", 4.0}})
           .ok());  // start before trajectory
@@ -1331,8 +1309,8 @@ TEST(SoftOnPathStopPlannerTest, InfeasibleDecelerationTimeEscalatesToHardStop) {
 
   auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "soft_on_path_deceleration_time_infeasible");
-  EXPECT_EQ(planned.error().details.at("recommended_disposition"), "hard_stop");
+  EXPECT_TRUE(HasReason(planned.error(), ErrorReason::soft_on_path_deceleration_time_infeasible));
+  EXPECT_EQ(recommended_disposition(planned.error()), Disposition::hard_stop);
 }
 
 // Gate: even the fastest budget-respecting stop overruns the remaining path
@@ -1350,8 +1328,9 @@ TEST(SoftOnPathStopPlannerTest, CannotStopOnPathWithinBudgetEscalatesToHardStop)
 
   auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "soft_on_path_cannot_stop_on_path_within_budget");
-  EXPECT_EQ(planned.error().details.at("recommended_disposition"), "hard_stop");
+  EXPECT_TRUE(
+      HasReason(planned.error(), ErrorReason::soft_on_path_cannot_stop_on_path_within_budget));
+  EXPECT_EQ(recommended_disposition(planned.error()), Disposition::hard_stop);
 }
 
 TEST(SoftOnPathStopPlannerTest, CannotStopOnPathButNaturalCompletionAllowed) {
@@ -1367,7 +1346,7 @@ TEST(SoftOnPathStopPlannerTest, CannotStopOnPathButNaturalCompletionAllowed) {
 
   auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("recommended_disposition"), "natural_completion");
+  EXPECT_EQ(recommended_disposition(planned.error()), Disposition::natural_completion);
 }
 
 // The backend routes a real hard deceleration on this helper, so pin it to the
@@ -1471,7 +1450,7 @@ TEST(JerkLimitedStopProfileTest, BackwardEnvelopeRejectsOverfastFutureCorner) {
                                                   {{"joint_1", 0.5}, {"joint_2", 0.5}},
                                                   {{"joint_1", 50.0}, {"joint_2", 50.0}},
                                                   /*sample_period_s=*/0.01);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_TRUE(result.value().used_backward_envelope);
   EXPECT_FALSE(result.value().dispatchable);
   EXPECT_FALSE(result.value().validation_failure_reason.empty());
@@ -1486,7 +1465,7 @@ TEST(JerkLimitedStopProfileTest, BackwardEnvelopeTimingSearchMatchesEmission) {
     const auto result = compute_jerk_limited_stop_profile(
         curved_corner_2d(), 0.0, 1.0, 0.0, target_time, {{"joint_1", 5.0}, {"joint_2", 5.0}},
         {{"joint_1", 50.0}, {"joint_2", 50.0}}, 0.01);
-    ASSERT_TRUE(result.ok()) << result.error().message;
+    ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
     // The full chain-rule budget can remove the need for the old jerk-only
     // backward cap. Check search/emission agreement and the advertised timing
     // tolerance, not which heuristic happened to bind.
@@ -1535,7 +1514,7 @@ TEST(SoftOnPathStopPlannerTest, NonFiniteCommandCursorIsRejectedInsteadOfEmittin
 
   auto planned = plan_soft_on_path_stop(trajectory, profile, state, config);
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "non_finite_command_cursor");
+  EXPECT_TRUE(HasReason(planned.error(), ErrorReason::non_finite_command_cursor));
 }
 
 TEST(SoftOnPathStopPlannerTest, CommandCursorOutsideTrajectoryRangeIsRejected) {
@@ -1558,13 +1537,13 @@ TEST(SoftOnPathStopPlannerTest, CommandCursorOutsideTrajectoryRangeIsRejected) {
 
   auto planned = plan_soft_on_path_stop(trajectory, profile, state, config);
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "command_cursor_out_of_range");
-  EXPECT_EQ(planned.error().details.at("recommended_disposition"), "hard_stop");
+  EXPECT_TRUE(HasReason(planned.error(), ErrorReason::command_cursor_out_of_range));
+  EXPECT_EQ(recommended_disposition(planned.error()), Disposition::hard_stop);
 
   state.trajectory_time_from_start_s = 1.1;
   planned = plan_soft_on_path_stop(trajectory, profile, state, config);
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "command_cursor_out_of_range");
+  EXPECT_TRUE(HasReason(planned.error(), ErrorReason::command_cursor_out_of_range));
 }
 
 TEST(SoftOnPathStopPlannerTest, NonFiniteObservedFeedbackIsRejectedBeforeProjection) {
@@ -1577,14 +1556,14 @@ TEST(SoftOnPathStopPlannerTest, NonFiniteObservedFeedbackIsRejectedBeforeProject
 
   auto planned = plan_soft_on_path_stop(trajectory, profile, state, config);
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "observed_position_not_finite");
+  EXPECT_TRUE(HasReason(planned.error(), ErrorReason::observed_position_not_finite));
 
   SoftOnPathInitialStateDTO unnamed_state;
   unnamed_state.state.positions_rad = {0.2};
   unnamed_state.state.velocities_rad_s = {std::numeric_limits<double>::infinity()};
   planned = plan_soft_on_path_stop(trajectory, profile, unnamed_state, config);
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "observed_velocity_not_finite");
+  EXPECT_TRUE(HasReason(planned.error(), ErrorReason::observed_velocity_not_finite));
 }
 
 TEST(SoftOnPathStopPlannerTest, NonFiniteTrajectoryValuesAreRejectedByShapeValidation) {
@@ -1598,7 +1577,7 @@ TEST(SoftOnPathStopPlannerTest, NonFiniteTrajectoryValuesAreRejectedByShapeValid
 
   auto planned = plan_soft_on_path_stop(trajectory, profile, state, config);
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "trajectory_value_not_finite");
+  EXPECT_TRUE(HasReason(planned.error(), ErrorReason::trajectory_value_not_finite));
 
   // Velocity and acceleration poisoning is rejected identically.
   auto vel_poisoned = linear_trajectory_1d();
@@ -1622,7 +1601,7 @@ TEST(SoftOnPathInitialStateTest, CommandCursorKeepsExactOccurrenceAndCanonicalJo
 
   const auto result = resolve_soft_on_path_stop_initial_state(linear_trajectory_2d(),
                                                               soft_profile(), state, config);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   const auto& resolved = result.value();
   EXPECT_EQ(resolved.joint_names, (std::vector<std::string>{"joint_1", "joint_2"}));
   EXPECT_DOUBLE_EQ(resolved.command_path_time_s, 0.3);
@@ -1651,7 +1630,7 @@ TEST(SoftOnPathInitialStateTest, MeasuredAuthorityRetainsProjectionAndVelocityDe
   config.lead_in_anchor = StopLeadInAnchor::kMeasured;
   const auto result = resolve_soft_on_path_stop_initial_state(linear_trajectory_2d(),
                                                               soft_profile(), state, config);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_FALSE(result.value().used_model_velocity);
   EXPECT_NEAR(result.value().command_path_time_s, 0.2, 1e-12);
   EXPECT_NEAR(result.value().path_time_rate, 0.5, 1e-12);
@@ -1672,7 +1651,7 @@ TEST(SoftOnPathInitialStateTest, MeasuredStateAnchorsAtTheCommandCursorByDefault
   ASSERT_EQ(SoftOnPathPlannerConfig{}.lead_in_anchor, StopLeadInAnchor::kCommanded);
   const auto result =
       resolve_soft_on_path_stop_initial_state(linear_trajectory_2d(), soft_profile(), state);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_FALSE(result.value().used_model_velocity);
   EXPECT_DOUBLE_EQ(result.value().command_path_time_s, 0.7);
   EXPECT_NEAR(result.value().projected_time_from_start_s, 0.2, 1e-12);
@@ -1686,13 +1665,13 @@ TEST(SoftOnPathInitialStateTest, MeasuredStateAnchorsAtTheCommandCursorByDefault
   const auto outside =
       resolve_soft_on_path_stop_initial_state(linear_trajectory_2d(), soft_profile(), state);
   ASSERT_FALSE(outside.ok());
-  EXPECT_EQ(outside.error().details.at("reason"), "command_cursor_out_of_range");
+  EXPECT_TRUE(HasReason(outside.error(), ErrorReason::command_cursor_out_of_range));
 
   // Without a command cursor the measured projection is the only anchor.
   state.trajectory_time_from_start_s.reset();
   const auto no_cursor =
       resolve_soft_on_path_stop_initial_state(linear_trajectory_2d(), soft_profile(), state);
-  ASSERT_TRUE(no_cursor.ok()) << no_cursor.error().message;
+  ASSERT_TRUE(no_cursor.ok()) << ErrorJson(no_cursor.error());
   EXPECT_NEAR(no_cursor.value().command_path_time_s, 0.2, 1e-12);
   EXPECT_NEAR(no_cursor.value().path_time_rate, 0.5, 1e-12);
 }
@@ -1716,7 +1695,7 @@ TEST(SoftOnPathStopPlannerTest, LeadInAnchorSelectsCommandCursorOrLaggingMeasure
     config.lead_in_anchor = anchor;
     const auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), soft_profile(0.5), state,
                                                 config);
-    ASSERT_TRUE(planned.ok()) << planned.error().message;
+    ASSERT_TRUE(planned.ok()) << ErrorJson(planned.error());
     const auto& plan = planned.value();
     const double seam = commanded ? 0.3 : 0.2;
     EXPECT_NEAR(plan.command_path_time_s, seam, 1e-9);
@@ -1756,9 +1735,9 @@ TEST(SoftOnPathInitialStateTest, ReturnPointMatchesBothSpringShapesAtTheExactOcc
     forward_profile.deceleration_time_s = 0.5 * *profile.deceleration_time_s;
     const auto resolved =
         resolve_soft_on_path_stop_initial_state(trajectory, forward_profile, state, config);
-    ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+    ASSERT_TRUE(resolved.ok()) << ErrorJson(resolved.error());
     const auto planned = plan_spring_back_on_path_stop(trajectory, profile, state, config);
-    ASSERT_TRUE(planned.ok()) << planned.error().message;
+    ASSERT_TRUE(planned.ok()) << ErrorJson(planned.error());
     EXPECT_DOUBLE_EQ(resolved.value().command_path_time_s, capped ? 1.7 : 2.5);
     EXPECT_DOUBLE_EQ(resolved.value().command_path_time_s, planned.value().command_path_time_s);
     const auto& returned = planned.value().replacement_trajectory.waypoints.back();
@@ -1774,15 +1753,20 @@ TEST(SoftOnPathInitialStateTest, ReturnPointMatchesBothSpringShapesAtTheExactOcc
 }
 
 TEST(SoftOnPathInitialStateTest, RejectsInvalidTripWithTheExistingErrorAndCheckOrder) {
-  const std::vector<std::string> reasons{
-      "stop_mode_not_soft_on_path",       "soft_on_path_deceleration_time_required",
-      "invalid_stop_traj_delta_s",        "invalid_sample_period_s",
-      "runtime_scale_bounds_required",    "observed_state_size_mismatch",
-      "missing_joint_deceleration_limit", "initial_path_deviation_exceeds_limit",
-      "model_velocity_not_authorized",    "non_finite_command_cursor",
-      "command_cursor_out_of_range",      "initial_velocity_deviation_exceeds_limit"};
+  const std::vector<ErrorReason> reasons{ErrorReason::stop_mode_not_soft_on_path,
+                                         ErrorReason::soft_on_path_deceleration_time_required,
+                                         ErrorReason::invalid_stop_traj_delta_s,
+                                         ErrorReason::invalid_sample_period_s,
+                                         ErrorReason::runtime_scale_bounds_required,
+                                         ErrorReason::observed_state_size_mismatch,
+                                         ErrorReason::missing_joint_deceleration_limit,
+                                         ErrorReason::initial_path_deviation_exceeds_limit,
+                                         ErrorReason::model_velocity_not_authorized,
+                                         ErrorReason::non_finite_command_cursor,
+                                         ErrorReason::command_cursor_out_of_range,
+                                         ErrorReason::initial_velocity_deviation_exceeds_limit};
   for (std::size_t i = 0U; i < reasons.size(); ++i) {
-    SCOPED_TRACE(reasons[i]);
+    SCOPED_TRACE(link::EnumNameErrorReason(reasons[i]));
     auto trajectory = linear_trajectory_2d();
     auto profile = soft_profile();
     SoftOnPathInitialStateDTO state;
@@ -1841,7 +1825,7 @@ TEST(SoftOnPathInitialStateTest, RejectsInvalidTripWithTheExistingErrorAndCheckO
     const auto resolved =
         resolve_soft_on_path_stop_initial_state(trajectory, profile, state, config);
     ASSERT_FALSE(resolved.ok());
-    EXPECT_EQ(resolved.error().details.at("reason"), reasons[i]);
+    EXPECT_TRUE(HasReason(resolved.error(), reasons[i]));
     const auto planned = plan_soft_on_path_stop(trajectory, profile, state, config);
     ASSERT_FALSE(planned.ok());
     EXPECT_EQ(resolved.error(), planned.error());
@@ -1856,11 +1840,11 @@ TEST(SoftOnPathInitialStateTest, ResolvingTheReturnPointDoesNotCertifyBrakingFea
   config.stop_traj_delta_s = 0.02;
   const auto resolved =
       resolve_soft_on_path_stop_initial_state(linear_trajectory_1d(), profile, state, config);
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << ErrorJson(resolved.error());
   EXPECT_NEAR(resolved.value().spring_back_return_point.positions_rad[0], 0.2, 1e-12);
   const auto planned = plan_soft_on_path_stop(linear_trajectory_1d(), profile, state, config);
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"), "soft_on_path_deceleration_time_infeasible");
+  EXPECT_TRUE(HasReason(planned.error(), ErrorReason::soft_on_path_deceleration_time_infeasible));
 }
 
 }  // namespace

@@ -32,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -70,11 +71,18 @@ struct Example final {
     for (const auto &entry : std::filesystem::directory_iterator(MANYFORGE_EXAMPLE_BUNDLE_ROOT))
       if (entry.path().extension() == ".json") files.push_back(entry.path());
     std::sort(files.begin(), files.end());
+    // Scenario programs can differ while supplying byte-identical bundles.
+    // Only the bundle is input to these properties. Keep every name in traces.
+    std::map<std::string, std::size_t> by_bytes;
     for (const auto &file : files) {
       std::ifstream stream(file, std::ios::binary);
       std::ostringstream bytes;
       bytes << stream.rdbuf();
-      result.push_back({file.stem().string(), Reload(bytes.str())});
+      const auto [it, first] = by_bytes.emplace(std::move(bytes).str(), result.size());
+      if (first)
+        result.push_back({file.stem().string(), Reload(it->first)});
+      else
+        result[it->second].name += ", " + file.stem().string();
     }
     if (result.empty()) throw std::logic_error("no example bundle was produced");
     return result;
@@ -213,10 +221,10 @@ enum class Kind {
          kind != Kind::kInitialPosition;
 }
 
-constexpr std::array<Kind, 10> kKinds{
+constexpr std::array<Kind, 9> kKinds{
     Kind::kTakeoverBudgets, Kind::kPoseSources,         Kind::kRules,
     Kind::kPlanner,         Kind::kDefaultTcp,          Kind::kBasePose,
-    Kind::kCollisionExclusions, Kind::kKernelScalar,    Kind::kChildCustomTcp,
+    Kind::kKernelScalar,    Kind::kChildCustomTcp,
     Kind::kInitialPosition};
 
 /// The edited root, or nullopt when the example has nothing of this kind.
@@ -373,14 +381,17 @@ const SiteFacts kNoSite{};
 /// Each member and its owner (from the owner fingerprint in its spec).
 [[nodiscard]] std::map<std::string, std::string> Owners(const RetainedBundle &bundle,
                                                         const SiteFacts &facts = kNoSite) {
+  // One spec per component: the fingerprint map and the owner links are both
+  // read from it.
   std::map<std::string, std::string> by_fingerprint;
-  for (const auto &id : Ids(bundle))
-    by_fingerprint[component_spec_fingerprint(component_spec(bundle, facts, id)).value()] = id.value();
-  std::map<std::string, std::string> owners;
+  std::vector<std::pair<std::string, std::string>> owner_fingerprints;
   for (const auto &id : Ids(bundle)) {
     const auto spec = component_spec(bundle, facts, id);
-    if (!spec.owner.is_null()) owners[id.value()] = by_fingerprint.at(spec.owner.as_string());
+    by_fingerprint[component_spec_fingerprint(spec).value()] = id.value();
+    if (!spec.owner.is_null()) owner_fingerprints.emplace_back(id.value(), spec.owner.as_string());
   }
+  std::map<std::string, std::string> owners;
+  for (const auto &[id, fingerprint] : owner_fingerprints) owners[id] = by_fingerprint.at(fingerprint);
   return owners;
 }
 
@@ -401,6 +412,114 @@ TEST(ComponentSpec, EveryExampleHasASpecForEveryComponentAndAStableContext) {
     for (const auto &row : derive_apply_component_delta(bundle, bundle, kNoSite).components)
       EXPECT_EQ(row.disposition, ApplyComponentDisposition::kRetain);
   }
+}
+
+// OD-625: load verifies the shape retention stores. A cell without a control
+// domain holds only lane-free components (listed under `sensors`): a robot
+// cell resealed without its domains, bindings and selected configurations is
+// refused for that reason. The host rows only a motion binding permits
+// (initial joint positions, motion target limits) go with the bindings, so
+// the graph passes its host-configuration check and load reaches this rule.
+TEST(ComponentSpec, ARobotCellWithoutAControlDomainIsRefusedAtLoad) {
+  const auto example = std::find_if(Examples().begin(), Examples().end(), [](const auto &row) {
+    const auto &domains = row.bundle->value().cell_graph.control_domains;
+    return std::any_of(domains.begin(), domains.end(),
+                       [](const auto &domain) { return domain.provider() == nullptr; });
+  });
+  ASSERT_NE(example, Examples().end());
+  try {
+    static_cast<void>(Reseal(*example->bundle, [](const CanonicalValue &root) {
+      auto edited = EditGraph(root, [](const CanonicalValue &graph) {
+        const auto unbound = EditHosts(graph, [](const CanonicalValue &configuration) {
+          return With(With(configuration, "initial_joint_positions_rad", CanonicalValue(Array{})),
+                      "motion_target_limits", CanonicalValue(Array{}));
+        });
+        return With(With(unbound, "control_domains", CanonicalValue(Array{})), "control_bindings",
+                    CanonicalValue(Array{}));
+      });
+      return With(edited, "desired_control_configurations", CanonicalValue(Array{}));
+    }));
+    FAIL() << "a robot cell without a control domain must be refused";
+  } catch (const RetainedBundleError &error) {
+    EXPECT_NE(std::string(error.what()).find("without a control domain holds only lane-free"),
+              std::string::npos)
+        << error.what();
+  }
+}
+
+// OD-625 (SX review of b64ba3d): `sensors` membership alone never makes a
+// component lane-free. The robot cell resealed without its controller
+// domains, bindings and selected configurations (its I/O provider domains
+// kept), with every component that owns no I/O provider domain (the robot
+// controller owner, the arm, the tool) also listed under its host's
+// `sensors`, passed the earlier predicate; it is refused at load: the arm
+// binds `arm_model`, not a camera's role, and the owner is a robot controller.
+TEST(ComponentSpec, AnArmListedAsASensorIsRefusedAtLoad) {
+  const auto example = std::find_if(Examples().begin(), Examples().end(), [](const auto &row) {
+    const auto &domains = row.bundle->value().cell_graph.control_domains;
+    return std::any_of(domains.begin(), domains.end(),
+                       [](const auto &domain) { return domain.provider() == nullptr; });
+  });
+  ASSERT_NE(example, Examples().end());
+  const auto &graph = example->bundle->value().cell_graph;
+  Array listed;
+  for (const auto &component : graph.controllable_components) {
+    const bool io_provider = std::any_of(
+        graph.control_domains.begin(), graph.control_domains.end(), [&](const auto &domain) {
+          return domain.provider() != nullptr &&
+                 domain.provider()->controllable_component_id == component.controllable_component_id;
+        });
+    if (io_provider) continue;
+    listed.push_back(CanonicalValue(Object{
+        {"adapter_row", CanonicalValue(R"({"adapter":"data_exchange"})")},
+        {"controllable_component_id", CanonicalValue(component.controllable_component_id.value())},
+        {"settings", CanonicalValue("{}")}}));
+  }
+  ASSERT_TRUE(std::any_of(graph.controllable_components.begin(), graph.controllable_components.end(),
+                          [](const auto &component) {
+                            return std::any_of(component.model_role_bindings.begin(),
+                                               component.model_role_bindings.end(), [](const auto &role) {
+                                                 return role.model_role_id.value() == "arm_model";
+                                               });
+                          }));
+  EXPECT_THROW(
+      {
+        try {
+          static_cast<void>(Reseal(*example->bundle, [&](const CanonicalValue &root) {
+            auto edited = EditGraph(root, [&](const CanonicalValue &cell) {
+              const auto unbound = EditHosts(cell, [&](const CanonicalValue &configuration) {
+                Array sensors;
+                if (const auto *existing = configuration.find_object_member("sensors"))
+                  sensors = existing->as_array();
+                sensors.insert(sensors.end(), listed.begin(), listed.end());
+                // Every hosted component now reads as model-free (an I/O-only
+                // host), so the rows only a controlled target permits go too.
+                auto stripped = configuration;
+                for (const std::string_view field : {"gripper_target_configurations", "component_streams",
+                                                     "default_fault_stop_profiles"})
+                  stripped = WithoutMember(stripped, field);
+                for (const std::string_view field : {"controller_profiles", "initial_joint_positions_rad",
+                                                     "motion_target_limits"})
+                  stripped = With(stripped, field, CanonicalValue(Array{}));
+                return With(stripped, "sensors", CanonicalValue(std::move(sensors)));
+              });
+              // The I/O provider domains stay: their components stay admissible.
+              Array providers;
+              for (const auto &domain : At(cell, "control_domains").as_array())
+                if (domain.find_object_member("provider") != nullptr) providers.push_back(domain);
+              return With(With(unbound, "control_domains", CanonicalValue(std::move(providers))),
+                          "control_bindings", CanonicalValue(Array{}));
+            });
+            return With(edited, "desired_control_configurations", CanonicalValue(Array{}));
+          }));
+        } catch (const RetainedBundleError &error) {
+          EXPECT_NE(std::string(error.what()).find("without a control domain holds only lane-free"),
+                    std::string::npos)
+              << error.what();
+          throw;
+        }
+      },
+      RetainedBundleError);
 }
 
 // A cell-global provider (assistant, Scene, collision query) is in a spec
@@ -431,18 +550,20 @@ TEST(ComponentSpec, ContextEditsLeaveEverySpecAndSpecEditsOnlyTheirComponent) {
     const auto &bundle = *example.bundle;
     const auto specs = SpecBytes(bundle);
     const auto owners = Owners(bundle);
+    const auto context = cell_context(bundle).value();
     for (const auto kind : kKinds) {
       SCOPED_TRACE(example.name + ": " + std::string(Name(kind)));
-      const auto edited_root = Edit(bundle.normalized_root(), kind);
+      auto edited_root = Edit(bundle.normalized_root(), kind);
       if (!edited_root) continue;
-      const auto edited = Reseal(bundle, [&](const auto &) { return *edited_root; });
+      const auto edited = Reseal(bundle, [&](const auto &) { return std::move(*edited_root); });
       const auto edited_specs = SpecBytes(*edited);
       if (IsContext(kind)) {
+        // Byte-identical specs have identical fingerprints, so every row of
+        // the delta is a retain; the delta (two whole-bundle identity proofs
+        // and every spec again) is not rebuilt here. A context edit's delta
+        // is covered by ACollisionExclusionEditRetainsArmAndTool.
         EXPECT_EQ(edited_specs, specs);
-        EXPECT_NE(cell_context(*edited).value(), cell_context(bundle).value());
-        for (const auto &row : derive_apply_component_delta(bundle, *edited, kNoSite).components)
-          EXPECT_EQ(row.disposition, ApplyComponentDisposition::kRetain)
-              << row.controllable_component_id.value();
+        EXPECT_NE(cell_context(*edited).value(), context);
         continue;
       }
       // The components whose own sections changed, and every member whose
@@ -528,6 +649,8 @@ TEST(ComponentSpec, ACollisionExclusionEditRetainsArmAndTool) {
     if (!edited_root) continue;
     exercised = true;
     const auto edited = Reseal(bundle, [&](const auto &) { return *edited_root; });
+    EXPECT_EQ(SpecBytes(*edited), SpecBytes(bundle));
+    EXPECT_NE(cell_context(*edited).value(), cell_context(bundle).value());
     const auto delta = derive_apply_component_delta(bundle, *edited, kNoSite);
     ASSERT_TRUE(delta.valid());
     for (const auto &row : delta.components)
@@ -682,8 +805,8 @@ TEST(ComponentSpec, TypedFactsAreTheComponentsOwnHashedRows) {
 }
 
 // Every controller profile carries what the host launches the
-// component with: its description (a URDF) and either an arm's joints and
-// operator Stop decelerations (a motion component) or a tool's gripper joint.
+// component with: its description (a URDF) and, for an arm, its joints and
+// operator Stop decelerations. Gripper joints are already in target bindings.
 TEST(ComponentSpec, ControllerProfilesCarryTheirLaunchValues) {
   for (const auto &example : Examples()) {
     SCOPED_TRACE(example.name);
@@ -693,7 +816,6 @@ TEST(ComponentSpec, ControllerProfilesCarryTheirLaunchValues) {
         SCOPED_TRACE(profile.controllable_component_id.value());
         EXPECT_NO_THROW(
             static_cast<void>(parse_model_documents_for_projection(profile.description, std::nullopt)));
-        EXPECT_NE(profile.joint_names.empty(), !profile.gripper_joint_name.has_value());
         EXPECT_EQ(!profile.joint_names.empty(), IsMotion(bundle, profile.controllable_component_id));
         // Exactly the arm rows carry the operator Stop decelerations.
         EXPECT_EQ(profile.max_deceleration_on_cancel_rad_s2.empty(), profile.joint_names.empty());

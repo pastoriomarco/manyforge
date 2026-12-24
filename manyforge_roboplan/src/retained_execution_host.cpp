@@ -10,6 +10,9 @@
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/motion_interrupt/stop_profile_mapper.hpp>
 #include <manyforge_core/program_frame_identity.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
 #include <manyforge_roboplan/retained_execution_host.hpp>
 #include <manyforge_roboplan/retained_cell_runtime.hpp>
 #include <manyforge_roboplan/retained_gripper_runtime.hpp>
@@ -148,9 +151,7 @@ RetainedReferencePoseResolverProxy::capture_program_frame_resolution_context(
   const auto target = CurrentTarget();
   if (target == nullptr) {
     return core::Result<core::ProgramFrameResolutionContextDTO>::Err(
-        core::ErrorDTO{"reference_resolver_target_missing",
-                       "retained reference-pose resolver has no active target",
-                       {}});
+        core::MakeError("reference_resolver_target_missing"));
   }
   return target->capture_program_frame_resolution_context(std::move(capture));
 }
@@ -161,9 +162,8 @@ RetainedReferencePoseResolverProxy::resolve_reference_pose(
     const core::ProgramFrameResolutionContextDTO &context) const {
   const auto target = CurrentTarget();
   if (target == nullptr) {
-    return core::Result<core::Pose3DTO>::Err(core::ErrorDTO{
-        "reference_resolver_target_missing",
-        "retained reference-pose resolver has no active target", {}});
+    return core::Result<core::Pose3DTO>::Err(
+        core::MakeError("reference_resolver_target_missing"));
   }
   return target->resolve_reference_pose(reference, context);
 }
@@ -174,9 +174,8 @@ RetainedReferencePoseResolverProxy::resolve_scene_frame(
     const core::SceneFrameResolutionContextDTO &context) const {
   const auto target = CurrentTarget();
   if (target == nullptr) {
-    return core::Result<core::ResolvedSceneFramePoseDTO>::Err(core::ErrorDTO{
-        "reference_resolver_target_missing",
-        "retained reference-pose resolver has no active target", {}});
+    return core::Result<core::ResolvedSceneFramePoseDTO>::Err(
+        core::MakeError("reference_resolver_target_missing"));
   }
   return target->resolve_scene_frame(reference, context);
 }
@@ -190,9 +189,8 @@ RetainedPlanningSceneSynchronizer::SynchronizeBeforePlanning(
     target = target_;
   }
   if (target == nullptr) {
-    return core::Result<core::ProjectionRevisionDTO>::Err(core::ErrorDTO{
-        "planning_scene_synchronizer_target_missing",
-        "retained planning-scene synchronizer has no active target", {}});
+    return core::Result<core::ProjectionRevisionDTO>::Err(
+        core::MakeError("planning_scene_synchronizer_target_missing"));
   }
   return target->SynchronizeBeforePlanning(between_nodes_resources);
 }
@@ -469,7 +467,7 @@ retained_controlled_stop_profiles(
           *controlled->default_contract_parameters, binding.value().resources,
           "operator_soft_on_path");
   if (!decoded.ok()) {
-    throw std::invalid_argument(decoded.error().message);
+    throw core::TypedError(decoded.error());
   }
   auto operator_profile = std::move(decoded.value());
   auto fault_profile = operator_profile;
@@ -482,8 +480,8 @@ retained_controlled_stop_profiles(
   if (const auto error =
           core::motion_interrupt_stop_profile_field_error(fault_profile);
       !error.empty()) {
-    throw std::invalid_argument("retained fault Stop profile is invalid: " +
-                                error);
+    throw core::ProblemError("fault_stop_profile." + error,
+                             core::ProblemKind::invalid_value);
   }
   // Resolve each configured mode before execution. In particular, the fault
   // Spring preset uses its half-duration, not a copied Soft ramp's preset.
@@ -492,9 +490,8 @@ retained_controlled_stop_profiles(
   auto frozen_fault =
       core::resolve_motion_interrupt_stop_jerk_limits(fault_profile);
   if (!frozen_operator.ok() || !frozen_fault.ok())
-    throw std::invalid_argument(!frozen_operator.ok()
-                                    ? frozen_operator.error().message
-                                    : frozen_fault.error().message);
+    throw core::TypedError(!frozen_operator.ok() ? frozen_operator.error()
+                                                 : frozen_fault.error());
   return RetainedControlledStopProfiles{std::move(frozen_operator.value()),
                                         std::move(frozen_fault.value())};
 }
@@ -721,12 +718,15 @@ readiness_for(const std::vector<core::RuntimeParticipantExecutionRegistration>
 
 template <typename Value>
 [[nodiscard]] core::Result<Value> route_publication_error(
-    std::string reason, std::string message,
-    core::ErrorCode code = core::ErrorCode::kInvariantViolation) {
-  return core::Result<Value>::Err(
-      core::ErrorDTO{std::string(core::to_string(code)),
-                     std::move(message),
-                     {{"reason", std::move(reason)}}});
+    const core::ErrorReason reason,
+    const core::ErrorCode code = core::ErrorCode::kInvariantViolation,
+    std::optional<core::ErrorDTO> cause = std::nullopt) {
+  auto error = code == core::ErrorCode::kInvariantViolation
+                   ? core::MakeError(std::string(core::to_string(code)), reason,
+                                     link::ErrorDetailsValidationProblemT{})
+                   : core::MakeError(std::string(core::to_string(code)), reason);
+  if (cause.has_value()) core::SetCause(error, std::move(*cause));
+  return core::Result<Value>::Err(std::move(error));
 }
 
 [[nodiscard]] core::Result<core::RuntimeParticipantBinding>
@@ -735,8 +735,7 @@ rebase_program_alias(const core::RuntimeParticipantBinding &alias,
                      const core::RuntimeParticipantBinding &new_physical) {
   if (!program_view_within_physical_owner(old_physical, alias)) {
     return route_publication_error<core::RuntimeParticipantBinding>(
-        "route_publication_alias_crosses_physical_owner",
-        "runtime Program alias differs from its previous physical owner");
+        core::ErrorReason::route_publication_alias_crosses_physical_owner);
   }
   auto candidate = alias.value();
   candidate.control_path = new_physical.value().control_path;
@@ -744,12 +743,12 @@ rebase_program_alias(const core::RuntimeParticipantBinding &alias,
   auto sealed = core::verify_runtime_participant_binding(std::move(candidate));
   if (!sealed.ok()) {
     return route_publication_error<core::RuntimeParticipantBinding>(
-        "route_publication_alias_rebind_invalid", sealed.error().message);
+        core::ErrorReason::route_publication_alias_rebind_invalid,
+        core::ErrorCode::kInvariantViolation, std::move(sealed.error()));
   }
   if (!program_view_within_physical_owner(new_physical, sealed.value())) {
     return route_publication_error<core::RuntimeParticipantBinding>(
-        "route_publication_alias_rebind_mismatch",
-        "rebound Program alias differs from its new physical owner");
+        core::ErrorReason::route_publication_alias_rebind_mismatch);
   }
   return sealed;
 }
@@ -782,16 +781,14 @@ make_kernel_participant_resolver(
       if (physical != nullptr) {
         return route_publication_error<
             core::RuntimeParticipantExecutionRegistration>(
-            "runtime_participant_physical_owner_ambiguous",
-            "resolved Program participant matches multiple physical owners");
+            core::ErrorReason::runtime_participant_physical_owner_ambiguous);
       }
       physical = &candidate;
     }
     if (physical == nullptr) {
       return route_publication_error<
           core::RuntimeParticipantExecutionRegistration>(
-          "runtime_participant_stop_port_missing",
-          "resolved Program participant has no exact composed physical owner",
+          core::ErrorReason::runtime_participant_stop_port_missing,
           core::ErrorCode::kMissingReference);
     }
     try {
@@ -822,7 +819,10 @@ make_kernel_participant_resolver(
     } catch (const std::exception &exception) {
       return route_publication_error<
           core::RuntimeParticipantExecutionRegistration>(
-          "runtime_participant_stop_readiness_invalid", exception.what());
+          core::ErrorReason::runtime_participant_stop_readiness_invalid,
+          core::ErrorCode::kInvariantViolation,
+          core::CauseOf(exception, "invariant_violation", "kernel",
+                        core::ErrorReason::runtime_participant_stop_readiness_invalid));
     }
   };
 }
@@ -906,8 +906,9 @@ core::Result<void> RetainedGripperRoutePublicationOwner::ValidateInstalledOwner(
     const auto root = std::static_pointer_cast<RetainedExecutionHost>(transition_owner);
     if (!root || std::count(root->independent_gripper_peers.begin(),
         root->independent_gripper_peers.end(), gripper_) != 1)
-      return route_publication_error<void>("route_publication_physical_owner_changed",
-          "scalar route no longer names the installed owner", core::ErrorCode::kMissingReference);
+      return route_publication_error<void>(
+          core::ErrorReason::route_publication_physical_owner_changed,
+          core::ErrorCode::kMissingReference);
   }
   if (cell_owner_) {
     const auto actual = gripper_->registrations();
@@ -920,15 +921,17 @@ core::Result<void> RetainedGripperRoutePublicationOwner::ValidateInstalledOwner(
             (!row.stop_readiness || row.stop_readiness->value() == expected.stop_readiness->value());
       });
       if (matches != 1)
-        return route_publication_error<void>("route_publication_physical_owner_changed",
-            "scalar registration set is no longer the exact installed owner", core::ErrorCode::kMissingReference);
+        return route_publication_error<void>(
+            core::ErrorReason::route_publication_physical_owner_changed,
+            core::ErrorCode::kMissingReference);
     }
     if (std::count_if(rows.begin(), rows.end(), [&](const auto& row) {
           return row.engine == gripper_->participant_engine() &&
               row.binding.value().controllable_component_id == gripper_->binding().value().controllable_component_id;
         }) != static_cast<std::ptrdiff_t>(actual.size()))
-      return route_publication_error<void>("route_publication_physical_owner_changed",
-          "installed scalar has unexpected logical registrations", core::ErrorCode::kMissingReference);
+      return route_publication_error<void>(
+          core::ErrorReason::route_publication_physical_owner_changed,
+          core::ErrorCode::kMissingReference);
   }
   return core::Result<void>::Ok();
 }
@@ -955,8 +958,7 @@ rebase_runtime_binding_to_predecessor(
           core::ActiveControlConfigurationStateDTO::kReconciled ||
       !value.control_path.has_value()) {
     return route_publication_error<core::RuntimeParticipantBinding>(
-        "route_predecessor_rebind_input_invalid",
-        "durable route predecessor rebind has no exact control path",
+        core::ErrorReason::route_predecessor_rebind_input_invalid,
         core::ErrorCode::kInvalidRequest);
   }
   const auto &path = *value.control_path;
@@ -973,8 +975,7 @@ rebase_runtime_binding_to_predecessor(
       selected == configuration.binding_routes.end() ||
       selected->control_binding_revision != path.control_binding_revision) {
     return route_publication_error<core::RuntimeParticipantBinding>(
-        "route_predecessor_rebind_mismatch",
-        "durable route predecessor crosses its retained runtime binding",
+        core::ErrorReason::route_predecessor_rebind_mismatch,
         core::ErrorCode::kInvalidRequest);
   }
   auto candidate = value;
@@ -996,8 +997,8 @@ rebase_runtime_binding_to_predecessor(
   auto sealed = core::verify_runtime_participant_binding(std::move(candidate));
   if (!sealed.ok()) {
     return route_publication_error<core::RuntimeParticipantBinding>(
-        "route_predecessor_rebind_invalid", sealed.error().message,
-        core::ErrorCode::kInvalidRequest);
+        core::ErrorReason::route_predecessor_rebind_invalid,
+        core::ErrorCode::kInvalidRequest, std::move(sealed.error()));
   }
   return sealed;
 }
@@ -1058,9 +1059,7 @@ create_retained_execution_host_participants(
       auto resolved = core::resolve_motion_interrupt_stop_jerk_limits(
           *input.deployment_fault_stop_profile);
       if (!resolved.ok()) {
-        throw std::invalid_argument(
-            "Deployment fault Stop profile is invalid: " +
-            resolved.error().message);
+        throw core::TypedError(resolved.error());
       }
       // The component-authored map may also name gripper/mimic joints.
       // Like the operator profile's retained resource projection, select only
@@ -1334,14 +1333,12 @@ create_retained_execution_host_participants(
     auto limits = runtime->kinematic_model->joint_limits(
         motion_value.controllable_component_id.value(),
         motion_value.command_target_id.value());
-    if (!limits.ok())
-      throw std::invalid_argument(limits.error().message);
+    if (!limits.ok()) throw core::TypedError(limits.error());
     auto profile = deployment::execution_runtime_contract::
         resolve_ordinary_motion_jerk_policy(
             *input.ordinary_motion_jerk,
             runtime->motion_binding.value().resources, limits.value());
-    if (!profile.ok())
-      throw std::invalid_argument(profile.error().message);
+    if (!profile.ok()) throw core::TypedError(profile.error());
     for (const auto &[joint, cap] : runtime->direct_control_joint_limits) {
       if (!cap.max_jerk_rad_s3)
         continue;
@@ -1350,15 +1347,14 @@ create_retained_execution_host_participants(
           !std::isfinite(*cap.max_jerk_rad_s3) || *cap.max_jerk_rad_s3 <= 0.0 ||
           *cap.max_jerk_rad_s3 >
               std::get<core::AngularJerkDTO>(found->second).value_rad_s3)
-        throw std::invalid_argument(
-            "manual jerk cap conflicts with the ordinary-motion policy for " +
-            joint);
+        throw core::ProblemError(
+            "ordinary_motion_jerk.direct_control_joint_limits." + joint,
+            core::ProblemKind::mismatch);
     }
     auto selected = core::apply_deployment_motion_jerk_policy(
         *motion_participant_policy, runtime->motion_binding,
         std::move(profile.value()));
-    if (!selected.ok())
-      throw std::invalid_argument(selected.error().message);
+    if (!selected.ok()) throw core::TypedError(selected.error());
     motion_participant_policy = std::move(selected.value());
     runtime->motion_participant_policy = motion_participant_policy;
   }
@@ -1381,7 +1377,7 @@ create_retained_execution_host_participants(
   if (const auto rebound = runtime->rebind_motion_route(
           runtime->motion_binding, runtime->motion_binding_aliases);
       !rebound.ok()) {
-    throw std::invalid_argument(rebound.error().message);
+    throw core::TypedError(rebound.error());
   }
 
   runtime->reference_resolver =
@@ -1449,6 +1445,18 @@ create_retained_execution_host_participants(
                                    input.cell_model_state};
   config.kernel.log_label =
       runtime->motion_binding.value().controllable_component_id.value();
+  config.kernel.late_collision_checks =
+      [](const std::string &component_id, const core::Duration period_ns,
+         const core::RuntimeCollisionMonitorLateEpisode &late) {
+        link::ErrorDetailsHostEventT details;
+        details.component_id = component_id;
+        details.late_by_ns = late.late_by_ns;
+        details.period_ns = static_cast<std::uint64_t>(period_ns);
+        RecordHostCondition(
+            "collision_checks:" + component_id,
+            core::MakeError(core::error_codes::kRuntimeCollisionChecksLate, std::move(details)),
+            core::LogSeverity::kWarning, std::nullopt, late.late_checks);
+      };
   runtime->participant_engine = std::make_shared<core::ExecutionKernel>(
       runtime->planner, ports, runtime->execution, runtime->clock,
       *runtime->scheduler, runtime->cache, std::move(config.kernel));
@@ -1595,15 +1603,15 @@ core::Result<void> rejoin_retained_execution_host_participants(
     core::IResourceOperationAdmissionGate &admission_gate,
     const core::ConfigurationFenceId &fence_id,
     const core::ConfigurationFenceScopeDTO &scope) {
-  const auto fail = [](std::string reason, std::string message) {
-    return route_publication_error<void>(std::move(reason),
-                                         std::move(message));
+  const auto fail = [](const core::ErrorReason reason,
+                     std::optional<core::ErrorDTO> cause = std::nullopt) {
+    return route_publication_error<void>(
+        reason, core::ErrorCode::kInvariantViolation, std::move(cause));
   };
   if (primary == nullptr || !participant_resolver_factory ||
       fence_id.empty() || !scope.valid() ||
       !admission_gate.exact_fence_is_held(fence_id, scope)) {
-    return fail("native_participant_rejoin_fence_or_owner_invalid",
-                "native participant rejoin requires a complete candidate and exact held Apply fence");
+    return fail(core::ErrorReason::native_participant_rejoin_fence_or_owner_invalid);
   }
 
   std::vector<std::shared_ptr<RetainedExecutionHost>> runtimes{primary};
@@ -1624,35 +1632,30 @@ core::Result<void> rejoin_retained_execution_host_participants(
         runtime->motion_binding.value().controllable_component_id.empty() ||
         runtime->participant_engine == nullptr ||
         runtime->motion_state_channel == nullptr) {
-      return fail("native_participant_rejoin_owner_invalid",
-                  "candidate cell has a null, duplicated, or incomplete component owner");
+      return fail(core::ErrorReason::native_participant_rejoin_owner_invalid);
     }
     lock_order.push_back(runtime.get());
     if (!component_ids
              .insert(runtime->motion_binding.value().controllable_component_id)
              .second) {
-      return fail("native_participant_rejoin_component_duplicated",
-                  "candidate cell repeats a controllable component owner");
+      return fail(core::ErrorReason::native_participant_rejoin_component_duplicated);
     }
     if (runtime->cell_runtime_root != nullptr)
       predecessor_roots.insert(runtime->cell_runtime_root);
     if (runtime->clock != primary->clock ||
         runtime->scheduler != primary->scheduler) {
-      return fail("native_participant_rejoin_time_owner_mismatch",
-                  "candidate component engines do not share the cell clock and scheduler");
+      return fail(core::ErrorReason::native_participant_rejoin_time_owner_mismatch);
     }
     for (const auto &binding : runtime->control_binding_representatives) {
       if (!binding.value().control_path.has_value()) {
-        return fail("native_participant_rejoin_binding_route_missing",
-                    "candidate component representative has no control route");
+        return fail(core::ErrorReason::native_participant_rejoin_binding_route_missing);
       }
       const auto &component = binding.value().controllable_component_id;
       const auto &domain = binding.value().control_path->control_domain_id;
       const auto [domain_at, domain_inserted] =
           domain_owners.emplace(domain, component);
       if (!domain_inserted && domain_at->second != component) {
-        return fail("native_participant_rejoin_shared_domain_unsupported",
-                    "native control domain is shared by distinct component owners");
+        return fail(core::ErrorReason::native_participant_rejoin_shared_domain_unsupported);
       }
     }
     const auto add_resources = [&](const core::RuntimeParticipantBinding &binding) {
@@ -1665,13 +1668,11 @@ core::Result<void> rejoin_retained_execution_host_participants(
       return true;
     };
     if (!add_resources(runtime->motion_binding)) {
-      return fail("native_participant_rejoin_resource_overlap",
-                  "candidate component owners share a native physical resource");
+      return fail(core::ErrorReason::native_participant_rejoin_resource_overlap);
     }
   }
   if (predecessor_roots.size() > 1U) {
-    return fail("native_participant_rejoin_predecessor_root_ambiguous",
-                "candidate components came from multiple native cell roots");
+    return fail(core::ErrorReason::native_participant_rejoin_predecessor_root_ambiguous);
   }
 
   std::sort(lock_order.begin(), lock_order.end());
@@ -1680,8 +1681,7 @@ core::Result<void> rejoin_retained_execution_host_participants(
   for (auto *runtime : lock_order)
     locks.emplace_back(runtime->route_publication_mutex_);
   if (!admission_gate.exact_fence_is_held(fence_id, scope)) {
-    return fail("native_participant_rejoin_fence_changed",
-                "candidate cell lost its exact Apply fence during validation");
+    return fail(core::ErrorReason::native_participant_rejoin_fence_changed);
   }
 
   for (const auto &runtime : runtimes) {
@@ -1693,8 +1693,7 @@ core::Result<void> rejoin_retained_execution_host_participants(
       }
     }
     if (local.empty()) {
-      return fail("native_participant_rejoin_registration_missing",
-                  "candidate component has no local execution registrations");
+      return fail(core::ErrorReason::native_participant_rejoin_registration_missing);
     }
     const auto collect_physical = [&](
         const core::RuntimeParticipantBinding &binding) -> bool {
@@ -1708,8 +1707,7 @@ core::Result<void> rejoin_retained_execution_host_participants(
       return true;
     };
     if (!collect_physical(runtime->motion_binding)) {
-      return fail("native_participant_rejoin_physical_registration_missing",
-                  "candidate component lacks exact physical registrations and Stop readiness");
+      return fail(core::ErrorReason::native_participant_rejoin_physical_registration_missing);
     }
     const auto expected_count =
         runtime->control_binding_representatives.size() +
@@ -1736,39 +1734,34 @@ core::Result<void> rejoin_retained_execution_host_participants(
                               });
         }) ||
         local_ids.size() != expected_bindings.size()) {
-      return fail("native_participant_rejoin_registration_count_mismatch",
-                  "candidate component registrations do not exactly match its selected bindings");
+      return fail(core::ErrorReason::native_participant_rejoin_registration_count_mismatch);
     }
     registrations.insert(registrations.end(), local.begin(), local.end());
   }
   if (registrations.size() > core::kMaxProgramExecutionMemberships ||
       physical.size() > kNativeMaximumLiveStopParticipants) {
-    return fail("native_participant_rejoin_cell_bound_exceeded",
-                "candidate cell exceeds a qualified limit");
+    return fail(core::ErrorReason::native_participant_rejoin_cell_bound_exceeded);
   }
   RetainedRuntimeParticipantResolver binding_resolver;
   try {
     binding_resolver = participant_resolver_factory(physical_bindings);
   } catch (const std::exception &exception) {
-    return fail("native_participant_rejoin_resolver_factory_failed",
-                exception.what());
+    return fail(core::ErrorReason::native_participant_rejoin_resolver_factory_failed,
+                core::CauseOf(exception, "invariant_violation", "kernel",
+                              core::ErrorReason::native_participant_rejoin_resolver_factory_failed));
   } catch (...) {
-    return fail("native_participant_rejoin_resolver_factory_failed",
-                "candidate native resolver factory threw an unknown exception");
+    return fail(core::ErrorReason::native_participant_rejoin_resolver_factory_failed);
   }
   if (!binding_resolver) {
-    return fail("native_participant_rejoin_resolver_missing",
-                "candidate native resolver factory returned no resolver");
+    return fail(core::ErrorReason::native_participant_rejoin_resolver_missing);
   }
   auto aggregate_resolver = make_kernel_participant_resolver(
       std::move(binding_resolver), physical);
   if (!aggregate_resolver) {
-    return fail("native_participant_rejoin_resolver_aggregate_failed",
-                "candidate native resolver could not be aggregated");
+    return fail(core::ErrorReason::native_participant_rejoin_resolver_aggregate_failed);
   }
   if (!admission_gate.exact_fence_is_held(fence_id, scope)) {
-    return fail("native_participant_rejoin_fence_changed",
-                "candidate cell lost its exact Apply fence before publication");
+    return fail(core::ErrorReason::native_participant_rejoin_fence_changed);
   }
 
   // All candidate validation is complete. Move the prepared aggregate into
@@ -1790,15 +1783,15 @@ core::Result<void> rejoin_retained_execution_host_participants(
 
 core::Result<void> reseal_retained_execution_host_for_apply(
     RetainedExecutionHost &runtime, RetainedExecutionHostResealInput input) {
-  const auto fail = [](std::string reason, std::string message) {
-    return route_publication_error<void>(std::move(reason),
-                                         std::move(message));
+  const auto fail = [](const core::ErrorReason reason,
+                     std::optional<core::ErrorDTO> cause = std::nullopt) {
+    return route_publication_error<void>(
+        reason, core::ErrorCode::kInvariantViolation, std::move(cause));
   };
   if (input.apply_fence_id.empty() || !input.apply_scope.valid() ||
       !input.admission_gate.exact_fence_is_held(input.apply_fence_id,
                                                 input.apply_scope)) {
-    return fail("native_product_reseal_fence_not_held",
-                "retained native owner re-seal requires the exact held Apply fence");
+    return fail(core::ErrorReason::native_product_reseal_fence_not_held);
   }
 
   // Every reader and writer of a participant's routes (route publication,
@@ -1812,8 +1805,7 @@ core::Result<void> reseal_retained_execution_host_for_apply(
   std::lock_guard lock(cell_root->route_publication_mutex_);
   if (!input.admission_gate.exact_fence_is_held(input.apply_fence_id,
                                                 input.apply_scope)) {
-    return fail("native_product_reseal_fence_changed",
-                "retained native owner lost its exact Apply fence");
+    return fail(core::ErrorReason::native_product_reseal_fence_changed);
   }
   // The first differing physical fact names the cause in the refusal.
   const auto physical_difference = retained_product_reseal_physical_owner_difference(
@@ -1827,16 +1819,21 @@ core::Result<void> reseal_retained_execution_host_for_apply(
       input.motion_binding.value().controllable_component_id !=
           runtime.motion_binding.value().controllable_component_id ||
       !physical_difference.empty()) {
-    return fail("native_product_reseal_physical_identity_changed",
-                "candidate product changes the retained component's physical controller identity" +
-                    (physical_difference.empty() ? std::string{}
-                                                 : " (" + std::string(physical_difference) + ")"));
+    auto refused =
+        fail(core::ErrorReason::native_product_reseal_physical_identity_changed);
+    // The first differing physical fact, as the old refusal named it.
+    if (!physical_difference.empty())
+      if (auto *details =
+              core::DetailsOf<link::ErrorDetailsValidationProblemT>(refused.error()))
+        details->problem = std::make_unique<core::ValidationProblem>(
+            core::ProblemError::Problem(std::string(physical_difference),
+                                        core::ProblemKind::mismatch));
+    return refused;
   }
 
   const auto motion_status = runtime.participant_engine->get_status();
   if (motion_participant_unresolved(motion_status)) {
-    return fail("native_product_reseal_motion_not_idle",
-                "retained native controller has active or unresolved motion work");
+    return fail(core::ErrorReason::native_product_reseal_motion_not_idle);
   }
 
   std::vector<core::RuntimeParticipantBinding> expected_bindings;
@@ -1850,8 +1847,7 @@ core::Result<void> reseal_retained_execution_host_for_apply(
                            input.motion_binding_aliases.end());
   if (expected_bindings.empty() ||
       input.participant_registrations.size() != expected_bindings.size()) {
-    return fail("native_product_reseal_registration_set_incomplete",
-                "candidate registrations do not exactly cover its control bindings");
+    return fail(core::ErrorReason::native_product_reseal_registration_set_incomplete);
   }
   std::set<core::ControlBindingId> expected_ids;
   for (const auto &binding : expected_bindings) {
@@ -1859,8 +1855,7 @@ core::Result<void> reseal_retained_execution_host_for_apply(
         !expected_ids
              .insert(binding.value().control_path->control_binding_id)
              .second) {
-      return fail("native_product_reseal_binding_set_ambiguous",
-                  "candidate component repeats or omits a control binding identity");
+      return fail(core::ErrorReason::native_product_reseal_binding_set_ambiguous);
     }
   }
   std::set<core::ControlBindingId> registration_ids;
@@ -1874,8 +1869,7 @@ core::Result<void> reseal_retained_execution_host_for_apply(
                      [&](const auto &expected) {
                        return expected.value() == binding.value();
                      })) {
-      return fail("native_product_reseal_registration_set_mismatch",
-                  "candidate registration does not exactly match one unique component binding");
+      return fail(core::ErrorReason::native_product_reseal_registration_set_mismatch);
     }
     const auto predecessor = std::find_if(
         runtime.participant_registrations.begin(),
@@ -1897,26 +1891,22 @@ core::Result<void> reseal_retained_execution_host_for_apply(
                                    binding.value().controllable_component_id;
                       }) != 1 ||
         !same_registration_after_product_reseal(*predecessor, candidate)) {
-      return fail("native_product_reseal_registration_identity_changed",
-                  "candidate registration changes a retained engine, route, policy, or Stop fact");
+      return fail(core::ErrorReason::native_product_reseal_registration_identity_changed);
     }
     if (!retained_bindings_share_backend_owner(input.motion_binding, binding) ||
         candidate.engine != runtime.participant_engine.get()) {
-      return fail("native_product_reseal_registration_owner_mismatch",
-                  "candidate binding does not resolve to exactly one retained engine");
+      return fail(core::ErrorReason::native_product_reseal_registration_owner_mismatch);
     }
   }
   if (registration_ids != expected_ids) {
-    return fail("native_product_reseal_registration_set_mismatch",
-                "candidate component registrations omit a control binding");
+    return fail(core::ErrorReason::native_product_reseal_registration_set_mismatch);
   }
   if (std::any_of(input.motion_binding_aliases.begin(),
                   input.motion_binding_aliases.end(), [&](const auto &alias) {
                     return !program_view_within_physical_owner(
                         input.motion_binding, alias);
                   })) {
-    return fail("native_product_reseal_alias_identity_changed",
-                "candidate Program alias widens or changes the retained physical owner");
+    return fail(core::ErrorReason::native_product_reseal_alias_identity_changed);
   }
 
   const auto old_motion = runtime.motion_binding;
@@ -1956,8 +1946,7 @@ core::Result<void> reseal_retained_execution_host_for_apply(
       input.motion_binding, transition_time_ns);
   if (!rebound.ok()) {
     if (!rollback()) {
-      return fail("native_product_reseal_rollback_failed",
-                  "motion state rebind failed and its predecessor could not be restored");
+      return fail(core::ErrorReason::native_product_reseal_rollback_failed);
     }
     return core::Result<void>::Err(rebound.error());
   }
@@ -1966,8 +1955,7 @@ core::Result<void> reseal_retained_execution_host_for_apply(
                                        input.motion_binding_aliases);
   if (!rebound.ok()) {
     if (!rollback()) {
-      return fail("native_product_reseal_rollback_failed",
-                  "motion backend rebind failed and its predecessor could not be restored");
+      return fail(core::ErrorReason::native_product_reseal_rollback_failed);
     }
     return core::Result<void>::Err(rebound.error());
   }
@@ -2002,15 +1990,15 @@ core::Result<void> reseal_retained_execution_host_for_apply(
 core::Result<void> refresh_retained_execution_host_model_for_apply(
     RetainedExecutionHost &runtime,
     RetainedExecutionHostModelRefreshInput input) {
-  const auto fail = [](std::string reason, std::string message) {
-    return route_publication_error<void>(std::move(reason),
-                                         std::move(message));
+  const auto fail = [](const core::ErrorReason reason,
+                     std::optional<core::ErrorDTO> cause = std::nullopt) {
+    return route_publication_error<void>(
+        reason, core::ErrorCode::kInvariantViolation, std::move(cause));
   };
   if (input.apply_fence_id.empty() || !input.apply_scope.valid() ||
       !input.admission_gate.exact_fence_is_held(input.apply_fence_id,
                                                 input.apply_scope)) {
-    return fail("native_model_refresh_fence_not_held",
-                "retained model refresh requires the exact held Apply fence");
+    return fail(core::ErrorReason::native_model_refresh_fence_not_held);
   }
   // Route readers and route publication serialize on the cell root; model
   // consumers are replaced under the same order as the re-seal.
@@ -2020,8 +2008,7 @@ core::Result<void> refresh_retained_execution_host_model_for_apply(
   std::lock_guard lock(cell_root->route_publication_mutex_);
   if (!input.admission_gate.exact_fence_is_held(input.apply_fence_id,
                                                 input.apply_scope)) {
-    return fail("native_model_refresh_fence_changed",
-                "retained model refresh lost its exact Apply fence");
+    return fail(core::ErrorReason::native_model_refresh_fence_changed);
   }
   const auto &candidate = input.candidate;
   if (candidate == nullptr || candidate->scene == nullptr ||
@@ -2032,16 +2019,14 @@ core::Result<void> refresh_retained_execution_host_model_for_apply(
       runtime.kinematic_model == nullptr || runtime.clock == nullptr ||
       runtime.motion_state_channel == nullptr ||
       runtime.participant_engine == nullptr) {
-    return fail("native_model_refresh_incomplete",
-                "retained model refresh has no complete candidate generation");
+    return fail(core::ErrorReason::native_model_refresh_incomplete);
   }
 
   // Drain: no planning, validation or execution may span
   // the generation change. Admission is already closed by the fence.
   const auto motion_status = runtime.participant_engine->get_status();
   if (motion_participant_unresolved(motion_status)) {
-    return fail("native_model_refresh_motion_not_idle",
-                "retained controller has active or unresolved motion work");
+    return fail(core::ErrorReason::native_model_refresh_motion_not_idle);
   }
 
   // Retaining the controller is valid only while its own model facts are
@@ -2068,9 +2053,7 @@ core::Result<void> refresh_retained_execution_host_model_for_apply(
           candidate_limits.value().velocity_max_rad_s ||
       current_limits.value().acceleration_max_rad_s2 !=
           candidate_limits.value().acceleration_max_rad_s2) {
-    return fail("native_model_refresh_controller_model_changed",
-                "candidate cell model changes the retained controller's own "
-                "kinematic target");
+    return fail(core::ErrorReason::native_model_refresh_controller_model_changed);
   }
   // Install. The proxy waits for in-flight host/Kernel model calls; each
   // channel waits for its in-flight projection, then projects its latest
@@ -2085,9 +2068,7 @@ core::Result<void> refresh_retained_execution_host_model_for_apply(
   if (runtime.kinematic_model->current_generation() != candidate ||
       runtime.motion_state_channel->kinematic_projector() !=
           candidate->state_projector) {
-    return fail("native_model_refresh_readback_mismatch",
-                "retained model consumers do not read back one candidate "
-                "generation");
+    return fail(core::ErrorReason::native_model_refresh_readback_mismatch);
   }
   return core::Result<void>::Ok();
 }
@@ -2139,36 +2120,27 @@ rebuild_participant_resolver(
         &&physical_registrations,
     ParticipantResolverRebuildPurpose purpose) {
   struct Diagnostic final {
-    const char *failed_reason;
-    const char *failed_message;
-    const char *missing_reason;
-    const char *missing_message;
+    core::ErrorReason failed_reason;
+    core::ErrorReason missing_reason;
   };
   static constexpr Diagnostic diagnostics[]{
-      {"route_publication_resolver_factory_failed",
-       "native participant resolver factory returned no resolver",
-       "route_publication_resolver_factory_missing",
-       "dynamic native participant resolution cannot retain stale physical "
-       "facts"},
-      {"component_readiness_resolver_factory_failed",
-       "native participant resolver factory returned no resolver",
-       "component_readiness_resolver_factory_missing",
-       "dynamic native participant resolution cannot retain stale readiness"},
-      {"route_predecessor_resolver_factory_failed",
-       "native predecessor resolver factory returned no resolver",
-       "route_predecessor_resolver_factory_missing",
-       "native predecessor adoption cannot retain a stale resolver"}};
+      {core::ErrorReason::route_publication_resolver_factory_failed,
+       core::ErrorReason::route_publication_resolver_factory_missing},
+      {core::ErrorReason::component_readiness_resolver_factory_failed,
+       core::ErrorReason::component_readiness_resolver_factory_missing},
+      {core::ErrorReason::route_predecessor_resolver_factory_failed,
+       core::ErrorReason::route_predecessor_resolver_factory_missing}};
   const auto &diagnostic = diagnostics[static_cast<std::size_t>(purpose)];
   RetainedRuntimeParticipantResolver binding_resolver;
   if (factory) {
     binding_resolver = factory(composed_bindings(registrations));
     if (!binding_resolver) {
       return route_publication_error<core::RuntimeParticipantAdmissionResolver>(
-          diagnostic.failed_reason, diagnostic.failed_message);
+          diagnostic.failed_reason);
     }
   } else if (had_participant_resolver) {
     return route_publication_error<core::RuntimeParticipantAdmissionResolver>(
-        diagnostic.missing_reason, diagnostic.missing_message);
+        diagnostic.missing_reason);
   }
   return core::Result<core::RuntimeParticipantAdmissionResolver>::Ok(
       make_kernel_participant_resolver(std::move(binding_resolver),
@@ -2267,10 +2239,10 @@ RetainedExecutionHost::CurrentIndependentGripperRouteOwner(const core::ControlDo
   std::lock_guard lock(route_publication_mutex_);
   std::shared_ptr<RetainedGripperRuntime> selected;
   for (const auto& gripper : independent_gripper_peers) {
-    if (!gripper) return Result::Err({"missing_reference", "installed scalar peer is absent", {}});
+    if (!gripper) return Result::Err(core::MakeError("missing_reference"));
     const auto binding = gripper->binding();
     if (!binding.value().control_path || binding.value().control_path->control_domain_id != domain) continue;
-    if (selected) return Result::Err({"invalid_request", "scalar domain has multiple actual owners", {}});
+    if (selected) return Result::Err(core::MakeError("invalid_request"));
     selected = gripper;
   }
   if (!selected) return Result::Ok(nullptr);
@@ -2282,12 +2254,11 @@ RetainedExecutionHost::CurrentIndependentGripperRouteOwner(const core::ControlDo
   };
   note_arm_domains(*this);
   for (const auto& peer : participant_peers) note_arm_domains(*peer);
-  if (arm_owns_domain) return Result::Err(
-      {"invalid_request", "scalar domain aliases an existing arm-component owner", {}});
+  if (arm_owns_domain) return Result::Err(core::MakeError("invalid_request"));
   auto root = installed_self_.lock();
   if (!root || root.get() != this || !root->cell_runtime_owner || !root->clock ||
       root->cell_addressed_kernel != &root->cell_runtime_owner->addressed_kernel())
-    return Result::Err({"missing_reference", "scalar route lost its exact installed root", {}});
+    return Result::Err(core::MakeError("missing_reference"));
   const std::weak_ptr<RetainedExecutionHost> weak_root = root;
   auto candidate = [weak_root, selected](const auto&, const auto& replacement)
       -> core::Result<RetainedGripperRoutePublicationOwner::KernelCandidate> {
@@ -2298,10 +2269,10 @@ RetainedExecutionHost::CurrentIndependentGripperRouteOwner(const core::ControlDo
     auto current = weak_root.lock();
     if (!current || !current->cell_runtime_owner || !current->participant_resolver_factory ||
         std::count(current->independent_gripper_peers.begin(), current->independent_gripper_peers.end(), selected) != 1)
-      return CandidateResult::Err({"missing_reference", "scalar candidate lost its installed owner or factory", {}});
+      return CandidateResult::Err(core::MakeError("missing_reference"));
     auto rows = current->cell_runtime_owner->participant_registrations();
     if (replacement.size() != selected->registrations().size())
-      return CandidateResult::Err({"missing_reference", "scalar candidate omits installed aliases", {}});
+      return CandidateResult::Err(core::MakeError("missing_reference"));
     for (const auto& next : replacement) {
       const auto old = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
         return row.engine == selected->participant_engine() &&
@@ -2311,18 +2282,15 @@ RetainedExecutionHost::CurrentIndependentGripperRouteOwner(const core::ControlDo
                row.binding.value().control_path->control_binding_id == next.binding.value().control_path->control_binding_id &&
                row.binding.value().capability_id == next.binding.value().capability_id;
       });
-      if (old == rows.end()) return CandidateResult::Err(
-          {"missing_reference", "scalar candidate has no actual installed registration", {}});
+      if (old == rows.end()) return CandidateResult::Err(core::MakeError("missing_reference"));
       *old = next;
     }
     const auto primary = std::find_if(replacement.begin(), replacement.end(), [&](const auto& row) {
       return row.binding.value().capability_id == selected->binding().value().capability_id;
     });
-    if (primary == replacement.end()) return CandidateResult::Err(
-        {"missing_reference", "scalar candidate has no primary command registration", {}});
+    if (primary == replacement.end()) return CandidateResult::Err(core::MakeError("missing_reference"));
     auto binding_resolver = current->participant_resolver_factory(composed_bindings(rows));
-    if (!binding_resolver) return CandidateResult::Err(
-        {"missing_reference", "current scalar participant resolver factory returned no resolver", {}});
+    if (!binding_resolver) return CandidateResult::Err(core::MakeError("missing_reference"));
     auto resolver = make_retained_cell_kernel_participant_resolver(std::move(binding_resolver), rows);
     auto cache = rows;
     auto cached_resolver = resolver;
@@ -2348,8 +2316,7 @@ RetainedExecutionHost::ReadCurrentPhysicalParticipants(
           core::ActiveControlConfigurationStateDTO::kReconciled) {
     return route_publication_error<
         std::vector<core::RuntimeParticipantBinding>>(
-        "route_publication_configuration_invalid",
-        "native route publication requested an invalid configuration",
+        core::ErrorReason::route_publication_configuration_invalid,
         core::ErrorCode::kInvalidRequest);
   }
   const auto* root = cell_runtime_root != nullptr ? cell_runtime_root : this;
@@ -2393,16 +2360,14 @@ RetainedExecutionHost::ReadCurrentPhysicalParticipants(
       if (physical != nullptr) {
         return route_publication_error<
             std::vector<core::RuntimeParticipantBinding>>(
-            "route_publication_physical_binding_ambiguous",
-            "execution host has multiple physical owners for one binding");
+            core::ErrorReason::route_publication_physical_binding_ambiguous);
       }
       physical = &candidate;
     }
     if (physical == nullptr) {
       return route_publication_error<
           std::vector<core::RuntimeParticipantBinding>>(
-          "route_publication_physical_binding_missing",
-          "execution host omits a selected physical binding",
+          core::ErrorReason::route_publication_physical_binding_missing,
           core::ErrorCode::kMissingReference);
     }
     result.push_back(*physical);
@@ -2418,8 +2383,7 @@ RetainedExecutionHost::ReadCurrentPublishedRouteConfiguration(
   if (kernel == nullptr) {
     return route_publication_error<
         std::optional<core::ActiveControlConfigurationDTO>>(
-        "route_publication_kernel_missing",
-        "native route current-fact read has no stable Kernel owner",
+        core::ErrorReason::route_publication_kernel_missing,
         core::ErrorCode::kMissingReference);
   }
   const auto readback =
@@ -2439,11 +2403,12 @@ RetainedExecutionHost::ReadCurrentPublishedRouteConfiguration(
 namespace {
 
 template <typename Value>
-core::Result<Value> measured_source_unavailable(std::string reason,
-                                                std::string message) {
-  return core::Result<Value>::Err({"runtime_measured_source_unavailable",
-                                   std::move(message),
-                                   {{"reason", std::move(reason)}}});
+core::Result<Value> measured_source_unavailable(
+    const core::ErrorReason reason,
+    std::optional<core::ErrorDTO> cause = std::nullopt) {
+  auto error = core::MakeError("runtime_measured_source_unavailable", reason);
+  if (cause.has_value()) core::SetCause(error, std::move(*cause));
+  return core::Result<Value>::Err(std::move(error));
 }
 
 // Caller holds the existing cell route-publication exclusion. Include every
@@ -2461,7 +2426,7 @@ measured_route_readbacks(const RetainedExecutionHost &runtime) {
   auto *kernel = root->cell_addressed_kernel;
   if (kernel == nullptr)
     return measured_source_unavailable<MeasuredRouteReadbacks>(
-        "measured_kernel_missing", "Measured routes have no current Kernel");
+        core::ErrorReason::measured_kernel_missing);
   std::set<core::ControlDomainId> domains;
   const auto add = [&](const auto &binding) {
     if (binding.value().control_path)
@@ -2534,8 +2499,7 @@ core::Result<void> ValidateRetainedPreparedMeasuredSources(
     const std::vector<core::ActiveControlConfigurationDTO> &configurations) {
   const auto unavailable = [] {
     return measured_source_unavailable<void>(
-        "measured_prepared_scope_mismatch",
-        "Prepared sources cross their physical route");
+        core::ErrorReason::measured_prepared_scope_mismatch);
   };
   if (!prepared.enable_publication ||
       prepared.source_view.component_id !=
@@ -2660,8 +2624,7 @@ RetainedExecutionHost::PrepareCurrentMeasuredSources() {
   std::unique_lock lock(root->route_publication_mutex_);
   if (!prepare_measured_sources)
     return measured_source_unavailable<core::RobotMeasuredStateSourceView>(
-        "measured_preparer_missing",
-        "The runtime has no measured producer preparer");
+        core::ErrorReason::measured_preparer_missing);
   try {
     preparer = prepare_measured_sources;
     previous = prepared_measured_sources_;
@@ -2686,8 +2649,7 @@ RetainedExecutionHost::PrepareCurrentMeasuredSources() {
     }
     if ((cell_runtime_root != nullptr ? cell_runtime_root : this) != root)
       return measured_source_unavailable<core::RobotMeasuredStateSourceView>(
-          "measured_source_association_changed",
-          "Measured cell root changed while preparing sources");
+          core::ErrorReason::measured_source_association_changed);
     lock.lock();
     auto current = measured_route_readbacks(*this);
     if (!current.ok())
@@ -2696,11 +2658,10 @@ RetainedExecutionHost::PrepareCurrentMeasuredSources() {
         !measured_physical_scope_matches(*this, motion, representatives) ||
         current.value() != readbacks.value())
       return measured_source_unavailable<core::RobotMeasuredStateSourceView>(
-          "measured_source_association_changed",
-          "Measured route changed while preparing sources");
+          core::ErrorReason::measured_source_association_changed);
     if (candidate && candidate->matches_transport_owner && !candidate->matches_transport_owner())
       return measured_source_unavailable<core::RobotMeasuredStateSourceView>(
-          "measured_source_association_changed", "Measured transport changed while preparing sources");
+          core::ErrorReason::measured_source_association_changed);
     prepared_measured_sources_.swap(candidate);
     if (prepared_measured_sources_)
       enable_prepared_measured_sources(*prepared_measured_sources_);
@@ -2708,16 +2669,16 @@ RetainedExecutionHost::PrepareCurrentMeasuredSources() {
     lock.unlock();
     if (!source_view)
       return measured_source_unavailable<core::RobotMeasuredStateSourceView>(
-          "measured_prepared_sources_missing",
-          "Current measured sources are unavailable");
+          core::ErrorReason::measured_prepared_sources_missing);
     return Result::Ok(std::move(*source_view));
   } catch (const std::exception &exception) {
     return measured_source_unavailable<core::RobotMeasuredStateSourceView>(
-        "measured_source_preparation_failed", exception.what());
+        core::ErrorReason::measured_source_preparation_failed,
+        core::CauseOf(exception, "runtime_measured_source_unavailable", "kernel",
+                      core::ErrorReason::measured_source_preparation_failed));
   } catch (...) {
     return measured_source_unavailable<core::RobotMeasuredStateSourceView>(
-        "measured_source_preparation_failed",
-        "Measured source preparation failed");
+        core::ErrorReason::measured_source_preparation_failed);
   }
 }
 
@@ -2760,8 +2721,7 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
     std::vector<RouteReadinessParticipant> participants) {
   if (!configuration.locally_valid()) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_configuration_invalid",
-        "native route publication has an invalid configuration",
+        core::ErrorReason::route_publication_configuration_invalid,
         core::ErrorCode::kInvalidRequest);
   }
   const auto* root = cell_runtime_root != nullptr ? cell_runtime_root : this;
@@ -2798,8 +2758,7 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
   auto *const kernel = cell_addressed_kernel;
   if (kernel == nullptr || participant_engine == nullptr) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_kernel_missing",
-        "native route publication has no stable addressed Kernel owner",
+        core::ErrorReason::route_publication_kernel_missing,
         core::ErrorCode::kMissingReference);
   }
 
@@ -2808,8 +2767,7 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
     if (!participants.empty()) {
       return route_publication_error<
           core::RuntimeRouteConfigurationReadbackDTO>(
-          "route_publication_unreconciled_participants_present",
-          "unreconciled route publication contains readiness participants",
+          core::ErrorReason::route_publication_unreconciled_participants_present,
           core::ErrorCode::kInvalidRequest);
     }
     auto published =
@@ -2826,8 +2784,7 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
           core::ActiveControlConfigurationStateDTO::kReconciled ||
       participants.size() != configuration.binding_routes.size()) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_participant_set_invalid",
-        "reconciled route publication has an incomplete participant set",
+        core::ErrorReason::route_publication_participant_set_invalid,
         core::ErrorCode::kInvalidRequest);
   }
 
@@ -2884,8 +2841,7 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
                .second) {
         return route_publication_error<
             core::RuntimeRouteConfigurationReadbackDTO>(
-            "route_publication_participant_referent_mismatch",
-            "route readiness participant differs from its publication row");
+            core::ErrorReason::route_publication_participant_referent_mismatch);
       }
       const auto current = std::find_if(
           control_binding_representatives.begin(),
@@ -2904,8 +2860,7 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
                        }) != control_binding_representatives.end()) {
         return route_publication_error<
             core::RuntimeRouteConfigurationReadbackDTO>(
-            "route_publication_physical_binding_mismatch",
-            "route readiness participant has no sole control representative");
+            core::ErrorReason::route_publication_physical_binding_mismatch);
       }
       const auto index = static_cast<std::size_t>(
           std::distance(control_binding_representatives.begin(), current));
@@ -2923,8 +2878,7 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
                     })) {
       return route_publication_error<
           core::RuntimeRouteConfigurationReadbackDTO>(
-          "route_publication_selected_binding_missing",
-          "route readiness omits one selected physical binding",
+          core::ErrorReason::route_publication_selected_binding_missing,
           core::ErrorCode::kMissingReference);
     }
 
@@ -2953,8 +2907,7 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
       if (!retained_bindings_share_backend_owner(next_motion, representative)) {
         return route_publication_error<
             core::RuntimeRouteConfigurationReadbackDTO>(
-            "route_publication_backend_owner_mismatch",
-            "rebound control representative has no sole backend owner");
+            core::ErrorReason::route_publication_backend_owner_mismatch);
       }
       const bool primary = representative.value() == next_motion.value();
       registrations.push_back(runtime_registration(
@@ -2988,8 +2941,7 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
           });
       if (registration == registrations.end()) {
         return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-            "route_publication_physical_binding_missing",
-            "cell route publication has no physical participant registration");
+            core::ErrorReason::route_publication_physical_binding_missing);
       }
       cell_physical_registrations.push_back(*registration);
     }
@@ -3041,9 +2993,7 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
       if ((cell_runtime_root != nullptr ? cell_runtime_root : this) !=
           cell_root)
         return measured_source_unavailable<
-            core::RuntimeRouteConfigurationReadbackDTO>(
-            "measured_source_association_changed",
-            "Measured cell root changed while staging a successor");
+            core::RuntimeRouteConfigurationReadbackDTO>(core::ErrorReason::measured_source_association_changed);
       lock.lock();
       auto current = measured_route_readbacks(*this);
       if (!current.ok())
@@ -3054,13 +3004,11 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
                                            old_representatives) ||
           current.value() != before.value())
         return measured_source_unavailable<
-            core::RuntimeRouteConfigurationReadbackDTO>(
-            "measured_source_association_changed",
-            "Measured route changed while staging a successor");
+            core::RuntimeRouteConfigurationReadbackDTO>(core::ErrorReason::measured_source_association_changed);
       if (candidate_measured_sources && candidate_measured_sources->matches_transport_owner &&
           !candidate_measured_sources->matches_transport_owner())
         return measured_source_unavailable<core::RuntimeRouteConfigurationReadbackDTO>(
-            "measured_source_association_changed", "Measured transport changed while staging sources");
+            core::ErrorReason::measured_source_association_changed);
     }
     const auto transition_time_ns = clock->now();
     bool motion_rebound = false;
@@ -3082,8 +3030,8 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
       if (!rebound.ok()) {
         return route_publication_error<
             core::RuntimeRouteConfigurationReadbackDTO>(
-            "route_publication_motion_state_rebind_failed",
-            rebound.error().message);
+            core::ErrorReason::route_publication_motion_state_rebind_failed,
+            core::ErrorCode::kInvariantViolation, std::move(rebound.error()));
       }
       motion_rebound = true;
       rebound = rebind_motion_route(next_motion, next_motion_aliases);
@@ -3091,8 +3039,8 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
         rollback_physical_route();
         return route_publication_error<
             core::RuntimeRouteConfigurationReadbackDTO>(
-            "route_publication_motion_backend_rebind_failed",
-            rebound.error().message);
+            core::ErrorReason::route_publication_motion_backend_rebind_failed,
+            core::ErrorCode::kInvariantViolation, std::move(rebound.error()));
       }
     }
     // Stage the stable cell-owner snapshot before changing Kernel state.
@@ -3119,8 +3067,7 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
       rollback_physical_route();
       return route_publication_error<
           core::RuntimeRouteConfigurationReadbackDTO>(
-          "route_publication_independent_readback_mismatch",
-          "native Kernel readback differs from its route publication");
+          core::ErrorReason::route_publication_independent_readback_mismatch);
     }
 
     motion_binding = std::move(next_motion);
@@ -3152,11 +3099,13 @@ RetainedExecutionHost::PublishAndReadBackRouteConfiguration(
     return readback;
   } catch (const std::exception &exception) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_native_composition_failed", exception.what());
+        core::ErrorReason::route_publication_native_composition_failed,
+        core::ErrorCode::kInvariantViolation,
+        core::CauseOf(exception, "invariant_violation", "kernel",
+                      core::ErrorReason::route_publication_native_composition_failed));
   } catch (...) {
     return route_publication_error<core::RuntimeRouteConfigurationReadbackDTO>(
-        "route_publication_native_composition_failed",
-        "native route publication failed");
+        core::ErrorReason::route_publication_native_composition_failed);
   }
 }
 

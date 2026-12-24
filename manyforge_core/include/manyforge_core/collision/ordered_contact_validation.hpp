@@ -76,7 +76,7 @@ struct OrderedContactChunkSummary {
   std::size_t range_end = 0;
   CollisionPolicyRevision policy_revision;
   bool valid = true;
-  std::string invalid_reason;
+  std::optional<ErrorReason> invalid_reason;
   std::map<CollisionPairId, SupportContactPairChunkSummary, std::less<>>
       support_contact_transitions;
   std::map<CollisionPairId, ContactReleasePairChunkSummary, std::less<>> contact_release_summaries;
@@ -143,7 +143,7 @@ SupportContactEvaluationStateMap initial_support_contact_state(
 /// Returns false on a policy/summary identity mismatch.
 bool advance_support_contact_state(const OrderedContactChunkSummary& summary,
                                    SupportContactEvaluationStateMap& state,
-                                   std::string* error_reason = nullptr);
+                                   std::optional<ErrorReason>* error_reason = nullptr);
 
 /// Merge contact-release summaries in original chunk order. The function
 /// returns at most one earliest violation per tracked contact-rule pair
@@ -151,7 +151,7 @@ bool advance_support_contact_state(const OrderedContactChunkSummary& summary,
 /// waypoint records or calls a collision engine.
 std::vector<ContactReleaseViolation> merge_contact_release_summaries(
     const CollisionPolicySnapshot& policy, const std::vector<OrderedContactChunkSummary>& summaries,
-    std::size_t trajectory_waypoint_count, std::string* error_reason = nullptr,
+    std::size_t trajectory_waypoint_count, std::optional<ErrorReason>* error_reason = nullptr,
     const ContactReleaseEvaluationStateMap* entering_state = nullptr,
     bool enforce_trajectory_end_constraints = true,
     ContactReleaseEvaluationStateMap* exiting_state = nullptr);
@@ -162,6 +162,6 @@ std::vector<ContactReleaseViolation> merge_contact_release_summaries(
 bool apply_contact_release_violations(const CollisionPolicySnapshot& policy,
                                       const std::vector<ContactReleaseViolation>& violations,
                                       CollisionValidationDecisionBundle& bundle,
-                                      std::string* error_reason = nullptr);
+                                      std::optional<ErrorReason>* error_reason = nullptr);
 
 }  // namespace manyforge::core

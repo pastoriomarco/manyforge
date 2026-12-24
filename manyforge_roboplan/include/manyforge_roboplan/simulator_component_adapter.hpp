@@ -55,10 +55,13 @@ struct SimulationEntityState final {
 /// One Program simulator request's result as the runner's simulator control
 /// client reported it: success, or its error text (`<Type> service not
 /// available`, `simulation_interfaces response timed out`, `<result>:
-/// <error_message>`).
+/// <error_message>`, a library exception's what()), or the ManyForge typed
+/// error the request failed on (`cause`, C18: e.g. ros_graph_watch_failed),
+/// never both.
 struct SimulationRequestResult final {
   bool success{false};
   std::string error;
+  std::optional<core::ErrorDTO> cause{};
 };
 
 /// The Program's simulator requests (the `simulation.*` nodes, OD-427), on

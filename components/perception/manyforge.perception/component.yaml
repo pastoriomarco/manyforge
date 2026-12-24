@@ -1,0 +1,92 @@
+# Component descriptor (docs/authoring/ADDING_A_COMPONENT.md): a perception
+# component (spec 100 §6.8, OD-460). It finds the workpieces in the bin and
+# keeps the part list that the Program's perception nodes (Observe parts,
+# Select next part, Mark part failed) use; it names them through its one
+# command target, `perception`, given by the kind. Every lane runs the
+# adapter family `perception` against the provider's EstimateInstances
+# action; the lanes differ only in the provider process. The Deployment row
+# carries the camera it reads (`camera.component_id`, a camera component of
+# the same lane, required on every lane, OD-477 N3), the workpiece model, the
+# bounds, with a reuse policy other than none the warm-start thresholds
+# (`warm_start`, OD-477 N1) and, on the Mock lane, the bin contents (spec 430
+# §3.2). The compiler adds each workpiece mesh's captured content digest; the
+# Isaac ROS provider reads the mesh by it from the activation's store, which
+# the starter mounts read-only (OD-477 N2):
+# `{component_id: bin_camera, component_profile_id: manyforge.perception,
+# lane: mock, configuration: {runtime_kind: perception,
+# runtime_configuration: {...}}, target_settings: {}}`.
+# The Isaac and Real rows run the same Isaac ROS graph (N1, BIN_PICKING_PHASE2_PLAN
+# §4.3) in the perception container: `container` names the starter's template,
+# the image and the launch the container runs, `engines` the
+# TensorRT engines the Prepare action builds with trtexec, each from a model
+# the Deployment row names (`source`: a field of runtime_configuration),
+# cached by (model digest, device, TensorRT version) (OD-344).
+api_version: manyforge.component_package.v2
+kind: perception
+id: manyforge.perception
+version: 1.0.0
+title: Bin perception (workpiece instances in the cell)
+license: Apache-2.0
+lanes:
+  mock:
+    adapter: perception
+    # The Mock provider (manyforge_perception_provider): its truth is the
+    # Deployment row's Mock bin contents.
+    provider_launch:
+      package: manyforge_perception_provider
+      launch_file: mock_provider.launch.py
+  isaac:
+    adapter: perception
+    container:
+      template: perception
+      # Built from the product's Dockerfile.perception-isaac-ros (Isaac ROS 5.1,
+      # OD-319); the repository is one the container starter allows for the
+      # perception template.
+      image: isaac-ros-perception-slim:0.5.0
+      launch:
+        package: manyforge_perception_provider
+        launch_file: isaac_ros_provider.launch.py
+    engines:
+      - id: detector
+        source: isaac_ros.detector.model_uri
+        trtexec_arguments: ["--fp16"]
+      # FoundationPose refine and score: NVIDIA's documented build (Isaac ROS
+      # isaac_ros_foundationpose quickstart), batches 42 and 252.
+      - id: foundationpose_refine
+        source: isaac_ros.foundationpose.refine_model_uri
+        trtexec_arguments:
+          - --minShapes=input1:1x160x160x6,input2:1x160x160x6
+          - --optShapes=input1:1x160x160x6,input2:1x160x160x6
+          - --maxShapes=input1:42x160x160x6,input2:42x160x160x6
+      - id: foundationpose_score
+        source: isaac_ros.foundationpose.score_model_uri
+        trtexec_arguments:
+          - --minShapes=input1:1x160x160x6,input2:1x160x160x6
+          - --optShapes=input1:1x160x160x6,input2:1x160x160x6
+          - --maxShapes=input1:252x160x160x6,input2:252x160x160x6
+  # The same graph and engines as the Isaac lane; the camera is the RealSense
+  # driver container's (OD-345), named by the Deployment row.
+  real:
+    adapter: perception
+    container:
+      template: perception
+      image: isaac-ros-perception-slim:0.5.0
+      launch:
+        package: manyforge_perception_provider
+        launch_file: isaac_ros_provider.launch.py
+    engines:
+      - id: detector
+        source: isaac_ros.detector.model_uri
+        trtexec_arguments: ["--fp16"]
+      - id: foundationpose_refine
+        source: isaac_ros.foundationpose.refine_model_uri
+        trtexec_arguments:
+          - --minShapes=input1:1x160x160x6,input2:1x160x160x6
+          - --optShapes=input1:1x160x160x6,input2:1x160x160x6
+          - --maxShapes=input1:42x160x160x6,input2:42x160x160x6
+      - id: foundationpose_score
+        source: isaac_ros.foundationpose.score_model_uri
+        trtexec_arguments:
+          - --minShapes=input1:1x160x160x6,input2:1x160x160x6
+          - --optShapes=input1:1x160x160x6,input2:1x160x160x6
+          - --maxShapes=input1:252x160x160x6,input2:252x160x160x6

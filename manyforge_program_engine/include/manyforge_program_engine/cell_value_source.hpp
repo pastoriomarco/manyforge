@@ -48,6 +48,7 @@
 #include "manyforge_program_engine/applied_reads.hpp"
 #include "manyforge_program_engine/event_loop.hpp"
 #include "manyforge_program_engine/persistent_register.hpp"
+#include "manyforge_program_engine/rule_catalog.hpp"
 #include "manyforge_program_engine/run_owner.hpp"
 #include "manyforge_program_engine/stored_value_commands.hpp"
 #include "manyforge_program_engine/value_publication.hpp"
@@ -68,22 +69,17 @@ namespace manyforge::program_engine {
 
 /// What the cycle owner knows when a follow decides.
 struct CellContext {
-  /// The idle cycle's generation (the cycle journal's).
+  /// The idle cycle's generation.
   std::uint64_t cycle_generation{};
   /// A run is open: no between-runs source is installed meanwhile.
   bool run_open{false};
-  /// The keys the Deployment's installed rules read (F6's rule catalog).
-  std::set<std::string, std::less<>> rule_keys;
-  /// Each installed rule's latest F6 state (nullopt: unknown).
-  std::vector<std::pair<std::string, std::optional<std::string>>> rule_states;
-  /// The loop's latest engine-wide fact (F7 for the Active TCP), or null.
-  std::function<const CanonicalValue::Object *(const FactKey &)> latest_fact;
-};
-
-/// One mirrored edit: a value set, or nullopt for a Reset to `initial:`.
-struct MirroredEdit {
-  std::string key;
-  std::optional<CanonicalValue> value;
+  /// A rule's latest kept F6 state (nullopt: unknown). F6 carries no
+  /// publication: after an Apply it may still be the previous rule's of the
+  /// same id until the host's next row (OD-650 round 5).
+  std::function<std::optional<link::RuleState>(std::string_view rule_id)> rule_state;
+  /// The loop's latest engine-wide fact (F7 for the Active TCP; F8, whose
+  /// rule catalog a source is installed with, OD-650 round 4), or null.
+  std::function<const KeptFact *(const FactKey &)> latest_fact;
 };
 
 class CellValueSource final : public OwnerAnswerSink,
@@ -105,17 +101,33 @@ class CellValueSource final : public OwnerAnswerSink,
   void Follow();
   /// A run starts (or the engine stops): the source ends here, locally.
   void Retire();
-  /// An idle stored-value edit (the register already holds it), mirrored in
-  /// order; `done` once the host answered every frame it sent (at once when
-  /// none). A refused mirror is source loss (`_follow_idle_persistent_edit`).
-  void Mirror(const std::vector<MirroredEdit> &edits, const WriteOrigin &origin,
+  /// An idle stored-value edit or Clear (the register already holds it),
+  /// mirrored as one store write with one publication update (OD-494 (4));
+  /// `done` once the host answered every frame it sent (at once when none).
+  /// A refused mirror is source loss (`_follow_idle_persistent_edit`).
+  void Mirror(std::vector<InputEdit> edits, const WriteOrigin &origin,
               std::function<void()> done);
   /// O20: the host's ready fact for the run-less source.
   void SourceReady();
   /// F7 `active_tcp` of one robot (W0): its TCP keys in the store.
-  void OnActiveTcp(std::string_view robot, const CanonicalValue::Object &value);
-  /// F6: a rule's state, for `interrupt_state.<rule>`.
-  void OnRuleState(std::string_view rule_id, const std::optional<std::string> &state);
+  void OnActiveTcp(std::string_view robot, const link::ActiveTcpValue &value);
+  /// F7 `io_anomaly` of one I/O device: its `io_anomaly.<component_id>.*`
+  /// keys in the store between runs.
+  void OnIoAnomaly(std::string_view component_id, const link::IoAnomalyValue &value);
+  /// F6: a rule's state, for `interrupt_state.<rule>` (the keys the source
+  /// sends are fixed at its install, from its publication's complete
+  /// catalog, OD-650 round 4).
+  /// The cycle owner calls it per `state` edge of an ordered F6 (in order),
+  /// then with the latest (S2-HANDBACK-W2 item 6); `state`: an
+  /// `interrupt_state` value (inactive, clear, tripped), else none.
+  void OnRuleState(std::string_view rule_id, std::optional<link::RuleState> state);
+  /// OD-650 round 4: a `cell` fact arrived (before the loop keeps it): a
+  /// follow waiting for its publication's rule catalog goes on with it.
+  void OnCatalog(const link::CellValue &cell);
+  /// OD-650 round 4: the host's link closed (for good: no link reopens): a
+  /// follow waiting for a catalog ends, and a later one ends at its wait's
+  /// entry (OD-650 round 5).
+  void CatalogLost();
   /// At the turn end: the reads that ended are released.
   void ReleaseEnded();
 
@@ -126,7 +138,7 @@ class CellValueSource final : public OwnerAnswerSink,
   [[nodiscard]] std::size_t open_losses() const noexcept { return open_losses_.size(); }
 
   // --- OwnerAnswerSink (the reads, the `targets` read and the frames). ---
-  void OnAnswer(RequestRef request, const ReceiverAnswer &frame) override;
+  void OnAnswer(RequestRef request, const LinkFrame &frame) override;
   void OnLinkLost(RequestRef request, const LinkLost &lost) override;
 
   // --- OwnerFrameSender. ---
@@ -149,16 +161,26 @@ class CellValueSource final : public OwnerAnswerSink,
   };
 
   void Applied(std::variant<AppliedReads::Result, TypedError> outcome);
-  void Targets(const ReceiverAnswer *answer);
-  void Install(const CanonicalValue::Object &applied, const CanonicalValue::Object &environment,
-               std::uint64_t publication_generation);
+  /// The host's `targets` answer (its result frame), or null: its link was lost.
+  void Targets(const LinkFrame *answer);
+  /// The source of `read` once `cell` (F8's latest, or null) carries its
+  /// publication's catalog for its Applied selection: waits for an older (or
+  /// no) catalog; ends the follow on a newer one or on another identity at
+  /// that publication (superseded).
+  void AtCatalog(AppliedReads::Result read, std::uint64_t publication_generation, const link::CellValue *cell);
+  /// The loop's latest `cell` fact, or null.
+  [[nodiscard]] const link::CellValue *LatestCell() const;
+  void Install(const AppliedProgram &applied, std::uint64_t publication_generation, const AppliedRuleCatalog &catalog);
   void EndFollow();
+  /// Subscribes `source`'s publisher to `keys` and sends its baseline.
+  void Publish(Source &source, const std::set<std::string, std::less<>> &keys);
   void Line(core::LogSeverity severity, std::string_view code, std::string text);
   [[nodiscard]] Source *SourceOf(const ValuePublisher &publisher) const;
   void RetireCurrent();
   void Answered(const Source *source, std::uint64_t sequence);
   void Settle(const std::function<bool(std::uint64_t)> &settles);
-  void WriteActiveTcp(Source &source, std::string_view robot, const CanonicalValue::Object &value);
+  void WriteActiveTcp(Source &source, std::string_view robot, const link::ActiveTcpValue &value);
+  void WriteIoAnomaly(Source &source, std::string_view component_id, const link::IoAnomalyValue &value);
   void Prune();
 
   OwnerRequests &requests_;
@@ -174,11 +196,24 @@ class CellValueSource final : public OwnerAnswerSink,
   std::vector<std::unique_ptr<AppliedReads>> ended_reads_;
   std::optional<AppliedReads::Result> read_;
   std::optional<RequestRef> targets_request_;
+  /// OD-650 round 4: the host's reads of a follow waiting for its
+  /// publication's rule catalog (AtCatalog), and that publication.
+  struct CatalogWait {
+    AppliedReads::Result read;
+    std::uint64_t publication_generation{};
+  };
+  std::optional<CatalogWait> catalog_wait_;
+  /// The host's link closed (CatalogLost): no catalog arrives any more.
+  bool catalog_lost_{false};
 
   std::unique_ptr<Source> current_;
   /// Retired or faulted sources whose frames are still answered.
   std::vector<std::unique_ptr<Source>> retired_;
   std::map<RequestRef, Sent> sent_;
+  /// The frames' requests, built at send time (ruling item 10), reserved for
+  /// the largest key union published (configuration: a source's install).
+  PublicationRequest request_;
+  std::size_t request_rows_{0U};
   std::vector<EditWait> edit_waits_;
   /// The identity last installed: (publication generation, cycle generation).
   std::pair<std::uint64_t, std::uint64_t> installed_{0U, 0U};

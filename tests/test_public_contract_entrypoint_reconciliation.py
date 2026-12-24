@@ -266,11 +266,20 @@ def test_removed_contact_release_clearance_field_stays_out_of_the_repository() -
     listed = subprocess.run(
         ["git", "-C", str(_REPO_ROOT), "ls-files", "-z", "--cached", "--others",
          "--exclude-standard"],
-        check=True,
         capture_output=True,
-    ).stdout
+    )
+    if listed.returncode == 0:
+        names = {p.decode() for p in listed.stdout.split(b"\0") if p}
+    else:
+        # A source copy without .git (the remote test containers): walk it.
+        skipped = {".git", "node_modules", "__pycache__", ".manyforge-dev"}
+        names = {
+            str(p.relative_to(_REPO_ROOT))
+            for p in _REPO_ROOT.rglob("*")
+            if not skipped.intersection(p.relative_to(_REPO_ROOT).parts)
+        }
     failures: list[str] = []
-    for relative in sorted({p.decode() for p in listed.split(b"\0") if p}):
+    for relative in sorted(names):
         path = _REPO_ROOT / relative
         if path.is_symlink() or not path.is_file():
             continue
@@ -326,3 +335,31 @@ def test_change_requests_fail_when_a_fence_field_is_renamed() -> None:
         "application/json": {"schema": {"properties": {"requestKey": {}}}}}}}}}}
     with pytest.raises(RuntimeError, match="fence fields no longer"):
         module._append_change_requests([], spec, {"sources": {}, "drafts": {}})
+
+
+def test_mcp_contract_writes_each_shared_definition_once() -> None:
+    module = _load_generator_module()
+    same = {"type": "string"}
+    contracts = [
+        {
+            "name": "a",
+            "inputSchema": {"$defs": {"X": same, "Y": {"$ref": "#/$defs/X"}}, "a": {"$ref": "#/$defs/Y"}},
+        },
+        {
+            "name": "b",
+            "inputSchema": {},
+            "outputSchema": {"definitions": {"X": same}, "b": {"$ref": "#/definitions/X"}},
+        },
+        {
+            "name": "c",
+            "inputSchema": {"$defs": {"X": {"type": "integer"}}, "c": {"$ref": "#/$defs/X"}},
+        },
+    ]
+    shared = module._share_tool_definitions(contracts)
+    assert list(shared) == ["X", "X~2", "Y"]
+    assert shared["X"] == same and shared["X~2"] == {"type": "integer"}
+    assert shared["Y"] == {"$ref": "#/$defs/X"}
+    assert [tool["$defs_used"] for tool in contracts] == [["X", "Y"], ["X"], ["X~2"]]
+    assert all("$defs" not in tool["inputSchema"] for tool in contracts)
+    assert "definitions" not in contracts[1]["outputSchema"]
+    assert contracts[2]["inputSchema"]["c"] == {"$ref": "#/$defs/X~2"}

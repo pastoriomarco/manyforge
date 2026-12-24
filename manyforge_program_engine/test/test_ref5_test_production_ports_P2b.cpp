@@ -17,8 +17,6 @@ namespace {
 /// Program End key part can be derived).
 const std::string kResetKey = "40000000000000040000000000000009";
 
-}  // namespace
-
 // KEEP-AS-REFERENCE test_production_ports.py::test_program_scope_stop_is_one_exact_batch_without_operation_reads
 // The Stop is one `stop_program_run` at the Reset's entry, carrying the
 // request's key with its Forced Program End part and the run's id, and no
@@ -28,7 +26,7 @@ TEST(ProgramScopeStopReference, AProgramScopeStopIsOneExactBatchWithoutOperation
   CycleRig rig;
   rig.Start();
   rig.Post(2U, "reset_cycle", {}, kResetKey);
-  const std::vector<const el::Request *> stops = rig.Sent("stop_program_run");
+  const std::vector<const SentRequest *> stops = rig.Sent("stop_program_run");
   ASSERT_EQ(stops.size(), 1U);
   ASSERT_FALSE(rig.engine.host.sent.empty());
   EXPECT_EQ(rig.engine.host.sent.back().command, "stop_program_run");  // no read follows it
@@ -67,4 +65,5 @@ TEST(ProgramScopeStopReference, AStopBeforeTheFirstTaskReachesTheHostAtOnceAndNo
   EXPECT_EQ(rig.Sent("stop_program_run").size(), 1U);  // the refused Start sent nothing more
 }
 
+}  // namespace
 }  // namespace manyforge::program_engine::test

@@ -28,7 +28,7 @@ with `./manyforge`) as described in
 [`DEVELOPMENT_WORKBENCH.md`](DEVELOPMENT_WORKBENCH.md).
 
 1. Prepare the host ([Prerequisites](#prerequisites) below): Docker Engine,
-   `git`, Python 3, and enough disk for the image and build caches.
+   `git`, bash (no host Python needed), and enough disk for the image and build caches.
 1. Clone `manyforge` and change into the checkout.
 1. Optional: write the [site settings](DEVELOPMENT_WORKBENCH.md#site-settings)
    file (robot addresses, project folders) and export
@@ -84,11 +84,13 @@ Composer:
 ./scripts/compose-dev.sh start --project examples/sim_ur10e_pick_and_place.scenario
 ```
 
-The workbench uses host networking so DDS can discover the Isaac endpoints.
-Use the same `ROS_DOMAIN_ID` (default 0) on both machines and leave
-`ROS_AUTOMATIC_DISCOVERY_RANGE` unset or `SUBNET` when Isaac runs on another
-host; export these in the shell that runs `start` (see
-[ROS and DDS](DEVELOPMENT_WORKBENCH.md#ros-and-dds)).
+The workbench uses host networking so ROS can discover the Isaac endpoints.
+With the default plain ROS discovery, Isaac on this host or on another host
+of the subnet is found with nothing to set, as long as both use the same
+middleware and domain. A cell restricted for production uses `this_host`
+(Isaac on this host) or `listed_hosts` with the Isaac host in `ros.hosts`
+and the printed peer kit sourced on the Isaac machine (see
+[ROS middleware and discovery](DEVELOPMENT_WORKBENCH.md#ros-and-dds)).
 
 A simulation that is not playing never blocks Enable, Activate or Execute.
 Simulated robots and tools keep their lifecycle with the reason **Simulation
@@ -101,6 +103,34 @@ If Isaac is not reachable when the workbench starts, the simulator component
 stays Offline with `simulator_unreachable` and a warning. Its state never
 latches the cell or blocks Execute; robot and tool health still follows their
 own reported states.
+
+<a id="isaac-sim-ros-environment"></a>
+
+Isaac Sim's ROS 2 bridge uses the ROS libraries bundled with Isaac Sim when no
+ROS installation is sourced. Set the distribution, the middleware and the
+library path in the shell that starts Isaac Sim, with the same middleware and
+domain as the workbench ([ROS middleware and discovery](DEVELOPMENT_WORKBENCH.md#ros-and-dds)):
+
+```bash
+export ROS_DISTRO=jazzy
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp      # or rmw_cyclonedds_cpp
+export ROS_DOMAIN_ID=0
+export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$HOME/isaac-sim/exts/isaacsim.ros2.bridge/jazzy/lib
+./isaac-sim.sh
+```
+
+With `listed_hosts`, `source <peer kit>/ros.env.sh` in that shell instead of
+the `RMW_IMPLEMENTATION` and `ROS_DOMAIN_ID` lines: it also names this host
+as the discovery peer.
+
+Without the library path the bridge does not start (Isaac's log shows
+`ROS2 Bridge startup failed`), the Simulation Interfaces extension fails with
+`No module named 'geometry_msgs'`, and the workbench reports the simulator
+unavailable. With Cyclone DDS on a host with many network interfaces (Docker
+bridges, VPN), also name the LAN interface in `CYCLONEDDS_URI`, for example
+`export CYCLONEDDS_URI='<CycloneDDS><Domain><General><Interfaces><NetworkInterface name="enp3s0"/></Interfaces></General></Domain></CycloneDDS>'`.
+
+For the camera-backed Giotto example see [Isaac scene authoring](ISAAC_SCENE_AUTHORING.md#giotto-bin-picking).
 
 For the multi-machine Lite6 trocar workflow with Isaac ROS
 YOLOv8/FoundationPose perception, use
@@ -117,7 +147,7 @@ robot address in the site settings (`device_addresses`), set
 `MANYFORGE_DEV_SITE_SETTINGS`, and Load a Real Scenario such as
 `examples/real_lite6_arm_observation.scenario`. The arm comes with its robot controller:
 the robot controller is the owner component and carries the lane (`real`)
-and, on its card, the address key (`configuration.device_address_ref`); the
+and, on its card, the address key (`lanes.real.device_address_ref`); the
 adapter comes from the robot controller model's `lanes.real` row. Load and
 Prepare only connect, with the motors off, and clear no controller error;
 Recover on the robot controller clears errors, and the motors switch on only
@@ -257,6 +287,10 @@ Setup and checks: [`ASSISTANT_E2E_COOKBOOK.md`](ASSISTANT_E2E_COOKBOOK.md).
 - **Docker**: Docker Engine. Building the image (`build`) also needs BuildKit
   and the Compose v2 plugin (`docker compose ...`, not the legacy
   `docker-compose`); `pull` and `start` do not.
+- **UDP buffers**: raise `net.core.rmem_max` and `net.core.wmem_max` to
+  4 MiB (`/etc/sysctl.d/60-manyforge-ros.conf`) so ROS discovery does not
+  stall while components start
+  ([Host UDP buffers](DEVELOPMENT_WORKBENCH.md#host-udp-buffers)).
 - **GPU**: not required by ManyForge. A local model server for the AI
   assistant usually needs one; it runs outside ManyForge.
 - **RAM**: 16 GB minimum for the C++ build; lower `MANYFORGE_DEV_BUILD_JOBS`

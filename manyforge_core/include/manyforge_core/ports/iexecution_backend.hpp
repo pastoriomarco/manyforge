@@ -9,6 +9,7 @@
 #include <manyforge_core/types/prepared_execution.hpp>
 #include <manyforge_core/types/runtime_scale.hpp>
 #include <manyforge_core/types/trajectory_dto.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -26,7 +27,7 @@ namespace manyforge::core {
 class ExecutionCriticalFault final : public std::runtime_error {
  public:
   explicit ExecutionCriticalFault(ErrorDTO error)
-      : std::runtime_error(error.message), error_(std::move(error)) {}
+      : std::runtime_error(ErrorJson(error)), error_(std::move(error)) {}
   [[nodiscard]] const ErrorDTO& error() const noexcept { return error_; }
 
  private:
@@ -50,6 +51,9 @@ class IExecutionBackend : public IControlDomainExecutionPort {
  public:
   virtual ~IExecutionBackend() = default;
 
+  /// Qualification of the exact bound lane, read without a transport call.
+  virtual bool SupportsScheduledReplacement() const noexcept { return false; }
+
   /// Side-effect-free exact participant preparation. Implementations accept
   /// only the motion_execution payload. execution_id is the owning Kernel's
   /// existing monotonic execution ID.
@@ -64,12 +68,37 @@ class IExecutionBackend : public IControlDomainExecutionPort {
   /// execution. Failure retains membership and prevents owner release.
   virtual Result<void> RetirePreparedExecution(std::uint64_t execution_id) = 0;
 
+  /// Returns once no execution is still running and no Stop stage is in
+  /// flight (what `RetirePreparedExecution` requires), or on `stop`. No
+  /// period: it wakes on the controller's reports, a Stop stage's end and the
+  /// binding's loss, which ends the execution (OD-214). The caller holds no
+  /// lock (OD-524 (1)).
+  virtual void WaitUntilQuiescent(std::stop_token stop) = 0;
+
+  /// Ends every wait on this backend's execution handles now (lock-free; a
+  /// waiter re-checks and waits again). The Kernel's worker raises it for a
+  /// retirement's stop and a replacement's progress (OD-524 (1)).
+  virtual void WakeWaiters() noexcept = 0;
+
+  /// The wake generation a handle waiter reads before its own checks and
+  /// passes in `ExecutionWait::seen`: a `WakeWaiters` (or report) after the
+  /// read ends that wait (OD-524 (1)).
+  [[nodiscard]] virtual WakeGeneration ReadWakeGeneration() const noexcept = 0;
+
   /// Optional source-fenced takeover on this same execution owner. Unsupported
   /// backends retain ordinary preparation/dispatch behavior unchanged.
   virtual Result<PreparedMotionReplacementSourceDTO> CaptureReplacementSource(
       std::uint64_t /*execution_id*/, std::uint64_t /*execution_generation*/,
       const ControllerGoalId& /*goal*/, const ContentDigest& /*digest*/) const {
     return Result<PreparedMotionReplacementSourceDTO>::Err(ErrorCode::kUnsupportedCapability);
+  }
+
+  /// OD-662: whether CaptureReplacementSource's only refusal would be that the
+  /// source has no published progress sample yet (it is otherwise capturable).
+  [[nodiscard]] virtual bool ReplacementSourceAwaitsReport(
+      std::uint64_t /*execution_id*/, std::uint64_t /*execution_generation*/,
+      const ControllerGoalId& /*goal*/, const ContentDigest& /*digest*/) const {
+    return false;
   }
 
   /// Owner-fenced host scaling hold, charged to the existing preparation
@@ -88,7 +117,7 @@ class IExecutionBackend : public IControlDomainExecutionPort {
       const PreparedMotionReplacementSourceDTO& /*source*/) {
     return MakePrepareParticipantResult(
                participant, PrepareParticipantResultStateDTO::kRejected,
-               ErrorDTO{kErrorUnsupportedCapability, "Motion replacement is unsupported", {}})
+               MakeError(kErrorUnsupportedCapability))
         .value();
   }
 
@@ -97,13 +126,27 @@ class IExecutionBackend : public IControlDomainExecutionPort {
   /// the replacement is not dispatched and reports that error.
   using ReplacementSendRecheck = std::function<std::optional<ErrorDTO>()>;
 
+  /// A Program blend uses the validated joined path and the addressed
+  /// send token. Dispatch never waits for a goal response.
+  virtual bool BlendDue(const PreparedMotionReplacementSourceDTO&, double) const noexcept {
+    return true;
+  }
+  virtual PreparedMotionReplacementDispatchDTO DispatchBlend(
+      const PreparedMotionReplacementSourceDTO&, std::uint64_t,
+      const PreparedOperationParticipantDTO&, const ControllerGoalId&, double,
+      std::shared_ptr<ExecutionDispatchToken>, const ReplacementSendRecheck&) {
+    return {{ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kUnsupported,
+             MakeError(kErrorUnsupportedCapability)}, std::nullopt};
+  }
+  virtual void ApplyBlend(std::uint64_t) {}
+
   virtual PreparedMotionReplacementDispatchDTO DispatchReplacement(
       const PreparedMotionReplacementSourceDTO& /*source*/, std::uint64_t /*candidate_id*/,
       const PreparedOperationParticipantDTO& /*participant*/,
       const ControllerGoalId& /*successor_goal*/, std::int64_t /*preparation_deadline_ns*/,
       const ReplacementSendRecheck& /*recheck_before_send*/ = {}) {
     return {{ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kUnsupported,
-             ErrorDTO{kErrorUnsupportedCapability, "Motion replacement is unsupported", {}}},
+             MakeError(kErrorUnsupportedCapability)},
             std::nullopt};
   }
 
@@ -309,9 +352,7 @@ class IExecutionBackend : public IControlDomainExecutionPort {
     ControlledStopResultDTO result;
     result.accepted = false;
     result.backend_stop_confirmed = false;
-    result.error = ErrorDTO{std::string(kErrorMotionInterruptBackendStopFailed),
-                            "execute_controlled_stop is not implemented by this backend",
-                            {{"reason", "controlled_stop_port_not_implemented"}}};
+    result.error = MakeError(kErrorMotionInterruptBackendStopFailed, ErrorReason::controlled_stop_port_not_implemented);
     return result;
   }
 

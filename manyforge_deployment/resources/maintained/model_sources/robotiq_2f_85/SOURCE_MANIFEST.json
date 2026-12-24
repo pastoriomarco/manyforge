@@ -462,8 +462,8 @@
   "model_asset_id": "robotiq_2f_85",
   "normalized_sources": [
     {
-      "byte_size": 19067,
-      "content_digest": "sha256:16318e983ff913c4e1f5854929e2dc72dbc83767dc780b16adedc3564525bc0a",
+      "byte_size": 19199,
+      "content_digest": "sha256:a68ea398b724ec78cccb84f6d4e882147b90e34b075856fc00ffb63761b4ccfb",
       "path": "manyforge_example_models/models/ur5e_robotiq_2f_85/ur5e_robotiq_2f_85.urdf"
     },
     {

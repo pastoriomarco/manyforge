@@ -9,6 +9,7 @@
 #include <manyforge_core/types/capability_definition.hpp>
 
 #include "native_projection_transition_internal.hpp"
+#include "native_projection_rpc_internal.hpp"
 
 namespace manyforge::component_manager::detail {
 namespace {
@@ -177,6 +178,38 @@ TEST(NativeProjectionInitialization,
                    StagedReady({StagedRuntime(first.value(), "epoch.1"),
                                 StagedRuntime(second.value(), "epoch.2")})),
                std::invalid_argument);
+}
+
+TEST(NativeProjectionRpcInternal,
+     TypedFailureCarriesItsExternalTextByteForByte) {
+  auto failure_error = MakeError("native_projection_rpc_bound_exceeded");
+  failure_error.producer = "component_manager";
+  // A peer's text is not NFC: the blob carries the exact bytes together with
+  // its cut flag, and the error its reference (C19, OD-547 (1)).
+  // Set directly: SetExternalText would NFC-normalize it at entry (OD-552);
+  // the wire itself keeps whatever bytes it is given.
+  failure_error.external_text = std::make_unique<ExternalText>();
+  failure_error.external_text->text = "e\xCC\x81";
+  ASSERT_NE(failure_error.external_text, nullptr);
+  failure_error.external_text->cut = true;
+  {
+    manyforge::core::ErrorReference reference;
+    reference.writer_epoch = 0x50ULL;
+    reference.sequence = 5U;
+    manyforge::core::SetReference(failure_error, reference);
+  }
+  const auto encoded = EncodeNativeProjectionRpcResponse(
+      NativeProjectionRpcResponse{NativeProjectionRpcFailure{failure_error}});
+  EXPECT_EQ(encoded.substr(0U, 8U), "MFNPRPC8");
+  const auto decoded = DecodeNativeProjectionRpcResponse(encoded);
+  const auto *failure = std::get_if<NativeProjectionRpcFailure>(&decoded);
+  ASSERT_NE(failure, nullptr);
+  ASSERT_NE(failure->error.external_text, nullptr);
+  EXPECT_EQ(failure->error.external_text->text, "e\xCC\x81");
+  EXPECT_TRUE(failure->error.external_text->cut);
+  ASSERT_NE(failure->error.reference, nullptr);
+  EXPECT_EQ(failure->error.reference->sequence, 5U);
+  EXPECT_EQ(failure->error, failure_error);
 }
 
 } // namespace

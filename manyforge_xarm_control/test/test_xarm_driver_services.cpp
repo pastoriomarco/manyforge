@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <numbers>
@@ -77,6 +78,8 @@ struct World final {
     executor.add_node(client_node);
     executor.add_node(server_node);
     spinner = std::thread([this] { executor.spin(); });
+    // cancel() before spin() has started is overwritten by spin().
+    while (!executor.is_spinning()) std::this_thread::yield();
     if (serve) {
       // The services' own clients see the servers on the same node graph.
       EXPECT_TRUE(client_node->create_client<Call>(ns + "/clean_error")->wait_for_service(10s));
@@ -134,14 +137,14 @@ TEST(XArmDriverServices, CleanErrorIsOneCallAndReportsTheVendorReturn) {
   const auto cleared = world.Clear();
   EXPECT_EQ(cleared.outcome, Outcome::kSucceeded);
   EXPECT_EQ(cleared.vendor_return, 0);
-  EXPECT_TRUE(cleared.reason.empty());
+  EXPECT_FALSE(cleared.reason.has_value());
   EXPECT_EQ(world.clean_error_calls.load(), 1);
 
   // `ret=1` (an error still present) is answered, never retried.
   world.error_return = 1;
   const auto remaining = world.Clear();
   EXPECT_EQ(remaining.outcome, Outcome::kUnknown);
-  EXPECT_EQ(remaining.reason, "xarm_service_returned_nonzero");
+  EXPECT_EQ(remaining.reason, XArmServiceCallReason::xarm_service_returned_nonzero);
   EXPECT_EQ(remaining.vendor_return, 1);
   std::this_thread::sleep_for(200ms);
   EXPECT_EQ(world.clean_error_calls.load(), 2);
@@ -198,7 +201,7 @@ TEST(XArmDriverServices, SetTcpLoadSendsKilogramsAndMillimetresOnce) {
   const auto refused = world.services->SetTcpLoad(
       0.25, {0.0, 0.0, 0.0}, kXArmServiceResponseTimeout, std::stop_token{});
   EXPECT_EQ(refused.outcome, Outcome::kUnknown);
-  EXPECT_EQ(refused.reason, "xarm_service_returned_nonzero");
+  EXPECT_EQ(refused.reason, XArmServiceCallReason::xarm_service_returned_nonzero);
   EXPECT_EQ(calls.load(), 2);
 }
 
@@ -236,7 +239,7 @@ TEST(XArmDriverServices, SetTcpOffsetSendsMillimetresAndRadiansOnce) {
   const auto refused = world.services->SetTcpOffset(
       {}, kXArmServiceResponseTimeout, std::stop_token{});
   EXPECT_EQ(refused.outcome, Outcome::kUnknown);
-  EXPECT_EQ(refused.reason, "xarm_service_returned_nonzero");
+  EXPECT_EQ(refused.reason, XArmServiceCallReason::xarm_service_returned_nonzero);
   EXPECT_EQ(calls.load(), 2);
 }
 
@@ -284,21 +287,56 @@ TEST(XArmDriverServices, Int16AndDigitalOutputServicesSendOneRequestEach) {
   EXPECT_EQ(world.services->SetState(0, cap, std::stop_token{}).outcome, Outcome::kSucceeded);
   EXPECT_EQ(world.services->SystemControl(kXArmSystemReboot, cap, std::stop_token{}).outcome,
             Outcome::kSucceeded);
-  EXPECT_EQ(world.services->SetDigitalOutput(XArmIoBank::kController, 1, true, cap,
-                                             std::stop_token{})
-                .outcome,
-            Outcome::kSucceeded);
+  // The digital outputs don't wait: the answer arrives on the executor.
+  std::promise<std::int32_t> controller_answer;
+  std::promise<std::int32_t> tool_answer;
+  ASSERT_TRUE(world.services->SendDigitalOutput(
+      XArmIoBank::kController, 1, true,
+      [&](const std::int32_t ret) { controller_answer.set_value(ret); }));
+  auto controller = controller_answer.get_future();
+  ASSERT_EQ(controller.wait_for(10s), std::future_status::ready);
+  EXPECT_EQ(controller.get(), 0);
   vendor_return = 1;
-  const auto refused = world.services->SetDigitalOutput(XArmIoBank::kTool, 0, false, cap,
-                                                        std::stop_token{});
-  EXPECT_EQ(refused.outcome, Outcome::kUnknown);
-  EXPECT_EQ(refused.reason, "xarm_service_returned_nonzero");
-  EXPECT_EQ(refused.vendor_return, 1);
+  ASSERT_TRUE(world.services->SendDigitalOutput(
+      XArmIoBank::kTool, 0, false, [&](const std::int32_t ret) { tool_answer.set_value(ret); }));
+  auto tool = tool_answer.get_future();
+  ASSERT_EQ(tool.wait_for(10s), std::future_status::ready);
+  EXPECT_EQ(tool.get(), 1);
   std::lock_guard lock(mutex);
   EXPECT_EQ(received, (std::vector<std::pair<std::string, int>>{{"set_state", 0},
                                                                {"system_control", 2},
                                                                {"set_cgpio_digital", 11},
                                                                {"set_tgpio_digital", 0}}));
+}
+
+// A request the caller no longer waits for: its late answer is dropped; an
+// undiscovered service is not sent.
+TEST(XArmDriverServices, ForgottenDigitalOutputDropsItsAnswer) {
+  using SetDigitalIO = xarm_msgs::srv::SetDigitalIO;
+  World world;
+  std::atomic<int> served{0};
+  const auto server = world.server_node->create_service<SetDigitalIO>(
+      world.ns + "/set_cgpio_digital",
+      [&](const SetDigitalIO::Request::SharedPtr, SetDigitalIO::Response::SharedPtr response) {
+        std::this_thread::sleep_for(200ms);
+        ++served;
+        response->ret = 0;
+      });
+  ASSERT_TRUE(world.client_node->create_client<SetDigitalIO>(world.ns + "/set_cgpio_digital")
+                  ->wait_for_service(10s));
+  std::atomic<int> answers{0};
+  const auto request = world.services->SendDigitalOutput(
+      XArmIoBank::kController, 2, true, [&](std::int32_t) { ++answers; });
+  ASSERT_TRUE(request);
+  world.services->ForgetDigitalOutput(XArmIoBank::kController, *request);
+  const auto end = std::chrono::steady_clock::now() + 5s;
+  while (served.load() == 0 && std::chrono::steady_clock::now() < end)
+    std::this_thread::sleep_for(10ms);
+  std::this_thread::sleep_for(200ms);
+  EXPECT_EQ(served.load(), 1);
+  EXPECT_EQ(answers.load(), 0);
+  EXPECT_FALSE(world.services->SendDigitalOutput(XArmIoBank::kTool, 0, true,
+                                                 [&](std::int32_t) { ++answers; }));
 }
 
 TEST(XArmDriverServices, NoAnswerInTimeIsAnUnknownOutcomeAndIsNeverRetried) {
@@ -308,7 +346,7 @@ TEST(XArmDriverServices, NoAnswerInTimeIsAnUnknownOutcomeAndIsNeverRetried) {
   const auto result = world.Clear(100ms);
   EXPECT_LT(std::chrono::steady_clock::now() - started, 500ms);
   EXPECT_EQ(result.outcome, Outcome::kUnknown);
-  EXPECT_EQ(result.reason, "xarm_service_timeout");
+  EXPECT_EQ(result.reason, XArmServiceCallReason::xarm_service_timeout);
   EXPECT_FALSE(result.vendor_return.has_value());
   // The late answer is dropped; the request was sent exactly once.
   std::this_thread::sleep_for(800ms);
@@ -327,14 +365,14 @@ TEST(XArmDriverServices, CancelledInFlightIsUnknown) {
       world.services->CleanError(kXArmServiceResponseTimeout, stop.get_token());
   canceller.join();
   EXPECT_EQ(result.outcome, Outcome::kUnknown);
-  EXPECT_EQ(result.reason, "xarm_service_cancelled");
+  EXPECT_EQ(result.reason, XArmServiceCallReason::xarm_service_cancelled);
 }
 
 TEST(XArmDriverServices, RefusesBeforeEffectWithoutServiceOrWhenCancelled) {
   World unserved(false);
   const auto missing = unserved.Clear();
   EXPECT_EQ(missing.outcome, Outcome::kNotSent);
-  EXPECT_EQ(missing.reason, "xarm_service_unavailable");
+  EXPECT_EQ(missing.reason, XArmServiceCallReason::xarm_service_unavailable);
 
   World world;
   std::stop_source stop;
@@ -342,7 +380,7 @@ TEST(XArmDriverServices, RefusesBeforeEffectWithoutServiceOrWhenCancelled) {
   const auto cancelled =
       world.services->CleanError(kXArmServiceResponseTimeout, stop.get_token());
   EXPECT_EQ(cancelled.outcome, Outcome::kNotSent);
-  EXPECT_EQ(cancelled.reason, "xarm_service_cancelled");
+  EXPECT_EQ(cancelled.reason, XArmServiceCallReason::xarm_service_cancelled);
   EXPECT_EQ(world.clean_error_calls.load(), 0);
   EXPECT_THROW(XArmDriverServices(*world.client_node, "relative/xarm"),
                std::invalid_argument);

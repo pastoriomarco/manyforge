@@ -1,10 +1,14 @@
 #include "manyforge_program_engine/catalog_rules.hpp"
 
+#include "manyforge_program_engine/value_store.hpp"
+
+#include <manyforge_deployment/program_contract.hpp>
+
 #include <manyforge_core/types/error_catalog.generated.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
-#include <cstdio>
 #include <set>
 
 namespace manyforge::program_engine {
@@ -12,13 +16,17 @@ namespace {
 
 namespace codes = core::error_codes;
 
-using Problem = NodeParameterRules::Problem;
+using Problem = CatalogParameterRules::Problem;
 
-[[nodiscard]] TypedError Unreadable(const std::string &problem) {
-  return TypedError{std::string(codes::kProgramCaptureResolutionFailed),
-                    "the node catalog cannot be read: " + problem,
-                    {{"problem", CanonicalValue(problem)}},
-                    {}};
+/// The node catalog is not the one this build reads (`catalog_unreadable`),
+/// with the document path of the finding.
+[[nodiscard]] TypedError Unreadable(const std::string_view path, const ProblemKind kind) {
+  link::ValidationProblemIn problem;
+  problem.path = path;
+  problem.problem = kind;
+  link::ErrorDetailsProgramNodeIn details;
+  details.problem = &problem;
+  return TypedError::Encode(codes::kProgramCaptureResolutionFailed, ErrorReason::catalog_unreadable, details);
 }
 
 [[nodiscard]] const CanonicalValue *Member(const CanonicalValue &object,
@@ -34,14 +42,8 @@ using Problem = NodeParameterRules::Problem;
   return value != nullptr && value->is_bool() ? value->as_bool() : otherwise;
 }
 
-[[nodiscard]] std::string Number(const double value) {
-  char text[64];
-  std::snprintf(text, sizeof(text), "%.17g", value);
-  return text;
-}
-
-[[nodiscard]] Problem At(std::string path, std::string message) {
-  return Problem{std::move(path), std::move(message), {}};
+[[nodiscard]] Problem At(std::string path, const ProblemKind problem) {
+  return Problem{std::move(path), problem, {}};
 }
 
 /// `_condition_matches`: every named field equals the expected value, or is
@@ -96,77 +98,136 @@ using Problem = NodeParameterRules::Problem;
 
 }  // namespace
 
-std::variant<std::shared_ptr<const CatalogParameterRules>, TypedError>
-CatalogParameterRules::FromCatalog(const CanonicalValue &catalog) {
+const CatalogParameterRules &CatalogParameterRules::Build() {
+  static const CatalogParameterRules rules = [] {
+    auto read = FromCatalog(deployment::build_node_catalog());
+    // The build's own catalog: its generated kinds come from the same file.
+    return std::get<CatalogParameterRules>(std::move(read));
+  }();
+  return rules;
+}
+
+std::variant<CatalogParameterRules, TypedError> CatalogParameterRules::FromCatalog(const CanonicalValue &catalog) {
   if (Text(Member(catalog, "api_version")) != kNodeCatalogApiVersion)
-    return Unreadable("the format is not " + std::string(kNodeCatalogApiVersion));
-  std::shared_ptr<CatalogParameterRules> rules(new CatalogParameterRules());
+    return Unreadable("api_version", ProblemKind::version_unsupported);
+  CatalogParameterRules rules;
+  rules.kinds_.resize(params::kKindCount + 1U);
   const CanonicalValue *entries = Member(catalog, "entries");
   if (entries == nullptr || !entries->is_array())
-    return Unreadable("no entries");
-  if (const CanonicalValue *types = Member(catalog, "schema_types");
-      types != nullptr && types->is_object())
+    return Unreadable("entries", ProblemKind::missing);
+  if (const CanonicalValue *types = Member(catalog, "schema_types"); types != nullptr && types->is_object())
     for (const auto &[name, schema] : types->as_object())
-      rules->schema_types_.emplace(name, schema);
-  for (const auto &entry : entries->as_array()) {
+      rules.schema_types_.emplace(name, schema);
+  const CanonicalValue::Array &entry_rows = entries->as_array();
+  for (std::size_t entry_row = 0U; entry_row < entry_rows.size(); ++entry_row) {
+    const CanonicalValue &entry = entry_rows[entry_row];
     const std::string id = Text(Member(entry, "id"));
-    if (id.empty())
-      return Unreadable("an entry has no id");
-    Kind kind;
-    if (const CanonicalValue *parameters = Member(entry, "parameters");
-        parameters != nullptr && parameters->is_array()) {
-      for (const auto &parameter : parameters->as_array()) {
-        CatalogParameter row;
-        row.id = Text(Member(parameter, "id"));
-        if (row.id.empty())
-          return Unreadable("a parameter of '" + id + "' has no id");
-        row.required = Flag(Member(parameter, "required"), false);
-        if (const CanonicalValue *value = Member(parameter, "default"))
-          row.default_value = *value;
-        if (const CanonicalValue *schema = Member(parameter, "schema")) {
-          kind.schemas.emplace(row.id, *schema);
-        } else if (const CanonicalValue *ref = Member(parameter, "schema_ref")) {
-          kind.schemas.emplace(row.id,
-                               CanonicalValue(CanonicalValue::Object{{"schema_ref", *ref}}));
-        }
-        kind.parameters.push_back(std::move(row));
-      }
+    const std::optional<link::NodeParameters> kind_id = params::KindOf(id);
+    if (!kind_id.has_value())
+      return Unreadable("entries[" + std::to_string(entry_row) + "].id", ProblemKind::unsupported);
+    const std::span<const params::ParameterInfo> declared = params::ParametersOf(*kind_id);
+    const auto index_of = [&declared](const std::string_view name) -> std::optional<std::size_t> {
+      for (std::size_t i = 0U; i < declared.size(); ++i)
+        if (declared[i].id == name)
+          return i;
+      return std::nullopt;
+    };
+    NodeKindRules &kind = rules.kinds_[static_cast<std::size_t>(*kind_id)];
+    kind.schemas.resize(declared.size());
+    kind.type_from_key.resize(declared.size());
+    const CanonicalValue *parameters = Member(entry, "parameters");
+    if (parameters == nullptr || !parameters->is_array() || parameters->as_array().size() != declared.size())
+      return Unreadable("entries[" + std::to_string(entry_row) + "].parameters", ProblemKind::cardinality);
+    for (std::size_t i = 0U; i < declared.size(); ++i) {
+      const CanonicalValue &parameter = parameters->as_array()[i];
+      if (Text(Member(parameter, "id")) != declared[i].id)
+        return Unreadable("entries[" + std::to_string(entry_row) + "].parameters[" + std::to_string(i) + "].id",
+                          ProblemKind::mismatch);
+      if (const CanonicalValue *schema = Member(parameter, "schema"))
+        kind.schemas[i] = *schema;
+      else if (const CanonicalValue *ref = Member(parameter, "schema_ref"))
+        kind.schemas[i] = CanonicalValue(CanonicalValue::Object{{"schema_ref", *ref}});
     }
+    for (std::size_t i = 0U; i < declared.size(); ++i) {
+      if (kind.schemas[i].is_null())
+        continue;
+      const CanonicalValue *concrete = rules.Resolve(kind.schemas[i]);
+      if (const std::string from_key = concrete != nullptr ? Text(Member(*concrete, "value_type_from_key")) : "";
+          !from_key.empty())
+        kind.type_from_key[i] = index_of(from_key);
+    }
+    if (const CanonicalValue *blackboard = Member(entry, "blackboard"))
+      for (const auto &[side, out] : std::array<std::pair<std::string_view, std::vector<std::size_t> *>, 2U>{
+               {{"reads", &kind.read_parameters}, {"writes", &kind.write_parameters}}})
+        if (const CanonicalValue *rows = Member(*blackboard, side); rows != nullptr && rows->is_array())
+          for (const auto &row : rows->as_array())
+            if (const auto index = index_of(Text(Member(row, "key_parameter"))); index.has_value()) {
+              if (std::find(out->begin(), out->end(), *index) == out->end())
+                out->push_back(*index);
+              // P3: `missing_key` per read row (catalog v4 `wait` | `failure`).
+              if (out == &kind.read_parameters && Text(Member(row, "missing_key")) == "wait" &&
+                  std::find(kind.waiting_read_parameters.begin(), kind.waiting_read_parameters.end(), *index) ==
+                      kind.waiting_read_parameters.end())
+                kind.waiting_read_parameters.push_back(*index);
+            }
+    if (const CanonicalValue *requirements = Member(entry, "required_capabilities");
+        requirements != nullptr && requirements->is_array())
+      for (const auto &row : requirements->as_array()) {
+        CapabilityRequirement requirement;
+        requirement.capability_id = Text(Member(row, "capability_id"));
+        requirement.scope = Text(Member(row, "scope"));
+        requirement.target_parameter = index_of(Text(Member(row, "target_parameter")));
+        requirement.target_item_field = Text(Member(row, "target_item_field"));
+        requirement.component_parameter = index_of(Text(Member(row, "component_parameter")));
+        if (const CanonicalValue *when = Member(row, "when")) {
+          requirement.when_parameter = index_of(Text(Member(*when, "parameter")));
+          if (const CanonicalValue *equals = Member(*when, "equals"))
+            requirement.when_equals = *equals;
+        }
+        requirement.effectful = Flag(Member(row, "effectful"), false);
+        kind.capabilities.push_back(std::move(requirement));
+      }
     if (const CanonicalValue *execution = Member(entry, "execution")) {
       // Catalog v4 (spec 440 §4.6): `awaits_result`, never v3's `blocking`.
       const CanonicalValue *awaits = Member(*execution, "awaits_result");
-      if (awaits == nullptr || !awaits->is_bool() || Member(*execution, "blocking") != nullptr)
-        return Unreadable("'" + id + "' has no execution.awaits_result (catalog v4)");
+      if (awaits == nullptr)
+        return Unreadable("entries[" + std::to_string(entry_row) + "].execution.awaits_result", ProblemKind::missing);
+      if (!awaits->is_bool())
+        return Unreadable("entries[" + std::to_string(entry_row) + "].execution.awaits_result",
+                          ProblemKind::wrong_type);
+      if (Member(*execution, "blocking") != nullptr)
+        return Unreadable("entries[" + std::to_string(entry_row) + "].execution.awaits_result",
+                          ProblemKind::not_allowed);
       kind.execution.awaits_result = awaits->as_bool();
       kind.execution.later_motions_depend = Text(Member(*execution, "later_motions_depend"));
       kind.execution.cancellable = Flag(Member(*execution, "cancellable"), false);
       kind.execution.owner_api = Text(Member(*execution, "owner_api"));
       if (const CanonicalValue *timing = Member(*execution, "timing")) {
-        if (const CanonicalValue *accepted = Member(*timing, "accepted");
-            accepted != nullptr && accepted->is_array())
+        if (const CanonicalValue *accepted = Member(*timing, "accepted"); accepted != nullptr && accepted->is_array())
           for (const auto &value : accepted->as_array())
             if (value.is_string())
               kind.execution.accepted_timings.push_back(value.as_string());
-        if (const CanonicalValue *value = Member(*timing, "default");
-            value != nullptr && value->is_string())
+        if (const CanonicalValue *value = Member(*timing, "default"); value != nullptr && value->is_string())
           kind.execution.default_timing = value->as_string();
       }
     }
-    rules->kinds_.emplace(id, std::move(kind));
   }
-  return std::shared_ptr<const CatalogParameterRules>(std::move(rules));
+  return rules;
 }
 
-const std::vector<CatalogParameter> *CatalogParameterRules::Parameters(
-    const std::string_view node_id) const {
-  const auto found = kinds_.find(node_id);
-  return found == kinds_.end() ? nullptr : &found->second.parameters;
+const NodeKindRules *CatalogParameterRules::Kind(const link::NodeParameters kind) const noexcept {
+  const auto index = static_cast<std::size_t>(kind);
+  return index == 0U || index >= kinds_.size() ? nullptr : &kinds_[index];
 }
 
-const NodeKindExecution *CatalogParameterRules::Execution(
-    const std::string_view node_id) const {
-  const auto found = kinds_.find(node_id);
-  return found == kinds_.end() ? nullptr : &found->second.execution;
+const NodeKindExecution *CatalogParameterRules::Execution(const link::NodeParameters kind) const noexcept {
+  const NodeKindRules *rules = Kind(kind);
+  return rules != nullptr ? &rules->execution : nullptr;
+}
+
+const CanonicalValue *CatalogParameterRules::Type(const std::string_view name) const {
+  const auto found = schema_types_.find(name);
+  return found == schema_types_.end() ? nullptr : &found->second;
 }
 
 const CanonicalValue *CatalogParameterRules::Resolve(const CanonicalValue &schema) const {
@@ -193,7 +254,7 @@ std::optional<Problem> CatalogParameterRules::CheckValue(const CanonicalValue &r
                                                          const std::string &path) const {
   const CanonicalValue *schema = Resolve(raw_schema);
   if (schema == nullptr)
-    return At(path, "has a schema the catalog does not declare");
+    return At(path, ProblemKind::unknown_reference);
   if (value.is_null() && Flag(Member(*schema, "nullable"), false))
     return std::nullopt;
   const std::string type = Text(Member(*schema, "type"));
@@ -208,31 +269,31 @@ std::optional<Problem> CatalogParameterRules::CheckValue(const CanonicalValue &r
       return member->as_number();
     };
     if (const auto low = bound("min_inclusive"); low && number < *low)
-      return At(path, "must be >= " + Number(*low));
+      return At(path, ProblemKind::out_of_range);
     if (const auto high = bound("max_inclusive"); high && number > *high)
-      return At(path, "must be <= " + Number(*high));
+      return At(path, ProblemKind::out_of_range);
     if (const auto low = bound("min_exclusive"); low && number <= *low)
-      return At(path, "must be > " + Number(*low));
+      return At(path, ProblemKind::out_of_range);
     if (const auto high = bound("max_exclusive"); high && number >= *high)
-      return At(path, "must be < " + Number(*high));
+      return At(path, ProblemKind::out_of_range);
     if (const auto other = bound("not_equal"); other && number == *other)
-      return At(path, "must not be " + Number(*other));
+      return At(path, ProblemKind::not_allowed);
     return std::nullopt;
   };
   if (type == "string") {
     if (!value.is_string())
-      return At(path, "must be a string");
+      return At(path, ProblemKind::wrong_type);
   } else if (type == "float") {
     if (!value.is_number())
-      return At(path, "must be a number");
+      return At(path, ProblemKind::wrong_type);
     return numeric(value.as_number());
   } else if (type == "int") {
     if (!value.is_number() || !IsInteger(value.as_number()))
-      return At(path, "must be an integer");
+      return At(path, ProblemKind::wrong_type);
     return numeric(value.as_number());
   } else if (type == "bool") {
     if (!value.is_bool())
-      return At(path, "must be a boolean");
+      return At(path, ProblemKind::wrong_type);
   } else if (type == "key_value") {
     // Context-free: one of the union's types; the node's own key narrows it
     // in Check (value_type_from_key).
@@ -242,7 +303,7 @@ std::optional<Problem> CatalogParameterRules::CheckValue(const CanonicalValue &r
       for (const auto &item : types->as_array())
         any = any || (item.is_string() && KeyValueMatches(item.as_string(), value));
     if (!any)
-      return At(path, "must be a value of one of the key types");
+      return At(path, ProblemKind::unsupported);
   } else if (type == "enum") {
     const CanonicalValue *values = Member(*schema, "values");
     bool found = false;
@@ -250,20 +311,20 @@ std::optional<Problem> CatalogParameterRules::CheckValue(const CanonicalValue &r
       for (const auto &item : values->as_array())
         found = found || item == value;
     if (!found)
-      return At(path, "must be one of the enum values");
+      return At(path, ProblemKind::invalid_value);
   } else if (type == "array") {
     if (!value.is_array())
-      return At(path, "must be an array");
+      return At(path, ProblemKind::wrong_type);
     const auto size = static_cast<double>(value.as_array().size());
     if (const CanonicalValue *length = Member(*schema, "length");
         length != nullptr && length->is_number() && size != length->as_number())
-      return At(path, "must contain exactly " + Number(length->as_number()) + " items");
+      return At(path, ProblemKind::cardinality);
     if (const CanonicalValue *low = Member(*schema, "min_items");
         low != nullptr && low->is_number() && size < low->as_number())
-      return At(path, "must contain at least " + Number(low->as_number()) + " items");
+      return At(path, ProblemKind::cardinality);
     if (const CanonicalValue *high = Member(*schema, "max_items");
         high != nullptr && high->is_number() && size > high->as_number())
-      return At(path, "must contain at most " + Number(high->as_number()) + " items");
+      return At(path, ProblemKind::cardinality);
     if (const CanonicalValue *items = Member(*schema, "items")) {
       std::size_t index = 0U;
       for (const auto &item : value.as_array()) {
@@ -274,7 +335,7 @@ std::optional<Problem> CatalogParameterRules::CheckValue(const CanonicalValue &r
     }
   } else if (type == "object") {
     if (!value.is_object())
-      return At(path, "must be an object");
+      return At(path, ProblemKind::wrong_type);
     const CanonicalValue *properties = Member(*schema, "properties");
     const CanonicalValue::Object empty;
     const CanonicalValue::Object &declared =
@@ -289,7 +350,7 @@ std::optional<Problem> CatalogParameterRules::CheckValue(const CanonicalValue &r
       if (known)
         continue;
       if (additional == nullptr || (additional->is_bool() && !additional->as_bool()))
-        return At(path, "must not contain unknown fields: " + name);
+        return At(path, ProblemKind::unknown_member);
       if (additional->is_object())
         if (auto problem = CheckValue(*additional, member, path + "." + name))
           return problem;
@@ -298,18 +359,18 @@ std::optional<Problem> CatalogParameterRules::CheckValue(const CanonicalValue &r
         required != nullptr && required->is_array())
       for (const auto &field : required->as_array())
         if (field.is_string() && value.find_object_member(field.as_string()) == nullptr)
-          return At(path + "." + field.as_string(), "is required");
+          return At(path + "." + field.as_string(), ProblemKind::missing);
     for (const auto &[name, property] : declared) {
       const CanonicalValue *member = value.find_object_member(name);
       if (member != nullptr) {
         const CanonicalValue *allowed = Member(property, "allowed_when");
         if (allowed != nullptr && allowed->is_object() && !allowed->as_object().empty() &&
             !ConditionMatches(allowed, value))
-          return At(path + "." + name, "is only allowed by its condition");
+          return At(path + "." + name, ProblemKind::not_allowed);
         if (auto problem = CheckValue(property, *member, path + "." + name))
           return problem;
       } else if (ConditionMatches(Member(property, "required_when"), value)) {
-        return At(path + "." + name, "is required by condition");
+        return At(path + "." + name, ProblemKind::missing);
       }
     }
     for (const std::string_view group_name : {"exactly_one", "mutually_exclusive"}) {
@@ -324,9 +385,9 @@ std::optional<Problem> CatalogParameterRules::CheckValue(const CanonicalValue &r
           if (field.is_string() && value.find_object_member(field.as_string()) != nullptr)
             ++count;
         if (group_name == "exactly_one" && count != 1U)
-          return At(path, "must contain exactly one of its exclusive fields");
+          return At(path, ProblemKind::cardinality);
         if (group_name == "mutually_exclusive" && count > 1U)
-          return At(path, "must contain at most one of its exclusive fields");
+          return At(path, ProblemKind::cardinality);
       }
     }
   }
@@ -335,48 +396,37 @@ std::optional<Problem> CatalogParameterRules::CheckValue(const CanonicalValue &r
   return std::nullopt;
 }
 
-std::optional<Problem> CatalogParameterRules::Check(const std::string_view node_id,
-                                                    const CanonicalValue::Object &resolved,
-                                                    const ValueStore &store) const {
-  const auto found = kinds_.find(node_id);
-  if (found == kinds_.end())
-    return At("$", "node kind '" + std::string(node_id) + "' is not in the catalog");
-  const CanonicalValue parameters{CanonicalValue::Object(resolved)};
-  for (const auto &[id, value] : resolved) {
-    // A parameter the node kind does not declare is refused (program.py:
-    // a node's parameters are its catalog's; the legacy `tcp_frame_role`
-    // is refused by name, `motion_tcp_selection`).
-    const auto &declared = found->second.parameters;
-    if (std::none_of(declared.begin(), declared.end(),
-                     [&id](const CatalogParameter &parameter) { return parameter.id == id; }))
-      return At(id, id == "tcp_frame_role" ? std::string("tcp_frame_role is unsupported; select tcp_endpoint")
-                                           : "is not a parameter of node kind '" + std::string(node_id) + "'");
-    const auto schema = found->second.schemas.find(id);
-    if (schema == found->second.schemas.end())
-      continue;
-    if (auto problem = CheckValue(schema->second, value, id))
-      return problem;
-    // A key-typed value narrowed to the named key's declared type.
-    const CanonicalValue *concrete = Resolve(schema->second);
-    const std::string from_key =
-        concrete != nullptr ? Text(Member(*concrete, "value_type_from_key")) : std::string();
-    if (from_key.empty())
-      continue;
-    const CanonicalValue *key = parameters.find_object_member(from_key);
-    if (key == nullptr || !key->is_string())
-      continue;
-    const KeyDeclaration *declaration = store.program().Find(key->as_string());
-    if (declaration == nullptr)
-      continue;  // The resolver names an undeclared key itself.
-    if (auto refusal = store.program().Check(*declaration, value, id))
-      return At(id, *refusal);
-  }
+std::optional<Problem> CatalogParameterRules::CheckParameter(const params::Parameters &parameters,
+                                                             const std::size_t parameter,
+                                                             const ValueStore &store,
+                                                             const ValueProvenance provenance) const {
+  const auto kind_id = static_cast<link::NodeParameters>(parameters.index());
+  const NodeKindRules *kind = Kind(kind_id);
+  const auto declared = params::ParametersOf(kind_id);
+  if (kind == nullptr || parameter >= declared.size() || kind->schemas[parameter].is_null())
+    return std::nullopt;
+  const std::optional<CanonicalValue> value = params::MemberValue(parameters, parameter);
+  if (!value.has_value())
+    return std::nullopt;  // absent: the node's own reads report it
+  const std::string id(declared[parameter].id);
+  if (auto problem = CheckValue(kind->schemas[parameter], *value, id))
+    return problem;
+  // A key-typed value narrowed to the named key's declared type.
+  const auto &from_key = kind->type_from_key[parameter];
+  if (!from_key.has_value())
+    return std::nullopt;
+  const std::string *key = params::MemberText(parameters, *from_key);
+  if (key == nullptr)
+    return std::nullopt;
+  const KeyDeclaration *declaration = store.program().Find(*key);
+  if (declaration == nullptr)
+    return std::nullopt;  // The resolver names an undeclared key itself.
+  // A captured-frame refusal carries its details (OD-470 (x): 0.3.1's
+  // `frame_error` on the INPUT_INVALID failure and the preview refusal).
+  std::optional<FrameRefusal> frame;
+  if (auto refusal = store.program().Check(*declaration, *value, id, provenance, &frame))
+    return Problem{std::move(refusal->path), refusal->problem, std::move(frame)};
   return std::nullopt;
-}
-
-bool CountedInHistory(const std::string_view owner_api, const bool awaits_result) noexcept {
-  return owner_api == "orchestration.clock" ||
-         (owner_api == "orchestration.blackboard" && !awaits_result);
 }
 
 }  // namespace manyforge::program_engine

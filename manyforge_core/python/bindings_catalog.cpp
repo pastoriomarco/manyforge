@@ -6,6 +6,7 @@
 #include <manyforge_core/stop_timing.hpp>
 #include <manyforge_core/types/capability_definition.hpp>
 #include <manyforge_core/types/catalog.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/types/control_interface_contract.hpp>
 #include <manyforge_core/types/controller_topology.hpp>
 #include <manyforge_core/types/model_asset.hpp>
@@ -972,7 +973,7 @@ void register_catalog_record_bindings(py::module_& module) {
       "authored_stop_duration_ns",
       [](double seconds) {
         const auto result = authored_stop_duration_ns(seconds);
-        if (!result.ok()) throw py::value_error(result.error().message);
+        if (!result.ok()) throw py::value_error(ErrorJson(result.error()));
         return result.value();
       },
       py::arg("seconds"));

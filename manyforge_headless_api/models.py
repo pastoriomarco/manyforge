@@ -11,8 +11,10 @@ import rfc8785
 from pydantic import (
     AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
+    PlainSerializer,
     WithJsonSchema,
     field_validator,
     field_serializer,
@@ -26,6 +28,7 @@ from manyforge_behavior.failure_details import (
     MAX_FAILURE_ORIGIN_TEXT_BYTES,
     require_failure_details,
 )
+from manyforge_behavior.project_paths import SCENARIO_NAME_MAX, SCENARIO_NAME_PATTERN
 from manyforge_behavior.json_scalars import (
     MAXIMUM_INT64,
     MAXIMUM_SAFE_INTEGER,
@@ -539,8 +542,8 @@ class ActivationPreparationRequest(StartIdentityRequest):
     captured_input_digest: Annotated[str, Field(pattern=SHA256_PATTERN)]
     deployment: dict[str, Any]
     model_source_closure: dict[str, Any]
-    # The Program's scene meshes captured once (OD-335); the preparer checks
-    # its URI set and bytes.
+    # The Program's and the perception workpiece scene meshes captured once
+    # (OD-335, OD-460); the preparer checks their URI set and bytes.
     scene_mesh_closure: dict[str, Any]
     program: dict[str, Any] | None
     expected_admission_generation: Annotated[
@@ -637,7 +640,7 @@ class ManagerApplyPreparedActivation(StrictRequest):
     # The Manager verifies it against the immutable stored activation.
     program_outcome: dict[str, Any]
     node_environment_digest: Annotated[str, Field(pattern=SHA256_PATTERN)]
-    assistant_mode: Literal["required", "optional", "forbidden"]
+    assistant_mode: Literal["required", "optional"]
     prepared_activation_id: Annotated[str, Field(pattern=SHA256_PATTERN)]
     # Sorted by resource_uri, unique; empty when the Program has no mesh.
     scene_meshes: Annotated[list[PreparedSceneMeshRow], Field(max_length=4096)]
@@ -684,10 +687,11 @@ class ManagerApplyPreparedActivation(StrictRequest):
     @model_validator(mode="after")
     def require_program_identity(self) -> "ManagerApplyPreparedActivation":
         if self.program_outcome["kind"] == "no_program":
+            # Its scene meshes are the perception workpiece meshes only
+            # (OD-460); the deployment verifier checks the URI set.
             if (
                 self.program_revision is not None
                 or self.assistant_mode != "optional"
-                or self.scene_meshes
             ):
                 raise ValueError("no_program requires no Program identity")
         elif self.program_revision is None:
@@ -696,6 +700,9 @@ class ManagerApplyPreparedActivation(StrictRequest):
 
 
 class ManagerApplyRequest(CallerAttributionRequest):
+    # What the caller asked (OD-591 Q-6, a closed set): the Manager keeps it
+    # in the Apply's intent and History record.
+    apply_kind: Literal["load", "new", "apply", "revert"]
     scene_initialization: Literal["preserve", "initialize"] = "preserve"
     deployment_revision: Annotated[str, Field(pattern=SHA256_PATTERN)]
     expected_current: ExpectedCurrentRequest
@@ -750,8 +757,7 @@ class ProgramRunStartRequest(CallerAttributionRequest):
     """Start exactly the Applied Program selected by these immutable facts."""
 
     scenario_id: Annotated[
-        str,
-        Field(min_length=1, max_length=128, pattern=r"^[a-z][a-z0-9_.-]*$"),
+        str, Field(min_length=1, max_length=SCENARIO_NAME_MAX, pattern=SCENARIO_NAME_PATTERN)
     ]
     source_document_digest: Annotated[str, Field(pattern=SHA256_PATTERN)]
     expected_applied_record_digest: Annotated[
@@ -973,6 +979,30 @@ class CycleRecoveryActionRequest(CallerAttributionRequest):
         return _bounded_nfc(value, label="reason", maximum_bytes=MAX_STOP_REASON_BYTES)
 
 
+# A UTC time as integer nanoseconds since the epoch: a number up to 2**53-1 or
+# its canonical decimal text on the wire, an int in process.
+UtcNanoseconds = Annotated[
+    int,
+    BeforeValidator(nonnegative_int64),
+    Field(ge=0, le=MAXIMUM_INT64),
+    PlainSerializer(nonnegative_int64_value),
+    WithJsonSchema(
+        {
+            "anyOf": [
+                {"type": "integer", "minimum": 0, "maximum": MAXIMUM_SAFE_INTEGER},
+                {
+                    "type": "string",
+                    "pattern": r"^(0|[1-9][0-9]{0,18})$",
+                    "maxLength": 19,
+                    "format": "nonnegative-int64-decimal",
+                    "description": "Canonical decimal int64 in [0, 9223372036854775807].",
+                },
+            ],
+        }
+    ),
+]
+
+
 class ProgramModelAuditPolicy(StrictRequest):
     """Exact retained-data policy captured before the model attempt."""
 
@@ -1055,7 +1085,7 @@ class ProgramModelAttemptRequest(StrictRequest):
             }
         ),
     ]
-    occurred_at_wall: str
+    occurred_at_utc_ns: UtcNanoseconds
     latency_ms: Annotated[
         float,
         Field(ge=0, le=3_600_000, allow_inf_nan=False),
@@ -1103,7 +1133,6 @@ class ProgramModelAttemptRequest(StrictRequest):
         "prompt_text",
         "error_message",
         "model_version",
-        "occurred_at_wall",
     )
     @classmethod
     def validate_model_attempt_text(cls, value: str | None, info) -> str | None:
@@ -1111,10 +1140,7 @@ class ProgramModelAttemptRequest(StrictRequest):
             return None
         maximum = {
             "prompt_text": 8 * 1024 * 1024,
-            "occurred_at_wall": 128,
         }.get(info.field_name, 4096)
-        if info.field_name == "occurred_at_wall" and not value:
-            raise ValueError("occurred_at_wall must be non-empty")
         if unicodedata.normalize("NFC", value) != value:
             raise ValueError(f"{info.field_name} must be NFC text")
         if len(value.encode("utf-8")) > maximum:
@@ -1177,11 +1203,7 @@ class ManagerApplyProgress(StrictRequest):
 
 
 MAX_APPLY_FAILURE_CODE_BYTES = 128
-MAX_APPLY_FAILURE_MESSAGE_BYTES = 1024
 MAX_APPLY_FAILURE_PRODUCER_BYTES = 64
-MAX_APPLY_FAILURE_CAUSE_DETAILS = 16
-MAX_APPLY_FAILURE_CAUSE_DETAIL_KEY_BYTES = 64
-MAX_APPLY_FAILURE_CAUSE_DETAIL_VALUE_BYTES = 256
 
 ManagerApplyTerminalState = Literal[
     "pending",
@@ -1191,34 +1213,24 @@ ManagerApplyTerminalState = Literal[
 ]
 
 
-class ManagerApplyFailure(StrictRequest):
-    """The first meaningful failure retained by one terminal Apply operation.
-
-    It is reported once and is never repaired, retried, rolled back or assumed
-    to have had no effect. The effect disposition states whether every effect of
-    the operation is exactly established; an unknown disposition is never
-    presented as if the failed work left nothing behind.
-    """
+class ManagerApplyError(StrictRequest):
+    """The failure's typed error (LinkError: code, reason, typed details,
+    producer, typed cause, outside text and the reference to the Manager's
+    record that keeps it whole; OD-516 (3.2), OD-547 (1)). No text: it renders
+    from the catalog at presentation."""
 
     code: str
-    message: str
-    phase: ManagerApplyPhase
-    effect_disposition: Literal["known", "unknown"]
-    # The typed inner cause: its own code (the phase code when the cause had
-    # none), its bounded details and the owner that produced it.
-    cause_code: str
-    cause_details: dict[str, str]
+    # Omittable: absent when the code names no reason.
+    reason: str | None = None
+    details: dict[str, Any]
     producer: str
-    # Stated by the failure's source, never inferred from the code.
-    # "before_effect": the Apply made no configuration, runtime, component or
-    # Scene change. An admission claim, a Kernel fence and fail-closed
-    # readiness may still exist; whoever releases them checks those directly.
-    effect_boundary: Literal["before_effect", "unknown"]
+    cause: dict[str, Any] | None = None
+    external_text: dict[str, Any] | None = None
+    # The Manager records a terminal Apply failure whole once and carries its
+    # reference (manager_daemon.cpp named_apply_ failure recorder).
+    reference: dict[str, Any] | None = None
 
-    @field_validator(
-        "code",
-        "cause_code",
-    )
+    @field_validator("code")
     @classmethod
     def validate_code(cls, value: str) -> str:
         return _bounded_nfc(
@@ -1236,32 +1248,32 @@ class ManagerApplyFailure(StrictRequest):
             maximum_bytes=MAX_APPLY_FAILURE_PRODUCER_BYTES,
         )
 
-    @field_validator("cause_details")
-    @classmethod
-    def validate_cause_details(cls, value: dict[str, str]) -> dict[str, str]:
-        if len(value) > MAX_APPLY_FAILURE_CAUSE_DETAILS or any(
-            not key
-            or len(key.encode("utf-8")) > MAX_APPLY_FAILURE_CAUSE_DETAIL_KEY_BYTES
-            or len(item.encode("utf-8")) > MAX_APPLY_FAILURE_CAUSE_DETAIL_VALUE_BYTES
-            for key, item in value.items()
-        ):
-            raise ValueError("cause_details must be a bounded string map")
-        return value
+
+class ManagerApplyFailure(StrictRequest):
+    """The first meaningful failure retained by one terminal Apply operation
+    (manager_command_reply.fbs ApplyFailure; manager_daemon.cpp
+    ApplyStatusResponse).
+
+    It is reported once and is never repaired, retried, rolled back or assumed
+    to have had no effect. The effect disposition states whether every effect of
+    the operation is exactly established; an unknown disposition is never
+    presented as if the failed work left nothing behind.
+    """
+
+    error: ManagerApplyError
+    phase: ManagerApplyPhase
+    effect_disposition: Literal["known", "unknown"]
+    # Stated by the failure's source, never inferred from the code.
+    # "before_effect": the Apply made no configuration, runtime, component or
+    # Scene change. An admission claim, a Kernel fence and fail-closed
+    # readiness may still exist; whoever releases them checks those directly.
+    effect_boundary: Literal["before_effect", "unknown"]
 
     @model_validator(mode="after")
     def require_known_effects_before_effect(self) -> "ManagerApplyFailure":
         if self.effect_boundary == "before_effect" and self.effect_disposition != "known":
             raise ValueError("a failure before any effect has known effects")
         return self
-
-    @field_validator("message")
-    @classmethod
-    def validate_message(cls, value: str) -> str:
-        return _bounded_nfc(
-            value,
-            label="message",
-            maximum_bytes=MAX_APPLY_FAILURE_MESSAGE_BYTES,
-        )
 
 
 class ManagerApplyStatusPreparedActivation(StrictRequest):
@@ -1955,6 +1967,15 @@ class MotionPlannerRequest(StrictRequest):
     ] = None
     max_nodes: Annotated[int | None, Field(ge=100, le=1_000_000)] = None
 
+    # Unset members are omitted, never null (OD-499 (55), C20; shared.fbs PlannerOverride).
+    @model_serializer(mode="wrap")
+    def serialize_planner(self, handler) -> dict[str, Any]:
+        result = handler(self)
+        for key in ("search", "optimize", "n", "collision_check_step_rad", "max_nodes"):
+            if result.get(key) is None:
+                result.pop(key, None)
+        return result
+
 
 class JointDynamicsLimitRequest(StrictRequest):
     max_velocity_rad_s: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None
@@ -2247,12 +2268,18 @@ class IoSourceCursor(StrictRequest):
 
 
 class MockIoPublicationError(BaseModel):
-    """The model accepted the value but ingress failed to publish it."""
+    """The model accepted the value but ingress failed to publish it: the
+    host's typed error (LinkError, execution_host_surface.cpp
+    set_mock_io_input); REST adds its catalog-rendered ``message``."""
 
     model_config = ConfigDict(extra="allow", strict=True, frozen=True)
 
     code: Annotated[str, Field(min_length=1)]
-    message: str
+    reason: str | None
+    details: dict[str, Any]
+    producer: str
+    cause: dict[str, Any] | None = None
+    external_text: dict[str, Any] | None = None
 
 
 class IoSignalReadRequest(StrictRequest):
@@ -2270,6 +2297,20 @@ class IoSignalReadRequest(StrictRequest):
 
     def target_query(self) -> TargetObservationQuery:
         return TargetObservationQuery.model_validate(self.model_dump(mode="json"))
+
+
+class FramePoseReadRequest(StrictRequest):
+    """Read one target's current observed frame pose, with an optional base."""
+
+    schema_version: Literal["manyforge.target_observation_query.v3"]
+    program_binding_id: Annotated[str, Field(pattern=SHA256_PATTERN)]
+    kind: Literal["frame_pose"]
+    target: ProgramTargetReferenceRequest
+    frame: ProgramFrameReferenceRequest
+    relative_to_frame: ProgramFrameReferenceRequest | None = None
+
+    def target_query(self) -> TargetObservationQuery:
+        return TargetObservationQuery.model_validate(self.model_dump(mode="json", exclude_none=True))
 
 
 class MockIoInputRequest(StrictRequest):
@@ -2595,7 +2636,7 @@ class CollisionRuleLinkSelectionRequest(StrictRequest):
 
 class CollisionRuleAttachedObjectSelectionRequest(StrictRequest):
     """The Scene objects a component carries; with `collision_body_role_id`
-    only those carried by that collision body (OD-371)."""
+    only those carried by that collision body."""
 
     kind: Literal["attached_object"]
     component_id: str
@@ -2649,7 +2690,7 @@ CollisionRuleSelectionRequest = Annotated[
 
 
 class CollisionSpringGroupRequest(StrictRequest):
-    """The spring slider a contact rule switches on (OD-371): the rule's pairs
+    """The spring slider a contact rule switches on: the rule's pairs
     are one spring, compressed along `axis` (slider link frame)."""
 
     component_id: str
@@ -2818,8 +2859,11 @@ class MotionParticipantRequest(StrictRequest):
     @model_serializer(mode="wrap")
     def serialize_motion(self, handler) -> dict[str, Any]:
         result = handler(self)
+        # Omittable members are omitted when absent, never null (OD-499 (55), C20).
         if self.goal_frame_reference is None:
             result.pop("goal_frame_reference", None)
+        if self.planner is None:
+            result.pop("planner", None)
         return result
 
     @field_validator("move_id")
@@ -3598,7 +3642,8 @@ class RuntimeScaleControlRequest(StartIdentityRequest):
 
 
 ComponentActionName = Literal[
-    "prepare", "enable", "disable", "recover", "reset_position", "power_off", "reboot", "sim_reset"
+    "prepare", "enable", "disable", "recover", "reset_position", "power_off", "reboot", "sim_reset",
+    "start_handeye_calibration", "end_handeye_calibration",
 ]
 
 
@@ -3634,11 +3679,19 @@ class RecoveryPreflightConfirmation(StartIdentityRequest):
         return self
 
 
+class ExternalTextModel(StrictRequest):
+    """Outside text (controller text, a process output tail; C19)."""
+
+    text: str
+    cut: bool
+
+
+# RecoveryCause / RecoveryStop: execution_reply.fbs RecoveryCause and
+# shared.fbs ComponentStop; no text of ManyForge's own (OD-518 D-C4).
 class RecoveryCause(StrictRequest):
     code: str
-    message: str
     vendor_code: str | None = None
-    vendor_text: str | None = None
+    external_text: ExternalTextModel | None = None
     clearable: bool
     operator_action: Literal["enable", "recover", "none"]
     concerns: list[str]
@@ -3646,7 +3699,6 @@ class RecoveryCause(StrictRequest):
 
 class RecoveryStop(StrictRequest):
     code: Literal["estop"]
-    message: str
     # Steady-clock ns: an integer, or its decimal text above 2^53 - 1.
     since_ns: (
         Annotated[int, Field(ge=0)]
@@ -3659,7 +3711,7 @@ class RecoveryStop(StrictRequest):
         | None
     ) = None
     vendor_code: str | None = None
-    vendor_text: str | None = None
+    external_text: ExternalTextModel | None = None
 
 
 class RecoveryComponent(StrictRequest):
@@ -3725,36 +3777,32 @@ _ActivityText = Annotated[str, Field(max_length=16384)]
 
 
 class ActivityErrorRequest(StrictRequest):
-    """A typed error of an Apply or one of its component rows."""
+    """A typed error of an Apply or one of its component rows: its code,
+    reason, producer, typed details, typed cause, outside text and, when a
+    writer already keeps it whole, its reference (the one error form,
+    OD-516 (3.2), OD-547). The Apply's record keeps it whole; an error
+    without a reference gets Headless's (OD-549 (4)). History checks the
+    members against the code."""
 
     code: Annotated[str, Field(min_length=1, max_length=256)]
-    message: _ActivityText | None = None
+    reason: Annotated[str, Field(min_length=1, max_length=256)] | None = None
+    producer: Annotated[str, Field(min_length=1, max_length=256)] | None = None
+    details: dict[str, Any] | None = None
+    cause: dict[str, Any] | None = None
+    external_text: dict[str, Any] | None = None
+    reference: dict[str, Any] | None = None
     vendor_code: _ActivityText | None = None
-    vendor_text: _ActivityText | None = None
 
+    @field_validator("cause")
+    @classmethod
+    def cause_is_named(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        """The cause's code, and its reason when it has one, are texts."""
 
-class ApplyOutcomeComponentRequest(StrictRequest):
-    """One ApplyResult component row."""
-
-    component_id: Annotated[str, Field(min_length=1, max_length=256)]
-    disposition: Annotated[str, Field(min_length=1, max_length=256)] | None = None
-    lifecycle_after: Annotated[str, Field(min_length=1, max_length=256)] | None = None
-    error: ActivityErrorRequest | None = None
-
-
-class ApplyOutcomeRequest(StrictRequest):
-    """`POST /api/execution/history/apply-outcomes`: one Load, New, Apply or
-    Revert terminal, recorded once in History by the Composer that ran it."""
-
-    apply_kind: Literal[
-        "scenario_load", "scenario_new", "deployment_apply", "deployment_revert",
-        "program_apply", "program_revert",
-    ]
-    outcome: Literal["succeeded", "accepted", "failed", "refused"]
-    error: ActivityErrorRequest | None = None
-    components: list[ApplyOutcomeComponentRequest] = Field(
-        default_factory=list, max_length=256
-    )
+        if value is not None:
+            for name in ("code", "reason") if value.get("reason") is not None else ("code",):
+                if not isinstance(value.get(name), str) or not 0 < len(value[name]) <= 256:
+                    raise ValueError(f"cause.{name} must be a text of 1 to 256 characters")
+        return value
 
 
 _ResetText = Annotated[str, Field(min_length=1, max_length=256)]
@@ -3787,20 +3835,58 @@ class ProgramResetOutcomeRequest(StrictRequest):
     reset: ProgramResetFactsRequest
 
 
-# The wall-clock form History reads (RFC 3339 with an explicit offset).
-_WALL_TIME_PATTERN = (
-    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}"
-    r"(\.[0-9]{1,9})?([Zz]|[+-][0-9]{2}:[0-9]{2})$"
-)
+class CommandFactsRequest(StrictRequest):
+    """What a command of another surface was about, each when known."""
+
+    scenario_id: _ActivityText | None = None
+    path: Annotated[str, Field(min_length=1, max_length=4096)] | None = None
+    step: _ActivityText | None = None
+    apply_id: _ResetNumber | None = None
+    apply_generation: _ResetNumber | None = None
+    session_id: _ActivityText | None = None
+    method: _ActivityText | None = None
+    reason: _ActivityText | None = None
+
+
+class CommandOutcomeRequest(StrictRequest):
+    """`POST /api/execution/history/command-outcomes`: how one command that
+    Composer ran itself ended (`command_finished`). The error is there exactly
+    when it did not succeed."""
+
+    command: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
+    outcome: Literal["succeeded", "refused", "failed", "unknown"]
+    error: ActivityErrorRequest | None = None
+    facts: CommandFactsRequest = Field(default_factory=CommandFactsRequest)
+
+    @model_validator(mode="after")
+    def error_matches_outcome(self) -> "CommandOutcomeRequest":
+        if (self.error is None) != (self.outcome == "succeeded"):
+            raise ValueError("a command carries its error exactly when it did not succeed")
+        return self
+
+
+class RequestRejectionsRequest(StrictRequest):
+    """`POST /api/execution/history/request-rejections`: the requests of one
+    client that Composer refused before any owner in one closed window."""
+
+    source: _ActivityText | None = None
+    # UTC nanoseconds as decimal text (above 2^53 - 1).
+    window_start_ns: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$")]
+    window_end_ns: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$")]
+    count: Annotated[int, Field(ge=1, le=4_294_967_295)]
+    first_rejection: ActivityErrorRequest
 
 
 class ProgramNodeAttemptErrorRequest(StrictRequest):
     """The typed error of a failed or interrupted node attempt."""
 
     code: str
-    message: _ActivityText | None = None
+    reason: Annotated[str, Field(min_length=1, max_length=256)] | None = None
     # The node's bounded failure details (`failure_details`), as in run records.
     details: dict[str, Any] | None = None
+    # The typed error behind it (C18) and the outside text it carries (C19).
+    cause: dict[str, Any] | None = None
+    external_text: dict[str, Any] | None = None
 
     @field_validator("code")
     @classmethod
@@ -3826,10 +3912,10 @@ class ProgramNodeAttemptFacts(StrictRequest):
     node_instance_id: str
     node_id: str
     node_attempt_id: NodeAttemptNumber
-    started_at_wall: Annotated[str, Field(pattern=_WALL_TIME_PATTERN)]
+    started_at_utc_ns: UtcNanoseconds
     # Stamped by the Runner at the attempt's end (its CLOCK_MONOTONIC and UTC).
     finished_at_ns: Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,18})$")]
-    finished_at_wall: Annotated[str, Field(pattern=_WALL_TIME_PATTERN)]
+    finished_at_utc_ns: UtcNanoseconds
     duration_ms: Annotated[float, Field(ge=0, allow_inf_nan=False)]
     outcome: Literal["succeeded", "failed", "interrupted", "stopped", "preempted"]
     error: ProgramNodeAttemptErrorRequest | None = None
@@ -3872,7 +3958,7 @@ class ProgramRunEventFacts(StrictRequest):
     event: Annotated[str, Field(pattern=r"^[a-z0-9_]{1,64}$")]
     outcome: Annotated[str, Field(pattern=r"^[a-z_]{1,64}$")]
     occurred_at_ns: Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,18})$")]
-    occurred_at_wall: Annotated[str, Field(pattern=_WALL_TIME_PATTERN)]
+    occurred_at_utc_ns: UtcNanoseconds
     error: ProgramNodeAttemptErrorRequest | None = None
     # The event's own facts; History keeps them as bounded scalars.
     facts: Annotated[dict[str, Any], Field(max_length=29)]
@@ -3902,8 +3988,8 @@ class ProgramNodeAttemptLossFacts(StrictRequest):
     full or closed, delivery failed) since its last delivered batch."""
 
     count: Annotated[int, Field(strict=True, ge=1, le=9_007_199_254_740_991)]
-    first_lost_wall: Annotated[str, Field(pattern=_WALL_TIME_PATTERN)]
-    last_lost_wall: Annotated[str, Field(pattern=_WALL_TIME_PATTERN)]
+    first_lost_utc_ns: UtcNanoseconds
+    last_lost_utc_ns: UtcNanoseconds
 
 
 class ProgramNodeAttemptBatchRequest(StrictRequest):
@@ -3928,6 +4014,18 @@ class ProgramNodeAttemptBatchRequest(StrictRequest):
         if not 1 <= len(self.attempts) + len(self.run_events) <= 64:
             raise ValueError("a batch carries 1 to 64 entries")
         return self
+
+
+class SignalRecordingMarkRequest(StrictRequest):
+    """`POST /api/execution/signal-recordings/marks` body: the operator's
+    reason, 1..256 UTF-8 bytes of NFC text."""
+
+    reason: str
+
+    @field_validator("reason")
+    @classmethod
+    def validate_mark_reason(cls, value: str) -> str:
+        return _bounded_nfc(value, label="reason", maximum_bytes=256)
 
 
 class SetOutputRequest(StrictRequest):

@@ -6,14 +6,14 @@
   },
   "description": "Live Stop matrix cell (OD-401): Mock UR5e and Lite 6 on a wall-separated bench, one motion group per robot. Station I/O (get, wait 3 s for part_present, check, set clamp) and a 3 s timer; then in parallel the Lite 6 pneumatic pick and place (joint and Cartesian moves, pneumatic gripper, scene attach and detach) and the UR5e joint moves with the Robotiq servo gripper and a 3 s timer; then an unreachable move that holds for intervention (Continue takes the alternative); clamp off. Composed from the bundled examples by scripts/soak/stop_matrix/build_scenario.py.",
   "members": {
-    "deployment.yaml": "sha256:c14e95b10514f53bd92de7c40ea8c2465a3d0fd3ea820ac2b193ef1d32de66a7",
-    "program.yaml": "sha256:2470cad22d7e6826c9b8490cd18744f98e04ac3ab81ef0fc91f636206da84447"
+    "deployment.yaml": "sha256:625914a0fe9a3d8220e3348f2eb90f7b768c741496bf19e38029d3d820bf8131",
+    "program.yaml": "sha256:a6ddaf1efd1e79fa0c673a20025ca75d2fab1333c0851d1b11956e13604c1743"
   },
   "name": "mock_stop_matrix_cell",
   "saved_status": {
-    "checked_content_digest": "sha256:b8fa165c983a805f33e25a5c41ecb41ceca2c7d9908f408f585c58d5f124abab",
+    "checked_content_digest": "sha256:315b3f3ab87528afd490af0855351c72bb24d184de9202193903d66eeef65337",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "mock_stop_matrix_cell",
   "source_snapshot": {
@@ -183,7 +183,7 @@
         "source_id": "component:robotiq_2f_85:srdf"
       },
       {
-        "content_digest": "sha256:c88964f9467edd60ee1f16d87d4f9848e4b6b93dccb2275ab77cb45c259cc3ff",
+        "content_digest": "sha256:ff089f68bcd4de2e8fbcde91c5e67de5346130cde61a7716d0050ea375f69502",
         "source_id": "component:robotiq_2f_85:urdf"
       },
       {
@@ -247,7 +247,7 @@
         "source_id": "component:ur5e_robot:srdf"
       },
       {
-        "content_digest": "sha256:01457461c22185342757cd6be9df8c9e6d83003e15167924794c0b77cb5cb9b6",
+        "content_digest": "sha256:f6507d2886b8c300fd5adec043f6f1a511c407ef0d24fd6d3755f5829991b057",
         "source_id": "component:ur5e_robot:urdf"
       }
     ],

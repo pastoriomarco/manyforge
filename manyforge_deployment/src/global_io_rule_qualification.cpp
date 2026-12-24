@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <manyforge_core/io_rule_stop_response.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/global_io_rule_qualification.hpp>
 #include <manyforge_deployment/program_io_stop_response_validation.hpp>
 #include <map>
@@ -8,9 +9,7 @@
 namespace manyforge::deployment {
 namespace {
 core::ErrorDTO invalid(const std::exception &error) {
-  return {"invalid_request",
-          "Global interrupt Stop entry is not qualified",
-          {{"reason", error.what()}}};
+  return core::CauseOf<link::ErrorDetailsInvalidRequestT>(error, "invalid_request", "");
 }
 std::vector<const core::ControlBindingDTO *>
 subjects(const core::IoActivationRulePolicyBindingDTO &rule,
@@ -32,9 +31,9 @@ subjects(const core::IoActivationRulePolicyBindingDTO &rule,
       selected.push_back(&binding);
   }
   if (groups && selected.size() != groups->subjects.size())
-    throw std::invalid_argument("global_interrupt_group_unbound");
+    throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::global_interrupt_group_unbound));
   if (selected.empty())
-    throw std::invalid_argument("io_rule_stop_entry_target_unqualified");
+    throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::io_rule_stop_entry_target_unqualified));
   return selected;
 }
 core::ControlRouteId desired_route(const core::ControlBindingDTO &binding,
@@ -46,7 +45,7 @@ core::ControlRouteId desired_route(const core::ControlBindingDTO &binding,
         return row.control_domain_id == binding.control_domain_id;
       });
   if (domain == domains.end() || domain->provider())
-    throw std::invalid_argument("io_rule_stop_route_missing");
+    throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::io_rule_stop_route_missing));
   for (const auto &configuration :
        bundle.value().desired_control_configurations)
     if (configuration.control_domain_id == domain->control_domain_id &&
@@ -57,11 +56,11 @@ core::ControlRouteId desired_route(const core::ControlBindingDTO &binding,
             route.control_binding_revision ==
                 binding.control_binding_revision) {
           if (selected)
-            throw std::invalid_argument("io_rule_stop_route_ambiguous");
+            throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::io_rule_stop_route_ambiguous));
           selected = &route;
         }
   if (!selected)
-    throw std::invalid_argument("io_rule_stop_route_missing");
+    throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::io_rule_stop_route_missing));
   return selected->control_route_id;
 }
 } // namespace
@@ -82,7 +81,7 @@ required_global_io_stop_artifacts(const RetainedIoPolicyProjection &rules,
         const auto [old, inserted] =
             refs.emplace(ref.value().content_addressed_store_key, ref.value());
         if (!inserted && old->second != ref.value())
-          throw std::invalid_argument("io_rule_stop_product_ambiguous");
+          throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::io_rule_stop_product_ambiguous));
       }
     std::vector<core::RetainedArtifactRefDTO> result;
     for (auto &[key, ref] : refs) {
@@ -104,7 +103,7 @@ core::Result<void> validate_global_io_stop_entries(
       for (const auto *binding : subjects(rule, bundle)) {
         if (!model_map || model_map->query().retained_bundle_id !=
                               bundle.retained_bundle_id())
-          throw std::invalid_argument("io_rule_stop_model_map_mismatch");
+          throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::io_rule_stop_model_map_mismatch));
         const auto rows = read_qualified_io_stop_stage_rows(
             bundle, *model_map, binding->control_binding_id,
             binding->control_binding_revision, desired_route(*binding, bundle),

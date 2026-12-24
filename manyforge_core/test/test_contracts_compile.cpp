@@ -43,7 +43,7 @@ TEST(ContractsCompile, ResultOk) {
 }
 
 TEST(ContractsCompile, ResultErr) {
-  auto r = manyforge::core::Result<int>::Err(manyforge::core::ErrorDTO{"test_code", "test message", {}});
+  auto r = manyforge::core::Result<int>::Err(manyforge::core::MakeError("test_code"));
   EXPECT_FALSE(r.ok());
   EXPECT_EQ(r.error().code, "test_code");
 }
@@ -52,7 +52,7 @@ TEST(ContractsCompile, ResultVoid) {
   auto ok = manyforge::core::Result<void>::Ok();
   EXPECT_TRUE(ok.ok());
 
-  auto err = manyforge::core::Result<void>::Err(manyforge::core::ErrorDTO{"test_code", "test message", {}});
+  auto err = manyforge::core::Result<void>::Err(manyforge::core::MakeError("test_code"));
   EXPECT_FALSE(err.ok());
   EXPECT_EQ(err.error().code, "test_code");
 }
@@ -319,25 +319,25 @@ TEST(ContractsCompile, PlanResultXOR) {
 
   // Failure case: error present, trajectory absent
   PlanResultDTO failure;
-  failure.error = ErrorDTO{kErrorPlanningFailed, "No solution found", {}};
+  failure.error = MakeError(kErrorPlanningFailed);
   EXPECT_FALSE(failure.trajectory.has_value());
   EXPECT_TRUE(failure.error.has_value());
   EXPECT_STREQ(failure.error->code.c_str(), kErrorPlanningFailed);
 }
 
-// Test ErrorDTO details map
+// Test ErrorDTO typed details (the code's arm)
 TEST(ContractsCompile, ErrorDTODetails) {
   using namespace manyforge::core;
 
-  ErrorDTO err;
-  err.code = kErrorMissingReference;
-  err.message = "Named target not found";
-  err.details["reference_type"] = "named_target";
-  err.details["reference_id"] = "home";
+  manyforge::link::ErrorDetailsSceneObjectT reference;
+  reference.reference_type = "named_target";
+  reference.reference_id = "home";
+  const auto err = MakeError(kErrorMissingReference, std::move(reference));
 
-  EXPECT_EQ(err.details.size(), 2u);
-  EXPECT_EQ(err.details.at("reference_type"), "named_target");
-  EXPECT_EQ(err.details.at("reference_id"), "home");
+  const auto* details = DetailsOf<manyforge::link::ErrorDetailsSceneObjectT>(err);
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->reference_type, "named_target");
+  EXPECT_EQ(details->reference_id, "home");
 }
 
 // Test ExecuteRequestDTO composition with all embedded types

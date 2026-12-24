@@ -1,15 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:e003f8526995263a91211956a109b454fd2deecc7ad89674cd56758f0404f15f
+program_revision: sha256:f03f446717f092f371e14108fefdba23f9611df54df29647946d911261857916
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
-  content_version: 5.1.0
-compatibility:
-  assistant: forbidden
-  requires: []
-  tags:
-  - pick-and-place
-  - ur5
+  content_version: 5.2.0
 scene:
 - scene_resource_id: graspable
   shape:

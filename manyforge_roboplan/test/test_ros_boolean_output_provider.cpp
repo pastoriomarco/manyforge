@@ -12,7 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/ros_boolean_output_provider.hpp>
+#include <manyforge_roboplan/ros_boolean_io_device.hpp>
+#include <manyforge_core/component_stream_health.hpp>
+#include <manyforge_core/time/fake_clock.hpp>
+#include <manyforge_core/time/manual_scheduler.hpp>
 #ifdef MANYFORGE_LEAF_TIMING
 #include <manyforge_ros2_control_execution/detail/leaf_timing.hpp>
 #endif
@@ -93,7 +98,7 @@ RosBooleanOutputChannel channel() {
            {signal("component.a", "alias"), occurrence("a"), 1U, owner("a")},
            {signal("component.b"), occurrence("b"), 1U, owner("b")}},
           core::ActiveBundlePublicationGeneration(1U),
-          500'000'000};
+          10'000'000'000};
 }
 
 RosBooleanOutputChannel
@@ -101,7 +106,7 @@ gpio_channel(std::string label, std::string group, std::string interface_name,
              std::string topic = "/test/group_commands") {
   return {core::ResourceId("gpio." + label),
           RosGpioOutputAddress{std::move(topic), std::move(group),
-                               std::move(interface_name)},
+                               std::move(interface_name), std::nullopt},
           {{signal("component." + label), occurrence(label), 1U, owner(label)}},
           core::ActiveBundlePublicationGeneration(1U)};
 }
@@ -183,23 +188,44 @@ protected:
           });
     }
     auto created = CreateFixtureOutput(node, channel());
-    ASSERT_TRUE(created.ok()) << created.error().message;
+    ASSERT_TRUE(created.ok()) << created.error().code;
     provider = std::move(created.value());
     if (with_service) {
       ASSERT_TRUE(SpinUntil([&] { return provider->ServiceReady(); }));
     }
   }
-  // A service write blocks until answered; spin both executors meanwhile.
-  SetOutputResult Write(RosBooleanOutputProvider &target, core::IoSignalId id,
-                        bool value, bool spin_server = true,
-                        std::stop_token stop = {}) {
-    auto written = std::async(std::launch::async, [&] {
-      return target.WriteOutput(id, value, stop);
+  // One send as a write: not sent is `io_output_not_submitted`, a GPIO
+  // publish succeeded, a SetBool answer the outcome (`spin`: this thread
+  // spins the server meanwhile), a send that threw unknown.
+  SetOutputResult WriteOutput(RosBooleanOutputProvider &target, core::IoSignalId id, bool value,
+                              bool spin = true) {
+    auto answer = std::make_shared<std::promise<bool>>();
+    auto answered = answer->get_future();
+    const auto sent = target.Send(id, value, [answer](const bool success) {
+      answer->set_value(success);
     });
-    EXPECT_TRUE(SpinUntil(
-        [&] { return written.wait_for(0s) == std::future_status::ready; },
-        spin_server));
-    return written.get();
+    if (sent.sent == RosOutputSent::kNotSent)
+      return {core::ActionOutcome::kFailed,
+              core::MakeError("io_output_not_submitted")};
+    if (sent.sent == RosOutputSent::kUnknown)
+      return {core::ActionOutcome::kUnknown,
+              core::MakeError("io_output_acceptance_unknown")};
+    if (!sent.request) return {core::ActionOutcome::kSucceeded, std::nullopt};
+    const auto ready = [&] { return answered.wait_for(0s) == std::future_status::ready; };
+    if (spin)
+      SpinUntil(ready);
+    else
+      static_cast<void>(answered.wait_for(2s));
+    if (!ready())
+      return {core::ActionOutcome::kUnknown,
+              core::MakeError("io_output_acceptance_unknown")};
+    if (!answered.get())
+      return {core::ActionOutcome::kFailed,
+              core::MakeError("io_output_source_rejected")};
+    return {core::ActionOutcome::kSucceeded, std::nullopt};
+  }
+  SetOutputResult Write(RosBooleanOutputProvider &target, core::IoSignalId id, bool value) {
+    return WriteOutput(target, std::move(id), value);
   }
 
   std::shared_ptr<rclcpp::Context> context;
@@ -224,7 +250,9 @@ TEST_F(RosBooleanOutputProviderTest, OutputRequiresItsExactTransportOwner) {
   other->quiesce();
 }
 
-TEST_F(RosBooleanOutputProviderTest, OwnerThreadSetBoolRefusesBeforeSend) {
+TEST_F(RosBooleanOutputProviderTest, OwnerThreadSetBoolSendNeverWaits) {
+  // OD-495 (7): the send never waits for its answer, so the owner thread
+  // may send too; the answer arrives on the executor later.
   auto transport =
       ros2_control_execution::Ros2TransportResources::create(
           "manyforge_output_owned_test", "", 1U, [this] { return context; });
@@ -241,13 +269,16 @@ TEST_F(RosBooleanOutputProviderTest, OwnerThreadSetBoolRefusesBeforeSend) {
   ASSERT_TRUE(owned_provider->Resume(occurrence("a"), 2, owner("a")).ok());
   transport->start();
   ASSERT_TRUE(SpinUntil([&] { return owned_provider->ServiceReady(); }));
-  SetOutputResult result{};
-  transport->invoke([&] { result = owned_provider->WriteOutput(signal("component.a"), true, {}); });
-  EXPECT_EQ(result.outcome, core::ActionOutcome::kFailed);
-  ASSERT_TRUE(result.error.has_value());
-  EXPECT_EQ(result.error->code, "io_output_not_submitted");
-  server_executor->spin_some();
-  EXPECT_EQ(calls.load(), 0U);
+  std::atomic<int> answer{-1};
+  RosOutputSendResult result{};
+  transport->invoke([&] {
+    result = owned_provider->Send(signal("component.a"), true,
+                                  [&](const bool success) { answer = success ? 1 : 0; });
+  });
+  EXPECT_EQ(result.sent, RosOutputSent::kSent);
+  EXPECT_TRUE(result.request.has_value());
+  EXPECT_TRUE(SpinUntil([&] { return answer.load() == 1; }));
+  EXPECT_EQ(calls.load(), 1U);
   owned_provider.reset();
   transport->quiesce();
 }
@@ -298,17 +329,18 @@ TEST_F(RosBooleanOutputProviderTest, CachedServiceReadinessTracksGraphChanges) {
 
 TEST_F(RosBooleanOutputProviderTest, DisabledAndUnavailableNeverSend) {
   Build(false);
-  const auto disabled = provider->WriteOutput(signal("component.a"), true, {});
+  const auto disabled = WriteOutput(*provider, signal("component.a"), true);
   EXPECT_EQ(disabled.outcome, core::ActionOutcome::kFailed);
   EXPECT_EQ(disabled.error->code, "io_output_not_submitted");
   ASSERT_TRUE(provider->Resume(occurrence("a"), 2, owner("a")).ok());
   const auto unavailable =
-      provider->WriteOutput(signal("component.a"), true, {});
+      WriteOutput(*provider, signal("component.a"), true);
   EXPECT_EQ(unavailable.outcome, core::ActionOutcome::kFailed);
   EXPECT_EQ(unavailable.error->code, "io_output_not_submitted");
-  EXPECT_EQ(provider->WriteOutput(signal("component.a", "absent"), true, {})
+  // An alias this channel doesn't carry is never sent.
+  EXPECT_EQ(WriteOutput(*provider, signal("component.a", "absent"), true)
                 .error->code,
-            "io_signal_unknown");
+            "io_output_not_submitted");
   EXPECT_TRUE(received.empty());
 }
 
@@ -326,33 +358,24 @@ TEST_F(RosBooleanOutputProviderTest, ServiceAnswerIsTheOutcome) {
   EXPECT_EQ(received, (std::vector<bool>{false, true}));
 }
 
-TEST_F(RosBooleanOutputProviderTest, StopWithoutAnswerIsUnknownAndNeverResent) {
-  Build();
-  ASSERT_TRUE(provider->Resume(occurrence("a"), 2, owner("a")).ok());
-  std::stop_source stop;
-  stop.request_stop();
-  const auto unknown =
-      Write(*provider, signal("component.a"), true, false, stop.get_token());
-  EXPECT_EQ(unknown.outcome, core::ActionOutcome::kUnknown);
-  EXPECT_EQ(unknown.error->code, "component_action_interrupted_by_stop");
-  // The request may still arrive; nothing sends it a second time.
-  SpinUntil([&] { return !received.empty(); });
-  EXPECT_LE(received.size(), 1U);
-}
-
-TEST_F(RosBooleanOutputProviderTest, NoAnswerWithinTheAuthoredAckTimeoutIsUnknown) {
-  // The device's `output_source_ack_timeout_s` bounds the
-  // answer (0.5 s here), not a fixed cap.
-  Build();
-  ASSERT_TRUE(provider->Resume(occurrence("a"), 2, owner("a")).ok());
-  const auto started = std::chrono::steady_clock::now();
-  const auto unknown = Write(*provider, signal("component.a"), true, false);
-  EXPECT_LT(std::chrono::steady_clock::now() - started, 2s);
-  EXPECT_EQ(unknown.outcome, core::ActionOutcome::kUnknown);
-  EXPECT_EQ(unknown.error->code, "io_output_acceptance_unknown");
+TEST_F(RosBooleanOutputProviderTest, ServerLeavingTheGraphIsReportedAndPendingCanBeForgotten) {
+  // OD-495 (7): a SetBool channel needs its lost-peer bound; the server
+  // leaving the ROS graph is reported at once (its writes end unknown).
   auto unbounded = channel();
-  unbounded.ack_timeout_ns = 0;
+  unbounded.lost_after_ns = 0;
   EXPECT_FALSE(CreateFixtureOutput(node, unbounded).ok());
+  Build();
+  EXPECT_EQ(provider->lost_after_ns(), 10'000'000'000);
+  ASSERT_TRUE(provider->Resume(occurrence("a"), 2, owner("a")).ok());
+  std::atomic<int> lost{0};
+  provider->SetServiceLost([&] { ++lost; });
+  // A request never served: forgetting it drops it from the client.
+  const auto sent = provider->Send(signal("component.a"), true, [](bool) { FAIL(); });
+  ASSERT_EQ(sent.sent, RosOutputSent::kSent);
+  provider->Forget(*sent.request);
+  service.reset();
+  EXPECT_TRUE(SpinUntil([&] { return lost.load() == 1; }));
+  provider->SetServiceLost({});
 }
 
 TEST_F(RosBooleanOutputProviderTest,
@@ -361,11 +384,11 @@ TEST_F(RosBooleanOutputProviderTest,
   ASSERT_TRUE(provider->Resume(occurrence("a"), 2, owner("a")).ok());
   EXPECT_EQ(Write(*provider, signal("component.a", "alias"), true).outcome,
             core::ActionOutcome::kSucceeded);
-  EXPECT_EQ(provider->WriteOutput(signal("component.b"), true, {}).outcome,
+  EXPECT_EQ(WriteOutput(*provider, signal("component.b"), true).outcome,
             core::ActionOutcome::kFailed);
   ASSERT_TRUE(provider->Resume(occurrence("b"), 2, owner("b")).ok());
   ASSERT_TRUE(provider->Pause(occurrence("a"), 3, owner("a")).ok());
-  EXPECT_EQ(provider->WriteOutput(signal("component.a"), true, {}).outcome,
+  EXPECT_EQ(WriteOutput(*provider, signal("component.a"), true).outcome,
             core::ActionOutcome::kFailed);
   EXPECT_EQ(Write(*provider, signal("component.b"), false).outcome,
             core::ActionOutcome::kSucceeded);
@@ -384,13 +407,13 @@ TEST_F(RosBooleanOutputProviderTest,
       provider->ShutdownOccurrence(occurrence("foreign"), owner("foreign"))
           .ok());
   EXPECT_FALSE(provider->Resume(occurrence("a"), 3, owner("a")).ok());
-  EXPECT_EQ(provider->WriteOutput(signal("component.a"), true, {}).outcome,
+  EXPECT_EQ(WriteOutput(*provider, signal("component.a"), true).outcome,
             core::ActionOutcome::kFailed);
   EXPECT_EQ(Write(*provider, signal("component.b"), true).outcome,
             core::ActionOutcome::kSucceeded);
   provider->Shutdown();
   EXPECT_FALSE(provider->ServiceReady());
-  EXPECT_EQ(provider->WriteOutput(signal("component.b"), false, {}).outcome,
+  EXPECT_EQ(WriteOutput(*provider, signal("component.b"), false).outcome,
             core::ActionOutcome::kFailed);
   EXPECT_EQ(received, std::vector<bool>{true});
 }
@@ -423,7 +446,7 @@ TEST_F(RosBooleanOutputProviderTest,
   EXPECT_EQ(provider->ReadAliasState().aliases.size(), 4U);
   EXPECT_EQ(Write(*provider, signal("component.a"), true).outcome,
             core::ActionOutcome::kSucceeded);
-  EXPECT_EQ(provider->WriteOutput(signal("component.c"), true, {}).outcome,
+  EXPECT_EQ(WriteOutput(*provider, signal("component.c"), true).outcome,
             core::ActionOutcome::kFailed);
   ASSERT_TRUE(provider->Resume(occurrence("c"), 2, added_owner).ok());
   EXPECT_EQ(Write(*provider, signal("component.c"), false).outcome,
@@ -449,12 +472,12 @@ TEST_F(RosBooleanOutputProviderTest,
       SpinUntil([&] { return subscriber->get_publisher_count() == 1U; }));
   ASSERT_TRUE(provider->Resume(occurrence("a"), 2U, owner("a")).ok());
   ASSERT_TRUE(other->Resume(occurrence("b"), 2U, owner("b")).ok());
-  EXPECT_EQ(provider->WriteOutput(signal("component.a"), false, {}).outcome,
+  EXPECT_EQ(WriteOutput(*provider, signal("component.a"), false).outcome,
             core::ActionOutcome::kSucceeded);
   ASSERT_TRUE(SpinUntil([&] { return messages.size() == 1U; }));
   EXPECT_EQ(gpio_values(messages.back()),
             (GpioValues{{"group.a", {{"one", 0.0}}}}));
-  EXPECT_EQ(other->WriteOutput(signal("component.b"), true, {}).outcome,
+  EXPECT_EQ(WriteOutput(*other, signal("component.b"), true).outcome,
             core::ActionOutcome::kSucceeded);
   ASSERT_TRUE(SpinUntil([&] { return messages.size() == 2U; }));
   EXPECT_EQ(
@@ -462,7 +485,7 @@ TEST_F(RosBooleanOutputProviderTest,
       (GpioValues{{"group.a", {{"one", 0.0}}}, {"group.b", {{"two", 1.0}}}}));
   // A disabled member's value is left out of the next whole-topic message.
   ASSERT_TRUE(provider->Pause(occurrence("a"), 3U, owner("a")).ok());
-  EXPECT_EQ(other->WriteOutput(signal("component.b"), false, {}).outcome,
+  EXPECT_EQ(WriteOutput(*other, signal("component.b"), false).outcome,
             core::ActionOutcome::kSucceeded);
   ASSERT_TRUE(SpinUntil([&] { return messages.size() == 3U; }));
   EXPECT_EQ(gpio_values(messages.back()),
@@ -507,10 +530,10 @@ TEST_F(RosBooleanOutputProviderTest, ConcurrentGpioWritesPreservePublishedAggreg
   ASSERT_TRUE(provider->Resume(occurrence("a"), 2U, owner("a")).ok());
   ASSERT_TRUE(other->Resume(occurrence("b"), 2U, owner("b")).ok());
   auto first = std::async(std::launch::async, [&] {
-    return provider->WriteOutput(signal("component.a"), true, {}).outcome;
+    return WriteOutput(*provider, signal("component.a"), true).outcome;
   });
   auto second = std::async(std::launch::async, [&] {
-    return other->WriteOutput(signal("component.b"), true, {}).outcome;
+    return WriteOutput(*other, signal("component.b"), true).outcome;
   });
   EXPECT_EQ(first.get(), core::ActionOutcome::kSucceeded);
   EXPECT_EQ(second.get(), core::ActionOutcome::kSucceeded);
@@ -540,17 +563,17 @@ TEST_F(RosBooleanOutputProviderTest, GpioDisableAndWritesCompleteWithoutLockInve
   ASSERT_TRUE(provider->Resume(occurrence("a"), 2U, owner("a")).ok());
   auto writer = std::async(std::launch::async, [&] {
     for (int i = 0; i < 100; ++i)
-      (void)provider->WriteOutput(signal("component.a"), (i % 2) != 0, {});
+      (void)WriteOutput(*provider, signal("component.a"), (i % 2) != 0);
   });
   auto disabler = std::async(std::launch::async, [&] {
     return provider->Pause(occurrence("a"), 3U, owner("a")).ok();
   });
   EXPECT_TRUE(disabler.get());
   writer.get();
-  EXPECT_EQ(provider->WriteOutput(signal("component.a"), true, {}).outcome,
+  EXPECT_EQ(WriteOutput(*provider, signal("component.a"), true).outcome,
             core::ActionOutcome::kFailed);
   ASSERT_TRUE(provider->Resume(occurrence("a"), 4U, owner("a")).ok());
-  EXPECT_EQ(provider->WriteOutput(signal("component.a"), true, {}).outcome,
+  EXPECT_EQ(WriteOutput(*provider, signal("component.a"), true).outcome,
             core::ActionOutcome::kSucceeded);
 }
 
@@ -563,7 +586,7 @@ TEST_F(RosBooleanOutputProviderTest, ServiceDisableDoesNotWaitForAdmittedSend) {
   timing::release_io_service_send.store(false);
   timing::block_io_service_send.store(true);
   auto first = std::async(std::launch::async, [&] {
-    return provider->WriteOutput(signal("component.a"), true, {}).outcome;
+    return WriteOutput(*provider, signal("component.a"), true, false).outcome;
   });
   const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (!timing::io_service_admitted_entered.load() && std::chrono::steady_clock::now() < until)
@@ -575,7 +598,7 @@ TEST_F(RosBooleanOutputProviderTest, ServiceDisableDoesNotWaitForAdmittedSend) {
   const bool pause_ready = pause_future.wait_for(200ms) == std::future_status::ready;
   if (!pause_ready) timing::release_io_service_send.store(true);
   const auto pause = pause_future.get();
-  const auto refused = provider->WriteOutput(signal("component.a"), false, {});
+  const auto refused = WriteOutput(*provider, signal("component.a"), false);
   timing::release_io_service_send.store(true);
   timing::block_io_service_send.store(false);
   const bool finished = SpinUntil([&] { return first.wait_for(0s) == std::future_status::ready; });
@@ -587,45 +610,6 @@ TEST_F(RosBooleanOutputProviderTest, ServiceDisableDoesNotWaitForAdmittedSend) {
   EXPECT_TRUE(finished);
   EXPECT_EQ(outcome, core::ActionOutcome::kSucceeded);
   EXPECT_EQ(received, (std::vector<bool>{true}));
-}
-
-TEST_F(RosBooleanOutputProviderTest, ServiceLeafWaitPastDeadlineIsKnownUnsent) {
-  namespace timing = ros2_control_execution::detail;
-  Build();
-  ASSERT_TRUE(provider->Resume(occurrence("a"), 2U, owner("a")).ok());
-  timing::io_service_admitted_entered.store(false);
-  timing::release_io_service_send.store(false);
-  timing::block_io_service_send.store(true);
-  auto first = std::async(std::launch::async, [&] {
-    return provider->WriteOutput(signal("component.a"), true, {});
-  });
-  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while (!timing::io_service_admitted_entered.load() && std::chrono::steady_clock::now() < until)
-    std::this_thread::yield();
-  const bool entered = timing::io_service_admitted_entered.load();
-  timing::io_service_waiting.store(false);
-  auto second = std::async(std::launch::async, [&] {
-    return provider->WriteOutput(signal("component.a"), false, {});
-  });
-  const auto waiting_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while (!timing::io_service_waiting.load() && std::chrono::steady_clock::now() < waiting_until)
-    std::this_thread::yield();
-  const bool waiting = timing::io_service_waiting.load();
-  std::this_thread::sleep_for(600ms); // authored acknowledgment bound is 500 ms
-  timing::release_io_service_send.store(true);
-  timing::block_io_service_send.store(false);
-  (void)SpinUntil([&] { return first.wait_for(0s) == std::future_status::ready &&
-                              second.wait_for(0s) == std::future_status::ready &&
-                              received.size() == 1U; });
-  const auto first_result = first.get();
-  const auto second_result = second.get();
-  EXPECT_TRUE(entered);
-  EXPECT_TRUE(waiting);
-  EXPECT_EQ(second_result.outcome, core::ActionOutcome::kFailed);
-  ASSERT_TRUE(second_result.error.has_value());
-  EXPECT_EQ(second_result.error->code, "io_output_not_submitted");
-  EXPECT_EQ(received.size(), 1U);
-  (void)first_result; // its deliberately delayed response may be unknown
 }
 
 TEST_F(RosBooleanOutputProviderTest, GpioLeafTimingConcurrentWriters) {
@@ -681,7 +665,7 @@ TEST_F(RosBooleanOutputProviderTest, GpioLeafTimingConcurrentWriters) {
         watchdog.iteration[which] = i;
         watchdog.deadline[which] = Watchdog::Now() + 3'000'000'000LL;
       }
-      if (p.WriteOutput(id, (i % 2) != 0, {}).outcome != core::ActionOutcome::kSucceeded) {
+      if (WriteOutput(p, id, (i % 2) != 0).outcome != core::ActionOutcome::kSucceeded) {
         std::lock_guard lock(watchdog.mutex);
         watchdog.deadline[which] = 0;
         return false;
@@ -740,7 +724,7 @@ TEST_F(RosBooleanOutputProviderTest, GpioRecoveryCopiesInflightAndFencesQueuedWr
   timing::release_gpio_publish.store(false);
   timing::block_gpio_publish.store(true);
   auto first = std::async(std::launch::async, [&] {
-    return provider->WriteOutput(signal("component.a"), true, {}).outcome;
+    return WriteOutput(*provider, signal("component.a"), true).outcome;
   });
   const auto wait = [](auto &flag) {
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -754,7 +738,7 @@ TEST_F(RosBooleanOutputProviderTest, GpioRecoveryCopiesInflightAndFencesQueuedWr
   });
   const bool closed = wait(timing::gpio_recovery_closed);
   auto queued = std::async(std::launch::async, [&] {
-    return other->WriteOutput(signal("component.b"), true, {}).outcome;
+    return WriteOutput(*other, signal("component.b"), true).outcome;
   });
   timing::release_gpio_publish.store(true);
   timing::block_gpio_publish.store(false);
@@ -774,7 +758,7 @@ TEST_F(RosBooleanOutputProviderTest, GpioRecoveryCopiesInflightAndFencesQueuedWr
   provider->CommitTransportRecovery(*stage_a.value());
   other->CommitTransportRecovery(*stage_b.value());
   replacement->start();
-  EXPECT_EQ(other->WriteOutput(signal("component.b"), false, {}).outcome,
+  EXPECT_EQ(WriteOutput(*other, signal("component.b"), false).outcome,
             core::ActionOutcome::kSucceeded);
   const GpioValues final_values{{"group.a", {{"one", 1.0}}}, {"group.b", {{"two", 0.0}}}};
   ASSERT_TRUE(SpinUntil([&] {
@@ -821,12 +805,12 @@ TEST_F(RosBooleanOutputProviderTest, OwnedGpioPinSurvivesForeignDropAndCrossNode
   ASSERT_TRUE(SpinUntil([&] { return subscriber->get_publisher_count() == 1U; }));
   auto drop = std::async(std::launch::async, [&] { first_provider.reset(); });
   drop.get();
-  EXPECT_EQ(second_provider->WriteOutput(signal("component.b"), true, {}).outcome,
+  EXPECT_EQ(WriteOutput(*second_provider, signal("component.b"), true).outcome,
             core::ActionOutcome::kSucceeded);
   ASSERT_TRUE(SpinUntil([&] { return messages.size() == 1U; }));
   EXPECT_EQ(gpio_values(messages.back()), (GpioValues{{"group.b", {{"two", 1.0}}}}));
   transport->quiesce();
-  EXPECT_EQ(second_provider->WriteOutput(signal("component.b"), false, {}).outcome,
+  EXPECT_EQ(WriteOutput(*second_provider, signal("component.b"), false).outcome,
             core::ActionOutcome::kSucceeded);
   ASSERT_TRUE(SpinUntil([&] { return messages.size() == 2U; }));
   EXPECT_EQ(gpio_values(messages.back()), (GpioValues{{"group.b", {{"two", 0.0}}}}));
@@ -855,6 +839,139 @@ TEST_F(RosBooleanOutputProviderTest, AddressMustBeAbsoluteAndUnremapped) {
   EXPECT_EQ(rejected.error().code, "ros_output_service_remapped");
   remapped->quiesce();
   remap_context->shutdown("remapping checked");
+}
+
+TEST_F(RosBooleanOutputProviderTest, GpioStateLinkReadsTheOutputsBack) {
+  // OD-495 (7): a GPIO output linked to its state interface: the command
+  // topic's state subscription hands each message to its listeners.
+  using Message = control_msgs::msg::DynamicInterfaceGroupValues;
+  auto linked = gpio_channel("a", "group.a", "one");
+  std::get<RosGpioOutputAddress>(linked.address).state =
+      RosGpioStateAddress{"/test/gpio_states", "group.a", "one_state", 100.0};
+  auto made = CreateFixtureOutput(node, linked);
+  ASSERT_TRUE(made.ok()) << made.error().code;
+  provider = std::move(made.value());
+  // Another state topic on the same command topic is refused.
+  auto other = gpio_channel("b", "group.b", "two");
+  std::get<RosGpioOutputAddress>(other.address).state =
+      RosGpioStateAddress{"/test/other_states", "group.b", "two_state", 100.0};
+  EXPECT_FALSE(CreateFixtureOutput(node, other, provider->gpio_topic()).ok());
+  std::atomic<std::uint64_t> values{99U};
+  std::atomic<std::uint64_t> present{99U};
+  const auto id = RosBooleanOutputProvider::AddGpioStateListener(
+      provider->gpio_topic(), {{"group.a", "one_state"}, {"group.a", "missing"}},
+      [&](const std::uint64_t v, const std::uint64_t p) {
+        values = v;
+        present = p;
+      });
+  auto publisher = server_node->create_publisher<Message>("/test/gpio_states",
+                                                          rclcpp::SystemDefaultsQoS());
+  Message state;
+  state.interface_groups = {"group.a"};
+  control_msgs::msg::InterfaceValue group;
+  group.interface_names = {"one_state"};
+  group.values = {1.0};
+  state.interface_values.push_back(group);
+  ASSERT_TRUE(SpinUntil([&] {
+    publisher->publish(state);
+    return present.load() != 99U;
+  }));
+  EXPECT_EQ(values.load(), 1U);
+  EXPECT_EQ(present.load(), 1U);
+  RosBooleanOutputProvider::RemoveGpioStateListener(provider->gpio_topic(), id);
+}
+
+TEST_F(RosBooleanOutputProviderTest, GpioReadBackDeviceHandsItsReadBackToTheHost) {
+  // OD-497 (32) B7, B8: each complete state message's updates go to the
+  // host's I/O sink (an outside change as `outside`, which drives
+  // `<output>.changed_outside`), and each arrival keeps the component's
+  // `gpio_state` stream live; without messages it goes stale (a fault
+  // stream: the component's `fault_stream_stale`).
+  auto linked = gpio_channel("a", "group.a", "one");
+  std::get<RosGpioOutputAddress>(linked.address).state =
+      RosGpioStateAddress{"/test/gpio_states", "group.a", "one_state", 100.0};
+  auto made = CreateFixtureOutput(node, linked);
+  ASSERT_TRUE(made.ok()) << made.error().code;
+  const std::shared_ptr<RosBooleanOutputProvider> output(std::move(made.value()));
+  auto clock = std::make_shared<core::FakeClock>();
+  clock->set(1'000'000'000);
+  core::ManualScheduler scheduler;
+  core::ComponentStreamHealth health(clock, scheduler);
+  const auto caps = ros_gpio_read_back_capabilities(100.0);
+  auto stream = health.Declare(core::ControllableComponentId("component.a"),
+                               {"gpio_state", caps.stale_after_ns,
+                                core::StreamSeverityDTO::kFault,
+                                core::StreamTimestampSourceDTO::kArrival});
+  ASSERT_TRUE(stream.ok());
+  std::mutex mutex;
+  std::vector<core::IoSignalUpdateDTO> seen;
+  RosGpioReadBackHost host{
+      [&](const std::string &component, const std::vector<core::IoSignalUpdateDTO> &updates,
+          std::int64_t) {
+        EXPECT_EQ(component, "component.a");
+        const std::lock_guard lock(mutex);
+        seen = updates;
+      },
+      std::move(stream.value())};
+  auto device_scheduler = std::make_shared<core::ManualScheduler>();
+  auto device = RosBooleanIoDevice::Create(
+      "component.a", {{signal("component.a"), output}}, caps, {}, *clock, device_scheduler,
+      {}, std::move(host));
+  const auto last = [&] {
+    const std::lock_guard lock(mutex);
+    EXPECT_EQ(seen.size(), 1U);
+    return seen.at(0);
+  };
+  // The state topic's callback hands each message to the device tick
+  // (OD-498 (h)); the tick applies it.
+  const auto on_state = [&](const std::uint64_t values, const std::uint64_t present) {
+    device->OnState(values, present);
+    device_scheduler->advance_to(clock->now(), core::SchedulerPriority::ControllerCommand);
+  };
+  on_state(1U, 1U);
+  EXPECT_EQ(last().signal_id, signal("component.a"));
+  EXPECT_EQ(last().value, true);
+  EXPECT_EQ(last().source, core::IoSignalSampleSource::kDevice);
+  health.Evaluate();
+  auto streams = health.Read(core::ControllableComponentId("component.a"));
+  ASSERT_EQ(streams.size(), 1U);
+  EXPECT_EQ(streams[0].state, core::StreamLivenessStateDTO::kLive);
+  // A message without every linked interface is no sample: nothing reaches
+  // the host.
+  {
+    const std::lock_guard lock(mutex);
+    seen.clear();
+  }
+  on_state(0U, 0U);
+  {
+    const std::lock_guard lock(mutex);
+    EXPECT_TRUE(seen.empty());
+  }
+  // Changed with no write of ours: an outside change.
+  clock->advance(10'000'000);
+  on_state(0U, 1U);
+  EXPECT_EQ(last().value, false);
+  EXPECT_EQ(last().source, core::IoSignalSampleSource::kOutside);
+  // No messages for the stale bound: the fault stream is stale.
+  clock->advance(caps.stale_after_ns + 1);
+  health.Evaluate();
+  streams = health.Read(core::ControllableComponentId("component.a"));
+  ASSERT_EQ(streams.size(), 1U);
+  EXPECT_EQ(streams[0].state, core::StreamLivenessStateDTO::kStale);
+  EXPECT_EQ(streams[0].severity, core::StreamSeverityDTO::kFault);
+  // Only a read-back device hands a read-back to the host.
+  RosGpioReadBackHost misplaced{[](const std::string &,
+                                   const std::vector<core::IoSignalUpdateDTO> &,
+                                   std::int64_t) {},
+                                {}};
+  EXPECT_THROW(static_cast<void>(RosBooleanIoDevice::Create(
+                   "component.a", {{signal("component.a"), output}},
+                   ros_gpio_io_capabilities(), {}, *clock, device_scheduler, {},
+                   std::move(misplaced))),
+               manyforge::core::ProblemError);
+  device->Shutdown();
+  output->Shutdown();
+  health.DetachScheduler();
 }
 
 } // namespace
@@ -912,7 +1029,7 @@ TEST_F(RosBooleanOutputProviderTest,
   provider->CommitTransportRecovery(*staged.value());
   EXPECT_FALSE(provider->MatchesTransportRecovery(*snapshot));
   EXPECT_EQ(provider->ReadAliasState().aliases.size(), aliases.aliases.size());
-  EXPECT_EQ(provider->WriteOutput(signal("component.a"), true, {}).outcome,
+  EXPECT_EQ(WriteOutput(*provider, signal("component.a"), true).outcome,
             core::ActionOutcome::kFailed);
   EXPECT_TRUE(received.empty());
   ASSERT_TRUE(provider->Resume(occurrence("a"), 4U, owner("a")).ok());
@@ -945,7 +1062,7 @@ TEST_F(RosBooleanOutputProviderTest,
       SpinUntil([&] { return subscriber->get_publisher_count() >= 1U; }));
   ASSERT_TRUE(provider->Resume(occurrence("a"), 2U, owner("a")).ok());
   ASSERT_TRUE(other->Resume(occurrence("b"), 2U, owner("b")).ok());
-  ASSERT_EQ(provider->WriteOutput(signal("component.a"), true, {}).outcome,
+  ASSERT_EQ(WriteOutput(*provider, signal("component.a"), true).outcome,
             core::ActionOutcome::kSucceeded);
   ASSERT_TRUE(SpinUntil([&] { return messages.size() == 1U; }));
   ASSERT_TRUE(provider->Pause(occurrence("a"), 3U, owner("a")).ok());
@@ -977,7 +1094,7 @@ TEST_F(RosBooleanOutputProviderTest,
   replacement->start();
   ASSERT_TRUE(
       SpinUntil([&] { return subscriber->get_publisher_count() >= 2U; }));
-  ASSERT_EQ(other->WriteOutput(signal("component.b"), false, {}).outcome,
+  ASSERT_EQ(WriteOutput(*other, signal("component.b"), false).outcome,
             core::ActionOutcome::kSucceeded);
   ASSERT_TRUE(SpinUntil([&] { return messages.size() == 2U; }));
   EXPECT_EQ(

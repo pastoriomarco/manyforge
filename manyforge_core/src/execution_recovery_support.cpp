@@ -45,86 +45,6 @@ std::optional<ObservedStateEvidenceDTO> capture_observed_state_evidence(
   return sample;
 }
 
-void apply_observed_state_to_stop_certificate(const ObservedRobotStatePublication* publication,
-                                              std::int64_t observed_at_ns,
-                                              double at_rest_velocity_threshold_rad_s,
-                                              KernelStopCertificateDTO& certificate) {
-  certificate.observed_state_sequence = 0;
-  certificate.observed_state_source_id.clear();
-  certificate.observed_state_source_timestamp_ns = 0;
-  certificate.observed_state_received_timestamp_ns = 0;
-  certificate.observed_state_fresh = false;
-  certificate.observed_state_at_rest = false;
-  certificate.at_rest_evidence = AtRestEvidence::kUnavailable;
-  if (publication == nullptr) {
-    return;
-  }
-  auto view = publication->acquire(observed_at_ns);
-  if (!view) {
-    return;
-  }
-  certificate.observed_state_sequence = view.sequence();
-  certificate.observed_state_source_id = std::string(view.source_id());
-  certificate.observed_state_source_timestamp_ns = view.source_timestamp_ns();
-  certificate.observed_state_received_timestamp_ns = view.received_timestamp_ns();
-  const auto budget_ns = view.freshness_budget_ns();
-  certificate.observed_state_fresh =
-      view.complete() && observed_at_ns >= view.received_timestamp_ns() &&
-      (budget_ns == 0 || observed_at_ns - view.received_timestamp_ns() < budget_ns);
-  certificate.observed_state_at_rest =
-      certificate.observed_state_fresh && view.velocities_complete();
-  if (certificate.observed_state_at_rest) {
-    for (const double velocity : view.velocities_rad_s()) {
-      if (!std::isfinite(velocity) || std::abs(velocity) > at_rest_velocity_threshold_rad_s) {
-        certificate.observed_state_at_rest = false;
-        break;
-      }
-    }
-  }
-  if (certificate.observed_state_at_rest) {
-    certificate.at_rest_evidence =
-        view.authority_profile() == ObservedRobotStateAuthorityProfile::kMeasured
-            ? AtRestEvidence::kMeasuredVelocity
-            : AtRestEvidence::kQualifiedCommandedState;
-  }
-}
-
-const char* stop_owner_kind_name(StopOwnerKind kind) {
-  switch (kind) {
-    case StopOwnerKind::kFaultPreemptWorker:
-      return "fault_preempt_worker";
-    case StopOwnerKind::kOperatorStopWorker:
-      return "operator_stop_worker";
-    case StopOwnerKind::kMotionTripStop:
-      return "motion_trip_stop";
-  }
-  return "unknown";
-}
-
-const char* stop_certificate_outcome_name(StopCertificateOutcome outcome) {
-  switch (outcome) {
-    case StopCertificateOutcome::kSucceeded:
-      return "succeeded";
-    case StopCertificateOutcome::kPartial:
-      return "partial";
-    case StopCertificateOutcome::kBackendPreemptFailed:
-      return "backend_preempt_failed";
-  }
-  return "unknown";
-}
-
-const char* at_rest_evidence_name(AtRestEvidence evidence) {
-  switch (evidence) {
-    case AtRestEvidence::kUnavailable:
-      return "unavailable";
-    case AtRestEvidence::kQualifiedCommandedState:
-      return "qualified_commanded_state";
-    case AtRestEvidence::kMeasuredVelocity:
-      return "measured_velocity";
-  }
-  return "unknown";
-}
-
 const char* recovery_class_name(RecoveryClass recovery_class) {
   switch (recovery_class) {
     case RecoveryClass::kNone:
@@ -217,8 +137,6 @@ const char* motion_retry_ineligibility_reason_name(MotionRetryIneligibilityReaso
       return "effect_observed";
     case MotionRetryIneligibilityReason::kValidationNotConclusiveCollision:
       return "validation_not_conclusive_collision";
-    case MotionRetryIneligibilityReason::kStopOwnerActive:
-      return reason_codes::kRecoveryStopOwnerActive;
     case MotionRetryIneligibilityReason::kStrongerAuthorityActive:
       return reason_codes::kRecoveryStrongerAuthorityActive;
     case MotionRetryIneligibilityReason::kLatchPresent:
@@ -302,23 +220,6 @@ std::optional<KernelStopCertificateDTO> RecoveryCertificateStore::find_authorita
     return std::nullopt;
   }
   return current;
-}
-
-std::uint64_t StopOwnerIdentityTracker::begin(std::uint64_t execution_id) {
-  selected_generation_ = ++generation_counter_;
-  selected_execution_id_ = execution_id;
-  return selected_generation_;
-}
-
-std::uint64_t StopOwnerIdentityTracker::ensure(std::uint64_t execution_id) {
-  if (selected_generation_ != 0 && selected_execution_id_ == execution_id) {
-    return selected_generation_;
-  }
-  return begin(execution_id);
-}
-
-std::uint64_t StopOwnerIdentityTracker::generation_for_execution(std::uint64_t execution_id) const {
-  return selected_execution_id_ == execution_id ? selected_generation_ : 0;
 }
 
 bool ObservedReadinessTracker::sample_safe(const ObservedStateEvidenceDTO& sample,
@@ -431,9 +332,6 @@ void finish_assessment(KernelRecoveryAssessmentDTO& assessment, std::uint64_t pr
 
 MotionRetryEligibilityDTO planning_retry_eligibility(const RecoveryAuthorityCapture& capture) {
   MotionRetryEligibilityDTO retry;
-  const bool any_stop_owner_active =
-      capture.fault_preempt_stop_active || capture.fault_preempt_worker_active ||
-      capture.operator_stop_active || capture.motion_trip_stop_active;
   if (capture.execution_state == ExecutionState::kFailed) {
     switch (capture.failed_execution_effect) {
       case ParticipantEffectKnowledge::kNoEffect:
@@ -462,8 +360,6 @@ MotionRetryEligibilityDTO planning_retry_eligibility(const RecoveryAuthorityCapt
     } else if (capture.failed_validation_code == kErrorValidationCollision &&
                !capture.failed_validation_conclusive_collision) {
       retry.reason = MotionRetryIneligibilityReason::kValidationNotConclusiveCollision;
-    } else if (any_stop_owner_active) {
-      retry.reason = MotionRetryIneligibilityReason::kStopOwnerActive;
     } else if (capture.stronger_authority_active) {
       retry.reason = MotionRetryIneligibilityReason::kStrongerAuthorityActive;
     } else if (capture.failed_validation_retryable) {
@@ -513,11 +409,6 @@ KernelRecoveryAssessmentDTO build_recovery_assessment(const RecoveryAuthorityCap
     assessment.stop_event_id = addressed->stop_event_id.value();
   }
 
-  const bool any_stop_owner_active =
-      capture.fault_preempt_stop_active || capture.fault_preempt_worker_active ||
-      capture.operator_stop_active || capture.motion_trip_stop_active;
-  assessment.stop_owner_active = any_stop_owner_active;
-
   const auto add_reset_action = [&]() {
     assessment.allowed_actions.push_back(RecoveryAction::kResetCycle);
   };
@@ -560,11 +451,9 @@ KernelRecoveryAssessmentDTO build_recovery_assessment(const RecoveryAuthorityCap
       assessment.recovery_class =
           retryable ? RecoveryClass::kFailedValidation : RecoveryClass::kUnknownFault;
       add_reset_action();
-      if (retryable && (any_stop_owner_active || capture.stronger_authority_active)) {
+      if (retryable && capture.stronger_authority_active) {
         assessment.status = RecoveryAssessmentStatus::kWaiting;
-        assessment.reason_code = any_stop_owner_active
-                                     ? reason_codes::kRecoveryStopOwnerActive
-                                     : reason_codes::kRecoveryStrongerAuthorityActive;
+        assessment.reason_code = reason_codes::kRecoveryStrongerAuthorityActive;
         break;
       }
       if (terminal_cleanup_pending) {
@@ -586,17 +475,16 @@ KernelRecoveryAssessmentDTO build_recovery_assessment(const RecoveryAuthorityCap
     case ExecutionState::kStopped: {
       assessment.recovery_class = RecoveryClass::kOrdinaryOperatorStop;
       add_reset_action();
-      if (any_stop_owner_active || capture.stronger_authority_active) {
+      if (capture.stronger_authority_active) {
         assessment.status = RecoveryAssessmentStatus::kWaiting;
-        assessment.reason_code = any_stop_owner_active
-                                     ? reason_codes::kRecoveryStopOwnerActive
-                                     : reason_codes::kRecoveryStrongerAuthorityActive;
+        assessment.reason_code = reason_codes::kRecoveryStrongerAuthorityActive;
         break;
       }
       // Settled only by the addressed Stop event that contained this
-      // execution (`addressed_contained` above).
+      // execution (`addressed_contained` above). Without that certificate no
+      // event will settle it: Reset is required (OD-570 (3)).
       if (!addressed_contained) {
-        assessment.status = RecoveryAssessmentStatus::kWaiting;
+        assessment.status = RecoveryAssessmentStatus::kResetRequired;
         assessment.reason_code = reason_codes::kRecoveryStopNotCertified;
         break;
       }
@@ -637,7 +525,7 @@ KernelRecoveryAssessmentDTO build_recovery_assessment(const RecoveryAuthorityCap
   assessment.eligible_close = (terminal || rebuilt_unknown) && capture.execution_id != 0U &&
       capture.terminal_cleanup_complete &&
       (capture.terminal_effect != ParticipantEffectKnowledge::kEffectUncertain || rebuilt_unknown) &&
-      !any_stop_owner_active && !capture.stronger_authority_active;
+      !capture.stronger_authority_active;
   if (capture.execution_state == ExecutionState::kFailed && addressed_contained &&
       !assessment.retry_admissible && assessment.eligible_close) {
     assessment.status = RecoveryAssessmentStatus::kActionRequired;
@@ -761,10 +649,6 @@ RecoveryAdmissionDecision evaluate_recovery_admission(
     decision.rejection_reason = reason_codes::kRecoveryActionNotAllowed;
     return decision;
   }
-  if (assessment.stop_owner_active) {
-    decision.rejection_reason = reason_codes::kRecoveryStopOwnerActive;
-    return decision;
-  }
   if (assessment.stronger_authority_active) {
     decision.rejection_reason = reason_codes::kRecoveryStrongerAuthorityActive;
     return decision;
@@ -777,46 +661,68 @@ RecoveryAdmissionDecision evaluate_recovery_admission(
   return decision;
 }
 
+namespace {
+
+/// The member enum value named `name` (the generated enums carry the wire
+/// names of the core enums and of ErrorReason); none when it names none.
+template <typename Enum, std::size_t Count>
+[[nodiscard]] std::optional<Enum> member_by_name(const Enum (&values)[Count],
+                                                 const char* (*name_of)(Enum),
+                                                 const std::string_view name) {
+  for (const auto value : values) {
+    if (name == name_of(value)) return value;
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
 ErrorDTO recovery_action_rejection_error(const KernelRecoveryActionRequestDTO& request,
                                          const KernelRecoveryAssessmentDTO& assessment,
                                          std::string_view rejection_reason) {
-  ErrorDTO error;
-  error.code = kErrorRecoveryActionRejected;
-  error.message = "Recovery action rejected";
-  error.details = {
-      {"reason",
-       rejection_reason.empty() ? "recovery_action_rejected" : std::string(rejection_reason)},
-      {"request_key", RequestKeyText(request.request_key)},
-      {"action", recovery_action_name(request.action)},
-      {"principal_id", request.principal_id},
-      {"expected_assessment_revision", std::to_string(request.expected_assessment_revision)},
-      {"current_assessment_revision", std::to_string(assessment.assessment_revision)},
-      {"assessment_status", recovery_assessment_status_name(assessment.status)},
-      {"assessment_reason", assessment.reason_code},
-      {"recovery_class", recovery_class_name(assessment.recovery_class)},
-      {"execution_state", to_string(assessment.execution_state)},
-  };
-  if (assessment.stop_event_id != 0U) {
-    error.details["stop_event_id"] = std::to_string(assessment.stop_event_id);
-  }
-  error.details["execution_id"] = std::to_string(assessment.execution_id);
+  using Arm = link::ErrorDetailsRecoveryT;
+  Arm details;
+  details.request_key = RequestKeyText(request.request_key);
+  details.action = recovery_action_name(request.action);
+  details.principal_id = request.principal_id;
+  details.expected_assessment_revision = request.expected_assessment_revision;
+  details.current_assessment_revision = assessment.assessment_revision;
+  details.assessment_status = member_by_name(
+      link::EnumValuesErrorDetailsRecoveryAssessmentStatus(),
+      link::EnumNameErrorDetailsRecoveryAssessmentStatus,
+      recovery_assessment_status_name(assessment.status));
+  details.assessment_reason = member_by_name(link::EnumValuesErrorReason(),
+                                             link::EnumNameErrorReason, assessment.reason_code);
+  details.recovery_class = member_by_name(
+      link::EnumValuesErrorDetailsRecoveryRecoveryClass(),
+      link::EnumNameErrorDetailsRecoveryRecoveryClass,
+      recovery_class_name(assessment.recovery_class));
+  details.execution_state = to_string(assessment.execution_state);
+  if (assessment.stop_event_id != 0U) details.stop_event_id = assessment.stop_event_id;
+  details.execution_id = assessment.execution_id;
   if (assessment.recovery_class == RecoveryClass::kRuntimeCollision) {
-    error.details["preemption_result"] =
-        interrupt_preemption_result_name(assessment.preemption_result);
-    error.details["required_preemption_result"] = "succeeded";
-    error.details["stop_owner_active"] = assessment.stop_owner_active ? "true" : "false";
+    details.preemption_result = member_by_name(
+        link::EnumValuesErrorDetailsRecoveryPreemptionResult(),
+        link::EnumNameErrorDetailsRecoveryPreemptionResult,
+        interrupt_preemption_result_name(assessment.preemption_result));
+    details.required_preemption_result =
+        link::ErrorDetailsRecoveryRequiredPreemptionResult::succeeded;
   }
   // `retryable`: true when the same action can become
   // admissible without a reset (waiting states); false for identity/stale
   // mismatches, which need a freshly bound request instead.
   const std::string_view reason = rejection_reason;
-  const bool retryable = reason == reason_codes::kRecoveryStopNotCertified ||
-                         reason == reason_codes::kRecoveryStopOwnerActive ||
-                         reason == reason_codes::kRecoveryObservedStateUnavailable ||
-                         reason == reason_codes::kRecoveryObservedStateStale ||
-                         reason == reason_codes::kRecoveryObservedStateNotAtRest ||
-                         reason == reason_codes::kRecoveryObservedStateAuthorityNotMeasured;
-  error.details["retryable"] = retryable ? "true" : "false";
+  details.retryable = reason == reason_codes::kRecoveryObservedStateUnavailable ||
+                      reason == reason_codes::kRecoveryObservedStateStale ||
+                      reason == reason_codes::kRecoveryObservedStateNotAtRest ||
+                      reason == reason_codes::kRecoveryObservedStateAuthorityNotMeasured;
+  auto error = MakeError(kErrorRecoveryActionRejected, std::move(details));
+  // The rejection reason is one of the recovery reason tokens; an empty one
+  // leaves the reason absent.
+  if (const auto typed = member_by_name(link::EnumValuesErrorReason(), link::EnumNameErrorReason,
+                                        rejection_reason)) {
+    error.reason = *typed;
+  }
   return error;
 }
 

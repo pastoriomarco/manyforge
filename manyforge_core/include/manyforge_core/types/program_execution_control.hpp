@@ -127,6 +127,9 @@ struct ProgramExecutionScopeStateDTO final {
   // Sparse, node-index ordered; omitted nodes are running. Display states,
   // stopping and faulted derived (§4.2).
   std::vector<ProgramNodeHoldDTO> held_nodes;
+  /// Node-index ordered: the stopping nodes no Stop holds, whose move is only
+  /// ending normally (on its own signal, or giving way to another motion).
+  std::vector<std::uint32_t> ending_nodes{};
   std::optional<ProgramSelectionReleaseBlockReasonDTO> selection_release_block_reason{};
   /// A global rule's `hold` trip held the run (stopped_by: rule).
   std::optional<std::string> stopped_by_rule_id{};

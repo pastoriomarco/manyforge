@@ -33,6 +33,7 @@ from prepare_activation_tool import (  # noqa: E402
     _require_launched_stop_decelerations,
     _run,
     _scenario_request,
+    load_scenario_deployment,
 )
 
 
@@ -55,7 +56,7 @@ def main() -> int:
     packages = args.output / "packages"
     packages.mkdir()
     for scenario in scenarios:
-        deployment = load_strict_json_yaml(scenario / "deployment.yaml")
+        deployment = load_scenario_deployment(scenario)
         rules = deployment.get("policies", {}).get("interrupt_rules", [])
         if any(isinstance(rule["scope"], dict) for rule in rules):
             _, _, request = _scenario_request(args.workspace, str(scenario))

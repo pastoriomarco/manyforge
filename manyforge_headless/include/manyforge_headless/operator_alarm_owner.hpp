@@ -9,16 +9,18 @@
 #include <mutex>
 #include <optional>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <manyforge_content_identity/canonical_value.hpp>
 
 #include <manyforge_core/time/host_boot_identity.hpp>
+#include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_headless/operator_alarm_catalog.hpp>
+#include <manyforge_headless/source_contract.hpp>
 
 namespace manyforge::headless {
 
@@ -35,21 +37,30 @@ inline constexpr std::string_view kOperatorAlarmMetricsApiVersion =
 /// moves and a Reset's move back, which other interlocks leave available.
 inline constexpr std::string_view kDiskCannotKeepRecordsAlarm =
     "manyforge.runtime.disk_cannot_keep_records";
+/// OD-529: the Manager's command listener met a full descriptor table, a
+/// defect; raised once from the Manager section's `fault`.
+inline constexpr std::string_view kManagerDescriptorsExhaustedAlarm =
+    "manyforge.runtime.manager_descriptors_exhausted";
+/// The Program engine is silent: raised by the Manager section's `fault`,
+/// returned when the fault ends (a Reset).
+inline constexpr std::string_view kProgramEngineSilentAlarm =
+    "manyforge.runtime.program_engine_silent";
+/// A component's e-stop (`ComponentState.stop`), one per component.
+inline constexpr std::string_view kComponentEstopAlarm = "manyforge.runtime.component_estop";
+/// An enabled component went offline unasked and without a fault.
+inline constexpr std::string_view kComponentOfflineAlarm = "manyforge.runtime.component_offline";
 inline constexpr std::size_t kDefaultAlarmConditionCapacity = 8192U;
 inline constexpr std::size_t kDefaultTerminalAlarmRetention = 4096U;
 inline constexpr std::size_t kMaximumLiveAlarmCapacity = 256U;
-inline constexpr std::size_t kDefaultLiveAlarmCapacity =
-    kMaximumLiveAlarmCapacity;
 inline constexpr std::size_t kMaximumAlarmSubjectResources = 16U;
-inline constexpr std::size_t kMaximumAlarmResourceRegistry = 4096U;
 inline constexpr std::size_t kMaximumAlarmSnapshotPage = 128U;
 inline constexpr std::size_t kMaximumAlarmBulkMembers =
     kMaximumLiveAlarmCapacity;
 
 class OperatorAlarmError : public manyforge::core::TypedError {
 public:
-  OperatorAlarmError(std::string code, std::string message);
-  [[nodiscard]] const std::string &code() const noexcept;
+  explicit OperatorAlarmError(manyforge::core::ErrorDTO error)
+      : manyforge::core::TypedError(std::move(error)) {}
 };
 
 enum class AlarmConditionQuality {
@@ -92,7 +103,8 @@ struct AlarmConditionUpdate final {
   std::string source_epoch;
   std::uint64_t source_sequence;
   std::int64_t observed_at_ns;
-  std::string observed_at_wall;
+  /// UTC nanoseconds since the epoch.
+  std::int64_t observed_at_utc_ns;
   AlarmConditionQuality quality;
   manyforge::content_identity::CanonicalValue display_args;
   manyforge::content_identity::CanonicalValue details;
@@ -116,10 +128,13 @@ struct AlarmCallerAttribution final {
   /// The request key Headless formed at its edge: exactly 32 lowercase hex.
   std::string request_key;
   std::string source_label;
-  std::string transport_kind;
-  std::string adapter_id;
+  /// ros, http, internal, ws or mcp.
+  std::string transport;
   std::string assurance;
-  std::optional<std::string> trusted_principal_id;
+  std::optional<std::string> principal_id;
+  /// The client's address as text; absent when unknown.
+  std::optional<std::string> client_address;
+  std::optional<std::string> request_id;
 
   friend bool operator==(const AlarmCallerAttribution &,
                          const AlarmCallerAttribution &) = default;
@@ -151,15 +166,15 @@ struct OperatorAlarmRecord final {
   std::uint64_t occurrence_count;
   std::uint64_t record_revision;
   std::int64_t activated_at_ns;
-  std::string activated_at_wall;
+  std::int64_t activated_at_utc_ns;
   std::int64_t first_seen_at_ns;
-  std::string first_seen_at_wall;
+  std::int64_t first_seen_at_utc_ns;
   std::int64_t last_seen_at_ns;
-  std::string last_seen_at_wall;
+  std::int64_t last_seen_at_utc_ns;
   std::optional<std::int64_t> returned_at_ns;
-  std::optional<std::string> returned_at_wall;
+  std::optional<std::int64_t> returned_at_utc_ns;
   std::optional<std::int64_t> acknowledged_at_ns;
-  std::optional<std::string> acknowledged_at_wall;
+  std::optional<std::int64_t> acknowledged_at_utc_ns;
   std::optional<AlarmCallerAttribution> acknowledgement_attribution;
   std::optional<std::string> acknowledgement_reason;
   std::string source_id;
@@ -190,7 +205,8 @@ struct AlarmLifecycleFact final {
   /// This start's identity; History builds `clock_owner` from it.
   std::string application_start_id;
   std::int64_t occurred_at_ns;
-  std::string occurred_at_wall;
+  /// UTC nanoseconds since the epoch.
+  std::int64_t occurred_at_utc_ns;
   std::optional<std::string> source_id;
   std::optional<std::string> source_epoch;
   std::optional<std::uint64_t> source_sequence;
@@ -381,12 +397,13 @@ CanonicalAlarmConditionId(const OperatorAlarmCatalog &catalog,
     std::string_view activation_id, std::uint64_t expected_record_revision,
     const AlarmCallerAttribution &caller,
     const std::optional<std::string> &reason, std::int64_t acknowledged_at_ns,
-    std::string acknowledged_at_wall);
+    std::int64_t acknowledged_at_utc_ns);
 
 class AlarmLifecycleOwner final {
 public:
   using MonotonicClock = std::function<std::int64_t()>;
-  using WallClock = std::function<std::string()>;
+  /// UTC nanoseconds since the epoch.
+  using WallClock = std::function<std::int64_t()>;
 
   AlarmLifecycleOwner(
       OperatorAlarmCatalog catalog, std::string cell_id, std::string owner_id,
@@ -396,7 +413,7 @@ public:
                                                 "scene"},
       std::size_t terminal_retention = kDefaultTerminalAlarmRetention,
       std::size_t condition_capacity = kDefaultAlarmConditionCapacity,
-      std::size_t live_alarm_capacity = kDefaultLiveAlarmCapacity);
+      std::size_t live_alarm_capacity = kMaximumLiveAlarmCapacity);
 
   void RegisterSource(std::string domain, std::string source_id,
                       std::string adapter_id, std::string source_epoch,
@@ -432,6 +449,11 @@ public:
   /// Read one existing condition point under the owner lock; no new state is created.
   [[nodiscard]] std::optional<AlarmPointState>
   ConditionPoint(std::string_view definition_id, const AlarmSubject &subject) const;
+  /// The catalog `version` of `definition_id`, or nullopt when the catalog
+  /// has no such definition. The catalog is immutable after construction, so
+  /// this read takes no lock and allocates nothing.
+  [[nodiscard]] std::optional<std::uint64_t>
+  DefinitionVersion(std::string_view definition_id) const noexcept;
   [[nodiscard]] std::vector<OperatorAlarmRecord>
   TerminalRecords(std::optional<std::size_t> limit = std::nullopt) const;
   /// The latest published motion-attention projection. The owner rebuilds
@@ -466,7 +488,7 @@ private:
   };
 
   [[nodiscard]] std::int64_t MonotonicNow() const;
-  [[nodiscard]] std::string WallNow() const;
+  [[nodiscard]] std::int64_t WallNow() const;
   [[nodiscard]] bool ReconciledLocked() const;
   [[nodiscard]] std::vector<AlarmAcknowledgementMember>
   UnacknowledgedMembershipLocked(bool motion_only) const;

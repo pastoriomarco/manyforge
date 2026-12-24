@@ -77,7 +77,14 @@ class IoSignalSubsystem final : public IIoSignalService {
   /// acquisition arrives. It adds no thread/timer; Publish also checks expiry
   /// before overwriting prior knowledge. Evidence reads do not evaluate/consume.
   Result<void> EvaluateRules() override;
+  Result<void> ReserveRuleStates(std::span<const InterruptPolicyId> rules) override;
+  Result<void> UpdateRuleStates(std::span<IoRuleStateSlotDTO> states) override;
+  Result<void> UpdateIoAnomalies(std::span<const IoAnomalyRowDTO> rows) override;
   Result<std::optional<TimePoint>> NextRuleExpiry() const override;
+
+  Result<std::shared_ptr<IoConfirmBinding>> BindConfirm(
+      std::span<const IoConfirmItemDTO> items) override;
+  [[nodiscard]] std::size_t ReadConfirm(IoConfirmBinding& binding) noexcept override;
 
   Result<void> ClearOutsideChange(const IoSignalId& output) override;
   Result<void> ClearComponentOutsideChanges(const ControllableComponentId& component) override;

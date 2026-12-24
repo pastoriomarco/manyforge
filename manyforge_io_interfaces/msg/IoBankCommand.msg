@@ -1,12 +1,12 @@
 # Copyright 2026 Marco Pastorio
 # SPDX-License-Identifier: Apache-2.0
-# One command of output writes, ROS to device. The device applies it when seq
-# differs from its applied_seq: each value OFF or ON sets that output, KEEP
-# (or any other value) leaves it unchanged; then it reports seq as
-# applied_seq in IoBankState.
-uint8 OUTPUT_OFF=0
-uint8 OUTPUT_ON=1
-uint8 OUTPUT_KEEP=2
-uint32 seq
-# Index = signal index: OFF/ON for the outputs this command sets, KEEP for all others.
-uint8[64] values
+# One command of output writes, ManyForge to device (docs/authoring/IO_BANKS.md, "Topics and messages").
+# The device applies it only if seq is the one it expects (applied_seq + 1);
+# any other seq is rejected whole and counted in IoBankState.seq_errors. A seq
+# equal to applied_seq is the last command again and is ignored.
+# +1 per command; wraps 65535 -> 0.
+uint16 seq
+# Index = signal index.
+bool[64] value
+# true: set this output to value; false: leave it.
+bool[64] mask

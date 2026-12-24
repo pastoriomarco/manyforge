@@ -1,7 +1,6 @@
 #include <manyforge_roboplan/retained_ros2_control_statistics_monitor.hpp>
 
 #include <cmath>
-#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -10,9 +9,9 @@ namespace manyforge::roboplan_backend {
 RetainedControllerStatisticsMonitor::RetainedControllerStatisticsMonitor(
     RetainedControllerStatisticsConfig config,
     std::shared_ptr<core::IClock> clock,
-    Warning warning)
+    Late late)
     : config_(std::move(config)), clock_(std::move(clock)),
-      warning_(std::move(warning)),
+      late_(std::move(late)),
       min_name_(config_.controller_name + ".stats/periodicity/min"),
       sample_count_name_(config_.controller_name +
                          ".stats/periodicity/sample_count") {
@@ -30,7 +29,7 @@ RetainedControllerStatisticsMonitor::RetainedControllerStatisticsMonitor(
 void RetainedControllerStatisticsMonitor::Observe(
     const pal_statistics_msgs::msg::Statistics &message,
     const core::TimePoint receipt_ns) {
-  std::optional<std::string> warning;
+  std::optional<double> late;
   {
     std::lock_guard lock(mutex_);
     snapshot_.observed = true;
@@ -55,25 +54,14 @@ void RetainedControllerStatisticsMonitor::Observe(
         *snapshot_.since_activation_worst_period_s >
             snapshot_.warning_margin_period_s) {
       ++snapshot_.observed_updates_beyond_margin;
-      if (last_warned_period_s_ != snapshot_.since_activation_worst_period_s) {
-        last_warned_period_s_ = snapshot_.since_activation_worst_period_s;
-        std::ostringstream text;
-        text << "observed controller statistics: '" << config_.controller_name
-             << "' worst period since activation "
-             << *snapshot_.since_activation_worst_period_s
-             << " s exceeds the warning margin "
-             << snapshot_.warning_margin_period_s
-             << " s (two controller periods); observed statistics updates "
-             << snapshot_.observed_statistics_updates
-             << ", of them beyond the margin "
-             << snapshot_.observed_updates_beyond_margin
-             << " (observed updates, not late-cycle counts)";
-        warning = text.str();
-      }
+      if (!std::exchange(late_reported_, true))
+        late = snapshot_.since_activation_worst_period_s;
+    } else {
+      late_reported_ = false;
     }
   }
-  if (warning.has_value() && warning_)
-    warning_(*warning);
+  if (late.has_value() && late_)
+    late_(*late, snapshot_.warning_margin_period_s);
 }
 
 RetainedControllerStatisticsSnapshot

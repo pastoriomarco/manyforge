@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <manyforge_core/runtime_participant_binding.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -150,8 +151,7 @@ ArmBinding(const deployment::RetainedBundle &bundle,
        {},
        {{binding.provider_runtime_unit_id, epoch}},
        {}});
-  if (!sealed.ok())
-    throw std::runtime_error(sealed.error().message);
+  if (!sealed.ok()) throw core::TypedError(sealed.error());
   return std::move(sealed.value());
 }
 

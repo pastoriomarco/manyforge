@@ -40,6 +40,7 @@ import {
   nullableStringAt,
   numberAt,
   objectAt,
+  oneOf,
   positiveNumberAt,
   quaternionAt,
   stringArrayAt,
@@ -263,6 +264,9 @@ export function parseHealthResponse(value: unknown): HealthResponse {
   if (mode === 'structural_only' && availability === null) {
     return fail('health.runtimeAvailability', 'an unavailable-runtime object');
   }
+  const discoveryPath = 'health.ros_discovery';
+  const discovery = record.ros_discovery === undefined
+    ? undefined : objectAt(record.ros_discovery, discoveryPath);
   return {
     status: stringAt(record.status, 'health.status'),
     mode,
@@ -283,17 +287,32 @@ export function parseHealthResponse(value: unknown): HealthResponse {
     startupScenarioNotice: record.startup_scenario_notice == null
       ? null
       : parseStartupScenarioNotice(record.startup_scenario_notice),
+    ...(discovery === undefined ? {} : { rosDiscovery: {
+      discovery: oneOf(['this_host', 'listed_hosts', 'ros_default', 'manual'], discovery.discovery,
+        `${discoveryPath}.discovery`),
+      rmw: stringAt(discovery.rmw, `${discoveryPath}.rmw`),
+      domainId: numberAt(discovery.domain_id, `${discoveryPath}.domain_id`),
+      hosts: arrayAt(discovery.hosts, `${discoveryPath}.hosts`)
+        .map((host, index) => stringAt(host, `${discoveryPath}.hosts[${index}]`)),
+      peers: arrayAt(discovery.peers, `${discoveryPath}.peers`)
+        .map((peer, index) => stringAt(peer, `${discoveryPath}.peers[${index}]`)),
+      interface: nullableStringAt(discovery.interface, `${discoveryPath}.interface`),
+      shm: oneOf(['off', 'on', 'unknown'], discovery.shm, `${discoveryPath}.shm`),
+      duplicatesCollapsed: booleanAt(discovery.duplicates_collapsed, `${discoveryPath}.duplicates_collapsed`),
+      peerKits: arrayAt(discovery.peer_kits, `${discoveryPath}.peer_kits`)
+        .map((kit, index) => stringAt(kit, `${discoveryPath}.peer_kits[${index}]`)),
+    } }),
   };
 }
 
 function parseStartupScenarioNotice(value: unknown): StartupScenarioNotice {
   const path = 'health.startup_scenario_notice';
   const record = objectAt(value, path);
-  exactKeysAt(record, ['code', 'message', 'path'], path);
+  exactKeysAt(record, ['code', 'path', 'reason'], path);
   return {
     path: stringAt(record.path, `${path}.path`),
     code: stringAt(record.code, `${path}.code`),
-    message: stringAt(record.message, `${path}.message`),
+    reason: nullableStringAt(record.reason, `${path}.reason`),
   };
 }
 
@@ -777,7 +796,6 @@ export function parseProgramDocument(value: unknown, path = 'program'): ProgramD
       'tree',
     ],
     [
-      'compatibility',
       'viewer',
       'scene',
       'parameters',
@@ -811,9 +829,6 @@ export function parseProgramDocument(value: unknown, path = 'program'): ProgramD
     },
     tree: parseProgramTreeNode(record.tree, `${path}.tree`),
   };
-  if (record.compatibility !== undefined) {
-    result.compatibility = jsonRecordAt(record.compatibility, `${path}.compatibility`);
-  }
   if (record.viewer !== undefined) {
     result.viewer = parseProgramViewerMetadata(record.viewer, `${path}.viewer`);
   }
@@ -983,7 +998,6 @@ export function parseProgramAuthoringDocument(
       'positions',
     ],
     [
-      'compatibility',
       'viewer',
       'scene',
       'parameters',

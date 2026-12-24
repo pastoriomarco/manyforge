@@ -11,6 +11,7 @@
 #include <manyforge_deployment/artifact_codec.hpp>
 
 #include "activation_deployment_compiler_internal.hpp"
+#include <manyforge_deployment/attached_object_limit_codec.hpp>
 #include "activation_deployment_intent_internal.hpp"
 
 // The authored `attachments` rows of a Deployment intent.
@@ -55,7 +56,7 @@ Value Mount(std::optional<Value> pose = std::nullopt) {
 }
 
 Value Intent(Array components, Array attachments) {
-  return Value(Object{{"api_version", Value("manyforge.deployment_intent.v3")},
+  return Value(Object{{"api_version", Value("manyforge.deployment_intent.v4")},
       {"collision_rules",
        Value(Array{Value(Object{{"clearance_m", Value(0.001)},
                    {"rule_id", Value("everything")}})})},
@@ -255,6 +256,38 @@ TEST(ActivationCustomTcps, ContactBodiesAreOptionalAndSorted) {
   EXPECT_THROW((void)parse(with_bodies(Value("tip"))), std::invalid_argument);
 }
 
+// The limits reach the retained bundle as `policies.attached_object_limits`:
+// rows sorted by (component, target), one per target, each 1..4096.
+TEST(ActivationB5, AttachedObjectLimitRowsRoundTripAndAreNormalized) {
+  const std::vector<c::CarriedObjectTargetLimitDTO> limits{
+      {c::ControllableComponentId("tool"), c::CommandTargetId("gripper"), 3U},
+      {c::ControllableComponentId("arm"), c::CommandTargetId("arm"), 2U}};
+  const auto encoded = d::EncodeAttachedObjectLimits(limits);
+  const auto decoded = d::DecodeAttachedObjectLimits(encoded);
+  ASSERT_EQ(decoded.size(), 2U);
+  EXPECT_EQ(decoded[0].controllable_component_id.value(), "arm");
+  EXPECT_EQ(decoded[0].max_attached_objects, 2U);
+  EXPECT_EQ(decoded[1].controllable_component_id.value(), "tool");
+  EXPECT_EQ(c::SumAttachedObjectLimits(decoded), 5U);
+  // Encoding the normalized rows is stable.
+  EXPECT_EQ(d::EncodeAttachedObjectLimits(decoded),
+            d::EncodeAttachedObjectLimits(d::DecodeAttachedObjectLimits(
+                d::EncodeAttachedObjectLimits(decoded))));
+  // A second row of one target, or a limit outside 1..4096, is refused.
+  auto duplicate = limits;
+  duplicate.push_back(limits.front());
+  EXPECT_THROW(d::DecodeAttachedObjectLimits(d::EncodeAttachedObjectLimits(duplicate)),
+               c::ProblemError);
+  auto zero = limits;
+  zero[0].max_attached_objects = 0U;
+  EXPECT_THROW(d::DecodeAttachedObjectLimits(d::EncodeAttachedObjectLimits(zero)),
+               c::ProblemError);
+  auto huge = limits;
+  huge[0].max_attached_objects = 4097U;
+  EXPECT_THROW(d::DecodeAttachedObjectLimits(d::EncodeAttachedObjectLimits(huge)),
+               c::ProblemError);
+}
+
 }  // namespace
 
 // The Deployment's `collision_rules`: required, the first rule without
@@ -445,7 +478,7 @@ c::ComponentDefaultTcpDTO Tcp(std::string_view target, std::string_view role) {
   return {c::CommandTargetId(std::string(target)), c::FrameRoleId(std::string(role))};
 }
 
-// The typed refusal of `compiled_default_tcp`: its catalog code and message.
+// The typed refusal of `compiled_default_tcp`: its catalog code and rendering.
 std::pair<std::string, std::string> Refusal(const detail::ActivationDeploymentComponent &row,
                                             const c::ComponentTypeDTO &type) {
   try {
@@ -472,9 +505,7 @@ TEST(ActivationB5, TwoTargetToolWithTcpOnBothNeedsADefaultTcp) {
                                          Frame("tcp", true)}, "tcp"),
                           Target("gripper", {Frame("tcp", true)}, "tcp")});
   const auto [code, required] = Refusal(Row(), type);
-  EXPECT_EQ(code, "component_default_tcp_required");
-  EXPECT_NE(required.find("component_default_tcp_required: tool"), std::string::npos)
-      << required;
+  EXPECT_EQ(code, "component_default_tcp_required") << required;
   // Named, the pair is carried as that pair, target included.
   EXPECT_EQ(detail::compiled_default_tcp(Row(Tcp("gripper", "tcp")), type),
             Tcp("gripper", "tcp"));
@@ -489,8 +520,7 @@ TEST(ActivationB5, AnUnknownOrUntaggedPairIsRefused) {
   for (const auto &pair : {Tcp("wrist", "tcp"), Tcp("gripper", "side"), Tcp("arm", "base"),
                            Tcp("camera", "lens"), Tcp("gripper", "flange")}) {
     const auto [code, message] = Refusal(Row(pair), type);
-    EXPECT_EQ(code, "component_default_tcp_unknown") << message;
-    EXPECT_NE(message.find("component_default_tcp_unknown: tool"), std::string::npos)
+    EXPECT_EQ(code, "component_default_tcp_unknown")
         << pair.command_target_id.value() << "/" << pair.frame_role_id.value() << ": "
         << message;
   }
@@ -503,6 +533,39 @@ TEST(ActivationB5, AComponentWithoutTcpsHasNoDefault) {
   EXPECT_FALSE(detail::compiled_default_tcp(Row(), type).has_value());
   EXPECT_FALSE(detail::compiled_default_tcp(Row(std::nullopt, {"pen"}), type).has_value());
   EXPECT_EQ(Refusal(Row(Tcp("gripper", "tcp")), type).first, "component_default_tcp_unknown");
+}
+
+// OD-541 (4): the effective limit of a target is the type's, or the
+// Deployment's override; the sum is the carried-object capacity of the cell
+// and is refused over the ceiling the urgent agents measure.
+TEST(ActivationB5, AttachedObjectLimitsTakeTheOverrideAndSum) {
+  auto gripper = Target("gripper", {Frame("tcp", true)}, "tcp");
+  gripper.max_attached_objects = 3U;
+  const auto type = Type({Target("arm", {Frame("tcp", true)}, "tcp"), gripper});
+  auto row = Row();
+  auto limits = detail::compiled_attached_object_limits(row, type);
+  ASSERT_EQ(limits.size(), 2U);
+  EXPECT_EQ(limits[0].max_attached_objects, 1U);
+  EXPECT_EQ(limits[1].max_attached_objects, 3U);
+  EXPECT_EQ(c::SumAttachedObjectLimits(limits), 4U);
+
+  row.target_settings = Value(Object{
+      {"arm", Value(Object{{"max_attached_objects", Value(2.0)}})}});
+  limits = detail::compiled_attached_object_limits(row, type);
+  EXPECT_EQ(limits[0].max_attached_objects, 2U);
+  EXPECT_EQ(limits[1].max_attached_objects, 3U);
+  EXPECT_EQ(c::SumAttachedObjectLimits(limits), 5U);
+  EXPECT_EQ(c::AttachedObjectLimitOf(limits, c::ControllableComponentId("tool"),
+                                     c::CommandTargetId("arm")),
+            2U);
+  EXPECT_EQ(c::AttachedObjectLimitOf(limits, c::ControllableComponentId("tool"),
+                                     c::CommandTargetId("unknown")),
+            0U);  // no row, no capacity
+
+  EXPECT_NO_THROW(c::RequireAttachedObjectLimits(limits, 5U));
+  EXPECT_THROW(c::RequireAttachedObjectLimits(limits, 4U), c::ProblemError);
+  limits[0].max_attached_objects = 0U;
+  EXPECT_THROW(c::RequireAttachedObjectLimits(limits, 100U), c::ProblemError);
 }
 
 }  // namespace

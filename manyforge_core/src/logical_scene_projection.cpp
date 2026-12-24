@@ -9,12 +9,9 @@ namespace manyforge::core {
 namespace {
 
 template <typename Value>
-Result<Value> projection_error(std::string message) {
-  return Result<Value>::Err(ErrorDTO{
-      std::string(to_string(ErrorCode::kInvariantViolation)),
-      std::move(message),
-      {{"reason", "resolved_scene_transaction_mismatch"}},
-  });
+Result<Value> projection_error() {
+  return Result<Value>::Err(
+      MakeError(ErrorCode::kInvariantViolation, ErrorReason::resolved_scene_transaction_mismatch));
 }
 
 template <typename Value, typename Id, typename Projection>
@@ -43,8 +40,7 @@ Result<LogicalSceneSnapshotDTO> ApplyResolvedSceneTransaction(
       proposed_projection.retained_bundle_id != prior.retained_bundle_id ||
       proposed_projection.graph_revision != prior.graph_revision ||
       proposed_projection.scene_revision.scene_id != current.revision.scene_id) {
-    return projection_error<LogicalSceneSnapshotDTO>(
-        "resolved scene transaction does not follow its predecessor");
+    return projection_error<LogicalSceneSnapshotDTO>();
   }
 
   LogicalSceneSnapshotDTO candidate = current;
@@ -141,6 +137,39 @@ Result<LogicalSceneSnapshotDTO> ApplyResolvedSceneTransaction(
           topology_changed = true;
           policy_changed = true;
           return true;
+        } else if constexpr (std::is_same_v<T, ResolvedReplaceObservedSetDTO>) {
+          // Spec 210 §3.9.3: the removed rows are exactly members of this
+          // component's set, the added rows new cell-fixed members.
+          for (const auto& id : operation.removed) {
+            const auto found = find_exact(candidate.objects, id, object_of);
+            if (found == candidate.objects.end() || !found->observed_set.has_value() ||
+                found->observed_set->perception_component_id !=
+                    operation.perception_component_id) {
+              return false;
+            }
+            candidate.objects.erase(found);
+          }
+          for (const auto& object : operation.added) {
+            const auto insertion = std::lower_bound(
+                candidate.objects.begin(), candidate.objects.end(), object.scene_resource_id,
+                [](const SceneObjectSnapshotDTO& value, const SceneResourceId& id) {
+                  return value.scene_resource_id < id;
+                });
+            if ((insertion != candidate.objects.end() &&
+                 insertion->scene_resource_id == object.scene_resource_id) ||
+                !object.observed_set.has_value() ||
+                object.observed_set->perception_component_id !=
+                    operation.perception_component_id ||
+                !std::holds_alternative<CellFixedSceneObjectPlacementDTO>(object.placement)) {
+              return false;
+            }
+            candidate.objects.insert(insertion, object);
+          }
+          if (!operation.removed.empty() || !operation.added.empty()) {
+            content_changed = true;
+            topology_changed = true;
+          }
+          return true;
         } else {
           if (candidate.configured_collision_policy == operation.configured_policy) {
             return true;
@@ -153,8 +182,7 @@ Result<LogicalSceneSnapshotDTO> ApplyResolvedSceneTransaction(
       },
       transaction.resolved_operation);
   if (!applied) {
-    return projection_error<LogicalSceneSnapshotDTO>(
-        "resolved scene operation does not apply to its predecessor");
+    return projection_error<LogicalSceneSnapshotDTO>();
   }
 
   const auto& proposed = proposed_projection.scene_revision;
@@ -164,8 +192,7 @@ Result<LogicalSceneSnapshotDTO> ApplyResolvedSceneTransaction(
         (topology_changed &&
          candidate.topology_epoch == std::numeric_limits<std::uint64_t>::max()) ||
         (policy_changed && candidate.policy_epoch == std::numeric_limits<std::uint64_t>::max())) {
-      return projection_error<LogicalSceneSnapshotDTO>(
-          "resolved scene successor counters are exhausted or nonsequential");
+      return projection_error<LogicalSceneSnapshotDTO>();
     }
     if (topology_changed) {
       ++candidate.topology_epoch;
@@ -174,8 +201,7 @@ Result<LogicalSceneSnapshotDTO> ApplyResolvedSceneTransaction(
       ++candidate.policy_epoch;
     }
   } else if (proposed != current.revision) {
-    return projection_error<LogicalSceneSnapshotDTO>(
-        "no-op scene transaction changed the composite scene revision");
+    return projection_error<LogicalSceneSnapshotDTO>();
   }
   // The owner's proposed revision, content hash included, is trusted.
   candidate.revision = proposed;

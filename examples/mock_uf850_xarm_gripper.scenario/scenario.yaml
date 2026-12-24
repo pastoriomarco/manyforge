@@ -6,14 +6,14 @@
   },
   "description": "Mock UFACTORY UF850 with the xArm gripper as a mounted tool component: a joint move, gripper open and close, and the move back. Load and Execute the Program to watch it.",
   "members": {
-    "deployment.yaml": "sha256:6046297d8dc0b23766e98512764f2396def09ec72ad864fbf9721299c05f94b0",
-    "program.yaml": "sha256:dfeb06bbb41b2aa715f4415afddecd4b7f8fa46c44be5d3f865adf384501ca0c"
+    "deployment.yaml": "sha256:3fea7476b320253742a8d127b6f761bfb8e595ed1b43becf8a8b211486daad77",
+    "program.yaml": "sha256:c9858ee7df29e4128ee2ebd32d6a04a9778a47f5c9c83dd292b42e4d0d667675"
   },
   "name": "mock_uf850_xarm_gripper",
   "saved_status": {
-    "checked_content_digest": "sha256:52502da2ed43928485c8bcd390605c384f8cc361b2253cc4bc758dc25b96587c",
+    "checked_content_digest": "sha256:af164bf6c7c5fcd90b9c5a9fadeba4db55afc15ab68a002a48a4c0c41ace2f93",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "mock_uf850_xarm_gripper",
   "source_snapshot": {
@@ -79,7 +79,7 @@
         "source_id": "component:uf850_robot:srdf"
       },
       {
-        "content_digest": "sha256:ca08b65db99267ce82438db2e69a62d84d67c026ce33525c444e9ddc90a60374",
+        "content_digest": "sha256:694c1b147b155fa856fb67033d8044b4f76f80e95ba874ac19cc5b7fc5ce19f5",
         "source_id": "component:uf850_robot:urdf"
       },
       {
@@ -115,7 +115,7 @@
         "source_id": "component:xarm_gripper:srdf"
       },
       {
-        "content_digest": "sha256:d2409fe51c82229076d2a041c2c5c218d696e84e9a3629e3a0e9d731720ceee1",
+        "content_digest": "sha256:2b540c3b39741f8c24f34fd5d602a51faf5425662cc2085ecbe9dfa6fb6d0f24",
         "source_id": "component:xarm_gripper:urdf"
       }
     ],

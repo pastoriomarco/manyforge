@@ -11,6 +11,7 @@
 #include <array>
 #include <map>
 #include <set>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 #include <tuple>
 
@@ -30,11 +31,15 @@ constexpr auto kObjectLinkPolicy = "scene";
 constexpr auto kPoseCapability = "scene.pose.observe";
 constexpr auto kPoseTarget = "poses";
 
+/// A build invariant of this file: the compiler's own catalog (OD-518 D7).
+[[noreturn]] void invariant() {
+  throw core::TypedError(core::MakeError(
+      "invariant_violation", core::ErrorReason::deployment_internal_invariant));
+}
+
 const Value &member(const Value &value, std::string_view name) {
   const auto *result = value.find_object_member(name);
-  if (!result)
-    throw std::invalid_argument("pose-source configuration missing " +
-                                std::string(name));
+  if (!result) throw core::ProblemError(std::string(name), core::ProblemKind::missing);
   return *result;
 }
 
@@ -126,8 +131,8 @@ const Value &member(const Value &value, std::string_view name) {
       simulation->find_object_member("relative_references");
   const auto *legacy = simulation->find_object_member("relative_reference");
   if (references != nullptr && legacy != nullptr)
-    throw std::invalid_argument(
-        "scene_pose_source_relative_references_conflict");
+    throw core::TypedError(
+        core::MakeError("scene_pose_source_relative_references_conflict"));
 
   Value result(nullptr);
   if (references != nullptr) {
@@ -149,21 +154,21 @@ const Value &member(const Value &value, std::string_view name) {
         gripper_targets.emplace_back(&component, &target);
     }
     if (gripper_targets.size() != 1U)
-      throw std::invalid_argument(
-          "scene_pose_source_relative_references_required: set per-robot references");
+      throw core::ProblemError("simulation.relative_reference",
+                               core::ProblemKind::cardinality);
     const auto &[component, target] = gripper_targets.front();
     const auto &robot = *component;
     const auto &command_target_id =
         member(*target, "command_target_id").as_string();
     const auto model = models_by_component.find(robot.component_id);
     if (model == models_by_component.end())
-      throw std::invalid_argument(
-          "scene_pose_source_relative_reference_gripper_link_invalid");
+      throw core::TypedError(core::MakeError(
+          "scene_pose_source_relative_reference_gripper_link_invalid"));
     const auto gripper_link =
         base_link(robot, *model->second, command_target_id);
     if (gripper_link.empty())
-      throw std::invalid_argument(
-          "scene_pose_source_relative_reference_gripper_link_invalid");
+      throw core::TypedError(core::MakeError(
+          "scene_pose_source_relative_reference_gripper_link_invalid"));
     result = Value(Array{Value(Object{
         {"controllable_component_id", Value(robot.component_id)},
         {"command_target_id", Value(command_target_id)},
@@ -178,8 +183,8 @@ const Value &member(const Value &value, std::string_view name) {
   if (std::holds_alternative<std::nullptr_t>(result.storage()))
     return result;
   if (!result.is_array() || result.as_array().empty())
-    throw std::invalid_argument(
-        "scene_pose_source_relative_reference_gripper_link_invalid");
+    throw core::TypedError(core::MakeError(
+        "scene_pose_source_relative_reference_gripper_link_invalid"));
   std::set<std::pair<std::string, std::string>> seen;
   Array normalized;
   normalized.reserve(result.as_array().size());
@@ -200,8 +205,8 @@ const Value &member(const Value &value, std::string_view name) {
                                                             command_target_id);
     if (model == models_by_component.end() || target == nullptr ||
         !has_gripper_target(*component))
-      throw std::invalid_argument(
-          "scene_pose_source_relative_reference_gripper_link_invalid");
+      throw core::TypedError(core::MakeError(
+          "scene_pose_source_relative_reference_gripper_link_invalid"));
     const auto gripper_link =
         base_link(*component, *model->second, command_target_id);
     const auto *stated_link = row.find_object_member("gripper_link");
@@ -210,8 +215,8 @@ const Value &member(const Value &value, std::string_view name) {
          (!stated_link->is_string() ||
           stated_link->as_string() != gripper_link)) ||
         !seen.emplace(component_id, command_target_id).second)
-      throw std::invalid_argument(
-          "scene_pose_source_relative_reference_gripper_link_invalid");
+      throw core::TypedError(core::MakeError(
+          "scene_pose_source_relative_reference_gripper_link_invalid"));
     auto normalized_row = row.as_object();
     std::erase_if(normalized_row, [](const auto &field) {
       return field.first == "gripper_link";
@@ -262,8 +267,7 @@ Value normalize_configuration(const Value &value) {
       return validate_and_normalize_build_qualified_value(entry, value)
           .normalized_value();
   }
-  throw std::invalid_argument(
-      "pose-source configuration schema is not qualified by this build");
+  invariant();
 }
 
 Value numbers(const auto &values) {
@@ -339,12 +343,12 @@ Value expand_pose_source(
     if (const auto *key = std::get_if<core::ScenePoseSimulationEntityKeyDTO>(
             &link.source_key)) {
       if (!simulation)
-        throw std::invalid_argument("scene_pose_source_mode_missing");
+        throw core::ProblemError("simulation", core::ProblemKind::missing);
       if (relative_policy &&
           (relative == nullptr || !relative->is_array() ||
            relative->as_array().empty()))
-        throw std::invalid_argument(
-            "scene_pose_source_relative_reference_missing");
+        throw core::ProblemError("simulation.relative_references",
+                                 core::ProblemKind::missing);
       entities.emplace_back(
           std::tuple{link.scene_resource_id, std::string(kObjectLinkPolicy)},
           entity_row(link.scene_resource_id, kObjectLinkPolicy, true,
@@ -356,10 +360,10 @@ Value expand_pose_source(
     const auto &selector =
         std::get<core::ScenePoseDetection3dKeyDTO>(link.source_key);
     if (!detection)
-      throw std::invalid_argument("scene_pose_source_mode_missing");
+      throw core::ProblemError("detection3d", core::ProblemKind::missing);
     if (relative_policy)
-      throw std::invalid_argument(
-          "scene_pose_source_relative_requires_simulation");
+      throw core::ProblemError("policies.scene_pose_sources.apply_policy",
+                               core::ProblemKind::not_allowed);
     detections.emplace_back(
         link.scene_resource_id,
         Value(Object{
@@ -392,7 +396,7 @@ Value expand_pose_source(
               {"lifetime_ns", lifetime(robot, "viewer.measured_robot")}}));
     if (const auto *tcp = overlay->find_object_member("tcp_entity")) {
       if (!simulation)
-        throw std::invalid_argument("scene_pose_source_mode_missing");
+        throw core::ProblemError("simulation", core::ProblemKind::missing);
       entities.emplace_back(
           std::tuple{robot, std::string("viewer.measured_tcp")},
           entity_row(robot, "viewer.measured_tcp", false,
@@ -421,17 +425,14 @@ const QualifiedCapabilityDefinition &
 target_capability(std::span<const QualifiedCapabilityDefinition> capabilities,
                   std::string_view capability_id) {
   const auto *builtin = core::find_builtin_capability_definition(capability_id);
-  if (!builtin)
-    throw std::invalid_argument(std::string(capability_id) +
-                                " capability is not qualified by this build");
+  if (!builtin) invariant();
   for (const auto &candidate : capabilities) {
     if (candidate.value().capability_id.value() == capability_id &&
         candidate.value().capability_definition_revision.value() ==
             builtin->capability_definition_revision)
       return candidate;
   }
-  throw std::invalid_argument(std::string(capability_id) +
-                              " capability missing from exact source catalog");
+  invariant();
 }
 
 /// One derived model-free component type: a single target offering a single
@@ -483,8 +484,7 @@ prepare_model_free_type(const ModelFreeTypeKind &kind,
   const auto *schema =
       build_qualified_closed_schema_registry().find_catalog_schema_family(
           core::CatalogRecordKind::kComponentType);
-  if (!schema || !schema->compiled_schema())
-    throw std::logic_error("component type schema is unavailable");
+  if (!schema || !schema->compiled_schema()) invariant();
   const auto normalized =
       validate_and_normalize_unqualified_artifact_candidate(
           *schema->compiled_schema(),
@@ -529,7 +529,8 @@ bool api_key_env_name(std::string_view value) {
 /// no token) as the unit row; refusal `ai_model_configuration_invalid`.
 Value ai_model_row(const std::string &component_id, const Value &config) {
   const auto invalid = [] {
-    return std::invalid_argument("ai_model_configuration_invalid");
+    return core::TypedError(core::MakeError(
+        "invalid_request", core::ErrorReason::ai_model_configuration_invalid));
   };
   if (!config.is_object())
     throw invalid();
@@ -562,7 +563,7 @@ Value ai_model_row(const std::string &component_id, const Value &config) {
   if (api_key_env && !api_key_env->is_null()) {
     if (!api_key_env->is_string() ||
         !api_key_env_name(api_key_env->as_string()))
-      throw std::invalid_argument("ai_model_api_key_env_invalid");
+      throw core::TypedError(core::MakeError("ai_model_api_key_env_invalid"));
     row.emplace_back("api_key_env", *api_key_env);
   }
   return Value(Object{{"ai_models", Value(Array{Value(std::move(row))})}});
@@ -575,15 +576,20 @@ std::vector<ActivationPreparedIoType> prepare_activation_pose_source_types(
     const std::vector<ActivationPreparedModel> &prepared_models,
     std::span<const QualifiedCapabilityDefinition> capabilities,
     std::span<const QualifiedComponentType> component_types) {
-  if (intent.components.size() != profiles.size())
-    throw std::invalid_argument("pose-source component profile join differs");
+  if (intent.components.size() != profiles.size()) invariant();
   std::map<std::string, const ActivationComponentProfile *, std::less<>>
       profiles_by_component;
   for (const auto &profile : profiles)
     profiles_by_component.emplace(profile.component_id, &profile);
   const auto *link_rows = intent.policies.find_object_member("scene_pose_sources");
-  const auto links = link_rows ? DecodeScenePoseSources(*link_rows)
-                               : std::vector<core::ScenePoseSourcePolicyDTO>{};
+  const auto links = [&] {
+    if (!link_rows) return std::vector<core::ScenePoseSourcePolicyDTO>{};
+    try {
+      return DecodeScenePoseSources(*link_rows);
+    } catch (const core::ProblemError &error) {
+      throw error.Within("policies");
+    }
+  }();
   const auto *stream_rows =
       intent.policies.find_object_member("component_streams");
   const auto streams =
@@ -600,12 +606,9 @@ std::vector<ActivationPreparedIoType> prepare_activation_pose_source_types(
              .emplace(profile.component_id,
                       &prepared_models[prepared_index++])
              .second)
-      throw std::invalid_argument(
-          "pose-source component profile/model join differs");
+      invariant();
   }
-  if (prepared_index != prepared_models.size())
-    throw std::invalid_argument(
-        "pose-source component profile/model join differs");
+  if (prepared_index != prepared_models.size()) invariant();
   // Every link names a pose-source component of this Deployment. A link whose
   // object is not in the Program is allowed (runtime ignores it).
   for (const auto &link : links)
@@ -613,14 +616,13 @@ std::vector<ActivationPreparedIoType> prepare_activation_pose_source_types(
           return row.component_id == link.source_id &&
                  row.runtime_kind == ActivationRuntimeKind::kPoseSource;
         }))
-      throw std::invalid_argument("scene_pose_source_unknown_component");
+      throw core::ProblemError("policies.scene_pose_sources.source_id",
+                               core::ProblemKind::unknown_reference);
   std::vector<ActivationPreparedIoType> result;
   for (std::size_t index = 0; index != profiles.size(); ++index) {
     const auto &profile = profiles[index];
     const auto &component = intent.components[index];
-    if (component.component_id != profile.component_id)
-      throw std::invalid_argument(
-          "pose-source component profile ordering differs");
+    if (component.component_id != profile.component_id) invariant();
     if (profile.runtime_kind != ActivationRuntimeKind::kPoseSource)
       continue;
     auto configuration = normalize_configuration(
@@ -643,8 +645,7 @@ std::vector<ActivationPreparedIoType> prepare_activation_ai_model_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles,
     std::span<const QualifiedCapabilityDefinition> capabilities) {
-  if (intent.components.size() != profiles.size())
-    throw std::invalid_argument("AI model component profile join differs");
+  if (intent.components.size() != profiles.size()) invariant();
   std::vector<ActivationPreparedIoType> result;
   for (std::size_t index = 0; index != profiles.size(); ++index) {
     const auto &component = intent.components[index];

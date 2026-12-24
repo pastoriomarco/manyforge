@@ -23,7 +23,7 @@ function sameAttachmentAddress(left: CarriedObjectAttachment, right: CarriedObje
 }
 
 export function sceneDetachUnavailableReason(
-  snapshot: ComposerHeadlessState | null,
+  snapshot: Pick<ComposerHeadlessState, 'programCycle'> | null,
   facts: SceneOwnerFacts | null,
   attachment: CarriedObjectAttachment | null,
   control: SceneDetachControlFreshness,

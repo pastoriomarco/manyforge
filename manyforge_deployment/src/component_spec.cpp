@@ -10,9 +10,12 @@
 #include <variant>
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/collision_rule_codec.hpp>
 #include <manyforge_deployment/deployment_applicability_codec.hpp>
 #include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
+
+#include "frame_publisher_internal.hpp"
 
 namespace manyforge::deployment {
 namespace {
@@ -25,8 +28,12 @@ using Object = CanonicalValue::Object;
 constexpr std::string_view kSpecIdentityDomain = "manyforge.component-spec";
 constexpr std::string_view kSpecApiVersion = "manyforge.component-spec.v1";
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw ComponentSpecError("component spec: " + detail);
+/// A defect in an already-verified bundle (a build invariant, never input).
+[[noreturn]] void Invariant(std::string path, const core::ProblemKind kind) {
+  throw core::TypedError(
+      core::ProblemError(std::move(path), kind)
+          .AsError("invariant_violation",
+                   core::ErrorReason::deployment_internal_invariant));
 }
 
 // -- Execution-host configuration tiers -------------------------------------
@@ -39,9 +46,10 @@ constexpr std::array<std::string_view, 6> kHostLaunchRows{
     "gripper_target_configurations", "io_signals", "robot_controllers",
     "motion_target_limits"};
 /// One component's adapter configuration rows.
-constexpr std::array<std::string_view, 6> kHostAdapterRows{
+constexpr std::array<std::string_view, 8> kHostAdapterRows{
     "ai_models", "component_streams", "io_provider_devices",
-    "lifecycle_command_timeouts", "pose_sources", "sensors"};
+    "lifecycle_command_timeouts", "pose_sources", "sensors", "root_frame_prefixes",
+    "published_frame_prefixes"};
 /// Bound when the host constructs a motion component's execution kernel
 /// (ExecutionKernelConfig, its runtime collision monitor): a change needs that
 /// component rebuilt, so they belong to the spec of every motion component.
@@ -80,17 +88,20 @@ template <std::size_t N>
 
 [[nodiscard]] const Array &MemberArray(const CanonicalValue &object,
                                        std::string_view name) {
-  if (!object.is_object()) Fail("projection member is not an object");
+  if (!object.is_object())
+    Invariant("retained_bundle", core::ProblemKind::wrong_type);
   const auto *member = object.find_object_member(name);
   if (member == nullptr || member->is_null()) return EmptyArray();
-  if (!member->is_array()) Fail(std::string(name) + " is not an array");
+  if (!member->is_array())
+    Invariant(std::string(name), core::ProblemKind::wrong_type);
   return member->as_array();
 }
 
 [[nodiscard]] const CanonicalValue &MemberObject(const CanonicalValue &object,
                                                  std::string_view name) {
   const auto *member = object.is_object() ? object.find_object_member(name) : nullptr;
-  if (member == nullptr || !member->is_object()) Fail("projection lacks object " + std::string(name));
+  if (member == nullptr || !member->is_object())
+    Invariant(std::string(name), core::ProblemKind::missing);
   return *member;
 }
 
@@ -120,7 +131,8 @@ template <std::size_t N>
   Array selected;
   for (const auto &element : array) {
     const auto *identity = StringMember(element, key);
-    if (identity == nullptr) Fail("record lacks string " + std::string(key));
+    if (identity == nullptr)
+      Invariant(std::string(key), core::ProblemKind::missing);
     if (ids.contains(*identity)) selected.push_back(element);
   }
   return CanonicalValue(std::move(selected));
@@ -257,18 +269,35 @@ struct Membership final {
   return std::nullopt;
 }
 
-/// Whether a component runs no process of its own: no motion
-/// target, and every gripper row is no-output (pneumatic or output none).
-[[nodiscard]] bool RunsNoProcess(const CanonicalValue &graph, std::string_view id) {
-  if (!HostRows(graph, "motion_target_limits", id).empty()) return false;
-  const auto grippers = HostRows(graph, "gripper_target_configurations", id);
-  return !grippers.empty() &&
-         std::all_of(grippers.begin(), grippers.end(), [](const auto &row) {
-           const auto *mode = StringMember(row, "output_mode");
-           const auto *pneumatic = row.find_object_member("pneumatic_io");
-           return (mode != nullptr && *mode == "none") ||
-                  (pneumatic != nullptr && !pneumatic->is_null());
-         });
+/// The components whose mounts `id`'s launch publishes: itself and, through
+/// them, every mounted child that runs no process of its own (a passive tool,
+/// a camera, a pneumatic tool), so the camera and the tool on a passive tool
+/// hang from the arm's tree (arm flange → D435 bracket → camera, gripper;
+/// OD-478 Q5).
+[[nodiscard]] std::set<std::string, std::less<>> MountParents(const CanonicalValue &graph,
+                                                             std::string_view id) {
+  const auto parent_of = [&](const std::string &child) -> std::optional<std::string> {
+    for (const auto &attachment : MemberArray(graph, "component_attachments")) {
+      const auto *parent = attachment.find_object_member("parent");
+      const auto *row_child = attachment.find_object_member("child");
+      const auto *parent_id = parent ? StringMember(*parent, "controllable_component_id") : nullptr;
+      const auto *child_id =
+          row_child ? StringMember(*row_child, "controllable_component_id") : nullptr;
+      if (parent_id != nullptr && child_id != nullptr && *child_id == child) return *parent_id;
+    }
+    return std::nullopt;
+  };
+  const auto publishes_own_frames = [&](const std::string &component) {
+    return detail::component_publishes_own_frames(graph, component);
+  };
+  std::set<std::string, std::less<>> parents{std::string(id)};
+  for (const auto &component : MemberArray(graph, "controllable_components")) {
+    const auto *component_id = StringMember(component, "controllable_component_id");
+    if (component_id != nullptr &&
+        detail::frame_publisher(std::string(*component_id), parent_of, publishes_own_frames) == id)
+      parents.insert(*component_id);
+  }
+  return parents;
 }
 
 // -- Sections ----------------------------------------------------------------
@@ -281,7 +310,7 @@ struct Membership final {
     return with_custom_tcps ? Without(row, {"root_pose_in_cell"})
                             : Without(row, {"root_pose_in_cell", "custom_tcps"});
   }
-  Fail("model instance " + model + " is absent");
+  Invariant("model_instances[" + model + "]", core::ProblemKind::missing);
 }
 
 [[nodiscard]] CanonicalValue Description(const RetainedBundle &bundle,
@@ -300,28 +329,30 @@ struct Membership final {
     models.push_back(ModelRow(graph, role.model_instance_id.value(), true));
   // Each mount is a fixed joint of its launched description: the child's root
   // link (from its model) at the attachment pose. A child that runs no process
-  // of its own has its fixed links and offset frames published there too.
+  // of its own has its fixed links and offset frames published there too,
+  // along with the mounts it owns.
+  const auto parents = MountParents(graph, id);
   Array mounts;
   for (const auto &attachment : MemberArray(graph, "component_attachments")) {
     const auto *parent = attachment.find_object_member("parent");
     const auto *parent_id = parent ? StringMember(*parent, "controllable_component_id") : nullptr;
-    if (parent_id == nullptr || *parent_id != id) continue;
+    if (parent_id == nullptr || !parents.contains(*parent_id)) continue;
     const auto *child = attachment.find_object_member("child");
     const auto *child_id = child ? StringMember(*child, "controllable_component_id") : nullptr;
-    if (child_id == nullptr) Fail("attachment lacks its child");
+    if (child_id == nullptr)
+      Invariant("component_attachments", core::ProblemKind::mismatch);
     const auto *child_component =
         FindComponent(bundle.value(), core::ControllableComponentId(*child_id));
+    const bool process_less = !detail::component_publishes_own_frames(graph, *child_id);
     Array child_models;
-    if (child_component != nullptr) {
-      const bool process_less = RunsNoProcess(graph, *child_id);
+    if (child_component != nullptr)
       for (const auto &role : child_component->model_role_bindings)
         child_models.push_back(ModelRow(graph, role.model_instance_id.value(), process_less));
-    }
     mounts.emplace_back(Object{
         {"attachment", Without(attachment, {"component_attachment_revision",
                                             "collision_exclusions"})},
         {"child_models", CanonicalValue(std::move(child_models))},
-        {"child_runs_no_process", CanonicalValue(RunsNoProcess(graph, *child_id))},
+        {"child_runs_no_process", CanonicalValue(process_less)},
     });
   }
   Object description{
@@ -335,7 +366,9 @@ struct Membership final {
   if (with_arm_member) {
     if (const auto arm = ArmMemberOf(bundle.value(), graph, id)) {
       const auto *member = FindComponent(bundle.value(), core::ControllableComponentId(*arm));
-      if (member == nullptr) Fail("robot controller " + id + " lost its arm member");
+      if (member == nullptr)
+        Invariant("robot_controllers[" + id + "].arm",
+                  core::ProblemKind::mismatch);
       description.emplace_back("arm", Description(bundle, *member, false));
     }
   }
@@ -428,7 +461,9 @@ TypedHostShare(const RetainedBundle &bundle, const core::RuntimeUnitId &unit,
                                                 bool with_custom_tcps) {
   const auto found = std::find_if(graph.model_instances.begin(), graph.model_instances.end(),
                                   [&](const auto &row) { return row.model_instance_id == id; });
-  if (found == graph.model_instances.end()) Fail("model instance " + id.value() + " is absent");
+  if (found == graph.model_instances.end())
+    Invariant("model_instances[" + id.value() + "]",
+              core::ProblemKind::missing);
   auto model = *found;
   model.root_pose_in_cell.reset();
   if (!with_custom_tcps) model.custom_tcps.clear();
@@ -470,6 +505,14 @@ TypedHostShare(const RetainedBundle &bundle, const core::RuntimeUnitId &unit,
 
 } // namespace
 
+bool detail::component_publishes_own_frames(const CanonicalValue &graph,
+                                           const std::string_view component_id) {
+  if (!HostRows(graph, "sensors", component_id).empty()) return false;
+  if (!HostRows(graph, "motion_target_limits", component_id).empty()) return true;
+  return std::ranges::any_of(HostRows(graph, "gripper_target_configurations", component_id),
+                             gripper_target_publishes_frames);
+}
+
 ComponentDescriptionFacts component_description_facts(const core::CellGraphDTO &typed,
                                                       const CanonicalValue &graph,
                                                       const core::ControllableComponentId &id) {
@@ -480,16 +523,20 @@ ComponentDescriptionFacts component_description_facts(const core::CellGraphDTO &
     return found == typed.controllable_components.end() ? nullptr : &*found;
   };
   const auto *component = find(id);
-  if (component == nullptr) Fail("the cell has no component " + id.value());
+  if (component == nullptr)
+    Invariant("cell_graph.controllable_components[" + id.value() + "]",
+              core::ProblemKind::unknown_reference);
   ComponentDescriptionFacts facts;
   for (const auto &role : component->model_role_bindings)
     facts.models.push_back(TypedModel(typed, role.model_instance_id, true));
+  const auto parents = MountParents(graph, id.value());
   for (const auto &attachment : typed.component_attachments) {
-    if (attachment.parent.controllable_component_id != id) continue;
+    if (!parents.contains(attachment.parent.controllable_component_id.value())) continue;
     const auto &child = attachment.child.controllable_component_id;
     ComponentSpecMount mount{.child = child,
                              .child_models = {},
-                             .child_runs_no_process = RunsNoProcess(graph, child.value())};
+                             .child_runs_no_process =
+                                 !detail::component_publishes_own_frames(graph, child.value())};
     if (const auto *child_component = find(child))
       for (const auto &role : child_component->model_role_bindings)
         mount.child_models.push_back(
@@ -514,7 +561,7 @@ const CanonicalValue &ComponentSpec::section(const std::string_view name) const 
   if (name == kComponentSpecLaunch) return launch;
   if (name == kComponentSpecOwner) return owner;
   if (name == kComponentSpecProviders) return providers;
-  Fail("unknown section " + std::string(name));
+  Invariant(std::string(name), core::ProblemKind::unknown_member);
 }
 
 CanonicalValue ComponentSpec::value() const {
@@ -543,7 +590,10 @@ BuildSpec(const RetainedBundle &bundle, const SiteFacts &site_facts,
           const core::ControllableComponentId &controllable_component_id, bool with_owner) {
   const auto *component = FindComponent(bundle.value(), controllable_component_id);
   if (component == nullptr)
-    Fail("the bundle has no component " + controllable_component_id.value());
+    Invariant(
+        "cell_graph.controllable_components[" +
+            controllable_component_id.value() + "]",
+        core::ProblemKind::unknown_reference);
   const auto &root = bundle.normalized_root();
   const auto &graph = MemberObject(root, "cell_graph");
   const auto &products = MemberObject(root, "compiled_products");
@@ -557,7 +607,9 @@ BuildSpec(const RetainedBundle &bundle, const SiteFacts &site_facts,
   std::set<std::string> requirement_units;
   for (const auto &unit : MemberArray(graph, "runtime_units")) {
     const auto *unit_id = StringMember(unit, "runtime_unit_id");
-    if (unit_id == nullptr) Fail("runtime unit lacks its id");
+    if (unit_id == nullptr)
+      Invariant("cell_graph.runtime_units.runtime_unit_id",
+                core::ProblemKind::missing);
     if (!relations.runtime_units.contains(core::RuntimeUnitId(*unit_id))) continue;
     if (!IsHost(unit)) {
       units.push_back(unit);
@@ -619,7 +671,9 @@ BuildSpec(const RetainedBundle &bundle, const SiteFacts &site_facts,
   spec.owner = CanonicalValue(nullptr);
   if (const auto membership = with_owner ? MembershipOf(graph, id) : std::nullopt) {
     const core::ControllableComponentId owner(membership->owner);
-    if (FindComponent(bundle.value(), owner) == nullptr) Fail("robot controller member " + id + " lost its owner");
+    if (FindComponent(bundle.value(), owner) == nullptr)
+      Invariant("robot_controllers[" + id + "].arm",
+                core::ProblemKind::mismatch);
     spec.owner = CanonicalValue(
         component_spec_fingerprint(component_spec(bundle, site_facts, owner)).value());
   }
@@ -647,11 +701,11 @@ BuildSpec(const RetainedBundle &bundle, const SiteFacts &site_facts,
   const auto budgets = host_contract::component_composition_budgets_ns(typed);
   spec.lifecycle_command_timeout_ns = budgets.at(id);
   const auto devices = ResolveRetainedIoProviderDevices(typed);
-  if (!devices.ok()) Fail("I/O devices are not qualified: " + devices.error().message);
+  if (!devices.ok()) throw core::TypedError(devices.error());
   for (const auto &device : devices.value())
     if (device.controllable_component_id == controllable_component_id) spec.io_device = device;
   const auto signals = ResolveRetainedIoSignalCatalog(typed);
-  if (!signals.ok()) Fail("I/O signals are not qualified: " + signals.error().message);
+  if (!signals.ok()) throw core::TypedError(signals.error());
   for (const auto &signal : signals.value())
     if (signal.descriptor.signal_id.controllable_component_id == controllable_component_id)
       spec.io_signals.push_back(signal);
@@ -747,7 +801,9 @@ CellContext cell_context(const RetainedBundle &bundle) {
 PlannerSettings planner_settings(const CellContext &context,
                                  const core::RuntimeUnitId &runtime_unit_id) {
   const auto *host = context.planner.find_object_member(runtime_unit_id.value());
-  if (host == nullptr) Fail("the cell has no execution host " + runtime_unit_id.value());
+  if (host == nullptr)
+    Invariant("cell_graph.runtime_units[" + runtime_unit_id.value() + "]",
+              core::ProblemKind::missing);
   PlannerSettings settings;
   if (const auto *seed = host->find_object_member("planner_rng_seed"))
     settings.rng_seed = static_cast<std::uint32_t>(seed->as_number());

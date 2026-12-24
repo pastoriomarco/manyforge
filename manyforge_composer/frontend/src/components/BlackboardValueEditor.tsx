@@ -22,20 +22,29 @@ export function blackboardValueEditable(type: string): boolean {
   return PROGRAM_AUTHORED_VALUE_TYPES.has(type);
 }
 
+/** The catalog's `pose_frame_ref` (Program v5): a target frame names its
+ * component frame as `frame: {component_id, frame_id}` (OD-470 (x)). */
 const FRAME_REFERENCE_SCHEMA: CatalogJsonSchema = {
   type: 'object',
   additionalProperties: false,
   required: ['kind'],
   properties: {
     kind: { type: 'string', enum: ['cell_frame', 'target_frame', 'scene_resource'] },
-    target_role: { type: 'string', minLength: 1 },
-    frame_role: { type: 'string', minLength: 1 },
+    frame: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['component_id', 'frame_id'],
+      properties: {
+        component_id: { type: 'string', minLength: 1 },
+        frame_id: { type: 'string', minLength: 1 },
+      },
+    },
     scene_resource_id: { type: 'string', minLength: 1 },
   },
   allOf: [
     {
       if: { required: ['kind'], properties: { kind: { const: 'target_frame' } } },
-      then: { required: ['frame_role', 'target_role'] },
+      then: { required: ['frame'] },
     },
     {
       if: { required: ['kind'], properties: { kind: { const: 'scene_resource' } } },
@@ -126,15 +135,17 @@ function parsePose(draft: string, sceneResourceIds: readonly string[]): JsonObje
   const frame = pose.frame_ref as JsonObject | undefined;
   const kind = frame !== undefined && frame !== null && typeof frame === 'object'
     ? frame.kind : undefined;
+  const component: JsonValue | undefined = kind === 'target_frame' ? frame!.frame : undefined;
   if (
     !(kind === 'cell_frame'
-      || (kind === 'target_frame' && nonEmptyText(frame!.target_role)
-        && nonEmptyText(frame!.frame_role))
+      || (kind === 'target_frame' && typeof component === 'object' && component !== null
+        && !Array.isArray(component) && nonEmptyText(component.component_id)
+        && nonEmptyText(component.frame_id))
       || (kind === 'scene_resource'
         && sceneResourceIds.includes(String(frame!.scene_resource_id))))
   ) {
     throw new Error(
-      'Frame reference must be the cell, a target frame with both roles, or a declared scene resource.',
+      'Frame reference must be the cell, a component frame with its component and frame, or a declared scene resource.',
     );
   }
   return pose;
@@ -205,10 +216,12 @@ export function formatBlackboardValue(type: string, value: JsonValue | undefined
     const pose = value as JsonObject;
     const frame = pose.frame_ref as JsonObject | undefined;
     const position = Array.isArray(pose.position_m) ? pose.position_m.join(', ') : '?';
+    const component = frame?.kind === 'target_frame'
+      ? frame.frame as JsonObject | undefined : undefined;
     const where = frame?.kind === 'scene_resource'
       ? String(frame.scene_resource_id)
       : frame?.kind === 'target_frame'
-        ? `${String(frame.target_role)}/${String(frame.frame_role)}`
+        ? `${String(component?.component_id)}/${String(component?.frame_id)}`
         : 'cell';
     return `${where} · [${position}] m`;
   }

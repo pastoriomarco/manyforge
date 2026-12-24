@@ -1,0 +1,91 @@
+{
+  "end": {
+    "component_id": null,
+    "end_reason": "completed",
+    "node_instance_id": null,
+    "rule_id": null,
+    "stopped_by": null
+  },
+  "history_record_kinds": [
+    "command_finished",
+    "operation_accepted",
+    "operation_acknowledge_completed_accepted",
+    "operation_completed",
+    "operation_dispatching",
+    "operation_executing",
+    "operation_planning",
+    "operation_prepared",
+    "operation_stopped",
+    "operation_validating",
+    "program_node_attempt_finished",
+    "program_run_finished",
+    "program_run_started",
+    "runtime_scale_status_observed"
+  ],
+  "last_attempts": {
+    "end_rest": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "high_completed": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "high_newcomer": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "high_slow": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "low_newcomer": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "low_slow": {
+      "error_code": null,
+      "outcome": "preempted"
+    },
+    "low_was_preempted": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "low_was_refused": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "start_rest": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "wait_refusal": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "wait_takeover": {
+      "error_code": null,
+      "outcome": "succeeded"
+    }
+  },
+  "node_statuses": {
+    "end_rest": "success",
+    "high_completed": "success",
+    "high_newcomer": "success",
+    "high_slow": "success",
+    "low_after_1s": "success",
+    "low_newcomer": "success",
+    "low_slow": "success",
+    "low_was_preempted": "success",
+    "low_was_refused": "success",
+    "newcomer_after_1s": "success",
+    "refusal": "success",
+    "start_rest": "success",
+    "takeover": "success",
+    "trial_b": "success",
+    "wait_refusal": "success",
+    "wait_takeover": "success"
+  },
+  "run_finished_records": 1,
+  "state": "succeeded"
+}

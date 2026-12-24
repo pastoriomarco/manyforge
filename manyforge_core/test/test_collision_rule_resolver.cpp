@@ -2,11 +2,11 @@
 // values per pair, move rows replacing cell values, overlap and unresolved
 // selections, and the shape check.
 
-#include <manyforge_core/collision/collision_rule_resolver.hpp>
-
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <manyforge_core/collision/collision_rule_resolver.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <optional>
 #include <string>
 #include <vector>
@@ -86,7 +86,7 @@ TEST(CollisionRuleResolver, SelectionPairsOfACarriedObjectAndASceneObject) {
   const auto missing = resolve_collision_selection_pairs(world(), {attached("gripper")},
                                                          {object("endplate")});
   ASSERT_FALSE(missing.ok());
-  EXPECT_EQ(missing.error().details.at("reason"), "collision_rule_selection_unresolved");
+  EXPECT_TRUE(HasReason(missing.error(), ErrorReason::collision_rule_selection_unresolved));
 }
 
 TEST(CollisionRuleResolver, FirstRuleHoldsEveryRobotEnvironmentPair) {
@@ -109,6 +109,42 @@ TEST(CollisionRuleResolver, FirstRuleHoldsEveryRobotEnvironmentPair) {
   EXPECT_DOUBLE_EQ(margins.margin_for(pair(kPad, kPart)), 0.0);
   EXPECT_DOUBLE_EQ(margins.margin_for(pair(kTable, kWall)), 0.0);
   EXPECT_TRUE(resolved.value().contact_rules.empty());
+}
+
+// OD-649: the occupancy map follows the rules of every other object: the
+// first rule's clearance holds it, scene-object selections take it, and a
+// move's contact rule naming its map id as a scene object allows contact.
+TEST(CollisionRuleResolver, OccupancyMapFollowsTheRulesOfEveryObject) {
+  const char kMap[] = "occupancy/occupancy";
+  auto mapped = world();
+  mapped.bodies.push_back(body(kMap, CollisionOwnerKind::kOccupancyMap, "cell"));
+  std::sort(mapped.bodies.begin(), mapped.bodies.end(),
+            [](const auto& left, const auto& right) { return left.body_id < right.body_id; });
+
+  const auto first = resolve_collision_rules(mapped, {}, {everything(0.001)}, {});
+  ASSERT_TRUE(first.ok());
+  EXPECT_DOUBLE_EQ(first.value().clearance_margins->margin_for(pair(kLink5, kMap)), 0.001);
+  EXPECT_DOUBLE_EQ(first.value().clearance_margins->margin_for(pair(kPart, kMap)), 0.001);
+  EXPECT_DOUBLE_EQ(first.value().clearance_margins->margin_for(pair(kTable, kMap)), 0.0);
+
+  const auto scene_objects =
+      resolve_collision_selection_pairs(mapped, {component("gripper")},
+                                        {CollisionRuleSceneObjectsSelection{}});
+  ASSERT_TRUE(scene_objects.ok());
+  EXPECT_NE(std::find(scene_objects.value().begin(), scene_objects.value().end(),
+                      pair(kFinger, kMap)),
+            scene_objects.value().end());
+
+  const CollisionRule touch{"touch_map", {component("gripper")}, {object("occupancy")},
+                            CollisionContactRule{0.008, 0.0, 0.002}};
+  const auto allowed = resolve_collision_rules(mapped, {}, {everything(0.001)}, {touch});
+  ASSERT_TRUE(allowed.ok());
+  ASSERT_EQ(allowed.value().contact_rules.size(), 2U);
+  EXPECT_EQ(allowed.value().contact_rules[0].pair, pair(kFinger, kMap));
+  EXPECT_EQ(allowed.value().contact_rules[1].pair, pair(kPad, kMap));
+  // The contact rule replaces the first rule's clearance on exactly its pairs.
+  EXPECT_DOUBLE_EQ(allowed.value().clearance_margins->margin_for(pair(kFinger, kMap)), 0.0);
+  EXPECT_DOUBLE_EQ(allowed.value().clearance_margins->margin_for(pair(kLink5, kMap)), 0.001);
 }
 
 TEST(CollisionRuleResolver, ZeroClearanceOrNoFirstRuleGivesNoMargins) {
@@ -288,9 +324,12 @@ TEST(CollisionRuleResolver, TwoMoveRulesHoldingOnePairAreRefused) {
       resolve_collision_rules(world(), {}, {everything(0.001)}, {first, second});
   ASSERT_FALSE(resolved.ok());
   EXPECT_EQ(resolved.error().code, kErrorInvalidCollisionRule);
-  EXPECT_EQ(resolved.error().details.at("reason"), "collision_rules_overlap");
-  EXPECT_EQ(resolved.error().details.at("collision_rule_id"), "first");
-  EXPECT_EQ(resolved.error().details.at("other_collision_rule_id"), "second");
+  EXPECT_TRUE(HasReason(resolved.error(), ErrorReason::collision_rules_overlap));
+  EXPECT_EQ(DetailsOf<link::ErrorDetailsCollisionT>(resolved.error())->collision_rule_id,
+            "first");
+  EXPECT_EQ(
+      DetailsOf<link::ErrorDetailsCollisionT>(resolved.error())->other_collision_rule_id,
+      "second");
   // The same two rules as cell rules are refused too.
   EXPECT_FALSE(resolve_collision_rules(world(), {}, {everything(0.001), first, second}, {}).ok());
 }
@@ -304,8 +343,10 @@ TEST(CollisionRuleResolver, SelectionThatNamesNothingIsRefused) {
     const CollisionRule rule{"rule", {selection}, {object("table")}, CollisionContactRule{std::nullopt, 0.0, std::nullopt}};
     const auto resolved = resolve_collision_rules(world(), {}, {everything(0.001)}, {rule});
     ASSERT_FALSE(resolved.ok());
-    EXPECT_EQ(resolved.error().details.at("reason"), "collision_rule_selection_unresolved");
-    EXPECT_EQ(resolved.error().details.at("collision_rule_id"), "rule");
+    EXPECT_TRUE(HasReason(resolved.error(), ErrorReason::collision_rule_selection_unresolved));
+    EXPECT_EQ(
+        DetailsOf<link::ErrorDetailsCollisionT>(resolved.error())->collision_rule_id,
+        "rule");
   }
 }
 

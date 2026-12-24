@@ -66,6 +66,22 @@ class ManualScheduler final : public IScheduler {
     return false;
   }
 
+  /// Test-only: removes and returns the most recently scheduled pending
+  /// callback on `priority`, as a scheduler that dequeued it before its
+  /// cancel could retract it; the test runs it late. Empty when none.
+  std::function<void()> take_last_scheduled(SchedulerPriority priority) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto last = pending_.end();
+    for (auto it = pending_.begin(); it != pending_.end(); ++it)
+      if (it->second.priority == priority &&
+          (last == pending_.end() || it->second.handle > last->second.handle))
+        last = it;
+    if (last == pending_.end()) return {};
+    auto callback = std::move(last->second.callback);
+    pending_.erase(last);
+    return callback;
+  }
+
   /// Advance time to the given point, firing all callbacks with deadline <= t.
   /// Callbacks are fired in deadline order (earliest first).
   void advance_to(TimePoint t) { advance_to_impl(t, std::nullopt); }

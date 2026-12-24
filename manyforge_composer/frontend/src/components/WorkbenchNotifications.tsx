@@ -188,22 +188,60 @@ export function NoticeRow({
 }
 
 /**
+ * Every reason readiness blocks Execute, as a warning-style row: the count and
+ * the first reason collapsed, every reason with its cause expanded. It exists
+ * only while Execute is blocked.
+ */
+export function ExecuteBlockedRow({ reasons }: { reasons: readonly string[] }) {
+  const [expanded, setExpanded] = useState(false);
+  if (reasons.length === 0) return null;
+  const summary = reasons.length === 1
+    ? reasons[0]!
+    : `${reasons.length} reasons block Execute · ${reasons[0]}`;
+  return (
+    <section
+      className={`workbench-notice-row severity-warning${expanded ? ' expanded' : ' collapsed'}`}
+      aria-label="Execute blocked"
+    >
+      <NotificationRail
+        label="Blocked"
+        summary={summary}
+        expanded={expanded}
+        onToggle={reasons.length === 1 && reasons[0]!.length < 90
+          ? undefined
+          : () => setExpanded((current) => !current)}
+        expandLabel="blocked reasons"
+      />
+      {expanded && (
+        <ul className="workbench-notice-lines" aria-label="Reasons blocking Execute">
+          {reasons.map((reason, index) => <li key={`${index}:${reason}`}>{reason}</li>)}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/**
  * The single notification location inside the viewer stage: errors (with the
- * Runtime/history view), then warnings, then activity.
+ * Runtime/history view), then what blocks Execute, then warnings, then activity.
  */
 export function WorkbenchNotificationStack({
   errorRow,
+  executeBlocked = [],
   warnings,
   activity,
 }: {
   errorRow: ReactNode;
+  executeBlocked?: readonly string[];
   warnings: readonly WorkbenchNotice[];
   activity: readonly WorkbenchNotice[];
 }) {
-  if (errorRow === null && warnings.length === 0 && activity.length === 0) return null;
+  if (errorRow === null && executeBlocked.length === 0 && warnings.length === 0
+    && activity.length === 0) return null;
   return (
     <div className="workbench-notification-stack" aria-label="ManyForge notifications">
       {errorRow}
+      <ExecuteBlockedRow reasons={executeBlocked} />
       <NoticeRow severity="warning" notices={warnings} />
       <NoticeRow severity="info" notices={activity} />
     </div>

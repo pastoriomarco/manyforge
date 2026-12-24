@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cmath>
 #include <map>
+#include <limits>
 #include <optional>
 #include <set>
 #include <span>
@@ -18,6 +19,8 @@
 
 #include "activation_generated_tool_internal.hpp"
 #include "content_identity_internal.hpp"
+#include "data_exchange_binding_internal.hpp"
+#include <manyforge_core/types/typed_error.hpp>
 #include "manyforge_core/types/command_schema.hpp"
 #include "manyforge_core/types/collision_world_snapshot.hpp"
 #include "manyforge_deployment/artifact_codec.hpp"
@@ -38,16 +41,22 @@ constexpr std::string_view kZeroDigest =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 constexpr std::size_t kMaximumIdentityBytes = 128U;
 constexpr std::size_t kMaximumCompiledNameBytes = 4096U;
+[[nodiscard]] std::string child_path(std::string_view parent,
+                                     std::string_view child) {
+  return std::string(parent) + "." + std::string(child);
+}
 
-[[noreturn]] void fail(std::string message) {
-  throw ProgramBindingError(std::move(message));
+/// One ManyForge validation finding: the schema path of the checked field
+/// (instance ids filled in, OD-518 D1) and its closed kind (D2).
+[[noreturn]] void fail(const std::string_view path, const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
 }
 
 [[nodiscard]] const CanonicalValue::Object& require_object(
     const CanonicalValue& value, std::string_view path) {
   const auto* object = std::get_if<CanonicalValue::Object>(&value.storage());
   if (object == nullptr) {
-    fail(std::string(path) + ": expected object");
+    fail(path, core::ProblemKind::wrong_type);
   }
   return *object;
 }
@@ -56,7 +65,7 @@ constexpr std::size_t kMaximumCompiledNameBytes = 4096U;
     const CanonicalValue& value, std::string_view path) {
   const auto* array = std::get_if<CanonicalValue::Array>(&value.storage());
   if (array == nullptr) {
-    fail(std::string(path) + ": expected array");
+    fail(path, core::ProblemKind::wrong_type);
   }
   return *array;
 }
@@ -65,7 +74,7 @@ constexpr std::size_t kMaximumCompiledNameBytes = 4096U;
     const CanonicalValue& value, std::string_view path) {
   const auto* string = std::get_if<std::string>(&value.storage());
   if (string == nullptr) {
-    fail(std::string(path) + ": expected string");
+    fail(path, core::ProblemKind::wrong_type);
   }
   return *string;
 }
@@ -77,8 +86,7 @@ constexpr std::size_t kMaximumCompiledNameBytes = 4096U;
       object.begin(), object.end(),
       [name](const auto& member) { return member.first == name; });
   if (found == object.end()) {
-    fail(std::string(path) + ": missing required field '" +
-         std::string(name) + "'");
+    fail(child_path(path, name), core::ProblemKind::missing);
   }
   return found->second;
 }
@@ -87,12 +95,12 @@ void require_exact_fields(const CanonicalValue::Object& object,
                           std::initializer_list<std::string_view> expected,
                           std::string_view path) {
   if (object.size() != expected.size()) {
-    fail(std::string(path) + ": unexpected field count");
+    fail(path, core::ProblemKind::cardinality);
   }
   for (const auto& [name, unused] : object) {
     (void)unused;
     if (std::find(expected.begin(), expected.end(), name) == expected.end()) {
-      fail(std::string(path) + ": unknown field '" + name + "'");
+      fail(child_path(path, name), core::ProblemKind::unknown_member);
     }
   }
   for (const std::string_view name : expected) {
@@ -110,7 +118,7 @@ void require_fields(const CanonicalValue::Object &object,
     (void)unused;
     if (std::find(required.begin(), required.end(), name) == required.end() &&
         std::find(optional.begin(), optional.end(), name) == optional.end())
-      fail(std::string(path) + ": unknown field '" + name + "'");
+      fail(child_path(path, name), core::ProblemKind::unknown_member);
   }
 }
 
@@ -120,11 +128,6 @@ const CanonicalValue *find_member(const CanonicalValue::Object &object,
       std::find_if(object.begin(), object.end(),
                    [&](const auto &row) { return row.first == name; });
   return found == object.end() ? nullptr : &found->second;
-}
-
-[[nodiscard]] std::string child_path(std::string_view parent,
-                                     std::string_view child) {
-  return std::string(parent) + "." + std::string(child);
 }
 
 [[nodiscard]] std::string index_path(std::string_view parent,
@@ -145,20 +148,20 @@ void require_identity(std::string_view value, std::string_view path) {
         return is_ascii_alphanumeric(byte) || byte == '.' || byte == '_' ||
                byte == '-';
       })) {
-    fail(std::string(path) + ": invalid bounded portable identity");
+    fail(path, core::ProblemKind::invalid_identifier);
   }
 }
 
 void require_digest(std::string_view value, std::string_view path) {
   if (!is_sha256_digest(value)) {
-    fail(std::string(path) + ": expected lowercase sha256 digest");
+    fail(path, core::ProblemKind::invalid_identifier);
   }
 }
 
 void require_text(std::string_view value, std::string_view path,
                   std::size_t maximum = kMaximumCompiledNameBytes) {
   if (value.empty() || value.size() > maximum) {
-    fail(std::string(path) + ": expected bounded non-empty text");
+    fail(path, core::ProblemKind::invalid_value);
   }
 }
 
@@ -181,21 +184,23 @@ void validate_node_policy(const core::ProgramNodePolicyDTO& policy,
                             (byte >= '0' && byte <= '9') || byte == '.' ||
                             byte == '_' || byte == '-';
                    })) {
-    fail(std::string(path) + ".instance_id: expected lower-case Program ID");
+    fail(child_path(path, "instance_id"), core::ProblemKind::invalid_identifier);
   }
   if (policy.recovery_policy.max_retries > core::kMaxProgramRecoveryRetries) {
-    fail(std::string(path) + ": recovery retry budget is out of range");
+    fail(child_path(path, "recovery_policy.max_retries"),
+         core::ProblemKind::out_of_range);
   }
   if (core::to_string(policy.recovery_policy.intervention_stop_scope).empty()) {
-    fail(std::string(path) + ": invalid intervention Stop scope");
+    fail(child_path(path, "recovery_policy.intervention_stop_scope"),
+         core::ProblemKind::invalid_value);
   }
   if (policy.operator_stop_policy != core::ProgramOperatorStopPolicy::kInherit &&
       policy.operator_stop_policy != core::ProgramOperatorStopPolicy::kHold &&
       policy.operator_stop_policy != core::ProgramOperatorStopPolicy::kContinue) {
-    fail(std::string(path) + ": invalid operator Stop policy");
+    fail(child_path(path, "operator_stop_policy"), core::ProblemKind::invalid_value);
   }
   if (is_default_node_policy(policy)) {
-    fail(std::string(path) + ": default node-policy rows must be omitted");
+    fail(path, core::ProblemKind::not_allowed);
   }
 }
 
@@ -211,7 +216,7 @@ void validate_node_policy(const core::ProgramNodePolicyDTO& policy,
   if (spelling == "continue") {
     return core::ProgramOperatorStopPolicy::kContinue;
   }
-  fail(std::string(path) + ": invalid operator Stop policy");
+  fail(child_path(path, "operator_stop_policy"), core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] std::uint8_t parse_policy_retries(const CanonicalValue& value,
@@ -220,7 +225,8 @@ void validate_node_policy(const core::ProgramNodePolicyDTO& policy,
   if (number == nullptr || !std::isfinite(*number) || *number < 0.0 ||
       *number > static_cast<double>(core::kMaxProgramRecoveryRetries) ||
       std::trunc(*number) != *number) {
-    fail(std::string(path) + ": expected integer in 0..255 (0 is Unlimited)");
+    fail(child_path(path, "recovery_policy.max_retries"),
+         core::ProblemKind::out_of_range);
   }
   return static_cast<std::uint8_t>(*number);
 }
@@ -252,14 +258,14 @@ void validate_node_policy(const core::ProgramNodePolicyDTO& policy,
     if (spelling == "own_groups") {
       stop_scope = core::ProgramInterventionStopScope::kOwnGroups;
     } else if (spelling != "all") {
-      fail(scope_path + ": expected all or own_groups");
+      fail(scope_path, core::ProblemKind::invalid_value);
     }
   }
   const auto& allow =
       require_member(recovery, "allow_intervention", recovery_path);
   if (!allow.is_bool()) {
-    fail(std::string(path) +
-         ".recovery_policy.allow_intervention: expected boolean");
+    fail(child_path(path, "recovery_policy.allow_intervention"),
+         core::ProblemKind::wrong_type);
   }
   const auto result = core::ProgramNodePolicyDTO{
       core::ProgramNodeInstanceId(require_string(
@@ -296,7 +302,7 @@ template <typename StrongType>
 
 void require_signal_name(std::string_view name, std::string_view path) {
   if (name.empty() || name.size() > 512U || name.find('\0') != std::string_view::npos)
-    fail(std::string(path) + ": expected a non-empty signal name of at most 512 bytes without NUL");
+    fail(child_path(path, "signal_name"), core::ProblemKind::invalid_identifier);
 }
 
 [[nodiscard]] core::ProgramTargetReferenceDTO parse_target_reference(
@@ -419,7 +425,7 @@ void sort_unique(std::vector<Value>& values, Key key, std::string_view path) {
                          [&](const Value& left, const Value& right) {
                            return key(left) == key(right);
                          }) != values.end()) {
-    fail(std::string(path) + ": duplicate canonical key");
+    fail(path, core::ProblemKind::duplicate);
   }
 }
 
@@ -447,7 +453,7 @@ void validate_source_record(const core::RetainedSourceRecordDTO& record,
 
 void normalize_and_validate(core::ProgramBindingDTO& value) {
   if (value.api_version != core::kProgramBindingApiVersion) {
-    fail("program_binding.api_version: expected manyforge.program_binding.v4");
+    fail("program_binding.api_version", core::ProblemKind::invalid_value);
   }
   require_digest(value.program_binding_id.value(),
                  "program_binding.program_binding_id");
@@ -469,7 +475,7 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
 
   if (value.component_bindings.size() > core::kMaxProgramRoleBindings ||
       value.target_bindings.size() > core::kMaxProgramRoleBindings) {
-    fail("program binding role tables violate fixed bounds");
+    fail("program_binding", core::ProblemKind::too_large);
   }
 
   for (auto& component : value.component_bindings) {
@@ -480,7 +486,7 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
                    "component_bindings.component_type_revision");
     if (component.model_bindings.size() >
         core::kMaxProgramNestedRoleBindings) {
-      fail("component model-role binding table exceeds fixed bound");
+      fail("component_bindings.model_bindings", core::ProblemKind::too_large);
     }
     for (const auto& model : component.model_bindings) {
       require_identity(model.model_role_id.value(),
@@ -510,7 +516,7 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
         target.resource_role_bindings.size() > core::kMaxProgramNestedRoleBindings ||
         target.capability_bindings.size() > core::kMaxProgramCapabilityBindings ||
         (target.robot_tcps && target.robot_tcps->size() > core::kMaxProgramNestedRoleBindings))
-      fail("target nested binding table exceeds fixed bound");
+      fail("target_bindings", core::ProblemKind::too_large);
     for (const auto& ref : target.frame_references) validate_frame_reference(ref, "frame_references");
     for (const auto& ref : target.collision_body_references) validate_body_reference(ref, "collision_body_references");
     for (const auto& ref : target.signal_references) validate_signal_reference(ref, "signal_references");
@@ -526,7 +532,7 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
         require_digest(tcp.frame.model_revision.value(), "robot_tcps.frame.model_revision");
         require_text(tcp.frame.compiled_frame_name, "robot_tcps.frame.compiled_frame_name");
         if (tcp.entry.frame != tcp.frame.reference || tcp.contact_body_role_ids.size() > core::kMaxProgramNestedRoleBindings)
-          fail("robot TCP entry/frame correspondence is malformed");
+          fail("target_bindings.robot_tcps", core::ProblemKind::mismatch);
         for (const auto& role : tcp.contact_body_role_ids) require_identity(role.value(), "robot_tcps.contact_body_role_ids");
         sort_unique(tcp.contact_body_role_ids, [](const auto& role) { return role; }, "robot_tcps.contact_body_role_ids");
       }
@@ -535,15 +541,15 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
     if (target.pneumatic_io) {
       auto& route = *target.pneumatic_io;
       if (route.outputs.empty() || route.outputs.size() > 2U || route.inputs.size() > 4U)
-        fail("pneumatic I/O binding has invalid row counts");
-      for (const auto& row : route.outputs) validate_signal_reference(row.signal, "pneumatic output signal");
-      sort_unique(route.outputs, [](const auto& row) { return row.signal; }, "pneumatic output bindings");
+        fail("pneumatic_io", core::ProblemKind::cardinality);
+      for (const auto& row : route.outputs) validate_signal_reference(row.signal, "pneumatic_io.outputs.signal");
+      sort_unique(route.outputs, [](const auto& row) { return row.signal; }, "pneumatic_io.outputs");
       for (const auto& row : route.inputs) {
         if (row.input != "open" && row.input != "closed" && row.input != "pressure" && row.input != "workpiece_grasped")
-          fail("pneumatic input binding has an unknown input");
-        validate_signal_reference(row.signal, "pneumatic input signal");
+          fail("pneumatic_io.inputs", core::ProblemKind::invalid_value);
+        validate_signal_reference(row.signal, "pneumatic_io.inputs.signal");
       }
-      sort_unique(route.inputs, [](const auto& row) { return row.input; }, "pneumatic input bindings");
+      sort_unique(route.inputs, [](const auto& row) { return row.input; }, "pneumatic_io.inputs");
     }
 
     for (const auto& resource : target.resource_role_bindings) {
@@ -554,7 +560,7 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
               resource.compiled_resource_names.size() ||
           resource.resource_ids.size() >
               core::kMaxProgramNestedRoleBindings) {
-        fail("resource role binding correspondence is empty or malformed");
+        fail("resource_role_bindings", core::ProblemKind::cardinality);
       }
       std::set<core::ResourceId> resource_ids;
       std::set<std::string> compiled_names;
@@ -567,7 +573,7 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
         if (!resource_ids.insert(resource.resource_ids[index]).second ||
             !compiled_names.insert(resource.compiled_resource_names[index])
                  .second) {
-          fail("resource role binding contains duplicate correspondence");
+          fail("resource_role_bindings", core::ProblemKind::duplicate);
         }
       }
     }
@@ -582,7 +588,7 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
                      "capability_bindings.capability_definition_revision");
       if (!capability.control_binding.has_value() &&
           !capability.capability_provider_binding.has_value()) {
-        fail("capability binding has no control or provider resolution");
+        fail("capability_bindings", core::ProblemKind::missing);
       }
       if (capability.control_binding.has_value()) {
         require_identity(
@@ -621,7 +627,7 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
   if (value.frame_bindings.size() > core::kMaxProgramRoleBindings ||
       value.collision_body_bindings.size() > core::kMaxProgramRoleBindings ||
       value.signal_bindings.size() > core::kMaxProgramRoleBindings)
-    fail("program binding reference tables exceed fixed bounds");
+    fail("program_binding", core::ProblemKind::too_large);
   for (auto& frame : value.frame_bindings) {
     validate_frame_reference(frame.reference, "frame_bindings.reference");
     require_identity(frame.model_instance_id.value(), "frame_bindings.model_instance_id");
@@ -633,11 +639,11 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
     validate_body_reference(body.reference, "collision_body_bindings.reference");
     require_identity(body.model_instance_id.value(), "collision_body_bindings.model_instance_id");
     require_digest(body.model_revision.value(), "collision_body_bindings.model_revision");
-    if (body.compiled_collision_body_names.empty() || body.compiled_collision_body_names.size() > core::kMaxProgramNestedRoleBindings) fail("collision-body correspondence is empty or too large");
+    if (body.compiled_collision_body_names.empty() || body.compiled_collision_body_names.size() > core::kMaxProgramNestedRoleBindings) fail("collision_body_bindings.compiled_collision_body_names", core::ProblemKind::cardinality);
     std::set<std::string> names;
     for (const auto& name : body.compiled_collision_body_names) {
       require_text(name, "collision_body_bindings.compiled_collision_body_names");
-      if (!names.insert(name).second) fail("collision-body binding contains duplicate names");
+      if (!names.insert(name).second) fail("collision_body_bindings.compiled_collision_body_names", core::ProblemKind::duplicate);
     }
   }
   sort_unique(value.collision_body_bindings, [](const auto& row) { return row.reference; }, "collision_body_bindings");
@@ -650,24 +656,24 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
         signal.value_type != core::IoSignalValueType::kBoolean ||
         (signal.direction != core::IoSignalDirection::kInput && signal.direction != core::IoSignalDirection::kOutput) ||
         (signal.transition_capability != core::IoTransitionCapability::kSampledOnly && signal.transition_capability != core::IoTransitionCapability::kCaptured))
-      fail("signal binding has an unsupported value contract");
+      fail("signal_bindings", core::ProblemKind::invalid_value);
   }
   sort_unique(value.signal_bindings, [](const auto& row) { return row.reference; }, "signal_bindings");
   for (auto& target : value.target_bindings) {
     const auto component = std::lower_bound(value.component_bindings.begin(), value.component_bindings.end(), target.target.component_id,
         [](const auto& row, const auto& key) { return row.component_id < key; });
     if (component == value.component_bindings.end() || component->component_id != target.target.component_id)
-      fail("target has no exact component binding");
+      fail("target_bindings", core::ProblemKind::unknown_reference);
     for (const auto& ref : target.frame_references) {
       const auto row = std::lower_bound(value.frame_bindings.begin(), value.frame_bindings.end(), ref, [](const auto& item, const auto& key) { return item.reference < key; });
-      if (row == value.frame_bindings.end() || row->reference != ref) fail("target frame reference is absent");
+      if (row == value.frame_bindings.end() || row->reference != ref) fail("target_bindings.frame_references", core::ProblemKind::missing);
     }
     if (target.frame_associations.size() != target.frame_references.size())
-      fail("target frame associations do not cover the exact frame references");
+      fail("target_bindings.frame_associations", core::ProblemKind::cardinality);
     for (auto& association : target.frame_associations) {
       validate_frame_reference(association.frame, "frame_associations.frame");
       if (association.contact_body_role_ids.size() > core::kMaxProgramNestedRoleBindings)
-        fail("frame contact-body role binding exceeds fixed bound");
+        fail("target_bindings.frame_associations", core::ProblemKind::too_large);
       for (const auto& role : association.contact_body_role_ids)
         require_identity(role.value(), "frame_associations.contact_body_role_ids");
       sort_unique(association.contact_body_role_ids, [](const auto& role) { return role; },
@@ -678,7 +684,7 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
     for (std::size_t index = 0; index < target.frame_references.size(); ++index) {
       const auto& association = target.frame_associations[index];
       if (association.frame != target.frame_references[index])
-        fail("target frame association selects another frame");
+        fail("target_bindings.frame_associations", core::ProblemKind::mismatch);
       const auto frame = std::lower_bound(value.frame_bindings.begin(), value.frame_bindings.end(), association.frame,
           [](const auto& row, const auto& key) { return row.reference < key; });
       for (const auto& role : association.contact_body_role_ids) {
@@ -687,26 +693,26 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
             [](const auto& row, const auto& key) { return row.reference < key; });
         if (body == value.collision_body_bindings.end() || body->reference != ref ||
             body->model_instance_id != frame->model_instance_id || body->model_revision != frame->model_revision)
-          fail("target frame contact body does not resolve to the same retained model");
+          fail("target_bindings.frame_associations", core::ProblemKind::mismatch);
       }
     }
     for (const auto& ref : target.collision_body_references) {
       const auto row = std::lower_bound(value.collision_body_bindings.begin(), value.collision_body_bindings.end(), ref, [](const auto& item, const auto& key) { return item.reference < key; });
-      if (row == value.collision_body_bindings.end() || row->reference != ref) fail("target body reference is absent");
+      if (row == value.collision_body_bindings.end() || row->reference != ref) fail("target_bindings.collision_body_references", core::ProblemKind::missing);
     }
     for (const auto& ref : target.signal_references) {
       const auto row = std::lower_bound(value.signal_bindings.begin(), value.signal_bindings.end(), ref, [](const auto& item, const auto& key) { return item.reference < key; });
-      if (row == value.signal_bindings.end() || row->reference != ref || row->target != target.target) fail("target signal reference is absent or selects another target");
+      if (row == value.signal_bindings.end() || row->reference != ref || row->target != target.target) fail("target_bindings.signal_references", core::ProblemKind::unknown_reference);
     }
     if (target.pneumatic_io) {
-      if (std::none_of(target.capability_bindings.begin(), target.capability_bindings.end(), [](const auto& row) { return row.capability_id.value() == "tool.gripper.command"; })) fail("pneumatic I/O mapping requires a gripper command target");
+      if (std::none_of(target.capability_bindings.begin(), target.capability_bindings.end(), [](const auto& row) { return row.capability_id.value() == "tool.gripper.command"; })) fail("target_bindings.pneumatic_io", core::ProblemKind::missing);
       const auto check = [&](const auto& route, core::IoSignalDirection direction) {
         const auto signal = std::lower_bound(value.signal_bindings.begin(), value.signal_bindings.end(), route.signal, [](const auto& row, const auto& key) { return row.reference < key; });
-        if (signal == value.signal_bindings.end() || signal->reference != route.signal || signal->direction != direction || signal->value_type != core::IoSignalValueType::kBoolean) fail("pneumatic signal is absent or has wrong direction");
+        if (signal == value.signal_bindings.end() || signal->reference != route.signal || signal->direction != direction || signal->value_type != core::IoSignalValueType::kBoolean) fail("target_bindings.pneumatic_io", core::ProblemKind::unknown_reference);
         const auto selected = std::lower_bound(value.target_bindings.begin(), value.target_bindings.end(), signal->target, [](const auto& row, const auto& key) { return row.target < key; });
-        if (selected == value.target_bindings.end() || selected->target != signal->target || !std::binary_search(selected->signal_references.begin(), selected->signal_references.end(), route.signal)) fail("pneumatic signal target is absent");
+        if (selected == value.target_bindings.end() || selected->target != signal->target || !std::binary_search(selected->signal_references.begin(), selected->signal_references.end(), route.signal)) fail("target_bindings.pneumatic_io", core::ProblemKind::unknown_reference);
         const auto capability = direction == core::IoSignalDirection::kOutput ? "io.gpio.set_output" : "io.gpio.get_input";
-        if (std::none_of(selected->capability_bindings.begin(), selected->capability_bindings.end(), [&](const auto& row) { return row.capability_id.value() == capability; })) fail("pneumatic target has no required capability");
+        if (std::none_of(selected->capability_bindings.begin(), selected->capability_bindings.end(), [&](const auto& row) { return row.capability_id.value() == capability; })) fail("target_bindings.pneumatic_io", core::ProblemKind::missing);
       };
       for (const auto& row : target.pneumatic_io->outputs) check(row, core::IoSignalDirection::kOutput);
       for (const auto& row : target.pneumatic_io->inputs) check(row, core::IoSignalDirection::kInput);
@@ -714,7 +720,7 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
   }
 
   if (value.node_policies.size() > core::kMaxProgramNodePolicies) {
-    fail("program binding node-policy table exceeds Program tree-node bound");
+    fail("program_binding.node_policies", core::ProblemKind::too_large);
   }
   for (const auto& policy : value.node_policies) {
     validate_node_policy(policy, "program_binding.node_policies");
@@ -723,8 +729,45 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
               [](const auto& policy) { return policy.instance_id; },
               "program_binding.node_policies");
 
+  constexpr std::string_view exchange_path = "program_binding.data_exchange_bindings";
+  if (value.data_exchange_bindings.size() > core::kMaxProgramTreeNodes)
+    fail(exchange_path, core::ProblemKind::too_large);
+  const auto require_exchange_type = [&](const std::string& type) {
+    if (type != "bool" && type != "int64" && type != "float64" &&
+        type != "string" && type != "stored_pose")
+      fail(exchange_path, core::ProblemKind::invalid_value);
+  };
+  for (auto& binding : value.data_exchange_bindings) {
+    require_identity(binding.node_instance_id, child_path(exchange_path, "node_instance_id"));
+    require_identity(binding.component_id, child_path(exchange_path, "component_id"));
+    require_text(binding.operation, child_path(exchange_path, "operation"), kMaximumIdentityBytes);
+    if (binding.inputs.size() > core::kMaxProgramTreeNodes ||
+        binding.outputs.size() > core::kMaxProgramTreeNodes)
+      fail(exchange_path, core::ProblemKind::too_large);
+    std::set<std::string_view> names;
+    for (const auto& input : binding.inputs) {
+      require_text(input.name, child_path(exchange_path, "inputs.name"), kMaximumIdentityBytes);
+      require_exchange_type(input.type);
+      if (!names.insert(input.name).second)
+        fail(child_path(exchange_path, "inputs.name"), core::ProblemKind::duplicate);
+    }
+    std::set<std::string_view> keys;
+    for (const auto& output : binding.outputs) {
+      require_text(output.key, child_path(exchange_path, "outputs.key"), kMaximumIdentityBytes);
+      require_exchange_type(output.type);
+      if (!keys.insert(output.key).second)
+        fail(child_path(exchange_path, "outputs.key"), core::ProblemKind::duplicate);
+    }
+    sort_unique(binding.inputs, [](const auto& row) { return row.index; },
+                child_path(exchange_path, "inputs"));
+    sort_unique(binding.outputs, [](const auto& row) { return row.index; },
+                child_path(exchange_path, "outputs"));
+  }
+  sort_unique(value.data_exchange_bindings, [](const auto& row) { return row.node_instance_id; },
+              exchange_path);
+
   if (value.collision_rule_bodies.size() > core::kMaxProgramRoleBindings) {
-    fail("collision-rule body table exceeds fixed bound");
+    fail("collision_rule_bodies", core::ProblemKind::too_large);
   }
   for (const auto& body : value.collision_rule_bodies) {
     validate_body_reference(body.body, "collision_rule_bodies.body");
@@ -739,7 +782,7 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
     if (body.collision_body_ids.empty() ||
         body.collision_body_ids.size() >
             core::kMaxProgramNestedRoleBindings) {
-      fail("collision-rule body binding has an invalid body-id count");
+      fail("collision_rule_bodies.collision_body_ids", core::ProblemKind::cardinality);
     }
     for (std::size_t index = 0U; index < body.collision_body_ids.size();
          ++index) {
@@ -749,20 +792,20 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
           core::make_component_collision_body_id(
               body.body.component_id, body.model_instance_id,
               body.body.collision_body_id, index)) {
-        fail("collision-rule body id differs from its exact resolved scope");
+        fail("collision_rule_bodies.collision_body_ids", core::ProblemKind::mismatch);
       }
     }
 
     const auto collision = std::lower_bound(value.collision_body_bindings.begin(), value.collision_body_bindings.end(), body.body,
         [](const auto& row, const auto& key) { return row.reference < key; });
     if (collision == value.collision_body_bindings.end() || collision->reference != body.body || collision->model_instance_id != body.model_instance_id || collision->model_revision != body.model_revision || collision->compiled_collision_body_names.size() != body.collision_body_ids.size())
-      fail("collision-rule body differs from its collision-body binding");
+      fail("collision_rule_bodies", core::ProblemKind::mismatch);
     if (body.model_role_id) {
       const auto component = std::lower_bound(value.component_bindings.begin(), value.component_bindings.end(), body.body.component_id,
           [](const auto& row, const auto& key) { return row.component_id < key; });
       if (component == value.component_bindings.end() || component->component_id != body.body.component_id ||
           std::count_if(component->model_bindings.begin(), component->model_bindings.end(), [&](const auto& model) { return model.model_role_id == *body.model_role_id && model.model_instance_id == body.model_instance_id && model.model_revision == body.model_revision; }) != 1)
-        fail("collision-rule body model role differs from the component binding");
+        fail("collision_rule_bodies", core::ProblemKind::mismatch);
     }
   }
   sort_unique(value.collision_rule_bodies,
@@ -772,7 +815,7 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
   // OD-371: every slider is one of the collision-rule bodies; a unit axis,
   // a stroke and a step above 0.
   if (value.collision_rule_spring_sliders.size() > core::kMaxProgramRoleBindings) {
-    fail("collision-rule spring slider table exceeds fixed bound");
+    fail("collision_rule_spring_sliders", core::ProblemKind::too_large);
   }
   for (const auto& slider : value.collision_rule_spring_sliders) {
     validate_body_reference(slider.body, "collision_rule_spring_sliders.body");
@@ -780,14 +823,14 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
         value.collision_rule_bodies.begin(), value.collision_rule_bodies.end(),
         slider.body, [](const auto& row, const auto& key) { return row.body < key; });
     if (body == value.collision_rule_bodies.end() || body->body != slider.body) {
-      fail("collision-rule spring slider is not a collision-rule body");
+      fail("collision_rule_spring_sliders", core::ProblemKind::unknown_reference);
     }
     const double length = std::hypot(slider.axis[0], slider.axis[1], slider.axis[2]);
     if (!std::isfinite(length) || std::abs(length - 1.0) > 1e-9 ||
         !std::isfinite(slider.stroke_m) || !(slider.stroke_m > 0.0) ||
         !std::isfinite(slider.max_compression_step_m) ||
         !(slider.max_compression_step_m > 0.0)) {
-      fail("collision-rule spring slider has an invalid axis, stroke or step");
+      fail("collision_rule_spring_sliders", core::ProblemKind::invalid_value);
     }
   }
   sort_unique(value.collision_rule_spring_sliders,
@@ -801,7 +844,7 @@ void normalize_and_validate(core::ProgramBindingDTO& value) {
           core::kMaxProgramBindingProvenanceRecords ||
       value.provenance.resolved_output_records.size() >
           core::kMaxProgramBindingProvenanceRecords) {
-    fail("program binding provenance exceeds fixed record bounds");
+    fail("program_binding.provenance", core::ProblemKind::too_large);
   }
   for (const auto& record : value.provenance.source_records) {
     validate_source_record(record, "program_binding.provenance.source_records");
@@ -964,14 +1007,14 @@ template <typename StrongType>
                                 StopEvidencePolicyId,
                                 StopEvidencePolicyRevision)
 #undef MANYFORGE_PARSE_SOURCE_RECORD
-  fail(std::string(path) + ": unknown catalog record kind");
+    fail(path, core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] std::vector<core::RetainedSourceRecordDTO>
 parse_source_records(const CanonicalValue& value, std::string_view path) {
   const auto& array = require_array(value, path);
   if (array.size() > core::kMaxProgramBindingProvenanceRecords) {
-    fail(std::string(path) + ": record table exceeds fixed bound");
+    fail(path, core::ProblemKind::too_large);
   }
   std::vector<core::RetainedSourceRecordDTO> result;
   result.reserve(array.size());
@@ -986,7 +1029,7 @@ parse_source_records(const CanonicalValue& value, std::string_view path) {
   const auto& array = require_array(value, path);
   if ((nonempty && array.empty()) ||
       array.size() > core::kMaxProgramNestedRoleBindings) {
-    fail(std::string(path) + ": correspondence violates fixed bounds");
+    fail(path, core::ProblemKind::too_large);
   }
   std::vector<std::string> result;
   result.reserve(array.size());
@@ -1004,7 +1047,7 @@ template <typename StrongType>
   const auto& array = require_array(value, path);
   if ((nonempty && array.empty()) ||
       array.size() > core::kMaxProgramNestedRoleBindings) {
-    fail(std::string(path) + ": correspondence violates fixed bounds");
+    fail(path, core::ProblemKind::too_large);
   }
   std::vector<StrongType> result;
   result.reserve(array.size());
@@ -1020,7 +1063,7 @@ template <typename Parse>
                                          std::string_view path, Parse parse) {
   const auto& rows = require_array(value, path);
   if (rows.size() > core::kMaxProgramNestedRoleBindings)
-    fail(std::string(path) + ": exceeds fixed bound");
+    fail(path, core::ProblemKind::too_large);
   using T = decltype(parse(rows.front(), path));
   std::vector<T> result;
   result.reserve(rows.size());
@@ -1051,10 +1094,10 @@ template <typename Parse>
   constexpr std::string_view label = "program_binding.collision_rule_spring_sliders";
   const auto& rows = require_array(*value, label);
   if (rows.empty() || rows.size() > core::kMaxProgramRoleBindings)
-    fail(std::string(label) + ": is absent when empty and within its bound");
+    fail(label, core::ProblemKind::cardinality);
   const auto number = [](const CanonicalValue& member, const std::string& path) {
     const auto* result = std::get_if<double>(&member.storage());
-    if (result == nullptr) fail(path + ": expected a number");
+    if (result == nullptr) fail(path, core::ProblemKind::wrong_type);
     return *result;
   };
   std::vector<core::ProgramSpringSliderBindingDTO> result;
@@ -1064,7 +1107,7 @@ template <typename Parse>
     const auto& row = require_object(rows[index], path);
     require_exact_fields(row, {"body", "axis", "stroke_m", "max_compression_step_m"}, path);
     const auto& axis = require_array(require_member(row, "axis", path), child_path(path, "axis"));
-    if (axis.size() != 3U) fail(child_path(path, "axis") + ": expected 3 numbers");
+    if (axis.size() != 3U) fail(child_path(path, "axis"), core::ProblemKind::cardinality);
     core::ProgramSpringSliderBindingDTO slider{
         parse_body_reference(require_member(row, "body", path), child_path(path, "body"))};
     for (std::size_t axis_index = 0U; axis_index < 3U; ++axis_index)
@@ -1074,6 +1117,67 @@ template <typename Parse>
         number(require_member(row, "max_compression_step_m", path),
                child_path(path, "max_compression_step_m"));
     result.push_back(std::move(slider));
+  }
+  return result;
+}
+
+[[nodiscard]] std::vector<core::ProgramDataExchangeBindingDTO> parse_data_exchange_bindings(
+    const CanonicalValue* value) {
+  if (value == nullptr) return {};
+  constexpr std::string_view label = "program_binding.data_exchange_bindings";
+  const auto& rows = require_array(*value, label);
+  if (rows.empty() || rows.size() > core::kMaxProgramTreeNodes)
+    fail(label, core::ProblemKind::cardinality);
+  const auto index_value = [](const CanonicalValue& member, const std::string& path) {
+    const auto* number = std::get_if<double>(&member.storage());
+    if (number == nullptr) fail(path, core::ProblemKind::wrong_type);
+    if (!std::isfinite(*number) || *number < 0.0 ||
+        *number > std::numeric_limits<std::uint32_t>::max() || std::trunc(*number) != *number)
+      fail(path, core::ProblemKind::out_of_range);
+    return static_cast<std::uint32_t>(*number);
+  };
+  std::vector<core::ProgramDataExchangeBindingDTO> result;
+  result.reserve(rows.size());
+  for (std::size_t index = 0; index < rows.size(); ++index) {
+    const auto path = index_path(label, index);
+    const auto& row = require_object(rows[index], path);
+    require_exact_fields(row, {"node_instance_id", "component_id", "operation",
+                               "operation_index", "cancellable", "inputs", "outputs",
+                               "max_fields", "max_text_bytes"}, path);
+    const auto field = [&](const CanonicalValue::Object& record, const std::string& where,
+                           const std::string_view name) {
+      return require_string(require_member(record, name, where), child_path(where, name));
+    };
+    const auto& cancellable = require_member(row, "cancellable", path);
+    if (!cancellable.is_bool()) fail(child_path(path, "cancellable"), core::ProblemKind::wrong_type);
+    core::ProgramDataExchangeBindingDTO binding{
+        field(row, path, "node_instance_id"), field(row, path, "component_id"),
+        field(row, path, "operation"),
+        index_value(require_member(row, "operation_index", path), child_path(path, "operation_index")),
+        cancellable.as_bool(), {}, {},
+        index_value(require_member(row, "max_fields", path), child_path(path, "max_fields")),
+        index_value(require_member(row, "max_text_bytes", path), child_path(path, "max_text_bytes"))};
+    const auto parse_ports = [&](const std::string_view member_name, const std::string_view name,
+                                 auto add_port) {
+      const auto ports_path = child_path(path, member_name);
+      const auto& ports = require_array(require_member(row, member_name, path), ports_path);
+      if (ports.size() > core::kMaxProgramTreeNodes)
+        fail(ports_path, core::ProblemKind::too_large);
+      for (std::size_t i = 0; i < ports.size(); ++i) {
+        const auto port_path = index_path(ports_path, i);
+        const auto& port = require_object(ports[i], port_path);
+        require_exact_fields(port, {name, "index", "type"}, port_path);
+        add_port(index_value(require_member(port, "index", port_path), child_path(port_path, "index")),
+                 field(port, port_path, name), field(port, port_path, "type"));
+      }
+    };
+    parse_ports("inputs", "name", [&](std::uint32_t i, std::string name, std::string type) {
+      binding.inputs.push_back({std::move(name), i, std::move(type)});
+    });
+    parse_ports("outputs", "key", [&](std::uint32_t i, std::string key, std::string type) {
+      binding.outputs.push_back({i, std::move(key), std::move(type)});
+    });
+    result.push_back(std::move(binding));
   }
   return result;
 }
@@ -1089,7 +1193,7 @@ template <typename Parse>
        "target_bindings", "frame_bindings", "collision_body_bindings",
        "signal_bindings", "node_policies", "collision_rule_bodies",
        "provenance"},
-      {"collision_rule_spring_sliders"}, "program_binding");
+      {"collision_rule_spring_sliders", "data_exchange_bindings"}, "program_binding");
 
   const auto& node_environment = require_object(
       require_member(root, "node_environment", "program_binding"),
@@ -1103,7 +1207,7 @@ template <typename Parse>
       require_member(root, "component_bindings", "program_binding"),
       "program_binding.component_bindings");
   if (component_values.size() > core::kMaxProgramRoleBindings) {
-    fail("program_binding.component_bindings: violates fixed bounds");
+    fail("program_binding.component_bindings", core::ProblemKind::too_large);
   }
   std::vector<core::ProgramComponentBindingDTO> components;
   components.reserve(component_values.size());
@@ -1120,7 +1224,7 @@ template <typename Parse>
         require_member(component, "model_bindings", path),
         child_path(path, "model_bindings"));
     if (model_values.size() > core::kMaxProgramNestedRoleBindings) {
-      fail(path + ": model role table exceeds fixed bound");
+      fail(path, core::ProblemKind::too_large);
     }
     std::vector<core::ProgramModelRoleBindingDTO> models;
     models.reserve(model_values.size());
@@ -1162,7 +1266,7 @@ template <typename Parse>
       require_member(root, "target_bindings", "program_binding"),
       "program_binding.target_bindings");
   if (target_values.size() > core::kMaxProgramRoleBindings) {
-    fail("program_binding.target_bindings: exceeds fixed bound");
+    fail("program_binding.target_bindings", core::ProblemKind::too_large);
   }
   std::vector<core::ProgramTargetBindingDTO> targets;
   targets.reserve(target_values.size());
@@ -1184,7 +1288,7 @@ template <typename Parse>
     const auto& association_values = require_array(
         require_member(target, "frame_associations", path), associations_path);
     if (association_values.size() > core::kMaxProgramNestedRoleBindings)
-      fail(associations_path + ": exceeds fixed bound");
+      fail(associations_path, core::ProblemKind::too_large);
     std::vector<core::ProgramTargetFrameAssociationDTO> associations;
     for (std::size_t i = 0; i < association_values.size(); ++i) {
       const auto association_path = index_path(associations_path, i);
@@ -1202,7 +1306,7 @@ template <typename Parse>
     const auto& resource_values = require_array(
         require_member(target, "resource_role_bindings", path), resources_path);
     if (resource_values.size() > core::kMaxProgramNestedRoleBindings) {
-      fail(resources_path + ": exceeds fixed bound");
+      fail(resources_path, core::ProblemKind::too_large);
     }
     resources.reserve(resource_values.size());
     for (std::size_t resource_index = 0U;
@@ -1234,7 +1338,7 @@ template <typename Parse>
     const auto& capability_values = require_array(
         require_member(target, "capability_bindings", path), capabilities_path);
     if (capability_values.size() > core::kMaxProgramCapabilityBindings) {
-      fail(capabilities_path + ": exceeds fixed bound");
+      fail(capabilities_path, core::ProblemKind::too_large);
     }
     capabilities.reserve(capability_values.size());
     for (std::size_t capability_index = 0U;
@@ -1344,7 +1448,7 @@ template <typename Parse>
         require_exact_fields(row, {"signal", "open_value", "close_value"}, path);
         const auto &open = require_member(row, "open_value", path);
         const auto &close = require_member(row, "close_value", path);
-        if (!open.is_bool() || !close.is_bool()) fail(path + ": pneumatic output values must be boolean");
+        if (!open.is_bool() || !close.is_bool()) fail(path, core::ProblemKind::wrong_type);
         decoded.outputs.push_back({
             parse_signal_reference(require_member(row, "signal", path), child_path(path, "signal")),
             open.as_bool(), close.as_bool()});
@@ -1365,7 +1469,7 @@ template <typename Parse>
       const auto tcps_path = child_path(path, "robot_tcps");
       const auto &values = require_array(*supplied, tcps_path);
       if (values.size() > core::kMaxProgramNestedRoleBindings)
-        fail(tcps_path + ": exceeds fixed bound");
+        fail(tcps_path, core::ProblemKind::too_large);
       robot_tcps->reserve(values.size());
       for (std::size_t tcp_index = 0U; tcp_index < values.size(); ++tcp_index) {
         const auto tcp_path = index_path(tcps_path, tcp_index);
@@ -1383,7 +1487,7 @@ template <typename Parse>
         const auto &component_default =
             require_member(tcp, "component_default", tcp_path);
         if (!end_effector.is_bool() || !component_default.is_bool())
-          fail(tcp_path + ": TCP marks must be boolean");
+          fail(tcp_path, core::ProblemKind::wrong_type);
         robot_tcps->push_back(core::ProgramRobotTcpBindingDTO{
             decoded_entry, decoded_frame,
             parse_identity_array<core::CollisionBodyRoleId>(
@@ -1407,7 +1511,7 @@ template <typename Parse>
       require_member(root, "node_policies", "program_binding"),
       "program_binding.node_policies");
   if (node_policy_values.size() > core::kMaxProgramNodePolicies) {
-    fail("program_binding.node_policies: exceeds Program tree-node bound");
+    fail("program_binding.node_policies", core::ProblemKind::too_large);
   }
   std::vector<core::ProgramNodePolicyDTO> node_policies;
   node_policies.reserve(node_policy_values.size());
@@ -1421,7 +1525,7 @@ template <typename Parse>
       require_member(root, "collision_rule_bodies", "program_binding"),
       "program_binding.collision_rule_bodies");
   if (rule_body_values.size() > core::kMaxProgramRoleBindings) {
-    fail("program_binding.collision_rule_bodies: exceeds fixed bound");
+    fail("program_binding.collision_rule_bodies", core::ProblemKind::too_large);
   }
   std::vector<core::ProgramCollisionRuleBodyBindingDTO> collision_rule_bodies;
   collision_rule_bodies.reserve(rule_body_values.size());
@@ -1467,12 +1571,12 @@ template <typename Parse>
       "program_binding.provenance");
 
   const auto& frame_values = require_array(require_member(root, "frame_bindings", "program_binding"), "program_binding.frame_bindings");
-  if (frame_values.size() > core::kMaxProgramRoleBindings) fail("frame bindings exceed fixed bound");
+  if (frame_values.size() > core::kMaxProgramRoleBindings) fail("program_binding.frame_bindings", core::ProblemKind::too_large);
   std::vector<core::ProgramFrameBindingDTO> root_frames;
   for (std::size_t i = 0; i < frame_values.size(); ++i)
     root_frames.push_back(parse_frame_binding(frame_values[i], index_path("program_binding.frame_bindings", i)));
   const auto& body_values = require_array(require_member(root, "collision_body_bindings", "program_binding"), "program_binding.collision_body_bindings");
-  if (body_values.size() > core::kMaxProgramRoleBindings) fail("body bindings exceed fixed bound");
+  if (body_values.size() > core::kMaxProgramRoleBindings) fail("program_binding.collision_body_bindings", core::ProblemKind::too_large);
   std::vector<core::ProgramCollisionBodyBindingDTO> root_bodies;
   for (std::size_t i = 0; i < body_values.size(); ++i) {
     const auto path = index_path("program_binding.collision_body_bindings", i);
@@ -1484,7 +1588,7 @@ template <typename Parse>
         parse_string_array(require_member(row, "compiled_collision_body_names", path), child_path(path, "compiled_collision_body_names"), true)});
   }
   const auto& signal_values = require_array(require_member(root, "signal_bindings", "program_binding"), "program_binding.signal_bindings");
-  if (signal_values.size() > core::kMaxProgramRoleBindings) fail("signal bindings exceed fixed bound");
+  if (signal_values.size() > core::kMaxProgramRoleBindings) fail("program_binding.signal_bindings", core::ProblemKind::too_large);
   std::vector<core::ProgramSignalBindingDTO> root_signals;
   for (std::size_t i = 0; i < signal_values.size(); ++i) {
     const auto path = index_path("program_binding.signal_bindings", i);
@@ -1493,7 +1597,7 @@ template <typename Parse>
     const auto& type = require_string(require_member(row, "value_type", path), path);
     const auto& direction = require_string(require_member(row, "direction", path), path);
     const auto& transition = require_string(require_member(row, "transition_capability", path), path);
-    if (type != "bool" || (direction != "input" && direction != "output") || (transition != "sampled_only" && transition != "captured")) fail(path + ": unsupported signal binding contract");
+    if (type != "bool" || (direction != "input" && direction != "output") || (transition != "sampled_only" && transition != "captured")) fail(path, core::ProblemKind::invalid_value);
     root_signals.push_back({parse_signal_reference(require_member(row, "reference", path), child_path(path, "reference")),
         parse_target_reference(require_member(row, "target", path), child_path(path, "target")),
         parse_identity<core::RuntimeUnitId>(require_member(row, "runtime_unit_id", path), child_path(path, "runtime_unit_id")),
@@ -1552,11 +1656,12 @@ template <typename Parse>
       std::move(collision_rule_bodies),
       std::move(node_policies),
       parse_spring_sliders(find_member(root, "collision_rule_spring_sliders")),
+      parse_data_exchange_bindings(find_member(root, "data_exchange_bindings")),
   };
   core::ProgramBindingDTO normalized = result;
   normalize_and_validate(normalized);
   if (normalized != result) {
-    fail("program binding arrays are not in canonical order");
+    fail("program_binding", core::ProblemKind::not_canonical);
   }
   return result;
 }
@@ -1601,8 +1706,7 @@ void verify_source_records_against_bundle(
         },
         record);
     if (!exists) {
-      fail(std::string(path) +
-           ": provenance row is absent from the exact retained catalog");
+      fail(path, core::ProblemKind::unknown_reference);
     }
   }
 }
@@ -1712,7 +1816,7 @@ void verify_provider_target(
       },
       provider.target);
   if (!matches) {
-    fail("capability provider binding has the wrong retained scope target");
+    fail("capability_provider_bindings", core::ProblemKind::mismatch);
   }
 }
 
@@ -1727,14 +1831,56 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
       binding.node_environment != bundle.catalogs.node_environment ||
       retained_model_map.query().retained_bundle_id !=
           retained_bundle.retained_bundle_id()) {
-    fail("program binding selects another bundle, graph, node environment, or model map");
+    fail("program_binding", core::ProblemKind::mismatch);
   }
   if (!verify_retained_bundle_identity(retained_bundle)) {
-    fail("selected retained bundle no longer passes its intrinsic identity proof");
+    fail("retained_bundle", core::ProblemKind::integrity_failed);
+  }
+  if (!binding.data_exchange_bindings.empty()) {
+    const auto devices = detail::data_exchange_devices(retained_bundle);
+    constexpr std::string_view path = "program_binding.data_exchange_bindings";
+    const auto type_matches = [](const data::Field& field, const std::string& type) {
+      return data::schema::types[static_cast<std::size_t>(field.type)] == type;
+    };
+    for (const auto& exchange : binding.data_exchange_bindings) {
+      const auto device = devices.find(exchange.component_id);
+      if (device == devices.end())
+        fail(child_path(path, "component_id"), core::ProblemKind::unknown_reference);
+      if (exchange.operation_index >= device->second.operations.size())
+        fail(child_path(path, "operation_index"), core::ProblemKind::unknown_reference);
+      const auto& operation = device->second.operations[exchange.operation_index];
+      if (operation.name != exchange.operation ||
+          exchange.cancellable != (operation.stop == data::Stop::cancellable))
+        fail(path, core::ProblemKind::mismatch);
+      if (detail::data_exchange_bounds(operation) !=
+          std::pair{exchange.max_fields, exchange.max_text_bytes})
+        fail(path, core::ProblemKind::mismatch);
+      for (const auto& input : exchange.inputs) {
+        if (input.index >= operation.inputs.size() ||
+            operation.inputs[input.index].key != input.name ||
+            !type_matches(operation.inputs[input.index], input.type))
+          fail(child_path(path, "inputs"), core::ProblemKind::mismatch);
+      }
+      auto input = exchange.inputs.begin();
+      for (std::size_t index = 0; index < operation.inputs.size(); ++index) {
+        if (input != exchange.inputs.end() && input->index == index) {
+          ++input;
+        } else if (operation.inputs[index].presence == data::Presence::required) {
+          fail(child_path(path, "inputs"), core::ProblemKind::missing);
+        }
+      }
+      for (const auto& output : exchange.outputs) {
+        if (output.index >= operation.outputs.size() ||
+            !type_matches(operation.outputs[output.index], output.type))
+          fail(child_path(path, "outputs"), core::ProblemKind::mismatch);
+        if (!detail::data_exchange_output_fits_blackboard(operation.outputs[output.index]))
+          fail(child_path(path, "outputs"), core::ProblemKind::out_of_range);
+      }
+    }
   }
   const auto io_catalog = ResolveCompiledIoSignalCatalog(graph);
   if (!io_catalog.ok())
-    fail(io_catalog.error().details.at("reason"));
+    throw core::TypedError(io_catalog.error());
 
   for (const auto& component_binding : binding.component_bindings) {
     const auto* component =
@@ -1743,7 +1889,7 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
         component->component_type_id != component_binding.component_type_id ||
         component->component_type_revision !=
             component_binding.component_type_revision) {
-      fail("component role binding differs from the exact retained component");
+      fail("component_bindings", core::ProblemKind::mismatch);
     }
     for (const auto& model_binding : component_binding.model_bindings) {
       const auto* graph_role = find_exactly_one<core::ModelRoleBindingDTO>(
@@ -1755,7 +1901,7 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
       if (graph_role == nullptr || model == nullptr ||
           graph_role->model_instance_id != model_binding.model_instance_id ||
           model->model_revision != model_binding.model_revision) {
-        fail("component model-role binding differs from the retained graph");
+        fail("component_bindings.model_bindings", core::ProblemKind::mismatch);
       }
     }
   }
@@ -1763,12 +1909,12 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
   for (const auto& frame_binding : binding.frame_bindings) {
     const auto matches = find_program_frame_matches(frame_binding.reference, retained_model_map);
     if (matches.size() != 1U || matches.front() != frame_binding)
-      fail("frame binding differs from the exact retained model map");
+      fail("frame_bindings", core::ProblemKind::mismatch);
   }
   for (const auto& body : binding.collision_body_bindings) {
     const auto matches = find_program_collision_body_matches(body.reference, retained_model_map);
     if (matches.size() != 1U || matches.front() != body)
-      fail("body binding differs from the exact retained model map");
+      fail("collision_body_bindings", core::ProblemKind::mismatch);
   }
   for (const auto& slider : binding.collision_rule_spring_sliders) {
     const auto retained = detail::generated_spring_slider(
@@ -1778,12 +1924,12 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
     if (!retained || retained->axis != slider.axis ||
         retained->stroke_m != slider.stroke_m ||
         retained->max_compression_step_m != slider.max_compression_step_m)
-      fail("spring slider binding differs from the retained generated tool");
+      fail("collision_rule_spring_sliders", core::ProblemKind::mismatch);
   }
   for (const auto& signal : binding.signal_bindings) {
     const auto matches = FindProgramSignalMatches(io_catalog.value(), signal.reference);
     if (matches.size() != 1U)
-      fail("signal reference is missing or ambiguous in retained catalog");
+      fail("signal_bindings", core::ProblemKind::unknown_reference);
     const auto* resolved = matches.front().retained;
     const auto& descriptor = matches.front().descriptor;
     const auto digest = core::ComputeIoSignalDescriptorDigest(descriptor);
@@ -1791,24 +1937,24 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
         signal.target.component_id != resolved->descriptor.signal_id.controllable_component_id || signal.target.command_target_id != resolved->command_target_id ||
         signal.runtime_unit_id != resolved->runtime_unit_id || descriptor.signal_id.name != signal.reference.signal_name ||
         descriptor.value_type != signal.value_type || descriptor.direction != signal.direction || descriptor.transition_capability != signal.transition_capability)
-      fail("signal binding differs from the exact retained descriptor");
+      fail("signal_bindings", core::ProblemKind::mismatch);
   }
   for (const auto& target_binding : binding.target_bindings) {
     const auto* component = find_component(graph, target_binding.target.component_id);
     const auto* target = retained_model_map.find_target(target_binding.target.component_id, target_binding.target.command_target_id);
-    if (!component || !target) fail("target binding has no exact retained component/target resolution");
+    if (!component || !target) fail("target_bindings", core::ProblemKind::unknown_reference);
     const auto component_type = qualified_program_component_type(
         target_binding.target.component_id, retained_bundle, catalog_source);
     const auto* target_type = find_exactly_one<core::ComponentTypeCommandTargetDTO>(
         component_type.command_targets, [&](const auto& value) {
           return value.command_target_id == target_binding.target.command_target_id;
         });
-    if (!target_type) fail("target binding has no exact qualified component-type target");
+    if (!target_type) fail("target_bindings", core::ProblemKind::unknown_reference);
     const auto expected_associations = reference_probe::resolve_target_frame_associations(
         target_binding.target, target_binding.frame_references, *target_type, *target,
         graph, retained_model_map, binding.frame_bindings);
     if (expected_associations != target_binding.frame_associations)
-      fail("target frame contact associations differ from the exact retained catalog");
+      fail("target_bindings.frame_associations", core::ProblemKind::mismatch);
     const auto* retained_default = retained_model_map.kinematic_index().default_tcp_of(target_binding.target.component_id);
     std::optional<core::TcpEntryReferenceDTO> expected_default;
     if (retained_default) {
@@ -1817,20 +1963,20 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
       const auto* default_row = default_target ? find_target_frame_role(*default_target, retained_default->frame_role_id) : nullptr;
       const auto* default_frame = default_row ? std::get_if<CompositionComponentModelFrame>(&default_row->frame) : nullptr;
       if (!default_frame || !retained_model_map.kinematic_index().carries(target_binding.target.component_id, default_frame->controllable_component_id))
-        fail("default TCP has no exact mounted retained frame resolution");
+        fail("target_bindings.default_tcp", core::ProblemKind::unknown_reference);
       const core::ProgramFrameReferenceDTO reference{target_binding.target.component_id,
                                                       retained_default->frame_role_id};
       const auto matches = find_program_frame_matches(reference, retained_model_map);
       if (matches.size() != 1U || matches.front().model_instance_id != default_frame->model_instance_id ||
           matches.front().model_revision != default_frame->model_revision ||
           matches.front().compiled_frame_name != default_frame->compiled_frame_name)
-        fail("default TCP alias has no unique qualified retained frame");
+        fail("target_bindings.default_tcp", core::ProblemKind::ambiguous_reference);
       expected_default = core::TcpEntryReferenceDTO{
           {target_binding.target.component_id, retained_default->command_target_id},
           reference};
     }
     if (target_binding.default_tcp != expected_default)
-      fail("target default TCP differs from the exact retained default");
+      fail("target_bindings.default_tcp", core::ProblemKind::mismatch);
     for (const auto& ref : target_binding.frame_references) {
       const auto row = std::lower_bound(binding.frame_bindings.begin(), binding.frame_bindings.end(), ref, [](const auto& item, const auto& key) { return item.reference < key; });
       if (row == binding.frame_bindings.end() || row->reference != ref ||
@@ -1842,17 +1988,17 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
                    resolved->model_revision == row->model_revision &&
                    resolved->compiled_frame_name == row->compiled_frame_name;
           }))
-        fail("target frame reference differs from retained target model map");
+        fail("target_bindings.frame_references", core::ProblemKind::mismatch);
     }
     for (const auto& ref : target_binding.signal_references) {
       const auto matches = FindProgramSignalMatches(io_catalog.value(), ref);
       if (matches.size() != 1U)
-        fail("target signal reference is missing or ambiguous");
+        fail("target_bindings.signal_references", core::ProblemKind::unknown_reference);
       const auto role = matches.front().retained->resource_role_id;
       if (std::any_of(target_binding.resource_role_bindings.begin(),
                       target_binding.resource_role_bindings.end(),
                       [&](const auto& resource) { return resource.resource_role_id == role; }))
-        fail("resource role resolves through both coordinate and signal bindings");
+        fail("target_bindings.resource_role_bindings", core::ProblemKind::duplicate);
     }
     const bool motion = std::any_of(
         target_binding.capability_bindings.begin(), target_binding.capability_bindings.end(),
@@ -1863,9 +2009,9 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
           bundle, retained_model_map, target_binding.target.component_id,
           target_binding.target.command_target_id, catalog.capabilities, catalog_source);
       if (!target_binding.robot_tcps || *target_binding.robot_tcps != expected)
-        fail("robot TCP inventory differs from the exact retained catalog and model map");
+        fail("target_bindings.robot_tcps", core::ProblemKind::mismatch);
     } else if (target_binding.robot_tcps) {
-      fail("non-motion target has an unexpected robot TCP inventory");
+      fail("target_bindings.robot_tcps", core::ProblemKind::not_allowed);
     }
 
     const bool is_gripper = std::any_of(
@@ -1881,7 +2027,7 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
         const auto rows = unit.configuration.find("gripper_target_configurations");
         if (rows == unit.configuration.end()) continue;
         const auto *array = std::get_if<core::JsonValueDTO::Array>(&rows->second.value);
-        if (!array) fail("retained gripper configuration is not an array");
+        if (!array) fail("retained_gripper_configuration", core::ProblemKind::wrong_type);
         for (const auto &row : detail::decode_ros2_control_execution_gripper_target_configurations(*array)) {
           if (row.controllable_component_id == target_binding.target.component_id &&
               row.command_target_id == target_binding.target.command_target_id) {
@@ -1891,29 +2037,29 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
         }
       }
       if (matches > 1U || expected.has_value() != target_binding.pneumatic_io.has_value())
-        fail("pneumatic I/O binding differs from its retained gripper configuration");
+        fail("target_bindings.pneumatic_io", core::ProblemKind::mismatch);
       if (expected) {
         const auto &actual = *target_binding.pneumatic_io;
         const auto signal_id = [&](const auto &row) -> core::IoSignalId {
           return {row.signal.component_id, row.signal.signal_name};
         };
         if (actual.outputs.size() != expected->outputs.size() || actual.inputs.size() != expected->inputs.size())
-          fail("pneumatic I/O binding has a different retained mapping");
+          fail("target_bindings.pneumatic_io", core::ProblemKind::cardinality);
         std::set<core::IoSignalId> seen_outputs;
         for (const auto &row : actual.outputs) {
           const auto id = signal_id(row);
           if (!seen_outputs.insert(id).second)
-            fail("pneumatic output repeats a retained physical signal");
+            fail("target_bindings.pneumatic_io", core::ProblemKind::duplicate);
           const auto found = std::find_if(expected->outputs.begin(), expected->outputs.end(),
               [&](const auto &item) { return item.signal == id; });
           if (found == expected->outputs.end() || found->open_value != row.open_value ||
               found->close_value != row.close_value)
-            fail("pneumatic output differs from its retained mapping");
+            fail("target_bindings.pneumatic_io", core::ProblemKind::mismatch);
         }
         for (const auto &row : actual.inputs) {
           const auto found = expected->inputs.find(row.input);
           if (found == expected->inputs.end() || found->second != signal_id(row))
-            fail("pneumatic input differs from its retained mapping");
+            fail("target_bindings.pneumatic_io", core::ProblemKind::mismatch);
         }
       }
     }
@@ -1947,16 +2093,16 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
         auto candidate = std::pair{std::move(candidate_ids),
                                    std::move(candidate_names)};
         if (expected.has_value() && *expected != candidate) {
-          fail("resource-role binding has conflicting retained control maps");
+          fail("resource_role_bindings", core::ProblemKind::ambiguous_reference);
         }
         expected = std::move(candidate);
       }
       if (!expected.has_value()) {
-        fail("resource-role binding has no retained control map");
+        fail("resource_role_bindings", core::ProblemKind::unknown_reference);
       }
       if (expected->first != resource_binding.resource_ids ||
           expected->second != resource_binding.compiled_resource_names) {
-        fail("resource-role binding differs from the retained coordinate map");
+        fail("resource_role_bindings", core::ProblemKind::mismatch);
       }
     }
 
@@ -1974,7 +2120,7 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
           });
       if (body == binding.collision_body_bindings.end() || body->reference != ref || !has_collision ||
           !retained_model_map.kinematic_index().carries(target_binding.target.component_id, ref.component_id))
-        fail("target body reference differs from retained target model map");
+        fail("target_bindings.collision_body_references", core::ProblemKind::mismatch);
     }
 
     for (const auto& capability : target_binding.capability_bindings) {
@@ -1982,7 +2128,7 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
               bundle, core::CatalogRecordKind::kCapabilityDefinition,
               capability.capability_id.value(),
               capability.capability_definition_revision.value()) == nullptr) {
-        fail("capability binding selects an unretained capability definition");
+        fail("capability_bindings", core::ProblemKind::unknown_reference);
       }
       if (capability.control_binding.has_value()) {
         const auto* control = find_control_binding(
@@ -1996,7 +2142,7 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
             control->capability_id != capability.capability_id ||
             control->capability_definition_revision !=
                 capability.capability_definition_revision) {
-          fail("capability control binding differs from the retained graph");
+          fail("capability_bindings", core::ProblemKind::mismatch);
         }
       }
       if (capability.capability_provider_binding.has_value()) {
@@ -2015,7 +2161,7 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
             provider->capability_id != capability.capability_id ||
             provider->capability_definition_revision !=
                 capability.capability_definition_revision) {
-          fail("capability provider binding differs from the retained bundle");
+          fail("capability_bindings", core::ProblemKind::mismatch);
         }
         verify_provider_target(*provider, target_binding, graph);
       }
@@ -2025,21 +2171,20 @@ void verify_binding_context(const core::ProgramBindingDTO& binding,
                 capability.command_schema->command_schema_id.value(),
                 capability.command_schema->command_schema_revision.value()) ==
             nullptr) {
-          fail("capability command schema is absent from the retained catalog");
+          fail("capability_bindings", core::ProblemKind::missing);
         }
       }
       const bool is_gripper_position_command =
           capability.capability_id.value() == "tool.gripper.command";
       if (is_gripper_position_command != capability.command_schema.has_value()) {
-        fail("capability command-schema presence differs from the qualified "
-             "command family");
+        fail("capability_bindings", core::ProblemKind::mismatch);
       }
       if (is_gripper_position_command &&
           (capability.command_schema->command_schema_id.value() !=
                core::kGripperPositionCommandSchemaId ||
            capability.command_schema->command_schema_revision.value() !=
                core::kGripperPositionCommandSchemaRevision)) {
-        fail("gripper capability selects another command-schema family");
+        fail("capability_bindings", core::ProblemKind::mismatch);
       }
     }
   }
@@ -2283,6 +2428,33 @@ CanonicalValue program_binding_projection(
     }
     root.emplace_back("collision_rule_spring_sliders", CanonicalValue(std::move(sliders)));
   }
+  if (!value.data_exchange_bindings.empty()) {
+    CanonicalValue::Array exchanges;
+    exchanges.reserve(value.data_exchange_bindings.size());
+    for (const auto& row : value.data_exchange_bindings) {
+      CanonicalValue::Array inputs;
+      for (const auto& input : row.inputs)
+        inputs.emplace_back(CanonicalValue::Object{
+            {"name", CanonicalValue(input.name)}, {"index", CanonicalValue(static_cast<double>(input.index))},
+            {"type", CanonicalValue(input.type)}});
+      CanonicalValue::Array outputs;
+      for (const auto& output : row.outputs)
+        outputs.emplace_back(CanonicalValue::Object{
+            {"index", CanonicalValue(static_cast<double>(output.index))}, {"key", CanonicalValue(output.key)},
+            {"type", CanonicalValue(output.type)}});
+      exchanges.emplace_back(CanonicalValue::Object{
+          {"node_instance_id", CanonicalValue(row.node_instance_id)},
+          {"component_id", CanonicalValue(row.component_id)},
+          {"operation", CanonicalValue(row.operation)},
+          {"operation_index", CanonicalValue(static_cast<double>(row.operation_index))},
+          {"cancellable", CanonicalValue(row.cancellable)},
+          {"inputs", CanonicalValue(std::move(inputs))},
+          {"outputs", CanonicalValue(std::move(outputs))},
+          {"max_fields", CanonicalValue(static_cast<double>(row.max_fields))},
+          {"max_text_bytes", CanonicalValue(static_cast<double>(row.max_text_bytes))}});
+    }
+    root.emplace_back("data_exchange_bindings", CanonicalValue(std::move(exchanges)));
+  }
   return CanonicalValue(std::move(root));
 }
 
@@ -2300,7 +2472,7 @@ ProgramBindingConstructionAuthority::seal(core::ProgramBindingDTO value) {
       detail::compute_content_identity(root, identity_spec));
   root = program_binding_projection(value);
   if (!detail::verify_content_identity(root, identity_spec)) {
-    fail("program binding construction produced an invalid content identity");
+    fail("program_binding", core::ProblemKind::integrity_failed);
   }
   const std::string bytes = canonical_json(root);
   const core::ProgramBindingId id = value.program_binding_id;
@@ -2312,12 +2484,12 @@ std::shared_ptr<const ProgramBinding>
 ProgramBindingConstructionAuthority::reload_intrinsic(
     std::string_view canonical_bytes) {
   if (canonical_bytes.size() > kMaxArtifactEncodedBytes) {
-    fail("program binding canonical envelope exceeds fixed byte bound");
+    fail("program_binding", core::ProblemKind::too_large);
   }
   const auto parsed = parse_strict_json_model_yaml(canonical_bytes);
   CanonicalValue root = parsed.root();
   if (canonical_json(root) != canonical_bytes) {
-    fail("program binding repository bytes are not RFC 8785 canonical");
+    fail("program_binding", core::ProblemKind::not_canonical);
   }
   core::ProgramBindingDTO value = parse_program_binding(root);
   const detail::ContentIdentitySpec identity_spec{
@@ -2326,7 +2498,7 @@ ProgramBindingConstructionAuthority::reload_intrinsic(
       .own_field = "program_binding_id",
   };
   if (!detail::verify_content_identity(root, identity_spec)) {
-    fail("program_binding_id does not match the complete canonical envelope");
+    fail("program_binding_id", core::ProblemKind::integrity_failed);
   }
   const core::ProgramBindingId id = value.program_binding_id;
   return std::shared_ptr<const ProgramBinding>(new ProgramBinding(
@@ -2346,10 +2518,14 @@ std::shared_ptr<const ProgramBinding> reload_verified_program_binding(
     verify_binding_context(binding->value(), retained_bundle,
                            retained_model_map, catalog_source);
     return binding;
-  } catch (const ProgramBindingError&) {
+  } catch (const core::TypedError&) {
+    throw;
+  } catch (const core::ProblemError&) {
     throw;
   } catch (const std::exception& error) {
-    fail(std::string("program binding verification failed: ") + error.what());
+    throw core::ProblemError("program_binding",
+                             core::ProblemKind::integrity_failed,
+                             error.what());
   }
 }
 

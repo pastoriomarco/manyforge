@@ -61,13 +61,14 @@ function deploymentController(components: JsonValue[], appliedIds: string[]) {
       draft: {
         id: 'draft', revision: 1,
         document: {
-          api_version: 'manyforge.deployment_intent.v3',
+          api_version: 'manyforge.deployment_intent.v4',
           components,
           attachments: [],
           policies: {},
         },
       },
-      managerApplied: { activationOrder: { componentIds: appliedIds } },
+      laneReadiness: {},
+      managerApplied: { lanes: [], activationOrder: { componentIds: appliedIds } },
     },
     loading: false,
     feedback: null,
@@ -86,8 +87,8 @@ function deploymentController(components: JsonValue[], appliedIds: string[]) {
 const armState: ComponentState = {
   component_id: 'arm',
   lifecycle: 'fault',
-  fault: { code: 'fault_protective_stop', message: 'C31', clearable: true, operator_action: 'enable',
-    vendor_code: 'C31', vendor_text: 'Abnormal current', since_ns: 1 },
+  fault: { code: 'fault_protective_stop', clearable: true, operator_action: 'enable',
+    vendor_code: 'C31', external_text: { text: 'Abnormal current', cut: false }, since_ns: 1 },
   activity: 'idle',
   streams: [{ stream_id: 'joint_states', freshness: 'fresh', age_ns: 4_000_000 }],
   capabilities: ['reset_position', 'io_manual_write'],
@@ -118,11 +119,13 @@ describe('Components section', () => {
     expect(html).toContain('Fault · Robot stopped itself');
     expect(html).toContain('Added in Draft · runs after Apply');
     expect(html).toContain('>Add component</button>');
-    expect(html).toContain('Custom I/O device or AI model');
+    expect(html).toContain('Custom component');
+    expect(html).toContain('Add data exchange device');
     // Right: the first component's page with its state and actions.
     expect(html).toContain('id="component-page-title">arm</h3>');
     expect(html).toContain('aria-label="arm status"');
-    expect(html).toContain('Vendor: C31 · Abnormal current');
+    expect(html).toContain('Vendor: C31');
+    expect(html).toContain('&quot;Abnormal current&quot;');
     expect(html).toContain('Operator action: Enable');
     expect(html).toContain('>Reset position</button>');
     expect(html).not.toContain('>io manual write</button>');
@@ -133,6 +136,46 @@ describe('Components section', () => {
     expect(html).not.toContain('station_io lifecycle command time limit');
     expect(html).not.toContain('Motion takeover timing');
     expect(html).not.toContain('Global interrupt rules');
+  });
+
+  it('switches eligible selecting rows in one Draft edit and shows catalog readiness messages', async () => {
+    const lite6 = { component_id: 'lite6', lane: 'mock', lanes: { real: { device_address_ref: 'lite6_main' } } };
+    const member = { component_id: 'lite6_robot', owner: 'lite6', role: 'arm',
+      lanes: { mock: { initial_joint_positions_rad: [0] } } };
+    const bank = { component_id: 'bank', lane: 'mock' };
+    const simulator = { component_id: 'isaac_sim', lane: 'isaac',
+      configuration: { runtime_kind: 'simulator' } };
+    const observer = { component_id: 'isaac_scene_objects',
+      configuration: { runtime_kind: 'pose_source', runtime_configuration: { simulation: {} } } };
+    const controller = deploymentController([lite6, member, bank, simulator, observer, device], []);
+    controller.workspace!.laneReadiness = {
+      mock: [],
+      real: [
+        { code: 'lane_not_ready', producer: 'composer', reason: 'lane_not_offered',
+          details: { component_id: 'isaac_sim', lane: 'real', field: 'lane' },
+          message: 'Not ready for Real: isaac_sim does not offer this lane.' },
+        { code: 'lane_not_ready', producer: 'composer', reason: 'lane_setting_missing',
+          details: { component_id: 'bank', lane: 'real', field: 'lanes.real.device_address_ref' },
+          message: 'Not ready for Real: bank has no address.' },
+      ],
+    };
+    const current = props({ controller });
+    const markup = renderToStaticMarkup(<ComponentsWorkspace {...current} />);
+    expect(markup).toContain('Not ready for Real: isaac_sim does not offer this lane.');
+    expect(markup).toContain('Not ready for Real: bank has no address.');
+    expect(markup).not.toContain('lanes.real.device_address_ref');
+    expect(markup).toContain('Isaac pose sources stay explicitly configured: isaac_scene_objects.');
+    const { host, find } = reactPropsHost();
+    const { createRoot } = await import('react-dom/client');
+    const root = createRoot(host as unknown as Element);
+    await act(() => root.render(<ComponentsWorkspace {...current} />));
+    try {
+      await act(() => find((candidate) => candidate.type === 'button' && candidate.children === 'Real').onClick?.());
+      expect(controller.mutate).toHaveBeenCalledExactlyOnceWith(['components'], 'set', [
+        { ...lite6, lane: 'real' }, member, { ...bank, lane: 'real' }, simulator, observer, device,
+      ]);
+      expect(lite6.lane).toBe('mock');
+    } finally { await act(() => root.unmount()); }
   });
 
   it('opens a Draft-only component\'s page with its settings and I/O', async () => {

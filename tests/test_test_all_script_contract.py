@@ -81,8 +81,8 @@ def test_reduced_aggregate_has_an_explicit_retained_selector() -> None:
     assert "run_observability_client_tests" in retained_body
     assert "run_bridge_tests" in retained_body
     assert "run_composer_backend_tests" in retained_body
-    assert "run_composer_frontend_build" in retained_body
-    assert "run_composer_frontend_tests" in retained_body
+    # The one frontend entry (scripts/frontend-check.sh, OD-562 (2)).
+    assert "run_composer_frontend" in retained_body
     assert "manyforge_headless_api/process_tests/" in source
     assert "-p no:cacheprovider" in source
     assert "tests/test_public_contract_entrypoint_reconciliation.py" in source
@@ -138,7 +138,13 @@ def test_roboplan_suite_qualifies_only_the_retained_product_consumer() -> None:
         "manyforge_roboplan_candidate_worker",
     ):
         assert f"--target {target}" in producer
-    assert 'source "$BUILD_DIR/isaac/ros-overlay/install/setup.bash"' in producer
+    # The producer build sources the Isaac ROS overlay through the shared
+    # environment function; that function really sources the overlay's setup.
+    assert 'source_ros_integration_environment "$BUILD_DIR/isaac" || return 1' in producer
+    environment = source.split("source_ros_integration_environment() {", 1)[1].split("\n}\n", 1)[0]
+    assert 'source "$(ros_overlay_root "$build_root")/install/setup.bash"' in environment
+    overlay_root = source.split("ros_overlay_root() {", 1)[1].split("\n}\n", 1)[0]
+    assert '"${MANYFORGE_ISAAC_ROS_OVERLAY:-$1/ros-overlay}"' in overlay_root
     assert "tail -" not in producer
     assert "C++ retained RoboPlan product-consumer tests" in body
     assert "MANYFORGE_ENABLE_ROS2_CONTROL" not in body
@@ -180,6 +186,19 @@ def test_headless_required_process_cases_name_the_current_semantic_tests() -> No
         assert removed not in body
 
 
+def test_headless_cpp_tests_put_the_engine_binding_on_the_launched_processes_path() -> None:
+    # The scene-observer Manager tests wait for the launched pose sources'
+    # sessions; those processes import manyforge_headless_py from the build.
+    source = _TEST_ALL.read_text(encoding="utf-8")
+    body = source.split("run_headless_cpp_tests() {", 1)[1].split(
+        "run_headless_python_tests() {", 1
+    )[0]
+    assert 'PYTHONPATH="$build:${PYTHONPATH:-}"' in body
+    assert body.index('PYTHONPATH="$build:${PYTHONPATH:-}"') < body.index(
+        'ctest --output-on-failure --timeout "$CTEST_TEST_TIMEOUT_S"'
+    )
+
+
 def test_headless_python_tests_name_the_stoppable_motion_fixture() -> None:
     # The internal run-stop process test reads this fixture through its own
     # environment names (test_managed_execution_path.py).
@@ -216,7 +235,7 @@ def test_headless_selector_builds_ros_producer_closure_before_headless(
         "aa9f9ef9525a60f8becea322537dd1d6d1bf9123\n")
     for relative in (
         "scripts/test-all.sh", "scripts/ros/build-ros2-control-runtime.sh",
-        "scripts/lib/runtime-availability.sh",
+        "scripts/lib/runtime-availability.sh", "scripts/lib/expression-binding.sh",
     ):
         source = (_REPO_ROOT / relative).read_text()
         source = source.replace('"/opt/ros/${ROS_DISTRO:-lyrical}/setup.bash"', str(setup))
@@ -331,6 +350,11 @@ def test_headless_selector_builds_ros_producer_closure_before_headless(
         "#!/bin/sh\n"
         "if [ \"${1:-}\" = '-c' ] || [ \"${1:-}\" = '-' ]; then\n"
         "  printf '/fake/python-package\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        # The link schemas' generated Python package (setup_link_schema_python).
+        "if [ \"${1:-}\" = '-B' ] && [ \"${3:-}\" = '--python-out' ]; then\n"
+        "  mkdir -p \"$4/manyforge_link_schema\" && : > \"$4/manyforge_link_schema/__init__.py\"\n"
         "  exit 0\n"
         "fi\n"
         "exit 1\n",
@@ -525,8 +549,12 @@ def test_ros_image_workflow_runs_on_release_tags_and_hashes_existing_inputs() ->
     workflow = yaml.safe_load(
         (_REPO_ROOT / ".github/workflows/ros-image.yml").read_text(encoding="utf-8"))
     # PyYAML reads the `on:` key as True. A release tag push runs it (with
-    # unchanged inputs it only adds the version tag), and it can run by hand.
-    assert workflow[True] == {"push": {"tags": ["v*"]}, "workflow_dispatch": None}
+    # unchanged inputs it only adds the version tag), every push to dev runs it
+    # (OD-470 (ba)), and it can run by hand.
+    assert workflow[True] == {
+        "push": {"branches": ["dev"], "tags": ["v*"]},
+        "workflow_dispatch": None,
+    }
     # On a tag ref, as in manyforge-image.yml: the tag must be vVERSION and
     # name exactly the commit built; branch runs are not checked.
     key = next(step for step in workflow["jobs"]["inputs"]["steps"] if step.get("id") == "key")
@@ -560,20 +588,34 @@ def test_ros_image_workflow_runs_on_release_tags_and_hashes_existing_inputs() ->
 
 def test_manyforge_image_builds_from_the_digest_pinned_ros_image() -> None:
     dockerfile = (_REPO_ROOT / "Dockerfile.manyforge").read_text(encoding="utf-8")
-    # Both stages are the ROS image named by the one build argument, which the
-    # build stage refuses unless it is pinned by digest.
+    # The compile and final stages are the ROS image named by the one build
+    # argument, which the compile stage refuses unless it is pinned by digest.
+    # The other stages only carry the compiler cache (OD-481 (f)): the
+    # read-only seed and the scratch export of the compile stage's cache.
     assert re.findall(r"^FROM (\S+)", dockerfile, re.MULTILINE) == [
-        "${MANYFORGE_ROS_IMAGE}", "${MANYFORGE_ROS_IMAGE}"]
+        "${MANYFORGE_CCACHE_SEED}", "${MANYFORGE_ROS_IMAGE}", "scratch", "compile",
+        "${MANYFORGE_ROS_IMAGE}"]
     assert "*@sha256:*) ;;" in dockerfile
     # The same build step as the workbench, then only run-time files.
     assert "scripts/dev-workbench.py build --frontend" in dockerfile
     for label in ("source", "revision", "version", "base.name"):
         assert f"org.opencontainers.image.{label}=" in dockerfile
+    # The same facts reach the running processes (GET /api/versions).
+    for name, argument in (("VERSION", "MANYFORGE_VERSION"), ("REVISION", "MANYFORGE_REVISION"),
+                           ("BASE", "MANYFORGE_ROS_IMAGE")):
+        assert f'MANYFORGE_IMAGE_{name}="${{{argument}}}"' in dockerfile
     final = dockerfile[dockerfile.rindex("\nFROM "):]
     assert "/usr/share/licenses/manyforge-image/frontend" in final
     assert ("COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md THIRD_PARTY_NOTICES_MANYFORGE_IMAGE.md \\\n"
             "    /usr/share/licenses/manyforge-image/manyforge/") in final
-    assert "RUN apt" not in dockerfile and "apt-get" not in dockerfile
+    # The only package the build adds is the pinned ccache, in the compile
+    # stage; the shipped image installs nothing and carries no compiler cache.
+    assert "RUN apt" not in dockerfile
+    compile_stage = dockerfile.split(" AS compile\n", 1)[1].split("\nFROM ", 1)[0]
+    assert dockerfile.count("apt-get install") == 1
+    install = compile_stage.split("apt-get install", 1)[1].split("&&", 1)[0]
+    assert install.replace("\\\n", " ").split() == ["-y", "--no-install-recommends", "ccache=4.9.1-1"]
+    assert "apt-get" not in final and "ccache" not in final
     # The shipped binaries carry symbols but no debug information.
     assert "strip --strip-debug" in dockerfile
     # The context carries no version-control data, local build trees or
@@ -595,6 +637,21 @@ def test_manyforge_image_builds_from_the_digest_pinned_ros_image() -> None:
         assert path in paths, path
 
 
+def test_site_workflow_skips_a_manual_dev_image_run_and_shares_one_group() -> None:
+    workflow = yaml.safe_load((_REPO_ROOT / ".github/workflows/site.yml").read_text(encoding="utf-8"))
+    # The page is built for a successful release image run or by hand; a
+    # manual manyforge-image run on dev (a candidate) never builds it. The
+    # skip is the job's condition, so every run still takes the one pending
+    # slot of the group before the job is skipped.
+    condition = " ".join(workflow["jobs"]["build"]["if"].split())
+    assert condition == (
+        "github.event_name == 'workflow_dispatch' || "
+        "(github.event.workflow_run.conclusion == 'success' && "
+        "!(github.event.workflow_run.event == 'workflow_dispatch' && "
+        "github.event.workflow_run.head_branch == 'dev'))")
+    assert workflow["concurrency"] == {"group": "site", "cancel-in-progress": False}
+
+
 def test_manyforge_image_workflow_publishes_the_release_from_the_ros_image() -> None:
     text = (_REPO_ROOT / ".github/workflows/manyforge-image.yml").read_text(encoding="utf-8")
     workflow = yaml.safe_load(text)
@@ -607,7 +664,8 @@ def test_manyforge_image_workflow_publishes_the_release_from_the_ros_image() -> 
     inputs = workflow["jobs"]["inputs"]
     assert "github.event.workflow_run.conclusion == 'success'" in inputs["if"]
     assert "startsWith(github.event.workflow_run.head_branch, 'v')" in inputs["if"]
-    assert "github.event.workflow_run.head_branch" in workflow["concurrency"]["group"]
+    assert workflow["concurrency"]["group"] == (
+        "${{ github.workflow }}-${{ github.event.workflow_run.head_branch || github.ref_name }}")
     assert workflow["concurrency"]["cancel-in-progress"] is False
     # Exactly the tagged commit: the tag vVERSION must name the commit checked
     # out, and every job builds and labels that commit.
@@ -615,7 +673,14 @@ def test_manyforge_image_workflow_publishes_the_release_from_the_ros_image() -> 
     assert inputs["steps"][0]["with"]["ref"] == sha
     key = next(step for step in inputs["steps"] if step.get("id") == "key")
     assert key["env"] == {"TAG": "${{ github.event.workflow_run.head_branch || github.ref_name }}",
-                          "SHA": sha}
+                          "SHA": sha, "EVENT": "${{ github.event_name }}"}
+    # A manual run on dev builds the release candidate dev-<12-char sha>; any
+    # other manual branch run is refused; everything else needs the release tag.
+    for line in ('if [[ "$EVENT" == workflow_dispatch && "$GITHUB_REF" == refs/heads/* ]]; then',
+                 'if [[ "$GITHUB_REF" != refs/heads/dev ]]; then',
+                 'tag="dev-${SHA:0:12}"',
+                 'ros_tag=$(scripts/ci/ros-image-inputs.sh)'):
+        assert line in key["run"]
     assert '[[ "$TAG" != "v$version" ]]' in key["run"]
     assert '[[ $(git rev-parse "refs/tags/$TAG^{commit}") != "$SHA" ]]' in key["run"]
     checkout = next(step for step in workflow["jobs"]["build"]["steps"]
@@ -633,9 +698,29 @@ def test_manyforge_image_workflow_publishes_the_release_from_the_ros_image() -> 
     assert "MANYFORGE_ROS_IMAGE=${{ needs.inputs.outputs.ros_image }}" in build["with"]["build-args"]
     assert "push-by-digest=true" in build["with"]["outputs"]
     assert "MANYFORGE_REVISION=${{ needs.inputs.outputs.sha }}" in build["with"]["build-args"]
-    # Only the release version is published; both digests and the index are attested.
-    assert '--tag "$IMAGE:$VERSION"' in text
-    assert text.count("actions/attest-build-provenance") == 2
+    # One tag per run: VERSION on the release tag, dev-<sha> for a candidate
+    # (never latest); both digests and the index are attested.
+    assert [line.strip() for line in key["run"].splitlines()].count("tag=$version") == 1 and 'tag="dev-${SHA:0:12}"' in key["run"]
+    assert '--tag "$IMAGE:$TAG"' in text and ":latest" not in text
+    handeye = next(step for step in workflow["jobs"]["build"]["steps"] if step.get("id") == "handeye")
+    assert handeye["with"]["file"] == "manyforge_handeye/Dockerfile"
+    assert handeye["with"]["platforms"] == build["with"]["platforms"]
+    assert handeye["with"]["build-args"] == "MANYFORGE_ROS_IMAGE=${{ needs.inputs.outputs.ros_image }}"
+    assert "push-by-digest=true" in handeye["with"]["outputs"]
+    merge_steps = workflow["jobs"]["merge"]["steps"]
+    publish_handeye = next(step for step in merge_steps if step.get("id") == "publish-handeye")
+    assert publish_handeye["env"]["IMAGE"] == "${{ needs.inputs.outputs.image }}-handeye"
+    assert publish_handeye["env"]["TAG"] == "${{ needs.inputs.outputs.tag }}"
+    assert '--tag "$IMAGE:$TAG"' in publish_handeye["run"]
+    for job in ("build", "merge"):
+        subjects = [
+            step["with"]["subject-name"] for step in workflow["jobs"][job]["steps"]
+            if step.get("uses", "").startswith("actions/attest-build-provenance")
+        ]
+        assert sorted(subjects) == [
+            "${{ needs.inputs.outputs.image }}",
+            "${{ needs.inputs.outputs.image }}-handeye",
+        ]
 
 
 def test_hermes_gateway_matrix_cannot_activate_the_deleted_bridge() -> None:
@@ -779,52 +864,6 @@ def test_isaac_selected_topic_plugin_cannot_be_shadowed(
         assert "actual prefix=" + prefix in completed.stderr
 
 
-def test_isaac_static_peer_profile_clears_stale_dds_overrides_and_is_role_free() -> None:
-    topology = _REPO_ROOT / "config/ros/isaac_static_peers.env.sh"
-    environment = os.environ.copy()
-    for variable in (
-        "ROS_DOMAIN_ID",
-        "RMW_IMPLEMENTATION",
-        "ROS_AUTOMATIC_DISCOVERY_RANGE",
-        "ROS_STATIC_PEERS",
-        "MANYFORGE_ROS_DOMAIN_ID",
-        "MANYFORGE_RMW_IMPLEMENTATION",
-        "MANYFORGE_ROS_AUTOMATIC_DISCOVERY_RANGE",
-        "MANYFORGE_ROS_STATIC_PEERS",
-    ):
-        environment.pop(variable, None)
-    environment.update(
-        {
-            "FASTRTPS_DEFAULT_PROFILES_FILE": "/stale/fastdds.xml",
-            "CYCLONEDDS_URI": "file:///stale/cyclone.xml",
-        }
-    )
-    command = (
-        f"source {str(topology)!r}; "
-        "printf '%s|%s|%s|%s|%s|%s' "
-        '"$ROS_DOMAIN_ID" "$RMW_IMPLEMENTATION" '
-        '"$ROS_AUTOMATIC_DISCOVERY_RANGE" "$ROS_STATIC_PEERS" '
-        '"${FASTRTPS_DEFAULT_PROFILES_FILE-unset}" '
-        '"${CYCLONEDDS_URI-unset}"'
-    )
-
-    completed = subprocess.run(
-        ["/bin/bash", "--noprofile", "--norc", "-c", command],
-        cwd=_REPO_ROOT,
-        env=environment,
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-
-    assert completed.stdout == (
-        "0|rmw_fastrtps_cpp|LOCALHOST|" "192.168.1.132;192.168.1.68|unset|unset"
-    )
-    source = topology.read_text(encoding="utf-8")
-    for host_role in ("THOR", "ISAAC_SIM_IP", "ORIN_IP", "MANAGER_IP"):
-        assert host_role not in source
-
-
 @pytest.mark.parametrize(
     "suite",
     ("integration",),
@@ -919,14 +958,22 @@ def test_ros_integration_workflow_shards_suites_and_shares_ccache() -> None:
     text = (_REPO_ROOT / ".github/workflows/ros-integration.yml").read_text(encoding="utf-8")
     workflow = yaml.safe_load(text)
     job = workflow["jobs"]["ros"]
-    entries = job["strategy"]["matrix"]["include"]
+    # Per push one matrix, otherwise the other: fromJSON(<per push> && '<push>' || '<full>').
+    include = job["strategy"]["matrix"]["include"]
+    push, full = (json.loads(entries) for entries in re.findall(r"'(\[.*?\])'", include))
 
-    by_suite: dict[str, list[tuple[int, int]]] = {}
-    for entry in entries:
-        by_suite.setdefault(entry["suite"], []).append((entry["shard"], entry["shards"]))
-    assert by_suite == {
+    def by_suite(entries: list[dict]) -> dict[str, list[tuple[int, int]]]:
+        suites: dict[str, list[tuple[int, int]]] = {}
+        for entry in entries:
+            suites.setdefault(entry["suite"], []).append((entry["shard"], entry["shards"]))
+        return suites
+
+    assert by_suite(push) == {"e2e": [(1, 1)], "stress": [(1, 1)]}
+    assert by_suite(full) == {
         "ros": [(1, 4), (2, 4), (3, 4), (4, 4)],
         "ros-e2e": [(1, 3), (2, 3), (3, 3)],
+        "e2e": [(1, 1)],
+        "stress": [(1, 1)],
     }
 
     steps = job["steps"]

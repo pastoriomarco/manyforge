@@ -62,12 +62,10 @@ Value Assistant(std::string model_component_id,
 Value Intent(Array components,
              std::optional<std::string> assistant_profile_id = std::nullopt,
              Object assistant_model_components = {}) {
-  Object root{{"api_version", Value("manyforge.deployment_intent.v3")},
+  Object root{{"api_version", Value("manyforge.deployment_intent.v4")},
       {"collision_rules",
        Value(Array{Value(Object{{"clearance_m", Value(0.001)},
                    {"rule_id", Value("everything")}})})},
-              {"compatibility", Value(Object{{"provides", Value(Array{})},
-                                             {"tags", Value(Array{})}})},
               {"attachments", Value(Array{})},
               {"components", Value(std::move(components))},
               {"policies", Value(Object{})}};
@@ -97,11 +95,17 @@ template <class Call> std::string TypedCode(Call call) {
   return {};
 }
 
+/// The refusal's typed identity: the code, else its reason token, else the
+/// problem's path (OD-516 (3.1)): tests assert the identity, never text.
 std::string Refusal(const Value &authored) {
   try {
     (void)Materialize(authored);
-  } catch (const std::exception &error) {
-    return error.what();
+  } catch (const c::TypedError &error) {
+    if (error.error().reason)
+      return manyforge::link::EnumNameErrorReason(*error.error().reason);
+    return error.code();
+  } catch (const c::ProblemError &error) {
+    return error.problem().path;
   }
   return {};
 }
@@ -166,6 +170,21 @@ TEST(ActivationAiModel, ModelFreeComponentCompilesToOneProviderDomain) {
   EXPECT_TRUE(configuration.controller_profiles.empty());
 }
 
+// OD-643: the compatibility labels are no longer part of a Deployment; an
+// intent that still carries them is refused at their path.
+TEST(ActivationAiModel, IntentRefusesTheRemovedCompatibilityMember_OD643) {
+  auto intent = Intent(Array{}).as_object();
+  intent.emplace_back("compatibility",
+                      Value(Object{{"provides", Value(Array{})}, {"tags", Value(Array{})}}));
+  try {
+    static_cast<void>(detail::parse_activation_deployment_intent(Value(std::move(intent)), {}));
+    ADD_FAILURE() << "an intent with compatibility was accepted";
+  } catch (const c::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "root.compatibility");
+    EXPECT_EQ(error.problem().problem, c::ProblemKind::unknown_member);
+  }
+}
+
 TEST(ActivationAiModel, NullApiKeyEnvDecodesAsNone) {
   const auto materialized = Materialize(Intent(Array{AiModel("assistant_model")}));
   ASSERT_NE(materialized.bundle, nullptr);
@@ -205,9 +224,21 @@ TEST(ActivationAiModel, InvalidComponentsAreRefused) {
   for (auto &[name, value] : wrong_profile)
     if (name == "component_profile_id")
       value = Value("pose_source_v0");
-  EXPECT_THROW((void)detail::parse_activation_deployment_intent(
-                   Intent(Array{Value(std::move(wrong_profile))}), {}),
-               std::invalid_argument);
+  try {
+    (void)detail::parse_activation_deployment_intent(
+        Intent(Array{Value(std::move(wrong_profile))}), {});
+    ADD_FAILURE() << "a wrong model-free profile accepted";
+  } catch (const c::ProblemError &error) {
+    // The profile the runtime kind needs is `expected`, the one found `actual`
+    // (OD-549 (2)).
+    EXPECT_EQ(error.problem().problem, c::ProblemKind::mismatch);
+    const auto *expected = error.problem().expected.Astoken();
+    ASSERT_NE(expected, nullptr);
+    EXPECT_EQ(expected->token, "ai_model_v0");
+    const auto *actual = error.problem().actual.Astext();
+    ASSERT_NE(actual, nullptr);
+    EXPECT_EQ(actual->value, "pose_source_v0");
+  }
 }
 
 TEST(ActivationAiModel, AssistantComponentCompilesTheChatWithItsAiModel) {
@@ -385,7 +416,7 @@ TEST(ActivationAiModel, LifecycleBudgetCompilesToTheComponentsOwnRow) {
   for (const auto &seconds : {Value(0.0), Value(3601.0), Value("120")})
     EXPECT_THROW((void)detail::parse_activation_deployment_intent(
                      Intent(Array{WithBudget(AiModel("chat_model"), seconds)}), {}),
-                 std::invalid_argument);
+                 c::ProblemError);
 }
 
 TEST(ActivationAiModel, MappingSelectsTheComponentOfEachAlias) {
@@ -436,7 +467,7 @@ TEST(ActivationAiModel, UnresolvedAliasComponentsAreRefused) {
                    Intent(Array{AiModel("assistant_model")}, std::nullopt,
                           Object{{"assistant_model", Value("assistant_model")}}),
                    {}),
-               std::invalid_argument);
+               c::ProblemError);
 }
 
 TEST(ActivationAiModel, AssistantComponentRefusals) {
@@ -450,6 +481,29 @@ TEST(ActivationAiModel, AssistantComponentRefusals) {
                                                        "second_assistant")}));
             }),
             "assistant_component_duplicate");
+  // The first assistant is the arm's `component_id` (OD-549 (2)).
+  try {
+    (void)Materialize(Intent(Array{Assistant("chat_model"), AiModel("chat_model"),
+                                   Assistant("chat_model", "assistant_scene_authoring",
+                                             "second_assistant")}));
+    ADD_FAILURE() << "two assistants accepted";
+  } catch (const c::TypedError &error) {
+    const auto *details =
+        c::DetailsOf<manyforge::link::ErrorDetailsAssistantT>(error.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->component_id, "assistant");
+  }
+  // The profile that has no chat mode is the arm's `assistant_id`.
+  try {
+    (void)Materialize(
+        Intent(Array{Assistant("chat_model", "vision_bin_selection"), AiModel("chat_model")}));
+    ADD_FAILURE() << "a profile without a chat mode accepted";
+  } catch (const c::TypedError &error) {
+    const auto *details =
+        c::DetailsOf<manyforge::link::ErrorDetailsAssistantT>(error.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->assistant_id, "vision_bin_selection");
+  }
   // Its profile has no chat mode.
   EXPECT_EQ(TypedCode([] {
               (void)Materialize(

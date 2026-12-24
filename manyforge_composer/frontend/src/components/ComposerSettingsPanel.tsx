@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { usePublishWorkbenchNotices, type WorkbenchNotice } from '../state/workbenchNotices';
 
 import { useComposerSettings } from '../hooks/useComposerSettings';
+import { composerSettingsNoticeText } from '../state/composerSettings';
 import type { SettingsSurface } from '../state/settingsNavigation';
 import { OverlayPanel } from './OverlayPanel';
 
@@ -84,7 +85,7 @@ export function ComposerSettingsBody({
 
       {settings.notice !== null && (
         <div className="notice severity-warning" role="status">
-          <span>{settings.notice.message}</span>
+          <span>{composerSettingsNoticeText(settings.notice)}</span>
           {settings.sessionOnly && (
             <span> Changes you make now last for this session only.</span>
           )}
@@ -263,7 +264,7 @@ export function useComposerSettingsNotices(): void {
       severity: 'warning',
       domain: 'settings',
       title: 'Composer settings file not used',
-      message: settings.notice.message,
+      message: composerSettingsNoticeText(settings.notice),
       actions: [{
         id: 'reset',
         label: 'Reset settings',

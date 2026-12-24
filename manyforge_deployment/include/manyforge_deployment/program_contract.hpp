@@ -64,6 +64,14 @@ private:
   std::optional<NodeTimingUnsupported> node_timing_unsupported_;
 };
 
+/// The node id prefix of the assistant nodes (OD-643).
+inline constexpr std::string_view kAssistantNodePrefix = "assistant.";
+
+/// Whether a verified Program has an `assistant.*` node: such a Program needs
+/// a cell with an assistant (OD-643), refused otherwise with
+/// `program_assistant_unavailable` by verify_program_binding_contract.
+[[nodiscard]] bool program_uses_assistant(const CanonicalValue &normalized_program_root);
+
 /// Reject unsupported versions before normalization or identity checks.
 /// Missing and non-string API versions remain structural errors.
 void require_supported_program_format(const CanonicalValue &source_root);
@@ -83,6 +91,11 @@ struct QualifiedProgramCatalogView final {
 
 [[nodiscard]] QualifiedProgramCatalogView qualified_program_catalog(
     const core::RetainedNodeEnvironmentDTO &environment);
+
+/// The build's own node catalog (the embedded node_catalog.yaml, catalog v4
+/// JSON form), parsed once; process lifetime. The Program engine reads its
+/// node kinds from it (OD-493: the catalog is no longer carried on L2).
+[[nodiscard]] const CanonicalValue &build_node_catalog();
 
 namespace detail {
 class ProgramBindingContractConstructionAuthority;

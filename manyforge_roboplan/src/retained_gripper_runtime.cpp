@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <manyforge_roboplan/retained_gripper_runtime.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/retained_observed_state_channel.hpp>
 #include <manyforge_roboplan/retained_ros2_control_runtime_handle.hpp>
 #include <limits>
@@ -16,8 +17,17 @@
 namespace manyforge::roboplan_backend {
 namespace {
 
-[[nodiscard]] core::ErrorDTO gripper_runtime_error(std::string code, std::string message) {
-  return {std::move(code), std::move(message), {}};
+[[nodiscard]] core::ErrorDTO gripper_runtime_error(const std::string_view code) {
+  return core::MakeError(code);
+}
+
+/// The code's typed problem (arm `validation_problem`): the failing fact, and
+/// any outside text that came with it (a library or process message).
+[[nodiscard]] core::ErrorDTO gripper_problem_error(
+    const std::string_view code, std::string path, const core::ProblemKind kind,
+    std::string external_text = {}) {
+  return core::ProblemError(std::move(path), kind, std::move(external_text))
+      .AsError(code);
 }
 
 [[nodiscard]] const core::JsonValueDTO* json_member(const core::JsonObjectDTO& object,
@@ -30,7 +40,7 @@ namespace {
                                                             const std::string_view field) {
   const auto* object = std::get_if<core::JsonValueDTO::Object>(&value.value);
   if (object == nullptr) {
-    throw std::invalid_argument(std::string(field) + " is not an object");
+    throw core::ProblemError(std::string(field), core::ProblemKind::wrong_type);
   }
   return *object;
 }
@@ -39,7 +49,7 @@ namespace {
                                                           const std::string_view field) {
   const auto* array = std::get_if<core::JsonValueDTO::Array>(&value.value);
   if (array == nullptr) {
-    throw std::invalid_argument(std::string(field) + " is not an array");
+    throw core::ProblemError(std::string(field), core::ProblemKind::wrong_type);
   }
   return *array;
 }
@@ -48,7 +58,7 @@ namespace {
                                              const std::string_view field) {
   const auto* text = std::get_if<std::string>(&value.value);
   if (text == nullptr || text->empty()) {
-    throw std::invalid_argument(std::string(field) + " is not a non-empty string");
+    throw core::ProblemError(std::string(field), core::ProblemKind::wrong_type);
   }
   return *text;
 }
@@ -57,7 +67,7 @@ namespace {
                                           const std::string_view field) {
   const auto* number = std::get_if<double>(&value.value);
   if (number == nullptr || !std::isfinite(*number) || *number <= 0.0) {
-    throw std::invalid_argument(std::string(field) + " is not a finite positive number");
+    throw core::ProblemError(std::string(field), core::ProblemKind::invalid_value);
   }
   return *number;
 }
@@ -79,58 +89,67 @@ namespace {
   if (limits_value == nullptr) {
     return {};
   }
-  const auto& limits = json_array(*limits_value, "Stop default per_resource_limits");
+  const auto& limits = json_array(*limits_value, "stop_defaults.per_resource_limits");
   if (limits.size() != binding.value().resources.size()) {
-    throw std::invalid_argument(
-        "Stop default resource limits do not cover the exact gripper binding");
+    throw core::ProblemError("stop_defaults.per_resource_limits",
+                             core::ProblemKind::cardinality);
   }
 
   std::map<core::ResourceId, core::CoordinateKind> expected;
   for (const auto& resource : binding.value().resources) {
     if (!expected.emplace(resource.resource_id, resource.coordinate_kind).second) {
-      throw std::invalid_argument("gripper binding repeats a Stop resource identity");
+      throw core::ProblemError("binding.resources", core::ProblemKind::duplicate);
     }
   }
   std::vector<core::HardStopResourceLimitDTO> result;
   result.reserve(limits.size());
   std::set<core::ResourceId> actual;
   for (const auto& value : limits) {
-    const auto& row = json_object(value, "Stop default resource limit");
+    const auto& row = json_object(value, "stop_defaults.per_resource_limits[]");
     const auto* resource_value = json_member(row, "resource_id");
     const auto* threshold_value = json_member(row, "settle_velocity_threshold");
     if (resource_value == nullptr || threshold_value == nullptr) {
-      throw std::invalid_argument("Stop default resource limit is missing an exact field");
+      throw core::ProblemError("stop_defaults.per_resource_limits[]",
+                               core::ProblemKind::missing);
     }
-    const core::ResourceId resource_id(json_string(*resource_value, "Stop default resource_id"));
+    const core::ResourceId resource_id(json_string(
+        *resource_value, "stop_defaults.per_resource_limits[].resource_id"));
     const auto expected_kind = expected.find(resource_id);
     if (expected_kind == expected.end() || !actual.insert(resource_id).second) {
-      throw std::invalid_argument(
-          "Stop default resource limits are duplicated or outside the gripper");
+      throw core::ProblemError("stop_defaults.per_resource_limits[]",
+                               core::ProblemKind::duplicate);
     }
-    const auto& threshold = json_object(*threshold_value, "Stop default settle velocity");
+    const auto& threshold = json_object(
+        *threshold_value, "stop_defaults.per_resource_limits[].settle_velocity_threshold");
     const auto* kind_value = json_member(threshold, "coordinate_kind");
     if (kind_value == nullptr) {
-      throw std::invalid_argument("Stop default settle velocity has no coordinate kind");
+      throw core::ProblemError(
+          "stop_defaults.per_resource_limits[].settle_velocity_threshold",
+          core::ProblemKind::missing);
     }
-    const auto& kind = json_string(*kind_value, "Stop default settle coordinate kind");
+    const auto& kind = json_string(
+        *kind_value,
+        "stop_defaults.per_resource_limits[].settle_velocity_threshold.coordinate_kind");
     if (expected_kind->second == core::CoordinateKind::kAngular) {
       const auto* number = json_member(threshold, "value_rad_s");
       if (kind != "angular_rad_s" || number == nullptr) {
-        throw std::invalid_argument(
-            "Stop default settle velocity differs from "
-            "an angular gripper resource");
+        throw core::ProblemError(
+            "stop_defaults.per_resource_limits[].settle_velocity_threshold",
+            core::ProblemKind::mismatch);
       }
       result.push_back({resource_id, core::AngularVelocityDTO{json_positive_number(
-                                         *number, "Stop default value_rad_s")}});
+                                         *number,
+                                         "stop_defaults.per_resource_limits[].value_rad_s")}});
     } else {
       const auto* number = json_member(threshold, "value_m_s");
       if (kind != "linear_m_s" || number == nullptr) {
-        throw std::invalid_argument(
-            "Stop default settle velocity differs from "
-            "a linear gripper resource");
+        throw core::ProblemError(
+            "stop_defaults.per_resource_limits[].settle_velocity_threshold",
+            core::ProblemKind::mismatch);
       }
-      result.push_back({resource_id, core::LinearVelocityDTO{
-                                         json_positive_number(*number, "Stop default value_m_s")}});
+      result.push_back({resource_id, core::LinearVelocityDTO{json_positive_number(
+                                         *number,
+                                         "stop_defaults.per_resource_limits[].value_m_s")}});
     }
   }
   std::sort(result.begin(), result.end(), [](const auto& left, const auto& right) {
@@ -193,8 +212,7 @@ namespace {
       readiness->value().expected_controller_domain.control_domain_revision !=
           binding.value().control_path->control_domain_revision) {
     return core::Result<void>::Err(
-        gripper_runtime_error("native_gripper_readiness_crosses_binding",
-                              "gripper Stop readiness does not match the sealed participant"));
+        gripper_runtime_error("native_gripper_readiness_crosses_binding"));
   }
   auto expected_domain = core::verify_controller_lifecycle_expected_domain(
       readiness->value().expected_controller_domain);
@@ -214,8 +232,7 @@ namespace {
     const std::shared_ptr<IRetainedObservedStateChannel>& state_channel) {
   if (state_channel == nullptr) {
     return core::Result<void>::Err(
-        gripper_runtime_error("native_gripper_state_channel_unavailable",
-                              "native gripper has no retained observed-state channel"));
+        gripper_runtime_error("native_gripper_state_channel_unavailable"));
   }
   try {
     const auto actual = state_channel->query_context();
@@ -228,19 +245,20 @@ namespace {
       return core::Result<void>::Ok();
     }
   } catch (const std::exception& exception) {
-    return core::Result<void>::Err(gripper_runtime_error(
+    return core::Result<void>::Err(gripper_problem_error(
         "native_gripper_state_channel_binding_mismatch",
-        std::string("native gripper observed-state channel verification failed: ") +
-            exception.what()));
+        "native_gripper.state_channel", core::ProblemKind::mismatch,
+        exception.what()));
   } catch (...) {
     return core::Result<void>::Err(
-        gripper_runtime_error("native_gripper_state_channel_binding_mismatch",
-                              "native gripper observed-state channel verification failed"));
+        gripper_problem_error("native_gripper_state_channel_binding_mismatch",
+                              "native_gripper.state_channel",
+                              core::ProblemKind::mismatch));
   }
   return core::Result<void>::Err(
-      gripper_runtime_error("native_gripper_state_channel_binding_mismatch",
-                            "native gripper observed-state channel does not "
-                            "match the exact sealed binding"));
+      gripper_problem_error("native_gripper_state_channel_binding_mismatch",
+                            "native_gripper.state_channel.binding",
+                            core::ProblemKind::mismatch));
 }
 
 }  // namespace
@@ -258,19 +276,19 @@ RetainedGripperRuntime::RetainedGripperRuntime(RetainedGripperRuntimeInput input
       rebind_route_(std::move(input.rebind_route)),
       prepare_measured_sources_(std::move(input.prepare_measured_sources)) {
   if (backend_ == nullptr || clock_ == nullptr) {
-    throw std::invalid_argument("native gripper runtime requires a backend and retained clock");
+    throw core::ProblemError("native_gripper.runtime",
+                             core::ProblemKind::incomplete);
   }
   if (!binding_.value().control_path.has_value() || binding_.value().resources.empty()) {
-    throw std::invalid_argument("native gripper runtime requires a control route and resources");
+    throw core::ProblemError("native_gripper.control_path",
+                             core::ProblemKind::incomplete);
   }
+  // The validators' own typed errors leave whole (the composition boundary
+  // carries them as its cause), as their messages did before.
   const auto state_channel_result = validate_state_channel(binding_, state_channel_);
-  if (!state_channel_result.ok()) {
-    throw std::invalid_argument(state_channel_result.error().message);
-  }
+  if (!state_channel_result.ok()) throw core::TypedError(state_channel_result.error());
   const auto readiness_result = validate_readiness(binding_, stop_readiness_);
-  if (!readiness_result.ok()) {
-    throw std::invalid_argument(readiness_result.error().message);
-  }
+  if (!readiness_result.ok()) throw core::TypedError(readiness_result.error());
   retained_default_stop_limits_ = retained_default_stop_limits(binding_, stop_readiness_);
   participant_engine_ = std::make_shared<core::GripperParticipantEngine>(*backend_, *clock_);
   if (stop_execution_port_ == nullptr) stop_execution_port_ = participant_engine_.get();
@@ -281,14 +299,15 @@ RetainedGripperRuntime::RetainedGripperRuntime(RetainedGripperRuntimeInput input
   for (const auto& representative : input.control_binding_representatives)
     readiness.push_back(representative.value() == binding_.value() ? stop_readiness_ : std::nullopt);
   auto staged = PrepareRegistrations(input.control_binding_representatives, readiness);
-  if (!staged.ok()) throw std::invalid_argument(staged.error().message);
+  if (!staged.ok()) throw core::TypedError(staged.error());
   participant_registrations_ = std::move(staged.value());
 }
 
 void RetainedGripperRuntime::BindCellKernel(core::ResourceAddressedExecutionKernel& kernel) {
   std::lock_guard lock(mutex_);
   if (cell_kernel_ && cell_kernel_ != &kernel)
-    throw std::invalid_argument("retained gripper cannot rotate its stable cell Kernel");
+    throw core::ProblemError("native_gripper.cell_kernel",
+                             core::ProblemKind::mismatch);
   cell_kernel_ = &kernel;
 }
 
@@ -317,22 +336,28 @@ core::Result<core::RobotMeasuredStateSourceView> RetainedGripperRuntime::Prepare
   using Result = core::Result<core::RobotMeasuredStateSourceView>;
   std::unique_lock lock(mutex_);
   if (!cell_kernel_ || !prepare_measured_sources_)
-    return Result::Err({"measured_source_unavailable", "Gripper has no actual measured producer", {}});
+    return Result::Err(core::MakeError(
+        "measured_source_unavailable", core::ErrorReason::measured_source_producer_missing));
   const auto binding = binding_;
   auto* const kernel = cell_kernel_;
   const auto previous = prepared_measured_sources_;
   const auto route = kernel->current_runtime_route_configuration(binding.value().control_path->control_domain_id);
   if (!route.ok()) return Result::Err(route.error());
-  if (!route.value()) return Result::Err({"measured_source_unavailable", "Gripper route is not current", {}});
+  if (!route.value())
+    return Result::Err(core::MakeError(
+        "measured_source_unavailable", core::ErrorReason::measured_source_route_not_current));
   const auto prepare = prepare_measured_sources_;
   lock.unlock();
   auto staged = prepare(binding, route.value()->active_configuration);
   if (!staged.ok()) return Result::Err(staged.error());
-  if (!staged.value()) return Result::Err({"measured_source_unavailable", "Gripper measured producer unavailable", {}});
+  if (!staged.value())
+    return Result::Err(core::MakeError(
+        "measured_source_unavailable", core::ErrorReason::measured_source_producer_unavailable));
   if (staged.value()->source_view.sources.empty() &&
       backend_->gripper_actuation_kind(binding.value().command_target_id.value()) !=
           core::GripperActuationKind::kPneumatic)
-    return Result::Err({"measured_source_unavailable", "Gripper measured producer has no source", {}});
+    return Result::Err(core::MakeError(
+        "measured_source_unavailable", core::ErrorReason::measured_source_has_no_source));
   const auto valid = ValidateRetainedPreparedMeasuredSources(*staged.value(),
       binding.value().controllable_component_id,
       std::vector<core::RuntimeParticipantBinding>{binding},
@@ -343,9 +368,11 @@ core::Result<core::RobotMeasuredStateSourceView> RetainedGripperRuntime::Prepare
   if (!current.ok()) return Result::Err(current.error());
   if (cell_kernel_ != kernel || binding_.value() != binding.value() || prepared_measured_sources_ != previous ||
       current.value() != route.value())
-    return Result::Err({"measured_source_unavailable", "Gripper source association changed while preparing", {}});
+    return Result::Err(core::MakeError(
+        "measured_source_unavailable", core::ErrorReason::measured_source_association_changed));
   if (staged.value()->matches_transport_owner && !staged.value()->matches_transport_owner())
-    return Result::Err({"measured_source_unavailable", "Gripper transport changed while preparing sources", {}});
+    return Result::Err(core::MakeError(
+        "measured_source_unavailable", core::ErrorReason::measured_source_transport_changed));
   auto prepared = std::move(staged.value());
   prepared_measured_sources_.swap(prepared);
   prepared_measured_sources_->enable_publication();
@@ -394,17 +421,20 @@ RetainedGripperRuntime::PrepareRegistrations(
   using Result = core::Result<std::vector<core::RuntimeParticipantExecutionRegistration>>;
   std::lock_guard lock(mutex_);
   if (representatives.empty() || representatives.size() != readiness.size())
-    return Result::Err(gripper_runtime_error("native_gripper_alias_set_invalid",
-        "Gripper representatives and readiness must cover the same nonempty set"));
+    return Result::Err(gripper_problem_error("native_gripper_alias_set_invalid",
+                                             "native_gripper.alias_set",
+                                             core::ProblemKind::cardinality));
   if (!participant_registrations_.empty() && representatives.size() != participant_registrations_.size())
-    return Result::Err(gripper_runtime_error("native_gripper_alias_set_invalid",
-        "Route publication must preserve the complete installed binding set"));
+    return Result::Err(gripper_problem_error("native_gripper_alias_set_invalid",
+                                             "native_gripper.route_publication",
+                                             core::ProblemKind::incomplete));
   const auto primary = std::find_if(representatives.begin(), representatives.end(), [&](const auto& row) {
     return row.value().capability_id == binding_.value().capability_id;
   });
   if (primary == representatives.end() || !same_gripper_runtime_identity(binding_, *primary))
-    return Result::Err(gripper_runtime_error("native_gripper_alias_owner_mismatch",
-        "Gripper representatives lost their exact primary command owner"));
+    return Result::Err(gripper_problem_error("native_gripper_alias_owner_mismatch",
+                                             "native_gripper.alias.primary_owner",
+                                             core::ProblemKind::mismatch));
   const auto primary_index = static_cast<std::size_t>(std::distance(representatives.begin(), primary));
   std::set<core::ControlBindingId> ids;
   std::set<core::CapabilityId> capabilities;
@@ -425,16 +455,19 @@ RetainedGripperRuntime::PrepareRegistrations(
          (known == participant_registrations_.end() ||
           !same_gripper_runtime_identity(known->binding, binding) ||
           known->binding.value().capability_provider_path != value.capability_provider_path)))
-      return Result::Err(gripper_runtime_error("native_gripper_alias_owner_mismatch",
-          "Gripper alias crosses its exact command owner or repeats a capability/binding"));
+      return Result::Err(gripper_problem_error("native_gripper_alias_owner_mismatch",
+                                               "native_gripper.alias.owner",
+                                               core::ProblemKind::mismatch));
     auto qualified = validate_readiness(binding, readiness[index]);
     if (!qualified.ok()) return Result::Err(qualified.error());
     if (!command && readiness[index] &&
         (!readiness[primary_index] ||
          readiness[index]->value().component_lifecycle_generation != readiness[primary_index]->value().component_lifecycle_generation ||
          readiness[index]->value().expected_controller_domain != readiness[primary_index]->value().expected_controller_domain))
-      return Result::Err(gripper_runtime_error("native_gripper_alias_readiness_mismatch",
-          "Feedback readiness must share the primary component generation and exact domain seal"));
+      return Result::Err(
+          gripper_problem_error("native_gripper_alias_readiness_mismatch",
+                                "native_gripper.alias.readiness",
+                                core::ProblemKind::mismatch));
     result.push_back(core::RuntimeParticipantExecutionRegistration{
         .binding = binding,
         .stop_readiness = readiness[index],
@@ -591,8 +624,7 @@ core::Result<void> RetainedGripperRuntime::RebindRouteImpl(
   std::lock_guard lock(mutex_);
   if (!same_gripper_runtime_identity(binding_, candidate)) {
     return core::Result<void>::Err(
-        gripper_runtime_error("native_gripper_retained_identity_changed",
-                              "candidate binding changes the retained gripper or its controller"));
+        gripper_runtime_error("native_gripper_retained_identity_changed"));
   }
   const auto state_channel_result = validate_state_channel(candidate, candidate_channel);
   if (!state_channel_result.ok()) {
@@ -600,19 +632,16 @@ core::Result<void> RetainedGripperRuntime::RebindRouteImpl(
   }
   if (stop_readiness_.has_value() && !readiness.has_value() &&
       !predecessor_recovery) {
-    return core::Result<void>::Err(gripper_runtime_error(
-        "native_gripper_readiness_dropped",
-        "a retained Stop-qualified gripper cannot lose its readiness record"));
+    return core::Result<void>::Err(
+        gripper_runtime_error("native_gripper_readiness_dropped"));
   }
   if (readiness.has_value() && stop_execution_port_ == nullptr) {
     return core::Result<void>::Err(
-        gripper_runtime_error("native_gripper_stop_port_unavailable",
-                              "candidate Stop readiness has no retained Stop-stage owner"));
+        gripper_runtime_error("native_gripper_stop_port_unavailable"));
   }
   if (!rebind_route_) {
     return core::Result<void>::Err(
-        gripper_runtime_error("native_gripper_route_rebind_unverified",
-                              "retained gripper has no owner that can verify candidate routing"));
+        gripper_runtime_error("native_gripper_route_rebind_unverified"));
   }
   const auto readiness_result = validate_readiness(candidate, readiness);
   if (!readiness_result.ok()) {
@@ -622,37 +651,40 @@ core::Result<void> RetainedGripperRuntime::RebindRouteImpl(
   try {
     status = backend_->get_gripper_status(binding_.value().command_target_id.value());
   } catch (const std::exception& exception) {
-    return core::Result<void>::Err(
-        gripper_runtime_error("native_gripper_status_unavailable", exception.what()));
+    return core::Result<void>::Err(gripper_problem_error(
+        "native_gripper_status_unavailable", "native_gripper.status",
+        core::ProblemKind::integrity_failed, exception.what()));
   } catch (...) {
-    return core::Result<void>::Err(gripper_runtime_error("native_gripper_status_unavailable",
-                                                         "native gripper status read failed"));
+    return core::Result<void>::Err(gripper_problem_error(
+        "native_gripper_status_unavailable", "native_gripper.status",
+        core::ProblemKind::integrity_failed));
   }
   if (status.gripper_id != binding_.value().command_target_id.value() ||
       status.state == core::GripperCommandState::kExecuting) {
     return core::Result<void>::Err(
-        gripper_runtime_error("native_gripper_route_rebind_busy",
-                              "retained gripper status is not a verified idle or terminal state"));
+        gripper_runtime_error("native_gripper_route_rebind_busy"));
   }
 
   std::vector<core::HardStopResourceLimitDTO> candidate_defaults;
   try {
     candidate_defaults = retained_default_stop_limits(candidate, readiness);
   } catch (const std::exception& exception) {
-    return core::Result<void>::Err(
-        gripper_runtime_error("native_gripper_readiness_invalid", exception.what()));
+    return core::Result<void>::Err(gripper_problem_error(
+        "native_gripper_readiness_invalid", "native_gripper.stop_default_limits",
+        core::ProblemKind::invalid_value, exception.what()));
   }
   core::Result<void> rebound = core::Result<void>::Err(
-      gripper_runtime_error("native_gripper_route_rebind_unverified",
-                            "native gripper route rebind did not return a verified result"));
+      gripper_runtime_error("native_gripper_route_rebind_unverified"));
   try {
     rebound = rebind_route_(candidate, candidate_channel, readiness);
   } catch (const std::exception& exception) {
-    return core::Result<void>::Err(
-        gripper_runtime_error("native_gripper_route_rebind_failed", exception.what()));
+    return core::Result<void>::Err(gripper_problem_error(
+        "native_gripper_route_rebind_failed", "native_gripper.route_rebind",
+        core::ProblemKind::integrity_failed, exception.what()));
   } catch (...) {
-    return core::Result<void>::Err(gripper_runtime_error("native_gripper_route_rebind_failed",
-                                                         "native gripper route rebind failed"));
+    return core::Result<void>::Err(gripper_problem_error(
+        "native_gripper_route_rebind_failed", "native_gripper.route_rebind",
+        core::ProblemKind::integrity_failed));
   }
   if (!rebound.ok()) {
     return rebound;

@@ -25,13 +25,21 @@ struct RuntimeCollisionMonitorTimingMetrics {
   std::uint64_t late_episodes = 0;
 };
 
-/// The first late check of an episode (OD-217), handed to the owner's hook.
+/// The late checks of one monitoring run (start() to its end) since the last
+/// report, handed to the owner's hook: at the run's first late check, then at
+/// most once per kLateReportInterval, and at the run's end when some are not
+/// reported yet. Each late check is in exactly one report. The values are
+/// those of the one that ended longest after its deadline.
 struct RuntimeCollisionMonitorLateEpisode {
   /// How long after its deadline this check ended.
   std::uint64_t late_by_ns = 0;
   /// Whole periods this check overran (skipped, never caught up).
   std::uint64_t missed_periods = 0;
   std::uint64_t check_duration_ns = 0;
+  /// The late checks this report stands for.
+  std::uint64_t late_checks = 0;
+  /// The report of a monitoring run's first late check.
+  bool run_started = false;
   /// Totals of this monitor after this check.
   RuntimeCollisionMonitorTimingMetrics totals;
 };
@@ -52,8 +60,11 @@ class RuntimeCollisionMonitor {
   /// start/stop, and scheduler cancel/drain implementations must not wait on a
   /// callback that is blocked trying to reacquire the same monitor mutex.
   using ShouldContinueCallback = std::function<bool()>;
-  /// Called on the check thread, outside the monitor mutex, once at the start
-  /// of each late episode. It must not block or write to a stream.
+  /// At most how often further late checks of a monitoring run are reported.
+  static constexpr Duration kLateReportInterval = 10'000'000'000;
+  /// Called outside the monitor mutex for each report of late checks: on the
+  /// check thread, or by stop() for the rest of a run that ended between two
+  /// checks. It must not block or write to a stream.
   using LateEpisodeCallback =
       std::function<void(const RuntimeCollisionMonitorLateEpisode&)>;
 
@@ -126,6 +137,8 @@ class RuntimeCollisionMonitor {
 
  private:
   void schedule_next_locked(std::uint64_t generation, TimePoint deadline);
+  /// Hands `report` to the hook, unless it stands for no late check.
+  void report_late_checks(RuntimeCollisionMonitorLateEpisode report);
 
   IClock& clock_;
   IScheduler& scheduler_;
@@ -154,6 +167,11 @@ class RuntimeCollisionMonitor {
   std::atomic<std::uint64_t> timing_consecutive_late_periods_{0};
   std::atomic<std::uint64_t> timing_max_consecutive_late_periods_{0};
   std::atomic<std::uint64_t> timing_late_episodes_{0};
+  /// Under mutex_: the late checks not reported yet, all of the run
+  /// `late_generation_`, which made its last report at `late_reported_ns_`.
+  RuntimeCollisionMonitorLateEpisode unreported_late_;
+  std::uint64_t late_generation_{0};
+  TimePoint late_reported_ns_{0};
   std::atomic<TimePoint> verified_sample_ns_{0};
   std::atomic<TimePoint> check_finished_ns_{0};
 };

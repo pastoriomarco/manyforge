@@ -1,5 +1,6 @@
 {
-  "schema_version": "manyforge.program_run_status.v8",
+  "schema_version": "manyforge.program_run_status.v11",
+  "node_io_write_details": {},
   "node_running_since_utc_ns": {},
   "node_wait_values": {},
   "look_ahead": [],
@@ -44,6 +45,7 @@
     ]
   },
   "tree_status": "running",
+  "values_revision": 0,
   "node_status_revision": 2,
   "node_statuses": {
     "start_rest": "held",
@@ -59,8 +61,7 @@
   "active_operation_count": null,
   "halt": null,
   "reason_code": null,
-  "message": "",
-  "details": null,
+  "error": null,
   "origin": null,
   "operation_failures": []
 }

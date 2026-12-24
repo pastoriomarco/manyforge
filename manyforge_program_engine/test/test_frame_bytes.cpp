@@ -1,13 +1,69 @@
 // The engine's published bytes on representative runs (lat041-1204): every
 // frame sent on P2 and the Kernel cycle facts with it, the read model's last
-// frame, every cycle journal commit, every command reply, History and every
-// request the engine sent, recorded in order and summarized as one SHA-256
-// per run. The expected digests are the outputs of 0.4.1 before the
-// frame-build work reductions (run status node statuses, offer reads,
-// execution selections, allowed commands, offer refresh): a pure work
-// reduction leaves them unchanged. A deliberate change of any of these
-// outputs records the new digests here, with the change. FrameAudit checks
-// every turn of every run as well.
+// frame, every command reply, History and every request the engine sent,
+// recorded in order and summarized as one SHA-256 per run. A pure work
+// reduction leaves the digests unchanged. A deliberate change of any of
+// these outputs records the new digests here, with the change. FrameAudit
+// checks every turn of every run as well.
+//
+// Digests re-recorded 2026-12-08 (S9b) for deliberate output changes: the
+// Program cycle journal is deleted (OD-487 item 4, OD-498 (b): no journal
+// commits in the record), every request is a typed SentRequest and every
+// answer and fact the verified frame of the schema (OD-470 (b): requests
+// carry the schema's members, refusals typed details), the run capture is
+// complete (`manyforge.program_run_capture.v3`). The 0.4.1 digests these
+// replace: failure_hold 0d74c15c…, question bd1aac07…
+//
+// operator_stop_hold re-recorded 2026-12-08 (OD-499 (63) R1): the held node's
+// motion is a complete target_submit (accepted, then its F4s), and the Reset
+// of the run with that open motion is driven to its end (`stop_program_run`
+// answered, the scope's `program_end`, the releases); the run checks the
+// Reset taken and the cycle idle. 0.4.1 digest replaced: 96a976b5….
+//
+// wide re-recorded 2026-12-08 (E-fix, T-2): its reactions now run. The rig
+// declares the `edge` rule subject before the run opens (N4, as the cycle
+// owner's DeclareSubjects does), `m`'s captured node policy allows the
+// Continue, `m` and `h` send complete target_submits (OD-499 (63) R1), and the
+// run checks the Continue taken. Stable over 3 runs. 0.4.1 digest replaced:
+// c9697ea7….
+
+// failure_hold, operator_stop_hold and question re-recorded 2026-12-08
+// (OD-505 (71)): each History attempt entry gains `assessment`, its deciding
+// F4 typed (null when it had none). Stable over 3 runs. Digests replaced:
+// aa991ccc…, 7e4c1eef…, 53f44991…. `wide` keeps History off, unchanged.
+
+// failure_hold, operator_stop_hold and question re-recorded 2026-12-09
+// (E-fix round 3). Each History attempt entry:
+// - carries its error as the whole typed LinkError (OD-511 (c): `producer`,
+//   `details` {} for a code without details, no `message`);
+// - names the rig leaf's catalog node type `motion.move_to_pose` (OD-511:
+//   the rig's node types).
+// Nothing else differs (a member-by-member diff of the records). Stable over
+// 3 runs. Digests replaced: 0bcd4683…, 09eca97f…, 3296a19e….
+
+// All four re-recorded 2026-12-13 (typed errors batch 1). The records of the
+// committed tree (b1-base) and of this build differ member by member only in:
+// - a P2 command row's `end` (frames, `now`, `read`, accepted replies) is
+//   {outcome, error, finished_at_ns}, its error the whole LinkError or null
+//   (was {outcome, code, details, finished_at_ns}; C19, status_stream.cpp Row,
+//   cycle_owner.cpp StatusRow);
+// - a recovery offer without a reason omits `reason` (was `"reason":null`;
+//   p2.fbs P2RecoveryOffer `reason` omittable, C20; run_owner.cpp offer
+//   material and wire), and so each such offer's `offer_id` (the digest of
+//   that material) and the audit and History facts naming it.
+// The committed tree's own digests (b08f563e…, a344712c…, 4495fa11…,
+// 6579c458…) already differed from the ones pinned before (e9eb0371…,
+// 41fec205…, 390d5ea0…, 0f2dfeb0…).
+
+// Re-recorded 2026-12-16 for typed error references. Two independent traces
+// agree after assigning ordinals and recording sequence order. Removing only
+// references and that order restores 37a2000c, 2695fe9d and b3883b16.
+// The question trace has no references and keeps its digest.
+
+// M1 (2026-12-17). All four traces now carry program_run_status.v9
+// with empty node_io_write_details. The three History-enabled traces use
+// UTC nanoseconds. Reversing just these changes reproduces all four old
+// hashes (e34acf45, dd39cfe2, 3c736f87, eda8af84) byte for byte.
 
 #include "cycle_rig_support.hpp"
 #include "real_producer_fixtures.hpp"
@@ -15,7 +71,9 @@
 #include "manyforge_content_identity/content_identity.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -53,19 +111,26 @@ void EditInner(Object &object, const std::string_view name, Edit edit) {
   throw std::runtime_error("missing fixture object: " + std::string(name));
 }
 
-/// Posts an L1 sample with its subject and value edited by `edit`.
+/// Posts an L1 sample (the real producer's fact, subject and value; the
+/// fixture's transport members are no frame members) with its subject and
+/// value edited by `edit`, its value completed to the schema.
 template <typename Edit>
 void PostL1(Engine &engine, const std::string_view sample, Edit edit) {
-  auto fact = std::get<el::Fact>(fx::LoadL1Frame(sample));
-  edit(fact.subject, fact.value);
-  engine.PostFact(fact.fact, std::move(fact.subject), std::move(fact.value));
+  const Object fixture = fx::LoadFixtureObject("l1", sample);
+  Object subject = Member(fixture, "subject").as_object();
+  Object value = Member(fixture, "value").as_object();
+  edit(subject, value);
+  const std::string fact = Member(fixture, "fact").as_string();
+  engine.PostFact(fact, std::move(subject), cycle_rig::CompletedFact(fact, std::move(value)));
 }
 
 /// F6: the edge rule's state, its `value` the reaction's number.
 void Edge(Engine &engine, const int value) {
   PostL1(engine, "rule_state_pending", [value](Object &subject, Object &fact) {
     Set(subject, "rule_id", Text("edge"));
-    Set(fact, "value", CanonicalValue(static_cast<double>(value)));
+    // RuleStateValue has no `value` (l1_values.fbs): the reaction's number
+    // is the rule state's `sequence`.
+    Set(fact, "sequence", IntegerValue(value));
   });
 }
 
@@ -73,118 +138,143 @@ void Edge(Engine &engine, const int value) {
 // The record.
 // ---------------------------------------------------------------------------
 
-void Add(std::string &out, const std::string_view tag, const CanonicalValue &value) {
-  out += tag;
-  out += ' ';
-  out += ci::canonical_json(value);
-  out += '\n';
-}
-
-void Add(std::string &out, const std::string_view tag, const std::string &text) {
-  out += tag;
-  out += ' ';
-  out += text;
-  out += '\n';
-}
-
-CanonicalValue Opt(const std::optional<std::string> &text) {
-  return text.has_value() ? CanonicalValue(*text) : CanonicalValue();
-}
-
 CanonicalValue Num(const std::uint64_t value) { return IntegerValue(static_cast<std::int64_t>(value)); }
 
-void AddCommit(std::string &out, const JournalCommit &commit) {
-  Object row{{"sequence", Num(commit.sequence)}};
-  if (commit.cycle.has_value()) {
-    const CycleRow &c = *commit.cycle;
-    row.emplace_back("cycle", CanonicalValue(Object{
-                                  {"cycle_generation", Num(c.cycle_generation)},
-                                  {"state", CanonicalValue(c.state)},
-                                  {"program_run_id", c.program_run_id ? Num(*c.program_run_id) : CanonicalValue()},
-                                  {"claim_json", Opt(c.claim_json)},
-                                  {"capture_identities_json", Opt(c.capture_identities_json)},
-                                  {"terminal_reference", Opt(c.terminal_reference)},
-                                  {"start_settlement_json", Opt(c.start_settlement_json)},
-                                  {"execution_control_revision", Num(c.execution_control_revision)},
-                                  {"causal_request_key", Opt(c.causal_request_key)},
-                                  {"current_command_kind", Opt(c.current_command_kind)},
-                                  {"failure_json", Opt(c.failure_json)},
-                                  {"reset_phase", Opt(c.reset_phase)}}));
+/// A positive uint64 in the schema's exact JSON number or decimal-text form.
+std::uint64_t ReferencePart(const CanonicalValue *value) {
+  if (value != nullptr && value->is_string()) {
+    const std::string &text = value->as_string();
+    std::uint64_t result{};
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
+    if (parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() &&
+        result > 9'007'199'254'740'991ULL && text.front() != '0')
+      return result;
+  } else if (value != nullptr && value->is_number()) {
+    try {
+      return static_cast<std::uint64_t>(ci::parse_nonnegative_int64(*value));
+    } catch (const ci::CanonicalValueError &) {
+      return 0U;
+    }
   }
-  CanonicalValue::Array edits;
-  for (const JournalEdit &edit : commit.edits) {
-    if (const auto *put = std::get_if<InflightPut>(&edit))
-      edits.emplace_back(Object{{"inflight_put", CanonicalValue(put->request_key)},
-                                {"kind", CanonicalValue(put->request_kind)},
-                                {"intent_json", CanonicalValue(put->intent_json)},
-                                {"cycle_generation", Num(put->cycle_generation)}});
-    else if (const auto *del = std::get_if<InflightDelete>(&edit))
-      edits.emplace_back(Object{{"inflight_delete", CanonicalValue(del->request_key)}});
-    else if (const auto *history = std::get_if<HistoryPut>(&edit))
-      edits.emplace_back(Object{{"history_put", Num(history->program_run_id)},
-                                {"run_revision", Num(history->run_revision)},
-                                {"snapshot_json", CanonicalValue(history->snapshot_json)},
-                                {"terminal", CanonicalValue(history->terminal)}});
-    else if (const auto *gone = std::get_if<HistoryDelete>(&edit))
-      edits.emplace_back(Object{{"history_delete", Num(gone->program_run_id)}});
-    else if (const auto *insert = std::get_if<PersistentInsert>(&edit))
-      edits.emplace_back(Object{{"persistent_insert", CanonicalValue(insert->request_key)},
-                                {"action", CanonicalValue(insert->action)},
-                                {"position", Num(insert->position)}});
-    else if (const auto *trim = std::get_if<PersistentTrim>(&edit))
-      edits.emplace_back(Object{{"persistent_trim", Num(trim->through_position)}});
-  }
-  row.emplace_back("edits", CanonicalValue(std::move(edits)));
-  Add(out, "journal", CanonicalValue(std::move(row)));
+  return 0U;
 }
 
-void AddRequests(std::string &out, const std::string_view tag, const std::vector<el::Request> &sent) {
+/// Record exact JSON except for OD-547 writer epochs and sequence numbers,
+/// which the process assigns. Equal references share one pair of ordinals.
+class Trace {
+ public:
+  void Add(const std::string_view tag, const CanonicalValue &value) {
+    Add(tag, ci::canonical_json(Canonicalize(value)));
+  }
+
+  void Add(const std::string_view tag, const std::string &text) {
+    bytes_ += tag;
+    bytes_ += ' ';
+    bytes_ += text;
+    bytes_ += '\n';
+  }
+
+  std::string Finish() && {
+    if (!writers_.empty()) {
+      // Frames, replies and History are concatenated by kind. References can
+      // first appear out of mint order, so record the numeric order of their
+      // ordinals for each writer as part of the digest.
+      CanonicalValue::Array order(writers_.size());
+      for (const auto &entry : writers_) {
+        const auto &writer = entry.second;
+        CanonicalValue::Array sequences;
+        for (const auto &sequence : writer.sequences)
+          sequences.push_back(Num(sequence.second));
+        order.at(writer.ordinal - 1U) = CanonicalValue(std::move(sequences));
+      }
+      Add("error_reference_order", ci::canonical_json(CanonicalValue(std::move(order))));
+    }
+    return std::move(bytes_);
+  }
+
+ private:
+  CanonicalValue CanonicalizeReference(const CanonicalValue &value) {
+    const auto epoch = ReferencePart(value.find_object_member("writer_epoch"));
+    const auto sequence = ReferencePart(value.find_object_member("sequence"));
+    if (epoch == 0U || sequence == 0U) {
+      ADD_FAILURE() << "Invalid error reference " << ci::canonical_json(value);
+      return value;
+    }
+    auto &writer = writers_.try_emplace(epoch, writers_.size() + 1U).first->second;
+    const auto ordinal = writer.sequences.try_emplace(sequence, writer.sequences.size() + 1U).first->second;
+    Object reference = value.as_object();
+    Set(reference, "writer_epoch", Num(writer.ordinal));
+    Set(reference, "sequence", Num(ordinal));
+    return CanonicalValue(std::move(reference));
+  }
+
+  CanonicalValue Canonicalize(const CanonicalValue &value) {
+    if (value.is_array()) {
+      CanonicalValue::Array members;
+      members.reserve(value.as_array().size());
+      for (const auto &member : value.as_array())
+        members.push_back(Canonicalize(member));
+      return CanonicalValue(std::move(members));
+    }
+    if (!value.is_object())
+      return value;
+    Object members;
+    members.reserve(value.as_object().size());
+    const auto *code = value.find_object_member("code");
+    const auto *producer = value.find_object_member("producer");
+    const bool link_error = code != nullptr && code->is_string() && producer != nullptr && producer->is_string();
+    for (const auto &[name, member] : value.as_object()) {
+      members.emplace_back(name, link_error && name == "reference" ? CanonicalizeReference(member)
+                                                                    : Canonicalize(member));
+    }
+    return CanonicalValue(std::move(members));
+  }
+
+  struct Writer {
+    std::size_t ordinal;
+    std::map<std::uint64_t, std::size_t> sequences{};
+  };
+  std::map<std::uint64_t, Writer> writers_;
+  std::string bytes_;
+};
+
+void AddRequests(Trace &out, const std::string_view tag, const std::vector<SentRequest> &sent) {
   for (const auto &request : sent)
-    Add(out, tag, CanonicalValue(Object{{"request_id", Num(request.request_id)},
-                                        {"command", CanonicalValue(request.command)},
-                                        {"members", CanonicalValue(request.members)}}));
+    out.Add(tag, CanonicalValue(Object{{"request_id", Num(request.request_id)},
+                                       {"command", CanonicalValue(request.command)},
+                                       {"members", CanonicalValue(request.members)}}));
 }
 
-/// Everything the rig's engine published, in order (the journal writer is
-/// closed first: every commit applied).
+/// Everything the rig's engine published, in order.
 template <typename Rig>
 std::string Record(Rig &rig) {
-  rig.journal.Close();
-  std::string out;
+  Trace out;
   for (std::size_t i = 0U; i < rig.frames.frames.size(); ++i) {
-    Add(out, "frame", CanonicalValue(rig.frames.frames[i]));
-    Add(out, "kernel", CanonicalValue(rig.frames.kernels[i]));
+    out.Add("frame", CanonicalValue(rig.frames.frames[i]));
+    out.Add("kernel", CanonicalValue(rig.frames.kernels[i]));
   }
   if (rig.frames.read != nullptr) {
-    Add(out, "read", rig.frames.read->program_cycle);
-    Add(out, "read_kernel", CanonicalValue(rig.frames.read->kernel_cycle_status));
+    out.Add("read", rig.frames.read->program_cycle);
+    out.Add("read_kernel", CanonicalValue(rig.frames.read->kernel_cycle_status));
   }
-  Add(out, "now", rig.owner.Frame().program_cycle);
-  {
-    const std::lock_guard lock(rig.file.mutex);
-    for (const auto &commit : rig.file.commits)
-      AddCommit(out, commit);
-  }
+  out.Add("now", rig.owner.Frame().program_cycle);
   for (const auto &[reply, row] : rig.replies.accepted)
-    Add(out, "accepted " + std::to_string(reply), CanonicalValue(row));
+    out.Add("accepted " + std::to_string(reply), CanonicalValue(row));
   for (const auto &[reply, refusal] : rig.replies.refused)
-    Add(out, "refused " + std::to_string(reply),
-        CanonicalValue(Object{{"code", CanonicalValue(refusal.code)},
-                              {"message", CanonicalValue(refusal.message)},
-                              {"details", CanonicalValue(refusal.details)}}));
+    out.Add("refused " + std::to_string(reply), ErrorValue(refusal));
   for (const auto &[reply, value] : rig.replies.answered)
-    Add(out, "answered " + std::to_string(reply), value);
+    out.Add("answered " + std::to_string(reply), value);
   for (const auto &attempt : rig.records.attempts)
-    Add(out, "history_attempt", attempt);
+    out.Add("history_attempt", attempt);
   for (const auto &event : rig.records.events)
-    Add(out, "history_event", event);
+    out.Add("history_event", event);
   for (const auto &record : rig.records.records)
-    Add(out, "history_record", record);
+    out.Add("history_record", record);
   AddRequests(out, "host", rig.engine.host.sent);
   AddRequests(out, "manager", rig.manager.sent);
   for (const auto &line : rig.engine.journal)
-    Add(out, "leaf", line);
-  return out;
+    out.Add("leaf", line);
+  return std::move(out).Finish();
 }
 
 /// The record's digest; with MANYFORGE_FRAME_BYTES_DIR set, the record
@@ -210,6 +300,14 @@ std::string Digest(const std::string &name, const std::string &record) {
   return offer.is_object() ? offer.as_object() : Object{};
 }
 
+/// Answers each failure pause's `stop_program_selection` once.
+void AnswerStops(CycleRig &rig) {
+  for (const auto *stop : rig.Sent("stop_program_selection"))
+    if (rig.released_answers.insert(stop->request_id).second)
+      rig.engine.Answer(stop->request_id);
+  rig.engine.Settle();
+}
+
 template <typename Rig>
 void ApplyAction(Rig &rig, const std::uint64_t reply, const Object &offer, const std::string &action,
                  const std::string &key) {
@@ -221,9 +319,10 @@ void ApplyAction(Rig &rig, const std::uint64_t reply, const Object &offer, const
   rig.PostRaw(reply, "apply_recovery_action", std::move(members), key);
 }
 
-/// F3: the run's scope with these node indices held.
+/// F3: the run's scope with these node indices held; `frozen`, when given,
+/// the run hold's `frozen` (`program_end`: the run's Stop has ended it).
 void Scope(Engine &engine, const std::int64_t revision, const std::vector<std::int64_t> &held,
-           CanonicalValue::Array program_held = {}) {
+           CanonicalValue::Array program_held = {}, const std::string &frozen = {}) {
   CanonicalValue::Array indices;
   for (const auto index : held)
     indices.push_back(IntegerValue(index));
@@ -244,6 +343,8 @@ void Scope(Engine &engine, const std::int64_t revision, const std::vector<std::i
     EditInner(fact, "program_run_hold", [&](Object &hold) {
       Set(hold, "program_run_id", IntegerValue(1));
       Set(hold, "hold_revision", IntegerValue(revision));
+      if (!frozen.empty())
+        Set(hold, "frozen", Text(frozen));
     });
   });
   engine.Settle();
@@ -283,7 +384,9 @@ void StoppedAssessment(Engine &engine, const std::uint64_t request, const std::i
   });
 }
 
-/// A failed operation's assessment: closable, known non-moving.
+/// A failed operation's assessment. (RecoveryAssessment has no
+/// `acknowledged_non_moving`, shared.fbs:1391: the owner sets it only after
+/// its own acknowledge, run_owner.cpp:1359; test input.)
 void FailedAssessment(Engine &engine, const std::uint64_t request) {
   Assessment(engine, request, [](Object &operation, Object &assessment) {
     Set(operation, "state", Text("failed"));
@@ -291,7 +394,6 @@ void FailedAssessment(Engine &engine, const std::uint64_t request) {
     Set(assessment, "recovery_class", Text("failed_validation"));
     Set(assessment, "status", Text("action_required"));
     Set(assessment, "execution_state", Text("Failed"));
-    Set(assessment, "acknowledged_non_moving", CanonicalValue(true));
     Set(assessment, "assessment_revision", IntegerValue(1));
     Set(assessment, "allowed_actions", CanonicalValue(CanonicalValue::Array{}));
   });
@@ -329,13 +431,14 @@ constexpr int kWide = 200;
 class WideStarter final : public RunStarter {
  public:
   explicit WideStarter(Engine &engine) : engine_(engine) {}
-  std::variant<Described, TypedError> Describe(RunId, const Object &, const Object &, const Object &) override {
+  std::variant<Described, TypedError> Describe(
+      RunId, const StartRunRequest &, const AppliedProgram &, const AppliedRuleCatalog &) override {
     Described described;
     described.owner.node_ids = WideIds();
     auto program = std::make_shared<CapturedProgram>();
     for (const auto &node : described.owner.node_ids) {
       OwnedLeaf leaf;
-      leaf.node_id = "test.wait";
+      leaf.node_id = "motion.move_to_pose";  // keeps operation rows (OD-513 (14))
       leaf.recovery_policy = RecoveryPolicy::kPauseForOperator;
       leaf.owner_api = "kernel.operation";
       // Two named motion groups, the left one with the motion leaves.
@@ -373,11 +476,29 @@ class WideStarter final : public RunStarter {
            CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
                {"resource_ids", CanonicalValue(CanonicalValue::Array{Text(resource)})}})})}});
     };
-    described.owner.target_bindings = {target_row("arm", "robot.arm"), target_row("gripper", "robot.gripper")};
+    // The Applied Binding's typed target rows, kept while the run lives.
+    binding_ = std::make_unique<OwnedTable>(OwnedTable::Complete(
+        "ProgramBindingDocument",
+        CanonicalValue(Object{{"target_bindings", CanonicalValue(CanonicalValue::Array{
+                                                      target_row("arm", "robot.arm"),
+                                                      target_row("gripper", "robot.gripper")})}})));
+    described.owner.target_bindings = binding_->as<link::ProgramBindingDocument>()->target_bindings();
+    // The run's complete capture (P2's run status encodes every member).
+    // `m`'s captured node policy allows the failure pause's Continue (since
+    // S9b the rig's empty `node_policies` forbid it, as in
+    // AFailureHoldsOfferRetryAndContinue).
+    described.owner.capture = Starter::Capture();
+    PutMember(described.owner.capture, "node_policies",
+              CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
+                  {"instance_id", Text("m")},
+                  {"operator_stop_policy", Text("hold")},
+                  {"recovery_policy", CanonicalValue(Object{{"allow_intervention", CanonicalValue(true)},
+                                                            {"max_retries", IntegerValue(0)}})}})}));
     described.owner.utc = [this] { return std::int64_t{1'700'000'000'000'000'000} + ++utc_; };
     return described;
   }
-  std::variant<RunSetup, TypedError> Build(RunId, RunOwner &, RunnerKeyMinter &) override {
+  std::variant<RunSetup, TypedError> Build(RunId, RunOwner &owner, RunnerKeyMinter &) override {
+    owner.ReserveRows(RigCapacities());  // as ProgramRunStarter::Build (OD-511)
     std::vector<NodeSpec> branches;
     branches.push_back(Repeat("motion", -1, Sequence("react", {Leaf("a"), Leaf("m")})));
     for (const auto &id : WideIds())
@@ -388,47 +509,48 @@ class WideStarter final : public RunStarter {
     setup.leaves = &engine_.leaves;
     return setup;
   }
-  std::optional<TypedError> ResetStoredValues(RunId, const Object &) override { return std::nullopt; }
-  std::optional<TypedError> ReconcileStoredValues(const Object &) override { return std::nullopt; }
+  std::optional<TypedError> ResetStoredValues(RunId, const AppliedProgram &) override { return std::nullopt; }
+  std::optional<TypedError> ReconcileStoredValues(const AppliedProgram &) override { return std::nullopt; }
   void Release(RunId) override {}
 
  private:
   Engine &engine_;
   std::int64_t utc_{0};
+  std::unique_ptr<OwnedTable> binding_;
 };
 
 struct WideRig {
-  WideRig() : requests(engine.loop), starter(engine), journal(file, engine.log),
-              owner(engine.clock, engine.loop, requests, starter, replies, frames, journal, scenes),
+  WideRig() : requests(engine.loop), starter(engine),
+              owner(engine.clock, engine.loop, requests, starter, replies, frames, scenes),
               audit(owner, engine.loop, frames) {
+    frames.Attach(owner);
     engine.loop.SetClient(audit);
     engine.loop.AttachLink(LinkId::kManager, manager);
     PostL1(engine, "cell_pending",
-           [](Object &, Object &fact) { Set(fact, "admission_generation", IntegerValue(41)); });
+           [](Object &, Object &fact) {
+             Set(fact, "admission_generation", IntegerValue(41));
+             // OD-510 (6): the fact of the targets reply's publication (CycleRig::Targets).
+             Set(fact, "publication_generation", IntegerValue(CycleRig::kRigPublication));
+             // OD-650 round 4: the rule catalog of the rig's Applied selection.
+             Set(fact, "rule_catalog", CycleRig::RuleCatalog({}, {}));
+           });
     engine.Settle();
   }
-  ~WideRig() { journal.Close(); }
   void PostRaw(const std::uint64_t reply, const std::string &kind, Object members = {},
                std::optional<std::string> key = std::nullopt) {
-    OperatorCommand command;
-    command.reply_id = reply;
-    command.kind = kind;
-    command.request_key = std::move(key);
-    command.members = std::move(members);
-    engine.inbox.PostOperatorCommand(std::move(command));
+    engine.loop.OperatorCommandArrived(TypedCommand(reply, kind, members, std::move(key)));
     engine.Settle();
   }
+  /// The result of the last Manager request, completed to its arm's table.
   void AnswerManager(Object value) {
     ASSERT_FALSE(manager.sent.empty());
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = manager.sent.back().request_id;
-    result.outcome = std::move(value);
-    engine.inbox.PostFrame(LinkId::kManager, result);
+    const SentRequest &sent = manager.sent.back();
+    Deliver(engine.loop, ResultFrame(LinkId::kManager, sent.request_id, sent.arm,
+                                     cycle_rig::CompletedResult(LinkId::kManager, sent.arm, std::move(value))));
     engine.Settle();
   }
-  [[nodiscard]] const el::Request *Last(const std::string &command) const {
-    const el::Request *found = nullptr;
+  [[nodiscard]] const SentRequest *Last(const std::string &command) const {
+    const SentRequest *found = nullptr;
     for (const auto &request : engine.host.sent)
       if (request.command == command)
         found = &request;
@@ -437,25 +559,21 @@ struct WideRig {
   void AnswerHost(const std::string &command, Object value) {
     const auto *sent = Last(command);
     ASSERT_NE(sent, nullptr) << command;
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = sent->request_id;
-    result.outcome = std::move(value);
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    Deliver(engine.loop,
+            ResultFrame(LinkId::kExecutionHost, sent->request_id, sent->arm,
+                        cycle_rig::CompletedResult(LinkId::kExecutionHost, sent->arm, std::move(value))));
     engine.Settle();
   }
   /// CycleRig::Start's sequence.
   void Start() {
     PostRaw(1U, "start_run", CycleRig::StartMembers(), "k-start");
     AnswerManager(CycleRig::Applied());
-    AnswerManager({{"read", Text("applied_program")}, {"value", CanonicalValue(Object{{"program", Text("artifact")}})}});
-    AnswerManager({{"read", Text("applied_binding")},
-                   {"value", CanonicalValue(Object{{"program_binding", Text("artifact")}})}});
-    AnswerManager({{"read", Text("retained_model_map")},
-                   {"value", CanonicalValue(Object{{"retained_bundle_id", Text("bundle")}})}});
-    AnswerManager({{"read", Text("manager_graph")}, {"value", CanonicalValue(Object{})}});
-    AnswerManager({{"read", Text("node_environment")}, {"value", CanonicalValue(Object{})}});
-    AnswerManager({{"read", Text("run_readiness")}, {"value", CanonicalValue(Object{{"can_execute", CanonicalValue(true)}})}});
+    AnswerManager(CycleRig::ProgramArtifact());
+    AnswerManager(CycleRig::BindingArtifact());
+    AnswerManager(CycleRig::FrameFacts());
+    AnswerManager(CycleRig::ManagerGraph());
+    AnswerManager(CycleRig::Environment());
+    AnswerManager(CycleRig::Readiness(true));
     AnswerHost("targets", CycleRig::Targets(true));
     const auto *acquire = Last("cell_admission_acquire");
     ASSERT_NE(acquire, nullptr);
@@ -472,7 +590,7 @@ struct WideRig {
     engine.clock.Advance(kDefaultMinimumBackgroundCycle);
     Edge(engine, value);
     engine.Settle();
-    const auto *sent = Last("test_command");
+    const auto *sent = Last("submit");
     if (sent != nullptr && !answered.contains(sent->request_id) && sent->request_id != held_request) {
       answered.insert(sent->request_id);
       engine.Answer(sent->request_id);
@@ -487,8 +605,6 @@ struct WideRig {
   WideStarter starter;
   Replies replies;
   Frames frames;
-  MemoryJournal file;
-  CycleJournal journal;
   NoScene scenes;
   FakeSender manager;
   CycleRig::HistorySink records;
@@ -506,24 +622,30 @@ TEST(FrameBytes, AFailureHoldsOfferRetryAndContinue) {
   rig.WithHistory();
   rig.starter.policy = RecoveryPolicy::kPauseForOperator;
   rig.starter.groups = {{"a", {"arm"}}};
+  // The captured node policy that offers Retry and Continue (the run's
+  // capture is complete since S9b: with the rig's empty `node_policies`
+  // both are forbidden by the captured policy).
+  rig.starter.capture = {
+      {"node_policies",
+       CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
+           {"instance_id", Text("a")},
+           {"operator_stop_policy", Text("hold")},
+           {"recovery_policy", CanonicalValue(Object{{"allow_intervention", CanonicalValue(true)},
+                                                     {"max_retries", IntegerValue(1)}})}})})}};
   rig.engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitRequest);
   rig.Start();
-  rig.FailOperations({rig.Last("test_command")->request_id});
-  for (const auto *stop : rig.Sent("stop_program_selection"))
-    rig.engine.Answer(stop->request_id);
-  rig.engine.Settle();
+  rig.FailOperations({rig.Last("clear_outside_change")->request_id});
+  AnswerStops(rig);
   Scope(rig.engine, 2, {0});
   ApplyAction(rig, 2U, FocusedOffer(FrameOf(rig.owner)), "retry_runtime_step", "40000000000000040000000000000002");
   rig.engine.AdvanceAndSettle(kDefaultMinimumBackgroundCycle, 2);
   Scope(rig.engine, 3, {});
-  rig.FailOperations({rig.Last("test_command")->request_id});
-  for (const auto *stop : rig.Sent("stop_program_selection"))
-    rig.engine.Answer(stop->request_id);
-  rig.engine.Settle();
+  rig.FailOperations({rig.Last("clear_outside_change")->request_id});
+  AnswerStops(rig);
   ApplyAction(rig, 3U, FocusedOffer(FrameOf(rig.owner)), "continue_with_failure", "40000000000000040000000000000003");
   rig.engine.AdvanceAndSettle(kDefaultMinimumBackgroundCycle, 2);
   EXPECT_EQ(Digest("failure_hold", Record(rig)),
-            "sha256:0d74c15cda4920828374112e349ca502bc57b4260af9780bdd0b22be0723ab0f");
+            "sha256:d034d4fa3de3b8fe4b2ec4d156bde7409add10b9403da7f395c8d570e8ad9fc9");
 }
 
 // An operator Stop's hold: its offer, a newer assessment (a new revision),
@@ -531,18 +653,30 @@ TEST(FrameBytes, AFailureHoldsOfferRetryAndContinue) {
 TEST(FrameBytes, AnOperatorStopHoldsOfferAndItsReset) {
   CycleRig rig;
   rig.WithHistory();
-  rig.engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitRequest);
+  // OD-499 (63) R1: the held node's motion is a complete target_submit
+  // (accepted, then its F4s), as a motion node's.
+  rig.engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitSubmit);
   rig.Start();
-  const std::uint64_t request = rig.Last("test_command")->request_id;
+  const std::uint64_t request = rig.Last("submit")->request_id;
+  rig.engine.Accept(request);
   Scope(rig.engine, 2, {0});
   StoppedAssessment(rig.engine, request, 2);
   StoppedAssessment(rig.engine, request, 3);
   StoppedAssessment(rig.engine, request, 3);
   rig.engine.AdvanceAndSettle(kDefaultMinimumBackgroundCycle, 3);
   ApplyAction(rig, 2U, FocusedOffer(FrameOf(rig.owner)), "reset_cycle", "40000000000000040000000000000009");
+  // OD-499 (63) R1: the Reset of a run with an open motion stops it
+  // (`stop_program_run`); the host answers, the run's scope empties with the
+  // run hold `program_end`, then the releases (as ref6 runtime_b2
+  // OperatorMotionStopReset…).
+  rig.AnswerHost("stop_program_run", {});
+  Scope(rig.engine, 4, {}, {}, "program_end");
   rig.AnswerReleases();
+  // OD-499 (63) R1: the Reset was taken (no refusal) and the cycle is idle.
+  EXPECT_TRUE(rig.replies.refused.empty());
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(Digest("operator_stop_hold", Record(rig)),
-            "sha256:96a976b5c7b302c3db038bab55192e86f2cc728649eb211fa963d8f24b2072da");
+            "sha256:25eaeb1b2ed2e7f884c475444dbc178ac6f9d65f11aca3c539db915aaf4e92ba");
 }
 
 // An operator question: asked, asked again unchanged, changed, answered.
@@ -573,7 +707,7 @@ TEST(FrameBytes, AnOperatorQuestionAskedChangedAndAnswered) {
   ApplyAction(rig, 2U, questions.front().as_object(), "continue", "40000000000000040000000000000005");
   turn(4);
   EXPECT_EQ(Digest("question", Record(rig)),
-            "sha256:bd1aac079b05f561cbb83fe110152ecedd470674626097e561156f7c579ee2c3");
+            "sha256:52eb8b91cade27f874946391787369e8f6840f72a0251a7a3d169376ff51370f");
 }
 
 // 203 nodes in two named groups: reactions, an operator Stop's hold with its
@@ -585,20 +719,31 @@ TEST(FrameBytes, AWideRunsReactionsHoldsAndOffers) {
   LeafScript fact = Waits(LeafScript::Kind::kWaitFact);
   fact.fact = edge;
   rig.engine.leaves.scripts["a"] = fact;
-  rig.engine.leaves.scripts["m"] = Waits(LeafScript::Kind::kWaitRequest);
-  rig.engine.leaves.scripts["h"] = Waits(LeafScript::Kind::kWaitRequest);
+  // OD-499 (63) R1: `m` and `h` move: complete target_submits (accepted,
+  // then their F4s), as motion nodes'.
+  rig.engine.leaves.scripts["m"] = Waits(LeafScript::Kind::kWaitSubmit);
+  rig.engine.leaves.scripts["h"] = Waits(LeafScript::Kind::kWaitSubmit);
   for (const auto &id : WideIds())
     if (id[0] == 'w')
       rig.engine.leaves.scripts[id] = Waits(LeafScript::Kind::kWaitCommand);
+  // N4: the subject `a` watches is declared before the run opens, as the
+  // cycle owner's DeclareSubjects does between runs (at startup and at each
+  // Apply); an undeclared subject has nothing to watch (event_loop.cpp
+  // LinkFact, B4). The rig never runs that follow, so it declares here.
+  SubjectDeclaration edge_subject;
+  edge_subject.fact = link::L1Fact::rule_state;
+  edge_subject.first = "edge";
+  rig.engine.Declare({edge_subject});
   rig.Start();
   ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
   // `h` sent its request first (before `m`'s first reaction).
   for (const auto &request : rig.engine.host.sent)
-    if (request.command == "test_command") {
+    if (request.command == "submit") {
       rig.held_request = request.request_id;
       break;
     }
   ASSERT_NE(rig.held_request, 0U);
+  rig.engine.Accept(rig.held_request);
   for (int i = 0; i < 4; ++i)
     rig.React(i);
   Scope(rig.engine, 2, {2}, {CanonicalValue(CanonicalValue::Array{IntegerValue(2), IntegerValue(0)})});
@@ -610,27 +755,29 @@ TEST(FrameBytes, AWideRunsReactionsHoldsAndOffers) {
   rig.engine.clock.Advance(kDefaultMinimumBackgroundCycle);
   Edge(rig.engine, 8);
   rig.engine.Settle();
-  const auto *failing = rig.Last("test_command");
+  const auto *failing = rig.Last("submit");
   ASSERT_NE(failing, nullptr);
   const std::uint64_t failed = failing->request_id;
-  FailedAssessment(rig.engine, failed);
-  el::Result result;
-  result.seq = ++rig.engine.seq;
-  result.request_id = failed;
-  result.outcome = el::LinkError{"planning_failed", "original failure", {}, "kernel"};
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+  // The refusal, then its F4 (the link rules refuse an F4 of an open
+  // request before its `accepted`, event_loop.cpp Admit; before S9b: F4
+  // first).
+  Deliver(rig.engine.loop, RefusalFrame(LinkId::kExecutionHost, failed, "planning_failed", {}, std::nullopt,
+                                        "kernel", "original failure"));
   rig.engine.Settle();
+  FailedAssessment(rig.engine, failed);
   rig.answered.insert(failed);
   for (const auto *stop = rig.Last("stop_program_selection"); stop != nullptr; stop = nullptr) {
     rig.engine.Answer(stop->request_id);
     rig.engine.Settle();
   }
   ApplyAction(rig, 2U, FocusedOffer(FrameOf(rig.owner)), "continue_with_failure", "40000000000000040000000000000006");
+  EXPECT_TRUE(rig.replies.refused.empty())  // OD-499 (63) R1: the Continue was taken
+      << (rig.replies.refused.empty() ? std::string() : ErrorJson(rig.replies.refused.front().second));
   for (int i = 9; i < 12; ++i)
     rig.React(i);
   rig.React(12);
   EXPECT_EQ(Digest("wide", Record(rig)),
-            "sha256:c9697ea7a81509768702b7f329dfe8ea2f5034ada5975167690937e8492b201f");
+            "sha256:de3b218ba87ee786972885318bf597c5a61af3f0297f76e1a0c9f31d1a3a03bc");
 }
 
 }  // namespace

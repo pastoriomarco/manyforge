@@ -30,6 +30,8 @@
 #include <variant>
 #include <vector>
 
+#include "gateway_py_convert.hpp"
+#include "manyforge_headless/gateway_events.hpp"
 #include "manyforge_headless/headless_api_core.hpp"
 #include "manyforge_headless/history_link.hpp"
 #include "manyforge_headless/history_records.hpp"
@@ -52,6 +54,7 @@ namespace manyforge::headless {
 namespace {
 
 using content_identity::CanonicalValue;
+using gateway::python::ToPython;
 namespace deployment = manyforge::deployment;
 
 py::dict
@@ -71,13 +74,18 @@ py::dict CompileDeploymentDraft(const std::string &source) {
   return DeploymentDraftValue(compiled);
 }
 
-CanonicalValue ErrorValue(const std::string_view code,
-                          const std::string_view message) {
+constexpr std::string_view kProducer = "headless_api";
+
+/// The boundary names itself on an error it builds here.
+core::ErrorDTO BoundaryError(core::ErrorDTO error) {
+  error.producer = std::string(kProducer);
+  return error;
+}
+
+/// The refusal envelope: the typed error in its one JSON form.
+CanonicalValue ErrorValue(core::ErrorDTO error) {
   return CanonicalValue(CanonicalValue::Object{
-      {"error", CanonicalValue(CanonicalValue::Object{
-                    {"code", CanonicalValue(std::string(code))},
-                    {"message", CanonicalValue(std::string(message))},
-                })},
+      {"error", core::ErrorCanonicalValue(error)},
       {"ok", CanonicalValue(false)},
   });
 }
@@ -90,28 +98,31 @@ template <typename Callback> std::string Invoke(Callback &&callback) {
             {"ok", CanonicalValue(true)},
             {"value", std::move(value)},
         }));
-  } catch (const OperatorAlarmError &error) {
-    return content_identity::canonical_json(
-        ErrorValue(error.code(), error.what()));
-  } catch (const EventHistorianError &error) {
-    return content_identity::canonical_json(
-        ErrorValue(error.code(), error.what()));
   } catch (const RuntimeSnapshotError &error) {
-    return content_identity::canonical_json(
-        ErrorValue("headless_runtime_snapshot_unavailable", error.what()));
+    return content_identity::canonical_json(ErrorValue(BoundaryError(
+        core::ProblemError(error.problem())
+            .Within("runtime_snapshot")
+            .AsError("headless_runtime_snapshot_unavailable"))));
   } catch (const ManagerStatusStreamError &error) {
+    // The status frame's typed error whole (code, reason, details, cause,
+    // outside text); the boundary names an empty producer.
     return content_identity::canonical_json(
-        ErrorValue(error.code(), error.what()));
+        ErrorValue(core::CauseOf(error, "headless_api_internal_failure",
+                                 kProducer)));
   } catch (const manyforge::core::TypedError &error) {
-    // A typed cause keeps its code across the Python boundary.
+    // A typed error keeps its code, reason, details and cause across the
+    // Python boundary; an empty producer is the boundary's name.
     return content_identity::canonical_json(
-        ErrorValue(error.code(), error.what()));
+        ErrorValue(core::CauseOf(error, "headless_api_internal_failure",
+                                 kProducer)));
   } catch (const std::exception &error) {
     return content_identity::canonical_json(
-        ErrorValue("headless_api_internal_failure", error.what()));
+        ErrorValue(core::CauseOf(error, "headless_api_internal_failure",
+                                 kProducer)));
   } catch (...) {
-    return content_identity::canonical_json(ErrorValue(
-        "headless_api_internal_failure", "unknown headless API failure"));
+    return content_identity::canonical_json(ErrorValue(BoundaryError(
+        manyforge::core::MakeError("headless_api_internal_failure",
+                                   manyforge::core::ErrorReason::unknown_failure))));
   }
 }
 
@@ -129,7 +140,8 @@ CanonicalValue ParseArgument(const std::string &text) {
 std::string RunReadinessBinding(const std::string &component_model,
                                 const std::string &cycle,
                                 const std::string &applied_status,
-                                const bool manual_operation_in_progress) {
+                                const bool manual_operation_in_progress,
+                                const bool authoring_allowed) {
   return Invoke([&] {
     const auto cycle_value = ParseArgument(cycle);
     RunReadinessCycle facts = RunCycleUnknown{};
@@ -142,7 +154,7 @@ std::string RunReadinessBinding(const std::string &component_model,
     }
     return RunReadiness(ParseArgument(component_model), facts,
                         ParseArgument(applied_status),
-                        manual_operation_in_progress);
+                        manual_operation_in_progress, authoring_allowed);
   });
 }
 
@@ -189,7 +201,8 @@ public:
         ::chmod(path.c_str(), 0600) != 0 || ::listen(listening_, 16) != 0)
       throw std::runtime_error("cannot serve the History socket");
     path_ = path;
-    server_ = std::make_unique<HistoryServer>(listening_, store_, historian_);
+    server_ = std::make_unique<HistoryServer>(listening_, store_, historian_,
+                                             application_start_id);
     server_->Start();
   }
   ~HistoryService() { Close(); }
@@ -218,8 +231,8 @@ std::string ActivityRecordBinding(const std::string &facts) {
   return Invoke([&] { return Builder(ParseArgument(facts)); });
 }
 
-/// The node-availability join (S1.10): the projected rows, or its refusal
-/// with its details (`program_node_availability_stale`).
+/// The node-availability join (S1.10): the projected rows, or its refusal as
+/// its typed error (`program_node_availability_stale`).
 std::string JoinNodeAvailabilityBinding(const std::string &environment,
                                         const std::string &availability,
                                         const std::string &applied,
@@ -232,27 +245,16 @@ std::string JoinNodeAvailabilityBinding(const std::string &environment,
                                                  ParseArgument(applied),
                                                  installed_environment_digest));
     } catch (const NodeAvailabilityRefusal &error) {
-      refusal = content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
-          {"error", CanonicalValue(CanonicalValue::Object{
-                        {"code", CanonicalValue(error.code())},
-                        {"details", CanonicalValue(error.details())},
-                        {"message", CanonicalValue(std::string(error.what()))},
-                    })},
-          {"ok", CanonicalValue(false)},
-      }));
+      refusal = content_identity::canonical_json(ErrorValue(error.error()));
       return CanonicalValue(nullptr);
     }
   });
   return refusal.has_value() ? *refusal : envelope;
 }
 
-py::dict AssetError(const std::string_view code,
-                    const std::string_view message) {
-  py::dict error;
-  error["code"] = py::str(code);
-  error["message"] = py::str(message);
+py::dict AssetError(core::ErrorDTO error) {
   py::dict result;
-  result["error"] = std::move(error);
+  result["error"] = ToPython(core::ErrorCanonicalValue(error));
   result["ok"] = py::bool_(false);
   return result;
 }
@@ -291,13 +293,17 @@ template <typename Callback> py::dict InvokeAsset(Callback &&callback) {
     result["metadata"] = py::str(content_identity::canonical_json(metadata));
     result["ok"] = py::bool_(true);
     return result;
-  } catch (const OperatorAlarmError &error) {
-    return AssetError(error.code(), error.what());
+  } catch (const manyforge::core::TypedError &error) {
+    // An empty producer is the boundary's name (same as Invoke).
+    return AssetError(core::CauseOf(error, "headless_api_internal_failure",
+                                    kProducer));
   } catch (const std::exception &error) {
-    return AssetError("headless_api_internal_failure", error.what());
+    return AssetError(core::CauseOf(error, "headless_api_internal_failure",
+                                    kProducer));
   } catch (...) {
-    return AssetError("headless_api_internal_failure",
-                      "unknown headless API failure");
+    return AssetError(BoundaryError(manyforge::core::MakeError(
+        "headless_api_internal_failure",
+        manyforge::core::ErrorReason::unknown_failure)));
   }
 }
 
@@ -314,8 +320,10 @@ AlarmLifecycleState ParseState(const std::string_view state) {
   if (state == "returned_acknowledged") {
     return AlarmLifecycleState::kReturnedAcknowledged;
   }
-  throw OperatorAlarmError("operator_alarm_state_filter_invalid",
-                           "alarm state filter is unsupported");
+  throw OperatorAlarmError(
+      manyforge::core::ProblemError("states",
+                                    manyforge::core::ProblemKind::unsupported)
+          .AsError("operator_alarm_state_filter_invalid"));
 }
 
 std::set<AlarmLifecycleState>
@@ -334,8 +342,10 @@ AlarmSnapshotOrdering ParseOrdering(const std::string_view ordering) {
   if (ordering == "attention_newest") {
     return AlarmSnapshotOrdering::kAttentionNewest;
   }
-  throw OperatorAlarmError("operator_alarm_ordering_invalid",
-                           "alarm snapshot ordering is unsupported");
+  throw OperatorAlarmError(
+      manyforge::core::ProblemError("ordering",
+                                    manyforge::core::ProblemKind::unsupported)
+          .AsError("operator_alarm_ordering_invalid"));
 }
 
 class HeadlessApiBridge final {
@@ -349,8 +359,7 @@ public:
                     std::string owner_id,
                     std::string application_start_id,
                     const std::uint64_t freshness_milliseconds,
-                    const std::size_t historian_queue_capacity,
-                    const std::size_t historian_record_retention,
+                    const std::optional<std::size_t> historian_queue_capacity,
                     std::string history_socket_root)
       : core_(std::make_unique<HeadlessApiCore>(HeadlessApiCoreConfig{
             std::move(install_root),
@@ -365,8 +374,7 @@ public:
             RuntimeSnapshotFreshnessPolicy{
                 MillisecondsToNanoseconds(freshness_milliseconds),
             },
-            historian_queue_capacity,
-            historian_record_retention,
+            historian_queue_capacity.value_or(kDefaultHistorianQueueCapacity),
             std::move(history_socket_root),
         })) {}
 
@@ -391,6 +399,11 @@ public:
   std::optional<std::pair<std::string, std::string>> ViewerPoseSources() {
     py::gil_scoped_release release;
     return core_->ViewerPoseSources();
+  }
+
+  std::optional<std::string> HistoryWatermark() {
+    py::gil_scoped_release release;
+    return core_->HistoryWatermark();
   }
 
   std::optional<std::string> LogicalSceneActiveProjection() {
@@ -420,22 +433,41 @@ public:
     });
   }
 
-  std::string ProgramFrameFacts(std::string identities_json) {
-    py::gil_scoped_release release;
-    return Invoke([this, identities_json = std::move(identities_json)]() {
-      return core_->ProgramFrameFacts(ParseArgument(identities_json));
-    });
-  }
-
   std::string LookupComponentFrame(std::string request_json) {
     py::gil_scoped_release release;
     return Invoke([this, request_json = std::move(request_json)]() {
+      CanonicalValue request;
       try {
-        return core_->LookupComponentFrame(deployment::parse_strict_json_model_yaml(request_json).root());
+        request = deployment::parse_strict_json_model_yaml(request_json).root();
+      } catch (const deployment::ArtifactCodecError &error) {
+        throw OperatorAlarmError(
+            manyforge::core::ProblemError(
+                "request", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("component_frame_lookup_invalid",
+                         manyforge::core::ErrorReason::parse, kProducer));
+      } catch (const std::exception &error) {
+        throw OperatorAlarmError(
+            manyforge::core::CauseOf(error, "component_frame_lookup_invalid",
+                                     kProducer,
+                                     manyforge::core::ErrorReason::parse));
+      }
+      try {
+        return core_->LookupComponentFrame(std::move(request));
       } catch (const OperatorAlarmError &) {
         throw;
-      } catch (const std::exception &) {
-        throw OperatorAlarmError("component_frame_lookup_invalid", "component frame lookup request is invalid");
+      } catch (const std::exception &error) {
+        // The wrapper code stays; a typed error of another code becomes its
+        // cause (C18) instead of replacing it.
+        auto cause = manyforge::core::CauseOf(
+            error, "component_frame_lookup_invalid", kProducer);
+        if (cause.code == "component_frame_lookup_invalid") {
+          throw OperatorAlarmError(std::move(cause));
+        }
+        auto failure =
+            manyforge::core::MakeError("component_frame_lookup_invalid");
+        failure.producer = std::string(kProducer);
+        manyforge::core::SetCause(failure, std::move(cause));
+        throw OperatorAlarmError(std::move(failure));
       }
     });
   }
@@ -495,14 +527,15 @@ public:
   std::string Acknowledge(
       std::string condition_id, std::string activation_id,
       const std::uint64_t expected_record_revision, std::string request_key,
-      std::string source_label, std::string transport_kind,
-      std::string adapter_id, std::string assurance,
-      std::optional<std::string> trusted_principal_id,
+      std::string source_label, std::string transport, std::string assurance,
+      std::optional<std::string> principal_id,
+      std::optional<std::string> client_address,
+      std::optional<std::string> request_id,
       std::optional<std::string> reason, const bool confirmed) {
     AlarmCallerAttribution caller{
-        std::move(request_key),    std::move(source_label),
-        std::move(transport_kind), std::move(adapter_id),
-        std::move(assurance),      std::move(trusted_principal_id)};
+        std::move(request_key), std::move(source_label), std::move(transport),
+        std::move(assurance),   std::move(principal_id),
+        std::move(client_address), std::move(request_id)};
     py::gil_scoped_release release;
     return Invoke([this, condition_id = std::move(condition_id),
                    activation_id = std::move(activation_id),
@@ -519,9 +552,10 @@ public:
       const std::vector<std::tuple<std::string, std::string, std::uint64_t>>
           &raw_members,
       const std::uint64_t expected_generation, std::string request_key,
-      std::string source_label, std::string transport_kind,
-      std::string adapter_id, std::string assurance,
-      std::optional<std::string> trusted_principal_id,
+      std::string source_label, std::string transport, std::string assurance,
+      std::optional<std::string> principal_id,
+      std::optional<std::string> client_address,
+      std::optional<std::string> request_id,
       std::optional<std::string> reason, const bool confirmed) {
     std::vector<AlarmAcknowledgementMember> members;
     members.reserve(raw_members.size());
@@ -530,9 +564,9 @@ public:
       members.push_back({condition_id, activation_id, record_revision});
     }
     AlarmCallerAttribution caller{
-        std::move(request_key),    std::move(source_label),
-        std::move(transport_kind), std::move(adapter_id),
-        std::move(assurance),      std::move(trusted_principal_id)};
+        std::move(request_key), std::move(source_label), std::move(transport),
+        std::move(assurance),   std::move(principal_id),
+        std::move(client_address), std::move(request_id)};
     py::gil_scoped_release release;
     return Invoke([this, members = std::move(members), expected_generation,
                    caller = std::move(caller), reason = std::move(reason),
@@ -548,7 +582,8 @@ public:
                       const std::vector<std::string> &components,
                       const std::vector<std::string> &event_types,
                       const std::optional<std::uint64_t> before_sequence,
-                      const std::size_t limit) {
+                      const std::size_t limit,
+                      const std::optional<std::uint64_t> after_sequence) {
     HistorianQuery query{
         start_ns,
         end_ns,
@@ -556,6 +591,7 @@ public:
         std::set<std::string>(event_types.begin(), event_types.end()),
         before_sequence,
         limit};
+    query.after_sequence = after_sequence;
     py::gil_scoped_release release;
     return Invoke([this, query = std::move(query)]() {
       return core_->HistoryPage(query);
@@ -577,7 +613,9 @@ public:
                              const std::optional<std::string> &clock_owner,
                              const bool full_records,
                              const std::optional<std::uint64_t> capture_id,
-                             const std::optional<std::string> &application_start_id) {
+                             const std::optional<std::string> &application_start_id,
+                             const std::optional<std::string> &retention_class,
+                             const std::optional<std::uint64_t> after_sequence) {
     HistorianQuery query{
         start_ns,
         end_ns,
@@ -585,7 +623,7 @@ public:
         std::set<std::string>(event_types.begin(), event_types.end()),
         before_sequence,
         limit, start_utc_ns, end_utc_ns, std::set<std::string>(severities.begin(), severities.end()), correlations, alarm_phase, search, clock_owner,
-        capture_id, application_start_id};
+        capture_id, application_start_id, retention_class, after_sequence};
     py::gil_scoped_release release;
     return Invoke([this, query = std::move(query), full_records]() {
       return core_->HistoryQueryPage(query, full_records);
@@ -613,6 +651,12 @@ public:
     py::gil_scoped_release release;
     return Invoke(
         [this, sequence]() { return core_->HistoryDetail(sequence); });
+  }
+
+  std::string HistoryEvent(const std::string &event_id) {
+    py::gil_scoped_release release;
+    return Invoke(
+        [this, &event_id]() { return core_->HistoryEvent(event_id); });
   }
 
   std::string
@@ -645,12 +689,75 @@ public:
         });
   }
 
+  std::string RecordRequestRejections(std::optional<std::string> source,
+                                      const std::uint64_t window_start_ns,
+                                      const std::uint64_t window_end_ns,
+                                      const std::uint32_t count,
+                                      const std::string &first_rejection_json) {
+    py::gil_scoped_release release;
+    return Invoke([this, source = std::move(source), window_start_ns, window_end_ns,
+                   count, &first_rejection_json]() mutable {
+      // The first rejection is bounded by its request (C25); the record
+      // ceiling bounds the whole record.
+      if (first_rejection_json.size() > kMaximumHistorianPayloadBytes) {
+        link::ErrorDetailsSizeLimitT details;
+        details.bytes = static_cast<std::uint32_t>(first_rejection_json.size());
+        details.maximum = static_cast<std::uint32_t>(kMaximumHistorianPayloadBytes);
+        details.problem = std::make_unique<manyforge::core::ValidationProblem>(
+            manyforge::core::ProblemError::Problem(
+                "first_rejection", manyforge::core::ProblemKind::too_large));
+        throw OperatorAlarmError(
+            manyforge::core::MakeError("activity_record_invalid", std::move(details)));
+      }
+      CanonicalValue first_rejection;
+      try {
+        first_rejection = deployment::parse_strict_json_model_yaml(first_rejection_json).root();
+      } catch (const deployment::ArtifactCodecError &error) {
+        throw OperatorAlarmError(
+            manyforge::core::ProblemError(
+                "first_rejection", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_api_internal_failure", std::nullopt, kProducer));
+      }
+      return core_->RecordRequestRejections(std::move(source), window_start_ns,
+                                            window_end_ns, count,
+                                            std::move(first_rejection));
+    });
+  }
+
+  std::string RecordHistoryExport(const std::string &record_json) {
+    py::gil_scoped_release release;
+    return Invoke([this, &record_json]() {
+      if (record_json.size() > kMaximumHistorianPayloadBytes) {
+        link::ErrorDetailsSizeLimitT details;
+        details.bytes = static_cast<std::uint32_t>(record_json.size());
+        details.maximum = static_cast<std::uint32_t>(kMaximumHistorianPayloadBytes);
+        details.problem = std::make_unique<manyforge::core::ValidationProblem>(
+            manyforge::core::ProblemError::Problem(
+                "record", manyforge::core::ProblemKind::too_large));
+        throw OperatorAlarmError(
+            manyforge::core::MakeError("activity_record_invalid", std::move(details)));
+      }
+      CanonicalValue record;
+      try {
+        record = deployment::parse_strict_json_model_yaml(record_json).root();
+      } catch (const deployment::ArtifactCodecError &error) {
+        throw OperatorAlarmError(
+            manyforge::core::ProblemError(
+                "record", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_api_internal_failure", std::nullopt, kProducer));
+      }
+      return core_->RecordHistoryExport(std::move(record));
+    });
+  }
+
   std::string AppendWorkbenchPreviousSessionReport(const std::string &report_json) {
     py::gil_scoped_release release;
     return Invoke([this, &report_json]() {
       if (report_json.size() > kMaximumHistorianPayloadBytes) {
-        throw OperatorAlarmError("headless_previous_session_report_invalid",
-                                 "previous-session report exceeds the historian payload bound");
+        throw OperatorAlarmError(
+            manyforge::core::ProblemError("report",
+                                          manyforge::core::ProblemKind::too_large)
+                .AsError("headless_previous_session_report_invalid"));
       }
       return core_->AppendWorkbenchPreviousSessionReport(
           deployment::parse_strict_json_model_yaml(report_json).root());
@@ -661,8 +768,10 @@ public:
     py::gil_scoped_release release;
     return Invoke([this, &report_json]() {
       if (report_json.size() > kMaximumHistorianPayloadBytes) {
-        throw OperatorAlarmError("headless_previous_session_report_invalid",
-                                 "previous-session report exceeds the historian payload bound");
+        throw OperatorAlarmError(
+            manyforge::core::ProblemError("report",
+                                          manyforge::core::ProblemKind::too_large)
+                .AsError("headless_previous_session_report_invalid"));
       }
       return core_->ObserveWorkbenchPreviousSessionReport(
           deployment::parse_strict_json_model_yaml(report_json).root());
@@ -675,16 +784,18 @@ public:
       CanonicalValue record;
       try {
         record = deployment::parse_strict_json_model_yaml(record_json).root();
-      } catch (const std::exception &error) {
+      } catch (const deployment::ArtifactCodecError &error) {
         throw OperatorAlarmError(
-            "headless_program_model_attempt_invalid",
-            "Program model-attempt record is not strict JSON: " +
-                std::string(error.what()));
+            manyforge::core::ProblemError(
+                "record", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_program_model_attempt_invalid",
+                         manyforge::core::ErrorReason::parse, kProducer));
       }
       if (content_identity::canonical_json(record) != record_json) {
         throw OperatorAlarmError(
-            "headless_program_model_attempt_invalid",
-            "Program model-attempt record is not canonical JSON");
+            manyforge::core::ProblemError(
+                "record", manyforge::core::ProblemKind::not_canonical)
+                .AsError("headless_program_model_attempt_invalid"));
       }
       return core_->CommitProgramModelAttempt(std::move(record));
     });
@@ -693,13 +804,45 @@ public:
   std::string RecordActivity(const std::string& record_json) {
     py::gil_scoped_release release;
     return Invoke([this, &record_json]() {
-      if (record_json.size() > 64U * 1024U) {
-        throw OperatorAlarmError("activity_record_invalid",
-                                 "activity record exceeds its byte bound");
+      // History's one record ceiling: the record keeps its error whole
+      // (OD-547 (1)).
+      if (record_json.size() > kMaximumHistorianPayloadBytes) {
+        link::ErrorDetailsSizeLimitT details;
+        details.bytes = static_cast<std::uint32_t>(record_json.size());
+        details.maximum = static_cast<std::uint32_t>(kMaximumHistorianPayloadBytes);
+        details.problem = std::make_unique<manyforge::core::ValidationProblem>(
+            manyforge::core::ProblemError::Problem(
+                "record", manyforge::core::ProblemKind::too_large));
+        throw OperatorAlarmError(
+            manyforge::core::MakeError("activity_record_invalid",
+                                       std::move(details)));
       }
-      auto record = deployment::parse_strict_json_model_yaml(record_json).root();
+      CanonicalValue record;
+      try {
+        record = deployment::parse_strict_json_model_yaml(record_json).root();
+      } catch (const deployment::ArtifactCodecError &error) {
+        throw OperatorAlarmError(
+            manyforge::core::ProblemError(
+                "record", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_api_internal_failure", std::nullopt, kProducer));
+      }
       return core_->RecordActivity(std::move(record));
     });
+  }
+
+  void SetOperationRoomSubscription(const std::shared_ptr<gateway::EventSubscription> &subscription) {
+    py::gil_scoped_release release;
+    if (!subscription) {
+      core_->SetOperationRoomWake({});
+      return;
+    }
+    core_->SetOperationRoomWake([weak = std::weak_ptr(subscription)] {
+      if (auto pump = weak.lock()) pump->HistoryRoom();
+    });
+  }
+
+  std::uint64_t CommittedOperationSequence() const {
+    return core_->CommittedOperationSequence();
   }
 
   std::string IngestOperationEvent(
@@ -707,35 +850,36 @@ public:
       std::string record_kind, std::optional<std::string> request_key,
       const std::optional<std::uint64_t> operation_id,
       const std::optional<std::uint64_t> operation_revision,
-      const std::int64_t occurred_at_ns, std::string occurred_at_wall,
+      const std::int64_t occurred_at_ns, const std::int64_t occurred_at_utc_ns,
       std::string payload_json, std::string payload_digest) {
     py::gil_scoped_release release;
     return Invoke([this,
                    source_sequence, record_kind = std::move(record_kind),
                    request_key = std::move(request_key),
                    operation_id, operation_revision,
-                   occurred_at_ns,
-                   occurred_at_wall = std::move(occurred_at_wall),
+                   occurred_at_ns, occurred_at_utc_ns,
                    payload_json = std::move(payload_json),
                    payload_digest = std::move(payload_digest)]() mutable {
       CanonicalValue payload;
       try {
         payload = deployment::parse_strict_json_model_yaml(payload_json).root();
-      } catch (const std::exception &error) {
+      } catch (const deployment::ArtifactCodecError &error) {
         throw OperatorAlarmError(
-            "headless_operation_event_invalid",
-            "operation event payload is not strict JSON: " +
-                std::string(error.what()));
+            manyforge::core::ProblemError(
+                "payload", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_operation_event_invalid",
+                         manyforge::core::ErrorReason::parse, kProducer));
       }
       if (content_identity::canonical_json(payload) != payload_json) {
         throw OperatorAlarmError(
-            "headless_operation_event_invalid",
-            "operation event payload is not canonical JSON");
+            manyforge::core::ProblemError(
+                "payload", manyforge::core::ProblemKind::not_canonical)
+                .AsError("headless_operation_event_invalid"));
       }
       return core_->IngestOperationEvent(
           source_sequence, std::move(record_kind), std::move(request_key),
           operation_id, operation_revision, occurred_at_ns,
-          std::move(occurred_at_wall), std::move(payload),
+          occurred_at_utc_ns, std::move(payload),
           std::move(payload_digest));
     });
   }
@@ -758,11 +902,17 @@ std::string ObserveProgramFailureCondition(std::string condition_json) {
       condition =
           content_identity::parse_canonical_json(condition_json, limits);
       if (content_identity::canonical_json(condition) != condition_json)
-        throw std::invalid_argument(
-            "Program failure condition must be canonical JSON");
-    } catch (const std::exception &error) {
-      throw OperatorAlarmError("headless_program_failure_condition_invalid",
-                               error.what());
+        throw manyforge::core::ProblemError(
+            "condition", manyforge::core::ProblemKind::not_canonical);
+    } catch (const manyforge::core::ProblemError &error) {
+      throw OperatorAlarmError(
+          error.AsError("headless_program_failure_condition_invalid"));
+    } catch (const content_identity::CanonicalValueError &error) {
+      throw OperatorAlarmError(
+          manyforge::core::ProblemError(
+              "condition", manyforge::core::ProblemKind::syntax, error.what())
+              .AsError("headless_program_failure_condition_invalid",
+                       manyforge::core::ErrorReason::parse, kProducer));
     }
     return core_->ObserveProgramFailureCondition(std::move(condition));
   });
@@ -778,30 +928,38 @@ std::string ObserveProgramFailureCondition(std::string condition_json) {
         limits.maximum_bytes = kMaximumRuntimeFaultSnapshotBytes;
         current_runtime_faults = content_identity::parse_canonical_json(
             current_runtime_faults_json, limits);
-      } catch (const std::exception &error) {
+      } catch (const content_identity::CanonicalValueError &error) {
         throw OperatorAlarmError(
-            "headless_runtime_fault_invalid",
-            "current runtime faults are not canonical JSON: " + std::string(error.what()));
+            manyforge::core::ProblemError(
+                "current_runtime_faults", manyforge::core::ProblemKind::syntax,
+                error.what())
+                .AsError("headless_runtime_fault_invalid",
+                         manyforge::core::ErrorReason::parse, kProducer));
       }
       return core_->ObserveRuntimeFaultConditions(
           std::move(current_runtime_faults));
     });
   }
 
-  std::string ObserveComponentFaults(std::string faults_json) {
+  std::string ObserveComponentFaults(std::string faults_json, std::string component_states_json) {
     py::gil_scoped_release release;
-    return Invoke([this, faults_json = std::move(faults_json)]() mutable {
+    return Invoke([this, faults_json = std::move(faults_json),
+                   component_states_json = std::move(component_states_json)]() mutable {
       CanonicalValue faults;
+      CanonicalValue component_states;
       try {
         content_identity::CanonicalJsonParseLimits limits;
         limits.maximum_bytes = kMaximumRuntimeFaultSnapshotBytes;
         faults = content_identity::parse_canonical_json(faults_json, limits);
-      } catch (const std::exception &error) {
+        component_states = content_identity::parse_canonical_json(component_states_json, limits);
+      } catch (const content_identity::CanonicalValueError &error) {
         throw OperatorAlarmError(
-            "headless_component_fault_invalid",
-            "component faults are not canonical JSON: " + std::string(error.what()));
+            manyforge::core::ProblemError(
+                "faults", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_component_fault_invalid",
+                         manyforge::core::ErrorReason::parse, kProducer));
       }
-      return core_->ObserveComponentFaults(std::move(faults));
+      return core_->ObserveComponentFaults(std::move(faults), std::move(component_states));
     });
   }
 
@@ -813,10 +971,12 @@ std::string ObserveProgramFailureCondition(std::string condition_json) {
         content_identity::CanonicalJsonParseLimits limits;
         limits.maximum_bytes = kMaximumOperationTableBytes;
         operations = content_identity::parse_canonical_json(operations_json, limits);
-      } catch (const std::exception &error) {
+      } catch (const content_identity::CanonicalValueError &error) {
         throw OperatorAlarmError(
-            "headless_operation_table_invalid",
-            "operations table is not canonical JSON: " + std::string(error.what()));
+            manyforge::core::ProblemError(
+                "operations", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_operation_table_invalid",
+                         manyforge::core::ErrorReason::parse, kProducer));
       }
       return core_->ObserveOperationTable(std::move(operations));
     });
@@ -836,10 +996,12 @@ std::string ObserveProgramFailureCondition(std::string condition_json) {
         content_identity::CanonicalJsonParseLimits limits;
         limits.maximum_bytes = 16U * 1024U;
         condition = content_identity::parse_canonical_json(condition_json, limits);
-      } catch (const std::exception &error) {
+      } catch (const content_identity::CanonicalValueError &error) {
         throw OperatorAlarmError(
-            "headless_disk_condition_invalid",
-            "disk condition is not canonical JSON: " + std::string(error.what()));
+            manyforge::core::ProblemError(
+                "condition", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_disk_condition_invalid",
+                         manyforge::core::ErrorReason::parse, kProducer));
       }
       return core_->ObserveDiskRecordsCondition(std::move(condition));
     });
@@ -861,8 +1023,8 @@ private:
   MillisecondsToNanoseconds(const std::uint64_t milliseconds) {
     constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
     if (milliseconds == 0U || milliseconds > kMaximumSafeInteger / 1000000U) {
-      throw std::invalid_argument(
-          "freshness_milliseconds is outside the supported range");
+      throw manyforge::core::ProblemError(
+          "freshness_milliseconds", manyforge::core::ProblemKind::out_of_range);
     }
     return static_cast<std::int64_t>(milliseconds * 1000000U);
   }
@@ -1199,6 +1361,7 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
              py::arg("component_model"), py::arg("cycle"),
              py::arg("applied_status"),
              py::arg("manual_operation_in_progress"),
+             py::arg("authoring_allowed"),
              py::call_guard<py::gil_scoped_release>());
   py::class_<manyforge::headless::HistoryService>(module, "HistoryService")
       .def(py::init<const std::string &, const std::string &, const std::string &>(),
@@ -1263,7 +1426,7 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def(py::init<std::string, std::string,
                     std::string, std::string, std::string, std::string,
                     std::string, std::string, std::string,
-                    std::uint64_t, std::size_t, std::size_t, std::string>(),
+                    std::uint64_t, std::optional<std::size_t>, std::string>(),
            py::arg("install_root"),
            py::arg("artifact_root"), py::arg("node_catalog_path"),
            py::arg("node_environment_manifest_path"),
@@ -1271,8 +1434,7 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
            py::arg("cell_id"), py::arg("owner_id"),
            py::arg("application_start_id"),
            py::arg("freshness_milliseconds") = 2000U,
-           py::arg("historian_queue_capacity") = 1024U,
-           py::arg("historian_record_retention") = 100000U,
+           py::arg("historian_queue_capacity") = py::none(),
            // The Manager run root: History is the Manager's (S1.10b).
            py::arg("history_socket_root") = std::string())
       .def("runtime_snapshot", &HeadlessApiBridge::RuntimeSnapshot)
@@ -1281,6 +1443,7 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def("mark_manager_status_disconnected",
            &HeadlessApiBridge::MarkManagerStatusDisconnected)
       .def("viewer_pose_sources", &HeadlessApiBridge::ViewerPoseSources)
+      .def("history_watermark", &HeadlessApiBridge::HistoryWatermark)
       .def("logical_scene_active_projection",
            &HeadlessApiBridge::LogicalSceneActiveProjection)
       .def("node_environment_projection",
@@ -1290,8 +1453,6 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def("assistant_mode_context", &HeadlessApiBridge::AssistantModeContext,
            py::arg("mode_id"))
       .def("lookup_component_frame", &HeadlessApiBridge::LookupComponentFrame)
-      .def("program_frame_facts", &HeadlessApiBridge::ProgramFrameFacts,
-           py::arg("identities"))
       .def("viewer_model_urdf", &HeadlessApiBridge::ViewerModelUrdf)
       .def("viewer_model_resource", &HeadlessApiBridge::ViewerModelResource,
            py::arg("expected_retained_bundle_id"), py::arg("logical_uri"))
@@ -1310,24 +1471,27 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
            py::arg("condition_id"), py::arg("activation_id"),
            py::arg("expected_record_revision"), py::arg("request_key"),
            py::arg("source_label"),
-           py::arg("transport_kind") = "http",
-           py::arg("adapter_id") = "manyforge.headless.http.v1",
+           py::arg("transport") = "http",
            py::arg("assurance") = "unverified",
-           py::arg("trusted_principal_id") = std::nullopt,
+           py::arg("principal_id") = std::nullopt,
+           py::arg("client_address") = std::nullopt,
+           py::arg("request_id") = std::nullopt,
            py::arg("reason") = std::nullopt, py::arg("confirmed") = false)
       .def("acknowledge_all", &HeadlessApiBridge::AcknowledgeAll,
            py::arg("members"), py::arg("expected_generation"),
            py::arg("request_key"), py::arg("source_label"),
-           py::arg("transport_kind") = "http",
-           py::arg("adapter_id") = "manyforge.headless.http.v1",
+           py::arg("transport") = "http",
            py::arg("assurance") = "unverified",
-           py::arg("trusted_principal_id") = std::nullopt,
+           py::arg("principal_id") = std::nullopt,
+           py::arg("client_address") = std::nullopt,
+           py::arg("request_id") = std::nullopt,
            py::arg("reason") = std::nullopt, py::arg("confirmed") = false)
       .def("history", &HeadlessApiBridge::History,
            py::arg("start_ns") = std::nullopt, py::arg("end_ns") = std::nullopt,
            py::arg("components") = std::vector<std::string>{},
            py::arg("event_types") = std::vector<std::string>{},
-           py::arg("before_sequence") = std::nullopt, py::arg("limit") = 1000U)
+           py::arg("before_sequence") = std::nullopt, py::arg("limit") = 1000U,
+           py::arg("after_sequence") = std::nullopt)
       .def("history_query", &HeadlessApiBridge::HistoryQuery,
            py::arg("start_ns") = std::nullopt, py::arg("end_ns") = std::nullopt,
            py::arg("components") = std::vector<std::string>{},
@@ -1341,11 +1505,15 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
            py::arg("clock_owner") = std::nullopt,
            py::arg("full_records") = false,
            py::arg("capture_id") = std::nullopt,
-           py::arg("application_start_id") = std::nullopt)
+           py::arg("application_start_id") = std::nullopt,
+           py::arg("retention_class") = std::nullopt,
+           py::arg("after_sequence") = std::nullopt)
       .def("history_captures", &HeadlessApiBridge::HistoryCaptures,
            py::arg("before_capture_id") = std::nullopt, py::arg("limit") = 32U)
       .def("history_detail", &HeadlessApiBridge::HistoryDetail,
            py::arg("sequence"))
+      .def("history_event", &HeadlessApiBridge::HistoryEvent,
+           py::arg("event_id"))
       .def("history_discovery", &HeadlessApiBridge::HistoryDiscovery,
            py::arg("kind"), py::arg("after") = "", py::arg("limit") = 32U,
            py::arg("application_start_id") = std::nullopt)
@@ -1356,6 +1524,11 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
            py::arg("occurrence_count"), py::arg("maximum_delay_ns"),
            py::arg("first_observed_ns"), py::arg("last_observed_ns"),
            py::arg("causal_context") = std::map<std::string, std::string>{})
+      .def("record_request_rejections", &HeadlessApiBridge::RecordRequestRejections,
+           py::arg("source"), py::arg("window_start_ns"), py::arg("window_end_ns"),
+           py::arg("count"), py::arg("first_rejection_json"))
+      .def("record_history_export", &HeadlessApiBridge::RecordHistoryExport,
+           py::arg("record_json"))
       .def("historian_health", &HeadlessApiBridge::HistorianHealth)
       .def("append_workbench_previous_session_report",
            &HeadlessApiBridge::AppendWorkbenchPreviousSessionReport,
@@ -1368,11 +1541,14 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def("commit_program_model_attempt",
            &HeadlessApiBridge::CommitProgramModelAttempt,
            py::arg("record_json"))
+      .def("set_operation_room_subscription", &HeadlessApiBridge::SetOperationRoomSubscription,
+           py::arg("subscription"))
+      .def("committed_operation_sequence", &HeadlessApiBridge::CommittedOperationSequence)
       .def("ingest_operation_event", &HeadlessApiBridge::IngestOperationEvent,
            py::arg("source_sequence"),
            py::arg("record_kind"), py::arg("request_key"),
            py::arg("operation_id"), py::arg("operation_revision"),
-           py::arg("occurred_at_ns"), py::arg("occurred_at_wall"),
+           py::arg("occurred_at_ns"), py::arg("occurred_at_utc_ns"),
            py::arg("payload_json"),
            py::arg("payload_digest"))
       .def("complete_operation_event_snapshot",
@@ -1389,7 +1565,8 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def("observe_operation_table", &HeadlessApiBridge::ObserveOperationTable,
            py::arg("operations_json"))
       .def("observe_component_faults",
-           &HeadlessApiBridge::ObserveComponentFaults, py::arg("faults_json"))
+           &HeadlessApiBridge::ObserveComponentFaults,
+           py::arg("faults_json"), py::arg("component_states_json") = "[]")
       .def("history_disk_signals", &HeadlessApiBridge::HistoryDiskSignals)
       .def("observe_disk_records_condition",
            &HeadlessApiBridge::ObserveDiskRecordsCondition,

@@ -2,10 +2,11 @@ import { StrictMode, act, useLayoutEffect } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type {
   AppliedProgramSelection,
-  CommandEnd,
   CommandRow,
   PersistentKeyValues,
   ProgramRuntimeControlProjection,
+  CommandEnd,
+  RunnerCommandRow,
   RunnerCommandRowKind,
   ProgramWorkspaceResponse,
 } from '../types/api';
@@ -90,7 +91,7 @@ async function mount(resumed = false, assistantTurnRunning = false) {
     programRevision: 'program.revision', retainedBundleId: 'bundle', graphRevision: 'graph',
     recordDigest: 'record.1',
     sourceGeneration: 1 } as AppliedProgramSelection);
-  apiMock.deploymentWorkspace.get.mockResolvedValue({ managerApplied: { scenarioId: 'scenario',
+  apiMock.deploymentWorkspace.get.mockResolvedValue({ managerApplied: { lanes: [], scenarioId: 'scenario',
     deploymentRevision: 'deployment.revision', activationOrder: {
       componentIds: ['robot.a'], retainedBundleId: 'bundle', graphRevision: 'graph' } } });
   apiMock.execution.identity.mockResolvedValue({ applicationStartId: '3f9a000000000001', graphRevision: 'graph',
@@ -288,6 +289,30 @@ it('plain Reset defaults both effects off and never resends unconfirmed delivery
   expect(test.send).toHaveBeenCalledTimes(1);
 });
 
+it('a run-less terminal_awaiting_reset Reset is sent once and an unanswered one is never resent', async () => {
+  const test = await mount();
+  await test.observe(({ snapshot }) => {
+    snapshot.programCycle = { ...snapshot.programCycle, state: 'terminal_awaiting_reset',
+      cycleGeneration: 5, allowedCommands: [{ commandKind: 'program_reset',
+        allowed: true, disabledReason: null, semanticTarget: {} }] };
+  });
+  test.send.mockRejectedValueOnce(new CommandDeliveryUnconfirmedError('reply lost', {
+    command: { controlSessionNumber: 4, clientSequence: '11' },
+  }));
+  let result;
+  await act(async () => {
+    result = await test.runtime.reset({ resetRobotPosition: true,
+      expected: { programRunId: null, cycleGeneration: 5 } });
+  });
+  expect(test.send).toHaveBeenCalledExactlyOnceWith('program_reset', expect.objectContaining({
+    program_run_id: null, expected_cycle_generation: 5, expected_claim_generation: null,
+    terminal_reference: null, reset_robot_position: true,
+  }));
+  expect(result).toMatchObject({ status: 'unconfirmed' });
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(test.send).toHaveBeenCalledTimes(1);
+});
+
 // The synthesized failed-run notice: once per run revision, cleared by Reset
 // reaching idle or by another run, never rebuilt after Dismiss or a command.
 function failRun(value: ReturnType<typeof facts>, programRunId = 1, runRevision = 4) {
@@ -295,7 +320,7 @@ function failRun(value: ReturnType<typeof facts>, programRunId = 1, runRevision 
     state: 'terminal_awaiting_reset', programRunId, runRevision,
     allowedCommands: [{ commandKind: 'program_reset', allowed: true, disabledReason: null, semanticTarget: {} }],
     run: { ...heldRun(), state: 'failed', runRevision, treeStatus: 'failure',
-      nodeStatuses: { move: 'failure' }, activeOperationCount: 0, reason: null,
+      nodeStatuses: { move: 'failure' }, activeOperationCount: 0, error: null,
       capture: { ...heldRun().capture, programRunId } } };
 }
 function cycleState(
@@ -631,11 +656,15 @@ it('clears a Run or Resume once the owner applied a newer selection, whatever th
 const ROW_KEY = '0f1e2d3c4b5a69788796a5b4c3d2e1f0';
 function commandRow(
   kind: RunnerCommandRowKind, step: string | null, end: CommandEnd | null = null,
-): CommandRow<RunnerCommandRowKind> {
+): RunnerCommandRow {
   return { kind, requestKey: ROW_KEY, step, acceptedAtNs: '1763112345678901234', end };
 }
 function rowEnd(outcome: CommandEnd['outcome'], code: string | null): CommandEnd {
-  return { outcome, code, details: null, finishedAtNs: '1763112345700000000' };
+  return {
+    outcome,
+    error: code === null ? null : { code, details: {}, producer: 'program_runner' },
+    finishedAtNs: '1763112345700000000',
+  };
 }
 const accepted = (row: CommandRow) => ({ disposition: 'received', requestKey: ROW_KEY, command: row });
 const BUSY = 'Not available while another Program command is running';

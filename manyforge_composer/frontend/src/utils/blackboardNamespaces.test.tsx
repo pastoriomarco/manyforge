@@ -29,7 +29,7 @@ function program(keys: BlackboardKeyDeclaration[]): ProgramAuthoringDocument {
   return {
     api_version: 'manyforge.program.v5',
     program_profile: 'manyforge-cell-v1',
-    catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.1.0' },
+    catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.2.0' },
     blackboard: { namespaces: [{ namespace_id: 'cell', owner: 'program' }], keys },
     schema_version: 'manyforge.composer_authoring_forest.v2',
     forest: [{ node_id: 'sequence', instance_id: 'main', parameters: {}, children: [move, check] }],

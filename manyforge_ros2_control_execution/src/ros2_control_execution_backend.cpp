@@ -14,21 +14,58 @@
 #include <stdexcept>
 #include <utility>
 
+#include <manyforge_core/types/typed_error.hpp>
+
 namespace manyforge::ros2_control_execution {
 namespace {
 using namespace core;
 
-ExecutionPortCommandResultDTO refused(ExecutionPortRefusal reason,
-                                      std::string detail) {
-  return {ExecutionPortDispatch::kNotDispatched, reason,
-          ErrorDTO{"execution_rejected", std::move(detail), {}}};
+ExecutionPortCommandResultDTO refused(ExecutionPortRefusal refusal,
+                                      ErrorReason reason) {
+  return {ExecutionPortDispatch::kNotDispatched, refusal,
+          MakeError("execution_rejected", reason,
+                    link::ErrorDetailsKernelRefusalT{})};
 }
 ExecutionPortCommandResultDTO sent() {
   return {ExecutionPortDispatch::kDispatched, std::nullopt, std::nullopt};
 }
-ExecutionPortCommandResultDTO uncertain(std::string detail) {
+ExecutionPortCommandResultDTO uncertain(ErrorReason reason) {
   return {ExecutionPortDispatch::kEffectUncertain, std::nullopt,
-          ErrorDTO{"execution_effect_uncertain", std::move(detail), {}}};
+          MakeError("execution_effect_uncertain", reason)};
+}
+// The ROS client library threw while sending: its text is outside text.
+ExecutionPortCommandResultDTO uncertain(const std::exception &error) {
+  auto out = MakeError("execution_effect_uncertain");
+  SetExternalText(out, error.what());
+  return {ExecutionPortDispatch::kEffectUncertain, std::nullopt, std::move(out)};
+}
+// The exception being handled; `fallback` names one from outside ManyForge.
+ErrorDTO CaughtError(const std::string_view fallback) {
+  try {
+    throw;
+  } catch (const std::exception &error) {
+    return CauseOf(error, fallback, "kernel");
+  } catch (...) {
+    return MakeError(fallback);
+  }
+}
+// JtcExecutionAdapterConfig::report_automatic_cancel; `not_sent` unset: sent.
+void ReportAutomaticCancel(const JtcExecutionAdapterConfig &config, const ControllerGoalId &key,
+                           const std::optional<ErrorReason> not_sent,
+                           std::optional<ErrorDTO> source = std::nullopt) noexcept {
+  if (!config.report_automatic_cancel) return;
+  try {
+    link::ErrorDetailsHostEventT details;
+    details.operation_id = key.operation_id.value();
+    details.ordinal = key.ordinal;
+    details.goal_generation = key.generation;
+    auto error = not_sent ? MakeError("automatic_goal_cancel_not_sent", *not_sent, std::move(details))
+                          : MakeError("automatic_goal_cancel_sent", std::move(details));
+    const auto severity = not_sent ? LogSeverity::kError : LogSeverity::kWarning;
+    config.report_automatic_cancel(std::move(error), severity, std::move(source));
+  } catch (...) {
+    // A record that cannot be made changes nothing about the cancel.
+  }
 }
 template <class Stamp> TimePoint nanoseconds(const Stamp &stamp) {
   return static_cast<TimePoint>(stamp.sec) * 1'000'000'000 + stamp.nanosec;
@@ -71,22 +108,21 @@ bool copy_vector(const std::vector<double> &source,
     destination.push_back(source[index]);
   return true;
 }
-bool make_goal(const TrajectoryDTO &trajectory,
-               const ExecutionLaneFactsDTO &lane,
-               control_msgs::action::FollowJointTrajectory::Goal &goal,
-               bool replacement) {
-  const auto order = joint_mapping(trajectory.joint_names, lane.joint_names);
+// The goal's joints, points (P/V/A) and tolerances; `set_goal_times` writes
+// the point times. Allocates: at preparation or in an ordinary send.
+bool make_goal_points(const TrajectoryDTO &trajectory,
+                      const ExecutionLaneFactsDTO &lane,
+                      const std::vector<std::string> &trajectory_joint_names,
+                      control_msgs::action::FollowJointTrajectory::Goal &goal) {
+  // The trajectory's column of each controller joint, in the lane's order.
+  const auto order = joint_mapping(
+      trajectory.joint_names,
+      trajectory_joint_names.empty() ? lane.joint_names : trajectory_joint_names);
   if (!order || trajectory.waypoints.empty())
     return false;
   goal.trajectory.joint_names = lane.joint_names;
-  double previous = -std::numeric_limits<double>::infinity();
-  std::optional<std::int64_t> previous_wire_time;
+  goal.trajectory.points.reserve(trajectory.waypoints.size());
   for (const auto &waypoint : trajectory.waypoints) {
-    const double time = waypoint.time_from_start_s;
-    if (!std::isfinite(time) || (!replacement && time < 0.0) ||
-        time <= previous || time > std::numeric_limits<std::int32_t>::max() ||
-        time < std::numeric_limits<std::int32_t>::min())
-      return false;
     trajectory_msgs::msg::JointTrajectoryPoint point;
     if (!copy_vector(waypoint.positions_rad, *order, point.positions, true) ||
         !copy_vector(waypoint.velocities_rad_s, *order, point.velocities,
@@ -94,20 +130,7 @@ bool make_goal(const TrajectoryDTO &trajectory,
         !copy_vector(waypoint.accelerations_rad_s2, *order, point.accelerations,
                      true))
       return false;
-    const auto value = static_cast<std::int64_t>(std::llround(time * 1e9));
-    if (previous_wire_time && value <= *previous_wire_time)
-      return false;
-    previous_wire_time = value;
-    auto seconds = value / 1'000'000'000;
-    auto nanoseconds = value % 1'000'000'000;
-    if (nanoseconds < 0) {
-      --seconds;
-      nanoseconds += 1'000'000'000;
-    }
-    point.time_from_start.sec = static_cast<std::int32_t>(seconds);
-    point.time_from_start.nanosec = static_cast<std::uint32_t>(nanoseconds);
     goal.trajectory.points.push_back(std::move(point));
-    previous = time;
   }
   // Stock JTC 6.10 (`tolerances.hpp` resolve_tolerance_source, control_msgs
   // JointTolerance.msg): -1 erases a tolerance (0 would keep the configured
@@ -125,7 +148,64 @@ bool make_goal(const TrajectoryDTO &trajectory,
   }
   return true;
 }
+// Writes every point's wire time from `time_at(index)`, its path time, with
+// the checks of a send (strictly increasing, representable; negative only for
+// a replacement). In place: no allocation, so a prebuilt goal is sent as is.
+template <class TimeAt>
+bool set_goal_times(control_msgs::action::FollowJointTrajectory::Goal &goal,
+                    const TimeAt &time_at, bool replacement) {
+  double previous = -std::numeric_limits<double>::infinity();
+  std::optional<std::int64_t> previous_wire_time;
+  for (std::size_t index = 0; index < goal.trajectory.points.size(); ++index) {
+    const double time = time_at(index);
+    if (!std::isfinite(time) || (!replacement && time < 0.0) ||
+        time <= previous || time > std::numeric_limits<std::int32_t>::max() ||
+        time < std::numeric_limits<std::int32_t>::min())
+      return false;
+    const auto value = static_cast<std::int64_t>(std::llround(time * 1e9));
+    if (previous_wire_time && value <= *previous_wire_time)
+      return false;
+    previous_wire_time = value;
+    auto seconds = value / 1'000'000'000;
+    auto nanoseconds = value % 1'000'000'000;
+    if (nanoseconds < 0) {
+      --seconds;
+      nanoseconds += 1'000'000'000;
+    }
+    auto &point = goal.trajectory.points[index];
+    point.time_from_start.sec = static_cast<std::int32_t>(seconds);
+    point.time_from_start.nanosec = static_cast<std::uint32_t>(nanoseconds);
+    previous = time;
+  }
+  return true;
+}
+bool make_goal(const TrajectoryDTO &trajectory,
+               const ExecutionLaneFactsDTO &lane,
+               const std::vector<std::string> &trajectory_joint_names,
+               control_msgs::action::FollowJointTrajectory::Goal &goal,
+               bool replacement) {
+  return make_goal_points(trajectory, lane, trajectory_joint_names, goal) &&
+         set_goal_times(goal, [&](std::size_t index) {
+           return trajectory.waypoints[index].time_from_start_s;
+         }, replacement);
+}
+Duration trajectory_end_ns(double last_time_s) {
+  return static_cast<Duration>(std::max(0.0, last_time_s) * 1e9);
+}
 } // namespace
+
+/// A scheduled replacement's goal, built at preparation. The send writes the
+/// point times from `times_s` shifted by the confirmed origin; the rest is
+/// sent as built.
+struct Ros2ControlExecutionBackend::PreparedGoal final
+    : core::ExecutionPreparedReplacement {
+  Action::Goal goal;
+  /// Each point's path time on the joined path's origin.
+  std::vector<double> times_s;
+  /// False: the send refuses it as an invalid trajectory, as an unprepared
+  /// send of the same trajectory would.
+  bool valid{false};
+};
 
 struct Ros2ControlExecutionBackend::CancelAttempt {
   std::weak_ptr<rclcpp_action::Client<Action>> client;
@@ -147,7 +227,7 @@ struct Ros2ControlExecutionBackend::CancelAttempt {
 struct Ros2ControlExecutionBackend::State {
   struct Goal {
     ExecutionGoalObservationDTO observation;
-    VolatileMotionTrace::TokenPtr trace_token;
+    SignalRecorder::TokenPtr trace_token;
     GoalHandle::SharedPtr handle;
     std::shared_ptr<CancelAttempt> cancel_attempt;
     std::shared_ptr<std::atomic<bool>> send_started;
@@ -157,6 +237,9 @@ struct Ros2ControlExecutionBackend::State {
     std::optional<ControllerGoalId> predecessor;
     std::optional<GoalHandle::WrappedResult> terminal;
     bool retired{false};
+    enum class Response { Pending, Accepted, Rejected };
+    Response response{Response::Pending};
+    GoalHandle::SharedPtr deferred_loss_handle;
     bool cancel_requested{false};
     bool cancel_sent{false};
     std::uint64_t cancel_sequence{0};
@@ -164,6 +247,20 @@ struct Ros2ControlExecutionBackend::State {
     /// expected end (`GoalActivity::expected_end`).
     std::optional<TimePoint> sent_stamp_ns;
     Duration trajectory_ns{0};
+    /// Its failed end has started a signal recording (once per goal).
+    bool end_recorded{false};
+
+    // OD-582: a matched terminal action result ends cancel admission even
+    // when the physical effect is unknown. A synthetic loss has no result.
+    bool settled_for_cancel() const noexcept {
+      if (observation.phase == ExecutionGoalPhase::kTerminal &&
+          observation.result != ExecutionGoalResult::kEndedUnknown)
+        return true;
+      using Code = rclcpp_action::ResultCode;
+      return terminal && (terminal->code == Code::ABORTED ||
+                          terminal->code == Code::CANCELED ||
+                          terminal->code == Code::SUCCEEDED);
+    }
   };
   // Serializes readiness retirement, admission close and entity release
   // (always taken before `mutex`). Never held across an SDK call or a wait.
@@ -201,6 +298,8 @@ struct Ros2ControlExecutionBackend::State {
   std::shared_ptr<core::IClock> clock_owner;
   core::IClock &clock;
   JtcExecutionAdapterConfig config;
+  /// The arm's section of the signal recorder (configured at construction).
+  SignalRecorder::SectionPtr signal_section;
   bool closed{false};
   ExecutionReadinessDTO readiness;
   // Core owns cross-operation replay. These are only the two retained facts.
@@ -224,6 +323,60 @@ struct Ros2ControlExecutionBackend::State {
   bool ready() const {
     return !closed && readiness.controller_bound &&
            readiness.controller_active && readiness.hardware_active;
+  }
+  // OD-605. Under facts, transfer only a held cancel to the goal actually
+  // restored. A pending predecessor will in turn act on its own response.
+  std::optional<LossCancel> inherit_cancel(const Goal &removed, Goal &restored) {
+    if (!removed.cancel_requested || removed.retired || restored.retired || !ready() ||
+        restored.observation.phase == ExecutionGoalPhase::kTerminal)
+      return std::nullopt;
+    restored.cancel_requested = true;
+    auto &attempt = *restored.cancel_attempt;
+    if (!restored.handle || restored.response != Goal::Response::Accepted ||
+        (attempt.attempted && (!attempt.responded || attempt.acknowledged)))
+      return std::nullopt;
+    restored.cancel_sent = true;
+    attempt.attempted = true;
+    attempt.responded = false;
+    return LossCancel{restored.observation.key, restored.handle, restored.cancel_attempt};
+  }
+  // Loss and shutdown still track every exact send. Keep the handle here
+  // while a successor could be overtaken, including a reservation racing
+  // the fence. Either answer (or unsent rollback) releases that obligation.
+  bool defer_loss(Goal &goal, GoalHandle::SharedPtr &handle) {
+    if (!goal.successor)
+      return false;
+    const auto next = goals.find(*goal.successor);
+    if (next == goals.end() || next->second.response != Goal::Response::Pending ||
+        next->second.settled_for_cancel())
+      return false;
+    goal.deferred_loss_handle = std::move(handle);
+    return true;
+  }
+  std::optional<LossCancel> release_loss(const Goal &removed) {
+    if (!removed.predecessor)
+      return std::nullopt;
+    const auto found = goals.find(*removed.predecessor);
+    if (found == goals.end())
+      return std::nullopt;
+    auto &goal = found->second;
+    auto &attempt = *goal.cancel_attempt;
+    if (!goal.deferred_loss_handle || goal.successor != removed.observation.key ||
+        attempt.attempted || (closed && !attempt.shutdown_tracked))
+      return std::nullopt;
+    attempt.attempted = true;
+    return LossCancel{found->first, std::move(goal.deferred_loss_handle), goal.cancel_attempt};
+  }
+  /// W10: wakes the participant's waits on a controller report.
+  void notify_change() const noexcept {
+    if (config.change_signal) config.change_signal->Notify();
+  }
+  /// OD-499 (57) F11: a goal report changed what the component state reads
+  /// (`ReadGoalActivity`), or what the Kernel's pass samples (feedback
+  /// progress): the host's reconciliation lane runs. Lock-free.
+  void notify_goal_report() const noexcept {
+    notify_change();
+    core::NotifyComponentChange();
   }
   bool records_full() const {
     return std::count_if(goals.begin(), goals.end(), [](const auto &entry) {
@@ -251,7 +404,60 @@ struct Ros2ControlExecutionBackend::State {
     goals.erase(*victim);
     goal_order.erase(victim);
   }
+  /// A goal that ended rejected, aborted or unknown (its controller went
+  /// away mid-goal) starts a signal recording, once, stamped with this
+  /// lane's clock (OD-550 (4)). Called under `mutex`, with the goal's
+  /// record; one fixed trigger write, independent of the diagnostic token.
+  void record_failed_end(Goal &goal) noexcept {
+    if (goal.end_recorded || !config.motion_trace ||
+        goal.observation.phase != ExecutionGoalPhase::kTerminal || !goal.observation.result)
+      return;
+    SignalTrigger kind{};
+    switch (*goal.observation.result) {
+    case ExecutionGoalResult::kRejected:
+      kind = SignalTrigger::kGoalRejected;
+      break;
+    case ExecutionGoalResult::kEndedUnknown:
+      // A preemption whose successor is not accepted yet may still become
+      // `kPreemptedBy`: decided at the successor's answer.
+      if (preemption_pending(goal))
+        return;
+      [[fallthrough]];
+    case ExecutionGoalResult::kAbortedPathTolerance:
+    case ExecutionGoalResult::kAbortedGoalTolerance:
+      kind = SignalTrigger::kGoalAborted;
+      break;
+    default:
+      return;
+    }
+    goal.end_recorded = true;
+    const auto &key = goal.observation.key;
+    config.motion_trace->Trigger(
+        kind, clock.now(), key.operation_id.value(),
+        (static_cast<std::uint64_t>(key.ordinal) << 32U) | key.generation);
+  }
+  /// The controller's two answers to a goal its successor displaced: its
+  /// preemption text, or, for a goal that finished just before the successor
+  /// arrived, no result at all. It drops that goal with its result unsent, and
+  /// the action library answers for it: aborted, with an empty result.
+  static bool is_preemption(const GoalHandle::WrappedResult &terminal) {
+    if (!terminal.result)
+      return false;
+    const auto &result = *terminal.result;
+    return (result.error_code == Action::Result::INVALID_GOAL &&
+            result.error_string == "Current goal preempted by new incoming action.") ||
+           (terminal.code == rclcpp_action::ResultCode::ABORTED &&
+            result.error_code == Action::Result::SUCCESSFUL && result.error_string.empty());
+  }
+  bool preemption_pending(const Goal &goal) const {
+    return ready() && !goal.retired && goal.terminal && is_preemption(*goal.terminal) &&
+           goal.successor && !goal.successor_accepted;
+  }
   void classify(Goal &goal) {
+    classify_result(goal);
+    record_failed_end(goal);
+  }
+  void classify_result(Goal &goal) {
     if (!goal.terminal || goal.retired)
       return;
     const auto &terminal = *goal.terminal;
@@ -280,10 +486,7 @@ struct Ros2ControlExecutionBackend::State {
       observation.result = ExecutionGoalResult::kAbortedPathTolerance;
     else if (code == Action::Result::GOAL_TOLERANCE_VIOLATED)
       observation.result = ExecutionGoalResult::kAbortedGoalTolerance;
-    else if (code == Action::Result::INVALID_GOAL &&
-             terminal.result->error_string ==
-                 "Current goal preempted by new incoming action." &&
-             goal.successor && goal.successor_accepted) {
+    else if (is_preemption(terminal) && goal.successor && goal.successor_accepted) {
       observation.result = ExecutionGoalResult::kPreemptedBy;
       observation.preempted_by = *goal.successor;
     }
@@ -319,6 +522,11 @@ Ros2ControlExecutionBackend::Ros2ControlExecutionBackend(
        configuration.scale_topic.empty()))
     throw std::invalid_argument(
         "JTC adapter requires an exact binding epoch, route and joint set");
+  // The signal recorder's ring for this arm: sized from the declared state
+  // rate, allocated here and never on a callback (OD-550 (4)).
+  if (configuration.motion_trace)
+    state_->signal_section = configuration.motion_trace->ConfigureArm(
+        configuration.action_name, joints, configuration.lane_facts.state_rate_hz);
   state_->node = resources.node();
   state_->endpoints = std::make_shared<SelectedRosEndpointFacts>(
       resources.node(), configuration.state_topic);
@@ -334,11 +542,12 @@ Ros2ControlExecutionBackend::Ros2ControlExecutionBackend(
   rclcpp::SubscriptionOptions options;
   options.callback_group = resources.create_time_critical_callback_group();
   options.event_callbacks.matched_callback =
-      [weak](rclcpp::MatchedInfo &info) {
+      [weak, matched = configuration.matched_signal](rclcpp::MatchedInfo &info) {
         if (const auto state = weak.lock()) {
           state->endpoints->ObserveMatchedCount(info.current_count);
           state->endpoints->Refresh();
         }
+        if (matched) matched->Notify();
       };
   state_sub_ =
       resources.node()
@@ -397,6 +606,7 @@ void Ros2ControlExecutionBackend::ObserveReadinessImpl(
   bool loss_pending = false;
   std::size_t overflow_skips = 0;
   bool readiness_changed = false;
+  bool facts_changed = false;
   {
     std::lock_guard command_lock(state_->command_mutex);
     std::lock_guard facts_lock(state_->mutex);
@@ -407,22 +617,23 @@ void Ros2ControlExecutionBackend::ObserveReadinessImpl(
                         state_->readiness.controller_active != readiness.controller_active ||
                         state_->readiness.hardware_active != readiness.hardware_active;
     state_->readiness = readiness;
+    facts_changed = readiness_changed;
     if (!state_->ready()) {
+      facts_changed = true;
       state_->stop_fence.fetch_add(1, std::memory_order_acq_rel);
       state_->scale_admission_generation.fetch_add(1,
                                                    std::memory_order_acq_rel);
       for (auto &[key, goal] : state_->goals) {
-        const bool unresolved =
-            goal.observation.phase != ExecutionGoalPhase::kTerminal ||
-            goal.observation.result == ExecutionGoalResult::kEndedUnknown;
         (void)key;
         if (goal.observation.phase != ExecutionGoalPhase::kTerminal) {
           goal.observation.phase = ExecutionGoalPhase::kTerminal;
           goal.observation.result = ExecutionGoalResult::kEndedUnknown;
         }
+        state_->record_failed_end(goal);
         goal.retired = true;
         goal.cancel_attempt->retired = true;
-        if (unresolved && goal.handle && !goal.cancel_attempt->attempted) {
+        if (!goal.settled_for_cancel() && goal.handle && !goal.cancel_attempt->attempted &&
+            !state_->defer_loss(goal, goal.handle)) {
           if (state_->loss_cancel_count < state_->loss_cancels.size()) {
             state_->loss_cancels[state_->loss_cancel_count++] =
                 State::LossCancel{key, goal.handle, goal.cancel_attempt};
@@ -441,6 +652,10 @@ void Ros2ControlExecutionBackend::ObserveReadinessImpl(
   // OD-456: a readiness flag's transition is an input of the published
   // Reset-position capability (F19); marked after both locks are released.
   if (readiness_changed) core::PostExecutionFactMarks(core::kFactMarkResetCapability);
+  // W10 (OD-507 P5): the participant's waits have no period; a readiness
+  // change, or goals ended unknown on lost readiness, wakes them like a
+  // controller report.
+  if (facts_changed) state_->notify_change();
   // OD-221: printed after the locks are released.
   for (std::size_t index = 0; index < overflow_skips; ++index)
     std::fprintf(stderr, "manyforge_loss_cancel status=skipped reason=overflow\n");
@@ -463,7 +678,7 @@ void Ros2ControlExecutionBackend::ObserveReadinessImpl(
     }
     for (const auto &entry : missed)
       if (entry)
-        std::fprintf(stderr, "manyforge_loss_cancel status=skipped reason=owner_closed\n");
+        ReportAutomaticCancel(state_->config, entry->key, ErrorReason::cancel_binding_retired);
   }
 }
 bool Ros2ControlExecutionBackend::shutdown() noexcept {
@@ -500,15 +715,7 @@ bool Ros2ControlExecutionBackend::close_admission(
                  epoch_resources_->owner_name().c_str());
     return false;
   }
-  std::unique_lock lock(state_->mutex);
-  const auto settled = [&] {
-    return std::none_of(state_->goals.begin(), state_->goals.end(), [](const auto &row) {
-      return row.second.cancel_attempt->shutdown_tracked &&
-             !row.second.cancel_attempt->shutdown_done;
-    });
-  };
-  const bool all_settled = state_->shutdown_cv.wait_until(lock, deadline, settled);
-  lock.unlock();
+  const bool all_settled = wait_for_shutdown_cancels(deadline);
   bool leaf_acquired = false;
   {
     MANYFORGE_LEAF_DEFERRED_LOCK(leaf, state_->action_send_mutex,
@@ -516,15 +723,28 @@ bool Ros2ControlExecutionBackend::close_admission(
     leaf_acquired = leaf.try_lock_until(deadline);
   }
   if (!all_settled) {
-    lock.lock();
+    std::lock_guard lock(state_->mutex);
     for (auto &[key, goal] : state_->goals)
       if (goal.cancel_attempt->shutdown_tracked && !goal.cancel_attempt->shutdown_done) {
+        // Its time is over: a later close does not wait for it again.
+        goal.cancel_attempt->shutdown_done = true;
         goal.cancel_attempt->shutdown_failed = true;
         goal.cancel_attempt->unresolved = LateCancelUnresolvedReason::kUnknown;
         state_->late_cancel_not_issued = key;
       }
   }
   return leaf_acquired;
+}
+
+bool Ros2ControlExecutionBackend::wait_for_shutdown_cancels(
+    std::chrono::steady_clock::time_point deadline) const noexcept {
+  std::unique_lock lock(state_->mutex);
+  return state_->shutdown_cv.wait_until(lock, deadline, [this] {
+    return std::none_of(state_->goals.begin(), state_->goals.end(), [](const auto &row) {
+      return row.second.cancel_attempt->shutdown_tracked &&
+             !row.second.cancel_attempt->shutdown_done;
+    });
+  });
 }
 
 void Ros2ControlExecutionBackend::close_admission_without_cancel() noexcept {
@@ -548,19 +768,18 @@ void Ros2ControlExecutionBackend::close_admission_impl(
         state_->readiness.hardware_active = false;
     std::size_t retired_count = 0;
     for (auto &[key, goal] : state_->goals) {
-            const bool unresolved_sent =
-                (goal.observation.phase != ExecutionGoalPhase::kTerminal ||
-                 goal.observation.result == ExecutionGoalResult::kEndedUnknown) &&
-                goal.send_started && goal.send_started->load(std::memory_order_acquire);
-            if (!send_loss_cancels && unresolved_sent && !goal.cancel_attempt->acknowledged) {
-              goal.cancel_attempt->unresolved = LateCancelUnresolvedReason::kUnknown;
-              state_->late_cancel_not_issued = key;
-            }
-      if (send_loss_cancels &&
-          (goal.observation.phase != ExecutionGoalPhase::kTerminal ||
-           goal.observation.result == ExecutionGoalResult::kEndedUnknown) &&
-          goal.send_started &&
-          goal.send_started->load(std::memory_order_acquire)) {
+      // A replacement may have handed its loss cancel back between
+      // readiness loss and close. No successor handle can follow rejection.
+      const bool rejected_successor = goal.predecessor &&
+                                      goal.response == State::Goal::Response::Rejected;
+      const bool needs_cancel = !rejected_successor && !goal.settled_for_cancel() &&
+                                goal.send_started &&
+                                goal.send_started->load(std::memory_order_acquire);
+      if (!send_loss_cancels && needs_cancel && !goal.cancel_attempt->acknowledged) {
+        goal.cancel_attempt->unresolved = LateCancelUnresolvedReason::kUnknown;
+        state_->late_cancel_not_issued = key;
+      }
+      if (send_loss_cancels && needs_cancel) {
         goal.cancel_attempt->shutdown_tracked = true;
         goal.cancel_attempt->shutdown_deadline = deadline;
         goal.cancel_attempt->shutdown_deadline_ns.store(
@@ -568,19 +787,26 @@ void Ros2ControlExecutionBackend::close_admission_impl(
                 deadline.time_since_epoch())
                 .count(),
             std::memory_order_release);
-        // A prior exact ACK already satisfies this goal's shutdown
-        // wait; no second cancel or fabricated new receipt is needed.
-        goal.cancel_attempt->shutdown_done =
-            goal.cancel_attempt->acknowledged ||
-            goal.observation.cancel_ack_local_receipt_stamp.has_value();
+        // A matching negative answer also ends the wait, with the same
+        // uncertainty as a negative answer received during close.
+        auto &attempt = *goal.cancel_attempt;
+        const bool acknowledged = attempt.acknowledged ||
+                                  goal.observation.cancel_ack_local_receipt_stamp.has_value();
+        attempt.shutdown_done = acknowledged || attempt.responded;
+        if (attempt.responded && !acknowledged) {
+          attempt.shutdown_failed = true;
+          attempt.unresolved = LateCancelUnresolvedReason::kUnknown;
+          state_->late_cancel_not_issued = key;
+        }
       }
       if (goal.observation.phase != ExecutionGoalPhase::kTerminal) {
         goal.observation.phase = ExecutionGoalPhase::kTerminal;
         goal.observation.result = ExecutionGoalResult::kEndedUnknown;
       }
+      state_->record_failed_end(goal);
       goal.cancel_attempt->retired = true;
-      if (goal.cancel_attempt->shutdown_tracked && goal.handle &&
-          !goal.cancel_attempt->attempted) {
+      if (send_loss_cancels && needs_cancel && goal.handle &&
+          !goal.cancel_attempt->attempted && !state_->defer_loss(goal, goal.handle)) {
         if (state_->loss_cancel_count < state_->loss_cancels.size())
           state_->loss_cancels[state_->loss_cancel_count++] =
               State::LossCancel{key, goal.handle, goal.cancel_attempt};
@@ -597,6 +823,9 @@ void Ros2ControlExecutionBackend::close_admission_impl(
   // OD-456: closing clears the readiness flags (F19's input); marked after
   // the locks are released.
   core::PostExecutionFactMarks(core::kFactMarkResetCapability);
+  // W10 (OD-507 P5): goals ended unknown and the sample is gone; the
+  // participant's waits (no period) read them now.
+  state_->notify_change();
   // OD-221: printed after the locks are released.
   for (std::size_t index = 0; index < overflow_skips; ++index)
     std::fprintf(stderr, "manyforge_loss_cancel status=skipped reason=overflow\n");
@@ -614,9 +843,7 @@ void Ros2ControlExecutionBackend::close_admission_impl(
     }
     for (const auto &entry : missed)
       if (entry)
-        std::fprintf(
-            stderr,
-            "manyforge_loss_cancel status=skipped reason=owner_closed\n");
+        ReportAutomaticCancel(state_->config, entry->key, ErrorReason::cancel_binding_retired);
   }
   std::lock_guard facts_lock(state_->mutex);
   state_->action_client.reset();
@@ -636,10 +863,17 @@ void Ros2ControlExecutionBackend::release_ros_entities() noexcept {
   decltype(state_sub_) subscription;
   decltype(scale_pub_) publisher;
   std::array<GoalHandle::SharedPtr, kExecutionGoalRecordCapacity> handles{};
+  decltype(handles) deferred{};
   {
     std::lock_guard command_lock(state_->command_mutex);
     std::lock_guard facts_lock(state_->mutex);
     handles = std::move(state_->retired_handles);
+    auto slot = deferred.begin();
+    for (auto &[key, goal] : state_->goals) {
+      (void)key;
+      if (goal.deferred_loss_handle)
+        *slot++ = std::move(goal.deferred_loss_handle);
+    }
     client = std::move(action_client_);
     subscription = std::move(state_sub_);
     publisher = std::move(scale_pub_);
@@ -647,6 +881,8 @@ void Ros2ControlExecutionBackend::release_ros_entities() noexcept {
   if (const auto node = state_->node.lock(); node && client)
     node->get_node_waitables_interface()->remove_waitable(client, action_callback_group_);
   for (auto &handle : handles)
+    handle.reset();
+  for (auto &handle : deferred)
     handle.reset();
   subscription.reset();
   publisher.reset();
@@ -669,14 +905,15 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::Submit(
 }
 ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::Replace(
     const ControllerGoalId &active, const ControllerGoalId &next,
-    const TrajectoryDTO &trajectory, std::shared_ptr<ExecutionDispatchToken> token) {
-  return ReplaceImpl(active, next, trajectory, std::move(token));
+    const TrajectoryDTO &trajectory, ExecutionReplacementPurpose purpose,
+    std::shared_ptr<ExecutionDispatchToken> token) {
+  return ReplaceImpl(active, next, trajectory, purpose, std::move(token));
 }
 ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::ReplaceScheduled(
     const ControllerGoalId &active, const ControllerGoalId &next,
     const TrajectoryDTO &trajectory, const ExecutionReplacementStartDTO &start,
-    std::shared_ptr<ExecutionDispatchToken> token) {
-  return ReplaceScheduledImpl(active, next, trajectory, start, std::move(token));
+    ExecutionReplacementPurpose purpose, std::shared_ptr<ExecutionDispatchToken> token) {
+  return ReplaceScheduledImpl(active, next, trajectory, start, purpose, std::move(token));
 }
 ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::Cancel(
     const ControllerGoalId &key, std::chrono::steady_clock::time_point deadline) {
@@ -706,35 +943,56 @@ ExecutionPortCommandResultDTO
 Ros2ControlExecutionBackend::SubmitImpl(const ControllerGoalId &key,
                                     const TrajectoryDTO &trajectory,
                                     std::shared_ptr<ExecutionDispatchToken> token) {
-  VolatileMotionTrace::Garbage garbage;
+  SignalRecorder::Garbage garbage;
   return SendGoal(key, trajectory, std::nullopt, garbage, std::nullopt, std::move(token));
+}
+std::optional<ExecutionPortCommandResultDTO>
+Ros2ControlExecutionBackend::RefuseStart(
+    const std::optional<ExecutionReplacementStartDTO> &start,
+    const std::optional<ControllerGoalId> &active_key) const {
+  if (!start)
+    return std::nullopt;
+  if (!state_->config.lane_facts.supports_scheduled_replacement)
+    return refused(ExecutionPortRefusal::kUnsupported,
+                   ErrorReason::scheduled_replacement_unsupported);
+  if (start->binding_epoch != state_->config.binding_epoch)
+    return refused(ExecutionPortRefusal::kStaleKey,
+                   ErrorReason::scheduled_replacement_epoch_mismatch);
+  if (!active_key || start->controller_start_stamp_ns <= 0 ||
+      start->controller_start_stamp_ns / 1'000'000'000 >
+          std::numeric_limits<std::int32_t>::max())
+    return refused(
+        ExecutionPortRefusal::kInvalidInput,
+        ErrorReason::scheduled_replacement_start_unrepresentable);
+  return std::nullopt;
 }
 ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
     const ControllerGoalId &key, const TrajectoryDTO &trajectory,
     std::optional<ControllerGoalId> active_key,
-    VolatileMotionTrace::Garbage &trace_garbage,
+    SignalRecorder::Garbage &trace_garbage,
     std::optional<ExecutionReplacementStartDTO> start,
-    std::shared_ptr<ExecutionDispatchToken> token) {
-  if (start) {
-    if (!state_->config.lane_facts.supports_scheduled_replacement)
-      return refused(ExecutionPortRefusal::kUnsupported,
-                     "This lane does not support scheduled replacement");
-    if (start->binding_epoch != state_->config.binding_epoch)
-      return refused(ExecutionPortRefusal::kStaleKey,
-                     "Scheduled replacement names another binding epoch");
-    if (!active_key || start->controller_start_stamp_ns <= 0 ||
-        start->controller_start_stamp_ns / 1'000'000'000 >
-            std::numeric_limits<std::int32_t>::max())
-      return refused(
-          ExecutionPortRefusal::kInvalidInput,
-          "Scheduled replacement has no representable controller start stamp");
-  }
+    std::shared_ptr<ExecutionDispatchToken> token, ExecutionReplacementPurpose purpose) {
+  if (auto refusal = RefuseStart(start, active_key))
+    return std::move(*refusal);
   Action::Goal goal;
   if (!key.nonzero() ||
-      !make_goal(trajectory, state_->config.lane_facts, goal,
+      !make_goal(trajectory, state_->config.lane_facts,
+                 state_->config.trajectory_joint_names, goal,
                  active_key.has_value()))
     return refused(ExecutionPortRefusal::kInvalidInput,
-                   "Invalid full-PVA trajectory or goal key");
+                   ErrorReason::trajectory_or_goal_key_invalid);
+  return SendBuiltGoal(key, goal,
+                       trajectory_end_ns(trajectory.waypoints.back().time_from_start_s),
+                       std::move(active_key), trace_garbage, std::move(start),
+                       std::move(token), purpose, std::nullopt);
+}
+ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendBuiltGoal(
+    const ControllerGoalId &key, Action::Goal &goal, const Duration trajectory_ns,
+    std::optional<ControllerGoalId> active_key,
+    SignalRecorder::Garbage &trace_garbage,
+    std::optional<ExecutionReplacementStartDTO> start,
+    std::shared_ptr<ExecutionDispatchToken> token, ExecutionReplacementPurpose purpose,
+    const std::optional<TimePoint> latest_send_ns) {
   if (start) {
     goal.trajectory.header.stamp.sec = static_cast<std::int32_t>(
         start->controller_start_stamp_ns / 1'000'000'000);
@@ -745,21 +1003,21 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
   {
     std::lock_guard facts_lock(state_->mutex);
     if (state_->goals.contains(key))
-      return refused(ExecutionPortRefusal::kStaleKey, "Goal key already used");
+      return refused(ExecutionPortRefusal::kStaleKey, ErrorReason::goal_key_already_used);
     if (!state_->ready())
       return refused(ExecutionPortRefusal::kNotReady,
-                     "Binding is not active and bound");
+                     ErrorReason::binding_not_active);
     if (state_->records_full())
       return refused(ExecutionPortRefusal::kNotReady,
-                     "Both goal records are unfinished");
+                     ErrorReason::goal_records_unfinished);
     client = state_->action_client.lock();
   }
   if (!client)
     return refused(ExecutionPortRefusal::kNotReady,
-                   "FJT action server is not discovered");
+                   ErrorReason::fjt_action_server_not_discovered);
   const auto *const experiment =
       start && start->experiment ? &*start->experiment : nullptr;
-  VolatileMotionTrace::TokenPtr trace_token;
+  SignalRecorder::TokenPtr trace_token;
   std::shared_ptr<CancelAttempt> cancel_attempt;
   auto send_started = std::make_shared<std::atomic<bool>>(false);
   std::uint64_t reserved_fence;
@@ -768,12 +1026,12 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
     if (!state_->ready() || state_->goals.contains(key) || state_->records_full() ||
         state_->action_client.lock() != client)
       return refused(ExecutionPortRefusal::kNotReady,
-                     "Binding or goal reservation changed before send");
+                     ErrorReason::goal_reservation_changed_before_send);
     if (active_key && (!state_->current || *state_->current != *active_key ||
                        state_->goals.at(*active_key).observation.phase ==
                            ExecutionGoalPhase::kTerminal))
       return refused(ExecutionPortRefusal::kStaleKey,
-                     "Replacement goal is no longer current");
+                     ErrorReason::replacement_goal_not_current);
     state_->make_record_room();
     State::Goal record;
     cancel_attempt = std::make_shared<CancelAttempt>();
@@ -784,16 +1042,20 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
     reserved_fence = state_->stop_fence.load(std::memory_order_acquire);
     record.observation.key = key;
     record.observation.binding_epoch = state_->config.binding_epoch;
-    record.trajectory_ns = static_cast<Duration>(
-        std::max(0.0, trajectory.waypoints.back().time_from_start_s) * 1e9);
+    record.trajectory_ns = trajectory_ns;
     record.predecessor = state_->current;
     if (state_->config.motion_trace) {
       try {
         const auto predecessor = active_key ? state_->goals.at(*active_key).trace_token
-                                            : VolatileMotionTrace::TokenPtr{};
+                                            : SignalRecorder::TokenPtr{};
         trace_token = state_->config.motion_trace->Begin(state_->config.action_name,
             state_->config.binding_epoch, key, predecessor, state_->clock.now(), trace_garbage);
         record.trace_token = trace_token;
+        // A Stop's replacement goal is its own trajectory: the Stop instant
+        // (a motion takeover is no Stop, OD-597 D2).
+        if (active_key && purpose == ExecutionReplacementPurpose::kStop)
+          state_->config.motion_trace->RecordStop(*state_->signal_section,
+              SignalStopKind::kReplace, key, state_->clock.now());
       } catch (...) {} // Diagnostic capture never changes dispatch.
     }
     state_->goals.emplace(key, std::move(record));
@@ -808,9 +1070,11 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
   std::weak_ptr<State> weak = state_;
   rclcpp_action::Client<Action>::SendGoalOptions options;
   options.goal_response_callback =
-      [weak, key, cancel_attempt](GoalHandle::SharedPtr handle) {
+      [weak, key, cancel_attempt,
+       blend = purpose == ExecutionReplacementPurpose::kBlend ? token : nullptr](
+          GoalHandle::SharedPtr handle) {
         if (const auto state = weak.lock())
-          ReceiveResponse(state, key, handle, cancel_attempt);
+          ReceiveResponse(state, key, handle, cancel_attempt, blend);
       };
   options.feedback_callback =
       [weak, key](GoalHandle::SharedPtr handle,
@@ -824,13 +1088,14 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
       ReceiveResult(state, key, result);
   };
   const auto retire_unsent = [&] {
-    std::lock_guard facts_lock(state_->mutex);
+    std::unique_lock facts_lock(state_->mutex);
     const auto found = state_->goals.find(key);
     if (found == state_->goals.end() || found->second.send_started != send_started ||
         send_started->load(std::memory_order_acquire))
       return;
     const auto predecessor = found->second.predecessor;
     const auto successor = found->second.successor;
+    auto pending = state_->release_loss(found->second);
     if (predecessor) {
       const auto previous = state_->goals.find(*predecessor);
       if (previous != state_->goals.end() && previous->second.successor == key) {
@@ -850,9 +1115,15 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
       state_->current = previous != state_->goals.end() &&
                                 previous->second.observation.phase != ExecutionGoalPhase::kTerminal
                             ? predecessor : std::nullopt;
+      if (state_->current && !pending)
+        pending = state_->inherit_cancel(found->second, previous->second);
     }
     state_->goals.erase(found);
     std::erase(state_->goal_order, key);
+    facts_lock.unlock();
+    state_->notify_goal_report();
+    if (pending)
+      QueueAutomaticCancel(state_, pending->key, pending->handle, pending->attempt);
   };
   bool server_ready;
   try {
@@ -864,20 +1135,43 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
   if (!server_ready) {
     retire_unsent();
     return refused(ExecutionPortRefusal::kNotReady,
-                   "FJT action server is not discovered");
+                   ErrorReason::fjt_action_server_not_discovered);
   }
+  // OD-651: a blend arm's confirm items, read once here, at the last
+  // admission boundary before B is sent and outside the send leaf (the I/O
+  // layer's lock is never taken under it). This read is the decision point:
+  // a value that changes after it is after the send. A miss is decided in
+  // the leaf below, after the Stop fence and the send deadline.
+  auto *const motion_effects = token ? token->motion_effects() : nullptr;
+  const bool confirm_missed = motion_effects != nullptr && !motion_effects->ConfirmAtSend();
   const auto send_ns = experiment ? state_->clock.now() : TimePoint{0};
   bool fenced = false;
+  bool start_missed = false;
+  bool value_changed = false;
+  bool value_won = false;
   try {
     {
       MANYFORGE_LEAF_LOCK(leaf, state_->action_send_mutex, detail::LeafEntity::kMotionGoal);
       fenced = state_->closed_admission.load(std::memory_order_acquire) ||
                state_->stop_fence.load(std::memory_order_acquire) != reserved_fence ||
                epoch_resources_->executor_failure_started();
-      if (!fenced && token && !token->TryAdmit())
+      // The caller's send deadline, read at the send itself: everything
+      // before it (conversion, records, readiness) has been spent already.
+      // A miss is no Stop fence: the token stays unadmitted for its caller.
+      start_missed = !fenced && latest_send_ns && state_->clock.now() > *latest_send_ns;
+      // OD-651: a confirm miss fences the token with its own reason, unless
+      // a Stop, Disarm or scale change already won it (that reason stays).
+      // Its refusal says so only when its fence won the token.
+      value_changed = !fenced && !start_missed && confirm_missed;
+      if (value_changed) {
+        (void)token->Fence(ExecutionDispatchToken::FenceReason::kValueChanged);
+        value_won = token->fence_reason() == ExecutionDispatchToken::FenceReason::kValueChanged;
+      }
+      if (!fenced && !start_missed && !value_changed && token && !token->TryAdmit())
         fenced = true;
       if (fenced && token)
-        (void)token->Fence();
+        (void)token->Fence(ErrorReason::goal_reservation_fenced);
+      fenced = fenced || start_missed || value_changed;
       if (!fenced) {
         // An SDK exception after this point is effect-uncertain. Stop sees
         // this exact reservation as sent/handle-pending after the leaf.
@@ -892,12 +1186,16 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
               ExecutionPortDispatch::kEffectUncertain, trace_garbage,
               active_key.has_value(), start); } catch (...) {}
     }
-    return uncertain(error.what());
+    return uncertain(error);
   }
   if (fenced) {
     retire_unsent();
+    if (start_missed)
+      return {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey,
+              MakeError(ErrorCode::kExecutionRejected,
+                        ErrorReason::motion_replacement_join_origin_expired)};
     return refused(ExecutionPortRefusal::kStaleKey,
-                   "Goal reservation was fenced before send");
+                   value_won ? ErrorReason::confirm_value_changed : ErrorReason::goal_reservation_fenced);
   }
   const auto sent_stamp = state_->clock.now();
   {
@@ -960,10 +1258,11 @@ ExecutionPortCommandResultDTO
 Ros2ControlExecutionBackend::ReplaceImpl(const ControllerGoalId &active_key,
                                      const ControllerGoalId &next_key,
                                      const TrajectoryDTO &trajectory,
+                                     ExecutionReplacementPurpose purpose,
                                      std::shared_ptr<ExecutionDispatchToken> token) {
   // Declared before the guard: retained payload garbage is released only
   // after the outer command mutex unlocks, including early returns.
-  VolatileMotionTrace::Garbage garbage;
+  SignalRecorder::Garbage garbage;
   {
     std::lock_guard facts_lock(state_->mutex);
     if (!state_->current || *state_->current != active_key ||
@@ -971,18 +1270,19 @@ Ros2ControlExecutionBackend::ReplaceImpl(const ControllerGoalId &active_key,
         state_->goals.at(active_key).observation.phase ==
             ExecutionGoalPhase::kTerminal)
       return refused(ExecutionPortRefusal::kStaleKey,
-                     "Replacement keys do not name current and unused goals");
+                     ErrorReason::replacement_keys_not_current);
   }
   // Core owns the approved ManyMove-shaped past samples and all correction.
   // Preserve supplied time/PVA exactly; no clamp, synthetic pin or rescaling.
-  return SendGoal(next_key, trajectory, active_key, garbage, std::nullopt, std::move(token));
+  return SendGoal(next_key, trajectory, active_key, garbage, std::nullopt, std::move(token),
+                  purpose);
 }
 ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::ReplaceScheduledImpl(
     const ControllerGoalId &active_key, const ControllerGoalId &next_key,
     const TrajectoryDTO &trajectory,
-    const ExecutionReplacementStartDTO &start,
+    const ExecutionReplacementStartDTO &start, ExecutionReplacementPurpose purpose,
     std::shared_ptr<ExecutionDispatchToken> token) {
-  VolatileMotionTrace::Garbage garbage;
+  SignalRecorder::Garbage garbage;
   {
     std::lock_guard facts_lock(state_->mutex);
     if (!state_->current || *state_->current != active_key ||
@@ -990,11 +1290,50 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::ReplaceScheduledImpl(
         state_->goals.at(active_key).observation.phase ==
             ExecutionGoalPhase::kTerminal)
       return refused(ExecutionPortRefusal::kStaleKey,
-                     "Replacement keys do not name current and unused goals");
+                     ErrorReason::replacement_keys_not_current);
   }
   // The header and the unchanged signed-time/PVA payload cross the SDK
   // boundary together, under the same epoch's command serialization.
-  return SendGoal(next_key, trajectory, active_key, garbage, start, std::move(token));
+  return SendGoal(next_key, trajectory, active_key, garbage, start, std::move(token), purpose);
+}
+std::unique_ptr<core::ExecutionPreparedReplacement>
+Ros2ControlExecutionBackend::PrepareScheduledReplacement(const TrajectoryDTO &trajectory) {
+  auto prepared = std::make_unique<PreparedGoal>();
+  prepared->valid = make_goal_points(trajectory, state_->config.lane_facts,
+                                     state_->config.trajectory_joint_names, prepared->goal);
+  prepared->times_s.reserve(trajectory.waypoints.size());
+  for (const auto &waypoint : trajectory.waypoints)
+    prepared->times_s.push_back(waypoint.time_from_start_s);
+  return prepared;
+}
+ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::ReplaceScheduledPrepared(
+    const ControllerGoalId &active_key, const ControllerGoalId &next_key,
+    core::ExecutionPreparedReplacement &prepared, const double origin_s,
+    const ExecutionReplacementStartDTO &start, const std::optional<TimePoint> latest_send_ns,
+    ExecutionReplacementPurpose purpose, std::shared_ptr<ExecutionDispatchToken> token) {
+  SignalRecorder::Garbage garbage;
+  {
+    std::lock_guard facts_lock(state_->mutex);
+    if (!state_->current || *state_->current != active_key ||
+        state_->goals.contains(next_key) ||
+        state_->goals.at(active_key).observation.phase ==
+            ExecutionGoalPhase::kTerminal)
+      return refused(ExecutionPortRefusal::kStaleKey,
+                     ErrorReason::replacement_keys_not_current);
+  }
+  if (auto refusal = RefuseStart(start, active_key))
+    return std::move(*refusal);
+  // Only the point times change at send: the caller's join rebase, written
+  // in place with the checks of an unprepared send.
+  auto &built = static_cast<PreparedGoal &>(prepared);
+  if (!next_key.nonzero() || !built.valid ||
+      !set_goal_times(built.goal, [&](std::size_t index) {
+        return built.times_s[index] - origin_s;
+      }, true))
+    return refused(ExecutionPortRefusal::kInvalidInput,
+                   ErrorReason::trajectory_or_goal_key_invalid);
+  return SendBuiltGoal(next_key, built.goal, trajectory_end_ns(built.times_s.back() - origin_s),
+                       active_key, garbage, start, std::move(token), purpose, latest_send_ns);
 }
 ExecutionPortCommandResultDTO
 Ros2ControlExecutionBackend::CancelImpl(
@@ -1010,16 +1349,19 @@ Ros2ControlExecutionBackend::CancelImpl(
     }
     if (!cursor)
       return refused(ExecutionPortRefusal::kStaleKey,
-                     "Cancel key is not current");
+                     ErrorReason::cancel_key_not_current);
     auto &goal = state_->goals.at(key);
     if (goal.observation.phase == ExecutionGoalPhase::kTerminal)
-      return refused(ExecutionPortRefusal::kStaleKey, "Goal already ended");
+      return refused(ExecutionPortRefusal::kStaleKey, ErrorReason::goal_already_ended);
     if (!state_->ready())
       return refused(ExecutionPortRefusal::kNotReady,
-                     "Binding is not active and bound");
+                     ErrorReason::binding_not_active);
     state_->stop_fence.fetch_add(1, std::memory_order_acq_rel);
-    // Core owns the newest-first chain walk and the shared cancel slot for
-    // each exact key. This port must never fan one request out to other keys.
+    if (state_->config.motion_trace)
+      state_->config.motion_trace->RecordStop(*state_->signal_section, SignalStopKind::kCancel,
+                                              key, state_->clock.now());
+    // Arm before the barrier. A rejection or unsent rollback crossing it
+    // already owns the handoff, even if the caller has since finished.
     goal.cancel_requested = true;
     attempt = goal.cancel_attempt;
   }
@@ -1029,17 +1371,17 @@ Ros2ControlExecutionBackend::CancelImpl(
     MANYFORGE_LEAF_DEFERRED_LOCK(leaf, state_->action_send_mutex,
                                 detail::LeafEntity::kMotionStopBarrier);
     if (!leaf.try_lock_until(deadline))
-      return uncertain("Cancel deadline expired waiting for the action client");
+      return uncertain(ErrorReason::cancel_deadline_expired);
   }
   {
     std::lock_guard facts_lock(state_->mutex);
     const auto found = state_->goals.find(key);
     if (found == state_->goals.end() || found->second.cancel_attempt != attempt ||
         found->second.retired || found->second.observation.phase == ExecutionGoalPhase::kTerminal)
-      return uncertain("Goal changed before exact cancellation was sent");
+      return uncertain(ErrorReason::goal_changed_before_cancel_sent);
     auto &goal = found->second;
     if (!goal.handle)
-      return uncertain("Cancel intent retained until goal acceptance; not sent yet");
+      return uncertain(ErrorReason::cancel_retained_until_acceptance);
     // One cancel per exact goal is in flight at a time: a repeat joins it
     // without a second request. A prior exact ACK already satisfies the
     // repeat, so it joins that cancel too. After a rejection or a non-exact
@@ -1079,19 +1421,19 @@ Ros2ControlExecutionBackend::SendCancel(const std::shared_ptr<State> &state,
     const auto found = state->goals.find(key);
     if (found == state->goals.end())
       return refused(ExecutionPortRefusal::kNotReady,
-                     "Cancel binding retired before send");
+                     ErrorReason::cancel_binding_retired);
     attempt = found->second.cancel_attempt;
     if (!state->ready() || found->second.retired) {
       if (attempt->retired && (!state->closed || attempt->shutdown_tracked))
         enqueue_retired = true;
       else
         return refused(ExecutionPortRefusal::kNotReady,
-                       "Cancel binding retired before send");
+                       ErrorReason::cancel_binding_retired);
     }
     if (!enqueue_retired) {
     client = state->action_client.lock();
     if (!client)
-      return uncertain("Cancel transport no longer exists");
+      return uncertain(ErrorReason::cancel_transport_gone);
     auto &goal = found->second;
     handle_generation = attempt->handle_generation.load(std::memory_order_acquire);
     cancel_sequence = ++goal.cancel_sequence;
@@ -1101,7 +1443,7 @@ Ros2ControlExecutionBackend::SendCancel(const std::shared_ptr<State> &state,
   }
   if (enqueue_retired) {
     QueueAutomaticCancel(state, key, handle, attempt);
-    return uncertain("Exact cancel retained after readiness retirement");
+    return uncertain(ErrorReason::cancel_retained_after_retirement);
   }
   std::weak_ptr<State> weak = state;
   bool owner_failed = false;
@@ -1136,7 +1478,7 @@ Ros2ControlExecutionBackend::SendCancel(const std::shared_ptr<State> &state,
     // SDK send threw: no definite dispatched receipt is manufactured.
     std::lock_guard facts_lock(state->mutex);
     close_undispatched();
-    return uncertain(error.what());
+    return uncertain(error);
   }
   if (deadline_expired) {
     bool enqueue_loss = false;
@@ -1161,7 +1503,7 @@ Ros2ControlExecutionBackend::SendCancel(const std::shared_ptr<State> &state,
       }
     }
     if (enqueue_loss) QueueAutomaticCancel(state, key, handle, attempt);
-    return uncertain("Cancel deadline expired waiting for the action client");
+    return uncertain(ErrorReason::cancel_deadline_expired);
   }
   if (owner_failed) {
     std::lock_guard lock(state->mutex);
@@ -1173,7 +1515,7 @@ Ros2ControlExecutionBackend::SendCancel(const std::shared_ptr<State> &state,
       attempt->shutdown_failed = true;
       state->shutdown_cv.notify_all();
     }
-    return refused(ExecutionPortRefusal::kNotReady, "Cancel owner has failed");
+    return refused(ExecutionPortRefusal::kNotReady, ErrorReason::cancel_owner_failed);
   }
   if (stale_handle) {
     std::lock_guard lock(state->mutex);
@@ -1185,7 +1527,7 @@ Ros2ControlExecutionBackend::SendCancel(const std::shared_ptr<State> &state,
       attempt->shutdown_failed = true;
       state->shutdown_cv.notify_all();
     }
-    return uncertain("Exact cancel handle changed before admission");
+    return uncertain(ErrorReason::cancel_handle_changed_before_admission);
   }
   if (goal_terminal) {
     std::lock_guard lock(state->mutex);
@@ -1194,7 +1536,7 @@ Ros2ControlExecutionBackend::SendCancel(const std::shared_ptr<State> &state,
       attempt->shutdown_done = true;
       state->shutdown_cv.notify_all();
     }
-    return refused(ExecutionPortRefusal::kStaleKey, "Goal ended before cancel admission");
+    return refused(ExecutionPortRefusal::kStaleKey, ErrorReason::goal_ended_before_cancel_admission);
   }
   // Conservative certification boundary: only samples after the SDK call
   // returned and the leaf was released can prove post-cancel state.
@@ -1237,6 +1579,7 @@ void Ros2ControlExecutionBackend::ReceiveCancelResponse(
     }
     state->shutdown_cv.notify_all();
   }
+  state->notify_goal_report();
   if (!state->ready() || found == state->goals.end() || found->second.retired ||
       found->second.cancel_sequence != cancel_sequence || !response ||
       response->return_code !=
@@ -1248,6 +1591,7 @@ void Ros2ControlExecutionBackend::ReceiveCancelResponse(
       mechanism_id(response->goals_canceling.front().goal_id.uuid) ==
           goal.observation.mechanism_goal_id)
     goal.observation.cancel_ack_local_receipt_stamp = state->clock.now();
+  state->notify_goal_report();
 }
 ExecutionPortCommandResultDTO
 Ros2ControlExecutionBackend::SetScaleImpl(double value, std::uint64_t sequence) {
@@ -1255,19 +1599,19 @@ Ros2ControlExecutionBackend::SetScaleImpl(double value, std::uint64_t sequence) 
   std::uint64_t admission_generation;
   if (!std::isfinite(value) || value < 0.0 || value > 1.0)
     return refused(ExecutionPortRefusal::kInvalidInput,
-                   "Scale must be finite in [0,1]");
+                   ErrorReason::scale_out_of_range);
   {
     std::lock_guard facts_lock(state_->mutex);
     if (!state_->config.lane_facts.supports_scale)
       return refused(ExecutionPortRefusal::kUnsupported,
-                     "Binding does not support scale input");
+                     ErrorReason::scale_input_unsupported);
     if (!state_->ready())
       return refused(ExecutionPortRefusal::kNotReady,
-                     "Binding is not active and bound");
+                     ErrorReason::binding_not_active);
     publisher = scale_pub_;
     if (!publisher)
       return refused(ExecutionPortRefusal::kNotReady,
-                     "Scale publisher is unavailable");
+                     ErrorReason::scale_publisher_unavailable);
     admission_generation = state_->scale_admission_generation.load(std::memory_order_acquire);
   }
   control_msgs::msg::SpeedScalingFactor message;
@@ -1293,13 +1637,13 @@ Ros2ControlExecutionBackend::SetScaleImpl(double value, std::uint64_t sequence) 
       }
     }
   } catch (const std::exception &error) {
-    return uncertain(error.what());
+    return uncertain(error);
   }
   if (stale)
     return refused(ExecutionPortRefusal::kStaleKey,
-                   "Scale command was superseded or its owner retired");
+                   ErrorReason::scale_command_superseded);
   if (state_->config.motion_trace) {
-    try { state_->config.motion_trace->PublishedScale(state_->config.action_name,
+    try { state_->config.motion_trace->PublishedScale(*state_->signal_section,
         state_->config.binding_epoch, state_->clock.now(), value); } catch (...) {}
   }
   return sent(); // Published is not applied; only ReceiveState updates that
@@ -1314,6 +1658,14 @@ void Ros2ControlExecutionBackend::SendAutomaticCancel(
   std::uint64_t sequence = 0;
   std::uint64_t handle_generation = 0;
   std::optional<std::chrono::steady_clock::time_point> deadline;
+  struct ReportAfterUnlock final {
+    const State &state;
+    const ControllerGoalId &key;
+    std::optional<ErrorReason> reason{};
+    ~ReportAfterUnlock() {
+      if (reason) ReportAutomaticCancel(state.config, key, reason);
+    }
+  } skipped{*state, key};
   {
     std::lock_guard lock(state->mutex);
     if (attempt->shutdown_tracked)
@@ -1321,6 +1673,7 @@ void Ros2ControlExecutionBackend::SendAutomaticCancel(
     const auto found = state->goals.find(key);
     if (found == state->goals.end() || found->second.cancel_attempt != attempt) {
       attempt->unresolved = LateCancelUnresolvedReason::kUnknown;
+      skipped.reason = ErrorReason::cancel_handle_changed_before_admission;
       state->late_cancel_not_issued = key;
       if (attempt->shutdown_tracked) {
         attempt->shutdown_done = true;
@@ -1329,8 +1682,7 @@ void Ros2ControlExecutionBackend::SendAutomaticCancel(
       }
       return;
     }
-    if (found->second.observation.phase == ExecutionGoalPhase::kTerminal &&
-        found->second.observation.result != ExecutionGoalResult::kEndedUnknown) {
+    if (found->second.settled_for_cancel()) {
       attempt->responded = true;
       if (attempt->shutdown_tracked) {
         attempt->shutdown_done = true;
@@ -1342,6 +1694,7 @@ void Ros2ControlExecutionBackend::SendAutomaticCancel(
       const auto selected = attempt->handle.lock();
       if (!selected || selected != handle) {
         attempt->unresolved = LateCancelUnresolvedReason::kUnknown;
+        skipped.reason = ErrorReason::cancel_handle_changed_before_admission;
         state->late_cancel_not_issued = key;
         if (attempt->shutdown_tracked) {
           attempt->shutdown_done = true;
@@ -1419,22 +1772,29 @@ void Ros2ControlExecutionBackend::SendAutomaticCancel(
           state->shutdown_cv.notify_all();
         }
       }
-      // OD-221: printed after the lock is released.
-      std::fprintf(stderr, "manyforge_loss_cancel status=skipped reason=%s\n",
-                   expired ? "deadline_expired" : stale_handle ? "handle_changed" : "owner_failed");
+      // Reported after the lock is released.
+      ReportAutomaticCancel(state->config, key,
+                            expired        ? ErrorReason::cancel_deadline_expired
+                            : stale_handle ? ErrorReason::cancel_handle_changed_before_admission
+                                           : ErrorReason::cancel_owner_failed);
       return;
     }
+    bool retired = false;
     if (sequence != 0) {
       const auto send_boundary = state->clock.now();
       std::lock_guard lock(state->mutex);
+      retired = attempt->retired;
       const auto found = state->goals.find(key);
       if (found != state->goals.end() &&
           found->second.cancel_attempt == attempt &&
           found->second.cancel_sequence == sequence && !found->second.retired)
         found->second.observation.cancel_sent_local_stamp = send_boundary;
     }
-    std::fprintf(stderr, "manyforge_loss_cancel status=sent\n");
+    // A requested cancel that waited for the goal's acceptance is its Stop's
+    // own effect; only one nobody asked for is reported.
+    if (retired) ReportAutomaticCancel(state->config, key, std::nullopt);
   } catch (...) {
+    auto source = CaughtError("execution_effect_uncertain");
     {
       std::lock_guard lock(state->mutex);
       attempt->unresolved = LateCancelUnresolvedReason::kUnknown;
@@ -1445,8 +1805,8 @@ void Ros2ControlExecutionBackend::SendAutomaticCancel(
         state->shutdown_cv.notify_all();
       }
     }
-    std::fprintf(stderr,
-                 "manyforge_loss_cancel status=skipped reason=sdk_error\n");
+    ReportAutomaticCancel(state->config, key, ErrorReason::late_goal_cancel_unscheduled,
+                          std::move(source));
   }
 }
 
@@ -1470,20 +1830,8 @@ void Ros2ControlExecutionBackend::QueueAutomaticCancel(
           SendAutomaticCancel(item->state, item->key, item->handle,
                               item->attempt, item->client);
         }, core::SchedulerPriority::StopControl);
-  } catch (const std::exception &error) {
-    {
-      std::lock_guard lock(state->mutex);
-      state->late_cancel_not_issued = key;
-      attempt->unresolved = LateCancelUnresolvedReason::kNotIssued;
-      if (attempt->shutdown_tracked) {
-        attempt->shutdown_done = true;
-        attempt->shutdown_failed = true;
-        state->shutdown_cv.notify_all();
-      }
-    }
-    std::fprintf(stderr, "manyforge_loss_cancel status=not_issued reason=%s\n",
-                 error.what());
   } catch (...) {
+    auto source = CaughtError("internal_error");
     {
       std::lock_guard lock(state->mutex);
       state->late_cancel_not_issued = key;
@@ -1494,7 +1842,8 @@ void Ros2ControlExecutionBackend::QueueAutomaticCancel(
         state->shutdown_cv.notify_all();
       }
     }
-    std::fprintf(stderr, "manyforge_loss_cancel status=not_issued reason=unknown\n");
+    ReportAutomaticCancel(state->config, key, ErrorReason::late_goal_cancel_unscheduled,
+                          std::move(source));
   }
 }
 
@@ -1525,7 +1874,8 @@ void Ros2ControlExecutionBackend::DrainLossCancels(
 void Ros2ControlExecutionBackend::ReceiveResponse(
     const std::shared_ptr<State> &state, const ControllerGoalId &key,
     const GoalHandle::SharedPtr &handle,
-    const std::shared_ptr<CancelAttempt> &attempt) {
+    const std::shared_ptr<CancelAttempt> &attempt,
+    const std::shared_ptr<ExecutionDispatchToken> &blend) {
   // Claim a shared automatic attempt under facts; it is sent on the
   // StopControl lane, never from this callback.
   const auto response_id = handle ? mechanism_id(handle->get_goal_id()) : MechanismGoalId{};
@@ -1534,9 +1884,15 @@ void Ros2ControlExecutionBackend::ReceiveResponse(
   GoalHandle::SharedPtr previous_handle;
   bool send_cancel = false;
   bool owner_closed_skip = false;
+  std::optional<State::LossCancel> pending;
   {
     std::lock_guard facts_lock(state->mutex);
     const auto found = state->goals.find(key);
+    if (found != state->goals.end() && found->second.cancel_attempt == attempt) {
+      found->second.response = handle ? State::Goal::Response::Accepted
+                                      : State::Goal::Response::Rejected;
+      pending = state->release_loss(found->second);
+    }
     if (handle && found != state->goals.end() &&
         found->second.cancel_attempt == attempt) {
       attempt->handle = retained_handle;
@@ -1552,22 +1908,35 @@ void Ros2ControlExecutionBackend::ReceiveResponse(
           found->second.observation.phase = ExecutionGoalPhase::kTerminal;
           found->second.observation.result = ExecutionGoalResult::kRejected;
           found->second.observation.terminal_local_receipt_stamp = state->clock.now();
+          state->record_failed_end(found->second);
           attempt->shutdown_done = true;
           state->shutdown_cv.notify_all();
         }
       }
       if (handle && !attempt->attempted) {
-        attempt->attempted = true;
-        if (!state->closed || attempt->shutdown_tracked)
-          send_cancel = true;
-        else
+        // Feedback may have provided a handle before this response. Release
+        // that borrow after unlock and keep only the response's exact handle.
+        if (found != state->goals.end() && found->second.cancel_attempt == attempt)
+          previous_handle = std::move(found->second.deferred_loss_handle);
+        if (state->closed && !attempt->shutdown_tracked) {
+          attempt->attempted = true;
           owner_closed_skip = true;
+        } else if (found == state->goals.end() || found->second.cancel_attempt != attempt ||
+                   !state->defer_loss(found->second, retained_handle)) {
+          attempt->attempted = true;
+          send_cancel = true;
+        }
       }
     } else {
       if (!state->ready() || found == state->goals.end() ||
           found->second.retired)
         return;
       auto &goal = found->second;
+      // The exact controller response is the blend boundary. Stop can
+      // win against this single CAS; either result keeps the OD-605 cancel.
+      if (blend && goal.cancel_attempt == attempt &&
+          goal.observation.binding_epoch == state->config.binding_epoch)
+        blend->ObserveBlendResponse(handle != nullptr);
       if (!handle) {
         attempt->cancel_admission_open.store(false, std::memory_order_release);
         goal.observation.phase = ExecutionGoalPhase::kTerminal;
@@ -1582,6 +1951,7 @@ void Ros2ControlExecutionBackend::ReceiveResponse(
             if (previous->second.successor == key) {
               previous->second.successor.reset();
               previous->second.successor_accepted = false;
+              pending = state->inherit_cancel(goal, previous->second);
             }
           }
         }
@@ -1611,19 +1981,19 @@ void Ros2ControlExecutionBackend::ReceiveResponse(
       }
     }
   }
-  // OD-221: printed after the lock is released.
+  state->notify_goal_report();
+  // Reported after the lock is released.
   if (owner_closed_skip)
-    std::fprintf(
-        stderr,
-        "manyforge_loss_cancel status=skipped reason=owner_closed\n");
-  if (!send_cancel)
-    return;
+    ReportAutomaticCancel(state->config, key, ErrorReason::cancel_binding_retired);
   // OD-111: a ROS callback never takes a leaf lock. rclcpp holds its
   // goal-request lock while it runs this callback, and a goal send holds the
   // action leaf while it takes that lock, so the exact cancel claimed above
   // is handed to the StopControl lane, which may wait for the leaf. A refused
   // schedule records this goal's late cancel as not issued.
-  QueueAutomaticCancel(state, key, retained_handle, attempt);
+  if (send_cancel)
+    QueueAutomaticCancel(state, key, retained_handle, attempt);
+  if (pending)
+    QueueAutomaticCancel(state, pending->key, pending->handle, pending->attempt);
 }
 void Ros2ControlExecutionBackend::ReceiveFeedback(
     const std::shared_ptr<State> &state, const ControllerGoalId &key,
@@ -1680,6 +2050,7 @@ void Ros2ControlExecutionBackend::ReceiveFeedback(
   if (state->config.motion_trace)
     state->config.motion_trace->Observe(goal.trace_token, goal.observation);
   lock.unlock();
+  state->notify_goal_report();
   // OD-221: the first-feedback line is printed after the facts lock.
   if (first_feedback) {
     const auto written = std::fprintf(
@@ -1714,11 +2085,11 @@ void Ros2ControlExecutionBackend::ReceiveResult(
   goal.observation.terminal_local_receipt_stamp = state->clock.now();
   previous_handle = std::move(goal.handle);
   state->classify(goal);
-  if (goal.observation.phase == ExecutionGoalPhase::kTerminal &&
-      goal.observation.result != ExecutionGoalResult::kEndedUnknown)
+  if (goal.settled_for_cancel())
     goal.cancel_attempt->cancel_admission_open.store(false, std::memory_order_release);
   if (state->config.motion_trace)
     state->config.motion_trace->Observe(goal.trace_token, goal.observation);
+  state->notify_goal_report();
 }
 
 void Ros2ControlExecutionBackend::ReceiveGatedState(
@@ -1786,8 +2157,19 @@ void Ros2ControlExecutionBackend::ReceiveState(
   state->timing.received_samples =
       state->timing.received_samples.value_or(0U) + 1U;
   if (state->config.motion_trace)
-    state->config.motion_trace->Sample(state->config.action_name, sample);
+    state->config.motion_trace->Sample(*state->signal_section, sample);
+  // OD-499 (57) F11: the component state reads only whether the reference
+  // still moves after a cancelled goal (`decelerating`); the host's lane
+  // runs when that changes, not on every sample.
+  const auto moving = [](const std::optional<ExecutionControllerSampleDTO> &row) {
+    return row && std::any_of(row->reference_velocities_rad_s.begin(),
+                              row->reference_velocities_rad_s.end(),
+                              [](const double velocity) { return velocity != 0.0; });
+  };
+  const bool was_moving = moving(state->sample);
   state->sample = std::move(sample);
+  state->notify_change();
+  if (moving(state->sample) != was_moving) core::NotifyComponentChange();
 }
 std::optional<ExecutionGoalObservationDTO>
 Ros2ControlExecutionBackend::ReadGoal(const ControllerGoalId &key) const {

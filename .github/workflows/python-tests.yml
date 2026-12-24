@@ -10,6 +10,8 @@ on:
   pull_request:
     paths:
       - "manyforge_behavior/**"
+      - "manyforge_program_engine/**"
+      - "docs/**"
       - "manyforge_operator/**"
       - "manyforge_example_models/**"
       - "manyforge_composer/**"
@@ -23,10 +25,8 @@ on:
       - "manyforge_deployment/**"
       - "manyforge_component_manager/**"
       - "manyforge_scene/**"
-      - "manyforge_ros/manyforge_ros/diagnostics_bridge.py"
-      - "manyforge_ros/tests/test_diagnostics_bridge.py"
       - "manyforge_medkit_adapter/manyforge_medkit_adapter/**"
-      - "manyforge_medkit_adapter/tests/test_forwarder.py"
+      - "manyforge_medkit_adapter/tests/**"
       - "scripts/lib/**"
       - "tests/**"
       - "pytest.ini"
@@ -35,6 +35,8 @@ on:
     branches: [main, dev]
     paths:
       - "manyforge_behavior/**"
+      - "manyforge_program_engine/**"
+      - "docs/**"
       - "manyforge_operator/**"
       - "manyforge_example_models/**"
       - "manyforge_composer/**"
@@ -48,10 +50,8 @@ on:
       - "manyforge_deployment/**"
       - "manyforge_component_manager/**"
       - "manyforge_scene/**"
-      - "manyforge_ros/manyforge_ros/diagnostics_bridge.py"
-      - "manyforge_ros/tests/test_diagnostics_bridge.py"
       - "manyforge_medkit_adapter/manyforge_medkit_adapter/**"
-      - "manyforge_medkit_adapter/tests/test_forwarder.py"
+      - "manyforge_medkit_adapter/tests/**"
       - "scripts/lib/**"
       - "tests/**"
       - "pytest.ini"
@@ -129,9 +129,11 @@ jobs:
       # Same configuration as setup_expression_binding in scripts/test-all.sh,
       # minus the C++ unit tests: the binding target does not need GTest,
       # which the runner (unlike the development image) does not have.
+      - uses: ./.github/actions/pinned-flatbuffers
       - name: Build the expression binding (manyforge_headless_py)
         run: |
           cmake -S manyforge_headless -B "$HEADLESS_BUILD" -G Ninja \
+            -DMANYFORGE_FLATBUFFERS_ROOT="$GITHUB_WORKSPACE/.flatbuffers-25.12.19" \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
             -DMANYFORGE_CORE_BUILD_SQLITE_OPERATION_JOURNAL=ON \
@@ -187,9 +189,11 @@ jobs:
               -c pytest.ini --rootdir .
               manyforge_operator/tests tests/test_source_identity.py
               tests/test_public_contract_entrypoint_reconciliation.py
-              tests/test_regen.py
+              tests/test_regen.py tests/test_client_contract_compat.py
+              tests/test_systemd_unit_example.py
               tests/test_ros_qualification_helpers.py tests/test_grouped_gtest_runner.py
               tests/test_release_golden_workflow.py tests/test_test_all_script_contract.py
+              tests/test_runtime_client_example.py
     steps:
       - uses: actions/checkout@v4
         with:
@@ -228,10 +232,10 @@ jobs:
           export PYTHONPATH="$HEADLESS_BUILD:$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/manyforge_behavior"
           eval "pytest -p no:cacheprovider -p no:launch_testing -p no:launch_ros \
             --durations=25 -v $PYTEST_SELECTION"
-      - name: Diagnostics and Medkit client tests
+      - name: Medkit client tests
         if: matrix.suite == 'other'
         run: |
           export PYTHONPATH="$GITHUB_WORKSPACE/manyforge_ros:$GITHUB_WORKSPACE/manyforge_medkit_adapter:$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/manyforge_behavior"
-          pytest manyforge_ros/tests/test_diagnostics_bridge.py \
-            manyforge_medkit_adapter/tests/test_forwarder.py \
-            -k 'not statuses_to_msg_builds_diagnostic_array' -v
+          pytest manyforge_medkit_adapter/tests/test_faults.py \
+            manyforge_medkit_adapter/tests/test_manifest_topics.py \
+            manyforge_medkit_adapter/tests/test_gateway.py -v

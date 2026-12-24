@@ -1,8 +1,7 @@
 #pragma once
 
-#include <stdexcept>
-
 #include <manyforge_component_manager/durable_store_set.hpp>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_core/ports/imanager_scene_projection.hpp>
 
 namespace manyforge::deployment {
@@ -11,10 +10,9 @@ class CanonicalEmptyRetainedBundleAdmission;
 
 namespace manyforge::component_manager {
 
-class CanonicalEmptyBootstrapCoordinatorError final
-    : public std::runtime_error {
+class CanonicalEmptyBootstrapCoordinatorError final : public ManagerProblemError {
  public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 /// Bounded canonical-empty bootstrap and recovery coordinator.

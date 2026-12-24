@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 
 import pytest
 
@@ -205,7 +206,19 @@ def test_runtime_profile_closure_drives_graph_identity_preparation():
     assert isinstance(ready, core.GraphIdentityReadyCellGraphCandidate)
     assert ready.graph.runtime_units[0].configuration == {}
 
-    with pytest.raises(core.CellGraphCodecError, match="missing runtime profile"):
+    # A typed problem since OD-518; the producers no longer raise the
+    # per-codec classes (they stay registered), so the refusal is ValueError.
+    revision = str(profile.value.runtime_profile_revision)
+    with pytest.raises(
+        ValueError,
+        match=r"\A"
+        + re.escape(
+            '{"actual":{"kind":"text","value":"driver"},'
+            f'"path":"qualified_runtime_profiles[ros2_control_xarm@{revision}]",'
+            '"problem":"missing"}'
+        )
+        + r"\Z",
+    ):
         core.prepare_cell_graph_identity(intrinsic, [])
 
     stale = _qualified_profile(lifecycle_control="externally_managed")
@@ -220,7 +233,10 @@ def test_runtime_profile_closure_drives_graph_identity_preparation():
     open_configuration = _intrinsic_graph(
         _runtime_graph([("driver", profile)], configuration={"unexpected": True})
     )
-    with pytest.raises(core.CellGraphCodecError, match="configuration"):
+    with pytest.raises(
+        ValueError,
+        match=r'\{"path":"\$\.runtime_units\[0\]\.configuration\.manyforge\.value_schema\.runtime\.empty\.v1\.unexpected","problem":"unknown_member"\}',
+    ):
         core.prepare_cell_graph_identity(open_configuration, [profile])
 
 
@@ -323,7 +339,11 @@ def test_runtime_profile_rejects_deleted_operational_surface():
     )
     mutated = json.dumps(document, sort_keys=True, separators=(",", ":"))
     reference = _profile_reference(mutated)
-    with pytest.raises(core.ClosedSchemaError):
+    # A typed problem since OD-518; the producers no longer raise the
+    # per-codec classes (they stay registered), so the refusal is ValueError.
+    with pytest.raises(
+        ValueError, match=r'\{"path":"manyforge\.runtime_profile\.v1\.restart_policy","problem":"unknown_member"\}'
+    ):
         core.resolve_and_qualify_runtime_profile(
             reference,
             core.ContentAddressedStoreKey("sha256/runtime-profile-python"),

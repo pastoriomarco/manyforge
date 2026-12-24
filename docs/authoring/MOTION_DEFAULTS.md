@@ -2,8 +2,8 @@
 
 A Program sets its speed and path settings once, as **motion defaults**, and
 its motion nodes inherit them. This page covers how nodes inherit them, how to
-override them per node, speeds that change while the Program runs, and what
-copying nodes keeps.
+override them per node, change speeds during a run, and request a blend
+between successive moves.
 
 ## 1. The four motion-default fields
 
@@ -87,3 +87,101 @@ whose kind you change, start with the four fields unset, so they inherit.
   expression (`key.node_outcome.<node>`).
 - References to nodes outside the copy, and all blackboard keys, stay as they
   were.
+
+## 6. Blending between moves
+
+Set `blend_zone_m` on Move to joint target, Move to pose, Follow Cartesian
+path, or Move until signal to request a continuous join when the immediately following move in
+the same branch is eligible and uses the same robot. Set **Look-ahead
+motions** in Program settings under **Execution timing** to a positive
+value (`look_ahead_motions`). A zone is a TCP distance in metres from the
+first move's target, at most half of either move. Inside the zone the robot
+rounds the corner instead of stopping at the target; outside it a linear
+move keeps to its straight line. The corner is a smooth curve that uses at
+most half of each move and never makes the robot move backwards. Two
+moves in a straight line stay a straight line. The speed changes smoothly
+from the first move's speed to the next move's and never exceeds the faster
+of the two; it drops below both only where the curve or the acceleration
+limits require it. Joint acceleration limits and tool speed caps always
+hold, and a jerk limit applies only if the robot defines one. A reversal
+turns around inside the zone instead of reaching the exact point; use zone 0
+to reach it. If a corner cannot be made, the first move stops at its target
+and Runtime and History show the reason. Over the corner the speed and
+acceleration limits, the TCP speed limit included, pass from the first
+move's to the next move's along the same smooth curve as the position: the
+first move's at the start of the corner, the next move's at its end, a mix
+in between. So after a slow move the robot already speeds up inside the
+corner, and may exceed the slow move's limits there; to keep a motion slow
+up to its target, make the zone smaller or use zone 0. Collision and contact
+rules switch at the hand-over: the first move's rules hold until the
+controller accepts the joined path, and the next move's rules hold for the
+whole joined path from then on. A contact window such as "from 0.8 of the
+move" is measured over the next move's own part, from the hand-over to its
+end. If the corner needs a contact the next move does not allow, the join is
+refused before it is sent and the first move ends exactly. A Move until
+signal blends both ways, and its signal rule switches at the hand-over like
+the collision rules: see
+[When a move takes over a moving robot](INTERRUPTS.md#3-node-rules-move-until-signal-and-probe-search).
+Its zone takes effect only when an end without a trip continues to the next
+move (`on_no_signal: success`, the default) and it has no `stop_pose_key`.
+A Probe search never blends, in or out. Another robot's move between the two keeps the branch's
+order, so the first move ends exactly. The property editor notes when a zone can never take effect,
+and Runtime and History name the reason when a zone is not used during a
+run. Leave the zone unset or zero for an exact stop. `blend_radius_m` controls corners
+inside a single Follow Cartesian path. A blend zone is local to the node and
+can come from a value source, such as a blackboard key.
+
+A join requires a controller lane that supports scheduled replacement and
+a feasible, validated path. A first move that publishes its outcome finishes
+exactly so that outcome can be acknowledged before the successor runs.
+Preparation alone does not start the next move.
+
+A Scene change while the next move is prepared does not cancel the blend:
+the runtime collision check follows the latest Scene through the joined
+path. The next move's goal is the one taken when it was prepared. To have it
+checked again, set `blend_recheck_goal` (**Re-check next goal before
+blending**) on the first move: just before the blend is sent, every frame the
+next move's goal uses (target, offset, goal frame) is resolved again against
+the latest Scene and robot states. If any moved, the blend is not made, the
+first move stops exactly at its target and the next move is planned again
+from there; Runtime and History show "The next motion's goal moved before it
+was sent". The setting applies only with a blend zone above 0.
+When the controller accepts the scheduled replacement, the first move
+completes successfully and the successor takes ownership of the joined path.
+If the join is unavailable, misses its send window, or is refused by the
+controller, the first move follows its exact path to the endpoint and the
+next move starts normally from standstill. Check Runtime and History for the
+reported outcome. A missing controller answer is not a rejection.
+
+A competing motion can be admitted while the controller is answering a
+scheduled replacement. Its priority is compared once that answer settles.
+The successor's priority applies if the replacement was accepted, and the
+first move's priority applies if the controller refused it. Admission of
+the competing motion alone does not establish which move wins. The motion
+node's `preempted_result` controls whether preemption or a priority refusal
+is treated as success or failure.
+
+A motion refused for its lower priority changes nothing: the running move
+continues and still blends into its next move. An accepted one takes over the
+running move, and that move's blend is withdrawn.
+
+A take-over joins the new motion while the robot is still moving. When no
+join within the limits exists, for example into a motion that reverses the
+robot's direction at speed, the running move is stopped with its configured
+Stop. If that Stop completes as `spring_back_hold`, the new motion then starts
+from rest. After any other mode, a fallback mode included, the new motion
+fails. To let a motion of higher priority take over in every direction, use
+`spring_back_hold` with a deceleration time the robot can keep at that speed.
+
+Apply checks the configured lane and Stop settings even before the
+controller connects. It cannot confirm live controller readiness.
+See [Stop settings for blending](../operations/STOP_PROFILES.md#stop-settings-for-blending).
+
+## 7. Automatic motion retries
+
+The default retry count is three. Set `automatic_retries` from 0 to 10
+and `automatic_retry_delay_s` from 0 to 60 seconds (default 1). Zero
+retries disables automatic retries. Eligible planning failures with no
+motion and eligible collision Stops share the same count. See
+[Automatic retry after a collision Stop](../operations/STOP_PROFILES.md#automatic-retry-after-a-collision-stop)
+for the relative-move restrictions and the conditions for another attempt.

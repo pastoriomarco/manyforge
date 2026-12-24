@@ -1,3 +1,5 @@
+#include <pthread.h>
+
 #include <algorithm>
 #include <cmath>
 #include <exception>
@@ -6,31 +8,66 @@
 #include <manyforge_core/collision/collision_resource_manager.hpp>
 #include <manyforge_core/execution_collision_support.hpp>
 #include <manyforge_core/runtime_collision_lookahead_session.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 #include <utility>
-#include <pthread.h>
 
 namespace manyforge::core {
 namespace {
 thread_local const RuntimeCollisionLookaheadSession* current_lookahead_worker = nullptr;
 
-const char* runtime_snapshot_prepare_status_name(
+using PrepareStatusMember =
+    decltype(link::ErrorDetailsExecutionAbortLookaheadT::prepare_status)::value_type;
+
+PrepareStatusMember runtime_snapshot_prepare_status_member(
     RuntimeCollisionQueryPrepareStatus status) noexcept {
   switch (status) {
     case RuntimeCollisionQueryPrepareStatus::kReady:
-      return "ready";
+      return PrepareStatusMember::ready;
     case RuntimeCollisionQueryPrepareStatus::kUnsupported:
-      return "unsupported";
+      return PrepareStatusMember::unsupported;
     case RuntimeCollisionQueryPrepareStatus::kJointCountExceeded:
-      return "joint_count_exceeded";
+      return PrepareStatusMember::joint_count_exceeded;
     case RuntimeCollisionQueryPrepareStatus::kInvalidJointOrder:
-      return "invalid_joint_order";
+      return PrepareStatusMember::invalid_joint_order;
     case RuntimeCollisionQueryPrepareStatus::kEngineBusy:
-      return "engine_busy";
+      return PrepareStatusMember::engine_busy;
     case RuntimeCollisionQueryPrepareStatus::kEngineError:
-      return "engine_error";
+      return PrepareStatusMember::engine_error;
   }
-  return "unknown";
+  return PrepareStatusMember::engine_error;
+}
+
+/// The reason of a look-ahead cancelled through its token (the session's
+/// own cancel reasons, and the worker pool's wall timeout).
+std::optional<ErrorReason> lookahead_cancel_reason(std::string_view token) noexcept {
+  static constexpr ErrorReason kTokens[] = {
+      ErrorReason::lookahead_rearmed, ErrorReason::lookahead_disarmed,
+      ErrorReason::lookahead_clear_permit_revoked, ErrorReason::collision_validation_wall_timeout};
+  for (const auto reason : kTokens) {
+    if (token == link::EnumNameErrorReason(reason)) {
+      return reason;
+    }
+  }
+  return std::nullopt;
+}
+
+/// `runtime_lookahead_<status>` of an engine status that is not ok.
+ErrorReason lookahead_engine_status_reason(CollisionEngineStatusMember status) noexcept {
+  switch (status) {
+    case CollisionEngineStatusMember::timeout:
+      return ErrorReason::runtime_lookahead_query_timeout;
+    case CollisionEngineStatusMember::unsupported_geometry:
+      return ErrorReason::runtime_lookahead_unsupported_geometry;
+    case CollisionEngineStatusMember::diagnostic_incomplete:
+      return ErrorReason::runtime_lookahead_diagnostic_incomplete;
+    case CollisionEngineStatusMember::cancelled:
+      return ErrorReason::runtime_lookahead_cancelled;
+    case CollisionEngineStatusMember::engine_error:
+    case CollisionEngineStatusMember::ok:
+      break;
+  }
+  return ErrorReason::runtime_lookahead_engine_error;
 }
 
 std::int64_t seconds_to_ns(double seconds) {
@@ -84,25 +121,6 @@ const char* runtime_collision_lookahead_termination_name(
   return "invalid_input";
 }
 
-const char* runtime_collision_lookahead_error_message(std::string_view reason) noexcept {
-  if (reason == "runtime_lookahead_deadline_exceeded") {
-    return "Runtime trajectory lookahead missed its cycle deadline";
-  }
-  if (reason == "runtime_lookahead_query_timeout") {
-    return "Runtime trajectory lookahead collision query exceeded its time budget";
-  }
-  if (reason == "runtime_lookahead_engine_error") {
-    return "Runtime trajectory lookahead collision engine failed";
-  }
-  if (reason == "runtime_lookahead_unsupported_geometry") {
-    return "Runtime trajectory lookahead encountered unsupported collision geometry";
-  }
-  if (reason == "runtime_lookahead_diagnostic_incomplete") {
-    return "Runtime trajectory lookahead collision evidence was incomplete";
-  }
-  return "Runtime trajectory lookahead could not certify the bounded future";
-}
-
 namespace {
 
 void reset_lookahead_selection(RuntimeCollisionLookaheadSelection& out,
@@ -118,12 +136,12 @@ void reset_lookahead_selection(RuntimeCollisionLookaheadSelection& out,
   out.reaches_trajectory_end = false;
   out.cursor_time_ns = cursor_time_ns;
   out.covered_until_time_ns = cursor_time_ns;
-  out.error_reason.clear();
+  out.error_reason.reset();
 }
 
 bool build_lookahead_waypoint_time_index(
     const TrajectoryDTO& trajectory, std::vector<std::int64_t>& waypoint_times,
-    std::string& error_reason, IClock* clock = nullptr,
+    std::optional<ErrorReason>& error_reason, IClock* clock = nullptr,
     std::optional<TimePoint> absolute_deadline = std::nullopt) {
   waypoint_times.clear();
   waypoint_times.reserve(trajectory.waypoints.size());
@@ -131,7 +149,7 @@ bool build_lookahead_waypoint_time_index(
   for (std::size_t index = 0; index < trajectory.waypoints.size(); ++index) {
     if (clock != nullptr && absolute_deadline && (index & 63u) == 0u &&
         clock->now() >= *absolute_deadline) {
-      error_reason = "runtime_lookahead_deadline_exceeded";
+      error_reason = ErrorReason::runtime_lookahead_deadline_exceeded;
       return false;
     }
     const auto& waypoint = trajectory.waypoints[index];
@@ -140,7 +158,7 @@ bool build_lookahead_waypoint_time_index(
         waypoint.positions_rad.size() != trajectory.joint_names.size() ||
         !std::all_of(waypoint.positions_rad.begin(), waypoint.positions_rad.end(),
                      [](double value) { return std::isfinite(value); })) {
-      error_reason = "lookahead_trajectory_malformed";
+      error_reason = ErrorReason::lookahead_trajectory_malformed;
       return false;
     }
     waypoint_times.push_back(time_ns);
@@ -211,18 +229,20 @@ void select_runtime_collision_lookahead_samples_from_index(
     const TrajectoryDTO& trajectory, const std::vector<std::int64_t>& waypoint_times,
     std::int64_t cursor_time_ns, std::int64_t horizon_ns, std::size_t max_samples,
     RuntimeCollisionLookaheadSelection& out, std::vector<std::int64_t>& required_times,
-    std::vector<std::int64_t>& target_times, TrajectorySampleResult& sample_scratch) {
+    std::vector<std::int64_t>& target_times, TrajectorySampleResult& sample_scratch,
+    const std::size_t window_origin_index) {
   reset_lookahead_selection(out, cursor_time_ns);
   if (trajectory.joint_names.empty() || trajectory.waypoints.empty() ||
       waypoint_times.size() != trajectory.waypoints.size() || cursor_time_ns < 0 ||
-      horizon_ns <= 0 || max_samples < 2 || max_samples > 4096) {
-    out.error_reason = "lookahead_selection_invalid_arguments";
+      horizon_ns <= 0 || max_samples < 2 || max_samples > 4096 ||
+      window_origin_index >= trajectory.waypoints.size()) {
+    out.error_reason = ErrorReason::lookahead_selection_invalid_arguments;
     return;
   }
 
   const auto trajectory_end_ns = waypoint_times.back();
   if (cursor_time_ns < waypoint_times.front()) {
-    out.error_reason = "lookahead_cursor_precedes_trajectory_anchor";
+    out.error_reason = ErrorReason::lookahead_cursor_precedes_trajectory_anchor;
     return;
   }
   if (cursor_time_ns >= trajectory_end_ns) {
@@ -236,8 +256,14 @@ void select_runtime_collision_lookahead_samples_from_index(
           ? std::numeric_limits<std::int64_t>::max()
           : cursor_time_ns + horizon_ns;
   const auto window_end_ns = std::min(requested_end_ns, trajectory_end_ns);
-  const auto fraction_denominator =
-      static_cast<double>(std::max<std::size_t>(trajectory.waypoints.size() - 1, 1));
+  // A joined path's end windows run over the successor's own part, from its
+  // hand-over knot (OD-658); a sample before it is at the window's start.
+  const auto origin = static_cast<double>(window_origin_index);
+  const auto fraction_denominator = static_cast<double>(
+      std::max<std::size_t>(trajectory.waypoints.size() - 1 - window_origin_index, 1));
+  const auto window_fraction = [&](const double index) {
+    return std::max(0.0, index - origin) / fraction_denominator;
+  };
   const auto first_source = static_cast<std::size_t>(
       std::upper_bound(waypoint_times.begin(), waypoint_times.end(), cursor_time_ns) -
       waypoint_times.begin());
@@ -278,7 +304,7 @@ void select_runtime_collision_lookahead_samples_from_index(
       !std::is_sorted(out.sample_times_ns.begin(), out.sample_times_ns.end()) ||
       std::adjacent_find(out.sample_times_ns.begin(), out.sample_times_ns.end()) !=
           out.sample_times_ns.end()) {
-    out.error_reason = "lookahead_sample_times_invalid";
+    out.error_reason = ErrorReason::lookahead_sample_times_invalid;
     return;
   }
 
@@ -296,12 +322,12 @@ void select_runtime_collision_lookahead_samples_from_index(
     if (upper_index < waypoint_times.size() && waypoint_times[upper_index] == sample_time_ns) {
       out.trajectory.waypoints.push_back(trajectory.waypoints[upper_index]);
       out.source_waypoint_indices.push_back(static_cast<std::int64_t>(upper_index));
-      out.original_trajectory_sample_fractions.push_back(static_cast<double>(upper_index) /
-                                                         fraction_denominator);
+      out.original_trajectory_sample_fractions.push_back(
+          window_fraction(static_cast<double>(upper_index)));
       continue;
     }
     if (upper_index == 0 || upper_index >= waypoint_times.size()) {
-      out.error_reason = "lookahead_sample_outside_trajectory";
+      out.error_reason = ErrorReason::lookahead_sample_outside_trajectory;
       out.termination = RuntimeCollisionLookaheadTermination::kInvalidInput;
       return;
     }
@@ -311,7 +337,7 @@ void select_runtime_collision_lookahead_samples_from_index(
     if (!sampled.ok() ||
         !std::all_of(sample_scratch.positions_rad.begin(), sample_scratch.positions_rad.end(),
                      [](double value) { return std::isfinite(value); })) {
-      out.error_reason = "lookahead_trajectory_sample_failed";
+      out.error_reason = ErrorReason::lookahead_trajectory_sample_failed;
       out.termination = RuntimeCollisionLookaheadTermination::kInvalidInput;
       return;
     }
@@ -326,8 +352,8 @@ void select_runtime_collision_lookahead_samples_from_index(
     const auto segment_ns = waypoint_times[upper_index] - waypoint_times[lower_index];
     const auto alpha = static_cast<double>(sample_time_ns - waypoint_times[lower_index]) /
                        static_cast<double>(segment_ns);
-    out.original_trajectory_sample_fractions.push_back((static_cast<double>(lower_index) + alpha) /
-                                                       fraction_denominator);
+    out.original_trajectory_sample_fractions.push_back(
+        window_fraction(static_cast<double>(lower_index) + alpha));
   }
   out.covered_until_time_ns = window_end_ns;
   out.reaches_trajectory_end = window_end_ns == trajectory_end_ns;
@@ -341,11 +367,12 @@ void select_runtime_collision_lookahead_samples_from_index(
 void select_runtime_collision_lookahead_samples(const TrajectoryDTO& trajectory,
                                                 std::int64_t cursor_time_ns,
                                                 std::int64_t horizon_ns, std::size_t max_samples,
-                                                RuntimeCollisionLookaheadSelection& out) {
+                                                RuntimeCollisionLookaheadSelection& out,
+                                                const std::size_t window_origin_index) {
   reset_lookahead_selection(out, cursor_time_ns);
   if (trajectory.joint_names.empty() || trajectory.waypoints.empty() || cursor_time_ns < 0 ||
       horizon_ns <= 0 || max_samples < 2 || max_samples > 4096) {
-    out.error_reason = "lookahead_selection_invalid_arguments";
+    out.error_reason = ErrorReason::lookahead_selection_invalid_arguments;
     return;
   }
   std::vector<std::int64_t> waypoint_times;
@@ -357,15 +384,15 @@ void select_runtime_collision_lookahead_samples(const TrajectoryDTO& trajectory,
   TrajectorySampleResult sample_scratch;
   select_runtime_collision_lookahead_samples_from_index(
       trajectory, waypoint_times, cursor_time_ns, horizon_ns, max_samples, out, required_times,
-      target_times, sample_scratch);
+      target_times, sample_scratch, window_origin_index);
 }
 
 RuntimeCollisionLookaheadSelection select_runtime_collision_lookahead_samples(
     const TrajectoryDTO& trajectory, std::int64_t cursor_time_ns, std::int64_t horizon_ns,
-    std::size_t max_samples) {
+    std::size_t max_samples, const std::size_t window_origin_index) {
   RuntimeCollisionLookaheadSelection out;
   select_runtime_collision_lookahead_samples(trajectory, cursor_time_ns, horizon_ns, max_samples,
-                                             out);
+                                             out, window_origin_index);
   return out;
 }
 
@@ -396,12 +423,12 @@ RuntimeCollisionLookaheadSession::RuntimeCollisionLookaheadSession(
       config_.max_samples > 4096 || config_.workers < 1 || config_.workers > 64 ||
       config_.query_budget_ns <= 0 || config_.cycle_budget_ns < config_.query_budget_ns ||
       !callback_ || !authority_callback_) {
-    throw std::invalid_argument("runtime collision lookahead config invalid");
+    throw ProblemError("config", ProblemKind::invalid_value);
   }
   const auto capacity = CollisionResourceManager::inspect_validation_worker_capacity(engines_);
   if (capacity.mismatch_reason ||
       capacity.effective_contexts != static_cast<std::size_t>(config_.workers)) {
-    throw std::invalid_argument("runtime lookahead workers are not backed by independent contexts");
+    throw ProblemError("workers", ProblemKind::mismatch);
   }
   status_.requested_cycle_budget_ns = config_.cycle_budget_ns;
   status_.requested_query_budget_ns = config_.query_budget_ns;
@@ -432,10 +459,6 @@ RuntimeCollisionLookaheadSession::~RuntimeCollisionLookaheadSession() {
   }
 }
 
-bool RuntimeCollisionLookaheadSession::is_worker_thread() const noexcept {
-  return current_lookahead_worker == this;
-}
-
 bool RuntimeCollisionLookaheadSession::in_any_worker_thread() noexcept {
   return current_lookahead_worker != nullptr;
 }
@@ -452,10 +475,13 @@ void RuntimeCollisionLookaheadSession::detach() {
 RuntimeCollisionLookaheadSession::PreparedArm RuntimeCollisionLookaheadSession::prepare_arm(
     std::uint64_t execution_id, std::uint64_t execution_generation,
     std::shared_ptr<const TrajectoryDTO> trajectory,
-    std::vector<BoundCellModelStateSource> live_sources) {
+    std::vector<BoundCellModelStateSource> live_sources, const std::size_t window_origin_index) {
   if (execution_id == 0 || !trajectory || trajectory->waypoints.empty()) {
-    throw std::invalid_argument("runtime collision lookahead arm invalid");
+    throw ProblemError(execution_id == 0 ? "execution_id" : "trajectory",
+                       execution_id == 0 ? ProblemKind::invalid_value : ProblemKind::empty);
   }
+  if (window_origin_index >= trajectory->waypoints.size())
+    throw ProblemError("window_origin_index", ProblemKind::invalid_value);
   return PreparedArm{
       execution_id,
       execution_generation,
@@ -465,7 +491,8 @@ RuntimeCollisionLookaheadSession::PreparedArm RuntimeCollisionLookaheadSession::
       live_sources.empty()
           ? nullptr
           : std::make_shared<const std::vector<BoundCellModelStateSource>>(
-                std::move(live_sources))};
+                std::move(live_sources)),
+      window_origin_index};
 }
 
 void RuntimeCollisionLookaheadSession::arm(
@@ -473,11 +500,14 @@ void RuntimeCollisionLookaheadSession::arm(
     std::shared_ptr<const TrajectoryDTO> trajectory,
     std::vector<BoundCellModelStateSource> live_sources) {
   if (closing_.load(std::memory_order_acquire))
-    throw std::logic_error("runtime collision lookahead is detached");
+    throw TypedError(MakeError(ErrorCode::kInvariantViolation,
+                               ErrorReason::runtime_collision_lookahead_detached));
   if (execution_generation == 0)
-    throw std::invalid_argument("runtime collision lookahead arm invalid");
-  publish_prepared_arm(prepare_arm(execution_id, execution_generation, std::move(trajectory),
-                                   std::move(live_sources)));
+    throw ProblemError("execution_generation", ProblemKind::invalid_value);
+  auto prepared = prepare_arm(execution_id, execution_generation, std::move(trajectory),
+                              std::move(live_sources));
+  prepared.hand_over = false;
+  publish_prepared_arm(std::move(prepared));
 }
 
 void RuntimeCollisionLookaheadSession::publish_prepared_arm(PreparedArm prepared) noexcept {
@@ -496,7 +526,9 @@ void RuntimeCollisionLookaheadSession::publish_prepared_arm(PreparedArm prepared
                   prepared.execution_generation,
                   next_arm_generation_++,
                   std::move(prepared.trajectory),
-                  std::move(prepared.live_sources)};
+                  std::move(prepared.live_sources),
+                  prepared.window_origin_index,
+                  prepared.hand_over};
   pending_job_.reset();
   indexed_arm_generation_ = 0;
   // A stop/reset revocation can invalidate the permit generation without
@@ -579,6 +611,14 @@ void RuntimeCollisionLookaheadSession::request(
       pending.cursor.execution_generation == arm_.execution_generation) {
     return;
   }
+  // A motion joined at a blend has no cursor until its first report: the
+  // cursor is still its predecessor's and says nothing about it. A cycle
+  // would be refused, and that refusal would close the lookahead for the rest
+  // of the motion, or stop the robot when the first report arrives before the
+  // refusal claims the hazard. The immediate monitor covers these cycles.
+  if (arm_.hand_over && pending.cursor.execution_generation < arm_.execution_generation) {
+    return;
+  }
   pending.permit_generation = permit_generation;
   pending_job_.emplace(std::move(pending));
   {
@@ -630,6 +670,7 @@ void RuntimeCollisionLookaheadSession::worker_loop(std::stop_token stop_token) {
       if (admitted) {
         job.arm.trajectory = arm_.trajectory;
         job.arm.live_sources = arm_.live_sources;
+        job.arm.window_origin_index = arm_.window_origin_index;
         job.cancel = std::move(cancel);
         active_cancel_.store(job.cancel, std::memory_order_release);
         job_active_ = true;
@@ -673,7 +714,7 @@ void RuntimeCollisionLookaheadSession::worker_loop(std::stop_token stop_token) {
       result.cycle_deadline_exceeded = true;
       if (!requires_authority()) {
         result.status = RuntimeCollisionLookaheadResultStatus::kInconclusive;
-        result.reason = "runtime_lookahead_deadline_exceeded";
+        result.reason = ErrorReason::runtime_lookahead_deadline_exceeded;
       }
     };
     const auto current_arm = [&]() {
@@ -813,94 +854,85 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
     output.cycle_duration_ns = std::max<std::int64_t>(0, clock_->now() - job.requested_at_ns);
     return output;
   };
+  result.details.lookahead = std::make_unique<link::ErrorDetailsExecutionAbortLookaheadT>();
+  auto& inputs = *result.details.lookahead;
   const auto deadline_exceeded = [&]() {
     const auto checked_at_ns = clock_->now();
-    result.checked_input_details["lookahead_deadline_checked_at_ns"] =
-        std::to_string(checked_at_ns);
+    inputs.deadline_checked_at_ns = checked_at_ns;
     return checked_at_ns >= absolute_deadline_ns;
   };
 
   if (deadline_exceeded()) {
-    result.reason = "runtime_lookahead_deadline_exceeded";
+    result.reason = ErrorReason::runtime_lookahead_deadline_exceeded;
     return finish(std::move(result));
   }
 
   const auto& cursor = job.cursor;
-  result.checked_input_details["lookahead_cursor_valid"] = cursor.valid ? "true" : "false";
-  result.checked_input_details["lookahead_cursor_execution_generation"] =
-      std::to_string(cursor.execution_generation);
-  result.checked_input_details["lookahead_cursor_time_ns"] =
-      std::to_string(cursor.trajectory_time_ns);
+  inputs.cursor_valid = cursor.valid;
+  inputs.cursor_execution_generation = cursor.execution_generation;
+  inputs.cursor_time_ns = cursor.trajectory_time_ns;
   if (!cursor.valid || cursor.execution_generation != job.arm.execution_generation) {
-    result.reason = !cursor.valid ? "progress_cursor_invalid" : "progress_generation_mismatch";
+    result.reason = !cursor.valid ? ErrorReason::progress_cursor_invalid
+                                  : ErrorReason::progress_generation_mismatch;
     return finish(std::move(result));
   }
   const auto now_ns = clock_->now();
-  result.checked_input_details["lookahead_cursor_freshness_checked_at_ns"] = std::to_string(now_ns);
-  result.checked_input_details["lookahead_cursor_received_timestamp_ns"] =
-      std::to_string(cursor.received_timestamp_ns);
-  result.checked_input_details["lookahead_cursor_freshness_budget_ns"] =
-      std::to_string(cursor.freshness_budget_ns);
+  inputs.cursor_freshness_checked_at_ns = now_ns;
+  inputs.cursor_received_timestamp_ns = cursor.received_timestamp_ns;
+  inputs.cursor_freshness_budget_ns = cursor.freshness_budget_ns;
   if (cursor.freshness_budget_ns > 0 &&
       (cursor.received_timestamp_ns < 0 || cursor.received_timestamp_ns > now_ns ||
        now_ns - cursor.received_timestamp_ns > cursor.freshness_budget_ns)) {
-    result.reason = "progress_cursor_stale";
+    result.reason = ErrorReason::progress_cursor_stale;
     return finish(std::move(result));
   }
   result.cursor_time_ns = cursor.trajectory_time_ns;
 
-  result.checked_input_details["lookahead_bundle_present"] = job.bundle ? "true" : "false";
+  inputs.bundle_present = job.bundle != nullptr;
   if (job.bundle) {
-    result.checked_input_details["lookahead_world_present"] = job.bundle->world ? "true" : "false";
-    result.checked_input_details["lookahead_policy_present"] = job.bundle->policy ? "true" : "false";
-    result.checked_input_details["lookahead_policy_index_present"] =
-        job.bundle->policy_index ? "true" : "false";
-    result.checked_input_details["lookahead_lookup_order_valid"] =
-        job.bundle->lookup_order_valid ? "true" : "false";
+    inputs.world_present = job.bundle->world != nullptr;
+    inputs.policy_present = job.bundle->policy != nullptr;
+    inputs.policy_index_present = job.bundle->policy_index != nullptr;
+    inputs.lookup_order_valid = job.bundle->lookup_order_valid;
     if (job.bundle->world) {
-      result.checked_input_details["collision_world_revision_id"] =
-          std::to_string(job.bundle->world->revision.revision_id);
-      result.checked_input_details["collision_world_content_hash"] =
-          job.bundle->world->revision.content_hash;
+      inputs.collision_world_revision_id = job.bundle->world->revision.revision_id;
+      inputs.collision_world_content_hash = job.bundle->world->revision.content_hash;
     }
   }
   if (!job.bundle || !job.bundle->world || !job.bundle->policy || !job.bundle->policy_index ||
       !job.bundle->lookup_order_valid) {
-    result.reason = "runtime_lookahead_bundle_invalid";
+    result.reason = ErrorReason::runtime_lookahead_bundle_invalid;
     return finish(std::move(result));
   }
   result.projection_revision = job.bundle->projection_revision;
   const auto policy_bundle =
       job.contact_state.binding_owner ? job.contact_state.binding_owner : job.bundle;
-  result.checked_input_details["lookahead_policy_binding_present"] =
-      policy_bundle ? "true" : "false";
+  inputs.policy_binding_present = policy_bundle != nullptr;
   if (policy_bundle) {
-    result.checked_input_details["lookahead_bound_policy_present"] =
-        policy_bundle->policy ? "true" : "false";
-    result.checked_input_details["lookahead_bound_policy_index_present"] =
-        policy_bundle->policy_index ? "true" : "false";
+    inputs.bound_policy_present = policy_bundle->policy != nullptr;
+    inputs.bound_policy_index_present = policy_bundle->policy_index != nullptr;
   }
   if (!policy_bundle || !policy_bundle->policy || !policy_bundle->policy_index) {
-    result.reason = "runtime_lookahead_policy_binding_unavailable";
+    result.reason = ErrorReason::runtime_lookahead_policy_binding_unavailable;
     return finish(std::move(result));
   }
   result.collision_world_revision = job.bundle->world->revision;
 
   if (indexed_arm_generation_ != job.arm.arm_generation) {
-    std::string index_error;
+    std::optional<ErrorReason> index_error;
     if (!build_lookahead_waypoint_time_index(*job.arm.trajectory, waypoint_times_scratch_,
                                              index_error, clock_, absolute_deadline_ns)) {
-      result.reason = std::move(index_error);
+      result.reason = index_error;
       return finish(std::move(result));
     }
     indexed_arm_generation_ = job.arm.arm_generation;
   }
-  result.checked_input_details["lookahead_selection_horizon_ns"] = std::to_string(config_.horizon_ns);
-  result.checked_input_details["lookahead_selection_max_samples"] = std::to_string(config_.max_samples);
+  inputs.selection_horizon_ns = config_.horizon_ns;
+  inputs.selection_max_samples = config_.max_samples;
   select_runtime_collision_lookahead_samples_from_index(
       *job.arm.trajectory, waypoint_times_scratch_, cursor.trajectory_time_ns, config_.horizon_ns,
       config_.max_samples, selection_scratch_, required_times_scratch_, target_times_scratch_,
-      sample_scratch_);
+      sample_scratch_, job.arm.window_origin_index);
   auto& selection = selection_scratch_;
   result.selection_computed =
       selection.termination != RuntimeCollisionLookaheadTermination::kInvalidInput;
@@ -916,7 +948,7 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
   }
   if (selection.termination == RuntimeCollisionLookaheadTermination::kNoFutureSamples) {
     result.status = RuntimeCollisionLookaheadResultStatus::kNoFutureSamples;
-    result.reason = "no_future_samples";
+    result.reason = ErrorReason::no_future_samples;
     return finish(std::move(result));
   }
   // The other components of the cell, where they are now, in every sample.
@@ -925,11 +957,10 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
   if (job.arm.live_sources) {
     if (const auto unavailable = overlay_cell_model_state(*job.arm.live_sources, clock_->now(),
                                                           selection.trajectory)) {
-      result.reason = std::string(unavailable.verdict == PeerStateVerdict::kStale
-                                      ? kComponentStreamStaleCode
-                                      : kComponentStreamAbsentCode);
-      result.checked_input_details["peer_component_id"] =
-          unavailable.source->component_id.value();
+      result.reason = unavailable.verdict == PeerStateVerdict::kStale
+                          ? ErrorReason::component_stream_stale
+                          : ErrorReason::component_stream_absent;
+      result.details.peer_component_id = unavailable.source->component_id.value();
       return finish(std::move(result));
     }
   }
@@ -940,19 +971,18 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
   // racing to rebuild it. Generic engines may leave the hook unsupported and
   // continue through their existing check() path.
   if (engines_.empty() || !engines_.front()) {
-    result.reason = "runtime_lookahead_engine_unavailable";
+    result.reason = ErrorReason::runtime_lookahead_engine_unavailable;
     return finish(std::move(result));
   }
   const auto prepare_status = engines_.front()->prepare_runtime_snapshot(*job.bundle->world);
   if (prepare_status != RuntimeCollisionQueryPrepareStatus::kReady &&
       prepare_status != RuntimeCollisionQueryPrepareStatus::kUnsupported) {
-    result.reason = "runtime_lookahead_snapshot_prepare_failed";
-    result.failure_details["runtime_lookahead_prepare_status"] =
-        runtime_snapshot_prepare_status_name(prepare_status);
+    result.reason = ErrorReason::runtime_lookahead_snapshot_prepare_failed;
+    inputs.prepare_status = runtime_snapshot_prepare_status_member(prepare_status);
     return finish(std::move(result));
   }
   if (deadline_exceeded()) {
-    result.reason = "runtime_lookahead_deadline_exceeded";
+    result.reason = ErrorReason::runtime_lookahead_deadline_exceeded;
     return finish(std::move(result));
   }
 
@@ -981,8 +1011,9 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
                     return rule.contact() != nullptr &&
                            rule.contact()->max_compression_step_m.has_value();
                   })) {
-    const auto denominator = static_cast<double>(
-        std::max<std::size_t>(job.arm.trajectory->waypoints.size(), 2U) - 1U);
+    // The fractions' own scale: waypoints from the window origin on.
+    const auto denominator = static_cast<double>(std::max<std::size_t>(
+        job.arm.trajectory->waypoints.size() - 1U - job.arm.window_origin_index, 1U));
     const auto& fractions = selection.original_trajectory_sample_fractions;
     std::vector<double> steps(fractions.size(), 0.0);
     for (std::size_t index = 1; index < fractions.size(); ++index) {
@@ -995,7 +1026,7 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
   if (const auto tracked_count = tracked_contact_rule_count(*policy_bundle->policy);
       tracked_count > 0U) {
     if (!job.contact_state.valid || job.contact_state.count != tracked_count) {
-      result.reason = "runtime_contact_state_unavailable";
+      result.reason = ErrorReason::runtime_contact_state_unavailable;
       return finish(std::move(result));
     }
     SupportContactEvaluationStateMap support_state;
@@ -1003,7 +1034,7 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
     for (std::size_t index = 0; index < job.contact_state.count; ++index) {
       const auto& entry = job.contact_state.entries[index];
       if (entry.pair == nullptr) {
-        result.reason = "runtime_contact_state_identity_invalid";
+        result.reason = ErrorReason::runtime_contact_state_identity_invalid;
         return finish(std::move(result));
       }
       auto support = entry.support_state;
@@ -1031,7 +1062,7 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
   }
 
   if (deadline_exceeded()) {
-    result.reason = "runtime_lookahead_deadline_exceeded";
+    result.reason = ErrorReason::runtime_lookahead_deadline_exceeded;
     return finish(std::move(result));
   }
 
@@ -1043,9 +1074,11 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
   result.first_failing_waypoint = decision.decision.first_failing_waypoint;
   result.first_failing_time_ns = decision.decision.first_failing_time_ns;
   result.first_failing_pair = first_failure_pair(decision);
+  result.occupancy_map_revision = decision.decision.occupancy_map_revision;
   if (decision.cancelled || !decision.decision.accepted ||
       decision.decision.action == CollisionDecisionAction::kInconclusive) {
-    append_collision_failure_diagnostics(result.failure_details, decision);
+    append_collision_failure_diagnostics(result.details, decision);
+    result.cause = decision.cause;
     std::size_t entering_contact_pair_count = 0;
     for (std::size_t index = 0; index < job.contact_state.count; ++index) {
       const auto state = job.contact_state.entries[index].support_state;
@@ -1054,16 +1087,14 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
         ++entering_contact_pair_count;
       }
     }
-    if (auto violation = contact_rule_violation_details(
-            decision, *policy_bundle->policy, "preempt_trajectory", entering_contact_pair_count)) {
-      violation->emplace("surface", "observed_runtime_lookahead");
-      for (auto& [key, value] : *violation) {
-        result.failure_details[key] = std::move(value);
-      }
+    if (append_contact_rule_violation(result.details, decision, *policy_bundle->policy,
+                                      ContactRuleResponse::preempt_trajectory,
+                                      entering_contact_pair_count)) {
+      result.details.contact_rule->surface = CollisionSurfaceMember::observed_runtime_lookahead;
     }
   }
   if (deadline_exceeded()) {
-    result.reason = "runtime_lookahead_deadline_exceeded";
+    result.reason = ErrorReason::runtime_lookahead_deadline_exceeded;
     return finish(std::move(result));
   }
   if (result.first_failing_waypoint) {
@@ -1083,22 +1114,21 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
   }
   if (decision.cancelled || decision.decision.action == CollisionDecisionAction::kInconclusive) {
     if (telemetry.fallback_reason == "validation_wall_timeout") {
-      result.reason = "runtime_lookahead_deadline_exceeded";
+      result.reason = ErrorReason::runtime_lookahead_deadline_exceeded;
     } else if (decision.cancellation_reason.has_value()) {
-      result.reason = *decision.cancellation_reason;
-    } else if (const auto status = result.failure_details.find("collision_result_engine_status");
-               status != result.failure_details.end() && status->second == "timeout") {
-      result.reason = "runtime_lookahead_query_timeout";
-    } else if (status != result.failure_details.end() && status->second != "ok") {
-      result.reason = "runtime_lookahead_" + status->second;
+      result.reason = lookahead_cancel_reason(*decision.cancellation_reason);
+    } else if (const auto* failure = result.details.collision_result.get();
+               failure != nullptr && failure->engine_status.has_value() &&
+               *failure->engine_status != CollisionEngineStatusMember::ok) {
+      result.reason = lookahead_engine_status_reason(*failure->engine_status);
     } else {
-      result.reason = "runtime_lookahead_inconclusive";
+      result.reason = ErrorReason::runtime_lookahead_inconclusive;
     }
     return finish(std::move(result));
   }
   if (!decision.decision.accepted) {
     result.status = RuntimeCollisionLookaheadResultStatus::kCollision;
-    result.reason = "runtime_lookahead_collision";
+    result.reason = ErrorReason::runtime_lookahead_collision;
     return finish(std::move(result));
   }
 
@@ -1106,28 +1136,25 @@ RuntimeCollisionLookaheadResult RuntimeCollisionLookaheadSession::run_job(const 
   try {
     latest = publisher_->published_runtime_collision_query_bundle();
   } catch (...) {
-    result.reason = "runtime_lookahead_revision_probe_failed";
+    result.reason = ErrorReason::runtime_lookahead_revision_probe_failed;
     return finish(std::move(result));
   }
   if (deadline_exceeded()) {
-    result.reason = "runtime_lookahead_deadline_exceeded";
+    result.reason = ErrorReason::runtime_lookahead_deadline_exceeded;
     return finish(std::move(result));
   }
-  // A different handle is a newer publication; its world may have moved. A job
-  // on a move's admitted operation-local policy keeps that policy whatever the
-  // published one, so only a newer world supersedes it.
+  // Compare the exact source publication, including policy-only changes.
+  const auto& source = job.bundle->source_publication ? job.bundle->source_publication : job.bundle;
   const bool superseded =
-      !latest || !latest->world ||
-      (job.bundle->admitted_operation_policy ? latest->world != job.bundle->world
-                                             : latest != job.bundle) ||
+      !latest || !latest->world || latest != source ||
       !revisions_equal(latest->world->revision, job.bundle->world->revision);
   if (superseded) {
     result.status = RuntimeCollisionLookaheadResultStatus::kSupersededRevision;
-    result.reason = "runtime_lookahead_revision_superseded";
+    result.reason = ErrorReason::runtime_lookahead_revision_superseded;
     return finish(std::move(result));
   }
   result.status = RuntimeCollisionLookaheadResultStatus::kClear;
-  result.reason = "runtime_lookahead_clear";
+  result.reason = ErrorReason::runtime_lookahead_clear;
   return finish(std::move(result));
 }
 
@@ -1161,7 +1188,7 @@ void RuntimeCollisionLookaheadSession::record_result(
       break;
     case RuntimeCollisionLookaheadResultStatus::kInconclusive:
       ++status_.jobs_inconclusive_total;
-      if (result.reason == "runtime_lookahead_query_timeout") {
+      if (result.reason == ErrorReason::runtime_lookahead_query_timeout) {
         ++status_.jobs_query_timeout_total;
       }
       break;

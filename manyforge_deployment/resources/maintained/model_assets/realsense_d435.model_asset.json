@@ -1,0 +1,45 @@
+{
+  "api_version": "manyforge.model_asset.v1",
+  "collision_body_role_bindings": [
+    {
+      "collision_body_role_id": "default_collision",
+      "source_link_names": [
+        "camera_link"
+      ]
+    }
+  ],
+  "expanded_source": {
+    "artifacts": [
+      {
+        "byte_size": 70,
+        "content_digest": "sha256:5e0600bbfd1be62624349b77f2816c6f809fe30ce4e7127c9626300ff1e544ec",
+        "logical_uri": "asset://realsense_d435/model.srdf",
+        "media_type": "application/xml"
+      },
+      {
+        "byte_size": 1435,
+        "content_digest": "sha256:3164e372f0741925acc6b012dafcf524b28aed7d5bb1f7bfeb8dd6187b5f6114",
+        "logical_uri": "asset://realsense_d435/model.urdf",
+        "media_type": "application/xml"
+      }
+    ],
+    "srdf_logical_uri": "asset://realsense_d435/model.srdf",
+    "urdf_logical_uri": "asset://realsense_d435/model.urdf"
+  },
+  "frame_role_bindings": [
+    {
+      "frame_role_id": "mount",
+      "source_link_name": "camera_link"
+    },
+    {
+      "frame_role_id": "optical",
+      "source_link_name": "camera_color_optical_frame"
+    }
+  ],
+  "instance_cardinality": "multiple_per_cell",
+  "model_asset_id": "realsense_d435",
+  "model_group_role_bindings": [],
+  "model_revision": "sha256:681958f3649014a03634b743055d69b42b0a21dcc29330bad75b3fe1998d42b5",
+  "resource_role_bindings": [],
+  "root_frame_role_id": "mount"
+}

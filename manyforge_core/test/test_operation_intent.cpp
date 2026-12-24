@@ -1,4 +1,5 @@
 #include <manyforge_core/testing/request_key_fixture.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <gtest/gtest.h>
 
 #include <limits>
@@ -44,7 +45,7 @@ using namespace manyforge::core;
 
 TEST(OperationIntentTest, AcceptsPortableSingleMotionIntent) {
   const auto result = validate_operation_intent(valid_motion_operation());
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
 }
 
 TEST(OperationIntentTest, NamesExactlyOneParticipant) {
@@ -52,7 +53,7 @@ TEST(OperationIntentTest, NamesExactlyOneParticipant) {
   operation.participants.push_back(operation.participants.front());
   const auto rejected = validate_operation_intent(operation);
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"), "operation_participant_count_invalid");
+  EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::operation_participant_count_invalid));
   operation.participants.clear();
   EXPECT_FALSE(validate_operation_intent(operation).ok());
 }
@@ -62,7 +63,7 @@ TEST(OperationIntentTest, ActionSpanMustMatchTheOperationRun) {
   operation.participants.front().action_span->program_run_id = ProgramRunNumber(119U);
   const auto rejected = validate_operation_intent(operation);
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"), "operation_action_span_run_mismatch");
+  EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::operation_action_span_run_mismatch));
   operation.participants.front().action_span->program_run_id = operation.program_run_id;
   EXPECT_TRUE(validate_operation_intent(operation).ok());
 }
@@ -74,7 +75,7 @@ TEST(OperationIntentTest, RejectsDuplicateSourceJointNames) {
 
   const auto result = validate_operation_intent(operation);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "motion_payload_invalid");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::motion_payload_invalid));
 }
 
 TEST(OperationIntentTest, LinearPoseGoalNeedsPositiveFiniteLineSettings) {
@@ -91,7 +92,7 @@ TEST(OperationIntentTest, LinearPoseGoalNeedsPositiveFiniteLineSettings) {
     motion.motion = PoseGoalDTO{goal, linear};
     const auto result = validate_operation_intent(operation);
     ASSERT_FALSE(result.ok()) << refused;
-    EXPECT_EQ(result.error().details.at("reason"), "motion_payload_invalid");
+    EXPECT_TRUE(HasReason(result.error(), ErrorReason::motion_payload_invalid));
   }
 }
 
@@ -109,7 +110,7 @@ TEST(OperationIntentTest, MotionCollisionRulesAreOptionalAndShapeChecked) {
         .collision_rules = {CollisionRuleDTO{"this_move", {}, {}, CollisionClearanceRule{refused}}};
     const auto result = validate_operation_intent(operation);
     ASSERT_FALSE(result.ok()) << refused;
-    EXPECT_EQ(result.error().details.at("reason"), "collision_rule_value_invalid");
+    EXPECT_TRUE(HasReason(result.error(), ErrorReason::collision_rule_value_invalid));
   }
   // A row with selections names both sides.
   auto operation = valid_motion_operation();
@@ -124,7 +125,7 @@ TEST(OperationIntentTest, MotionCollisionRulesAreOptionalAndShapeChecked) {
       .b.clear();
   const auto one_sided = validate_operation_intent(operation);
   ASSERT_FALSE(one_sided.ok());
-  EXPECT_EQ(one_sided.error().details.at("reason"), "collision_rule_selection_invalid");
+  EXPECT_TRUE(HasReason(one_sided.error(), ErrorReason::collision_rule_selection_invalid));
 }
 
 TEST(OperationIntentTest, AcceptsUnitTaggedPrismaticGripperCommand) {
@@ -141,7 +142,7 @@ TEST(OperationIntentTest, AcceptsUnitTaggedPrismaticGripperCommand) {
           {CommandOptionDTO{CommandOptionId("command_duration_s"), 0.5}}}};
 
   const auto result = validate_operation_intent(operation);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
 }
 
 TEST(OperationIntentTest, ManualHandoverHasNoRunOfItsOwn) {
@@ -151,7 +152,7 @@ TEST(OperationIntentTest, ManualHandoverHasNoRunOfItsOwn) {
       ManualProgramHandoverContextDTO{ProgramRunNumber(1U), CellAdmissionClaimGeneration(2U), 0U};
   const auto rejected = validate_operation_intent(operation);
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"), "manual_handover_context_invalid");
+  EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::manual_handover_context_invalid));
   operation.program_run_id.reset();
   EXPECT_TRUE(validate_operation_intent(operation).ok());
   operation.manual_handover->program_run_id = ProgramRunNumber(0U);
@@ -162,15 +163,14 @@ TEST(OperationIntentTest, RejectsZeroRunAndMalformedIdentityBeforeRuntimeResolut
   auto zero_run = valid_motion_operation();
   zero_run.program_run_id = ProgramRunNumber(0U);
   ASSERT_FALSE(validate_operation_intent(zero_run).ok());
-  EXPECT_EQ(validate_operation_intent(zero_run).error().details.at("reason"),
-            "operation_identity_empty");
+  EXPECT_TRUE(HasReason(validate_operation_intent(zero_run).error(), ErrorReason::operation_identity_empty));
 
   auto operation = valid_motion_operation();
   operation.program_binding_id = ProgramBindingId("");
 
   const auto result = validate_operation_intent(operation);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "operation_identity_empty");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::operation_identity_empty));
 }
 
 TEST(OperationIntentTest, RejectsPrincipalWithoutTrustedAdapterAssurance) {
@@ -180,7 +180,7 @@ TEST(OperationIntentTest, RejectsPrincipalWithoutTrustedAdapterAssurance) {
 
   const auto result = validate_operation_intent(operation);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "operation_attribution_invalid");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::operation_attribution_invalid));
 }
 
 TEST(OperationIntentTest, RejectsUnknownAdapterAttributionEnum) {
@@ -189,7 +189,7 @@ TEST(OperationIntentTest, RejectsUnknownAdapterAttributionEnum) {
 
   const auto result = validate_operation_intent(operation);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "operation_attribution_invalid");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::operation_attribution_invalid));
 }
 
 TEST(OperationIntentTest, RejectsAbsoluteMotionWithRelativeReference) {
@@ -199,7 +199,7 @@ TEST(OperationIntentTest, RejectsAbsoluteMotionWithRelativeReference) {
 
   const auto result = validate_operation_intent(operation);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "absolute_motion_has_reference");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::absolute_motion_has_reference));
 }
 
 TEST(OperationIntentTest, AcceptsAbsolutePoseInNamedGoalFrameOnly) {
@@ -214,29 +214,29 @@ TEST(OperationIntentTest, AcceptsAbsolutePoseInNamedGoalFrameOnly) {
         ReferenceDTO(ReferenceDTO::Type::kSceneResource, "fixture")}) {
     motion.goal_frame_reference = frame;
     const auto accepted = validate_operation_intent(operation);
-    EXPECT_TRUE(accepted.ok()) << accepted.error().message;
+    EXPECT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   }
 
-  const auto rejected = [&](const std::string& reason) {
+  const auto rejected = [&](const ErrorReason reason) {
     const auto result = validate_operation_intent(operation);
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().details.at("reason"), reason);
+    EXPECT_TRUE(HasReason(result.error(), reason));
   };
   motion.goal_frame_reference = ReferenceDTO(goal);
-  rejected("goal_frame_inline_pose_unsupported");
+  rejected(ErrorReason::goal_frame_inline_pose_unsupported);
   motion.goal_frame_reference = ReferenceDTO(ReferenceDTO::Type::kCellFrame, "");
   motion.target_mode = MotionTargetModeDTO::kRelative;
   motion.target_reference = ReferenceDTO(ProgramFrameReferenceDTO{ControllableComponentId("robot"), FrameRoleId("fixture")});
-  rejected("goal_frame_requires_absolute_target");
+  rejected(ErrorReason::goal_frame_requires_absolute_target);
   motion.target_mode = MotionTargetModeDTO::kAbsolute;
   motion.target_reference.reset();
   motion.motion = JointGoalDTO{{"joint_1"}, {0.25}};
-  rejected("goal_frame_motion_type_unsupported");
+  rejected(ErrorReason::goal_frame_motion_type_unsupported);
   motion.motion = PoseGoalDTO{goal};
   auto incomplete = peer;
   incomplete.component_id = ControllableComponentId("");
   motion.goal_frame_reference = ReferenceDTO(incomplete);
-  rejected("motion_reference_invalid");
+  rejected(ErrorReason::motion_reference_invalid);
 }
 
 TEST(OperationIntentTest, RejectsGripperEffortWithDifferentCoordinateKind) {
@@ -250,7 +250,7 @@ TEST(OperationIntentTest, RejectsGripperEffortWithDifferentCoordinateKind) {
 
   const auto result = validate_operation_intent(operation);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "gripper_command_effort_unit_mismatch");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::gripper_command_effort_unit_mismatch));
 }
 
 TEST(OperationIntentTest, TcpEndpointTakesTheThreeSelectorFormsWithCompleteIdentities) {
@@ -260,8 +260,7 @@ TEST(OperationIntentTest, TcpEndpointTakesTheThreeSelectorFormsWithCompleteIdent
   motion.tcp_endpoint = DefaultTcpOfTargetDTO{{ControllableComponentId("lite_gripper"), CommandTargetId("gripper")}};
   EXPECT_TRUE(validate_operation_intent(operation).ok());
   motion.tcp_endpoint = DefaultTcpOfTargetDTO{{ControllableComponentId(""), CommandTargetId("gripper")}};
-  EXPECT_EQ(validate_operation_intent(operation).error().details.at("reason"),
-            "motion_tcp_endpoint_invalid");
+  EXPECT_TRUE(HasReason(validate_operation_intent(operation).error(), ErrorReason::motion_tcp_endpoint_invalid));
   const TcpEntryReferenceDTO entry{{ControllableComponentId("robot"), CommandTargetId("arm")},
                                    {ControllableComponentId("lite_gripper"), FrameRoleId("finger_tip")}};
   motion.tcp_endpoint = entry;
@@ -287,8 +286,7 @@ TEST(OperationIntentTest, SetTcpNeverCurrent) {
       SetTcpParticipantIntentDTO{DefaultTcpOfTargetDTO{{ControllableComponentId("lite_gripper"), CommandTargetId("gripper")}}};
   EXPECT_TRUE(validate_operation_intent(operation).ok());
   operation.participants.front().payload = SetTcpParticipantIntentDTO{CurrentTcpDTO{}};
-  EXPECT_EQ(validate_operation_intent(operation).error().details.at("reason"),
-            "set_tcp_current_invalid");
+  EXPECT_TRUE(HasReason(validate_operation_intent(operation).error(), ErrorReason::set_tcp_current_invalid));
 }
 
 }  // namespace

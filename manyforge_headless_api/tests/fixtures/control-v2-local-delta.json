@@ -1,6 +1,5 @@
 {
   "local_delta": {
-    "schema_version": "manyforge.execution_control.v6",
     "message_kind": "delta",
     "control_session_number": 1,
     "server_sequence": "3",
@@ -31,7 +30,8 @@
             "status": "manager_apply",
             "apply_id": 4,
             "apply_generation": 2
-          }
+          },
+          "components": null
         },
         "ended": []
       }

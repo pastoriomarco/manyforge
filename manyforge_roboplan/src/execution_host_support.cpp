@@ -1,6 +1,9 @@
 #include <manyforge_roboplan/execution_host_support.hpp>
 
 #include <manyforge_core/process_diagnostics.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -53,22 +56,94 @@ std::string_view safety_path_fault_reason(core::SchedulerPriority priority) {
   return "scheduler_unknown_lane_callback_exception";
 }
 
-// Written for the first throw per lane only, so a repeating throw cannot grow
-// the log. A contained lane's later throws are counted by the Kernel internal
-// fault (`later_count` in the runtime-fault status).
-void log_scheduler_callback_exception(core::SchedulerPriority priority,
-                                      const char* exception_text,
-                                      bool contained) {
-  core::LogLine(core::LogSeverity::kError,
-                core::LogText("manyforge_scheduler_callback_exception",
-                              " priority=",
-                              core::scheduler_priority_name(priority),
-                              " contained=", contained ? "true" : "false",
-                              " exception=", exception_text,
-                              " later_throws=not_logged"));
+// History's record of a lane's first throw, with the exception whole; one per
+// lane, so a repeating throw cannot flood. A contained lane's later throws are
+// counted by the Kernel internal fault (`later_count` in the runtime-fault
+// status), which carries no exception text.
+void report_scheduler_callback_exception(core::SchedulerPriority priority,
+                                         std::optional<core::ErrorDTO> thrown) {
+  const std::string_view lane = core::scheduler_priority_name(priority);
+  link::ErrorDetailsExecutionTimingT details;
+  details.element = std::string(lane);
+  RecordHostCondition(core::LogText("scheduler_lane:", lane),
+                  core::MakeError(core::error_codes::kInternalError, std::move(details)),
+                  core::LogSeverity::kError, std::move(thrown));
 }
 
 }  // namespace
+
+// --- SimpleScheduler::Wake (OD-499 (51) (h)) ---
+
+class SimpleScheduler::Wake final
+    : public core::IScheduledWake,
+      public std::enable_shared_from_this<SimpleScheduler::Wake> {
+ public:
+  Wake(Worker& worker, std::function<void()> callback)
+      : worker_(worker), callback_(std::move(callback)) {}
+
+  void post(std::weak_ptr<const void> owner) noexcept override {
+    // Posts before the run starts merge into it.
+    if (pending_.exchange(true, std::memory_order_acq_rel)) return;
+    auto self = weak_from_this().lock();
+    {
+      std::lock_guard<std::mutex> lock(worker_.mutex);
+      if (worker_.wakes_closed || !self) {
+        pending_.store(false, std::memory_order_release);
+        return;
+      }
+      queued = std::move(self);
+      owner_ = std::move(owner);
+      next = nullptr;
+      if (worker_.wakes_tail != nullptr)
+        worker_.wakes_tail->next = this;
+      else
+        worker_.wakes_head = this;
+      worker_.wakes_tail = this;
+      ++worker_.queue_generation;
+    }
+    worker_.cv.notify_all();
+  }
+
+  /// The lane's thread, the wake unlinked: a post from here on makes one
+  /// more run; then the callback, if its owner is still there.
+  void run() {
+    std::weak_ptr<const void> owner;
+    {
+      std::lock_guard<std::mutex> lock(worker_.mutex);
+      owner.swap(owner_);
+    }
+    pending_.store(false, std::memory_order_release);
+    if (const auto held = owner.lock()) callback_();
+  }
+
+  /// Guarded by the lane's `mutex`: the next posted wake, and this wake's
+  /// hold on itself while linked.
+  Wake* next = nullptr;
+  std::shared_ptr<Wake> queued;
+
+ private:
+  Worker& worker_;
+  const std::function<void()> callback_;
+  std::atomic<bool> pending_{false};
+  /// The posting owner; guarded by the lane's `mutex`.
+  std::weak_ptr<const void> owner_;
+};
+
+std::shared_ptr<core::IScheduledWake> SimpleScheduler::make_wake(
+    std::function<void()> callback, const core::SchedulerPriority priority) {
+  return std::make_shared<Wake>(worker_for(priority), std::move(callback));
+}
+
+void SimpleScheduler::Worker::unlink_wakes(std::vector<std::shared_ptr<Wake>>& released) {
+  for (Wake* wake = wakes_head; wake != nullptr;) {
+    Wake* const next = wake->next;
+    wake->next = nullptr;
+    released.push_back(std::move(wake->queued));
+    wake = next;
+  }
+  wakes_head = nullptr;
+  wakes_tail = nullptr;
+}
 
 SimpleScheduler::SimpleScheduler() {
   for (std::size_t i = 0; i < workers_.size(); ++i) {
@@ -103,6 +178,13 @@ SimpleScheduler::~SimpleScheduler() {
       worker.thread.request_stop();
       worker.cv.notify_all();
     }
+  }
+  // Wakes still linked hold themselves: released once their lanes ended.
+  std::vector<std::shared_ptr<Wake>> released;
+  for (auto& worker : workers_) {
+    if (worker.thread.joinable()) worker.thread.join();
+    std::lock_guard<std::mutex> lock(worker.mutex);
+    worker.unlink_wakes(released);
   }
 }
 
@@ -146,6 +228,7 @@ core::ScheduleHandle SimpleScheduler::schedule(
 
 void SimpleScheduler::close_admission_and_discard() {
   std::array<TaskMap, core::kSchedulerPriorityCount> discarded;
+  std::vector<std::shared_ptr<Wake>> released_wakes;
   {
     std::lock_guard<std::mutex> registry_lock(registry_mutex_);
     admission_closed_ = true;
@@ -153,6 +236,8 @@ void SimpleScheduler::close_admission_and_discard() {
       auto& worker = workers_[i];
       std::lock_guard<std::mutex> worker_lock(worker.mutex);
       discarded[i].swap(worker.tasks);
+      worker.wakes_closed = true;
+      worker.unlink_wakes(released_wakes);
       ++worker.queue_generation;
     }
     handle_to_priority_.clear();
@@ -284,33 +369,46 @@ void SimpleScheduler::Worker::worker_loop(std::stop_token st) {
   while (!st.stop_requested()) {
     core::ScheduleHandle fired_handle = 0;
     std::function<void()> callback;
+    std::shared_ptr<Wake> wake;
 
     {
       std::unique_lock<std::mutex> lock(mutex);
-      if (!cv.wait(lock, st, [this]() { return !tasks.empty(); })) {
+      if (!cv.wait(lock, st, [this]() { return !tasks.empty() || wakes_head != nullptr; })) {
         return;
       }
 
-      const auto next_it = tasks.begin();
-      const auto deadline = next_it->first.first;
+      if (wakes_head != nullptr) {
+        // A posted wake is due now: it runs before the due tasks.
+        Wake* const posted = wakes_head;
+        wakes_head = posted->next;
+        if (wakes_head == nullptr) wakes_tail = nullptr;
+        posted->next = nullptr;
+        wake = std::move(posted->queued);
+        ++callbacks_in_flight;
+      } else {
+        // Same lock section as the check for posted wakes: one posted in
+        // between would wait for the next timed task.
+        const auto next_it = tasks.begin();
+        const auto deadline = next_it->first.first;
 
-      const auto now = steady_now_ns();
-      if (deadline > now) {
-        const auto observed_generation = queue_generation;
-        (void)cv.wait_for(
-            lock,
-            st,
-            std::chrono::nanoseconds(deadline - now),
-            [this, observed_generation]() {
-              return queue_generation != observed_generation;
-            });
-        continue;
+        const auto now = steady_now_ns();
+        if (deadline > now) {
+          const auto observed_generation = queue_generation;
+          (void)cv.wait_for(
+              lock,
+              st,
+              std::chrono::nanoseconds(deadline - now),
+              [this, observed_generation]() {
+                return queue_generation != observed_generation;
+              });
+          continue;
+        }
+
+        callback = std::move(next_it->second);
+        fired_handle = next_it->first.second;
+        tasks.erase(next_it);
+        ++callbacks_in_flight;
       }
-
-      callback = std::move(next_it->second);
-      fired_handle = next_it->first.second;
-      tasks.erase(next_it);
-      ++callbacks_in_flight;
     }
 
     if (owner != nullptr && fired_handle != 0) {
@@ -328,7 +426,7 @@ void SimpleScheduler::Worker::worker_loop(std::stop_token st) {
       drain_cv.notify_all();
     };
 
-    if (callback) {
+    if (callback || wake) {
       // A throw on a Stop/safety-path lane is contained by the host (motion
       // admission closed, Halt requested); the lane keeps running.
       // finish_callback() runs before the containment on purpose: draining
@@ -336,12 +434,17 @@ void SimpleScheduler::Worker::worker_loop(std::stop_token st) {
       // "drained" means the callback returned, not that this worker is idle;
       // nothing may rely on drain() to order after the containment.
       try {
-        callback();
+        if (wake)
+          wake->run();
+        else
+          callback();
       } catch (const std::exception& e) {
         finish_callback();
         const auto fault = safety_path_fault_reason(priority);
         if (callback_exceptions++ == 0U)
-          log_scheduler_callback_exception(priority, e.what(), !fault.empty());
+          report_scheduler_callback_exception(
+              priority,
+              core::CauseOf(e, core::error_codes::kInvariantViolation, "kernel"));
         if (!fault.empty()) {
           owner->contain_safety_path_fault(fault);
         }
@@ -350,9 +453,7 @@ void SimpleScheduler::Worker::worker_loop(std::stop_token st) {
         finish_callback();
         const auto fault = safety_path_fault_reason(priority);
         if (callback_exceptions++ == 0U)
-          log_scheduler_callback_exception(priority,
-                                           "unknown_non_std_exception",
-                                           !fault.empty());
+          report_scheduler_callback_exception(priority, std::nullopt);
         if (!fault.empty()) {
           owner->contain_safety_path_fault(fault);
         }

@@ -45,7 +45,7 @@ core::RuntimeContractManifestSetDTO Manifest(std::string family) {
   return std::move(manifest.value());
 }
 
-TEST(ManagerPackageGeneration, UnchangedRootAndManifestRemainCurrent) {
+TEST(ManagerPackageGeneration, HoldsRootDescriptorAndManifest) {
   TemporaryRoot root;
   const auto manifest = Manifest("manyforge.test.runtime");
   ManagerPackageGeneration generation(root.path(), manifest);
@@ -54,33 +54,6 @@ TEST(ManagerPackageGeneration, UnchangedRootAndManifestRemainCurrent) {
   EXPECT_TRUE(std::filesystem::is_directory(descriptor_root));
   EXPECT_NE(descriptor_root.generic_string().find("/proc/self/fd/"),
             std::string::npos);
-  EXPECT_NO_THROW(generation.RequireCurrent());
-  EXPECT_NO_THROW(generation.RequireCurrent());
-}
-
-TEST(ManagerPackageGeneration, RootReplacementLatchesRestartRequired) {
-  TemporaryRoot holder;
-  const auto selected = holder.path() / "selected";
-  const auto moved = holder.path() / "moved";
-  ASSERT_TRUE(std::filesystem::create_directory(selected));
-  const auto manifest = Manifest("manyforge.test.runtime");
-  ManagerPackageGeneration generation(selected, manifest);
-  std::filesystem::rename(selected, moved);
-  ASSERT_TRUE(std::filesystem::create_directory(selected));
-
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    try {
-      generation.RequireCurrent();
-      FAIL() << "replacement must require a full stack restart";
-    } catch (const ManagerPackageGenerationRestartRequired &error) {
-      EXPECT_EQ(error.error().code, "full_stack_restart_required");
-      EXPECT_EQ(error.error().details.at("reason"),
-                "snapshot_integrity_lost");
-      EXPECT_EQ(error.error().details.at("retryable"), "false");
-      EXPECT_EQ(error.error().details.at("required_action"),
-                "complete_stack_stop_start");
-    }
-  }
 }
 
 } // namespace

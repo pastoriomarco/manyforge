@@ -3,9 +3,14 @@
 #include <limits>
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/prepared_execution_membership.hpp>
+#include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
 #include <manyforge_core/types/operation_member_id_json.hpp>
 #include <manyforge_core/types/prepared_execution.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <stdexcept>
 #include <type_traits>
+
+#include "resolved_stop_base_plan_fixture.hpp"
 
 namespace manyforge::core {
 namespace {
@@ -21,19 +26,25 @@ namespace {
   const ProgramRevision program_revision(Digest('1'));
   const ProgramBindingId program_binding_id(Digest('2'));
   const ProgramRunNumber program_run_id(1U);
-  PreparedParticipantStopPlanDTO stop_plan{
-      ContentDigest(Digest('3')),
-      ResolvedStopBasePlanId(Digest('4')),
-      operation_id,
-      operation_revision,
-      participant_id,
-      program_revision,
-      program_binding_id,
-      program_run_id,
-      std::nullopt,
-      ParticipantStopProfilePurposeDTO::kOrdinary,
-      std::nullopt,
-      {}};
+  // The ordinary Stop plan, made the one way a plan is made.
+  const std::vector<RuntimeResourceBindingDTO> stop_resources{
+      {ResourceRoleId("joint.1"), ResourceId("joint.1"), std::string("joint_1"), "joint_1",
+       CoordinateKind::kAngular},
+      {ResourceRoleId("joint.2"), ResourceId("joint.2"), std::string("joint_2"), "joint_2",
+       CoordinateKind::kAngular}};
+  const std::vector<HardStopResourceLimitDTO> stop_limits{
+      {ResourceId("joint.1"), AngularVelocityDTO{0.02}},
+      {ResourceId("joint.2"), AngularVelocityDTO{0.02}}};
+  auto made_stop_plan = MakePreparedParticipantStopPlan(
+      stop_base_plan_fixture::MotionStopBasePlan(),
+      PreparedParticipantStopPlanContextDTO{operation_id, operation_revision, participant_id,
+                                            program_revision, program_binding_id, program_run_id,
+                                            std::nullopt,
+                                            ParticipantStopProfilePurposeDTO::kOrdinary,
+                                            std::nullopt, MotionInterruptNodeCategory::kGeneric},
+      stop_resources, stop_limits);
+  if (!made_stop_plan.ok()) throw TypedError(made_stop_plan.error());
+  auto stop_plan = std::move(made_stop_plan.value());
   PreparedCapabilityCommandDTO payload{
       CommandSchemaId("command.schema"),
       CommandSchemaRevision(Digest('5')),
@@ -97,7 +108,7 @@ TEST(PreparedExecutionTest, PrepareResultPreservesExactParticipantIdentity) {
   const auto participant = PreparedParticipant();
   const auto result =
       MakePrepareParticipantResult(participant, PrepareParticipantResultStateDTO::kPrepared);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_FALSE(prepare_participant_result_field_error(result.value(), participant).has_value());
   EXPECT_EQ(result.value().prepared_contract_digest,
             std::optional(participant.prepared_contract_digest));
@@ -106,21 +117,19 @@ TEST(PreparedExecutionTest, PrepareResultPreservesExactParticipantIdentity) {
   auto forged = result.value();
   forged.control_route_id = ControlRouteId("route.other");
   EXPECT_EQ(prepare_participant_result_field_error(forged, participant),
-            "prepare_participant_result_identity_invalid");
+            std::optional(ErrorReason::prepare_participant_result_identity_invalid));
   forged = result.value();
-  forged.error = ErrorDTO{std::string(kErrorExecutionRejected), "unexpected", {}};
+  forged.error = MakeError(kErrorExecutionRejected);
   EXPECT_EQ(prepare_participant_result_field_error(forged, participant),
-            "prepare_participant_result_presence_invalid");
+            std::optional(ErrorReason::prepare_participant_result_presence_invalid));
 }
 
 TEST(PreparedExecutionTest, RejectedPrepareRequiresStableErrorAndNoDigest) {
   const auto participant = PreparedParticipant();
-  const auto error = ErrorDTO{std::string(kErrorExecutionRejected),
-                              "prepared participant rejected",
-                              {{"reason", "prepared_contract_conflict"}}};
+  const auto error = MakeError(kErrorExecutionRejected, ErrorReason::prepared_contract_conflict);
   const auto result =
       MakePrepareParticipantResult(participant, PrepareParticipantResultStateDTO::kRejected, error);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_FALSE(result.value().prepared_contract_digest.has_value());
   EXPECT_EQ(result.value().error, std::optional(error));
 
@@ -134,7 +143,7 @@ TEST(PreparedExecutionTest, RejectedPrepareRequiresStableErrorAndNoDigest) {
 TEST(PreparedExecutionTest, DispatchHandleRequiresExactPreparedGoalMembership) {
   const auto participant = PreparedParticipant();
   const ControllerGoalId goal_id{OperationNumber(17U), 1U, 7U};
-  const auto wait = [](std::int64_t) { return true; };
+  const auto wait = [](const ExecutionWait&) { return true; };
   const auto snapshot = [] { return ExecutionSnapshot{}; };
   ExecutionHandle handle{wait,    snapshot,        0U,
                          goal_id, participant.prepared_contract_digest};
@@ -145,23 +154,23 @@ TEST(PreparedExecutionTest, DispatchHandleRequiresExactPreparedGoalMembership) {
   wrong_goal.controller_goal_id = ControllerGoalId{OperationNumber(901U), 1U, 1U};
   EXPECT_EQ(
       prepared_execution_handle_field_error(wrong_goal, participant, goal_id),
-      "prepared_execution_handle_membership_mismatch");
+      std::optional(ErrorReason::prepared_execution_handle_membership_mismatch));
 
   auto wrong_generation = handle;
   wrong_generation.controller_goal_id->generation = 8U;
   EXPECT_EQ(prepared_execution_handle_field_error(wrong_generation, participant, goal_id),
-            "prepared_execution_handle_membership_mismatch");
+            std::optional(ErrorReason::prepared_execution_handle_membership_mismatch));
 
   auto wrong_digest = handle;
   wrong_digest.prepared_contract_digest = ContentDigest(Digest('f'));
   EXPECT_EQ(
       prepared_execution_handle_field_error(wrong_digest, participant, goal_id),
-      "prepared_execution_handle_membership_mismatch");
+      std::optional(ErrorReason::prepared_execution_handle_membership_mismatch));
 
   auto missing_observer = handle;
   missing_observer.get_snapshot = {};
   EXPECT_EQ(prepared_execution_handle_field_error(missing_observer, participant, goal_id),
-            "prepared_execution_handle_observer_missing");
+            std::optional(ErrorReason::prepared_execution_handle_observer_missing));
 }
 
 TEST(PreparedExecutionTest, BackendStatusIsGoalAndBindingFenced) {
@@ -170,7 +179,7 @@ TEST(PreparedExecutionTest, BackendStatusIsGoalAndBindingFenced) {
   const auto result = MakeExecutionBackendStatus(participant, goal_id,
                                                  ExecutionBackendStateDTO::kExecuting, 0.25, 0.4,
                                                  12U, 50'000'000LL);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_FALSE(
       execution_backend_status_field_error(result.value(), participant, goal_id)
           .has_value());
@@ -178,18 +187,17 @@ TEST(PreparedExecutionTest, BackendStatusIsGoalAndBindingFenced) {
   auto forged = result.value();
   forged.controller_goal_id.generation = 8U;
   EXPECT_EQ(execution_backend_status_field_error(forged, participant, goal_id),
-            "execution_backend_status_identity_invalid");
+            std::optional(ErrorReason::execution_backend_status_identity_invalid));
   forged = result.value();
   forged.resources = {ResourceId("resource.1")};
   EXPECT_EQ(execution_backend_status_field_error(forged, participant, goal_id),
-            "execution_backend_status_identity_invalid");
+            std::optional(ErrorReason::execution_backend_status_identity_invalid));
 }
 
 TEST(PreparedExecutionTest, BackendStatusEnforcesStateAndEvidencePresence) {
   const auto participant = PreparedParticipant();
   const ControllerGoalId goal_id{OperationNumber(17U), 1U, 7U};
-  const auto error =
-      ErrorDTO{std::string(kErrorExecutionAborted), "controller execution failed", {}};
+  const auto error = MakeError(kErrorExecutionAborted);
   EXPECT_TRUE(MakeExecutionBackendStatus(participant, goal_id,
                                          ExecutionBackendStateDTO::kFailed, 0.5, 0.5, 13U,
                                          60'000'000LL, error)

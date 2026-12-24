@@ -51,7 +51,7 @@ protected:
         core::IoSignalSubsystem::Create({1,
                                          {descriptor("off"), descriptor("on")},
                                          {kSource}},
-                                        {1, 2, capacity, 4, 128, 1024}, clock);
+                                        {1, 2, capacity, 4, 128}, clock);
     ASSERT_TRUE(created.ok());
     signals =
         std::shared_ptr<core::IoSignalSubsystem>(std::move(created.value()));
@@ -72,7 +72,7 @@ protected:
         core::IoSignalSubsystem::Create({2,
                                          {descriptor("off"), descriptor("on")},
                                          {kSource}},
-                                        {1, 2, 8, 4, 128, 1024}, clock);
+                                        {1, 2, 8, 4, 128}, clock);
     ASSERT_TRUE(created.ok());
     next_signals =
         std::shared_ptr<core::IoSignalSubsystem>(std::move(created.value()));

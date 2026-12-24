@@ -1,0 +1,33 @@
+# Component descriptor (docs/authoring/ADDING_A_COMPONENT.md). Check with
+# `scripts/manyforge component check manyforge_example_models/models/d435_bracket`.
+# A camera bracket (OD-474, OD-478 Q5): UFACTORY's Lite 6 / xArm camera
+# bracket, a passive tool. It mounts on the robot's `flange`; the gripper
+# mounts on its pass-through `flange` (arm flange -> bracket -> gripper, so
+# the arm's tool is the gripper) and the RealSense D435 (../realsense_d435)
+# on its `camera_seat`, at the camera's attachment pose (identity = the
+# bracket's designed place; the hand-eye calibration writes the measured
+# one). Nothing to drive: no lane.
+api_version: manyforge.component_package.v2
+kind: tool
+id: ufactory.d435_bracket
+version: 1.0.0
+title: UFACTORY camera bracket (RealSense D435)
+license: BSD-3-Clause
+provenance:
+  geometry: xarm_ros2 xarm_description urdf/camera/realsense_d435i.urdf.xacro and meshes/camera/realsense (BSD-3-Clause, UFACTORY Inc.)
+  mass: about 9 g (maintainer, 8 to 10 g; the printed plate is reinforced compared with the STL)
+model:
+  urdf: d435_bracket.urdf
+  srdf: d435_bracket.srdf
+  package_name: d435_bracket  # this folder is the package: mesh URIs package://d435_bracket/...
+mount:
+  frame: d435_bracket_mount      # the URDF root link, on the robot flange
+tcps:                            # the default TCP: the pass-through flange (no tool on it)
+  - {id: tcp, frame: d435_bracket_flange}
+roles:
+  collision_bodies:
+    bracket_collision: [d435_bracket_mount]   # the plate (a box; the camera carries its body's)
+  frames:                        # its attachment interfaces
+    flange: d435_bracket_flange          # pass-through: the gripper mounts here
+    camera_seat: d435_bracket_camera_seat  # the D435's camera_link at the designed offset
+lanes: {}                        # no controller on any lane: its components name no lane

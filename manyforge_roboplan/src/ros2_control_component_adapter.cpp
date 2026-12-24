@@ -1,8 +1,24 @@
 #include <manyforge_roboplan/ros2_control_component_adapter.hpp>
 
+#include <manyforge_core/types/error_catalog.generated.hpp>
+
 #include <utility>
 
 namespace manyforge::roboplan_backend {
+namespace {
+
+// The action's error: `code`, with the error's reason and outside text
+// (ActionError carries no details; a cause only where a ruling set one).
+[[nodiscard]] core::ActionError action_error(std::string code, const core::ErrorDTO &error) {
+  return core::ActionError{
+      std::move(code), error.reason ? std::optional<core::ErrorReason>(*error.reason) : std::nullopt,
+      std::nullopt,
+      error.external_text ? std::optional<core::ExternalText>(*error.external_text) : std::nullopt,
+      error.cause ? std::optional<core::ErrorCause>(*error.cause) : std::nullopt};
+}
+
+} // namespace
+
 
 Ros2ControlComponentAdapter::Ros2ControlComponentAdapter(
     std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle,
@@ -20,26 +36,54 @@ core::ComponentState Ros2ControlComponentAdapter::State(const std::int64_t now_n
   if (streams_) observation.streams = streams_(now_ns);
   observation.simulated = simulated_;
   if (goal_result_bound_) observation.goal_result_bound_ns = goal_result_bound_->count();
+  // The open goal's result becomes overdue one nanosecond after its bound.
+  result_overdue_at_.store(
+      observation.goal_running && observation.goal_past_end_ns && goal_result_bound_ &&
+              *observation.goal_past_end_ns <= goal_result_bound_->count()
+          ? now_ns + (goal_result_bound_->count() - *observation.goal_past_end_ns) + 1
+          : kNoChange,
+      std::memory_order_relaxed);
   return ros2_control_component_state(observation, now_ns);
+}
+
+std::optional<std::int64_t> Ros2ControlComponentAdapter::NextStateChangeAt(
+    const std::int64_t now_ns) const {
+  const auto at = result_overdue_at_.load(std::memory_order_relaxed);
+  if (at == kNoChange || at <= now_ns) return std::nullopt;
+  return at;
 }
 
 core::ActionResult Ros2ControlComponentAdapter::Run(const core::ComponentAction action,
                                                     const std::stop_token stop) {
   using Action = core::ComponentAction;
   const bool arm = handle_->motion_domain().has_value();
-  // A just-launched component's controllers are spawned within its
-  // launch's own bound before its lifecycle command time starts.
+  // A just-launched component's controllers are loaded by its handle from
+  // its start (OD-620); Prepare awaits that load, bounded by the load's own
+  // deadlines, before its lifecycle command time starts. A Stop ends only
+  // this wait.
   if (action == Action::kPrepare)
-    if (auto refused = handle_->WaitForControllerLaunch(stop))
+    if (auto refused = handle_->AwaitControllerLoad(stop))
       return ros2_control_action_result(action, *refused);
   // The component's lifecycle command time bounds the whole action.
   const auto deadline = std::chrono::steady_clock::now() + lifecycle_command_timeout_;
+  // OD-619: a robot's re-arm action still running is awaited within it.
+  if (!handle_->AwaitRearmAction(stop, deadline))
+    return ros2_control_action_result(
+        action, {RetainedRos2ControlSwitchOutcome::kNotSent,
+                 core::MakeError(core::error_codes::kExecutionRejected,
+                                 core::ErrorReason::component_lifecycle_step_in_flight)});
   const auto result = [&]() -> RetainedRos2ControlSwitchResult {
     switch (action) {
     case Action::kPrepare:
       return arm ? handle_->PrepareArmController(stop, deadline)
                  : handle_->PrepareGripperController(stop, deadline);
     case Action::kEnable:
+      if (handle_->ControllerLoadEnded()) {
+        auto refusal = core::MakeError("component_launch_not_settled");
+        if (auto cause = handle_->ControllerLoadEndCause())
+          core::SetCause(refusal, std::move(*cause));
+        return {RetainedRos2ControlSwitchOutcome::kNotSent, std::move(refusal)};
+      }
       return arm ? handle_->ActivateArmController(stop, deadline)
                  : handle_->SwitchGripperController(true, stop, deadline);
     case Action::kDisable:
@@ -56,11 +100,12 @@ core::ActionResult Ros2ControlComponentAdapter::Run(const core::ComponentAction 
     case Action::kPowerOff:
     case Action::kReboot:
     case Action::kSimReset:
+    case Action::kStartHandEyeCalibration:
+    case Action::kEndHandEyeCalibration:
       break;
     }
     return {RetainedRos2ControlSwitchOutcome::kNotSent,
-            core::ErrorDTO{"component_action_unsupported",
-                           "This component does not offer this action", {}}};
+            core::MakeError("component_action_unsupported")};
   }();
   return ros2_control_action_result(action, result);
 }
@@ -72,27 +117,34 @@ std::vector<core::Capability> Ros2ControlComponentAdapter::capabilities() const 
 }
 
 Ros2ControlDriverRestartAdapter::Ros2ControlDriverRestartAdapter(
-    std::shared_ptr<core::IComponentAdapter> lane, std::function<bool()> launch_exited,
+    std::shared_ptr<core::IComponentAdapter> lane,
+    std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle,
     std::function<core::Result<void>(std::stop_token)> restart_driver)
-    : lane_(std::move(lane)), launch_exited_(std::move(launch_exited)),
+    : lane_(std::move(lane)), handle_(std::move(handle)),
       restart_driver_(std::move(restart_driver)) {}
 
 core::ComponentState Ros2ControlDriverRestartAdapter::State(const std::int64_t now_ns) const {
   return lane_->State(now_ns);
 }
 
+std::optional<std::int64_t> Ros2ControlDriverRestartAdapter::NextStateChangeAt(
+    const std::int64_t now_ns) const {
+  return lane_->NextStateChangeAt(now_ns);
+}
+
 core::ActionResult Ros2ControlDriverRestartAdapter::Run(const core::ComponentAction action,
                                                         const std::stop_token stop) {
   using Action = core::ComponentAction;
-  if ((action != Action::kPrepare && action != Action::kRecover) || !restart_driver_ ||
-      !launch_exited_ || !launch_exited_())
+  if ((action != Action::kPrepare && action != Action::kRecover) || !restart_driver_ || !handle_)
+    return lane_->Run(action, stop);
+  if (!handle_->ControllerLaunchExited() &&
+      !(action == Action::kRecover && handle_->ControllerLoadEnded()))
     return lane_->Run(action, stop);
   if (auto restarted = restart_driver_(stop); !restarted.ok()) {
     core::ActionResult failed;
     failed.action = action;
     failed.outcome = core::ActionOutcome::kFailed;
-    failed.error = core::ActionError{restarted.error().code, restarted.error().message,
-                                     std::nullopt, std::nullopt};
+    failed.error = action_error(restarted.error().code, restarted.error());
     return failed;
   }
   // The new launch: Prepare's wait for its controllers, then Recover's step.
@@ -127,11 +179,12 @@ core::ActionResult ros2_control_action_result(const core::ComponentAction action
   }
   // A lifecycle step the handle refused carries the handle's generic motion
   // code; for a component action it is the component's refusal.
-  if (result.error)
-    out.error = core::ActionError{result.error->code == "execution_rejected"
-                                      ? std::string("component_action_refused")
-                                      : result.error->code,
-                                  result.error->message, std::nullopt, std::nullopt};
+  if (result.error) {
+    out.error = action_error(result.error->code == "execution_rejected"
+                                 ? std::string("component_action_refused")
+                                 : result.error->code,
+                             *result.error);
+  }
   return out;
 }
 

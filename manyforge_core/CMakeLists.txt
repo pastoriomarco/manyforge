@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_core VERSION 0.4.2 LANGUAGES CXX)
+project(manyforge_core VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,8 +33,41 @@ if(NOT TARGET manyforge::content_identity)
     "manyforge_core could not resolve the shared content-identity target")
 endif()
 
+# The one generated typed error (OD-516 (3.2)): core's ErrorDTO is the
+# link schema's LinkError in its object-API form, and ErrorJson writes it
+# through the schema's canonical writer. No cycle: link_schema includes core
+# headers only in one test, by include path.
+set(
+  MANYFORGE_LINK_SCHEMA_SOURCE_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_link_schema"
+  CACHE PATH
+  "Path to the ManyForge link schema source tree")
+if(NOT TARGET manyforge_link_schema)
+  set(_MANYFORGE_CORE_BUILD_TESTING_WAS_DEFINED FALSE)
+  if(DEFINED BUILD_TESTING)
+    set(_MANYFORGE_CORE_BUILD_TESTING_WAS_DEFINED TRUE)
+    set(_MANYFORGE_CORE_BUILD_TESTING "${BUILD_TESTING}")
+  endif()
+  set(BUILD_TESTING OFF)
+  add_subdirectory(
+    "${MANYFORGE_LINK_SCHEMA_SOURCE_DIR}"
+    "${CMAKE_CURRENT_BINARY_DIR}/manyforge_link_schema"
+    EXCLUDE_FROM_ALL)
+  if(_MANYFORGE_CORE_BUILD_TESTING_WAS_DEFINED)
+    set(BUILD_TESTING "${_MANYFORGE_CORE_BUILD_TESTING}")
+  else()
+    unset(BUILD_TESTING)
+  endif()
+endif()
+if(NOT TARGET manyforge::link_schema_object_api OR
+   NOT TARGET manyforge::link_schema_canonical)
+  message(FATAL_ERROR
+    "manyforge_core requires the link schema's object API and canonical writer")
+endif()
+
 # Core library
 add_library(manyforge_core
+  src/typed_error.cpp
   src/addressed_observed_state_publication.cpp
   src/cell_model_state.cpp
   src/configured_robot_measured_state.cpp
@@ -66,7 +99,6 @@ add_library(manyforge_core
   src/execution_snapshot_publisher.cpp
   src/execution_stop_support.cpp
   src/execution_worker_signals.cpp
-  src/external_observed_state_provider.cpp
   src/io_signal_subsystem.cpp
   src/io_signal_descriptor.cpp
   src/io_signal_ingress.cpp
@@ -74,12 +106,12 @@ add_library(manyforge_core
   src/resource_addressed_kernel_io_rules.cpp
   src/resource_addressed_kernel_program_blackboard.cpp
   src/io_rule_stop_response.cpp
+  src/flatbuffer_table_vector.cpp
   src/io_rule_outcome_codec.cpp
   src/resource_addressed_kernel_global_io_rules.cpp
   src/io_blackboard_snapshot.cpp
   src/kernel_event_publisher.cpp
   src/kernel_flight_recorder.cpp
-  src/kernel_event_factories.cpp
   src/kinematic_state_view_provider.cpp
   src/motion_target_resolution.cpp
   src/operation_intent.cpp
@@ -90,8 +122,6 @@ add_library(manyforge_core
   src/observed_robot_state_publication.cpp
   src/observed_state.cpp
   src/execution_progress_publication.cpp
-  src/trajectory_progress_projection.cpp
-  src/observed_robot_state_provider.cpp
   src/pose_math.cpp
   src/process_diagnostics.cpp
   src/resource_addressed_execution_kernel.cpp
@@ -106,7 +136,6 @@ add_library(manyforge_core
   src/resource_addressed_kernel_stop.cpp
   src/resource_addressed_kernel_cell_latch.cpp
   src/resolved_stop_base_plan_codec.cpp
-  src/resolved_stop_base_plan_decoder.cpp
   src/prepared_participant_stop_plan_codec.cpp
   src/prepared_planning_codec.cpp
   src/prepared_motion_evidence_codec.cpp
@@ -153,7 +182,9 @@ target_include_directories(manyforge_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
 )
-target_link_libraries(manyforge_core PUBLIC manyforge::content_identity)
+target_link_libraries(manyforge_core
+  PUBLIC manyforge::link_schema_object_api manyforge::content_identity
+  PRIVATE manyforge::link_schema_canonical)
 
 # The static library is linked into both standalone test executables AND
 # the pybind11 shared module (manyforge_core_py). Shared modules require
@@ -220,11 +251,6 @@ if(BUILD_TESTING)
   gtest_discover_tests(test_planner_backend_conformance
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
-  add_executable(test_version test/test_version.cpp)
-  target_link_libraries(test_version PRIVATE manyforge_core GTest::gtest_main)
-  gtest_discover_tests(test_version
-    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
-
   add_executable(test_process_diagnostics test/test_process_diagnostics.cpp)
   target_link_libraries(test_process_diagnostics PRIVATE
     manyforge_core GTest::gtest_main)
@@ -238,16 +264,14 @@ if(BUILD_TESTING)
   gtest_discover_tests(test_kinematic_state_view_provider
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
-  add_executable(test_external_observed_state_provider
-    test/test_external_observed_state_provider.cpp)
-  target_link_libraries(test_external_observed_state_provider PRIVATE
-    manyforge_core GTest::gtest_main)
-  gtest_discover_tests(test_external_observed_state_provider
-    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
-
   add_executable(test_contracts_compile test/test_contracts_compile.cpp)
   target_link_libraries(test_contracts_compile PRIVATE manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_contracts_compile
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  add_executable(test_generation_wake test/test_generation_wake.cpp)
+  target_link_libraries(test_generation_wake PRIVATE manyforge_core GTest::gtest_main)
+  gtest_discover_tests(test_generation_wake
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
   add_executable(test_execution_port test/test_execution_port.cpp)
@@ -425,6 +449,11 @@ if(BUILD_TESTING)
   gtest_discover_tests(test_io_signal_rules
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
+  add_executable(test_io_signal_confirm test/test_io_signal_confirm.cpp)
+  target_link_libraries(test_io_signal_confirm PRIVATE manyforge_core GTest::gtest_main)
+  gtest_discover_tests(test_io_signal_confirm
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
   add_executable(test_io_signal_subsystem test/test_io_signal_subsystem.cpp)
   target_link_libraries(test_io_signal_subsystem PRIVATE manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_io_signal_subsystem
@@ -445,6 +474,22 @@ if(BUILD_TESTING)
   target_link_libraries(test_io_rule_outcome_codec PRIVATE
     manyforge_core manyforge::content_identity GTest::gtest_main)
   gtest_discover_tests(test_io_rule_outcome_codec
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  # F8 (OD-497 (23)): the bytes the hand-written encoders wrote, against the
+  # schema-written ones.
+  add_executable(test_io_rule_outcome_golden
+    test/test_io_rule_outcome_golden.cpp)
+  target_link_libraries(test_io_rule_outcome_golden PRIVATE
+    manyforge_core manyforge::content_identity GTest::gtest_main)
+  gtest_discover_tests(test_io_rule_outcome_golden
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  add_executable(test_journal_codec_golden
+    test/test_journal_codec_golden.cpp)
+  target_link_libraries(test_journal_codec_golden PRIVATE
+    manyforge_core manyforge::content_identity GTest::gtest_main)
+  gtest_discover_tests(test_journal_codec_golden
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
   add_executable(test_resolved_stop_base_plan_codec
@@ -511,7 +556,7 @@ if(BUILD_TESTING)
     add_executable(test_sqlite_operation_journal
       test/test_sqlite_operation_journal.cpp)
     target_link_libraries(test_sqlite_operation_journal PRIVATE
-      manyforge_core_sqlite_operation_journal manyforge::content_identity
+      manyforge_core_sqlite_operation_journal manyforge::content_identity manyforge::link_schema_canonical
       SQLite::SQLite3 GTest::gtest_main)
     gtest_discover_tests(test_sqlite_operation_journal
       PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
@@ -662,13 +707,6 @@ if(BUILD_TESTING)
     manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_execution_progress_publication_timing PROPERTIES TIMEOUT 30)
 
-  add_executable(test_trajectory_progress_projection
-    test/test_trajectory_progress_projection.cpp)
-  target_link_libraries(test_trajectory_progress_projection PRIVATE
-    manyforge_core GTest::gtest_main)
-  gtest_discover_tests(test_trajectory_progress_projection
-    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
-
   add_executable(test_runtime_collision_lookahead_session
     test/test_runtime_collision_lookahead_session.cpp)
   target_link_libraries(test_runtime_collision_lookahead_session PRIVATE
@@ -707,13 +745,6 @@ if(BUILD_TESTING)
   add_executable(test_typed_error test/test_typed_error.cpp)
   target_link_libraries(test_typed_error PRIVATE manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_typed_error
-    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
-
-  add_executable(test_kernel_event_factories
-    test/test_kernel_event_factories.cpp)
-  target_link_libraries(test_kernel_event_factories PRIVATE
-    manyforge_core GTest::gtest_main)
-  gtest_discover_tests(test_kernel_event_factories
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
   add_executable(test_kernel_flight_recorder
@@ -857,12 +888,6 @@ if(BUILD_TESTING)
   target_link_libraries(test_collision_failure_archive PRIVATE
     manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_collision_failure_archive
-    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
-
-  add_executable(test_content_hash test/test_content_hash.cpp)
-  target_link_libraries(test_content_hash PRIVATE
-    manyforge_core GTest::gtest_main)
-  gtest_discover_tests(test_content_hash
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
   add_executable(test_collision_world_snapshot

@@ -5,7 +5,8 @@
 #   docker run --rm -e ROS_DOMAIN_ID=91 -v "$PWD/scripts/ros:/smoke:ro" <image> \
 #     bash /smoke/smoke-ros-lyrical-base.sh
 # Checks: ros2 doctor, key package versions against the ManyForge floors
-# (qualified level of 2026-11-08: JTC 6.10.1, ros2_control 6.9.0), no
+# (qualified level of 2026-11-08: JTC 6.11.1, ros2_control 6.9.0),
+# source-base Cyclone DDS and Zenoh packages and the Zenoh router executable, no
 # ROS or ROS-workspace library linking venv/cmeel libraries (RUNPATH and ldd
 # under the current environment), robot_state_publisher with an xacro'd Lite 6
 # URDF, ros2_control_node with mock hardware loading a position-only JTC
@@ -43,27 +44,44 @@ fi
 
 echo "== package versions"
 version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }
-while read -r pkg floor; do
-    v=$(ros2 pkg xml "${pkg}" -t version 2>/dev/null)
-    if [ -z "${v}" ]; then fail "${pkg} missing"; continue; fi
-    if [ "${floor}" = - ] || version_ge "${v}" "${floor}"; then pass "${pkg} ${v} (floor ${floor})"
-    else fail "${pkg} ${v} < ${floor}"; fi
-done <<'EOF'
+check_package_versions() {
+    local pkg floor v
+    while read -r pkg floor; do
+        v=$(ros2 pkg xml "${pkg}" -t version 2>/dev/null)
+        if [ -z "${v}" ]; then fail "${pkg} missing"; continue; fi
+        if [ "${floor}" = - ] || version_ge "${v}" "${floor}"; then pass "${pkg} ${v} (floor ${floor})"
+        else fail "${pkg} ${v} < ${floor}"; fi
+    done
+}
+check_package_versions <<'EOF'
 rmw_fastrtps_cpp 9.4.10
 rmw_fastrtps_shared_cpp 9.4.10
-joint_trajectory_controller 6.10.1
-ros2_controllers 6.9.0
+joint_trajectory_controller 6.11.1
+ros2_controllers 6.11.1
 controller_manager 6.9.0
 hardware_interface 6.9.0
 realtime_tools 5.4.0
 ros2_control_cmake 1.0.0
-parallel_gripper_controller 6.10.1
+parallel_gripper_controller 6.11.1
 robot_state_publisher -
 rclcpp -
 rclpy -
 xarm_controller -
 topic_based_ros2_control -
 EOF
+if [ -f "/opt/ros/${ROS_DISTRO:-lyrical}/manyforge-source/build-set.txt" ]; then
+    check_package_versions <<'EOF'
+rmw_cyclonedds_cpp 4.1.5
+rmw_zenoh_cpp 0.10.6
+zenoh_cpp_vendor 0.10.6
+EOF
+    if zenoh_prefix=$(ros2 pkg prefix rmw_zenoh_cpp 2>/dev/null) &&
+            [ -x "${zenoh_prefix}/lib/rmw_zenoh_cpp/rmw_zenohd" ]; then
+        pass "rmw_zenohd executable"
+    else
+        fail "rmw_zenohd executable missing"
+    fi
+fi
 ls "/opt/ros/${ROS_DISTRO:-lyrical}"/lib/libfastdds.so.* 2>/dev/null | sed 's/^/Fast DDS library: /'
 echo "rmw_fastrtps_shared_cpp library: $(ros2 pkg prefix rmw_fastrtps_shared_cpp)/lib/librmw_fastrtps_shared_cpp.so"
 

@@ -31,6 +31,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -284,6 +285,114 @@ def step_robot_defaults(ctx: Context) -> None:
            *(["--check"] if not ctx.update else []), ctx=ctx)
 
 
+def step_node_parameters(ctx: Context) -> None:
+    # OD-470 (y): the node-parameter tables, a generated SCHEMA kept in the
+    # repository (a catalog change regenerates it in the same commit; --check
+    # fails CI when stale). The catalog defaults header is build output (bb).
+    python("manyforge_link_schema/tools/generate_node_parameters.py",
+           *(["--check"] if not ctx.update else []), ctx=ctx)
+
+
+def step_runtime_configuration(ctx: Context) -> None:
+    # OD-470 (bb): the runtime-unit configuration tables, a generated SCHEMA
+    # from the closed value schemas (a value-schema change regenerates it in
+    # the same commit; --check fails CI when stale).
+    python("manyforge_link_schema/tools/generate_runtime_configuration.py",
+           *(["--check"] if not ctx.update else []), ctx=ctx)
+
+
+def step_history_schema(ctx: Context) -> None:
+    # OD-470 (bh) 117: the History payloads' closed shapes, a generated SCHEMA
+    # from manyforge_link_schema/data/*.yaml and p4.fbs (a data or P4 change
+    # regenerates it in the same commit; --check fails CI when stale).
+    python("manyforge_link_schema/tools/generate_history_schema.py",
+           *(["--check"] if not ctx.update else []), ctx=ctx)
+
+
+def step_error_catalog(ctx: Context) -> None:
+    # OD-561: the one error catalog (code, reason and event rows) renders the
+    # C++, Python, TypeScript and HTTP-status constants; --check fails when stale.
+    python("manyforge_core/tools/generate_error_catalog.py",
+           *(["--check"] if not ctx.update else []), ctx=ctx)
+
+
+# The frontend's generated link TypeScript (generate_link_schema.py --ts-out;
+# the workbench build writes it).
+LINK_TS_DIR = "manyforge_composer/frontend/src/generated/fbs"
+
+
+def step_link_generators(ctx: Context) -> None:
+    # OD-470 (bb): the encoders, catalogs, test-view descriptors, the
+    # Python/TypeScript bindings and the frontend's TypeScript are generated
+    # at build time, never checked in; CI runs the generators (in memory) on
+    # the current schemas. Where a build wrote the frontend's TypeScript (and
+    # the pinned flatc is here), --check compares it and --update rewrites it.
+    python("manyforge_link_schema/tools/generate_link_schema.py", "--check", ctx=ctx)
+    python("manyforge_link_schema/tools/generate_link_bindings.py", "--check", ctx=ctx)
+    flatc = Path(os.environ.get("MANYFORGE_FLATC", FLATC))
+    python("manyforge_link_schema/tools/generate_rest_schemas.py",
+           *([] if ctx.update else ["--check"]), ctx=ctx)
+    # The Python mirror of common.fbs TextCapacity (checked in, OD-642).
+    python("manyforge_link_schema/tools/generate_text_capacities.py",
+           *([] if ctx.update else ["--check"]), ctx=ctx)
+    if (ROOT / LINK_TS_DIR).is_dir() and flatc.is_file():
+        python("manyforge_link_schema/tools/generate_link_schema.py", "--ts-out", ROOT / LINK_TS_DIR,
+               "--flatc", flatc, *([] if ctx.update else ["--check"]), ctx=ctx)
+
+
+# The link schemas' evolution check (C7): each interface root must conform
+# to the schema of the newest release that has one (flatc --conform: no field
+# moved, retyped or given another default, no enum or union value
+# renumbered). The released schema is read from git (`git show <tag>:...`);
+# before the first release with the schema there is nothing to conform to.
+LINK_SCHEMA_DIR = "manyforge_link_schema/schema"
+LINK_SCHEMA_ROOTS = ("execution_command.fbs", "execution_reply.fbs", "execution_events.fbs",
+                     "execution_observations.fbs", "host_liveness.fbs", "host_management.fbs",
+                     "l1.fbs", "l2_link.fbs", "l3_link.fbs", "manager_command.fbs",
+                     "manager_command_reply.fbs", "manager_history.fbs",
+                     "manager_history_reply.fbs", "manager_status.fbs", "p1.fbs", "p1_reply.fbs",
+                     "p2.fbs", "p3.fbs", "p4.fbs", "browser_status.fbs", "viewer_live.fbs",
+                     "viewer_poses.fbs", "urgent_control.fbs")
+FLATC = "/opt/manyforge/flatbuffers-25.12.19/bin/flatc"
+
+
+def released_link_schema() -> tuple[str, list[str]] | None:
+    """The newest release tag holding the link schemas, and their files."""
+    tags = run("git", "tag", "--list", "v*", "--sort=-v:refname").split()
+    for tag in tags:
+        # Empty (exit 0) when the release has no such directory.
+        paths = run("git", "ls-tree", "--name-only", tag, f"{LINK_SCHEMA_DIR}/").split()
+        files = [Path(path).name for path in paths if path.endswith(".fbs")]
+        if files:
+            return tag, files
+    return None
+
+
+def step_link_schema_conform(ctx: Context) -> None:
+    released = released_link_schema()
+    if released is None:
+        # With no released baseline the compatibility check is vacuously
+        # complete. Only a missing tool should fail --require-native.
+        return
+    flatc = Path(os.environ.get("MANYFORGE_FLATC", FLATC))
+    if not flatc.is_file():
+        raise Skipped(f"needs the pinned flatc ({flatc}; the dev images install it)")
+    tag, files = released
+    with tempfile.TemporaryDirectory() as temp:
+        base = Path(temp) / "released"
+        out = Path(temp) / "out"
+        base.mkdir()
+        for name in files:
+            (base / name).write_text(run("git", "show", f"{tag}:{LINK_SCHEMA_DIR}/{name}"),
+                                     encoding="utf-8")
+        for root in LINK_SCHEMA_ROOTS:
+            if root not in files:
+                continue  # an interface new since the release: nothing to conform to
+            run(flatc, "--cpp", "-o", out, "-I", ROOT / LINK_SCHEMA_DIR,
+                "--conform", base / root, "--conform-includes", base,
+                ROOT / LINK_SCHEMA_DIR / root)
+
+
 def step_program_binding_transport(ctx: Context) -> None:
     python("manyforge_deployment/tools/generate_program_binding_transport.py",
            *(["--check"] if not ctx.update else []), ctx=ctx)
@@ -324,6 +433,10 @@ def step_maintained_occurrences(ctx: Context) -> None:
            check=not ctx.update, ctx=ctx)
 
 
+SCENARIO_ROOTS = ("examples", "manyforge_composer/backend/resources", "scripts/soak/stop_matrix",
+                  "qualification/mock", "qualification/isaac")
+
+
 def step_scenario_pins(ctx: Context) -> None:
     """Re-pin member digests, the checked-content digest and the source snapshot
     of every Scenario folder, with the Composer's own functions. Content is
@@ -333,7 +446,8 @@ def step_scenario_pins(ctx: Context) -> None:
     from manyforge_composer.backend import scenario_artifacts as sa  # noqa: PLC0415
 
     stale = []
-    for project in sorted((ROOT / "examples").glob("*.scenario")):
+    for project in sorted(project for folder in SCENARIO_ROOTS
+                          for project in (ROOT / folder).glob("*.scenario")):
         manifest_path = project / sa.SCENARIO_MANIFEST
         manifest = load_strict_json_yaml_bytes(manifest_path.read_bytes(),
                                                source=rel(manifest_path))
@@ -371,7 +485,7 @@ def step_scenario_pins(ctx: Context) -> None:
 
 
 def step_rest_contracts(ctx: Context) -> None:
-    for selector in ("structural-rest", "headless-rest", "mcp"):
+    for selector in ("structural-rest", "headless-rest", "mcp", "client-contract"):
         run(sys.executable, ROOT / "scripts/regen-public-contracts.py", selector,
             *(["--check"] if not ctx.update else []), stale_on_failure=not ctx.update)
 
@@ -398,6 +512,23 @@ STEPS = (
     Step("robot-defaults", step_robot_defaults,
          ("manyforge_core/include/manyforge_core/types/robot_defaults.generated.hpp",
           "manyforge_composer/backend/robot_defaults.py")),
+    Step("node-parameters", step_node_parameters,
+         ("manyforge_link_schema/schema/node_parameters.fbs",)),
+    Step("runtime-configuration", step_runtime_configuration,
+         ("manyforge_link_schema/schema/runtime_configuration.fbs",)),
+    Step("history-schema", step_history_schema,
+         ("manyforge_link_schema/schema/manager_history_closed.fbs",
+          "manyforge_link_schema/schema/operation_journal.fbs",
+          "manyforge_link_schema/schema/error_details.fbs")),
+    Step("error-catalog", step_error_catalog,
+         ("manyforge_core/include/manyforge_core/types/error_catalog.generated.hpp",
+          "manyforge_headless_api/error_codes.py",
+          "manyforge_headless_api/error_http_status.py",
+          "manyforge_composer/frontend/src/api/errorCatalog.generated.ts")),
+    Step("link-generators", step_link_generators,
+         ("manyforge_headless_api/rest_schemas.json",
+          f"{BEHAVIOR}/manyforge_behavior/text_capacities.py")),
+    Step("link-schema-conform", step_link_schema_conform, (), generated=False, native=True),
     Step("program-binding-transport", step_program_binding_transport,
          ("manyforge_headless_api/program_binding_transport.py",
           "manyforge_composer/frontend/src/types/programBindingTransport.generated.ts",
@@ -410,10 +541,12 @@ STEPS = (
          native=True),
     Step("maintained-occurrences", step_maintained_occurrences,
          (f"{MAINTAINED}/catalog/*/*.json", f"{MAINTAINED}/site_overlays/*.json")),
-    Step("scenario-pins", step_scenario_pins, ("examples/*.scenario/scenario.yaml",)),
+    Step("scenario-pins", step_scenario_pins,
+         tuple(f"{folder}/*.scenario/scenario.yaml" for folder in SCENARIO_ROOTS)),
     Step("rest-contracts", step_rest_contracts,
          ("docs/reference/REST_API.md", "docs/reference/HEADLESS_REST_API.md",
-          "docs/reference/MCP_RUNTIME_CONTRACT.md")),
+          "docs/reference/MCP_RUNTIME_CONTRACT.md",
+          "docs/reference/client_contract/*.json")),
 )
 
 

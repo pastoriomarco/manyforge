@@ -1,4 +1,5 @@
 import type { StartupScenarioNotice } from '../types/api';
+import { codedErrorDetail } from './componentPresentation';
 import type { WorkbenchNotice } from './workbenchNotices';
 
 /**
@@ -15,6 +16,6 @@ export function startupScenarioNotices(notice: StartupScenarioNotice | null): Wo
     title: notice.code === 'scenario_load_activation_not_confirmed'
       ? 'Startup project opened; its activation was not confirmed.'
       : 'Startup project was not opened.',
-    message: notice.message,
+    message: `${codedErrorDetail(notice)} Startup project: ${notice.path}`,
   }];
 }

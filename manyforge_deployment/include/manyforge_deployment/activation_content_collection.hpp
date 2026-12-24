@@ -60,7 +60,7 @@ struct ActivationContentReferences final {
 /// those name (transitively). A name
 /// counts as referenced when it occurs in a live document, so the rule keeps
 /// more rather than less. Build manifests and prepared activations are
-/// bounded elsewhere and never touched.
+/// bounded elsewhere (`trim_prepared_activations`) and never touched.
 ///
 /// The Manager calls this after each successful Apply. It holds the root's
 /// writer lock exclusively, so it never runs while a writer (a preparation,
@@ -74,6 +74,20 @@ struct ActivationContentReferences final {
     const std::filesystem::path &activation_root,
     const std::function<ActiveActivationContent()> &active,
     ActivationContentReferences &known);
+
+/// Remove every stored prepared activation (`prepared-activations/<hex>.json`)
+/// that `keep` does not name, except the most recently written one (OD-507
+/// (P2)). The Manager is the one caller: `keep` holds the prepared activations
+/// its Deployment candidate receipts name and the applied (and last accepted)
+/// one, so the receipt table's capacity bounds the store. The most recently
+/// written value is the preparation a client holds and has not previewed yet
+/// (Headless keeps one). Takes the writer lock exclusively without waiting,
+/// like the collection: false (nothing removed) while a writer holds it; the
+/// next trim removes what this one left. Nothing else removes a prepared
+/// activation, so a held one is never removed.
+[[nodiscard]] bool trim_prepared_activations(
+    const std::filesystem::path &activation_root,
+    const std::vector<core::ContentDigest> &keep);
 
 /// Shared hold of the activation root's writer lock for one preparation: from
 /// its first content write until its prepared activation is published (from

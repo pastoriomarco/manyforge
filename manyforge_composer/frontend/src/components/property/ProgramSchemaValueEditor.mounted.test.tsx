@@ -9,7 +9,7 @@ import type {
   ProgramAuthoringDocument,
   ProgramTreeNode,
 } from '../../types/api';
-import { ProgramSchemaValueEditor } from './ProgramSchemaValueEditor';
+import { ProgramSchemaValueEditor, defaultSchemaValue } from './ProgramSchemaValueEditor';
 import { firstCatalogSchemaValidationMessage } from '../../utils/catalogSchema';
 
 afterEach(() => {
@@ -108,6 +108,55 @@ const program = {
   blackboard: { namespaces: [], keys },
   parameters: [],
 } as unknown as ProgramAuthoringDocument;
+
+const TRIGGER_POINT_SCHEMA: CatalogJsonSchema = {
+  type: 'object', additionalProperties: false, required: ['from'],
+  properties: { from: { type: 'string', enum: ['start', 'end'] },
+    distance_m: { type: 'number', minimum: 0 }, time_s: { type: 'number', minimum: 0 } },
+  allOf: [{ oneOf: [{ required: ['distance_m'] }, { required: ['time_s'] }] }],
+};
+
+it('keeps trigger point units exclusive and preserves the other authored points', async () => {
+  const { host, created } = stubDom();
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(host as unknown as Element);
+  const onCommit = vi.fn();
+  const value = {
+    point: { from: 'end', distance_m: 0.02 },
+    point_if_blending_out: { from: 'end', time_s: 0.1 },
+  };
+  const schema = {
+    type: 'object', required: ['point'], additionalProperties: false,
+    properties: { point: TRIGGER_POINT_SCHEMA, point_if_not_blended_in: TRIGGER_POINT_SCHEMA,
+      point_if_blending_out: TRIGGER_POINT_SCHEMA },
+  };
+  try {
+    await act(() => root.render(<ProgramSchemaValueEditor schema={schema} value={value}
+      path="triggers[0]" disabled={false}
+      context={{ entry: setValue, node: { node_id: 'motion.move_to_pose', instance_id: 'move',
+        children: [], parameters: {} }, parameterId: 'triggers', program }}
+      onCommit={onCommit} />));
+    const measure = created.map(reactProps).find((props) => props?.value === 'distance_m' && props.onChange !== undefined);
+    expect(measure?.onChange).toBeDefined();
+    await act(() => measure?.onChange?.({ target: { value: 'time_s' } }));
+    expect(onCommit).toHaveBeenLastCalledWith({ ...value, point: { from: 'end', time_s: 0 } }, undefined);
+  } finally { await act(() => root.unmount()); }
+});
+
+it('only offers a start-relative point for motion that ends on a signal', async () => {
+  const { host, created } = stubDom();
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(host as unknown as Element);
+  try {
+    await act(() => root.render(<ProgramSchemaValueEditor schema={TRIGGER_POINT_SCHEMA}
+      value={{ from: 'start', distance_m: 0 }} path="triggers[0].point" disabled={false}
+      context={{ entry: setValue, node: { node_id: 'motion.move_until_signal', instance_id: 'seek',
+        children: [], parameters: {} }, parameterId: 'triggers', program }}
+      onCommit={vi.fn()} />));
+    expect(created.some((element) => element.nodeName === 'OPTION' && reactProps(element)?.value === '"start"')).toBe(true);
+    expect(created.some((element) => element.nodeName === 'OPTION' && reactProps(element)?.value === '"end"')).toBe(false);
+  } finally { await act(() => root.unmount()); }
+});
 
 const POSE: JsonValue = {
   frame_ref: { kind: 'cell_frame' },
@@ -521,6 +570,209 @@ describe('a mounted optional io wait timeout', () => {
       await type('2.5');
       expect(onCommit).toHaveBeenCalledWith(2.5);
       expect(onOmit).toHaveBeenCalledTimes(1);
+    } finally { await act(() => root.unmount()); }
+  });
+});
+
+describe('a mounted list of enum values', () => {
+  it('keeps the last required value chosen and commits the others in schema order', async () => {
+    const { host, created } = stubDom();
+    const onCommit = vi.fn();
+    const invalid: (string | null)[] = [];
+    const schema: CatalogJsonSchema = { type: 'array', minItems: 1, maxItems: 3,
+      items: { type: 'string', enum: ['absent', 'free', 'carried'] } };
+    const { createRoot } = await import('react-dom/client');
+    const root = createRoot(host as unknown as Element);
+    const boxes = () => created.map(reactProps).filter((props) => props?.type === 'checkbox');
+    const render = (value: JsonValue) => act(() => root.render(<ProgramSchemaValueEditor
+      schema={schema} value={value} disabled={false} path="succeed_when"
+      context={{ entry: { ...setValue, id: 'scene.check_object' }, node: { node_id: 'scene.check_object',
+        instance_id: 'check', parameters: { succeed_when: value }, children: [] },
+        parameterId: 'succeed_when', program }}
+      onCommit={onCommit} onInvalidChange={(message) => invalid.push(message)} />));
+    try {
+      await render(['free']);
+      expect(boxes().map((props) => [props!.checked, props!.disabled]))
+        .toEqual([[false, false], [true, true], [false, false]]);
+      await act(() => boxes()[2]!.onChange!({ target: { checked: true } }));
+      expect(onCommit.mock.calls.at(-1)?.[0]).toEqual(['free', 'carried']);
+      await render(['free', 'carried']);
+      expect(boxes().map((props) => props!.disabled)).toEqual([false, false, false]);
+      await act(() => boxes()[1]!.onChange!({ target: { checked: false } }));
+      expect(onCommit.mock.calls.at(-1)?.[0]).toEqual(['carried']);
+      expect(invalid.filter((message) => message !== null)).toEqual([]);
+    } finally { await act(() => root.unmount()); }
+  });
+});
+
+describe('a mounted scene shape', () => {
+  const positive: CatalogJsonSchema = { type: 'number', exclusiveMinimum: 0 };
+  const positiveVector: CatalogJsonSchema = {
+    type: 'array', minItems: 3, maxItems: 3, items: positive,
+  };
+  const when = (type: string, fields: string[]): CatalogJsonSchema => ({
+    if: { required: ['type'], properties: { type: { const: type } } },
+    then: { required: fields },
+  });
+  // The catalog's #/schema_types/shape as the composer serves it.
+  const shape: CatalogJsonSchema = {
+    type: 'object', additionalProperties: false, required: ['type'],
+    properties: {
+      type: { type: 'string', enum: ['box', 'sphere', 'cylinder', 'mesh'] },
+      box_dimensions_m: positiveVector,
+      sphere_radius_m: positive,
+      cylinder_radius_m: positive,
+      cylinder_height_m: positive,
+      mesh_resource_uri: { type: 'string' },
+      mesh_scale: positiveVector,
+    },
+    allOf: [
+      when('box', ['box_dimensions_m']),
+      when('sphere', ['sphere_radius_m']),
+      when('cylinder', ['cylinder_radius_m', 'cylinder_height_m']),
+      when('mesh', ['mesh_resource_uri']),
+    ],
+  };
+
+  function Owner({ initial, onCommit, onInvalidChange }: {
+    initial: JsonValue;
+    onCommit: (value: JsonValue) => void;
+    onInvalidChange: (message: string | null) => void;
+  }) {
+    const [value, setShape] = useState<JsonValue>(initial);
+    return (
+      <ProgramSchemaValueEditor schema={shape} value={value} disabled={false}
+        context={{ entry: { ...setValue, id: 'scene.upsert_object', parameters: [] }, node: {
+          node_id: 'scene.upsert_object', instance_id: 'upsert', parameters: {}, children: [],
+        }, parameterId: 'shape', program }}
+        path="shape"
+        onCommit={(next) => { onCommit(next); setShape(next); }}
+        onInvalidChange={onInvalidChange} />
+    );
+  }
+
+  async function mount(initial: JsonValue) {
+    const { host, created } = stubDom();
+    const onCommit = vi.fn();
+    const onInvalidChange = vi.fn();
+    const { createRoot } = await import('react-dom/client');
+    const root = createRoot(host as unknown as Element);
+    await act(() => root.render(
+      <Owner initial={initial} onCommit={onCommit} onInvalidChange={onInvalidChange} />,
+    ));
+    const numbers = () => created.filter((element) => element.tagName === 'INPUT'
+      && reactProps(element)?.type === 'number');
+    const type = (next: string) => act(() => reactProps(created.find((element) => (
+      element.tagName === 'SELECT'))!)!.onChange!({ target: { value: next } }));
+    const typeInto = (field: FakeNode, number: number) => act(() => reactProps(field)!.onChange!({
+      currentTarget: { valueAsNumber: number },
+    }));
+    return { root, created, numbers, type, typeInto, onCommit, onInvalidChange };
+  }
+
+  const buttonText = (element: FakeNode) => [reactProps(element)?.children].flat()
+    .filter((part) => typeof part === 'string').join('');
+
+  it('seeds a new shape as a valid box', () => {
+    expect(defaultSchemaValue(shape)).toEqual({ type: 'box', box_dimensions_m: [0.1, 0.1, 0.1] });
+    expect(firstCatalogSchemaValidationMessage(shape, defaultSchemaValue(shape), 'shape')).toBeNull();
+  });
+
+  it('offers no "Add" buttons: the chosen type shows its own fields', async () => {
+    const { root, created, numbers } = await mount({ type: 'box', box_dimensions_m: [0.1, 0.1, 0.1] });
+    try {
+      expect(created.filter((element) => element.tagName === 'BUTTON')
+        .map(buttonText).filter((text) => text.startsWith('Add'))).toEqual([]);
+      expect(numbers().map((field) => reactProps(field)?.value)).toEqual([0.1, 0.1, 0.1]);
+    } finally { await act(() => root.unmount()); }
+  });
+
+  it('replaces the shape with the chosen type\'s valid default', async () => {
+    const { root, type, onCommit, onInvalidChange } = await mount(
+      { type: 'box', box_dimensions_m: [0.1, 0.1, 0.1] },
+    );
+    try {
+      await type('sphere');
+      expect(onCommit.mock.calls.at(-1)?.[0]).toEqual({ type: 'sphere', sphere_radius_m: 0.05 });
+      await type('cylinder');
+      expect(onCommit.mock.calls.at(-1)?.[0])
+        .toEqual({ type: 'cylinder', cylinder_radius_m: 0.05, cylinder_height_m: 0.1 });
+      expect(onInvalidChange.mock.calls.at(-1)?.[0] ?? null).toBeNull();
+    } finally { await act(() => root.unmount()); }
+  });
+
+  it('keeps a stored box and edits one dimension in place', async () => {
+    const { root, numbers, typeInto, onCommit, onInvalidChange } = await mount(
+      { type: 'box', box_dimensions_m: [0.06, 0.015, 0.015] },
+    );
+    try {
+      expect(numbers().slice(-3).map((field) => reactProps(field)?.value)).toEqual([0.06, 0.015, 0.015]);
+      expect(onCommit).not.toHaveBeenCalled();
+      await typeInto(numbers().at(-1)!, 0.02);
+      expect(onCommit.mock.calls.at(-1)?.[0]).toEqual({ type: 'box', box_dimensions_m: [0.06, 0.015, 0.02] });
+      expect(onInvalidChange.mock.calls.at(-1)?.[0] ?? null).toBeNull();
+    } finally { await act(() => root.unmount()); }
+  });
+
+  it('reports a refused edit and does not commit it', async () => {
+    const { root, numbers, typeInto, onCommit, onInvalidChange } = await mount(
+      { type: 'sphere', sphere_radius_m: 0.05 },
+    );
+    try {
+      await typeInto(numbers().at(-1)!, 0);
+      expect(onCommit).not.toHaveBeenCalled();
+      expect(onInvalidChange.mock.calls.at(-1)?.[0]).toEqual(expect.any(String));
+      await typeInto(numbers().at(-1)!, 0.04);
+      expect(onCommit.mock.calls.at(-1)?.[0]).toEqual({ type: 'sphere', sphere_radius_m: 0.04 });
+      expect(onInvalidChange.mock.calls.at(-1)?.[0] ?? null).toBeNull();
+    } finally { await act(() => root.unmount()); }
+  });
+});
+
+describe('a mounted fixed numeric tuple', () => {
+  it('keeps a later position across the publication of an earlier one', async () => {
+    const { host, created } = stubDom();
+    const committed: JsonValue[] = [];
+    let publish: (value: JsonValue) => void = () => undefined;
+    // The stored value changes only by publication, never by the commit itself.
+    function Host() {
+      const [value, setStored] = useState<JsonValue>([0, 0, 0]);
+      useEffect(() => { publish = setStored; }, []);
+      return <ProgramSchemaValueEditor
+        schema={{ type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } }}
+        value={value} disabled={false} path="position_m"
+        context={{ entry: setValue, node: { node_id: setValue.id, instance_id: 'set',
+          parameters: {}, children: [] }, parameterId: 'position_m', program }}
+        onCommit={(next) => { committed.push(next); }} />;
+    }
+    const { createRoot } = await import('react-dom/client');
+    const root = createRoot(host as unknown as Element);
+    const field = (index: number) => created.filter((element) => element.tagName === 'INPUT'
+      && reactProps(element)?.type === 'number').slice(-3)[index]!;
+    const type = async (index: number, text: string) => {
+      const target = { value: text };
+      await act(() => { reactProps(field(index))!.onFocus!({ target, currentTarget: target }); });
+      await act(() => { reactProps(field(index))!.onChange!({ target, currentTarget: target }); });
+      await act(() => {
+        reactProps(field(index))!.onBlur!({ target, currentTarget: target, relatedTarget: null });
+      });
+    };
+    try {
+      await act(() => root.render(<Host />));
+      await type(0, '1');
+      await type(1, '2');
+      expect(committed).toEqual([[1, 0, 0], [1, 2, 0]]);
+
+      // Only the first commit is published so far.
+      await act(() => { publish([1, 0, 0]); });
+      expect(reactProps(field(1))?.value).toBe('2');
+      await type(2, '3');
+      expect(committed.at(-1)).toEqual([1, 2, 3]);
+
+      // Once published, a position follows the stored value again.
+      await act(() => { publish([1, 2, 3]); });
+      await act(() => { publish([4, 5, 6]); });
+      expect([0, 1, 2].map((index) => reactProps(field(index))?.value)).toEqual(['4', '5', '6']);
     } finally { await act(() => root.unmount()); }
   });
 });

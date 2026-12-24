@@ -22,6 +22,7 @@ import unicodedata
 from .identity import parse_application_start_id
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -31,7 +32,11 @@ from pydantic import (
 )
 
 
-CONTROL_PROTOCOL_VERSION = "manyforge.execution_control.v6"
+CONTROL_PROTOCOL_VERSION = "manyforge.execution_control.v7"
+# The version of the operator routes' committed OpenAPI contract
+# (docs/reference/client_contract/). A breaking change to those routes needs
+# a new version here and a CHANGELOG "API changes" entry.
+OPERATOR_API_SCHEMA_VERSION = "manyforge.operator_api.v1"
 EXECUTION_COMMAND_SCHEMA = "manyforge.execution_command.v2"
 EXECUTION_COMMAND_RECEIPT_SCHEMA = "manyforge.execution_command_receipt.v3"
 EXECUTION_CONTROL_PROJECTION_SCHEMA = "manyforge.execution_control_projection.v3"
@@ -276,9 +281,9 @@ class ExecutionCommandReceiptDTO(_StrictDTO):
 
 
 class ControlClientHelloDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
+    schema_version: str
     message_kind: Literal["client_hello"]
-    supported_versions: tuple[Literal["manyforge.execution_control.v6"]]
+    supported_versions: tuple[str, ...]
     client_incarnation: str
     source_label: str
 
@@ -302,7 +307,6 @@ class ControlClientHelloDTO(_StrictDTO):
 
 
 class ControlHeartbeatEchoDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["heartbeat_echo"]
     control_session_number: ControlSessionNumber
     client_sequence: str
@@ -317,7 +321,6 @@ class ControlHeartbeatEchoDTO(_StrictDTO):
 class ControlStateAppliedDTO(_StrictDTO):
     """Browser credit for one consumed replaceable state value."""
 
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["state_applied"]
     control_session_number: ControlSessionNumber
     state_sequence: str
@@ -331,7 +334,6 @@ class ControlStateAppliedDTO(_StrictDTO):
 class ControlClientIncidentDTO(_StrictDTO):
     """Strict non-authoritative browser-only incident transition."""
 
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["client_incident"]
     control_session_number: ControlSessionNumber
     client_sequence: str
@@ -363,7 +365,6 @@ class ControlClientIncidentDTO(_StrictDTO):
 
 
 class ExecutionControlCommandDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["command"]
     control_session_number: ControlSessionNumber
     client_sequence: str
@@ -386,7 +387,7 @@ class ExecutionControlCommandDTO(_StrictDTO):
 
 
 class ControlServerHelloDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
+    schema_version: Literal["manyforge.execution_control.v7"]
     message_kind: Literal["server_hello"]
     application_start_id: str
     control_session_number: ControlSessionNumber
@@ -397,8 +398,17 @@ class ControlServerHelloDTO(_StrictDTO):
     maximum_messages_per_second: Literal[64]
 
 
+class ControlErrorDTO(_StrictDTO):
+    # OD-548 (1), (2), C21.
+    """The one typed error frame sent before a close for a peer defect or
+    capacity: the error object of the control link (`control_link_closed`,
+    reason `protocol_violation`)."""
+
+    message_kind: Literal["error"]
+    error: dict[str, Any]
+
+
 class ControlHeartbeatChallengeDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["heartbeat_challenge"]
     control_session_number: ControlSessionNumber
     server_sequence: str
@@ -424,20 +434,40 @@ class ControlHeartbeatChallengeDTO(_StrictDTO):
         return self
 
 
+class HistoryWatermarkDTO(_StrictDTO):
+    application_start_id: str = Field(min_length=1)
+    last_sequence: int = Field(ge=0, le=MAXIMUM_SAFE_INTEGER)
+
+
+def _validate_shell_history(shell: dict[str, Any]) -> dict[str, Any]:
+    if shell.get("history") is not None:
+        HistoryWatermarkDTO.model_validate(shell["history"])
+    return shell
+
+
+ControlShell = Annotated[
+    dict[str, Any],
+    AfterValidator(_validate_shell_history),
+    Field(json_schema_extra={
+        "properties": {"history": {"anyOf": [
+            HistoryWatermarkDTO.model_json_schema(), {"type": "null"},
+        ]}},
+    }),
+]
+
+
 class ExecutionControlSnapshotDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["snapshot"]
     control_session_number: ControlSessionNumber
     server_sequence: str
     state_sequence: str
     received_client_sequence: str | None
     control: "ExecutionControlProjectionDTO"
-    shell: dict[str, Any]
+    shell: ControlShell
     complete: Literal[True]
 
 
 class ExecutionControlDeltaDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["delta"]
     control_session_number: ControlSessionNumber
     server_sequence: str
@@ -449,7 +479,7 @@ class ExecutionControlDeltaDTO(_StrictDTO):
     # Program fact and Composer-local deltas carry the Draft identity. Keeping
     # an unused control-only variant would make the generated and browser
     # contracts disagree for no operational benefit.
-    shell: dict[str, Any]
+    shell: ControlShell
 
     @model_validator(mode="after")
     def paired_owner_state(self) -> "ExecutionControlDeltaDTO":
@@ -484,7 +514,6 @@ class ExecutionControlDeltaDTO(_StrictDTO):
 
 
 class ExecutionCommandReceiptMessageDTO(_StrictDTO):
-    schema_version: Literal["manyforge.execution_control.v6"]
     message_kind: Literal["command_receipt"]
     control_session_number: ControlSessionNumber
     server_sequence: str
@@ -566,7 +595,6 @@ class ExecutionIngressStamp:
     received_server_sequence: int
     received_monotonic_ns: int
     trusted_principal_id: str | None = None
-    assurance: str | None = None
     # Authenticated issue-time expiry in this receiver's monotonic domain.
     # It is never renewed by queue admission or forwarded public timestamps.
     valid_until_monotonic_ns: int | None = None

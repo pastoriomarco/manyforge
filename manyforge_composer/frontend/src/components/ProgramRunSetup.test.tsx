@@ -97,7 +97,7 @@ describe('ProgramRunSetup', () => {
 
   it('shows only the owner-admitted speed per exact robot, with a reason when absent', () => {
     const speeds = parseProgramRunAdmittedSpeeds({
-      schema_version: 'manyforge.program_run_admitted_speeds.v2',
+      schema_version: 'manyforge.program_run_admitted_speeds.v3',
       application_start_id: '3f9a000000000001',
       display: '3f9a/run1',
       program_run_id: 1,
@@ -110,6 +110,8 @@ describe('ProgramRunSetup', () => {
         deployment_maximum_tcp_linear_speed_mps: 0.1,
         admitted_tcp_linear_speed_mps: 0.1,
       }],
+      truncated: false,
+      next_before_sequence: null,
     });
     const markup = renderToStaticMarkup(
       <ProgramRunSetup
@@ -132,7 +134,7 @@ describe('ProgramRunSetup', () => {
 
   it('rejects an admitted-speed response that is not exactly the owner rows', () => {
     expect(() => parseProgramRunAdmittedSpeeds({
-      schema_version: 'manyforge.program_run_admitted_speeds.v2',
+      schema_version: 'manyforge.program_run_admitted_speeds.v3',
       application_start_id: '3f9a000000000001',
       display: '3f9a/run1',
       program_run_id: 1,
@@ -140,13 +142,16 @@ describe('ProgramRunSetup', () => {
     })).toThrow();
     // The reply names its start and display form (contract 1.5 "Display").
     const valid = {
-      schema_version: 'manyforge.program_run_admitted_speeds.v2',
+      schema_version: 'manyforge.program_run_admitted_speeds.v3',
       application_start_id: '3f9a000000000001',
       display: '3f9a/run1',
       program_run_id: 1,
       targets: [],
+      truncated: true,
+      next_before_sequence: 77,
     };
     expect(parseProgramRunAdmittedSpeeds(valid).programRunId).toBe(1);
+    expect(parseProgramRunAdmittedSpeeds(valid).nextBeforeSequence).toBe(77);
     const { application_start_id: _start, ...withoutStart } = valid;
     void _start;
     expect(() => parseProgramRunAdmittedSpeeds(withoutStart)).toThrow();

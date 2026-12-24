@@ -8,7 +8,9 @@ from typing import Any
 import pytest
 
 from manyforge_headless_api.control_dispatch import HeadlessExecutionControlDispatch
+from manyforge_headless_api.tests.ingress_fed_dispatch import IngressFedDispatch
 from manyforge_headless_api.control_protocol import (
+    CONTROL_FRESHNESS_VALID_FOR_NS,
     EXECUTION_COMMAND_SCHEMA,
     ControlFreshnessAuthority,
     ControlProtocolError,
@@ -39,7 +41,7 @@ def _ingress(
         secret=b"x" * 32,
     )
 
-    def dispatch(request, stamp):
+    def dispatch(request, stamp, _cycle):
         stamps.append(stamp)
         return (
             ExecutionIngressResult(
@@ -53,7 +55,7 @@ def _ingress(
 
     return (
         ExecutionControlIngress(
-            projection=lambda: 7,
+            projection=lambda: {"execution_control_revision": 7},
             dispatch=dispatch,
             application_start_id=APPLICATION_START_ID,
             authority=authority,
@@ -91,10 +93,8 @@ def _request(
     )
 
 
-def _dispatch(service: Any) -> HeadlessExecutionControlDispatch:
-    return HeadlessExecutionControlDispatch(
-        service, RequestAdmission(APPLICATION_START_ID)
-    )
+def _dispatch(service: Any) -> IngressFedDispatch:
+    return IngressFedDispatch(service, RequestAdmission(APPLICATION_START_ID))
 
 
 def _stamp(transport_kind: str = "websocket") -> ExecutionIngressStamp:
@@ -114,7 +114,6 @@ def test_rest_and_local_adapters_share_one_ingress_and_result_contract() -> None
             _request(ingress, client_sequence=1),
             transport_kind="rest",
             trusted_principal_id="operator.1",
-            assurance="externally_authenticated",
         )
 
     async def submit_local():
@@ -122,7 +121,6 @@ def test_rest_and_local_adapters_share_one_ingress_and_result_contract() -> None
             _request(ingress, client_sequence=2),
             transport_kind="local",
             trusted_principal_id="plc.1",
-            assurance="configured_local_adapter",
         )
 
     try:
@@ -195,12 +193,12 @@ def test_freshness_is_aged_at_receipt_not_after_a_slow_owner_read() -> None:
     stamps: list[ExecutionIngressStamp] = []
     authority = ControlFreshnessAuthority(clock_ns=clock, secret=b"x" * 32)
 
-    def slow_projection() -> int:
+    def slow_projection() -> dict[str, int]:
         # The owner read before validation outlasts the whole lifetime.
         clock.now_ns += 2 * 750_000_000
-        return 7
+        return {"execution_control_revision": 7}
 
-    def dispatch(request, stamp):
+    def dispatch(request, stamp, _cycle):
         stamps.append(stamp)
         return (
             ExecutionIngressResult(
@@ -288,13 +286,13 @@ def test_stop_is_stamped_at_lane_admission_without_a_program_projection_read() -
         secret=b"x" * 32,
     )
 
-    def projection() -> int:
+    def projection() -> dict[str, int]:
         nonlocal projection_calls
         projection_calls += 1
         clock.now_ns += 100_000_000
-        return 7
+        return {"execution_control_revision": 7}
 
-    def dispatch(_request, stamp):
+    def dispatch(_request, stamp, _cycle):
         stamps.append(stamp)
         return (
             ExecutionIngressResult(
@@ -731,9 +729,11 @@ def test_receipt_names_the_formed_key_and_the_runner_row() -> None:
             return {"ok": True, "accepted": {}}
 
     service = Service()
-    dispatch = _dispatch(service)
+    dispatch = HeadlessExecutionControlDispatch(
+        service, RequestAdmission(APPLICATION_START_ID)
+    )
     ingress = ExecutionControlIngress(
-        projection=lambda: 7,
+        projection=dispatch.control_cycle,
         dispatch=dispatch,
         application_start_id=APPLICATION_START_ID,
         authority=ControlFreshnessAuthority(clock_ns=_Clock(), secret=b"x" * 32),
@@ -741,7 +741,7 @@ def test_receipt_names_the_formed_key_and_the_runner_row() -> None:
     )
     digest = "sha256:" + "a" * 64
     run = {
-        "scenario_id": "cell.demo",
+        "scenario_id": "cell-demo",
         "source_document_digest": digest,
         "expected_applied_record_digest": digest,
         "draft_program_revision": digest,
@@ -790,6 +790,142 @@ def test_receipt_names_the_formed_key_and_the_runner_row() -> None:
     assert key is not None and key[:16] == "40" + "00000000000005"
     assert int(key[16:], 16) >= 1
     assert service.requests[2].request_context.request_key == key
+
+
+def test_an_ordinary_command_reads_the_program_status_once_without_a_limit() -> None:
+    """W5 (OD-470 (z)) with decisions 120 and 129 (OD-470 (bi), (bj)): an
+    ordinary command makes one Program status read, in its lane job, that
+    waits for the runner's answer (no time limit); freshness, availability
+    and manual scope are judged on it; a named REST route's envelope is
+    formed from it, so a route-side revision never refuses the command
+    stale (0.4.1: `control_projection_stale`); a Stop reads none."""
+
+    class Service:
+        def __init__(self) -> None:
+            self.reads: list[bool] = []
+
+        def program_cycle_status(self, *, before_command: bool = False) -> dict[str, Any]:
+            self.reads.append(before_command)
+            return {
+                "execution_control_revision": 7,
+                "cycle_generation": 3,
+                "program_run_id": None,
+                "state": "idle_after_reset",
+                "allowed_commands": [
+                    {"command_kind": "program_run", "allowed": True, "disabled_reason": None}
+                ],
+            }
+
+        def program_run_start(self, request: Any) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "command": {
+                    "kind": "start",
+                    "request_key": request.request_key,
+                    "step": "admitting",
+                    "accepted_at_ns": "1763112345678901234",
+                    "end": None,
+                },
+            }
+
+        def execution_stop_all(self, request: Any, attribution: Any) -> dict[str, Any]:
+            return {"ok": True, "accepted": {}}
+
+    service = Service()
+    dispatch = HeadlessExecutionControlDispatch(
+        service, RequestAdmission(APPLICATION_START_ID)
+    )
+    clock = _Clock()
+    authority = ControlFreshnessAuthority(clock_ns=clock, secret=b"x" * 32)
+    stamps: list[ExecutionIngressStamp] = []
+
+    def stamped(request, stamp, cycle):
+        stamps.append(stamp)
+        return dispatch(request, stamp, cycle)
+
+    ingress = ExecutionControlIngress(
+        projection=dispatch.control_cycle,
+        dispatch=stamped,
+        application_start_id=APPLICATION_START_ID,
+        authority=authority,
+        clock_ns=clock,
+    )
+
+    def command(kind: str, payload: dict[str, Any]) -> ExecutionCommandRequestDTO:
+        return ExecutionCommandRequestDTO.model_validate(
+            {
+                "command_envelope": {
+                    "schema_version": EXECUTION_COMMAND_SCHEMA,
+                    "command_kind": kind,
+                    "source_label": "test",
+                    "control_session_number": 1,
+                    "client_sequence": "1",
+                    "freshness": authority.issue(
+                        execution_control_revision=7
+                    ).model_dump(mode="json"),
+                    "expected_execution_control_revision": 7,
+                },
+                "payload": payload,
+            }
+        )
+
+    digest = "sha256:" + "a" * 64
+    run = {
+        "scenario_id": "cell-demo",
+        "source_document_digest": digest,
+        "expected_applied_record_digest": digest,
+        "draft_program_revision": digest,
+    }
+
+    contexts: list[Any] = []
+
+    def form(freshness: Any) -> ExecutionCommandRequestDTO:
+        # A named REST route's command: formed from the one context issued
+        # for it, from the one read (never a stale route-side revision).
+        contexts.append(freshness)
+        return ExecutionCommandRequestDTO.model_validate(
+            {
+                "command_envelope": {
+                    "schema_version": EXECUTION_COMMAND_SCHEMA,
+                    "command_kind": "program_run",
+                    "source_label": "test",
+                    "control_session_number": None,
+                    "client_sequence": None,
+                    "freshness": freshness.model_dump(mode="json"),
+                    "expected_execution_control_revision": freshness.execution_control_revision,
+                },
+                "payload": {**run, "request_key": "ff" + "0123456789abcd" + "0011223344556677"},
+            }
+        )
+
+    async def exercise() -> tuple[list[list[bool]], Any, list[int]]:
+        reads = []
+        await ingress.submit(command("program_run", run), transport_kind="websocket")
+        reads.append(list(service.reads))
+        sequences = [int(authority.issue(execution_control_revision=7).issued_server_sequence)]
+        rest = await ingress.submit(form, transport_kind="rest")
+        sequences.append(int(authority.issue(execution_control_revision=7).issued_server_sequence))
+        reads.append(list(service.reads))
+        await ingress.submit(
+            command("stop_all", {"request_context": {"source_label": "test"}}),
+            transport_kind="websocket",
+        )
+        reads.append(list(service.reads))
+        return reads, rest, sequences
+
+    try:
+        reads, rest, sequences = asyncio.run(exercise())
+    finally:
+        ingress.close()
+    assert reads == [[True], [True, True], [True, True]]
+    assert rest.receipt.disposition == "received"
+    assert rest.receipt.execution_control_revision == 7
+    # Exactly one context issued for the REST command, from the read (as
+    # 0.4.1's one route-issued context), aged from its issue.
+    assert [context.execution_control_revision for context in contexts] == [7]
+    assert sequences[1] - sequences[0] == 2
+    assert int(contexts[0].issued_server_sequence) == sequences[0] + 1
+    assert stamps[1].valid_until_monotonic_ns == clock.now_ns + CONTROL_FRESHNESS_VALID_FOR_NS
 
 
 def test_a_hold_releasing_command_keeps_its_caller_bounded() -> None:
@@ -842,7 +978,6 @@ def test_a_hold_releasing_command_keeps_its_caller_bounded() -> None:
         received_server_sequence=1,
         received_monotonic_ns=1,
         trusted_principal_id="principal.operator",
-        assurance="authenticated:test",
     )
     try:
         keys = []
@@ -860,10 +995,9 @@ def test_a_hold_releasing_command_keeps_its_caller_bounded() -> None:
         assert dispatch.release_caller(keys[-1]) == {
             "request_key": keys[-1],
             "source_label": "test",
-            "transport_kind": "websocket",
-            "adapter_id": "manyforge.headless.websocket.v1",
-            "assurance": "authenticated:test",
-            "trusted_principal_id": "principal.operator",
+            "transport": "ws",
+            "assurance": "externally_authenticated",
+            "principal_id": "principal.operator",
         }
         assert dispatch.release_caller(keys[0]) is None  # dropped beyond eight
         assert all(dispatch.release_caller(key) is not None for key in keys[1:])
@@ -874,7 +1008,7 @@ def test_a_hold_releasing_command_keeps_its_caller_bounded() -> None:
                 kind="program_run",
                 client_sequence=20,
                 payload={
-                    "scenario_id": "cell.demo",
+                    "scenario_id": "cell-demo",
                     "source_document_digest": digest,
                     "expected_applied_record_digest": digest,
                     "draft_program_revision": digest,

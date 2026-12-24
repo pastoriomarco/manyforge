@@ -3,7 +3,8 @@
   "attachment_interfaces": [
     {
       "accepts_tags": [
-        "articulated-arm"
+        "articulated-arm",
+        "tool"
       ],
       "attachment_interface_id": "mount",
       "frame_role_id": "mount",
@@ -60,6 +61,7 @@
         }
       ],
       "grip_body_role_id": "gripper_collision",
+      "max_attached_objects": 1,
       "model_group_roles": [
         {
           "asset_model_group_role_id": "gripper",
@@ -82,7 +84,7 @@
     "model_role_id": "tool_model"
   },
   "component_type_id": "robotiq_2f_85.component",
-  "component_type_revision": "sha256:a32dc5de9ac806ff6245d6a5a14ed11d4916f9faf1177e426286c126f2111a0c",
+  "component_type_revision": "sha256:6d817e3e4f42d52a2792092405e49f5648a40c420b8b9afad71ff0e2d9732e9b",
   "model_mounts": [],
   "model_roles": [
     {

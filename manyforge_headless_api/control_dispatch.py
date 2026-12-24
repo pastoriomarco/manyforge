@@ -19,6 +19,7 @@ from typing import Any
 from pydantic import ValidationError
 
 
+from .activity_history import caller as history_caller
 from .control_protocol import (
     ExecutionCommandRequestDTO,
     ExecutionIngressResult,
@@ -77,11 +78,13 @@ _HOLD_RELEASING_KINDS = frozenset(
 )
 _MAXIMUM_RELEASE_CALLERS = 8
 # The alarm attribution's transport and adapter of each command transport.
-_ALARM_TRANSPORTS = {
-    "rest": ("http", "manyforge.headless.http.v1"),
-    "websocket": ("websocket", "manyforge.headless.websocket.v1"),
-    "ros2": ("ros2", "manyforge.headless.ros2.v1"),
-    "local": ("local", "manyforge.headless.local.v1"),
+# The History transport of an ingress that bound none (a REST command of the
+# Composer MCP adapter binds mcp, a control session binds ws).
+_INGRESS_TRANSPORTS = {
+    "rest": "http",
+    "websocket": "ws",
+    "ros2": "ros",
+    "local": "internal",
 }
 
 
@@ -110,15 +113,13 @@ class HeadlessExecutionControlDispatch:
         stamp: ExecutionIngressStamp,
         attribution: TrustedAttribution,
     ) -> None:
-        transport_kind, adapter_id = _ALARM_TRANSPORTS[stamp.transport_kind]
-        caller = {
-            "request_key": request_key,
-            "source_label": source_label,
-            "transport_kind": transport_kind,
-            "adapter_id": adapter_id,
-            "assurance": attribution.assurance,
-            "trusted_principal_id": attribution.principal_id,
-        }
+        # The one History caller, the request's own where it is bound.
+        named = history_caller(
+            request_key=request_key,
+            source_label=source_label,
+            principal_id=attribution.principal_id,
+        ) or {}
+        caller = {"transport": _INGRESS_TRANSPORTS[stamp.transport_kind], **named}
         with self._release_callers_lock:
             self._release_callers[request_key] = caller
             self._release_callers.move_to_end(request_key)
@@ -170,15 +171,20 @@ class HeadlessExecutionControlDispatch:
             return None
         return "manual_operation_scope_stale"
 
-    def control_revision(self) -> int:
-        cycle = self._service.program_cycle_status()
+    def control_cycle(self) -> Mapping[str, Any]:
+        """The one Program status read of an ordinary command (W5, decision
+        129), made in its lane job: its freshness, availability and
+        manual-scope checks use it. It waits for the runner's answer, with no
+        time limit (decision 120)."""
+
+        cycle = self._service.program_cycle_status(before_command=True)
         revision = cycle.get("execution_control_revision")
         if type(revision) is not int or revision < 1:
             raise HeadlessApiError(
                 "execution_control_projection_invalid",
                 "Program owner omitted its execution-control revision",
             )
-        return revision
+        return cycle
 
     def _caller_context(
         self,
@@ -343,12 +349,15 @@ class HeadlessExecutionControlDispatch:
         self,
         request: ExecutionCommandRequestDTO,
         stamp: ExecutionIngressStamp,
+        cycle_before: Mapping[str, Any] | None,
     ) -> tuple[ExecutionIngressResult, Mapping[str, Any] | None]:
+        """``cycle_before``: the command's one Program status read (W5),
+        ``None`` for a Stop, which never waits for it."""
+
         envelope = request.command_envelope
         stop = is_stop_command(envelope.command_kind)
         attribution = TrustedAttribution(
             principal_id=stamp.trusted_principal_id,
-            assurance=stamp.assurance or "unverified",
         )
         payload = dict(request.payload)
         # Only a session-less (HTTP) command carries the client's key and
@@ -384,7 +393,7 @@ class HeadlessExecutionControlDispatch:
         # semantic owner validates the exact target and current state, then
         # the state stream publishes the authoritative outcome.
         if not stop:
-            cycle_before = self._service.program_cycle_status(before_command=True)
+            assert cycle_before is not None
             allowed, reason = self._availability(cycle_before, envelope.command_kind)
             if not allowed:
                 return self._reduce_unavailable(request, cycle_before, reason)

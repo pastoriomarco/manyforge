@@ -4,6 +4,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <manyforge_core/types/typed_error.hpp>
 #include <string>
 
 #include "program_io_condition_compiler_internal.hpp"
@@ -14,7 +15,7 @@ const CanonicalValue &member(const CanonicalValue &value,
                              std::string_view name) {
   const auto *found = value.find_object_member(name);
   if (!found)
-    throw std::invalid_argument("retained_global_rule_invalid");
+    throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::retained_global_rule_invalid));
   return *found;
 }
 
@@ -22,15 +23,15 @@ const CanonicalValue &member(const CanonicalValue &value,
 // These diagnostics do not change the selection/refusal predicates.
 class GroupError final : public std::invalid_argument {
 public:
-  GroupError(std::string reason, std::string rule_id, std::string group_id)
+  GroupError(core::ErrorReason reason, std::string rule_id, std::string group_id)
       : std::invalid_argument(
             "Global interrupt rule " + rule_id +
-            (reason == "global_interrupt_program_binding_missing"
+            (reason == core::ErrorReason::global_interrupt_program_binding_missing
                  ? " requires an Applied Program to resolve execution group "
                  : " names an undeclared execution group ") + group_id),
-        reason(std::move(reason)), rule_id(std::move(rule_id)),
+        reason(reason), rule_id(std::move(rule_id)),
         group_id(std::move(group_id)) {}
-  std::string reason;
+  core::ErrorReason reason;
   std::string rule_id;
   std::string group_id;
 };
@@ -51,7 +52,7 @@ group_subjects(const std::vector<std::string> &groups,
           table.named_selections.begin(), table.named_selections.end(),
           [&](const auto &row) { return row.group_id == id; });
       if (selected == table.named_selections.end())
-        throw GroupError("global_interrupt_group_unbound", rule_id, id);
+        throw GroupError(core::ErrorReason::global_interrupt_group_unbound, rule_id, id);
       nodes.insert(selected->node_indices.begin(),
                    selected->node_indices.end());
     }
@@ -59,7 +60,7 @@ group_subjects(const std::vector<std::string> &groups,
   std::set<core::IoActivationMotionSubjectDTO> subjects;
   for (const auto index : nodes) {
     if (index >= table.nodes.size())
-      throw std::invalid_argument("global_interrupt_group_invalid");
+      throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::global_interrupt_group_invalid));
     for (const auto &effect : table.nodes[index].target_effects) {
       if (!effect.effectful ||
           effect.capability_id.value() != "execution.trajectory.execute")
@@ -70,7 +71,7 @@ group_subjects(const std::vector<std::string> &groups,
             return row.target == effect.target;
           });
       if (target == targets.end())
-        throw std::invalid_argument("global_interrupt_group_unbound");
+        throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::global_interrupt_group_unbound));
       const auto capability =
           std::find_if(target->capability_bindings.begin(),
                        target->capability_bindings.end(), [&](const auto &row) {
@@ -92,7 +93,7 @@ group_subjects(const std::vector<std::string> &groups,
           control->controllable_component_id !=
               target->target.component_id ||
           control->command_target_id != target->target.command_target_id)
-        throw std::invalid_argument("global_interrupt_group_unbound");
+        throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::global_interrupt_group_unbound));
       subjects.insert({control->controllable_component_id,
                        control->command_target_id, control->control_domain_id,
                        control->control_binding_id,
@@ -110,7 +111,7 @@ compile_retained_io_policies(const ProgramBindingContract *program,
   using Reply = core::Result<RetainedIoPolicyProjection>;
   try {
     if ((program == nullptr) != (binding == nullptr))
-      throw std::invalid_argument("global_interrupt_program_binding_missing");
+      throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::global_interrupt_program_binding_missing));
     if (program) {
       const auto &bound = binding->value();
       if (bound.program_revision != program->value().program_revision ||
@@ -118,7 +119,7 @@ compile_retained_io_policies(const ProgramBindingContract *program,
           bound.retained_bundle_id != retained_bundle.retained_bundle_id() ||
           bound.graph_revision !=
               retained_bundle.value().cell_graph.graph_revision)
-        throw std::invalid_argument("program_capture_product_mismatch");
+        throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::program_capture_product_mismatch));
     }
     RetainedIoPolicyProjection projection;
     const auto *configuration =
@@ -144,12 +145,11 @@ compile_retained_io_policies(const ProgramBindingContract *program,
           program == nullptr);
       if (!condition.ok()) {
         auto failure = condition.error();
-        const auto reason = failure.details.find("reason");
-        const auto key = failure.details.find("key");
-        if (program && reason != failure.details.end() &&
-            reason->second == "interrupt_condition_key_refused" &&
-            key != failure.details.end()) {
-          const auto &name = key->second;
+        const auto *blackboard =
+            core::DetailsOf<link::ErrorDetailsBlackboardT>(failure);
+        if (program && failure.code == "interrupt_condition_key_refused" &&
+            blackboard != nullptr) {
+          const auto &name = blackboard->key;
           const bool system =
               name == "node_outcome" || name.starts_with("node_outcome.") ||
               name == "interrupt_state" || name.starts_with("interrupt_state.") ||
@@ -157,11 +157,14 @@ compile_retained_io_policies(const ProgramBindingContract *program,
               name.starts_with("motion_group_state.");
           if (!system) {
             const auto rule_id = member(rule, "rule_id").as_string();
-            failure.details.emplace("condition_reason", reason->second);
-            failure.details["reason"] = "global_rule_key_undeclared";
-            failure.details.emplace("rule_id", rule_id);
-            failure.message +=
-                " (global rule " + rule_id + ", key " + name + ")";
+            link::ErrorDetailsInvalidRequestT details;
+            details.rule_id = rule_id;
+            details.key = name;
+            auto error = core::MakeError(
+                "invalid_request", core::ErrorReason::global_rule_key_undeclared,
+                std::move(details));
+            core::SetCause(error, std::move(failure));
+            return Reply::Err(std::move(error));
           }
         }
         return Reply::Err(std::move(failure));
@@ -173,7 +176,7 @@ compile_retained_io_policies(const ProgramBindingContract *program,
             const auto [known, inserted] =
                 referenced.emplace(key->name, input.value_kind);
             if (!inserted && known->second != input.value_kind)
-              throw std::invalid_argument("global_interrupt_key_type_conflict");
+              throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::global_interrupt_key_type_conflict));
           }
       core::IoActivationRuleScopeSelectionDTO selection =
           core::IoActivationAllMotionScopeDTO{};
@@ -182,7 +185,7 @@ compile_retained_io_policies(const ProgramBindingContract *program,
         if (scope.as_string() == "everything")
           selection = core::IoActivationEverythingScopeDTO{};
         else if (scope.as_string() != "all_motion")
-          throw std::invalid_argument("global_interrupt_scope_invalid");
+          throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::global_interrupt_scope_invalid));
       } else {
         std::vector<std::string> groups;
         for (const auto &name : member(scope, "execution_groups").as_array())
@@ -190,9 +193,9 @@ compile_retained_io_policies(const ProgramBindingContract *program,
         const auto &rule_id = member(rule, "rule_id").as_string();
         if (!program || !binding) {
           if (!groups.empty())
-            throw GroupError("global_interrupt_program_binding_missing",
+            throw GroupError(core::ErrorReason::global_interrupt_program_binding_missing,
                              rule_id, groups.front());
-          throw std::invalid_argument("global_interrupt_program_binding_missing");
+          throw core::TypedError(core::MakeError("invalid_request", core::ErrorReason::global_interrupt_program_binding_missing));
         }
         selection = core::IoActivationExecutionGroupsScopeDTO{
             binding->program_binding_id(), groups,
@@ -222,13 +225,13 @@ compile_retained_io_policies(const ProgramBindingContract *program,
       projection.referenced_deployment_blackboard_keys.push_back({name, kind});
     return Reply::Ok(std::move(projection));
   } catch (const GroupError &failure) {
-    return Reply::Err({"invalid_request", failure.what(),
-                       {{"reason", failure.reason}, {"rule_id", failure.rule_id},
-                        {"group_id", failure.group_id}}});
+    link::ErrorDetailsInvalidRequestT details;
+    details.rule_id = failure.rule_id;
+    details.group_id = failure.group_id;
+    return Reply::Err(
+        core::MakeError("invalid_request", failure.reason, std::move(details)));
   } catch (const std::exception &failure) {
-    return Reply::Err({"invalid_request",
-                       "Retained global interrupt rule is not qualified",
-                       {{"reason", failure.what()}}});
+    return Reply::Err(core::CauseOf<link::ErrorDetailsInvalidRequestT>(failure, "invalid_request", ""));
   }
 }
 

@@ -9,14 +9,20 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
+#include <controller_manager_msgs/msg/controller_manager_activity.hpp>
+#include <controller_manager_msgs/srv/switch_controller.hpp>
 
 #include <manyforge_core/component_stream_health.hpp>
 #include <manyforge_core/configured_robot_measured_state.hpp>
 #include <manyforge_core/execution_port_participant.hpp>
+#include <manyforge_core/generation_wake.hpp>
+#include <manyforge_core/time/ischeduler.hpp>
 #include <manyforge_core/types/component_lifecycle.hpp>
 #include <manyforge_core/types/component_state.hpp>
 #include <manyforge_core/types/tcp_entry.hpp>
@@ -24,6 +30,7 @@
 #include <manyforge_core/types/logical_scene_snapshot.hpp>
 #include <manyforge_roboplan/active_tcp.hpp>
 #include <manyforge_roboplan/controller_launch_artifacts.hpp>
+#include <manyforge_roboplan/controller_load_sequence.hpp>
 #include <manyforge_roboplan/retained_observed_state_channel.hpp>
 #include <manyforge_roboplan/retained_ros2_control_statistics_monitor.hpp>
 #include <manyforge_roboplan/ros2_control_component_state.hpp>
@@ -34,17 +41,17 @@
 #include <sensor_msgs/msg/joint_state.hpp>
 
 namespace manyforge::ros2_control_execution {
+class GraphEventObserver;
 class SelectedRosEndpointFacts;
 }
 
 namespace manyforge::roboplan_backend {
 
 namespace host_detail {
-struct Composition;
-struct ExecutionCompositionAccess;
-core::Result<void> ResetCompositionActiveTcps(Composition &, ExecutionCompositionAccess &);
+class AdmittedActiveTcpReset;
 }
 
+class ControllerSampleConsumer;
 class RetainedPlannerSceneProjection;
 struct DisplayJointSource;
 struct RetainedPreparedRobotMeasuredSources;
@@ -70,7 +77,8 @@ struct RetainedRos2ControlSwitchResult final {
 /// profile facts).
 struct RetainedRos2ControlArmController final {
   /// Absolute controller-manager node name: its `switch_controller` service
-  /// and `~/activity` topic.
+  /// and `~/activity` topic. The started launch occurrence's
+  /// (`ControllerLaunchProcess::controller_manager`, `.../controller_manager_g<N>`).
   std::string controller_manager;
   /// The trajectory controller's name inside that controller manager.
   std::string controller_name;
@@ -99,14 +107,6 @@ struct RetainedRos2ControlArmActivity final {
   friend bool operator==(const RetainedRos2ControlArmActivity &,
                          const RetainedRos2ControlArmActivity &) = default;
 };
-
-/// The joint state broadcaster of every generated controllers file. A vendor
-/// driver that deactivates all controllers while its robot is not ready
-/// deactivates it too; ManyForge never does. `SwitchArmHardware`
-/// switches it back on with the hardware when the driver's reactivation did
-/// not.
-inline constexpr std::string_view kJointStateBroadcasterControllerName =
-    "joint_state_broadcaster";
 
 enum class MockResetPositionPhase {
   kSwitchingToWriter,
@@ -139,23 +139,6 @@ using MockResetPositionStepDeadline = std::chrono::steady_clock::time_point;
 /// absolute deadline; no new overall Reset budget or timer is introduced.
 using MockResetPositionPhaseCallback = std::function<core::Result<void>(
     const MockResetPositionTransition &, MockResetPositionStepDeadline)>;
-
-/// Host sequencing of the arm controller around a lane-specific guard (the
-/// Isaac command-age guard). Every member is required.
-struct RetainedRos2ControlArmGuardHooks final {
-  /// Every motion path of the arm (goals and replacements) is admitted
-  /// only while this holds.
-  std::function<bool()> motion_admitted;
-  /// Run before every activation; an error refuses it before effect.
-  std::function<core::Result<void>()> before_activation;
-  /// The operator's Recover of the arm (the Reset after a trip).
-  std::function<void()> on_recover;
-  /// A guard fault awaiting the operator (reported as a `fault` cause).
-  std::function<std::optional<std::string>()> fault;
-  /// Optional: stops and joins the guard's own worker, which polls this
-  /// handle. The last external owner calls it first, off that worker.
-  std::function<void()> stop{};
-};
 
 /// The robot's tool context with the TCP at a compiled frame, or at
 /// its default TCP when absent (the flange without one).
@@ -204,8 +187,8 @@ struct RetainedMeasuredJointStateLane final {
   /// `freshness_budget_ns`, message-stamp liveness).
   core::StreamSeverityDTO stream_severity;
   /// Mock grippers (stock ParallelGripperCommand) only: the gripper's
-  /// `gripper_feedback` stream rides this lane. Its sample is the gripper
-  /// joint in this JointState; defaults are the component's row. Isaac
+  /// `gripper_feedback` stream rides this lane. Its sample contains every
+  /// physical gripper joint in one JointState. Isaac
   /// grippers record their raw feedback in the gripper backend instead.
   std::optional<core::StreamDeclarationDTO> gripper_feedback_stream;
 
@@ -352,12 +335,14 @@ public:
   /// `bindings` are every gripper target of the component (a generated
   /// tool has one per jaw pair), all configured in the one `gripper`
   /// backend: one transport, one backend, each target its own channel.
+  /// Physical controllers follow binding order, on one manager. No controllers
+  /// for a local owner or a bridge.
   [[nodiscard]] core::Result<void> BindGripperOnly(
       std::shared_ptr<ros2_control_execution::Ros2TransportResources> resources,
       core::IClock& clock,
       std::unique_ptr<ros2_control_execution::Ros2GripperCommandBackend> gripper,
       const std::vector<core::RuntimeParticipantBinding>& bindings,
-      RetainedRos2ControlArmController controller,
+      std::vector<RetainedRos2ControlArmController> controllers,
       std::shared_ptr<core::IClock> clock_owner = {},
       std::optional<RetainedMeasuredJointStateLane> measured_lane = {});
 
@@ -419,8 +404,6 @@ public:
       std::shared_ptr<PreparedMeasuredStateSources> installed,
       std::shared_ptr<ros2_control_execution::Ros2TransportResources> candidate,
       std::shared_ptr<ros2_control_execution::SelectedRosEndpointFacts> candidate_activity = {});
-  [[nodiscard]] core::Result<void> CommitMeasuredOwnerRebind(
-      const std::shared_ptr<StagedMeasuredOwnerRebind> &stage);
   /// Validate the measured slots under handle/storage locks and invoke an
   /// enclosing no-throw commit before publishing the measured replacement.
   [[nodiscard]] bool CommitMeasuredOwnerRebindWith(
@@ -431,9 +414,6 @@ public:
       const std::shared_ptr<StagedMeasuredOwnerRebind> &stage);
   [[nodiscard]] bool OwnsPreparedMeasuredSource(
       const std::shared_ptr<PreparedMeasuredStateSources> &source) const;
-
-  /// Installs the lane guard's hooks; only before `StartBackend`.
-  void InstallGuardHooks(RetainedRos2ControlArmGuardHooks hooks);
 
   /// The vendor family's tool-context hook and the
   /// robot's tool context sources, which the hook applies at Enable (the
@@ -511,9 +491,13 @@ public:
   /// a move that fails later keeps it. An error refuses the motion
   /// before effect with the Active TCP unchanged. Mock, Isaac and the checkbox
   /// off: the commit alone.
+  /// OD-619: the step runs as the robot's re-arm action and is never cut;
+  /// `stop` (the motion's Stop) ends only this call's wait for it (an
+  /// error; the participant then refuses the goal as stopped).
   [[nodiscard]] core::Result<void>
   ApplyMotionToolContext(const core::TcpEntryReferenceDTO &entry,
-                         const std::optional<core::ProgramBindingId> &program_binding = {});
+                         const std::optional<core::ProgramBindingId> &program_binding = {},
+                         std::stop_token stop = {});
 
   /// Active TCP: reset to the End-effector TCP
   /// (Program Reset with "reload initial scene", `simulation.reset`, an
@@ -532,19 +516,26 @@ public:
   /// The same update from the payload follower (a worker): it waits for a
   /// step in flight instead of being refused.
   [[nodiscard]] core::Result<void> FollowLatestCommittedToolPayload();
-  [[nodiscard]] core::Result<void> ApplyCommittedToolPayload(
-      const CommittedSceneSourceFn &read);
 
-  /// The participant's pre-planning sync of an admitted motion: after a
-  /// tool-context send that may have re-armed the robot, binds the
-  /// controllers its driver reactivated (see `RebindAfterRearm`) before the
-  /// motion is planned. Ok with nothing pending. A failure refuses the motion
-  /// before effect.
+  /// The participant's pre-planning sync of an admitted motion, and the
+  /// motion's tool-context step after its re-arm wait: after a tool-context
+  /// send that may have re-armed the robot without its rebind, binds the
+  /// controllers its driver reactivated (see `RebindAfterRearm`). Ok with
+  /// nothing pending or while a re-arm action runs (it owns its rebind). A
+  /// failure refuses the motion before effect.
   [[nodiscard]] core::Result<void> RebindPendingRearm();
 
+  /// OD-619: a motion's re-arm action (TCP offset send, re-arm, rebind,
+  /// Active TCP commit) runs to its end, also after its motion's Stop. It
+  /// holds the robot's arm step. Lock-free (xArm `Arming()`).
+  [[nodiscard]] bool RearmInFlight() const;
+  /// OD-619: true once no re-arm action runs; false at `stop` or `deadline`
+  /// first. Lifecycle actions and a motion's tool-context step await it.
+  [[nodiscard]] bool AwaitRearmAction(const std::stop_token &stop,
+                                      std::optional<std::chrono::steady_clock::time_point> deadline);
+
 private:
-  friend core::Result<void> host_detail::ResetCompositionActiveTcps(
-      host_detail::Composition &, host_detail::ExecutionCompositionAccess &);
+  friend class host_detail::AdmittedActiveTcpReset;
   // Only the direct method or the all-member host admission may enter here.
   [[nodiscard]] core::Result<void> ResetActiveTcpAdmitted();
   /// The caller holds a step that excludes payload sends (a `kToolPayload`
@@ -556,7 +547,9 @@ private:
   /// reactivates the controllers itself): wait, at most the hook's
   /// `rearm_bound`, for the controller manager to report the hardware, the
   /// trajectory controller and the broadcaster active, then bind the
-  /// reactivated controller on a new epoch. Caller holds a `kArm` `SerializedStep`.
+  /// reactivated controller on a new epoch. Both waits are woken by the
+  /// activity report and the graph event (`WaitObserved`), never polled.
+  /// Caller holds a `kArm` `SerializedStep`.
   [[nodiscard]] core::Result<void> RebindAfterRearm(std::chrono::nanoseconds bound);
   /// Active TCP: with `send`, the vendor adapter's TCP step at `tcp_frame`
   /// (none: no TCP) and its settle; then the commit of `entry` (none: the
@@ -591,9 +584,9 @@ public:
   /// launch's `output_tail` fault detail (memory only).
   void InstallControllerProcessFaultSource(
       std::function<std::optional<std::string>()> source,
-      std::function<core::Result<std::optional<std::string>>()> health_source =
+      std::function<core::Result<std::optional<Ros2ControlProcessExit>>()> health_source =
           {},
-      std::function<std::string()> output_tail = {});
+      std::function<core::ExternalText()> output_tail = {});
   /// Exact local Kernel callbacks for a fault-owner rebuild. The host binds
   /// these once to the Kernel paired with this handle. The assessment must
   /// match both the participant execution and its observation boundary.
@@ -609,8 +602,8 @@ public:
   /// Host-owned non-blocking exclusion for direct TCP effects.
   void InstallTransportEffectClaim(
       std::function<core::Result<std::shared_ptr<void>>()> claim);
-  /// Existing runtime authority supplies and revalidates its installed
-  /// measured-source record across an owner rebuild.
+  /// Each view supplies and revalidates its installed measured-source record
+  /// across an owner rebuild. The component's first view owns the commit hook.
   void InstallMeasuredSourceRecoveryHooks(
       std::function<std::shared_ptr<const RetainedPreparedRobotMeasuredSources>()> snapshot,
       std::function<bool(const std::shared_ptr<const RetainedPreparedRobotMeasuredSources> &)> matches);
@@ -630,45 +623,71 @@ public:
   /// Called under the host's accepted exclusive recovery permit.
   [[nodiscard]] core::ActionResult RecoverFaultedOwner(
       TransportOwners expected, std::stop_token stop, TransportOwners &replacement);
-  /// The bring-up bound: the component's controller launch, started at
-  /// `started_at`, has `settled` (every spawner it started has exited) within
-  /// `span`. A Prepare first waits for it (`WaitForControllerLaunch`); only
-  /// then does the component's lifecycle command time apply. Only before
-  /// `StartBackend`; at most once.
-  void InstallControllerLaunchSettle(std::function<bool()> settled,
-                                     std::chrono::steady_clock::time_point started_at,
-                                     std::chrono::steady_clock::duration span);
-  /// Driver restart: the restarted launch (started at
-  /// `started_at`) settles within the installed span. Nothing without an
-  /// installed settle source.
-  void ReplaceControllerLaunchSettle(std::function<bool()> settled,
-                                     std::chrono::steady_clock::time_point started_at);
-  /// Waits until the installed launch has settled; `component_launch_not_settled`
-  /// at its bound. Nothing to wait for without an installed launch.
+  /// The component's controller launch (OD-488, OD-620): its occurrence's
+  /// `load` state and the `controllers` this handle loads into its
+  /// controller manager, started at `started_at`; discovery is bounded by
+  /// `span` from then. The handle owns the load: once started
+  /// (`StartBackend`) it loads them by itself, event-driven on `scheduler`'s
+  /// Lifecycle lane (graph event, replies, controller-manager loss, the
+  /// launch's exit through `ControllerLaunchExitWatch`, its deadlines); no
+  /// thread waits for it. Only before `StartBackend`; at most once.
+  void InstallControllerLaunch(std::shared_ptr<ControllerLoadState> load,
+                               std::vector<ControllerLoadEntry> controllers,
+                               std::chrono::steady_clock::time_point started_at,
+                               std::chrono::steady_clock::duration span,
+                               std::shared_ptr<core::IScheduler> scheduler);
+  /// Driver restart: the restarted occurrence's `load` state, started at
+  /// `started_at`, within the installed span, and its own
+  /// `controller_manager` (`ControllerLaunchProcess::controller_manager`):
+  /// every controller-manager client and subscription of this handle binds to
+  /// it, so the stopped manager is never taken for it. The new endpoints and
+  /// the occurrence are published together; its load starts only after an
+  /// activity report received on the new manager's `/activity` (OD-620 (5)).
+  /// Nothing without an installed launch. A load this handle began for the
+  /// stopped occurrence ends `ros2_control_handle_retired`. When the endpoints
+  /// cannot be created (owner closing or faulted: its typed error; a ROS
+  /// creation error: `component_driver_restart_failed` with its text) the
+  /// occurrence is published without endpoints, its load already ended with
+  /// that error, which is then thrown as a TypedError.
+  void ReplaceControllerLaunch(std::shared_ptr<ControllerLoadState> load,
+                               std::chrono::steady_clock::time_point started_at,
+                               const std::string &controller_manager);
+  /// The `switch_controller` client of the controller manager this handle is
+  /// bound to (its launch's running occurrence); null before `StartBackend`.
+  /// A vendor adapter's own controller switch sends on it.
+  [[nodiscard]] rclcpp::Client<controller_manager_msgs::srv::SwitchController>::SharedPtr
+  ControllerSwitchClient() const;
+  /// The installed launch's exit watch: the host registers it on the
+  /// launch process (`ControllerLaunchProcess::watch_exit`) at install and
+  /// at each restart; the exit then ends a pending or running load at once.
+  [[nodiscard]] std::shared_ptr<const std::function<void()>> ControllerLaunchExitWatch() const;
+  /// Prepare and xArm Connect: await the installed launch's load (OD-620).
+  /// None once loaded or without an installed launch. An ended load, every
+  /// caller the same (C18): a controller-manager call's end is that call's
+  /// error with its controller and service (OD-628); any other end is
+  /// `component_launch_not_settled` with the load's stored typed cause. `stop` ends only this wait
+  /// (`ros2_control_controller_load_cancelled`); the load continues. The
+  /// wait is bounded by the load's own deadlines.
   [[nodiscard]] std::optional<RetainedRos2ControlSwitchResult>
-  WaitForControllerLaunch(std::stop_token cancellation) const;
-  /// Whether the installed launch is still starting: not settled, its process
-  /// not exited, and within its bound. False without an installed launch.
+  AwaitControllerLoad(std::stop_token stop);
+  /// Whether the installed launch is still starting: within its bring-up
+  /// bound, its process not exited and its load not ended (pending, loading
+  /// or loaded: its driver may not have reported yet). False without an
+  /// installed launch.
   [[nodiscard]] bool ControllerLaunchSettling() const;
+  /// The current launch exhausted its load attempt. Its process may still be alive.
+  [[nodiscard]] bool ControllerLoadEnded() const;
+  /// Why it ended; none while it did not, or without a known cause.
+  [[nodiscard]] std::optional<core::ErrorDTO> ControllerLoadEndCause() const;
   /// Whether the installed launch's process has exited by itself (its health
   /// source reports an exit; not during a stop this host ordered). False
   /// without an installed launch. A pure read of the cached exit.
   [[nodiscard]] bool ControllerLaunchExited() const;
-  /// Cache the already captured diagnostic of this exact process occurrence.
-  /// The host checks its installed handle/process under the existing fence;
-  /// construction/encoding occurs outside all observation/control locks.
-  [[nodiscard]] bool CacheControllerProcessIncidentDiagnostic(
-      std::string incident_id,
-      std::shared_ptr<const content_identity::CanonicalValue> snapshot);
-  [[nodiscard]] bool
-  HasControllerProcessIncidentDiagnostic(const std::string &incident_id) const;
-  /// Whether this exact handle/process occurrence already caches its first
-  /// exit snapshot. This makes no claim about durable incident persistence.
-  [[nodiscard]] bool HasControllerProcessIncidentDiagnostic() const;
 
-  /// Called on the transport executor, at the lane's state rate, with every
-  /// new controller sample of the current binding epoch (the arm's
-  /// commanded-state publication). Only before `StartBackend`.
+  /// Called on the arm's sample consumer thread (off the ROS callbacks) once
+  /// per new controller sample of the current binding epoch, when the state
+  /// path stores it (the arm's commanded-state publication; OD-499 (58)).
+  /// Only before `StartBackend`.
   void InstallSampleObserver(
       std::function<void(const core::ExecutionControllerSampleDTO &)> observer);
 
@@ -683,8 +702,8 @@ public:
   /// restarted; its exit is now read from the new process's sources.
   void ReplaceControllerProcessFaultSource(
       std::function<std::optional<std::string>()> source,
-      std::function<core::Result<std::optional<std::string>>()> health_source,
-      std::function<std::string()> output_tail = {});
+      std::function<core::Result<std::optional<Ros2ControlProcessExit>>()> health_source,
+      std::function<core::ExternalText()> output_tail = {});
 
   /// Verify the live factory-bound participant and its current sealed physical
   /// bindings.
@@ -831,10 +850,38 @@ private:
   void ActivateStagedMachineOwner(const std::shared_ptr<StagedMachineOwner> &stage);
   struct GripperOnlyState;
   class ArmPort;
+  struct ControllerManagerEndpoints;
+  /// The endpoints of one controller-manager occurrence (`occurrence`: their
+  /// callbacks count only while it is `controller_manager_occurrence_`), each
+  /// entity an owner borrow (`retain_entity`). Before start or on the owner.
+  [[nodiscard]] ControllerManagerEndpoints MakeArmControllerManagerEndpoints(
+      ros2_control_execution::Ros2TransportResources &owner, std::uint64_t occurrence,
+      const RetainedRos2ControlArmController &controller,
+      const std::optional<RetainedRos2ControlArmController> &gripper_controller,
+      const std::optional<MockResetPositionTarget> &reset_target,
+      const std::shared_ptr<ros2_control_execution::SelectedRosEndpointFacts> &endpoint_facts,
+      double update_rate_hz);
+  [[nodiscard]] ControllerManagerEndpoints MakeGripperOnlyControllerManagerEndpoints(
+      ros2_control_execution::Ros2TransportResources &owner, std::uint64_t occurrence,
+      const std::string &manager,
+      const std::shared_ptr<ros2_control_execution::SelectedRosEndpointFacts> &endpoint);
+  void SwapControllerManagerEndpointsLocked(ControllerManagerEndpoints &endpoints);
+  /// A callback of the endpoints of `occurrence` counts only while it is the
+  /// bound one (lock-free).
+  [[nodiscard]] bool ControllerManagerOccurrenceCurrent(std::uint64_t occurrence) const noexcept;
+  /// OD-620 (5): an activity message received from `occurrence`'s manager
+  /// (never a matched count or a reset): a relaunched load may start. False
+  /// when `occurrence` is no longer the bound one (the message is ignored).
+  [[nodiscard]] bool NoteControllerManagerReport(std::uint64_t occurrence);
 
   // Test access to the current epoch owner, without exposing it publicly.
   std::shared_ptr<ros2_control_execution::Ros2TransportResources>
   TestEpochResources() const;
+
+  [[nodiscard]] bool CommitMeasuredSources(
+      std::span<const std::shared_ptr<StagedMeasuredOwnerRebind>> stages,
+      bool (*commit)(void *) noexcept, void *context,
+      const std::shared_ptr<ros2_control_execution::Ros2TransportResources> &failed_dependency);
 
   [[nodiscard]] static rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr
   CreateMeasuredSubscription(
@@ -851,11 +898,16 @@ private:
 
   void ObserveActivity(
       RetainedRos2ControlArmActivity activity,
-      std::optional<RetainedRos2ControlArmActivity> gripper_activity = {});
+      std::optional<RetainedRos2ControlArmActivity> gripper_activity = {},
+      const controller_manager_msgs::msg::ControllerManagerActivity *tool_sample = nullptr,
+      std::optional<std::uint64_t> occurrence = std::nullopt);
   [[nodiscard]] core::Result<std::shared_ptr<void>> EnterTransportEffect() const;
   /// Graph refresh stays on the existing NRT Observe/observer path; health
   /// only consumes the maintained endpoint facts.
   void RefreshEndpointFacts();
+  /// The sample consumer's step: the current epoch's latest sample to the
+  /// sample observer when it is new, then `reset_wake`.
+  void ObserveNewSample(const std::shared_ptr<RetainedObservationWake> &reset_wake);
   [[nodiscard]] std::optional<core::ErrorDTO> ReadEndpointDiagnostic() const;
   void PublishReadinessLocked();
   /// The lifecycle of a gripper without a controller manager (the Isaac
@@ -872,29 +924,43 @@ private:
       std::unique_lock<std::mutex> &lock, std::chrono::steady_clock::time_point deadline);
   /// One hardware-state request, allowed min(the call cap, `step_deadline`):
   /// no answer within it is `ros2_control_hardware_state_timeout` (the
-  /// connection lost).
+  /// connection lost). Its reply is its result; an ok reply sets the known
+  /// hardware state.
   [[nodiscard]] RetainedRos2ControlSwitchResult
   SendHardwareState(bool active, std::stop_token cancellation,
                     std::optional<MockResetPositionStepDeadline> step_deadline);
   /// One strict switch of one controller. Every lifecycle action passes
   /// `lifecycle_deadline` (the component's lifecycle command time): no answer
-  /// by it is an uncertain outcome.
+  /// by it is an uncertain outcome. Its reply is its result.
   [[nodiscard]] RetainedRos2ControlSwitchResult
   SendSwitch(bool activate, std::stop_token cancellation,
-             std::optional<std::string> selected_controller,
              std::optional<MockResetPositionStepDeadline> lifecycle_deadline);
-  /// After an answered switch or hardware transition, waits
-  /// until `deadline` for the controller manager's activity report to show
-  /// the `activate`/`deactivate` controllers and, if given, the arm hardware
-  /// in the requested states. A report that doesn't come by then (or a Stop
-  /// meanwhile) is `component_action_result_not_observed`. Controllers this
-  /// handle doesn't observe are not waited for.
-  [[nodiscard]] std::optional<RetainedRos2ControlSwitchResult>
-  WaitForReportedActivity(const std::vector<std::string> &activate,
-                          const std::vector<std::string> &deactivate,
-                          std::optional<bool> hardware_active,
-                          const std::stop_token &cancellation,
-                          std::chrono::steady_clock::time_point deadline);
+  /// A strict switch answered ok performed it (OD-488 (5, 29)): this
+  /// handle's known controller states take the reply's at once, and the
+  /// readiness is published. The activity report confirms them later.
+  void ApplySwitchReply(const std::vector<std::string> &activate,
+                        const std::vector<std::string> &deactivate);
+  /// ApplySwitchReply's state change, `mutex_` held (no notification).
+  void ApplySwitchReplyLocked(const std::vector<std::string> &activate,
+                              const std::vector<std::string> &deactivate);
+  /// OD-620: one run of the launch load's stepper, on the Lifecycle lane
+  /// (`launch_load_wake_`): memory work and at most one non-blocking send.
+  void StepControllerLoad();
+  /// Posts the stepper (any thread, ROS callbacks included; never waits).
+  void PostControllerLoad() const noexcept;
+  /// A run of the stepper at `at` (a discovery bound or a call cap).
+  void ScheduleControllerLoadAt(std::chrono::steady_clock::time_point at);
+  /// Handle closing (Q3): a load this handle began runs to its end, until
+  /// `deadline`; then it ends unknown. A pending one stays pending.
+  void EndControllerLoadOnClose(std::chrono::steady_clock::time_point deadline);
+  /// The observed state may have changed (activity report, graph event,
+  /// a reply): wakes every `WaitObserved` (lock-free).
+  void NotifyObservation() const noexcept;
+  /// OD-644 (removable when the RMW raises an event on a client match): a
+  /// pending load, or a lifecycle switch step, waits on a controller-manager
+  /// service that is listed in the graph but not ready (not yet matched).
+  /// The graph observer re-checks while it holds.
+  [[nodiscard]] bool ControllerServicesAwaitMatch() const;
   [[nodiscard]] RetainedRos2ControlSwitchResult
   SendControllerSwitch(std::vector<std::string> activate,
                        std::vector<std::string> deactivate,
@@ -947,6 +1013,13 @@ private:
     const SerializedStepKind kind_;
     bool admitted_{false};
   };
+  /// OD-619: runs `ChangeActiveTcp` with the admitted `step` on its own
+  /// thread to its end; `stop` ends only the caller's wait. A Stop before
+  /// it starts prevents it.
+  struct RearmAction;
+  [[nodiscard]] core::Result<void> RunRearmAction(
+      std::unique_ptr<SerializedStep> step, core::TcpEntryReferenceDTO entry,
+      std::string frame, core::ActiveTcpChangeSource source, std::stop_token stop);
   /// A motion start meeting a lifecycle step it must not wait behind.
   [[nodiscard]] bool MotionStartMeetsLifecycleStepLocked(SerializedStepKind kind) const;
   /// The payload update of a motion start (`kMotionStart`) or of the
@@ -960,6 +1033,21 @@ private:
   std::condition_variable serialized_step_released_;
   const std::shared_ptr<RetainedObservationWake> reset_observation_wake_{
       std::make_shared<RetainedObservationWake>()};
+  /// OD-524 (3): a controller-manager call waits for its answer, a Stop,
+  /// its time, or the controller manager lost, whichever comes first. The
+  /// answer's callback and the accepted loss of the controller manager raise
+  /// `wake` without a lock (they run on the ROS owner); `losses` counts the
+  /// losses. A caller reads `losses` before it sends.
+  struct ControllerCallSignal final {
+    core::GenerationWake wake;
+    std::atomic<std::uint64_t> losses{};
+    void Lost() noexcept {
+      losses.fetch_add(1U, std::memory_order_seq_cst);
+      wake.Notify();
+    }
+  };
+  const std::shared_ptr<ControllerCallSignal> controller_call_signal_{
+      std::make_shared<ControllerCallSignal>()};
   // Declared before dependent resources: destroyed after their teardown.
   std::shared_ptr<core::IClock> clock_owner_;
   std::shared_ptr<ros2_control_execution::Ros2TransportResources> resources_;
@@ -977,7 +1065,7 @@ private:
   std::function<void()> owner_fault_wake_;
   std::function<bool(std::uint64_t, std::uint64_t)> owner_recovery_qualified_;
   mutable std::optional<std::pair<std::uint64_t, std::uint64_t>> owner_recovery_marker_;
-  mutable std::string owner_recovery_pending_fault_;
+  mutable std::optional<Ros2ControlFault> owner_recovery_pending_fault_;
   void RetainLateCancelObligationsLocked(
       std::vector<ros2_control_execution::Ros2ControlExecutionBackend::UnresolvedLateCancel> goals);
   [[nodiscard]] core::Result<void> FlushLateCancelHandoff();
@@ -986,10 +1074,11 @@ private:
   std::function<core::Result<void>(std::uint64_t)> late_cancel_journal_hook_;
   const void *late_cancel_engine_identity_{};
   std::function<core::Result<std::shared_ptr<void>>()> transport_effect_claim_;
-  std::function<std::shared_ptr<const RetainedPreparedRobotMeasuredSources>()>
-      measured_source_snapshot_;
-  std::function<bool(const std::shared_ptr<const RetainedPreparedRobotMeasuredSources> &)>
-      measured_source_matches_;
+  struct MeasuredSourceHooks final {
+    std::function<std::shared_ptr<const RetainedPreparedRobotMeasuredSources>()> snapshot;
+    std::function<bool(const std::shared_ptr<const RetainedPreparedRobotMeasuredSources> &)> matches;
+  };
+  std::vector<MeasuredSourceHooks> measured_source_hooks_;
   std::function<bool(const std::shared_ptr<const RetainedPreparedRobotMeasuredSources> &,
                      void (*)(void *) noexcept, void *)> measured_source_commit_;
   std::unique_ptr<ros2_control_execution::Ros2GripperCommandBackend> gripper_;
@@ -1002,6 +1091,7 @@ private:
     std::string id;
     std::optional<core::ControlDomainId> domain;
     std::weak_ptr<RetainedObservedStateChannel> display_channel;
+    bool local_none{};
   };
   /// Bound once, before start, under `mutex_`: none (an arm without a
   /// gripper), the arm's gripper, or every gripper target of a tool.
@@ -1010,6 +1100,7 @@ private:
   [[nodiscard]] const GripperTarget *FindGripperTargetLocked(std::string_view id) const;
   /// Under `mutex_`: every bound target is a no-output pneumatic one.
   [[nodiscard]] bool AllGripperTargetsLocalNoneLocked() const;
+  [[nodiscard]] bool LocalGripperTargetsReady() const;
   /// The `measured_joints` stream of the bound component instance, declared
   /// at bind (a replacement of the same component id starts from its own
   /// fresh slot) and recorded by every staged subscription.
@@ -1017,7 +1108,6 @@ private:
   /// The Mock `gripper_feedback` stream (lane `gripper_feedback_stream`),
   /// declared and recorded the same way.
   std::shared_ptr<core::StreamRecorder> gripper_feedback_stream_;
-  std::optional<RetainedRos2ControlArmGuardHooks> guard_hooks_;
   /// The vendor family's tool-context hook; none without a vendor driver.
   std::optional<ToolContextHook> tool_context_hook_;
   RetainedToolContextSourceFn tool_context_source_;
@@ -1046,18 +1136,49 @@ private:
   /// post-Apply re-sync.
   std::optional<core::Pose3DTO> last_tool_offset_;
   std::function<std::optional<std::string>()> process_fault_source_;
-  std::function<core::Result<std::optional<std::string>>()>
+  std::function<core::Result<std::optional<Ros2ControlProcessExit>>()>
       process_health_source_;
-  std::function<std::string()> process_output_tail_;
-  std::function<bool()> launch_settled_;
+  std::function<core::ExternalText()> process_output_tail_;
+  std::shared_ptr<ControllerLoadState> launch_load_;
+  std::vector<ControllerLoadEntry> launch_controllers_;
+  /// Discovery bound of the current occurrence (`started_at + span`).
   std::chrono::steady_clock::time_point launch_settle_bound_{};
   std::chrono::steady_clock::duration launch_settle_span_{};
-  std::string process_diagnostic_incident_id_;
-  std::shared_ptr<const content_identity::CanonicalValue>
-      process_diagnostic_snapshot_;
+  /// OD-620 stepper, guarded by `mutex_`; only its run sends.
+  std::shared_ptr<core::IScheduler> launch_scheduler_;
+  std::shared_ptr<core::IScheduledWake> launch_load_wake_;
+  std::shared_ptr<const std::function<void()>> launch_exit_watch_;
+  std::optional<ControllerLoadSequence> launch_sequence_;
+  /// The call in flight: its kind, deadline (the call cap), the loss count
+  /// read before its send, its answer (none while unanswered: ok or not)
+  /// and its removal (a reply that will never be read).
+  struct LaunchLoadCall final {
+    ControllerLoadCall call;
+    std::string service;
+    std::chrono::steady_clock::time_point started;
+    std::chrono::steady_clock::time_point deadline;
+    std::uint64_t losses{};
+    std::function<std::optional<bool>()> answer;
+    std::function<void()> remove;
+  };
+  std::optional<LaunchLoadCall> launch_in_flight_;
+  /// This handle began the current occurrence's load (its close awaits it).
+  bool launch_claimed_{false};
+  /// OD-620 (5): a relaunched occurrence loads only after an activity report
+  /// received on its own manager's `/activity` (`NoteControllerManagerReport`).
+  bool launch_awaits_report_{false};
+  /// The controller-manager occurrence whose endpoints are (being) bound:
+  /// callbacks of any other occurrence's endpoints are ignored. Written under
+  /// `mutex_`; read lock-free by those callbacks.
+  std::atomic<std::uint64_t> controller_manager_occurrence_{0};
   std::function<void(const core::ExecutionControllerSampleDTO &)>
       sample_observer_;
-  rclcpp::TimerBase::SharedPtr sample_timer_;
+  /// OD-499 (58) F12: the arm's sample consumer (with a sample observer) and
+  /// the endpoint-count refresh on the node's graph events.
+  std::shared_ptr<ControllerSampleConsumer> sample_consumer_;
+  std::shared_ptr<ros2_control_execution::GraphEventObserver> endpoint_observer_;
+  /// OD-644: lifecycle switch steps now waiting for the switch service.
+  std::atomic<unsigned> switch_service_waits_{0};
   std::function<void(const sensor_msgs::msg::JointState &)>
       measured_state_observer_;
   rclcpp::SubscriptionBase::SharedPtr measured_state_subscription_;
@@ -1068,6 +1189,10 @@ private:
   /// followed by its rebind: the next admitted motion binds the reactivated
   /// controller first. Cleared by that rebind or by an Enable.
   bool rearm_rebind_required_{false};
+  /// OD-619: the running (or last) re-arm action, and its thread (`mutex_`),
+  /// joined by the next action and by `StopAndQuiesce`.
+  std::atomic<std::shared_ptr<RearmAction>> rearm_action_;
+  std::jthread rearm_thread_;
   std::optional<std::pair<std::uint64_t, std::uint64_t>> last_observed_sample_;
   bool start_attempted_{false};
   std::exception_ptr start_failure_;

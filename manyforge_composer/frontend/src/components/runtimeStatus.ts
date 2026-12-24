@@ -1,3 +1,4 @@
+import { errorCatalogRow } from '../state/commandRefusal';
 import {
   COMPONENT_STATES_UNAVAILABLE,
   componentSummary,
@@ -21,6 +22,12 @@ export interface RuntimeStatusPresentation {
   attentionCount: number;
   detail: string;
   backendConnected: boolean;
+}
+
+/** The overview's label and message, rendered from the catalog row its code names. */
+export function overviewText(status: RuntimeStatusView): { label: string; message: string } {
+  const row = errorCatalogRow(status.summaryCode);
+  return { label: row?.[0] ?? status.summaryCode, message: row?.[1] ?? '' };
 }
 
 function knownReadiness(readiness: string | undefined): RuntimeReadiness {
@@ -57,9 +64,9 @@ export function runtimeStatusPresentation({
   const readiness = knownReadiness(status?.readiness ?? (error ? 'offline' : 'waiting'));
   return {
     readiness,
-    accessibleLabel: status?.summaryLabel || (error ? 'Unavailable' : 'Waiting'),
+    accessibleLabel: (status ? overviewText(status).label : '') || (error ? 'Unavailable' : 'Waiting'),
     attentionCount: unacknowledgedAlarms + clientErrorCount,
-    detail: status?.userMessage || error || connectionDetail,
+    detail: (status ? overviewText(status).message : '') || error || connectionDetail,
     backendConnected,
   };
 }

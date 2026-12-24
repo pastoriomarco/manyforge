@@ -2,17 +2,43 @@
 """Render the error catalog into C++, Python and TypeScript constants.
 
 The one source is `manyforge_core/resources/error_catalog.tsv` (`code`,
-`compact text`, `full text`). The outputs are generated, checked in and kept
-fresh by `--check` in CI; nothing reads the TSV at runtime.
+`compact text`, `full text`, `retired`, `kind`), with the allowed reasons of
+each code from `manyforge_link_schema/data/error_details.yaml`. The outputs
+are generated, checked in and kept fresh by `--check` in CI; nothing reads the
+TSV at runtime.
 
-- C++: `manyforge::core::error_codes::k<CamelCode>` code constants, plus the
+`kind` (OD-518 S-5, OD-561): `code` for an error's code; `reason` for a token
+that is rendered but is no code (an ErrorReason value, OD-516 (3.3), or a status
+token); `event` for an informational code that is no error (a History event,
+marker or summary: it never appears in a LinkError or ErrorCode position).
+Only codes get an HTTP status; codes and events get a constant; every row has
+its text.
+
+The catalog is append-only (OD-501 (a)): a code is never deleted or reused
+once a release shipped it; it is retired instead. `retired` is empty while the
+code is live, else the release that retired it (`0.5.1`). A retired code keeps
+its row and its text, so stored records still render; it has no constant, so
+no producer can name it, and no HTTP status. The release baseline check is
+scripts/ci/check-error-catalog.py.
+
+- C++: `manyforge::core::event_codes::k<CamelCode>` live event constants of the
+  distinct type `EventCode{token}` (kind `event`, OD-561; no conversion to a code
+  parameter, no index: an event is no error), and
+  `manyforge::core::error_codes::k<CamelCode>` live code constants (kind
+  `code`; a reason is the generated `ErrorReason` enum value), plus the
   sorted code array `kSortedCodes` and `error_catalog_code_index`,
   which maps a code to 1 + its position (0 when not catalogued) without
   allocating; Stop event records store that index (stop state model §2.4).
-- Python: `manyforge_headless_api.error_codes.<UPPER_CODE>` code constants.
-- TypeScript: `ERROR_CATALOG` (code -> [compact, full]) for the GUI.
+- Python: `manyforge_headless_api.error_codes.<UPPER_CODE>` live code
+  constants and `EVENT_<UPPER_EVENT>` live event constants; `ERROR_TEXT`
+  (code, reason or event -> (compact, full)) of every row, the
+  Python renderer's texts (C19: text rendered from the catalog at
+  presentation); `REASONS` (live code -> its allowed reasons, from
+  error_details.yaml); `RETIRED_CODES`; `RUN_REFUSAL_CODES` (below, the one
+  copy, OD-518 X-6).
+- TypeScript: `ERROR_CATALOG` (code -> [compact, full]) of every row, for the GUI.
 - Python: `manyforge_headless_api.error_http_status.HTTP_STATUS`, the HTTP
-  status of every catalogued code (Headless's error answers), from the one
+  status of every live code (Headless's error answers), from the one
   rule spec `http_status` below; `DEFAULT_HTTP_STATUS` for any other code.
 """
 
@@ -26,29 +52,60 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = ROOT / "manyforge_core/resources/error_catalog.tsv"
+ERROR_MODEL = ROOT / "manyforge_link_schema/data/error_details.yaml"
 CPP = ROOT / "manyforge_core/include/manyforge_core/types/error_catalog.generated.hpp"
 PYTHON = ROOT / "manyforge_headless_api/error_codes.py"
 TYPESCRIPT = ROOT / "manyforge_composer/frontend/src/api/errorCatalog.generated.ts"
 HTTP_STATUS = ROOT / "manyforge_headless_api/error_http_status.py"
 
 _CODE = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+")
+_RELEASE = re.compile(r"\d+\.\d+\.\d+")
+# A reason row may be one word (the perception result reason `preempted`, OD-518 D4).
+_REASON_TOKEN = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
 _HEADER = "Generated from manyforge_core/resources/error_catalog.tsv by manyforge_core/tools/generate_error_catalog.py; do not edit."
 
 
-def read_catalog(path: Path = CATALOG) -> list[tuple[str, str, str]]:
-    rows: list[tuple[str, str, str]] = []
+Row = tuple[str, str, str, str, str]  # code, compact, full, retired ("" while live), kind
+KINDS = ("code", "reason", "event")
+
+
+def read_catalog(path: Path = CATALOG) -> list[Row]:
+    rows: list[Row] = []
     seen: set[str] = set()
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not line or line.startswith("#"):
             continue
         columns = line.split("\t")
-        if len(columns) != 3 or not _CODE.fullmatch(columns[0]) or not columns[1]:
-            raise SystemExit(f"{path}:{number}: expected code<TAB>compact<TAB>full")
+        token = _REASON_TOKEN if columns[4:5] == ["reason"] else _CODE
+        if len(columns) != 5 or not token.fullmatch(columns[0]) or not columns[1] or (
+                columns[3] and not _RELEASE.fullmatch(columns[3])) or columns[4] not in KINDS:
+            raise SystemExit(
+                f"{path}:{number}: expected code<TAB>compact<TAB>full<TAB>retired release or empty"
+                "<TAB>code|reason|event")
         if columns[0] in seen:
             raise SystemExit(f"{path}:{number}: duplicate code {columns[0]}")
         seen.add(columns[0])
-        rows.append((columns[0], columns[1], columns[2]))
+        rows.append((columns[0], columns[1], columns[2], columns[3], columns[4]))
     return sorted(rows)
+
+
+def live(rows: list[Row]) -> list[Row]:
+    """The live codes (kind `code`, not retired): constants and HTTP statuses."""
+    return [row for row in rows if not row[3] and row[4] == "code"]
+
+
+def live_events(rows: list[Row]) -> list[Row]:
+    """The live events (kind `event`, not retired): constants only (OD-561)."""
+    return [row for row in rows if not row[3] and row[4] == "event"]
+
+
+def allowed_reasons(path: Path = ERROR_MODEL) -> dict[str, list[str]]:
+    """Each code's allowed reasons (error_details.yaml `codes.<code>.reasons`)."""
+    import yaml  # the build image's PyYAML; only the generator reads the model
+
+    model = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return {code: sorted(spec.get("reasons") or [])
+            for code, spec in sorted((model.get("codes") or {}).items()) if (spec or {}).get("reasons")}
 
 
 # ---------------------------------------------------------------------------
@@ -72,11 +129,10 @@ RUN_REFUSAL_CODES = frozenset(
         "program_motion_running",
         "manual_operation_in_progress",
         "program_not_executable",
+        "cell_admission_pending",
         "execution_host_internal_fault",
-        "manager_unavailable",
         "program_scene_preparation_failed",
         "program_cycle_reset_required",
-        "program_run_history_full",
         "program_end_effector_tcp_unavailable",
         "program_motion_resume_incomplete",
         "io_manual_write_motion_executing",
@@ -84,18 +140,78 @@ RUN_REFUSAL_CODES = frozenset(
 )
 
 
+# The hand-eye calibration container's refusals, with the status its own API
+# answers (manyforge_handeye/session.py `Refusal`; a solve refusal rides in the
+# session status as a 409 would). A status here is a mapping policy for a
+# top-level code, not a reply the container sends: an unknown method is
+# answered 422 invalid_request, and a solve refusal is never an HTTP reply.
+HANDEYE_NOT_FOUND_CODES = frozenset({"session_unknown", "sample_unknown"})
+HANDEYE_UNPROCESSABLE_CODES = frozenset({"board_invalid", "pose_index_unknown", "method_unknown"})
+HANDEYE_CONFLICT_CODES = frozenset(
+    {
+        "session_active",
+        "camera_info_missing",
+        "camera_frames_unavailable",
+        "seed_missing",
+        "poses_not_planned",
+        "plan_changed",
+        "program_not_built",
+        "run_already_linked",
+        "solve_running",
+        "too_few_calibration_samples",
+        "too_few_validation_samples",
+        "method_failed",
+    }
+)
+# The container starter's refusals (a socket protocol with no HTTP of its own):
+# the status of the answer that carries one on. A refused request or setting is
+# 400, a missing precondition or a held limit 409, an unreachable starter 503;
+# `starter_docker_failed` and the rest answer the default.
+STARTER_BAD_REQUEST_CODES = frozenset(
+    {
+        "starter_action_unknown",
+        "starter_template_unknown",
+        "starter_action_not_offered",
+        "starter_value_missing",
+        "starter_value_unexpected",
+        "starter_image_not_allowed",
+    }
+)
+STARTER_CONFLICT_CODES = frozenset(
+    {
+        "starter_container_name_in_use",
+        "starter_camera_ambiguous",
+        "starter_capacity_exceeded",
+        "starter_image_absent",
+        "starter_engines_absent",
+    }
+)
+STARTER_UNREACHABLE_CODES = frozenset({"starter_unreachable", "starter_connection_lost"})
+
+
 def http_status(code: str) -> int:
     """The HTTP status of an error answer carrying `code`."""
 
+    if code in HANDEYE_NOT_FOUND_CODES:
+        return 404
+    if code in HANDEYE_UNPROCESSABLE_CODES:
+        return 422
+    if code in HANDEYE_CONFLICT_CODES | STARTER_CONFLICT_CODES:
+        return 409
+    if code in STARTER_BAD_REQUEST_CODES:
+        return 400
+    if code in STARTER_UNREACHABLE_CODES:
+        return 503
     if code == "draft_candidate_response_too_large":
         return 413
     if code == "component_frame_lookup_invalid":
         return 400
     if code in {"component_frame_lookup_stale", "component_reference_missing", "frame_missing"}:
         return 409
-    if code == "program_run_started_then_failed":
+    if code in {"program_run_started_then_failed", "program_value_capacity_exceeded"}:
         return 422
-    if code == "full_stack_restart_required":
+    # OD-590: the published description conflicts with the Deployment.
+    if code == "data_exchange_description_incompatible":
         return 409
     if code in {
         "headless_projection_response_invalid",
@@ -118,6 +234,7 @@ def http_status(code: str) -> int:
     if code.endswith("_not_found") or code in {
         "missing_reference",
         "operator_alarm_not_found",
+        "node_attempt_inputs_not_recorded",
         "planning_job_unknown",
     }:
         return 404
@@ -133,7 +250,6 @@ def http_status(code: str) -> int:
             "manual_handover_required",
             "object_already_exists",
             "program_run_admission_failed",
-            "program_run_already_active",
             "program_applied_non_executable",
             "program_not_selected",
             # Preparation runs before any claim or effect; it refuses the input.
@@ -162,6 +278,11 @@ def http_status(code: str) -> int:
             # Pick/place planning jobs: a held name, a release before the end.
             "planning_job_exists",
             "planning_job_unfinished",
+            # An attach beyond a TCP's attached-object limit (OD-541 (4)).
+            "carried_object_tcp_limit_reached",
+            # A newer speed value of the same selector replaced this one
+            # before it was sent (OD-540).
+            "runtime_scale_control_superseded",
         }
         # RunReadiness reasons and run refusals.
         or code in RUN_REFUSAL_CODES
@@ -177,7 +298,6 @@ def http_status(code: str) -> int:
         "operator_alarm_state_unavailable",
         "program_applied_selection_not_active",
         "program_runner_unavailable",
-        "program_run_scheduling_failed",
         "program_cycle_reconciliation_required",
         "request_ledger_full",
         "scene_projection_commit_uncertain",
@@ -185,6 +305,8 @@ def http_status(code: str) -> int:
         "runtime_unit_launch_in_progress",
         # Another Apply, Load or New is running; try again (OD-417).
         "apply_in_progress",
+        # Headless's listener holds its connection limit (OD-541).
+        "headless_connection_limit_reached",
     }:
         return 503
     if (
@@ -216,7 +338,9 @@ def _camel(code: str) -> str:
     return "k" + "".join(part[:1].upper() + part[1:] for part in code.split("_"))
 
 
-def render_cpp(rows: list[tuple[str, str, str]]) -> str:
+def render_cpp(rows: list[Row]) -> str:
+    events = live_events(rows)
+    rows = live(rows)
     names: dict[str, str] = {}
     lines = [
         f"// {_HEADER}",
@@ -230,7 +354,7 @@ def render_cpp(rows: list[tuple[str, str, str]]) -> str:
         "namespace manyforge::core::error_codes {",
         "",
     ]
-    for code, _compact, _full in rows:
+    for code, *_ in rows:
         name = _camel(code)
         if name in names:
             raise SystemExit(f"codes {names[name]} and {code} share the C++ name {name}")
@@ -240,10 +364,10 @@ def render_cpp(rows: list[tuple[str, str, str]]) -> str:
         raise SystemExit("error catalog index no longer fits uint16 below 0xFFFF")
     lines += [
         "",
-        "/// Every catalogued code, sorted by code text (byte order).",
+        "/// Every live catalogued code, sorted by code text (byte order).",
         f"inline constexpr std::array<std::string_view, {len(rows)}> kSortedCodes{{",
     ]
-    lines += [f"    {_camel(code)}," for code, _compact, _full in rows]
+    lines += [f"    {_camel(code)}," for code, *_ in rows]
     lines += [
         "};",
         "",
@@ -258,36 +382,77 @@ def render_cpp(rows: list[tuple[str, str, str]]) -> str:
         "",
         "}  // namespace manyforge::core::error_codes",
         "",
+        "namespace manyforge::core::event_codes {",
+        "",
+        "/// An event token is its own type: it has no conversion to the error code",
+        "/// and reason parameters, so an event constant at an error site does not compile.",
+        "struct EventCode final {",
+        "  std::string_view token;",
+        "};",
+        "",
     ]
+    event_names: dict[str, str] = {}
+    for code, *_ in events:
+        name = _camel(code)
+        if name in event_names:
+            raise SystemExit(f"events {event_names[name]} and {code} share the C++ name {name}")
+        event_names[name] = code
+        lines.append(f'inline constexpr EventCode {name}{{"{code}"}};')
+    lines += ["", "}  // namespace manyforge::core::event_codes", ""]
     return "\n".join(lines)
 
 
-def render_python(rows: list[tuple[str, str, str]]) -> str:
-    lines = [f'"""{_HEADER}"""', "", "from typing import Final", ""]
-    lines += [f'{code.upper()}: Final = "{code}"' for code, _compact, _full in rows]
+def render_python(rows: list[Row], reasons: dict[str, list[str]]) -> str:
+    lines = [f'"""{_HEADER}"""', "", "from types import MappingProxyType",
+             "from typing import Final, Mapping", ""]
+    lines += [f'{code.upper()}: Final = "{code}"' for code, *_ in live(rows)]
+    lines += [f'EVENT_{code.upper()}: Final = "{code}"' for code, *_ in live_events(rows)]
+    names = [f"{code.upper()}" for code, *_ in live(rows)] + [f"EVENT_{code.upper()}" for code, *_ in live_events(rows)]
+    if len(names) != len(set(names)):
+        raise SystemExit("a code and an event share a Python constant name")
+    lines += ["", "# code, reason or event -> (compact text, full text), every row (retired ones too:",
+              "# stored records still render); an empty full text is not written yet.",
+              "ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({"]
+    lines += [f"    {json.dumps(code)}: ({json.dumps(compact, ensure_ascii=False)}, "
+              f"{json.dumps(full, ensure_ascii=False)})," for code, compact, full, *_ in rows]
+    lines += ["})", "", "# live code -> the reasons it allows (error_details.yaml, OD-516 (3.3)).",
+              "REASONS: Final[Mapping[str, frozenset[str]]] = MappingProxyType({"]
+    codes = {row[0] for row in live(rows)}
+    for code, allowed in reasons.items():
+        if code in codes:
+            lines.append(f"    {json.dumps(code)}: frozenset({{{', '.join(json.dumps(r) for r in allowed)}}}),")
+    lines += ["})", "", "# Tokens retired from use (OD-501 (a)); their rows stay above.",
+              "RETIRED_CODES: Final = frozenset({"]
+    lines += [f"    {json.dumps(code)}," for code, _c, _f, retired, _k in rows if retired]
+    lines += ["})", "", "# Typed refusals of Execute, Resume and a group's Run/Resume before any effect",
+              "# (HTTP 409; the one copy, OD-518 X-6).",
+              "RUN_REFUSAL_CODES: Final = frozenset({"]
+    lines += [f"    {json.dumps(code)}," for code in sorted(RUN_REFUSAL_CODES)]
+    lines += ["})"]
     return "\n".join(lines) + "\n"
 
 
-def render_typescript(rows: list[tuple[str, str, str]]) -> str:
+def render_typescript(rows: list[Row]) -> str:
     lines = [
         f"// {_HEADER}",
         "",
-        "/** code -> [compact text, full text]; an empty full text is not written yet. */",
+        "/** token -> [compact text, full text] of every row (retired ones too: stored records still",
+        " * render); an empty full text is not written yet. */",
         "export const ERROR_CATALOG: Readonly<Record<string, readonly [string, string]>> = {",
     ]
     lines += [
         f"  {code}: [{json.dumps(compact, ensure_ascii=False)}, {json.dumps(full, ensure_ascii=False)}],"
-        for code, compact, full in rows
+        for code, compact, full, _retired, _kind in rows
     ]
     lines += ["};", ""]
     return "\n".join(lines)
 
 
-def render_http_status(rows: list[tuple[str, str, str]]) -> str:
+def render_http_status(rows: list[Row]) -> str:
     lines = [
         f'"""{_HEADER}',
         "",
-        "The HTTP status of Headless's error answer for each catalogued code;",
+        "The HTTP status of Headless's error answer for each live catalogued code;",
         "any other code answers DEFAULT_HTTP_STATUS.",
         '"""',
         "",
@@ -298,7 +463,7 @@ def render_http_status(rows: list[tuple[str, str, str]]) -> str:
         "",
         "HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType({",
     ]
-    lines += [f'    "{code}": {http_status(code)},' for code, _compact, _full in rows]
+    lines += [f'    "{code}": {http_status(code)},' for code, *_ in live(rows)]
     lines += ["})", ""]
     return "\n".join(lines)
 
@@ -307,7 +472,7 @@ def outputs() -> dict[Path, str]:
     rows = read_catalog()
     return {
         CPP: render_cpp(rows),
-        PYTHON: render_python(rows),
+        PYTHON: render_python(rows, allowed_reasons()),
         TYPESCRIPT: render_typescript(rows),
         HTTP_STATUS: render_http_status(rows),
     }

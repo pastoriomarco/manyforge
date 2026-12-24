@@ -13,7 +13,8 @@ motion before it, and the converted Program behaves as before. What changes:
 
 - `api_version`: `manyforge.program.v4` becomes `manyforge.program.v5`;
 - the catalog selector: `manyforge.node_catalog.v3` content `4.0.0` becomes
-  `manyforge.node_catalog.v4` content `5.0.0`;
+  `manyforge.node_catalog.v4` with the active catalog's content version (the
+  one `NodeCatalog.content_version` reports, OD-502 (69) R1);
 - a motion group's `execution_policy: independent` is dropped (a group is
   `{}`, OD-426). Any other policy is refused with
   `program_execution_policy_unsupported`: the synchronized group policies
@@ -30,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from manyforge_behavior.canonical_artifact import load_strict_json_yaml_bytes
+from manyforge_behavior.catalog import EXPECTED_CONTENT_VERSION
 
 from . import scenario_artifacts as sa
 
@@ -38,7 +40,7 @@ PROGRAM_V5 = "manyforge.program.v5"
 CATALOG_V3 = "manyforge.node_catalog.v3"
 CATALOG_V4 = "manyforge.node_catalog.v4"
 CONTENT_OLD = "4.0.0"
-CONTENT_NEW = "5.1.0"
+CONTENT_NEW = EXPECTED_CONTENT_VERSION
 INDEPENDENT = "independent"
 POLICY_UNSUPPORTED = "program_execution_policy_unsupported"
 

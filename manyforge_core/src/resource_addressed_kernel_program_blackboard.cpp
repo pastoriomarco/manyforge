@@ -5,10 +5,8 @@
 namespace manyforge::core {
 namespace {
 
-ErrorDTO bb_error(const char* reason, bool malformed = false) {
-  return {malformed ? "invalid_request" : "stale_generation",
-          "Program blackboard does not name the current installed owner",
-          {{"reason", reason}}};
+ErrorDTO bb_error(const ErrorReason reason, const bool malformed = false) {
+  return MakeError(malformed ? ErrorCode::kInvalidRequest : ErrorCode::kStaleGeneration, reason);
 }
 
 // The same Runner names a cycle the Manager liveness heartbeat has not yet
@@ -17,9 +15,7 @@ ErrorDTO bb_error(const char* reason, bool malformed = false) {
 // Runner's bounded not-ready retry resends it once the cycle is observed.
 // An older or equal generation, or another Runner epoch, stays stale.
 ErrorDTO bb_cycle_not_observed() {
-  return {"bb_source_not_ready",
-          "Program blackboard names a Program cycle the Kernel has not observed yet",
-          {{"reason", "program_bb_cycle_not_observed"}}};
+  return MakeError("bb_source_not_ready", ErrorReason::program_bb_cycle_not_observed);
 }
 
 bool cycle_not_yet_observed(const IoProgramBlackboardScopeDTO& scope,
@@ -31,14 +27,6 @@ bool cycle_matches(const IoProgramBlackboardScopeDTO& scope, const ProgramCycleS
   return scope.cycle_generation == cycle.cycle_generation &&
          scope.program_run_id == cycle.program_run_id &&
          scope.claim_generation == cycle.cycle_claim_generation;
-}
-
-std::optional<IoConditionValueKind> declared_kind(const std::string& type) {
-  if (type == "bool") return IoConditionValueKind::kBoolean;
-  if (type == "int64") return IoConditionValueKind::kInt64;
-  if (type == "float64") return IoConditionValueKind::kFloat64;
-  if (type == "string") return IoConditionValueKind::kString;
-  return std::nullopt;
 }
 
 bool context_valid(const AppliedProgramBlackboardContextDTO& context) {
@@ -68,7 +56,7 @@ bool context_valid(const AppliedProgramBlackboardContextDTO& context) {
     const auto declaration = std::find_if(declarations.begin(), declarations.end(),
                                           [&](const auto& row) { return row.name == key.name; });
     if (declaration == declarations.end() ||
-        declared_kind(declaration->declared_type) != key.value_kind)
+        DeclaredBlackboardValueKind(declaration->declared_type) != key.value_kind)
       return false;
   }
   for (const auto& key : context.io_conditions->referenced_program_blackboard_keys) {
@@ -91,6 +79,43 @@ bool same_context(const AppliedProgramBlackboardContextDTO& left,
          *left.blackboard_key_declarations == *right.blackboard_key_declarations &&
          left.required_keys == right.required_keys &&
          left.maximum_value_bytes == right.maximum_value_bytes;
+}
+
+// The keys a value source serves (OD-650 (4a)): the Applied Program's
+// required keys (the host's rules read them) and every other key the source's
+// baseline publishes, each a declared Program key of its declared kind (the
+// keys a run's `confirm_at_blend` decisions and waits read; the engine owns
+// that set). Nullopt when a published key is not such a key, or is in the
+// host's own `interrupt_state.*` namespace (the rules' states, which the
+// validation view lists but no value source carries, OD-510 (9)). The
+// baseline must still carry every required key (the snapshot's union
+// check). The
+// declarations are the Program's validation view, sorted by key and unique
+// (program_contract.cpp with_system_key_declarations): each extra key is
+// found by binary search, O(extras x log declarations), memory only.
+std::optional<std::vector<IoBlackboardKeyDescriptorDTO>> served_keys(
+    const AppliedProgramBlackboardContextDTO& context,
+    const IoProgramBlackboardPublicationDTO& baseline) {
+  std::vector<IoBlackboardKeyDescriptorDTO> keys = context.required_keys;
+  const auto& declarations = *context.blackboard_key_declarations;
+  for (const auto& row : baseline.values) {
+    const auto required =
+        std::lower_bound(context.required_keys.begin(), context.required_keys.end(), row.name,
+                         [](const auto& key, const auto& name) { return key.name < name; });
+    if (required != context.required_keys.end() && required->name == row.name) continue;
+    if (row.name == "interrupt_state" || row.name.starts_with("interrupt_state."))
+      return std::nullopt;
+    const auto declaration =
+        std::lower_bound(declarations.begin(), declarations.end(), row.name,
+                         [](const auto& key, const auto& name) { return key.name < name; });
+    if (declaration == declarations.end() || declaration->name != row.name ||
+        DeclaredBlackboardValueKind(declaration->declared_type) != row.value_kind)
+      return std::nullopt;
+    keys.push_back({row.name, row.value_kind});
+  }
+  std::sort(keys.begin(), keys.end(),
+            [](const auto& left, const auto& right) { return left.name < right.name; });
+  return keys;
 }
 
 IoSourceIncarnation source_incarnation(const IoProgramBlackboardScopeDTO& scope) {
@@ -120,7 +145,7 @@ ResourceAddressedExecutionKernel::applied_program_blackboard_context() const {
 Result<void> ResourceAddressedExecutionKernel::retire_program_blackboard_source_locked(
     std::shared_ptr<IIoSignalService>* actual_retired_service) {
   if (!program_blackboard_source_ || program_blackboard_source_retired_) return Result<void>::Ok();
-  if (!io_signal_service_) return Result<void>::Err(bb_error("program_bb_service_missing"));
+  if (!io_signal_service_) return Result<void>::Err(bb_error(ErrorReason::program_bb_service_missing));
   // Notification only: actual source unavailability is set before the service's
   // potentially failing history append. The caller wakes it after all locks.
   if (actual_retired_service) *actual_retired_service = io_signal_service_;
@@ -259,7 +284,7 @@ Result<void> ResourceAddressedExecutionKernel::ValidatePendingProgramBlackboardS
       scope.program_run_id.has_value() != scope.claim_generation.has_value() ||
       (scope.program_run_id && !scope.program_run_id->nonzero()) ||
       (scope.claim_generation && !scope.claim_generation->nonzero()))
-    return Result<void>::Err(bb_error("program_bb_scope_stale"));
+    return Result<void>::Err(bb_error(ErrorReason::program_bb_scope_stale));
   std::lock_guard submission_lock(submission_mutex_);
   std::lock_guard admission_lock(admission_lock_);
   // A matching pending Apply fence is an observation, never a source grant.
@@ -278,7 +303,7 @@ Result<void> ResourceAddressedExecutionKernel::ValidatePendingProgramBlackboardS
       owner.value().retained_bundle_id() != candidate.retained_bundle_id ||
       stop_retained_bundle_id_ != candidate.retained_bundle_id ||
       stop_graph_revision_ != candidate.graph_revision)
-    return Result<void>::Err(bb_error("program_bb_scope_stale"));
+    return Result<void>::Err(bb_error(ErrorReason::program_bb_scope_stale));
   if (!program_blackboard_scope_current_locked(scope, owner.value().cycle(), publication,
                                                candidate))
     return Result<void>::Err(
@@ -286,7 +311,7 @@ Result<void> ResourceAddressedExecutionKernel::ValidatePendingProgramBlackboardS
                 scope.active_publication_generation == publication &&
                 cycle_not_yet_observed(scope, owner.value().cycle())
             ? bb_cycle_not_observed()
-            : bb_error("program_bb_scope_stale"));
+            : bb_error(ErrorReason::program_bb_scope_stale));
   return Result<void>::Ok();
 }
 
@@ -303,13 +328,13 @@ Result<void> ResourceAddressedExecutionKernel::InstallAppliedProgramBlackboardCo
     AppliedProgramBlackboardContextDTO context,
     const std::shared_ptr<IIoSignalService>& expected_service) {
   if (!context_valid(context))
-    return Result<void>::Err(bb_error("program_bb_context_invalid", true));
+    return Result<void>::Err(bb_error(ErrorReason::program_bb_context_invalid, true));
   auto immutable = std::make_shared<const AppliedProgramBlackboardContextDTO>(std::move(context));
   std::lock_guard submission_lock(submission_mutex_);
   std::lock_guard admission_lock(admission_lock_);
   if (!config_.operation_admission_gate ||
       config_.operation_admission_gate->has_held_configuration_fences())
-    return Result<void>::Err(bb_error("program_bb_apply_fence_held"));
+    return Result<void>::Err(bb_error(ErrorReason::program_bb_apply_fence_held));
   // Owner -> Kernel state is the existing validator order. The guard retains
   // actual health through commit; no journal/host I/O or Stop dispatch occurs.
   auto owner = cell_admission_owner_->AcquireProgramBlackboardAdmission();
@@ -319,14 +344,14 @@ Result<void> ResourceAddressedExecutionKernel::InstallAppliedProgramBlackboardCo
       io_signal_service_ != expected_service ||
       stop_retained_bundle_id_ != immutable->retained_bundle_id ||
       stop_graph_revision_ != immutable->graph_revision)
-    return Result<void>::Err(bb_error("program_bb_context_stale"));
+    return Result<void>::Err(bb_error(ErrorReason::program_bb_context_stale));
   if (applied_program_blackboard_context_) {
     const auto& current = *applied_program_blackboard_context_;
     if (immutable->active_publication_generation < current.active_publication_generation)
-      return Result<void>::Err(bb_error("program_bb_context_stale"));
+      return Result<void>::Err(bb_error(ErrorReason::program_bb_context_stale));
     if (immutable->active_publication_generation == current.active_publication_generation) {
       if (!same_context(*immutable, current))
-        return Result<void>::Err(bb_error("program_bb_context_conflict", true));
+        return Result<void>::Err(bb_error(ErrorReason::program_bb_context_conflict, true));
       return Result<void>::Ok();  // Repeated same actual publication notice is inert.
     }
   }
@@ -356,26 +381,24 @@ ResourceAddressedExecutionKernel::admit_program_blackboard_frame(
   std::lock_guard admission_lock(admission_lock_);
   if (!config_.operation_admission_gate ||
       config_.operation_admission_gate->has_held_configuration_fences())
-    return Reply::Err(bb_error("program_bb_apply_fence_held"));
+    return Reply::Err(bb_error(ErrorReason::program_bb_apply_fence_held));
   auto owner = cell_admission_owner_->AcquireProgramBlackboardAdmission();
   if (!owner.ok()) {
     // The Manager's brief transition close: not admitted, retried by the
     // Runner within its existing budget once readiness is current again.
-    const auto reason = owner.error().details.find("reason");
-    if (reason != owner.error().details.end() &&
-        reason->second == "program_bb_cycle_status_closed")
-      return Reply::Err({"bb_source_not_ready",
-                         "Program cycle readiness is closed for a transition",
-                         {{"reason", "program_bb_cycle_status_closed"}}});
-    // An update refused while the Runner cannot be heard loses its source at
-    // once; the sender gets the typed loss proof its declaration waits for.
-    if (publication.kind == IoBlackboardPublicationKind::kUpdate) {
+    if (HasReason(owner.error(), ErrorReason::program_bb_cycle_status_closed))
+      return Reply::Err(
+          MakeError("bb_source_not_ready", ErrorReason::program_bb_cycle_status_closed));
+    // An update or loss declaration refused while the Runner cannot be heard
+    // loses its source at once; the sender gets the typed loss proof its
+    // declaration waits for.
+    if (publication.kind != IoBlackboardPublicationKind::kBaseline) {
       std::lock_guard state_lock(state_mutex_);
       if (program_runner_loss_ && program_blackboard_source_ &&
           program_blackboard_source_->scope == publication.scope) {
         const auto retired = retire_program_blackboard_source_locked();
         if (!retired.ok()) return Reply::Err(retired.error());
-        return Reply::Err(bb_error("program_bb_sequence_gap"));
+        return Reply::Err(bb_error(ErrorReason::program_bb_source_lost));
       }
     }
     return Reply::Err(owner.error());
@@ -386,7 +409,7 @@ ResourceAddressedExecutionKernel::admit_program_blackboard_frame(
       owner.value().retained_bundle_id() != context->retained_bundle_id ||
       stop_retained_bundle_id_ != context->retained_bundle_id ||
       stop_graph_revision_ != context->graph_revision)
-    return Reply::Err(bb_error("program_bb_source_not_installed"));
+    return Reply::Err(bb_error(ErrorReason::program_bb_source_not_installed));
   const auto& scope = publication.scope;
   const bool current =
       scope.program_binding_id == context->program_binding_id &&
@@ -413,7 +436,7 @@ ResourceAddressedExecutionKernel::admit_program_blackboard_frame(
         scope.active_publication_generation == context->active_publication_generation &&
         cycle_not_yet_observed(scope, owner.value().cycle()))
       return Reply::Err(bb_cycle_not_observed());
-    return Reply::Err(bb_error("program_bb_scope_stale"));
+    return Reply::Err(bb_error(ErrorReason::program_bb_scope_stale));
   }
   auto received = publication;
   // Capture at this trusted receiver entry, before a blocked admission/drain
@@ -424,11 +447,13 @@ ResourceAddressedExecutionKernel::admit_program_blackboard_frame(
     if (publication.kind != IoBlackboardPublicationKind::kBaseline) {
       // An update to this exact retired source gets the typed loss proof.
       if (program_blackboard_source_ && program_blackboard_source_->scope == scope)
-        return Reply::Err(bb_error("program_bb_sequence_gap"));
-      return Reply::Err(bb_error("program_bb_baseline_required", true));
+        return Reply::Err(bb_error(ErrorReason::program_bb_source_lost));
+      return Reply::Err(bb_error(ErrorReason::program_bb_baseline_required, true));
     }
+    auto keys = served_keys(*context, received);
+    if (!keys) return Reply::Err(bb_error(ErrorReason::program_bb_key_union_mismatch, true));
     IoProgramBlackboardSourceBindingDTO binding{scope, InterruptSourceId("program.blackboard"),
-                                                source_incarnation(scope), context->required_keys,
+                                                source_incarnation(scope), std::move(*keys),
                                                 context->maximum_value_bytes};
     const auto accepted = io_signal_service_->PublishProgramBlackboardBaseline(binding,
         program_blackboard_source_ ? std::optional(program_blackboard_source_->incarnation)

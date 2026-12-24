@@ -4,32 +4,48 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from manyforge_headless_api.activity_history import client_address_text
 from manyforge_headless_api.client import (
+    CLIENT_ADDRESS_HEADER,
     REQUEST_ID_HEADER,
     TRANSPORT_HEADER,
     outbound_headers,
 )
+from manyforge_headless_api.connection_admission import headless_connection_capacity
+from manyforge_headless_api.edge_rejections import (
+    EdgeRejectionWindows,
+    invalid_request_rejection,
+)
 from manyforge_headless_api.execution_control import ExecutionControlClient
 from manyforge_headless_api.request_validation import request_validation_detail
 
+from .command_records import DETAIL_IDENTIFIER, DETAIL_NAME
 from .composer_settings import ComposerSettingsStore
 from .log_throttle import ThrottledLog
 from .models import UnavailableDetail, UnavailableResponse
+from .observability_index import INDEX_PATH, observability_index
+from .routes_handeye import create_handeye_router, handeye_client, handeye_endpoint
 from .routes_assistant import create_assistant_router
 from .routes_assistant_draft import create_assistant_draft_router
 from .routes_authoring_workspace import create_authoring_workspace_router
@@ -59,8 +75,6 @@ _LOGGED_ERROR_CODE = re.compile(r"[a-z][a-z0-9_.-]{0,127}")
 # A refusal's structured details are logged only when every key and value is
 # an identifier list (blocking conditions, operation and resource ids): what a
 # refusal waits for must be recoverable from the log, never free text.
-_LOGGED_DETAIL_KEY = re.compile(r"[a-z][a-z0-9_]{0,63}")
-_LOGGED_DETAIL_VALUE = re.compile(r"[A-Za-z0-9_.:/@,-]{0,1024}")
 _MAXIMUM_LOGGED_DETAILS = 8
 
 
@@ -94,9 +108,9 @@ def _structured_error_details(body: bytes) -> dict[str, str] | None:
         key: value
         for key, value in sorted(details.items())
         if isinstance(key, str)
-        and _LOGGED_DETAIL_KEY.fullmatch(key)
+        and DETAIL_NAME.fullmatch(key)
         and isinstance(value, str)
-        and _LOGGED_DETAIL_VALUE.fullmatch(value)
+        and DETAIL_IDENTIFIER.fullmatch(value)
     }
     return dict(list(logged.items())[:_MAXIMUM_LOGGED_DETAILS]) or None
 
@@ -237,6 +251,9 @@ class ComposerRequestBodyLimitMiddleware:
 
     @staticmethod
     async def _reject(scope: Scope, receive: Receive, send: Send) -> None:
+        count_edge_rejection(scope, {
+            "code": "composer_request_body_oversized", "producer": "composer",
+        })
         response = JSONResponse(
             status_code=413,
             content={
@@ -267,21 +284,51 @@ async def _typed_http_exception_handler(
     return await http_exception_handler(request, error)
 
 
+def count_edge_rejection(scope: Mapping[str, Any], rejection: dict[str, Any]) -> None:
+    """Count one request refused before any owner, by its client address
+    (the MCP client's for a tool call); on the event loop."""
+
+    app = scope.get("app")
+    windows = getattr(app.state, "edge_windows", None) if app is not None else None
+    if windows is None:
+        return
+    mcp_caller = IN_PROCESS_MCP_CALLER.get()
+    client = scope.get("client")
+    address = (
+        mcp_caller.client_address if mcp_caller is not None
+        else client[0] if client else None
+    )
+    windows.rejected(client_address_text(address), rejection)
+
+
 async def _request_validation_response(
     request: Request, error: RequestValidationError
 ) -> Response:
     """The one request-validation refusal shape (see the headless API)."""
 
-    return JSONResponse(
-        status_code=422,
-        content={
-            "detail": request_validation_detail(
-                error.errors(),
-                producer="composer",
-                request_id=getattr(request.state, "request_id", None),
-            )
-        },
+    detail = request_validation_detail(
+        error.errors(),
+        producer="composer",
+        request_id=getattr(request.state, "request_id", None),
     )
+    count_edge_rejection(request.scope, invalid_request_rejection(
+        detail["code"], detail["producer"], detail["message"]
+    ))
+    return JSONResponse(status_code=422, content={"detail": detail})
+
+
+@dataclass(frozen=True, slots=True)
+class McpCaller:
+    """The MCP client whose tool call the adapter carries out in-process."""
+
+    client_address: str | None
+
+
+# Set by the MCP adapter around its in-process call of this app (the same task
+# context); no request header can set it.
+IN_PROCESS_MCP_CALLER: ContextVar[McpCaller | None] = ContextVar(
+    "manyforge_in_process_mcp_caller", default=None
+)
 
 
 def create_app(
@@ -302,6 +349,9 @@ def create_app(
     """
 
     security = security or SecurityConfig()
+    discovery_file = os.environ.get("MANYFORGE_ROS_DISCOVERY_STATUS")
+    discovery_status = ({"ros_discovery": json.loads(Path(discovery_file).read_text(encoding="utf-8"))}
+                        if discovery_file else {})
     state.allowed_fs_roots = list(security.allowed_fs_roots)
 
     execution_controls = ExecutionControlClient(
@@ -318,15 +368,27 @@ def create_app(
             apply_commands=state.apply_commands,
         )
 
+    calibration_http = handeye_client()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        # The requests Composer refuses before any owner, counted per client
+        # in one-minute windows (event loop only).
+        windows = EdgeRejectionWindows(
+            max(1, headless_connection_capacity()), state.command_records.request_rejections
+        )
+        _app.state.edge_windows = windows
         try:
             yield
         finally:
+            _app.state.edge_windows = None
+            windows.close()
+            state.command_records.close()
             if state.execution_observation_source is not None:
                 state.execution_observation_source.close()
             if headless_state_source is not None:
                 await headless_state_source.close()
+            calibration_http.close()
             execution_controls.close()
 
     app = FastAPI(
@@ -401,8 +463,19 @@ def create_app(
         # Headless calls made while serving this request carry its id (and
         # the MCP adapter's mark), so one command is followed across both.
         forwarded = {REQUEST_ID_HEADER: request_id}
-        if request.headers.get(TRANSPORT_HEADER) == "mcp":
+        # The client's address: this connection's peer, or, for the MCP
+        # adapter's in-process request, the address of the MCP client it names.
+        # The mark and that address come from the adapter's in-process hand-off
+        # only; the transport and address headers of an outside caller are
+        # never read.
+        mcp_caller = IN_PROCESS_MCP_CALLER.get()
+        if mcp_caller is not None:
             forwarded[TRANSPORT_HEADER] = "mcp"
+            client_address = mcp_caller.client_address
+        else:
+            client_address = request.client.host if request.client else None
+        if client_address:
+            forwarded[CLIENT_ADDRESS_HEADER] = client_address
         headers_token = outbound_headers.set(forwarded)
         try:
             response: Response = await call_next(request)
@@ -498,6 +571,7 @@ def create_app(
             try:
                 headless = state.headless_client.health()
                 return {
+                    **discovery_status,
                     "status": headless.get("status", "degraded"),
                     "startup_scenario_notice": state.startup_scenario_notice,
                     "mode": "headless_client",
@@ -520,6 +594,7 @@ def create_app(
                 }
             except HeadlessClientError as error:
                 return {
+                    **discovery_status,
                     "status": "degraded",
                     "startup_scenario_notice": state.startup_scenario_notice,
                     "mode": "headless_client",
@@ -545,6 +620,7 @@ def create_app(
                     "timestamp": time.time(),
                 }
         return {
+            **discovery_status,
             "status": "degraded",
             "startup_scenario_notice": state.startup_scenario_notice,
             "mode": "structural_only",
@@ -609,6 +685,11 @@ def create_app(
     app.include_router(
         create_scenario_document_router(state),
         tags=["composer-scenario-documents"],
+    )
+    app.include_router(
+        create_handeye_router(lambda: handeye_endpoint(state.headless_client), calibration_http,
+                              state.command_records),
+        tags=["handeye-calibration-client"],
     )
     if state.headless_client is not None:
         app.include_router(
@@ -675,6 +756,11 @@ def create_app(
                 headless_state_source,
             )
 
+    @app.get(INDEX_PATH)
+    def observability() -> dict[str, Any]:
+        """Every GET route of this API, its content kind and MCP read tool."""
+        return observability_index(app, mcp_enabled=enable_mcp)
+
     async def unavailable_api(
         unavailable_path: str,
         request: Request,
@@ -701,6 +787,11 @@ def create_app(
             reason=RUNTIME_UNAVAILABLE_REASON_CODE,
         )
 
+    from manyforge_headless_api.read_schemas import describe_reads
+    from .read_schemas import COMPOSER_READS
+
+    describe_reads(app, COMPOSER_READS)
+
     if enable_mcp:
         from .mcp_adapter import ComposerMcpAdapter
 
@@ -714,9 +805,12 @@ def create_app(
 
     resolved_static = _find_static_dir(static_dir)
     if resolved_static is not None:
+        # The static bundle is sent gzip-compressed to a browser that accepts
+        # it (workflow item, OD-470 (z)): the GUI also runs over the LAN.
+        # Only this mount; the API and WebSocket routes are unchanged.
         app.mount(
             "/",
-            StaticFiles(directory=str(resolved_static), html=True),
+            GZipMiddleware(StaticFiles(directory=str(resolved_static), html=True)),
             name="static",
         )
     elif static_dir is not None:

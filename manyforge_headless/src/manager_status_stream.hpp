@@ -11,33 +11,43 @@
 // reader only holds its own writer.
 //
 // Manager -> client, one packet per frame, RFC 8785 canonical JSON, each
-//   {"api_version": "manyforge.manager_status_stream.v2",
+//   {"api_version": "manyforge.manager_status_stream.v5",
 //    "application_start_id": <A>, "tick": <u64>, "type": ...}:
-//   snapshot  {generations: {logical_scene, manager, scene_changes,
-//             scene_runtime, viewer_pose_sessions}}  first frame; then one
-//             `section` frame
-//             per section with generation >= 1, each at or above the listed
-//             generation.
+//   snapshot  {generations: {history, logical_scene, manager, scene_runtime,
+//             viewer_pose_sessions}, scene_change_head}  first frame; then
+//             one `section` frame per section with generation >= 1, each at
+//             or above the listed generation, then the `scene_change` frames
+//             the Manager still holds (at most kSceneChangeRingCapacity,
+//             oldest first, up to at least `scene_change_head`).
 //   section   {name, section: {generation, observed_at_ns, oversized,
 //             payload}}  a section's whole newest value, sent when its
 //             generation differs from the last one sent (newest wins; values
 //             in between are skipped). `oversized` true (payload null): the
 //             value exceeds this connection's frame bound.
+//   scene_change {observed_at_ns, oversized, record, sequence}  one scene
+//             commit outcome (OD-400 amendment: events, snapshot then
+//             deltas), sent once per subscription, after the sections sent
+//             in the same round (a reader has the scene a record names).
+//             `oversized` true (record null): the frame exceeds this
+//             connection's frame bound.
 //   keepalive {}  the tick advanced and nothing else was sent this round.
 //   error     {error}  the subscription ends (`manager_status_subscribers_full`).
 // `tick` counts the main loop's status ticks of this start (from 1 at its
 // first loop pass); a frame carrying a higher tick than the last one proves
-// the loop ran since. Sections: `manager` (`manyforge.manager_source.v2`),
+// the loop ran since. Sections: `manager` (`manyforge.manager_source.v3`),
 // `logical_scene` (`manyforge.logical_scene_source.v1`), `scene_runtime`
 // (`manyforge.scene_runtime_source.v1`), `viewer_pose_sessions`
-// (`{runtime_identity, sessions}`, fixed by this stream's version),
-// `scene_changes` (`{records}`, fixed by this stream's version, OD-400: the
-// last `kSceneChangeRingCapacity` scene commit outcomes the command lane
-// decided outside a Program node attempt, replays left out, oldest first;
-// each `{duration_ms, error, operation_kind, outcome, principal_id,
-// request_id, scene_resource_id, scene_revision_id, sequence, source_label,
-// transport}`, `sequence` rising by 1 from 1 in this start; its texts are
-// bounded so the whole section always fits one frame). A section's
+// (`{runtime_identity, sessions}`), and `history`
+// (`{application_start_id, last_sequence}`, the latest committed cursor). A
+// `scene_change` record (fixed by this stream's version, OD-400) is a scene
+// commit outcome the command lane decided outside a Program node attempt:
+// `{client_address, duration_ms, error, operation_kind, outcome, principal_id, request_id,
+// scene_resource_id, scene_revision_id, sequence, source_label, transport}`,
+// `sequence` rising by 1 from 1 in this start (the frame's `sequence`); its
+// texts and its error are bounded so one record always fits a frame
+// (SceneChangeFrameMaximumBytes). A subscriber that falls more than
+// kSceneChangeRingCapacity records behind skips the oldest: the reader sees
+// the gap in `sequence`. A section's
 // generation starts at 1 in this start and rises only when its payload bytes
 // change; `observed_at_ns` is the producer's time of that value.
 // `logical_scene` and `scene_runtime` have concurrent producers: each value
@@ -48,12 +58,15 @@
 
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_private_stream/packet_framing.hpp>
 #include <manyforge_private_stream/private_stream_server.hpp>
 #include <manyforge_scene/logical_scene_owner.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -68,26 +81,50 @@ namespace manyforge::headless {
 
 inline constexpr std::string_view kManagerStatusSocketFileName =
     "manager-status.sock";
+/// The stream's one refusal: the Manager serves its bounded number of status
+/// subscriptions (OD-216), reported to the subscriber and to its reader.
+inline constexpr std::string_view kStatusSubscribersFullCode =
+    "manager_status_subscribers_full";
+/// The producer of the stream's own refusal (the Manager daemon).
+inline constexpr std::string_view kStatusStreamProducer = "component_manager";
 
 enum class ManagerStatusSection : std::size_t {
   kManager = 0U,
   kLogicalScene = 1U,
   kSceneRuntime = 2U,
   kViewerPoseSessions = 3U,
-  kSceneChanges = 4U,
+  kHistory = 4U,
 };
 inline constexpr std::size_t kManagerStatusSectionCount = 5U;
-/// Section names in the fixed order the writer sends them: `scene_changes`
-/// after `logical_scene`, so a reader has the scene a record names.
+/// Section names in the fixed order the writer sends them.
 inline constexpr std::array<std::string_view, kManagerStatusSectionCount>
     kManagerStatusSectionNames{"manager", "logical_scene", "scene_runtime",
-                               "viewer_pose_sessions", "scene_changes"};
+                               "viewer_pose_sessions", "history"};
 
-/// The newest value of every section and the main loop's tick. Producers
-/// publish from any thread, also under their own lock: `Publish` is memory
-/// work on one atomic view, with no lock. The writers are woken by
-/// `NotifyIfChanged`, which takes the change signal's short lock and is
-/// therefore called with no other lock held.
+/// The most bytes of one `scene_change` frame: its envelope (the stream's
+/// version, an application start id of `start_id_bytes` hex characters,
+/// three numbers of at most 24 bytes each and the member names) around one
+/// record of at most `record_bytes` (C16: derived from the record's JSON
+/// bound). The Manager checks it against the frame bound at compile time.
+[[nodiscard]] constexpr std::size_t
+SceneChangeFrameMaximumBytes(const std::size_t record_bytes,
+                             const std::size_t start_id_bytes) noexcept {
+  return std::string_view(R"({"api_version":)").size() +
+         kManagerStatusStreamApiVersion.size() + 2U +
+         std::string_view(R"(,"application_start_id":)").size() + start_id_bytes + 2U +
+         std::string_view(R"(,"observed_at_ns":)").size() + 24U +
+         std::string_view(R"(,"oversized":false,"record":)").size() + record_bytes +
+         std::string_view(R"(,"sequence":)").size() + 24U +
+         std::string_view(R"(,"tick":)").size() + 24U +
+         std::string_view(R"(,"type":"scene_change"})").size();
+}
+
+/// The newest value of every section, the last kSceneChangeRingCapacity
+/// scene change records and the main loop's tick. Producers publish from any
+/// thread, also under their own lock: `Publish` is memory work on one atomic
+/// view, with no lock. The writers are woken by
+/// `NotifyIfChanged`, which uses the lock-free generation wake and is
+/// called with no other lock held.
 class ManagerStatusBoard final {
 public:
   struct Section final {
@@ -99,9 +136,25 @@ public:
     /// published without one.
     std::uint64_t order{};
   };
+  /// One scene change record as its frame's own members, canonical JSON
+  /// in member order, encoded once when the record is added (the writers
+  /// send these bytes as they are, never re-encoded or copied):
+  /// `"observed_at_ns":N,"oversized":false,"record":{...},"sequence":N`.
+  struct SceneChangeEntry final {
+    std::uint64_t sequence{};
+    std::shared_ptr<const std::string> members;
+    /// `members` up to here ends with `"oversized":`; from `sequence_at` on
+    /// it is `,"sequence":N` (the oversized form's parts).
+    std::size_t oversized_at{};
+    std::size_t sequence_at{};
+  };
   struct View final {
     std::uint64_t tick{};
     std::array<Section, kManagerStatusSectionCount> sections{};
+    /// Record `sequence` at `(sequence - 1) % kSceneChangeRingCapacity`.
+    std::array<SceneChangeEntry, kSceneChangeRingCapacity> scene_changes{};
+    /// The highest sequence added (0: none yet).
+    std::uint64_t scene_change_head{};
   };
 
   explicit ManagerStatusBoard(core::ExecutionEventChangeSignal &signal)
@@ -121,12 +174,38 @@ public:
     return Store(section, std::nullopt, observed_at_ns, Encoded(payload));
   }
 
-  /// As Publish, for a payload the producer already holds as canonical JSON
-  /// (`scene_changes`, built from its encoded records without re-encoding).
-  std::uint64_t PublishEncoded(const ManagerStatusSection section,
-                               const std::int64_t observed_at_ns,
-                               std::shared_ptr<const std::string> payload) {
-    return Store(section, std::nullopt, observed_at_ns, std::move(payload));
+  /// Adds scene change `record` (canonical JSON) with `sequence`, one above
+  /// the last added: it takes the place of the oldest held record. One
+  /// producer at a time (the Manager serializes them: its record sequence);
+  /// memory only, the frame members encoded here once.
+  void PublishSceneChange(const std::int64_t observed_at_ns,
+                          const std::uint64_t sequence,
+                          const std::string_view record) {
+    std::string members = "\"observed_at_ns\":";
+    members += content_identity::canonical_json(
+        content_identity::nonnegative_int64_value(observed_at_ns));
+    members += ",\"oversized\":";
+    const auto oversized_at = members.size();
+    members += "false,\"record\":";
+    members += record;
+    const auto sequence_at = members.size();
+    members += ",\"sequence\":";
+    members += content_identity::canonical_json(
+        content_identity::CanonicalValue(static_cast<double>(sequence)));
+    const SceneChangeEntry entry{
+        sequence, std::make_shared<const std::string>(std::move(members)),
+        oversized_at, sequence_at};
+    auto current = view_.load();
+    for (;;) {
+      auto next = std::make_shared<View>(*current);
+      next->scene_changes[(sequence - 1U) % kSceneChangeRingCapacity] = entry;
+      next->scene_change_head = sequence;
+      if (view_.compare_exchange_weak(current,
+                                      std::shared_ptr<const View>(std::move(next)))) {
+        changed_.store(true, std::memory_order_release);
+        return;
+      }
+    }
   }
 
   /// For a section with concurrent producers (`logical_scene`,
@@ -141,6 +220,16 @@ public:
                                const std::int64_t observed_at_ns,
                                const content_identity::CanonicalValue &payload) {
     return Store(section, order, observed_at_ns, Encoded(payload));
+  }
+
+  /// A commit callback may arrive after a later commit. Never lower the
+  /// cursor or read the database. A zero mark has no committed row.
+  void PublishHistory(const std::string &start, const std::uint64_t last_sequence,
+                      const std::int64_t observed_at_ns) {
+    using Value = content_identity::CanonicalValue;
+    static_cast<void>(PublishOrdered(ManagerStatusSection::kHistory, last_sequence, observed_at_ns,
+        Value(Value::Object{{"application_start_id", Value(start)},
+                            {"last_sequence", Value(static_cast<double>(last_sequence))}})));
   }
 
   /// One status tick of the main loop (only the loop calls it).
@@ -232,7 +321,10 @@ public:
 
   ManagerStatusStream(const ManagerStatusBoard &board,
                       std::string application_start_id)
-      : board_(board), application_start_id_(std::move(application_start_id)) {}
+      : board_(board), application_start_id_(std::move(application_start_id)),
+        scene_change_prefix_("{\"api_version\":" + Text(kManagerStatusStreamApiVersion) +
+                             ",\"application_start_id\":" + Text(application_start_id_) +
+                             ",") {}
 
   ManagerStatusStream(const ManagerStatusStream &) = delete;
   ManagerStatusStream &operator=(const ManagerStatusStream &) = delete;
@@ -242,11 +334,8 @@ public:
   void Run(const int socket, const std::stop_token stop) const noexcept {
     private_stream::AcceptSubscribers(
         socket,
-        private_stream::SubscriberPoolOptions{
-            kMaximumSubscribers, std::string(kManagerStatusStreamApiVersion),
-            "manager_status_subscribers_full",
-            "the Manager serves its bounded number of status subscriptions",
-            kMaximumFrameBytes, kSendDeadline},
+        private_stream::SubscriberPoolOptions{kMaximumSubscribers, FullFrame(),
+                                              kMaximumFrameBytes, kSendDeadline},
         [this](const int subscriber, const std::stop_token writer_stop) {
           Serve(subscriber, writer_stop);
         },
@@ -267,6 +356,9 @@ public:
       if (!Send(client, Snapshot(*view), capacity, stop))
         return;
       std::array<std::uint64_t, kManagerStatusSectionCount> sent{};
+      // The highest scene change sequence sent: 0 at a new subscription, so
+      // it is sent every record the Manager still holds.
+      std::uint64_t sent_scene_change = 0U;
       std::uint64_t sent_tick = view->tick;
       for (;;) {
         bool sent_any = false;
@@ -277,6 +369,22 @@ public:
           if (!Send(client, SectionFrame(*view, index, capacity), capacity, stop))
             return;
           sent[index] = section.generation;
+          sent_any = true;
+        }
+        // After the sections: one frame per record not yet sent, oldest
+        // first; records that already left the ring are skipped (the reader
+        // sees the gap in `sequence`).
+        const auto head = view->scene_change_head;
+        const auto oldest =
+            head > kSceneChangeRingCapacity ? head - kSceneChangeRingCapacity + 1U : 1U;
+        for (auto sequence = std::max(sent_scene_change + 1U, oldest); sequence <= head;
+             ++sequence) {
+          if (!SendSceneChange(
+                  client, view->tick,
+                  view->scene_changes[(sequence - 1U) % kSceneChangeRingCapacity],
+                  capacity, stop))
+            return;
+          sent_scene_change = sequence;
           sent_any = true;
         }
         if (!sent_any && view->tick > sent_tick &&
@@ -300,6 +408,19 @@ public:
   }
 
 private:
+  /// The stream's "full" error frame, encoded once at configuration: one
+  /// typed error (its producer named) the reader reads as a whole LinkError
+  /// (`runtime_snapshot.cpp`'s error-frame read).
+  [[nodiscard]] static std::string FullFrame() {
+    using Value = content_identity::CanonicalValue;
+    auto full = core::MakeError(kStatusSubscribersFullCode);
+    full.producer = std::string(kStatusStreamProducer);
+    return content_identity::canonical_json(Value(Value::Object{
+        {"api_version", Value(std::string(kManagerStatusStreamApiVersion))},
+        {"error", core::ErrorCanonicalValue(full)},
+        {"type", Value("error")}}));
+  }
+
   [[nodiscard]] static std::string Text(const std::string_view value) {
     return content_identity::canonical_json(
         content_identity::CanonicalValue(std::string(value)));
@@ -333,15 +454,15 @@ private:
   }
 
   [[nodiscard]] std::string Snapshot(const ManagerStatusBoard::View &view) const {
-    // Canonical order of the five names.
+    // Canonical order of the five names, then the scene change head.
     std::string generations = "\"generations\":{";
-    generations += "\"logical_scene\":" + Number(view.sections[1].generation);
+    generations += "\"history\":" + Number(view.sections[4].generation);
+    generations += ",\"logical_scene\":" + Number(view.sections[1].generation);
     generations += ",\"manager\":" + Number(view.sections[0].generation);
-    generations += ",\"scene_changes\":" + Number(view.sections[4].generation);
     generations += ",\"scene_runtime\":" + Number(view.sections[2].generation);
     generations +=
         ",\"viewer_pose_sessions\":" + Number(view.sections[3].generation);
-    generations += '}';
+    generations += "},\"scene_change_head\":" + Number(view.scene_change_head);
     return Envelope(view.tick, "snapshot", generations);
   }
 
@@ -371,6 +492,33 @@ private:
     return frame.size() <= capacity ? frame : value(true);
   }
 
+  /// One `scene_change` frame with the view's `tick` at send time, from the
+  /// parts the stream and the entry already hold and the tick written on the
+  /// stack: no allocation per send (one ::sendmsg). Over this connection's
+  /// bound: the oversized form (record null), so the reader learns that a
+  /// record was not delivered.
+  [[nodiscard]] bool SendSceneChange(const int client, const std::uint64_t tick,
+                                     const ManagerStatusBoard::SceneChangeEntry &entry,
+                                     const std::size_t capacity,
+                                     const std::stop_token stop) const noexcept {
+    static constexpr std::string_view kTick = R"(,"tick":)";
+    static constexpr std::string_view kType = R"(,"type":"scene_change"})";
+    std::array<char, kTick.size() + 20U + kType.size()> tail{};
+    auto *end = std::copy(kTick.begin(), kTick.end(), tail.data());
+    end = std::to_chars(end, tail.data() + tail.size(), tick).ptr;
+    end = std::copy(kType.begin(), kType.end(), end);
+    const std::string_view closing(tail.data(), static_cast<std::size_t>(end - tail.data()));
+    const std::string_view members(*entry.members);
+    if (scene_change_prefix_.size() + members.size() + closing.size() <= capacity)
+      return private_stream::SendFrameParts<3U>(
+          client, {scene_change_prefix_, members, closing}, capacity, kSendDeadline, stop);
+    return private_stream::SendFrameParts<5U>(
+        client,
+        {scene_change_prefix_, members.substr(0U, entry.oversized_at),
+         R"(true,"record":null)", members.substr(entry.sequence_at), closing},
+        capacity, kSendDeadline, stop);
+  }
+
   [[nodiscard]] static bool Send(const int client, const std::string &frame,
                                  const std::size_t capacity,
                                  const std::stop_token stop) noexcept {
@@ -380,6 +528,9 @@ private:
 
   const ManagerStatusBoard &board_;
   std::string application_start_id_;
+  /// `{"api_version":...,"application_start_id":...,` of every
+  /// `scene_change` frame, encoded once.
+  std::string scene_change_prefix_;
 };
 
 } // namespace manyforge::headless

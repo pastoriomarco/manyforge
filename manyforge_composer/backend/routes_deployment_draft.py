@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 import json
 import logging
 from pathlib import Path
 from contextlib import contextmanager
 import time
-from typing import Any, Callable, Iterator, Literal, NoReturn
+from typing import Any, Callable, Iterator, Literal, NoReturn, TypedDict
 
 from fastapi import APIRouter, HTTPException
 from manyforge_behavior import parametric_tool
 from manyforge_behavior.canonical_artifact import (
+    MAX_DOCUMENT_BYTES,
+    StrictArtifactError,
     canonical_json_bytes,
+    load_strict_json_yaml_bytes,
     raw_sha256_digest,
 )
 from manyforge_behavior.model_source_capture import (
@@ -23,6 +27,14 @@ from manyforge_behavior.model_source_capture import (
 )
 from manyforge_behavior.model_source_capture import SceneMeshPathError
 from manyforge_headless_api.client import HeadlessClientError
+from manyforge_headless_api import error_codes
+from manyforge_headless_api.error_render import (
+    TypedError,
+    cut_to_ceiling,
+    error_json,
+    render_error,
+    typed_error,
+)
 from manyforge_headless_api.held_run_authoring import (
     held_run_draft_edit_allowed,
     manual_operation_settled,
@@ -45,21 +57,23 @@ from .authoring_admission import (
     refused_before_effect,
     scenario_artifact_http_exception,
 )
-from .component_catalog import component_catalog, profile_facts
+from .component_catalog import component_catalog, profile_facts, profile_lanes
 from .deployment_artifacts import (
     load_deployment_artifact,
 )
 from .deployment_draft import DeploymentDraftError, PreparedDeploymentReplacement
 from .deployment_intent import (
     DEPLOYMENT_INTENT_API_VERSION,
+    effective_machine_lanes,
 )
-from .draft_session import DraftSessionError
+from .draft_session import DraftSessionError, is_empty_program
 from .apply_orchestration import (
     ApplyRefused,
     ApplyStepFailed,
     Preview,
     candidate_preview,
     apply_effect_unknown,
+    apply_recorded_by_manager,
     apply_step,
     apply_step_source,
     one_apply_at_a_time,
@@ -112,12 +126,23 @@ def _capture_model_sources(
 
 
 def _capture_scene_meshes(
-    program: dict[str, Any] | None, state: ComposerState, project_path: str
+    program: dict[str, Any] | None,
+    deployment: dict[str, Any],
+    state: ComposerState,
+    project_path: str,
 ) -> dict[str, Any]:
     try:
-        return state.capture_scene_mesh_closure(program, project_path=project_path)
+        return state.capture_scene_mesh_closure(
+            program, deployment, project_path=project_path
+        )
     except SceneMeshPathError as error:
         raise DeploymentDraftError(error.code, str(error), status_code=409) from error
+
+
+class _DataExchangeDescriptionFile(BaseModel):
+    model_config = _DTO
+
+    text: str = Field(max_length=MAX_DOCUMENT_BYTES)
 
 
 class _Fence(BaseModel):
@@ -377,6 +402,120 @@ def _raise(error: Exception) -> NoReturn:
     raise error
 
 
+class _LaneReadinessDetails(TypedDict):
+    component_id: str
+    lane: str
+    field: str
+
+
+_LaneReadinessReason = Literal["lane_not_offered", "lane_setting_missing"]
+
+
+class _LaneReadinessProblem(TypedDict):
+    code: Literal["lane_not_ready"]
+    reason: _LaneReadinessReason
+    details: _LaneReadinessDetails
+    producer: Literal["composer"]
+    message: str
+
+
+def _lane_readiness(
+    document: dict[str, Any] | None,
+    offers: Mapping[str, tuple[str, ...]],
+) -> dict[str, list[_LaneReadinessProblem]]:
+    """Catalog offers and required authored fields for each offered lane."""
+
+    rows = (document or {}).get("components", [])
+    arms = {row["owner"]: row for row in rows if row.get("role") == "arm"}
+    selecting = []
+    offered: set[str] = set()
+    for row in rows:
+        if "lane" not in row:
+            continue
+        runtime = row.get("configuration", {}).get("runtime_kind")
+        arm = arms.get(row["component_id"])
+        lanes = offers.get(row["component_profile_id"], ())
+        offered.update(lanes)
+        selecting.append((row, arm, runtime, lanes))
+
+    def problem(
+        row: dict[str, Any], lane: str, reason: _LaneReadinessReason, field: str
+    ) -> _LaneReadinessProblem:
+        code = error_codes.EVENT_LANE_NOT_READY
+        component_id = row["component_id"]
+        event_text, _ = error_codes.ERROR_TEXT[code]
+        _, reason_text = error_codes.ERROR_TEXT[reason]
+        label = {
+            "lane": "lane",
+            "device_address_ref": "address",
+            "initial_joint_positions_rad": "initial joint positions",
+        }[field.rsplit(".", 1)[-1]]
+        explanation = reason_text.format(component=component_id, field=label)
+        return {
+            "code": code,
+            "reason": reason,
+            "details": {"component_id": component_id, "lane": lane, "field": field},
+            "producer": "composer",
+            "message": f"{event_text.format(lane=lane.title())}: {explanation}",
+        }
+
+    readiness: dict[str, list[_LaneReadinessProblem]] = {}
+    for lane in sorted(offered):
+        issues = readiness[lane] = []
+        for row, arm, runtime, lanes in selecting:
+            if row.get("active") is False:
+                continue
+            if lane not in lanes:
+                issues.append(problem(row, lane, "lane_not_offered", "lane"))
+                continue
+            required_row = row
+            standalone_arm = arm is None and "arm" in row.get("target_settings", {})
+            address_owner = runtime is None and "model_source" not in row
+            if lane == "real" and (address_owner or standalone_arm):
+                field = "device_address_ref"
+            elif lane in ("mock", "isaac"):
+                if arm is not None:
+                    if arm.get("active") is False:
+                        continue
+                    required_row = arm
+                elif not standalone_arm:
+                    continue
+                field = "initial_joint_positions_rad"
+            else:
+                continue
+            if field not in required_row.get("lanes", {}).get(lane, {}):
+                issues.append(problem(
+                    required_row, lane, "lane_setting_missing", f"lanes.{lane}.{field}"
+                ))
+    return readiness
+
+
+def _draft_lane_readiness(
+    document: dict[str, Any] | None,
+) -> dict[str, list[_LaneReadinessProblem]]:
+    if not document or document.get("api_version") != DEPLOYMENT_INTENT_API_VERSION:
+        return {}
+    if not any("lane" in row for row in document["components"]):
+        return {}
+    return _lane_readiness(document, profile_lanes())
+
+
+def _applied_at_preview(
+    state: ComposerState, expected: dict[str, str]
+) -> dict[str, Any] | None:
+    """Return the Applied input only for the candidate's Manager parent."""
+
+    try:
+        publication = state.published_scenario().get("published_scenario")
+    except HeadlessClientError:
+        return None
+    if isinstance(publication, dict) and all(
+        publication.get(field) == value for field, value in expected.items()
+    ):
+        return state.applied_deployment_for_publication(publication)
+    return None
+
+
 def _workspace(state: ComposerState) -> dict[str, Any]:
     authoring = state.authoring_workspace.snapshot()
     deployment = authoring.as_dict()["deployment"]
@@ -453,7 +592,9 @@ def _workspace(state: ComposerState) -> dict[str, Any]:
     saved_scenarios: list[dict[str, Any]] = []
     workspace.update(
         {
+            "laneReadiness": _draft_lane_readiness(document),
             "managerApplied": {
+                "lanes": sorted(set(effective_machine_lanes(applied_document).values())),
                 "activationOrder": (
                     {
                         "retainedBundleId": current["retained_bundle_id"],
@@ -711,6 +852,25 @@ def _tool_declarations(
 
 def create_deployment_draft_router(state: ComposerState) -> APIRouter:
     router = APIRouter()
+
+    @router.post("/api/deployment/data-exchange-description/parse")
+    def parse_data_exchange_description(body: _DataExchangeDescriptionFile) -> dict[str, Any]:
+        # Read the uploaded document only. The Draft mutation uses its normal
+        # workspace fence when the operator applies the imported description.
+        try:
+            return load_strict_json_yaml_bytes(
+                body.text.encode("utf-8"), source="<Data exchange description>"
+            )
+        except (StrictArtifactError, UnicodeEncodeError) as error:
+            raise HTTPException(
+                status_code=400,
+                detail=error_json(TypedError(
+                    code=error_codes.INVALID_REQUEST,
+                    details={"problem": {"path": "text", "problem": "syntax"}},
+                    producer="composer",
+                    external_text=cut_to_ceiling(str(error)),
+                )),
+            ) from error
 
     @router.get("/api/deployment/assistant-profiles")
     def read_assistant_profiles() -> dict[str, Any]:
@@ -1112,7 +1272,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
             )
         identity_at_request = state.authoring_workspace.identity()
         source_closure = _capture_model_sources(state, saved)
-        scene_mesh_closure = _capture_scene_meshes(program, state, project_path)
+        scene_mesh_closure = _capture_scene_meshes(program, saved, state, project_path)
         captured_input_digest = raw_sha256_digest(
             canonical_json_bytes(
                 {
@@ -1205,6 +1365,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 claim,
                 apply=True,
                 prepared=current["prepared"],
+                apply_kind="revert",
             )
 
         def commit_saved_before_submit() -> None:
@@ -1240,7 +1401,12 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
         class _RevertPorts(HeadlessApplyPorts):
             def preview(self) -> Preview:
                 intent = revert_intent(body.expected_admission_generation)
-                return candidate_preview(prepare(intent).get("candidate_preview"))
+                response = prepare(intent)
+                return candidate_preview(
+                    response.get("candidate_preview"),
+                    draft=saved,
+                    applied=_applied_at_preview(state, intent["expected_manager_current"]),
+                )
 
             def apply(self) -> None:
                 # Disabling components may advance the admission generation:
@@ -1265,9 +1431,8 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
         """Per-component impact of reverting to the Saved Scenario."""
         try:
             scope = activation_scope(state)
-            return preview_view(
-                revert_ports(server_deployment_fence(state)).preview(), scope
-            )
+            ports = revert_ports(server_deployment_fence(state))
+            return preview_view(ports.preview(), scope, ports.components())
         except Exception as error:
             _raise(error)
 
@@ -1290,7 +1455,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 _raise(error)
 
         return state.apply_commands.run(
-            state.headless_client, "deployment_revert", body.request_key, run
+            "deployment_revert", body.request_key, run, state.scenario_record_facts
         )
 
     def authored_candidate(
@@ -1344,12 +1509,16 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                     status_code=404,
                 )
             )
-        program = state.draft_session.retained_state().get("program")
+        program_state = state.draft_session.retained_state()
+        program = program_state.get("program")
+        authoring = program_state.get("authoring")
+        # An empty Program applies as "no Program", as New and Load do.
+        no_program = program is None and is_empty_program(authoring)
         source_document_digest = state.scenario_source_document_digest
         scenario_id = state.scenario_document_id
         project_path = state.scenario_project_path
         if (
-            not isinstance(program, dict)
+            not (isinstance(program, dict) or no_program)
             or not isinstance(source_document_digest, str)
             or not isinstance(scenario_id, str)
             or not isinstance(project_path, str)
@@ -1364,7 +1533,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
             )
         deployment = with_defaults(deployment)
         source_closure = _capture_model_sources(state, deployment)
-        scene_mesh_closure = _capture_scene_meshes(program, state, project_path)
+        scene_mesh_closure = _capture_scene_meshes(program, deployment, state, project_path)
         if apply or refuse_unchanged:
             # Nothing to apply: every input already is the Manager's Applied
             # activation. Refused before admission, so no effect is possible.
@@ -1378,9 +1547,19 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 if isinstance(publication, dict)
                 else None
             )
-            program_revision = (
-                program.get("program_revision") if isinstance(program, dict) else None
-            )
+            if applied_context is None:
+                program_applied = False
+            elif no_program:
+                program_applied = (
+                    publication.get("program_outcome") == {"kind": "no_program"}
+                    and applied_context.get("program_authoring") == authoring
+                )
+            else:
+                program_revision = program.get("program_revision")
+                program_applied = (
+                    isinstance(program_revision, str)
+                    and _applied_program_revision(state) == program_revision
+                )
             if (
                 applied_context is not None
                 and applied_context.get("deployment") == deployment
@@ -1389,8 +1568,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 and applied_context.get("source_document_digest") == source_document_digest
                 and applied_context.get("scenario_id") == scenario_id
                 and applied_context.get("scenario_project_path") == project_path
-                and isinstance(program_revision, str)
-                and _applied_program_revision(state) == program_revision
+                and program_applied
             ):
                 raise refused_before_effect(
                     409,
@@ -1441,7 +1619,8 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 "graph_revision": current_graph,
             },
             "expected_admission_generation": body.expected_admission_generation,
-            "scene_initialization": "preserve",
+            # An Apply without a Program empties the Scene, as New does.
+            "scene_initialization": "initialize" if no_program else "preserve",
             "application_start_id": body.application_start_id,
             "request_key": new_request_key().hex(),
             "confirmation_token": None,
@@ -1451,6 +1630,8 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
             "draft_revision": body.expected_draft_revision,
             "post_state": pre_state,
         }
+        if no_program:
+            intent["program_authoring"] = deepcopy(authoring)
 
         prepared: dict[str, Any] = {}
 
@@ -1465,8 +1646,10 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                     status_code=409,
                 )
             latest_bundle, latest_graph = manager_current()
+            latest_program = state.draft_session.retained_state()
             if (
-                state.draft_session.retained_state().get("program") != program
+                latest_program.get("program") != program
+                or (no_program and latest_program.get("authoring") != authoring)
                 or state.scenario_source_document_digest != source_document_digest
                 or (
                     _claim is not None
@@ -1513,6 +1696,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                     claim,
                     apply=apply,
                     prepared=prepared.get("candidate"),
+                    apply_kind="apply",
                 )
             except Exception as error:
                 candidate = prepared.get("candidate")
@@ -1556,9 +1740,11 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 validate(None)
                 result = effect(None)
                 return {
-                    "schemaVersion": "manyforge.composer_deployment_candidate_operation.v1",
-                    "workspace": _workspace(state),
-                    "result": result,
+                    "preview": candidate_preview(
+                        result.get("candidate_preview"),
+                        draft=deployment,
+                        applied=_applied_at_preview(state, intent["expected_manager_current"]),
+                    ),
                 }
             except Exception as error:
                 _raise(error)
@@ -1581,9 +1767,8 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
         the ``scope`` the Apply sends back."""
         try:
             scope = activation_scope(state)
-            return preview_view(
-                apply_ports(server_deployment_fence(state)).preview(), scope
-            )
+            ports = apply_ports(server_deployment_fence(state))
+            return preview_view(ports.preview(), scope, ports.components())
         except Exception as error:
             _raise(error)
 
@@ -1607,7 +1792,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 _raise(error)
 
         return state.apply_commands.run(
-            state.headless_client, "deployment_apply", body.request_key, run
+            "deployment_apply", body.request_key, run, state.scenario_record_facts
         )
 
     @router.get("/api/deployment/effective")
@@ -1633,39 +1818,41 @@ def _error_text(error: Exception) -> tuple[str, str] | None:
 def manager_apply_failure(failure: dict[str, Any], terminal: str) -> ApplyStepFailed:
     """The innermost typed cause of a Manager Apply failure.
 
-    The Manager retains its phase code with the cause's code and details; a
-    host composition refusal carries its own typed cause (`cause_code`,
-    `cause`, `component_id`) in those details. The deepest typed code wins,
-    with its message and the component it names.
+    The Manager retains its typed error (``failure.error``: the phase code
+    with the typed cause it failed on, C18). The deepest typed code wins for
+    the Apply result, with its text rendered from the catalog and the
+    component its details name; the failure also keeps the Manager's error
+    whole for the row's end.
     """
 
-    details = failure.get("cause_details")
-    details = details if isinstance(details, dict) else {}
+    error = failure["error"]
     before_effect = (
-        terminal == "failed" and failure.get("effect_boundary") == "before_effect"
+        terminal == "failed" and failure["effect_boundary"] == "before_effect"
     )
-    if details.get("cause_code"):
-        return ApplyStepFailed(
-            str(details["cause_code"]),
-            str(details.get("cause") or failure.get("message") or ""),
-            str(details["component_id"]) if details.get("component_id") else None,
-            before_effect=before_effect,
-        )
+    innermost = error["cause"] if isinstance(error.get("cause"), dict) else error
+    component_id = (innermost.get("details") or {}).get("component_id") or (
+        error.get("details") or {}
+    ).get("component_id")
     return ApplyStepFailed(
-        str(failure.get("cause_code") or failure.get("code") or f"manager_apply_{terminal}"),
-        str(failure.get("message") or f"Manager Apply ended {terminal}"),
-        str(details["component_id"]) if details.get("component_id") else None,
+        str(innermost["code"]),
+        render_error(typed_error(innermost)),
+        str(component_id) if component_id else None,
         before_effect=before_effect,
+        # The Manager's typed error whole, cause included (C18, C19).
+        error=error,
     )
 
 
 def orchestrated_apply(
-    ports: Any, confirmed_collision_rule_ids: list[str] | None = None
+    ports: Any,
+    confirmed_collision_rule_ids: list[str] | None = None,
+    *,
+    load: bool = False,
 ) -> dict[str, Any]:
     """Run one orchestrated Apply; a refusal before any effect is a 409.
 
     The caller holds the Apply slot (:func:`apply_slot`).
-    ``confirmed_collision_rule_ids`` as in :func:`run_apply`.
+    ``confirmed_collision_rule_ids`` and ``load`` as in :func:`run_apply`.
     """
 
     try:
@@ -1673,6 +1860,7 @@ def orchestrated_apply(
             ports,
             error_code=_error_text,
             confirmed_collision_rule_ids=confirmed_collision_rule_ids,
+            load=load,
         )
     except ApplyRefused as refusal:
         raise refused_before_effect(
@@ -1798,9 +1986,8 @@ class HeadlessApplyPorts:
             row = current
         end = row["end"]
         if end.get("outcome") != "succeeded":
-            code = end.get("code")
             raise ApplyStepFailed(
-                code if isinstance(code, str) and code else "program_cycle_reset_failed",
+                end["error"]["code"],
                 "The Program Reset before the Apply ended "
                 f"{end.get('outcome')}",
             )
@@ -1847,9 +2034,10 @@ class HeadlessApplyPorts:
             if terminal in ("failed", "unknown_effect"):
                 if terminal == "unknown_effect":
                     apply_effect_unknown()
-                # A terminal status carries the Manager's retained `failure`.
-                error = status.get("failure") if isinstance(status.get("failure"), dict) else {}
-                raise manager_apply_failure(error, terminal)
+                apply_recorded_by_manager()
+                # A terminal failure carries the Manager's retained `failure`
+                # (Headless validates it, ManagerApplyStatus).
+                raise manager_apply_failure(status["failure"], terminal)
             time.sleep(self._POLL_SECONDS)
 
     def wait_for_scene_clear(self, result: dict[str, Any]) -> None:
@@ -1903,11 +2091,11 @@ class HeadlessApplyPorts:
                 reason = clear.get("reason")
                 details = reason.get("details") if isinstance(reason, dict) else None
                 if clear.get("state") == "unknown" and isinstance(details, dict):
-                    cause = details.get("cause_code")
-                    if isinstance(cause, str) and cause:
+                    cause = details.get("cause")
+                    if isinstance(cause, dict):
                         logging.getLogger(__name__).warning(
-                            "Scene clear after Apply %s/%s outcome unknown: cause_code=%s cause_details=%s",
-                            *identity, cause, details.get("cause_details"),
+                            "Scene clear after Apply %s/%s outcome unknown: cause=%s",
+                            *identity, cause,
                         )
                 if clear.get("state") in ("failed", "partial", "unknown"):
                     raise ApplyStepFailed(reason["code"], reason["message"])
@@ -1945,7 +2133,7 @@ class _DraftApplyPorts(HeadlessApplyPorts):
         # The Apply's Preview runs after the run's Reset, before any disable
         # (run_apply).
         response = self._authored_candidate(self._body, apply=False)
-        return candidate_preview(response["result"].get("candidate_preview"))
+        return response["preview"]
 
     def apply(self) -> None:
         # Disabling components may advance the authoring admission generation;
@@ -1953,4 +2141,8 @@ class _DraftApplyPorts(HeadlessApplyPorts):
         generation = self._client.authoring_admission().get("admission_generation")
         body = self._body.model_copy(update={"expected_admission_generation": generation})
         response = self._authored_candidate(body, apply=True)
-        self.wait_for_manager_apply(response["result"])
+        result = response["result"]
+        self.wait_for_manager_apply(result)
+        activation = result.get("prepared_activation") or {}
+        if activation.get("program_outcome") == {"kind": "no_program"}:
+            self.wait_for_scene_clear(result)

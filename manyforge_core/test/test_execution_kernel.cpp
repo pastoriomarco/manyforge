@@ -1,2565 +1,81 @@
-#include <gtest/gtest.h>
+#include "execution_kernel_test_fixtures.hpp"
 
-#include "collision_rule_test_helpers.hpp"
-
-#include <algorithm>
-#include <atomic>
-#include <barrier>
-#include <chrono>
-#include <cmath>
 #include <condition_variable>
-#include <cstdint>
-#include <cstdio>
-#include <filesystem>
-#include <fstream>
-#include <functional>
 #include <future>
-#include <iostream>
-#include <iterator>
-#include <limits>
-#include <manyforge_core/cache/trajectory_cache_intent.hpp>
-#include <manyforge_core/execution_interrupt_support.hpp>
-#include <manyforge_core/execution_kernel.hpp>
-#include <manyforge_core/execution_port_participant.hpp>
-#include <manyforge_core/execution_stop_support.hpp>
-#include <manyforge_core/motion_interrupt/stop_profile_mapper.hpp>
-#include <manyforge_core/gripper_participant_engine.hpp>
-#include <manyforge_core/logical_scene_identity.hpp>
-#include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
-#include <manyforge_core/resolved_stop_base_plan_codec.hpp>
-#include <manyforge_core/runtime_participant_stop_readiness.hpp>
-#include <manyforge_core/testing/addressed_request_fixtures.hpp>
-#include <manyforge_core/testing/fake_execution_port.hpp>
-#include <manyforge_core/testing/request_key_fixture.hpp>
-#include <manyforge_core/trajectory/trajectory_splice.hpp>
-#include <manyforge_core/trajectory/trajectory_sampler.hpp>
-#include <manyforge_core/time/fake_clock.hpp>
-#include <manyforge_core/time/manual_scheduler.hpp>
-#include <manyforge_core/types/controller_lifecycle.hpp>
-#include <manyforge_core/types/reason_codes.hpp>
-#include <map>
-#include <memory>
-
-// Kernels in tests live on the heap: libstdc++'s std::mutex has no destructor
-// TSan sees, so a stack slot reused by a later test would alias its mutexes
-// and report false lock-order inversions.
-#include <mutex>
-#include <optional>
-#include <set>
-#include <stdexcept>
-#include <string>
-#include <thread>
-#include <tuple>
-#include <type_traits>
-#include <utility>
-#include <vector>
-
-#if defined(__unix__)
-#include <unistd.h>
-#endif
+#include <stop_token>
+#include <manyforge_core/detail/motion_resume_intent.hpp>
+#include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_core/types/occupancy_map_source.hpp>
 
 namespace manyforge::core {
 namespace {
 
-constexpr auto kTestDigestA =
-    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-constexpr auto kTestDigestB =
-    "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-constexpr auto kTestDigestC =
-    "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-constexpr auto kTestDigestD =
-    "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+// Typed members of the kernel's collision errors (arms validation_collision and
+// execution_aborted) and their enums.
+using CollisionDetails = link::ErrorDetailsCollisionT;
+using AbortedDetails = link::ErrorDetailsExecutionAbortT;
+// Member enum types by member (OD-520: arm and enum type names follow the
+// concept, so the test names them through the members).
+template <class T> struct MemberValue { using type = T; };
+template <class T> struct MemberValue<flatbuffers::Optional<T>> { using type = T; };
+template <class T> using MemberValueOf = typename MemberValue<T>::type;
+using ContactRuleArm = link::ErrorDetailsExecutionAbortContactRuleT;
+using CollisionResultArm = link::ErrorDetailsExecutionAbortCollisionResultT;
+using Surface = MemberValueOf<decltype(ContactRuleArm::surface)>;
+using PolicyMode = MemberValueOf<decltype(ContactRuleArm::policy_mode)>;
+using DistanceRequestMode = MemberValueOf<decltype(ContactRuleArm::distance_request_mode)>;
+using ReleaseEvidenceMode = MemberValueOf<decltype(ContactRuleArm::release_evidence_mode)>;
+using ContactResponse = MemberValueOf<decltype(ContactRuleArm::response)>;
+using PairClassification = MemberValueOf<decltype(CollisionResultArm::first_failure_classification)>;
+using CollisionDecision = MemberValueOf<decltype(CollisionResultArm::decision)>;
+using EngineStatus = MemberValueOf<decltype(CollisionResultArm::engine_status)>;
+using LookaheadTermination = link::ErrorDetailsExecutionAbortLookaheadTermination;
+using ObservedSourceKind = link::ErrorDetailsExecutionAbortObservedStateSourceKind;
 
-std::string test_digest(std::string_view label) {
-  // Deterministic digest-shaped content identity for fixture revisions; the
-  // prepared motion product admits only digest-shaped world/policy hashes.
-  char hex[17];
-  std::snprintf(hex, sizeof(hex), "%016llx",
-                static_cast<unsigned long long>(std::hash<std::string_view>{}(label)));
-  return "sha256:" + std::string(hex) + hex + hex + hex;
+const CollisionDetails* collision_of(const ErrorDTO& error) {
+  return DetailsOf<CollisionDetails>(error);
+}
+const CollisionDetails* collision_of(const std::optional<ErrorDTO>& error) {
+  return error ? collision_of(*error) : nullptr;
+}
+const AbortedDetails* aborted_of(const ErrorDTO& error) {
+  return DetailsOf<AbortedDetails>(error);
+}
+const AbortedDetails* aborted_of(const std::optional<ErrorDTO>& error) {
+  return error ? aborted_of(*error) : nullptr;
 }
 
-ProjectionRevisionDTO test_projection_revision() {
-  return ProjectionRevisionDTO{
-      RetainedBundleId{kTestDigestA}, GraphRevision{kTestDigestB},
-      SceneRevision{SceneId{kTestDigestC}, 1U, ContentDigest{kTestDigestD}}};
+// The contact-rule facts of a runtime kContactRuleViolation event (its
+// execution_aborted error's contact_rule; empty without one).
+const link::ErrorDetailsExecutionAbortContactRuleT& rule_of(const KernelEvent& event) {
+  static const link::ErrorDetailsExecutionAbortContactRuleT kNone;
+  const auto* aborted = aborted_of(event.error);
+  return aborted != nullptr && aborted->contact_rule ? *aborted->contact_rule : kNone;
 }
 
-// --- Mock backends ---
-
-class MockPlanner : public IPlannerBackend {
- public:
-  PlanResultDTO next_result;
-  std::vector<PlanResultDTO> result_sequence;
-  std::function<void(int)> on_plan;
-  std::optional<IkResultDTO> next_ik_result;
-  std::optional<IkRequestDTO> last_ik_request;
-  int plan_count = 0;
-  int cancel_count = 0;
-  PlanRequestDTO last_request = testing::make_test_plan_request(
-      "unplanned",
-      ResolvedJointGoalDTO{
-          {ResourceId("joint.1"), ResourceId("joint.2")}, {"j1", "j2"}, {0.0, 0.0}},
-      {"j1", "j2"}, {0.0, 0.0});
-  std::vector<std::uint32_t> planning_attempt_indices;
-
-  PlanResultDTO plan(const PlanRequestDTO& request) override {
-    ++plan_count;
-    last_request = request;
-    planning_attempt_indices.push_back(request.planning_attempt_index);
-    if (on_plan) {
-      on_plan(plan_count);
-    }
-    if (!result_sequence.empty()) {
-      auto result = result_sequence.front();
-      result_sequence.erase(result_sequence.begin());
-      if (result.trajectory.has_value() && !result.projection_revision.valid()) {
-        result.projection_revision = request.projection_binding.projection_revision;
-      }
-      if (result.trajectory.has_value() && result.trajectory->resources.empty()) {
-        result.trajectory->resources = request.resources;
-      }
-      return result;
-    }
-    auto result = next_result;
-    if (result.trajectory.has_value() && !result.projection_revision.valid()) {
-      result.projection_revision = request.projection_binding.projection_revision;
-    }
-    if (result.trajectory.has_value() && result.trajectory->resources.empty()) {
-      result.trajectory->resources = request.resources;
-    }
-    return result;
+// The runtime fault's raw engine diagnostic `key` ("" without one).
+std::string raw_diagnostic(const std::optional<ErrorDTO>& error, std::string_view key) {
+  const auto* aborted = aborted_of(error);
+  if (aborted == nullptr || !aborted->collision_result) return {};
+  for (const auto& item : aborted->collision_result->raw_diagnostics) {
+    if (item && item->key == key) return item->value;
   }
-
-  void request_cancel() override { ++cancel_count; }
-  IkResultDTO solve_ik(const IkRequestDTO& request) override {
-    last_ik_request = request;
-    return next_ik_result.value_or(IkResultDTO{});
-  }
-};
-
-class SlowMockPlanner : public IPlannerBackend {
- public:
-  PlanResultDTO next_result;
-  int plan_count = 0;
-  int cancel_count = 0;
-  PlanRequestDTO last_request = testing::make_test_plan_request(
-      "unplanned",
-      ResolvedJointGoalDTO{
-          {ResourceId("joint.1"), ResourceId("joint.2")}, {"j1", "j2"}, {0.0, 0.0}},
-      {"j1", "j2"}, {0.0, 0.0});
-
-  SlowMockPlanner() {
-    next_result.trajectory = TrajectoryDTO{};
-    next_result.trajectory->resources = {ResourceId("joint.1"), ResourceId("joint.2")};
-    next_result.trajectory->joint_names = {"j1", "j2"};
-    next_result.trajectory->waypoints.push_back(TrajectoryWaypointDTO{0.0, {0.0, 0.0}, {}, {}});
-    next_result.trajectory->waypoints.push_back(TrajectoryWaypointDTO{1.0, {1.0, 1.0}, {}, {}});
-  }
-
-  PlanResultDTO plan(const PlanRequestDTO& request) override {
-    ++plan_count;
-    last_request = request;
-
-    // Signal that we're in the plan call
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      in_plan_ = true;
-    }
-    in_plan_cv_.notify_all();
-
-    // Wait until released, cancelled, or for a timeout. This timeout is a
-    // last-resort test fail-safe, not part of the behavior under test; keep it
-    // comfortably above loaded stability-gate scheduling jitter so stop/reset
-    // tests do not lose the race before they can issue the control command.
-    {
-      std::unique_lock<std::mutex> lock(mu_);
-      release_cv_.wait_for(lock, std::chrono::seconds(5),
-                           [this]() { return released_ || cancel_requested_; });
-      if (cancel_requested_) {
-        PlanResultDTO cancelled;
-        cancelled.error = ErrorDTO{kErrorPlanningFailed,
-                                   "planning cancelled by interrupt",
-                                   {{"reason", "planning_cancelled_by_interrupt"}}};
-        return cancelled;
-      }
-    }
-
-    auto result = next_result;
-    if (result.trajectory.has_value() && !result.projection_revision.valid()) {
-      result.projection_revision = request.projection_binding.projection_revision;
-    }
-    if (result.trajectory.has_value() && result.trajectory->resources.empty()) {
-      result.trajectory->resources = request.resources;
-    }
-    return result;
-  }
-
-  void request_cancel() override {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      ++cancel_count;
-      cancel_requested_ = true;
-    }
-    release_cv_.notify_all();
-  }
-
-  // Bounded for the same reason as ControlledExecution's wait_until_*
-  // helpers: an unbounded cv_.wait can park forever under contention
-  // and hand the test up to the ctest-level 60 s ceiling with a less
-  // specific failure than an in-test ASSERT_TRUE timeout.
-  bool wait_until_in_plan(std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
-    std::unique_lock<std::mutex> lock(mu_);
-    return in_plan_cv_.wait_for(lock, timeout, [this]() { return in_plan_; });
-  }
-
-  void release() {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      released_ = true;
-    }
-    release_cv_.notify_all();
-  }
-
- private:
-  std::mutex mu_;
-  std::condition_variable in_plan_cv_;
-  std::condition_variable release_cv_;
-  bool in_plan_ = false;
-  bool released_ = false;
-  bool cancel_requested_ = false;
-};
-
-class MockFocusedPorts final : public IObservedRobotStateProvider,
-                               public IRobotKinematics,
-                               public IReferencePoseResolver,
-                               public ITrajectoryValidator,
-                               public ICollisionTrajectoryProjector,
-                               public ICollisionDiagnosticComparator,
-                               public IGripperCommandBackend {
- public:
-  MockFocusedPorts() = default;
-
-  MockFocusedPorts(const MockFocusedPorts& other) { *this = other; }
-
-  MockFocusedPorts& operator=(const MockFocusedPorts& other) {
-    if (this == &other) {
-      return *this;
-    }
-    current_state_value = other.current_state_value;
-    addressed_publication_value = other.addressed_publication_value;
-    next_validation = other.next_validation;
-    next_collision = other.next_collision;
-    collision_sequence = other.collision_sequence;
-    next_fk = other.next_fk;
-    next_reference_pose = other.next_reference_pose;
-    reference_pose_sequence = other.reference_pose_sequence;
-    fk_sequence = other.fk_sequence;
-    next_limits = other.next_limits;
-    current_revision = other.current_revision;
-    get_state_count = other.get_state_count;
-    validate_count = other.validate_count;
-    collision_count.store(other.collision_count.load());
-    expand_count = other.expand_count;
-    fk_count = other.fk_count;
-    last_fk_request = other.last_fk_request;
-    last_expand_trajectory = other.last_expand_trajectory;
-    next_expand_result = other.next_expand_result;
-    expand_extra_joint = other.expand_extra_joint;
-    last_validation_options = other.last_validation_options;
-    throw_get_state = other.throw_get_state;
-    throw_fk = other.throw_fk;
-    on_validate = other.on_validate;
-    return *this;
-  }
-
-  RobotStateDTO current_state_value;
-  std::optional<ObservedStatePublicationDTO> addressed_publication_value;
-  ValidationResultDTO next_validation;
-  CollisionCheckResultDTO next_collision;
-  mutable std::vector<CollisionCheckResultDTO> collision_sequence;
-  Pose3DTO next_fk;
-  Result<Pose3DTO> next_reference_pose = Result<Pose3DTO>::Ok(Pose3DTO{});
-  mutable std::vector<Result<Pose3DTO>> reference_pose_sequence;
-  mutable std::vector<Pose3DTO> fk_sequence;
-  JointLimitsDTO next_limits;
-  CollisionWorldRevision current_revision{1, test_digest("mock-collision-world")};
-
-  mutable int get_state_count = 0;
-  mutable int validate_count = 0;
-  // Written from kernel worker threads while tests poll it;
-  // atomic so unsynchronized reads stay defined.
-  mutable std::atomic<int> collision_count{0};
-  mutable int expand_count = 0;
-  mutable int fk_count = 0;
-  mutable FkRequestDTO last_fk_request;
-  mutable TrajectoryDTO last_expand_trajectory;
-  std::optional<Result<TrajectoryDTO>> next_expand_result;
-  /// Like the RoboPlan projector: append a non-group joint held at 0 to the
-  /// positions only, leaving the group's V/A vectors unexpanded.
-  std::optional<std::string> expand_extra_joint;
-  mutable ValidationOptionsDTO last_validation_options;
-  bool throw_get_state = false;
-  bool throw_fk = false;
-  std::function<void()> on_validate;
-  mutable std::mutex gripper_mutex;
-  GripperCommandStatusDTO gripper_status;
-  GripperCommandRequestDTO last_gripper_request;
-  std::atomic<int> gripper_command_count{0};
-  std::atomic<int> gripper_mark_lost_count{0};
-  std::atomic<int> gripper_invalidation_count{0};
-  std::atomic<bool> gripper_admission_blocked{false};
-  std::atomic<GripperInvalidationReason> last_gripper_invalidation_reason{
-      GripperInvalidationReason::kReset};
-
-  Result<RobotStateDTO> current_state(std::int64_t) const override {
-    ++get_state_count;
-    if (throw_get_state) {
-      return Result<RobotStateDTO>::Err(ErrorDTO{kErrorExecutionRejected,
-                                                 "state unavailable",
-                                                 {{"reason", "observed_state_unavailable"}}});
-    }
-    return Result<RobotStateDTO>::Ok(current_state_value);
-  }
-
-  const ObservedRobotStatePublication* publication() const noexcept override { return nullptr; }
-
-  Result<ObservedStatePublicationDTO> addressed_publication(
-      const ControlBindingId& control_binding_id,
-      const ControlBindingRevision& control_binding_revision) const override {
-    if (!addressed_publication_value.has_value() ||
-        addressed_publication_value->control_binding_id != control_binding_id ||
-        addressed_publication_value->control_binding_revision != control_binding_revision) {
-      return Result<ObservedStatePublicationDTO>::Err(
-          ErrorDTO{kErrorStartStateMismatch,
-                   "test addressed publication is unavailable",
-                   {{"reason", "addressed_observed_state_unavailable"}}});
-    }
-    return Result<ObservedStatePublicationDTO>::Ok(*addressed_publication_value);
-  }
-
-  Result<ProgramFrameResolutionContextDTO> capture_program_frame_resolution_context(
-      ProgramFrameResolutionCaptureDTO capture) const override {
-    std::sort(capture.runtime_object_bindings.begin(), capture.runtime_object_bindings.end(),
-              [](const auto& left, const auto& right) {
-                return left.runtime_object_id < right.runtime_object_id;
-              });
-    ProgramFrameResolutionContextDTO context{std::move(capture.binding),
-                                             std::move(capture.start_state),
-                                             std::move(capture.observed_start_publication),
-                                             capture.projection_binding,
-                                             std::move(capture.logical_scene),
-                                             std::move(capture.runtime_object_bindings),
-                                             {},
-                                             {},
-                                             capture.captured_at_ns};
-    if (!context.valid()) {
-      return Result<ProgramFrameResolutionContextDTO>::Err(
-          ErrorDTO{kErrorMissingReference,
-                   "test Program frame context is invalid",
-                   {{"reason", "test_program_frame_context_invalid"}}});
-    }
-    return Result<ProgramFrameResolutionContextDTO>::Ok(std::move(context));
-  }
-
-  ValidationResultDTO validate_non_collision(const TrajectoryDTO& trajectory,
-                                             const ValidationOptionsDTO& options,
-                                             const CollisionCancellationToken&) const override {
-    ++validate_count;
-    last_validation_options = options;
-    if (on_validate) {
-      on_validate();
-    }
-    auto result = next_validation;
-    if (result.valid && !result.error.has_value() && !result.trajectory_metrics.has_value() &&
-        !trajectory.waypoints.empty()) {
-      result.trajectory_metrics = TrajectoryValidationMetricsDTO{
-          trajectory.waypoints.back().time_from_start_s,
-          std::vector<double>(trajectory.joint_names.size(), 0.0),
-          std::vector<double>(trajectory.joint_names.size(), 0.0),
-          options.max_tcp_linear_speed_mps > 0.0 ? std::optional<double>{0.0} : std::nullopt};
-    }
-    return result;
-  }
-
-  Result<TrajectoryDTO> expand_for_collision(const TrajectoryDTO& trajectory,
-                                             const RobotStateDTO&) const override {
-    ++expand_count;
-    last_expand_trajectory = trajectory;
-    if (next_expand_result.has_value()) {
-      return *next_expand_result;
-    }
-    if (expand_extra_joint) {
-      auto expanded = trajectory;
-      expanded.joint_names.push_back(*expand_extra_joint);
-      for (auto& waypoint : expanded.waypoints) waypoint.positions_rad.push_back(0.0);
-      return Result<TrajectoryDTO>::Ok(std::move(expanded));
-    }
-    return Result<TrajectoryDTO>::Ok(trajectory);
-  }
-
-  CollisionCheckResultDTO collision_check(const CollisionCheckRequestDTO& /*request*/) const {
-    ++collision_count;
-    if (!collision_sequence.empty()) {
-      auto result = collision_sequence.front();
-      collision_sequence.erase(collision_sequence.begin());
-      return result;
-    }
-    return next_collision;
-  }
-
-  Result<Pose3DTO> forward_kinematics(const FkRequestDTO& request) const override {
-    ++fk_count;
-    last_fk_request = request;
-    if (throw_fk) {
-      return Result<Pose3DTO>::Err(
-          ErrorDTO{kErrorInvalidRequest, "fk failed", {{"reason", "fk_failed"}}});
-    }
-    if (!fk_sequence.empty()) {
-      auto result = fk_sequence.front();
-      fk_sequence.erase(fk_sequence.begin());
-      return Result<Pose3DTO>::Ok(result);
-    }
-    return Result<Pose3DTO>::Ok(next_fk);
-  }
-
-  Result<std::map<std::string, Pose3DTO>> forward_kinematics_batch(
-      const RobotStateDTO& robot_state, const std::vector<std::string>& target_frames,
-      const std::string& base_frame) const override {
-    std::map<std::string, Pose3DTO> poses;
-    for (const auto& frame : target_frames) {
-      auto pose = forward_kinematics(FkRequestDTO{robot_state, frame, base_frame});
-      if (!pose.ok()) {
-        return Result<std::map<std::string, Pose3DTO>>::Err(pose.error());
-      }
-      poses.emplace(frame, std::move(pose.value()));
-    }
-    return Result<std::map<std::string, Pose3DTO>>::Ok(std::move(poses));
-  }
-
-  Result<Pose3DTO> resolve_reference_pose(const ReferenceDTO& /*reference*/,
-                                          const ProgramFrameResolutionContextDTO&) const override {
-    if (!reference_pose_sequence.empty()) {
-      auto result = reference_pose_sequence.front();
-      reference_pose_sequence.erase(reference_pose_sequence.begin());
-      return result;
-    }
-    return next_reference_pose;
-  }
-
-  Result<JointLimitsDTO> joint_limits(const std::string& /*robot_id*/,
-                                      const std::string& /*group_id*/) const override {
-    return Result<JointLimitsDTO>::Ok(next_limits);
-  }
-
-  Result<std::vector<std::string>> group_joint_names(const std::string&) const override {
-    return Result<std::vector<std::string>>::Ok(current_state_value.joint_names);
-  }
-
-  CollisionWorldRevision current_collision_world_revision() { return current_revision; }
-
-  CollisionResult compare(const CollisionQuery& query) const override {
-    CollisionCheckRequestDTO request;
-    request.robot_state = query.robot_state;
-    const auto legacy = collision_check(request);
-    CollisionResult result;
-    result.query_id = query.query_id;
-    result.surface = query.surface;
-    result.collision_world_revision = current_revision;
-    result.in_collision = legacy.in_collision;
-    result.engine_status = CollisionEngineStatus::kDiagnosticIncomplete;
-    result.decision = legacy.in_collision ? CollisionDecisionResult::kInconclusiveFail
-                                          : CollisionDecisionResult::kPass;
-    result.engine_id = "mock_collision_diagnostic_comparator";
-    result.engine_version = "test";
-    return result;
-  }
-
-  GripperCommandResultDTO command_gripper(const GripperCommandRequestDTO& request) override {
-    std::lock_guard<std::mutex> lock(gripper_mutex);
-    if (gripper_admission_blocked.load(std::memory_order_acquire)) {
-      return {false, 0, 0,
-              ErrorDTO{"gripper_command_not_authorized", "gripper command admission blocked", {}}};
-    }
-    ++gripper_command_count;
-    last_gripper_request = request;
-    gripper_status.state = GripperCommandState::kExecuting;
-    gripper_status.gripper_id = request.gripper_id;
-    gripper_status.command_id = 41;
-    gripper_status.generation = 73;
-    ++gripper_status.revision;
-    gripper_status.target_position = request.target_position;
-    return {true, 41, 73, std::nullopt};
-  }
-
-  GripperCommandStatusDTO get_gripper_status(const std::string& gripper_id) const override {
-    std::lock_guard<std::mutex> lock(gripper_mutex);
-    auto status = gripper_status;
-    status.gripper_id = gripper_id;
-    return status;
-  }
-
-  GripperCommandResultDTO mark_gripper_grasp_lost(const std::string& gripper_id,
-                                                  std::uint64_t expected_command_id,
-                                                  std::uint64_t expected_generation,
-                                                  const std::string& evidence_label,
-                                                  const std::string& message,
-                                                  const std::string& reason_code) override {
-    std::lock_guard<std::mutex> lock(gripper_mutex);
-    if (gripper_status.command_id != expected_command_id ||
-        gripper_status.generation != expected_generation) {
-      return {false, gripper_status.command_id, gripper_status.generation,
-              ErrorDTO{"stale_gripper_state", "gripper command identity changed", {}}};
-    }
-    ++gripper_mark_lost_count;
-    gripper_status.state = GripperCommandState::kFailed;
-    gripper_status.gripper_id = gripper_id;
-    gripper_status.evidence.push_back(evidence_label);
-    gripper_status.error = ErrorDTO{reason_code, message, {}};
-    ++gripper_status.revision;
-    return {true, gripper_status.command_id, gripper_status.generation, std::nullopt};
-  }
-
-  // The targets the engine fenced and reopened, in call order.
-  std::mutex targets_mutex;
-  std::vector<std::string> fenced_targets;
-  std::vector<std::string> reopened_targets;
-  void invalidate_gripper_target_commands(const std::string &gripper_id,
-                                        GripperInvalidationReason reason) noexcept override {
-    {
-      std::lock_guard target_lock(targets_mutex);
-      fenced_targets.push_back(gripper_id);
-    }
-    std::lock_guard<std::mutex> lock(gripper_mutex);
-    gripper_admission_blocked.store(true, std::memory_order_release);
-    last_gripper_invalidation_reason.store(reason, std::memory_order_release);
-    ++gripper_invalidation_count;
-    gripper_status.state = GripperCommandState::kIdle;
-    ++gripper_status.generation;
-    ++gripper_status.revision;
-  }
-  Result<void> try_authorize_gripper_target_commands(
-      const std::string &gripper_id) noexcept override {
-    {
-      std::lock_guard target_lock(targets_mutex);
-      reopened_targets.push_back(gripper_id);
-    }
-    std::lock_guard<std::mutex> lock(gripper_mutex);
-    gripper_admission_blocked.store(false, std::memory_order_release);
-    return Result<void>::Ok();
-  }
-
-};
-
-class MockPlanningSceneSynchronizer final : public IPlanningSceneSynchronizer {
- public:
-  Result<ProjectionRevisionDTO> SynchronizeBeforePlanning(
-      const std::span<const SceneResourceId> resources = {}) override {
-    ++call_count;
-    scoped_resources.assign(resources.begin(), resources.end());
-    return next_result;
-  }
-
-  int call_count{};
-  std::vector<SceneResourceId> scoped_resources;
-  Result<ProjectionRevisionDTO> next_result =
-      Result<ProjectionRevisionDTO>::Ok(test_projection_revision());
-};
-
-class MockCollisionWorldPublisher final : public ICollisionWorldSnapshotPublisher {
- public:
-  CollisionWorldSnapshotPtr current_snapshot = std::make_shared<const CollisionWorldSnapshot>();
-  std::optional<CollisionPolicySnapshot> current_policy;
-  bool throw_on_snapshot = false;
-  mutable std::atomic<int> bundle_call_count{0};
-  mutable std::atomic<int> published_runtime_bundle_call_count{0};
-  std::optional<int> throw_on_bundle_call_number;
-  std::vector<int> throw_on_bundle_call_numbers;
-  std::optional<int> throw_on_published_runtime_bundle_call_number;
-  std::vector<int> throw_on_published_runtime_bundle_call_numbers;
-  bool lease_inventory_enabled = true;
-  std::int64_t lease_inventory_captured_at_ns = 0;
-  ProjectionRevisionDTO lease_projection_revision = test_projection_revision();
-  std::shared_ptr<const LogicalSceneSnapshotDTO> current_logical_scene;
-  mutable std::atomic<int> lease_inventory_call_count{0};
-  mutable std::atomic<int> lease_retain_call_count{0};
-  std::function<void()> on_lease_retain;
-  mutable std::atomic<int> lease_release_call_count{0};
-
-  CollisionWorldSnapshotPtr snapshot() const override {
-    if (throw_on_snapshot) {
-      throw std::runtime_error("snapshot unavailable");
-    }
-    return current_snapshot;
-  }
-
-  CollisionWorldRevision published_collision_world_revision() const override {
-    if (throw_on_snapshot) {
-      throw std::runtime_error("snapshot unavailable");
-    }
-    return current_snapshot ? current_snapshot->revision : CollisionWorldRevision{};
-  }
-
-  std::optional<CollisionPolicySnapshot> collision_policy_snapshot() const override {
-    return current_policy;
-  }
-
-  CollisionWorldPolicySnapshotBundle collision_world_policy_snapshot_bundle() const override {
-    const int call = bundle_call_count.fetch_add(1) + 1;
-    if ((throw_on_bundle_call_number.has_value() && call == *throw_on_bundle_call_number) ||
-        std::find(throw_on_bundle_call_numbers.begin(), throw_on_bundle_call_numbers.end(), call) !=
-            throw_on_bundle_call_numbers.end()) {
-      throw std::runtime_error("snapshot bundle unavailable");
-    }
-    return {snapshot(), current_policy};
-  }
-
-  std::optional<CollisionWorldLeaseInventory> current_scene_snapshot_lease_inventory()
-      const override {
-    lease_inventory_call_count.fetch_add(1);
-    if (!lease_inventory_enabled) {
-      return std::nullopt;
-    }
-    return make_lease_inventory(ProjectionLeaseId{"mock_current_lease"});
-  }
-
-  std::optional<CollisionWorldLeaseInventory> retain_scene_snapshot_lease_inventory(
-      ProjectionLeaseId projection_lease_id = ProjectionLeaseId{std::string{}}) override {
-    lease_retain_call_count.fetch_add(1);
-    if (on_lease_retain) on_lease_retain();
-    if (!lease_inventory_enabled) {
-      return std::nullopt;
-    }
-    if (projection_lease_id.empty()) {
-      projection_lease_id =
-          ProjectionLeaseId{"mock_lease_" + std::to_string(lease_retain_call_count.load())};
-    }
-    return make_lease_inventory(std::move(projection_lease_id));
-  }
-
-  void release_scene_snapshot_lease_inventory(
-      const ProjectionLeaseId& /*projection_lease_id*/) override {
-    lease_release_call_count.fetch_add(1);
-  }
-
-  RuntimeCollisionQueryBundlePtr published_runtime_collision_query_bundle() const override {
-    const int call = published_runtime_bundle_call_count.fetch_add(1) + 1;
-    if ((throw_on_published_runtime_bundle_call_number.has_value() &&
-         call == *throw_on_published_runtime_bundle_call_number) ||
-        std::find(throw_on_published_runtime_bundle_call_numbers.begin(),
-                  throw_on_published_runtime_bundle_call_numbers.end(),
-                  call) != throw_on_published_runtime_bundle_call_numbers.end()) {
-      throw std::runtime_error("published runtime snapshot bundle unavailable");
-    }
-    return build_runtime_collision_query_bundle(
-        CollisionWorldPolicySnapshotBundle{snapshot(), current_policy}, lease_projection_revision);
-  }
-
- private:
-  CollisionWorldLeaseInventory make_lease_inventory(ProjectionLeaseId projection_lease_id) const {
-    CollisionWorldLeaseInventory inventory;
-    inventory.projection_binding =
-        ProjectionLeaseBindingDTO{lease_projection_revision, std::move(projection_lease_id)};
-    inventory.logical_scene = current_logical_scene
-                                  ? current_logical_scene
-                                  : testing::make_test_logical_scene(inventory.projection_binding);
-    inventory.captured_at_ns = lease_inventory_captured_at_ns;
-    inventory.bundle = {snapshot(), current_policy};
-    return inventory;
-  }
-};
-
-class FakeCollisionApplyFenceAdmissionGate final : public IResourceOperationAdmissionGate {
- public:
-  FakeCollisionApplyFenceAdmissionGate()
-      : admission_mutex_(std::make_shared<std::recursive_mutex>()) {}
-
-  [[nodiscard]] std::shared_ptr<std::recursive_mutex> shared_admission_mutex() const override {
-    return admission_mutex_;
-  }
-
-  [[nodiscard]] Result<void> reserve(ResourceSlotTable&, const ResourceSlotOwnerDTO&,
-                                     const std::vector<ResourceId>&) override {
-    return Result<void>::Err(ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                                      "test gate does not admit operations", {}});
-  }
-
-  [[nodiscard]] Result<void> reserve_batch(
-      ResourceSlotTable&,
-      const std::vector<ResourceSlotReservationOwnerDTO>&) override {
-    return Result<void>::Err(ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                                      "test gate does not admit operations", {}});
-  }
-
-  [[nodiscard]] std::vector<ResourceId> current_fenced_resources(
-      const std::vector<ResourceId>& resources) const override {
-    return held ? resources : std::vector<ResourceId>{};
-  }
-
-  [[nodiscard]] bool exact_fence_covers(
-      const ConfigurationFenceId& fence_id,
-      const std::vector<ResourceId>& resources) const override {
-    return held && held_fence_id.has_value() && *held_fence_id == fence_id &&
-           std::all_of(resources.begin(), resources.end(), [&](const auto& resource) {
-             return std::find(held_scope.resources.begin(), held_scope.resources.end(), resource) !=
-                    held_scope.resources.end();
-           });
-  }
-
-  [[nodiscard]] bool exact_fence_is_held(
-      const ConfigurationFenceId& fence_id,
-      const ConfigurationFenceScopeDTO& scope) const override {
-    return held && held_fence_id.has_value() && *held_fence_id == fence_id &&
-           held_scope == scope;
-  }
-
-  bool held{true};
-  std::optional<ConfigurationFenceId> held_fence_id;
-  ConfigurationFenceScopeDTO held_scope;
-
- private:
-  std::shared_ptr<std::recursive_mutex> admission_mutex_;
-};
-
-class BlockingCollisionApplyFenceAdmissionGate final : public IResourceOperationAdmissionGate {
- public:
-  BlockingCollisionApplyFenceAdmissionGate(ConfigurationFenceId fence_id,
-                                           ConfigurationFenceScopeDTO scope)
-      : fence_id_(std::move(fence_id)),
-        scope_(std::move(scope)),
-        verification_entered_future_(verification_entered_.get_future()),
-        release_verification_future_(release_verification_.get_future().share()) {}
-
-  std::shared_ptr<std::recursive_mutex> shared_admission_mutex() const override {
-    return admission_mutex_;
-  }
-
-  Result<void> reserve(ResourceSlotTable&, const ResourceSlotOwnerDTO&,
-                       const std::vector<ResourceId>&) override {
-    return Result<void>::Err(ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                                      "test gate does not admit operations",
-                                      {}});
-  }
-
-  Result<void> reserve_batch(ResourceSlotTable&,
-                             const std::vector<ResourceSlotReservationOwnerDTO>&) override {
-    return Result<void>::Err(ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                                      "test gate does not admit operations",
-                                      {}});
-  }
-
-  std::vector<ResourceId> current_fenced_resources(const std::vector<ResourceId>&) const override {
-    return {};
-  }
-
-  bool exact_fence_covers(const ConfigurationFenceId&,
-                          const std::vector<ResourceId>&) const override {
-    return false;
-  }
-
-  bool exact_fence_is_held(const ConfigurationFenceId& fence_id,
-                           const ConfigurationFenceScopeDTO& scope) const override {
-    verification_entered_.set_value();
-    release_verification_future_.wait();
-    return fence_id == fence_id_ && scope == scope_;
-  }
-
-  bool wait_until_verification_entered(std::chrono::milliseconds timeout) {
-    return verification_entered_future_.wait_for(timeout) == std::future_status::ready;
-  }
-
-  void release_verification() { release_verification_.set_value(); }
-
- private:
-  ConfigurationFenceId fence_id_;
-  ConfigurationFenceScopeDTO scope_;
-  std::shared_ptr<std::recursive_mutex> admission_mutex_ = std::make_shared<std::recursive_mutex>();
-  mutable std::promise<void> verification_entered_;
-  std::future<void> verification_entered_future_;
-  std::promise<void> release_verification_;
-  std::shared_future<void> release_verification_future_;
-};
-
-ConfigurationFenceScopeDTO make_collision_apply_fence_scope(
-    std::string resource_id = "resource:collision-apply") {
-  ConfigurationFenceScopeDTO scope;
-  scope.controllable_component_ids = {ControllableComponentId{"component:collision-apply"}};
-  scope.domains = {ConfigurationFenceDomainScopeDTO{ControlDomainId{"domain:collision-apply"},
-                                                    std::nullopt,
-                                                    ControlDomainRevision{"revision:candidate"}}};
-  scope.bindings = {
-      ConfigurationFenceBindingScopeDTO{ControlBindingId{"binding:collision-apply"}, std::nullopt,
-                                        ControlBindingRevision{"revision:candidate"}}};
-  scope.resources = {ResourceId{std::move(resource_id)}};
-  return scope;
+  return {};
 }
 
-class MockCollisionEngine final : public ICollisionQueryEngine {
- public:
-  void set_diagnostic_enumeration_complete(bool value) {
-    capability_.diagnostic_reports_all_collision_pairs = value;
-  }
-  CollisionResult default_result;
-  std::map<std::int64_t, CollisionResult> result_by_waypoint;
-  std::vector<CollisionResult> result_sequence;
-  std::function<std::optional<CollisionResult>(const CollisionQuery&)> result_for_query;
-  std::function<void(const CollisionQuery&)> on_check;
-  std::atomic<int> check_count{0};
-  bool block_until_cancel_requested = false;
-  std::mutex block_mutex;
-  std::condition_variable block_cv;
-  bool release_blocked_checks = false;
-  std::atomic<int> blocked_check_count{0};
-  std::atomic<int> cancel_observed_count{0};
-  std::atomic<int> runtime_checks_in_flight{0};
-  std::atomic<int> runtime_query_prepare_count{0};
-  std::atomic<RuntimeCollisionQueryPrepareStatus> runtime_query_prepare_status{
-      RuntimeCollisionQueryPrepareStatus::kReady};
-  std::atomic<int> runtime_snapshot_prepare_count{0};
-  std::atomic<bool> runtime_prepare_overlapped_check{false};
-  std::mutex cancel_reason_mutex;
-  std::string last_cancel_reason;
-
-  MockCollisionEngine() {
-    default_result.in_collision = false;
-    default_result.engine_status = CollisionEngineStatus::kOk;
-    default_result.decision = CollisionDecisionResult::kPass;
-    capability_.engine_id = "mock_authoritative_engine";
-    capability_.engine_version = "test";
-    capability_.library_lineage = "unit_test";
-    capability_.supported_geometry_kinds = {"box"};
-    capability_.supports_distance_query = true;
-    capability_.supported_distance_request_modes = {
-        CollisionDistanceRequestMode::kNone, CollisionDistanceRequestMode::kSelectedCollidingPairs,
-        CollisionDistanceRequestMode::kAllCollidingPairs,
-        CollisionDistanceRequestMode::kAllActivePairs};
-    capability_.supports_penetration_depth = true;
-    capability_.diagnostic_reports_all_collision_pairs = true;
-    capability_.thread_safety = CollisionEngineThreadSafetyClass::kSingleContextExclusive;
-    capability_.mutable_context_id =
-        "mock_collision_engine:" + std::to_string(reinterpret_cast<std::uintptr_t>(this));
-    capability_.deterministic_ordering = true;
-    capability_.runtime_query_memory_model = RuntimeCollisionQueryMemoryModel::kMeasuredBounded;
-    capability_.runtime_query_max_joints = 256;
-    capability_.runtime_query_max_world_bodies = 4096;
-    capability_.runtime_query_max_collision_pairs = 4096;
-    capability_.runtime_query_clean_allocation_upper_bound = 16;
-    capability_.runtime_query_snapshot_change_may_allocate = true;
-    capability_.runtime_query_snapshot_change_allocation_upper_bound = 256;
-    capability_.runtime_query_qualified_wcet_ns = 10'000'000;
-    capability_.runtime_query_snapshot_change_qualified_wcet_ns = 10'000'000;
-  }
-
-  const CollisionEngineCapabilityDescriptor& capability() const override { return capability_; }
-
-  CollisionResult check(const CollisionWorldSnapshot& snapshot, const CollisionQuery& query,
-                        const CollisionPolicySnapshot& policy,
-                        const CollisionCancellationToken& cancel) override {
-    check_count.fetch_add(1);
-    last_collision_world_revision = snapshot.revision;
-    last_policy_id = policy.policy_id;
-    last_policy_revision_id = policy.revision.revision_id;
-    last_timeout_budget_ns = query.timeout_budget_ns;
-    if (on_check) {
-      on_check(query);
-    }
-    if (block_until_cancel_requested) {
-      blocked_check_count.fetch_add(1);
-      block_cv.notify_all();
-      std::unique_lock<std::mutex> lock(block_mutex);
-      while (!release_blocked_checks && !cancel.is_cancel_requested()) {
-        block_cv.wait_for(lock, std::chrono::milliseconds(1));
-      }
-    }
-    CollisionResult result = default_result;
-    if (result_for_query) {
-      if (auto custom = result_for_query(query)) {
-        result = *custom;
-      }
-    } else if (!result_sequence.empty()) {
-      result = result_sequence.front();
-      result_sequence.erase(result_sequence.begin());
-    } else if (query.waypoint_index) {
-      auto it = result_by_waypoint.find(*query.waypoint_index);
-      if (it != result_by_waypoint.end()) {
-        result = it->second;
-      }
-    }
-    result.query_id = query.query_id;
-    result.surface = query.surface;
-    result.state_time_ns = query.state_time_ns;
-    result.collision_world_revision = snapshot.revision;
-    result.engine_id = capability_.engine_id;
-    result.engine_version = capability_.engine_version;
-    if (cancel.is_cancel_requested()) {
-      cancel_observed_count.fetch_add(1);
-      {
-        std::lock_guard<std::mutex> lock(cancel_reason_mutex);
-        last_cancel_reason = cancel.reason();
-      }
-      result.in_collision = false;
-      result.normalized_pairs.clear();
-      result.engine_status = CollisionEngineStatus::kCancelled;
-      result.decision = CollisionDecisionResult::kInconclusiveFail;
-      result.raw_diagnostics["cancel_reason"] = cancel.reason();
-    }
-    return result;
-  }
-
-  RuntimeCollisionQueryPrepareStatus prepare_runtime_query(
-      std::span<const std::string> canonical_joint_names) noexcept override {
-    runtime_query_prepare_count.fetch_add(1, std::memory_order_relaxed);
-    if (runtime_checks_in_flight.load(std::memory_order_acquire) > 0) {
-      runtime_prepare_overlapped_check.store(true, std::memory_order_release);
-    }
-    try {
-      runtime_joint_names.assign(canonical_joint_names.begin(), canonical_joint_names.end());
-      return runtime_query_prepare_status.load(std::memory_order_acquire);
-    } catch (...) {
-      return RuntimeCollisionQueryPrepareStatus::kEngineError;
-    }
-  }
-
-  RuntimeCollisionQueryPrepareStatus prepare_runtime_snapshot(
-      const CollisionWorldSnapshot& /*snapshot*/) noexcept override {
-    runtime_snapshot_prepare_count.fetch_add(1, std::memory_order_relaxed);
-    if (runtime_checks_in_flight.load(std::memory_order_acquire) > 0) {
-      runtime_prepare_overlapped_check.store(true, std::memory_order_release);
-    }
-    return RuntimeCollisionQueryPrepareStatus::kReady;
-  }
-
-  RuntimeCollisionQueryResultView check_runtime(
-      const CollisionWorldSnapshot& snapshot,
-      const RuntimeCollisionQueryRequest& request) noexcept override {
-    struct InFlightGuard {
-      std::atomic<int>& count;
-      explicit InFlightGuard(std::atomic<int>& in_flight) : count(in_flight) {
-        count.fetch_add(1, std::memory_order_acq_rel);
-      }
-      ~InFlightGuard() { count.fetch_sub(1, std::memory_order_acq_rel); }
-    } in_flight_guard{runtime_checks_in_flight};
-    runtime_observations.clear();
-    runtime_clearance_observations.clear();
-    try {
-      CollisionQuery query;
-      query.query_id = "runtime_test_query";
-      query.surface = CollisionSurface::kObservedRuntimeMonitor;
-      query.collision_world_revision = snapshot.revision;
-      query.robot_state.joint_names = runtime_joint_names;
-      query.robot_state.positions_rad.assign(request.positions_rad.begin(),
-                                             request.positions_rad.end());
-      query.waypoint_index = 0;
-      query.state_time_ns = request.state_time_ns;
-      query.timeout_budget_ns = request.timeout_budget_ns;
-      query.distance_request_mode = request.distance_request_mode;
-      query.selected_distance_pairs.assign(request.selected_distance_pairs.begin(),
-                                           request.selected_distance_pairs.end());
-      if (request.distance_request_mode != CollisionDistanceRequestMode::kNone) {
-        query.required_capabilities = {"distance", "penetration_depth"};
-      }
-      CollisionCancellationToken cancel;
-      runtime_result = check(snapshot, query, CollisionPolicySnapshot{}, cancel);
-      for (auto& pair : runtime_result.normalized_pairs) {
-        if (pair.body_b < pair.body_a) {
-          std::swap(pair.body_a, pair.body_b);
-        }
-      }
-      for (auto& clearance : runtime_result.pair_clearances) {
-        if (clearance.pair.body_b < clearance.pair.body_a) {
-          std::swap(clearance.pair.body_a, clearance.pair.body_b);
-        }
-      }
-      runtime_result.pair_clearances.erase(
-          std::remove_if(
-              runtime_result.pair_clearances.begin(), runtime_result.pair_clearances.end(),
-              [&](const auto& clearance) {
-                const bool colliding =
-                    std::find(runtime_result.normalized_pairs.begin(),
-                              runtime_result.normalized_pairs.end(),
-                              clearance.pair) != runtime_result.normalized_pairs.end();
-                switch (request.distance_request_mode) {
-                  case CollisionDistanceRequestMode::kNone:
-                    return true;
-                  case CollisionDistanceRequestMode::kSelectedCollidingPairs:
-                    return !colliding ||
-                           std::find(request.selected_distance_pairs.begin(),
-                                     request.selected_distance_pairs.end(),
-                                     clearance.pair) == request.selected_distance_pairs.end();
-                  case CollisionDistanceRequestMode::kAllCollidingPairs:
-                    return !colliding;
-                  case CollisionDistanceRequestMode::kAllActivePairs:
-                    return false;
-                }
-                return true;
-              }),
-          runtime_result.pair_clearances.end());
-      for (const auto& clearance : runtime_result.pair_clearances) {
-        runtime_clearance_observations.push_back(
-            {&clearance.pair, clearance.signed_clearance_m, std::nullopt});
-      }
-      for (const auto& pair : runtime_result.normalized_pairs) {
-        std::optional<double> clearance;
-        const auto it = std::find_if(runtime_result.pair_clearances.begin(),
-                                     runtime_result.pair_clearances.end(),
-                                     [&](const auto& candidate) { return candidate.pair == pair; });
-        if (it != runtime_result.pair_clearances.end()) {
-          clearance = it->signed_clearance_m;
-        }
-        runtime_observations.push_back({&pair, clearance, std::nullopt});
-      }
-      RuntimeCollisionQueryResultView view;
-      view.engine_status = runtime_result.engine_status;
-      view.query_duration_ns = runtime_result.query_duration_ns.value_or(0);
-      view.collision_pairs = runtime_observations;
-      view.clearance_pairs = runtime_clearance_observations;
-      if (runtime_result.engine_status != CollisionEngineStatus::kOk ||
-          runtime_result.decision == CollisionDecisionResult::kInconclusiveFail) {
-        view.status = RuntimeCollisionQueryStatus::kInconclusive;
-        view.failure_reason = runtime_failure_reason;
-      } else if (runtime_result.in_collision) {
-        view.status = RuntimeCollisionQueryStatus::kCollision;
-        view.failure_reason = RuntimeCollisionQueryFailureReason::kNone;
-      } else {
-        view.status = RuntimeCollisionQueryStatus::kClear;
-        view.failure_reason = RuntimeCollisionQueryFailureReason::kNone;
-      }
-      return view;
-    } catch (...) {
-      RuntimeCollisionQueryResultView view;
-      view.failure_reason = RuntimeCollisionQueryFailureReason::kEngineException;
-      view.engine_status = CollisionEngineStatus::kEngineError;
-      return view;
-    }
-  }
-
-  std::string engine_id() const override { return capability_.engine_id; }
-  std::string engine_version() const override { return capability_.engine_version; }
-
-  std::vector<std::string> runtime_joint_names;
-  CollisionResult runtime_result;
-  std::vector<RuntimeCollisionPairObservation> runtime_observations;
-  std::vector<RuntimeCollisionPairObservation> runtime_clearance_observations;
-  RuntimeCollisionQueryFailureReason runtime_failure_reason =
-      RuntimeCollisionQueryFailureReason::kEngineException;
-
-  bool wait_until_check_blocked(
-      std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
-    std::unique_lock<std::mutex> lock(block_mutex);
-    return block_cv.wait_for(lock, timeout, [this]() { return blocked_check_count.load() > 0; });
-  }
-
-  void release_blocked() {
-    {
-      std::lock_guard<std::mutex> lock(block_mutex);
-      release_blocked_checks = true;
-    }
-    block_cv.notify_all();
-  }
-
-  std::string observed_cancel_reason() {
-    std::lock_guard<std::mutex> lock(cancel_reason_mutex);
-    return last_cancel_reason;
-  }
-
-  std::string last_policy_id;
-  std::uint64_t last_policy_revision_id = 0;
-  std::optional<std::int64_t> last_timeout_budget_ns;
-  CollisionWorldRevision last_collision_world_revision;
-
- private:
-  CollisionEngineCapabilityDescriptor capability_;
-};
-
-ExecutionKernelPorts test_execution_kernel_ports(
-    const std::shared_ptr<MockFocusedPorts>& ports,
-    std::shared_ptr<IPlanningSceneSynchronizer> scene_synchronizer = {}) {
-  return {ports, ports, ports, ports, ports, ports, std::move(scene_synchronizer)};
+// The controller goal result an execution_aborted error names ("" without one).
+std::string goal_result_of(const std::optional<ErrorDTO>& error) {
+  const auto* aborted = aborted_of(error);
+  return aborted != nullptr && aborted->goal_result.has_value()
+             ? std::string(link::EnumNameErrorDetailsExecutionAbortGoalResult(*aborted->goal_result))
+             : std::string();
 }
 
-ParticipantStopStageResultDTO unsupported_stop_stage(const ResolvedParticipantStopStageDTO& stage) {
-  const ErrorDTO error{
-      std::string(kErrorMotionInterruptBackendStopFailed),
-      "historical ExecutionKernel test backend has no prepared Stop-stage membership",
-      {{"reason", "prepared_stop_stage_not_available_in_legacy_test_backend"}}};
-  ParticipantStopStageResultDTO result{stage,
-                                       StopStageAttemptDispositionDTO::kNotDispatched,
-                                       ParticipantStopStageOutcomeDTO::kFailed,
-                                       std::nullopt,
-                                       std::nullopt,
-                                       std::nullopt,
-                                       std::nullopt,
-                                       std::nullopt,
-                                       0,
-                                       {},
-                                       error};
-  if (stage.stage_index < stage.participant_stop_plan.stage_commands.size()) {
-    const auto& requirements = stage.participant_stop_plan.stage_commands[stage.stage_index]
-                                   .resolved_stage.evidence_requirements;
-    result.evidence_items.reserve(requirements.size());
-    for (const auto& requirement : requirements) {
-      result.evidence_items.push_back(StopEvidenceItemDTO{
-          requirement.requirement.evidence_item_id, requirement.requirement.evidence_kind,
-          StopEvidenceItemStateDTO::kMissing, requirement.resolved_source, std::nullopt,
-          std::nullopt, std::nullopt, std::nullopt, error});
-    }
-  }
-  return result;
+// Whether the event's execution_aborted error names `surface`.
+bool error_surface_is(const KernelEvent& event, Surface surface) {
+  const auto* aborted = aborted_of(event.error);
+  return aborted != nullptr && aborted->surface.has_value() && *aborted->surface == surface;
 }
-
-class MockExecution : public IExecutionBackend {
- public:
-  MockExecution()
-      : observed_publication_(
-            {"j1", "j2"}, {ObservedRobotStateSourceConfig{
-                              ObservedRobotStateSourceKind::kJointState, "fixture_measured_state",
-                              ObservedRobotStateAuthorityProfile::kMeasured, 1'000'000'000}}) {
-    publish_observed_state(0, {0.0, 0.0}, {});
-  }
-
-  int execute_count = 0;
-  int stop_count = 0;
-  int reset_count = 0;
-  int sync_count = 0;
-  TrajectoryDTO last_trajectory;
-  ExecutionSnapshot snapshot;
-  Result<void> next_sync_result = Result<void>::Ok();
-  std::function<void()> on_execute;
-  std::function<void()> on_sync;
-  std::function<void()> on_reset;
-  /// Optional override for the terminal state reported back to the kernel
-  /// at the end of `execute_trajectory`. When unset, behave as before
-  /// (`kCompleted`). Used by tests that need to drive the kernel into a
-  /// non-default terminal state (e.g. `kInterventionRequired`) to exercise
-  /// the explicit acknowledgement paths.
-  std::optional<ExecutionState> next_terminal_state;
-  // Zero preserves the existing generation-less fixture. A test modelling an
-  // effectful accepted dispatch supplies its positive backend generation.
-  std::uint64_t execution_generation{0U};
-
-  std::atomic<int> retire_count{0};
-  Result<void> RetirePreparedExecution(std::uint64_t) override {
-    ++retire_count;
-    return Result<void>::Ok();
-  }
-  PrepareParticipantResultDTO Prepare(const PreparedOperationParticipantDTO& participant,
-                                      std::uint64_t) override {
-    const auto result = MakePrepareParticipantResult(
-        participant,
-        std::holds_alternative<PreparedMotionExecutionDTO>(participant.payload)
-            ? PrepareParticipantResultStateDTO::kPrepared
-            : PrepareParticipantResultStateDTO::kRejected,
-        std::holds_alternative<PreparedMotionExecutionDTO>(participant.payload)
-            ? std::nullopt
-            : std::optional(ErrorDTO{std::string(kErrorInvalidRequest),
-                                     "prepared payload tag mismatch",
-                                     {{"reason", "prepared_payload_tag_mismatch"}}}));
-    return result.value();
-  }
-
-  ExecutionHandle Dispatch(const PreparedOperationParticipantDTO& participant,
-                           const ControllerGoalId& controller_goal_id) override {
-    auto handle =
-        execute_trajectory(std::get<PreparedMotionExecutionDTO>(participant.payload).trajectory);
-    handle.controller_goal_id = controller_goal_id;
-    handle.prepared_contract_digest = participant.prepared_contract_digest;
-    return handle;
-  }
-
-  ExecutionHandle execute_trajectory(const TrajectoryDTO& trajectory) override {
-    ++execute_count;
-    last_trajectory = trajectory;
-    snapshot.state = next_terminal_state.value_or(ExecutionState::kCompleted);
-    snapshot.progress = 1.0;
-    if (!trajectory.waypoints.empty()) {
-      snapshot.joint_positions_rad = trajectory.waypoints.back().positions_rad;
-    }
-    if (on_execute) {
-      on_execute();
-    }
-    return ExecutionHandle{[](int64_t /*timeout_ns*/) { return true; },
-                           [this]() { return snapshot; }, execution_generation};
-  }
-
-  Result<void> sync_observed_state_before_planning() override {
-    ++sync_count;
-    if (on_sync) {
-      on_sync();
-    }
-    return next_sync_result;
-  }
-
-  StopResultDTO stop() override {
-    ++stop_count;
-    return StopResultDTO{true, std::nullopt};
-  }
-
-  ResetResultDTO reset() override {
-    ++reset_count;
-    if (on_reset) {
-      on_reset();
-    }
-    return ResetResultDTO{true, std::nullopt};
-  }
-
-  ExecutionSnapshot get_execution_snapshot() const override { return snapshot; }
-
-  const ObservedRobotStatePublication* observed_robot_state_publication() const noexcept override {
-    return &observed_publication_;
-  }
-
-  void retire_execution_progress_generation(
-      std::uint64_t /*execution_generation*/) noexcept override {}
-
-  ExecutionProgressHazardClaimResult claim_execution_progress_hazard(
-      std::uint64_t /*execution_generation*/) noexcept override {
-    return ExecutionProgressHazardClaimResult::kGenerationMismatch;
-  }
-
-  bool close_execution_progress_hazard(std::uint64_t /*execution_generation*/) noexcept override {
-    return false;
-  }
-
-  void publish_observed_state(std::int64_t timestamp_ns, const std::vector<double>& positions,
-                              const std::vector<double>& velocities) {
-    static const std::vector<std::string> joints{"j1", "j2"};
-    (void)observed_publication_.publish(ObservedRobotStateSourceKind::kJointState, joints,
-                                        positions, velocities, timestamp_ns, timestamp_ns);
-  }
-
-  /// Test backend declares spring_back_hold + hard_deceleration as
-  /// supported. Individual tests may further customize via the
-  /// `motion_interrupt_stop_capability` field.
-  MotionInterruptStopCapabilityDTO motion_interrupt_stop_capability = [] {
-    MotionInterruptStopCapabilityDTO cap;
-    cap.supported_stop_modes = {MotionInterruptStopMode::kSpringBackHold,
-                                MotionInterruptStopMode::kHardDeceleration};
-    cap.capability_profile_id = "mock_backend_capability";
-    cap.hard_stop_level = "mock_hard_stop";
-    cap.derivative_proof_level = "mock_derivative_proof";
-    cap.scaling_source_visibility = "mock_scaling_visibility";
-    cap.scaling_source_probe_status = "mock_scaling_probe";
-    return cap;
-  }();
-
-  MotionInterruptStopCapabilityDTO get_motion_interrupt_stop_capability() const override {
-    return motion_interrupt_stop_capability;
-  }
-
-  ParticipantStopStageResultDTO TranslateStopStage(const ResolvedParticipantStopStageDTO& stage,
-                                                   const RemainingStopBudgetDTO&,
-                                                   std::stop_token) override {
-    return unsupported_stop_stage(stage);
-  }
-
-  // Controlled-stop result surface. Default returns a successful
-  // native-simulated stop so trip tests using MockExecution
-  // produce signal_trip outcomes; individual tests can override
-  // `next_controlled_stop_result` to exercise failure / fallback paths.
-  std::optional<ControlledStopResultDTO> next_controlled_stop_result;
-  int controlled_stop_count = 0;
-  MotionInterruptStopProfileDTO last_controlled_stop_profile;
-
-  ControlledStopResultDTO execute_controlled_stop(
-      const MotionInterruptStopProfileDTO& profile) override {
-    ++controlled_stop_count;
-    last_controlled_stop_profile = profile;
-    if (next_controlled_stop_result) {
-      return *next_controlled_stop_result;
-    }
-    ControlledStopResultDTO r;
-    r.accepted = true;
-    r.executed_stop_mode = profile.stop_mode;
-    r.stop_command_source = MotionInterruptStopCommandSource::kFjtPreemptHold;
-    r.backend_stop_confirmed = true;
-    r.confirmation_latency_ns = 1'000'000;  // 1 ms
-    return r;
-  }
-
- private:
-  ObservedRobotStatePublication observed_publication_;
-};
-
-class ControlledExecution : public IExecutionBackend {
- public:
-  ControlledExecution()
-      : observed_publication_({"j1", "j2"},
-                              {ObservedRobotStateSourceConfig{
-                                  ObservedRobotStateSourceKind::kJointState, "test_measured_state",
-                                  ObservedRobotStateAuthorityProfile::kMeasured, 1'000'000'000}}) {
-    publish_observed_state(0, {0.0, 0.0}, {});
-  }
-
-  int execute_count = 0;
-  int stop_count = 0;
-  // Counts EVERY legacy stop() call, including no-ops issued while the backend
-  // has already flipped to not-running (e.g. the emergency hard-stop floor
-  // after a confirmed/cancelled controlled stop). `stop_count` only counts
-  // stops that found a running execution, so this proves the floor was actually
-  // invoked.
-  int stop_attempt_count = 0;
-  int reset_count = 0;
-  TrajectoryDTO last_execute_trajectory;
-  ExecutionSnapshot snapshot;
-  std::function<void()> on_execute;
-  std::function<void()> on_get_snapshot;
-  int sync_observed_state_count = 0;
-  bool block_sync_observed_state = false;
-  bool release_blocked_sync_observed_state = false;
-
-  std::atomic<int> replacement_hold_begins{0};
-  std::atomic<int> replacement_hold_ends{0};
-  std::atomic<std::uint64_t> replacement_hold_candidate{0};
-  std::atomic<std::uint64_t> replacement_hold_ended_candidate{0};
-  std::atomic<std::int64_t> replacement_hold_deadline_ns{0};
-  Result<void> BeginReplacementPreparationScaleHold(
-      const PreparedMotionReplacementSourceDTO&, std::uint64_t candidate_id,
-      std::int64_t preparation_deadline_ns, std::stop_token) override {
-    replacement_hold_candidate.store(candidate_id);
-    replacement_hold_deadline_ns.store(preparation_deadline_ns);
-    ++replacement_hold_begins;
-    return Result<void>::Ok();
-  }
-  Result<void> EndReplacementPreparationScaleHold(std::uint64_t candidate_id) override {
-    replacement_hold_ended_candidate.store(candidate_id);
-    ++replacement_hold_ends;
-    return Result<void>::Ok();
-  }
-
-  std::atomic<int> retire_count{0};
-  // Number of retirements to refuse as still winding down.
-  std::atomic<int> retire_not_quiescent_refusals{0};
-  Result<void> RetirePreparedExecution(std::uint64_t) override {
-    ++retire_count;
-    if (retire_not_quiescent_refusals.load() > 0) {
-      --retire_not_quiescent_refusals;
-      return Result<void>::Err(ErrorDTO{kErrorExecutionRejected,
-                                        "Prepared execution still has active motion or Stop work",
-                                        {{"reason", "prepared_execution_not_quiescent"}}});
-    }
-    return Result<void>::Ok();
-  }
-  PrepareParticipantResultDTO Prepare(const PreparedOperationParticipantDTO& participant,
-                                      std::uint64_t) override {
-    const auto result = MakePrepareParticipantResult(
-        participant,
-        std::holds_alternative<PreparedMotionExecutionDTO>(participant.payload)
-            ? PrepareParticipantResultStateDTO::kPrepared
-            : PrepareParticipantResultStateDTO::kRejected,
-        std::holds_alternative<PreparedMotionExecutionDTO>(participant.payload)
-            ? std::nullopt
-            : std::optional(ErrorDTO{std::string(kErrorInvalidRequest),
-                                     "prepared payload tag mismatch",
-                                     {{"reason", "prepared_payload_tag_mismatch"}}}));
-    return result.value();
-  }
-
-  ExecutionHandle Dispatch(const PreparedOperationParticipantDTO& participant,
-                           const ControllerGoalId& controller_goal_id) override {
-    auto handle =
-        execute_trajectory(std::get<PreparedMotionExecutionDTO>(participant.payload).trajectory);
-    handle.controller_goal_id = controller_goal_id;
-    handle.prepared_contract_digest = participant.prepared_contract_digest;
-    return handle;
-  }
-
-  ExecutionHandle execute_trajectory(const TrajectoryDTO& trajectory) override {
-    if (on_execute) {
-      on_execute();
-    }
-    std::uint64_t execution_generation = 0;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      ++execute_count;
-      last_execute_trajectory = trajectory;
-      running_ = true;
-      snapshot.state = ExecutionState::kExecuting;
-      snapshot.progress = 0.0;
-      if (!trajectory.waypoints.empty()) {
-        snapshot.joint_positions_rad = trajectory.waypoints.front().positions_rad;
-      }
-      if (execution_progress_publication_) {
-        execution_generation = ++execution_generation_;
-      }
-    }
-    if (execution_progress_publication_) {
-      (void)execution_progress_publication_->publish(execution_generation, 0, 0, 0);
-    }
-    cv_.notify_all();
-    return make_handle(execution_generation);
-  }
-
-  Result<void> sync_observed_state_before_planning() override {
-    std::unique_lock<std::mutex> lock(mu_);
-    ++sync_observed_state_count;
-    cv_.notify_all();
-    if (block_sync_observed_state) {
-      cv_.wait_for(lock, std::chrono::seconds(2),
-                   [this]() { return release_blocked_sync_observed_state; });
-    }
-    return Result<void>::Ok();
-  }
-
-  // Failure-injection knob: when true, the next legacy
-  // `stop()` call counts the attempt but returns not-accepted so
-  // tests can exercise the "both controlled-stop and emergency-
-  // fallback failed" path without leaving the backend in an
-  // inconsistent state.
-  bool fail_next_legacy_stop = false;
-
-  StopResultDTO stop() override {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      ++stop_attempt_count;
-      cv_.notify_all();
-      if (fail_next_legacy_stop) {
-        fail_next_legacy_stop = false;
-        ++stop_count;  // record the attempt
-        return StopResultDTO{false, ErrorDTO{kErrorStopFailed,
-                                             "injected legacy stop failure",
-                                             {{"reason", "test_injected_legacy_stop_failure"}}}};
-      }
-      if (!running_) {
-        return StopResultDTO{false, ErrorDTO{kErrorInvalidRequest, "No execution in flight", {}}};
-      }
-      ++stop_count;
-      running_ = false;
-      snapshot.state = ExecutionState::kStopped;
-    }
-    cv_.notify_all();
-    return StopResultDTO{true, std::nullopt};
-  }
-
-  ResetResultDTO reset() override {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      ++reset_count;
-      running_ = false;
-      snapshot.state = ExecutionState::kIdle;
-      snapshot.progress = 0.0;
-      snapshot.joint_positions_rad.clear();
-    }
-    cv_.notify_all();
-    return ResetResultDTO{true, std::nullopt};
-  }
-
-  ExecutionSnapshot get_execution_snapshot() const override {
-    if (on_get_snapshot) {
-      on_get_snapshot();
-    }
-    std::lock_guard<std::mutex> lock(mu_);
-    return snapshot;
-  }
-
-  const ObservedRobotStatePublication* observed_robot_state_publication() const noexcept override {
-    return &observed_publication_;
-  }
-
-  void enable_execution_progress_publication() {
-    execution_progress_publication_ = std::make_unique<ExecutionProgressPublication>(
-        ExecutionProgressSourceKind::kBackendCommanded,
-        ExecutionProgressAuthorityProfile::kPredictedNative, "test_predicted_native",
-        1'000'000'000);
-  }
-
-  const ExecutionProgressPublication* execution_progress_publication() const noexcept override {
-    return execution_progress_publication_.get();
-  }
-
-  void retire_execution_progress_generation(std::uint64_t execution_generation) noexcept override {
-    if (execution_progress_publication_) {
-      (void)execution_progress_publication_->invalidate_generation(execution_generation);
-    }
-  }
-
-  ExecutionProgressHazardClaimResult claim_execution_progress_hazard(
-      std::uint64_t execution_generation) noexcept override {
-    return execution_progress_publication_
-               ? execution_progress_publication_->claim_hazard_authority(execution_generation)
-               : ExecutionProgressHazardClaimResult::kGenerationMismatch;
-  }
-
-  bool close_execution_progress_hazard(std::uint64_t execution_generation) noexcept override {
-    return execution_progress_publication_ &&
-           execution_progress_publication_->close_hazard_authority(execution_generation);
-  }
-
-  void publish_observed_state(std::int64_t timestamp_ns, const std::vector<double>& positions,
-                              const std::vector<double>& velocities) {
-    static const std::vector<std::string> joints{"j1", "j2"};
-    (void)observed_publication_.publish(ObservedRobotStateSourceKind::kJointState, joints,
-                                        positions, velocities, timestamp_ns, timestamp_ns);
-  }
-
-  /// Controlled-stop capability for trip tests using
-  /// ControlledExecution. Mirrors MockExecution; individual tests
-  /// may shrink the set to exercise capability-gate rejection.
-  MotionInterruptStopCapabilityDTO motion_interrupt_stop_capability = [] {
-    MotionInterruptStopCapabilityDTO cap;
-    cap.supported_stop_modes = {MotionInterruptStopMode::kSpringBackHold,
-                                MotionInterruptStopMode::kHardDeceleration};
-    cap.capability_profile_id = "controlled_backend_capability";
-    cap.hard_stop_level = "mock_hard_stop";
-    cap.derivative_proof_level = "mock_derivative_proof";
-    cap.scaling_source_visibility = "mock_scaling_visibility";
-    cap.scaling_source_probe_status = "mock_scaling_probe";
-    return cap;
-  }();
-
-  MotionInterruptStopCapabilityDTO get_motion_interrupt_stop_capability() const override {
-    return motion_interrupt_stop_capability;
-  }
-
-  ParticipantStopStageResultDTO TranslateStopStage(const ResolvedParticipantStopStageDTO& stage,
-                                                   const RemainingStopBudgetDTO&,
-                                                   std::stop_token) override {
-    return unsupported_stop_stage(stage);
-  }
-
-  // Controlled-stop result surface. Default returns a successful
-  // native-simulated stop; trip tests override
-  // `next_controlled_stop_result` for failure / fallback variants.
-  std::optional<ControlledStopResultDTO> next_controlled_stop_result;
-  // Tests targeting the post-stop snapshot capture path can override
-  // the joint vector the backend reports after controlled stop. When
-  // unset, the controlled-stop path leaves the snapshot's joint
-  // vector unchanged (the trajectory waypoints from execute_trajectory).
-  std::optional<std::vector<double>> next_post_stop_joint_positions_rad;
-  // Measured post-stop velocities the backend reports in its execution
-  // snapshot (settle signal). When unset the snapshot carries no velocities
-  // (settle UNKNOWN).
-  std::optional<std::vector<double>> next_post_stop_joint_velocities_rad_s;
-  std::optional<std::string> next_post_stop_state_source;
-  int controlled_stop_count = 0;
-  int controlled_stop_cancel_count = 0;
-  int runtime_velocity_scale_set_count = 0;
-  double last_runtime_velocity_scale = 1.0;
-  MotionInterruptStopProfileDTO last_controlled_stop_profile;
-  bool block_controlled_stop = false;
-  // Test-only wedged-backend mode: keep the controlled-stop call blocked after
-  // its stop token fires so kernel admission can be exercised while a
-  // definitive watchdog result and an active stop owner coexist.
-  bool ignore_controlled_stop_token_while_blocked = false;
-  bool release_blocked_controlled_stop = false;
-
-  ControlledStopResultDTO execute_controlled_stop(
-      const MotionInterruptStopProfileDTO& profile) override {
-    return execute_controlled_stop(profile, std::stop_token{});
-  }
-
-  ControlledStopResultDTO execute_controlled_stop(const MotionInterruptStopProfileDTO& profile,
-                                                  std::stop_token stop_token) override {
-    ControlledStopResultDTO r;
-    bool publish_stop_observation = false;
-    std::vector<double> stop_positions;
-    std::vector<double> stop_velocities;
-    std::int64_t stop_timestamp_ns = 0;
-    if (next_controlled_stop_result) {
-      r = *next_controlled_stop_result;
-    } else {
-      r.accepted = true;
-      r.executed_stop_mode = profile.stop_mode;
-      r.stop_command_source = MotionInterruptStopCommandSource::kFjtPreemptHold;
-      r.backend_stop_confirmed = true;
-      r.confirmation_latency_ns = 1'000'000;
-    }
-    {
-      std::unique_lock<std::mutex> lock(mu_);
-      ++controlled_stop_count;
-      last_controlled_stop_profile = profile;
-      cv_.notify_all();
-      if (block_controlled_stop) {
-        const bool released =
-            ignore_controlled_stop_token_while_blocked
-                ? cv_.wait_for(lock, std::chrono::seconds(2),
-                               [this]() { return release_blocked_controlled_stop; })
-                : cv_.wait_for(lock, stop_token, std::chrono::seconds(2),
-                               [this]() { return release_blocked_controlled_stop; });
-        if (!released || stop_token.stop_requested()) {
-          ++controlled_stop_cancel_count;
-          running_ = false;
-          snapshot.state = ExecutionState::kStopped;
-          r.accepted = true;
-          r.backend_stop_confirmed = false;
-          r.error =
-              ErrorDTO{std::string(kErrorMotionInterruptBackendStopFailed),
-                       "controlled stop cancelled by test",
-                       {{"reason", stop_token.stop_requested() ? "controlled_stop_cancelled"
-                                                               : "controlled_stop_test_timeout"}}};
-          cv_.notify_all();
-          return r;
-        }
-      }
-      // Only flip the backend's internal state to Stopped when the
-      // controlled-stop actually succeeded. A refused / unconfirmed /
-      // errored result means the controller did NOT actually stop,
-      // so the legacy emergency-fallback `stop()`
-      // must still find a running execution to stop. Mirror what
-      // a production backend does: a refused execute_controlled_stop
-      // leaves the running goal in flight.
-      const bool stop_succeeded = r.accepted && r.backend_stop_confirmed && !r.error.has_value();
-      if (stop_succeeded) {
-        running_ = false;
-        snapshot.state = ExecutionState::kStopped;
-        if (next_post_stop_joint_positions_rad) {
-          snapshot.joint_positions_rad = *next_post_stop_joint_positions_rad;
-        }
-        if (next_post_stop_joint_velocities_rad_s) {
-          snapshot.joint_velocities_rad_s = *next_post_stop_joint_velocities_rad_s;
-        }
-        if (next_post_stop_state_source) {
-          snapshot.state_source = *next_post_stop_state_source;
-        }
-        publish_stop_observation = true;
-        stop_positions = snapshot.joint_positions_rad;
-        stop_velocities = snapshot.joint_velocities_rad_s;
-        stop_timestamp_ns = snapshot.timestamp_ns;
-      }
-    }
-    if (publish_stop_observation && stop_positions.size() == 2u) {
-      publish_observed_state(stop_timestamp_ns, stop_positions, stop_velocities);
-    }
-    cv_.notify_all();
-    return r;
-  }
-
-  void set_runtime_velocity_scale(double scale) override {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      ++runtime_velocity_scale_set_count;
-      last_runtime_velocity_scale = scale;
-    }
-    cv_.notify_all();
-  }
-
-  void set_progress(double progress, std::vector<double> joint_positions,
-                    std::optional<std::int64_t> timestamp_ns = std::nullopt) {
-    std::vector<double> observed_positions = joint_positions;
-    std::int64_t observed_timestamp_ns = timestamp_ns.value_or(0);
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      snapshot.progress = progress;
-      snapshot.joint_positions_rad = std::move(joint_positions);
-      snapshot.state = ExecutionState::kExecuting;
-      if (timestamp_ns) {
-        snapshot.timestamp_ns = *timestamp_ns;
-      } else {
-        observed_timestamp_ns = snapshot.timestamp_ns;
-      }
-    }
-    publish_observed_state(observed_timestamp_ns, observed_positions, {});
-    cv_.notify_all();
-  }
-
-  void set_snapshot_velocities(std::vector<double> joint_velocities_rad_s) {
-    std::vector<double> positions;
-    std::vector<double> velocities = joint_velocities_rad_s;
-    std::int64_t timestamp_ns = 0;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      snapshot.joint_velocities_rad_s = std::move(joint_velocities_rad_s);
-      positions = snapshot.joint_positions_rad;
-      timestamp_ns = snapshot.timestamp_ns;
-    }
-    if (positions.size() == 2u) {
-      publish_observed_state(timestamp_ns, positions, velocities);
-    }
-    cv_.notify_all();
-  }
-
-  void complete() {
-    std::uint64_t execution_generation = 0;
-    std::int64_t terminal_time_ns = 0;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      running_ = false;
-      snapshot.state = ExecutionState::kCompleted;
-      snapshot.progress = 1.0;
-      const auto* source = &last_execute_trajectory;
-      if (!source->waypoints.empty()) {
-        snapshot.joint_positions_rad = source->waypoints.back().positions_rad;
-        terminal_time_ns =
-            static_cast<std::int64_t>(source->waypoints.back().time_from_start_s * 1e9);
-      }
-      execution_generation = execution_generation_;
-    }
-    if (execution_progress_publication_ && execution_generation != 0) {
-      (void)execution_progress_publication_->publish_terminal(
-          execution_generation, terminal_time_ns, terminal_time_ns, terminal_time_ns);
-    }
-    cv_.notify_all();
-  }
-
-  void release() {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      running_ = false;
-    }
-    cv_.notify_all();
-  }
-
-  // The backend ends the execution on its own with `state` and no error.
-  void end_without_completion(ExecutionState state) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      running_ = false;
-      snapshot.state = state;
-      snapshot.error.reset();
-    }
-    cv_.notify_all();
-  }
-
-  // All four helpers are bounded so the same contention class that
-  // motivated wait_until_execute_count's timeout can't slip through
-  // a sibling unbounded wait. Default 2 s is generous on a quiet
-  // host; callers ASSERT_TRUE on the return so a timeout fails the
-  // test fast with a specific diagnostic instead of hanging up to
-  // the ctest-level 60 s ceiling.
-  bool wait_until_execute_called(
-      std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
-    std::unique_lock<std::mutex> lock(mu_);
-    return cv_.wait_for(lock, timeout, [this]() { return execute_count > 0; });
-  }
-
-  bool wait_until_sync_observed_state_count(
-      int count, std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
-    std::unique_lock<std::mutex> lock(mu_);
-    return cv_.wait_for(lock, timeout,
-                        [this, count]() { return sync_observed_state_count >= count; });
-  }
-
-  bool wait_until_execute_count(
-      int count, std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
-    std::unique_lock<std::mutex> lock(mu_);
-    return cv_.wait_for(lock, timeout, [this, count]() { return execute_count >= count; });
-  }
-
-  bool wait_until_stop_count(int count,
-                             std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
-    std::unique_lock<std::mutex> lock(mu_);
-    return cv_.wait_for(lock, timeout, [this, count]() { return stop_count >= count; });
-  }
-
-  bool wait_until_stop_attempt_count(
-      int count, std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
-    std::unique_lock<std::mutex> lock(mu_);
-    return cv_.wait_for(lock, timeout, [this, count]() { return stop_attempt_count >= count; });
-  }
-
-  bool wait_until_controlled_stop_count(
-      int count, std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
-    std::unique_lock<std::mutex> lock(mu_);
-    return cv_.wait_for(lock, timeout, [this, count]() { return controlled_stop_count >= count; });
-  }
-
-  bool wait_until_controlled_stop_cancel_count(
-      int count, std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
-    std::unique_lock<std::mutex> lock(mu_);
-    return cv_.wait_for(lock, timeout,
-                        [this, count]() { return controlled_stop_cancel_count >= count; });
-  }
-
-  int stop_count_value() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return stop_count;
-  }
-
-  int stop_attempt_count_value() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return stop_attempt_count;
-  }
-
-  int controlled_stop_count_value() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return controlled_stop_count;
-  }
-
-  int controlled_stop_cancel_count_value() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return controlled_stop_cancel_count;
-  }
-
-  bool wait_until_runtime_velocity_scale_set_count(
-      int count, std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
-    std::unique_lock<std::mutex> lock(mu_);
-    return cv_.wait_for(lock, timeout,
-                        [this, count]() { return runtime_velocity_scale_set_count >= count; });
-  }
-
-  int runtime_velocity_scale_set_count_value() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return runtime_velocity_scale_set_count;
-  }
-
-  double last_runtime_velocity_scale_value() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return last_runtime_velocity_scale;
-  }
-
-  void release_controlled_stop() {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      release_blocked_controlled_stop = true;
-    }
-    cv_.notify_all();
-  }
-
-  void release_sync_observed_state() {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      release_blocked_sync_observed_state = true;
-    }
-    cv_.notify_all();
-  }
-
- private:
-  ExecutionHandle make_handle(std::uint64_t execution_generation = 0) {
-    return ExecutionHandle{[this](int64_t timeout_ns) {
-                             std::unique_lock<std::mutex> lock(mu_);
-                             if (timeout_ns > 0) {
-                               return cv_.wait_for(lock, std::chrono::nanoseconds(timeout_ns),
-                                                   [this]() { return !running_; });
-                             }
-                             // Production kernel callers always pass kExecutionPollNs (10 ms),
-                             // so this branch is effectively dead in normal use. Bound it
-                             // with a generous deadline (60 s, matching the ctest-level
-                             // ceiling) so that a test path or future caller that passes 0
-                             // can't deadlock the test runner. Return the bool from
-                             // wait_for so callers see timeouts instead of getting a stale
-                             // `true` after a hung wait.
-                             return cv_.wait_for(lock, std::chrono::seconds(60),
-                                                 [this]() { return !running_; });
-                           },
-                           [this]() {
-                             std::lock_guard<std::mutex> lock(mu_);
-                             return snapshot;
-                           },
-                           execution_generation};
-  }
-
-  mutable std::mutex mu_;
-  // condition_variable_any: the blocked controlled-stop wait must observe the
-  // cancel token atomically with the predicate. A plain condition_variable
-  // notified from a stop_callback (which runs without holding mu_) can lose
-  // the wakeup and sleep out the full fallback timeout, making the backend
-  // appear to ignore its cancel token.
-  std::condition_variable_any cv_;
-  bool running_ = false;
-  ObservedRobotStatePublication observed_publication_;
-  std::unique_ptr<ExecutionProgressPublication> execution_progress_publication_;
-  std::uint64_t execution_generation_ = 0;
-};
-
-class ThreadSafeManualScheduler final : public IScheduler {
- public:
-  ScheduleHandle schedule(TimePoint deadline, std::function<void()> callback,
-                          SchedulerPriority /*priority*/ = SchedulerPriority::Lifecycle) override {
-    ScheduleHandle handle = 0;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      ++schedule_calls_;
-      handle = next_handle_++;
-      pending_.emplace(deadline, std::make_pair(handle, std::move(callback)));
-    }
-    pending_changed_.notify_all();
-    return handle;
-  }
-
-  void cancel(ScheduleHandle handle) override {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (fail_next_cancel_) {
-      fail_next_cancel_ = false;
-      failed_cancel_handle_ = handle;
-      throw std::runtime_error("injected scheduler cancel failure");
-    }
-    last_cancelled_handle_ = handle;
-    for (auto it = pending_.begin(); it != pending_.end(); ++it) {
-      if (it->second.first == handle) {
-        pending_.erase(it);
-        return;
-      }
-    }
-  }
-
-  void advance_to(TimePoint t) {
-    std::vector<std::function<void()>> to_fire;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      for (auto it = pending_.begin(); it != pending_.end();) {
-        if (it->first <= t) {
-          to_fire.push_back(std::move(it->second.second));
-          it = pending_.erase(it);
-        } else {
-          ++it;
-        }
-      }
-    }
-
-    for (auto& callback : to_fire) {
-      callback();
-    }
-  }
-
-  void fail_next_cancel() {
-    std::lock_guard<std::mutex> lock(mu_);
-    fail_next_cancel_ = true;
-  }
-  std::pair<ScheduleHandle, ScheduleHandle> cancel_test_handles() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return {failed_cancel_handle_, last_cancelled_handle_};
-  }
-
-  size_t pending_count() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return pending_.size();
-  }
-
-  size_t schedule_call_count() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return schedule_calls_;
-  }
-
-  bool wait_for_pending_deadline(TimePoint deadline,
-                                 std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
-    std::unique_lock<std::mutex> lock(mu_);
-    return pending_changed_.wait_for(lock, timeout, [&]() { return pending_.contains(deadline); });
-  }
-
-  // Test hook: models other work (another robot's check, an I/O rule pass)
-  // held on the shared RuntimeSafety lane. A drain of that lane waits, within
-  // its bound, until the lane is released; unheld it returns at once, as the
-  // default does for this synchronous scheduler.
-  bool drain_for(SchedulerPriority priority, std::chrono::nanoseconds timeout) override {
-    if (priority != SchedulerPriority::RuntimeSafety) return true;
-    std::unique_lock<std::mutex> lock(mu_);
-    ++runtime_safety_drains_;
-    return lane_changed_.wait_for(lock, timeout, [this]() { return !runtime_safety_lane_held_; });
-  }
-  void set_runtime_safety_lane_held(bool held) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      runtime_safety_lane_held_ = held;
-    }
-    lane_changed_.notify_all();
-  }
-  std::size_t runtime_safety_drains() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return runtime_safety_drains_;
-  }
-
- private:
-  mutable std::mutex mu_;
-  std::condition_variable pending_changed_;
-  std::condition_variable lane_changed_;
-  std::multimap<TimePoint, std::pair<ScheduleHandle, std::function<void()>>> pending_;
-  uint64_t next_handle_ = 1;
-  std::size_t schedule_calls_ = 0;
-  bool fail_next_cancel_{false};
-  ScheduleHandle failed_cancel_handle_{0U};
-  ScheduleHandle last_cancelled_handle_{0U};
-  bool runtime_safety_lane_held_{false};
-  std::size_t runtime_safety_drains_{0};
-};
-
-class ThreadSafeFakeClock final : public IClock {
- public:
-  TimePoint now() const override {
-    std::lock_guard<std::mutex> lock(mu_);
-    return current_time_;
-  }
-
-  void advance(Duration duration) {
-    std::lock_guard<std::mutex> lock(mu_);
-    current_time_ += duration;
-  }
-
- private:
-  mutable std::mutex mu_;
-  TimePoint current_time_ = 0;
-};
-
-// --- Helper ---
-
-TrajectoryDTO make_test_trajectory() {
-  TrajectoryDTO t;
-  t.resources = {ResourceId("joint.1"), ResourceId("joint.2")};
-  t.joint_names = {"j1", "j2"};
-  TrajectoryWaypointDTO wp0;
-  wp0.time_from_start_s = 0.0;
-  wp0.positions_rad = {0.0, 0.0};
-  TrajectoryWaypointDTO wp1;
-  wp1.time_from_start_s = 1.0;
-  wp1.positions_rad = {1.0, 1.0};
-  t.waypoints = {wp0, wp1};
-  return t;
-}
-
-TrajectoryDTO make_test_trajectory_from(std::vector<double> start, std::vector<double> goal) {
-  TrajectoryDTO t;
-  t.resources = {ResourceId("joint.1"), ResourceId("joint.2")};
-  t.joint_names = {"j1", "j2"};
-  TrajectoryWaypointDTO wp0;
-  wp0.time_from_start_s = 0.0;
-  wp0.positions_rad = std::move(start);
-  TrajectoryWaypointDTO wp1;
-  wp1.time_from_start_s = 1.0;
-  wp1.positions_rad = std::move(goal);
-  t.waypoints = {wp0, wp1};
-  return t;
-}
-
-Pose3DTO make_pose(double x, double y, double z, QuaternionDTO orientation = {0.0, 0.0, 0.0, 1.0}) {
-  Pose3DTO pose;
-  pose.position_m = {x, y, z};
-  pose.orientation = orientation;
-  return pose;
-}
-
-ExecuteRequestDTO make_test_request(const std::string& move_id = "move_1") {
-  auto req = testing::make_test_execute_request({"j1", "j2"}, ProgramRunNumber(148U));
-  req.binding.resources = {ResourceId("joint.1"), ResourceId("joint.2")};
-  req.binding.retained_bundle_id = test_projection_revision().retained_bundle_id;
-  req.binding.graph_revision = test_projection_revision().graph_revision;
-  req.binding.controllable_component_id = ControllableComponentId("robot1");
-  req.move_id = move_id;
-  std::get<ResolvedComponentModelFrameDTO>(req.binding.base_frame).compiled_frame_name = "world";
-  std::get<ResolvedComponentModelFrameDTO>(req.binding.tcp_frame).compiled_frame_name = "tool0";
-  req.tolerances.joint_position_tol_rad = 0.1;
-  req.tolerances.translation_tol_m = 0.01;
-  req.tolerances.rotation_tol_rad = 0.01;
-  req.speed_profile.velocity_scale = 1.0;
-  req.timeouts.planning_timeout_s = 10.0;
-  req.cache_mode = CacheMode::kDefault;
-  req.motion = ResolvedJointGoalDTO{req.binding.resources, {"j1", "j2"}, {1.0, 1.0}};
-  return req;
-}
-
-GripperCommandRequestDTO make_test_gripper_request() {
-  GripperCommandRequestDTO request;
-  request.gripper_id = "primary";
-  request.group_id = "gripper";
-  request.joint_name = "finger_joint";
-  request.target_position = 0.7;
-  request.duration_s = 0.1;
-  return request;
-}
-
-ActionSpanDTO make_test_action_span() {
-  ActionSpanDTO span;
-  span.action_source = ActionSource::kProgramNode;
-  span.action_span_id = "span-move-001";
-  span.program_run_id = ProgramRunNumber(150U);
-  span.node_instance_id = "root/sequence/move_to_pick";
-  span.node_attempt_id = "attempt-move-001";
-  span.parent_node_attempt_id = "attempt-plan-001";
-  return span;
-}
-
-void expect_detail(const std::map<std::string, std::string>& details, const std::string& key,
-                   const std::string& expected_value) {
-  auto it = details.find(key);
-  ASSERT_NE(it, details.end()) << "missing detail key " << key;
-  EXPECT_EQ(it->second, expected_value) << "detail key " << key;
-}
-
-void expect_action_span_details(const std::map<std::string, std::string>& details,
-                                const ActionSpanDTO& span) {
-  expect_detail(details, "program_run_id", std::to_string(span.program_run_id->value()));
-  expect_detail(details, "action_source", to_string(span.action_source));
-  expect_detail(details, "action_span_id", span.action_span_id);
-  expect_detail(details, "action_span_program_run_id",
-                std::to_string(span.program_run_id->value()));
-  expect_detail(details, "node_instance_id", span.node_instance_id);
-  expect_detail(details, "node_attempt_id", span.node_attempt_id);
-  expect_detail(details, "parent_node_attempt_id", span.parent_node_attempt_id);
-}
-
-void expect_collision_world_revision(const CollisionWorldRevision& actual,
-                                     const CollisionWorldRevision& expected) {
-  EXPECT_EQ(actual.revision_id, expected.revision_id);
-  EXPECT_EQ(actual.content_hash, expected.content_hash);
-}
-
-CollisionWorldSnapshot make_test_collision_world_snapshot() {
-  CollisionWorldSnapshot snapshot;
-  snapshot.publisher_id = "mock_kernel_collision_world";
-  snapshot.revision = CollisionWorldRevision{1, test_digest("mock-collision-world")};
-  snapshot.snapshot_format_version = 1;
-  snapshot.body_count = 0;
-  snapshot.geometry_count = 0;
-  snapshot.all_bodies_have_geometry = true;
-  return snapshot;
-}
-
-Pose3DTO make_test_pose(double x_m = 0.0, double y_m = 0.0, double z_m = 0.0) {
-  Pose3DTO pose;
-  pose.position_m.x_m = x_m;
-  pose.position_m.y_m = y_m;
-  pose.position_m.z_m = z_m;
-  pose.orientation.w = 1.0;
-  return pose;
-}
-
-CollisionWorldBody make_observed_box_body(const std::string& object_id, const Pose3DTO& pose,
-                                          std::string body_hash) {
-  CollisionWorldBody body;
-  body.body_id = "scene/" + object_id + "/shape/0";
-  body.owner_kind = CollisionOwnerKind::kSceneResource;
-  body.frame_id = "universe";
-  body.pose = pose;
-  CollisionGeometryDescriptor geom;
-  geom.body_id = body.body_id;
-  geom.owner_kind = body.owner_kind;
-  geom.geometry_kind = CollisionGeometryKind::kBox;
-  geom.box_dimensions_m = Vector3DTO{0.1, 0.1, 0.1};
-  body.geometries.push_back(std::move(geom));
-  body.body_content_hash = std::move(body_hash);
-  return body;
-}
-
-CollisionWorldSnapshot make_test_collision_world_snapshot_with_object(
-    const std::string& object_id, const Pose3DTO& pose, CollisionWorldRevision revision,
-    std::string body_hash) {
-  auto snapshot = make_test_collision_world_snapshot();
-  snapshot.revision = std::move(revision);
-  snapshot.bodies.push_back(make_observed_box_body(object_id, pose, std::move(body_hash)));
-  snapshot.body_count = static_cast<std::int64_t>(snapshot.bodies.size());
-  snapshot.geometry_count = 1;
-  snapshot.scene_resource_count = 1;
-  return snapshot;
-}
-
-void install_mock_retained_object(MockCollisionWorldPublisher& publisher,
-                                  const std::string& object_id) {
-  const auto pose = make_test_pose();
-  const auto revision = publisher.current_snapshot
-                            ? publisher.current_snapshot->revision
-                            : CollisionWorldRevision{1, test_digest("mock-collision-world")};
-  publisher.current_snapshot =
-      std::make_shared<const CollisionWorldSnapshot>(make_test_collision_world_snapshot_with_object(
-          object_id, pose, revision, object_id + "-body-hash"));
-}
-
-CollisionWorldBody make_test_robot_link_body(const std::string& link_name) {
-  CollisionWorldBody body;
-  body.body_id = "component/arm/model/arm_model/body/" + link_name + "/collision/0";
-  body.owner_kind = CollisionOwnerKind::kComponentModelBody;
-  body.frame_id = "universe";
-  body.pose.orientation.w = 1.0;
-  CollisionGeometryDescriptor geom;
-  geom.body_id = body.body_id;
-  geom.owner_kind = body.owner_kind;
-  geom.geometry_kind = CollisionGeometryKind::kBox;
-  geom.box_dimensions_m = Vector3DTO{0.01, 0.01, 0.01};
-  body.geometries.push_back(std::move(geom));
-  body.body_content_hash = link_name + "-body-hash";
-  return body;
-}
-
-void install_mock_contact_rule_world(MockCollisionWorldPublisher& publisher,
-                                      const std::string& object_id,
-                                      const std::vector<std::string>& allowed_links) {
-  install_mock_retained_object(publisher, object_id);
-  auto snapshot = *publisher.current_snapshot;
-  for (const auto& link_name : allowed_links) {
-    snapshot.bodies.push_back(make_test_robot_link_body(link_name));
-  }
-  std::sort(snapshot.bodies.begin(), snapshot.bodies.end(),
-            [](const auto& lhs, const auto& rhs) { return lhs.body_id < rhs.body_id; });
-  snapshot.body_count = static_cast<std::int64_t>(snapshot.bodies.size());
-  snapshot.geometry_count = snapshot.body_count;
-  snapshot.component_model_body_count = static_cast<std::int64_t>(allowed_links.size());
-  publisher.current_snapshot = std::make_shared<const CollisionWorldSnapshot>(std::move(snapshot));
-}
-
-void install_mock_detached_logical_object(MockCollisionWorldPublisher& publisher,
-                                          const std::string& object_id) {
-  const ProjectionLeaseBindingDTO binding{publisher.lease_projection_revision,
-                                          ProjectionLeaseId("mock_contact_rule_lease")};
-  auto scene = *testing::make_test_logical_scene(binding);
-  scene.objects = {
-      SceneObjectSnapshotDTO{SceneResourceId(object_id),
-                             {BoxShapeDTO{Vector3DTO{0.1, 0.1, 0.1}}},
-                             CellFixedSceneObjectPlacementDTO{scene.cell_id, make_test_pose()},
-                             std::nullopt}};
-  scene.revision.content_hash = logical_scene_identity::ComputeLogicalSceneContentHash(scene);
-  publisher.lease_projection_revision.scene_revision = scene.revision;
-  publisher.current_logical_scene =
-      std::make_shared<const LogicalSceneSnapshotDTO>(std::move(scene));
-}
-
-// Gives the request one admitted contact rule, as the addressed owner does:
-// `allowed_links` may touch `object_id` in the last quarter of the move, at
-// most `max_penetration_m` deep. The rule's id is `rule_id`.
-void add_admitted_contact_rule(ExecuteRequestDTO& request, MockCollisionWorldPublisher& publisher,
-                                 const std::string& rule_id, const std::string& object_id,
-                                 const std::vector<std::string>& allowed_links,
-                                 double max_penetration_m) {
-  install_mock_detached_logical_object(publisher, object_id);
-  std::vector<CollisionBodyId> allowed_bodies;
-  for (const auto& link : allowed_links) {
-    allowed_bodies.emplace_back("component/arm/model/arm_model/body/" + link + "/collision/0");
-  }
-  std::sort(allowed_bodies.begin(), allowed_bodies.end());
-  request.collision_rules.push_back(
-      CollisionRule{rule_id,
-                    {CollisionRuleResolvedBodiesSelection{std::move(allowed_bodies)}},
-                    {CollisionRuleSceneObjectSelection{SceneResourceId(object_id)}},
-                    CollisionContactRule{max_penetration_m, 0.75, std::nullopt}});
-}
-
-/// The move's row without selections: its own clearance.
-CollisionRule move_clearance_rule(const double clearance_m) {
-  return CollisionRule{"this_move", {}, {}, CollisionClearanceRule{clearance_m}};
-}
-
-/// Cell rules holding only the first rule.
-std::vector<CollisionRule> cell_clearance_rules(const double clearance_m) {
-  return {CollisionRule{std::string(kEverythingCollisionRuleId), {}, {},
-                        CollisionClearanceRule{clearance_m}}};
-}
-
-CollisionWorldBody make_dynamic_test_body() {
-  CollisionWorldBody body;
-  body.body_id = "scene/dynamic_box/shape/0";
-  body.owner_kind = CollisionOwnerKind::kSceneResource;
-  body.frame_id = "universe";
-  body.pose.orientation.w = 1.0;
-  CollisionGeometryDescriptor geom;
-  geom.body_id = body.body_id;
-  geom.owner_kind = body.owner_kind;
-  geom.geometry_kind = CollisionGeometryKind::kBox;
-  geom.box_dimensions_m = Vector3DTO{0.1, 0.1, 0.1};
-  body.geometries.push_back(std::move(geom));
-  return body;
-}
-
-CollisionPolicySnapshot make_test_collision_policy_snapshot() {
-  CollisionPolicySnapshot snapshot;
-  snapshot.policy_id = "free_space";
-  snapshot.revision.revision_id = 1;
-  snapshot.revision.content_hash = test_digest("mock-policy");
-  snapshot.require_full_diagnostics = false;
-  return snapshot;
-}
-
-// A collision policy with one contact rule on an unrelated pair (whole move,
-// 5 mm deep at most). The planner switches that pair off, so a fresh plan
-// under this policy is collision-validated before dispatch.
-CollisionPolicySnapshot make_contact_rule_test_policy() {
-  auto policy = make_test_collision_policy_snapshot();
-  policy.policy_id = "contact_rule_test_policy";
-  testing::add_contact_rule(
-      policy, testing::contact_rule(
-                  CollisionPairId{"scene/fixture/shape/0", "scene/insert/shape/0"}, 0.005));
-  return policy;
-}
-
-CollisionResult make_authoritative_collision_result() {
-  CollisionResult result;
-  result.in_collision = true;
-  result.normalized_pairs = {
-      CollisionPairId{"component/arm/model/arm_model/body/link1/collision/0", "scene/box/shape/0"}};
-  result.engine_status = CollisionEngineStatus::kOk;
-  result.decision = CollisionDecisionResult::kFail;
-  return result;
-}
-
-// Clearance fixtures: one robot link plus scene obstacles, and a mock
-// engine answer for one pair at a signed distance that honours the query's
-// clearance margin like ManyForgeCollisionEngine.
-const CollisionBodyId kClearanceTestLink = "component/arm/model/arm_model/body/link1/collision/0";
-
-CollisionWorldSnapshot make_clearance_test_world(CollisionWorldSnapshot world,
-                                                 const std::vector<std::string>& obstacles) {
-  world.bodies.push_back(make_test_robot_link_body("link1"));
-  for (const auto& obstacle : obstacles) {
-    world.bodies.push_back(make_observed_box_body(obstacle, make_test_pose(), obstacle + "-hash"));
-  }
-  std::sort(world.bodies.begin(), world.bodies.end(),
-            [](const auto& left, const auto& right) { return left.body_id < right.body_id; });
-  world.body_count = static_cast<std::int64_t>(world.bodies.size());
-  world.geometry_count = world.body_count;
-  world.component_model_body_count = 1;
-  world.scene_resource_count = world.body_count - 1;
-  return world;
-}
-
-CollisionPairId clearance_test_pair(const std::string& obstacle) {
-  return CollisionPairId{kClearanceTestLink, "scene/" + obstacle + "/shape/0"};
-}
-
-std::optional<CollisionResult> clearance_test_result(const CollisionQuery& query,
-                                                     const CollisionPairId& pair,
-                                                     double signed_distance_m) {
-  const double margin =
-      query.clearance_margins ? query.clearance_margins->margin_for(pair) : 0.0;
-  if (signed_distance_m > 0.0 && signed_distance_m >= margin) {
-    return std::nullopt;
-  }
-  auto result = make_authoritative_collision_result();
-  result.normalized_pairs = {pair};
-  if (signed_distance_m > 0.0) {
-    result.clearance_violations = {CollisionPairClearance{pair, signed_distance_m}};
-  }
-  return result;
-}
-
-double clearance_test_joint(const CollisionQuery& query, const std::string& joint) {
-  const auto& names = query.robot_state.joint_names;
-  const auto found = std::find(names.begin(), names.end(), joint);
-  return found == names.end()
-             ? 0.0
-             : query.robot_state.positions_rad.at(
-                   static_cast<std::size_t>(std::distance(names.begin(), found)));
-}
-
-CollisionResult make_pair_collision_result(const CollisionPairId& pair,
-                                                      double signed_clearance_m) {
-  CollisionResult result;
-  result.in_collision = signed_clearance_m < 0.0;
-  if (result.in_collision) {
-    result.normalized_pairs = {pair};
-    result.decision = CollisionDecisionResult::kFail;
-  } else {
-    result.decision = CollisionDecisionResult::kPass;
-  }
-  result.engine_status = CollisionEngineStatus::kOk;
-  result.pair_clearances = {CollisionPairClearance{pair, signed_clearance_m}};
-  return result;
-}
-
-// Audit 6G: 2 s bound (2000 x 1 ms), matching the cv-based fake-backend
-// helpers. The previous 200 ms bound flaked under first-run parallel ctest
-// load (observed once on Stop_OperatorProfileRefused_EmergencyLegacyFallback,
-// whose stop path crosses several thread handoffs). Passing tests return
-// early; only genuine failures pay the longer bound.
-bool wait_for_state(ExecutionKernel& kernel, ExecutionState target_state, int max_attempts = 2000) {
-  for (int attempt = 0; attempt < max_attempts; ++attempt) {
-    if (kernel.get_status().state == target_state && !kernel.get_status().fact.has_value()) {
-      return true;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  return false;
-}
-
-/// The participant's reported ending of its current execution, named for
-/// assertions. The participant reports facts; it never holds an outcome.
-std::string ended_as(const ExecutionStatus& status) {
-  if (!status.fact.has_value()) return std::string("working:") + to_string(status.state);
-  switch (status.fact->kind) {
-    case ParticipantExecutionFactKind::kComputedCompletion:
-      return "completed";
-    case ParticipantExecutionFactKind::kLocalFailure:
-      return status.fact->effect == ParticipantEffectKnowledge::kEffectUncertain
-                 ? "failed_effect_uncertain"
-                 : "failed";
-    case ParticipantExecutionFactKind::kCancelledBeforeDispatch:
-      return "cancelled_before_dispatch";
-    case ParticipantExecutionFactKind::kPreemptedByAddressedStop:
-      return "preempted_by_addressed_stop";
-    case ParticipantExecutionFactKind::kPreemptedByReplacement:
-      return "preempted_by_replacement";
-  }
-  return "unknown";
-}
-
-std::string ended_as(const ExecutionKernel& kernel) { return ended_as(kernel.get_status()); }
-
-bool wait_for_ended(ExecutionKernel& kernel, const std::string& expected, int max_attempts = 2000) {
-  for (int attempt = 0; attempt < max_attempts; ++attempt) {
-    if (ended_as(kernel) == expected) {
-      return true;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  return false;
-}
-
-bool wait_for_pending_scheduler_work(ThreadSafeManualScheduler& scheduler,
-                                     int max_attempts = 2000) {
-  for (int attempt = 0; attempt < max_attempts; ++attempt) {
-    if (scheduler.pending_count() > 0) {
-      return true;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  return false;
-}
-
-struct LookaheadPermitDriveResult {
-  bool admitted = false;
-  MetricsSnapshot metrics;
-};
-
-LookaheadPermitDriveResult drive_until_lookahead_permit_admitted(
-    ExecutionKernel& kernel, ThreadSafeFakeClock& clock, ThreadSafeManualScheduler& scheduler,
-    std::int64_t monitor_period_ns, int max_attempts = 100) {
-  LookaheadPermitDriveResult result;
-  result.metrics = kernel.get_metrics();
-  const auto jobs_started_before = result.metrics.runtime_collision_lookahead_jobs_started;
-  for (int attempt = 0; attempt < max_attempts; ++attempt) {
-    result.metrics = kernel.get_metrics();
-    if (result.metrics.runtime_collision_lookahead_permit_pending ||
-        result.metrics.runtime_collision_lookahead_job_active ||
-        result.metrics.runtime_collision_lookahead_jobs_started > jobs_started_before) {
-      result.admitted = true;
-      return result;
-    }
-    if (!result.metrics.runtime_collision_lookahead_armed) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      continue;
-    }
-
-    // RuntimeSafety deliberately never waits for the lower-priority lookahead
-    // session mutex. A legal try-lock miss consumes no permit; production
-    // retries on the next clear monitor tick. Stop advancing fake time as soon
-    // as one request is accepted so its absolute query budget remains stable.
-    clock.advance(monitor_period_ns);
-    scheduler.advance_to(clock.now());
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  result.metrics = kernel.get_metrics();
-  result.admitted = result.metrics.runtime_collision_lookahead_permit_pending ||
-                    result.metrics.runtime_collision_lookahead_job_active ||
-                    result.metrics.runtime_collision_lookahead_jobs_started > jobs_started_before;
-  return result;
-}
-
-// Both addressed Stop fence calls in the addressed owner's order: call (1)
-// (the linearising gate close, under the owner's lock), then call (2) (the
-// session/pending writes, cancels and wake-ups, after the owner's unlock).
-AddressedParticipantStopFenceResult fence_addressed_stop(
-    IResolvedParticipantExecutionEngine& engine, const std::uint64_t execution_id) {
-  const auto fenced = engine.fence_addressed_participant_stop(execution_id);
-  engine.complete_addressed_participant_stop_fence(execution_id, fenced.closed_gates);
-  return fenced;
-}
-
-KernelRecoveryActionRequestDTO bound_recovery_request(
-    const KernelRecoveryAssessmentDTO& assessment, RecoveryAction action,
-    std::string principal_id = "operator_test", std::string reason = "test recovery action",
-    std::string request_id = "test-recovery-action") {
-  KernelRecoveryActionRequestDTO request;
-  request.request_key = TestRequestKey(request_id);
-  request.action = action;
-  request.principal_id = std::move(principal_id);
-  request.reason = std::move(reason);
-  request.expected_assessment_revision = assessment.assessment_revision;
-  request.expected_control_command_epoch = assessment.control_command_epoch;
-  request.expected_execution_id = assessment.execution_id;
-  return request;
-}
-
-KernelRecoveryActionResultDTO apply_recovery_action_after_projection(
-    ExecutionKernel& kernel, RecoveryAction action, std::string principal_id = "operator_test",
-    std::string reason = "test recovery action") {
-  constexpr int kMaxAssessmentRebinds = 8;
-  auto assessment = kernel.get_recovery_assessment();
-  for (int attempt = 0; attempt <= kMaxAssessmentRebinds; ++attempt) {
-    auto request =
-        bound_recovery_request(assessment, action, principal_id, reason,
-                               "test-recovery-action-after-projection-" + std::to_string(attempt));
-    auto result = kernel.apply_recovery_action(request);
-    if (result.accepted || !result.error.has_value() || !result.error->details.contains("reason") ||
-        result.error->details.at("reason") != reason_codes::kRecoveryStaleAssessment ||
-        attempt == kMaxAssessmentRebinds) {
-      return result;
-    }
-    assessment = result.resulting_assessment;
-  }
-  std::terminate();
-}
-
-CollisionPipelineResourceOwners make_owned_collision_pipeline_resources() {
-  auto publisher = std::make_shared<MockCollisionWorldPublisher>();
-  publisher->current_snapshot =
-      std::make_shared<const CollisionWorldSnapshot>(make_test_collision_world_snapshot());
-  publisher->current_policy = make_test_collision_policy_snapshot();
-  return CollisionPipelineResourceOwners{publisher, std::make_shared<MockCollisionEngine>(),
-                                         {std::make_shared<MockCollisionEngine>()}, {}};
-}
-
-// --- Test fixture ---
-
-// Records the details of the latest runtime collision fault; they are the
-// metadata of the participant's runtime-collision latch.
-class CollisionDetailsRecorder {
- public:
-  explicit CollisionDetailsRecorder(ExecutionKernel& kernel)
-      : kernel_(kernel), handle_(kernel.subscribe_events([this](const KernelEvent& event) {
-          if (event.type != KernelEventType::kCollisionDetected) return;
-          std::lock_guard<std::mutex> lock(mutex_);
-          latest_ = event.details;
-        })) {}
-  CollisionDetailsRecorder(const CollisionDetailsRecorder&) = delete;
-  CollisionDetailsRecorder& operator=(const CollisionDetailsRecorder&) = delete;
-  ~CollisionDetailsRecorder() { kernel_.unsubscribe_events(handle_); }
-
-  [[nodiscard]] std::optional<std::map<std::string, std::string>> latest() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return latest_;
-  }
-
- private:
-  ExecutionKernel& kernel_;
-  mutable std::mutex mutex_;
-  std::optional<std::map<std::string, std::string>> latest_;
-  SubscriptionHandle handle_;
-};
-
-// Records the pre-dispatch validation outcome: the error that refused a
-// cached trajectory (the kernel then re-plans it) and the
-// `collision_evidence` and collision wall time of the last pass.
-class ValidationOutcomeRecorder {
- public:
-  explicit ValidationOutcomeRecorder(ExecutionKernel& kernel)
-      : kernel_(kernel), handle_(kernel.subscribe_events([this](const KernelEvent& event) {
-          std::lock_guard<std::mutex> lock(mutex_);
-          if (event.type == KernelEventType::kCacheRevalidationFailed) {
-            cache_refusal_ = event.error;
-          } else if (event.type == KernelEventType::kValidationPassed &&
-                     event.details.contains("collision_evidence")) {
-            collision_evidence_ = event.details.at("collision_evidence");
-            collision_validation_wall_ns_ = event.details.at("collision_validation_wall_ns");
-          }
-        })) {}
-  ValidationOutcomeRecorder(const ValidationOutcomeRecorder&) = delete;
-  ValidationOutcomeRecorder& operator=(const ValidationOutcomeRecorder&) = delete;
-  ~ValidationOutcomeRecorder() { kernel_.unsubscribe_events(handle_); }
-
-  [[nodiscard]] std::optional<ErrorDTO> cache_refusal() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return cache_refusal_;
-  }
-  [[nodiscard]] std::string collision_evidence() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return collision_evidence_;
-  }
-  [[nodiscard]] std::string collision_validation_wall_ns() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return collision_validation_wall_ns_;
-  }
-
- private:
-  ExecutionKernel& kernel_;
-  mutable std::mutex mutex_;
-  std::optional<ErrorDTO> cache_refusal_;
-  std::string collision_evidence_;
-  std::string collision_validation_wall_ns_;
-  SubscriptionHandle handle_;
-};
-
-// Drives the production prepared path (spec: PrepareMotion then the exact
-// DispatchPreparedMotion) for one resolved motion. Defined after the prepared
-// authority fixtures below.
-[[nodiscard]] ResolvedPreparedMotionExecutionRequestDTO prepared_motion_request(
-    ExecuteRequestDTO request);
-[[nodiscard]] Result<std::uint64_t> prepare_and_dispatch(
-    ExecutionKernel& kernel, ResolvedPreparedMotionExecutionRequestDTO request);
-[[nodiscard]] Result<std::uint64_t> prepare_and_dispatch(ExecutionKernel& kernel,
-                                                         ExecuteRequestDTO request);
 
 TEST(ExecutionKernelDetachTest, RetainedEngineOutlivesSchedulerAndRefusesSchedulerUse) {
   auto clock_owner = std::make_shared<FakeClock>();
@@ -2575,7 +91,7 @@ TEST(ExecutionKernelDetachTest, RetainedEngineOutlivesSchedulerAndRefusesSchedul
   scheduler.reset();
   const auto refused = kernel->CancelPreparedMotion(1U);
   ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().details.at("reason"), "scheduler_not_ready");
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::scheduler_not_ready));
   kernel->NotifyOwnerRebuilt();
   EXPECT_TRUE(kernel->detach(std::chrono::steady_clock::now() + std::chrono::seconds(1)).ok());
   kernel.reset();
@@ -2644,168 +160,12 @@ TEST(ExecutionKernelDetachTest, AdmissionDeadlineKeepsInFlightSchedulerCallAlive
   }
   const auto timed_out = kernel->detach(std::chrono::steady_clock::now() + std::chrono::milliseconds(20));
   EXPECT_FALSE(timed_out.ok());
-  EXPECT_EQ(timed_out.error().details.at("reason"), "scheduler_detach_timeout");
+  EXPECT_TRUE(HasReason(timed_out.error(), ErrorReason::scheduler_detach_timeout));
   scheduler.release.set_value();
   caller.join();
   EXPECT_TRUE(kernel->detach(std::chrono::steady_clock::now() + std::chrono::seconds(1)).ok());
 }
 
-class ExecutionKernelTest : public ::testing::Test {
- protected:
-  std::shared_ptr<FakeClock> clock_owner = std::make_shared<FakeClock>();
-  FakeClock& clock = *clock_owner;
-  ManualScheduler scheduler;
-  std::shared_ptr<MockPlanner> planner_owner = std::make_shared<MockPlanner>();
-  MockPlanner& planner = *planner_owner;
-  std::shared_ptr<MockFocusedPorts> context_owner = std::make_shared<MockFocusedPorts>();
-  MockFocusedPorts& context = *context_owner;
-  std::shared_ptr<MockExecution> execution_owner = std::make_shared<MockExecution>();
-  MockExecution& execution = *execution_owner;
-  std::shared_ptr<TrajectoryCache> cache_owner =
-      std::make_shared<TrajectoryCache>(CacheConfig{10});
-  TrajectoryCache& cache = *cache_owner;
-  std::shared_ptr<MockCollisionWorldPublisher> collision_world_publisher_owner =
-      std::make_shared<MockCollisionWorldPublisher>();
-  MockCollisionWorldPublisher& collision_world_publisher = *collision_world_publisher_owner;
-  std::shared_ptr<MockCollisionEngine> collision_runtime_engine =
-      std::make_shared<MockCollisionEngine>();
-  std::shared_ptr<MockCollisionEngine> collision_engine = std::make_shared<MockCollisionEngine>();
-  ExecutionKernel kernel{planner_owner,   test_execution_kernel_ports(context_owner),
-                         execution_owner, clock_owner,
-                         scheduler,       cache_owner};
-
-  void SetUp() override {
-    PlanResultDTO plan_ok;
-    plan_ok.trajectory = make_test_trajectory();
-    planner.next_result = plan_ok;
-
-    context.next_validation = ValidationResultDTO{true, std::nullopt};
-    context.next_collision = CollisionCheckResultDTO{false, std::nullopt, std::nullopt};
-
-    RobotStateDTO state;
-    state.joint_names = {"j1", "j2"};
-    state.positions_rad = {0.0, 0.0};
-    context.current_state_value = state;
-    collision_world_publisher.current_snapshot =
-        std::make_shared<const CollisionWorldSnapshot>(make_test_collision_world_snapshot());
-    collision_world_publisher.current_policy = make_test_collision_policy_snapshot();
-    collision_runtime_engine = std::make_shared<MockCollisionEngine>();
-    collision_engine = std::make_shared<MockCollisionEngine>();
-    kernel.set_collision_validation_policy_snapshot(make_test_collision_policy_snapshot());
-    kernel.set_collision_resources(collision_world_publisher_owner, collision_runtime_engine,
-                                   {collision_engine});
-  }
-
-  void install_at_rest_recovery_observation() {
-    execution.publish_observed_state(clock.now(), {1.0, 1.0}, {0.0, 0.0});
-    clock.advance(20'000'000);
-    scheduler.advance_to(clock.now());
-    clock.advance(200'000'000);
-    execution.publish_observed_state(clock.now(), {1.0, 1.0}, {0.0, 0.0});
-    scheduler.advance_to(clock.now());
-  }
-
-  /// Helper: prepare, dispatch and wait for async completion.
-  Result<uint64_t> execute_sync(const ExecuteRequestDTO& req) { return execute_sync(kernel, req); }
-
-  Result<uint64_t> execute_sync(ExecutionKernel& target, const ExecuteRequestDTO& req) {
-    auto prepared = prepared_motion_request(req);
-    if (req.target_mode == MotionTargetModeDTO::kRelative || req.goal_frame_reference.has_value()) {
-      auto controlled = testing::make_test_controlled_state(
-          prepared.execution_request.binding, context.current_state_value.positions_rad,
-          context.current_state_value.velocities_rad_s.empty()
-              ? std::nullopt
-              : std::optional<std::vector<double>>{context.current_state_value.velocities_rad_s});
-      context.addressed_publication_value = testing::make_test_observed_state_publication(
-          prepared.execution_request.binding, controlled, clock.now());
-    }
-    auto result = prepare_and_dispatch(target, std::move(prepared));
-    if (result.ok()) {
-      const bool completed = target.wait_for_completion(2'000'000'000);
-      const bool already_terminal = target.get_status().fact.has_value();
-      EXPECT_TRUE(completed || already_terminal)
-          << "execute_sync timed out waiting for " << req.move_id;
-    }
-    return result;
-  }
-
-  void store_cache(const std::string& move_id, TrajectoryDTO trajectory) {
-    store_cache(make_test_request(move_id), std::move(trajectory));
-  }
-
-  void store_cache(const ExecuteRequestDTO& request, TrajectoryDTO trajectory,
-                   std::uint32_t planning_attempt_index = 0U) {
-    store_cache(cache, request, std::move(trajectory), planning_attempt_index);
-  }
-
-  static void store_cache(TrajectoryCache& target, const ExecuteRequestDTO& request,
-                          TrajectoryDTO trajectory, std::uint32_t planning_attempt_index = 0U) {
-    const auto resolved_request = prepared_motion_request(request).execution_request;
-    target.store(trajectory_cache_key(resolved_request), std::move(trajectory),
-                 trajectory_cache_intent_identity(resolved_request), planning_attempt_index);
-  }
-
-  TrajectoryCacheKey cache_key(const std::string& move_id) const {
-    return trajectory_cache_key(
-        prepared_motion_request(make_test_request(move_id)).execution_request);
-  }
-
-  std::optional<TrajectoryDTO> peek_cache(const std::string& move_id) const {
-    return cache.peek_unvalidated(cache_key(move_id));
-  }
-
-  ExecuteRequestDTO make_relative_object_request(const std::string& move_id,
-                                                 const std::string& object_id) {
-    auto request = make_test_request(move_id);
-    request.target_mode = MotionTargetModeDTO::kRelative;
-    request.target_reference = ReferenceDTO(ReferenceDTO::Type::kSceneResource, object_id);
-    PoseGoalDTO offset;
-    offset.goal.orientation.w = 1.0;
-    request.motion = offset;
-    return request;
-  }
-
-  void publish_observed_box_for_lease(
-      const std::string& object_id, double x_m, CollisionWorldRevision revision,
-      std::string body_hash) {
-    const auto pose = make_test_pose(x_m, 0.0, 0.0);
-    collision_world_publisher.current_snapshot = std::make_shared<const CollisionWorldSnapshot>(
-        make_test_collision_world_snapshot_with_object(object_id, pose, std::move(revision),
-                                                       std::move(body_hash)));
-  }
-
-  void enable_observed_box_lease(const std::string& object_id) {
-    collision_world_publisher.lease_inventory_enabled = true;
-    collision_world_publisher.current_policy = make_test_collision_policy_snapshot();
-    publish_observed_box_for_lease(object_id, 0.0,
-                                   CollisionWorldRevision{1, test_digest("box-world-1")},
-                                   "box-body-hash-1");
-  }
-
-  void configure_authoritative_collision_validation(
-      ExecutionKernel& target_kernel, const std::shared_ptr<MockCollisionWorldPublisher>& publisher,
-      const std::shared_ptr<MockCollisionEngine>& engine) {
-    publisher->current_snapshot =
-        std::make_shared<const CollisionWorldSnapshot>(make_test_collision_world_snapshot());
-    publisher->current_policy = make_test_collision_policy_snapshot();
-    target_kernel.set_collision_validation_policy_snapshot(make_test_collision_policy_snapshot());
-    target_kernel.set_collision_resources(publisher, std::make_shared<MockCollisionEngine>(),
-                                          {engine});
-  }
-
-  void configure_runtime_collision_monitoring(
-      ExecutionKernel& target_kernel, const std::shared_ptr<MockCollisionWorldPublisher>& publisher,
-      const std::shared_ptr<MockCollisionEngine>& validation_engine,
-      const std::shared_ptr<MockCollisionEngine>& runtime_engine,
-      std::vector<std::shared_ptr<ICollisionQueryEngine>> lookahead_engines = {}) {
-    publisher->current_snapshot =
-        std::make_shared<const CollisionWorldSnapshot>(make_test_collision_world_snapshot());
-    publisher->current_policy = make_test_collision_policy_snapshot();
-    target_kernel.set_collision_validation_policy_snapshot(make_test_collision_policy_snapshot());
-    target_kernel.set_collision_resources(publisher, runtime_engine, {validation_engine},
-                                          std::move(lookahead_engines));
-  }
-};
 
 // --- Happy path ---
 
@@ -2820,7 +180,7 @@ TEST_F(ExecutionKernelTest, CollisionResourcesReplaceOnlyUnderExactApplyFenceAnd
   const auto candidate = make_owned_collision_pipeline_resources();
   const auto installed = kernel.replace_collision_resources_under_apply_fence(
       apply_fence_id, apply_scope, admission_gate, candidate);
-  ASSERT_TRUE(installed.ok()) << installed.error().message;
+  ASSERT_TRUE(installed.ok()) << ErrorJson(installed.error());
   EXPECT_EQ(installed.value().generation, 2U)
       << "the fixture installed one bootstrap resource set before this Apply";
   EXPECT_EQ(installed.value().resources, candidate);
@@ -2831,7 +191,7 @@ TEST_F(ExecutionKernelTest, CollisionResourcesReplaceOnlyUnderExactApplyFenceAnd
   ASSERT_TRUE(installed.value().coordinator_policy_index);
 
   const auto readback = kernel.collision_resource_set_readback();
-  ASSERT_TRUE(readback.ok()) << readback.error().message;
+  ASSERT_TRUE(readback.ok()) << ErrorJson(readback.error());
   EXPECT_EQ(readback.value(), installed.value());
   EXPECT_EQ(readback.value().coordinator_policy_snapshot,
             installed.value().coordinator_policy_snapshot);
@@ -2843,7 +203,7 @@ TEST_F(ExecutionKernelTest, CollisionResourcesReplaceOnlyUnderExactApplyFenceAnd
   const auto wrong_scope = kernel.replace_collision_resources_under_apply_fence(
       apply_fence_id, apply_scope, admission_gate, replacement);
   ASSERT_FALSE(wrong_scope.ok());
-  EXPECT_EQ(wrong_scope.error().details.at("reason"), "configuration_fence_not_held");
+  EXPECT_TRUE(HasReason(wrong_scope.error(), ErrorReason::configuration_fence_not_held));
   EXPECT_EQ(kernel.collision_resource_set_readback().value(), installed.value());
 
   admission_gate.held_scope = apply_scope;
@@ -2851,8 +211,7 @@ TEST_F(ExecutionKernelTest, CollisionResourcesReplaceOnlyUnderExactApplyFenceAnd
   const auto sparse_candidate = kernel.replace_collision_resources_under_apply_fence(
       apply_fence_id, apply_scope, admission_gate, replacement);
   ASSERT_FALSE(sparse_candidate.ok());
-  EXPECT_EQ(sparse_candidate.error().details.at("reason"),
-            "collision_resource_candidate_engine_missing");
+  EXPECT_TRUE(HasReason(sparse_candidate.error(), ErrorReason::collision_resource_candidate_engine_missing));
   EXPECT_EQ(kernel.collision_resource_set_readback().value(), installed.value());
 
   replacement.validation_engines.pop_back();
@@ -2860,8 +219,7 @@ TEST_F(ExecutionKernelTest, CollisionResourcesReplaceOnlyUnderExactApplyFenceAnd
   const auto invalid_candidate = kernel.replace_collision_resources_under_apply_fence(
       apply_fence_id, apply_scope, admission_gate, replacement);
   ASSERT_FALSE(invalid_candidate.ok());
-  EXPECT_EQ(invalid_candidate.error().details.at("reason"),
-            "collision_resource_candidate_invalid");
+  EXPECT_TRUE(HasReason(invalid_candidate.error(), ErrorReason::collision_resource_candidate_invalid));
   EXPECT_EQ(kernel.collision_resource_set_readback().value(), installed.value());
 }
 
@@ -2870,7 +228,7 @@ TEST_F(ExecutionKernelTest, CollisionResourceReplacementParkedAtFenceRechecksAft
   const auto apply_scope = make_collision_apply_fence_scope("resource:parked-replacement");
   ASSERT_TRUE(apply_scope.valid());
   const auto before = kernel.collision_resource_set_readback();
-  ASSERT_TRUE(before.ok()) << before.error().message;
+  ASSERT_TRUE(before.ok()) << ErrorJson(before.error());
   ASSERT_EQ(before.value().generation, 1U);
 
   BlockingCollisionApplyFenceAdmissionGate admission_gate{apply_fence_id, apply_scope};
@@ -2899,20 +257,20 @@ TEST_F(ExecutionKernelTest, CollisionResourceReplacementParkedAtFenceRechecksAft
   const auto replacement_status = replacement_finished_future.wait_for(std::chrono::seconds(2));
   replacement_thread.join();
 
-  ASSERT_TRUE(detached.ok()) << detached.error().message;
+  ASSERT_TRUE(detached.ok()) << ErrorJson(detached.error());
   ASSERT_EQ(replacement_status, std::future_status::ready);
   ASSERT_TRUE(replacement.has_value());
   ASSERT_FALSE(replacement->ok());
-  EXPECT_EQ(replacement->error().details.at("reason"), "scheduler_not_ready");
+  EXPECT_TRUE(HasReason(replacement->error(), ErrorReason::scheduler_not_ready));
 
   const auto after = kernel.collision_resource_set_readback();
-  ASSERT_TRUE(after.ok()) << after.error().message;
+  ASSERT_TRUE(after.ok()) << ErrorJson(after.error());
   EXPECT_EQ(after.value(), before.value());
 }
 
 TEST_F(ExecutionKernelTest, CollisionResourcesReadbackIncludesSharedPublisherOwner) {
   const auto readback = kernel.collision_resource_set_readback();
-  ASSERT_TRUE(readback.ok()) << readback.error().message;
+  ASSERT_TRUE(readback.ok()) << ErrorJson(readback.error());
   EXPECT_EQ(readback.value().generation, 1U);
   EXPECT_EQ(readback.value().resources.snapshot_publisher, collision_world_publisher_owner);
 }
@@ -2969,9 +327,583 @@ TEST_F(ExecutionKernelTest, Execute_RejectsNonPositivePlanningTimeout) {
 
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, kErrorInvalidRequest);
-  EXPECT_EQ(result.error().details.at("reason_code"), "invalid_planning_timeout");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::invalid_planning_timeout));
   EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
   EXPECT_EQ(execution.execute_count, 0);
+}
+
+TEST_F(ExecutionKernelTest, SpeculativeMotionIsEffectFreeAndServesOneCompatibleStart) {
+  auto start = prepared_motion_request(make_test_request("speculative"));
+  execution.execution_generation = 1U;
+  const auto prepared = kernel.PrepareSpeculativeMotion(
+      41U, start.execution_request, std::nullopt, test_projection_revision().scene_revision);
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
+  EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
+  EXPECT_EQ(kernel.get_status().execution_id, 0U);
+  EXPECT_EQ(execution.execute_count, 0);
+  EXPECT_EQ(cache.size(), 0U);
+  EXPECT_EQ(planner.plan_count, 1);
+  kernel.DiscardSpeculativeMotion(40U);
+  EXPECT_FALSE(kernel.PrepareSpeculativeMotion(
+      42U, start.execution_request, std::nullopt, std::nullopt).ok());
+  start.prepared_request_id = 41U;
+  auto dispatched = prepare_and_dispatch(kernel, std::move(start));
+  ASSERT_TRUE(dispatched.ok()) << ErrorJson(dispatched.error());
+  ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
+  const auto observed = kernel.ObservePreparedMotion(dispatched.value());
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
+  EXPECT_TRUE(observed.value().prepared_used);
+  EXPECT_EQ(planner.plan_count, 1);
+  EXPECT_EQ(execution.execute_count, 1);
+}
+
+TEST_F(ExecutionKernelTest, SpeculativeReferenceTargetAndOffsetUseStartResolver) {
+  auto request = make_test_request("relative_prepare");
+  request.target_mode = MotionTargetModeDTO::kRelative;
+  Pose3DTO target;
+  target.position_m = {0.25, -0.15, 0.2};
+  target.orientation = {0.0, 0.0, 0.0, 1.0};
+  request.target_reference = ReferenceDTO(target);
+  request.offset_reference = ReferenceDTO(target);
+  PoseGoalDTO delta;
+  delta.goal.position_m = {0.0, 0.0, 0.1};
+  delta.goal.orientation = target.orientation;
+  request.motion = delta;
+  auto next = prepared_motion_request(request);
+  const auto& binding = next.execution_request.binding;
+  context.addressed_publication_value = testing::make_test_observed_state_publication(
+      binding, testing::make_test_controlled_state(binding, {0.0, 0.0}, std::nullopt), clock.now());
+  context.next_reference_pose = Result<Pose3DTO>::Ok(target);
+  const auto prepared = kernel.PrepareSpeculativeMotion(
+      42U, next.execution_request, std::nullopt, std::nullopt);
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
+  ASSERT_TRUE(std::holds_alternative<PoseGoalDTO>(planner.last_request.motion));
+  const auto& pose = std::get<PoseGoalDTO>(planner.last_request.motion).goal;
+  EXPECT_DOUBLE_EQ(pose.position_m.x_m, 0.25);
+  EXPECT_DOUBLE_EQ(pose.position_m.y_m, -0.15);
+  EXPECT_DOUBLE_EQ(pose.position_m.z_m, 0.3);
+  EXPECT_EQ(execution.execute_count, 0);
+  kernel.DiscardSpeculativeMotion(42U);
+}
+
+TEST_F(ExecutionKernelTest, SpeculativeMotionChangedIntentFallsBackToFreshStart) {
+  auto start = prepared_motion_request(make_test_request("intent_changed"));
+  execution.execution_generation = 1U;
+  ASSERT_TRUE(kernel.PrepareSpeculativeMotion(
+      51U, start.execution_request, std::nullopt, std::nullopt).ok());
+  start.execution_request.speed_profile.velocity_scale = 0.5;
+  start.prepared_request_id = 51U;
+  auto dispatched = prepare_and_dispatch(kernel, std::move(start));
+  ASSERT_TRUE(dispatched.ok()) << ErrorJson(dispatched.error());
+  ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
+  const auto observed = kernel.ObservePreparedMotion(dispatched.value());
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
+  EXPECT_FALSE(observed.value().prepared_used);
+  EXPECT_EQ(planner.plan_count, 2);
+}
+
+TEST_F(ExecutionKernelTest, SpeculativeMotionCancellationCannotPublishLateSuccess) {
+  auto start = prepared_motion_request(make_test_request("late_worker"));
+  std::stop_source cancelled;
+  cancelled.request_stop();
+  EXPECT_FALSE(kernel.PrepareSpeculativeMotion(
+      61U, start.execution_request, std::nullopt, std::nullopt, cancelled.get_token()).ok());
+  EXPECT_EQ(planner.plan_count, 0);
+  planner.on_plan = [this](int) { kernel.DiscardSpeculativeMotion(62U); };
+  EXPECT_FALSE(kernel.PrepareSpeculativeMotion(
+      62U, start.execution_request, std::nullopt, std::nullopt).ok());
+  EXPECT_EQ(planner.cancel_count, 1);
+  planner.on_plan = {};
+  EXPECT_TRUE(kernel.PrepareSpeculativeMotion(
+      63U, start.execution_request, std::nullopt, std::nullopt).ok());
+  kernel.DiscardSpeculativeMotion(63U);
+  EXPECT_EQ(execution.execute_count, 0);
+  EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
+}
+
+TEST_F(ExecutionKernelTest, OnlyFencedCollisionApplyWithdrawsRunningSpeculation) {
+  auto slow = std::make_shared<SlowMockPlanner>();
+  ExecutionKernel robot(slow, test_execution_kernel_ports(context_owner), execution_owner,
+                        clock_owner, scheduler, cache_owner);
+  configure_runtime_collision_monitoring(robot, collision_world_publisher_owner,
+                                         collision_engine, collision_runtime_engine);
+  const auto next = prepared_motion_request(make_test_request("apply_priority"));
+  auto task = std::async(std::launch::async, [&] {
+    return robot.PrepareSpeculativeMotion(65U, next.execution_request, std::nullopt, std::nullopt);
+  });
+  ASSERT_TRUE(slow->wait_until_in_plan());
+  const ConfigurationFenceId id{"apply:collision-resource-replacement"};
+  const auto scope = make_collision_apply_fence_scope();
+  FakeCollisionApplyFenceAdmissionGate gate;
+  const auto candidate = make_owned_collision_pipeline_resources();
+  EXPECT_FALSE(robot.collision_resource_replacement_refusal());
+  EXPECT_FALSE(robot.replace_collision_resources_under_apply_fence(id, scope, gate, candidate).ok());
+  EXPECT_EQ(slow->cancel_count, 0);
+  gate.held_fence_id = id;
+  gate.held_scope = scope;
+  const auto installed = robot.replace_collision_resources_under_apply_fence(id, scope, gate, candidate);
+  EXPECT_FALSE(task.get().ok());
+  EXPECT_EQ(slow->cancel_count, 1);
+  ASSERT_TRUE(installed.ok()) << ErrorJson(installed.error());
+  EXPECT_EQ(installed.value().resources, candidate);
+}
+
+TEST_F(ExecutionKernelTest, StartCancelsRunningSpeculationAndPlansFresh) {
+  struct Planner : MockPlanner {
+    SlowMockPlanner speculative;
+    std::atomic<bool> first{true};
+    std::atomic<bool> returned{false};
+    PlanResultDTO plan(const PlanRequestDTO& request, std::stop_token stop) override {
+      if (first.exchange(false)) {
+        auto result = speculative.plan(request, stop);
+        returned = true;
+        return result;
+      }
+      EXPECT_TRUE(returned.load());
+      return MockPlanner::plan(request, stop);
+    }
+  };
+  auto competing = std::make_shared<Planner>();
+  competing->next_result.trajectory = make_test_trajectory();
+  execution.execution_generation = 1U;
+  const auto storage = std::make_unique<ExecutionKernel>(
+      competing, test_execution_kernel_ports(context_owner), execution_owner,
+      clock_owner, scheduler, cache_owner);
+  auto& robot = *storage;
+  configure_runtime_collision_monitoring(robot, collision_world_publisher_owner,
+                                         collision_engine, collision_runtime_engine);
+  auto start = prepared_motion_request(make_test_request("start_priority"));
+  auto task = std::async(std::launch::async, [&] {
+    return robot.PrepareSpeculativeMotion(64U, start.execution_request, std::nullopt, std::nullopt);
+  });
+  ASSERT_TRUE(competing->speculative.wait_until_in_plan());
+  start.prepared_request_id = 64U;
+  const auto dispatched = prepare_and_dispatch(robot, std::move(start));
+  EXPECT_FALSE(task.get().ok());
+  ASSERT_TRUE(dispatched.ok()) << ErrorJson(dispatched.error());
+  ASSERT_TRUE(robot.wait_for_completion(2'000'000'000));
+  EXPECT_EQ(competing->speculative.cancel_count, 1);
+  EXPECT_EQ(competing->plan_count, 1);
+  EXPECT_EQ(execution.execute_count, 1);
+  const auto observed = robot.ObservePreparedMotion(dispatched.value());
+  ASSERT_TRUE(observed.ok());
+  EXPECT_FALSE(observed.value().prepared_used);
+}
+
+TEST_F(ExecutionKernelTest, SpeculativeMotionUsesDispatchedPredecessorGoalWithoutMovingIt) {
+  auto backend = std::make_shared<ReplacementObservationExecution>();
+  backend->enable_execution_progress_publication();
+  auto time = std::make_shared<ThreadSafeFakeClock>();
+  ThreadSafeManualScheduler timers;
+  const auto storage = std::make_unique<ExecutionKernel>(
+      planner_owner, test_execution_kernel_ports(context_owner), backend, time, timers, cache_owner);
+  auto& robot = *storage;
+  configure_runtime_collision_monitoring(robot, collision_world_publisher_owner,
+                                         collision_engine, collision_runtime_engine);
+  auto first = prepare_and_dispatch(robot, make_test_request("predecessor"));
+  ASSERT_TRUE(first.ok());
+  {
+    std::unique_lock lock(backend->observations_mutex);
+    ASSERT_TRUE(backend->observations_changed.wait_for(
+        lock, std::chrono::seconds(5), [&] { return backend->polls > 0; }));
+  }
+  auto next = prepared_motion_request(make_test_request("successor"));
+  auto& goal = std::get<ResolvedJointGoalDTO>(next.execution_request.motion);
+  goal.positions_rad = {0.5, 0.5};
+  planner.next_result.trajectory = make_test_trajectory_from({1.0, 1.0}, goal.positions_rad);
+  const auto ended = robot.PrepareSpeculativeMotion(
+      71U, next.execution_request, first.value() + 1U, std::nullopt);
+  ASSERT_FALSE(ended.ok());
+  EXPECT_TRUE(HasReason(ended.error(), ErrorReason::preparation_source_ended));
+  // The actual observation remains at zero. Relative deltas use A's
+  // predicted endpoint, without rewriting the captured publication.
+  auto relative = next.execution_request;
+  relative.target_mode = MotionTargetModeDTO::kRelative;
+  std::get<ResolvedJointGoalDTO>(relative.motion).positions_rad = {-0.5, -0.5};
+  context.addressed_publication_value = testing::make_test_observed_state_publication(
+      relative.binding, testing::make_test_controlled_state(relative.binding, {0.0, 0.0}, std::nullopt),
+      time->now());
+  const auto predicted = robot.PrepareSpeculativeMotion(
+      73U, relative, first.value(), std::nullopt);
+  ASSERT_TRUE(predicted.ok()) << ErrorJson(predicted.error());
+  EXPECT_EQ(std::get<ResolvedJointGoalDTO>(planner.last_request.motion).positions_rad,
+            goal.positions_rad);
+  robot.DiscardSpeculativeMotion(73U);
+  const auto prepared = robot.PrepareSpeculativeMotion(
+      72U, next.execution_request, first.value(), std::nullopt);
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
+  EXPECT_EQ(planner.last_request.start_state.positions[0],
+            CoordinatePositionDTO{AngularPositionDTO{1.0}});
+  EXPECT_EQ(robot.get_status().execution_id, first.value());
+  EXPECT_EQ(robot.get_status().state, ExecutionState::kExecuting);
+  backend->complete();
+  ASSERT_TRUE(robot.wait_for_completion(2'000'000'000));
+  ASSERT_TRUE(robot.acknowledge_completed(first.value()).accepted);
+  context.current_state_value.positions_rad = {1.0, 1.0};
+  next.prepared_request_id = 72U;
+  const auto second = robot.PrepareMotion(std::move(next));
+  ASSERT_TRUE(second.ok()) << ErrorJson(second.error());
+  const auto observed = robot.ObservePreparedMotion(second.value());
+  ASSERT_TRUE(observed.ok());
+  EXPECT_TRUE(observed.value().prepared_used);
+  EXPECT_TRUE(robot.CancelPreparedMotion(second.value()).ok());
+}
+
+// A motion counts as executing shortly before its goal is sent. The next
+// motion's preparation can be requested in between (live: blends missed on a
+// PC where the engine answered within that time). It waits for the send and is
+// then prepared; a failed send or a Stop ends the wait with its own reason.
+TEST_F(ExecutionKernelTest, SpeculativeMotionWaitsForItsPredecessorsSend) {
+  enum class Send { kSent, kFailed, kStopped };
+  for (const auto send : {Send::kSent, Send::kFailed, Send::kStopped}) {
+    SCOPED_TRACE(static_cast<int>(send));
+    auto backend = std::make_shared<ReplacementObservationExecution>();
+    backend->enable_execution_progress_publication();
+    std::promise<void> entered;
+    std::promise<void> release;
+    backend->on_execute = [&, released = release.get_future().share(), first = true]() mutable {
+      if (!std::exchange(first, false)) return;
+      entered.set_value();
+      released.wait();
+      if (send == Send::kFailed) throw std::runtime_error("the goal was not sent");
+    };
+    const auto storage = std::make_unique<ExecutionKernel>(
+        planner_owner, test_execution_kernel_ports(context_owner), backend, clock_owner,
+        scheduler, cache_owner);
+    auto& robot = *storage;
+    configure_runtime_collision_monitoring(robot, collision_world_publisher_owner,
+                                           collision_engine, collision_runtime_engine);
+    planner.next_result.trajectory = make_test_trajectory_from({0.0, 0.0}, {1.0, 1.0});
+    const auto first = prepare_and_dispatch(robot, make_test_request("send_window_source"));
+    ASSERT_TRUE(first.ok()) << ErrorJson(first.error());
+    // Held inside the send: the motion is announced, its goal is not out.
+    const bool sending =
+        entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    EXPECT_TRUE(sending);
+    EXPECT_EQ(robot.get_status().state, ExecutionState::kExecuting);
+    auto next = prepared_motion_request(make_test_request("send_window_successor"));
+    auto& goal = std::get<ResolvedJointGoalDTO>(next.execution_request.motion);
+    goal.positions_rad = {0.5, 0.5};
+    planner.next_result.trajectory = make_test_trajectory_from({1.0, 1.0}, goal.positions_rad);
+    auto prepared = std::async(std::launch::async, [&] {
+      return robot.PrepareSpeculativeMotion(74U, next.execution_request, first.value(),
+                                            std::nullopt);
+    });
+    // The preparation is registered once another one is refused as busy; before
+    // that, one for an unknown motion is refused for its source.
+    const auto registered = [&] {
+      const auto other = robot.PrepareSpeculativeMotion(75U, next.execution_request,
+                                                        first.value() + 1000U, std::nullopt);
+      return !other.ok() && HasReason(other.error(), ErrorReason::participant_engine_busy);
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!registered() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_TRUE(registered());
+    EXPECT_EQ(prepared.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+    if (send == Send::kStopped) {
+      const auto fenced = fence_addressed_stop(robot, first.value());
+      EXPECT_TRUE(fenced.send_outcome_pending);
+      // The Stop ends the wait; the send has still not returned.
+      EXPECT_EQ(prepared.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    }
+    release.set_value();
+    const auto result = prepared.get();
+    if (send == Send::kSent) {
+      ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
+      EXPECT_EQ(planner.last_request.start_state.positions[0],
+                CoordinatePositionDTO{AngularPositionDTO{1.0}});
+      robot.DiscardSpeculativeMotion(74U);
+    } else {
+      ASSERT_FALSE(result.ok());
+      EXPECT_EQ(result.error().code, kErrorExecutionRejected);
+      EXPECT_TRUE(HasReason(result.error(), send == Send::kFailed
+                                                ? ErrorReason::preparation_source_not_sent
+                                                : ErrorReason::preparation_source_stopping))
+          << ErrorJson(result.error());
+      const auto* details = DetailsOf<link::ErrorDetailsKernelRefusalT>(result.error());
+      ASSERT_NE(details, nullptr);
+      EXPECT_EQ(details->execution_id, std::to_string(first.value()));
+    }
+    if (send != Send::kFailed) backend->complete();
+    // A fenced motion is settled by its Stop's owner, which is not here.
+    if (send != Send::kStopped) {
+      EXPECT_TRUE(robot.wait_for_completion(2'000'000'000));
+    }
+  }
+}
+
+// A source adopted at a blend has no cursor until its first report. B's
+// joined path prepared in that gap is computed (no cut has passed), and it is
+// ready once the source reports before the cut; it no longer ends as
+// "not prepared in time" at once.
+/// A planner's split of `path` cut at `cut`: rejoined at the next knot.
+[[nodiscard]] BlendSplitDTO CornerSplit(const TrajectoryDTO& path, const double cut) {
+  for (const auto& point : path.waypoints)
+    if (point.time_from_start_s > cut) return {cut, point.time_from_start_s, {0.0, 1.0}};
+  return {};
+}
+
+TEST_F(ExecutionKernelTest, SpeculativeJoinBeforeTheSourcesFirstReportIsPrepared) {
+  auto backend = std::make_shared<ReplacementObservationExecution>();
+  backend->enable_execution_progress_publication();
+  backend->publish_progress_at_dispatch = false;
+  const auto storage = std::make_unique<ExecutionKernel>(
+      planner_owner, test_execution_kernel_ports(context_owner), backend, clock_owner,
+      scheduler, cache_owner);
+  auto& robot = *storage;
+  configure_runtime_collision_monitoring(robot, collision_world_publisher_owner,
+                                         collision_engine, collision_runtime_engine);
+  auto curve = [](double from, double to) {
+    auto path = make_test_trajectory_from({from, from}, {to, to});
+    for (auto& point : path.waypoints) {
+      point.velocities_rad_s = {0.0, 0.0};
+      point.accelerations_rad_s2 = {0.0, 0.0};
+    }
+    return path;
+  };
+  planner.next_result.trajectory = curve(0.0, 1.0);
+  auto first = prepare_and_dispatch(robot, make_test_request("join_source"));
+  ASSERT_TRUE(first.ok());
+  {
+    std::unique_lock lock(backend->observations_mutex);
+    ASSERT_TRUE(backend->observations_changed.wait_for(
+        lock, std::chrono::seconds(5), [&] { return backend->polls > 0; }));
+  }
+  ASSERT_FALSE(backend->execution_progress_publication()->acquire().valid);
+  auto next = prepared_motion_request(make_test_request("join_successor"));
+  std::get<ResolvedJointGoalDTO>(next.execution_request.motion).positions_rad = {2.0, 2.0};
+  int joins = 0;
+  planner.on_plan = [&](int) {
+    const auto& blend = planner.last_request.blend;
+    planner.next_result = {};
+    if (!blend) {
+      planner.next_result.trajectory = curve(1.0, 2.0);
+      return;
+    }
+    if (blend->minimum_cut_s != 0.0) return;
+    auto path = build_quintic_trajectory_splice(blend->active, blend->successor, 0.0, 0.5, 0.25, 0.5);
+    ASSERT_TRUE(path.ok()) << ErrorJson(path.error());
+    planner.next_result.trajectory = std::move(path.value());
+    planner.next_result.blend_split = CornerSplit(*planner.next_result.trajectory, 0.5);
+    ++joins;
+  };
+  context.on_validate = [&] {
+    context.next_validation = ValidationResultDTO{true, {}};
+    if (!context.last_validation_options.retained_prefix) return;
+    const auto end = planner.next_result.trajectory->waypoints.back().time_from_start_s;
+    const auto metrics = [](double duration) {
+      return TrajectoryValidationMetricsDTO{duration, {0.0, 0.0}, {0.0, 0.0}, 0.0};
+    };
+    context.next_validation.trajectory_metrics = metrics(end);
+    context.next_validation.moving_replacement =
+        MovingReplacementValidationEvidenceDTO{metrics(0.5), metrics(end - 0.5)};
+  };
+  ASSERT_TRUE(robot.PrepareSpeculativeMotion(
+      86U, next.execution_request, first.value(), std::nullopt, {}, 0.1).ok());
+  EXPECT_EQ(joins, 1);
+  // No cursor yet: the arm-time check waits for the report. The miss says
+  // so (the source is unreported), never a missed deadline: the cut may be
+  // far ahead (live: a 12 s move, B prepared at its hand-over).
+  EXPECT_EQ(robot.JoinedPathStatus(86U).status, PreparedJoin::kSourceUnreported);
+  backend->publish_execution_progress(100'000'000);
+  EXPECT_EQ(robot.JoinedPathStatus(86U).status, PreparedJoin::kReady);
+  backend->publish_execution_progress(600'000'000);
+  EXPECT_EQ(robot.JoinedPathStatus(86U).status, PreparedJoin::kMissedDeadline);
+  robot.DiscardSpeculativeMotion(86U);
+  planner.on_plan = {};
+  context.on_validate = {};
+  context.next_validation = ValidationResultDTO{true, {}};
+  backend->complete();
+  ASSERT_TRUE(robot.wait_for_completion(2'000'000'000));
+}
+
+TEST_F(ExecutionKernelTest, SpeculativeJoinShrinksAfterValidationAndPreservesExactSuccessor) {
+  collision_world_publisher.current_snapshot = std::make_shared<const CollisionWorldSnapshot>(
+      make_clearance_test_world(*collision_world_publisher.current_snapshot, {"box"}));
+  auto backend = std::make_shared<ReplacementObservationExecution>();
+  backend->enable_execution_progress_publication();
+  const auto storage = std::make_unique<ExecutionKernel>(
+      planner_owner, test_execution_kernel_ports(context_owner), backend, clock_owner,
+      scheduler, cache_owner);
+  auto& robot = *storage;
+  configure_runtime_collision_monitoring(robot, collision_world_publisher_owner,
+                                         collision_engine, collision_runtime_engine);
+  auto curve = [](double from, double to) {
+    auto path = make_test_trajectory_from({from, from}, {to, to});
+    for (auto& point : path.waypoints) {
+      point.velocities_rad_s = {0.0, 0.0};
+      point.accelerations_rad_s2 = {0.0, 0.0};
+    }
+    return path;
+  };
+  planner.next_result.trajectory = curve(0.0, 1.0);
+  auto first = prepare_and_dispatch(robot, make_test_request("join_source"));
+  ASSERT_TRUE(first.ok());
+  {
+    std::unique_lock lock(backend->observations_mutex);
+    ASSERT_TRUE(backend->observations_changed.wait_for(
+        lock, std::chrono::seconds(5), [&] { return backend->polls > 0; }));
+  }
+  auto next = prepared_motion_request(make_test_request("join_successor"));
+  std::get<ResolvedJointGoalDTO>(next.execution_request.motion).positions_rad = {2.0, 2.0};
+  next.execution_request.speed_profile.max_tcp_linear_speed_mps = 0.5;
+  next.requested_tcp_linear_speed_mps = 0.5;
+  int joins = 0;
+  int validations = 0;
+  bool reject_all = false;
+  bool rotation_only = false;
+  planner.on_plan = [&](int) {
+    const auto& blend = planner.last_request.blend;
+    planner.next_result = {};
+    if (!blend) {
+      planner.next_result.trajectory = curve(1.0, 2.0);
+      return;
+    }
+    EXPECT_FALSE(planner.last_request.moving_replacement);
+    EXPECT_EQ(blend->blend_zone_m, 0.1);
+    if (rotation_only) {
+      link::ErrorDetailsPlanningFailureT details;
+      details.join_failure = JoinFailure::pure_rotation;
+      planner.next_result.error = MakeError(
+          kErrorPlanningFailed, ErrorReason::native_moving_connector_unqualified, std::move(details));
+      return;
+    }
+    if (blend->minimum_cut_s == 0.75) return;  // finite search exhausted
+    const double cut = blend->minimum_cut_s == 0.0 ? 0.5 : 0.75;
+    EXPECT_TRUE(blend->minimum_cut_s == 0.0 || blend->minimum_cut_s == 0.5);
+    auto path = build_quintic_trajectory_splice(
+        blend->active, blend->successor, 0.0, cut, 0.25, 0.5);
+    ASSERT_TRUE(path.ok()) << ErrorJson(path.error());
+    planner.next_result.trajectory = std::move(path.value());
+    planner.next_result.blend_split = CornerSplit(*planner.next_result.trajectory, cut);
+    ++joins;
+  };
+  context.on_validate = [&] {
+    context.next_validation = ValidationResultDTO{true, {}};
+    const auto& options = context.last_validation_options;
+    if (!options.retained_prefix) return;
+    ++validations;
+    const auto cut = options.retained_prefix->end_time_s;
+    EXPECT_EQ(options.retained_prefix->max_tcp_linear_speed_mps, 1.0);
+    EXPECT_EQ(options.max_tcp_linear_speed_mps, 0.5);
+    // The planner's limit shares reach final validation unchanged.
+    EXPECT_EQ(options.retained_prefix->successor_share, (std::vector<double>{0.0, 1.0}));
+    EXPECT_FALSE(options.run_collision_checks);
+    if (reject_all || cut == 0.5) {
+      context.next_validation = ValidationResultDTO{
+          false, MakeError(kErrorValidationLimitsViolation, ErrorReason::cartesian_joint_limit_violation)};
+      return;
+    }
+    const auto end = planner.next_result.trajectory->waypoints.back().time_from_start_s;
+    const auto metrics = [](double duration) {
+      return TrajectoryValidationMetricsDTO{duration, {0.0, 0.0}, {0.0, 0.0}, 0.0};
+    };
+    context.next_validation.trajectory_metrics = metrics(end);
+    context.next_validation.moving_replacement =
+        MovingReplacementValidationEvidenceDTO{metrics(cut), metrics(end - cut)};
+  };
+  auto prepared = robot.PrepareSpeculativeMotion(
+      81U, next.execution_request, first.value(), std::nullopt, {}, 0.1);
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
+  EXPECT_EQ(joins, 2);
+  EXPECT_EQ(validations, 2);
+  EXPECT_EQ(robot.JoinedPathStatus(81U).status, PreparedJoin::kReady);
+  EXPECT_FALSE(robot.JoinedPathStatus(81U).failure);
+  EXPECT_EQ(robot.JoinedPathStatus(82U).status, PreparedJoin::kNone);
+  ASSERT_FALSE(context.last_expand_trajectory.waypoints.empty());
+  EXPECT_EQ(context.last_expand_trajectory.waypoints.front().positions_rad,
+            std::vector<double>({0.0, 0.0}));
+  EXPECT_EQ(context.last_expand_trajectory.waypoints.back().positions_rad,
+            std::vector<double>({2.0, 2.0}));
+  robot.DiscardSpeculativeMotion(81U);
+  EXPECT_EQ(robot.JoinedPathStatus(81U).status, PreparedJoin::kNone);
+  rotation_only = true;
+  ASSERT_TRUE(robot.PrepareSpeculativeMotion(
+      83U, next.execution_request, first.value(), std::nullopt, {}, 0.1).ok());
+  EXPECT_EQ(robot.JoinedPathStatus(83U).status, PreparedJoin::kUnavailable);
+  EXPECT_EQ(robot.JoinedPathStatus(83U).failure, JoinFailure::pure_rotation);
+  robot.DiscardSpeculativeMotion(83U);
+  rotation_only = false;
+
+  auto different_frame = next.execution_request;
+  std::get<ResolvedComponentModelFrameDTO>(different_frame.binding.tcp_frame)
+      .compiled_frame_name = "world";
+  auto frame_preparation = robot.PrepareSpeculativeMotion(
+      84U, different_frame, first.value(), std::nullopt, {}, 0.1);
+  ASSERT_TRUE(frame_preparation.ok()) << ErrorJson(frame_preparation.error());
+  EXPECT_EQ(robot.JoinedPathStatus(84U).status, PreparedJoin::kUnavailable);
+  EXPECT_EQ(robot.JoinedPathStatus(84U).failure, JoinFailure::frames);
+  robot.DiscardSpeculativeMotion(84U);
+
+  // OD-658: B's own rules govern the joined path from the hand-over. A
+  // successor with other rules than A's joins, and the path is checked with
+  // them from the cut on: A's part before it (from position 0) is not.
+  auto different_rules = next.execution_request;
+  different_rules.collision_rules = {move_clearance_rule(0.003)};
+  std::mutex checked_mutex;
+  std::vector<double> checked;
+  collision_engine->on_check = [&](const CollisionQuery& query) {
+    if (query.surface != CollisionSurface::kPreExecutionValidation ||
+        query.robot_state.positions_rad.empty())
+      return;
+    std::lock_guard lock(checked_mutex);
+    checked.push_back(query.robot_state.positions_rad.front());
+  };
+  auto rules_preparation = robot.PrepareSpeculativeMotion(
+      85U, different_rules, first.value(), std::nullopt, {}, 0.1);
+  collision_engine->on_check = {};
+  ASSERT_TRUE(rules_preparation.ok()) << ErrorJson(rules_preparation.error());
+  EXPECT_EQ(robot.JoinedPathStatus(85U).status, PreparedJoin::kReady);
+  EXPECT_FALSE(robot.JoinedPathStatus(85U).failure);
+  ASSERT_FALSE(checked.empty());
+  EXPECT_GT(*std::min_element(checked.begin(), checked.end()), 0.5);
+  robot.DiscardSpeculativeMotion(85U);
+  EXPECT_EQ(joins, 4);
+  EXPECT_EQ(validations, 4);
+
+  // A joined path in collision keeps the check's error (which bodies); B's own
+  // path (from position 1) is free.
+  collision_engine->result_for_query =
+      [](const CollisionQuery& query) -> std::optional<CollisionResult> {
+    if (query.surface != CollisionSurface::kPreExecutionValidation ||
+        query.robot_state.positions_rad.empty() || query.robot_state.positions_rad.front() > 0.99)
+      return std::nullopt;
+    return make_authoritative_collision_result();
+  };
+  ASSERT_TRUE(robot.PrepareSpeculativeMotion(
+      86U, different_rules, first.value(), std::nullopt, {}, 0.1).ok());
+  collision_engine->result_for_query = {};
+  const auto collided = robot.JoinedPathStatus(86U);
+  EXPECT_EQ(collided.status, PreparedJoin::kCollision);
+  ASSERT_TRUE(collided.error);
+  EXPECT_EQ(collided.error->code, kErrorValidationCollision);
+  robot.DiscardSpeculativeMotion(86U);
+  joins = 4;
+  validations = 4;
+
+  reject_all = true;
+  ASSERT_TRUE(robot.PrepareSpeculativeMotion(
+      82U, next.execution_request, first.value(), std::nullopt, {}, 0.1).ok());
+  EXPECT_EQ(joins, 6);
+  EXPECT_EQ(validations, 6);
+  EXPECT_EQ(robot.JoinedPathStatus(82U).status, PreparedJoin::kUnavailable);
+  EXPECT_EQ(robot.JoinedPathStatus(82U).failure, JoinFailure::limit);
+  EXPECT_EQ(backend->execute_count, 1);
+  planner.on_plan = {};
+  context.on_validate = {};
+  context.next_validation = ValidationResultDTO{true, {}};
+  backend->complete();
+  ASSERT_TRUE(robot.wait_for_completion(2'000'000'000));
+  ASSERT_TRUE(robot.acknowledge_completed(first.value()).accepted);
+  context.current_state_value.positions_rad = {1.0, 1.0};
+  next.prepared_request_id = 82U;
+  const auto second = robot.PrepareMotion(std::move(next));
+  ASSERT_TRUE(second.ok()) << ErrorJson(second.error());
+  const auto observed = robot.ObservePreparedMotion(second.value());
+  ASSERT_TRUE(observed.ok());
+  EXPECT_TRUE(observed.value().prepared_used);
+  EXPECT_TRUE(robot.CancelPreparedMotion(second.value()).ok());
 }
 
 TEST_F(ExecutionKernelTest, MotionPreviewUsesExplicitStartAndDoesNotDispatchOrMutateLifecycle) {
@@ -2984,7 +916,7 @@ TEST_F(ExecutionKernelTest, MotionPreviewUsesExplicitStartAndDoesNotDispatchOrMu
   auto result = kernel.preview_motion(make_test_request("non_dispatch_preview"),
                                       std::move(*inventory), explicit_start, 7U);
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
   EXPECT_EQ(execution.execute_count, 0);
   EXPECT_EQ(planner.plan_count, 1);
@@ -3014,7 +946,7 @@ TEST_F(ExecutionKernelTest, MotionPreviewUsesExplicitStartAndDoesNotDispatchOrMu
 
 TEST_F(ExecutionKernelTest, MotionPreviewReplansQualifiedTargetWithoutDispatch) {
   PlanResultDTO failed;
-  failed.error = ErrorDTO{kErrorPlanningFailed, "no path", {{"reason", "no_path"}}};
+  failed.error = MakeError(kErrorPlanningFailed, ErrorReason::planning_failed);
   failed.target_qualified = true;
   PlanResultDTO fallback;
   fallback.trajectory = make_test_trajectory();
@@ -3049,7 +981,7 @@ TEST_F(ExecutionKernelTest, MotionPreviewReplansQualifiedTargetWithoutDispatch) 
 
 TEST_F(ExecutionKernelTest, CartesianPreviewReplansSameLineWithoutCollisionAvoidance) {
   PlanResultDTO failed;
-  failed.error = ErrorDTO{kErrorCartesianIncomplete, "line blocked", {{"reason", "cartesian_tracking_failed"}}};
+  failed.error = MakeError(kErrorCartesianIncomplete, ErrorReason::cartesian_tracking_stalled);
   PlanResultDTO fallback;
   fallback.trajectory = make_test_trajectory();
   planner.result_sequence = {failed, fallback};
@@ -3081,11 +1013,10 @@ TEST_F(ExecutionKernelTest, CartesianPreviewReplansSameLineWithoutCollisionAvoid
 
 TEST_F(ExecutionKernelTest, CartesianPreviewReportsDiagnosticFailureWithoutPath) {
   PlanResultDTO failed;
-  failed.error = ErrorDTO{kErrorCartesianIncomplete, "line blocked", {{"reason", "cartesian_tracking_failed"}}};
+  failed.error = MakeError(kErrorCartesianIncomplete, ErrorReason::cartesian_tracking_stalled);
   PlanResultDTO fallback;
-  fallback.error = ErrorDTO{kErrorValidationLimitsViolation, "joint limit",
-                            {{"reason", "cartesian_joint_limit_violation"},
-                             {"planner_error", "Joint position limit"}}};
+  fallback.error =
+      MakeError(kErrorValidationLimitsViolation, ErrorReason::cartesian_joint_limit_violation);
   planner.result_sequence = {failed, fallback};
   auto request = make_test_request("cartesian_diagnostic_infeasible");
   CartesianPathDTO line;
@@ -3100,9 +1031,14 @@ TEST_F(ExecutionKernelTest, CartesianPreviewReportsDiagnosticFailureWithoutPath)
       RobotStateDTO{{"j1", "j2"}, {0.0, 0.0}, {}}, 0U, {}, &path);
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, kErrorValidationLimitsViolation);
-  EXPECT_EQ(result.error().details.at("reason"), "cartesian_joint_limit_violation");
-  EXPECT_EQ(result.error().details.at("cartesian_collision_disabled_diagnostic"), "failed");
-  EXPECT_EQ(result.error().details.at("original_error_message"), "line blocked");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::cartesian_joint_limit_violation));
+  const auto* limits = DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(result.error());
+  ASSERT_NE(limits, nullptr);
+  EXPECT_EQ(limits->cartesian_collision_disabled_diagnostic,
+            decltype(limits->cartesian_collision_disabled_diagnostic)::value_type::failed);
+  ASSERT_TRUE(result.error().cause);
+  EXPECT_EQ(result.error().cause->code, kErrorCartesianIncomplete);
+  EXPECT_TRUE(HasReason(ErrorOf(*result.error().cause), ErrorReason::cartesian_tracking_stalled));
   EXPECT_FALSE(path);
   EXPECT_EQ(planner.plan_count, 2);
   EXPECT_EQ(execution.execute_count, 0);
@@ -3112,7 +1048,7 @@ TEST_F(ExecutionKernelTest, CartesianPreviewReportsDiagnosticFailureWithoutPath)
 TEST_F(ExecutionKernelTest, CartesianPreviewDoesNotPublishDiagnosticAfterDeadlineOrStop) {
   for (const bool cancelled : {false, true}) {
     PlanResultDTO failed;
-    failed.error = ErrorDTO{kErrorCartesianIncomplete, "line blocked", {{"reason", "cartesian_tracking_failed"}}};
+    failed.error = MakeError(kErrorCartesianIncomplete, ErrorReason::cartesian_tracking_stalled);
     PlanResultDTO fallback;
     fallback.trajectory = make_test_trajectory();
     planner.plan_count = 0;
@@ -3146,9 +1082,9 @@ TEST_F(ExecutionKernelTest, CartesianPreviewDoesNotPublishDiagnosticAfterDeadlin
 
 TEST_F(ExecutionKernelTest, CartesianDiagnosticTimeoutIsNotMarkedInfeasible) {
   PlanResultDTO failed;
-  failed.error = ErrorDTO{kErrorCartesianIncomplete, "line blocked", {{"reason", "cartesian_tracking_failed"}}};
+  failed.error = MakeError(kErrorCartesianIncomplete, ErrorReason::cartesian_tracking_stalled);
   PlanResultDTO fallback;
-  fallback.error = ErrorDTO{kErrorPlanningTimeout, "diagnostic timed out", {{"reason", "planning_timeout"}}};
+  fallback.error = MakeError(kErrorPlanningTimeout, ErrorReason::planning_timeout);
   planner.result_sequence = {failed, fallback};
   auto request = make_test_request("cartesian_diagnostic_timeout");
   CartesianPathDTO line;
@@ -3163,20 +1099,25 @@ TEST_F(ExecutionKernelTest, CartesianDiagnosticTimeoutIsNotMarkedInfeasible) {
       RobotStateDTO{{"j1", "j2"}, {0.0, 0.0}, {}}, 0U, {}, &path);
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, kErrorPlanningTimeout);
-  EXPECT_EQ(result.error().details.count("cartesian_collision_disabled_diagnostic"), 0U);
+  EXPECT_FALSE(cartesian_diagnostic_failed(result.error()));
   EXPECT_FALSE(path);
 }
 
 TEST_F(ExecutionKernelTest, CartesianDiagnosticSolverFailuresAreMarked) {
-  for (const auto& diagnostic : std::vector<ErrorDTO>{
-           {kErrorCartesianIncomplete, "solver failed", {{"reason", "cartesian_ik_failure"},
-                                                        {"planner_error", "Oink solve failed"}}},
-           {kErrorValidationLimitsViolation, "velocity limit", {{"reason", "cartesian_joint_limit_violation"},
-                                                                {"planner_error", "Joint velocity limit"}}},
-           {kErrorCartesianIncomplete, "singularity", {{"reason", "cartesian_tracking_stalled"},
-                                                        {"planner_error", "stalled near a singularity"}}}}) {
+  std::vector<ErrorDTO> diagnostics;
+  diagnostics.push_back(MakeError(kErrorCartesianIncomplete, ErrorReason::cartesian_ik_failure));
+  diagnostics.push_back(
+      MakeError(kErrorValidationLimitsViolation, ErrorReason::cartesian_joint_limit_violation));
+  {
+    // A singular stall: the planner names it in stall_cause.
+    link::ErrorDetailsCartesianPathT stalled;
+    stalled.stall_cause = decltype(stalled.stall_cause)::value_type::singularity;
+    diagnostics.push_back(MakeError(kErrorCartesianIncomplete,
+                                    ErrorReason::cartesian_tracking_stalled, std::move(stalled)));
+  }
+  for (const auto& diagnostic : diagnostics) {
     PlanResultDTO failed;
-    failed.error = ErrorDTO{kErrorCartesianIncomplete, "line blocked", {{"reason", "cartesian_tracking_failed"}}};
+    failed.error = MakeError(kErrorCartesianIncomplete, ErrorReason::cartesian_tracking_stalled);
     PlanResultDTO fallback;
     fallback.error = diagnostic;
     planner.result_sequence = {failed, fallback};
@@ -3191,14 +1132,14 @@ TEST_F(ExecutionKernelTest, CartesianDiagnosticSolverFailuresAreMarked) {
         RobotStateDTO{{"j1", "j2"}, {0.0, 0.0}, {}}, 0U, {}, &path);
     ASSERT_FALSE(result.ok());
     EXPECT_EQ(result.error().code, diagnostic.code);
-    EXPECT_EQ(result.error().details.at("cartesian_collision_disabled_diagnostic"), "failed");
+    EXPECT_TRUE(cartesian_diagnostic_failed(result.error()));
     EXPECT_FALSE(path);
   }
 }
 
 TEST_F(ExecutionKernelTest, CartesianPreviewWithoutDiagnosticOutputDoesNotReplan) {
   planner.next_result = {};
-  planner.next_result.error = ErrorDTO{kErrorCartesianIncomplete, "line blocked", {{"reason", "cartesian_tracking_failed"}}};
+  planner.next_result.error = MakeError(kErrorCartesianIncomplete, ErrorReason::cartesian_tracking_stalled);
   auto request = make_test_request("cartesian_no_diagnostic_output");
   CartesianPathDTO line;
   line.waypoints = {make_pose(0.1, 0.2, 0.3), make_pose(0.4, 0.5, 0.6)};
@@ -3217,7 +1158,7 @@ TEST_F(ExecutionKernelTest, CartesianPreviewWithoutDiagnosticOutputDoesNotReplan
 
 TEST_F(ExecutionKernelTest, MotionPreviewIkFallbackReportsOnlyObservedPose) {
   planner.next_result = {};
-  planner.next_result.error = ErrorDTO{kErrorIkFailed, "no collision-free IK", {{"reason", "native_ik_no_solution"}}};
+  planner.next_result.error = MakeError(kErrorIkFailed, ErrorReason::native_ik_no_solution);
   planner.next_ik_result = IkResultDTO{true, {ResourceId("joint.1"), ResourceId("joint.2")},
                                      {"j1", "j2"}, {0.4, 0.5}, std::nullopt};
   auto inventory = collision_world_publisher.current_scene_snapshot_lease_inventory();
@@ -3241,7 +1182,7 @@ TEST_F(ExecutionKernelTest, MotionPreviewIkFallbackReportsOnlyObservedPose) {
 
 TEST_F(ExecutionKernelTest, MotionPreviewIkFallbackPlansPathToExactSolvedPose) {
   PlanResultDTO failed;
-  failed.error = ErrorDTO{kErrorIkFailed, "no collision-free IK", {{"reason", "native_ik_no_solution"}}};
+  failed.error = MakeError(kErrorIkFailed, ErrorReason::native_ik_no_solution);
   PlanResultDTO fallback;
   fallback.trajectory = make_test_trajectory_from({0.0, 0.0}, {0.4, 0.5});
   planner.result_sequence = {failed, fallback};
@@ -3273,10 +1214,10 @@ TEST_F(ExecutionKernelTest, MotionPreviewIkPathFailureKeepsAlreadyCheckedPose) {
   for (int mode = 0; mode < 3; ++mode) {
     planner.plan_count = 0;
     PlanResultDTO failed;
-    failed.error = ErrorDTO{kErrorIkFailed, "no collision-free IK", {{"reason", "native_ik_no_solution"}}};
+    failed.error = MakeError(kErrorIkFailed, ErrorReason::native_ik_no_solution);
     PlanResultDTO fallback;
     if (mode == 0) {
-      fallback.error = ErrorDTO{kErrorPlanningFailed, "no diagnostic path", {}};
+      fallback.error = MakeError(kErrorPlanningFailed);
     } else {
       fallback.trajectory = make_test_trajectory_from({0.0, 0.0}, mode == 1
           ? std::vector<double>{0.4, 0.5} : std::vector<double>{0.4, 0.6});
@@ -3308,14 +1249,14 @@ TEST_F(ExecutionKernelTest, MotionPreviewIkPathFailureKeepsAlreadyCheckedPose) {
 
 TEST_F(ExecutionKernelTest, MotionPreviewDoesNotReplanWithoutQualifiedTarget) {
   planner.next_result = {};
-  planner.next_result.error = ErrorDTO{kErrorPlanningFailed, "failure before goal", {{"reason", "unqualified"}}};
+  planner.next_result.error = MakeError(kErrorPlanningFailed, ErrorReason::planning_failed);
   auto inventory = collision_world_publisher.current_scene_snapshot_lease_inventory();
   ASSERT_TRUE(inventory);
   std::optional<MotionPathPreview> path;
   const auto result = kernel.preview_motion(make_test_request("preview_unqualified"),
       std::move(*inventory), RobotStateDTO{{"j1", "j2"}, {0.0, 0.0}, {}}, 0U, {}, &path);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "unqualified");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::planning_failed));
   EXPECT_EQ(planner.plan_count, 1);
   EXPECT_FALSE(path);
   EXPECT_EQ(execution.execute_count, 0);
@@ -3323,7 +1264,7 @@ TEST_F(ExecutionKernelTest, MotionPreviewDoesNotReplanWithoutQualifiedTarget) {
 
 TEST_F(ExecutionKernelTest, MotionPreviewDiscardsFallbackAfterOriginalDeadline) {
   PlanResultDTO failed;
-  failed.error = ErrorDTO{kErrorPlanningFailed, "original", {{"reason", "no_path"}}};
+  failed.error = MakeError(kErrorPlanningFailed, ErrorReason::planning_failed);
   failed.target_qualified = true;
   PlanResultDTO fallback;
   fallback.trajectory = make_test_trajectory();
@@ -3346,7 +1287,7 @@ TEST_F(ExecutionKernelTest, MotionPreviewDiscardsFallbackAfterOriginalDeadline) 
   const auto result = kernel.preview_motion(request, std::move(*inventory),
       RobotStateDTO{{"j1", "j2"}, {0.0, 0.0}, {}}, 0U, {}, &path);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "no_path");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::planning_failed));
   EXPECT_FALSE(path);
   EXPECT_EQ(execution.execute_count, 0);
   EXPECT_EQ(cache.size(), 0U);
@@ -3356,15 +1297,11 @@ TEST_F(ExecutionKernelTest, MotionPreviewTimeoutRetainsUnderlyingFailureDiagnost
   for (const bool already_wrapped : {false, true}) {
     auto inventory = collision_world_publisher.current_scene_snapshot_lease_inventory();
     ASSERT_TRUE(inventory.has_value());
-    ErrorDTO underlying{kErrorValidationLimitsViolation, "Original validation failure",
-                        {{"reason", "original_limit_failure"},
-                         {"failure_stage", "cartesian_output_validation"},
-                         {"joint", "j2"}}};
-    if (already_wrapped) {
-      underlying.details["underlying_error_code"] = "deepest_code";
-      underlying.details["underlying_error_message"] = "Deepest failure";
-      underlying.details["underlying_error_reason"] = "deepest_reason";
-    }
+    link::ErrorDetailsTrajectoryLimitsT limits;
+    limits.joint = "j2";
+    ErrorDTO underlying = MakeError(kErrorValidationLimitsViolation,
+                                    ErrorReason::cartesian_joint_limit_violation, std::move(limits));
+    if (already_wrapped) SetCause(underlying, MakeError("deepest_code"));
     planner.next_result = PlanResultDTO{};
     planner.next_result.error = underlying;
     planner.on_plan = [this](int) { clock.advance(200'000'000); };
@@ -3377,18 +1314,20 @@ TEST_F(ExecutionKernelTest, MotionPreviewTimeoutRetainsUnderlyingFailureDiagnost
     ASSERT_FALSE(result.ok());
     const auto &error = result.error();
     EXPECT_EQ(error.code, kErrorPlanningTimeout);
-    EXPECT_EQ(error.message, "Motion preview planning timed out");
-    EXPECT_EQ(error.details.at("reason"), "motion_preview_planning_timeout");
-    EXPECT_EQ(error.details.at("failure_stage"), "cartesian_output_validation");
-    EXPECT_EQ(error.details.at("joint"), "j2");
-    EXPECT_EQ(error.details.at("underlying_error_code"),
-              already_wrapped ? "deepest_code" : underlying.code);
-    EXPECT_EQ(error.details.at("underlying_error_message"),
-              already_wrapped ? "Deepest failure" : underlying.message);
-    EXPECT_EQ(error.details.at("underlying_error_reason"),
-              already_wrapped ? "deepest_reason" : "original_limit_failure");
-    EXPECT_EQ(error.details.at("planning_elapsed_ns"), "200000000");
-    EXPECT_EQ(error.details.at("planning_budget_ns"), "100000000");
+    EXPECT_TRUE(HasReason(error, ErrorReason::motion_preview_planning_timeout));
+    // The planner's failure is the typed cause, one level deep.
+    ASSERT_TRUE(error.cause);
+    const auto cause = ErrorOf(*error.cause);
+    EXPECT_EQ(cause.code, kErrorValidationLimitsViolation);
+    EXPECT_TRUE(HasReason(cause, ErrorReason::cartesian_joint_limit_violation));
+    // OD-547 (3): the cause carries no details (the joint is the planner's).
+    // CHANGED-BY: error-text slice (OD-516/518): the message, the failure_stage
+    // detail and the flattened deepest underlying_error_* (a cause has no cause of
+    // its own, OD-511 (d)) are gone; the cause is the planner's error itself.
+    const auto* budget = DetailsOf<link::ErrorDetailsCartesianPathT>(error);
+    ASSERT_NE(budget, nullptr);
+    EXPECT_EQ(budget->planning_elapsed_ns, 200000000);
+    EXPECT_EQ(budget->planning_budget_ns, 100000000);
     EXPECT_EQ(execution.execute_count, 0);
     EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
   }
@@ -3460,7 +1399,7 @@ TEST_F(ExecutionKernelTest, MotionPreviewSuppressesDiagnosticWhenFinalFailureIsN
                                             RobotStateDTO{{"j1", "j2"}, {0.0, 0.0}, {}}, 0U, {}, &path);
   ASSERT_FALSE(result.ok());
   EXPECT_FALSE(path);
-  EXPECT_EQ(result.error().details.at("reason"), "fk_failed");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::retained_fk_binding_mismatch));
   EXPECT_EQ(execution.execute_count, 0);
 }
 
@@ -3508,7 +1447,7 @@ TEST_F(ExecutionKernelTest, MotionPreviewSortsPairDictionaryAndDeduplicatesConta
   std::optional<MotionPathPreview> path;
   const auto result = kernel.preview_motion(make_test_request("path_pair_order"), std::move(*inventory),
                                             RobotStateDTO{{"j1", "j2"}, {0.0, 0.0}, {}}, 0U, {}, &path);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   ASSERT_TRUE(path);
   ASSERT_EQ(path->pairs.size(), 2U);
   EXPECT_EQ(path->pairs[0].body_b, earlier.body_b);
@@ -3729,7 +1668,7 @@ TEST_F(ExecutionKernelTest, MotionPreviewCancellationDuringDiagnosticDoesNotExpo
                                             stop.get_token(), &path);
   ASSERT_FALSE(result.ok());
   EXPECT_FALSE(path);
-  EXPECT_EQ(result.error().details.at("reason"), "motion_preview_cancelled");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::motion_preview_cancelled));
   EXPECT_EQ(execution.execute_count, 0);
 }
 
@@ -3818,327 +1757,71 @@ TEST_F(ExecutionKernelTest, MotionPreviewTimeoutAfterSuccessDoesNotInventFailure
 
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, kErrorPlanningTimeout);
-  EXPECT_EQ(result.error().details.at("reason"), "motion_preview_planning_timeout");
-  EXPECT_EQ(result.error().details.at("planning_elapsed_ns"), "200000000");
-  EXPECT_EQ(result.error().details.at("planning_budget_ns"), "100000000");
-  EXPECT_EQ(result.error().details.count("failure_stage"), 0U);
-  EXPECT_EQ(result.error().details.count("underlying_error_code"), 0U);
-  EXPECT_EQ(result.error().details.count("underlying_error_message"), 0U);
-  EXPECT_EQ(result.error().details.count("underlying_error_reason"), 0U);
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::motion_preview_planning_timeout));
+  const auto* budget =
+      DetailsOf<link::ErrorDetailsCartesianPathT>(result.error());
+  ASSERT_NE(budget, nullptr);
+  EXPECT_EQ(budget->planning_elapsed_ns, 200000000);
+  EXPECT_EQ(budget->planning_budget_ns, 100000000);
+  // No planner failure: no cause.
+  EXPECT_FALSE(result.error().cause);
   EXPECT_EQ(execution.execute_count, 0);
 }
 
+// OD-506 (84) F2: the end of a preparation (prepared or failed) raises the
+// reconcile lane's wake by itself: the owner's lane, which has no period
+// (OD-499 (57) F11), reads it without any other event. Each wait starts from
+// the generation read before the observation that still said "preparing", so
+// an end after that read always ends the wait at once.
+void ExpectPreparationEndWakesTheLane(ExecutionKernel& kernel, const std::uint64_t id) {
+  for (;;) {
+    const auto seen = reconcile_wake().Generation();
+    const auto observed = kernel.ObservePreparedMotion(id);
+    ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
+    if (observed.value().state != ResolvedPreparedMotionExecutionStateDTO::kPreparing) return;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    reconcile_wake().WaitAfter(seen, deadline, {});
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+        << "the preparation's end did not wake the reconcile lane";
+  }
+}
+
+TEST_F(ExecutionKernelTest, PreparedMotionEndWakesTheReconcileLane) {
+  const auto prepared = kernel.PrepareMotion(prepared_motion_request(make_test_request("wake")));
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
+  ExpectPreparationEndWakesTheLane(kernel, prepared.value());
+  const auto observed = kernel.ObservePreparedMotion(prepared.value());
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
+  EXPECT_EQ(observed.value().state, ResolvedPreparedMotionExecutionStateDTO::kPrepared);
+  ASSERT_TRUE(kernel.CancelPreparedMotion(prepared.value()).ok());
+}
+
+TEST_F(ExecutionKernelTest, FailedPreparationEndWakesTheReconcileLane) {
+  PlanResultDTO plan_err;
+  plan_err.error = MakeError(ErrorCode::kExecutionRejected, ErrorReason::native_ik_no_solution);
+  planner.next_result = plan_err;
+  const auto prepared = kernel.PrepareMotion(prepared_motion_request(make_test_request("wake")));
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
+  ExpectPreparationEndWakesTheLane(kernel, prepared.value());
+  const auto observed = kernel.ObservePreparedMotion(prepared.value());
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
+  EXPECT_EQ(observed.value().state, ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed);
+}
+
 // --- Never-dispatched prepared failure fixtures ---
-// Sealed prepared-motion authority for the fixture request. Only identity
-// and the ordinary Stop plan are checked before planning; these failures stop
-// at planning, before any prepared product exists.
-
-[[nodiscard]] ResolvedStopBasePlanDTO prepared_motion_stop_base_plan() {
-  const auto path =
-      std::filesystem::path(MANYFORGE_CORE_TEST_GOLDEN_DIR) / "resolved_stop_base_plan.v1.json";
-  std::ifstream stream(path, std::ios::binary);
-  std::string bytes{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
-  if (bytes.ends_with('\n')) bytes.pop_back();
-  auto decoded = DecodeResolvedStopBasePlan(bytes);
-  if (!decoded.ok()) throw std::logic_error(decoded.error().message);
-  auto base = std::move(decoded.value());
-  base.retained_bundle_id = test_projection_revision().retained_bundle_id;
-  base.graph_revision = test_projection_revision().graph_revision;
-  auto& nominal = base.escalation_stages.front();
-  const ProviderContractRefDTO contract{
-      ProviderContractRoleId("stop.command"),
-      SchemaId(std::string(kMotionControlledStopContractSchemaId)),
-      SchemaRevision(std::string(kMotionControlledStopContractSchemaRevision))};
-  nominal.containment_command.provider_contract_ref = contract;
-  nominal.command_qualification.controlled_substitution_contract->provider_contract_ref = contract;
-  JsonValueDTO::Array limits;
-  for (const auto& resource : {std::string("joint.1"), std::string("joint.2")}) {
-    limits.emplace_back(JsonObjectDTO{
-        {"resource_id", JsonValueDTO{resource}},
-        {"max_deceleration", JsonValueDTO{JsonObjectDTO{
-                                 {"coordinate_kind", JsonValueDTO{std::string("angular_rad_s2")}},
-                                 {"value_rad_s2", JsonValueDTO{2.0}}}}},
-        {"settle_velocity_threshold",
-         JsonValueDTO{JsonObjectDTO{{"coordinate_kind", JsonValueDTO{std::string("angular_rad_s")}},
-                                    {"value_rad_s", JsonValueDTO{0.02}}}}}});
-  }
-  nominal.default_contract_parameters =
-      JsonObjectDTO{{"stop_mode", JsonValueDTO{std::string("soft_on_path")}},
-                    {"jerk_limits_enabled", JsonValueDTO{false}},
-                    {"deceleration_time_s", JsonValueDTO{1.0}},
-                    {"allow_natural_completion_on_short_path", JsonValueDTO{true}},
-                    {"per_resource_limits", JsonValueDTO{std::move(limits)}}};
-  auto current = MakeResolvedStopBasePlan(std::move(base));
-  if (!current.ok()) throw std::logic_error(current.error().message);
-  return std::move(current.value());
-}
-
-[[nodiscard]] RuntimeParticipantBinding prepared_motion_binding(
-    const ResolvedStopBasePlanDTO& base) {
-  const auto& target = base.escalation_stages.front().command_target;
-  std::vector<RuntimeCapabilityProviderPathDTO> supporting_providers{
-      RuntimeCapabilityProviderPathDTO{
-          CapabilityId("planning.motion.joint_goal"), CapabilityDefinitionRevision(kTestDigestC),
-          CapabilityProviderBindingId(kTestDigestD), CapabilityProviderBindingRevision(kTestDigestA),
-          ProviderInstanceId("planner.1"), ProviderManifestId(kTestDigestB),
-          ProviderManifestRevision(kTestDigestC), RuntimeUnitId("planner.runtime"),
-          RuntimeEpoch("planner.epoch")}};
-  std::vector<RuntimeUnitEpochBindingDTO> runtime_unit_epochs{
-      {RuntimeUnitId("planner.runtime"), RuntimeEpoch("planner.epoch")},
-      {base.source_runtime_unit_id, base.source_runtime_epoch},
-      {target.runtime_unit_id, target.runtime_unit_epoch}};
-  std::sort(
-      runtime_unit_epochs.begin(), runtime_unit_epochs.end(),
-      [](const auto& lhs, const auto& rhs) { return lhs.runtime_unit_id < rhs.runtime_unit_id; });
-  RuntimeParticipantBindingDTO value{
-      ProgramRevision(kTestDigestA),
-      ProgramBindingId(kTestDigestB),
-      base.retained_bundle_id,
-      base.graph_revision,
-      ControllableComponentId("robot1"),
-      ComponentTypeId("robot.type"),
-      ComponentTypeRevision("robot.type.revision"),
-      CommandTargetId("arm"),
-      CapabilityId("execution.trajectory.execute"),
-      CapabilityDefinitionRevision(kTestDigestC),
-      std::nullopt,
-      {ProgramModelRoleBindingDTO{ModelRoleId("body"), ModelInstanceId("robot.model"),
-                                  ModelRevision("model.revision")}},
-      {RuntimeModelGroupBindingDTO{ModelGroupRoleId("arm.group"),
-                                   ModelInstanceId("robot.model"),
-                                   "arm_group",
-                                   {"joint_1", "joint_2"}}},
-      {ProgramFrameBindingDTO{{ControllableComponentId("robot1"), FrameRoleId("base")}, ModelInstanceId("robot.model"),
-                                  ModelRevision("model.revision"), "robot_base"},
-       ProgramFrameBindingDTO{{ControllableComponentId("robot1"), FrameRoleId("tcp")}, ModelInstanceId("robot.model"),
-                                  ModelRevision("model.revision"), "robot_tcp"}},
-      {RuntimeResourceBindingDTO{ResourceRoleId("joint.1"), ResourceId("joint.1"),
-                                 std::string("joint_1"), "joint_1", CoordinateKind::kAngular},
-       RuntimeResourceBindingDTO{ResourceRoleId("joint.2"), ResourceId("joint.2"),
-                                 std::string("joint_2"), "joint_2", CoordinateKind::kAngular}},
-      {},
-      RuntimeControlPathDTO{base.control_domain_id,
-                            base.control_domain_revision,
-                            base.control_binding_id,
-                            base.control_binding_revision,
-                            ControlInterfaceContractId("control.interface"),
-                            ControlInterfaceRevision("control.interface.revision"),
-                            base.controller_topology_id,
-                            base.topology_revision,
-                            base.control_route_id,
-                            base.activation_set_id,
-                            base.active_control_configuration_id,
-                            base.active_control_configuration_generation,
-                            target.provider_instance_id,
-                            target.provider_manifest_id,
-                            target.provider_manifest_revision,
-                            target.runtime_unit_id,
-                            target.provider_runtime_epoch,
-                            StateAuthorityId("state.measured"),
-                            StateAuthorityClass::kMeasured,
-                            base.stop_evidence_policy_id,
-                            base.stop_evidence_policy_revision,
-                            ContainmentGranularity::kResource,
-                            std::nullopt},
-      std::nullopt,
-      std::move(supporting_providers),
-      std::move(runtime_unit_epochs),
-      {}};
-  auto verified = verify_runtime_participant_binding(std::move(value));
-  if (!verified.ok()) throw std::logic_error(verified.error().message);
-  return std::move(verified.value());
-}
-
-[[nodiscard]] ControllerLifecycleExpectedDomain prepared_motion_expected_domain(
-    const ResolvedStopBasePlanDTO& base, const RuntimeParticipantBinding& binding) {
-  const auto& path = *binding.value().control_path;
-  const std::vector<ControllerInterfaceInstanceDTO> interfaces{{ResourceId("joint.1"), "position"},
-                                                               {ResourceId("joint.2"), "position"}};
-  const ControllerRoleId controller("hardware");
-  ControllerLifecycleExpectedDomainDTO value{
-      base.control_domain_id,
-      base.control_domain_revision,
-      base.controller_topology_id,
-      base.topology_revision,
-      ProductId("product.control.arm"),
-      ProductContractId("manyforge.control-domain-control.v2"),
-      ProductContractRevision(kTestDigestD),
-      ContentDigest(kTestDigestA),
-      ContentDigest(kTestDigestB),
-      base.source_runtime_unit_id,
-      base.source_runtime_epoch,
-      {base.controller_topology_id,
-       base.topology_revision,
-       {{controller,
-         {{path.control_interface_contract_id,
-           path.control_interface_revision,
-           {ControllerClaimDirection::kCommand, ControllerClaimDirection::kState}}},
-         {},
-         {}}},
-       {},
-       {{base.activation_set_id, {controller}, {}}},
-       {{base.control_route_id,
-         path.control_interface_contract_id,
-         path.control_interface_revision,
-         {controller},
-         {base.activation_set_id}}}},
-      {base.control_domain_id,
-       base.control_domain_revision,
-       base.controller_topology_id,
-       base.topology_revision,
-       base.activation_set_id,
-       {{path.control_binding_id, path.control_binding_revision, path.control_route_id}}},
-      {{path.control_binding_id, path.control_binding_revision, path.control_interface_contract_id,
-        path.control_interface_revision, interfaces, interfaces}},
-      {{controller,
-        ControllerImplementationId("implementation.hardware"),
-        ControllerImplementationRevision(kTestDigestC),
-        "controller_interface.ControllerInterface",
-        ContentDigest(kTestDigestD),
-        interfaces,
-        interfaces,
-        {},
-        {}}},
-      {{path.control_binding_id, path.control_binding_revision, path.control_route_id,
-        EndpointRoleId("endpoint.command"), "controller.command", true, false}}};
-  auto verified = verify_controller_lifecycle_expected_domain(std::move(value));
-  if (!verified.ok()) throw std::logic_error(verified.error().message);
-  return std::move(verified.value());
-}
-
-[[nodiscard]] ResolvedPreparedMotionExecutionRequestDTO prepared_motion_request(
-    ExecuteRequestDTO request) {
-  const auto base = prepared_motion_stop_base_plan();
-  auto binding = prepared_motion_binding(base);
-  const auto domain = prepared_motion_expected_domain(base, binding);
-  auto readiness = verify_runtime_participant_stop_readiness(
-      {binding.value().controllable_component_id, ComponentLifecycleGeneration(1U),
-       domain.value(), base},
-      binding, domain);
-  if (!readiness.ok()) throw std::logic_error(readiness.error().message);
-  const auto& sealed = binding.value();
-  auto& resolved = request.binding;
-  resolved.operation_id = OperationNumber(1001U);
-  resolved.participant_id = OperationParticipantId{OperationNumber(957U), 1U};
-  if (!resolved.program_run_id) resolved.program_run_id = ProgramRunNumber(117U);
-  resolved.program_revision = sealed.program_revision;
-  resolved.program_binding_id = sealed.program_binding_id;
-  resolved.controllable_component_id = sealed.controllable_component_id;
-  resolved.command_target_id = sealed.command_target_id;
-  resolved.capability_id = sealed.capability_id;
-  // The motion product joins the resolved request to the sealed binding: bind
-  // the same component, planner, control path, runtime units and resources.
-  resolved.component_type_id = sealed.component_type_id;
-  resolved.component_type_revision = sealed.component_type_revision;
-  resolved.capability_definition_revision = sealed.capability_definition_revision;
-  const auto& planner_path = sealed.supporting_capability_provider_paths.front();
-  resolved.planner_capability_binding =
-      PlannerCapabilityBindingDTO{planner_path.capability_id,
-                                  planner_path.capability_definition_revision,
-                                  planner_path.capability_provider_binding_id,
-                                  planner_path.capability_provider_binding_revision,
-                                  planner_path.provider_instance_id,
-                                  planner_path.provider_manifest_id,
-                                  planner_path.provider_manifest_revision,
-                                  planner_path.provider_runtime_unit_id,
-                                  planner_path.provider_runtime_epoch};
-  const auto& path = *sealed.control_path;
-  resolved.control_domain_id = path.control_domain_id;
-  resolved.control_domain_revision = path.control_domain_revision;
-  resolved.control_binding_id = path.control_binding_id;
-  resolved.control_binding_revision = path.control_binding_revision;
-  resolved.control_interface_contract_id = path.control_interface_contract_id;
-  resolved.control_interface_revision = path.control_interface_revision;
-  resolved.controller_topology_id = path.controller_topology_id;
-  resolved.topology_revision = path.topology_revision;
-  resolved.control_route_id = path.control_route_id;
-  resolved.activation_set_id = path.activation_set_id;
-  resolved.active_control_configuration_id = path.active_control_configuration_id;
-  resolved.active_control_configuration_generation = path.active_control_configuration_generation;
-  resolved.provider_instance_id = path.provider_instance_id;
-  resolved.provider_manifest_id = path.provider_manifest_id;
-  resolved.provider_manifest_revision = path.provider_manifest_revision;
-  resolved.provider_runtime_epoch = path.provider_runtime_epoch;
-  resolved.runtime_unit_bindings.clear();
-  for (const auto& unit : sealed.runtime_unit_epochs) {
-    resolved.runtime_unit_bindings.push_back({unit.runtime_unit_id, unit.runtime_epoch});
-  }
-  resolved.resources.clear();
-  for (const auto& resource : sealed.resources) resolved.resources.push_back(resource.resource_id);
-  constexpr double kDeploymentMaximumTcpLinearSpeedMps = 1.0;
-  request.speed_profile.max_tcp_linear_speed_mps = kDeploymentMaximumTcpLinearSpeedMps;
-  const OperationRevision revision(1U);
-  const std::vector<HardStopResourceLimitDTO> limits{
-      {ResourceId("joint.1"), AngularVelocityDTO{0.02}},
-      {ResourceId("joint.2"), AngularVelocityDTO{0.02}}};
-  auto stop = MakePreparedParticipantStopPlan(
-      readiness.value().value().resolved_stop_base_plan,
-      PreparedParticipantStopPlanContextDTO{
-          resolved.operation_id, revision, resolved.participant_id,
-          sealed.program_revision, sealed.program_binding_id, resolved.program_run_id,
-          std::nullopt, ParticipantStopProfilePurposeDTO::kOrdinary, std::nullopt,
-          MotionInterruptNodeCategory::kGeneric},
-      sealed.resources, limits);
-  if (!stop.ok()) throw std::logic_error(stop.error().details.at("reason"));
-  return ResolvedPreparedMotionExecutionRequestDTO{
-      std::move(request),
-      revision,
-      std::move(binding),
-      std::move(readiness.value()),
-      std::nullopt,
-      kDeploymentMaximumTcpLinearSpeedMps,
-      limits,
-      MotionInterruptNodeCategory::kGeneric,
-      std::make_shared<const PreparedParticipantStopPlanDTO>(std::move(stop.value())),
-      nullptr};
-}
-
-Result<std::uint64_t> dispatch_when_prepared(ExecutionKernel& kernel, std::uint64_t execution_id) {
-  // Dispatch the exact ready contract once preparation settles. A failed or
-  // cancelled preparation is observed by the caller through the kernel.
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (std::chrono::steady_clock::now() < deadline) {
-    const auto observed = kernel.ObservePreparedMotion(execution_id);
-    if (!observed.ok()) break;
-    const auto state = observed.value().state;
-    if (state == ResolvedPreparedMotionExecutionStateDTO::kPrepared) {
-      const auto dispatched = kernel.DispatchPreparedMotion(
-          execution_id, observed.value().participant->prepared_contract_digest);
-      if (!dispatched.ok()) return Result<std::uint64_t>::Err(dispatched.error());
-      break;
-    }
-    if (state != ResolvedPreparedMotionExecutionStateDTO::kPreparing) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  return Result<std::uint64_t>::Ok(execution_id);
-}
-
-Result<std::uint64_t> prepare_and_dispatch(ExecutionKernel& kernel,
-                                           ResolvedPreparedMotionExecutionRequestDTO request) {
-  auto prepared = kernel.PrepareMotion(std::move(request));
-  if (!prepared.ok()) return prepared;
-  return dispatch_when_prepared(kernel, prepared.value());
-}
-
-Result<std::uint64_t> prepare_and_dispatch(ExecutionKernel& kernel, ExecuteRequestDTO request) {
-  return prepare_and_dispatch(kernel, prepared_motion_request(std::move(request)));
-}
-
 TEST_F(ExecutionKernelTest, NeverDispatchedPreparedFailureIsRetryableWithoutBackendReset) {
   // Live incident 2026-10-02: a Program motion whose IK had no solution
   // failed while preparing, before any dispatch. It never commanded the
   // robot, so the owner offers Retry instead of an unknown fault needing Reset.
   PlanResultDTO plan_err;
-  plan_err.error = ErrorDTO{std::string(to_string(ErrorCode::kExecutionRejected)),
-                            "RoboPlan could not resolve the pose goal",
-                            {{"reason", "native_ik_no_solution"}}};
+  plan_err.error = MakeError(ErrorCode::kExecutionRejected, ErrorReason::native_ik_no_solution);
   planner.next_result = plan_err;
   const auto prepared = kernel.PrepareMotion(prepared_motion_request(make_test_request("ik")));
-  ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
   ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
   ASSERT_EQ(ended_as(kernel), "failed");
   const auto observed = kernel.ObservePreparedMotion(prepared.value());
-  ASSERT_TRUE(observed.ok()) << observed.error().message;
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
   EXPECT_EQ(observed.value().state, ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed);
   EXPECT_FALSE(observed.value().last_dispatched_participant);
   scheduler.advance_to(clock.now());
@@ -4153,7 +1836,7 @@ TEST_F(ExecutionKernelTest, NeverDispatchedPreparedFailureIsRetryableWithoutBack
   const auto reset_count_before = execution.reset_count;
   const auto retried =
       apply_recovery_action_after_projection(kernel, RecoveryAction::kRetryAfterSceneRepair);
-  ASSERT_TRUE(retried.accepted) << (retried.error ? retried.error->message : std::string{});
+  ASSERT_TRUE(retried.accepted) << (retried.error ? ErrorJson(*retried.error) : std::string());
   EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
   EXPECT_EQ(execution.reset_count, reset_count_before);
   EXPECT_EQ(execution.execute_count, 0);
@@ -4217,9 +1900,7 @@ class HeldTerminalCleanup final {
 
 void fail_preparation_retryably(MockPlanner& planner) {
   PlanResultDTO plan_err;
-  plan_err.error = ErrorDTO{std::string(to_string(ErrorCode::kExecutionRejected)),
-                            "RoboPlan could not resolve the pose goal",
-                            {{"reason", "native_ik_no_solution"}}};
+  plan_err.error = MakeError(ErrorCode::kExecutionRejected, ErrorReason::native_ik_no_solution);
   planner.next_result = plan_err;
 }
 
@@ -4230,7 +1911,7 @@ TEST_F(ExecutionKernelTest, FailedExecutionWaitsForTerminalCleanupThenIsRetryRea
   fail_preparation_retryably(planner);
   HeldTerminalCleanup cleanup(kernel);
   const auto prepared = kernel.PrepareMotion(prepared_motion_request(make_test_request("ik")));
-  ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
   ASSERT_TRUE(cleanup.WaitHeld());
   scheduler.advance_to(clock.now());
 
@@ -4252,6 +1933,64 @@ TEST_F(ExecutionKernelTest, FailedExecutionWaitsForTerminalCleanupThenIsRetryRea
   EXPECT_EQ(decided.reason_code, reason_codes::kRecoveryFailedValidationRetryable);
   EXPECT_TRUE(decided.retry_admissible);
   EXPECT_TRUE(decided.eligible_close);
+}
+
+TEST_F(ExecutionKernelTest, ResetRetainsRetryableValidationBeforeReleasingThePreparedSession) {
+  fail_preparation_retryably(planner);
+  const auto prepared = kernel.PrepareMotion(prepared_motion_request(make_test_request("ik")));
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
+  ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
+  scheduler.advance_to(clock.now());
+  const auto decision = kernel.get_recovery_assessment();
+  ASSERT_EQ(decision.status, RecoveryAssessmentStatus::kRetryReady);
+  ASSERT_EQ(decision.recovery_class, RecoveryClass::kFailedValidation);
+  const auto reset = kernel.reset_after_certified_containment(prepared.value());
+  ASSERT_TRUE(reset.accepted) << ErrorJson(*reset.error);
+  ASSERT_NE(reset.retirement_recovery, nullptr);
+  const auto& retired = *reset.retirement_recovery;
+  EXPECT_EQ(retired.execution_id, prepared.value());
+  EXPECT_EQ(retired.execution_state, ExecutionState::kFailed);
+  EXPECT_EQ(retired.recovery_class, RecoveryClass::kFailedValidation);
+  EXPECT_EQ(retired.status, RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_TRUE(retired.retry_admissible);
+  EXPECT_EQ(retired.retry_eligibility, decision.retry_eligibility);
+  EXPECT_EQ(retired.allowed_actions, decision.allowed_actions);
+  EXPECT_EQ(retired.reason_code, decision.reason_code);
+}
+
+TEST_F(ExecutionKernelTest, ResetAfterAddressedStopRetainsRetryableValidationFailure) {
+  context.next_validation =
+      ValidationResultDTO{false, MakeError(kErrorValidationCollision)};
+  HeldTerminalCleanup cleanup(kernel);
+  const auto prepared = kernel.PrepareMotion(prepared_motion_request(make_test_request("validation.stop")));
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
+  ASSERT_TRUE(cleanup.WaitHeld());
+  const auto failure = kernel.get_status().fact;
+  ASSERT_TRUE(failure);
+  ASSERT_EQ(failure->kind, ParticipantExecutionFactKind::kLocalFailure);
+  ASSERT_EQ(failure->effect, ParticipantEffectKnowledge::kNoEffect);
+
+  // The addressed Stop fences the failed motion before dispatch while
+  // its worker is still ending. The immutable validation failure survives
+  // the gate's transition to cancelled, so its typed cause decides retry.
+  const auto fenced = fence_addressed_stop(kernel, prepared.value());
+  ASSERT_EQ(fenced.disposition, AddressedParticipantStopFenceDisposition::kEffectPreventedBeforeDispatch);
+  cleanup.Release();
+  ASSERT_TRUE(cleanup.WaitWorkerExited());
+  scheduler.advance_to(clock.now());
+  ASSERT_EQ(kernel.get_status().fact, failure);
+  const auto reset = kernel.reset_after_certified_containment(prepared.value());
+  ASSERT_TRUE(reset.accepted) << ErrorJson(*reset.error);
+  ASSERT_NE(reset.retirement_recovery, nullptr);
+  const auto& retired = *reset.retirement_recovery;
+  EXPECT_EQ(retired.execution_id, prepared.value());
+  EXPECT_EQ(retired.execution_state, ExecutionState::kFailed);
+  EXPECT_EQ(retired.recovery_class, RecoveryClass::kFailedValidation);
+  EXPECT_EQ(retired.status, RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_EQ(retired.reason_code, reason_codes::kRecoveryFailedValidationRetryable);
+  EXPECT_TRUE(retired.retry_admissible);
+  EXPECT_EQ(execution.execute_count, 0);
+  EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
 }
 
 // OD-257: the cleanup's completion while a refresh runs (captured before the
@@ -4279,7 +2018,7 @@ TEST_F(ExecutionKernelTest, TerminalCleanupCompletionDuringRunningRefreshIsRepub
     ~Unsubscribe() { kernel.unsubscribe_events(handle); }
   } unsubscribe{kernel, inside_refresh};
   const auto prepared = kernel.PrepareMotion(prepared_motion_request(make_test_request("ik")));
-  ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
   ASSERT_TRUE(cleanup.WaitHeld());
   armed.store(true);
 
@@ -4301,10 +2040,10 @@ TEST_F(ExecutionKernelTest, AutomaticPlanningRetryUsesExactPreparedFailureCause)
         kErrorValidationCollision, kErrorExecutionRejected}) {
     SCOPED_TRACE(code);
     PlanResultDTO failed_plan;
-    failed_plan.error = ErrorDTO{code, "failed before dispatch", {{"reason", "validation_failed"}}};
+    failed_plan.error = MakeError(code, ErrorReason::validation_failed);
     planner.next_result = failed_plan;
     const auto prepared = kernel.PrepareMotion(prepared_motion_request(make_test_request(code)));
-    ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+    ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
     ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
     const auto observed = kernel.ObservePreparedMotion(prepared.value());
     ASSERT_TRUE(observed.ok());
@@ -4328,16 +2067,18 @@ TEST_F(ExecutionKernelTest, AutomaticPlanningRetryUsesExactPreparedFailureCause)
 }
 
 TEST_F(ExecutionKernelTest, AutomaticValidationRetryRejectsInconclusiveOrNonCollisionFailure) {
-  for (const auto* reason : {"collision_validation_cancelled", "collision_validation_wall_timeout",
-                             "stale_observed_robot_state", "contact_rule_violation"}) {
-    SCOPED_TRACE(reason);
+  for (const auto reason :
+       {ErrorReason::collision_validation_cancelled, ErrorReason::collision_validation_wall_timeout,
+        ErrorReason::stale_observed_robot_state, ErrorReason::contact_penetration_exceeded}) {
+    const std::string reason_name = link::EnumNameErrorReason(reason);
+    SCOPED_TRACE(reason_name);
     // Even a backend validator using validation_collision and convincing
     // diagnostics cannot manufacture the authoritative collision decision.
-    context.next_validation = ValidationResultDTO{
-        false,
-        ErrorDTO{kErrorValidationCollision, "validation is inconclusive", {{"reason", reason}}}};
-    const auto prepared = kernel.PrepareMotion(prepared_motion_request(make_test_request(reason)));
-    ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+    context.next_validation =
+        ValidationResultDTO{false, MakeError(kErrorValidationCollision, reason)};
+    const auto prepared =
+        kernel.PrepareMotion(prepared_motion_request(make_test_request(reason_name)));
+    ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
     ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
     ASSERT_EQ(ended_as(kernel), "failed");
     scheduler.advance_to(clock.now());
@@ -4366,7 +2107,7 @@ TEST_F(ExecutionKernelTest, AutomaticValidationRetryRequiresAuthoritativeBlockin
   collision_engine->default_result = make_authoritative_collision_result();
   const auto prepared =
       kernel.PrepareMotion(prepared_motion_request(make_test_request("automatic_collision")));
-  ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
   ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
   ASSERT_EQ(ended_as(kernel), "failed");
   scheduler.advance_to(clock.now());
@@ -4396,7 +2137,7 @@ TEST_F(ExecutionKernelTest, AutomaticValidationRetryRejectsAuthoritativeInconclu
   collision_engine->default_result = inconclusive;
   const auto prepared =
       kernel.PrepareMotion(prepared_motion_request(make_test_request("automatic_inconclusive")));
-  ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
   ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
   ASSERT_EQ(ended_as(kernel), "failed");
   scheduler.advance_to(clock.now());
@@ -4424,7 +2165,7 @@ TEST_F(ExecutionKernelTest, AutomaticValidationRetryRejectsGenericEngineFailureW
   collision_engine->default_result = failed_query;
   const auto prepared =
       kernel.PrepareMotion(prepared_motion_request(make_test_request("automatic_generic_failure")));
-  ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
   ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
   ASSERT_EQ(ended_as(kernel), "failed");
   scheduler.advance_to(clock.now());
@@ -4445,7 +2186,7 @@ TEST_F(ExecutionKernelTest, CertifiedResetRetiresFailedPreDispatchValidationToId
   collision_engine->default_result = make_authoritative_collision_result();
   const auto prepared =
       kernel.PrepareMotion(prepared_motion_request(make_test_request("od370_validation_failed")));
-  ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
   ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
   ASSERT_EQ(ended_as(kernel), "failed");
 
@@ -4458,14 +2199,14 @@ TEST_F(ExecutionKernelTest, CertifiedResetRetiresFailedPreDispatchValidationToId
   const auto refused = kernel.replace_collision_resources_under_apply_fence(
       apply_fence_id, apply_scope, admission_gate, make_owned_collision_pipeline_resources());
   ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().details.at("reason"), "collision_resource_kernel_not_idle");
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::collision_resource_kernel_not_idle));
   // Apply asks the same refusal before any effect (OD-370 (B)).
   const auto asked = kernel.collision_resource_replacement_refusal();
   ASSERT_TRUE(asked.has_value());
-  EXPECT_EQ(asked->details.at("reason"), "collision_resource_kernel_not_idle");
+  EXPECT_TRUE(HasReason(*asked, ErrorReason::collision_resource_kernel_not_idle));
 
   const auto reset = kernel.reset_after_certified_containment(prepared.value());
-  ASSERT_TRUE(reset.accepted) << (reset.error ? reset.error->message : std::string());
+  ASSERT_TRUE(reset.accepted) << (reset.error ? ErrorJson(*reset.error) : std::string());
   EXPECT_EQ(ended_as(kernel), "working:Idle");
   EXPECT_EQ(execution.execute_count, 0);
   EXPECT_EQ(execution.stop_count, 0);
@@ -4473,7 +2214,60 @@ TEST_F(ExecutionKernelTest, CertifiedResetRetiresFailedPreDispatchValidationToId
 
   const auto installed = kernel.replace_collision_resources_under_apply_fence(
       apply_fence_id, apply_scope, admission_gate, make_owned_collision_pipeline_resources());
-  ASSERT_TRUE(installed.ok()) << installed.error().message;
+  ASSERT_TRUE(installed.ok()) << ErrorJson(installed.error());
+}
+
+TEST_F(ExecutionKernelTest, PreparedObservationReleasesSessionBeforeBackendCursorRead) {
+  execution.execution_generation = 37U;
+  const auto dispatched = execute_sync(make_test_request("observe_dispatch"));
+  ASSERT_TRUE(dispatched.ok()) << ErrorJson(dispatched.error());
+  const auto id = dispatched.value();
+  std::promise<void> entered;
+  std::promise<void> release;
+  auto released = release.get_future();
+  execution.read_stopped_cursor = [&](std::uint64_t generation) {
+    EXPECT_EQ(generation, 37U);
+    entered.set_value();
+    released.wait();
+    return std::optional<double>{0.5};
+  };
+  auto observing = std::async(std::launch::async, [&] { return kernel.ObservePreparedMotion(id); });
+  if (entered.get_future().wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+    release.set_value();
+    FAIL() << "the dispatched generation was not queried";
+  }
+  // The completed motion cannot be a replacement source. The session check
+  // must return that refusal while the independent cursor read is paused.
+  auto capture = std::async(std::launch::async,
+                            [&] { return kernel.CaptureMotionReplacementSource(id); });
+  const auto status = capture.wait_for(std::chrono::seconds(5));
+  release.set_value();
+  EXPECT_EQ(status, std::future_status::ready);
+  const auto refused = capture.get();
+  ASSERT_FALSE(refused.ok());
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::motion_replacement_source_stale));
+  const auto observed = observing.get();
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
+  EXPECT_EQ(observed.value().execution_id, id);
+  EXPECT_EQ(observed.value().stopped_trajectory_time_s, 0.5);
+  EXPECT_EQ(observed.value().last_dispatched_participant, observed.value().participant);
+}
+
+TEST_F(ExecutionKernelTest, PreparedObservationTreatsACursorOffTheDispatchedPathAsUnknown) {
+  execution.execution_generation = 41U;
+  const auto dispatched = execute_sync(make_test_request("invalid_dispatch_cursor"));
+  ASSERT_TRUE(dispatched.ok()) << ErrorJson(dispatched.error());
+  // Fixture trajectory ends at 1 s.
+  for (const double cursor : {2.0, -0.1, std::numeric_limits<double>::quiet_NaN()}) {
+    execution.read_stopped_cursor = [cursor](std::uint64_t generation) {
+      EXPECT_EQ(generation, 41U);
+      return std::optional<double>{cursor};
+    };
+    const auto observed = kernel.ObservePreparedMotion(dispatched.value());
+    ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
+    EXPECT_TRUE(observed.value().last_dispatched_participant);
+    EXPECT_FALSE(observed.value().stopped_trajectory_time_s);
+  }
 }
 
 TEST_F(ExecutionKernelTest, AutomaticRetryRejectsPlanningCodeAfterDispatch) {
@@ -4484,7 +2278,7 @@ TEST_F(ExecutionKernelTest, AutomaticRetryRejectsPlanningCodeAfterDispatch) {
   });
   execution.next_terminal_state = ExecutionState::kFailed;
   execution.execution_generation = 1U;
-  execution.snapshot.error = ErrorDTO{kErrorPlanningFailed, "dispatched command failed", {}};
+  execution.snapshot.error = MakeError(kErrorPlanningFailed);
   const auto dispatched = execute_sync(make_test_request("automatic_dispatched_planning_code"));
   ASSERT_TRUE(dispatched.ok());
   const auto observed = kernel.ObservePreparedMotion(dispatched.value());
@@ -4524,11 +2318,11 @@ TEST_F(ExecutionKernelTest, FailureEventCarriesRetryProofBeforeWorkerAndAssessme
     state_at_failure.reset();
     assessment_at_failure.reset();
     PlanResultDTO failed_plan;
-    failed_plan.error = ErrorDTO{code, "no path found", {}};
+    failed_plan.error = MakeError(code);
     planner.next_result = failed_plan;
     const auto prepared =
         kernel.PrepareMotion(prepared_motion_request(make_test_request("failure_event_proof")));
-    ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+    ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
     ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
     ASSERT_TRUE(failure_event.has_value());
     ASSERT_TRUE(failure_event->retry_eligibility.has_value());
@@ -4557,13 +2351,11 @@ TEST_F(ExecutionKernelTest, NeverDispatchedPreparedFailureRetryDeadlineFollowsMe
   // and a stale source lets the deadline elapse (a press then refuses at
   // recovery admission; the Program offer itself carries no expiry).
   PlanResultDTO plan_err;
-  plan_err.error = ErrorDTO{std::string(to_string(ErrorCode::kExecutionRejected)),
-                            "RoboPlan could not resolve the pose goal",
-                            {{"reason", "native_ik_no_solution"}}};
+  plan_err.error = MakeError(ErrorCode::kExecutionRejected, ErrorReason::native_ik_no_solution);
   planner.next_result = plan_err;
   const auto prepared =
       kernel.PrepareMotion(prepared_motion_request(make_test_request("ik_fresh")));
-  ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
   ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
   ASSERT_EQ(ended_as(kernel), "failed");
 
@@ -4635,7 +2427,7 @@ TEST_F(ExecutionKernelTest, RecoveryObservationPollAllowsReentrantLifecycleAdmis
           owner.set_collision_resources(collision_world_publisher_owner, collision_runtime_engine,
                                         {collision_engine});
           PlanResultDTO failed;
-          failed.error = ErrorDTO{kErrorIkFailed, "no path", {}};
+          failed.error = MakeError(kErrorIkFailed);
           planner.next_result = failed;
           const auto prepared = owner.PrepareMotion(
               prepared_motion_request(make_test_request("reentrant_recovery_poll")));
@@ -4666,7 +2458,7 @@ TEST_F(ExecutionKernelTest, RecoveryObservationPollAllowsReentrantLifecycleAdmis
             const auto nested = owner.PrepareColdMotionAfterStop(
                 std::numeric_limits<std::uint64_t>::max(), incumbent);
             ASSERT_FALSE(nested.ok());
-            EXPECT_EQ(nested.error().details.at("reason"), "spring_return_candidate_stale");
+            EXPECT_TRUE(HasReason(nested.error(), ErrorReason::spring_return_candidate_stale));
             ++reentered;
           });
           struct UnsubscribeOnExit {
@@ -4724,7 +2516,7 @@ TEST_F(ExecutionKernelTest, DispatchedNonValidationFailureStaysResetRequired) {
   // Without exact never-dispatched preparation evidence a non-validation
   // failure keeps the conservative classification.
   execution.next_terminal_state = ExecutionState::kFailed;
-  execution.snapshot.error = ErrorDTO{kErrorExecutionRejected, "Controller aborted", {}};
+  execution.snapshot.error = MakeError(kErrorExecutionRejected);
   execute_sync(make_test_request("failed_dispatched_assessment"));
   ASSERT_EQ(ended_as(kernel), "failed");
   scheduler.advance_to(clock.now());
@@ -4741,7 +2533,7 @@ TEST_F(ExecutionKernelTest, MotionPreviewAfterDispatchedFailureStillRequiresIdle
   // Only an exact prepared session that failed before dispatch relaxes the
   // idle requirement. A dispatched failed execution has no such evidence.
   execution.next_terminal_state = ExecutionState::kFailed;
-  execution.snapshot.error = ErrorDTO{kErrorExecutionRejected, "Controller aborted", {}};
+  execution.snapshot.error = MakeError(kErrorExecutionRejected);
   execute_sync(make_test_request("failed_dispatched"));
   ASSERT_EQ(ended_as(kernel), "failed");
   auto inventory = collision_world_publisher.current_scene_snapshot_lease_inventory();
@@ -4752,7 +2544,7 @@ TEST_F(ExecutionKernelTest, MotionPreviewAfterDispatchedFailureStillRequiresIdle
                                       std::move(*inventory), explicit_start, 0U);
 
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "motion_preview_participant_not_idle");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::motion_preview_participant_not_idle));
   EXPECT_EQ(ended_as(kernel), "failed");
 }
 
@@ -4764,7 +2556,7 @@ TEST_F(ExecutionKernelTest, Execute_RejectsNonPositiveExecutionTimeout) {
 
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, kErrorInvalidRequest);
-  EXPECT_EQ(result.error().details.at("reason_code"), "invalid_execution_timeout");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::invalid_execution_timeout));
   EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
   EXPECT_EQ(execution.execute_count, 0);
 }
@@ -4778,10 +2570,8 @@ TEST_F(ExecutionKernelTest, Execute_HappyPath_ReturnsExecutionId) {
 
 TEST_F(ExecutionKernelTest, Execute_BackendRejectedDispatchPreservesExactBackendCause) {
   execution.next_terminal_state = ExecutionState::kFailed;
-  execution.snapshot.error = ErrorDTO{kErrorExecutionRejected,
-                                      "Execution progress authority could not be armed",
-                                      {{"reason", "execution_progress_publication_rejected"},
-                                       {"publication_reason", "execution_generation_retired"}}};
+  execution.snapshot.error =
+      MakeError(kErrorExecutionRejected, ErrorReason::execution_progress_generation_unavailable);
 
   auto result = execute_sync(make_test_request("backend_dispatch_rejected"));
 
@@ -4790,10 +2580,11 @@ TEST_F(ExecutionKernelTest, Execute_BackendRejectedDispatchPreservesExactBackend
   const auto snapshot = kernel.get_execution_snapshot();
   ASSERT_TRUE(snapshot.error.has_value());
   EXPECT_EQ(snapshot.error->code, kErrorExecutionRejected);
-  EXPECT_EQ(snapshot.error->details.at("reason"), "execution_progress_publication_rejected");
-  EXPECT_EQ(snapshot.error->details.at("publication_reason"), "execution_generation_retired");
-  EXPECT_EQ(snapshot.error->details.at("dispatch_boundary"), "execution_backend_handle");
-  EXPECT_EQ(snapshot.error->details.at("execution_generation"), "0");
+  EXPECT_TRUE(HasReason(*snapshot.error, ErrorReason::execution_progress_generation_unavailable));
+  // The backend's error is kept exactly.
+  EXPECT_EQ(*snapshot.error, *execution.snapshot.error) << ErrorJson(*snapshot.error);
+  // CHANGED-BY: error-text slice (OD-516/518): the kernel no longer adds the
+  // dispatch_boundary / execution_generation detail keys to the backend's error.
 }
 
 TEST_F(ExecutionKernelTest, Execute_FromTerminalWorkerCallbackRejectedWithoutReplacingWorker) {
@@ -4815,7 +2606,7 @@ TEST_F(ExecutionKernelTest, Execute_FromTerminalWorkerCallbackRejectedWithoutRep
   auto error = nested_result_future.get();
   ASSERT_TRUE(error.has_value());
   EXPECT_EQ(error->code, kErrorExecutionRejected);
-  EXPECT_EQ(error->details.at("reason_code"), "worker_retirement_self_thread");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::worker_retirement_self_thread));
   EXPECT_EQ(execution.execute_count, 1);
 }
 
@@ -4918,7 +2709,7 @@ TEST_F(ExecutionKernelTest, Execute_AbsolutePoseInGoalFrame_ResolvesFromAdmissio
   context.next_reference_pose = Result<Pose3DTO>::Ok(frame_in_base);
 
   auto result = execute_sync(req);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   ASSERT_TRUE(std::holds_alternative<PoseGoalDTO>(planner.last_request.motion));
   const auto& pose_goal = std::get<PoseGoalDTO>(planner.last_request.motion);
   EXPECT_DOUBLE_EQ(pose_goal.goal.position_m.x_m, 0.25);
@@ -5024,10 +2815,18 @@ TEST_F(ExecutionKernelTest, DeclaredValidationWorkerCapacityRejectsInsufficientR
                                   config);
   ExecutionKernel& declared_kernel = *declared_kernel_storage;
 
-  EXPECT_THROW(declared_kernel.set_collision_resources(collision_world_publisher_owner,
-                                                       std::make_shared<MockCollisionEngine>(),
-                                                       {std::make_shared<MockCollisionEngine>()}),
-               std::invalid_argument);
+  try {
+    declared_kernel.set_collision_resources(collision_world_publisher_owner,
+                                            std::make_shared<MockCollisionEngine>(),
+                                            {std::make_shared<MockCollisionEngine>()});
+    FAIL() << "expected a ProblemError";
+  } catch (const ProblemError& error) {
+    // expected: the declared count; actual: what the engines back (OD-549 (2)).
+    EXPECT_EQ(error.problem().path, "validation_collision_workers");
+    ASSERT_EQ(error.problem().expected.type, link::ProblemExpectedForm::limit);
+    EXPECT_EQ(error.problem().expected.Aslimit()->limit, 2u);
+    EXPECT_NE(error.problem().actual.type, link::ProblemActualForm::NONE);
+  }
   EXPECT_EQ(declared_kernel.get_metrics().validation_collision_workers_effective, 0u);
 }
 
@@ -5295,6 +3094,55 @@ TEST_F(ExecutionKernelTest, Execute_CacheHit_SkipsPlanning) {
   EXPECT_EQ(execution.execute_count, 1);
 }
 
+// W12 (OD-470 (az)): a submit of the robot's previewed intent from the
+// preview's start state in the preview's scene executes the previewed
+// trajectory (validated again) instead of planning a second time.
+TEST_F(ExecutionKernelTest, SubmitOfThePreviewedIntentExecutesThePreviewedTrajectory) {
+  const auto request = make_test_request("jog_previewed");
+  auto inventory = collision_world_publisher.current_scene_snapshot_lease_inventory();
+  ASSERT_TRUE(inventory);
+  // Preview the request the submit resolves (its binding is part of the
+  // intent), as the trajectory cache tests store it.
+  const auto previewed = kernel.preview_motion(prepared_motion_request(request).execution_request,
+                                               std::move(*inventory),
+                                               RobotStateDTO{{"j1", "j2"}, {0.0, 0.0}, {}}, 0U,
+                                               {}, nullptr);
+  ASSERT_TRUE(previewed.ok()) << ErrorJson(previewed.error());
+  ASSERT_EQ(planner.plan_count, 1);
+  ASSERT_TRUE(execute_sync(request).ok());
+  EXPECT_EQ(planner.plan_count, 1);
+  EXPECT_GE(context.validate_count, 1);
+  EXPECT_EQ(execution.execute_count, 1);
+  EXPECT_EQ(kernel.get_metrics().cache_hits, 1u);
+}
+
+// W12: another intent (here another tolerance) is planned as before; the
+// slot serves one submit only.
+TEST_F(ExecutionKernelTest, SubmitOfAnotherIntentPlansAndConsumesThePreview) {
+  const auto request = make_test_request("jog_previewed_other");
+  auto inventory = collision_world_publisher.current_scene_snapshot_lease_inventory();
+  ASSERT_TRUE(inventory);
+  // The resolved request, so only the tolerance tells the intents apart.
+  ASSERT_TRUE(kernel.preview_motion(prepared_motion_request(request).execution_request,
+                                    std::move(*inventory),
+                                    RobotStateDTO{{"j1", "j2"}, {0.0, 0.0}, {}}, 0U, {}, nullptr)
+                  .ok());
+  auto other = request;
+  other.tolerances.translation_tol_m += 0.001;
+  other.cache_mode = CacheMode::kDisable;
+  const auto executed = execute_sync(other);
+  ASSERT_TRUE(executed.ok());
+  EXPECT_EQ(planner.plan_count, 2);
+  EXPECT_EQ(kernel.get_metrics().cache_hits, 0u);
+  // That submit consumed the slot: the previewed intent now plans too.
+  ASSERT_TRUE(kernel.acknowledge_completed(executed.value()).accepted);
+  auto previewed_intent = request;
+  previewed_intent.cache_mode = CacheMode::kDisable;
+  ASSERT_TRUE(execute_sync(previewed_intent).ok());
+  EXPECT_EQ(planner.plan_count, 3);
+  EXPECT_EQ(kernel.get_metrics().cache_hits, 0u);
+}
+
 TEST_F(ExecutionKernelTest, Execute_CachedTrajectoryRevalidatesAgainstChangedSceneWithoutPlanning) {
   std::atomic<int> hit_events{0};
   kernel.subscribe_events([&](const KernelEvent& event) {
@@ -5464,6 +3312,50 @@ TEST_F(ExecutionKernelTest, Execute_CacheHitCartesianPathWithMatchingFinalWaypoi
   EXPECT_EQ(execution.execute_count, 1);
 }
 
+// A resumed path starts at the pose the attempt's own TCP has now and goes to
+// the remaining targets unchanged, whatever TCP the stopped attempt used.
+TEST_F(ExecutionKernelTest, ResumedPathStartsAtTheCurrentPoseOfTheAttemptsTcp) {
+  auto req = make_test_request("resume_path_new_tcp");
+  CartesianPathDTO path;
+  path.waypoints = {make_pose(0.0, 0.0, 0.1), make_pose(0.1, 0.0, 0.1), make_pose(0.2, 0.0, 0.1),
+                    make_pose(0.2, 0.1, 0.1)};
+  req.motion = path;
+  std::get<ResolvedComponentModelFrameDTO>(req.binding.tcp_frame).compiled_frame_name = "tool1";
+  const auto now = make_pose(0.13, 0.02, 0.05);
+  context.next_fk = now;
+  auto next = prepared_motion_request(req);
+  next.continuation =
+      std::make_shared<const detail::MotionResumeIntent>(detail::MotionResumeIntent{path, 2U});
+
+  const auto resumed = prepare_and_dispatch(kernel, std::move(next));
+  ASSERT_TRUE(resumed.ok()) << ErrorJson(resumed.error());
+  ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
+  EXPECT_EQ(planner.plan_count, 1);
+  EXPECT_EQ(std::get<CartesianPathDTO>(planner.last_request.motion).waypoints,
+            (std::vector<Pose3DTO>{now, path.waypoints[2], path.waypoints[3]}));
+  EXPECT_EQ(compiled_frame_name(planner.last_request.tcp_frame), "tool1");
+  EXPECT_EQ(context.last_fk_request.target_frame, "tool1");
+  EXPECT_EQ(context.last_fk_request.base_frame, "world");
+}
+
+// A resumed straight line keeps its target; the planner draws the line from
+// where the attempt's own TCP is.
+TEST_F(ExecutionKernelTest, ResumedLineKeepsItsTargetForTheAttemptsTcp) {
+  auto req = make_test_request("resume_line_new_tcp");
+  const PoseGoalDTO line{make_pose(0.2, 0.1, 0.1), LinearPoseMotionDTO{}};
+  req.motion = line;
+  std::get<ResolvedComponentModelFrameDTO>(req.binding.tcp_frame).compiled_frame_name = "tool1";
+  auto next = prepared_motion_request(req);
+  next.continuation =
+      std::make_shared<const detail::MotionResumeIntent>(detail::MotionResumeIntent{line, 0U});
+
+  const auto resumed = prepare_and_dispatch(kernel, std::move(next));
+  ASSERT_TRUE(resumed.ok()) << ErrorJson(resumed.error());
+  ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
+  EXPECT_EQ(planner.last_request.motion, ResolvedMotionSpecDTO{line});
+  EXPECT_EQ(compiled_frame_name(planner.last_request.tcp_frame), "tool1");
+}
+
 TEST_F(ExecutionKernelTest,
        Execute_CacheHitCartesianPathWithChangedFinalWaypoint_InvalidatesAndReplans) {
   auto req = make_test_request("move_cartesian_changed");
@@ -5553,7 +3445,7 @@ TEST_F(ExecutionKernelTest, Execute_RelativeMoveMissingReference_DoesNotUseStale
   std::get<PoseGoalDTO>(req.motion).goal.position_m = {0.0, 0.0, 0.1};
 
   context.next_reference_pose =
-      Result<Pose3DTO>::Err(ErrorDTO{kErrorMissingReference, "Object reference not found", {}});
+      Result<Pose3DTO>::Err(MakeError(kErrorMissingReference));
 
   std::mutex events_mutex;
   std::vector<KernelEvent> events;
@@ -5660,10 +3552,8 @@ TEST_F(ExecutionKernelTest, Execute_CacheHitEmptyTrajectory_InvalidatesAndReplan
 
 TEST_F(ExecutionKernelTest, Execute_CacheHitValidationFailure_BlocksExecution) {
   store_cache("move_cached_invalid", make_test_trajectory());
-  context.next_validation = ValidationResultDTO{
-      false, ErrorDTO{kErrorValidationCollision,
-                      "Cached trajectory is no longer valid under current collision policy",
-                      {{"failure_stage", "cached_validation"}}}};
+  context.next_validation =
+      ValidationResultDTO{false, MakeError(kErrorValidationCollision)};
 
   execute_sync(make_test_request("move_cached_invalid"));
 
@@ -5677,14 +3567,15 @@ TEST_F(ExecutionKernelTest, Execute_CacheHitValidationFailure_BlocksExecution) {
   const auto snapshot = kernel.get_execution_snapshot();
   ASSERT_TRUE(snapshot.error.has_value());
   EXPECT_EQ(snapshot.error->code, kErrorValidationCollision);
-  EXPECT_EQ(snapshot.error->details.at("failure_stage"), "cached_validation");
+  // CHANGED-BY: error-text slice (OD-516/518): validation_collision has no
+  // failure_stage member (the cached-validation stage is not carried).
 }
 
 TEST_F(ExecutionKernelTest,
        ApplyRecoveryAction_GeneralCloseRetiresFailedAttemptWithoutResetOrMotion) {
   store_cache("close_failed", make_test_trajectory());
   context.next_validation = ValidationResultDTO{
-      false, ErrorDTO{kErrorValidationCollision, "validation rejected the attempt", {}}};
+      false, MakeError(kErrorValidationCollision)};
   execute_sync(make_test_request("close_failed"));
   ASSERT_EQ(ended_as(kernel), "failed");
   const auto resets = execution.reset_count;
@@ -5693,7 +3584,7 @@ TEST_F(ExecutionKernelTest,
   const auto reset = apply_recovery_action_after_projection(kernel, RecoveryAction::kResetCycle);
   EXPECT_FALSE(reset.accepted);
   ASSERT_TRUE(reset.error);
-  EXPECT_EQ(reset.error->details.at("reason"), reason_codes::kRecoveryActionNotAllowed);
+  EXPECT_EQ(reason_of(*reset.error), reason_codes::kRecoveryActionNotAllowed);
   const auto after_reset = kernel.get_status();
   EXPECT_EQ(after_reset.state, before_reset.state);
   EXPECT_EQ(after_reset.execution_id, before_reset.execution_id);
@@ -5703,7 +3594,7 @@ TEST_F(ExecutionKernelTest,
   EXPECT_EQ(execution.execute_count, dispatches);
   const auto result = apply_recovery_action_after_projection(
       kernel, RecoveryAction::kCloseOperation, "program_runner", "failure propagated");
-  ASSERT_TRUE(result.accepted) << (result.error ? result.error->message : "");
+  ASSERT_TRUE(result.accepted) << (result.error ? ErrorJson(*result.error) : std::string(""));
   EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
   EXPECT_EQ(execution.reset_count, resets);
   EXPECT_EQ(execution.execute_count, dispatches);
@@ -5716,10 +3607,8 @@ TEST_F(ExecutionKernelTest,
   auto sub = kernel.subscribe_events([&](const KernelEvent& event) { events.push_back(event); });
   execution.snapshot.joint_positions_rad = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   store_cache("move_cached_invalid_ack", make_test_trajectory());
-  context.next_validation = ValidationResultDTO{
-      false, ErrorDTO{kErrorValidationCollision,
-                      "Cached trajectory is no longer valid under current collision policy",
-                      {{"failure_stage", "cached_validation"}}}};
+  context.next_validation =
+      ValidationResultDTO{false, MakeError(kErrorValidationCollision)};
 
   execute_sync(make_test_request("move_cached_invalid_ack"));
 
@@ -5729,7 +3618,7 @@ TEST_F(ExecutionKernelTest,
       apply_recovery_action_after_projection(kernel, RecoveryAction::kRetryAfterSceneRepair,
                                              "operator_alice", "ui_retry_after_scene_repair");
 
-  ASSERT_TRUE(ack.accepted) << (ack.error.has_value() ? ack.error->message : std::string{});
+  ASSERT_TRUE(ack.accepted) << (ack.error.has_value() ? ErrorJson(*ack.error) : std::string());
   EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
   EXPECT_EQ(execution.reset_count, reset_count_before_ack);
   const auto snapshot = kernel.get_execution_snapshot();
@@ -5754,11 +3643,14 @@ TEST_F(ExecutionKernelTest,
       kernel.subscribe_events([&](const KernelEvent& event) { events.push_back(event); });
   execution.snapshot.joint_positions_rad = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   store_cache("move_contact_rule_ack", make_test_trajectory());
-  context.next_validation = ValidationResultDTO{
-      false, ErrorDTO{kErrorContactRuleViolation,
-                      "Cached trajectory violates a contact rule of the move",
-                      {{"collision_rule_id", "table_contact"},
-                       {"contact_rule_violation", "contact_penetration_exceeded"}}}};
+  {
+    link::ErrorDetailsCollisionT violation;
+    violation.contact_rule = std::make_unique<link::ErrorDetailsCollisionContactRuleT>();
+    violation.contact_rule->collision_rule_id = "table_contact";
+    violation.contact_rule->contact_rule_violation = ErrorReason::contact_penetration_exceeded;
+    context.next_validation = ValidationResultDTO{
+        false, MakeError(kErrorContactRuleViolation, std::move(violation))};
+  }
 
   execute_sync(make_test_request("move_contact_rule_ack"));
   ASSERT_EQ(ended_as(kernel), "failed");
@@ -5767,7 +3659,7 @@ TEST_F(ExecutionKernelTest,
       kernel, RecoveryAction::kRetryAfterSceneRepair, "operator_alice",
       "ui_retry_after_contact_rule_repair");
 
-  ASSERT_TRUE(ack.accepted) << (ack.error.has_value() ? ack.error->message : std::string{});
+  ASSERT_TRUE(ack.accepted) << (ack.error.has_value() ? ErrorJson(*ack.error) : std::string());
   EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
   const auto snapshot = kernel.get_execution_snapshot();
   EXPECT_EQ(snapshot.state, ExecutionState::kIdle);
@@ -5820,7 +3712,7 @@ TEST_F(ExecutionKernelTest, Execute_SyncObservedStateBeforePlanning_CalledBefore
 
 TEST_F(ExecutionKernelTest, Execute_SyncObservedStateBeforePlanningFailure_BlocksPlanning) {
   execution.next_sync_result =
-      Result<void>::Err(ErrorDTO{kErrorStartStateMismatch, "No fresh observed robot state", {}});
+      Result<void>::Err(MakeError(kErrorStartStateMismatch));
 
   auto result = execute_sync(make_test_request("move_no_fresh_state"));
 
@@ -5846,7 +3738,7 @@ TEST_F(ExecutionKernelTest, Execute_SynchronizesExternalSceneBeforeRetainingPlan
 
   const auto result =
       prepare_and_dispatch(synchronized_kernel, make_test_request("move_after_scene_sync"));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_TRUE(synchronized_kernel.wait_for_completion(2'000'000'000));
   EXPECT_EQ(scene_synchronizer.call_count, 1);
   EXPECT_EQ(planner.plan_count, 1);
@@ -5873,7 +3765,7 @@ TEST_F(ExecutionKernelTest,
   const auto result = prepare_and_dispatch(
       synchronized_kernel, make_test_request("move_after_scene_sync_forward_revision"));
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_TRUE(synchronized_kernel.wait_for_completion(2'000'000'000));
   EXPECT_EQ(scene_synchronizer.call_count, 1);
   ASSERT_EQ(planner.plan_count, 1);
@@ -5885,8 +3777,7 @@ TEST_F(ExecutionKernelTest,
 TEST_F(ExecutionKernelTest, Execute_SceneSynchronizationFailureBlocksPlanningAndDispatch) {
   auto scene_synchronizer_owner = std::make_shared<MockPlanningSceneSynchronizer>();
   MockPlanningSceneSynchronizer& scene_synchronizer = *scene_synchronizer_owner;
-  scene_synchronizer.next_result = Result<ProjectionRevisionDTO>::Err(ErrorDTO{
-      "scene_runtime_pose_observation_stale", "before-planning pose observation is stale", {}});
+  scene_synchronizer.next_result = Result<ProjectionRevisionDTO>::Err(MakeError("scene_runtime_pose_observation_stale"));
   auto ports = test_execution_kernel_ports(context_owner);
   ports.planning_scene_synchronizer = scene_synchronizer_owner;
   const auto synchronized_kernel_storage = std::make_unique<ExecutionKernel>(planner_owner, ports,     execution_owner,
@@ -5910,11 +3801,12 @@ TEST_F(ExecutionKernelTest, Execute_SceneSynchronizationFailureBlocksPlanningAnd
 TEST_F(ExecutionKernelTest, SceneReferencedProgramPrepareLatchesItsScopeBeforePlanning) {
   for (const bool duplicate : {false, true}) {
     SCOPED_TRACE(duplicate);
-    for (const std::string_view reason : {"scene_runtime_latch_failed", "stale_scene_projection"}) {
-      SCOPED_TRACE(reason);
+    for (const auto reason : {ErrorReason::scene_runtime_latch_failed,
+                              ErrorReason::scene_candidate_projection_stale}) {
+      SCOPED_TRACE(link::EnumNameErrorReason(reason));
       auto synchronizer = std::make_shared<MockPlanningSceneSynchronizer>();
       synchronizer->next_result = Result<ProjectionRevisionDTO>::Err(
-          ErrorDTO{"pose_source_apply_failed", "pose-source latch refused", {{"reason", std::string(reason)}}});
+          MakeError("pose_source_apply_failed", reason));
       auto ports = test_execution_kernel_ports(context_owner);
       ports.planning_scene_synchronizer = synchronizer;
       auto kernel_storage = std::make_unique<ExecutionKernel>(
@@ -5931,7 +3823,7 @@ TEST_F(ExecutionKernelTest, SceneReferencedProgramPrepareLatchesItsScopeBeforePl
       const auto prepared = kernel_storage->PrepareMotion(prepared_motion_request(std::move(request)));
       ASSERT_FALSE(prepared.ok());
       EXPECT_EQ(prepared.error().code, "pose_source_apply_failed");
-      EXPECT_EQ(prepared.error().details.at("reason"), reason);
+      EXPECT_TRUE(HasReason(prepared.error(), reason));
       EXPECT_EQ(synchronizer->call_count, 1);
       const std::vector<SceneResourceId> expected = duplicate
           ? std::vector<SceneResourceId>{SceneResourceId("zeta")}
@@ -5997,7 +3889,7 @@ TEST_F(ExecutionKernelTest, Execute_LatchesTheSceneFirstWithNoKernelLockHeld) {
   EXPECT_EQ(planner.plan_count, 0);
   gate->Release();
   const auto result = prepared.get();
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_TRUE(latched_kernel.wait_for_completion(2'000'000'000));
   // Planning used the revision the latch returned.
   EXPECT_EQ(planner.plan_count, 1);
@@ -6011,7 +3903,7 @@ TEST_F(ExecutionKernelTest, Execute_LatchesTheSceneFirstWithNoKernelLockHeld) {
 // the frames its TCP pose is computed in (memory only).
 TEST_F(ExecutionKernelTest, AnEndedExecutionCarriesWhereItEnded) {
   const auto result = prepare_and_dispatch(kernel, make_test_request("move_final_state"));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
   const auto status = kernel.get_status();
   ASSERT_TRUE(status.fact.has_value());
@@ -6040,7 +3932,7 @@ TEST_F(ExecutionKernelTest, Execute_RejectsProjectionChangeAfterSceneSynchroniza
       prepare_and_dispatch(synchronized_kernel, make_test_request("move_scene_sync_raced"));
 
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "planning_scene_synchronization_raced");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::planning_scene_synchronization_raced));
   EXPECT_EQ(scene_synchronizer.call_count, 1);
   EXPECT_EQ(planner.plan_count, 0);
   EXPECT_EQ(execution.execute_count, 0);
@@ -6065,7 +3957,7 @@ TEST_F(ExecutionKernelTest,
       synchronized_kernel, make_test_request("move_scene_sync_equal_revision_hash_mismatch"));
 
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "planning_scene_synchronization_raced");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::planning_scene_synchronization_raced));
   EXPECT_EQ(scene_synchronizer.call_count, 1);
   EXPECT_EQ(planner.plan_count, 0);
   EXPECT_EQ(execution.execute_count, 0);
@@ -6090,7 +3982,7 @@ TEST_F(ExecutionKernelTest,
       synchronized_kernel, make_test_request("move_scene_sync_different_scene"));
 
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "planning_scene_synchronization_raced");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::planning_scene_synchronization_raced));
   EXPECT_EQ(scene_synchronizer.call_count, 1);
   EXPECT_EQ(planner.plan_count, 0);
   EXPECT_EQ(execution.execute_count, 0);
@@ -6120,7 +4012,7 @@ TEST_F(ExecutionKernelTest, Execute_CacheHitWithStaleStart_InvalidatesAndReplans
 
 TEST_F(ExecutionKernelTest, Execute_PlanningFails_TransitionsToFailed) {
   PlanResultDTO plan_err;
-  plan_err.error = ErrorDTO{kErrorPlanningFailed, "No solution", {}};
+  plan_err.error = MakeError(kErrorPlanningFailed);
   planner.next_result = plan_err;
 
   execute_sync(make_test_request());
@@ -6132,7 +4024,7 @@ TEST_F(ExecutionKernelTest, Execute_PlanningFails_TransitionsToFailed) {
 
 TEST_F(ExecutionKernelTest, Execute_ValidationFails_TransitionsToFailed) {
   context.next_validation =
-      ValidationResultDTO{false, ErrorDTO{kErrorValidationCollision, "Collision in path", {}}};
+      ValidationResultDTO{false, MakeError(kErrorValidationCollision)};
 
   execute_sync(make_test_request());
   EXPECT_EQ(ended_as(kernel), "failed");
@@ -6143,7 +4035,7 @@ TEST_F(ExecutionKernelTest, Execute_ValidationFails_TransitionsToFailed) {
 TEST_F(ExecutionKernelTest, Execute_ValidationFails_InvalidatesCache) {
   store_cache("move_val_fail", make_test_trajectory());
   context.next_validation =
-      ValidationResultDTO{false, ErrorDTO{kErrorValidationCollision, "Collision", {}}};
+      ValidationResultDTO{false, MakeError(kErrorValidationCollision)};
 
   execute_sync(make_test_request("move_val_fail"));
   EXPECT_FALSE(peek_cache("move_val_fail").has_value());
@@ -6195,10 +4087,10 @@ TEST_F(ExecutionKernelTest, Execute_CollisionRejectionOmitsDiagnosticCompareByDe
 
   const auto refusal = outcome.cache_refusal();
   ASSERT_TRUE(refusal.has_value());
-  for (const auto& [key, value] : refusal->details) {
-    EXPECT_EQ(key.rfind("collision_diagnostic_compare_", 0), std::string::npos)
-        << "unexpected diagnostic compare key on default config: " << key;
-  }
+  const auto* refusal_collision = collision_of(*refusal);
+  ASSERT_NE(refusal_collision, nullptr);
+  EXPECT_FALSE(refusal_collision->collision_compare)
+      << "unexpected diagnostic compare on default config: " << ErrorJson(*refusal);
 }
 
 TEST_F(ExecutionKernelTest, Execute_CollisionRejectionAppendsDiagnosticCompareWhenEnabled) {
@@ -6221,14 +4113,10 @@ TEST_F(ExecutionKernelTest, Execute_CollisionRejectionAppendsDiagnosticCompareWh
 
   const auto refusal = outcome.cache_refusal();
   ASSERT_TRUE(refusal.has_value());
-  bool found_compare_key = false;
-  for (const auto& [key, value] : refusal->details) {
-    if (key.rfind("collision_diagnostic_compare_", 0) == 0) {
-      found_compare_key = true;
-      break;
-    }
-  }
-  EXPECT_TRUE(found_compare_key) << "expected diagnostic compare keys when the gate is enabled";
+  const auto* refusal_collision = collision_of(*refusal);
+  ASSERT_NE(refusal_collision, nullptr);
+  EXPECT_TRUE(refusal_collision->collision_compare)
+      << "expected the diagnostic compare when the gate is enabled";
 }
 
 // --- Pre-execution collision ---
@@ -6319,7 +4207,7 @@ TEST_F(ExecutionKernelTest, Execute_DefaultClearanceAppliesWithoutAConfiguredOne
 
   EXPECT_DOUBLE_EQ(kDefaultCollisionClearanceM, 0.001);
   const auto result = execute_sync(req);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_EQ(ended_as(kernel), "completed");
   EXPECT_EQ(execution.execute_count, 1);
   const auto& margins = planner.last_request.retained_clearance_margins;
@@ -6408,7 +4296,7 @@ TEST_F(ExecutionKernelTest, Execute_PerMoveClearanceReplacesTheDeploymentClearan
   req.collision_rules = {move_clearance_rule(0.0005)};
   context.next_reference_pose = Result<Pose3DTO>::Ok(reference);
   const auto result = execute_sync(cell_kernel, req);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_EQ(ended_as(cell_kernel), "completed");
   EXPECT_EQ(execution.execute_count, 1);
   const auto& margins = planner.last_request.retained_clearance_margins;
@@ -6427,7 +4315,7 @@ TEST_F(ExecutionKernelTest, Execute_PerMoveClearanceReplacesTheDeploymentClearan
   off.collision_rules = {move_clearance_rule(0.0)};
   context.next_reference_pose = Result<Pose3DTO>::Ok(reference);
   const auto off_result = execute_sync(cell_kernel, off);
-  ASSERT_TRUE(off_result.ok()) << off_result.error().message;
+  ASSERT_TRUE(off_result.ok()) << ErrorJson(off_result.error());
   EXPECT_EQ(ended_as(cell_kernel), "completed");
   EXPECT_FALSE(planner.last_request.retained_clearance_margins);
 }
@@ -6447,7 +4335,7 @@ TEST_F(ExecutionKernelTest, Execute_ClearanceReleasesAMoveThatStartsInsideIt) {
   auto request = make_test_request("clearance_jog_away");
   request.collision_rules = {move_clearance_rule(0.003)};
   const auto result = execute_sync(request);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_EQ(ended_as(kernel), "completed");
   EXPECT_EQ(execution.execute_count, 1);
   ASSERT_TRUE(planner.last_request.retained_clearance_margins);
@@ -6478,11 +4366,16 @@ TEST_F(ExecutionKernelTest, Execute_ClearanceRefusesAMoveCloserToWhatItStartsNea
   const auto refusal = outcome.cache_refusal();
   ASSERT_TRUE(refusal.has_value());
   EXPECT_EQ(refusal->code, kErrorValidationCollision);
-  EXPECT_EQ(refusal->details.at("classification"), "clearance");
+  const auto* collision = DetailsOf<link::ErrorDetailsCollisionT>(*refusal);
+  ASSERT_NE(collision, nullptr);
+  ASSERT_TRUE(collision->collision_result);
+  // A clearance failure: the pair fails only by its clearance margin.
+  EXPECT_TRUE(collision->collision_result->signed_clearance_m.has_value());
   // The refusal names the rule that holds the pair and the pair's clearance
   // (released at the start to just below its start distance).
-  EXPECT_EQ(refusal->details.at("collision_rule_id"), "this_move");
-  EXPECT_NEAR(std::stod(refusal->details.at("clearance_m")),
+  EXPECT_EQ(collision->collision_result->clearance_rule_id, "this_move");
+  ASSERT_TRUE(collision->collision_result->clearance_m.has_value());
+  EXPECT_NEAR(*collision->collision_result->clearance_m,
               0.002 - kClearanceStartReleaseToleranceM, 1e-12);
   EXPECT_EQ(planner.plan_count, 1);
   ASSERT_TRUE(planner.last_request.retained_clearance_margins);
@@ -6520,7 +4413,7 @@ TEST_F(ExecutionKernelTest, Execute_FreshPlanIsCollisionValidatedByDefault) {
   ValidationOutcomeRecorder outcome(kernel);
 
   const auto result = execute_sync(make_test_request("fresh_plan_checked"));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_EQ(ended_as(kernel), "completed");
   EXPECT_EQ(planner.plan_count, 1);
   EXPECT_EQ(execution.execute_count, 1);
@@ -6547,7 +4440,7 @@ TEST_F(ExecutionKernelTest, Execute_FreshCollidingPlanIsReplannedBeforeDispatch)
   ValidationOutcomeRecorder outcome(kernel);
 
   const auto result = execute_sync(make_test_request("fresh_plan_replanned"));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_EQ(ended_as(kernel), "completed");
   EXPECT_EQ(planner.plan_count, 2);
   EXPECT_EQ(execution.execute_count, 1);
@@ -6580,7 +4473,7 @@ TEST_F(ExecutionKernelTest, Execute_FreshPlanCheckOffDispatchesOnPlanningEvidenc
   ValidationOutcomeRecorder outcome(kernel);
 
   const auto result = execute_sync(make_test_request("fresh_plan_evidence"));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_EQ(ended_as(kernel), "completed");
   EXPECT_EQ(planner.plan_count, 1);
   EXPECT_EQ(execution.execute_count, 1);
@@ -6598,7 +4491,7 @@ TEST_F(ExecutionKernelTest, Execute_FreshPlanWithAnActiveContactRuleIsCollisionV
   ValidationOutcomeRecorder outcome(kernel);
 
   const auto result = execute_sync(make_test_request("fresh_plan_contact_rule"));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_EQ(ended_as(kernel), "completed");
   EXPECT_EQ(planner.plan_count, 1);
   EXPECT_EQ(collision_engine->check_count.load(), 2);
@@ -6610,7 +4503,7 @@ TEST_F(ExecutionKernelTest, Execute_CachedTrajectoryIsCollisionValidatedBeforeDi
   ValidationOutcomeRecorder outcome(kernel);
 
   const auto result = execute_sync(make_test_request("cached_evidence"));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_EQ(ended_as(kernel), "completed");
   EXPECT_EQ(planner.plan_count, 0);
   EXPECT_EQ(execution.execute_count, 1);
@@ -6649,8 +4542,11 @@ TEST_F(ExecutionKernelTest, Execute_BoundedPenetrationLaterFirstContactEmitsNati
   const auto snapshot = kernel.get_execution_snapshot();
   ASSERT_TRUE(snapshot.error.has_value());
   EXPECT_EQ(snapshot.error->code, kErrorContactRuleViolation);
-  EXPECT_EQ(snapshot.error->details.at("collision_rule_id"), "bounded-predispatch-contact");
-  EXPECT_EQ(snapshot.error->details.at("within_penetration_bound"), "false");
+  const auto* snapshot_collision = collision_of(*snapshot.error);
+  ASSERT_NE(snapshot_collision, nullptr);
+  ASSERT_TRUE(snapshot_collision->contact_rule);
+  EXPECT_EQ(snapshot_collision->contact_rule->collision_rule_id, "bounded-predispatch-contact");
+  EXPECT_EQ(snapshot_collision->contact_rule->within_penetration_bound, false);
 
   std::optional<KernelEvent> violation;
   std::optional<KernelEvent> error_raised;
@@ -6673,26 +4569,34 @@ TEST_F(ExecutionKernelTest, Execute_BoundedPenetrationLaterFirstContactEmitsNati
   kernel.unsubscribe_events(subscription);
 
   ASSERT_TRUE(violation.has_value());
-  EXPECT_EQ(violation->details.at("surface"), "pre_dispatch_validation");
-  EXPECT_EQ(violation->details.at("collision_rule_id"), "bounded-predispatch-contact");
-  EXPECT_EQ(violation->details.at("policy_mode"), "contact");
-  EXPECT_EQ(violation->details.at("initial_contact_pair_count"), "0");
-  EXPECT_EQ(violation->details.at("current_contact_pair_count"), "1");
-  EXPECT_EQ(violation->details.at("contact_present"), "true");
-  EXPECT_EQ(violation->details.at("distance_request_mode"), "selected_colliding_pairs");
-  EXPECT_EQ(violation->details.at("evaluated_distance_pair_count"), "1");
-  EXPECT_DOUBLE_EQ(std::stod(violation->details.at("penetration_depth_m")), 0.006);
-  EXPECT_DOUBLE_EQ(std::stod(violation->details.at("max_penetration_m")), 0.005);
-  EXPECT_EQ(violation->details.at("within_penetration_bound"), "false");
-  EXPECT_EQ(violation->details.at("response"), "block_dispatch");
-  EXPECT_EQ(violation->details.find("release_evidence_mode"), violation->details.end());
+  const auto* violation_collision = collision_of(violation->error);
+  ASSERT_NE(violation_collision, nullptr);
+  ASSERT_TRUE(violation_collision->contact_rule);
+  const auto& rule = *violation_collision->contact_rule;
+  EXPECT_EQ(rule.surface, Surface::pre_dispatch_validation);
+  EXPECT_EQ(rule.collision_rule_id, "bounded-predispatch-contact");
+  EXPECT_EQ(rule.policy_mode, PolicyMode::contact);
+  EXPECT_EQ(rule.initial_contact_pair_count, 0U);
+  EXPECT_EQ(rule.current_contact_pair_count, 1U);
+  EXPECT_EQ(rule.contact_present, true);
+  EXPECT_EQ(rule.distance_request_mode, DistanceRequestMode::selected_colliding_pairs);
+  EXPECT_EQ(rule.evaluated_distance_pair_count, 1U);
+  ASSERT_TRUE(rule.penetration_depth_m.has_value());
+  EXPECT_DOUBLE_EQ(*rule.penetration_depth_m, 0.006);
+  ASSERT_TRUE(rule.max_penetration_m.has_value());
+  EXPECT_DOUBLE_EQ(*rule.max_penetration_m, 0.005);
+  EXPECT_EQ(rule.within_penetration_bound, false);
+  EXPECT_EQ(rule.response, ContactResponse::block_dispatch);
+  EXPECT_FALSE(rule.release_evidence_mode.has_value());
 
   ASSERT_TRUE(error_raised.has_value());
   ASSERT_TRUE(error_raised->error.has_value());
   EXPECT_EQ(error_raised->error->code, kErrorContactRuleViolation);
-  EXPECT_EQ(error_raised->error->details.at("collision_rule_id"),
-            "bounded-predispatch-contact");
-  EXPECT_EQ(error_raised->error->details.at("within_penetration_bound"), "false");
+  const auto* raised_collision = collision_of(error_raised->error);
+  ASSERT_NE(raised_collision, nullptr);
+  ASSERT_TRUE(raised_collision->contact_rule);
+  EXPECT_EQ(raised_collision->contact_rule->collision_rule_id, "bounded-predispatch-contact");
+  EXPECT_EQ(raised_collision->contact_rule->within_penetration_bound, false);
 }
 
 TEST_F(ExecutionKernelTest, Execute_AuthoritativeCollisionDiagnosticsReportClassifiedFailurePair) {
@@ -6731,26 +4635,29 @@ TEST_F(ExecutionKernelTest, Execute_AuthoritativeCollisionDiagnosticsReportClass
     }
   }
   ASSERT_TRUE(refusal.has_value());
-  const auto& details = refusal->details;
-  EXPECT_EQ(details.at("collision_result_first_pair"),
-            "scene/box_a/shape/0 <-> scene/box_b/shape/0");
-  EXPECT_EQ(details.at("collision_result_first_failure_pair"),
-            "component/arm/model/arm_model/body/link1/collision/0 <-> "
-            "scene/box_a/shape/0");
-  EXPECT_EQ(details.at("collision_result_first_failure_classification"), "blocking_collision");
-  EXPECT_EQ(details.at("collision_result_first_failure_joint_names"), "j1,j2");
-  EXPECT_EQ(details.at("collision_result_first_failure_positions_rad"), "0,0");
-  EXPECT_EQ(details.at("collision_result_first_failure_time_from_start_s"), "0.000000");
+  const auto* details = collision_of(*refusal);
+  ASSERT_NE(details, nullptr);
+  ASSERT_TRUE(details->collision_result);
+  EXPECT_EQ(details->collision_result->first_pair,
+            (std::vector<std::string>{"scene/box_a/shape/0", "scene/box_b/shape/0"}));
+  const std::vector<std::string> failure_pair{
+      "component/arm/model/arm_model/body/link1/collision/0", "scene/box_a/shape/0"};
+  EXPECT_EQ(details->collision_result->first_failure_pair, failure_pair);
+  EXPECT_EQ(details->collision_result->first_failure_classification,
+            PairClassification::blocking_collision);
+  EXPECT_EQ(details->first_failure_joint_names, (std::vector<std::string>{"j1", "j2"}));
+  EXPECT_EQ(details->first_failure_positions_rad, (std::vector<double>{0.0, 0.0}));
+  EXPECT_EQ(details->first_failure_time_from_start_s, 0.0);
   // The refusal's diagnostics reach the replan's kValidationFailed event.
   std::lock_guard<std::mutex> lock(events_mutex);
   const auto retry = std::find_if(events.begin(), events.end(), [](const KernelEvent& event) {
-    return event.type == KernelEventType::kValidationFailed &&
-           event.details.contains("collision_result_first_failure_pair");
+    const auto* collision = collision_of(event.error);
+    return event.type == KernelEventType::kValidationFailed && collision != nullptr &&
+           collision->collision_result && !collision->collision_result->first_failure_pair.empty();
   });
   ASSERT_NE(retry, events.end());
   EXPECT_EQ(retry->details.at("reason"), "cache_revalidation_failed_replan");
-  EXPECT_EQ(retry->details.at("collision_result_first_failure_pair"),
-            details.at("collision_result_first_failure_pair"));
+  EXPECT_EQ(collision_of(retry->error)->collision_result->first_failure_pair, failure_pair);
   EXPECT_EQ(planner.plan_count, 1);
 }
 
@@ -6824,7 +4731,7 @@ TEST_F(ExecutionKernelTest, Execute_MissingAuthoritativeCollisionPipelineFailsCl
   auto result = prepare_and_dispatch(unconfigured_kernel, make_test_request("missing_pipeline"));
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, kErrorExecutionRejected);
-  EXPECT_EQ(result.error().details.at("reason"), "scene_projection_authority_unavailable");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::scene_projection_authority_unavailable));
   EXPECT_EQ(unconfigured_kernel.get_status().state, ExecutionState::kIdle);
   EXPECT_EQ(execution.execute_count, 0);
 }
@@ -6955,7 +4862,10 @@ TEST_F(ExecutionKernelTest, Execute_AuthoritativeCollisionReplanBudgetExhaustedF
   auto snapshot = local_kernel.get_execution_snapshot();
   ASSERT_TRUE(snapshot.error.has_value());
   EXPECT_EQ(snapshot.error->code, kErrorValidationCollision);
-  EXPECT_EQ(snapshot.error->details.at("collision_result_decision"), "fail");
+  const auto* snapshot_collision = collision_of(*snapshot.error);
+  ASSERT_NE(snapshot_collision, nullptr);
+  ASSERT_TRUE(snapshot_collision->collision_result);
+  EXPECT_EQ(snapshot_collision->collision_result->decision, CollisionDecision::fail);
 }
 
 TEST_F(ExecutionKernelTest, Execute_AuthoritativeContactRuleViolationRetainsReplanBehavior) {
@@ -7008,7 +4918,45 @@ TEST_F(ExecutionKernelTest, Execute_AuthoritativeContactRuleViolationRetainsRepl
   const auto snapshot = local_kernel.get_execution_snapshot();
   ASSERT_TRUE(snapshot.error.has_value());
   EXPECT_EQ(snapshot.error->code, kErrorContactRuleViolation);
-  EXPECT_EQ(snapshot.error->details.at("collision_rule_id"), "bounded-replan-policy");
+  const auto* snapshot_collision = collision_of(*snapshot.error);
+  ASSERT_NE(snapshot_collision, nullptr);
+  ASSERT_TRUE(snapshot_collision->contact_rule);
+  EXPECT_EQ(snapshot_collision->contact_rule->collision_rule_id, "bounded-replan-policy");
+}
+
+CollisionResult touching_at_zero_depth(const CollisionPairId& carried_contact) {
+  auto touching = make_pair_collision_result(carried_contact, 0.0);
+  touching.in_collision = true;
+  touching.normalized_pairs = {carried_contact};
+  touching.decision = CollisionDecisionResult::kFail;
+  return touching;
+}
+
+CollisionPairId install_carried_start_contact(MockCollisionWorldPublisher& local_publisher,
+                                               MockCollisionEngine& validation) {
+  auto world = make_test_collision_world_snapshot();
+  auto carried = make_observed_box_body("carried", make_test_pose(), "carried-body-hash");
+  carried.parent_body_id = "component/arm/model/arm_model/body/tool0/collision/0";
+  carried.frame_id = *carried.parent_body_id;
+  auto detached = make_observed_box_body("fixture", make_test_pose(), "fixture-body-hash");
+  const CollisionPairId carried_contact{carried.body_id, detached.body_id};
+  world.bodies = {make_test_robot_link_body("tool0"), std::move(carried), std::move(detached)};
+  std::sort(world.bodies.begin(), world.bodies.end(),
+            [](const auto& left, const auto& right) { return left.body_id < right.body_id; });
+  world.body_count = static_cast<std::int64_t>(world.bodies.size());
+  world.geometry_count = world.body_count;
+  world.scene_resource_count = 2;
+  world.component_model_body_count = 1;
+  local_publisher.current_snapshot =
+      std::make_shared<const CollisionWorldSnapshot>(std::move(world));
+
+  const auto touching = touching_at_zero_depth(carried_contact);
+  const auto separated = make_pair_collision_result(carried_contact, 0.01);
+  validation.result_for_query =
+      [touching, separated](const CollisionQuery& query) -> std::optional<CollisionResult> {
+    return query.waypoint_index == 0 ? touching : separated;
+  };
+  return carried_contact;
 }
 
 TEST_F(ExecutionKernelTest,
@@ -7040,31 +4988,7 @@ TEST_F(ExecutionKernelTest,
   ExecutionKernel& local_kernel = *local_kernel_storage;
   configure_authoritative_collision_validation(local_kernel, local_publisher_owner, local_engine);
 
-  auto world = make_test_collision_world_snapshot();
-  auto carried = make_observed_box_body("carried", make_test_pose(), "carried-body-hash");
-  carried.parent_body_id = "component/arm/model/arm_model/body/tool0/collision/0";
-  carried.frame_id = *carried.parent_body_id;
-  auto detached = make_observed_box_body("fixture", make_test_pose(), "fixture-body-hash");
-  const CollisionPairId carried_contact{carried.body_id, detached.body_id};
-  world.bodies = {make_test_robot_link_body("tool0"), std::move(carried), std::move(detached)};
-  std::sort(world.bodies.begin(), world.bodies.end(),
-            [](const auto& left, const auto& right) { return left.body_id < right.body_id; });
-  world.body_count = static_cast<std::int64_t>(world.bodies.size());
-  world.geometry_count = world.body_count;
-  world.scene_resource_count = 2;
-  world.component_model_body_count = 1;
-  local_publisher.current_snapshot =
-      std::make_shared<const CollisionWorldSnapshot>(std::move(world));
-
-  auto touching = make_pair_collision_result(carried_contact, 0.0);
-  touching.in_collision = true;
-  touching.normalized_pairs = {carried_contact};
-  touching.decision = CollisionDecisionResult::kFail;
-  const auto separated = make_pair_collision_result(carried_contact, 0.01);
-  local_engine->result_for_query =
-      [touching, separated](const CollisionQuery& query) -> std::optional<CollisionResult> {
-    return query.waypoint_index == 0 ? touching : separated;
-  };
+  install_carried_start_contact(local_publisher, *local_engine);
 
   std::mutex events_mutex;
   std::vector<KernelEvent> events;
@@ -7082,10 +5006,7 @@ TEST_F(ExecutionKernelTest,
     if (!terminal_snapshot.error.has_value()) {
       return std::string("no terminal error");
     }
-    const auto reason = terminal_snapshot.error->details.find("reason");
-    return terminal_snapshot.error->code + ": " + terminal_snapshot.error->message +
-           (reason == terminal_snapshot.error->details.end() ? std::string{}
-                                                             : " (" + reason->second + ")");
+    return ErrorJson(*terminal_snapshot.error);
   }();
   EXPECT_EQ(ended_as(local_kernel), "completed") << terminal_diagnostic;
   EXPECT_EQ(local_execution.execute_count, 1);
@@ -7168,7 +5089,9 @@ TEST_F(ExecutionKernelTest, Execute_DoesNotPromoteDetachedCollisionOrNoncollidin
   const auto refusal = outcome.cache_refusal();
   ASSERT_TRUE(refusal.has_value());
   EXPECT_EQ(refusal->code, kErrorValidationCollision);
-  EXPECT_EQ(refusal->details.at("dynamically_discovered_start_contact_count"), "0");
+  const auto* refusal_collision = collision_of(*refusal);
+  ASSERT_NE(refusal_collision, nullptr);
+  EXPECT_EQ(refusal_collision->dynamically_discovered_start_contact_count, 0U);
 }
 
 TEST_F(ExecutionKernelTest, Execute_AuthoritativeValidationNonOkCollisionReplansACachedTrajectory) {
@@ -7219,7 +5142,10 @@ TEST_F(ExecutionKernelTest, Execute_AuthoritativeValidationNonOkCollisionReplans
   EXPECT_EQ(controlled_execution.execute_count, 1);
   const auto refusal = outcome.cache_refusal();
   ASSERT_TRUE(refusal.has_value());
-  EXPECT_EQ(refusal->details.at("collision_result_engine_status"), "timeout");
+  const auto* refusal_collision = collision_of(*refusal);
+  ASSERT_NE(refusal_collision, nullptr);
+  ASSERT_TRUE(refusal_collision->collision_result);
+  EXPECT_EQ(refusal_collision->collision_result->engine_status, EngineStatus::timeout);
 }
 
 // --- Execute requires bound acknowledgement from terminal success ---
@@ -7236,7 +5162,7 @@ TEST_F(ExecutionKernelTest, Execute_FromCompleted_RequiresAcknowledgement) {
   auto stale_ack = kernel.acknowledge_completed(first.value() + 1);
   EXPECT_FALSE(stale_ack.accepted);
   ASSERT_TRUE(stale_ack.error.has_value());
-  EXPECT_EQ(stale_ack.error->details.at("reason_code"), "mismatched_execution_id");
+  EXPECT_TRUE(HasReason(*stale_ack.error, ErrorReason::mismatched_execution_id));
   EXPECT_EQ(ended_as(kernel), "completed");
 
   auto ack = kernel.acknowledge_completed(first.value());
@@ -7255,7 +5181,7 @@ TEST_F(ExecutionKernelTest, Execute_FromCompleted_RequiresAcknowledgement) {
 
 TEST_F(ExecutionKernelTest, AcknowledgeCompleted_FromFailed_Rejected) {
   PlanResultDTO plan_err;
-  plan_err.error = ErrorDTO{kErrorPlanningFailed, "No solution", {}};
+  plan_err.error = MakeError(kErrorPlanningFailed);
   planner.next_result = plan_err;
   auto result = execute_sync(make_test_request());
   ASSERT_TRUE(result.ok());
@@ -7264,7 +5190,7 @@ TEST_F(ExecutionKernelTest, AcknowledgeCompleted_FromFailed_Rejected) {
   auto ack = kernel.acknowledge_completed(result.value());
   EXPECT_FALSE(ack.accepted);
   ASSERT_TRUE(ack.error.has_value());
-  EXPECT_EQ(ack.error->details.at("reason_code"), "wrong_state");
+  EXPECT_TRUE(HasReason(*ack.error, ErrorReason::wrong_state));
   EXPECT_EQ(ended_as(kernel), "failed");
 }
 
@@ -7279,13 +5205,12 @@ TEST_F(ExecutionKernelTest, Execute_FromInterventionRequired_Rejected) {
   auto rejected = prepare_and_dispatch(kernel, make_test_request());
   EXPECT_FALSE(rejected.ok());
   EXPECT_EQ(ended_as(kernel), "failed_effect_uncertain");
-  ASSERT_TRUE(rejected.error().details.contains("reason_code"));
-  EXPECT_EQ(rejected.error().details.at("reason_code"), "intervention_required");
+  EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::intervention_required));
 }
 
 TEST_F(ExecutionKernelTest, Execute_FromFailed_ResetsStateAndRetriesWithoutBackendReset) {
   PlanResultDTO plan_err;
-  plan_err.error = ErrorDTO{kErrorPlanningFailed, "No solution", {}};
+  plan_err.error = MakeError(kErrorPlanningFailed);
   planner.next_result = plan_err;
 
   auto first = execute_sync(make_test_request("first_fails"));
@@ -7343,8 +5268,10 @@ TEST_F(ExecutionKernelTest,
 
   ASSERT_TRUE(admission_error.has_value());
   EXPECT_EQ(admission_error->code, kErrorValidationDeferred);
-  EXPECT_EQ(admission_error->details.at("reason"), "validation_deferred_runtime_monitor_active");
-  EXPECT_EQ(admission_error->details.at("resource_conflict_reason"), "same_engine_instance");
+  EXPECT_TRUE(HasReason(*admission_error, ErrorReason::validation_deferred_runtime_monitor_active));
+  const auto* deferred = DetailsOf<link::ErrorDetailsValidationDeferralT>(*admission_error);
+  ASSERT_NE(deferred, nullptr);
+  EXPECT_EQ(deferred->resource_conflict_reason, "same_engine_instance");
   EXPECT_EQ(controlled_execution.stop_attempt_count, 0);
 
   for (int i = 0; i < 3; ++i) {
@@ -7418,8 +5345,8 @@ TEST_F(ExecutionKernelTest, RuntimeCollisionPublishedBundleFailureFailsClosedWit
   {
     std::lock_guard<std::mutex> lock(events_mutex);
     EXPECT_TRUE(std::any_of(events.begin(), events.end(), [](const KernelEvent& e) {
-      return e.type == KernelEventType::kCollisionDetected && e.details.contains("reason") &&
-             e.details.at("reason") == "published_runtime_collision_snapshot_exception";
+      return e.type == KernelEventType::kCollisionDetected && e.error.has_value() &&
+             HasReason(*e.error, ErrorReason::published_runtime_collision_snapshot_exception);
     }));
   }
 
@@ -7445,10 +5372,12 @@ TEST_F(ExecutionKernelTest, RuntimeMonitorPrepareFailureIsCriticalFaultWithoutDi
   const auto snapshot = kernel.get_execution_snapshot();
   ASSERT_TRUE(snapshot.error.has_value());
   EXPECT_EQ(snapshot.error->code, kErrorRuntimeCollisionMonitorPrepareFailed);
-  EXPECT_EQ(snapshot.error->details.at("reason_code"),
-            kErrorRuntimeCollisionMonitorPrepareFailed);
-  EXPECT_EQ(snapshot.error->details.at("reason"), "runtime_collision_query_prepare_failed");
-  EXPECT_EQ(snapshot.error->details.at("prepare_error_code"), kErrorValidationCollision);
+  EXPECT_FALSE(snapshot.error->reason.has_value());
+  // The prepare error is the typed cause.
+  ASSERT_TRUE(snapshot.error->cause);
+  EXPECT_EQ(snapshot.error->cause->code, kErrorValidationCollision);
+  EXPECT_TRUE(HasReason(ErrorOf(*snapshot.error->cause),
+                        ErrorReason::runtime_collision_query_prepare_failed));
   {
     std::lock_guard<std::mutex> lock(events_mutex);
     EXPECT_TRUE(std::any_of(events.begin(), events.end(), [](const KernelEvent& e) {
@@ -7471,7 +5400,7 @@ TEST_F(ExecutionKernelTest, RuntimeMonitorPrepareFailureIsCriticalFaultWithoutDi
       apply_recovery_action_after_projection(kernel, RecoveryAction::kRetryAfterSceneRepair)
           .accepted);
   const auto reset = kernel.reset_after_certified_containment(failed.value());
-  ASSERT_TRUE(reset.accepted) << reset.error->message;
+  ASSERT_TRUE(reset.accepted) << ErrorJson(*reset.error);
   EXPECT_EQ(ended_as(kernel), "working:Idle");
 
   collision_runtime_engine->runtime_query_prepare_status =
@@ -7516,10 +5445,11 @@ TEST_F(ExecutionKernelTest, RuntimeProtectionLeaseIsActiveBeforeBackendExecuteSt
   ASSERT_TRUE(controlled_execution.wait_until_execute_called());
   ASSERT_TRUE(admission_during_backend_execute.has_value());
   EXPECT_EQ(admission_during_backend_execute->code, kErrorValidationDeferred);
-  EXPECT_EQ(admission_during_backend_execute->details.at("reason"),
-            "validation_deferred_runtime_monitor_active");
-  EXPECT_EQ(admission_during_backend_execute->details.at("resource_conflict_reason"),
-            "same_engine_instance");
+  EXPECT_TRUE(HasReason(*admission_during_backend_execute, ErrorReason::validation_deferred_runtime_monitor_active));
+  const auto* deferred =
+      DetailsOf<link::ErrorDetailsValidationDeferralT>(*admission_during_backend_execute);
+  ASSERT_NE(deferred, nullptr);
+  EXPECT_EQ(deferred->resource_conflict_reason, "same_engine_instance");
 }
 
 // --- Reset ---
@@ -7602,7 +5532,9 @@ TEST_F(ExecutionKernelTest, RuntimeCollisionIsAFactAndCertifiedRetirementIsMotio
       return event.type == KernelEventType::kCollisionDetected;
     });
     ASSERT_NE(collision, events.end());
-    EXPECT_EQ(collision->details.at("in_collision"), "true");
+    const auto* collision_facts = aborted_of(collision->error);
+    ASSERT_NE(collision_facts, nullptr);
+    EXPECT_EQ(collision_facts->in_collision, true);
   }
   EXPECT_EQ(controlled_execution.stop_count_value(), 0);
   EXPECT_EQ(controlled_execution.controlled_stop_count_value(), 0);
@@ -7618,7 +5550,7 @@ TEST_F(ExecutionKernelTest, RuntimeCollisionIsAFactAndCertifiedRetirementIsMotio
   const auto positions_before = controlled_execution.get_execution_snapshot().joint_positions_rad;
   const auto retired_before = controlled_execution.retire_count.load();
   const auto reset = controlled_kernel.reset_after_certified_containment(result.value());
-  ASSERT_TRUE(reset.accepted) << reset.error->message;
+  ASSERT_TRUE(reset.accepted) << ErrorJson(*reset.error);
   EXPECT_EQ(controlled_execution.stop_count_value(), 0);
   EXPECT_EQ(controlled_execution.reset_count, 0);
   EXPECT_EQ(controlled_execution.retire_count.load(), retired_before + 1);
@@ -7665,9 +5597,7 @@ TEST_F(ExecutionKernelTest, AddressedStopFenceWinsLookaheadHandoffBeforeInterrup
                                          local_validation_engine, local_runtime_engine,
                                          {local_lookahead_engine});
   controlled_kernel.subscribe_events([&](const KernelEvent& event) {
-    const auto surface = event.details.find("surface");
-    if (event.type == KernelEventType::kCollisionDetected && surface != event.details.end() &&
-        surface->second == "addressed_runtime_collision_authority") {
+    if (event.type == KernelEventType::kCollisionDetected && error_surface_is(event, Surface::addressed_runtime_collision_authority)) {
       (void)fence_addressed_stop(controlled_kernel,
                                  addressed_execution_id.load(std::memory_order_acquire));
     }
@@ -7693,10 +5623,8 @@ TEST_F(ExecutionKernelTest, AddressedStopFenceWinsLookaheadHandoffBeforeInterrup
     std::unique_lock<std::mutex> lock(events_mutex);
     ASSERT_TRUE(events_changed.wait_for(lock, std::chrono::seconds(5), [&]() {
       return std::any_of(events.begin(), events.end(), [](const auto& event) {
-        const auto surface = event.details.find("surface");
         return event.type == KernelEventType::kCollisionDetected &&
-               surface != event.details.end() &&
-               surface->second == "addressed_runtime_collision_authority";
+               error_surface_is(event, Surface::addressed_runtime_collision_authority);
       });
     }));
   }
@@ -7713,9 +5641,7 @@ TEST_F(ExecutionKernelTest, AddressedStopFenceWinsLookaheadHandoffBeforeInterrup
     captured = events;
   }
   const auto handoff = std::find_if(captured.begin(), captured.end(), [](const auto& event) {
-    const auto surface = event.details.find("surface");
-    return event.type == KernelEventType::kCollisionDetected && surface != event.details.end() &&
-           surface->second == "addressed_runtime_collision_authority";
+    return event.type == KernelEventType::kCollisionDetected && error_surface_is(event, Surface::addressed_runtime_collision_authority);
   });
   const auto interrupted = std::find_if(captured.begin(), captured.end(), [](const auto& event) {
     return event.type == KernelEventType::kStateTransition &&
@@ -7792,9 +5718,8 @@ TEST_F(ExecutionKernelTest, CollisionLookahead_FutureCollisionSignalsAuthorityBe
     std::unique_lock<std::mutex> lock(events_mu);
     ASSERT_TRUE(events_cv.wait_for(lock, std::chrono::seconds(5), [&]() {
       return std::any_of(events.begin(), events.end(), [](const KernelEvent& event) {
-        const auto surface = event.details.find("surface");
         return event.type == KernelEventType::kCollisionDetected &&
-               surface != event.details.end() && surface->second == "observed_runtime_lookahead";
+               error_surface_is(event, Surface::observed_runtime_lookahead);
       });
     })) << "future collision did not reach kernel telemetry";
     captured_events = events;
@@ -7802,36 +5727,36 @@ TEST_F(ExecutionKernelTest, CollisionLookahead_FutureCollisionSignalsAuthorityBe
 
   const auto lookahead_event =
       std::find_if(captured_events.begin(), captured_events.end(), [](const KernelEvent& event) {
-        const auto surface = event.details.find("surface");
         return event.type == KernelEventType::kCollisionDetected &&
-               surface != event.details.end() && surface->second == "observed_runtime_lookahead";
+               error_surface_is(event, Surface::observed_runtime_lookahead);
       });
   ASSERT_NE(lookahead_event, captured_events.end());
-  EXPECT_EQ(lookahead_event->details.at("stop_authority_signalled"), "true");
-  EXPECT_EQ(lookahead_event->details.at("lookahead_checked_samples"), "8");
-  EXPECT_FALSE(lookahead_event->details.at("lookahead_sample_times_ns").empty());
-  EXPECT_TRUE(lookahead_event->details.contains("collision_result_first_failure_time_ns"));
+  const auto* evidence = aborted_of(lookahead_event->error);
+  ASSERT_NE(evidence, nullptr);
+  ASSERT_TRUE(evidence->lookahead);
+  EXPECT_EQ(evidence->lookahead->stop_authority_signalled, true);
+  EXPECT_EQ(evidence->lookahead->checked_samples, 8U);
+  EXPECT_TRUE(evidence->lookahead->first_failure_time_ns.has_value());
   // The addressed-owner handoff fact precedes telemetry; the participant
   // latches nothing locally.
   const auto handoff_event =
       std::find_if(captured_events.begin(), captured_events.end(), [&](const KernelEvent& event) {
-        const auto surface = event.details.find("surface");
         return event.type == KernelEventType::kCollisionDetected &&
-               event.execution_id == result.value() && surface != event.details.end() &&
-               surface->second == "addressed_runtime_collision_authority";
+               event.execution_id == result.value() && error_surface_is(event, Surface::addressed_runtime_collision_authority);
       });
   ASSERT_NE(handoff_event, captured_events.end());
   EXPECT_GT(handoff_event->sequence, 0u);
   EXPECT_LT(handoff_event->sequence, lookahead_event->sequence);
-  EXPECT_EQ(handoff_event->details.at("in_collision"), "true");
-  EXPECT_EQ(handoff_event->details.at("reason"), "runtime_lookahead_collision");
-  EXPECT_EQ(handoff_event->details.at("lookahead_cursor_valid"), "true");
-  EXPECT_EQ(handoff_event->details.at("lookahead_cursor_execution_generation"), "1");
-  EXPECT_EQ(handoff_event->details.at("collision_world_revision_id"),
-            lookahead_event->details.at("collision_world_revision_id"));
-  EXPECT_EQ(handoff_event->details.at("lookahead_cycle_deadline_ns"),
-            lookahead_event->details.at("lookahead_cycle_deadline_ns"));
-  EXPECT_FALSE(handoff_event->details.contains("lookahead_sample_times_ns"));
+  const auto* handoff = aborted_of(handoff_event->error);
+  ASSERT_NE(handoff, nullptr);
+  ASSERT_TRUE(handoff->lookahead);
+  EXPECT_EQ(handoff->in_collision, true);
+  EXPECT_TRUE(HasReason(*handoff_event->error, ErrorReason::runtime_lookahead_collision));
+  EXPECT_EQ(handoff->lookahead->cursor_valid, true);
+  EXPECT_EQ(handoff->lookahead->cursor_execution_generation, 1U);
+  EXPECT_EQ(handoff->lookahead->collision_world_revision_id,
+            evidence->lookahead->collision_world_revision_id);
+  EXPECT_EQ(handoff->lookahead->cycle_deadline_ns, evidence->lookahead->cycle_deadline_ns);
 
   // Lookahead has atomically claimed this dispatch; a late natural-completion
   // callback must not publish a terminal progress marker, even though the
@@ -7868,6 +5793,131 @@ TEST_F(ExecutionKernelTest, CollisionLookahead_FutureCollisionSignalsAuthorityBe
   EXPECT_EQ(ended_as(controlled_kernel), "completed");
   EXPECT_GE(local_runtime_engine->check_count.load(), 1);
   EXPECT_GE(local_lookahead_engine->check_count.load(), 1);
+}
+
+// OD-649: the occupancy map revision a lookahead pass checked reaches its
+// abort error, and that error's History form (the lean canonical value a
+// record holds) keeps it: absent without a map, and present when zero (the
+// empty map) or nonzero.
+TEST_F(ExecutionKernelTest, CollisionLookahead_AbortRecordsTheMapRevisionItChecked) {
+  class FixedMapSource final : public IOccupancyMapSource {
+   public:
+    explicit FixedMapSource(const std::uint64_t revision) : revision_(revision) {}
+    [[nodiscard]] OccupancyMapPin Read() const noexcept override { return {revision_, nullptr}; }
+
+   private:
+    std::uint64_t revision_;
+  };
+  const auto abort_with = [&](const std::optional<std::uint64_t> map_revision) -> ErrorDTO {
+    auto controlled_execution_owner = std::make_shared<ControlledExecution>();
+    ControlledExecution& controlled_execution = *controlled_execution_owner;
+    controlled_execution.enable_execution_progress_publication();
+    auto local_clock_owner = std::make_shared<ThreadSafeFakeClock>();
+    ThreadSafeFakeClock& local_clock = *local_clock_owner;
+    ThreadSafeManualScheduler local_scheduler;
+    auto local_cache_owner = std::make_shared<TrajectoryCache>(CacheConfig{10});
+    ExecutionKernelConfig config;
+    config.collision_monitor_period_ns = 10'000'000;
+    config.runtime_collision_immediate_query_budget_ns = 10'000'000;
+    // The driver below advances the fake clock one monitor period per try
+    // until it sees the permit; on a slow machine it may see it a try late.
+    // A budget far beyond its 100 tries keeps the pass from expiring before
+    // it pins the map (an expired pass checks no revision).
+    config.runtime_collision_lookahead_cycle_budget_ns = 10'000'000'000;
+    config.runtime_collision_lookahead_query_budget_ns = 10'000'000'000;
+    config.runtime_collision_lookahead_horizon_ns = 2'000'000'000;
+    config.runtime_collision_lookahead_max_samples = 8;
+    config.runtime_collision_lookahead_workers = 1;
+    config.runtime_collision_lookahead_workers_declared = true;
+    config.runtime_collision_lookahead_min_waypoints_for_parallel = 2;
+    auto local_collision_world_owner = std::make_shared<MockCollisionWorldPublisher>();
+    auto local_validation_engine = std::make_shared<MockCollisionEngine>();
+    auto local_runtime_engine = std::make_shared<MockCollisionEngine>();
+    auto local_lookahead_engine = std::make_shared<MockCollisionEngine>();
+    local_lookahead_engine->default_result = make_authoritative_collision_result();
+    std::mutex events_mu;
+    std::condition_variable events_cv;
+    std::vector<KernelEvent> events;
+    const auto controlled_kernel_storage = std::make_unique<ExecutionKernel>(
+        planner_owner, test_execution_kernel_ports(context_owner), controlled_execution_owner,
+        local_clock_owner, local_scheduler, local_cache_owner, config);
+    ExecutionKernel& controlled_kernel = *controlled_kernel_storage;
+    configure_runtime_collision_monitoring(controlled_kernel, local_collision_world_owner,
+                                           local_validation_engine, local_runtime_engine,
+                                           {local_lookahead_engine});
+    // After the monitoring setup, which installs a fresh test world.
+    if (map_revision) {
+      auto world = std::make_shared<CollisionWorldSnapshot>(*local_collision_world_owner->current_snapshot);
+      world->occupancy_map_source = std::make_shared<const FixedMapSource>(*map_revision);
+      local_collision_world_owner->current_snapshot = std::move(world);
+    }
+    controlled_kernel.subscribe_events([&](const KernelEvent& event) {
+      {
+        std::lock_guard<std::mutex> lock(events_mu);
+        events.push_back(event);
+      }
+      events_cv.notify_all();
+    });
+
+    auto result = prepare_and_dispatch(controlled_kernel, make_test_request());
+    EXPECT_TRUE(result.ok());
+    EXPECT_TRUE(controlled_execution.wait_until_execute_called());
+    EXPECT_TRUE(wait_for_state(controlled_kernel, ExecutionState::kExecuting));
+    EXPECT_TRUE(wait_for_pending_scheduler_work(local_scheduler));
+    const auto permit = drive_until_lookahead_permit_admitted(
+        controlled_kernel, local_clock, local_scheduler, config.collision_monitor_period_ns);
+    EXPECT_TRUE(permit.admitted);
+
+    ErrorDTO observed;
+    {
+      std::unique_lock<std::mutex> lock(events_mu);
+      const bool seen = events_cv.wait_for(lock, std::chrono::seconds(5), [&]() {
+        return std::any_of(events.begin(), events.end(), [](const KernelEvent& event) {
+          return event.type == KernelEventType::kCollisionDetected &&
+                 error_surface_is(event, Surface::observed_runtime_lookahead);
+        });
+      });
+      EXPECT_TRUE(seen) << "future collision did not reach kernel telemetry";
+      const auto event = std::find_if(events.begin(), events.end(), [](const KernelEvent& e) {
+        return e.type == KernelEventType::kCollisionDetected &&
+               error_surface_is(e, Surface::observed_runtime_lookahead);
+      });
+      if (event != events.end() && event->error) observed = *event->error;
+    }
+    controlled_execution.complete();
+    EXPECT_TRUE(controlled_kernel.wait_for_completion(2'000'000'000));
+    return observed;
+  };
+
+  for (const auto map_revision :
+       {std::optional<std::uint64_t>{}, std::optional<std::uint64_t>{0U},
+        std::optional<std::uint64_t>{7U}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "map revision " << (map_revision ? std::to_string(*map_revision) : "absent"));
+    const auto error = abort_with(map_revision);
+    const auto* facts = aborted_of(error);
+    ASSERT_NE(facts, nullptr);
+    ASSERT_TRUE(facts->lookahead);
+    // Only a pass that reached the collision check pins a map: an abort for
+    // another reason (a stale cursor, the deadline) would pass vacuously
+    // without a map and fail here with one.
+    EXPECT_TRUE(HasReason(error, ErrorReason::runtime_lookahead_collision)) << ErrorJson(error);
+    ASSERT_EQ(facts->lookahead->occupancy_map_revision.has_value(), map_revision.has_value())
+        << ErrorJson(error);
+    if (map_revision) {
+      EXPECT_EQ(facts->lookahead->occupancy_map_revision.value(), *map_revision);
+    }
+
+    // Encoded as History records it and decoded again.
+    const auto decoded = ErrorFromCanonicalValue(ErrorLeanCanonicalValue(error));
+    const auto* recorded = aborted_of(decoded);
+    ASSERT_NE(recorded, nullptr);
+    ASSERT_TRUE(recorded->lookahead);
+    EXPECT_EQ(recorded->lookahead->occupancy_map_revision.has_value(), map_revision.has_value());
+    if (map_revision) {
+      EXPECT_EQ(recorded->lookahead->occupancy_map_revision.value(), *map_revision);
+    }
+  }
 }
 
 TEST_F(ExecutionKernelTest, CollisionLookahead_NaturalCompletionTerminalHandoffFencesRacingResult) {
@@ -7935,8 +5985,9 @@ TEST_F(ExecutionKernelTest, CollisionLookahead_NaturalCompletionTerminalHandoffF
   {
     std::lock_guard<std::mutex> lock(events_mutex);
     EXPECT_FALSE(std::any_of(events.begin(), events.end(), [](const KernelEvent& event) {
-      const auto surface = event.details.find("surface");
-      return surface != event.details.end() && surface->second == "observed_runtime_lookahead" &&
+      return (error_surface_is(event, Surface::observed_runtime_lookahead) ||
+              (event.details.contains("surface") &&
+               event.details.at("surface") == "observed_runtime_lookahead")) &&
              (event.type == KernelEventType::kCollisionDetected ||
               event.type == KernelEventType::kErrorRaised);
     }));
@@ -8270,7 +6321,7 @@ TEST_F(ExecutionKernelTest,
   EXPECT_EQ(ended_as(controlled_kernel), "working:Executing");
   const auto latch = collisions.latest();
   ASSERT_TRUE(latch.has_value());
-  EXPECT_EQ(latch->at("reason"), "observed_state_incomplete");
+  EXPECT_TRUE(HasReason(*latch, ErrorReason::observed_state_incomplete)) << ErrorJson(*latch);
 }
 
 TEST_F(ExecutionKernelTest, CollisionMonitoring_StaleObservedStateFailsClosedBeforeEngineQuery) {
@@ -8315,12 +6366,14 @@ TEST_F(ExecutionKernelTest, CollisionMonitoring_StaleObservedStateFailsClosedBef
   EXPECT_EQ(ended_as(controlled_kernel), "working:Executing");
   const auto latch = collisions.latest();
   ASSERT_TRUE(latch.has_value());
-  EXPECT_EQ(latch->at("reason"), "stale_observed_robot_state");
-  EXPECT_EQ(latch->at("observed_state_age_ns"), "20000000");
-  EXPECT_EQ(latch->at("cause"), "stale_observed_robot_state");
-  EXPECT_EQ(latch->at("monitor_reason"), "stale_observed_robot_state");
-  EXPECT_EQ(latch->at("sample_age_ns"), "20000000");
-  EXPECT_EQ(latch->at("in_collision"), "false");
+  EXPECT_TRUE(HasReason(*latch, ErrorReason::stale_observed_robot_state)) << ErrorJson(*latch);
+  const auto* stale = aborted_of(latch);
+  ASSERT_NE(stale, nullptr);
+  ASSERT_TRUE(stale->observed_state);
+  EXPECT_EQ(stale->observed_state->age_ns, 20000000U);
+  // CHANGED-BY: error-text slice (OD-516/518): cause, monitor_reason and
+  // sample_age_ns were duplicates of the reason and observed_state->age_ns.
+  EXPECT_EQ(stale->in_collision, false);
 }
 
 TEST_F(ExecutionKernelTest, CollisionMonitoring_SampleReceivedAfterTickBoundaryIsCurrent) {
@@ -8597,30 +6650,33 @@ TEST_F(ExecutionKernelTest, CollisionMonitoring_ContactReleasePenetrationIncreas
   EXPECT_EQ(ended_as(controlled_kernel), "working:Executing");
   const auto latch = collisions.latest();
   ASSERT_TRUE(latch.has_value());
-  EXPECT_EQ(latch->at("reason"), "runtime_contact_release_penetration_increased");
-  EXPECT_EQ(latch->at("contact_a"), pair.body_a);
-  EXPECT_EQ(latch->at("contact_b"), pair.body_b);
+  EXPECT_TRUE(HasReason(*latch, ErrorReason::runtime_contact_release_penetration_increased)) << ErrorJson(*latch);
+  ASSERT_NE(aborted_of(latch), nullptr);
+  ASSERT_TRUE(aborted_of(latch)->collision_result);
+  EXPECT_EQ(aborted_of(latch)->collision_result->first_failure_pair,
+            (std::vector<std::string>{pair.body_a, pair.body_b}));
   std::lock_guard<std::mutex> events_lock(events_mutex);
   const auto violation_event =
       std::find_if(events.begin(), events.end(), [](const KernelEvent& event) {
         return event.type == KernelEventType::kContactRuleViolation;
       });
   ASSERT_NE(violation_event, events.end());
-  EXPECT_EQ(violation_event->details.at("surface"), "observed_runtime_monitor");
-  EXPECT_EQ(violation_event->details.at("policy_mode"), "release");
-  EXPECT_EQ(violation_event->details.at("release_evidence_mode"), "signed_penetration");
-  EXPECT_EQ(violation_event->details.at("contact_body_a"), pair.body_a);
-  EXPECT_EQ(violation_event->details.at("contact_body_b"), pair.body_b);
-  EXPECT_EQ(violation_event->details.at("contact_present"), "true");
-  EXPECT_EQ(violation_event->details.at("initial_contact_pair_count"), "1");
-  EXPECT_EQ(violation_event->details.at("current_contact_pair_count"), "1");
-  EXPECT_EQ(violation_event->details.at("distance_request_mode"), "selected_colliding_pairs");
-  EXPECT_EQ(violation_event->details.at("evaluated_distance_pair_count"), "1");
-  EXPECT_EQ(violation_event->details.at("response"), "preempt_trajectory");
-  EXPECT_EQ(violation_event->details.at("classification"), "blocking_collision");
-  EXPECT_DOUBLE_EQ(std::stod(violation_event->details.at("penetration_depth_m")), 0.006);
-  EXPECT_EQ(violation_event->details.find("max_penetration_m"),
-            violation_event->details.end());
+  EXPECT_EQ(rule_of(*violation_event).surface, Surface::observed_runtime_monitor);
+  EXPECT_EQ(rule_of(*violation_event).policy_mode, PolicyMode::release);
+  EXPECT_EQ(rule_of(*violation_event).release_evidence_mode,
+            ReleaseEvidenceMode::signed_penetration);
+  EXPECT_EQ(rule_of(*violation_event).contact_body_a, pair.body_a);
+  EXPECT_EQ(rule_of(*violation_event).contact_body_b, pair.body_b);
+  EXPECT_EQ(rule_of(*violation_event).contact_present, true);
+  EXPECT_EQ(rule_of(*violation_event).initial_contact_pair_count, 1U);
+  EXPECT_EQ(rule_of(*violation_event).current_contact_pair_count, 1U);
+  EXPECT_EQ(rule_of(*violation_event).distance_request_mode,
+            DistanceRequestMode::selected_colliding_pairs);
+  EXPECT_EQ(rule_of(*violation_event).evaluated_distance_pair_count, 1U);
+  EXPECT_EQ(rule_of(*violation_event).response, ContactResponse::preempt_trajectory);
+  EXPECT_EQ(rule_of(*violation_event).classification, PairClassification::blocking_collision);
+  EXPECT_DOUBLE_EQ(rule_of(*violation_event).penetration_depth_m.value_or(-1.0), 0.006);
+  EXPECT_FALSE(rule_of(*violation_event).max_penetration_m.has_value());
 }
 
 TEST_F(ExecutionKernelTest, CollisionMonitoring_BoundedPenetrationEvaluatesLaterFirstContact) {
@@ -8689,19 +6745,20 @@ TEST_F(ExecutionKernelTest, CollisionMonitoring_BoundedPenetrationEvaluatesLater
   std::lock_guard<std::mutex> events_lock(events_mutex);
   const auto violation = std::find_if(events.begin(), events.end(), [](const KernelEvent& event) {
     return event.type == KernelEventType::kContactRuleViolation &&
-           event.details.at("policy_mode") == "contact";
+           rule_of(event).policy_mode == PolicyMode::contact;
   });
   ASSERT_NE(violation, events.end());
-  EXPECT_EQ(violation->details.at("collision_rule_id"), "bounded-runtime-contact");
-  EXPECT_EQ(violation->details.at("initial_contact_pair_count"), "0");
-  EXPECT_EQ(violation->details.at("current_contact_pair_count"), "1");
-  EXPECT_EQ(violation->details.at("contact_present"), "true");
-  EXPECT_EQ(violation->details.at("distance_request_mode"), "selected_colliding_pairs");
-  EXPECT_EQ(violation->details.at("evaluated_distance_pair_count"), "1");
-  EXPECT_DOUBLE_EQ(std::stod(violation->details.at("penetration_depth_m")), 0.006);
-  EXPECT_DOUBLE_EQ(std::stod(violation->details.at("max_penetration_m")), 0.005);
-  EXPECT_EQ(violation->details.at("within_penetration_bound"), "false");
-  EXPECT_EQ(violation->details.find("release_evidence_mode"), violation->details.end());
+  EXPECT_EQ(rule_of(*violation).collision_rule_id, "bounded-runtime-contact");
+  EXPECT_EQ(rule_of(*violation).initial_contact_pair_count, 0U);
+  EXPECT_EQ(rule_of(*violation).current_contact_pair_count, 1U);
+  EXPECT_EQ(rule_of(*violation).contact_present, true);
+  EXPECT_EQ(rule_of(*violation).distance_request_mode,
+            DistanceRequestMode::selected_colliding_pairs);
+  EXPECT_EQ(rule_of(*violation).evaluated_distance_pair_count, 1U);
+  EXPECT_DOUBLE_EQ(rule_of(*violation).penetration_depth_m.value_or(-1.0), 0.006);
+  EXPECT_DOUBLE_EQ(rule_of(*violation).max_penetration_m.value_or(-1.0), 0.005);
+  EXPECT_EQ(rule_of(*violation).within_penetration_bound, false);
+  EXPECT_FALSE(rule_of(*violation).release_evidence_mode.has_value());
 }
 
 TEST_F(ExecutionKernelTest,
@@ -8767,26 +6824,28 @@ TEST_F(ExecutionKernelTest,
 
   std::lock_guard<std::mutex> events_lock(events_mutex);
   const auto violation = std::find_if(events.begin(), events.end(), [](const KernelEvent& event) {
-    const auto reason = event.details.find("violation_reason");
     return event.type == KernelEventType::kContactRuleViolation &&
-           reason != event.details.end() && reason->second == "missing_contact_release_clearance";
+           rule_of(event).contact_rule_violation ==
+               ErrorReason::missing_contact_release_clearance;
   });
   ASSERT_NE(violation, events.end());
-  ASSERT_NE(violation->details.find("policy_mode"), violation->details.end());
-  EXPECT_EQ(violation->details.at("policy_mode"), "contact");
-  EXPECT_EQ(violation->details.at("violation_reason"), "missing_contact_release_clearance");
-  ASSERT_NE(violation->details.find("collision_rule_id"), violation->details.end());
-  EXPECT_EQ(violation->details.at("collision_rule_id"), "bounded-runtime-missing-clearance");
-  EXPECT_EQ(violation->details.at("contact_body_b"), "scene/insert/shape/0");
-  EXPECT_EQ(violation->details.at("contact_present"), "true");
-  EXPECT_EQ(violation->details.at("distance_request_mode"), "selected_colliding_pairs");
-  EXPECT_EQ(violation->details.at("evaluated_distance_pair_count"), "0");
-  EXPECT_EQ(violation->details.at("classification"), "diagnostic_incomplete");
-  ASSERT_NE(violation->details.find("max_penetration_m"), violation->details.end());
-  EXPECT_DOUBLE_EQ(std::stod(violation->details.at("max_penetration_m")), 0.005);
-  EXPECT_EQ(violation->details.find("within_penetration_bound"), violation->details.end());
-  EXPECT_EQ(violation->details.find("penetration_depth_m"), violation->details.end());
-  EXPECT_EQ(violation->details.find("current_penetration_m"), violation->details.end());
+  ASSERT_TRUE(rule_of(*violation).policy_mode.has_value());
+  EXPECT_EQ(rule_of(*violation).policy_mode, PolicyMode::contact);
+  EXPECT_EQ(rule_of(*violation).contact_rule_violation,
+            ErrorReason::missing_contact_release_clearance);
+  ASSERT_FALSE(rule_of(*violation).collision_rule_id.empty());
+  EXPECT_EQ(rule_of(*violation).collision_rule_id, "bounded-runtime-missing-clearance");
+  EXPECT_EQ(rule_of(*violation).contact_body_b, "scene/insert/shape/0");
+  EXPECT_EQ(rule_of(*violation).contact_present, true);
+  EXPECT_EQ(rule_of(*violation).distance_request_mode,
+            DistanceRequestMode::selected_colliding_pairs);
+  EXPECT_EQ(rule_of(*violation).evaluated_distance_pair_count, 0U);
+  EXPECT_EQ(rule_of(*violation).classification, PairClassification::diagnostic_incomplete);
+  ASSERT_TRUE(rule_of(*violation).max_penetration_m.has_value());
+  EXPECT_DOUBLE_EQ(rule_of(*violation).max_penetration_m.value_or(-1.0), 0.005);
+  EXPECT_FALSE(rule_of(*violation).within_penetration_bound.has_value());
+  EXPECT_FALSE(rule_of(*violation).penetration_depth_m.has_value());
+  EXPECT_FALSE(rule_of(*violation).current_penetration_m.has_value());
 }
 
 TEST_F(ExecutionKernelTest, Execute_ContactRuleInstallsExactlyItsPairsForTheMove) {
@@ -8805,7 +6864,7 @@ TEST_F(ExecutionKernelTest, Execute_ContactRuleInstallsExactlyItsPairsForTheMove
                     CollisionContactRule{0.002, 0.75, std::nullopt}}};
 
   const auto result = execute_sync(request);
-  ASSERT_TRUE(result.ok()) << result.error().code << ": " << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code << ": " << ErrorJson(result.error());
   EXPECT_EQ(ended_as(kernel), "completed");
   ASSERT_TRUE(planner.last_request.retained_collision_policy);
   const auto& effective_policy = *planner.last_request.retained_collision_policy;
@@ -8847,7 +6906,7 @@ TEST_F(ExecutionKernelTest, Execute_ReleaseRuleInstallsExactlyItsPairsForTheMove
                     departure}};
 
   const auto result = execute_sync(request);
-  ASSERT_TRUE(result.ok()) << result.error().code << ": " << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code << ": " << ErrorJson(result.error());
   EXPECT_EQ(ended_as(kernel), "completed");
   ASSERT_TRUE(planner.last_request.retained_collision_policy);
   const auto& effective_policy = *planner.last_request.retained_collision_policy;
@@ -8879,14 +6938,16 @@ TEST_F(ExecutionKernelTest, Execute_RefusesRulesThatOverlapOrNameNothing) {
   auto refused = execute_sync(overlapping);
   ASSERT_FALSE(refused.ok());
   EXPECT_EQ(refused.error().code, kErrorInvalidCollisionRule);
-  EXPECT_EQ(refused.error().details.at("reason"), "collision_rules_overlap");
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::collision_rules_overlap));
 
   auto unresolved = make_test_request("unresolved_rule");
   unresolved.collision_rules = {rule("absent_object", "absent")};
   refused = execute_sync(unresolved);
   ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().details.at("reason"), "collision_rule_selection_unresolved");
-  EXPECT_EQ(refused.error().details.at("collision_rule_id"), "absent_object");
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::collision_rule_selection_unresolved));
+  const auto* unresolved_rule = DetailsOf<link::ErrorDetailsCollisionT>(refused.error());
+  ASSERT_NE(unresolved_rule, nullptr);
+  EXPECT_EQ(unresolved_rule->collision_rule_id, "absent_object");
   EXPECT_EQ(execution.execute_count, 0);
 }
 
@@ -9005,31 +7066,32 @@ TEST_F(ExecutionKernelTest, CollisionMonitoring_WindowedContactRulePenetrationEx
   EXPECT_EQ(ended_as(controlled_kernel), "working:Executing");
   const auto latch = collisions.latest();
   ASSERT_TRUE(latch.has_value());
-  EXPECT_EQ(latch->at("reason"), "runtime_collision_detected");
-  EXPECT_EQ(latch->at("collision_result_raw_contact_rule_violation"),
+  EXPECT_TRUE(HasReason(*latch, ErrorReason::runtime_collision_detected)) << ErrorJson(*latch);
+  EXPECT_EQ(raw_diagnostic(latch, "contact_rule_violation"),
             "contact_penetration_exceeded");
-  EXPECT_EQ(latch->at("collision_result_raw_contact_rule_id"), kRuleId);
+  EXPECT_EQ(raw_diagnostic(latch, "contact_rule_id"), kRuleId);
 
   std::lock_guard<std::mutex> events_lock(events_mutex);
   const auto violation = std::find_if(events.begin(), events.end(), [](const KernelEvent& event) {
     return event.type == KernelEventType::kContactRuleViolation &&
-           event.details.at("violation_reason") == "contact_penetration_exceeded";
+           rule_of(event).contact_rule_violation == ErrorReason::contact_penetration_exceeded;
   });
   ASSERT_NE(violation, events.end());
-  EXPECT_EQ(violation->details.at("collision_rule_id"), kRuleId);
-  EXPECT_EQ(violation->details.at("policy_mode"), "contact");
-  EXPECT_EQ(violation->details.at("contact_body_a"), pair.body_a);
-  EXPECT_EQ(violation->details.at("contact_body_b"), pair.body_b);
-  EXPECT_EQ(violation->details.at("contact_present"), "true");
-  EXPECT_EQ(violation->details.at("distance_request_mode"), "selected_colliding_pairs");
-  EXPECT_EQ(violation->details.at("evaluated_distance_pair_count"), "1");
-  EXPECT_DOUBLE_EQ(std::stod(violation->details.at("max_penetration_m")), 0.002);
-  EXPECT_DOUBLE_EQ(std::stod(violation->details.at("penetration_depth_m")), 0.006);
-  EXPECT_EQ(violation->details.find("initial_contact_pair_count"), violation->details.end());
-  EXPECT_EQ(violation->details.find("current_contact_pair_count"), violation->details.end());
-  EXPECT_EQ(violation->details.find("within_penetration_bound"), violation->details.end());
-  EXPECT_EQ(violation->details.at("response"), "preempt_trajectory");
-  EXPECT_EQ(violation->details.at("classification"), "blocking_collision");
+  EXPECT_EQ(rule_of(*violation).collision_rule_id, kRuleId);
+  EXPECT_EQ(rule_of(*violation).policy_mode, PolicyMode::contact);
+  EXPECT_EQ(rule_of(*violation).contact_body_a, pair.body_a);
+  EXPECT_EQ(rule_of(*violation).contact_body_b, pair.body_b);
+  EXPECT_EQ(rule_of(*violation).contact_present, true);
+  EXPECT_EQ(rule_of(*violation).distance_request_mode,
+            DistanceRequestMode::selected_colliding_pairs);
+  EXPECT_EQ(rule_of(*violation).evaluated_distance_pair_count, 1U);
+  EXPECT_DOUBLE_EQ(rule_of(*violation).max_penetration_m.value_or(-1.0), 0.002);
+  EXPECT_DOUBLE_EQ(rule_of(*violation).penetration_depth_m.value_or(-1.0), 0.006);
+  EXPECT_FALSE(rule_of(*violation).initial_contact_pair_count.has_value());
+  EXPECT_FALSE(rule_of(*violation).current_contact_pair_count.has_value());
+  EXPECT_FALSE(rule_of(*violation).within_penetration_bound.has_value());
+  EXPECT_EQ(rule_of(*violation).response, ContactResponse::preempt_trajectory);
+  EXPECT_EQ(rule_of(*violation).classification, PairClassification::blocking_collision);
 }
 
 TEST_F(ExecutionKernelTest,
@@ -9098,11 +7160,13 @@ TEST_F(ExecutionKernelTest,
   EXPECT_EQ(ended_as(controlled_kernel), "working:Executing");
   const auto latch = collisions.latest();
   ASSERT_TRUE(latch.has_value());
-  EXPECT_EQ(latch->at("collision_result_raw_contact_rule_violation"),
+  EXPECT_EQ(raw_diagnostic(latch, "contact_rule_violation"),
             "contact_penetration_exceeded");
-  EXPECT_EQ(latch->at("collision_result_first_failure_pair"),
-            "component/arm/model/arm_model/body/right_finger/collision/0 <-> "
-            "scene/graspable/shape/0");
+  ASSERT_NE(aborted_of(latch), nullptr);
+  ASSERT_TRUE(aborted_of(latch)->collision_result);
+  EXPECT_EQ(aborted_of(latch)->collision_result->first_failure_pair,
+            (std::vector<std::string>{"component/arm/model/arm_model/body/right_finger/collision/0",
+                                      "scene/graspable/shape/0"}));
 }
 
 TEST_F(ExecutionKernelTest, CollisionMonitoring_WindowedContactRuleMissingClearanceFailsClosed) {
@@ -9173,29 +7237,30 @@ TEST_F(ExecutionKernelTest, CollisionMonitoring_WindowedContactRuleMissingCleara
   EXPECT_EQ(ended_as(controlled_kernel), "working:Executing");
   const auto latch = collisions.latest();
   ASSERT_TRUE(latch.has_value());
-  EXPECT_EQ(latch->at("collision_result_raw_contact_rule_violation"),
+  EXPECT_EQ(raw_diagnostic(latch, "contact_rule_violation"),
             "missing_grasp_contact_clearance");
 
   std::lock_guard<std::mutex> events_lock(events_mutex);
   const auto violation = std::find_if(events.begin(), events.end(), [](const KernelEvent& event) {
     return event.type == KernelEventType::kContactRuleViolation &&
-           event.details.at("violation_reason") == "missing_grasp_contact_clearance";
+           rule_of(event).contact_rule_violation == ErrorReason::missing_grasp_contact_clearance;
   });
   ASSERT_NE(violation, events.end());
-  EXPECT_EQ(violation->details.at("collision_rule_id"), kRuleId);
-  EXPECT_EQ(violation->details.at("policy_mode"), "contact");
-  EXPECT_EQ(violation->details.at("contact_body_a"), pair.body_a);
-  EXPECT_EQ(violation->details.at("contact_body_b"), pair.body_b);
-  EXPECT_EQ(violation->details.at("contact_present"), "true");
-  EXPECT_EQ(violation->details.at("distance_request_mode"), "selected_colliding_pairs");
-  EXPECT_EQ(violation->details.at("evaluated_distance_pair_count"), "0");
-  EXPECT_DOUBLE_EQ(std::stod(violation->details.at("max_penetration_m")), 0.002);
-  EXPECT_EQ(violation->details.at("response"), "preempt_trajectory");
-  EXPECT_EQ(violation->details.at("classification"), "diagnostic_incomplete");
-  EXPECT_EQ(violation->details.find("penetration_depth_m"), violation->details.end());
-  EXPECT_EQ(violation->details.find("initial_contact_pair_count"), violation->details.end());
-  EXPECT_EQ(violation->details.find("current_contact_pair_count"), violation->details.end());
-  EXPECT_EQ(violation->details.find("within_penetration_bound"), violation->details.end());
+  EXPECT_EQ(rule_of(*violation).collision_rule_id, kRuleId);
+  EXPECT_EQ(rule_of(*violation).policy_mode, PolicyMode::contact);
+  EXPECT_EQ(rule_of(*violation).contact_body_a, pair.body_a);
+  EXPECT_EQ(rule_of(*violation).contact_body_b, pair.body_b);
+  EXPECT_EQ(rule_of(*violation).contact_present, true);
+  EXPECT_EQ(rule_of(*violation).distance_request_mode,
+            DistanceRequestMode::selected_colliding_pairs);
+  EXPECT_EQ(rule_of(*violation).evaluated_distance_pair_count, 0U);
+  EXPECT_DOUBLE_EQ(rule_of(*violation).max_penetration_m.value_or(-1.0), 0.002);
+  EXPECT_EQ(rule_of(*violation).response, ContactResponse::preempt_trajectory);
+  EXPECT_EQ(rule_of(*violation).classification, PairClassification::diagnostic_incomplete);
+  EXPECT_FALSE(rule_of(*violation).penetration_depth_m.has_value());
+  EXPECT_FALSE(rule_of(*violation).initial_contact_pair_count.has_value());
+  EXPECT_FALSE(rule_of(*violation).current_contact_pair_count.has_value());
+  EXPECT_FALSE(rule_of(*violation).within_penetration_bound.has_value());
 }
 
 TEST_F(ExecutionKernelTest, CollisionMonitoring_WindowedContactRuleUnexpectedPairFailsClosed) {
@@ -9264,9 +7329,11 @@ TEST_F(ExecutionKernelTest, CollisionMonitoring_WindowedContactRuleUnexpectedPai
   EXPECT_EQ(ended_as(controlled_kernel), "working:Executing");
   const auto latch = collisions.latest();
   ASSERT_TRUE(latch.has_value());
-  EXPECT_EQ(latch->at("reason"), "runtime_collision_monitor_inconclusive");
-  EXPECT_EQ(latch->find("collision_result_raw_contact_rule_violation"), latch->end());
-  EXPECT_EQ(latch->find("collision_result_first_failure_pair"), latch->end());
+  EXPECT_TRUE(HasReason(*latch, ErrorReason::runtime_collision_monitor_inconclusive)) << ErrorJson(*latch);
+  EXPECT_EQ(raw_diagnostic(latch, "contact_rule_violation"), "");
+  ASSERT_NE(aborted_of(latch), nullptr);
+  EXPECT_TRUE(!aborted_of(latch)->collision_result ||
+              aborted_of(latch)->collision_result->first_failure_pair.empty());
 
   std::lock_guard<std::mutex> events_lock(events_mutex);
   EXPECT_EQ(std::find_if(events.begin(), events.end(),
@@ -9330,7 +7397,7 @@ TEST_F(ExecutionKernelTest, CollisionMonitoring_WindowedContactRuleHeldAcrossTic
     controlled_execution.set_progress(0.5, {0.5, 0.5}, local_clock.now());
     ASSERT_TRUE(controlled_kernel.collision_check_tick().ok());
     EXPECT_FALSE(collisions.latest().has_value())
-        << collisions.latest()->at("reason");
+        << ErrorJson(*collisions.latest());
   }
   EXPECT_EQ(local_runtime_engine->check_count.load(), baseline_checks + 3);
   EXPECT_EQ(controlled_execution.stop_count_value(), 0);
@@ -9395,7 +7462,7 @@ TEST_F(ExecutionKernelTest, CollisionMonitoring_ReleaseRuleKeepsItsPairs) {
     controlled_execution.set_progress(0.5, {0.5, 0.5}, local_clock.now());
     ASSERT_TRUE(controlled_kernel.collision_check_tick().ok());
     EXPECT_FALSE(collisions.latest().has_value())
-        << collisions.latest()->at("reason");
+        << ErrorJson(*collisions.latest());
   }
   EXPECT_EQ(controlled_execution.stop_count_value(), 0);
   EXPECT_EQ(controlled_kernel.get_status().state, ExecutionState::kExecuting);
@@ -9451,7 +7518,7 @@ TEST_F(ExecutionKernelTest,
   local_clock.advance(10'000'000);
   controlled_execution.set_progress(0.5, {0.5, 0.5}, local_clock.now());
   ASSERT_TRUE(controlled_kernel.collision_check_tick().ok());
-  ASSERT_FALSE(collisions.latest().has_value()) << collisions.latest()->at("reason");
+  ASSERT_FALSE(collisions.latest().has_value()) << ErrorJson(*collisions.latest());
 
   // Mid-move a new Scene arrives: a new world revision with an extra body and
   // a new published policy revision without the rule.
@@ -9476,7 +7543,7 @@ TEST_F(ExecutionKernelTest,
     local_runtime_engine->default_result = make_pair_collision_result(pair, clearance);
     controlled_execution.set_progress(0.5, {0.5, 0.5}, local_clock.now());
     ASSERT_TRUE(controlled_kernel.collision_check_tick().ok());
-    EXPECT_FALSE(collisions.latest().has_value()) << collisions.latest()->at("reason");
+    EXPECT_FALSE(collisions.latest().has_value()) << ErrorJson(*collisions.latest());
     expect_collision_world_revision(local_runtime_engine->last_collision_world_revision,
                                     fresh_revision);
   }
@@ -9487,14 +7554,311 @@ TEST_F(ExecutionKernelTest,
   ASSERT_TRUE(controlled_kernel.collision_check_tick().ok());
   const auto latch = collisions.latest();
   ASSERT_TRUE(latch.has_value());
-  EXPECT_EQ(latch->at("collision_result_raw_contact_rule_violation"),
+  EXPECT_EQ(raw_diagnostic(latch, "contact_rule_violation"),
             "contact_penetration_exceeded");
-  EXPECT_EQ(latch->at("collision_result_raw_contact_rule_id"), kRuleId);
-  EXPECT_EQ(latch->at("collision_world_revision_id"),
-            std::to_string(fresh_revision.revision_id));
+  EXPECT_EQ(raw_diagnostic(latch, "contact_rule_id"), kRuleId);
+  ASSERT_NE(aborted_of(latch), nullptr);
+  ASSERT_TRUE(aborted_of(latch)->runtime_monitor);
+  EXPECT_EQ(aborted_of(latch)->runtime_monitor->collision_world_revision_id,
+            fresh_revision.revision_id);
 
   controlled_execution.complete();
   controlled_kernel.wait_for_completion();
+}
+
+class DispatchedContactPolicyTest : public ExecutionKernelTest {
+ protected:
+  std::shared_ptr<ControlledExecution> backend = std::make_shared<ControlledExecution>();
+  std::shared_ptr<ThreadSafeFakeClock> tick_clock = std::make_shared<ThreadSafeFakeClock>();
+  ThreadSafeManualScheduler tick_scheduler;
+  std::shared_ptr<MockCollisionWorldPublisher> publisher =
+      std::make_shared<MockCollisionWorldPublisher>();
+  std::shared_ptr<MockCollisionEngine> validation = std::make_shared<MockCollisionEngine>();
+  std::shared_ptr<MockCollisionEngine> runtime = std::make_shared<MockCollisionEngine>();
+  ExecutionKernel controlled{planner_owner, test_execution_kernel_ports(context_owner), backend,
+                             tick_clock, tick_scheduler,
+                             std::make_shared<TrajectoryCache>(CacheConfig{10})};
+  CollisionDetailsRecorder collisions{controlled};
+
+  void SetUp() override {
+    ExecutionKernelTest::SetUp();
+    configure_runtime_collision_monitoring(controlled, publisher, validation, runtime);
+  }
+
+  void dispatch_without_move_rules() {
+    const auto request = make_test_request();
+    ASSERT_TRUE(request.collision_rules.empty());
+    ASSERT_TRUE(publisher->current_policy.has_value());
+    ASSERT_TRUE(publisher->current_policy->contact_rules.empty());
+    ASSERT_TRUE(prepare_and_dispatch(controlled, request).ok());
+    ASSERT_TRUE(backend->wait_until_execute_called());
+    ASSERT_TRUE(wait_for_state(controlled, ExecutionState::kExecuting));
+  }
+
+  void observe(double progress, const CollisionResult& result) {
+    runtime->default_result = result;
+    const auto before = runtime->check_count.load();
+    tick_clock->advance(10'000'000);
+    backend->set_progress(progress, {progress, 0.75}, tick_clock->now());
+    ASSERT_TRUE(controlled.collision_check_tick().ok());
+    ASSERT_EQ(runtime->check_count.load(), before + 1);
+  }
+
+  void TearDown() override {
+    backend->complete();
+    EXPECT_TRUE(controlled.wait_for_completion(1'000'000'000));
+    ExecutionKernelTest::TearDown();
+  }
+};
+
+TEST_F(DispatchedContactPolicyTest, AutomaticStartReleaseAllowsTickOneAndFaultsOnRecontact) {
+  const auto pair = install_carried_start_contact(*publisher, *validation);
+  ASSERT_NO_FATAL_FAILURE(dispatch_without_move_rules());
+
+  const auto touching = touching_at_zero_depth(pair);
+  ASSERT_NO_FATAL_FAILURE(observe(0.25, touching));
+  ASSERT_FALSE(collisions.latest().has_value()) << ErrorJson(*collisions.latest());
+  ASSERT_NO_FATAL_FAILURE(observe(0.50, make_pair_collision_result(pair, 0.01)));
+  ASSERT_FALSE(collisions.latest().has_value()) << ErrorJson(*collisions.latest());
+  ASSERT_NO_FATAL_FAILURE(observe(0.75, touching));
+
+  const auto fault = collisions.latest();
+  const auto* aborted = aborted_of(fault);
+  ASSERT_NE(aborted, nullptr);
+  ASSERT_TRUE(aborted->runtime_monitor);
+  ASSERT_TRUE(aborted->contact_rule);
+  const auto& rule = *aborted->contact_rule;
+  EXPECT_EQ(rule.collision_rule_id, "automatic_start_release");
+  EXPECT_EQ(rule.policy_mode, PolicyMode::release);
+  EXPECT_EQ(rule.contact_rule_violation, ErrorReason::recontact_after_release);
+  EXPECT_EQ(rule.contact_body_a, pair.body_a);
+  EXPECT_EQ(rule.contact_body_b, pair.body_b);
+}
+
+TEST_F(DispatchedContactPolicyTest, CellContactDepthLimitIsEnforcedAtRuntime) {
+  install_mock_contact_rule_world(*publisher, "graspable", {"left_finger", "right_finger"});
+  const CollisionPairId pair{"component/arm/model/arm_model/body/left_finger/collision/0",
+                             "component/arm/model/arm_model/body/right_finger/collision/0"};
+  auto rules = cell_clearance_rules(0.0);
+  rules.push_back(CollisionRule{"finger_depth",
+                                {CollisionRuleResolvedBodiesSelection{{pair.body_a}}},
+                                {CollisionRuleResolvedBodiesSelection{{pair.body_b}}},
+                                CollisionContactRule{0.002, 0.0, std::nullopt}});
+  controlled.set_collision_rules(std::move(rules));
+  ASSERT_NO_FATAL_FAILURE(dispatch_without_move_rules());
+
+  ASSERT_NO_FATAL_FAILURE(observe(0.25, make_pair_collision_result(pair, -0.001)));
+  ASSERT_FALSE(collisions.latest().has_value()) << ErrorJson(*collisions.latest());
+  ASSERT_NO_FATAL_FAILURE(observe(0.50, make_pair_collision_result(pair, -0.006)));
+
+  const auto fault = collisions.latest();
+  const auto* aborted = aborted_of(fault);
+  ASSERT_NE(aborted, nullptr);
+  ASSERT_TRUE(aborted->runtime_monitor);
+  ASSERT_TRUE(aborted->contact_rule);
+  const auto& rule = *aborted->contact_rule;
+  EXPECT_EQ(rule.collision_rule_id, "finger_depth");
+  EXPECT_EQ(rule.policy_mode, PolicyMode::contact);
+  EXPECT_EQ(rule.contact_rule_violation, ErrorReason::contact_penetration_exceeded);
+  EXPECT_DOUBLE_EQ(rule.max_penetration_m.value_or(-1.0), 0.002);
+  EXPECT_DOUBLE_EQ(rule.current_penetration_m.value_or(-1.0), 0.006);
+}
+
+TEST_F(DispatchedContactPolicyTest, AttachedObjectSelectorGainsSupportPairDuringMotion) {
+  const auto tool = make_test_robot_link_body("tool0");
+  auto part = make_observed_box_body("part", make_test_pose(), "part-free");
+  const auto support = make_observed_box_body("support", make_test_pose(), "support");
+  const CollisionPairId pair{part.body_id, support.body_id};
+  auto world = make_test_collision_world_snapshot();
+  world.bodies = {tool, part, support};
+  world.body_count = 3;
+  world.geometry_count = 3;
+  world.component_model_body_count = 1;
+  world.scene_resource_count = 2;
+  publisher->current_snapshot = std::make_shared<const CollisionWorldSnapshot>(world);
+  auto policy = make_test_collision_policy_snapshot();
+  policy.static_body_ids = {part.body_id, support.body_id};
+  publisher->current_policy = policy;
+  controlled.set_collision_validation_policy_snapshot(policy);
+
+  // The selector matches nothing at admission. Only the cell supplies a rule.
+  auto rules = cell_clearance_rules(0.0);
+  rules.push_back(CollisionRule{"carried_on_support",
+                                {CollisionRuleAttachedObjectSelection{ControllableComponentId("arm")}},
+                                {CollisionRuleSceneObjectsSelection{}},
+                                CollisionContactRule{0.002, 0.0, std::nullopt}});
+  controlled.set_collision_rules(std::move(rules));
+  ASSERT_NO_FATAL_FAILURE(dispatch_without_move_rules());
+  ASSERT_NO_FATAL_FAILURE(observe(0.25, make_pair_collision_result(pair, 0.01)));
+  ASSERT_FALSE(collisions.latest().has_value()) << ErrorJson(*collisions.latest());
+
+  // Attach without changing the move or adding a rule to the published policy.
+  part.parent_body_id = tool.body_id;
+  part.frame_id = tool.body_id;
+  part.body_content_hash = "part-attached";
+  world.bodies = {tool, part, support};
+  world.revision = {world.revision.revision_id + 1, test_digest("world-after-attach")};
+  publisher->current_snapshot = std::make_shared<const CollisionWorldSnapshot>(world);
+  policy.static_body_ids = {support.body_id};
+  policy.allowed_touch_link_pairs = {CollisionPairId{tool.body_id, part.body_id}};
+  policy.revision.revision_id = 2;
+  policy.revision.content_hash = test_digest("policy-after-attach");
+  publisher->current_policy = policy;
+
+  ASSERT_NO_FATAL_FAILURE(observe(0.50, make_pair_collision_result(pair, -0.001)));
+  expect_collision_world_revision(runtime->last_collision_world_revision, world.revision);
+  ASSERT_FALSE(collisions.latest().has_value()) << ErrorJson(*collisions.latest());
+  ASSERT_NO_FATAL_FAILURE(observe(0.75, make_pair_collision_result(pair, -0.006)));
+  const auto fault = collisions.latest();
+  const auto* aborted = aborted_of(fault);
+  ASSERT_NE(aborted, nullptr);
+  ASSERT_TRUE(aborted->runtime_monitor);
+  EXPECT_EQ(aborted->runtime_monitor->collision_world_revision_id, world.revision.revision_id);
+  ASSERT_TRUE(aborted->contact_rule);
+  const auto& rule = *aborted->contact_rule;
+  EXPECT_EQ(rule.collision_rule_id, "carried_on_support");
+  EXPECT_EQ(rule.contact_body_a, pair.body_a);
+  EXPECT_EQ(rule.contact_body_b, pair.body_b);
+  EXPECT_EQ(rule.contact_rule_violation, ErrorReason::contact_penetration_exceeded);
+  EXPECT_DOUBLE_EQ(rule.max_penetration_m.value_or(-1.0), 0.002);
+}
+
+TEST_F(DispatchedContactPolicyTest, DeletedNamedObjectDropsOnlyItsRuntimeSelection) {
+  install_mock_contact_rule_world(*publisher, "part", {"left_finger", "right_finger"});
+  const CollisionPairId pair{"component/arm/model/arm_model/body/right_finger/collision/0",
+                             "scene/part/shape/0"};
+  auto request = make_test_request("delete_named_part");
+  add_admitted_contact_rule(request, *publisher, "grasp_part", "part", {"right_finger"}, 0.002);
+  ASSERT_TRUE(prepare_and_dispatch(controlled, request).ok());
+  ASSERT_TRUE(backend->wait_until_execute_called());
+  ASSERT_TRUE(wait_for_state(controlled, ExecutionState::kExecuting));
+  ASSERT_NO_FATAL_FAILURE(observe(0.25, make_pair_collision_result(pair, -0.001)));
+  ASSERT_FALSE(collisions.latest().has_value()) << ErrorJson(*collisions.latest());
+
+  auto world = *publisher->current_snapshot;
+  std::erase_if(world.bodies, [&](const auto& body) { return body.body_id == pair.body_b; });
+  ASSERT_EQ(world.bodies.size(), 2U);
+  world.body_count = 2;
+  world.geometry_count = 2;
+  world.scene_resource_count = 0;
+  world.revision = {world.revision.revision_id + 1, test_digest("world-without-part")};
+  publisher->current_snapshot = std::make_shared<const CollisionWorldSnapshot>(world);
+  ASSERT_NO_FATAL_FAILURE(observe(0.50, validation->default_result));
+  expect_collision_world_revision(runtime->last_collision_world_revision, world.revision);
+  ASSERT_FALSE(collisions.latest().has_value()) << ErrorJson(*collisions.latest());
+  EXPECT_EQ(ended_as(controlled), "working:Executing");
+
+  // Removing the selection must not suppress ordinary contact checks.
+  const CollisionPairId remaining{world.bodies.front().body_id, world.bodies.back().body_id};
+  ASSERT_NO_FATAL_FAILURE(observe(0.75, make_pair_collision_result(remaining, -0.001)));
+  const auto fault = collisions.latest();
+  ASSERT_TRUE(fault.has_value());
+  EXPECT_TRUE(HasReason(*fault, ErrorReason::runtime_collision_detected));
+  const auto* aborted = aborted_of(fault);
+  ASSERT_NE(aborted, nullptr);
+  ASSERT_TRUE(aborted->collision_result);
+  EXPECT_EQ(aborted->collision_result->first_failure_pair,
+            (std::vector<std::string>{remaining.body_a, remaining.body_b}));
+}
+
+class RuntimeRuleResolutionFailureTest : public DispatchedContactPolicyTest {
+ protected:
+  void attach_and_check_fault(std::size_t supports, bool overlap, ErrorReason expected) {
+    const auto tool = make_test_robot_link_body("tool0");
+    auto part = make_observed_box_body("part", make_test_pose(), "part-free");
+    auto world = make_test_collision_world_snapshot();
+    world.bodies = {tool, part};
+    for (std::size_t i = 0; i < supports; ++i) {
+      const auto name = "support_" + std::to_string(i);
+      world.bodies.push_back(make_observed_box_body(name, make_test_pose(), name));
+    }
+    std::sort(world.bodies.begin(), world.bodies.end(),
+              [](const auto& a, const auto& b) { return a.body_id < b.body_id; });
+    world.body_count = static_cast<std::int64_t>(world.bodies.size());
+    world.geometry_count = world.body_count;
+    world.scene_resource_count = world.body_count - 1;
+    world.component_model_body_count = 1;
+    publisher->current_snapshot = std::make_shared<const CollisionWorldSnapshot>(world);
+
+    // Both selectors match nothing until the arm attaches the part.
+    auto rules = cell_clearance_rules(0.0);
+    rules.push_back(CollisionRule{"arm_support",
+                                  {CollisionRuleAttachedObjectSelection{ControllableComponentId("arm")}},
+                                  {CollisionRuleSceneObjectsSelection{}},
+                                  CollisionContactRule{0.002, 0.0, std::nullopt}});
+    if (overlap) {
+      rules.push_back(CollisionRule{"tool_support",
+                                    {CollisionRuleResolvedAttachedObjectSelection{{tool.body_id}}},
+                                    {CollisionRuleSceneObjectsSelection{}},
+                                    CollisionContactRule{0.001, 0.0, std::nullopt}});
+    }
+    controlled.set_collision_rules(std::move(rules));
+    ASSERT_NO_FATAL_FAILURE(dispatch_without_move_rules());
+    ASSERT_NO_FATAL_FAILURE(observe(0.25, validation->default_result));
+    ASSERT_FALSE(collisions.latest().has_value()) << ErrorJson(*collisions.latest());
+
+    auto& attached = world.bodies.at(1);
+    ASSERT_EQ(attached.body_id, part.body_id);
+    attached.parent_body_id = tool.body_id;
+    attached.frame_id = tool.body_id;
+    attached.body_content_hash = "part-attached";
+    world.revision = {world.revision.revision_id + 1, test_digest("world-with-attached-part")};
+    publisher->current_snapshot = std::make_shared<const CollisionWorldSnapshot>(world);
+
+    // Resolution failed before the engine query. The addressed owner receives
+    // the typed monitor fault for containment, never a clear stale-policy tick.
+    const auto before = runtime->check_count.load();
+    tick_clock->advance(10'000'000);
+    backend->set_progress(0.50, {0.50, 0.75}, tick_clock->now());
+    ASSERT_TRUE(controlled.collision_check_tick().ok());
+    EXPECT_EQ(runtime->check_count.load(), before);
+    const auto fault = collisions.latest();
+    ASSERT_TRUE(fault.has_value());
+    EXPECT_EQ(fault->code, kErrorExecutionAborted);
+    EXPECT_TRUE(HasReason(*fault, ErrorReason::runtime_collision_snapshot_refresh_failed));
+    ASSERT_TRUE(fault->cause);
+    const auto cause = ErrorOf(*fault->cause);
+    EXPECT_EQ(cause.code, kErrorInvalidCollisionRule);
+    EXPECT_TRUE(HasReason(cause, expected));
+  }
+};
+
+TEST_F(RuntimeRuleResolutionFailureTest, AttachMakesTwoCellRulesOverlap) {
+  attach_and_check_fault(1, true, ErrorReason::collision_rules_overlap);
+}
+
+TEST_F(RuntimeRuleResolutionFailureTest, AttachCreatesSixtyFiveTrackedPairs) {
+  attach_and_check_fault(65, false, ErrorReason::collision_rules_tracked_pair_capacity_exceeded);
+}
+
+TEST_F(DispatchedContactPolicyTest, RuleFreeMoveFollowsPublishedTouchExemptionRemoval) {
+  install_mock_contact_rule_world(*publisher, "graspable", {"right_finger"});
+  const CollisionPairId pair{"component/arm/model/arm_model/body/right_finger/collision/0",
+                             "scene/graspable/shape/0"};
+  auto policy = make_test_collision_policy_snapshot();
+  policy.require_full_diagnostics = true;
+  policy.allowed_touch_link_pairs = {pair};
+  publisher->current_policy = policy;
+  controlled.set_collision_validation_policy_snapshot(policy);
+  ASSERT_NO_FATAL_FAILURE(dispatch_without_move_rules());
+
+  const auto contact = make_pair_collision_result(pair, -0.003);
+  ASSERT_NO_FATAL_FAILURE(observe(0.25, contact));
+  ASSERT_FALSE(collisions.latest().has_value()) << ErrorJson(*collisions.latest());
+
+  policy.allowed_touch_link_pairs.clear();
+  policy.revision.revision_id = 2;
+  policy.revision.content_hash = test_digest("touch-exemption-removed");
+  publisher->current_policy = policy;
+  ASSERT_NO_FATAL_FAILURE(observe(0.50, contact));
+  const auto fault = collisions.latest();
+  const auto* aborted = aborted_of(fault);
+  ASSERT_NE(aborted, nullptr);
+  ASSERT_TRUE(aborted->runtime_monitor);
+  EXPECT_EQ(aborted->runtime_monitor->policy_revision_id, 2U);
+  ASSERT_TRUE(aborted->collision_result);
+  EXPECT_EQ(aborted->collision_result->first_failure_pair,
+            (std::vector<std::string>{pair.body_a, pair.body_b}));
 }
 
 TEST_F(ExecutionKernelTest, CollisionMonitoring_NonContactMoveFollowsThePublishedPolicy) {
@@ -9540,7 +7904,7 @@ TEST_F(ExecutionKernelTest, CollisionMonitoring_NonContactMoveFollowsThePublishe
   local_runtime_engine->default_result = make_pair_collision_result(pair, -0.004);
   controlled_execution.set_progress(0.25, {0.25, 0.75}, local_clock.now());
   ASSERT_TRUE(controlled_kernel.collision_check_tick().ok());
-  ASSERT_FALSE(collisions.latest().has_value()) << collisions.latest()->at("reason");
+  ASSERT_FALSE(collisions.latest().has_value()) << ErrorJson(*collisions.latest());
 
   // A new published policy revision drops the release rule: a move without
   // contact or release rules follows it, so the same contact now blocks.
@@ -9555,9 +7919,13 @@ TEST_F(ExecutionKernelTest, CollisionMonitoring_NonContactMoveFollowsThePublishe
   ASSERT_TRUE(controlled_kernel.collision_check_tick().ok());
   const auto latch = collisions.latest();
   ASSERT_TRUE(latch.has_value());
-  EXPECT_EQ(latch->at("published_collision_policy_revision_id"), "2");
-  EXPECT_EQ(latch->at("contact_a"), pair.body_a);
-  EXPECT_EQ(latch->at("contact_b"), pair.body_b);
+  ASSERT_NE(aborted_of(latch), nullptr);
+  ASSERT_TRUE(aborted_of(latch)->runtime_monitor);
+  EXPECT_EQ(aborted_of(latch)->runtime_monitor->policy_revision_id, 2U);
+  ASSERT_NE(aborted_of(latch), nullptr);
+  ASSERT_TRUE(aborted_of(latch)->collision_result);
+  EXPECT_EQ(aborted_of(latch)->collision_result->first_failure_pair,
+            (std::vector<std::string>{pair.body_a, pair.body_b}));
 
   controlled_execution.complete();
   controlled_kernel.wait_for_completion();
@@ -9945,14 +8313,15 @@ TEST_F(ExecutionKernelTest, AcknowledgeCompleted_CannotOvertakeTerminalPublicati
   ASSERT_TRUE(early_ack.has_value());
   EXPECT_FALSE(early_ack->accepted);
   ASSERT_TRUE(early_ack->error.has_value());
-  EXPECT_EQ(early_ack->error->details.at("reason_code"),
-            reason_codes::kTerminalPublicationInProgress);
-  EXPECT_EQ(early_ack->error->details.at("retryable"), "true");
+  EXPECT_TRUE(HasReason(*early_ack->error, ErrorReason::terminal_publication_in_progress));
+  const auto* early_rejection = DetailsOf<link::ErrorDetailsKernelRefusalT>(*early_ack->error);
+  ASSERT_NE(early_rejection, nullptr);
+  EXPECT_EQ(early_rejection->retryable,
+            decltype(early_rejection->retryable)::value_type::v_true);
 
   ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
   const auto final_ack = kernel.acknowledge_completed(execution.value());
-  ASSERT_TRUE(final_ack.accepted) << (final_ack.error.has_value() ? final_ack.error->message
-                                                                  : std::string{});
+  ASSERT_TRUE(final_ack.accepted) << (final_ack.error.has_value() ? ErrorJson(*final_ack.error) : std::string());
 
   std::lock_guard<std::mutex> lock(events_mutex);
   const auto execute_completed = std::find_if(
@@ -10047,7 +8416,7 @@ TEST_F(ExecutionKernelTest, Events_CacheHit) {
 
 TEST_F(ExecutionKernelTest, Events_PlanningFailure) {
   PlanResultDTO plan_err;
-  plan_err.error = ErrorDTO{kErrorPlanningFailed, "No solution", {}};
+  plan_err.error = MakeError(kErrorPlanningFailed);
   planner.next_result = plan_err;
 
   std::mutex events_mutex;
@@ -10072,7 +8441,7 @@ TEST_F(ExecutionKernelTest, Events_PlanningFailure) {
 
 TEST_F(ExecutionKernelTest, Events_ValidationFailure) {
   context.next_validation =
-      ValidationResultDTO{false, ErrorDTO{kErrorValidationCollision, "Collision", {}}};
+      ValidationResultDTO{false, MakeError(kErrorValidationCollision)};
 
   std::mutex events_mutex;
   std::vector<KernelEventType> events;
@@ -10247,7 +8616,7 @@ TEST_F(ExecutionKernelTest, Events_StateTransition_CacheHit) {
 
 TEST_F(ExecutionKernelTest, Events_StateTransition_PlanFailure) {
   PlanResultDTO plan_err;
-  plan_err.error = ErrorDTO{kErrorPlanningFailed, "No solution", {}};
+  plan_err.error = MakeError(kErrorPlanningFailed);
   planner.next_result = plan_err;
 
   std::mutex events_mutex;
@@ -10284,7 +8653,7 @@ TEST_F(ExecutionKernelTest, Events_StateTransition_PlanFailure) {
 
 TEST_F(ExecutionKernelTest, Events_StateTransition_ValidationFailure) {
   context.next_validation =
-      ValidationResultDTO{false, ErrorDTO{kErrorValidationCollision, "Collision", {}}};
+      ValidationResultDTO{false, MakeError(kErrorValidationCollision)};
 
   std::mutex events_mutex;
   std::vector<KernelEvent> events;
@@ -10377,7 +8746,7 @@ TEST_F(ExecutionKernelTest, Events_CacheInvalidatedEvent) {
   // Trigger validation failure -> verify kCacheInvalidated emitted
   store_cache("invalidate_test", make_test_trajectory());
   context.next_validation =
-      ValidationResultDTO{false, ErrorDTO{kErrorValidationCollision, "Collision", {}}};
+      ValidationResultDTO{false, MakeError(kErrorValidationCollision)};
 
   std::mutex events_mutex;
   std::vector<KernelEvent> events;
@@ -10436,7 +8805,7 @@ TEST_F(ExecutionKernelTest, Events_ValidationFailedEvent) {
   // Mock context returns invalid -> verify kValidationFailed emitted before
   // kErrorRaised
   context.next_validation =
-      ValidationResultDTO{false, ErrorDTO{kErrorValidationCollision, "Collision", {}}};
+      ValidationResultDTO{false, MakeError(kErrorValidationCollision)};
 
   std::mutex events_mutex;
   std::vector<KernelEvent> events;
@@ -10585,7 +8954,7 @@ TEST_F(ExecutionKernelTest, MetricsAfterCacheHitAndMiss) {
 TEST_F(ExecutionKernelTest, MetricsAfterValidationFailure) {
   // Mock validation failure -> verify validations_failed incremented
   context.next_validation =
-      ValidationResultDTO{false, ErrorDTO{kErrorValidationCollision, "Collision", {}}};
+      ValidationResultDTO{false, MakeError(kErrorValidationCollision)};
 
   execute_sync(make_test_request());
 
@@ -10681,7 +9050,7 @@ TEST_F(ExecutionKernelTest, ExecutionTimeout_UsesFinalManualDurationAndAppliedSc
     ExecutionHandle execute_trajectory(const TrajectoryDTO& trajectory) override {
       auto handle = ControlledExecution::execute_trajectory(trajectory);
       const auto wait = handle.wait_for_completion;
-      handle.wait_for_completion = [this, wait](int64_t) {
+      handle.wait_for_completion = [this, wait](const ExecutionWait&) {
         if (wait(1)) return true;
         timing_started = true;
         tick();
@@ -10698,7 +9067,7 @@ TEST_F(ExecutionKernelTest, ExecutionTimeout_UsesFinalManualDurationAndAppliedSc
       if (timing_started) {
         if (failure == FeedbackFailure::kThrow) throw std::runtime_error("timing feedback failed");
         if (failure == FeedbackFailure::kError) {
-          result.error = ErrorDTO{kErrorInternalError, "timing feedback unavailable", {}};
+          result.error = MakeError(kErrorInternalError);
         }
         if (failure == FeedbackFailure::kLostSupport) result.supported = false;
       }
@@ -10792,7 +9161,7 @@ TEST_F(ExecutionKernelTest, ExecutionTimeout_UsesFinalManualDurationAndAppliedSc
                                          0U};
     }
     const auto accepted = prepare_and_dispatch(timed_kernel, request);
-    ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+    ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
     ASSERT_TRUE(timed_kernel.wait_for_completion(2'000'000'000));
     EXPECT_EQ(ticks, test.expected_ticks);
     if (test.complete_at == test.expected_ticks) {
@@ -10802,7 +9171,7 @@ TEST_F(ExecutionKernelTest, ExecutionTimeout_UsesFinalManualDurationAndAppliedSc
       EXPECT_EQ(ended_as(timed_kernel), "failed");
       ASSERT_TRUE(timed_kernel.get_execution_snapshot().error.has_value());
       EXPECT_EQ(timed_kernel.get_execution_snapshot().error->code, kErrorExecutionTimeout);
-      EXPECT_FALSE(timed_kernel.get_execution_snapshot().error->details.contains("reason"));
+      EXPECT_FALSE(timed_kernel.get_execution_snapshot().error->reason.has_value());
       EXPECT_GE(timed.stop_count_value(), 1);
     }
   }
@@ -10820,7 +9189,7 @@ TEST_F(ExecutionKernelTest, ZeroSpeedHoldTimeoutAsksTheAddressedOwnerToStopOnce)
     ExecutionHandle execute_trajectory(const TrajectoryDTO& trajectory) override {
       auto handle = ControlledExecution::execute_trajectory(trajectory);
       const auto wait = handle.wait_for_completion;
-      handle.wait_for_completion = [this, wait](int64_t) {
+      handle.wait_for_completion = [this, wait](const ExecutionWait&) {
         if (wait(1)) return true;
         tick();
         return wait(1);
@@ -10872,7 +9241,7 @@ TEST_F(ExecutionKernelTest, ZeroSpeedHoldTimeoutAsksTheAddressedOwnerToStopOnce)
     request.timeouts.execution_timeout_s = 5.0;
     request.timeouts.zero_speed_hold_timeout_s = hold_timeout_s;
     const auto accepted = prepare_and_dispatch(held_kernel, request);
-    ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+    ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
     ASSERT_TRUE(held_kernel.wait_for_completion(2'000'000'000));
     // Five held seconds plus two moving seconds never reach the 5 s budget.
     EXPECT_EQ(ended_as(held_kernel), "completed");
@@ -10918,7 +9287,7 @@ TEST_F(ExecutionKernelTest, RuntimeChecksDeadmanJudgesTheVerifiedSampleTime) {
     ExecutionHandle execute_trajectory(const TrajectoryDTO& trajectory) override {
       auto handle = ControlledExecution::execute_trajectory(trajectory);
       const auto wait = handle.wait_for_completion;
-      handle.wait_for_completion = [this, wait](int64_t) {
+      handle.wait_for_completion = [this, wait](const ExecutionWait&) {
         if (wait(1)) return true;
         poll();
         return wait(1);
@@ -10973,7 +9342,7 @@ TEST_F(ExecutionKernelTest, RuntimeChecksDeadmanJudgesTheVerifiedSampleTime) {
     };
     // The backend's initial sample was received at 0, the motion's start.
     const auto accepted = prepare_and_dispatch(deadman_kernel, make_test_request("deadman"));
-    EXPECT_TRUE(accepted.ok()) << accepted.error().message;
+    EXPECT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
     if (!accepted.ok()) return stops;
     EXPECT_TRUE(deadman_kernel.wait_for_completion(2'000'000'000));
     EXPECT_EQ(deadman_kernel.get_metrics().runtime_collision_ticks_faulted, 0U);
@@ -10988,12 +9357,18 @@ TEST_F(ExecutionKernelTest, RuntimeChecksDeadmanJudgesTheVerifiedSampleTime) {
     const auto stops = run({kNo, kNo, kNo, kNo, kNo, kNo});
     ASSERT_EQ(stops.size(), 1U);
     EXPECT_EQ(stops.front().poll, 4);
-    EXPECT_EQ(stops.front().event.details.at("reason"), "runtime_monitor_checks_stopped");
-    EXPECT_EQ(stops.front().event.details.at("reason_code"), "runtime_collision_monitor");
-    EXPECT_EQ(stops.front().event.details.at("in_collision"), "false");
-    EXPECT_EQ(stops.front().event.details.at("verified_sample_age_ns"), "120000000");
-    EXPECT_EQ(stops.front().event.details.at("check_finished_age_ns"), "120000000");
-    EXPECT_EQ(stops.front().event.details.at("stale_after_ns"), "100000000");
+    ASSERT_TRUE(stops.front().event.error.has_value());
+    EXPECT_TRUE(HasReason(*stops.front().event.error, ErrorReason::runtime_monitor_checks_stopped));
+    // CHANGED-BY: error-text slice (OD-516/518): reason_code
+    // "runtime_collision_monitor" was a duplicate of the code and surface.
+    const auto* monitor = aborted_of(stops.front().event.error);
+    ASSERT_NE(monitor, nullptr);
+    EXPECT_EQ(monitor->surface, Surface::observed_runtime_monitor);
+    EXPECT_EQ(monitor->in_collision, false);
+    ASSERT_TRUE(monitor->runtime_monitor);
+    EXPECT_EQ(monitor->runtime_monitor->verified_sample_age_ns, 120000000);
+    EXPECT_EQ(monitor->runtime_monitor->check_finished_age_ns, 120000000);
+    EXPECT_EQ(monitor->runtime_monitor->stale_after_ns, 100000000);
   }
   {
     SCOPED_TRACE("one late check of fresh data");
@@ -11012,9 +9387,13 @@ TEST_F(ExecutionKernelTest, RuntimeChecksDeadmanJudgesTheVerifiedSampleTime) {
     const auto stops = run({kNo, kFresh, kNo, kNo, kSame, kNo, kNo});
     ASSERT_EQ(stops.size(), 1U);
     EXPECT_EQ(stops.front().poll, 6);
-    EXPECT_EQ(stops.front().event.details.at("reason"), "stale_observed_robot_state");
-    EXPECT_EQ(stops.front().event.details.at("verified_sample_age_ns"), "120000000");
-    EXPECT_EQ(stops.front().event.details.at("check_finished_age_ns"), "30000000");
+    ASSERT_TRUE(stops.front().event.error.has_value());
+    EXPECT_TRUE(HasReason(*stops.front().event.error, ErrorReason::stale_observed_robot_state));
+    const auto* monitor = aborted_of(stops.front().event.error);
+    ASSERT_NE(monitor, nullptr);
+    ASSERT_TRUE(monitor->runtime_monitor);
+    EXPECT_EQ(monitor->runtime_monitor->verified_sample_age_ns, 120000000);
+    EXPECT_EQ(monitor->runtime_monitor->check_finished_age_ns, 30000000);
   }
   {
     SCOPED_TRACE("feedback stops while the checks run: feedback lost, never checks stopped");
@@ -11024,10 +9403,15 @@ TEST_F(ExecutionKernelTest, RuntimeChecksDeadmanJudgesTheVerifiedSampleTime) {
     const auto stops = run({kFresh, kSame, kSame, kSame, kNo, kNo});
     ASSERT_EQ(stops.size(), 1U);
     EXPECT_EQ(stops.front().poll, 5);
-    EXPECT_EQ(stops.front().event.details.at("reason"), "stale_observed_robot_state");
-    EXPECT_EQ(stops.front().event.details.at("cause"), "stale_observed_robot_state");
-    EXPECT_EQ(stops.front().event.details.at("verified_sample_age_ns"), "120000000");
-    EXPECT_EQ(stops.front().event.details.at("check_finished_age_ns"), "30000000");
+    ASSERT_TRUE(stops.front().event.error.has_value());
+    EXPECT_TRUE(HasReason(*stops.front().event.error, ErrorReason::stale_observed_robot_state));
+    // CHANGED-BY: error-text slice (OD-516/518): the `cause` key was a duplicate
+    // of the reason.
+    const auto* monitor = aborted_of(stops.front().event.error);
+    ASSERT_NE(monitor, nullptr);
+    ASSERT_TRUE(monitor->runtime_monitor);
+    EXPECT_EQ(monitor->runtime_monitor->verified_sample_age_ns, 120000000);
+    EXPECT_EQ(monitor->runtime_monitor->check_finished_age_ns, 30000000);
   }
 }
 
@@ -11036,7 +9420,7 @@ TEST_F(ExecutionKernelTest, ZeroSpeedHoldTimeoutMustBePositiveWhenSet) {
   request.timeouts.zero_speed_hold_timeout_s = 0.0;
   const auto result = prepare_and_dispatch(kernel, request);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason_code"), "invalid_zero_speed_hold_timeout");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::invalid_zero_speed_hold_timeout));
 }
 
 // A worker exception after dispatch leaves the command's effect
@@ -11049,7 +9433,7 @@ TEST_F(ExecutionKernelTest, WorkerExceptionAfterDispatchIssuesTheLaneHardStop) {
     ExecutionHandle execute_trajectory(const TrajectoryDTO& trajectory) override {
       auto handle = ControlledExecution::execute_trajectory(trajectory);
       const auto wait = handle.wait_for_completion;
-      handle.wait_for_completion = [this, wait](int64_t timeout_ns) {
+      handle.wait_for_completion = [this, wait](const ExecutionWait& timeout_ns) {
         if (throw_next.exchange(false)) throw std::runtime_error("worker fault after dispatch");
         return wait(timeout_ns);
       };
@@ -11075,7 +9459,7 @@ TEST_F(ExecutionKernelTest, WorkerExceptionAfterDispatchIssuesTheLaneHardStop) {
   const auto status = throwing_kernel.get_status();
   ASSERT_TRUE(status.fact.has_value());
   ASSERT_TRUE(status.fact->error.has_value());
-  EXPECT_EQ(status.fact->error->details.at("reason"), "worker_exception");
+  EXPECT_TRUE(HasReason(*status.fact->error, ErrorReason::worker_exception));
   EXPECT_EQ(throwing.stop_count_value(), 1);
 }
 
@@ -11102,12 +9486,14 @@ TEST_F(ExecutionKernelTest, BackendStoppedWithoutAddressedStopFails) {
   ASSERT_TRUE(status.fact.has_value());
   EXPECT_EQ(status.fact->effect, ParticipantEffectKnowledge::kEffectSettled);
   ASSERT_TRUE(status.fact->error.has_value());
-  EXPECT_EQ(status.fact->error->details.at("reason"), "backend_stopped_without_addressed_stop");
+  EXPECT_TRUE(HasReason(*status.fact->error, ErrorReason::backend_stopped_without_addressed_stop));
 }
 
-// Reset after certified containment issues the lane's hard stop
-// when the backend is still winding down and then completes; it never
-// leaves an unresolved retirement behind.
+// Reset after certified containment issues the lane's hard stop when the
+// backend is still winding down and completes once the backend reports itself
+// quiescent; it never leaves an unresolved retirement behind (OD-524 (1)).
+// The wait holds no lock and has no period: meanwhile another Reset answers
+// `worker_retirement_in_progress` at once.
 TEST_F(ExecutionKernelTest, CertifiedResetHardStopsAWindingDownBackendThenCompletes) {
   auto winding_owner = std::make_shared<ControlledExecution>();
   ControlledExecution& winding = *winding_owner;
@@ -11121,7 +9507,7 @@ TEST_F(ExecutionKernelTest, CertifiedResetHardStopsAWindingDownBackendThenComple
   configure_authoritative_collision_validation(winding_kernel, collision_world_publisher_owner,
                                                collision_engine);
   const auto result = prepare_and_dispatch(winding_kernel, make_test_request("reset_winding"));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   ASSERT_TRUE(winding.wait_until_execute_called());
   ASSERT_TRUE(wait_for_state(winding_kernel, ExecutionState::kExecuting));
   ASSERT_EQ(fence_addressed_stop(winding_kernel, result.value()).disposition,
@@ -11130,12 +9516,197 @@ TEST_F(ExecutionKernelTest, CertifiedResetHardStopsAWindingDownBackendThenComple
   ASSERT_TRUE(winding_kernel.wait_for_completion(1'000'000'000));
   const auto stops_before = winding.stop_attempt_count_value();
   const auto retired_before = winding.retire_count.load();
-  winding.retire_not_quiescent_refusals = 2;
-  const auto reset = winding_kernel.reset_after_certified_containment(result.value());
-  ASSERT_TRUE(reset.accepted) << reset.error->message;
+  winding.begin_winding_down();
+  std::future<ResetResultDTO> first;
+  std::future<ResetResultDTO> second_call;
+  // Every exit, a failed assertion included, ends the wind-down before the
+  // futures are destroyed: no Reset stays gated past the test.
+  struct EndWindingDown final {
+    ControlledExecution& backend;
+    ~EndWindingDown() { backend.end_winding_down(); }
+  } end_winding_down{winding};
+  first = std::async(std::launch::async, [&] {
+    return winding_kernel.reset_after_certified_containment(result.value());
+  });
+  ASSERT_TRUE(winding.wait_until_quiescence_waited());
+  second_call = std::async(std::launch::async, [&] {
+    return winding_kernel.reset_after_certified_containment(result.value());
+  });
+  ASSERT_EQ(second_call.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto second = second_call.get();
+  EXPECT_FALSE(second.accepted);
+  ASSERT_TRUE(second.error.has_value());
+  EXPECT_TRUE(HasReason(*second.error, ErrorReason::worker_retirement_in_progress));
+  EXPECT_EQ(first.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+  winding.end_winding_down();
+  ASSERT_EQ(first.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto reset = first.get();
+  ASSERT_TRUE(reset.accepted) << ErrorJson(*reset.error);
   EXPECT_EQ(winding.stop_attempt_count_value(), stops_before + 1);
-  EXPECT_EQ(winding.retire_count.load(), retired_before + 3);
+  EXPECT_EQ(winding.retire_count.load(), retired_before + 2);
   EXPECT_EQ(ended_as(winding_kernel), "working:Idle");
+}
+
+// OD-524 (1), BX-63: the worker reads the wake generation before its own
+// stop check and carries it, with its stop token, into the handle's wait. A
+// retirement's stop that lands between that check and the wait (the window
+// `on_wait_entry` holds open), or while the worker is parked, ends the wait:
+// the retirement join completes although the execution never reports again
+// and the addressed owner's Stop leaves no limit due.
+TEST_F(ExecutionKernelTest, ARetirementStopEndsTheWorkersWaitBeforeEntryAndWhileParked) {
+  for (const bool in_window : {true, false}) {
+    SCOPED_TRACE(in_window ? "before entry" : "while parked");
+    // Outlive the kernel: its teardown may still enter the hook below.
+    std::mutex entry_mutex;
+    std::condition_variable entry_changed;
+    bool entered = false;
+    std::size_t parked_before = 0U;
+    auto backend_owner = std::make_shared<ControlledExecution>();
+    ControlledExecution& backend = *backend_owner;
+    auto ts_clock_owner = std::make_shared<ThreadSafeFakeClock>();
+    ThreadSafeManualScheduler ts_scheduler;
+    auto local_cache_owner = std::make_shared<TrajectoryCache>(CacheConfig{10});
+    const auto kernel_storage = std::make_unique<ExecutionKernel>(
+        planner_owner, test_execution_kernel_ports(context_owner), backend_owner, ts_clock_owner,
+        ts_scheduler, local_cache_owner);
+    ExecutionKernel& kernel = *kernel_storage;
+    configure_authoritative_collision_validation(kernel, collision_world_publisher_owner,
+                                                 collision_engine);
+    // Every exit, a failed assertion included, ends the execution so the
+    // worker and the Reset below end before the kernel is destroyed.
+    struct Release final {
+      ControlledExecution& backend;
+      ~Release() { backend.release(); }
+    } release{backend};
+    backend.on_wait_entry = [&](const ExecutionWait& wait) {
+      // Only the addressed owner's observing wait (no limit due).
+      if (wait.timeout_ns != kWaitWithoutLimit) return;
+      const auto before = backend.ReadWakeGeneration();
+      {
+        std::lock_guard lock(entry_mutex);
+        if (entered) return;
+        entered = true;
+        parked_before = backend.parked_count();
+      }
+      entry_changed.notify_all();
+      if (!in_window) return;
+      // Hold the window until the retirement's stop has woken the backend.
+      const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (backend.ReadWakeGeneration() == before && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    const auto result = prepare_and_dispatch(kernel, make_test_request("retirement_wake"));
+    ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
+    ASSERT_TRUE(backend.wait_until_execute_called());
+    ASSERT_TRUE(wait_for_state(kernel, ExecutionState::kExecuting));
+    ASSERT_EQ(fence_addressed_stop(kernel, result.value()).disposition,
+              AddressedParticipantStopFenceDisposition::kDispatchCommitted);
+    backend.WakeWaiters();  // the worker observes the fence at once
+    {
+      std::unique_lock lock(entry_mutex);
+      ASSERT_TRUE(entry_changed.wait_for(lock, std::chrono::seconds(5), [&] { return entered; }));
+    }
+    // Parked: the worker released the backend's lock inside its wait.
+    if (!in_window) {
+      std::size_t count = 0U;
+      {
+        std::lock_guard lock(entry_mutex);
+        count = parked_before;
+      }
+      ASSERT_TRUE(backend.wait_until_parked(count));
+    }
+    auto reset = std::async(std::launch::async, [&] {
+      return kernel.reset_after_certified_containment(result.value());
+    });
+    // The certified retirement's bounded quiesce (1 s) runs after the wake.
+    EXPECT_EQ(reset.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    backend.release();
+    const auto reset_result = reset.get();
+    EXPECT_TRUE(reset_result.accepted)
+        << (reset_result.error ? ErrorJson(*reset_result.error) : std::string());
+  }
+}
+
+// BX-68: a stop whose cancel was sent but not confirmed before its evidence
+// deadline (`stop_evidence_phase_expired`, effect uncertain) has no end to
+// wait for (the goal may keep reporting healthy): the timeout ends at once as
+// the stop's failure, its effect uncertain.
+TEST_F(ExecutionKernelTest, ExecutionTimeoutWithAnUnconfirmedStopRequiresIntervention) {
+  class UnconfirmedStop final : public ControlledExecution {
+   public:
+    std::atomic<int> stops{0};
+    StopResultDTO stop() override {
+      ++stops;
+      return StopResultDTO{false, MakeError(kErrorMotionInterruptBackendStopFailed,
+                                            ErrorReason::stop_evidence_phase_expired)};
+    }
+  };
+  auto backend_owner = std::make_shared<UnconfirmedStop>();
+  auto& backend = *backend_owner;
+  auto ts_clock_owner = std::make_shared<ThreadSafeFakeClock>();
+  ThreadSafeFakeClock& ts_clock = *ts_clock_owner;
+  ThreadSafeManualScheduler ts_scheduler;
+  auto local_cache_owner = std::make_shared<TrajectoryCache>(CacheConfig{10});
+  const auto kernel_storage = std::make_unique<ExecutionKernel>(
+      planner_owner, test_execution_kernel_ports(context_owner), backend_owner, ts_clock_owner,
+      ts_scheduler, local_cache_owner);
+  ExecutionKernel& unconfirmed_kernel = *kernel_storage;
+  configure_authoritative_collision_validation(unconfirmed_kernel, collision_world_publisher_owner,
+                                               collision_engine);
+  struct Release final {
+    ControlledExecution& backend;
+    ~Release() { backend.release(); }
+  } release{backend};
+  auto request = make_test_request();
+  request.timeouts.execution_timeout_s = 0.5;
+  ASSERT_TRUE(prepare_and_dispatch(unconfirmed_kernel, request).ok());
+  ASSERT_TRUE(backend.wait_until_execute_called());
+  ASSERT_TRUE(wait_for_state(unconfirmed_kernel, ExecutionState::kExecuting));
+  ts_clock.advance(600'000'000);
+  // The execution keeps running: only the stop's failure ends the timeout.
+  ASSERT_TRUE(wait_for_ended(unconfirmed_kernel, "failed_effect_uncertain", 5000))
+      << ended_as(unconfirmed_kernel);
+  EXPECT_EQ(backend.stops.load(), 1);
+  const auto snapshot = unconfirmed_kernel.get_execution_snapshot();
+  ASSERT_TRUE(snapshot.error.has_value());
+  EXPECT_EQ(snapshot.error->code, kErrorStopFailed);
+  EXPECT_TRUE(HasReason(*snapshot.error, ErrorReason::software_stop_completion_not_observed));
+}
+
+// BX-63: an execution timeout whose software stop the backend refuses keeps
+// the approved outcome: the stop's failure (operator intervention, effect
+// uncertain); nothing is awaited for a refused stop.
+TEST_F(ExecutionKernelTest, ExecutionTimeoutWithARefusedStopRequiresIntervention) {
+  auto backend_owner = std::make_shared<ControlledExecution>();
+  ControlledExecution& backend = *backend_owner;
+  backend.fail_next_legacy_stop = true;
+  auto ts_clock_owner = std::make_shared<ThreadSafeFakeClock>();
+  ThreadSafeFakeClock& ts_clock = *ts_clock_owner;
+  ThreadSafeManualScheduler ts_scheduler;
+  auto local_cache_owner = std::make_shared<TrajectoryCache>(CacheConfig{10});
+  const auto kernel_storage = std::make_unique<ExecutionKernel>(
+      planner_owner, test_execution_kernel_ports(context_owner), backend_owner, ts_clock_owner,
+      ts_scheduler, local_cache_owner);
+  ExecutionKernel& refused_kernel = *kernel_storage;
+  configure_authoritative_collision_validation(refused_kernel, collision_world_publisher_owner,
+                                               collision_engine);
+  struct Release final {
+    ControlledExecution& backend;
+    ~Release() { backend.release(); }
+  } release{backend};
+  auto request = make_test_request();
+  request.timeouts.execution_timeout_s = 0.5;
+  ASSERT_TRUE(prepare_and_dispatch(refused_kernel, request).ok());
+  ASSERT_TRUE(backend.wait_until_execute_called());
+  ASSERT_TRUE(wait_for_state(refused_kernel, ExecutionState::kExecuting));
+  ts_clock.advance(600'000'000);
+  ASSERT_TRUE(wait_for_ended(refused_kernel, "failed_effect_uncertain", 5000))
+      << ended_as(refused_kernel);
+  EXPECT_EQ(backend.stop_attempt_count_value(), 1);
+  const auto snapshot = refused_kernel.get_execution_snapshot();
+  ASSERT_TRUE(snapshot.error.has_value());
+  EXPECT_EQ(snapshot.error->code, kErrorStopFailed);
+  EXPECT_TRUE(HasReason(*snapshot.error, ErrorReason::software_stop_completion_not_observed));
 }
 
 TEST_F(ExecutionKernelTest, ExecutionTimeout_TransitionsToFailed) {
@@ -11195,6 +9766,97 @@ TEST_F(ExecutionKernelTest, ExecutionTimeout_TransitionsToFailed) {
   EXPECT_GE(controlled_execution.stop_count_value(), 1);
 }
 
+// OD-470 (az), E12 (trust the controller): after an execution timeout's
+// software stop, the controller's end of the stopped goal decides the outcome,
+// however late it comes (E1, OD-240). Before, a report later than the 1 s
+// drain ended the motion `stop_failed` with its effect uncertain.
+TEST_F(ExecutionKernelTest, ExecutionTimeoutStopEndsWhenTheControllerReportsItsEnd) {
+  class LateStopReport final : public ControlledExecution {
+   public:
+    std::atomic<int> stops{0};
+    // The cancel is taken; the controller reports the goal's end later.
+    StopResultDTO stop() override {
+      ++stops;
+      return StopResultDTO{true, std::nullopt};
+    }
+  };
+  auto backend_owner = std::make_shared<LateStopReport>();
+  auto& backend = *backend_owner;
+  auto ts_clock_owner = std::make_shared<ThreadSafeFakeClock>();
+  ThreadSafeFakeClock& ts_clock = *ts_clock_owner;
+  ThreadSafeManualScheduler ts_scheduler;
+  auto local_cache_owner = std::make_shared<TrajectoryCache>(CacheConfig{10});
+  const auto kernel_storage = std::make_unique<ExecutionKernel>(
+      planner_owner, test_execution_kernel_ports(context_owner), backend_owner, ts_clock_owner,
+      ts_scheduler, local_cache_owner);
+  ExecutionKernel& late_kernel = *kernel_storage;
+  configure_authoritative_collision_validation(late_kernel, collision_world_publisher_owner,
+                                               collision_engine);
+  auto request = make_test_request();
+  request.timeouts.execution_timeout_s = 0.5;
+  ASSERT_TRUE(prepare_and_dispatch(late_kernel, request).ok());
+  ASSERT_TRUE(backend.wait_until_execute_called());
+  ASSERT_TRUE(wait_for_state(late_kernel, ExecutionState::kExecuting));
+  ts_clock.advance(600'000'000);
+  const auto stop_sent = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (backend.stops.load() == 0 && std::chrono::steady_clock::now() < stop_sent)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  ASSERT_EQ(backend.stops.load(), 1);
+  // Longer than the old 1 s drain: still waiting for the controller.
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+  EXPECT_FALSE(late_kernel.get_status().fact.has_value());
+  backend.end_without_completion(ExecutionState::kStopped);
+  ASSERT_TRUE(wait_for_ended(late_kernel, "failed", 5000));
+  const auto status = late_kernel.get_status();
+  ASSERT_TRUE(status.fact.has_value());
+  EXPECT_EQ(status.fact->effect, ParticipantEffectKnowledge::kEffectSettled);
+  const auto snapshot = late_kernel.get_execution_snapshot();
+  ASSERT_TRUE(snapshot.error.has_value());
+  EXPECT_EQ(snapshot.error->code, kErrorExecutionTimeout);
+}
+
+// OD-470 (az), E12: after an execution timeout's stop, the effect knowledge
+// is the controller's terminal result: an execution that ends without a
+// known result (here InterventionRequired, as on a lost binding) keeps its
+// effect uncertain; it is never reported settled.
+TEST_F(ExecutionKernelTest, ExecutionTimeoutEndedWithoutAKnownResultStaysUncertain) {
+  class UnknownEnd final : public ControlledExecution {
+   public:
+    StopResultDTO stop() override {
+      end_without_completion(ExecutionState::kInterventionRequired);
+      return StopResultDTO{true, std::nullopt};
+    }
+  };
+  auto backend_owner = std::make_shared<UnknownEnd>();
+  auto& backend = *backend_owner;
+  auto ts_clock_owner = std::make_shared<ThreadSafeFakeClock>();
+  ThreadSafeFakeClock& ts_clock = *ts_clock_owner;
+  ThreadSafeManualScheduler ts_scheduler;
+  auto local_cache_owner = std::make_shared<TrajectoryCache>(CacheConfig{10});
+  const auto kernel_storage = std::make_unique<ExecutionKernel>(
+      planner_owner, test_execution_kernel_ports(context_owner), backend_owner, ts_clock_owner,
+      ts_scheduler, local_cache_owner);
+  ExecutionKernel& unknown_kernel = *kernel_storage;
+  configure_authoritative_collision_validation(unknown_kernel, collision_world_publisher_owner,
+                                               collision_engine);
+  auto request = make_test_request();
+  request.timeouts.execution_timeout_s = 0.5;
+  ASSERT_TRUE(prepare_and_dispatch(unknown_kernel, request).ok());
+  ASSERT_TRUE(backend.wait_until_execute_called());
+  ASSERT_TRUE(wait_for_state(unknown_kernel, ExecutionState::kExecuting));
+  ts_clock.advance(600'000'000);
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!unknown_kernel.get_status().fact.has_value() && std::chrono::steady_clock::now() < until)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const auto status = unknown_kernel.get_status();
+  ASSERT_TRUE(status.fact.has_value());
+  EXPECT_EQ(status.fact->effect, ParticipantEffectKnowledge::kEffectUncertain);
+  // The stop's end was observed: the failure stays the timeout.
+  const auto snapshot = unknown_kernel.get_execution_snapshot();
+  ASSERT_TRUE(snapshot.error.has_value());
+  EXPECT_EQ(snapshot.error->code, kErrorExecutionTimeout);
+}
+
 TEST_F(ExecutionKernelTest, PlanningTimeout_IsPlanningFailureNotStop) {
   auto slow_planner_owner = std::make_shared<SlowMockPlanner>();
   SlowMockPlanner& slow_planner = *slow_planner_owner;
@@ -11248,11 +9910,36 @@ TEST_F(ExecutionKernelTest, PlanningTimeout_IsPlanningFailureNotStop) {
   EXPECT_NE(assessment.recovery_class, RecoveryClass::kOrdinaryOperatorStop);
 }
 
+TEST_F(ExecutionKernelTest, LateDeadlineOfAnEndedPlanningCallNeverStopsTheNextCall) {
+  // The scheduler dequeued the first call's planning deadline before the
+  // call ended, so its cancel could not retract it, and it runs during the
+  // next planning call. It holds only its own call's stop and expiry fact:
+  // the next call plans, and is dispatched, undisturbed.
+  std::function<void()> late_deadline;
+  planner.on_plan = [&](int call) {
+    if (call == 1) late_deadline = scheduler.take_last_scheduled(SchedulerPriority::Monitoring);
+    if (call == 2) {
+      ASSERT_TRUE(static_cast<bool>(late_deadline));
+      late_deadline();
+    }
+  };
+  const auto first = execute_sync(make_test_request("first_call"));
+  ASSERT_TRUE(first.ok()) << ErrorJson(first.error());
+  ASSERT_EQ(ended_as(kernel), "completed");
+  // A computed completion is retired only by its acknowledgement.
+  ASSERT_TRUE(kernel.acknowledge_completed(first.value()).accepted);
+  const auto next = execute_sync(make_test_request("next_call"));
+  ASSERT_TRUE(next.ok()) << ErrorJson(next.error());
+  EXPECT_EQ(planner.plan_count, 2);
+  EXPECT_EQ(planner.cancel_count, 0);
+  EXPECT_EQ(execution.execute_count, 2);
+}
+
 TEST_F(ExecutionKernelTest, PlanningTimeout_BackendReportedMatchesKernelDeadline) {
   // Whichever timer notices the timeout first, the participant reports
   // the same planning failure fact.
   PlanResultDTO plan_err;
-  plan_err.error = ErrorDTO{kErrorPlanningTimeout, "Planning timed out", {}};
+  plan_err.error = MakeError(kErrorPlanningTimeout);
   planner.next_result = plan_err;
 
   execute_sync(make_test_request());
@@ -11393,7 +10080,7 @@ TEST_F(ExecutionKernelTest, Execute_SingleContactRuleStampsEventsAndSnapshot) {
                               {"right_finger"}, 0.002);
 
   auto result = execute_sync(request);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_EQ(ended_as(kernel), "completed");
 
   auto snapshot = kernel.get_execution_snapshot();
@@ -11469,7 +10156,7 @@ TEST_F(ExecutionKernelTest, ParticipantPublishesOnlyWorkingPhasesAndFacts) {
   EXPECT_EQ(ended_as(kernel), "completed");
   ASSERT_TRUE(kernel.acknowledge_completed(completed.value()).accepted);
   PlanResultDTO plan_error;
-  plan_error.error = ErrorDTO{kErrorPlanningFailed, "No solution", {}};
+  plan_error.error = MakeError(kErrorPlanningFailed);
   planner.next_result = plan_error;
   ASSERT_TRUE(execute_sync(make_test_request("phases_fail")).ok());
   EXPECT_EQ(ended_as(kernel), "failed");
@@ -11505,7 +10192,7 @@ TEST_F(ExecutionKernelTest, CancelBeforeDispatchIsReportedAsItsOwnFact) {
   });
   const auto prepared =
       kernel.PrepareMotion(prepared_motion_request(make_test_request("cancel_before_dispatch")));
-  ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
   bool ready = false;
   for (int attempt = 0; attempt < 2000 && !ready; ++attempt) {
     const auto observed = kernel.ObservePreparedMotion(prepared.value());
@@ -11544,14 +10231,14 @@ Result<std::uint64_t> prepare_until_ready(ExecutionKernel& kernel, const std::st
       return prepared;
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  return Result<std::uint64_t>::Err(ErrorDTO{"test_timeout", "motion never became Prepared", {}});
+  return Result<std::uint64_t>::Err(MakeError("test_timeout"));
 }
 
 // Stop state model X1 (engine part): fence call (1) is only the gate
 // compare-and-swap. The session's own state and cancellation are call (2).
 TEST_F(ExecutionKernelTest, StopFenceCallOneClosesGateWithoutCancellingSession) {
   const auto prepared = prepare_until_ready(kernel, "fence_call_one_gate");
-  ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
 
   const auto fenced = kernel.fence_addressed_participant_stop(prepared.value());
   EXPECT_EQ(fenced.disposition,
@@ -11559,13 +10246,13 @@ TEST_F(ExecutionKernelTest, StopFenceCallOneClosesGateWithoutCancellingSession) 
   EXPECT_EQ(fenced.closed_gates,
             static_cast<std::uint8_t>(AddressedParticipantStopFenceGate::kActiveSession));
   const auto between = kernel.ObservePreparedMotion(prepared.value());
-  ASSERT_TRUE(between.ok()) << between.error().message;
+  ASSERT_TRUE(between.ok()) << ErrorJson(between.error());
   EXPECT_EQ(between.value().state, ResolvedPreparedMotionExecutionStateDTO::kPrepared);
   EXPECT_FALSE(kernel.get_status().fact.has_value());
 
   kernel.complete_addressed_participant_stop_fence(prepared.value(), fenced.closed_gates);
   const auto after = kernel.ObservePreparedMotion(prepared.value());
-  ASSERT_TRUE(after.ok()) << after.error().message;
+  ASSERT_TRUE(after.ok()) << ErrorJson(after.error());
   EXPECT_EQ(after.value().state, ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch);
   ASSERT_TRUE(wait_for_ended(kernel, "cancelled_before_dispatch"));
   EXPECT_EQ(execution.execute_count, 0);
@@ -11583,7 +10270,7 @@ TEST_F(ExecutionKernelTest, StopFenceCallOneClosesGateWithoutCancellingSession) 
 // never receives it.
 TEST_F(ExecutionKernelTest, NothingDispatchedBetweenFenceCalls) {
   const auto prepared = prepare_until_ready(kernel, "fence_between_calls");
-  ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
   const auto ready = kernel.ObservePreparedMotion(prepared.value());
   ASSERT_TRUE(ready.ok());
   ASSERT_TRUE(ready.value().participant);
@@ -11612,7 +10299,7 @@ TEST_F(ExecutionKernelTest, NothingDispatchedBetweenFenceCalls) {
 TEST_F(ExecutionKernelTest, FenceCallOneAfterDispatchReportsCommitted) {
   execution.execution_generation = 1U;  // a dispatched goal has a backend generation
   const auto started = prepare_and_dispatch(kernel, make_test_request("fence_after_dispatch"));
-  ASSERT_TRUE(started.ok()) << started.error().message;
+  ASSERT_TRUE(started.ok()) << ErrorJson(started.error());
   ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
   ASSERT_EQ(execution.execute_count, 1);
 
@@ -11621,7 +10308,7 @@ TEST_F(ExecutionKernelTest, FenceCallOneAfterDispatchReportsCommitted) {
   EXPECT_EQ(fenced.closed_gates, 0U);
   kernel.complete_addressed_participant_stop_fence(started.value(), fenced.closed_gates);
   const auto observed = kernel.ObservePreparedMotion(started.value());
-  ASSERT_TRUE(observed.ok()) << observed.error().message;
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
   EXPECT_EQ(observed.value().state, ResolvedPreparedMotionExecutionStateDTO::kDispatched);
   EXPECT_EQ(execution.execute_count, 1);
 }
@@ -11629,387 +10316,6 @@ TEST_F(ExecutionKernelTest, FenceCallOneAfterDispatchReportsCommitted) {
 
 // =============================================================================
 // Core robot participant over IExecutionPort, driven by the real participant
-// Kernel. The fake port scripts every
-// controller fact; the participant's waiter is the tick that advances fake
-// time, so the Kernel worker's own timing runs deterministically.
-// =============================================================================
-
-class PortParticipantKernelTest : public ExecutionKernelTest {
- protected:
-  void SetUp() override {
-    ExecutionKernelTest::SetUp();
-    ExecutionLaneFactsDTO facts;
-    facts.joint_names = {"joint_1", "joint_2"};
-    facts.supports_scale = true;
-    facts.has_measured_velocity = true;
-    facts.state_rate_hz = 100.0;
-    facts.feedback_rate_hz = 10.0;
-    facts.controller_update_rate_hz = 100.0;
-    port->SetLaneFacts(facts);
-    // The observed start state on the binding's compiled joint names.
-    context.current_state_value.joint_names = {"joint_1", "joint_2"};
-  }
-
-  void TearDown() override {
-    if (pkernel) {
-      {
-        std::lock_guard lock(hook_mutex);
-        tick = nullptr;
-      }
-      // Let a motion still on the fake controller end so the worker exits.
-      for (const auto& command : port->commands()) {
-        if (const auto* submit = std::get_if<testing::FakeExecutionPort::SubmitCall>(&command)) {
-          const auto goal = port->ReadGoal(submit->key);
-          if (goal && goal->phase != ExecutionGoalPhase::kTerminal) {
-            port->FinishGoal(submit->key, ExecutionGoalResult::kCanceled, std::nullopt,
-                             pclock.now());
-          }
-        }
-      }
-      (void)pkernel->wait_for_completion(2'000'000'000);
-    }
-    pkernel.reset();
-    participant.reset();
-  }
-
-  /// A fresh controller (fake port) and participant for the next case.
-  void Reset() {
-    TearDown();
-    auto facts = port->ReadLaneFacts();
-    port = std::make_shared<testing::FakeExecutionPort>();
-    port->SetLaneFacts(facts);
-    receipts = 0U;
-    ticks = 0;
-  }
-
-  /// The fixture request on the binding's compiled joint names (the port's
-  /// lane joint order), as a production planner returns them.
-  static ExecuteRequestDTO PortRequest(const std::string& move_id) {
-    auto request = make_test_request(move_id);
-    request.binding.model_group_binding.compiled_joint_names = {"joint_1", "joint_2"};
-    return request;
-  }
-
-  ExecutionPortParticipantConfig Config(StateAuthorityClass authority) {
-    ExecutionPortParticipantConfig config;
-    config.stop.trip_authority = authority;
-    config.stop.stop_traj_delta_s = 0.05;
-    config.stop.sample_period_s = 0.01;
-    config.stop.replacement_start_allowance_s = 0.02;
-    config.stop.max_deceleration_on_cancel_rad_s2 = {{"joint_1", 4.0}, {"joint_2", 4.0}};
-    config.stop.hard_stop_completion_timeout_ns = 1'000'000'000;
-    if (authority == StateAuthorityClass::kMeasured) {
-      config.progress_freshness_budget_ns = 100'000'000;
-      config.final_tolerance_rad = 0.01;
-      config.start_tolerance_rad = 0.01;
-      config.completion_state_timeout_ns = 500'000'000;
-    }
-    config.late_cycle_margin_s = 0.015;
-    config.initial_speed_factor = 1.0;
-    return config;
-  }
-
-  void Build(ExecutionPortParticipantConfig config) {
-    participant = std::make_shared<ExecutionPortParticipant>(
-        prepared_motion_binding(prepared_motion_stop_base_plan()), port, pclock, pscheduler,
-        [this](TimePoint, const std::stop_token&) {
-          {
-            std::lock_guard lock(hook_mutex);
-            ++ticks;
-            if (tick) tick();
-          }
-          std::this_thread::sleep_for(std::chrono::microseconds(50));
-        },
-        ExecutionPortParticipantStateAuthority{&publication,
-                                               [this] {
-                                                 ++syncs;
-                                                 return sync_hook ? sync_hook()
-                                                                  : Result<void>::Ok();
-                                               }},
-        std::move(config));
-    pkernel =
-        std::make_unique<ExecutionKernel>(planner_owner, test_execution_kernel_ports(context_owner),
-                                          participant, pclock_owner, pscheduler, pcache_owner);
-    configure_authoritative_collision_validation(*pkernel, collision_world_publisher_owner,
-                                                 collision_engine);
-    planner.next_result.trajectory = PortTrajectory();
-  }
-
-  /// Both joints 0 -> 2 rad over 4 path seconds, complete P/V/A, at rest at
-  /// both ends (a prepared trajectory with runtime-scale bounds).
-  static TrajectoryDTO PortTrajectory() {
-    TrajectoryDTO trajectory;
-    trajectory.resources = {ResourceId("joint.1"), ResourceId("joint.2")};
-    trajectory.joint_names = {"joint_1", "joint_2"};
-    for (int index = 0; index <= 16; ++index) {
-      const double t = 0.25 * index;
-      const double v = index == 0 || index == 16 ? 0.0 : 0.5;
-      trajectory.waypoints.push_back({t, {0.5 * t, 0.5 * t}, {v, v}, {0.0, 0.0}});
-    }
-    trajectory.runtime_scale_bounds = TrajectoryRuntimeScaleBoundsDTO{4.0, 16.0};
-    return trajectory;
-  }
-
-  std::optional<ControllerGoalId> SubmittedKey() const {
-    for (const auto& command : port->commands()) {
-      if (const auto* submit = std::get_if<testing::FakeExecutionPort::SubmitCall>(&command)) {
-        return submit->key;
-      }
-    }
-    return std::nullopt;
-  }
-
-  template <typename Call>
-  std::vector<Call> Calls() const {
-    std::vector<Call> calls;
-    for (const auto& command : port->commands()) {
-      if (const auto* call = std::get_if<Call>(&command)) calls.push_back(*call);
-    }
-    return calls;
-  }
-
-  void Executing(const ControllerGoalId& key) {
-    ExecutionGoalObservationDTO goal;
-    goal.key = key;
-    goal.binding_epoch = port->ReadReadiness().binding_epoch;
-    goal.phase = ExecutionGoalPhase::kExecuting;
-    goal.mechanism_goal_id =
-        manyforge::core::testing::TestMechanismGoalId(key.generation);
-    ExecutionGoalFeedbackDTO feedback;
-    feedback.source_stamp_ns = pclock.now() - 1;
-    feedback.local_receipt_stamp_ns = pclock.now() - 1;
-    goal.latest_feedback = feedback;
-    port->SetGoal(goal);
-  }
-
-  /// The newest replacement's final position (the level-3 brake's end).
-  double BrakeEnd() const {
-    const auto replaces = Calls<testing::FakeExecutionPort::ReplaceCall>();
-    return replaces.back().trajectory.waypoints.back().positions_rad.front();
-  }
-
-  void Sample(double cursor, double position, double velocity, std::optional<double> factor = 1.0,
-              double error = 0.0, std::optional<double> measured = std::nullopt) {
-    ExecutionControllerSampleDTO sample;
-    sample.source_stamp_ns = pclock.now();
-    sample.local_receipt_stamp_ns = pclock.now();
-    sample.local_receipt_count = ExecutionReceiptCount(++receipts);
-    sample.binding_epoch = port->ReadReadiness().binding_epoch;
-    sample.cursor_s = cursor;
-    sample.applied_factor = factor;
-    sample.reference_positions_rad = {position, position};
-    sample.reference_velocities_rad_s = {velocity, velocity};
-    sample.reference_accelerations_rad_s2 = {0.0, 0.0};
-    sample.command_positions_rad = {position, position};
-    sample.measured_positions_rad = {measured.value_or(position), measured.value_or(position)};
-    sample.measured_velocities_rad_s = std::vector<double>{velocity, velocity};
-    sample.error_positions_rad = {error, 0.0};
-    port->SetSample(sample);
-  }
-
-  ResolvedParticipantStopStageDTO StageFor(std::uint64_t execution_id, std::size_t index) const {
-    const auto observed = pkernel->ObservePreparedMotion(execution_id);
-    if (!observed.ok() || !observed.value().last_dispatched_participant) {
-      throw std::logic_error("no dispatched participant");
-    }
-    return StageForProduct(*observed.value().last_dispatched_participant, SubmittedKey().value(),
-                           index);
-  }
-
-  static ResolvedParticipantStopStageDTO StageForProduct(
-      const PreparedOperationParticipantDTO& participant, const ControllerGoalId& key,
-      std::size_t index) {
-    return ResolvedParticipantStopStageDTO{StopEventId(1004U),
-                                           participant.operation_id,
-                                           participant.operation_revision,
-                                           participant.participant_id,
-                                           key,
-                                           participant.controllable_component_id,
-                                           participant.command_target_id,
-                                           participant.capability_id,
-                                           participant.binding_identity.control_domain_id,
-                                           participant.binding_identity.control_domain_revision,
-                                           participant.binding_identity.controller.control_binding_id,
-                                           participant.binding_identity.controller.control_binding_revision,
-                                           participant.controller().active_control_configuration_id,
-                                           participant.controller().active_control_configuration_generation,
-                                           participant.controller().controller_topology_id,
-                                           participant.controller().topology_revision,
-                                           participant.controller().control_route_id,
-                                           std::nullopt,
-                                           std::nullopt,
-                                           participant.controller().control_provider.runtime_epoch,
-                                           participant.resources,
-                                           ContainmentGranularity::kResource,
-                                           participant.controller().stop_evidence_policy_id,
-                                           participant.controller().stop_evidence_policy_revision,
-                                           participant.controller().ordinary_stop_plan,
-                                           index,
-                                           ContentDigest("scope.digest")};
-  }
-
-  /// The stage's own Stop-time values at the Stop request: a controlled
-  /// command carries its own profile deadline, nothing else is shared.
-  static RemainingStopBudgetDTO BudgetFor(const ResolvedParticipantStopStageDTO& stage) {
-    RemainingStopBudgetDTO budget{stage.stop_event_id, 0, std::nullopt};
-    const auto& command = stage.participant_stop_plan.stage_commands.at(stage.stage_index);
-    if (command.resolved_stage.containment_command.command_kind ==
-            StopContainmentCommandKind::kMotionControlledStop &&
-        command.validated_contract_parameters.has_value()) {
-      budget.remaining_controlled_deadline_ns =
-          controlled_stop_deadline_from_contract_parameters(*command.validated_contract_parameters);
-    }
-    return budget;
-  }
-
-  /// Dispatch one motion and wait until the controller goal was submitted.
-  Result<std::uint64_t> Start(ExecuteRequestDTO request) {
-    auto accepted = prepare_and_dispatch(*pkernel, std::move(request));
-    if (accepted.ok()) {
-      for (int attempt = 0; attempt < 2000 && !SubmittedKey(); ++attempt) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      }
-    }
-    return accepted;
-  }
-
-  // Obtain an ordinary sealed fixture product through the real Kernel, then
-  // use a fresh backend without a Kernel worker to script physical callbacks
-  // deterministically. These tests exercise only the private backend contract.
-  PreparedOperationParticipantDTO DirectBackendProduct(bool spring_return = false) {
-    Build(Config(StateAuthorityClass::kCommanded));
-    auto authority = prepared_motion_request(PortRequest("direct_backend_handover"));
-    if (spring_return) {
-      const auto& binding = authority.execution_request.binding;
-      MotionInterruptStopProfileDTO profile;
-      profile.profile_id = "direct.spring.return";
-      profile.stop_mode = MotionInterruptStopMode::kSpringBackHold;
-      profile.deceleration_time_s = 1.0;
-      profile.jerk_limits_enabled = false;
-      profile.allow_natural_completion_on_short_path = true;
-      // The spring_back_hold return covers the forward braking distance in
-      // the same half-time, so it needs more acceleration than the forward
-      // braking (return peak 2.09 rad/s^2 here); 3.0 keeps it feasible.
-      for (const auto& resource : authority.binding.value().resources)
-        profile.per_joint_max_deceleration.emplace(*resource.source_joint_name,
-                                                   AngularAccelerationDTO{3.0});
-      auto plan = MakePreparedParticipantStopPlan(
-          authority.stop_readiness.value().resolved_stop_base_plan,
-          {binding.operation_id, authority.operation_revision, binding.participant_id,
-           binding.program_revision, binding.program_binding_id,
-           binding.program_run_id, profile, ParticipantStopProfilePurposeDTO::kOperator,
-           std::nullopt, authority.stop_node_category},
-          authority.binding.value().resources, authority.retained_default_stop_limits);
-      if (!plan.ok()) throw std::logic_error(plan.error().message);
-      authority.ordinary_stop_plan =
-          std::make_shared<const PreparedParticipantStopPlanDTO>(std::move(plan.value()));
-    }
-    const auto preparing = pkernel->PrepareMotion(std::move(authority));
-    if (!preparing.ok()) throw std::logic_error(preparing.error().message);
-    std::shared_ptr<const PreparedOperationParticipantDTO> product;
-    for (int attempt = 0; attempt < 2000 && !product; ++attempt) {
-      const auto observed = pkernel->ObservePreparedMotion(preparing.value());
-      if (observed.ok() &&
-          observed.value().state == ResolvedPreparedMotionExecutionStateDTO::kPrepared)
-        product = observed.value().participant;
-      if (!product) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    if (!product) throw std::logic_error("fixture preparation did not settle");
-    auto copied = *product;
-    pkernel.reset();
-    participant.reset();
-    Build(Config(StateAuthorityClass::kCommanded));
-    if (participant->Prepare(copied, 1U).state != PrepareParticipantResultStateDTO::kPrepared)
-      throw std::logic_error("fresh backend rejected fixture product");
-    return copied;
-  }
-
-  static PreparedParticipantStopPlanDTO DirectStopPlanFor(
-      const PreparedOperationParticipantDTO& participant,
-      const PreparedParticipantStopPlanDTO& previous,
-      MotionInterruptNodeCategory category = MotionInterruptNodeCategory::kGeneric) {
-    const auto authority = prepared_motion_request(PortRequest("direct_backend_stop_authority"));
-    auto plan = MakePreparedParticipantStopPlan(
-        authority.stop_readiness.value().resolved_stop_base_plan,
-        {participant.operation_id, participant.operation_revision, participant.participant_id,
-         participant.program_revision, participant.program_binding_id,
-         participant.program_run_id, previous.participant_stop_profile,
-         previous.participant_stop_profile_purpose, previous.motion_interrupt_scope_id, category},
-        authority.binding.value().resources, authority.retained_default_stop_limits);
-    if (!plan.ok()) throw std::logic_error(plan.error().message);
-    return std::move(plan.value());
-  }
-
-  static PreparedOperationParticipantDTO DirectSuccessor(
-      const PreparedOperationParticipantDTO& original,
-      const PreparedMotionReplacementSourceDTO& source) {
-    auto successor = original;
-    successor.operation_id = OperationNumber(1002U);
-    successor.prepared_contract_digest = ContentDigest(kTestDigestB);
-    auto& motion = std::get<PreparedMotionExecutionDTO>(successor.payload);
-    motion.plan_request.operation_id = successor.operation_id;
-    successor.controller().ordinary_stop_plan =
-        DirectStopPlanFor(successor, original.controller().ordinary_stop_plan);
-    if (original.controller().fault_stop_plan)
-      successor.controller().fault_stop_plan =
-          DirectStopPlanFor(successor, *original.controller().fault_stop_plan);
-    for (auto& scope : motion.interrupt_scopes)
-      scope.stop_plan = DirectStopPlanFor(successor, scope.stop_plan, scope.node_category);
-    const auto old = motion.trajectory;
-    const double cursor = static_cast<double>(source.progress.trajectory_time_ns) / 1e9;
-    auto future = slice_future_trajectory(old, cursor);
-    if (!future.ok()) throw std::logic_error(future.error().message);
-    motion.trajectory = std::move(future.value());
-    motion.trajectory.runtime_scale_bounds = old.runtime_scale_bounds;
-    const auto& request = motion.plan_request;
-    motion.plan_request.moving_replacement =
-        MovingReplacementInputDTO{source.goal,
-                                  source.binding_epoch,
-                                  cursor,
-                                  old,
-                                  cursor + 1.0,
-                                  request.start_state,
-                                  request.base_frame,
-                                  request.tcp_frame,
-                                  request.speed_profile,
-                                  request.per_resource_dynamics_limits,
-                                  1.0};
-    return successor;
-  }
-
-  std::string Reason() const {
-    auto error = pkernel->get_execution_snapshot().error;
-    if (!error.has_value() && pkernel->get_status().fact.has_value()) {
-      error = pkernel->get_status().fact->error;
-    }
-    if (!error.has_value()) return "none";
-    auto found = error->details.find("reason_code");
-    if (found == error->details.end()) found = error->details.find("reason");
-    return found == error->details.end() ? error->code : found->second;
-  }
-
-  std::shared_ptr<testing::FakeExecutionPort> port = std::make_shared<testing::FakeExecutionPort>();
-  std::shared_ptr<FakeClock> pclock_owner = std::make_shared<FakeClock>();
-  FakeClock& pclock = *pclock_owner;
-  ThreadSafeManualScheduler pscheduler;
-  std::shared_ptr<TrajectoryCache> pcache_owner =
-      std::make_shared<TrajectoryCache>(CacheConfig{10});
-  TrajectoryCache& pcache = *pcache_owner;
-  ObservedRobotStatePublication publication{
-      {"joint_1", "joint_2"},
-      {ObservedRobotStateSourceConfig{
-          ObservedRobotStateSourceKind::kJointState, "fixture_port_state",
-          ObservedRobotStateAuthorityProfile::kMeasured, 1'000'000'000}}};
-  std::mutex hook_mutex;
-  std::function<void()> tick;
-  std::atomic<int> ticks{0};
-  std::atomic<std::uint64_t> receipts{0U};
-  // The lane's pre-planning sync (its re-engage), when set.
-  std::function<Result<void>()> sync_hook;
-  std::atomic<int> syncs{0};
-  std::shared_ptr<ExecutionPortParticipant> participant;
-  std::unique_ptr<ExecutionKernel> pkernel;
-};
 
 TEST_F(PortParticipantKernelTest, ExecutesWithCompletePathTimeTrajectoryCursorAndCompletion) {
   Build(Config(StateAuthorityClass::kCommanded));
@@ -12036,7 +10342,7 @@ TEST_F(PortParticipantKernelTest, ExecutesWithCompletePathTimeTrajectoryCursorAn
     if (step == 17) port->FinishGoal(*key, ExecutionGoalResult::kSucceeded, std::nullopt, pclock.now());
   };
   const auto accepted = Start(PortRequest("port_complete"));
-  ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   ASSERT_TRUE(wait_for_ended(*pkernel, "completed")) << ended_as(*pkernel) << " " << Reason();
   EXPECT_EQ(state_before_first_fact, ExecutionState::kExecuting);
   const auto submits = Calls<testing::FakeExecutionPort::SubmitCall>();
@@ -12102,11 +10408,15 @@ TEST_F(PortParticipantKernelTest, MeasuredDispatchChecksTheStartStateBeforeTheGo
       const auto error = pkernel->get_execution_snapshot().error;
       ASSERT_TRUE(error.has_value());
       EXPECT_EQ(error->code, "start_state_mismatch");
-      EXPECT_EQ(error->details.at("start_tolerance_rad"), "0.010000");
-      EXPECT_EQ(error->details.at("max_joint_error_rad"), "0.050000");
+      const auto* mismatch = DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(*error);
+      ASSERT_NE(mismatch, nullptr) << ErrorJson(*error);
+      ASSERT_TRUE(mismatch->start_tolerance_rad.has_value());
+      EXPECT_NEAR(*mismatch->start_tolerance_rad, 0.01, 1e-6);
+      ASSERT_TRUE(mismatch->max_joint_error_rad.has_value());
+      EXPECT_NEAR(*mismatch->max_joint_error_rad, 0.05, 1e-6);
       // E.g. a jog or Move-to target computed before a manual
       // move; the typed refusal tells the operator what to do.
-      EXPECT_NE(error->message.find("preview again"), std::string::npos) << error->message;
+      EXPECT_TRUE(HasReason(*error, ErrorReason::start_state_mismatch)) << ErrorJson(*error);
     }
   }
 }
@@ -12154,16 +10464,48 @@ TEST_F(PortParticipantKernelTest, AnIdleMoveIsReengagedBeforePlanningAndTheGoalS
 TEST_F(PortParticipantKernelTest, AReengageFailureRefusesTheMotionBeforeAnyGoal) {
   Build(Config(StateAuthorityClass::kMeasured));
   sync_hook = [] {
-    return Result<void>::Err(ErrorDTO{
-        kErrorExecutionRejected,
-        "The robot moved from its own interface was not re-engaged; the motion did not start",
-        {{"reason", "motion_reengage_failed"}, {"cause", "xarm_reengage_not_confirmed"}}});
+    // The robot moved from its own interface was not re-engaged: the
+    // controller's refusal is the typed cause.
+    auto error = MakeError(kErrorExecutionRejected);
+    SetCause(error, MakeError("component_lifecycle_deadline_expired",
+                              ErrorReason::xarm_reengage_not_confirmed));
+    return Result<void>::Err(std::move(error));
   };
+  std::mutex events_mutex;
+  std::vector<KernelEvent> events;
+  const auto subscription = pkernel->subscribe_events([&](const KernelEvent& event) {
+    std::lock_guard lock(events_mutex);
+    events.push_back(event);
+  });
   const auto refused = prepare_and_dispatch(*pkernel, PortRequest("port_not_reengaged"));
+  pkernel->unsubscribe_events(subscription);
   ASSERT_FALSE(refused.ok());
   EXPECT_EQ(refused.error().code, kErrorExecutionRejected);
-  EXPECT_EQ(refused.error().details.at("reason"), "motion_reengage_failed");
-  EXPECT_EQ(refused.error().details.at("cause"), "xarm_reengage_not_confirmed");
+  // OD-619 (M3): the sync now runs before the lifecycle lock, but its
+  // refusal keeps the admission's shape: Planning, then back to Idle with
+  // execute_admission_rejected.
+  {
+    std::lock_guard lock(events_mutex);
+    const auto transition = [&](const ExecutionState to) {
+      return std::find_if(events.begin(), events.end(), [&](const KernelEvent& event) {
+        return event.type == KernelEventType::kStateTransition && event.to_state == to;
+      });
+    };
+    const auto planning = transition(ExecutionState::kPlanning);
+    const auto idle = transition(ExecutionState::kIdle);
+    ASSERT_NE(planning, events.end());
+    ASSERT_NE(idle, events.end());
+    EXPECT_LT(planning, idle);
+    EXPECT_EQ(idle->from_state, ExecutionState::kPlanning);
+    EXPECT_EQ(idle->details.at("reason"), "execute_admission_rejected");
+  }
+  EXPECT_EQ(pkernel->get_status().state, ExecutionState::kIdle);
+  // CHANGED-BY: error-text slice (OD-516/518): the test-only reason
+  // motion_reengage_failed is no ErrorReason; the hook's error is kept with its
+  // typed cause.
+  ASSERT_TRUE(refused.error().cause);
+  EXPECT_EQ(refused.error().cause->code, "component_lifecycle_deadline_expired");
+  EXPECT_TRUE(HasReason(ErrorOf(*refused.error().cause), ErrorReason::xarm_reengage_not_confirmed));
   EXPECT_EQ(planner.plan_count, 0);
   EXPECT_TRUE(Calls<testing::FakeExecutionPort::SubmitCall>().empty());
 }
@@ -12221,7 +10563,8 @@ TEST_F(PortParticipantKernelTest, AfterTheRearmTheGoalIsSentOnlyFromTheFreshMeas
       const auto error = pkernel->get_execution_snapshot().error;
       ASSERT_TRUE(error.has_value());
       EXPECT_EQ(error->code, "start_state_mismatch");
-      EXPECT_NE(error->message.find("preview again"), std::string::npos) << error->message;
+      // The typed refusal tells the operator to preview again.
+      EXPECT_TRUE(HasReason(*error, ErrorReason::start_state_mismatch)) << ErrorJson(*error);
     }
     sync_hook = nullptr;
   }
@@ -12270,7 +10613,7 @@ TEST_F(PortParticipantKernelTest, AToolContextRearmRevalidatesTheDispatchOnTheRe
     Reset();
     auto config = Config(StateAuthorityClass::kMeasured);
     std::shared_ptr<testing::FakeExecutionPort> old_port;
-    config.apply_tool_context = [&](const PreparedOperationParticipantDTO&) {
+    config.apply_tool_context = [&](const PreparedOperationParticipantDTO&, std::stop_token) {
       old_port = port;
       auto next = std::make_shared<testing::FakeExecutionPort>();
       next->SetLaneFacts(port->ReadLaneFacts());
@@ -12326,16 +10669,18 @@ TEST_F(PortParticipantKernelTest, ToolContextIsAppliedAtRestBeforeTheSendAndAFai
     Reset();
     auto config = Config(StateAuthorityClass::kCommanded);
     std::atomic<int> applications{0};
-    config.apply_tool_context = [&](const PreparedOperationParticipantDTO& prepared) {
+    config.apply_tool_context = [&](const PreparedOperationParticipantDTO& prepared, std::stop_token) {
       ++applications;
       EXPECT_TRUE(Calls<testing::FakeExecutionPort::SubmitCall>().empty());
       EXPECT_FALSE(compiled_frame_name(
                        std::get<PreparedMotionExecutionDTO>(prepared.payload).plan_request.tcp_frame)
                        .empty());
       if (!fails) return Result<void>::Ok();
-      return Result<void>::Err(ErrorDTO{
-          "execution_rejected", "the robot did not confirm its TCP offset",
-          {{"reason", "xarm_service_timeout"}, {"tool_context_field", "tcp_offset"}}});
+      // The robot did not confirm its TCP offset in time.
+      link::ErrorDetailsControllerCallT field;
+      field.tool_context_field = "tcp_offset";
+      return Result<void>::Err(MakeError("component_lifecycle_deadline_expired",
+                                         ErrorReason::deadline_exhausted, std::move(field)));
     };
     Build(std::move(config));
     std::atomic<int> step{0};
@@ -12363,8 +10708,12 @@ TEST_F(PortParticipantKernelTest, ToolContextIsAppliedAtRestBeforeTheSendAndAFai
     if (!error.has_value() && pkernel->get_status().fact.has_value())
       error = pkernel->get_status().fact->error;
     ASSERT_TRUE(error.has_value());
-    EXPECT_EQ(error->details.at("cause"), "xarm_service_timeout");
-    EXPECT_EQ(error->details.at("tool_context_field"), "tcp_offset");
+    // The lane's refusal is the typed cause.
+    ASSERT_TRUE(error->cause);
+    const auto cause = ErrorOf(*error->cause);
+    EXPECT_EQ(cause.code, "component_lifecycle_deadline_expired");
+    EXPECT_TRUE(HasReason(cause, ErrorReason::deadline_exhausted));
+    // OD-547 (3): the cause carries no details (the field is the lane's).
   }
 }
 
@@ -12381,7 +10730,7 @@ TEST_F(PortParticipantKernelTest, StopDuringASlowToolContextApplyWinsAndNoGoalIs
   auto released = release.get_future().share();
   std::atomic<int> applications{0};
   auto config = Config(StateAuthorityClass::kCommanded);
-  config.apply_tool_context = [&, released](const PreparedOperationParticipantDTO&) {
+  config.apply_tool_context = [&, released](const PreparedOperationParticipantDTO&, std::stop_token) {
     if (++applications == 1) entered.set_value();
     released.wait();  // a slow vendor send (e.g. set_tcp_offset)
     return Result<void>::Ok();
@@ -12417,13 +10766,84 @@ TEST_F(PortParticipantKernelTest, StopDuringASlowToolContextApplyWinsAndNoGoalIs
   EXPECT_EQ(applications.load(), 1);
   EXPECT_TRUE(Calls<testing::FakeExecutionPort::SubmitCall>().empty());
   ASSERT_FALSE(applied.ok());
-  EXPECT_EQ(applied.error().details.at("reason"), "execution_port_stop_in_flight");
+  EXPECT_TRUE(HasReason(applied.error(), ErrorReason::execution_port_stop_in_flight));
   EXPECT_EQ(handle.execution_generation, 0U);
   ASSERT_TRUE(handle.get_snapshot);
   const auto snapshot = handle.get_snapshot();
   EXPECT_EQ(snapshot.state, ExecutionState::kFailed);
   ASSERT_TRUE(snapshot.error.has_value());
-  EXPECT_EQ(snapshot.error->details.at("reason"), "execution_port_stop_in_flight");
+  EXPECT_TRUE(HasReason(*snapshot.error, ErrorReason::execution_port_stop_in_flight));
+}
+
+// OD-619: the tool-context action awaits the lane's step with the Stop
+// token. A Stop entered meanwhile ends that await at once (no release by the
+// test), the goal is refused before any send, and the lane's own step (a
+// vendor re-arm) is never cut: it is told nothing but the token, and it
+// completes by itself afterwards.
+TEST_F(PortParticipantKernelTest, AStopEndsTheToolContextAwaitButNeverTheLaneStep) {
+  const auto product = DirectBackendProduct();
+  pkernel.reset();
+  participant.reset();
+  std::promise<void> entered;
+  std::promise<void> lane_release;
+  auto lane_released = lane_release.get_future().share();
+  std::atomic<bool> lane_step_done{false};
+  std::atomic<bool> await_ended_by_stop{false};
+  std::thread lane;  // the lane's own step, outside the action
+  bool lane_released_by_test = false;
+  struct JoinLane {
+    std::thread& lane;
+    std::promise<void>& release;
+    bool& released;
+    ~JoinLane() {
+      if (!released) release.set_value();
+      if (lane.joinable()) lane.join();
+    }
+  } join_lane{lane, lane_release, lane_released_by_test};
+  auto config = Config(StateAuthorityClass::kCommanded);
+  config.apply_tool_context = [&, lane_released](const PreparedOperationParticipantDTO&,
+                                                 std::stop_token stop) {
+    lane = std::thread([&, lane_released] {
+      lane_released.wait();
+      lane_step_done = true;
+    });
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    std::unique_lock lock(mutex);
+    entered.set_value();
+    // The await: only the Stop token ends it here.
+    changed.wait(lock, stop, [] { return false; });
+    await_ended_by_stop = stop.stop_requested();
+    return Result<void>::Ok();
+  };
+  Build(std::move(config));
+  ASSERT_EQ(participant->Prepare(product, 1U).state, PrepareParticipantResultStateDTO::kPrepared);
+  const ControllerGoalId key{ControllerGoalId{OperationNumber(903U), 1U, 1U}};
+  auto applying = std::async(std::launch::async, [&] {
+    auto applied = participant->ApplyToolContext(product);
+    auto handle = participant->Dispatch(product, key);
+    return std::make_pair(std::move(applied), std::move(handle));
+  });
+  entered.get_future().wait();
+  std::stop_source cancel;
+  cancel.request_stop();
+  const auto stage = StageForProduct(product, key, 0U);
+  (void)participant->TranslateStopStage(stage, BudgetFor(stage), cancel.get_token());
+  ASSERT_EQ(applying.wait_for(std::chrono::seconds(5)), std::future_status::ready)
+      << "the Stop did not end the tool-context await";
+  auto [applied, handle] = applying.get();
+  EXPECT_TRUE(await_ended_by_stop.load());
+  ASSERT_FALSE(applied.ok());
+  EXPECT_TRUE(HasReason(applied.error(), ErrorReason::execution_port_stop_in_flight));
+  EXPECT_EQ(handle.execution_generation, 0U);
+  EXPECT_TRUE(Calls<testing::FakeExecutionPort::SubmitCall>().empty());
+  // The lane's step was not cut: it still runs and completes by itself.
+  EXPECT_FALSE(lane_step_done.load());
+  lane_release.set_value();
+  lane_released_by_test = true;
+  lane.join();
+  EXPECT_TRUE(lane_step_done.load());
+  EXPECT_TRUE(Calls<testing::FakeExecutionPort::SubmitCall>().empty());
 }
 
 TEST_F(PortParticipantKernelTest, AStopBeforeItsGoalIsSentIsContainedAndFencesThatGoal) {
@@ -12441,12 +10861,12 @@ TEST_F(PortParticipantKernelTest, AStopBeforeItsGoalIsSentIsContainedAndFencesTh
   const auto stage = StageForProduct(product, key, 0U);
   const auto result = participant->TranslateStopStage(stage, BudgetFor(stage), {});
   ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (result.error ? result.error->details.at("reason") : "");
+      << (result.error ? ErrorJson(*result.error) : "");
   EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kDispatched);
   EXPECT_EQ(result.actual_provider_contract_mode, MotionControlledStopMode::kSoftOnPath);
   EXPECT_FALSE(result.error.has_value());
   ASSERT_EQ(result.evidence_items.size(),
-            stage.participant_stop_plan.stage_commands.at(0U).resolved_stage.evidence_requirements.size());
+            stage.participant_stop_plan->stage_commands.at(0U).resolved_stage.evidence_requirements.size());
   for (const auto& item : result.evidence_items) {
     EXPECT_EQ(item.state, StopEvidenceItemStateDTO::kSatisfied);
   }
@@ -12461,7 +10881,7 @@ TEST_F(PortParticipantKernelTest, AStopBeforeItsGoalIsSentIsContainedAndFencesTh
   const auto snapshot = handle.get_snapshot();
   EXPECT_EQ(snapshot.state, ExecutionState::kFailed);
   ASSERT_TRUE(snapshot.error.has_value());
-  EXPECT_EQ(snapshot.error->details.at("reason"), "execution_port_stop_in_flight");
+  EXPECT_TRUE(HasReason(*snapshot.error, ErrorReason::execution_port_stop_in_flight));
   EXPECT_TRUE(Calls<testing::FakeExecutionPort::SubmitCall>().empty());
 
   // No further checks: a sample reporting motion does not change it.
@@ -12506,7 +10926,7 @@ TEST_F(PortParticipantKernelTest, AStopThatFencesAPendingSendRefusesItAsTheStops
   ASSERT_TRUE(pending);
   ASSERT_TRUE(contained.has_value());
   ASSERT_EQ(contained->outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (contained->error ? contained->error->details.at("reason") : "");
+      << (contained->error ? ErrorJson(*contained->error) : std::string());
   EXPECT_TRUE(Calls<testing::FakeExecutionPort::SubmitCall>().empty());
   EXPECT_FALSE(participant->GoalInFlight());
   EXPECT_EQ(handle.execution_generation, 0U);
@@ -12514,8 +10934,10 @@ TEST_F(PortParticipantKernelTest, AStopThatFencesAPendingSendRefusesItAsTheStops
   const auto snapshot = handle.get_snapshot();
   EXPECT_EQ(snapshot.state, ExecutionState::kFailed);
   ASSERT_TRUE(snapshot.error.has_value());
-  EXPECT_EQ(snapshot.error->details.at("reason"), "execution_port_stop_in_flight");
-  EXPECT_EQ(snapshot.error->details.at("port_refusal"), "stale_key");
+  EXPECT_TRUE(HasReason(*snapshot.error, ErrorReason::execution_port_stop_in_flight));
+  const auto* stale_refusal = DetailsOf<link::ErrorDetailsKernelRefusalT>(*snapshot.error);
+  ASSERT_NE(stale_refusal, nullptr);
+  EXPECT_EQ(stale_refusal->port_refusal, link::ErrorDetailsKernelRefusalPortRefusal::stale_key);
 
   // Another port refusal, no Stop: unchanged.
   port->SetBeforeSubmit({});
@@ -12528,8 +10950,10 @@ TEST_F(PortParticipantKernelTest, AStopThatFencesAPendingSendRefusesItAsTheStops
   const auto refused_snapshot = refused.get_snapshot();
   EXPECT_EQ(refused_snapshot.state, ExecutionState::kFailed);
   ASSERT_TRUE(refused_snapshot.error.has_value());
-  EXPECT_EQ(refused_snapshot.error->details.at("reason"), "execution_port_submit_refused");
-  EXPECT_EQ(refused_snapshot.error->details.at("port_refusal"), "not_ready");
+  EXPECT_TRUE(HasReason(*refused_snapshot.error, ErrorReason::execution_port_submit_refused));
+  const auto* not_ready = DetailsOf<link::ErrorDetailsKernelRefusalT>(*refused_snapshot.error);
+  ASSERT_NE(not_ready, nullptr);
+  EXPECT_EQ(not_ready->port_refusal, link::ErrorDetailsKernelRefusalPortRefusal::not_ready);
 }
 
 /// The participant's reports of a committed send's outcome
@@ -12572,7 +10996,7 @@ TEST_F(PortParticipantKernelTest, AStopInTheDispatchWindowNeverMovesSettlesAndRe
   auto released = release.get_future().share();
   std::atomic<int> applications{0};
   auto config = Config(StateAuthorityClass::kCommanded);
-  config.apply_tool_context = [&, released](const PreparedOperationParticipantDTO&) {
+  config.apply_tool_context = [&, released](const PreparedOperationParticipantDTO&, std::stop_token) {
     if (++applications == 1) entered.set_value();
     released.wait();
     return Result<void>::Ok();
@@ -12599,12 +11023,12 @@ TEST_F(PortParticipantKernelTest, AStopInTheDispatchWindowNeverMovesSettlesAndRe
   auto authority = prepared_motion_request(PortRequest("stop_in_dispatch_window"));
   const auto goal = authority.execution_request.binding.controller_goal_id;
   const auto prepared = pkernel->PrepareMotion(std::move(authority));
-  ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
   const auto id = prepared.value();
   std::shared_ptr<const PreparedOperationParticipantDTO> product;
   for (int attempt = 0; attempt < 5000 && !product; ++attempt) {
     const auto observed = pkernel->ObservePreparedMotion(id);
-    ASSERT_TRUE(observed.ok()) << observed.error().message;
+    ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
     if (observed.value().state == ResolvedPreparedMotionExecutionStateDTO::kPrepared) {
       product = observed.value().participant;
     } else {
@@ -12614,7 +11038,7 @@ TEST_F(PortParticipantKernelTest, AStopInTheDispatchWindowNeverMovesSettlesAndRe
   }
   ASSERT_TRUE(product);
   const auto dispatched = pkernel->DispatchPreparedMotion(id, product->prepared_contract_digest);
-  ASSERT_TRUE(dispatched.ok()) << dispatched.error().message;
+  ASSERT_TRUE(dispatched.ok()) << ErrorJson(dispatched.error());
   ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready)
       << "the worker never reached the dispatch window";
 
@@ -12626,13 +11050,13 @@ TEST_F(PortParticipantKernelTest, AStopInTheDispatchWindowNeverMovesSettlesAndRe
   EXPECT_TRUE(fenced.send_outcome_pending);
   const auto in_flight = pkernel->ObservePreparedMotion(id);
   ASSERT_FALSE(in_flight.ok());
-  EXPECT_EQ(in_flight.error().details.at("reason"), "prepared_motion_dispatch_outcome_unresolved");
+  EXPECT_TRUE(HasReason(in_flight.error(), ErrorReason::prepared_motion_dispatch_outcome_unresolved));
 
   // The owner's containment: the stage finds no goal and fences it.
   const auto stage = StageForProduct(*product, goal, 0U);
   const auto contained = participant->TranslateStopStage(stage, BudgetFor(stage), {});
   ASSERT_EQ(contained.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (contained.error ? contained.error->details.at("reason") : "");
+      << (contained.error ? ErrorJson(*contained.error) : "");
   EXPECT_TRUE(Calls<testing::FakeExecutionPort::SubmitCall>().empty());
 
   // A dispatched settlement before the report is stale; its details name
@@ -12640,13 +11064,16 @@ TEST_F(PortParticipantKernelTest, AStopInTheDispatchWindowNeverMovesSettlesAndRe
   const auto stale = pkernel->settle_addressed_participant_stop(
       {id, stage.stop_event_id, contained, OperationParticipantPayloadKind::kMotion, false});
   ASSERT_FALSE(stale.ok());
-  const auto& stale_details = stale.error().details;
-  EXPECT_EQ(stale_details.at("reason"), "addressed_motion_stop_execution_mismatch");
-  EXPECT_EQ(stale_details.at("mismatched_fields"), "session_state");
-  EXPECT_EQ(stale_details.at("session_state"), "dispatch_requested");
-  EXPECT_EQ(stale_details.at("expected_session_state"), "dispatched");
-  EXPECT_EQ(stale_details.at("dispatch_gate"), "committed");
-  EXPECT_EQ(stale_details.at("requested_execution_id"), stale_details.at("current_execution_id"));
+  EXPECT_EQ(stale.error().code, kErrorMissingReference);
+  EXPECT_TRUE(HasReason(stale.error(), ErrorReason::addressed_motion_stop_execution_mismatch));
+  const auto* stale_details = DetailsOf<link::ErrorDetailsStateMismatchT>(stale.error());
+  ASSERT_NE(stale_details, nullptr) << ErrorJson(stale.error());
+  EXPECT_EQ(stale_details->mismatched_fields, (std::vector<std::string>{"session_state"}));
+  EXPECT_EQ(stale_details->session_state, "dispatch_requested");
+  EXPECT_EQ(stale_details->expected_session_state, "dispatched");
+  EXPECT_EQ(stale_details->dispatch_gate, "committed");
+  // The request names the current execution: only the session state differs.
+  EXPECT_EQ(stale_details->current_execution_id, id);
   EXPECT_TRUE(reports->copy().empty());
 
   // The worker leaves the window; the accepted Stop wins: nothing is sent,
@@ -12668,7 +11095,7 @@ TEST_F(PortParticipantKernelTest, AStopInTheDispatchWindowNeverMovesSettlesAndRe
   EXPECT_EQ(outcome.front().participant_fact->effect, ParticipantEffectKnowledge::kNoEffect);
   // The outcome is resolved now: cancelled before dispatch, nothing sent.
   const auto observed = pkernel->ObservePreparedMotion(id);
-  ASSERT_TRUE(observed.ok()) << observed.error().message;
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
   EXPECT_EQ(observed.value().state, ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch);
   EXPECT_FALSE(observed.value().last_dispatched_participant);
   // A later Stop's fence finds the outcome known.
@@ -12691,10 +11118,8 @@ TEST_F(PortParticipantKernelTest, AStopInTheDispatchWindowNeverMovesSettlesAndRe
                                     std::nullopt},
       OperationParticipantPayloadKind::kMotion, true};
   const auto settled = pkernel->settle_addressed_participant_stop(settlement);
-  ASSERT_TRUE(settled.ok()) << settled.error().message << " ("
-                            << (settled.error().details.contains("reason")
-                                    ? settled.error().details.at("reason")
-                                    : std::string())
+  ASSERT_TRUE(settled.ok()) << ErrorJson(settled.error()) << " ("
+                            << reason_of(settled.error())
                             << ")";
   EXPECT_EQ(settled.value().execution_id, id);
   EXPECT_TRUE(settled.value().recovery_assessment.backend_stop_confirmed);
@@ -12702,11 +11127,17 @@ TEST_F(PortParticipantKernelTest, AStopInTheDispatchWindowNeverMovesSettlesAndRe
 
   // A repeated delivery of the same Stop is not refused.
   const auto again = pkernel->settle_addressed_participant_stop(settlement);
-  ASSERT_TRUE(again.ok()) << again.error().message;
+  ASSERT_TRUE(again.ok()) << ErrorJson(again.error());
 
   // Reset is not refused and leaves the participant idle.
   const auto reset = pkernel->reset_after_certified_containment(id);
-  ASSERT_TRUE(reset.accepted) << (reset.error ? reset.error->message : std::string());
+  ASSERT_TRUE(reset.accepted) << (reset.error ? ErrorJson(*reset.error) : std::string());
+  ASSERT_NE(reset.retirement_recovery, nullptr);
+  EXPECT_EQ(reset.retirement_recovery->execution_id, id);
+  EXPECT_EQ(reset.retirement_recovery->stop_event_id, stage.stop_event_id.value());
+  EXPECT_EQ(reset.retirement_recovery->execution_state, ExecutionState::kStopped);
+  EXPECT_EQ(reset.retirement_recovery->status, RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_FALSE(reset.retirement_recovery->stronger_authority_active);
   EXPECT_EQ(ended_as(*pkernel), "working:Idle");
   EXPECT_TRUE(Calls<testing::FakeExecutionPort::SubmitCall>().empty());
 
@@ -12716,10 +11147,88 @@ TEST_F(PortParticipantKernelTest, AStopInTheDispatchWindowNeverMovesSettlesAndRe
   auto next_request = PortRequest("after_dispatch_window_reset");
   next_request.binding.controller_goal_id.generation = goal.generation + 1U;
   const auto next = Start(std::move(next_request));
-  ASSERT_TRUE(next.ok()) << next.error().message;
+  ASSERT_TRUE(next.ok()) << ErrorJson(next.error());
   EXPECT_EQ(Calls<testing::FakeExecutionPort::SubmitCall>().size(), 1U);
   // A motion no Stop fenced reports nothing.
   EXPECT_EQ(reports->copy().size(), 1U);
+}
+
+// A Stop that arrives while the pre-planning sync waits (a vendor re-arm's
+// rebind, `RebindPendingRearm`): the re-arm is never cut and the sync returns
+// its own result; the Stop then fences the returned preparation (the
+// addressed owner does so once the Prepare borrow ends, see
+// StopRetainsAndCancelsLatePreparationWithoutDispatchOrSharedDeadline), and
+// the motion is never sent: Stop before send prevents. OD-619: the sync runs
+// outside the Kernel's lifecycle lock, so a call that takes that lock (here
+// an acknowledgement, as a Stop's settlement would) answers while it waits.
+TEST_F(PortParticipantKernelTest, AStopDuringTheRearmSyncDoesNotCutItAndTheMotionIsNeverSent) {
+  std::promise<void> entered;
+  std::promise<void> release;
+  auto released = release.get_future().share();
+  std::atomic<bool> sync_returned{false};
+  Build(Config(StateAuthorityClass::kCommanded));
+  sync_hook = [&, released] {
+    entered.set_value();
+    released.wait();  // a leftover rebind's wait: nothing here observes a Stop
+    sync_returned = true;
+    return Result<void>::Ok();
+  };
+  // The test releases the sync on every exit path.
+  struct Releaser {
+    std::promise<void>& release;
+    bool done{false};
+    void operator()() {
+      if (!done) release.set_value();
+      done = true;
+    }
+    ~Releaser() { (*this)(); }
+  } releaser{release};
+
+  auto preparing = std::async(std::launch::async, [&] {
+    return pkernel->PrepareMotion(prepared_motion_request(PortRequest("stop_during_rearm_sync")));
+  });
+  ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready)
+      << "the Prepare never reached the pre-planning sync";
+  // A Stop accepted now (at the addressed Kernel, which holds no lock across
+  // this Prepare) leaves the sync waiting for its own end.
+  EXPECT_EQ(preparing.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout)
+      << "the sync was cut";
+  EXPECT_FALSE(sync_returned.load());
+  // The lifecycle lock is free while the sync waits: a lifecycle-locked call
+  // answers (nothing to acknowledge) without the sync's release.
+  auto locked_call = std::async(std::launch::async, [&] {
+    return pkernel->acknowledge_completed(0U, std::nullopt);
+  });
+  ASSERT_EQ(locked_call.wait_for(std::chrono::seconds(5)), std::future_status::ready)
+      << "the pre-planning sync held the Kernel's lifecycle lock";
+  EXPECT_FALSE(locked_call.get().accepted);
+  EXPECT_FALSE(sync_returned.load());
+  releaser();
+  const auto prepared = preparing.get();
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
+  EXPECT_TRUE(sync_returned.load());
+  EXPECT_EQ(syncs.load(), 1);
+
+  std::shared_ptr<const PreparedOperationParticipantDTO> product;
+  for (int attempt = 0; attempt < 5000 && !product; ++attempt) {
+    const auto observed = pkernel->ObservePreparedMotion(prepared.value());
+    ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
+    if (observed.value().state == ResolvedPreparedMotionExecutionStateDTO::kPrepared)
+      product = observed.value().participant;
+    else
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(product);
+  // The accepted Stop's fence on the returned preparation, before any send;
+  // a dispatch request after it reaches the worker, whose gate claim fails.
+  const auto fenced = fence_addressed_stop(*pkernel, prepared.value());
+  EXPECT_EQ(fenced.disposition,
+            AddressedParticipantStopFenceDisposition::kEffectPreventedBeforeDispatch);
+  static_cast<void>(
+      pkernel->DispatchPreparedMotion(prepared.value(), product->prepared_contract_digest));
+  ASSERT_TRUE(wait_for_ended(*pkernel, "cancelled_before_dispatch")) << ended_as(*pkernel);
+  EXPECT_TRUE(Calls<testing::FakeExecutionPort::SubmitCall>().empty())
+      << "a goal was sent after an accepted Stop";
 }
 
 TEST_F(PortParticipantKernelTest, AStopInTheDispatchWindowWhoseGoalWentOutIsReportedSent) {
@@ -12732,7 +11241,7 @@ TEST_F(PortParticipantKernelTest, AStopInTheDispatchWindowWhoseGoalWentOutIsRepo
   auto released = release.get_future().share();
   std::atomic<int> applications{0};
   auto config = Config(StateAuthorityClass::kCommanded);
-  config.apply_tool_context = [&, released](const PreparedOperationParticipantDTO&) {
+  config.apply_tool_context = [&, released](const PreparedOperationParticipantDTO&, std::stop_token) {
     if (++applications == 1) entered.set_value();
     released.wait();
     return Result<void>::Ok();
@@ -12785,7 +11294,7 @@ TEST_F(PortParticipantKernelTest, AStopInTheDispatchWindowWhoseGoalWentOutIsRepo
   };
 
   auto accepted = prepare_and_dispatch(*pkernel, PortRequest("sent_in_dispatch_window"));
-  ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   const auto id = accepted.value();
   ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready)
       << "the worker never reached the dispatch window";
@@ -12804,7 +11313,7 @@ TEST_F(PortParticipantKernelTest, AStopInTheDispatchWindowWhoseGoalWentOutIsRepo
   EXPECT_FALSE(outcome.front().participant_fact.has_value());
   EXPECT_EQ(Calls<testing::FakeExecutionPort::SubmitCall>().size(), 1U);
   const auto observed = pkernel->ObservePreparedMotion(id);
-  ASSERT_TRUE(observed.ok()) << observed.error().message;
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
   EXPECT_EQ(observed.value().state, ResolvedPreparedMotionExecutionStateDTO::kDispatched);
   EXPECT_FALSE(fence_addressed_stop(*pkernel, id).send_outcome_pending);
 
@@ -12815,7 +11324,7 @@ TEST_F(PortParticipantKernelTest, AStopInTheDispatchWindowWhoseGoalWentOutIsRepo
   stopping = true;
   const auto result = participant->TranslateStopStage(stage, BudgetFor(stage), {});
   ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (result.error ? result.error->details.at("reason") : "");
+      << (result.error ? ErrorJson(*result.error) : "");
   ASSERT_TRUE(wait_for_ended(*pkernel, "preempted_by_addressed_stop")) << ended_as(*pkernel);
   EXPECT_EQ(reports->copy().size(), 1U);
 }
@@ -12848,12 +11357,12 @@ TEST_F(PortParticipantKernelTest, AStopWhileTheGoalIsBeingSentAfterExecutingEnds
   auto authority = prepared_motion_request(PortRequest("stop_while_sending"));
   const auto goal = authority.execution_request.binding.controller_goal_id;
   const auto prepared = pkernel->PrepareMotion(std::move(authority));
-  ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
   const auto id = prepared.value();
   std::shared_ptr<const PreparedOperationParticipantDTO> product;
   for (int attempt = 0; attempt < 5000 && !product; ++attempt) {
     const auto observed = pkernel->ObservePreparedMotion(id);
-    ASSERT_TRUE(observed.ok()) << observed.error().message;
+    ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
     if (observed.value().state == ResolvedPreparedMotionExecutionStateDTO::kPrepared) {
       product = observed.value().participant;
     } else {
@@ -12873,7 +11382,7 @@ TEST_F(PortParticipantKernelTest, AStopWhileTheGoalIsBeingSentAfterExecutingEnds
   const auto stage = StageForProduct(*product, goal, 0U);
   const auto contained = participant->TranslateStopStage(stage, BudgetFor(stage), {});
   ASSERT_EQ(contained.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (contained.error ? contained.error->details.at("reason") : "");
+      << (contained.error ? ErrorJson(*contained.error) : "");
 
   ASSERT_TRUE(pkernel->wait_for_completion(2'000'000'000)) << ended_as(*pkernel);
   EXPECT_TRUE(Calls<testing::FakeExecutionPort::SubmitCall>().empty())
@@ -12889,7 +11398,7 @@ TEST_F(PortParticipantKernelTest, AStopWhileTheGoalIsBeingSentAfterExecutingEnds
   EXPECT_EQ(outcome.front().participant_fact->kind,
             ParticipantExecutionFactKind::kCancelledBeforeDispatch);
   const auto observed = pkernel->ObservePreparedMotion(id);
-  ASSERT_TRUE(observed.ok()) << observed.error().message;
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
   EXPECT_EQ(observed.value().state, ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch);
   EXPECT_FALSE(observed.value().last_dispatched_participant);
 
@@ -12909,10 +11418,8 @@ TEST_F(PortParticipantKernelTest, AStopWhileTheGoalIsBeingSentAfterExecutingEnds
                                     std::nullopt},
       OperationParticipantPayloadKind::kMotion, true};
   const auto settled = pkernel->settle_addressed_participant_stop(settlement);
-  ASSERT_TRUE(settled.ok()) << settled.error().message << " ("
-                            << (settled.error().details.contains("reason")
-                                    ? settled.error().details.at("reason")
-                                    : std::string())
+  ASSERT_TRUE(settled.ok()) << ErrorJson(settled.error()) << " ("
+                            << reason_of(settled.error())
                             << ")";
   EXPECT_TRUE(settled.value().recovery_assessment.backend_stop_confirmed);
   EXPECT_FALSE(settled.value().terminal_fact.has_value());
@@ -12922,7 +11429,13 @@ TEST_F(PortParticipantKernelTest, AStopWhileTheGoalIsBeingSentAfterExecutingEnds
   EXPECT_EQ(reports->copy().size(), 1U);
 
   const auto reset = pkernel->reset_after_certified_containment(id);
-  ASSERT_TRUE(reset.accepted) << (reset.error ? reset.error->message : std::string());
+  ASSERT_TRUE(reset.accepted) << (reset.error ? ErrorJson(*reset.error) : std::string());
+  ASSERT_NE(reset.retirement_recovery, nullptr);
+  EXPECT_EQ(reset.retirement_recovery->execution_id, id);
+  EXPECT_EQ(reset.retirement_recovery->stop_event_id, stage.stop_event_id.value());
+  EXPECT_EQ(reset.retirement_recovery->execution_state, ExecutionState::kStopped);
+  EXPECT_EQ(reset.retirement_recovery->status, RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_FALSE(reset.retirement_recovery->stronger_authority_active);
   EXPECT_EQ(ended_as(*pkernel), "working:Idle");
   EXPECT_TRUE(Calls<testing::FakeExecutionPort::SubmitCall>().empty());
 
@@ -12931,7 +11444,7 @@ TEST_F(PortParticipantKernelTest, AStopWhileTheGoalIsBeingSentAfterExecutingEnds
   auto next_request = PortRequest("after_stop_while_sending");
   next_request.binding.controller_goal_id.generation = goal.generation + 1U;
   const auto next = Start(std::move(next_request));
-  ASSERT_TRUE(next.ok()) << next.error().message;
+  ASSERT_TRUE(next.ok()) << ErrorJson(next.error());
   EXPECT_EQ(Calls<testing::FakeExecutionPort::SubmitCall>().size(), 1U);
 }
 
@@ -12950,7 +11463,7 @@ TEST_F(PortParticipantKernelTest, ToolContextIsNeverSentForAMovingReplacement) {
     participant.reset();
     std::atomic<int> applications{0};
     auto config = Config(StateAuthorityClass::kCommanded);
-    config.apply_tool_context = [&](const PreparedOperationParticipantDTO&) {
+    config.apply_tool_context = [&](const PreparedOperationParticipantDTO&, std::stop_token) {
       ++applications;
       return Result<void>::Ok();
     };
@@ -12970,7 +11483,7 @@ TEST_F(PortParticipantKernelTest, ToolContextIsNeverSentForAMovingReplacement) {
     pclock.advance(5'000'000);
     const auto source = participant->CaptureReplacementSource(
         1U, handle.execution_generation, old, product.prepared_contract_digest);
-    ASSERT_TRUE(source.ok()) << source.error().message;
+    ASSERT_TRUE(source.ok()) << ErrorJson(source.error());
     const auto successor = DirectSuccessor(product, source.value());
     ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
               PrepareParticipantResultStateDTO::kPrepared);
@@ -12999,7 +11512,7 @@ TEST_F(PortParticipantKernelTest, TheMotionCountsAsRunningOnlyAfterTheToolContex
     std::optional<ExecutionState> state_during_action;
     bool started_during_action = true;
     auto config = Config(StateAuthorityClass::kCommanded);
-    config.apply_tool_context = [&](const PreparedOperationParticipantDTO&) {
+    config.apply_tool_context = [&](const PreparedOperationParticipantDTO&, std::stop_token) {
       ++applications;
       const auto state = pkernel->get_status().state;
       {
@@ -13013,9 +11526,10 @@ TEST_F(PortParticipantKernelTest, TheMotionCountsAsRunningOnlyAfterTheToolContex
       }
       EXPECT_TRUE(Calls<testing::FakeExecutionPort::SubmitCall>().empty());
       if (!fails) return Result<void>::Ok();
-      return Result<void>::Err(ErrorDTO{
-          "robot_controller_unresponsive", "the robot controller did not answer in time",
-          {{"reason", "xarm_set_tcp_offset"}, {"tool_context_field", "tcp_offset"}}});
+      // The robot controller did not answer in time.
+      link::ErrorDetailsControllerCallT field;
+      field.tool_context_field = "tcp_offset";
+      return Result<void>::Err(MakeError("robot_controller_unresponsive", std::move(field)));
     };
     Build(std::move(config));
     const auto subscription = pkernel->subscribe_events([&](const KernelEvent& event) {
@@ -13059,8 +11573,13 @@ TEST_F(PortParticipantKernelTest, TheMotionCountsAsRunningOnlyAfterTheToolContex
     if (!error.has_value() && pkernel->get_status().fact.has_value())
       error = pkernel->get_status().fact->error;
     ASSERT_TRUE(error.has_value());
-    EXPECT_EQ(error->details.at("cause"), "xarm_set_tcp_offset");
-    EXPECT_EQ(error->details.at("tool_context_field"), "tcp_offset");
+    // The lane's refusal is the typed cause.
+    // CHANGED-BY: error-text slice (OD-516/518): the test-only reason
+    // xarm_set_tcp_offset is no ErrorReason; the cause's code remains.
+    ASSERT_TRUE(error->cause);
+    const auto cause = ErrorOf(*error->cause);
+    EXPECT_EQ(cause.code, "robot_controller_unresponsive");
+    // OD-547 (3): the cause carries no details (the field is the lane's).
   }
 }
 
@@ -13158,8 +11677,10 @@ TEST_F(PortParticipantKernelTest, MeasuredCompletionChecksTheFinalToleranceAfter
     ASSERT_TRUE(wait_for_ended(*pkernel, test.expected)) << ended_as(*pkernel) << " " << Reason();
     EXPECT_EQ(Reason(), test.reason);
     if (test.reason != "none") {
-      EXPECT_EQ(pkernel->get_execution_snapshot().error->details.at("phase"),
-                "terminal_result_state_gate");
+      const auto snapshot = pkernel->get_execution_snapshot();
+      const auto* gate = aborted_of(snapshot.error);
+      ASSERT_NE(gate, nullptr);
+      EXPECT_EQ(gate->phase, link::ErrorDetailsExecutionAbortPhase::terminal_result_state_gate);
     }
   }
 }
@@ -13215,8 +11736,7 @@ TEST_F(PortParticipantKernelTest, ArrivalNeedsTheFinishedResultAndTheLaneToleran
                   (std::vector<double>{2.0, 2.0}));
       } else {
         EXPECT_EQ(Reason(), "controller_result_failed");
-        EXPECT_EQ(pkernel->get_execution_snapshot().error->details.at("goal_result"),
-                  to_string(result));
+        EXPECT_EQ(goal_result_of(pkernel->get_execution_snapshot().error), to_string(result));
       }
       EXPECT_TRUE(Calls<testing::FakeExecutionPort::CancelCall>().empty());
     }
@@ -13246,12 +11766,12 @@ TEST_F(PortParticipantKernelTest, TrackingBreachCancelsTheGoalWithUncertainEffec
     if (tracked) {
       ASSERT_TRUE(wait_for_ended(*pkernel, "failed_effect_uncertain")) << ended_as(*pkernel);
       EXPECT_EQ(Reason(), "tracking_error_exceeded");
-      const auto details = pkernel->get_execution_snapshot().error->details;
-      std::string dump;
-      for (const auto& [key, value] : details) dump += key + "=" + value + " ";
-      ASSERT_TRUE(details.contains("joint_name")) << dump;
-      EXPECT_EQ(details.at("joint_name"), "joint_1");
-      EXPECT_EQ(details.at("tracking_error_tolerance_rad"), std::to_string(0.05));
+      const auto tracking_error = pkernel->get_execution_snapshot().error;
+      const auto* details = aborted_of(tracking_error);
+      ASSERT_NE(details, nullptr) << (tracking_error ? ErrorJson(*tracking_error) : std::string());
+      EXPECT_EQ(details->joint_name, "joint_1");
+      ASSERT_TRUE(details->tracking_error_tolerance_rad.has_value());
+      EXPECT_DOUBLE_EQ(*details->tracking_error_tolerance_rad, 0.05);
       EXPECT_EQ(Calls<testing::FakeExecutionPort::CancelCall>().size(), 1U);
       const auto fact = pkernel->get_status().fact;
       ASSERT_TRUE(fact);
@@ -13307,9 +11827,7 @@ TEST_F(PortParticipantKernelTest, ControllerResultsAndBindingLossMapAsMain) {
         << ended_as(*pkernel);
     const auto error = pkernel->get_execution_snapshot().error;
     ASSERT_TRUE(error.has_value());
-    const auto reason = error->details.contains("reason_code") ? error->details.at("reason_code")
-                                                               : error->details.at("reason");
-    EXPECT_EQ(reason, test.reason);
+    EXPECT_EQ(reason_of(*error), test.reason);
     const auto fact = pkernel->get_status().fact;
     ASSERT_TRUE(fact);
     EXPECT_EQ(fact->kind, ParticipantExecutionFactKind::kLocalFailure);
@@ -13317,7 +11835,7 @@ TEST_F(PortParticipantKernelTest, ControllerResultsAndBindingLossMapAsMain) {
                                       : ParticipantEffectKnowledge::kEffectSettled);
     EXPECT_EQ(fact->error, error);
     if (test.result == ExecutionGoalResult::kEndedUnknown) {
-      EXPECT_EQ(error->details.at("goal_result"), "ended_unknown");
+      EXPECT_EQ(goal_result_of(error), "ended_unknown");
       EXPECT_EQ(participant->get_execution_snapshot().state, ExecutionState::kInterventionRequired);
     }
     EXPECT_EQ(Calls<testing::FakeExecutionPort::CancelCall>().size(),
@@ -13418,7 +11936,7 @@ TEST_F(PortParticipantKernelTest, MissingGoalReportsUncertainEffectsWithoutAnoth
   EXPECT_EQ(Reason(), "controller_result_failed");
   const auto error = pkernel->get_execution_snapshot().error;
   ASSERT_TRUE(error);
-  EXPECT_EQ(error->details.at("goal_result"), "unavailable");
+  EXPECT_EQ(goal_result_of(error), "unavailable");
   const auto fact = pkernel->get_status().fact;
   ASSERT_TRUE(fact);
   EXPECT_EQ(fact->kind, ParticipantExecutionFactKind::kLocalFailure);
@@ -13591,6 +12109,33 @@ TEST_F(PortParticipantKernelTest, SpeedRampSlewsLinearlyOneValuePerTickAndReadsT
   }
 }
 
+// OD-470 (z) W7: a new speed value applies its first ramp step at once (no
+// wait of one controller period); the step is still one period's rate.
+TEST_F(PortParticipantKernelTest, SpeedRampAppliesItsFirstStepAtOnce) {
+  Build(Config(StateAuthorityClass::kCommanded));
+  auto trajectory = PortTrajectory();
+  trajectory.runtime_scale_bounds = TrajectoryRuntimeScaleBoundsDTO{4.0, 16.0};
+  planner.next_result.trajectory = trajectory;
+  tick = [&] {
+    const auto key = SubmittedKey();
+    if (!key) return;
+    Executing(*key);
+    Sample(0.5, 0.25, 0.5, 0.75);
+  };
+  ASSERT_TRUE(Start(PortRequest("port_ramp_at_once")).ok());
+  for (int attempt = 0; attempt < 2000 && receipts == 0U; ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  pclock.advance(20'000'000);  // more than one period since any earlier step
+  pscheduler.advance_to(pclock.now());
+  const auto before = Calls<testing::FakeExecutionPort::SetScaleCall>().size();
+  participant->set_runtime_velocity_scale(0.5);
+  pscheduler.advance_to(pclock.now());  // no time passes
+  const auto scales = Calls<testing::FakeExecutionPort::SetScaleCall>();
+  ASSERT_EQ(scales.size(), before + 1U);
+  EXPECT_NEAR(scales.back().value, 1.0 - 0.04, 1e-9);  // 4/s for one 10 ms period
+}
+
 TEST_F(PortParticipantKernelTest, TimingObservationKeepsLatenessApartFromTelemetryLoss) {
   Build(Config(StateAuthorityClass::kCommanded));
   std::atomic<int> step{0};
@@ -13643,8 +12188,11 @@ TEST_F(PortParticipantKernelTest, LateControlCycleBeyondTheMarginHardStopsTheMot
   ASSERT_TRUE(wait_for_ended(*pkernel, "failed_effect_uncertain")) << ended_as(*pkernel);
   const auto status = pkernel->get_status();
   ASSERT_TRUE(status.fact.has_value() && status.fact->error.has_value());
-  EXPECT_EQ(status.fact->error->details.at("reason"), "late_control_cycle");
-  EXPECT_EQ(status.fact->error->details.at("late_cycle_margin_s"), std::to_string(0.015));
+  EXPECT_TRUE(HasReason(*status.fact->error, ErrorReason::late_control_cycle));
+  const auto* late = DetailsOf<link::ErrorDetailsExecutionTimingT>(*status.fact->error);
+  ASSERT_NE(late, nullptr);
+  ASSERT_TRUE(late->late_cycle_margin_s.has_value());
+  EXPECT_DOUBLE_EQ(*late->late_cycle_margin_s, 0.015);
   EXPECT_EQ(Calls<testing::FakeExecutionPort::CancelCall>().size(), 1U);
   EXPECT_EQ(participant->get_execution_snapshot().state, ExecutionState::kInterventionRequired);
   EXPECT_EQ(participant->timing_metrics().windows_late_beyond_margin, 1U);
@@ -13663,9 +12211,7 @@ TEST_F(PortParticipantKernelTest, HostReportedMechanismFaultHardStopsTheMotion) 
     pclock.advance(10'000'000);
     Sample(0.01 * step, 0.005 * step, 0.5);
     if (step == 3) {
-      participant->ReportCriticalFault(ErrorDTO{
-          "internal_error", "Controller mechanism fault",
-          {{"reason", "controller_mechanism_fault"}}});
+      participant->ReportCriticalFault(MakeError("internal_error", ErrorReason::driver_fault_present));
       // The controller deactivation the host requests next is observed later.
       ExecutionReadinessDTO inactive;
       inactive.binding_epoch = ExecutionBindingEpoch(1U);
@@ -13676,15 +12222,14 @@ TEST_F(PortParticipantKernelTest, HostReportedMechanismFaultHardStopsTheMotion) 
   ASSERT_TRUE(wait_for_ended(*pkernel, "failed_effect_uncertain")) << ended_as(*pkernel);
   const auto status = pkernel->get_status();
   ASSERT_TRUE(status.fact.has_value() && status.fact->error.has_value());
-  EXPECT_EQ(status.fact->error->details.at("reason"),
-            "controller_mechanism_fault");
+  EXPECT_TRUE(HasReason(*status.fact->error, ErrorReason::driver_fault_present));
   EXPECT_EQ(participant->get_execution_snapshot().state, ExecutionState::kInterventionRequired);
   EXPECT_FALSE(participant->GoalInFlight() &&
                participant->get_execution_snapshot().state == ExecutionState::kExecuting);
   // Without motion in flight a report changes nothing.
-  participant->ReportCriticalFault(ErrorDTO{"internal_error", "late", {}});
-  EXPECT_EQ(participant->get_execution_snapshot().error->details.at("reason"),
-            "controller_mechanism_fault");
+  participant->ReportCriticalFault(MakeError("internal_error"));
+  EXPECT_TRUE(HasReason(*participant->get_execution_snapshot().error,
+                        ErrorReason::driver_fault_present));
 }
 
 TEST_F(PortParticipantKernelTest, SoftStopUnderTheAddressedFenceEndsTheExecutionStopped) {
@@ -13729,7 +12274,7 @@ TEST_F(PortParticipantKernelTest, SoftStopUnderTheAddressedFenceEndsTheExecution
   stopping = true;
   const auto result = participant->TranslateStopStage(stage, BudgetFor(stage), {});
   ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (result.error ? result.error->details.at("reason") : "");
+      << (result.error ? ErrorJson(*result.error) : "");
   EXPECT_EQ(result.actual_provider_contract_mode, MotionControlledStopMode::kSoftOnPath);
   ASSERT_EQ(Calls<testing::FakeExecutionPort::ReplaceCall>().size(), 1U);
   ASSERT_TRUE(wait_for_ended(*pkernel, "preempted_by_addressed_stop")) << ended_as(*pkernel);
@@ -13783,7 +12328,7 @@ TEST_F(PortParticipantKernelTest, HardStopStageUnderTheFenceBrakesThroughTheHelp
   stopping = true;
   const auto result = participant->TranslateStopStage(stage, BudgetFor(stage), {});
   ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (result.error ? result.error->details.at("reason") : "");
+      << (result.error ? ErrorJson(*result.error) : "");
   const auto& evidence = std::get<JsonObjectDTO>(result.evidence_items.front().evidence->value);
   EXPECT_EQ(std::get<std::string>(evidence.at("hard_stop_level").value), "controlled_hard_stop");
   EXPECT_TRUE(Calls<testing::FakeExecutionPort::CancelCall>().empty());
@@ -13809,7 +12354,7 @@ TEST_F(PortParticipantKernelTest, RebindingTakesANewPortForTheNewEpochOnlyWhenQu
   next_port->SetReadiness({true, true, true, ExecutionBindingEpoch(2U)});
   const auto busy = participant->RebindPort(next_port);
   ASSERT_FALSE(busy.ok());
-  EXPECT_EQ(busy.error().details.at("reason"), "execution_port_rebind_busy");
+  EXPECT_TRUE(HasReason(busy.error(), ErrorReason::execution_port_rebind_busy));
   EXPECT_FALSE(participant->RebindPortAfterOwnerRebuild(next_port).ok());
   EXPECT_FALSE(participant->owner_rebuild_observation());
   allow_completion.store(true);
@@ -13960,7 +12505,7 @@ TEST_F(PortParticipantKernelTest, StagedOwnerRebindRefusesChangedPortAndLaneWith
   ASSERT_TRUE(participant->RebindPort(intervening).ok());
   const auto rejected = participant->LockOwnerRebind(stale.value());
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"), "execution_port_rebind_busy");
+  EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::execution_port_rebind_busy));
   EXPECT_FALSE(participant->owner_rebuild_observation());
 
   auto bad = std::make_shared<testing::FakeExecutionPort>();
@@ -13972,7 +12517,7 @@ TEST_F(PortParticipantKernelTest, StagedOwnerRebindRefusesChangedPortAndLaneWith
   ASSERT_TRUE(participant->RetireOwnerRebindTimer(invalid.value()).ok());
   const auto mismatch = participant->LockOwnerRebind(invalid.value());
   ASSERT_FALSE(mismatch.ok());
-  EXPECT_EQ(mismatch.error().details.at("reason"), "execution_port_lane_facts_mismatch");
+  EXPECT_TRUE(HasReason(mismatch.error(), ErrorReason::execution_port_lane_facts_mismatch));
   EXPECT_FALSE(participant->owner_rebuild_observation());
 }
 
@@ -14002,6 +12547,39 @@ TEST_F(PortParticipantKernelTest, OwnerRebuildWithoutRetainedGoalUsesOwnerOnlyMa
   EXPECT_FALSE(pkernel->get_recovery_assessment().eligible_close);
   EXPECT_TRUE(port->commands().empty());
   EXPECT_TRUE(next->commands().empty());
+}
+
+// OD-662: before its first published progress sample a live source awaits
+// that report (its only capture refusal); after it, the capture succeeds. An
+// ended source no longer awaits.
+TEST_F(PortParticipantKernelTest, ReplacementSourceAwaitsOnlyItsFirstPublishedReport) {
+  const auto product = DirectBackendProduct();
+  Sample(0.0, 0.0, 0.0);
+  const ControllerGoalId old{ControllerGoalId{OperationNumber(909U), 1U, 1U}};
+  const auto handle = participant->Dispatch(product, old);
+  pclock.advance(10'000'000);
+  Executing(old);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  const auto awaits = [&] {
+    return participant->ReplacementSourceAwaitsReport(1U, handle.execution_generation, old,
+                                                      product.prepared_contract_digest);
+  };
+  EXPECT_TRUE(awaits());
+  const auto early = participant->CaptureReplacementSource(1U, handle.execution_generation, old,
+                                                           product.prepared_contract_digest);
+  ASSERT_FALSE(early.ok());
+  EXPECT_TRUE(HasReason(early.error(), ErrorReason::motion_replacement_source_unavailable));
+  // Another identity is not awaited (its capture refuses for good).
+  EXPECT_FALSE(participant->ReplacementSourceAwaitsReport(
+      1U, handle.execution_generation + 1U, old, product.prepared_contract_digest));
+  Sample(0.5, 0.25, 0.5);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  EXPECT_FALSE(awaits());
+  EXPECT_TRUE(participant->CaptureReplacementSource(1U, handle.execution_generation, old,
+                                                    product.prepared_contract_digest).ok());
+  port->FinishGoal(old, ExecutionGoalResult::kSucceeded, std::nullopt, pclock.now());
+  ASSERT_TRUE(handle.wait_for_completion(0));
+  EXPECT_FALSE(awaits());
 }
 
 TEST_F(PortParticipantKernelTest, OwnerRebuildKeepsPreparedSuccessorWithoutNewRefusal) {
@@ -14112,7 +12690,7 @@ TEST_F(PortParticipantKernelTest, RebindKeepsTheOldPreparedMembershipUntilItsOwn
   ASSERT_TRUE(participant->RetirePreparedExecution(accepted.value()).ok());
   const auto after = participant->Dispatch(dispatched, ControllerGoalId{OperationNumber(911U), 1U, 1U});
   EXPECT_EQ(after.execution_generation, 0U);
-  EXPECT_EQ(after.get_snapshot().error->details.at("reason"), "prepared_participant_not_admitted");
+  EXPECT_TRUE(HasReason(*after.get_snapshot().error, ErrorReason::prepared_participant_not_admitted));
   EXPECT_TRUE(next_port->commands().empty());
 }
 
@@ -14125,7 +12703,7 @@ TEST_F(PortParticipantKernelTest, PrepareRequiresTheTrajectorysScaleBoundsAndDis
   ASSERT_TRUE(wait_for_ended(*pkernel, "failed")) << ended_as(*pkernel);
   const auto status = pkernel->get_status();
   ASSERT_TRUE(status.fact.has_value() && status.fact->error.has_value());
-  EXPECT_EQ(status.fact->error->details.at("reason"), "prepared_runtime_scale_bounds_missing");
+  EXPECT_TRUE(HasReason(*status.fact->error, ErrorReason::prepared_runtime_scale_bounds_missing));
   EXPECT_EQ(status.fact->effect, ParticipantEffectKnowledge::kNoEffect);
   EXPECT_TRUE(port->commands().empty());
 }
@@ -14155,8 +12733,7 @@ TEST_F(PortParticipantKernelTest, DispatchReplayReturnsTheSameHandleAndRefusesAn
   const auto conflict = participant->Dispatch(
       dispatched, ControllerGoalId{key.operation_id, key.ordinal, key.generation + 1U});
   EXPECT_EQ(conflict.execution_generation, 0U);
-  EXPECT_EQ(conflict.get_snapshot().error->details.at("reason"),
-            "controller_goal_identity_conflict");
+  EXPECT_TRUE(HasReason(*conflict.get_snapshot().error, ErrorReason::controller_goal_identity_conflict));
   EXPECT_EQ(Calls<testing::FakeExecutionPort::SubmitCall>().size(), 1U);
   finish = true;
   ASSERT_TRUE(wait_for_ended(*pkernel, "completed")) << Reason();
@@ -14194,7 +12771,7 @@ TEST_F(PortParticipantKernelTest, StopIntentWinsWhileTheMeasuredCompletionGateIs
   stopping = true;
   const auto result = participant->TranslateStopStage(stage, BudgetFor(stage), {});
   ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (result.error ? result.error->details.at("reason") : "");
+      << (result.error ? ErrorJson(*result.error) : "");
   // The goal had already completed: natural completion inside the Stop.
   EXPECT_TRUE(Calls<testing::FakeExecutionPort::ReplaceCall>().empty());
   ASSERT_TRUE(wait_for_ended(*pkernel, "preempted_by_addressed_stop")) << ended_as(*pkernel);
@@ -14219,12 +12796,12 @@ TEST_F(PortParticipantKernelTest,
   EXPECT_FALSE(handle.wait_for_completion(0));
   const auto source = participant->CaptureReplacementSource(1U, handle.execution_generation, old,
                                                             product.prepared_contract_digest);
-  ASSERT_TRUE(source.ok()) << source.error().message;
+  ASSERT_TRUE(source.ok()) << ErrorJson(source.error());
   const auto successor = DirectSuccessor(product, source.value());
   const auto prepared = participant->PrepareReplacement(successor, 2U, source.value());
   ASSERT_EQ(prepared.state, PrepareParticipantResultStateDTO::kPrepared)
-      << (prepared.error ? prepared.error->message : "no preparation error")
-      << (prepared.error ? ::testing::PrintToString(prepared.error->details) : "");
+      << (prepared.error ? ErrorJson(*prepared.error) : std::string("no preparation error"))
+      << (prepared.error ? ErrorJson(*prepared.error) : std::string());
   const ControllerGoalId next{ControllerGoalId{OperationNumber(913U), 1U, 2U}};
   const auto sent = participant->DispatchReplacement(source.value(), 2U, successor, next,
                                                      pclock.now() + 1'000'000'000);
@@ -14233,14 +12810,16 @@ TEST_F(PortParticipantKernelTest,
   // The original goal was a plain Submit; one replacement followed.
   const auto motion_replaces = Calls<testing::FakeExecutionPort::ReplaceCall>();
   ASSERT_EQ(motion_replaces.size(), 1U);
+  // A motion takeover is no Stop: the lane records no Stop instant (OD-597 D2).
+  EXPECT_EQ(motion_replaces.front().purpose, ExecutionReplacementPurpose::kMotion);
   // A successful predecessor result does not contain a still pending newcomer.
   port->FinishGoal(old, ExecutionGoalResult::kSucceeded, std::nullopt, pclock.now());
   EXPECT_FALSE(handle.wait_for_completion(0));
   EXPECT_FALSE(sent.handle->wait_for_completion(0));
   EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kExecuting);
   EXPECT_FALSE(participant->RetirePreparedExecution(2U).ok());
-  // Losing readiness while both possible effects are retained cancels newest
-  // first. No bare Cancel receipt is promoted to settlement.
+  // Losing readiness while the replacement is unresolved asks only for
+  // the newest goal. No Cancel receipt is promoted to settlement.
   auto readiness = port->ReadReadiness();
   readiness.binding_epoch = ExecutionBindingEpoch(readiness.binding_epoch.value() + 1U);
   port->SetReadiness(readiness);
@@ -14248,9 +12827,47 @@ TEST_F(PortParticipantKernelTest,
   EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kInterventionRequired);
   const auto cancels = Calls<testing::FakeExecutionPort::CancelCall>();
   // After binding loss neither old-epoch key establishes current containment.
-  ASSERT_EQ(cancels.size(), 2U);
+  ASSERT_EQ(cancels.size(), 1U);
   EXPECT_EQ(cancels.front().key, next);
-  EXPECT_EQ(cancels.back().key, old);
+  EXPECT_TRUE(port->cancel_sends().empty());
+}
+
+TEST_F(PortParticipantKernelTest, PendingReplacementCancelSurvivesParticipantFinish) {
+  auto config = Config(StateAuthorityClass::kCommanded);
+  config.stop.controller_state_max_age_ns = 50'000'000;
+  // The product fixture builds the participant itself: hand it this config.
+  const auto product = DirectBackendProduct(false, config);
+  Sample(0.0, 0.0, 0.0);
+  const ControllerGoalId old{OperationNumber(912U), 1U, 1U};
+  const auto handle = participant->Dispatch(product, old);
+  pclock.advance(10'000'000);
+  Executing(old);
+  Sample(0.5, 0.25, 0.5);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  const auto source = participant->CaptureReplacementSource(
+      1U, handle.execution_generation, old, product.prepared_contract_digest);
+  ASSERT_TRUE(source.ok());
+  const auto successor = DirectSuccessor(product, source.value());
+  ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+            PrepareParticipantResultStateDTO::kPrepared);
+  const ControllerGoalId next{OperationNumber(913U), 1U, 2U};
+  const auto sent = participant->DispatchReplacement(
+      source.value(), 2U, successor, next, pclock.now() + 1'000'000'000);
+  ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_EQ(port->ReadGoal(next)->phase, ExecutionGoalPhase::kPending);
+
+  pclock.advance(60'000'000);
+  ASSERT_TRUE(handle.wait_for_completion(0));
+  EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kInterventionRequired);
+  const auto cancels = Calls<testing::FakeExecutionPort::CancelCall>();
+  ASSERT_EQ(cancels.size(), 1U);
+  EXPECT_EQ(cancels.front().key, next);
+  EXPECT_TRUE(port->cancel_sends().empty());
+
+  // The participant is finished before the response reaches the port.
+  port->FinishGoal(next, ExecutionGoalResult::kRejected, std::nullopt, pclock.now());
+  EXPECT_EQ(port->cancel_sends(), std::vector<ControllerGoalId>{old});
+  EXPECT_EQ(Calls<testing::FakeExecutionPort::CancelCall>().size(), 1U);
 }
 
 TEST_F(PortParticipantKernelTest, ReplacementSourceCapturesOnlyScheduledControllerPeriod) {
@@ -14273,7 +12890,7 @@ TEST_F(PortParticipantKernelTest, ReplacementSourceCapturesOnlyScheduledControll
     EXPECT_FALSE(handle.wait_for_completion(0));
     const auto source = participant->CaptureReplacementSource(
         1U, handle.execution_generation, goal, product.prepared_contract_digest);
-    ASSERT_TRUE(source.ok()) << source.error().message;
+    ASSERT_TRUE(source.ok()) << ErrorJson(source.error());
     EXPECT_EQ(source.value().controller_period_ns, lane.expected_ns);
     EXPECT_DOUBLE_EQ(source.value().controller_sample.cursor_s, 0.5);
     EXPECT_EQ(source.value().controller_sample.local_receipt_stamp_ns, pclock.now());
@@ -14299,7 +12916,7 @@ TEST_F(PortParticipantKernelTest,
   ASSERT_FALSE(handle.wait_for_completion(0));  // Ordinary participant tick.
   const auto initial = participant->CaptureReplacementSource(
       1U, handle.execution_generation, goal, product.prepared_contract_digest);
-  ASSERT_TRUE(initial.ok()) << initial.error().message;
+  ASSERT_TRUE(initial.ok()) << ErrorJson(initial.error());
   ASSERT_TRUE(initial.value().progress.valid);
   EXPECT_FALSE(initial.value().progress.terminal);
 
@@ -14324,7 +12941,7 @@ TEST_F(PortParticipantKernelTest,
 
   const auto between_ticks = participant->CaptureReplacementSource(
       1U, handle.execution_generation, goal, product.prepared_contract_digest);
-  ASSERT_TRUE(between_ticks.ok()) << between_ticks.error().message;
+  ASSERT_TRUE(between_ticks.ok()) << ErrorJson(between_ticks.error());
   EXPECT_EQ(between_ticks.value().controller_sample, initial.value().controller_sample);
   EXPECT_EQ(between_ticks.value().progress.sequence, before.sequence);
   EXPECT_EQ(between_ticks.value().progress.source_timestamp_ns, before.source_timestamp_ns);
@@ -14335,7 +12952,7 @@ TEST_F(PortParticipantKernelTest,
   ASSERT_FALSE(handle.wait_for_completion(0));
   const auto after_tick = participant->CaptureReplacementSource(
       1U, handle.execution_generation, goal, product.prepared_contract_digest);
-  ASSERT_TRUE(after_tick.ok()) << after_tick.error().message;
+  ASSERT_TRUE(after_tick.ok()) << ErrorJson(after_tick.error());
   EXPECT_EQ(after_tick.value().execution_generation, initial.value().execution_generation);
   EXPECT_EQ(after_tick.value().goal, goal);
   EXPECT_EQ(after_tick.value().prepared_contract_digest, product.prepared_contract_digest);
@@ -14373,11 +12990,11 @@ TEST_F(PortParticipantKernelTest, ReplacementSourceAppliesFreshnessToItsRetained
   const auto expired = participant->CaptureReplacementSource(
       1U, handle.execution_generation, goal, product.prepared_contract_digest);
   ASSERT_FALSE(expired.ok());
-  EXPECT_EQ(expired.error().details.at("reason"), "motion_replacement_source_unavailable");
+  EXPECT_TRUE(HasReason(expired.error(), ErrorReason::motion_replacement_source_unavailable));
   ASSERT_FALSE(handle.wait_for_completion(0));
   const auto fresh = participant->CaptureReplacementSource(
       1U, handle.execution_generation, goal, product.prepared_contract_digest);
-  ASSERT_TRUE(fresh.ok()) << fresh.error().message;
+  ASSERT_TRUE(fresh.ok()) << ErrorJson(fresh.error());
   EXPECT_EQ(fresh.value().progress.received_timestamp_ns, pclock.now());
   EXPECT_EQ(fresh.value().controller_sample.local_receipt_stamp_ns, pclock.now());
 }
@@ -14414,7 +13031,7 @@ TEST_F(PortParticipantKernelTest,
     const auto refused = participant->CaptureReplacementSource(
         1U, handle.execution_generation, goal, product.prepared_contract_digest);
     ASSERT_FALSE(refused.ok());
-    EXPECT_EQ(refused.error().details.at("reason"), "motion_replacement_source_unavailable");
+    EXPECT_TRUE(HasReason(refused.error(), ErrorReason::motion_replacement_source_unavailable));
     if (boundary == 0 || boundary == 3) {
       EXPECT_EQ(participant->execution_progress_publication()->acquire().sequence,
                 initial.value().progress.sequence);
@@ -14451,8 +13068,8 @@ TEST_F(PortParticipantKernelTest, RejectedReplacementIsNoEffectAndCannotBeAdopte
   const auto successor = DirectSuccessor(product, source.value());
   const auto prepared = participant->PrepareReplacement(successor, 2U, source.value());
   ASSERT_EQ(prepared.state, PrepareParticipantResultStateDTO::kPrepared)
-      << (prepared.error ? prepared.error->message : "no preparation error")
-      << (prepared.error ? ::testing::PrintToString(prepared.error->details) : "");
+      << (prepared.error ? ErrorJson(*prepared.error) : std::string("no preparation error"))
+      << (prepared.error ? ErrorJson(*prepared.error) : std::string());
   const ControllerGoalId next{ControllerGoalId{OperationNumber(918U), 1U, 2U}};
   ASSERT_EQ(
       participant
@@ -14466,13 +13083,794 @@ TEST_F(PortParticipantKernelTest, RejectedReplacementIsNoEffectAndCannotBeAdopte
   // OD-175: "prove" refuses, so the Kernel never decides and "apply" never runs.
   const auto proven = participant->ProveReplacement(source.value(), 2U);
   ASSERT_FALSE(proven.ok());
-  EXPECT_EQ(proven.error().details.at("reason"), "motion_replacement_not_ready");
+  EXPECT_TRUE(HasReason(proven.error(), ErrorReason::motion_replacement_not_ready));
   EXPECT_TRUE(participant->RetirePreparedExecution(2U).ok());
   // Candidate cleanup preserves the source preparation and original handle.
   EXPECT_EQ(participant->Dispatch(product, old)
                 .execution_generation,
             handle.execution_generation);
   EXPECT_EQ(Calls<testing::FakeExecutionPort::SubmitCall>().size(), 1U);
+}
+
+TEST_F(PortParticipantKernelTest, ScheduledBlendCommitsOnlyOnExactAcceptance) {
+  enum class Expected { kAccepted, kRejected, kStopThenAccepted, kStopThenRejected, kUnknown };
+  for (const auto expected : {Expected::kAccepted, Expected::kRejected,
+                              Expected::kStopThenAccepted,
+                              Expected::kStopThenRejected, Expected::kUnknown}) {
+    SCOPED_TRACE(static_cast<int>(expected));
+    Reset();
+    auto lane = port->ReadLaneFacts();
+    lane.supports_scheduled_replacement = true;
+    lane.state_rate_hz = 100.0;
+    port->SetLaneFacts(lane);
+    const auto product = DirectBackendProduct();
+    Sample(0.0, 0.0, 0.0);
+    const ControllerGoalId old{OperationNumber(1011U), 1U, 1U};
+    const auto handle = participant->Dispatch(product, old);
+    pclock.advance(10'000'000);
+    Executing(old);
+    port->SetGoalPhase(old, ExecutionGoalPhase::kExecuting, pclock.now());
+    Sample(0.5, 0.25, 0.5);
+    ASSERT_FALSE(handle.wait_for_completion(0));
+    const auto source = participant->CaptureReplacementSource(
+        1U, handle.execution_generation, old, product.prepared_contract_digest);
+    ASSERT_TRUE(source.ok());
+    auto successor = DirectSuccessor(product, source.value());
+    auto& motion = std::get<PreparedMotionExecutionDTO>(successor.payload);
+    motion.trajectory = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
+    motion.plan_request.moving_replacement.reset();
+    motion.blend_cut_s = 0.535;
+    const auto cut = *motion.blend_cut_s;
+    ASSERT_TRUE(participant->BlendDue(source.value(), cut));
+    ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+              PrepareParticipantResultStateDTO::kPrepared);
+    const ControllerGoalId next{successor.operation_id, 1U, 1U};
+    // The valid sample captured for preparation does not authorize a send
+    // if the latest controller sample belongs to a different binding.
+    const auto current_sample = port->ReadSample();
+    ASSERT_TRUE(current_sample);
+    auto foreign_sample = *current_sample;
+    foreign_sample.binding_epoch = ExecutionBindingEpoch(2U);
+    port->SetSample(foreign_sample);
+    const auto stale_token = std::make_shared<ExecutionDispatchToken>(2U);
+    const auto stale = participant->DispatchBlend(source.value(), 2U, successor, next, cut, stale_token, {});
+    EXPECT_EQ(stale.command.dispatch, ExecutionPortDispatch::kNotDispatched);
+    ASSERT_TRUE(stale.command.error);
+    EXPECT_TRUE(HasReason(*stale.command.error, ErrorReason::motion_replacement_scale_or_source_unqualified));
+    EXPECT_NE(stale_token->state(), ExecutionDispatchToken::State::kAdmitted);
+    EXPECT_TRUE(Calls<testing::FakeExecutionPort::ReplaceCall>().empty());
+    port->SetSample(current_sample);
+    const auto token = std::make_shared<ExecutionDispatchToken>(2U);
+    const auto sent = participant->DispatchBlend(source.value(), 2U, successor, next, cut, token, {});
+    ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
+    ASSERT_EQ(token->state(), ExecutionDispatchToken::State::kAdmitted);
+    ASSERT_TRUE(sent.handle && sent.submitted_at_ns);
+    ASSERT_FALSE(port->ReadGoal(next)->accepted_stamp_ns);
+    using Decision = ExecutionDispatchToken::BlendDecision;
+    EXPECT_EQ(token->blend_decision(), Decision::kPending);
+    EXPECT_EQ(participant->ObserveReplacement(source.value(), 2U).value().phase,
+              PreparedMotionReplacementPhaseDTO::kPossiblySent);
+    participant->ApplyBlend(2U);  // A send is not an acceptance.
+    EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kExecuting);
+    const auto commands = Calls<testing::FakeExecutionPort::ReplaceCall>();
+    ASSERT_EQ(commands.size(), 1U);
+    ASSERT_TRUE(commands.front().start);
+    EXPECT_EQ(commands.front().start->controller_start_stamp_ns,
+              source.value().controller_sample.source_stamp_ns + 30'000'000);
+    EXPECT_NEAR(commands.front().trajectory.waypoints.front().time_from_start_s, -0.53, 1e-12);
+    // Held to arrive one 10 ms tick before the stamp (1.5 ms delivery).
+    ASSERT_TRUE(commands.front().start->experiment);
+    EXPECT_EQ(commands.front().start->experiment->release_hold, ExecutionReleaseHold::kHeld);
+    EXPECT_EQ(*sent.submitted_at_ns,
+              source.value().controller_sample.local_receipt_stamp_ns + 18'500'000);
+
+    if (expected == Expected::kAccepted) {
+      // A's terminal receipt cannot overtake the still pending response.
+      port->FinishGoal(old, ExecutionGoalResult::kPreemptedBy, next, pclock.now());
+      EXPECT_FALSE(handle.wait_for_completion(0));
+      port->SetGoalPhase(next, ExecutionGoalPhase::kAccepted, pclock.now());
+      EXPECT_EQ(token->blend_decision(), Decision::kAccepted);
+      EXPECT_FALSE(handle.wait_for_completion(0));
+      EXPECT_EQ(participant->ObserveReplacement(source.value(), 2U).value().phase,
+                PreparedMotionReplacementPhaseDTO::kReadyToCommit);
+      participant->ApplyBlend(2U);
+      EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kCompleted);
+      EXPECT_EQ(sent.handle->get_snapshot().state, ExecutionState::kExecuting);
+    } else if (expected == Expected::kStopThenAccepted) {
+      // Stop after send and before the reply targets B's exact goal. Even
+      // with A's terminal receipt in hand, B still has to be contained.
+      ASSERT_TRUE(participant->stop().accepted);
+      EXPECT_EQ(token->blend_decision(), Decision::kStopped);
+      const auto cancels = Calls<testing::FakeExecutionPort::CancelCall>();
+      ASSERT_EQ(cancels.size(), 1U);
+      EXPECT_EQ(cancels.front().key, next);
+      EXPECT_TRUE(port->cancel_sends().empty());
+      port->FinishGoal(old, ExecutionGoalResult::kCanceled, std::nullopt, pclock.now());
+      EXPECT_FALSE(handle.wait_for_completion(0));
+      EXPECT_FALSE(participant->RetirePreparedExecution(2U).ok());
+
+      port->SetGoalPhase(next, ExecutionGoalPhase::kAccepted, pclock.now());
+      EXPECT_EQ(token->blend_decision(), Decision::kStopped);
+      EXPECT_EQ(port->cancel_sends(), std::vector<ControllerGoalId>{next});
+      participant->ApplyBlend(2U);
+      EXPECT_FALSE(handle.wait_for_completion(0));
+      EXPECT_FALSE(participant->RetirePreparedExecution(2U).ok());
+      port->FinishGoal(next, ExecutionGoalResult::kCanceled, std::nullopt, pclock.now());
+      EXPECT_TRUE(handle.wait_for_completion(0));
+      EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kStopped);
+      EXPECT_TRUE(participant->RetirePreparedExecution(2U).ok());
+    } else if (expected == Expected::kStopThenRejected) {
+      // The timeout path cancels through the pending B handle. Exact B
+      // rejection transfers its held cancel to A and never commits B.
+      const auto stopped = participant->stop();
+      ASSERT_TRUE(stopped.accepted);
+      EXPECT_EQ(token->blend_decision(), Decision::kStopped);
+      const auto cancels = Calls<testing::FakeExecutionPort::CancelCall>();
+      ASSERT_EQ(cancels.size(), 1U);
+      EXPECT_EQ(cancels.front().key, next);
+      EXPECT_TRUE(port->cancel_sends().empty());
+      port->FinishGoal(next, ExecutionGoalResult::kRejected, std::nullopt, pclock.now());
+      EXPECT_EQ(port->cancel_sends(), std::vector<ControllerGoalId>{old});
+      EXPECT_FALSE(handle.wait_for_completion(0));
+      EXPECT_FALSE(participant->RetirePreparedExecution(2U).ok());
+      port->FinishGoal(old, ExecutionGoalResult::kCanceled, std::nullopt, pclock.now());
+      EXPECT_TRUE(handle.wait_for_completion(0));
+      EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kStopped);
+      EXPECT_TRUE(participant->RetirePreparedExecution(2U).ok());
+    } else if (expected == Expected::kUnknown) {
+      port->FinishGoal(next, ExecutionGoalResult::kEndedUnknown, std::nullopt, pclock.now());
+      const auto unknown = participant->ObserveReplacement(source.value(), 2U);
+      ASSERT_TRUE(unknown.ok());
+      EXPECT_EQ(unknown.value().phase, PreparedMotionReplacementPhaseDTO::kEffectUncertain);
+      EXPECT_TRUE(handle.wait_for_completion(0));
+      EXPECT_EQ(token->blend_decision(), Decision::kStopped);
+      const auto stopped = handle.get_snapshot();
+      EXPECT_EQ(stopped.state, ExecutionState::kInterventionRequired);
+      ASSERT_TRUE(stopped.error);
+      EXPECT_TRUE(HasReason(*stopped.error, ErrorReason::motion_replacement_effect_uncertain));
+      EXPECT_FALSE(participant->RetirePreparedExecution(2U).ok());
+    } else {
+      port->FinishGoal(next, ExecutionGoalResult::kRejected, std::nullopt, pclock.now());
+      EXPECT_EQ(token->blend_decision(), Decision::kRejected);
+      EXPECT_EQ(token->FenceBlendAcceptance(), Decision::kRejected);
+      const auto rejected = participant->ObserveReplacement(source.value(), 2U);
+      ASSERT_TRUE(rejected.ok());
+      EXPECT_EQ(rejected.value().phase, PreparedMotionReplacementPhaseDTO::kNoEffect);
+      ASSERT_TRUE(rejected.value().error);
+      EXPECT_TRUE(HasReason(*rejected.value().error, ErrorReason::controller_result_failed));
+      participant->ApplyBlend(2U);
+      EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kExecuting);
+      EXPECT_TRUE(participant->RetirePreparedExecution(2U).ok());
+      EXPECT_TRUE(Calls<testing::FakeExecutionPort::CancelCall>().empty());
+      port->FinishGoal(old, ExecutionGoalResult::kSucceeded, std::nullopt, pclock.now());
+      EXPECT_TRUE(handle.wait_for_completion(0));
+      EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kCompleted);
+    }
+  }
+}
+
+// The speed override never refuses a blend. A settled factor is unchanged;
+// a ramp in progress continues at the successor's (tighter) rate once the
+// blend is adopted. Malformed successor bounds still refuse before any send.
+TEST_F(PortParticipantKernelTest, BlendIsNotRefusedForTheSpeedOverrideAndARampAdoptsSuccessorBounds) {
+  enum class Case { kSettled, kRampInProgress, kMalformedBounds };
+  for (const auto test : {Case::kSettled, Case::kRampInProgress, Case::kMalformedBounds}) {
+    SCOPED_TRACE(static_cast<int>(test));
+    Reset();
+    auto lane = port->ReadLaneFacts();
+    lane.supports_scheduled_replacement = true;
+    lane.state_rate_hz = 100.0;
+    port->SetLaneFacts(lane);
+    const auto product = DirectBackendProduct();  // bounds {4, 16}
+    Sample(0.0, 0.0, 0.0);
+    const ControllerGoalId old{OperationNumber(1013U), 1U, 1U};
+    const auto handle = participant->Dispatch(product, old);
+    if (test == Case::kRampInProgress) participant->set_runtime_velocity_scale(0.5);
+    pclock.advance(10'000'000);
+    pscheduler.advance_to(pclock.now());
+    if (test == Case::kRampInProgress) {
+      // The ramp slews at the source's 4/s; a tick is pending.
+      const auto scales = Calls<testing::FakeExecutionPort::SetScaleCall>();
+      ASSERT_FALSE(scales.empty());
+      ASSERT_LT(scales.back().value, 1.0);
+      ASSERT_GT(scales.back().value, 0.5);
+    }
+    Executing(old);
+    port->SetGoalPhase(old, ExecutionGoalPhase::kExecuting, pclock.now());
+    Sample(0.5, 0.25, 0.5);
+    ASSERT_FALSE(handle.wait_for_completion(0));
+    const auto source = participant->CaptureReplacementSource(
+        1U, handle.execution_generation, old, product.prepared_contract_digest);
+    ASSERT_TRUE(source.ok());
+    auto successor = DirectSuccessor(product, source.value());
+    auto& motion = std::get<PreparedMotionExecutionDTO>(successor.payload);
+    motion.trajectory = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
+    motion.plan_request.moving_replacement.reset();
+    motion.blend_cut_s = 0.535;
+    // A joined trajectory's bounds are at most the source's: here tighter.
+    motion.trajectory.runtime_scale_bounds->max_rate_per_s = 1.0;
+    motion.trajectory.runtime_scale_bounds->max_rate_change_per_s2 =
+        test == Case::kMalformedBounds ? 0.0 : 2.0;
+    const auto cut = *motion.blend_cut_s;
+    ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+              PrepareParticipantResultStateDTO::kPrepared);
+    const ControllerGoalId next{successor.operation_id, 1U, 1U};
+    const auto token = std::make_shared<ExecutionDispatchToken>(2U);
+    const auto sent = participant->DispatchBlend(source.value(), 2U, successor, next, cut, token, {});
+    if (test == Case::kMalformedBounds) {
+      EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
+      ASSERT_TRUE(sent.command.error);
+      EXPECT_TRUE(HasReason(*sent.command.error,
+                            ErrorReason::motion_replacement_scale_or_source_unqualified));
+      EXPECT_TRUE(Calls<testing::FakeExecutionPort::ReplaceCall>().empty());
+      EXPECT_TRUE(participant->RetirePreparedExecution(2U).ok());
+      continue;
+    }
+    ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched)
+        << (sent.command.error ? ErrorJson(*sent.command.error) : std::string());
+    ASSERT_TRUE(sent.handle);
+    port->FinishGoal(old, ExecutionGoalResult::kPreemptedBy, next, pclock.now());
+    port->SetGoalPhase(next, ExecutionGoalPhase::kAccepted, pclock.now());
+    ASSERT_EQ(token->blend_decision(), ExecutionDispatchToken::BlendDecision::kAccepted);
+    participant->ApplyBlend(2U);
+    ASSERT_EQ(sent.handle->get_snapshot().state, ExecutionState::kExecuting);
+    const auto before = Calls<testing::FakeExecutionPort::SetScaleCall>().size();
+    for (int step = 0; step < 3; ++step) {
+      pclock.advance(10'000'000);
+      pscheduler.advance_to(pclock.now());
+    }
+    const auto scales = Calls<testing::FakeExecutionPort::SetScaleCall>();
+    if (test == Case::kSettled) {
+      EXPECT_EQ(scales.size(), before);  // a settled factor is unaffected
+      continue;
+    }
+    // The ramp continues, now at the successor's 1/s: 0.01 per 10 ms tick.
+    ASSERT_GE(scales.size(), before + 2U);
+    for (std::size_t index = before + 1U; index < scales.size(); ++index)
+      EXPECT_NEAR(scales[index - 1U].value - scales[index].value, 0.01, 1e-9) << index;
+  }
+}
+
+// A speed change while a blend's send is open waits: the blend's start is timed
+// with the factor before it. The ramp starts with the first controller sample
+// after the answer, whichever way the controller answered.
+TEST_F(PortParticipantKernelTest, ASpeedChangeWaitsWhileABlendsSendIsOpen) {
+  using SetScale = testing::FakeExecutionPort::SetScaleCall;
+  for (const bool ramping : {false, true}) {
+    for (const bool accepted : {true, false}) {
+      SCOPED_TRACE(std::string(ramping ? "ramp in progress, " : "settled, ") +
+                   (accepted ? "accepted" : "rejected"));
+      Reset();
+      auto lane = port->ReadLaneFacts();
+      lane.supports_scheduled_replacement = true;
+      lane.state_rate_hz = 100.0;
+      port->SetLaneFacts(lane);
+      const auto product = DirectBackendProduct();
+      Sample(0.0, 0.0, 0.0);
+      const ControllerGoalId old{OperationNumber(1013U), 1U, 1U};
+      const auto handle = participant->Dispatch(product, old);
+      if (ramping) participant->set_runtime_velocity_scale(0.8);
+      const auto step = [&] {
+        pclock.advance(10'000'000);
+        pscheduler.advance_to(pclock.now());
+      };
+      step();
+      Executing(old);
+      port->SetGoalPhase(old, ExecutionGoalPhase::kExecuting, pclock.now());
+      Sample(0.5, 0.25, 0.5);
+      ASSERT_FALSE(handle.wait_for_completion(0));
+      const auto source = participant->CaptureReplacementSource(
+          1U, handle.execution_generation, old, product.prepared_contract_digest);
+      ASSERT_TRUE(source.ok());
+      auto successor = DirectSuccessor(product, source.value());
+      auto& motion = std::get<PreparedMotionExecutionDTO>(successor.payload);
+      motion.trajectory = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
+      motion.plan_request.moving_replacement.reset();
+      motion.blend_cut_s = 0.535;
+      ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+                PrepareParticipantResultStateDTO::kPrepared);
+      const ControllerGoalId next{successor.operation_id, 1U, 1U};
+      const auto token = std::make_shared<ExecutionDispatchToken>(2U);
+      const auto sent =
+          participant->DispatchBlend(source.value(), 2U, successor, next, 0.535, token, {});
+      ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
+      ASSERT_EQ(token->blend_decision(), ExecutionDispatchToken::BlendDecision::kPending);
+
+      const auto before = Calls<SetScale>().size();
+      participant->set_runtime_velocity_scale(0.5);
+      participant->set_runtime_velocity_scale(0.4);
+      step();
+      EXPECT_EQ(Calls<SetScale>().size(), before);
+      EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kAdmitted);
+
+      if (accepted) {
+        port->FinishGoal(old, ExecutionGoalResult::kPreemptedBy, next, pclock.now());
+        port->SetGoalPhase(next, ExecutionGoalPhase::kExecuting, pclock.now());
+        ASSERT_EQ(token->blend_decision(), ExecutionDispatchToken::BlendDecision::kAccepted);
+        participant->ApplyBlend(2U);
+        ExecutionGoalFeedbackDTO feedback;
+        feedback.source_stamp_ns = feedback.local_receipt_stamp_ns = pclock.now() - 1;
+        port->SetGoalFeedback(next, feedback);
+        Sample(0.02, 0.27, 0.5);
+        EXPECT_FALSE(sent.handle->wait_for_completion(0));
+      } else {
+        ASSERT_EQ(token->ObserveBlendResponse(false),
+                  ExecutionDispatchToken::BlendDecision::kRejected);
+        Sample(0.52, 0.26, 0.5);
+        EXPECT_FALSE(handle.wait_for_completion(0));
+      }
+      for (int tick = 0; tick < 40; ++tick) step();
+      const auto scales = Calls<SetScale>();
+      ASSERT_GT(scales.size(), before);
+      const double first = before == 0U ? 1.0 : scales[before - 1U].value;
+      EXPECT_NEAR(first - scales[before].value, 0.04, 1e-9);  // one 10 ms step at 4/s
+      EXPECT_EQ(scales.back().value, 0.4);  // the latest value
+    }
+  }
+}
+
+TEST_F(PortParticipantKernelTest, AStopEndsABlendsReleaseHoldAtOnceAndNothingIsSent) {
+  auto lane = port->ReadLaneFacts();
+  lane.supports_scheduled_replacement = true;
+  lane.state_rate_hz = 100.0;
+  port->SetLaneFacts(lane);
+  const auto product = DirectBackendProduct();
+  Sample(0.0, 0.0, 0.0);
+  const ControllerGoalId old{OperationNumber(1015U), 1U, 1U};
+  const auto handle = participant->Dispatch(product, old);
+  pclock.advance(10'000'000);
+  Executing(old);
+  port->SetGoalPhase(old, ExecutionGoalPhase::kExecuting, pclock.now());
+  Sample(0.5, 0.25, 0.5);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  const auto source = participant->CaptureReplacementSource(
+      1U, handle.execution_generation, old, product.prepared_contract_digest);
+  ASSERT_TRUE(source.ok());
+  auto successor = DirectSuccessor(product, source.value());
+  auto& motion = std::get<PreparedMotionExecutionDTO>(successor.payload);
+  motion.trajectory = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
+  motion.plan_request.moving_replacement.reset();
+  motion.blend_cut_s = 0.535;
+  ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+            PrepareParticipantResultStateDTO::kPrepared);
+  const ControllerGoalId next{successor.operation_id, 1U, 1U};
+  const auto token = std::make_shared<ExecutionDispatchToken>(2U);
+  // Time stands still: only the Stop can end the hold.
+  hold_passes = false;
+  const auto held_at = pclock.now();
+  const int waits = ticks;
+  PreparedMotionReplacementDispatchDTO sent;
+  std::thread sender([&] {
+    sent = participant->DispatchBlend(source.value(), 2U, successor, next, 0.535, token, {});
+  });
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (ticks == waits && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+  EXPECT_NE(ticks, waits) << "the blend was not held";
+  std::stop_source cancel;
+  cancel.request_stop();
+  const auto stage = StageForProduct(product, old, 0U);
+  (void)participant->TranslateStopStage(stage, BudgetFor(stage), cancel.get_token());
+  sender.join();
+  hold_passes = true;
+  EXPECT_EQ(pclock.now(), held_at);
+  EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
+  EXPECT_EQ(token->fence_reason(), ExecutionDispatchToken::FenceReason::kStopped);
+  EXPECT_TRUE(Calls<testing::FakeExecutionPort::ReplaceCall>().empty());
+}
+
+TEST_F(PortParticipantKernelTest, ScheduledBlendGoalIsBuiltAtPreparationAndItsStartRecheckedAtSend) {
+  // S4.4 M2: B's joined goal is built once, at preparation. The send hands
+  // the port its latest send (one period after the release), which the
+  // port reads at the send itself. A slowly accepting controller moves the
+  // start, the release and the deadline together: the hold is never skipped. A start missed there is the existing
+  // no-commit path with the existing code; A runs on to its exact stop.
+  enum class Case { kOnTime, kSlowAcceptance, kMissed };
+  for (const auto test : {Case::kOnTime, Case::kSlowAcceptance, Case::kMissed}) {
+    SCOPED_TRACE(static_cast<int>(test));
+    const bool missed = test == Case::kMissed;
+    const TimePoint acceptance = test == Case::kSlowAcceptance ? 20'000'000 : 10'000'000;
+    Reset();
+    auto lane = port->ReadLaneFacts();
+    lane.supports_scheduled_replacement = true;
+    lane.state_rate_hz = 100.0;
+    port->SetLaneFacts(lane);
+    const auto product = DirectBackendProduct();
+    Sample(0.0, 0.0, 0.0);
+    const ControllerGoalId old{OperationNumber(1012U), 1U, 1U};
+    const auto handle = participant->Dispatch(product, old);
+    pclock.advance(acceptance);
+    Executing(old);
+    port->SetGoalPhase(old, ExecutionGoalPhase::kExecuting, pclock.now());
+    Sample(0.5, 0.25, 0.5);
+    // The source is the published progress sample: one ordinary evaluation.
+    EXPECT_FALSE(handle.wait_for_completion(0));
+    const auto source = participant->CaptureReplacementSource(
+        1U, handle.execution_generation, old, product.prepared_contract_digest);
+    ASSERT_TRUE(source.ok());
+    auto successor = DirectSuccessor(product, source.value());
+    auto& motion = std::get<PreparedMotionExecutionDTO>(successor.payload);
+    motion.trajectory = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
+    motion.plan_request.moving_replacement.reset();
+    motion.blend_cut_s = 0.56;
+    const auto cut = *motion.blend_cut_s;
+    EXPECT_EQ(port->prepared_replacements(), 0U);
+    ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+              PrepareParticipantResultStateDTO::kPrepared);
+    EXPECT_EQ(port->prepared_replacements(), 1U);
+    const ControllerGoalId next{successor.operation_id, 1U, 1U};
+    const auto decided = pclock.now();
+    // The start is the acceptance time and the 20 ms allowance ahead. The hold
+    // ends 11.5 ms before it; the latest send is 1.5 ms before it.
+    const auto start_at = decided + acceptance + 20'000'000;
+    if (missed) port->SetPreparedSendClock(&pclock, [&] { pclock.advance(10'000'001); });
+    const auto token = std::make_shared<ExecutionDispatchToken>(2U);
+    const auto sent = participant->DispatchBlend(source.value(), 2U, successor, next, cut, token, {});
+    port->SetPreparedSendClock(&pclock);
+    EXPECT_EQ(port->prepared_replacements(), 1U);  // nothing is built at send
+    EXPECT_EQ(port->last_latest_send_ns(), start_at - 1'500'000);
+    const auto commands = Calls<testing::FakeExecutionPort::ReplaceCall>();
+    if (!missed) {
+      ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
+      EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kAdmitted);
+      ASSERT_EQ(commands.size(), 1U);
+      // The prepared goal carries the rebase confirmed at send.
+      EXPECT_NEAR(commands.front().trajectory.waypoints.front().time_from_start_s,
+                  -0.5 - static_cast<double>(start_at - decided) / 1e9, 1e-12);
+      EXPECT_EQ(sent.submitted_at_ns, std::optional<TimePoint>(start_at - 11'500'000));
+      EXPECT_EQ(commands.front().start->experiment->release_hold, ExecutionReleaseHold::kHeld);
+      continue;
+    }
+    EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
+    ASSERT_TRUE(sent.command.error);
+    EXPECT_TRUE(HasReason(*sent.command.error, ErrorReason::motion_replacement_join_origin_expired));
+    EXPECT_NE(token->state(), ExecutionDispatchToken::State::kAdmitted);
+    EXPECT_FALSE(sent.handle);
+    EXPECT_FALSE(sent.submitted_at_ns);
+    EXPECT_TRUE(commands.empty());
+    EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kExecuting);
+    EXPECT_TRUE(participant->RetirePreparedExecution(2U).ok());
+  }
+}
+
+// Stock JTC's blending replacement installs B 3 controller ticks before its
+// stamp and reports B's cursor from that install. The Kernel's acceptance
+// callback adopts the blend at once (ApplyPreparedMotionReplacement ->
+// ApplyBlend), with no take-over "prove": B's first associated sample
+// measures the re-anchor wherever it is first used. B's progress, a chained
+// blend C, and a Stop at or after that first sample then match a controller
+// whose cursor counts from the stamp.
+TEST_F(PortParticipantKernelTest, AcceptedBlendMeasuresItsReanchorAtTheFirstSampleWithoutProve) {
+  enum class Then { kChainedBlend, kStopAtFirstSample, kStopAfterFirstSample };
+  using Replace = testing::FakeExecutionPort::ReplaceCall;
+  struct Outcome {
+    double progress_s{};
+    TimePoint start_after_b_stamp_ns{};
+    TrajectoryDTO trajectory;
+  };
+  const auto run = [&](const bool reanchors, const Then then, Outcome& out) {
+    Reset();
+    auto lane = port->ReadLaneFacts();
+    lane.supports_scheduled_replacement = true;
+    lane.state_rate_hz = 100.0;
+    port->SetLaneFacts(lane);
+    auto config = Config(StateAuthorityClass::kCommanded);
+    config.scheduled_reanchor_correction = reanchors;
+    const auto product = DirectBackendProduct(false, config);
+    Sample(0.0, 0.0, 0.0);
+    const ControllerGoalId old{OperationNumber(1013U), 1U, 1U};
+    const auto handle = participant->Dispatch(product, old);
+    pclock.advance(10'000'000);
+    Executing(old);
+    port->SetGoalPhase(old, ExecutionGoalPhase::kExecuting, pclock.now());
+    Sample(0.5, 0.25, 0.5);
+    ASSERT_FALSE(handle.wait_for_completion(0));
+    const auto source = participant->CaptureReplacementSource(
+        1U, handle.execution_generation, old, product.prepared_contract_digest);
+    ASSERT_TRUE(source.ok());
+    auto successor = DirectSuccessor(product, source.value());
+    auto& motion = std::get<PreparedMotionExecutionDTO>(successor.payload);
+    motion.trajectory = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
+    motion.plan_request.moving_replacement.reset();
+    motion.blend_cut_s = 0.535;
+    ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+              PrepareParticipantResultStateDTO::kPrepared);
+    const ControllerGoalId next{successor.operation_id, 1U, 1U};
+    const auto token = std::make_shared<ExecutionDispatchToken>(2U);
+    const auto sent =
+        participant->DispatchBlend(source.value(), 2U, successor, next, 0.535, token, {});
+    ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
+    ASSERT_TRUE(sent.handle);
+    ASSERT_EQ(Calls<Replace>().size(), 1U);
+    ASSERT_TRUE(Calls<Replace>().front().start);
+    // B joins A's path at 0.53 s, stamped 30 ms after the source sample.
+    const TimePoint stamp = Calls<Replace>().front().start->controller_start_stamp_ns;
+    port->SetGoalPhase(next, ExecutionGoalPhase::kAccepted, pclock.now());
+    ASSERT_EQ(token->blend_decision(), ExecutionDispatchToken::BlendDecision::kAccepted);
+    participant->ApplyBlend(2U);  // the acceptance callback; no ProveReplacement
+    ASSERT_EQ(handle.get_snapshot().state, ExecutionState::kCompleted);
+
+    // B is installed 3 ticks (100 Hz) before its stamp; its first sample
+    // comes 5 ms after the stamp.
+    const TimePoint install = stamp - 3 * 10'000'000;
+    pclock.advance(stamp + 5'000'000 - pclock.now());
+    port->FinishGoal(old, ExecutionGoalResult::kPreemptedBy, next, pclock.now());
+    port->SetGoalPhase(next, ExecutionGoalPhase::kExecuting);
+    ExecutionGoalFeedbackDTO feedback;
+    feedback.source_stamp_ns = pclock.now() - 1;
+    feedback.local_receipt_stamp_ns = pclock.now() - 1;
+    port->SetGoalFeedback(next, feedback);
+    const auto sample_b = [&] {
+      const double since_stamp_s = static_cast<double>(pclock.now() - stamp) / 1e9;
+      const double since_install_s = static_cast<double>(pclock.now() - install) / 1e9;
+      Sample(reanchors ? since_install_s : since_stamp_s, 0.5 * (0.53 + since_stamp_s), 0.5);
+    };
+    sample_b();
+    if (then != Then::kStopAtFirstSample) {
+      EXPECT_FALSE(sent.handle->wait_for_completion(0));
+      out.progress_s = static_cast<double>(
+          participant->execution_progress_publication()->acquire().trajectory_time_ns) / 1e9;
+      EXPECT_NEAR(out.progress_s, 0.535, 2e-9);
+    }
+    if (then == Then::kChainedBlend) {
+      const auto source2 = participant->CaptureReplacementSource(
+          2U, sent.handle->execution_generation, next, successor.prepared_contract_digest);
+      ASSERT_TRUE(source2.ok());
+      auto third = DirectSuccessor(successor, source2.value());
+      auto& third_motion = std::get<PreparedMotionExecutionDTO>(third.payload);
+      third_motion.trajectory = motion.trajectory;
+      third_motion.plan_request.moving_replacement.reset();
+      third_motion.blend_cut_s = 0.6;
+      ASSERT_EQ(participant->PrepareReplacement(third, 3U, source2.value()).state,
+                PrepareParticipantResultStateDTO::kPrepared);
+      const ControllerGoalId last{OperationNumber(1014U), 1U, 1U};
+      const auto token2 = std::make_shared<ExecutionDispatchToken>(3U);
+      const auto chained =
+          participant->DispatchBlend(source2.value(), 3U, third, last, 0.6, token2, {});
+      ASSERT_EQ(chained.command.dispatch, ExecutionPortDispatch::kDispatched);
+    } else {
+      if (then == Then::kStopAfterFirstSample) {
+        pclock.advance(1'000'000);
+        sample_b();
+      }
+      // The participant's waiter is the only passage of time; the brake
+      // shows its own feedback once sent.
+      const auto replaced = Calls<Replace>().size();
+      {
+        std::lock_guard lock(hook_mutex);
+        tick = [&] {
+          pclock.advance(1'000'000);
+          const auto replaces = Calls<Replace>();
+          if (replaces.size() > replaced) Executing(replaces.back().next_key);
+        };
+      }
+      const auto stage = StageForProduct(successor, next, 1U);
+      (void)participant->TranslateStopStage(stage, BudgetFor(stage), {});
+      {
+        std::lock_guard lock(hook_mutex);
+        tick = nullptr;
+      }
+      ASSERT_EQ(Calls<Replace>().size(), replaced + 1U);
+    }
+    const auto replaces = Calls<Replace>();
+    ASSERT_EQ(replaces.size(), 2U);
+    ASSERT_TRUE(replaces.back().start);
+    out.start_after_b_stamp_ns = replaces.back().start->controller_start_stamp_ns - stamp;
+    out.trajectory = replaces.back().trajectory;
+  };
+  for (const auto then : {Then::kChainedBlend, Then::kStopAtFirstSample,
+                          Then::kStopAfterFirstSample}) {
+    SCOPED_TRACE(static_cast<int>(then));
+    Outcome stamped;
+    Outcome reanchored;
+    run(false, then, stamped);
+    if (HasFatalFailure()) return;
+    run(true, then, reanchored);
+    if (HasFatalFailure()) return;
+    EXPECT_NEAR(reanchored.progress_s, stamped.progress_s, 2e-9);
+    EXPECT_EQ(reanchored.start_after_b_stamp_ns, stamped.start_after_b_stamp_ns);
+    ASSERT_EQ(reanchored.trajectory.waypoints.size(), stamped.trajectory.waypoints.size());
+    for (std::size_t index = 0; index < stamped.trajectory.waypoints.size(); ++index) {
+      const auto& expected = stamped.trajectory.waypoints[index];
+      const auto& actual = reanchored.trajectory.waypoints[index];
+      EXPECT_NEAR(actual.time_from_start_s, expected.time_from_start_s, 1e-9);
+      for (std::size_t joint = 0; joint < expected.positions_rad.size(); ++joint)
+        EXPECT_NEAR(actual.positions_rad[joint], expected.positions_rad[joint], 1e-9);
+    }
+    if (then == Then::kChainedBlend) {
+      // C joins at B's 0.535 s plus the 20 ms lead: stamped 25 ms after B's.
+      EXPECT_EQ(stamped.start_after_b_stamp_ns, 25'000'000);
+      EXPECT_NEAR(stamped.trajectory.waypoints.front().time_from_start_s, -0.555, 1e-9);
+    }
+  }
+}
+
+// A blended path's delivered goal starts at the hand-over, its own time at the
+// previous move's start. Resume reads the stopped position in the path's time.
+TEST_F(PortParticipantKernelTest, SoftStopOfABlendedPathResumesAtTheFirstPointStillAhead) {
+  using Replace = testing::FakeExecutionPort::ReplaceCall;
+  auto lane = port->ReadLaneFacts();
+  lane.supports_scheduled_replacement = true;
+  lane.state_rate_hz = 100.0;
+  port->SetLaneFacts(lane);
+  const auto product = DirectBackendProduct();
+  Sample(0.0, 0.0, 0.0);
+  const ControllerGoalId old{OperationNumber(1015U), 1U, 1U};
+  const auto handle = participant->Dispatch(product, old);
+  pclock.advance(10'000'000);
+  Executing(old);
+  port->SetGoalPhase(old, ExecutionGoalPhase::kExecuting, pclock.now());
+  Sample(0.5, 0.25, 0.5);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  const auto source = participant->CaptureReplacementSource(
+      1U, handle.execution_generation, old, product.prepared_contract_digest);
+  ASSERT_TRUE(source.ok());
+  auto successor = DirectSuccessor(product, source.value());
+  auto& motion = std::get<PreparedMotionExecutionDTO>(successor.payload);
+  motion.trajectory = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
+  motion.plan_request.moving_replacement.reset();
+  motion.blend_cut_s = 0.535;
+  ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+            PrepareParticipantResultStateDTO::kPrepared);
+  const ControllerGoalId next{successor.operation_id, 1U, 1U};
+  const auto token = std::make_shared<ExecutionDispatchToken>(2U);
+  const auto sent = participant->DispatchBlend(source.value(), 2U, successor, next, 0.535, token, {});
+  ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(sent.handle);
+  ASSERT_EQ(Calls<Replace>().size(), 1U);
+  ASSERT_TRUE(Calls<Replace>().front().start);
+  // The path joins at 0.53 s; its first sample comes 5 ms later.
+  const TimePoint stamp = Calls<Replace>().front().start->controller_start_stamp_ns;
+  port->SetGoalPhase(next, ExecutionGoalPhase::kAccepted, pclock.now());
+  participant->ApplyBlend(2U);
+  pclock.advance(stamp + 5'000'000 - pclock.now());
+  port->FinishGoal(old, ExecutionGoalResult::kPreemptedBy, next, pclock.now());
+  Executing(next);
+  Sample(0.005, 0.5 * 0.535, 0.5);
+  ASSERT_FALSE(sent.handle->wait_for_completion(0));
+
+  {
+    std::lock_guard lock(hook_mutex);
+    tick = [&] {
+      pclock.advance(1'000'000);
+      const auto replaces = Calls<Replace>();
+      if (replaces.size() < 2U) return;
+      const auto stop_key = replaces.back().next_key;
+      const auto goal = port->ReadGoal(stop_key);
+      if (goal && goal->phase == ExecutionGoalPhase::kPending) {
+        Executing(stop_key);
+        port->FinishGoal(next, ExecutionGoalResult::kPreemptedBy, stop_key, pclock.now());
+        return;
+      }
+      if (goal && goal->phase != ExecutionGoalPhase::kTerminal) {
+        pclock.advance(10'000'000);
+        port->FinishGoal(stop_key, ExecutionGoalResult::kSucceeded, std::nullopt, pclock.now());
+        pclock.advance(1);
+      }
+      Sample(0.0, BrakeEnd(), 0.0);
+    };
+  }
+  const auto stage = StageForProduct(successor, next, 0U);
+  const auto result = participant->TranslateStopStage(stage, BudgetFor(stage), {});
+  {
+    std::lock_guard lock(hook_mutex);
+    tick = nullptr;
+  }
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
+      << (result.error ? ErrorJson(*result.error) : "");
+  ASSERT_EQ(Calls<Replace>().size(), 2U);
+  // Both joints are at 0.5 rad per path second between the ends.
+  const double stopped_s = BrakeEnd() / 0.5;
+  ASSERT_GT(stopped_s, 0.535);
+  ASSERT_LT(stopped_s, 3.75);
+  const auto cursor = participant->stopped_trajectory_time_s(sent.handle->execution_generation);
+  ASSERT_TRUE(cursor);
+  EXPECT_NEAR(*cursor, stopped_s, 1e-6);
+
+  // Resume goes to the first point after the stopped position.
+  CartesianPathDTO path;
+  path.waypoints = {make_pose(0, 0, 0), make_pose(1, 0, 0), make_pose(2, 0, 0), make_pose(3, 0, 0)};
+  auto curve = motion.trajectory;
+  curve.cartesian_waypoint_times_s = {0.0, stopped_s - 0.01, stopped_s + 0.01, 4.0};
+  EXPECT_EQ(detail::capture_motion_resume_intent(path, curve, cursor).next_cartesian_waypoint, 2U);
+}
+
+TEST_F(PortParticipantKernelTest, ScheduledTakeoverBuildsItsGoalBeforeTheJoinDeadlineCheck) {
+  // S4.4 M2 for the moving replacement: the joined goal depends on the send's
+  // sample, so it is built at dispatch, outside the lock, before the existing
+  // join-origin check, which therefore charges the build. One check: the
+  // port gets no second deadline.
+  for (const bool slow_build : {false, true}) {
+    SCOPED_TRACE(slow_build ? "build past the allowance" : "build within the allowance");
+    Reset();
+    auto lane = port->ReadLaneFacts();
+    lane.supports_scheduled_replacement = true;
+    lane.controller_update_rate_hz = 150.0;
+    port->SetLaneFacts(lane);
+    const auto product = DirectBackendProduct();
+    participant->set_runtime_velocity_scale(1.0);
+    Sample(0.0, 0.0, 0.0, 1.0);
+    const ControllerGoalId old{ControllerGoalId{OperationNumber(932U), 1U, 1U}};
+    const auto handle = participant->Dispatch(product, old);
+    pclock.advance(10'000'000);
+    Executing(old);
+    Sample(0.5, 0.25, 0.5, 1.0);
+    // The source is the published progress sample: one ordinary evaluation.
+    EXPECT_FALSE(handle.wait_for_completion(0));
+    pclock.advance(1'000'000);
+    const auto source = participant->CaptureReplacementSource(
+        1U, handle.execution_generation, old, product.prepared_contract_digest);
+    ASSERT_TRUE(source.ok());
+    auto successor = DirectSuccessor(product, source.value());
+    ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+              PrepareParticipantResultStateDTO::kPrepared);
+    EXPECT_EQ(port->prepared_replacements(), 0U);  // a takeover builds at dispatch
+    if (slow_build) port->SetBeforePrepare([&] { pclock.advance(27'000'000); });
+    const ControllerGoalId next{ControllerGoalId{OperationNumber(933U), 1U, 2U}};
+    const auto sent = participant->DispatchReplacement(source.value(), 2U, successor, next,
+                                                       pclock.now() + 1'000'000'000);
+    port->SetBeforePrepare(nullptr);
+    EXPECT_EQ(port->prepared_replacements(), 1U);
+    EXPECT_FALSE(port->last_latest_send_ns());
+    const auto replacements = Calls<testing::FakeExecutionPort::ReplaceCall>();
+    if (!slow_build) {
+      ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
+      ASSERT_EQ(replacements.size(), 1U);
+      EXPECT_TRUE(replacements.front().start);
+      continue;
+    }
+    EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
+    ASSERT_TRUE(sent.command.error);
+    EXPECT_EQ(reason_of(*sent.command.error), "motion_replacement_join_origin_expired");
+    EXPECT_TRUE(replacements.empty());
+  }
+}
+
+TEST_F(PortParticipantKernelTest, StopDuringScheduledTakeoverBuildIsRecordedAsStopFenced) {
+  // E12: the takeover's goal is built outside the lock, as a send in flight.
+  // A Stop entering meanwhile fences it with its existing fence, and the
+  // attempt ends `motion_replacement_stop_fenced` (the Stop's outcome), not
+  // a changed source; nothing is sent and the Stop cancels the source goal.
+  auto lane = port->ReadLaneFacts();
+  lane.supports_scheduled_replacement = true;
+  lane.controller_update_rate_hz = 150.0;
+  port->SetLaneFacts(lane);
+  const auto product = DirectBackendProduct();
+  participant->set_runtime_velocity_scale(1.0);
+  Sample(0.0, 0.0, 0.0, 1.0);
+  const ControllerGoalId old{ControllerGoalId{OperationNumber(934U), 1U, 1U}};
+  const auto handle = participant->Dispatch(product, old);
+  pclock.advance(10'000'000);
+  Executing(old);
+  Sample(0.5, 0.25, 0.5, 1.0);
+  // The source is the published progress sample: one ordinary evaluation.
+  EXPECT_FALSE(handle.wait_for_completion(0));
+  pclock.advance(1'000'000);
+  const auto source = participant->CaptureReplacementSource(
+      1U, handle.execution_generation, old, product.prepared_contract_digest);
+  ASSERT_TRUE(source.ok());
+  auto successor = DirectSuccessor(product, source.value());
+  ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+            PrepareParticipantResultStateDTO::kPrepared);
+  bool stop_called = false;
+  port->SetBeforePrepare([&] {
+    stop_called = true;
+    (void)participant->stop();
+  });
+  const ControllerGoalId next{ControllerGoalId{OperationNumber(935U), 1U, 2U}};
+  const auto sent = participant->DispatchReplacement(source.value(), 2U, successor, next,
+                                                     pclock.now() + 1'000'000'000);
+  port->SetBeforePrepare(nullptr);
+  ASSERT_TRUE(stop_called);
+  EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
+  ASSERT_TRUE(sent.command.error);
+  EXPECT_EQ(reason_of(*sent.command.error), "motion_replacement_stop_fenced");
+  EXPECT_TRUE(Calls<testing::FakeExecutionPort::ReplaceCall>().empty());
+  const auto cancels = Calls<testing::FakeExecutionPort::CancelCall>();
+  ASSERT_EQ(cancels.size(), 1U);
+  EXPECT_EQ(cancels.front().key, old);
+  const auto observed = participant->ObserveReplacement(source.value(), 2U);
+  ASSERT_TRUE(observed.ok());
+  EXPECT_EQ(observed.value().phase, PreparedMotionReplacementPhaseDTO::kNoEffect);
 }
 
 TEST_F(PortParticipantKernelTest, ReplacementSendRecheckCancelsTheSwapBeforeThePort) {
@@ -14503,17 +13901,14 @@ TEST_F(PortParticipantKernelTest, ReplacementSendRecheckCancelsTheSwapBeforeTheP
         [&]() -> std::optional<ErrorDTO> {
           ++rechecks;
           if (!revoke) return std::nullopt;
-          return ErrorDTO{kErrorExecutionRejected,
-                          "Source runtime protection changed before the replacement send",
-                          {{"reason", "motion_replacement_source_hazard_authority"}}};
+          return MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_source_hazard_authority);
         });
     EXPECT_EQ(rechecks, 1);
     const auto replacements = Calls<testing::FakeExecutionPort::ReplaceCall>();
     if (revoke) {
       EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
       ASSERT_TRUE(sent.command.error);
-      EXPECT_EQ(sent.command.error->details.at("reason"),
-                "motion_replacement_source_hazard_authority");
+      EXPECT_TRUE(HasReason(*sent.command.error, ErrorReason::motion_replacement_source_hazard_authority));
       EXPECT_FALSE(sent.submitted_at_ns);
       EXPECT_TRUE(replacements.empty());
       const auto observed = participant->ObserveReplacement(source.value(), 2U);
@@ -14542,9 +13937,17 @@ TEST_F(PortParticipantKernelTest, AStopDuringTheReplacementSendFencesItBeforeThe
   // before the port admits it) fences the send's token: the port never sends
   // it, the hard stop does not wait for the send, and a Stop stage waits only
   // until the fenced sender has withdrawn its record.
-  enum class Stop { kHardStop, kStopStage };
-  for (const auto kind : {Stop::kHardStop, Stop::kStopStage}) {
+  enum class Stop { kHardStop, kStopStage, kBlendHardStop, kBlendStopStage };
+  for (const auto kind : {Stop::kHardStop, Stop::kStopStage, Stop::kBlendHardStop, Stop::kBlendStopStage}) {
     SCOPED_TRACE(static_cast<int>(kind));
+    const bool blend = kind == Stop::kBlendHardStop || kind == Stop::kBlendStopStage;
+    const bool hard_stop = kind == Stop::kHardStop || kind == Stop::kBlendHardStop;
+    if (blend) {
+      auto lane = port->ReadLaneFacts();
+      lane.supports_scheduled_replacement = true;
+      lane.state_rate_hz = 100.0;
+      port->SetLaneFacts(lane);
+    }
     const auto product = DirectBackendProduct();
     Sample(0.0, 0.0, 0.0);
     const ControllerGoalId old{ControllerGoalId{OperationNumber(921U), 1U, 1U}};
@@ -14552,12 +13955,21 @@ TEST_F(PortParticipantKernelTest, AStopDuringTheReplacementSendFencesItBeforeThe
         participant->Dispatch(product, old);
     pclock.advance(10'000'000);
     Executing(old);
+    if (blend) port->SetGoalPhase(old, ExecutionGoalPhase::kExecuting, pclock.now());
     Sample(0.5, 0.25, 0.5);
     EXPECT_FALSE(handle.wait_for_completion(0));
     const auto source = participant->CaptureReplacementSource(
         1U, handle.execution_generation, old, product.prepared_contract_digest);
     ASSERT_TRUE(source.ok());
-    const auto successor = DirectSuccessor(product, source.value());
+    auto successor = DirectSuccessor(product, source.value());
+    constexpr double cut_s = 0.535;
+    const auto token = std::make_shared<ExecutionDispatchToken>(2U);
+    if (blend) {
+      auto& motion = std::get<PreparedMotionExecutionDTO>(successor.payload);
+      motion.trajectory = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
+      motion.plan_request.moving_replacement.reset();
+      motion.blend_cut_s = cut_s;
+    }
     ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
               PrepareParticipantResultStateDTO::kPrepared);
     const ControllerGoalId next{ControllerGoalId{OperationNumber(922U), 1U, 2U}};
@@ -14575,16 +13987,18 @@ TEST_F(PortParticipantKernelTest, AStopDuringTheReplacementSendFencesItBeforeThe
       }
     } gate;
     PreparedMotionReplacementDispatchDTO sent;
+    const auto recheck = [&]() -> std::optional<ErrorDTO> {
+      std::unique_lock lock(gate.mutex);
+      gate.entered = true;
+      gate.changed.notify_all();
+      gate.changed.wait(lock, [&] { return gate.released; });
+      return std::nullopt;
+    };
     std::thread sender([&] {
-      sent = participant->DispatchReplacement(
-          source.value(), 2U, successor, next, pclock.now() + 1'000'000'000,
-          [&]() -> std::optional<ErrorDTO> {
-            std::unique_lock lock(gate.mutex);
-            gate.entered = true;
-            gate.changed.notify_all();
-            gate.changed.wait(lock, [&] { return gate.released; });
-            return std::nullopt;
-          });
+      sent = blend
+          ? participant->DispatchBlend(source.value(), 2U, successor, next, cut_s, token, recheck)
+          : participant->DispatchReplacement(source.value(), 2U, successor, next,
+                                             pclock.now() + 1'000'000'000, recheck);
     });
     struct JoinOnExit {
       Gate& gate;
@@ -14602,17 +14016,31 @@ TEST_F(PortParticipantKernelTest, AStopDuringTheReplacementSendFencesItBeforeThe
     // In flight and unlocked: retirement sees a possibly sent replacement.
     const auto in_flight = participant->RetirePreparedExecution(2U);
     ASSERT_FALSE(in_flight.ok());
-    EXPECT_EQ(in_flight.error().message, "The replacement may still have effects");
+    EXPECT_EQ(in_flight.error().code, kErrorExecutionRejected);
+    EXPECT_TRUE(HasReason(in_flight.error(), ErrorReason::prepared_replacement_not_quiescent));
     std::optional<ParticipantStopStageResultDTO> stage_result;
     std::thread stopper;
-    if (kind == Stop::kHardStop) {
+    if (hard_stop) {
       // Returns while the send is still held: it never waits for the send.
       const auto stopped = participant->stop();
-      EXPECT_TRUE(stopped.accepted) << (stopped.error ? stopped.error->message : "");
+      EXPECT_TRUE(stopped.accepted) << (stopped.error ? ErrorJson(*stopped.error) : std::string(""));
     } else {
       std::stop_source cancel;
-      cancel.request_stop();
-      const auto stage = StageForProduct(product, old, 0U);
+      if (!blend) {
+        cancel.request_stop();
+      } else {
+        // A held scale of zero selects the existing hard-cancel floor,
+        // so the stage can prove that it addressed A rather than B.
+        Sample(0.5, 0.25, 0.5, 0.0);
+        tick = [&] {
+          pclock.advance(10'000'000);
+          port->MarkCancelSent(old, pclock.now() - 1);
+          port->AcknowledgeCancel(old, pclock.now());
+          port->FinishGoal(old, ExecutionGoalResult::kCanceled, std::nullopt, pclock.now());
+          Sample(0.0, 0.3, 0.0, 0.0);
+        };
+      }
+      const auto stage = StageForProduct(product, old, blend ? 1U : 0U);
       stopper = std::thread([&, stage, token = cancel.get_token()] {
         stage_result = participant->TranslateStopStage(stage, BudgetFor(stage), token);
       });
@@ -14622,7 +14050,9 @@ TEST_F(PortParticipantKernelTest, AStopDuringTheReplacementSendFencesItBeforeThe
       bool entered = false;
       while (!entered && std::chrono::steady_clock::now() < until) {
         const auto busy = participant->RetirePreparedExecution(2U);
-        entered = !busy.ok() && busy.error().message == "Replacement Stop work is in flight";
+        // Stop work in flight is its own reason (formerly told apart by text).
+        entered = !busy.ok() &&
+                  HasReason(busy.error(), ErrorReason::prepared_replacement_stop_in_flight);
         if (!entered) std::this_thread::yield();
       }
       EXPECT_TRUE(entered);
@@ -14631,10 +14061,19 @@ TEST_F(PortParticipantKernelTest, AStopDuringTheReplacementSendFencesItBeforeThe
     sender.join();
     if (stopper.joinable()) stopper.join();
     EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
-    ASSERT_TRUE(sent.command.error);
-    EXPECT_EQ(sent.command.error->details.at("reason"), "motion_replacement_stop_fenced");
+    if (blend) {
+      EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kFenced);
+      EXPECT_EQ(token->fence_reason(), ExecutionDispatchToken::FenceReason::kStopped);
+      EXPECT_EQ(token->blend_decision(), ExecutionDispatchToken::BlendDecision::kStopped);
+      EXPECT_FALSE(sent.handle);
+      EXPECT_FALSE(port->ReadGoal(next));
+      EXPECT_EQ(token->ObserveBlendResponse(true), ExecutionDispatchToken::BlendDecision::kStopped);
+    } else {
+      ASSERT_TRUE(sent.command.error);
+      EXPECT_TRUE(HasReason(*sent.command.error, ErrorReason::motion_replacement_stop_fenced));
+    }
     EXPECT_TRUE(Calls<testing::FakeExecutionPort::ReplaceCall>().empty());
-    if (kind == Stop::kHardStop) {
+    if (hard_stop) {
       // Fenced before admission: only the exact source goal is cancelled.
       const auto cancels = Calls<testing::FakeExecutionPort::CancelCall>();
       ASSERT_EQ(cancels.size(), 1U);
@@ -14642,8 +14081,13 @@ TEST_F(PortParticipantKernelTest, AStopDuringTheReplacementSendFencesItBeforeThe
     } else {
       ASSERT_TRUE(stage_result);
       EXPECT_FALSE(stage_result->error &&
-                   stage_result->error->details.contains("reason") &&
-                   stage_result->error->details.at("reason") == "stop_evidence_phase_expired");
+                   HasReason(*stage_result->error, ErrorReason::stop_evidence_phase_expired));
+      if (blend) {
+        EXPECT_EQ(stage_result->outcome, ParticipantStopStageOutcomeDTO::kSucceeded);
+        const auto cancels = Calls<testing::FakeExecutionPort::CancelCall>();
+        ASSERT_EQ(cancels.size(), 1U);
+        EXPECT_EQ(cancels.front().key, old);
+      }
     }
     const auto observed = participant->ObserveReplacement(source.value(), 2U);
     ASSERT_TRUE(observed.ok());
@@ -14679,21 +14123,31 @@ TEST_F(PortParticipantKernelTest, RestartedControllerCursorRefusesTheTakeoverWit
                                                      pclock.now() + 1'000'000'000);
   EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
   ASSERT_TRUE(sent.command.error);
-  EXPECT_EQ(sent.command.error->details.at("reason"),
-            "motion_replacement_scale_or_source_unqualified");
-  EXPECT_EQ(sent.command.error->details.at("qualification_stage"), "baseline");
-  EXPECT_EQ(sent.command.error->details.at("qualification_check"), "cursor_restart");
+  EXPECT_TRUE(HasReason(*sent.command.error, ErrorReason::motion_replacement_scale_or_source_unqualified));
+  const auto* qualification = DetailsOf<link::ErrorDetailsKernelRefusalT>(*sent.command.error);
+  ASSERT_NE(qualification, nullptr);
+  EXPECT_EQ(qualification->qualification_stage,
+            link::ErrorDetailsKernelRefusalQualificationStage::baseline);
+  EXPECT_EQ(qualification->qualification_check,
+            link::ErrorDetailsKernelRefusalQualificationCheck::cursor_restart);
   EXPECT_TRUE(Calls<testing::FakeExecutionPort::ReplaceCall>().empty());
 }
 
 TEST_F(PortParticipantKernelTest,
        ScheduledMovingReplacementPairsCanonicalOriginAcrossSuccessiveGoals) {
+  // Both controller kinds: one whose cursor counts from the stamp, and stock
+  // JTC's blending replacement, which installs the goal 20 ms before its
+  // stamp and reports its cursor from that install (the lane's re-anchor
+  // correction maps it back onto the sent timeline).
+  for (const bool reanchors : {false, true})
   for (const double factor : {1.0, 0.5, 0.0}) {
-    SCOPED_TRACE(factor);
+    SCOPED_TRACE(::testing::Message() << "factor=" << factor << " reanchors=" << reanchors);
     auto lane = port->ReadLaneFacts();
     lane.supports_scheduled_replacement = true;
     port->SetLaneFacts(lane);
-    const auto product = DirectBackendProduct();
+    auto config = Config(StateAuthorityClass::kCommanded);
+    config.scheduled_reanchor_correction = reanchors;
+    const auto product = DirectBackendProduct(false, config);
     // Establish a flat factor before dispatch. This test does not qualify
     // phase prediction during an evolving ramp or an actual RT installation.
     participant->set_runtime_velocity_scale(factor);
@@ -14715,6 +14169,7 @@ TEST_F(PortParticipantKernelTest,
               PrepareParticipantResultStateDTO::kPrepared);
     const ControllerGoalId next{ControllerGoalId{OperationNumber(926U), 1U, 2U}};
     const auto scales_before = Calls<testing::FakeExecutionPort::SetScaleCall>().size();
+    const auto decided = pclock.now();
     const auto sent = participant->DispatchReplacement(
         source.value(), 2U, successor, next, pclock.now() + 1'000'000'000);
     ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
@@ -14750,9 +14205,13 @@ TEST_F(PortParticipantKernelTest,
       continue;
     }
     port->FinishGoal(old, ExecutionGoalResult::kPreemptedBy, next, pclock.now());
-    pclock.advance(30'000'000);
+    pclock.advance(decided + 30'000'000 - pclock.now());  // the hold took part of it
     Executing(next);
-    Sample(0.1, 0.3 + 0.5 * factor * 0.03, 0.5, factor);
+    // 5 ms after the stamp. Stamp-counted: the fake's 0.1 s cursor; blended:
+    // the cursor since the install, 20 ms before the stamp.
+    const double cursor = reanchors ? factor * 0.025 : 0.1;
+    const double path = reanchors ? factor * 0.005 : 0.1;
+    Sample(cursor, 0.3 + 0.5 * factor * 0.03, 0.5, factor);
     ASSERT_EQ(participant->ObserveReplacement(source.value(), 2U).value().phase,
               PreparedMotionReplacementPhaseDTO::kReadyToCommit);
     // OD-175: "prove", then (after the Kernel's "decide") "apply".
@@ -14763,8 +14222,8 @@ TEST_F(PortParticipantKernelTest,
         2U, sent.handle->execution_generation, next, successor.prepared_contract_digest);
     ASSERT_TRUE(source2.ok());
     ASSERT_NEAR(static_cast<double>(source2.value().progress.trajectory_time_ns) / 1e9,
-                0.1 + factor * 0.03, 1e-9);
-    EXPECT_DOUBLE_EQ(source2.value().controller_sample.cursor_s, 0.1);
+                path + factor * 0.03, 1e-9);
+    EXPECT_DOUBLE_EQ(source2.value().controller_sample.cursor_s, cursor);
     const auto third_product = DirectSuccessor(successor, source2.value());
     ASSERT_EQ(participant->PrepareReplacement(third_product, 3U, source2.value()).state,
               PrepareParticipantResultStateDTO::kPrepared);
@@ -14780,26 +14239,23 @@ TEST_F(PortParticipantKernelTest,
     // Rebase in the prepared product's canonical clock, not the raw 0.1s
     // controller cursor left by the first replacement.
     EXPECT_NEAR(replacements.back().trajectory.waypoints.front().time_from_start_s,
-                -(0.1 + factor * 0.03 + factor * 0.02), 1e-9);
+                -(path + factor * 0.03 + factor * 0.02), 1e-9);
     Reset();
   }
 }
 
 TEST_F(PortParticipantKernelTest, ExperimentFlagsEachChangeOnlyTheirPartOfMovingReplacement) {
-  // EXPERIMENTAL independent flags on the moving takeover: the timer adds only
-  // a hold until T - P/2 - latency, mid-tick only the stamp phase (with D for
-  // it), V0 only the prefix. T stays the existing whole-period start
+  // Every moving takeover is held until T - P/2 - latency. EXPERIMENTAL flags:
+  // mid-tick changes only the stamp phase (with D for it), V0 only the prefix. T stays the existing whole-period start
   // (5 ms + 20 ms -> 30 ms). The hold runs before the final source checks.
   struct Case {
-    bool timer, midtick, v0;
+    bool midtick, v0;
   };
-  for (const auto flags : {Case{true, false, false}, Case{false, true, false},
-                           Case{false, false, true}, Case{true, true, true}}) {
-    SCOPED_TRACE(::testing::Message() << "timer=" << flags.timer << " midtick=" << flags.midtick
-                                      << " v0=" << flags.v0);
+  for (const auto flags :
+       {Case{false, false}, Case{true, false}, Case{false, true}, Case{true, true}}) {
+    SCOPED_TRACE(::testing::Message() << "midtick=" << flags.midtick << " v0=" << flags.v0);
     auto lane = port->ReadLaneFacts();
     lane.supports_scheduled_replacement = true;
-    lane.experiment.release_timer = flags.timer;
     lane.experiment.midtick_stamp = flags.midtick;
     lane.experiment.v0_payload = flags.v0;
     port->SetLaneFacts(lane);
@@ -14847,19 +14303,13 @@ TEST_F(PortParticipantKernelTest, ExperimentFlagsEachChangeOnlyTheirPartOfMoving
     EXPECT_EQ(start.experiment->target_tick_ns, sample.source_stamp_ns + 30'000'000);
     const auto advance_ns = start.controller_start_stamp_ns - sample.source_stamp_ns;
     EXPECT_EQ(advance_ns, flags.midtick ? 35'000'000 : 30'000'000);
-    EXPECT_EQ(start.experiment->release_local_ns.has_value(), flags.timer);
-    if (flags.timer) {
-      const auto release = sample.local_receipt_stamp_ns + 30'000'000 - 5'000'000 - 1'500'000;
-      EXPECT_EQ(*start.experiment->release_local_ns, release);
-      EXPECT_EQ(start.experiment->release_hold, ExecutionReleaseHold::kHeld);
-      // Held on the injected waiter until the release, then sent.
-      EXPECT_GE(unsent_until + 1'000'000, release);
-      EXPECT_GE(*sent.submitted_at_ns, release);
-      EXPECT_LE(*sent.submitted_at_ns - join_started, 20'000'000);
-    } else {
-      EXPECT_EQ(start.experiment->release_hold, ExecutionReleaseHold::kNone);
-      EXPECT_EQ(*sent.submitted_at_ns, join_started);
-    }
+    const auto release = sample.local_receipt_stamp_ns + 30'000'000 - 10'000'000 - 1'500'000;
+    EXPECT_EQ(start.experiment->release_local_ns, std::optional<TimePoint>(release));
+    EXPECT_EQ(start.experiment->release_hold, ExecutionReleaseHold::kHeld);
+    // Held on the injected waiter until the release, then sent.
+    EXPECT_GE(unsent_until + 1'000'000, release);
+    EXPECT_GE(*sent.submitted_at_ns, release);
+    EXPECT_LE(*sent.submitted_at_ns - join_started, 20'000'000);
     EXPECT_EQ(start.experiment->v0_payload, flags.v0);
     const double origin = 0.5 + static_cast<double>(advance_ns) / 1e9;
     const auto& points = replacements.front().trajectory.waypoints;
@@ -14878,16 +14328,15 @@ TEST_F(PortParticipantKernelTest, ExperimentFlagsEachChangeOnlyTheirPartOfMoving
 }
 
 TEST_F(PortParticipantKernelTest, ReleaseTimerChargesGridRoundingButPreservesOtherGuards) {
-  enum class Mode { kTimer, kFlagsOff, kTimerOff, kDivergence, kPreparationDeadline };
-  for (const auto mode : {Mode::kTimer, Mode::kFlagsOff, Mode::kTimerOff, Mode::kDivergence,
-                          Mode::kPreparationDeadline}) {
+  enum class Mode { kTimer, kDivergence, kShortLead, kPreparationDeadline };
+  for (const auto mode :
+       {Mode::kTimer, Mode::kDivergence, Mode::kShortLead, Mode::kPreparationDeadline}) {
     SCOPED_TRACE(static_cast<int>(mode));
     auto lane = port->ReadLaneFacts();
     lane.supports_scheduled_replacement = true;
     lane.controller_update_rate_hz = 150.0;
-    lane.experiment.release_timer = mode != Mode::kFlagsOff && mode != Mode::kTimerOff;
-    lane.experiment.midtick_stamp = mode != Mode::kFlagsOff;
-    lane.experiment.v0_payload = mode != Mode::kFlagsOff;
+    lane.experiment.midtick_stamp = true;
+    lane.experiment.v0_payload = true;
     port->SetLaneFacts(lane);
     const auto product = DirectBackendProduct();
     participant->set_runtime_velocity_scale(1.0);
@@ -14904,7 +14353,9 @@ TEST_F(PortParticipantKernelTest, ReleaseTimerChargesGridRoundingButPreservesOth
         1U, handle.execution_generation, old, product.prepared_contract_digest);
     ASSERT_TRUE(source.ok());
     auto successor = DirectSuccessor(product, source.value());
-    if (mode == Mode::kDivergence)
+    // The start is at 0.53: a join by 0.54 still fits. The allowance is not
+    // charged again after the hold; a source that ran ahead meanwhile is.
+    if (mode == Mode::kDivergence || mode == Mode::kShortLead)
       std::get<PreparedMotionExecutionDTO>(successor.payload)
           .plan_request.moving_replacement->divergence_cursor_s = 0.54;
     ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
@@ -14916,32 +14367,31 @@ TEST_F(PortParticipantKernelTest, ReleaseTimerChargesGridRoundingButPreservesOth
       tick = [&] {
         ++waits;
         pclock.advance(1'000'000);
+        if (mode == Mode::kDivergence && waits == 15) Sample(0.538, 0.269, 0.5, 1.0);
       };
     }
     int reads = 0;
-    if (mode == Mode::kFlagsOff || mode == Mode::kTimerOff ||
-        mode == Mode::kPreparationDeadline)
+    if (mode == Mode::kPreparationDeadline)
       port->SetOnReadSample([&](auto&) {
         if (++reads == 2) pclock.advance(21'000'000);
       });
     const ControllerGoalId next{ControllerGoalId{OperationNumber(931U), 1U, 2U}};
     const auto sent = participant->DispatchReplacement(
         source.value(), 2U, successor, next,
-        join_started + (mode == Mode::kPreparationDeadline ? 20'000'000 : 1'000'000'000));
+        join_started + (mode == Mode::kPreparationDeadline ? 17'000'000 : 1'000'000'000));
     port->SetOnReadSample(nullptr);
     {
       std::lock_guard lock(hook_mutex);
       tick = nullptr;
     }
     const auto replacements = Calls<testing::FakeExecutionPort::ReplaceCall>();
-    if (mode == Mode::kTimer) {
+    if (mode == Mode::kTimer || mode == Mode::kShortLead) {
       ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
       ASSERT_EQ(replacements.size(), 1U);
       const auto& experiment = *replacements.front().start->experiment;
-      // w=1 ms, A=20 ms: r=5.666664 ms > P/2+L=4.833333 ms.
-      // The 20.833331 ms release used to be labeled deadline and sent early.
+      // w=1 ms, A=20 ms: the hold ends at T - P - L.
       EXPECT_EQ(experiment.release_hold, ExecutionReleaseHold::kHeld);
-      EXPECT_EQ(*experiment.release_local_ns - join_started, 20'833'331);
+      EXPECT_EQ(*experiment.release_local_ns - join_started, 17'499'998);
       EXPECT_EQ(experiment.start_allowance_ns, 20'000'000);
       EXPECT_GE(*sent.submitted_at_ns, *experiment.release_local_ns);
       EXPECT_LE(*sent.submitted_at_ns - join_started, 26'666'666);
@@ -14949,7 +14399,7 @@ TEST_F(PortParticipantKernelTest, ReleaseTimerChargesGridRoundingButPreservesOth
     } else {
       EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
       ASSERT_TRUE(sent.command.error);
-      EXPECT_EQ(sent.command.error->details.at("reason"),
+      EXPECT_EQ(reason_of(*sent.command.error),
                 mode == Mode::kDivergence ? "motion_replacement_delivery_lead_expired" :
                 mode == Mode::kPreparationDeadline ? "motion_replacement_preparation_deadline_expired" :
                                                     "motion_replacement_join_origin_expired");
@@ -14969,7 +14419,6 @@ TEST_F(PortParticipantKernelTest, ReleaseHoldNeverCrossesADeadlineAndRechecksRea
     SCOPED_TRACE(readiness_lost ? "readiness lost during hold" : "deadline before release");
     auto lane = port->ReadLaneFacts();
     lane.supports_scheduled_replacement = true;
-    lane.experiment.release_timer = true;
     port->SetLaneFacts(lane);
     const auto product = DirectBackendProduct();
     participant->set_runtime_velocity_scale(1.0);
@@ -15009,8 +14458,13 @@ TEST_F(PortParticipantKernelTest, ReleaseHoldNeverCrossesADeadlineAndRechecksRea
     if (readiness_lost) {
       EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
       ASSERT_TRUE(sent.command.error);
-      EXPECT_EQ(sent.command.error->details.at("qualification_stage"), "final");
-      EXPECT_EQ(sent.command.error->details.at("qualification_check"), "readiness");
+      const auto* qualification =
+          DetailsOf<link::ErrorDetailsKernelRefusalT>(*sent.command.error);
+      ASSERT_NE(qualification, nullptr);
+      EXPECT_EQ(qualification->qualification_stage,
+                link::ErrorDetailsKernelRefusalQualificationStage::final);
+      EXPECT_EQ(qualification->qualification_check,
+                link::ErrorDetailsKernelRefusalQualificationCheck::readiness);
       EXPECT_TRUE(replacements.empty());
       port->SetReadiness(ready);
     } else {
@@ -15027,15 +14481,15 @@ TEST_F(PortParticipantKernelTest, ReleaseHoldNeverCrossesADeadlineAndRechecksRea
 
 TEST_F(PortParticipantKernelTest, ReleaseHoldWaitsWithoutTheParticipantLockAndRerunsTheDecision) {
   // The moving takeover waits for its release WITHOUT the participant
-  // mutex, then reruns the existing dispatch decision. The waiter is paced 1:1
-  // with real time (1 ms fake per 1 ms sleep) so lock delays are measurable.
+  // mutex, then reruns the existing dispatch decision. The waiter advances
+  // 1 ms fake per 1 ms sleep, except that kStop keeps the clock still until
+  // its Stop returned.
   enum class Race { kStop, kRetired, kDuplicate, kOtherSuccessor, kOversleep };
   for (const auto race : {Race::kStop, Race::kRetired, Race::kDuplicate, Race::kOtherSuccessor,
                           Race::kOversleep}) {
     SCOPED_TRACE(static_cast<int>(race));
     auto lane = port->ReadLaneFacts();
     lane.supports_scheduled_replacement = true;
-    lane.experiment.release_timer = true;
     port->SetLaneFacts(lane);
     const auto product = DirectBackendProduct();
     participant->set_runtime_velocity_scale(1.0);
@@ -15059,10 +14513,18 @@ TEST_F(PortParticipantKernelTest, ReleaseHoldWaitsWithoutTheParticipantLockAndRe
     const auto join_started = pclock.now();
     const auto deadline = pclock.now() + 1'000'000'000;
     std::atomic<int> waits{0};
+    // kStop: the hold cannot run out before the Stop returned. A Stop that
+    // waits for the hold gets it after 10 s real time and fails below.
+    std::atomic<bool> stop_returned{race != Race::kStop};
+    const auto still_until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     {
       std::lock_guard lock(hook_mutex);
       tick = [&] {
         ++waits;
+        if (!stop_returned && std::chrono::steady_clock::now() < still_until) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          return;
+        }
         // Oversleep: past the timer's 20 ms allowance plus one 10 ms period.
         pclock.advance(race == Race::kOversleep && waits == 1 ? 35'000'000 : 1'000'000);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -15082,9 +14544,16 @@ TEST_F(PortParticipantKernelTest, ReleaseHoldWaitsWithoutTheParticipantLockAndRe
       std::stop_source cancel;
       cancel.request_stop();
       const auto stage = StageForProduct(product, old, 0U);
-      (void)participant->TranslateStopStage(stage, BudgetFor(stage), cancel.get_token());
+      auto budget = BudgetFor(stage);
+      // Longer than the still clock: this Stop's own deadline cannot hide a wait.
+      budget.remaining_controlled_deadline_ns = 30'000'000'000;
+      (void)participant->TranslateStopStage(stage, budget, cancel.get_token());
+      EXPECT_EQ(pclock.now(), join_started);  // returned before any of the 18.5 ms hold passed
+      stop_returned = true;
     } else if (race == Race::kRetired) {
-      EXPECT_TRUE(participant->RetirePreparedExecution(2U).ok());
+      // A send in flight: its sender still uses the replacement. The Kernel
+      // retires it only after its worker, which sends, has ended.
+      EXPECT_FALSE(participant->RetirePreparedExecution(2U).ok());
     } else if (race == Race::kDuplicate) {
       duplicate = participant->DispatchReplacement(source.value(), 2U, successor, next, deadline);
     } else if (race == Race::kOtherSuccessor) {
@@ -15100,21 +14569,19 @@ TEST_F(PortParticipantKernelTest, ReleaseHoldWaitsWithoutTheParticipantLockAndRe
     }
     const auto replacements = Calls<testing::FakeExecutionPort::ReplaceCall>();
     const auto reason = [](const PreparedMotionReplacementDispatchDTO& result) {
-      return result.command.error ? result.command.error->details.at("reason") : std::string{};
+      return result.command.error ? reason_of(*result.command.error) : std::string{};
     };
     switch (race) {
       case Race::kStop:
         std::printf("manyforge_release_hold_stop_entry_ms=%.3f hold_ms=18.5\n", entry_ms);
         RecordProperty("stop_entry_ms", std::to_string(entry_ms));
-        EXPECT_LT(entry_ms, 10.0);  // not delayed by the 18.5 ms hold
         EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
-        EXPECT_EQ(reason(sent), "motion_replacement_source_changed");
+        EXPECT_EQ(reason(sent), "motion_replacement_stop_fenced");
         EXPECT_TRUE(replacements.empty());
         break;
       case Race::kRetired:
-        EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
-        EXPECT_EQ(reason(sent), "motion_replacement_membership_changed");
-        EXPECT_TRUE(replacements.empty());
+        EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
+        EXPECT_EQ(replacements.size(), 1U);
         break;
       case Race::kDuplicate: {
         // Exactly one physical send; the other attempt replays its record.
@@ -15171,10 +14638,9 @@ TEST_F(PortParticipantKernelTest, ReleaseHoldWaitsWithoutTheParticipantLockAndRe
   }
 }
 
-TEST_F(PortParticipantKernelTest, ReplacementDeadlineAndInheritedRampBoundsRefuseBeforeSdkSend) {
-  for (const auto& [expired, scheduled] : {std::pair{false, false}, std::pair{true, false},
-                                          std::pair{false, true}, std::pair{true, true}}) {
-    SCOPED_TRACE(::testing::Message() << "expired=" << expired << ", scheduled=" << scheduled);
+TEST_F(PortParticipantKernelTest, ReplacementDeadlineRefusesBeforeSdkSend) {
+  for (const bool scheduled : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "scheduled=" << scheduled);
     auto lane = port->ReadLaneFacts();
     lane.supports_scheduled_replacement = scheduled;
     port->SetLaneFacts(lane);
@@ -15193,35 +14659,19 @@ TEST_F(PortParticipantKernelTest, ReplacementDeadlineAndInheritedRampBoundsRefus
                                                               product.prepared_contract_digest);
     ASSERT_TRUE(source.ok());
     auto successor = DirectSuccessor(product, source.value());
-    if (!expired) {
-      // Ordinary bounds permit R=4; a successor admitting R=2 cannot inherit
-      // that live slew by silently clamping it at ownership adoption.
-      std::get<PreparedMotionExecutionDTO>(successor.payload)
-          .trajectory.runtime_scale_bounds->max_rate_per_s = 2.0;
-    }
     const auto prepared = participant->PrepareReplacement(successor, 2U, source.value());
     ASSERT_EQ(prepared.state, PrepareParticipantResultStateDTO::kPrepared)
-        << (prepared.error ? prepared.error->message : "no preparation error")
-        << (prepared.error ? ::testing::PrintToString(prepared.error->details) : "");
+        << (prepared.error ? ErrorJson(*prepared.error) : std::string("no preparation error"))
+        << (prepared.error ? ErrorJson(*prepared.error) : std::string());
     const ControllerGoalId next{ControllerGoalId{OperationNumber(938U), 1U, 2U}};
     int reads = 0;
-    if (expired)
-      port->SetOnReadSample([&](auto&) {
-        if (++reads == 2) pclock.advance(2'000'000);
-      });
-    const auto sent = participant->DispatchReplacement(
-        source.value(), 2U, successor, next, pclock.now() + (expired ? 1'000'000 : 1'000'000'000));
+    port->SetOnReadSample([&](auto&) {
+      if (++reads == 2) pclock.advance(2'000'000);
+    });
+    const auto sent = participant->DispatchReplacement(source.value(), 2U, successor, next,
+                                                       pclock.now() + 1'000'000);
     port->SetOnReadSample(nullptr);
     EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
-    if (!expired) {
-      ASSERT_TRUE(sent.command.error);
-      const auto& details = sent.command.error->details;
-      EXPECT_EQ(details.at("qualification_stage"), "baseline");
-      EXPECT_EQ(details.at("qualification_check"), "scale_compatibility");
-      EXPECT_EQ(details.at("candidate_rate_per_s"), "2");
-      EXPECT_EQ(details.at("ramp_rate_per_s"), "4");
-      EXPECT_EQ(details.at("scale_frozen"), "false");
-    }
     EXPECT_TRUE(Calls<testing::FakeExecutionPort::ReplaceCall>().empty());
     EXPECT_EQ(handle.get_snapshot().state, ExecutionState::kExecuting);
     EXPECT_TRUE(participant->RetirePreparedExecution(2U).ok());
@@ -15276,7 +14726,7 @@ TEST_F(PortParticipantKernelTest, PreparationHoldDefersSliderThroughAdoptedConne
   const auto& original = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
   const auto point = [&](double time) {
     const auto sample = sample_trajectory(original, 0.5 + time);
-    if (!sample.ok()) throw std::logic_error(sample.error().message);
+    if (!sample.ok()) throw std::logic_error(ErrorJson(sample.error()));
     return TrajectoryWaypointDTO{time, sample.value().positions_rad,
                                  sample.value().velocities_rad_s,
                                  sample.value().accelerations_rad_s2};
@@ -15291,7 +14741,7 @@ TEST_F(PortParticipantKernelTest, PreparationHoldDefersSliderThroughAdoptedConne
   const auto sent = participant->DispatchReplacement(source.value(), 2U, next_product, next,
                                                      pclock.now() + 1'000'000'000);
   ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched)
-      << (sent.command.error ? sent.command.error->message : "");
+      << (sent.command.error ? ErrorJson(*sent.command.error) : std::string(""));
   ASSERT_TRUE(sent.handle);
   port->FinishGoal(old, ExecutionGoalResult::kPreemptedBy, next, pclock.now());
   pclock.advance(30'000'000);
@@ -15348,7 +14798,7 @@ TEST_F(PortParticipantKernelTest, ProveWithoutApplyKeepsTheHoldAndApplyPinsIt) {
   const auto& original = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
   const auto point = [&](double time) {
     const auto sample = sample_trajectory(original, 0.5 + time);
-    if (!sample.ok()) throw std::logic_error(sample.error().message);
+    if (!sample.ok()) throw std::logic_error(ErrorJson(sample.error()));
     return TrajectoryWaypointDTO{time, sample.value().positions_rad,
                                  sample.value().velocities_rad_s,
                                  sample.value().accelerations_rad_s2};
@@ -15363,7 +14813,7 @@ TEST_F(PortParticipantKernelTest, ProveWithoutApplyKeepsTheHoldAndApplyPinsIt) {
   const auto sent = participant->DispatchReplacement(source.value(), 2U, next_product, next,
                                                      pclock.now() + 1'000'000'000);
   ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched)
-      << (sent.command.error ? sent.command.error->message : "");
+      << (sent.command.error ? ErrorJson(*sent.command.error) : std::string(""));
   ASSERT_TRUE(sent.handle);
   port->FinishGoal(old, ExecutionGoalResult::kPreemptedBy, next, pclock.now());
   pclock.advance(30'000'000);
@@ -15431,11 +14881,12 @@ TEST_F(PortParticipantKernelTest, ScheduledMovingReplacementKeepsExistingEvolvin
               -(0.5 + 0.96 * 0.02), 1e-12);
   // Preserve the admitted ramp and instantaneous extrapolation. This does
   // not assert equality with the controller's future integral or RT phase.
-  pclock.advance(10'000'000);
+  // The send was held to 8.5 ms after the decision; the ramp ran on.
+  pclock.advance(11'500'000);
   pscheduler.advance_to(pclock.now());
   const auto scales = Calls<testing::FakeExecutionPort::SetScaleCall>();
   ASSERT_FALSE(scales.empty());
-  EXPECT_NEAR(scales.back().value, 0.92, 1e-12);
+  EXPECT_NEAR(scales.back().value, 0.88, 1e-12);
   EXPECT_TRUE(Calls<testing::FakeExecutionPort::CancelCall>().empty());
 }
 
@@ -15468,8 +14919,8 @@ TEST_F(PortParticipantKernelTest,
     const auto successor = DirectSuccessor(product, source.value());
     const auto prepared = participant->PrepareReplacement(successor, 2U, source.value());
     ASSERT_EQ(prepared.state, PrepareParticipantResultStateDTO::kPrepared)
-        << (prepared.error ? prepared.error->message : "no preparation error")
-        << (prepared.error ? ::testing::PrintToString(prepared.error->details) : "");
+        << (prepared.error ? ErrorJson(*prepared.error) : std::string("no preparation error"))
+        << (prepared.error ? ErrorJson(*prepared.error) : std::string());
     int reads = 0;
     port->SetOnReadSample([&](auto&) {
       // First read selects the join origin; second represents construction /
@@ -15543,8 +14994,8 @@ TEST_F(PortParticipantKernelTest, ScopedStopRetiresPendingOnlyWithEveryRetainedE
     const auto successor = DirectSuccessor(product, source.value());
     const auto prepared = participant->PrepareReplacement(successor, 2U, source.value());
     ASSERT_EQ(prepared.state, PrepareParticipantResultStateDTO::kPrepared)
-        << (prepared.error ? prepared.error->message : "no preparation error")
-        << (prepared.error ? ::testing::PrintToString(prepared.error->details) : "");
+        << (prepared.error ? ErrorJson(*prepared.error) : std::string("no preparation error"))
+        << (prepared.error ? ErrorJson(*prepared.error) : std::string());
     const ControllerGoalId next{ControllerGoalId{OperationNumber(944U), 1U, 2U}};
     ASSERT_EQ(
         participant
@@ -15565,10 +15016,10 @@ TEST_F(PortParticipantKernelTest, ScopedStopRetiresPendingOnlyWithEveryRetainedE
     const auto result = participant->TranslateStopStage(stage, BudgetFor(stage), {});
     EXPECT_EQ(result.outcome, complete ? ParticipantStopStageOutcomeDTO::kSucceeded
                                        : ParticipantStopStageOutcomeDTO::kFailed);
+    // The successor still awaits its goal response: only it is cancelled.
     const auto cancels = Calls<testing::FakeExecutionPort::CancelCall>();
-    ASSERT_EQ(cancels.size(), 2U);
+    ASSERT_EQ(cancels.size(), 1U);
     EXPECT_EQ(cancels.front().key, next);
-    EXPECT_EQ(cancels.back().key, old);
     EXPECT_EQ(participant->RetirePreparedExecution(2U).ok(), complete);
     if (complete) {
       // Pending cleanup does not consume the source membership. Its original
@@ -15607,8 +15058,8 @@ TEST_F(PortParticipantKernelTest,
         static_cast<double>(source.value().progress.trajectory_time_ns) / 1e9 + 0.032;
     const auto prepared = participant->PrepareReplacement(successor, 2U, source.value());
     ASSERT_EQ(prepared.state, PrepareParticipantResultStateDTO::kPrepared)
-        << (prepared.error ? prepared.error->message : "no preparation error")
-        << (prepared.error ? ::testing::PrintToString(prepared.error->details) : "");
+        << (prepared.error ? ErrorJson(*prepared.error) : std::string("no preparation error"))
+        << (prepared.error ? ErrorJson(*prepared.error) : std::string());
     const ControllerGoalId next{ControllerGoalId{OperationNumber(946U), 1U, 2U}};
     const auto sent = participant->DispatchReplacement(source.value(), 2U, successor, next,
                                                        pclock.now() + 2'000'000'000);
@@ -15714,7 +15165,7 @@ TEST_F(PortParticipantKernelTest, SuccessorEndingBetweenProveAndApplyEndsAsItsOw
     EXPECT_EQ(ended.state, item.state);
     if (item.controller_failure) {
       ASSERT_TRUE(ended.error);
-      EXPECT_EQ(ended.error->details.at("reason"), "controller_result_failed");
+      EXPECT_TRUE(HasReason(*ended.error, ErrorReason::controller_result_failed));
     } else {
       EXPECT_FALSE(ended.error);
     }
@@ -15739,8 +15190,8 @@ TEST_F(PortParticipantKernelTest, RecognitionUsesOneOriginAndRetirementRestoresO
   const auto successor = DirectSuccessor(product, source.value());
   const auto prepared = participant->PrepareReplacement(successor, 2U, source.value());
   ASSERT_EQ(prepared.state, PrepareParticipantResultStateDTO::kPrepared)
-      << (prepared.error ? prepared.error->message : "no preparation error")
-      << (prepared.error ? ::testing::PrintToString(prepared.error->details) : "");
+      << (prepared.error ? ErrorJson(*prepared.error) : std::string("no preparation error"))
+      << (prepared.error ? ErrorJson(*prepared.error) : std::string());
   int reads = 0;
   port->SetOnReadSample([&](auto&) {
     if (++reads == 2) pclock.advance(20'000'000);
@@ -15813,8 +15264,8 @@ TEST_F(PortParticipantKernelTest, TimelyAdoptionPreservesRampDeliveryClockAndQua
   const auto successor = DirectSuccessor(product, source.value());
   const auto prepared = participant->PrepareReplacement(successor, 2U, source.value());
   ASSERT_EQ(prepared.state, PrepareParticipantResultStateDTO::kPrepared)
-      << (prepared.error ? prepared.error->message : "no preparation error")
-      << (prepared.error ? ::testing::PrintToString(prepared.error->details) : "");
+      << (prepared.error ? ErrorJson(*prepared.error) : std::string("no preparation error"))
+      << (prepared.error ? ErrorJson(*prepared.error) : std::string());
   const ControllerGoalId next{ControllerGoalId{OperationNumber(951U), 1U, 2U}};
   const auto sent = participant->DispatchReplacement(source.value(), 2U, successor, next,
                                                      pclock.now() + 1'000'000'000);
@@ -15836,7 +15287,7 @@ TEST_F(PortParticipantKernelTest, TimelyAdoptionPreservesRampDeliveryClockAndQua
   EXPECT_EQ(participant->ObserveReplacement(source.value(), 2U).value().phase,
             PreparedMotionReplacementPhaseDTO::kReadyToCommit);
   const auto proven = participant->ProveReplacement(source.value(), 2U);
-  ASSERT_TRUE(proven.ok()) << proven.error().message;
+  ASSERT_TRUE(proven.ok()) << ErrorJson(proven.error());
   participant->ApplyReplacement(2U);
   const auto progress = participant->execution_progress_publication()->acquire();
   EXPECT_EQ(progress.execution_generation, sent.handle->execution_generation);
@@ -15910,56 +15361,72 @@ TEST_F(PortParticipantKernelTest, TimelyAdoptionPreservesRampDeliveryClockAndQua
     std::lock_guard lock(hook_mutex);
     tick = nullptr;
   }
-  ASSERT_TRUE(observer.point) << (stopped.error ? stopped.error->message : "no Stop error")
-                             << (stopped.error ? ::testing::PrintToString(stopped.error->details)
-                                               : "");
+  ASSERT_TRUE(observer.point)
+      << (stopped.error ? ErrorJson(*stopped.error) : std::string("no Stop error"));
   EXPECT_NEAR(observer.point->initial.command_path_time_s, 0.1, 1e-12);
   ASSERT_TRUE(observer.point->canonical_return_path_time_s);
   EXPECT_NEAR(*observer.point->canonical_return_path_time_s, 0.1 + 0.96 * 0.02, 1e-12);
   EXPECT_DOUBLE_EQ(observer.point->trip.cursor_s, 0.1);
 }
 
-// This fixture adds source capture only. It deliberately retains the ordinary
-// backend's unsupported replacement dispatch, so no test can accidentally
-// qualify a second physical presenter through the ordinary idle path.
-class ReplacementObservationExecution : public ControlledExecution {
- public:
-  mutable std::mutex observations_mutex;
-  mutable std::condition_variable observations_changed;
-  int polls{};
-  double replacement_factor{1.0};
-  std::int64_t replacement_controller_period_ns{0};
 
-  ExecutionHandle Dispatch(const PreparedOperationParticipantDTO& product,
-                           const ControllerGoalId& goal) override {
-    auto handle = ControlledExecution::Dispatch(product, goal);
-    auto wait = std::move(handle.wait_for_completion);
-    handle.wait_for_completion = [this, wait = std::move(wait)](std::int64_t timeout) {
-      {
-        std::lock_guard lock(observations_mutex);
-        ++polls;
-      }
-      observations_changed.notify_all();
-      return wait(timeout);
-    };
-    return handle;
-  }
+TEST_F(ExecutionKernelTest, ReplacementSourceReadReleasesSessionAndChecksReturnedGeneration) {
+  class PausedCapture final : public ReplacementObservationExecution {
+   public:
+    mutable std::promise<void> entered;
+    std::promise<void> release;
+    std::shared_future<void> released{release.get_future().share()};
 
-  Result<PreparedMotionReplacementSourceDTO> CaptureReplacementSource(
-      std::uint64_t id, std::uint64_t generation, const ControllerGoalId& key,
-      const ContentDigest& digest) const override {
-    auto progress = execution_progress_publication()->acquire();
-    ExecutionControllerSampleDTO sample;
-    sample.binding_epoch = ExecutionBindingEpoch(1U);
-    sample.applied_factor = replacement_factor;
-    sample.cursor_s = static_cast<double>(progress.trajectory_time_ns) / 1e9;
-    sample.source_stamp_ns = progress.source_timestamp_ns;
-    sample.local_receipt_stamp_ns = progress.received_timestamp_ns;
-    return Result<PreparedMotionReplacementSourceDTO>::Ok(
-        {id, generation, key, sample.binding_epoch, digest, std::move(sample), progress,
-         replacement_controller_period_ns});
+    Result<PreparedMotionReplacementSourceDTO> CaptureReplacementSource(
+        std::uint64_t id, std::uint64_t generation, const ControllerGoalId& goal,
+        const ContentDigest& digest) const override {
+      entered.set_value();
+      released.wait();
+      // The sampled execution does not match the requested dispatch.
+      return ReplacementObservationExecution::CaptureReplacementSource(
+          id, generation + 1U, goal, digest);
+    }
+  };
+  auto backend = std::make_shared<PausedCapture>();
+  backend->enable_execution_progress_publication();
+  const auto storage = std::make_unique<ExecutionKernel>(
+      planner_owner, test_execution_kernel_ports(context_owner), backend, clock_owner, scheduler,
+      cache_owner);
+  ExecutionKernel& owner = *storage;
+  owner.set_collision_validation_policy_snapshot(make_test_collision_policy_snapshot());
+  owner.set_collision_resources(collision_world_publisher_owner, collision_runtime_engine,
+                                {collision_engine});
+  const auto started = prepare_and_dispatch(owner, make_test_request("paused_source"));
+  ASSERT_TRUE(started.ok()) << ErrorJson(started.error());
+  {
+    std::unique_lock lock(backend->observations_mutex);
+    if (!backend->observations_changed.wait_for(lock, std::chrono::seconds(5),
+                                                [&] { return backend->polls > 0; })) {
+      lock.unlock();
+      backend->complete();
+      FAIL() << "the executing worker did not enter its observation wait";
+    }
   }
-};
+  const auto id = started.value();
+  auto capture = std::async(std::launch::async,
+                            [&] { return owner.CaptureMotionReplacementSource(id); });
+  if (backend->entered.get_future().wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+    backend->release.set_value();
+    backend->complete();
+    FAIL() << "the executing generation was not queried";
+  }
+  auto observing = std::async(std::launch::async, [&] { return owner.ObservePreparedMotion(id); });
+  const auto status = observing.wait_for(std::chrono::seconds(5));
+  backend->release.set_value();
+  EXPECT_EQ(status, std::future_status::ready);
+  const auto captured = capture.get();
+  const auto observed = observing.get();
+  backend->complete();
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
+  EXPECT_EQ(observed.value().state, ResolvedPreparedMotionExecutionStateDTO::kDispatched);
+  ASSERT_FALSE(captured.ok());
+  EXPECT_TRUE(HasReason(captured.error(), ErrorReason::motion_replacement_source_sample_mismatch));
+}
 
 TEST_F(ExecutionKernelTest,
        MovingReplacementComputationKeepsIncumbentObservationAndCancelsWithoutDispatch) {
@@ -16160,7 +15627,7 @@ TEST_F(ExecutionKernelTest, MovingReplacementPlansOneUnscaledPeriodAheadAcrossRa
         EXPECT_NEAR(moving.source_prefix_trajectory.waypoints.back().time_from_start_s,
                     moving.divergence_cursor_s - source_cursor, 1e-12);
         const auto cut = sample_trajectory(backend.last_execute_trajectory, moving.divergence_cursor_s);
-        ASSERT_TRUE(cut.ok()) << cut.error().message;
+        ASSERT_TRUE(cut.ok()) << ErrorJson(cut.error());
         const auto &last = moving.source_prefix_trajectory.waypoints.back();
         EXPECT_EQ(last.positions_rad, cut.value().positions_rad);
         EXPECT_EQ(last.velocities_rad_s, cut.value().velocities_rad_s);
@@ -16244,14 +15711,14 @@ TEST_F(ExecutionKernelTest,
         original.cache_mode = CacheMode::kDisable;
         original.action_span = make_test_action_span();
         const auto started = prepare_and_dispatch(owner, prepared_motion_request(original));
-        ASSERT_TRUE(started.ok()) << started.error().message;
+        ASSERT_TRUE(started.ok()) << ErrorJson(started.error());
         {
           std::unique_lock lock(backend.observations_mutex);
           ASSERT_TRUE(backend.observations_changed.wait_for(lock, std::chrono::seconds(2),
                                                             [&] { return backend.polls > 0; }));
         }
         auto source = owner.CaptureMotionReplacementSource(started.value());
-        ASSERT_TRUE(source.ok()) << source.error().message;
+        ASSERT_TRUE(source.ok()) << ErrorJson(source.error());
         const auto cursor_ns =
             source_end_ns - scaled_budget_ns - rate.period_ns + boundary_offset_ns;
         source.value().progress.trajectory_time_ns = cursor_ns;
@@ -16279,7 +15746,7 @@ TEST_F(ExecutionKernelTest,
             ControllerGoalId{OperationNumber(954U), 1U, 1U};
         next.replacement = ResolvedPreparedMotionReplacementContextDTO{source.value(), budget_ns};
         const auto preparing = owner.PrepareMotion(std::move(next));
-        ASSERT_TRUE(preparing.ok()) << preparing.error().message;
+        ASSERT_TRUE(preparing.ok()) << ErrorJson(preparing.error());
 
         if (boundary_offset_ns < 0) {
           ASSERT_EQ(planner_input.wait_for(std::chrono::seconds(2)), std::future_status::ready);
@@ -16294,7 +15761,7 @@ TEST_F(ExecutionKernelTest,
           const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
           while (std::chrono::steady_clock::now() < deadline) {
             auto snapshot = owner.ObservePreparedMotion(preparing.value());
-            ASSERT_TRUE(snapshot.ok()) << snapshot.error().message;
+            ASSERT_TRUE(snapshot.ok()) << ErrorJson(snapshot.error());
             observed = std::move(snapshot.value());
             if (observed->state == ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed)
               break;
@@ -16304,8 +15771,7 @@ TEST_F(ExecutionKernelTest,
           ASSERT_EQ(observed->state, ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed);
           ASSERT_TRUE(observed->error);
           EXPECT_EQ(observed->error->code, kErrorExecutionRejected);
-          EXPECT_EQ(observed->error->details.at("reason"),
-                    "motion_replacement_future_lead_unavailable");
+          EXPECT_TRUE(HasReason(*observed->error, ErrorReason::motion_replacement_future_lead_unavailable));
           EXPECT_FALSE(observed->last_dispatched_participant);
           EXPECT_EQ(planner.plan_count, plans_before_candidate);
         }
@@ -16399,6 +15865,524 @@ class KernelReplacementCommitExecution : public ReplacementObservationExecution 
     (void)progress->publish(next_generation, 0, 0, 0);
   }
 };
+
+enum class JoinedEnding {
+  Accepted, Rejected, StopBeforeAnswer, TimeoutBeforeAnswer,
+  SceneWhileArmed, SceneWhenPrepared, PublicationAfterRecheck, SceneAfterSend,
+  SceneBeforeRebind, SceneBeforeSend, SceneBeforeJoin,
+  GoalMovedRechecked, SceneRechecked, GoalMovedUnchecked
+};
+class JoinedExecutionTest : public ExecutionKernelTest,
+                            public ::testing::WithParamInterface<JoinedEnding> {};
+INSTANTIATE_TEST_SUITE_P(Blend, JoinedExecutionTest,
+                         ::testing::Values(JoinedEnding::Accepted, JoinedEnding::Rejected,
+                                           JoinedEnding::StopBeforeAnswer, JoinedEnding::TimeoutBeforeAnswer,
+                                           JoinedEnding::SceneWhileArmed, JoinedEnding::SceneWhenPrepared,
+                                           JoinedEnding::PublicationAfterRecheck, JoinedEnding::SceneAfterSend,
+                                           JoinedEnding::SceneBeforeRebind, JoinedEnding::SceneBeforeSend,
+                                           JoinedEnding::SceneBeforeJoin, JoinedEnding::GoalMovedRechecked,
+                                           JoinedEnding::SceneRechecked, JoinedEnding::GoalMovedUnchecked));
+
+TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeoverProofOrReplan) {
+  class ScheduledExecution final : public KernelReplacementCommitExecution {
+   public:
+    std::function<void(const ReplacementSendRecheck&)> sample_then_publish;
+    std::shared_ptr<ExecutionDispatchToken> sent;
+    std::optional<ProjectionRevisionDTO> sent_projection;
+    mutable std::once_flag first_observation;
+    mutable std::promise<void> waiting;
+    bool SupportsScheduledReplacement() const noexcept override { return true; }
+    PreparedMotionReplacementDispatchDTO DispatchBlend(
+        const PreparedMotionReplacementSourceDTO& source, std::uint64_t id,
+        const PreparedOperationParticipantDTO& product, const ControllerGoalId& goal,
+        double cut, std::shared_ptr<ExecutionDispatchToken> token,
+        const ReplacementSendRecheck& recheck) override {
+      const auto& motion = std::get<PreparedMotionExecutionDTO>(product.payload);
+      EXPECT_EQ(motion.blend_cut_s, 0.5);
+      EXPECT_EQ(motion.blend_prefix_tcp_limit_mps, 1.0);
+      if (const auto* joints = std::get_if<ResolvedJointGoalDTO>(&motion.plan_request.motion)) {
+        EXPECT_EQ(joints->positions_rad, std::vector<double>({2.0, 2.0}));
+      }
+      EXPECT_EQ(cut, 0.5);
+      sent_projection = motion.plan_request.projection_binding.projection_revision;
+      if (sample_then_publish) {
+        sample_then_publish(recheck);
+      } else {
+        EXPECT_FALSE(recheck());
+      }
+      EXPECT_TRUE(token->TryAdmit());
+      sent = token;
+      return KernelReplacementCommitExecution::DispatchReplacement(source, id, product, goal, 0, {});
+    }
+    Result<PreparedMotionReplacementObservationDTO> ObserveReplacement(
+        const PreparedMotionReplacementSourceDTO&, std::uint64_t) const override {
+      PreparedMotionReplacementObservationDTO observation;
+      observation.phase = PreparedMotionReplacementPhaseDTO::kPossiblySent;
+      const auto decision = sent->blend_decision();
+      std::call_once(first_observation, [&] { waiting.set_value(); });
+      if (decision == ExecutionDispatchToken::BlendDecision::kAccepted) {
+        observation.phase = PreparedMotionReplacementPhaseDTO::kReadyToCommit;
+      } else if (decision == ExecutionDispatchToken::BlendDecision::kRejected) {
+        observation.phase = PreparedMotionReplacementPhaseDTO::kNoEffect;
+        link::ErrorDetailsExecutionAbortT details;
+        details.goal_result = decltype(details.goal_result)::value_type::rejected;
+        observation.error = MakeError(kErrorExecutionAborted, ErrorReason::controller_result_failed,
+                                      std::move(details));
+      }
+      return Result<PreparedMotionReplacementObservationDTO>::Ok(std::move(observation));
+    }
+    void ApplyBlend(std::uint64_t id) override { ApplyReplacement(id); }
+  };
+  auto backend = std::make_shared<ScheduledExecution>();
+  auto waiting = backend->waiting.get_future();
+  backend->watchdog_clock = &clock;
+  backend->enable_execution_progress_publication();
+  auto token = std::make_shared<ExecutionDispatchToken>();
+  std::promise<void> applied;
+  auto ready = applied.get_future();
+  std::promise<void> preparation;
+  auto prepared_event = preparation.get_future();
+  const bool armed = GetParam() == JoinedEnding::SceneWhileArmed;
+  const bool staged = GetParam() == JoinedEnding::SceneWhenPrepared;
+  const bool sampled = GetParam() == JoinedEnding::PublicationAfterRecheck;
+  const bool sent = GetParam() == JoinedEnding::SceneAfterSend;
+  // OD-670: a Scene change the owner does not act on, before B's join, before
+  // B is rebound or after it is prepared, does not refuse the blend.
+  const bool rebound_new = GetParam() == JoinedEnding::SceneBeforeRebind;
+  const bool sent_old = GetParam() == JoinedEnding::SceneBeforeSend;
+  const bool joined_new = GetParam() == JoinedEnding::SceneBeforeJoin;
+  // OD-671: B's goal is in a frame. A's blend_recheck_goal resolves it again
+  // at the send: a moved frame refuses the blend; an unrelated Scene change
+  // does not. Without the flag a moved frame does not refuse (OD-670).
+  const bool moved_checked = GetParam() == JoinedEnding::GoalMovedRechecked;
+  const bool scene_checked = GetParam() == JoinedEnding::SceneRechecked;
+  const bool moved_unchecked = GetParam() == JoinedEnding::GoalMovedUnchecked;
+  const bool framed = moved_checked || scene_checked || moved_unchecked;
+  const bool recheck = moved_checked || scene_checked;
+  const bool scene_kept = rebound_new || sent_old || joined_new || scene_checked || moved_unchecked;
+  const bool prepared_then_changed = sent_old || scene_checked || moved_unchecked;
+  const CollisionWorldRevision new_world{2U, test_digest("blend-new-world")};
+  auto storage = std::make_unique<ExecutionKernel>(
+      planner_owner, test_execution_kernel_ports(context_owner), backend, clock_owner,
+      scheduler, cache_owner);
+  auto& robot = *storage;
+  configure_runtime_collision_monitoring(robot, collision_world_publisher_owner,
+                                         collision_engine, collision_runtime_engine);
+  const auto curve = [](double from, double to) {
+    auto path = make_test_trajectory_from({from, from}, {to, to});
+    for (auto& point : path.waypoints) {
+      point.velocities_rad_s = point.accelerations_rad_s2 = {0.0, 0.0};
+    }
+    return path;
+  };
+  planner.next_result.trajectory = curve(0.0, 1.0);
+  auto original = make_test_request("blend_source");
+  original.action_span = make_test_action_span();
+  if (GetParam() == JoinedEnding::TimeoutBeforeAnswer)
+    original.timeouts.execution_timeout_s = 0.001;
+  const auto first = prepare_and_dispatch(robot, original);
+  ASSERT_TRUE(first.ok());
+  {
+    std::unique_lock lock(backend->observations_mutex);
+    ASSERT_TRUE(backend->observations_changed.wait_for(
+        lock, std::chrono::seconds(5), [&] { return backend->polls > 0; }));
+  }
+  const auto source = robot.CaptureMotionReplacementSource(first.value());
+  ASSERT_TRUE(source.ok());
+  auto successor = make_test_request("blend_successor");
+  successor.action_span = make_test_action_span();
+  successor.target_mode = MotionTargetModeDTO::kRelative;
+  Pose3DTO frame;
+  frame.position_m = {0.25, -0.15, 0.2};
+  frame.orientation = {0.0, 0.0, 0.0, 1.0};
+  if (framed) {
+    successor.target_mode = MotionTargetModeDTO::kAbsolute;
+    successor.goal_frame_reference =
+        ReferenceDTO(ProgramFrameReferenceDTO{ControllableComponentId("component:test"), FrameRoleId("fixture")});
+    PoseGoalDTO goal;
+    goal.goal.position_m = {0.0, 0.0, 0.1};
+    goal.goal.orientation = {0.0, 0.0, 0.0, 1.0};
+    successor.motion = goal;
+    context.next_reference_pose = Result<Pose3DTO>::Ok(frame);
+    context.next_fk.position_m = {0.25, -0.15, 0.3};  // the joined path reaches the framed goal
+    context.next_fk.orientation = frame.orientation;
+  }
+  auto next = prepared_motion_request(successor);
+  next.execution_request.binding.controller_goal_id = ControllerGoalId{OperationNumber(955U), 1U, 1U};
+  if (!framed) std::get<ResolvedJointGoalDTO>(next.execution_request.motion).positions_rad = {1.0, 1.0};
+  const auto move_frame = [&] {
+    auto moved = frame;
+    moved.position_m.x_m += 0.01;  // well beyond 1e-4 m
+    context.next_reference_pose = Result<Pose3DTO>::Ok(moved);
+  };
+  const auto& binding = next.execution_request.binding;
+  context.addressed_publication_value = testing::make_test_observed_state_publication(
+      binding, testing::make_test_controlled_state(binding, {0.0, 0.0}), clock.now());
+  planner.on_plan = [&](int) {
+    planner.next_result = {};
+    const auto& blend = planner.last_request.blend;
+    if (!blend) {
+      planner.next_result.trajectory = curve(1.0, 2.0);
+      return;
+    }
+    auto path = build_quintic_trajectory_splice(
+        blend->active, blend->successor, 0.0, 0.5, 0.25, 0.5);
+    ASSERT_TRUE(path.ok());
+    planner.next_result.trajectory = std::move(path.value());
+    planner.next_result.blend_split = CornerSplit(*planner.next_result.trajectory, 0.5);
+  };
+  context.on_validate = [&] {
+    context.next_validation = ValidationResultDTO{true, {}};
+    if (!context.last_validation_options.retained_prefix) return;
+    const auto end = planner.next_result.trajectory->waypoints.back().time_from_start_s;
+    const auto metrics = [](double duration) {
+      return TrajectoryValidationMetricsDTO{duration, {0.0, 0.0}, {0.0, 0.0}, 0.0};
+    };
+    context.next_validation.trajectory_metrics = metrics(end);
+    context.next_validation.moving_replacement =
+        MovingReplacementValidationEvidenceDTO{metrics(0.5), metrics(end - 0.5)};
+  };
+  // The fake publishes edits on its next getter. Drive it explicitly so that
+  // the new projection and runtime policy reach the slots at the chosen point.
+  const auto publish_scene = [&] {
+    auto world = make_test_collision_world_snapshot();
+    world.revision = new_world;
+    collision_world_publisher.current_snapshot =
+        std::make_shared<const CollisionWorldSnapshot>(std::move(world));
+    auto& scene = collision_world_publisher.lease_projection_revision.scene_revision;
+    scene.revision_id = 2U;
+    scene.content_hash = ContentDigest{test_digest("blend-new-scene")};
+    const auto base = collision_world_publisher.published_runtime_collision_query_bundle();
+    ASSERT_TRUE(base && base->projection_revision);
+    EXPECT_EQ(base->projection_revision->scene_revision, scene);
+  };
+  // OD-670: B is planned and joined in a newer Scene than A was planned in.
+  if (joined_new) publish_scene();
+  ASSERT_TRUE(robot.PrepareSpeculativeMotion(
+      81U, next.execution_request, first.value(), std::nullopt, {}, 0.1, recheck).ok());
+  ASSERT_TRUE(robot.JoinedPathStatus(81U).status == PreparedJoin::kReady);
+  planner.on_plan = [](int) { ADD_FAILURE() << "blend dispatch replanned"; };
+  // A moved since speculation. A's same endpoint must resolve both requests,
+  // and a different authored delta must not reuse the prepared curve.
+  context.addressed_publication_value = testing::make_test_observed_state_publication(
+      binding, testing::make_test_controlled_state(binding, {0.25, 0.25}), clock.now());
+  next.prepared_request_id = 81U;
+  if (!framed) {
+    auto changed = next;
+    std::get<ResolvedJointGoalDTO>(changed.execution_request.motion).positions_rad = {0.75, 0.75};
+    auto stale = std::make_shared<ExecutionDispatchToken>();
+    changed.replacement = ResolvedPreparedMotionReplacementContextDTO{source.value(), 0, {}, {}, stale};
+    auto refused = prepare_and_dispatch(robot, std::move(changed));
+    ASSERT_TRUE(refused.ok()) << ErrorJson(refused.error());
+    const auto observed = robot.ObservePreparedMotion(refused.value());
+    ASSERT_TRUE(observed.ok());
+    ASSERT_EQ(observed.value().state, ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed);
+    ASSERT_TRUE(robot.CancelPreparedMotion(refused.value()).ok());
+    const auto retired = robot.RetireCancelledPreparedMotion(refused.value());
+    ASSERT_TRUE(retired.ok() && retired.value());
+    EXPECT_EQ(stale->state(), ExecutionDispatchToken::State::kFenced);
+    EXPECT_EQ(backend->replacements, 0);
+    EXPECT_TRUE(robot.JoinedPathStatus(81U).status == PreparedJoin::kReady);
+  }
+
+  const auto commit_scene = [&, publish_scene] {
+    robot.DiscardSpeculativeMotion(81U);
+    EXPECT_NE(robot.JoinedPathStatus(81U).status, PreparedJoin::kReady);
+    EXPECT_EQ(token->state(), sent ? ExecutionDispatchToken::State::kAdmitted
+                                   : ExecutionDispatchToken::State::kFenced);
+    publish_scene();
+  };
+  // The first retain in B's preparation follows installation of the armed
+  // token. The owner's withdrawal fences it: B's rebind finds it stale.
+  if (armed) collision_world_publisher.on_lease_retain = commit_scene;
+  // OD-670: B is rebound to a Scene newer than its join's; no withdrawal.
+  bool rebind_published = false;
+  if (rebound_new)
+    collision_world_publisher.on_lease_retain = [&, publish_scene] {
+      if (std::exchange(rebind_published, true)) return;
+      publish_scene();
+    };
+  // An asynchronous world publication alone can land during goal conversion.
+  // The send recheck reads no Scene (OD-670); the publication still reaches
+  // the successor's runtime policy.
+  if (sampled) backend->sample_then_publish = [&, publish_scene](const auto& recheck) {
+    EXPECT_FALSE(recheck());
+    EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kReserved);
+    publish_scene();
+  };
+  const auto listener = robot.subscribe_events([&](const KernelEvent& event) {
+    if (event.type != KernelEventType::kParticipantPrepared) return;
+    const auto phase = event.details.find("phase");
+    if (phase == event.details.end()) return;
+    if (phase->second == "replacement_preparation" &&
+        (armed || staged || prepared_then_changed || moved_checked)) {
+      preparation.set_value();
+      return;
+    }
+    if (phase->second == "blend_response") {
+      if (staged || moved_checked) {
+        EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kFenced);
+      } else {
+        EXPECT_EQ(token->blend_decision(), ExecutionDispatchToken::BlendDecision::kRejected);
+      }
+      applied.set_value();
+      return;
+    }
+    if (phase->second != "replacement_commit_safe_point") return;
+    EXPECT_EQ(token->blend_decision(), ExecutionDispatchToken::BlendDecision::kAccepted);
+    EXPECT_FALSE(robot.JoinedPathStatus(81U).status == PreparedJoin::kReady);
+    robot.ApplyPreparedMotionReplacement(event.execution_id);
+    applied.set_value();
+  });
+  next.replacement = ResolvedPreparedMotionReplacementContextDTO{source.value(), 0, {}, {}, token};
+  if (armed || staged || moved_checked) {
+    const auto candidate = robot.PrepareMotion(next);
+    ASSERT_TRUE(candidate.ok()) << ErrorJson(candidate.error());
+    ASSERT_EQ(prepared_event.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    if (staged || moved_checked) {
+      const auto sealed = robot.ObservePreparedMotion(candidate.value());
+      ASSERT_TRUE(sealed.ok() && sealed.value().participant);
+      ASSERT_EQ(sealed.value().state, ResolvedPreparedMotionExecutionStateDTO::kPrepared);
+      ASSERT_EQ(token->state(), ExecutionDispatchToken::State::kReserved);
+      if (staged) commit_scene();
+      else move_frame();  // OD-671: B's goal frame moves between arm and send
+      // Exercise even a dispatch request that raced the owner's withdrawal.
+      ASSERT_TRUE(robot.DispatchPreparedMotion(
+          candidate.value(), sealed.value().participant->prepared_contract_digest).ok());
+      ASSERT_EQ(ready.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    }
+    const auto failed = robot.ObservePreparedMotion(candidate.value());
+    ASSERT_TRUE(failed.ok() && failed.value().error);
+    EXPECT_EQ(failed.value().state, ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed);
+    EXPECT_TRUE(HasReason(*failed.value().error,
+                          armed           ? ErrorReason::prepared_execution_stale
+                          : moved_checked ? ErrorReason::motion_replacement_goal_moved
+                                          : ErrorReason::motion_replacement_source_stale));
+    EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kFenced);
+    EXPECT_EQ(backend->replacements, 0);
+    EXPECT_EQ(backend->adoptions, 0);
+    EXPECT_EQ(robot.get_status().execution_id, first.value());
+    EXPECT_EQ(robot.get_status().state, ExecutionState::kExecuting);
+    ASSERT_TRUE(robot.CancelPreparedMotion(candidate.value()).ok());
+    const auto released = robot.RetireCancelledPreparedMotion(candidate.value());
+    ASSERT_TRUE(released.ok() && released.value());
+    backend->complete();
+    ASSERT_TRUE(robot.wait_for_completion(2'000'000'000));
+    robot.unsubscribe_events(listener);
+    return;
+  }
+  const auto second = [&]() -> Result<std::uint64_t> {
+    if (!prepared_then_changed) return prepare_and_dispatch(robot, next);
+    // B is prepared against the old Scene; a newer one lands before its send
+    // (with GoalMovedUnchecked, one that also moves B's goal frame).
+    const auto candidate = robot.PrepareMotion(next);
+    if (!candidate.ok()) return candidate;
+    EXPECT_EQ(prepared_event.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    if (moved_unchecked) move_frame();
+    publish_scene();
+    return dispatch_when_prepared(robot, candidate.value());
+  }();
+  ASSERT_TRUE(second.ok()) << ErrorJson(second.error());
+  ASSERT_EQ(waiting.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  if (scene_kept) {
+    ASSERT_TRUE(backend->sent_projection);
+    EXPECT_EQ(backend->sent_projection->scene_revision.revision_id,
+              prepared_then_changed ? test_projection_revision().scene_revision.revision_id : 2U);
+  }
+  EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kAdmitted);
+  EXPECT_EQ(robot.get_status().execution_id, first.value());
+  EXPECT_EQ(backend->adoptions, 0);
+  EXPECT_EQ(backend->proofs, 0);
+  EXPECT_EQ(backend->replacement_hold_begins.load(), 0);
+  EXPECT_EQ(backend->replacement_hold_ends.load(), 0);
+  EXPECT_EQ(backend->replacements, 1);
+  if (sent) commit_scene();
+  if (GetParam() == JoinedEnding::Accepted || GetParam() == JoinedEnding::Rejected || sampled || sent ||
+      scene_kept) {
+    const bool accepted = GetParam() != JoinedEnding::Rejected;
+    token->ObserveBlendResponse(accepted);
+    backend->WakeWaiters();
+    ASSERT_EQ(ready.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_EQ(robot.get_status().execution_id, accepted ? second.value() : first.value());
+    EXPECT_EQ(backend->adoptions, accepted ? 1 : 0);
+    // After the hand-over B is checked against the latest Scene, like a
+    // motion already executing when it changed.
+    if (sampled || sent || scene_kept) {
+      ASSERT_EQ(robot.get_status().execution_id, second.value());
+      const auto checks = collision_runtime_engine->check_count.load();
+      const auto ticks = robot.get_metrics().runtime_collision_ticks_completed;
+      clock.advance(10'000'000);
+      backend->set_progress(0.75, {1.5, 1.5}, clock.now());
+      const auto tick = robot.collision_check_tick();
+      ASSERT_TRUE(tick.ok()) << ErrorJson(tick.error());
+      EXPECT_EQ(robot.get_metrics().runtime_collision_ticks_completed, ticks + 1U);
+      EXPECT_EQ(collision_runtime_engine->check_count.load(), checks + 1);
+      expect_collision_world_revision(collision_runtime_engine->last_collision_world_revision,
+                                      new_world);
+      EXPECT_EQ(robot.get_status().state, ExecutionState::kExecuting);
+    }
+    if (!accepted) {
+      const auto rejected = robot.ObservePreparedMotion(second.value());
+      ASSERT_TRUE(rejected.ok() && rejected.value().replacement && rejected.value().error);
+      EXPECT_EQ(rejected.value().replacement->phase, PreparedMotionReplacementPhaseDTO::kNoEffect);
+      EXPECT_TRUE(HasReason(*rejected.value().error, ErrorReason::controller_result_failed));
+      ASSERT_TRUE(robot.CancelPreparedMotion(second.value()).ok());
+      const auto released = robot.RetireCancelledPreparedMotion(second.value());
+      ASSERT_TRUE(released.ok() && released.value());
+      EXPECT_EQ(robot.get_status().state, ExecutionState::kExecuting);
+    }
+    backend->complete();
+  } else if (GetParam() == JoinedEnding::TimeoutBeforeAnswer) {
+    clock.advance(2'000'000);
+    backend->WakeWaiters();
+  } else {
+    EXPECT_EQ(fence_addressed_stop(robot, first.value()).disposition,
+              AddressedParticipantStopFenceDisposition::kDispatchCommitted);
+    EXPECT_EQ(token->ObserveBlendResponse(true), ExecutionDispatchToken::BlendDecision::kStopped);
+    (void)backend->stop();
+  }
+  ASSERT_TRUE(robot.wait_for_completion(2'000'000'000));
+  robot.unsubscribe_events(listener);
+  if (GetParam() == JoinedEnding::Rejected) {
+    ASSERT_TRUE(robot.acknowledge_completed(first.value()).accepted);
+    context.current_state_value.positions_rad = {1.0, 1.0};
+    context.addressed_publication_value = testing::make_test_observed_state_publication(
+        binding, testing::make_test_controlled_state(binding, {1.0, 1.0}), clock.now());
+    next.replacement.reset();
+    const auto ordinary = robot.PrepareMotion(std::move(next));
+    ASSERT_TRUE(ordinary.ok()) << ErrorJson(ordinary.error());
+    const auto prepared = robot.ObservePreparedMotion(ordinary.value());
+    ASSERT_TRUE(prepared.ok());
+    EXPECT_TRUE(prepared.value().prepared_used);
+    EXPECT_TRUE(robot.CancelPreparedMotion(ordinary.value()).ok());
+  }
+  if (GetParam() == JoinedEnding::TimeoutBeforeAnswer) {
+    EXPECT_EQ(token->ObserveBlendResponse(true), ExecutionDispatchToken::BlendDecision::kStopped);
+    const auto ended = robot.get_status();
+    EXPECT_EQ(ended.execution_id, first.value());
+    ASSERT_TRUE(ended.fact && ended.fact->error);
+    EXPECT_EQ(ended.fact->error->code, kErrorExecutionTimeout);
+    const auto released = robot.RetireCancelledPreparedMotion(second.value());
+    EXPECT_TRUE(released.ok() && released.value());
+  }
+}
+
+// The path joined from the previous move keeps the successor's point times, so
+// a Stop on it resumes at the first point still ahead.
+TEST_F(ExecutionKernelTest, BlendedCartesianPathKeepsItsPointTimesForResume) {
+  class ScheduledExecution final : public KernelReplacementCommitExecution {
+   public:
+    bool SupportsScheduledReplacement() const noexcept override { return true; }
+  };
+  auto backend = std::make_shared<ScheduledExecution>();
+  backend->watchdog_clock = &clock;
+  backend->enable_execution_progress_publication();
+  const auto storage = std::make_unique<ExecutionKernel>(
+      planner_owner, test_execution_kernel_ports(context_owner), backend, clock_owner,
+      scheduler, cache_owner);
+  auto& robot = *storage;
+  configure_runtime_collision_monitoring(robot, collision_world_publisher_owner,
+                                         collision_engine, collision_runtime_engine);
+  const auto at_rest = [](TrajectoryDTO path) {
+    for (auto& point : path.waypoints)
+      point.velocities_rad_s = point.accelerations_rad_s2 = {0.0, 0.0};
+    return path;
+  };
+  planner.next_result.trajectory = at_rest(make_test_trajectory_from({0.0, 0.0}, {1.0, 1.0}));
+  auto original = make_test_request("blend_source");
+  original.action_span = make_test_action_span();
+  const auto first = prepare_and_dispatch(robot, original);
+  ASSERT_TRUE(first.ok()) << ErrorJson(first.error());
+  {
+    std::unique_lock lock(backend->observations_mutex);
+    ASSERT_TRUE(backend->observations_changed.wait_for(
+        lock, std::chrono::seconds(5), [&] { return backend->polls > 0; }));
+  }
+  const auto source = robot.CaptureMotionReplacementSource(first.value());
+  ASSERT_TRUE(source.ok()) << ErrorJson(source.error());
+
+  CartesianPathDTO path;
+  path.waypoints = {make_pose(0.1, 0.0, 0.1), make_pose(0.2, 0.0, 0.1), make_pose(0.3, 0.0, 0.1),
+                    make_pose(0.4, 0.0, 0.1)};
+  path.max_translation_step_m = 0.01;
+  path.max_rotation_step_rad = 0.01;
+  context.next_fk = path.waypoints.back();
+  auto successor = make_test_request("blend_successor");
+  successor.action_span = make_test_action_span();
+  successor.motion = path;
+  auto next = prepared_motion_request(successor);
+  const auto& binding = next.execution_request.binding;
+  next.execution_request.binding.controller_goal_id =
+      ControllerGoalId{OperationNumber(956U), 1U, 1U};
+  context.addressed_publication_value = testing::make_test_observed_state_publication(
+      binding, testing::make_test_controlled_state(binding, {0.0, 0.0}), clock.now());
+  planner.on_plan = [&](int) {
+    planner.next_result = {};
+    const auto& blend = planner.last_request.blend;
+    if (!blend) {
+      auto own = make_test_trajectory_from({1.0, 1.0}, {1.25, 1.25});
+      own.waypoints.push_back({2.0, {1.5, 1.5}, {}, {}});
+      own.waypoints.push_back({3.0, {2.0, 2.0}, {}, {}});
+      own.cartesian_waypoint_times_s = {0.0, 1.0, 2.0, 3.0};
+      planner.next_result.trajectory = at_rest(std::move(own));
+      return;
+    }
+    // As the real planner: its joined path names no waypoint times.
+    auto own = blend->successor;
+    own.cartesian_waypoint_times_s.clear();
+    auto joined = build_quintic_trajectory_splice(blend->active, own, 0.0, 0.5, 0.25, 0.5);
+    ASSERT_TRUE(joined.ok()) << ErrorJson(joined.error());
+    planner.next_result.trajectory = std::move(joined.value());
+    planner.next_result.blend_split = CornerSplit(*planner.next_result.trajectory, 0.5);
+  };
+  context.on_validate = [&] {
+    context.next_validation = ValidationResultDTO{true, {}};
+    if (!context.last_validation_options.retained_prefix) return;
+    const auto end = planner.next_result.trajectory->waypoints.back().time_from_start_s;
+    const auto metrics = [](double duration) {
+      return TrajectoryValidationMetricsDTO{duration, {0.0, 0.0}, {0.0, 0.0}, 0.0};
+    };
+    context.next_validation.trajectory_metrics = metrics(end);
+    context.next_validation.moving_replacement =
+        MovingReplacementValidationEvidenceDTO{metrics(0.5), metrics(end - 0.5)};
+  };
+  const auto speculated = robot.PrepareSpeculativeMotion(
+      87U, next.execution_request, first.value(), std::nullopt, {}, 0.1);
+  ASSERT_TRUE(speculated.ok()) << ErrorJson(speculated.error());
+  ASSERT_EQ(robot.JoinedPathStatus(87U).status, PreparedJoin::kReady);
+  next.prepared_request_id = 87U;
+  const auto token = std::make_shared<ExecutionDispatchToken>();
+  next.replacement = ResolvedPreparedMotionReplacementContextDTO{source.value(), 0, {}, {}, token};
+  const auto candidate = robot.PrepareMotion(std::move(next));
+  ASSERT_TRUE(candidate.ok()) << ErrorJson(candidate.error());
+  std::shared_ptr<const PreparedOperationParticipantDTO> product;
+  for (int attempt = 0; attempt < 5000 && !product; ++attempt) {
+    const auto observed = robot.ObservePreparedMotion(candidate.value());
+    ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
+    ASSERT_FALSE(observed.value().error) << ErrorJson(*observed.value().error);
+    if (observed.value().state == ResolvedPreparedMotionExecutionStateDTO::kPrepared)
+      product = observed.value().participant;
+    else
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(product);
+  const auto& motion = std::get<PreparedMotionExecutionDTO>(product->payload);
+  // The successor's 0.25 s is the joined path's 1.0 s.
+  EXPECT_EQ(motion.trajectory.cartesian_waypoint_times_s,
+            (std::vector<double>{0.0, 1.75, 2.75, 3.75}));
+  EXPECT_EQ(detail::capture_motion_resume_intent(motion.plan_request.motion, motion.trajectory, 2.0)
+                .next_cartesian_waypoint,
+            2U);
+
+  ASSERT_TRUE(robot.CancelPreparedMotion(candidate.value()).ok());
+  const auto released = robot.RetireCancelledPreparedMotion(candidate.value());
+  EXPECT_TRUE(released.ok() && released.value());
+  planner.on_plan = {};
+  context.on_validate = {};
+  context.next_validation = ValidationResultDTO{true, {}};
+  backend->complete();
+  ASSERT_TRUE(robot.wait_for_completion(2'000'000'000));
+}
 
 // OD-175 design test 16: "apply" has no refusal (void) and is not noexcept,
 // so a defect that throws leaves the Kernel's close step to run during
@@ -16495,6 +16479,14 @@ TEST_F(ExecutionKernelTest,
       }
       const auto observed = owner.ObservePreparedMotion(event.execution_id);
       if (!observed.ok()) return;
+      // Only the worker's own safe-point event is the ordering point: the
+      // preparation's end is announced from the preparing thread too, and it
+      // can be delivered after the worker already reads ReadyToCommit (a
+      // loaded machine); "prove" there is off the worker ("not now").
+      const auto phase = event.details.find("phase");
+      if (phase != event.details.end() && phase->second == "replacement_preparation" &&
+          observed.value().state != ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed)
+        return;
       if (observed.value().state == ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed) {
         std::lock_guard lock(result_mutex);
         result = Result<bool>::Err(observed.value().error.value());
@@ -16537,7 +16529,7 @@ TEST_F(ExecutionKernelTest,
           if (outcome.ok() && outcome.value() && owner.CloseMotionReplacementHazard(source.value())) {
             ++owner_commits;
             const auto refused = start_detach();
-            EXPECT_EQ(refused.error().details.at("reason"), "scheduler_not_ready");
+            EXPECT_TRUE(HasReason(refused.error(), ErrorReason::scheduler_not_ready));
             owner.ApplyPreparedMotionReplacement(event.execution_id);
           }
         }
@@ -16554,10 +16546,7 @@ TEST_F(ExecutionKernelTest,
         if (mode == 2)
           committed = Result<bool>::Err(ErrorCode::kStaleGeneration);
         else if (!owner.CloseMotionReplacementHazard(source.value()))
-          committed = Result<bool>::Err(ErrorDTO{kErrorExecutionRejected,
-                                                 "Replacement adoption was refused",
-                                                 {{"reason",
-                                                   "motion_replacement_source_hazard_authority"}}});
+          committed = Result<bool>::Err(MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_source_hazard_authority));
         else
           owner.ApplyPreparedMotionReplacement(event.execution_id);
       }
@@ -16596,7 +16585,7 @@ TEST_F(ExecutionKernelTest,
       ASSERT_TRUE(result_changed.wait_for(lock, std::chrono::seconds(2),
                                           [&]() { return result.has_value(); }));
       ASSERT_TRUE((mode != 0 && mode != 3 && mode != 4 && mode != 6) || result->ok())
-          << (result->ok() ? "" : result->error().message);
+          << (result->ok() ? std::string() : ErrorJson(result->error()));
       EXPECT_EQ(result->ok(), mode == 0 || mode == 3 || mode == 4 || mode == 6);
     }
     if (mode == 5 || mode == 6) {
@@ -16604,7 +16593,7 @@ TEST_F(ExecutionKernelTest,
       EXPECT_TRUE(detached.get().ok());
       if (mode == 5) {
         ASSERT_FALSE(result->ok());
-        EXPECT_EQ(result->error().details.at("reason"), "scheduler_not_ready");
+        EXPECT_TRUE(HasReason(result->error(), ErrorReason::scheduler_not_ready));
         EXPECT_EQ(owner_commits.load(), 0);
         EXPECT_EQ(backend.adoptions, 0);
       } else {
@@ -16621,8 +16610,7 @@ TEST_F(ExecutionKernelTest,
       // The claim that won first is refused at the decision's close, with the
       // reason the engine's proof gave for it before OD-175.
       ASSERT_FALSE(result->ok());
-      EXPECT_EQ(result->error().details.at("reason"),
-                "motion_replacement_source_hazard_authority");
+      EXPECT_TRUE(HasReason(result->error(), ErrorReason::motion_replacement_source_hazard_authority));
     }
     EXPECT_EQ(owner_commits.load(), 1);
     EXPECT_EQ(backend.proofs, 1);
@@ -16648,6 +16636,146 @@ TEST_F(ExecutionKernelTest,
     EXPECT_EQ(backend.execute_count, 1);  // no second ordinary Execute/worker
     EXPECT_EQ(backend.runtime_velocity_scale_set_count, 0);
   }
+}
+
+
+TEST_F(ExecutionKernelTest, MovingReplacementUsesSuccessorStartContactsAndKeepsReleaseHistory) {
+  planner.next_result.trajectory = make_test_trajectory();
+  for (auto& point : planner.next_result.trajectory->waypoints) {
+    point.velocities_rad_s.assign(point.positions_rad.size(), 0.0);
+    point.accelerations_rad_s2.assign(point.positions_rad.size(), 0.0);
+  }
+  auto backend = std::make_shared<KernelReplacementCommitExecution>();
+  backend->watchdog_clock = &clock;
+  backend->enable_execution_progress_publication();
+  ExecutionKernel owner(planner_owner, test_execution_kernel_ports(context_owner), backend,
+                        clock_owner, scheduler, cache_owner);
+  struct CompleteOnExit {
+    KernelReplacementCommitExecution& backend;
+    ~CompleteOnExit() { backend.complete(); }
+  } complete_on_exit{*backend};
+  configure_runtime_collision_monitoring(owner, collision_world_publisher_owner,
+                                        collision_engine, collision_runtime_engine);
+  CollisionDetailsRecorder collisions(owner);
+
+  const auto shared_pair = install_carried_start_contact(collision_world_publisher, *collision_engine);
+  auto world = *collision_world_publisher.current_snapshot;
+  auto second_fixture = make_observed_box_body("fixture_b", make_test_pose(), "fixture-b-body-hash");
+  const CollisionPairId successor_pair{shared_pair.body_a, second_fixture.body_id};
+  world.bodies.push_back(std::move(second_fixture));
+  ++world.body_count;
+  ++world.geometry_count;
+  ++world.scene_resource_count;
+  collision_world_publisher.current_snapshot =
+      std::make_shared<const CollisionWorldSnapshot>(std::move(world));
+
+  auto original = make_test_request("contact_handover.original");
+  original.cache_mode = CacheMode::kDisable;
+  original.action_span = make_test_action_span();
+  const auto started = prepare_and_dispatch(owner, original);
+  ASSERT_TRUE(started.ok()) << ErrorJson(started.error());
+  {
+    std::unique_lock lock(backend->observations_mutex);
+    ASSERT_TRUE(backend->observations_changed.wait_for(
+        lock, std::chrono::seconds(2), [&] { return backend->polls > 0; }));
+  }
+
+  const auto tick = [&](const CollisionResult& result) {
+    collision_runtime_engine->default_result = result;
+    const auto checks = collision_runtime_engine->check_count.load();
+    clock.advance(10'000'000);
+    backend->set_progress(0.25, {0.25, 0.25}, clock.now());
+    ASSERT_TRUE(owner.collision_check_tick().ok());
+    ASSERT_EQ(collision_runtime_engine->check_count.load(), checks + 1);
+  };
+  ASSERT_NO_FATAL_FAILURE(tick(touching_at_zero_depth(shared_pair)));
+  ASSERT_FALSE(collisions.latest());
+  ASSERT_NO_FATAL_FAILURE(tick(make_pair_collision_result(shared_pair, 0.01)));
+  ASSERT_FALSE(collisions.latest());
+  const auto prepares = collision_runtime_engine->runtime_query_prepare_count.load();
+  const auto source = owner.CaptureMotionReplacementSource(started.value());
+  ASSERT_TRUE(source.ok()) << ErrorJson(source.error());
+
+  // The replacement's first validated sample includes a second contact.
+  auto touching = touching_at_zero_depth(shared_pair);
+  touching.normalized_pairs.push_back(successor_pair);
+  touching.pair_clearances.push_back(CollisionPairClearance{successor_pair, 0.0});
+  auto separated = make_pair_collision_result(shared_pair, 0.01);
+  separated.pair_clearances.push_back(CollisionPairClearance{successor_pair, 0.01});
+  collision_engine->result_for_query =
+      [touching, separated](const CollisionQuery& query) -> std::optional<CollisionResult> {
+    return query.waypoint_index == 0 ? touching : separated;
+  };
+  planner.on_plan = [&](int) {
+    auto curve = planner.last_request.moving_replacement->source_prefix_trajectory;
+    const auto end = curve.waypoints.back().time_from_start_s + 1.0;
+    curve.waypoints.push_back({end, {1.0, 1.0}, {0.0, 0.0}, {0.0, 0.0}});
+    curve.runtime_scale_bounds = TrajectoryRuntimeScaleBoundsDTO{1.0, 1.0, 1.0};
+    planner.next_result.trajectory = std::move(curve);
+  };
+  context.on_validate = [&] {
+    const auto seam = context.last_validation_options.retained_prefix->end_time_s;
+    const auto end = planner.next_result.trajectory->waypoints.back().time_from_start_s;
+    const auto metrics = [](double duration) {
+      return TrajectoryValidationMetricsDTO{duration, {0.0, 0.0}, {0.0, 0.0}, 0.0};
+    };
+    context.next_validation = ValidationResultDTO{true, {}, metrics(end)};
+    context.next_validation.moving_replacement =
+        MovingReplacementValidationEvidenceDTO{metrics(seam), metrics(end - seam)};
+  };
+
+  std::promise<Result<bool>> decision;
+  auto applied = decision.get_future();
+  std::once_flag decided;
+  const auto subscription = owner.subscribe_events([&](const KernelEvent& event) {
+    if (event.type != KernelEventType::kParticipantPrepared) return;
+    const auto phase = event.details.find("phase");
+    if (phase == event.details.end() || phase->second != "replacement_commit_safe_point") return;
+    std::call_once(decided, [&] {
+      auto proof = owner.ProvePreparedMotionReplacement(event.execution_id, source.value());
+      if (proof.ok() && proof.value()) {
+        if (owner.CloseMotionReplacementHazard(source.value())) {
+          owner.ApplyPreparedMotionReplacement(event.execution_id);
+        } else {
+          proof = Result<bool>::Err(ErrorCode::kStaleGeneration);
+        }
+      }
+      decision.set_value(std::move(proof));
+    });
+  });
+  struct Unsubscribe {
+    ExecutionKernel& owner;
+    SubscriptionHandle handle;
+    ~Unsubscribe() { owner.unsubscribe_events(handle); }
+  } unsubscribe{owner, subscription};
+  auto successor = prepared_motion_request(make_test_request("contact_handover.successor"));
+  successor.execution_request.action_span = make_test_action_span();
+  successor.execution_request.binding.controller_goal_id = ControllerGoalId{OperationNumber(955U), 1U, 1U};
+  successor.replacement = ResolvedPreparedMotionReplacementContextDTO{source.value(), 250'000'000};
+  const auto candidate = prepare_and_dispatch(owner, std::move(successor));
+  ASSERT_TRUE(candidate.ok()) << ErrorJson(candidate.error());
+  ASSERT_EQ(applied.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  const auto proof = applied.get();
+  ASSERT_TRUE(proof.ok()) << ErrorJson(proof.error());
+  ASSERT_TRUE(proof.value());
+  ASSERT_EQ(owner.get_status().execution_id, candidate.value());
+  EXPECT_EQ(collision_runtime_engine->runtime_query_prepare_count.load(), prepares);
+
+  // The successor-only release applies on the first tick of the same session.
+  ASSERT_NO_FATAL_FAILURE(tick(touching_at_zero_depth(successor_pair)));
+  ASSERT_FALSE(collisions.latest());
+  ASSERT_NO_FATAL_FAILURE(tick(touching_at_zero_depth(shared_pair)));
+  const auto fault = collisions.latest();
+  const auto* details = aborted_of(fault);
+  ASSERT_NE(details, nullptr);
+  ASSERT_TRUE(details->contact_rule);
+  EXPECT_EQ(details->contact_rule->contact_rule_violation, ErrorReason::recontact_after_release);
+  EXPECT_EQ(details->contact_rule->contact_body_a, shared_pair.body_a);
+  EXPECT_EQ(details->contact_rule->contact_body_b, shared_pair.body_b);
+
+  backend->complete();
+  ASSERT_TRUE(owner.wait_for_completion(2'000'000'000));
+  EXPECT_EQ(backend->execute_count, 1);
 }
 
 
@@ -16797,7 +16925,7 @@ TEST_F(ExecutionKernelTest, MovingReplacementHoldHoldsNoKernelLockAndAStopDuring
     std::unique_lock lock(failure_mutex);
     ASSERT_TRUE(failure_changed.wait_for(lock, std::chrono::seconds(2),
                                          [&] { return failure.has_value(); }));
-    EXPECT_EQ(failure->details.at("reason"), "motion_replacement_stop_revoked");
+    EXPECT_TRUE(HasReason(*failure, ErrorReason::motion_replacement_stop_revoked));
   }
   EXPECT_EQ(backend.replacements, 0);  // no send reached the backend's port
   const auto after = owner.ObservePreparedMotion(candidate.value());
@@ -16842,12 +16970,6 @@ class ScaleReplacementCommitExecution final : public KernelReplacementCommitExec
   }
 };
 
-// One stable operation number per fixture name (name-keyed fixtures below).
-OperationNumber named_operation(const std::string& name) {
-  static std::map<std::string, std::uint64_t> numbers;
-  const auto next = numbers.size() + 1U;
-  return OperationNumber(numbers.try_emplace(name, next).first->second);
-}
 
 ResolvedPreparedMotionExecutionRequestDTO scale_replacement_request(const std::string& name,
                                                                     double seed) {
@@ -16879,9 +17001,8 @@ ResolvedPreparedMotionExecutionRequestDTO scale_replacement_request(const std::s
           old.participant_stop_profile, old.participant_stop_profile_purpose,
           old.motion_interrupt_scope_id, request.stop_node_category},
       request.binding.value().resources, request.retained_default_stop_limits);
-  if (!stop.ok()) throw std::logic_error(stop.error().message);
-  request.ordinary_stop_plan =
-      std::make_shared<const PreparedParticipantStopPlanDTO>(std::move(stop.value()));
+  if (!stop.ok()) throw std::logic_error(ErrorJson(stop.error()));
+  request.ordinary_stop_plan = std::move(stop.value());
   return request;
 }
 
@@ -16917,7 +17038,7 @@ TEST_F(ExecutionKernelTest,
     auto original = scale_replacement_request("scale.original", 0.5);
     const auto original_command = *original.execution_request.initial_runtime_scale;
     const auto started = prepare_and_dispatch(owner, original);
-    ASSERT_TRUE(started.ok()) << started.error().message;
+    ASSERT_TRUE(started.ok()) << ErrorJson(started.error());
     {
       std::unique_lock lock(backend.observations_mutex);
       ASSERT_TRUE(backend.observations_changed.wait_for(lock, std::chrono::seconds(2),
@@ -17047,7 +17168,7 @@ TEST_F(ExecutionKernelTest,
         gate_changed.notify_all();
         const auto late = in_flight.get();
         ASSERT_FALSE(late.ok());
-        EXPECT_EQ(late.error().details.at("reason"), "resolved_runtime_scale_binding_mismatch");
+        EXPECT_TRUE(HasReason(late.error(), ErrorReason::resolved_runtime_scale_binding_mismatch));
       }
       {
         std::lock_guard lock(result_mutex);
@@ -17061,7 +17182,7 @@ TEST_F(ExecutionKernelTest,
       ~Unsubscribe() { owner.unsubscribe_events(handle); }
     } unsubscribe{owner, subscription};
     const auto candidate = prepare_and_dispatch(owner, std::move(candidate_request));
-    ASSERT_TRUE(candidate.ok()) << candidate.error().message;
+    ASSERT_TRUE(candidate.ok()) << ErrorJson(candidate.error());
     {
       std::unique_lock lock(result_mutex);
       ASSERT_TRUE(changed.wait_for(lock, std::chrono::seconds(2), [&] { return result.has_value(); }));
@@ -17073,7 +17194,7 @@ TEST_F(ExecutionKernelTest,
     EXPECT_EQ(backend.scale_calls.load(), mode == 4 ? 1 : 2);
     const auto& active = mode == 2 ? original_command : successor_command;
     auto status = owner.runtime_scale_status(active.operation_id, active.control_binding_id);
-    ASSERT_TRUE(status.ok()) << status.error().message;
+    ASSERT_TRUE(status.ok()) << ErrorJson(status.error());
     EXPECT_EQ(status.value().accepted_generation, RuntimeScaleGeneration(mode == 2 ? 1U : 0U));
     EXPECT_DOUBLE_EQ(status.value().applied_scale, 0.5);
     EXPECT_EQ(status.value().acknowledgement_sequence, 7U);
@@ -17082,7 +17203,7 @@ TEST_F(ExecutionKernelTest,
     if (mode != 2) {
       ASSERT_TRUE(simultaneous_status.valid());
       const auto simultaneous = simultaneous_status.get();
-      ASSERT_TRUE(simultaneous.ok()) << simultaneous.error().message;
+      ASSERT_TRUE(simultaneous.ok()) << ErrorJson(simultaneous.error());
       EXPECT_EQ(simultaneous.value().operation_id, successor_command.operation_id);
       EXPECT_EQ(simultaneous.value().accepted_generation, RuntimeScaleGeneration(0U));
       auto stale = original_command;
@@ -17090,7 +17211,7 @@ TEST_F(ExecutionKernelTest,
       stale.requested_runtime_scale_generation = RuntimeScaleGeneration(2U);
       const auto refused = owner.set_runtime_scale(stale);
       ASSERT_FALSE(refused.ok());
-      EXPECT_EQ(refused.error().details.at("reason"), "resolved_runtime_scale_binding_mismatch");
+      EXPECT_TRUE(HasReason(refused.error(), ErrorReason::resolved_runtime_scale_binding_mismatch));
       backend.release_hold();
       status = owner.runtime_scale_status(active.operation_id, active.control_binding_id);
       ASSERT_TRUE(status.ok());
@@ -17123,7 +17244,7 @@ class ColdPreparationExecution final : public ReplacementObservationExecution {
     auto handle = ReplacementObservationExecution::Dispatch(product, goal);
     auto wait = std::move(handle.wait_for_completion);
     handle.wait_for_completion = [this, wait = std::move(wait), goal](
-                                     std::int64_t timeout) {
+                                     const ExecutionWait& timeout) {
       {
         std::lock_guard lock(poll_mutex_);
         const ControllerGoalId key = goal;
@@ -17150,105 +17271,6 @@ class ColdPreparationExecution final : public ReplacementObservationExecution {
   std::condition_variable poll_changed_;
   std::vector<ControllerGoalId> polled_goals_;
 };
-
-ResolvedPreparedMotionExecutionRequestDTO kernel_spring_authority(
-    const std::string& name, std::optional<ProgramRunNumber> run_id = std::nullopt) {
-  auto request = make_test_request(name);
-  request.action_span = make_test_action_span();
-  if (run_id) {
-    request.binding.program_run_id = *run_id;
-    request.action_span->program_run_id = *run_id;
-  }
-  auto authority = prepared_motion_request(std::move(request));
-  auto& binding = authority.execution_request.binding;
-  binding.operation_id = named_operation(name);
-  binding.controller_goal_id = ControllerGoalId{binding.operation_id, 1U, 1U};
-  MotionInterruptStopProfileDTO profile;
-  profile.profile_id = "kernel.spring.return";
-  profile.stop_mode = MotionInterruptStopMode::kSpringBackHold;
-  profile.deceleration_time_s = 1.0;
-  profile.jerk_limits_enabled = false;
-  for (const auto& resource : authority.binding.value().resources)
-    profile.per_joint_max_deceleration.emplace(*resource.source_joint_name,
-                                               AngularAccelerationDTO{2.0});
-  auto plan = MakePreparedParticipantStopPlan(
-      authority.stop_readiness.value().resolved_stop_base_plan,
-      {binding.operation_id, authority.operation_revision, binding.participant_id,
-       binding.program_revision, binding.program_binding_id,
-       binding.program_run_id, profile, ParticipantStopProfilePurposeDTO::kOperator, std::nullopt,
-       authority.stop_node_category},
-      authority.binding.value().resources, authority.retained_default_stop_limits);
-  if (!plan.ok()) throw std::logic_error(plan.error().message);
-  authority.ordinary_stop_plan =
-      std::make_shared<const PreparedParticipantStopPlanDTO>(std::move(plan.value()));
-  return authority;
-}
-
-ResolvedParticipantStopStageDTO kernel_spring_stage(
-    const PreparedOperationParticipantDTO& product, const ControllerGoalId& goal,
-    const ResolvedPreparedMotionExecutionRequestDTO& authority,
-    StopEventId stop_event_id = StopEventId(1002U)) {
-  auto stage = ResolvedParticipantStopStageDTO{
-      stop_event_id,
-      product.operation_id,
-      product.operation_revision,
-      product.participant_id,
-      goal,
-      product.controllable_component_id,
-      product.command_target_id,
-      product.capability_id,
-      product.binding_identity.control_domain_id,
-      product.binding_identity.control_domain_revision,
-      product.binding_identity.controller.control_binding_id,
-      product.binding_identity.controller.control_binding_revision,
-      product.controller().active_control_configuration_id,
-      product.controller().active_control_configuration_generation,
-      product.controller().controller_topology_id,
-      product.controller().topology_revision,
-      product.controller().control_route_id,
-      std::nullopt,
-      std::nullopt,
-      product.controller().control_provider.runtime_epoch,
-      product.resources,
-      product.controller()
-          .ordinary_stop_plan.stage_commands.front()
-          .resolved_stage.containment_granularity,
-      product.controller().stop_evidence_policy_id,
-      product.controller().stop_evidence_policy_revision,
-      product.controller().ordinary_stop_plan,
-      0U,
-      ContentDigest(kTestDigestA)};
-  auto sealed = MakeResolvedParticipantStopStage(
-      std::move(stage), {stop_event_id, 0, 1'500'000'000},
-      authority.stop_readiness.value().resolved_stop_base_plan, authority.binding,
-      authority.retained_default_stop_limits, authority.stop_node_category, product.resources);
-  if (!sealed.ok()) throw std::logic_error(sealed.error().message);
-  return std::move(sealed.value());
-}
-
-ParticipantStopStageResultDTO kernel_spring_result(const ResolvedParticipantStopStageDTO& stage) {
-  ParticipantStopStageResultDTO result{stage,
-                                       StopStageAttemptDispositionDTO::kDispatched,
-                                       ParticipantStopStageOutcomeDTO::kSucceeded,
-                                       MotionControlledStopMode::kSpringBackHold,
-                                       std::nullopt,
-                                       1U,
-                                       stage.provider_runtime_epoch,
-                                       1U,
-                                       300'000'000,
-                                       {},
-                                       std::nullopt};
-  for (const auto& requirement :
-       stage.participant_stop_plan.stage_commands.front().resolved_stage.evidence_requirements) {
-    result.evidence_items.push_back(
-        {requirement.requirement.evidence_item_id, requirement.requirement.evidence_kind,
-         StopEvidenceItemStateDTO::kSatisfied, requirement.resolved_source,
-         requirement.resolved_source.runtime_target.provider_runtime_epoch, 1U, 0,
-         JsonValueDTO{true}, std::nullopt});
-  }
-  return result;
-}
-
 // The incumbent's settled outcome as the addressed owner hands it to the
 // cold spring preparation: the attempt started by the stage's own event,
 // stopped (not escalated) at that spring stage.
@@ -17268,8 +17290,7 @@ ParticipantStopStageResultDTO kernel_containment_for_event(ParticipantStopStageR
 TEST_F(ExecutionKernelTest,
        AddressedContainmentAcknowledgesSettledFailureWithoutMakingItRetryable) {
   execution.next_terminal_state = ExecutionState::kFailed;
-  execution.snapshot.error = ErrorDTO{kErrorExecutionAborted, "Controller aborted",
-                                     {{"reason", "aborted_path_tolerance"}}};
+  execution.snapshot.error = MakeError(kErrorExecutionAborted, ErrorReason::cartesian_path_tolerance_exceeded);
   execution.execution_generation = 1U;
   const auto owner_storage = std::make_unique<ExecutionKernel>(planner_owner, test_execution_kernel_ports(context_owner), execution_owner,
                         clock_owner, scheduler, cache_owner);
@@ -17280,7 +17301,7 @@ TEST_F(ExecutionKernelTest,
 
   const auto authority = kernel_spring_authority("ack.settled-failure");
   const auto started = prepare_and_dispatch(owner, authority);
-  ASSERT_TRUE(started.ok()) << started.error().message;
+  ASSERT_TRUE(started.ok()) << ErrorJson(started.error());
   ASSERT_TRUE(owner.wait_for_completion(2'000'000'000));
   const auto failed = owner.get_status();
   ASSERT_EQ(failed.state, ExecutionState::kExecuting);
@@ -17291,7 +17312,7 @@ TEST_F(ExecutionKernelTest,
   ASSERT_TRUE(original_fact.error.has_value());
 
   const auto observed = owner.ObservePreparedMotion(started.value());
-  ASSERT_TRUE(observed.ok()) << observed.error().message;
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
   ASSERT_TRUE(observed.value().last_dispatched_participant);
   const auto& binding = authority.execution_request.binding;
   const auto stage = kernel_spring_stage(
@@ -17308,7 +17329,7 @@ TEST_F(ExecutionKernelTest,
 
   const auto settled = owner.settle_addressed_participant_stop(
       {started.value(), reference, containment, OperationParticipantPayloadKind::kMotion, false});
-  ASSERT_TRUE(settled.ok()) << settled.error().message;
+  ASSERT_TRUE(settled.ok()) << ErrorJson(settled.error());
   EXPECT_EQ(settled.value().terminal_fact, std::optional(original_fact));
   const auto& assessment = settled.value().recovery_assessment;
   EXPECT_EQ(assessment.execution_id, started.value());
@@ -17326,7 +17347,7 @@ TEST_F(ExecutionKernelTest,
 
   const auto replay = owner.settle_addressed_participant_stop(
       {started.value(), reference, containment, OperationParticipantPayloadKind::kMotion, false});
-  ASSERT_TRUE(replay.ok()) << replay.error().message;
+  ASSERT_TRUE(replay.ok()) << ErrorJson(replay.error());
   EXPECT_EQ(replay.value().terminal_fact, std::optional(original_fact));
   EXPECT_EQ(replay.value().recovery_assessment.stop_event_id, reference.value());
   const StopEventId conflicting(reference.value() + 1U);
@@ -17334,7 +17355,7 @@ TEST_F(ExecutionKernelTest,
       {started.value(), conflicting, kernel_containment_for_event(containment, conflicting),
        OperationParticipantPayloadKind::kMotion, false});
   ASSERT_FALSE(conflict.ok());
-  EXPECT_EQ(conflict.error().details.at("reason"), "addressed_motion_stop_identity_conflict");
+  EXPECT_TRUE(HasReason(conflict.error(), ErrorReason::addressed_motion_stop_identity_conflict));
 
   const KernelRecoveryActionRequestDTO close{
       TestRequestKey("ack.settled-failure.close"), RecoveryAction::kCloseOperation, "operator",
@@ -17343,7 +17364,7 @@ TEST_F(ExecutionKernelTest,
   const auto resets = execution.reset_count;
   const auto stops = execution.stop_count;
   const auto retired = owner.apply_recovery_action(close);
-  ASSERT_TRUE(retired.accepted) << (retired.error ? retired.error->message : "closure refused");
+  ASSERT_TRUE(retired.accepted) << (retired.error ? ErrorJson(*retired.error) : std::string("closure refused"));
   EXPECT_EQ(owner.get_status().state, ExecutionState::kIdle);
   EXPECT_EQ(execution.execute_count, 1);
   EXPECT_EQ(execution.reset_count, resets);
@@ -17368,9 +17389,12 @@ class HeldCleanupExecution final : public ReplacementObservationExecution {
                            const ControllerGoalId& goal) override {
     auto handle = ReplacementObservationExecution::Dispatch(product, goal);
     auto wait = std::move(handle.wait_for_completion);
-    handle.wait_for_completion = [this, wait = std::move(wait)](std::int64_t timeout) {
+    handle.wait_for_completion = [this, wait = std::move(wait)](const ExecutionWait& timeout) {
       const bool done = wait(timeout);
       if (!done) return false;
+      // Reset requests worker retirement before joining it. Only that
+      // request (or the explicit test release) ends this cleanup window.
+      std::stop_callback retire(timeout.stop, [this] { Release(); });
       std::unique_lock lock(hold_mutex);
       ended = true;
       hold_changed.notify_all();
@@ -17391,6 +17415,14 @@ class HeldCleanupExecution final : public ReplacementObservationExecution {
 };
 
 TEST_F(ExecutionKernelTest, AddressedNominalStopWaitsForTerminalCleanupThenIsCloseEligible) {
+  CheckAddressedStopCleanup(false);
+}
+
+TEST_F(ExecutionKernelTest, ResetJoinsWaitingAddressedStopAndRetiresTheDecidedAssessment) {
+  CheckAddressedStopCleanup(true);
+}
+
+void ExecutionKernelTest::CheckAddressedStopCleanup(const bool reset_while_waiting) {
   auto backend_owner = std::make_shared<HeldCleanupExecution>();
   HeldCleanupExecution& backend = *backend_owner;
   backend.enable_execution_progress_publication();
@@ -17414,13 +17446,13 @@ TEST_F(ExecutionKernelTest, AddressedNominalStopWaitsForTerminalCleanupThenIsClo
   // dispatched source. Wait only for that transient publication boundary.
   const auto dispatch_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   auto observed = owner.ObservePreparedMotion(started.value());
-  while (!observed.ok() && observed.error().details.contains("reason") &&
-         observed.error().details.at("reason") == "prepared_motion_dispatch_outcome_unresolved" &&
+  while (!observed.ok() &&
+         HasReason(observed.error(), ErrorReason::prepared_motion_dispatch_outcome_unresolved) &&
          std::chrono::steady_clock::now() < dispatch_deadline) {
     std::this_thread::yield();
     observed = owner.ObservePreparedMotion(started.value());
   }
-  ASSERT_TRUE(observed.ok()) << observed.error().message;
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
   ASSERT_TRUE(observed.value().last_dispatched_participant);
   const auto& binding = authority.execution_request.binding;
   const auto stage = kernel_spring_stage(
@@ -17438,7 +17470,7 @@ TEST_F(ExecutionKernelTest, AddressedNominalStopWaitsForTerminalCleanupThenIsClo
   const auto settled = owner.settle_addressed_participant_stop(
       {started.value(), reference, containment, OperationParticipantPayloadKind::kMotion, false});
   // Settlement accepts the contained Stop while cleanup is pending.
-  ASSERT_TRUE(settled.ok()) << settled.error().message;
+  ASSERT_TRUE(settled.ok()) << ErrorJson(settled.error());
   const auto& held = settled.value().recovery_assessment;
   EXPECT_EQ(held.execution_state, ExecutionState::kStopped);
   EXPECT_EQ(held.status, RecoveryAssessmentStatus::kWaiting);
@@ -17450,6 +17482,23 @@ TEST_F(ExecutionKernelTest, AddressedNominalStopWaitsForTerminalCleanupThenIsClo
   EXPECT_TRUE(held.stop_phase.empty());
   EXPECT_FALSE(held.eligible_close);
   EXPECT_FALSE(held.retry_admissible);
+  if (reset_while_waiting) {
+    const auto reset = owner.reset_after_certified_containment(started.value());
+    ASSERT_TRUE(reset.accepted) << ErrorJson(*reset.error);
+    ASSERT_NE(reset.retirement_recovery, nullptr);
+    const auto& retired = *reset.retirement_recovery;
+    EXPECT_EQ(retired.execution_id, started.value());
+    EXPECT_EQ(retired.stop_event_id, reference.value());
+    EXPECT_EQ(retired.execution_state, ExecutionState::kStopped);
+    EXPECT_EQ(retired.status, RecoveryAssessmentStatus::kRetryReady);
+    EXPECT_EQ(retired.reason_code, reason_codes::kRecoveryStopCertified);
+    EXPECT_GT(retired.assessment_revision, held.assessment_revision);
+    EXPECT_FALSE(retired.stronger_authority_active);
+    EXPECT_TRUE(retired.retry_admissible);
+    EXPECT_TRUE(retired.eligible_close);
+    EXPECT_EQ(owner.get_status().state, ExecutionState::kIdle);
+    return;
+  }
   backend.Release();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   auto current = owner.get_recovery_assessment();
@@ -17543,7 +17592,7 @@ TEST_F(ExecutionKernelTest, SpringColdProductWaitsBeyondPreparationBudgetWithout
   while (std::chrono::steady_clock::now() < cold_deadline) {
     const auto snapshot = owner.ObservePreparedMotion(preparing.value());
     ASSERT_TRUE(snapshot.ok());
-    ASSERT_FALSE(snapshot.value().error) << snapshot.value().error->message;
+    ASSERT_FALSE(snapshot.value().error) << ErrorJson(*snapshot.value().error);
     if (snapshot.value().state == ResolvedPreparedMotionExecutionStateDTO::kColdPrepared &&
         cold_completed.load()) {
       cold_product = snapshot.value().participant;
@@ -17579,11 +17628,11 @@ TEST_F(ExecutionKernelTest, SpringColdProductWaitsBeyondPreparationBudgetWithout
   const auto reference = stage.stop_event_id;
   const auto settled = owner.settle_addressed_participant_stop(
       {started.value(), reference, containment, OperationParticipantPayloadKind::kMotion, false});
-  ASSERT_TRUE(settled.ok()) << settled.error().message;
+  ASSERT_TRUE(settled.ok()) << ErrorJson(settled.error());
   const auto first_settlement = settled.value();
   const auto replay = owner.settle_addressed_participant_stop(
       {started.value(), reference, containment, OperationParticipantPayloadKind::kMotion, false});
-  ASSERT_TRUE(replay.ok()) << replay.error().message;
+  ASSERT_TRUE(replay.ok()) << ErrorJson(replay.error());
   EXPECT_EQ(replay.value().stop_event_id, first_settlement.stop_event_id);
   const StopEventId conflicting_reference(reference.value() + 1U);
   const auto conflict = owner.settle_addressed_participant_stop(
@@ -17591,12 +17640,12 @@ TEST_F(ExecutionKernelTest, SpringColdProductWaitsBeyondPreparationBudgetWithout
        kernel_containment_for_event(containment, conflicting_reference),
        OperationParticipantPayloadKind::kMotion, false});
   ASSERT_FALSE(conflict.ok());
-  EXPECT_EQ(conflict.error().details.at("reason"), "addressed_motion_stop_identity_conflict");
+  EXPECT_TRUE(HasReason(conflict.error(), ErrorReason::addressed_motion_stop_identity_conflict));
   auto wrong_event = incumbent;
   wrong_event.stop_event_id = conflicting_reference;
   EXPECT_FALSE(owner.PrepareColdMotionAfterStop(preparing.value(), wrong_event).ok());
   const auto activated = owner.PrepareColdMotionAfterStop(preparing.value(), incumbent);
-  ASSERT_TRUE(activated.ok()) << activated.error().message;
+  ASSERT_TRUE(activated.ok()) << ErrorJson(activated.error());
   ASSERT_TRUE(activated.value());
   // Activation starts the ordinary worker; ColdPrepared remains observable
   // until its backend Prepare finishes. The ordinary-only helper above stops
@@ -17605,8 +17654,8 @@ TEST_F(ExecutionKernelTest, SpringColdProductWaitsBeyondPreparationBudgetWithout
   const auto prepared_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (std::chrono::steady_clock::now() < prepared_deadline) {
     const auto snapshot = owner.ObservePreparedMotion(preparing.value());
-    ASSERT_TRUE(snapshot.ok()) << snapshot.error().message;
-    ASSERT_FALSE(snapshot.value().error) << snapshot.value().error->message;
+    ASSERT_TRUE(snapshot.ok()) << ErrorJson(snapshot.error());
+    ASSERT_FALSE(snapshot.value().error) << ErrorJson(*snapshot.value().error);
     if (snapshot.value().state == ResolvedPreparedMotionExecutionStateDTO::kPrepared) {
       ASSERT_TRUE(snapshot.value().backend_prepare_result);
       ordinary_product = snapshot.value().participant;
@@ -17620,12 +17669,12 @@ TEST_F(ExecutionKernelTest, SpringColdProductWaitsBeyondPreparationBudgetWithout
   ASSERT_EQ(ordinary_product->prepared_contract_digest, cold_product->prepared_contract_digest);
   const auto released = owner.DispatchPreparedMotion(
       preparing.value(), ordinary_product->prepared_contract_digest);
-  ASSERT_TRUE(released.ok()) << released.error().message;
+  ASSERT_TRUE(released.ok()) << ErrorJson(released.error());
   ASSERT_TRUE(backend.wait_until_execute_count(2));
   ASSERT_TRUE(wait_for_state(owner, ExecutionState::kExecuting));
   EXPECT_EQ(collision_runtime_engine->runtime_query_prepare_count.load(), 2);
   const auto tick = owner.collision_check_tick();
-  ASSERT_TRUE(tick.ok()) << tick.error().message;
+  ASSERT_TRUE(tick.ok()) << ErrorJson(tick.error());
   EXPECT_EQ(owner.get_metrics().runtime_collision_ticks_completed, 1U);
   EXPECT_EQ(owner.get_metrics().runtime_collision_ticks_faulted, 0U);
   EXPECT_FALSE(owner.get_status().fact);
@@ -17655,7 +17704,7 @@ TEST_F(ExecutionKernelTest, SpringColdProductWaitsBeyondPreparationBudgetWithout
                  : authority.execution_request.binding.program_run_id);
     backend.publish_observed_state(clock.now(), {0.0, 0.0}, {0.0, 0.0});
     const auto next_started = prepare_and_dispatch(owner, next_authority);
-    ASSERT_TRUE(next_started.ok()) << next_started.error().message;
+    ASSERT_TRUE(next_started.ok()) << ErrorJson(next_started.error());
     ASSERT_TRUE(backend.wait_until_execute_count(next_run ? 4 : 3));
     ASSERT_TRUE(wait_for_state(owner, ExecutionState::kExecuting));
     // The worker records the dispatched product before its first completion
@@ -17664,7 +17713,7 @@ TEST_F(ExecutionKernelTest, SpringColdProductWaitsBeyondPreparationBudgetWithout
     ASSERT_TRUE(backend.wait_until_goal_polled(
         {next_binding.controller_goal_id}));
     const auto next_observed = owner.ObservePreparedMotion(next_started.value());
-    ASSERT_TRUE(next_observed.ok()) << next_observed.error().message;
+    ASSERT_TRUE(next_observed.ok()) << ErrorJson(next_observed.error());
     ASSERT_TRUE(next_observed.value().last_dispatched_participant);
     const auto next_stage = kernel_spring_stage(
         *next_observed.value().last_dispatched_participant,
@@ -17680,7 +17729,7 @@ TEST_F(ExecutionKernelTest, SpringColdProductWaitsBeyondPreparationBudgetWithout
     const auto next_settled = owner.settle_addressed_participant_stop(
         {next_started.value(), next_reference, next_containment,
          OperationParticipantPayloadKind::kMotion, false});
-    ASSERT_TRUE(next_settled.ok()) << next_settled.error().message;
+    ASSERT_TRUE(next_settled.ok()) << ErrorJson(next_settled.error());
     EXPECT_EQ(next_settled.value().execution_id, next_started.value());
     EXPECT_EQ(next_settled.value().stop_event_id, next_reference);
     EXPECT_NE(next_started.value(), first_settlement.execution_id);
@@ -17690,7 +17739,7 @@ TEST_F(ExecutionKernelTest, SpringColdProductWaitsBeyondPreparationBudgetWithout
     const auto old_replay = owner.settle_addressed_participant_stop(
         {started.value(), reference, containment, OperationParticipantPayloadKind::kMotion, false});
     ASSERT_FALSE(old_replay.ok());
-    EXPECT_EQ(old_replay.error().details.at("reason"), "addressed_motion_stop_execution_mismatch");
+    EXPECT_TRUE(HasReason(old_replay.error(), ErrorReason::addressed_motion_stop_execution_mismatch));
     EXPECT_EQ(first_settlement.execution_id, started.value());
     EXPECT_EQ(first_settlement.stop_event_id, reference);
     EXPECT_EQ(first_settlement.operation_id, stage.operation_id);
@@ -17712,7 +17761,7 @@ TEST_F(ExecutionKernelTest, SpringFallbackCommitRequiresSettledAttemptOfItsEvent
                                 {collision_engine});
   const auto authority = kernel_spring_authority("spring.event.incumbent");
   const auto started = prepare_and_dispatch(owner, authority);
-  ASSERT_TRUE(started.ok()) << started.error().message;
+  ASSERT_TRUE(started.ok()) << ErrorJson(started.error());
   ASSERT_TRUE(backend.wait_until_execute_called());
   {
     std::unique_lock lock(backend.observations_mutex);
@@ -17720,9 +17769,9 @@ TEST_F(ExecutionKernelTest, SpringFallbackCommitRequiresSettledAttemptOfItsEvent
                                                       [&]() { return backend.polls > 0; }));
   }
   const auto source = owner.CaptureMotionReplacementSource(started.value());
-  ASSERT_TRUE(source.ok()) << source.error().message;
+  ASSERT_TRUE(source.ok()) << ErrorJson(source.error());
   const auto observed = owner.ObservePreparedMotion(started.value());
-  ASSERT_TRUE(observed.ok()) << observed.error().message;
+  ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
   ASSERT_TRUE(observed.value().last_dispatched_participant);
   const auto stage = kernel_spring_stage(*observed.value().last_dispatched_participant,
                                          source.value().goal, authority, StopEventId(1020U));
@@ -17756,13 +17805,13 @@ TEST_F(ExecutionKernelTest, SpringFallbackCommitRequiresSettledAttemptOfItsEvent
     ~RemoveColdSubscription() { owner.unsubscribe_events(handle); }
   } remove_completion{owner, completion};
   const auto preparing = owner.PrepareMotion(std::move(candidate));
-  ASSERT_TRUE(preparing.ok()) << preparing.error().message;
+  ASSERT_TRUE(preparing.ok()) << ErrorJson(preparing.error());
   bool cold_ready = false;
   const auto cold_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (!cold_ready && std::chrono::steady_clock::now() < cold_deadline) {
     const auto snapshot = owner.ObservePreparedMotion(preparing.value());
     ASSERT_TRUE(snapshot.ok());
-    ASSERT_FALSE(snapshot.value().error) << snapshot.value().error->message;
+    ASSERT_FALSE(snapshot.value().error) << ErrorJson(*snapshot.value().error);
     cold_ready = snapshot.value().state == ResolvedPreparedMotionExecutionStateDTO::kColdPrepared &&
                  cold_completed.load();
     if (!cold_ready) std::this_thread::yield();
@@ -17783,8 +17832,8 @@ TEST_F(ExecutionKernelTest, SpringFallbackCommitRequiresSettledAttemptOfItsEvent
 
   const auto refuses = [&](const ParticipantStopOutcomeDTO& outcome) {
     const auto refused = owner.PrepareColdMotionAfterStop(preparing.value(), outcome);
-    return !refused.ok() && refused.error().details.contains("reason") &&
-           refused.error().details.at("reason") == "spring_return_stop_not_settled";
+    return !refused.ok() &&
+           HasReason(refused.error(), ErrorReason::spring_return_stop_not_settled);
   };
   auto other_event = matching;
   other_event.stop_event_id = StopEventId(stage.stop_event_id.value() + 1U);
@@ -17808,10 +17857,10 @@ TEST_F(ExecutionKernelTest, SpringFallbackCommitRequiresSettledAttemptOfItsEvent
   EXPECT_EQ(backend.execute_count, 1);
 
   const auto activated = owner.PrepareColdMotionAfterStop(preparing.value(), matching);
-  ASSERT_TRUE(activated.ok()) << activated.error().message;
+  ASSERT_TRUE(activated.ok()) << ErrorJson(activated.error());
   EXPECT_TRUE(activated.value());
   const auto repeated = owner.PrepareColdMotionAfterStop(preparing.value(), matching);
-  ASSERT_TRUE(repeated.ok()) << repeated.error().message;
+  ASSERT_TRUE(repeated.ok()) << ErrorJson(repeated.error());
   EXPECT_TRUE(repeated.value());
   EXPECT_EQ(owner.get_status().execution_id, preparing.value());
 
@@ -17820,7 +17869,7 @@ TEST_F(ExecutionKernelTest, SpringFallbackCommitRequiresSettledAttemptOfItsEvent
   const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   while (!ready && std::chrono::steady_clock::now() < ready_deadline) {
     const auto snapshot = owner.ObservePreparedMotion(preparing.value());
-    ASSERT_TRUE(snapshot.ok()) << snapshot.error().message;
+    ASSERT_TRUE(snapshot.ok()) << ErrorJson(snapshot.error());
     ready = snapshot.value().state == ResolvedPreparedMotionExecutionStateDTO::kPrepared;
     if (!ready) std::this_thread::yield();
   }
@@ -17848,8 +17897,7 @@ class StrictSentSpringExecution final : public ReplacementObservationExecution {
       if (id <= highest_preparation_id_)
         return MakePrepareParticipantResult(
                    product, PrepareParticipantResultStateDTO::kRejected,
-                   ErrorDTO{
-                       kErrorExecutionRejected, "Preparation identity was already retired", {}})
+                   MakeError(kErrorExecutionRejected))
             .value();
       highest_preparation_id_ = id;
     }
@@ -17900,7 +17948,7 @@ class StrictSentSpringExecution final : public ReplacementObservationExecution {
         (!effects_contained.load() || !permit_sent_retirement.load())) {
       ++sent_retirement_refusals;
       return Result<void>::Err(
-          ErrorDTO{kErrorExecutionRejected, "The sent physical membership is not retired", {}});
+          MakeError(kErrorExecutionRejected));
     }
     return ControlledExecution::RetirePreparedExecution(id);
   }
@@ -18026,7 +18074,7 @@ TEST_F(ExecutionKernelTest, SentSpringColdResultSharesOwnerUntilExactRetirementA
         std::make_shared<const SpringBackReturnPointDTO>(point), sent.value()};
     const int before_cold = planner.plan_count;
     const auto attached = owner.PrepareMotion(future);
-    ASSERT_TRUE(attached.ok()) << attached.error().message;
+    ASSERT_TRUE(attached.ok()) << ErrorJson(attached.error());
     EXPECT_EQ(attached.value(), sent.value());
     ResolvedPreparedMotionSpringColdResultDTO cold{};
     bool cold_observed = false;
@@ -18037,7 +18085,7 @@ TEST_F(ExecutionKernelTest, SentSpringColdResultSharesOwnerUntilExactRetirementA
       ASSERT_TRUE(snapshot.value().spring_cold_result);
       cold = *snapshot.value().spring_cold_result;
       cold_observed = true;
-      ASSERT_FALSE(cold.error) << cold.error->message;
+      ASSERT_FALSE(cold.error) << ErrorJson(*cold.error);
       EXPECT_EQ(snapshot.value().backend_prepare_result, old.value().backend_prepare_result);
       EXPECT_EQ(snapshot.value().last_dispatched_participant,
                 old.value().last_dispatched_participant);
@@ -18103,7 +18151,7 @@ TEST_F(ExecutionKernelTest, SentSpringColdResultSharesOwnerUntilExactRetirementA
     ASSERT_TRUE(owner.ObservePreparedMotion(sent.value()).ok());
     backend.permit_sent_retirement.store(true);
     const auto retired = owner.RetireCancelledPreparedMotion(sent.value());
-    ASSERT_TRUE(retired.ok()) << retired.error().message;
+    ASSERT_TRUE(retired.ok()) << ErrorJson(retired.error());
     ASSERT_TRUE(retired.value());
     EXPECT_FALSE(owner.ObservePreparedMotion(sent.value()).ok());
     if (abandon) {
@@ -18126,14 +18174,14 @@ TEST_F(ExecutionKernelTest, SentSpringColdResultSharesOwnerUntilExactRetirementA
       const auto activated =
           owner.PrepareColdMotionAfterStop(cold.reserved_execution_id,
                                            kernel_spring_outcome(stage));
-      ASSERT_TRUE(activated.ok()) << activated.error().message;
+      ASSERT_TRUE(activated.ok()) << ErrorJson(activated.error());
       ASSERT_TRUE(activated.value());
       std::shared_ptr<const PreparedOperationParticipantDTO> ready;
       const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
       while (std::chrono::steady_clock::now() < ready_deadline) {
         const auto snapshot = owner.ObservePreparedMotion(cold.reserved_execution_id);
         ASSERT_TRUE(snapshot.ok());
-        ASSERT_FALSE(snapshot.value().error) << snapshot.value().error->message;
+        ASSERT_FALSE(snapshot.value().error) << ErrorJson(*snapshot.value().error);
         if (snapshot.value().state == ResolvedPreparedMotionExecutionStateDTO::kPrepared) {
           ready = snapshot.value().participant;
           break;
@@ -18168,6 +18216,149 @@ TEST_F(ExecutionKernelTest, SentSpringColdResultSharesOwnerUntilExactRetirementA
     }
     EXPECT_EQ(planner.plan_count, before_cold + 1);  // sealed computation reused, never replanned
     planner.on_plan = {};
+    context.on_validate = {};
+  }
+}
+
+TEST_F(ExecutionKernelTest, StopAndMovingReplacementCancelAnActiveSuccessorPreparation) {
+  for (const bool spring_return : {false, true}) {
+    SCOPED_TRACE(spring_return);
+    struct Planner : MockPlanner {
+      SlowMockPlanner speculative;
+      std::atomic<int> calls{0};
+      std::atomic<bool> speculation_returned{false};
+
+      PlanResultDTO plan(const PlanRequestDTO& request, std::stop_token stop) override {
+        const auto call = ++calls;
+        if (call == 2) {
+          auto result = speculative.plan(request, stop);
+          speculation_returned.store(true);
+          return result;
+        }
+        if (call > 2) {
+          EXPECT_TRUE(speculation_returned.load());
+        }
+        return MockPlanner::plan(request, stop);
+      }
+    };
+    auto planner_for_stop = std::make_shared<Planner>();
+    planner_for_stop->next_result.trajectory = make_test_trajectory();
+    for (auto& waypoint : planner_for_stop->next_result.trajectory->waypoints) {
+      waypoint.velocities_rad_s.assign(2U, 0.0);
+      waypoint.accelerations_rad_s2.assign(2U, 0.0);
+    }
+    context.next_validation = ValidationResultDTO{true, std::nullopt};
+    auto backend = std::make_shared<StrictSentSpringExecution>();
+    backend->source_clock = &clock;
+    backend->enable_execution_progress_publication();
+    ExecutionKernel owner(planner_for_stop, test_execution_kernel_ports(context_owner),
+                          backend, clock_owner, scheduler, cache_owner);
+    configure_runtime_collision_monitoring(owner, collision_world_publisher_owner,
+                                           collision_engine, collision_runtime_engine);
+    auto incumbent = kernel_spring_authority(spring_return ? "speculation.spring.incumbent"
+                                                           : "speculation.moving.incumbent");
+    incumbent.execution_request.cache_mode = CacheMode::kDisable;
+    const auto started = prepare_and_dispatch(owner, incumbent);
+    ASSERT_TRUE(started.ok()) << ErrorJson(started.error());
+    ASSERT_TRUE(backend->wait_until_execute_called());
+    {
+      std::unique_lock lock(backend->observations_mutex);
+      ASSERT_TRUE(backend->observations_changed.wait_for(
+          lock, std::chrono::seconds(2), [&] { return backend->polls > 0; }));
+    }
+    const auto source = owner.CaptureMotionReplacementSource(started.value());
+    ASSERT_TRUE(source.ok()) << ErrorJson(source.error());
+
+    auto successor = kernel_spring_authority("speculation.successor");
+    successor.execution_request.cache_mode = CacheMode::kDisable;
+    auto& goal = std::get<ResolvedJointGoalDTO>(successor.execution_request.motion);
+    goal.positions_rad = {0.5, 0.5};
+    auto speculative = std::async(std::launch::async, [&] {
+      return owner.PrepareSpeculativeMotion(73U, successor.execution_request,
+                                            started.value(), std::nullopt);
+    });
+    ASSERT_TRUE(planner_for_stop->speculative.wait_until_in_plan());
+    EXPECT_EQ(backend->preparations.load(), 1);
+    EXPECT_EQ(backend->execute_count, 1);
+
+    auto candidate = kernel_spring_authority(spring_return ? "speculation.spring"
+                                                           : "speculation.moving");
+    candidate.execution_request.cache_mode = CacheMode::kDisable;
+    auto expected = ResolvedPreparedMotionExecutionStateDTO::kPrepared;
+    if (spring_return) {
+      const auto observed = owner.ObservePreparedMotion(started.value());
+      ASSERT_TRUE(observed.ok());
+      ASSERT_TRUE(observed.value().last_dispatched_participant);
+      const auto stage = kernel_spring_stage(*observed.value().last_dispatched_participant,
+                                             source.value().goal, incumbent);
+      SpringBackReturnPointDTO point;
+      point.source_goal = source.value().goal;
+      point.binding_epoch = source.value().binding_epoch;
+      point.trip = source.value().controller_sample;
+      point.initial.joint_names = {"j1", "j2"};
+      point.initial.path_time_rate = 1.0;
+      point.initial.spring_back_return_point = {0.0, {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}};
+      point.canonical_return_path_time_s = 0.0;
+      EXPECT_EQ(fence_addressed_stop(owner, started.value()).disposition,
+                AddressedParticipantStopFenceDisposition::kDispatchCommitted);
+      // The addressed Stop itself, before any successor planning, cancelled
+      // the speculative worker.
+      ASSERT_EQ(speculative.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+      EXPECT_FALSE(speculative.get().ok());
+      EXPECT_EQ(planner_for_stop->speculative.cancel_count, 1);
+      EXPECT_EQ(planner_for_stop->calls.load(), 2);
+
+      auto& replacement = candidate.replacement.emplace();
+      replacement.preparation_budget_ns = 250'000'000;
+      replacement.spring_return = ResolvedPreparedMotionSpringReturnContextDTO{
+          std::make_shared<const ResolvedParticipantStopStageDTO>(stage),
+          std::make_shared<const SpringBackReturnPointDTO>(point)};
+      expected = ResolvedPreparedMotionExecutionStateDTO::kColdPrepared;
+    } else {
+      candidate.replacement = ResolvedPreparedMotionReplacementContextDTO{source.value(), 250'000'000};
+      planner_for_stop->on_plan = [&](int) {
+        ASSERT_TRUE(planner_for_stop->last_request.moving_replacement);
+        auto curve = planner_for_stop->last_request.moving_replacement->source_prefix_trajectory;
+        curve.waypoints.push_back({
+            curve.waypoints.back().time_from_start_s + 1.0, {1.0, 1.0}, {0.0, 0.0}, {0.0, 0.0}});
+        curve.runtime_scale_bounds = TrajectoryRuntimeScaleBoundsDTO{1.0, 1.0, 1.0};
+        planner_for_stop->next_result.trajectory = std::move(curve);
+      };
+      context.on_validate = [&] {
+        if (!context.last_validation_options.retained_prefix) {
+          context.next_validation = ValidationResultDTO{true, std::nullopt};
+          return;
+        }
+        const auto seam = context.last_validation_options.retained_prefix->end_time_s;
+        const auto end = planner_for_stop->next_result.trajectory->waypoints.back().time_from_start_s;
+        const auto metrics = [](double duration) {
+          return TrajectoryValidationMetricsDTO{duration, {0.0, 0.0}, {0.0, 0.0}, 0.0};
+        };
+        context.next_validation = ValidationResultDTO{true, {}, metrics(end)};
+        context.next_validation.moving_replacement =
+            MovingReplacementValidationEvidenceDTO{metrics(seam), metrics(end - seam)};
+      };
+    }
+
+    const auto candidate_id = owner.PrepareMotion(std::move(candidate));
+    ASSERT_TRUE(candidate_id.ok()) << ErrorJson(candidate_id.error());
+    if (!spring_return) {
+      EXPECT_FALSE(speculative.get().ok());
+      EXPECT_EQ(planner_for_stop->speculative.cancel_count, 1);
+    }
+    bool ready = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!ready && std::chrono::steady_clock::now() < deadline) {
+      const auto snapshot = owner.ObservePreparedMotion(candidate_id.value());
+      ASSERT_TRUE(snapshot.ok()) << ErrorJson(snapshot.error());
+      ASSERT_FALSE(snapshot.value().error) << ErrorJson(*snapshot.value().error);
+      ready = snapshot.value().state == expected;
+      if (!ready) std::this_thread::yield();
+    }
+    EXPECT_TRUE(ready);
+    EXPECT_EQ(planner_for_stop->calls.load(), 3);
+    EXPECT_EQ(backend->execute_count, 1);
+    EXPECT_TRUE(owner.CancelPreparedMotion(candidate_id.value()).ok());
     context.on_validate = {};
   }
 }

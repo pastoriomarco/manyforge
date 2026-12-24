@@ -8,6 +8,7 @@ import {
   activationMayClear,
   activationOffered,
   activationStep,
+  clearsByItself,
   inactiveComponentIds,
   recoveryTargets,
   stepProgress,
@@ -225,7 +226,7 @@ export function useActivateExecute(
       void latest.current.execute();
       return;
     }
-    const blocking = others.filter((reason) => !activationMayClear(reason));
+    const blocking = others.filter((reason) => !activationMayClear(reason) && !clearsByItself(reason));
     if (blocking.length > 0) {
       fail(token.current, blocking.map((reason) => ({ componentId: null, text: blockedReasonText(reason) })));
     }

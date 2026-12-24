@@ -27,7 +27,7 @@ def test_explicit_jerk_settings_resolve_without_changing_the_authored_profile():
         == 1
     )
     profile.jerk_limits_enabled = None
-    with pytest.raises(ValueError, match="explicit"):
+    with pytest.raises(ValueError, match="motion_controlled_stop_jerk_activation_required"):
         core.resolve_motion_interrupt_stop_jerk_limits(profile)
 
 
@@ -39,7 +39,7 @@ def test_omitted_jerk_choice_cannot_silently_waive_a_limit() -> None:
         per_joint_max_deceleration={"joint": core.AngularAccelerationDTO(4.0)},
     )
     assert profile.jerk_limits_enabled is None
-    with pytest.raises(ValueError, match="explicit"):
+    with pytest.raises(ValueError, match="motion_controlled_stop_jerk_activation_required"):
         core.resolve_motion_interrupt_stop_jerk_limits(profile)
     profile.jerk_limits_enabled = False
     assert not core.resolve_motion_interrupt_stop_jerk_limits(
@@ -117,17 +117,16 @@ def test_profile_and_closed_structured_value_fail_closed() -> None:
         fallback_stop_modes=[core.MotionInterruptStopMode.kSpringBackHold],
     )
     # Fallbacks are an ordered subsequence below the primary (Lean Stop).
-    assert "strict ordered subsequence below the primary" in core.motion_interrupt_stop_profile_field_error(
-        invalid_substitution
-    )
+    # The field at fault, typed (OD-518): the catalog renders the text.
+    assert core.motion_interrupt_stop_profile_field_error(invalid_substitution) == "fallback_stop_modes"
 
     empty_settle = core.MotionInterruptStopProfileDTO(
         profile_id="hard.profile",
         stop_mode=core.MotionInterruptStopMode.kHardDeceleration,
         per_joint_settle_velocity_threshold={},
     )
-    assert "omitted or non-empty" in (
-        core.motion_interrupt_stop_profile_field_error(empty_settle)
+    assert core.motion_interrupt_stop_profile_field_error(empty_settle) == (
+        "per_joint_settle_velocity_threshold"
     )
 
     assert core.interrupt_structured_value_error({}) is None

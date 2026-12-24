@@ -11,9 +11,9 @@
 
 #include <chrono>
 #include <memory>
-#include <stdexcept>
 #include <thread>
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/component_adapter_registry.hpp>
 #include <manyforge_roboplan/io_bank_component.hpp>
 
@@ -29,25 +29,26 @@ constexpr std::chrono::milliseconds kIoBankPollInterval{20};
 
 ComponentAdapters make_io_bank(const ComponentAdapterContext &context) {
   using namespace manyforge::roboplan_backend;
-  if (!context.node || !context.clock)
-    throw std::invalid_argument("an I/O bank needs the host's node and clock");
+  if (!context.node || !context.clock || !context.scheduler)
+    throw manyforge::core::ProblemError("io_bank.node", manyforge::core::ProblemKind::missing);
   if (context.owner || !context.role.empty())
-    throw std::invalid_argument("an I/O bank is an owner-less component");
+    throw manyforge::core::ProblemError("io_bank.owner", manyforge::core::ProblemKind::not_allowed);
   const auto &id = context.component_id.value();
   auto config = io_bank_config_from_row(id, context.lane_row);
   config.action_timeout = context.lifecycle_command_timeout;
   config.pause = [] { std::this_thread::sleep_for(kIoBankPollInterval); };
+  config.scheduler = context.scheduler;
+  config.updates = context.io_updates;
+  config.anomaly_records = context.io_anomalies;
+  config.anomaly_changed = context.io_anomaly_changed;
   auto component = std::make_shared<IoBankComponent>(std::move(config), *context.clock);
-  // The state callback: the component's bounded update under its mutex,
-  // then the host's I/O sink after it is released.
+  // The state callback hands the sample to the component's device tick,
+  // which applies it and gives its updates to the host's I/O sink; the
+  // device tick sends the commands (OD-498 (h)).
   auto link = std::make_shared<RosIoBankLink>(
       context.node, id, context.clock,
-      [weak = std::weak_ptr(component), sink = context.io_updates,
-       id](const IoBankStateSample &sample) {
-        const auto held = weak.lock();
-        if (!held) return;
-        const auto updates = held->OnState(sample);
-        if (sink && !updates.empty()) sink(id, updates, sample.received_at_ns);
+      [weak = std::weak_ptr(component)](const IoBankStateSample &sample) {
+        if (const auto held = weak.lock()) held->OnState(sample);
       },
       context.ros_entity_owner);
   component->Attach(link);
@@ -56,7 +57,8 @@ ComponentAdapters make_io_bank(const ComponentAdapterContext &context) {
 }
 
 constexpr manyforge::roboplan_backend::ComponentAdapterFamily kFamily{
-    manyforge::roboplan_backend::kIoBankAdapterFamily, &make_io_bank, nullptr, nullptr};
+    manyforge::roboplan_backend::kIoBankAdapterFamily, &make_io_bank, nullptr, nullptr, nullptr,
+    &manyforge::roboplan_backend::io_bank_send_period_ns};
 
 } // namespace
 

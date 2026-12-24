@@ -1,11 +1,15 @@
-// The owner link of the gateway core: the pinned run root and the one
-// request/reply exchange (canonical JSON over same-user Unix SEQPACKET, one
-// request per connection). The behaviour is the one of the Python clients it
-// replaces (`private_transport.PinnedRunRoot`, `execution._exchange_on`,
-// `execution._decode_execution_response`, `manager._exchange`,
+// The owner link of the gateway core: the pinned run root, the execution
+// host's frame codec (ExecutionCommand / ExecutionReply through the schema's
+// generated reader and writer, OD-470 (b), (s), (br)) and the one
+// request/reply exchange over same-user Unix SEQPACKET, one request per
+// connection (the host: one typed packet each way; the Manager: canonical
+// JSON in marked packets). The transport behaviour is the one of the Python
+// clients it replaced (`private_transport.PinnedRunRoot`,
+// `execution._exchange_on`, `manager._exchange`,
 // `manager_scene_runtime._exchange` for the peer check).
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -13,29 +17,59 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
 #include "manyforge_headless/gateway_core.hpp"
 
+#include <manyforge_core/types/typed_error.hpp>
+
+#include <manyforge_link_schema/execution_command_generated.h>
+#include <manyforge_link_schema/execution_reply_generated.h>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_private_stream/packet_framing.hpp>
+
+#include <flatbuffers/flatbuffers.h>
 
 namespace manyforge::headless::gateway {
 
 namespace ci = manyforge::content_identity;
 
-GatewayError::GatewayError(std::string code, std::string message,
-                           CanonicalValue::Object details,
-                           std::string producer)
-    : std::runtime_error(std::move(message)),
-      code_(std::move(code)),
-      details_(std::move(details)),
-      producer_(std::move(producer)) {}
+namespace {
+
+link::LinkErrorT Produced(link::LinkErrorT error) {
+  if (error.producer.empty()) error.producer = "headless_api";
+  return error;
+}
+
+}  // namespace
+
+GatewayError::GatewayError(link::LinkErrorT error)
+    : GatewayError(std::make_shared<const link::LinkErrorT>(Produced(std::move(error)))) {}
+
+GatewayError::GatewayError(const std::string_view code)
+    : GatewayError(core::MakeError(code)) {}
+
+GatewayError::GatewayError(const std::string_view code, const link::ErrorReason reason)
+    : GatewayError(core::MakeError(code, reason)) {}
+
+GatewayError::GatewayError(std::shared_ptr<const link::LinkErrorT> error)
+    : std::runtime_error(core::ErrorJson(*error)), error_(std::move(error)) {}
+
+const std::string &GatewayError::code() const noexcept { return error_->code; }
+
+const std::string &GatewayError::producer() const noexcept {
+  return error_->producer;
+}
 
 namespace {
 
@@ -57,9 +91,20 @@ class UniqueFd {
   int fd_;
 };
 
-std::string ErrnoText(std::string_view operation, int error) {
-  return std::string(operation) + ": [Errno " + std::to_string(error) + "] " +
-         std::strerror(error);
+/// The operating system's own text for a failed operation (`strerror`) as
+/// external text, the reason naming the operation (C19).
+[[nodiscard]] GatewayError OsFailure(const std::string &code,
+                                     const link::ErrorReason reason,
+                                     const int error) {
+  auto failure = core::MakeError(code, reason);
+  core::SetExternalText(failure, std::strerror(error));
+  return GatewayError(std::move(failure));
+}
+
+/// A refused local condition: the code, and the reason naming it.
+[[nodiscard]] GatewayError Refused(const std::string &code,
+                                   const link::ErrorReason reason) {
+  return GatewayError(core::MakeError(code, reason));
 }
 
 bool SafeDirectory(const struct stat &metadata) {
@@ -94,24 +139,20 @@ OpenedRoot OpenRoot(const std::string &path, const std::string &code,
                     const std::pair<std::uint64_t, std::uint64_t> *expected) {
   struct stat before {};
   if (::lstat(path.c_str(), &before) != 0)
-    throw GatewayError(code, "private run root is unavailable: " +
-                                 ErrnoText("lstat", errno));
+    throw OsFailure(code, link::ErrorReason::lstat, errno);
   std::unique_ptr<char, decltype(&std::free)> canonical(
       ::realpath(path.c_str(), nullptr), &std::free);
   if (!canonical)
-    throw GatewayError(code, "private run root is unavailable: " +
-                                 ErrnoText("realpath", errno));
+    throw OsFailure(code, link::ErrorReason::realpath, errno);
   OpenedRoot opened{UniqueFd(::open(
       path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW))};
   if (opened.descriptor.get() < 0)
-    throw GatewayError(code, "private run root is unavailable: " +
-                                 ErrnoText("open", errno));
+    throw OsFailure(code, link::ErrorReason::open, errno);
   struct stat descriptor_metadata {};
   struct stat after {};
   if (::fstat(opened.descriptor.get(), &descriptor_metadata) != 0 ||
       ::lstat(path.c_str(), &after) != 0)
-    throw GatewayError(code, "private run root changed while opening: " +
-                                 ErrnoText("stat", errno));
+    throw OsFailure(code, link::ErrorReason::stat, errno);
   opened.device = static_cast<std::uint64_t>(before.st_dev);
   opened.inode = static_cast<std::uint64_t>(before.st_ino);
   const bool safe =
@@ -123,7 +164,7 @@ OpenedRoot OpenRoot(const std::string &path, const std::string &code,
       (expected == nullptr ||
        (expected->first == opened.device && expected->second == opened.inode));
   if (!safe)
-    throw GatewayError(code, "private run root is unsafe or was replaced");
+    throw Refused(code, link::ErrorReason::root_unsafe);
   return opened;
 }
 
@@ -139,7 +180,6 @@ timeval ToTimeval(std::chrono::nanoseconds remaining) {
 }
 
 struct ProtocolFacts {
-  std::size_t maximum_packet;
   std::size_t maximum_response;
   int receive_buffer;
   const char *invalid;
@@ -147,34 +187,133 @@ struct ProtocolFacts {
   const char *transport_failure;
   const char *unavailable;
   const char *response_invalid;
-  const char *label;  ///< message prefix of a reply problem
 };
 
 const ProtocolFacts &Facts(OwnerProtocol protocol) {
   static const ProtocolFacts host{
-      kMaximumExecutionPacketBytes,
       kMaximumExecutionResponseBytes,
       static_cast<int>(kMaximumExecutionResponseBytes),
       "execution_command_invalid",
       "execution_command_oversized",
       "execution_command_transport_failure",
       "execution_owner_unavailable",
-      "execution_command_response_invalid",
-      "execution response"};
+      "execution_command_response_invalid"};
   static const ProtocolFacts manager{
-      kMaximumManagerPacketBytes,
       kMaximumManagerResponseBytes,
       static_cast<int>(kMaximumManagerResponseBytes),
       "manager_command_invalid",
       "manager_command_oversized",
       "manager_command_transport_failure",
       "manager_command_unavailable",
-      "manager_command_response_invalid",
-      "Manager command response"};
+      "manager_command_response_invalid"};
   return protocol == OwnerProtocol::kExecutionHost ? host : manager;
 }
 
+/// An execution command the request's own form refuses: the code's typed
+/// problem names the member, the reason names the check.
+[[nodiscard]] GatewayError ExecutionRequestInvalid(
+    const std::string_view path, const core::ProblemKind kind,
+    const link::ErrorReason reason) {
+  auto failure = core::ProblemError(std::string(path), kind)
+                     .AsError<link::ErrorDetailsProgramRunT>(
+                         "execution_command_invalid", reason);
+  return GatewayError(std::move(failure));
+}
+
+/// Another schema version on the link: the versions carried as members.
+[[nodiscard]] GatewayError SchemaVersionMismatch(const std::string_view link_name,
+                                                 const std::uint32_t expected,
+                                                 const std::uint32_t received) {
+  link::ErrorDetailsLinkVersionT details;
+  details.link = std::string(link_name);
+  details.expected_version = static_cast<std::uint64_t>(expected);
+  details.received_version = static_cast<std::uint64_t>(received);
+  return GatewayError(
+      core::MakeError("link_schema_version_mismatch", std::move(details)));
+}
+
+/// An invalid execution reply: the code's typed problem names the member and
+/// the reason names the check.
+[[nodiscard]] GatewayError ExecutionResponseInvalid(
+    const std::string_view path, const core::ProblemKind kind,
+    const link::ErrorReason reason) {
+  auto failure = core::ProblemError(std::string(path), kind)
+                     .AsError(
+                         "execution_command_response_invalid", reason);
+  return GatewayError(std::move(failure));
+}
+
 }  // namespace
+
+std::string EncodeExecutionCommand(CanonicalValue command) {
+  namespace sj = link::schema_json;
+  const auto *version =
+      command.is_object() ? command.find_object_member("api_version") : nullptr;
+  if (version == nullptr || !version->is_string() ||
+      version->as_string() != kExecutionCommandApiVersion)
+    throw ExecutionRequestInvalid("execution_command.api_version",
+                                  core::ProblemKind::mismatch,
+                                  link::ErrorReason::request_version_unsupported);
+  // The JSON form names the version as `api_version`; the frame carries the
+  // link's schema version instead (OD-470 (j)): that one member is rewritten
+  // in place, the others are moved, never copied (C2: Stop takes this path).
+  auto members = std::move(command).take_object();
+  for (auto &member : members)
+    if (member.first == "api_version") {
+      member.first = "schema_version";
+      member.second = CanonicalValue(
+          static_cast<double>(link::catalog::kExecutionCommandSchemaVersion));
+      break;
+    }
+  static const int table = sj::TableIndex("ExecutionCommand");
+  flatbuffers::FlatBufferBuilder builder;
+  try {
+    const auto root =
+        sj::FromCanonicalValue(builder, table, CanonicalValue(std::move(members)));
+    builder.Finish(root, link::ExecutionCommandIdentifier());
+  } catch (const sj::SchemaJsonError &error) {
+    throw ExecutionRequestInvalid("execution_command" + error.path(), error.kind(),
+                                  link::ErrorReason::request_schema_invalid);
+  }
+  if (builder.GetSize() > kMaximumExecutionPacketBytes)
+    throw Refused("execution_command_oversized",
+                  link::ErrorReason::member_over_capacity);
+  return {reinterpret_cast<const char *>(builder.GetBufferPointer()),
+          builder.GetSize()};
+}
+
+CanonicalValue DecodeExecutionReply(const std::string_view frame) {
+  namespace sj = link::schema_json;
+  const auto *bytes = reinterpret_cast<const std::uint8_t *>(frame.data());
+  flatbuffers::Verifier::Options options;
+  options.max_depth = link::catalog::kExecutionReplyVerifierMaxDepth;
+  options.max_tables = link::catalog::kExecutionReplyVerifierMaxTables;
+  flatbuffers::Verifier verifier(bytes, frame.size(), options);
+  if (!link::VerifyExecutionReplyBuffer(verifier))
+    throw ExecutionResponseInvalid("execution_response",
+                                   core::ProblemKind::mismatch,
+                                   link::ErrorReason::response_not_verified);
+  const auto *reply = link::GetExecutionReply(bytes);
+  // One reply per connection: every reply is the link's first frame (C22).
+  if (reply->schema_version() != link::catalog::kExecutionReplySchemaVersion)
+    throw SchemaVersionMismatch("execution_command_response",
+                                link::catalog::kExecutionReplySchemaVersion,
+                                reply->schema_version());
+  static const int table = sj::TableIndex("ExecutionReply");
+  CanonicalValue json;
+  try {
+    json = sj::ToCanonicalValue(reinterpret_cast<const flatbuffers::Table *>(reply), table);
+  } catch (const sj::SchemaJsonError &error) {
+    throw ExecutionResponseInvalid("execution_response" + error.path(),
+                                   error.kind(),
+                                   link::ErrorReason::response_schema_invalid);
+  }
+  // Today's JSON form has no schema version (OD-470 (j): the frame's only);
+  // the other members are moved, never copied.
+  auto members = std::move(json).take_object();
+  std::erase_if(members, [](const auto &member) { return member.first == "schema_version"; });
+  return CanonicalValue(std::move(members));
+}
 
 PinnedRunRoot::PinnedRunRoot(std::filesystem::path path,
                              std::string unavailable_code)
@@ -191,7 +330,7 @@ int PinnedRunRoot::Connect(std::string_view leaf,
       leaf.find('/') != std::string_view::npos ||
       leaf.find('\\') != std::string_view::npos ||
       leaf.find('\0') != std::string_view::npos)
-    throw GatewayError(unavailable_code_, "private socket filename is invalid");
+    throw Refused(unavailable_code_, link::ErrorReason::filename_invalid);
   const std::string leaf_text(leaf);
   const std::pair<std::uint64_t, std::uint64_t> identity{device_, inode_};
   const std::string root_path = PlainPath(path_);
@@ -200,12 +339,10 @@ int PinnedRunRoot::Connect(std::string_view leaf,
   struct stat metadata {};
   if (::fstatat(root.descriptor.get(), leaf_text.c_str(), &metadata,
                 AT_SYMLINK_NOFOLLOW) != 0)
-    throw GatewayError(unavailable_code_, "private socket is unavailable: " +
-                                              ErrnoText("stat", errno));
+    throw OsFailure(unavailable_code_, link::ErrorReason::stat, errno);
   if (!S_ISSOCK(metadata.st_mode) || metadata.st_uid != ::geteuid() ||
       metadata.st_nlink != 1 || (metadata.st_mode & 07777) != 0600)
-    throw GatewayError(unavailable_code_,
-                       "private endpoint is not the exact same-user socket");
+    throw Refused(unavailable_code_, link::ErrorReason::endpoint_not_socket);
 
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
@@ -213,19 +350,18 @@ int PinnedRunRoot::Connect(std::string_view leaf,
                              std::to_string(root.descriptor.get()) + "/" +
                              leaf_text;
   if (target.size() >= sizeof(address.sun_path))
-    throw GatewayError(unavailable_code_, "private socket filename is invalid");
+    throw Refused(unavailable_code_, link::ErrorReason::filename_invalid);
   std::memcpy(address.sun_path, target.c_str(), target.size() + 1U);
 
-  const auto failed = [this](std::string_view operation, int error) {
-    return GatewayError(unavailable_code_,
-                        "native transport failed: " + ErrnoText(operation, error));
+  const auto failed = [this](const link::ErrorReason reason, const int error) {
+    return OsFailure(unavailable_code_, reason, error);
   };
   UniqueFd client(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
-  if (client.get() < 0) throw failed("socket", errno);
+  if (client.get() < 0) throw failed(link::ErrorReason::socket, errno);
   if (receive_buffer_bytes > 0 &&
       ::setsockopt(client.get(), SOL_SOCKET, SO_RCVBUF, &receive_buffer_bytes,
                    sizeof(receive_buffer_bytes)) != 0)
-    throw failed("setsockopt", errno);
+    throw failed(link::ErrorReason::setsockopt, errno);
 
   // Only the connect is limited: a blocking Unix connect waits for room in
   // the listener's backlog for at most SO_SNDTIMEO. Send and receive then
@@ -235,18 +371,18 @@ int PinnedRunRoot::Connect(std::string_view leaf,
     const timeval limit = ToTimeval(deadline - std::chrono::steady_clock::now());
     if (::setsockopt(client.get(), SOL_SOCKET, SO_SNDTIMEO, &limit,
                      sizeof(limit)) != 0)
-      throw failed("setsockopt", errno);
+      throw failed(link::ErrorReason::setsockopt, errno);
     if (::connect(client.get(), reinterpret_cast<const sockaddr *>(&address),
                   sizeof(address)) == 0 ||
         errno == EISCONN)
       break;
     if (errno == EINTR && std::chrono::steady_clock::now() < deadline) continue;
-    throw failed("connect", errno == EINTR ? ETIMEDOUT : errno);
+    throw failed(link::ErrorReason::connect, errno == EINTR ? ETIMEDOUT : errno);
   }
   const timeval unlimited{0, 0};
   if (::setsockopt(client.get(), SOL_SOCKET, SO_SNDTIMEO, &unlimited,
                    sizeof(unlimited)) != 0)
-    throw failed("setsockopt", errno);
+    throw failed(link::ErrorReason::setsockopt, errno);
 
   // The directory was used for the connect only; it must still be the
   // pinned one (`PinnedRunRoot._open` after use).
@@ -254,23 +390,32 @@ int PinnedRunRoot::Connect(std::string_view leaf,
   if (::lstat(root_path.c_str(), &final_metadata) != 0 ||
       !SafeDirectory(final_metadata) ||
       !SameIdentity(final_metadata, device_, inode_))
-    throw GatewayError(unavailable_code_, "private run root changed during use");
+    throw Refused(unavailable_code_, link::ErrorReason::root_changed);
 
   ucred credentials{};
   socklen_t length = sizeof(credentials);
   if (::getsockopt(client.get(), SOL_SOCKET, SO_PEERCRED, &credentials,
                    &length) != 0)
-    throw failed("getsockopt(SO_PEERCRED)", errno);
+    throw failed(link::ErrorReason::getsockopt, errno);
   if (credentials.uid != ::geteuid())
-    throw GatewayError(unavailable_code_,
-                       "native transport failed: peer is not owned by the "
-                       "current user");
+    throw Refused(unavailable_code_, link::ErrorReason::peer_identity_mismatch);
   return client.release();
 }
 
 namespace {
+/// An invalid Manager reply: its code carries the reply's label (the arm's
+/// member) and the reason names the check that failed.
+[[nodiscard]] GatewayError ManagerResponseInvalid(const ProtocolFacts &facts,
+                                                  const link::ErrorReason reason,
+                                                  const std::string_view parser_text = {}) {
+  link::ErrorDetailsPeerResponseT details;
+  details.label = "Manager command response";
+  auto error = core::MakeError(facts.response_invalid, reason, std::move(details));
+  if (!parser_text.empty()) core::SetExternalText(error, parser_text);
+  return GatewayError(std::move(error));
+}
 
-/// One Manager reply (S1.10): one packet, or continuation packets up to
+/// One Manager reply (S1.10): one or more marked packets up to
 /// kMaximumManagerMessageBytes; then the envelope checks.
 template <typename Ended>
 CanonicalValue ReceiveManagerReply(const int client, const ProtocolFacts &facts,
@@ -283,27 +428,51 @@ CanonicalValue ReceiveManagerReply(const int client, const ProtocolFacts &facts,
       limit.has_value()
           ? private_stream::Deadline(private_stream::FramingClock::now() + *limit)
           : std::nullopt;
-  switch (private_stream::ReadMessage(client, -1, reply, kMaximumManagerMessageBytes,
-                                      over, deadline)) {
+  // C21: an owner that closes with this request unread resets the
+  // connection, and that reset is reported before the packets it sent
+  // first (its typed answer, e.g. `manager_command_lane_busy`). After the
+  // reset only those buffered packets are read, without waiting, through
+  // the last one or the end; none leaves the reset as the failure.
+  auto read = private_stream::PacketRead::kFailed;
+  int failure = 0;
+  bool reset = false;
+  for (bool started = false;;) {
+    read = private_stream::ReadPacket(
+        client, -1, reply, kMaximumManagerMessageBytes, over,
+        reset ? private_stream::Deadline(private_stream::FramingClock::now()) : deadline,
+        &failure);
+    if (read == private_stream::PacketRead::kFailed && failure == ECONNRESET && !reset) {
+      reset = true;
+      continue;
+    }
+    if (read == private_stream::PacketRead::kEnd && started)
+      read = private_stream::PacketRead::kTruncated;
+    if (read != private_stream::PacketRead::kMore) break;
+    started = true;
+  }
+  if (reset && read == private_stream::PacketRead::kEnd) {
+    read = private_stream::PacketRead::kFailed;
+    failure = ECONNRESET;
+  }
+  switch (read) {
     case private_stream::PacketRead::kLast:
       break;
     case private_stream::PacketRead::kEnd:
       // The Manager closed the connection before answering (it exited or is
       // stopping); the command's outcome is unknown.
-      throw GatewayError(facts.unavailable,
-                         "Manager closed the connection before answering");
+      throw Refused(facts.unavailable, link::ErrorReason::closed_before_answer);
     case private_stream::PacketRead::kTimedOut:
-      throw ended("recvmsg", EAGAIN);
+      throw ended(link::ErrorReason::recvmsg, reset ? ECONNRESET : EAGAIN);
+    case private_stream::PacketRead::kMalformed:
+      throw ManagerResponseInvalid(facts, link::ErrorReason::malformed_packet);
     case private_stream::PacketRead::kTruncated:
     case private_stream::PacketRead::kMore:
     case private_stream::PacketRead::kStopped:
     case private_stream::PacketRead::kFailed:
-      throw ended("recvmsg", errno != 0 ? errno : EPIPE);
+      throw ended(link::ErrorReason::recvmsg, failure != 0 ? failure : EPIPE);
   }
   if (over)
-    throw GatewayError(facts.response_invalid,
-                       "Manager command response is oversized");
-  const std::string label(facts.label);
+    throw ManagerResponseInvalid(facts, link::ErrorReason::response_oversized);
   CanonicalValue response;
   try {
     ci::CanonicalJsonParseLimits limits;
@@ -311,18 +480,18 @@ CanonicalValue ReceiveManagerReply(const int client, const ProtocolFacts &facts,
     limits.maximum_depth = ci::kMaximumCanonicalJsonDepth;
     response = ci::parse_canonical_json(reply, limits);
   } catch (const ci::CanonicalValueError &error) {
-    throw GatewayError(facts.response_invalid,
-                       label + " is not canonical JSON: " + error.what());
+    throw ManagerResponseInvalid(facts, link::ErrorReason::response_not_canonical,
+                                 error.what());
   }
   if (!response.is_object())
-    throw GatewayError(facts.response_invalid, label + " root must be an object");
+    throw ManagerResponseInvalid(facts, link::ErrorReason::response_not_object);
   const auto *version = response.find_object_member("api_version");
   if (version == nullptr || !version->is_string() ||
       version->as_string() != response_version)
-    throw GatewayError(facts.response_invalid, label + " version is unsupported");
+    throw ManagerResponseInvalid(facts, link::ErrorReason::response_version_unsupported);
   const auto *ok = response.find_object_member("ok");
   if (ok == nullptr || !ok->is_bool())
-    throw GatewayError(facts.response_invalid, label + " has no boolean result");
+    throw ManagerResponseInvalid(facts, link::ErrorReason::response_without_result);
   return response;
 }
 
@@ -331,37 +500,30 @@ CanonicalValue ReceiveManagerReply(const int client, const ProtocolFacts &facts,
 CanonicalValue Exchange(const PinnedRunRoot &root, std::string_view leaf,
                         OwnerProtocol protocol,
                         std::string_view response_version,
-                        const CanonicalValue &command,
+                        CanonicalValue command,
                         std::chrono::milliseconds connect_limit,
-                        const std::optional<std::chrono::milliseconds> limit) {
+                        const std::optional<std::chrono::milliseconds> limit,
+                        const int stop_fd) {
   const auto &facts = Facts(protocol);
   const bool host = protocol == OwnerProtocol::kExecutionHost;
-  const std::string encoded = ci::canonical_json(command);
-  if (encoded.size() > facts.maximum_packet)
-    throw GatewayError(facts.oversized,
-                       host ? "execution command exceeds its byte bound"
-                            : "Manager command exceeds its byte bound");
+  const std::string encoded =
+      host ? EncodeExecutionCommand(std::move(command)) : ci::canonical_json(command);
+  // The host's request bound is checked by its encoder.
+  if (!host && encoded.size() > kMaximumManagerPacketBytes)
+    throw Refused(facts.oversized, link::ErrorReason::member_over_capacity);
 
   UniqueFd client(root.Connect(
       leaf, limit.has_value() ? std::min(connect_limit, *limit) : connect_limit,
       facts.receive_buffer));
-  const auto failed = [&](std::string_view operation, int error) {
-    return GatewayError(
-        facts.unavailable,
-        std::string(host ? "native execution transport failed: "
-                         : "Manager command transport failed: ") +
-            ErrnoText(operation, error));
+  const auto failed = [&](const link::ErrorReason reason, const int error) {
+    return OsFailure(facts.unavailable, reason, error);
   };
-  // A send or receive ended by `limit` (EAGAIN) names it in its details
-  // (`reason` `limit_expired`), for a caller whose expiry has its own
-  // outcome.
-  const auto ended = [&](std::string_view operation, int error) {
-    auto cause = failed(operation, error);
+  // A send or receive ended by `limit` (EAGAIN) names it (`reason`
+  // `limit_expired`), for a caller whose expiry has its own outcome.
+  const auto ended = [&](const link::ErrorReason reason, const int error) {
     if (!limit.has_value() || (error != EAGAIN && error != EWOULDBLOCK))
-      return cause;
-    return GatewayError(
-        cause.code(), cause.what(),
-        {{"reason", CanonicalValue(std::string("limit_expired"))}});
+      return failed(reason, error);
+    return Refused(facts.unavailable, link::ErrorReason::limit_expired);
   };
   if (limit.has_value()) {
     // The send and the receive each end within `limit` (EAGAIN).
@@ -370,22 +532,67 @@ CanonicalValue Exchange(const PinnedRunRoot &root, std::string_view leaf,
                      sizeof(each)) != 0 ||
         ::setsockopt(client.get(), SOL_SOCKET, SO_RCVTIMEO, &each,
                      sizeof(each)) != 0)
-      throw failed("setsockopt", errno);
+      throw failed(link::ErrorReason::setsockopt, errno);
   }
 
   ssize_t sent = -1;
   do {
     sent = ::send(client.get(), encoded.data(), encoded.size(), MSG_NOSIGNAL);
   } while (sent < 0 && errno == EINTR);
-  if (sent < 0) throw ended("send", errno);
-  if (static_cast<std::size_t>(sent) != encoded.size())
-    throw GatewayError(facts.transport_failure,
-                       host ? "execution command packet was truncated"
-                            : "Manager command packet was truncated");
+  // OD-470 (bf) 110, C21: an owner at its client capacity (a host lane:
+  // `execution_command_lane_busy`; the Manager: `manager_command_lane_busy`)
+  // answers before reading the request and closes, so the send can fail with
+  // EPIPE/ECONNRESET while that typed answer waits in this socket: it is read
+  // before a transport failure is reported.
+  bool send_refused = false;
+  if (sent < 0) {
+    if (errno != EPIPE && errno != ECONNRESET) throw ended(link::ErrorReason::send, errno);
+    send_refused = true;
+  }
+  const int send_errno = errno;
+  if (!send_refused && static_cast<std::size_t>(sent) != encoded.size())
+    throw Refused(facts.transport_failure, link::ErrorReason::packet_truncated);
 
   // No time limit unless `limit`: the reply, or the owner closing the
   // connection, ends it.
-  if (!host) return ReceiveManagerReply(client.get(), facts, response_version, limit, ended);
+  if (!host) {
+    if (!send_refused)
+      return ReceiveManagerReply(client.get(), facts, response_version, limit, ended);
+    // The Manager closed: only an answer it already sent is read (the read
+    // never waits on a closed peer); none is the send's own failure.
+    try {
+      return ReceiveManagerReply(client.get(), facts, response_version, limit, ended);
+    } catch (const GatewayError &error) {
+      // No answer there (the end, or the reset that discarded it).
+      if (error.code() == facts.unavailable) throw ended(link::ErrorReason::send, send_errno);
+      throw;
+    }
+  }
+  if (stop_fd >= 0) {
+    // V-M2: the reply, the host's close, or the caller's stop, whichever
+    // comes first; and `limit`, when the caller gives one, as for the
+    // receive below (C11).
+    std::array<pollfd, 2U> waits{{{client.get(), POLLIN, 0}, {stop_fd, POLLIN, 0}}};
+    const auto deadline =
+        limit.has_value()
+            ? std::optional(std::chrono::steady_clock::now() + *limit)
+            : std::nullopt;
+    int ready = -1;
+    do {
+      int timeout = -1;
+      if (deadline.has_value())
+        timeout = static_cast<int>(std::max<std::chrono::milliseconds::rep>(
+            0, std::chrono::ceil<std::chrono::milliseconds>(
+                   *deadline - std::chrono::steady_clock::now())
+                   .count()));
+      ready = ::poll(waits.data(), waits.size(), timeout);
+    } while (ready < 0 && errno == EINTR);
+    if (ready < 0) throw failed(link::ErrorReason::poll, errno);
+    if (ready == 0) throw ended(link::ErrorReason::recvmsg, EAGAIN);
+    // The stop end signalled or closed (the stopping owner gone).
+    if (waits[0].revents == 0 && (waits[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0)
+      throw GatewayError("application_stopping");
+  }
   const auto buffer =
       std::make_unique_for_overwrite<char[]>(facts.maximum_response);
   iovec part{buffer.get(), facts.maximum_response};
@@ -393,50 +600,41 @@ CanonicalValue Exchange(const PinnedRunRoot &root, std::string_view leaf,
   message.msg_iov = &part;
   message.msg_iovlen = 1;
   ssize_t received = -1;
-  do {
-    message.msg_flags = 0;
-    received = ::recvmsg(client.get(), &message, 0);
-  } while (received < 0 && errno == EINTR);
-  if (received < 0) throw ended("recvmsg", errno);
-  const bool truncated = (message.msg_flags & MSG_TRUNC) != 0;
-  if (host) {
-    if (truncated || received == 0)
-      throw GatewayError(facts.response_invalid,
-                         "execution response is empty or oversized");
-  } else {
-    if (received == 0)
-      // The Manager closed the connection before answering (it exited or is
-      // stopping); the command's outcome is unknown.
-      throw GatewayError(facts.unavailable,
-                         "Manager closed the connection before answering");
-    if (truncated)
-      throw GatewayError(facts.response_invalid,
-                         "Manager command response is oversized");
+  int receive_errno = 0;
+  const auto receive = [&](const int flags) {
+    do {
+      message.msg_flags = 0;
+      received = ::recvmsg(client.get(), &message, flags);
+    } while (received < 0 && errno == EINTR);
+    receive_errno = received < 0 ? errno : 0;
+  };
+  receive(0);
+  // C21: a reset is reported before an answer the host sent first (as for
+  // the Manager above); only that buffered answer is read, without
+  // waiting. None (the end, or nothing there) leaves the reset.
+  if (receive_errno == ECONNRESET) {
+    receive(MSG_DONTWAIT);
+    if (received == 0 || receive_errno == EAGAIN || receive_errno == EWOULDBLOCK) {
+      received = -1;
+      receive_errno = ECONNRESET;
+    }
   }
-  const std::string label(facts.label);
-  CanonicalValue response;
-  try {
-    ci::CanonicalJsonParseLimits limits;
-    limits.maximum_bytes = facts.maximum_response;
-    limits.maximum_depth = ci::kMaximumCanonicalJsonDepth;
-    response = ci::parse_canonical_json(
-        std::string_view(buffer.get(), static_cast<std::size_t>(received)),
-        limits);
-  } catch (const ci::CanonicalValueError &error) {
-    throw GatewayError(facts.response_invalid,
-                       label + " is not canonical JSON: " + error.what());
-  }
-  if (!response.is_object())
-    throw GatewayError(facts.response_invalid, label + " root must be an object");
-  const auto *version = response.find_object_member("api_version");
-  if (version == nullptr || !version->is_string() ||
-      version->as_string() != response_version)
-    throw GatewayError(facts.response_invalid,
-                       label + " version is unsupported");
-  const auto *ok = response.find_object_member("ok");
-  if (ok == nullptr || !ok->is_bool())
-    throw GatewayError(facts.response_invalid,
-                       label + " has no boolean result");
+  // A refused send with no answer waiting is the send's own failure.
+  if (send_refused && received <= 0) throw ended(link::ErrorReason::send, send_errno);
+  if (received < 0) throw ended(link::ErrorReason::recvmsg, receive_errno);
+  if ((message.msg_flags & MSG_TRUNC) != 0)
+    throw ExecutionResponseInvalid("execution_response",
+                                   core::ProblemKind::too_large,
+                                   link::ErrorReason::response_oversized);
+  if (received == 0)
+    throw ExecutionResponseInvalid("execution_response", core::ProblemKind::empty,
+                                   link::ErrorReason::response_empty);
+  auto response = DecodeExecutionReply(
+      std::string_view(buffer.get(), static_cast<std::size_t>(received)));
+  if (response.find_object_member("api_version")->as_string() != response_version)
+    throw ExecutionResponseInvalid("execution_response.api_version",
+                                   core::ProblemKind::mismatch,
+                                   link::ErrorReason::response_version_unsupported);
   return response;
 }
 

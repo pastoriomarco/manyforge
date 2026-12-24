@@ -14,7 +14,6 @@ import binascii
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import math
@@ -45,14 +44,6 @@ _PARSE_RETRY_SUFFIX: Final = (
     "include markdown fences, prose, or any extra text."
 )
 _DIGEST_PREFIX: Final = "sha256:"
-
-
-def _utc_wall_time_text() -> str:
-    return (
-        datetime.now(timezone.utc)
-        .isoformat(timespec="microseconds")
-        .replace("+00:00", "Z")
-    )
 
 
 def _bounded_nfc_text(value: str, *, maximum_bytes: int) -> str:
@@ -115,7 +106,12 @@ class ProgramModelTransportError(RuntimeError):
 class ProgramSnapshotSourceError(RuntimeError):
     """A snapshot source failed with one safe Program-facing reason."""
 
-    def __init__(self, reason_code: str, message: str) -> None:
+    def __init__(
+        self,
+        reason_code: str,
+        message: str,
+        cause: Mapping[str, Any] | None = None,
+    ) -> None:
         if (
             not isinstance(reason_code, str)
             or not reason_code
@@ -124,6 +120,8 @@ class ProgramSnapshotSourceError(RuntimeError):
             raise ValueError("snapshot source reason code must be bounded text")
         super().__init__(_bounded_nfc_text(str(message), maximum_bytes=4_096))
         self.reason_code = reason_code
+        # The peer's typed error (C18): its ErrorCause members.
+        self.cause = None if cause is None else dict(cause)
 
 
 @dataclass(frozen=True, slots=True)
@@ -483,7 +481,8 @@ def _template_value_matches(variable_type: str, value: Any) -> bool:
         return type(value) is int and -(1 << 63) <= value < 1 << 63
     if variable_type == "float64":
         return type(value) in {int, float} and math.isfinite(value)
-    if variable_type == "string":
+    if variable_type in {"string", "scene_context"}:
+        # scene_context: the id of a manifest the model receiver keeps.
         return type(value) is str
     return isinstance(value, (list, tuple)) and all(type(item) is str for item in value)
 
@@ -897,7 +896,10 @@ class HeadlessProgramSceneSource:
         self,
         context: _CapturedDeployment,
         requested_ids: Sequence[str],
-    ) -> tuple[str, list[dict[str, Any]]]:
+    ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+        """The cell frame, the requested scene objects and the scene revision
+        they were read at ({scene_id, revision_id, content_hash})."""
+
         cell_id, active, snapshot = self._snapshot(context)
         raw_requested = _sequence(requested_ids, field="requested scene resources")
         if len(raw_requested) > 4_096:
@@ -948,7 +950,7 @@ class HeadlessProgramSceneSource:
                 resource_id = row["scene_resource_id"]
                 if resource_id in pose_by_id:
                     row["pose_in_cell"] = pose_by_id[resource_id]
-        return cell_id, objects
+        return cell_id, objects, dict(_thaw(snapshot["revision"]))
 
 
 

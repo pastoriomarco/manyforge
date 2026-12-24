@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/manager_liveness_receiver.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -9,21 +10,17 @@
 namespace manyforge::core {
 namespace {
 
-Result<void> Rejected(const char* reason) {
-  return Result<void>::Err(ErrorDTO{
-      "invalid_request", "Manager heartbeat rejected", {{"reason", reason}}});
+Result<void> Rejected(const ErrorReason reason) {
+  return Result<void>::Err(MakeError("invalid_request", reason));
 }
 
 Result<void> ObservationUnavailable() {
   return Result<void>::Err(
-      ErrorDTO{"internal_error", "Manager liveness observation unavailable",
-               {{"reason", "observation_publish_failed"}}});
+      MakeError("internal_error", ErrorReason::observation_publish_failed));
 }
 
 Result<void> ReconciliationSuperseded() {
-  return Result<void>::Err(ErrorDTO{
-      "invalid_state_transition", "Manager liveness reconciliation superseded",
-      {{"reason", "manager_liveness_reconciliation_superseded"}}});
+  return Result<void>::Err(MakeError("invalid_state_transition", ErrorReason::manager_liveness_reconciliation_superseded));
 }
 
 }  // namespace
@@ -75,7 +72,7 @@ ManagerLivenessReceiver::ManagerLivenessReceiver(
       config.active_bundle_id.empty() ||
       !content_identity::is_sha256_digest(
           config.required_runtime_set_digest.value())) {
-    throw std::invalid_argument("Manager-liveness receiver configuration is invalid");
+    throw ProblemError("config", ProblemKind::invalid_value);
   }
   state_ = std::make_shared<State>(std::move(config), observation_port);
   state_->PublishNoThrow(state_->ObservationLocked());
@@ -85,14 +82,14 @@ ManagerLivenessReceiver::~ManagerLivenessReceiver() = default;
 
 Result<void> ManagerLivenessReceiver::Renew(const ManagerHeartbeatDTO& heartbeat) {
   if (!ValidateManagerHeartbeat(heartbeat).ok()) {
-    return Rejected("heartbeat_invalid");
+    return Rejected(ErrorReason::heartbeat_invalid);
   }
   std::optional<ManagerLivenessObservationDTO> observation;
   {
     std::lock_guard lock(state_->mutex);
     if (state_->status.receiver_status_sequence >=
         kMaximumManagerLivenessCounter - 1U) {
-      return Rejected("status_sequence_exhausted");
+      return Rejected(ErrorReason::status_sequence_exhausted);
     }
     state_->status.last_accepted_heartbeat_sequence =
         heartbeat.heartbeat_sequence;
@@ -109,14 +106,14 @@ Result<void> ManagerLivenessReceiver::RebindRequiredSet(
     ContentDigest required_runtime_set_digest) {
   if (active_bundle_id.empty() ||
       !content_identity::is_sha256_digest(required_runtime_set_digest.value())) {
-    return Rejected("required_set_rebind_identity_invalid");
+    return Rejected(ErrorReason::required_set_rebind_identity_invalid);
   }
   std::optional<ManagerLivenessObservationDTO> observation;
   {
     std::lock_guard lock(state_->mutex);
     if (state_->status.receiver_status_sequence >=
         kMaximumManagerLivenessCounter) {
-      return Rejected("status_sequence_exhausted");
+      return Rejected(ErrorReason::status_sequence_exhausted);
     }
     state_->config.active_bundle_id = std::move(active_bundle_id);
     state_->config.required_runtime_set_digest =
@@ -137,7 +134,7 @@ Result<void> ManagerLivenessReceiver::CompleteReconciliation(
     const ManagerLivenessReconciliationAck& acknowledgement) {
   if (!content_identity::is_sha256_digest(
           acknowledgement.reconciliation_evidence_digest.value())) {
-    return Rejected("reconciliation_evidence_invalid");
+    return Rejected(ErrorReason::reconciliation_evidence_invalid);
   }
   std::optional<ManagerLivenessObservationDTO> observation;
   std::uint64_t reconciliation_generation{};
@@ -147,11 +144,11 @@ Result<void> ManagerLivenessReceiver::CompleteReconciliation(
     if (state_->status.state != ManagerLivenessStateDTO::kCurrent ||
         !state_->status.command_fenced ||
         state_->reconciliation_in_progress) {
-      return Rejected("reconciliation_identity_or_state_mismatch");
+      return Rejected(ErrorReason::reconciliation_identity_or_state_mismatch);
     }
     if (state_->status.receiver_status_sequence >=
         kMaximumManagerLivenessCounter - 1U) {
-      return Rejected("status_sequence_exhausted");
+      return Rejected(ErrorReason::status_sequence_exhausted);
     }
     ++state_->status.receiver_status_sequence;
     reserved_status_sequence = state_->status.receiver_status_sequence;

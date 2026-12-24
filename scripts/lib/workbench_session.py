@@ -10,13 +10,11 @@ entries.
 """
 from __future__ import annotations
 
-import argparse
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import time
 import uuid
@@ -37,8 +35,6 @@ STABLE_ENTRIES = frozenset({
     "evidence",
     # The simulated PLC's own per-device settings, kept across sessions.
     "sim_plc",
-    # Optional, bounded diagnostic snapshots survive cold Workbench sessions.
-    "motion-traces",
     # The History directory, and the earlier History file kept beside it.
     "history",
     *("history.sqlite3" + suffix for suffix in ("", "-wal", "-shm", "-journal", ".headless-owner.lock")),
@@ -65,7 +61,15 @@ def _older_marker(root: Path) -> dict | None:
     return older
 
 
-def _older_session_stopped(root: Path, older: dict) -> None:
+def parse_locked_identity(value: str) -> tuple[int, int]:
+    """Parse host-held ``dev:ino`` identity from ``stat -L -c '%d:%i'``."""
+    match = re.fullmatch(r"([0-9]+):([0-9]+)", value.strip())
+    if match is None:
+        raise ValueError(f"invalid locked root identity: {value!r}")
+    return int(match[1]), int(match[2])
+
+
+def _older_session_stopped(root: Path, older: dict, *, docker_state: dict) -> None:
     """Prove a session of an older marker format stopped, from its own facts.
 
     The caller holds the root's lifetime lock (a direct owner holds it while
@@ -86,49 +90,56 @@ def _older_session_stopped(root: Path, older: dict) -> None:
     if (isinstance(boundary, dict) and boundary.get("kind") == "docker"
             and isinstance(session_id, str) and boundary.get("container_id")):
         try:
-            _docker_boundary_stopped(root, {"session_id": session_id, "process_boundary": boundary})
+            _docker_boundary_stopped(root, {"session_id": session_id, "process_boundary": boundary},
+                                     docker_state=docker_state)
         except ValueError as error:
             raise refuse(f"its session may still be running ({error})") from error
     if isinstance(session_id, str) and re.fullmatch(r"[0-9a-f]{32}", session_id):
-        listed = subprocess.run(
-            ["docker", "ps", "--quiet", "--no-trunc", "--filter",
-             f"label=manyforge.workbench-session={session_id}"],
-            capture_output=True, text=True, check=False)
-        if listed.returncode != 0:
+        by_session = docker_state.get("older_session_ids")
+        if not isinstance(by_session, dict) or session_id not in by_session:
             raise refuse("Docker could not list its containers")
-        if listed.stdout.strip():
-            raise refuse("a container of its session is running: " + listed.stdout.split()[0])
+        live_ids = by_session[session_id]
+        if live_ids is None:
+            raise refuse("Docker could not list its containers")
+        if live_ids:
+            raise refuse("a container of its session is running: " + str(live_ids[0]))
 
 
 def prepare_session(root: Path, session_id: str, *, lock_fd: int,
                     process_boundary: dict | None = None,
-                    disk_limits: run_session.DiskLimits | None = None) -> dict:
+                    disk_limits: run_session.DiskLimits | None = None,
+                    locked_identity: tuple[int, int] | None = None) -> dict:
     """Select fresh current for the dev state root. Requires Docker exclusion.
 
     First ManyForge's own obsolete files are pruned and the free-space floor
     is checked (run_session.DiskBelowFloor), before anything is written.
     ``disk_limits`` come from the site settings file (default: the defaults).
     """
-    run_session.prepare_disk(_safe_path(root), lock_fd, disk_limits or run_session.DiskLimits())
+    removed = run_session.RemovedFiles()
+    run_session.prepare_disk(_safe_path(root), lock_fd, disk_limits or run_session.DiskLimits(),
+                             removed=removed)
     return run_session.prepare_session(root, session_id, lock_fd=lock_fd, stable_entries=STABLE_ENTRIES,
-                            process_boundary=process_boundary)
+                            process_boundary=process_boundary, locked_identity=locked_identity,
+                            removed=removed)
 
 
-def _docker_boundary_stopped(root: Path, marker: dict) -> None:
+def _docker_boundary_stopped(root: Path, marker: dict, *, docker_state: dict) -> None:
     """Docker authority over the recorded occurrence, never a bare PID/name."""
     boundary = marker.get("process_boundary")
+    if (isinstance(boundary, dict) and boundary.get("kind") == "docker" and boundary.get("container_id") is None
+            and (docker_state.get("session_containers") or {}).get(marker.get("session_id")) == []):
+        # Docker lists no container, running or stopped, labelled with this session: its
+        # start failed before the container existed, so no process of the session ran.
+        return
     if not isinstance(boundary, dict) or boundary.get("kind") != "docker" or not boundary.get("container_id"):
         raise ValueError("old process-set termination is unproved; preserve this session and obtain its exact stopped-process evidence")
     identity = boundary["container_id"]
-    inspected = subprocess.run(["docker", "inspect", "--format", "{{json .}}", identity], capture_output=True, text=True, check=False)
-    if inspected.returncode != 0:
-        # A successful complete Docker inventory distinguishes removed exact
-        # occurrence from an unavailable daemon/failed inspection.
-        listed = subprocess.run(["docker", "container", "ls", "--all", "--quiet", "--no-trunc"], capture_output=True, text=True, check=False)
-        identities = listed.stdout.splitlines()
-        if listed.returncode == 0 and all(re.fullmatch(r"[0-9a-f]{64}", value) for value in identities) and identity not in identities:
-            # The launcher removes a container after capturing its console
-            # into evidence/<UTC>/; any other removal lost that console.
+    inspected_map = docker_state.get("inspected") or {}
+    if identity in inspected_map and inspected_map[identity] is not None:
+        inspected_stdout = inspected_map[identity]
+    else:
+        all_ids = docker_state.get("all_container_ids")
+        if isinstance(all_ids, list) and all(re.fullmatch(r"[0-9a-f]{64}", str(value)) for value in all_ids) and identity not in all_ids:
             evidence = root / "evidence"
             if not (evidence.is_dir() and any(
                     (run_session._session_metadata(folder / "docker-inspect.json") or {}).get("container_id") == identity
@@ -137,9 +148,9 @@ def _docker_boundary_stopped(root: Path, marker: dict) -> None:
                 print(f"WARNING ManyForge previous container {identity} was removed without console evidence", file=sys.stderr)
             return
         raise ValueError("Docker could not prove recorded previous container terminated: " + identity)
-    if len(inspected.stdout.encode()) > 64 * 1024:
+    if len(inspected_stdout.encode()) > 64 * 1024:
         raise ValueError("oversized previous-container inspection; preserved")
-    row = json.loads(inspected.stdout)
+    row = json.loads(inspected_stdout)
     state = row.get("State", {})
     labels = row.get("Config", {}).get("Labels") or {}
     roots = [Path(mount["Source"]).resolve() for mount in row.get("Mounts", []) if mount.get("Type") == "bind" and mount.get("Destination") == "/tmp/manyforge-state"]
@@ -151,55 +162,81 @@ def _docker_boundary_stopped(root: Path, marker: dict) -> None:
         raise ValueError("recorded previous container is live, changed or foreign; preserved: " + identity)
 
 
-def prepare_docker_session(root: Path, session_id: str, *, lock_fd: int,
+def prepare_docker_session(root: Path, session_id: str, *, lock_fd: int | None = None,
+                           locked_identity: tuple[int, int] | None = None,
                            stopped_container_receipt: Path | None = None,
-                           disk_limits: run_session.DiskLimits | None = None) -> dict:
+                           disk_limits: run_session.DiskLimits | None = None,
+                           docker_state: dict) -> dict:
     root = _safe_path(root)
-    _check_root_identity(root, lock_fd)
-    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    older_archived = False
-    marker = _marker(_safe_path(root / "current", root))
-    if marker is not None:
-        if marker.get("disposition") != "stopped" or marker.get("shutdown") != "clean":
-            _docker_boundary_stopped(root, marker)
-    elif (root / "current").exists() and not (root / ".session-selection.json").exists():
-        if stopped_container_receipt is None:
-            # After an upgrade the previous session's marker has an older
-            # format: archive it when its own facts prove it stopped.
-            older = _older_marker(root)
-            if older is None:
-                raise ValueError("previous session has no exact stopped process-set proof; preserved")
-            _older_session_stopped(root, older)
-            older_archived = True
-        else:
-            receipt = _read(stopped_container_receipt)
-            state = receipt.get("state", {})
-            roots = [Path(mount["Source"]).resolve() for mount in receipt.get("mounts", []) if mount.get("Type") == "bind" and mount.get("Destination") == "/tmp/manyforge-state"]
-            if (re.fullmatch(r"[0-9a-f]{64}", str(receipt.get("container_id", ""))) is None
-                    or state.get("running") is not False or state.get("status") not in {"exited", "dead", "created"}
-                    or roots != [root]):
-                raise ValueError("stopped-container receipt does not prove this root; preserved")
-    selected = prepare_session(root, session_id, lock_fd=lock_fd, process_boundary={"kind": "docker", "container_id": None},
-                               disk_limits=disk_limits)
-    if older_archived:
-        # The line names the archive and the marker format the report records.
-        report = selected["previous_session"]
-        print(f"ManyForge archived the previous session (marker {report['archived_older_marker']}, "
-              f"an older build) to {root / report['archive_relative_path']}", file=sys.stderr)
-    return selected
+    opened_fd: int | None = None
+    if lock_fd is None:
+        if locked_identity is None:
+            raise ValueError("session selection requires lock_fd or locked_identity")
+        opened_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        lock_fd = opened_fd
+    try:
+        _check_root_identity(root, lock_fd, expected_identity=locked_identity)
+        if locked_identity is None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        older_archived = False
+        marker = _marker(_safe_path(root / "current", root))
+        if marker is not None:
+            if marker.get("disposition") != "stopped" or marker.get("shutdown") != "clean":
+                _docker_boundary_stopped(root, marker, docker_state=docker_state)
+        elif (root / "current").exists() and not (root / ".session-selection.json").exists():
+            if stopped_container_receipt is None:
+                # After an upgrade the previous session's marker has an older
+                # format: archive it when its own facts prove it stopped.
+                older = _older_marker(root)
+                if older is None:
+                    raise ValueError("previous session has no exact stopped process-set proof; preserved")
+                _older_session_stopped(root, older, docker_state=docker_state)
+                older_archived = True
+            else:
+                receipt = _read(stopped_container_receipt)
+                state = receipt.get("state", {})
+                roots = [Path(mount["Source"]).resolve() for mount in receipt.get("mounts", []) if mount.get("Type") == "bind" and mount.get("Destination") == "/tmp/manyforge-state"]
+                if (re.fullmatch(r"[0-9a-f]{64}", str(receipt.get("container_id", ""))) is None
+                        or state.get("running") is not False or state.get("status") not in {"exited", "dead", "created"}
+                        or roots != [root]):
+                    raise ValueError("stopped-container receipt does not prove this root; preserved")
+        selected = prepare_session(root, session_id, lock_fd=lock_fd, process_boundary={"kind": "docker", "container_id": None},
+                                   disk_limits=disk_limits, locked_identity=locked_identity)
+        if older_archived:
+            # The line names the archive and the marker format the report records.
+            report = selected["previous_session"]
+            print(f"ManyForge archived the previous session (marker {report['archived_older_marker']}, "
+                  f"an older build) to {root / report['archive_relative_path']}", file=sys.stderr)
+        return selected
+    finally:
+        if opened_fd is not None:
+            os.close(opened_fd)
 
 
-def bind_container(root: Path, session_id: str, container_id: str, *, lock_fd: int) -> None:
+def bind_container(root: Path, session_id: str, container_id: str, *,
+                   lock_fd: int | None = None,
+                   locked_identity: tuple[int, int] | None = None) -> None:
     root = _safe_path(root)
-    _check_root_identity(root, lock_fd)
-    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    marker = _marker(root / "current")
-    if (not re.fullmatch(r"[0-9a-f]{64}", container_id) or marker is None
-            or marker["session_id"] != session_id or marker["launcher_claimed"]
-            or marker["process_boundary"] != {"kind": "docker", "container_id": None}):
-        raise ValueError("container occurrence cannot bind this selected session; preserved")
-    marker["process_boundary"] = {"kind": "docker", "container_id": container_id}
-    _write(root / "current/session.json", marker)
+    opened_fd: int | None = None
+    if lock_fd is None:
+        if locked_identity is None:
+            raise ValueError("binding a container requires lock_fd or locked_identity")
+        opened_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        lock_fd = opened_fd
+    try:
+        _check_root_identity(root, lock_fd, expected_identity=locked_identity)
+        if locked_identity is None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        marker = _marker(root / "current")
+        if (not re.fullmatch(r"[0-9a-f]{64}", container_id) or marker is None
+                or marker["session_id"] != session_id or marker["launcher_claimed"]
+                or marker["process_boundary"] != {"kind": "docker", "container_id": None}):
+            raise ValueError("container occurrence cannot bind this selected session; preserved")
+        marker["process_boundary"] = {"kind": "docker", "container_id": container_id}
+        _write(root / "current/session.json", marker)
+    finally:
+        if opened_fd is not None:
+            os.close(opened_fd)
 
 
 class Session:
@@ -244,9 +281,7 @@ class Session:
             if current.exists():
                 marker = _marker(_safe_path(current, root))
                 if not marker or marker.get("disposition") != "stopped" or marker.get("shutdown") != "clean":
-                    if marker is None:
-                        raise ValueError("direct startup cannot prove the previous unclosed process set stopped; preserve its exact stopped-process evidence")
-                    _docker_boundary_stopped(root, marker)
+                    raise ValueError("direct startup cannot prove the previous unclosed process set stopped; preserve its exact stopped-process evidence")
             marker = claim_selected(root, prepare_session(root, uuid.uuid4().hex, lock_fd=descriptor,
                                                           disk_limits=disk_limits))
             instance = cls.__new__(cls)
@@ -256,38 +291,10 @@ class Session:
             os.close(descriptor)
             raise
 
-    def stopped(self, *, verified: bool, manager_returncode: int | None = None) -> None:
+    def stopped(self, *, verified: bool, manager_returncode: int | None = None,
+                failure: dict | None = None, removed: run_session.RemovedFiles | None = None) -> None:
         record_stopped(self.root, self.fd, self.marker, verified=verified,
-                       manager_returncode=manager_returncode)
+                       manager_returncode=manager_returncode, failure=failure, removed=removed)
 
     def close(self) -> None:
         os.close(self.fd)
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("root", type=Path)
-    parser.add_argument("--session-id", required=True)
-    parser.add_argument("--lock-fd", required=True, type=int)
-    parser.add_argument("--bind-container-id")
-    parser.add_argument("--stopped-container-receipt", type=Path)
-    parser.add_argument("--site-settings", type=Path)
-    args = parser.parse_args()
-    try:
-        if args.bind_container_id is not None:
-            bind_container(args.root, args.session_id, args.bind_container_id, lock_fd=args.lock_fd)
-            return 0
-        marker = prepare_docker_session(args.root, args.session_id, lock_fd=args.lock_fd, stopped_container_receipt=args.stopped_container_receipt,
-                                        disk_limits=run_session.read_site_disk_limits(args.site_settings))
-    except (run_session.DiskBelowFloor, SessionMarkerOutdated) as error:
-        print(f"{error.code}: {str(error)[:1024]}", file=sys.stderr)
-        return 69
-    except (OSError, ValueError) as error:
-        print("development_workbench_session_unavailable: " + str(error)[:1024], file=sys.stderr)
-        return 69
-    print(marker["session_id"])
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -1,18 +1,19 @@
 #include "manyforge_component_manager/canonical_empty_bootstrap_coordinator.hpp"
 
-#include <openssl/evp.h>
 #include <openssl/rand.h>
 
 #include <array>
 #include <cstdint>
 #include <cstddef>
 #include <exception>
-#include <span>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/canonical_empty_admission.hpp>
 
 namespace manyforge::component_manager {
@@ -44,9 +45,17 @@ inline constexpr std::string_view kBootstrapIdPrefix = "bootstrap-";
 inline constexpr std::string_view kMaterializationDigestDomain =
     "manyforge.component-manager.canonical-empty."
     "private-materialization.v1";
+inline constexpr std::string_view kSemanticDigestApiVersion =
+    "manyforge.component-manager.canonical-empty.v2";
 
-[[noreturn]] void Fail(const std::string& detail) {
-  throw CanonicalEmptyBootstrapCoordinatorError(detail);
+[[noreturn]] void Fail(std::string path, const core::ProblemKind kind,
+                       std::optional<core::ErrorDTO> cause = std::nullopt) {
+  throw CanonicalEmptyBootstrapCoordinatorError(
+      std::move(path), kind, std::nullopt, {}, std::move(cause));
+}
+
+core::ErrorDTO StartupCause(const std::exception& error) {
+  return ManagerCauseOf(error, "manager_startup_failed", "component_manager");
 }
 
 bool HasCoordinatorBootstrapIdShape(const BootstrapId& bootstrap_id) {
@@ -72,7 +81,7 @@ BootstrapId MintBootstrapId() {
   if (RAND_bytes(
           random_bytes.data(),
           static_cast<int>(random_bytes.size())) != 1) {
-    Fail("cryptographic bootstrap identity generation failed");
+    Fail("bootstrap_id", core::ProblemKind::integrity_failed);
   }
 
   static constexpr char kHex[] = "0123456789abcdef";
@@ -85,93 +94,46 @@ BootstrapId MintBootstrapId() {
   return BootstrapId(std::move(value));
 }
 
-void AppendSemanticField(
-    std::string& record,
-    const std::string_view name,
-    const std::string_view value) {
-  record.append(std::to_string(name.size()));
-  record.push_back(':');
-  record.append(name);
-  record.push_back('=');
-  record.append(std::to_string(value.size()));
-  record.push_back(':');
-  record.append(value);
-  record.push_back('\n');
-}
-
-std::string Hex(const std::span<const unsigned char> bytes) {
-  constexpr std::array<char, 16> kHex{
-      '0', '1', '2', '3', '4', '5', '6', '7',
-      '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-  };
-  std::string result;
-  result.reserve(bytes.size() * 2U);
-  for (const auto byte : bytes) {
-    result.push_back(kHex[byte >> 4U]);
-    result.push_back(kHex[byte & 0x0fU]);
-  }
-  return result;
-}
-
-ContentDigest SemanticDigest(const std::string_view record) {
-  std::array<unsigned char, EVP_MAX_MD_SIZE> output{};
-  unsigned int output_length = 0U;
-  auto* context = EVP_MD_CTX_new();
-  if (context == nullptr) {
-    Fail("cannot allocate canonical-empty publication digest context");
-  }
-  const auto release = [&]() { EVP_MD_CTX_free(context); };
-  if (EVP_DigestInit_ex(context, EVP_sha256(), nullptr) != 1 ||
-      EVP_DigestUpdate(context, record.data(), record.size()) != 1 ||
-      EVP_DigestFinal_ex(context, output.data(), &output_length) != 1) {
-    release();
-    Fail("canonical-empty publication digest computation failed");
-  }
-  release();
-  return ContentDigest(
-      "sha256:" +
-      Hex(std::span<const unsigned char>(output.data(), output_length)));
-}
-
 ContentDigest BootstrapSemanticDigest(
     const std::string_view domain,
     const deployment::CanonicalEmptyRetainedBundleAdmission& admission,
     const ManagerBootstrapIntentDTO& intent,
     const core::ProjectionRevisionDTO& target,
     const std::string_view semantic_count_name) {
-  std::string record;
-  record.reserve(1024U);
-  AppendSemanticField(record, "domain", domain);
-  AppendSemanticField(
-      record, "admission_digest", admission.admission_digest().value());
-  AppendSemanticField(record, "cell_id", admission.cell_id().value());
-  AppendSemanticField(
-      record, "retained_bundle_id", admission.retained_bundle_id().value());
-  AppendSemanticField(
-      record, "graph_revision", admission.graph_revision().value());
-  AppendSemanticField(
-      record, "bootstrap_id", intent.bootstrap_id.value());
-  AppendSemanticField(
-      record,
-      "bootstrap_generation",
-      std::to_string(intent.bootstrap_generation.value()));
-  AppendSemanticField(
-      record, "target_retained_bundle_id",
-      target.retained_bundle_id.value());
-  AppendSemanticField(
-      record, "target_graph_revision", target.graph_revision.value());
-  AppendSemanticField(
-      record, "target_scene_id", target.scene_revision.scene_id.value());
-  AppendSemanticField(
-      record,
-      "target_scene_revision",
-      std::to_string(target.scene_revision.revision_id));
-  AppendSemanticField(
-      record,
-      "target_scene_content_digest",
-      target.scene_revision.content_hash.value());
-  AppendSemanticField(record, semantic_count_name, "0");
-  return SemanticDigest(record);
+  using content_identity::CanonicalValue;
+  using content_identity::nonnegative_int64_value;
+  const auto text = [](const std::string_view value) {
+    return CanonicalValue(std::string(value));
+  };
+  // Generations and revisions are positive int64 by the DTO contracts; one
+  // outside that range is this coordinator's own failure, as before.
+  const auto count = [](const auto value, const char *label) {
+    if (std::cmp_less(value, 0) ||
+        std::cmp_greater(value, std::numeric_limits<std::int64_t>::max()))
+      Fail(label, core::ProblemKind::out_of_range);
+    return nonnegative_int64_value(static_cast<std::int64_t>(value));
+  };
+  return ContentDigest(content_identity::framed_sha256(
+      domain,
+      kSemanticDigestApiVersion,
+      CanonicalValue(CanonicalValue::Object{
+          {"admission_digest", text(admission.admission_digest().value())},
+          {"cell_id", text(admission.cell_id().value())},
+          {"retained_bundle_id", text(admission.retained_bundle_id().value())},
+          {"graph_revision", text(admission.graph_revision().value())},
+          {"bootstrap_id", text(intent.bootstrap_id.value())},
+          {"bootstrap_generation",
+           count(intent.bootstrap_generation.value(), "bootstrap_generation")},
+          {"target_retained_bundle_id",
+           text(target.retained_bundle_id.value())},
+          {"target_graph_revision", text(target.graph_revision.value())},
+          {"target_scene_id", text(target.scene_revision.scene_id.value())},
+          {"target_scene_revision",
+           count(target.scene_revision.revision_id, "target_scene_revision")},
+          {"target_scene_content_digest",
+           text(target.scene_revision.content_hash.value())},
+          {std::string(semantic_count_name), nonnegative_int64_value(0)},
+      })));
 }
 
 ProjectionBootstrapPrerequisiteQueryDTO AdmissionQuery(
@@ -182,7 +144,7 @@ ProjectionBootstrapPrerequisiteQueryDTO AdmissionQuery(
       admission.graph_revision(),
   };
   if (!query.valid()) {
-    Fail("canonical-empty admission produced an invalid prerequisite query");
+    Fail("admission", core::ProblemKind::invalid_value);
   }
   return query;
 }
@@ -202,9 +164,7 @@ void VerifyAdmission(
       value.retained_bundle_id != admission.retained_bundle_id() ||
       value.cell_graph.cell_id != admission.cell_id() ||
       value.cell_graph.graph_revision != admission.graph_revision()) {
-    Fail(
-        "canonical-empty admission does not exactly match the manager store "
-        "identity");
+    Fail("admission", core::ProblemKind::mismatch);
   }
 }
 
@@ -220,7 +180,7 @@ ManagerBootstrapIntentDTO ManagerIntent(
       {},
   };
   if (!intent.valid() || !HasCoordinatorBootstrapIdShape(bootstrap_id)) {
-    Fail("canonical-empty manager bootstrap intent is invalid");
+    Fail("bootstrap_intent", core::ProblemKind::invalid_value);
   }
   return intent;
 }
@@ -236,7 +196,7 @@ ProjectionBootstrapIntentDTO SceneIntent(
       {},
   };
   if (!intent.valid() || !intent.execution_host_bindings.empty()) {
-    Fail("canonical-empty scene bootstrap intent is invalid");
+    Fail("scene_bootstrap_intent", core::ProblemKind::invalid_value);
   }
   return intent;
 }
@@ -288,7 +248,7 @@ ActiveBundlePublicationRequestDTO PublicationRequest(
           "native_materialization_count"),
   };
   if (!request.valid()) {
-    Fail("canonical-empty publication request is invalid");
+    Fail("publication_request", core::ProblemKind::invalid_value);
   }
   return request;
 }
@@ -308,7 +268,7 @@ std::optional<ActiveBundlePublicationReceiptDTO> ReadPublicationHead(
   const auto inventory =
       stores.active_bundle_publication_store().VerifyIntegrity();
   if (inventory.cell_id != stores.cell_id()) {
-    Fail("active-bundle publication store changed cell identity");
+    Fail("publication_store.cell_id", core::ProblemKind::mismatch);
   }
   if (inventory.receipt_count == 0 &&
       inventory.current_generation.value() == 0U) {
@@ -317,18 +277,14 @@ std::optional<ActiveBundlePublicationReceiptDTO> ReadPublicationHead(
   if (inventory.receipt_count != 1 ||
       inventory.current_generation !=
           ActiveBundlePublicationGeneration(1U)) {
-    Fail(
-        "canonical-empty bootstrap requires an empty or exact generation-1 "
-        "publication head");
+    Fail("publication_store", core::ProblemKind::mismatch);
   }
   const auto read =
       stores.active_bundle_publication_store().ReadActiveBundlePublication(
           inventory.current_generation);
   if (!read.ok() ||
       !IsExactGenerationOneReceipt(read.value(), expected_request)) {
-    Fail(
-        "canonical-empty publication head does not exactly match the "
-        "durable accepted target");
+    Fail("publication_head", core::ProblemKind::mismatch);
   }
   return read.value();
 }
@@ -352,9 +308,7 @@ void RequireExactZeroNativeEvidence(
     const ManagerBootstrapIntentDTO& intent,
     const ManagerBootstrapAcceptedTargetDTO& target) {
   if (!ZeroNativeEvidenceExactlyMatches(evidence, intent, target)) {
-    Fail(
-        "scene owner did not provide exact healthy zero-native bootstrap "
-        "evidence");
+    Fail("bootstrap_evidence", core::ProblemKind::invalid_value);
   }
 }
 
@@ -370,9 +324,7 @@ void RequireExactZeroNativeFinalHealth(
       !health.healthy_for_target(target.canonical_empty_target) ||
       !health.native_projection_health.empty() ||
       !evidence.final_health_bindings_match(health)) {
-    Fail(
-        "scene owner did not provide exact healthy zero-native final "
-        "aggregate");
+    Fail("finalized_aggregate_health", core::ProblemKind::invalid_value);
   }
 }
 
@@ -389,7 +341,7 @@ ManagerBootstrapAcceptedTargetDTO AcceptedTarget(
       accepted.bootstrap_generation != intent.bootstrap_generation ||
       accepted.cell_id != intent.cell_id ||
       !TargetExactlyMatches(target, intent)) {
-    Fail("scene owner returned a mismatched bootstrap Begin acceptance");
+    Fail("scene_owner.begin", core::ProblemKind::mismatch);
   }
   return target;
 }
@@ -402,9 +354,7 @@ ManagerBootstrapAcceptedTargetDTO AcceptedTarget(
       status.bootstrap_generation != intent.bootstrap_generation ||
       status.state != ProjectionBootstrapStatusState::kAccepted ||
       !status.canonical_empty_target.has_value()) {
-    Fail(
-        "scene owner did not report one exact non-uncertain bootstrap "
-        "target");
+    Fail("scene_owner.bootstrap_status", core::ProblemKind::incomplete);
   }
   ManagerBootstrapAcceptedTargetDTO target{
       status.bootstrap_id,
@@ -412,7 +362,7 @@ ManagerBootstrapAcceptedTargetDTO AcceptedTarget(
       *status.canonical_empty_target,
   };
   if (!TargetExactlyMatches(target, intent)) {
-    Fail("scene-owner bootstrap status target mismatches the durable intent");
+    Fail("scene_owner.bootstrap_status", core::ProblemKind::mismatch);
   }
   return target;
 }
@@ -424,18 +374,15 @@ void RequireReadyPrerequisites(
     const auto status =
         scene_owner.ObserveProjectionBootstrapPrerequisites(query);
     if (!status.ready_for(query)) {
-      Fail(
-          "scene-owner canonical-empty bootstrap prerequisites are not "
-          "exactly ready and command-fenced");
+      Fail("scene_owner.prerequisites", core::ProblemKind::not_allowed);
     }
   } catch (const CanonicalEmptyBootstrapCoordinatorError&) {
     throw;
   } catch (const std::exception& error) {
-    Fail(
-        "scene-owner canonical-empty prerequisite observation failed: " +
-        std::string(error.what()));
+    Fail("scene_owner.prerequisites", core::ProblemKind::integrity_failed,
+         StartupCause(error));
   } catch (...) {
-    Fail("scene-owner canonical-empty prerequisite observation failed");
+    Fail("scene_owner.prerequisites", core::ProblemKind::integrity_failed);
   }
 }
 
@@ -451,17 +398,16 @@ ProjectionBootstrapStatusDTO ReadStatus(
     if (!status.presence_valid() ||
         status.bootstrap_id != intent.bootstrap_id ||
         status.bootstrap_generation != intent.bootstrap_generation) {
-      Fail("scene owner returned mismatched bootstrap status");
+      Fail("scene_owner.bootstrap_status", core::ProblemKind::mismatch);
     }
     return status;
   } catch (const CanonicalEmptyBootstrapCoordinatorError&) {
     throw;
   } catch (const std::exception& error) {
-    Fail(
-        "scene-owner bootstrap status observation failed: " +
-        std::string(error.what()));
+    Fail("scene_owner.bootstrap_status", core::ProblemKind::integrity_failed,
+         StartupCause(error));
   } catch (...) {
-    Fail("scene-owner bootstrap status observation failed");
+    Fail("scene_owner.bootstrap_status", core::ProblemKind::integrity_failed);
   }
 }
 
@@ -475,9 +421,7 @@ void RequireExactAcceptedContext(
       !status.canonical_empty_target.has_value() ||
       *status.canonical_empty_target != target.canonical_empty_target ||
       !status.native_rebuild_observations.empty()) {
-    Fail(
-        "scene-owner bootstrap status does not exactly match the durable "
-        "zero-native accepted target");
+    Fail("scene_owner.bootstrap_status", core::ProblemKind::mismatch);
   }
 }
 
@@ -493,7 +437,7 @@ void RequireExactLaterStatus(
       if (!status.bootstrap_evidence.has_value() ||
           status.publication_receipt.has_value() ||
           status.finalized_aggregate_health.has_value()) {
-        Fail("ready bootstrap status carries invalid phase evidence");
+        Fail("scene_owner.bootstrap_status", core::ProblemKind::invalid_value);
       }
       RequireExactZeroNativeEvidence(
           *status.bootstrap_evidence, intent, target);
@@ -506,7 +450,7 @@ void RequireExactLaterStatus(
           *status.publication_receipt != *publication_head ||
           !IsExactGenerationOneReceipt(
               *status.publication_receipt, publication_request)) {
-        Fail("published bootstrap status lacks exact durable publication");
+        Fail("scene_owner.bootstrap_status", core::ProblemKind::incomplete);
       }
       RequireExactZeroNativeEvidence(
           *status.bootstrap_evidence, intent, target);
@@ -519,7 +463,7 @@ void RequireExactLaterStatus(
           *status.publication_receipt != *publication_head ||
           !IsExactGenerationOneReceipt(
               *status.publication_receipt, publication_request)) {
-        Fail("finalized bootstrap status lacks exact durable publication");
+        Fail("scene_owner.bootstrap_status", core::ProblemKind::incomplete);
       }
       RequireExactZeroNativeEvidence(
           *status.bootstrap_evidence, intent, target);
@@ -532,9 +476,7 @@ void RequireExactLaterStatus(
     case ProjectionBootstrapStatusState::kAccepted:
     case ProjectionBootstrapStatusState::kRebuilding:
       if (publication_head.has_value()) {
-        Fail(
-            "accepted or rebuilding bootstrap status cannot follow durable "
-            "publication");
+        Fail("scene_owner.bootstrap_status", core::ProblemKind::not_allowed);
       }
       return;
     case ProjectionBootstrapStatusState::kAbsent:
@@ -579,12 +521,12 @@ PersistedManagerBootstrapAcceptedTarget PersistAcceptedTarget(
     const ManagerBootstrapIntentDTO& intent,
     const ManagerBootstrapAcceptedTargetDTO& target) {
   if (!TargetExactlyMatches(target, intent)) {
-    Fail("bootstrap accepted target cannot be durably recorded");
+    Fail("accepted_target", core::ProblemKind::invalid_value);
   }
   const auto write =
       stores.bootstrap_journal().RecordAcceptedTarget(target);
   if (write.record.accepted_target != target) {
-    Fail("bootstrap journal replayed a different accepted target");
+    Fail("journal.accepted_target", core::ProblemKind::mismatch);
   }
   return write.record;
 }
@@ -605,20 +547,18 @@ CanonicalEmptyBootstrapCoordinator::BeginOrRecover(
   const auto inventory = stores_.StartupInventory();
   if (inventory.bootstrap_journal.cell_id != admission.cell_id() ||
       inventory.active_bundle_publication.cell_id != admission.cell_id()) {
-    Fail("canonical-empty Begin requires exact cell-bound stores");
+    Fail("stores", core::ProblemKind::mismatch);
   }
 
   auto snapshot = stores_.bootstrap_journal().ReadSnapshot();
   if (!snapshot.valid() || snapshot.cell_id != admission.cell_id()) {
-    Fail("canonical-empty bootstrap journal snapshot is invalid");
+    Fail("journal", core::ProblemKind::integrity_failed);
   }
   const bool publication_is_empty =
       inventory.active_bundle_publication.receipt_count == 0 &&
       inventory.active_bundle_publication.current_generation.value() == 0U;
   if (!publication_is_empty) {
-    Fail(
-        "canonical-empty Begin requires an empty publication head before "
-        "the accepted target is durable");
+    Fail("publication_store", core::ProblemKind::not_allowed);
   }
 
   const auto query = AdmissionQuery(admission);
@@ -634,7 +574,7 @@ CanonicalEmptyBootstrapCoordinator::BeginOrRecover(
   if (snapshot.phase == ManagerBootstrapJournalPhase::kEmpty) {
     if (snapshot.intent.has_value() ||
         snapshot.accepted_target.has_value()) {
-      Fail("empty bootstrap journal contains persisted state");
+      Fail("journal", core::ProblemKind::not_allowed);
     }
 
     // This first observation must precede identity minting and persistence.
@@ -643,19 +583,15 @@ CanonicalEmptyBootstrapCoordinator::BeginOrRecover(
     const auto write =
         stores_.bootstrap_journal().EnsureIntent(intent);
     if (!write.inserted || write.record.intent != intent) {
-      Fail(
-          "bootstrap journal did not durably insert the first exact "
-          "intent");
+      Fail("journal.intent", core::ProblemKind::integrity_failed);
     }
   } else {
-    Fail("bootstrap journal is in an unsupported phase");
+    Fail("journal.phase", core::ProblemKind::unsupported);
   }
 
   auto status = ReadStatus(scene_owner_, intent);
   if (status.state != ProjectionBootstrapStatusState::kAbsent) {
-    Fail(
-        "bootstrap Begin recovery found a later or uncertain scene-owner "
-        "state");
+    Fail("scene_owner.bootstrap_status", core::ProblemKind::stale);
   }
 
   // Status absence does not preserve the earlier point observation. Recheck
@@ -666,27 +602,26 @@ CanonicalEmptyBootstrapCoordinator::BeginOrRecover(
   try {
     accepted = scene_owner_.BeginProjectionBootstrap(scene_intent);
   } catch (...) {
-    std::string begin_failure = "non-standard exception";
+    std::optional<core::ErrorDTO> first_cause;
     try {
-      throw;
-    } catch (const std::exception& error) {
-      begin_failure = error.what();
+      std::rethrow_exception(std::current_exception());
+    } catch (const std::exception& first) {
+      first_cause = StartupCause(first);
     } catch (...) {
     }
     // A lost Begin response is the one ambiguous transport outcome this slice
     // can reconcile. Only an exact accepted status is safe to persist.
     try {
       status = ReadStatus(scene_owner_, intent);
-    } catch (const std::exception& status_error) {
-      Fail(
-          "bootstrap Begin failed (" + begin_failure +
-          "); status recovery also failed: " + status_error.what());
+    } catch (const std::exception& second) {
+      Fail("scene_owner.bootstrap_status",
+           core::ProblemKind::integrity_failed,
+           first_cause ? std::move(first_cause)
+                       : std::optional<core::ErrorDTO>(StartupCause(second)));
     }
     if (status.state != ProjectionBootstrapStatusState::kAccepted) {
-      Fail(
-          "bootstrap Begin failed (" + begin_failure +
-          ") without an exact accepted status; outcome is unavailable or "
-          "uncertain");
+      Fail("scene_owner.begin", core::ProblemKind::incomplete,
+           std::move(first_cause));
     }
     return PersistAcceptedTarget(
         stores_, intent, AcceptedTarget(status, intent));
@@ -703,7 +638,7 @@ CanonicalEmptyBootstrapCoordinator::AdvanceOrRecover(
   const auto inventory = stores_.StartupInventory();
   if (inventory.bootstrap_journal.cell_id != admission.cell_id() ||
       inventory.active_bundle_publication.cell_id != admission.cell_id()) {
-    Fail("canonical-empty advance requires exact cell-bound stores");
+    Fail("stores", core::ProblemKind::mismatch);
   }
 
   const auto snapshot = stores_.bootstrap_journal().ReadSnapshot();
@@ -718,9 +653,7 @@ CanonicalEmptyBootstrapCoordinator::AdvanceOrRecover(
       !TargetExactlyMatches(
           snapshot.accepted_target->accepted_target,
           snapshot.intent->intent)) {
-    Fail(
-        "canonical-empty advance requires one exact durable accepted "
-        "target");
+    Fail("journal.accepted_target", core::ProblemKind::missing);
   }
   const auto& intent = snapshot.intent->intent;
   const auto& target = snapshot.accepted_target->accepted_target;
@@ -732,11 +665,11 @@ CanonicalEmptyBootstrapCoordinator::AdvanceOrRecover(
   auto publication_head = std::move(observation.publication_head);
 
   if (status.state == ProjectionBootstrapStatusState::kAbsent) {
-    Fail("durable accepted target is absent from the scene owner");
+    Fail("scene_owner.bootstrap_status", core::ProblemKind::missing);
   }
   if (status.state ==
       ProjectionBootstrapStatusState::kFailedProjectionUncertain) {
-    Fail("scene owner reports uncertain canonical-empty bootstrap state");
+    Fail("scene_owner.bootstrap_status", core::ProblemKind::stale);
   }
   if (status.state == ProjectionBootstrapStatusState::kFinalized) {
     return status;
@@ -752,7 +685,7 @@ CanonicalEmptyBootstrapCoordinator::AdvanceOrRecover(
         target.canonical_empty_target,
     };
     if (!request.valid()) {
-      Fail("canonical-empty rebuild request is invalid");
+      Fail("rebuild_request", core::ProblemKind::invalid_value);
     }
     try {
       const ProjectionBootstrapRebuildResultDTO rebuilt =
@@ -765,7 +698,7 @@ CanonicalEmptyBootstrapCoordinator::AdvanceOrRecover(
           rebuilt.state !=
               ProjectionBootstrapRebuildResultState::kReadyToPublish ||
           !rebuilt.bootstrap_evidence.has_value()) {
-        Fail("scene owner returned mismatched canonical-empty rebuild result");
+        Fail("scene_owner.rebuild", core::ProblemKind::mismatch);
       }
       RequireExactZeroNativeEvidence(
           *rebuilt.bootstrap_evidence, intent, target);
@@ -781,17 +714,17 @@ CanonicalEmptyBootstrapCoordinator::AdvanceOrRecover(
           std::nullopt,
       };
       if (!ready.presence_valid()) {
-        Fail("canonical-empty rebuild result cannot form exact ready status");
+        Fail("scene_owner.rebuild", core::ProblemKind::invalid_value);
       }
       return ready;
     } catch (const CanonicalEmptyBootstrapCoordinatorError&) {
       throw;
     } catch (...) {
-      std::string rebuild_failure = "non-standard exception";
+      std::optional<core::ErrorDTO> first_cause;
       try {
-        throw;
-      } catch (const std::exception& error) {
-        rebuild_failure = error.what();
+        std::rethrow_exception(std::current_exception());
+      } catch (const std::exception& first) {
+        first_cause = StartupCause(first);
       } catch (...) {
       }
       try {
@@ -799,11 +732,11 @@ CanonicalEmptyBootstrapCoordinator::AdvanceOrRecover(
             scene_owner_, stores_, intent, target, publication_request);
         status = std::move(observation.status);
         publication_head = std::move(observation.publication_head);
-      } catch (const std::exception& status_error) {
-        Fail(
-            "bootstrap Rebuild failed (" + rebuild_failure +
-            "); recovery observation also failed: " +
-            status_error.what());
+      } catch (const std::exception& second) {
+        Fail("scene_owner.bootstrap_status",
+             core::ProblemKind::integrity_failed,
+             first_cause ? std::move(first_cause)
+                         : std::optional<core::ErrorDTO>(StartupCause(second)));
       }
       if (status.state ==
               ProjectionBootstrapStatusState::kRebuilding ||
@@ -813,15 +746,14 @@ CanonicalEmptyBootstrapCoordinator::AdvanceOrRecover(
           status.state == ProjectionBootstrapStatusState::kFinalized) {
         return status;
       }
-      Fail(
-          "bootstrap Rebuild failed (" + rebuild_failure +
-          ") without exact later-state evidence");
+      Fail("scene_owner.rebuild", core::ProblemKind::incomplete,
+           std::move(first_cause));
     }
   }
 
   if (status.state == ProjectionBootstrapStatusState::kReadyToPublish) {
     if (!status.bootstrap_evidence.has_value()) {
-      Fail("ready bootstrap status lacks exact rebuild evidence");
+      Fail("scene_owner.bootstrap_status", core::ProblemKind::incomplete);
     }
     if (!publication_head.has_value()) {
       try {
@@ -830,34 +762,30 @@ CanonicalEmptyBootstrapCoordinator::AdvanceOrRecover(
                 publication_request);
         if (!IsExactGenerationOneReceipt(
                 published, publication_request)) {
-          Fail(
-              "publication store returned mismatched canonical-empty "
-              "receipt");
+          Fail("active_publication", core::ProblemKind::mismatch);
         }
         publication_head = published;
       } catch (const CanonicalEmptyBootstrapCoordinatorError&) {
         throw;
       } catch (...) {
-        std::string publish_failure = "non-standard exception";
+        std::optional<core::ErrorDTO> first_cause;
         try {
-          throw;
-        } catch (const std::exception& error) {
-          publish_failure = error.what();
+          std::rethrow_exception(std::current_exception());
+        } catch (const std::exception& first) {
+          first_cause = StartupCause(first);
         } catch (...) {
         }
         try {
           publication_head =
               ReadPublicationHead(stores_, publication_request);
-        } catch (const std::exception& recovery_error) {
-          Fail(
-              "bootstrap publication failed (" + publish_failure +
-              "); durable-head recovery also failed: " +
-              recovery_error.what());
+        } catch (const std::exception& second) {
+          Fail("active_publication", core::ProblemKind::integrity_failed,
+               first_cause ? std::move(first_cause)
+                           : std::optional<core::ErrorDTO>(StartupCause(second)));
         }
         if (!publication_head.has_value()) {
-          Fail(
-              "bootstrap publication failed (" + publish_failure +
-              ") without exact durable receipt evidence");
+          Fail("active_publication", core::ProblemKind::incomplete,
+               std::move(first_cause));
         }
       }
     }
@@ -865,11 +793,11 @@ CanonicalEmptyBootstrapCoordinator::AdvanceOrRecover(
 
   if (status.state != ProjectionBootstrapStatusState::kReadyToPublish &&
       status.state != ProjectionBootstrapStatusState::kPublished) {
-    Fail("scene owner reported an unsupported bootstrap advance state");
+    Fail("scene_owner.bootstrap_status", core::ProblemKind::unsupported);
   }
   if (!status.bootstrap_evidence.has_value() ||
       !publication_head.has_value()) {
-    Fail("canonical-empty Finalize requires exact evidence and publication");
+    Fail("finalize_request", core::ProblemKind::missing);
   }
   RequireExactZeroNativeEvidence(
       *status.bootstrap_evidence, intent, target);
@@ -881,7 +809,7 @@ CanonicalEmptyBootstrapCoordinator::AdvanceOrRecover(
       *publication_head,
   };
   if (!finalize_request.valid()) {
-    Fail("canonical-empty Finalize request is invalid");
+    Fail("finalize_request", core::ProblemKind::invalid_value);
   }
   try {
     const ProjectionBootstrapFinalizeResultDTO finalized =
@@ -896,7 +824,7 @@ CanonicalEmptyBootstrapCoordinator::AdvanceOrRecover(
             ProjectionBootstrapFinalizeResultState::kFinalized ||
         !finalized.bootstrap_evidence.has_value() ||
         !finalized.candidate_aggregate_health.has_value()) {
-      Fail("scene owner returned mismatched canonical-empty Finalize result");
+      Fail("scene_owner.finalize", core::ProblemKind::mismatch);
     }
     RequireExactZeroNativeEvidence(
         *finalized.bootstrap_evidence, intent, target);
@@ -917,17 +845,17 @@ CanonicalEmptyBootstrapCoordinator::AdvanceOrRecover(
         std::nullopt,
     };
     if (!complete.presence_valid()) {
-      Fail("canonical-empty Finalize result cannot form exact final status");
+      Fail("scene_owner.finalize", core::ProblemKind::invalid_value);
     }
     return complete;
   } catch (const CanonicalEmptyBootstrapCoordinatorError&) {
     throw;
   } catch (...) {
-    std::string finalize_failure = "non-standard exception";
+    std::optional<core::ErrorDTO> first_cause;
     try {
-      throw;
-    } catch (const std::exception& error) {
-      finalize_failure = error.what();
+      std::rethrow_exception(std::current_exception());
+    } catch (const std::exception& first) {
+      first_cause = StartupCause(first);
     } catch (...) {
     }
     try {
@@ -935,18 +863,17 @@ CanonicalEmptyBootstrapCoordinator::AdvanceOrRecover(
           scene_owner_, stores_, intent, target, publication_request);
       status = std::move(observation.status);
       publication_head = std::move(observation.publication_head);
-    } catch (const std::exception& status_error) {
-      Fail(
-          "bootstrap Finalize failed (" + finalize_failure +
-          "); recovery observation also failed: " +
-          status_error.what());
+    } catch (const std::exception& second) {
+      Fail("scene_owner.bootstrap_status",
+           core::ProblemKind::integrity_failed,
+           first_cause ? std::move(first_cause)
+                       : std::optional<core::ErrorDTO>(StartupCause(second)));
     }
     if (status.state == ProjectionBootstrapStatusState::kFinalized) {
       return status;
     }
-    Fail(
-        "bootstrap Finalize failed (" + finalize_failure +
-        ") without exact finalized evidence");
+    Fail("scene_owner.finalize", core::ProblemKind::incomplete,
+         std::move(first_cause));
   }
 }
 

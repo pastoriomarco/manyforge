@@ -1,0 +1,1 @@
+{"api_version":"manyforge.engine_link.v2","edge_count":0,"edges":[],"fact":"system_value","subject":{"kind":"io_anomaly","target":{"component_id":"plc"}},"type":"fact","value":{"output_externally_set":5,"output_overwritten":2,"wrong_io_seq_number":3}}

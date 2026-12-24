@@ -84,9 +84,8 @@ enum class ManagerPlannedMaintenanceOutcome {
 struct ManagerPlannedMaintenanceResult final {
   ManagerPlannedMaintenanceOutcome outcome{
       ManagerPlannedMaintenanceOutcome::kFailedBeforeEffect};
-  /// Non-empty exactly for a failed or unknown-effect attempt.
-  std::string failure_code;
-  std::string failure_message;
+  /// A code exactly for a failed or unknown-effect attempt.
+  manyforge::core::ErrorDTO failure_error;
   /// Meaningful exactly for a failed or unknown-effect attempt.
   ManagerApplyEffectDisposition effect_disposition{
       ManagerApplyEffectDisposition::kKnown};

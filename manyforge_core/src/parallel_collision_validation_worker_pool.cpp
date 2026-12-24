@@ -1,3 +1,5 @@
+#include <pthread.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -8,13 +10,13 @@
 #include <manyforge_core/collision/ordered_contact_validation.hpp>
 #include <manyforge_core/collision/parallel_collision_validation_worker_pool.hpp>
 #include <manyforge_core/types/reason_codes.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
-#include <pthread.h>
 
 namespace manyforge::core {
 
@@ -90,11 +92,25 @@ CollisionValidationDecisionBundle inconclusive_bundle() {
   return bundle;
 }
 
-CollisionValidationDecisionBundle exception_bundle(
-    const CollisionWorldSnapshot& snapshot,
-    const char* reason_code,
-    const char* exception_type,
-    const char* exception_message) {
+/// The inconclusive bundle of a pass that threw or whose ordered-contact
+/// summary was invalid: `reason_code` in the record's raw diagnostics and
+/// `cause`, the typed error, in the bundle (C18).
+constexpr char kOrderedContactSummaryInvalid[] = "ordered_contact_summary_invalid";
+
+/// The world and the pass configuration a queued job holds (OD-649). The
+/// configuration carries the pass's occupancy map pin, a revision of the map
+/// the world's source reads. Members go in reverse declaration order, so
+/// every holder drops its pin before its world (whose release may be the
+/// source's last, which wakes the host to tear the map down); never left to
+/// the unspecified order in which a closure's captures are destroyed. A
+/// cancelled job keeps both until its worker returns, on that worker.
+struct PassWorld final {
+  CollisionWorldSnapshotPtr world;
+  std::shared_ptr<CollisionValidationPassConfig> config;
+};
+
+CollisionValidationDecisionBundle exception_bundle(const CollisionWorldSnapshot& snapshot,
+                                                   const char* reason_code, ErrorDTO cause) {
   CollisionValidationDecisionBundle bundle = inconclusive_bundle();
   bundle.borrowed_world_revision = snapshot.revision;
   bundle.final_world_revision = snapshot.revision;
@@ -108,11 +124,26 @@ CollisionValidationDecisionBundle exception_bundle(
   record.result.decision = CollisionDecisionResult::kInconclusiveFail;
   record.result.engine_id = "parallel_collision_validation_worker_pool";
   record.result.raw_diagnostics["reason_code"] = reason_code;
-  record.result.raw_diagnostics["exception_type"] = exception_type;
-  record.result.raw_diagnostics["exception"] = exception_message;
   record.result.collision_world_revision = snapshot.revision;
   bundle.waypoint_records.push_back(std::move(record));
+  bundle.cause = std::move(cause);
   return bundle;
+}
+
+/// A pass's result with the occupancy map revision it pinned (OD-649): the
+/// revision the pass took once admitted (validate_trajectory_impl), none
+/// when it was refused before admission (it pinned nothing).
+CollisionValidationDecisionBundle with_pinned_revision(CollisionValidationDecisionBundle bundle,
+                                                        const std::optional<std::uint64_t> revision) {
+  bundle.decision.occupancy_map_revision = revision;
+  return bundle;
+}
+
+/// The typed error of an invalid ordered-contact summary.
+ErrorDTO summary_invalid(const std::optional<ErrorReason> reason) {
+  auto error = MakeError(kOrderedContactSummaryInvalid);
+  error.reason = reason;
+  return error;
 }
 
 CollisionValidationDecisionBundle run_serial_validation_with_pass_state(
@@ -139,7 +170,7 @@ CollisionValidationDecisionBundle run_serial_validation_with_pass_state(
 
   std::vector<OrderedContactChunkSummary> summaries;
   summaries.push_back(std::move(summary));
-  std::string summary_error;
+  std::optional<ErrorReason> summary_error;
   auto release_violations = merge_contact_release_summaries(
       policy, summaries, trajectory.waypoints.size(), &summary_error,
       pass_config.entering_contact_release_state
@@ -151,13 +182,13 @@ CollisionValidationDecisionBundle run_serial_validation_with_pass_state(
        spring_group_release_violations(policy, finalized.waypoint_records, pass_config)) {
     release_violations.push_back(std::move(violation));
   }
-  if (summary_error.empty()) {
+  if (!summary_error) {
     (void)apply_contact_release_violations(
         policy, release_violations, finalized, &summary_error);
   }
-  if (!summary_error.empty()) {
-    return exception_bundle(snapshot, "ordered_contact_summary_invalid",
-                            "summary_error", summary_error.c_str());
+  if (summary_error) {
+    return exception_bundle(snapshot, kOrderedContactSummaryInvalid,
+                            summary_invalid(summary_error));
   }
   return finalized;
 }
@@ -351,6 +382,7 @@ struct ParallelCollisionValidationWorkerPool::WorkerSlot {
   std::function<void()> job;
   std::thread thread;
   std::shared_ptr<PoolCounters> counters;
+  std::function<void()> job_returned_for_test;  // Config::job_returned_for_test.
 };
 
 ParallelCollisionValidationWorkerPool::ParallelCollisionValidationWorkerPool(Config config)
@@ -366,8 +398,7 @@ ParallelCollisionValidationWorkerPool::ParallelCollisionValidationWorkerPool(Con
   }
   if (config_.validation_wall_timeout > std::chrono::nanoseconds::zero() &&
       (config_.clock == nullptr || config_.scheduler == nullptr)) {
-    throw std::invalid_argument(
-        "positive validation_wall_timeout requires injected clock and scheduler");
+    throw ProblemError(config_.clock == nullptr ? "clock" : "scheduler", ProblemKind::missing);
   }
   try {
     ensure_worker_threads(config_.worker_count);
@@ -412,6 +443,7 @@ void ParallelCollisionValidationWorkerPool::ensure_worker_threads(int count) {
   while (static_cast<int>(worker_slots_.size()) < count) {
     auto slot = std::make_shared<WorkerSlot>();
     slot->counters = counters_;
+    slot->job_returned_for_test = config_.job_returned_for_test;
     slot->thread = std::thread([slot]() { worker_loop(slot); });
     worker_slots_.push_back(std::move(slot));
   }
@@ -547,6 +579,7 @@ void ParallelCollisionValidationWorkerPool::worker_loop(
         slot->counters->active_workers.fetch_add(1, std::memory_order_relaxed);
       }
     }
+    const bool ran = static_cast<bool>(job);
     try {
       if (job) {
         job();
@@ -556,7 +589,12 @@ void ParallelCollisionValidationWorkerPool::worker_loop(
       // output bundle. This guard preserves the pool's liveness if a future
       // bug lets an exception escape.
     }
-    if (job) {
+    if (ran && slot->job_returned_for_test) slot->job_returned_for_test();
+    // The job's captures (its pass's map pin and world, OD-649) go before
+    // the slot counts as drained: a pool admits its next pass only once the
+    // abandoned one pins nothing.
+    job = nullptr;
+    if (ran) {
       slot->counters->active_workers.fetch_sub(1, std::memory_order_relaxed);
       slot->counters->completed_jobs_total.fetch_add(1, std::memory_order_relaxed);
       std::lock_guard<std::mutex> lock(slot->mutex);
@@ -649,8 +687,11 @@ ParallelCollisionValidationWorkerPool::validate_trajectory(
   auto cancel_ref =
       std::shared_ptr<CollisionCancellationToken>(
           &cancel, [](CollisionCancellationToken*) {});
-  return validate_trajectory_impl(snapshot, engine_refs, trajectory, cancel_ref,
-                                  std::move(pass_config), nullptr, std::nullopt);
+  std::optional<std::uint64_t> map_revision;
+  auto bundle = validate_trajectory_impl(snapshot, engine_refs, trajectory, cancel_ref,
+                                         std::move(pass_config), map_revision, nullptr,
+                                         std::nullopt);
+  return with_pinned_revision(std::move(bundle), map_revision);
 }
 
 CollisionValidationDecisionBundle
@@ -665,9 +706,12 @@ ParallelCollisionValidationWorkerPool::validate_trajectory(
   for (const auto& engine : worker_engines) {
     engine_refs.push_back(EngineRef{engine.get(), engine});
   }
-  return validate_trajectory_impl(snapshot, engine_refs, trajectory, cancel, std::move(pass_config),
-                                  std::make_shared<const CollisionWorldSnapshot>(snapshot),
-                                  std::nullopt);
+  std::optional<std::uint64_t> map_revision;
+  auto bundle = validate_trajectory_impl(snapshot, engine_refs, trajectory, cancel,
+                                         std::move(pass_config), map_revision,
+                                         std::make_shared<const CollisionWorldSnapshot>(snapshot),
+                                         std::nullopt);
+  return with_pinned_revision(std::move(bundle), map_revision);
 }
 
 CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validate_trajectory(
@@ -686,17 +730,24 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
     engine_refs.push_back(EngineRef{engine.get(), engine});
   }
   const auto& snapshot_ref = *snapshot;
-  return validate_trajectory_impl(snapshot_ref, engine_refs, trajectory, cancel,
-                                  std::move(pass_config), std::move(snapshot),
-                                  absolute_wall_deadline);
+  std::optional<std::uint64_t> map_revision;
+  auto bundle = validate_trajectory_impl(snapshot_ref, engine_refs, trajectory, cancel,
+                                         std::move(pass_config), map_revision,
+                                         std::move(snapshot), absolute_wall_deadline);
+  return with_pinned_revision(std::move(bundle), map_revision);
 }
 
 CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validate_trajectory_impl(
     const CollisionWorldSnapshot& snapshot,
     const std::vector<ParallelCollisionValidationWorkerPool::EngineRef>& worker_engines,
     const TrajectoryDTO& trajectory, const std::shared_ptr<CollisionCancellationToken>& cancel,
-    CollisionValidationPassConfig pass_config, CollisionWorldSnapshotPtr snapshot_owner,
-    std::optional<TimePoint> absolute_wall_deadline) {
+    CollisionValidationPassConfig pass_config, std::optional<std::uint64_t>& occupancy_map_revision,
+    CollisionWorldSnapshotPtr snapshot_owner, std::optional<TimePoint> absolute_wall_deadline) {
+  // The pass's world (OD-649) is released only after the call lock: it may
+  // be its source's last holder, whose release wakes the host (an eventfd
+  // write). Declared before the lock, so destroyed after it. The pass's map
+  // pins are not: they all go before the call lock is released (below).
+  CollisionWorldSnapshotPtr world_after_lock;
   std::lock_guard<std::mutex> call_lock(validation_call_mutex_);
   if (closing_.load(std::memory_order_acquire)) {
     auto result = inconclusive_bundle();
@@ -740,6 +791,37 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
     last_telemetry_.collision_geometry_count = snapshot.geometry_count;
     return workers_draining_after_timeout_bundle(snapshot, active_workers);
   }
+
+  // Admitted (OD-649): only now does the pass pin its map revision, so a
+  // caller waiting on the call lock or refused while abandoned workers drain
+  // holds none. A pool holds at most one revision at any time (one reader
+  // of the host's budget, OccupancyMapReaders): every pin of a pass, this
+  // read's (and a read's transient pin of a slot it lost) included, is
+  // released before the call lock is: the caller's copies under it (this
+  // parameter's by `pass_pin`, the locals as they go), each worker's before
+  // its job signals completion (the job moves its captures out first), and
+  // an abandoned pass's in its workers, which keep the pool refusing
+  // (reap_abandoned_worker_threads_if_drained, above) until they returned.
+  // No release tail of an earlier pass overlaps a later one's read.
+  //
+  // So no release of a pass makes a futex call under the call lock: under
+  // the bound there is no sleeping capacity waiter. The owner arms its
+  // capacity wait before every attempt to claim a slot (so a release may see
+  // it set), but it sleeps for a slot only after a refused publication,
+  // which needs every slot but the current one pinned (`max_snapshots` =
+  // 2 + readers + the viewer), i.e. more holders at once than the budget
+  // counts. A release that sees the wait armed while the owner is awake
+  // only bumps its word (OwnerWake::Notify: the futex wake only while it
+  // sleeps). The world, which holds no pin, goes after the lock.
+  world_after_lock = snapshot_owner;
+  if (!pass_config.occupancy_map) pass_config.occupancy_map = read_occupancy_map(snapshot);
+  if (snapshot.occupancy_map_source && pass_config.occupancy_map) {
+    occupancy_map_revision = pass_config.occupancy_map->revision;
+  }
+  struct PassPinRelease final {
+    CollisionValidationPassConfig& config;
+    ~PassPinRelease() { config.occupancy_map.reset(); }
+  } const pass_pin{pass_config};
 
   std::vector<EngineRef> available_engines;
   available_engines.reserve(worker_engines.size());
@@ -812,16 +894,11 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
             snapshot, *engine_ref.ptr, trajectory, *cancel, pass_config);
       } catch (const std::exception& e) {
         return exception_bundle(
-            snapshot,
-            reason_codes::kCollisionValidationSerialFallbackException,
-            "std_exception",
-            e.what());
+            snapshot, reason_codes::kCollisionValidationSerialFallbackException,
+            CauseOf(e, reason_codes::kCollisionValidationSerialFallbackException, {}));
       } catch (...) {
-        return exception_bundle(
-            snapshot,
-            reason_codes::kCollisionValidationSerialFallbackException,
-            reason_codes::kUnknownNonStdException,
-            reason_codes::kUnknownNonStdException);
+        return exception_bundle(snapshot, reason_codes::kCollisionValidationSerialFallbackException,
+                                MakeError(reason_codes::kUnknownNonStdException));
       }
     };
 
@@ -846,12 +923,11 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
       state->outputs.resize(1);
       ValidationDeadlineAlarm deadline_alarm(*config_.clock, *config_.scheduler, wall_deadline,
                                              state, cancel);
-      auto snapshot_copy = snapshot_owner
-                               ? snapshot_owner
-                               : std::make_shared<const CollisionWorldSnapshot>(snapshot);
+      PassWorld pass{snapshot_owner ? snapshot_owner
+                                    : std::make_shared<const CollisionWorldSnapshot>(snapshot),
+                     std::make_shared<CollisionValidationPassConfig>(pass_config)};
+      world_after_lock = pass.world;
       auto trajectory_copy = std::make_shared<TrajectoryDTO>(trajectory);
-      auto pass_config_copy =
-          std::make_shared<CollisionValidationPassConfig>(pass_config);
       const auto counters = counters_;
       ensure_worker_threads(1);
       {
@@ -859,25 +935,27 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
         auto slot = worker_slots_.front();
         {
           std::lock_guard<std::mutex> slot_lock(slot->mutex);
-          slot->job = [state, snapshot_copy, trajectory_copy, pass_config_copy, engine_ref, cancel,
+          slot->job = [state, pass, trajectory_copy, engine_ref, cancel,
                        counters]() mutable {
             PendingJobCompletion completion(state);
+            // The pass's pin and world go before completion signals.
+            const PassWorld held = std::move(pass);
             WorkerOut out;
             out.worker_index = 0;
             out.range_begin = 0;
             const auto worker_t0 = steady_now_ns();
             try {
               out.bundle = run_serial_validation_with_pass_state(
-                  *snapshot_copy, *engine_ref.ptr, *trajectory_copy, *cancel,
-                  *pass_config_copy);
+                  *held.world, *engine_ref.ptr, *trajectory_copy, *cancel,
+                  *held.config);
             } catch (const std::exception& e) {
               out.bundle = exception_bundle(
-                  *snapshot_copy, reason_codes::kCollisionValidationSerialFallbackException,
-                  "std_exception", e.what());
+                  *held.world, reason_codes::kCollisionValidationSerialFallbackException,
+                  CauseOf(e, reason_codes::kCollisionValidationSerialFallbackException, {}));
             } catch (...) {
               out.bundle = exception_bundle(
-                  *snapshot_copy, reason_codes::kCollisionValidationSerialFallbackException,
-                  reason_codes::kUnknownNonStdException, reason_codes::kUnknownNonStdException);
+                  *held.world, reason_codes::kCollisionValidationSerialFallbackException,
+                  MakeError(reason_codes::kUnknownNonStdException));
             }
             out.wall_ns = steady_now_ns() - worker_t0;
             if (out.bundle.cancelled) {
@@ -1022,14 +1100,17 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
     cursor += len;
   }
 
-  auto snapshot_shared = snapshot_owner ? std::move(snapshot_owner)
-                                        : std::make_shared<const CollisionWorldSnapshot>(snapshot);
+  // Not const (as the serial pass's): each job's copy is moved out and
+  // dropped before its completion signals, which a const copy would only
+  // copy, leaving the job holding the pin until the worker destroys it.
+  PassWorld pass{snapshot_owner ? std::move(snapshot_owner)
+                                : std::make_shared<const CollisionWorldSnapshot>(snapshot),
+                 std::make_shared<CollisionValidationPassConfig>(pass_config)};
+  world_after_lock = pass.world;
   auto trajectory_shared = std::make_shared<TrajectoryDTO>(trajectory);
-  auto pass_config_shared =
-      std::make_shared<CollisionValidationPassConfig>(pass_config);
   const bool ordered_contact_path = tracked_contact_present;
 
-  auto run_worker = [snapshot_shared, trajectory_shared, pass_config_shared, cancel,
+  auto run_worker = [pass, trajectory_shared, cancel,
                      ordered_contact_path](int worker_index, EngineRef engine_ref, int range_begin,
                                            int range_end) -> WorkerOut {
     WorkerOut out;
@@ -1037,35 +1118,31 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
     out.range_begin = range_begin;
     const auto t0 = steady_now_ns();
     try {
-      CollisionValidationPassConfig per_worker_cfg = *pass_config_shared;
+      CollisionValidationPassConfig per_worker_cfg = *pass.config;
       CollisionValidationCoordinator coord(std::move(per_worker_cfg));
       if (ordered_contact_path) {
         out.bundle = coord.query_trajectory_range_unclassified(
-            *snapshot_shared, *engine_ref.ptr, *trajectory_shared,
+            *pass.world, *engine_ref.ptr, *trajectory_shared,
             static_cast<std::size_t>(range_begin), static_cast<std::size_t>(range_end), *cancel);
         out.ordered_contact_summary = summarize_ordered_contact_chunk(
-            pass_config_shared->effective_policy_snapshot(), out.bundle.waypoint_records,
+            pass.config->effective_policy_snapshot(), out.bundle.waypoint_records,
             static_cast<std::size_t>(range_begin), static_cast<std::size_t>(range_end),
-            pass_config_shared.get());
+            pass.config.get());
       } else {
         out.bundle = coord.validate_trajectory_range(
-            *snapshot_shared, *engine_ref.ptr, *trajectory_shared,
+            *pass.world, *engine_ref.ptr, *trajectory_shared,
             static_cast<std::size_t>(range_begin), static_cast<std::size_t>(range_end), *cancel);
       }
     } catch (const std::exception& e) {
       out.worker_exception = true;
       out.bundle =
-          exception_bundle(*snapshot_shared,
-                           reason_codes::kCollisionValidationWorkerException,
-                           "std_exception",
-                           e.what());
+          exception_bundle(*pass.world, reason_codes::kCollisionValidationWorkerException,
+                           CauseOf(e, reason_codes::kCollisionValidationWorkerException, {}));
     } catch (...) {
       out.worker_exception = true;
       out.bundle =
-          exception_bundle(*snapshot_shared,
-                           reason_codes::kCollisionValidationWorkerException,
-                           reason_codes::kUnknownNonStdException,
-                           reason_codes::kUnknownNonStdException);
+          exception_bundle(*pass.world, reason_codes::kCollisionValidationWorkerException,
+                           MakeError(reason_codes::kUnknownNonStdException));
     }
     out.wall_ns = steady_now_ns() - t0;
     return out;
@@ -1096,7 +1173,10 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
         slot->job = [call_state, run_worker, counters, w, engine_ref, range_begin,
                      range_end]() mutable {
           PendingJobCompletion completion(call_state);
-          auto out = run_worker(w, engine_ref, range_begin, range_end);
+          // The pass's pin and world (in run_worker) go before completion
+          // signals.
+          const auto worker = std::move(run_worker);
+          auto out = worker(w, engine_ref, range_begin, range_end);
           if (out.bundle.cancelled) {
             counters->cancelled_jobs_total.fetch_add(1, std::memory_order_relaxed);
           }
@@ -1163,14 +1243,14 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
     std::vector<SupportContactEvaluationStateMap> expected_exit_states(outputs.size());
     auto prefix_state = pass_config.entering_support_contact_state.value_or(
         initial_support_contact_state(effective_policy));
-    std::string summary_error;
+    std::optional<ErrorReason> summary_error;
     for (std::size_t i = 0; i < outputs.size(); ++i) {
       entering_states[i] = prefix_state;
       ordered_contact_summaries.push_back(outputs[i].ordered_contact_summary);
       if (!advance_support_contact_state(outputs[i].ordered_contact_summary, prefix_state,
                                          &summary_error)) {
-        return exception_bundle(snapshot, "ordered_contact_summary_invalid", "summary_error",
-                                summary_error.c_str());
+        return exception_bundle(snapshot, kOrderedContactSummaryInvalid,
+                                summary_invalid(summary_error));
       }
       expected_exit_states[i] = prefix_state;
     }
@@ -1192,33 +1272,35 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
         {
           std::lock_guard<std::mutex> slot_lock(slot->mutex);
           slot->job =
-              [phase_outputs, finalize_state, pass_config_shared, snapshot_shared,
+              [phase_outputs, finalize_state, pass,
                trajectory_shared, entering_state = entering_states[static_cast<std::size_t>(w)],
                expected_exit = expected_exit_states[static_cast<std::size_t>(w)], w]() mutable {
                 PendingJobCompletion completion(finalize_state);
+                // The pass's pin and world go before completion signals.
+                const PassWorld held = std::move(pass);
                 auto& out = (*phase_outputs)[static_cast<std::size_t>(w)];
                 const auto finalize_t0 = steady_now_ns();
                 try {
-                  CollisionValidationCoordinator coordinator(*pass_config_shared);
+                  CollisionValidationCoordinator coordinator(*held.config);
                   out.bundle = coordinator.finalize_prequeried_range(
-                      *snapshot_shared, *trajectory_shared, std::move(out.bundle), entering_state,
+                      *held.world, *trajectory_shared, std::move(out.bundle), entering_state,
                       &out.exiting_support_state);
                   if (out.exiting_support_state != expected_exit) {
                     out.worker_exception = true;
                     out.bundle = exception_bundle(
-                        *snapshot_shared, "ordered_contact_summary_state_mismatch", "summary_error",
-                        "worker final state differed from bounded summary");
+                        *held.world, "ordered_contact_summary_state_mismatch",
+                        summary_invalid(ErrorReason::ordered_contact_summary_state_mismatch));
                   }
                 } catch (const std::exception& e) {
                   out.worker_exception = true;
-                  out.bundle = exception_bundle(*snapshot_shared,
-                                                "ordered_contact_rule_finalize_exception",
-                                                "std_exception", e.what());
+                  out.bundle =
+                      exception_bundle(*held.world, "ordered_contact_rule_finalize_exception",
+                                       CauseOf(e, "ordered_contact_rule_finalize_exception", {}));
                 } catch (...) {
                   out.worker_exception = true;
-                  out.bundle = exception_bundle(
-                      *snapshot_shared, "ordered_contact_rule_finalize_exception",
-                      reason_codes::kUnknownNonStdException, reason_codes::kUnknownNonStdException);
+                  out.bundle =
+                      exception_bundle(*held.world, "ordered_contact_rule_finalize_exception",
+                                       MakeError(reason_codes::kUnknownNonStdException));
                 }
                 out.wall_ns += steady_now_ns() - finalize_t0;
               };
@@ -1271,6 +1353,9 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
   bool ordered_worker_exception = false;
   for (const auto& out : outputs) {
     ordered_worker_exception = ordered_worker_exception || out.worker_exception;
+    if (!merged.cause && out.bundle.cause) {
+      merged.cause = out.bundle.cause;
+    }
     if (out.bundle.scene_changed_during_validation) {
       revision_mismatch = true;
     }
@@ -1396,7 +1481,7 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
   merged.decision.first_failing_time_ns = first_failing_time_ns;
   merged.decision.collision_world_revision = snapshot.revision;
   if (ordered_contact_path && !cancelled && !ordered_worker_exception) {
-    std::string summary_error;
+    std::optional<ErrorReason> summary_error;
     auto release_violations = merge_contact_release_summaries(
         effective_policy, ordered_contact_summaries, trajectory.waypoints.size(), &summary_error,
         pass_config.entering_contact_release_state ? &*pass_config.entering_contact_release_state
@@ -1408,11 +1493,12 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
          spring_group_release_violations(effective_policy, merged.waypoint_records, pass_config)) {
       release_violations.push_back(std::move(violation));
     }
-    if (summary_error.empty()) {
+    if (!summary_error) {
       (void)apply_contact_release_violations(effective_policy, release_violations, merged,
                                              &summary_error);
     }
-    if (!summary_error.empty()) {
+    if (summary_error) {
+      merged.cause = summary_invalid(summary_error);
       merged.decision.accepted = false;
       merged.decision.severity = CollisionDecisionSeverity::kBlock;
       merged.decision.action = CollisionDecisionAction::kInconclusive;
@@ -1420,7 +1506,6 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
         auto& first = merged.waypoint_records.front();
         first.result.decision = CollisionDecisionResult::kInconclusiveFail;
         first.produced_decision_change = true;
-        first.result.raw_diagnostics["ordered_contact_summary_error"] = summary_error;
         merged.decision.first_failing_waypoint = first.waypoint_index;
         merged.decision.first_failing_time_ns = first.time_from_start_ns;
       }
@@ -1555,7 +1640,7 @@ int resolve_validation_collision_workers(int configured_value, bool deployment_d
   const int upper_bound = std::max(1, max_workers);
   if (deployment_declared) {
     if (configured_value < 1 || configured_value > upper_bound) {
-      throw std::invalid_argument("declared validation collision worker count is outside capacity");
+      throw ProblemError("validation_collision_workers", ProblemKind::out_of_range);
     }
     return configured_value;
   }

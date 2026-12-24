@@ -1,4 +1,4 @@
-# Execution Control WebSocket (v5)
+# Execution Control WebSocket
 
 `/ws/control` is ManyForge's low-latency command and authoritative-status
 session for the first-party UI and compatible external clients. Composer
@@ -15,7 +15,7 @@ session.
 
 | Property | Value |
 |---|---:|
-| Protocol/schema version | `manyforge.execution_control.v6` |
+| Protocol/schema version | `manyforge.execution_control.v7` |
 | Heartbeat challenge period | 250 ms |
 | Delayed classification | 500 ms without a confirmed heartbeat |
 | Stale command cutoff | 1,000 ms without a confirmed heartbeat |
@@ -56,7 +56,15 @@ on its existing event-pump wake; no extra polling connection or cold-state
 rebuild is involved. An empty list clears prior samples. The browser applies
 samples only to an executing operation with matching number and revision;
 lifecycle, Stop and terminal state always take precedence. Unchanged
-progress produces no control publication.
+progress produces no control publication. The same list is served by `GET
+/api/execution/operation-progress`.
+
+The `history` shell fact gives the newest committed History watermark as
+`{application_start_id, last_sequence}`. The sequence is a JSON safe integer
+and belongs to the Manager start named by the fact. A snapshot carries the
+latest watermark or `null` when unavailable. Cold deltas carry changes to
+the watermark. Clients read committed rows after their last sequence over
+the History API.
 
 ## Cell facts
 
@@ -75,7 +83,7 @@ host's component model can't be read, each of the four keys below is `null`
 | `cell_latch` | `{latched, causes[]: {component_id, kind, fault?, stop?, reason?}}`; `reason.code` is `stop_unconfirmed` while a component's last Stop is not confirmed | `GET /api/cell/latch` |
 | `io_signals` | list of every `SignalSample` (`signal_id`, `value`, `source`, `age_ns`, `fresh`, `controller_owned`) | `GET /api/io` |
 | `run_readiness` | `{can_execute, can_resume, motion_clear, blocked_reasons[]}` | `GET /api/program/readiness` |
-| `global_rules` | list of `{rule_id, state, keys, unavailable_reason?}` per global interrupt rule; `null` until the rule catalogue is known | — |
+| `global_rules` | list of `{rule_id, state, keys, unavailable_reason?}` per global interrupt rule; `null` until the rule catalogue is known | `GET /api/execution/global-rules` |
 
 `global_rules` comes from the execution host's event stream, like
 `operation_progress`, and changes publish on the same wake.
@@ -90,8 +98,9 @@ availability:
   immediately after `server_hello` and continues while backend state is
   synchronizing or unavailable.
 - Each challenge carries `semantic_status` equal to `current`,
-  `synchronizing`, or `unavailable`. A non-current status has one bounded
-  `semantic_reason` and no command freshness. A current status has one opaque
+  `synchronizing`, or `unavailable`. A non-current status has one
+  `semantic_reason`, an error catalog token the browser renders, and no
+  command freshness. A current status has one opaque
   backend `freshness` context and no reason.
 - Heartbeat never reads an owner, builds Component Overview, reduces or
   serializes full state, appends History, performs Viewer work, or updates a
@@ -104,7 +113,8 @@ changing semantic state.
 
 ## Session flow
 
-1. The client sends one `client_hello` naming exactly v4, a stable browser
+1. The client sends one `client_hello` naming exactly the protocol version in
+   the table above, a stable browser
    incarnation, and a bounded source label. The browser identity survives a
    socket reconnect so one incident can be resolved without creating a second
    activation; it grants no authority.
@@ -115,7 +125,7 @@ changing semantic state.
    `snapshot` follows as soon as the backend projection is current. Heartbeat
    remains live if that takes longer than the stale threshold.
 3. The server retains at most one unanswered challenge. The client echoes it
-   with its next contiguous client sequence. A paused client cannot accumulate
+   with its next client sequence. A paused client cannot accumulate
    heartbeat history or receive a catch-up burst.
 4. A `command` carries the same session number and client sequence in its
    outer message and a closed `manyforge.execution_command.v2` envelope. The
@@ -139,8 +149,10 @@ changing semantic state.
    authoritative lifecycle state continues to stream independently. The
    browser imposes no lifecycle timeout, holds no backend state behind the
    receipt, and rejects an unresolved receipt if the session disconnects.
-7. Server messages after hello have one increasing sequence in actual wire
-   order. No in-band resynchronization or replay of motion or commands
+7. The socket is ordered and lossless, so the protocol version is checked once,
+   in the two hello messages; every later message carries no `schema_version`,
+   and no receiver checks a sequence for gaps or repeats (C22). Server
+   messages after hello carry one increasing sequence in actual wire order. No in-band resynchronization or replay of motion or commands
    exists: a client that loses its session reconnects and receives current
    state only. When the application ends, every session ends with it; after
    the next start, `server_hello` names the new `application_start_id`.
@@ -178,9 +190,15 @@ They keep independent heartbeat alive and recover from one coherent current
 capture in the existing source loop; no browser churn or command retry is
 required. Recorder failure is observable in bounded diagnostics and logs.
 Server message kinds are `server_hello`, `heartbeat_challenge`, `snapshot`,
-`delta`, and `command_receipt`. Exact closed DTO validation
+`delta`, `command_receipt`, and `error`. `error` is sent once, without
+blocking, just before the server closes the link for a broken exchange rule
+(a state credit that does not name the outstanding state, a heartbeat echo
+that does not name the one outstanding challenge, or a client hello whose
+version is not the supported one: rule `hello_version_unsupported`). It carries the typed error
+`control_link_closed` with reason `protocol_violation` and details `rule`,
+`expected`, `received`. Exact closed DTO validation
 is owned by `manyforge_headless_api/control_protocol.py`. Unknown fields,
-another session/version, sequence gaps, stale freshness, size excess, and rate
+another session, stale freshness, size excess, and rate
 excess fail closed before ordinary owner state changes.
 
 For a `delta`, `control` and owner `state_sequence` are present together.
@@ -300,7 +318,7 @@ WebSocket command, formed from its session and client sequence) and, for a
 Program runner command (Execute, group Run and Resume, handover, Execute after
 Halt, Discard Halt, Reset, Program-value writes, manual results, recovery
 actions), the runner's command row in `command` (else `null`). The row's
-`step` and `end` (`outcome`, typed `code`, `details`) are then read from
+`step` and `end` (`outcome`; `error`, the typed error whole, null when it succeeded) are then read from
 `runner_commands` of the Program cycle in the state stream (or `GET
 /api/cycle/status`), found by `request_key`: `in_progress` is the command
 holding the runner, `ended` the last eight ended rows, newest first. A

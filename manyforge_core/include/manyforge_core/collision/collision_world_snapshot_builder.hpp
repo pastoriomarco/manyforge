@@ -45,6 +45,10 @@ inline constexpr std::string_view kCollisionWorldContentIdentityDomain = "collis
 ///     kind and no unrelated primitive dimensions; mesh / compound
 ///     geometries carry `source_uri` or `source_hash` and no primitive
 ///     dimensions.
+///   - An occupancy-map body (OD-649) is `occupancy/<map_id>` with exactly one
+///     kOcTree geometry, which carries no dimensions, `source_uri` or
+///     `source_hash` (its content is bound per query, never part of the
+///     world); kOcTree belongs to no other body; at most one occupancy body.
 ///   - A present `parent_body_id` belongs only to a scene-resource body,
 ///     names an existing component-model body, and uses the normative body-id
 ///     form. Other owner categories do not carry a parent.
@@ -102,8 +106,9 @@ class CollisionWorldSnapshotBuilder {
   /// hashed, and ready to be wrapped in
   /// `std::make_shared<const CollisionWorldSnapshot>(...)`.
   ///
-  /// On failure: `Result::Err` with `ErrorCode::kInvariantViolation`
-  /// and an `ErrorDTO::detail` carrying a human-readable explanation.
+  /// On failure: `Result::Err` with `invariant_violation` and its typed
+  /// problem (the field path, with the body id where one is at hand); a
+  /// content-identity failure carries the identity error as its cause.
   /// The builder is left in an unspecified state; do not reuse it
   /// after a failed `build()`.
   [[nodiscard]] Result<CollisionWorldSnapshot> build();

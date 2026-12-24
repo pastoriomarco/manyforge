@@ -62,16 +62,19 @@ XArmRobotController make_xarm_robot_controller(rclcpp::Node &node, core::IClock 
       std::make_shared<XArmRobotStatesTransport>(node, inputs.driver_namespace, clock, ros_owner);
   made.driver = std::make_shared<XArmDriverServices>(node, inputs.driver_namespace, ros_owner);
   made.plugin_controllers = std::make_shared<XArmPluginControllers>(
-      node, inputs.driver_namespace, inputs.controller_manager, ros_owner);
+      node, inputs.driver_namespace, inputs.controller_switch, ros_owner);
   made.owner = std::make_shared<XArmOwnerAdapter>(XArmOwnerAdapterPorts{
       made.robot_states, made.driver, std::move(inputs.lane), std::move(inputs.restart_driver),
       [address = inputs.address, probe = inputs.settings.reboot_probe_interval] {
         return xarm_controller_reachable(address, probe);
       },
       [](const std::chrono::nanoseconds duration) { std::this_thread::sleep_for(duration); },
-      &clock, std::move(inputs.io_sink), inputs.settings.reboot_wait,
+      &clock, inputs.settings.reboot_wait,
       inputs.settings.reboot_probe_interval, inputs.lifecycle_command_timeout,
-      std::move(inputs.launch_settling)});
+      std::move(inputs.launch_settling), std::move(inputs.load_controllers),
+      std::move(inputs.controller_load_ended),
+      [status = made.robot_states](std::optional<std::int64_t> seen, std::chrono::nanoseconds wait,
+                                   std::stop_token stop) { status->WaitForReportAfter(seen, wait, stop); }});
   made.io_states =
       std::make_shared<XArmIoStatesTransport>(node, inputs.driver_namespace, clock, made.owner, ros_owner);
   return made;

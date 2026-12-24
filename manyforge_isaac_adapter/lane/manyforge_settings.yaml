@@ -41,9 +41,8 @@ reset_position_writer:
   interface_name: position
   acknowledged_on: joint_commands_topic
 
-# The Isaac scenes place every robot in the cell frame `universe`; the
-# component's `<frame_prefix>world` hangs from it at identity (a static
-# transform the launch publishes, as before v2).
+# The execution host publishes the cell frame at identity under Isaac's
+# `universe` frame and each root component at its pose in the cell.
 world_parent_frame: universe
 
 # Gripper transports (the tools' `lanes.isaac` rows pick one):

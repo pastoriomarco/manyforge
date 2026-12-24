@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <manyforge_core/types/json_value.hpp>
 #include <manyforge_core/types/retained_product.hpp>
 #include <memory>
 #include <optional>
@@ -89,6 +90,10 @@ struct ProgramExecutionNodeDTO final {
   /// Direct signal references derived from this exact captured node.
   std::vector<ProgramSignalReferenceDTO> signal_references{};
 
+  /// Apply checks a key source without reading its mutable current value.
+  enum class BlendZone { kExact, kPositive, kKeyBound };
+  BlendZone blend_zone{BlendZone::kExact};
+
   friend bool operator==(const ProgramExecutionNodeDTO&, const ProgramExecutionNodeDTO&) = default;
 };
 
@@ -145,6 +150,18 @@ struct ProgramBlackboardKeyDeclarationDTO final {
 };
 
 struct ProgramIoConditionProjectionDTO;
+
+/// Apply-time projection of a verified desired route. Entries retain the
+/// escalation order. Each stage records whether its command is motion-controlled.
+/// No active configuration, lifecycle generation or runtime Stop authority.
+struct DesiredMotionStopDefaultsDTO final {
+  DesiredControlBindingRouteDTO route;
+  struct Stage final {
+    bool motion_controlled{};
+    std::optional<JsonObjectDTO> parameters;
+  };
+  std::vector<Stage> stages;
+};
 
 /// Opaque, immutable resolution context of one captured Program run: the
 /// sealed Program and Program Binding the product resolver verified at the

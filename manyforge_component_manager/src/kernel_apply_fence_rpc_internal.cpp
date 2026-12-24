@@ -1,5 +1,8 @@
 #include "kernel_apply_fence_rpc_internal.hpp"
+#include "rpc_link_error_internal.hpp"
 #include <manyforge_component_manager/kernel_cell_admission_rpc_internal.hpp>
+
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <array>
 #include <bit>
@@ -17,20 +20,39 @@ namespace {
 
 namespace core = manyforge::core;
 
-// Version 3 (physical scopes) and 6 (provider scopes) carry the request
+// Version 8 (physical scopes) and 7 (provider scopes) carry the request
 // key in place of the request id and owner epoch, numeric Apply ids, and
-// no owner epoch in the execution-host epoch; 2 and 5 are refused.
+// no owner epoch in the execution-host epoch; a typed failure travels as its
+// LinkError table. 2 to 6 are refused (4 was the lineage-carrying version;
+// a version token is never reused).
 constexpr std::array<std::uint8_t, 8U> kMagic{'M', 'F', 'N', 'K',
-                                              'A', 'F', 'R', '3'};
+                                              'A', 'F', 'R', '8'};
 constexpr auto kProviderMagic = [] {
   auto value = kMagic;
-  value.back() = '6';
+  value.back() = '7';
   return value;
 }();
 constexpr std::size_t kMaximumCollectionEntries = 4096U;
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw std::invalid_argument("Kernel Apply-fence RPC codec: " + detail);
+// A packet that breaks its wire shape, or a record that breaks its rules:
+// the typed problem of the field at `path` (OD-516 (3.1)).
+[[noreturn]] void Fail(const std::string_view path,
+                       const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
+}
+
+[[nodiscard]] core::ErrorDTO UnpackError(const std::string &bytes,
+                                         const std::string_view path) {
+  if (bytes.empty()) Fail(path, core::ProblemKind::empty);
+  flatbuffers::Verifier verifier(
+      reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
+  if (!verifier.VerifyBuffer<manyforge::link::LinkError>(nullptr))
+    Fail(path, core::ProblemKind::syntax);
+  const auto *table =
+      flatbuffers::GetRoot<manyforge::link::LinkError>(bytes.data());
+  core::ErrorDTO error;
+  table->UnPackTo(&error);
+  return error;
 }
 
 class Writer final {
@@ -72,7 +94,7 @@ public:
 
   void String(const std::string_view value) {
     if (value.size() > std::numeric_limits<std::uint32_t>::max()) {
-      Fail("string exceeds the wire length domain");
+      Fail("packet", core::ProblemKind::too_large);
     }
     U32(static_cast<std::uint32_t>(value.size()));
     RequireSpace(value.size());
@@ -81,7 +103,7 @@ public:
 
   [[nodiscard]] std::string Finish() && {
     if (bytes_.size() > kMaximumKernelApplyFenceRpcPacketBytes) {
-      Fail("encoded packet exceeds its byte bound");
+      Fail("packet", core::ProblemKind::too_large);
     }
     return std::move(bytes_);
   }
@@ -89,7 +111,7 @@ public:
 private:
   void RequireSpace(const std::size_t additional) const {
     if (additional > kMaximumKernelApplyFenceRpcPacketBytes - bytes_.size()) {
-      Fail("encoded packet exceeds its byte bound");
+      Fail("packet", core::ProblemKind::too_large);
     }
   }
 
@@ -102,7 +124,7 @@ public:
   explicit Reader(const std::string_view bytes) : bytes_(bytes) {
     if (bytes_.empty() ||
         bytes_.size() > kMaximumKernelApplyFenceRpcPacketBytes) {
-      Fail("packet is empty or oversized");
+      Fail("packet", core::ProblemKind::syntax);
     }
     const auto magic = bytes_.substr(0U, kMagic.size());
     provider_format_ =
@@ -112,7 +134,7 @@ public:
     if (!provider_format_ &&
         magic != std::string_view(reinterpret_cast<const char *>(kMagic.data()),
                                   kMagic.size()))
-      Fail("packet magic or version differs");
+      Fail("packet", core::ProblemKind::version_unsupported);
     offset_ = kMagic.size();
   }
 
@@ -128,7 +150,7 @@ public:
   [[nodiscard]] bool Boolean() {
     const auto value = Byte();
     if (value > 1U) {
-      Fail("boolean field is noncanonical");
+      Fail("packet", core::ProblemKind::not_canonical);
     }
     return value == 1U;
   }
@@ -163,16 +185,16 @@ public:
 
   void Finish(bool provider_scope = false) const {
     if (provider_scope != provider_format_)
-      Fail("packet version differs from scope kind");
+      Fail("packet", core::ProblemKind::mismatch);
     if (offset_ != bytes_.size()) {
-      Fail("packet has trailing fields");
+      Fail("packet", core::ProblemKind::not_canonical);
     }
   }
 
 private:
   void Require(const std::size_t size) const {
     if (size > bytes_.size() - offset_) {
-      Fail("packet ended inside a field");
+      Fail("packet", core::ProblemKind::incomplete);
     }
   }
 
@@ -238,7 +260,7 @@ template <typename Value, typename Encode>
 void WriteVector(Writer &writer, const std::vector<Value> &values,
                  Encode encode) {
   if (values.size() > kMaximumCollectionEntries) {
-    Fail("collection exceeds its entry bound");
+    Fail("packet", core::ProblemKind::cardinality);
   }
   writer.U32(static_cast<std::uint32_t>(values.size()));
   for (const auto &value : values) {
@@ -250,7 +272,7 @@ template <typename Value, typename Decode>
 [[nodiscard]] std::vector<Value> ReadVector(Reader &reader, Decode decode) {
   const auto size = static_cast<std::size_t>(reader.U32());
   if (size > kMaximumCollectionEntries) {
-    Fail("collection exceeds its entry bound");
+    Fail("packet", core::ProblemKind::cardinality);
   }
   std::vector<Value> result;
   result.reserve(size);
@@ -261,42 +283,18 @@ template <typename Value, typename Decode>
 }
 
 void WriteError(Writer &writer, const core::ErrorDTO &error) {
-  if (error.code.empty() || error.message.empty() ||
-      error.details.size() > kMaximumCollectionEntries) {
-    Fail("cannot encode an invalid error");
-  }
-  writer.String(error.code);
-  writer.String(error.message);
-  writer.U32(static_cast<std::uint32_t>(error.details.size()));
-  for (const auto &[name, value] : error.details) {
-    writer.String(name);
-    writer.String(value);
-  }
+  // The typed error whole, as the schema's LinkError table (C7, C19).
+  writer.String(PackRpcLinkError(error));
 }
 
 [[nodiscard]] core::ErrorDTO ReadError(Reader &reader) {
-  core::ErrorDTO error{reader.String(), reader.String(), {}};
-  const auto count = static_cast<std::size_t>(reader.U32());
-  if (count > kMaximumCollectionEntries) {
-    Fail("error details exceed their entry bound");
-  }
-  for (std::size_t index = 0U; index < count; ++index) {
-    auto name = reader.String();
-    auto value = reader.String();
-    if (!error.details.emplace(std::move(name), std::move(value)).second) {
-      Fail("error details repeat a key");
-    }
-  }
-  if (error.code.empty() || error.message.empty()) {
-    Fail("decoded error is invalid");
-  }
-  return error;
+  return UnpackError(reader.String(), "error");
 }
 
 void WriteProjectionRevision(Writer &writer,
                              const core::ProjectionRevisionDTO &revision) {
   if (!revision.valid()) {
-    Fail("cannot encode an invalid projection revision");
+    Fail("projection_revision", core::ProblemKind::invalid_value);
   }
   WriteStrong(writer, revision.retained_bundle_id);
   WriteStrong(writer, revision.graph_revision);
@@ -313,7 +311,7 @@ ReadProjectionRevision(Reader &reader) {
                                       reader.U64(),
                                       ReadStrong<core::ContentDigest>(reader)}};
   if (!result.valid()) {
-    Fail("decoded projection revision is invalid");
+    Fail("projection_revision", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -363,10 +361,10 @@ ReadProviderOccurrence(Reader &reader) {
 /// occurrences.
 void WriteScope(Writer &writer, const core::ConfigurationFenceScopeDTO &scope) {
   if (!scope.valid()) {
-    Fail("cannot encode an invalid configuration-fence scope");
+    Fail("configuration_fence_scope", core::ProblemKind::invalid_value);
   }
   if (!writer.ProviderFormat() && UsesProviderDomains(scope))
-    Fail("provider scope requires the provider packet version");
+    Fail("configuration_fence_scope", core::ProblemKind::mismatch);
   WriteVector(
       writer, scope.controllable_component_ids,
       [](Writer &output, const auto &value) { WriteStrong(output, value); });
@@ -462,7 +460,7 @@ void WriteScope(Writer &writer, const core::ConfigurationFenceScopeDTO &scope) {
         return ReadStrong<core::ResourceId>(input);
       })};
   if (!result.valid()) {
-    Fail("decoded configuration-fence scope is invalid");
+    Fail("configuration_fence_scope", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -470,7 +468,7 @@ void WriteScope(Writer &writer, const core::ConfigurationFenceScopeDTO &scope) {
 void WriteActiveConfiguration(
     Writer &writer, const core::DomainActiveControlConfigurationDTO &value) {
   if (!value.valid()) {
-    Fail("cannot encode an invalid active configuration");
+    Fail("active_configuration", core::ProblemKind::invalid_value);
   }
   WriteStrong(writer, value.control_domain_id);
   WriteStrong(writer, value.active_control_configuration_id);
@@ -484,14 +482,14 @@ ReadActiveConfiguration(Reader &reader) {
       ReadStrong<core::ActiveControlConfigurationId>(reader),
       ReadGeneration<core::ActiveControlConfigurationGeneration>(reader)};
   if (!result.valid()) {
-    Fail("decoded active configuration is invalid");
+    Fail("active_configuration", core::ProblemKind::invalid_value);
   }
   return result;
 }
 
 void WriteFenceOwner(Writer &writer, const core::ApplyFenceOwnerDTO &owner) {
   if (!owner.valid()) {
-    Fail("cannot encode an invalid Apply-fence owner");
+    Fail("owner", core::ProblemKind::invalid_value);
   }
   WriteGeneration(writer, owner.apply_id);
   WriteGeneration(writer, owner.apply_generation);
@@ -502,7 +500,7 @@ void WriteFenceOwner(Writer &writer, const core::ApplyFenceOwnerDTO &owner) {
       ReadGeneration<core::ApplyId>(reader),
       ReadGeneration<core::ApplyGeneration>(reader)};
   if (!result.valid()) {
-    Fail("decoded Apply-fence owner is invalid");
+    Fail("owner", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -510,7 +508,7 @@ void WriteFenceOwner(Writer &writer, const core::ApplyFenceOwnerDTO &owner) {
 void WriteReplayStatus(Writer &writer,
                        const core::RequestReplayStatusDTO status) {
   if (!core::IsKnownRequestReplayStatus(status)) {
-    Fail("cannot encode an unknown request replay status");
+    Fail("request_replay_status", core::ProblemKind::unsupported);
   }
   writer.Byte(static_cast<std::uint8_t>(status));
 }
@@ -518,7 +516,7 @@ void WriteReplayStatus(Writer &writer,
 [[nodiscard]] core::RequestReplayStatusDTO ReadReplayStatus(Reader &reader) {
   const auto result = static_cast<core::RequestReplayStatusDTO>(reader.Byte());
   if (!core::IsKnownRequestReplayStatus(result)) {
-    Fail("decoded request replay status is unknown");
+    Fail("request_replay_status", core::ProblemKind::unsupported);
   }
   return result;
 }
@@ -526,7 +524,7 @@ void WriteReplayStatus(Writer &writer,
 void WriteIntent(Writer &writer,
                  const core::ApplyConfigurationFenceIntentDTO &intent) {
   if (!intent.valid()) {
-    Fail("cannot encode an invalid Apply-fence intent");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   WritePublicRequestContext(writer, intent.owner_request_context);
   WriteFenceOwner(writer, intent.owner_transaction);
@@ -556,7 +554,7 @@ ReadIntent(Reader &reader) {
           reader, ReadActiveConfiguration),
       reader.String()};
   if (!result.valid()) {
-    Fail("decoded Apply-fence intent is invalid");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -565,10 +563,10 @@ void WriteAccepted(
     Writer &writer, const core::ConfigurationFenceAcceptedDTO &accepted,
     const core::ConfigurationFenceScopeDTO *const shared_scope = nullptr) {
   if (!accepted.valid()) {
-    Fail("cannot encode an invalid configuration-fence acceptance");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   if (shared_scope != nullptr && accepted.captured_scope != *shared_scope) {
-    Fail("configuration-fence acceptance differs from its shared scope");
+    Fail("request", core::ProblemKind::mismatch);
   }
   WriteStrong(writer, accepted.configuration_fence_id);
   WriteGeneration(writer, accepted.configuration_fence_generation);
@@ -588,7 +586,7 @@ void WriteAccepted(
       shared_scope == nullptr ? ReadScope(reader) : *shared_scope, reader.I64(),
       ReadReplayStatus(reader)};
   if (!result.valid()) {
-    Fail("decoded configuration-fence acceptance is invalid");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -596,7 +594,7 @@ void WriteAccepted(
 void WriteExecutionHostEpoch(Writer &writer,
                              const core::ExecutionHostEpochDTO &epoch) {
   if (!epoch.valid()) {
-    Fail("cannot encode an invalid execution-host epoch");
+    Fail("runtime_epoch", core::ProblemKind::invalid_value);
   }
   WriteStrong(writer, epoch.runtime_unit_id);
   WriteStrong(writer, epoch.runtime_epoch);
@@ -612,7 +610,7 @@ ReadExecutionHostEpoch(Reader &reader) {
       ReadStrong<core::ContentDigest>(reader),
       ReadGeneration<core::ActiveBundlePublicationGeneration>(reader)};
   if (!result.valid()) {
-    Fail("decoded execution-host epoch is invalid");
+    Fail("runtime_epoch", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -620,7 +618,7 @@ ReadExecutionHostEpoch(Reader &reader) {
 void WriteAdmissionQuery(
     Writer &writer, const core::ConfigurationFenceAdmissionQueryDTO &query) {
   if (!query.valid()) {
-    Fail("cannot encode an invalid fence-admission query");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   WriteScope(writer, query.affected_scope);
 }
@@ -629,7 +627,7 @@ void WriteAdmissionQuery(
 ReadAdmissionQuery(Reader &reader) {
   core::ConfigurationFenceAdmissionQueryDTO result{ReadScope(reader)};
   if (!result.valid()) {
-    Fail("decoded fence-admission query is invalid");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -638,7 +636,7 @@ void WriteAdmissionSnapshot(
     Writer &writer,
     const core::ConfigurationFenceAdmissionSnapshotDTO &snapshot) {
   if (!snapshot.presence_valid()) {
-    Fail("cannot encode an invalid fence-admission snapshot");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   WriteAdmissionQuery(writer, snapshot.echoed_query);
   WriteExecutionHostEpoch(writer, snapshot.execution_host_epoch);
@@ -668,7 +666,7 @@ ReadAdmissionSnapshot(Reader &reader) {
       reader.U64(),
       ReadStrong<core::ContentDigest>(reader)};
   if (!result.presence_valid()) {
-    Fail("decoded fence-admission snapshot is invalid");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -678,10 +676,10 @@ void WriteReconciliationEvidence(
     const core::ConfigurationFenceReconciliationEvidenceDTO &evidence,
     const core::ConfigurationFenceScopeDTO *const shared_scope = nullptr) {
   if (!evidence.valid()) {
-    Fail("cannot encode invalid fence reconciliation evidence");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   if (shared_scope != nullptr && evidence.reconciled_scope != *shared_scope) {
-    Fail("fence reconciliation evidence differs from its shared scope");
+    Fail("request", core::ProblemKind::mismatch);
   }
   WriteExecutionHostEpoch(writer, evidence.execution_host_epoch);
   WriteFenceOwner(writer, evidence.owner_transaction);
@@ -723,7 +721,7 @@ ReadReconciliationEvidence(
       reader.U64(),
       ReadStrong<core::ContentDigest>(reader)};
   if (!result.valid()) {
-    Fail("decoded fence reconciliation evidence is invalid");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -731,7 +729,7 @@ ReadReconciliationEvidence(
 void WriteRelease(Writer &writer,
                   const core::ConfigurationFenceReleaseDTO &request) {
   if (!request.valid()) {
-    Fail("cannot encode an invalid fence release request");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   WriteReconciliationEvidence(writer, request.reconciliation_evidence);
 }
@@ -739,7 +737,7 @@ void WriteRelease(Writer &writer,
 [[nodiscard]] core::ConfigurationFenceReleaseDTO ReadRelease(Reader &reader) {
   core::ConfigurationFenceReleaseDTO result{ReadReconciliationEvidence(reader)};
   if (!result.valid()) {
-    Fail("decoded fence release request is invalid");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -747,7 +745,7 @@ void WriteRelease(Writer &writer,
 void WriteReleased(Writer &writer,
                    const core::ConfigurationFenceReleasedDTO &released) {
   if (!released.valid()) {
-    Fail("cannot encode an invalid fence release receipt");
+    Fail("response", core::ProblemKind::invalid_value);
   }
   WriteRelease(writer, released.request);
   WriteExecutionHostEpoch(writer, released.execution_host_epoch);
@@ -761,7 +759,7 @@ void WriteReleased(Writer &writer,
       ReadRelease(reader), ReadExecutionHostEpoch(reader), reader.I64(),
       ReadReplayStatus(reader), ReadStrong<core::ContentDigest>(reader)};
   if (!result.valid()) {
-    Fail("decoded fence release receipt is invalid");
+    Fail("response", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -772,7 +770,7 @@ void WriteReleasedWithSharedEvidence(
   if (!released.valid() ||
       released.request.reconciliation_evidence != shared_evidence ||
       released.execution_host_epoch != shared_evidence.execution_host_epoch) {
-    Fail("fence release receipt differs from its shared status evidence");
+    Fail("response", core::ProblemKind::mismatch);
   }
   writer.I64(released.released_at_ns);
   WriteReplayStatus(writer, released.replay_status);
@@ -788,7 +786,7 @@ ReadReleasedWithSharedEvidence(
       shared_evidence.execution_host_epoch, reader.I64(),
       ReadReplayStatus(reader), ReadStrong<core::ContentDigest>(reader)};
   if (!result.valid()) {
-    Fail("decoded shared-evidence fence release receipt is invalid");
+    Fail("response", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -796,7 +794,7 @@ ReadReleasedWithSharedEvidence(
 void WriteStatusQuery(Writer &writer,
                       const core::ConfigurationFenceStatusQueryDTO &query) {
   if (!query.valid()) {
-    Fail("cannot encode an invalid fence status query");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   WriteFenceOwner(writer, query.owner_transaction);
   WriteStrong(writer, query.configuration_fence_id);
@@ -811,7 +809,7 @@ ReadStatusQuery(Reader &reader) {
       ReadGeneration<core::ConfigurationFenceGeneration>(reader),
       ReadScope(reader)};
   if (!result.valid()) {
-    Fail("decoded fence status query is invalid");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -819,7 +817,7 @@ ReadStatusQuery(Reader &reader) {
 void WriteStatus(Writer &writer,
                  const core::ConfigurationFenceStatusDTO &status) {
   if (!status.presence_valid()) {
-    Fail("cannot encode an invalid fence status");
+    Fail("response", core::ProblemKind::invalid_value);
   }
   WriteStatusQuery(writer, status.echoed_query);
   // The DTO validity relation proves this scope equals expected_scope. Keep
@@ -858,7 +856,7 @@ void WriteStatus(Writer &writer,
       ReadStrong<core::ContentDigest>(reader),
       ReadOptional<core::ErrorDTO>(reader, ReadError)};
   if (!result.presence_valid()) {
-    Fail("decoded fence status is invalid");
+    Fail("response", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -866,7 +864,7 @@ void WriteStatus(Writer &writer,
 void WriteAttemptQuery(Writer &writer,
                        const core::ApplyFenceAcquireAttemptQueryDTO &query) {
   if (!query.valid()) {
-    Fail("cannot encode an invalid fence-attempt query");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   WriteIntent(writer, query.persisted_intent);
   WriteStrong(writer, query.persisted_attempt_digest);
@@ -877,7 +875,7 @@ ReadAttemptQuery(Reader &reader) {
   core::ApplyFenceAcquireAttemptQueryDTO result{
       ReadIntent(reader), ReadStrong<core::ContentDigest>(reader)};
   if (!result.valid()) {
-    Fail("decoded fence-attempt query is invalid");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -886,7 +884,7 @@ void WriteAttemptResult(
     Writer &writer,
     const core::ApplyFenceAcquireAttemptReconcileResultDTO &result) {
   if (!result.presence_valid()) {
-    Fail("cannot encode invalid fence-attempt reconciliation");
+    Fail("response", core::ProblemKind::invalid_value);
   }
   WriteExecutionHostEpoch(writer, result.execution_host_epoch);
   WriteAttemptQuery(writer, result.echoed_query);
@@ -923,7 +921,7 @@ ReadAttemptResult(Reader &reader) {
       ReadStrong<core::ContentDigest>(reader),
       ReadOptional<core::ErrorDTO>(reader, ReadError)};
   if (!result.presence_valid()) {
-    Fail("decoded fence-attempt reconciliation is invalid");
+    Fail("response", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -1010,7 +1008,7 @@ core::ConfigurationFenceScopeDTO
 DecodeConfigurationFenceScopeRecord(const std::string_view bytes) {
   Reader reader(bytes);
   if (!reader.ProviderFormat())
-    Fail("configuration-fence scope record version differs");
+    Fail("configuration_fence_scope", core::ProblemKind::version_unsupported);
   auto scope = ReadScope(reader);
   reader.Finish(true);
   return scope;
@@ -1074,7 +1072,7 @@ void WriteRequestBody(Writer &writer, const KernelApplyFenceRpcRequest &request)
     case RequestKind::kRelease:
       return ReadRelease(reader);
     }
-    Fail("request kind is unknown");
+    Fail("request.kind", core::ProblemKind::unsupported);
   }();
 }
 
@@ -1083,7 +1081,7 @@ void WriteRequestBody(Writer &writer, const KernelApplyFenceRpcRequest &request)
 void WritePublicationReceipt(Writer &writer,
                              const core::ActiveBundlePublicationReceiptDTO &receipt) {
   if (!receipt.valid())
-    Fail("cannot encode an invalid active publication");
+    Fail("request.active_publication", core::ProblemKind::invalid_value);
   const auto &request = receipt.request;
   if (const auto *apply = std::get_if<core::NamedApplyPublicationTransactionDTO>(
           &request.transaction_ref)) {
@@ -1120,7 +1118,7 @@ ReadPublicationReceipt(Reader &reader) {
           std::move(bootstrap_id), ReadGeneration<core::BootstrapGeneration>(reader)};
     }
     default:
-      Fail("active publication transaction kind is unknown");
+      Fail("request.active_publication", core::ProblemKind::unsupported);
     }
   }();
   const auto projection = ReadProjectionRevision(reader);
@@ -1134,7 +1132,7 @@ ReadPublicationReceipt(Reader &reader) {
       generation,
       ReadStrong<core::ContentDigest>(reader)};
   if (!receipt.valid())
-    Fail("decoded active publication is invalid");
+    Fail("request.active_publication", core::ProblemKind::invalid_value);
   return receipt;
 }
 
@@ -1159,7 +1157,7 @@ std::string
 EncodeKernelApplyFenceRpcPacket(const KernelApplyFenceRpcPacket &packet) {
   if (std::holds_alternative<core::ConfigurationFenceReleaseDTO>(packet.request) ==
       packet.active_publication.has_value())
-    Fail("every request except Release carries the active publication");
+    Fail("request.active_publication", core::ProblemKind::missing);
   Writer writer(UsesProviderScope(packet.request));
   WriteRequestBody(writer, packet.request);
   WriteOptional(writer, packet.active_publication, WritePublicationReceipt);
@@ -1175,7 +1173,7 @@ DecodeKernelApplyFenceRpcPacket(const std::string_view bytes) {
                                                             ReadPublicationReceipt)};
   if (std::holds_alternative<core::ConfigurationFenceReleaseDTO>(packet.request) ==
       packet.active_publication.has_value())
-    Fail("every request except Release carries the active publication");
+    Fail("request.active_publication", core::ProblemKind::missing);
   reader.Finish(UsesProviderScope(packet.request));
   return packet;
 }
@@ -1235,7 +1233,7 @@ DecodeKernelApplyFenceRpcResponse(const std::string_view bytes) {
     case ResponseKind::kFailure:
       return KernelApplyFenceRpcFailure{ReadError(reader)};
     }
-    Fail("response kind is unknown");
+    Fail("response.kind", core::ProblemKind::unsupported);
   }();
   reader.Finish(UsesProviderScope(result));
   return result;

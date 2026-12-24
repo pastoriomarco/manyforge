@@ -43,7 +43,7 @@
 //   brake           object   level 3: {"limiting_joint", "stop_path_time_s",
 //                            "stop_time_s", "trajectory" (brake alone, path time,
 //                            time 0 = the sample), "replace" (the join sent
-//                            with Replace)} or {"error": {"message", "reason"}}
+//                            with Replace)} or {"error": {"code", "reason"}}
 //   ramp            object   present with `ramp`: {"path_time" (the ramp in path
 //                            time at the factor), "replace" (the join: the
 //                            active points before the trip point, the trip
@@ -57,10 +57,11 @@
 #include <algorithm>
 #include <fstream>
 #include <iostream>
-#include <map>
-#include <optional>
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/motion_interrupt/stop_replacement.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -74,7 +75,7 @@ namespace core = manyforge::core;
 
 const CanonicalValue& member(const CanonicalValue& object, std::string_view name) {
   const auto* found = object.find_object_member(name);
-  if (found == nullptr) throw std::invalid_argument("missing member: " + std::string(name));
+  if (found == nullptr) throw core::ProblemError(std::string(name), core::ProblemKind::missing);
   return *found;
 }
 
@@ -126,11 +127,13 @@ CanonicalValue trajectory_json(const core::TrajectoryDTO& value) {
 }
 
 CanonicalValue error_json(const core::ErrorDTO& error) {
-  const auto reason = error.details.find("reason");
-  return object({{"error", object({{"message", CanonicalValue(error.message)},
-                                   {"reason", CanonicalValue(reason == error.details.end()
-                                                                 ? error.code
-                                                                 : reason->second)}})}});
+  return object(
+      {{"error",
+        object({{"code", CanonicalValue(error.code)},
+                {"reason",
+                 CanonicalValue(
+                     error.reason ? std::string(manyforge::link::EnumNameErrorReason(*error.reason))
+                                  : error.code)}})}});
 }
 
 }  // namespace

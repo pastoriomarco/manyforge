@@ -1,6 +1,7 @@
 #include <manyforge_core/testing/request_key_fixture.hpp>
 #include <gtest/gtest.h>
 
+#include <manyforge_core/types/client_address.hpp>
 #include <manyforge_core/types/operation_runtime.hpp>
 #include <string>
 #include <variant>
@@ -183,6 +184,24 @@ TEST(StopIntentTest, RecognizedStopIngressLabelIsOptionalAndBoundedLikeAStopCont
     ordinary.request_context.source_label = invalid;
     EXPECT_EQ(stop_intent_field_error(ordinary), "stop_request_context_invalid");
   }
+}
+
+TEST(StopIntentTest, WsAndMcpAttributionsCarryAFixedSizeClientAddress) {
+  auto stop = operation_stop();
+  for (const auto transport : {RequestTransportDTO::kWs, RequestTransportDTO::kMcp}) {
+    stop.attribution = RequestAttributionDTO{transport, RequestAssuranceDTO::kUnverified,
+                                             std::nullopt, *ParseClientAddress("192.168.1.7")};
+    EXPECT_TRUE(stop.attribution.locally_valid());
+    EXPECT_EQ(FormatClientAddress(stop.attribution.client_address), "192.168.1.7");
+  }
+  const auto v6 = ParseClientAddress("fe80::1");
+  ASSERT_TRUE(v6.has_value());
+  EXPECT_EQ(v6->family, 6U);
+  EXPECT_EQ(FormatClientAddress(*v6), "fe80::1");
+  for (const char* text : {"", "testclient", "300.1.1.1", "fe80::1%eth0", "1.2.3"})
+    EXPECT_FALSE(ParseClientAddress(text).has_value()) << text;
+  EXPECT_FALSE(ClientAddressDTO{}.known());
+  EXPECT_TRUE(FormatClientAddress(ClientAddressDTO{}).empty());
 }
 
 }  // namespace

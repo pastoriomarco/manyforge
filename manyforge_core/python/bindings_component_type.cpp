@@ -302,7 +302,8 @@ void register_component_type_bindings(py::module_& module) {
                    collision_body_roles,
                std::vector<ComponentTypeCapabilityDTO> capabilities,
                std::optional<FrameRoleId> default_tcp_frame_role_id,
-               std::optional<CollisionBodyRoleId> grip_body_role_id) {
+               std::optional<CollisionBodyRoleId> grip_body_role_id,
+               std::uint64_t max_attached_objects) {
              return ComponentTypeCommandTargetDTO{
                  std::move(command_target_id),
                  std::move(model_group_roles),
@@ -311,13 +312,14 @@ void register_component_type_bindings(py::module_& module) {
                  std::move(collision_body_roles),
                  std::move(capabilities),
                  std::move(default_tcp_frame_role_id),
-                 std::move(grip_body_role_id)};
+                 std::move(grip_body_role_id), max_attached_objects};
            }),
            py::arg("command_target_id"), py::arg("model_group_roles"),
            py::arg("resource_roles"), py::arg("frame_roles"),
            py::arg("collision_body_roles"), py::arg("capabilities"),
            py::arg("default_tcp_frame_role_id") = std::nullopt,
-           py::arg("grip_body_role_id") = std::nullopt)
+           py::arg("grip_body_role_id") = std::nullopt,
+           py::arg("max_attached_objects") = 1U)
       .def_readonly("command_target_id",
                     &ComponentTypeCommandTargetDTO::command_target_id)
       .def_readonly("model_group_roles",
@@ -340,6 +342,9 @@ void register_component_type_bindings(py::module_& module) {
       .def_readonly(
           "grip_body_role_id",
           &ComponentTypeCommandTargetDTO::grip_body_role_id)
+      .def_readonly(
+          "max_attached_objects",
+          &ComponentTypeCommandTargetDTO::max_attached_objects)
       .def(py::self == py::self)
       .def(py::self != py::self);
 
@@ -435,6 +440,8 @@ void register_component_type_bindings(py::module_& module) {
       kMaxComponentTypeCapabilityDependencies;
   module.attr("MAX_COMPONENT_TYPE_ATTACHMENTS_PER_INTERFACE") =
       kMaxComponentTypeAttachmentsPerInterface;
+  module.attr("MAX_COMPONENT_TYPE_ATTACHED_OBJECTS_PER_TARGET") =
+      kMaxComponentTypeAttachedObjectsPerTarget;
   module.def(
       "component_type_model_role_cardinality_to_string",
       [](ComponentTypeModelRoleCardinality value) {

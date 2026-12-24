@@ -10,8 +10,7 @@ LogicalSceneOwner::ActiveProjectionHealth() const {
   }();
   if (!state.active_projection.has_value() ||
       !state.active_scene_snapshot.has_value() || !state.accepted.has_value()) {
-    throw LogicalSceneOwnerConflictError(
-        "active native projection health requires finalized bootstrap");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_active_native_projection_health_requires_finalized_bootstrap);
   }
   core::RequiredNativeProjectionSetSourceDTO source =
       [&]() -> core::RequiredNativeProjectionSetSourceDTO {
@@ -39,13 +38,12 @@ LogicalSceneOwner::ActiveProjectionHealth() const {
             binding, impl_->projection_resolver_, *state.active_projection);
       if (!observed.preflight_health->healthy_for_target(
               *state.active_projection)) {
-        throw LogicalSceneOwnerConflictError(
-            "native projection is not healthy at the active revision");
+        throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_native_projection_is_not_healthy_at_the_active_revision);
       }
       health.push_back(std::move(*observed.preflight_health));
     } catch (const std::exception &error) {
-      ErrorDTO unavailable{
-          "active_native_projection_unavailable", error.what(), {}};
+      const auto unavailable = core::CauseOf(
+          error, "active_native_projection_unavailable", "scene");
       health.push_back(core::ProjectionHealthDTO{
           binding,
           1U,
@@ -57,10 +55,8 @@ LogicalSceneOwner::ActiveProjectionHealth() const {
       });
       aggregate_error = std::move(unavailable);
     } catch (...) {
-      ErrorDTO unavailable{
-          "active_native_projection_unavailable",
-          "native projection health threw a non-standard exception",
-          {}};
+      const auto unavailable =
+          core::MakeError("active_native_projection_unavailable");
       health.push_back(core::ProjectionHealthDTO{
           binding,
           1U,
@@ -74,10 +70,8 @@ LogicalSceneOwner::ActiveProjectionHealth() const {
     }
   }
   if (!access.scene_writes_open || !access.projection_leases_open) {
-    aggregate_error = ErrorDTO{
-        "active_native_projection_initialization_pending",
-        "active native projection initialization or scene transaction is incomplete",
-        {}};
+    aggregate_error =
+        core::MakeError("active_native_projection_initialization_pending");
   }
   ProjectionAggregateHealthDTO aggregate{
       std::move(source),
@@ -87,8 +81,7 @@ LogicalSceneOwner::ActiveProjectionHealth() const {
       std::move(aggregate_error),
   };
   if (!aggregate.valid()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "active native projection set cannot form aggregate health");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_active_native_projection_set_cannot_form_aggregate_health);
   }
   return aggregate;
 }
@@ -99,8 +92,7 @@ LogicalSceneOwner::CurrentProjectionRevision() const {
   const auto state = impl_->ReadSceneCommitState().durable_state;
   if (!AccessStatus(state).projection_leases_open ||
       !state.active_projection.has_value()) {
-    throw LogicalSceneOwnerConflictError(
-        "live logical-scene projection is unavailable");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_live_logical_scene_projection_is_unavailable);
   }
   return *state.active_projection;
 }
@@ -111,8 +103,7 @@ LogicalSceneOwner::LogicalSnapshot() const {
   const auto state = impl_->ReadSceneCommitState().durable_state;
   if (!AccessStatus(state).projection_leases_open ||
       !state.active_scene_snapshot.has_value()) {
-    throw LogicalSceneOwnerConflictError(
-        "live logical-scene snapshot is unavailable");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_live_logical_scene_snapshot_is_unavailable);
   }
   return std::make_shared<const LogicalSceneSnapshotDTO>(
       *state.active_scene_snapshot);
@@ -163,7 +154,7 @@ core::Result<core::Pose3DTO> LogicalSceneOwner::GetObjectPose(
       !state.active_scene_snapshot.has_value()) {
     return core::Result<core::Pose3DTO>::Err(
         SceneError("live_scene_snapshot_unavailable",
-                   "logical-scene projection is unavailable"));
+                   core::ErrorReason::scene_candidate_snapshot_unavailable));
   }
   const auto snapshot = std::make_shared<const LogicalSceneSnapshotDTO>(
       *state.active_scene_snapshot);
@@ -176,8 +167,7 @@ core::Result<core::Pose3DTO> LogicalSceneOwner::GetObjectPose(
   if (found == snapshot->objects.end() ||
       found->scene_resource_id != scene_resource_id) {
     return core::Result<core::Pose3DTO>::Err(
-        SceneError("object_not_found", "scene resource does not exist",
-                   {{"scene_resource_id", scene_resource_id.value()}}));
+        SceneObjectError("object_not_found", scene_resource_id));
   }
   const auto *fixed =
       std::get_if<core::CellFixedSceneObjectPlacementDTO>(&found->placement);
@@ -188,9 +178,8 @@ core::Result<core::Pose3DTO> LogicalSceneOwner::GetObjectPose(
       std::get_if<core::CarriedSceneObjectPlacementDTO>(&found->placement);
   if (carried == nullptr) {
     return core::Result<core::Pose3DTO>::Err(
-        SceneError("scene_object_state_conflict",
-                   "scene resource has an unknown placement state",
-                   {{"scene_resource_id", scene_resource_id.value()}}));
+        SceneObjectError("scene_object_state_conflict", scene_resource_id,
+                         core::ErrorReason::scene_object_placement_state_invalid));
   }
   const auto attachment =
       std::lower_bound(snapshot->carried_object_attachments.begin(),
@@ -206,9 +195,8 @@ core::Result<core::Pose3DTO> LogicalSceneOwner::GetObjectPose(
       attachment->carried_object_attachment_revision !=
           carried->carried_object_attachment_revision) {
     return core::Result<core::Pose3DTO>::Err(
-        SceneError("scene_object_state_conflict",
-                   "carried scene resource has no exact attachment row",
-                   {{"scene_resource_id", scene_resource_id.value()}}));
+        SceneObjectError("scene_object_state_conflict", scene_resource_id,
+                         core::ErrorReason::scene_carried_attachment_missing));
   }
 
   std::vector<RequiredSceneProjection> projections;
@@ -221,9 +209,7 @@ core::Result<core::Pose3DTO> LogicalSceneOwner::GetObjectPose(
             binding, impl_->projection_resolver_, *state.active_projection);
       if (!projection.preflight_health->healthy_for_target(
               *state.active_projection)) {
-        throw LogicalSceneOwnerConflictError(
-            "native projection is not healthy at the carried-object "
-            "revision");
+        throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_native_projection_is_not_healthy_at_the_carried_object_revision);
       }
       projections.push_back(std::move(projection));
     }
@@ -232,18 +218,26 @@ core::Result<core::Pose3DTO> LogicalSceneOwner::GetObjectPose(
         *state.active_projection, projections,
         "object-pose-" + scene_resource_id.value());
     if (!resolution.has_value()) {
-      throw LogicalSceneOwnerIntegrityError(
-          "carried-object frame resolution returned no receipt");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_carried_object_frame_resolution_returned_no_receipt);
     }
     return core::Result<core::Pose3DTO>::Ok(core::multiply_poses(
         resolution->frame_pose_in_cell, attachment->pose_in_carrier_frame));
   } catch (const SceneRequestRejectionError &error) {
-    return core::Result<core::Pose3DTO>::Err(
-        SceneError(error.code(), error.what(), error.details()));
+    return core::Result<core::Pose3DTO>::Err(error.error());
+  } catch (const core::TypedError &error) {
+    // The boundary's code names the object it was asked about; the inner
+    // typed failure is its cause.
+    auto unavailable =
+        SceneObjectError("live_scene_snapshot_unavailable", scene_resource_id);
+    unavailable.producer = "scene";
+    core::SetCause(unavailable, error.error());
+    return core::Result<core::Pose3DTO>::Err(std::move(unavailable));
   } catch (const std::exception &error) {
-    return core::Result<core::Pose3DTO>::Err(
-        SceneError("live_scene_snapshot_unavailable", error.what(),
-                   {{"scene_resource_id", scene_resource_id.value()}}));
+    auto unavailable = core::CauseOf(error, "live_scene_snapshot_unavailable", "scene");
+    if (auto *arm = core::DetailsOf<link::ErrorDetailsSceneObjectT>(unavailable)) {
+      arm->scene_resource_id = scene_resource_id.value();
+    }
+    return core::Result<core::Pose3DTO>::Err(std::move(unavailable));
   }
 }
 
@@ -253,8 +247,7 @@ CanonicalEmptySceneAccessStatus
 ValidAccessStatus(const logical_scene_owner_detail::DurableState &state) {
   auto status = AccessStatus(state);
   if (!status.valid()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "durable state cannot form a valid access-gate status");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_durable_state_cannot_form_a_valid_access_gate_status);
   }
   return status;
 }
@@ -269,9 +262,7 @@ ActiveSnapshot(const logical_scene_owner_detail::DurableState &state,
   if (state.active_scene_snapshot->revision !=
           state.active_projection->scene_revision ||
       state.active_scene_snapshot->cell_id != fixed_query.cell_id) {
-    throw LogicalSceneOwnerIntegrityError(
-        "active projection does not identify the durable logical-scene "
-        "snapshot");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_active_projection_does_not_identify_the_durable_logical_scene_snapshot);
   }
   return LogicalSceneSnapshotRoot(
       std::make_shared<const LogicalSceneSnapshotDTO>(

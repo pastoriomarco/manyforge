@@ -1,11 +1,12 @@
-// S2.2: the stored-values register (R14; format v5 unchanged; OD-118,
-// OD-151, OD-208; MR-101, MR-104). Reference: test_persistent_keys.py,
+// S2.2: the stored-values register (R14; format v6, typed edits, OD-517 E-3;
+// OD-118, OD-151, OD-208; MR-101, MR-104). Reference: test_persistent_keys.py,
 // test_persistent_key_writer.py, test_persistent_values.py,
 // test_persistent_cleanup.py, test_reset_persistent_keys.py (KEEP).
 //
 // The writer is exercised on a real directory; the one stall (a FIFO where
 // the writer's temporary file goes) is released by the test itself.
 
+#include "history_capture_support.hpp"
 #include "value_test_support.hpp"
 
 #include "manyforge_program_engine/json_text.hpp"
@@ -15,10 +16,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <span>
 #include <sstream>
 #include <thread>
 
@@ -55,7 +60,7 @@ class RegisterTest : public ::testing::Test {
   std::unique_ptr<PersistentRegister> Open(const std::string_view start = kStart) {
     auto opened = PersistentRegister::Open(directory_, std::string(start), log_);
     if (auto *refused = std::get_if<TypedError>(&opened)) {
-      ADD_FAILURE() << refused->code << ": " << refused->message;
+      ADD_FAILURE() << ErrorJson(*refused);
       return nullptr;
     }
     return std::get<std::unique_ptr<PersistentRegister>>(std::move(opened));
@@ -103,7 +108,7 @@ std::shared_ptr<const ProgramValues> CountProgram() {
 }
 
 TEST_F(RegisterTest, TheRegisterFileIsNamedByItsFormatVersion) {
-  EXPECT_EQ(kRegisterFileName, "persistent-keys.v5.json");
+  EXPECT_EQ(kRegisterFileName, "persistent-keys.v6.json");
   auto registry = Open();
   EXPECT_EQ(registry->path(), File());
 }
@@ -188,7 +193,7 @@ TEST_F(RegisterTest, BoundsAndNonPersistentWritesAreRefusedByName) {
   const auto large = registry->Commit(kProject, *program->Find("name"),
                                       Text(std::string(70'000U, 'x')), Operator());
   ASSERT_TRUE(large.has_value());
-  EXPECT_EQ(large->code, codes::kPersistentKeyStorageUnavailable);
+  EXPECT_EQ(large->code(), codes::kPersistentKeyStorageUnavailable);
   EXPECT_TRUE(registry->Commit(kProject, *program->Find("run_only"), Int(1), Operator())
                   .has_value());
   EXPECT_TRUE(registry->Commit(std::string(5000U, 'p'), *program->Find("count"), Int(1),
@@ -223,8 +228,7 @@ TEST_F(RegisterTest, ResetToInitialForgetsEveryPersistentKeyInOneAuditedChange) 
   const auto edits = registry->Edits(kProject);
   ASSERT_EQ(edits.size(), 4U);
   EXPECT_EQ(*edits.back().find_object_member("action"), Text("reset"));
-  EXPECT_EQ(*edits.back().find_object_member("detail"),
-            Text("Reset to the initial value; was 4"));
+  EXPECT_EQ(*edits.back().find_object_member("previous_value"), Int(4));
   // reset_without_stored_values_keeps_persistent_keys
   EXPECT_TRUE(registry->ResetToInitial(kProject, *program, Operator()).empty());
   EXPECT_EQ(registry->sequence(), before + 1U);
@@ -244,6 +248,79 @@ TEST_F(RegisterTest, ARunWriteIsAuditedWithItsRunNodeAndAttemptAndTheApplication
   EXPECT_EQ(*edit.find_object_member("node_attempt_id"), Int(3));
   EXPECT_EQ(*edit.find_object_member("source_label"), Text("program_node"));
   EXPECT_EQ(*edit.find_object_member("application_start_id"), Text(std::string(kStart)));
+}
+
+TEST_F(RegisterTest, AResultBatchSharesOneSequenceAcrossChangedRowsAndAudits) {
+  const auto program = CountProgram();
+  const auto &count = *program->Find("count");
+  const auto &name = *program->Find("name");
+  const CanonicalValue value = Int(7);
+  {
+    auto registry = Open();
+    ASSERT_FALSE(registry->Commit(kProject, name, Text("previous"), Operator()));
+    const auto before = registry->sequence();
+    const std::array edits{PersistentValueEdit{&count, &value}, PersistentValueEdit{&name, nullptr}};
+    auto origin = NodeOrigin("exchange", 3U);
+    origin.node_id = "data.exchange";
+    const auto binding = registry->Bind(kProject, RunId{7});
+    ASSERT_FALSE(binding->CheckBatch(edits));
+    EXPECT_EQ(registry->sequence(), before);
+    ASSERT_FALSE(binding->CommitBatch(edits, origin));
+    EXPECT_EQ(registry->sequence(), before + 1U);
+    EXPECT_EQ(registry->Values(kProject).at("count").value, value);
+    EXPECT_FALSE(registry->Values(kProject).contains("name"));
+    const auto audits = registry->Edits(kProject);
+    ASSERT_EQ(audits.size(), 3U);
+    EXPECT_EQ(*audits[1].find_object_member("action"), Text("set"));
+    EXPECT_EQ(*audits[2].find_object_member("action"), Text("reset"));
+    for (const auto i : {1U, 2U}) {
+      EXPECT_EQ(*audits[i].find_object_member("sequence"), Int(static_cast<std::int64_t>(before + 1U)));
+      EXPECT_EQ(*audits[i].find_object_member("node_instance_id"), Text("exchange"));
+      EXPECT_EQ(*audits[i].find_object_member("node_attempt_id"), Int(3));
+    }
+    ASSERT_FALSE(binding->CommitBatch(edits, origin));
+    EXPECT_EQ(registry->sequence(), before + 1U);
+    EXPECT_EQ(registry->Edits(kProject).size(), 3U);
+  }
+  auto reloaded = Open();
+  EXPECT_EQ(reloaded->Values(kProject).at("count").value, value);
+  EXPECT_FALSE(reloaded->Values(kProject).contains("name"));
+}
+
+TEST_F(RegisterTest, AResultBatchRefusesCapacityAsAWholeAndCountsClearsBeforeInserts) {
+  auto registry = Open();
+  std::vector<KeyDeclaration> declarations;
+  declarations.reserve(kMaximumRegisterRows);
+  for (std::size_t i = 0; i < kMaximumRegisterRows; ++i) {
+    auto &declaration = declarations.emplace_back(Persistent("key_" + std::to_string(i), "int64"));
+    declaration.fingerprint = DeclarationFingerprint(declaration);
+  }
+  const CanonicalValue old = Int(1);
+  std::vector<PersistentValueEdit> fill;
+  fill.reserve(declarations.size());
+  for (const auto &declaration : declarations)
+    fill.push_back({&declaration, &old});
+  ASSERT_FALSE(registry->CommitBatch(kProject, std::span(fill).first(fill.size() - 1U), Operator()));
+
+  const auto program = CountProgram();
+  const CanonicalValue value = Int(7);
+  const PersistentValueEdit insert{program->Find("count"), &value};
+  const std::array refused_edits{PersistentValueEdit{&declarations.front(), &value}, insert};
+  ASSERT_FALSE(registry->CheckBatch(kProject, refused_edits));
+  ASSERT_FALSE(registry->CommitBatch(kProject, std::span(fill).last(1U), Operator()));
+  const auto before = registry->sequence();
+  auto refusal = registry->CommitBatch(kProject, refused_edits, Operator());
+  ASSERT_TRUE(refusal);
+  EXPECT_TRUE(refusal->has_reason(ErrorReason::register_full));
+  EXPECT_EQ(registry->sequence(), before);
+  EXPECT_EQ(registry->Values(kProject).at(declarations.front().key).value, old);
+  EXPECT_FALSE(registry->Values(kProject).contains("count"));
+
+  const std::array admitted_edits{insert, PersistentValueEdit{&declarations.front(), nullptr}};
+  ASSERT_FALSE(registry->CommitBatch(kProject, admitted_edits, Operator()));
+  EXPECT_EQ(registry->sequence(), before + 1U);
+  EXPECT_EQ(registry->Values(kProject).at("count").value, value);
+  EXPECT_FALSE(registry->Values(kProject).contains(declarations.front().key));
 }
 
 TEST_F(RegisterTest, OperatorEditsAreAuditedWithTheChangeAndBounded) {
@@ -284,17 +361,17 @@ TEST_F(RegisterTest, AnotherRegisterVersionIsRefusedByNameAndLeftUntouched) {
   WriteFile(v4);
   auto opened = PersistentRegister::Open(directory_, std::string(kStart), log_);
   ASSERT_TRUE(std::holds_alternative<TypedError>(opened));
-  EXPECT_EQ(std::get<TypedError>(opened).code, codes::kPersistentKeyRegisterVersionUnsupported);
+  EXPECT_EQ(std::get<TypedError>(opened).code(), codes::kPersistentKeyRegisterVersionUnsupported);
   EXPECT_EQ(ReadFile(), v4);
 }
 
 TEST_F(RegisterTest, AMalformedRegisterIsRefusedNotReplaced) {
   const std::string text =
-      R"({"schema_version":"manyforge.persistent_key_register.v5","sequence":1,"rows":[{"key":"k"}],"edits":[],"activation":null})";
+      R"({"schema_version":"manyforge.persistent_key_register.v6","sequence":1,"rows":[{"key":"k"}],"edits":[],"activation":null})";
   WriteFile(text);
   auto opened = PersistentRegister::Open(directory_, std::string(kStart), log_);
   ASSERT_TRUE(std::holds_alternative<TypedError>(opened));
-  EXPECT_EQ(std::get<TypedError>(opened).code, codes::kPersistentKeyStorageUnavailable);
+  EXPECT_EQ(std::get<TypedError>(opened).code(), codes::kPersistentKeyStorageUnavailable);
   EXPECT_EQ(ReadFile(), text);
   WriteFile("{not json");
   EXPECT_TRUE(std::holds_alternative<TypedError>(
@@ -312,7 +389,7 @@ TEST_F(RegisterTest, AFileTheRunnerWroteIsRead) {
             fingerprint +
             "\",\n   \"key\": \"name\",\n   \"project_path\": \"/projects/cell_a\",\n"
             "   \"sequence\": 3,\n   \"value\": \"caf\\u00e9\"\n  }\n ],\n"
-            " \"schema_version\": \"manyforge.persistent_key_register.v5\",\n"
+            " \"schema_version\": \"manyforge.persistent_key_register.v6\",\n"
             " \"sequence\": 3\n}");
   auto registry = Open();
   ASSERT_NE(registry, nullptr);
@@ -359,6 +436,42 @@ TEST_F(RegisterTest, TheLatestValuesAreOnDiskAfterCloseAndTheFileIsReadOnlyAtOpe
   EXPECT_EQ(*document.find_object_member("schema_version"),
             Text(std::string(kRegisterSchema)));
   EXPECT_EQ(document.find_object_member("rows")->as_array().size(), 1U);
+}
+
+// F7: the writer gets only the changes, merged while it writes; the file it
+// leaves is the loop's state, removals and the audit bound included.
+TEST_F(RegisterTest, TheWriterAppliesMergedChangesToTheSameState) {
+  const auto program = CountProgram();
+  std::map<std::string, StoredValue> values;
+  std::vector<CanonicalValue> edits;
+  std::uint64_t sequence = 0U;
+  {
+    auto registry = Open();
+    [[maybe_unused]] const auto reconciled = registry->Reconcile(Activation(program));
+    for (int i = 1; i <= 300; ++i) {
+      ASSERT_FALSE(registry->Commit(kProject, *program->Find("count"), Int(i), Operator()));
+      ASSERT_FALSE(registry->Commit(kProject, *program->Find("name"), Text("n" + std::to_string(i)), Operator()));
+      if (i % 7 == 0)
+        registry->Remove(kProject, "name", Operator());
+      if (i % 50 == 0)
+        static_cast<void>(registry->Clear(kProject, *program, Operator()));
+    }
+    ASSERT_FALSE(registry->Commit(kProject, *program->Find("count"), Int(1000), Operator()));
+    values = registry->Values(kProject);
+    edits = registry->Edits(kProject);
+    sequence = registry->sequence();
+  }
+  EXPECT_EQ(edits.size(), kMaximumRegisterEdits);
+  auto reopened = Open();
+  EXPECT_EQ(reopened->sequence(), sequence);
+  EXPECT_EQ(reopened->Edits(kProject), edits);
+  [[maybe_unused]] const auto again = reopened->Reconcile(Activation(program, 2U, "sha256:apply-2"));
+  const auto restored = reopened->Values(kProject);
+  ASSERT_EQ(restored.size(), values.size());
+  for (const auto &[key, value] : values) {
+    EXPECT_EQ(restored.at(key).value, value.value) << key;
+    EXPECT_EQ(restored.at(key).sequence, value.sequence) << key;
+  }
 }
 
 // test_persistent_key_writer.py: no change waits for the disk.
@@ -424,6 +537,126 @@ TEST_F(RegisterTest, ARunWriteOfAPersistentKeyReachesTheRegisterAtItsResult) {
       store->ResetToInitial("count", OperatorOrigin())));
   EXPECT_EQ(std::get<CanonicalValue>(store->Read("count")), Int(0));
   EXPECT_TRUE(registry->Values(kProject).empty());
+}
+
+/// The writer's records, with the wait a test needs.
+class SaveRecords final : public RecordSubmitter {
+ public:
+  bool SubmitAttempt(const AttemptRecordFacts &) noexcept override { return true; }
+  void SubmitRunEvent(RunEventFacts &&) noexcept override {}
+  void SubmitTriggerAnswer(const TriggerAnswerFacts &) noexcept override {}
+  void CountLost(std::uint64_t) noexcept override {}
+  void SubmitRecord(const std::span<const std::uint8_t> frame) noexcept override {
+    const std::lock_guard lock(mutex_);
+    records_.push_back(history_test::StoredRecord(frame));
+    changed_.notify_all();
+  }
+  [[nodiscard]] std::vector<CanonicalValue> Await(const std::size_t count) {
+    std::unique_lock lock(mutex_);
+    changed_.wait_for(lock, std::chrono::seconds(5), [&] { return records_.size() >= count; });
+    return records_;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::vector<CanonicalValue> records_;
+};
+
+// Values that are not on the disk are lost at the next start: History gets the
+// first failed write whole and, once they stayed saved, one end with the count.
+TEST_F(RegisterTest, FailedSavesAreOneRecordAndOneEndWithTheirCount) {
+  const auto temporary = directory_ / ("." + std::string(kRegisterFileName) + ".tmp");
+  SaveRecords records;
+  auto opened = PersistentRegister::Open(directory_, std::string(kStart), log_, &records, std::chrono::milliseconds(200));
+  ASSERT_TRUE(std::holds_alternative<std::unique_ptr<PersistentRegister>>(opened));
+  auto registry = std::get<std::unique_ptr<PersistentRegister>>(std::move(opened));
+  KeyDeclaration key;
+  key.key = "count";
+  key.type = "int64";
+  key.persistence = KeyPersistence::kPersistent;
+  const auto written = [this](const std::size_t lines) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < until) {
+      {
+        const std::lock_guard lock(log_.mutex);
+        if (log_.lines.size() >= lines)
+          return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  };
+  std::filesystem::create_directories(temporary);  // its open fails
+  for (int i = 1; i <= 5; ++i) {
+    ASSERT_FALSE(registry->Commit("/projects/cell", key, CanonicalValue(static_cast<double>(i)), {}).has_value());
+    ASSERT_TRUE(written(static_cast<std::size_t>(i)));
+  }
+  auto found = records.Await(1U);
+  ASSERT_EQ(found.size(), 1U);
+  EXPECT_EQ(*found[0].find_object_member("command"), CanonicalValue("stored_values_save"));
+  EXPECT_EQ(*found[0].find_object_member("outcome"), CanonicalValue("failed"));
+  EXPECT_EQ(*found[0].find_object_member("keys"), CanonicalValue("count"));
+  EXPECT_EQ(*found[0].find_object_member("error")->find_object_member("code"),
+            CanonicalValue("persistent_key_storage_unavailable"));
+  EXPECT_NE(found[0].find_object_member("error")->find_object_member("external_text"), nullptr);
+  std::filesystem::remove_all(temporary);
+  ASSERT_FALSE(registry->Commit("/projects/cell", key, CanonicalValue(9.0), {}).has_value());
+  found = records.Await(2U);
+  ASSERT_EQ(found.size(), 2U);
+  EXPECT_EQ(*found[1].find_object_member("outcome"), CanonicalValue("succeeded"));
+  EXPECT_EQ(*found[1].find_object_member("failed_writes"), CanonicalValue(5.0));
+  EXPECT_NE(found[1].find_object_member("duration_ms"), nullptr);
+}
+
+// The engine ends while the values are not saved, and its last try saves them.
+TEST_F(RegisterTest, ALastTryThatSavesTheValuesIsRecorded) {
+  const auto temporary = directory_ / ("." + std::string(kRegisterFileName) + ".tmp");
+  SaveRecords records;
+  auto opened = PersistentRegister::Open(directory_, std::string(kStart), log_, &records);
+  ASSERT_TRUE(std::holds_alternative<std::unique_ptr<PersistentRegister>>(opened));
+  auto registry = std::get<std::unique_ptr<PersistentRegister>>(std::move(opened));
+  KeyDeclaration key;
+  key.key = "count";
+  key.type = "int64";
+  key.persistence = KeyPersistence::kPersistent;
+  std::filesystem::create_directories(temporary);  // its open fails
+  ASSERT_FALSE(registry->Commit("/projects/cell", key, CanonicalValue(1.0), {}).has_value());
+  ASSERT_EQ(records.Await(1U).size(), 1U);
+  std::filesystem::remove_all(temporary);
+  registry.reset();
+  const auto found = records.Await(2U);
+  ASSERT_EQ(found.size(), 2U);
+  EXPECT_EQ(*found[1].find_object_member("outcome"), CanonicalValue("succeeded"));
+  EXPECT_EQ(*found[1].find_object_member("failed_writes"), CanonicalValue(1.0));
+}
+
+// Values that keep changing do not hold the end of the episode back.
+TEST_F(RegisterTest, TheFailedSavesEndWhileChangesKeepComing) {
+  const auto temporary = directory_ / ("." + std::string(kRegisterFileName) + ".tmp");
+  constexpr auto kQuiet = std::chrono::milliseconds(300);
+  SaveRecords records;
+  auto opened = PersistentRegister::Open(directory_, std::string(kStart), log_, &records, kQuiet);
+  ASSERT_TRUE(std::holds_alternative<std::unique_ptr<PersistentRegister>>(opened));
+  auto registry = std::get<std::unique_ptr<PersistentRegister>>(std::move(opened));
+  KeyDeclaration key;
+  key.key = "count";
+  key.type = "int64";
+  key.persistence = KeyPersistence::kPersistent;
+  std::filesystem::create_directories(temporary);  // its open fails
+  ASSERT_FALSE(registry->Commit("/projects/cell", key, CanonicalValue(0.0), {}).has_value());
+  ASSERT_EQ(records.Await(1U).size(), 1U);
+  std::filesystem::remove_all(temporary);
+  std::size_t found = 1U;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  for (int i = 1; found < 2U && std::chrono::steady_clock::now() < until; ++i) {
+    ASSERT_FALSE(registry->Commit("/projects/cell", key, CanonicalValue(static_cast<double>(i)), {}).has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    found = records.Await(0U).size();
+  }
+  EXPECT_EQ(found, 2U);
+  registry.reset();
+  EXPECT_EQ(records.Await(0U).size(), 2U);  // ended once
 }
 
 }  // namespace

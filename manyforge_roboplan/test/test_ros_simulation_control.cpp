@@ -65,6 +65,8 @@ class RosSimulationControlTest : public ::testing::Test {
     executor->add_node(server);
     executor->add_node(client);
     spinner = std::thread([this] { executor->spin(); });
+    // cancel() before spin() has started is overwritten by spin().
+    while (!executor->is_spinning()) std::this_thread::yield();
     // A poll period far beyond the test: no poll overwrites the observation.
     control = std::make_unique<RosSimulationControl>(
         client, SimulationServices{"/test_sim/get_state", "/test_sim/set_state",
@@ -190,6 +192,8 @@ class RosSimulationControlPollTest : public ::testing::Test {
     executor->add_node(server);
     executor->add_node(client);
     spinner = std::thread([this] { executor->spin(); });
+    // cancel() before spin() has started is overwritten by spin().
+    while (!executor->is_spinning()) std::this_thread::yield();
     control = std::make_unique<RosSimulationControl>(
         client, SimulationServices{"/test_poll_sim/get_state", "/test_poll_sim/set_state",
                                    "/test_poll_sim/reset", 200ms, 20ms});

@@ -277,12 +277,14 @@ def build_scene_selection_context(
     candidate_object_ids: Sequence[str] = (),
     frame_id: str,
     image_context: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str]:
     """Build the historical prompt-ready manifest from owner-issued facts.
 
-    The public result contains exactly the three fields declared by the v1
-    Program value contract.  The complete candidate manifest remains inside
-    ``scene_context_json`` and therefore cannot become a second runtime cache.
+    Returns the record's own fields (``candidate_object_ids`` and
+    ``selection_request_text``) and the complete candidate manifest as JSON
+    text. The model receiver keeps the manifest for the run and adds the
+    ``scene_context_id`` it issues to the record (the v1 Program value
+    contract: candidate_object_ids, scene_context_id, selection_request_text).
     """
 
     request_text = _text(
@@ -425,21 +427,28 @@ def build_scene_selection_context(
             "selection_context_oversized",
             "scene selection context exceeds its fixed byte bound",
         )
-    return {
-        "candidate_object_ids": context["candidate_object_ids"],
-        "scene_context_json": encoded,
-        "selection_request_text": request_text,
-    }
+    return (
+        {
+            "candidate_object_ids": context["candidate_object_ids"],
+            "selection_request_text": request_text,
+        },
+        encoded,
+    )
 
 
 def validate_scene_selection(
     *,
     selection_context: Mapping[str, Any],
+    scene_context_json: str,
     selection_response: Mapping[str, Any],
     allow_no_match: bool = False,
     allow_ambiguous: bool = False,
 ) -> dict[str, Any]:
-    """Validate one model result against the retained candidate identity set."""
+    """Validate one model result against the retained candidate identity set.
+
+    ``scene_context_json`` is the manifest the model receiver kept for the
+    record's ``scene_context_id``.
+    """
 
     if not isinstance(selection_context, Mapping) or not isinstance(
         selection_response, Mapping
@@ -452,7 +461,7 @@ def validate_scene_selection(
         _fail("selection_input_invalid", "selection policies must be boolean")
     if set(selection_context) != {
         "candidate_object_ids",
-        "scene_context_json",
+        "scene_context_id",
         "selection_request_text",
     }:
         _fail(
@@ -494,14 +503,14 @@ def validate_scene_selection(
             "invalid_selection_context",
             "selection candidate identities are not canonical",
         )
-    encoded_context = selection_context.get("scene_context_json")
+    encoded_context = scene_context_json
     if (
         not isinstance(encoded_context, str)
         or len(encoded_context.encode("utf-8")) > _MAX_CONTEXT_BYTES
     ):
         _fail(
             "invalid_selection_context",
-            "scene_context_json is absent or oversized",
+            "scene selection manifest is absent or oversized",
         )
     try:
         manifest = json.loads(
@@ -512,7 +521,7 @@ def validate_scene_selection(
     except (json.JSONDecodeError, RecursionError, TypeError, ValueError):
         _fail(
             "invalid_selection_context",
-            "scene_context_json is not strict JSON",
+            "scene selection manifest is not strict JSON",
         )
     if (
         not isinstance(manifest, dict)

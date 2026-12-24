@@ -3,12 +3,19 @@
 // each fake owner serves one connection on its own thread and the test joins
 // it after the client call returned. The reply versions and the Manager reply
 // bound are checked against the owners' sources in this checkout.
+//
+// The host path speaks the execution host's real codec (C13, OD-470 (b),
+// (s), (br)): every host reply is written by the host's own writers
+// (CellAdmissionReply, RefuseKernel, Ok, FinishExecutionReply of
+// manyforge_roboplan, compiled in), and every request is read back through
+// the host's verifier bounds and its cell-admission decoder.
 
 #include <gtest/gtest.h>
 
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -25,10 +32,27 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
+#include <string_view>
+#include <vector>
 
+#include <flatbuffers/flatbuffers.h>
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/types/error_code.hpp>
+#include <manyforge_core/types/request_key.hpp>
+#include <manyforge_link_schema/execution_command_generated.h>
+#include <manyforge_link_schema/execution_reply_generated.h>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
+#include <manyforge_private_stream/packet_framing.hpp>
 
+#include "cell_admission_command_codec.hpp"
+#include "execution_host_typed_values.hpp"
 #include "manyforge_headless/gateway_core.hpp"
+#include "manyforge_headless/gateway_urgent_link.hpp"
+
+#include <future>
+#include <manyforge_link_schema/urgent_control_generated.h>
 
 namespace {
 
@@ -36,8 +60,12 @@ namespace gw = manyforge::headless::gateway;
 namespace ci = manyforge::content_identity;
 using ci::CanonicalValue;
 
-constexpr const char *kHostOk =
-    R"({"api_version":"manyforge.execution_command_response.v7","command":"identity","ok":true})";
+namespace link = manyforge::link;
+namespace sj = manyforge::link::schema_json;
+namespace hd = manyforge::roboplan_backend::host_detail;
+namespace rd = manyforge::roboplan_backend::detail;
+namespace cm = manyforge::component_manager::detail;
+namespace mc = manyforge::core;
 
 /// A private run root: a fresh 0700 directory removed at the end.
 class RunRoot {
@@ -63,7 +91,8 @@ class RunRoot {
 class FakeOwner {
  public:
   FakeOwner(const std::filesystem::path &root, const std::string &leaf,
-            mode_t mode = 0600, int backlog = 4) {
+            mode_t mode = 0600, int backlog = 4)
+      : framed_(leaf.starts_with("manager-")) {
     listener_ = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
@@ -81,7 +110,9 @@ class FakeOwner {
   }
 
   /// Accepts one connection, reads the request, then sends `reply` (or
-  /// closes without one when nullopt).
+  /// closes without one when nullopt). A Manager reply is a framed message
+  /// (packet_framing.hpp: every packet marked, OD-470 (bl) 139), as the
+  /// Manager sends it; the execution host's reply is one packet.
   void Serve(std::optional<std::string> reply) {
     server_ = std::thread([this, reply = std::move(reply)] {
       const int connection = ::accept4(listener_, nullptr, nullptr, SOCK_CLOEXEC);
@@ -92,7 +123,11 @@ class FakeOwner {
       if (reply.has_value()) {
         int size = static_cast<int>(reply->size() + 4096U);
         ::setsockopt(connection, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
-        ::send(connection, reply->data(), reply->size(), MSG_NOSIGNAL);
+        if (framed_)
+          static_cast<void>(manyforge::private_stream::SendMessage(
+              connection, -1, *reply, reply->size() + 1U, std::nullopt));
+        else
+          ::send(connection, reply->data(), reply->size(), MSG_NOSIGNAL);
       }
       ::close(connection);
     });
@@ -104,6 +139,7 @@ class FakeOwner {
   }
 
  private:
+  bool framed_;
   int listener_{-1};
   std::thread server_;
   std::string request_;
@@ -129,68 +165,163 @@ const CanonicalValue *Member(const CanonicalValue &value, std::string_view name)
   return value.find_object_member(name);
 }
 
+// --- the execution host's codec ---------------------------------------------
+
+/// A request frame through the host's verifier (the catalog's bounds and the
+/// identifier, execution_host_commands.cpp VerifiedExecutionCommand), or null.
+const link::ExecutionCommand *HostVerified(const std::string &frame) {
+  flatbuffers::Verifier::Options options;
+  options.max_depth = link::catalog::kExecutionCommandVerifierMaxDepth;
+  options.max_tables = link::catalog::kExecutionCommandVerifierMaxTables;
+  flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t *>(frame.data()),
+                                 frame.size(), options);
+  return link::VerifyExecutionCommandBuffer(verifier) ? link::GetExecutionCommand(frame.data())
+                                                      : nullptr;
+}
+
+/// A verified request's members as the schema writes them (the union inline).
+CanonicalValue RequestView(const std::string &frame) {
+  const auto *command = HostVerified(frame);
+  EXPECT_NE(command, nullptr);
+  if (command == nullptr) return CanonicalValue(CanonicalValue::Object{});
+  return sj::ToCanonicalValue(reinterpret_cast<const flatbuffers::Table *>(command),
+                              sj::TableIndex("ExecutionCommand"));
+}
+
+/// One reply packet as the host finishes it (FinishExecutionReply).
+template <class Answer>
+std::string HostReply(Answer &&answer) {
+  flatbuffers::FlatBufferBuilder fbb;
+  const hd::ReplyOutcome outcome = answer(fbb);
+  const auto bytes = hd::typed_values::FinishExecutionReply(fbb, outcome);
+  return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+}
+
+/// The host's own refusal (producer "kernel").
+std::string HostRefusal(std::string code) {
+  return HostReply([&](flatbuffers::FlatBufferBuilder &) {
+    return hd::RefuseKernel(mc::MakeError(std::move(code)));
+  });
+}
+
+/// The host's ok:true answer of a member-less rule effect (`set_rule_active`).
+std::string HostRuleEffect() {
+  return HostReply([](flatbuffers::FlatBufferBuilder &fbb) {
+    return hd::Ok(link::Reply::set_rule_active, link::CreateSetRuleActiveReply(fbb));
+  });
+}
+
+/// The host's cell-admission codec's answer of `command`.
+std::string CellAdmissionAnswer(const std::string &command,
+                                const cm::KernelCellAdmissionRpcResponse &response) {
+  return HostReply([&](flatbuffers::FlatBufferBuilder &fbb) {
+    return rd::CellAdmissionReply(fbb, command, response);
+  });
+}
+
+const CanonicalValue::Object kRuleMembers{{"rule_id", CanonicalValue("rule.1")},
+                                          {"active", CanonicalValue(true)}};
+
 TEST(GatewayTables, NamesAreUniqueAndSceneCommitIsSpecial) {
   std::set<std::string_view> names;
   for (const auto &spec : gw::HostCommands()) EXPECT_TRUE(names.insert(spec.name).second) << spec.name;
   for (const auto &spec : gw::ManagerCommands()) EXPECT_TRUE(names.insert(spec.name).second) << spec.name;
   EXPECT_EQ(gw::FindManagerCommand("scene_commit"), nullptr);
   EXPECT_EQ(gw::FindHostCommand("release_halt")->lane, gw::HostLane::kCommand);
-  EXPECT_EQ(gw::FindHostCommand("read_stop")->lane, gw::HostLane::kControl);
+  EXPECT_EQ(gw::FindHostCommand("read_stop")->lane, gw::HostLane::kObservation);
+  EXPECT_EQ(gw::FindHostCommand("read_planning_job")->lane, gw::HostLane::kObservation);
+  // OD-541: every Stop and the speed override go on the urgent link.
+  for (const auto *urgent : {"stop", "stop_all", "halt", "cell_stop", "recognized_stop",
+                             "stop_program_run", "stop_program_selection",
+                             "set_runtime_scale_control"})
+    EXPECT_EQ(gw::FindHostCommand(urgent)->lane, gw::HostLane::kUrgent) << urgent;
+  EXPECT_TRUE(gw::HostLaneSocketFile(gw::HostLane::kUrgent).empty());
   EXPECT_EQ(gw::FindHostCommand("read_component_model")->lane, gw::HostLane::kComponent);
 }
 
-TEST(GatewayOwnerLink, CanonicalRoundTrip) {
+TEST(GatewayOwnerLink, HostCodecRoundTrip) {
+  // The request is the host's typed frame of the command (link schema
+  // version, no JSON api_version); the host's answer comes back as the JSON
+  // the host's own JSON view of the same answer gives.
   RunRoot root;
-  FakeOwner owner(root.path(), "execution-command.sock");
-  owner.Serve(kHostOk);
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
-  const auto reply = gateway.Host("identity", {});
-  EXPECT_EQ(owner.Request(),
-            R"({"api_version":"manyforge.execution_command.v5","command":"identity"})");
-  EXPECT_EQ(ci::canonical_json(reply), kHostOk);
+  const cm::KernelCellAdmissionRpcResponse admission =
+      mc::AuthoringAdmissionDTO{true, mc::AdmissionGeneration{7U}};
+  const cm::KernelCellAdmissionRpcResponse refusal =
+      mc::MakeError("cell_admission_owner_unavailable");
+  for (const auto *response : {&admission, &refusal}) {
+    std::filesystem::remove(root.path() / "execution-command.sock");
+    FakeOwner owner(root.path(), "execution-command.sock");
+    owner.Serve(CellAdmissionAnswer("cell_admission_get", *response));
+    const auto reply = gateway.Host("cell_admission_get", {});
+    EXPECT_EQ(ci::canonical_json(reply),
+              ci::canonical_json(rd::CellAdmissionResponseValue("cell_admission_get", *response)));
+    const auto *request = HostVerified(owner.Request());
+    ASSERT_NE(request, nullptr);
+    EXPECT_EQ(request->schema_version(), link::catalog::kExecutionCommandSchemaVersion);
+    ASSERT_EQ(request->command_type(), link::Command::cell_admission_get);
+    EXPECT_EQ(rd::DecodeCellAdmissionBody(*request->command_as_cell_admission_get()).command,
+              "cell_admission_get");
+  }
 }
 
 TEST(GatewayOwnerLink, OwnerRefusalIsAReply) {
   RunRoot root;
   FakeOwner owner(root.path(), "execution-command.sock");
-  const std::string refusal =
-      R"({"api_version":"manyforge.execution_command_response.v7","error":{"code":"x","details":{},"message":"m","producer":"kernel"},"ok":false})";
-  owner.Serve(refusal);
+  owner.Serve(HostRefusal("x"));
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
-  EXPECT_EQ(ci::canonical_json(gateway.Host("identity", {})), refusal);
+  EXPECT_EQ(ci::canonical_json(gateway.Host("identity", {})),
+            R"({"api_version":"manyforge.execution_command_response.v8","error":{"code":"x","details":{},"producer":"kernel"},"ok":false})");
 }
 
-TEST(GatewayOwnerLink, NonCanonicalReplyIsRefused) {
+TEST(GatewayOwnerLink, AReplyThatIsNotTheHostsFrameIsRefused) {
   RunRoot root;
-  FakeOwner owner(root.path(), "execution-command.sock");
-  owner.Serve(R"({"ok":true, "api_version":"manyforge.execution_command_response.v7"})");
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
-  EXPECT_EQ(CodeOf([&] { (void)gateway.Host("set_rule_active", {}); }),
-            "execution_command_response_invalid");
+  // Today's JSON form is not a frame; neither is a frame cut short.
+  const auto whole = HostRuleEffect();
+  for (const auto &reply :
+       {std::string(R"({"api_version":"manyforge.execution_command_response.v8","ok":true})"),
+        whole.substr(0, whole.size() - 4U)}) {
+    std::filesystem::remove(root.path() / "execution-command.sock");
+    FakeOwner owner(root.path(), "execution-command.sock");
+    owner.Serve(reply);
+    EXPECT_EQ(CodeOf([&] { (void)gateway.Host("set_rule_active", kRuleMembers); }),
+              "execution_command_response_invalid");
+  }
 }
 
-TEST(GatewayOwnerLink, WrongVersionAndNonBooleanOkAreRefused) {
+TEST(GatewayOwnerLink, AnotherReplySchemaVersionIsRefused) {
+  // C22: the version is checked at the link's first frame, here every reply.
+  auto json = gw::DecodeExecutionReply(HostRefusal("x")).as_object();
+  json.emplace_back("schema_version",
+                    CanonicalValue(static_cast<double>(link::catalog::kExecutionReplySchemaVersion + 1U)));
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(sj::FromCanonicalValue(builder, sj::TableIndex("ExecutionReply"),
+                                        CanonicalValue(std::move(json))),
+                 link::ExecutionReplyIdentifier());
+  const std::string frame(reinterpret_cast<const char *>(builder.GetBufferPointer()),
+                          builder.GetSize());
+  EXPECT_EQ(CodeOf([&] { (void)gw::DecodeExecutionReply(frame); }),
+            "link_schema_version_mismatch");
+}
+
+TEST(GatewayOwnerLink, WrongReplyVersionIsRefused) {
   RunRoot root;
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
   {
     // v5 is the cell-admission reply version, not set_rule_active's.
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v5","ok":true})");
-    EXPECT_EQ(CodeOf([&] { (void)gateway.Host("set_rule_active", {}); }),
+    owner.Serve(CellAdmissionAnswer("cell_admission_get",
+                                    mc::AuthoringAdmissionDTO{true, mc::AdmissionGeneration{1U}}));
+    EXPECT_EQ(CodeOf([&] { (void)gateway.Host("set_rule_active", kRuleMembers); }),
               "execution_command_response_invalid");
   }
   std::filesystem::remove(root.path() / "execution-command.sock");
   {
+    // A v7 refusal is not the cell-admission codec's answer.
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v7","command":"cell_admission_get","ok":true})");
+    owner.Serve(HostRefusal("x"));
     EXPECT_EQ(CodeOf([&] { (void)gateway.Host("cell_admission_get", {}); }),
-              "execution_command_response_invalid");
-  }
-  std::filesystem::remove(root.path() / "execution-command.sock");
-  {
-    FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v7","ok":1})");
-    EXPECT_EQ(CodeOf([&] { (void)gateway.Host("set_rule_active", {}); }),
               "execution_command_response_invalid");
   }
   std::filesystem::remove(root.path() / "manager-command.sock");
@@ -211,27 +342,19 @@ std::string ManagerReplyOfSize(std::size_t size) {
 }
 
 TEST(GatewayOwnerLink, CellAdmissionRepliesAreV5) {
-  // The host answers every cell-admission command with its cell-admission
-  // codec's v5 envelope, on the command or the component socket.
+  // The host answers the cell-admission commands with its cell-admission
+  // codec's v5 envelope, accepted or refused (naming the command).
   RunRoot root;
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
-  for (const auto &[command, leaf] :
-       std::map<std::string, std::string>{
-           {"cell_admission_get", "execution-command.sock"},
-           {"cell_admission_acquire", "execution-command.sock"},
-           {"cell_admission_release", "execution-command.sock"},
-           {"cell_admission_recovery_receipt", "execution-command.sock"},
-           {"cell_admission_publish_operator_alarm_attention",
-            "execution-component.sock"}}) {
-    for (const auto *ok : {"true", "false"}) {
-      std::filesystem::remove(root.path() / leaf);
-      FakeOwner owner(root.path(), leaf);
-      const std::string reply =
-          R"({"api_version":"manyforge.execution_command_response.v5","command":")" +
-          command + R"(","ok":)" + ok + "}";
-      owner.Serve(reply);
-      EXPECT_EQ(ci::canonical_json(gateway.Host(command, {})), reply) << command;
-    }
+  for (const cm::KernelCellAdmissionRpcResponse &response :
+       {cm::KernelCellAdmissionRpcResponse(mc::AuthoringAdmissionDTO{false, mc::AdmissionGeneration{3U}}),
+        cm::KernelCellAdmissionRpcResponse(mc::MakeError("cell_admission_busy"))}) {
+    std::filesystem::remove(root.path() / "execution-command.sock");
+    FakeOwner owner(root.path(), "execution-command.sock");
+    owner.Serve(CellAdmissionAnswer("cell_admission_get", response));
+    const auto reply = gateway.Host("cell_admission_get", {});
+    EXPECT_EQ(Member(reply, "api_version")->as_string(), gw::kCellAdmissionResponseApiVersion);
+    EXPECT_EQ(Member(reply, "command")->as_string(), "cell_admission_get");
   }
 }
 
@@ -297,15 +420,43 @@ TEST(GatewayOwnerLink, ManagerCallLimitEndsAWaitForASilentManager) {
     ADD_FAILURE() << "a call to a silent Manager returned";
   } catch (const gw::GatewayError &error) {
     EXPECT_EQ(error.code(), "manager_command_unavailable");
-    EXPECT_NE(std::string(error.what()).find("recvmsg"), std::string::npos) << error.what();
     // The expiry names itself; the caller maps it to its own outcome.
-    ASSERT_EQ(error.details().size(), 1U);
-    EXPECT_EQ(error.details()[0].first, "reason");
-    EXPECT_EQ(error.details()[0].second.as_string(), "limit_expired");
+    ASSERT_TRUE(error.error().reason.has_value());
+    EXPECT_EQ(*error.error().reason, link::ErrorReason::limit_expired);
   }
   const auto elapsed = std::chrono::steady_clock::now() - started;
   EXPECT_GE(elapsed, limit);
   EXPECT_LT(elapsed, std::chrono::milliseconds(2000));
+}
+
+TEST(GatewayOwnerLink, HostLimitEndsTheWaitBesideAStopPipe) {
+  // A host that never answers, a caller's stop pipe never written and a
+  // limit: the limit ends the wait (C11), named as for the receive.
+  RunRoot root;
+  FakeOwner host(root.path(), "execution-command.sock");
+  int stop[2];
+  ASSERT_EQ(::pipe2(stop, O_CLOEXEC | O_NONBLOCK), 0);
+  const gw::PinnedRunRoot run_root(root.path(), "execution_owner_unavailable");
+  const auto limit = std::chrono::milliseconds(100);
+  const auto started = std::chrono::steady_clock::now();
+  try {
+    (void)gw::Exchange(run_root, "execution-command.sock", gw::OwnerProtocol::kExecutionHost,
+                       gw::kExecutionResponseApiVersion,
+                       CanonicalValue(CanonicalValue::Object{
+                           {"api_version", CanonicalValue(std::string(gw::kExecutionCommandApiVersion))},
+                           {"command", CanonicalValue("identity")}}),
+                       std::chrono::milliseconds(1000), limit, stop[0]);
+    ADD_FAILURE() << "a call to a silent host returned";
+  } catch (const gw::GatewayError &error) {
+    EXPECT_EQ(error.code(), "execution_owner_unavailable");
+    ASSERT_TRUE(error.error().reason.has_value());
+    EXPECT_EQ(*error.error().reason, link::ErrorReason::limit_expired);
+  }
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  EXPECT_GE(elapsed, limit);
+  EXPECT_LT(elapsed, std::chrono::milliseconds(2000));
+  ::close(stop[0]);
+  ::close(stop[1]);
 }
 
 TEST(GatewayOwnerLink, PeerCloseWithoutReply) {
@@ -329,8 +480,10 @@ TEST(GatewayOwnerLink, MissingOrUnsafeEndpoints) {
             "execution_owner_unavailable");
   EXPECT_EQ(CodeOf([&] { (void)gateway.Manager("apply_status", {}); }),
             "manager_command_unavailable");
-  FakeOwner loose(root.path(), "execution-control.sock", 0666);
-  EXPECT_EQ(CodeOf([&] { (void)gateway.Host("stop", {}); }),
+  FakeOwner loose(root.path(), "execution-observation.sock", 0666);
+  EXPECT_EQ(CodeOf([&] {
+              (void)gateway.Host("read_planning_job", {{"job_id", CanonicalValue("j")}});
+            }),
             "execution_owner_unavailable");
   EXPECT_EQ(CodeOf([&] {
               gw::Gateway missing(gw::GatewayConfig{root.path() / "absent",
@@ -355,15 +508,40 @@ TEST(GatewayOwnerLink, UnknownCommandsAndEnvelopeMembersAreRefused) {
             "execution_command_invalid");
   EXPECT_EQ(CodeOf([&] { (void)gateway.Manager("scene_commit", {}); }),
             "manager_command_invalid");
+  // The unknown command is the problem's offending value (OD-549 (2)).
+  try {
+    (void)gateway.Manager("no_such", {});
+    FAIL() << "expected a GatewayError";
+  } catch (const gw::GatewayError &error) {
+    const auto *details =
+        mc::DetailsOf<link::ErrorDetailsValidationProblemT>(error.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->problem->path, "command");
+    ASSERT_EQ(details->problem->actual.type, link::ProblemActualForm::text);
+    EXPECT_EQ(details->problem->actual.Astext()->value, "no_such");
+  }
   EXPECT_EQ(CodeOf([&] {
               (void)gateway.Host("identity", {{"command", CanonicalValue("x")}});
             }),
             "execution_command_invalid");
+  // The schema refuses a shape before anything is sent (OD-470 (s)).
+  EXPECT_EQ(CodeOf([&] {
+              (void)gateway.Host("set_io_output",
+                                 {{"request", CanonicalValue(std::string("a"))}});
+            }),
+            "execution_command_invalid");
+  EXPECT_EQ(CodeOf([&] {
+              (void)gateway.Host("set_rule_active",
+                                 {{"rule_id", CanonicalValue("rule.1")},
+                                  {"active", CanonicalValue(true)},
+                                  {"unexpected", CanonicalValue(true)}});
+            }),
+            "execution_command_invalid");
   EXPECT_EQ(CodeOf([&] {
               (void)gateway.Host(
-                  "set_io_output",
-                  {{"request", CanonicalValue(std::string(
-                                   gw::kMaximumExecutionPacketBytes, 'a'))}});
+                  "read_planning_job",
+                  {{"job_id", CanonicalValue(std::string(
+                                  gw::kMaximumExecutionPacketBytes, 'a'))}});
             }),
             "execution_command_oversized");
 }
@@ -372,8 +550,9 @@ TEST(GatewayCommandKind, SuccessMustNameTheCommand) {
   RunRoot root;
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
   {
+    // identity answered with another command's value.
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v7","command":"targets","ok":true})");
+    owner.Serve(HostRuleEffect());
     EXPECT_EQ(CodeOf([&] { (void)gateway.Host("identity", {}); }),
               "execution_command_response_invalid");
   }
@@ -381,15 +560,15 @@ TEST(GatewayCommandKind, SuccessMustNameTheCommand) {
   {
     // A refusal need not name it.
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v7","ok":false})");
+    owner.Serve(HostRefusal("x"));
     EXPECT_FALSE(Member(gateway.Host("identity", {}), "ok")->as_bool());
   }
   std::filesystem::remove(root.path() / "execution-command.sock");
   {
     // A command the Python never checked.
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v7","ok":true})");
-    EXPECT_TRUE(Member(gateway.Host("set_rule_active", {}), "ok")->as_bool());
+    owner.Serve(HostRuleEffect());
+    EXPECT_TRUE(Member(gateway.Host("set_rule_active", kRuleMembers), "ok")->as_bool());
   }
 }
 
@@ -405,37 +584,51 @@ TEST(GatewayManager, SceneOwnerReadIsTheBareCommand) {
   EXPECT_NE(gw::FindManagerCommand("scene_owner_read"), nullptr);
   EXPECT_EQ(ci::canonical_json(gateway.Manager("scene_owner_read", {})), reply);
   EXPECT_EQ(owner.Request(),
-            R"({"api_version":"manyforge.manager_command.v5","command":"scene_owner_read"})");
+            R"({"api_version":"manyforge.manager_command.v6","command":"scene_owner_read"})");
 }
 
 std::string AttributionSent(gw::AttributionTransport transport,
                             const std::string &command,
                             std::optional<std::string> principal,
+                            CanonicalValue::Object members = {},
                             const std::string &leaf = "execution-command.sock") {
   RunRoot root;
   FakeOwner owner(root.path(), leaf);
-  owner.Serve(std::string(R"({"api_version":"manyforge.execution_command_response.v7","command":")") +
-              command + R"(","ok":true})");
+  owner.Serve(HostRefusal("x"));
   const auto gateway = MakeGateway(root, transport);
-  (void)gateway.Host(command, {}, std::move(principal));
-  const auto request = Parse(owner.Request());
+  (void)gateway.Host(command, std::move(members), std::move(principal));
+  const auto request = RequestView(owner.Request());
   const auto *attribution = Member(request, "attribution");
   return attribution == nullptr ? "none" : ci::canonical_json(*attribution);
 }
 
+/// A Mock input request the schema carries (set_mock_io_input).
+CanonicalValue::Object MockInputMembers() {
+  return {{"request",
+           CanonicalValue(CanonicalValue::Object{
+               {"schema_version", CanonicalValue("manyforge.mock_io_input_request.v3")},
+               {"program_binding_id", CanonicalValue("binding.1")},
+               {"signal", CanonicalValue(CanonicalValue::Object{
+                              {"component_id", CanonicalValue("io.1")},
+                              {"signal_name", CanonicalValue("di_0")}})},
+               {"expected_source_epoch", CanonicalValue("epoch.1")},
+               {"value", CanonicalValue(true)}})}};
+}
+
 TEST(GatewayAttribution, PerPolicy) {
   using T = gw::AttributionTransport;
-  EXPECT_EQ(AttributionSent(T::kInternal, "submit", std::nullopt),
+  // reset_active_tcp: a caller-attributed command whose only member is it.
+  EXPECT_EQ(AttributionSent(T::kInternal, "reset_active_tcp", std::nullopt),
             R"({"assurance":"unverified","principal_id":null,"transport":"internal"})");
-  EXPECT_EQ(AttributionSent(T::kHttp, "submit", std::nullopt),
+  EXPECT_EQ(AttributionSent(T::kHttp, "reset_active_tcp", std::nullopt),
             R"({"assurance":"unverified","principal_id":null,"transport":"http"})");
-  EXPECT_EQ(AttributionSent(T::kHttp, "submit", "operator.7"),
+  EXPECT_EQ(AttributionSent(T::kHttp, "reset_active_tcp", "operator.7"),
             R"({"assurance":"externally_authenticated","principal_id":"operator.7","transport":"http"})");
-  EXPECT_EQ(AttributionSent(T::kHttp, "set_mock_io_input", std::nullopt),
+  EXPECT_EQ(AttributionSent(T::kHttp, "set_mock_io_input", std::nullopt, MockInputMembers()),
             R"({"assurance":"unverified","principal_id":null,"transport":"internal"})");
   EXPECT_EQ(AttributionSent(T::kHttp, "identity", std::nullopt), "none");
-  EXPECT_EQ(AttributionSent(T::kInternal, "stop_program_run", std::nullopt,
-                            "execution-control.sock"),
+  EXPECT_EQ(AttributionSent(T::kInternal, "read_stop", std::nullopt,
+                            {{"event_id", CanonicalValue(1.0)}}, "execution-observation.sock"),
             R"({"assurance":"unverified","principal_id":null,"transport":"internal"})");
 }
 
@@ -457,6 +650,45 @@ TEST(GatewayAttribution, Refusals) {
   EXPECT_EQ(CodeOf([&] { (void)http.Host("submit", {}, "e\xCC\x81"); }),
             "execution_request_attribution_invalid");
   EXPECT_EQ(CodeOf([&] { (void)http.Host("identity", {}, "operator.7"); }),
+            "execution_request_attribution_invalid");
+}
+
+std::string AttributionSentFrom(const std::string &command, std::optional<std::string> principal,
+                                std::optional<std::string> request_transport,
+                                std::optional<std::string> client_address) {
+  RunRoot root;
+  FakeOwner owner(root.path(), "execution-command.sock");
+  owner.Serve(HostRefusal("x"));
+  const auto gateway = MakeGateway(root, gw::AttributionTransport::kHttp);
+  (void)gateway.Host(command, {}, std::move(principal), std::move(request_transport),
+                     std::move(client_address));
+  const auto request = RequestView(owner.Request());
+  return ci::canonical_json(*Member(request, "attribution"));
+}
+
+// Q-10: the request's transport and client address go out as the edge stamped
+// them, the address parsed and reformatted to its canonical text.
+TEST(GatewayAttribution, WsAndMcpCarryTheCanonicalClientAddress) {
+  EXPECT_EQ(AttributionSentFrom("reset_active_tcp", std::nullopt, "ws", "192.168.1.7"),
+            R"({"assurance":"unverified","client_address":"192.168.1.7","principal_id":null,"transport":"ws"})");
+  EXPECT_EQ(AttributionSentFrom("reset_active_tcp", "operator.7", "mcp", "2001:DB8:0:0:0:0:0:1"),
+            R"({"assurance":"externally_authenticated","client_address":"2001:db8::1",)"
+            R"("principal_id":"operator.7","transport":"mcp"})");
+  EXPECT_EQ(AttributionSentFrom("reset_active_tcp", std::nullopt, std::nullopt, std::nullopt),
+            R"({"assurance":"unverified","principal_id":null,"transport":"http"})");
+}
+
+// A malformed address refuses an ordinary command (the host would refuse it
+// anyway); the internal gateway has no client and refuses any.
+TEST(GatewayAttribution, MalformedClientAddressRefusesAnOrdinaryCommand) {
+  RunRoot root;
+  const auto http = MakeGateway(root, gw::AttributionTransport::kHttp);
+  const auto internal = MakeGateway(root, gw::AttributionTransport::kInternal);
+  for (const char *bad : {"", "testclient", "300.1.1.1", "fe80::1%eth0"})
+    EXPECT_EQ(CodeOf([&] { (void)http.Host("submit", {}, std::nullopt, "ws", bad); }),
+              "execution_request_attribution_invalid")
+        << bad;
+  EXPECT_EQ(CodeOf([&] { (void)internal.Host("submit", {}, std::nullopt, std::nullopt, "10.0.0.1"); }),
             "execution_request_attribution_invalid");
 }
 
@@ -514,7 +746,7 @@ TEST(GatewaySceneCommit, WireBody) {
             reply);
   EXPECT_EQ(
       owner.Request(),
-      R"({"api_version":"manyforge.manager_command.v5","command":"scene_commit","transaction":{)"
+      R"({"api_version":"manyforge.manager_command.v6","command":"scene_commit","transaction":{)"
       R"("attribution":{"assurance":"externally_authenticated","principal_id":"operator.7","transport":"http"},)"
       R"("expected_admission_generation":null,)"
       R"("operation":{"carrier_component_id":"c","kind":"add_object"},)"
@@ -543,6 +775,23 @@ TEST(GatewaySceneCommit, RequestContextCarriesTheHttpCaller) {
                                        "request_context")),
             R"({"request_id":"req-1.a_b","request_key":"k",)"
             R"("source_label":"composer_ui","transport":"mcp"})");
+}
+
+TEST(GatewaySceneCommit, WsAndMcpCarryTheCanonicalClientAddressAndABadOneIsRefused) {
+  RunRoot root;
+  FakeOwner owner(root.path(), "manager-command.sock");
+  owner.Serve(R"({"api_version":"manyforge.manager_command_response.v3","ok":true})");
+  const auto gateway = MakeGateway(root, gw::AttributionTransport::kHttp);
+  (void)gateway.SceneCommit(Transaction("add_object", false, false, true), std::nullopt, std::nullopt,
+                            "mcp", "FE80:0:0:0:0:0:0:1");
+  const auto request = Parse(owner.Request());
+  EXPECT_EQ(ci::canonical_json(*Member(*Member(request, "transaction"), "attribution")),
+            R"({"assurance":"unverified","client_address":"fe80::1","principal_id":null,"transport":"mcp"})");
+  EXPECT_EQ(CodeOf([&] {
+              (void)gateway.SceneCommit(Transaction("add_object", false, false, true), std::nullopt,
+                                        std::nullopt, "ws", "testclient");
+            }),
+            "scene_request_attribution_invalid");
 }
 
 TEST(GatewaySceneCommit, InternalGatewaySendsTheHttpAttribution) {
@@ -615,19 +864,36 @@ TEST(GatewayTables, HostReplyVersionsMatchTheHost) {
   }
   EXPECT_EQ(versions, (std::set<std::string>{host_version, admission_version}));
 
-  // The commands the host answers with the cell-admission codec: the
-  // candidates of its packet loop (execution_host_surface.cpp:4371-4375,
-  // answered by CellAdmissionResponseValue, cell_admission_command_codec.cpp:641-653).
+  // The commands the host answers with the cell-admission codec occupy a
+  // bounded range of typed ExecutionCommand arms. Ordinary arms may follow.
   const auto surface =
       ReadSource("manyforge_roboplan/src/execution_host_surface.cpp");
-  const auto loop = surface.find("for (const auto candidate :");
-  ASSERT_NE(loop, std::string::npos);
-  const auto list = surface.substr(loop, surface.find("})", loop) - loop);
+  ASSERT_TRUE(std::regex_search(
+      surface,
+      std::regex(R"(type >= link::Command::cell_admission_get\s*&&\s*type <= link::Command::cell_admission_publish_operator_alarm_attention\b)")));
+  const auto schema =
+      ReadSource("manyforge_link_schema/schema/execution_command.fbs");
+  const auto union_start = schema.find("union Command {");
+  ASSERT_NE(union_start, std::string::npos);
+  const auto union_end = schema.find('}', union_start);
+  ASSERT_NE(union_end, std::string::npos);
+  const auto commands = schema.substr(union_start, union_end - union_start);
+  const auto first = commands.find("  cell_admission_get:");
+  ASSERT_NE(first, std::string::npos);
+  const auto last = commands.find("  cell_admission_publish_operator_alarm_attention:", first);
+  ASSERT_NE(last, std::string::npos);
+  const auto list = commands.substr(first, commands.find('\n', last) - first);
   std::set<std::string> cell_admission;
-  const std::regex literal(R"re("([a-z_]+)")re");
-  for (std::sregex_iterator it(list.begin(), list.end(), literal), end; it != end; ++it)
+  const std::regex arm(R"re(([a-z_]+):[A-Za-z]+)re");
+  for (std::sregex_iterator it(list.begin(), list.end(), arm), end; it != end; ++it)
     cell_admission.insert((*it)[1].str());
-  ASSERT_TRUE(cell_admission.contains("cell_admission_get"));
+  std::set<std::string> named_cell_admission;
+  for (std::sregex_iterator it(commands.begin(), commands.end(), arm), end; it != end; ++it) {
+    auto name = (*it)[1].str();
+    if (name.starts_with("cell_admission_")) named_cell_admission.insert(std::move(name));
+  }
+  ASSERT_EQ(cell_admission, named_cell_admission);
+  ASSERT_NE(gw::FindHostCommand("mark_signal_recording"), nullptr);
 
   for (const auto &spec : gw::HostCommands()) {
     const bool admission = cell_admission.contains(std::string(spec.name));
@@ -649,6 +915,441 @@ TEST(GatewayTables, ManagerReplyBoundIsTheManagers) {
       ReadSource("manyforge_scene/include/manyforge_scene/logical_scene_owner.hpp"),
       std::regex(R"(kMaximumLogicalSceneSnapshotBytes\s*=\s*384U\s*\*\s*1024U;)")));
   EXPECT_EQ(gw::kMaximumManagerResponseBytes, 384U * 1024U + 16U * 1024U);
+}
+
+// --- the urgent-control link (OD-541, OD-540) ---------------------------------
+//
+// The host end of a socketpair stands in for `mf_urgent_links`: it reads the
+// producer's frames and answers with the host's own reply writers.
+
+/// One frame read from the host end, or empty at the end of the link.
+std::string HostRead(const int fd) {
+  std::string buffer(link::catalog::kUrgentFrameRequestBytes, '\0');
+  const auto received = ::recv(fd, buffer.data(), buffer.size(), 0);
+  return received > 0 ? buffer.substr(0, static_cast<std::size_t>(received)) : std::string();
+}
+
+const link::UrgentFrame *Verified(const std::string &frame) {
+  flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t *>(frame.data()),
+                                 frame.size());
+  return link::VerifyUrgentFrameBuffer(verifier) ? link::GetUrgentFrame(frame.data()) : nullptr;
+}
+
+void HostSend(const int fd, flatbuffers::FlatBufferBuilder &fbb,
+              const flatbuffers::Offset<void> body, const link::UrgentBody type) {
+  fbb.Finish(link::CreateUrgentFrame(fbb, type, body), link::UrgentFrameIdentifier());
+  ASSERT_EQ(::send(fd, fbb.GetBufferPointer(), fbb.GetSize(), MSG_NOSIGNAL),
+            static_cast<ssize_t>(fbb.GetSize()));
+}
+
+void HostHello(const int fd, const std::uint32_t version = link::catalog::kUrgentFrameSchemaVersion) {
+  flatbuffers::FlatBufferBuilder fbb;
+  const auto hello = link::CreateUrgentHello(fbb, version, link::UrgentProducer::headless);
+  HostSend(fd, fbb, hello.Union(), link::UrgentBody::hello);
+}
+
+void HostAnswer(const int fd, const std::uint64_t seq, const std::string &reply) {
+  flatbuffers::FlatBufferBuilder fbb;
+  const auto bytes = fbb.CreateVector(reinterpret_cast<const std::uint8_t *>(reply.data()),
+                                      reply.size());
+  const auto answer = link::CreateUrgentReply(fbb, seq, bytes);
+  HostSend(fd, fbb, answer.Union(), link::UrgentBody::reply);
+}
+
+/// The request frame's seq and its nested command, as the host reads them.
+std::pair<std::uint64_t, CanonicalValue> HostRequest(const int fd) {
+  const auto frame = HostRead(fd);
+  const auto *read = Verified(frame);
+  EXPECT_NE(read, nullptr);
+  if (read == nullptr || read->body_type() != link::UrgentBody::request) return {0U, CanonicalValue()};
+  const auto *request = read->body_as_request();
+  const std::string command(reinterpret_cast<const char *>(request->command()->data()),
+                            request->command()->size());
+  return {request->request_seq(), RequestView(command)};
+}
+
+/// A producer end and a host end; the gateway holds the producer's link.
+struct UrgentPair {
+  UrgentPair() {
+    int fds[2];
+    EXPECT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds), 0);
+    host = fds[1];
+    urgent = std::make_shared<gw::UrgentLink>(
+        fds[0], static_cast<std::uint8_t>(link::UrgentProducer::headless));
+  }
+  ~UrgentPair() {
+    if (host >= 0) ::close(host);
+  }
+  [[nodiscard]] gw::Gateway Gateway(gw::AttributionTransport transport =
+                                        gw::AttributionTransport::kInternal) const {
+    gw::GatewayConfig config;
+    config.attribution = transport;
+    config.urgent = urgent;
+    return gw::Gateway(std::move(config));
+  }
+  void CloseHost() {
+    ::close(host);
+    host = -1;
+  }
+  int host{-1};
+  std::shared_ptr<gw::UrgentLink> urgent;
+};
+
+CanonicalValue::Object HaltMembers(const std::string &key = "key.1") {
+  return {{"request", CanonicalValue(CanonicalValue::Object{
+                          {"request_context", CanonicalValue(CanonicalValue::Object{
+                                                  {"request_key", CanonicalValue(key)},
+                                                  {"source_label", CanonicalValue("test")}})}})}};
+}
+
+CanonicalValue::Object SpeedMembers(const std::string &target, const double scale) {
+  return {{"request",
+           CanonicalValue(CanonicalValue::Object{
+               {"request_context", CanonicalValue(CanonicalValue::Object{
+                                       {"request_key", CanonicalValue("key.s")},
+                                       {"source_label", CanonicalValue("test")}})},
+               {"selector", CanonicalValue(CanonicalValue::Object{
+                                {"program_binding_id", CanonicalValue("binding.1")},
+                                {"component_id", CanonicalValue("robot.1")},
+                                {"command_target_id", CanonicalValue(target)}})},
+               {"expected_control_generation", CanonicalValue(1.0)},
+               {"scale", CanonicalValue(scale)}})}};
+}
+
+std::string CodeOfFuture(std::future<CanonicalValue> &call) {
+  try {
+    static_cast<void>(call.get());
+  } catch (const gw::GatewayError &error) {
+    return error.code();
+  }
+  return "no error";
+}
+
+TEST(GatewayUrgentLink, HelloFirstThenOneRequestAndItsAcceptance) {
+  UrgentPair pair;
+  // The producer's Hello is the link's first frame, sent at once (C22).
+  const auto hello = HostRead(pair.host);
+  const auto *frame = Verified(hello);
+  ASSERT_NE(frame, nullptr);
+  ASSERT_EQ(frame->body_type(), link::UrgentBody::hello);
+  EXPECT_EQ(frame->body_as_hello()->schema_version(), link::catalog::kUrgentFrameSchemaVersion);
+  EXPECT_EQ(frame->body_as_hello()->producer(), link::UrgentProducer::headless);
+  // A request sent before the host's Hello is read after it, in order.
+  const auto gateway = pair.Gateway();
+  auto halt = std::async(std::launch::async, [&] { return gateway.Host("halt", HaltMembers()); });
+  const auto [seq, command] = HostRequest(pair.host);
+  EXPECT_EQ(seq, 1U);
+  EXPECT_EQ(Member(command, "command")->as_string(), "halt");
+  EXPECT_EQ(ci::canonical_json(*Member(command, "attribution")),
+            R"({"assurance":"unverified","principal_id":null,"transport":"internal"})");
+  HostHello(pair.host);
+  HostAnswer(pair.host, seq, HostRefusal("x"));
+  EXPECT_EQ(ci::canonical_json(halt.get()),
+            R"({"api_version":"manyforge.execution_command_response.v8","error":{"code":"x","details":{},"producer":"kernel"},"ok":false})");
+}
+
+// A Stop is never refused for its provenance: a malformed client address is
+// dropped, a good one is sent in its canonical text.
+TEST(GatewayUrgentLink, AStopDropsAMalformedClientAddressAndFormatsAGoodOne) {
+  for (const auto &[address, expected] : std::vector<std::pair<std::string, std::string>>{
+           {"testclient",
+            R"({"assurance":"unverified","principal_id":null,"transport":"mcp"})"},
+           {"2001:DB8:0:0:0:0:0:1",
+            R"({"assurance":"unverified","client_address":"2001:db8::1","principal_id":null,"transport":"mcp"})"}}) {
+    UrgentPair pair;
+    static_cast<void>(HostRead(pair.host));
+    const auto gateway = pair.Gateway(gw::AttributionTransport::kHttp);
+    auto halt = std::async(std::launch::async, [&] {
+      return gateway.Host("halt", HaltMembers(), std::nullopt, "mcp", address);
+    });
+    const auto [seq, command] = HostRequest(pair.host);
+    EXPECT_EQ(ci::canonical_json(*Member(command, "attribution")), expected) << address;
+    HostHello(pair.host);
+    HostAnswer(pair.host, seq, HostRefusal("x"));
+    static_cast<void>(halt.get());
+  }
+}
+
+TEST(GatewayUrgentLink, EndOfLinkSettlesTheSentStopUnknownOnce) {
+  UrgentPair pair;
+  static_cast<void>(HostRead(pair.host));
+  HostHello(pair.host);
+  const auto gateway = pair.Gateway();
+  auto halt = std::async(std::launch::async, [&] { return gateway.Host("halt", HaltMembers()); });
+  static_cast<void>(HostRequest(pair.host));
+  pair.CloseHost();
+  // OD-214, OD-541 (5): sent and not accepted: unknown, never resent.
+  EXPECT_EQ(CodeOfFuture(halt), "execution_control_delivery_uncertain");
+  // Not sent at all after the loss: a known refusal.
+  EXPECT_EQ(CodeOf([&] { (void)gateway.Host("halt", HaltMembers("key.2")); }),
+            "execution_owner_unavailable");
+}
+
+TEST(GatewayUrgentLink, TheHostsCloseFrameIsTheLossCause) {
+  UrgentPair pair;
+  static_cast<void>(HostRead(pair.host));
+  HostHello(pair.host);
+  const auto gateway = pair.Gateway();
+  auto halt = std::async(std::launch::async, [&] { return gateway.Host("halt", HaltMembers()); });
+  static_cast<void>(HostRequest(pair.host));
+  {
+    flatbuffers::FlatBufferBuilder fbb;
+    auto error = mc::MakeError("execution_command_invalid");
+    const auto close = link::CreateUrgentClose(fbb, link::LinkError::Pack(fbb, &error));
+    HostSend(pair.host, fbb, close.Union(), link::UrgentBody::close);
+  }
+  try {
+    static_cast<void>(halt.get());
+    ADD_FAILURE() << "the Stop settled without the loss";
+  } catch (const gw::GatewayError &error) {
+    EXPECT_EQ(error.code(), "execution_control_delivery_uncertain");
+    ASSERT_NE(error.error().cause, nullptr);
+    EXPECT_EQ(error.error().cause->code, "execution_command_invalid");
+  }
+}
+
+TEST(GatewayUrgentLink, AReplyNobodyAskedForOrAnotherHelloVersionIsALoss) {
+  {
+    UrgentPair pair;
+    static_cast<void>(HostRead(pair.host));
+    HostHello(pair.host);
+    const auto gateway = pair.Gateway();
+    auto halt = std::async(std::launch::async, [&] { return gateway.Host("halt", HaltMembers()); });
+    const auto [seq, _] = HostRequest(pair.host);
+    HostAnswer(pair.host, seq + 7U, HostRefusal("x"));
+    EXPECT_EQ(CodeOfFuture(halt), "execution_control_delivery_uncertain");
+  }
+  {
+    UrgentPair pair;
+    static_cast<void>(HostRead(pair.host));
+    const auto gateway = pair.Gateway();
+    auto halt = std::async(std::launch::async, [&] { return gateway.Host("halt", HaltMembers()); });
+    static_cast<void>(HostRequest(pair.host));
+    HostHello(pair.host, link::catalog::kUrgentFrameSchemaVersion + 1U);
+    try {
+      static_cast<void>(halt.get());
+      ADD_FAILURE() << "accepted over another schema version";
+    } catch (const gw::GatewayError &error) {
+      EXPECT_EQ(error.code(), "execution_control_delivery_uncertain");
+      ASSERT_NE(error.error().cause, nullptr);
+      EXPECT_EQ(error.error().cause->code, "link_schema_version_mismatch");
+    }
+  }
+}
+
+TEST(GatewayUrgentLink, SpeedNewestValueReplacesThePendingOneOfItsSelector) {
+  UrgentPair pair;
+  static_cast<void>(HostRead(pair.host));
+  HostHello(pair.host);
+  const auto gateway = pair.Gateway();
+  // One speed request awaits its acceptance; two more for the same exact
+  // selector wait unsent. Whichever came second replaces the first (OD-540).
+  auto first = std::async(std::launch::async, [&] {
+    return gateway.Host("set_runtime_scale_control", SpeedMembers("tool0", 0.5));
+  });
+  const auto [first_seq, first_command] = HostRequest(pair.host);
+  EXPECT_EQ(Member(first_command, "command")->as_string(), "set_runtime_scale_control");
+  auto second = std::async(std::launch::async, [&] {
+    return gateway.Host("set_runtime_scale_control", SpeedMembers("tool1", 0.4));
+  });
+  auto third = std::async(std::launch::async, [&] {
+    return gateway.Host("set_runtime_scale_control", SpeedMembers("tool1", 0.3));
+  });
+  // A Stop never waits for the speed slot.
+  auto halt = std::async(std::launch::async, [&] { return gateway.Host("halt", HaltMembers()); });
+  const auto [halt_seq, halt_command] = HostRequest(pair.host);
+  EXPECT_EQ(Member(halt_command, "command")->as_string(), "halt");
+  HostAnswer(pair.host, halt_seq, HostRefusal("halt_answer"));
+  EXPECT_FALSE(Member(halt.get(), "ok")->as_bool());
+  // Whichever of the two came first is answered superseded at once, while
+  // the first still awaits its acceptance.
+  const auto ready = [](std::future<CanonicalValue> &call) {
+    return call.wait_for(std::chrono::milliseconds(1)) == std::future_status::ready;
+  };
+  while (!ready(second) && !ready(third)) {
+  }
+  auto &superseded = ready(second) ? second : third;
+  auto &survivor = ready(second) ? third : second;
+  EXPECT_EQ(CodeOfFuture(superseded), "runtime_scale_control_superseded");
+  // The first is answered; then the survivor is sent.
+  HostAnswer(pair.host, first_seq, HostRefusal("first"));
+  EXPECT_FALSE(Member(first.get(), "ok")->as_bool());
+  const auto [next_seq, next_command] = HostRequest(pair.host);
+  EXPECT_EQ(Member(next_command, "command")->as_string(), "set_runtime_scale_control");
+  HostAnswer(pair.host, next_seq, HostRefusal("next"));
+  EXPECT_EQ(CodeOfFuture(survivor), "no error");
+}
+
+TEST(GatewayUrgentLink, InvalidSpeedIsRefusedBeforeItIsMerged) {
+  UrgentPair pair;
+  static_cast<void>(HostRead(pair.host));
+  HostHello(pair.host);
+  const auto gateway = pair.Gateway();
+  auto members = SpeedMembers("tool0", 0.5);
+  members.emplace_back("unknown_member", CanonicalValue(true));
+  // OD-540 (4): refused by the encoder; nothing reaches the link.
+  EXPECT_EQ(CodeOf([&] { (void)gateway.Host("set_runtime_scale_control", members); }),
+            "execution_command_invalid");
+  auto halt = std::async(std::launch::async, [&] { return gateway.Host("halt", HaltMembers()); });
+  const auto [seq, command] = HostRequest(pair.host);
+  EXPECT_EQ(seq, 1U);
+  EXPECT_EQ(Member(command, "command")->as_string(), "halt");
+  HostAnswer(pair.host, seq, HostRefusal("x"));
+  static_cast<void>(halt.get());
+}
+
+// W2.2: the host answers `stop_program_selection` on the urgent link with the
+// `stop` arm (the StopAccepted, execution_host_urgent_links.cpp), never the
+// command's own arm. The caller still gets the full ProgramSelectionAccepted,
+// read on the ordinary lane after the acceptance.
+std::string HostUrgentStopAcceptance(const mc::StopAcceptedDTO &stop) {
+  return HostReply([&](flatbuffers::FlatBufferBuilder &fbb) {
+    return hd::Ok(link::Reply::stop,
+                  link::CreateStopReply(fbb, hd::typed_values::WriteStopAccepted(fbb, stop)));
+  });
+}
+
+std::string HostSelectionResult(const mc::ProgramExecutionSelectionAcceptedDTO &selection,
+                                const std::vector<std::string> &groups) {
+  // The writer takes views; `groups` outlives the reply it builds.
+  const std::vector<std::string_view> group_views(groups.begin(), groups.end());
+  return HostReply([&](flatbuffers::FlatBufferBuilder &fbb) {
+    return hd::Ok(link::Reply::stop_program_selection,
+                  link::CreateStopProgramSelectionReply(
+                      fbb, hd::typed_values::WriteProgramSelectionAccepted(fbb, selection, group_views)));
+  });
+}
+
+constexpr auto kSelectionStopKey = mc::RequestKey::Make(
+    mc::RequestKeyClass::kInternal, 0U, static_cast<std::uint64_t>(mc::RequestKeyMinter::kHeadless), 1U);
+
+CanonicalValue::Object SelectionStopMembers() {
+  // The v4 selection acceptance changed independently of the v3 request.
+  return {{"request",
+           CanonicalValue(CanonicalValue::Object{
+               {"schema_version", CanonicalValue("manyforge.program_execution_selection.v3")},
+               {"request_context", CanonicalValue(CanonicalValue::Object{
+                                       {"request_key", CanonicalValue(mc::RequestKeyText(kSelectionStopKey))},
+                                       {"source_label", CanonicalValue("test")}})},
+               {"program_run_id", CanonicalValue(7.0)},
+               {"group_ids", CanonicalValue(CanonicalValue::Array{CanonicalValue("left"),
+                                                                  CanonicalValue("right")})}})}};
+}
+
+/// One selection Stop: the urgent acceptance `urgent_stop` and the ordinary
+/// lane's full result carrying `ordinary_stop`; returns the caller's result
+/// (or the gateway error code) and the request the ordinary lane saw.
+struct SelectionStopRun {
+  std::string code{"no error"};
+  CanonicalValue result;
+  CanonicalValue ordinary_request;
+  CanonicalValue urgent_request;
+};
+
+SelectionStopRun RunSelectionStop(const mc::StopAcceptedDTO &urgent_stop,
+                                  const mc::StopAcceptedDTO &ordinary_stop) {
+  RunRoot root;
+  UrgentPair pair;
+  static_cast<void>(HostRead(pair.host));  // the producer's Hello
+  gw::GatewayConfig config{root.path(), root.path(), gw::AttributionTransport::kInternal,
+                           std::chrono::milliseconds(2000)};
+  config.urgent = pair.urgent;
+  const gw::Gateway gateway(std::move(config));
+  FakeOwner ordinary(root.path(), "execution-command.sock");
+  mc::ProgramExecutionSelectionAcceptedDTO selection;
+  selection.selected_node_indices = {1U, 3U, 5U};
+  selection.stop = ordinary_stop;
+  ordinary.Serve(HostSelectionResult(selection, {"left", "right"}));
+  auto call = std::async(std::launch::async,
+                         [&] { return gateway.Host("stop_program_selection", SelectionStopMembers()); });
+  SelectionStopRun run;
+  const auto [seq, command] = HostRequest(pair.host);
+  run.urgent_request = command;
+  HostHello(pair.host);
+  // The real host's reply arm for this command: `stop`.
+  HostAnswer(pair.host, seq, HostUrgentStopAcceptance(urgent_stop));
+  try {
+    run.result = call.get();
+  } catch (const gw::GatewayError &error) {
+    run.code = error.code();
+  }
+  run.ordinary_request = RequestView(ordinary.Request());
+  return run;
+}
+
+mc::StopAcceptedDTO SelectionStopFixture(const std::uint64_t event_id, const mc::RequestReplayStatusDTO status) {
+  mc::StopAcceptedDTO stop;
+  stop.request_key = kSelectionStopKey;
+  stop.event_id = mc::StopEventId(event_id);
+  stop.requested = mc::StopKind::kGroups;
+  stop.applied = mc::StopKind::kGroups;
+  stop.replay_status = status;
+  return stop;
+}
+
+const CanonicalValue &StopOf(const CanonicalValue &result) {
+  return *Member(*Member(result, "accepted"), "stop");
+}
+
+TEST(GatewayUrgentLink, SelectionStopReturnsTheFullResultNotTheUrgentAcceptance) {
+  // A new key: the urgent acceptance is accepted_new; the internal ordinary
+  // call answers it as a replay, which the caller never sees.
+  const auto run = RunSelectionStop(SelectionStopFixture(12U, mc::RequestReplayStatusDTO::kAcceptedNew),
+                                    SelectionStopFixture(12U, mc::RequestReplayStatusDTO::kReplayedExact));
+  ASSERT_EQ(run.code, "no error");
+  EXPECT_TRUE(Member(run.result, "ok")->as_bool());
+  EXPECT_EQ(Member(run.result, "command")->as_string(), "stop_program_selection");
+  EXPECT_EQ(Member(run.ordinary_request, "command")->as_string(), "stop_program_selection");
+  EXPECT_EQ(*Member(run.ordinary_request, "request"), *Member(run.urgent_request, "request"));
+  // The full result: groups and selected indices, not the acceptance alone.
+  const auto &accepted = *Member(run.result, "accepted");
+  EXPECT_EQ(Member(accepted, "schema_version")->as_string(), "manyforge.program_execution_selection.v4");
+  EXPECT_EQ(Member(accepted, "group_ids")->as_array().size(), 2U);
+  EXPECT_EQ(Member(accepted, "selected_node_indices")->as_array().size(), 3U);
+  EXPECT_EQ(Member(StopOf(run.result), "request_key")->as_string(), mc::RequestKeyText(kSelectionStopKey));
+  EXPECT_EQ(Member(StopOf(run.result), "replay_status")->as_string(),
+            mc::to_string(mc::RequestReplayStatusDTO::kAcceptedNew));
+}
+
+TEST(GatewayUrgentLink, SelectionStopRetryKeepsTheUrgentReplayStatus) {
+  // The caller's own retry: the urgent acceptance says replayed_exact, whatever
+  // the ordinary call says.
+  const auto run = RunSelectionStop(SelectionStopFixture(12U, mc::RequestReplayStatusDTO::kReplayedExact),
+                                    SelectionStopFixture(12U, mc::RequestReplayStatusDTO::kAcceptedNew));
+  ASSERT_EQ(run.code, "no error");
+  EXPECT_EQ(Member(StopOf(run.result), "replay_status")->as_string(),
+            mc::to_string(mc::RequestReplayStatusDTO::kReplayedExact));
+  EXPECT_EQ(Member(StopOf(run.result), "event_id")->as_number(), 12.0);
+}
+
+TEST(GatewayUrgentLink, SelectionStopOfAnotherEventIsATypedErrorNotAMerge) {
+  const auto run = RunSelectionStop(SelectionStopFixture(12U, mc::RequestReplayStatusDTO::kAcceptedNew),
+                                    SelectionStopFixture(13U, mc::RequestReplayStatusDTO::kReplayedExact));
+  EXPECT_EQ(run.code, "execution_command_response_invalid");
+}
+
+TEST(GatewayUrgentLink, SelectionStopRefusedOnTheUrgentLinkIsThatRefusal) {
+  RunRoot root;
+  UrgentPair pair;
+  static_cast<void>(HostRead(pair.host));
+  gw::GatewayConfig config{root.path(), root.path(), gw::AttributionTransport::kInternal,
+                           std::chrono::milliseconds(2000)};
+  config.urgent = pair.urgent;
+  const gw::Gateway gateway(std::move(config));
+  auto call = std::async(std::launch::async,
+                         [&] { return gateway.Host("stop_program_selection", SelectionStopMembers()); });
+  const auto [seq, command] = HostRequest(pair.host);
+  HostHello(pair.host);
+  HostAnswer(pair.host, seq, HostRefusal("x"));
+  // No ordinary read follows a refusal: the answer is the refusal.
+  EXPECT_FALSE(Member(call.get(), "ok")->as_bool());
+}
+
+TEST(GatewayUrgentLink, WithoutALinkAnUrgentCommandIsRefused) {
+  RunRoot root;
+  const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
+  EXPECT_EQ(CodeOf([&] { (void)gateway.Host("halt", HaltMembers()); }),
+            "execution_owner_unavailable");
 }
 
 }  // namespace

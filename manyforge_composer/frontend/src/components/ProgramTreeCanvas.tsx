@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useDeferredValue,
   useEffect,
   useMemo,
   useRef,
@@ -36,6 +37,7 @@ import type {
   CatalogEntry,
   JsonValue,
   NodeEnvironmentResponse,
+  ProgramRunStatus,
   ProgramTreeNode,
 } from '../types/api';
 import {
@@ -90,6 +92,7 @@ import {
 } from './ProgramNoticeRail';
 import { statusEdgePath } from './StatusEdge';
 import { projectNodeStatuses, projectEdgeStatuses } from './programGraphStatuses';
+import { programLookAheadIndicators, type ProgramLookAheadGroup } from './programLookAhead';
 import { valuePathParameter } from '../utils/valuePaths';
 import { CANVAS_COLORS, STATUS_COLORS } from '../styles/tokens';
 
@@ -105,6 +108,8 @@ function acceptsChildCount(entry: CatalogEntry | undefined, count: number): bool
 }
 
 const NODE_SIZE = { width: NODE_WIDTH, height: NODE_BASE_HEIGHT } as const;
+const DELETE_KEY_CODES = ['Backspace', 'Delete'];
+const PRO_OPTIONS = { hideAttribution: true };
 
 // The copied subtree lives for the browser session, across Program switches;
 // every paste inserts a fresh copy with new instance ids.
@@ -149,6 +154,10 @@ interface ProgramTreeCanvasProps {
   selectedId: string | null;
   invalidNodeIds: ReadonlySet<string>;
   nodeStatuses?: Record<string, NodePresentationStatus>;
+  nodeIoWriteDetails?: ProgramRunStatus['nodeIoWriteDetails'];
+  lookAhead?: ProgramRunStatus['lookAhead'];
+  motionMarks?: ProgramRunStatus['motionMarks'];
+  executionGroups?: readonly ProgramLookAheadGroup[];
   busy: boolean;
   onSelect: (instanceId: string | null) => void;
   onMutate: (
@@ -218,7 +227,11 @@ export function ProgramTreeCanvas({
   environment,
   selectedId,
   invalidNodeIds,
-  nodeStatuses = {},
+  nodeStatuses,
+  nodeIoWriteDetails,
+  lookAhead,
+  motionMarks,
+  executionGroups,
   busy,
   onSelect,
   onMutate,
@@ -246,6 +259,7 @@ export function ProgramTreeCanvas({
   const [clipboard, setClipboard] = useState<ProgramTreeNode | null>(programClipboard);
   const [menu, setMenu] = useState<ProgramCanvasMenu | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
+  const closeHelp = useCallback(() => setHelpOpen(false), []);
   const helpButton = useRef<HTMLButtonElement>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
   const flowInstance = useRef<ReactFlowInstance<ProgramFlowNode, ProgramFlowEdge> | null>(null);
@@ -608,8 +622,16 @@ export function ProgramTreeCanvas({
       view.layoutDirection,
     ],
   );
+  // Keep selection and editing immediate. Only the displayed status colours
+  // and collapsed-node summaries can trail the live Program.
+  const displayedStatuses = useDeferredValue(nodeStatuses);
+  const displayedIoWriteDetails = useDeferredValue(nodeIoWriteDetails);
+  const ahead = useMemo(() => programLookAheadIndicators(lookAhead, motionMarks, executionGroups),
+    [lookAhead, motionMarks, executionGroups]);
+  const displayedAhead = useDeferredValue(ahead);
   const nodeStatusProjector = useMemo(() => projectNodeStatuses(baseGraphNodes), [baseGraphNodes]);
-  const graphNodes = useMemo(() => nodeStatusProjector(nodeStatuses), [nodeStatusProjector, nodeStatuses]);
+  const graphNodes = useMemo(() => nodeStatusProjector(displayedStatuses ?? {}, displayedAhead, displayedIoWriteDetails),
+    [nodeStatusProjector, displayedStatuses, displayedAhead, displayedIoWriteDetails]);
   const baseGraphEdges = useMemo<ProgramFlowEdge[]>(
     () => edges.filter((edge) => !hidden.has(edge.target)).map((edge) => ({
       id: `${edge.source}:${edge.target}`,
@@ -625,7 +647,7 @@ export function ProgramTreeCanvas({
     [edgeStyle, edges, hidden, view.layoutDirection],
   );
   const edgeStatusProjector = useMemo(() => projectEdgeStatuses(baseGraphEdges), [baseGraphEdges]);
-  const graphEdges = useMemo(() => edgeStatusProjector(nodeStatuses), [edgeStatusProjector, nodeStatuses]);
+  const graphEdges = useMemo(() => edgeStatusProjector(displayedStatuses ?? {}), [edgeStatusProjector, displayedStatuses]);
   // Status projection only recolours; positions and extents follow the layout.
   const positions = useMemo(
     () => new Map(baseGraphNodes.map((node) => [node.id, node.position])),
@@ -838,6 +860,9 @@ export function ProgramTreeCanvas({
       layout.map((node) => [node.id, node.position]),
     );
     setPresentationPositions(nextPositions);
+    // While nodes are collapsed the canvas shows its own automatic layout;
+    // drags there override it, so aligning drops them too.
+    setCollapsedDrag({});
     if (!authoringDisabled) {
       void onMutate('tree_draft_update_positions', { positions: nextPositions });
     }
@@ -1228,7 +1253,15 @@ export function ProgramTreeCanvas({
   };
   const openMenuRef = useRef(openMenu);
   openMenuRef.current = openMenu;
-  const openEdgeMenu = (event: ReactMouseEvent, edge: ProgramFlowEdge) => {
+  // React Flow re-renders every node and edge when a node or edge handler
+  // changes identity, so the handlers given to it stay stable across renders.
+  const openNodeMenu = useCallback<NodeMouseHandler<ProgramFlowNode>>((event, node) => {
+    openMenuRef.current(event, node.id);
+  }, []);
+  const openPaneMenu = useCallback((event: ReactMouseEvent | globalThis.MouseEvent) => {
+    openMenuRef.current(event, null);
+  }, []);
+  const openEdgeMenu = useCallback((event: ReactMouseEvent, edge: ProgramFlowEdge) => {
     event.preventDefault();
     setMenu({
       x: event.clientX,
@@ -1237,7 +1270,24 @@ export function ProgramTreeCanvas({
       instanceId: null,
       edge: { source: edge.source, target: edge.target },
     });
-  };
+  }, []);
+  const onEdgesDelete = useCallback((deletedEdges: ProgramFlowEdge[]) => {
+    const edge = deletedEdges[0];
+    if (edge) detachEdge(edge);
+  }, [detachEdge]);
+  const onEdgeDoubleClick = useCallback((event: ReactMouseEvent, edge: ProgramFlowEdge) => {
+    event.preventDefault();
+    event.stopPropagation();
+    detachEdge(edge);
+  }, [detachEdge]);
+  const onPaneClick = useCallback(() => {
+    setFocusedNodeId(null);
+    onSelect(null);
+  }, [onSelect]);
+  const onInit = useCallback((instance: ReactFlowInstance<ProgramFlowNode, ProgramFlowEdge>) => {
+    flowInstance.current = instance;
+    instance.fitView({ padding: 0.2 });
+  }, []);
 
   const onCanvasShortcut = (event: KeyboardEvent<HTMLDivElement>) => {
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
@@ -1312,34 +1362,21 @@ export function ProgramTreeCanvas({
           onNodesChange={onNodesChange}
           onNodeDragStop={onNodeDragStop}
           onConnect={onConnect}
-          onEdgesDelete={(deletedEdges) => {
-            const edge = deletedEdges[0];
-            if (edge) detachEdge(edge);
-          }}
-          onEdgeDoubleClick={(event, edge) => {
-            event.preventDefault();
-            event.stopPropagation();
-            detachEdge(edge);
-          }}
-          onPaneClick={() => {
-            setFocusedNodeId(null);
-            onSelect(null);
-          }}
-          onNodeContextMenu={(event, node) => openMenu(event, node.id)}
-          onPaneContextMenu={(event) => openMenu(event, null)}
+          onEdgesDelete={onEdgesDelete}
+          onEdgeDoubleClick={onEdgeDoubleClick}
+          onPaneClick={onPaneClick}
+          onNodeContextMenu={openNodeMenu}
+          onPaneContextMenu={openPaneMenu}
           onEdgeContextMenu={openEdgeMenu}
           onMoveStart={closeMenu}
           onDragOver={onDragOver}
           onDrop={onDrop}
-          onInit={(instance) => {
-            flowInstance.current = instance;
-            instance.fitView({ padding: 0.2 });
-          }}
+          onInit={onInit}
           nodesDraggable
           nodesConnectable={!authoringDisabled}
           elementsSelectable
           nodesFocusable={false}
-          deleteKeyCode={['Backspace', 'Delete']}
+          deleteKeyCode={DELETE_KEY_CODES}
           multiSelectionKeyCode={null}
           minZoom={0.1}
           maxZoom={2}
@@ -1348,7 +1385,7 @@ export function ProgramTreeCanvas({
           zoomOnPinch
           zoomOnDoubleClick={false}
           fitView
-          proOptions={{ hideAttribution: true }}
+          proOptions={PRO_OPTIONS}
         >
           <Background color={CANVAS_COLORS.grid} gap={24} />
           <Controls showInteractive />
@@ -1539,7 +1576,7 @@ export function ProgramTreeCanvas({
       </div>
       <ProgramCanvasHelp
         open={helpOpen}
-        onClose={() => setHelpOpen(false)}
+        onClose={closeHelp}
         returnFocusRef={helpButton}
       />
       <span className="sr-only" aria-live="polite">

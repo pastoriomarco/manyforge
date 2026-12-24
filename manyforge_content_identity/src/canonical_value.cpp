@@ -59,8 +59,14 @@ struct NfcInspection final {
   std::string error;
 };
 
+constexpr auto kNfcOptions = static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE);
+
+[[nodiscard]] bool is_ascii(std::string_view text) noexcept {
+  return std::all_of(text.begin(), text.end(), [](unsigned char byte) { return byte <= 0x7fU; });
+}
+
 [[nodiscard]] NfcInspection inspect_utf8_nfc(std::string_view text) {
-  if (std::all_of(text.begin(), text.end(), [](unsigned char byte) { return byte <= 0x7fU; })) {
+  if (is_ascii(text)) {
     return {true, {}};
   }
 
@@ -68,9 +74,8 @@ struct NfcInspection final {
   utf8proc_uint8_t *raw_normalized = nullptr;
   const auto *input =
       text.empty() ? &kEmptyInput : reinterpret_cast<const utf8proc_uint8_t *>(text.data());
-  const auto options = static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE);
   const utf8proc_ssize_t normalized_length =
-      utf8proc_map(input, static_cast<utf8proc_ssize_t>(text.size()), &raw_normalized, options);
+      utf8proc_map(input, static_cast<utf8proc_ssize_t>(text.size()), &raw_normalized, kNfcOptions);
   Utf8procBuffer normalized(raw_normalized, &std::free);
 
   if (normalized_length == UTF8PROC_ERROR_NOMEM) {
@@ -640,6 +645,13 @@ const CanonicalValue::Object &CanonicalValue::as_object() const {
   return std::get<Object>(storage_);
 }
 
+CanonicalValue::Object CanonicalValue::take_object() && {
+  if (!is_object()) {
+    throw CanonicalValueError("canonical value is not an object");
+  }
+  return std::move(std::get<Object>(storage_));
+}
+
 const CanonicalValue *CanonicalValue::find_object_member(std::string_view name) const noexcept {
   if (!is_object()) {
     return nullptr;
@@ -651,6 +663,22 @@ const CanonicalValue *CanonicalValue::find_object_member(std::string_view name) 
 }
 
 bool is_utf8_nfc(std::string_view text) { return inspect_utf8_nfc(text).is_nfc; }
+
+bool is_utf8_nfc(std::string_view text, std::span<std::int32_t> scratch) noexcept {
+  if (is_ascii(text)) return true;
+
+  const auto *input = reinterpret_cast<const utf8proc_uint8_t *>(text.data());
+  const auto size = static_cast<utf8proc_ssize_t>(text.size());
+  // Match utf8proc_map's length query, decomposition and in-place composition,
+  // with the caller's storage and a spare word for the UTF-8 terminator.
+  const auto words = utf8proc_decompose(input, size, nullptr, 0, kNfcOptions);
+  if (words < 0 || static_cast<std::size_t>(words) >= scratch.size()) return false;
+  const auto written = utf8proc_decompose(input, size, scratch.data(), words, kNfcOptions);
+  if (written != words) return false;
+  const auto normalized = utf8proc_reencode(scratch.data(), written, kNfcOptions);
+  return normalized == size &&
+         std::memcmp(scratch.data(), text.data(), text.size()) == 0;
+}
 
 bool is_source_symbol(std::string_view text, std::size_t max_code_points) {
   if (text.empty() || max_code_points == 0U || !is_utf8_nfc(text)) {
@@ -675,6 +703,45 @@ bool is_source_symbol(std::string_view text, std::size_t max_code_points) {
     }
   }
   return true;
+}
+
+std::string utf8_nfc_escaping_invalid(const std::string_view bytes) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  std::string valid;
+  valid.reserve(bytes.size());
+  const auto *data = reinterpret_cast<const utf8proc_uint8_t *>(bytes.data());
+  const auto size = static_cast<utf8proc_ssize_t>(bytes.size());
+  utf8proc_ssize_t offset = 0;
+  while (offset < size) {
+    utf8proc_int32_t code_point = 0;
+    // utf8proc_iterate refuses overlong forms, surrogates, scalars above
+    // U+10FFFF and truncated sequences.
+    const utf8proc_ssize_t consumed = utf8proc_iterate(data + offset, size - offset, &code_point);
+    if (consumed > 0) {
+      valid.append(bytes.substr(static_cast<std::size_t>(offset), static_cast<std::size_t>(consumed)));
+      offset += consumed;
+      continue;
+    }
+    const auto byte = static_cast<unsigned char>(bytes[static_cast<std::size_t>(offset)]);
+    valid += "\\x";
+    valid += kHex[byte >> 4U];
+    valid += kHex[byte & 0x0fU];
+    ++offset;
+  }
+  // One normalisation, only when there is non-ASCII text (ASCII is NFC).
+  // NFC runs after escaping, so an escape's last hex letter (A-F) followed by
+  // a combining mark composes with it (`\xCA` + U+0301 becomes `\xC` +
+  // U+00C1, as Unicode defines): the escape is diagnostic text, not reversible.
+  if (std::all_of(valid.begin(), valid.end(), [](unsigned char byte) { return byte <= 0x7fU; }))
+    return valid;
+  utf8proc_uint8_t *raw_normalized = nullptr;
+  const auto options = static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE);
+  const utf8proc_ssize_t length =
+      utf8proc_map(reinterpret_cast<const utf8proc_uint8_t *>(valid.data()),
+                   static_cast<utf8proc_ssize_t>(valid.size()), &raw_normalized, options);
+  Utf8procBuffer normalized(raw_normalized, &std::free);
+  if (length < 0) throw std::bad_alloc();  // valid UTF-8 fails only for memory
+  return std::string(reinterpret_cast<const char *>(normalized.get()), static_cast<std::size_t>(length));
 }
 
 void require_utf8_nfc(std::string_view text, std::string_view context) {

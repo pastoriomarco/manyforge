@@ -32,6 +32,12 @@ namespace manyforge::core {
                          std::to_string(shape_index));
 }
 
+/// The body of the cell's occupancy map `map_id` (OD-649).
+[[nodiscard]] inline CollisionBodyId make_occupancy_collision_body_id(
+    const ControllableComponentId& map_id) {
+  return CollisionBodyId("occupancy/" + map_id.value());
+}
+
 /// One collision body present in a `CollisionWorldSnapshot`.
 ///
 /// A body is the unit of pose: every geometry attached to the body
@@ -47,8 +53,9 @@ namespace manyforge::core {
 struct CollisionWorldBody {
   /// Body identifier in the normative format:
   /// `component/<component>/model/<model>/body/<role>/collision/<index>`,
-  /// `scene/<scene_resource>/shape/<index>`, or
-  /// `runtime_object/<runtime_object>/shape/<index>`.
+  /// `scene/<scene_resource>/shape/<index>`,
+  /// `runtime_object/<runtime_object>/shape/<index>`, or
+  /// `occupancy/<map_id>` (at most one per snapshot, one kOcTree geometry).
   CollisionBodyId body_id;
 
   /// Portable owner category. Attached and detached scene resources retain
@@ -167,6 +174,7 @@ struct CollisionWorldSnapshot {
   std::int64_t component_model_body_count = 0;
   std::int64_t scene_resource_count = 0;
   std::int64_t runtime_object_count = 0;
+  std::int64_t occupancy_map_count = 0;
 
   /// True iff any geometry in the snapshot reports
   /// `geometry_kind == kTriangleMesh` or `kCompound`. Engines that
@@ -180,7 +188,22 @@ struct CollisionWorldSnapshot {
   /// that construct a snapshot by hand for tests SHOULD set this
   /// honestly.
   bool all_bodies_have_geometry = true;
+
+  /// Where queries read the occupancy map body's geometry (OD-649). Set by
+  /// the publisher exactly when the world has an occupancy map body; never
+  /// part of content identity, so a map update leaves the revision unchanged.
+  OccupancyMapSourcePtr occupancy_map_source;
 };
+
+/// The newest occupancy map of `snapshot` (OD-649); absent for a world
+/// without a map.
+[[nodiscard]] inline std::optional<OccupancyMapPin> read_occupancy_map(
+    const CollisionWorldSnapshot& snapshot) noexcept {
+  if (!snapshot.occupancy_map_source) {
+    return std::nullopt;
+  }
+  return snapshot.occupancy_map_source->Read();
+}
 
 /// RAII pointer alias for snapshots shared across workers.
 using CollisionWorldSnapshotPtr = std::shared_ptr<const CollisionWorldSnapshot>;

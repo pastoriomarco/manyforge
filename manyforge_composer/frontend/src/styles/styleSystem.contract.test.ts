@@ -165,6 +165,29 @@ describe('style system', () => {
     expect(css).toContain(':not(.scenario-status)');
   });
 
+  it('keeps the Program node action panel between the zoom controls and the corner actions', () => {
+    const css = readStyleSource();
+    const rule = (prelude: string) => {
+      const start = css.indexOf(`${prelude} {`);
+      expect(start).toBeGreaterThanOrEqual(0);
+      return css.slice(start, css.indexOf('}', start));
+    };
+    // The side groups are exactly as wide as the band reserves for them.
+    expect(rule('.program-tree-react-flow .react-flow__controls'))
+      .toContain('width: var(--program-canvas-zoom-width);');
+    expect(rule('.program-canvas-corner-actions'))
+      .toContain('width: var(--program-canvas-corner-width);');
+    const panel = rule('.program-tree-react-flow .program-tree-actions');
+    expect(panel).toMatch(/--program-canvas-band-left: calc\([^;]*var\(--program-canvas-zoom-width\)/s);
+    expect(panel).toMatch(/--program-canvas-band-right: calc\([^;]*var\(--program-canvas-corner-width\)/s);
+    expect(panel).toContain('right: var(--program-canvas-band-right);');
+    expect(panel).toContain(
+      'max-width: calc(100% - var(--program-canvas-band-left) - var(--program-canvas-band-right));',
+    );
+    // A short band wraps the rows instead of overflowing onto the side groups.
+    expect(rule('.program-tree-react-flow .program-tree-action-row')).toContain('flex-wrap: wrap;');
+  });
+
   it('writes each rule prelude once per file and context', () => {
     const repeated: string[] = [];
     const unbalanced: string[] = [];

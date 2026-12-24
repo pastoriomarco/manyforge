@@ -1,6 +1,8 @@
 #pragma once
 
 #include <functional>
+#include <limits>
+#include <manyforge_core/generation_wake.hpp>
 #include <manyforge_core/ports/icontrol_domain_execution_port.hpp>
 #include <manyforge_core/execution_sample_association.hpp>
 #include <manyforge_core/motion_interrupt/soft_on_path_stop_planner.hpp>
@@ -15,6 +17,7 @@
 #include <future>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <vector>
@@ -70,8 +73,9 @@ struct StopStageDispatchedGoalDTO final {
   std::vector<ResourceId> resources;
   StopEvidencePolicyId stop_evidence_policy_id;
   StopEvidencePolicyRevision stop_evidence_policy_revision;
-  /// Ordinary, fault and interrupt-scope plans admitted with the goal.
-  std::vector<PreparedParticipantStopPlanDTO> stop_plans;
+  /// Ordinary, fault and interrupt-scope plans admitted with the goal: the
+  /// product's sealed plans, shared, never copied.
+  std::vector<std::shared_ptr<const PreparedParticipantStopPlanDTO>> stop_plans;
   double planned_controller_offset_s{0.0};
 };
 
@@ -113,15 +117,35 @@ struct StopStageHelperConfig final {
   Duration controller_state_max_age_ns{0};
 };
 
-/// Blocks until `deadline`, until `cancellation` is requested, or earlier when
-/// the port may have new facts (production: the next controller sample or goal
-/// event). Tests drive time and port facts through it.
-using StopStageWaiter = std::function<void(TimePoint deadline, const std::stop_token& cancellation)>;
+/// `StopStageWaiter::wait_after`'s deadline for a wait with no time limit.
+inline constexpr TimePoint kNoWaitDeadline = std::numeric_limits<TimePoint>::max();
+
+/// The participant's wait for new port facts (production: the arm's
+/// controller reports, W10, on its `GenerationWake`; OD-507 P5: no period).
+/// A caller reads `generation()` before it checks the port, then calls
+/// `wait_after(seen, deadline, cancellation)`, which blocks until a report
+/// followed that read, until `deadline` or until `cancellation` is
+/// requested. Tests drive time and port facts through it.
+struct StopStageWaiter final {
+  std::function<WakeGeneration()> generation;
+  /// `deadline` `kNoWaitDeadline`: no time limit.
+  std::function<void(WakeGeneration seen, TimePoint deadline, const std::stop_token& cancellation)>
+      wait_after;
+  /// Raises the same wake for a port fact that is not a controller report
+  /// (a Stop stage ended). Production: the controller report wake's Notify.
+  /// Empty for a waiter whose waits return at once (tests).
+  std::function<void()> notify;
+  explicit operator bool() const noexcept { return generation && wait_after; }
+};
 
 /// Stops the speed-factor publication and returns the frozen factor:
 /// the last value sent on this binding epoch (or the lane's initial factor when
 /// none was sent). Idempotent.
 using StopSpeedFactorFreeze = std::function<std::optional<double>(std::chrono::steady_clock::time_point)>;
+
+/// A replacement Stop's mode as its error member names it.
+using StopReplacementMode =
+    decltype(link::ErrorDetailsStopFailureT::mode)::value_type;
 
 class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
  public:
@@ -149,15 +173,51 @@ class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
   /// The owning participant has exact rejected/no-effect or scoped Stop proof.
   void RetireSettledReplacement(const ControllerGoalId& key) noexcept;
   [[nodiscard]] bool CanCompleteNaturally(const ControllerGoalId& source) const;
-  /// Requests cancellation newest-first for every possibly live retained key.
+  /// Requests cancellation of the newest live goal. The port owns any handoff.
   [[nodiscard]] bool CancelLiveGoals(std::chrono::steady_clock::time_point deadline =
       std::chrono::steady_clock::time_point::max());
   [[nodiscard]] ExecutionPortCommandResultDTO CancelExactGoal(
       const ControllerGoalId& key, std::shared_ptr<GoalCancelAttempt> attempt,
       std::chrono::steady_clock::time_point deadline);
+  /// One sent goal: the dispatched goal or one of its replacements.
+  struct SentGoal {
+    ControllerGoalId key;
+    TrajectoryDTO trajectory;
+    /// On-path replacements only: the mapping back to the dispatched path.
+    std::optional<StopReplacementCursorMapDTO> cursor_map;
+    /// The goal's sample association (shared by copies).
+    std::shared_ptr<ExecutionSampleAssociation> association;
+    bool moving_replacement{false};
+    /// Exact terminal port fact read before the bounded native ring evicts it.
+    std::optional<ExecutionGoalObservationDTO> terminal_observation{};
+    double planned_controller_offset_s{0.0};
+    std::shared_ptr<GoalCancelAttempt> cancel{};
+    /// The controller cursor's offset from the sent timeline: planned, plus
+    /// the re-anchor the association measured at the goal's first sample.
+    [[nodiscard]] double controller_offset_s() const {
+      return planned_controller_offset_s + association->reanchor_s();
+    }
+  };
+  /// Sent-goal rows a commit removed, moved into the caller's slot and freed
+  /// with it, off the commit path. Reserve `kExecutionGoalRecordCapacity` at
+  /// preparation, so moving rows in never allocates.
+  using RetiredGoals = std::vector<SentGoal>;
   /// Exact supersession/recognition was checked under the participant mutex.
-  /// Swap prebuilt Stop authority and compact only that proven predecessor.
-  void AdoptReplacement(std::optional<StopStageDispatchedGoalDTO>& goal) noexcept;
+  /// Swap prebuilt Stop authority and compact only that proven predecessor;
+  /// the old authority and rows go to the caller's slots.
+  void AdoptReplacement(std::optional<StopStageDispatchedGoalDTO>& goal,
+                        RetiredGoals& retired) noexcept;
+  /// B's Stop membership is actionable once the exact controller acceptance wins.
+  void StageBlendAuthority(StopStageDispatchedGoalDTO goal,
+                           std::shared_ptr<ExecutionDispatchToken> token) noexcept;
+  /// B's Stop goal becomes the authority; A's moves into `retired` (empty on
+  /// entry), the caller's slot retired off the commit path.
+  void ApplyBlendAuthority(std::optional<StopStageDispatchedGoalDTO>& retired) noexcept;
+  void ClearBlendAuthority() noexcept;
+  /// Compact the retained predecessor only after its exact terminal receipt;
+  /// its row goes to the caller's slot.
+  void SettleBlendPredecessor(const ControllerGoalId& predecessor,
+                              RetiredGoals& retired) noexcept;
 
   [[nodiscard]] ParticipantStopStageResultDTO TranslateStopStage(
       const ResolvedParticipantStopStageDTO& stage, const RemainingStopBudgetDTO& budget,
@@ -191,19 +251,6 @@ class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
       std::stop_token cancellation, IStopStageSpringReturnObserver* observer,
       std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
 
-  struct SentGoal {
-    ControllerGoalId key;
-    TrajectoryDTO trajectory;
-    /// On-path replacements only: the mapping back to the dispatched path.
-    std::optional<StopReplacementCursorMapDTO> cursor_map;
-    /// The goal's sample association (shared by copies).
-    std::shared_ptr<ExecutionSampleAssociation> association;
-    bool moving_replacement{false};
-    /// Exact terminal port fact read before the bounded native ring evicts it.
-    std::optional<ExecutionGoalObservationDTO> terminal_observation{};
-    double planned_controller_offset_s{0.0};
-    std::shared_ptr<GoalCancelAttempt> cancel{};
-  };
   struct Run;
 
   [[nodiscard]] ParticipantStopStageResultDTO RunControlledStage(Run& run);
@@ -215,17 +262,18 @@ class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
   [[nodiscard]] ParticipantStopStageResultDTO RunFastSpringBack(
       Run& run, const ExecutionControllerSampleDTO& trip,
       const std::vector<double>& trip_positions, double frozen_factor, TimePoint stop_deadline);
-  /// EXPERIMENTAL release timer: the cancellable pre-send hold; a result ends
+  /// The release timer: the cancellable pre-send hold; a result ends
   /// the stage (cancelled or stale state), nullopt sends.
   [[nodiscard]] std::optional<ParticipantStopStageResultDTO> HoldForRelease(
       Run& run, StopReplacementStartDTO& start, TimePoint dispatched_at, TimePoint stop_deadline,
-      const std::string& mode);
+      StopReplacementMode mode);
   /// One dispatched Stop replacement, from its send result to its settlement.
   [[nodiscard]] ParticipantStopStageResultDTO FinishReplacement(
       Run& run, const ExecutionPortCommandResultDTO& sent, const ControllerGoalId& next,
       TrajectoryDTO sent_trajectory, std::optional<StopReplacementCursorMapDTO> cursor_map,
       const std::optional<ExecutionControllerSampleDTO>& baseline, TimePoint dispatched_at,
-      const ExecutionControllerSampleDTO& trip, const std::string& mode,
+      const ExecutionControllerSampleDTO& trip,
+      StopReplacementMode mode,
       double initial_path_deviation_rad, TimePoint stop_deadline, double controller_offset_s,
       double frozen_factor, std::shared_ptr<GoalCancelAttempt> cancel_slot);
   [[nodiscard]] ParticipantStopStageResultDTO RunNaturalCompletion(Run& run,
@@ -244,14 +292,17 @@ class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
                                                       std::string finish_basis);
   [[nodiscard]] ParticipantStopStageResultDTO Fail(const Run& run, ErrorDTO error) const;
   /// The stale-controller-state fault, when the lane declares a maximum
-  /// age and the newest sample is older (or none exists).
-  [[nodiscard]] std::optional<ErrorDTO> StaleControllerState() const;
+  /// age and the newest sample is older (or none exists). Otherwise, with a
+  /// maximum age, `stale_at` is when the newest sample becomes stale: a wait
+  /// ends there without a report (OD-507 P5: no period finds it).
+  [[nodiscard]] std::optional<ErrorDTO> StaleControllerState(
+      std::optional<TimePoint>& stale_at) const;
   /// Waits like the free `await`, but every poll first checks the controller
   /// state's age; a stale state ends the wait unsuccessfully and is
   /// retained on `run` as the stage's failure.
   template <typename Done>
   bool Await(Run& run, TimePoint deadline, Done&& done);
-  [[nodiscard]] bool CancelGoals(const std::vector<SentGoal>& goals,
+  [[nodiscard]] std::optional<std::size_t> CancelNewest(std::span<const SentGoal> goals,
       std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max());
   /// Non-terminal sent goals, newest first.
   [[nodiscard]] std::vector<SentGoal> LiveGoals() const;
@@ -268,6 +319,8 @@ class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
   StopSpeedFactorFreeze freeze_speed_factor_;
   StopStageHelperConfig config_;
   mutable std::mutex mutex_;
+  std::optional<StopStageDispatchedGoalDTO> blend_goal_;
+  std::shared_ptr<ExecutionDispatchToken> blend_token_;
   std::optional<StopStageDispatchedGoalDTO> goal_;
   /// The dispatched goal followed by every Stop replacement sent for it.
   mutable std::vector<SentGoal> sent_;

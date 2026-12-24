@@ -38,6 +38,7 @@ packages, most Python wheels, the xArm source tree, npm) keep them where they ar
 | `ros-source/src/<repository>/...` | `LICENSE*`, `LICENCE*`, `COPYING*` and `NOTICE*` files of every ROS source repository with a built package: the repository root, and each built package directory up to three levels deep (test and doc directories excluded; this includes bundled code such as Fast DDS `thirdparty/`) | the ROS source tree at build time (`/opt/ros_src`, same paths) |
 | `ros-source/build/<package>/...` | the same files from the upstream sources that built `*_vendor` packages fetched into their build trees (for example gz-math, sdformat, mcap, foonathan/memory) | the build tree at build time |
 | `topic_based_ros2_control/LICENSE` | | the pinned checkout |
+| `flatbuffers/LICENSE` | FlatBuffers' `LICENSE` | the pinned `.docker/` source |
 | `roboplan-closure/{roboplan,proxsuite,toppra,nanoflann,jrl-cmakemodules}/...` | `roboplan/LICENSE`, `proxsuite/LICENSE`, `toppra/LICENSE`, `nanoflann/COPYING`, `jrl-cmakemodules/LICENSE` and `jrl-cmakemodules/v2/LICENSE` | the pinned `.docker/` sources |
 | `cmeel/{assimp,boost,console_bridge,octomap,tinyxml2,urdfdom,zlib}/` | the upstream licence file of each cmeel wheel that ships none | the sha256-pinned sdist of the same version (console_bridge, OctoMap, TinyXML-2, urdfdom); for Assimp, which has no sdist, `LICENSE` at the assimp v6.0.5 commit that cmeel-assimp 6.0.5 builds; for Boost and zlib, whose sdists hold only build scripts, `LICENSE_1_0.txt` at boost-1.90.0 and `LICENSE` at zlib v1.3.1 (each sha256-pinned) |
 | `nodejs/LICENSE` | Node.js's `LICENSE`, with the notices of its bundled components | `/usr/local/LICENSE` of the pinned `node:22-slim` |
@@ -68,7 +69,7 @@ the GPL, LGPL and EPL components in the image is available from:
 
 | Component | Licence | How it is used | Status |
 | --- | --- | --- | --- |
-| Ubuntu packages: toolchain and utilities (bash, coreutils, gcc/g++, binutils, make, git, gnupg, cppcheck, uncrustify, flake8 plugins and others) | GPL-2.0 / GPL-3.0 (GCC runtime: GPL-3.0 WITH GCC-exception-3.1), per each package's copyright file | Unmodified Ubuntu binaries | Licence texts present (`/usr/share/doc/*/copyright`, `/usr/share/common-licenses`). Source: Ubuntu archive (above) |
+| Ubuntu packages: toolchain and utilities (bash, coreutils, gcc/g++, binutils, make, git, gnupg, cppcheck, uncrustify, flake8 plugins, stress-ng and others) | GPL-2.0 / GPL-3.0 (GCC runtime: GPL-3.0 WITH GCC-exception-3.1), per each package's copyright file | Unmodified Ubuntu binaries | Licence texts present (`/usr/share/doc/*/copyright`, `/usr/share/common-licenses`). Source: Ubuntu archive (above) |
 | Ubuntu libraries: glibc, liborocos-kdl, liblttng-ust, libfribidi and others | LGPL-2.1+ / LGPL-3.0+ | Dynamically linked, unmodified | As above |
 | Eigen (`libeigen3-dev`) | MPL-2.0 (a few files LGPL-2.1+ / BSD-3-Clause) | Headers in the image; compiled into ROS, ProxSuite, TOPPRA and RoboPlan binaries | Source form (the headers) is in the image, unmodified; licence in its copyright file |
 | graphviz (Ubuntu, pulled in through rosdep) | EPL-1.0 | Unmodified binary | Licence text present; source: Ubuntu archive |
@@ -78,8 +79,8 @@ the GPL, LGPL and EPL components in the image is available from:
 | autocommand (vendored inside setuptools) | LGPL-3.0 | Unmodified, shipped as source | Source and licence in place |
 | jrl-cmakemodules 2.3.0 | top-level `LICENSE`: GNU Lesser General Public License "unless otherwise specified"; `v2/LICENSE`: BSD 3-Clause License, Inria | Build time only, for ProxSuite, which uses the `v2` API (`jrl_configure_defaults`, `jrl_option`) | Both licence files in `roboplan-closure/jrl-cmakemodules/`. Whether any jrl-cmakemodules file is installed: **to confirm** by scanning the published image |
 
-No LGPL library is statically linked into anything the image builds. The two static libraries the build links are
-GoogleTest (BSD-3-Clause) and the private TinyXML-2 11 (Zlib).
+The static libraries used by the C++ test and model builds include GoogleTest (BSD-3-Clause) and the private
+TinyXML-2 11 (Zlib). See the ROS section for the sources and licence declarations of the Zenoh bindings.
 
 **Open items before publication**
 
@@ -139,6 +140,7 @@ come from the Ubuntu 24.04 archive at build time; their versions are not pinned.
 | yaml-cpp | 0.8.0 | MIT | https://github.com/jbeder/yaml-cpp | deb |
 | urdfdom (system) | 4.0.0 | BSD-3-Clause | https://github.com/ros/urdfdom | deb |
 | OctoMap (system) | 1.9.7 | BSD-3-Clause | https://github.com/OctoMap/octomap | deb |
+| stress-ng (load generator for the stress and slow-machine tests; not used by ManyForge at run time) | the Ubuntu 24.04 archive's (not pinned; see `/var/lib/dpkg/status`) | GPL-2.0-or-later | https://github.com/ColinIanKing/stress-ng | deb |
 | colcon (`python3-colcon-common-extensions`, from `packages.ros.org`) | 0.3.0 | Apache-2.0 | https://github.com/colcon | public |
 | rosdep-resolved system dependencies of the ROS source set | listed in `/opt/ros/lyrical/manyforge-source/rosdep-apt.txt` | per package | Ubuntu archive | deb |
 
@@ -170,26 +172,28 @@ ROS 2 Lyrical is built from source in the image. The source set is the release s
 version floors in `floors.repos`. The build installs the packages listed in `third_party/ros_lyrical/packages.txt` and
 their dependencies into `/opt/ros/lyrical`. Repositories that are not in that dependency closure are fetched but not
 installed; the exact build set is recorded in `/opt/ros/lyrical/manyforge-source/build-set.txt`. The repositories in
-`exclude.txt` (Cyclone DDS, iceoryx, Connext, Zenoh) are not built. No ROS source is modified.
+`exclude.txt` are omitted. The source-built image includes Fast DDS, Cyclone DDS and Zenoh. Cyclone DDS is built
+without iceoryx shared memory. The Zenoh router is built with `rmw_zenoh_cpp`.
 
 Licence evidence for the ROS packages is each package's `package.xml` `<license>` tag in the pinned source, quoted as
 declared (`|` separates a package's several tags). The repositories' own licence files are in the image under
-`/usr/share/licenses/manyforge-image/ros-source/`. All 92 repositories of `ros-lyrical.repos` have at least one package in
-the build set (`colcon --packages-up-to` includes the test dependencies of the targets).
+`/usr/share/licenses/manyforge-image/ros-source/`. Read the installed `build-set.txt` for the packages selected from
+`ros-lyrical.repos` by `colcon --packages-up-to`.
 
 | Declared licence (`package.xml`) | Repositories (GitHub org/repo and version) |
 | --- | --- |
-| Apache License 2.0 | 48 repositories; see the first list below |
-| Apache 2.0 | eProsima/Fast-CDR v2.3.6, eProsima/Fast-DDS v3.6.2, ros2/ros2_tracing 8.10.2, ros/sdformat_urdf 2.1.1 |
+| Apache License 2.0 | See the first list below |
+| Apache 2.0 | eProsima/Fast-CDR v2.3.6, eProsima/Fast-DDS v3.6.3, ros2/ros2_tracing 8.10.2, ros/sdformat_urdf 2.1.1 |
 | Apache-2.0 | ros-controls/ros2_control_cmake 1.0.0 (version floor) |
 | BSD | 14 repositories; see the second list below |
 | BSD-3-Clause | ros-controls/control_msgs 6.10.0, ros/diagnostics 4.4.7, PickNikRobotics/generate_parameter_library 1.3.0, ros-controls/realtime_tools 5.4.0, PickNikRobotics/RSL 1.3.0 |
 | MIT | pal-robotics/backward_ros 1.0.8, pal-robotics/pal_statistics 2.8.2 |
 | BSL-1.0 | PickNikRobotics/cpp_polyfills 2.0.3 (`tcb_span`, the only package in this release) |
+| Eclipse Public License 2.0 \| Eclipse Distribution License 1.0 | [eclipse-cyclonedds/cyclonedds 11.0.1](https://github.com/eclipse-cyclonedds/cyclonedds/blob/11.0.1/package.xml) |
 | Several licences in one package or repository | see the third list below |
 
 <details>
-<summary>"Apache License 2.0" repositories (48)</summary>
+<summary>"Apache License 2.0" repositories</summary>
 
 ament/ament_cmake 2.8.8, ros2/ament_cmake_ros 0.15.8, ament/ament_index 1.13.3, ament/ament_package 0.18.3,
 ros-controls/control_toolbox 6.4.0, ros2/eigen3_cmake_module 0.5.1, ros2/example_interfaces 0.14.1,
@@ -198,7 +202,8 @@ gazebo-release/gz_tools_vendor 0.2.2, gazebo-release/gz_utils_vendor 0.4.1, ros-
 ros-controls/kinematics_interface 2.4.2, ros2/launch_ros 0.29.9, ros-tooling/libstatistics_collector 2.1.2,
 osrf/osrf_testing_tools_cpp 2.3.1, ros2/performance_test_fixture 0.4.1, ros2/rcl 10.4.5, ros2/rcl_interfaces 2.4.5,
 ros2/rcl_logging 3.4.1, ros2/rclcpp 32.0.3, ros2/rclpy 10.0.11, ros2/rcutils 7.1.3, ros2/rmw 7.10.2,
-ros2/rmw_dds_common 6.0.0, ros2/rmw_fastrtps 9.4.10, ros2/rmw_implementation 3.1.6, ros-controls/ros2_controllers 6.10.1
+ros2/rmw_cyclonedds 4.1.5, ros2/rmw_dds_common 6.0.0, ros2/rmw_fastrtps 9.4.10, ros2/rmw_implementation 3.1.6,
+ros-controls/ros2_controllers 6.11.1
 (version floor; includes joint_trajectory_controller and parallel_gripper_controller), ros2/ros2cli_common_extensions
 0.5.2, ros/ros_environment 4.5.1, ros2/ros_testing 0.9.1, ros2/ros_workspace 1.0.3, ros2/rosidl 5.2.1, ros2/rosidl_core
 0.4.3, ros2/rosidl_defaults 1.8.1, ros2/rosidl_dynamic_typesupport 0.4.1, ros2/rosidl_dynamic_typesupport_fastrtps 0.5.1,
@@ -229,6 +234,7 @@ tag; angles and filters carry a BSD licence text in their source headers).
 | ament/ament_lint 0.20.6 | "Apache License 2.0" (22 packages); `ament_cpplint`: "Apache License 2.0 \| BSD"; `ament_pep257`: "Apache License 2.0 \| MIT" |
 | ros2/common_interfaces 5.9.3 | "Apache License 2.0" (11 packages); `sensor_msgs_py`: "BSD" |
 | ros2/launch 3.9.8 | "Apache License 2.0"; `launch_testing_ament_cmake`: "Apache License 2.0 \| BSD" |
+| [ros2/rmw_zenoh 0.10.6](https://github.com/ros2/rmw_zenoh/tree/0.10.6) | `rmw_zenoh_cpp`: "Apache License 2.0 \| BSD" (BSD for the bundled simplified xxHash); `zenoh_cpp_vendor`: "Apache License 2.0" |
 | ros/pluginlib 5.8.5 | `pluginlib`: "BSD"; `ros2plugin`: "Apache License 2.0" |
 | ros-controls/ros2_control 6.10.1 | "Apache License 2.0" (9 packages); `controller_manager_msgs`: "BSD" |
 | ros2/ros2cli 0.40.9 | "Apache License 2.0" (14 packages); `ros2topic`: "Apache License 2.0 \| BSD-3-Clause" |
@@ -246,6 +252,12 @@ tag; angles and filters carry a BSD licence text in their source headers).
 
 Vendor packages that build upstream code fetched at build time, instead of an Ubuntu package, install that code under its
 owner's licence; the licence files found in those fetched sources are in `ros-source/build/<package>/`.
+
+`zenoh_cpp_vendor` fetches [zenoh-c at `05bd370343b5161ca9269649b9a914c9c2dc4170`](https://github.com/eclipse-zenoh/zenoh-c/tree/05bd370343b5161ca9269649b9a914c9c2dc4170)
+and [zenoh-cpp at `481b71bf974f684ea75afb4243b0313646d545f9`](https://github.com/eclipse-zenoh/zenoh-cpp/tree/481b71bf974f684ea75afb4243b0313646d545f9).
+Their upstream sources declare EPL-2.0 or Apache-2.0. The zenoh-c `Cargo.lock` names the registry packages and the
+Git revision of the Zenoh Rust sources used in the build. The build copies the licence files from those registry
+and Git sources into the image's licence directory. Rust 1.93.0 is a build tool in the ROS source builder.
 
 Fast DDS bundles code in `thirdparty/` (git submodules are not fetched; Fast DDS uses the Ubuntu packages instead): `boost`
 (`LICENSE.TXT`) and `filewatch` (`LICENSE`) ship licence files, which are in the image. `optionparser`, `taocpp-pegtl` and
@@ -271,7 +283,7 @@ These are built in a clean stage against the ROS install above and copied into `
 whether the repository `LICENSE` covers them is **to confirm with UFACTORY**. The fork's own changes are by the ManyForge
 maintainer under the repository's licence.
 
-The ros2_controllers 6.10.1, realtime_tools 5.4.0, ros2_control_cmake 1.0.0 and rmw_fastrtps 9.4.11 overlays in the
+The ros2_controllers 6.11.1, realtime_tools 5.4.0, ros2_control_cmake 1.0.0 and rmw_fastrtps 9.4.11 overlays in the
 Dockerfile belong to the `ROS_BASE=apt` variant only. In the default image these come from the ROS source set above.
 
 ## Robotics libraries
@@ -285,6 +297,7 @@ Dockerfile belong to the `ROS_BASE=apt` variant only. In the default image these
 | jrl-cmakemodules | 2.3.0, `984234828e97557b82d30262ffa3a851b6be2383` | top-level `LICENSE`: GNU Lesser General Public License "unless otherwise specified"; `v2/LICENSE`: BSD 3-Clause License, Inria | build time only (ProxSuite uses the `v2` API); both licence files in `roboplan-closure/jrl-cmakemodules/` | https://github.com/jrl-umi3218/jrl-cmakemodules | ledger (`09ba2945…`), source (`v2/LICENSE`) |
 | TOPPRA | 0.6.10, `8121e9af72f5aa589b515aa15e0dc408344c3220` | MIT, Copyright (c) 2017 Hung Pham | `/usr/local`; licence file in `roboplan-closure/toppra/` | https://github.com/hungpham2511/toppra | ledger (`80d94151…`) |
 | nanoflann | 2.0.1, `18f4edf753e813644a7a12711a86139777a8ef00` | BSD-2-Clause (`package.xml`); `COPYING`: Software License Agreement (BSD License) | compiled into RoboPlan RRT; `COPYING` in `roboplan-closure/nanoflann/` | https://github.com/jlblancoc/nanoflann | ledger (`12e2e0ba…`) |
+| FlatBuffers (flatc and the runtime headers) | 25.12.19, `7e163021e59cca4f8e1e35a7c828b5c6b7915953` | Apache-2.0 (headers: Copyright 2014 Google Inc.), no NOTICE file | `/opt/manyforge/flatbuffers-25.12.19`: flatc generates the link schemas' readers at build time (`manyforge_link_schema`); the header-only runtime is compiled only into `manyforge_link_schema`'s tests so far, not yet into the engine, the execution host or the Manager; licence file in `flatbuffers/` | https://github.com/google/flatbuffers | ledger (`cfc7749b…`) |
 | TinyXML-2 (private static copy) | 11.0.0, from the sha256-pinned `cmeel_tinyxml2-11.0.0` sdist | Zlib | `/opt/manyforge/private-tinyxml2-11`, linked into urdfdom 6 and RoboPlan; licence file in `cmeel/tinyxml2/` | https://github.com/leethomason/tinyxml2 | wheel |
 | urdfdom (rebuilt against the private TinyXML-2) | 6.0.0 (+ urdfdom_headers 3.0.0), from sha256-pinned cmeel sdists | BSD-3-Clause (wheel); "BSD" (upstream `package.xml`) | venv `cmeel.prefix/lib`; licence file in `cmeel/urdfdom/` | https://github.com/ros/urdfdom | wheel, source |
 

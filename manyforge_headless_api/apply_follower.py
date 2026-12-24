@@ -1,16 +1,19 @@
 """Follow each Apply Headless forwarded until Manager commits it.
 
-Manager's command socket only answers requests and its published source is
-read on demand, so no push reaches Headless when an Apply commits. Headless
-forwards every named Apply, so it follows each one it forwarded: it asks
-Manager for that Apply's status until the outcome is final, then waits until
-its own committed-activation projection names that Apply or a later one as
-the active configuration's Apply (Manager publishes its source just after
+Headless forwards every named Apply, so it follows each one it forwarded: it
+asks Manager for that Apply's status until the outcome is final, then waits
+until its own committed-activation projection names that Apply or a later one
+as the active configuration's Apply (Manager publishes its source just after
 recording the outcome; Apply numbers count up within one start) and wakes the
-Program runner once. Neither wait has a limit of its own (OD-214): Manager
-ends every Apply (at the latest after its own Apply bound), a succeeded Apply
-always carries its publication, and closing the service ends both. An Apply a
-later one already superseded is covered by that later one.
+Program runner once. Each read is repeated only when the Manager's pushed
+status changed (W2, OD-470 (z)): the Apply records and the active publication
+are in that status, and the Manager journals an outcome before it publishes
+it, so a change after a read wakes the next one (also when the status
+subscription ends or the Manager stops answering). Neither wait has a limit
+of its own (OD-214): Manager ends every Apply (at the latest after its own
+Apply bound), a succeeded Apply always carries its publication, and closing
+the service ends both. An Apply a later one already superseded is covered by
+that later one.
 A failed or unknown-effect Apply never published anything and wakes nothing.
 The wake carries nothing: the runner reads the committed activation itself,
 so a late or repeated wake is harmless.
@@ -20,7 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import logging
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from typing import Any, Final
 
 
@@ -35,14 +38,17 @@ class CommittedApplyFollower:
         observe_apply: Callable[[str, int], Mapping[str, Any]],
         committed_activation: Callable[[], Mapping[str, Any]],
         wake: Callable[[], None],
-        poll_seconds: float = 0.25,
+        status_changed: Condition,
+        status_changes: Callable[[], int],
     ) -> None:
-        if not 0 < poll_seconds <= 5:
-            raise ValueError("Apply follower poll period is invalid")
+        """``status_changed`` is notified at each change of the Manager's
+        pushed status; ``status_changes`` (called with it held) counts them."""
+
         self._observe_apply = observe_apply
         self._committed_activation = committed_activation
         self._wake = wake
-        self._poll = poll_seconds
+        self._status_changed = status_changed
+        self._status_changes = status_changes
         self._stop = Event()
         self._lock = Lock()
         self._followed: dict[tuple[str, int], Thread] = {}
@@ -74,7 +80,9 @@ class CommittedApplyFollower:
         thread.start()
 
     def close(self, timeout_seconds: float = 1.0) -> None:
-        self._stop.set()
+        with self._status_changed:
+            self._stop.set()
+            self._status_changed.notify_all()
         with self._lock:
             threads = list(self._followed.values())
         for thread in threads:
@@ -94,8 +102,20 @@ class CommittedApplyFollower:
             with self._lock:
                 self._followed.pop((apply_id, apply_generation), None)
 
+    def _seen(self) -> int:
+        with self._status_changed:
+            return self._status_changes()
+
+    def _await_change(self, seen: int) -> None:
+        with self._status_changed:
+            self._status_changed.wait_for(
+                lambda: self._status_changes() != seen or self._stop.is_set()
+            )
+
     def _committed(self, apply_id: int, apply_generation: int) -> bool:
         while not self._stop.is_set():
+            # Counted before the read: a change after it wakes the next one.
+            seen = self._seen()
             try:
                 status = self._observe_apply(apply_id, apply_generation)
             except Exception as error:
@@ -106,7 +126,7 @@ class CommittedApplyFollower:
                 return True
             if state in {"failed", "unknown_effect"}:
                 return False
-            self._stop.wait(self._poll)
+            self._await_change(seen)
         return False
 
     def _projected(self, apply_id: int) -> bool:
@@ -118,9 +138,10 @@ class CommittedApplyFollower:
 
     def _await_publication(self, apply_id: int) -> None:
         while not self._stop.is_set():
+            seen = self._seen()
             if self._projected(apply_id):
                 return
-            self._stop.wait(self._poll)
+            self._await_change(seen)
 
 
 __all__ = ["CommittedApplyFollower"]

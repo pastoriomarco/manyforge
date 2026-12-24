@@ -262,21 +262,21 @@ TEST(ManagedKernelAdmissionGate,
   EXPECT_THROW(gate.AcquireFenceDurably(
                    fresh_id, scope, observed.operation_resource_generation,
                    ActiveConfigurations(), [&] { committed = true; }),
-               std::runtime_error);
+               core::ProblemError);
   EXPECT_THROW(gate.AcquireFenceDurably(
                    fresh_id, scope, observed.operation_resource_generation,
                    ActiveConfigurations(), [&] { committed = true; },
                    [](const auto &, const auto &) {
-                     throw std::runtime_error(
-                         "original Apply is live or unknown");
+                     throw core::ProblemError(
+                         "apply.overlap", core::ProblemKind::not_allowed);
                    }),
-               std::runtime_error);
+               core::ProblemError);
   gate.RunWithExactHeldFence(old_id, scope, [&] {
     EXPECT_THROW(gate.AcquireFenceDurably(
                      fresh_id, scope, observed.operation_resource_generation,
                      ActiveConfigurations(), [&] { committed = true; },
                      validate),
-                 std::runtime_error);
+                 core::ProblemError);
   });
   EXPECT_EQ(validations, 0U);
   EXPECT_FALSE(committed);
@@ -316,7 +316,7 @@ TEST(ManagedKernelAdmissionGate,
                    operation_first.operation_resource_generation,
                    ActiveConfigurations(),
                    [&] { rejected_commit_called = true; }),
-               std::runtime_error);
+               core::ProblemError);
   EXPECT_FALSE(rejected_commit_called);
 
   ASSERT_TRUE(table->release(owner, scope.resources).ok());
@@ -333,8 +333,9 @@ TEST(ManagedKernelAdmissionGate,
 
   const auto fenced_reservation = gate.reserve(*table, owner, scope.resources);
   ASSERT_FALSE(fenced_reservation.ok());
-  EXPECT_EQ(fenced_reservation.error().details.at("reason"),
-            "configuration_fence_held");
+  EXPECT_EQ(fenced_reservation.error().code, "execution_rejected");
+  EXPECT_TRUE(core::HasReason(
+      fenced_reservation.error(), core::ErrorReason::configuration_fence_held));
   const auto still_idle = gate.Observe(scope);
   EXPECT_EQ(still_idle.operation_resource_generation, 2U);
   EXPECT_EQ(still_idle.affected_queued_operation_count, 0U);
@@ -368,7 +369,8 @@ TEST(ManagedKernelAdmissionGate,
       {second, {core::ResourceId("joint.2")}}};
   const auto blocked = gate.reserve_batch(*table, owners);
   ASSERT_FALSE(blocked.ok());
-  EXPECT_EQ(blocked.error().details.at("reason"), "configuration_fence_held");
+  EXPECT_TRUE(core::HasReason(blocked.error(),
+                              core::ErrorReason::configuration_fence_held));
   EXPECT_EQ(table->coherent_snapshot().operation_resource_generation, 0U);
   EXPECT_TRUE(table->active_operation_ids().empty());
 
@@ -418,7 +420,7 @@ TEST(ManagedKernelAdmissionGate,
                    core::ConfigurationFenceId("fence.overlap"), first,
                    observation.operation_resource_generation,
                    ActiveConfigurations(), [&] { overlapping_commit = true; }),
-               std::runtime_error);
+               core::ProblemError);
   EXPECT_FALSE(overlapping_commit);
 
   gate.ReleaseFence(core::ConfigurationFenceId("fence.first"), first);
@@ -438,7 +440,8 @@ TEST(ManagedKernelAdmissionGate,
 
   const auto blocked = gate.reserve(*table, OperationOwner(), scope.resources);
   ASSERT_FALSE(blocked.ok());
-  EXPECT_EQ(blocked.error().details.at("reason"), "configuration_fence_held");
+  EXPECT_TRUE(core::HasReason(blocked.error(),
+                              core::ErrorReason::configuration_fence_held));
   EXPECT_EQ(gate.Observe(scope).operation_resource_generation, 0U);
 }
 
@@ -465,7 +468,7 @@ TEST(ManagedKernelAdmissionGate,
   });
   EXPECT_EQ(containment_admission.wait_for(std::chrono::milliseconds(100)),
             std::future_status::ready);
-  EXPECT_THROW(gate.ReleaseFence(fence_id, scope), std::runtime_error);
+  EXPECT_THROW(gate.ReleaseFence(fence_id, scope), core::ProblemError);
 
   allow_effect_to_finish.set_value();
   composition.join();
@@ -500,15 +503,15 @@ TEST(ManagedKernelApplyFenceOwner,
   next.owner_transaction = {core::ApplyId(2U),
                             core::ApplyGeneration(1U)};
   next.expected_fence_generation = old.configuration_fence_generation;
-  EXPECT_THROW(static_cast<void>(owner.Acquire(next)), std::runtime_error);
+  EXPECT_THROW(static_cast<void>(owner.Acquire(next)), core::ProblemError);
   EXPECT_THROW(
       static_cast<void>(owner.Acquire(
           next,
           [](const auto &, const auto &) {
             return core::Result<void>::Err(
-                {"original_apply_live", "original Apply is not terminal", {}});
+                core::MakeError("original_apply_live"));
           })),
-      std::runtime_error);
+      core::TypedError);
   unsigned validations = 0U;
   const auto fresh =
       owner.Acquire(next, [&](const auto &original, const auto &accepted) {
@@ -523,9 +526,8 @@ TEST(ManagedKernelApplyFenceOwner,
   EXPECT_TRUE(gate.exact_fence_is_held(fresh.configuration_fence_id, scope));
   const auto replay = owner.Acquire(next, [&](const auto &, const auto &) {
     ++validations;
-    return core::Result<void>::Err({"unexpected_revalidation",
-                                    "exact replay must remain observation",
-                                    {}});
+    return core::Result<void>::Err(
+        core::MakeError("unexpected_revalidation"));
   });
   EXPECT_EQ(replay.configuration_fence_id, fresh.configuration_fence_id);
   EXPECT_EQ(replay.replay_status, core::RequestReplayStatusDTO::kReplayedExact);
@@ -576,14 +578,14 @@ TEST(ManagedKernelApplyFenceOwner,
   EXPECT_EQ(effects, 1U);
   auto wrong = query;
   wrong.expected_scope.resources.pop_back();
-  EXPECT_THROW(prepare(wrong), std::runtime_error);
+  EXPECT_THROW(prepare(wrong), core::ProblemError);
   wrong = query;
   wrong.configuration_fence_id =
       core::ConfigurationFenceId("missing.initial-add");
-  EXPECT_THROW(prepare(wrong), std::runtime_error);
+  EXPECT_THROW(prepare(wrong), core::ProblemError);
   EXPECT_EQ(effects, 1U);
   gate.ReleaseFence(query.configuration_fence_id, scope);
-  EXPECT_THROW(prepare(query), std::runtime_error);
+  EXPECT_THROW(prepare(query), core::ProblemError);
   EXPECT_EQ(effects, 1U);
 }
 
@@ -651,9 +653,9 @@ TEST(ManagedKernelApplyFenceOwner,
   const auto refuses = [](const auto &call) {
     try {
       call();
-    } catch (const std::runtime_error &error) {
-      return std::string_view(error.what()).find("route publication") !=
-             std::string_view::npos;
+    } catch (const core::ProblemError &error) {
+      return error.problem().path == "active_control_configuration.domain" &&
+             error.problem().problem == core::ProblemKind::missing;
     }
     return false;
   };
@@ -884,7 +886,7 @@ TEST(ManagedKernelApplyFenceOwner, LedgerEvictsOldestReleasedFenceAtItsBound) {
             core::ConfigurationFenceState::kReleased);
   // The oldest released fence was evicted.
   EXPECT_THROW(static_cast<void>(owner.QueryStatus(*first)),
-               std::runtime_error);
+               core::ProblemError);
   EXPECT_TRUE(gate.exact_fence_is_held(held.configuration_fence_id,
                                        held_scope));
 }
@@ -926,9 +928,9 @@ TEST(ManagedKernelApplyFenceOwner, LedgerHolds256HeldFencesAndRefusesThe257th) {
   try {
     static_cast<void>(owner.Acquire(refused));
     ADD_FAILURE() << "the 257th held fence was accepted";
-  } catch (const std::runtime_error &error) {
-    EXPECT_NE(std::string_view(error.what()).find("full of held fences"),
-              std::string_view::npos);
+  } catch (const core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "fence.ledger");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::too_large);
   }
   const auto after = owner.ObserveAdmission({scope});
   EXPECT_EQ(after.configuration_fence_generation,
@@ -1042,7 +1044,7 @@ TEST(ManagedKernelApplyFenceOwner,
   const auto generation =
       owner.ObserveAdmission({scope}).configuration_fence_generation;
   EXPECT_THROW(static_cast<void>(owner.Acquire(conflicting)),
-               std::runtime_error);
+               core::ProblemError);
   EXPECT_EQ(owner.ObserveAdmission({scope}).configuration_fence_generation,
             generation);
   const auto conflict = owner.ReconcileAcquireAttempt(
@@ -1069,11 +1071,10 @@ TEST(ManagedKernelApplyFenceOwner,
   try {
     static_cast<void>(owner.Release(other));
     ADD_FAILURE() << "a different release of a released fence was accepted";
-  } catch (const std::runtime_error &error) {
-    EXPECT_NE(std::string_view(error.what()).find("exact release replay"),
-              std::string_view::npos);
+  } catch (const core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "fence.release.replay");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::mismatch);
   }
-  EXPECT_THROW(static_cast<void>(owner.Acquire(intent)), std::runtime_error);
   EXPECT_EQ(owner.ReconcileAcquireAttempt(attempt).state,
             core::ApplyFenceAcquireAttemptReconcileState::kConflicting);
   EXPECT_FALSE(owner.HeldApplyFence({core::ApplyId(1U), core::ApplyGeneration(1U)}));
@@ -1127,20 +1128,20 @@ TEST(ManagedKernelAdmissionGate,
   const core::ConfigurationFenceId fence_id("fence.initial-component");
   unsigned effects = 0U;
   EXPECT_THROW(gate.RunWithExactHeldFence(fence_id, scope, [&] { ++effects; }),
-               std::runtime_error);
+               core::ProblemError);
   EXPECT_EQ(effects, 0U);
   HoldFence(gate, fence_id, scope);
   auto wrong_scope = scope;
   wrong_scope.resources.pop_back();
   EXPECT_THROW(
       gate.RunWithExactHeldFence(fence_id, wrong_scope, [&] { ++effects; }),
-      std::runtime_error);
+      core::ProblemError);
   EXPECT_EQ(effects, 0U);
   gate.RunWithExactHeldFence(fence_id, scope, [&] { ++effects; });
   EXPECT_EQ(effects, 1U);
   gate.ReleaseFence(fence_id, scope);
   EXPECT_THROW(gate.RunWithExactHeldFence(fence_id, scope, [&] { ++effects; }),
-               std::runtime_error);
+               core::ProblemError);
   EXPECT_EQ(effects, 1U);
 }
 
@@ -1298,7 +1299,7 @@ TEST(ManagedKernelAdmissionGate,
                    core::ConfigurationFenceId("fence.mixed-missing-controller"),
                    mixed, observed.operation_resource_generation, {},
                    [&] { committed = true; }),
-               std::runtime_error);
+               core::ProblemError);
   EXPECT_FALSE(committed);
   EXPECT_FALSE(gate.has_held_configuration_fences());
   gate.AcquireFenceDurably(core::ConfigurationFenceId("fence.mixed-exact"),

@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type {
   CatalogEntry,
   NodeEnvironmentResponse,
+  ProgramLookAheadEntry,
+  ProgramMotionMark,
   ProgramTreeNode,
 } from '../types/api';
 
@@ -18,6 +20,7 @@ vi.mock('@xyflow/react', () => ({
   Controls: () => null,
   Handle: () => null,
   Position: { Top: 'top', Bottom: 'bottom', Left: 'left', Right: 'right' },
+  useUpdateNodeInternals: () => () => undefined,
   ReactFlow: (props: Record<string, unknown>) => {
     captured.flow = props;
     return null;
@@ -32,6 +35,7 @@ vi.mock('./CanvasViewControls', () => ({
 }));
 
 import { ProgramTreeCanvas } from './ProgramTreeCanvas';
+import { BtNode, type BtNodePresentation } from './BtNode';
 
 const sequence: CatalogEntry = {
   id: 'sequence',
@@ -94,6 +98,120 @@ const environment: NodeEnvironmentResponse = {
 };
 
 describe('Program tree canvas presentation actions', () => {
+  it('draws separate branch dots for the same robot and marks prepared motions', () => {
+    const motion = { ...timer, id: 'motion.move_to_pose', name: 'Move to pose', category: 'motion' };
+    const program = { ...tree, children: [
+      { node_id: motion.id, instance_id: 'approach', parameters: {}, children: [] },
+      ...tree.children,
+    ] };
+    const lookAhead: ProgramLookAheadEntry[] = [{
+      robot: { componentId: 'arm', commandTargetId: 'tcp' },
+      branch: 'left',
+      stopsAt: 'settle',
+      reason: { code: 'blocking_node', nodeKind: 'timer', otherTimings: ['in_flow'], dependsOn: null },
+    }, {
+      robot: { componentId: 'arm', commandTargetId: 'tcp' },
+      branch: 'right',
+      stopsAt: 'settle',
+      reason: { code: 'later_motion_depends', nodeKind: null, otherTimings: null, dependsOn: 'tool_or_scene' },
+    }, {
+      robot: { componentId: 'tool', commandTargetId: 'tcp' },
+      branch: 'right',
+      stopsAt: 'settle',
+      reason: { code: 'window_full', nodeKind: null, otherTimings: null, dependsOn: null },
+    }];
+    const render = (motionMarks: Record<string, ProgramMotionMark>) => {
+      renderToStaticMarkup(
+        <ProgramTreeCanvas
+          roots={[program]}
+          retainedPositions={{}}
+          catalogEntries={[sequence, timer, motion]}
+          environment={environment}
+          selectedId={null}
+          invalidNodeIds={new Set()}
+          nodeStatuses={{ settle: 'running' }}
+          lookAhead={lookAhead}
+          motionMarks={motionMarks}
+          executionGroups={['arm', 'tool'].map((componentId) => ({
+            groupId: componentId,
+            runtimeScaleSelector: {
+              kind: 'group' as const, programBindingId: 'binding',
+              groupTargets: [{ componentId, commandTargetId: 'tcp' }],
+            },
+          }))}
+          busy={false}
+          onSelect={vi.fn()}
+          onMutate={vi.fn()}
+        />,
+      );
+      const nodes = captured.flow?.nodes as { data: { presentation: BtNodePresentation } }[];
+      return Object.fromEntries(nodes.map(({ data: { presentation } }) => [
+        presentation.id, renderToStaticMarkup(<BtNode node={presentation} />),
+      ]));
+    };
+
+    expect(render({}).settle).not.toContain('bt-node-look-ahead-dot');
+    const markup = render({ approach: {
+      prepared: true,
+      blend: { status: 'will_stop_exactly', reason: { code: 'look_ahead_stopped', nodeInstanceId: 'settle' } },
+      lastBlend: null,
+    } });
+    expect(markup.settle).toContain('status-running');
+    expect(markup.settle).toContain('branch left. Blocking node (timer). Other timings are in flow.');
+    expect(markup.settle).toContain('branch right. A later motion depends on the tool or scene');
+    expect(markup.settle).toContain('branch right. Look-ahead window full');
+    const dotColors = [...markup.settle.matchAll(/class="bt-node-look-ahead-dot"[^>]+background-color:([^"]+)/g)]
+      .map((match) => match[1]);
+    expect(dotColors).toHaveLength(3);
+    expect(dotColors[0]).toBe(dotColors[1]);
+    expect(dotColors[2]).not.toBe(dotColors[0]);
+    expect(markup.approach).toContain('bt-node-look-ahead-mark');
+    expect(markup.approach).toContain('Will stop exactly. No motion to blend into: look-ahead stopped at settle.');
+    const ready = render({ approach: {
+      prepared: true, blend: { status: 'ready', reason: null }, lastBlend: null,
+    } });
+    expect(ready.approach).toContain('Blend ready');
+    expect(ready.approach).not.toContain('Will stop exactly');
+    const unavailable = render({ approach: {
+      prepared: false,
+      blend: { status: 'will_stop_exactly', reason: { code: 'joined_path_unavailable', nodeInstanceId: null } },
+      lastBlend: null,
+    } });
+    expect(unavailable.approach).toContain('Will stop exactly. The joined path is unavailable.');
+    const rejected = render({ approach: {
+      prepared: false, blend: null,
+      lastBlend: {
+        joined: false, reason: { code: 'controller_rejected', nodeInstanceId: null }, prepared: true, misses: 1,
+        errorReason: null, error: null,
+      },
+    } });
+    expect(rejected.approach).toContain('Last blend was not possible. The controller rejected the blend.');
+    expect(rejected.approach).not.toContain('Planned ahead');
+    // OD-652: the original typed refusal's catalog title follows the cause.
+    const refused = render({ approach: {
+      prepared: false, blend: null,
+      lastBlend: {
+        joined: false, reason: { code: 'send_refused', nodeInstanceId: null }, prepared: true, misses: 1,
+        errorReason: 'motion_replacement_delivery_lead_expired', error: null,
+      },
+    } });
+    expect(refused.approach).toContain(
+      'Last blend was not possible. The next motion could not be sent. Motion takeover too late to join.');
+    // The joined path's failing check, measured against allowed, and where.
+    const limited = render({ approach: {
+      prepared: false, blend: null,
+      lastBlend: {
+        joined: false, reason: { code: 'joined_path_unavailable', nodeInstanceId: null }, prepared: true, misses: 2,
+        errorReason: null,
+        error: { code: 'planning_failed', producer: 'candidate_worker', details: {
+          join_failure: 'limit', join_part: 'approach', join_check: 'tcp_linear_speed',
+          join_measured: 0.2895, join_allowed: 0.196 } },
+      },
+    } });
+    expect(limited.approach).toContain(
+      'Last blend was not possible. The joined path is unavailable. TCP speed 0.29 m/s &gt; 0.20 m/s on the approach side.');
+  });
+
   it('keeps view-only gestures local and aligns exactly once when layout direction changes', () => {
     const onMutate = vi.fn();
     const onSelect = vi.fn();

@@ -7,8 +7,10 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
 
 from manyforge_headless_api import cli
+from manyforge_headless_api.connection_admission import HeadlessConnectionAdmission
 from manyforge_headless_api.native import (
     MAX_PROGRAM_MODEL_ATTEMPT_BYTES,
     HeadlessApiConfig,
@@ -40,13 +42,19 @@ def _pending(root: Path, identity: str = "a" * 32) -> tuple[Path, Path]:
 
 @pytest.fixture
 def native(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    state = SimpleNamespace(records={}, calls=[], observed=[], fail=False, malformed_receipt=False, registration_status="registered")
+    state = SimpleNamespace(records={}, calls=[], observed=[], history_routes=[], fail=False,
+                            malformed_receipt=False, registration_status="registered")
 
     class Core:
-        def __init__(self, *args: object) -> None:
-            # No constructor vector or single-report side path; the last is
-            # the Manager run root of History (S1.10b).
-            assert len(args) == 13
+        def __init__(
+            self, install_root: str, artifact_root: str, node_catalog_path: str,
+            node_environment_manifest_path: str, alarm_catalog_path: str,
+            historian_directory: str, cell_id: str, owner_id: str,
+            application_start_id: str, freshness_milliseconds: int,
+            historian_queue_capacity: int | None, history_socket_root: str,
+        ) -> None:
+            # Match HeadlessApiCore's binding. History belongs to the Manager.
+            state.history_routes.append((historian_directory, owner_id, history_socket_root))
 
         def append_workbench_previous_session_report(self, payload: str) -> str:
             value = json.loads(payload)
@@ -82,7 +90,14 @@ def test_serve_passes_report_root_to_config(tmp_path: Path, monkeypatch: pytest.
     observed = []
     # The serve path configures the root logger; keep the test process's own.
     monkeypatch.setattr(cli, "setup_logging", lambda level, *, process: None)
-    monkeypatch.setattr(cli, "create_app", lambda config: observed.append(config) or object())
+    app = FastAPI()
+    app.state.connection_admission = HeadlessConnectionAdmission()
+
+    def create_app(config: HeadlessApiConfig) -> FastAPI:
+        observed.append(config)
+        return app
+
+    monkeypatch.setattr(cli, "create_app", create_app)
     monkeypatch.setattr(cli.uvicorn, "run", lambda *_args, **_kwargs: None)
     args = [
         "serve", "--cell-id", "cell_a", "--application-start-id", "3f9a0000000000a1",
@@ -106,6 +121,9 @@ def test_replays_every_pending_report_then_leaves_finalized_reports_unchanged(
     reports = paths[0].parent.parent
     expected = {path.name: path.read_bytes() for path in paths}
     NativeHeadlessCore(_config(tmp_path, reports))
+    assert native.history_routes == [
+        (str(tmp_path / "history"), "headless", str(tmp_path / "manager-run")),
+    ]
     assert len(native.records) == len(paths)
     assert list((reports / "pending").iterdir()) == []
     assert {path.name: path.read_bytes() for path in reports.glob("*.json")} == expected

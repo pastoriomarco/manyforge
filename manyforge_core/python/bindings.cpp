@@ -12,6 +12,7 @@
 #include <manyforge_core/types/collision_event.hpp>
 #include <manyforge_core/types/collision_world_snapshot.hpp>
 #include <manyforge_core/types/error_code.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/types/execute_request.hpp>
 #include <manyforge_core/types/execution_result.hpp>
 #include <manyforge_core/types/execution_status.hpp>
@@ -33,8 +34,22 @@ namespace py = pybind11;
 PYBIND11_MODULE(manyforge_core_py, m) {
   m.doc() = "ROS-free ManyForge DTO and pure deployment-compiler bindings";
 
+  // A typed refusal reaches Python as ValueError carrying its JSON (the
+  // problem's or the error's), as the former text refusals did (their
+  // classes derived from ValueError). It catches only TypedError, so the
+  // classes registered below keep their own translation.
+  // Module-local: it translates only this module's exceptions. A ProblemError
+  // is a std::invalid_argument, which pybind11 already raises as ValueError.
+  py::register_local_exception_translator([](std::exception_ptr pointer) {
+    if (!pointer) return;
+    try {
+      std::rethrow_exception(pointer);
+    } catch (const manyforge::core::TypedError& error) {
+      PyErr_SetString(PyExc_ValueError, error.what());
+    }
+  });
+
   manyforge::core::python::register_strong_identity_bindings(m);
-  manyforge::core::python::register_runtime_contract_manifest_bindings(m);
   manyforge::core::python::register_catalog_record_bindings(m);
   manyforge::core::python::register_cell_graph_bindings(m);
   manyforge::core::python::register_component_type_bindings(m);
@@ -250,17 +265,18 @@ PYBIND11_MODULE(manyforge_core_py, m) {
             .format(t.planning_timeout_s, t.execution_timeout_s);
       });
 
+  // The typed error, read-only: code, reason name, producer and its
+  // canonical JSON (details, cause and external text included).
   py::class_<manyforge::core::ErrorDTO>(m, "ErrorDTO")
-      .def(py::init<>())
-      .def(py::init<const std::string&, const std::string&, std::map<std::string, std::string>>(),
-           py::arg("code"), py::arg("message"),
-           py::arg("details") = std::map<std::string, std::string>{})
-      .def_readwrite("code", &manyforge::core::ErrorDTO::code)
-      .def_readwrite("message", &manyforge::core::ErrorDTO::message)
-      .def_readwrite("details", &manyforge::core::ErrorDTO::details)
-      .def("__repr__", [](const manyforge::core::ErrorDTO& e) {
-        return py::str("ErrorDTO(code='{}', message='{}')").format(e.code, e.message);
-      });
+      .def_readonly("code", &manyforge::core::ErrorDTO::code)
+      .def_property_readonly("reason",
+                             [](const manyforge::core::ErrorDTO& e) -> std::optional<std::string> {
+                               if (!e.reason) return std::nullopt;
+                               return std::string(manyforge::link::EnumNameErrorReason(*e.reason));
+                             })
+      .def_readonly("producer", &manyforge::core::ErrorDTO::producer)
+      .def("to_json", [](const manyforge::core::ErrorDTO& e) { return manyforge::core::ErrorJson(e); })
+      .def("__repr__", [](const manyforge::core::ErrorDTO& e) { return manyforge::core::ErrorJson(e); });
 
   // ========================================================================
   // Motion Spec DTOs
@@ -748,7 +764,8 @@ PYBIND11_MODULE(manyforge_core_py, m) {
   py::enum_<manyforge::core::CollisionOwnerKind>(m, "CollisionOwnerKind")
       .value("kComponentModelBody", manyforge::core::CollisionOwnerKind::kComponentModelBody)
       .value("kSceneResource", manyforge::core::CollisionOwnerKind::kSceneResource)
-      .value("kRuntimeObject", manyforge::core::CollisionOwnerKind::kRuntimeObject);
+      .value("kRuntimeObject", manyforge::core::CollisionOwnerKind::kRuntimeObject)
+      .value("kOccupancyMap", manyforge::core::CollisionOwnerKind::kOccupancyMap);
 
   py::enum_<manyforge::core::CollisionGeometryKind>(m, "CollisionGeometryKind")
       .value("kBox", manyforge::core::CollisionGeometryKind::kBox)
@@ -757,7 +774,8 @@ PYBIND11_MODULE(manyforge_core_py, m) {
       .value("kCapsule", manyforge::core::CollisionGeometryKind::kCapsule)
       .value("kConvexMesh", manyforge::core::CollisionGeometryKind::kConvexMesh)
       .value("kTriangleMesh", manyforge::core::CollisionGeometryKind::kTriangleMesh)
-      .value("kCompound", manyforge::core::CollisionGeometryKind::kCompound);
+      .value("kCompound", manyforge::core::CollisionGeometryKind::kCompound)
+      .value("kOcTree", manyforge::core::CollisionGeometryKind::kOcTree);
 
   py::enum_<manyforge::core::CollisionSurface>(m, "CollisionSurface")
       .value("kPreExecutionValidation", manyforge::core::CollisionSurface::kPreExecutionValidation)
@@ -823,7 +841,9 @@ PYBIND11_MODULE(manyforge_core_py, m) {
   py::enum_<manyforge::core::RequestTransportDTO>(m, "RequestTransportDTO")
       .value("kRos", manyforge::core::RequestTransportDTO::kRos)
       .value("kHttp", manyforge::core::RequestTransportDTO::kHttp)
-      .value("kInternal", manyforge::core::RequestTransportDTO::kInternal);
+      .value("kInternal", manyforge::core::RequestTransportDTO::kInternal)
+      .value("kWs", manyforge::core::RequestTransportDTO::kWs)
+      .value("kMcp", manyforge::core::RequestTransportDTO::kMcp);
 
   py::enum_<manyforge::core::RequestAssuranceDTO>(m, "RequestAssuranceDTO")
       .value("kUnverified", manyforge::core::RequestAssuranceDTO::kUnverified)
@@ -835,6 +855,22 @@ PYBIND11_MODULE(manyforge_core_py, m) {
       .def_readwrite("transport", &manyforge::core::RequestAttributionDTO::transport)
       .def_readwrite("assurance", &manyforge::core::RequestAttributionDTO::assurance)
       .def_readwrite("principal_id", &manyforge::core::RequestAttributionDTO::principal_id)
+      .def_property(
+          "client_address",
+          [](const manyforge::core::RequestAttributionDTO& attribution) -> std::optional<std::string> {
+            if (!attribution.client_address.known()) return std::nullopt;
+            return manyforge::core::FormatClientAddress(attribution.client_address);
+          },
+          [](manyforge::core::RequestAttributionDTO& attribution,
+             const std::optional<std::string>& text) {
+            if (!text) {
+              attribution.client_address = {};
+              return;
+            }
+            const auto parsed = manyforge::core::ParseClientAddress(*text);
+            if (!parsed) throw py::value_error("client_address is not an IPv4 or IPv6 address");
+            attribution.client_address = *parsed;
+          })
       .def("locally_valid", &manyforge::core::RequestAttributionDTO::locally_valid);
 
   py::class_<manyforge::core::CollisionPairId>(m, "CollisionPairId")
@@ -1087,7 +1123,7 @@ PYBIND11_MODULE(manyforge_core_py, m) {
       .def("build", [](manyforge::core::CollisionWorldSnapshotBuilder& self) {
         auto result = self.build();
         if (!result.ok()) {
-          throw py::value_error(result.error().message);
+          throw py::value_error(manyforge::core::ErrorJson(result.error()));
         }
         return result.value();
       });
