@@ -5238,7 +5238,10 @@ TEST(Ros2ControlComponentAdapterTest, PrepareWaitIsBoundedWhenAnotherHandlesLoad
 // not ended as retired.
 TEST(Ros2ControlComponentAdapterTest, AKeptOccurrencesLoadInFlightAtRetireEndsLoaded) {
   using Outcome = RetainedRos2ControlRuntimeHandle::HostQuiesceOutcome;
-  ArmWorld world;
+  // A lifecycle command time the load's remaining calls never reach, also on
+  // a loaded machine: it bounds the close.
+  ArmWorld world("arm_controller", nullptr, ArmBinding(), {}, false, {}, {}, 3U, 100, false,
+                 30'000'000'000);
   world.manager.SetLoadRepliesPaused(true);
   const auto load = std::make_shared<ControllerLoadState>();
   InstallArmLaunch(world, load);

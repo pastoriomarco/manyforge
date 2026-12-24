@@ -369,7 +369,8 @@ def history_of_run(headless: HeadlessHttpClient, program_run_id: int,
 
 
 def _history_closed(headless: HeadlessHttpClient, rows: list[dict[str, Any]]) -> bool:
-    """The run and each accepted operation and Stop have ended in History."""
+    """The run and each accepted operation and Stop have ended in History, and
+    each completed operation's acknowledgement, recorded after it, is there."""
 
     if not any(row["event_type"] == "program_run_finished" for row in rows):
         return False
@@ -380,6 +381,11 @@ def _history_closed(headless: HeadlessHttpClient, rows: list[dict[str, Any]]) ->
         if kind.startswith("operation_") and kind.removeprefix("operation_") in TERMINAL_STATES:
             operations.discard(row["payload"]["operation_id"])
     if operations:
+        return False
+    completed, acknowledged = (
+        {row["payload"]["operation_id"] for row in rows if row["event_type"] == kind}
+        for kind in ("operation_completed", "operation_acknowledge_completed_accepted"))
+    if not completed <= acknowledged:
         return False
     # Only the acceptance carries program_run_id. Look up the completion
     # by its Stop id within the same application start.

@@ -232,6 +232,31 @@ TEST(NativeSchedulerTest, AWakePostsWithoutAllocatingAndRunsOncePerPendingPost) 
   scheduler.close_admission_and_discard();
 }
 
+// A wake posted just as its lane goes back to sleep runs at once, also when
+// the lane's next timed task is far away.
+TEST(NativeSchedulerTest, AWakePostedAsItsLaneGoesToSleepDoesNotWaitForTheNextTimedTask) {
+  SimpleScheduler scheduler;
+  const auto now = [] { return std::chrono::steady_clock::now(); };
+  scheduler.schedule(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          (now() + std::chrono::hours(1)).time_since_epoch()).count(),
+      [] {}, SchedulerPriority::Lifecycle);
+  std::atomic<int> runs{0};
+  const auto wake =
+      scheduler.make_wake([&] { runs.fetch_add(1); }, SchedulerPriority::Lifecycle);
+  const auto owner = std::make_shared<int>(0);
+  for (int round = 1; round <= 200'000; ++round) {
+    // Spread the posts over the lane's way back to sleep.
+    for (int spin = 0; spin < round % 256; ++spin)
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+    wake->post(owner);
+    const auto until = now() + std::chrono::seconds(10);
+    while (runs.load() != round && now() < until) {}
+    ASSERT_EQ(runs.load(), round) << "the posted wake was left waiting";
+  }
+  scheduler.close_admission_and_discard();
+}
+
 // A posted wake runs before the lane's due tasks; once admission closed, a
 // post is dropped, and a wake still linked is released with the scheduler.
 TEST(NativeSchedulerTest, AWakeRunsBeforeDueTasksAndClosedAdmissionDropsIt) {

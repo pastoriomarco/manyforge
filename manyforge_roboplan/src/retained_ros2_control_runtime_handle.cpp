@@ -3317,13 +3317,16 @@ void RetainedRos2ControlRuntimeHandle::StepControllerLoad() {
     return;
   }
   // The first call claims the occurrence: one loading handle (L3).
-  const bool claim = load->load() == ControllerLoad::kPending;
-  if (claim && !load->Begin()) return;
+  // Begun and noted as this handle's in one section: a close either comes
+  // first and nothing starts, or finds the load and awaits its end.
   bool superseded = false;
   {
     std::lock_guard lock(mutex_);
     superseded = !current_locked();
-    if (claim && !superseded) launch_claimed_ = true;
+    if (!in_flight) {
+      if (closing_ || !load->Begin()) return;
+      if (!superseded) launch_claimed_ = true;
+    }
   }
   if (superseded) {
     // Replaced since the snapshot: nothing goes out on the stopped

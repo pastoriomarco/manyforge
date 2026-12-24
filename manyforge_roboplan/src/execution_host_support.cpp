@@ -385,32 +385,30 @@ void SimpleScheduler::Worker::worker_loop(std::stop_token st) {
         posted->next = nullptr;
         wake = std::move(posted->queued);
         ++callbacks_in_flight;
+      } else {
+        // Same lock section as the check for posted wakes: one posted in
+        // between would wait for the next timed task.
+        const auto next_it = tasks.begin();
+        const auto deadline = next_it->first.first;
+
+        const auto now = steady_now_ns();
+        if (deadline > now) {
+          const auto observed_generation = queue_generation;
+          (void)cv.wait_for(
+              lock,
+              st,
+              std::chrono::nanoseconds(deadline - now),
+              [this, observed_generation]() {
+                return queue_generation != observed_generation;
+              });
+          continue;
+        }
+
+        callback = std::move(next_it->second);
+        fired_handle = next_it->first.second;
+        tasks.erase(next_it);
+        ++callbacks_in_flight;
       }
-    }
-
-    if (!wake) {
-      std::unique_lock<std::mutex> lock(mutex);
-      if (tasks.empty()) continue;
-      const auto next_it = tasks.begin();
-      const auto deadline = next_it->first.first;
-
-      const auto now = steady_now_ns();
-      if (deadline > now) {
-        const auto observed_generation = queue_generation;
-        (void)cv.wait_for(
-            lock,
-            st,
-            std::chrono::nanoseconds(deadline - now),
-            [this, observed_generation]() {
-              return queue_generation != observed_generation;
-            });
-        continue;
-      }
-
-      callback = std::move(next_it->second);
-      fired_handle = next_it->first.second;
-      tasks.erase(next_it);
-      ++callbacks_in_flight;
     }
 
     if (owner != nullptr && fired_handle != 0) {

@@ -616,6 +616,11 @@ formats; such changes are listed explicitly.
   (`preparation_source_ended`, `preparation_source_not_sent`,
   `preparation_source_stopping`) and the motion, instead of
   `prepared_execution_stale`.
+- Work handed to a scheduler lane just as it went to sleep could wait for the
+  lane's next timed task. Rarely, a robot's controllers then started loading
+  late or not at all. The same wake serves xArm reports and I/O.
+- Closing a component just as its controllers started loading no longer leaves
+  that load unfinished.
 - After a blend, the collision lookahead stayed off for the rest of the joined
   motion, and in rare cases it stopped the robot with
   `runtime_collision_fault` (`progress_cursor_invalid`) without a collision. It
