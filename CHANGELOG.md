@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Before 1.0, a minor release (0.x.0) may change public interfaces and file
 formats; such changes are listed explicitly.
 
-## 0.5.0 – 2026-12-22
+## 0.5.0 – 2026-12-24
 
 ### Upgrading from 0.4.x
 
