@@ -2295,6 +2295,9 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   // reader publishes the operation's assessment again.
   std::uint64_t recovery_assessment_inputs_changed{};
   mutable std::uint64_t recovery_assessment_inputs_published{};
+  // Counts this operation's published reads. A read that finds it changed
+  // was overtaken: its facts may be older than the published ones.
+  mutable std::uint64_t recovery_assessment_publications{};
   using OperationNode = std::map<OperationNumber, std::unique_ptr<ActiveOperation>>::node_type;
   /// Source-owned accepted metadata; neither node presents duplicate physical
   /// ownership to Stop. The next slot is overwritten, never a waiting queue.

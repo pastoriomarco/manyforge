@@ -1619,7 +1619,9 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     if (throw_during_recovery_assessment) {
       throw std::runtime_error("injected recovery assessment failure");
     }
-    return recovery_assessment;
+    auto read = recovery_assessment;
+    if (recovery_assessment_read_hook) recovery_assessment_read_hook();
+    return read;
   }
 
   KernelRecoveryActionResultDTO apply_recovery_action(
@@ -1990,6 +1992,8 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   std::function<void()> runtime_scale_effect_hook;
   std::function<void()> runtime_scale_store_hook;
   mutable std::function<void()> recovery_assessment_hook;
+  /// Runs once the assessment is read, before the reader has it.
+  mutable std::function<void()> recovery_assessment_read_hook;
   std::function<void()> recovery_action_hook;
   bool throw_during_recovery_assessment{};
   bool throw_during_recovery{};

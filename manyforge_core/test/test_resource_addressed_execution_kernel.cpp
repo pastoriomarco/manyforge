@@ -37528,6 +37528,68 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(replanned.ok()) << ErrorJson(replanned.error());
   EXPECT_TRUE(replanned.value().accepted);
 }
+
+// Two readers overlap at the end of a Stop: one reads the participant before
+// its cleanup completes, the other after it and publishes first. The late
+// reader never puts the older facts back, so a close that names the announced
+// assessment is accepted.
+TEST(ResourceAddressedExecutionKernelTest,
+     AnOvertakenRecoveryReadKeepsTheAnnouncedAssessmentCloseable) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, default_journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  const auto operation = kernel.execute(motion_operation("request.overtaken_read"));
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  const auto operation_id = operation.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  const auto stopped =
+      kernel.stop(stop_request("request.overtaken_read.stop", operation.value(), 1U));
+  ASSERT_TRUE(wait_until([&] {
+    const auto status = kernel.read_stop(stopped.event_id);
+    return status.ok() && status.value().complete;
+  }));
+
+  auto ready = retry_ready_stopped();
+  ready.assessment_revision = 5U;
+  ready.stop_event_id = stopped.event_id.value();
+  auto cleaning = ready;
+  cleaning.assessment_revision = 4U;
+  cleaning.status = RecoveryAssessmentStatus::kWaiting;
+  cleaning.reason_code = "terminal_cleanup_pending";
+  cleaning.retry_admissible = false;
+  cleaning.eligible_close = false;
+  cleaning.allowed_actions = {RecoveryAction::kResetCycle};
+  engine.recovery_assessment = cleaning;
+
+  std::optional<Result<OperationRecoveryProjectionDTO>> announced;
+  engine.recovery_assessment_read_hook = [&, overtaken = false]() mutable {
+    if (std::exchange(overtaken, true)) return;
+    engine.recovery_assessment = ready;
+    announced = kernel.get_operation_recovery_assessment(operation_id);
+  };
+  const auto late = kernel.get_operation_recovery_assessment(operation_id);
+  ASSERT_TRUE(announced.has_value() && announced->ok());
+  const auto& assessment = announced->value().assessment;
+  ASSERT_TRUE(assessment.eligible_close);
+  ASSERT_TRUE(late.ok()) << ErrorJson(late.error());
+  EXPECT_TRUE(late.value().assessment.eligible_close);
+  EXPECT_EQ(late.value().assessment.assessment_revision, assessment.assessment_revision);
+
+  const auto request = recovery_request_for("request.overtaken_read.close",
+                                            RecoveryAction::kCloseOperation, assessment);
+  engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
+  const auto closed = kernel.apply_operation_recovery_action(
+      operation_id, announced->value().operation_revision, request);
+  ASSERT_TRUE(closed.ok()) << ErrorJson(closed.error());
+  EXPECT_TRUE(closed.value().accepted);
+  const auto projection = kernel.get_operation_projection(operation_id);
+  EXPECT_TRUE(!projection.ok() || !projection.value().resident);
+}
 }  // namespace
 
 // ---------------------------------------------------------------------------

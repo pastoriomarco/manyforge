@@ -630,59 +630,67 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
   if (!operation_id.nonzero()) {
     return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_id_empty, ErrorCode::kInvalidRequest);
   }
-  std::vector<IResolvedParticipantExecutionEngine*> engines;
-  OperationRevision revision(0U);
-  std::optional<StopEventId> stop_event_id;
-  // OD-396: the participants' publications this read consumes (each counts
-  // before its engine's assessment is read below).
-  std::uint64_t inputs_changed{};
-  {
-    std::lock_guard state_lock(state_mutex_);
-    const auto* operation = find_active_operation_locked(operation_id);
-    if (operation == nullptr || operation->participants.empty() ||
-        operation->stop_effect_in_flight ||
-        std::any_of(operation->participants.begin(), operation->participants.end(),
-                    [](const auto& participant) { return participant.engine == nullptr && !participant.ownership_transferred; })) {
-      return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_recovery_unavailable, ErrorCode::kInvalidStateTransition);
-    }
-    engines.reserve(operation->participants.size());
-    revision = operation->state.operation_revision;
-    stop_event_id = operation->state.stop_event_id;
-    inputs_changed = operation->recovery_assessment_inputs_changed;
-    for (const auto& participant : operation->participants)
-      engines.push_back(participant.engine);
-  }
-  std::vector<KernelRecoveryAssessmentDTO> assessments;
-  assessments.reserve(engines.size());
-  try {
-    for (auto* engine : engines) {
-      if (engine) {
-        assessments.push_back(engine->get_recovery_assessment());
-      } else {
-        KernelRecoveryAssessmentDTO transferred;
-        transferred.assessment_revision = 1U;
-        transferred.execution_state = ExecutionState::kStopped;
-        transferred.eligible_close = true;
-        transferred.reason_code = "physical_ownership_transferred";
-        assessments.push_back(std::move(transferred));
+  for (;;) {
+    std::vector<IResolvedParticipantExecutionEngine*> engines;
+    OperationRevision revision(0U);
+    std::optional<StopEventId> stop_event_id;
+    // OD-396: the participants' publications this read consumes (each counts
+    // before its engine's assessment is read below).
+    std::uint64_t inputs_changed{};
+    std::uint64_t publications{};
+    {
+      std::lock_guard state_lock(state_mutex_);
+      const auto* operation = find_active_operation_locked(operation_id);
+      if (operation == nullptr || operation->participants.empty() ||
+          operation->stop_effect_in_flight ||
+          std::any_of(operation->participants.begin(), operation->participants.end(),
+                      [](const auto& participant) { return participant.engine == nullptr && !participant.ownership_transferred; })) {
+        return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_recovery_unavailable, ErrorCode::kInvalidStateTransition);
       }
+      engines.reserve(operation->participants.size());
+      revision = operation->state.operation_revision;
+      stop_event_id = operation->state.stop_event_id;
+      inputs_changed = operation->recovery_assessment_inputs_changed;
+      publications = operation->recovery_assessment_publications;
+      for (const auto& participant : operation->participants)
+        engines.push_back(participant.engine);
     }
-  } catch (...) {
-    return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_recovery_unavailable, ErrorCode::kInternalError);
-  }
-  {
-    std::lock_guard state_lock(state_mutex_);
-    const auto* operation = find_active_operation_locked(operation_id);
-    if (operation == nullptr || operation->state.operation_revision != revision ||
-        operation->state.stop_event_id != stop_event_id ||
-        operation->stop_effect_in_flight || operation->participants.size() != engines.size() ||
-        !std::equal(operation->participants.begin(), operation->participants.end(), engines.begin(),
-                    [](const auto& participant, const auto* engine) {
-                      return participant.engine == engine;
-                    })) {
-      return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_recovery_stale, ErrorCode::kStaleGeneration);
+    std::vector<KernelRecoveryAssessmentDTO> assessments;
+    assessments.reserve(engines.size());
+    try {
+      for (auto* engine : engines) {
+        if (engine) {
+          assessments.push_back(engine->get_recovery_assessment());
+        } else {
+          KernelRecoveryAssessmentDTO transferred;
+          transferred.assessment_revision = 1U;
+          transferred.execution_state = ExecutionState::kStopped;
+          transferred.eligible_close = true;
+          transferred.reason_code = "physical_ownership_transferred";
+          assessments.push_back(std::move(transferred));
+        }
+      }
+    } catch (...) {
+      return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_recovery_unavailable, ErrorCode::kInternalError);
     }
-    return operation_recovery_locked(*operation, assessments, inputs_changed);
+    {
+      std::lock_guard state_lock(state_mutex_);
+      const auto* operation = find_active_operation_locked(operation_id);
+      if (operation == nullptr || operation->state.operation_revision != revision ||
+          operation->state.stop_event_id != stop_event_id ||
+          operation->stop_effect_in_flight || operation->participants.size() != engines.size() ||
+          !std::equal(operation->participants.begin(), operation->participants.end(), engines.begin(),
+                      [](const auto& participant, const auto* engine) {
+                        return participant.engine == engine;
+                      })) {
+        return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_recovery_stale, ErrorCode::kStaleGeneration);
+      }
+      // Reads overlap (the event stream, the engine's facts, a recovery
+      // action). One published during this read may hold newer facts; these
+      // must not replace it, so they are read again.
+      if (operation->recovery_assessment_publications != publications) continue;
+      return operation_recovery_locked(*operation, assessments, inputs_changed);
+    }
   }
 }
 
@@ -815,6 +823,7 @@ ResourceAddressedExecutionKernel::operation_recovery_locked(
   assessment.assessment_revision = operation.recovery_assessment_revision;
   operation.recovery_assessment_inputs = assessments;
   operation.published_recovery_assessment = assessment;
+  ++operation.recovery_assessment_publications;
   operation.recovery_assessment_inputs_published =
       std::max(operation.recovery_assessment_inputs_published, inputs_changed);
   return Result<OperationRecoveryProjectionDTO>::Ok(

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Before 1.0, a minor release (0.x.0) may change public interfaces and file
 formats; such changes are listed explicitly.
 
+## Unreleased
+
+### Fixed
+
+- **Move until signal** no longer fails now and then with
+  `motion_interrupt_operation_retained` (`stopped_not_closed`) after the robot
+  stopped correctly on its signal. Two overlapping reads of the stopped move's
+  state could be published in the wrong order, and the Kernel then refused to
+  close the move.
+
 ## 0.5.0 – 2026-12-24
 
 ### Upgrading from 0.4.x
@@ -846,6 +856,10 @@ formats; such changes are listed explicitly.
 
 ### Known issues
 
+- **Move until signal** can, rarely, end as failed with
+  `motion_interrupt_operation_retained` (`stopped_not_closed`) although the
+  robot stopped correctly on its signal; the Program then ends as failed.
+  Reset and run it again. Seen once, in an automated test.
 - During Enable, a robot or gripper can report `component_owner_stalled`
   if an internal task exceeds four seconds (seen once on a Jetson Thor after
   about 25 minutes of running, in 0.4.1 and 0.4.2, while preparing the
