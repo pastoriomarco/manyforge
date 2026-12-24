@@ -139,7 +139,7 @@ POSE = {
     ],
     "steps": [
         ("data", "Synthetic data", "SDG"),
-        ("bbox", "Detection", "YOLOv8"),
+        ("bbox", "Detection", "YOLOv8/RF-DETR-Seg"),
         ("target", "6D pose", "FoundationPose"),
         ("axes", "Pose source", "Into the scene"),
         ("pick", "Pick", "In your Program"),
