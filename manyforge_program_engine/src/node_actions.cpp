@@ -3243,7 +3243,7 @@ class MotionAction final : public ActionBase {
     if (step_ == Step::kClosingForRetry || step_ == Step::kClosingForInterrupt ||
         step_ == Step::kDrainingInterruption) {
       const auto *frame = result.l1_result();
-      const auto *reply = frame != nullptr ? frame->value_as_target_apply_operation_recovery() : nullptr;
+      const auto *reply = frame != nullptr ? frame->value_as_target_close_operation() : nullptr;
       close_accepted_ = reply != nullptr && reply->result() != nullptr && reply->result()->accepted();
     }
   }
@@ -3809,7 +3809,7 @@ class MotionAction final : public ActionBase {
         LeafStep final_step = LeafStep::Interrupted(InterruptedReason(&value));
         if (close && (ending() || (program_stop && !capture_.holds_failure))) {
           CloseRequest request;
-          BuildClose(request, &value);
+          BuildClose(request, &value, false);
           ForgetRequest();
           step_ = Step::kDrainingInterruption;
           auto sent = SendAndWait(context, request.out);
@@ -4161,16 +4161,17 @@ class MotionAction final : public ActionBase {
     return assessment != nullptr && !AssessmentPending(assessment) && assessment->eligible_close();
   }
 
-  /// production_ports.py `_close_task`: today's `apply_operation_recovery`
-  /// `close_operation` fenced on the current assessment. Its input views
-  /// point into this request (built in place; not moved after BuildClose).
+  /// The close of this request's ended operation. Its input views point into
+  /// this request (built in place; not moved after BuildClose).
   struct CloseRequest {
     std::string key;
-    link::OperationRecoveryRequestIn request;
-    link::ApplyOperationRecoveryCommandIn command;
+    link::CloseOperationCommandIn command;
     OutgoingRequest out;
   };
-  void BuildClose(CloseRequest &close, const link::SubmitResult *value) const {
+  /// `before_retry`: the retry was decided on the current assessment, so the
+  /// close names its revision. So does the close of an operation that requires
+  /// intervention. Any other is decided on the Kernel's current facts.
+  void BuildClose(CloseRequest &close, const link::SubmitResult *value, const bool before_retry) const {
     // The operation's id and revision at its result: the acceptance names
     // the operation, the result's `operation` its current revision.
     // BEHAVIOUR ROW 3: 0.4.1 sent JSON null for an id, revision or
@@ -4179,24 +4180,23 @@ class MotionAction final : public ActionBase {
     const link::OperationState *operation = value != nullptr ? value->operation() : nullptr;
     const link::RecoveryAssessment *assessment = Assessment();
     close.key = NodeKey(KeyPhase::kProgramClose, static_cast<std::uint8_t>(retries_used_));
-    close.request.request_key = close.key;
-    close.request.action = link::RecoveryAction::close_operation;
-    close.request.principal_id = "program_runner";
-    close.request.expected_assessment_revision = assessment != nullptr ? assessment->assessment_revision() : 0U;
-    close.request.expected_control_command_epoch = assessment != nullptr ? assessment->control_command_epoch() : 0U;
-    close.request.expected_execution_id = assessment != nullptr ? assessment->execution_id() : 0U;
-    close.request.reason = "Program node finished with a failure";
+    close.command.request_key = close.key;
+    close.command.principal_id = "program_runner";
+    if (assessment != nullptr && (before_retry || InterventionEvidence(AssessmentFact())))
+      close.command.expected_assessment_revision = assessment->assessment_revision();
+    close.command.expected_control_command_epoch = assessment != nullptr ? assessment->control_command_epoch() : 0U;
+    close.command.expected_execution_id = assessment != nullptr ? assessment->execution_id() : 0U;
+    close.command.reason = "Program node finished with a failure";
     close.command.operation_id =
         operation != nullptr ? operation->operation_id() : accepted_operation_id_.value_or(0U);
     close.command.expected_operation_revision = operation != nullptr ? operation->operation_revision() : 0U;
-    close.command.request = &close.request;
     close.out.frame =
-        OutgoingRequest::L1{ElementOf(*target_), {link::L1Request::target_apply_operation_recovery, &close.command}};
+        OutgoingRequest::L1{ElementOf(*target_), {link::L1Request::target_close_operation, &close.command}};
   }
   /// The close as bookkeeping after the node's result (the owner sends it).
   void SendCloseAfter(LeafContext &context, const link::SubmitResult *value) {
     CloseRequest close;
-    BuildClose(close, value);
+    BuildClose(close, value, false);
     AfterResult(context, close.out);
   }
 
@@ -4384,7 +4384,7 @@ class MotionAction final : public ActionBase {
     failed_ = true;
     step_ = Step::kClosingForRetry;
     CloseRequest close;
-    BuildClose(close, value);
+    BuildClose(close, value, true);
     ForgetRequest();
     return SendAndWait(context, close.out);
   }
@@ -4766,7 +4766,7 @@ class MotionAction final : public ActionBase {
     pending_interrupt_trip_ = trip;
     step_ = Step::kClosingForInterrupt;
     CloseRequest close;
-    BuildClose(close, Result());
+    BuildClose(close, Result(), false);
     ForgetRequest();
     return SendAndWait(context, close.out);
   }

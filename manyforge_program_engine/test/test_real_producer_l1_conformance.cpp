@@ -21,6 +21,8 @@ const std::map<std::string, std::string, std::less<>> kL1Rows{
     {"apply_operation_recovery_refused", "target_apply_operation_recovery"},
     {"cell_admission_acquire_claim", "run_cell_admission_acquire"},
     {"cell_admission_release", "run_cell_admission_release"},
+    {"close_operation_accepted", "target_close_operation"},
+    {"close_operation_refused", "target_close_operation"},
     {"motion_interrupted_resident", "target_submit"},
     {"motion_interrupted_retired", "target_submit"},
     {"motion_succeeded", "target_submit"},

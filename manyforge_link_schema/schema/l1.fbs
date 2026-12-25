@@ -86,7 +86,8 @@ union L1Request {
   target_disarm:DisarmMembers (element: "target", command: "disarm", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "none"),
   // Program Reset releases the ended manual operations; answered once each is
   // retired. After close_run the host no longer knows the run: cycle-scoped.
-  run_release_manual_operations:ReleaseManualOperationsMembers (element: "run", command: "release_manual_operations", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "line", cycle_scoped: "true", capacity_class: "run_scope", attribution: "none")
+  run_release_manual_operations:ReleaseManualOperationsMembers (element: "run", command: "release_manual_operations", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "line", cycle_scoped: "true", capacity_class: "run_scope", attribution: "none"),
+  target_close_operation:CloseOperationCommand (element: "target", command: "close_operation", e4: "completes", serving: "today", host_command: "close_operation", lane: "planning", disposition: "pool", pool_class: "start", capacity_class: "addressed", attribution: "none")
 }
 
 // `Element` (the element a request names besides its kind) is in l1_values.fbs,
@@ -146,7 +147,7 @@ union L1Message {
 /// path "hot": L1 carries Stop, cancel and the pushed facts (target_stop,
 /// *_cancel, run_stop_program_run at once on the stable_kernel lane, l1.fbs
 /// L1Request; F1-F19).
-table L1Frame (schema_version: "4", json_api_version: "manyforge.engine_link.v2",
+table L1Frame (schema_version: "5", json_api_version: "manyforge.engine_link.v2",
                request_bytes: "1048576", answer_bytes: "4194304", path: "hot") {
   message:L1Message (required, json_tag: "");
 }

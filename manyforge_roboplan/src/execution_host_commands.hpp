@@ -97,6 +97,7 @@ enum class CommandKind {
   kReadStop,
   kGetOperationRecovery,
   kApplyOperationRecovery,
+  kCloseOperation,
   kReset,
   kStop,
   kStopProgramRun,
@@ -306,6 +307,7 @@ struct Command final {
   std::optional<core::OperationControlRequestDTO> control;
   std::optional<core::OperationRevision> expected_operation_revision;
   std::optional<core::KernelRecoveryActionRequestDTO> operation_recovery;
+  std::optional<core::KernelCloseRequestDTO> operation_close;
   std::optional<core::StopIntentDTO> stop;
   const core::StopIntentView *stop_view{};
   /// Body of `stop_all`, `halt` and `cell_stop`.

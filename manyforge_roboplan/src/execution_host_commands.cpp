@@ -1095,8 +1095,6 @@ core::RecoveryAction DecodeRecoveryAction(const link::RecoveryAction value) {
       return core::RecoveryAction::kRetryAfterSceneRepair;
     case link::RecoveryAction::replan_from_stopped_state:
       return core::RecoveryAction::kReplanFromStoppedState;
-    case link::RecoveryAction::close_operation:
-      return core::RecoveryAction::kCloseOperation;
     case link::RecoveryAction::reset_cycle:
       return core::RecoveryAction::kResetCycle;
     default:
@@ -2141,6 +2139,21 @@ Command DecodeCommand(const link::Command type, const void *body) {
       decoded.expected_operation_revision = core::OperationRevision(
           Count(command.expected_operation_revision(), "expected_operation_revision", 1U));
       decoded.operation_recovery = DecodeOperationRecoveryRequest(*command.request());
+      return decoded;
+    }
+    case Command::close_operation: {
+      const auto &command = Body<link::CloseOperationCommand>(body);
+      host_detail::Command decoded{CommandKind::kCloseOperation};
+      decoded.operation_id = core::OperationNumber(Count(command.operation_id(), "operation_id", 1U));
+      decoded.expected_operation_revision = core::OperationRevision(
+          Count(command.expected_operation_revision(), "expected_operation_revision", 1U));
+      decoded.operation_close = core::KernelCloseRequestDTO{
+          Key(command.request_key(), "request_key"),
+          Str(command.principal_id(), "principal_id", true),
+          OptCount(command.expected_assessment_revision(), "expected_assessment_revision", 1U),
+          Count(command.expected_control_command_epoch(), "expected_control_command_epoch", 0U),
+          Count(command.expected_execution_id(), "expected_execution_id", 1U),
+          Str(command.reason(), "reason", true)};
       return decoded;
     }
     case Command::get_runtime_scale_control: {

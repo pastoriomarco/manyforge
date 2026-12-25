@@ -862,6 +862,20 @@ flatbuffers::Offset<link::RecoveryActionResult> WriteRecoveryActionResult(
   return builder.Finish();
 }
 
+flatbuffers::Offset<link::CloseOperationResult> WriteCloseOperationResult(
+    Fbb &fbb, const core::KernelCloseResultDTO &result) {
+  const auto error = result.error ? WriteLinkError(fbb, *result.error) : flatbuffers::Offset<link::LinkError>();
+  const auto request_key = fbb.CreateString(core::RequestKeyText(result.request_key));
+  const auto assessment = WriteRecoveryAssessment(fbb, result.resulting_assessment);
+  link::CloseOperationResultBuilder builder(fbb);
+  builder.add_accepted(result.accepted);
+  if (!error.IsNull())
+    builder.add_error(error);
+  builder.add_request_key(request_key);
+  builder.add_resulting_assessment(assessment);
+  return builder.Finish();
+}
+
 flatbuffers::Offset<link::RuntimeScaleControlStatus>
 WriteRuntimeScaleControlStatus(Fbb &fbb, const core::RuntimeScaleControlStatusDTO &status) {
   const auto configuration = OptionalString(fbb, status.active_control_configuration_id);

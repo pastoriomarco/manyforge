@@ -278,7 +278,7 @@ enum AttributionAssurance : ubyte { unverified, externally_authenticated }
 
 enum RecoveryAction : ubyte {
   retry_motion_from_current_state, acknowledge_and_continue, retry_after_scene_repair,
-  replan_from_stopped_state, reset_cycle, close_operation, unknown
+  replan_from_stopped_state, reset_cycle, unknown = 6  // 5 was a released value
 }
 
 enum ExecutionState : ubyte {
@@ -1423,10 +1423,10 @@ table MotionRetryEligibility {
 /// run_owner.cpp:593,1089,3211 (allowed_actions, resulting_assessment);
 /// node_actions.cpp:3209 (object). Fixture l1/apply_operation_recovery_*.json.
 table RecoveryAssessment {
-  /// capacity 7: distinct values of the closed RecoveryAction set (the Kernel
+  /// capacity 6: distinct values of the closed RecoveryAction set (the Kernel
   /// writes at most 3: execution_recovery_support.cpp:425, :484/:513, :548;
   /// gripper_participant_engine.cpp:1005); decision 157 (structural part).
-  allowed_actions:[RecoveryAction] (required, capacity: "7");
+  allowed_actions:[RecoveryAction] (required, capacity: "6");
   assessed_at_ns:ulong;
   assessment_revision:ulong;
   backend_stop_confirmed:bool;
@@ -1498,6 +1498,20 @@ table RecoveryActionResult {
 /// execution_host_responses.cpp:1021 (via surface 4292).
 table ApplyOperationRecoveryReply {
   result:RecoveryActionResult (required);
+}
+
+/// What a close of an ended operation did. `accepted` false: nothing changed,
+/// `error` says why and `resulting_assessment` is the one it was decided on.
+table CloseOperationResult {
+  accepted:bool;
+  error:LinkError (nullable);
+  request_key:string (required);
+  resulting_assessment:RecoveryAssessment (required);
+}
+
+/// `close_operation`: the answer to L1 and to the execution command.
+table CloseOperationReply {
+  result:CloseOperationResult (required);
 }
 
 /// `reset`: OperationControlResponseValue, execution_host_responses.cpp:680

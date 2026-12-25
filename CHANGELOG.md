@@ -11,13 +11,30 @@ formats; such changes are listed explicitly.
 
 ### Fixed
 
-- **Move until signal** no longer fails now and then with
+- An older recovery state of an operation could replace a newer one. This
+  could make **Move until signal** fail with
   `motion_interrupt_operation_retained` (`stopped_not_closed`) after the robot
-  stopped correctly on its signal. The Kernel now publishes each operation's
-  recovery state from one place, so an older state can never replace a newer
-  one.
+  had stopped correctly on its signal. The Kernel now publishes each
+  operation's recovery state from one place.
+- An ended operation is now closed on its current state: a newer reading of
+  the same end no longer refuses the close and leaves the robot waiting for
+  Reset.
+- A Resume or a retry of a stopped move is accepted only for the recovery state
+  the Kernel has published and that still holds.
+- Previewing a gripper command no longer changes anything in the gripper's
+  recovery.
 - Shutting down at the very moment a Stop or a Reset step starts no longer
   waits without end.
+
+### Changed
+
+- Closing an ended operation is its own command, `close_operation`, between
+  the Program engine and the execution host, and is no longer a recovery
+  action. The execution command, its reply and the engine link have new schema
+  versions, so all ManyForge processes must be of the same release.
+- The same close, Resume or replan sent again while the first is still running
+  is answered `operation_recovery_busy` at once, with the first one's result
+  once it has ended.
 
 ## 0.5.0 – 2026-12-24
 

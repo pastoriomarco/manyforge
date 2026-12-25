@@ -57,6 +57,7 @@ const std::vector<HostCommandSpec> kHostCommands{
     {"preview_motion", L::kCommand, A::kCaller, true},
     {"preview_capability_command", L::kCommand, A::kCaller, true},
     {"apply_operation_recovery", L::kCommand, A::kNone, true},
+    {"close_operation", L::kCommand, A::kNone, true},
     {"plan_pick", L::kCommand, A::kCaller, true},
     {"plan_place", L::kCommand, A::kCaller, true},
     {"reset", L::kCommand, A::kCaller, true},

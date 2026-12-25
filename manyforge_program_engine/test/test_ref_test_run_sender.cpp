@@ -42,7 +42,7 @@ namespace {
 
 [[nodiscard]] CanonicalValue::Object StoppedMotion() { return FixtureValue("motion_interrupted_resident"); }
 
-[[nodiscard]] CanonicalValue::Object AcceptedRecovery() { return FixtureValue("apply_operation_recovery_accepted"); }
+[[nodiscard]] CanonicalValue::Object AcceptedClose() { return FixtureValue("close_operation_accepted"); }
 
 [[nodiscard]] CanonicalValue::Object StopAssessment(const bool eligible = true) {
   auto value = FixtureValue("operation_assessment_settled");
@@ -425,8 +425,8 @@ TEST(RunSenderReference, ABranchStoppedAfterItsMotionStartWasSentCancelsAndDrain
   EXPECT_TRUE(JudgeAct(*action, context, CompleteFactOf(submit, "operation_assessment",
                                              StopAssessment())).running());
   ASSERT_EQ(context.sent.size(), 3U);
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
-  EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), AcceptedRecovery()))
+  EXPECT_EQ(context.Last().command, "close_operation");
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), AcceptedClose()))
                   .interrupted());
   EXPECT_EQ(OutcomeOf(*rig.store, "n1"), "none");
   EXPECT_TRUE(rig.after.requests.empty());
@@ -450,15 +450,16 @@ TEST(RunSenderReference, ARecoveryMotionWaitsForTheStoppedBranchToDrain) {
                        CompletedFactValue(LinkId::kExecutionHost, "operation_assessment", StopAssessment()));
   tree.engine.Settle();
   ASSERT_EQ(tree.Commands(),
-            (std::vector<std::string>{"submit", "set_io_output", "cancel", "apply_operation_recovery"}));
+            (std::vector<std::string>{"submit", "set_io_output", "cancel", "close_operation"}));
   const auto &members = tree.engine.host.sent.back().members;
   EXPECT_EQ(Member(members, "operation_id"), Int(41));
   EXPECT_EQ(Member(members, "expected_operation_revision"), Int(4));
-  EXPECT_EQ(Member(Member(members, "request").as_object(), "expected_assessment_revision"), Int(6));
+  // An ended motion's close: the Kernel decides on its current facts.
+  EXPECT_EQ(link::json_view::FindMember(members, "expected_assessment_revision"), nullptr);
   EXPECT_EQ(tree.EnteredCount("safe_pose_after_loss"), 0U);
-  Answer(tree, tree.IdOf("apply_operation_recovery"), AcceptedRecovery());
+  Answer(tree, tree.IdOf("close_operation"), AcceptedClose());
   EXPECT_EQ(tree.Commands(),
-            (std::vector<std::string>{"submit", "set_io_output", "cancel", "apply_operation_recovery", "submit"}));
+            (std::vector<std::string>{"submit", "set_io_output", "cancel", "close_operation", "submit"}));
   ASSERT_NE(tree.FinishedOf("pick_retreat"), nullptr);
   EXPECT_EQ(tree.FinishedOf("pick_retreat")->end, LeafEnd::kInterrupted);
   EXPECT_EQ(tree.EnteredCount("safe_pose_after_loss"), 1U);
@@ -615,7 +616,7 @@ TEST(RunSenderReference, AFailedMotionEndsWithItsFailureAndIsClosed) {
   EXPECT_EQ(OutcomeOf(*rig.store, "n1"), "failed");
   // Its close (`close_operation`) is the bookkeeping after the result.
   ASSERT_EQ(rig.after.requests.size(), 1U);
-  EXPECT_EQ(rig.after.requests[0].command, "apply_operation_recovery");
+  EXPECT_EQ(rig.after.requests[0].command, "close_operation");
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
@@ -636,7 +637,7 @@ TEST(RunSenderReference, AStopBeforeTheMotionsResultInterruptsIt) {
       JudgeAct(*action, context,
                    CompleteFactOf(submit, "operation_assessment", StopAssessment()))
           .running());
-  ASSERT_EQ(context.Last().command, "apply_operation_recovery");
+  ASSERT_EQ(context.Last().command, "close_operation");
   EXPECT_TRUE(
       JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"result", Obj({{"accepted", Flag(true)}})}}))
           .interrupted());

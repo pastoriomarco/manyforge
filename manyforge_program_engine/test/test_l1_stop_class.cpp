@@ -62,11 +62,11 @@ TEST(StopClassRace, AWaitingOperatorClassDoesNotFinishTheMotionBeforeTheStopClas
   const auto closing = JudgeAct(*action, context, L1Answer(context, submit, settled));
   ASSERT_TRUE(closing.running());
   ASSERT_EQ(context.sent.size(), 2U);
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(context.Last().command, "close_operation");
 
   EXPECT_TRUE(JudgeAct(*action, context,
                        L1Answer(context, context.LastRef(),
-                                fx::LoadFixtureObject("l1", "apply_operation_recovery_accepted")))
+                                fx::LoadFixtureObject("l1", "close_operation_accepted")))
                   .interrupted());
 }
 

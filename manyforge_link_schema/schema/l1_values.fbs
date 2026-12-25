@@ -930,7 +930,8 @@ union L1Result {
   target_discard_preparation:DiscardPreparationResult,
   target_arm:SubmitResult,
   target_disarm:DisarmResult,
-  run_release_manual_operations:ReleaseManualOperationsResult
+  run_release_manual_operations:ReleaseManualOperationsResult,
+  target_close_operation:CloseOperationReply
 }
 
 // =========================================================================

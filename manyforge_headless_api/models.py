@@ -3417,7 +3417,6 @@ class OperationRecoveryActionRequest(StrictRequest):
         "retry_after_scene_repair",
         "replan_from_stopped_state",
         "reset_cycle",
-        "close_operation",
     ]
     principal_id: str = ""
     expected_assessment_revision: Annotated[int, Field(ge=1, le=9_007_199_254_740_991)]

@@ -373,6 +373,23 @@ Body ApplyRecovery() {
     return link::CreateApplyOperationRecoveryCommand(b, 7U, 3U, request).Union();
   };
 }
+Body CloseOperation(const std::optional<std::uint64_t> assessment_revision) {
+  return [assessment_revision](Fbb &b) {
+    const auto key = b.CreateString("88000000000000070000000000000041");
+    const auto principal = b.CreateString("program_runner");
+    const auto reason = b.CreateString("close");
+    link::CloseOperationCommandBuilder command(b);
+    command.add_operation_id(7U);
+    command.add_expected_operation_revision(3U);
+    command.add_request_key(key);
+    command.add_principal_id(principal);
+    if (assessment_revision) command.add_expected_assessment_revision(*assessment_revision);
+    command.add_expected_control_command_epoch(6U);
+    command.add_expected_execution_id(4242U);
+    command.add_reason(reason);
+    return command.Finish().Union();
+  };
+}
 Body Cancel(const std::uint64_t target) {
   return [target](Fbb &b) { return link::CreateCancelMembers(b, target).Union(); };
 }
@@ -970,6 +987,12 @@ class FakeHost final : public EngineHost {
                                                              0, key, assessment);
         return ok(link::CreateApplyOperationRecoveryReply(b, result).Union());
       }
+      case link::Command::close_operation: {
+        const auto key = b.CreateString(call.at("request_key"));
+        const auto assessment = Assessment(b, offered, execution_id);
+        const auto result = link::CreateCloseOperationResult(b, true, 0, key, assessment);
+        return ok(link::CreateCloseOperationReply(b, result).Union());
+      }
       case link::Command::register_io_watch: {
         std::uint64_t id{};
         {
@@ -1363,6 +1386,14 @@ class FakeHost final : public EngineHost {
           fields["expected_control_command_epoch"] = std::to_string(request->expected_control_command_epoch());
           fields["principal_id"] = Str(request->principal_id());
         }
+        break;
+      }
+      case link::Command::close_operation: {
+        const auto *close = static_cast<const link::CloseOperationCommand *>(body);
+        fields["operation_id"] = std::to_string(close->operation_id());
+        fields["request_key"] = Str(close->request_key());
+        const auto revision = close->expected_assessment_revision();
+        fields["expected_assessment_revision"] = revision ? std::to_string(*revision) : "absent";
         break;
       }
       case link::Command::register_io_watch: {
@@ -1989,6 +2020,7 @@ TEST(EngineElementsCatalog, EveryRowHasItsBodyAndE4Class) {
       {{EK::kTarget, "cancel"}, E4::kCompletes},
       {{EK::kTarget, "reset"}, E4::kCompletes},
       {{EK::kTarget, "apply_operation_recovery"}, E4::kCompletes},
+      {{EK::kTarget, "close_operation"}, E4::kCompletes},
       {{EK::kTarget, "gripper_command"}, E4::kOpens},
       {{EK::kTarget, "query_target"}, E4::kCompletes},
       {{EK::kDataExchange, "exchange"}, E4::kCompletes},
@@ -2892,6 +2924,25 @@ TEST_F(Bench, ServoGripperResetAndRecoveryAreServedAsTheRobots) {
   const auto *value = result.Result<link::ResetResult>(link::L1Result::target_reset);
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::ControlOutcome::succeeded);
+}
+
+TEST_F(Bench, ACloseIsServedWithAndWithoutAnAssessment) {
+  std::uint64_t id = 81U;
+  for (const auto revision : {std::optional<std::uint64_t>{}, std::optional<std::uint64_t>{5U}}) {
+    Route(id, Row::target_close_operation, Robot(), CloseOperation(revision));
+    const auto closed = Expect(id, Frame::kResult);
+    const auto *reply = closed.Result<link::CloseOperationReply>(link::L1Result::target_close_operation);
+    ASSERT_NE(reply, nullptr);
+    EXPECT_TRUE(reply->result()->accepted());
+    EXPECT_EQ(Str(reply->result()->request_key()), "88000000000000070000000000000041");
+    const auto calls = host.CallsOf(link::Command::close_operation);
+    ASSERT_FALSE(calls.empty());
+    EXPECT_EQ(calls.back().lane, Lane::kPlanning);
+    EXPECT_EQ(calls.back().at("operation_id"), "7");
+    EXPECT_EQ(calls.back().at("expected_assessment_revision"), revision ? "5" : "absent");
+    ++id;
+  }
+  EXPECT_TRUE(host.CallsOf(link::Command::apply_operation_recovery).empty());
 }
 
 // ---------------------------------------------------------------------------

@@ -519,6 +519,16 @@ KernelRecoveryActionRequestDTO make_bound_request(const KernelRecoveryAssessment
   return request;
 }
 
+/// An ordinary close: it names the execution, not the assessment.
+KernelCloseRequestDTO make_close_request(const KernelRecoveryAssessmentDTO& assessment) {
+  KernelCloseRequestDTO request;
+  request.request_key = TestRequestKey("req-close");
+  request.principal_id = "operator_test";
+  request.expected_control_command_epoch = assessment.control_command_epoch;
+  request.expected_execution_id = assessment.execution_id;
+  return request;
+}
+
 TEST(RecoveryAdmissionTest, BoundRequestAdmitsAndStaleFieldsReject) {
   const auto capture = make_stopped_capture();
   const auto assessment = build_recovery_assessment(capture, 0);
@@ -715,12 +725,8 @@ TEST(RecoveryAssessmentTest, GeneralCloseUsesTerminalEffectAndCleanupRatherThanR
     EXPECT_FALSE(assessment.retry_eligibility.eligible);
     EXPECT_FALSE(assessment.retry_admissible);
     EXPECT_EQ(assessment.eligible_close, effect != ParticipantEffectKnowledge::kEffectUncertain);
-    auto request = make_bound_request(assessment);
-    request.action = RecoveryAction::kCloseOperation;
-    EXPECT_EQ(evaluate_recovery_admission(request, capture, assessment).admitted,
+    EXPECT_EQ(evaluate_close_admission(make_close_request(assessment), assessment).admitted,
               assessment.eligible_close);
-    request.fresh_motion_attempt = true;
-    EXPECT_FALSE(evaluate_recovery_admission(request, capture, assessment).admitted);
   }
 }
 
@@ -747,11 +753,14 @@ TEST(RecoveryAssessmentTest, OwnerRebuildRestPermitsOnlyUncertainExactExecutionC
   EXPECT_EQ(ready.execution_state, ExecutionState::kInterventionRequired);
   capture.observed_state_qualified = false;
   EXPECT_TRUE(build_recovery_assessment(capture, ready.assessment_revision).eligible_close);
-  auto request = make_bound_request(ready);
-  request.action = RecoveryAction::kCloseOperation;
-  EXPECT_TRUE(evaluate_recovery_admission(request, capture, ready).admitted);
+  // An unknown end is closed on the exact evidence only.
+  auto request = make_close_request(ready);
+  EXPECT_EQ(evaluate_close_admission(request, ready).rejection_reason,
+            reason_codes::kRecoveryStaleAssessment);
+  request.expected_assessment_revision = ready.assessment_revision;
+  EXPECT_TRUE(evaluate_close_admission(request, ready).admitted);
   ++request.expected_execution_id;
-  EXPECT_FALSE(evaluate_recovery_admission(request, capture, ready).admitted);
+  EXPECT_FALSE(evaluate_close_admission(request, ready).admitted);
   capture.terminal_cleanup_complete = false;
   EXPECT_FALSE(build_recovery_assessment(capture, 0U).eligible_close);
 }
@@ -766,11 +775,14 @@ TEST(RecoveryAssessmentTest, GeneralCloseWaitsForCleanupAndRetainsEveryAuthority
   const auto ready = build_recovery_assessment(capture, 0U);
   ASSERT_TRUE(ready.eligible_close);
   EXPECT_FALSE(recovery_assessment_semantically_differs(ready, ready));
-  auto request = make_bound_request(ready);
-  request.action = RecoveryAction::kCloseOperation;
-  EXPECT_TRUE(evaluate_recovery_admission(request, capture, ready).admitted);
+  auto request = make_close_request(ready);
+  EXPECT_TRUE(evaluate_close_admission(request, ready).admitted);
+  request.expected_assessment_revision = ready.assessment_revision + 1U;
+  EXPECT_FALSE(evaluate_close_admission(request, ready).admitted);
+  request.expected_assessment_revision = ready.assessment_revision;
+  EXPECT_TRUE(evaluate_close_admission(request, ready).admitted);
   ++request.expected_execution_id;
-  EXPECT_FALSE(evaluate_recovery_admission(request, capture, ready).admitted);
+  EXPECT_FALSE(evaluate_close_admission(request, ready).admitted);
   auto held = capture;
   held.stronger_authority_active = true;
   const auto assessment = build_recovery_assessment(held, ready.assessment_revision);

@@ -44,7 +44,7 @@ TEST(LinkSchemaCatalog, L1RowsAreTheHostsServedRows) {
     EXPECT_EQ(rows.count({element, "unfollow"}), 0U) << element;
   }
   // Only the target recovery request has two member forms.
-  EXPECT_EQ(cat::kL1Rows.size(), 60U);
+  EXPECT_EQ(cat::kL1Rows.size(), 61U);
   for (const auto &row : cat::kL1Rows) {
     EXPECT_EQ(cat::FindL1Row(row.element, row.command)->e4, row.e4);
     EXPECT_EQ(cat::FindL1Row(row.element, row.command)->lane, row.lane);

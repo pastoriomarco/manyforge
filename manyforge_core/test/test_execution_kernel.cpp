@@ -1858,7 +1858,7 @@ class HeldTerminalCleanup final {
           struct ExitSignal {
             HeldTerminalCleanup* owner{};
             ~ExitSignal() {
-              if (owner != nullptr) owner->set(owner->exited_);
+              if (owner != nullptr) owner->exit();
             }
           };
           thread_local ExitSignal exit_signal;
@@ -1870,14 +1870,31 @@ class HeldTerminalCleanup final {
         })) {}
   ~HeldTerminalCleanup() {
     Release();
+    ReleaseExit();
     WaitWorkerExited();
     kernel_.unsubscribe_events(handle_);
   }
   bool WaitHeld() { return wait(held_); }
   void Release() { set(released_); }
   bool WaitWorkerExited() { return wait(exited_); }
+  /// Before `Release`: the worker ends its cleanup but its thread, and so a
+  /// join of it, is held until `ReleaseExit`.
+  void HoldExit() {
+    std::lock_guard lock(mutex_);
+    exit_released_ = false;
+  }
+  bool WaitExitHeld() { return wait(exiting_); }
+  void ReleaseExit() { set(exit_released_); }
 
  private:
+  void exit() {
+    std::unique_lock lock(mutex_);
+    exiting_ = true;
+    changed_.notify_all();
+    changed_.wait(lock, [this] { return exit_released_; });
+    exited_ = true;
+    changed_.notify_all();
+  }
   void set(bool& flag) {
     std::lock_guard lock(mutex_);
     flag = true;
@@ -1894,6 +1911,8 @@ class HeldTerminalCleanup final {
   std::condition_variable changed_;
   bool held_{};
   bool released_{};
+  bool exiting_{};
+  bool exit_released_{true};
   bool exited_{};
   SubscriptionHandle handle_;
 };
@@ -1933,6 +1952,64 @@ TEST_F(ExecutionKernelTest, FailedExecutionWaitsForTerminalCleanupThenIsRetryRea
   EXPECT_EQ(decided.reason_code, reason_codes::kRecoveryFailedValidationRetryable);
   EXPECT_TRUE(decided.retry_admissible);
   EXPECT_TRUE(decided.eligible_close);
+}
+
+// A close names the assessment it was decided on. While it joins the ended
+// worker, the observation poll publishes the join's own transient state.
+class ExecutionKernelCloseJoinTest : public ExecutionKernelTest {
+ protected:
+  void CloseAcrossAPoll(const bool robot_moves) {
+    fail_preparation_retryably(planner);
+    std::future<KernelCloseResultDTO> closing;  // Ends after `cleanup` let the worker go.
+    HeldTerminalCleanup cleanup(kernel);
+    cleanup.HoldExit();
+    ASSERT_TRUE(kernel.PrepareMotion(prepared_motion_request(make_test_request("ik"))).ok());
+    ASSERT_TRUE(cleanup.WaitHeld());
+    cleanup.Release();
+    ASSERT_TRUE(cleanup.WaitExitHeld());
+    scheduler.advance_to(clock.now());
+    install_at_rest_recovery_observation();
+    const auto decided = kernel.get_recovery_assessment();
+    ASSERT_TRUE(decided.eligible_close);
+    ASSERT_TRUE(decided.observed_state_at_rest);
+
+    auto request = close_request(decided);
+    request.expected_assessment_revision = decided.assessment_revision;
+    closing = std::async(std::launch::async, [this, request] {
+      return kernel.close_execution(request);
+    });
+    // A poll before the join publishes nothing new and schedules the next.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!kernel.get_recovery_assessment().stronger_authority_active &&
+           std::chrono::steady_clock::now() < deadline) {
+      scheduler.advance_to(clock.now() +
+                           ExecutionKernelConfig{}.recovery_observation_poll_period_ns);
+      std::this_thread::yield();
+    }
+    const auto joining = kernel.get_recovery_assessment();
+    ASSERT_TRUE(joining.stronger_authority_active);
+    ASSERT_GT(joining.assessment_revision, decided.assessment_revision);
+    if (robot_moves) execution.publish_observed_state(clock.now(), {1.0, 1.0}, {1.0, 0.0});
+    cleanup.ReleaseExit();
+    result = closing.get();
+  }
+
+  std::optional<KernelCloseResultDTO> result;
+};
+
+TEST_F(ExecutionKernelCloseJoinTest, UnchangedFactsKeepTheRevisionTheCloseNames) {
+  ASSERT_NO_FATAL_FAILURE(CloseAcrossAPoll(/*robot_moves=*/false));
+  EXPECT_TRUE(result->accepted) << (result->error ? ErrorJson(*result->error) : std::string());
+  EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
+}
+
+TEST_F(ExecutionKernelCloseJoinTest, ChangedFactsRefuseTheClose) {
+  ASSERT_NO_FATAL_FAILURE(CloseAcrossAPoll(/*robot_moves=*/true));
+  EXPECT_FALSE(result->accepted);
+  ASSERT_TRUE(result->error);
+  EXPECT_EQ(reason_of(*result->error), reason_codes::kRecoveryStaleAssessment);
+  EXPECT_FALSE(result->resulting_assessment.observed_state_at_rest);
+  EXPECT_EQ(ended_as(kernel), "failed");
 }
 
 TEST_F(ExecutionKernelTest, ResetRetainsRetryableValidationBeforeReleasingThePreparedSession) {
@@ -3592,7 +3669,7 @@ TEST_F(ExecutionKernelTest, Execute_CacheHitValidationFailure_BlocksExecution) {
 }
 
 TEST_F(ExecutionKernelTest,
-       ApplyRecoveryAction_GeneralCloseRetiresFailedAttemptWithoutResetOrMotion) {
+       CloseRetiresFailedAttemptWithoutResetOrMotion) {
   store_cache("close_failed", make_test_trajectory());
   context.next_validation = ValidationResultDTO{
       false, MakeError(kErrorValidationCollision)};
@@ -3612,8 +3689,14 @@ TEST_F(ExecutionKernelTest,
   EXPECT_EQ(after_reset.fact, before_reset.fact);
   EXPECT_EQ(execution.reset_count, resets);
   EXPECT_EQ(execution.execute_count, dispatches);
-  const auto result = apply_recovery_action_after_projection(
-      kernel, RecoveryAction::kCloseOperation, "program_runner", "failure propagated");
+  auto exact = close_request(kernel.get_recovery_assessment());
+  exact.expected_assessment_revision =
+      kernel.get_recovery_assessment().assessment_revision + 1U;
+  const auto stale = kernel.close_execution(exact);
+  EXPECT_FALSE(stale.accepted);
+  ASSERT_TRUE(stale.error);
+  EXPECT_EQ(reason_of(*stale.error), reason_codes::kRecoveryStaleAssessment);
+  const auto result = kernel.close_execution(close_request(kernel.get_recovery_assessment()));
   ASSERT_TRUE(result.accepted) << (result.error ? ErrorJson(*result.error) : std::string(""));
   EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
   EXPECT_EQ(execution.reset_count, resets);
@@ -17360,8 +17443,6 @@ TEST_F(ExecutionKernelTest,
   EXPECT_TRUE(assessment.eligible_close);
   EXPECT_TRUE(assessment.backend_stop_confirmed);
   EXPECT_EQ(assessment.stop_event_id, reference.value());
-  EXPECT_TRUE(std::find(assessment.allowed_actions.begin(), assessment.allowed_actions.end(),
-                        RecoveryAction::kCloseOperation) != assessment.allowed_actions.end());
   EXPECT_EQ(owner.get_status().state, failed.state);
   EXPECT_EQ(owner.get_status().fact, std::optional(original_fact));
 
@@ -17377,13 +17458,9 @@ TEST_F(ExecutionKernelTest,
   ASSERT_FALSE(conflict.ok());
   EXPECT_TRUE(HasReason(conflict.error(), ErrorReason::addressed_motion_stop_identity_conflict));
 
-  const KernelRecoveryActionRequestDTO close{
-      TestRequestKey("ack.settled-failure.close"), RecoveryAction::kCloseOperation, "operator",
-      assessment.assessment_revision, assessment.control_command_epoch, assessment.execution_id,
-      "acknowledge contained failure", false};
   const auto resets = execution.reset_count;
   const auto stops = execution.stop_count;
-  const auto retired = owner.apply_recovery_action(close);
+  const auto retired = owner.close_execution(close_request(assessment));
   ASSERT_TRUE(retired.accepted) << (retired.error ? ErrorJson(*retired.error) : std::string("closure refused"));
   EXPECT_EQ(owner.get_status().state, ExecutionState::kIdle);
   EXPECT_EQ(execution.execute_count, 1);

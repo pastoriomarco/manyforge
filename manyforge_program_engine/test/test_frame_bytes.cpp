@@ -777,7 +777,7 @@ TEST(FrameBytes, AWideRunsReactionsHoldsAndOffers) {
     rig.React(i);
   rig.React(12);
   EXPECT_EQ(Digest("wide", Record(rig)),
-            "sha256:de3b218ba87ee786972885318bf597c5a61af3f0297f76e1a0c9f31d1a3a03bc");
+            "sha256:328a550cec7c62b3e12b4e0e5583476b501d8e1f85c4447fbdfcd82d3a639878");
 }
 
 }  // namespace

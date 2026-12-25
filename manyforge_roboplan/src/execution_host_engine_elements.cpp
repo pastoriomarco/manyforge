@@ -319,6 +319,8 @@ struct Arms {
       return {C::apply_operation_recovery, A::NONE, R::target_apply_operation_recovery};
     case L1Request::target_apply_operation_recovery_query:
       return {C::apply_operation_recovery, A::NONE, R::target_apply_operation_recovery_query};
+    case L1Request::target_close_operation:
+      return {C::close_operation, A::NONE, R::target_close_operation};
     case L1Request::target_gripper_command:
       return {C::NONE, A::target_gripper_command, R::target_gripper_command};
     case L1Request::target_query_target: return {C::query_target, A::NONE, R::target_query_target};

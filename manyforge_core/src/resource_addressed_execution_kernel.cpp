@@ -584,7 +584,8 @@ ResourceAddressedExecutionKernel::ResourceAddressedExecutionKernel(
     }
   }
   runtime_scale_control_settings_.reserve(registrations_.size());
-  operation_recovery_replay_ledger_.reserve(config_.request_replay_capacity);
+  // A settled row of an operation and one in flight.
+  operation_recovery_replay_ledger_.reserve(2U * config_.request_replay_capacity);
   // Slots and index nodes for every bounded ledger, allocated once here.
   replay_ledger_.reserve(config_.request_replay_capacity);
   control_replay_ledger_.reserve(config_.request_replay_capacity);

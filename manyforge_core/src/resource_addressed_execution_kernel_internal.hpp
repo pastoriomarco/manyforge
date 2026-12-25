@@ -1591,11 +1591,15 @@ ResourceAddressedExecutionKernel::RuntimeScaleControlReplayRequestIndex::key(
 }
 
 struct ResourceAddressedExecutionKernel::OperationRecoveryReplayEntry final {
+  struct InFlight final {};
+  /// The participants may have been changed; nothing proves how far.
+  struct Unresolved final {};
+  using Outcome = std::variant<InFlight, Unresolved, KernelRecoveryActionResultDTO,
+                               KernelCloseResultDTO>;
   OperationNumber operation_id;
   OperationRevision operation_revision{0U};
-  KernelRecoveryActionRequestDTO request;
-  KernelRecoveryActionResultDTO result;
-  bool outcome_unresolved{false};
+  std::variant<KernelRecoveryActionRequestDTO, KernelCloseRequestDTO> request;
+  Outcome outcome{};
 };
 
 struct ResourceAddressedExecutionKernel::ProgramCycleClaimRun::MotionContinuation final {
@@ -1688,6 +1692,22 @@ inline void bind_recovery_request(KernelRecoveryActionRequestDTO& request,
   // Freshness is authorized and consumed by the addressed owner. Its local
   // stopped participant does not own aggregate collision provenance.
   request.fresh_motion_attempt = false;
+}
+
+/// A close of the execution `assessment` describes. It names the assessment's
+/// revision when `exact`, and always while the execution's end is unknown.
+[[nodiscard]] inline KernelCloseRequestDTO close_request_for(
+    const KernelRecoveryAssessmentDTO& assessment, RequestKey request_key,
+    std::string principal_id, std::string reason, const bool exact = false) {
+  KernelCloseRequestDTO request;
+  request.request_key = std::move(request_key);
+  request.principal_id = std::move(principal_id);
+  if (exact || assessment.execution_state == ExecutionState::kInterventionRequired)
+    request.expected_assessment_revision = assessment.assessment_revision;
+  request.expected_control_command_epoch = assessment.control_command_epoch;
+  request.expected_execution_id = assessment.execution_id;
+  request.reason = std::move(reason);
+  return request;
 }
 
 /// One armed rule token and the key of the Stop its trip makes: minted on the
@@ -2522,8 +2542,9 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
 
   /// The Kernel's own claim for one step (a commit, a reconcile read). Its
   /// assessment is not published meanwhile: it would say "in flight" for that
-  /// step only. Its end wakes the publisher (`settle_completed_control_locked`,
-  /// or the stamp of the hand-over that ends it).
+  /// step only, so its start marks nothing. Its end wakes the publisher
+  /// (`settle_completed_control_locked`, or the stamp of the hand-over that
+  /// ends it).
   [[nodiscard]] bool briefly_claimed() const noexcept {
     return ordinary_commit_in_flight || reconciliation_in_flight();
   }

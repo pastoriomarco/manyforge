@@ -472,6 +472,9 @@ Result<void> GripperParticipantEngine::validate_gripper_command(
   return backend_.validate_gripper_command(request);
 }
 GripperCommandStatusDTO GripperParticipantEngine::get_gripper_status(const std::string& id) const {
+  return backend_.get_gripper_status(id);
+}
+GripperCommandStatusDTO GripperParticipantEngine::AdvanceGripperCommand(const std::string& id) {
   try { AdvanceOwnerRecoveries(); } catch (...) { /* Recovery remains pending. */ }
   const auto session = active_prepared_command_session_.load();
   if (session && session->authority.gripper().command_request.gripper_id == id) {
@@ -598,7 +601,7 @@ Result<std::uint64_t> GripperParticipantEngine::PrepareCapabilityCommand(
       },
       [&](const auto& effect) {
         const auto& [target, command_id, generation] = effect;
-        const auto status = get_gripper_status(target);
+        const auto status = AdvanceGripperCommand(target);
         return status.state == GripperCommandState::kExecuting &&
                status.command_id == command_id && status.generation == generation;
       });
@@ -659,6 +662,9 @@ Result<GripperCommandResultDTO> GripperParticipantEngine::DispatchPreparedCapabi
     if (begun.value()) return Result<GripperCommandResultDTO>::Ok(*begun.value());
     session->admission_token.store(1, std::memory_order_release);
   }
+  // The command is sent from here on: its assessment says so during the whole
+  // backend call.
+  RefreshAssessment(session);
 
   GripperCommandResultDTO dispatched;
   try {
@@ -1037,7 +1043,7 @@ GripperParticipantEngine::settle_addressed_participant_stop(
       // cancel terminal normally arrives after this settlement. The command
       // is already fenced (new idle generation), so the Stop is settled.
       // Until that terminal the backend refuses to reopen admission; the
-      // Stop's recovery (apply_recovery_action) or the operation Reset
+      // Stop's recovery or close, or the operation Reset
       // (reset_capability_command -> reset_gripper) reopens it, or reports
       // that typed refusal if it still applies.
       (void)backend_.try_authorize_gripper_target_commands(
@@ -1115,127 +1121,159 @@ KernelRecoveryAssessmentDTO GripperParticipantEngine::get_recovery_assessment() 
   }
   return command_session->close_assessment.value_or(KernelRecoveryAssessmentDTO{});
 }
+struct GripperParticipantEngine::RecoveryStep final {
+  /// What it was decided on.
+  KernelRecoveryAssessmentDTO assessment;
+  /// The accepted step's result; absent when refused.
+  std::optional<KernelRecoveryAssessmentDTO> next;
+  std::optional<ErrorDTO> rejection;
+  bool assessment_changed{};
+
+  [[nodiscard]] KernelRecoveryAssessmentDTO result() const { return next ? *next : assessment; }
+};
+
+void GripperParticipantEngine::ConsumeStopSettlement(PreparedCapabilityCommandSession& session,
+                                                     RecoveryStep& step) {
+  if (session.state == ResolvedPreparedCapabilityCommandStateDTO::kDispatched) {
+    // A dispatched command's Stop settlement may not have reopened admission
+    // before its cancel terminal. Consuming that Stop is the next reopen
+    // point; until the terminal, refuse cleanly with the backend's reason.
+    auto reopened = backend_.try_authorize_gripper_target_commands(
+        session.authority.gripper().command_request.gripper_id);
+    if (!reopened.ok()) {
+      step.rejection = reopened.error();
+      return;
+    }
+  }
+  session.stop_recovery_consumed = true;
+  step.next.emplace();
+  step.next->assessment_revision = step.assessment.assessment_revision + 1U;
+  step.next->assessed_at_ns = clock_.now();
+  step.next->control_command_epoch = bump_control_command_epoch();
+  step.next->execution_state = ExecutionState::kIdle;
+  step.next->recovery_class = RecoveryClass::kNone;
+  step.next->status = RecoveryAssessmentStatus::kUnavailable;
+  step.next->reason_code = reason_codes::kRecoveryNoneActive;
+}
+
+void GripperParticipantEngine::FinishRecoveryStep(
+    const std::shared_ptr<PreparedCapabilityCommandSession>& session, const RecoveryStep& step,
+    const RequestKey& request_key, const char* action, const std::string& principal_id) const {
+  if (step.next) {
+    try { ObserveStatus(session); } catch (...) { /* The next step observes it. */ }
+  }
+  if (step.next || step.assessment_changed) RefreshAssessment(session, true);
+  KernelEvent event;
+  event.execution_id = step.assessment.execution_id;
+  event.timestamp_ns = clock_.now();
+  event.details = {{"request_key", RequestKeyText(request_key)},
+                   {"action", action},
+                   {"principal_id", principal_id},
+                   {"assessment_revision", std::to_string(step.assessment.assessment_revision)},
+                   {"stop_event_id", std::to_string(step.assessment.stop_event_id)}};
+  if (step.rejection) {
+    event.type = KernelEventType::kRecoveryActionRejected;
+    event.error = step.rejection;
+  } else {
+    event.type = KernelEventType::kRecoveryActionAccepted;
+    event.from_state = ExecutionState::kStopped;
+    event.to_state = ExecutionState::kIdle;
+    event.details["backend_reset_performed"] = "false";
+    event.details["reason_code"] = std::string(core::event_codes::kRecoveryActionAccepted.token);
+  }
+  emit_event(std::move(event));
+}
+
 KernelRecoveryActionResultDTO GripperParticipantEngine::apply_recovery_action(
     const KernelRecoveryActionRequestDTO& request) {
-  std::shared_ptr<PreparedCapabilityCommandSession> command_session;
+  std::shared_ptr<PreparedCapabilityCommandSession> session;
   {
     std::lock_guard lock(prepared_command_session_mutex_);
-    command_session = active_prepared_command_session_.load();
+    session = active_prepared_command_session_.load();
   }
-  if (command_session) {
-    bool ordinary_close = false;
-    if (request.action == RecoveryAction::kCloseOperation) {
-      std::lock_guard session_lock(command_session->mutex);
-      ordinary_close = !command_session->stop_settlement_stands();
-    }
+  RecoveryStep step;
+  const bool recovers = session && [&] {
+    std::lock_guard session_lock(session->mutex);
+    // Another command may have been prepared meanwhile: nothing to recover.
+    if (active_prepared_command_session_.load() != session || !session->stop_settlement_stands())
+      return false;
+    step.assessment = session->stop_settlement->recovery_assessment;
+    step.assessment.eligible_close = true;
+    RecoveryAuthorityCapture capture;
+    capture.control_command_epoch = step.assessment.control_command_epoch;
+    const auto decision = evaluate_recovery_admission(request, capture, step.assessment);
+    if (decision.admitted)
+      ConsumeStopSettlement(*session, step);
+    else
+      step.rejection =
+          recovery_action_rejection_error(request, step.assessment, decision.rejection_reason);
+    return true;
+  }();
+  if (!recovers)
+    return KernelRecoveryActionResultDTO{
+        request.request_key, request.action, false, {},
+        MakeError("recovery_unavailable", ErrorReason::recovery_assessment_unavailable)};
+  FinishRecoveryStep(session, step, request.request_key, recovery_action_name(request.action),
+                     request.principal_id);
+  return KernelRecoveryActionResultDTO{request.request_key, request.action, step.next.has_value(),
+                                       step.result(), step.rejection};
+}
+
+KernelCloseResultDTO GripperParticipantEngine::close_execution(
+    const KernelCloseRequestDTO& request) {
+  std::shared_ptr<PreparedCapabilityCommandSession> session;
+  {
+    std::lock_guard lock(prepared_command_session_mutex_);
+    session = active_prepared_command_session_.load();
+  }
+  RecoveryStep step;
+  const bool closes = session && [&] {
+    const auto stopped = [&] {
+      std::lock_guard session_lock(session->mutex);
+      return session->stop_settlement_stands();
+    }();
+    // The backend is read with no engine lock held (as in `ObserveStatus`).
     std::optional<GripperCommandStatusDTO> status;
-    if (ordinary_close)
+    if (!stopped)
       status = backend_.get_gripper_status(
-          command_session->authority.gripper().command_request.gripper_id);
-    bool assessment_changed = false;
-    std::optional<KernelRecoveryAssessmentDTO> addressed_assessment;
-    std::optional<KernelRecoveryAssessmentDTO> resulting_assessment;
-    std::optional<ErrorDTO> rejection;
-    {
-      // Decided on this caller's status or a newer one, while the session is
-      // still the active one and with the Stop settlement as it is now.
-      std::lock_guard session_lock(command_session->mutex);
-      if (status) command_session->store_observed(*status);
-      if (active_prepared_command_session_.load() != command_session) {
-        // Another command was prepared meanwhile: nothing to recover here.
-      } else if (command_session->stop_settlement_stands()) {
-        addressed_assessment = command_session->stop_settlement->recovery_assessment;
-        addressed_assessment->eligible_close = true;
-        RecoveryAuthorityCapture capture;
-        capture.control_command_epoch = addressed_assessment->control_command_epoch;
-        const auto decision = evaluate_recovery_admission(request, capture, *addressed_assessment);
-        if (!decision.admitted) {
-          rejection = recovery_action_rejection_error(request, *addressed_assessment,
-                                                      decision.rejection_reason);
-        } else if (auto reopened =
-                       command_session->state !=
-                               ResolvedPreparedCapabilityCommandStateDTO::kDispatched
-                           ? Result<void>::Ok()
-                           : backend_.try_authorize_gripper_target_commands(
-                                 command_session->authority.gripper().command_request.gripper_id);
-                   !reopened.ok()) {
-          // A dispatched command's Stop settlement may not have reopened
-          // admission before its cancel terminal. Consuming that Stop
-          // (Resume/replan or close) is the next reopen point; until the
-          // terminal, refuse cleanly with the backend's typed reason.
-          rejection = reopened.error();
-        } else {
-          command_session->stop_recovery_consumed = true;
-          KernelRecoveryAssessmentDTO next;
-          next.assessment_revision = addressed_assessment->assessment_revision + 1U;
-          next.assessed_at_ns = clock_.now();
-          next.control_command_epoch = bump_control_command_epoch();
-          next.execution_state = ExecutionState::kIdle;
-          next.recovery_class = RecoveryClass::kNone;
-          next.status = RecoveryAssessmentStatus::kUnavailable;
-          next.reason_code = reason_codes::kRecoveryNoneActive;
-          resulting_assessment = std::move(next);
-        }
-      } else if (request.action == RecoveryAction::kCloseOperation) {
-        assessment_changed =
-            command_session->assess_close(clock_.now(), control_command_epoch_.load());
-        addressed_assessment = command_session->close_assessment;
-        RecoveryAuthorityCapture capture;
-        capture.control_command_epoch = addressed_assessment->control_command_epoch;
-        const auto decision = evaluate_recovery_admission(request, capture, *addressed_assessment);
-        if (!decision.admitted) {
-          rejection = recovery_action_rejection_error(request, *addressed_assessment,
-                                                      decision.rejection_reason);
-        } else {
-          // Consume local ownership only; backend admission, attachment and faults persist.
-          command_session->ordinary_result_acknowledged = true;
-          KernelRecoveryAssessmentDTO next;
-          next.assessment_revision = addressed_assessment->assessment_revision + 1U;
-          next.assessed_at_ns = clock_.now();
-          next.control_command_epoch = bump_control_command_epoch();
-          next.reason_code = "operation_closed";
-          resulting_assessment = std::move(next);
-        }
-      }
+          session->authority.gripper().command_request.gripper_id);
+    // Decided on this caller's status or a newer one, while the session is
+    // still the active one and with the Stop settlement as it is now.
+    std::lock_guard session_lock(session->mutex);
+    if (status) session->store_observed(*status);
+    if (active_prepared_command_session_.load() != session) return false;
+    const bool settled_stop = session->stop_settlement_stands();
+    if (settled_stop) {
+      step.assessment = session->stop_settlement->recovery_assessment;
+      step.assessment.eligible_close = true;
+    } else {
+      step.assessment_changed =
+          session->assess_close(clock_.now(), control_command_epoch_.load());
+      step.assessment = *session->close_assessment;
     }
-    if (addressed_assessment.has_value()) {
-      if (!rejection.has_value()) {
-        try { ObserveStatus(command_session); } catch (...) { /* The next step observes it. */ }
-        assessment_changed = true;
-      }
-      if (assessment_changed) RefreshAssessment(command_session, true);
-      KernelEvent event;
-      event.execution_id = addressed_assessment->execution_id;
-      event.timestamp_ns = clock_.now();
-      event.details = {
-          {"request_key", RequestKeyText(request.request_key)},
-          {"action", recovery_action_name(request.action)},
-          {"principal_id", request.principal_id},
-          {"assessment_revision", std::to_string(addressed_assessment->assessment_revision)},
-          {"stop_event_id", std::to_string(addressed_assessment->stop_event_id)}};
-      if (rejection.has_value()) {
-        event.type = KernelEventType::kRecoveryActionRejected;
-        event.error = rejection;
-        emit_event(std::move(event));
-        return KernelRecoveryActionResultDTO{request.request_key, request.action, false,
-                                             *addressed_assessment, std::move(rejection)};
-      }
-      event.type = KernelEventType::kRecoveryActionAccepted;
-      event.from_state = ExecutionState::kStopped;
-      event.to_state = ExecutionState::kIdle;
-      event.details["backend_reset_performed"] = "false";
-      event.details["reason_code"] = std::string(core::event_codes::kRecoveryActionAccepted.token);
-      emit_event(std::move(event));
-      return KernelRecoveryActionResultDTO{request.request_key, request.action, true,
-                                           *resulting_assessment, std::nullopt};
+    if (const auto decision = evaluate_close_admission(request, step.assessment);
+        !decision.admitted) {
+      step.rejection = close_rejection_error(request, step.assessment, decision.rejection_reason);
+    } else if (settled_stop) {
+      ConsumeStopSettlement(*session, step);
+    } else {
+      // Consume local ownership only; backend admission, attachment and faults persist.
+      session->ordinary_result_acknowledged = true;
+      step.next.emplace();
+      step.next->assessment_revision = step.assessment.assessment_revision + 1U;
+      step.next->assessed_at_ns = clock_.now();
+      step.next->control_command_epoch = bump_control_command_epoch();
+      step.next->reason_code = "operation_closed";
     }
-  }
-  return KernelRecoveryActionResultDTO{
-      request.request_key,
-      request.action,
-      false,
-      {},
-      MakeError("recovery_unavailable", ErrorReason::recovery_assessment_unavailable)};
+    return true;
+  }();
+  if (!closes)
+    return KernelCloseResultDTO{
+        request.request_key, false, {},
+        MakeError("recovery_unavailable", ErrorReason::recovery_assessment_unavailable)};
+  FinishRecoveryStep(session, step, request.request_key, "close_operation", request.principal_id);
+  return KernelCloseResultDTO{request.request_key, step.next.has_value(), step.result(),
+                              step.rejection};
 }
 
 }  // namespace manyforge::core

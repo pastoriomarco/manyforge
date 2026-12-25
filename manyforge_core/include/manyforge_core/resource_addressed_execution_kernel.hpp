@@ -1042,6 +1042,14 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       const OperationNumber& operation_id, OperationRevision expected_operation_revision,
       const KernelRecoveryActionRequestDTO& request);
 
+  /// Retires the ownership of an ended operation: no motion, no Reset, no
+  /// fault clearance. Decided on the current facts, whether or not their
+  /// assessment is published yet. The request must name the assessment's
+  /// revision while the operation requires intervention.
+  [[nodiscard]] Result<KernelCloseResultDTO> close_operation(
+      const OperationNumber& operation_id, OperationRevision expected_operation_revision,
+      const KernelCloseRequestDTO& request);
+
   /// NRT owner-scheduler reconciliation point. This closes event-loss windows
   /// and advances capability-command completion without making public reads
   /// effectful.
@@ -1222,23 +1230,25 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   [[nodiscard]] bool operation_close_eligible_locked(
       const ActiveOperation& operation, const std::vector<KernelRecoveryAssessmentDTO>& assessments,
       bool closure_owner = false) const;
-  [[nodiscard]] Result<KernelRecoveryActionResultDTO> close_operation(
+  class OperationRecoveryClaim;
+  /// What the ledger answers to this recovery action or close: its recorded
+  /// result, busy while it runs, or the conflict of another request with its
+  /// key. nullopt: the request is new.
+  template <typename ResultDTO, typename RequestDTO>
+  [[nodiscard]] std::optional<Result<ResultDTO>> recorded_recovery_locked(
       const OperationNumber& operation_id, OperationRevision expected_operation_revision,
-      const KernelRecoveryActionRequestDTO& request);
-  /// The recorded answer to this close request, or the refusal of any close
-  /// after an unresolved outcome. nullopt: the close is new.
-  [[nodiscard]] std::optional<Result<KernelRecoveryActionResultDTO>> recorded_close(
+      const RequestDTO& request) const;
+  /// A recovery action or close of the operation has no known outcome.
+  [[nodiscard]] bool recovery_unresolved_locked(const OperationNumber& operation_id) const;
+  /// Closes the operation on the caller's reading; takes no second one.
+  [[nodiscard]] Result<KernelCloseResultDTO> close_operation_as_read(
       const OperationNumber& operation_id, OperationRevision expected_operation_revision,
-      const KernelRecoveryActionRequestDTO& request) const;
-  /// Closes the operation on the caller's reading, with
-  /// `operation_recovery_mutex_` held; takes no second reading.
-  [[nodiscard]] Result<KernelRecoveryActionResultDTO> close_operation_as_read(
-      const OperationNumber& operation_id, OperationRevision expected_operation_revision,
-      const KernelRecoveryActionRequestDTO& request, CurrentOperationRecovery reading);
-  /// The Kernel's own close of an operation, on its reading.
-  [[nodiscard]] Result<KernelRecoveryActionResultDTO> close_for_cleanup(
+      const KernelCloseRequestDTO& request, Result<CurrentOperationRecovery> read);
+  /// The Kernel's own close of an operation, on its reading. `exact`: the
+  /// request names the reading's revision.
+  [[nodiscard]] Result<KernelCloseResultDTO> close_for_cleanup(
       const OperationNumber& operation_id, CurrentOperationRecovery reading,
-      std::string principal_id, std::string reason);
+      std::string principal_id, std::string reason, bool exact);
   [[nodiscard]] Result<void> retire_preempted_motion_operations();
   [[nodiscard]] Result<void> retire_rebuilt_motion_operations_for_program_reset(
       const ProgramRunNumber& run_id);
@@ -1974,7 +1984,6 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// OD-499 (57) F11: its release owes the reconcile lane a pass when the
   /// lane's manual settlement found it held.
   mutable KernelOwingMutex submission_mutex_;
-  mutable KernelMutex<std::mutex> operation_recovery_mutex_;
   mutable KernelStateMutex state_mutex_;
   /// Raised (state_mutex_) at every change of an operation's state, residence
   /// or pending control; the stream's `operations.change`.

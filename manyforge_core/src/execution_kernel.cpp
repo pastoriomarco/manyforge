@@ -8792,6 +8792,107 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action(
   return apply_recovery_action_impl(request);
 }
 
+void ExecutionKernel::emit_recovery_rejected(const RequestKey& request_key,
+                                             const std::string& principal_id,
+                                             const KernelRecoveryAssessmentDTO& assessment,
+                                             const ErrorDTO& error) {
+  KernelEvent event;
+  event.type = KernelEventType::kRecoveryActionRejected;
+  event.execution_id = assessment.execution_id;
+  event.timestamp_ns = clock_.now();
+  event.error = error;
+  event.details = {{"request_key", RequestKeyText(request_key)}, {"principal_id", principal_id}};
+  emit_event(std::move(event));
+}
+
+void ExecutionKernel::emit_recovery_accepted(const RequestKey& request_key, const char* action,
+                                             const std::string& principal_id,
+                                             const KernelRecoveryAssessmentDTO& assessment,
+                                             const ExecutionState from_state) {
+  KernelEvent event;
+  event.type = KernelEventType::kRecoveryActionAccepted;
+  event.execution_id = assessment.execution_id;
+  event.timestamp_ns = clock_.now();
+  event.from_state = from_state;
+  event.to_state = ExecutionState::kIdle;
+  event.details = {
+      {"request_key", RequestKeyText(request_key)},
+      {"action", action},
+      {"principal_id", principal_id},
+      {"assessment_revision", std::to_string(assessment.assessment_revision)},
+      {"stop_event_id", std::to_string(assessment.stop_event_id)},
+      {"backend_reset_performed", "false"},
+      {"reason_code", std::string(event_codes::kRecoveryActionAccepted.token)},
+  };
+  emit_event(std::move(event));
+}
+
+void ExecutionKernel::retire_execution_locked(const RecoveryAuthorityCapture& capture,
+                                              const char* reason) {
+  // Motion-free local retirement ONLY: no backend reset or motion command.
+  sm_.retire();
+  addressed_motion_stop_recovery_evidence_.reset();
+  addressed_participant_stop_settlement_.reset();
+  addressed_stop_containment_.reset();
+  addressed_stop_fence_execution_id_.store(0U, std::memory_order_release);
+  sm_.set_execution_id(0);
+  active_correlation_.clear_move_id();
+  auto snapshot = sm_.latest_snapshot();
+  snapshot.timestamp_ns = clock_.now();
+  snapshot.execution_id = 0;
+  snapshot.move_id.clear();
+  snapshot.state = ExecutionState::kIdle;
+  snapshot.progress = 0.0;
+  snapshot.error.reset();
+  publish_execution_snapshot(std::move(snapshot));
+  emit_event({KernelEventType::kStateTransition,
+              capture.execution_id,
+              clock_.now(),
+              capture.execution_state,
+              ExecutionState::kIdle,
+              std::nullopt,
+              {{"reason", reason}}});
+  active_correlation_.clear_program_run_and_action_span();
+}
+
+KernelCloseResultDTO ExecutionKernel::close_execution(const KernelCloseRequestDTO& request) {
+  if (scheduler_detach_started_.load(std::memory_order_seq_cst))
+    return {request.request_key, false, get_recovery_assessment(),
+            MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready)};
+  EventDeferralScope event_scope(*this);
+  const LifecyclePreemption preemption(*this);
+  std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
+  auto capture = capture_recovery_authority_locked();
+  auto assessment = publish_recovery_assessment_locked(capture, "close_operation_admission");
+  const auto reject = [&](const std::string_view reason) {
+    lifecycle_lock.unlock();
+    auto error = close_rejection_error(request, assessment, reason);
+    emit_recovery_rejected(request.request_key, request.principal_id, assessment, error);
+    return KernelCloseResultDTO{request.request_key, false, assessment, std::move(error)};
+  };
+  if (const auto decision = evaluate_close_admission(request, assessment); !decision.admitted)
+    return reject(decision.rejection_reason);
+  if (!retire_execute_worker(lifecycle_lock, /*containment_already_certified=*/true))
+    return reject(reason_codes::kTerminalPublicationInProgress);
+  // The join released the lifecycle lock: decide again if the facts changed.
+  // The revision alone can be newer, when a refresh published the join itself.
+  const auto admitted = std::move(assessment);
+  capture = capture_recovery_authority_locked();
+  assessment = publish_recovery_assessment_locked(capture, "close_operation_recheck");
+  if (recovery_assessment_semantically_differs(admitted, assessment)) {
+    if (const auto decision = evaluate_close_admission(request, assessment); !decision.admitted)
+      return reject(decision.rejection_reason);
+  }
+  if (!retire_prepared_motion_membership().ok()) return reject("operation_close_cleanup_failed");
+  retire_execution_locked(capture, "operation_closed");
+  auto resulting =
+      refresh_recovery_assessment_locked(event_codes::kRecoveryActionAccepted.token.data());
+  lifecycle_lock.unlock();
+  emit_recovery_accepted(request.request_key, "close_operation", request.principal_id, assessment,
+                         capture.execution_state);
+  return KernelCloseResultDTO{request.request_key, true, std::move(resulting), std::nullopt};
+}
+
 KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action_impl(
     KernelRecoveryActionRequestDTO request) {
   EventDeferralScope event_scope(*this);
@@ -8809,14 +8910,7 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action_impl(
       lifecycle_lock.unlock();
     }
     auto error = recovery_action_rejection_error(request, rejected_assessment, reason);
-    KernelEvent event;
-    event.type = KernelEventType::kRecoveryActionRejected;
-    event.execution_id = rejected_assessment.execution_id;
-    event.timestamp_ns = clock_.now();
-    event.error = error;
-    event.details = {{"request_key", RequestKeyText(request.request_key)},
-                     {"principal_id", request.principal_id}};
-    emit_event(std::move(event));
+    emit_recovery_rejected(request.request_key, request.principal_id, rejected_assessment, error);
     return KernelRecoveryActionResultDTO{request.request_key, request.action, false,
                                          rejected_assessment, std::move(error)};
   };
@@ -8836,48 +8930,10 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action_impl(
       // The participant keeps no local fault latch any more; this action is
       // never offered by its assessment.
       return reject(reason_codes::kRecoveryActionNotAllowed);
-    case RecoveryAction::kCloseOperation:
-    case RecoveryAction::kReplanFromStoppedState: {
-      if (request.action == RecoveryAction::kCloseOperation) {
-        if (!retire_execute_worker(lifecycle_lock, /*containment_already_certified=*/true))
-          return reject(reason_codes::kTerminalPublicationInProgress);
-        capture = capture_recovery_authority_locked();
-        assessment = publish_recovery_assessment_locked(capture, "close_operation_recheck");
-        const auto close_decision = evaluate_recovery_admission(request, capture, assessment);
-        if (!close_decision.admitted) return reject(close_decision.rejection_reason);
-        const auto retired = retire_prepared_motion_membership();
-        if (!retired.ok()) return reject("operation_close_cleanup_failed");
-      }
-      // Motion-free local retirement ONLY: the participant returns to Idle;
-      // no backend reset or motion command is issued on any accepted action.
-      sm_.retire();
-      addressed_motion_stop_recovery_evidence_.reset();
-      addressed_participant_stop_settlement_.reset();
-      addressed_stop_containment_.reset();
-      addressed_stop_fence_execution_id_.store(0U, std::memory_order_release);
-      const auto prev_execution_id = capture.execution_id;
-      sm_.set_execution_id(0);
-      active_correlation_.clear_move_id();
-      auto snapshot = sm_.latest_snapshot();
-      snapshot.timestamp_ns = clock_.now();
-      snapshot.execution_id = 0;
-      snapshot.move_id.clear();
-      snapshot.state = ExecutionState::kIdle;
-      snapshot.progress = 0.0;
-      snapshot.error.reset();
-      publish_execution_snapshot(std::move(snapshot));
-      emit_event({KernelEventType::kStateTransition,
-                  prev_execution_id,
-                  clock_.now(),
-                  capture.execution_state,
-                  ExecutionState::kIdle,
-                  std::nullopt,
-                  {{"reason", request.action == RecoveryAction::kCloseOperation
-                                  ? "operation_closed" : "stopped_replan_acknowledged"}}});
+    case RecoveryAction::kReplanFromStoppedState:
+      retire_execution_locked(capture, "stopped_replan_acknowledged");
       accepted_from_state = capture.execution_state;
-      active_correlation_.clear_program_run_and_action_span();
       break;
-    }
     case RecoveryAction::kAcknowledgeAndContinue: {
       auto result = apply_acknowledge_and_continue_locked(request.principal_id, request.reason);
       if (!result.ok()) {
@@ -8903,22 +8959,9 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action_impl(
   }
   auto final_assessment = refresh_recovery_assessment_locked(event_codes::kRecoveryActionAccepted.token.data());
   lifecycle_lock.unlock();
-  KernelEvent accepted_event;
-  accepted_event.type = KernelEventType::kRecoveryActionAccepted;
-  accepted_event.execution_id = assessment.execution_id;
-  accepted_event.timestamp_ns = clock_.now();
-  accepted_event.from_state = accepted_from_state.value_or(assessment.execution_state);
-  accepted_event.to_state = ExecutionState::kIdle;
-  accepted_event.details = {
-      {"request_key", RequestKeyText(request.request_key)},
-      {"action", recovery_action_name(request.action)},
-      {"principal_id", request.principal_id},
-      {"assessment_revision", std::to_string(assessment.assessment_revision)},
-      {"stop_event_id", std::to_string(assessment.stop_event_id)},
-      {"backend_reset_performed", "false"},
-      {"reason_code", std::string(event_codes::kRecoveryActionAccepted.token)},
-  };
-  emit_event(std::move(accepted_event));
+  emit_recovery_accepted(request.request_key, recovery_action_name(request.action),
+                         request.principal_id, assessment,
+                         accepted_from_state.value_or(assessment.execution_state));
   return KernelRecoveryActionResultDTO{request.request_key, request.action, true, final_assessment,
                                        std::nullopt};
 }

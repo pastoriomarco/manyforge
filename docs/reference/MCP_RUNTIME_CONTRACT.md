@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py mcp
-  Last regenerated: 2026-12-23 14:46:38 UTC
+  Last regenerated: 2026-12-25 09:57:08 UTC
   Generator source: scripts/regen-public-contracts.py:gen_mcp_api
 -->
 
@@ -70041,7 +70041,6 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     "retry_after_scene_repair",
     "replan_from_stopped_state",
     "reset_cycle",
-    "close_operation",
     "unknown"
   ],
   "type": "string"
@@ -70078,7 +70077,7 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
       "items": {
         "$ref": "#/definitions/manyforge_link_RecoveryAction"
       },
-      "maxItems": 7,
+      "maxItems": 6,
       "type": "array"
     },
     "assessed_at_ns": {

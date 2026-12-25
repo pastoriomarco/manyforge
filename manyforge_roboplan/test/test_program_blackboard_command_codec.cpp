@@ -1286,9 +1286,41 @@ TEST(OperationRecoveryCommandCodecTest,
   EXPECT_THROW(decode(Replace(request, "expected_stop_certificate_id",
                               Value("certificate.codec"))),
                std::exception);
-  EXPECT_THROW(
-      decode(Replace(request, "action", Value("report_final_motion_failure"))),
-      std::exception);
+  for (const char *no_action : {"report_final_motion_failure", "close_operation"})
+    EXPECT_THROW(decode(Replace(request, "action", Value(no_action))), std::exception);
+}
+
+TEST(OperationRecoveryCommandCodecTest, ACloseNamesAnAssessmentOnlyWhenItIsSent) {
+  const Value close(Value::Object{
+      {"api_version", Value(std::string(kCommandApiVersion))},
+      {"command", Value("close_operation")},
+      {"operation_id", Value(1001.0)},
+      {"expected_operation_revision", Value(5.0)},
+      {"request_key", Value(core::RequestKeyText(core::TestRequestKey("close.codec.request")))},
+      {"principal_id", Value("program_runner")},
+      {"expected_control_command_epoch", Value(3.0)},
+      {"expected_execution_id", Value(42.0)},
+      {"reason", Value("codec validation only")}});
+  const auto decode = [](const Value &value) {
+    return DecodeCommandJson(content_identity::canonical_json(value));
+  };
+  const auto ordinary = decode(close);
+  EXPECT_EQ(ordinary.kind, CommandKind::kCloseOperation);
+  EXPECT_EQ(ordinary.operation_id, core::OperationNumber(1001U));
+  EXPECT_EQ(ordinary.expected_operation_revision, core::OperationRevision(5U));
+  ASSERT_TRUE(ordinary.operation_close);
+  EXPECT_EQ(ordinary.operation_close->request_key, core::TestRequestKey("close.codec.request"));
+  EXPECT_EQ(ordinary.operation_close->principal_id, "program_runner");
+  EXPECT_FALSE(ordinary.operation_close->expected_assessment_revision);
+  EXPECT_EQ(ordinary.operation_close->expected_control_command_epoch, 3U);
+  EXPECT_EQ(ordinary.operation_close->expected_execution_id, 42U);
+  EXPECT_EQ(ordinary.operation_close->reason, "codec validation only");
+  const auto exact = decode(Replace(close, "expected_assessment_revision", Value(7.0)));
+  ASSERT_TRUE(exact.operation_close);
+  EXPECT_EQ(exact.operation_close->expected_assessment_revision, 7U);
+  // Absence is never written as 0, and a close is no recovery action.
+  EXPECT_THROW(decode(Replace(close, "expected_assessment_revision", Value(0.0))), std::exception);
+  EXPECT_THROW(decode(Replace(close, "action", Value("reset_cycle"))), std::exception);
 }
 
 TEST(OperationRecoveryCommandCodecTest,

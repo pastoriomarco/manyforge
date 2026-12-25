@@ -1718,7 +1718,7 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
     }
     if (payload_kind == OperationParticipantPayloadKind::kCapabilityCommand) {
       terminal_fact.reset();
-      const auto current = engine->get_gripper_status(command_target);
+      const auto current = engine->AdvanceGripperCommand(command_target);
       if (current.gripper_id != command_target ||
           (current.state != GripperCommandState::kIdle &&
            (current.command_id != subordinate_id || current.generation != expected_generation)))

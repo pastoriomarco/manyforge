@@ -187,7 +187,7 @@ TEST(NodeAttemptHistoryReference, AnAutomaticRetryStaysOneAttemptWithOneRow) {
                      {"terminal_error", Obj({{"code", Text("planning_failed")},
                                              {"details", Obj({})}})}});
   // The close before the retry, the node's own request; accepted.
-  const auto closes = rig.Sent("apply_operation_recovery");
+  const auto closes = rig.Sent("close_operation");
   ASSERT_EQ(closes.size(), 1U);
   Answer(rig, closes[0]->request_id, {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
   EXPECT_TRUE(AttemptsOf(rig, "arm_move").empty());  // the attempt goes on

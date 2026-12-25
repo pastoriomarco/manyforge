@@ -68,8 +68,8 @@ class GripperParticipantEngine final : public IResolvedParticipantExecutionEngin
   GripperOutputMode gripper_output_mode(const std::string& target) const override;
   GripperCommandResultDTO command_gripper(const GripperCommandRequestDTO& request) override;
   Result<void> validate_gripper_command(const GripperCommandRequestDTO& request) const override;
-  /// Takes the same step for that target's command.
   GripperCommandStatusDTO get_gripper_status(const std::string& gripper_id) const override;
+  GripperCommandStatusDTO AdvanceGripperCommand(const std::string& gripper_id) override;
   bool rebuilt_gripper_unknown_pending(const std::string& gripper_id, std::uint64_t command_id,
                                         std::uint64_t generation) const override;
   Result<void> reset_gripper(const std::string& gripper_id, std::uint64_t command_id,
@@ -90,8 +90,12 @@ class GripperParticipantEngine final : public IResolvedParticipantExecutionEngin
       const AddressedParticipantStopSettlementRequestDTO& request) override;
   /// The stored assessment: no backend call and no effect.
   KernelRecoveryAssessmentDTO get_recovery_assessment() const override;
+  /// Consumes a settled Stop, the only end this participant recovers from.
   KernelRecoveryActionResultDTO apply_recovery_action(
       const KernelRecoveryActionRequestDTO& request) override;
+  /// Consumes a settled Stop or the command's own proven end. Nothing is
+  /// sent, and a held part, a fault or a closed admission stays as it is.
+  KernelCloseResultDTO close_execution(const KernelCloseRequestDTO& request) override;
   SubscriptionHandle subscribe_events(EventCallback callback) override;
   void unsubscribe_events(SubscriptionHandle handle) override;
 
@@ -138,6 +142,15 @@ class GripperParticipantEngine final : public IResolvedParticipantExecutionEngin
                                         std::uint64_t generation);
   void emit_event(KernelEvent event) const;
   struct PreparedCapabilityCommandSession;
+  /// A recovery action or close as decided on its session.
+  struct RecoveryStep;
+  /// Its Stop settlement ends, once admission is open again; refused with the
+  /// backend's own reason until then. The caller holds the session's mutex.
+  void ConsumeStopSettlement(PreparedCapabilityCommandSession& session, RecoveryStep& step);
+  /// Stores what the step left and emits its events. No lock held.
+  void FinishRecoveryStep(const std::shared_ptr<PreparedCapabilityCommandSession>& session,
+                          const RecoveryStep& step, const RequestKey& request_key,
+                          const char* action, const std::string& principal_id) const;
   std::shared_ptr<const void> recovery_identity_ = std::make_shared<const int>(0);
   /// Returns whether an owner recovery is still pending.
   bool AdvanceOwnerRecoveries() const;

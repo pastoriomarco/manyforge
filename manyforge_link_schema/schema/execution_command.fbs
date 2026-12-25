@@ -703,6 +703,21 @@ table ApplyOperationRecoveryCommand {
   expected_operation_revision:ulong;
   request:OperationRecoveryRequest (required);
 }
+/// Retires the ownership of an ended operation: no motion, no Reset, no fault
+/// clearance.
+table CloseOperationCommand {
+  operation_id:ulong;
+  expected_operation_revision:ulong;
+  request_key:string (required);
+  principal_id:string (required);
+  /// The assessment revision the sender decided on, compared exactly when
+  /// present. Required while the operation is `intervention_required`, and
+  /// always sent before an automatic retry.
+  expected_assessment_revision:ulong = null (omittable);
+  expected_control_command_epoch:ulong;
+  expected_execution_id:ulong;
+  reason:string (required);
+}
 /// ECH:1931 (root exact 3). Producer PYX:1249.
 table GetRuntimeScaleControlCommand {
   selector:RuntimeScaleControlSelector (required);
@@ -923,7 +938,8 @@ union Command {
   cell_admission_release:CellAdmissionReleaseCommand,
   cell_admission_recovery_receipt:CellAdmissionRecoveryReceiptCommand,
   cell_admission_publish_operator_alarm_attention:CellAdmissionPublishOperatorAlarmAttentionCommand,
-  mark_signal_recording:MarkSignalRecordingCommand
+  mark_signal_recording:MarkSignalRecordingCommand,
+  close_operation:CloseOperationCommand
 }
 
 /// The execution command socket request (execution-command.sock,
@@ -935,7 +951,7 @@ union Command {
 /// (manyforge_headless/include/manyforge_headless/gateway_core.hpp:122).
 /// path "hot": the urgent-control links carry stop, halt and cell_stop in it
 /// (urgent_control.fbs, OD-541).
-table ExecutionCommand (schema_version: "2", json_api_version: "manyforge.execution_command.v6",
+table ExecutionCommand (schema_version: "3", json_api_version: "manyforge.execution_command.v6",
                         request_bytes: "1048576", path: "hot") {
   /// OD-470 (j): the link's schema version (one request per packet, no Hello,
   /// as P3 and M3); a request of another version is answered

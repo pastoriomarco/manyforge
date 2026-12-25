@@ -78,7 +78,7 @@ using Object = CanonicalValue::Object;
 [[nodiscard]] CanonicalValue RecoveryAssessmentOf(const bool eligible, const std::string &status,
                                                   const bool eligible_close, const std::string &execution_state,
                                                   const std::string &effect) {
-  return Obj({{"allowed_actions", Arr({Text("close_operation")})}, {"assessed_at_ns", Int(0)},
+  return Obj({{"allowed_actions", Arr({Text("reset_cycle")})}, {"assessed_at_ns", Int(0)},
               {"assessment_revision", Int(1)}, {"backend_stop_confirmed", Flag(false)},
               {"containing_stage_id", Text("")}, {"control_command_epoch", Int(1)},
               {"eligible_close", Flag(eligible_close)}, {"evidence_refs", Arr({})}, {"execution_id", Int(9)},
@@ -145,7 +145,7 @@ using Object = CanonicalValue::Object;
   return static_cast<std::size_t>(std::count_if(rig.after.requests.begin(), rig.after.requests.end(),
                                                 [](const SentRequest &r) {
                                                   return r.command == "acknowledge_completed" ||
-                                                         r.command == "apply_operation_recovery";
+                                                         r.command == "close_operation";
                                                 }));
 }
 

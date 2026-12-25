@@ -214,8 +214,7 @@ core::KernelRecoveryAssessmentDTO Assessment() {
   assessment.observed_state_source_id = "mock.fixture";
   assessment.observed_state_valid_until_ns = 500;
   assessment.eligible_close = true;
-  assessment.allowed_actions = {core::RecoveryAction::kCloseOperation,
-                                core::RecoveryAction::kReplanFromStoppedState};
+  assessment.allowed_actions = {core::RecoveryAction::kReplanFromStoppedState};
   assessment.evidence_refs = {"stop.fixture"};
   return assessment;
 }
@@ -981,8 +980,8 @@ void EmitCommands() {
   // ApplyOperationRecoveryReply of WriteRecoveryActionResult).
   const auto recovery = [](const bool accepted) {
     return [=](link::Command, Fbb &b) {
-      core::KernelRecoveryActionResultDTO action{Stop().request_key, core::RecoveryAction::kCloseOperation, accepted,
-                                                 Assessment(), {}};
+      core::KernelRecoveryActionResultDTO action{Stop().request_key, core::RecoveryAction::kReplanFromStoppedState,
+                                                 accepted, Assessment(), {}};
       if (!accepted) action.error = core::MakeError("recovery_rejected");
       return Ok(link::Reply::apply_operation_recovery,
                 link::CreateApplyOperationRecoveryReply(b, tv::WriteRecoveryActionResult(b, action)));
@@ -992,6 +991,19 @@ void EmitCommands() {
              kRobot, recovery(true));
   EmitAnswer("apply_operation_recovery_refused", "WriteRecoveryActionResult", Row::target_apply_operation_recovery,
              kRobot, recovery(false));
+
+  // close_operation (execution_host_surface.cpp: CloseOperationReply of
+  // WriteCloseOperationResult).
+  const auto close = [](const bool accepted) {
+    return [=](link::Command, Fbb &b) {
+      core::KernelCloseResultDTO result{Stop().request_key, accepted, Assessment(), {}};
+      if (!accepted) result.error = core::MakeError("recovery_rejected");
+      return Ok(link::Reply::close_operation,
+                link::CreateCloseOperationReply(b, tv::WriteCloseOperationResult(b, result)));
+    };
+  };
+  EmitAnswer("close_operation_accepted", "WriteCloseOperationResult", Row::target_close_operation, kRobot, close(true));
+  EmitAnswer("close_operation_refused", "WriteCloseOperationResult", Row::target_close_operation, kRobot, close(false));
 
   // Cell admission (surface_engine.cpp EngineHostPort::Run:
   // detail::CellAdmissionReply of the Kernel's answer).

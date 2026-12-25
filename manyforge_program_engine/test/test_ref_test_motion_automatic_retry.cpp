@@ -188,7 +188,7 @@ using EngineRun = ::manyforge::program_engine::Run;
   return static_cast<std::size_t>(std::count_if(rig.after.requests.begin(), rig.after.requests.end(),
                                                 [](const SentRequest &r) {
                                                   return r.command == "acknowledge_completed" ||
-                                                         r.command == "apply_operation_recovery";
+                                                         r.command == "close_operation";
                                                 }));
 }
 
@@ -200,7 +200,7 @@ using EngineRun = ::manyforge::program_engine::Run;
 /// The close before a retry (`close_operation`, the node's own request),
 /// answered; then the retry waits its delay (v2_owner.py `_after_close`).
 LeafStep AnswerClose(LeafAction &action, FakeContext &context, const bool accepted = true) {
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(context.Last().command, "close_operation");
   return JudgeAct(action, context, CompleteResultOf(context, LastSent(context), {{"result", Obj({{"accepted", Flag(accepted)}})}}));
 }
 
@@ -381,7 +381,7 @@ void ExpectHeldWithTheOperationLive(OwnerRig &rig) {
   EXPECT_EQ(rig.owner->state(), RunState::kInterventionRequired);
   EXPECT_EQ(rig.Submits("tool_move"), 1U);
   EXPECT_EQ(rig.SentCount("acknowledge_completed"), 0U);
-  EXPECT_EQ(rig.SentCount("apply_operation_recovery"), 0U);  // the close waits for Continue
+  EXPECT_EQ(rig.SentCount("close_operation"), 0U);  // the close waits for Continue
 }
 
 // ===========================================================================
@@ -391,6 +391,7 @@ void ExpectHeldWithTheOperationLive(OwnerRig &rig) {
 [[nodiscard]] Object CollisionAssessment(bool close = true) {
   auto row = WithRecovery(Assessment(true, "retry_ready", close, "Stopped"),
                           "recovery_class", Text("runtime_collision"));
+  row = WithRecovery(std::move(row), "assessment_revision", Int(6));
   return WithRecovery(std::move(row), "retry_eligibility",
                       Obj({{"eligible", Flag(true)}, {"cause", Text("collision_stop_nominal")},
                            {"effect", Text("effect_observed")}}));
@@ -414,6 +415,8 @@ TEST(MotionAutomaticRetryReference, NominalCollisionClosesThenReplansForEitherAs
     } else {
       ASSERT_TRUE(move.Fail(CollisionAssessment(), CollisionResult()).running());
     }
+    // The retry was decided on this assessment, so its close names it.
+    EXPECT_EQ(Member(move.context.Last().members, "expected_assessment_revision"), Int(6));
     const auto waiting = AnswerClose(*move.action, move.context);
     ASSERT_TRUE(waiting.running());
     ASSERT_TRUE(waiting.wait()->deadline().has_value());
@@ -677,7 +680,7 @@ TEST(MotionAutomaticRetryReference, AnAbandonedActiveMoveIsCancelledThenClosedBe
       JudgeAct(*move.action, move.context, CompleteResultOf(move.context, submit, {{"outcome", Text("interrupted")}})).running());
   ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(submit, Assessment(true, "retry_ready", true, "Stopped")))
                   .running());
-  ASSERT_EQ(move.context.Last().command, "apply_operation_recovery");
+  ASSERT_EQ(move.context.Last().command, "close_operation");
   EXPECT_TRUE(
       JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), {{"result", Obj({{"accepted", Flag(true)}})}}))
           .interrupted());
@@ -978,7 +981,7 @@ TEST(MotionAutomaticRetryReference, AFailureArrivingBeforeItsAssessmentSettlesWa
   EXPECT_EQ(Acknowledged(move.rig), 0U);
   ASSERT_TRUE(move.Fail(Assessment()).running());  // settled and eligible: closed, then the wait
   ASSERT_EQ(move.context.sent.size(), 2U);
-  EXPECT_EQ(move.context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(move.context.Last().command, "close_operation");
 }
 
 // CHANGED-BY D17 test_motion_automatic_retry.py::test_a_read_failure_before_any_decision_reports_the_operation_reason
@@ -1042,7 +1045,7 @@ TEST(MotionAutomaticRetryReference, AnAbandonedMoveWhoseAssessmentStaysUndecided
   ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(submit, Assessment(true, "retry_ready", true, "Stopped")))
                   .running());
   ASSERT_TRUE(JudgeAct(*move.action, move.context, CompleteResultOf(move.context, submit, {{"outcome", Text("interrupted")}})).running());
-  ASSERT_EQ(move.context.Last().command, "apply_operation_recovery");
+  ASSERT_EQ(move.context.Last().command, "close_operation");
   EXPECT_TRUE(
       JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), {{"result", Obj({{"accepted", Flag(true)}})}}))
           .interrupted());

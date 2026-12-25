@@ -65,7 +65,7 @@ using Object = CanonicalValue::Object;
 [[nodiscard]] CanonicalValue RecoveryAssessmentOf(const bool eligible, const std::string &status,
                                                   const bool eligible_close, const std::string &execution_state,
                                                   const std::string &effect) {
-  return Obj({{"allowed_actions", Arr({Text("close_operation")})}, {"assessed_at_ns", Int(0)},
+  return Obj({{"allowed_actions", Arr({Text("reset_cycle")})}, {"assessed_at_ns", Int(0)},
               {"assessment_revision", Int(1)}, {"backend_stop_confirmed", Flag(false)},
               {"containing_stage_id", Text("")}, {"control_command_epoch", Int(1)},
               {"eligible_close", Flag(eligible_close)}, {"evidence_refs", Arr({})}, {"execution_id", Int(9)},
@@ -97,9 +97,9 @@ using Object = CanonicalValue::Object;
           {"resident", Flag(true)}};
 }
 
-/// The close's answer (ApplyOperationRecoveryReply): accepted or not.
+/// The close's answer (CloseOperationReply): accepted or not.
 [[nodiscard]] Object CloseAnswer(const bool accepted) {
-  return {{"result", Obj({{"accepted", Flag(accepted)}, {"action", Text("close_operation")},
+  return {{"result", Obj({{"accepted", Flag(accepted)},
                           {"error", CanonicalValue(nullptr)}, {"request_key", Text("c0" + std::string(30U, '0'))},
                           {"resulting_assessment",
                            RecoveryAssessmentOf(true, "retry_ready", true, "Failed", "known_no_effect")}})}};
@@ -165,7 +165,7 @@ TEST(Ref8H12MotionAutomaticRetry, ExhaustedBudgetClosesEveryFailedAttemptAndRetu
     const RequestRef submitted = context.LastRef();
     ASSERT_TRUE(JudgeAct(*action, context, AssessmentFor(submitted, EligibleAssessment())).running());
     ASSERT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, submitted, Failed())).running());
-    ASSERT_EQ(context.Last().command, "apply_operation_recovery");
+    ASSERT_EQ(context.Last().command, "close_operation");
     ASSERT_TRUE(JudgeAct(*action, context, CloseAccepted(context, context.LastRef())).running());
     ASSERT_TRUE(JudgeAct(*action, context, DeadlineReached{context.now}).running());
     ASSERT_EQ(context.Last().command, "check_program_node_motion_attention");
@@ -179,8 +179,8 @@ TEST(Ref8H12MotionAutomaticRetry, ExhaustedBudgetClosesEveryFailedAttemptAndRetu
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "planning_failed");
   EXPECT_EQ(SentCount(context, "submit"), 3U);  // one first attempt and two retries
-  EXPECT_EQ(SentCount(context, "apply_operation_recovery"), 2U);  // the retries' closes, awaited
-  EXPECT_EQ(AfterCount(rig, "apply_operation_recovery"), 1U);  // the last failure's close, after its result
+  EXPECT_EQ(SentCount(context, "close_operation"), 2U);  // the retries' closes, awaited
+  EXPECT_EQ(AfterCount(rig, "close_operation"), 1U);  // the last failure's close, after its result
   EXPECT_EQ(OutcomeOf(*rig.store), "failed");
 }
 
@@ -195,7 +195,7 @@ TEST(Ref8H12MotionAutomaticRetry, AnAttentionBlockAfterTheCloseFailsWithoutAFres
   const RequestRef first = context.LastRef();
   ASSERT_TRUE(JudgeAct(*action, context, AssessmentFor(first, EligibleAssessment())).running());
   ASSERT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, first, Failed())).running());
-  ASSERT_EQ(context.Last().command, "apply_operation_recovery");
+  ASSERT_EQ(context.Last().command, "close_operation");
   ASSERT_TRUE(JudgeAct(*action, context, CloseAccepted(context, context.LastRef())).running());
   context.now = kSecond;
   ASSERT_TRUE(JudgeAct(*action, context, DeadlineReached{kSecond}).running());

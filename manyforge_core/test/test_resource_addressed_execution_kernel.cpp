@@ -3202,8 +3202,12 @@ TEST(ResourceAddressedExecutionKernelTest,
 
   const auto accepted = kernel.execute(motion_operation("request.recovery.reject"));
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
+                         MakeError("execution_aborted"));
   const auto operation = kernel.get_operation_state(accepted.value().operation_id);
   ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  ASSERT_EQ(operation.value().state, OperationStateKind::kInterventionRequired);
   const auto published = published_recovery(kernel, accepted.value().operation_id);
   ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
   const KernelRecoveryActionRequestDTO request{TestRequestKey("request.recovery.rejected"),
@@ -3341,8 +3345,12 @@ TEST(ResourceAddressedExecutionKernelTest,
   auto& kernel = *kernel_heap_test_owner;
   const auto accepted = kernel.execute(motion_operation("request.recovery.action-throw"));
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
+                         MakeError("execution_aborted"));
   const auto operation = kernel.get_operation_state(accepted.value().operation_id);
   ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  ASSERT_EQ(operation.value().state, OperationStateKind::kInterventionRequired);
   const auto published = published_recovery(kernel, accepted.value().operation_id);
   ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
   const KernelRecoveryActionRequestDTO request{TestRequestKey("request.recovery.action-throw.command"),
@@ -3386,8 +3394,12 @@ TEST(ResourceAddressedExecutionKernelTest,
 
   const auto accepted = kernel.execute(motion_operation("request.recovery.stop-race"));
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
+                         MakeError("execution_aborted"));
   const auto operation = kernel.get_operation_state(accepted.value().operation_id);
   ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  ASSERT_EQ(operation.value().state, OperationStateKind::kInterventionRequired);
   const auto published = published_recovery(kernel, accepted.value().operation_id);
   ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
   const KernelRecoveryActionRequestDTO request{TestRequestKey("request.recovery.raced"),
@@ -8570,43 +8582,39 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_FALSE(recovery.value().assessment.retry_admissible);
   EXPECT_FALSE(recovery.value().assessment.retry_eligibility.eligible);
   EXPECT_TRUE(recovery.value().assessment.eligible_close);
-  EXPECT_TRUE(std::find(recovery.value().assessment.allowed_actions.begin(),
-                        recovery.value().assessment.allowed_actions.end(),
-                        RecoveryAction::kCloseOperation) !=
-              recovery.value().assessment.allowed_actions.end());
   EXPECT_EQ(engine.execute_calls, 1);
 
   const auto& assessment = recovery.value().assessment;
-  const KernelRecoveryActionRequestDTO close_request{
-      TestRequestKey("request.stop.failed-ack.close"),
-      RecoveryAction::kCloseOperation,
-      "program_runner",
-      assessment.assessment_revision,
-      assessment.control_command_epoch,
-      assessment.execution_id,
-      "retire contained failed operation",
-      false};
-  engine.next_recovery_result = KernelRecoveryActionResultDTO{
-      close_request.request_key, close_request.action, true, assessment, std::nullopt};
+  auto close_request =
+      close_request_for(assessment, TestRequestKey("request.stop.failed-ack.close"),
+                        "program_runner", "retire contained failed operation");
+  engine.accept_close = true;
+  // An operation held for intervention is closed on the exact evidence only.
+  ASSERT_FALSE(close_request.expected_assessment_revision);
+  const auto unnamed = kernel.close_operation(accepted.value().operation_id,
+                                              recovery.value().operation_revision, close_request);
+  ASSERT_FALSE(unnamed.ok());
+  EXPECT_TRUE(HasReason(unnamed.error(), ErrorReason::operation_recovery_invalid))
+      << ErrorJson(unnamed.error());
+  EXPECT_EQ(engine.close_calls, 0);
+  close_request.expected_assessment_revision = assessment.assessment_revision;
   // The operations table lists the contained fault until it is closed.
   const auto faulted_table = kernel.get_operation_table();
   ASSERT_EQ(faulted_table.faulted.size(), 1U);
   EXPECT_EQ(faulted_table.faulted.front().state, OperationStateKind::kInterventionRequired);
   const auto signalled = execution_event_change_signal().Generation();
-  const auto closed = kernel.apply_operation_recovery_action(
-      accepted.value().operation_id, recovery.value().operation_revision, close_request);
+  const auto closed = kernel.close_operation(accepted.value().operation_id,
+                                             recovery.value().operation_revision, close_request);
   ASSERT_TRUE(closed.ok()) << ErrorJson(closed.error());
   ASSERT_TRUE(closed.value().accepted);
-  EXPECT_EQ(closed.value().action, RecoveryAction::kCloseOperation);
-  EXPECT_EQ(engine.recovery_action_calls, 1);
+  EXPECT_EQ(engine.close_calls, 1);
   // Recovery writes no row: the retirement reaches the stream from memory
   // (follow-up A: the alarm clears when the operation leaves the table).
   const auto closed_table = kernel.get_operation_table();
   EXPECT_TRUE(closed_table.faulted.empty());
   EXPECT_GT(closed_table.change, faulted_table.change);
   EXPECT_GT(execution_event_change_signal().Generation(), signalled);
-  ASSERT_TRUE(engine.last_recovery_request);
-  EXPECT_EQ(engine.last_recovery_request->action, RecoveryAction::kCloseOperation);
+  EXPECT_EQ(engine.recovery_action_calls, 0);
   EXPECT_EQ(engine.certified_reset_calls, 0);
 
   const auto history = kernel.get_operation_projection(accepted.value().operation_id);
@@ -10450,11 +10458,11 @@ TEST(ResourceAddressedExecutionKernelTest, RebuiltUnknownGripperJournalsBeforeRe
     backend.status_read_hook = {};
     EXPECT_EQ(local.reason_code, measured ? kOwnerRebuildObservedAtRest : kOwnerRebuildNoFeedback);
     const auto& assessment = projection.value().assessment;
-    KernelRecoveryActionRequestDTO request{TestRequestKey("rebuild.gripper.close"), RecoveryAction::kCloseOperation,
-        "program_runner", assessment.assessment_revision, assessment.control_command_epoch,
-        assessment.execution_id, "normal reset", false};
-    const auto closed = kernel.apply_operation_recovery_action(
-        accepted.value().operation_id, projection.value().operation_revision, request);
+    const auto request =
+        close_request_for(assessment, TestRequestKey("rebuild.gripper.close"), "program_runner",
+                          "normal reset", /*exact=*/true);
+    const auto closed = kernel.close_operation(accepted.value().operation_id,
+                                               projection.value().operation_revision, request);
     ASSERT_TRUE(closed.ok()) << ErrorJson(closed.error());
     ASSERT_TRUE(closed.value().accepted);
     const auto history = kernel.get_operation_projection(accepted.value().operation_id);
@@ -10504,6 +10512,68 @@ TEST(ResourceAddressedExecutionKernelTest, GripperCompletionIsPublishedByTheEngi
             running.value().assessment.assessment_revision);
 }
 
+// The command is sent once dispatch begins: its assessment says so while the
+// backend's call still runs.
+TEST(ResourceAddressedExecutionKernelTest, AGripperCommandIsAssessedExecutingDuringItsBackendCall) {
+  FinalPneumaticTestBackend backend;
+  FakeClock clock;
+  ManualScheduler scheduler;
+  GripperParticipantEngine gripper(backend, clock);
+  const ProgramCommandSchemaRefDTO schema{
+      CommandSchemaId(std::string(kGripperPositionCommandSchemaId)),
+      CommandSchemaRevision(std::string(kGripperPositionCommandSchemaRevision))};
+  auto row = LogicalGripperRegistration(make_binding("gripper.target", "tool.gripper.command",
+                                                     CoordinateKind::kLinear, schema), gripper);
+  auto owner = make_claimed_kernel({row}, clock, scheduler, default_journal,
+                                   {kTestApplicationStartId, CellId("cell.test"), 8U});
+  HeldSettlementCall call;
+  backend.return_hook = call.Blocker();
+  auto executing = std::async(
+      std::launch::async, [&] { return owner->execute(command_operation("gripper.in.dispatch")); });
+  ASSERT_TRUE(call.Entered());
+  EXPECT_EQ(gripper.get_recovery_assessment().execution_state, ExecutionState::kExecuting);
+  call.Release();
+  const auto accepted = executing.get();
+  EXPECT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+}
+
+// Reading a command's status retires no rebuilt owner and leaves the
+// assessment as it is; the command's own step does both.
+TEST(ResourceAddressedExecutionKernelTest, ReadingAGripperStatusHasNoEffect) {
+  FinalPneumaticTestBackend backend;
+  FakeClock clock;
+  ManualScheduler scheduler;
+  GripperParticipantEngine gripper(backend, clock);
+  GripperOwnerRecoveryEvidence evidence;
+  evidence.owner = backend.rebuilt_owner;
+  evidence.mode = GripperOwnerRecoveryProofMode::kNoFeedback;
+  bool proven = false;
+  gripper.InstallGripperOwnerRecoverySource([&](const auto&, auto, auto, const auto&) {
+    return proven ? std::optional(evidence) : std::nullopt;
+  });
+  const ProgramCommandSchemaRefDTO schema{
+      CommandSchemaId(std::string(kGripperPositionCommandSchemaId)),
+      CommandSchemaRevision(std::string(kGripperPositionCommandSchemaRevision))};
+  auto row = LogicalGripperRegistration(make_binding("gripper.target", "tool.gripper.command",
+                                                     CoordinateKind::kLinear, schema), gripper);
+  auto owner = make_claimed_kernel({row}, clock, scheduler, default_journal,
+                                   {kTestApplicationStartId, CellId("cell.test"), 8U});
+  const auto accepted = owner->execute(command_operation("gripper.read.only"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  backend.rebuilt_pending = true;
+  ASSERT_TRUE(owner->reconcile_subordinate_state().ok());  // Records the lost owner.
+  ASSERT_EQ(backend.rebuilt_retirements.load(), 0);
+  proven = true;
+  const auto before = gripper.get_recovery_assessment();
+  static_cast<void>(gripper.get_gripper_status("gripper.target"));
+  EXPECT_EQ(backend.rebuilt_retirements.load(), 0);
+  EXPECT_EQ(gripper.get_recovery_assessment(), before);
+
+  static_cast<void>(gripper.AdvanceGripperCommand("gripper.target"));
+  EXPECT_EQ(backend.rebuilt_retirements.load(), 1);
+  EXPECT_EQ(gripper.get_recovery_assessment().reason_code, kOwnerRebuildNoFeedback);
+}
+
 // A status read that began first returns last, with an older revision than the
 // one another caller stored meanwhile: the newer one stays stored.
 TEST(ResourceAddressedExecutionKernelTest, AnOlderGripperStatusReadNeverReplacesANewerOne) {
@@ -10528,7 +10598,7 @@ TEST(ResourceAddressedExecutionKernelTest, AnOlderGripperStatusReadNeverReplaces
   auto step = std::async(std::launch::async, [&] { return gripper.AdvanceGripperOwnerRecovery(); });
   ASSERT_TRUE(older.Entered());
   backend.finish(false);
-  EXPECT_EQ(gripper.get_gripper_status("gripper.target").state, GripperCommandState::kCompleted);
+  EXPECT_EQ(gripper.AdvanceGripperCommand("gripper.target").state, GripperCommandState::kCompleted);
   EXPECT_EQ(gripper.get_recovery_assessment().execution_state, ExecutionState::kCompleted);
   older.Release();
   static_cast<void>(step.get());
@@ -10569,9 +10639,8 @@ TEST(ResourceAddressedExecutionKernelTest, AGripperCloseDecidesOnItsOwnStatusRea
       ++(other_command ? backend.status.command_id : backend.status.generation);
       ++backend.status.revision;
     }
-    const auto closed = gripper.apply_recovery_action(KernelRecoveryActionRequestDTO{
-        TestRequestKey("gripper.close.read.request"), RecoveryAction::kCloseOperation, "test",
-        stored.assessment_revision, stored.control_command_epoch, stored.execution_id, "test"});
+    const auto closed = gripper.close_execution(
+        close_request_for(stored, TestRequestKey("gripper.close.read.request"), "test", "test"));
     EXPECT_FALSE(closed.accepted);
     EXPECT_FALSE(gripper.get_recovery_assessment().eligible_close);
     reader.Release();
@@ -10601,10 +10670,10 @@ TEST(ResourceAddressedExecutionKernelTest, ConcurrentGripperStatusReadsAllReturn
   backend.status_read_hook = [&, own = std::this_thread::get_id()] {
     if (std::this_thread::get_id() != own || ++own_reads > 3) return;
     std::async(std::launch::async, [&] {
-      static_cast<void>(gripper.get_gripper_status("gripper.target"));
+      static_cast<void>(gripper.AdvanceGripperCommand("gripper.target"));
     }).get();
   };
-  static_cast<void>(gripper.get_gripper_status("gripper.target"));
+  static_cast<void>(gripper.AdvanceGripperCommand("gripper.target"));
   EXPECT_EQ(own_reads, 1);
   backend.status_read_hook = {};
 
@@ -10612,11 +10681,11 @@ TEST(ResourceAddressedExecutionKernelTest, ConcurrentGripperStatusReadsAllReturn
   for (int reader = 0; reader < 8; ++reader)
     readers.push_back(std::async(std::launch::async, [&] {
       for (int read = 0; read < 100; ++read)
-        static_cast<void>(gripper.get_gripper_status("gripper.target"));
+        static_cast<void>(gripper.AdvanceGripperCommand("gripper.target"));
     }));
   backend.finish(false);
   for (auto& reader : readers) reader.get();
-  static_cast<void>(gripper.get_gripper_status("gripper.target"));
+  static_cast<void>(gripper.AdvanceGripperCommand("gripper.target"));
   EXPECT_EQ(gripper.get_recovery_assessment().execution_state, ExecutionState::kCompleted);
 }
 
@@ -22957,29 +23026,16 @@ TEST(ResourceAddressedExecutionKernelTest,
   const auto& assessment = projection.value().assessment;
   ASSERT_TRUE(assessment.eligible_close);
   EXPECT_FALSE(assessment.retry_eligibility.eligible);
-  // L5: no certificate or owner-generation fields.
-  KernelRecoveryActionRequestDTO request{TestRequestKey("close.request"),
-                                         RecoveryAction::kCloseOperation,
-                                         "program_runner",
-                                         assessment.assessment_revision,
-                                         assessment.control_command_epoch,
-                                         assessment.execution_id,
-                                         "failure leaving node",
-                                         false};
+  const auto request = close_request_for(assessment, TestRequestKey("close.request"),
+                                         "program_runner", "failure leaving node", /*exact=*/true);
   auto stale = request;
   ++stale.expected_control_command_epoch;
   EXPECT_FALSE(kernel
-                   .apply_operation_recovery_action(accepted.value().operation_id,
-                                                    projection.value().operation_revision, stale)
+                   .close_operation(accepted.value().operation_id,
+                                    projection.value().operation_revision, stale)
                    .ok());
-  auto fresh = request;
-  fresh.fresh_motion_attempt = true;
-  EXPECT_FALSE(kernel
-                   .apply_operation_recovery_action(accepted.value().operation_id,
-                                                    projection.value().operation_revision, fresh)
-                   .ok());
-  const auto closed = kernel.apply_operation_recovery_action(
-      accepted.value().operation_id, projection.value().operation_revision, request);
+  const auto closed = kernel.close_operation(accepted.value().operation_id,
+                                             projection.value().operation_revision, request);
   ASSERT_TRUE(closed.ok()) << ErrorJson(closed.error());
   ASSERT_TRUE(closed.value().accepted);
   const auto history = kernel.get_operation_projection(accepted.value().operation_id);
@@ -22991,18 +23047,19 @@ TEST(ResourceAddressedExecutionKernelTest,
     EXPECT_EQ(slot.state, ResourceSlotState::kFree);
     EXPECT_FALSE(slot.owner);
   }
-  const auto replay = kernel.apply_operation_recovery_action(
-      accepted.value().operation_id, projection.value().operation_revision, request);
+  const auto replay = kernel.close_operation(accepted.value().operation_id,
+                                             projection.value().operation_revision, request);
   ASSERT_TRUE(replay.ok());
   EXPECT_TRUE(replay.value().accepted);
+  EXPECT_EQ(replay.value().resulting_assessment, closed.value().resulting_assessment);
   auto conflict = request;
   conflict.principal_id = "different_owner";
-  const auto refused = kernel.apply_operation_recovery_action(
-      accepted.value().operation_id, projection.value().operation_revision, conflict);
+  const auto refused = kernel.close_operation(accepted.value().operation_id,
+                                              projection.value().operation_revision, conflict);
   ASSERT_FALSE(refused.ok());
   EXPECT_EQ(refused.error().code, "invalid_request");
   EXPECT_TRUE(HasReason(refused.error(), ErrorReason::request_id_conflict));
-  EXPECT_EQ(engine.recovery_action_calls, 0);
+  EXPECT_EQ(engine.close_calls, 0);
   EXPECT_EQ(engine.certified_reset_calls, 0);
   EXPECT_EQ(engine.execute_calls, 0);
 }
@@ -23071,19 +23128,15 @@ TEST(ResourceAddressedExecutionKernelTest,
     ASSERT_TRUE(projection.ok());
     const auto& assessment = projection.value().assessment;
     EXPECT_FALSE(assessment.eligible_close);
-    // L5: no certificate or owner-generation fields.
-    KernelRecoveryActionRequestDTO request{TestRequestKey("close.unknown.request"),
-                                           RecoveryAction::kCloseOperation,
-                                           "program_runner",
-                                           assessment.assessment_revision,
-                                           assessment.control_command_epoch,
-                                           assessment.execution_id,
-                                           "abandoned node",
-                                           false};
-    const auto result = kernel.apply_operation_recovery_action(
-        accepted.value().operation_id, projection.value().operation_revision, request);
-    EXPECT_FALSE(result.ok());
-    EXPECT_EQ(engine.recovery_action_calls, 0);
+    const auto request =
+        close_request_for(assessment, TestRequestKey("close.unknown.request"), "program_runner",
+                          "abandoned node", /*exact=*/unknown);
+    const auto result = kernel.close_operation(accepted.value().operation_id,
+                                               projection.value().operation_revision, request);
+    ASSERT_FALSE(result.ok());
+    EXPECT_TRUE(HasReason(result.error(), ErrorReason::operation_recovery_stale))
+        << ErrorJson(result.error());
+    EXPECT_EQ(engine.close_calls, 0);
     EXPECT_TRUE(kernel.get_operation_projection(accepted.value().operation_id).value().resident);
   }
 }
@@ -23112,27 +23165,22 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(assessment.eligible_close);
   // Assessment v2 (K20): the settled Stop is named by its event id.
   ASSERT_EQ(assessment.stop_event_id, stopped.event_id.value());
-  // L5: no certificate or owner-generation fields.
-  KernelRecoveryActionRequestDTO request{TestRequestKey("close.stopped.request"),
-                                         RecoveryAction::kCloseOperation,
-                                         "program_runner",
-                                         assessment.assessment_revision,
-                                         assessment.control_command_epoch,
-                                         assessment.execution_id,
-                                         "abandoned node after settlement",
-                                         false};
+  const auto request =
+      close_request_for(assessment, TestRequestKey("close.stopped.request"), "program_runner",
+                        "abandoned node after settlement");
   // L5 (m6): the operation revision alone fences the request; an older one
   // replaces the former stale-certificate case.
   EXPECT_FALSE(kernel
-                   .apply_operation_recovery_action(
+                   .close_operation(
                        accepted.value().operation_id,
                        OperationRevision(projection.value().operation_revision.value() - 1U),
                        request)
                    .ok());
-  EXPECT_EQ(engine.recovery_action_calls, 0);
+  EXPECT_EQ(engine.close_calls, 0);
   bool cleanup_observed = false;
   std::uint64_t published_during_cleanup{};
-  engine.recovery_action_hook = [&] {
+  engine.accept_close = true;
+  engine.close_hook = [&] {
     cleanup_observed = true;
     EXPECT_TRUE(kernel.get_operation_projection(accepted.value().operation_id).value().resident);
     for (const auto& slot : kernel.resource_snapshot()) EXPECT_TRUE(slot.owner);
@@ -23149,13 +23197,12 @@ TEST(ResourceAddressedExecutionKernelTest,
     // What the participant stores after its cleanup is no evidence.
     engine.store_recovery_assessment([](auto& stored) { stored = KernelRecoveryAssessmentDTO{}; });
   };
-  engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
-  const auto closed = kernel.apply_operation_recovery_action(
-      accepted.value().operation_id, projection.value().operation_revision, request);
+  const auto closed = kernel.close_operation(accepted.value().operation_id,
+                                             projection.value().operation_revision, request);
   ASSERT_TRUE(closed.ok()) << ErrorJson(closed.error());
   ASSERT_TRUE(closed.value().accepted);
   EXPECT_TRUE(cleanup_observed);
-  EXPECT_EQ(engine.recovery_action_calls, 1);
+  EXPECT_EQ(engine.close_calls, 1);
   EXPECT_EQ(engine.certified_reset_calls, 0);
   EXPECT_EQ(engine.reset_gripper_calls, 0);
   const auto retired = kernel.get_operation_projection(accepted.value().operation_id);
@@ -23169,18 +23216,17 @@ TEST(ResourceAddressedExecutionKernelTest,
   // The evidence of the claim, numbered after what was published since.
   EXPECT_EQ(retirement.assessment.assessment_revision, published_during_cleanup + 1U);
   EXPECT_TRUE(retirement.assessment.eligible_close);
-  // The reply names the revision the close was admitted on, the record a later one.
+  // The reply names the terminal record.
   EXPECT_EQ(closed.value().resulting_assessment.assessment_revision,
-            assessment.assessment_revision);
-  EXPECT_GT(retirement.assessment.assessment_revision,
-            closed.value().resulting_assessment.assessment_revision);
+            retirement.assessment.assessment_revision);
   for (const auto& slot : kernel.resource_snapshot()) EXPECT_FALSE(slot.owner);
-  engine.recovery_action_hook = {};
-  const auto replay = kernel.apply_operation_recovery_action(
-      accepted.value().operation_id, projection.value().operation_revision, request);
+  engine.close_hook = {};
+  const auto replay = kernel.close_operation(accepted.value().operation_id,
+                                             projection.value().operation_revision, request);
   ASSERT_TRUE(replay.ok());
   EXPECT_TRUE(replay.value().accepted);
-  EXPECT_EQ(engine.recovery_action_calls, 1);
+  EXPECT_EQ(replay.value().resulting_assessment, closed.value().resulting_assessment);
+  EXPECT_EQ(engine.close_calls, 1);
 }
 
 }  // namespace
@@ -23215,7 +23261,7 @@ void expect_detached_source_close(ResourceAddressedExecutionKernel& kernel,
   // The successor's own assessment is read before the count.
   static_cast<void>(published_recovery(kernel, successor.operation_id));
   const auto assessment_calls = engine.recovery_assessment_calls.load();
-  const auto action_calls = engine.recovery_action_calls.load();
+  const auto close_calls = engine.close_calls.load();
   const bool close_ready = wait_until([&] {
     const auto observed = published_recovery(kernel, source.operation_id);
     return observed.ok() && observed.value().assessment.eligible_close;
@@ -23227,18 +23273,11 @@ void expect_detached_source_close(ResourceAddressedExecutionKernel& kernel,
                            << projection.value().assessment.reason_code;
   ASSERT_TRUE(projection.value().assessment.eligible_close);
   const auto& assessment = projection.value().assessment;
-  // L5: no certificate or owner-generation fence; the operation revision alone.
-  KernelRecoveryActionRequestDTO request{
-      TestRequestKey("close.detached." + std::to_string(source.operation_id.value())),
-      RecoveryAction::kCloseOperation,
-      "test",
-      assessment.assessment_revision,
-      assessment.control_command_epoch,
-      assessment.execution_id,
-      "release the already detached source",
-      false};
-  const auto closed = kernel.apply_operation_recovery_action(
-      source.operation_id, projection.value().operation_revision, request);
+  const auto request = close_request_for(
+      assessment, TestRequestKey("close.detached." + std::to_string(source.operation_id.value())),
+      "test", "release the already detached source", /*exact=*/true);
+  const auto closed = kernel.close_operation(source.operation_id,
+                                             projection.value().operation_revision, request);
   ASSERT_TRUE(closed.ok()) << ErrorJson(closed.error());
   ASSERT_TRUE(closed.value().accepted);
   const auto historical = kernel.get_operation_projection(source.operation_id);
@@ -23247,7 +23286,7 @@ void expect_detached_source_close(ResourceAddressedExecutionKernel& kernel,
   EXPECT_EQ(historical.value().operation.participants.front().terminal_fact,
             before.value().participants.front().terminal_fact);
   EXPECT_EQ(engine.recovery_assessment_calls.load(), assessment_calls);
-  EXPECT_EQ(engine.recovery_action_calls.load(), action_calls);
+  EXPECT_EQ(engine.close_calls.load(), close_calls);
   for (const auto& slot : kernel.resource_snapshot()) {
     if (!successor_owns_resources) {
       EXPECT_FALSE(slot.owner);
@@ -24075,6 +24114,14 @@ TEST(ResourceAddressedExecutionKernelTest, BlendAcceptanceOrdersStopAndDoesNotPr
       const auto next = kernel->get_operation_state(successor);
       EXPECT_TRUE(next.ok() && next.value().state == OperationStateKind::kStopping &&
                   next.value().stop_event_id == stop_in_gap);
+      // Published before the hand-over's worker clears A's row, A already
+      // lists none of the resources B owns.
+      EXPECT_TRUE(wait_until(
+          [&] { return kernel->get_operation_recovery_assessment(source).ok(); }));
+      const auto handed_over = kernel->get_operation_recovery_assessment(source);
+      ASSERT_TRUE(handed_over.ok()) << ErrorJson(handed_over.error());
+      ASSERT_EQ(handed_over.value().participants.size(), 1U);
+      EXPECT_TRUE(handed_over.value().participants.front().resource_ids.empty());
     }
     EXPECT_EQ(token->Fence(ExecutionDispatchToken::FenceReason::kDisarmed),
               ExecutionDispatchToken::State::kAdmitted);
@@ -24758,19 +24805,14 @@ TEST(ResourceAddressedExecutionKernelTest,
     stored.execution_id = engine.next_execution_id;
     stored.eligible_close = true;
   });
-  engine.recovery_action_hook = [&] {
-    ASSERT_TRUE(engine.last_recovery_request);
-    const auto& request = *engine.last_recovery_request;
-    EXPECT_EQ(request.action, RecoveryAction::kCloseOperation);
-    EXPECT_FALSE(request.fresh_motion_attempt);
+  engine.accept_close = true;
+  engine.close_hook = [&] {
     EXPECT_EQ(engine.prepare_motion_calls, 1);
     EXPECT_EQ(engine.execute_calls, 0);
     for (const auto& slot : kernel.resource_snapshot()) {
       ASSERT_TRUE(slot.owner);
       EXPECT_EQ(slot.owner->operation_id, original.value().operation_id);
     }
-    engine.next_recovery_result =
-        KernelRecoveryActionResultDTO{request.request_key, request.action, true, {}, std::nullopt};
     engine.defer_prepare_completion = false;
     engine.next_execution_id = 2U;
     engine.next_execute_result = Result<std::uint64_t>::Ok(2U);
@@ -24782,7 +24824,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   };
   const auto candidate = kernel.execute(takeover_intent(1U, "unsent.winner"));
   ASSERT_TRUE(candidate.ok()) << ErrorJson(candidate.error());
-  EXPECT_EQ(engine.recovery_action_calls, 1);
+  EXPECT_EQ(engine.close_calls, 1);
   EXPECT_EQ(engine.capture_replacement_source_calls, 0);
   EXPECT_EQ(engine.commit_replacement_calls, 0);
   EXPECT_EQ(engine.prepare_motion_calls, 2);
@@ -24802,7 +24844,7 @@ TEST(ResourceAddressedExecutionKernelTest,
     EXPECT_EQ(slot.owner->operation_id, candidate.value().operation_id);
   }
   expect_detached_source_close(kernel, engine, original.value(), candidate.value());
-  engine.recovery_action_hook = {};
+  engine.close_hook = {};
 }
 }  // namespace
 
@@ -24831,10 +24873,8 @@ struct UnsentTakeoverResetFixture {
       stored.execution_id = engine.next_execution_id;
       stored.eligible_close = true;
     });
-    engine.recovery_action_hook = [this, close_accepted] {
-      const auto& request = *engine.last_recovery_request;
-      engine.next_recovery_result = KernelRecoveryActionResultDTO{
-          request.request_key, request.action, close_accepted, {}, std::nullopt};
+    engine.accept_close = close_accepted;
+    engine.close_hook = [this, close_accepted] {
       if (!close_accepted) return;
       engine.defer_prepare_completion = false;
       engine.next_execution_id = 2U;
@@ -24893,7 +24933,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(original.ok());
   fixture.ArmLocalClose(true);
   const auto candidate = kernel.execute(takeover_intent(1U, "unsent.reset.after.winner"));
-  fixture.engine.recovery_action_hook = {};
+  fixture.engine.close_hook = {};
   ASSERT_TRUE(candidate.ok()) << ErrorJson(candidate.error());
   ASSERT_TRUE(fixture.Read(original.value()).resident);
   const auto reset = fixture.Reset("unsent.reset.after.reset", original.value());
@@ -24935,7 +24975,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   const auto candidate = kernel.execute(takeover_intent(1U, "unsent.reset.gap.winner"));
   engine.prepare_motion_hook = {};
   engine.execute_return_hook = {};
-  engine.recovery_action_hook = {};
+  engine.close_hook = {};
   ASSERT_TRUE(candidate.ok()) << ErrorJson(candidate.error());
   ASSERT_TRUE(reset.has_value());
   ASSERT_TRUE(reset->ok()) << ErrorJson(reset->error());
@@ -24980,7 +25020,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   };
   const auto candidate = kernel.execute(takeover_intent(1U, "unsent.reset.stop.winner"));
   engine.prepare_motion_hook = {};
-  engine.recovery_action_hook = {};
+  engine.close_hook = {};
   ASSERT_TRUE(candidate.ok()) << ErrorJson(candidate.error());
   ASSERT_TRUE(reset && reset->ok());
   EXPECT_FALSE(fixture.Read(original.value()).resident);
@@ -25024,10 +25064,10 @@ TEST(ResourceAddressedExecutionKernelTest,
   const auto original = kernel.execute(takeover_intent(0U, "unsent.refused.original"));
   ASSERT_TRUE(original.ok()) << ErrorJson(original.error());
   fixture.ArmLocalClose(true);
-  const auto close = engine.recovery_action_hook;
+  const auto close = engine.close_hook;
   std::vector<std::string> resources;
   for (const auto& slot : kernel.resource_snapshot()) resources.push_back(slot.resource_id.value());
-  engine.recovery_action_hook = [&] {
+  engine.close_hook = [&] {
     close();
     ASSERT_TRUE(kernel
                     .PublishOperatorAlarmAttention(
@@ -25035,7 +25075,7 @@ TEST(ResourceAddressedExecutionKernelTest,
                     .ok());
   };
   const auto candidate = kernel.execute(takeover_intent(1U, "unsent.refused.winner"));
-  engine.recovery_action_hook = {};
+  engine.close_hook = {};
   ASSERT_TRUE(candidate.ok()) << ErrorJson(candidate.error());
   EXPECT_EQ(fixture.Read(original.value()).operation.state, OperationStateKind::kStopped);
   EXPECT_EQ(fixture.Read(candidate.value()).operation.state, OperationStateKind::kResolving);
@@ -25080,7 +25120,7 @@ TEST(ResourceAddressedExecutionKernelTest,
     static_cast<void>(kernel.reconcile_subordinate_state());
     return !fixture.Read(original.value()).resident && !fixture.Read(candidate.value()).resident;
   }));
-  engine.recovery_action_hook = {};
+  engine.close_hook = {};
   EXPECT_FALSE(fixture.Read(original.value()).control_pending);
   expect_retired_unsent_candidate(fixture.Read(candidate.value()));
   EXPECT_EQ(engine.execute_calls.load(), 0);
@@ -25323,12 +25363,7 @@ TEST(ResourceAddressedExecutionKernelTest,
     stored.reason_code = "owner_rebuild_observation_pending";
     stored.assessment_revision = 1U;
   });
-  engine.recovery_action_hook = [&] {
-    ASSERT_TRUE(engine.last_recovery_request);
-    const auto& request = *engine.last_recovery_request;
-    engine.next_recovery_result =
-        KernelRecoveryActionResultDTO{request.request_key, request.action, true, {}, std::nullopt};
-  };
+  engine.accept_close = true;
   const auto& held = parent.value();
   ASSERT_TRUE(kernel.ReleaseCellAdmissionClaim(
       {held.intent.owner_role, held.intent.owner_transaction_id,
@@ -25593,7 +25628,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   }
   EXPECT_EQ(engine.certified_reset_calls.load(), 1);
   EXPECT_EQ(engine.retire_cancelled_replacement_calls.load(), 0);
-  EXPECT_EQ(engine.recovery_action_calls.load(), 0);
+  EXPECT_EQ(engine.close_calls.load(), 0);
   EXPECT_EQ(engine.prepare_motion_calls.load(), 2);
   EXPECT_EQ(engine.dispatch_prepared_motion_calls.load(), 2);
   EXPECT_EQ(engine.replacement_owner_commits.load(), 0);
@@ -25706,9 +25741,8 @@ TEST(ResourceAddressedExecutionKernelTest,
         stored.execution_id = engine.next_execution_id;
         stored.eligible_close = true;
       });
-      engine.recovery_action_hook = [&] {
-        const auto& request = *engine.last_recovery_request;
-        engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
+      engine.accept_close = true;
+      engine.close_hook = [&] {
         engine.defer_prepare_completion = false;
         engine.next_execution_id = 2U;
         engine.next_execute_result = Result<std::uint64_t>::Ok(2U);
@@ -25750,7 +25784,7 @@ TEST(ResourceAddressedExecutionKernelTest,
       EXPECT_GT(engine.translate_stop_stage_calls.load(), 0);
     }
     engine.prepare_motion_hook = {};
-    engine.recovery_action_hook = {};
+    engine.close_hook = {};
     if (moving) {
       const auto source = kernel.get_operation_state(original.value().operation_id);
       ASSERT_TRUE(source.ok());
@@ -30628,11 +30662,8 @@ TEST(ResourceAddressedExecutionKernelTest, IoRuleTakeoverOfAnUnsentMotionRegiste
     stored.execution_id = engine.next_execution_id;
     stored.eligible_close = true;
   });
-  engine.recovery_action_hook = [&] {
-    ASSERT_TRUE(engine.last_recovery_request);
-    const auto& request = *engine.last_recovery_request;
-    engine.next_recovery_result =
-        KernelRecoveryActionResultDTO{request.request_key, request.action, true, {}, std::nullopt};
+  engine.accept_close = true;
+  engine.close_hook = [&] {
     engine.defer_prepare_completion = false;
     engine.next_execution_id = 2U;
     engine.next_execute_result = Result<std::uint64_t>::Ok(2U);
@@ -30653,7 +30684,7 @@ TEST(ResourceAddressedExecutionKernelTest, IoRuleTakeoverOfAnUnsentMotionRegiste
   EXPECT_EQ(std::get<IoOperationRuleScopeDTO>(registration->scope).operation_id,
             candidate.value().operation_id);
   EXPECT_EQ(ServiceRuleState(fixture, *registration), IoRuleRegistrationState::kArmed);
-  engine.recovery_action_hook = {};
+  engine.close_hook = {};
 }
 
 // A take-over where neither motion watches a signal makes no rule call.
@@ -32717,12 +32748,7 @@ void VerifyPreemptedMotionResetAdmission(const bool hold_terminal_publication) {
   start_program_motion(kernel);
   engine.supports_motion_replacement = true;
   engine.recovery_assessment.eligible_close = true;
-  engine.recovery_action_hook = [&] {
-    ASSERT_TRUE(engine.last_recovery_request);
-    const auto& request = *engine.last_recovery_request;
-    engine.next_recovery_result =
-        KernelRecoveryActionResultDTO{request.request_key, request.action, true, {}, std::nullopt};
-  };
+  engine.accept_close = true;
   const auto original = kernel.execute(scoped_motion_operation("retirement.original"));
   ASSERT_TRUE(original.ok()) << ErrorJson(original.error());
   engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
@@ -32766,7 +32792,7 @@ void VerifyPreemptedMotionResetAdmission(const bool hold_terminal_publication) {
   const auto stopped_before = kernel.read_stop(*source_before.value().operation.stop_event_id);
   ASSERT_TRUE(stopped_before.ok());
   ASSERT_TRUE(stopped_before.value().complete);
-  EXPECT_EQ(engine.recovery_action_calls.load(), 0);
+  EXPECT_EQ(engine.close_calls.load(), 0);
   const auto& held = parent.value();
   ASSERT_TRUE(kernel.ReleaseCellAdmissionClaim(
       {held.intent.owner_role, held.intent.owner_transaction_id,
@@ -32796,17 +32822,16 @@ void VerifyPreemptedMotionResetAdmission(const bool hold_terminal_publication) {
     EXPECT_FALSE(slot.owner);
     EXPECT_EQ(slot.state, ResourceSlotState::kFree);
   }
-  EXPECT_EQ(engine.recovery_action_calls.load(), 1);
+  EXPECT_EQ(engine.close_calls.load(), 1);
   EXPECT_EQ(engine.certified_reset_calls.load(), 0);
   EXPECT_EQ(engine.dispatch_prepared_motion_calls.load(), 1);
   EXPECT_TRUE(kernel.reconcile_subordinate_state().ok());
   EXPECT_TRUE(kernel.AcquireProgramResetClaim(reset, resetting).ok());
-  EXPECT_EQ(engine.recovery_action_calls.load(), 1);
+  EXPECT_EQ(engine.close_calls.load(), 1);
   publication.Release();
   ASSERT_TRUE(drain_journal(kernel));
   journal.SetRecordHook({});
   engine.prepare_motion_hook = {};
-  engine.recovery_action_hook = {};
 }
 
 TEST(ResourceAddressedExecutionKernelTest,
@@ -32845,7 +32870,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
   EXPECT_TRUE(kernel.get_operation_projection(original.value().operation_id).value().resident);
   engine.replacement_phase.store(PreparedMotionReplacementPhaseDTO::kReadyToCommit);
-  const auto actions_before = engine.recovery_action_calls.load();
+  const auto closes_before = engine.close_calls.load();
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
   const auto source = kernel.get_operation_projection(original.value().operation_id);
   ASSERT_TRUE(source.ok());
@@ -32859,11 +32884,11 @@ TEST(ResourceAddressedExecutionKernelTest,
     EXPECT_EQ(slot.owner->operation_id, candidate.value().operation_id);
     EXPECT_EQ(slot.state, ResourceSlotState::kDispatched);
   }
-  EXPECT_EQ(engine.recovery_action_calls.load(), actions_before);
+  EXPECT_EQ(engine.close_calls.load(), closes_before);
   const auto historical = source.value().operation;
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
   EXPECT_EQ(kernel.get_operation_state(original.value().operation_id).value(), historical);
-  EXPECT_EQ(engine.recovery_action_calls.load(), actions_before);
+  EXPECT_EQ(engine.close_calls.load(), closes_before);
   EXPECT_EQ(engine.certified_reset_calls.load(), 0);
 }
 
@@ -32900,7 +32925,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   for (const auto& accepted : {original.value(), candidate.value(), next.value()}) {
     EXPECT_TRUE(kernel.get_operation_projection(accepted.operation_id).value().resident);
   }
-  EXPECT_EQ(engine.recovery_action_calls.load(), 0);
+  EXPECT_EQ(engine.close_calls.load(), 0);
   const auto stopped = kernel.stop(stop_request("retirement.blocked.stop", original.value(), 1U));
   ASSERT_TRUE(wait_stop_complete(kernel, stopped.event_id));
   ASSERT_TRUE(wait_until([&] {
@@ -32908,14 +32933,14 @@ TEST(ResourceAddressedExecutionKernelTest,
     return !kernel.get_operation_projection(candidate.value().operation_id).value().resident;
   }));
   EXPECT_TRUE(kernel.get_operation_projection(original.value().operation_id).value().resident);
-  EXPECT_EQ(engine.recovery_action_calls.load(), 0);
+  EXPECT_EQ(engine.close_calls.load(), 0);
   engine.change_recovery_assessment([&](auto& stored) {
     stored.eligible_close = true;
     stored.stronger_authority_active = true;
   });
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
   EXPECT_TRUE(kernel.get_operation_projection(original.value().operation_id).value().resident);
-  EXPECT_EQ(engine.recovery_action_calls.load(), 0);
+  EXPECT_EQ(engine.close_calls.load(), 0);
 }
 
 // The running source's assessment is read again when a motion enters its
@@ -33114,19 +33139,11 @@ TEST(ResourceAddressedExecutionKernelTest, GlobalRuleStopFailNodeFailsTheInterru
   const auto& assessment = recovery.value().assessment;
   EXPECT_EQ(assessment.recovery_class, RecoveryClass::kOrdinaryProgramStop);
   ASSERT_TRUE(assessment.eligible_close);
-  // L5 (§3.4): no certificate or Stop-owner fields; the revision fences it.
-  const KernelRecoveryActionRequestDTO close_request{
-      TestRequestKey("global.fail-node.close"),
-      RecoveryAction::kCloseOperation,
-      "program_runner",
-      assessment.assessment_revision,
-      assessment.control_command_epoch,
-      assessment.execution_id,
-      "Program node finished with a failure",
-      false};
-  fixture.engine.next_recovery_result = KernelRecoveryActionResultDTO{
-      close_request.request_key, close_request.action, true, assessment, std::nullopt};
-  const auto closed = fixture.kernel->apply_operation_recovery_action(
+  const auto close_request =
+      close_request_for(assessment, TestRequestKey("global.fail-node.close"), "program_runner",
+                        "Program node finished with a failure");
+  fixture.engine.accept_close = true;
+  const auto closed = fixture.kernel->close_operation(
       motion.value().operation_id, recovery.value().operation_revision, close_request);
   ASSERT_TRUE(closed.ok()) << ErrorJson(closed.error());
   ASSERT_TRUE(closed.value().accepted);
@@ -38081,11 +38098,12 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(assessment.reason_code, ready.reason_code);
   ASSERT_TRUE(assessment.eligible_close);
 
-  const auto request = recovery_request_for("request.overtaken_read.close",
-                                            RecoveryAction::kCloseOperation, assessment);
-  engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
-  const auto closed = kernel.apply_operation_recovery_action(
-      operation_id, announced.value().operation_revision, request);
+  const auto request =
+      close_request_for(assessment, TestRequestKey("request.overtaken_read.close"),
+                        "program_runner", "close", /*exact=*/true);
+  engine.accept_close = true;
+  const auto closed =
+      kernel.close_operation(operation_id, announced.value().operation_revision, request);
   ASSERT_TRUE(closed.ok()) << ErrorJson(closed.error());
   EXPECT_TRUE(closed.value().accepted);
   const auto projection = kernel.get_operation_projection(operation_id);
@@ -38093,11 +38111,14 @@ TEST(ResourceAddressedExecutionKernelTest,
 }
 
 // A close acts on the caller's own reading. Unpublished, it has the next
-// number: another content published under that number refuses it, the same
-// content does not.
+// number: another content published under that number refuses an exact close,
+// the same content does not. An ordinary close is decided on its reading.
 TEST(ResourceAddressedExecutionKernelTest, ACloseIsRefusedWhenItsReadingsNumberNamesAnotherContent) {
-  for (const bool other_content : {true, false}) {
+  for (const auto& [other_content, exact] :
+       {std::pair{true, true}, std::pair{false, true}, std::pair{true, false}}) {
     SCOPED_TRACE(other_content);
+    SCOPED_TRACE(exact);
+    const bool refused = other_content && exact;
     FakeClock clock;
     ManualScheduler scheduler;
     FakeParticipantEngine engine;
@@ -38126,8 +38147,8 @@ TEST(ResourceAddressedExecutionKernelTest, ACloseIsRefusedWhenItsReadingsNumberN
     EXPECT_FALSE(reading.value().published);
     ASSERT_EQ(reading.value().projection.assessment.assessment_revision,
               published.value().assessment.assessment_revision + 1U);
-    engine.change_recovery_assessment([&](auto& stored) {
-      if (other_content) stored.reason_code = "published_instead";
+    engine.change_recovery_assessment([other = other_content](auto& stored) {
+      if (other) stored.reason_code = "published_instead";
     });
     const auto next = published_recovery(kernel, operation_id);
     ASSERT_TRUE(next.ok()) << ErrorJson(next.error());
@@ -38136,10 +38157,10 @@ TEST(ResourceAddressedExecutionKernelTest, ACloseIsRefusedWhenItsReadingsNumberN
 
     // The participant accepts or refuses; only being asked matters here.
     const auto closed = StopControlExecutorTestAccess::CloseForCleanup(
-        kernel, operation_id, std::move(reading.value()));
-    EXPECT_EQ(engine.recovery_action_calls.load(), other_content ? 0 : 1);
-    EXPECT_EQ(closed.ok(), !other_content);
-    if (other_content) {
+        kernel, operation_id, std::move(reading.value()), exact);
+    EXPECT_EQ(engine.close_calls.load(), refused ? 0 : 1);
+    EXPECT_EQ(closed.ok(), !refused);
+    if (refused) {
       EXPECT_TRUE(HasReason(closed.error(), ErrorReason::operation_recovery_stale))
           << ErrorJson(closed.error());
     }
@@ -38191,21 +38212,21 @@ TEST(ResourceAddressedExecutionKernelTest,
   // No scripted result: the participant refuses, and reads its assessment
   // once more for that answer.
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
-  EXPECT_EQ(engine.recovery_action_calls.load(), 1);
+  EXPECT_EQ(engine.close_calls.load(), 1);
   EXPECT_EQ(passes_read.load(), 2);
   const auto generation = execution_event_change_signal().Generation();
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
-  EXPECT_EQ(engine.recovery_action_calls.load(), 1);
+  EXPECT_EQ(engine.close_calls.load(), 1);
   EXPECT_EQ(execution_event_change_signal().Generation(), generation);
 
   publisher.Release();
   EXPECT_NE(generation_after_publications(kernel, operation_id), generation);
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
-  EXPECT_EQ(engine.recovery_action_calls.load(), 2);
+  EXPECT_EQ(engine.close_calls.load(), 2);
   const auto refused = generation_after_publications(kernel, operation_id);
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
-  EXPECT_EQ(engine.recovery_action_calls.load(), 2);
+  EXPECT_EQ(engine.close_calls.load(), 2);
   EXPECT_EQ(generation_after_publications(kernel, operation_id), refused);
 }
 
@@ -38238,12 +38259,12 @@ TEST(ResourceAddressedExecutionKernelTest, ACallersRecoveryReadingKeepsItsEngine
   const auto published = published_recovery(kernel, operation.value().operation_id);
   ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
   const auto request =
-      recovery_request_for("request.read_borrow.close", RecoveryAction::kCloseOperation,
-                           published.value().assessment);
+      close_request_for(published.value().assessment, TestRequestKey("request.read_borrow.close"),
+                        "program_runner", "close");
   auto caller = std::async(std::launch::async, [&] {
     closing = true;
-    return kernel.apply_operation_recovery_action(operation.value().operation_id,
-                                                  published.value().operation_revision, request);
+    return kernel.close_operation(operation.value().operation_id,
+                                  published.value().operation_revision, request);
   });
   ASSERT_TRUE(reading.Entered());
   retired_engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kCompleted);
@@ -38370,11 +38391,12 @@ TEST(ResourceAddressedExecutionKernelTest, ARetiredOperationIsNeverPublishedAgai
   };
   StopControlExecutorTestAccess::MarkRecoveryAssessment(kernel, operation_id);
   ASSERT_TRUE(reading.Entered());
-  const auto request = recovery_request_for(
-      "request.retired_read.close", RecoveryAction::kCloseOperation, decided.value().assessment);
-  engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
-  const auto closed = kernel.apply_operation_recovery_action(
-      operation_id, decided.value().operation_revision, request);
+  const auto request =
+      close_request_for(decided.value().assessment, TestRequestKey("request.retired_read.close"),
+                        "program_runner", "close");
+  engine.accept_close = true;
+  const auto closed =
+      kernel.close_operation(operation_id, decided.value().operation_revision, request);
   ASSERT_TRUE(closed.ok()) << ErrorJson(closed.error());
   ASSERT_TRUE(closed.value().accepted);
   const auto retired = kernel.get_operation_projection(operation_id);
@@ -38413,6 +38435,361 @@ TEST(ResourceAddressedExecutionKernelTest, TeardownEndsWithARecoveryPublicationP
   reading.Release();
   ASSERT_EQ(teardown.wait_for(std::chrono::seconds(10)), std::future_status::ready);
   EXPECT_EQ(engine.subscription_count(), 0U);
+}
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// One recovery action or close of an operation: its claim, repeated requests
+// and the assessment it is decided on.
+// ---------------------------------------------------------------------------
+namespace {
+
+/// A moving operation contained by a Stop, closeable and replannable, with
+/// its assessment published and no signal of the Stop outstanding.
+struct StoppedOperation {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  std::unique_ptr<ResourceAddressedExecutionKernel> kernel;
+  std::optional<OperationAcceptedDTO> accepted;
+  OperationNumber id{0U};
+  OperationRevision revision{0U};
+  KernelRecoveryAssessmentDTO assessment;
+};
+
+void PrepareStopped(StoppedOperation& world, const std::string& name) {
+  world.kernel = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    world.engine)},
+      world.clock, world.scheduler, default_journal,
+      {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *world.kernel;
+  const auto accepted = kernel.execute(motion_operation(name));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  world.accepted = accepted.value();
+  world.id = accepted.value().operation_id;
+  world.engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  const auto stopped = kernel.stop(stop_request(name + ".stop", accepted.value(), 1U));
+  ASSERT_TRUE(wait_stop_complete(kernel, stopped.event_id));
+  // The Stop's own last signal follows the completion that was read above.
+  ASSERT_TRUE(StopControlExecutorTestAccess::DrainStopControl(kernel));
+  ASSERT_TRUE(drain_journal(kernel));
+  world.engine.change_recovery_assessment([](auto& stored) { stored.eligible_close = true; });
+  const auto published = published_recovery(kernel, world.id);
+  ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
+  world.revision = published.value().operation_revision;
+  world.assessment = published.value().assessment;
+  ASSERT_TRUE(world.assessment.eligible_close);
+}
+
+auto Send(StoppedOperation& world, const KernelCloseRequestDTO& request) {
+  return world.kernel->close_operation(world.id, world.revision, request);
+}
+auto Send(StoppedOperation& world, const KernelRecoveryActionRequestDTO& request) {
+  return world.kernel->apply_operation_recovery_action(world.id, world.revision, request);
+}
+
+template <typename Outcome>
+void ExpectRefused(const Outcome& outcome, const ErrorReason reason) {
+  ASSERT_FALSE(outcome.ok());
+  EXPECT_TRUE(HasReason(outcome.error(), reason)) << ErrorJson(outcome.error());
+}
+
+/// The first request is held inside the participant.
+template <typename Request>
+void ExpectBusyUntilTheFirstSettles(StoppedOperation& world, const Request& request) {
+  HeldSettlementCall participant;
+  world.engine.close_hook = participant.Blocker();
+  world.engine.recovery_action_hook = participant.Blocker();
+  auto first = std::async(std::launch::async, [&] { return Send(world, request); });
+  ASSERT_TRUE(participant.Entered());
+  ExpectRefused(Send(world, request), ErrorReason::operation_recovery_busy);
+  auto changed = request;
+  changed.reason = "another reason";
+  ExpectRefused(Send(world, changed), ErrorReason::request_id_conflict);
+  participant.Release();
+  const auto settled = first.get();
+  ASSERT_TRUE(settled.ok()) << ErrorJson(settled.error());
+  ASSERT_TRUE(settled.value().accepted);
+  EXPECT_FALSE(world.kernel->get_operation_projection(world.id).value().resident);
+  const auto replay = Send(world, request);
+  ASSERT_TRUE(replay.ok()) << ErrorJson(replay.error());
+  EXPECT_TRUE(replay.value().accepted);
+  EXPECT_EQ(replay.value().resulting_assessment, settled.value().resulting_assessment);
+  ExpectRefused(Send(world, changed), ErrorReason::request_id_conflict);
+  EXPECT_EQ(world.engine.close_calls + world.engine.recovery_action_calls, 1);
+}
+
+TEST(ResourceAddressedExecutionKernelTest, ARepeatedCloseIsBusyUntilTheFirstSettles) {
+  StoppedOperation world;
+  ASSERT_NO_FATAL_FAILURE(PrepareStopped(world, "request.repeated_close"));
+  world.engine.accept_close = true;
+  ExpectBusyUntilTheFirstSettles(
+      world, close_request_for(world.assessment, TestRequestKey("request.repeated_close.close"),
+                               "program_runner", "close"));
+}
+
+TEST(ResourceAddressedExecutionKernelTest, ARepeatedResumeOrReplanIsBusyUntilTheFirstSettles) {
+  for (const auto action :
+       {RecoveryAction::kRetryMotionFromCurrentState, RecoveryAction::kReplanFromStoppedState}) {
+    SCOPED_TRACE(recovery_action_name(action));
+    StoppedOperation world;
+    ASSERT_NO_FATAL_FAILURE(PrepareStopped(world, "request.repeated_recovery"));
+    const auto request =
+        recovery_request_for("request.repeated_recovery.action", action, world.assessment);
+    world.engine.next_recovery_result = {request.request_key, action, true, {}, std::nullopt};
+    ExpectBusyUntilTheFirstSettles(world, request);
+  }
+}
+
+// One ledger serves closes and recovery actions of every operation.
+TEST(ResourceAddressedExecutionKernelTest, ARequestKeyNamesOneCommandOfOneOperation) {
+  StoppedOperation world;
+  ASSERT_NO_FATAL_FAILURE(PrepareStopped(world, "request.one_key"));
+  auto& kernel = *world.kernel;
+  world.engine.accept_close = true;
+  const auto close = close_request_for(world.assessment, TestRequestKey("request.one_key.close"),
+                                       "program_runner", "close");
+  const auto replan = recovery_request_for(
+      "request.one_key.close", RecoveryAction::kReplanFromStoppedState, world.assessment);
+  const OperationNumber other(world.id.value() + 1U);
+  const auto expect_conflicts = [&] {
+    ExpectRefused(Send(world, replan), ErrorReason::request_id_conflict);
+    ExpectRefused(kernel.close_operation(other, world.revision, close),
+                  ErrorReason::request_id_conflict);
+  };
+  HeldSettlementCall participant;
+  world.engine.close_hook = participant.Blocker();
+  auto closing = std::async(std::launch::async, [&] { return Send(world, close); });
+  ASSERT_TRUE(participant.Entered());
+  expect_conflicts();
+  // Under a key of its own, each is busy while the first one runs.
+  auto another_close = close;
+  another_close.request_key = TestRequestKey("request.one_key.another_close");
+  ExpectRefused(Send(world, another_close), ErrorReason::operation_recovery_busy);
+  auto another_replan = replan;
+  another_replan.request_key = TestRequestKey("request.one_key.another_replan");
+  ExpectRefused(Send(world, another_replan), ErrorReason::operation_recovery_busy);
+  participant.Release();
+  const auto closed = closing.get();
+  ASSERT_TRUE(closed.ok()) << ErrorJson(closed.error());
+  EXPECT_TRUE(closed.value().accepted);
+  expect_conflicts();
+  EXPECT_EQ(world.engine.close_calls, 1);
+  EXPECT_EQ(world.engine.recovery_action_calls, 0);
+}
+
+// A participant that throws may have closed: nothing proves how far.
+TEST(ResourceAddressedExecutionKernelTest, AThrowingCloseIsUnresolvedAndStaysSo) {
+  StoppedOperation world;
+  ASSERT_NO_FATAL_FAILURE(PrepareStopped(world, "request.throwing_close"));
+  world.engine.throw_during_close = true;
+  auto request = close_request_for(world.assessment, TestRequestKey("request.throwing_close.close"),
+                                   "program_runner", "close");
+  ExpectRefused(Send(world, request), ErrorReason::operation_recovery_outcome_unresolved);
+  world.engine.throw_during_close = false;
+  world.engine.accept_close = true;
+  ExpectRefused(Send(world, request), ErrorReason::operation_recovery_outcome_unresolved);
+  request.request_key = TestRequestKey("request.throwing_close.again");
+  ExpectRefused(Send(world, request), ErrorReason::operation_recovery_outcome_unresolved);
+  EXPECT_EQ(world.engine.close_calls, 1);
+  EXPECT_TRUE(world.kernel->get_operation_projection(world.id).value().resident);
+}
+
+// An unknown end at an owner observed at rest is closeable, and a Stop still
+// covers it: one that lands while the participant closes leaves the close
+// unresolved.
+TEST(ResourceAddressedExecutionKernelTest, AStopBetweenACloseAndItsCommitLeavesItUnresolved) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, default_journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  const auto operation = kernel.execute(motion_operation("request.stop_in_close"));
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  const auto id = operation.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kInterventionRequired,
+                         MakeError("execution_failed"));
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored.execution_id = engine.next_execution_id;
+    stored.execution_state = ExecutionState::kInterventionRequired;
+    stored.recovery_class = RecoveryClass::kUnknownFault;
+    stored.status = RecoveryAssessmentStatus::kResetRequired;
+    stored.reason_code = kOwnerRebuildObservedAtRest;
+    stored.eligible_close = true;
+  });
+  const auto published = published_recovery(kernel, id);
+  ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
+  ASSERT_TRUE(published.value().assessment.eligible_close);
+  const auto revision = published.value().operation_revision;
+  auto request = close_request_for(published.value().assessment,
+                                   TestRequestKey("request.stop_in_close.close"), "program_runner",
+                                   "close");
+  ASSERT_TRUE(request.expected_assessment_revision);
+  engine.accept_close = true;
+  engine.close_hook = [&] {
+    const auto stopped = kernel.stop(
+        stop_request("request.stop_in_close.stop", operation.value(), revision.value()));
+    EXPECT_EQ(stopped.covered.size(), 1U);
+  };
+  ExpectRefused(kernel.close_operation(id, revision, request),
+                ErrorReason::operation_recovery_outcome_unresolved);
+  engine.close_hook = {};
+  EXPECT_TRUE(kernel.get_operation_projection(id).value().resident);
+  ExpectRefused(kernel.close_operation(id, revision, request),
+                ErrorReason::operation_recovery_outcome_unresolved);
+  request.request_key = TestRequestKey("request.stop_in_close.again");
+  ExpectRefused(kernel.close_operation(id, revision, request),
+                ErrorReason::operation_recovery_outcome_unresolved);
+  EXPECT_EQ(engine.close_calls, 1);
+}
+
+// The same ended move is observed once more after the caller read it. Only a
+// close that names the assessment depends on that.
+TEST(ResourceAddressedExecutionKernelTest, ANewerReadingOfTheSameEndRefusesOnlyAnExactClose) {
+  StoppedOperation world;
+  ASSERT_NO_FATAL_FAILURE(PrepareStopped(world, "request.newer_reading"));
+  world.engine.accept_close = true;
+  world.engine.change_recovery_assessment([](auto& stored) {
+    ++stored.assessment_revision;
+    stored.observed_state_available = true;
+  });
+  const auto newer = published_recovery(*world.kernel, world.id);
+  ASSERT_TRUE(newer.ok()) << ErrorJson(newer.error());
+  ASSERT_GT(newer.value().assessment.assessment_revision, world.assessment.assessment_revision);
+  ExpectRefused(
+      Send(world, close_request_for(world.assessment, TestRequestKey("request.newer_reading.exact"),
+                                    "program_runner", "retry", /*exact=*/true)),
+      ErrorReason::operation_recovery_stale);
+  EXPECT_EQ(world.engine.close_calls, 0);
+  const auto closed = Send(
+      world, close_request_for(world.assessment, TestRequestKey("request.newer_reading.ordinary"),
+                               "program_runner", "close"));
+  ASSERT_TRUE(closed.ok()) << ErrorJson(closed.error());
+  EXPECT_TRUE(closed.value().accepted);
+  ASSERT_TRUE(world.engine.last_close_request);
+  EXPECT_FALSE(world.engine.last_close_request->expected_assessment_revision);
+}
+
+// A first reading takes the participant's own number, so a caller can name it
+// before anything was shown for this operation. A recovery needs what was
+// shown; a close does not.
+TEST(ResourceAddressedExecutionKernelTest, ARecoveryBeforeTheFirstPublicationIsStale) {
+  for (const bool close : {false, true}) {
+    SCOPED_TRACE(close);
+    FakeClock clock;
+    ManualScheduler scheduler;
+    FakeParticipantEngine engine;
+    engine.prepare_failure =
+        MakeError(ErrorCode::kExecutionRejected, ErrorReason::backend_prepare_rejected);
+    engine.recovery_assessment.assessment_revision = 7U;
+    engine.recovery_assessment.control_command_epoch = 11U;
+    engine.recovery_assessment.execution_id = 41U;
+    engine.recovery_assessment.eligible_close = true;
+    engine.accept_close = true;
+    HeldSettlementCall publisher;
+    engine.recovery_assessment_read_hook = [hold = publisher.Blocker(),
+                                            caller = std::this_thread::get_id()] {
+      if (std::this_thread::get_id() != caller) hold();
+    };
+    auto kernel_owner = make_claimed_kernel(
+        {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                      engine)},
+        clock, scheduler, default_journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+    auto& kernel = *kernel_owner;
+    const auto accepted = kernel.execute(motion_operation("request.unpublished"));
+    ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+    const auto id = accepted.value().operation_id;
+    ASSERT_TRUE(publisher.Entered());
+    ASSERT_FALSE(kernel.get_operation_recovery_assessment(id).ok());
+    const auto reading = StopControlExecutorTestAccess::ReadRecovery(kernel, id);
+    ASSERT_TRUE(reading.ok()) << ErrorJson(reading.error());
+    const auto& assessment = reading.value().projection.assessment;
+    ASSERT_EQ(assessment.assessment_revision, 7U);
+    const auto revision = reading.value().projection.operation_revision;
+    if (close) {
+      ASSERT_TRUE(assessment.eligible_close);
+      const auto closed = kernel.close_operation(
+          id, revision,
+          close_request_for(assessment, TestRequestKey("request.unpublished.close"),
+                            "program_runner", "close", /*exact=*/true));
+      ASSERT_TRUE(closed.ok()) << ErrorJson(closed.error());
+      EXPECT_TRUE(closed.value().accepted);
+      publisher.Release();
+      continue;
+    }
+    const auto request = recovery_request_for(
+        "request.unpublished.retry", RecoveryAction::kRetryMotionFromCurrentState, assessment);
+    engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
+    ExpectRefused(kernel.apply_operation_recovery_action(id, revision, request),
+                  ErrorReason::operation_recovery_stale);
+    EXPECT_EQ(engine.recovery_action_calls, 0);
+
+    publisher.Release();
+    const auto published = published_recovery(kernel, id);
+    ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
+    ASSERT_EQ(published.value().assessment.assessment_revision, 7U);
+    const auto recovered = kernel.apply_operation_recovery_action(id, revision, request);
+    ASSERT_TRUE(recovered.ok()) << ErrorJson(recovered.error());
+    EXPECT_TRUE(recovered.value().accepted);
+  }
+}
+
+// The assessment published while the operation ran is hidden once it ended.
+// Neither its number nor the one the next publication will have is accepted
+// before that publication.
+TEST(ResourceAddressedExecutionKernelTest, ARecoveryOnAnAssessmentFromBeforeTheEndIsStale) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, default_journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  const auto accepted = kernel.execute(motion_operation("request.hidden"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  const auto id = accepted.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  const auto running = published_recovery(kernel, id);
+  ASSERT_TRUE(running.ok()) << ErrorJson(running.error());
+
+  HeldSettlementCall publisher;
+  engine.recovery_assessment_read_hook = [hold = publisher.Blocker(),
+                                          caller = std::this_thread::get_id()] {
+    if (std::this_thread::get_id() != caller) hold();
+  };
+  const auto stopped = kernel.stop(stop_request("request.hidden.stop", accepted.value(), 1U));
+  ASSERT_TRUE(wait_stop_complete(kernel, stopped.event_id));
+  ASSERT_TRUE(StopControlExecutorTestAccess::DrainStopControl(kernel));
+  ASSERT_TRUE(publisher.Entered());
+  ASSERT_FALSE(kernel.get_operation_recovery_assessment(id).ok());
+  const auto reading = StopControlExecutorTestAccess::ReadRecovery(kernel, id);
+  ASSERT_TRUE(reading.ok()) << ErrorJson(reading.error());
+  const auto revision = reading.value().projection.operation_revision;
+  auto request = recovery_request_for("request.hidden.replan",
+                                      RecoveryAction::kReplanFromStoppedState,
+                                      reading.value().projection.assessment);
+  engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
+  ExpectRefused(kernel.apply_operation_recovery_action(id, revision, request),
+                ErrorReason::operation_recovery_stale);
+  request.expected_assessment_revision = running.value().assessment.assessment_revision;
+  ExpectRefused(kernel.apply_operation_recovery_action(id, revision, request),
+                ErrorReason::operation_recovery_stale);
+  EXPECT_EQ(engine.recovery_action_calls, 0);
+
+  publisher.Release();
+  const auto published = published_recovery(kernel, id);
+  ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
+  request = recovery_request_for("request.hidden.replan", RecoveryAction::kReplanFromStoppedState,
+                                 published.value().assessment);
+  const auto replanned = kernel.apply_operation_recovery_action(id, revision, request);
+  ASSERT_TRUE(replanned.ok()) << ErrorJson(replanned.error());
+  EXPECT_TRUE(replanned.value().accepted);
 }
 }  // namespace
 
@@ -39134,7 +39511,7 @@ TEST(ResourceAddressedExecutionKernelPlanningPoolTest,
   pool->Release();
   EXPECT_EQ(pool->held(), 0U);
   EXPECT_EQ(engine.prepare_motion_calls, 1);  // the newcomer's only
-  EXPECT_EQ(engine.recovery_action_calls, 0);  // nothing was prepared to close
+  EXPECT_EQ(engine.close_calls, 0);  // nothing was prepared to close
   EXPECT_EQ(engine.execute_calls, 1);
   const auto source = kernel.get_operation_state(original.value().operation_id);
   ASSERT_TRUE(source.ok());

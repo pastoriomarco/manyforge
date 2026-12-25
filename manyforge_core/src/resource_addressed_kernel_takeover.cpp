@@ -1431,14 +1431,9 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
           // session before the parent's settled owner CAS. Reuse its exact
           // motion-free close; pending-only retirement cannot close it.
           if (!assessment.eligible_close) return Result<bool>::Ok(false);
-          KernelRecoveryActionRequestDTO request;
-          request.request_key = close_key;
-          request.action = RecoveryAction::kCloseOperation;
-          request.principal_id = "kernel.motion_takeover";
-          request.reason = "cancelled_before_owner_transfer";
-          bind_recovery_request(request, assessment);
-          const auto closed = local_engine->apply_recovery_action(request);
-          if (closed.request_key != request.request_key || closed.action != request.action)
+          const auto closed = local_engine->close_execution(close_request_for(
+              assessment, close_key, "kernel.motion_takeover", "cancelled_before_owner_transfer"));
+          if (closed.request_key != close_key)
             return reject<bool>(ErrorReason::motion_takeover_close_identity_mismatch, ErrorCode::kInvariantViolation);
           if (!closed.accepted) return Result<bool>::Ok(false);
           local_closed = true;
@@ -1760,16 +1755,11 @@ Result<void> ResourceAddressedExecutionKernel::advance_unsent_motion_takeover(
     const auto assessment = engine->get_recovery_assessment();
     if (assessment.execution_id != source_id || !assessment.eligible_close)
       return Result<void>::Ok();
-    KernelRecoveryActionRequestDTO request;
-    request.request_key = close_key;
-    request.action = RecoveryAction::kCloseOperation;
-    request.principal_id = "kernel.motion_takeover";
-    request.reason = "superseded_before_dispatch";
-    bind_recovery_request(request, assessment);
     // Common local motion-free closure owns joins and membership cleanup. It
     // may return not eligible while the worker's terminal publication unwinds.
-    const auto closed = engine->apply_recovery_action(request);
-    if (closed.request_key != request.request_key || closed.action != request.action)
+    const auto closed = engine->close_execution(close_request_for(
+        assessment, close_key, "kernel.motion_takeover", "superseded_before_dispatch"));
+    if (closed.request_key != close_key)
       return reject<void>(ErrorReason::motion_takeover_close_identity_mismatch, ErrorCode::kInvariantViolation);
     if (!closed.accepted) return Result<void>::Ok();
   }

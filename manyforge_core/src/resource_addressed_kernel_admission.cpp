@@ -353,7 +353,7 @@ bool ResourceAddressedExecutionKernel::stopped_gripper_cancel_pending(
                                         participant.binding.value().command_target_id.value());
   }
   return std::any_of(cancelled_commands.begin(), cancelled_commands.end(), [](const auto& command) {
-    return command.first->get_gripper_status(command.second).cancellation_pending;
+    return command.first->AdvanceGripperCommand(command.second).cancellation_pending;
   });
 }
 

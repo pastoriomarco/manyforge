@@ -241,6 +241,11 @@ void AcceptRecovery(OwnerRig &rig, const std::uint64_t request) {
   rig.Result(request, SampleValue("apply_operation_recovery_accepted"));
 }
 
+/// The host's acceptance of a close (sample `close_operation_accepted`).
+void AcceptClose(OwnerRig &rig, const std::uint64_t request) {
+  rig.Result(request, SampleValue("close_operation_accepted"));
+}
+
 // No real-producer sample exists yet for these answers (fixtures/
 // real_producers/l1/manifest.json has none); the rig's answers are used:
 // `cancel` -> {"outcome": "cancelling"} (execution_host_engine_elements.cpp
@@ -533,9 +538,16 @@ class CellRun {
   }
   void AnswerCloses() {
     OwnerRig &rig = *rig_;
-    for (const auto *close : rig.Sent("apply_operation_recovery"))
+    for (const auto *close : rig.Sent("close_operation"))
       if (answered_.insert(close->request_id).second)
-        AcceptRecovery(rig, close->request_id);
+        AcceptClose(rig, close->request_id);
+  }
+  /// The replans a Resume sends.
+  void AnswerRecoveries() {
+    OwnerRig &rig = *rig_;
+    for (const auto *recovery : rig.Sent("apply_operation_recovery"))
+      if (answered_.insert(recovery->request_id).second)
+        AcceptRecovery(rig, recovery->request_id);
   }
 
   /// The target's recorded Stop outcome as the run owner shows it: its
@@ -580,6 +592,7 @@ class CellRun {
       return prefix + "refused:" + std::string(rig.progress.ended.at(row)->code());
     rig.AnswerAttention();
     AnswerCloses();
+    AnswerRecoveries();
     for (const auto *release : rig.Sent("release_program_selection"))
       if (answered_.insert(release->request_id).second)
         rig.engine.Answer(release->request_id);
@@ -980,8 +993,8 @@ TEST(E12StopOutcomeTable, AHaltRecordsAnEndedChildsResultAndReturnsTheParentAtEx
   PostInterrupted(rig, "arm_move");
   halt.stopping = {};
   PostScope(rig, halt);
-  ASSERT_EQ(rig.Sent("apply_operation_recovery").size(), 1U);  // the close, during the Halt
-  AcceptRecovery(rig, rig.Sent("apply_operation_recovery")[0]->request_id);
+  ASSERT_EQ(rig.Sent("close_operation").size(), 1U);  // the close, during the Halt
+  AcceptClose(rig, rig.Sent("close_operation")[0]->request_id);
   EXPECT_EQ(rig.owner->state(), RunState::kHalted);
   EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "stopped");
   EXPECT_EQ(rig.Hold("arm_move"), nullptr);
@@ -1014,8 +1027,8 @@ TEST(E12StopOutcomeDefects, AChildItsParentEndedIsNotRecordedAsAnOperatorHold) {
   rig.Result(rig.Sent("cancel")[0]->request_id, {{"outcome", Text("cancelling")}});
   PostAssessment(rig, "arm_move", "ordinary_operator_stop", false);
   PostInterrupted(rig, "arm_move");
-  for (const auto *close : rig.Sent("apply_operation_recovery"))
-    AcceptRecovery(rig, close->request_id);
+  for (const auto *close : rig.Sent("close_operation"))
+    AcceptClose(rig, close->request_id);
   EXPECT_EQ(rig.owner->state(), RunState::kFailed);
   EXPECT_EQ(rig.Hold("arm_move"), nullptr);
   EXPECT_NE(rig.owner->NodeStatuses().at("arm_move"), "failed");
@@ -1040,8 +1053,8 @@ TEST(E12StopOutcomeDefects, AProgramStopRecordsNoOperatorHold) {
     PostAssessment(rig, node, "ordinary_operator_stop", false);
   for (const auto *node : {"arm_move", "tool_move"})
     PostInterrupted(rig, node);
-  for (const auto *close : rig.Sent("apply_operation_recovery"))
-    AcceptRecovery(rig, close->request_id);
+  for (const auto *close : rig.Sent("close_operation"))
+    AcceptClose(rig, close->request_id);
   end.stopping = {};
   PostScope(rig, end);
   ASSERT_EQ(rig.owner->state(), RunState::kStopped);
@@ -1088,8 +1101,8 @@ void ProgramEndSettles(OwnerRig &rig, const bool posted = false) {
     PostAssessment(rig, node, "ordinary_operator_stop", false);
   for (const auto *node : {"arm_move", "tool_move"})
     PostInterrupted(rig, node);
-  for (const auto *close : rig.Sent("apply_operation_recovery"))
-    AcceptRecovery(rig, close->request_id);
+  for (const auto *close : rig.Sent("close_operation"))
+    AcceptClose(rig, close->request_id);
   end.stopping = {};
   PostScope(rig, end);
 }
@@ -1210,9 +1223,9 @@ TEST(E12StopOutcomeDefects, APublicationFaultAfterAnOperatorStopKeepsTheStopAndI
 }
 
 void AnswerAllCloses(OwnerRig &rig, std::set<std::uint64_t> &answered) {
-  for (const auto *close : rig.Sent("apply_operation_recovery"))
+  for (const auto *close : rig.Sent("close_operation"))
     if (answered.insert(close->request_id).second)
-      AcceptRecovery(rig, close->request_id);
+      AcceptClose(rig, close->request_id);
 }
 
 TEST(BinPickTemplateStop, AProgramStopThatDoesNotHoldThePickFailsItAndMarkPartFailedRuns) {

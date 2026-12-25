@@ -1201,10 +1201,11 @@ TEST(PlanningNode, NamedPlanningOutputReusesResolvedNumericToolPosition) {
 
 /// The failure assessment that makes the close of a final failure eligible
 /// (the node's recovery_assessment fact, test_node_actions.cpp's pattern).
-[[nodiscard]] CanonicalValue::Object CloseAssessment(const std::int64_t revision, const bool eligible_close) {
+[[nodiscard]] CanonicalValue::Object CloseAssessment(const std::int64_t revision, const bool eligible_close,
+                                                      const std::string &state = "failed") {
   // F4 in its full form (operation_oracle_support.hpp).
   return FullAssessmentValue(
-      FullOperation(4, 1, "failed"),
+      FullOperation(4, 1, state),
       FullRecoveryAssessment({{"assessment_revision", Int(revision)},
                               {"execution_state", Text("Failed")},
                               {"eligible_close", Flag(eligible_close)},
@@ -1215,26 +1216,40 @@ TEST(PlanningNode, NamedPlanningOutputReusesResolvedNumericToolPosition) {
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_close_operation_is_fenced_without_a_fresh_attempt_and_retires_the_task
-// The final failure is closed at its assessment revision, with no fresh
-// attempt flag and no stop certificate fields.
+// Changed: the final failure's close names no assessment revision unless the
+// operation requires intervention; it carries no recovery action.
 TEST(MotionControlResult, CloseOperationIsFencedWithoutAFreshAttemptAndRetiresTheTask) {
-  Bench bench({OutcomeKeyOf()});
-  auto action = bench.rig.Make("motion.move_to_pose", MovePoseParams());
-  auto context = bench.rig.Context();
-  ASSERT_TRUE(action->Enter(context).running());
-  const RequestRef first = context.LastRef();
-  ASSERT_TRUE(JudgeAct(*action, context, FactOf(first, "operation_assessment", CloseAssessment(3, true))).running());
-  const LeafStep failed = JudgeAct(*action, context, ResultOf(context, first, SubmitResultOf({{"outcome", Text("failed")},
-                                                                  {"terminal_error", Obj({{"code", Text("planning_failed")}, {"details", Obj({})}, {"producer", Text("kernel")}})}})));
-  ASSERT_TRUE(failed.failed());
-  ASSERT_FALSE(bench.rig.after.requests.empty());
-  const SentRequest &close = bench.rig.after.requests.back();
-  EXPECT_EQ(close.command, "apply_operation_recovery");
-  const Object &request = M(close, "request").as_object();
-  EXPECT_EQ(Member(request, "action"), Text("close_operation"));
-  EXPECT_EQ(Member(request, "expected_assessment_revision"), Int(3));
-  EXPECT_EQ(FindMember(request, "fresh_motion_attempt"), nullptr);
-  EXPECT_EQ(FindMember(request, "expected_stop_certificate_id"), nullptr);
+  for (const std::string state : {"failed", "intervention_required"}) {
+    SCOPED_TRACE(state);
+    Bench bench({OutcomeKeyOf()});
+    auto action = bench.rig.Make("motion.move_to_pose", MovePoseParams());
+    auto context = bench.rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    const RequestRef first = context.LastRef();
+    ASSERT_TRUE(
+        JudgeAct(*action, context, FactOf(first, "operation_assessment", CloseAssessment(3, true, state))).running());
+    const LeafStep failed =
+        JudgeAct(*action, context,
+                 ResultOf(context, first,
+                          SubmitResultOf({{"outcome", Text("failed")},
+                                          {"terminal_error", Obj({{"code", Text("planning_failed")},
+                                                                  {"details", Obj({})},
+                                                                  {"producer", Text("kernel")}})}})));
+    ASSERT_TRUE(failed.failed());
+    ASSERT_FALSE(bench.rig.after.requests.empty());
+    const SentRequest &close = bench.rig.after.requests.back();
+    EXPECT_EQ(close.command, "close_operation");
+    EXPECT_EQ(FindMember(close.members, "request"), nullptr);
+    EXPECT_EQ(FindMember(close.members, "action"), nullptr);
+    EXPECT_EQ(M(close, "principal_id"), Text("program_runner"));
+    EXPECT_EQ(M(close, "expected_control_command_epoch"), Int(1));
+    EXPECT_EQ(M(close, "expected_execution_id"), Int(9));
+    const auto *revision = FindMember(close.members, "expected_assessment_revision");
+    ASSERT_EQ(revision != nullptr, state == "intervention_required");
+    if (revision != nullptr) {
+      EXPECT_EQ(*revision, Int(3));
+    }
+  }
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_a_refused_close_keeps_the_operation_retained_for_reset

@@ -1333,8 +1333,12 @@ RunOwner::FailureClose RunOwner::FailureCloseRequest(const RecoveryOffer &offer,
       RecoveryRowOf(record.request_type) == link::L1Request::NONE || offer.assessment == nullptr ||
       !offer.assessment->eligible_close())
     return out;
-  out.request = OperationRecovery(record, *offer.assessment, link::RecoveryAction::close_operation, request_key,
-                                  "Program node finished with a failure");
+  out.request = OperationRequest(record, *offer.assessment, OwnerRequest::Kind::kOperationClose,
+                                 link::L1Request::target_close_operation, request_key,
+                                 "Program node finished with a failure");
+  if (row->operation()->state() == link::OperationStateName::intervention_required ||
+      offer.assessment->execution_state() == link::ExecutionState::InterventionRequired)
+    out.request->expected_assessment_revision = offer.assessment->assessment_revision();
   return out;
 }
 
@@ -1342,19 +1346,26 @@ RunOwner::OwnerRequest RunOwner::OperationRecovery(const NodeRecord &record,
                                                    const link::RecoveryAssessment &assessment,
                                                    const link::RecoveryAction action, const std::string &request_key,
                                                    const std::string_view reason) {
-  // production_ports.py `_build_operation_recovery`: the node's operation at
-  // the row's revision, fenced on the assessment it was judged with.
+  OwnerRequest out = OperationRequest(record, assessment, OwnerRequest::Kind::kOperationRecovery,
+                                      RecoveryRowOf(record.request_type), request_key, reason);
+  out.action = action;
+  out.expected_assessment_revision = assessment.assessment_revision();
+  return out;
+}
+
+RunOwner::OwnerRequest RunOwner::OperationRequest(const NodeRecord &record,
+                                                  const link::RecoveryAssessment &assessment,
+                                                  const OwnerRequest::Kind kind, const link::L1Request request_row,
+                                                  const std::string &request_key, const std::string_view reason) {
   const link::OperationAssessmentValue *row = record.rows.assessment.get();
   OwnerRequest out;
-  out.kind = OwnerRequest::Kind::kOperationRecovery;
-  out.row = RecoveryRowOf(record.request_type);
+  out.kind = kind;
+  out.row = request_row;
   out.component_id = record.component_id;
   out.command_target_id = record.command_target_id;
   out.operation_id = row->operation_id();
   out.expected_operation_revision = row->operation()->operation_revision();
   out.request_key = request_key;
-  out.action = action;
-  out.expected_assessment_revision = assessment.assessment_revision();
   out.expected_control_command_epoch = assessment.control_command_epoch();
   out.expected_execution_id = assessment.execution_id();
   out.reason = std::string(reason);
@@ -2072,10 +2083,15 @@ std::variant<RequestRef, TypedError> RunOwner::SendRequest(const OwnerRequest &r
   link::CheckProgramNodeMotionAttentionCommandIn attention;
   link::OperationRecoveryRequestIn recovery;
   link::ApplyOperationRecoveryCommandIn apply;
+  link::CloseOperationCommandIn close;
   link::ProgramRunEndIntentIn end;
   link::StopProgramRunCommandIn stop_run;
   std::array<char, 20U> revision{};
   OutgoingRequest::L1 frame;
+  if (request.component_id.has_value())
+    frame.element.component_id = *request.component_id;
+  if (request.command_target_id.has_value())
+    frame.element.command_target_id = *request.command_target_id;
   switch (request.kind) {
     case Kind::kStartSelection:
     case Kind::kReleaseSelection:
@@ -2142,7 +2158,7 @@ std::variant<RequestRef, TypedError> RunOwner::SendRequest(const OwnerRequest &r
       recovery.request_key = request.request_key;
       recovery.action = request.action;
       recovery.principal_id = "program_runner";
-      recovery.expected_assessment_revision = request.expected_assessment_revision;
+      recovery.expected_assessment_revision = *request.expected_assessment_revision;
       recovery.expected_control_command_epoch = request.expected_control_command_epoch;
       recovery.expected_execution_id = request.expected_execution_id;
       recovery.reason = request.reason;
@@ -2150,11 +2166,18 @@ std::variant<RequestRef, TypedError> RunOwner::SendRequest(const OwnerRequest &r
       apply.operation_id = request.operation_id;
       apply.expected_operation_revision = request.expected_operation_revision;
       apply.request = &recovery;
-      if (request.component_id.has_value())
-        frame.element.component_id = *request.component_id;
-      if (request.command_target_id.has_value())
-        frame.element.command_target_id = *request.command_target_id;
       frame.body = {request.row, &apply};
+      break;
+    case Kind::kOperationClose:
+      close.operation_id = request.operation_id;
+      close.expected_operation_revision = request.expected_operation_revision;
+      close.request_key = request.request_key;
+      close.principal_id = "program_runner";
+      close.expected_assessment_revision = request.expected_assessment_revision;
+      close.expected_control_command_epoch = request.expected_control_command_epoch;
+      close.expected_execution_id = request.expected_execution_id;
+      close.reason = request.reason;
+      frame.body = {request.row, &close};
       break;
     case Kind::kStopRun:
       // Today's members (production_ports.py 3857-3865): {request_context,
@@ -2263,7 +2286,9 @@ void RunOwner::OnAnswer(const RequestRef request, const LinkFrame &frame) {
     case Pending::For::kContinueClose: {
       // production_ports.py `_close_task`: closed only when the Kernel
       // accepted it (the outcome is nested under `result`).
-      const link::ApplyOperationRecoveryReply *reply = refusal.has_value() ? nullptr : RecoveryReplyOf(frame);
+      const link::CloseOperationReply *reply =
+          refusal.has_value() || frame.l1_result() == nullptr ? nullptr
+                                                              : frame.l1_result()->value_as_target_close_operation();
       const bool closed = reply != nullptr && reply->result()->accepted();
       if (!closed) {
         TypedError cause = refusal.has_value() ? std::move(*refusal)
@@ -3057,7 +3082,9 @@ void RunOwner::NoteRecoveryRetirement(NodeRecord &record, const OwnerRequest &re
   // release can be tried again without recovering the operation a second
   // time (its row's `resident` reads false until the next row).
   const auto *row = record.rows.assessment.get();
-  if (row != nullptr && request.kind == OwnerRequest::Kind::kOperationRecovery &&
+  if (row != nullptr &&
+      (request.kind == OwnerRequest::Kind::kOperationRecovery ||
+       request.kind == OwnerRequest::Kind::kOperationClose) &&
       row->operation_id() == request.operation_id)
     record.retired = true;
 }
@@ -4377,11 +4404,9 @@ void RunOwner::AfterResult(const NodeAttempt &attempt, const LinkId link, Outgoi
   // failure keeps its failed operation live for the operator: its close
   // waits for Continue.
   if (const auto *l1 = std::get_if<OutgoingRequest::L1>(&request.frame);
-      l1 != nullptr && l1->body.type == link::L1Request::target_apply_operation_recovery) {
-    const auto *body = static_cast<const link::ApplyOperationRecoveryCommandIn *>(l1->body.value);
+      l1 != nullptr && l1->body.type == link::L1Request::target_close_operation) {
     const auto leaf = setup_.leaves.find(attempt.node_instance_id);
-    if (body != nullptr && body->request != nullptr && body->request->action == link::RecoveryAction::close_operation &&
-        leaf != setup_.leaves.end() && leaf->second.recovery_policy == RecoveryPolicy::kPauseForOperator)
+    if (leaf != setup_.leaves.end() && leaf->second.recovery_policy == RecoveryPolicy::kPauseForOperator)
       return;
   }
   Pending pending;

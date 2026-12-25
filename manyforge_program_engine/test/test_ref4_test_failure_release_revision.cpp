@@ -44,7 +44,7 @@ struct TwoHolds {
     // `accepted` breaks the link rules, event_loop.cpp Admit). The closed
     // RecoveryAssessment has no `acknowledged_non_moving` (test input).
     // OD-499 (63) R1: the Kernel still holds the failed operation
-    // (`resident`), so Continue closes it (`apply_operation_recovery`).
+    // (`resident`), so Continue closes it (`close_operation`).
     rig.FailOperations({rig.Last("submit")->request_id}, "planning_failed", true);
   }
   /// The cycle's `execution_control_revision`, as the frame publishes it
@@ -81,7 +81,7 @@ TEST(FailureReleaseRevisionReference, ANewReleaseOfAnAlreadyReleasedHoldDoesNotA
                   {"action_id", Text("continue_with_failure")}},
                  "0123456789abcdef0123456789abcd41");
   EXPECT_EQ(holds.Revision(), before);
-  holds.rig.AnswerHost("apply_operation_recovery", {{"result", CanonicalValue(Object{{"accepted", CanonicalValue(true)}})}});
+  holds.rig.AnswerHost("close_operation", {{"result", CanonicalValue(Object{{"accepted", CanonicalValue(true)}})}});
   ASSERT_TRUE(holds.rig.replies.refused.empty());
   const std::uint64_t after_release = holds.Revision();
   ASSERT_EQ(after_release, before + 1U);

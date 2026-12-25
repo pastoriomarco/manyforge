@@ -526,7 +526,7 @@ TEST(RunAllocations, EveryCommandJudgedDuringAHaltIsActedOnAtExecute_OD470au) {
   using test::Int;
   using test::Obj;
   using test::Text;
-  return Obj({{"allowed_actions", Arr({Text("close_operation")})}, {"assessed_at_ns", Int(0)},
+  return Obj({{"allowed_actions", Arr({Text("reset_cycle")})}, {"assessed_at_ns", Int(0)},
               {"assessment_revision", Int(1)}, {"backend_stop_confirmed", Flag(false)},
               {"containing_stage_id", Text("")}, {"control_command_epoch", Int(1)},
               {"eligible_close", Flag(eligible_close)}, {"evidence_refs", Arr({})}, {"execution_id", Int(9)},
@@ -610,7 +610,7 @@ TEST(RunAllocations, JudgingAMotionsResultAndF4RowsAllocatesNothing_C2) {
   EXPECT_EQ(made, 0U);
   // Acted on: the decidable row decides the retry's close.
   ASSERT_TRUE(action->Act(context).running());
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(context.Last().command, "close_operation");
 }
 
 // OD-511, OD-510 (2): the run owner's arrival path. Its node's F4 row and

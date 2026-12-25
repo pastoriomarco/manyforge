@@ -728,7 +728,7 @@ struct OwnerRig {
   void SettleInterrupted(const std::string &node) {
     const std::uint64_t id = Submit(node);
     const CanonicalValue id_val = IntegerValue(static_cast<std::int64_t>(id));
-    const std::size_t closes_before = Sent("apply_operation_recovery").size();
+    const std::size_t closes_before = Sent("close_operation").size();
     Accept(id);
     PostFact(engine,
         "operation_assessment", {{"request_id", id_val}},
@@ -745,7 +745,7 @@ struct OwnerRig {
                {"control_command_epoch", IntegerValue(3)},
                {"execution_id", IntegerValue(19)}})}});
     engine.Settle();
-    const auto closes = Sent("apply_operation_recovery");
+    const auto closes = Sent("close_operation");
     for (std::size_t i = closes_before; i < closes.size(); ++i)
       Result(closes[i]->request_id, {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
   }

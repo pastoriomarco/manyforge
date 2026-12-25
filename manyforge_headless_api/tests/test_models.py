@@ -2252,12 +2252,10 @@ def _recovery_action(**changes: object) -> dict[str, object]:
     return {**body, **changes}
 
 
-def test_recovery_action_accepts_close_operation() -> None:
-    parsed = OperationRecoveryActionRequest.model_validate(
-        _recovery_action(action="close_operation")
-    )
-    assert parsed.action == "close_operation"
-    for unknown in ("report_final_motion_failure", "Close_operation"):
+def test_recovery_action_refuses_what_is_no_recovery() -> None:
+    parsed = OperationRecoveryActionRequest.model_validate(_recovery_action())
+    assert parsed.action == "retry_motion_from_current_state"
+    for unknown in ("report_final_motion_failure", "close_operation"):
         with pytest.raises(ValidationError):
             OperationRecoveryActionRequest.model_validate(_recovery_action(action=unknown))
 

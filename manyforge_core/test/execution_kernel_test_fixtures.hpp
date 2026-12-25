@@ -2580,6 +2580,17 @@ KernelRecoveryActionResultDTO apply_recovery_action_after_projection(
   std::terminate();
 }
 
+/// An ordinary close: it names the execution, not the assessment.
+inline KernelCloseRequestDTO close_request(const KernelRecoveryAssessmentDTO& assessment) {
+  KernelCloseRequestDTO request;
+  request.request_key = TestRequestKey("test-close");
+  request.principal_id = "program_runner";
+  request.expected_control_command_epoch = assessment.control_command_epoch;
+  request.expected_execution_id = assessment.execution_id;
+  request.reason = "test close";
+  return request;
+}
+
 CollisionPipelineResourceOwners make_owned_collision_pipeline_resources() {
   auto publisher = std::make_shared<MockCollisionWorldPublisher>();
   publisher->current_snapshot =

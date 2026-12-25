@@ -5,7 +5,7 @@
 //   `operation_assessment` when `Result` arrives before F4, then closes and
 //   retries (`v2_owner.py:2692-2700`).
 // - Item 4: `motion.move_until_signal` waits for settled F4 and for
-//   `apply_operation_recovery` (`close_operation`) to complete before
+//   `close_operation` to complete before
 //   succeeding (`v2_owner.py:2988-2993, 3015-3018, 3043-3054`).
 
 #include "node_action_test_support.hpp"
@@ -160,13 +160,13 @@ TEST(Dx4306ExamplesFixes, MotionAutomaticRetryWaitsForLateF4AssessmentBeforeDeci
                                            RetryAssessment(false, "planning_no_effect", true)))
                   .running());
 
-  // Settled F4 arrives: sends `apply_operation_recovery` (`close_operation`) for retry.
+  // Settled F4 arrives: sends `close_operation` for retry.
   const LeafStep after_f4 = JudgeAct(*action,
       context, CompleteFactOf(first, "operation_assessment",
                       RetryAssessment(true, "planning_no_effect", false)));
   ASSERT_TRUE(after_f4.running());
   ASSERT_EQ(context.sent.size(), 2U);
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(context.Last().command, "close_operation");
   const RequestRef close_ref = context.LastRef();
 
   // Close accepted -> enters retry backoff (does not fail the node).
@@ -247,7 +247,7 @@ TEST(Dx4306ExamplesFixes, InterventionEvidenceBeforeTheAssessmentStillRetries) {
                       RetryAssessment(true, "planning_no_effect", false)));
   ASSERT_TRUE(after_f4.running());
   ASSERT_EQ(context.sent.size(), 2U);
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(context.Last().command, "close_operation");
   const LeafStep after_close = JudgeAct(*action,
       context, CompleteResultOf(context, context.LastRef(), {{"result", Obj({{"accepted", Flag(true)}})}}));
   ASSERT_TRUE(after_close.running());
@@ -298,7 +298,7 @@ TEST(Dx4306ExamplesFixes, InterventionEvidenceWithAPendingAssessmentWaitsThenRet
                       RetryAssessment(true, "planning_no_effect", false, "intervention_required")));
   ASSERT_TRUE(after_f4.running());
   ASSERT_EQ(context.sent.size(), 2U);
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(context.Last().command, "close_operation");
   const LeafStep after_close = JudgeAct(*action,
       context, CompleteResultOf(context, context.LastRef(), {{"result", Obj({{"accepted", Flag(true)}})}}));
   ASSERT_TRUE(after_close.running());
@@ -350,7 +350,7 @@ TEST(Dx4306ExamplesFixes, InterruptMotionWaitsForF4AndCloseBeforeSucceeding) {
                              {"execution_id", Int(2)}})}}));
   ASSERT_TRUE(after_f4.running());
   ASSERT_EQ(context.sent.size(), 2U);
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(context.Last().command, "close_operation");
   EXPECT_TRUE(rig.after.requests.empty());
 
   // Once close_operation is accepted, the node succeeds and the robot is free.
@@ -435,7 +435,7 @@ TEST(Dx4306ExamplesFixes, InterruptMotionWaitsForTheAssessmentOfAResidentStopped
       } else {
         ASSERT_TRUE(fact(row(true, assessment("action_required", true))).running());
         ASSERT_EQ(context.sent.size(), 2U);
-        EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+        EXPECT_EQ(context.Last().command, "close_operation");
         EXPECT_TRUE(JudgeAct(*action, context,
                              CompleteResultOf(context, context.LastRef(),
                                               {{"result", Obj({{"accepted", Flag(true)}})}}))
@@ -494,7 +494,7 @@ TEST(Dx4306ExamplesFixes, MotionAutomaticRetryReResolvesBlackboardGoalBeforeRetr
   ASSERT_TRUE(JudgeAct(*action, context, CompleteFactOf(first, "operation_assessment",
                                            RetryAssessment(true, "planning_no_effect", false)))
                   .running());
-  ASSERT_EQ(context.Last().command, "apply_operation_recovery");
+  ASSERT_EQ(context.Last().command, "close_operation");
   const LeafStep backoff = JudgeAct(*action,
       context, CompleteResultOf(context, context.LastRef(), {{"result", Obj({{"accepted", Flag(true)}})}}));
   ASSERT_TRUE(backoff.running());
@@ -586,7 +586,7 @@ TEST(Dx4306ExamplesFixes, MotionAutomaticRetryIgnoresPreTerminalNullAssessmentAn
                                            RetryAssessment(true, "planning_no_effect", false, "failed")))
                   .running());
   ASSERT_EQ(context.sent.size(), 2U);
-  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+  EXPECT_EQ(context.Last().command, "close_operation");
 
   // 5. Close accepted -> enters 1.0s retry backoff; sibling updates `trial.goal` -> O5 check -> retry submits 0.25.
   const LeafStep backoff = JudgeAct(*action,

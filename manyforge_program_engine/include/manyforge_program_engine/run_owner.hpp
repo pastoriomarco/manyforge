@@ -706,6 +706,7 @@ class RunOwner final : public RunObserver,
       kMockPause,
       kAttention,
       kOperationRecovery,
+      kOperationClose,
       kStopRun,
     } kind{Kind::kNone};
     /// Selections: the group ids; a Mock pause: the held node ids.
@@ -718,14 +719,15 @@ class RunOwner final : public RunObserver,
     // kMockPause.
     bool paused{false};
     std::uint64_t run_revision{};
-    // kOperationRecovery.
+    // kOperationRecovery, kOperationClose.
     link::L1Request row{link::L1Request::NONE};
     std::optional<std::string> component_id;
     std::optional<std::string> command_target_id;
     std::uint64_t operation_id{};
     std::uint64_t expected_operation_revision{};
-    link::RecoveryAction action{};
-    std::uint64_t expected_assessment_revision{};
+    link::RecoveryAction action{};  // kOperationRecovery
+    /// A close names it only for an operation that requires intervention.
+    std::optional<std::uint64_t> expected_assessment_revision;
     std::uint64_t expected_control_command_epoch{};
     std::uint64_t expected_execution_id{};
     std::string reason;
@@ -897,8 +899,14 @@ class RunOwner final : public RunObserver,
     bool names_operation{false};
     std::optional<OwnerRequest> request;
   };
-  /// The node's own operation's `apply_operation_recovery` (its row's
-  /// operation and revision; the record has its F4 row and its element).
+  /// A request on the node's own operation: its row's operation and revision,
+  /// fenced on the assessment's execution (the record has its F4 row and its
+  /// element).
+  [[nodiscard]] static OwnerRequest OperationRequest(const NodeRecord &record,
+                                                     const link::RecoveryAssessment &assessment,
+                                                     OwnerRequest::Kind kind, link::L1Request row,
+                                                     const std::string &request_key, std::string_view reason);
+  /// Its `apply_operation_recovery`.
   [[nodiscard]] static OwnerRequest OperationRecovery(const NodeRecord &record,
                                                       const link::RecoveryAssessment &assessment,
                                                       link::RecoveryAction action, const std::string &request_key,

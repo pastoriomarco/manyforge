@@ -136,8 +136,8 @@ class StopControlExecutorTestAccess final {
   /// The Kernel's own close on `reading`.
   template <typename Reading>
   static auto CloseForCleanup(ResourceAddressedExecutionKernel& kernel, const OperationNumber& id,
-                              Reading reading) {
-    return kernel.close_for_cleanup(id, std::move(reading), "test", "test");
+                              Reading reading, const bool exact) {
+    return kernel.close_for_cleanup(id, std::move(reading), "test", "test", exact);
   }
   /// Leaves an ended operation as a newcomer preempted it: every reconcile
   /// pass closes it as soon as it can.
@@ -634,12 +634,10 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     if (settle_contained_failure_as_ack) recovery_assessment.eligible_close = true;
     recovery_assessment.stop_event_id = stop_event_id.value();
     recovery_assessment.backend_stop_confirmed = true;
-    recovery_assessment.allowed_actions = settle_contained_failure_as_ack
-                                              ? std::vector<RecoveryAction>{RecoveryAction::kResetCycle,
-                                                                           RecoveryAction::kCloseOperation}
-                                              : std::vector<RecoveryAction>{
-                                                    RecoveryAction::kReplanFromStoppedState,
-                                                    RecoveryAction::kResetCycle};
+    recovery_assessment.allowed_actions = {RecoveryAction::kResetCycle};
+    if (!settle_contained_failure_as_ack)
+      recovery_assessment.allowed_actions.insert(recovery_assessment.allowed_actions.begin(),
+                                                 RecoveryAction::kReplanFromStoppedState);
     auto settlement = AddressedParticipantStopSettlementDTO{
         request.execution_id,     stop_event_id,
         stage.operation_id,       stage.participant_id,
@@ -1734,6 +1732,16 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     return IResolvedParticipantExecutionEngine::apply_recovery_action(request);
   }
 
+  /// Refuses by default; `accept_close` accepts any request.
+  KernelCloseResultDTO close_execution(const KernelCloseRequestDTO& request) override {
+    ++close_calls;
+    last_close_request = request;
+    if (close_hook) close_hook();
+    if (throw_during_close) throw std::runtime_error("injected close failure");
+    if (accept_close) return {request.request_key, true, {}, std::nullopt};
+    return IResolvedParticipantExecutionEngine::close_execution(request);
+  }
+
   SubscriptionHandle subscribe_events(EventCallback callback) override {
     if (subscribe_hook) subscribe_hook();
     std::lock_guard lock(callbacks_mutex_);
@@ -1968,6 +1976,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   std::atomic<int> runtime_scale_calls{};
   mutable std::atomic<int> recovery_assessment_calls{};
   std::atomic<int> recovery_action_calls{};
+  std::atomic<int> close_calls{};
   std::atomic<int> retire_rebuilt_unknown_calls{};
   bool rebuilt_unknown_retirement_allowed{};
   std::uint64_t rebuilt_unknown_source_id{};
@@ -2089,8 +2098,11 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   /// Runs once the assessment is read, before the reader has it.
   mutable std::function<void()> recovery_assessment_read_hook;
   std::function<void()> recovery_action_hook;
+  std::function<void()> close_hook;
   std::atomic<bool> throw_during_recovery_assessment{};
   bool throw_during_recovery{};
+  bool throw_during_close{};
+  bool accept_close{};
   /// Written directly only while no operation uses this engine, else through
   /// `change_recovery_assessment`.
   KernelRecoveryAssessmentDTO recovery_assessment{};
@@ -2131,6 +2143,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   std::optional<ResolvedParticipantStopStageDTO> last_stop_stage;
   std::optional<RemainingStopBudgetDTO> last_stop_budget;
   std::optional<KernelRecoveryActionRequestDTO> last_recovery_request;
+  std::optional<KernelCloseRequestDTO> last_close_request;
   std::vector<std::string>* timeline{};
   std::mutex* timeline_mutex{};
 

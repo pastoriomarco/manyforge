@@ -56,10 +56,10 @@ enum class RecoveryClass {
   kOrdinaryProgramStop,
 };
 
-/// Shared recovery and motion-free closure action identifiers. `reset_cycle`
-/// is offer-only: assessments may advertise it
-/// and untrusted wire input may contain it, but ApplyRecoveryAction always
-/// rejects it because the existing cycle Reset route owns execution.
+/// Shared recovery action identifiers. `reset_cycle` is offer-only:
+/// assessments may advertise it and untrusted wire input may contain it, but
+/// ApplyRecoveryAction always rejects it because the existing cycle Reset
+/// route owns execution.
 enum class RecoveryAction {
   kRetryMotionFromCurrentState,
   kAcknowledgeAndContinue,
@@ -68,8 +68,6 @@ enum class RecoveryAction {
   /// Offer-only action. ApplyRecoveryAction always rejects this value because
   /// the existing cycle Reset command is its sole execution path.
   kResetCycle,
-  /// Retire settled ownership without motion, Reset or fault clearance.
-  kCloseOperation,
 };
 
 /// Assessment status published to consumers.
@@ -244,8 +242,11 @@ struct KernelRecoveryActionRequestDTO {
   std::uint64_t expected_execution_id = 0;
   std::string reason;
   /// The addressed owner requires exact captured node scope and effect proof.
-  /// False preserves manual recovery continuation; close_operation requires false.
+  /// False preserves manual recovery continuation.
   bool fresh_motion_attempt{false};
+
+  friend bool operator==(const KernelRecoveryActionRequestDTO&,
+                         const KernelRecoveryActionRequestDTO&) = default;
 };
 
 /// Result of `ApplyRecoveryAction`. On rejection the kernel state,
@@ -254,6 +255,30 @@ struct KernelRecoveryActionRequestDTO {
 struct KernelRecoveryActionResultDTO {
   RequestKey request_key;
   RecoveryAction action = RecoveryAction::kRetryMotionFromCurrentState;
+  bool accepted = false;
+  KernelRecoveryAssessmentDTO resulting_assessment;
+  std::optional<ErrorDTO> error;
+};
+
+/// Retires the ownership of an ended execution or operation: no motion, no
+/// Reset, no fault clearance. The receiver decides on its current facts.
+struct KernelCloseRequestDTO {
+  RequestKey request_key;
+  std::string principal_id;
+  /// Compared exactly when present. Required while the end is unknown
+  /// (intervention required), and sent before an automatic retry.
+  std::optional<std::uint64_t> expected_assessment_revision;
+  std::uint64_t expected_control_command_epoch = 0;
+  std::uint64_t expected_execution_id = 0;
+  std::string reason;
+
+  friend bool operator==(const KernelCloseRequestDTO&, const KernelCloseRequestDTO&) = default;
+};
+
+/// Result of a close. On rejection nothing changed and
+/// `resulting_assessment` is the one it was decided on.
+struct KernelCloseResultDTO {
+  RequestKey request_key;
   bool accepted = false;
   KernelRecoveryAssessmentDTO resulting_assessment;
   std::optional<ErrorDTO> error;

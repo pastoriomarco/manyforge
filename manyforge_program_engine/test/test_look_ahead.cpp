@@ -2484,7 +2484,7 @@ void EffectAnswer(SequenceRig &rig, const std::uint64_t request, const bool succ
 /// `operation_assessment_settled`, `ordinary_operator_stop`, close eligible);
 /// then its `interrupted` result. An ended motion waits, resident, for that
 /// F4 (node_actions.cpp FinishInterruption), then closes its operation; the
-/// close is accepted (real sample `apply_operation_recovery_accepted`).
+/// close is accepted (real sample `close_operation_accepted`).
 void EndBForItsParent(SequenceRig &rig, const std::uint64_t arm) {
   std::vector<SentRequest> cancels;  // B's (copied: answers append sends)
   for (const auto *cancel : rig.Requests("cancel"))
@@ -2505,12 +2505,12 @@ void EndBForItsParent(SequenceRig &rig, const std::uint64_t arm) {
   rig.engine.Settle();
   rig.EndMotion(arm, "target_arm", "interrupted");
   std::vector<SentRequest> closes;
-  for (const auto *close : rig.Requests("apply_operation_recovery"))
+  for (const auto *close : rig.Requests("close_operation"))
     closes.push_back(*close);
   EXPECT_EQ(closes.size(), 1U);  // B's close (its operation is closable)
   for (const SentRequest &close : closes)
     Deliver(rig.engine.loop, CompleteResultFrame(close.link, close.request_id, close.arm,
-                                                 test_fixtures::L1FixtureValue("apply_operation_recovery_accepted")));
+                                                 test_fixtures::L1FixtureValue("close_operation_accepted")));
   rig.engine.Settle();
 }
 

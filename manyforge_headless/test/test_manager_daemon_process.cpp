@@ -6234,8 +6234,7 @@ TEST(ManagerDaemonProcess,
         CanonicalValue(std::move(request_value)), stale_revision);
     ASSERT_EQ(RequiredMember(refused, "ok"), CanonicalValue(false));
     EXPECT_EQ(RequiredText(RequiredMember(refused, "error"), "reason"),
-              flag.value_or(false) ? "operation_recovery_unavailable"
-                                   : "operation_recovery_stale")
+              "operation_recovery_stale")
         << content_identity::canonical_json(refused);
   }
   auto final_failure_request = recovery_request;

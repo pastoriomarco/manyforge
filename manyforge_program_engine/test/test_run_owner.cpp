@@ -711,15 +711,18 @@ TEST(FailurePause, ContinueClosesBeforeReleasingOnlyItsNamedGroup) {
                                                        {"execution_id", IntegerValue(9)}})}});
     rig.engine.Settle();
     ASSERT_EQ(rig.owner->Offers().size(), 1U);
-    auto command = RecoveryAction(rig.owner->Offers().front(), "continue_with_failure");
-    command.emplace_back("request_key", Text("21000000000000000000000000000000"));
-    rig.Command(1U, "apply_recovery_action", std::move(command));
-    const auto closes = rig.Sent("apply_operation_recovery");
+    rig.Command(1U, "apply_recovery_action", RecoveryAction(rig.owner->Offers().front(), "continue_with_failure"));
+    const auto closes = rig.Sent("close_operation");
     ASSERT_EQ(closes.size(), 1U);
-    const auto &close = Member(closes.front()->members, "request").as_object();
-    EXPECT_EQ(Member(close, "action"), Text("close_operation"));
+    // It requires intervention: the close names the assessment it was offered on.
+    const Object &close = closes.front()->members;
+    EXPECT_EQ(Member(close, "operation_id"), id);
+    EXPECT_EQ(Member(close, "expected_operation_revision"), IntegerValue(2));
+    EXPECT_EQ(Member(close, "request_key"), Text("0123456789abcdef0123456789abcdef"));
+    EXPECT_EQ(Member(close, "principal_id"), Text("program_runner"));
     EXPECT_EQ(Member(close, "expected_assessment_revision"), IntegerValue(5));
-    EXPECT_EQ(Member(closes.front()->members, "expected_operation_revision"), IntegerValue(2));
+    EXPECT_EQ(Member(close, "expected_control_command_epoch"), IntegerValue(2));
+    EXPECT_EQ(Member(close, "expected_execution_id"), IntegerValue(9));
     EXPECT_TRUE(rig.Sent("release_program_selection").empty());
     EXPECT_EQ(rig.owner->Offers().size(), 1U);
     if (newer_stop)
@@ -811,8 +814,11 @@ TEST(FailurePause, ContinueOnOneOfTwoHeldFailuresNamesItAsTheParallelsCause) {
     ASSERT_NE(offer, offers.end()) << continued;
     rig.Command(1U, "apply_recovery_action", RecoveryAction(*offer, "continue_with_failure"));
     // Its operation is closed, then its own group released.
-    const auto closes = rig.Sent("apply_operation_recovery");
+    const auto closes = rig.Sent("close_operation");
     ASSERT_EQ(closes.size(), 1U) << continued;
+    // A failure that needs no intervention: the Kernel decides on its own facts.
+    EXPECT_EQ(link::json_view::FindMember(closes.front()->members, "expected_assessment_revision"), nullptr);
+    EXPECT_EQ(Member(closes.front()->members, "expected_execution_id"), IntegerValue(9)) << continued;
     rig.Result(closes.front()->request_id, {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
     const auto releases = rig.Sent("release_program_selection");
     ASSERT_EQ(releases.size(), 1U) << continued;
@@ -925,8 +931,8 @@ TEST(FailurePause, AParallelEndingAHeldFailureResolvesItLikeContinue) {
   });
   ASSERT_NE(arm, offers.end());
   rig.Command(1U, "apply_recovery_action", RecoveryAction(*arm, "continue_with_failure"));
-  ASSERT_EQ(rig.Sent("apply_operation_recovery").size(), 1U);
-  rig.Result(SentAt(rig, "apply_operation_recovery", 0)->request_id,
+  ASSERT_EQ(rig.Sent("close_operation").size(), 1U);
+  rig.Result(SentAt(rig, "close_operation", 0)->request_id,
              {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
   ASSERT_EQ(rig.Sent("release_program_selection").size(), 1U);
   EXPECT_EQ(ReleasedGroups(*SentAt(rig, "release_program_selection", 0)), Arr({Text("arm")}));
@@ -947,11 +953,11 @@ TEST(FailurePause, AParallelEndingAHeldFailureResolvesItLikeContinue) {
   EXPECT_EQ(rig.owner->state(), RunState::kRunning);
   EXPECT_EQ(rig.owner->NodeStatuses().at("tool_move"), "failed");
   EXPECT_FALSE(rig.owner->HoldsResult(MotionLeaf("tool_move")));
-  const auto closes = rig.Sent("apply_operation_recovery");
+  const auto closes = rig.Sent("close_operation");
   ASSERT_EQ(closes.size(), 2U);
   EXPECT_EQ(Member(closes[1]->members, "operation_id"),
             IntegerValue(static_cast<std::int64_t>(rig.Submit("tool_move"))));
-  EXPECT_EQ(Member(Member(closes[1]->members, "request").as_object(), "action"), Text("close_operation"));
+  EXPECT_EQ(link::json_view::FindMember(closes[1]->members, "expected_assessment_revision"), nullptr);
   EXPECT_EQ(rig.Sent("release_program_selection").size(), 1U);  // after the close
   EXPECT_EQ(rig.Submits("free_move"), 0U);  // its group is still held
   rig.Result(closes[1]->request_id, {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
@@ -1000,11 +1006,11 @@ TEST(FailurePause, ARowlessCloseMarksTheRunChangedBeforeItsReleaseIsAnswered) {
   });
   ASSERT_NE(arm, offers.end());
   rig.Command(1U, "apply_recovery_action", RecoveryAction(*arm, "continue_with_failure"));
-  rig.Result(SentAt(rig, "apply_operation_recovery", 0)->request_id,
+  rig.Result(SentAt(rig, "close_operation", 0)->request_id,
              {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
   rig.Scope({"tool_move", "free_move"}, {}, 4U);
   rig.Result(SentAt(rig, "release_program_selection", 0)->request_id, {});
-  const auto closes = rig.Sent("apply_operation_recovery");
+  const auto closes = rig.Sent("close_operation");
   ASSERT_EQ(closes.size(), 2U);
   const std::size_t before = rig.sink.changes;
   rig.Result(closes[1]->request_id, {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
@@ -1028,7 +1034,7 @@ TEST(FailurePause, AProgramStopEndingHeldFailuresClosesAndReleasesNothing) {
   rig.Scope({"arm_move", "tool_move"}, {}, 4U, "program_end");
   EXPECT_TRUE(rig.owner->Offers().empty());
   EXPECT_TRUE(Member(rig.owner->StatusObject(), "operation_failures").as_array().empty());
-  EXPECT_TRUE(rig.Sent("apply_operation_recovery").empty());
+  EXPECT_TRUE(rig.Sent("close_operation").empty());
   EXPECT_TRUE(rig.Sent("release_program_selection").empty());
 }
 
@@ -2920,6 +2926,7 @@ TEST(RunOwnerRecoveryRow, OnlyTheOpeningRowsHaveOne) {
   for (const L1Request other :
        {L1Request::target_cancel, L1Request::target_query_target, L1Request::target_stop, L1Request::target_reset,
         L1Request::target_apply_operation_recovery, L1Request::target_apply_operation_recovery_query,
+        L1Request::target_close_operation,
         L1Request::run_stop_program_run, L1Request::cell_cell_stop, L1Request::NONE})
     EXPECT_EQ(RecoveryRowOf(other), L1Request::NONE);
 }

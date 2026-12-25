@@ -169,6 +169,10 @@ WriteRecoveryParticipants(flatbuffers::FlatBufferBuilder &fbb,
 [[nodiscard]] flatbuffers::Offset<link::RecoveryActionResult>
 WriteRecoveryActionResult(flatbuffers::FlatBufferBuilder &fbb, const core::KernelRecoveryActionResultDTO &result);
 
+/// `CloseOperationResult` (shared.fbs).
+[[nodiscard]] flatbuffers::Offset<link::CloseOperationResult>
+WriteCloseOperationResult(flatbuffers::FlatBufferBuilder &fbb, const core::KernelCloseResultDTO &result);
+
 /// `RuntimeScaleControlStatus` (execution_reply.fbs;
 /// RuntimeScaleControlStatusValue).
 [[nodiscard]] flatbuffers::Offset<link::RuntimeScaleControlStatus>

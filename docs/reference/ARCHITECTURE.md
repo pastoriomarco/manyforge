@@ -789,6 +789,12 @@ without backend reset, leaves the cycle stopped/held, and only makes a later
 separate Run/Resume eligible to plan, validate, and dispatch. It never resumes
 motion itself.
 
+Closing an ended operation is not a recovery action but its own command,
+`close_operation`. It retires the operation's ownership and never moves the
+robot, performs a Reset or clears a fault. The Kernel decides it on its current
+facts; the request must name the exact recovery state it was decided on when the
+operation requires intervention, and does so before an automatic retry.
+
 Operator alarms are a separate supervisory attention system:
 
 | Condition          | Unacknowledged                    | Acknowledged                          |

@@ -473,7 +473,7 @@ namespace {
 /// `retry_ready`, `stop_certified`, eligible to close.
 /// Answers every operation close sent so far (accepted).
 void AnswerCloses(OwnerRig &rig) {
-  for (const auto *close : rig.Sent("apply_operation_recovery"))
+  for (const auto *close : rig.Sent("close_operation"))
     rig.Result(close->request_id, {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
 }
 

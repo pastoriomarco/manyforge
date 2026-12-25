@@ -190,7 +190,13 @@ class IResolvedParticipantExecutionEngine {
 
   virtual GripperCommandResultDTO command_gripper(const GripperCommandRequestDTO& request) = 0;
   virtual Result<void> validate_gripper_command(const GripperCommandRequestDTO& request) const = 0;
+  /// An observation: no effect.
   virtual GripperCommandStatusDTO get_gripper_status(const std::string& gripper_id) const = 0;
+  /// The owner's step for that target's command: what the engine must do for
+  /// it (retire a proven rebuilt owner, store its assessment), then its status.
+  virtual GripperCommandStatusDTO AdvanceGripperCommand(const std::string& gripper_id) {
+    return get_gripper_status(gripper_id);
+  }
   /// Exact command whose old failed owner was replaced; never infers outcome.
   virtual bool rebuilt_gripper_unknown_pending(const std::string&, std::uint64_t,
                                                 std::uint64_t) const { return false; }
@@ -225,6 +231,13 @@ class IResolvedParticipantExecutionEngine {
       const KernelRecoveryActionRequestDTO& request) {
     return KernelRecoveryActionResultDTO{
         request.request_key, request.action, false, get_recovery_assessment(),
+        MakeError("recovery_unavailable", ErrorReason::recovery_port_unavailable)};
+  }
+  /// Retires this participant's ended execution, without motion, Reset or
+  /// fault clearance. A refusal changes nothing.
+  virtual KernelCloseResultDTO close_execution(const KernelCloseRequestDTO& request) {
+    return KernelCloseResultDTO{
+        request.request_key, false, get_recovery_assessment(),
         MakeError("recovery_unavailable", ErrorReason::recovery_port_unavailable)};
   }
   virtual SubscriptionHandle subscribe_events(EventCallback callback) = 0;

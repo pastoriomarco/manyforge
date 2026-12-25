@@ -43838,7 +43838,6 @@
           "retry_after_scene_repair",
           "replan_from_stopped_state",
           "reset_cycle",
-          "close_operation",
           "unknown"
         ],
         "type": "string"
@@ -43850,7 +43849,7 @@
             "items": {
               "$ref": "#/components/schemas/manyforge_link_RecoveryAction"
             },
-            "maxItems": 7,
+            "maxItems": 6,
             "type": "array"
           },
           "assessed_at_ns": {

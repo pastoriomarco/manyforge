@@ -4947,6 +4947,18 @@ ReplyOutcome ExecutionCommandSurface::ExecuteLogicalProduct(
                 link::CreateApplyOperationRecoveryReply(
                     fbb, typed_values::WriteRecoveryActionResult(fbb, result.value())));
     }
+    if (command.kind == CommandKind::kCloseOperation) {
+      const auto result =
+          composition.active_addressed_kernel()
+              ->close_operation(
+                  *command.operation_id, *command.expected_operation_revision,
+                  *command.operation_close);
+      if (!result.ok())
+        return Refuse(result.error());
+      return Ok(link::Reply::close_operation,
+                link::CreateCloseOperationReply(
+                    fbb, typed_values::WriteCloseOperationResult(fbb, result.value())));
+    }
     const auto control_result =
         [&]() -> core::Result<core::OperationControlAcceptedDTO> {
       switch (command.kind) {
@@ -4981,6 +4993,7 @@ ReplyOutcome ExecutionCommandSurface::ExecuteLogicalProduct(
       case CommandKind::kReadStop:
       case CommandKind::kGetOperationRecovery:
       case CommandKind::kApplyOperationRecovery:
+      case CommandKind::kCloseOperation:
       case CommandKind::kStop:
       case CommandKind::kStopProgramRun:
       case CommandKind::kStopProgramSelection:
