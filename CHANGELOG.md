@@ -34,6 +34,8 @@ formats; such changes are listed explicitly.
   `scene_runtime_pose_observation_unretained`.
 - A planned shutdown no longer ends with an error (exit status 74) when the
   Program engine exits before the execution host.
+- Reset and the start of a run no longer fail with `scene_not_published` when a
+  live pose of an object arrives just after its initial pose was restored.
 
 ### Changed
 

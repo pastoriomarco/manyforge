@@ -555,6 +555,50 @@ TEST(ScenePreparation, OnlyTheChangedObjectIsUpsertedAndAnExtraOneRemovedInTheSo
   EXPECT_TRUE(std::holds_alternative<Object>(*rig.outcome.outcome));
 }
 
+/// `object` as a live pose source left it.
+[[nodiscard]] CanonicalValue Observed(const CanonicalValue &object) {
+  Object observed = object.as_object();
+  observed.emplace_back("provider_evidence",
+                        O({{"provider_instance_id", T("poses")}, {"provider_manifest_id", T("poses")},
+                           {"provider_manifest_revision", T("1")}, {"provider_source_epoch", T("1")}}));
+  return O(std::move(observed));
+}
+
+// An object a live source has moved is always restored. The source may move it
+// again before the check: that pose is accepted, nothing else about the object.
+TEST(ScenePreparation, ALivePoseAfterTheRestoreIsAccepted) {
+  Object wrong_shape = SceneObject("a").as_object();
+  for (auto &[name, value] : wrong_shape)
+    if (name == "collision_shapes")
+      value = A({Box(), Box()});
+  const struct {
+    const char *name;
+    CanonicalValue object;
+    bool prepared;
+  } cases[] = {{"moved", Observed(SceneObject("a", 0.7)), true},
+               {"same pose", Observed(SceneObject("a")), true},
+               {"no live source", SceneObject("a", 0.7), false},
+               {"wrong shape", Observed(O(wrong_shape)), false}};
+  for (const auto &test : cases) {
+    SCOPED_TRACE(test.name);
+    SceneRig rig({Add("a")});
+    rig.AnswerSelection();
+    rig.Answer(View({Observed(SceneObject("a"))}));
+    ASSERT_EQ(rig.Commits(), (std::vector<std::string>{"upsert_object:a"}));
+    rig.Answer(Committed(2.0));
+    rig.Answer(View({test.object}, 3.0));
+    if (test.prepared) {
+      rig.Answer(View({test.object}, 3.0));
+      rig.Answer(Applied());
+    }
+    ASSERT_TRUE(rig.outcome.outcome.has_value());
+    EXPECT_EQ(std::holds_alternative<Object>(*rig.outcome.outcome), test.prepared);
+    if (!test.prepared) {
+      EXPECT_EQ(std::get<TypedError>(*rig.outcome.outcome).reason(), ErrorReason::scene_not_published);
+    }
+  }
+}
+
 /// A perception component's observed-set member (OD-465, spec 210 §3.9.3).
 [[nodiscard]] CanonicalValue SetMember(const std::string &id) {
   Object object = SceneObject(id).as_object();

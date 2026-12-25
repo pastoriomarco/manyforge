@@ -240,8 +240,12 @@ class ScenePreparation final : public OwnerAnswerSink {
   void Fail(TypedError error);
   void Finish(CanonicalValue::Object result);
   [[nodiscard]] std::variant<View, TypedError> ViewOf(const link::SceneSceneOwnerReadResult *reply) const;
-  [[nodiscard]] bool Matches(const View &view) const;
-  [[nodiscard]] bool ObjectMatches(const View &view, const SceneAddObject &operation) const;
+  /// kAuthored: each object as authored, none moved by a live source. kRestored
+  /// (after this preparation's commits): a live source may have moved its object
+  /// again since, so only the pose of such an object is not compared.
+  enum class Compare : std::uint8_t { kAuthored, kRestored };
+  [[nodiscard]] bool Matches(const View &view, Compare compare) const;
+  [[nodiscard]] bool ObjectMatches(const View &view, const SceneAddObject &operation, Compare compare) const;
   [[nodiscard]] CanonicalValue::Object Proof(const View &view) const;
   [[nodiscard]] std::string DesiredDigest() const;
   [[nodiscard]] static CanonicalValue::Object Identity(const View &view);
