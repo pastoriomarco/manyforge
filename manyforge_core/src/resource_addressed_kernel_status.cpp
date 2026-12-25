@@ -645,7 +645,13 @@ bool recovery_assessable(const Operation& operation) {
 struct RecoveryReading final {
   OperationRevision revision;
   std::optional<StopEventId> stop_event_id;
-  std::vector<IResolvedParticipantExecutionEngine*> engines;
+  struct Participant final {
+    IResolvedParticipantExecutionEngine* engine;
+    /// Its preparation was refused: the engine never held it and only knows
+    /// of an earlier execution.
+    bool refused;
+  };
+  std::vector<Participant> participants;
   EngineBorrow borrow;
 };
 
@@ -654,8 +660,12 @@ template <typename Operation>
 RecoveryReading begin_recovery_reading(const Operation& operation) {
   RecoveryReading reading{
       operation.state.operation_revision, operation.state.stop_event_id, {}, {}};
+  const bool held_without_effect = operation.held_without_physical_effect();
   for (const auto& participant : operation.participants) {
-    reading.engines.push_back(participant.engine);
+    reading.participants.push_back(
+        {participant.engine, held_without_effect && !participant.ownership_transferred &&
+                                 participant.preparation_id == 0U &&
+                                 participant.subordinate_id == 0U});
     if (participant.engine != nullptr) reading.borrow.Add(participant.engine_slot);
   }
   return reading;
@@ -664,8 +674,8 @@ RecoveryReading begin_recovery_reading(const Operation& operation) {
 template <typename Operation>
 bool same_engines(const Operation& operation, const RecoveryReading& reading) {
   return std::equal(operation.participants.begin(), operation.participants.end(),
-                    reading.engines.begin(), reading.engines.end(),
-                    [](const auto& row, const auto* engine) { return row.engine == engine; });
+                    reading.participants.begin(), reading.participants.end(),
+                    [](const auto& row, const auto& read) { return row.engine == read.engine; });
 }
 
 /// Whether the operation is still the one the reading was begun on.
@@ -676,14 +686,35 @@ bool still_read(const Operation& operation, const RecoveryReading& reading) {
          recovery_assessable(operation) && same_engines(operation, reading);
 }
 
+/// The assessment of a refused preparation: nothing was sent and nothing is
+/// left to recover, so it can only be closed.
+KernelRecoveryAssessmentDTO refused_preparation_assessment() {
+  KernelRecoveryAssessmentDTO refused;
+  refused.assessment_revision = 1U;
+  refused.execution_state = ExecutionState::kInterventionRequired;
+  refused.recovery_class = RecoveryClass::kUnknownFault;
+  refused.status = RecoveryAssessmentStatus::kResetRequired;
+  refused.reason_code = reason_codes::kRecoveryFailedNotRetryable;
+  refused.retry_eligibility = {false, MotionRetryCause::kNotEligible,
+                               MotionRetryEffect::kKnownNoEffect,
+                               MotionRetryIneligibilityReason::kFailureCauseNotRetryable};
+  refused.eligible_close = true;
+  return refused;
+}
+
 /// Each engine's stored assessment, in order; the fixed one for a participant
-/// without an engine. No lock held. nullopt: an engine's read failed.
+/// without an engine or refused by it. No lock held. nullopt: an engine's read
+/// failed.
 std::optional<std::vector<KernelRecoveryAssessmentDTO>> read_engine_assessments(
-    const std::vector<IResolvedParticipantExecutionEngine*>& engines) {
+    const RecoveryReading& reading) {
   std::vector<KernelRecoveryAssessmentDTO> assessments;
-  assessments.reserve(engines.size());
+  assessments.reserve(reading.participants.size());
   try {
-    for (const auto* engine : engines) {
+    for (const auto& [engine, refused] : reading.participants) {
+      if (refused) {
+        assessments.push_back(refused_preparation_assessment());
+        continue;
+      }
       if (engine) {
         assessments.push_back(engine->get_recovery_assessment());
         continue;
@@ -743,7 +774,7 @@ bool ResourceAddressedExecutionKernel::publish_next_recovery_assessment(
     if (!recovery_assessable(operation)) return true;
     reading.emplace(begin_recovery_reading(operation));
   }
-  const auto assessments = read_engine_assessments(reading->engines);
+  const auto assessments = read_engine_assessments(*reading);
   std::lock_guard state_lock(state_mutex_);
   reading->borrow.Release();
   auto* operation = find_active_operation_locked(*last);
@@ -795,7 +826,7 @@ ResourceAddressedExecutionKernel::current_operation_recovery(
       return reject<CurrentOperationRecovery>(ErrorReason::operation_recovery_unavailable, ErrorCode::kInvalidStateTransition);
     reading.emplace(begin_recovery_reading(*operation));
   }
-  auto assessments = read_engine_assessments(reading->engines);
+  auto assessments = read_engine_assessments(*reading);
   std::lock_guard state_lock(state_mutex_);
   reading->borrow.Release();
   const auto* operation = find_active_operation_locked(operation_id);

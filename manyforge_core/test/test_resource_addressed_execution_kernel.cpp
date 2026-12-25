@@ -7721,7 +7721,7 @@ TEST(
                   .ok());
   auto failed_request = scoped_motion_operation("fresh.failed.preparation");
   failed_request.participants.front().execution_scope->node_attempt_id = NodeAttemptNumber(2U);
-  engine.prepare_call_failure =
+  engine.prepare_failure =
       MakeError("planning_failed");
   const auto failed = kernel.execute(failed_request);
   ASSERT_TRUE(failed.ok());
@@ -7777,7 +7777,7 @@ TEST(
   ASSERT_FALSE(rejected.ok());
   EXPECT_EQ(rejected.error().code, "invalid_request");
   EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::request_id_conflict));
-  engine.prepare_call_failure.reset();
+  engine.prepare_failure.reset();
   auto next = scoped_motion_operation("fresh.changed.target");
   next.participants.front().execution_scope->node_attempt_id = NodeAttemptNumber(3U);
   std::get<JointGoalDTO>(
@@ -23064,6 +23064,73 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(engine.execute_calls, 0);
 }
 
+// The engine never held a refused motion: what it reports belongs to an earlier
+// execution and decides neither the refused one's close nor its retry.
+TEST(ResourceAddressedExecutionKernelTest, ARefusedMotionIsClosedWithoutThePredecessorsAssessment) {
+  for (const bool predecessor_settled : {false, true}) {
+    SCOPED_TRACE(predecessor_settled ? "settled predecessor" : "stronger authority");
+    FakeClock clock;
+    ManualScheduler scheduler;
+    FakeParticipantEngine engine;
+    engine.prepare_call_failure = MakeError("request_refused");
+    engine.store_recovery_assessment([&](auto& stored) {
+      stored.assessment_revision = 9U;
+      stored.control_command_epoch = 4U;
+      stored.execution_id = 7U;
+      stored.execution_state = ExecutionState::kFailed;
+      stored.status = RecoveryAssessmentStatus::kRetryReady;
+      stored.retry_admissible = true;
+      stored.allowed_actions = {RecoveryAction::kRetryAfterSceneRepair};
+      stored.stronger_authority_active = !predecessor_settled;
+      stored.eligible_close = predecessor_settled;
+      if (predecessor_settled)
+        stored.retry_eligibility = {true, MotionRetryCause::kPlanningNoEffect,
+                                    MotionRetryEffect::kKnownNoEffect,
+                                    MotionRetryIneligibilityReason::kNone};
+    });
+    auto owner = make_claimed_kernel(
+        {registration(
+            make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+            engine)},
+        clock, scheduler, default_journal,
+        {kTestApplicationStartId, CellId("cell.test"), 8U});
+    auto& kernel = *owner;
+    const auto accepted = kernel.execute(motion_operation("close.refused"));
+    ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+    const auto id = accepted.value().operation_id;
+    const auto published = published_recovery(kernel, id);
+    ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
+    const auto& assessment = published.value().assessment;
+    EXPECT_EQ(assessment.execution_state, ExecutionState::kInterventionRequired);
+    EXPECT_EQ(assessment.status, RecoveryAssessmentStatus::kResetRequired);
+    EXPECT_EQ(assessment.execution_id, 0U);
+    EXPECT_EQ(assessment.control_command_epoch, 0U);
+    EXPECT_FALSE(assessment.stronger_authority_active);
+    EXPECT_FALSE(assessment.retry_admissible);
+    EXPECT_TRUE(assessment.allowed_actions.empty());
+    EXPECT_FALSE(assessment.retry_eligibility.eligible);
+    EXPECT_EQ(assessment.retry_eligibility.effect, MotionRetryEffect::kKnownNoEffect);
+    ASSERT_TRUE(assessment.eligible_close);
+    // The predecessor's later changes leave the published assessment as it is.
+    engine.change_recovery_assessment([](auto& stored) { ++stored.assessment_revision; });
+    const auto request = close_request_for(assessment, TestRequestKey("close.refused.request"),
+                                           "program_runner", "failure leaving node", /*exact=*/true);
+    const auto closed =
+        kernel.close_operation(id, published.value().operation_revision, request);
+    ASSERT_TRUE(closed.ok()) << ErrorJson(closed.error());
+    ASSERT_TRUE(closed.value().accepted);
+    const auto history = kernel.get_operation_projection(id);
+    ASSERT_TRUE(history.ok());
+    EXPECT_FALSE(history.value().resident);
+    ASSERT_TRUE(history.value().operation.participants.front().terminal_error);
+    EXPECT_EQ(history.value().operation.participants.front().terminal_error->code,
+              "request_refused");
+    EXPECT_EQ(engine.close_calls, 0);
+    EXPECT_EQ(engine.certified_reset_calls, 0);
+    EXPECT_EQ(engine.execute_calls, 0);
+  }
+}
+
 TEST(ResourceAddressedExecutionKernelTest, KernelConsumesFinalPneumaticFailureWithoutResetOrClose) {
   FinalPneumaticTestBackend backend;
   backend.reject_delivery = true;
@@ -37482,7 +37549,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   auto& kernel = *kernel_owner;
   ASSERT_TRUE(ready_cell_admission(kernel).ok());
   engine.recovery_assessment = retry_ready_failed_validation();
-  engine.prepare_call_failure = MakeError("planning_failed");
+  engine.prepare_failure = MakeError("planning_failed");
   std::optional<OperationNumber> planning_id;
   std::optional<Result<OperationRecoveryProjectionDTO>> planning;
   engine.prepare_motion_hook = [&] {

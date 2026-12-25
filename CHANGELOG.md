@@ -27,6 +27,9 @@ formats; such changes are listed explicitly.
   recovery.
 - Shutting down at the very moment a Stop or a Reset step starts no longer
   waits without end.
+- A move the planner refused at once could keep its node waiting without end
+  when an earlier move had ended with a Stop. The refused move is now closed on
+  its own facts and the node fails with the planner's reason.
 
 ### Changed
 
