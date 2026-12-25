@@ -8978,10 +8978,12 @@ private:
     const auto failure = [](core::ErrorDTO error) {
       return core::Result<BeforePlanningLatchResult>::Err(std::move(error));
     };
-    auto owner = scene_runtime_owner_.Snapshot();
-    if (owner.state != SceneInitializationState::kOpen ||
-        !owner.runtime_identity.has_value() ||
-        *owner.runtime_identity != runtime_identity) {
+    auto pose_sessions = scene_runtime_owner_.ReadPoseSessions();
+    const auto &owner = pose_sessions.owner;
+    if (!owner.runtime_identity.has_value() ||
+        *owner.runtime_identity != runtime_identity)
+      return failure(core::MakeError("scene_runtime_identity_changed"));
+    if (owner.state != SceneInitializationState::kOpen) {
       link::ErrorDetailsScenePoseT details;
       details.initialization_state = std::string(ToString(owner.state));
       return failure(core::MakeError("scene_runtime_pose_owner_not_open",
@@ -9030,7 +9032,6 @@ private:
       std::string apply_policy;
     };
     std::vector<LatchCandidate> candidates;
-    auto pose_sessions = scene_runtime_owner_.ReadPoseSessions();
     const auto &sessions = pose_sessions.sessions;
     auto &replays = pose_sessions.replays;
     const auto &provider_origins = pose_sessions.provider_origins;
@@ -9918,13 +9919,6 @@ private:
             command.kind == CommandKind::kSceneRuntimeLatchBetweenNodes;
         Require(command.expected_scene_runtime_identity.has_value(),
           "command.scene_runtime_latch", core::ProblemKind::incomplete);
-        const auto owner = scene_runtime_owner_.Snapshot();
-        if (!owner.runtime_identity.has_value() ||
-            *owner.runtime_identity !=
-                *command.expected_scene_runtime_identity) {
-          reply.Refuse(core::MakeError("scene_runtime_identity_changed"));
-          return false;
-        }
         const auto result = LatchBeforePlanningObservations(
             *command.expected_scene_runtime_identity,
             scene_owner_.CurrentProjectionRevision(),

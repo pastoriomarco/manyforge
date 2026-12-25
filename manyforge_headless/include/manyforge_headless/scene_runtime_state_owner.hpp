@@ -428,8 +428,11 @@ struct PoseSessionObservationResult final {
   std::optional<PoseObservationReplay> replay;
 };
 
-/// The observer sessions, replays and provider origins read in one hold.
+/// The owner state with the observer sessions, replays and provider origins,
+/// read in one hold: a source's latest observation and its replay belong
+/// together.
 struct PoseSessionState final {
+  SceneRuntimeStateSnapshot owner;
   std::map<std::string, PoseObserverSession> sessions;
   std::map<PoseObservationKey, PoseObservationReplay> replays;
   std::map<PoseObservationKey, manyforge::core::SceneObjectProviderEvidenceDTO>

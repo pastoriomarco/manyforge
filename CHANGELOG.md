@@ -30,6 +30,8 @@ formats; such changes are listed explicitly.
 - A move the planner refused at once could keep its node waiting without end
   when an earlier move had ended with a Stop. The refused move is now closed on
   its own facts and the node fails with the planner's reason.
+- A pose arriving while a Program latched its scene could refuse the latch with
+  `scene_runtime_pose_observation_unretained`.
 
 ### Changed
 

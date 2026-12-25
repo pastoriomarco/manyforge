@@ -1041,8 +1041,9 @@ bool SceneRuntimeStateOwner::StorePoseReplayIfCurrent(
 }
 
 PoseSessionState SceneRuntimeStateOwner::ReadPoseSessions() const {
+  const auto now = Now();
   std::lock_guard lock(mutex_);
-  return {pose_observer_sessions_, pose_observation_replays_,
+  return {SnapshotLocked(now), pose_observer_sessions_, pose_observation_replays_,
           pose_provider_origins_};
 }
 

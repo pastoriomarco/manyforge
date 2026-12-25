@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <thread>
 
 #include <manyforge_content_identity/content_identity.hpp>
 
@@ -803,6 +804,32 @@ TEST(SceneRuntimeStateOwnerSessions, SessionsFollowTheConfigurationAcrossApply) 
   EXPECT_TRUE(owner.ReadPoseSessions().sessions.empty());
   EXPECT_EQ(owner.OpenPoseObserver(OpenRequest(next)).refusal,
             PoseObserverOpenRefusal::kNotConfigured);
+}
+
+// The latch compares a source's latest observation with its replay: both come
+// from one hold, so an observation arriving meanwhile never separates them.
+TEST(SceneRuntimeStateOwnerSessions, TheLatestObservationIsReadWithItsReplay) {
+  SceneRuntimeStateOwner owner([] { return 10; }, [] { return "token"; });
+  const auto identity = RuntimeIdentity(1U);
+  static_cast<void>(
+      owner.EstablishOrAdoptFinalizedOpenRuntime(identity, 1U, "bootstrap"));
+  owner.ConfigurePoseSources(1U, SessionConfiguration());
+  static_cast<void>(owner.OpenPoseObserver(OpenRequest(identity)));
+  static_cast<void>(owner.ObserveSessionPose(ObserveRequest(identity, 1U)));
+  std::jthread observer([&] {
+    for (std::uint64_t sequence = 2U; sequence <= 5000U; ++sequence)
+      static_cast<void>(
+          owner.ObserveSessionPose(ObserveRequest(identity, sequence)));
+  });
+  for (int read = 0; read < 5000; ++read) {
+    const auto state = owner.ReadPoseSessions();
+    ASSERT_EQ(state.owner.pose_sources.size(), 1U);
+    ASSERT_EQ(state.replays.size(), 1U);
+    ASSERT_EQ(state.owner.pose_sources.front().observation,
+              state.replays.begin()->second.observation);
+  }
+  observer.join();
+  EXPECT_EQ(owner.ReadPoseSessions().replays.begin()->second.observation.source_sequence, 5000U);
 }
 
 // Every configured binding observed at once: the configuration is the
