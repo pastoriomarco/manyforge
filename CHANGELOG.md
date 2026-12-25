@@ -32,6 +32,8 @@ formats; such changes are listed explicitly.
   its own facts and the node fails with the planner's reason.
 - A pose arriving while a Program latched its scene could refuse the latch with
   `scene_runtime_pose_observation_unretained`.
+- A planned shutdown no longer ends with an error (exit status 74) when the
+  Program engine exits before the execution host.
 
 ### Changed
 

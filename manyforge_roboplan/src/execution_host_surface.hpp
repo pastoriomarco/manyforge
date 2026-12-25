@@ -862,6 +862,8 @@ private:
     FileDescriptor fd;
     /// Reader thread only: the producer's Hello arrived (C22).
     bool hello_seen{};
+    /// Reader thread only: closed in a planned stop, no longer read.
+    bool ended{};
   };
 
   /// Startup (C16, C17, OD-541 (2)): the link's measured socket buffers
@@ -937,6 +939,11 @@ private:
   HeldStopReads held_stop_reads_;
   /// OD-541: Manager, Headless, engine (UrgentProducer order).
   std::array<UrgentLink, 3> urgent_links_;
+  /// Reader thread only: the Stop event of the Manager's own Halt. It halts
+  /// only to stop the application; once that Stop is complete with everything
+  /// stopped, the Program engine exits before this host.
+  std::optional<core::StopEventId> planned_stop_;
+  [[nodiscard]] bool PlannedStopComplete() const;
   /// Only the urgent reader fills this reply. Each frame is encoded before
   /// it reads the next command, including an exact replay.
   core::UrgentProgramSelection urgent_acceptance_;

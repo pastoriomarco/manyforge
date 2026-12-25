@@ -78,8 +78,8 @@ class RunDirectory {
   std::filesystem::path path;
 };
 
-/// A Stop of every operation (`stop_all`) under request key `key`.
-std::string StopAll(const std::uint64_t key) {
+/// A cell-wide Stop (`stop_all` or `halt`) under request key `key`.
+std::string StopAll(const std::uint64_t key, const char *const command = "stop_all") {
   std::array<char, 33> text{};
   std::snprintf(text.data(), text.size(), "%032llx", static_cast<unsigned long long>(key));
   return content_identity::canonical_json(Value(Value::Object{
@@ -87,7 +87,7 @@ std::string StopAll(const std::uint64_t key) {
       {"attribution", Value(Value::Object{{"assurance", Value("unverified")},
                                           {"principal_id", Value(nullptr)},
                                           {"transport", Value("internal")}})},
-      {"command", Value("stop_all")},
+      {"command", Value(command)},
       {"request", Value(Value::Object{{"request_context",
                                        Value(Value::Object{{"request_key", Value(std::string(text.data()))},
                                                            {"source_label", Value("test")}})}})}}));
@@ -298,6 +298,55 @@ TEST(ExecutionHostUrgentLinks, APeerClosedLinkEndsTheHost) {
   const auto lost = Access::LostError(*host.surface);
   EXPECT_EQ(lost.code, "urgent_link_lost");
   EXPECT_EQ(lost.reason, core::ErrorReason::closed_by_peer);
+}
+
+// The Manager halts only to stop the application: once that Stop is complete,
+// the Program engine exits before this host and its closed link is no loss.
+// Every other end is one: while the robot still stops, without a Halt, after an
+// operator's Halt.
+TEST(ExecutionHostUrgentLinks, TheEngineEndsItsLinkAfterAPlannedStopWithoutALoss) {
+  enum class Case { kComplete, kStopping, kNoHalt, kOperatorHalt };
+  for (const auto test : {Case::kComplete, Case::kStopping, Case::kNoHalt, Case::kOperatorHalt}) {
+    SCOPED_TRACE(static_cast<int>(test));
+    UrgentSurface host;
+    if (test == Case::kStopping) {
+      ASSERT_TRUE(host.kernel->execute(motion_operation("request.planned_stop.live")).ok());
+      ASSERT_TRUE(wait_until([&] {
+        core::StopControlExecutorTestAccess::WakeAfterClockAdvance(*host.kernel);
+        return host.participant.execute_calls.load() >= 1;
+      }));
+    }
+    auto reader = host.StartReader();
+    const UrgentClient manager(host.manager.get(), link::UrgentProducer::manager);
+    const UrgentClient headless(host.headless.get());
+    if (test != Case::kNoHalt) {
+      const auto &client = test == Case::kOperatorHalt ? headless : manager;
+      const auto event = AcceptedEvent(client.Exchange(1U, StopAll(1U, "halt")));
+      ASSERT_TRUE(event.has_value());
+      const auto complete = [&] {
+        const auto stop = host.kernel->read_stop(core::StopEventId(*event));
+        return stop.ok() && stop.value().complete;
+      };
+      if (test == Case::kStopping)
+        ASSERT_FALSE(complete());
+      else
+        ASSERT_TRUE(wait_until(complete));
+    }
+    {
+      const UrgentClient engine(host.engine.get(), link::UrgentProducer::engine);
+      ASSERT_TRUE(engine.Receive().has_value());  // The host's Hello.
+    }
+    host.engine = FileDescriptor();
+    if (test == Case::kComplete) {
+      // The other links are still served, and still lost when they close.
+      for (std::uint64_t seq = 2U; seq < 10U; ++seq)
+        EXPECT_TRUE(AcceptedEvent(headless.Exchange(seq, StopAll(seq))).has_value());
+      EXPECT_FALSE(Access::Failed(*host.surface));
+      host.manager = FileDescriptor();
+    }
+    ASSERT_TRUE(host.WaitFailed());
+    EXPECT_EQ(Access::LostError(*host.surface).code, "urgent_link_lost");
+  }
 }
 
 // Rule 4 (OD-541 (3)): the Stop's acceptance path, from the frame's receipt
