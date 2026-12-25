@@ -2377,6 +2377,18 @@ TEST_F(ExecutionKernelTest, NeverDispatchedPreparedFailureRetryDeadlineFollowsMe
   ASSERT_TRUE(fresh.observed_state_fresh);
   ASSERT_GT(fresh.observed_state_valid_until_ns, clock.now());
 
+  // Each extension is announced, outside the numbered event sequence; no
+  // changed assessment is.
+  int extensions = 0;
+  int changes = 0;
+  const auto subscription = kernel.subscribe_events([&](const KernelEvent& event) {
+    if (event.type == KernelEventType::kRecoveryAssessmentChanged) ++changes;
+    if (event.type != KernelEventType::kRecoveryObservationExtended) return;
+    ++extensions;
+    EXPECT_EQ(event.execution_id, prepared.value());
+    EXPECT_EQ(event.sequence, 0U);
+  });
+  auto valid_until_ns = fresh.observed_state_valid_until_ns;
   // Fresh samples keep the published deadline ahead of the clock across
   // several of their own freshness budgets, at one stable revision.
   const auto budget_ns = fresh.observed_state_valid_until_ns - (clock.now() - kStepNs);
@@ -2388,7 +2400,15 @@ TEST_F(ExecutionKernelTest, NeverDispatchedPreparedFailureRetryDeadlineFollowsMe
     EXPECT_EQ(current.assessment_revision, fresh.assessment_revision);
     EXPECT_EQ(current.status, RecoveryAssessmentStatus::kRetryReady);
     EXPECT_GT(current.observed_state_valid_until_ns, clock.now() - kStepNs);
+    if (current.observed_state_valid_until_ns != valid_until_ns) {
+      valid_until_ns = current.observed_state_valid_until_ns;
+      EXPECT_GT(std::exchange(extensions, 0), 0);
+    }
+    EXPECT_EQ(extensions, 0);
   }
+  EXPECT_GT(valid_until_ns, fresh.observed_state_valid_until_ns);
+  EXPECT_EQ(changes, 0);
+  kernel.unsubscribe_events(subscription);
   execution.publish_observed_state(clock.now(), {1.0, 1.0}, {0.0, 0.0});
   scheduler.advance_to(clock.now());
   const auto extended = kernel.get_recovery_assessment();

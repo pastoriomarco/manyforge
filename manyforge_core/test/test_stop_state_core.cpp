@@ -171,6 +171,9 @@ TEST(StopStateCoreTest, OperationStopStartsTheMovingParticipantAndOwnsTheOperati
   }));
   const auto before = harness.kernel.get_operation_state(operation.value().operation_id);
   ASSERT_TRUE(before.ok());
+  // The first Stop is still stopping the participant at the second one.
+  HeldSettlementCall stage;
+  harness.engine.translate_stop_stage_hook = stage.Blocker();
   const auto stopped = harness.kernel.stop(
       stop_request("request.core.stop", operation.value(), before.value().operation_revision.value()));
   EXPECT_EQ(stopped.applied, StopKind::kOperation);
@@ -187,6 +190,7 @@ TEST(StopStateCoreTest, OperationStopStartsTheMovingParticipantAndOwnsTheOperati
   ASSERT_EQ(again.covered.size(), 1U);
   EXPECT_FALSE(again.covered.front().started);
   EXPECT_EQ(harness.engine.addressed_stop_fence_calls.load(), 1);
+  stage.Release();
 }
 
 
@@ -272,6 +276,46 @@ TEST(StopStateCoreTest, StopAcceptanceAllocatesNothing) {
               0U)
         << "after unlock, kind " << to_string(kind);
   }
+}
+
+// A second Stop that covers a stopping motion changes no operation revision.
+// When it raises the attribution, the motion's assessment is read again, and
+// the published one names the higher class.
+TEST(StopStateCoreTest, ACoveringStopThatRaisesTheAttributionMarksTheRecoveryAssessment) {
+  CoreHarness harness;
+  const auto operation = harness.kernel.execute(motion_operation("request.attribution.execute"));
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  const auto id = operation.value().operation_id;
+  harness.engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  HeldSettlementCall stage;
+  harness.engine.translate_stop_stage_hook = stage.Blocker();
+  auto scratch = StopControlExecutorTestAccess::AcquireStopScratch(harness.kernel);
+  auto& handoff = scratch.handoff();
+  // Whether the Stop's acceptance marked the assessment.
+  const auto stop = [&](const char* key, const StopAttributionClass attribution) {
+    const auto state = harness.kernel.get_operation_state(id).value();
+    const std::vector<StopOperationTargetDTO> targets{{id, state.operation_revision}};
+    auto request = cell_request_of(StopKind::kOperation, TestRequestKey(key));
+    request.selector = StopSelectorKind::kOperations;
+    request.operations = targets;
+    request.attribution_rank.attribution_class = attribution;
+    const bool marked = StopControlExecutorTestAccess::StopMarksRecoveryAssessment(
+        harness.kernel, id, request, handoff);
+    StopControlExecutorTestAccess::CompleteHandoff(harness.kernel, handoff);
+    return marked;
+  };
+  EXPECT_TRUE(stop("attribution.program", StopAttributionClass::kProgramOwn));
+  ASSERT_TRUE(stage.Entered());
+  const auto revision = harness.kernel.get_operation_state(id).value().operation_revision;
+  EXPECT_TRUE(stop("attribution.operator", StopAttributionClass::kOperator));
+  EXPECT_FALSE(stop("attribution.program.again", StopAttributionClass::kProgramOwn));
+  EXPECT_EQ(harness.kernel.get_operation_state(id).value().operation_revision, revision);
+  stage.Release();
+  EXPECT_TRUE(wait_phase(harness.kernel, id, 0U, StopPhase::kStopped));
+  ASSERT_TRUE(wait_until([&] { return published_recovery(harness.kernel, id).ok(); }));
+  const auto published = published_recovery(harness.kernel, id);
+  ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
+  EXPECT_EQ(published.value().assessment.recovery_class, RecoveryClass::kOrdinaryOperatorStop);
 }
 
 TEST(StopStateCoreTest, FenceCallOneUnderTheLockAndCallTwoAfterTheUnlockBeforePublish) {
@@ -894,6 +938,10 @@ TEST(StopStateCoreTest, StopPathAllFourEntryPointsZeroAllocationsColdAndWarm) {
     CoreHarness harness;
     EffectBoundaryAllocListener listener;
     harness.kernel.set_stop_listener(&listener);
+    // A fault starts a Stop only while an operation has not ended: the first
+    // Stop still runs at the second fault.
+    HeldSettlementCall stage;
+    harness.engine.translate_stop_stage_hook = stage.Blocker();
     const auto op = harness.kernel.execute(motion_operation("alloc.fault.p1.exec"));
     ASSERT_TRUE(op.ok()) << ErrorJson(op.error());
     std::vector<ComponentState> fault_states{
@@ -939,6 +987,10 @@ TEST(StopStateCoreTest, StopPathAllFourEntryPointsZeroAllocationsColdAndWarm) {
     auto& kernel = *kernel_owner;
     EffectBoundaryAllocListener listener;
     kernel.set_stop_listener(&listener);
+    // As above: the first Stop still runs at the second fault.
+    HeldSettlementCall stage;
+    for (auto* engine : {&engine1, &engine2, &engine3})
+      engine->translate_stop_stage_hook = stage.Blocker();
 
     auto make_op = [](const char* key, const char* suffix) {
       auto intent = motion_operation(key);

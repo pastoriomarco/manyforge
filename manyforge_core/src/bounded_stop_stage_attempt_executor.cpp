@@ -135,6 +135,11 @@ class BoundedStopStageAttemptExecutor::Impl final {
     for (std::size_t index = 0U; index < capacity_; ++index) {
       auto& slot = *slots_[index];
       std::lock_guard lock(slot.mutex);
+      // Under the lane's lock, as its worker's own check: a worker that has
+      // ended for the closing is never given work.
+      if (!accepting_.load(std::memory_order_acquire)) {
+        return {StopStageAttemptStartStatus::kClosed, std::nullopt};
+      }
       if (slot.state != State::kFree) {
         continue;
       }

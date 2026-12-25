@@ -1,7 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <latch>
 #include <manyforge_core/bounded_stop_stage_attempt_executor.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <map>
@@ -466,6 +470,40 @@ TEST(BoundedStopStageAttemptExecutorTest, CapturesIngressAgeAfterQueueWithoutCha
   EXPECT_EQ(timing->elapsed_since_stop_ns, 40'000'000);
   EXPECT_EQ(timing->remaining_controlled_deadline_ns, 800'000'000);
   EXPECT_EQ(executor.Release(*started.handle), StopStageAttemptReleaseStatus::kReleased);
+}
+
+// A start that crosses the closing of the ingress either runs or is refused.
+// It is never left queued on a lane whose worker has ended: the drain would
+// wait for it without end.
+TEST(BoundedStopStageAttemptExecutorTest, AStartCrossingTheClosingRunsOrIsRefused) {
+  for (int round = 0; round < 3000; ++round) {
+    IsolatedPort port;
+    CompletionReceiver receiver;
+    BoundedStopStageAttemptExecutor executor(8U, 1U, receiver);
+    std::latch both(2);
+    StopStageAttemptStartResult started;
+    std::jthread starter([&] {
+      StopStageAttemptRequest request{&port, stage(100U), budget()};
+      both.arrive_and_wait();
+      for (int spin = 0; spin < round % 64; ++spin) std::atomic_signal_fence(std::memory_order_seq_cst);
+      started = executor.TryStart(std::move(request));
+    });
+    both.arrive_and_wait();
+    executor.CloseIngress();
+    starter.join();
+    // An undrained executor would not be destroyed either: end the process.
+    if (!executor.DrainFor(10s)) {
+      ADD_FAILURE() << "round " << round << ": a started attempt was never run";
+      std::fflush(nullptr);
+      std::_Exit(1);
+    }
+    if (started.status == StopStageAttemptStartStatus::kStarted) {
+      EXPECT_EQ(executor.TryTake(*started.handle).status, StopStageAttemptTakeStatus::kCompleted);
+    } else {
+      EXPECT_TRUE(started.status == StopStageAttemptStartStatus::kClosed ||
+                  started.status == StopStageAttemptStartStatus::kNotPrequalified);
+    }
+  }
 }
 
 TEST(BoundedStopStageAttemptExecutorTest, DestructionWithoutOwnerDrainDrainsInsteadOfTerminating) {

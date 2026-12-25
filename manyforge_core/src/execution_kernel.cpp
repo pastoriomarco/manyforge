@@ -1620,8 +1620,11 @@ void ExecutionKernel::prepare_event(KernelEvent& event) const {
 }
 
 void ExecutionKernel::dispatch_prepared_event(KernelEvent& event_to_emit) {
-  event_to_emit.sequence = event_sequence_.fetch_add(1, std::memory_order_relaxed) + 1;
-  flight_recorder_.record(event_to_emit);
+  // An extended observation deadline is no step of the execution's record.
+  if (event_to_emit.type != KernelEventType::kRecoveryObservationExtended) {
+    event_to_emit.sequence = event_sequence_.fetch_add(1, std::memory_order_relaxed) + 1;
+    flight_recorder_.record(event_to_emit);
+  }
   const auto subscriber_exceptions = event_publisher_.dispatch(event_to_emit);
   if (subscriber_exceptions > 0) {
     std::lock_guard<std::mutex> lock(metrics_mutex_);
@@ -8614,15 +8617,24 @@ KernelRecoveryAssessmentDTO ExecutionKernel::publish_recovery_assessment_locked(
     // expiry schedule current without changing the operator-visible
     // assessment revision; readers must not see an elapsed deadline while
     // the observation is still fresh.
+    bool extended = false;
     if (next.observed_state_valid_until_ns != previous.observed_state_valid_until_ns) {
       std::lock_guard<std::mutex> lock(recovery_assessment_mutex_);
       if (recovery_assessment_.assessment_revision == previous.assessment_revision) {
         recovery_assessment_.observed_state_valid_until_ns = next.observed_state_valid_until_ns;
         previous.observed_state_valid_until_ns = next.observed_state_valid_until_ns;
+        extended = true;
       }
     }
     schedule_recovery_freshness_deadline_locked(next);
     schedule_recovery_observation_poll_locked(next);
+    if (extended) {
+      KernelEvent event;
+      event.type = KernelEventType::kRecoveryObservationExtended;
+      event.execution_id = next.execution_id;
+      event.timestamp_ns = clock_.now();
+      emit_event(std::move(event));
+    }
     return previous;
   }
   {

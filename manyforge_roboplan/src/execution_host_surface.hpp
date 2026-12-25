@@ -979,7 +979,7 @@ private:
   [[nodiscard]] engine_facts::RunScopeRead ReadRunScope() const;
   [[nodiscard]] std::optional<core::StopEventStatusDTO> EngineFactStop(std::uint64_t event_id) const;
   [[nodiscard]] std::vector<engine_facts::OperationRead>
-  EngineFactOperations(const std::vector<std::uint64_t> &operation_ids);
+  EngineFactOperations(const std::vector<std::uint64_t> &operation_ids) const;
   [[nodiscard]] std::vector<core::IoRuleStateFactDTO> EngineFactRuleStates() const;
   [[nodiscard]] std::optional<engine_facts::SystemValuesRead> EngineFactSystemValues() const;
   [[nodiscard]] std::vector<engine_facts::JobRead> EngineFactJobs() const;
@@ -988,15 +988,6 @@ private:
   /// released, under the gripper's own mutex.
   [[nodiscard]] std::optional<std::vector<engine_facts::GripperStatusRead>>
   EngineFactGripperStatuses() const;
-  /// F4's recovery part per operation, read again only when the operation's
-  /// revision or Stop changed or a participant published a newer
-  /// assessment (OD-396). Publisher thread only.
-  struct EngineFactRecovery {
-    std::uint64_t operation_revision{};
-    std::optional<std::uint64_t> stop_event_id;
-    core::OperationRecoveryProjectionDTO recovery;
-  };
-  std::map<std::uint64_t, EngineFactRecovery> engine_fact_recovery_;
 
   /// L1's facts publisher (S1.6): publishes the facts into the link's queue
   /// and sequences the router's results with them (R1, R3, R4). Declared

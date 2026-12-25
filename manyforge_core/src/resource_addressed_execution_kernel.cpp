@@ -51,6 +51,7 @@ void ResourceAddressedExecutionKernel::stamp_operation_capture_locked(ActiveOper
       participant.terminal_fact.reset();
   }
   state.journal_capture_order = ++operation.last_capture_order;
+  mark_recovery_assessment_locked(operation);
   // Every stamped change, on any lane; its post or section owes the signal.
   note_operation_change_locked(false);
 }
@@ -628,6 +629,7 @@ ResourceAddressedExecutionKernel::ResourceAddressedExecutionKernel(
   init_stop_scratch_pool(lanes,
                          (stop_component_count_.load(std::memory_order_relaxed) + 63U) / 64U);
   journal_writer_ = std::make_unique<JournalWriter>(*this);
+  recovery_assessment_publisher_ = std::make_unique<RecoveryAssessmentPublisher>(*this);
   stop_control_executor_ = std::make_unique<BoundedStopControlExecutor>(
       lanes, clock_, static_cast<IStopControlWorkReceiver&>(*this));
   if (!stop_control_executor_->prequalified_ready() ||
@@ -743,6 +745,7 @@ ResourceAddressedExecutionKernel::~ResourceAddressedExecutionKernel() {
   operation_control_executor_.reset();
   stop_control_executor_.reset();
   stop_stage_attempt_executor_.reset();
+  recovery_assessment_publisher_.reset();
   journal_writer_.reset();
 }
 
@@ -764,6 +767,8 @@ void ResourceAddressedExecutionKernel::Close() noexcept {
   }
   engine_subscriptions_.clear();
   engine_event_ingress_->Drain();
+  // Its only outside calls read an engine's stored assessment, so it ends.
+  recovery_assessment_publisher_->Close();
   std::vector<ErrorDTO> rule_retire_failures;
   {
     std::lock_guard state_lock(state_mutex_);

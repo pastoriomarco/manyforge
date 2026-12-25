@@ -3944,7 +3944,8 @@ class MotionAction final : public ActionBase {
   };
 
   /// InterruptResult's wait for the result `value` with the F4 row `fact`
-  /// (the outcome is the result's).
+  /// (the outcome is the result's). A result that says `resident: false` has
+  /// no later F4 and is judged at once, as in FailureWaits.
   [[nodiscard]] RowWait InterruptWait(const link::SubmitResult &value,
                                       const link::OperationAssessmentValue *fact) const {
     if (!request().has_value())
@@ -3952,7 +3953,7 @@ class MotionAction final : public ActionBase {
     if (InterruptStopPending(InterruptOperation(value, fact)))
       return RowWait::kParticipantStops;
     if (value.outcome() != link::MotionOutcome::succeeded && !AssessmentSettled(fact) &&
-        value.operation() != nullptr)
+        value.operation() != nullptr && value.resident() != std::optional<bool>(false))
       return RowWait::kSettled;
     return RowWait::kNone;
   }
@@ -4261,8 +4262,10 @@ class MotionAction final : public ActionBase {
           state == S::prepared || state == S::dispatching || state == S::executing || state == S::stopping)
         return false;
     }
+    // An operation still resident without an assessment is not judged yet: the
+    // Kernel publishes the one of its end. Only a retired one has none to come.
     const link::RecoveryAssessment *assessment = AssessmentOf(fact);
-    return !AssessmentPending(assessment);
+    return assessment != nullptr ? !AssessmentPending(assessment) : !fact->resident();
   }
 
   /// v2_owner.py `_current_assessment` for a failed execution: the F4

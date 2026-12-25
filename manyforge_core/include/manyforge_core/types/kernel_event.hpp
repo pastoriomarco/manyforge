@@ -83,6 +83,10 @@ enum class KernelEventType {
   // state never confirmed the cut. Emitted instead of the above; wakes the
   // same advance.
   kReplacementSourceEnded,
+  // The stored recovery assessment's observation deadline moved, and nothing
+  // else of it. Can follow every observation, so it takes no sequence and is
+  // not in the flight record.
+  kRecoveryObservationExtended,
 };
 
 /// Kernel event structure

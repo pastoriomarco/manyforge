@@ -4,6 +4,9 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <latch>
 #include <manyforge_core/bounded_operation_control_executor.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <memory>
@@ -526,6 +529,35 @@ TEST(BoundedOperationControlExecutorTest,
 
   executor.CloseIngress();
   EXPECT_TRUE(executor.DrainFor(1s));
+}
+
+// A start that crosses the closing of the ingress either runs or is refused,
+// never left queued on a lane whose worker has ended.
+TEST(BoundedOperationControlExecutorTest, AStartCrossingTheClosingRunsOrIsRefused) {
+  for (int round = 0; round < 10000; ++round) {
+    Receiver receiver;
+    FakeEngine engine;
+    BoundedOperationControlExecutor executor({&engine}, receiver);
+    std::latch both(2);
+    OperationControlEffectStartResult started;
+    std::jthread starter([&] {
+      auto effect = request(engine, 7U, 1U);
+      both.arrive_and_wait();
+      for (int spin = 0; spin < round % 64; ++spin) std::atomic_signal_fence(std::memory_order_seq_cst);
+      started = executor.TryStart(std::move(effect));
+    });
+    both.arrive_and_wait();
+    executor.CloseIngress();
+    starter.join();
+    if (!executor.DrainFor(10s)) {
+      ADD_FAILURE() << "round " << round << ": a started effect was never run";
+      std::fflush(nullptr);
+      std::_Exit(1);
+    }
+    EXPECT_TRUE(started.status == OperationControlEffectStartStatus::kStarted ||
+                started.status == OperationControlEffectStartStatus::kClosed ||
+                started.status == OperationControlEffectStartStatus::kNotPrequalified);
+  }
 }
 
 TEST(BoundedOperationControlExecutorTest, DestructionWithoutOwnerDrainDrainsInsteadOfTerminating) {

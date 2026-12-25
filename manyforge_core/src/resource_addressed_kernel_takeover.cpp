@@ -171,6 +171,7 @@ void ResourceAddressedExecutionKernel::post_deferred_preemption_locked(ActiveOpe
         "motion_takeover_ended", entrant.accepted.request_key, false, &state);
     retain_historical_operation_locked(std::move(state));
     owner.pending_motion_takeover = {};
+    mark_recovery_assessment_locked(owner);
     state_mutex_.owe_change_signal();
     return;
   }
@@ -216,6 +217,7 @@ void ResourceAddressedExecutionKernel::apply_accepted_blend(
     std::lock_guard lock(state_mutex_);
     if (auto* owner = find_active_operation_locked(source)) {
       owner->blend_successor.reset();
+      mark_recovery_assessment_locked(*owner);
       note_completed_retirement_locked(*owner);
     }
     if (auto* next = find_active_operation_locked(successor)) {
@@ -438,6 +440,7 @@ ResourceAddressedExecutionKernel::try_accept_motion_takeover(
       winner->state = logical_state;
       incumbent->pending_motion_takeover = std::move(prepared_operation);
     }
+    mark_recovery_assessment_locked(*incumbent);
     break;
   }
   const auto contain_accepted_failure = [&](const ErrorDTO& failure) -> Result<void> {
@@ -1237,6 +1240,7 @@ Result<bool> ResourceAddressedExecutionKernel::retire_rebuilt_unknown_takeover_f
       // The exact participant rebuild proof also covers this private B.
       // It was never accepted as an operation and has no journal row.
       source->pending_motion_takeover = {};
+      mark_recovery_assessment_locked(*source);
       return Result<bool>::Ok(true);
     }
     capture = candidate.state;
@@ -1248,6 +1252,7 @@ Result<bool> ResourceAddressedExecutionKernel::retire_rebuilt_unknown_takeover_f
                                 &capture);
     retain_historical_operation_locked(std::move(capture));
     source->pending_motion_takeover = {};
+    mark_recovery_assessment_locked(*source);
   }
   return Result<bool>::Ok(true);
 }
@@ -1483,6 +1488,7 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
       // A real D9 winner can be waiting behind this private arm. Even a
       // covering Stop must let it take the ordinary pending-cancel path.
       source->pending_motion_takeover = std::move(source->next_motion_takeover);
+      mark_recovery_assessment_locked(*source);
       post_deferred_preemption_locked(*source);
       NotifyExecutionEventChange();
       return Result<bool>::Ok(true);
@@ -1593,11 +1599,13 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
     if (end_next) {
       retain_historical_operation_locked(source->next_motion_takeover.mapped()->state);
       source->next_motion_takeover = {};
+      mark_recovery_assessment_locked(*source);
     }
     if (!terminal_cleanup) return Result<bool>::Ok(false);
     retain_historical_operation_locked(source->pending_motion_takeover.mapped()->state);
     source->pending_motion_takeover = {};
     if (promote_next) source->pending_motion_takeover = std::move(source->next_motion_takeover);
+    mark_recovery_assessment_locked(*source);
   }
   return Result<bool>::Ok(true);
 }

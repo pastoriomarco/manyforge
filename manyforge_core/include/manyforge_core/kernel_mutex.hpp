@@ -1,6 +1,7 @@
 #pragma once
 
 #include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_core/generation_wake.hpp>
 
 #include <atomic>
 #include <mutex>
@@ -112,16 +113,22 @@ class KernelStateMutex final {
   }
   void unlock() noexcept {
     const bool owed = std::exchange(change_signal_owed_, false);
+    auto* const wake = std::exchange(wake_owed_, nullptr);
     mutex_.unlock();
+    if (wake != nullptr) wake->Notify();
     if (owed) NotifyExecutionChange(kKernelFactMarks);  // kept until the outermost unlock
     KernelLockDepth::Left();
   }
   /// Held: the change is posted after the thread's outermost Kernel unlock.
   void owe_change_signal() noexcept { change_signal_owed_ = true; }
+  /// Held: `wake` is notified once this mutex is released. The owner of the
+  /// mutex has one such wake.
+  void owe_wake(GenerationWake& wake) noexcept { wake_owed_ = &wake; }
 
  private:
   std::mutex mutex_;
   bool change_signal_owed_{false};
+  GenerationWake* wake_owed_{nullptr};
 };
 
 }  // namespace manyforge::core

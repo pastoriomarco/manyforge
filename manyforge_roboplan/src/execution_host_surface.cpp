@@ -4052,17 +4052,7 @@ ExecutionCommandSurface::WriteEventStreamState(flatbuffers::FlatBufferBuilder &f
   // reply reads its operation before its `active_tcp`: a TCP a move commits
   // before its goal is sent is in the baseline once the table shows the move
   // running or ended.
-  auto table = owner.get_operation_table();
-  if (!table.recovery_assessment_refresh_owed.empty()) {
-    // OD-396: a participant published a changed recovery assessment; the
-    // operation's own is published here (memory only, no lock held across
-    // the reads) and the table read again, so the pushed row carries it. A
-    // read refused now (a Stop effect in flight) is made at a later round.
-    for (const auto &operation_id : table.recovery_assessment_refresh_owed)
-      static_cast<void>(owner.get_operation_recovery_assessment(operation_id));
-    table = owner.get_operation_table();
-  }
-  const auto operations = typed_values::WriteOperationTable(fbb, table);
+  const auto operations = typed_values::WriteOperationTable(fbb, owner.get_operation_table());
   // The same owner facts as the `events` reply, read the same way.
   const auto rules = typed_values::WriteInterruptRuleFields(fbb, owner.ReadInterruptRuleStateBaseline());
   flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::ActiveTcpRobot>>> active_tcp;
@@ -4254,66 +4244,19 @@ ExecutionCommandSurface::EngineFactStop(const std::uint64_t event_id) const {
 }
 
 std::vector<engine_facts::OperationRead>
-ExecutionCommandSurface::EngineFactOperations(const std::vector<std::uint64_t> &operation_ids) {
+ExecutionCommandSurface::EngineFactOperations(const std::vector<std::uint64_t> &operation_ids) const {
   std::vector<engine_facts::OperationRead> rows;
   auto *const owner = composition_access_.addressed_kernel.load();
   if (owner == nullptr) return rows;
-  const auto table = owner->get_operation_table();
-  const auto &owed = table.recovery_assessment_refresh_owed;
   for (const auto id : operation_ids) {
     const core::OperationNumber operation_id(id);
     const auto projection = owner->get_operation_projection(operation_id);
-    if (!projection.ok()) {
-      engine_fact_recovery_.erase(id);
-      continue;  // Gone: no longer pushed.
-    }
-    const auto &state = projection.value().operation;
-    if (!projection.value().resident) {
-      // The last F4 is the Kernel's retirement record. The host may have
-      // missed every publication between a waiting assessment and Reset.
-      engine_fact_recovery_.erase(id);
-      engine_facts::OperationRead row{id, state, false, std::nullopt};
-      if (const auto &recovery = projection.value().retirement_recovery)
-        row.recovery = *recovery;
-      rows.push_back(std::move(row));
-      continue;
-    }
-    const std::optional<std::uint64_t> stop =
-        state.stop_event_id ? std::optional<std::uint64_t>(state.stop_event_id->value())
-                            : std::nullopt;
-    auto cached = engine_fact_recovery_.find(id);
-    const auto published = std::lower_bound(
-        table.resident.begin(), table.resident.end(), operation_id,
-        [](const auto &row, const auto &number) { return row.projection.operation.operation_id < number; });
-    // The ordinary event stream can publish an assessment and consume OD-396's
-    // refresh before this cut. F4 must also follow the already published revision.
-    const bool newer_assessment =
-        cached != engine_fact_recovery_.end() && published != table.resident.end() &&
-        published->projection.operation.operation_id == operation_id &&
-        published->recovery_assessment &&
-        cached->second.recovery.assessment.assessment_revision <
-            published->recovery_assessment->assessment_revision;
-    const bool stale = cached == engine_fact_recovery_.end() ||
-                       cached->second.operation_revision != state.operation_revision.value() ||
-                       cached->second.stop_event_id != stop || newer_assessment ||
-                       std::find(owed.begin(), owed.end(), operation_id) != owed.end();
-    if (stale) {
-      // The full assessment (D17), published by this read when it changed.
-      // Refused while a Stop's effect is in flight: read again at a later
-      // cut (the Stop's end raises the change signal).
-      auto recovery = owner->get_operation_recovery_assessment(operation_id);
-      if (recovery.ok()) {
-        cached = engine_fact_recovery_
-                     .insert_or_assign(id, EngineFactRecovery{state.operation_revision.value(), stop,
-                                                              std::move(recovery.value())})
-                     .first;
-      } else if (cached != engine_fact_recovery_.end()) {
-        engine_fact_recovery_.erase(cached);
-        cached = engine_fact_recovery_.end();
-      }
-    }
-    engine_facts::OperationRead row{id, state, true, std::nullopt};
-    if (cached != engine_fact_recovery_.end()) row.recovery = cached->second.recovery;
+    if (!projection.ok()) continue;  // Gone: no longer pushed.
+    // The assessment is of the same instant; its publication marks this fact
+    // again. The last fact carries the Kernel's retirement record.
+    const auto &read = projection.value();
+    engine_facts::OperationRead row{id, read.operation, read.resident, std::nullopt};
+    if (read.recovery) row.recovery = *read.recovery;
     rows.push_back(std::move(row));
   }
   return rows;

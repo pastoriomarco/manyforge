@@ -241,35 +241,43 @@ void CheckRetirement(const ResetTiming timing) {
   const auto last = [&] {
     return link::GetL1Frame(rows.back().data())->message_as_fact()->fact_as_operation_assessment()->value();
   };
-  auto &assessment = participant.recovery_assessment;
   publisher.BindOperation(1U, id.value());
+  std::uint64_t waiting_revision{};
   if (timing != ResetTiming::StartsStop) {
-    const auto decided = assessment;  // the participant's actual Stop decision
+    const auto decided = participant.get_recovery_assessment();  // its actual Stop decision
     ASSERT_EQ(decided.status, core::RecoveryAssessmentStatus::kRetryReady);
-    assessment.assessment_revision = 4U;
-    assessment.status = core::RecoveryAssessmentStatus::kWaiting;
-    assessment.retry_admissible = false;
-    assessment.allowed_actions = {core::RecoveryAction::kResetCycle};
-    assessment.stronger_authority_active = timing == ResetTiming::DuringAuthority;
-    assessment.reason_code = assessment.stronger_authority_active ? "stronger_authority_active"
-                                                                : "terminal_cleanup_pending";
+    participant.change_recovery_assessment([&](auto &stored) {
+      stored.assessment_revision = decided.assessment_revision + 1U;
+      stored.status = core::RecoveryAssessmentStatus::kWaiting;
+      stored.retry_admissible = false;
+      stored.allowed_actions = {core::RecoveryAction::kResetCycle};
+      stored.stronger_authority_active = timing == ResetTiming::DuringAuthority;
+      stored.reason_code = stored.stronger_authority_active ? "stronger_authority_active"
+                                                            : "terminal_cleanup_pending";
+    });
+    const auto waiting = published_recovery(*kernel, id);
+    ASSERT_TRUE(waiting.ok()) << core::ErrorJson(waiting.error());
+    waiting_revision = waiting.value().assessment.assessment_revision;
     publisher.RunOnce();
     ASSERT_EQ(rows.size(), 1U);
     ASSERT_TRUE(last()->resident());
     ASSERT_NE(last()->recovery_assessment(), nullptr);
     ASSERT_EQ(last()->recovery_assessment()->status(), link::RecoveryAssessmentStatus::waiting);
-    ASSERT_EQ(last()->recovery_assessment()->assessment_revision(), 4U);
+    ASSERT_EQ(last()->recovery_assessment()->assessment_revision(), waiting_revision);
     // No host read between decision and retirement. In the late cases
     // Reset itself finishes cleanup before the participant returns Idle.
-    const auto decide = [&assessment, decided] {
-      assessment = decided;
-      assessment.assessment_revision = 5U;
+    const auto decide = [&participant, decided] {
+      participant.change_recovery_assessment([&](auto &stored) {
+        stored = decided;
+        stored.assessment_revision = decided.assessment_revision + 2U;
+      });
     };
     if (timing == ResetTiming::AfterDecision)
       decide();
     else
       participant.reset_effect_hook = decide;
   } else {
+    ASSERT_TRUE(published_recovery(*kernel, id).ok());
     publisher.RunOnce();
     ASSERT_EQ(rows.size(), 1U);
     ASSERT_TRUE(last()->resident());
@@ -284,10 +292,11 @@ void CheckRetirement(const ResetTiming timing) {
   const auto retired = kernel->get_operation_projection(id);
   ASSERT_TRUE(retired.ok());
   ASSERT_TRUE(retired.value().operation.stop_event_id);
-  ASSERT_NE(retired.value().retirement_recovery, nullptr);
-  EXPECT_EQ(retired.value().retirement_recovery->operation_revision,
+  ASSERT_NE(retired.value().recovery, nullptr);
+  EXPECT_EQ(retired.value().recovery->operation_revision,
             retired.value().operation.operation_revision);
-  participant.recovery_assessment = core::KernelRecoveryAssessmentDTO{};
+  participant.change_recovery_assessment(
+      [](auto &stored) { stored = core::KernelRecoveryAssessmentDTO{}; });
   ASSERT_TRUE(wait_until([&] {
     publisher.RunOnce();
     return rows.size() >= 2U;
@@ -301,7 +310,9 @@ void CheckRetirement(const ResetTiming timing) {
   EXPECT_EQ(decided->status(), link::RecoveryAssessmentStatus::retry_ready);
   EXPECT_EQ(decided->recovery_class(), link::RecoveryClass::ordinary_operator_stop);
   if (timing != ResetTiming::StartsStop) {
-    EXPECT_EQ(decided->assessment_revision(), 5U);
+    EXPECT_EQ(decided->assessment_revision(),
+              retired.value().recovery->assessment.assessment_revision);
+    EXPECT_GT(decided->assessment_revision(), waiting_revision);
   }
   core::execution_fact_marks().Post(core::kFactMarkOperations);
   publisher.RunOnce();

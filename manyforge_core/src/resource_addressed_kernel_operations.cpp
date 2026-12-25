@@ -1068,6 +1068,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_motion_or
                         .runtime_scale_status = std::move(initial_runtime_scale_status)}));
     staging.at(operation_id)->participants.front().engine_subscription_id =
         resolved.value().engine_subscription_id;
+    staging.at(operation_id)->participants.front().engine_slot = resolved.value().speculation;
     staging.at(operation_id)->participants.front().io_motion_rule_policies =
         resolved.value().io_motion_rule_policies;
     if (payload_kind == OperationParticipantPayloadKind::kCapabilityCommand) {
@@ -1075,7 +1076,9 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_motion_or
       participant.gripper_actuation = gripper_actuation;
       participant.gripper_output = gripper_output;
     }
-    stamp_operation_capture_locked(*staging.at(operation_id), operation_state_dto);
+    // Not active yet and no state lock held: only its first capture order. Its
+    // insertion below notes the change and marks its assessment.
+    operation_state_dto.journal_capture_order = ++staging.at(operation_id)->last_capture_order;
     staging.at(operation_id)->manual_handover = manual_handover;
     staging.at(operation_id)->manual = resolved.value().intrinsic_direct_control;
     staging.at(operation_id)->state = operation_state_dto;
@@ -1161,6 +1164,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_motion_or
       slot.ready = false;
       slot.joined = false;
       owner->pending_motion_takeover = std::move(prepared_operation);
+      mark_recovery_assessment_locked(*owner);
     }
     end_admission();
     (void)advance_motion_takeover(predecessor);
@@ -1274,6 +1278,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_motion_or
       }
       return reject<OperationAcceptedDTO>(ErrorReason::operation_id_conflict, ErrorCode::kInvariantViolation);
     }
+    mark_recovery_assessment_locked(*inserted.position->second);
     // Accepted in this section: recorded, replayable, then dispatched.
     post_journal_record_locked(
         JournalRecord{JournalOperationAccepted{intent, accepted, operation_state_dto},
@@ -1555,6 +1560,7 @@ void ResourceAddressedExecutionKernel::finish_subordinate_admission(
     if (active_operation != nullptr) {
       auto& participant = active_operation->participants.front();
       participant.dispatch_effect_in_flight = false;
+      mark_recovery_assessment_locked(*active_operation);
       state_mutex_.owe_change_signal();  // the dispatch effect ended (settlement waiters)
       if (participant.stop_owns_reconciliation()) {
         participant.last_subordinate_error = dispatch_result.error();
@@ -2046,10 +2052,11 @@ void ResourceAddressedExecutionKernel::settle_completed_control_locked(
     const OperationNumber& operation_id) {
   auto* operation = find_active_operation_locked(operation_id);
   if (operation == nullptr) return;
-  // A claim cleared: an assessment that waited on the operation is read
-  // again at the round this signal starts (OD-396's refresh), once the clear
-  // left nothing it waited on pending.
-  if (operation->recovery_assessment_decidable()) state_mutex_.owe_change_signal();
+  // A claim cleared: an ended operation's assessment may be decided now. A
+  // running one's is published only if it changed under the claim: the
+  // reconcile pass claims it on every pass, and must not start the next one.
+  if (terminal(operation->state.state) || operation->recovery_assessment_changed)
+    mark_recovery_assessment_locked(*operation);
   if (!operation->pending_control.has_value()) {
     // OD-450: a gate that held a completed operation's settlement cleared.
     note_completed_retirement_locked(*operation);
@@ -2151,6 +2158,7 @@ Result<void> ResourceAddressedExecutionKernel::settle_control_operation_locked(
       // resource whose newer Stop still requires containment/reconciliation.
       operation->state.state = OperationStateKind::kInterventionRequired;
       operation->pending_control.reset();
+      mark_recovery_assessment_locked(*operation);
       note_operation_change_locked();
       return Result<void>::Ok();
     }
@@ -2350,6 +2358,7 @@ void ResourceAddressedExecutionKernel::CompleteOperationControlEffect(
         if (operation->terminal_stop_result().has_value() &&
             pending.completed_effects == pending.expected_effects) {
           operation->pending_control.reset();
+          mark_recovery_assessment_locked(*operation);
           note_operation_change_locked();
         }
       } else if (pending.completed_effects != pending.expected_effects) {
@@ -2374,6 +2383,7 @@ void ResourceAddressedExecutionKernel::CompleteOperationControlEffect(
         // OD-450 (2): the operation stays Completed and resident; its next
         // state change marks it for the Kernel's settlement again.
         operation->pending_control.reset();
+        mark_recovery_assessment_locked(*operation);
         note_operation_change_locked();
         return;
       } else if (!pending.first_failure.has_value()) {

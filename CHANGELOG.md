@@ -13,9 +13,11 @@ formats; such changes are listed explicitly.
 
 - **Move until signal** no longer fails now and then with
   `motion_interrupt_operation_retained` (`stopped_not_closed`) after the robot
-  stopped correctly on its signal. Two overlapping reads of the stopped move's
-  state could be published in the wrong order, and the Kernel then refused to
-  close the move.
+  stopped correctly on its signal. The Kernel now publishes each operation's
+  recovery state from one place, so an older state can never replace a newer
+  one.
+- Shutting down at the very moment a Stop or a Reset step starts no longer
+  waits without end.
 
 ## 0.5.0 – 2026-12-24
 

@@ -99,7 +99,12 @@ struct GripperParticipantEngine::PreparedCapabilityCommandSession final
   // other readers don't read it.
   bool stop_translating{};
   std::condition_variable stop_translation_done;
-  mutable std::optional<KernelRecoveryAssessmentDTO> close_assessment;
+  /// The stored assessment, unless an unconsumed Stop settlement stands. Its
+  /// inputs are this session's own facts and `observed`.
+  std::optional<KernelRecoveryAssessmentDTO> close_assessment;
+  /// The newest status read of its command target, by the target's own
+  /// revision: reads end in any order. Written by `store_observed` only.
+  std::optional<GripperCommandStatusDTO> observed;
   bool owner_loss_recorded{};
   bool owner_retirement_in_flight{};
   bool owner_retired{};
@@ -111,9 +116,19 @@ struct GripperParticipantEngine::PreparedCapabilityCommandSession final
   std::optional<ObservedStateEvidenceDTO> owner_observed_evidence;
   ObservedReadinessTracker owner_rest_tracker;
 
-  KernelRecoveryAssessmentDTO assess_close(const std::optional<GripperCommandStatusDTO>& observed,
-                                           const std::int64_t now,
-                                           const std::uint64_t epoch) const {
+  /// Its Stop's settlement is what its owner recovers from.
+  [[nodiscard]] bool stop_settlement_stands() const noexcept {
+    return stop_settlement.has_value() && !stop_recovery_consumed;
+  }
+
+  /// Stores `status` unless a newer one is stored. The caller holds mutex.
+  void store_observed(const GripperCommandStatusDTO& status) {
+    if (!observed || status.revision >= observed->revision) observed = status;
+  }
+
+  /// Computes and stores `close_assessment`; true when it changed. The caller
+  /// holds mutex.
+  bool assess_close(const std::int64_t now, const std::uint64_t epoch) {
     KernelRecoveryAssessmentDTO assessment;
     assessment.assessed_at_ns = now;
     assessment.control_command_epoch = epoch;
@@ -177,10 +192,11 @@ struct GripperParticipantEngine::PreparedCapabilityCommandSession final
       }
     }
     assessment.assessment_revision = close_assessment ? close_assessment->assessment_revision : 1U;
-    if (close_assessment && recovery_assessment_semantically_differs(*close_assessment, assessment))
-      ++assessment.assessment_revision;
-    close_assessment = assessment;
-    return assessment;
+    const bool changed =
+        !close_assessment || recovery_assessment_semantically_differs(*close_assessment, assessment);
+    if (close_assessment && changed) ++assessment.assessment_revision;
+    close_assessment = std::move(assessment);
+    return changed;
   }
 };
 
@@ -230,7 +246,49 @@ bool GripperParticipantEngine::notify_exact_gripper_owner_loss_recorded(
   return matched;
 }
 
+GripperCommandStatusDTO GripperParticipantEngine::ObserveStatus(
+    const std::shared_ptr<PreparedCapabilityCommandSession>& session) const {
+  // The backend is read with no engine lock held: Kernel Stop acceptance
+  // takes the session mutex and must never wait behind this read.
+  const auto& id = session->authority.gripper().command_request.gripper_id;
+  auto status = backend_.get_gripper_status(id);
+  std::lock_guard lock(session->mutex);
+  session->store_observed(status);
+  return status;
+}
+
+void GripperParticipantEngine::RefreshAssessment(
+    const std::shared_ptr<PreparedCapabilityCommandSession>& session, const bool replaced) const {
+  KernelEvent event;
+  {
+    std::lock_guard lock(session->mutex);
+    const bool changed = session->assess_close(clock_.now(), control_command_epoch_.load());
+    if (session->stop_settlement_stands() || (!changed && !replaced)) return;
+    event.execution_id = session->close_assessment->execution_id;
+    event.from_state = event.to_state = session->close_assessment->execution_state;
+    event.details = {{"trigger", "gripper_command_observed"},
+                     {"assessment_revision",
+                      std::to_string(session->close_assessment->assessment_revision)}};
+  }
+  // After the unlock: the Kernel's handler takes its own state lock.
+  event.type = KernelEventType::kRecoveryAssessmentChanged;
+  event.timestamp_ns = clock_.now();
+  emit_event(std::move(event));
+}
+
 bool GripperParticipantEngine::AdvanceGripperOwnerRecovery() const {
+  bool pending = AdvanceOwnerRecoveries();
+  if (const auto session = active_prepared_command_session_.load()) {
+    ObserveStatus(session);
+    RefreshAssessment(session);
+    // A retired owner's observation stops being fresh by time alone.
+    std::lock_guard lock(session->mutex);
+    pending = pending || (session->close_assessment && session->close_assessment->observed_state_fresh);
+  }
+  return pending;
+}
+
+bool GripperParticipantEngine::AdvanceOwnerRecoveries() const {
   auto pins = backend_.tracked_gripper_prepared_sessions();
   if (auto active = active_prepared_command_session_.load()) pins.push_back(active);
   std::vector<const PreparedCapabilityCommandSession*> seen;
@@ -307,6 +365,7 @@ bool GripperParticipantEngine::AdvanceGripperOwnerRecoveryFor(
     if (!qualified) return true;
     session->owner_retirement_in_flight = true;
   }
+  bool owner_retired = false;
   Result<void> retired = Result<void>::Err(MakeError("recovery_unavailable"));
   try { retired = backend_.retire_rebuilt_unknown(id, command_id, generation, owner); } catch (...) {}
   {
@@ -314,15 +373,16 @@ bool GripperParticipantEngine::AdvanceGripperOwnerRecoveryFor(
     session->owner_retirement_in_flight = false;
     if (retired.ok() && session->dispatch_result && session->dispatch_result->command_id == command_id &&
         session->dispatch_result->generation == generation) {
-      session->owner_retired = true;
+      session->owner_retired = owner_retired = true;
       if (evidence->mode == GripperOwnerRecoveryProofMode::kMeasured)
         session->owner_observed_evidence = evidence->sample;
       session->owner_retirement_reason = evidence->mode == GripperOwnerRecoveryProofMode::kMeasured
           ? std::string(kOwnerRebuildObservedAtRest) : std::string(kOwnerRebuildNoFeedback);
     }
   }
-  std::lock_guard lock(session->mutex);
-  return !session->owner_retired;
+  // Here, whatever the steps after it do.
+  if (owner_retired) RefreshAssessment(session);
+  return !owner_retired;
 }
 
 ErrorDTO GripperParticipantEngine::unsupported_error() {
@@ -336,7 +396,7 @@ std::uint64_t GripperParticipantEngine::bump_control_command_epoch() {
   } while (!control_command_epoch_.compare_exchange_weak(current, current + 1U));
   return current + 1U;
 }
-void GripperParticipantEngine::emit_event(KernelEvent event) {
+void GripperParticipantEngine::emit_event(KernelEvent event) const {
   (void)event_publisher_.dispatch(event);
 }
 SubscriptionHandle GripperParticipantEngine::subscribe_events(EventCallback callback) {
@@ -385,9 +445,9 @@ AcknowledgeCompletedResultDTO GripperParticipantEngine::acknowledge_completed(
     }
   }
   if (read_status) {
-    // The backend status is read with no engine lock held (as
-    // get_recovery_assessment): Kernel Stop acceptance takes the session
-    // mutex and must never wait behind this read.
+    // The backend status is read with no engine lock held (as in
+    // ObserveStatus): Kernel Stop acceptance takes the session mutex and
+    // must never wait behind this read.
     const auto status = backend_.get_gripper_status(session->authority.gripper().command_request.gripper_id);
     if (status.command_id != command_id || status.generation != generation ||
         (status.state != GripperCommandState::kCompleted && status.state != GripperCommandState::kFailed))
@@ -396,8 +456,11 @@ AcknowledgeCompletedResultDTO GripperParticipantEngine::acknowledge_completed(
   // Consume the ordinary result only. Admission closed by a shared Stop
   // remains closed; only the established Reset/recovery path may reopen it.
   // Pneumatic delivery Failure itself never closes backend admission.
-  std::lock_guard lock(session->mutex);
-  session->ordinary_result_acknowledged = true;
+  {
+    std::lock_guard lock(session->mutex);
+    session->ordinary_result_acknowledged = true;
+  }
+  RefreshAssessment(session);
   return {true, std::nullopt};
 }
 GripperCommandResultDTO GripperParticipantEngine::command_gripper(
@@ -409,7 +472,13 @@ Result<void> GripperParticipantEngine::validate_gripper_command(
   return backend_.validate_gripper_command(request);
 }
 GripperCommandStatusDTO GripperParticipantEngine::get_gripper_status(const std::string& id) const {
-  try { AdvanceGripperOwnerRecovery(); } catch (...) { /* Recovery remains pending. */ }
+  try { AdvanceOwnerRecoveries(); } catch (...) { /* Recovery remains pending. */ }
+  const auto session = active_prepared_command_session_.load();
+  if (session && session->authority.gripper().command_request.gripper_id == id) {
+    auto status = ObserveStatus(session);
+    RefreshAssessment(session);
+    return status;
+  }
   return backend_.get_gripper_status(id);
 }
 bool GripperParticipantEngine::rebuilt_gripper_unknown_pending(
@@ -442,6 +511,8 @@ AddressedParticipantStopFenceResult GripperParticipantEngine::fence_addressed_pa
   // dispatch gate: `DispatchPreparedCapabilityCommand` moves it from Prepared
   // to DispatchRequested under the same mutex (`BeginDispatch`) before it
   // calls the backend. Nothing is left for call (2) (the port's no-op).
+  // The stored assessment follows, unlocked, at the cancellation the owner
+  // sends for each command it fenced (`CancelPreparedCapabilityCommand`).
   AddressedParticipantStopFenceResult result;
   std::shared_ptr<PreparedCapabilityCommandSession> session;
   {
@@ -511,7 +582,7 @@ Result<std::uint64_t> GripperParticipantEngine::PrepareCapabilityCommand(
   session->state = ResolvedPreparedCapabilityCommandStateDTO::kPrepared;
   session->backend_prepare_result = std::move(prepared.value());
 
-  return detail::AdmitPreparedCommandSession(
+  auto admitted = detail::AdmitPreparedCommandSession(
       std::move(session), active_prepared_command_session_, prepared_command_session_mutex_,
       next_execution_id_,
       [](const auto& value) -> const ContentDigest* {
@@ -531,6 +602,10 @@ Result<std::uint64_t> GripperParticipantEngine::PrepareCapabilityCommand(
         return status.state == GripperCommandState::kExecuting &&
                status.command_id == command_id && status.generation == generation;
       });
+  if (admitted.ok()) {
+    if (const auto active = active_prepared_command_session_.load()) RefreshAssessment(active);
+  }
+  return admitted;
 }
 
 Result<ResolvedPreparedCapabilityCommandSnapshotDTO>
@@ -644,6 +719,8 @@ Result<GripperCommandResultDTO> GripperParticipantEngine::DispatchPreparedCapabi
     dispatched.late_cancel_slot = session->late_cancel_slot;
     session->RecordDispatch(dispatched);
   }
+  try { ObserveStatus(session); } catch (...) { /* The next step observes it. */ }
+  RefreshAssessment(session);
   return Result<GripperCommandResultDTO>::Ok(std::move(dispatched));
 }
 
@@ -851,8 +928,13 @@ Result<void> GripperParticipantEngine::CancelPreparedCapabilityCommand(
     return Result<void>::Err(
         MakeError(kErrorMissingReference, ErrorReason::prepared_command_session_missing));
   }
-  std::lock_guard lock(session->mutex);
-  return session->CancelBeforeDispatch(preparation_id);
+  auto cancelled = Result<void>::Ok();
+  {
+    std::lock_guard lock(session->mutex);
+    cancelled = session->CancelBeforeDispatch(preparation_id);
+  }
+  if (cancelled.ok()) RefreshAssessment(session);
+  return cancelled;
 }
 
 Result<AddressedParticipantStopSettlementDTO>
@@ -993,11 +1075,9 @@ GripperParticipantEngine::settle_addressed_participant_stop(
         std::move(assessment)};
     auto settled = *command_session->stop_settlement;
     session_lock.unlock();
-    // D17, B §2: the published assessment changed (the Stop's settlement is
-    // what `get_recovery_assessment` now returns), raised as the motion
-    // engine raises it (`ExecutionKernel::publish_recovery_assessment_locked`)
-    // so the Kernel owes the operation's publication and the facts push it.
-    // After the unlock: the Kernel's handler takes its own state lock.
+    // The stored assessment changed: the Stop's settlement is what
+    // `get_recovery_assessment` now returns. After the unlock: the Kernel's
+    // handler takes its own state lock.
     KernelEvent event;
     event.type = KernelEventType::kRecoveryAssessmentChanged;
     event.execution_id = request.execution_id;
@@ -1021,31 +1101,19 @@ GripperParticipantEngine::settle_addressed_participant_stop(
 }
 
 KernelRecoveryAssessmentDTO GripperParticipantEngine::get_recovery_assessment() const {
-  try { AdvanceGripperOwnerRecovery(); } catch (...) { /* Recovery remains pending. */ }
   std::shared_ptr<PreparedCapabilityCommandSession> command_session;
   {
     std::lock_guard lock(prepared_command_session_mutex_);
     command_session = active_prepared_command_session_.load();
   }
   if (!command_session) return {};
-  {
-    std::lock_guard session_lock(command_session->mutex);
-    if (command_session->stop_settlement && !command_session->stop_recovery_consumed) {
-      auto assessment = command_session->stop_settlement->recovery_assessment;
-      assessment.eligible_close = true;
-      return assessment;
-    }
-  }
-  const auto observed =
-      backend_.get_gripper_status(command_session->authority.gripper().command_request.gripper_id);
   std::lock_guard session_lock(command_session->mutex);
-  // A Stop may have installed exact settlement while the backend was observed.
-  if (command_session->stop_settlement && !command_session->stop_recovery_consumed) {
+  if (command_session->stop_settlement_stands()) {
     auto assessment = command_session->stop_settlement->recovery_assessment;
     assessment.eligible_close = true;
     return assessment;
   }
-  return command_session->assess_close(observed, clock_.now(), control_command_epoch_.load());
+  return command_session->close_assessment.value_or(KernelRecoveryAssessmentDTO{});
 }
 KernelRecoveryActionResultDTO GripperParticipantEngine::apply_recovery_action(
     const KernelRecoveryActionRequestDTO& request) {
@@ -1055,21 +1123,27 @@ KernelRecoveryActionResultDTO GripperParticipantEngine::apply_recovery_action(
     command_session = active_prepared_command_session_.load();
   }
   if (command_session) {
-    std::optional<GripperCommandStatusDTO> observed;
     bool ordinary_close = false;
     if (request.action == RecoveryAction::kCloseOperation) {
       std::lock_guard session_lock(command_session->mutex);
-      ordinary_close = !command_session->stop_settlement || command_session->stop_recovery_consumed;
+      ordinary_close = !command_session->stop_settlement_stands();
     }
+    std::optional<GripperCommandStatusDTO> status;
     if (ordinary_close)
-      observed = backend_.get_gripper_status(command_session->authority.gripper().command_request.gripper_id);
+      status = backend_.get_gripper_status(
+          command_session->authority.gripper().command_request.gripper_id);
+    bool assessment_changed = false;
     std::optional<KernelRecoveryAssessmentDTO> addressed_assessment;
     std::optional<KernelRecoveryAssessmentDTO> resulting_assessment;
     std::optional<ErrorDTO> rejection;
     {
+      // Decided on this caller's status or a newer one, while the session is
+      // still the active one and with the Stop settlement as it is now.
       std::lock_guard session_lock(command_session->mutex);
-      if (command_session->stop_settlement.has_value() &&
-          !command_session->stop_recovery_consumed) {
+      if (status) command_session->store_observed(*status);
+      if (active_prepared_command_session_.load() != command_session) {
+        // Another command was prepared meanwhile: nothing to recover here.
+      } else if (command_session->stop_settlement_stands()) {
         addressed_assessment = command_session->stop_settlement->recovery_assessment;
         addressed_assessment->eligible_close = true;
         RecoveryAuthorityCapture capture;
@@ -1103,8 +1177,9 @@ KernelRecoveryActionResultDTO GripperParticipantEngine::apply_recovery_action(
           resulting_assessment = std::move(next);
         }
       } else if (request.action == RecoveryAction::kCloseOperation) {
-        addressed_assessment =
-            command_session->assess_close(observed, clock_.now(), control_command_epoch_.load());
+        assessment_changed =
+            command_session->assess_close(clock_.now(), control_command_epoch_.load());
+        addressed_assessment = command_session->close_assessment;
         RecoveryAuthorityCapture capture;
         capture.control_command_epoch = addressed_assessment->control_command_epoch;
         const auto decision = evaluate_recovery_admission(request, capture, *addressed_assessment);
@@ -1124,6 +1199,11 @@ KernelRecoveryActionResultDTO GripperParticipantEngine::apply_recovery_action(
       }
     }
     if (addressed_assessment.has_value()) {
+      if (!rejection.has_value()) {
+        try { ObserveStatus(command_session); } catch (...) { /* The next step observes it. */ }
+        assessment_changed = true;
+      }
+      if (assessment_changed) RefreshAssessment(command_session, true);
       KernelEvent event;
       event.execution_id = addressed_assessment->execution_id;
       event.timestamp_ns = clock_.now();

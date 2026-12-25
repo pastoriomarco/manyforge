@@ -525,6 +525,7 @@ Result<void> ResourceAddressedExecutionKernel::fail_pre_dispatch(
   auto* operation = find_active_operation_locked(operation_id);
   if (operation == nullptr) return Result<void>::Ok();
   operation->pre_dispatch_cancellation_in_flight = false;
+  mark_recovery_assessment_locked(*operation);
   NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
   if (operation->state.stop_event_id) {
     // Stop may also arrive while the refusal's provider cancellations are
@@ -828,6 +829,7 @@ void ResourceAddressedExecutionKernel::settle_deferred_pre_dispatch_cancellation
         participant->last_subordinate_error = std::move(failure);
       }
       participant->deferred_cancel_settlement.reset();
+      mark_recovery_assessment_locked(*operation);
     }
   } catch (...) {
   }
@@ -1309,6 +1311,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
           operation == nullptr ? nullptr : operation->participant_for(dispatch_target.engine);
       if (participant != nullptr && participant->subordinate_id == dispatch_target.preparation_id) {
         participant->dispatch_effect_in_flight = false;
+        mark_recovery_assessment_locked(*operation);
         // A settlement refused while the dispatch was in flight
         // (`operation_effect_in_flight`) may be sent again now: the
         // section's unlock raises the change signal its waiters follow.
@@ -1445,6 +1448,11 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
       // prepared_dispatch_released is historical Kernel permission, not engine commitment.
     }
     if (held_no_effect) {
+      // The fence cancelled it under the Kernel state lock: the engine stores
+      // its assessment here, unlocked, before the end is reported.
+      const auto cancelled = dispatch_target.prepared_engine->CancelPreparedCapabilityCommand(
+          dispatch_target.preparation_id);
+      if (!cancelled.ok()) continue;
       const auto proof = confirm_prepared_command_no_effect(operation_id, dispatch_target.engine,
                                                             dispatch_target.preparation_id);
       if (!proof.ok()) continue;
@@ -2124,21 +2132,20 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
     NotifyExecutionEventChange();
     return;
   }
-  if (event.type == KernelEventType::kRecoveryAssessmentChanged) {
-    // OD-396: the participant published a changed recovery assessment (e.g.
-    // at "terminal_cleanup_completed"). Each active operation it serves owes
-    // a new publication of its own assessment, which the event stream's
-    // reader makes; the unlock raises the change signal. The event then
-    // takes its ordinary path below.
-    std::lock_guard state_lock(state_mutex_);
-    bool owed = false;
-    for (auto& [id, operation] : active_operations_) {
-      static_cast<void>(id);
-      if (operation->participant_for(engine) == nullptr) continue;
-      ++operation->recovery_assessment_inputs_changed;
-      owed = true;
+  if (event.type == KernelEventType::kRecoveryAssessmentChanged ||
+      event.type == KernelEventType::kRecoveryObservationExtended) {
+    // The engine's stored assessment changed: that of each active operation
+    // it serves is published again.
+    {
+      std::lock_guard state_lock(state_mutex_);
+      for (auto& [id, operation] : active_operations_) {
+        static_cast<void>(id);
+        if (operation->participant_for(engine) != nullptr)
+          mark_recovery_assessment_locked(*operation);
+      }
     }
-    if (owed) state_mutex_.owe_change_signal();
+    // Only the observation's deadline moved: nothing else follows.
+    if (event.type == KernelEventType::kRecoveryObservationExtended) return;
   }
   // A path that failed its collision check and is planned again (planning
   // thread): the robot takes another path than the first one. A validation
@@ -2305,6 +2312,7 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
         if (!stop_owns_collision) {
           participant->last_subordinate_error = collision_error;
           participant->runtime_collision_error = collision_error;
+          mark_recovery_assessment_locked(*operation);
           containment = OperationStop{
               owned_kernel_request_key(participant->runtime_collision_stop_key,
                                        operation->state.operation_revision),

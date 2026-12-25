@@ -2097,6 +2097,8 @@ struct ActiveOperationParticipant final {
   std::optional<std::int64_t> takeover_preparation_budget_ns{};
   std::optional<std::int64_t> takeover_planning_budget_ns{};
   std::uint64_t engine_subscription_id{};
+  /// Its `borrows` pins the engine (`EngineBorrow`).
+  std::shared_ptr<SpeculativeMotionSlot> engine_slot{};
 
   [[nodiscard]] bool non_motion_transaction() const noexcept {
     return payload_kind == OperationParticipantPayloadKind::kCapabilityCommand &&
@@ -2286,18 +2288,28 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   // operation, whether or not a manual cell-admission claim still names it.
   bool manual{};
   bool retry_run_ended{false};
-  mutable std::vector<KernelRecoveryAssessmentDTO> recovery_assessment_inputs{};
-  mutable std::uint64_t recovery_assessment_revision{};
-  mutable std::optional<KernelRecoveryAssessmentDTO> published_recovery_assessment{};
-  // OD-396: raised when a participant publishes a changed recovery
-  // assessment; the published one has consumed the inputs up to
-  // `recovery_assessment_inputs_published`. Unequal: the event stream's
-  // reader publishes the operation's assessment again.
-  std::uint64_t recovery_assessment_inputs_changed{};
-  mutable std::uint64_t recovery_assessment_inputs_published{};
-  // Counts this operation's published reads. A read that finds it changed
-  // was overtaken: its facts may be older than the published ones.
-  mutable std::uint64_t recovery_assessment_publications{};
+  /// The published recovery assessment and the participants' ones it was
+  /// computed from. Written by the assessment publisher only.
+  std::shared_ptr<const OperationRecoveryProjectionDTO> published_recovery{};
+  std::vector<KernelRecoveryAssessmentDTO> recovery_assessment_inputs{};
+  /// The operation's capture order the published assessment was computed at.
+  std::uint64_t published_recovery_capture_order{};
+  /// Whether the published assessment is of the operation as it ended: an
+  /// ended operation is decided on it, so an earlier one is not shown.
+  [[nodiscard]] bool published_recovery_of_this_end() const noexcept {
+    return !terminal(state.state) || published_recovery_capture_order == last_capture_order;
+  }
+  /// The published assessment while it is this revision's, Stop's and end's
+  /// and no Stop effect runs; else null. What every reader is given.
+  [[nodiscard]] std::shared_ptr<const OperationRecoveryProjectionDTO> current_recovery() const {
+    if (stop_effect_in_flight || !published_recovery || !published_recovery_of_this_end() ||
+        published_recovery->operation_revision != state.operation_revision ||
+        published_recovery->stop_event_id != state.stop_event_id)
+      return nullptr;
+    return published_recovery;
+  }
+  /// A fact the assessment reads changed since the publisher last took it.
+  bool recovery_assessment_changed{};
   using OperationNode = std::map<OperationNumber, std::unique_ptr<ActiveOperation>>::node_type;
   /// Source-owned accepted metadata; neither node presents duplicate physical
   /// ownership to Stop. The next slot is overwritten, never a waiting queue.
@@ -2508,6 +2520,14 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
     return ending;
   }
 
+  /// The Kernel's own claim for one step (a commit, a reconcile read). Its
+  /// assessment is not published meanwhile: it would say "in flight" for that
+  /// step only. Its end wakes the publisher (`settle_completed_control_locked`,
+  /// or the stamp of the hand-over that ends it).
+  [[nodiscard]] bool briefly_claimed() const noexcept {
+    return ordinary_commit_in_flight || reconciliation_in_flight();
+  }
+
   [[nodiscard]] bool reconciliation_in_flight() const noexcept {
     return std::any_of(participants.begin(), participants.end(), [](const auto& participant) {
       return participant.reconciliation_in_flight;
@@ -2516,12 +2536,10 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
 
   /// The operation's own facts that keep it from closing until an event
   /// settles them: a Kernel claim, a Stop or I/O-rule response still
-  /// unsettled, an end not yet recorded. Each ends with a change signal (its
-  /// clear, the Stop's end, the recorded state); the reconcile and commit
-  /// claims' clears owe one in `settle_completed_control_locked` when they
-  /// leave nothing pending (`recovery_assessment_decidable`). Facts that
-  /// no event settles (a failed Stop, an uncertain effect, a participant that
-  /// cannot close) are not pending: they decide.
+  /// unsettled, an end not yet recorded. The end of each marks the assessment
+  /// changed, so the decided one is published. Facts that no event settles
+  /// (a failed Stop, an uncertain effect, a participant that cannot close)
+  /// are not pending: they decide.
   [[nodiscard]] bool close_pending() const noexcept {
     return recovery_effect_in_flight || ordinary_commit_in_flight || stop_effect_in_flight ||
            pending_control.has_value() || pre_dispatch_cancellation_in_flight ||
@@ -2547,47 +2565,6 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
            reconciliation_in_flight() ||
            std::any_of(participants.begin(), participants.end(),
                        [](const auto& row) { return row.preparation_borrow_in_flight(); });
-  }
-
-  /// (a) An ended operation's assessment read under a Kernel claim (retry
-  /// eligibility `operation_in_flight`, whatever its status).
-  [[nodiscard]] bool recovery_assessment_awaits_claim() const noexcept {
-    return published_recovery_assessment.has_value() && terminal(state.state) &&
-           published_recovery_assessment->retry_eligibility.reason ==
-               MotionRetryIneligibilityReason::kOperationInFlight;
-  }
-
-  /// (b) The Kernel's own `waiting` for a failed participant whose
-  /// operation cannot close yet (OD-569 (1): `close_pending`, which also
-  /// covers an unsettled Stop, a take-over and an end not yet recorded, none
-  /// of them named by the eligibility). A participant's own `waiting` is
-  /// not the Kernel's: its own republication ends it.
-  [[nodiscard]] bool recovery_assessment_awaits_close() const noexcept {
-    return published_recovery_assessment.has_value() &&
-           published_recovery_assessment->status == RecoveryAssessmentStatus::kWaiting &&
-           !recovery_assessment_inputs.empty() &&
-           recovery_assessment_inputs.front().status != RecoveryAssessmentStatus::kWaiting;
-  }
-
-  /// The published assessment was read while the operation's own facts
-  /// were pending, so it is not the operation's decision yet: (a) or (b)
-  /// above. Listed for a fresh read at each event-stream round until a read
-  /// finds nothing pending. A running operation's in-flight read is not
-  /// listed: the reconcile pass claims it every pass, so listing it would
-  /// keep reading it each round (E7); its end re-reads.
-  [[nodiscard]] bool recovery_assessment_awaits_operation() const noexcept {
-    return recovery_assessment_awaits_claim() || recovery_assessment_awaits_close();
-  }
-
-  /// An awaited assessment's fresh read can now decide: nothing it waited on
-  /// is pending any more. A claim's clear that raises no change signal of
-  /// its own owes one only then (`settle_completed_control_locked`; C11,
-  /// E6); a fact still pending raises its own at its end (`close_pending`).
-  /// Owing one at every clear would wake the reconcile pass that claims a
-  /// still-running participant again, each pass (E7).
-  [[nodiscard]] bool recovery_assessment_decidable() const noexcept {
-    return (recovery_assessment_awaits_claim() && !retry_eligibility_in_flight(false)) ||
-           (recovery_assessment_awaits_close() && !close_pending());
   }
 
   /// Exact Kernel-owned proof that this held operation can never have caused,
@@ -3354,6 +3331,47 @@ class ResourceAddressedExecutionKernel::JournalWriter final {
   std::jthread worker_;
 };
 
+/// Publishes the operations' recovery assessments, and nothing else: an
+/// ordinary thread woken by the marks (`mark_recovery_assessment_locked`).
+class ResourceAddressedExecutionKernel::RecoveryAssessmentPublisher final {
+ public:
+  explicit RecoveryAssessmentPublisher(ResourceAddressedExecutionKernel& owner)
+      : owner_(owner), worker_([this](std::stop_token stop) noexcept { Run(stop); }) {}
+
+  /// Shutdown: a publication in progress ends, marks still set are left.
+  void Close() noexcept {
+    worker_.request_stop();
+    if (worker_.joinable()) worker_.join();
+  }
+
+ private:
+  void Run(const std::stop_token stop) noexcept {
+    static_cast<void>(::pthread_setname_np(::pthread_self(), "mf_assess"));
+    // Never inherit a real-time class from the constructing thread.
+    const sched_param ordinary{};
+    static_cast<void>(pthread_setschedparam(pthread_self(), SCHED_OTHER, &ordinary));
+    std::optional<OperationNumber> last;
+    while (!stop.stop_requested()) {
+      const auto seen = owner_.recovery_assessment_wake_.Generation();
+      while (!stop.stop_requested() && owner_.publish_next_recovery_assessment(last)) {
+      }
+      static_cast<void>(owner_.recovery_assessment_wake_.WaitAfter(seen, stop));
+    }
+  }
+
+  ResourceAddressedExecutionKernel& owner_;
+  std::jthread worker_;
+};
+
+/// One reading of an operation's assessment for a caller that acts on it.
+struct ResourceAddressedExecutionKernel::CurrentOperationRecovery final {
+  OperationRecoveryProjectionDTO projection;
+  /// The participants' own assessments, in participant order.
+  std::vector<KernelRecoveryAssessmentDTO> participants;
+  /// The published assessment has the same revision.
+  bool published{};
+};
+
 // A pending speed step is not handed on here: the host's next reconcile pass
 // runs it (OD-149); a step that met this held gate owed that pass, and the
 // release raises the change signal for it (OD-499 (57) F11).
@@ -3394,6 +3412,27 @@ struct SpeculativeMotionSlot final {
   std::size_t node{};
   // Pins the raw engine across calls outside both Kernel locks.
   std::atomic<std::size_t> borrows{};
+};
+
+/// Pins engines across calls made with no Kernel lock held: none of them can
+/// be released meanwhile. Taken under `state_mutex_`.
+class EngineBorrow final {
+ public:
+  EngineBorrow() = default;
+  EngineBorrow(EngineBorrow&&) noexcept = default;
+  EngineBorrow& operator=(EngineBorrow&&) = delete;
+  ~EngineBorrow() { Release(); }
+  void Add(std::shared_ptr<SpeculativeMotionSlot> slot) {
+    slots_.push_back(std::move(slot));
+    ++slots_.back()->borrows;
+  }
+  void Release() noexcept {
+    for (const auto& slot : slots_) --slot->borrows;
+    slots_.clear();
+  }
+
+ private:
+  std::vector<std::shared_ptr<SpeculativeMotionSlot>> slots_;
 };
 
 struct ResourceAddressedExecutionKernel::EngineSubscription final {

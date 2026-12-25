@@ -51,10 +51,13 @@ class GripperParticipantEngine final : public IResolvedParticipantExecutionEngin
 
   /// Installed once by the retained owner; never supplied by a public caller.
   void InstallGripperOwnerRecoverySource(GripperOwnerRecoverySource source);
-  /// Called on the host's reads of its components; no motion is sent.
-  /// Returns whether an owner recovery is still pending: its rest evidence
-  /// can only be sampled, so the host reads again within
-  /// `kGripperOwnerRecoveryEvidencePeriod` (OD-499 (57) F11).
+  /// The engine's step, called on the host's reads of its components; no
+  /// motion is sent. Retires a rebuilt owner once proven, observes the active
+  /// command and stores its recovery assessment, raising
+  /// `kRecoveryAssessmentChanged` when that changed.
+  /// Returns whether the host reads again within
+  /// `kGripperOwnerRecoveryEvidencePeriod`: an owner recovery is pending (its
+  /// rest evidence can only be sampled), or its observation is still fresh.
   bool AdvanceGripperOwnerRecovery() const;
   void notify_gripper_owner_loss_recorded(const std::string&, std::uint64_t,
                                            std::uint64_t) override;
@@ -65,6 +68,7 @@ class GripperParticipantEngine final : public IResolvedParticipantExecutionEngin
   GripperOutputMode gripper_output_mode(const std::string& target) const override;
   GripperCommandResultDTO command_gripper(const GripperCommandRequestDTO& request) override;
   Result<void> validate_gripper_command(const GripperCommandRequestDTO& request) const override;
+  /// Takes the same step for that target's command.
   GripperCommandStatusDTO get_gripper_status(const std::string& gripper_id) const override;
   bool rebuilt_gripper_unknown_pending(const std::string& gripper_id, std::uint64_t command_id,
                                         std::uint64_t generation) const override;
@@ -84,6 +88,7 @@ class GripperParticipantEngine final : public IResolvedParticipantExecutionEngin
       std::uint64_t execution_id) noexcept override;
   Result<AddressedParticipantStopSettlementDTO> settle_addressed_participant_stop(
       const AddressedParticipantStopSettlementRequestDTO& request) override;
+  /// The stored assessment: no backend call and no effect.
   KernelRecoveryAssessmentDTO get_recovery_assessment() const override;
   KernelRecoveryActionResultDTO apply_recovery_action(
       const KernelRecoveryActionRequestDTO& request) override;
@@ -131,9 +136,19 @@ class GripperParticipantEngine final : public IResolvedParticipantExecutionEngin
   /// invalidation of the exact backend command generation.
   Result<void> close_gripper_generation(const std::string& gripper_id, std::uint64_t command_id,
                                         std::uint64_t generation);
-  void emit_event(KernelEvent event);
+  void emit_event(KernelEvent event) const;
   struct PreparedCapabilityCommandSession;
   std::shared_ptr<const void> recovery_identity_ = std::make_shared<const int>(0);
+  /// Returns whether an owner recovery is still pending.
+  bool AdvanceOwnerRecoveries() const;
+  /// Reads the command target's status and returns it. The session stores it
+  /// unless another caller stored a newer one.
+  GripperCommandStatusDTO ObserveStatus(
+      const std::shared_ptr<PreparedCapabilityCommandSession>& session) const;
+  /// Stores the session's assessment and raises its change. `replaced`: the
+  /// caller already knows that what `get_recovery_assessment` returns changed.
+  void RefreshAssessment(const std::shared_ptr<PreparedCapabilityCommandSession>& session,
+                         bool replaced = false) const;
   /// Returns whether this session's owner recovery is still pending.
   bool AdvanceGripperOwnerRecoveryFor(
       const std::shared_ptr<PreparedCapabilityCommandSession>& session) const;

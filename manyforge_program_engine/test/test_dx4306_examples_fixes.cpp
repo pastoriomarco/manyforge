@@ -359,6 +359,92 @@ TEST(Dx4306ExamplesFixes, InterruptMotionWaitsForF4AndCloseBeforeSucceeding) {
   EXPECT_TRUE(done.succeeded());
 }
 
+// A stopped operation still resident without an assessment is not judged yet,
+// whether that row arrives before or after the result: the node waits for the
+// assessment of the end. Close permission closes and waits for the answer,
+// reset required retains the failure, and a retired operation has none to come,
+// also when only the result says that it is retired: no row follows it.
+TEST(Dx4306ExamplesFixes, InterruptMotionWaitsForTheAssessmentOfAResidentStoppedOperation) {
+  const auto row = [](const bool resident, CanonicalValue assessment) {
+    return CanonicalValue::Object{
+        {"operation", Obj({{"operation_id", Int(11)}, {"operation_revision", Int(2)},
+                           {"state", Text("stopped")}})},
+        {"operation_id", Int(11)},
+        {"resident", Flag(resident)},
+        {"recovery_assessment", std::move(assessment)}};
+  };
+  const auto assessment = [](const char *status, const bool eligible_close) {
+    return Obj({{"execution_state", Text("Stopped")}, {"status", Text(status)},
+                {"reason_code", Text("stop_certified")}, {"eligible_close", Flag(eligible_close)},
+                {"assessment_revision", Int(1)}, {"control_command_epoch", Int(1)},
+                {"execution_id", Int(2)}});
+  };
+  enum class End { kClosed, kResetRequired, kRetired, kRetiredInResult };
+  for (const bool row_first : {true, false}) {
+    for (const End end : {End::kClosed, End::kResetRequired, End::kRetired, End::kRetiredInResult}) {
+      SCOPED_TRACE(testing::Message() << "row_first " << row_first << " end " << static_cast<int>(end));
+      Rig rig({OutcomeKey()});
+      auto action = rig.Make("motion.move_until_signal",
+                             {{"target", Target()},
+                              {"base_frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})},
+                              {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
+                              {"goal", Pose()},
+                              {"velocity_scale", Num(1.0)},
+                              {"acceleration_scale", Num(1.0)},
+                              {"planning_timeout_s", Num(2.0)},
+                              {"execution_timeout_s", Num(10.0)},
+                              {"stop_mode", Text("soft_on_path")},
+                              {"on_signal", Text("success")}});
+      auto context = rig.Context();
+      ASSERT_TRUE(action->Enter(context).running());
+      const RequestRef first = context.LastRef();
+      const auto fact = [&](CanonicalValue::Object value) {
+        return JudgeAct(*action, context,
+                        CompleteFactOf(first, "operation_assessment", std::move(value)));
+      };
+      const auto result = [&] {
+        CanonicalValue::Object extra{{"ended_by", Text("condition")}};
+        if (end == End::kRetiredInResult) extra.emplace_back("resident", Flag(false));
+        return JudgeAct(*action, context,
+                        CompleteResultOf(context, first, OperationResult(11, "interrupted", std::move(extra))));
+      };
+      if (end == End::kRetiredInResult) {
+        if (row_first) {
+          ASSERT_TRUE(fact(row(true, CanonicalValue())).running());
+        }
+        EXPECT_TRUE(result().succeeded());
+        EXPECT_EQ(context.sent.size(), 1U);
+        continue;
+      }
+      if (row_first) {
+        ASSERT_TRUE(fact(row(true, CanonicalValue())).running());
+        ASSERT_TRUE(result().running());
+      } else {
+        ASSERT_TRUE(result().running());
+        ASSERT_TRUE(fact(row(true, CanonicalValue())).running());
+      }
+      EXPECT_EQ(context.sent.size(), 1U);
+      if (end == End::kRetired) {
+        EXPECT_TRUE(fact(row(false, CanonicalValue())).succeeded());
+        EXPECT_EQ(context.sent.size(), 1U);
+      } else if (end == End::kResetRequired) {
+        const LeafStep retained = fact(row(true, assessment("reset_required", false)));
+        ASSERT_TRUE(retained.failure().has_value());
+        EXPECT_EQ(retained.failure()->code(), "motion_interrupt_operation_retained");
+        EXPECT_EQ(context.sent.size(), 1U);
+      } else {
+        ASSERT_TRUE(fact(row(true, assessment("action_required", true))).running());
+        ASSERT_EQ(context.sent.size(), 2U);
+        EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+        EXPECT_TRUE(JudgeAct(*action, context,
+                             CompleteResultOf(context, context.LastRef(),
+                                              {{"result", Obj({{"accepted", Flag(true)}})}}))
+                        .succeeded());
+      }
+    }
+  }
+}
+
 // =========================================================================
 // DX-4313 Item 2: `lite6_motion_retry` — automatic retry re-resolves
 // blackboard `value_sources` (`trial.goal`) and rebuilds the motion payload.

@@ -3097,6 +3097,9 @@ TEST(ResourceAddressedExecutionKernelTest,
   engine.recovery_assessment.execution_id = 41U;
   engine.recovery_assessment.status = RecoveryAssessmentStatus::kActionRequired;
   engine.recovery_assessment.allowed_actions = {RecoveryAction::kAcknowledgeAndContinue};
+  // Nothing is published before the operation has ended.
+  HeldSettlementCall first_reading;
+  engine.recovery_assessment_read_hook = first_reading.Blocker();
   auto kernel_heap_test_owner = make_claimed_kernel(
       {registration(
           make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
@@ -3112,10 +3115,24 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
   ASSERT_EQ(operation.value().state, OperationStateKind::kInterventionRequired);
 
-  const auto projection = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+  // The first publication carries the participant's number; then one changed
+  // reading adds exactly one and an unchanged one none.
+  first_reading.Release();
+  const auto first = published_recovery(kernel, accepted.value().operation_id);
+  ASSERT_TRUE(first.ok()) << ErrorJson(first.error());
+  EXPECT_EQ(first.value().assessment.assessment_revision, 7U);
+  engine.change_recovery_assessment([](auto& stored) {
+    stored.assessment_revision = 20U;
+    stored.reason_code = "changed_once";
+  });
+  const auto changed = published_recovery(kernel, accepted.value().operation_id);
+  ASSERT_TRUE(changed.ok()) << ErrorJson(changed.error());
+  EXPECT_EQ(changed.value().assessment.assessment_revision, 8U);
+  engine.change_recovery_assessment([](auto&) {});
+  const auto projection = published_recovery(kernel, accepted.value().operation_id);
   ASSERT_TRUE(projection.ok()) << ErrorJson(projection.error());
   EXPECT_EQ(projection.value().operation_revision, operation.value().operation_revision);
-  EXPECT_EQ(projection.value().assessment.assessment_revision, 7U);
+  EXPECT_EQ(projection.value().assessment.assessment_revision, 8U);
   ASSERT_EQ(projection.value().participants.size(), 1U);
   EXPECT_EQ(projection.value().participants.front().controllable_component_id,
             ControllableComponentId("robot.1"));
@@ -3143,6 +3160,9 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(recovered.ok()) << ErrorJson(recovered.error());
   EXPECT_TRUE(recovered.value().accepted);
   EXPECT_EQ(engine.recovery_action_calls, 1);
+  // The participant gets the request under its own assessment's revision.
+  ASSERT_TRUE(engine.last_recovery_request);
+  EXPECT_EQ(engine.last_recovery_request->expected_assessment_revision, 20U);
   const auto released_resources = kernel.resource_snapshot();
   ASSERT_EQ(released_resources.size(), 1U);
   EXPECT_EQ(released_resources.front().state, ResourceSlotState::kFree);
@@ -3184,12 +3204,14 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   const auto operation = kernel.get_operation_state(accepted.value().operation_id);
   ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  const auto published = published_recovery(kernel, accepted.value().operation_id);
+  ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
   const KernelRecoveryActionRequestDTO request{TestRequestKey("request.recovery.rejected"),
                                                RecoveryAction::kRetryMotionFromCurrentState,
                                                "operator.test",
-                                               1U,
-                                               1U,
-                                               41U,
+                                               published.value().assessment.assessment_revision,
+                                               published.value().assessment.control_command_epoch,
+                                               published.value().assessment.execution_id,
                                                "not currently admissible"};
   engine.next_recovery_result =
       KernelRecoveryActionResultDTO{request.request_key,
@@ -3228,14 +3250,14 @@ TEST(ResourceAddressedExecutionKernelTest, RecoveryAssessmentFailsClosedWhenTheP
   const auto accepted = kernel.execute(motion_operation("request.recovery.assessment-throw"));
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
 
-  const auto assessment = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+  const auto assessment = published_recovery(kernel, accepted.value().operation_id);
 
   ASSERT_FALSE(assessment.ok());
   EXPECT_TRUE(HasReason(assessment.error(), ErrorReason::operation_recovery_unavailable));
 }
 
 TEST(ResourceAddressedExecutionKernelTest,
-     RecoveryAssessmentRejectsAnOperationChangedDuringTheOwnerRead) {
+     RecoveryAssessmentReadWhileItsOperationChangesIsNeverPublished) {
   FakeClock clock;
   ManualScheduler scheduler;
   FakeParticipantEngine engine;
@@ -3249,19 +3271,58 @@ TEST(ResourceAddressedExecutionKernelTest,
   auto& kernel = *kernel_heap_test_owner;
   const auto accepted = kernel.execute(motion_operation("request.recovery.assessment-race"));
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
-  const auto operation = kernel.get_operation_state(accepted.value().operation_id);
-  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
-  engine.recovery_assessment_hook = [&] {
+  const auto operation_id = accepted.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  const auto before = published_recovery(kernel, operation_id);
+  ASSERT_TRUE(before.ok()) << ErrorJson(before.error());
+
+  // The next reading of the engine meets a Stop, whose stage is held.
+  HeldSettlementCall stage;
+  engine.translate_stop_stage_hook = stage.Blocker();
+  std::optional<StopEventId> stop_id;
+  engine.recovery_assessment_hook = [&, met = false]() mutable {
+    if (std::exchange(met, true)) return;
     const auto stopped =
         kernel.stop(stop_request("request.recovery.assessment-race.stop", accepted.value(),
-                                 operation.value().operation_revision.value()));
+                                 before.value().operation_revision.value()));
     EXPECT_EQ(stopped.widen_reason, StopWidenReason::kNone);
+    stop_id = stopped.event_id;
   };
+  engine.change_recovery_assessment([](auto& stored) {
+    ++stored.assessment_revision;
+    stored.reason_code = "read_before_the_stop";
+  });
+  ASSERT_TRUE(stage.Entered());
 
-  const auto assessment = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+  // The reading is dropped; nothing is published for the running Stop.
+  const auto during = published_recovery(kernel, operation_id);
+  ASSERT_FALSE(during.ok());
+  EXPECT_TRUE(HasReason(during.error(), ErrorReason::operation_recovery_unavailable));
+  const auto table = kernel.get_operation_table();
+  ASSERT_EQ(table.resident.size(), 1U);
+  EXPECT_EQ(table.resident.front().projection.recovery, nullptr);
+  const auto stopping = kernel.get_operation_projection(operation_id);
+  ASSERT_TRUE(stopping.ok()) << ErrorJson(stopping.error());
+  EXPECT_EQ(stopping.value().operation.stop_event_id, stop_id);
+  EXPECT_EQ(stopping.value().recovery, nullptr);
 
-  ASSERT_FALSE(assessment.ok());
-  EXPECT_TRUE(HasReason(assessment.error(), ErrorReason::operation_recovery_stale));
+  // The Stop's end publishes the newer one.
+  stage.Release();
+  ASSERT_TRUE(stop_id.has_value());
+  ASSERT_TRUE(wait_stop_complete(kernel, *stop_id));
+  const auto after = published_recovery(kernel, operation_id);
+  ASSERT_TRUE(after.ok()) << ErrorJson(after.error());
+  EXPECT_EQ(after.value().stop_event_id, stop_id);
+  EXPECT_GT(after.value().assessment.assessment_revision,
+            before.value().assessment.assessment_revision);
+  // The operation and its assessment come from one Kernel section.
+  const auto ended = kernel.get_operation_projection(operation_id);
+  ASSERT_TRUE(ended.ok()) << ErrorJson(ended.error());
+  ASSERT_NE(ended.value().recovery, nullptr);
+  EXPECT_EQ(ended.value().recovery->operation_revision, ended.value().operation.operation_revision);
+  EXPECT_EQ(ended.value().recovery->stop_event_id, ended.value().operation.stop_event_id);
+  EXPECT_EQ(ended.value().recovery->assessment.assessment_revision,
+            after.value().assessment.assessment_revision);
 }
 
 TEST(ResourceAddressedExecutionKernelTest,
@@ -3282,12 +3343,14 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   const auto operation = kernel.get_operation_state(accepted.value().operation_id);
   ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  const auto published = published_recovery(kernel, accepted.value().operation_id);
+  ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
   const KernelRecoveryActionRequestDTO request{TestRequestKey("request.recovery.action-throw.command"),
                                                RecoveryAction::kRetryMotionFromCurrentState,
                                                "operator.test",
-                                               1U,
-                                               1U,
-                                               41U,
+                                               published.value().assessment.assessment_revision,
+                                               published.value().assessment.control_command_epoch,
+                                               published.value().assessment.execution_id,
                                                "injected participant failure"};
 
   const auto recovered = kernel.apply_operation_recovery_action(
@@ -3325,12 +3388,14 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   const auto operation = kernel.get_operation_state(accepted.value().operation_id);
   ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  const auto published = published_recovery(kernel, accepted.value().operation_id);
+  ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
   const KernelRecoveryActionRequestDTO request{TestRequestKey("request.recovery.raced"),
                                                RecoveryAction::kRetryMotionFromCurrentState,
                                                "operator.test",
-                                               1U,
-                                               1U,
-                                               41U,
+                                               published.value().assessment.assessment_revision,
+                                               published.value().assessment.control_command_epoch,
+                                               published.value().assessment.execution_id,
                                                "race with Stop"};
   engine.next_recovery_result =
       KernelRecoveryActionResultDTO{request.request_key, request.action, true, {}, std::nullopt};
@@ -3395,7 +3460,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(operation.value().participants.front().terminal_fact->effect,
             ParticipantEffectKnowledge::kNoEffect);
   EXPECT_EQ(engine.participant_stop_settlement_calls, 1);
-  const auto recovery = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+  const auto recovery = published_recovery(kernel, accepted.value().operation_id);
   ASSERT_TRUE(recovery.ok()) << ErrorJson(recovery.error());
   EXPECT_EQ(recovery.value().assessment.recovery_class, RecoveryClass::kOrdinaryOperatorStop);
   EXPECT_EQ(recovery.value().assessment.status, RecoveryAssessmentStatus::kRetryReady);
@@ -3653,7 +3718,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(state.participants.front().terminal_fact->effect,
             ParticipantEffectKnowledge::kEffectSettled);
   EXPECT_FALSE(kernel.get_cell_latch().latched);
-  const auto recovery = kernel.get_operation_recovery_assessment(operation.value().operation_id);
+  const auto recovery = published_recovery(kernel, operation.value().operation_id);
   ASSERT_TRUE(recovery.ok()) << ErrorJson(recovery.error());
   EXPECT_EQ(recovery.value().assessment.recovery_class, RecoveryClass::kOrdinaryProgramStop);
   EXPECT_STREQ(recovery_class_name(recovery.value().assessment.recovery_class),
@@ -3701,7 +3766,7 @@ TEST(ResourceAddressedExecutionKernelTest,
     ASSERT_TRUE(wait_stop_complete(kernel, stopped.event_id));
     const auto state = kernel.get_operation_state(operation.value().operation_id).value();
     const auto recovery =
-        kernel.get_operation_recovery_assessment(operation.value().operation_id);
+        published_recovery(kernel, operation.value().operation_id);
     ASSERT_TRUE(recovery.ok()) << ErrorJson(recovery.error());
     EXPECT_NE(recovery.value().assessment.recovery_class, RecoveryClass::kOrdinaryProgramStop);
     if (std::string(claim.source) == "manager.carried_object_lost") {
@@ -4587,9 +4652,9 @@ TEST(ResourceAddressedExecutionKernelTest,
       EXPECT_EQ(operation.value().state, OperationStateKind::kInterventionRequired);
       EXPECT_EQ(operation.value().participants.front().state,
                 OperationStateKind::kInterventionRequired);
-      engine.recovery_assessment.eligible_close = true;
+      engine.change_recovery_assessment([&](auto& stored) { stored.eligible_close = true; });
       const auto assessed =
-          kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+          published_recovery(kernel, accepted.value().operation_id);
       ASSERT_TRUE(assessed.ok()) << ErrorJson(assessed.error());
       EXPECT_FALSE(assessed.value().assessment.eligible_close);
       EXPECT_EQ(assessed.value().assessment.allowed_actions,
@@ -4775,8 +4840,8 @@ TEST(ResourceAddressedExecutionKernelTest,
 
   // The participant's own close permission (the real engine grants it for a
   // certified Stopped execution whose terminal cleanup ended).
-  engine.recovery_assessment.eligible_close = true;
-  const auto assessed = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+  engine.change_recovery_assessment([&](auto& stored) { stored.eligible_close = true; });
+  const auto assessed = published_recovery(kernel, accepted.value().operation_id);
   ASSERT_TRUE(assessed.ok()) << ErrorJson(assessed.error());
   const auto& assessment = assessed.value().assessment;
   EXPECT_EQ(assessment.recovery_class, RecoveryClass::kRuntimeCollision);
@@ -5557,7 +5622,7 @@ TEST(ResourceAddressedExecutionKernelTest,
     EXPECT_FALSE(retained.value().stop_event_id.has_value());
     ASSERT_TRUE(retained.value().participants.front().terminal_error.has_value());
     EXPECT_EQ(retained.value().participants.front().terminal_error->code, "native_ik_no_solution");
-    EXPECT_TRUE(kernel.get_operation_recovery_assessment(failed.value().operation_id).ok());
+    EXPECT_TRUE(published_recovery(kernel, failed.value().operation_id).ok());
 
     // A Stop naming only the failed attempt has nothing physical to contain.
     const auto direct = kernel.stop(stop_request("request.incident.direct", failed.value(),
@@ -5629,7 +5694,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(retained.value().state, OperationStateKind::kInterventionRequired);
   ASSERT_TRUE(retained.value().participants.front().terminal_error.has_value());
   EXPECT_EQ(retained.value().participants.front().terminal_error->code, "native_ik_no_solution");
-  EXPECT_TRUE(kernel.get_operation_recovery_assessment(failed.value().operation_id).ok());
+  EXPECT_TRUE(published_recovery(kernel, failed.value().operation_id).ok());
   const auto peer = kernel.get_operation_state(dispatched.value().operation_id);
   ASSERT_TRUE(peer.ok()) << ErrorJson(peer.error());
   EXPECT_EQ(peer.value().state, OperationStateKind::kStopped);
@@ -7423,13 +7488,19 @@ TEST(ResourceAddressedExecutionKernelTest,
     engine.prepared_snapshot->state = ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed;
     engine.prepared_snapshot->participant.reset();
     const auto recover = [&](const OperationAcceptedDTO& operation, std::string id) {
-      const auto state = kernel.get_operation_state(operation.operation_id);
-      EXPECT_TRUE(state.ok());
-      KernelRecoveryActionRequestDTO request{TestRequestKey(id), action, "program_runner", 1U, 1U,
-                                             41U, "resume"};
+      const auto published = published_recovery(kernel, operation.operation_id);
+      EXPECT_TRUE(published.ok());
+      const auto& assessment = published.value().assessment;
+      KernelRecoveryActionRequestDTO request{TestRequestKey(id),
+                                             action,
+                                             "program_runner",
+                                             assessment.assessment_revision,
+                                             assessment.control_command_epoch,
+                                             assessment.execution_id,
+                                             "resume"};
       engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
-      return kernel.apply_operation_recovery_action(operation.operation_id,
-                                                    state.value().operation_revision, request);
+      return kernel.apply_operation_recovery_action(
+          operation.operation_id, published.value().operation_revision, request);
     };
     const auto recovered = recover(first.value(), "continuation.recover.first");
     ASSERT_TRUE(recovered.ok()) << ErrorJson(recovered.error());
@@ -7542,19 +7613,21 @@ TEST(
       ASSERT_TRUE(wait_stop_complete(kernel, other_stop.event_id));
       ASSERT_NE(other_stop.event_id, *stop_id);
     }
-    engine.recovery_assessment.observed_state_available = true;
-    engine.recovery_assessment.observed_state_fresh = true;
-    engine.recovery_assessment.observed_state_at_rest = true;
-    engine.recovery_assessment.observed_state_valid_until_ns =
-        clock.now() + 1'000'000'000;
-    if (fault == "observation_expired")
-      engine.recovery_assessment.observed_state_valid_until_ns = clock.now();
-    // K20: the engine's settlement must name the participant's own Stop
-    // event (replaces the exact certificate identity).
-    if (fault == "old_certificate")
-      engine.recovery_assessment.stop_event_id = stop_id->value() + 1000U;
+    engine.change_recovery_assessment([&](auto& stored) {
+      stored.observed_state_available = true;
+      stored.observed_state_fresh = true;
+      stored.observed_state_at_rest = true;
+      stored.observed_state_valid_until_ns =
+          clock.now() + 1'000'000'000;
+      if (fault == "observation_expired")
+        stored.observed_state_valid_until_ns = clock.now();
+      // K20: the engine's settlement must name the participant's own Stop
+      // event (replaces the exact certificate identity).
+      if (fault == "old_certificate")
+        stored.stop_event_id = stop_id->value() + 1000U;
+    });
     const auto assessed =
-        kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+        published_recovery(kernel, accepted.value().operation_id);
     ASSERT_TRUE(assessed.ok()) << ErrorJson(assessed.error());
     EXPECT_EQ(assessed.value().assessment.retry_eligibility.eligible,
               (fault == "nominal" || fault == "later_stop"));
@@ -7567,13 +7640,13 @@ TEST(
       std::erase(expected_actions, RecoveryAction::kReplanFromStoppedState);
     EXPECT_EQ(assessed.value().assessment.allowed_actions, expected_actions);
     const auto polled =
-        kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+        published_recovery(kernel, accepted.value().operation_id);
     ASSERT_TRUE(polled.ok());
     EXPECT_EQ(polled.value().assessment.assessment_revision,
               assessed.value().assessment.assessment_revision);
-    engine.recovery_assessment.observed_state_fresh = false;
+    engine.change_recovery_assessment([&](auto& stored) { stored.observed_state_fresh = false; });
     const auto lost =
-        kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+        published_recovery(kernel, accepted.value().operation_id);
     ASSERT_TRUE(lost.ok());
     EXPECT_FALSE(lost.value().assessment.retry_eligibility.eligible);
     EXPECT_GT(lost.value().assessment.assessment_revision,
@@ -7610,15 +7683,15 @@ TEST(
   // Scope v3 has no pending effects: the event's completion says the Stop
   // settled (§2.4, §4.2).
   ASSERT_TRUE(wait_stop_complete(kernel, stopped.stop.event_id));
-  auto current = kernel.get_operation_state(first.value().operation_id);
-  ASSERT_TRUE(current.ok());
+  const auto current = published_recovery(kernel, first.value().operation_id);
+  ASSERT_TRUE(current.ok()) << ErrorJson(current.error());
   // L5: the request carries no certificate or owner generation.
   KernelRecoveryActionRequestDTO manual{TestRequestKey("fresh.manual.recover"),
                                         RecoveryAction::kReplanFromStoppedState,
                                         "operator",
-                                        1U,
-                                        1U,
-                                        41U,
+                                        current.value().assessment.assessment_revision,
+                                        current.value().assessment.control_command_epoch,
+                                        current.value().assessment.execution_id,
                                         "manual"};
   engine.next_recovery_result = {
       manual.request_key, manual.action, true, {}, std::nullopt};
@@ -7640,17 +7713,19 @@ TEST(
       MakeError("planning_failed");
   const auto failed = kernel.execute(failed_request);
   ASSERT_TRUE(failed.ok());
-  engine.recovery_assessment.assessment_revision += 1U;
-  engine.recovery_assessment.execution_state = ExecutionState::kFailed;
-  engine.recovery_assessment.recovery_class = RecoveryClass::kFailedValidation;
-  engine.recovery_assessment.retry_admissible = true;
-  engine.recovery_assessment.allowed_actions = {
-      RecoveryAction::kRetryAfterSceneRepair};
-  engine.recovery_assessment.retry_eligibility = {
-      true, MotionRetryCause::kPlanningNoEffect,
-      MotionRetryEffect::kKnownNoEffect, MotionRetryIneligibilityReason::kNone};
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored.assessment_revision += 1U;
+    stored.execution_state = ExecutionState::kFailed;
+    stored.recovery_class = RecoveryClass::kFailedValidation;
+    stored.retry_admissible = true;
+    stored.allowed_actions = {
+        RecoveryAction::kRetryAfterSceneRepair};
+    stored.retry_eligibility = {
+        true, MotionRetryCause::kPlanningNoEffect,
+        MotionRetryEffect::kKnownNoEffect, MotionRetryIneligibilityReason::kNone};
+  });
   const auto projection =
-      kernel.get_operation_recovery_assessment(failed.value().operation_id);
+      published_recovery(kernel, failed.value().operation_id);
   ASSERT_TRUE(projection.ok());
   const auto &assessment = projection.value().assessment;
   KernelRecoveryActionRequestDTO fresh{TestRequestKey("fresh.automatic.recover"),
@@ -7737,16 +7812,17 @@ TEST(ResourceAddressedExecutionKernelTest,
 
     const auto operation = kernel.execute(intent);
     ASSERT_TRUE(operation.ok());
-    engine.recovery_assessment.assessment_revision = 4U;
-    engine.recovery_assessment.retry_admissible = true;
-    engine.recovery_assessment.allowed_actions = {
-        RecoveryAction::kRetryAfterSceneRepair};
-    engine.recovery_assessment.retry_eligibility = {
-        true, MotionRetryCause::kPlanningNoEffect,
-        MotionRetryEffect::kKnownNoEffect,
-        MotionRetryIneligibilityReason::kNone};
-    const auto projection = kernel.get_operation_recovery_assessment(
-        operation.value().operation_id);
+    engine.change_recovery_assessment([&](auto& stored) {
+      stored.assessment_revision = 4U;
+      stored.retry_admissible = true;
+      stored.allowed_actions = {
+          RecoveryAction::kRetryAfterSceneRepair};
+      stored.retry_eligibility = {
+          true, MotionRetryCause::kPlanningNoEffect,
+          MotionRetryEffect::kKnownNoEffect,
+          MotionRetryIneligibilityReason::kNone};
+    });
+    const auto projection = published_recovery(kernel, operation.value().operation_id);
     ASSERT_TRUE(projection.ok());
     const auto &a = projection.value().assessment;
     // L5: no certificate or owner-generation fields.
@@ -7763,6 +7839,7 @@ TEST(ResourceAddressedExecutionKernelTest,
         request.request_key, request.action, true, {}, std::nullopt};
     const auto reads = engine.recovery_assessment_calls.load();
     engine.recovery_assessment_hook = [&] {
+      std::lock_guard lock(engine.recovery_assessment_mutex_);
       if (engine.recovery_assessment_calls.load() >= reads + 2)
         engine.recovery_assessment.retry_eligibility = {};
     };
@@ -7802,29 +7879,34 @@ TEST(ResourceAddressedExecutionKernelTest,
     const auto status = kernel.read_stop(*state.value().stop_event_id);
     return status.ok() && status.value().complete;
   }));
-  auto &local = engine.recovery_assessment;
-  local.assessment_revision = 2U;
-  local.observed_state_available = true;
-  local.observed_state_fresh = true;
-  local.observed_state_at_rest = true;
-  local.observed_state_valid_until_ns = 100;
+  engine.change_recovery_assessment([](auto& stored) {
+    stored.observed_state_available = true;
+    stored.observed_state_fresh = true;
+    stored.observed_state_at_rest = true;
+    stored.observed_state_valid_until_ns = 100;
+  });
   const auto initial =
-      kernel.get_operation_recovery_assessment(operation.value().operation_id);
+      published_recovery(kernel, operation.value().operation_id);
   ASSERT_TRUE(initial.ok());
-  ASSERT_EQ(initial.value().assessment.assessment_revision, 2U);
+  // The participant's own revision reaches the one published here, while the
+  // operation's goes on.
+  const auto stale_revision = initial.value().assessment.assessment_revision;
   clock.set(100);
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored.assessment_revision = stale_revision;
+    stored.reason_code = "changed_again";
+  });
   const auto current =
-      kernel.get_operation_recovery_assessment(operation.value().operation_id);
+      published_recovery(kernel, operation.value().operation_id);
   ASSERT_TRUE(current.ok());
-  ASSERT_EQ(current.value().assessment.assessment_revision, 3U);
-  ASSERT_EQ(local.assessment_revision, 2U);
+  ASSERT_GT(current.value().assessment.assessment_revision, stale_revision);
   const auto &assessment = current.value().assessment;
   // L5: no certificate or owner-generation fields.
   KernelRecoveryActionRequestDTO request{
       TestRequestKey("owner.revision.recover"),
       RecoveryAction::kReplanFromStoppedState,
       "operator",
-      2U,
+      stale_revision,
       assessment.control_command_epoch,
       assessment.execution_id,
       "manual"};
@@ -7844,8 +7926,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   EXPECT_TRUE(accepted.value().accepted);
   ASSERT_TRUE(engine.last_recovery_request);
-  EXPECT_EQ(engine.last_recovery_request->expected_assessment_revision,
-            local.assessment_revision);
+  EXPECT_EQ(engine.last_recovery_request->expected_assessment_revision, stale_revision);
 }
 
 TEST(ResourceAddressedExecutionKernelTest,
@@ -7867,11 +7948,13 @@ TEST(ResourceAddressedExecutionKernelTest,
   const auto stopped = kernel.stop(
       stop_request("operator.stop.retry.stop", operation.value(), 1U));
   ASSERT_TRUE(wait_stop_complete(kernel, stopped.event_id));
-  engine.recovery_assessment.retry_eligibility = {
-      true, MotionRetryCause::kPlanningNoEffect,
-      MotionRetryEffect::kKnownNoEffect, MotionRetryIneligibilityReason::kNone};
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored.retry_eligibility = {
+        true, MotionRetryCause::kPlanningNoEffect,
+        MotionRetryEffect::kKnownNoEffect, MotionRetryIneligibilityReason::kNone};
+  });
   const auto projection =
-      kernel.get_operation_recovery_assessment(operation.value().operation_id);
+      published_recovery(kernel, operation.value().operation_id);
   ASSERT_TRUE(projection.ok());
   EXPECT_FALSE(projection.value().assessment.retry_eligibility.eligible);
   EXPECT_EQ(projection.value().assessment.allowed_actions,
@@ -7928,16 +8011,18 @@ TEST(ResourceAddressedExecutionKernelTest,
     settled.participant_fact = fact;
     settled.retry_eligibility = eligible;
     engine.deliver_event(settled);
-    engine.recovery_assessment.assessment_revision = 1U;
-    engine.recovery_assessment.control_command_epoch = 1U;
-    engine.recovery_assessment.execution_id = engine.next_execution_id;
-    engine.recovery_assessment.execution_state = ExecutionState::kFailed;
-    engine.recovery_assessment.recovery_class = RecoveryClass::kFailedValidation;
-    engine.recovery_assessment.status = RecoveryAssessmentStatus::kRetryReady;
-    engine.recovery_assessment.retry_admissible = true;
-    engine.recovery_assessment.allowed_actions = {RecoveryAction::kRetryAfterSceneRepair};
-    engine.recovery_assessment.retry_eligibility = eligible;
-    const auto before = kernel.get_operation_recovery_assessment(operation.value().operation_id);
+    engine.change_recovery_assessment([&](auto& stored) {
+      stored.assessment_revision = 1U;
+      stored.control_command_epoch = 1U;
+      stored.execution_id = engine.next_execution_id;
+      stored.execution_state = ExecutionState::kFailed;
+      stored.recovery_class = RecoveryClass::kFailedValidation;
+      stored.status = RecoveryAssessmentStatus::kRetryReady;
+      stored.retry_admissible = true;
+      stored.allowed_actions = {RecoveryAction::kRetryAfterSceneRepair};
+      stored.retry_eligibility = eligible;
+    });
+    const auto before = published_recovery(kernel, operation.value().operation_id);
     ASSERT_TRUE(before.ok());
     ASSERT_TRUE(before.value().assessment.retry_eligibility.eligible);
     CellAdmissionReadinessSnapshotDTO readiness{
@@ -8000,7 +8085,7 @@ TEST(ResourceAddressedExecutionKernelTest,
     ASSERT_TRUE(state.ok());
     EXPECT_TRUE(state.value().resident);
     if (!foreign) {
-      const auto after = kernel.get_operation_recovery_assessment(operation.value().operation_id);
+      const auto after = published_recovery(kernel, operation.value().operation_id);
       ASSERT_TRUE(after.ok());
       EXPECT_FALSE(after.value().assessment.retry_eligibility.eligible);
     }
@@ -8045,10 +8130,12 @@ TEST(ResourceAddressedExecutionKernelTest,
         const auto stopped = kernel.read_stop(*state.value().stop_event_id);
         return stopped.ok() && stopped.value().complete;
       }));
-      engine.recovery_assessment.observed_state_available = true;
-      engine.recovery_assessment.observed_state_fresh = true;
-      engine.recovery_assessment.observed_state_at_rest = true;
-      engine.recovery_assessment.observed_state_valid_until_ns = clock.now() + 1'000'000'000;
+      engine.change_recovery_assessment([&](auto& stored) {
+        stored.observed_state_available = true;
+        stored.observed_state_fresh = true;
+        stored.observed_state_at_rest = true;
+        stored.observed_state_valid_until_ns = clock.now() + 1'000'000'000;
+      });
     } else {
       const MotionRetryEligibilityDTO eligible{true, MotionRetryCause::kPlanningNoEffect,
                                                MotionRetryEffect::kKnownNoEffect,
@@ -8057,18 +8144,20 @@ TEST(ResourceAddressedExecutionKernelTest,
                                               MakeError("planning_failed"));
       failure.retry_eligibility = eligible;
       engine.deliver_event(failure);
-      engine.recovery_assessment.assessment_revision = 1U;
-      engine.recovery_assessment.control_command_epoch = 1U;
-      engine.recovery_assessment.execution_id = engine.next_execution_id;
-      engine.recovery_assessment.execution_state = ExecutionState::kFailed;
-      engine.recovery_assessment.recovery_class = RecoveryClass::kFailedValidation;
-      engine.recovery_assessment.status = RecoveryAssessmentStatus::kRetryReady;
-      engine.recovery_assessment.retry_admissible = true;
-      engine.recovery_assessment.allowed_actions = {RecoveryAction::kRetryAfterSceneRepair};
-      engine.recovery_assessment.retry_eligibility = eligible;
+      engine.change_recovery_assessment([&](auto& stored) {
+        stored.assessment_revision = 1U;
+        stored.control_command_epoch = 1U;
+        stored.execution_id = engine.next_execution_id;
+        stored.execution_state = ExecutionState::kFailed;
+        stored.recovery_class = RecoveryClass::kFailedValidation;
+        stored.status = RecoveryAssessmentStatus::kRetryReady;
+        stored.retry_admissible = true;
+        stored.allowed_actions = {RecoveryAction::kRetryAfterSceneRepair};
+        stored.retry_eligibility = eligible;
+      });
     }
     const auto projection =
-        kernel.get_operation_recovery_assessment(operation.value().operation_id);
+        published_recovery(kernel, operation.value().operation_id);
     ASSERT_TRUE(projection.ok());
     const auto& a = projection.value().assessment;
     ASSERT_TRUE(a.retry_eligibility.eligible);
@@ -8164,15 +8253,15 @@ TEST(ResourceAddressedExecutionKernelTest,
       engine.observe_prepared_motion_hook = [] { throw std::runtime_error("observer"); };
     else
       engine.prepared_snapshot->execution_id += 1U;
-    const auto state = kernel.get_operation_state(operation.value().operation_id);
-    ASSERT_TRUE(state.ok());
+    const auto state = published_recovery(kernel, operation.value().operation_id);
+    ASSERT_TRUE(state.ok()) << ErrorJson(state.error());
     // L5: no certificate or owner-generation fields.
     KernelRecoveryActionRequestDTO request{TestRequestKey("capture.recover"),
                                            RecoveryAction::kReplanFromStoppedState,
                                            "program_runner",
-                                           1U,
-                                           1U,
-                                           41U,
+                                           state.value().assessment.assessment_revision,
+                                           state.value().assessment.control_command_epoch,
+                                           state.value().assessment.execution_id,
                                            "resume"};
     engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
     const auto rejected = kernel.apply_operation_recovery_action(
@@ -8418,7 +8507,7 @@ TEST(ResourceAddressedExecutionKernelTest,
            engine.participant_stop_settlement_calls.load() == 1;
   }));
 
-  const auto recovery = kernel.get_operation_recovery_assessment(operation.value().operation_id);
+  const auto recovery = published_recovery(kernel, operation.value().operation_id);
   ASSERT_TRUE(recovery.ok()) << ErrorJson(recovery.error());
   EXPECT_EQ(recovery.value().assessment.recovery_class, RecoveryClass::kOrdinaryOperatorStop);
   EXPECT_EQ(recovery.value().assessment.status, RecoveryAssessmentStatus::kRetryReady);
@@ -8475,7 +8564,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(Unreferenced(after_stop.value().participants.front().terminal_error),
             std::optional(original_error));
 
-  const auto recovery = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+  const auto recovery = published_recovery(kernel, accepted.value().operation_id);
   ASSERT_TRUE(recovery.ok()) << ErrorJson(recovery.error());
   EXPECT_EQ(recovery.value().assessment.execution_state, ExecutionState::kFailed);
   EXPECT_FALSE(recovery.value().assessment.retry_admissible);
@@ -9944,8 +10033,8 @@ TEST(ResourceAddressedExecutionKernelTest,
   const auto revision =
       kernel.get_operation_state(accepted.value().operation_id).value().operation_revision;
   // OD-205 (b): a progress sample is no operation change for the stream.
+  const auto signalled = generation_after_publications(kernel, accepted.value().operation_id);
   const auto change = kernel.get_operation_table().change;
-  const auto signalled = execution_event_change_signal().Generation();
   for (int sample = 1; sample <= 1000; ++sample) {
     clock.set(sample * 1'000'000);
     engine.status.progress = sample / 1001.0;
@@ -10170,8 +10259,11 @@ class FinalPneumaticTestBackend final : public IGripperCommandBackend {
   }
   GripperCommandStatusDTO get_gripper_status(const std::string&) const override {
     if (status_read_hook) status_read_hook();
-    std::lock_guard lock(mutex);
-    return status;
+    std::unique_lock lock(mutex);
+    auto read = status;
+    lock.unlock();
+    if (status_returned_hook) status_returned_hook();
+    return read;
   }
   bool rebuilt_unknown_pending(const std::string& id, std::uint64_t command_id,
                                std::uint64_t generation) const override {
@@ -10202,6 +10294,7 @@ class FinalPneumaticTestBackend final : public IGripperCommandBackend {
   }
   std::shared_ptr<const void> rebuilt_owner = std::make_shared<int>(1);
   std::function<void()> status_read_hook;
+  std::function<void()> status_returned_hook;
   void finish(const bool failed) {
     std::lock_guard lock(mutex);
     status.state = failed ? GripperCommandState::kFailed : GripperCommandState::kCompleted;
@@ -10331,10 +10424,30 @@ TEST(ResourceAddressedExecutionKernelTest, RebuiltUnknownGripperJournalsBeforeRe
     ASSERT_TRUE(state.ok());
     ASSERT_TRUE(state.value().participants.front().terminal_fact);
     EXPECT_EQ(state.value().participants.front().terminal_fact->effect, ParticipantEffectKnowledge::kEffectUncertain);
-    const auto projection = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+    if (measured) {
+      // The observation expires by time alone; the engine's own step
+      // publishes it, and asks to run again only until then.
+      const auto fresh = published_recovery(kernel, accepted.value().operation_id);
+      ASSERT_TRUE(fresh.ok()) << ErrorJson(fresh.error());
+      EXPECT_TRUE(fresh.value().assessment.observed_state_fresh);
+      EXPECT_TRUE(gripper.AdvanceGripperOwnerRecovery());
+      clock.advance(1'000'000'000);
+      EXPECT_FALSE(gripper.AdvanceGripperOwnerRecovery());
+      const auto expired = published_recovery(kernel, accepted.value().operation_id);
+      ASSERT_TRUE(expired.ok()) << ErrorJson(expired.error());
+      EXPECT_FALSE(expired.value().assessment.observed_state_fresh);
+      EXPECT_GT(expired.value().assessment.assessment_revision,
+                fresh.value().assessment.assessment_revision);
+    }
+    const auto projection = published_recovery(kernel, accepted.value().operation_id);
     ASSERT_TRUE(projection.ok());
     ASSERT_TRUE(projection.value().assessment.eligible_close);
+    // Reading the engine's assessment calls no backend.
+    std::atomic<int> backend_reads{};
+    backend.status_read_hook = [&] { ++backend_reads; };
     const auto local = gripper.get_recovery_assessment();
+    EXPECT_EQ(backend_reads, 0);
+    backend.status_read_hook = {};
     EXPECT_EQ(local.reason_code, measured ? kOwnerRebuildObservedAtRest : kOwnerRebuildNoFeedback);
     const auto& assessment = projection.value().assessment;
     KernelRecoveryActionRequestDTO request{TestRequestKey("rebuild.gripper.close"), RecoveryAction::kCloseOperation,
@@ -10353,6 +10466,197 @@ TEST(ResourceAddressedExecutionKernelTest, RebuiltUnknownGripperJournalsBeforeRe
     EXPECT_EQ(backend.closes, 0);
     EXPECT_EQ(backend.opens, 0);
   }
+}
+
+// Reading a gripper's assessment has no effect; its own step observes the
+// command's end and the Kernel publishes it, before the Kernel records it.
+TEST(ResourceAddressedExecutionKernelTest, GripperCompletionIsPublishedByTheEnginesOwnStep) {
+  FinalPneumaticTestBackend backend;
+  FakeClock clock;
+  ManualScheduler scheduler;
+  GripperParticipantEngine gripper(backend, clock);
+  const ProgramCommandSchemaRefDTO schema{
+      CommandSchemaId(std::string(kGripperPositionCommandSchemaId)),
+      CommandSchemaRevision(std::string(kGripperPositionCommandSchemaRevision))};
+  auto row = LogicalGripperRegistration(make_binding("gripper.target", "tool.gripper.command",
+                                                     CoordinateKind::kLinear, schema), gripper);
+  auto owner = make_claimed_kernel({row}, clock, scheduler, default_journal,
+                                   {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *owner;
+  const auto accepted = kernel.execute(command_operation("gripper.published.completion"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  const auto running = published_recovery(kernel, accepted.value().operation_id);
+  ASSERT_TRUE(running.ok()) << ErrorJson(running.error());
+  EXPECT_EQ(running.value().assessment.execution_state, ExecutionState::kExecuting);
+
+  backend.finish(false);
+  std::atomic<int> backend_reads{};
+  backend.status_read_hook = [&] { ++backend_reads; };
+  EXPECT_EQ(gripper.get_recovery_assessment().execution_state, ExecutionState::kExecuting);
+  EXPECT_EQ(backend_reads, 0);
+  EXPECT_FALSE(gripper.AdvanceGripperOwnerRecovery());
+  EXPECT_EQ(backend_reads, 1);
+  backend.status_read_hook = {};
+  const auto completed = published_recovery(kernel, accepted.value().operation_id);
+  ASSERT_TRUE(completed.ok()) << ErrorJson(completed.error());
+  EXPECT_EQ(completed.value().assessment.execution_state, ExecutionState::kCompleted);
+  EXPECT_GT(completed.value().assessment.assessment_revision,
+            running.value().assessment.assessment_revision);
+}
+
+// A status read that began first returns last, with an older revision than the
+// one another caller stored meanwhile: the newer one stays stored.
+TEST(ResourceAddressedExecutionKernelTest, AnOlderGripperStatusReadNeverReplacesANewerOne) {
+  FinalPneumaticTestBackend backend;
+  FakeClock clock;
+  ManualScheduler scheduler;
+  GripperParticipantEngine gripper(backend, clock);
+  const ProgramCommandSchemaRefDTO schema{
+      CommandSchemaId(std::string(kGripperPositionCommandSchemaId)),
+      CommandSchemaRevision(std::string(kGripperPositionCommandSchemaRevision))};
+  auto row = LogicalGripperRegistration(make_binding("gripper.target", "tool.gripper.command",
+                                                     CoordinateKind::kLinear, schema), gripper);
+  auto owner = make_claimed_kernel({row}, clock, scheduler, default_journal,
+                                   {kTestApplicationStartId, CellId("cell.test"), 8U});
+  const auto accepted = owner->execute(command_operation("gripper.older.read"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+
+  HeldSettlementCall older;
+  backend.status_returned_hook = [hold = older.Blocker(), second = std::this_thread::get_id()] {
+    if (std::this_thread::get_id() != second) hold();
+  };
+  auto step = std::async(std::launch::async, [&] { return gripper.AdvanceGripperOwnerRecovery(); });
+  ASSERT_TRUE(older.Entered());
+  backend.finish(false);
+  EXPECT_EQ(gripper.get_gripper_status("gripper.target").state, GripperCommandState::kCompleted);
+  EXPECT_EQ(gripper.get_recovery_assessment().execution_state, ExecutionState::kCompleted);
+  older.Release();
+  static_cast<void>(step.get());
+  EXPECT_EQ(gripper.get_recovery_assessment().execution_state, ExecutionState::kCompleted);
+}
+
+// A close decides on its own status read, whatever another reader is doing:
+// a target that meanwhile holds another command or generation refuses it.
+TEST(ResourceAddressedExecutionKernelTest, AGripperCloseDecidesOnItsOwnStatusRead) {
+  for (const bool other_command : {true, false}) {
+    SCOPED_TRACE(other_command);
+    FinalPneumaticTestBackend backend;
+    FakeClock clock;
+    ManualScheduler scheduler;
+    GripperParticipantEngine gripper(backend, clock);
+    const ProgramCommandSchemaRefDTO schema{
+        CommandSchemaId(std::string(kGripperPositionCommandSchemaId)),
+        CommandSchemaRevision(std::string(kGripperPositionCommandSchemaRevision))};
+    auto row = LogicalGripperRegistration(make_binding("gripper.target", "tool.gripper.command",
+                                                       CoordinateKind::kLinear, schema), gripper);
+    auto owner = make_claimed_kernel({row}, clock, scheduler, default_journal,
+                                     {kTestApplicationStartId, CellId("cell.test"), 8U});
+    const auto accepted = owner->execute(command_operation("gripper.close.read"));
+    ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+    backend.finish(false);
+    static_cast<void>(gripper.AdvanceGripperOwnerRecovery());
+    const auto stored = gripper.get_recovery_assessment();
+    ASSERT_TRUE(stored.eligible_close);
+
+    HeldSettlementCall reader;
+    backend.status_read_hook = [hold = reader.Blocker(), closer = std::this_thread::get_id()] {
+      if (std::this_thread::get_id() != closer) hold();
+    };
+    auto step = std::async(std::launch::async, [&] { return gripper.AdvanceGripperOwnerRecovery(); });
+    ASSERT_TRUE(reader.Entered());
+    {
+      std::lock_guard lock(backend.mutex);
+      ++(other_command ? backend.status.command_id : backend.status.generation);
+      ++backend.status.revision;
+    }
+    const auto closed = gripper.apply_recovery_action(KernelRecoveryActionRequestDTO{
+        TestRequestKey("gripper.close.read.request"), RecoveryAction::kCloseOperation, "test",
+        stored.assessment_revision, stored.control_command_epoch, stored.execution_id, "test"});
+    EXPECT_FALSE(closed.accepted);
+    EXPECT_FALSE(gripper.get_recovery_assessment().eligible_close);
+    reader.Release();
+    static_cast<void>(step.get());
+    EXPECT_FALSE(gripper.get_recovery_assessment().eligible_close);
+  }
+}
+
+// Each status read is one backend read, also while others read all the time.
+TEST(ResourceAddressedExecutionKernelTest, ConcurrentGripperStatusReadsAllReturn) {
+  FinalPneumaticTestBackend backend;
+  FakeClock clock;
+  ManualScheduler scheduler;
+  GripperParticipantEngine gripper(backend, clock);
+  const ProgramCommandSchemaRefDTO schema{
+      CommandSchemaId(std::string(kGripperPositionCommandSchemaId)),
+      CommandSchemaRevision(std::string(kGripperPositionCommandSchemaRevision))};
+  auto row = LogicalGripperRegistration(make_binding("gripper.target", "tool.gripper.command",
+                                                     CoordinateKind::kLinear, schema), gripper);
+  auto owner = make_claimed_kernel({row}, clock, scheduler, default_journal,
+                                   {kTestApplicationStartId, CellId("cell.test"), 8U});
+  const auto accepted = owner->execute(command_operation("gripper.many.reads"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+
+  // Another caller reads during each read of this thread.
+  int own_reads = 0;
+  backend.status_read_hook = [&, own = std::this_thread::get_id()] {
+    if (std::this_thread::get_id() != own || ++own_reads > 3) return;
+    std::async(std::launch::async, [&] {
+      static_cast<void>(gripper.get_gripper_status("gripper.target"));
+    }).get();
+  };
+  static_cast<void>(gripper.get_gripper_status("gripper.target"));
+  EXPECT_EQ(own_reads, 1);
+  backend.status_read_hook = {};
+
+  std::vector<std::future<void>> readers;
+  for (int reader = 0; reader < 8; ++reader)
+    readers.push_back(std::async(std::launch::async, [&] {
+      for (int read = 0; read < 100; ++read)
+        static_cast<void>(gripper.get_gripper_status("gripper.target"));
+    }));
+  backend.finish(false);
+  for (auto& reader : readers) reader.get();
+  static_cast<void>(gripper.get_gripper_status("gripper.target"));
+  EXPECT_EQ(gripper.get_recovery_assessment().execution_state, ExecutionState::kCompleted);
+}
+
+// The status read after a rebuilt owner's retirement fails: the retirement is
+// in the stored assessment all the same.
+TEST(ResourceAddressedExecutionKernelTest, ARetiredGripperOwnerIsAssessedWhenItsStatusReadFails) {
+  FinalPneumaticTestBackend backend;
+  FakeClock clock;
+  ManualScheduler scheduler;
+  GripperParticipantEngine gripper(backend, clock);
+  GripperOwnerRecoveryEvidence evidence;
+  evidence.owner = backend.rebuilt_owner;
+  evidence.mode = GripperOwnerRecoveryProofMode::kNoFeedback;
+  bool proven = false;
+  gripper.InstallGripperOwnerRecoverySource([&](const auto&, auto, auto, const auto&) {
+    return proven ? std::optional<GripperOwnerRecoveryEvidence>(evidence) : std::nullopt;
+  });
+  const ProgramCommandSchemaRefDTO schema{
+      CommandSchemaId(std::string(kGripperPositionCommandSchemaId)),
+      CommandSchemaRevision(std::string(kGripperPositionCommandSchemaRevision))};
+  auto row = LogicalGripperRegistration(make_binding("gripper.target", "tool.gripper.command",
+                                                     CoordinateKind::kLinear, schema), gripper);
+  auto owner = make_claimed_kernel({row}, clock, scheduler, default_journal,
+                                   {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *owner;
+  const auto accepted = kernel.execute(command_operation("gripper.retired.unread"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  backend.rebuilt_pending = true;
+  ASSERT_TRUE(gripper.notify_exact_gripper_owner_loss_recorded("gripper.target", 41U, 73U));
+  EXPECT_EQ(backend.rebuilt_retirements.load(), 0);
+  // One step retires the owner and then fails to read the status.
+  proven = true;
+  backend.status_read_hook = [] { throw std::runtime_error("status unavailable"); };
+  EXPECT_THROW(static_cast<void>(gripper.AdvanceGripperOwnerRecovery()), std::runtime_error);
+  backend.status_read_hook = {};
+  EXPECT_EQ(backend.rebuilt_retirements.load(), 1);
+  EXPECT_EQ(gripper.get_recovery_assessment().reason_code, kOwnerRebuildNoFeedback);
+  const auto published = published_recovery(kernel, accepted.value().operation_id);
+  ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
+  EXPECT_EQ(published.value().assessment.reason_code, kOwnerRebuildNoFeedback);
 }
 
 TEST(ResourceAddressedExecutionKernelTest, ProgramResetRetiresExactRebuiltUnknownGripper) {
@@ -11396,6 +11700,13 @@ TEST(ResourceAddressedExecutionKernelTest, PreparedPneumaticHoldCancelsBeforeEng
     ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
     EXPECT_EQ(backend.commands, prevented ? 0 : 1);
     if (prevented) {
+      // The cancelled command's assessment is stored and published with its
+      // end: no gripper step or status read followed.
+      EXPECT_EQ(owner.get_recovery_assessment().execution_state, ExecutionState::kStopped);
+      EXPECT_TRUE(owner.get_recovery_assessment().eligible_close);
+      const auto published = published_recovery(kernel, accepted.value().operation_id);
+      ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
+      EXPECT_EQ(published.value().assessment.execution_state, ExecutionState::kStopped);
       ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
       const auto cancelled = kernel.get_operation_state(accepted.value().operation_id);
       ASSERT_TRUE(cancelled.ok());
@@ -12099,6 +12410,10 @@ TEST(ResourceAddressedExecutionKernelTest, FocusedGripperReplaysAndSettlesExactB
     }));
     EXPECT_EQ(gripper.get_recovery_assessment().execution_id, snapshot.preparation_id);
     EXPECT_EQ(gripper.get_recovery_assessment().status, RecoveryAssessmentStatus::kRetryReady);
+    const auto settled = published_recovery(kernel, accepted.value().operation_id);
+    ASSERT_TRUE(settled.ok()) << ErrorJson(settled.error());
+    EXPECT_EQ(settled.value().stop_event_id, stopped.event_id);
+    EXPECT_EQ(settled.value().assessment.status, RecoveryAssessmentStatus::kRetryReady);
     ASSERT_TRUE(replay().ok());  // lost response cannot re-emit after certified Stop
     EXPECT_EQ(backend.commands.load(), 1);
     EXPECT_EQ(backend.invalidations.load(), 2);  // physical containment + local settlement
@@ -12210,6 +12525,11 @@ TEST(ResourceAddressedExecutionKernelTest, FocusedGripperReplaysAndSettlesExactB
           *snapshot.controller_goal_id);
       EXPECT_FALSE(after.ok() && after.value().accepted);
       EXPECT_EQ(backend.commands.load(), 1);
+      // The fence stores no assessment; the owner's cancellation does.
+      EXPECT_FALSE(fenced.get_recovery_assessment().eligible_close);
+      ASSERT_TRUE(fenced.CancelPreparedCapabilityCommand(prepared_only.value()).ok());
+      EXPECT_EQ(fenced.get_recovery_assessment().execution_state, ExecutionState::kStopped);
+      EXPECT_TRUE(fenced.get_recovery_assessment().eligible_close);
     }
     // A thrown backend dispatch is uncertainty, never pre-dispatch absence.
     // Keep the actual observed target executing and refuse typed containment.
@@ -12752,7 +13072,7 @@ TEST(ResourceAddressedExecutionKernelTest, GripperStopResumeReopensAdmissionAfte
     return state.ok() && state.value().state == OperationStateKind::kStopped;
   }));
   const auto resume = [&](const std::string& request_id) {
-    const auto projection = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+    const auto projection = published_recovery(kernel, accepted.value().operation_id);
     EXPECT_TRUE(projection.ok());
     const auto& assessment = projection.value().assessment;
     KernelRecoveryActionRequestDTO request{TestRequestKey(request_id),
@@ -13445,7 +13765,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(engine.translate_stop_stage_calls, 1);
   EXPECT_EQ(engine.participant_stop_settlement_calls, 1);
   const auto stopped_recovery =
-      kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+      published_recovery(kernel, accepted.value().operation_id);
   ASSERT_TRUE(stopped_recovery.ok()) << ErrorJson(stopped_recovery.error());
   EXPECT_EQ(stopped_recovery.value().assessment.recovery_class,
             RecoveryClass::kOrdinaryOperatorStop);
@@ -13510,8 +13830,14 @@ TEST(ResourceAddressedExecutionKernelTest,
     FAIL() << "the injected retirement effect did not start";
   }
 
-  const auto resident = kernel.get_operation_projection(executed.value().operation_id);
-  const auto current_run = kernel.get_latest_manual_operations({target});
+  // Two reads of one operation: the publisher may publish between them.
+  auto resident = kernel.get_operation_projection(executed.value().operation_id);
+  auto current_run = kernel.get_latest_manual_operations({target});
+  static_cast<void>(wait_until([&] {
+    resident = kernel.get_operation_projection(executed.value().operation_id);
+    current_run = kernel.get_latest_manual_operations({target});
+    return resident.ok() && current_run.size() == 1U && current_run.front() == resident.value();
+  }));
   const auto overlapping = kernel.execute(manual_motion_operation("request.settlement.too-early"));
   release_acknowledgement_promise.set_value();
   completing.get();
@@ -14275,13 +14601,20 @@ TEST(ResourceAddressedExecutionKernelTest,
     const auto operation = kernel.execute(motion_operation("request.recovery-commit"));
     ASSERT_TRUE(operation.ok());
     engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
-    const KernelRecoveryActionRequestDTO recovery{TestRequestKey("request.recovery-commit.recover"),
+    KernelRecoveryActionRequestDTO recovery{TestRequestKey("request.recovery-commit.recover"),
                                                   RecoveryAction::kRetryMotionFromCurrentState,
                                                   "operator.test",
                                                   1U,
                                                   1U,
                                                   41U,
                                                   "test"};
+    const auto name_published = [&] {
+      const auto published = published_recovery(kernel, operation.value().operation_id);
+      ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
+      recovery.expected_assessment_revision = published.value().assessment.assessment_revision;
+      recovery.expected_control_command_epoch = published.value().assessment.control_command_epoch;
+      recovery.expected_execution_id = published.value().assessment.execution_id;
+    };
     engine.next_recovery_result =
         KernelRecoveryActionResultDTO{recovery.request_key, recovery.action, true, {}, std::nullopt};
     const auto scale = runtime_scale_control_request("request.recovery-commit.scale", 0U, 0.5);
@@ -14290,6 +14623,7 @@ TEST(ResourceAddressedExecutionKernelTest,
       // An ordinary writer holds the operation's commit gate. The speed
       // change (on its own thread: it try-locks the gate) is stored and
       // replies; its step stays pending (OD-149). Recovery is refused.
+      ASSERT_NO_FATAL_FAILURE(name_published());
       auto commit =
           StopControlExecutorTestAccess::HoldCommit(kernel, operation.value().operation_id);
       auto changing =
@@ -14314,6 +14648,7 @@ TEST(ResourceAddressedExecutionKernelTest,
       EXPECT_EQ(replayed.value().active_operation_id, operation.value().operation_id);
     } else {
       engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kInterventionRequired);
+      ASSERT_NO_FATAL_FAILURE(name_published());
       engine.recovery_action_hook = held.Blocker();
       auto recovering = std::async(std::launch::async, [&] {
         return kernel.apply_operation_recovery_action(operation.value().operation_id,
@@ -14363,12 +14698,16 @@ TEST(ResourceAddressedExecutionKernelTest, RecoveryCannotRetireAnInitialDispatch
   const auto resident = kernel.get_resident_operations(intent.program_run_id);
   EXPECT_EQ(resident.size(), 1U);
   if (!resident.empty()) {
+    const auto published = published_recovery(kernel, resident.front().operation_id);
+    EXPECT_TRUE(published.ok());
+    const auto assessment =
+        published.ok() ? published.value().assessment : KernelRecoveryAssessmentDTO{};
     const KernelRecoveryActionRequestDTO request{TestRequestKey("request.recovery-during-dispatch"),
                                                  RecoveryAction::kRetryMotionFromCurrentState,
                                                  "operator.test",
-                                                 1U,
-                                                 1U,
-                                                 41U,
+                                                 assessment.assessment_revision,
+                                                 assessment.control_command_epoch,
+                                                 assessment.execution_id,
                                                  "test"};
     engine.next_recovery_result =
         KernelRecoveryActionResultDTO{request.request_key, request.action, true, {}, std::nullopt};
@@ -18528,10 +18867,16 @@ TEST(ResourceAddressedExecutionKernelTest,
     return std::all_of(slots.begin(), slots.end(),
                        [](const auto& slot) { return slot.state == ResourceSlotState::kFree; });
   }));
-  ASSERT_TRUE(kernel
-                  .publish_runtime_route_configuration(route_configuration_for(first_registration),
-                                                       {first_registration, peer_registration})
-                  .ok());
+  // Refused while the ended motion's last effect still finishes.
+  ASSERT_TRUE(wait_until([&] {
+    const auto published = kernel.publish_runtime_route_configuration(
+        route_configuration_for(first_registration), {first_registration, peer_registration});
+    if (!published.ok()) {
+      EXPECT_TRUE(HasReason(published.error(), ErrorReason::operation_control_reconfiguration_busy))
+          << ErrorJson(published.error());
+    }
+    return published.ok();
+  }));
   const auto restored = kernel.get_runtime_scale_control(saved_request.selector);
   ASSERT_TRUE(restored.ok());
   EXPECT_FALSE(restored.value().frozen);
@@ -19947,7 +20292,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(kernel.get_operation_state(failed.value().operation_id).value().state,
             OperationStateKind::kInterventionRequired);
 
-  const auto projection = kernel.get_operation_recovery_assessment(failed.value().operation_id);
+  const auto projection = published_recovery(kernel, failed.value().operation_id);
   ASSERT_TRUE(projection.ok()) << ErrorJson(projection.error());
   // The recovery request is fenced by the operation revision alone (L5).
   const KernelRecoveryActionRequestDTO request{TestRequestKey("request.recovery.preview"),
@@ -20550,7 +20895,7 @@ TEST(ResourceAddressedExecutionKernelOperatorAlarmTest,
   const auto operation = kernel.get_operation_state(accepted.value().operation_id);
   ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
   ASSERT_EQ(operation.value().state, OperationStateKind::kInterventionRequired);
-  const auto projection = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+  const auto projection = published_recovery(kernel, accepted.value().operation_id);
   ASSERT_TRUE(projection.ok()) << ErrorJson(projection.error());
   const auto request = [&](std::string id, RecoveryAction action) {
     const auto& assessment = projection.value().assessment;
@@ -20707,7 +21052,7 @@ TEST(ResourceAddressedExecutionKernelOperatorAlarmTest,
     const auto operation = kernel.get_operation_state(accepted.value().operation_id);
     ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
     ASSERT_EQ(operation.value().state, OperationStateKind::kInterventionRequired);
-    const auto projection = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+    const auto projection = published_recovery(kernel, accepted.value().operation_id);
     ASSERT_TRUE(projection.ok()) << ErrorJson(projection.error());
     const auto& assessment = projection.value().assessment;
     // L5: no certificate or owner-generation fields.
@@ -21074,7 +21419,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   const auto state = kernel.get_operation_state(operation.value().operation_id);
   ASSERT_TRUE(state.ok());
   EXPECT_EQ(state.value().state, OperationStateKind::kInterventionRequired);
-  const auto recovery = kernel.get_operation_recovery_assessment(operation.value().operation_id);
+  const auto recovery = published_recovery(kernel, operation.value().operation_id);
   ASSERT_TRUE(recovery.ok());
   EXPECT_FALSE(recovery.value().assessment.retry_eligibility.eligible);
   EXPECT_EQ(recovery.value().assessment.retry_eligibility.reason,
@@ -22607,7 +22952,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   auto& kernel = *kernel_heap_test_owner;
   const auto accepted = kernel.execute(motion_operation("close.no_effect"));
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
-  const auto projection = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+  const auto projection = published_recovery(kernel, accepted.value().operation_id);
   ASSERT_TRUE(projection.ok()) << ErrorJson(projection.error());
   const auto& assessment = projection.value().assessment;
   ASSERT_TRUE(assessment.eligible_close);
@@ -22687,7 +23032,7 @@ TEST(ResourceAddressedExecutionKernelTest, KernelConsumesFinalPneumaticFailureWi
     const auto history = kernel.get_operation_projection(accepted.value().operation_id);
     return history.ok() && !history.value().resident;
   }));
-  EXPECT_FALSE(kernel.get_operation_recovery_assessment(accepted.value().operation_id).ok());
+  EXPECT_FALSE(published_recovery(kernel, accepted.value().operation_id).ok());
   EXPECT_EQ(backend.commands, 1);
   EXPECT_EQ(backend.opens, 0);
   EXPECT_EQ(backend.closes, 0);
@@ -22721,8 +23066,8 @@ TEST(ResourceAddressedExecutionKernelTest,
     if (unknown)
       engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kInterventionRequired,
                              MakeError("execution_failed"));
-    engine.recovery_assessment.eligible_close = true;
-    const auto projection = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+    engine.change_recovery_assessment([&](auto& stored) { stored.eligible_close = true; });
+    const auto projection = published_recovery(kernel, accepted.value().operation_id);
     ASSERT_TRUE(projection.ok());
     const auto& assessment = projection.value().assessment;
     EXPECT_FALSE(assessment.eligible_close);
@@ -22760,8 +23105,8 @@ TEST(ResourceAddressedExecutionKernelTest,
   engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
   const auto stopped = kernel.stop(stop_request("close.stop", accepted.value(), 1U));
   ASSERT_TRUE(wait_stop_complete(kernel, stopped.event_id));
-  engine.recovery_assessment.eligible_close = true;
-  const auto projection = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+  engine.change_recovery_assessment([&](auto& stored) { stored.eligible_close = true; });
+  const auto projection = published_recovery(kernel, accepted.value().operation_id);
   ASSERT_TRUE(projection.ok());
   const auto& assessment = projection.value().assessment;
   ASSERT_TRUE(assessment.eligible_close);
@@ -22786,17 +23131,23 @@ TEST(ResourceAddressedExecutionKernelTest,
                    .ok());
   EXPECT_EQ(engine.recovery_action_calls, 0);
   bool cleanup_observed = false;
+  std::uint64_t published_during_cleanup{};
   engine.recovery_action_hook = [&] {
     cleanup_observed = true;
     EXPECT_TRUE(kernel.get_operation_projection(accepted.value().operation_id).value().resident);
     for (const auto& slot : kernel.resource_snapshot()) EXPECT_TRUE(slot.owner);
     // Read-only assessment during cleanup must not revoke the admitted owner's
     // captured permission or publish retirement before the cleanup returns.
-    const auto observed = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+    StopControlExecutorTestAccess::MarkRecoveryAssessment(kernel, accepted.value().operation_id);
+    const auto observed = published_recovery(kernel, accepted.value().operation_id);
     EXPECT_TRUE(observed.ok());
     if (observed.ok()) {
       EXPECT_FALSE(observed.value().assessment.eligible_close);
+      published_during_cleanup = observed.value().assessment.assessment_revision;
+      EXPECT_EQ(published_during_cleanup, assessment.assessment_revision + 1U);
     }
+    // What the participant stores after its cleanup is no evidence.
+    engine.store_recovery_assessment([](auto& stored) { stored = KernelRecoveryAssessmentDTO{}; });
   };
   engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
   const auto closed = kernel.apply_operation_recovery_action(
@@ -22810,13 +23161,19 @@ TEST(ResourceAddressedExecutionKernelTest,
   const auto retired = kernel.get_operation_projection(accepted.value().operation_id);
   ASSERT_TRUE(retired.ok());
   EXPECT_FALSE(retired.value().resident);
-  ASSERT_TRUE(retired.value().retirement_recovery);
-  const auto& retirement = *retired.value().retirement_recovery;
+  ASSERT_TRUE(retired.value().recovery);
+  const auto& retirement = *retired.value().recovery;
   EXPECT_EQ(retirement.stop_event_id, stopped.event_id);
   EXPECT_EQ(retirement.operation_revision, retired.value().operation.operation_revision);
   EXPECT_EQ(retirement.assessment.status, RecoveryAssessmentStatus::kRetryReady);
-  EXPECT_EQ(retirement.assessment.assessment_revision, assessment.assessment_revision);
+  // The evidence of the claim, numbered after what was published since.
+  EXPECT_EQ(retirement.assessment.assessment_revision, published_during_cleanup + 1U);
   EXPECT_TRUE(retirement.assessment.eligible_close);
+  // The reply names the revision the close was admitted on, the record a later one.
+  EXPECT_EQ(closed.value().resulting_assessment.assessment_revision,
+            assessment.assessment_revision);
+  EXPECT_GT(retirement.assessment.assessment_revision,
+            closed.value().resulting_assessment.assessment_revision);
   for (const auto& slot : kernel.resource_snapshot()) EXPECT_FALSE(slot.owner);
   engine.recovery_action_hook = {};
   const auto replay = kernel.apply_operation_recovery_action(
@@ -22855,13 +23212,15 @@ void expect_detached_source_close(ResourceAddressedExecutionKernel& kernel,
     }
     return;
   }
+  // The successor's own assessment is read before the count.
+  static_cast<void>(published_recovery(kernel, successor.operation_id));
   const auto assessment_calls = engine.recovery_assessment_calls.load();
   const auto action_calls = engine.recovery_action_calls.load();
   const bool close_ready = wait_until([&] {
-    const auto observed = kernel.get_operation_recovery_assessment(source.operation_id);
+    const auto observed = published_recovery(kernel, source.operation_id);
     return observed.ok() && observed.value().assessment.eligible_close;
   });
-  const auto projection = kernel.get_operation_recovery_assessment(source.operation_id);
+  const auto projection = published_recovery(kernel, source.operation_id);
   ASSERT_TRUE(projection.ok()) << source.operation_id.value() << ": " << ErrorJson(projection.error());
   ASSERT_TRUE(close_ready) << "Detached source " << source.operation_id.value()
                            << " did not finish its existing handover borrow; assessment: "
@@ -24395,8 +24754,10 @@ TEST(ResourceAddressedExecutionKernelTest,
   // CancelledBeforeDispatch/NoEffect fact when its cancellation is consumed.
   engine.status.execution_id = engine.next_execution_id;
   engine.status.state = ExecutionState::kPlanning;
-  engine.recovery_assessment.execution_id = engine.next_execution_id;
-  engine.recovery_assessment.eligible_close = true;
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored.execution_id = engine.next_execution_id;
+    stored.eligible_close = true;
+  });
   engine.recovery_action_hook = [&] {
     ASSERT_TRUE(engine.last_recovery_request);
     const auto& request = *engine.last_recovery_request;
@@ -24466,8 +24827,10 @@ struct UnsentTakeoverResetFixture {
   void ArmLocalClose(bool close_accepted) {
     engine.status.execution_id = engine.next_execution_id;
     engine.status.state = ExecutionState::kPlanning;
-    engine.recovery_assessment.execution_id = engine.next_execution_id;
-    engine.recovery_assessment.eligible_close = true;
+    engine.change_recovery_assessment([&](auto& stored) {
+      stored.execution_id = engine.next_execution_id;
+      stored.eligible_close = true;
+    });
     engine.recovery_action_hook = [this, close_accepted] {
       const auto& request = *engine.last_recovery_request;
       engine.next_recovery_result = KernelRecoveryActionResultDTO{
@@ -24952,12 +25315,14 @@ TEST(ResourceAddressedExecutionKernelTest,
   engine.rebuilt_unknown_source_id = source_id;
   engine.rebuilt_unknown_candidate_id = candidate_id;
   engine.rebuilt_unknown_retirement_allowed = true;
-  engine.recovery_assessment.execution_id = source_id;
-  engine.recovery_assessment.execution_state = ExecutionState::kInterventionRequired;
-  engine.recovery_assessment.recovery_class = RecoveryClass::kUnknownFault;
-  engine.recovery_assessment.status = RecoveryAssessmentStatus::kResetRequired;
-  engine.recovery_assessment.reason_code = "owner_rebuild_observation_pending";
-  engine.recovery_assessment.assessment_revision = 1U;
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored.execution_id = source_id;
+    stored.execution_state = ExecutionState::kInterventionRequired;
+    stored.recovery_class = RecoveryClass::kUnknownFault;
+    stored.status = RecoveryAssessmentStatus::kResetRequired;
+    stored.reason_code = "owner_rebuild_observation_pending";
+    stored.assessment_revision = 1U;
+  });
   engine.recovery_action_hook = [&] {
     ASSERT_TRUE(engine.last_recovery_request);
     const auto& request = *engine.last_recovery_request;
@@ -24984,9 +25349,11 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(engine.retire_rebuilt_unknown_calls.load(), 0);
   EXPECT_TRUE(kernel.get_operation_projection(original.value().operation_id).value().resident);
   EXPECT_TRUE(kernel.get_operation_projection(candidate.value().operation_id).value().resident);
-  engine.recovery_assessment.reason_code = "owner_rebuild_observed_at_rest";
-  engine.recovery_assessment.eligible_close = true;
-  ++engine.recovery_assessment.assessment_revision;
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored.reason_code = "owner_rebuild_observed_at_rest";
+    stored.eligible_close = true;
+    ++stored.assessment_revision;
+  });
   StopControlExecutorTestAccess::SetTakeoverBorrow(kernel, original.value().operation_id, true);
   EXPECT_FALSE(kernel.AcquireProgramResetClaim(reset, resetting).ok());
   EXPECT_EQ(engine.retire_rebuilt_unknown_calls.load(), 0);
@@ -25267,7 +25634,7 @@ TEST(ResourceAddressedExecutionKernelTest,
     const auto stop = kernel.read_stop(stopped.event_id);
     return stop.ok() && stop.value().complete;
   }));
-  const auto projection = kernel.get_operation_recovery_assessment(original.value().operation_id);
+  const auto projection = published_recovery(kernel, original.value().operation_id);
   ASSERT_TRUE(projection.ok());
   const auto& assessment = projection.value().assessment;
   ASSERT_TRUE(assessment.retry_admissible);
@@ -25335,8 +25702,10 @@ TEST(ResourceAddressedExecutionKernelTest,
     } else {
       engine.status.execution_id = engine.next_execution_id;
       engine.status.state = ExecutionState::kPlanning;
-      engine.recovery_assessment.execution_id = engine.next_execution_id;
-      engine.recovery_assessment.eligible_close = true;
+      engine.change_recovery_assessment([&](auto& stored) {
+        stored.execution_id = engine.next_execution_id;
+        stored.eligible_close = true;
+      });
       engine.recovery_action_hook = [&] {
         const auto& request = *engine.last_recovery_request;
         engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
@@ -26421,9 +26790,18 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(ended.participants.front().io_rule_outcomes.front().terminal_cause,
             MotionExecutionTerminalCause::kSignalTrip);
   const auto recovery =
-      fixture.kernel->get_operation_recovery_assessment(accepted.value().operation_id);
+      published_recovery(*fixture.kernel, accepted.value().operation_id);
   ASSERT_TRUE(recovery.ok()) << ErrorJson(recovery.error());
   EXPECT_EQ(recovery.value().assessment.recovery_class, RecoveryClass::kOrdinaryProgramStop);
+  // The settled rule response is already in it: read again, nothing changes.
+  EXPECT_NE(recovery.value().assessment.retry_eligibility.reason,
+            MotionRetryIneligibilityReason::kOperationInFlight);
+  StopControlExecutorTestAccess::MarkRecoveryAssessment(*fixture.kernel,
+                                                        accepted.value().operation_id);
+  const auto again = published_recovery(*fixture.kernel, accepted.value().operation_id);
+  ASSERT_TRUE(again.ok()) << ErrorJson(again.error());
+  EXPECT_EQ(again.value().assessment.assessment_revision,
+            recovery.value().assessment.assessment_revision);
 }
 
 // A move that ends on its own signal is stopping for the Kernel's own checks,
@@ -27873,7 +28251,7 @@ TEST(ResourceAddressedExecutionKernelTest,
                    [&](const auto& row) { return row.operation_id == operation; });
   ASSERT_NE(own_entry, status.value().covered.end());
   EXPECT_FALSE(own_entry->started);
-  const auto readiness = fixture.kernel->get_operation_recovery_assessment(operation);
+  const auto readiness = published_recovery(*fixture.kernel, operation);
   ASSERT_FALSE(readiness.ok());
   EXPECT_TRUE(HasReason(readiness.error(), ErrorReason::operation_recovery_unavailable));
   first_stage.Release();
@@ -30246,8 +30624,10 @@ TEST(ResourceAddressedExecutionKernelTest, IoRuleTakeoverOfAnUnsentMotionRegiste
   EXPECT_EQ(engine.execute_calls, 0);
   engine.status.execution_id = engine.next_execution_id;
   engine.status.state = ExecutionState::kPlanning;
-  engine.recovery_assessment.execution_id = engine.next_execution_id;
-  engine.recovery_assessment.eligible_close = true;
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored.execution_id = engine.next_execution_id;
+    stored.eligible_close = true;
+  });
   engine.recovery_action_hook = [&] {
     ASSERT_TRUE(engine.last_recovery_request);
     const auto& request = *engine.last_recovery_request;
@@ -32355,19 +32735,25 @@ void VerifyPreemptedMotionResetAdmission(const bool hold_terminal_publication) {
   }
   const auto candidate = kernel.execute(spring_fallback_intent("retirement.candidate"));
   ASSERT_TRUE(candidate.ok()) << ErrorJson(candidate.error());
+  // The Stop can end while the advance that began it is still claimed: the
+  // take-over's last step is then left to the reconcile lane. Only that step
+  // is run here, until the take-over ended; a whole pass would also close the
+  // source, which is the Reset's part below.
+  ASSERT_TRUE(wait_until([&] {
+    static_cast<void>(StopControlExecutorTestAccess::AdvanceMotionTakeover(
+        kernel, original.value().operation_id));
+    const auto current = kernel.get_operation_state(candidate.value().operation_id);
+    return current.ok() && current.value().state == OperationStateKind::kFailed;
+  }));
   if (hold_terminal_publication) {
     // The takeover's end row holds the journal writer; the action does not
     // wait for it.
     ASSERT_TRUE(publication.Entered());
   }
-  ASSERT_TRUE(wait_until([&] {
-    const auto current = kernel.get_operation_state(candidate.value().operation_id);
-    return current.ok() && current.value().state == OperationStateKind::kFailed;
-  }));
   // No reconciliation tick here: the completed failure must be cleanable by
   // the physical Reset admission itself, including a previously lost source.
   ASSERT_TRUE(wait_until([&] {
-    const auto current = kernel.get_operation_recovery_assessment(original.value().operation_id);
+    const auto current = published_recovery(kernel, original.value().operation_id);
     return current.ok() && current.value().assessment.eligible_close;
   }));
   const auto source_before = kernel.get_operation_projection(original.value().operation_id);
@@ -32523,11 +32909,70 @@ TEST(ResourceAddressedExecutionKernelTest,
   }));
   EXPECT_TRUE(kernel.get_operation_projection(original.value().operation_id).value().resident);
   EXPECT_EQ(engine.recovery_action_calls.load(), 0);
-  engine.recovery_assessment.eligible_close = true;
-  engine.recovery_assessment.stronger_authority_active = true;
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored.eligible_close = true;
+    stored.stronger_authority_active = true;
+  });
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
   EXPECT_TRUE(kernel.get_operation_projection(original.value().operation_id).value().resident);
   EXPECT_EQ(engine.recovery_action_calls.load(), 0);
+}
+
+// The running source's assessment is read again when a motion enters its
+// pending take-over slot, its next one, and when the next one is replaced;
+// after the Stop that empties both, the published one is the current one.
+TEST(ResourceAddressedExecutionKernelTest, BothTakeoverSlotsPublishTheSourcesAssessmentAgain) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  engine.supports_motion_replacement = true;
+  auto row = registration(
+      make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular), engine);
+  row.motion_takeover_preparation_budget_s = 1.0;
+  ResourceAddressedExecutionKernelConfig config{kTestApplicationStartId,
+                                                CellId("cell.test"), 8U};
+  config.manager_liveness_required_set = EmptyManagerLivenessSet();
+  auto owner = make_uncaptured_kernel({row}, clock, scheduler, journal, std::move(config));
+  auto& kernel = *owner;
+  ASSERT_TRUE(claim_program_execution(kernel).ok());
+  ASSERT_TRUE(kernel.register_program_run_capture(takeover_capture()).ok());
+  start_program_motion(kernel);
+  const auto original = kernel.execute(takeover_intent(0U, "slots.original"));
+  ASSERT_TRUE(original.ok()) << ErrorJson(original.error());
+  const auto source = original.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  std::vector<OperationNumber> entrants;
+  for (const std::size_t node : {1U, 2U, 3U}) {
+    SCOPED_TRACE(node);
+    ASSERT_TRUE(published_recovery(kernel, source).ok());
+    const auto reads = engine.recovery_assessment_calls.load();
+    const auto entrant = kernel.execute(takeover_intent(node, "slots." + std::to_string(node)));
+    ASSERT_TRUE(entrant.ok()) << ErrorJson(entrant.error());
+    entrants.push_back(entrant.value().operation_id);
+    ASSERT_TRUE(published_recovery(kernel, source).ok());
+    EXPECT_GT(engine.recovery_assessment_calls.load(), reads);
+    // The first entrant is sent, so the later ones wait in the next slot.
+    if (node == 1U) {
+      ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
+    }
+  }
+  const auto stopped = kernel.stop(stop_request("slots.stop", original.value(), 1U));
+  ASSERT_TRUE(wait_stop_complete(kernel, stopped.event_id));
+  ASSERT_TRUE(wait_until([&] {
+    static_cast<void>(kernel.reconcile_subordinate_state());
+    return std::none_of(entrants.begin(), entrants.end(), [&](const auto& id) {
+      return kernel.get_operation_projection(id).value().resident;
+    });
+  }));
+  const auto emptied = published_recovery(kernel, source);
+  ASSERT_TRUE(emptied.ok()) << ErrorJson(emptied.error());
+  EXPECT_EQ(emptied.value().stop_event_id, stopped.event_id);
+  StopControlExecutorTestAccess::MarkRecoveryAssessment(kernel, source);
+  const auto again = published_recovery(kernel, source);
+  ASSERT_TRUE(again.ok()) << ErrorJson(again.error());
+  EXPECT_EQ(again.value().assessment.assessment_revision,
+            emptied.value().assessment.assessment_revision);
 }
 
 /// The execution host plans a managed input source disabled (or back) around
@@ -32662,9 +33107,9 @@ TEST(ResourceAddressedExecutionKernelTest, GlobalRuleStopFailNodeFailsTheInterru
   EXPECT_EQ(fixture.kernel->ReadRuleHolds().size(), 1U);  // New motion in scope fails at once.
 
   // The engine's terminal cleanup completed: the Runner closes the operation.
-  fixture.engine.recovery_assessment.eligible_close = true;
+  fixture.engine.change_recovery_assessment([&](auto& stored) { stored.eligible_close = true; });
   const auto recovery =
-      fixture.kernel->get_operation_recovery_assessment(motion.value().operation_id);
+      published_recovery(*fixture.kernel, motion.value().operation_id);
   ASSERT_TRUE(recovery.ok()) << ErrorJson(recovery.error());
   const auto& assessment = recovery.value().assessment;
   EXPECT_EQ(assessment.recovery_class, RecoveryClass::kOrdinaryProgramStop);
@@ -32889,7 +33334,7 @@ TEST(ResourceAddressedExecutionKernelTest, GlobalHoldRuleTripWhileAMoveIsPrepari
   const auto projection = kernel.get_operation_projection(id);
   ASSERT_TRUE(projection.ok()) << ErrorJson(projection.error());
   EXPECT_TRUE(projection.value().resident);  // Held for Resume, not retired.
-  const auto recovery = kernel.get_operation_recovery_assessment(id);
+  const auto recovery = published_recovery(kernel, id);
   ASSERT_TRUE(recovery.ok()) << ErrorJson(recovery.error());
   EXPECT_EQ(recovery.value().assessment.recovery_class, RecoveryClass::kOrdinaryOperatorStop);
   EXPECT_EQ(recovery.value().assessment.status, RecoveryAssessmentStatus::kRetryReady);
@@ -32899,9 +33344,16 @@ TEST(ResourceAddressedExecutionKernelTest, GlobalHoldRuleTripWhileAMoveIsPrepari
   ASSERT_TRUE(fixture.Publish(false).ok());
   ASSERT_TRUE(kernel.ProcessIoRuleEvidence().ok());
   ASSERT_TRUE(wait_global_rule_state(fixture, IoGlobalRuleState::kClear));
-  KernelRecoveryActionRequestDTO replan{TestRequestKey("global.hold.preparing.replan"),
-                                        RecoveryAction::kReplanFromStoppedState,
-                                        "program_runner", 1U, 1U, 41U, "resume"};
+  const auto held_recovery = published_recovery(kernel, id);
+  ASSERT_TRUE(held_recovery.ok()) << ErrorJson(held_recovery.error());
+  KernelRecoveryActionRequestDTO replan{
+      TestRequestKey("global.hold.preparing.replan"),
+      RecoveryAction::kReplanFromStoppedState,
+      "program_runner",
+      held_recovery.value().assessment.assessment_revision,
+      held_recovery.value().assessment.control_command_epoch,
+      held_recovery.value().assessment.execution_id,
+      "resume"};
   fixture.engine.next_recovery_result = {replan.request_key, replan.action, true, {},
                                          std::nullopt};
   const auto replanned = kernel.apply_operation_recovery_action(
@@ -33127,7 +33579,7 @@ TEST(ResourceAddressedExecutionKernelTest,
     // Reconcile may have published Waiting while the newcomer still owned
     // the takeover. Resume names the current Kernel assessment, whose
     // revision can differ from the fake participant's first revision.
-    const auto source = kernel.get_operation_recovery_assessment(incumbent.value().operation_id);
+    const auto source = published_recovery(kernel, incumbent.value().operation_id);
     ASSERT_TRUE(source.ok()) << ErrorJson(source.error());
     const auto& assessment = source.value().assessment;
     ASSERT_EQ(assessment.status, RecoveryAssessmentStatus::kRetryReady);
@@ -34202,14 +34654,19 @@ void stop_and_resume(ResourceAddressedExecutionKernel& kernel, FakeParticipantEn
   const auto stopped =
       kernel.stop_program_selection(program_selection_request("resume_tcp.stop", "arm"));
   ASSERT_TRUE(wait_stop_complete(kernel, stopped.stop.event_id));
-  const auto state = kernel.get_operation_state(operation);
-  ASSERT_TRUE(state.ok()) << ErrorJson(state.error());
+  const auto published = published_recovery(kernel, operation);
+  ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
+  const auto& assessment = published.value().assessment;
   const KernelRecoveryActionRequestDTO request{TestRequestKey("resume_tcp.recover"),
                                                RecoveryAction::kReplanFromStoppedState,
-                                               "program_runner", 1U, 1U, 41U, "resume"};
+                                               "program_runner",
+                                               assessment.assessment_revision,
+                                               assessment.control_command_epoch,
+                                               assessment.execution_id,
+                                               "resume"};
   engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
-  const auto recovered =
-      kernel.apply_operation_recovery_action(operation, state.value().operation_revision, request);
+  const auto recovered = kernel.apply_operation_recovery_action(
+      operation, published.value().operation_revision, request);
   ASSERT_TRUE(recovered.ok()) << ErrorJson(recovered.error());
   ASSERT_TRUE(recovered.value().accepted);
   const auto scope = kernel.get_program_execution_scope(ProgramRunNumber(1U));
@@ -36662,6 +37119,8 @@ TEST(ResourceAddressedExecutionKernelTest, OperationTableListsEveryResidentOpera
   const auto accepted_change = kernel.get_operation_change();
   EXPECT_GT(accepted_change, table.change);
   engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  // Both reads name the same published assessment.
+  ASSERT_TRUE(published_recovery(kernel, accepted.value().operation_id).ok());
   table = kernel.get_operation_table();
   EXPECT_GE(table.change, accepted_change);
   ASSERT_EQ(table.resident.size(), 1U);
@@ -36698,9 +37157,8 @@ TEST(ResourceAddressedExecutionKernelTest, OperationTableListsEveryResidentOpera
 }
 
 
-// OD-396: a participant's changed recovery assessment makes the operation's
-// own publication owed and raises the change signal; the reader's
-// publication puts the new revision, status and reason code in the table.
+// A participant's changed recovery assessment raises the change signal, and
+// the operations table carries the new revision, status and reason code.
 TEST(ResourceAddressedExecutionKernelTest,
      OperationTableCarriesTheRecoveryAssessmentAParticipantRepublished) {
   FakeClock clock;
@@ -36718,56 +37176,48 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   const auto operation_id = accepted.value().operation_id;
   engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
-  engine.recovery_assessment.assessment_revision = 4U;
-  engine.recovery_assessment.status = RecoveryAssessmentStatus::kWaiting;
-  engine.recovery_assessment.reason_code = "terminal_cleanup_pending";
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored.assessment_revision = 4U;
+    stored.status = RecoveryAssessmentStatus::kWaiting;
+    stored.reason_code = "terminal_cleanup_pending";
+  });
   engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
                          MakeError("execution_aborted"));
+  const auto first = published_recovery(kernel, operation_id);
+  ASSERT_TRUE(first.ok()) << ErrorJson(first.error());
   auto table = kernel.get_operation_table();
   ASSERT_EQ(table.resident.size(), 1U);
-  // Not yet published: no assessment, nothing owed.
-  EXPECT_FALSE(table.resident.front().recovery_assessment.has_value());
-  EXPECT_TRUE(table.recovery_assessment_refresh_owed.empty());
-  const auto first = kernel.get_operation_recovery_assessment(operation_id);
-  ASSERT_TRUE(first.ok()) << ErrorJson(first.error());
-  table = kernel.get_operation_table();
-  ASSERT_TRUE(table.resident.front().recovery_assessment.has_value());
-  EXPECT_EQ(*table.resident.front().recovery_assessment,
-            (OperationTableRecoveryAssessmentDTO{first.value().assessment.assessment_revision,
-                                                 RecoveryAssessmentStatus::kWaiting,
-                                                 "terminal_cleanup_pending"}));
-  EXPECT_TRUE(table.recovery_assessment_refresh_owed.empty());
-
-  // The participant's cleanup settles and it publishes again.
-  engine.recovery_assessment.assessment_revision = 5U;
-  engine.recovery_assessment.status = RecoveryAssessmentStatus::kRetryReady;
-  engine.recovery_assessment.reason_code = "retry_ready";
-  const auto generation = execution_event_change_signal().Generation();
-  KernelEvent changed{KernelEventType::kRecoveryAssessmentChanged,
-                      engine.next_execution_id,
-                      0,
-                      ExecutionState::kFailed,
-                      ExecutionState::kFailed,
-                      std::nullopt,
-                      {{"trigger", "terminal_cleanup_completed"}}};
-  engine.deliver_event(changed);
-  EXPECT_NE(execution_event_change_signal().Generation(), generation);
-  table = kernel.get_operation_table();
-  EXPECT_EQ(table.recovery_assessment_refresh_owed,
-            (std::vector<OperationNumber>{operation_id}));
-  // Still the last published one until the reader publishes.
-  EXPECT_EQ(table.resident.front().recovery_assessment->assessment_revision,
+  ASSERT_NE(table.resident.front().projection.recovery, nullptr);
+  EXPECT_EQ(table.resident.front().projection.recovery->assessment.assessment_revision,
             first.value().assessment.assessment_revision);
-  const auto second = kernel.get_operation_recovery_assessment(operation_id);
+  EXPECT_EQ(table.resident.front().projection.recovery->assessment.status,
+            RecoveryAssessmentStatus::kWaiting);
+  EXPECT_EQ(table.resident.front().projection.recovery->assessment.reason_code, "terminal_cleanup_pending");
+
+  // The participant's cleanup settles. No reader asks for it.
+  const auto generation = generation_after_publications(kernel, operation_id);
+  engine.change_recovery_assessment([](auto& stored) {
+    stored.assessment_revision = 5U;
+    stored.status = RecoveryAssessmentStatus::kRetryReady;
+    stored.reason_code = "retry_ready";
+  });
+  ASSERT_TRUE(wait_until([&] {
+    table = kernel.get_operation_table();
+    const auto& row = table.resident.front().projection.recovery;
+    return row && row->assessment.reason_code == "retry_ready";
+  }));
+  EXPECT_TRUE(wait_until(
+      [&] { return execution_event_change_signal().Generation() != generation; }));
+  const auto second = published_recovery(kernel, operation_id);
   ASSERT_TRUE(second.ok()) << ErrorJson(second.error());
   EXPECT_GT(second.value().assessment.assessment_revision,
             first.value().assessment.assessment_revision);
-  table = kernel.get_operation_table();
-  EXPECT_TRUE(table.recovery_assessment_refresh_owed.empty());
-  EXPECT_EQ(*table.resident.front().recovery_assessment,
-            (OperationTableRecoveryAssessmentDTO{second.value().assessment.assessment_revision,
-                                                 RecoveryAssessmentStatus::kRetryReady,
-                                                 "retry_ready"}));
+  ASSERT_NE(table.resident.front().projection.recovery, nullptr);
+  EXPECT_EQ(table.resident.front().projection.recovery->assessment.assessment_revision,
+            second.value().assessment.assessment_revision);
+  EXPECT_EQ(table.resident.front().projection.recovery->assessment.status,
+            RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_EQ(table.resident.front().projection.recovery->assessment.reason_code, "retry_ready");
 }
 
 // A participant's retry-ready assessment of a failed validation, with close
@@ -36787,14 +37237,13 @@ KernelRecoveryAssessmentDTO retry_ready_failed_validation() {
   return assessment;
 }
 
-// C24, C11, E1: the reconcile pass's claim is in flight while the
-// assessment is read. The participant is retry-ready, but the operation
-// cannot close yet: published `waiting` (`operation_close_unavailable`),
-// never the participant's retry-ready. The claim's clear owes the read
-// again, which decides: the dispatched move's failure is held for
-// intervention (no close), so retry-ready as read, and nothing owed after.
+// The participant is retry-ready, but the operation has not ended yet, so its
+// published assessment is `waiting` (`operation_close_unavailable`), never the
+// participant's retry-ready. The reconcile pass records the end under its
+// claim: the ended operation shows no assessment from before its end, then the
+// decided one: held for intervention (no close), so retry-ready as read.
 TEST(ResourceAddressedExecutionKernelTest,
-     AssessmentReadUnderTheReconcileClaimWaitsAndIsOwedAtTheClaimsClear) {
+     AnEndRecordedUnderTheReconcileClaimNeverShowsTheWaitingAssessmentBeforeIt) {
   FakeClock clock;
   ManualScheduler scheduler;
   FakeParticipantEngine engine;
@@ -36811,47 +37260,51 @@ TEST(ResourceAddressedExecutionKernelTest,
   const auto operation_id = accepted.value().operation_id;
   engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
   // The participant fails; the Kernel learns it from its next reconcile pass.
-  engine.recovery_assessment = retry_ready_failed_validation();
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored = retry_ready_failed_validation();
+  });
   static_cast<void>(engine.record_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
                                              MakeError("planning_failed")));
-  std::optional<Result<OperationRecoveryProjectionDTO>> under_claim;
-  engine.status_read_hook = [&] {
-    if (!under_claim) under_claim = kernel.get_operation_recovery_assessment(operation_id);
-  };
+  const auto before = published_recovery(kernel, operation_id);
+  ASSERT_TRUE(before.ok()) << ErrorJson(before.error());
+  // The publisher is held at its first reading after the end.
+  HeldSettlementCall reading;
+  engine.recovery_assessment_read_hook = reading.Blocker();
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
-  engine.status_read_hook = {};
-  ASSERT_TRUE(under_claim.has_value());
-  ASSERT_TRUE(under_claim->ok()) << ErrorJson(under_claim->error());
-  const auto& waiting = under_claim->value().assessment;
+  ASSERT_TRUE(reading.Entered());
+  const auto ended = kernel.get_operation_projection(operation_id);
+  ASSERT_TRUE(ended.ok()) << ErrorJson(ended.error());
+  EXPECT_EQ(ended.value().operation.state, OperationStateKind::kInterventionRequired);
+  EXPECT_EQ(ended.value().recovery, nullptr);
+  EXPECT_FALSE(kernel.get_operation_recovery_assessment(operation_id).ok());
+  reading.Release();
+  const auto& waiting = before.value().assessment;
   EXPECT_EQ(waiting.status, RecoveryAssessmentStatus::kWaiting);
   EXPECT_EQ(waiting.reason_code, "operation_close_unavailable");
   EXPECT_FALSE(waiting.eligible_close);
-  EXPECT_EQ(waiting.retry_eligibility.reason, MotionRetryIneligibilityReason::kOperationInFlight);
 
-  // The claim cleared: the read is owed.
+  // The decided one is published.
   auto table = kernel.get_operation_table();
   ASSERT_EQ(table.resident.size(), 1U);
   EXPECT_EQ(table.resident.front().projection.operation.state,
             OperationStateKind::kInterventionRequired);
-  EXPECT_EQ(table.recovery_assessment_refresh_owed, (std::vector<OperationNumber>{operation_id}));
-  const auto decided = kernel.get_operation_recovery_assessment(operation_id);
+  const auto decided = published_recovery(kernel, operation_id);
   ASSERT_TRUE(decided.ok()) << ErrorJson(decided.error());
   EXPECT_EQ(decided.value().assessment.status, RecoveryAssessmentStatus::kRetryReady);
   EXPECT_FALSE(decided.value().assessment.eligible_close);
   EXPECT_GT(decided.value().assessment.assessment_revision, waiting.assessment_revision);
   table = kernel.get_operation_table();
-  EXPECT_TRUE(table.recovery_assessment_refresh_owed.empty());
-  ASSERT_TRUE(table.resident.front().recovery_assessment.has_value());
-  EXPECT_EQ(table.resident.front().recovery_assessment->status, RecoveryAssessmentStatus::kRetryReady);
+  ASSERT_NE(table.resident.front().projection.recovery, nullptr);
+  EXPECT_EQ(table.resident.front().projection.recovery->assessment.status,
+            RecoveryAssessmentStatus::kRetryReady);
 }
 
-// C11, C24, E6: a motion ends needing intervention (controller lost) while
-// the reconcile pass's claim is in flight; the assessment read under the
-// claim is reset-required with `operation_in_flight` eligibility. The
-// Program engine treats an in-flight assessment as not yet decidable, so the
-// claim's clear must owe the read again, or the run waits forever.
+// A motion ends needing intervention (controller lost), recorded under the
+// reconcile pass's claim. The Program engine decides an ended operation on the
+// assessment beside it, so one from before the end is not shown; the claim's
+// clear publishes the decided one, or the run waits forever.
 TEST(ResourceAddressedExecutionKernelTest,
-     ResetRequiredAssessmentReadUnderTheReconcileClaimIsOwedAtTheClaimsClear) {
+     AnEndRecordedUnderTheReconcileClaimNeverShowsTheResetRequiredAssessmentBeforeIt) {
   FakeClock clock;
   ManualScheduler scheduler;
   FakeParticipantEngine engine;
@@ -36874,43 +37327,75 @@ TEST(ResourceAddressedExecutionKernelTest,
   reset_required.status = RecoveryAssessmentStatus::kResetRequired;
   reset_required.reason_code = "recovery_latch_not_retryable";
   reset_required.allowed_actions = {RecoveryAction::kResetCycle};
-  engine.recovery_assessment = reset_required;
+  engine.change_recovery_assessment([&](auto& stored) { stored = reset_required; });
   static_cast<void>(engine.record_transition(ExecutionState::kExecuting,
                                              ExecutionState::kInterventionRequired,
                                              MakeError("controller_binding_lost")));
-  std::optional<Result<OperationRecoveryProjectionDTO>> under_claim;
-  engine.status_read_hook = [&] {
-    if (!under_claim) under_claim = kernel.get_operation_recovery_assessment(operation_id);
-  };
+  const auto before = published_recovery(kernel, operation_id);
+  ASSERT_TRUE(before.ok()) << ErrorJson(before.error());
+  // The publisher is held at its first reading after the end.
+  HeldSettlementCall reading;
+  engine.recovery_assessment_read_hook = reading.Blocker();
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
-  engine.status_read_hook = {};
-  ASSERT_TRUE(under_claim.has_value());
-  ASSERT_TRUE(under_claim->ok()) << ErrorJson(under_claim->error());
-  const auto& in_flight = under_claim->value().assessment;
-  EXPECT_EQ(in_flight.status, RecoveryAssessmentStatus::kResetRequired);
-  EXPECT_EQ(in_flight.retry_eligibility.reason,
-            MotionRetryIneligibilityReason::kOperationInFlight);
+  ASSERT_TRUE(reading.Entered());
+  const auto ended = kernel.get_operation_projection(operation_id);
+  ASSERT_TRUE(ended.ok()) << ErrorJson(ended.error());
+  EXPECT_EQ(ended.value().operation.state, OperationStateKind::kInterventionRequired);
+  EXPECT_EQ(ended.value().recovery, nullptr);
+  EXPECT_FALSE(kernel.get_operation_recovery_assessment(operation_id).ok());
+  reading.Release();
+  EXPECT_EQ(before.value().assessment.status, RecoveryAssessmentStatus::kResetRequired);
 
-  // The operation ended and the claim cleared: the read is owed.
+  // The decided one is published, also when its content is the same.
   auto table = kernel.get_operation_table();
   ASSERT_EQ(table.resident.size(), 1U);
   EXPECT_EQ(table.resident.front().projection.operation.state,
             OperationStateKind::kInterventionRequired);
-  EXPECT_EQ(table.recovery_assessment_refresh_owed, (std::vector<OperationNumber>{operation_id}));
-  const auto decided = kernel.get_operation_recovery_assessment(operation_id);
+  const auto decided = published_recovery(kernel, operation_id);
   ASSERT_TRUE(decided.ok()) << ErrorJson(decided.error());
   EXPECT_EQ(decided.value().assessment.status, RecoveryAssessmentStatus::kResetRequired);
   EXPECT_NE(decided.value().assessment.retry_eligibility.reason,
             MotionRetryIneligibilityReason::kOperationInFlight);
-  EXPECT_GT(decided.value().assessment.assessment_revision, in_flight.assessment_revision);
-  table = kernel.get_operation_table();
-  EXPECT_TRUE(table.recovery_assessment_refresh_owed.empty());
+  EXPECT_GE(decided.value().assessment.assessment_revision,
+            before.value().assessment.assessment_revision);
 }
 
-// E1: the participant is retry-ready while the operation is still planning
-// (its Prepare in flight, its end not recorded yet). The operation waits;
-// the Prepare's clear owes the read, and the recorded no-effect failure
-// decides: retry-ready with close permission, the automatic retry's path.
+// Passes that follow each other without a pause claim a running operation again
+// and again. Its end is still published, with no further input: the pass takes
+// no claim on an ended operation.
+TEST(ResourceAddressedExecutionKernelTest, AnEndIsPublishedUnderUninterruptedReconcilePasses) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal,
+      ResourceAddressedExecutionKernelConfig{kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  ASSERT_TRUE(ready_cell_admission(kernel).ok());
+  const auto accepted = kernel.execute(motion_operation("request.assessment.busy"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  std::jthread passes([&](const std::stop_token stop) {
+    while (!stop.stop_requested()) static_cast<void>(kernel.reconcile_subordinate_state());
+  });
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored = retry_ready_failed_validation();
+  });
+  engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
+                         MakeError("planning_failed"));
+  EXPECT_TRUE(wait_until([&] {
+    const auto read = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+    return read.ok() && read.value().assessment.status == RecoveryAssessmentStatus::kRetryReady;
+  }));
+}
+
+// The participant is retry-ready while the operation is still planning (its
+// Prepare in flight, its end not recorded yet). The operation waits; the
+// recorded no-effect failure decides: retry-ready with close permission, the
+// automatic retry's path.
 TEST(ResourceAddressedExecutionKernelTest,
      RetryReadyParticipantOfAPlanningOperationWaitsUntilTheFailureIsRecorded) {
   FakeClock clock;
@@ -36932,7 +37417,7 @@ TEST(ResourceAddressedExecutionKernelTest,
     const auto table = kernel.get_operation_table();
     if (planning || table.resident.size() != 1U) return;
     planning_id = table.resident.front().projection.operation.operation_id;
-    planning = kernel.get_operation_recovery_assessment(*planning_id);
+    planning = published_recovery(kernel, *planning_id);
   };
   const auto accepted = kernel.execute(motion_operation("request.assessment.planning"));
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
@@ -36950,19 +37435,16 @@ TEST(ResourceAddressedExecutionKernelTest,
   const auto ended = table.resident.front().projection.operation.state;
   EXPECT_TRUE(ended == OperationStateKind::kFailed ||
               ended == OperationStateKind::kInterventionRequired);
-  EXPECT_EQ(table.recovery_assessment_refresh_owed, (std::vector<OperationNumber>{operation_id}));
-  const auto decided = kernel.get_operation_recovery_assessment(operation_id);
+  const auto decided = published_recovery(kernel, operation_id);
   ASSERT_TRUE(decided.ok()) << ErrorJson(decided.error());
   EXPECT_EQ(decided.value().assessment.status, RecoveryAssessmentStatus::kRetryReady);
   EXPECT_TRUE(decided.value().assessment.eligible_close);
   EXPECT_TRUE(decided.value().assessment.retry_eligibility.eligible);
-  EXPECT_TRUE(kernel.get_operation_table().recovery_assessment_refresh_owed.empty());
 }
 
-// C11: a close no event will permit is decided, never waited on. The
-// operation's end is recorded and nothing is in flight; its participant is
-// retry-ready but cannot close. Published as read (retry-ready, no close
-// permission), and no read is owed.
+// A close no event will permit is decided, never waited on. The operation's
+// end is recorded and nothing is in flight; its participant is retry-ready
+// but cannot close. Published as read (retry-ready, no close permission).
 TEST(ResourceAddressedExecutionKernelTest,
      RetryReadyParticipantThatCannotCloseIsDecidedNotWaitedOn) {
   FakeClock clock;
@@ -36980,23 +37462,24 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   const auto operation_id = accepted.value().operation_id;
   engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
-  engine.recovery_assessment = retry_ready_failed_validation();
-  engine.recovery_assessment.eligible_close = false;
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored = retry_ready_failed_validation();
+    stored.eligible_close = false;
+  });
   engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
                          MakeError("planning_failed"));
-  const auto read = kernel.get_operation_recovery_assessment(operation_id);
+  const auto read = published_recovery(kernel, operation_id);
   ASSERT_TRUE(read.ok()) << ErrorJson(read.error());
   EXPECT_EQ(read.value().assessment.status, RecoveryAssessmentStatus::kRetryReady);
   EXPECT_FALSE(read.value().assessment.eligible_close);
-  EXPECT_TRUE(kernel.get_operation_table().recovery_assessment_refresh_owed.empty());
 }
 
-// F1 (C11, E6, E7): a retry-ready participant whose operation is still
-// running (its engine assesses ahead of the end the Kernel records) is
-// published `waiting` and awaits the close. Each reconcile pass claims the
-// running participant; a clear that leaves the operation pending raises no
-// change signal, so the pass does not wake the next one (bound: zero raises
-// over the passes, not a timing). The recorded end decides the read.
+// A retry-ready participant whose operation is still running (its engine
+// assesses ahead of the end the Kernel records) is published `waiting`. Each
+// reconcile pass claims the running participant; the claim and its clear
+// publish nothing and raise no change signal, so the pass does not wake the
+// next one (bound: zero raises over the passes, not a timing). The recorded
+// end decides.
 TEST(ResourceAddressedExecutionKernelTest,
      ReconcileClearsWhileAWaitingOperationRunsRaiseNoChangeSignal) {
   FakeClock clock;
@@ -37014,26 +37497,26 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   const auto operation_id = accepted.value().operation_id;
   engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
-  engine.recovery_assessment = retry_ready_failed_validation();
-  const auto waiting = kernel.get_operation_recovery_assessment(operation_id);
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored = retry_ready_failed_validation();
+  });
+  const auto waiting = published_recovery(kernel, operation_id);
   ASSERT_TRUE(waiting.ok()) << ErrorJson(waiting.error());
   EXPECT_EQ(waiting.value().assessment.status, RecoveryAssessmentStatus::kWaiting);
   EXPECT_EQ(waiting.value().assessment.reason_code, "operation_close_unavailable");
-  EXPECT_EQ(kernel.get_operation_table().recovery_assessment_refresh_owed,
-            (std::vector<OperationNumber>{operation_id}));
 
   // The first pass records the speed status it reads first, pending to
   // applied (`apply_runtime_scale_status`): one recorded change, its signal.
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
-  const auto generation = execution_event_change_signal().Generation();
+  const auto generation = generation_after_publications(kernel, operation_id);
   constexpr int kPasses = 5;
   const auto status_reads = engine.status_read_calls.load();
   for (int pass = 0; pass < kPasses; ++pass) ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
   // Every pass claimed and read the running participant ...
   EXPECT_EQ(engine.status_read_calls.load(), status_reads + kPasses);
   // ... and none raised the signal that starts the next one.
-  EXPECT_EQ(execution_event_change_signal().Generation(), generation);
-  const auto still = kernel.get_operation_recovery_assessment(operation_id);
+  EXPECT_EQ(generation_after_publications(kernel, operation_id), generation);
+  const auto still = published_recovery(kernel, operation_id);
   ASSERT_TRUE(still.ok()) << ErrorJson(still.error());
   EXPECT_EQ(still.value().assessment.status, RecoveryAssessmentStatus::kWaiting);
   EXPECT_EQ(still.value().assessment.assessment_revision, waiting.value().assessment.assessment_revision);
@@ -37042,12 +37525,9 @@ TEST(ResourceAddressedExecutionKernelTest,
   engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
                          MakeError("planning_failed"));
   EXPECT_NE(execution_event_change_signal().Generation(), generation);
-  EXPECT_EQ(kernel.get_operation_table().recovery_assessment_refresh_owed,
-            (std::vector<OperationNumber>{operation_id}));
-  const auto decided = kernel.get_operation_recovery_assessment(operation_id);
+  const auto decided = published_recovery(kernel, operation_id);
   ASSERT_TRUE(decided.ok()) << ErrorJson(decided.error());
   EXPECT_EQ(decided.value().assessment.status, RecoveryAssessmentStatus::kRetryReady);
-  EXPECT_TRUE(kernel.get_operation_table().recovery_assessment_refresh_owed.empty());
 }
 
 // OD-571 (6): reconcile can observe both an executing transition and an
@@ -37191,12 +37671,12 @@ TEST(ResourceAddressedExecutionKernelTest,
   }
 }
 
-// F4 (C11, E6): an ended operation's assessment read under the commit gate
-// of a late callback (no reconcile claim) is `operation_in_flight`; the
-// gate's release is the clear that decides it, owes the change signal and
-// lists the read, which then decides.
+// An ended operation's assessment marked under the commit gate of a late
+// callback (no reconcile claim) is not published there: it would say
+// `operation_in_flight` for that step only. The gate's release publishes, and
+// what did not change keeps its revision.
 TEST(ResourceAddressedExecutionKernelTest,
-     AssessmentReadUnderTheCommitGateOfAnEndedOperationIsOwedAtTheGatesRelease) {
+     AssessmentMarkedUnderTheCommitGateOfAnEndedOperationIsPublishedAtTheGatesRelease) {
   FakeClock clock;
   ManualScheduler scheduler;
   FakeParticipantEngine engine;
@@ -37212,8 +37692,10 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   const auto operation_id = accepted.value().operation_id;
   engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
-  engine.recovery_assessment = retry_ready_failed_validation();
-  engine.recovery_assessment.eligible_close = false;
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored = retry_ready_failed_validation();
+    stored.eligible_close = false;
+  });
   const auto ended = engine.record_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
                                               MakeError("planning_failed"));
   engine.deliver_event(ended);
@@ -37221,36 +37703,37 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(ended_state == OperationStateKind::kFailed ||
               ended_state == OperationStateKind::kInterventionRequired);
 
+  const auto before = published_recovery(kernel, operation_id);
+  ASSERT_TRUE(before.ok()) << ErrorJson(before.error());
+  EXPECT_EQ(before.value().assessment.status, RecoveryAssessmentStatus::kRetryReady);
+
   // The same settlement delivered again: its callback samples the engine
-  // under the operation's commit gate, and the assessment is read there.
+  // under the operation's commit gate, and the assessment is marked there.
+  std::atomic_int engine_reads{};
   std::optional<Result<OperationRecoveryProjectionDTO>> under_gate;
-  WakeGeneration after_read{};
   engine.status_read_hook = [&] {
     if (under_gate) return;
+    engine.recovery_assessment_read_hook = [&] { ++engine_reads; };
+    StopControlExecutorTestAccess::MarkRecoveryAssessment(kernel, operation_id);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(engine_reads.load(), 0);
     under_gate = kernel.get_operation_recovery_assessment(operation_id);
-    after_read = execution_event_change_signal().Generation();
   };
   engine.deliver_event(ended);
   engine.status_read_hook = {};
   ASSERT_TRUE(under_gate.has_value());
   ASSERT_TRUE(under_gate->ok()) << ErrorJson(under_gate->error());
-  const auto& in_flight = under_gate->value().assessment;
-  EXPECT_EQ(in_flight.retry_eligibility.reason,
-            MotionRetryIneligibilityReason::kOperationInFlight);
+  EXPECT_EQ(under_gate->value().assessment.assessment_revision,
+            before.value().assessment.assessment_revision);
 
-  // The gate's release owed the signal; the read is listed and decides.
-  EXPECT_NE(execution_event_change_signal().Generation(), after_read);
-  auto table = kernel.get_operation_table();
-  EXPECT_EQ(table.recovery_assessment_refresh_owed, (std::vector<OperationNumber>{operation_id}));
-  const auto decided = kernel.get_operation_recovery_assessment(operation_id);
+  const auto decided = published_recovery(kernel, operation_id);
+  engine.recovery_assessment_read_hook = {};
   ASSERT_TRUE(decided.ok()) << ErrorJson(decided.error());
-  EXPECT_NE(decided.value().assessment.retry_eligibility.reason,
-            MotionRetryIneligibilityReason::kOperationInFlight);
+  EXPECT_GT(engine_reads.load(), 0);
   EXPECT_EQ(decided.value().assessment.status, RecoveryAssessmentStatus::kRetryReady);
-  EXPECT_GT(decided.value().assessment.assessment_revision, in_flight.assessment_revision);
-  EXPECT_TRUE(kernel.get_operation_table().recovery_assessment_refresh_owed.empty());
+  EXPECT_EQ(decided.value().assessment.assessment_revision,
+            before.value().assessment.assessment_revision);
 }
-
 
 // OD-569: a published status and its retry offer agree (C24): `retry_ready`
 // offers a motion-producing recovery and admits it; every other status
@@ -37320,8 +37803,10 @@ TEST(ResourceAddressedExecutionKernelTest, OD569FailedOperationNotClosedWaitsAnd
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
   // The participant has failed; the Kernel has not recorded the end yet.
-  engine.recovery_assessment = retry_ready_failed_validation_offering_retry();
-  const auto read = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored = retry_ready_failed_validation_offering_retry();
+  });
+  const auto read = published_recovery(kernel, accepted.value().operation_id);
   ASSERT_TRUE(read.ok()) << ErrorJson(read.error());
   const auto& assessment = read.value().assessment;
   EXPECT_EQ(assessment.status, RecoveryAssessmentStatus::kWaiting);
@@ -37349,10 +37834,12 @@ TEST(ResourceAddressedExecutionKernelTest, OD569RetryReadyIsPublishedWhenTheRetr
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   const auto operation_id = accepted.value().operation_id;
   engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
-  engine.recovery_assessment = retry_ready_failed_validation_offering_retry();
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored = retry_ready_failed_validation_offering_retry();
+  });
   engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
                          MakeError("planning_failed"));
-  const auto read = kernel.get_operation_recovery_assessment(operation_id);
+  const auto read = published_recovery(kernel, operation_id);
   ASSERT_TRUE(read.ok()) << ErrorJson(read.error());
   const auto& assessment = read.value().assessment;
   ASSERT_EQ(assessment.status, RecoveryAssessmentStatus::kRetryReady);
@@ -37394,8 +37881,8 @@ TEST(ResourceAddressedExecutionKernelTest, RecoveryRetirementKeepsTheDecidedStop
   retry.assessment_revision = engine.recovery_assessment.assessment_revision;
   retry.control_command_epoch = engine.recovery_assessment.control_command_epoch;
   retry.execution_id = engine.recovery_assessment.execution_id;
-  engine.recovery_assessment = std::move(retry);
-  const auto read = kernel.get_operation_recovery_assessment(id);
+  engine.change_recovery_assessment([&](auto& stored) { stored = std::move(retry); });
+  const auto read = published_recovery(kernel, id);
   ASSERT_TRUE(read.ok()) << ErrorJson(read.error());
   const auto& assessment = read.value().assessment;
   ASSERT_EQ(read.value().stop_event_id, stopped.event_id);
@@ -37403,6 +37890,16 @@ TEST(ResourceAddressedExecutionKernelTest, RecoveryRetirementKeepsTheDecidedStop
   const auto request = recovery_request_for("request.retire-recovery.retry",
                                             RecoveryAction::kRetryAfterSceneRepair, assessment);
   engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
+  // The publisher runs while the participant acts on the claim.
+  std::uint64_t published_during_action{};
+  engine.recovery_action_hook = [&] {
+    StopControlExecutorTestAccess::MarkRecoveryAssessment(kernel, id);
+    const auto during = published_recovery(kernel, id);
+    ASSERT_TRUE(during.ok()) << ErrorJson(during.error());
+    EXPECT_EQ(during.value().assessment.status, RecoveryAssessmentStatus::kWaiting);
+    published_during_action = during.value().assessment.assessment_revision;
+    EXPECT_EQ(published_during_action, assessment.assessment_revision + 1U);
+  };
   const auto recovered = kernel.apply_operation_recovery_action(id, read.value().operation_revision,
                                                                  request);
   ASSERT_TRUE(recovered.ok()) << ErrorJson(recovered.error());
@@ -37412,13 +37909,13 @@ TEST(ResourceAddressedExecutionKernelTest, RecoveryRetirementKeepsTheDecidedStop
   const auto retired = kernel.get_operation_projection(id);
   ASSERT_TRUE(retired.ok());
   EXPECT_FALSE(retired.value().resident);
-  ASSERT_TRUE(retired.value().retirement_recovery);
-  const auto& retirement = *retired.value().retirement_recovery;
+  ASSERT_TRUE(retired.value().recovery);
+  const auto& retirement = *retired.value().recovery;
   EXPECT_EQ(retirement.stop_event_id, stopped.event_id);
   EXPECT_EQ(retirement.operation_revision, retired.value().operation.operation_revision);
   EXPECT_EQ(retirement.assessment.status, RecoveryAssessmentStatus::kRetryReady);
   EXPECT_EQ(retirement.assessment.recovery_class, RecoveryClass::kFailedValidation);
-  EXPECT_EQ(retirement.assessment.assessment_revision, assessment.assessment_revision);
+  EXPECT_EQ(retirement.assessment.assessment_revision, published_during_action + 1U);
 }
 
 // OD-569 (3): the operation's Stop failed (`some_failed`): the operation is
@@ -37450,7 +37947,7 @@ TEST(ResourceAddressedExecutionKernelTest, OD569AStopThatRefusesRecoveryPublishe
   ASSERT_TRUE(wait_until([&] { return engine.participant_stop_settlement_calls.load() == 2; }));
   std::optional<Result<OperationRecoveryProjectionDTO>> read;
   ASSERT_TRUE(wait_until([&] {
-    read = kernel.get_operation_recovery_assessment(operation_id);
+    read = published_recovery(kernel, operation_id);
     return read->ok();
   }));
   const auto& assessment = read->value().assessment;
@@ -37494,7 +37991,7 @@ TEST(ResourceAddressedExecutionKernelTest,
       kernel.stop(stop_request("request.od569.stop_window.stop", operation.value(), 1U));
   ASSERT_TRUE(stage.Entered());
   const auto revision = kernel.get_operation_state(operation_id).value().operation_revision;
-  const auto during = kernel.get_operation_recovery_assessment(operation_id);
+  const auto during = published_recovery(kernel, operation_id);
   ASSERT_FALSE(during.ok());
   EXPECT_TRUE(HasReason(during.error(), ErrorReason::operation_recovery_unavailable))
       << ErrorJson(during.error());
@@ -37514,7 +38011,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   }));
   std::optional<Result<OperationRecoveryProjectionDTO>> read;
   ASSERT_TRUE(wait_until([&] {
-    read = kernel.get_operation_recovery_assessment(operation_id);
+    read = published_recovery(kernel, operation_id);
     return read->ok();
   }));
   const auto& assessment = read->value().assessment;
@@ -37529,12 +38026,11 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_TRUE(replanned.value().accepted);
 }
 
-// Two readers overlap at the end of a Stop: one reads the participant before
-// its cleanup completes, the other after it and publishes first. The late
-// reader never puts the older facts back, so a close that names the announced
-// assessment is accepted.
+// The participant's cleanup completes while its assessment is being read. The
+// reading taken before that is dropped, never published over or before the
+// newer one, so a close that names the published assessment is accepted.
 TEST(ResourceAddressedExecutionKernelTest,
-     AnOvertakenRecoveryReadKeepsTheAnnouncedAssessmentCloseable) {
+     AnOvertakenRecoveryReadingIsDroppedAndTheNewerOneIsCloseable) {
   FakeClock clock;
   ManualScheduler scheduler;
   FakeParticipantEngine engine;
@@ -37564,31 +38060,359 @@ TEST(ResourceAddressedExecutionKernelTest,
   cleaning.retry_admissible = false;
   cleaning.eligible_close = false;
   cleaning.allowed_actions = {RecoveryAction::kResetCycle};
-  engine.recovery_assessment = cleaning;
-
-  std::optional<Result<OperationRecoveryProjectionDTO>> announced;
-  engine.recovery_assessment_read_hook = [&, overtaken = false]() mutable {
-    if (std::exchange(overtaken, true)) return;
-    engine.recovery_assessment = ready;
-    announced = kernel.get_operation_recovery_assessment(operation_id);
+  ASSERT_TRUE(published_recovery(kernel, operation_id).ok());
+  // Runs on the publisher once it has read the engine.
+  std::vector<std::string> published_at_reading;
+  engine.recovery_assessment_read_hook = [&] {
+    published_at_reading.push_back(
+        kernel.get_operation_recovery_assessment(operation_id).value().assessment.reason_code);
+    if (published_at_reading.size() == 1U)
+      engine.change_recovery_assessment([&](auto& stored) { stored = ready; });
   };
-  const auto late = kernel.get_operation_recovery_assessment(operation_id);
-  ASSERT_TRUE(announced.has_value() && announced->ok());
-  const auto& assessment = announced->value().assessment;
+  engine.change_recovery_assessment([&](auto& stored) { stored = cleaning; });
+  const auto announced = published_recovery(kernel, operation_id);
+  engine.recovery_assessment_read_hook = {};
+  ASSERT_TRUE(announced.ok()) << ErrorJson(announced.error());
+  // Read twice: the older reading was not published in between.
+  ASSERT_EQ(published_at_reading.size(), 2U);
+  EXPECT_EQ(published_at_reading.back(), published_at_reading.front());
+  EXPECT_NE(published_at_reading.back(), "terminal_cleanup_pending");
+  const auto& assessment = announced.value().assessment;
+  EXPECT_EQ(assessment.reason_code, ready.reason_code);
   ASSERT_TRUE(assessment.eligible_close);
-  ASSERT_TRUE(late.ok()) << ErrorJson(late.error());
-  EXPECT_TRUE(late.value().assessment.eligible_close);
-  EXPECT_EQ(late.value().assessment.assessment_revision, assessment.assessment_revision);
 
   const auto request = recovery_request_for("request.overtaken_read.close",
                                             RecoveryAction::kCloseOperation, assessment);
   engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
   const auto closed = kernel.apply_operation_recovery_action(
-      operation_id, announced->value().operation_revision, request);
+      operation_id, announced.value().operation_revision, request);
   ASSERT_TRUE(closed.ok()) << ErrorJson(closed.error());
   EXPECT_TRUE(closed.value().accepted);
   const auto projection = kernel.get_operation_projection(operation_id);
   EXPECT_TRUE(!projection.ok() || !projection.value().resident);
+}
+
+// A close acts on the caller's own reading. Unpublished, it has the next
+// number: another content published under that number refuses it, the same
+// content does not.
+TEST(ResourceAddressedExecutionKernelTest, ACloseIsRefusedWhenItsReadingsNumberNamesAnotherContent) {
+  for (const bool other_content : {true, false}) {
+    SCOPED_TRACE(other_content);
+    FakeClock clock;
+    ManualScheduler scheduler;
+    FakeParticipantEngine engine;
+    auto kernel_owner = make_claimed_kernel(
+        {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                      engine)},
+        clock, scheduler, default_journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+    auto& kernel = *kernel_owner;
+    const auto operation = kernel.execute(motion_operation("request.read_number"));
+    ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+    const auto operation_id = operation.value().operation_id;
+    engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+    const auto stopped =
+        kernel.stop(stop_request("request.read_number.stop", operation.value(), 1U));
+    ASSERT_TRUE(wait_stop_complete(kernel, stopped.event_id));
+    const auto published = published_recovery(kernel, operation_id);
+    ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
+
+    engine.store_recovery_assessment([](auto& stored) {
+      ++stored.assessment_revision;
+      stored.eligible_close = true;
+      stored.reason_code = "as_read";
+    });
+    auto reading = StopControlExecutorTestAccess::ReadRecovery(kernel, operation_id);
+    ASSERT_TRUE(reading.ok()) << ErrorJson(reading.error());
+    EXPECT_FALSE(reading.value().published);
+    ASSERT_EQ(reading.value().projection.assessment.assessment_revision,
+              published.value().assessment.assessment_revision + 1U);
+    engine.change_recovery_assessment([&](auto& stored) {
+      if (other_content) stored.reason_code = "published_instead";
+    });
+    const auto next = published_recovery(kernel, operation_id);
+    ASSERT_TRUE(next.ok()) << ErrorJson(next.error());
+    ASSERT_EQ(next.value().assessment.assessment_revision,
+              reading.value().projection.assessment.assessment_revision);
+
+    // The participant accepts or refuses; only being asked matters here.
+    const auto closed = StopControlExecutorTestAccess::CloseForCleanup(
+        kernel, operation_id, std::move(reading.value()));
+    EXPECT_EQ(engine.recovery_action_calls.load(), other_content ? 0 : 1);
+    EXPECT_EQ(closed.ok(), !other_content);
+    if (other_content) {
+      EXPECT_TRUE(HasReason(closed.error(), ErrorReason::operation_recovery_stale))
+          << ErrorJson(closed.error());
+    }
+  }
+}
+
+// The Kernel's own close asks the engine once for the reading it acts on. A
+// participant that refuses it is asked again only on the publication, never
+// by the passes its own refusal starts.
+TEST(ResourceAddressedExecutionKernelTest,
+     ARefusedCloseOfAnUnpublishedReadingWaitsForItsPublication) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, default_journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  const auto operation = kernel.execute(motion_operation("request.refused_close"));
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  const auto operation_id = operation.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  const auto stopped = kernel.stop(stop_request("request.refused_close.stop", operation.value(), 1U));
+  ASSERT_TRUE(wait_stop_complete(kernel, stopped.event_id));
+  // The Stop's own last signal follows the completion that was read above.
+  ASSERT_TRUE(StopControlExecutorTestAccess::DrainStopControl(kernel));
+  ASSERT_TRUE(drain_journal(kernel));
+  ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
+  ASSERT_TRUE(published_recovery(kernel, operation_id).ok());
+
+  // The publisher is held in a reading older than the participant's change.
+  HeldSettlementCall publisher;
+  std::atomic<int> passes_read{};
+  engine.recovery_assessment_read_hook = [&, hold = publisher.Blocker(),
+                                          pass_thread = std::this_thread::get_id()] {
+    if (std::this_thread::get_id() == pass_thread)
+      ++passes_read;
+    else
+      hold();
+  };
+  StopControlExecutorTestAccess::MarkRecoveryAssessment(kernel, operation_id);
+  ASSERT_TRUE(publisher.Entered());
+  engine.store_recovery_assessment([](auto& stored) {
+    ++stored.assessment_revision;
+    stored.eligible_close = true;
+  });
+  StopControlExecutorTestAccess::MarkPreempted(kernel, operation_id);
+  // No scripted result: the participant refuses, and reads its assessment
+  // once more for that answer.
+  ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
+  EXPECT_EQ(engine.recovery_action_calls.load(), 1);
+  EXPECT_EQ(passes_read.load(), 2);
+  const auto generation = execution_event_change_signal().Generation();
+  ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
+  ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
+  EXPECT_EQ(engine.recovery_action_calls.load(), 1);
+  EXPECT_EQ(execution_event_change_signal().Generation(), generation);
+
+  publisher.Release();
+  EXPECT_NE(generation_after_publications(kernel, operation_id), generation);
+  ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
+  EXPECT_EQ(engine.recovery_action_calls.load(), 2);
+  const auto refused = generation_after_publications(kernel, operation_id);
+  ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
+  EXPECT_EQ(engine.recovery_action_calls.load(), 2);
+  EXPECT_EQ(generation_after_publications(kernel, operation_id), refused);
+}
+
+// A caller reads an engine's assessment with no Kernel lock held. The
+// operation retires and its engine is replaced meanwhile: the engine is not
+// released before the read returned.
+TEST(ResourceAddressedExecutionKernelTest, ACallersRecoveryReadingKeepsItsEngineFromBeingReleased) {
+  static thread_local bool closing{};
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine retired_engine;
+  FakeParticipantEngine current_engine;
+  FakeOperationJournal journal;
+  const auto original =
+      make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular);
+  const auto candidate = registration(select_candidate_product(original), current_engine);
+  HeldSettlementCall reading;
+  retired_engine.recovery_assessment_read_hook = [hold = reading.Blocker()] {
+    if (closing) hold();
+  };
+  auto kernel_owner = make_claimed_kernel(
+      {registration(original, retired_engine)}, clock, scheduler, journal,
+      {kTestApplicationStartId, CellId("cell.test"), 16U});
+  auto& kernel = *kernel_owner;
+  const auto operation = kernel.execute(motion_operation("request.read_borrow"));
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  const auto replaced =
+      kernel.publish_runtime_route_configuration(route_configuration_for(candidate), {candidate});
+  ASSERT_TRUE(replaced.ok()) << ErrorJson(replaced.error());
+  const auto published = published_recovery(kernel, operation.value().operation_id);
+  ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
+  const auto request =
+      recovery_request_for("request.read_borrow.close", RecoveryAction::kCloseOperation,
+                           published.value().assessment);
+  auto caller = std::async(std::launch::async, [&] {
+    closing = true;
+    return kernel.apply_operation_recovery_action(operation.value().operation_id,
+                                                  published.value().operation_revision, request);
+  });
+  ASSERT_TRUE(reading.Entered());
+  retired_engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kCompleted);
+  ASSERT_TRUE(wait_until([&] {
+    const auto state = kernel.get_operation_projection(operation.value().operation_id);
+    return state.ok() && !state.value().resident;
+  }));
+  EXPECT_TRUE(kernel.participant_engine_in_use(&retired_engine));
+  const auto refused = kernel.release_retired_engine(&retired_engine);
+  ASSERT_FALSE(refused.ok());
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::retired_participant_engine_in_use))
+      << ErrorJson(refused.error());
+
+  reading.Release();
+  EXPECT_FALSE(caller.get().ok());
+  EXPECT_TRUE(wait_until([&] { return !kernel.participant_engine_in_use(&retired_engine); }));
+  EXPECT_TRUE(wait_until([&] { return kernel.release_retired_engine(&retired_engine).ok(); }));
+}
+
+// An extended observation deadline reaches the readers with the same
+// revision and no change signal, and an older deadline never returns. The
+// observation's expiry is published with no reader.
+TEST(ResourceAddressedExecutionKernelTest,
+     AnExtendedObservationDeadlineAndItsExpiryArePublishedWithoutAReader) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, default_journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  const auto operation = kernel.execute(motion_operation("request.extended"));
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  const auto operation_id = operation.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  const auto stopped = kernel.stop(stop_request("request.extended.stop", operation.value(), 1U));
+  ASSERT_TRUE(wait_stop_complete(kernel, stopped.event_id));
+  const std::int64_t first_deadline = clock.now() + 1'000'000'000;
+  const std::int64_t last_deadline = first_deadline + 2'000'000;
+  engine.change_recovery_assessment([&](auto& stored) {
+    stored.observed_state_available = true;
+    stored.observed_state_fresh = true;
+    stored.observed_state_at_rest = true;
+    stored.observed_state_valid_until_ns = first_deadline;
+  });
+  const auto first = published_recovery(kernel, operation_id);
+  ASSERT_TRUE(first.ok()) << ErrorJson(first.error());
+  ASSERT_EQ(first.value().assessment.observed_state_valid_until_ns, first_deadline);
+
+  // The Stop's own last signal follows the completion that was read above.
+  ASSERT_TRUE(StopControlExecutorTestAccess::DrainStopControl(kernel));
+  ASSERT_TRUE(drain_journal(kernel));
+  const auto signal = generation_after_publications(kernel, operation_id);
+  static_cast<void>(TakeFactMarks());
+  // Runs on the publisher once it has read the engine.
+  std::vector<std::int64_t> published_at_reading;
+  engine.recovery_assessment_read_hook = [&] {
+    published_at_reading.push_back(kernel.get_operation_recovery_assessment(operation_id)
+                                       .value()
+                                       .assessment.observed_state_valid_until_ns);
+    if (published_at_reading.size() == 1U)
+      engine.change_recovery_assessment(
+          [&](auto& stored) { stored.observed_state_valid_until_ns = last_deadline; },
+          KernelEventType::kRecoveryObservationExtended);
+  };
+  engine.change_recovery_assessment(
+      [&](auto& stored) { stored.observed_state_valid_until_ns = first_deadline + 1'000'000; },
+      KernelEventType::kRecoveryObservationExtended);
+  const auto extended = published_recovery(kernel, operation_id);
+  engine.recovery_assessment_read_hook = {};
+  ASSERT_TRUE(extended.ok()) << ErrorJson(extended.error());
+  EXPECT_EQ(published_at_reading, (std::vector<std::int64_t>{first_deadline, first_deadline}));
+  EXPECT_EQ(extended.value().assessment.observed_state_valid_until_ns, last_deadline);
+  EXPECT_EQ(extended.value().assessment.assessment_revision,
+            first.value().assessment.assessment_revision);
+  // The mark follows the unlock that made the publication visible.
+  EXPECT_EQ(generation_after_publications(kernel, operation_id), signal);
+  EXPECT_TRUE(MarksKind(TakeFactMarks(), kFactMarkOperations));
+
+  clock.set(last_deadline);
+  engine.change_recovery_assessment([](auto& stored) {
+    ++stored.assessment_revision;
+    stored.observed_state_fresh = false;
+    stored.observed_state_at_rest = false;
+  });
+  EXPECT_TRUE(wait_until([&] {
+    const auto table = kernel.get_operation_table();
+    return table.resident.size() == 1U && table.resident.front().projection.recovery &&
+           table.resident.front().projection.recovery->assessment.assessment_revision >
+               first.value().assessment.assessment_revision;
+  }));
+  // The signal follows the unlock that made the publication visible.
+  EXPECT_TRUE(wait_until([&] { return execution_event_change_signal().Generation() != signal; }));
+}
+
+// The operation is closed while the publisher has read its engine and not yet
+// published: the reading is dropped and the retirement's own record stands.
+TEST(ResourceAddressedExecutionKernelTest, ARetiredOperationIsNeverPublishedAgain) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, default_journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  const auto operation = kernel.execute(motion_operation("request.retired_read"));
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  const auto operation_id = operation.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  const auto stopped =
+      kernel.stop(stop_request("request.retired_read.stop", operation.value(), 1U));
+  ASSERT_TRUE(wait_stop_complete(kernel, stopped.event_id));
+  engine.change_recovery_assessment([](auto& stored) { stored.eligible_close = true; });
+  const auto decided = published_recovery(kernel, operation_id);
+  ASSERT_TRUE(decided.ok()) << ErrorJson(decided.error());
+  ASSERT_TRUE(decided.value().assessment.eligible_close);
+
+  HeldSettlementCall reading;
+  engine.recovery_assessment_read_hook = [hold = reading.Blocker(),
+                                          closing_thread = std::this_thread::get_id()] {
+    if (std::this_thread::get_id() != closing_thread) hold();
+  };
+  StopControlExecutorTestAccess::MarkRecoveryAssessment(kernel, operation_id);
+  ASSERT_TRUE(reading.Entered());
+  const auto request = recovery_request_for(
+      "request.retired_read.close", RecoveryAction::kCloseOperation, decided.value().assessment);
+  engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
+  const auto closed = kernel.apply_operation_recovery_action(
+      operation_id, decided.value().operation_revision, request);
+  ASSERT_TRUE(closed.ok()) << ErrorJson(closed.error());
+  ASSERT_TRUE(closed.value().accepted);
+  const auto retired = kernel.get_operation_projection(operation_id);
+  ASSERT_TRUE(retired.ok()) << ErrorJson(retired.error());
+  ASSERT_FALSE(retired.value().resident);
+  ASSERT_NE(retired.value().recovery, nullptr);
+
+  reading.Release();
+  const auto after = published_recovery(kernel, operation_id);
+  ASSERT_FALSE(after.ok());
+  EXPECT_TRUE(HasReason(after.error(), ErrorReason::operation_recovery_unavailable));
+  EXPECT_TRUE(kernel.get_operation_table().resident.empty());
+  EXPECT_EQ(kernel.get_operation_projection(operation_id).value().recovery,
+            retired.value().recovery);
+}
+
+TEST(ResourceAddressedExecutionKernelTest, TeardownEndsWithARecoveryPublicationPending) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, default_journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+  const auto operation = kernel_owner->execute(motion_operation("request.teardown_read"));
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  const auto operation_id = operation.value().operation_id;
+  ASSERT_TRUE(published_recovery(*kernel_owner, operation_id).ok());
+  HeldSettlementCall reading;
+  engine.recovery_assessment_read_hook = reading.Blocker();
+  StopControlExecutorTestAccess::MarkRecoveryAssessment(*kernel_owner, operation_id);
+  ASSERT_TRUE(reading.Entered());
+  // Marked again while it is read: left pending.
+  StopControlExecutorTestAccess::MarkRecoveryAssessment(*kernel_owner, operation_id);
+  auto teardown = std::async(std::launch::async, [&] { kernel_owner.reset(); });
+  reading.Release();
+  ASSERT_EQ(teardown.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+  EXPECT_EQ(engine.subscription_count(), 0U);
 }
 }  // namespace
 
@@ -38578,6 +39402,7 @@ TEST(ResourceAddressedExecutionKernelTest, AReconcilePassWithoutChangeDoesNotWak
   engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());  // settles the transition
   ASSERT_TRUE(drain_journal(kernel));
+  static_cast<void>(generation_after_publications(kernel, accepted.value().operation_id));
   generation = reconcile_wake().Generation();
   engine.status.progress = 0.7;
   ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
@@ -38608,6 +39433,7 @@ TEST(ResourceAddressedExecutionKernelTest, ASkippedClaimOwesThePassItsClear) {
   const auto accepted = kernel.execute(scoped_motion_operation("request.f11.owed"));
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   ASSERT_TRUE(drain_journal(kernel));
+  static_cast<void>(generation_after_publications(kernel, accepted.value().operation_id));
   HeldSettlementCall claim;
   engine.observe_prepared_motion_hook = claim.Blocker();
   auto first = std::async(std::launch::async, [&] { return kernel.reconcile_subordinate_state(); });

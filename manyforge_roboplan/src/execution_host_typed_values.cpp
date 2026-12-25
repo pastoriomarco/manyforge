@@ -1805,12 +1805,13 @@ flatbuffers::Offset<link::ResidentOperation> Resident(Fbb &fbb, const core::Oper
   if (fbb.GetSize() - before > core::kOperationTableMaximumResidentOperationBytes)
     operation = 0;
   flatbuffers::Offset<link::ResidentRecoveryAssessment> assessment;
-  if (row.recovery_assessment) {
-    const auto reason = fbb.CreateString(row.recovery_assessment->reason_code);
+  if (const auto &published = row.projection.recovery) {
+    const auto &recovery = published->assessment;
+    const auto reason = fbb.CreateString(recovery.reason_code);
     assessment = link::CreateResidentRecoveryAssessment(
-        fbb, row.recovery_assessment->assessment_revision, reason,
+        fbb, recovery.assessment_revision, reason,
         EnumOf<link::RecoveryAssessmentStatus>(
-            "RecoveryAssessmentStatus", core::recovery_assessment_status_name(row.recovery_assessment->status)));
+            "RecoveryAssessmentStatus", core::recovery_assessment_status_name(recovery.status)));
   }
   link::ResidentOperationBuilder builder(fbb);
   builder.add_control_pending(projection.control_pending);
