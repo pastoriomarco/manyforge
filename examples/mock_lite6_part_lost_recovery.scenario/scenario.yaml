@@ -4,14 +4,14 @@
     "deployment_present": true,
     "program_present": true
   },
-  "description": "Mock Lite6 example of a lost part: set part_lost by hand while the Program runs to see the scoped global gate close and the Program recover.",
+  "description": "Mock Lite6 example of a lost part. The Program sets the key part_lost 7 s into the carry; to simulate the loss earlier, set it yourself in the Keys panel while the robot carries the part. The Deployment rule part_lost_guard stops the carry move, its node fails, and the Fallback opens the gripper, detaches the part, moves to the rest pose and skips the item. The rule applies until the part is placed (part_detached).",
   "members": {
-    "deployment.yaml": "sha256:695c9455382c0b27d5449453f00cd8943c2e6a1518ad4023cb889388fc8e83c1",
-    "program.yaml": "sha256:9f13b9650a7a4e9b89d054b328908ad32baefca65a5da049bc7db01c39971ff7"
+    "deployment.yaml": "sha256:1968b7e0b4187b26b26376224705c2248848d8812f02ba311a210e0a06f22847",
+    "program.yaml": "sha256:310f45641a2cb0625c464e1c4ba9e397f319e76b19e68c05482a4c4fa699c0f3"
   },
   "name": "mock_lite6_part_lost_recovery",
   "saved_status": {
-    "checked_content_digest": "sha256:06c91df9ad815b6f0a72acf1f5dd75e5046fdd5126b59b4001993e423d09aab1",
+    "checked_content_digest": "sha256:89a140fc78057508dd3fa4380e34db28a7a20405c53cd0726deed66aa19ca53e",
     "last_known_status": "unknown",
     "manyforge_version": "0.5.0"
   },

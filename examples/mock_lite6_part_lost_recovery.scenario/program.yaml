@@ -4,7 +4,7 @@
     "keys": [
       {
         "access": "read_write",
-        "description": "Set once the carry has detached the part, so the recovery does not detach it again.",
+        "description": "Set once the carry has detached the part: the part_lost_guard rule then no longer applies.",
         "initial": false,
         "key": "part_detached",
         "persistence": "run",
@@ -745,32 +745,16 @@
                   }
                 },
                 {
-                  "children": [
-                    {
-                      "children": [],
-                      "instance_id": "part_already_detached",
-                      "node_id": "logic.check_value",
-                      "parameters": {
-                        "key": "part_detached",
-                        "value": true
-                      }
-                    },
-                    {
-                      "children": [],
-                      "instance_id": "detach_graspable_after_loss",
-                      "node_id": "scene.detach_carried_object",
-                      "parameters": {
-                        "scene_resource_id": "graspable",
-                        "target": {
-                          "command_target_id": "gripper",
-                          "component_id": "lite_gripper"
-                        }
-                      }
+                  "children": [],
+                  "instance_id": "detach_graspable_after_loss",
+                  "node_id": "scene.detach_carried_object",
+                  "parameters": {
+                    "scene_resource_id": "graspable",
+                    "target": {
+                      "command_target_id": "gripper",
+                      "component_id": "lite_gripper"
                     }
-                  ],
-                  "instance_id": "detach_unless_placed",
-                  "node_id": "fallback",
-                  "parameters": {}
+                  }
                 },
                 {
                   "children": [],
@@ -929,10 +913,6 @@
       "x": 1320,
       "y": 3129
     },
-    "detach_unless_placed": {
-      "x": 1008,
-      "y": 3050
-    },
     "drop_retreat": {
       "x": 1320,
       "y": 2102
@@ -980,10 +960,6 @@
     "parallel": {
       "x": 696,
       "y": 1628
-    },
-    "part_already_detached": {
-      "x": 1320,
-      "y": 2971
     },
     "pick_retreat": {
       "x": 1320,

@@ -491,7 +491,7 @@ def _write_mock_io_scenario(directory: Path) -> Path:
     }
     root["children"] = []
     for child in authored.values():
-        if child["instance_id"] in {"plc_start_on", "wait_plc_ready"}:
+        if child["instance_id"] in {"plc_start_on", "wait_plc_ready", "plc_start_off"}:
             continue
         root["children"].append(child)
         if child["instance_id"] in checks:
@@ -581,7 +581,7 @@ def test_trial_d_mock_script_retains_value_and_operator_ack_times_out_over_real_
                      "lamp_on", "clamp_off", "trial_d"):
             assert statuses[node] == "success", (node, evidence)
         assert statuses["wait_operator_ack"] == "failure", evidence
-        assert not {"plc_start_on", "wait_plc_ready"}.intersection(statuses), evidence
+        assert not {"plc_start_on", "wait_plc_ready", "plc_start_off"}.intersection(statuses), evidence
         assert terminal["active_operation_count"] == 0, terminal
         assert terminal["operation_failures"] == [], terminal
         scripted = [row for row in controls["runtime_controls"]["audit"]

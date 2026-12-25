@@ -288,24 +288,23 @@ Deployment rules; the optional key is a separate Program value mirror.
 **Mock key simulation:** use
 [`examples/mock_lite6_part_lost_recovery.scenario`](../../examples/mock_lite6_part_lost_recovery.scenario)
 to exercise the key-triggered global rule and recovery. Its Deployment rule
-`part_lost_guard` reads the writable key `part_lost`, with `on_trip: stop`,
-`after_stop: fail_node` and scope `{execution_groups: [carry]}`. Mock does not
-measure grasp loss, so start a Run, wait until `pick_retreat` is running,
-then open the viewer's **Keys** panel, choose `part_lost`, enter `true`, and
-click **Write current-run value**. This simulates the key value; it does not publish a
-grasp-loss event, change the read-only `carried_object_lost.<target>` signal,
-or qualify the measured-loss detector.
+`part_lost_guard` trips while the key `part_lost` is `true` and the key
+`part_detached` is `false`, with `on_trip: stop`, `after_stop: fail_node` and
+scope `{execution_groups: [carry]}`. Mock does not measure grasp loss, so the
+Program itself sets `part_lost` 7 s into the carry. To simulate an earlier
+loss, open the viewer's **Keys** panel while the robot carries the part, choose
+`part_lost`, enter `true`, and click **Write current-run value**. This simulates
+the key value; it does not publish a grasp-loss event, change the read-only
+`carried_object_lost.<target>` signal, or qualify the measured-loss detector.
 
-The rule Stops `pick_retreat`; its node fails with `interrupt_fault` and the
+The rule Stops the carry move; its node fails with `interrupt_fault` and the
 run continues. The example's Fallback checks that `part_lost` is still true,
 resets it to `false` (which clears the rule), opens the gripper, detaches
-`graspable` unless the carry already did (the carry sets `part_detached`
-after its own detach; the manual write did not detach it), moves to the safe
-pose and skips the item;
-the Run continues with the next cycle. If the key is written while no carry
-move runs, the next carry move fails at once with `rule_holds` and the same
-Fallback runs. The `carry` group resolves to exact Applied motion subjects
-(component, command target, control domain, binding and revision); the hold
+`graspable`, moves to the safe pose and skips the item. If the key is written
+while no carry move runs, the next carry move fails at once with `rule_holds`
+and the same Fallback runs. Once the carry has placed and detached the part it
+sets `part_detached`, so a later loss no longer stops the retreat. The `carry`
+group resolves to exact Applied motion subjects (component, command target, control domain, binding and revision); the hold
 refuses every motion whose subject matches, including recovery and manual
 moves on the same target bindings, so the Fallback clears the key before it
 moves.
@@ -327,22 +326,25 @@ them.
 uses the UR10e light scene's `continuous_relative_to_attached` source for
 `/mac_n_cheese_centered`. Run it in Isaac, then cause the attached cheese
 box's measured pose to leave the configured translation or rotation bound
-while `pick_retreat` is running. The intended result is that the signal
-trips, the Fallback moves to the safe pose, and the item is skipped; this
-recovery is not yet verified on this build. Writing a key manually is not
+during any move that carries it.
+The move stops, the Fallback moves to the safe pose, and the item is skipped;
+this recovery is not yet verified on this build. Writing a key manually is not
 measured-loss evidence.
 
-In that node-level pattern, `pick_retreat` is a **Move until signal** that
-reads the gripper's `carried_object_lost` resource role and uses
-`on_signal: failure`. That field chooses the node result; it does not name a
-recovery subtree. The node fails as an ordinary failure (no operator hold, no
-alarm), so the Fallback runs. The **Fallback** has the carry Sequence first
-and a second sequence guarded by **Check input** for that same signal to be
-`true`; it moves to the safe pose and skips the item. The system signal
-remains true until the next attach by that gripper, a Program detach, or cell
-Reset. Detaching because of the loss does not clear it. Do not combine the
-node-level rule and a global `stop` rule on that same signal: the global rule
-can pre-empt the node's `on_signal` result.
+The **Attach object** node sets `on_grasp_lost: {stop_motion: true,
+raise_alarm: false, detach: true}`. One setting covers every move that carries
+the part: the running move's node fails with `carried_object_lost` as an
+ordinary failure (no operator hold, no alarm), so the Fallback runs. The
+**Fallback** has the carry Sequence first and a second sequence guarded by
+**Check input** for the gripper's `carried_object_lost` signal to be `true`; it
+moves to the safe pose and skips the item. The system signal remains true until
+the next attach by that gripper, a Program detach, or cell Reset. Detaching
+because of the loss does not clear it.
+
+To make a single move react instead, author it as a **Move until signal** that
+reads that signal with `on_signal: failure`, and set `stop_motion: false` on the
+attachment. Do not combine it with a global `stop` rule on the same signal: the
+global rule can pre-empt the node's `on_signal` result.
 
 If an object rotates in the fingers but remains in contact, a continuing move
 may instead be stopped by the runtime collision monitor. While no Run is active,

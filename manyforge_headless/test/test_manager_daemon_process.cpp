@@ -5708,7 +5708,8 @@ TEST(ManagerDaemonProcess,
   const auto capability = execution_command(capability_request);
   // The reply's own members and the execution reply's schema version.
   ASSERT_EQ(capability.as_object().size(), 6U);
-  EXPECT_EQ(RequiredMember(capability, "schema_version"), CanonicalValue(2.0));
+  EXPECT_EQ(RequiredMember(capability, "schema_version"),
+            CanonicalValue(static_cast<double>(link::catalog::kExecutionReplySchemaVersion)));
   ASSERT_EQ(RequiredMember(capability, "ok"), CanonicalValue(true));
   EXPECT_EQ(RequiredText(capability, "api_version"), "manyforge.execution_command_response.v8");
   EXPECT_EQ(RequiredText(capability, "command"), "reset_robot_position_capability");

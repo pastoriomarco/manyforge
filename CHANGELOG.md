@@ -35,6 +35,11 @@ formats; such changes are listed explicitly.
 - The same close, Resume or replan sent again while the first is still running
   is answered `operation_recovery_busy` at once, with the first one's result
   once it has ended.
+- Example Scenarios: in `sim_ur10e_grasp_lost_recovery` every move that carries
+  the part stops when the part is lost, not only the lift; the rule of
+  `mock_lite6_part_lost_recovery` ends when the part is placed;
+  `mock_lite6_signal_moves` shows a move that blends into a signal move;
+  `mock_lite6_io_nodes` resets its PLC start output at the end.
 
 ## 0.5.0 – 2026-12-24
 

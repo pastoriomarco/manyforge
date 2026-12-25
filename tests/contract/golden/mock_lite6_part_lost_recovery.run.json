@@ -64,10 +64,6 @@
       "error_code": null,
       "outcome": "succeeded"
     },
-    "part_already_detached": {
-      "error_code": "program_node_failed",
-      "outcome": "failed"
-    },
     "pick_retreat": {
       "error_code": null,
       "outcome": "succeeded"
@@ -100,7 +96,6 @@
     "close_gripper": "success",
     "detach_graspable": "idle",
     "detach_graspable_after_loss": "success",
-    "detach_unless_placed": "success",
     "drop_retreat": "idle",
     "lite6_grasp_lost_cycle": "success",
     "loss_key_is_true": "success",
@@ -113,7 +108,6 @@
     "open_gripper_release": "idle",
     "open_gripper_start": "success",
     "parallel": "failure",
-    "part_already_detached": "failure",
     "pick_retreat": "success",
     "recover_and_skip_lost_item": "success",
     "reset_loss_key": "success",

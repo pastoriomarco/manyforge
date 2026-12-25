@@ -442,8 +442,10 @@ def observe_run(stack: ProcessStack, program_run_id: int) -> dict[str, Any]:
         # `program_run_text_sizes` is an optional measurement written for runs
         # in which a Program key held text, in a separate record queue from the
         # finished event: it is not part of the run's outcome kinds, and no
-        # test waits for it.
-        "history_record_kinds": sorted({row["event_type"] for row in events} - {"program_run_text_sizes"}),
+        # test waits for it. A blend is best effort: whether the next move was
+        # ready in time is timing, not outcome.
+        "history_record_kinds": sorted({row["event_type"] for row in events}
+                                       - {"program_run_text_sizes", "blend_not_possible"}),
     }
 
 

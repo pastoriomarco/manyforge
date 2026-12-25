@@ -168,6 +168,51 @@
         },
         {
           "children": [],
+          "instance_id": "approach_search",
+          "node_id": "motion.move_to_pose",
+          "parameters": {
+            "base_frame": {
+              "component_id": "lite6_robot",
+              "frame_id": "base"
+            },
+            "blend_zone_m": 0.03,
+            "goal": {
+              "frame_ref": {
+                "frame": {
+                  "component_id": "lite6_robot",
+                  "frame_id": "base"
+                },
+                "kind": "target_frame"
+              },
+              "orientation": {
+                "rpy_deg": [
+                  180.0,
+                  0.0,
+                  0.0
+                ]
+              },
+              "position_m": [
+                0.2,
+                0.0,
+                0.2
+              ]
+            },
+            "target": {
+              "command_target_id": "arm",
+              "component_id": "lite6_robot"
+            },
+            "tcp_endpoint": {
+              "kind": "default_of_target",
+              "target": {
+                "command_target_id": "gripper",
+                "component_id": "lite_gripper"
+              }
+            },
+            "velocity_scale": 0.4
+          }
+        },
+        {
+          "children": [],
           "instance_id": "search_no_trip",
           "node_id": "motion.move_until_signal",
           "parameters": {

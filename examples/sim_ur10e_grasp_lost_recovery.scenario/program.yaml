@@ -219,7 +219,7 @@
                   "detach": true,
                   "raise_alarm": false,
                   "set_key": null,
-                  "stop_motion": false
+                  "stop_motion": true
                 },
                 "scene_resource_id": "isaac_cheese_box",
                 "target": {
@@ -246,7 +246,7 @@
                 {
                   "children": [],
                   "instance_id": "pick_retreat",
-                  "node_id": "motion.move_until_signal",
+                  "node_id": "motion.move_to_pose",
                   "parameters": {
                     "base_frame": {
                       "component_id": "isaac_ur10e_light_robot",
@@ -281,13 +281,6 @@
                     ],
                     "execution_timeout_s": 30.0,
                     "goal": {
-                      "frame_ref": {
-                        "frame": {
-                          "component_id": "robotiq_2f_140",
-                          "frame_id": "tcp"
-                        },
-                        "kind": "target_frame"
-                      },
                       "orientation": {
                         "rpy_deg": [
                           0.0,
@@ -301,24 +294,18 @@
                         -0.2
                       ]
                     },
-                    "interrupt_condition": {
-                      "compare": {
-                        "op": "==",
-                        "operand": {
-                          "signal": {
-                            "component_id": "robotiq_2f_140",
-                            "signal_name": "carried_object_lost.gripper"
-                          }
-                        },
-                        "value": true
-                      }
-                    },
-                    "on_signal": "failure",
                     "planning_timeout_s": 10.0,
-                    "stop_mode": "soft_on_path",
                     "target": {
                       "command_target_id": "arm",
                       "component_id": "isaac_ur10e_light_robot"
+                    },
+                    "target_mode": "relative",
+                    "target_reference": {
+                      "frame": {
+                        "component_id": "robotiq_2f_140",
+                        "frame_id": "tcp"
+                      },
+                      "type": "component_frame"
                     },
                     "tcp_endpoint": {
                       "kind": "current"

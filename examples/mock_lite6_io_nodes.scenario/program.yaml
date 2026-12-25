@@ -187,6 +187,18 @@
             },
             "value": false
           }
+        },
+        {
+          "children": [],
+          "instance_id": "plc_start_off",
+          "node_id": "io.set_output",
+          "parameters": {
+            "signal": {
+              "component_id": "plc_io",
+              "signal_name": "plc_start"
+            },
+            "value": false
+          }
         }
       ],
       "instance_id": "trial_d",

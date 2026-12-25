@@ -25,6 +25,10 @@
     "runtime_scale_status_observed"
   ],
   "last_attempts": {
+    "approach_search": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
     "edge_sensor_inactive": {
       "error_code": null,
       "outcome": "succeeded"
@@ -63,6 +67,7 @@
     }
   },
   "node_statuses": {
+    "approach_search": "success",
     "edge_sensor_inactive": "success",
     "end_rest": "success",
     "no_trip_outcome": "success",
