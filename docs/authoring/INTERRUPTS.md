@@ -327,9 +327,8 @@ uses the UR10e light scene's `continuous_relative_to_attached` source for
 `/mac_n_cheese_centered`. Run it in Isaac, then cause the attached cheese
 box's measured pose to leave the configured translation or rotation bound
 during any move that carries it.
-The move stops, the Fallback moves to the safe pose, and the item is skipped;
-this recovery is not yet verified on this build. Writing a key manually is not
-measured-loss evidence.
+The move stops, the Fallback moves to the safe pose, and the item is skipped.
+Writing a key manually is not measured-loss evidence.
 
 The **Attach object** node sets `on_grasp_lost: {stop_motion: true,
 raise_alarm: false, detach: true}`. One setting covers every move that carries
