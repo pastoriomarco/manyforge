@@ -35997,6 +35997,61 @@ TEST(ResourceAddressedExecutionKernelTest, RuleHoldAndOperatorStopResumeWaitsFor
   EXPECT_GT(resumed.value().hold_revision, cleared.value().hold_revision);
 }
 
+// An installed cell's registrations carry the cell's own binding id, never the
+// authored Program's: the rule meets the Program through its robots alone.
+TEST(ResourceAddressedExecutionKernelTest, RuleHoldRefusesResumeOfAnAuthoredProgram) {
+  for (const bool group : {false, true}) {
+    for (const bool own_robot : {true, false}) {
+      SCOPED_TRACE(std::string(group ? "group" : "all motion") +
+                   (own_robot ? ", the rule's robot" : ", another robot"));
+      GlobalMotionRuleFixture fixture(group);
+      auto& kernel = *fixture.kernel;
+      ASSERT_TRUE(claim_program_execution(kernel).ok());
+      auto capture = program_execution_capture();
+      auto binding = std::make_shared<ProgramBindingDTO>(*capture.binding);
+      binding->program_binding_id = ProgramBindingId(test_digest('7'));
+      ASSERT_NE(binding->program_binding_id, fixture.binding.value().program_binding_id);
+      if (!own_robot) {
+        const ProgramTargetReferenceDTO other{
+            fixture.other_binding.value().controllable_component_id,
+            fixture.other_binding.value().command_target_id};
+        binding->target_bindings.front().target = other;
+        auto table = std::make_shared<ProgramExecutionTableDTO>(*capture.table);
+        table->nodes.front().target_effects.front().target = other;
+        capture.table = std::move(table);
+      }
+      capture.program_binding_id = binding->program_binding_id;
+      capture.binding = std::move(binding);
+      ASSERT_TRUE(kernel.register_program_run_capture(std::move(capture)).ok());
+      ASSERT_TRUE(fixture.Publish(true).ok());
+      ASSERT_TRUE(kernel.ProcessIoRuleEvidence().ok());
+      ASSERT_TRUE(wait_global_rule_state(fixture, IoGlobalRuleState::kTripped));
+      const auto held = kernel.get_program_execution_scope(ProgramRunNumber(1U));
+      ASSERT_TRUE(held.ok()) << ErrorJson(held.error());
+      const auto early = kernel.release_program_selection(
+          program_selection_request("authored.resume.early", "all"), held.value().hold_revision);
+      if (group && !own_robot) {
+        EXPECT_TRUE(early.ok()) << ErrorJson(early.error());
+        continue;
+      }
+      ASSERT_FALSE(early.ok());
+      EXPECT_EQ(early.error().code, "rule_holds");
+      EXPECT_EQ(RuleIdOf(early.error()), "global.guard");
+      const auto still = kernel.get_program_execution_scope(ProgramRunNumber(1U));
+      ASSERT_TRUE(still.ok());
+      EXPECT_EQ(still.value().hold_revision, held.value().hold_revision);
+      EXPECT_EQ(still.value().held_nodes.size(), held.value().held_nodes.size());
+
+      ASSERT_TRUE(fixture.Publish(false).ok());
+      ASSERT_TRUE(kernel.ProcessIoRuleEvidence().ok());
+      ASSERT_TRUE(wait_global_rule_state(fixture, IoGlobalRuleState::kClear));
+      const auto resumed = kernel.release_program_selection(
+          program_selection_request("authored.resume", "all"), held.value().hold_revision);
+      EXPECT_TRUE(resumed.ok()) << ErrorJson(resumed.error());
+    }
+  }
+}
+
 // §8 case 23 (C3): a group Stop does not cover a manual handover move on
 // that group's robot; the move keeps moving.
 TEST(ResourceAddressedExecutionKernelTest, GroupStopLeavesHandoverMoving) {

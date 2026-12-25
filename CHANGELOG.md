@@ -21,6 +21,8 @@ formats; such changes are listed explicitly.
   Reset.
 - A Resume or a retry of a stopped move is accepted only for the recovery state
   the Kernel has published and that still holds.
+- Resume is refused with `rule_holds` while a global rule still holds the
+  Program. It was accepted, and the next move then failed and waited for Retry.
 - Previewing a gripper command no longer changes anything in the gripper's
   recovery.
 - Shutting down at the very moment a Stop or a Reset step starts no longer

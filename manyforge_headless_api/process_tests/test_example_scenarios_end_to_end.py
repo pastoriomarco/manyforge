@@ -146,6 +146,10 @@ def test_light_curtain_holds_the_run_until_it_clears_and_the_operator_resumes() 
                 _set_curtain(client, True)
                 runs._until(rule_holds, bool, runs.STEP_BOUND_S, f"the curtain holding during {node}")
                 assert runs.wait_held_or_ended(client, run_id) == "held"
+                refused, _ = runs._runner_command_end(client, runs.submit_resume_all(client, run_id))
+                assert refused["end"]["outcome"] != "succeeded", refused
+                assert refused["end"]["error"]["code"] == "rule_holds", refused
+                assert refused["end"]["error"]["details"]["rule_id"] == "light_curtain", refused
                 _set_curtain(client, False)
                 runs._until(rule_holds, lambda holds: not holds, runs.STEP_BOUND_S, "the curtain clear")
                 assert runs.wait_held_or_ended(client, run_id) == "held"

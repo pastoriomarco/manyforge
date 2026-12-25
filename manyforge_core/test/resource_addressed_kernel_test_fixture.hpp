@@ -3856,6 +3856,7 @@ void retarget(OperationParticipantIntentDTO& participant, const ControllableComp
       {physical.controllable_component_id, physical.command_target_id}, {}, {}, {},
       {{ResourceRoleId("arm_joints"), {physical.resources.front().resource_id},
         {physical.resources.front().compiled_resource_name}}}, {}};
+  target.robot_tcps.emplace();  // A trajectory target, as the compiler marks it.
   binding->target_bindings.push_back(std::move(target));
   auto table = std::make_shared<ProgramExecutionTableDTO>();
   table->nodes = {{ProgramNodeInstanceId("move"),

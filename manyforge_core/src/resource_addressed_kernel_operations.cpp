@@ -3788,12 +3788,8 @@ Result<ProgramExecutionScopeStateDTO> ResourceAddressedExecutionKernel::release_
     return Result<ProgramExecutionScopeStateDTO>::Err(std::move(*refusal));
   // Resume waits while a rule holds the Program's scope (`rule_holds`
   // with its `rule_id`), here as in readiness.
-  if (program_cycle_claim_run_ && program_cycle_claim_run_->capture)
-    for (const auto& registration : registrations_)
-      if (registration.binding.value().program_binding_id ==
-          program_cycle_claim_run_->capture->program_binding_id)
-        if (auto hold = global_io_rule_command_refusal_locked(registration.binding.value()))
-          return Result<ProgramExecutionScopeStateDTO>::Err(std::move(*hold));
+  if (auto hold = global_io_rule_program_refusal_locked())
+    return Result<ProgramExecutionScopeStateDTO>::Err(std::move(*hold));
   auto selection = resolve_program_selection_locked(request, true);
   if (!selection.ok()) return Result<ProgramExecutionScopeStateDTO>::Err(selection.error());
   auto& run = *program_cycle_claim_run_;

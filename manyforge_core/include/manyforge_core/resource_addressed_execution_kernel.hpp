@@ -1529,6 +1529,9 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       const IoActivationRulePolicyBindingDTO& rule, const RuntimeParticipantBindingDTO& binding) const;
   [[nodiscard]] std::optional<ErrorDTO> global_io_rule_command_refusal_locked(
       const RuntimeParticipantBindingDTO& binding, const ActiveOperation* operation = nullptr) const;
+  /// The first rule holding now whose scope meets the current Program:
+  /// `everything` always, a motion scope through the robots it targets.
+  [[nodiscard]] std::optional<ErrorDTO> global_io_rule_program_refusal_locked() const;
   [[nodiscard]] bool program_blackboard_source_matches_operation_locked(
       const ActiveOperation& operation) const;
   [[nodiscard]] Result<void> arm_pending_global_io_rules_locked();
