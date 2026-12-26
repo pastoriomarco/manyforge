@@ -369,6 +369,8 @@ table OperationEvent {
   /// the same tables History's runtime events carry (operation_journal.fbs,
   /// generated; OD-470 (bh) 117). The host's encoder (S5) writes the typed
   /// row; payload_digest stays computed by the journal over today's bytes.
+  /// This is the record itself, not a message about it: the lists of its
+  /// errors' details stay whole (schema_json ErrorLists::kWhole; no lean_cut).
   payload:HistJournalPayload (required, json_tag: "", json_discriminator: "record_kind");
   payload_digest:string (required);
   record_kind:string (required);

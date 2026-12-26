@@ -2136,7 +2136,8 @@ flatbuffers::Offset<link::OperationTable> WriteOperationTable(Fbb &fbb, const co
 flatbuffers::Offset<link::OperationEvent> WriteOperationEvent(Fbb &fbb, const core::OperationJournalEventDTO &event) {
   static const int table = sj::TableIndex("OperationEvent");
   // The row as stored: its payload is the journal's canonical JSON
-  // (identity-digested by payload_digest), read here at the disk edge.
+  // (identity-digested by payload_digest), read here at the disk edge. It is
+  // the record itself, not a message about it: its errors keep whole lists.
   auto payload = content_identity::parse_canonical_json(event.payload_json);
   if (content_identity::canonical_json(payload) != event.payload_json)
     throw core::ProblemError("operation_event.payload_json", core::ProblemKind::not_canonical);
@@ -2155,7 +2156,8 @@ flatbuffers::Offset<link::OperationEvent> WriteOperationEvent(Fbb &fbb, const co
        event.request_key ? CanonicalValue(core::RequestKeyText(*event.request_key)) : CanonicalValue(nullptr)},
       {"sequence", CanonicalValue(static_cast<double>(event.sequence))},
   };
-  return flatbuffers::Offset<link::OperationEvent>(sj::FromCanonicalValue(fbb, table, CanonicalValue(std::move(row))).o);
+  return flatbuffers::Offset<link::OperationEvent>(
+      sj::FromCanonicalValue(fbb, table, CanonicalValue(std::move(row)), {}, sj::ErrorLists::kWhole).o);
 }
 
 flatbuffers::Offset<link::OperationEventPage> WriteOperationEventPage(Fbb &fbb,

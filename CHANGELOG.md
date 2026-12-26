@@ -36,6 +36,11 @@ formats; such changes are listed explicitly.
   Program engine exits before the execution host.
 - Reset and the start of a run no longer fail with `scene_not_published` when a
   live pose of an object arrives just after its initial pose was restored.
+- A motion whose first path failed its collision check, or an operation that
+  ended with an error holding a list, could stop History and the alarms with
+  `headless_operation_event_invalid`. Programs then failed or were refused with
+  `operator_alarm_state_unavailable` until the Workbench was restarted. These
+  records now reach History complete.
 - Scenarios with the Lite gripper in Isaac Sim load again. Since 0.5.0 the Load
   was refused with `scenario_composition_refused` (`signal_recorder.rate`),
   also for `sim_lite6_pick_and_place`. A tool that uses the

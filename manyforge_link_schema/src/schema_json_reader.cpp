@@ -46,16 +46,18 @@ struct Where {
   std::size_t index{0};
   std::string_view table;
   std::string_view member;
+  /// The caller's choice for the `lean_cut` lists, the same in every frame.
+  ErrorLists error_lists{ErrorLists::kLean};
 
   [[nodiscard]] Where InTable(const std::string_view table_name) const {
-    return {this, Frame::kTable, table_name, 0U, table_name, {}};
+    return {this, Frame::kTable, table_name, 0U, table_name, {}, error_lists};
   }
   [[nodiscard]] Where OfMember(const std::string_view member_name) const {
-    return {this, Frame::kMember, member_name, 0U, table, member_name};
+    return {this, Frame::kMember, member_name, 0U, table, member_name, error_lists};
   }
-  [[nodiscard]] Where AtIndex(const std::size_t i) const { return {this, Frame::kIndex, {}, i, table, member}; }
-  [[nodiscard]] Where AtEntry() const { return {this, Frame::kEntry, {}, 0U, table, member}; }
-  [[nodiscard]] Where InArm(const std::string_view arm) const { return {this, Frame::kArm, arm, 0U, table, member}; }
+  [[nodiscard]] Where AtIndex(const std::size_t i) const { return {this, Frame::kIndex, {}, i, table, member, error_lists}; }
+  [[nodiscard]] Where AtEntry() const { return {this, Frame::kEntry, {}, 0U, table, member, error_lists}; }
+  [[nodiscard]] Where InArm(const std::string_view arm) const { return {this, Frame::kArm, arm, 0U, table, member, error_lists}; }
 
   /// `.Table.member[3]{}<Arm>`, from the root: one exact path, built on a refusal only.
   [[nodiscard]] std::string Path() const {
@@ -89,6 +91,13 @@ static_assert(std::is_trivially_destructible_v<Where>, "a Where holds no string:
 /// A vector or string over its schema capacity (nothing of it is written).
 void RequireCapacity(const std::size_t size, const std::uint32_t capacity, const Where &where) {
   if (capacity != kNoCapacity && size > capacity) Fail(ProblemKind::too_large, where);
+}
+
+/// The same for the entries of vector `f`. A `lean_cut` list read whole has no
+/// bound of its own: its capacity is the lean form's.
+void RequireListCapacity(const std::size_t size, const FieldDesc &f, const Where &where) {
+  if ((f.flags & kLeanCut) != 0U && where.error_lists == ErrorLists::kWhole) return;
+  RequireCapacity(size, f.capacity, where);
 }
 
 /// The trials (union values, inline arrangements) of one value: a trial
@@ -257,7 +266,7 @@ fb::uoffset_t BuildStructVector(fb::FlatBufferBuilder &b, const FieldDesc &f, co
   if (!json.is_array()) Fail(ProblemKind::wrong_type, where);
   const auto &s = T(f.ref);
   const auto &items = json.as_array();
-  RequireCapacity(items.size(), f.capacity, where);
+  RequireListCapacity(items.size(), f, where);
   std::vector<std::uint8_t> bytes(items.size() * s.struct_bytes, 0U);
   std::size_t align = 1U;
   for (std::size_t i = 0; i < items.size(); ++i) {
@@ -516,7 +525,7 @@ void BuildVector(fb::FlatBufferBuilder &b, const FieldDesc &f, const CanonicalVa
     if (!json.is_array()) Fail(ProblemKind::wrong_type, where);
     items = json.as_array();
   }
-  RequireCapacity(items.size(), f.capacity, where);
+  RequireListCapacity(items.size(), f, where);
   FieldDesc element = f;
   element.flags = static_cast<std::uint8_t>(f.flags & ~kVector);
   // An element's own bound: a [string]'s string_capacity, else none.
@@ -677,7 +686,8 @@ Object LeanCutIn(const TableDesc &t, Object members) {
 fb::Offset<void> BuildTable(fb::FlatBufferBuilder &b, int table, const Object &given,
                             const Hints &hints, const Where &parent) {
   const auto &t = T(table);
-  Object members = LeanCutIn(t, SpreadIn(t, given));
+  Object members = SpreadIn(t, given);
+  if (parent.error_lists == ErrorLists::kLean) members = LeanCutIn(t, std::move(members));
   if (std::string_view(t.name) == "Value") {
     if (members.size() != 1U || !members.front().first.empty()) Fail(ProblemKind::mismatch, parent);
     return BuildAny(b, table, members.front().second);
@@ -812,10 +822,13 @@ fb::Offset<void> BuildTable(fb::FlatBufferBuilder &b, int table, const Object &g
 }  // namespace
 
 fb::Offset<void> FromCanonicalValue(fb::FlatBufferBuilder &builder, const int table_index,
-                                    const CanonicalValue &json, const Hints &hints) {
+                                    const CanonicalValue &json, const Hints &hints,
+                                    const ErrorLists error_lists) {
   if (std::string_view(T(table_index).name) == "Value") return BuildAny(builder, table_index, json);
   if (!json.is_object()) Fail(ProblemKind::wrong_type, Where{}.InTable(T(table_index).name));
-  return BuildTable(builder, table_index, json.as_object(), hints, Where{});
+  Where root;
+  root.error_lists = error_lists;
+  return BuildTable(builder, table_index, json.as_object(), hints, root);
 }
 
 }  // namespace manyforge::link::schema_json
