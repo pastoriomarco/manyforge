@@ -59,10 +59,10 @@ if(NOT TARGET manyforge_link_schema)
     unset(BUILD_TESTING)
   endif()
 endif()
-if(NOT TARGET manyforge::link_schema_object_api OR
+if(NOT TARGET manyforge::link_schema OR
    NOT TARGET manyforge::link_schema_canonical)
   message(FATAL_ERROR
-    "manyforge_core requires the link schema's object API and canonical writer")
+    "manyforge_core requires the link schema and its canonical writer")
 endif()
 
 # Core library
@@ -183,7 +183,7 @@ target_include_directories(manyforge_core PUBLIC
   $<INSTALL_INTERFACE:include>
 )
 target_link_libraries(manyforge_core
-  PUBLIC manyforge::link_schema_object_api manyforge::content_identity
+  PUBLIC manyforge::link_schema manyforge::content_identity
   PRIVATE manyforge::link_schema_canonical)
 
 # The static library is linked into both standalone test executables AND

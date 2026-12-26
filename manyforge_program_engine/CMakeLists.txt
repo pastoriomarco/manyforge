@@ -142,8 +142,7 @@ target_include_directories(manyforge_program_engine_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(manyforge_program_engine_core PUBLIC
-  # First: core's headers need the object-API readers ahead of the plain ones.
-  manyforge::link_schema_object_api
+  manyforge::link_schema
   manyforge::engine_link
   manyforge::content_identity
   manyforge::deployment_verification_core

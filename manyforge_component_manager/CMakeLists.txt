@@ -277,12 +277,10 @@ target_link_libraries(manyforge_component_manager PRIVATE
 )
 target_link_libraries(manyforge_component_manager PUBLIC
   manyforge::deployment_verification_core
-  # Its public headers carry the one typed error (core::ErrorDTO, the
-  # generated object API, OD-516 (3.2)).
+  # Its public headers carry the one typed error (core::ErrorDTO, OD-516 (3.2)).
   manyforge_core
-  # Its internal headers include the generated readers (host channels); the
-  # object-API readers' folder comes first.
-  manyforge::link_schema_object_api)
+  # Its internal headers include the generated readers (host channels).
+  manyforge::link_schema)
 get_target_property(
   MANYFORGE_COMPONENT_MANAGER_DIRECT_LINKS
   manyforge_component_manager

@@ -57,10 +57,6 @@ target_link_libraries(manyforge_perception_mock_node PUBLIC
   tf2_ros::tf2_ros
   ${std_msgs_TARGETS}
   ${manyforge_perception_interfaces_TARGETS})
-# The generated object-API error type is public through SceneReader. Keep its
-# headers ahead of the plain readers the gateway brings, including for consumers.
-target_include_directories(manyforge_perception_mock_node BEFORE PUBLIC
-  $<TARGET_PROPERTY:manyforge_link_schema_object_api,INTERFACE_INCLUDE_DIRECTORIES>)
 target_compile_options(manyforge_perception_mock_node PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(manyforge_perception_mock_node PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

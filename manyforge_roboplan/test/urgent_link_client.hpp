@@ -25,6 +25,13 @@
 
 namespace manyforge::roboplan_backend::host_detail {
 
+/// The ids an urgent frame carries for an engine-run motion.
+struct UrgentEngineIds final {
+  std::uint64_t l1_request_id{};
+  std::uint64_t l1_session_epoch{};
+  std::uint64_t program_run_id{};
+};
+
 /// One frame the host sent, verified.
 struct UrgentHostFrame final {
   std::vector<std::uint8_t> bytes;
@@ -56,7 +63,7 @@ public:
   /// `engine` set: the request carries that engine correlation.
   [[nodiscard]] static std::vector<std::uint8_t> RequestFrame(
       const std::uint64_t seq, const std::string_view json,
-      const std::optional<link::UrgentEngineCorrelationT> &engine = std::nullopt) {
+      const std::optional<UrgentEngineIds> &engine = std::nullopt) {
     const auto command = CommandFrameText(json);
     flatbuffers::FlatBufferBuilder fbb;
     fbb.ForceVectorAlignment(command.size(), sizeof(std::uint8_t), 8U);
@@ -79,7 +86,7 @@ public:
 
   /// Sends `json` as an engine-correlated request.
   void SendEngine(const std::uint64_t seq, const std::string_view json,
-                  const link::UrgentEngineCorrelationT &engine) const {
+                  const UrgentEngineIds &engine) const {
     SendRaw(RequestFrame(seq, json, engine));
   }
 

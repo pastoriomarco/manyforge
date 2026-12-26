@@ -1933,10 +1933,7 @@ bool EngineElements::FinishBlend(const std::uint64_t id) {
           if (const auto *missed = confirm ? confirm->MissedNode() : nullptr) node = missed->node_instance_id;
         }
         if (facts_.blend_status) {
-          link::P2BlendReasonT reason;
-          reason.code = code;
-          reason.node_instance_id = node;
-          facts_.blend_status(id, link::P2BlendStatus::will_stop_exactly, std::move(reason));
+          facts_.blend_status(id, link::P2BlendStatus::will_stop_exactly, engine_facts::BlendReason{code, node});
         }
         if (facts_.blend_not_possible)
           facts_.blend_not_possible(id, code, node, refusal);

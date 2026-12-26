@@ -85,14 +85,17 @@ protected:
   }
   /// The host's reply to `seq`: a typed refusal (`carrier_stop_unavailable`).
   void SendRefusal(const std::uint64_t seq) {
-    link::ExecutionReplyT reply;
-    reply.schema_version = cat::kExecutionReplySchemaVersion;
-    reply.ok = false;
-    reply.refusal = std::make_unique<link::ExecutionRefusalT>();
-    reply.refusal->error = std::make_unique<link::LinkErrorT>(
-        core::MakeError(core::error_codes::kCarrierStopUnavailable));
     flatbuffers::FlatBufferBuilder inner;
-    inner.Finish(link::ExecutionReply::Pack(inner, &reply), link::ExecutionReplyIdentifier());
+    const auto refused = core::MakeError(core::error_codes::kCarrierStopUnavailable);
+    const auto error = link::LinkError::Pack(inner, &refused);
+    link::ExecutionRefusalBuilder refusal(inner);
+    refusal.add_error(error);
+    const auto refusal_table = refusal.Finish();
+    link::ExecutionReplyBuilder reply(inner);
+    reply.add_schema_version(cat::kExecutionReplySchemaVersion);
+    reply.add_ok(false);
+    reply.add_refusal(refusal_table);
+    inner.Finish(reply.Finish(), link::ExecutionReplyIdentifier());
     flatbuffers::FlatBufferBuilder fbb;
     const auto bytes = fbb.CreateVector(inner.GetBufferPointer(), inner.GetSize());
     const auto answer = link::CreateUrgentReply(fbb, seq, bytes);

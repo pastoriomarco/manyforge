@@ -1012,7 +1012,7 @@ TEST_F(RingTest, BlendMissPrecedesTheArmNotStartedResultWithTheWriterHeld) {
   ASSERT_NE(NextFact(), nullptr);
   wire_.HoldWriter();
   publisher_.BlendStatus(17U, link::P2BlendStatus::ready, std::nullopt);
-  link::P2BlendReasonT reason;
+  BlendReason reason;
   reason.code = link::P2BlendReasonCode::speed_changed_before_commit;
   publisher_.BlendStatus(17U, link::P2BlendStatus::will_stop_exactly, reason);
   publisher_.BlendNotPossible(17U, reason.code, "next",

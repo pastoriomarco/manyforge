@@ -125,8 +125,9 @@ private:
   std::condition_variable reads_done_;
   ExecutionCommandSurface *surface_{};
   std::size_t reads_{};
-  /// The state after the hand-off (its last read), packed on each read.
-  std::optional<link::ExecutionEventStateT> frozen_;
+  /// The state after the hand-off (its last read), a finished message; empty:
+  /// none.
+  flatbuffers::DetachedBuffer frozen_;
 };
 
 struct ManagedExecutionSurfaceControl final {

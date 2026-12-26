@@ -476,7 +476,7 @@ ExecutionCommandSurface::ExecutionCommandSurface(
                 [this](const std::uint64_t id, const link::PreparationDiscardReason reason) {
                   engine_facts_.PreparationDiscarded(id, reason);
                 },
-                [this](std::uint64_t id, link::P2BlendStatus status, std::optional<link::P2BlendReasonT> reason) {
+                [this](std::uint64_t id, link::P2BlendStatus status, std::optional<engine_facts::BlendReason> reason) {
                   engine_facts_.BlendStatus(id, status, std::move(reason));
                 },
                 [this](std::uint64_t id, link::P2BlendReasonCode reason, std::string node,
@@ -4379,7 +4379,7 @@ void HostEventSessions::Start(const std::filesystem::path &run_root,
 void HostEventSessions::Attach(ExecutionCommandSurface &surface) {
   std::lock_guard lock(mutex_);
   surface_ = &surface;
-  frozen_.reset();
+  frozen_ = {};
 }
 
 void HostEventSessions::HandOff() noexcept {
@@ -4390,12 +4390,11 @@ void HostEventSessions::HandOff() noexcept {
   try {
     flatbuffers::FlatBufferBuilder fbb(64U * 1024U);
     fbb.Finish(surface_->WriteEventStreamState(fbb));
-    frozen_.emplace();
-    flatbuffers::GetRoot<link::ExecutionEventState>(fbb.GetBufferPointer())->UnPackTo(&*frozen_);
+    frozen_ = fbb.Release();
   } catch (...) {
     // The state cannot be read any more: a writer's next state read throws,
     // which ends its subscription with its typed error (as any read failure).
-    frozen_.reset();
+    frozen_ = {};
   }
   surface_ = nullptr;
 }
@@ -4406,8 +4405,14 @@ HostEventSessions::WriteState(flatbuffers::FlatBufferBuilder &fbb) {
   {
     std::lock_guard lock(mutex_);
     if (surface_ == nullptr) {
-      Require(frozen_.has_value(), "event sessions have no state after the hand-off");
-      return link::ExecutionEventState::Pack(fbb, &*frozen_);
+      Require(frozen_.size() != 0U, "event sessions have no state after the hand-off");
+      // The finished message as one block: its offsets are relative, and its
+      // alignment holds from an aligned end.
+      fbb.Align(sizeof(std::uint64_t));
+      const auto end = fbb.GetSize();
+      fbb.PushBytes(frozen_.data(), frozen_.size());
+      const auto root = flatbuffers::ReadScalar<flatbuffers::uoffset_t>(frozen_.data());
+      return {static_cast<flatbuffers::uoffset_t>(end + frozen_.size() - root)};
     }
     surface = surface_;
     ++reads_;

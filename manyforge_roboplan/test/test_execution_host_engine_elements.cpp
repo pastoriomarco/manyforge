@@ -1492,7 +1492,7 @@ struct Facts {
       discarded_preparations.emplace_back(request, reason);
     };
     hooks.blend_status = [this](std::uint64_t request, link::P2BlendStatus status,
-                                std::optional<link::P2BlendReasonT> reason) {
+                                std::optional<engine_facts::BlendReason> reason) {
       if (status == link::P2BlendStatus::ready)
         log.Add("blend ready " + std::to_string(request));
       else if (reason)

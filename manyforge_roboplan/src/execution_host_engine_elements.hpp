@@ -506,7 +506,7 @@ struct FactHooks {
   std::function<void(std::uint64_t request_id, link::PreparationDiscardReason reason)>
       preparation_discarded;
   std::function<void(std::uint64_t request_id, link::P2BlendStatus status,
-                     std::optional<link::P2BlendReasonT> reason)> blend_status;
+                     std::optional<engine_facts::BlendReason> reason)> blend_status;
   /// F13; `error_reason` (OD-652): the original typed refusal behind `reason`.
   std::function<void(std::uint64_t request_id, link::P2BlendReasonCode reason,
                      std::string node_instance_id, std::optional<link::ErrorReason> error_reason)>

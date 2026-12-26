@@ -1832,8 +1832,6 @@ if(BUILD_TESTING)
         manyforge::scene_value_codec
         manyforge_deployment
         manyforge::persistence
-        # After the Core libraries: its schema include directory has no
-        # object API (error_code.hpp needs the object-API headers first).
         manyforge_roboplan_link_json_view
         SQLite::SQLite3
         Threads::Threads

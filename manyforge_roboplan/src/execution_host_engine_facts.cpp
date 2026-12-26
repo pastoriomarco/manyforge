@@ -231,7 +231,7 @@ void EngineFactPublisher::PreparationDiscarded(const std::uint64_t request_id,
 
 void EngineFactPublisher::BlendStatus(const std::uint64_t request_id,
                                       const link::P2BlendStatus status,
-                                      std::optional<link::P2BlendReasonT> reason) {
+                                      std::optional<BlendReason> reason) {
   Push(BlendStatusEntry{request_id, status, std::move(reason)});
 }
 

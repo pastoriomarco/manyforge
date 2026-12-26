@@ -390,7 +390,7 @@ TEST(ExecutionHostUrgentLinks, AnEngineCorrelatedPlainStopIsRefusedUnsupported) 
   const UrgentClient client(host.engine.get(), link::UrgentProducer::engine);
   const Value target(Value::Object{{"expected_operation_revision", Value(1.0)}, {"operation_id", Value(1.0)}});
   const auto command = OperatorStop("stop", {{"operations", Value(Value::Array{target})}}, "request.urgent.engine");
-  link::UrgentEngineCorrelationT engine;
+  UrgentEngineIds engine;
   engine.l1_request_id = 1U;
   engine.l1_session_epoch = core::kTestApplicationStartId.value;
   engine.program_run_id = 1U;
