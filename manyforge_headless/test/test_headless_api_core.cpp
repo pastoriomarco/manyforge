@@ -6641,7 +6641,11 @@ TEST(HeadlessApiCore, ARefusedOfflineOrEstopRaiseIsSubmittedAgain) {
   constexpr auto kOffline = "manyforge.runtime.component_offline";
   constexpr auto kEstop = "manyforge.runtime.component_estop";
   TemporaryDirectory directory;
-  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  // Room for every record of the filled list: a lost one raises the
+  // missing-records alarm, which takes a place this test frees.
+  auto config = Config(directory, "api.epoch.1");
+  config.historian_queue_capacity = kDefaultHistorianQueueCapacity;
+  HeadlessApiCore core(std::move(config), Clocks());
   const CanonicalValue stop(CanonicalValue::Object{{"code", CanonicalValue("estop")}});
   // E-stops of other components fill the alarm list; "last" no longer fits.
   const auto observe = [&](const char *lifecycle, const char *reason) {

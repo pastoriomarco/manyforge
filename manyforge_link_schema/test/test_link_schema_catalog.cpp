@@ -28,7 +28,8 @@ TEST(LinkSchemaCatalog, L1RowsAreTheHostsServedRows) {
   // The target catalog includes the two preparation and two arm requests.
   // OD-651: no follow or unfollow row (the arm carries each confirm item's
   // source and condition; the host reads them when it sends B).
-  EXPECT_EQ(rows.size(), 59U);
+  EXPECT_EQ(rows.size(), 60U);
+  EXPECT_EQ(rows.count({"target", "close_operation"}), 1U);
   EXPECT_EQ(rows.count({"target", "prepare"}), 1U);
   EXPECT_EQ(rows.count({"target", "discard_preparation"}), 1U);
   EXPECT_EQ(rows.count({"target", "arm"}), 1U);
