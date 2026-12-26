@@ -2399,6 +2399,24 @@ TEST(Ros2GripperCommandBackendTest, ActionFeedbackWritesTheSignalRecorderGripper
   server.result(0, true);
 }
 
+TEST(Ros2GripperCommandBackendTest, GripperWithoutAFeedbackRateIsNotRecorded) {
+  auto sink = std::make_shared<RecordingExecutionStateSink>();
+  core::FakeClock clock;
+  core::ManualScheduler scheduler;
+  std::shared_ptr<Ros2TransportResources> resources = test_transport_resources(sink, clock, "arm");
+  Ros2GripperCommandBackend backend(resources, sink, clock, scheduler, false);
+  auto recorder = std::make_shared<SignalRecorder>();
+  auto config = pneumatic_mock_config("/manyforge_unrecorded_" + unique_suffix());
+  config.signal_recorder = recorder;
+  config.feedback_rate_hz.reset();
+  ASSERT_NO_THROW(backend.configure_gripper_action("tool", config, 1'000'000'000));
+  recorder->Trigger(SignalTrigger::kOperatorMark, 1);
+  std::vector<SignalRecording> out;
+  recorder->Collect(1, true, out);
+  for (const auto &saved : out)
+    for (const auto &block : saved.blocks) EXPECT_NE(block.kind, SignalSectionKind::kGripper);
+}
+
 TEST(Ros2GripperCommandBackendTest,
      LifecycleDisableRetainsLateAcceptedGoalAfterWaiterCancellation) {
   auto sink = std::make_shared<RecordingExecutionStateSink>();

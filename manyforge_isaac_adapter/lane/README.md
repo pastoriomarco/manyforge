@@ -86,7 +86,7 @@ joint commands on ROS topics.
 | --- | --- |
 | Lite 6 | `vendor: xarm`, `vendor_model: lite6`, `controller: lite6_traj_controller`, `arrival_tolerance_rad: 0.05`, `runtime_scale: supported`, `goal_time_s: 1.0`, `hard_stop_completion_timeout_s: 1.5` |
 | UR10e | `controller: isaac_arm_controller`, `arrival_tolerance_rad: 0.1`, `runtime_scale: supported`, `goal_time_s: 1.0`, `hard_stop_completion_timeout_s: 0.5` |
-| Lite gripper | `gripper_transport: isaac_joint_state_effort`: effort on `/isaac_joint_commands_gripper`, dwell completion, no bridge |
+| Lite gripper | `gripper_transport: isaac_joint_state_effort`: effort on `/isaac_joint_commands_gripper`, dwell completion, `state_rate_hz: 150`, no bridge |
 | Robotiq 2F-140 | `gripper_transport: ros_gripper_command`, bridge `gripper_bridges/robotiq_2f_140.yaml` |
 | Isaac Sim | `adapter: simulation_interfaces` with the standard service names at the root, a 10 s response timeout and a 1 s state poll |
 
@@ -108,6 +108,11 @@ before v2.
      `state_topic`, `completion_policy`, the open/closed positions and efforts
      and `publish_nominal_position` (the command's completion deadline is the
      node's `completion_timeout_s`);
+   - a tool with the `isaac_joint_state_effort` transport may state
+     `state_rate_hz`, the nominal rate at which the scene publishes
+     `state_topic`. With it, signal recordings include the gripper; a faster
+     simulator only shortens the time they cover. Without it, the gripper
+     works the same but is not recorded;
    - a tool with the `ros_gripper_command` transport also needs
      `gripper_bridge`, a file in `gripper_bridges/`, and
      `gripper_stop_finish_tolerance` (a Stop that finds the fingers this close

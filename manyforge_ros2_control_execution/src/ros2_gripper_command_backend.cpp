@@ -926,9 +926,10 @@ void Ros2GripperCommandBackend::configure_gripper_action(
   }
   auto runtime = std::make_shared<GripperRuntime>();
   runtime->config = std::move(config);
-  if (runtime->config.signal_recorder && !runtime->config.transport_kind.empty())
+  if (runtime->config.signal_recorder && runtime->config.feedback_rate_hz &&
+      !runtime->config.transport_kind.empty())
     runtime->signal_section = runtime->config.signal_recorder->ConfigureGripper(
-        gripper_id, runtime->config.feedback_rate_hz);
+        gripper_id, *runtime->config.feedback_rate_hz);
   runtime->lifecycle_timeout_ns = lifecycle_timeout_ns;
   runtime->ros = std::make_shared<RosEntities>(create_ros_entities(resources_.load(), runtime));
   runtime->generation =

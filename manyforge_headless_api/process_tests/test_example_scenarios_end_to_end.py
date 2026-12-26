@@ -5,7 +5,7 @@ to the run's end, compared with its golden (run end, each node's final status
 and last attempt, the History record kinds); Reset; Execute and Run again,
 the operator's Stop of every group once a motion is under way, Resume, to the
 run's end, whose end and node results equal the undisturbed run's (E1: timing
-never changes meaning); Reset.
+never changes meaning); Reset. The sim_* examples are only loaded here.
 
 A subset per push (MANYFORGE_TEST_SCOPE=push, example_runs.PUSH_SUBSET), every
 Mock-lane example nightly (MANYFORGE_TEST_SCOPE=nightly). A Scenario whose
@@ -23,6 +23,7 @@ from manyforge_headless_api.client import HeadlessHttpClient
 from manyforge_headless_api.process_tests import example_runs as runs
 from manyforge_headless_api.process_tests.test_dual_robot_grouped_execution import (
     _dual_robot_stack,
+    _load_document,
     _load_scenario,
     _native_events,
 )
@@ -42,6 +43,19 @@ def test_every_shipped_example_runs_here_or_in_the_isaac_check_or_hardware_accep
         assert (name in runs.mock_examples() or covered_elsewhere
                 or name.startswith("mock_") and runs.needs_hardware(name)), name
     assert set(runs.PUSH_SUBSET) <= set(runs.mock_examples())
+
+
+def test_every_simulation_example_is_installed_without_the_simulator() -> None:
+    """A Load composes and installs every sim_* Scenario on the real processes.
+    A device that talks to Isaac Sim directly isn't ready here; the release
+    Isaac live check covers that and the runs."""
+
+    names = [name for name in runs.shipped_examples() if name.startswith("sim_")]
+    assert names
+    with _dual_robot_stack() as stack, HeadlessHttpClient(stack.composer_url, timeout_seconds=20.0) as client:
+        for name in names:
+            loaded = _load_document(stack, str(runs.EXAMPLES / f"{name}.scenario"))
+            assert client.program_applied()["scenario_id"] == name, loaded
 
 
 @pytest.mark.parametrize("scenario_id", runs.scenarios_in_scope())

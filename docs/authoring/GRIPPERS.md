@@ -312,7 +312,9 @@ tool has no controller manager of its own. Its launch
   by the row's `gripper_bridge`. The row also has
   `gripper_stop_finish_tolerance`.
 - `isaac_joint_state_effort` (Lite gripper): an effort written straight to
-  the joint command topic, completion after the dwell, no bridge.
+  the joint command topic, completion after the dwell, no bridge. The row
+  can state `state_rate_hz`, the nominal rate of its state topic: with it,
+  signal recordings include the gripper's position.
 
 The row also names the command and state topics, the completion policy and
 the open/closed positions and efforts; `manyforge_isaac_adapter/lane/README.md`

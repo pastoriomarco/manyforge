@@ -191,6 +191,8 @@ IsaacGripperFacts isaac_gripper_facts(const roboplan_backend::ModelLaneRow &row,
   const bool has_bridge = row.adapter_keys.contains("gripper_bridge");
   if (facts.transport_kind == kGripperCommandTransport) {
     if (!has_bridge) fail("lanes.isaac.gripper_bridge", core::ProblemKind::missing);
+    if (row.adapter_keys.contains("state_rate_hz"))
+      fail("lanes.isaac.state_rate_hz", core::ProblemKind::not_allowed);
     facts.stop_finish_tolerance = positive(row, "gripper_stop_finish_tolerance");
     facts.bridge_parameters_file =
         settings.lane_dir / "gripper_bridges" / key(row, "gripper_bridge");
@@ -206,8 +208,9 @@ IsaacGripperFacts isaac_gripper_facts(const roboplan_backend::ModelLaneRow &row,
     }
   } else if (facts.transport_kind == kEffortTransport) {
     if (has_bridge) fail("lanes.isaac.gripper_bridge", core::ProblemKind::not_allowed);
-    // TODO-measure: declare the measured Isaac joint-state publisher rate here.
-    // The simulator publishes independently of the controller manager.
+    // The simulator publishes `state_topic` at its own rate, not the controller manager's.
+    if (row.adapter_keys.contains("state_rate_hz"))
+      facts.feedback_rate_hz = positive(row, "state_rate_hz");
   } else {
     fail("lanes.isaac.gripper_transport", core::ProblemKind::unsupported);
   }

@@ -716,7 +716,8 @@ Periodic sources use their declared rates. Event-driven inputs reserve one
 change per signal per ingress slot. A burst can wrap that ring before the
 whole time window fits.
 Gripper rows come from the gripper's action feedback (`ros_gripper_command`:
-xArm Real and Mock) or its state topic (Isaac, pneumatic), alike. Nothing of
+xArm Real and Mock) or its state topic (Isaac, pneumatic), alike. A gripper
+whose lane states no feedback rate is not recorded. Nothing of
 it goes to disk until a trigger:
 
 - a Stop the backend applies (its cancel or its replacement goal); a motion

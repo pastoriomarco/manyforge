@@ -36,6 +36,11 @@ formats; such changes are listed explicitly.
   Program engine exits before the execution host.
 - Reset and the start of a run no longer fail with `scene_not_published` when a
   live pose of an object arrives just after its initial pose was restored.
+- Scenarios with the Lite gripper in Isaac Sim load again. Since 0.5.0 the Load
+  was refused with `scenario_composition_refused` (`signal_recorder.rate`),
+  also for `sim_lite6_pick_and_place`. A tool that uses the
+  `isaac_joint_state_effort` transport can state `state_rate_hz` in its
+  `lanes.isaac` row to be included in signal recordings.
 
 ### Changed
 

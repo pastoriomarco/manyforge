@@ -166,7 +166,7 @@ TEST(IsaacRows, GripperCommandToolRunsItsBridge) {
   EXPECT_FALSE(facts.publish_nominal_position);
   EXPECT_DOUBLE_EQ(facts.stop_finish_tolerance, 0.035);
   ASSERT_TRUE(facts.bridge_parameters_file.has_value());
-  EXPECT_DOUBLE_EQ(facts.feedback_rate_hz, 20.0);
+  EXPECT_EQ(facts.feedback_rate_hz, 20.0);
   EXPECT_EQ(*facts.bridge_parameters_file,
             settings().lane_dir / "gripper_bridges" / "robotiq_2f_140.yaml");
 }
@@ -176,12 +176,19 @@ TEST(IsaacRows, EffortToolHasNoBridge) {
   row.controller = "lite_gripper_controller";
   row.adapter_keys["gripper_transport"] = "isaac_joint_state_effort";
   row.adapter_keys.erase("gripper_bridge");
+  row.adapter_keys["state_rate_hz"] = "150";
   const auto facts = isaac_gripper_facts(row, settings());
   EXPECT_FALSE(facts.bridge_parameters_file.has_value());
-  EXPECT_EQ(facts.feedback_rate_hz, 0.0);  // Pending direct publisher measurement.
+  EXPECT_EQ(facts.feedback_rate_hz, 150.0);
   row.adapter_keys["gripper_bridge"] = "robotiq_2f_140.yaml";
   expect_problem([&] { static_cast<void>(isaac_gripper_facts(row, settings())); },
                  "lanes.isaac.gripper_bridge", core::ProblemKind::not_allowed);
+  row.adapter_keys.erase("gripper_bridge");
+  row.adapter_keys["state_rate_hz"] = "0";
+  expect_problem([&] { static_cast<void>(isaac_gripper_facts(row, settings())); },
+                 "lanes.isaac.state_rate_hz", core::ProblemKind::out_of_range);
+  row.adapter_keys.erase("state_rate_hz");
+  EXPECT_FALSE(isaac_gripper_facts(row, settings()).feedback_rate_hz.has_value());
 }
 
 TEST(IsaacRows, InvalidToolRowsAreRefused) {
@@ -193,6 +200,10 @@ TEST(IsaacRows, InvalidToolRowsAreRefused) {
   missing_bridge.adapter_keys["gripper_bridge"] = "absent.yaml";
   expect_problem([&] { static_cast<void>(isaac_gripper_facts(missing_bridge, settings())); },
                  "lanes.isaac.gripper_bridge[absent.yaml]", core::ProblemKind::missing);
+  auto bridge_rate = robotiq_row();
+  bridge_rate.adapter_keys["state_rate_hz"] = "150";
+  expect_problem([&] { static_cast<void>(isaac_gripper_facts(bridge_rate, settings())); },
+                 "lanes.isaac.state_rate_hz", core::ProblemKind::not_allowed);
   auto relative_topic = robotiq_row();
   relative_topic.adapter_keys["state_topic"] = "isaac_joint_states";
   expect_problem([&] { static_cast<void>(isaac_gripper_facts(relative_topic, settings())); },

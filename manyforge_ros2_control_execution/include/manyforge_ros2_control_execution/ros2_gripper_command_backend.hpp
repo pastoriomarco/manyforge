@@ -82,7 +82,8 @@ struct Ros2GripperActionConfig {
   /// The host's signal recorder (OD-550 (4)): each matched feedback sample
   /// that changed is a gripper row of its ring.
   std::shared_ptr<SignalRecorder> signal_recorder{};
-  double feedback_rate_hz{};
+  /// Nominal feedback rate; sizes that ring. Without it the gripper is not recorded.
+  std::optional<double> feedback_rate_hz{};
   double wait_for_action_server_timeout_s = 2.0;
   core::GripperActuationKind actuation_kind{
       core::GripperActuationKind::kPositionCommanded};
