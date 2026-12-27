@@ -583,7 +583,7 @@ void EngineFactPublisher::Process(Entry &entry) {
               [this](const auto &change) {
                 using C = std::decay_t<decltype(change)>;
                 if constexpr (std::is_same_v<C, ActiveTcpRead>)
-                  PublishActiveTcp(change, false);
+                  PublishActiveTcp(change);
                 else if constexpr (std::is_same_v<C, GraspLostRead>)
                   PublishGraspLost(change, false);
                 else if constexpr (std::is_same_v<C, IoAnomalyRead>)
@@ -778,9 +778,10 @@ void EngineFactPublisher::SendCut(const Cut &cut) {
       if (!installed.contains(rule_id)) PublishRuleDropped(rule_id);
     rules_ = std::move(installed);
   }
-  // F7: the baseline only (its changes are pushed, OD-422 (2)).
+  // F7: the baseline only (its changes are pushed, OD-422 (2)); an Active TCP
+  // when newer than what was published.
   if (cut.system_values) {
-    for (const auto &row : cut.system_values->active_tcp) PublishActiveTcp(row, true);
+    for (const auto &row : cut.system_values->active_tcp) PublishActiveTcp(row);
     for (const auto &row : cut.system_values->grasp_lost) PublishGraspLost(row, true);
     for (const auto &row : cut.system_values->io_anomaly) PublishIoAnomaly(row, true);
   }
@@ -951,8 +952,20 @@ void EngineFactPublisher::PublishRuleDropped(const std::string &rule_id) {
   Forget();
 }
 
-void EngineFactPublisher::PublishActiveTcp(const ActiveTcpRead &read, const bool baseline) {
+void EngineFactPublisher::PublishActiveTcp(const ActiveTcpRead &read) {
   Key(L1Fact::system_value, kActiveTcpKind, read.component_id);
+  // Baseline or change: published only when newer than the one published for
+  // its robot. A robot that a Load or Apply replaced starts at its End-effector
+  // TCP under a greater registration, with no change event; an older read never
+  // replaces a newer change.
+  const Held &held = Subject(L1Fact::system_value, 0U);
+  if (!held.frame.empty()) {
+    const auto *published =
+        link::GetL1Frame(held.frame.data())->message_as_fact()->fact_as_system_value()->value_as_active_tcp();
+    if (std::pair(published->registration_generation(), published->sequence()) >=
+        std::pair(read.registration_generation, read.sequence))
+      return;
+  }
   fbb_.Clear();
   const auto target = link::CreateComponentReference(fbb_, fbb_.CreateString(read.component_id));
   const auto subject = link::CreateActiveTcpSubject(fbb_, target);
@@ -963,8 +976,7 @@ void EngineFactPublisher::PublishActiveTcp(const ActiveTcpRead &read, const bool
                                          link::SystemValueValue::active_tcp, value.Union())
                  .Union(),
              0U);
-  // A baseline only as the subject's first value; a change when it differs.
-  static_cast<void>(EmitIf(L1Fact::system_value, 0U, baseline));
+  Emit(L1Fact::system_value, 0U);
 }
 
 void EngineFactPublisher::PublishGraspLost(const GraspLostRead &read, const bool baseline) {

@@ -11,6 +11,9 @@ formats; such changes are listed explicitly.
 
 ### Fixed
 
+- After loading a cell with another tool on the same robot, moves with the TCP
+  set to **Current** could still use the previous cell's TCP. They now start at
+  the new cell's End-effector TCP.
 - Starting with `--project` now accepts Scenarios with an occupancy map,
   an assistant or a data exchange component alongside ros2_control.
 - In Isaac Sim, namespaced gripper bridges now load their configured joint

@@ -546,7 +546,7 @@ class EngineFactPublisher {
   void PublishOperation(std::uint64_t request_id, const OperationRead &operation);
   void PublishRule(const core::IoRuleStateFactDTO &rule);
   void PublishRuleDropped(const std::string &rule_id);
-  void PublishActiveTcp(const ActiveTcpRead &value, bool baseline);
+  void PublishActiveTcp(const ActiveTcpRead &value);
   void PublishGraspLost(const GraspLostRead &value, bool baseline);
   void PublishIoAnomaly(const IoAnomalyRead &value, bool baseline);
   void PublishGripperStatus(const GripperStatusRead &value, bool baseline);

@@ -630,6 +630,39 @@ TEST_F(FactsTest, AGripperStatusIsPublishedOnlyWhenNewer) {
             link::GripperCommandState::completed);
 }
 
+// A robot replaced by a Load starts at the new cell's End-effector TCP without
+// a change event: its baseline replaces the previous robot's TCP, and a read
+// older than the published one never does.
+TEST_F(FactsTest, AReplacedRobotsActiveTcpReplacesThePreviousCells) {
+  const auto tcp = [](const char *tool) {
+    return core::TcpEntryReferenceDTO{
+        {core::ControllableComponentId("arm"), core::CommandTargetId("arm")},
+        {core::ControllableComponentId(tool), core::FrameRoleId("tcp")}};
+  };
+  const auto tool_of = [](const auto &frames) {
+    return FactOf(frames.front().frame)->fact_as_system_value()->value_as_active_tcp()->entry()
+        ->frame()->component_id()->str();
+  };
+  kernel_.active_tcp = {ActiveTcpRead{"arm", tcp("first_tool"), 1U, 0U}};
+  static_cast<void>(Drain());
+  publisher_.PushActiveTcp(ActiveTcpRead{"arm", tcp("first_tool"), 1U, 1U});
+  static_cast<void>(Drain());
+  // An older read of the same robot.
+  Changed(core::kFactMarkBaselines);
+  EXPECT_EQ(Count(Drain(), L1Fact::system_value), 0U);
+  // The replaced robot, read for the next cell's declared subjects.
+  kernel_.active_tcp = {ActiveTcpRead{"arm", tcp("second_tool"), 2U, 0U}};
+  const auto members = MembersOf({{}, {}, {"arm"}});
+  publisher_.CurrentFacts(42U, Members(members),
+                          [&](std::string frame) { return publisher_.Answer(std::move(frame)); });
+  const auto frames = Drain();
+  ASSERT_EQ(Names(frames), (std::vector<std::string>{"fact:system_value", "result:42"}));
+  EXPECT_EQ(tool_of(frames), "second_tool");
+  // The previous robot's late change.
+  publisher_.PushActiveTcp(ActiveTcpRead{"arm", tcp("first_tool"), 1U, 2U});
+  EXPECT_EQ(Count(Drain(), L1Fact::system_value), 0U);
+}
+
 // F7 `io_anomaly`: a device's counters are handed over before the result of
 // the write they belong to, so a Check right after a failed write sees the
 // raised counter (the hand-offs keep call order); an unchanged counter is not
