@@ -76,7 +76,10 @@ One `component_container_mt` in `<ns>`:
   TensorRT; the **RF-DETR-Seg decoder** (`RfDetrSegDecoderNode`,
   `rfdetr_seg_decoder.hpp`) gathers the outputs of one frame and publishes
   `native/detections` (`InstanceMasks`: per instance class, score, box and the
-  mono8 mask over its tight rectangle, descending score). It ports `decode()`
+  mono8 mask over its tight rectangle, descending score). Two instances whose masks
+  overlap by more than half of their combined area are one object, whatever
+  their class or tile: the one not cut by a tile side, then the higher score,
+  is kept. It ports `decode()`
   ("direct" mask mapping) and `merge_tiles()` (no join) of the NumPy reference
   `sdg_training_custom/rf-detr-seg/decode_rfdetr_seg.py`; `test_rfdetr_seg_decoder`
   checks it against outputs the reference recorded

@@ -339,3 +339,13 @@ def test_unknown_detector_kind_is_refused():
     configuration['isaac_ros']['detector']['kind'] = 'unknown'
     with pytest.raises(ValueError, match='unknown detector kind'):
         launch.graph(configuration, NS, '/engines', STREAM)
+
+
+def test_a_mesh_without_symmetry_passes_no_empty_list_to_the_launch(mesh_links):
+    configuration = copy.deepcopy(CONFIGURATION)
+    configuration['workpiece_model']['meshes'][0]['symmetry'] = {}
+    nodes = by_name(launch.graph(configuration, NS, '/engines', STREAM))
+    parameters = nodes['foundationpose_0']['parameters']
+    assert parameters['symmetry_axes'] == []
+    passed = launch.launch_parameters(parameters)
+    assert parameters.keys() - passed.keys() == {'symmetry_axes'}

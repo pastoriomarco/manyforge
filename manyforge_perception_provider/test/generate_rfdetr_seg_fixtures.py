@@ -93,10 +93,14 @@ def main() -> int:
     excl = (CLASSES,)
     hw = (IMAGE_H, IMAGE_W)
 
-    stretch = ref.decode(*runs[0], hw, threshold=THRESHOLD, placement=ref.Placement(),
-                         exclude_class_ids=excl)
-    center = ref.decode(*runs[0], hw, threshold=THRESHOLD,
-                        placement=ref.Placement.center_crop(IMAGE_W, IMAGE_H), exclude_class_ids=excl)
+    # Repeats are removed for one placement too (query 3 scores on two classes).
+    def single(placement, crop):
+        instances = ref.decode(*runs[0], hw, threshold=THRESHOLD, placement=placement, exclude_class_ids=excl)
+        return ref.merge_tiles([instances], [crop], hw, iou_threshold=0.5)
+
+    stretch = single(ref.Placement(), (0, 0, IMAGE_W, IMAGE_H))
+    middle = ref.Placement.center_crop(IMAGE_W, IMAGE_H)
+    center = single(middle, middle.crop)
     places = ref.Placement.tiles(IMAGE_W, IMAGE_H)
     assert [p.crop for p in places] == [(0, 0, 24, 24), (16, 0, 24, 24)], places
     tiles = ref.decode_tiles(np.concatenate([r[0] for r in runs]), np.concatenate([r[1] for r in runs]),

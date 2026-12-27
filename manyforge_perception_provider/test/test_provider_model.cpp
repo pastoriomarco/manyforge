@@ -33,7 +33,6 @@ Config FixtureConfig()
   config.provider_session = "fixture-session";
   config.settle_frames = 0;
   config.capture_wait_ns = 60'000'000'000;
-  config.duplicate_iou = 0.8;
   return config;
 }
 

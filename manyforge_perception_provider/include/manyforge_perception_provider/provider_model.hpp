@@ -269,7 +269,6 @@ struct Config
   std::uint32_t buffer_frames{2};
   std::uint32_t mask_margin_px{};
   std::optional<std::uint32_t> settle_frames;
-  std::optional<double> duplicate_iou;
   std::uint32_t mesh_count{1};
   std::vector<std::uint32_t> class_mesh;
   // Optional only for full-estimation fixtures. The production node must

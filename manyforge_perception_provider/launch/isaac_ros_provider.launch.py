@@ -35,7 +35,8 @@ import math
 import os
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, EmitEvent, OpaqueFunction
+from launch.events import Shutdown
 from launch.substitutions import LaunchConfiguration
 
 # The container starter's command (OD-344, P2-E): the component's namespace, id,
@@ -259,6 +260,11 @@ def read_camera_stream(topics: dict, namespace: str) -> dict:
         if node is not None:
             node.destroy_node()
         rclpy.try_shutdown(context=context)
+
+
+def launch_parameters(parameters: dict) -> dict:
+    """The parameters a launch can pass: it refuses an empty list, which every node here has as its default."""
+    return {name: value for name, value in parameters.items() if value != []}
 
 
 def node(name, package, plugin, parameters, remappings=()):
@@ -519,14 +525,15 @@ def launch_setup(context, *args, **kwargs):
     namespace = values['namespace']
     descriptions = [
         ComposableNode(name=entry['name'], namespace=namespace, package=entry['package'],
-                       plugin=entry['plugin'], parameters=[entry['parameters']],
+                       plugin=entry['plugin'], parameters=[launch_parameters(entry['parameters'])],
                        remappings=entry['remappings'],
                        extra_arguments=[{'use_intra_process_comms': True}])
         for entry in configured_graph(values['configuration_file'], namespace, values['engine_dir'])]
     return [ComposableNodeContainer(
         name=CONTAINER, namespace=namespace, package='rclcpp_components',
         executable='component_container_mt', composable_node_descriptions=descriptions,
-        output='screen')]
+        output='screen',
+        on_exit=EmitEvent(event=Shutdown(reason='perception_components exited')))]
 
 
 def generate_launch_description() -> LaunchDescription:

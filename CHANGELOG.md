@@ -11,6 +11,12 @@ formats; such changes are listed explicitly.
 
 ### Fixed
 
+- Instance segmentation could report one object twice, for example under two
+  classes, and ManyForge then handled it as two parts. Each object is now
+  reported once.
+- The Isaac ROS perception container could fail to start when optional settings
+  were left empty, and kept running after its perception process had ended. It
+  now starts with the defaults and stops when that process ends.
 - After loading a cell with another tool on the same robot, moves with the TCP
   set to **Current** could still use the previous cell's TCP. They now start at
   the new cell's End-effector TCP.

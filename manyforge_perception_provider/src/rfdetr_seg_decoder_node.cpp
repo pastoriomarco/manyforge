@@ -148,7 +148,7 @@ private:
     config.fit = ParseFit(get_parameter("fit").as_string());
     declare_parameter("score_threshold", rclcpp::ParameterType::PARAMETER_DOUBLE);
     config.score_threshold = static_cast<float>(get_parameter("score_threshold").as_double());
-    config.tile_iou = declare_parameter<double>("tile_iou", 0.5);
+    config.duplicate_iou = declare_parameter<double>("duplicate_iou", 0.5);
     return config;
   }
 
