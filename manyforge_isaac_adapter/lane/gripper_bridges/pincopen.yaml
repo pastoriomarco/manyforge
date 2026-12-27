@@ -1,0 +1,20 @@
+/**/manyforge_isaac_gripper_action_bridge:
+  ros__parameters:
+    action_name: /pincopen_controller/gripper_cmd
+    command_topic: /isaac_joint_commands_gripper
+    state_topic: /isaac_joint_states
+    commanded_joint: po_right_inner_joint
+    command_joint_names: [po_right_inner_joint]
+    command_multipliers: [1.0]
+    command_offsets: [0.0]
+    completion_joint_names: [po_right_inner_joint, po_right_rocker_joint, po_right_jaw_joint, po_left_inner_joint, po_left_rocker_joint, po_left_jaw_joint]
+    completion_multipliers: [1.0, 1.0, -1.0, -1.0, -1.0, 1.0]
+    completion_offsets: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    completion_tolerance_rad: 0.012
+    completion_settle_time_s: 0.1
+    completion_min_samples: 3
+    goal_timeout_s: 20.0
+    publish_period_s: 0.05
+    hold_last_target: true
+    require_state_before_goal: true
+    require_all_state_joints: true

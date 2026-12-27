@@ -80,7 +80,7 @@ their poses. Its Deployment row names its lane and configuration.
         "meshes": [{
           "mesh_id": "giotto_marker_capped",
           "class_names": ["giotto_marker"],
-          "mesh_resource_uri": "../../manyforge_example_models/models/giotto_marker/giotto_marker_capped.obj",
+          "mesh_resource_uri": "../../manyforge_example_models/models/markers/marker_capped.obj",
           "symmetry": {"continuous_axes": ["x"], "discrete_rotations_xyzw": [[0, 0, 0, 1]]}
         }]
       },

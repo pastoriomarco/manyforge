@@ -122,9 +122,7 @@
     {
       "children": [
         {
-          "children": [
-
-          ],
+          "children": [],
           "instance_id": "open_gripper_start",
           "node_id": "gripper.command_position",
           "parameters": {
@@ -144,9 +142,7 @@
           }
         },
         {
-          "children": [
-
-          ],
+          "children": [],
           "instance_id": "observe_parts",
           "node_id": "perception.observe_parts",
           "parameters": {
@@ -158,25 +154,21 @@
           }
         },
         {
-          "children": [
-
-          ],
+          "children": [],
           "instance_id": "select_next_part",
           "node_id": "perception.select_next_part",
           "parameters": {
+            "part_class_key": "bin_pick.part_class",
             "part_key": "bin_pick.part",
             "part_pose_key": "bin_pick.part_pose",
             "target": {
               "command_target_id": "perception",
               "component_id": "bin_perception"
-            },
-            "part_class_key": "bin_pick.part_class"
+            }
           }
         },
         {
-          "children": [
-
-          ],
+          "children": [],
           "instance_id": "require_yellow_capped",
           "node_id": "logic.check_value",
           "parameters": {
@@ -187,9 +179,7 @@
         {
           "children": [
             {
-              "children": [
-
-              ],
+              "children": [],
               "instance_id": "pick_part.plan",
               "node_id": "planning.plan_pick_sequence",
               "parameters": {
@@ -280,9 +270,7 @@
               }
             },
             {
-              "children": [
-
-              ],
+              "children": [],
               "instance_id": "pick_part.approach",
               "node_id": "motion.move_to_pose",
               "parameters": {
@@ -308,9 +296,7 @@
               }
             },
             {
-              "children": [
-
-              ],
+              "children": [],
               "instance_id": "pick_part.descend",
               "node_id": "motion.follow_cartesian_path",
               "parameters": {
@@ -336,9 +322,7 @@
               }
             },
             {
-              "children": [
-
-              ],
+              "children": [],
               "instance_id": "pick_part.close",
               "node_id": "gripper.command_position",
               "parameters": {
@@ -361,9 +345,7 @@
               }
             },
             {
-              "children": [
-
-              ],
+              "children": [],
               "instance_id": "pick_part.attach",
               "node_id": "scene.attach_carried_object",
               "parameters": {
@@ -391,9 +373,7 @@
               }
             },
             {
-              "children": [
-
-              ],
+              "children": [],
               "instance_id": "pick_part.retreat",
               "node_id": "motion.follow_cartesian_path",
               "parameters": {
@@ -421,15 +401,12 @@
           ],
           "instance_id": "pick_part",
           "node_id": "sequence",
-          "parameters": {
-          }
+          "parameters": {}
         },
         {
           "children": [
             {
-              "children": [
-
-              ],
+              "children": [],
               "instance_id": "place_part.plan",
               "node_id": "planning.plan_place_sequence",
               "parameters": {
@@ -497,9 +474,7 @@
               }
             },
             {
-              "children": [
-
-              ],
+              "children": [],
               "instance_id": "place_part.approach",
               "node_id": "motion.move_to_pose",
               "parameters": {
@@ -525,9 +500,7 @@
               }
             },
             {
-              "children": [
-
-              ],
+              "children": [],
               "instance_id": "place_part.descend",
               "node_id": "motion.follow_cartesian_path",
               "parameters": {
@@ -553,9 +526,7 @@
               }
             },
             {
-              "children": [
-
-              ],
+              "children": [],
               "instance_id": "place_part.open",
               "node_id": "gripper.command_position",
               "parameters": {
@@ -578,9 +549,7 @@
               }
             },
             {
-              "children": [
-
-              ],
+              "children": [],
               "instance_id": "place_part.detach",
               "node_id": "scene.detach_carried_object",
               "parameters": {
@@ -598,9 +567,7 @@
               }
             },
             {
-              "children": [
-
-              ],
+              "children": [],
               "instance_id": "place_part.retreat",
               "node_id": "motion.follow_cartesian_path",
               "parameters": {
@@ -628,21 +595,16 @@
           ],
           "instance_id": "place_part",
           "node_id": "sequence",
-          "parameters": {
-          }
+          "parameters": {}
         }
       ],
       "instance_id": "giotto_pick_and_place",
       "node_id": "sequence",
-      "parameters": {
-      }
+      "parameters": {}
     }
   ],
-  "parameters": [
-
-  ],
-  "positions": {
-  },
+  "parameters": [],
+  "positions": {},
   "program_profile": "manyforge-cell-v1",
   "scene": [
     {

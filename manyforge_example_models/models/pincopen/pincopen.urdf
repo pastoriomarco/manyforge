@@ -1,0 +1,200 @@
+<?xml version='1.0' encoding='utf-8'?>
+<robot name="pincopen">
+  <link name="po_mount">
+    <visual>
+      <origin xyz="0 0 0.004" />
+      <geometry>
+        <cylinder radius=".031" length=".008" />
+      </geometry>
+      <material name="adapter0">
+        <color rgba=".32 .36 .4 1" />
+      </material>
+    </visual>
+    <visual>
+      <origin xyz="0 0 0.009" />
+      <geometry>
+        <box size=".024 .048 .002" />
+      </geometry>
+      <material name="adapter1">
+        <color rgba=".32 .36 .4 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.004" />
+      <geometry>
+        <cylinder radius=".031" length=".008" />
+      </geometry>
+    </collision>
+    <collision>
+      <origin xyz="0 0 0.009" />
+      <geometry>
+        <box size=".024 .048 .002" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="po_body_joint" type="fixed">
+    <parent link="po_mount" />
+    <child link="po_body" />
+    <origin xyz="0 0 0" rpy="0 -1.5707963267948966 0" />
+  </joint>
+  <link name="po_body">
+    <visual>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_body_visual.stl" />
+      </geometry>
+      <material name="po_body">
+        <color rgba=".21 .26 .33 1" />
+      </material>
+    </visual>
+  </link>
+  <link name="po_right_inner">
+    <visual>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_right_inner_visual.stl" />
+      </geometry>
+      <material name="po_right_inner">
+        <color rgba=".94 .61 .12 1" />
+      </material>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_right_inner_collision.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="po_right_inner_joint" type="revolute">
+    <parent link="po_body" />
+    <child link="po_right_inner" />
+    <origin xyz="0.063492 -0.0325 0" rpy="0 0 0" />
+    <axis xyz="0 0 -1" />
+    <limit lower="0" upper="1.1" effort="1" velocity="1" />
+  </joint>
+  <link name="po_right_rocker">
+    <visual>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_right_rocker_visual.stl" />
+      </geometry>
+      <material name="po_right_rocker">
+        <color rgba=".72 .78 .82 1" />
+      </material>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_right_rocker_collision.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="po_right_rocker_joint" type="revolute">
+    <parent link="po_body" />
+    <child link="po_right_rocker" />
+    <origin xyz="0.063492 -0.044 0" rpy="0 0 0" />
+    <axis xyz="0 0 -1" />
+    <limit lower="0" upper="1.1" effort="1" velocity="1" />
+    <mimic joint="po_right_inner_joint" multiplier="1" offset="0" />
+  </joint>
+  <link name="po_right_jaw">
+    <visual>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_right_jaw_visual.stl" />
+      </geometry>
+      <material name="po_right_jaw">
+        <color rgba=".72 .78 .82 1" />
+      </material>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_right_jaw_collision.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="po_right_jaw_joint" type="revolute">
+    <parent link="po_right_inner" />
+    <child link="po_right_jaw" />
+    <origin xyz="0.03464101615 0.02 0" rpy="0 0 0" />
+    <axis xyz="0 0 -1" />
+    <limit lower="-1.1" upper="0" effort="1" velocity="1" />
+    <mimic joint="po_right_inner_joint" multiplier="-1" offset="0" />
+  </joint>
+  <link name="po_left_inner">
+    <visual>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_left_inner_visual.stl" />
+      </geometry>
+      <material name="po_left_inner">
+        <color rgba=".94 .61 .12 1" />
+      </material>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_left_inner_collision.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="po_left_inner_joint" type="revolute">
+    <parent link="po_body" />
+    <child link="po_left_inner" />
+    <origin xyz="0.063492 0.0325 0" rpy="0 0 0" />
+    <axis xyz="0 0 -1" />
+    <limit lower="-1.1" upper="0" effort="1" velocity="1" />
+    <mimic joint="po_right_inner_joint" multiplier="-1" offset="0" />
+  </joint>
+  <link name="po_left_rocker">
+    <visual>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_left_rocker_visual.stl" />
+      </geometry>
+      <material name="po_left_rocker">
+        <color rgba=".72 .78 .82 1" />
+      </material>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_left_rocker_collision.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="po_left_rocker_joint" type="revolute">
+    <parent link="po_body" />
+    <child link="po_left_rocker" />
+    <origin xyz="0.063492 0.044 0" rpy="0 0 0" />
+    <axis xyz="0 0 -1" />
+    <limit lower="-1.1" upper="0" effort="1" velocity="1" />
+    <mimic joint="po_right_inner_joint" multiplier="-1" offset="0" />
+  </joint>
+  <link name="po_left_jaw">
+    <visual>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_left_jaw_visual.stl" />
+      </geometry>
+      <material name="po_left_jaw">
+        <color rgba=".72 .78 .82 1" />
+      </material>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_left_jaw_collision.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="po_left_jaw_joint" type="revolute">
+    <parent link="po_left_inner" />
+    <child link="po_left_jaw" />
+    <origin xyz="0.03464101615 -0.02 0" rpy="0 0 0" />
+    <axis xyz="0 0 -1" />
+    <limit lower="0" upper="1.1" effort="1" velocity="1" />
+    <mimic joint="po_right_inner_joint" multiplier="1" offset="0" />
+  </joint>
+  <link name="po_tcp">
+    <collision>
+      <origin xyz="0 0 -0.118492" rpy="0 -1.5707963267948966 0" />
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_body_collision.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="po_tcp_joint" type="fixed">
+    <parent link="po_mount" />
+    <child link="po_tcp" />
+    <origin xyz="0 0 0.118492" rpy="0 0 0" />
+  </joint>
+</robot>

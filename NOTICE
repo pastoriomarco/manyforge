@@ -24,6 +24,13 @@ Files: examples/isaac_manipulator_scene_light/meshes/
 Derived from NVIDIA Isaac Sim sample assets; property of their owners and NOT covered by ManyForge's license. See
 examples/isaac_manipulator_scene_light/meshes/NOTICE.md.
 
+### Pollen Robotics PincOpen
+Files: manyforge_example_models/models/pincopen/
+Source: https://github.com/pollen-robotics/PincOpen/tree/1b5a3dc83cb4eae042d535bda3765b9e12a9b8a7
+License: CC BY-SA 4.0, see manyforge_example_models/models/pincopen/licenses/PincOpen.txt
+Adapted for simulation with mirrored links, simplified visuals, convex
+collision geometry and a provisional Lite 6 adapter.
+
 ### UFACTORY xarm_ros2 robot descriptions
 Files: manyforge_example_models/models/lite6_lite_gripper/,
        manyforge_example_models/models/uf850_xarm_gripper/,

@@ -1,0 +1,155 @@
+{
+  "api_version": "manyforge.model_asset.v1",
+  "collision_body_role_bindings": [
+    {
+      "collision_body_role_id": "gripper_collision",
+      "source_link_names": [
+        "po_left_inner",
+        "po_left_jaw",
+        "po_left_rocker",
+        "po_mount",
+        "po_right_inner",
+        "po_right_jaw",
+        "po_right_rocker",
+        "po_tcp"
+      ]
+    },
+    {
+      "collision_body_role_id": "gripper_fingers",
+      "source_link_names": [
+        "po_left_jaw",
+        "po_right_jaw"
+      ]
+    }
+  ],
+  "expanded_source": {
+    "artifacts": [
+      {
+        "byte_size": 33284,
+        "content_digest": "sha256:8e9bd2c5e9387c8890ab1c6a0a6212f3d31c6b89a2953f42776e6b18ec1bafbb",
+        "logical_uri": "asset://pincopen/meshes/po_body_collision.stl",
+        "media_type": "model/stl"
+      },
+      {
+        "byte_size": 640084,
+        "content_digest": "sha256:69b8b0b686987c8ac95ed8a166eacff60fe17e1e873bbf031d8161aef524f317",
+        "logical_uri": "asset://pincopen/meshes/po_body_visual.stl",
+        "media_type": "model/stl"
+      },
+      {
+        "byte_size": 16684,
+        "content_digest": "sha256:f552ec47cfa1344a98968c66a9115249ba0943198fbf3ceac4e02c182f56a48f",
+        "logical_uri": "asset://pincopen/meshes/po_left_inner_collision.stl",
+        "media_type": "model/stl"
+      },
+      {
+        "byte_size": 130084,
+        "content_digest": "sha256:2b27719e7ffd58ca9faff5e863a6b39ac50cb7a09098a6db50aa9a17b9668b8c",
+        "logical_uri": "asset://pincopen/meshes/po_left_inner_visual.stl",
+        "media_type": "model/stl"
+      },
+      {
+        "byte_size": 33484,
+        "content_digest": "sha256:ebca9abf7cb99065a2d7d40a16cc0a5ade5a19069b1ee1bad1e8a6735df432c9",
+        "logical_uri": "asset://pincopen/meshes/po_left_jaw_collision.stl",
+        "media_type": "model/stl"
+      },
+      {
+        "byte_size": 415084,
+        "content_digest": "sha256:62f7cba4eb3778c08e67285e231dc21bc814ea89f49d727f0ea41e3e21c712ca",
+        "logical_uri": "asset://pincopen/meshes/po_left_jaw_visual.stl",
+        "media_type": "model/stl"
+      },
+      {
+        "byte_size": 13084,
+        "content_digest": "sha256:14f60beba7d9075c962250edec665bcbc4852303ccdbc30e7525e9017a5f8191",
+        "logical_uri": "asset://pincopen/meshes/po_left_rocker_collision.stl",
+        "media_type": "model/stl"
+      },
+      {
+        "byte_size": 45084,
+        "content_digest": "sha256:9a48ad36de353051f2eaa44459b7a85eb128c5c315f0fef2664db8398cdcdab2",
+        "logical_uri": "asset://pincopen/meshes/po_left_rocker_visual.stl",
+        "media_type": "model/stl"
+      },
+      {
+        "byte_size": 16684,
+        "content_digest": "sha256:95773ca11ce311872225b384eba70884bae82b9084c0aa67147a6f00c6323733",
+        "logical_uri": "asset://pincopen/meshes/po_right_inner_collision.stl",
+        "media_type": "model/stl"
+      },
+      {
+        "byte_size": 130084,
+        "content_digest": "sha256:9b04c7ef0f386ab3ca3eb98e9476f7f00d8cf67d298e317e767b2eb9ecd99c2d",
+        "logical_uri": "asset://pincopen/meshes/po_right_inner_visual.stl",
+        "media_type": "model/stl"
+      },
+      {
+        "byte_size": 33484,
+        "content_digest": "sha256:5eee47d0232faadf50f3291e33c303ab62f60457465b2de946b698002f2e85f3",
+        "logical_uri": "asset://pincopen/meshes/po_right_jaw_collision.stl",
+        "media_type": "model/stl"
+      },
+      {
+        "byte_size": 415084,
+        "content_digest": "sha256:c002070ce5d7e18eb9a9dfb448928a72181b1e127c55b481596c44365c98ebdd",
+        "logical_uri": "asset://pincopen/meshes/po_right_jaw_visual.stl",
+        "media_type": "model/stl"
+      },
+      {
+        "byte_size": 13084,
+        "content_digest": "sha256:7f715ab8d44a0a33012aee72ad840aeb4a750ce2750e05a94509dfc6cbcb14c9",
+        "logical_uri": "asset://pincopen/meshes/po_right_rocker_collision.stl",
+        "media_type": "model/stl"
+      },
+      {
+        "byte_size": 45084,
+        "content_digest": "sha256:5b0600752145bbf73c6a2157c2fe64f28734379f038a2d94a0d193c84a5c14c4",
+        "logical_uri": "asset://pincopen/meshes/po_right_rocker_visual.stl",
+        "media_type": "model/stl"
+      },
+      {
+        "byte_size": 1877,
+        "content_digest": "sha256:80f6c358d19c50a75e5f0372ad63690ac6b19c28b2f9ec44dc8d92080d45ddb1",
+        "logical_uri": "asset://pincopen/model.srdf",
+        "media_type": "application/xml"
+      },
+      {
+        "byte_size": 6112,
+        "content_digest": "sha256:95ae037f4fdf2c7453fc0ce41ed75a1c77afb4e07df2d61b5dd86f97f71129bb",
+        "logical_uri": "asset://pincopen/model.urdf",
+        "media_type": "application/xml"
+      }
+    ],
+    "srdf_logical_uri": "asset://pincopen/model.srdf",
+    "urdf_logical_uri": "asset://pincopen/model.urdf"
+  },
+  "frame_role_bindings": [
+    {
+      "frame_role_id": "mount",
+      "source_link_name": "po_mount"
+    },
+    {
+      "frame_role_id": "tcp",
+      "source_link_name": "po_tcp"
+    }
+  ],
+  "instance_cardinality": "multiple_per_cell",
+  "model_asset_id": "pincopen",
+  "model_group_role_bindings": [
+    {
+      "model_group_role_id": "gripper",
+      "source_group_name": "pincopen"
+    }
+  ],
+  "model_revision": "sha256:0bf1c33c337ee652724b2dd938160f76b9a0a54a71da63a6c7ec060703bff373",
+  "resource_role_bindings": [
+    {
+      "resource_role_id": "fingers",
+      "source_joint_names": [
+        "po_right_inner_joint"
+      ]
+    }
+  ],
+  "root_frame_role_id": "mount"
+}

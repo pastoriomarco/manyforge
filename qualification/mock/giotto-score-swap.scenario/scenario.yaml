@@ -6,12 +6,12 @@
   },
   "description": "Mock qualification for giotto-score-swap.",
   "members": {
-    "deployment.yaml": "sha256:bb44dd72f0ad3a59ee48f255ff85693e54cfdc57701bfb64f82076ef1d4a40b3",
+    "deployment.yaml": "sha256:43c37b4abd8451ef3a4710e7e152803c4dbf7edcb89f53da15d11e91cf595489",
     "program.yaml": "sha256:2419b483370fe84b3bcd96f757a692e2b1032b02dc5a695171e4cea542be60f8"
   },
   "name": "giotto-score-swap",
   "saved_status": {
-    "checked_content_digest": "sha256:3040c9995ae99d93e4175b02d5269befe318e6c8728d0cc9970dd723d6d2194b",
+    "checked_content_digest": "sha256:9837bc9096fd8ea3a0de2e0be8ca71a34cb2083a55f61a3d091b9f64a6ac83e7",
     "last_known_status": "unknown",
     "manyforge_version": "0.5.0"
   },

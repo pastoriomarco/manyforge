@@ -716,7 +716,7 @@ def test_ros_bootstrap_captures_the_perception_workpiece_mesh(monkeypatch: Any) 
     assert any(row["component_id"] == "bin_camera"
                for row in captured["model_source_closure"]["components"])
     uris = [row["resource_uri"] for row in captured["scene_mesh_closure"]["meshes"]]
-    assert ("../../manyforge_example_models/models/giotto_marker/giotto_marker_capped.obj"
+    assert ("../../manyforge_example_models/models/markers/marker_capped.obj"
             in uris)
     assert uris == sorted(set(uris))
 

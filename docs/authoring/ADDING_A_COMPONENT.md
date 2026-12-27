@@ -463,7 +463,7 @@ precision follows their triangulation
 
 A tool is its own component, mounted on a robot's `flange`. The worked
 examples are the curated tools in `manyforge_example_models/models/`:
-`lite_gripper` (pneumatic), `xarm_gripper`, `robotiq_2f_140` and
+`lite_gripper` (pneumatic), `pincopen` (position), `xarm_gripper`, `robotiq_2f_140` and
 `robotiq_2f_85`. Copy the closest one when that is easier than the template.
 
 You need: the tool URDF, whose root link is the link that sits on the flange;

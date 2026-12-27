@@ -220,6 +220,49 @@
       "component_descriptor": "manyforge_example_models/models/passive_tool/component.yaml"
     },
     {
+      "catalog_source": "manyforge_deployment/resources/maintained/model_assets/pincopen.model_asset.json",
+      "model_family_id": "pincopen",
+      "model_asset_id": "pincopen",
+      "semantics": {
+        "collision_body_role_bindings": [
+          {
+            "collision_body_role_id": "gripper_collision",
+            "source_link_names": ["po_left_inner", "po_left_jaw", "po_left_rocker", "po_mount", "po_right_inner", "po_right_jaw", "po_right_rocker", "po_tcp"]
+          },
+          {
+            "collision_body_role_id": "gripper_fingers",
+            "source_link_names": ["po_left_jaw", "po_right_jaw"]
+          }
+        ],
+        "frame_role_bindings": [
+          {"frame_role_id": "mount", "source_link_name": "po_mount"},
+          {"frame_role_id": "tcp", "source_link_name": "po_tcp"}
+        ],
+        "instance_cardinality": "multiple_per_cell",
+        "model_group_role_bindings": [
+          {"model_group_role_id": "gripper", "source_group_name": "pincopen"}
+        ],
+        "resource_role_bindings": [
+          {
+            "resource_role_id": "fingers",
+            "source_joint_names": ["po_right_inner_joint"]
+          }
+        ],
+        "root_frame_role_id": "mount"
+      },
+      "source": {
+        "accepted_package_uri_prefix": "package://manyforge_example_models/models/pincopen/",
+        "historical_srdf_path": "manyforge_example_models/models/pincopen/pincopen.srdf",
+        "historical_urdf_path": "manyforge_example_models/models/pincopen/pincopen.urdf",
+        "resource_root": "manyforge_example_models/models/pincopen",
+        "srdf_path": "manyforge_example_models/models/pincopen/pincopen.srdf",
+        "srdf_projection_kind": "identity",
+        "urdf_path": "manyforge_example_models/models/pincopen/pincopen.urdf",
+        "urdf_projection_kind": "identity"
+      },
+      "component_descriptor": "manyforge_example_models/models/pincopen/component.yaml"
+    },
+    {
       "catalog_source": "manyforge_deployment/resources/maintained/model_assets/realsense_d405.model_asset.json",
       "model_family_id": "realsense_d405",
       "model_asset_id": "realsense_d405",

@@ -18,6 +18,12 @@ In addition to the reference ROS image's files under `/usr/share/licenses/manyfo
 | `frontend/<node_modules location>/` | the `LICENSE*`, `LICENCE*`, `COPYING*` and `NOTICE*` files of each npm package below, verbatim | the package as `npm ci` installed it at image build time |
 | `frontend/packages.txt` | one line per npm package below: its `node_modules` location, name, version and the licence its `package.json` declares, marking packages that ship no licence file | the same packages |
 
+## PincOpen tool model
+
+The adapted Pollen Robotics model in `manyforge_example_models/models/pincopen/`
+is distributed under CC BY-SA 4.0. See the [source and changes](NOTICE)
+and [licence](manyforge_example_models/models/pincopen/licenses/PincOpen.txt).
+
 ## Composer frontend bundle
 
 The image holds the Composer frontend's production bundle (`manyforge_composer/frontend/dist`), which contains code of the

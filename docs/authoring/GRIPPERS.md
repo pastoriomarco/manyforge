@@ -292,7 +292,7 @@ commanded position, the command finishes and the controller's own result
 settles it, instead of the fingers being held short of the target. The tolerance is in the gripper's position unit (m
 or rad) and deliberately wide. Its default is the tool's lane row
 `gripper_stop_finish_tolerance` (about 5% of the stroke: Robotiq 2F-85
-0.04 rad, 2F-140 0.035 rad, xArm gripper 0.04 rad, Lite gripper 0.0004 m on
+0.04 rad, 2F-140 0.035 rad, PincOpen 0.055 rad, xArm gripper 0.04 rad, Lite gripper 0.0004 m on
 Mock). A position gripper's row can override it, from the Deployment's
 gripper settings ("Stop finish tolerance"; blank keeps the default) or as
 `"stop_finish_tolerance": <value>` (0 or more; 0 always cancels). Like other
@@ -306,7 +306,7 @@ tool has no controller manager of its own. Its launch
 (`isaac_gripper.launch.py`) publishes the tool's description. The tool's
 `lanes.isaac` row picks the transport (`gripper_transport`):
 
-- `ros_gripper_command` (Robotiq 2F-140): a ParallelGripperCommand action
+- `ros_gripper_command` (Robotiq 2F-140 and PincOpen): a ParallelGripperCommand action
   `<controller>/gripper_cmd`, served by a bridge that the tool's launch also
   runs; its parameters are the lane's `gripper_bridges/<model>.yaml`, named
   by the row's `gripper_bridge`. The row also has

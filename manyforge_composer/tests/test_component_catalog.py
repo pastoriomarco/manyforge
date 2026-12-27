@@ -703,12 +703,13 @@ def test_the_perception_component_of_the_bin_picking_example_is_offered() -> Non
     ]
     assert {entry["kind"] for entry in perception} == {"perception"}
     assert {entry["componentProfileId"] for entry in perception} == {"manyforge.perception"}
-    [entry] = perception
+    [entry] = [candidate for candidate in perception
+               if candidate["entryId"] == "mock_lite6_bin_pick_parts.scenario/bin_perception"]
     [row] = entry["components"]
     [mesh] = row["configuration"]["runtime_configuration"]["workpiece_model"]["meshes"]
     uri = mesh["mesh_resource_uri"]
-    expected = (catalog_module._REPOSITORY / "manyforge_example_models/models/giotto_marker"
-                / "giotto_marker_capped.obj")
+    expected = (catalog_module._REPOSITORY / "manyforge_example_models/models/markers"
+                / "marker_capped.obj")
     assert uri == str(expected.resolve())
     project = catalog_module._EXAMPLES / "mock_lite6_bin_pick_parts.scenario"
     [rebased] = [
@@ -717,4 +718,4 @@ def test_the_perception_component_of_the_bin_picking_example_is_offered() -> Non
     ]
     assert rebased["components"][0]["configuration"]["runtime_configuration"][
         "workpiece_model"]["meshes"][0]["mesh_resource_uri"] == (
-        "../../manyforge_example_models/models/giotto_marker/giotto_marker_capped.obj")
+        "../../manyforge_example_models/models/markers/marker_capped.obj")

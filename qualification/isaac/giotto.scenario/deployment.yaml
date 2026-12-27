@@ -98,7 +98,7 @@
         ],
         "position_m": [
           0.315,
-          0,
+          0.0,
           0.65
         ]
       },
@@ -113,6 +113,20 @@
             "component_id": "bin_camera"
           },
           "failed_mark_match_tolerance_m": 0.01,
+          "isaac_ros": {
+            "detector": {
+              "fit": "tiles",
+              "input_height": 720,
+              "input_width": 720,
+              "kind": "instance_masks",
+              "model_uri": "/var/lib/manyforge/models/rfdetr-seg-medium.onnx",
+              "score_threshold": 0.5
+            },
+            "foundationpose": {
+              "refine_model_uri": "/var/lib/manyforge/models/refine_model.onnx",
+              "score_model_uri": "/var/lib/manyforge/models/score_model.onnx"
+            }
+          },
           "max_instances": 16,
           "order_policy": "highest_first",
           "workpiece_model": {
@@ -206,7 +220,7 @@
                   }
                 ],
                 "mesh_id": "giotto_marker_capped",
-                "mesh_resource_uri": "../../../manyforge_example_models/models/giotto_marker/giotto_marker_capped.obj",
+                "mesh_resource_uri": "../../../manyforge_example_models/models/markers/marker_capped.obj",
                 "symmetry": {
                   "continuous_axes": [
                     "x"
@@ -237,7 +251,7 @@
                   "yellow_uncapped"
                 ],
                 "mesh_id": "giotto_marker_uncapped",
-                "mesh_resource_uri": "../giotto_markers_v1/obj/yellow_uncapped.obj",
+                "mesh_resource_uri": "../../../manyforge_example_models/models/markers/marker_uncapped.obj",
                 "symmetry": {
                   "continuous_axes": [],
                   "discrete_rotations_xyzw": [
@@ -255,7 +269,7 @@
                   "cap"
                 ],
                 "mesh_id": "giotto_cap",
-                "mesh_resource_uri": "../giotto_markers_v1/obj/cap.obj",
+                "mesh_resource_uri": "../../../manyforge_example_models/models/markers/cap.obj",
                 "symmetry": {
                   "continuous_axes": [],
                   "discrete_rotations_xyzw": [
@@ -271,20 +285,6 @@
             ],
             "model_id": "giotto_markers_v1",
             "model_revision": "1.0.0"
-          },
-          "isaac_ros": {
-            "detector": {
-              "kind": "instance_masks",
-              "fit": "tiles",
-              "input_height": 720,
-              "input_width": 720,
-              "model_uri": "/var/lib/manyforge/models/rfdetr-seg-medium.onnx",
-              "score_threshold": 0.5
-            },
-            "foundationpose": {
-              "refine_model_uri": "/var/lib/manyforge/models/refine_model.onnx",
-              "score_model_uri": "/var/lib/manyforge/models/score_model.onnx"
-            }
           }
         },
         "runtime_kind": "perception"
@@ -367,7 +367,7 @@
       },
       "frame_prefix": "",
       "lanes": {
-        "mock": {
+        "isaac": {
           "initial_joint_positions_rad": [
             0.0,
             0.0,
@@ -377,7 +377,7 @@
             0.0
           ]
         },
-        "isaac": {
+        "mock": {
           "initial_joint_positions_rad": [
             0.0,
             0.0,

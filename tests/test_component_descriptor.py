@@ -25,6 +25,7 @@ ROBOTS = {
 }
 TOOLS = {
     "lite_gripper": "ufactory.lite_gripper",
+    "pincopen": "pollen.pincopen",
     "xarm_gripper": "ufactory.xarm_gripper",
     "robotiq_2f_140": "robotiq.robotiq_2f_140",
     "robotiq_2f_85": "robotiq.robotiq_2f_85",

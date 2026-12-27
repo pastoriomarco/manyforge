@@ -1,0 +1,20 @@
+# PincOpen Mock controller template for a 150 Hz manager.
+# The generator supplies the controller name and commanded joint.
+/**/controller_manager:
+  ros__parameters:
+    update_rate: 150
+    enforce_command_limits: false
+    hardware_components_initial_state:
+      shutdown_on_initial_state_failure: true
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+    __controller__:
+      type: parallel_gripper_action_controller/GripperActionController
+
+/**/__controller__:
+  ros__parameters:
+    joint: __gripper_joint__
+    goal_tolerance: 0.01
+    stall_velocity_threshold: 0.001
+    stall_timeout: 1.0
+    allow_stalling: false

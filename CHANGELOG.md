@@ -58,8 +58,15 @@ formats; such changes are listed explicitly.
   `isaac_joint_state_effort` transport can state `state_rate_hz` in its
   `lanes.isaac` row to be included in signal recordings.
 
+### Added
+
+- PincOpen gripper component, with the Mock example
+  `mock_lite6_pincopen_bin_picking`.
+
 ### Changed
 
+- The capped marker mesh moved. Repoint saved Scenarios that use the old path
+  to `manyforge_example_models/models/markers/marker_capped.obj`.
 - Closing an ended operation is its own command, `close_operation`, between
   the Program engine and the execution host, and is no longer a recovery
   action. The execution command, its reply and the engine link have new schema
