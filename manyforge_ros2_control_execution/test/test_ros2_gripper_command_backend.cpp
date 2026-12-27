@@ -273,6 +273,8 @@ TEST(Ros2GripperCommandBackendTest, RebindFeedbackIsGatedUntilActivation) {
   const auto topic = "/manyforge_rebind_feedback_" + unique_suffix();
   auto config = isaac_gripper_config(topic + "/commands");
   config.state_topic = topic;
+  config.local_joint_states_topic = topic + "/joint_states";
+  JointStateSubscriber output(config.local_joint_states_topic, rclcpp::SensorDataQoS());
   config.state_joint_name = "finger_joint";
   backend.configure_gripper_action("tool", config, 1'000'000'000);
   auto stage = backend.stage_ros_rebind(candidate);
@@ -289,9 +291,26 @@ TEST(Ros2GripperCommandBackendTest, RebindFeedbackIsGatedUntilActivation) {
   } candidate_stop{candidate};
   candidate->start();
   owner->start();
+  ASSERT_TRUE(output.wait_for_publisher());
+  ASSERT_TRUE(wait_for_gripper_fact([&] { return publisher->get_subscription_count() >= 3; }));
+  sensor_msgs::msg::JointState sample;
+  sample.name = {"finger_joint"};
+  sample.position = {0.10};
+  sensor_msgs::msg::JointState forwarded;
+  // DDS discovery is asymmetric. Warm up both directions, then join
+  // the old owner and drain its samples before checking the exact count.
+  ASSERT_TRUE(wait_for_gripper_fact([&] {
+    if (output.take(forwarded)) return true;
+    publisher->publish(sample);
+    return false;
+  }));
+  EXPECT_EQ(forwarded.position, sample.position);
   ASSERT_TRUE(owner->notify_owner());
   ASSERT_TRUE(wait_for_gripper_fact([&] { return owner->executor_fault().has_value(); }));
   owner->quiesce();
+  for (int i = 0; i < 5 && output.take(forwarded); ++i) {}
+  const auto before = backend.gripper_transport_readiness("tool").feedback_messages_received;
+  ASSERT_GT(before, 0U);
   bool invoked = false;
   EXPECT_FALSE(backend.commit_ros_rebind_with(stage, [](void *context) noexcept {
     *static_cast<bool *>(context) = true;
@@ -301,19 +320,21 @@ TEST(Ros2GripperCommandBackendTest, RebindFeedbackIsGatedUntilActivation) {
   EXPECT_TRUE(Ros2GripperCommandBackendTestPeer::publisher_open(old_leaf));
   ASSERT_TRUE(backend.commit_ros_rebind(stage).ok());
   EXPECT_TRUE(Ros2GripperCommandBackendTestPeer::publisher_retired(old_leaf));
-  sensor_msgs::msg::JointState sample;
-  sample.name = {"finger_joint"};
   sample.position = {0.25};
-  ASSERT_TRUE(wait_for_gripper_fact([&] {
-    publisher->publish(sample);
-    return observed.load() > 0;
-  }));
-  EXPECT_EQ(backend.gripper_transport_readiness("tool").feedback_messages_received, 0U);
+  observed = 0;
+  publisher->publish(sample);
+  ASSERT_TRUE(wait_for_gripper_fact([&] { return observed.load() > 0; }));
+  std::this_thread::sleep_for(100ms);
+  EXPECT_FALSE(output.take(forwarded));
+  EXPECT_EQ(backend.gripper_transport_readiness("tool").feedback_messages_received, before);
   ASSERT_TRUE(backend.activate_ros_rebind(stage).ok());
-  ASSERT_TRUE(wait_for_gripper_fact([&] {
-    publisher->publish(sample);
-    return backend.gripper_transport_readiness("tool").feedback_messages_received > 0;
-  }));
+  sample.position = {0.35};
+  publisher->publish(sample);
+  ASSERT_TRUE(wait_for_gripper_fact([&] { return output.take(forwarded); }));
+  EXPECT_EQ(forwarded.position, sample.position);
+  EXPECT_EQ(backend.gripper_transport_readiness("tool").feedback_messages_received, before + 1U);
+  std::this_thread::sleep_for(100ms);
+  EXPECT_FALSE(output.take(forwarded));
   backend.shutdown();
   candidate->quiesce();
 }
@@ -401,6 +422,85 @@ TEST(Ros2GripperCommandBackendTest,
   EXPECT_FALSE(configured.ready);
   EXPECT_EQ(configured.reason_codes,
             std::vector<std::string>{"gripper_action_server_unavailable"});
+}
+
+TEST(Ros2GripperCommandBackendTest, OrdinaryActionToolLeavesJointStateProducerAlone) {
+  // Mock and Real use ordinary action transport with their own joint states.
+  const auto prefix = "/manyforge_ordinary_tool_" + unique_suffix();
+  auto sink = std::make_shared<RecordingExecutionStateSink>();
+  core::FakeClock clock;
+  core::ManualScheduler scheduler;
+  auto resources = test_transport_resources(sink, clock, "arm");
+  Ros2GripperCommandBackend backend(resources, sink, clock, scheduler, false);
+  TestTransportLifetime lifetime(*resources, backend);
+  Ros2GripperActionConfig config;
+  config.state_freshness_timeout_s = 1.0;
+  config.action_name = prefix + "/gripper_cmd";
+  config.state_topic = prefix + "/joint_states";
+  config.state_joint_name = "finger_joint";
+  backend.configure_gripper_action("tool", config, 1'000'000'000);
+  backend.complete_ros_configuration();
+  lifetime.start();
+  JointStateSubscriber output(config.state_topic, rclcpp::SensorDataQoS());
+  EXPECT_FALSE(output.wait_for_publisher());
+  EXPECT_EQ(resources->node()->count_subscribers(config.state_topic), 1U);
+}
+
+TEST(Ros2GripperCommandBackendTest, IsaacToolForwardsOnlyMeasuredDriveJoint) {
+  for (const bool bridged : {false, true}) {
+    SCOPED_TRACE(bridged);
+    const auto prefix = "/manyforge_tool_tf_" + unique_suffix();
+    auto sink = std::make_shared<RecordingExecutionStateSink>();
+    core::FakeClock clock;
+    core::ManualScheduler scheduler;
+    auto resources = test_transport_resources(sink, clock, "arm");
+    Ros2GripperCommandBackend backend(resources, sink, clock, scheduler, false);
+    TestTransportLifetime lifetime(*resources, backend);
+    auto config = isaac_gripper_config(prefix + "/commands");
+    if (bridged) {
+      config.transport_kind = "ros_gripper_command";
+      config.action_name = prefix + "/gripper_cmd";
+      config.completion_policy = "position_reached";
+    }
+    config.state_topic = prefix + "/shared";
+    config.state_joint_name = "finger_joint";
+    config.local_joint_states_topic = prefix + "/joint_states";
+    backend.configure_gripper_action("tool", config, 1'000'000'000);
+    backend.complete_ros_configuration();
+    lifetime.start();
+    JointStateSubscriber output(config.local_joint_states_topic, rclcpp::SensorDataQoS());
+    JointStatePublisher input(config.state_topic);
+    ASSERT_TRUE(output.wait_for_publisher());
+    ASSERT_TRUE(input.wait_for_subscription());
+    sensor_msgs::msg::JointState result;
+    input.publish({"arm"}, {0.5});
+    input.publish({"finger_joint", "finger_joint"}, {0.5, 0.6});
+    input.publish({"finger_joint", "arm"}, {0.5});
+    input.publish({"finger_joint"}, {std::numeric_limits<double>::quiet_NaN()});
+    std::this_thread::sleep_for(100ms);
+    EXPECT_FALSE(output.take(result));
+    ASSERT_TRUE(wait_for_gripper_fact([&] {
+      if (output.take(result)) return true;
+      input.publish({"arm", "finger_joint", "mimic"}, {0.7, 0.115, -0.115});
+      return false;
+    }));
+    EXPECT_EQ(result.name, std::vector<std::string>{"finger_joint"});
+    EXPECT_EQ(result.position, std::vector<double>{0.115});
+    EXPECT_GT(result.header.stamp.sec, 0);
+    EXPECT_TRUE(result.velocity.empty());
+    EXPECT_TRUE(result.effort.empty());
+    std::this_thread::sleep_for(100ms);
+    for (int i = 0; i < 5 && output.take(result); ++i) {}
+    std::this_thread::sleep_for(100ms);
+    EXPECT_FALSE(output.take(result));
+    const auto status = backend.gripper_transport_readiness("tool");
+    if (bridged) {
+      EXPECT_EQ(status.feedback_messages_received, 0U);
+      EXPECT_FALSE(status.command_path_ready);
+    } else {
+      EXPECT_GT(status.feedback_samples_matched, 0U);
+    }
+  }
 }
 
 TEST(Ros2GripperCommandBackendTest,

@@ -730,16 +730,33 @@ Ros2GripperCommandBackend::create_ros_entities(
     (void)entities.command_matches->compare_exchange_strong(
         unobserved, initial_count, std::memory_order_acq_rel);
   }
-  if (!runtime->config.state_topic.empty() &&
-      (runtime->config.transport_kind == "isaac_joint_state_effort" ||
-       runtime->config.actuation_kind ==
-           core::GripperActuationKind::kPneumatic)) {
+  const bool raw_feedback = runtime->config.transport_kind == "isaac_joint_state_effort" ||
+                            runtime->config.actuation_kind == core::GripperActuationKind::kPneumatic;
+  const auto &local_topic = runtime->config.local_joint_states_topic;
+  if (!runtime->config.state_topic.empty() && (raw_feedback || !local_topic.empty())) {
+    using State = sensor_msgs::msg::JointState;
     const std::weak_ptr<GripperRuntime> weak_runtime = runtime;
     const auto gate = entities.callbacks_enabled;
+    // The ordinary callback group serializes this sample. Its publisher
+    // follows the subscription through transport replacement and teardown.
+    rclcpp::Publisher<State>::SharedPtr local;
+    std::shared_ptr<State> sample;
+    if (!local_topic.empty()) {
+      if (local_topic == runtime->config.state_topic)
+        throw std::invalid_argument("the gripper cannot forward joint states to its input");
+      local = owner->retain_entity(node->create_publisher<State>(
+          local_topic, rclcpp::SensorDataQoS().keep_last(1)));
+      sample = std::make_shared<State>();
+      sample->name = {runtime->config.state_joint_name};
+      sample->position.resize(1);
+    }
+    rclcpp::QoS qos = rclcpp::SystemDefaultsQoS();
+    if (!raw_feedback) qos = rclcpp::SensorDataQoS().keep_last(1);
     entities.joint_state_sub =
-        node->create_subscription<sensor_msgs::msg::JointState>(
-            runtime->config.state_topic, rclcpp::SystemDefaultsQoS(),
-            [weak_runtime, gate](const sensor_msgs::msg::JointState::SharedPtr msg) {
+        node->create_subscription<State>(
+            runtime->config.state_topic, qos,
+            [weak_runtime, gate, local, raw_feedback, clock = node->get_clock(),
+             sample](const State::SharedPtr msg) {
               if (gate && !gate->load(std::memory_order_acquire)) return;
               const auto runtime = weak_runtime.lock();
               if (!runtime || !msg) {
@@ -750,6 +767,18 @@ Ros2GripperCommandBackend::create_ros_entities(
                 return;
               }
               const auto position = position_for_joint(*msg, observed_joint);
+              // Isaac stamps the articulation in simulation time. The arm TF
+              // and depth frames use host time. Never refresh from a target
+              // or timer, and never turn raw Isaac state into action feedback.
+              const auto forward = [&] {
+                if (!local || !position || msg->name.size() != msg->position.size() ||
+                    std::count(msg->name.begin(), msg->name.end(), observed_joint) != 1)
+                  return;
+                sample->position.front() = *position;
+                local->publish(*sample);
+              };
+              if (local) sample->header.stamp = clock->now();
+              if (!raw_feedback) return forward();
               std::uint64_t command_id = 0;
               std::chrono::steady_clock::time_point observed_at{};
               // Liveness: lock-free, no allocation.
@@ -776,6 +805,7 @@ Ros2GripperCommandBackend::create_ros_entities(
                 command_id = runtime->command_id;
                 observed_at = *runtime->observed_at;
               }
+              forward();
               // The signal recorder's gripper row: a fixed copy, written only
               // when position, effort or command changed (OD-550 (4)).
               if (runtime->signal_section) {

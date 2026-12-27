@@ -103,6 +103,9 @@ struct Ros2GripperActionConfig {
   /// goal finish instead of cancelling it (the stock parallel gripper action
   /// controller never answers a cancel that races its own success). 0 always cancels.
   double stop_finish_tolerance{};
+  /// Isaac only. The tool's robot_state_publisher derives mimic transforms
+  /// from its measured drive joint. Empty leaves the existing producer alone.
+  std::string local_joint_states_topic{};
 };
 
 struct Ros2GripperLifecycleResult {

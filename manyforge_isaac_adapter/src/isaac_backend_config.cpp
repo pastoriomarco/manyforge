@@ -104,6 +104,8 @@ void configure_isaac_gripper_action(
   gripper_config.feedback_rate_hz = facts.feedback_rate_hz;
   gripper_config.command_topic = facts.command_topic;
   gripper_config.state_topic = facts.state_topic;
+  gripper_config.local_joint_states_topic =
+      roboplan_backend::retained_ros2_control_scoped_name(runtime_namespace, "joint_states");
   // Resolve the commanded coordinate from this target, as for its state.
   const auto &joint = *value.resources.front().source_joint_name;
   gripper_config.command_joint_names = {joint};
