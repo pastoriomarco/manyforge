@@ -11,6 +11,8 @@ formats; such changes are listed explicitly.
 
 ### Fixed
 
+- Starting with `--project` now accepts Scenarios with an occupancy map,
+  an assistant or a data exchange component alongside ros2_control.
 - In Isaac Sim, namespaced gripper bridges now load their configured joint
   mappings. The Robotiq 2F-140 requires feedback from all six joints and
   completes a command only when all six have reached their targets.
