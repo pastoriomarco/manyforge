@@ -15986,6 +15986,18 @@ INSTANTIATE_TEST_SUITE_P(Blend, JoinedExecutionTest,
                                            JoinedEnding::SceneBeforeJoin, JoinedEnding::GoalMovedRechecked,
                                            JoinedEnding::SceneRechecked, JoinedEnding::GoalMovedUnchecked));
 
+// A cancelled preparation is retired only after its thread has ended; until
+// then the Kernel answers false and its owner asks again.
+bool retire_cancelled_preparation(ExecutionKernel& kernel, std::uint64_t candidate) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  for (;;) {
+    const auto retired = kernel.RetireCancelledPreparedMotion(candidate);
+    if (!retired.ok() || retired.value()) return retired.ok();
+    if (std::chrono::steady_clock::now() > deadline) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
 TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeoverProofOrReplan) {
   class ScheduledExecution final : public KernelReplacementCommitExecution {
    public:
@@ -16181,8 +16193,7 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
     ASSERT_TRUE(observed.ok());
     ASSERT_EQ(observed.value().state, ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed);
     ASSERT_TRUE(robot.CancelPreparedMotion(refused.value()).ok());
-    const auto retired = robot.RetireCancelledPreparedMotion(refused.value());
-    ASSERT_TRUE(retired.ok() && retired.value());
+    ASSERT_TRUE(retire_cancelled_preparation(robot, refused.value()));
     EXPECT_EQ(stale->state(), ExecutionDispatchToken::State::kFenced);
     EXPECT_EQ(backend->replacements, 0);
     EXPECT_TRUE(robot.JoinedPathStatus(81U).status == PreparedJoin::kReady);
@@ -16267,8 +16278,7 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
     EXPECT_EQ(robot.get_status().execution_id, first.value());
     EXPECT_EQ(robot.get_status().state, ExecutionState::kExecuting);
     ASSERT_TRUE(robot.CancelPreparedMotion(candidate.value()).ok());
-    const auto released = robot.RetireCancelledPreparedMotion(candidate.value());
-    ASSERT_TRUE(released.ok() && released.value());
+    ASSERT_TRUE(retire_cancelled_preparation(robot, candidate.value()));
     backend->complete();
     ASSERT_TRUE(robot.wait_for_completion(2'000'000'000));
     robot.unsubscribe_events(listener);
@@ -16330,8 +16340,7 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
       EXPECT_EQ(rejected.value().replacement->phase, PreparedMotionReplacementPhaseDTO::kNoEffect);
       EXPECT_TRUE(HasReason(*rejected.value().error, ErrorReason::controller_result_failed));
       ASSERT_TRUE(robot.CancelPreparedMotion(second.value()).ok());
-      const auto released = robot.RetireCancelledPreparedMotion(second.value());
-      ASSERT_TRUE(released.ok() && released.value());
+      ASSERT_TRUE(retire_cancelled_preparation(robot, second.value()));
       EXPECT_EQ(robot.get_status().state, ExecutionState::kExecuting);
     }
     backend->complete();
@@ -16365,8 +16374,7 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
     EXPECT_EQ(ended.execution_id, first.value());
     ASSERT_TRUE(ended.fact && ended.fact->error);
     EXPECT_EQ(ended.fact->error->code, kErrorExecutionTimeout);
-    const auto released = robot.RetireCancelledPreparedMotion(second.value());
-    EXPECT_TRUE(released.ok() && released.value());
+    EXPECT_TRUE(retire_cancelled_preparation(robot, second.value()));
   }
 }
 
@@ -16478,8 +16486,7 @@ TEST_F(ExecutionKernelTest, BlendedCartesianPathKeepsItsPointTimesForResume) {
             2U);
 
   ASSERT_TRUE(robot.CancelPreparedMotion(candidate.value()).ok());
-  const auto released = robot.RetireCancelledPreparedMotion(candidate.value());
-  EXPECT_TRUE(released.ok() && released.value());
+  EXPECT_TRUE(retire_cancelled_preparation(robot, candidate.value()));
   planner.on_plan = {};
   context.on_validate = {};
   context.next_validation = ValidationResultDTO{true, {}};
