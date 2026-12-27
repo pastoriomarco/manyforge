@@ -8,8 +8,8 @@ validated fasteners, wiring clearance, mass properties or load rating.
 
 Derived from [Pollen Robotics PincOpen](https://github.com/pollen-robotics/PincOpen/tree/1b5a3dc83cb4eae042d535bda3765b9e12a9b8a7)
 under CC BY-SA 4.0, see licenses/PincOpen.txt. The model mirrors and groups
-the published STLs, converts mm to m and uses per-part convex hulls for
-collision. Omitted internal cam and driving rods are approximated by a
+the published STLs and converts mm to m. The jaws use recessed collision
+meshes. The other links use convex collision meshes. Omitted internal cam and driving rods are approximated by a
 fixed transmission envelope. Six moving links describe the two output
 parallelograms. Pins, bearings and fasteners are omitted.
 
@@ -26,17 +26,24 @@ Self-collision exclusions cover linkage interfaces and finger contact.
 
 The fixed housing collision mesh is expressed relative to po_tcp with the
 inverse TCP offset to give the carried marker an unambiguous rigid parent.
-The fixed housing keeps its physical position. The collision meshes are
-outer convex approximations of the original hulls, with each source vertex
-checked for containment after conversion to float32.
+The fixed housing keeps its physical position.
 
 ## Mesh fidelity
 
-The seven visual meshes were reduced by quadric edge collapse with normal
-and topology preservation. The complete STL set fell from 16,079,276 to
-1,980,376 bytes. All seven collision files and the URDF and SRDF stayed
-byte-identical. Across 111 equally spaced joint positions from 0 to 1.1 rad,
-the 1,594 transformed collision vertices showed zero displacement.
+Each stock jaw uses one closed, concave collision mesh with 528 triangles
+(26,484 bytes). The right jaw mirrors the left across local Y with reversed
+triangle winding. Both the transverse grip recess and the longitudinal
+groove remain open. Converting the whole jaw to a convex hull fills them.
+
+At local X = 25.27 mm and Z = 0, the left jaw's inner collision face is
+at Y = −9.598 mm and the visual face at −9.583 mm. At X = 35 mm on the
+same line the faces are at −10.755 and −10.707 mm. The right jaw has
+the opposite Y signs. These are sample sections. Isaac Sim uses separate
+convex segments that approximate the transverse recess and bridge the
+longitudinal groove. Compare the simulated contacts separately.
+
+The complete set of 14 STLs occupies 1,966,376 bytes.
+The visual reduction and the collision meshes were checked separately.
 
 For each visual surface, the comparison sampled every vertex and triangle
 centroid plus 150,000 points by area (seed 42), measuring distance to the

@@ -107,7 +107,7 @@
         "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_left_inner_visual.stl"
       },
       {
-        "content_digest": "sha256:ebca9abf7cb99065a2d7d40a16cc0a5ade5a19069b1ee1bad1e8a6735df432c9",
+        "content_digest": "sha256:13dbfa553921fc1a587d95df239b0f8592c1b252372ec832f46f6fd92d548291",
         "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_left_jaw_collision.stl"
       },
       {
@@ -131,7 +131,7 @@
         "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_inner_visual.stl"
       },
       {
-        "content_digest": "sha256:5eee47d0232faadf50f3291e33c303ab62f60457465b2de946b698002f2e85f3",
+        "content_digest": "sha256:8baf382bc06814e3c891a8f6944158004eec24fb0896328b33178cd4a7247506",
         "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_jaw_collision.stl"
       },
       {
