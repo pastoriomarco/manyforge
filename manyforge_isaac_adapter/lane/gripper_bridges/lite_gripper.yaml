@@ -1,4 +1,4 @@
-manyforge_isaac_gripper_action_bridge:
+/**/manyforge_isaac_gripper_action_bridge:
   ros__parameters:
     action_name: /lite_gripper_controller/gripper_cmd
     command_topic: /isaac_joint_commands_gripper

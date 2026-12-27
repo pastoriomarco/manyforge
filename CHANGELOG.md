@@ -11,6 +11,9 @@ formats; such changes are listed explicitly.
 
 ### Fixed
 
+- In Isaac Sim, namespaced gripper bridges now load their configured joint
+  mappings. The Robotiq 2F-140 requires feedback from all six joints and
+  completes a command only when all six have reached their targets.
 - An older recovery state of an operation could replace a newer one. This
   could make **Move until signal** fail with
   `motion_interrupt_operation_retained` (`stopped_not_closed`) after the robot

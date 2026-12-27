@@ -201,8 +201,10 @@ IsaacGripperFacts isaac_gripper_facts(const roboplan_backend::ModelLaneRow &row,
            core::ProblemKind::missing);
     try {
       const auto bridge = YAML::Load(read_file(*facts.bridge_parameters_file));
-      const auto params = bridge["manyforge_isaac_gripper_action_bridge"]["ros__parameters"];
-      facts.feedback_rate_hz = 1.0 / params["publish_period_s"].as<double>(0.05);
+      const auto node = bridge["/**/manyforge_isaac_gripper_action_bridge"];
+      if (!node) fail("lanes.isaac.gripper_bridge", core::ProblemKind::missing);
+      const auto params = node["ros__parameters"];
+      facts.feedback_rate_hz = 1.0 / params["publish_period_s"].as<double>();
     } catch (const YAML::Exception &error) {
       fail("lanes.isaac.gripper_bridge", core::ProblemKind::syntax, error.what());
     }

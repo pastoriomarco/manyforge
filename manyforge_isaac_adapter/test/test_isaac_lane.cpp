@@ -6,6 +6,9 @@
 #include <manyforge_isaac_adapter/isaac_lane.hpp>
 #include <manyforge_roboplan/controller_launch_artifacts.hpp>
 
+#include <unistd.h>
+
+#include <filesystem>
 #include <fstream>
 #include <optional>
 #include <sstream>
@@ -169,6 +172,23 @@ TEST(IsaacRows, GripperCommandToolRunsItsBridge) {
   EXPECT_EQ(facts.feedback_rate_hz, 20.0);
   EXPECT_EQ(*facts.bridge_parameters_file,
             settings().lane_dir / "gripper_bridges" / "robotiq_2f_140.yaml");
+}
+
+TEST(IsaacRows, RequiresTheNamespacedBridgeParameters) {
+  auto config = settings();
+  config.lane_dir = std::filesystem::temp_directory_path() /
+                    ("manyforge_isaac_bridge_" + std::to_string(::getpid()));
+  const auto folder = config.lane_dir / "gripper_bridges";
+  std::filesystem::create_directories(folder);
+  const auto file = folder / "robotiq_2f_140.yaml";
+  std::ofstream(file) << "manyforge_isaac_gripper_action_bridge:\n"
+                         "  ros__parameters:\n    publish_period_s: 0.025\n";
+  expect_problem([&] { static_cast<void>(isaac_gripper_facts(robotiq_row(), config)); },
+                 "lanes.isaac.gripper_bridge", core::ProblemKind::missing);
+  std::ofstream(file) << "/**/manyforge_isaac_gripper_action_bridge:\n"
+                         "  ros__parameters:\n    publish_period_s: 0.025\n";
+  EXPECT_EQ(isaac_gripper_facts(robotiq_row(), config).feedback_rate_hz, 40.0);
+  std::filesystem::remove_all(config.lane_dir);
 }
 
 TEST(IsaacRows, EffortToolHasNoBridge) {

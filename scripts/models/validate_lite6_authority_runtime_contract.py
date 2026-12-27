@@ -286,8 +286,8 @@ def validate_static_artifacts(
 
     bridge_document = _load_yaml(gripper_bridge)
     bridge_node = _mapping(
-        bridge_document.get("manyforge_isaac_gripper_action_bridge"),
-        label="manyforge_isaac_gripper_action_bridge",
+        bridge_document.get("/**/manyforge_isaac_gripper_action_bridge"),
+        label="/**/manyforge_isaac_gripper_action_bridge",
     )
     bridge_params = _mapping(
         bridge_node.get("ros__parameters"),

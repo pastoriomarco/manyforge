@@ -1,4 +1,4 @@
-manyforge_isaac_gripper_action_bridge:
+/**/manyforge_isaac_gripper_action_bridge:
   ros__parameters:
     action_name: /robotiq_gripper_controller/gripper_cmd
     command_topic: /isaac_gripper_state

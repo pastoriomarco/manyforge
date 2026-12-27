@@ -130,3 +130,55 @@ def test_owned_nodes_disable_external_library_log_files() -> None:
             keyword.value for keyword in node.keywords if keyword.arg == "ros_arguments"
         )
         assert ast.literal_eval(arguments) == ["--disable-external-lib-logs"]
+
+
+def _configured_bridges():
+    import yaml
+
+    models = _PACKAGE_ROOT.parent / "manyforge_example_models" / "models"
+    for card in sorted(models.glob("*/component.yaml")):
+        lane = yaml.safe_load(card.read_text()).get("lanes", {}).get("isaac", {})
+        if lane and "gripper_bridge" in lane:
+            yield pytest.param(lane, id=card.parent.name)
+
+
+@pytest.mark.parametrize("lane", list(_configured_bridges()))
+def test_namespaced_bridge_receives_shipped_linkage(tmp_path: Path, lane: dict) -> None:
+    import rclpy
+    import yaml
+
+    from manyforge_ros_bringup.isaac_gripper_action_bridge import IsaacGripperActionBridge
+
+    values = _bridge_values()
+    values.update(
+        gripper_bridge_parameters=str(_BRIDGE_FILE.parent / lane["gripper_bridge"]),
+        gripper_action_name=lane["controller"] + "/gripper_cmd",
+        gripper_command_topic=lane["command_topic"],
+        gripper_state_topic=lane["state_topic"],
+    )
+    module = _load_launch_module()
+    context = _context(module, tmp_path, **values)
+    bridge = module._launch_setup(context)[1]
+    path, overrides = evaluate_parameters(context, bridge._Node__parameters)
+    expected = yaml.safe_load(Path(str(path)).read_text())[
+        "/**/manyforge_isaac_gripper_action_bridge"
+    ]["ros__parameters"]
+    args = ["--ros-args", "-r", f"__ns:={_NAMESPACE}", "--params-file", str(path)]
+    for name, value in overrides.items():
+        args.extend(["-p", f"{name}:={value}"])
+    rclpy.init(args=args)
+    try:
+        node = IsaacGripperActionBridge()
+        try:
+            assert node.get_namespace() == _NAMESPACE
+            assert node.get_parameter("action_name").value == overrides["action_name"]
+            # The built-in default checks only the master. Shipped
+            # linkages also require feedback from mimic joints.
+            assert expected["completion_joint_names"] != ["finger_joint"]
+            for key in ("command_joint_names", "completion_joint_names",
+                        "completion_multipliers", "completion_offsets"):
+                assert list(node.get_parameter(key).value) == expected[key]
+        finally:
+            node.destroy_node()
+    finally:
+        rclpy.shutdown()
