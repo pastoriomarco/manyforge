@@ -295,6 +295,37 @@ describe('component model v2 presentation', () => {
     expect(ageText(2_500_000)).toBe('3 ms');
   });
 
+  it('names the blocked pair for a failed candidate without treating clearance as contact', () => {
+    const cause = { code: 'ik_failed', producer: 'planner', reason: 'native_ik_collision' };
+    const pair = { collision_body_a: 'left jaw', collision_body_b: 'part 1.3',
+      failure_stage: 'approach', candidate_index: 0 };
+    const blocked = { code: 'no_feasible_candidate', producer: 'runner', cause,
+      details: { ...pair, classification: 'contact' } };
+    expect(typedErrorText(blocked)).toBe('left jaw touches part 1.3');
+    expect(typedErrorText({ ...blocked, cause: { code: 'invariant_violation', producer: 'kernel',
+      reason: 'carried_object_physical_parent_ambiguous' } }))
+      .toBe('Multiple rigid bodies could carry the object');
+    expect(runEndPresentation({ end_reason: 'failed',
+      details: { node_instance_id: 'pick_part.plan', error: blocked } }).text)
+      .toBe('Ended by failure at pick_part.plan: left jaw touches part 1.3');
+    expect(typedErrorText({ ...blocked, details: { ...pair, collision_body_b: 'the occupancy map',
+      classification: 'clearance' } })).toBe('left jaw is too close to the occupancy map');
+    expect(typedErrorText({ ...blocked, details: { ...pair, classification: 'clearance' },
+      cause: { ...cause, external_text: { text: 'outside', cut: true } } }))
+      .toBe('left jaw is too close to part 1.3 · "outside" (cut)');
+    // An incomplete pair cannot support a claim about a specific object.
+    expect(typedErrorText({ ...blocked, details: { ...blocked.details, collision_body_a: '' } }))
+      .toBe('The collision check blocked this arm position');
+  });
+
+  it('describes a failed IK search without claiming that the grasp is out of reach', () => {
+    const cause = { code: 'ik_failed', producer: 'planner', reason: 'native_ik_no_solution' };
+    expect(typedErrorText({ code: 'no_feasible_candidate', cause, details: {} }))
+      .toBe('No arm position found for this grasp');
+    expect(typedErrorText({ code: 'other', cause, details: {} }))
+      .toBe(`other — cause: ${compact('ik_failed')}: ${compact('native_ik_no_solution')}`);
+  });
+
   it('renders a stop, a typed cause and an error reason from the catalogue plus the marked external text', () => {
     expect(stopText({ code: 'estop', since_ns: 1 })).toBe(compact('estop'));
     expect(stopText({ code: 'estop', since_ns: 1, vendor_code: 'C2' })).toBe(`${compact('estop')} (C2)`);
@@ -511,4 +542,28 @@ describe('ruleHoldMeeting (as the backend rule_hold_meets_program)', () => {
       blocked_reasons: [hold('execution_groups', ['robot'])] });
     expect(parsed.blocked_reasons[0]).toEqual(hold('execution_groups', ['robot']));
   });
+});
+
+it('reports only measured penetration of the actual blocking pair', () => {
+  const rule = { contact_present: true, contact_body_a: 'part', contact_body_b: 'jaw',
+    max_penetration_m: 0.002, penetration_depth_m: 0.000278 };
+  const path = (result: Record<string, unknown>) => typedErrorText({ code: 'validation_collision',
+    details: { collision_result: result, contact_rule: rule } });
+  expect(path({ first_failure_pair: ['jaw', 'part'] })).toBe('jaw touches part · overlap 0.3 mm');
+  for (const penetration_depth_m of [0, 0.00009]) {
+    expect(path({ first_failure_pair: ['jaw', 'part'], penetration_depth_m }))
+      .toBe('jaw touches part · overlap under 0.1 mm');
+  }
+  expect(path({ first_failure_pair: ['jaw', 'rim'] })).toBe('jaw touches rim');
+  expect(path({ first_pair: ['table', 'bin'] })).toBe('part touches jaw · overlap 0.3 mm');
+  expect(path({ first_failure_pair: ['jaw', 'part'], signed_clearance_m: 0.001 })).toBe('jaw is too close to part');
+  expect(typedErrorText({ code: 'no_feasible_candidate', details: { collision_body_a: 'jaw',
+    collision_body_b: 'rim', classification: 'contact', penetration_depth_m: 0.0015 } }))
+    .toBe('jaw touches rim · overlap 1.5 mm');
+});
+
+it('explains a Program binding outside its physical owner', () => {
+  expect(typedErrorText({
+    code: 'invariant_violation', reason: 'runtime_program_binding_crosses_physical_owner', details: {},
+  })).toBe('Internal consistency error: Program binding exceeds the component binding');
 });

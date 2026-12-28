@@ -1,9 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:57c7386935662ea9d3df9e4752b266261e0f1d4585e4ba71edd92b7c65f31745
+program_revision: sha256:14b60a59fcb607037aa8ba22e6ab906e7fc67af0d939b2c8b18347c2083f436f
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
-  content_version: 5.2.0
+  content_version: 5.3.0
 scene:
 - scene_resource_id: ground
   shape:

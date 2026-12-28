@@ -2644,7 +2644,8 @@ CollectCellFrameStateSources(const Composition &root,
         std::shared_ptr<const core::IObservedStateProvider>(channel, publication),
         SceneFrameCoordinateAuthority(bundle, channel_binding)),
         std::shared_ptr<const core::ObservedRobotStatePublication>(
-            channel, &publication->numeric_publication())});
+            channel, &publication->numeric_publication()),
+        channel_binding.value().capability_id.value() == "tool.gripper.command"});
   };
   const auto include_owner = [&](const Composition &view) {
     if (IsAdapterOnlyView(view)) return;  // no observed state channel
@@ -6586,7 +6587,7 @@ BuildProductComposition(CompositionBuildInput input) {
     // collision checks and planning; a component's state is stale exactly
     // while the host's stream registry classifies it stream-stale.
     primary->cell_model_state_sources = host_detail::CellModelStateSourcesOf(
-        collected, [health = host_component_stream_health()](
+        collected, input.model_map.kinematic_index(), [health = host_component_stream_health()](
                        const core::ControllableComponentId &component) {
           return health->Watch(component);
         });

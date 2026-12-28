@@ -360,7 +360,8 @@ def _body(config: StarterConfig, template: str, component_id: str, image: str, c
     return {
         "Image": image,
         "Cmd": cmd,
-        "Env": environment,
+        # The container user has no home: ROS logs go to /tmp.
+        "Env": [*environment, "ROS_LOG_DIR=/tmp/ros-log"],
         "User": config.container_user,
         "Labels": {"manyforge.component_id": component_id, "manyforge.template": template},
         "HostConfig": {
@@ -431,8 +432,6 @@ def realsense_start_body(config: StarterConfig, component_id: str, image: str, s
     if frame_prefix:                                       # empty: the driver's default, no prefix
         cmd += ["-p", f"tf_prefix:={frame_prefix}"]
     body = _body(config, "realsense_driver", component_id, image, cmd, host)
-    # The container user has no home: ROS logs go to /tmp, as the hand-eye container's.
-    body["Env"].append("ROS_LOG_DIR=/tmp/ros-log")
     if config.default_runtime_is_nvidia:
         body["Env"].append("NVIDIA_VISIBLE_DEVICES=void")
     return body
@@ -462,7 +461,6 @@ def handeye_start_body(config: StarterConfig, component_id: str, image: str,
     cmd = ["python3", "-m", "manyforge_handeye", "--ros-args",
            "-p", f"image_topic:={image_topic}", "-p", f"camera_info_topic:={camera_info_topic}"]
     body = _body(config, "handeye", component_id, image, cmd, host)
-    body["Env"].append("ROS_LOG_DIR=/tmp/ros-log")
     body["Env"].append("MANYFORGE_HANDEYE_PORT=0")
     if config.default_runtime_is_nvidia:
         body["Env"].append("NVIDIA_VISIBLE_DEVICES=void")

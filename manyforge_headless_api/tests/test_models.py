@@ -2266,12 +2266,13 @@ def test_runtime_control_audit_rows_pass_through_the_cycle_frame_unchanged():
     audit = [
         {
             "event_revision": 7,
-            "kind": "program_node_automatic_retry",
+            "kind": "program_motion_failed",
             "node_instance_id": "move.1",
-            "attempt": 2,
-            "max_attempts": 4,
-            "cause": "planning_no_effect",
-            "delay_s": 1.0,
+            "node_attempt_id": 1,
+            "scene_resource_id": None,
+            "error": {"code": "operation_failed", "message": "Operation failed"},
+            "retry_number": 2,
+            "retry_limit": 4,
         }
     ]
     frame = {

@@ -51,6 +51,12 @@ table P4ResolvedInputs {
   origins:[P4InputOrigin] (required);
 }
 
+/// The same Applied identity as P2RunCapture, fixed when the run opened.
+table P4AppliedModel {
+  graph_revision:string (required, capacity: "identity");
+  retained_bundle_id:string (required, capacity: "identity");
+}
+
 /// One finished node attempt (NodeAttemptRecord
 /// HR:162-222, I-133; OD-505 (71) adds `assessment`). Counted instant kinds
 /// succeed or fail without an entry (OD-455).
@@ -99,6 +105,12 @@ table P4NodeAttempt {
   /// blend A to B); absent when none did. The attempt batch carries it; the
   /// flight recorder leaves it absent.
   blend_joined_into:string (omittable, capacity: "identity");
+  /// One collision-rejected configuration, only on the failed attempt's
+  /// batch entry. Omitted from the flight recorder.
+  rejected_pose:RejectedPose (omittable);
+  pick_evidence:PickEvidence (omittable);
+  /// Absent on older rows, attempts without a rejected pose and flight-recorder copies.
+  applied_model:P4AppliedModel (omittable);
 }
 
 /// The answer of a trigger's output write that arrived after its motion's

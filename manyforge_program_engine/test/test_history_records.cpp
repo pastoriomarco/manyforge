@@ -852,6 +852,110 @@ TEST(HistoryRecords, FlightRecorderKeepsLast200) {
   EXPECT_EQ(rig.history.refused(), 0U);
 }
 
+TEST(HistoryRecords, FailedPickKeepsItsEvidenceAfterThePlanningFrameIsGone) {
+  Recorder rig;
+  auto facts = Facts(Outcome::failed);
+  facts.attempt = NodeAttempt{7U, "pick_1", 1U};
+  facts.node_id = "planning.plan_pick_sequence";
+  facts.error = TypedError::Make("no_feasible_candidate");
+  EXPECT_EQ(history_test::StoredAttempt(facts).find_object_member("pick_evidence"), nullptr);
+  rig.history.OpenRun(7U, {{"pick_1", facts.node_id}});
+  rig.history.AttemptStarted(facts.attempt);
+  {
+    flatbuffers::FlatBufferBuilder builder;
+    link::PickEvidenceBuilder evidence(builder);
+    evidence.add_scene_revision_id(42U);
+    evidence.add_attempted_count(2U);
+    evidence.add_candidate_count(4U);
+    evidence.add_roll_deg(-5.0);
+    builder.Finish(evidence.Finish());
+    facts.pick_evidence = KeepPickEvidence(*flatbuffers::GetRoot<link::PickEvidence>(builder.GetBufferPointer()));
+    ASSERT_TRUE(facts.pick_evidence);
+  }
+  rig.history.AttemptFinished(std::move(facts), false);
+  ASSERT_EQ(rig.sink.attempts.size(), 1U);
+  const auto &saved = At(rig.sink.attempts.front(), "pick_evidence");
+  EXPECT_EQ(At(saved, "roll_deg"), CanonicalValue(-5.0));
+  EXPECT_EQ(saved.find_object_member("straight_down"), nullptr);
+  EXPECT_EQ(rig.history.refused(), 0U);
+}
+
+TEST(HistoryRecords, RejectedPoseKeepsEveryJointOnlyOnTheFailedAttempt) {
+  const std::vector<std::string> names{"j1", "j2", "j3", "j4", "j5", "j6"};
+  const std::vector<double> positions{-0.5, 0.0, 0.25, 0.75, -1.0, 1.5};
+  const auto keep = [&](bool pick) {
+    flatbuffers::FlatBufferBuilder builder;
+    const auto joints = link::CreateRejectedJointPositions(builder, builder.CreateVectorOfStrings(names),
+                                               builder.CreateVector(positions));
+    const auto component = builder.CreateString("arm");
+    const auto gripper = link::CreateRejectedGripperPositions(builder,
+        builder.CreateVectorOfStrings(std::vector<std::string>{"drive"}),
+        builder.CreateVector(std::vector<double>{0.25}));
+    link::RejectedPoseBuilder pose(builder);
+    pose.add_component_id(component);
+    pose.add_joints(joints);
+    if (pick) {
+      pose.add_gripper_joints(gripper);
+      pose.add_candidate_index(0U);
+      pose.add_stage(link::PickCandidateStage::approach);
+    }
+    builder.Finish(pose.Finish());
+    return KeepRejectedPose(*flatbuffers::GetRoot<link::RejectedPose>(builder.GetBufferPointer()));
+  };
+  for (const bool pick : {false, true}) {
+    Recorder rig;
+    auto facts = Facts(Outcome::failed);
+    facts.attempt = NodeAttempt{7U, "move_1", 1U};
+    if (pick) facts.node_id = "planning.plan_pick_sequence";
+    facts.error = TypedError::Make(pick ? "no_feasible_candidate" : "ik_failed");
+    EXPECT_EQ(history_test::StoredAttempt(facts).find_object_member("rejected_pose"), nullptr);
+    rig.history.OpenRun(7U, {{"move_1", facts.node_id}});
+    rig.history.AttemptStarted(facts.attempt);
+    facts.rejected_pose = keep(pick);  // the source frame is gone before encoding
+    EXPECT_EQ(history_test::StoredAttempt(facts).find_object_member("applied_model"), nullptr);
+    facts.applied_model = std::make_shared<const AppliedModelFacts>(AppliedModelFacts{"graph-A", ""});
+    EXPECT_TRUE(AttemptRefusal(facts).has_value());
+    facts.applied_model = std::make_shared<const AppliedModelFacts>(
+        AppliedModelFacts{std::string(link::catalog::kIdentityBytes + 1U, 'g'), "bundle-A"});
+    EXPECT_TRUE(AttemptRefusal(facts).has_value());
+    facts.applied_model = std::make_shared<const AppliedModelFacts>(AppliedModelFacts{"graph-A", "bundle-A"});
+    rig.history.AttemptFinished(std::move(facts), false);
+    ASSERT_EQ(rig.sink.attempts.size(), 1U);
+    const auto &model = At(rig.sink.attempts.front(), "applied_model");
+    EXPECT_EQ(At(model, "graph_revision"), CanonicalValue("graph-A"));
+    EXPECT_EQ(At(model, "retained_bundle_id"), CanonicalValue("bundle-A"));
+    const auto *pose = rig.sink.attempts.front().find_object_member("rejected_pose");
+    ASSERT_NE(pose, nullptr);
+    EXPECT_EQ(At(*pose, "component_id"), CanonicalValue("arm"));
+    const auto &joints = At(*pose, "joints");
+    const auto &stored_names = At(joints, "joint_names").as_array();
+    const auto &stored_positions = At(joints, "positions_rad").as_array();
+    ASSERT_EQ(stored_names.size(), names.size());
+    ASSERT_EQ(stored_positions.size(), positions.size());
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      EXPECT_EQ(stored_names[i], CanonicalValue(names[i]));
+      EXPECT_EQ(stored_positions[i], CanonicalValue(positions[i]));
+    }
+    if (pick) {
+      const auto &tool = At(*pose, "gripper_joints");
+      EXPECT_EQ(At(tool, "joint_names").as_array().at(0), CanonicalValue("drive"));
+      EXPECT_EQ(At(tool, "positions_si").as_array().at(0), CanonicalValue(0.25));
+      EXPECT_EQ(At(*pose, "candidate_index"), CanonicalValue(0.0));
+      EXPECT_EQ(At(*pose, "stage"), CanonicalValue("approach"));
+    } else {
+      EXPECT_EQ(pose->find_object_member("gripper_joints"), nullptr);
+      EXPECT_EQ(pose->find_object_member("candidate_index"), nullptr);
+      EXPECT_EQ(pose->find_object_member("stage"), nullptr);
+    }
+    rig.history.SaveFlightRecorder(7U, FlightRecorderTrigger{"halt", std::nullopt, std::nullopt, 3U, std::nullopt});
+    ASSERT_FALSE(rig.sink.records.empty());
+    const auto &ring = At(rig.sink.records.back(), "attempts").as_array();
+    ASSERT_EQ(ring.size(), 1U);
+    EXPECT_EQ(ring.front().find_object_member("rejected_pose"), nullptr);
+    EXPECT_EQ(ring.front().find_object_member("applied_model"), nullptr);
+  }
+}
+
 // OD-665: only a joined blend's attempt row names B (`blend_joined_into`);
 // a row without a join, and the flight recorder's copy of a joined one,
 // carry no such member.

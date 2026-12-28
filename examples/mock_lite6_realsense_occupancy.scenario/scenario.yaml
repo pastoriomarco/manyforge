@@ -7,11 +7,11 @@
   "description": "Mock Lite6 with a real RealSense D435 on UFACTORY's camera bracket at the wrist, building the occupancy map (shown in the 3D view and used for collision checks) while the simulated arm sweeps the camera pose slowly over the table in front of it. Needs exactly one RealSense camera connected (with several, enter the camera's label serial in wrist_camera's camera.serial) and no robot. The camera itself does not move with the simulated arm, so keep it still and expect the map to follow the arm's displayed pose. Hand-eye calibration is not required for this test (require_accepted_handeye is off): the camera pose is the bracket's designed seat.",
   "members": {
     "deployment.yaml": "sha256:d2b19d54e2ed487e9d60cbd1e718dc27ccb10f703af39323e19606c3eb5d28c2",
-    "program.yaml": "sha256:fd5367106084697376d999d82fb8ee77a5e34e1bd8b0467564be11109fbee810"
+    "program.yaml": "sha256:4775889394cc5b2544f1f4058cd0e6a3b76c5eb5bc3e89fd20b82844ca608ad1"
   },
   "name": "mock_lite6_realsense_occupancy",
   "saved_status": {
-    "checked_content_digest": "sha256:93a4e7e1d449602f8e77357f195392f87303b40e5c2643c5d6c34911b4437e2e",
+    "checked_content_digest": "sha256:bf132d0801fe6d7b913b3c5e439ee2748a4fb3cc00898517a664dc8888267ec5",
     "last_known_status": "unknown",
     "manyforge_version": "0.5.0"
   },

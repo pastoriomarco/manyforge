@@ -42,12 +42,18 @@ using Object = CanonicalValue::Object;
 /// its P2AuditEvent written by the schema's writer. Cold (the JSON status).
 [[nodiscard]] CanonicalValue AuditJson(const AuditEvent &event) {
   static const int table = sj::TableIndex("P2AuditEvent");
-  link_input::Arena arena(1024U);
+  const auto *motion = std::get_if<AuditEvent::MotionFailed>(&event.facts);
+  const auto joints = motion && motion->rejected_pose ? motion->rejected_pose->joints.joint_names.size() : 0U;
+  link_input::Arena arena(1024U + joints * sizeof(std::string_view));
   link::P2AuditEventIn in;
   in.event_revision = event.event_revision;
-  in.facts = AuditFactsIn(arena, event);
   thread_local link::Encoder encoder(link::catalog::kL2FrameAnswerBytes, link::catalog::kL2FrameAnswerOffsets, false);
   encoder.Begin();
+  link::LinkErrorIn error;
+  const auto *failure = event.error();
+  if (failure != nullptr)
+    error.built = link::Copy(encoder, *failure);
+  in.facts = AuditFactsIn(arena, event, failure != nullptr ? &error : nullptr);
   const auto bytes = encoder.Finish(link::Encode(encoder, in), nullptr);
   if (encoder.failed() || bytes.empty())
     return CanonicalValue();
@@ -758,6 +764,11 @@ void RunOwner::Attach(Run &run) {
   // recorder, reserved for every leaf (any leaf's attempt can complete in
   // the step it started).
   if (setup_.history != nullptr) {
+    auto graph = TextMember(setup_.capture, "graph_revision");
+    auto bundle = TextMember(setup_.capture, "retained_bundle_id");
+    if (!graph.empty() && !bundle.empty())
+      applied_model_ = std::make_shared<const AppliedModelFacts>(
+          AppliedModelFacts{std::move(graph), std::move(bundle)});
     std::vector<HistoryRecorder::RunLeaf> leaves;
     leaves.reserve(setup_.leaves.size());
     for (const auto &[node, leaf] : setup_.leaves)
@@ -3745,6 +3756,13 @@ void RunOwner::OnRequestSent(const NodeAttempt &attempt, const RequestRef reques
   request_nodes_[request] = attempt.node_instance_id;
 }
 
+void RunOwner::OnAutomaticRetry(const NodeAttempt &attempt, const NodeFailure &failure,
+                                const std::uint64_t number, const std::uint64_t limit,
+                                const link::RejectedPose *pose) {
+  Audit(AuditEvent::MotionFailed{attempt.node_instance_id, attempt.node_attempt_id, std::nullopt,
+                                 failure, number, limit, pose ? KeepRejectedPose(*pose) : nullptr});
+}
+
 void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
                               const bool ended_by_parent, const NodeFailure *failure, AttemptInputs *inputs) {
   NodeRecord *record = Node(attempt);
@@ -3762,6 +3780,23 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
           link::ConditionFailurePolicy::pause_for_operator) ==
           link::ConditionFailurePolicy::pause_for_operator;
     }
+  }
+  // Capture the resolved selection before transferring the inputs to History.
+  // A fallback may replace the selection in this same tree step.
+  if (end == LeafEnd::kFailed && !ended_by_parent && !record->cancelled && state_ != RunState::kStopping &&
+      failure != nullptr && !failure->empty() && failure->code() != codes::kMotionPreempted &&
+      failure->code() != codes::kMotionSuperseded && failure->code() != codes::kRefusedByPriority &&
+      (leaf.motion || leaf.node_id == "planning.plan_pick_sequence" ||
+       leaf.node_id == "planning.plan_place_sequence" || leaf.node_id == "gripper.command_position")) {
+    std::optional<std::string> object;
+    if (inputs != nullptr) {
+      if (const auto *pick = std::get_if<link::params::PlanningPlanPickSequenceParameters>(&inputs->parameters))
+        object = pick->selected_object_id;
+      else if (const auto *place = std::get_if<link::params::PlanningPlanPlaceSequenceParameters>(&inputs->parameters))
+        object = place->selected_object_id;
+    }
+    Audit(AuditEvent::MotionFailed{attempt.node_instance_id, attempt.node_attempt_id, std::move(object),
+                                   *failure, std::nullopt, std::nullopt, record->history_facts.rejected_pose});
   }
   // OD-673: an attempt that completed in the step it started (it never
   // waited and sent no request of its own; or its only wait was an I/O watch
@@ -3826,6 +3861,13 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
         (end == LeafEnd::kInterrupted || end == LeafEnd::kStoppedByEarlierFailure) && !Held(own);
     if (failure != nullptr && !ended_by_parent && (end == LeafEnd::kFailed || unheld_interruption))
       SetLastFailure(attempt.node_instance_id, *failure);
+    // A held Stop does not fail the move. A late failure belongs solely
+    // to its causing attempt, handled in FailInPlace above.
+    if (unheld_interruption && end == LeafEnd::kInterrupted && !ended_by_parent &&
+        !record->cancelled && state_ != RunState::kStopping && leaf.motion &&
+        failure != nullptr && !failure->empty())
+      Audit(AuditEvent::MotionFailed{attempt.node_instance_id, attempt.node_attempt_id, std::nullopt,
+                                     *failure, std::nullopt, std::nullopt});
   }
   std::erase(executing_, record->slot);
   // S2.8 step 1: an attempt a Stop holds is recorded once its hold ends
@@ -3901,6 +3943,11 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
       if (failure != nullptr && failure->code() == codes::kSimulationNotPlaying) {
         // R21: an operator Stop of the node's groups, not a failure.
         StopGroups(leaf.groups, "simulation_not_playing", attempt.node_instance_id);
+      } else if (failure != nullptr && failure->code() == codes::kPerceptionCameraUnavailable) {
+        // An ungrouped Observe belongs to the all selection. Never retry
+        // a refused observation just because the provider became ready.
+        StopGroups(leaf.groups.empty() ? leaf.intervention_stop_scope : leaf.groups,
+                   "perception_camera_unavailable", attempt.node_instance_id);
       }
       break;
     case LeafEnd::kInterrupted:
@@ -3995,6 +4042,9 @@ void RunOwner::RecordAttempt(const NodeAttempt &attempt, const LeafEnd end,
     case LeafEnd::kFailed:
       facts.outcome = link::P4AttemptOutcome::failed;
       facts.error = error(codes::kProgramNodeFailed);
+      facts.rejected_pose = record.history_facts.rejected_pose;
+      if (facts.rejected_pose) facts.applied_model = applied_model_;
+      facts.pick_evidence = record.history_facts.pick_evidence;
       break;
     case LeafEnd::kInterrupted:
       facts.outcome = link::P4AttemptOutcome::interrupted;
@@ -5101,9 +5151,10 @@ void RunOwner::RefreshQuestions() {
 void RunOwner::Audit(AuditEvent::Facts facts) {
   // runtime_controls.py `_event`: {event_revision, kind, ...facts}; the
   // revision moves; the newest up to the p2.fbs `audit` capacity are kept
-  // (generated, C16); History gets the same event.
+  // (generated, C16). The failed operation or node attempt already carries
+  // its error in History, including operations closed for automatic retry.
   AuditEvent event{control_revision_, std::move(facts)};
-  if (setup_.history != nullptr)
+  if (setup_.history != nullptr && event.kind() != link::P2AuditFacts::program_motion_failed)
     setup_.history->Audit(setup_.program_run_id, event);
   audit_.push_back(std::move(event));
   while (audit_.size() > link::catalog::kCapacityP2RuntimeControlsAudit)
@@ -5974,7 +6025,7 @@ void RunOwner::OnLateFailure(const link::LateFailureFact &fact) {
     // ends what its branch runs (Run::FailLate). After the tree's end (the
     // run waits for its owed answers, OD-621 (3)) it fails the run.
     const NodeAttempt cause = late->attempt;
-    FailInPlace(cause.node_instance_id, failure);
+    FailInPlace(cause, failure);
     if (tree_end_.has_value())
       late_failed_at_end_ = true;
     else
@@ -6017,7 +6068,7 @@ void RunOwner::SettleLateAnswer(LateAnswer &late) {
     FinishRun();
 }
 
-std::optional<std::string> RunOwner::LateCauseOf(const NodeAttempt &stopped, const NodeFailure &reason) const {
+std::optional<NodeAttempt> RunOwner::LateCauseOf(const NodeAttempt &stopped, const NodeFailure &reason) const {
   const auto *details = reason.empty() ? nullptr : reason.error().details_as_execution_abort();
   const link::NodeAddress *by = details != nullptr ? details->caused_by() : nullptr;
   if (by == nullptr || by->node_instance_id() == nullptr)
@@ -6036,17 +6087,21 @@ std::optional<std::string> RunOwner::LateCauseOf(const NodeAttempt &stopped, con
     root = parent;
   for (NodeIndex at = found; at != kNoNode; at = image.parent(at))
     if (at == root)
-      return cause;
+      return NodeAttempt{stopped.program_run_id, std::move(cause), by->node_attempt_id()};
   return std::nullopt;
 }
 
-void RunOwner::FailInPlace(const std::string &cause, const NodeFailure &failure) {
+void RunOwner::FailInPlace(const NodeAttempt &attempt, const NodeFailure &failure) {
   // D33: the causing node fails as if it had been blocking: its failure is
   // the run's latest, it shows failed, and its recovery policy applies.
   // Inside a Parallel that has joined since, that Parallel fails, not the
   // cause: its policy does not pause (OD-621 (2); run.cpp FailInPlace); nor
   // once the tree has ended (OD-621 (3)).
+  const auto &cause = attempt.node_instance_id;
   NodeRecord *record = Node(cause);
+  if (setup_.leaves.at(cause).motion && state_ != RunState::kStopping)
+    Audit(AuditEvent::MotionFailed{cause, attempt.node_attempt_id, std::nullopt, failure,
+                                   std::nullopt, std::nullopt});
   SetLastFailure(cause, failure);
   record->status = "failed";
   if (setup_.leaves.at(cause).recovery_policy == RecoveryPolicy::kPauseForOperator &&

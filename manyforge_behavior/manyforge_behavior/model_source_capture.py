@@ -19,10 +19,10 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 import threading
-from typing import Any, Final, Iterable, Iterator, Literal, Mapping
+from typing import Any, Final, Iterable, Iterator, Literal, Mapping, Sequence
 import xml.parsers.expat
 
-from . import parametric_tool
+from . import jaw_geometry, parametric_tool
 from .project_paths import ProjectPathError, ProjectPathRule
 
 
@@ -506,6 +506,9 @@ def _authored_model_source(
         raise ModelSourceCaptureError(
             f"{component_id} package_roots has an invalid row"
         )
+    if "jaw_geometry" in source:
+        # The captured entrypoints are the materialized XML, never the originals.
+        return urdf, srdf, {}, resolved_roots
     entrypoints: dict[str, Any] = {
         "urdf": _ENCODED_SOURCES.encode(
             urdf,
@@ -552,7 +555,7 @@ def load_tool_parameters(
 
 def resolve_tool_meshes(
     component_id: str,
-    parameters: parametric_tool.ToolParameters,
+    parameters: parametric_tool.ToolParameters | Sequence[parametric_tool.Part],
     *,
     mesh_folder: Path,
     paths: ProjectPathRule,
@@ -594,6 +597,32 @@ def read_tool_mesh(
 _CapturedFile = tuple[str, Path, bytes, _FileIdentity]  # (logical URI, path, bytes, identity)
 
 
+def _capture_tool_meshes(
+    component_id: str,
+    parameters: parametric_tool.ToolParameters | Sequence[parametric_tool.Part],
+    *,
+    mesh_folder: Path,
+    paths: ProjectPathRule,
+    package_prefix: str,
+) -> tuple[dict[str, str], dict[str, _CapturedFile]]:
+    """Capture each selected mesh once, naming the content within its model family."""
+
+    mesh_files: dict[str, str] = {}
+    captured: dict[str, _CapturedFile] = {}
+    total = 0
+    for relative, path in resolve_tool_meshes(
+        component_id, parameters, mesh_folder=mesh_folder, paths=paths
+    ).items():
+        value, identity = read_tool_mesh(component_id, path, paths=paths)
+        total += len(value)
+        if total > MAX_CLOSURE_BYTES:
+            raise ModelSourceCaptureError("model source closure exceeds its bound")
+        uri = parametric_tool.captured_mesh_uri(relative, value, package_prefix=package_prefix)
+        mesh_files[relative] = uri
+        captured.setdefault(uri, (uri, path, value, identity))
+    return mesh_files, captured
+
+
 def _generated_model_source(
     component_id: str,
     source: Mapping[str, Any],
@@ -620,19 +649,10 @@ def _generated_model_source(
         )
     except parametric_tool.ParametricToolError as error:
         raise ModelSourceCaptureError(str(error), code=error.code) from error
-    mesh_files: dict[str, str] = {}
-    captured: dict[str, _CapturedFile] = {}
-    total = 0
-    for relative, path in resolve_tool_meshes(
-        component_id, parameters, mesh_folder=mesh_folder, paths=paths
-    ).items():
-        value, identity = read_tool_mesh(component_id, path, paths=paths)
-        total += len(value)
-        if total > MAX_CLOSURE_BYTES:
-            raise ModelSourceCaptureError("model source closure exceeds its bound")
-        uri = parametric_tool.captured_mesh_uri(relative, value)
-        mesh_files[relative] = uri
-        captured.setdefault(uri, (uri, path, value, identity))
+    mesh_files, captured = _capture_tool_meshes(
+        component_id, parameters, mesh_folder=mesh_folder, paths=paths,
+        package_prefix=parametric_tool.PACKAGE_PREFIX,
+    )
     tool = parametric_tool.generate(parameters, mesh_files)
     entrypoints = {
         "urdf": encode_model_source_artifact(tool.urdf, media_type="application/xml"),
@@ -654,6 +674,45 @@ def _package_file(
     value, identity = _read_package_resource(root, relative)
     return (uri, Path(os.path.join(os.path.abspath(root), *_safe_resource_path(relative))),
             value, identity)
+
+
+def _capture_jaw_geometry(
+    component_id: str, profile_id: str, selection: Any, urdf: bytes, srdf: bytes | None,
+    *, project_root: Path, paths: ProjectPathRule,
+) -> tuple[bytes, bytes, dict[str, _CapturedFile]]:
+    try:
+        profile = jaw_geometry.jaw_profile(profile_id)
+        if profile is None or srdf is None:
+            raise ModelSourceCaptureError(
+                f"{component_id} model_source.jaw_geometry requires a gripper with jaw slots and SRDF",
+                code="parametric_tool_invalid",
+            )
+        selected = jaw_geometry.validate_jaw_geometry(selection, profile.slots)
+        # Apply the same XML bounds and reject DTDs/entities before parsing
+        # either entrypoint for editing. A captured mesh must never shadow
+        # another resource referenced by an unchanged link.
+        original = _resource_uris(urdf)
+        _resource_uris(srdf)
+        mesh_files, captured = _capture_tool_meshes(
+            component_id, [part for row in selected.values() for part in row.values() if part is not None],
+            mesh_folder=project_root, paths=paths, package_prefix=profile.package_prefix,
+        )
+        if not captured.keys().isdisjoint(original):
+            raise ModelSourceCaptureError(f"{component_id} jaw mesh conflicts with a model resource")
+        urdf, srdf = jaw_geometry.materialize(urdf, srdf, profile, selected, mesh_files)
+    except parametric_tool.ParametricToolError as error:
+        raise ModelSourceCaptureError(str(error), code=error.code) from error
+    if max(len(urdf), len(srdf)) > MAX_XML_BYTES:
+        raise ModelSourceCaptureError(f"{component_id} jaw model exceeds the XML byte bound")
+    return urdf, srdf, captured
+
+
+def _authored_files(
+    component_id: str, urdf: bytes, roots: Mapping[str, Path], meshes: Mapping[str, _CapturedFile],
+) -> Iterator[_CapturedFile]:
+    # Only the final URDF defines the resource closure. Replaced meshes drop out.
+    for uri in _resource_uris(urdf):
+        yield meshes[uri] if uri in meshes else _package_file(component_id, uri, roots)
 
 
 def capture_deployment_model_sources(
@@ -727,10 +786,17 @@ def capture_deployment_model_sources(
             urdf, srdf, entrypoints, resolved_roots = _authored_model_source(
                 component_id, source, project_root=project_root, paths=paths
             )
-            files = (
-                _package_file(component_id, uri, resolved_roots)
-                for uri in _resource_uris(urdf)
-            )
+            meshes: dict[str, _CapturedFile] = {}
+            if "jaw_geometry" in source:
+                urdf, srdf, meshes = _capture_jaw_geometry(
+                    component_id, raw_component.get("component_profile_id", ""),
+                    source["jaw_geometry"], urdf, srdf, project_root=project_root, paths=paths,
+                )
+                entrypoints = {
+                    "urdf": encode_model_source_artifact(urdf, media_type="application/xml"),
+                    "srdf": encode_model_source_artifact(srdf, media_type="application/xml"),
+                }
+            files = _authored_files(component_id, urdf, resolved_roots, meshes)
         resources: list[dict[str, Any]] = []
         for uri, path, value, identity in files:
             total_bytes += len(value)

@@ -156,3 +156,17 @@ def test_template_rejects_dynamic_collision_rules():
             result_key="trial.result",
             touch_bodies=[{"component_id": "tool", "collision_body_id": "fingers"}],
         )
+
+
+def test_vertical_plane_is_forwarded_only_to_the_pick_planner():
+    parameters = _parameters("pick")
+    plane = {"include_straight_down": True, "max_roll_deg": 10.0, "roll_step_deg": 2.0}
+    parameters["synthesis"] = {"vertical_plane": plane}
+    subtree = build_pick_place_subtree(
+        "pick", instance_id="pick", parameters=parameters, value_sources={},
+        result_key="trial.result", touch_bodies=[{"component_id": "tool", "collision_body_id": "fingers"}],
+        wrapper_fields={},
+    )
+    assert [child["node_id"] for child in subtree["children"]
+            if "synthesis" in child["parameters"]] == ["planning.plan_pick_sequence"]
+    assert subtree["children"][0]["parameters"]["synthesis"]["vertical_plane"] == plane

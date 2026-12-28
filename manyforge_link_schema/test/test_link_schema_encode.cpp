@@ -332,6 +332,16 @@ struct ErrorMessage {
   }
 };
 
+TEST(LinkSchemaEncode, PhysicalOwnerMismatchSurvivesBothErrorShapes) {
+  const auto reason = ErrorReason::runtime_program_binding_crosses_physical_owner;
+  for (const std::string_view code : {"invariant_violation", "execution_rejected"}) {
+    const auto row = std::find_if(std::begin(kErrorShapes), std::end(kErrorShapes),
+                                  [code](const auto &item) { return item.code == code; });
+    ASSERT_NE(row, std::end(kErrorShapes));
+    EXPECT_TRUE(ErrorShapeAllowed(code, reason, row->arm));
+  }
+}
+
 /// OD-516 (3.3), common.fbs `error_shape`: an error's reason and details arm
 /// are the ones its code allows (the generated sets); any other pair is
 /// refused typed, by Encode and by Copy, before the error is written.

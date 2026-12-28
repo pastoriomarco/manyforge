@@ -79,7 +79,7 @@ struct L2Node {
                     {"program_revision", Text("sha256:" + std::string(64, '0'))},
                     {"program_profile", Text("manyforge-cell-v1")},
                     {"catalog", CanonicalValue(Object{{"api_version", Text("manyforge.node_catalog.v4")},
-                                                      {"content_version", Text("5.2.0")}})},
+                                                      {"content_version", Text("5.3.0")}})},
                     {"tree", CanonicalValue(Object{{"node_id", Text("motion.move_to_pose")},
                                                    {"instance_id", Text("move")},
                                                    {"parameters", CanonicalValue(parameters)},

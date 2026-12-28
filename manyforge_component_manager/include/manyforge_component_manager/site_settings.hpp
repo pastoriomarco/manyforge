@@ -47,6 +47,8 @@ public:
   /// Absolute host project folders, in file order (validated and carried
   /// only; the development launcher reads them).
   [[nodiscard]] const std::vector<std::string> &project_folders() const noexcept;
+  /// Host model folders mounted read-only for perception and engine preparation.
+  [[nodiscard]] const std::vector<std::string> &model_folders() const noexcept;
   /// The soft core-file size limit, in bytes, every ManyForge process starts
   /// with: `core_dumps.max_bytes` when `core_dumps.enabled`, otherwise 0
   /// (core dumps off). The spawn sites cap it at the hard limit.
@@ -55,10 +57,12 @@ public:
 private:
   SiteSettings(DeviceAddresses device_addresses,
                std::vector<std::string> project_folders,
+               std::vector<std::string> model_folders,
                std::uint64_t core_dump_limit_bytes);
 
   DeviceAddresses device_addresses_;
   std::vector<std::string> project_folders_;
+  std::vector<std::string> model_folders_;
   std::uint64_t core_dump_limit_bytes_{};
 
   friend SiteSettings ParseSiteSettings(std::string_view bytes);
@@ -67,7 +71,8 @@ private:
 /// Reuses the existing strict JSON/YAML model decoder (duplicate keys refuse)
 /// and closes the approved shape: `schema` plus the optional
 /// `device_addresses` (absent: none; a sim-only machine), the optional
-/// `project_folders` (unique absolute paths) and the optional disk limits
+/// `project_folders` and (in v4) `model_folders` (unique absolute host paths),
+/// and the optional disk limits
 /// `disk_always_free_bytes` and `disk_machine_minimum_bytes` (integers 0 to
 /// 2^53-1), validated and not
 /// carried (the launchers read them), and the optional `core_dumps`

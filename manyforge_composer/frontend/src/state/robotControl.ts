@@ -498,6 +498,13 @@ export function robotControlAcceptedOperationMode(
   return accepted.mode;
 }
 
+/** Only pose search outcomes are local feedback. IK service failures still need attention. */
+export function previewIkRejectionReason(error: Pick<StructuredError, 'code' | 'details'> | null) {
+  if (error?.code !== 'ik_failed') return null;
+  const reason = error.details?.reason;
+  return reason === 'native_ik_no_solution' || reason === 'native_ik_collision' ? reason : null;
+}
+
 /**
  * Preview-stage planner/collision refusals are brief feedback. Other failed
  * requests, including Approve and rule holds, remain operational warnings.
@@ -511,7 +518,7 @@ export function robotControlHasTransientPreviewRefusal(
   if (error === null || error.code === 'rule_holds') return false;
   if (error.code === 'validation_collision') return true;
   if (error.code === 'ik_failed') {
-    return error.details?.reason === 'native_ik_no_solution';
+    return previewIkRejectionReason(error) !== null;
   }
   if (error.code !== 'planning_failed') return false;
   const namedCollisionPair = typeof error.details?.collision_body_a === 'string'

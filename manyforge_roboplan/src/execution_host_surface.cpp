@@ -514,7 +514,7 @@ ExecutionCommandSurface::ExecutionCommandSurface(
     if (!held_stop_reads_.wake) {
       FailErrno("create held Stop read wake");
     }
-    held_stop_reads_.handed.reserve(kObservationLaneClientCapacity);
+    held_stop_reads_.handed.reserve(kComponentLaneClientCapacity);
     // OD-541 (1): the surface owns the urgent links' host ends from here.
     // C16, C17: each link's socket buffers hold its structural frames known
     // at startup (the Manager's planned Halt; Headless's disk Halt and speed
@@ -546,7 +546,7 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
       RunDeferredLane(runtime_scale_lane_, stop_token);
     });
     // Held Stop reads (OD-499 (48)): answered on the Kernel's change, off
-    // the observation lane (W2-STOP-1).
+    // the component lane.
     std::jthread held_stop_read_thread([this](std::stop_token stop_token) {
       ::pthread_setname_np(::pthread_self(), "mf_stop_reads");
       RunHeldStopReads(stop_token);
@@ -2444,8 +2444,11 @@ HostCapacities ExecutionCommandSurface::CountHostCapacities(Composition &composi
           std::max(counts.planning_capabilities, motion.supporting_capability_provider_paths.size());
       CountDescriptor(owner.direct_control_motion_descriptor, link::TargetPresentation::motion, counts);
     }
-    if (owner.direct_control_gripper_binding.has_value())
+    if (owner.direct_control_gripper_binding.has_value()) {
+      const auto &gripper = owner.direct_control_gripper_binding->value();
+      counts.target_joints = std::max(counts.target_joints, gripper.resources.size());
       CountDescriptor(owner.direct_control_gripper_descriptor, link::TargetPresentation::gripper, counts);
+    }
   };
   count_owner(composition);
   for (const auto &participant : composition.participant_compositions)
@@ -3274,7 +3277,7 @@ bool ExecutionCommandSurface::HoldStopRead(FileDescriptor &client, const core::S
                                            const bool known_complete) {
     {
       std::lock_guard lock(held_stop_reads_.mutex);
-      if (held_stop_reads_.count.load(std::memory_order_relaxed) >= kObservationLaneClientCapacity) return false;
+      if (held_stop_reads_.count.load(std::memory_order_relaxed) >= kComponentLaneClientCapacity) return false;
       // Reserved to the capacity at construction: no growth (C3).
       held_stop_reads_.handed.push_back(HeldStopRead{std::move(client), event_id, known_complete});
       held_stop_reads_.count.fetch_add(1U, std::memory_order_relaxed);
@@ -3307,9 +3310,9 @@ void ExecutionCommandSurface::RunHeldStopReads(const std::stop_token stop_token)
     const std::stop_callback wake_on_stop(stop_token, [this] { WakeHeldStopReads(); });
     // Owned by this thread only; sized once (C3).
     std::vector<HeldStopRead> held;
-    held.reserve(kObservationLaneClientCapacity);
+    held.reserve(kComponentLaneClientCapacity);
     std::vector<pollfd> descriptors;
-    descriptors.reserve(kObservationLaneClientCapacity + 1U);
+    descriptors.reserve(kComponentLaneClientCapacity + 1U);
     const auto drop = [&](const std::size_t index) {
       held[index] = std::move(held.back());
       held.pop_back();
@@ -5408,11 +5411,10 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                 if (command.kind == CommandKind::kResetRobotPosition)
                   planning_jobs_.Preempt(std::nullopt);
               }
-              if (lane == CommandLane::kObservation &&
+              if (lane == CommandLane::kComponent &&
                   (IsStopStatusRead(command.kind) || IsPlanningJobControl(command.kind))) {
-                // OD-537: the Stop's progression and a planning job's state
-                // are memory-only reads of the stable Kernel and the job
-                // table, never behind the composition lock.
+                // These commands use the stable Kernel or job table directly.
+                // A waiting view or an Apply must leave them available.
                 response = IsStopStatusRead(command.kind)
                                ? ReadStop(command, StableKernel(), fbb, hold_stop_read)
                                : PlanningJobResponse(command, fbb);
@@ -5598,59 +5600,7 @@ bool ExecutionCommandSurface::SendResponse(
     return false;
   }
 
-/// Lane and ordering contract of the execution sockets.
-  ///
-  /// Every ordinary, control and component connection carries one request and
-  /// its response, so a client that needs A before B already waits for A's
-  /// response; requests on different connections or sockets are ordered by
-  /// nothing but the owner fences below, never by arrival. Each socket's
-  /// thread handles one request at a time, from whichever connection has
-  /// sent one (oldest connection first); a connection that has not sent its
-  /// request yet waits without a time limit and holds up no other.
-  ///
-  /// - Control socket: Stop, Program Stop, Program-selection Stop, full and
-  ///   malformed Stop, plus Stop status, the carried-object-lost level, the
-  ///   read, cancel and release of one planning job and the speed hand-off to
-  ///   the runtime-scale lane. It never takes the
-  ///   composition lock, so neither planning, an Apply nor a component
-  ///   request delays it. Each request is a bounded in-memory step.
-  /// - Component socket: component actions (plain and recover-enable), their
-  ///   recovery preflight, the component model and the operator-alarm
-  ///   attention heartbeat. Its own thread, one request at a time; it
-  ///   takes the composition only by try_lock, so an Apply never delays it.
-  /// - Ordinary socket: operation controls (Reset,
-  ///   acknowledgement), events, reads, Program selection and capture, cell
-  ///   admission and recovery. It never waits for planning, submission
-  ///   ordering, a Manager round trip or an output write; those go to
-  ///   deferred lanes.
-  /// - Submission-ordered lane: requests whose Kernel entry takes submission
-  ///   ordering (IsSubmissionOrdered), pick/place planning jobs among them:
-  ///   their client is answered at accept, the outcome is read from the job
-  ///   table (PlanningJobTable) on the observation socket. One worker,
-  ///   FIFO in host enqueue order, one in flight. A completed client send is
-  ///   not an enqueue receipt.
-  /// - Scene-read lane: projections that first read the live Scene revision
-  ///   from Manager (ReadsManagerScene). One worker, FIFO.
-  /// - Output lane: `set_io_output`, manual and Program alike. One worker,
-  ///   FIFO in host enqueue order, one in flight; the Kernel admits each
-  ///   write when it starts, and a started write completes.
-  /// - Motion-trace lane: `read_volatile_motion_trace` from the ordinary
-  ///   socket. One worker, FIFO; it copies the volatile ring under the
-  ///   trace's own lock (memory only), then encodes and writes the snapshot
-  ///   file holding no lock that execution takes.
-  ///
-  /// Cross-lane fences: Reset and recovery name the exact operation
-  /// revision, Stop id and generation they act on, and their
-  /// clients issue them only after reading that state on the control or
-  /// component socket. A stale name is refused (the Program owner also
-  /// refuses a cycle Reset while its Stop is not terminal); a Kernel Reset of
-  /// a participant still stopping hard-stops it first, so no ordering of the
-  /// sockets lets Reset restart motion or release a newer Stop. Alarm
-  /// attention is fenced by host boot and monotonic generation
-  /// and evaluated at admission only by age, so admission on another lane
-  /// observes either the previous or the new publication, both valid. Event
-  /// pages are journal-sequence ordered.
-  [[nodiscard]] core::ResourceAddressedExecutionKernel &ExecutionCommandSurface::StableKernel() const {
+[[nodiscard]] core::ResourceAddressedExecutionKernel &ExecutionCommandSurface::StableKernel() const {
     auto *const owner = composition_access_.addressed_kernel.load();
     Require(owner != nullptr,
             "stable addressed execution Kernel is not installed");

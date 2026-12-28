@@ -438,7 +438,7 @@ class FixturePerception final : public IPerceptionRequests {
     settings_.cell_frame_id = "world";
   }
   const PerceptionSettings &Settings() const noexcept override { return settings_; }
-  bool Enabled() const noexcept override { return enabled; }
+  PerceptionAvailability Availability() const noexcept override { return {enabled, false}; }
   std::uint64_t PreparedGeneration() const noexcept override { return 1U; }
   PerceptionAnswer Observe(const PerceptionGoal &, std::stop_token stop) override {
     if (answer.outcome == PerceptionOutcome::kCancelled) {

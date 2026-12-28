@@ -1115,11 +1115,107 @@ TEST(PlanningNode, PickNoFeasibleCandidatePreservesAuthoredPolicyAndDiagnostics)
   EXPECT_EQ(step.failure()->cause()->code()->string_view(), "invalid_request");
 }
 
-// KEEP-AS-REFERENCE test_production_ports.py::test_place_intent_preserves_authored_pose_and_has_no_grasp_exception
-// The place intent: the authored place pose lifted by the approach offset
-// (z 0.2 + 0.08), and no collision rule or runtime object in any phase.
-TEST(PlanningNode, PlaceIntentPreservesAuthoredPoseAndHasNoGraspException) {
-  Bench bench({Key("place_plan", "pick_planning_result")}, Targets(Descriptor("linear_m"), Identity()));
+TEST(PlanningNode, AttachmentFailureKeepsEarlierContactAsEvidence) {
+  for (const auto reason : {link::ErrorReason::carried_object_physical_parent_ambiguous,
+                            link::ErrorReason::carried_object_carrier_frame_missing}) {
+    Bench bench({Key("plan", "pick_planning_result")}, Targets(Descriptor("linear_m"), Identity()));
+    auto action = bench.rig.Make("planning.plan_pick_sequence", PickParams());
+    auto context = bench.rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    const std::string sequence = Member(M(context.Last(), "intent").as_object(), "sequence_id").as_string();
+    const auto contact = Obj({{"contact_body_a", Text("jaw")}, {"contact_body_b", Text("marker")},
+                              {"contact_present", Flag(true)}, {"penetration_depth_m", Num(0.000278)}});
+    const auto error = Obj({{"code", Text("contact_rule_violation")}, {"producer", Text("kernel")},
+                            {"details", Obj({{"contact_rule", contact}})}});
+    const auto stage = Obj({{"stage", Text("descend")}, {"succeeded", Flag(false)}, {"error", error},
+                            {"trajectory_duration_s", Num(0.0)}, {"trajectory_waypoint_count", Int(0)}});
+    const auto parent = Obj({{"code", Text("invariant_violation")}, {"producer", Text("kernel")},
+                             {"reason", Text(std::string(link::EnumNameErrorReason(reason)))}});
+    const auto failure = Obj({{"code", Text("invariant_violation")}, {"producer", Text("kernel")},
+                              {"reason", Text("native_scene_candidate_projection_failed")},
+                              {"details", Obj({})}, {"cause", parent}});
+    const auto attach = Obj({{"stage", Text("candidate_attach")}, {"succeeded", Flag(false)},
+                             {"error", failure}, {"trajectory_duration_s", Num(0.0)},
+                             {"trajectory_waypoint_count", Int(0)}});
+    CanonicalValue::Array reports{Obj({{"candidate_index", Int(1)}, {"stages", Arr({stage})}}),
+                                  Obj({{"candidate_index", Int(2)}, {"stages", Arr({attach})}})};
+    const auto step = JudgeAct(*action, context, ResultOf(context, context.LastRef(),
+        PlanningJob("pick", sequence, "no_feasible_candidate", std::move(reports))));
+    ASSERT_TRUE(step.failed());
+    const auto *details = step.failure()->error().details_as_operation_stop();
+    ASSERT_NE(details, nullptr);
+    ASSERT_NE(details->collision_body_b(), nullptr);
+    EXPECT_EQ(details->collision_body_b()->str(), "marker");
+    EXPECT_EQ(details->penetration_depth_m(), 0.000278);
+    EXPECT_EQ(details->candidate_index(), 1U);
+    ASSERT_NE(step.failure()->cause(), nullptr);
+    ASSERT_TRUE(step.failure()->cause()->reason().has_value());
+    EXPECT_EQ(*step.failure()->cause()->reason(), reason);
+  }
+}
+
+TEST(PlanningNode, FirstBlockedPathReportsItsPairAndMeasuredDepth) {
+  Bench bench({Key("plan", "pick_planning_result")}, Targets(Descriptor("linear_m"), Identity()));
+  auto action = bench.rig.Make("planning.plan_pick_sequence", PickParams());
+  auto context = bench.rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const std::string sequence = Member(M(context.Last(), "intent").as_object(), "sequence_id").as_string();
+  const auto contact = Obj({{"contact_body_a", Text("jaw")}, {"contact_body_b", Text("marker")},
+                            {"contact_present", Flag(true)}, {"penetration_depth_m", Num(0.000278)}});
+  const auto error = Obj({{"code", Text("contact_rule_violation")}, {"producer", Text("kernel")},
+                          {"details", Obj({{"contact_rule", contact}})}});
+  const auto stage = Obj({{"stage", Text("descend")}, {"succeeded", Flag(false)}, {"error", error},
+                          {"trajectory_duration_s", Num(0.0)}, {"trajectory_waypoint_count", Int(0)}});
+  CanonicalValue::Array reports{Obj({{"candidate_index", Int(0)}, {"stages", Arr({stage})}})};
+  const auto step = JudgeAct(*action, context, ResultOf(context, context.LastRef(),
+      PlanningJob("pick", sequence, "no_feasible_candidate", std::move(reports))));
+  ASSERT_TRUE(step.failed());
+  const auto *details = step.failure()->error().details_as_operation_stop();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->collision_body_b(), nullptr);
+  EXPECT_EQ(details->collision_body_b()->str(), "marker");
+  EXPECT_EQ(details->penetration_depth_m(), 0.000278);
+  EXPECT_EQ(details->candidate_index(), 0U);
+}
+
+TEST(PlanningNode, FirstNamedCollisionSurvivesALaterFailedGrasp) {
+  Bench bench({Key("plan", "pick_planning_result")}, Targets(Descriptor("linear_m"), Identity()));
+  auto action = bench.rig.Make("planning.plan_pick_sequence", PickParams());
+  auto context = bench.rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const std::string sequence = Member(M(context.Last(), "intent").as_object(), "sequence_id").as_string();
+  CanonicalValue::Array reports;
+  for (int i = 0; i < 3; ++i) {
+    Object details;
+    if (i != 2) {
+      details.emplace_back("collision_body_a", Text("jaw"));
+      details.emplace_back("collision_body_b", Text(i == 0 ? "rim" : "floor"));
+      details.emplace_back("classification", Text("clearance"));
+    }
+    const auto error = Obj({{"code", Text("ik_failed")}, {"producer", Text("kernel")},
+                            {"reason", Text(i == 2 ? "native_ik_no_solution" : "native_ik_collision")},
+                            {"details", CanonicalValue(std::move(details))}});
+    const auto stage = Obj({{"stage", Text("approach")}, {"succeeded", Flag(false)}, {"error", error},
+                            {"trajectory_duration_s", Num(0.0)}, {"trajectory_waypoint_count", Int(0)}});
+    reports.push_back(Obj({{"candidate_index", Int(i)}, {"stages", Arr({stage})}}));
+  }
+  const auto step = JudgeAct(*action, context, ResultOf(context, context.LastRef(),
+      PlanningJob("pick", sequence, "no_feasible_candidate", std::move(reports))));
+  ASSERT_TRUE(step.failed());
+  const auto *details = step.failure()->error().details_as_operation_stop();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->collision_body_a(), nullptr);
+  ASSERT_NE(details->collision_body_b(), nullptr);
+  ASSERT_NE(details->classification(), nullptr);
+  ASSERT_NE(details->failure_stage(), nullptr);
+  EXPECT_EQ(details->candidate_index().value_or(99U), 0U);
+  EXPECT_EQ(details->collision_body_a()->str(), "jaw");
+  EXPECT_EQ(details->collision_body_b()->str(), "rim");
+  EXPECT_EQ(details->classification()->str(), "clearance");
+  EXPECT_EQ(details->failure_stage()->str(), "approach");
+}
+
+static Object PlaceParameters() {
   Object parameters = PickParams(Linear(0.04));
   for (auto it = parameters.begin(); it != parameters.end(); ++it)
     if (it->first == "synthesis") {
@@ -1130,6 +1226,46 @@ TEST(PlanningNode, PlaceIntentPreservesAuthoredPoseAndHasNoGraspException) {
                                              {"orientation", Obj({{"rpy_deg", Arr({Num(180.0), Num(0.0), Num(0.0)})}})}}));
   parameters.emplace_back("approach_offset_m", Arr({Num(0.0), Num(0.0), Num(0.08)}));
   Set(parameters, "output_key", Text("place_plan"));  // one member (PickParams names `plan`)
+  return parameters;
+}
+
+TEST(PlanningNode, TimeoutKeepsChosenLegAndItsBudget) {
+  for (const bool pick : {false, true}) {
+    Bench bench({Key(pick ? "plan" : "place_plan", "pick_planning_result")},
+                Targets(Descriptor("linear_m"), Identity()));
+    auto action = bench.rig.Make(pick ? "planning.plan_pick_sequence" : "planning.plan_place_sequence",
+                                 pick ? PickParams() : PlaceParameters());
+    auto context = bench.rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    const std::string sequence = Member(M(context.Last(), "intent").as_object(), "sequence_id").as_string();
+    const auto error = Obj({{"code", Text("planning_timeout")}, {"producer", Text("kernel")},
+                            {"reason", Text("motion_preview_planning_timeout")},
+                            {"details", Obj({{"planning_elapsed_ns", Int(2240000000LL)},
+                                             {"planning_budget_ns", Int(2000000000)}})}});
+    const auto stage = Obj({{"stage", Text("descend")}, {"succeeded", Flag(false)}, {"error", error},
+                            {"trajectory_duration_s", Num(0.0)}, {"trajectory_waypoint_count", Int(0)}});
+    CanonicalValue::Array reports{Obj({{"candidate_index", Int(0)}, {"stages", Arr({stage})}})};
+    const auto step = JudgeAct(*action, context, ResultOf(context, context.LastRef(),
+        PlanningJob(pick ? "pick" : "place", sequence, "no_feasible_candidate", std::move(reports))));
+    ASSERT_TRUE(step.failed());
+    ASSERT_NE(step.failure()->cause(), nullptr);
+    EXPECT_EQ(step.failure()->cause()->code()->string_view(), "planning_timeout");
+    const auto *details = step.failure()->error().details_as_operation_stop();
+    ASSERT_NE(details, nullptr);
+    ASSERT_NE(details->failure_stage(), nullptr);
+    EXPECT_EQ(details->failure_stage()->str(), "descend");
+    EXPECT_EQ(details->candidate_index().has_value(), pick);
+    EXPECT_EQ(details->planning_elapsed_ns(), 2240000000LL);
+    EXPECT_EQ(details->planning_budget_ns(), 2000000000);
+  }
+}
+
+// KEEP-AS-REFERENCE test_production_ports.py::test_place_intent_preserves_authored_pose_and_has_no_grasp_exception
+// The place intent: the authored place pose lifted by the approach offset
+// (z 0.2 + 0.08), and no collision rule or runtime object in any phase.
+TEST(PlanningNode, PlaceIntentPreservesAuthoredPoseAndHasNoGraspException) {
+  Bench bench({Key("place_plan", "pick_planning_result")}, Targets(Descriptor("linear_m"), Identity()));
+  auto parameters = PlaceParameters();
   auto action = bench.rig.Make("planning.plan_place_sequence", parameters);
   auto context = bench.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());

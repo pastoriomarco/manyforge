@@ -3,6 +3,7 @@ import * as THREE from 'three';
 
 import type {
   LogicalSceneProjection,
+  MotionFailedAuditFacts,
   SceneRuntimePoseSource,
   SceneRuntimeProjection,
   SceneUrdfJoint,
@@ -20,6 +21,8 @@ import {
   previewBodyIdentity,
   previewContactPresentation,
   sampledPreviewRobotPresentation,
+  rejectedPosePresentation,
+  historicalRejectedPosePresentation,
   attachedScenePresentation,
   candidateGripperPresentation,
   candidateRobotPresentation,
@@ -151,6 +154,7 @@ function sourceModel(): SourceModelProjection {
     retained_bundle_id: 'bundle-1',
     components: [{ component_id: 'robot-1', mounted_on: null }],
     occurrences: [{
+      collision_bodies: [],
       component_id: 'robot-1',
       model_instance_id: 'model-instance-1',
       model_revision: 'model-revision-1',
@@ -1825,11 +1829,169 @@ describe('runtime scene presentation', () => {
 });
 
 
+describe('rejected motion in History', () => {
+  function fixture() {
+    const status = executionStatus();
+    const scene = manifest();
+    const source = sourceModel();
+    status.directControl!.targetDescriptor = { ...motionDescriptor(), endEffectorComponentId: 'tool' };
+    status.directControlGripperTargets = [{
+      controllableComponentId: 'tool', commandTargetId: 'gripper',
+      sourceKind: 'model_role', sourceCoordinateName: 'drive', coordinateKind: 'linear_m',
+    } as ExecutionOwnerStatus['directControlGripperTargets'][number]];
+    source.components.push(
+      { component_id: 'bracket', mounted_on: { component_id: 'robot-1', interface_id: 'flange' } },
+      { component_id: 'tool', mounted_on: { component_id: 'bracket', interface_id: 'flange' } },
+    );
+    source.occurrences.push({
+      ...source.occurrences[0], component_id: 'tool', model_instance_id: 'tool-model',
+      coordinates: [{ ...source.occurrences[0].coordinates[0], source_joint_name: 'drive',
+        viewer_joint_name: 'tool-drive', coordinate_kind: 'linear', unit: 'meters', mimic: null }],
+      links: [{ source_link_name: 'pad', viewer_link_name: 'right' }],
+      collision_bodies: [{ collision_body_role_id: 'jaws', source_link_names: ['pad'] }],
+    });
+    source.targets[1] = {
+      ...source.targets[1], component_id: 'tool',
+      model_groups: [{ ...source.targets[0].model_groups[0],
+        model_instance_id: 'tool-model', commandable_source_joint_names: ['drive'] }],
+    };
+    scene.links.push(...['left', 'right', 'peer'].map((name) => ({ ...scene.links[0], name })));
+    scene.joints.push(
+      { ...joint('tool-drive', 'prismatic', 'tip', 'left', [0, 0, 0]),
+        coordinate_unit: 'm', is_mimic_master: true, neutral_position: 0.06 },
+      { ...joint('tool-follower', 'prismatic', 'tip', 'right', [0, 0, 0]),
+        coordinate_unit: 'm', mimic: { master: 'tool-drive', multiplier: -1, offset: 0.001 } },
+      joint('peer-joint', 'revolute', 'base', 'peer', [0, 0, 0]),
+    );
+    const grip = { jointNames: ['tool-drive'], positionsSi: [0.008] };
+    const failure: MotionFailedAuditFacts = {
+      nodeInstanceId: 'pick', nodeAttemptId: 1, sceneResourceId: 'part', retryNumber: null, retryLimit: null,
+      error: { code: 'no_feasible_candidate', producer: 'planner', details: {
+        collision_body_a: 'component/tool/model/tool-model/body/jaws/collision/0',
+        collision_body_b: 'scene/part/shape/0', classification: 'contact',
+      } },
+      rejectedPose: { componentId: 'robot-1', joints: { jointNames: ['joint-1'], positionsRad: [Math.PI / 2] },
+        gripperJoints: grip },
+    };
+    const objects = logicalScene().snapshot!.objects;
+    const project = () => historicalRejectedPosePresentation(failure, status, status, scene, source, objects);
+    return { status, scene, source, failure, grip, project };
+  }
+
+  it('uses the saved arm and gripper through a bracket, never current tool position or other robots', () => {
+    const { status, scene, source, failure, grip, project } = fixture();
+    const live = measuredLinkTransforms(scene, new Map([['tool-drive', 0.032]]))!;
+    const ghost = project();
+    expect(ghost?.rejectedPose).toBe(true);
+    expect(ghost?.linkTransforms.tip.position_m[1]).toBeCloseTo(1);
+    expect(ghost?.linkTransforms.left.position_m[2]).toBeCloseTo(0.008);
+    expect(ghost?.linkTransforms.right.position_m[2]).toBeCloseTo(-0.007);
+    expect(ghost?.linkTransforms.base).toBeUndefined();
+    expect(ghost?.linkTransforms.peer).toBeUndefined();
+    expect(ghost?.contactLinks).toEqual({ right: 'refused' });
+    expect(rejectedPosePresentation(failure, status, status, scene, source, [], live, [])
+      ?.linkTransforms.left.position_m[2]).toBeCloseTo(0.032);
+    status.directControl = null;
+    grip.positionsSi[0] = 0.012;
+    expect(project()?.linkTransforms.right.position_m[2]).toBeCloseTo(-0.011);
+    expect(live.left.position_m[2]).toBeCloseTo(0.032);
+  });
+
+  it('applies the recorded angular drive and retained mimic ratio without a live tool selection', () => {
+    const { status, source, scene, grip, project } = fixture();
+    status.directControlGripperTargets[0].coordinateKind = 'angular_rad';
+    Object.assign(source.occurrences[1].coordinates[0], { coordinate_kind: 'angular', unit: 'radians' });
+    Object.assign(scene.joints[2], { type: 'revolute', coordinate_unit: 'rad' });
+    Object.assign(scene.joints[3], { type: 'revolute', coordinate_unit: 'rad',
+      mimic: { master: 'tool-drive', multiplier: -2, offset: 0.1 } });
+    grip.positionsSi[0] = 0.2;
+    const ghost = project();
+    expect(ghost?.linkTransforms.left.orientation_xyzw[2]).toBeCloseTo(Math.sin((Math.PI / 2 + 0.2) / 2));
+    expect(ghost?.linkTransforms.right.orientation_xyzw[2]).toBeCloseTo(Math.sin((Math.PI / 2 - 0.3) / 2));
+  });
+
+  it('keeps only proven arm links when the record has no tool sample', () => {
+    const { failure, source, scene, status, project } = fixture();
+    delete failure.rejectedPose!.gripperJoints;
+    scene.links.push({ ...scene.links[0], name: 'tool-base' }, { ...scene.links[0], name: 'unrecorded' });
+    scene.joints.push(joint('tool-base-mount', 'fixed', 'tip', 'tool-base', [0, 0, 0]),
+      joint('unrecorded-joint', 'revolute', 'link-1', 'unrecorded', [0, 0, 0]));
+    source.occurrences[0].links.push({ source_link_name: 'branch', viewer_link_name: 'unrecorded' });
+    source.occurrences[1].links.push({ source_link_name: 'mount', viewer_link_name: 'tool-base' });
+    const ghost = project();
+    expect(Object.keys(ghost!.linkTransforms).sort()).toEqual(['link-1', 'tip']);
+    expect(ghost?.linkTransforms.tip.position_m[1]).toBeCloseTo(1);
+    expect(ghost?.contactLinks).toEqual({});
+    expect(ghost?.contactObjects).toEqual({ part: 'refused' });
+    expect(historicalRejectedPosePresentation(failure, { retainedBundleId: 'bundle-1', graphRevision: '' },
+      status, scene, source, [])).toBeNull();
+    failure.rejectedPose!.joints.jointNames = ['peer-joint'];
+    expect(project()).toBeNull();
+  });
+
+  it('rejects a supplied but invalid grip and mismatched mount or model', () => {
+    const { status, scene, source, grip, project } = fixture();
+    grip.positionsSi = [];
+    expect(project()).toBeNull();
+    grip.positionsSi = [NaN];
+    expect(project()).toBeNull();
+    grip.positionsSi = [0.008];
+    for (const invalid of ['drive', 'tool-follower', 'joint-1', 'peer-joint']) {
+      grip.jointNames = [invalid];
+      expect(project()).toBeNull();
+    }
+    grip.jointNames = ['tool-drive'];
+    source.components[2].mounted_on = null;
+    expect(project()).toBeNull();
+    source.components[2].mounted_on = { component_id: 'bracket', interface_id: 'flange' };
+    scene.retained_bundle_id = 'stale';
+    expect(project()).toBeNull();
+    scene.retained_bundle_id = status.retainedBundleId;
+    scene.joints[3].mimic = null;
+    expect(project()).toBeNull();
+  });
+});
+
 describe('preview collision identity', () => {
+  it('uses the rejected compiled joint vector for position and orientation, and colours exact bodies', () => {
+    const status = executionStatus();
+    const model = sourceModel();
+    const scene = manifest();
+    const objects = [{ scene_resource_id: 'part', collision_shapes: [{}] }] as unknown as import('../types/api').LogicalSceneObject[];
+    const measured = measuredLinkTransforms(scene, new Map())!;
+    const failure = {
+      nodeInstanceId: 'pick', nodeAttemptId: 1, sceneResourceId: 'part', retryNumber: null, retryLimit: null,
+      error: { code: 'no_feasible_candidate', producer: 'planner', details: {
+        collision_body_a: 'link-1', collision_body_b: 'scene/part/shape/0', classification: 'contact',
+      } },
+      rejectedPose: { componentId: 'robot-1', joints: { jointNames: ['joint-1'], positionsRad: [Math.PI / 2] } },
+    };
+    const project = () => rejectedPosePresentation(failure, status, status, scene, model, objects, measured, []);
+    const ghost = project();
+    expect(ghost?.rejectedPose).toBe(true);
+    expect(ghost?.receiptDigest).toBeNull();
+    expect(ghost?.linkTransforms.tip.position_m[1]).toBeCloseTo(1);
+    expect(ghost?.linkTransforms.tip.orientation_xyzw[2]).toBeCloseTo(Math.SQRT1_2);
+    expect(ghost?.linkTransforms.tip.orientation_xyzw[3]).toBeCloseTo(Math.SQRT1_2);
+    expect(ghost?.contactLinks).toEqual({ 'link-1': 'refused' });
+    expect(ghost?.contactObjects).toEqual({ part: 'refused' });
+    failure.error.details.classification = 'clearance';
+    failure.error.details.collision_body_b = 'opaque_geometry';
+    expect(project()?.contactLinks).toEqual({ 'link-1': 'clearance' });
+    expect(project()?.contactObjects).toEqual({});
+    failure.rejectedPose.componentId = 'wrong-robot';
+    expect(project()).toBeNull();
+    failure.rejectedPose.componentId = 'robot-1';
+    failure.rejectedPose.joints.jointNames = ['source-joint'];
+    expect(project()).toBeNull();
+    failure.rejectedPose.joints.jointNames = ['joint-1'];
+    model.graph_revision = 'older';
+    expect(project()).toBeNull();
+  });
+
   it('joins the retained role index to exactly one viewer link', () => {
     const model = sourceModel();
-    model.targets[0].collision_bodies = [{ collision_body_role_id: 'arm', model_instance_id: 'model-instance-1', source_link_names: ['base', 'link-1'] }];
-    model.targets[1].collision_bodies = [];
+    model.occurrences[0].collision_bodies = [{ collision_body_role_id: 'arm', source_link_names: ['base', 'link-1'] }];
     const body = 'component/robot-1/model/model-instance-1/body/arm/collision/1';
     expect(previewBodyIdentity(body, model, [])).toEqual({ kind: 'link', name: 'link-1' });
     model.occurrences[0].links.push({ source_link_name: 'link-1', viewer_link_name: 'other' });
@@ -1842,8 +2004,7 @@ describe('preview collision identity', () => {
 describe('sample contact presentation', () => {
   it('maps link and Scene identities, applies refused over unknown over allowed, and never invents a mapping', () => {
     const model = sourceModel();
-    model.targets[0].collision_bodies = [{ collision_body_role_id: 'arm', model_instance_id: 'model-instance-1', source_link_names: ['link-1'] }];
-    model.targets[1].collision_bodies = [];
+    model.occurrences[0].collision_bodies = [{ collision_body_role_id: 'arm', source_link_names: ['link-1'] }];
     const objects = [{ scene_resource_id: 'part', collision_shapes: [{}] }] as unknown as import('../types/api').LogicalSceneObject[];
     const arm = 'component/robot-1/model/model-instance-1/body/arm/collision/0';
     const path = { sourceJointNames: ['source-joint'], pairs: [
@@ -1865,8 +2026,7 @@ describe('sample contact presentation', () => {
 
   it('uses the shown sample and never treats unknown or unresolvable evidence as clear', () => {
     const model = sourceModel();
-    model.targets[0].collision_bodies = [{ collision_body_role_id: 'arm', model_instance_id: 'model-instance-1', source_link_names: ['base', 'link-1'] }];
-    model.targets[1].collision_bodies = [];
+    model.occurrences[0].collision_bodies = [{ collision_body_role_id: 'arm', source_link_names: ['base', 'link-1'] }];
     const objects = [{ scene_resource_id: 'part', collision_shapes: [{}] }] as unknown as import('../types/api').LogicalSceneObject[];
     const path = { sourceJointNames: ['source-joint'], pairs: [
       { bodyA: 'component/robot-1/model/model-instance-1/body/arm/collision/1', bodyB: 'scene/part/shape/0' },
@@ -1892,8 +2052,7 @@ describe('sample contact presentation', () => {
 
 it('keeps v2 uncertainty local and preserves proved violations over incomplete geometry', () => {
   const model = sourceModel();
-  model.targets[0].collision_bodies = [{ collision_body_role_id: 'arm', model_instance_id: 'model-instance-1', source_link_names: ['link-1'] }];
-  model.targets[1].collision_bodies = [];
+  model.occurrences[0].collision_bodies = [{ collision_body_role_id: 'arm', source_link_names: ['link-1'] }];
   const objects = [{ scene_resource_id: 'part', collision_shapes: [{}] }] as unknown as import('../types/api').LogicalSceneObject[];
   const path: import('../types/robotControl').MotionPreviewPath = {
     schemaVersion: 'manyforge.motion_preview_diagnostic.v2', kind: 'validated_path', reason: 'collision',

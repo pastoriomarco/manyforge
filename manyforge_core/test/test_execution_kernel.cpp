@@ -1210,6 +1210,44 @@ TEST_F(ExecutionKernelTest, MotionPreviewIkFallbackPlansPathToExactSolvedPose) {
   EXPECT_EQ(cache.size(), 0U);
 }
 
+TEST_F(ExecutionKernelTest, BlockedManualPoseKeepsDiagnosticGhostAndPathWithoutAuthority) {
+  collision_engine->result_for_query = [](const CollisionQuery& query) -> std::optional<CollisionResult> {
+    if (query.query_id.starts_with("motion_preview_geometry_") ||
+        (query.waypoint_index && *query.waypoint_index == 1))
+      return make_authoritative_collision_result();
+    return std::nullopt;
+  };
+  PlanResultDTO failed;
+  failed.error = MakeError(kErrorIkFailed, ErrorReason::native_ik_collision);
+  PlanResultDTO fallback;
+  fallback.trajectory = make_test_trajectory_from({0.0, 0.0}, {0.4, 0.5});
+  planner.result_sequence = {failed, fallback};
+  planner.next_ik_result = IkResultDTO{true, {ResourceId("joint.1"), ResourceId("joint.2")},
+                                     {"j1", "j2"}, {0.4, 0.5}, std::nullopt};
+  auto inventory = collision_world_publisher.current_scene_snapshot_lease_inventory();
+  ASSERT_TRUE(inventory);
+  auto request = make_test_request("blocked_manual_pose");
+  request.motion = PoseGoalDTO{make_pose(0.3, 0.1, 0.2)};
+  std::optional<MotionPathPreview> path;
+  const auto result = kernel.preview_motion(request, std::move(*inventory),
+      RobotStateDTO{{"j1", "j2"}, {0.0, 0.0}, {}}, 0U, {}, &path);
+  ASSERT_FALSE(result.ok());
+  EXPECT_EQ(result.error().code, kErrorIkFailed);
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::native_ik_collision));
+  ASSERT_TRUE(planner.last_ik_request);
+  EXPECT_EQ(planner.last_ik_request->collision_mode, PlannerCollisionMode::kDiagnosticDisabled);
+  EXPECT_EQ(planner.last_request.collision_mode, PlannerCollisionMode::kDiagnosticDisabled);
+  ASSERT_TRUE(path);
+  EXPECT_EQ(path->diagnostic_kind, "collision_disabled_ik_path");
+  ASSERT_GE(path->samples.size(), 2U);
+  const auto& ghost = path->samples.back();
+  EXPECT_EQ(ghost.positions_rad, (std::vector<double>{0.4, 0.5}));
+  ASSERT_EQ(ghost.contacts.size(), 1U);
+  EXPECT_EQ(ghost.contacts.front().disposition, MotionPreviewContactDisposition::kRefused);
+  EXPECT_EQ(execution.execute_count, 0);
+  EXPECT_EQ(cache.size(), 0U);
+}
+
 TEST_F(ExecutionKernelTest, MotionPreviewIkPathFailureKeepsAlreadyCheckedPose) {
   for (int mode = 0; mode < 3; ++mode) {
     planner.plan_count = 0;
@@ -1324,7 +1362,7 @@ TEST_F(ExecutionKernelTest, MotionPreviewTimeoutRetainsUnderlyingFailureDiagnost
     // CHANGED-BY: error-text slice (OD-516/518): the message, the failure_stage
     // detail and the flattened deepest underlying_error_* (a cause has no cause of
     // its own, OD-511 (d)) are gone; the cause is the planner's error itself.
-    const auto* budget = DetailsOf<link::ErrorDetailsCartesianPathT>(error);
+    const auto* budget = DetailsOf<link::ErrorDetailsPlanningJobT>(error);
     ASSERT_NE(budget, nullptr);
     EXPECT_EQ(budget->planning_elapsed_ns, 200000000);
     EXPECT_EQ(budget->planning_budget_ns, 100000000);
@@ -1759,7 +1797,7 @@ TEST_F(ExecutionKernelTest, MotionPreviewTimeoutAfterSuccessDoesNotInventFailure
   EXPECT_EQ(result.error().code, kErrorPlanningTimeout);
   EXPECT_TRUE(HasReason(result.error(), ErrorReason::motion_preview_planning_timeout));
   const auto* budget =
-      DetailsOf<link::ErrorDetailsCartesianPathT>(result.error());
+      DetailsOf<link::ErrorDetailsPlanningJobT>(result.error());
   ASSERT_NE(budget, nullptr);
   EXPECT_EQ(budget->planning_elapsed_ns, 200000000);
   EXPECT_EQ(budget->planning_budget_ns, 100000000);
@@ -4702,6 +4740,48 @@ TEST_F(ExecutionKernelTest, Execute_BoundedPenetrationLaterFirstContactEmitsNati
   EXPECT_EQ(raised_collision->contact_rule->within_penetration_bound, false);
 }
 
+TEST_F(ExecutionKernelTest, RejectedPathIdentifiesTheGripperInTheActualCheckedSample) {
+  const auto request = make_test_request("checked_gripper");
+  const std::vector<std::string> names{"finger"};
+  const std::vector<double> positions{0.008};
+  const auto gripper = std::make_shared<ObservedRobotStatePublication>(
+      names, std::vector<ObservedRobotStateSourceConfig>{ObservedRobotStateSourceConfig{
+                 ObservedRobotStateSourceKind::kCommandedState, "tool",
+                 ObservedRobotStateAuthorityProfile::kCommandedSimulation, 0}});
+  ASSERT_TRUE(gripper->publish(ObservedRobotStateSourceKind::kCommandedState, names, positions, {},
+                               clock.now(), clock.now()).published);
+  const auto cell = std::make_shared<CellModelStateHandle>();
+  cell->Replace(std::make_shared<const CellModelStateSources>(CellModelStateSources{
+      {ControllableComponentId("tool"), gripper, {}, request.binding.controllable_component_id}}));
+  auto ports = test_execution_kernel_ports(context_owner);
+  ports.cell_model_state = cell;
+  const auto target = std::make_unique<ExecutionKernel>(
+      planner_owner, ports, execution_owner, clock_owner, scheduler, cache_owner);
+  configure_authoritative_collision_validation(*target, collision_world_publisher_owner, collision_engine);
+  collision_world_publisher.current_policy = make_contact_rule_test_policy();
+  target->set_collision_validation_policy_snapshot(make_contact_rule_test_policy());
+  collision_engine->default_result = make_authoritative_collision_result();
+  auto expanded = make_test_trajectory();
+  expanded.joint_names.push_back("finger");
+  for (auto &point : expanded.waypoints) point.positions_rad.push_back(0.0);
+  context.next_expand_result = Result<TrajectoryDTO>::Ok(expanded);
+  std::optional<ErrorDTO> error;
+  const auto subscription = target->subscribe_events([&](const KernelEvent& event) {
+    if (event.type == KernelEventType::kErrorRaised) error = event.error;
+  });
+  const auto prepared = target->PrepareMotion(prepared_motion_request(request));
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
+  ASSERT_TRUE(target->wait_for_completion(2'000'000'000));
+  scheduler.advance_to(clock.now());
+  target->unsubscribe_events(subscription);
+  const auto* details = collision_of(error);
+  ASSERT_NE(details, nullptr);
+  ASSERT_TRUE(details->collision_result);
+  EXPECT_EQ(details->collision_result->rejected_gripper_joint_indices, (std::vector<std::uint64_t>{2}));
+  ASSERT_EQ(details->first_failure_positions_rad.size(), 3U);
+  EXPECT_DOUBLE_EQ(details->first_failure_positions_rad[2], positions[0]);
+}
+
 TEST_F(ExecutionKernelTest, Execute_AuthoritativeCollisionDiagnosticsReportClassifiedFailurePair) {
   // This test is about the cached trajectory: the replan stands on the
   // planner's check (`collision_check_fresh_plans` off).
@@ -4712,6 +4792,8 @@ TEST_F(ExecutionKernelTest, Execute_AuthoritativeCollisionDiagnosticsReportClass
   CollisionResult result;
   result.in_collision = true;
   result.normalized_pairs = {allowed_pair, blocking_pair};
+  result.pair_clearances = {CollisionPairClearance{allowed_pair, -0.01},
+                            CollisionPairClearance{blocking_pair, -0.000278}};
   result.engine_status = CollisionEngineStatus::kOk;
   result.decision = CollisionDecisionResult::kFail;
   collision_engine->default_result = result;
@@ -4748,6 +4830,8 @@ TEST_F(ExecutionKernelTest, Execute_AuthoritativeCollisionDiagnosticsReportClass
   EXPECT_EQ(details->collision_result->first_failure_pair, failure_pair);
   EXPECT_EQ(details->collision_result->first_failure_classification,
             PairClassification::blocking_collision);
+  EXPECT_EQ(details->collision_result->penetration_depth_m, 0.000278);
+  EXPECT_EQ(details->collision_result->rejected_joint_indices, (std::vector<std::uint64_t>{0, 1}));
   EXPECT_EQ(details->first_failure_joint_names, (std::vector<std::string>{"j1", "j2"}));
   EXPECT_EQ(details->first_failure_positions_rad, (std::vector<double>{0.0, 0.0}));
   EXPECT_EQ(details->first_failure_time_from_start_s, 0.0);

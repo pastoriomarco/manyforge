@@ -1,4 +1,5 @@
 #include "roboplan_worker_protocol.hpp"
+#include "worker_scene_meshes.hpp"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -294,7 +295,7 @@ void send_frame(int descriptor, MessageType type, std::string_view payload) {
   return std::isfinite(value) && value > 0.0;
 }
 
-void add_geometry(roboplan::Scene& scene,
+void add_geometry(roboplan::Scene& scene, WorkerSceneMeshes& meshes,
                   const RoboPlanWorkerGeometryDTO& geometry,
                   const std::string& parent_frame) {
   if (geometry.native_geometry_name.empty() ||
@@ -378,7 +379,7 @@ void add_geometry(roboplan::Scene& scene,
           }
           return scene.addMeshGeometry(
               geometry.native_geometry_name, parent_frame,
-              roboplan::Mesh(opened->loader_path(), scale), pose, color);
+              meshes.load(digest, scale, opened->loader_path()).first, pose, color);
         }
       },
       geometry.shape);
@@ -438,8 +439,9 @@ void add_geometry(roboplan::Scene& scene,
   std::string staging_frame;
   if (!model.geometries.empty()) {
     staging_frame = staging_frame_for(*scene, model);
+    WorkerSceneMeshes meshes;
     for (const auto& geometry : model.geometries) {
-      add_geometry(*scene, geometry, staging_frame);
+      add_geometry(*scene, meshes, geometry, staging_frame);
     }
   }
   for (const auto& pair : model.allowed_collision_pairs) {

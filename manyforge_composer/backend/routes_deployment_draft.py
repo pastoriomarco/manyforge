@@ -830,6 +830,13 @@ def _tool_declarations(
     facts = profile_facts().get(row["component_profile_id"])
     if facts is None:
         return None
+    slots = row.get("model_source", {}).get("jaw_geometry", {})
+    stock_pads = any("gripper_pads" in roles for target in facts.get("collisionBodyTargets", [])
+                     for roles in target.get("tcpContactBodyRoleIds", {}).values())
+    omit_pads = "jawSlots" in facts and not any(
+        not pad.get("removed", False) if (pad := slots.get(side, {}).get("pad")) is not None else stock_pads
+        for side in facts["jawSlots"]
+    )
     targets = [
         *facts.get("frameTargets", []),
         *facts.get("tcpTargets", []),
@@ -846,6 +853,7 @@ def _tool_declarations(
             body
             for target in facts.get("collisionBodyTargets", [])
             for body in target["collisionBodyRoleIds"]
+            if not (omit_pads and body == "gripper_pads")
         },
     }
 

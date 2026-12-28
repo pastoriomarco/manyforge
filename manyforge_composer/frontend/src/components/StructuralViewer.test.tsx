@@ -14,9 +14,11 @@ import {
   candidateGhostColor,
   previewContactColor,
   previewSampleBaseColor,
+  HistoryObjectGhosts,
   MeasuredStateGhostLayers,
   MeasuredStateGhostToggle,
   sceneObjectMaterial,
+  visibleSceneTargets,
   supportsIndependentSceneScale,
   viewerClickWithinDuration,
   viewerContextWasDragged,
@@ -31,6 +33,8 @@ import type {
   MeasuredRobotPresentation,
   RuntimeScenePresentation,
 } from '../state/runtimeScenePresentation';
+import { ComponentIdPass, OUTLINED_CONTENT_NAME } from './SceneOutline';
+import { VIEWPORT_COLORS, STATUS_COLORS } from '../styles/tokens';
 import { readStyleSource } from '../styles/readStyleSource';
 
 function sceneObject(
@@ -50,6 +54,128 @@ function sceneObject(
     provider_evidence: null,
   };
 }
+
+describe('History object overlays', () => {
+  it('draws saved instances separately from the owner Scene with no selection handles', () => {
+    const pose = { position_m: { x_m: 1, y_m: 2, z_m: 3 }, orientation: { w: 1, x: 0, y: 0, z: 0 } };
+    const evidence = {
+      target: { scene_resource_id: 'part', pose_in_cell: pose, sphere_radius_m: 0.02 },
+      blocker: { scene_resource_id: 'other', pose_in_cell: pose, cylinder_radius_m: 0.01, cylinder_height_m: 0.1 },
+    };
+    const render = (saved: unknown) => renderToStaticMarkup(
+      <HistoryObjectGhosts evidence={saved} objects={[sceneObject({ type: 'sphere', radius_m: 3 })]}
+        onAssetError={() => undefined} />,
+    );
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(render(undefined)).toBe('');
+      const markup = render(evidence);
+      expect(markup).toContain('name="history-target:part"');
+      expect(markup).toContain('name="history-blocker:other"');
+      expect(markup).toContain('position="1,2,3"');
+      expect(markup).toContain(`color="${VIEWPORT_COLORS.objectTarget}"`);
+      expect(markup).toContain(`color="${STATUS_COLORS.failure}"`);
+      expect(markup).not.toContain('name="scene:');
+      expect(markup).not.toContain('axesHelper');
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+});
+
+describe('Program targets in the 3D view', () => {
+  it('only outlines matching, present, fixed Applied resources', () => {
+    const first = sceneObject({ type: 'sphere', radius_m: 0.02 });
+    const second = { ...first, scene_resource_id: 'other' };
+    const carried: LogicalSceneObject = {
+      ...first, placement: {
+        kind: 'carried', carried_object_attachment_id: 'hold', carried_object_attachment_revision: '1',
+      },
+    };
+    const targets = new Set(['part', 'other', 'missing']);
+    expect(visibleSceneTargets([first, second], false, targets)).toEqual(new Set(['part', 'other']));
+    expect(visibleSceneTargets([first, second], true, targets)).toBeUndefined();
+    expect(visibleSceneTargets([carried, second], false, targets)).toEqual(new Set(['other']));
+    expect(visibleSceneTargets([carried], false, targets)).toBeUndefined();
+    expect(visibleSceneTargets([first], false, new Set(['missing']))).toBeUndefined();
+    expect(visibleSceneTargets([], false, targets)).toBeUndefined();
+    expect(visibleSceneTargets([first], false, new Set())).toBeUndefined();
+    expect(visibleSceneTargets([first], false)).toBeUndefined();
+  });
+
+  it('gives selection and preview contacts priority over the target fill', () => {
+    const target = sceneObjectMaterial('authoritative', false, true);
+    expect(target.color).toBe(VIEWPORT_COLORS.objectTarget);
+    expect(target.emissive).toBe(VIEWPORT_COLORS.objectTargetEmissive);
+    const color = new THREE.Color(target.color);
+    // The occupancy map uses linear HSL hues from 0 to 0.8 inclusive.
+    expect(color.getHSL({ h: 0, s: 0, l: 0 }).h).toBeGreaterThan(0.8);
+    expect(Object.values(VIEWPORT_COLORS).filter(value => value === target.color)).toHaveLength(1);
+    expect(Object.values(STATUS_COLORS)).not.toContain(target.color);
+    expect(sceneObjectMaterial('authoritative', true, true).color).toBe(VIEWPORT_COLORS.objectSelected);
+    expect(sceneObjectMaterial('authoritative', false, true, previewContactColor('refused')))
+      .toMatchObject({ color: STATUS_COLORS.failure, emissive: VIEWPORT_COLORS.noEmissive });
+    for (const role of ['attached', 'draft', 'comparison'] as const) {
+      expect(sceneObjectMaterial(role, false, true)).toEqual(sceneObjectMaterial(role, false));
+    }
+  });
+
+  it('renders only target silhouettes through occluders and restores the normal scene', () => {
+    const scene = new THREE.Scene();
+    function group(parent: THREE.Object3D, name: string) {
+      const node = new THREE.Group();
+      node.name = name;
+      parent.add(node);
+      return node;
+    }
+    const content = group(scene, OUTLINED_CONTENT_NAME);
+    const owner = group(content, 'owner-logical-scene');
+    const first = group(owner, 'scene:part');
+    const second = group(owner, 'scene:other');
+    const geometry = new THREE.BoxGeometry();
+    const material = new THREE.MeshStandardMaterial();
+    function mesh(parent: THREE.Object3D) {
+      const shape = new THREE.Mesh(geometry, material);
+      parent.add(shape);
+      return shape;
+    }
+    const primitive = mesh(first);
+    const nested = mesh(group(first, 'scene:ignored-asset-name'));
+    const another = mesh(second);
+    const bin = mesh(group(owner, 'scene:bin'));
+    const map = new THREE.InstancedMesh(geometry, material, 1);
+    content.add(map);
+    mesh(group(content, 'measured-state-object:part'));
+    mesh(group(group(content, 'program-draft-scene'), 'scene:part'));
+    mesh(group(group(content, 'link:gripper'), 'scene:part'));
+    const pass = new ComponentIdPass(scene, new THREE.PerspectiveCamera());
+    const rendered: THREE.Object3D[] = [];
+    const renderer = {
+      getClearAlpha: () => 1, getClearColor: vi.fn(), setClearColor: vi.fn(),
+      setRenderTarget: vi.fn(), clear: vi.fn(),
+      render: () => {
+        scene.traverseVisible(node => { if (node instanceof THREE.Mesh) rendered.push(node); });
+        expect(primitive.material).toBe(nested.material);
+        expect(primitive.material).not.toBe(another.material);
+      },
+    } as unknown as THREE.WebGLRenderer;
+    pass.targetObjectIds = new Set(['part', 'other']);
+    pass.render(renderer);
+    expect(rendered).toEqual([primitive, nested, another]);
+    expect(map.visible && bin.visible).toBe(true);
+    expect(primitive.material).toBe(material);
+    rendered.length = 0;
+    pass.targetObjectIds = new Set(['other']);
+    pass.render(renderer);
+    expect(rendered).toEqual([another]);
+    expect(primitive.visible && nested.visible).toBe(true);
+    expect(another.material).toBe(material);
+    pass.dispose();
+    map.dispose();
+    geometry.dispose();
+    material.dispose();
+  });
+});
 
 describe('viewer failure isolation', () => {
   it('uses independent unlit translucent preview materials and reuses mesh geometry', () => {
@@ -162,7 +288,8 @@ describe('viewer failure isolation', () => {
     // Display toggles are installation settings, not local component state.
     expect(source).toContain('objectOutline: outlineVisible,');
     expect(source).toContain("setViewerSetting('objectOutline', event.target.checked)");
-    expect(source).toContain('<SceneOutline multisample={graphicsProfile.outlineSmoothing} componentByLink={outlineComponents} />');
+    expect(source).toContain('{(outlineVisible || targets !== undefined) && (');
+    expect(source).toMatch(/<SceneOutline\s+multisample=\{graphicsProfile.outlineSmoothing\}\s+componentByLink=\{outlineComponents\}\s+outlineVisible=\{outlineVisible\}\s+targetObjectIds=\{targets\}/);
     // Viewer settings open from the viewer gear; there is no Tools button.
     expect(source).not.toContain("toggleInspectorPanel('tools')");
     expect(source).toContain("setInspectorPanel('tools');");
@@ -209,8 +336,8 @@ describe('viewer failure isolation', () => {
     expect(source.includes('else if (!generalTransformEnabled) return;')).toBe(true);
     expect(css).toMatch(/\.viewer-header-controls\s*\{[^}]*flex:\s*1 1 auto/s);
     expect(css).toMatch(/\.viewer-surface-launchers\s*\{[^}]*margin-left:\s*auto/s);
-    // Robot, Object, Tool & I/O and Keys.
-    expect(source.slice(launchers, stage).match(/aria-pressed=\{inspectorPanel ===/g)).toHaveLength(4);
+    // Robot, Object, Tool & I/O, Keys and the temporary History pose.
+    expect(source.slice(launchers, stage).match(/aria-pressed=\{inspectorPanel ===/g)).toHaveLength(5);
     expect(css).toMatch(
       /\.viewer-surface-launchers > button\[aria-pressed='true'\]\s*\{[^}]*border-color:\s*#68cadd;[^}]*background:\s*#17404c;/s,
     );
@@ -939,7 +1066,6 @@ describe('viewer failure isolation', () => {
 
 
 it('uses the existing contact palette and leaves unrelated ghosts unchanged', async () => {
-  const { STATUS_COLORS, VIEWPORT_COLORS } = await import('../styles/tokens');
   const ordinary = candidateGhostColor('receipt', false);
   expect(previewContactColor('allowed')).toBe(STATUS_COLORS.running);
   expect(previewContactColor('refused')).toBe(STATUS_COLORS.failure);

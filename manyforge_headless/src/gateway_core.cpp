@@ -98,13 +98,12 @@ const std::vector<HostCommandSpec> kHostCommands{
     // command: that result is the one checked).
     {"stop_program_selection", L::kUrgent, A::kCaller, true},
     {"set_runtime_scale_control", L::kUrgent, A::kCaller, true},
-    // execution-observation.sock: the memory-only reads that were beside
-    // Stop (OD-538 (4), OD-541).
-    {"read_stop", L::kObservation, A::kInternalOnly, true},
-    {"read_planning_job", L::kObservation, A::kNone, true},
-    {"cancel_planning_job", L::kObservation, A::kNone, true},
-    {"release_planning_job", L::kObservation, A::kNone, true},
-    // execution-component.sock.
+    // execution-component.sock keeps Stop status and planning jobs independent
+    // of observation sessions waiting for the next change.
+    {"read_stop", L::kComponent, A::kInternalOnly, true},
+    {"read_planning_job", L::kComponent, A::kNone, true},
+    {"cancel_planning_job", L::kComponent, A::kNone, true},
+    {"release_planning_job", L::kComponent, A::kNone, true},
     {"read_component_model", L::kComponent, A::kNone, true},
     {"component_action", L::kComponent, A::kNone, true},
     {"component_recovery_preflight", L::kComponent, A::kNone, true},

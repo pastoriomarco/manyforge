@@ -7,6 +7,7 @@
 #include "ros_perception_action_link.hpp"
 
 #include <gtest/gtest.h>
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_ros2_control_execution/ros2_transport_resources.hpp>
 
 #include <algorithm>
@@ -274,9 +275,18 @@ TEST_F(RosPerceptionTransformsTest, TheStatusEchoCarriesAnInvalidConfigurationAn
   };
   ProviderStatus waiting;
   waiting.state = ProviderStatus::AWAITING_CAMERA;
-  status->publish(waiting);
+  auto bootstrap = tf_node->create_publisher<ProviderStatus>("/cam/status", latched);
+  bootstrap->publish(waiting);
   ASSERT_TRUE(until([this] { return link->AwaitingCamera(); }));
   EXPECT_FALSE(link->Reported());
+  // Early Enable must reach the sequencer when it subscribes later.
+  link->SetEnabled(true);
+  auto enabled = std::make_shared<std::atomic<bool>>(false);
+  auto subscriber = tf_node->create_subscription<std_msgs::msg::Bool>(
+      "/cam/enabled", latched, [enabled](const std_msgs::msg::Bool &flag) {
+        enabled->store(flag.data);
+      });
+  ASSERT_TRUE(until([&] { return enabled->load(); }));
   ProviderStatus accepting;
   accepting.state = ProviderStatus::ACCEPTING;
   status->publish(accepting);
@@ -329,6 +339,7 @@ TEST_F(RosPerceptionTransformsTest, TheEchoAndTheServersDiscoveryWakeTheReportWa
   EXPECT_FALSE(reports->ready_at_wake.load());
   // The provider's server appears: its discovery (a graph change) wakes the
   // watch with ServerReady true.
+  const auto before_match = core::reconcile_wake().Generation();
   using Action = RosPerceptionActionLink::Action;
   auto server = rclcpp_action::create_server<Action>(
       tf_node, "/cam/estimate_instances",
@@ -340,6 +351,7 @@ TEST_F(RosPerceptionTransformsTest, TheEchoAndTheServersDiscoveryWakeTheReportWa
       },
       [](std::shared_ptr<rclcpp_action::ServerGoalHandle<Action>>) {});
   ASSERT_TRUE(until([&] { return reports->ready_at_wake.load(); }));
+  EXPECT_TRUE(until([&] { return core::reconcile_wake().Generation() != before_match; }));
 }
 
 // ---------------------------------------------------------------------------

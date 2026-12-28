@@ -1,11 +1,16 @@
+import { blockingPair } from './componentPresentation';
 import * as THREE from 'three';
 import type { Nanoseconds } from '../types/nanoseconds';
 import { selectedTcpOf } from './robotControl';
+import { fromSourceModel } from './kinematicIndex';
 
 import type {
   CarriedObjectAttachment,
   LogicalSceneProjection,
   LogicalSceneObject,
+  MotionFailedAuditFacts,
+  ProgramRunCapture,
+  RejectedPose,
   QuaternionXyzwTuple,
   SceneRuntimeCellPoseMeasurement,
   SceneRuntimeAttachedPoseReference,
@@ -54,15 +59,12 @@ export function previewBodyIdentity(
       || !/^(0|[1-9][0-9]*)$/.test(parts[7])) return null;
   const index = Number(parts[7]);
   if (!Number.isSafeInteger(index)) return null;
-  const bodies = sourceModel.targets.filter((target) => target.component_id === parts[1])
-    .flatMap((target) => target.collision_bodies)
-    .filter((body) => body.model_instance_id === parts[3] && body.collision_body_role_id === parts[5]);
-  const names = new Set(bodies.map((body) => body.source_link_names[index]).filter((name): name is string => name !== undefined));
-  if (names.size !== 1 || bodies.some((body) => body.source_link_names[index] === undefined)) return null;
   const occurrences = sourceModel.occurrences.filter((occurrence) => occurrence.component_id === parts[1]
     && occurrence.model_instance_id === parts[3]);
   if (occurrences.length !== 1) return null;
-  const links = occurrences[0].links.filter((link) => link.source_link_name === [...names][0]);
+  const bodies = occurrences[0].collision_bodies.filter((body) => body.collision_body_role_id === parts[5]);
+  if (bodies.length !== 1 || index >= bodies[0].source_link_names.length) return null;
+  const links = occurrences[0].links.filter((link) => link.source_link_name === bodies[0].source_link_names[index]);
   return links.length === 1 ? { kind: 'link', name: links[0].viewer_link_name } : null;
 }
 
@@ -282,6 +284,8 @@ export interface AttachmentPresentationDiagnostic {
 }
 
 export interface CandidateRobotPresentation {
+  /** A planner rejection is display only and independent of the Robot editor. */
+  rejectedPose?: true;
   receiptDigest: string | null;
   linkTransforms: Record<string, RuntimeLinkTransform>;
   previewDefaultDisposition?: 'clear' | 'unknown';
@@ -409,13 +413,16 @@ export function executionRobotPresentation(
   };
 }
 
+type JointSample = Pick<ExecutionObservationTarget, 'controllableComponentId' | 'commandTargetId'
+  | 'sourceJointNames' | 'compiledJointNames' | 'coordinateKinds' | 'positionsSi'>;
+
 /**
  * Viewer-joint positions of observed execution targets, each mapped through
  * its own target's model group onto its owner's occurrence. Null when any
  * row crosses its retained join.
  */
 function observedTargetPositions(
-  targets: readonly ExecutionObservationTarget[],
+  targets: readonly JointSample[],
   sourceModel: SourceModelProjection,
 ): Map<string, number> | null {
   const compiledPositions = new Map<string, number>();
@@ -1095,16 +1102,7 @@ function outsideMeasuredRobot(
       ? occurrence.links.map((link) => link.viewer_link_name)
       : []
   )));
-  // The FK above resolved this tree, so the walk to the root terminates.
-  const jointByName = new Map(manifest.joints.map((joint) => [joint.name, joint]));
-  const parentJoint = new Map(manifest.joints.map((joint) => [joint.child_link, joint]));
-  const jointMeasured = (joint: SceneUrdfJoint): boolean => (joint.mimic !== null
-    ? jointMeasured(jointByName.get(joint.mimic.master)!)
-    : joint.type === 'fixed' || positions.has(joint.name));
-  const chainMeasured = (linkName: string): boolean => {
-    const joint = parentJoint.get(linkName);
-    return joint === undefined || (jointMeasured(joint) && chainMeasured(joint.parent_link));
-  };
+  const chainMeasured = resolvedChainPredicate(manifest, positions);
   return {
     presentation: {
       objectId: source.object_id,
@@ -1118,6 +1116,20 @@ function outsideMeasuredRobot(
     },
     warnings,
   };
+}
+
+/** Called only after FK has resolved the tree and all mimic chains. */
+function resolvedChainPredicate(manifest: SceneUrdfManifest, positions: ReadonlyMap<string, number>) {
+  const jointByName = new Map(manifest.joints.map((joint) => [joint.name, joint]));
+  const parentJoint = new Map(manifest.joints.map((joint) => [joint.child_link, joint]));
+  const jointMeasured = (joint: SceneUrdfJoint): boolean => (joint.mimic !== null
+    ? jointMeasured(jointByName.get(joint.mimic.master)!)
+    : joint.type === 'fixed' || positions.has(joint.name));
+  const chainMeasured = (linkName: string): boolean => {
+    const joint = parentJoint.get(linkName);
+    return joint === undefined || (jointMeasured(joint) && chainMeasured(joint.parent_link));
+  };
+  return chainMeasured;
 }
 
 /**
@@ -1373,9 +1385,18 @@ export function sampledPreviewRobotPresentation(
     positions,
     measured,
   );
+  const affected = previewChainLinks(manifest, positions.keys());
+  return transforms === null ? null : {
+    receiptDigest,
+    linkTransforms: Object.fromEntries(Object.entries(transforms)
+      .filter(([link]) => affected.has(link))),
+  };
+}
+
+function previewChainLinks(manifest: SceneUrdfManifest, jointNames: Iterable<string>): Set<string> {
   // Only the commanded chain and its carried tool are a candidate. Other
   // components retain their measured pose and must not acquire a neutral ghost.
-  const changedCoordinates = new Set(positions.keys());
+  const changedCoordinates = new Set(jointNames);
   const affected = new Set<string>();
   for (let pass = 0; pass < manifest.joints.length; pass += 1) {
     const count = affected.size + changedCoordinates.size;
@@ -1389,11 +1410,156 @@ export function sampledPreviewRobotPresentation(
     }
     if (count === affected.size + changedCoordinates.size) break;
   }
-  return transforms === null ? null : {
-    receiptDigest,
-    linkTransforms: Object.fromEntries(Object.entries(transforms)
-      .filter(([link]) => affected.has(link))),
+  return affected;
+}
+
+/** Show a contact even on a stationary link or carried object outside the moving chain. */
+export function withPreviewContacts(
+  robot: CandidateRobotPresentation,
+  contacts: ReturnType<typeof previewContactPresentation>,
+  measured: Readonly<Record<string, RuntimeLinkTransform>>,
+  attachments: readonly AttachedObjectPresentation[],
+): CandidateRobotPresentation {
+  const linkTransforms = { ...robot.linkTransforms };
+  const contactAttachments = attachments.filter((item) => contacts.objects[item.object.scene_resource_id] !== undefined);
+  for (const name of [...Object.keys(contacts.links), ...contactAttachments.map((item) => item.carrierCompiledFrameName)]) {
+    if (linkTransforms[name] === undefined && measured[name] !== undefined) linkTransforms[name] = measured[name];
+  }
+  return { ...robot, linkTransforms, previewDefaultDisposition: contacts.defaultDisposition,
+    contactLinks: contacts.links, contactObjects: contacts.objects, contactAttachments };
+}
+
+/**
+ * A recorded rejection uses only its checked coordinates. The arm is identified
+ * by the attempt, independently of which robot the inspector currently selects.
+ */
+export function historicalRejectedPosePresentation(
+  failure: MotionFailedAuditFacts,
+  capture: Pick<ProgramRunCapture, 'retainedBundleId' | 'graphRevision'>,
+  status: ExecutionOwnerStatus,
+  manifest: SceneUrdfManifest,
+  source: SourceModelProjection,
+  objects: readonly LogicalSceneObject[],
+): CandidateRobotPresentation | null {
+  if (!capture.retainedBundleId || !capture.graphRevision) return null;
+  const arms = status.directControlTargets.filter((target) =>
+    target.controllableComponentId === failure.rejectedPose?.componentId);
+  if (arms.length !== 1) return null;
+  return rejectedPosePresentation(failure, capture, { ...status, directControl: arms[0] },
+    manifest, source, objects, null, []);
+}
+
+function recordedRobotPresentation(
+  pose: RejectedPose, descriptor: ManualControlMotionDescriptor, status: ExecutionOwnerStatus,
+  manifest: SceneUrdfManifest, source: SourceModelProjection,
+): CandidateRobotPresentation | null {
+  const arm: JointSample = {
+    controllableComponentId: pose.componentId, commandTargetId: descriptor.commandTargetId,
+    sourceJointNames: descriptor.joints.map((joint) => joint.sourceJointName),
+    compiledJointNames: pose.joints.jointNames, positionsSi: pose.joints.positionsRad,
+    coordinateKinds: pose.joints.jointNames.map(() => 'angular'),
   };
+  const samples = [arm];
+  const grip = pose.gripperJoints;
+  const tool = descriptor.endEffectorComponentId;
+  if (tool && !fromSourceModel(source).carries(pose.componentId, tool)) return null;
+  if (grip !== undefined) {
+    if (!grip.jointNames.length || !tool) return null;
+    const grippers = status.directControlGripperTargets.filter((target) =>
+      target.controllableComponentId === tool && target.sourceKind === 'model_role');
+    if (grippers.length !== 1) return null;
+    const gripper = grippers[0];
+    const targets = source.targets.filter((target) =>
+      target.component_id === tool && target.target_id === gripper.commandTargetId);
+    if (targets.length !== 1) return null;
+    const groups = targets[0].model_groups.filter((group) =>
+      group.commandable_source_joint_names.includes(gripper.sourceCoordinateName));
+    if (groups.length !== 1) return null;
+    samples.push({
+      controllableComponentId: tool, commandTargetId: gripper.commandTargetId,
+      sourceJointNames: groups[0].commandable_source_joint_names,
+      compiledJointNames: grip.jointNames, positionsSi: grip.positionsSi,
+      coordinateKinds: grip.jointNames.map(() => gripper.coordinateKind === 'linear_m' ? 'linear' : 'angular'),
+    });
+  }
+
+  // Validate all recorded vectors against the same compiled-name, occurrence
+  // and unit mappings used by the execution viewer. Never override a mimic.
+  const positions = observedTargetPositions(samples, source);
+  if (!positions || descriptor.joints.length === 0) return null;
+  const affected = previewChainLinks(manifest, pose.joints.jointNames);
+  for (const sample of samples) {
+    for (const [i, name] of sample.compiledJointNames.entries()) {
+      const rows = manifest.joints.filter((joint) => joint.name === name);
+      const unit = sample.coordinateKinds[i] === 'linear' ? 'm' : 'rad';
+      if (rows.length !== 1 || rows[0].mimic !== null || rows[0].coordinate_unit !== unit
+        || (unit === 'm' ? rows[0].type !== 'prismatic' : !['revolute', 'continuous'].includes(rows[0].type))
+        || !affected.has(rows[0].child_link)) return null;
+    }
+  }
+  const transforms = measuredLinkTransforms(manifest, positions);
+  if (!transforms) return null;
+  const resolved = resolvedChainPredicate(manifest, positions);
+  if (grip === undefined) {
+    // Older records can establish the arm alone. Exclude even fixed tool
+    // links and every branch downstream of an unrecorded coordinate.
+    const arms = source.occurrences.filter((occurrence) => occurrence.component_id === pose.componentId
+      && arm.compiledJointNames.every((name) =>
+        occurrence.coordinates.some((coordinate) => coordinate.viewer_joint_name === name)));
+    if (arms.length !== 1) return null;
+    const owned = new Set(arms[0].links.map((link) => link.viewer_link_name));
+    for (const link of affected) {
+      if (!owned.has(link) || !resolved(link)) affected.delete(link);
+    }
+    if (affected.size === 0) return null;
+  } else if (![...affected].every(resolved)) return null;
+  return {
+    receiptDigest: null,
+    linkTransforms: Object.fromEntries([...affected].map((link) => [link, transforms[link]])),
+  };
+}
+
+/** A single rejected configuration. No interpolation, preview receipt or control action. */
+export function rejectedPosePresentation(
+  failure: MotionFailedAuditFacts,
+  capture: Pick<ProgramRunCapture, 'retainedBundleId' | 'graphRevision'>,
+  status: ExecutionOwnerStatus,
+  manifest: SceneUrdfManifest,
+  source: SourceModelProjection,
+  objects: readonly LogicalSceneObject[],
+  measured: Readonly<Record<string, RuntimeLinkTransform>> | null,
+  attachments: readonly AttachedObjectPresentation[],
+): CandidateRobotPresentation | null {
+  const pose = failure.rejectedPose;
+  const descriptor = status.directControl?.targetDescriptor;
+  if (!pose || !descriptor || pose.componentId !== descriptor.controllableComponentId
+    || capture.retainedBundleId !== status.retainedBundleId || capture.graphRevision !== status.graphRevision
+    || [manifest, source].some((model) => model.cell_id !== status.cellId
+      || model.retained_bundle_id !== status.retainedBundleId || model.graph_revision !== status.graphRevision)
+    || descriptor.joints.length !== pose.joints.jointNames.length
+    || descriptor.joints.some((joint, i) => joint.compiledJointName !== pose.joints.jointNames[i]
+      || !manifest.joints.some((row) => row.name === joint.compiledJointName && row.coordinate_unit === 'rad'))) return null;
+  const robot = measured === null
+    ? recordedRobotPresentation(pose, descriptor, status, manifest, source)
+    : sampledPreviewRobotPresentation(descriptor.joints.map((joint) => joint.sourceJointName),
+      pose.joints.positionsRad, null, manifest, descriptor, measured);
+  if (!robot) return null;
+  const contacts: ReturnType<typeof previewContactPresentation> = { links: {}, objects: {}, defaultDisposition: 'unknown' };
+  const { a, b, classification } = blockingPair(failure.error);
+  if (typeof a === 'string' && typeof b === 'string' && a && b) {
+    // Match canonical preview identities or exact names only. A worker's
+    // opaque geometry name cannot establish which visual link to colour.
+    for (const id of [a, b]) {
+      const match = previewBodyIdentity(id, source, objects);
+      const isLink = match ? match.kind === 'link' : manifest.links.some((link) => link.name === id);
+      const isObject = match ? match.kind === 'object' : objects.some((object) => object.scene_resource_id === id);
+      if (isLink === isObject) continue;
+      if (isLink && measured === null && !robot.linkTransforms[match?.name ?? id]) continue;
+      const target = isLink ? contacts.links : contacts.objects;
+      target[match?.name ?? id] = classification === 'clearance' ? 'clearance' : 'refused';
+    }
+  }
+  return withPreviewContacts({ ...robot, rejectedPose: true }, contacts, measured ?? {}, attachments);
 }
 
 /**

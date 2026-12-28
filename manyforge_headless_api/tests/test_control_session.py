@@ -3226,3 +3226,52 @@ def test_an_unsupported_hello_version_sends_one_typed_error_frame_then_closes() 
         "received": "manyforge.execution_control.v1",
     }
     assert socket.closed
+
+
+@pytest.mark.parametrize("stream_id", ["measured_joints", "color", "depth"])
+def test_open_session_publishes_stream_changes_without_scene_updates(stream_id: str) -> None:
+    async def exercise() -> None:
+        freshness = "none"
+
+        def facts(*, program_cycle, cancelled=None):
+            model = parse_component_model({
+                "component_states": [{
+                    "component_id": "arm" if stream_id == "measured_joints" else "camera",
+                    "activity": "idle", "lifecycle": "prepared", "capabilities": [],
+                    "streams": [{"stream_id": stream_id, "freshness": freshness}],
+                    "observed_at_ns": 10,
+                }],
+                "cell_latch": {"latched": False, "causes": []},
+                "signal_samples": [], "rule_holds": [],
+            })
+            return replace(_facts_for_cycle(program_cycle), component_model=model)
+
+        ingress = _ingress([])
+        source = HeadlessControlStateSource(
+            SimpleNamespace(program_cycle_status=_cycle, component_overview_facts=facts),
+            ingress,
+            program_status=None,
+        )
+        subscription = await source.subscribe()
+        try:
+            session = ExecutionControlSession(object(), source, ingress)
+            await asyncio.wait_for(subscription.wake.wait(), 1)
+            previous = source.take(subscription)
+            assert previous.shell["component_state"][0]["streams"][0]["freshness"] == "none"
+            for freshness in ("fresh", "stale", "fresh"):
+                source.notify_cold()
+                await asyncio.wait_for(subscription.wake.wait(), 1)
+                current = source.take(subscription)
+                delta = session._delta_message(current, previous)  # noqa: SLF001
+                assert set(delta.shell) == {"complete", "component_state"}
+                assert delta.shell["component_state"][0]["streams"][0]["freshness"] == freshness
+                previous = current
+            later = json.loads(json.dumps(previous.shell))
+            later["component_state"][0]["observed_at_ns"] += 1
+            later["component_state"][0]["streams"][0]["age_ns"] = 42
+            assert _shell_key(later) == _shell_key(previous.shell)
+        finally:
+            await source.unsubscribe(subscription)
+            ingress.close()
+
+    asyncio.run(exercise())

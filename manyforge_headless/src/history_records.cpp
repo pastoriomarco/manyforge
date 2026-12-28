@@ -628,7 +628,42 @@ HistorianEvent StampedActivityEvent(CanonicalValue record,
                       "caused_by", "ended_by",
                       // OD-505 (71): the attempt's deciding F4, typed
                       // (p4.fbs OperationAssessmentValue), or null.
-                      "assessment"}, {"detail", "resolved_inputs", "blend_joined_into"});
+                      "assessment"}, {"detail", "resolved_inputs", "blend_joined_into", "rejected_pose", "pick_evidence",
+                                      "applied_model"});
+      if (const auto *model = attempt.find_object_member("applied_model")) {
+        Require(attempt.find_object_member("rejected_pose") != nullptr, code,
+                "attempt.applied_model", core::ProblemKind::mismatch);
+        Exact(*model, {"graph_revision", "retained_bundle_id"}, "attempt.applied_model");
+        for (const auto *name : {"graph_revision", "retained_bundle_id"}) {
+          const auto *id = std::get_if<std::string>(&RequiredMember(*model, name).storage());
+          Require(id != nullptr, code, name, core::ProblemKind::wrong_type);
+          bounded(*id, link::catalog::kIdentityBytes, name);
+        }
+      }
+      if (const auto *evidence = attempt.find_object_member("pick_evidence")) {
+        Require(outcome == "failed" && evidence->is_object(), code,
+                "attempt.pick_evidence", core::ProblemKind::mismatch);
+      }
+      if (const auto *pose = attempt.find_object_member("rejected_pose")) {
+        Require(outcome == "failed" && pose->is_object(), code,
+                "attempt.rejected_pose", core::ProblemKind::mismatch);
+        Require(optional_fact_text(*pose, "component_id"), code,
+                "attempt.rejected_pose.component_id", core::ProblemKind::missing);
+        const auto *index = pose->find_object_member("candidate_index");
+        const auto *stage = pose->find_object_member("stage");
+        Require((index == nullptr) == (stage == nullptr), code,
+                "attempt.rejected_pose.stage", core::ProblemKind::mismatch);
+        const auto check_joints = [&](const auto &joints, const char *coordinates, const char *path) {
+          const auto &names = RequiredMember(joints, "joint_names");
+          const auto &positions = RequiredMember(joints, coordinates);
+          Require(names.is_array() && positions.is_array() && !names.as_array().empty() &&
+                      names.as_array().size() == positions.as_array().size(),
+                  code, path, core::ProblemKind::cardinality);
+        };
+        check_joints(RequiredMember(*pose, "joints"), "positions_rad", "attempt.rejected_pose.joints");
+        if (const auto *gripper = pose->find_object_member("gripper_joints"))
+          check_joints(*gripper, "positions_si", "attempt.rejected_pose.gripper_joints");
+      }
       if (const auto *inputs = attempt.find_object_member("resolved_inputs")) {
         Exact(*inputs, {"parameters", "blackboard", "origins"}, "attempt.resolved_inputs");
         Require(RequiredMember(*inputs, "parameters").is_object() &&
@@ -1343,15 +1378,15 @@ Reads<N> TypedReads(const T &table, const int table_index, const std::array<std:
 }
 
 /// NodeAttemptActivityRecord's reads: the record's members, then the
-/// attempt's in their row order, the last three only when present.
+/// attempt's in their row order, the last six only when present.
 enum AttemptRead : std::size_t { kAttemptOutcome, kAttemptError, kAttemptNodeId, kAttemptFirst };
-constexpr Names<18> kAttemptReads = {
+constexpr Names<21> kAttemptReads = {
     "outcome", "error", "node_id",
     "program_run_id", "node_instance_id", "node_attempt_id", "started_at_utc_ns",
     "finished_at_ns", "finished_at_utc_ns", "duration_ms", "scene_operation",
     "scene_resource_id", "caused_by", "ended_by", "assessment", "detail", "resolved_inputs",
-    "blend_joined_into"};
-constexpr std::size_t kAttemptOptionalFirst = kAttemptReads.size() - 3U;
+    "blend_joined_into", "rejected_pose", "pick_evidence", "applied_model"};
+constexpr std::size_t kAttemptOptionalFirst = kAttemptReads.size() - 6U;
 
 /// RunEventActivityRecord's reads besides `event`.
 enum RunEventRead : std::size_t {

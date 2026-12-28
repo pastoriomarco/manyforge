@@ -12,13 +12,16 @@ mount:
 tcps:
 - id: tcp
   frame: po_tcp
+  contact_bodies: [gripper_pads]
 roles:
   groups:
     gripper: pincopen
   joints:
     fingers:
     - po_right_inner_joint
+  optional_collision_bodies: [gripper_pads]
   collision_bodies:
+    gripper_pads: [po_left_pad, po_right_pad]
     gripper_collision:
     - po_mount
     - po_tcp
@@ -32,6 +35,9 @@ roles:
     - po_left_jaw
     - po_right_jaw
 gripper:
+  jaw_slots:
+    left: {finger: po_left_jaw, pad: po_left_pad}
+    right: {finger: po_right_jaw, pad: po_right_pad}
   actuation: position_commanded
   states:
     open: open

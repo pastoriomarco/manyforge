@@ -80,6 +80,12 @@ enum OperatorAlarmAttentionSchema : ubyte { v4 (json: "manyforge.operator_alarm_
 
 // --- Pick / place --------------------------------------------------------
 /// Consumer ECH:812 (exact 11). Producers PYM:3140, ENA:3503.
+table VerticalPlane {
+  include_straight_down:bool;
+  max_roll_deg:double;
+  roll_step_deg:double;
+}
+
 table PickSynthesis {
   pick_offset_envelope:PickOffsetEnvelope (required);
   approach_offset_envelope:PickOffsetEnvelope (required);
@@ -92,6 +98,7 @@ table PickSynthesis {
   min_tcp_z_m:double = null (nullable);
   maximum_candidate_count:ulong;
   search_strategy:PickSearchStrategy;
+  vertical_plane:VerticalPlane (nullable);
 }
 /// Consumer ECH:847 (exact 8, 9 with `selected_runtime_object_id`).
 /// Producers PYM:3223, ENA:3751.

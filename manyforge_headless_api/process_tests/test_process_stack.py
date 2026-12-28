@@ -1637,7 +1637,7 @@ def test_manager_api_cli_and_replacements_preserve_headless_owners(
             "health": "manyforge.headless_health.v1",
             "manager-graph": "manyforge.manager_graph_projection.v2",
             "node-environment": "manyforge.node_environment_projection.v4",
-            "source-model": "manyforge.source_model_projection.v4",
+            "source-model": "manyforge.source_model_projection.v5",
             "scene": "manyforge.scene_projection.v2",
             "alarms": "manyforge.operator_alarm_snapshot.v3",
             "history": "manyforge.historian_summary_page.v3",

@@ -1216,6 +1216,7 @@ HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType({
     "path_too_long": 500,
     "peer_closed": 500,
     "penetration_increased": 500,
+    "perception_camera_unavailable": 503,
     "perception_configuration_invalid": 400,
     "persistent_key_access_conflict": 409,
     "persistent_key_activation_unavailable": 503,

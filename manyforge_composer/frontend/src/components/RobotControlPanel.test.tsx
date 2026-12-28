@@ -878,9 +878,8 @@ it('explains the shown sample contact using its resolved link and object', () =>
     ] }, previewSampleIndex: 1 };
   const panelController = { ...useRobotControl(true), state, selectedStatus: status,
     motionTargets: [status.directControl!], manualControlAllowed: true, manualControlUnavailableReason: null };
-  const sourceModel = { targets: [{ component_id: 'robot', collision_bodies: [
-    { model_instance_id: 'model', collision_body_role_id: 'arm', source_link_names: ['link5'] },
-  ] }], occurrences: [{ component_id: 'robot', model_instance_id: 'model', links: [
+  const sourceModel = { targets: [], occurrences: [{ component_id: 'robot', model_instance_id: 'model',
+    collision_bodies: [{ collision_body_role_id: 'arm', source_link_names: ['link5'] }], links: [
     { source_link_name: 'link5', viewer_link_name: 'mf1_link_abc123' },
   ] }] } as unknown as import('../types/api').SourceModelProjection;
   const objects = [{ scene_resource_id: 'part', collision_shapes: [{}] }] as unknown as import('../types/api').LogicalSceneObject[];

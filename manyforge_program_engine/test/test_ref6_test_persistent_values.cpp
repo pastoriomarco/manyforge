@@ -227,7 +227,7 @@ TEST(PersistentValuesRef6, PersistentPoseUsesExactCommittedFrameSnapshot) {
                                   {"type", Text("stored_pose")}})})},
                              {"namespaces", CanonicalValue(CanonicalValue::Array{})}})},
       {"catalog", CanonicalValue(Object{{"api_version", Text("manyforge.node_catalog.v4")},
-                                        {"content_version", Text("5.2.0")}})},
+                                        {"content_version", Text("5.3.0")}})},
       {"program_revision", Text(kRevision)},
       {"tree", CanonicalValue(Object{{"children", CanonicalValue(CanonicalValue::Array{})},
                                      {"instance_id", Text("root")},

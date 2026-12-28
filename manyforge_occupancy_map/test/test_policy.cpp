@@ -171,23 +171,76 @@ TEST(OccupancyVolumePolicy, ClearsKnownRobotVolumeClippedToCellWithNoPoints) {
   EXPECT_TRUE(Occupied(*before, in_mask));
 }
 
-TEST(OccupancyVolumePolicy,
-     DisabledClearingAndSceneMasksPreserveOccupiedVolume) {
-  constexpr Point hit{0.875, 0.125, 0.125};
-  for (const bool clearing_enabled : {false, true}) {
+TEST(OccupancyVolumePolicy, SceneClearingIsIndependentOfRobotClearing) {
+  constexpr Point hit{0.375, 0.125, 0.125};
+  constexpr Point neighbour{0.625, 0.125, 0.125};
+  for (const bool robot : {false, true}) {
     auto config = PolicyConfig();
-    config.clear_robot_volume = clearing_enabled;
+    config.clear_robot_volume = false;
     auto result = Map::Create(config);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<Map>>(result));
     auto &map = *std::get<std::unique_ptr<Map>>(result);
-    Updater camera(map, SensorConfig{3.0});
-    ASSERT_EQ(camera.Insert(hit, std::array{hit}, {}, 10), Error::kNone);
-    // Disabled global policy with a robot, or enabled policy with a scene
-    // object.
-    const std::array mask{Body{Sphere{0.1}, {hit, {}}, !clearing_enabled}};
+    Updater camera(map, SensorConfig{3.0, 0.3});
+    ASSERT_EQ(camera.Insert(hit, std::array{hit, neighbour}, {}, 10), Error::kNone);
+    ASSERT_TRUE(Occupied(*map.Read(), hit));
+    ASSERT_TRUE(Occupied(*map.Read(), neighbour));
+    const std::array mask{Body{Sphere{0.1}, {hit, {}}, robot}};
     ASSERT_EQ(camera.Insert(hit, {}, mask, 11), Error::kNone);
-    EXPECT_TRUE(Occupied(*map.Read(), hit));
+    EXPECT_EQ(Occupied(*map.Read(), hit), robot);
+    EXPECT_TRUE(Occupied(*map.Read(), neighbour)); // Inside padding only.
     ASSERT_EQ(camera.Insert(hit, std::array{hit}, mask, 12), Error::kNone);
+    EXPECT_FALSE(Occupied(*map.Read(), hit));
+  }
+}
+
+TEST(OccupancyVolumePolicy, ScenePublicationWaitsForAPinAndKeepsImageTime) {
+  auto config = PolicyConfig();
+  config.max_snapshots = 2;
+  config.publish_period_ns = 100;
+  auto result = Map::Create(config);
+  ASSERT_TRUE(std::holds_alternative<std::unique_ptr<Map>>(result));
+  auto &map = *std::get<std::unique_ptr<Map>>(result);
+  auto pinned = map.Read();
+  Updater camera(map, SensorConfig{3.0});
+  constexpr Point hit{0.375, 0.125, 0.125};
+  constexpr Point neighbour{0.625, 0.125, 0.125};
+  const std::array scene{Body{Sphere{0.1}, {hit, {}}, false}};
+  ASSERT_EQ(camera.Insert(hit, std::array{hit}, {}, 10), Error::kNone);
+  ASSERT_EQ(camera.Insert(neighbour, std::array{neighbour}, {}, 11), Error::kNone);
+  const auto before = map.Read();
+  EXPECT_FALSE(map.ClearScene(scene).has_value());
+  EXPECT_EQ(map.Read(), before);
+  pinned.reset();
+  ASSERT_EQ(map.ClearScene(scene), Error::kNone);
+  const auto after = map.Read();
+  EXPECT_TRUE(Occupied(*before, hit));
+  EXPECT_FALSE(Occupied(*after, hit));
+  EXPECT_TRUE(Occupied(*after, neighbour));
+  EXPECT_EQ(after->stamp_ns, 11);
+  EXPECT_EQ(after->revision, before->revision + 1);
+  EXPECT_EQ(map.ClearScene(scene), Error::kNone);
+  EXPECT_EQ(map.Read(), after);
+}
+
+TEST(OccupancyVolumePolicy, MaskAndImageBothClearOnlyTouchingSceneCubes) {
+  constexpr Point hit{0.375, 0.125, 0.125};
+  for (const bool immediate : {false, true}) {
+    auto result = Map::Create(PolicyConfig());
+    auto &map = *std::get<std::unique_ptr<Map>>(result);
+    Updater camera(map, SensorConfig{3.0, 0.05});
+    ASSERT_EQ(camera.Insert(hit, std::array{hit}, {}, 10), Error::kNone);
+    const auto apply = [&](double x, bool robot, int stamp) {
+      const std::array mask{Body{Sphere{0.125}, {{x, 0.125, 0.125}, {}}, robot}};
+      if (immediate && !robot)
+        EXPECT_EQ(map.ClearScene(mask), Error::kNone);
+      else
+        EXPECT_EQ(camera.Insert(hit, {}, mask, stamp), Error::kNone);
+    };
+    apply(0.62501, false, 11); // 10 micrometres clear, within padding.
+    EXPECT_TRUE(Occupied(*map.Read(), hit));
+    apply(0.6, true, 12); // Robot still clears centres only.
+    EXPECT_TRUE(Occupied(*map.Read(), hit));
+    apply(0.625, false, 13); // Exact face contact at x = 0.5.
     EXPECT_FALSE(Occupied(*map.Read(), hit));
   }
 }

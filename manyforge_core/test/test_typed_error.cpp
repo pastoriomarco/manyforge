@@ -20,6 +20,12 @@ ErrorDTO AdmissionRefused() {
   return error;
 }
 
+TEST(TypedErrorTest, PhysicalOwnerMismatchKeepsItsReason) {
+  const auto reason = ErrorReason::runtime_program_binding_crosses_physical_owner;
+  EXPECT_TRUE(HasReason(MakeError("invariant_violation", reason), reason));
+  EXPECT_TRUE(HasReason(MakeError("execution_rejected", reason), reason));
+}
+
 TEST(TypedErrorTest, MakeErrorCarriesCodeReasonAndTypedDetails) {
   const auto error = AdmissionRefused();
   EXPECT_EQ(error.code, "program_run_admission_failed");

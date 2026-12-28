@@ -228,8 +228,10 @@ TEST(GatewayTables, NamesAreUniqueAndSceneCommitIsSpecial) {
   for (const auto &spec : gw::ManagerCommands()) EXPECT_TRUE(names.insert(spec.name).second) << spec.name;
   EXPECT_EQ(gw::FindManagerCommand("scene_commit"), nullptr);
   EXPECT_EQ(gw::FindHostCommand("release_halt")->lane, gw::HostLane::kCommand);
-  EXPECT_EQ(gw::FindHostCommand("read_stop")->lane, gw::HostLane::kObservation);
-  EXPECT_EQ(gw::FindHostCommand("read_planning_job")->lane, gw::HostLane::kObservation);
+  EXPECT_EQ(gw::FindHostCommand("read_stop")->lane, gw::HostLane::kComponent);
+  EXPECT_EQ(gw::FindHostCommand("read_planning_job")->lane, gw::HostLane::kComponent);
+  EXPECT_EQ(gw::FindHostCommand("cancel_planning_job")->lane, gw::HostLane::kComponent);
+  EXPECT_EQ(gw::FindHostCommand("release_planning_job")->lane, gw::HostLane::kComponent);
   // OD-541: every Stop and the speed override go on the urgent link.
   for (const auto *urgent : {"stop", "stop_all", "halt", "cell_stop", "recognized_stop",
                              "stop_program_run", "stop_program_selection",
@@ -480,7 +482,7 @@ TEST(GatewayOwnerLink, MissingOrUnsafeEndpoints) {
             "execution_owner_unavailable");
   EXPECT_EQ(CodeOf([&] { (void)gateway.Manager("apply_status", {}); }),
             "manager_command_unavailable");
-  FakeOwner loose(root.path(), "execution-observation.sock", 0666);
+  FakeOwner loose(root.path(), "execution-component.sock", 0666);
   EXPECT_EQ(CodeOf([&] {
               (void)gateway.Host("read_planning_job", {{"job_id", CanonicalValue("j")}});
             }),
@@ -628,7 +630,7 @@ TEST(GatewayAttribution, PerPolicy) {
             R"({"assurance":"unverified","principal_id":null,"transport":"internal"})");
   EXPECT_EQ(AttributionSent(T::kHttp, "identity", std::nullopt), "none");
   EXPECT_EQ(AttributionSent(T::kInternal, "read_stop", std::nullopt,
-                            {{"event_id", CanonicalValue(1.0)}}, "execution-observation.sock"),
+                            {{"event_id", CanonicalValue(1.0)}}, "execution-component.sock"),
             R"({"assurance":"unverified","principal_id":null,"transport":"internal"})");
 }
 

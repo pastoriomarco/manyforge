@@ -685,6 +685,17 @@ table P2AuditNodeRetry {
   node_instance_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
   retry_count:ulong;
 }
+/// One failed move. The retry ordinal and retry budget are both null
+/// unless an automatic retry follows. History already records the attempt.
+table P2AuditMotionFailed {
+  node_instance_id:string (required, capacity: "identity");
+  node_attempt_id:ulong;
+  scene_resource_id:string (nullable, capacity: "identity");
+  error:LinkError (required);
+  retry_number:ulong = null (nullable);
+  retry_limit:ulong = null (nullable);
+  rejected_pose:RejectedPose (omittable);
+}
 union P2AuditFacts {
   cycle_recovery_action_applied:P2AuditRecoveryActionApplied,
   halt_resumed:P2AuditHaltResumed,
@@ -693,7 +704,8 @@ union P2AuditFacts {
   held_failure_resolution_refused:P2AuditHeldFailureResolutionRefused,
   program_node_mock_simulation:P2AuditMockSimulation,
   program_runtime_controls_reset:P2AuditRuntimeControlsReset,
-  program_node_retry:P2AuditNodeRetry
+  program_node_retry:P2AuditNodeRetry,
+  program_motion_failed:P2AuditMotionFailed
 }
 /// {event_revision, kind, ...facts} (RO:3495-3496).
 table P2AuditEvent {

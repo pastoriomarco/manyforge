@@ -158,6 +158,7 @@ struct OwnerRigOptions {
   /// motion; with Tree::kFallback the rig is the template's shape
   /// Fallback[pick, Mark part failed].
   bool tool_marks_part{false};
+  bool tool_observes{false};
   /// S2.8, the composite tree: the composite over the two motions (the
   /// default is today's Parallel `all`); kRepeat is a Repeat of 2 over
   /// `arm_move` alone (`tool_move` is never entered).
@@ -237,8 +238,17 @@ struct OwnerRig {
       tool.owner_api = "perception.part_list";
       tool.motion = false;
     }
+    if (options.tool_observes) {
+      tool.node_id = "perception.observe_parts";
+      tool.owner_api = "perception.part_list";
+      tool.motion = false;
+      tool.groups.clear();
+      tool.intervention_stop_scope = {"all"};
+    }
     setup.leaves = {{"arm_move", arm}, {"tool_move", tool}};
     setup.groups = {{"arm", {"arm_move"}}, {"tools", {"tool_move"}}};
+    if (options.tool_observes)
+      setup.groups.erase("tools");
     setup.store = rig.store.get();
     setup.clock = &engine.clock;
     // N4: the engine keeps and routes only declared subjects; the Apply
@@ -337,6 +347,9 @@ struct OwnerRig {
         rig.Register(options.tool_io_write, write("out1"), "tool_move");
       else
         rig.Register(options.tool_io_write, {{"outputs", Arr({Obj(write("out1")), Obj(write("out2"))})}}, "tool_move");
+    } else if (options.tool_observes) {
+      rig.Register("perception.observe_parts",
+                   {{"target", Target("bin_camera", "perception")}, {"outcome_key", Text("observation")}}, "tool_move");
     } else if (options.tool_marks_part) {
       rig.Register("perception.mark_part_failed",
                    {{"target", Target("bin_camera", "perception")}, {"part_key", Text("part")}}, "tool_move");
@@ -388,6 +401,8 @@ struct OwnerRig {
       for (const auto &name : kIoAnomalyCounters)
         keys.push_back(Key(IoAnomalyKey(options.io_anomaly_device, name), "int64", KeyAccess::kRead));
     }
+    if (options.tool_observes)
+      keys.push_back(Key("observation", "string"));
     if (options.tool_marks_part)
       keys.push_back(Key("part", "scene_resource"));
     if (options.motion_group_states)
@@ -405,6 +420,8 @@ struct OwnerRig {
       motions[1].node_id = "gripper.command_position";
     if (!options.tool_io_write.empty())
       motions[1].node_id = options.tool_io_write;
+    if (options.tool_observes)
+      motions[1].node_id = "perception.observe_parts";
     if (options.tool_marks_part)
       motions[1].node_id = "perception.mark_part_failed";
     if (options.free_move && !options.nested)

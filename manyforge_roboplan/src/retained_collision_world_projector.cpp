@@ -558,6 +558,10 @@ RetainedCollisionWorldProjector::project(
               shared_model_, carrier_frame->compiled_frame_name,
               carrier_bodies(model_map_, *target, *carrier));
       if (!resolved.ok()) {
+        // The candidate projection already wraps this failure. Keep the
+        // physical parent as its one typed cause, including for publication.
+        if (resolved.error().reason.has_value())
+          return core::Result<core::CollisionWorldSnapshot>::Err(resolved.error());
         return projection_cause_error(
             core::ErrorReason::collision_world_projection_failed,
             resolved.error());

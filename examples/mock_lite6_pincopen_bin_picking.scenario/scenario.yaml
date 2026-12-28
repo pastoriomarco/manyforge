@@ -7,11 +7,11 @@
   "description": "Mock • PincOpen picks one capped marker, places it and checks for an empty bin.",
   "members": {
     "deployment.yaml": "sha256:27ca8b00776dc1c71c15ebe1013a0c12d40535b205ceb1465e20cccc9f56a71c",
-    "program.yaml": "sha256:af0bdb5847089af073dd1b049cc8c07cf06ebce83908fb877a81c9ccd71aa7b7"
+    "program.yaml": "sha256:feed7d9d6e6cbcb1d6c452aecc3462752c48818c4ad4c24e8a760c06963bf037"
   },
   "name": "mock_lite6_pincopen_bin_picking",
   "saved_status": {
-    "checked_content_digest": "sha256:a0395251fd3ad87283577b3f83f7c02f26f135f4429a360934062b24513183f8",
+    "checked_content_digest": "sha256:5884255cacf581d67e43dfd6a1b03ceaceb73abe41bb80824fdbd031aaaa1f36",
     "last_known_status": "unknown",
     "manyforge_version": "0.5.0"
   },
@@ -107,12 +107,20 @@
         "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_left_inner_visual.stl"
       },
       {
-        "content_digest": "sha256:13dbfa553921fc1a587d95df239b0f8592c1b252372ec832f46f6fd92d548291",
+        "content_digest": "sha256:a9865b95c61c4c3c1eb488635c0bdbddcd4e5d567c002afdf5eb0fa91d293e38",
         "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_left_jaw_collision.stl"
       },
       {
-        "content_digest": "sha256:62f7cba4eb3778c08e67285e231dc21bc814ea89f49d727f0ea41e3e21c712ca",
+        "content_digest": "sha256:100fd8655fb308e525779924aba22a9bcb8ac96241e0fe646b7ea351c7ade60a",
         "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_left_jaw_visual.stl"
+      },
+      {
+        "content_digest": "sha256:e81c55321a2d2bb5ee6f5f659f4d5d838e5f04bbe5e4d3088a04115ce09173a4",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_left_pad_collision.stl"
+      },
+      {
+        "content_digest": "sha256:fc17f13a11308b0d74684efd8bbe1fd489ad9eb48a8c974c45724beea0245ded",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_left_pad_visual.stl"
       },
       {
         "content_digest": "sha256:14f60beba7d9075c962250edec665bcbc4852303ccdbc30e7525e9017a5f8191",
@@ -131,12 +139,20 @@
         "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_inner_visual.stl"
       },
       {
-        "content_digest": "sha256:8baf382bc06814e3c891a8f6944158004eec24fb0896328b33178cd4a7247506",
+        "content_digest": "sha256:08716f3452f688b6c99ad76232d7d5f00073dc0695222bf1c8c0a6c853ee240b",
         "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_jaw_collision.stl"
       },
       {
-        "content_digest": "sha256:c002070ce5d7e18eb9a9dfb448928a72181b1e127c55b481596c44365c98ebdd",
+        "content_digest": "sha256:88e9c62454c04a2e435a69bbdb818fdd0b4cd1acee07313692da35f46053fed6",
         "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_jaw_visual.stl"
+      },
+      {
+        "content_digest": "sha256:0b0258be8ac3f112eea5a3e0e286a65e7860fd108ba3e70a8e819c3c1326bcc7",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_pad_collision.stl"
+      },
+      {
+        "content_digest": "sha256:1cc2ac72999028e44e460249368ba33edd4585b9c5729d667432586507251d01",
+        "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_pad_visual.stl"
       },
       {
         "content_digest": "sha256:7f715ab8d44a0a33012aee72ad840aeb4a750ce2750e05a94509dfc6cbcb14c9",
@@ -147,11 +163,11 @@
         "source_id": "component:pincopen:resource:package://manyforge_example_models/models/pincopen/meshes/po_right_rocker_visual.stl"
       },
       {
-        "content_digest": "sha256:28f773178e0ab1865461d91c6375fe82223680cd563364fbc08acff95a6b67c9",
+        "content_digest": "sha256:6e8574e111b3053fd59a78d9a81833c822ae3444aadef67e629bf85f260a6773",
         "source_id": "component:pincopen:srdf"
       },
       {
-        "content_digest": "sha256:379ee9b3b6f295fcaa663a02810f1e0c9abf362dbc3f775489668bbe8f6a9f26",
+        "content_digest": "sha256:f04ba523a43d9a40c6394708b10682112d4c5f088f60f2bcee60f313a661081b",
         "source_id": "component:pincopen:urdf"
       }
     ],

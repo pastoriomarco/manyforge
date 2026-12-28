@@ -74,6 +74,7 @@ import type {
   RuntimeScenePresentation,
   SpringDisplayOffset,
 } from '../state/runtimeScenePresentation';
+import { historyObjectGhosts } from '../state/historyObjectGhosts';
 import { springOffsetInLink } from '../state/runtimeScenePresentation';
 import type {
   LogicalSceneObject,
@@ -137,6 +138,9 @@ interface StructuralViewerProps {
   noRobotScenario?: boolean;
   onRetry: () => void;
   sceneObjects?: readonly LogicalSceneObject[];
+  /** Scene resources currently named by the run's Program keys. */
+  targetObjectIds?: ReadonlySet<string>;
+  historyPickEvidence?: unknown;
   programDraftPreview?: boolean;
   staleScenePreview?: boolean;
   sceneSourceControl?: ReactNode;
@@ -237,6 +241,7 @@ interface StructuralViewerProps {
   ioControlSurface?: ReactNode;
   /** Program keys: current-run and stored values (OD-353 shows current values). */
   keysControlSurface?: ReactNode;
+  historyPanel?: { content: ReactNode; close: () => void };
   transportControls?: ReactNode | ((
     openRobotControls: () => void,
     viewerSettings: { open: () => void; previewLayerActive: boolean },
@@ -288,7 +293,7 @@ export function ViewerSceneEmptyState({
   );
 }
 
-export type ViewerInspectorPanel = 'tools' | 'robot' | 'object' | 'io' | 'keys' | null;
+export type ViewerInspectorPanel = 'tools' | 'robot' | 'object' | 'io' | 'keys' | 'history' | null;
 
 const READ_ONLY_SCENE_REASON = 'Read-only: the Program Draft cannot be edited now, or this Applied view hides unapplied Draft changes (switch to the Draft Scene).';
 
@@ -315,9 +320,38 @@ export type SceneObjectAppearance =
   | 'attached'
   | 'comparison';
 
+/** Never launch a target pass for Draft, absent or carried resources. */
+export function visibleSceneTargets(
+  objects: readonly LogicalSceneObject[],
+  draft: boolean,
+  targets?: ReadonlySet<string>,
+): ReadonlySet<string> | undefined {
+  if (draft || !targets?.size) return undefined;
+  const visible = new Set<string>();
+  for (const object of objects) {
+    if (object.placement.kind === 'cell_fixed' && targets.has(object.scene_resource_id)) {
+      visible.add(object.scene_resource_id);
+    }
+  }
+  return visible.size ? visible : undefined;
+}
+
 export function sceneObjectMaterial(
   appearance: SceneObjectAppearance,
   selected: boolean,
+  target = false,
+  contactColor?: string,
+) {
+  const material = sceneObjectBaseMaterial(appearance, selected, target);
+  return contactColor === undefined
+    ? material
+    : { ...material, color: contactColor, emissive: VIEWPORT_COLORS.noEmissive };
+}
+
+function sceneObjectBaseMaterial(
+  appearance: SceneObjectAppearance,
+  selected: boolean,
+  target: boolean,
 ): {
   color: string;
   emissive: string;
@@ -354,8 +388,8 @@ export function sceneObjectMaterial(
     renderOrder: 16,
   };
   return {
-    color: VIEWPORT_COLORS.object,
-    emissive: VIEWPORT_COLORS.objectEmissive,
+    color: target ? VIEWPORT_COLORS.objectTarget : VIEWPORT_COLORS.object,
+    emissive: target ? VIEWPORT_COLORS.objectTargetEmissive : VIEWPORT_COLORS.objectEmissive,
     opacity: 1,
     transparent: false,
     renderOrder: 8,
@@ -603,19 +637,21 @@ function SceneObjectMeshAsset({
   url,
   appearance,
   selected,
+  target,
   wireframe,
   contactColor,
 }: {
   url: string;
   appearance: SceneObjectAppearance;
   selected: boolean;
+  target?: boolean;
   wireframe: boolean;
   contactColor?: string;
 }) {
-  const presentation = useMemo(() => {
-    const material = sceneObjectMaterial(appearance, selected);
-    return contactColor === undefined ? material : { ...material, color: contactColor, emissive: VIEWPORT_COLORS.noEmissive };
-  }, [appearance, selected, contactColor]);
+  const presentation = useMemo(
+    () => sceneObjectMaterial(appearance, selected, target, contactColor),
+    [appearance, selected, target, contactColor],
+  );
   const gltf = useGLTF(resolveStructuralAssetUrl(url));
   const clone = useMemo(() => {
     const root = gltf.scene.clone(true);
@@ -662,7 +698,9 @@ function SceneObjectMesh({
   ownerIdentity,
   draftIdentity,
   appearance = 'authoritative',
+  historyGhost,
   selected,
+  target,
   wireframe,
   contactColor,
 }: {
@@ -670,7 +708,9 @@ function SceneObjectMesh({
   ownerIdentity?: NonNullable<StructuralViewerProps['sceneOwnerIdentity']>;
   draftIdentity?: NonNullable<StructuralViewerProps['programDraftIdentity']>;
   appearance?: SceneObjectAppearance;
+  historyGhost?: { color: string; onError: (error: Error) => void };
   selected: boolean;
+  target?: boolean;
   wireframe: boolean;
   contactColor?: string;
 }) {
@@ -684,10 +724,12 @@ function SceneObjectMesh({
   const scaleX = shape.scale.x;
   const scaleY = shape.scale.y;
   const scaleZ = shape.scale.z;
+  const historyError = historyGhost?.onError;
   const isolateError = useCallback((failure: Error) => {
-    reportViewerQualificationError(failure);
+    if (historyError) historyError(failure);
+    else reportViewerQualificationError(failure);
     setError(failure);
-  }, [setError]);
+  }, [historyError, setError]);
   const isolateAssetError = useCallback((failure: Error) => {
     if (url !== null) forgetSceneMeshAsset(url);
     isolateError(failure);
@@ -740,6 +782,16 @@ function SceneObjectMesh({
     scaleZ,
     shape.resource_uri,
   ]);
+  if (historyGhost) {
+    // An error cube would present invented geometry as recorded evidence.
+    return error || !url ? null : (
+      <AssetErrorBoundary resetKey={url} onError={isolateAssetError}>
+        <Suspense fallback={null}>
+          <OverlayVisualMesh url={url} color={historyGhost.color} opacity={0.55} depthTest={false} />
+        </Suspense>
+      </AssetErrorBoundary>
+    );
+  }
   return error !== null
     ? (
       <mesh renderOrder={20}>
@@ -756,6 +808,7 @@ function SceneObjectMesh({
             url={url}
             appearance={appearance}
             selected={selected}
+            target={target}
             wireframe={wireframe}
             contactColor={contactColor}
           />
@@ -1887,16 +1940,18 @@ function SceneObjectPrimitive({
   shape,
   appearance,
   selected,
+  target,
   wireframe,
   contactColor,
 }: {
   shape: Exclude<LogicalSceneShape, { type: 'mesh' }>;
   appearance: SceneObjectAppearance;
   selected: boolean;
+  target?: boolean;
   wireframe: boolean;
   contactColor?: string;
 }) {
-  const material = sceneObjectMaterial(appearance, selected);
+  const material = sceneObjectMaterial(appearance, selected, target, contactColor);
   return (
     <mesh
       rotation={shape.type === 'cylinder' ? [Math.PI / 2, 0, 0] : undefined}
@@ -1904,8 +1959,8 @@ function SceneObjectPrimitive({
     >
       <LogicalShapeGeometry shape={shape} />
       <meshStandardMaterial
-        color={contactColor ?? material.color}
-        emissive={contactColor === undefined ? material.emissive : VIEWPORT_COLORS.noEmissive}
+        color={material.color}
+        emissive={material.emissive}
         transparent={material.transparent || wireframe}
         opacity={material.opacity}
         wireframe={wireframe}
@@ -2048,8 +2103,52 @@ function EditableLogicalSceneObject({
   );
 }
 
+/** Render saved geometry outside the selectable, editable owner Scene. */
+export function HistoryObjectGhosts({
+  evidence, objects, contacts, ownerIdentity, onAssetError,
+}: {
+  evidence: unknown;
+  objects: readonly LogicalSceneObject[];
+  contacts?: CandidateRobotPresentation['contactObjects'];
+  ownerIdentity?: StructuralViewerProps['sceneOwnerIdentity'];
+  onAssetError: (error: Error) => void;
+}) {
+  const { ghosts } = useMemo(() => historyObjectGhosts(evidence, objects, ownerIdentity !== undefined),
+    [evidence, objects, ownerIdentity]);
+  return ghosts.length === 0 ? null : (
+    <group name="history-objects" raycast={ignoreViewerRaycast}>
+      {ghosts.map(({ role, id, position, orientation, shape }) => {
+        const color = previewContactColor(contacts?.[id])
+          ?? (role === 'target' ? VIEWPORT_COLORS.objectTarget : STATUS_COLORS.failure);
+        return (
+          <group key={role} name={`history-${role}:${id}`} position={position} quaternion={normalizeQuaternion(orientation)}>
+            {shape.type === 'mesh' ? (
+              <SceneObjectMesh
+                key={JSON.stringify([shape.resource_uri, shape.scale])}
+                shape={shape}
+                ownerIdentity={ownerIdentity}
+                historyGhost={{ color, onError: onAssetError }}
+                selected={false}
+                wireframe={false}
+              />
+            ) : (
+              <mesh rotation={shape.type === 'cylinder' ? [Math.PI / 2, 0, 0] : undefined}
+                renderOrder={19} raycast={ignoreViewerRaycast}>
+                <LogicalShapeGeometry shape={shape} />
+                <meshBasicMaterial color={color} transparent opacity={0.55} toneMapped={false}
+                  depthTest={false} depthWrite={false} />
+              </mesh>
+            )}
+          </group>
+        );
+      })}
+    </group>
+  );
+}
+
 function LogicalSceneObjects({
   objects,
+  targetObjectIds,
   contactObjects,
   appearance,
   selectedSceneResourceId,
@@ -2067,6 +2166,7 @@ function LogicalSceneObjects({
   onContextPointerDown,
 }: {
   objects: readonly LogicalSceneObject[];
+  targetObjectIds?: ReadonlySet<string>;
   contactObjects?: CandidateRobotPresentation['contactObjects'];
   appearance: Extract<SceneObjectAppearance, 'authoritative' | 'draft'>;
   selectedSceneResourceId: string | null;
@@ -2091,6 +2191,7 @@ function LogicalSceneObjects({
       {objects.map((object) => {
         if (object.placement.kind !== 'cell_fixed') return null;
         const selected = selectedSceneResourceId === object.scene_resource_id;
+        const target = targetObjectIds?.has(object.scene_resource_id) ?? false;
         const disposition = appearance === 'authoritative' ? contactObjects?.[object.scene_resource_id] : undefined;
         const contactColor = previewContactColor(disposition);
         return (
@@ -2116,6 +2217,7 @@ function LogicalSceneObjects({
                     draftIdentity={draftIdentity}
                     appearance={appearance}
                     selected={selected}
+                    target={target}
                     wireframe={wireframe}
                   />
                 )
@@ -2127,6 +2229,7 @@ function LogicalSceneObjects({
                     contactColor={contactColor}
                     appearance={appearance}
                     selected={selected}
+                    target={target}
                     wireframe={wireframe}
                   />
                 ))}
@@ -2815,6 +2918,8 @@ const ViewerCanvas = memo(function ViewerCanvas({
   onIsolatedAssetError,
   onPreviewAssetError,
   sceneObjects,
+  targetObjectIds,
+  historyPickEvidence,
   programDraftPreview,
   selectedSceneResourceId,
   onSelectSceneResource,
@@ -2881,6 +2986,8 @@ const ViewerCanvas = memo(function ViewerCanvas({
   onIsolatedAssetError: (error: Error) => void;
   onPreviewAssetError: (error: Error) => void;
   sceneObjects: readonly LogicalSceneObject[];
+  targetObjectIds?: ReadonlySet<string>;
+  historyPickEvidence?: unknown;
   programDraftPreview: boolean;
   selectedSceneResourceId: string | null;
   onSelectSceneResource: (sceneResourceId: string | null) => void;
@@ -2939,6 +3046,13 @@ const ViewerCanvas = memo(function ViewerCanvas({
   // its final context settings; onCreated never flips the Canvas key.
   const [inspection, setInspection] = useState<ViewerRendererInspection>(
     () => pageViewerRendererInspection() ?? UNINSPECTED_RENDERER,
+  );
+  // Live targets and contact colours belong to the owner Scene. A historical
+  // ID may have been reassigned to a different object since the failure.
+  const historyActive = historyPickEvidence !== undefined && candidateRobot?.rejectedPose === true;
+  const targets = useMemo(
+    () => historyActive ? undefined : visibleSceneTargets(sceneObjects, programDraftPreview, targetObjectIds),
+    [historyActive, sceneObjects, programDraftPreview, targetObjectIds],
   );
   const graphicsProfile = graphics[inspection.software ? 'software' : 'gpu'];
   const renderer = useMemo(() => ({
@@ -3173,8 +3287,13 @@ const ViewerCanvas = memo(function ViewerCanvas({
         }}
         onPresentation={captureCameraPresentation}
       />
-      {outlineVisible && (
-        <SceneOutline multisample={graphicsProfile.outlineSmoothing} componentByLink={outlineComponents} />
+      {(outlineVisible || targets !== undefined) && (
+        <SceneOutline
+          multisample={graphicsProfile.outlineSmoothing}
+          componentByLink={outlineComponents}
+          outlineVisible={outlineVisible}
+          targetObjectIds={targets}
+        />
       )}
       {/* SceneOutline outlines this group's solid meshes by name. */}
       <group name="viewer-frame-content">
@@ -3229,7 +3348,9 @@ const ViewerCanvas = memo(function ViewerCanvas({
         <LogicalSceneObjects
           key={`logical-scene:${retryGeneration}`}
           objects={sceneObjects}
-          contactObjects={robotEditorActive ? candidateRobot?.contactObjects : undefined}
+          targetObjectIds={targets}
+          contactObjects={!historyActive && (robotEditorActive || candidateRobot?.rejectedPose)
+            ? candidateRobot?.contactObjects : undefined}
           appearance={programDraftPreview ? 'draft' : 'authoritative'}
           selectedSceneResourceId={selectedSceneResourceId}
           onSelect={selectSceneResource}
@@ -3287,12 +3408,25 @@ const ViewerCanvas = memo(function ViewerCanvas({
             onTransformDraggingChange={setTransformDragging}
           />
         )}
-        {manifest !== null && candidateRobot !== null && candidateTcpPose === null && robotEditorActive && (
+        {manifest !== null && candidateRobot !== null && candidateTcpPose === null
+          && (robotEditorActive || candidateRobot.rejectedPose) && (
           <CandidateRobotGhost
             manifest={manifest}
             presentation={candidateRobot}
             ownerIdentity={sceneOwnerIdentity}
-            stale={candidateStale}
+            stale={!candidateRobot.rejectedPose && candidateStale}
+            rejected={candidateRobot.rejectedPose}
+            onAssetError={onPreviewAssetError}
+          />
+        )}
+        {manifest !== null && candidateRobot?.rejectedPose && candidateTcpPose === null
+          && historyPickEvidence != null && !programDraftPreview && (
+          <HistoryObjectGhosts
+            key={retryGeneration}
+            evidence={historyPickEvidence}
+            objects={sceneObjects}
+            contacts={candidateRobot.contactObjects}
+            ownerIdentity={sceneOwnerIdentity}
             onAssetError={onPreviewAssetError}
           />
         )}
@@ -3338,6 +3472,8 @@ function StructuralViewerContent({
   noRobotScenario = false,
   onRetry,
   sceneObjects = [],
+  targetObjectIds,
+  historyPickEvidence,
   programDraftPreview = false,
   staleScenePreview = false,
   sceneSourceControl,
@@ -3388,6 +3524,7 @@ function StructuralViewerContent({
   objectControlSurface,
   ioControlSurface,
   keysControlSurface,
+  historyPanel,
   transportControls,
   controlPanelSettings,
   programViewerPendingApply,
@@ -3482,7 +3619,13 @@ function StructuralViewerContent({
   const [editLockedObjectIds, setEditLockedObjectIds] = useState<Set<string>>(
     () => new Set(),
   );
-  const [inspectorPanel, setInspectorPanel] = useState<ViewerInspectorPanel>(null);
+  const [selectedPanel, selectPanel] = useState<ViewerInspectorPanel>(null);
+  const inspectorPanel = historyPanel ? 'history' : selectedPanel;
+  const closeHistory = historyPanel?.close;
+  const setInspectorPanel = useCallback((panel: ViewerInspectorPanel) => {
+    closeHistory?.();
+    selectPanel(panel);
+  }, [closeHistory]);
   const viewerSettingsPanel = useCardPanelLayout();
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const contextAvailability = contextMenu === null
@@ -3641,7 +3784,7 @@ function StructuralViewerContent({
     if (!robotPanelLocked) return;
     setInspectorPanel('robot');
     if (inspectorMinimized) onInspectorMinimizedChange?.(false);
-  }, [inspectorMinimized, onInspectorMinimizedChange, robotPanelLocked]);
+  }, [inspectorMinimized, onInspectorMinimizedChange, robotPanelLocked, setInspectorPanel]);
   const toggleInspectorPanel = useCallback((panel: Exclude<ViewerInspectorPanel, null>) => {
     if (robotPanelLocked) return;
     if (inspectorPanel === panel) {
@@ -3651,26 +3794,26 @@ function StructuralViewerContent({
     }
     setInspectorPanel(panel);
     onInspectorMinimizedChange?.(false);
-  }, [inspectorMinimized, inspectorPanel, onInspectorMinimizedChange, robotPanelLocked]);
+  }, [inspectorMinimized, inspectorPanel, onInspectorMinimizedChange, robotPanelLocked, setInspectorPanel]);
   const robotLockTitle = 'A robot move is active: Robot control stays open until it ends.';
   const openViewerSettings = useCallback(() => {
     // A manual move keeps Robot control open (its Stop at hand).
     if (robotPanelLocked) return;
     setInspectorPanel('tools');
     onInspectorMinimizedChange?.(false);
-  }, [onInspectorMinimizedChange, robotPanelLocked]);
+  }, [onInspectorMinimizedChange, robotPanelLocked, setInspectorPanel]);
   useEffect(() => onOpenSettingsRequest('viewer', openViewerSettings), [openViewerSettings]);
   // Stable, so the memoized transport controls keep their props.
   const openRobotControls = useCallback(() => {
     setInspectorPanel('robot');
     onInspectorMinimizedChange?.(false);
-  }, [onInspectorMinimizedChange]);
+  }, [onInspectorMinimizedChange, setInspectorPanel]);
   const robotControlOffered = robotControlSurface !== undefined;
   const openRobotControl = useCallback(() => {
     if (!robotControlOffered) return;
     setInspectorPanel('robot');
     onInspectorMinimizedChange?.(false);
-  }, [onInspectorMinimizedChange, robotControlOffered]);
+  }, [onInspectorMinimizedChange, robotControlOffered, setInspectorPanel]);
   useEffect(() => onOpenSettingsRequest('robot', openRobotControl), [openRobotControl]);
 
   const visualCount = manifest.status === 'ready'
@@ -3972,6 +4115,10 @@ function StructuralViewerContent({
                 onClick={() => toggleInspectorPanel('keys')}
               >Keys</button>
             )}
+            {historyPanel && (
+              <button type="button" aria-pressed={inspectorPanel === 'history'} disabled={robotPanelLocked}
+                onClick={() => toggleInspectorPanel('history')}>Pose</button>
+            )}
           </div>
         </div>
       </header>
@@ -4008,6 +4155,8 @@ function StructuralViewerContent({
               onIsolatedAssetError={reportIsolatedAssetError}
               onPreviewAssetError={reportPreviewAssetError}
               sceneObjects={sceneObjects}
+              targetObjectIds={targetObjectIds}
+              historyPickEvidence={historyPickEvidence}
               programDraftPreview={programDraftPreview}
               selectedSceneResourceId={selectedSceneResourceId}
               onSelectSceneResource={onSelectSceneResource}
@@ -4164,7 +4313,7 @@ function StructuralViewerContent({
           aria-label="3D viewer inspector"
         >
           <header className="central-inspector-header">
-            <strong>{inspectorPanel === 'tools'
+            <strong>{inspectorPanel === 'history' ? 'History pose' : inspectorPanel === 'tools'
               ? 'Viewer settings'
               : inspectorPanel === 'robot'
                 ? 'Robot control'
@@ -4214,7 +4363,7 @@ function StructuralViewerContent({
             <div className={`central-inspector-body${
               inspectorPanel === 'robot' ? ' robot-inspector-body' : ''
             }`}>
-              {inspectorPanel === 'robot' ? (
+              {inspectorPanel === 'history' ? historyPanel?.content : inspectorPanel === 'robot' ? (
                 robotControlSurface ?? (
                   <p className="panel-state">Robot control is unavailable.</p>
                 )
@@ -4240,8 +4389,11 @@ function StructuralViewerContent({
                         <span>
                           <i className="viewer-source-swatch candidate" aria-hidden="true" />
                           <span>
-                            <b>Motion candidate</b>
-                            The validated no-motion preview owned by Robot Control.
+                            {candidateRobot?.rejectedPose ? (
+                              <><b>Rejected pose</b>The planner rejected this configuration.</>
+                            ) : (
+                              <><b>Motion candidate</b>The validated no-motion preview owned by Robot Control.</>
+                            )}
                           </span>
                         </span>
                       )}

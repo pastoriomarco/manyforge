@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { api, apiErrorCode, HISTORIAN_PAGE_LIMIT } from '../api/client';
 import type { HistorianListQuery } from '../api/client';
 import { useShellHeadlessState } from '../hooks/useHeadlessState';
@@ -21,8 +21,10 @@ import {
   acknowledgementFenceMatches,
 } from '../utils/alarmFences';
 import type { AlarmAcknowledgementFence } from '../utils/alarmFences';
+import { CollisionBodyLabelContext, type CollisionBodyLabel } from '../state/collisionBodyLabels';
 import { OperatorAlarmPanel, operatorAlarmCause } from './OperatorAlarmPanel';
 import type { OperatorAlarmView } from './OperatorAlarmPanel';
+import { HistoryPoseContext } from './HistoryPose';
 import { ExecutionHistoryPanel } from './ExecutionHistoryPanel';
 import type {
   ExecutionHistoryEventView,
@@ -134,6 +136,8 @@ export function historianEventView(
       ? historianEventText(stored.event)
       : `${historianEventText(stored.event)}: ${stored.event.conditionId}`,
     type: stored.event.eventType,
+    subject: stored.event.subject,
+    outcome: stored.event.outcome,
     alarmPhase: alarmPhase(stored.event.eventType),
     programRunId: stored.event.programRunId,
     operationId: stored.event.operationId,
@@ -239,6 +243,7 @@ export function runtimeErrorItemCount(
 export function runtimeAttentionSummary(
   attentionAlarms: OperatorAlarmRecord[],
   conditions: readonly WorkbenchNotice[] = [],
+  bodyLabel?: CollisionBodyLabel,
 ): string {
   const { standalone: alarms, represented } = partitionRepresentedAlarms(
     attentionAlarms,
@@ -251,7 +256,7 @@ export function runtimeAttentionSummary(
   const condition = conditions[0];
   if (condition !== undefined) {
     const alarm = represented.get(condition.id)?.[0];
-    if (alarm !== undefined) return `${condition.title} · ${operatorAlarmCause(alarm)}`;
+    if (alarm !== undefined) return `${condition.title} · ${operatorAlarmCause(alarm, bodyLabel)}`;
     return condition.message ? `${condition.title} · ${condition.message}` : condition.title;
   }
   return alarms[0]?.title ?? 'Attention required';
@@ -290,6 +295,8 @@ export function HeadlessRuntimeSurfacesView({
     filter: '', cursor: 0, following: false, rows: [] as ExecutionHistoryEventView[], older: false,
   });
   const historyEvents = historyPage.rows;
+  const review = useContext(HistoryPoseContext);
+  const reviewing = review?.active && mode === 'history';
   const position = useRef(historyPage);
   const [historyGap, setHistoryGap] = useState<number | null>(null);
   const [historyRetention, setHistoryRetention] = useState<HistorianRetention | null>(null);
@@ -383,7 +390,7 @@ export function HeadlessRuntimeSurfacesView({
     [shownAlarms, conditions],
   );
   const itemCount = standalone.length + conditions.length;
-  const attentionSummary = runtimeAttentionSummary(shownAlarms, conditions);
+  const attentionSummary = runtimeAttentionSummary(shownAlarms, conditions, useContext(CollisionBodyLabelContext));
   const singleAlarm = itemCount === 1 && standalone[0] !== undefined
     && acknowledgeable(standalone[0]) ? standalone[0] : undefined;
   const singleCondition = itemCount === 1 ? conditions[0] : undefined;
@@ -565,7 +572,7 @@ export function HeadlessRuntimeSurfacesView({
   if (!enabled) return null;
   return (
     <section
-      className={`runtime-observability-surface ${expanded ? 'expanded' : 'collapsed'}${
+      className={`runtime-observability-surface ${expanded && !reviewing ? 'expanded' : 'collapsed'}${
         itemCount > 0 ? ' has-attention attention-error' : ''
       }`}
       role="dialog"
@@ -576,8 +583,8 @@ export function HeadlessRuntimeSurfacesView({
         className="runtime-observability-rail"
         label={itemCount > 0 ? 'Errors' : 'Runtime / history'}
         summary={attentionSummary}
-        expanded={expanded}
-        onToggle={() => onExpandedChange?.(!expanded)}
+        expanded={expanded && !reviewing}
+        onToggle={() => reviewing ? review.close() : onExpandedChange?.(!expanded)}
         expandLabel="runtime details"
         onClose={onClose}
         closeLabel="Close runtime messages"
@@ -609,7 +616,7 @@ export function HeadlessRuntimeSurfacesView({
         </>}
       />
       {expanded && (
-      <div className="runtime-observability-details">
+      <div className={reviewing ? undefined : "runtime-observability-details"} hidden={reviewing}>
       <nav className="runtime-observability-tabs" aria-label="Runtime observability sections">
         <button
           type="button"
@@ -783,6 +790,9 @@ export function HeadlessRuntimeSurfacesView({
         loading={historyLoading}
         error={historyError}
         selectedDetail={historyDetail}
+        onShowPose={review?.show && historyDetail ? () =>
+          review.show?.({ detail: historyDetail, origin: historyEvents.find((row) =>
+            row.sequence === historyDetail.sequence && row.id === historyDetail.sequence + ':' + historyDetail.event.eventId) }) : undefined}
         detailLoading={historyDetailLoading}
         detailError={historyDetailError}
         onSelectEvent={(event) => { void loadHistoryDetail(event); }}

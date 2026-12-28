@@ -87,6 +87,46 @@ previewed pose. Which bodies may touch a held object is set on the attach
 node (`touch_bodies`), and which may touch an object before it is attached by
 a [collision rule](COLLISION_RULES.md).
 
+## Change PincOpen fingers or add pads
+
+Select the PincOpen component in **Components** and open **Jaw geometry**.
+Configure either jaw independently, even when two grippers use the same
+card. Leave a side alone to keep its stock finger.
+
+1. Choose **Replace finger** for the rigid support or **Replace pad** for
+   the gripping face. A replacement finger keeps its pad. Choose **Remove
+   pad** for a one-piece jaw.
+2. Select both the visual and collision meshes, then **Use both meshes**.
+   Use STL or DAE files under an allowed folder. Relative paths start at
+   the Scenario folder. Set the scale of each mesh separately, for example
+   0.001 on all three axes for an STL drawn in millimetres.
+3. Enter each pad's position in metres and roll, pitch and yaw in degrees
+   relative to the moving jaw. The replacement finger uses that frame
+   directly. See the [pivot locations and axes](../../manyforge_example_models/models/pincopen/README.md#jaw-mesh-coordinates).
+4. **Apply** and check both jaws throughout their travel. The closed
+   position, payload and TCP stay as configured. You are responsible for
+   mechanical clearance, including the jaw and pad pairs excluded from
+   self-collision checks. Verify the grip centre at the intended opening.
+5. The stock TCP selects `gripper_pads`. Both bin-picking examples use
+   that TCP for planning and descent. Attach names the pads separately.
+   For a one-piece jaw, select `gripper_fingers` on a [custom TCP](TCPS.md)
+   and update Attach. Select both groups only if both should touch the part.
+   Removing a pad grants no permission to the support.
+
+Save the Scenario to keep the selection. Export includes the stock model
+and the selected meshes. **Restore stock finger** and **Restore stock pad** work
+independently. Update TCPs and rules referencing pads before removing the
+last pad.
+
+For Isaac Sim, make a separate USD layer over the example. Under
+`/World/lite6_grf_ros2/po_left_jaw` or `po_right_jaw`, replace `visual0`
+and `segment0` through `segment7` for the finger. For the pad, replace
+`pad_visual` and `pad_segment0` through `pad_segment7`. Disable superseded
+shapes. Keep each pad beneath its rigid jaw with the same local transform, units
+and scale as in Composer. Keep the existing joint and drive. Check the
+collision overlay, jaw opening and closing, then verify the camera mask
+and contacts in simulation. Editing the Scenario leaves the USD unchanged.
+
 ## Pneumatic grippers
 
 Start from one of the Mock or Real pneumatic example Scenarios below; each has

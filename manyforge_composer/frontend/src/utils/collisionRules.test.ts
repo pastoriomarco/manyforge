@@ -7,6 +7,7 @@ import {
   collisionRuleSelectionProblem,
   collisionRulesProblem,
   defaultCollisionRuleSelection,
+  componentCollisionBodyIds,
   draftCollisionBodies,
   everythingClearance,
   newCollisionRule,
@@ -167,6 +168,27 @@ describe('collision rules', () => {
 });
 
 describe('collision bodies of a Deployment Draft', () => {
+  it('offers the pad body for the padded instance only, even before Apply', () => {
+    const profile = {
+      tags: [], attachmentInterfaces: [], tcpTargets: [],
+      jawSlots: { inner: { finger: 'pivot', pad: 'tip' } },
+      collisionBodyTargets: [{ commandTargetId: 'gripper', collisionBodyRoleIds: ['gripper_fingers'],
+        tcpContactBodyRoleIds: {}, gripBodyRoleId: 'gripper_fingers' }],
+    };
+    const stock = { component_id: 'a', component_profile_id: 'hand' };
+    const mesh = { mesh: { path: 'body.stl' } };
+    const padded = { ...stock, component_id: 'b', model_source: {
+      jaw_geometry: { inner: { pad: { visual: mesh, collision: mesh } } },
+    } };
+    expect(draftCollisionBodies({ components: [stock, padded] }, { hand: profile })).toEqual([
+      { component_id: 'a', collision_body_id: 'gripper_fingers' },
+      { component_id: 'b', collision_body_id: 'gripper_fingers' },
+      { component_id: 'b', collision_body_id: 'gripper_pads' },
+    ]);
+    expect(componentCollisionBodyIds(profile, stock, ['gripper_pads'])).toEqual(['gripper_fingers']);
+    expect(componentCollisionBodyIds(profile, padded, ['gripper_pads'])).toEqual(['gripper_fingers', 'gripper_pads']);
+  });
+
   it('lists each component\'s catalog bodies once, sorted, and skips components the catalog does not describe', () => {
     const profiles = {
       lite_gripper_v0: {

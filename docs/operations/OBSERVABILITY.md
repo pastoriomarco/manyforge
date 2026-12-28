@@ -542,9 +542,20 @@ terminal, with the typed error code and message (each payload's
 - `io_output_written` — one per manual output write (component
   `manyforge.io`): `subject` is the output, `io_output` has the `value`, its
   `origin` and `duration_ms`. Program writes are in the node attempt.
+- A blocked pose or joint target can carry `rejected_pose` on its failed
+  node attempt. It holds the component, compiled joint order and angles in
+  radians. A failed pick or place also identifies the candidate and stage.
+  The pose describes one rejected target. The robot may never have moved.
+- The live `program_motion_failed` warning identifies a failed move, pick or
+  place plan, or gripper command. It includes the selected object when
+  available and the automatic retry number and limit when retrying.
+  History keeps the failure on its operation or node attempt. Automatic
+  retries have separate operation IDs under the same node attempt.
+  The viewer shows only the latest blocked target while its warning is
+  visible, unless you hide it during a pause or open a manual preview.
 - `program_run_started`, `program_run_finished` and the runner's audit
   events (`cycle_recovery_action_applied`, `program_operator_choice_answered`,
-  `program_node_automatic_retry`, `program_node_preempted`,
+  `program_node_retry`, `program_node_preempted`,
   `persistent_value_written` and the others the run's audit list shows), sent
   by the Program runner like node attempts and stamped when they happened on
   the runner's clocks. The payload has `subject`, `outcome` (`started`; the

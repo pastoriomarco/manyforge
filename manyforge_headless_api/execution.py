@@ -1035,7 +1035,7 @@ class ExecutionCommandClient:
     def read_planning_job(self, job_id: str) -> dict[str, Any]:
         """One pick/place planning job's state, and its result once done.
 
-        Served on the control socket, memory only: never behind planning."""
+        Served on the component socket, memory only: never behind planning."""
 
         return self._host("read_planning_job", {"job_id": _require_planning_job_id(job_id)})
 

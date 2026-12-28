@@ -205,7 +205,7 @@ CanonicalValue H2Program(const CanonicalValue &tree) {
       {"blackboard", CanonicalValue(CanonicalValue::Object{{"keys", CanonicalValue(CanonicalValue::Array{})},
                                                            {"namespaces", CanonicalValue(CanonicalValue::Array{})}})},
       {"catalog", CanonicalValue(CanonicalValue::Object{{"api_version", Text("manyforge.node_catalog.v4")},
-                                                        {"content_version", Text("5.2.0")}})},
+                                                        {"content_version", Text("5.3.0")}})},
       {"program_revision", Text(kH2Revision)},
       {"tree", tree}});
 }

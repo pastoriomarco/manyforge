@@ -32,12 +32,12 @@ from manyforge_behavior.catalog_schema import (
 
 
 EXPECTED_API_VERSION = "manyforge.node_catalog.v4"
-EXPECTED_CONTENT_VERSION = "5.2.0"
+EXPECTED_CONTENT_VERSION = "5.3.0"
 BUILTIN_CATALOG_ID = "manyforge_builtin"
 # The one engine key of `runners` (catalog v4; `py_trees` in v3, OD-412).
 RUNNER_ENGINE_ID = "program_engine"
 EXPECTED_BUILTIN_CATALOG_DIGEST = (
-    "sha256:e60871b4108a77c38f774b6b98b22b87678b90a6fb653459287ad2a935e0b9a9"
+    "sha256:3b8d28e0c36372459710846c18e05044c349fb860c637995e63f5d53f1fb2001"
 )
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _PROGRAM_PROFILE_RE = re.compile(r"^manyforge-cell-v(\d+)$")

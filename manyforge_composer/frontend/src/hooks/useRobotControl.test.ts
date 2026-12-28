@@ -180,6 +180,14 @@ it('keeps known target rejection local without hiding transport or protocol fail
   expect(previewTargetRejection(new ApiError('IK failed', 500, {
     detail: { code: 'ik_failed', details: { reason: 'native_ik_no_solution' } },
   }))).toContain('may be out of reach, outside joint limits, or in collision');
+  const blocked = previewTargetRejection(new ApiError('IK failed', 500, {
+    detail: { code: 'ik_failed', details: { reason: 'native_ik_collision' } },
+  }));
+  expect(blocked).toContain('failed the collision check');
+  expect(blocked).not.toContain('out of reach');
+  expect(previewTargetRejection(new ApiError('Wrong result', 500, {
+    detail: { code: 'planning_failed', details: { reason: 'native_ik_collision' } },
+  }))).toBeNull();
   expect(previewTargetRejection(new ApiError('Collision', 500, {
     detail: { code: 'planning_failed', details: { reason: 'native_goal_state_collision' } },
   }))).toContain('would collide at the target');

@@ -14,6 +14,7 @@
 // ManyForge (the driver's TF is off). ROS-free here; the ROS side is
 // RosCameraStreamLink.
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <manyforge_content_identity/canonical_value.hpp>
@@ -71,6 +72,10 @@ struct CameraSettings final {
   double stream_budget_s{};
   /// Real lane only.
   std::optional<CameraDriverStart> driver;
+
+  [[nodiscard]] std::int64_t StreamBudgetNs() const noexcept {
+    return static_cast<std::int64_t>(stream_budget_s * 1e9);
+  }
 };
 
 /// Parses the merged row of component `ros_namespace`; throws
@@ -79,6 +84,17 @@ struct CameraSettings final {
 /// configuration already; this reads it.
 [[nodiscard]] CameraSettings camera_settings(const content_identity::CanonicalValue &merged_row,
                                              std::string_view ros_namespace);
+
+/// The latest CameraInfo stamp for one stream. Only first arrival and
+/// recovery need to wake the host. Expiry is scheduled by the adapter.
+class CameraInfoArrival final {
+ public:
+  void Record(std::int64_t now_ns, std::int64_t budget_ns) noexcept;
+  [[nodiscard]] std::optional<std::int64_t> Last() const noexcept;
+
+ private:
+  std::atomic<std::int64_t> received_ns_{INT64_MIN};
+};
 
 /// When each stream's camera_info last arrived (host clock); empty before the
 /// first.
@@ -127,6 +143,7 @@ class CameraComponentAdapter final : public core::IComponentAdapter, public ICom
                          std::shared_ptr<ICameraStreamLink> link, HandEyeLauncher start_handeye = {});
 
   [[nodiscard]] core::ComponentState State(std::int64_t now_ns) const override;
+  [[nodiscard]] std::optional<std::int64_t> NextStateChangeAt(std::int64_t now_ns) const override;
   [[nodiscard]] core::ActionResult Run(core::ComponentAction action,
                                        std::stop_token stop) override;
   [[nodiscard]] std::vector<core::Capability> capabilities() const override;

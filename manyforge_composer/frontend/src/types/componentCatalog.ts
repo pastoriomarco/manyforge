@@ -44,6 +44,8 @@ export interface ComponentCollisionBodyTarget {
 
 /** Component-type facts of one component profile. */
 export interface ComponentProfileFacts {
+  /** Jaw slots keyed by the card's slot name, with the corresponding model links. */
+  jawSlots?: Record<string, { finger: string; pad: string }>;
   /** The model's readable title (`component.yaml` `title`); absent when it declares none. */
   title?: string | null;
   tags: string[];

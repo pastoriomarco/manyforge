@@ -202,7 +202,7 @@ ERROR_CATALOG_SCHEMA = "manyforge.error_catalog.v1"
 _OBSERVATION_CREDIT_SCHEMA = "manyforge.execution_observation_credit.v2"
 SOURCE_MODEL_REFERENCE_NOTE = (
     "The applied cell's source-local model facts, schema "
-    "`manyforge.source_model_projection.v4`: `occurrences` (each model "
+    "`manyforge.source_model_projection.v5`: `occurrences` (each model "
     "occurrence with its owning `component_id`, coordinates, links and SRDF "
     "facts), `targets` (each component command target with its frames, model "
     "groups and collision bodies) and `components`, one row per component of "

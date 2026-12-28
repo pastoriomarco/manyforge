@@ -48,6 +48,7 @@ from .security import (
 )
 from .deployment_intent import (
     DeploymentIntentError,
+    jaw_meshes,
     rebase_deployment_intent_sources,
     validate_deployment_intent,
 )
@@ -1217,10 +1218,18 @@ def export_scenario_artifact(
     # assets/scene/; `members` holds the copied files by project path.
     members: dict[str, bytes] = {}
     source_snapshot = None
+    selected_meshes = list(jaw_meshes(deployment)) if deployment else []
     if deployment is not None:
         source_snapshot, closure = _source_snapshot(
             deployment, project_root=source_project, roots=roots
         )
+        if selected_meshes:
+            # Export the unmodified model so removing an override restores the
+            # original finger. Applying a pad twice would duplicate its link.
+            stock = deepcopy(deployment)
+            for row in stock["components"]:
+                row.get("model_source", {}).pop("jaw_geometry", None)
+            _, closure = _source_snapshot(stock, project_root=source_project, roots=roots)
         if closure is None:
             raise AssertionError("Deployment source capture returned no closure")
         components = {row["component_id"]: row for row in closure["components"]}
@@ -1275,13 +1284,16 @@ def export_scenario_artifact(
                 model_source["package_roots"][package_name] = {
                     "project_path": package_root
                 }
+            if "jaw_geometry" in component["model_source"]:
+                model_source["jaw_geometry"] = component["model_source"]["jaw_geometry"]
             component["model_source"] = model_source
 
     scene_assets: dict[tuple[str, str], str] = {}
-    # The Program's scene meshes and the perception workpiece meshes.
-    for shape in (*program_scene_mesh_shapes(prepared.get("program_draft")),
-                  *perception_workpiece_models(deployment)):
-        uri = shape["mesh_resource_uri"]
+    shapes = (*program_scene_mesh_shapes(prepared.get("program_draft")),
+              *perception_workpiece_models(deployment))
+    for shape, field in ([(shape, "mesh_resource_uri") for shape in shapes]
+                         + [(mesh, "path") for mesh in selected_meshes]):
+        uri = shape[field]
         try:
             source, value = read_scene_mesh(
                 uri, project_folder=source_project, paths=ProjectPathRule(roots)
@@ -1297,7 +1309,7 @@ def export_scenario_artifact(
             )
             members[relative] = value
             scene_assets[key] = relative
-        shape["mesh_resource_uri"] = relative
+        shape[field] = relative
 
     if target.exists() or target.is_symlink():
         # A repeated request whose published form is already there (a lost
@@ -1342,6 +1354,13 @@ def export_scenario_artifact(
         exported, _, _, diagnostics = capture_scenario_artifact_with_diagnostics(
             str(temporary), allowed_roots=[str(temporary)]
         )
+        if selected_meshes:
+            # Reject changes between capture and copying the editable sources.
+            copied, _ = _source_snapshot(
+                exported["deployment_draft"], project_root=temporary, roots=[str(temporary)]
+            )
+            if copied != source_snapshot:
+                _fail("scenario_export_validation_failed", "Export changed the tool geometry")
         if diagnostics or exported != prepared:
             _fail(
                 "scenario_export_validation_failed",

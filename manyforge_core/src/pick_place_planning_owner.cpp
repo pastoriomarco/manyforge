@@ -597,7 +597,8 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
                                             intent.synthesis.force_vertical_pick,
                                             intent.synthesis.min_tcp_z_m,
                                             intent.synthesis.maximum_candidate_count,
-                                            intent.synthesis.search_strategy};
+                                            intent.synthesis.search_strategy,
+                                            intent.synthesis.vertical_plane};
   // The selected part's grasp set and symmetry, when it is in a perception
   // component's observed set and its workpiece mesh has one (OD-469 P2-5,
   // P2-6); otherwise the one default grasp.
@@ -624,6 +625,8 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
       intent, planning_projection, carrier.value(), std::move(roles.value()),
       carrier_frame.value().component_attachment_revisions);
   AddressedPickCandidatePlanner planner(*session.value(), scene_candidates_, projection_);
+  const auto scene = predecessor.value().logical_scene;
+  const auto candidate_count = grid.value().size();
   auto outcome = planner.Search(
       PickCandidatePlanningRequestDTO{
           std::move(grid.value()), intent.approach_operation, intent.descend_operation,
@@ -639,6 +642,8 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPick(
       outcome.value().attempted_candidate_count,           std::move(outcome.value().reports),
       std::move(outcome.value().last_attempted_candidate), std::nullopt};
   if (!outcome.value().selected.has_value()) {
+    result.failed_pick_scene = scene;
+    result.candidate_count = candidate_count;
     return Result<PickPlacePlanningResultDTO>::Ok(std::move(result));
   }
   auto plan = make_pick_plan(*outcome.value().selected);

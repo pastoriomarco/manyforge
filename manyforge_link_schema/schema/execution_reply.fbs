@@ -667,8 +667,7 @@ table ReadReply {
   control_pending:bool;
 }
 
-/// `read_stop`: ExecuteStop lane ReadStop, execution_host_surface.cpp:2828.
-/// Consumer: manager_daemon.cpp:6747.
+/// The Manager reads Stop status on the component socket during shutdown.
 table ReadStopReply {
   stop_status:StopEventStatus (required);
 }
@@ -878,8 +877,7 @@ table PlanPlaceReply {
   planning_job:PlanningJob (required);
 }
 
-/// read_planning_job: PlanningJobResponse (execution_host_surface.cpp:5146-5151),
-/// Stop control socket; consumer execution.py:1071 (pass-through).
+/// The component socket returns the planning job snapshot to the Headless client.
 table ReadPlanningJobReply {
   planning_job:PlanningJob (required);
 }

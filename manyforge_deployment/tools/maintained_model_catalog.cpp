@@ -53,6 +53,7 @@ struct FamilySource final {
   std::string urdf_projection_kind;
   std::string srdf_projection_kind;
   deployment::CanonicalValue semantics;
+  std::optional<std::filesystem::path> component_descriptor;
 };
 
 struct GeneratedFamily final {
@@ -288,8 +289,8 @@ void replace_file_atomically(const std::filesystem::path &path,
     const std::string label =
         "description.model_families[" + std::to_string(index) + "]";
     // A selectable family names its component model descriptor and may
-    // record its TCPs (both optional); the component types read the TCPs,
-    // the model asset reads neither.
+    // record its TCPs (both optional). The model asset uses the descriptor
+    // for the same optional collision bodies as activation.
     std::vector<std::string_view> family_fields{
         "catalog_source", "model_asset_id", "model_family_id", "semantics",
         "source"};
@@ -335,6 +336,10 @@ void replace_file_atomically(const std::filesystem::path &path,
              require_safe_relative_path(value,
                                         label + "." + std::string(field));
     };
+    std::optional<std::filesystem::path> descriptor;
+    if (const auto *path = row.find_object_member("component_descriptor"))
+      descriptor = root_local(require_text(*path, label + ".component_descriptor"),
+                              "component_descriptor");
     result.push_back(FamilySource{
         require_text(require_member(row, "model_family_id", label),
                      label + ".model_family_id"),
@@ -368,6 +373,7 @@ void replace_file_atomically(const std::filesystem::path &path,
         require_text(require_member(source, "srdf_projection_kind", label),
                      label + ".source.srdf_projection_kind"),
         semantics,
+        std::move(descriptor),
     });
   }
   if (result.empty()) {
@@ -604,10 +610,17 @@ generate_family(const FamilySource &family,
       "selected URDF source");
   verify_urdf_projection(family, selected_urdf);
   auto artifacts = load_source_artifacts(family, prepared_root, manifest);
+  deployment::CanonicalValue descriptor;
+  if (family.component_descriptor) {
+    const auto bytes = read_plain_file(*family.component_descriptor,
+                                       deployment::kMaxArtifactEncodedBytes,
+                                       "component descriptor");
+    descriptor = deployment::parse_strict_json_model_yaml(bytes).root();
+  }
   auto model = deployment::detail::qualify_activation_prepared_model(
       family.model_asset_id, family.semantics,
       family.accepted_package_uri_prefix, manifest_bytes, selected_urdf,
-      selected_srdf, std::move(artifacts));
+      selected_srdf, std::move(artifacts), descriptor);
   return GeneratedFamily{family, std::move(model)};
 }
 

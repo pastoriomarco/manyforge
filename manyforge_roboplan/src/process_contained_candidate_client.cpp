@@ -177,6 +177,26 @@ projected_shape(const core::CollisionGeometryDescriptor &geometry) {
 using NativeBodies = std::map<core::CollisionBodyId, std::vector<std::string>>;
 using NativePairs = std::set<std::pair<std::string, std::string>>;
 
+/// Translate a refused pair against the same selection that sent the request.
+/// A body may own several geometries. Never guess a body for a missing or
+/// ambiguous native name, or interpret a suffix as a geometry index.
+void resolve_collision_pair(core::ErrorDTO &error, const NativeBodies &bodies) {
+  auto *details = core::DetailsOf<link::ErrorDetailsPlanningFailureT>(error);
+  if (!details) return;
+  const auto resolve = [&](std::string &name) {
+    if (name.empty()) return;
+    const core::CollisionBodyId *match = nullptr;
+    for (const auto &[id, names] : bodies) {
+      if (std::find(names.begin(), names.end(), name) == names.end()) continue;
+      if (match) return;
+      match = &id;
+    }
+    if (match) name = *match;
+  };
+  resolve(details->collision_body_a);
+  resolve(details->collision_body_b);
+}
+
 /// Adds the canonical native pairs of one logical pair.
 void add_native_pairs(const NativeBodies &native_bodies,
                       const core::CollisionPairId &pair, NativePairs &out) {
@@ -1937,6 +1957,11 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
                              std::move(answer));
       }
       check_request(active, deadline);
+      if (!result.ok()) {
+        if (const auto current = selection.load(std::memory_order_acquire)) {
+          resolve_collision_pair(result.error(), current->native_bodies);
+        }
+      }
       return result;
     } catch (const RequestFailure &failure) {
       // A cancelled request is reported as cancelled even when its worker
@@ -2075,11 +2100,10 @@ namespace {
 [[nodiscard]] core::Result<RoboPlanOtherCoordinatesDTO> observe_other_coordinates(
     const ProcessContainedCandidateClientConfig &config,
     const RoboPlanCandidateBindingDTO &binding, const PlannerModelJoints &model_joints,
-    const char *code) {
+    const char *code, std::shared_ptr<const core::CellModelStateSources> *checked_sources = nullptr) {
   using Result = core::Result<RoboPlanOtherCoordinatesDTO>;
   RoboPlanOtherCoordinatesDTO other;
-  const auto sources =
-      config.cell_model_state && config.clock ? config.cell_model_state->Get() : nullptr;
+  auto sources = config.cell_model_state && config.clock ? config.cell_model_state->Get() : nullptr;
   if (!sources) return Result::Ok(std::move(other));
   for (const auto &source : *sources) {
     if (!source.publication) continue;
@@ -2121,7 +2145,22 @@ namespace {
       written.positions.push_back(other.positions[index]);
     }
   }
+  if (checked_sources) *checked_sources = std::move(sources);
   return Result::Ok(std::move(written));
+}
+
+// Keep the sample sent to this worker, even when the publication has
+// advanced while it was solving. Only a rejected target carries a pose.
+void keep_rejected_gripper(core::ErrorDTO &error, const core::CellModelStateSources &sources,
+                           const RoboPlanCandidateBindingDTO &binding,
+                           const RoboPlanOtherCoordinatesDTO &other) {
+  auto *details = core::DetailsOf<link::ErrorDetailsPlanningFailureT>(error);
+  if (!details || details->rejected_joint_names.empty()) return;
+  for (const auto i : core::rejected_gripper_indices(sources, binding.controllable_component_id,
+                                                    other.joint_names)) {
+    details->rejected_gripper_joint_names.push_back(other.joint_names[i]);
+    details->rejected_gripper_positions_si.push_back(other.positions[i]);
+  }
 }
 
 }  // namespace
@@ -2143,9 +2182,10 @@ ProcessContainedRoboPlanCandidateClient::compute_with_target(
     request.collision_pair_margins = selected->pair_margins;
     request.contact_allowed_pairs = selected->contact_pairs;
   }
+  std::shared_ptr<const core::CellModelStateSources> checked_sources;
   auto other_coordinates = observe_other_coordinates(
       impl_->config, impl_->binding,
-      *impl_->model_joints.load(std::memory_order_acquire), core::kErrorPlanningFailed);
+      *impl_->model_joints.load(std::memory_order_acquire), core::kErrorPlanningFailed, &checked_sources);
   if (!other_coordinates.ok())
     return core::Result<core::TrajectoryDTO>::Err(other_coordinates.error());
   request.other_coordinates = std::move(other_coordinates.value());
@@ -2156,7 +2196,7 @@ ProcessContainedRoboPlanCandidateClient::compute_with_target(
           core::ErrorCode::kPlanningTimeout,
           core::ErrorReason::planning_timeout));
   }
-  return impl_->transact<core::TrajectoryDTO>(
+  auto result = impl_->transact<core::TrajectoryDTO>(
       MessageType::kPlan, MessageType::kPlanResult,
       request.moving_replacement
           ? request.moving_replacement->remaining_preparation_budget_s
@@ -2211,6 +2251,9 @@ ProcessContainedRoboPlanCandidateClient::compute_with_target(
       },
       request.moving_replacement.has_value() || request.blend.has_value() ||
           request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled);
+  if (!result.ok() && checked_sources)
+    keep_rejected_gripper(result.error(), *checked_sources, impl_->binding, request.other_coordinates);
+  return result;
 }
 
 core::Result<std::vector<double>>
@@ -2226,12 +2269,13 @@ ProcessContainedRoboPlanCandidateClient::solve_ik(
   if (const auto selected = impl_->selection.load(std::memory_order_acquire)) {
     contact_pairs = selected->contact_pairs;
   }
+  std::shared_ptr<const core::CellModelStateSources> checked_sources;
   const auto other_coordinates = observe_other_coordinates(
       impl_->config, impl_->binding,
-      *impl_->model_joints.load(std::memory_order_acquire), core::kErrorIkFailed);
+      *impl_->model_joints.load(std::memory_order_acquire), core::kErrorIkFailed, &checked_sources);
   if (!other_coordinates.ok())
     return core::Result<std::vector<double>>::Err(other_coordinates.error());
-  return impl_->transact<std::vector<double>>(
+  auto result = impl_->transact<std::vector<double>>(
       MessageType::kIk, MessageType::kIkResult, timeout_s, true, std::move(stop),
       [&goal, &base_frame, &tcp_frame, &seed_state, timeout_s, &contact_pairs,
        &other_coordinates](Clock::time_point) {
@@ -2244,6 +2288,9 @@ ProcessContainedRoboPlanCandidateClient::solve_ik(
       [occupancy_map_revision](std::string_view bytes) {
         return worker_protocol::decode_ik_result(bytes, occupancy_map_revision);
       });
+  if (!result.ok() && checked_sources)
+    keep_rejected_gripper(result.error(), *checked_sources, impl_->binding, other_coordinates.value());
+  return result;
 }
 
 core::Result<std::vector<double>>

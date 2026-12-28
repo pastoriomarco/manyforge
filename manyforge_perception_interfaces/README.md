@@ -50,4 +50,6 @@ type hashes. The N1 graph also uses `InstanceMasks` (its `failure_reason`:
 0 for valid masks, else the `REASON_*` code the request fails with, today only
 `REASON_GPU_FAILURE`) and the latched
 `ProviderStatus` report. The provider reports `AWAITING_CAMERA` during
-startup until the camera supplies its stream metadata.
+startup until the camera supplies its stream metadata. This report lets
+the host finish Prepare and Enable. Observe remains unavailable until the
+provider accepts requests and the action server is reachable.

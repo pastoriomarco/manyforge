@@ -1,131 +1,65 @@
-import { parseSceneRuntimeProjection } from '../api/parsers';
-import type {
-  SceneRuntimeConfiguredJointState,
-  SceneRuntimeProjection,
-} from '../types/api';
-import type { HeadlessSourceSection } from '../types/headless';
+import type { ComponentState } from '../types/components';
+import type { DeploymentLane } from '../types/deploymentLanes';
 import type { WorkbenchNotice } from './workbenchNotices';
 
-function recordAt(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
+function warning(id: string, title: string, message: string): WorkbenchNotice {
+  return { id, title, message, severity: 'warning', domain: 'runtime' };
 }
 
-/** Recover only an exact-looking configured binding so malformed status can be called unavailable. */
-function rawConfiguredJointState(payload: unknown): SceneRuntimeConfiguredJointState | null {
-  const configured = recordAt(payload)?.configured_joint_states;
-  const first = Array.isArray(configured) ? recordAt(configured[0]) : null;
-  if (first === null) return null;
-  const { source_id: sourceId, object_id: objectId, policy_id: policyId, topic } = first;
-  if (![sourceId, objectId, policyId, topic].every((part) => (
-    typeof part === 'string' && part.length > 0 && new TextEncoder().encode(part).byteLength <= 256
-  ))) return null;
-  return {
-    source_id: sourceId as string,
-    object_id: objectId as string,
-    policy_id: policyId as string,
-    topic: topic as string,
-  };
-}
-
-function unavailableNotice(
-  expected: SceneRuntimeConfiguredJointState,
-  reason: string,
-): WorkbenchNotice {
-  return {
-    id: 'isaac.joint-state',
-    severity: 'warning',
-    domain: 'runtime',
-    title: 'Isaac joint-state stream status unavailable',
-    message: `The current observer status for ${expected.object_id} on ${expected.topic} cannot be verified. ${reason}`,
-  };
-}
-
-function jointStateNotice(
-  projection: SceneRuntimeProjection,
-  expected: SceneRuntimeConfiguredJointState,
-): WorkbenchNotice | null {
-  const row = projection.state.pose_sources.find((candidate) => (
-    candidate.source_id === expected.source_id
-    && candidate.object_id === expected.object_id
-    && candidate.policy_id === expected.policy_id
-  ));
-  if (row === undefined) {
-    return {
-      id: 'isaac.joint-state',
-      severity: 'warning',
-      domain: 'runtime',
-      title: 'Waiting for Isaac joint-state feedback',
-      message: `No current joint-state sample has been received for ${expected.object_id} from ${expected.topic}. Motion readiness remains unavailable until fresh feedback arrives.`,
-    };
-  }
-
-  if (row.payload_quality === 'unknown') {
-    const error = row.payload.source_error;
-    return unavailableNotice(
-      expected,
-      `${error.code}: ${error.detail} (source ${error.source_key}).`,
-    );
-  }
-
-  if (row.payload.kind !== 'joint_state' || row.payload.topic !== expected.topic) {
-    return unavailableNotice(
-      expected,
-      'The observer row does not match the configured joint-state topic.',
-    );
-  }
-  if (!row.fresh) {
-    return {
-      id: 'isaac.joint-state',
-      severity: 'warning',
-      domain: 'runtime',
-      title: 'Isaac joint-state feedback is stale',
-      message: `The last joint-state sample for ${expected.object_id} from ${expected.topic} is stale. Motion readiness remains unavailable until fresh feedback returns.`,
-    };
-  }
-  return null;
-}
-
-/**
- * A current warning about the configured Isaac JointState bindings of the
- * active bundle's pose sources. The passive Headless scene-runtime section is
- * the sole input; this does not infer whether the simulator is stopped or
- * paused and starts no polling. One notice (the first configured binding that
- * needs attention) keeps the notice id unique.
- */
+/** Current component facts only. A paused simulator explains its missing streams,
+ * but in a mixed cell a missing camera might belong to a real robot. */
 export function isaacJointStreamNotices(
-  section: HeadlessSourceSection | null,
+  states: readonly ComponentState[] | null,
+  lanes: readonly DeploymentLane[] = [],
 ): WorkbenchNotice[] {
-  if (section === null || section.payload === null) return [];
-
-  let projection: SceneRuntimeProjection;
-  try {
-    projection = parseSceneRuntimeProjection(section.payload);
-  } catch {
-    const expected = rawConfiguredJointState(section.payload);
-    return expected === null
-      ? []
-      : [unavailableNotice(expected, 'The scene-runtime projection is malformed.')];
+  if (!states) return [];
+  const notices: WorkbenchNotice[] = [];
+  const isaacOnly = lanes.length === 1 && lanes[0] === 'isaac';
+  for (const state of states) {
+    const reason = state.reason?.code;
+    if (reason === 'simulator_unreachable') {
+      notices.push(warning(`isaac.simulator.${state.component_id}`, 'Isaac Sim is unreachable',
+        `Open the scene in Isaac Sim and check the ROS bridge for ${state.component_id}.`));
+    } else if (reason === 'simulation_stopped' || reason === 'simulation_paused') {
+      const status = reason === 'simulation_stopped' ? 'stopped' : 'paused';
+      notices.push(warning(`isaac.simulator.${state.component_id}`, `Isaac Sim is ${status}`,
+        `Press Play in Isaac Sim to resume streams for ${state.component_id}.`));
+    }
   }
+  const simulatorBlocked = notices.length > 0;
+  if (simulatorBlocked && isaacOnly) return notices;
 
-  // Older owners omit the member; an empty array means no joint stream is
-  // configured. Neither case supports an Isaac-specific warning.
-  const configured = projection.configured_joint_states ?? [];
-  if (configured.length === 0) return [];
-
-  const sectionCurrent = section.available
-    && section.freshness === 'fresh'
-    && section.knownGaps.length === 0
-    && section.sourceGeneration !== null
-    && section.sourceOwnerId !== null;
-  if (!sectionCurrent) {
-    return [unavailableNotice(configured[0]!, 'The scene-runtime source is stale or unavailable.')];
+  const images: string[] = [];
+  const waiting: string[] = [];
+  for (const state of states) {
+    if (state.lifecycle !== 'enabled' && state.lifecycle !== 'prepared') continue;
+    const reason = state.reason?.code;
+    const id = state.component_id;
+    // The robot subscribes to Isaac feedback itself. Its optional viewer
+    // overlay has a separate budget and cannot establish motion readiness.
+    if (!simulatorBlocked && (isaacOnly || reason === 'simulation_not_playing')) {
+      const joints = state.streams.find((s) => s.stream_id === 'measured_joints');
+      if (joints && joints.freshness !== 'fresh') {
+        notices.push(warning(`isaac.joint-state.${id}`, joints.freshness === 'none'
+          ? 'Waiting for Isaac joint-state feedback' : 'Isaac joint-state feedback is stale',
+        `Check the joint-state publisher for ${id} in Isaac Sim. Motion needs fresh feedback.`));
+      } else if (reason === 'simulation_not_playing') {
+        notices.push(warning(`isaac.feedback.${id}`, 'Waiting for Isaac feedback',
+          `Check playback and the feedback streams for ${id} in Isaac Sim.`));
+      }
+    }
+    const missing = state.streams
+      .filter((s) => (s.stream_id === 'color' || s.stream_id === 'depth') && s.freshness !== 'fresh')
+      .map((s) => s.stream_id);
+    if (missing.length) images.push(`${id} (${missing.join(', ')})`);
+    if (reason === 'perception_camera_unavailable') waiting.push(id);
   }
-
-  for (const expected of configured) {
-    const notice = jointStateNotice(projection, expected);
-    if (notice !== null) return [notice];
+  if (images.length || waiting.length) {
+    const message = [
+      images.length && `No data from ${images.join(', ')}. Check that the camera is running and publishing.`,
+      waiting.length && `${waiting.join(', ')} ${waiting.length === 1 ? 'is' : 'are'} starting or waiting for camera images. Observe parts pauses the Program until ${waiting.length === 1 ? 'it is' : 'they are'} ready.`,
+    ].filter(Boolean).join(' ');
+    notices.push(warning('runtime.camera', images.length ? 'Waiting for camera data' : 'Perception is starting', message));
   }
-  return [];
+  return notices;
 }

@@ -10,6 +10,15 @@ Try it on Mock: Load `examples/mock_lite6_bin_pick_parts.scenario` and
 Execute the Program. The Lite 6 picks six markers out of a tray and
 the Program ends with success when the bin is empty.
 
+## Reading a blocked pick
+
+When planning fails, inspect the first named blocking pair in search order.
+The ghost can represent a rejected target or an intermediate sample along
+the approach or descent. The robot did not execute that pose. An overlap
+in millimetres describes the collision shapes at that sample. The peak over
+the path, force at the jaws and an appropriate contact limit cannot be
+inferred from that one value. A clearance failure can occur before contact.
+
 ## Fixed camera and hand-eye calibration
 
 A camera is either fixed in the cell or carried by the robot. A **fixed
@@ -183,17 +192,46 @@ with the mesh's symmetry. The authored tool kind and finger width do not
 select the active gripper or set its command.
 With `force_vertical_pick`, the default grasp points down and the planner
 ignores pick and approach rotation offset ranges. A modeled grasp keeps its
-own orientation. Continuous symmetry still samples rolls at `rotation_step_deg`.
+own orientation. By default continuous symmetry samples rolls at `rotation_step_deg`.
+
+For a round part with a single continuous symmetry axis, set
+`synthesis.vertical_plane` on **Plan pick sequence**. For example,
+
+```yaml
+vertical_plane:
+  include_straight_down: true
+  max_roll_deg: 10.0
+  roll_step_deg: 5.0
+```
+
+The planner tries each modeled grasp in the vertical plane along the part,
+matching its slope. It then tries straight down at the same grasp station
+if enabled and distinct, then −5°, +5°, −10° and +10° around the part axis.
+Set the maximum to zero to disable roll. Use a positive step. Only whole
+steps up to the maximum (at most 180°) are used. A half turn counts once.
+The candidate limit still includes all grasp and offset combinations.
+Use zero rotation offsets to keep the specified orientations and an approach
+offset along the grasp approach frame to follow the selected direction.
+
+Missing or multiple axes, an upright axis with no heading, or an approach
+parallel to the axis give `pick_vertical_plane_axis_undefined`. Place retains
+its authored destination. Existing Programs omit this setting.
 
 **States.** Prepare starts the component's provider process, which loads the
 workpiece model once and reports its status before Prepare finishes. Enable
 starts it accepting requests (`enabled`). Disable stops requests and keeps
 the process loaded (`prepared`). A provider that finds an invalid configuration
 returns `perception_configuration_invalid` on Prepare or Enable. The
-component fault is `fault_perception_configuration_invalid`. While Prepare
-or Recover waits for camera information and depth metadata, the component
-shows `camera_stream` as `awaiting_camera`. Stop or provider exit ends that
-wait.
+component fault is `fault_perception_configuration_invalid`. On Sim and Real, the provider can report
+`AWAITING_CAMERA` while it waits for camera information and depth metadata.
+Load, Prepare and Enable can then finish. The provider continues starting
+and the warning clears automatically when it is ready. A model or
+configuration error discovered during startup still faults the component.
+
+If **Observe parts** reaches an enabled component still waiting for startup,
+`perception_camera_unavailable` holds the node before admission. It writes
+no outcome. Its execution groups stop (all groups for an ungrouped node).
+Restore the streams, wait for the warning to clear and resume the Program.
 
 Observe parts requires an enabled component. Provider exit raises
 `fault_process_exited` and fails the observation with `provider_exited`.
@@ -293,6 +331,9 @@ component's `order_policy`, and writes it:
 | `part_pose_key` (required) | A `stored_pose` key: the part's pose in the cell frame. |
 | `part_class_key` (optional) | A `string` key: the part's class. Omitted: not written. |
 | `part_score_key` (optional) | A `float64` key: the reported part score used by `best_score`. Omitted: not written. |
+
+The 3D viewer outlines the selected part in magenta through the occupancy
+map so you can check the target before the approach.
 
 All values come from the same observation. A part that was selected or marked
 failed is not offered again until the next observation. With no part left the

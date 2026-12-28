@@ -30,9 +30,11 @@ The fixed housing keeps its physical position.
 
 ## Mesh fidelity
 
-Each stock jaw uses one closed, concave collision mesh with 528 triangles
-(26,484 bytes). The right jaw mirrors the left across local Y with reversed
-triangle winding. Both the transverse grip recess and the longitudinal
+Each stock jaw has two closed collision meshes. The support has 372
+triangles and the pad has 242 on the left and 240 on the right. Their
+interface is at local Y = −4.75 mm on the left and +4.75 mm on the right.
+The visible pad uses the original Tip_Support surface. The two assembled
+jaws mirror each other across local Y. Both the transverse grip recess and the longitudinal
 groove remain open. Converting the whole jaw to a convex hull fills them.
 
 At local X = 25.27 mm and Z = 0, the left jaw's inner collision face is
@@ -42,7 +44,7 @@ the opposite Y signs. These are sample sections. Isaac Sim uses separate
 convex segments that approximate the transverse recess and bridge the
 longitudinal groove. Compare the simulated contacts separately.
 
-The complete set of 14 STLs occupies 1,966,376 bytes.
+The complete set of 18 STLs occupies 1,975,212 bytes.
 The visual reduction and the collision meshes were checked separately.
 
 For each visual surface, the comparison sampled every vertex and triangle
@@ -55,8 +57,48 @@ the larger result across directions. These are sample estimates.
 | Body | 12,800 | 0.02624 | 0.08266 |
 | Inner arm | 2,600 | 0.01084 | 0.03974 |
 | Rocker | 900 | 0.00349 | 0.02450 |
-| Jaw | 8,300 | 0.01418 | 0.03516 |
+| Finger and pad together | 8,300 | 0.01418 | 0.03516 |
 
 The jaw recess and tip had sampled maxima of 0.03516 and 0.03114 mm.
 This comparison checks the reduction against the original simulation
 model. Physical jaw clearance still requires measurement.
+
+## Jaw mesh coordinates
+
+Each stock finger includes the linkage end. Preserve the pivot and mounting
+features when replacing it. The origin of each moving jaw frame is the inner
+pin centre. Local +X points towards the tip, +Y towards the left jaw and +Z
+along the hinge axis. The contact face is on the negative Y side of the left
+jaw and the positive Y side of the right jaw.
+
+| Assembled jaw frame | X range (mm) | Y range (mm) | Z range (mm) |
+| --- | ---: | ---: | ---: |
+| `po_left_jaw` | −4.75 to 36.00 | −12.50 to 16.25 | −12.86 to 12.86 |
+| `po_right_jaw` | −4.75 to 36.00 | −16.25 to 12.50 | −12.86 to 12.86 |
+
+Supply both meshes in the jaw frame. Each optional pad has its own frame,
+`po_left_pad` or `po_right_pad`, fixed relative to that jaw. The pad inherits
+the jaw's SRDF exclusions, including the opposite jaw, and is excluded
+against its own jaw and the opposite pad. Check physical fit and stroke
+before use. The original joints and payload data are unchanged.
+
+See [Jaw geometry](../../../docs/authoring/GRIPPERS.md#change-pincopen-fingers-or-add-pads)
+for setup, TCP contact groups and the corresponding Isaac Sim changes.
+
+## Optional long pads for bin picking
+
+The card and Mock example use standard pads. In the Isaac bin example,
+both jaw slots select the same pair of metre-scale assets in `meshes/`:
+`pad_long_visual.stl` and `pad_long_collision.stl`. Leave the left mount
+at identity and rotate the right pad 180° about local X. The extra pair
+occupies 143,868 bytes, stored once for both sides.
+
+This CC BY-SA 4.0 adaptation of the Pollen Robotics geometry above extends
+the tip and transverse recess by 30 mm. It retains the mounting pattern,
+with a 1.5 mm bottom chamfer and 0.5 mm around the remaining rear edges.
+The collision proxy fills the mounting holes. The recess centre is about
+55.25 mm along each jaw's local X. For the matching Scenario, use the
+`long_pad_tcp` offset and pad-only contact settings described in the
+[Isaac guide](../../../docs/operations/ISAAC_LITE6_PINCOPEN_BIN_PICKING.md).
+These meshes are simulation assets. Mount strength and compliance have
+not been tested.

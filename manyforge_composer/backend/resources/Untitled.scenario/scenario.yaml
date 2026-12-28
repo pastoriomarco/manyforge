@@ -7,11 +7,11 @@
   "description": "",
   "members": {
     "deployment.yaml": "sha256:fba24e6c1e999c2cb10ec594859f84499d5d3fbeb0c13152d706a2ee95ee2966",
-    "program.yaml": "sha256:104afa68446cd0f154f793834470e054e7dbfa275ab83ccfd325e6330ec1c948"
+    "program.yaml": "sha256:7b35084317ed63e4cd007feadf83940b3b89c08ae822bf1dfac5b526ee72ea22"
   },
   "name": "Untitled",
   "saved_status": {
-    "checked_content_digest": "sha256:1764225343422003f5ba782cb68cca79b03d790c5518d9fc8546c387d848e82f",
+    "checked_content_digest": "sha256:4ed0c636d3d16113d5d62548057fde524c59db5fa7f84c94dd0ae2cb7cc5011c",
     "last_known_status": "incomplete",
     "manyforge_version": "0.5.0"
   },

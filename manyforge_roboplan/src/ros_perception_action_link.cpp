@@ -225,14 +225,20 @@ std::shared_ptr<RosPerceptionActionLink::State> RosPerceptionActionLink::CreateS
         // OD-644: re-check while the provider's server is listed but not
         // matched. Not gated by `active`: a staged link activated later must
         // not have disarmed while inactive (the refresh above is gated).
-        [client = std::weak_ptr(state->client), graph = std::weak_ptr(state->node),
-         goal_service = ros2_control_execution::ActionGoalServiceName(
-             ros_namespace_ + "/estimate_instances")] {
-          const auto current = client.lock();
-          const auto reader = graph.lock();
-          return current && reader &&
-                 ros2_control_execution::ListedButUnready(
-                     *reader, current->action_server_is_ready(), goal_service);
+        [weak, matched = false, goal_service = ros2_control_execution::ActionGoalServiceName(
+             ros_namespace_ + "/estimate_instances")]() mutable {
+          const auto held = weak.lock();
+          if (!held) return false;
+          const bool ready = held->client->action_server_is_ready();
+          // An Enable during camera startup has no action watcher left.
+          // Reconcile on a match change, never on unrelated graph traffic.
+          if (std::exchange(matched, ready) != ready &&
+              held->active->load(std::memory_order_acquire)) {
+            const auto report = CurrentReport(*held);
+            if (report && report->state == ProviderStatus::ACCEPTING)
+              core::NotifyComponentChange();
+          }
+          return ros2_control_execution::ListedButUnready(*held->node, ready, goal_service);
         });
     result = owner ? owner->retain_entity(std::move(state)) : std::move(state);
   };

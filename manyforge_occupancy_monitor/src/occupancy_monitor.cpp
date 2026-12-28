@@ -641,12 +641,46 @@ bool OccupancyMonitor::ApplyClear() {
   }
 }
 
+bool OccupancyMonitor::ApplySceneMask() {
+  if (!settings_.mask_scene_objects) return true;
+  std::shared_ptr<const roboplan_backend::OccupancyMask> mask;
+  std::uint64_t generation;
+  {
+    const std::lock_guard lock(inbox_->mutex_);
+    generation = inbox_->mask_generation_;
+    if (!inbox_->integrating_ || !inbox_->mask_ || generation == applied_mask_generation_ ||
+        inbox_->requested_clear_ != inbox_->applied_clear_ ||
+        inbox_->requested_incarnation_ != inbox_->applied_incarnation_)
+      return true;
+    mask = inbox_->mask_;
+  }
+  const auto started = ports_.steady_now_ns();
+  FixedSceneBodies(*mask, settings_.frame, bodies_);
+  const auto before = CurrentRevision();
+  wake_->SetCapacityWait(true);
+  const auto result = map_->ClearScene(bodies_);
+  if (!result) return false;  // A pin release or superseding command wakes the owner.
+  applied_mask_generation_ = generation;
+  if (CurrentRevision() != before) {
+    Published(started, ports_.stamp_now_ns());
+    unpublished_since_stamp_.reset();
+    publish_blocked_ = false;
+  }
+  wake_->SetCapacityWait(publish_blocked_);
+  if (*result != occupancy_map::Error::kNone) {
+    const std::lock_guard lock(inbox_->mutex_);
+    ++publish_refusals_;
+    last_publish_error_ = std::string(ErrorName(*result));
+  }
+  return true;
+}
+
 std::optional<std::int64_t> OccupancyMonitor::Step() {
   inbox_->commands_.store(false, std::memory_order_release);
   // What commands left for the owner: final releases and refusal reports.
   TakeOwnerWork();
   // A refused Clear waits for a pin release (or a command): no deadline.
-  if (!ApplyClear()) return std::nullopt;
+  if (!ApplyClear() || !ApplySceneMask()) return std::nullopt;
 
   // Fair service: rotating first camera, the newest image taken just before
   // servicing, commands checked between images.

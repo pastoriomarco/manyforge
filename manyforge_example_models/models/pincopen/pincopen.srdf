@@ -15,6 +15,8 @@
     <link name="po_left_jaw" />
     <joint name="po_left_jaw_joint" />
     <link name="po_tcp" />
+    <link name="po_left_pad" />
+    <link name="po_right_pad" />
   </group>
   <group_state name="closed" group="pincopen">
     <joint name="po_right_inner_joint" value="0" />
@@ -35,4 +37,15 @@
   <disable_collisions link1="po_right_rocker" link2="po_right_jaw" reason="Adjacent" />
   <disable_collisions link1="po_tcp" link2="po_right_jaw" reason="Default" />
   <disable_collisions link1="po_left_jaw" link2="po_right_jaw" reason="Default" />
+  <disable_collisions link1="po_left_inner" link2="po_left_pad" reason="Adjacent" />
+  <disable_collisions link1="po_left_rocker" link2="po_left_pad" reason="Adjacent" />
+  <disable_collisions link1="po_tcp" link2="po_left_pad" reason="Default" />
+  <disable_collisions link1="po_right_inner" link2="po_right_pad" reason="Adjacent" />
+  <disable_collisions link1="po_right_rocker" link2="po_right_pad" reason="Adjacent" />
+  <disable_collisions link1="po_tcp" link2="po_right_pad" reason="Default" />
+  <disable_collisions link1="po_left_jaw" link2="po_right_pad" reason="Default" />
+  <disable_collisions link1="po_left_pad" link2="po_right_jaw" reason="Default" />
+  <disable_collisions link1="po_left_pad" link2="po_right_pad" reason="Default" />
+  <disable_collisions link1="po_left_jaw" link2="po_left_pad" reason="Adjacent" />
+  <disable_collisions link1="po_right_jaw" link2="po_right_pad" reason="Adjacent" />
 </robot>

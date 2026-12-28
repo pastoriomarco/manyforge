@@ -1,5 +1,6 @@
+import { typedErrorText } from '../state/componentPresentation';
 import { describe, expect, it } from 'vitest';
-import { historyRecordLines } from './historyRecordFacts';
+import { failedMoveLines, historyRecordLines } from './historyRecordFacts';
 
 const command = (subject: string, outcome: string, facts: object, more: object = {}) => historyRecordLines({
   component: 'manyforge.activity', eventType: 'command_finished',
@@ -7,6 +8,16 @@ const command = (subject: string, outcome: string, facts: object, more: object =
 });
 
 describe('what a History record says', () => {
+  it('uses the same candidate pair in the recorded attempt as in the live notice', () => {
+    expect(historyRecordLines({
+      component: 'manyforge.program_runner', eventType: 'program_node_attempt_finished',
+      payload: { error: { code: 'no_feasible_candidate',
+        cause: { code: 'ik_failed', producer: 'planner', reason: 'native_ik_collision' },
+        details: { collision_body_a: 'right jaw', collision_body_b: 'the occupancy map',
+          classification: 'contact' } } },
+    })).toEqual(['right jaw touches the occupancy map']);
+  });
+
   it('names a refused command, what it was for, why, and who asked', () => {
     expect(command('blackboard_write', 'refused', { key: 'speed', value: '0.5' }, {
       error: { code: 'unlisted_code', external_text: { text: 'no', cut: false } },
@@ -87,5 +98,68 @@ describe('what a History record says', () => {
 
   it('says nothing for a record it does not know', () => {
     expect(historyRecordLines({ component: 'x', eventType: 'new_kind', payload: { causes: 1, caller: 'y' } })).toEqual([]);
+  });
+});
+
+describe('failed motion detail', () => {
+  const event = (attempt: object, subject = 'planning.plan_pick_sequence') => ({
+    eventType: 'program_node_attempt_finished',
+    payload: { outcome: 'failed', subject, attempt: { node_instance_id: 'pick.plan', ...attempt } },
+  });
+
+  it('explains the timed-out stage separately from the whole attempt and keeps pick numbering', () => {
+    const timeout = (subject: string, details: Record<string, unknown>) => {
+      const move = event({ duration_ms: 7500 }, subject);
+      return { component: 'manyforge.program_runner', ...move, payload: { ...move.payload,
+        error: { code: 'no_feasible_candidate', cause: { code: 'planning_timeout', producer: 'planner' }, details } } };
+    };
+    const place = timeout('planning.plan_place_sequence', {
+      failure_stage: 'approach', planning_budget_ns: '2000000000', planning_elapsed_ns: 2100000000,
+    });
+    expect(historyRecordLines(place)).toEqual(['Planning above the drop point reached its 2.0 s limit (2.1 s elapsed)']);
+    expect(typedErrorText(place.payload.error)).toBe(historyRecordLines(place)[0]);
+    expect(typedErrorText({ ...place.payload.error, details: { failure_stage: 'approach', candidate_index: 0 } }))
+      .toBe('Planning above the part timed out');
+    expect(failedMoveLines(place)).toEqual(['pick.plan · attempt duration 7.5 s', 'approach']);
+    const pick = timeout('planning.plan_pick_sequence', {
+      failure_stage: 'descend', candidate_index: 3, planning_elapsed_ns: '850000000',
+    });
+    expect(historyRecordLines(pick)).toEqual(['Planning the descent to the part timed out (850 ms elapsed)']);
+    expect(failedMoveLines(pick)).toContain('Candidate 3 · descend');
+    expect(historyRecordLines(timeout('planning.plan_place_sequence', { failure_stage: 'retreat' })))
+      .toEqual(['Planning the retreat from the drop point timed out']);
+  });
+
+  it('distinguishes the rejected candidate from the number searched and keeps the saved objects', () => {
+    const pose = { position_m: { x_m: 0.3, y_m: -0.02, z_m: 0 } };
+    expect(failedMoveLines(event({
+      rejected_pose: { candidate_index: 1, stage: 'descend' },
+      pick_evidence: { candidate_count: 8, attempted_count: 7, roll_deg: 0,
+        target: { scene_resource_id: 'part.2', pose_in_cell: pose },
+        blocker: { scene_resource_id: 'part.4', pose_in_cell: pose } },
+    }))).toEqual(['pick.plan', 'Tried 7 of 8 candidates', 'Candidate 1 · descend · Slope matched',
+      'Target part.2 · cell XYZ 300.0, -20.0, 0.0 mm', 'Blocked by part.4 · cell XYZ 300.0, -20.0, 0.0 mm']);
+  });
+
+  it('keeps model hashes and unitless positions out of the row and accepts a recorded zero', () => {
+    const recorded = (positions: number[]) => failedMoveLines(event({
+      applied_model: { graph_revision: 'graph-A', retained_bundle_id: 'bundle-B' },
+      rejected_pose: { joints: {}, gripper_joints: { joint_names: ['drive'], positions_si: positions } },
+    }));
+    expect(recorded([0])).toEqual(['pick.plan']);
+    expect(recorded([])).toContain('Gripper positions not recorded');
+  });
+
+  it('keeps older rows readable without guessing a direction or object position', () => {
+    expect(failedMoveLines(event({ rejected_pose: { joints: {} } }, 'motion.move_to_pose')))
+      .toEqual(['pick.plan', 'Gripper positions not recorded']);
+    const move = event({ rejected_pose: { candidate_index: 0 } }, 'motion.move_to_pose');
+    const withPair = (b: string) => failedMoveLines({ ...move, payload: { ...move.payload,
+      error: { code: 'planning_failed', details: { collision_body_a: 'component/arm', collision_body_b: b } } } });
+    expect(withPair('component/tool')).toEqual(['pick.plan']);
+    expect(withPair('scene/part.5/shape/0')).toEqual(['pick.plan', 'Object position not recorded']);
+    expect(failedMoveLines(event({}, 'motion.set_tcp'))).toEqual([]);
+    expect(failedMoveLines(event({ pick_evidence: { straight_down: true } }))).toContain('Straight down');
+    expect(failedMoveLines(event({ pick_evidence: { roll_deg: -5 } }))).toContain('Roll -5°');
   });
 });

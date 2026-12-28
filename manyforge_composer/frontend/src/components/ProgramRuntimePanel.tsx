@@ -1,12 +1,12 @@
 import {
-  memo, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject,
+  memo, useContext, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject,
 } from 'react';
+import { CollisionBodyLabelContext, sceneResourceLabel, type CollisionBodyLabel } from '../state/collisionBodyLabels';
 import { ErrorHistoryLink } from './ErrorHistoryLink';
 
 import {
   displayRunId,
   programMotionStopSettled,
-  programRunProjectionKey,
   type ProgramPendingCommand,
   type ProgramResetOptions,
   type ProgramRuntimeController,
@@ -16,7 +16,8 @@ import { RELOAD_INITIAL_SCENE_NOTE } from '../state/initialSceneApplied';
 import { ruleHoldsMessage } from '../state/commandRefusal';
 import type { RobotControlController } from '../hooks/useRobotControl';
 import type {
-  AutomaticRetryAuditEvent,
+  MotionFailedAuditEvent,
+  ProgramRunStatus,
   CycleRecoveryOffer,
   JsonValue,
   ProgramExecutionSelectionControls,
@@ -24,7 +25,6 @@ import type {
   ProgramOperatorQuestion,
   ProgramOperatorQuestionSeverity,
   ProgramRunKeyValue,
-  ProgramRunKeyValues,
   ProgramRunStateName,
   RuntimeControlAuditEvent,
   TakeoverFallbackAuditEvent,
@@ -55,15 +55,15 @@ import {
   latchSummary,
   runEndPresentation,
   type PresentationTone,
-  ruleHoldMeeting, typedErrorText } from '../state/componentPresentation';
+  hasPlanningPairCode, ruleHoldMeeting, typedErrorText } from '../state/componentPresentation';
 import { PendingApplyNote, SettingsSubheading } from './SettingsScope';
 import { ProgramRunSetup, type AdmittedSpeedsView } from './ProgramRunSetup';
 import { api } from '../api/client';
-import { errorMessage } from '../state/structuralResource';
+import type { RunKeyValuesView } from '../hooks/useProgramRunKeyValues';
 import { requestOpenSettings } from '../state/settingsNavigation';
 import { ERROR_CATALOG } from '../api/errorCatalog.generated';
 import {
-  isAutomaticRetryAuditEvent,
+  isMotionFailedAuditEvent,
   isTakeoverFallbackAuditEvent,
   parseApiErrorDto,
 } from '../api/parsers';
@@ -299,60 +299,24 @@ function NodeActivity({ statuses }: { statuses: Record<string, string> }) {
   return useMemo(() => nodeActivitySummary(displayed), [displayed]);
 }
 
-const AUTOMATIC_RETRY_CAUSE_LABELS: Readonly<Record<string, string>> = {
-  collision_stop_nominal: 'collision Stop',
-  planning_no_effect: 'planning failed',
-};
-
-/** The cause as words; an unnamed cause is humanised like any stable code. */
-function automaticRetryCauseLabel(cause: string): string {
-  return AUTOMATIC_RETRY_CAUSE_LABELS[cause] ?? humanizeReasonCode(cause);
+function motionFailureTitle({ facts }: MotionFailedAuditEvent): string {
+  const { nodeInstanceId, sceneResourceId, retryNumber, retryLimit } = facts;
+  const object = sceneResourceId === null ? null : sceneResourceLabel(sceneResourceId);
+  return nodeInstanceId + (object ? ` · ${object}` : '')
+    + (retryNumber === null ? '' : ` · retry ${retryNumber} of ${retryLimit}`);
 }
 
-/**
- * The failed attempt, as its Kernel failure: "Collision Stop on move: <code> ·
- * <message>", or the cause alone when the owner has no Kernel failure. Shown in
- * red before the retry line. Null for another event.
- */
-export function automaticRetryFailureText(event: RuntimeControlAuditEvent): string | null {
-  if (!isAutomaticRetryAuditEvent(event)) return null;
-  const { nodeInstanceId, cause, failure } = event.facts;
-  const head = `${actionLabel(automaticRetryCauseLabel(cause))} on ${nodeInstanceId}`;
-  if (failure === null) return head;
-  const { title, message } = formatStructuredError(failure);
-  return `${head}: ${title} · ${message}`;
-}
-
-/** "Attempt 2 of 4 for move after collision Stop" (an automatic retry), or null for another event. */
-export function automaticRetryText(event: RuntimeControlAuditEvent): string | null {
-  if (!isAutomaticRetryAuditEvent(event)) return null;
-  const {
-    nodeInstanceId, attempt, maxAttempts, cause,
-  } = event.facts;
-  return `Attempt ${attempt} of ${maxAttempts} for ${nodeInstanceId} after ${automaticRetryCauseLabel(cause)}`;
-}
-
-/** The brief warning for one automatic retry: "Collision Stop on move · attempt 2 of 4". */
-function automaticRetryBriefNotice(
-  programRunId: number | null,
-  event: AutomaticRetryAuditEvent,
+function motionFailureNotice(
+  programRunId: number, event: MotionFailedAuditEvent, bodyLabel?: CollisionBodyLabel,
 ): WorkbenchNotice {
-  const {
-    nodeInstanceId, attempt, maxAttempts, cause,
-  } = event.facts;
   return {
-    id: `program.automatic-retry.${programRunId}.${event.eventRevision}`,
+    id: `program.motion-failed.${programRunId}.${event.eventRevision}`,
     severity: 'warning',
     domain: 'runtime',
-    title: `${actionLabel(automaticRetryCauseLabel(cause))} on ${nodeInstanceId} · attempt ${attempt} of ${maxAttempts}`,
-    message: 'Recorded in the runtime-control events.',
+    title: motionFailureTitle(event),
+    message: typedErrorText(event.facts.error, bodyLabel),
+    history: { programRunId },
   };
-}
-
-function newestAutomaticRetry(
-  audit: readonly RuntimeControlAuditEvent[],
-): AutomaticRetryAuditEvent | null {
-  return audit.findLast(isAutomaticRetryAuditEvent) ?? null;
 }
 
 /**
@@ -374,7 +338,7 @@ export function takeoverFallbackText(event: RuntimeControlAuditEvent): string | 
   return `${head} on ${nodeInstanceId}${reason} (planning cap ${Math.round(planningCapMs)} ms · prep ${Math.round(preparationMs)} of ${Math.round(budgetMs)} ms)`;
 }
 
-/** The brief warning for one takeover fallback (like an automatic retry's). */
+/** The brief warning for one takeover fallback. */
 function takeoverFallbackBriefNotice(
   programRunId: number | null,
   event: TakeoverFallbackAuditEvent,
@@ -684,7 +648,7 @@ export function useBriefBlendMiss(
 const NO_HISTORY_SUBSCRIPTION = () => () => undefined;
 const NO_HISTORY_MARK = (): HistoryMark | null => null;
 
-/** The brief warning for a newly unavailable io wait source (see the retry notice). */
+/** The brief warning for a newly unavailable io wait source. */
 export function useBriefIoSourceUnavailable(
   programRunId: number | null,
   audit: readonly RuntimeControlAuditEvent[] | null,
@@ -697,26 +661,116 @@ export function useBriefIoSourceUnavailable(
   );
 }
 
-/**
- * The brief warning for the newest automatic retry the panel has not yet
- * announced. The first loaded audit is history and announces nothing, so a
- * retry already in it never re-shows, even after a remount. A later revision,
- * or the first retry of a new run, is new. `useBriefNotice` keys the notice by
- * its run and revision, so an unchanged retry never restarts its timer.
- */
-export function useBriefAutomaticRetry(
-  programRunId: number | null,
-  audit: readonly RuntimeControlAuditEvent[] | null,
-): WorkbenchNotice | null {
-  return useBriefNewestAuditEvent(
-    programRunId,
-    audit,
-    newestAutomaticRetry,
-    automaticRetryBriefNotice,
-  );
+interface MotionFailureCursor {
+  runId: number | null;
+  revision: number;
+  live: MotionFailedAuditEvent[];
+  latest: MotionFailedAuditEvent | null;
+  mutedEnd: number | null;
 }
 
-/** The brief warning for the newest takeover fallback (see the retry notice). */
+/**
+ * The first loaded audit is history. Then consume every new revision, even
+ * when several attempts reach the panel together. A pause or an end can
+ * arrive with the audit or later, while a brief warning is still visible.
+ */
+export function useBriefMotionFailures(
+  programRunId: number | null,
+  audit: readonly RuntimeControlAuditEvent[] | null,
+  pause: Pick<CycleRecoveryOffer, 'nodeInstanceId' | 'nodeAttemptId'> | null,
+  runEnd: ProgramRunStatus['runEnd'],
+  previewOpen = false,
+) {
+  const bodyLabel = useContext(CollisionBodyLabelContext);
+  const [cursor, setCursor] = useState<MotionFailureCursor | null>(null);
+  const [hidden, setHidden] = useState<MotionFailedAuditEvent | null>(null);
+  // Earlier automatic retries can share the held attempt ID.
+  const held = ({ facts }: MotionFailedAuditEvent) => facts.retryNumber === null
+    && pause?.nodeInstanceId === facts.nodeInstanceId && pause.nodeAttemptId === facts.nodeAttemptId;
+  if (audit !== null) {
+    const revision = audit.at(-1)?.eventRevision ?? 0;
+    const sameRun = cursor?.runId === programRunId;
+    const previous = sameRun ? cursor.revision : 0;
+    const live = sameRun ? cursor.live : [];
+    const fresh = cursor === null || revision <= previous ? [] : audit.filter(
+      (event): event is MotionFailedAuditEvent => event.eventRevision > previous && isMotionFailedAuditEvent(event),
+    );
+    // A failed end names the node and typed error, but no attempt ID.
+    // Only the last non-retrying failure can be the one that ended the run.
+    const end = runEnd?.end_reason === 'failed' ? runEnd.details : null;
+    const terminal = end === null ? null : audit.findLast(
+      (event) => isMotionFailedAuditEvent(event) && event.facts.retryNumber === null,
+    );
+    // A terminal message replaces the warning, but its rejected pose still
+    // uses the same brief lifetime. A pause owns its pose until release.
+    const mutedEnd = terminal && isMotionFailedAuditEvent(terminal)
+      && end?.node_instance_id === terminal.facts.nodeInstanceId
+      && JSON.stringify(end.error) === JSON.stringify(terminal.facts.error)
+      ? terminal.eventRevision : sameRun ? cursor.mutedEnd : null;
+    const brief = [...live, ...fresh].filter((event) => !held(event));
+    if (!sameRun || revision > previous || brief.length !== live.length || mutedEnd !== cursor.mutedEnd) {
+      // Keep the newest event even if it has no pose. An older pose must
+      // never reappear after a replacement or after a pause is released.
+      const latest = fresh.at(-1) ?? (sameRun ? cursor.latest : audit.findLast(isMotionFailedAuditEvent) ?? null);
+      setCursor({ runId: programRunId, revision: Math.max(previous, revision), live: brief, latest, mutedEnd });
+    }
+  }
+
+  const timers = useRef(new Map<MotionFailedAuditEvent, number>());
+  useEffect(() => {
+    if (cursor === null || cursor.runId === null) return;
+    for (const event of cursor.live) {
+      if (timers.current.has(event)) continue;
+      if (event.eventRevision !== cursor.mutedEnd) recordRecentNotice(motionFailureNotice(cursor.runId, event, bodyLabel));
+      const timer = window.setTimeout(() => {
+        timers.current.delete(event);
+        setCursor((seen) => seen?.live.includes(event)
+          ? { ...seen, live: seen.live.filter((item) => item !== event) } : seen);
+      }, BRIEF_NOTICE_MS);
+      timers.current.set(event, timer);
+    }
+  }, [cursor, bodyLabel]);
+  useEffect(() => {
+    const active = timers.current;
+    return () => {
+      for (const timer of active.values()) window.clearTimeout(timer);
+      active.clear();
+    };
+  }, []);
+  const current = programRunId !== null && cursor?.runId === programRunId ? cursor : null;
+  const latest = current?.latest;
+  const rejected = !previewOpen && latest?.facts.rejectedPose !== undefined && latest !== hidden
+    && (held(latest) || current?.live.includes(latest)) ? latest : null;
+  return {
+    notices: current === null || programRunId === null ? [] : current.live
+      .filter((event) => event.eventRevision !== current.mutedEnd)
+      .map((event) => motionFailureNotice(programRunId, event, bodyLabel)),
+    rejected,
+    hideRejectedPose: rejected !== null && held(rejected) ? () => setHidden(rejected) : undefined,
+  };
+}
+
+/** The Scene and the notices share one audit cursor and one set of expiry timers. */
+export function useProgramMotionFailures(
+  program: ProgramRuntimeController, robot: RobotControlController, previewOpen: boolean,
+) {
+  const { state } = program;
+  const { programRecovery, resetRequired } = transportRecoveryFacts(program, robot);
+  const runId = state.run?.capture.programRunId ?? null;
+  const failures = useBriefMotionFailures(
+    runId,
+    // Confirmed idle is an empty baseline even if the first run fails immediately.
+    runId === null && program.cycleState === 'idle_after_reset' ? []
+      : state.controls?.programRunId === runId ? state.controls.runtimeControls?.audit ?? null : null,
+    programRecovery ? state.controls?.recoveryOffer ?? null : null,
+    resetRequired ? state.run?.runEnd ?? null : null,
+    previewOpen,
+  );
+  usePublishWorkbenchNotices('program-motion-failed', failures.notices);
+  return failures;
+}
+
+/** The brief warning for the newest takeover fallback. */
 export function useBriefTakeoverFallback(
   programRunId: number | null,
   audit: readonly RuntimeControlAuditEvent[] | null,
@@ -759,8 +813,17 @@ export function recoveryClassLabel(
   return actionLabel(offer.recoveryClass);
 }
 
-function cycleFailureMessage(failure: Record<string, JsonValue> | null): string | null {
+function cycleFailureMessage(
+  failure: Record<string, JsonValue> | null, bodyLabel?: CollisionBodyLabel,
+): string | null {
   const structured = parseApiErrorDto({ detail: failure });
+  if (structured && hasPlanningPairCode(structured.code) && structured.details?.collision_body_a
+    && structured.details.collision_body_b) {
+    const reason = typeof failure?.reason === 'string' ? failure.reason : null;
+    return structuredErrorText(typedErrorDisplay({
+      code: structured.code, reason, details: structured.details,
+    }, null, bodyLabel));
+  }
   if (structured !== null) return structuredErrorText(structured);
   const message = failure?.message;
   if (typeof message === 'string' && message.length > 0) return message;
@@ -774,43 +837,11 @@ export function runKeyValueText(row: ProgramRunKeyValue): string {
   return row.valueState === 'no_value' ? 'no value' : 'too large to show';
 }
 
-/**
- * The run's declared keys with their current values. Read while mounted,
- * again whenever the run's projection (its revision, node statuses or values
- * revision: every value change, OD-470 (z) W13) changes; no timer.
- */
-export function ProgramRunKeyValuesSection({
-  runId,
-  refreshKey,
-  read,
-}: {
-  runId: number | null;
-  refreshKey: string;
-  read: ProgramRuntimeController['readRunKeyValues'];
-}) {
-  const [values, setValues] = useState<ProgramRunKeyValues | null>(null);
-  const [error, setError] = useState<string | null>(null);
+function ProgramRunKeyValuesSection({ runId, values: shown, error, setPanelOpen }: RunKeyValuesView) {
   useEffect(() => {
-    if (runId === null) {
-      setValues(null);
-      setError(null);
-      return undefined;
-    }
-    const controller = new AbortController();
-    read(runId, controller.signal)
-      .then((next) => {
-        if (controller.signal.aborted) return;
-        setValues(next);
-        setError(null);
-      })
-      .catch((reason: unknown) => {
-        if (!controller.signal.aborted) {
-          setError(errorMessage(reason, 'Current values are unavailable.'));
-        }
-      });
-    return () => controller.abort();
-  }, [read, refreshKey, runId]);
-  const shown = values !== null && values.programRunId === runId ? values : null;
+    setPanelOpen(true);
+    return () => setPanelOpen(false);
+  }, [setPanelOpen]);
   return (
     <section className="runtime-control-section" aria-labelledby="run-key-values-title">
       <div className="runtime-control-heading">
@@ -860,10 +891,12 @@ export function ProgramRunKeyValuesSection({
 export function ProgramKeysPanel({
   enabled,
   controller,
+  runValues,
   onEditInitial,
 }: {
   enabled: boolean;
   controller: ProgramRuntimeController;
+  runValues: RunKeyValuesView;
   /** Opens a key's declaration in the Program tab (its initial value). */
   onEditInitial?: (key: string) => void;
 }) {
@@ -871,7 +904,6 @@ export function ProgramKeysPanel({
     state,
     writeRuntimeBlackboard,
     persistentValues,
-    readRunKeyValues,
     runnerAllows,
     runnerRefusal,
     runnerBusyReason,
@@ -1046,13 +1078,7 @@ export function ProgramKeysPanel({
           onEditInitial={onEditInitial}
         />
       )}
-      {showValues && (
-        <ProgramRunKeyValuesSection
-          runId={state.run?.capture.programRunId ?? null}
-          refreshKey={`${programRunProjectionKey(state.run)}:${blackboardWritten ?? ''}`}
-          read={readRunKeyValues}
-        />
-      )}
+      {showValues && <ProgramRunKeyValuesSection {...runValues} />}
     </div>
   );
 }
@@ -1071,6 +1097,7 @@ export function ProgramRuntimePanel({
     answerOperatorQuestion,
     composerRefusalReason,
   } = controller;
+  const bodyLabel = useContext(CollisionBodyLabelContext);
   const [manualOutput, setManualOutput] = useState('null');
   const [manualError, setManualError] = useState<string | null>(null);
   const controls = state.controls?.runtimeControls ?? null;
@@ -1083,9 +1110,9 @@ export function ProgramRuntimePanel({
   const simulationHeld = state.run === null || controls === null
     ? []
     : simulationHeldNodes(controls.audit, state.run.nodeStatuses);
-  const runReasonStructured = state.run === null ? null : runReason(state.run);
+  const runReasonStructured = state.run === null ? null : runReason(state.run, bodyLabel);
   const runReasonShown = runReasonStructured === null ? null : formatStructuredError(runReasonStructured);
-  const runEnd = state.run?.runEnd == null ? null : runEndPresentation(state.run.runEnd);
+  const runEnd = state.run?.runEnd == null ? null : runEndPresentation(state.run.runEnd, bodyLabel);
   // Present only while the run is halting or halted (its `halt` is null otherwise).
   const haltCause = haltCauseText(state.run?.halt ?? null);
   const blockedReasons = executeBlockedReasons(controller.readiness);
@@ -1095,8 +1122,8 @@ export function ProgramRuntimePanel({
   // A held failure carries its cause on the offer; the run's failure is set
   // only once the cycle itself requires recovery.
   const failureHold = recoveryOffer !== null && !ordinaryMotionHeld;
-  const recoveryCause = cycleFailureMessage(cycleFailure)
-    ?? (failureHold ? typedErrorDisplay(recoveryOffer.reason, recoveryOffer.reason.origin).message : null);
+  const recoveryCause = cycleFailureMessage(cycleFailure, bodyLabel)
+    ?? (failureHold ? typedErrorDisplay(recoveryOffer.reason, recoveryOffer.reason.origin, bodyLabel).message : null);
   // Live motion of the whole Program, from the owner's group projection
   // (the Kernel's active-operation count is only set while a Stop settles).
   const allMotion = state.controls?.executionSelections.groups
@@ -1427,15 +1454,22 @@ export function ProgramRuntimePanel({
           )}
           <ol className="runtime-control-audit">
             {controls.audit.map((event) => {
-              const failure = automaticRetryFailureText(event);
+              if (isMotionFailedAuditEvent(event)) {
+                return (
+                  <li key={event.eventRevision}>
+                    <code>{event.eventRevision}</code>{' '}
+                    <span className="inline-message severity-error">
+                      {motionFailureTitle(event)}: {typedErrorText(event.facts.error, bodyLabel)}
+                    </span>
+                  </li>
+                );
+              }
               return (
                 <li key={event.eventRevision}>
-                  {failure !== null && <p className="inline-message severity-error">{failure}</p>}
                   <code>{event.eventRevision}</code>{' '}
                   {ioSourceTransition(event)?.unavailable === true ? (
                     <span className="inline-message severity-warning">{ioSourceAuditText(event)}</span>
-                  ) : automaticRetryText(event)
-                    ?? takeoverFallbackText(event)
+                  ) : takeoverFallbackText(event)
                     ?? ioSourceAuditText(event)
                     ?? simulationRefusalAuditText(event)
                     ?? programOperatorAuditText(event)
@@ -1463,6 +1497,7 @@ type ManualRecoveryOperation = NonNullable<
 function transportRecoveryFacts(
   program: ProgramRuntimeController,
   robot: RobotControlController,
+  bodyLabel?: CollisionBodyLabel,
 ) {
   const { state, cycleState, cycleFailure } = program;
   const manualRecovery = robot.currentStatus?.manualOperations
@@ -1470,11 +1505,11 @@ function transportRecoveryFacts(
   // The backend's cell latch, derived from component states.
   const cellLatch = program.cellLatch?.latched === true ? program.cellLatch : null;
   const recoveryOffer = state.controls?.recoveryOffer;
-  const runReasonStructured = state.run == null ? null : runReason(state.run);
+  const runReasonStructured = state.run == null ? null : runReason(state.run, bodyLabel);
   // The held node's own failure first: parallel branches can hold several
   // nodes, and the run status names only the run's reason.
-  const programRecoveryMessage = cycleFailureMessage(cycleFailure)
-    ?? (recoveryOffer == null ? null : structuredErrorText(typedErrorDisplay(recoveryOffer.reason, recoveryOffer.reason.origin)))
+  const programRecoveryMessage = cycleFailureMessage(cycleFailure, bodyLabel)
+    ?? (recoveryOffer == null ? null : structuredErrorText(typedErrorDisplay(recoveryOffer.reason, recoveryOffer.reason.origin, bodyLabel)))
     ?? (runReasonStructured === null ? null : structuredErrorText(runReasonStructured))
     ?? 'Review the backend recovery requirements before continuing.';
   const programRecovery = state.run?.state === 'intervention_required'
@@ -1575,6 +1610,7 @@ function programResetAction(onReset: { run: () => void; disabled: boolean }): No
  * control connection is reported once by the connection condition, not here.
  */
 export function deriveTransportGuidance({
+  bodyLabel,
   enabled,
   program,
   robot,
@@ -1582,10 +1618,12 @@ export function deriveTransportGuidance({
   motionActive,
   onOpenManualRecovery,
   onReviewProgramRecovery,
+  onHideRejectedPose,
   onReset,
   io = null,
   nowMs = Date.now(),
 }: {
+  bodyLabel?: CollisionBodyLabel;
   enabled: boolean;
   program: ProgramRuntimeController;
   robot: RobotControlController;
@@ -1597,6 +1635,7 @@ export function deriveTransportGuidance({
   motionActive: boolean;
   onOpenManualRecovery?: (operation: ManualRecoveryOperation) => void;
   onReviewProgramRecovery: () => void;
+  onHideRejectedPose?: () => void;
   /** The Program-panel Reset (same path and enabled state); null when unavailable. */
   onReset?: { run: () => void; disabled: boolean };
 }): WorkbenchNotice[] {
@@ -1633,7 +1672,7 @@ export function deriveTransportGuidance({
     });
   }
   if (!enabled) return notices;
-  const facts = transportRecoveryFacts(program, robot);
+  const facts = transportRecoveryFacts(program, robot, bodyLabel);
   if (robot.currentStatus == null && phase !== 'no_robot_loaded') {
     notices.push({
       id: 'recovery.robot-status',
@@ -1652,7 +1691,7 @@ export function deriveTransportGuidance({
       domain: 'recovery',
       title: `Manual ${gripper ? 'gripper' : 'motion'} recovery required`,
       message: `${target?.controllableComponentId} / ${target?.commandTargetId}. ${
-        (operation.terminalError === null ? null : typedErrorText(operation.terminalError))
+        (operation.terminalError === null ? null : typedErrorText(operation.terminalError, bodyLabel))
           ?? operation.state.replaceAll('_', ' ')
       }. Program Run remains blocked. Use Robot control → Reset operation, or Reset in the Program controls.`,
       actions: onOpenManualRecovery === undefined ? undefined : [{
@@ -1701,11 +1740,16 @@ export function deriveTransportGuidance({
         label: 'Review Program recovery',
         title: 'Open the Program recovery details and owner-offered actions.',
         run: onReviewProgramRecovery,
-      }],
+      }, ...(onHideRejectedPose === undefined ? [] : [{
+        id: 'hide-rejected-pose',
+        label: 'Hide rejected pose',
+        title: 'Hide the rejected pose in the 3D viewer. The pause stays active.',
+        run: onHideRejectedPose,
+      }])],
     });
   } else if (facts.resetRequired) {
     // The run's own end reason names why it ended.
-    const runEnd = program.state.run?.runEnd == null ? null : runEndPresentation(program.state.run.runEnd);
+    const runEnd = program.state.run?.runEnd == null ? null : runEndPresentation(program.state.run.runEnd, bodyLabel);
     if (runEnd !== null) {
       notices.push({
         id: 'program.reset-required',
@@ -2049,6 +2093,7 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
   onOpenRobotControls,
   onOpenViewerSettings,
   rosDiscovery,
+  onHideRejectedPose,
   viewerPreviewActive = false,
   resetReloadRequest = 0,
 }: {
@@ -2066,8 +2111,10 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
   rosDiscovery?: RosDiscoveryStatus;
   /** A Draft scene or target preview is visible in the viewer. */
   viewerPreviewActive?: boolean;
+  onHideRejectedPose?: () => void;
   resetReloadRequest?: number;
 }) {
+  const bodyLabel = useContext(CollisionBodyLabelContext);
   const authoringAdmissionTooltip = useAuthoringAdmissionTooltip();
   const [detailsOpen, setDetailsOpen] = useState(false);
   const tcpHoldHistory = useRef(new ActiveTcpHoldHistory());
@@ -2509,11 +2556,6 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
     // Once the panel is shown, put the focus on its Reset operation.
     requestAnimationFrame(() => requestOpenSettings('robot-recovery'));
   };
-  const briefRetry = useBriefAutomaticRetry(
-    program.state.run?.capture.programRunId ?? null,
-    program.state.run === null ? null : program.state.controls?.runtimeControls?.audit ?? null,
-  );
-  usePublishWorkbenchNotices('program-retry', briefRetry === null ? [] : [briefRetry]);
   const briefIoSource = useBriefIoSourceUnavailable(
     program.state.run?.capture.programRunId ?? null,
     program.state.run === null ? null : program.state.controls?.runtimeControls?.audit ?? null,
@@ -2594,6 +2636,7 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
   const io = useSyncExternalStore(robot.controlSource?.subscribeCellState ?? subscribeNothing, pushedIo, pushedIo);
   const waitClockMs = useWaitClock(program);
   usePublishWorkbenchNotices('transport', deriveTransportGuidance({
+    bodyLabel,
     enabled,
     program,
     robot,
@@ -2602,6 +2645,7 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
     observationTransport,
     motionActive,
     onOpenManualRecovery: onOpenRobotControls === undefined ? undefined : openManualRecovery,
+    onHideRejectedPose,
     onReviewProgramRecovery: () => {
       setDetailsOpen(true);
       setFocusRecovery(true);

@@ -1040,6 +1040,8 @@ def max_wire_bytes_tables(schema: Schema) -> list[str]:
     # OD-502 (67): the results a node latches whole for its failure path, so
     # the engine reserves each branch's result latch at run open.
     names += ["SubmitResult", "GripperCommandResult"]
+    # P2 reserves one rejected configuration per retained failure at run open.
+    names += ["RejectedPose", "PickEvidence"]
     # The data-exchange result a node latches whole (its data_exchange_result).
     names += ["DataExchangeResult"]
     # OD-505 (72) C: the other results whose failure carries a LinkError.

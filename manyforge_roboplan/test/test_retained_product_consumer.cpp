@@ -45,6 +45,7 @@
 #include <manyforge_deployment/cell_static_frames.hpp>
 #include <manyforge_deployment/model_source.hpp>
 #include <manyforge_deployment/program_binding_compiler.hpp>
+#include <manyforge_deployment/program_reference_validator.hpp>
 #include <manyforge_deployment/resolved_stop_base_plan_resolver.hpp>
 #include <manyforge_deployment/retained_bundle.hpp>
 #include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
@@ -7943,6 +7944,195 @@ TEST(RetainedProductCrossConsumer,
       std::pair{core::ApplyId(2U), core::ApplyGeneration(1U)};
   EXPECT_EQ(added_projection->RebuildProjection(foreign_apply).result,
             core::ProjectionCommitResultStateDTO::kRejectedRollbackProven);
+}
+
+TEST(RetainedProductCrossConsumer, CustomTcpUsesItsNearestRigidCarrierBody) {
+  ScopedTemporaryRoot root;
+  const auto urdf = root.path() / "tool.urdf";
+  const auto srdf = root.path() / "tool.srdf";
+  std::ofstream(urdf) << R"(<robot name="tool">
+    <link name="base"/>
+    <link name="mount"><collision><geometry><sphere radius="0.01"/></geometry></collision></link>
+    <link name="tool_body"><collision><geometry><sphere radius="0.01"/></geometry></collision></link>
+    <link name="long_pad_tcp"/><link name="sibling"/>
+    <joint name="wrist" type="revolute"><parent link="base"/><child link="mount"/>
+      <axis xyz="0 0 1"/><limit lower="-2" upper="2" effort="1" velocity="1"/></joint>
+    <joint name="body_joint" type="fixed"><parent link="mount"/><child link="tool_body"/>
+      <origin xyz="0 0 0.1"/></joint>
+    <joint name="pad_joint" type="fixed"><parent link="tool_body"/><child link="long_pad_tcp"/>
+      <origin xyz="0 0 0.03"/></joint>
+    <joint name="sibling_joint" type="fixed"><parent link="mount"/><child link="sibling"/></joint>
+  </robot>)";
+  std::ofstream(srdf) << R"(<robot name="tool"><group name="arm"><joint name="wrist"/></group></robot>)";
+  const auto model = ManyForgeCollisionEngine::load_shared_model("tool", urdf, srdf, {}, "arm");
+  using Body = collision::RetainedComponentCollisionBodyProjectionInput;
+  const auto body = [](const char *name) {
+    return Body{core::ControllableComponentId("gripper"), core::ModelInstanceId("gripper.model"),
+                core::ModelRevision("gripper.revision"), core::CollisionBodyRoleId("solid"), 0U, name};
+  };
+  const auto resolve = [&](const char *frame, const std::vector<Body> &bodies) {
+    return ManyForgeCollisionEngine::resolve_retained_carried_object_parent(model, frame, bodies);
+  };
+  const auto mount = body("mount");
+  const auto tool = body("tool_body");
+  const auto parent = resolve("long_pad_tcp", {mount, tool});
+  ASSERT_TRUE(parent.ok()) << core::ErrorJson(parent.error());
+  EXPECT_EQ(parent.value().compiled_parent_frame_name, "tool_body");
+  EXPECT_NEAR(parent.value().parent_frame_from_carrier.position_m.z_m, 0.03, 1e-12);
+  const auto exact = resolve("mount", {tool, mount});
+  ASSERT_TRUE(exact.ok());
+  EXPECT_EQ(exact.value().compiled_parent_frame_name, "mount");
+  EXPECT_TRUE(resolve("sibling", {tool}).ok());
+  const auto ambiguous = resolve("mount", {tool, body("sibling")});
+  ASSERT_FALSE(ambiguous.ok());
+  EXPECT_TRUE(core::HasReason(ambiguous.error(), core::ErrorReason::carried_object_physical_parent_ambiguous));
+  const auto missing = resolve("long_pad_tcp", {body("base")});
+  ASSERT_FALSE(missing.ok());
+  EXPECT_TRUE(core::HasReason(missing.error(), core::ErrorReason::carried_object_physical_parent_missing));
+}
+
+TEST(RetainedProductCrossConsumer, CustomGripperTcpCommandFitsTheDirectOwner) {
+  using deployment::CanonicalValue;
+  ScopedTemporaryRoot temporary;
+  const auto package_root = temporary.path() / "retained-package";
+  ASSERT_TRUE(std::filesystem::create_directory(package_root));
+  // Attach requires model.kinematics.fk in addition to the gripper
+  // command and feedback provided by the minimal gripper-only fixture.
+  const auto materialized = deployment::test::MaterializeMaintainedInterruptDeployment(
+      package_root, deployment::parse_strict_json_model_yaml(R"({"interrupt_rules":[]})").root(),
+      "examples/mock_lite6_pick_and_place.scenario", [](CanonicalValue::Object &fields) {
+        namespace fixture = deployment::test::maintained_activation_fixture_detail;
+        for (auto &[key, value] : fields) {
+          if (key != "components") continue;
+          auto components = value.as_array();
+          for (auto &component : components) {
+            if (fixture::Member(component, "component_id").as_string() != "lite_gripper") continue;
+            component = fixture::With(std::move(component), "custom_tcps",
+                deployment::parse_strict_json_model_yaml(R"([{
+                  "tcp_id":"long_pad_tcp","parent_frame":"link_tcp","contact_bodies":["gripper_fingers"],
+                  "pose":{"position_m":[0,0,0.03],"orientation":{"rpy_deg":[0,0,0]}}
+                }])").root());
+            component = fixture::With(std::move(component), "default_tcp",
+                deployment::parse_strict_json_model_yaml(
+                    R"({"command_target_id":"gripper","frame_role_id":"long_pad_tcp"})").root());
+          }
+          value = CanonicalValue(std::move(components));
+        }
+      });
+  ASSERT_TRUE(materialized.model_map);
+  const auto &bundle = *materialized.bundle;
+  const auto &model_map = *materialized.model_map;
+  deployment::FilesystemCatalogArtifactStore catalog_store(package_root);
+  deployment::FilesystemProgramRepository programs(package_root);
+  deployment::FilesystemProgramBindingRepository bindings(package_root);
+
+  const core::ProgramTargetReferenceDTO target_id{
+      core::ControllableComponentId(std::string(deployment::test::kLiteGripperComponentId)),
+      core::CommandTargetId(std::string(deployment::test::kLite6GripperTargetId))};
+  // The attach node binds the custom frame and contact role to the
+  // command target. A Scene reference alone only binds the component.
+  const auto box = deployment::parse_strict_json_model_yaml(R"({
+    "pose":{"frame_ref":{"kind":"cell_frame"},
+            "orientation":{"rpy_deg":[0,0,0]},"position_m":[0,0,0]},
+    "scene_resource_id":"part","shape":{"box_dimensions_m":[0.02,0.02,0.02],"type":"box"}
+  })").root();
+  const auto sequence = deployment::parse_strict_json_model_yaml(R"({
+    "node_id":"sequence","instance_id":"grip","parameters":{},"children":[
+      {"node_id":"gripper.command_position","instance_id":"close","children":[],
+       "parameters":{"target":{"component_id":"lite_gripper","command_target_id":"gripper"},
+                     "position":{"kind":"linear_m","value_m":0.0},"command_duration_s":0.8,
+                     "max_effort":{"kind":"linear_newton","value_n":10.0}}},
+      {"node_id":"scene.attach_carried_object","instance_id":"attach","children":[],
+       "parameters":{"target":{"component_id":"lite_gripper","command_target_id":"gripper"},
+                     "scene_resource_id":"part",
+                     "carrier_frame_ref":{"component_id":"lite_gripper","frame_id":"long_pad_tcp"},
+                     "touch_bodies":[{"component_id":"lite_gripper","collision_body_id":"gripper_fingers"}]}}
+    ]
+  })").root();
+  auto root = deployment::normalize_program_authoring(CanonicalValue(CanonicalValue::Object{
+      {"api_version", CanonicalValue("manyforge.program.v5")},
+      {"program_revision", CanonicalValue(std::string(kZeroDigest))},
+      {"program_profile", CanonicalValue("manyforge-cell-v1")},
+      {"catalog",
+       CanonicalValue(CanonicalValue::Object{
+           {"api_version", CanonicalValue("manyforge.node_catalog.v4")},
+           {"content_version",
+            CanonicalValue(bundle.value().catalogs.node_environment.content_version)}})},
+      {"scene", CanonicalValue(CanonicalValue::Array{box})},
+      {"tree", sequence},
+  }));
+  const auto revision = deployment::detail::compute_content_identity(
+      root, {"program-revision", "manyforge.program.v5", "program_revision"});
+  auto members = root.as_object();
+  for (auto& [name, value] : members)
+    if (name == "program_revision") value = CanonicalValue(revision);
+  const CanonicalValue authored(std::move(members));
+  const auto diagnostics = deployment::validate_program_references(
+      authored, false, bundle, model_map, catalog_store);
+  for (const auto &row : diagnostics)
+    ADD_FAILURE() << row.code << " at " << row.location.path;
+  ASSERT_TRUE(diagnostics.empty());
+  const auto canonical_program = deployment::canonical_json(authored);
+  const auto program = deployment::verify_program_binding_contract(
+      canonical_program, bundle, model_map, catalog_store);
+  ASSERT_TRUE(programs.put_if_absent(program, bundle));
+  auto binding = deployment::compile_program_binding(*program, bundle, model_map, catalog_store);
+  ASSERT_TRUE(bindings.put_if_absent(binding, bundle, model_map, catalog_store));
+
+  ASSERT_EQ(binding->value().target_bindings.size(), 1U);
+  const auto &gripper = binding->value().target_bindings.front();
+  ASSERT_EQ(gripper.target, target_id);
+  ASSERT_TRUE(std::any_of(gripper.frame_references.begin(), gripper.frame_references.end(),
+                          [](const auto &row) { return row.frame_id.value() == "long_pad_tcp"; }));
+  ASSERT_TRUE(std::any_of(gripper.collision_body_references.begin(), gripper.collision_body_references.end(),
+                          [](const auto &row) { return row.collision_body_id.value() == "gripper_fingers"; }));
+
+  const auto direct = deployment::compile_direct_control_gripper_program_binding(
+      target_id.component_id, target_id.command_target_id, bundle, model_map, catalog_store);
+  ASSERT_NE(direct, nullptr);
+  const core::CapabilityId capability("tool.gripper.command");
+  const auto target = deployment::resolve_runtime_program_target(
+      *direct, target_id, capability, bundle,
+      model_map);
+  ASSERT_TRUE(target.control_binding());
+  ASSERT_TRUE(target.control_domain());
+  ASSERT_TRUE(target.desired_route());
+  const auto& control = *target.control_binding();
+  std::set<core::RuntimeUnitId> runtime_units(target.component().runtime_unit_ids.begin(),
+                                              target.component().runtime_unit_ids.end());
+  runtime_units.insert(target.control_domain()->runtime_unit_ids.begin(),
+                       target.control_domain()->runtime_unit_ids.end());
+  runtime_units.insert(control.provider_runtime_unit_id);
+  std::vector<core::RuntimeUnitEpochBindingDTO> epochs;
+  for (const auto& id : runtime_units)
+    epochs.push_back({id, core::RuntimeEpoch("epoch." + id.value())});
+  auto physical =
+      core::verify_runtime_participant_binding(deployment::build_runtime_participant_binding_dto(
+          target, {*target.desired_route(),
+                   core::ActiveControlConfigurationId("active.native"),
+                   core::ActiveControlConfigurationGeneration(1U),
+                   std::move(epochs),
+                   {{control.provider_instance_id, control.provider_runtime_unit_id,
+                     core::RuntimeEpoch("epoch." + control.provider_runtime_unit_id.value())}}}));
+  ASSERT_TRUE(physical.ok()) << core::ErrorJson(physical.error());
+
+  ProductBackedRuntimeParticipantResolver resolver(
+      package_root, materialized.bundle, model_map, {physical.value()}, {});
+  const auto &selected = binding->value();
+  const auto scene = make_projection_runtime_shadow_snapshot(bundle.value().cell_graph.cell_id);
+  const core::OperationIntentDTO operation{
+      core::PublicRequestContextDTO{core::TestRequestKey("request.close"), "retained_product_consumer"},
+      selected.program_revision, selected.program_binding_id, core::ProgramRunNumber(1U),
+      selected.graph_revision, selected.retained_bundle_id, scene.shared()->revision,
+      {core::OperationParticipantIntentDTO{
+          target_id, capability, std::nullopt,
+          core::CapabilityCommandIntentDTO{
+              core::CommandSchemaId(std::string(core::kGripperPositionCommandSchemaId)),
+              core::CommandSchemaRevision(std::string(core::kGripperPositionCommandSchemaRevision)),
+              core::GripperPositionCommandValueDTO{core::LinearPositionDTO{0.0}, core::LinearEffortDTO{10.0}},
+              2.0, {{core::CommandOptionId("command_duration_s"), 0.8}}}}}};
+  const auto resolved = resolver.Resolve(operation, 0U);
+  ASSERT_TRUE(resolved.ok()) << core::ErrorJson(resolved.error());
 }
 
 TEST(RetainedProductCrossConsumer, ObservationSelectionMemoKeepsLiveChecksAndExactAlternatingKeys) {

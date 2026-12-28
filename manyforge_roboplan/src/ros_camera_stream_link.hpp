@@ -18,11 +18,11 @@ namespace manyforge::roboplan_backend {
 
 /// ICameraStreamLink over the camera's two camera_info topics, on the host's
 /// adapter node (which the host spins): each arrival is stamped on `clock`
-/// into an atomic (no lock and no work in the callback beyond the store).
+/// into an atomic, waking the host only when a stream becomes fresh.
 /// camera_info is small, so the host copies no images.
 class RosCameraStreamLink final : public ICameraStreamLink, public AdapterTransportConsumer {
  public:
-  RosCameraStreamLink(rclcpp::Node::SharedPtr node, CameraTopics topics,
+  RosCameraStreamLink(rclcpp::Node::SharedPtr node, const CameraSettings &settings,
                       std::shared_ptr<core::IClock> clock,
                       std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner = {});
 
@@ -35,10 +35,10 @@ class RosCameraStreamLink final : public ICameraStreamLink, public AdapterTransp
   void Commit(const std::shared_ptr<void> &staged) noexcept override;
 
  private:
-  /// The last arrivals, kept across a rebind; INT64_MIN = none yet.
+  /// The last arrivals, kept across a rebind.
   struct Arrivals final {
-    std::atomic<std::int64_t> color{INT64_MIN};
-    std::atomic<std::int64_t> depth{INT64_MIN};
+    CameraInfoArrival color;
+    CameraInfoArrival depth;
   };
   struct State;
   struct Rebind;
@@ -47,6 +47,7 @@ class RosCameraStreamLink final : public ICameraStreamLink, public AdapterTransp
       std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner,
       std::shared_ptr<std::atomic<bool>> active);
   const CameraTopics topics_;
+  const std::int64_t budget_ns_;
   const std::shared_ptr<core::IClock> clock_;
   const std::shared_ptr<Arrivals> arrivals_;
   mutable std::mutex state_mutex_;  // guards state_ only

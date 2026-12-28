@@ -91,6 +91,40 @@ TEST(OccupancyMonitor, IntegratesAndPublishesTheFirstImageAtOnce) {
   EXPECT_EQ(status.cameras[0].last_integrated_stamp_ns, rig.clocks->stamp_ns);
 }
 
+TEST(OccupancyMonitor, SceneMaskSettingControlsClearingOfPreviouslyMappedParts) {
+  for (const bool enabled : {false, true}) {
+    auto settings = test::Settings();
+    settings.mask_scene_objects = enabled;
+    settings.clear_robot_volume = false;
+    Rig rig(settings);
+    rig.Offer();
+    ASSERT_NE(rig.monitor->Read().snapshot->collision, nullptr);
+    auto mask = test::Mask(2);
+    mask->required_ids.push_back("scene/part");
+    mask->bodies.push_back({"scene/part", roboplan_backend::OccupancyMaskRole::kSceneObject,
+                            "world", {{0, 0, 1}, {}}, roboplan_backend::OccupancyMaskBox{{1, 1, 0.2}}});
+    ASSERT_EQ(rig.monitor->SetMask(0, test::Checked(mask)), roboplan_backend::OccupancyMaskRefusal::kNone);
+    const auto before = rig.monitor->Read().snapshot;
+    rig.monitor->Step();  // No new frame or clock tick.
+    const auto after = rig.monitor->Read().snapshot;
+    EXPECT_EQ(after->revision, before->revision + (enabled ? 1U : 0U));
+    EXPECT_EQ(after->stamp_ns, before->stamp_ns);
+    EXPECT_EQ(after->collision == nullptr, enabled);
+    EXPECT_EQ(rig.Camera().integrated, 1U);
+    EXPECT_NE(before->collision, nullptr);
+    rig.clocks->Advance(500 * kMillisecond);
+    // The new camera hits are elsewhere. No endpoint clears the old layer.
+    rig.Offer(0, 500);
+    ASSERT_EQ(rig.Camera().integrated, 2U);
+    const auto snapshot = rig.monitor->Read().snapshot;
+    bool old_layer = false;
+    for (auto it = snapshot->tree->begin_leafs(); it != snapshot->tree->end_leafs(); ++it)
+      if (it.getZ() > 0.9 && snapshot->tree->isNodeOccupied(*it)) old_layer = true;
+    EXPECT_EQ(old_layer, !enabled);
+    EXPECT_NE(snapshot->collision, nullptr);
+  }
+}
+
 TEST(OccupancyMonitor, WaitsForTheAbsolutePublicationDueTimeAndIdlesAfter) {
   Rig rig;
   rig.Offer();  // published at once

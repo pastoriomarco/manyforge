@@ -101,7 +101,7 @@ class Applied {
          {"source_document_digest", Text("sha256:document")}});
     const CanonicalValue program = Obj(
         {{"api_version", Text("manyforge.program.v5")},
-         {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.2.0")}})},
+         {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.3.0")}})},
          {"program_profile", Text("manyforge-cell-v1")},
          {"program_revision", Text(revision)},
          {"blackboard", Obj({{"namespaces", Arr({})},

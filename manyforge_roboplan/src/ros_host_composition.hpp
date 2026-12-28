@@ -23,6 +23,7 @@
 #include <manyforge_core/ports/iio_signal_service.hpp>
 #include <manyforge_core/types/io_activation_rule.hpp>
 #include <manyforge_collision/manyforge_collision_engine.hpp>
+#include <manyforge_deployment/cell_kinematic_index.hpp>
 #include <manyforge_deployment/component_spec.hpp>
 #include <manyforge_deployment/program_contract.hpp>
 #include <manyforge_deployment/prepared_activation_input.hpp>
@@ -79,6 +80,7 @@ struct CompositionIoResourcePreparation final {
 struct CellFrameStateSource final {
   RetainedSceneFrameStateSourceInput frame_source;
   std::shared_ptr<const core::ObservedRobotStatePublication> numeric_publication;
+  bool gripper{};
 };
 
 // Common actual cell product data. Physical components borrow this SAME base;
@@ -573,6 +575,7 @@ struct ExecutionCompositionAccess final {
 /// never makes another component's state "absent".
 [[nodiscard]] std::shared_ptr<const core::CellModelStateSources> CellModelStateSourcesOf(
     std::span<const CellFrameStateSource> sources,
+    const deployment::CellKinematicIndex &index,
     const std::function<std::shared_ptr<const core::ComponentStreamStaleFlag>(
         const core::ControllableComponentId &)> &stream_stale);
 

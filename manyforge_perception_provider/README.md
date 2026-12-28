@@ -112,6 +112,9 @@ One `component_container_mt` in `<ns>`:
   (`invalid_native_detection`), every later goal is rejected, the provider
   keeps running until Prepare or Recover restarts it. While startup waits for
   camera info and depth metadata, it publishes `AWAITING_CAMERA`.
+  ManyForge can then finish Prepare and Enable on Sim or Real. It warns
+  until the provider is ready and holds Observe for operator resume if
+  requested during that wait. Later startup errors still fault the component.
   Per goal: the next synchronised RGB-D capture (`next`, after `settle_frames`)
   is reported once as `KIND_CAPTURE` before it goes into the detector. This
   lets the host look up the camera transform at the source stamp while posing

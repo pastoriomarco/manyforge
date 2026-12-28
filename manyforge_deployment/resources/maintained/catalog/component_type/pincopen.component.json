@@ -47,6 +47,12 @@
           "asset_collision_body_role_id": "gripper_fingers",
           "collision_body_role_id": "gripper_fingers",
           "model_role_id": "tool_model"
+        },
+        {
+          "asset_collision_body_role_id": "gripper_pads",
+          "collision_body_role_id": "gripper_pads",
+          "model_role_id": "tool_model",
+          "optional": true
         }
       ],
       "command_target_id": "gripper",
@@ -55,7 +61,7 @@
         {
           "asset_frame_role_id": "tcp",
           "contact_body_role_ids": [
-            "gripper_fingers"
+            "gripper_pads"
           ],
           "frame_role_id": "tcp",
           "model_role_id": "tool_model",
@@ -86,7 +92,7 @@
     "model_role_id": "tool_model"
   },
   "component_type_id": "pincopen.component",
-  "component_type_revision": "sha256:ef6af19359b8861020e7eb28bf662893918eafac4ed2629c5c38ae9030ca861f",
+  "component_type_revision": "sha256:a2e3d3daf5edad3d9ba3ce6276c8a82f605c385f446f0155733361c7b02fd489",
   "model_mounts": [],
   "model_roles": [
     {

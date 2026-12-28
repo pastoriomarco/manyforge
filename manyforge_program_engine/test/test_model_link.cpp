@@ -37,7 +37,7 @@ class Applied {
     const CanonicalValue program(Object{
         {"api_version", CanonicalValue("manyforge.program.v5")},
         {"catalog", CanonicalValue(Object{{"api_version", CanonicalValue("manyforge.node_catalog.v4")},
-                                          {"content_version", CanonicalValue("5.2.0")}})},
+                                          {"content_version", CanonicalValue("5.3.0")}})},
         {"program_profile", CanonicalValue("manyforge-cell-v1")},
         {"program_revision", CanonicalValue(revision)},
         {"tree", node("root", "sequence", {node("leaf", node_id, {})})}});

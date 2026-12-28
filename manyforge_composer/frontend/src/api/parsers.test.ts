@@ -247,7 +247,7 @@ function programFixture(): Record<string, unknown> {
     program_profile: 'manyforge-cell-v1',
     catalog: {
       api_version: 'manyforge.node_catalog.v4',
-      content_version: '5.2.0',
+      content_version: '5.3.0',
     },
     parameters: [{
       parameter_id: 'duration',
@@ -388,7 +388,7 @@ function programBindingFixture(
     graph_revision: `sha256:${'c'.repeat(64)}`,
     node_environment: {
       catalog_id: 'fixture_catalog',
-      content_version: '5.2.0',
+      content_version: '5.3.0',
       catalog_digest: digest,
       environment_digest: `sha256:${'a'.repeat(64)}`,
     },
@@ -531,7 +531,7 @@ function structuralManifestFixture(): Record<string, unknown> {
 
 function sourceModelFixture(): Record<string, unknown> {
   return {
-    schema_version: 'manyforge.source_model_projection.v4',
+    schema_version: 'manyforge.source_model_projection.v5',
     cell_id: 'cell-a',
     retained_bundle_id: 'bundle-1',
     graph_revision: 'graph-1',
@@ -1906,45 +1906,52 @@ describe('Program product projections', () => {
     expect(() => parseProgramRuntimeControlProjection(input)).toThrow();
   });
 
-  it('parses an automatic retry audit event into typed facts, with or without its Kernel failure', () => {
+  const motionFailed = {
+    event_revision: 1, kind: 'program_motion_failed', node_instance_id: 'pick_part.plan',
+    node_attempt_id: 8, scene_resource_id: 'bin_perception.part.1.8',
+    error: { code: 'ik_failed', producer: 'planner', reason: 'native_ik_no_solution',
+      details: { link: 'jaw' }, cause: { code: 'joint_limit', producer: 'kernel' } },
+    retry_number: 1, retry_limit: 3,
+  };
+
+  it('parses rejected motion and grasp poses, rejecting malformed joint tables', () => {
     const input = runtimeControlsProjection();
     const controls = input.runtime_controls as Record<string, unknown>;
-    controls.runtime_control_revision = 4;
-    const retry = {
-      event_revision: 1, kind: 'program_node_automatic_retry', node_instance_id: 'move',
-      attempt: 2, max_attempts: 4, cause: 'collision_stop_nominal', delay_s: 1,
+    controls.runtime_control_revision = 2;
+    const parse = (pose: unknown) => {
+      controls.audit = [{ ...motionFailed, rejected_pose: pose }];
+      return parseProgramRuntimeControlProjection(input).runtimeControls.audit[0].facts;
     };
+    const joints = { joint_names: ['arm_j1', 'arm_j2'], positions_rad: [0.2, -0.5] };
+    const pose = { component_id: 'arm', joints };
+    expect(parse(pose)).toMatchObject({ rejectedPose: { componentId: 'arm',
+      joints: { jointNames: joints.joint_names, positionsRad: joints.positions_rad } } });
+    expect(parse({ ...pose, stage: 'approach', candidate_index: 0 }))
+      .toMatchObject({ rejectedPose: { stage: 'approach', candidateIndex: 0 } });
+    expect(() => parse(null)).toThrow(/rejected_pose/);
+    expect(() => parse({ ...pose, candidate_index: -1 })).toThrow(/candidate_index/);
+    expect(() => parse({ ...pose, joints: { ...joints, positions_rad: [0.2] } })).toThrow(/joints/);
+    expect(() => parse({ ...pose, joints: { ...joints, joint_names: ['j1', 'j1'] } })).toThrow(/joints/);
+  });
+
+  it('parses the complete failed attempt, with or without a resource and retry', () => {
+    const input = runtimeControlsProjection();
+    const controls = input.runtime_controls as Record<string, unknown>;
+    controls.runtime_control_revision = 3;
     controls.audit = [
-      { ...retry, code: 'kernel_timeout', message: 'planner timed out' },
-      { ...retry, event_revision: 2, code: null, message: null },
-      { ...retry, event_revision: 3 },
+      motionFailed,
+      { ...motionFailed, event_revision: 2, node_attempt_id: 9, scene_resource_id: null,
+        retry_number: null, retry_limit: null },
     ];
-    const audit = parseProgramRuntimeControlProjection(input).runtimeControls.audit;
-    expect(audit).toEqual([
-      {
-        eventRevision: 1,
-        kind: 'program_node_automatic_retry',
-        facts: {
-          nodeInstanceId: 'move', attempt: 2, maxAttempts: 4, cause: 'collision_stop_nominal', delayS: 1,
-          failure: { code: 'kernel_timeout', message: 'planner timed out', details: null, origin: null },
-        },
-      },
-      {
-        eventRevision: 2,
-        kind: 'program_node_automatic_retry',
-        facts: {
-          nodeInstanceId: 'move', attempt: 2, maxAttempts: 4, cause: 'collision_stop_nominal', delayS: 1,
-          failure: null,
-        },
-      },
-      {
-        eventRevision: 3,
-        kind: 'program_node_automatic_retry',
-        facts: {
-          nodeInstanceId: 'move', attempt: 2, maxAttempts: 4, cause: 'collision_stop_nominal', delayS: 1,
-          failure: null,
-        },
-      },
+    expect(parseProgramRuntimeControlProjection(input).runtimeControls.audit).toEqual([
+      { eventRevision: 1, kind: 'program_motion_failed', facts: {
+        nodeInstanceId: 'pick_part.plan', nodeAttemptId: 8, sceneResourceId: 'bin_perception.part.1.8',
+        error: motionFailed.error, retryNumber: 1, retryLimit: 3,
+      } },
+      { eventRevision: 2, kind: 'program_motion_failed', facts: {
+        nodeInstanceId: 'pick_part.plan', nodeAttemptId: 9, sceneResourceId: null,
+        error: motionFailed.error, retryNumber: null, retryLimit: null,
+      } },
     ]);
   });
 
@@ -1966,30 +1973,17 @@ describe('Program product projections', () => {
     ]);
   });
 
-  it('refuses a malformed automatic retry audit event', () => {
-    const valid = {
-      event_revision: 1, kind: 'program_node_automatic_retry', node_instance_id: 'move',
-      attempt: 2, max_attempts: 4, cause: 'collision_stop_nominal', delay_s: 1,
-    };
-    const refuses = (patch: Record<string, unknown>) => {
-      const input = runtimeControlsProjection();
-      const controls = input.runtime_controls as Record<string, unknown>;
-      controls.runtime_control_revision = 2;
-      controls.audit = [{ ...valid, ...patch }];
-      return () => parseProgramRuntimeControlProjection(input);
-    };
-    expect(refuses({ node_instance_id: '' })).toThrow(/node_instance_id/);
-    expect(refuses({ node_instance_id: undefined })).toThrow(/node_instance_id/);
-    expect(refuses({ attempt: 1 })).toThrow(/attempt from 2/);
-    expect(refuses({ attempt: 5 })).toThrow(/attempt from 2/);
-    expect(refuses({ max_attempts: 'four' })).toThrow(/max_attempts/);
-    expect(refuses({ cause: '' })).toThrow(/cause/);
-    expect(refuses({ delay_s: '1' })).toThrow(/delay_s/);
-    expect(refuses({ delay_s: -1 })).toThrow(/delay_s/);
-    expect(refuses({ code: 'kernel_timeout' })).toThrow(/both code and message, or neither/);
-    expect(refuses({ message: 'planner timed out' })).toThrow(/both code and message, or neither/);
-    expect(refuses({ code: 5, message: 'planner timed out' })).toThrow(/code/);
-    expect(refuses({ code: '', message: '' })).toThrow(/code/);
+  it.each([
+    { node_instance_id: '' }, { node_attempt_id: 0 }, { node_attempt_id: 2.5 },
+    { scene_resource_id: '' }, { scene_resource_id: undefined },
+    { error: null }, { error: { code: 'ik_failed' } }, { retry_number: null }, { retry_limit: null },
+    { retry_number: 0 }, { retry_number: 4 }, { retry_number: 1.5 }, { retry_limit: '3' },
+  ])('refuses malformed motion failures %j', (patch) => {
+    const input = runtimeControlsProjection();
+    const controls = input.runtime_controls as Record<string, unknown>;
+    controls.runtime_control_revision = 2;
+    controls.audit = [{ ...motionFailed, ...patch }];
+    expect(() => parseProgramRuntimeControlProjection(input)).toThrow();
   });
 
   it('parses a takeover fallback audit event into typed facts, with or without its cause', () => {
@@ -3870,7 +3864,7 @@ describe('headless projection parsers', () => {
 
     const v2 = sourceModelFixture();
     v2.schema_version = 'manyforge.source_model_projection.v3';
-    expect(() => parseSourceModelProjection(v2)).toThrow('manyforge.source_model_projection.v4');
+    expect(() => parseSourceModelProjection(v2)).toThrow('manyforge.source_model_projection.v5');
 
     const withoutComponents = sourceModelFixture();
     delete withoutComponents.components;
@@ -4521,6 +4515,19 @@ describe('headless projection parsers', () => {
     expect(page.events[0]?.sequence).toBe(7);
     // Each row names the start it belongs to.
     expect(page.events[0]?.applicationStartId).toBe('3f9a0000000000a1');
+    const attempt = structuredClone(wire);
+    const event = attempt.events[0]!.event;
+    Object.assign(event, { event_type: 'program_node_attempt_finished', program_run_id: '3' });
+    const older = parseHistorianPage(attempt).events[0]!.event;
+    expect(older).not.toHaveProperty('subject');
+    expect(older).not.toHaveProperty('outcome');
+    const failed = { subject: 'planning.plan_pick_sequence', outcome: 'failed' };
+    Object.assign(event, failed);
+    expect(parseHistorianPage(attempt).events[0]!.event).toMatchObject(failed);
+    for (const invalid of [{ subject: null }, { subject: '' }, { outcome: null }, { outcome: 'refused' }]) {
+      Object.assign(event, failed, invalid);
+      expect(() => parseHistorianPage(attempt)).toThrow(/subject|outcome/);
+    }
     for (const start of [undefined, 'start.1', '0000000000000000']) {
       const row = structuredClone(wire);
       (row.events[0] as Record<string, unknown>).application_start_id = start;

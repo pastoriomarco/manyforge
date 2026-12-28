@@ -37,6 +37,34 @@ describe('activeProgramWaits (OD-354)', () => {
     ]);
   });
 
+  it('shows the perception component and elapsed time only while observing parts', () => {
+    const observe = leaf('observe_parts', 'perception.observe_parts', {
+      target: { component_id: 'bin_perception', command_target_id: 'perception' },
+      outcome_key: 'bin_pick.observation',
+    });
+    const [wait] = activeProgramWaits(observe, { observe_parts: 'running' });
+    expect(programWaitLine(wait, null, {
+      runningSinceUtcNs: { observe_parts: '1795514400000000000' },
+      nowMs: 1_795_514_408_900,
+    })).toBe('observing parts with bin_perception · 8 s — observe_parts');
+    expect(activeProgramWaits(observe, { observe_parts: 'success' })).toEqual([]);
+    expect(activeProgramWaits(observe, { observe_parts: 'failure' })).toEqual([]);
+  });
+
+  it.each(['pick', 'place'])('shows elapsed time during %s planning only', (action) => {
+    const plan = leaf('part.plan', `planning.plan_${action}_sequence`, {
+      target: { component_id: 'lite6_robot', command_target_id: 'arm' },
+    });
+    const [wait] = activeProgramWaits(plan, { 'part.plan': 'running' });
+    expect(programWaitLine(wait, null, {
+      runningSinceUtcNs: { 'part.plan': '1795514400000000000' },
+      nowMs: 1_795_514_408_900,
+    })).toBe(`planning ${action} with lite6_robot · 8 s — part.plan`);
+    for (const status of ['held', 'success', 'failure']) {
+      expect(activeProgramWaits(plan, { 'part.plan': status })).toEqual([]);
+    }
+  });
+
   it('ignores held and finished waits', () => {
     expect(activeProgramWaits(tree, { robot_1_wait_cycle_on: 'held', loader_wait_cycle_on: 'success' })).toEqual([]);
   });

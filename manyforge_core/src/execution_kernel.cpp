@@ -4325,7 +4325,7 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
       planning_finished_ns, planned.ok() && planned.value().result.trajectory
           ? planned.value().result.trajectory->waypoints.size() : 0U);
   if (planning_timeout_ns && planning_elapsed_ns >= *planning_timeout_ns) {
-    link::ErrorDetailsCartesianPathT timeout_details;
+    link::ErrorDetailsPlanningJobT timeout_details;
     timeout_details.planning_elapsed_ns = std::max<std::int64_t>(0, planning_elapsed_ns);
     timeout_details.planning_budget_ns = *planning_timeout_ns;
     auto error = MakeError(kErrorPlanningTimeout, ErrorReason::motion_preview_planning_timeout,
@@ -4349,7 +4349,8 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
     if (pose != nullptr && pose->linear) pose = nullptr;
     if (path_preview != nullptr && replacement == nullptr && remaining > 0 && pose != nullptr &&
         original_error.code == kErrorIkFailed &&
-        HasReason(original_error, ErrorReason::native_ik_no_solution)) {
+        (HasReason(original_error, ErrorReason::native_ik_no_solution) ||
+         HasReason(original_error, ErrorReason::native_ik_collision))) {
       const auto& source = failed_planning->request;
       IkRequestDTO ik{source.controllable_component_id, source.command_target_id,
                       source.model_bindings, source.resources, pose->goal,
@@ -9959,12 +9960,13 @@ std::shared_ptr<const CellModelStateSources> ExecutionKernel::cell_model_state_s
 }
 
 Result<TrajectoryDTO> ExecutionKernel::expand_for_collision_in_cell(
-    const TrajectoryDTO& trajectory, const RobotStateDTO& start_state) {
+    const TrajectoryDTO& trajectory, const RobotStateDTO& start_state,
+    std::shared_ptr<const CellModelStateSources>* checked_sources) {
   auto expanded = collision_projector_.expand_for_collision(trajectory, start_state);
   if (!expanded.ok()) {
     return expanded;
   }
-  const auto sources = cell_model_state_sources();
+  auto sources = cell_model_state_sources();
   if (!sources || sources->empty()) {
     return expanded;
   }
@@ -9974,6 +9976,7 @@ Result<TrajectoryDTO> ExecutionKernel::expand_for_collision_in_cell(
     return Result<TrajectoryDTO>::Err(
         peer_state_unavailable_error<ValidationCollisionDetails>(unavailable, kErrorValidationCollision));
   }
+  if (checked_sources) *checked_sources = std::move(sources);
   return expanded;
 }
 
@@ -10173,8 +10176,9 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
     spring_samples = std::move(dense.value());
     checked_trajectory = &spring_samples;
   }
+  std::shared_ptr<const CellModelStateSources> checked_sources;
   auto collision_trajectory_result =
-      expand_for_collision_in_cell(*checked_trajectory, current_state);
+      expand_for_collision_in_cell(*checked_trajectory, current_state, &checked_sources);
   if (!collision_trajectory_result.ok()) {
     return Result<CollisionValidationSuccess>::Err(std::move(collision_trajectory_result.error()));
   }
@@ -10382,6 +10386,26 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
                            std::move(details));
     if (bundle.cause) SetCause(error, *bundle.cause);
     return Result<CollisionValidationSuccess>::Err(std::move(error));
+  }
+  // The checked sample may include peers, or belong to a densified or
+  // trimmed path. Keep the original sample, plus its commanded group order.
+  if (!diagnostic_preview && bundle.decision.action == CollisionDecisionAction::kReject &&
+      details.collision_result && details.first_failing_waypoint &&
+      details.collision_result->waypoint_index == details.first_failing_waypoint &&
+      details.first_failure_joint_names.size() == details.first_failure_positions_rad.size()) {
+    std::unordered_map<std::string_view, std::size_t> indices;
+    for (std::size_t i = 0; i < details.first_failure_joint_names.size(); ++i)
+      indices.emplace(details.first_failure_joint_names[i], i);
+    const auto& group = request.binding.model_group_binding.compiled_joint_names;
+    if (indices.size() == details.first_failure_joint_names.size() && !group.empty() &&
+        std::all_of(group.begin(), group.end(), [&](const auto& name) { return indices.contains(name); })) {
+      details.component_id = request.binding.controllable_component_id.value();
+      for (const auto& name : group)
+        details.collision_result->rejected_joint_indices.push_back(indices.at(name));
+      if (checked_sources)
+        details.collision_result->rejected_gripper_joint_indices = rejected_gripper_indices(
+            *checked_sources, request.binding.controllable_component_id, details.first_failure_joint_names);
+    }
   }
   auto error = MakeError(rejection_error_code, std::move(details));
   if (bundle.cause) SetCause(error, *bundle.cause);

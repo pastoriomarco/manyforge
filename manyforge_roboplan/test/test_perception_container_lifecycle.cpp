@@ -648,7 +648,10 @@ class FakeLink final : public IPerceptionActionLink {
     ++reads;
     return !awaiting && !invalid && publisher != retired;
   }
-  bool AwaitingCamera() const override { return awaiting && publisher != retired; }
+  bool AwaitingCamera() const override {
+    ++reads;
+    return awaiting && publisher != retired;
+  }
   bool ServerReady() const override {
     ++reads;
     return server_ready;
@@ -660,6 +663,13 @@ class FakeLink final : public IPerceptionActionLink {
     const std::lock_guard lock(mutex);
     watch = std::move(on_report);
     ++watches;
+  }
+  void AwaitCamera(const int from) {
+    invalid = false;
+    accepting = false;
+    awaiting = true;
+    publisher = from;
+    Wake();
   }
   void Echo(const bool value, const int from) {
     publisher = from;
@@ -676,12 +686,13 @@ class FakeLink final : public IPerceptionActionLink {
     }
     publisher = from;
     accepting = false;
+    awaiting = false;
     invalid = true;
     Wake();
   }
-  /// The provider's server is discovered (a graph change).
-  void Discover() {
-    server_ready = true;
+  /// The graph observer reports the server match or loss.
+  void Discover(bool ready = true) {
+    server_ready = ready;
     Wake();
   }
   void Wake() {
@@ -741,9 +752,11 @@ PerceptionSettings ContainerSettings() {
 }
 
 struct Rig {
+  explicit Rig(PerceptionSettings settings = ContainerSettings())
+      : requests(std::make_shared<PerceptionRequests>(
+            std::move(settings), link, std::make_shared<FakeTransforms>())) {}
   std::shared_ptr<FakeLink> link = std::make_shared<FakeLink>();
-  std::shared_ptr<PerceptionRequests> requests = std::make_shared<PerceptionRequests>(
-      ContainerSettings(), link, std::make_shared<FakeTransforms>());
+  std::shared_ptr<PerceptionRequests> requests;
   std::shared_ptr<FakeStarter> starter = std::make_shared<FakeStarter>();
   // Provider n (the n-th container) reports "not accepting" as it starts,
   // which ends Prepare's wait (OD-478 Q2).
@@ -907,13 +920,13 @@ TEST(PerceptionContainerLifecycle, RetirementStopsWithoutPreparingANewGeneration
   const auto generation = rig.requests->PreparedGeneration();
   rig.requests->SetEnabled(true);
   rig.link->Echo(true, 1);
-  ASSERT_TRUE(rig.requests->Enabled());
+  ASSERT_TRUE(rig.requests->Availability().enabled);
   const auto published = rig.link->enabled.size();
   ASSERT_TRUE(rig.adapter.RetireProcess().ok());
   EXPECT_TRUE(rig.adapter.RetireProcess().ok());
   EXPECT_EQ(rig.link->enabled.size(), published);
   EXPECT_TRUE(*rig.starter->stops.front());
-  EXPECT_FALSE(rig.requests->Enabled());
+  EXPECT_FALSE(rig.requests->Availability().enabled);
   EXPECT_EQ(rig.requests->PreparedGeneration(), generation);
   EXPECT_EQ(rig.adapter.State(1).lifecycle, core::ComponentLifecycle::kNotPrepared);
 }
@@ -941,7 +954,7 @@ TEST(PerceptionContainerLifecycle, FailedStopRetainsTheProviderUntilAnExplicitRe
   ASSERT_TRUE(failed.error->external_text);
   EXPECT_EQ(state.fault->external_text, failed.error->external_text);
   EXPECT_EQ(rig.requests->PreparedGeneration(), generation);
-  EXPECT_FALSE(rig.requests->Enabled());
+  EXPECT_FALSE(rig.requests->Availability().enabled);
   EXPECT_FALSE(rig.adapter.RetireProcess().ok());
   ASSERT_EQ(rig.starter->starts.size(), 1U);
   EXPECT_FALSE(*rig.starter->stops.front());
@@ -1026,31 +1039,106 @@ TEST(PerceptionContainerLifecycle, AnInvalidConfigurationReportFailsTheEnable) {
   EXPECT_FALSE(static_cast<bool>(rig.adapter.State(2).fault));
 }
 
-// OD-611: startup progress does not complete the event-driven Prepare wait.
-TEST(PerceptionContainerLifecycle, CameraProgressOnlyLastsDuringPrepareOrRecover) {
-  Rig rig;
-  rig.echo_on_start = false;
+// Bound a failing test without leaving a blocked action's future at destruction.
+void ExpectCameraAction(Rig &rig, core::ComponentAction action, int bootstrap = 0) {
   std::stop_source stop;
-  auto preparing = rig.Start(core::ComponentAction::kPrepare, stop.get_token());
-  rig.link->awaiting = true;
-  rig.link->publisher = 1;
-  rig.link->Wake();
-  EXPECT_TRUE(Rig::StillWaiting(preparing));
-  const auto details = rig.adapter.State(1).details;
-  stop.request_stop();
-  EXPECT_EQ(Rig::Finish(preparing).outcome, core::ActionOutcome::kFailed);
-  ASSERT_EQ(details.size(), 1U);
-  EXPECT_EQ(details.front().name, "camera_stream");
-  EXPECT_EQ(details.front().value, "awaiting_camera");
-  EXPECT_TRUE(rig.adapter.State(2).details.empty());
-  auto recovering = rig.Start(core::ComponentAction::kRecover);
-  rig.link->publisher = 2;
-  rig.link->Wake();
-  EXPECT_TRUE(Rig::StillWaiting(recovering));
-  EXPECT_FALSE(rig.adapter.State(3).details.empty());
+  auto pending = rig.Start(action, stop.get_token());
+  if (bootstrap) rig.link->AwaitCamera(bootstrap);
+  if (pending.wait_for(5s) != std::future_status::ready) stop.request_stop();
+  EXPECT_EQ(Rig::Finish(pending).outcome, core::ActionOutcome::kSucceeded);
+}
+
+TEST(PerceptionContainerLifecycle, CameraBootstrapDoesNotHoldPrepareEnableOrRecover) {
+  for (const auto lane : {"isaac", "real"}) {
+    SCOPED_TRACE(lane);
+    auto settings = ContainerSettings();
+    settings.lane = lane;
+    const bool match_first = settings.lane == "real";
+    Rig rig(std::move(settings));
+    rig.echo_on_start = false;
+    ExpectCameraAction(rig, core::ComponentAction::kPrepare, 1);
+    const auto prepared = rig.adapter.State(1);
+    EXPECT_EQ(prepared.lifecycle, core::ComponentLifecycle::kPrepared);
+    ASSERT_TRUE(prepared.reason);
+    EXPECT_EQ(prepared.reason->code, "perception_camera_unavailable");
+    EXPECT_FALSE(prepared.fault);
+    EXPECT_FALSE(rig.requests->Availability().enabled);
+    ExpectCameraAction(rig, core::ComponentAction::kEnable);
+    const auto waiting = [&] {
+      const auto state = rig.adapter.State(2);
+      EXPECT_EQ(state.lifecycle, core::ComponentLifecycle::kEnabled);
+      ASSERT_TRUE(state.reason);
+      EXPECT_EQ(state.reason->code, "perception_camera_unavailable");
+      EXPECT_FALSE(state.fault);
+    };
+    waiting();
+    // The sequencer can first report disabled. Exercise both orders of the
+    // subsequent accepting report and the action server match.
+    rig.link->Echo(false, 2);
+    waiting();
+    if (match_first) rig.link->Discover();
+    else rig.link->Echo(true, 2);
+    waiting();
+    if (match_first) rig.link->Echo(true, 2);
+    else rig.link->Discover();
+    const auto ready = rig.adapter.State(3);
+    EXPECT_EQ(ready.lifecycle, core::ComponentLifecycle::kEnabled);
+    EXPECT_FALSE(ready.reason);
+    EXPECT_FALSE(ready.fault);
+    EXPECT_EQ(rig.link->enabled, (std::vector<bool>{false, true}));
+    EXPECT_EQ(rig.starter->starts.size(), 1U);
+    rig.link->Discover(false);
+    waiting();
+    rig.link->Discover();
+    EXPECT_FALSE(rig.adapter.State(4).reason);
+
+    ExpectCameraAction(rig, core::ComponentAction::kRecover, 3);
+    EXPECT_EQ(rig.adapter.State(4).lifecycle, core::ComponentLifecycle::kPrepared);
+    EXPECT_TRUE(rig.adapter.State(4).reason);
+    rig.link->Echo(false, 4);
+    EXPECT_FALSE(rig.adapter.State(5).reason);
+    EXPECT_FALSE(rig.requests->Availability().enabled);
+  }
+}
+
+TEST(PerceptionContainerLifecycle, DisableDuringBootstrapWithdrawsTheLatchedEnable) {
+  Rig rig;
+  // A bootstrap report can arrive before Start hands back the process.
+  rig.starter->on_start = [&] { rig.link->AwaitCamera(1); };
+  ExpectCameraAction(rig, core::ComponentAction::kPrepare);
+  ExpectCameraAction(rig, core::ComponentAction::kEnable);
+  ExpectCameraAction(rig, core::ComponentAction::kDisable);
+  EXPECT_EQ(rig.link->enabled, (std::vector<bool>{false, true, false}));
+  EXPECT_EQ(rig.adapter.State(1).lifecycle, core::ComponentLifecycle::kPrepared);
+  EXPECT_TRUE(rig.adapter.State(1).reason);
+  rig.link->Discover();
   rig.link->Echo(false, 2);
-  EXPECT_EQ(Rig::Finish(recovering).outcome, core::ActionOutcome::kSucceeded);
-  EXPECT_TRUE(rig.adapter.State(4).details.empty());
+  EXPECT_FALSE(rig.adapter.State(2).reason);
+  EXPECT_FALSE(rig.requests->Availability().enabled);
+}
+
+TEST(PerceptionContainerLifecycle, CameraBootstrapDoesNotHideLateProviderFaults) {
+  for (const bool enable : {false, true}) {
+    Rig rig;
+    rig.echo_on_start = false;
+    ExpectCameraAction(rig, core::ComponentAction::kPrepare, 1);
+    if (enable) ExpectCameraAction(rig, core::ComponentAction::kEnable);
+    rig.link->ReportInvalid("incompatible model outputs", 2);
+    const auto invalid = rig.adapter.State(1);
+    EXPECT_EQ(invalid.lifecycle, core::ComponentLifecycle::kFault);
+    ASSERT_TRUE(invalid.fault);
+    EXPECT_EQ(invalid.fault->code, core::FaultCode::kConfigurationInvalid);
+    ASSERT_TRUE(invalid.fault->external_text);
+    EXPECT_EQ(invalid.fault->external_text->text, "incompatible model outputs");
+    EXPECT_FALSE(invalid.reason);
+    ExpectCameraAction(rig, core::ComponentAction::kRecover, 3);
+    if (enable) ExpectCameraAction(rig, core::ComponentAction::kEnable);
+    rig.starter->containers.back()->Exit("the container exited with code 139");
+    const auto exited = rig.adapter.State(2);
+    ASSERT_TRUE(exited.fault);
+    EXPECT_EQ(exited.fault->code, core::FaultCode::kProcessExited);
+    EXPECT_FALSE(exited.reason);
+  }
 }
 
 TEST(PerceptionContainerLifecycle, PrepareWaitsForTheProvidersFirstReport) {

@@ -3124,6 +3124,9 @@ reasons:
 - preparation_source_ended
 - preparation_source_not_sent
 - preparation_source_stopping
+- native_ik_collision
+- pick_vertical_plane_axis_undefined
+- carried_object_physical_parent_ambiguous
 codes:
   automatic_goal_cancel_not_sent:
     arm: host_event
@@ -5933,6 +5936,7 @@ codes:
     - runtime_collision_snapshot_invalidation_epoch
     - first_failing_waypoint
     - first_failing_time_ns
+    - component_id
     - first_failure_joint_names
     - first_failure_positions_rad
     - first_failure_time_from_start_s
@@ -9662,12 +9666,18 @@ codes:
     - immediate_step
     - cartesian_collision_disabled_diagnostic
     - classification
+    - penetration_depth_m
     - collision_body_a
     - collision_body_b
     - collision_signed_distance_m
+    - rejected_joint_names
+    - rejected_positions_rad
+    - rejected_gripper_joint_names
+    - rejected_gripper_positions_si
     - collision_clearance_m
     - peer_component_id
     reasons:
+    - native_ik_collision
     - native_ik_no_solution
     - native_ik_transport_failure
     - planning_failed
@@ -10670,6 +10680,7 @@ codes:
     - participant_stop_stage_unneeded_substitution_provenance
     - pick_candidate_count_exceeded
     - pick_candidate_grid_axis_invalid
+    - pick_vertical_plane_axis_undefined
     - pick_candidate_grid_axis_reversed
     - pick_candidate_grid_axis_unbounded
     - pick_candidate_grid_size_overflow
@@ -11752,6 +11763,7 @@ codes:
     - runtime_participant_stop_product_rebind_changes_controller
     - runtime_participant_stop_readiness_invalid
     - runtime_product_publication_commit_failed
+    - runtime_program_binding_crosses_physical_owner
     - runtime_route_alias_readiness_mismatch
     - runtime_route_publication_raced
     - runtime_route_readiness_invalid
@@ -11795,6 +11807,7 @@ codes:
     - carried_object_carrier_missing
     - carried_object_carrier_frame_missing
     - carried_object_physical_parent_missing
+    - carried_object_physical_parent_ambiguous
     - native_projection_maintenance_conflict
     - native_projection_maintenance_stale
     - scene_active_native_projection_set_cannot_form_aggregate_health
@@ -14388,9 +14401,20 @@ codes:
   no_feasible_candidate:
     arm: operation_stop
     members:
+    - planning_elapsed_ns
+    - planning_budget_ns
     - sequence_id
     - authored_failure_policy
     - authored_failure_policy_parameter
+    - signed_clearance_m
+    - required_clearance_m
+    - max_penetration_m
+    - penetration_depth_m
+    - collision_body_a
+    - collision_body_b
+    - classification
+    - candidate_index
+    - failure_stage
     producers:
     - manyforge_program_engine/src/node_actions.cpp:5699
     note: E arm; NoFeasibleMessage(reports) text goes, typed reports already in arm
@@ -15946,9 +15970,14 @@ codes:
     - immediate_step
     - cartesian_collision_disabled_diagnostic
     - classification
+    - penetration_depth_m
     - collision_body_a
     - collision_body_b
     - collision_signed_distance_m
+    - rejected_joint_names
+    - rejected_positions_rad
+    - rejected_gripper_joint_names
+    - rejected_gripper_positions_si
     - collision_clearance_m
     - sample_count
     - sample_index
@@ -16056,6 +16085,8 @@ codes:
   planning_timeout:
     arm: planning_job
     members:
+    - planning_elapsed_ns
+    - planning_budget_ns
     - failure_stage
     - worker_request_elapsed_ns
     - worker_lock_wait_ns
@@ -21067,6 +21098,7 @@ codes:
     - runtime_collision_snapshot_invalidation_epoch
     - first_failing_waypoint
     - first_failing_time_ns
+    - component_id
     - first_failure_joint_names
     - first_failure_positions_rad
     - first_failure_time_from_start_s
@@ -21462,6 +21494,12 @@ codes:
     - part_key
     producers:
     - manyforge_roboplan/src/execution_host_perception.cpp
+  perception_camera_unavailable:
+    arm: component_action
+    members:
+    - component_id
+    producers:
+    - manyforge_roboplan/src/execution_host_perception.cpp:195
   perception_configuration_invalid:
     arm: component_reference
     members:
@@ -22082,6 +22120,23 @@ arms:
             - allowed_touch_link
             - allowed_contact_rule
             - diagnostic_incomplete
+          rejected_joint_indices:
+            type: array
+            capacity: runtime:target_joints
+            presence: omittable
+            items:
+              type: unsigned
+            note: Indices into the first failing cell sample in commanded group order.
+          rejected_gripper_joint_indices:
+            type: array
+            capacity: runtime:target_joints
+            presence: omittable
+            items:
+              type: unsigned
+            note: Mounted gripper coordinates in the same checked cell sample, in publication order.
+          penetration_depth_m:
+            type: number
+            presence: omittable
           signed_clearance_m:
             type: number
             presence: omittable
@@ -24632,6 +24687,43 @@ arms:
         type: unsigned
         presence: omittable
         note: OD-528 (1); execution_host_surface_engine.cpp:686
+      signed_clearance_m:
+        type: number
+        presence: omittable
+      required_clearance_m:
+        type: number
+        presence: omittable
+      max_penetration_m:
+        type: number
+        presence: omittable
+      penetration_depth_m:
+        type: number
+        presence: omittable
+      collision_body_a:
+        type: string
+        capacity: identity
+        presence: omittable
+      collision_body_b:
+        type: string
+        capacity: identity
+        presence: omittable
+      classification:
+        type: string
+        capacity: identity
+        presence: omittable
+      candidate_index:
+        type: unsigned
+        presence: omittable
+      failure_stage:
+        type: string
+        capacity: identity
+        presence: omittable
+      planning_elapsed_ns:
+        type: integer
+        presence: omittable
+      planning_budget_ns:
+        type: integer
+        presence: omittable
   owner_state:
     members:
       cancel_refusal:
@@ -24941,6 +25033,9 @@ arms:
         type: string
         presence: omittable
         capacity: identity
+      penetration_depth_m:
+        type: number
+        presence: omittable
       collision_body_a:
         type: string
         presence: omittable
@@ -25017,6 +25112,34 @@ arms:
         type: number
         presence: omittable
         note: blend miss; the failing check's allowed value
+      rejected_joint_names:
+        type: array
+        capacity: runtime:target_joints
+        presence: omittable
+        items:
+          type: string
+          capacity: identity
+      rejected_positions_rad:
+        type: array
+        capacity: runtime:target_joints
+        presence: omittable
+        items:
+          type: number
+      rejected_gripper_joint_names:
+        type: array
+        capacity: runtime:target_joints
+        presence: omittable
+        items:
+          type: string
+          capacity: identity
+        note: Compiled names from the mounted gripper observation used by this solve.
+      rejected_gripper_positions_si:
+        type: array
+        capacity: runtime:target_joints
+        presence: omittable
+        items:
+          type: number
+        note: Observed positions used by the worker, in SI units and in publication order.
   planning_job:
     members:
       failure_stage:
@@ -25051,6 +25174,12 @@ arms:
         type: unsigned
         presence: omittable
         note: OD-530; process_contained_candidate_client.cpp:1356
+      planning_elapsed_ns:
+        type: integer
+        presence: omittable
+      planning_budget_ns:
+        type: integer
+        presence: omittable
   preemption:
     members:
       running_operation_id:

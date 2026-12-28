@@ -7,11 +7,11 @@
   "description": "Isaac Sim UR10e light scene that triggers a runtime collision. Execute the Program to see the motion stop on the collision and the Stop recorded.",
   "members": {
     "deployment.yaml": "sha256:4c1202650f4b438568abaefc112fd61d68df51b5721179f1bb76525cd6f6609e",
-    "program.yaml": "sha256:93da15ae2cb801a5715b2d03b21d30a5dd119ab32b8918fcbf3f8a405c376a63"
+    "program.yaml": "sha256:b9950a6d9b76cb08e1cf5bea65f13dde738a0defaff3ad302b3dd56deb5e7844"
   },
   "name": "sim_ur10e_runtime_collision_stop",
   "saved_status": {
-    "checked_content_digest": "sha256:6e124ecd493a8786caa20210f265afb2f5cbbd10906d545ad50e67fb0d90f953",
+    "checked_content_digest": "sha256:e4e4cae5244efc77e4deb881a4bca2dda2fc3ebbbdc8aeb16462a0269fb322e5",
     "last_known_status": "unknown",
     "manyforge_version": "0.5.0"
   },

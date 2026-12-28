@@ -403,6 +403,65 @@ void ExpectHeldWithTheOperationLive(OwnerRig &rig) {
                           "stopped", true, {ParticipantFact("stopped", "preempted_by_addressed_stop", "effect_settled")});
 }
 
+TEST(MotionAutomaticRetryReference, OnlyAnAcceptedRetryCloseReportsTheFailedSubmitWithinTheAttempt) {
+  struct Observer final : RunObserver {
+    void OnAutomaticRetry(const NodeAttempt &attempt, const NodeFailure &failure, std::uint64_t number,
+                          std::uint64_t limit, const link::RejectedPose *pose) override {
+      EXPECT_EQ(pose, nullptr);
+      ++retries;
+      EXPECT_EQ(attempt, (NodeAttempt{7U, "n1", 1U}));
+      EXPECT_EQ(number, retries);
+      EXPECT_EQ(limit, 3U);
+      EXPECT_EQ(failure.code(), "planning_failed");
+      const auto *details = failure.error().details_as_planning_failure();
+      ASSERT_NE(details, nullptr);
+      ASSERT_NE(details->capability(), nullptr);
+      EXPECT_EQ(details->capability()->string_view(), "planning.ik.single_shot");
+    }
+    void OnLeafFinished(const NodeAttempt &, LeafEnd, bool, const NodeFailure *, AttemptInputs *) override {
+      ++finished;
+    }
+    std::uint64_t retries{};
+    std::size_t finished{};
+  } observer;
+  Rig rig({OutcomeKey()});
+  Engine engine;
+  RunSetup setup;
+  setup.program_run_id = 7U;
+  setup.root = MotionLeaf("n1");
+  setup.leaves = &rig.Register("motion.move_to_pose", MoveParameters(), "n1");
+  setup.observer = &observer;
+  ASSERT_TRUE(std::holds_alternative<EngineRun *>(engine.loop.OpenRun(std::move(setup))));
+  engine.Settle();
+  const auto answer = [&](std::string_view command, Object result) {
+    ASSERT_FALSE(engine.host.sent.empty());
+    const auto &sent = engine.host.sent.back();
+    ASSERT_EQ(sent.command, command);
+    const RequestRef ref{sent.link, sent.request_id};
+    if (command == "submit") {
+      Deliver(engine.loop, CompleteAcceptedFrame(ref, sent.arm));
+      Deliver(engine.loop, AssessmentOf(ref, Assessment()));
+    }
+    Deliver(engine.loop, CompleteResultFrame(ref.link, ref.request_id, sent.arm, std::move(result)));
+    engine.Settle();
+  };
+  for (std::uint64_t prior = 0U; prior < 3U; ++prior) {
+    answer("submit", Failed("planning_failed", {}, {{"capability", Text("planning.ik.single_shot")}}));
+    EXPECT_EQ(observer.retries, prior);
+    EXPECT_EQ(observer.finished, 0U);
+    const bool accepted = prior < 2U;
+    answer("close_operation", {{"result", Obj({{"accepted", Flag(accepted)}})}});
+    if (accepted) {
+      EXPECT_EQ(observer.retries, prior + 1U);
+      EXPECT_EQ(observer.finished, 0U);
+      engine.AdvanceAndSettle(kSecond);
+      answer("check_program_node_motion_attention", {});
+    }
+  }
+  EXPECT_EQ(observer.retries, 2U);
+  EXPECT_EQ(observer.finished, 1U);
+}
+
 TEST(MotionAutomaticRetryReference, NominalCollisionClosesThenReplansForEitherAssessmentOrder) {
   for (const bool result_first : {false, true}) {
     Move move(With(MoveParameters(), "automatic_retries", Num(1.0)));

@@ -574,6 +574,10 @@ struct MotionSummary {
     grasp_error = Error("grasp_not_confirmed", core::ErrorReason::grasp_stall_window_not_reached);
   }
   const auto operation = typed_values::WriteOperationState(fbb, state);
+  const auto rejected = outcome == link::MotionOutcome::failed && !end.blend_committed &&
+                                !grasp_error && summary.terminal_error != nullptr
+                            ? typed_values::WriteRejectedPose(fbb, *summary.terminal_error)
+                            : Offset<link::RejectedPose>{};
   const auto terminal_error = summary.terminal_error != nullptr
                                   ? typed_values::WriteLinkError(fbb, *summary.terminal_error)
                                   : Offset<link::LinkError>{};
@@ -594,6 +598,7 @@ struct MotionSummary {
   result.add_resident(end.resident);
   result.add_state(StateNameOf(state.state));
   if (!terminal_error.IsNull()) result.add_terminal_error(terminal_error);
+  if (!rejected.IsNull()) result.add_rejected_pose(rejected);
   if (!stop_pose.IsNull()) result.add_stop_pose(stop_pose);
   if (finish.grasp_confirmed) result.add_grasp_confirmed(*finish.grasp_confirmed);
   if (!error.IsNull()) result.add_error(error);

@@ -966,6 +966,64 @@ TEST(PickCandidateGrid, MissingGraspModelIsTheOneDefaultGraspOfTheBaseToolOrient
               0.08, 1e-12);
 }
 
+TEST(PickCandidateGrid, VerticalPlaneKeepsGraspStationAndTriesBothJawsAtEachAngle) {
+  auto value = config();
+  value.approach_offset_envelope.position_min_m = {0.0, 0.0, 0.08};
+  value.approach_offset_envelope.position_max_m = {0.0, 0.0, 0.08};
+  value.approach_offset_basis.use_grasp_approach_frame = true;
+  value.vertical_plane = VerticalPlaneDTO{true, 5.0, 5.0};
+  auto model = marker_model();
+  model.grasps.front().tcp_pose_in_part.position_m = {0.02, 0.0, 0.008};
+  auto reverse = model.grasps.front();
+  reverse.tcp_pose_in_part.orientation = {0.0, 1.0, 0.0, 0.0};
+  model.grasps.push_back(reverse);
+  const double slope = kPi / 6.0;
+  const auto orientation = multiply(axis_rotation({0.0, 1.0, 0.0}, slope),
+                                    axis_rotation({1.0, 0.0, 0.0}, 0.83));
+  const Pose3DTO pose{{0.25, 0.0, 0.1}, orientation};
+  auto grid = PickCandidateGrid::Create(box_object(), pose, value, {}, {}, &model);
+  ASSERT_TRUE(grid.ok());
+  ASSERT_EQ(grid.value().size(), 8U);
+  for (std::size_t i = 0; i < 8U; ++i) {
+    const auto candidate = grid.value().candidate(i);
+    ASSERT_TRUE(candidate.ok());
+    const auto& pick = candidate.value().pick_pose;
+    const auto& back = candidate.value().approach_pose.position_m;
+    const auto pitch = i / 2U == 1U ? 0.0 : slope;
+    const auto roll = (i < 4U ? 0.0 : (i < 6U ? -5.0 : 5.0)) * kPi / 180.0;
+    const std::array<double, 3U> down{-std::sin(pitch) * std::cos(roll), std::sin(roll),
+                                      -std::cos(pitch) * std::cos(roll)};
+    expect_direction(rotate(pick.orientation, {0.0, 0.0, 1.0}), down);
+    EXPECT_NEAR(rotate(pick.orientation, {1.0, 0.0, 0.0})[0],
+                (i % 2U ? -1.0 : 1.0) * std::cos(pitch), 1e-9);
+    EXPECT_NEAR(back.x_m, 0.25 + 0.02 * std::cos(slope) - 0.088 * down[0], 1e-9);
+    EXPECT_NEAR(back.y_m, -0.088 * down[1], 1e-9);
+    EXPECT_NEAR(back.z_m, 0.1 - 0.02 * std::sin(slope) - 0.088 * down[2], 1e-9);
+  }
+}
+
+TEST(PickCandidateGrid, VerticalPlaneBoundsAndUndefinedHeading) {
+  auto model = marker_model();
+  auto value = config();
+  value.approach_offset_envelope.position_max_m = value.approach_offset_envelope.position_min_m;
+  const auto make = [&](double limit, double step, double pitch = 0.0) {
+    value.vertical_plane = VerticalPlaneDTO{true, limit, step};
+    return PickCandidateGrid::Create(box_object(), {{}, axis_rotation({0.0, 1.0, 0.0}, pitch)},
+                                     value, {}, {}, &model);
+  };
+  EXPECT_EQ(make(0, 5).value().size(), 1U);
+  EXPECT_EQ(make(0, 5, 0.2).value().size(), 2U);
+  EXPECT_EQ(make(10, 2).value().size(), 11U);
+  EXPECT_EQ(make(10, 3).value().size(), 7U);
+  EXPECT_EQ(make(180, 90).value().size(), 4U);
+  EXPECT_TRUE(HasReason(make(10, 0).error(), ErrorReason::pick_candidate_grid_axis_invalid));
+  EXPECT_TRUE(HasReason(make(181, 1).error(), ErrorReason::pick_candidate_grid_axis_invalid));
+  EXPECT_TRUE(HasReason(make(10, 1e-12).error(), ErrorReason::pick_candidate_count_exceeded));
+  EXPECT_TRUE(HasReason(make(5, 5, kPi / 2).error(), ErrorReason::pick_vertical_plane_axis_undefined));
+  model.continuous_axes.clear();
+  EXPECT_TRUE(HasReason(make(0, 5).error(), ErrorReason::pick_vertical_plane_axis_undefined));
+}
+
 TEST(PickCandidateGrid, ContinuousSymmetryStartsAtTheStraightDownGraspAndStepsTheRoll) {
   auto value = config();
   value.force_vertical_pick = true;

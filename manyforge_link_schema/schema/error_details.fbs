@@ -2164,7 +2164,7 @@ enum ErrorReason : ushort {
   runtime_participant_unavailable (error_codes: "execution_rejected"),
   runtime_product_publication_commit_failed (error_codes: "invariant_violation"),
   runtime_profile_changed (error_codes: "execution_host_incompatible"),
-  runtime_program_binding_crosses_physical_owner (error_codes: "execution_rejected"),
+  runtime_program_binding_crosses_physical_owner (error_codes: "execution_rejected invariant_violation"),
   runtime_program_binding_unavailable (error_codes: "execution_rejected missing_reference"),
   runtime_program_unavailable (error_codes: "execution_rejected missing_reference"),
   runtime_provider_epoch_join_invalid (error_codes: "invalid_request"),
@@ -3138,7 +3138,10 @@ enum ErrorReason : ushort {
   motion_replacement_goal_moved (error_codes: "execution_rejected"),
   preparation_source_ended (error_codes: "execution_rejected"),
   preparation_source_not_sent (error_codes: "execution_rejected"),
-  preparation_source_stopping (error_codes: "execution_rejected")
+  preparation_source_stopping (error_codes: "execution_rejected"),
+  native_ik_collision (error_codes: "ik_failed"),
+  pick_vertical_plane_axis_undefined (error_codes: "invalid_request"),
+  carried_object_physical_parent_ambiguous (error_codes: "invariant_violation")
 }
 
 /// error_details.arms.apply.outcome.
@@ -3563,6 +3566,15 @@ table ErrorDetailsCollisionCollisionResult {
   classified_pair_count:ulong = null (omittable);
   first_failure_pair:[string] (omittable, capacity: "2", string_capacity: "identity");
   first_failure_classification:ErrorDetailsCollisionCollisionResultFirstFailureClassification = null (omittable);
+  /// Indices into the first failing cell sample in commanded group order.
+  rejected_joint_indices:[ulong] (omittable, capacity: "1", lean_cut);
+  /// `rejected_joint_indices`'s entries before the lean cut (OD-547 (2)).
+  rejected_joint_indices_total:ulong = null (omittable);
+  /// Mounted gripper coordinates in the same checked cell sample, in publication order.
+  rejected_gripper_joint_indices:[ulong] (omittable, capacity: "1", lean_cut);
+  /// `rejected_gripper_joint_indices`'s entries before the lean cut (OD-547 (2)).
+  rejected_gripper_joint_indices_total:ulong = null (omittable);
+  penetration_depth_m:double = null (omittable);
   /// set: the pair fails only by its clearance margin
   signed_clearance_m:double = null (omittable);
   clearance_rule_id:string (omittable, capacity: "identity");
@@ -4441,6 +4453,17 @@ table ErrorDetailsOperationStop {
   stop_event_id:ulong = null (omittable);
   /// OD-528 (1); execution_host_surface_engine.cpp:686
   operation_id:ulong = null (omittable);
+  signed_clearance_m:double = null (omittable);
+  required_clearance_m:double = null (omittable);
+  max_penetration_m:double = null (omittable);
+  penetration_depth_m:double = null (omittable);
+  collision_body_a:string (omittable, capacity: "identity");
+  collision_body_b:string (omittable, capacity: "identity");
+  classification:string (omittable, capacity: "identity");
+  candidate_index:ulong = null (omittable);
+  failure_stage:string (omittable, capacity: "identity");
+  planning_elapsed_ns:long = null (omittable);
+  planning_budget_ns:long = null (omittable);
 }
 
 /// error_details.arms.owner_state.
@@ -4557,6 +4580,7 @@ table ErrorDetailsPlanningFailure {
   immediate_step:ErrorDetailsInvalidRequestImmediateStep = null (omittable);
   cartesian_collision_disabled_diagnostic:ErrorDetailsCartesianPathCartesianCollisionDisabledDiagnostic = null (omittable);
   classification:string (omittable, capacity: "identity");
+  penetration_depth_m:double = null (omittable);
   collision_body_a:string (omittable, capacity: "identity");
   collision_body_b:string (omittable, capacity: "identity");
   collision_signed_distance_m:string (omittable, capacity: "identity");
@@ -4581,6 +4605,20 @@ table ErrorDetailsPlanningFailure {
   join_measured:double = null (omittable);
   /// blend miss; the failing check's allowed value
   join_allowed:double = null (omittable);
+  rejected_joint_names:[string] (omittable, string_capacity: "identity", capacity: "1", lean_cut);
+  /// `rejected_joint_names`'s entries before the lean cut (OD-547 (2)).
+  rejected_joint_names_total:ulong = null (omittable);
+  rejected_positions_rad:[double] (omittable, capacity: "1", lean_cut);
+  /// `rejected_positions_rad`'s entries before the lean cut (OD-547 (2)).
+  rejected_positions_rad_total:ulong = null (omittable);
+  /// Compiled names from the mounted gripper observation used by this solve.
+  rejected_gripper_joint_names:[string] (omittable, string_capacity: "identity", capacity: "1", lean_cut);
+  /// `rejected_gripper_joint_names`'s entries before the lean cut (OD-547 (2)).
+  rejected_gripper_joint_names_total:ulong = null (omittable);
+  /// Observed positions used by the worker, in SI units and in publication order.
+  rejected_gripper_positions_si:[double] (omittable, capacity: "1", lean_cut);
+  /// `rejected_gripper_positions_si`'s entries before the lean cut (OD-547 (2)).
+  rejected_gripper_positions_si_total:ulong = null (omittable);
 }
 
 /// error_details.arms.planning_job.
@@ -4598,6 +4636,8 @@ table ErrorDetailsPlanningJob {
   worker_send_completed_after_ns:ulong = null (omittable);
   /// OD-530; process_contained_candidate_client.cpp:1356
   worker_pid:ulong = null (omittable);
+  planning_elapsed_ns:long = null (omittable);
+  planning_budget_ns:long = null (omittable);
 }
 
 /// error_details.arms.preemption.
@@ -5389,7 +5429,7 @@ union ErrorDetails {
   blackboard:ErrorDetailsBlackboard (json: "blackboard_read_failed blackboard_write_failed global_rule_state_operand_unsupported interrupt_condition_key_refused"),
   cartesian_path:ErrorDetailsCartesianPath (json: "cartesian_incomplete cartesian_path_tolerance_exceeded cartesian_path_too_dense cartesian_resource_budget_exceeded cartesian_start_waypoint_mismatch cartesian_trajectory_interpolant_invalid cartesian_waypoint_not_finite native_moving_cartesian_blend_proof_unavailable unsupported_capability"),
   collision:ErrorDetailsCollision (json: "collision_rule_id_duplicate collision_rule_id_invalid collision_rule_selection_invalid collision_rule_selection_unresolved collision_rule_spring_slider_unresolved collision_rule_value_invalid collision_rules_bound_exceeded contact_rule_violation invalid_collision_rule validation_collision"),
-  component_action:ErrorDetailsComponentAction (json: "active_tcp_reset_failed component_action_in_progress component_action_refused component_action_result_not_observed component_action_unsupported component_driver_restart_failed component_group_action_ended component_not_enabled component_not_ready component_recovery_confirmation_changed data_exchange_description_incompatible data_exchange_server_conflict gripper_status_not_matched invalid_selection_outcome invalid_selection_response manager_command_rejected ros_transport_executor_failed"),
+  component_action:ErrorDetailsComponentAction (json: "active_tcp_reset_failed component_action_in_progress component_action_refused component_action_result_not_observed component_action_unsupported component_driver_restart_failed component_group_action_ended component_not_enabled component_not_ready component_recovery_confirmation_changed data_exchange_description_incompatible data_exchange_server_conflict gripper_status_not_matched invalid_selection_outcome invalid_selection_response manager_command_rejected perception_camera_unavailable ros_transport_executor_failed"),
   component_fault:ErrorDetailsComponentFault (json: "component_fault component_process_stop_failed fault_process_exited io_provider_lifecycle_unavailable simulated_plc_exited"),
   component_reference:ErrorDetailsComponentReference (json: "capability_missing capability_not_offered cell_capability_missing collision_body_not_mounted command_target_missing component_attachments component_not_found component_reference_missing component_route_unavailable component_unhealthy configured_robot_measured_state_unavailable custom_tcp_contact_body_unknown default_tcp_unavailable default_tcp_unknown deployment_frame_collision end_effector_tcp_unavailable frame_not_mounted grasp_confirmation_invalid grasp_confirmation_source_missing grip_body_missing grip_body_unknown gripper_status_unavailable perception_configuration_invalid real_gripper_not_pneumatic real_pneumatic_io_not_wired robot_flange_tcp_missing sensor_configuration_invalid tool_lane_required tool_pneumatic_io_required"),
   component_stream:ErrorDetailsComponentStream (json: "component_adapter_load_failed component_adapter_unknown component_instance_graph_unsettled component_stream_absent component_stream_declaration_invalid component_stream_override_invalid component_stream_stale duplicate_component_instance fault_stream_stale process_identity_unavailable"),

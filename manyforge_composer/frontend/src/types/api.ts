@@ -1188,23 +1188,31 @@ export interface PersistentKeyValues {
   edits: PersistentKeyValueEdit[];
 }
 
-/** The facts of one automatic motion retry, parsed strictly from its audit event. */
-export interface AutomaticRetryAuditFacts {
-  nodeInstanceId: string;
-  /** 1-based attempt that is starting; the first retry is 2. */
-  attempt: number;
-  maxAttempts: number;
-  /** The cause as the runner names it, for example collision_stop_nominal. */
-  cause: string;
-  delayS: number;
-  /** The failed attempt's Kernel failure; null when the owner has none. */
-  failure: StructuredError | null;
+/** One rejected configuration in compiled joint order, for display only. */
+export interface RejectedPose {
+  gripperJoints?: { jointNames: string[]; positionsSi: number[] };
+  componentId: string;
+  joints: { jointNames: string[]; positionsRad: number[] };
+  candidateIndex?: number;
+  stage?: string;
 }
 
-export interface AutomaticRetryAuditEvent {
+/** One failed motion attempt, including the retry it triggered, if any. */
+export interface MotionFailedAuditFacts {
+  nodeInstanceId: string;
+  nodeAttemptId: number;
+  sceneResourceId: string | null;
+  error: TypedError;
+  /** Both absent (null) or both present, counting retries from one. */
+  retryNumber: number | null;
+  retryLimit: number | null;
+  rejectedPose?: RejectedPose;
+}
+
+export interface MotionFailedAuditEvent {
   eventRevision: number;
-  kind: 'program_node_automatic_retry';
-  facts: AutomaticRetryAuditFacts;
+  kind: 'program_motion_failed';
+  facts: MotionFailedAuditFacts;
 }
 
 /**
@@ -1241,7 +1249,7 @@ export interface GenericRuntimeControlAuditEvent {
 }
 
 export type RuntimeControlAuditEvent =
-  | AutomaticRetryAuditEvent
+  | MotionFailedAuditEvent
   | TakeoverFallbackAuditEvent
   | GenericRuntimeControlAuditEvent;
 
@@ -1481,6 +1489,7 @@ export interface SourceModelSrdfGroup {
 }
 
 export interface SourceModelOccurrence {
+  collision_bodies: Array<{ collision_body_role_id: string; source_link_names: string[] }>;
   component_id: string | null;
   coordinates: SourceModelCoordinate[];
   links: Array<{
@@ -1541,7 +1550,7 @@ export interface SourceModelComponent {
 }
 
 export interface SourceModelProjection {
-  schema_version: 'manyforge.source_model_projection.v4';
+  schema_version: 'manyforge.source_model_projection.v5';
   cell_id: string;
   retained_bundle_id: string;
   graph_revision: string;

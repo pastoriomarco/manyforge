@@ -453,6 +453,20 @@ template <std::size_t N>
   return rpy_deg[0] == 0.0 && rpy_deg[1] == 0.0 && rpy_deg[2] == 0.0;
 }
 
+// Level the approach about the chosen station on the symmetry axis. Rotating
+// about the part origin instead would move an off-centre grasp along the part.
+[[nodiscard]] Pose3DTO level_at_station(const Pose3DTO& pose, const Pose3DTO& part,
+                                       const std::array<double, 3U>& axis,
+                                       const QuaternionDTO& back_frame) {
+  const auto& p = pose.position_m;
+  const auto& o = part.position_m;
+  const double station = dot({p.x_m - o.x_m, p.y_m - o.y_m, p.z_m - o.z_m}, axis);
+  const Pose3DTO pivot{{o.x_m + station * axis[0], o.y_m + station * axis[1],
+                        o.z_m + station * axis[2]}, conjugate(back_frame)};
+  const auto& c = pivot.position_m;
+  return compose(pivot, {{p.x_m - c.x_m, p.y_m - c.y_m, p.z_m - c.z_m}, pose.orientation});
+}
+
 /// The grid's grasps, most nearly straight-down approach first (stable, so
 /// equal tilts keep grasp, discrete rotation and roll order). Without a
 /// grasp model: the one default grasp, the base tool orientation (or the
@@ -466,6 +480,13 @@ template <std::size_t N>
     const PickCandidateSynthesisConfigDTO& config, const PartGraspModelDTO* model,
     const std::size_t maximum_grasp_count) {
   using Samples = std::vector<PickCandidateGrid::GraspSample>;
+  const auto& plane = config.vertical_plane;
+  if (plane && (!model || model->continuous_axes.size() != 1U))
+    return candidate_error<Samples>(ErrorReason::pick_vertical_plane_axis_undefined);
+  if (plane && (!std::isfinite(plane->max_roll_deg) || plane->max_roll_deg < 0.0 ||
+                plane->max_roll_deg > 180.0 || !std::isfinite(plane->roll_step_deg) ||
+                plane->roll_step_deg <= 0.0))
+    return candidate_error<Samples>(ErrorReason::pick_candidate_grid_axis_invalid);
   if (model == nullptr) {
     PickCandidateGrid::GraspSample sample;
     sample.tcp_pose_in_base.position_m = {object_pose.position_m.x_m, object_pose.position_m.y_m,
@@ -491,8 +512,21 @@ template <std::size_t N>
   if (model->grasps.empty() || model->discrete_rotations.empty()) {
     return candidate_error<Samples>(ErrorReason::pick_candidate_input_invalid);
   }
-  const double rolls = continuous ? std::max(1.0, std::ceil(360.0 / config.rotation_step_deg - 1.0e-9))
+  double rolls = continuous ? std::max(1.0, std::ceil(360.0 / config.rotation_step_deg - 1.0e-9))
                                   : 1.0;
+  bool straight = false;
+  if (plane) {
+    // All discrete symmetries of a single continuous axis preserve its
+    // line, possibly reversing its sign. A level barrel needs no duplicate.
+    const auto axis = rotate_vector(object_pose.orientation, model->continuous_axes.front());
+    if (std::hypot(axis[0], axis[1]) < kVectorEpsilon)
+      return candidate_error<Samples>(ErrorReason::pick_vertical_plane_axis_undefined);
+    straight = plane->include_straight_down && std::abs(axis[2]) >= kVectorEpsilon;
+    const double steps = std::floor(std::nextafter(plane->max_roll_deg / plane->roll_step_deg,
+                                                  std::numeric_limits<double>::infinity()));
+    const bool half_turn = steps * plane->roll_step_deg >= 180.0;
+    rolls = 1.0 + 2.0 * steps + (straight ? 1.0 : 0.0) - (half_turn ? 1.0 : 0.0);
+  }
   // Bound each factor before conversion or multiplication, including
   // a tiny rotation step whose reciprocal overflows.
   if (rolls > static_cast<double>(maximum_grasp_count) ||
@@ -506,11 +540,19 @@ template <std::size_t N>
       return candidate_error<Samples>(ErrorReason::pick_candidate_count_exceeded);
     count *= roll_count;
   }
-  const double step_rad = config.rotation_step_deg * (std::numbers::pi / 180.0);
+  const auto roll_step = [&](std::size_t k) {
+    if (!plane || k == 0U) return static_cast<double>(k);
+    const auto j = k - (straight ? 1U : 0U);
+    return static_cast<double>((j + 1U) / 2U) * (j % 2U ? -1.0 : 1.0);
+  };
+  const double step_rad = (plane ? plane->roll_step_deg : config.rotation_step_deg) *
+                          (std::numbers::pi / 180.0);
   const std::array<double, 3U> down{0.0, 0.0, -1.0};
 
   Samples samples;
-  samples.reserve(count);
+  if (plane) samples.resize(count);
+  else samples.reserve(count);
+  std::size_t grasp_index = 0U;
   std::vector<QuaternionDTO> rotations;
   std::vector<QuaternionDTO> next;
   std::vector<QuaternionDTO> discrete_rotations;
@@ -536,28 +578,48 @@ template <std::size_t N>
         for (const auto& rotation : rotations) {
           const auto down_in_frame = rotate_vector(
               conjugate(multiply_quaternions(object_pose.orientation, rotation)), down);
+          if (plane && (norm(cross(axis, down_in_frame)) < kVectorEpsilon ||
+                        norm(cross(axis, approach_in_part)) < kVectorEpsilon))
+            return candidate_error<Samples>(ErrorReason::pick_vertical_plane_axis_undefined);
           const double anchor = best_roll(axis, approach_in_part, down_in_frame);
           for (std::size_t k = 0U; k < roll_count; ++k) {
+            // The straight-down alternative shares the anchor before levelling.
+            const double step = roll_step(k);
             next.push_back(unit(multiply_quaternions(
-                rotation, axis_angle(axis, anchor + step_rad * static_cast<double>(k)))));
+                rotation, axis_angle(axis, anchor + step_rad * step))));
           }
         }
         rotations.swap(next);
       }
-      for (const auto& symmetry : rotations) {
+      for (std::size_t k = 0; k < rotations.size(); ++k) {
+        const auto& symmetry = rotations[k];
         PickCandidateGrid::GraspSample sample;
         sample.tcp_pose_in_base =
             compose(object_pose, compose(Pose3DTO{{}, symmetry}, grasp_pose));
         sample.rpy_deg = quaternion_to_rpy_degrees(sample.tcp_pose_in_base.orientation);
         const auto approach = rotate_vector(sample.tcp_pose_in_base.orientation, approach_in_grasp);
         sample.approach_frame_in_base = approach_frame({-approach[0], -approach[1], -approach[2]});
-        // Rounded like the grid axes, so equal tilts tie exactly and keep
-        // their enumeration order.
-        sample.approach_tilt_rad = std::round(tilt_from_down(approach) * 1.0e9) / 1.0e9;
-        samples.push_back(sample);
+        if (straight && k == 1U) {
+          const auto axis = rotate_vector(object_pose.orientation, model->continuous_axes.front());
+          sample.tcp_pose_in_base = level_at_station(sample.tcp_pose_in_base, object_pose, axis,
+                                                     sample.approach_frame_in_base);
+          sample.rpy_deg = quaternion_to_rpy_degrees(sample.tcp_pose_in_base.orientation);
+          sample.approach_frame_in_base = QuaternionDTO{};
+        }
+        if (plane) {
+          sample.direction = PickDirectionDTO{straight && k == 1U, roll_step(k) * plane->roll_step_deg};
+          // Angle-major order tries every authored grasp before increasing roll.
+          samples[k * (count / roll_count) + grasp_index] = sample;
+        } else {
+          // Round like the grid axes so equal tilts keep their enumeration order.
+          sample.approach_tilt_rad = std::round(tilt_from_down(approach) * 1.0e9) / 1.0e9;
+          samples.push_back(sample);
+        }
       }
+      ++grasp_index;
     }
   }
+  if (plane) return Result<Samples>::Ok(std::move(samples));
   std::stable_sort(samples.begin(), samples.end(), [](const auto& left, const auto& right) {
     return left.approach_tilt_rad < right.approach_tilt_rad;
   });
@@ -665,6 +727,7 @@ Result<PickPoseCandidateDTO> PickCandidateGrid::candidate(
                     pick_offset.position);
   PickPoseCandidateDTO result;
   result.candidate_index = zero_based_index + 1U;
+  result.direction = grasp.direction;
   result.pick_pose = {{grasp.tcp_pose_in_base.position_m.x_m + pick_translation[0],
                        grasp.tcp_pose_in_base.position_m.y_m + pick_translation[1],
                        grasp.tcp_pose_in_base.position_m.z_m + pick_translation[2]},
@@ -764,7 +827,7 @@ Result<PickCandidateSearchOutcomeDTO> AddressedPickCandidatePlanner::Search(
     ++outcome.attempted_candidate_count;
     outcome.last_attempted_candidate.emplace(std::move(synthesized.value()));
     const auto& candidate = *outcome.last_attempted_candidate;
-    PickCandidateReportDTO report{candidate.candidate_index, {}};
+    PickCandidateReportDTO report{candidate.candidate_index, {}, candidate.direction};
     report.stages.reserve(4U);
     const auto attempt = static_cast<std::uint32_t>(index);
 

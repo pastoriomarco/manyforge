@@ -1214,6 +1214,7 @@ inline constexpr std::string_view kPathTooDeep{"path_too_deep"};
 inline constexpr std::string_view kPathTooLong{"path_too_long"};
 inline constexpr std::string_view kPeerClosed{"peer_closed"};
 inline constexpr std::string_view kPenetrationIncreased{"penetration_increased"};
+inline constexpr std::string_view kPerceptionCameraUnavailable{"perception_camera_unavailable"};
 inline constexpr std::string_view kPerceptionConfigurationInvalid{"perception_configuration_invalid"};
 inline constexpr std::string_view kPersistentKeyAccessConflict{"persistent_key_access_conflict"};
 inline constexpr std::string_view kPersistentKeyActivationUnavailable{"persistent_key_activation_unavailable"};
@@ -1953,7 +1954,7 @@ inline constexpr std::string_view kXarmStatusUnavailable{"xarm_status_unavailabl
 inline constexpr std::string_view kZeroSpeedHoldTimeout{"zero_speed_hold_timeout"};
 
 /// Every live catalogued code, sorted by code text (byte order).
-inline constexpr std::array<std::string_view, 1943> kSortedCodes{
+inline constexpr std::array<std::string_view, 1944> kSortedCodes{
     kActionNotAllowed,
     kActionServerUnavailable,
     kActivationAuthoringCaptureMismatch,
@@ -3160,6 +3161,7 @@ inline constexpr std::array<std::string_view, 1943> kSortedCodes{
     kPathTooLong,
     kPeerClosed,
     kPenetrationIncreased,
+    kPerceptionCameraUnavailable,
     kPerceptionConfigurationInvalid,
     kPersistentKeyAccessConflict,
     kPersistentKeyActivationUnavailable,

@@ -1,139 +1,77 @@
 import { describe, expect, it } from 'vitest';
-import isaacSceneOwnerSections from '../testFixtures/isaacSceneOwnerSections.fixture.json';
-import type { HeadlessSourceSection } from '../types/headless';
+import type { ComponentState } from '../types/components';
 import { isaacJointStreamNotices } from './isaacJointStreamNotices';
 
-const EXPECTED = {
-  source_id: 'isaac_scene_objects',
-  object_id: 'isaac_ur10e_light_robot',
-  policy_id: 'viewer.measured_robot',
-  topic: '/isaac_joint_states',
+const arm: ComponentState = {
+  component_id: 'lite6_robot', lifecycle: 'enabled', activity: 'idle',
+  streams: [{ stream_id: 'measured_joints', freshness: 'none' }],
+  capabilities: [], observed_at_ns: 1,
+};
+const camera: ComponentState = {
+  ...arm, component_id: 'wrist', lifecycle: 'prepared',
+  streams: [{ stream_id: 'color', freshness: 'fresh' }, { stream_id: 'depth', freshness: 'stale' }],
+};
+const perception: ComponentState = {
+  ...arm, component_id: 'parts', streams: [], reason: { code: 'perception_camera_unavailable' },
 };
 
-function sceneRuntimeSection(): HeadlessSourceSection {
-  const sections = structuredClone(isaacSceneOwnerSections.sections) as Record<string, unknown>;
-  const wire = sections.scene_runtime as Record<string, unknown>;
-  const payload = wire.payload as Record<string, unknown>;
-  payload.configured_joint_states = [EXPECTED];
-  return {
-    available: wire.available as boolean,
-    freshness: wire.freshness as HeadlessSourceSection['freshness'],
-    knownGaps: wire.known_gaps as string[],
-    payload: payload,
-    sourceGeneration: wire.source_generation as number | null,
-    sourceOwnerId: wire.source_owner_id as string | null,
-    receiverAgeNs: wire.receiver_age_ns as number | null,
-  };
-}
-
-function poseSources(section: HeadlessSourceSection): Record<string, unknown>[] {
-  const payload = section.payload as Record<string, unknown>;
-  const state = payload.state as Record<string, unknown>;
-  return state.pose_sources as Record<string, unknown>[];
-}
-
-function jointRow(section: HeadlessSourceSection): Record<string, unknown> {
-  const row = poseSources(section).find((candidate) => (
-    candidate.object_id === EXPECTED.object_id
-    && candidate.policy_id === EXPECTED.policy_id
-  ));
-  if (row === undefined) throw new Error('joint-state fixture row is missing');
-  return row;
-}
-
-describe('Isaac joint-state stream notices', () => {
-  it('warns before the first sample using the exact configured topic and object', () => {
-    const section = sceneRuntimeSection();
-    const state = (section.payload as Record<string, unknown>).state as Record<string, unknown>;
-    state.pose_sources = poseSources(section).filter((row) => (
-      row.object_id !== EXPECTED.object_id || row.policy_id !== EXPECTED.policy_id
-    ));
-
-    const [notice] = isaacJointStreamNotices(section);
-
-    expect(notice).toMatchObject({
-      severity: 'warning',
-      domain: 'runtime',
-      title: 'Waiting for Isaac joint-state feedback',
+describe('component stream notices', () => {
+  it('uses the controller stream before feedback, on arrival, on loss and on recovery', () => {
+    const current = structuredClone(arm);
+    const notices = () => isaacJointStreamNotices([current], ['isaac']);
+    expect(notices()[0]).toMatchObject({
+      severity: 'warning', domain: 'runtime', title: 'Waiting for Isaac joint-state feedback',
     });
-    expect(notice?.message).toContain(EXPECTED.object_id);
-    expect(notice?.message).toContain(EXPECTED.topic);
-    expect(notice?.message).not.toMatch(/paused|stopped/i);
+    expect(notices()[0]?.message).toContain('lite6_robot');
+    current.streams[0]!.freshness = 'fresh';
+    expect(notices()).toEqual([]);
+    current.streams[0]!.freshness = 'stale';
+    current.reason = { code: 'simulation_not_playing' };
+    expect(notices().map((n) => n.title)).toEqual(['Isaac joint-state feedback is stale']);
+    current.streams[0]!.freshness = 'fresh';
+    delete current.reason;
+    expect(notices()).toEqual([]);
   });
 
-  it('clears automatically when the exact configured topic has fresh feedback', () => {
-    const section = sceneRuntimeSection();
-    const row = jointRow(section);
-    row.fresh = true;
-
-    expect(isaacJointStreamNotices(section)).toEqual([]);
-  });
-
-  it('warns when the current matching joint-state sample is stale', () => {
-    const section = sceneRuntimeSection();
-
-    expect(isaacJointStreamNotices(section)[0]).toMatchObject({
-      severity: 'warning',
-      title: 'Isaac joint-state feedback is stale',
-    });
-  });
-
-  it('reports status unavailable when the scene-runtime section is stale or unavailable', () => {
-    const section = sceneRuntimeSection();
-    section.freshness = 'stale';
-
-    expect(isaacJointStreamNotices(section)[0]).toMatchObject({
-      severity: 'warning',
-      title: 'Isaac joint-state stream status unavailable',
-    });
-  });
-
-  it('waits for feedback when only another source reports the configured object', () => {
-    const section = sceneRuntimeSection();
-    jointRow(section).source_id = 'other_source';
-
-    expect(isaacJointStreamNotices(section)[0]?.title)
-      .toBe('Waiting for Isaac joint-state feedback');
-  });
-
-  it('reports status unavailable when the projection is malformed', () => {
-    const section = sceneRuntimeSection();
-    (section.payload as Record<string, unknown>).unexpected = true;
-
-    expect(isaacJointStreamNotices(section)[0]?.title)
-      .toBe('Isaac joint-state stream status unavailable');
-  });
-
-  it('surfaces an observer source error without claiming the simulator is stopped', () => {
-    const section = sceneRuntimeSection();
-    const row = jointRow(section);
-    row.buffered = false;
-    row.eligible = false;
-    row.fresh = false;
-    row.payload_quality = 'unknown';
-    row.payload = {
-      api_version: 'manyforge.ros_pose_observation.v2',
-      kind: 'joint_state',
-      source_error: {
-        code: 'subscription_error',
-        detail: 'No joint-state message has arrived.',
-        source_key: EXPECTED.topic,
-      },
+  it.each([
+    ['simulation_stopped', 'Press Play'],
+    ['simulation_paused', 'Press Play'],
+    ['simulator_unreachable', 'ROS bridge'],
+  ])('shows the common cause %s until the simulator returns', (code, action) => {
+    const sim: ComponentState = {
+      ...arm, component_id: 'sim', lifecycle: code === 'simulator_unreachable' ? 'offline' : 'prepared',
+      streams: [], reason: { code },
     };
-
-    const [notice] = isaacJointStreamNotices(section);
-    expect(notice?.title).toBe('Isaac joint-state stream status unavailable');
-    expect(notice?.message).toContain('No joint-state message has arrived.');
-    expect(notice?.message).not.toMatch(/paused|stopped/i);
+    const states = [sim, arm, camera, perception];
+    const blocked = isaacJointStreamNotices(states, ['isaac']);
+    expect(blocked).toHaveLength(1);
+    expect(blocked[0]?.message).toContain(action);
+    expect(isaacJointStreamNotices(states, ['isaac', 'real']).map(n => n.id))
+      .toContain('runtime.camera');
+    sim.lifecycle = 'enabled';
+    delete sim.reason;
+    expect(isaacJointStreamNotices(states, ['isaac'])).toHaveLength(2);
   });
 
-  it('does not infer a configured stream from legacy or no-binding projections', () => {
-    const legacy = sceneRuntimeSection();
-    delete (legacy.payload as Record<string, unknown>).configured_joint_states;
-    expect(isaacJointStreamNotices(legacy)).toEqual([]);
+  it('groups the missing image and its waiting provider on Real and clears at readiness', () => {
+    const notices = isaacJointStreamNotices([arm, camera, perception], ['real']);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.message).toBe(
+      'No data from wrist (depth). Check that the camera is running and publishing. '
+      + 'parts is starting or waiting for camera images. Observe parts pauses the Program until it is ready.',
+    );
+    const fresh = structuredClone(camera);
+    fresh.streams[1]!.freshness = 'fresh';
+    expect(isaacJointStreamNotices([fresh, perception], ['real'])[0]?.title).toBe('Perception is starting');
+    expect(isaacJointStreamNotices([fresh], ['real'])).toEqual([]);
+  });
 
-    const noBinding = sceneRuntimeSection();
-    (noBinding.payload as Record<string, unknown>).configured_joint_states = [];
-    expect(isaacJointStreamNotices(noBinding)).toEqual([]);
+  it('does not deduce playback from a missing joint stream or report inactive cameras', () => {
+    expect(isaacJointStreamNotices(null, ['isaac'])).toEqual([]);
+    expect(isaacJointStreamNotices([arm], ['mock'])).toEqual([]);
+    expect(isaacJointStreamNotices([{ ...camera, lifecycle: 'not_prepared' }], ['isaac'])).toEqual([]);
+    const notices = isaacJointStreamNotices([arm, { ...arm, component_id: 'arm2' }], ['isaac']);
+    expect(new Set(notices.map(n => n.id)).size).toBe(2);
+    expect(notices[0]?.message).not.toMatch(/paused|stopped/i);
   });
 });

@@ -31,6 +31,15 @@ const catalog = {
 };
 
 describe('component catalog parser', () => {
+  it('reads named jaw slots and requires both model link names', () => {
+    const withSlots = (jawSlots: unknown) => ({
+      ...catalog, componentProfiles: { hand_v0: { ...catalog.componentProfiles.hand_v0, jawSlots } },
+    });
+    const slots = { inner: { finger: 'pivot', pad: 'tip' } };
+    expect(parseComponentCatalog(withSlots(slots)).componentProfiles.hand_v0.jawSlots).toEqual(slots);
+    expect(() => parseComponentCatalog(withSlots({ inner: { finger: 'pivot' } }))).toThrow('jawSlots.inner');
+  });
+
   it('reads the closed catalog shape', () => {
     expect(parseComponentCatalog(catalog)).toEqual({ ...catalog, robotControllers: [] });
   });

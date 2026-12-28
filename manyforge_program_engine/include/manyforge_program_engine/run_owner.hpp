@@ -542,6 +542,8 @@ class RunOwner final : public RunObserver,
       const NodeAttempt &attempt, const TargetBinding &target,
       const intent::MotionPayload &payload, bool allow_consume) override;
   void OnRequestSent(const NodeAttempt &attempt, RequestRef request, const OutgoingRequest &sent) override;
+  void OnAutomaticRetry(const NodeAttempt &attempt, const NodeFailure &failure,
+                        std::uint64_t number, std::uint64_t limit, const link::RejectedPose *pose = nullptr) override;
   void OnLeafFinished(const NodeAttempt &attempt, LeafEnd end, bool ended_by_parent,
                       const NodeFailure *failure, AttemptInputs *inputs = nullptr) override;
   /// OD-442, OD-445: a failure hold whose branch the tree ended (its parent
@@ -1051,6 +1053,7 @@ class RunOwner final : public RunObserver,
   [[nodiscard]] std::optional<std::string> NodeOfRequest(RequestRef request) const;
 
   RunOwnerSetup setup_;
+  std::shared_ptr<const AppliedModelFacts> applied_model_;
   OwnerRequests &requests_;
   RunnerKeyMinter &keys_;
   CommandProgress &progress_;
@@ -1394,8 +1397,8 @@ class RunOwner final : public RunObserver,
   [[nodiscard]] bool EndWaitsForAnswers() const;
   /// D33: the causing node `cause` of the stopped motion `stopped` fails in
   /// its place, when the tree does so (same branch, run.cpp CauseInBranch).
-  [[nodiscard]] std::optional<std::string> LateCauseOf(const NodeAttempt &stopped, const NodeFailure &reason) const;
-  void FailInPlace(const std::string &cause, const NodeFailure &failure);
+  [[nodiscard]] std::optional<NodeAttempt> LateCauseOf(const NodeAttempt &stopped, const NodeFailure &reason) const;
+  void FailInPlace(const NodeAttempt &attempt, const NodeFailure &failure);
   /// The committed gap nodes' reserved attempts, until the tree enters each;
   /// those the route B was committed on expects to fail (CommittedGapFails;
   /// the last committed gap's, reserved at Attach).

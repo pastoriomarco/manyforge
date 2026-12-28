@@ -121,6 +121,34 @@ OccupancyMaskRefusal CheckMask(const roboplan_backend::OccupancyMask &mask) {
   return OccupancyMaskRefusal::kNone;
 }
 
+namespace {
+occupancy_map::Shape MaskShape(const roboplan_backend::OccupancyMaskBody &body) {
+  return std::visit(
+      [](const auto &shape) -> occupancy_map::Shape {
+        using Shape = std::decay_t<decltype(shape)>;
+        if constexpr (std::is_same_v<Shape, roboplan_backend::OccupancyMaskBox>) {
+          return occupancy_map::Box{shape.size_m};
+        } else if constexpr (std::is_same_v<Shape, roboplan_backend::OccupancyMaskSphere>) {
+          return occupancy_map::Sphere{shape.radius_m};
+        } else if constexpr (std::is_same_v<Shape,
+                                            roboplan_backend::OccupancyMaskCylinder>) {
+          return occupancy_map::Cylinder{shape.radius_m, shape.height_m};
+        } else {
+          return occupancy_map::Mesh{shape->vertices, shape->triangles, shape};
+        }
+      },
+      body.shape);
+}
+}  // namespace
+
+void FixedSceneBodies(const roboplan_backend::OccupancyMask &mask, const std::string &map_frame,
+                      std::vector<occupancy_map::Body> &out) {
+  out.clear();
+  for (const auto &body : mask.bodies)
+    if (body.role == OccupancyMaskRole::kSceneObject && body.frame == map_frame)
+      out.push_back({MaskShape(body), body.pose_in_frame, false});
+}
+
 bool AssembleMaskBodies(const roboplan_backend::OccupancyMask &mask, const bool scene_objects,
                         const IStampedTransforms &transforms, const std::string &map_frame,
                         const std::int64_t stamp_ns, FramePoses &poses,
@@ -151,23 +179,7 @@ bool AssembleMaskBodies(const roboplan_backend::OccupancyMask &mask, const bool 
       poses.emplace_back(&body.frame, *pose);
       frame_pose = &poses.back().second;
     }
-    occupancy_map::Body converted{
-        std::visit(
-            [](const auto &shape) -> occupancy_map::Shape {
-              using Shape = std::decay_t<decltype(shape)>;
-              if constexpr (std::is_same_v<Shape, roboplan_backend::OccupancyMaskBox>) {
-                return occupancy_map::Box{shape.size_m};
-              } else if constexpr (std::is_same_v<Shape, roboplan_backend::OccupancyMaskSphere>) {
-                return occupancy_map::Sphere{shape.radius_m};
-              } else if constexpr (std::is_same_v<Shape,
-                                                  roboplan_backend::OccupancyMaskCylinder>) {
-                return occupancy_map::Cylinder{shape.radius_m, shape.height_m};
-              } else {
-                return occupancy_map::Mesh{shape->vertices, shape->triangles, shape};
-              }
-            },
-            body.shape),
-        Compose(*frame_pose, body.pose_in_frame), !scene};
+    occupancy_map::Body converted{MaskShape(body), Compose(*frame_pose, body.pose_in_frame), !scene};
     out.push_back(std::move(converted));
   }
   return true;

@@ -2,8 +2,8 @@
 // manyforge_behavior/resources/node_catalog.yaml. Do not edit.
 //
 // catalog_id: manyforge_builtin
-// content_version: 5.2.0
-// catalog_digest: sha256:e60871b4108a77c38f774b6b98b22b87678b90a6fb653459287ad2a935e0b9a9
+// content_version: 5.3.0
+// catalog_digest: sha256:3b8d28e0c36372459710846c18e05044c349fb860c637995e63f5d53f1fb2001
 //
 // The authored parameters of a Program node, per catalog node kind (OD-470 (y)).
 // Producer: the Manager's L2 encoder, from the stored Program's node
@@ -329,6 +329,13 @@ table AssistantQueryModelTemplateVariablesEntry {
   value:ProgramValue (required, json_bare);
 }
 
+/// schema_types.vertical_plane.
+table VerticalPlaneParameter {
+  include_straight_down:bool;
+  max_roll_deg:double;
+  roll_step_deg:double;
+}
+
 /// schema_types.pick_synthesis.
 table PickSynthesisParameter {
   pick_offset_envelope:PickOffsetEnvelope (required);
@@ -338,6 +345,7 @@ table PickSynthesisParameter {
   base_tool_orientation_rpy_deg:[double] (omittable, capacity: 3);
   translation_step_m:double = null (omittable);
   rotation_step_deg:double = null (omittable);
+  vertical_plane:VerticalPlaneParameter (omittable);
   force_vertical_pick:bool = null (omittable);
   min_tcp_z_m:double = null (omittable);
   maximum_candidate_count:ulong = null (omittable);

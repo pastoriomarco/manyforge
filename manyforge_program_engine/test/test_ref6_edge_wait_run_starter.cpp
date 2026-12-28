@@ -37,7 +37,7 @@ const std::string kStart = "3f9a00000000002a";
 [[nodiscard]] CanonicalValue ProgramOf(const CanonicalValue &tree) {
   return Obj({{"api_version", Text("manyforge.program.v5")},
               {"blackboard", Obj({{"keys", Arr({})}, {"namespaces", Arr({})}})},
-              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.2.0")}})},
+              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.3.0")}})},
               {"program_profile", Text("manyforge-cell-v1")},
               {"program_revision", Text(kRevision)},
               {"tree", tree}});
@@ -74,7 +74,7 @@ struct Fixture {
          {"graph_revision", Text(kGraph)},
          {"node_environment", Obj({{"catalog_digest", Text(kEnvironment)},
                                    {"catalog_id", Text("manyforge_builtin")},
-                                   {"content_version", Text("5.2.0")},
+                                   {"content_version", Text("5.3.0")},
                                    {"environment_digest", Text(kEnvironment)}})},
          {"node_policies", Arr(NodePolicies(*document.as<link::ProgramDocument>()))},
          {"program_binding_id", Text(kBinding)},

@@ -209,6 +209,13 @@ WriteCapabilityCommandPreviewReceipt(flatbuffers::FlatBufferBuilder &fbb,
                                      const core::OperationIntentDTO &intent, std::string_view intent_digest,
                                      const std::optional<RetainedGripperPositionLimits> &limits);
 
+/// The target actually rejected by collision checking. Read the full kernel
+/// error before its lean link projection removes the joint vectors.
+[[nodiscard]] flatbuffers::Offset<link::RejectedPose>
+WriteRejectedPose(flatbuffers::FlatBufferBuilder &fbb, const core::ErrorDTO &error,
+                  std::optional<std::uint64_t> candidate_index = std::nullopt,
+                  std::optional<link::PickCandidateStage> stage = std::nullopt);
+
 /// `PickPlacePlanningResult` (shared.fbs; PickPlacePlanningResultValue).
 [[nodiscard]] flatbuffers::Offset<link::PickPlacePlanningResult>
 WritePickPlacePlanningResult(flatbuffers::FlatBufferBuilder &fbb, std::string_view sequence_id,

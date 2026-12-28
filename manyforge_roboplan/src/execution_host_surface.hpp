@@ -516,14 +516,10 @@ private:
   };
   static StopReader &ThreadStopReader();
 
-  /// `read_stop` (observation socket, OD-537): the Stop's status. A held
+  /// `read_stop` (component socket): the Stop's status. A held
   /// read (OD-499 (48): the command names the state the client knows) whose
   /// Stop is still in that state is not answered here: `hold` is set and the
   /// caller hands the connection to the held Stop reads (HoldStopRead).
-  // W2-STOP-1: OD-541 removes the held Stop reads with the Stop socket, but
-  // the Manager's planned-stop wait (manager_daemon.cpp
-  // RequestPlannedStopAndWait) has no other home for them; kept, served from
-  // the observation socket, until the maintainer decides.
   [[nodiscard]] ReplyOutcome
   ReadStop(const Command &command,
            core::ResourceAddressedExecutionKernel &addressed_kernel, flatbuffers::FlatBufferBuilder &fbb,
@@ -532,11 +528,11 @@ private:
   /// Held Stop reads (OD-499 (48), OD-214): a `read_stop` naming the state
   /// its client knows is answered once the Stop's state differs from it,
   /// woken by the Kernel's change signal, with no time limit; it ends when
-  /// its connection closes or the host stops. The observation lane hands the
+  /// its connection closes or the host stops. The component lane hands the
   /// connection over (memory only, under `mutex`) and is free at once; the
   /// held reads' own thread answers them. At most
-  /// kObservationLaneClientCapacity are held (C3, C16: one per connection
-  /// the observation lane holds); a read beyond is answered
+  /// kComponentLaneClientCapacity reads can be outstanding. Further
+  /// requests that would need to wait receive
   /// `execution_command_lane_busy`.
   struct HeldStopRead final {
     FileDescriptor client;
@@ -545,7 +541,7 @@ private:
   };
   struct HeldStopReads final {
     std::mutex mutex;
-    /// Handed over by the observation lane, not yet taken by the held reads' thread.
+    /// Handed over by the component lane, not yet taken by the held reads' thread.
     std::vector<HeldStopRead> handed;
     /// Handed and held; read by the change-signal waiter, which wakes the
     /// held reads' thread only while one is held.
@@ -553,8 +549,8 @@ private:
     /// The held reads' thread's wake: a hand-over, a change, the host's stop.
     FileDescriptor wake{::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)};
   };
-  /// The observation lane's hand-over; false when
-  /// kObservationLaneClientCapacity reads are already held (the client is
+  /// The component lane's hand-over; false when
+  /// kComponentLaneClientCapacity reads are already held (the client is
   /// then still the caller's).
   [[nodiscard]] bool HoldStopRead(FileDescriptor &client, core::StopEventId event_id, bool known_complete);
   void WakeHeldStopReads() noexcept;
@@ -735,13 +731,12 @@ private:
   ///   hand-off to the runtime-scale lane. They never take the composition
   ///   lock, so neither planning, an Apply nor a component request delays
   ///   them. Each request is a bounded in-memory step.
-  /// - Observation socket: observation sessions, the volatile trace, and
-  ///   (OD-537) Stop status and the read, cancel and release of one planning
-  ///   job, memory only from the stable Kernel and the job table.
-  /// - Component socket: component actions (plain and recover-enable), their
-  ///   recovery preflight, the component model and the operator-alarm
-  ///   attention heartbeat. Its own thread, one request at a time; it
-  ///   takes the composition only by try_lock, so an Apply never delays it.
+  /// - Observation socket: observation sessions and the volatile trace.
+  /// - Component socket: Stop status and planning-job control read the
+  ///   stable Kernel and job table directly. Unchanged Stop reads move
+  ///   to the held reads thread. Component actions, recovery preflight,
+  ///   the component model and operator-alarm attention share this lane.
+  ///   It takes the composition only by try_lock.
   /// - Ordinary socket: operation controls (Reset,
   ///   acknowledgement), events, reads, Program selection and capture, cell
   ///   admission and recovery. It never waits for planning, submission
@@ -750,7 +745,7 @@ private:
   /// - Submission-ordered lane: requests whose Kernel entry takes submission
   ///   ordering (IsSubmissionOrdered), pick/place planning jobs among them:
   ///   their client is answered at accept, the outcome is read from the job
-  ///   table (PlanningJobTable) on the observation socket. One worker,
+  ///   table (PlanningJobTable) on the component socket. One worker,
   ///   FIFO in accept order, one in flight, as the single ordinary lane
   ///   executed them before.
   /// - Scene-read lane: projections that first read the live Scene revision
@@ -758,11 +753,12 @@ private:
   /// - Output lane: `set_io_output`, manual and Program alike. One worker,
   ///   FIFO in accept order, one in flight; the Kernel admits each write
   ///   when it starts, and a started write completes.
+  /// - Motion-trace lane: ordinary requests copy the volatile ring under
+  ///   its lock, then encode and write the snapshot on a dedicated worker.
   ///
   /// Cross-lane fences: Reset and recovery name the exact operation
   /// revision, or Stop id and generation they act on, and their clients issue
-  /// them only after reading that state
-  /// on the observation or component socket. A stale name is refused (the Program
+  /// them only after reading that state. A stale name is refused (the Program
   /// owner also refuses a cycle Reset while its Stop is not terminal); a
   /// Kernel Reset of a participant still stopping hard-stops it first, so no
   /// ordering of the sockets lets Reset restart motion or release a newer Stop. Alarm
@@ -820,7 +816,7 @@ private:
 
   /// Pick/place planning jobs (OD-213 (1)). A job is accepted at once and
   /// planned on the submission-ordered lane; read, cancel and release are
-  /// served on the observation socket, memory only (on the ordinary socket a
+  /// served on the component socket, memory only (on the ordinary socket a
   /// value publication waiting for the submission lock can hold them for a
   /// whole plan). A Stop never reaches a job; a Program Reset claim, a reset-position
   /// move and an accepted Reset preempt every job (their own reasons, as for

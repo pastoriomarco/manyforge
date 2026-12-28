@@ -666,7 +666,7 @@ class FakeCore:
 
     def source_model_projection(self) -> dict[str, Any]:
         return {
-            "schema_version": "manyforge.source_model_projection.v4",
+            "schema_version": "manyforge.source_model_projection.v5",
             "retained_bundle_id": "bundle.1",
             "graph_revision": "graph.1",
             "components": [],
@@ -2380,7 +2380,7 @@ def test_runtime_manager_scene_alarm_history_and_health_are_thin_reads() -> None
             "manyforge.node_environment_projection.v4"
         )
         assert context["source_model"]["schema_version"] == (
-            "manyforge.source_model_projection.v4"
+            "manyforge.source_model_projection.v5"
         )
         urdf = client.get("/api/viewer-model/urdf")
         assert urdf.status_code == 200
@@ -5247,7 +5247,7 @@ def test_skills_routes_use_exact_selected_environment_and_never_execute():
             },
             "program_context": {
                 "api_version": "manyforge.program.v5", "program_profile": "manyforge-cell-v1",
-                "catalog": {"api_version": "manyforge.node_catalog.v4", "content_version": "5.2.0"},
+                "catalog": {"api_version": "manyforge.node_catalog.v4", "content_version": "5.3.0"},
             },
         }
         result = client.post("/api/skills/expand", json=body)

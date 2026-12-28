@@ -22,6 +22,7 @@
 
 #include "activation_deployment_compiler_internal.hpp"
 #include "content_identity_internal.hpp"
+#include "gripper_only_retention_fixture.hpp"
 #include "lite6_controllable_retention_fixture.hpp"
 #include "problem_actual_test.hpp"
 #include "retained_bundle_internal.hpp"
@@ -775,6 +776,28 @@ void SecondArmIsTheArmOfFirstWithACustomTcp(CanonicalValue::Object &graph) {
     }
     value = CanonicalValue(std::move(instances));
   }
+}
+
+TEST(ApplyComponentDelta, AddingMovingOrRemovingACustomTcpReplacesTheGripper) {
+  const auto build = [](void (*mapper)(CanonicalValue::Object &)) {
+    return Materialize(test::make_lite_gripper_only_retention_fixture(
+        test::kWithLifecycleOffers, "pneumatic", std::nullopt, "commanded", true, mapper,
+        test::map_gripper_tcp_component));
+  };
+  const auto stock = build(test::map_lite_gripper_only_graph);
+  const auto added = build(test::map_gripper_custom_tcp<30>);
+  const auto moved = build(test::map_gripper_custom_tcp<35>);
+  const auto check = [](const auto &from, const auto &to) {
+    const auto delta = derive_apply_component_delta(*from, *to, kNoSite);
+    ASSERT_TRUE(delta.valid());
+    const core::ControllableComponentId gripper{std::string(test::kLiteGripperComponentId)};
+    const auto &row = Row(delta, gripper);
+    EXPECT_EQ(row.disposition, ApplyComponentDisposition::kReplace);
+    EXPECT_TRUE(HasReason(row, kComponentSpecDescription));
+  };
+  check(stock, added);
+  check(added, moved);
+  check(moved, stock);
 }
 
 // The owner's identity holds what its process is launched with from its arm:

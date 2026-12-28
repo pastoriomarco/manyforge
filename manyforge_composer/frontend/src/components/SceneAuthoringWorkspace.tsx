@@ -13,6 +13,8 @@ import {
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
+import { HistoryPoseContext, HistoryPosePanel, useHistoryPose } from './HistoryPose';
+import { historyObjectGhosts } from '../state/historyObjectGhosts';
 import { api } from '../api/client';
 import { executionGroupScopes } from '../state/programExecutionGroups';
 import {
@@ -26,11 +28,13 @@ import { newRequestKey } from '../api/applicationIdentity';
 import { useCardPanelLayout } from '../hooks/useCardPanelLayout';
 import { SettingsSubheading } from './SettingsScope';
 import type { ProgramRuntimeController } from '../hooks/useProgramRuntime';
+import { useProgramRunKeyValues } from '../hooks/useProgramRunKeyValues';
 import type { RobotControlController } from '../hooks/useRobotControl';
 import {
   MotionControlSettings,
   ProgramKeysPanel,
   ProgramTransportControls,
+  useProgramMotionFailures,
   type DraftGroupVisibility,
 } from './ProgramRuntimePanel';
 import type { ReferenceSelectorFacts } from '../utils/referenceValidation';
@@ -63,6 +67,9 @@ import {
 } from '../state/sceneDetach';
 import {
   sampledPreviewRobotPresentation,
+  rejectedPosePresentation,
+  historicalRejectedPosePresentation,
+  withPreviewContacts,
   previewContactPresentation,
   candidateGripperPresentation,
   candidateToolPresentation,
@@ -1840,22 +1847,7 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
         currentMotionPreview?.receiptDigest ?? null, readyManifest, motionDescriptor, measured.linkTransforms);
     if (robot !== null && path !== undefined) {
       const contacts = previewContactPresentation(path, robotControl.state.previewSampleIndex, sourceValue, objects);
-      const contactLinks = contacts.links;
-      const linkTransforms = { ...robot.linkTransforms };
-      for (const name of Object.keys(contactLinks)) {
-        if (linkTransforms[name] === undefined && measured.linkTransforms[name] !== undefined) {
-          linkTransforms[name] = measured.linkTransforms[name];
-        }
-      }
-      const contactAttachments = sceneRuntimePresentation.attachedObjects.filter((item) => contacts.objects[item.object.scene_resource_id] !== undefined);
-      for (const attachment of contactAttachments) {
-        if (linkTransforms[attachment.carrierCompiledFrameName] === undefined
-            && measured.linkTransforms[attachment.carrierCompiledFrameName] !== undefined) {
-          linkTransforms[attachment.carrierCompiledFrameName] = measured.linkTransforms[attachment.carrierCompiledFrameName];
-        }
-      }
-      robot = { ...robot, linkTransforms, previewDefaultDisposition: contacts.defaultDisposition,
-        contactLinks, contactObjects: contacts.objects, contactAttachments };
+      robot = withPreviewContacts(robot, contacts, measured.linkTransforms, sceneRuntimePresentation.attachedObjects);
     }
     if (candidatePresentationAllowed && robotControl.state.phase === 'ready'
         && !robotControl.state.poseDragging && robot === null && path === undefined && capabilityPreview !== null
@@ -1893,6 +1885,39 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
       correctionGhost.receipt, readyManifest, correctionGhost.descriptor, measured.linkTransforms,
     );
   }, [correctionGhost, executionObservationPresentation, readyManifest]);
+  const previewOpen = ghost !== null || candidates?.robot != null || correctionRobot !== null
+    || robotControl.state.poseDragging || (robotControl.manualPanelVisible === true
+      && (robotControl.state.preview != null || robotControl.state.diagnosticPreview != null));
+  const { rejected, hideRejectedPose } = useProgramMotionFailures(programRuntime, robotControl, previewOpen);
+  const capture = programRuntime.state.run?.capture;
+  const rejectedRobot = useMemo(() => {
+    const status = robotControl.selectedStatus;
+    if (!rejected || !capture || !readyManifest || !status || !sourceValue || modelRetained || resetPresentationHeld
+      || programRuntime.applicationStartId !== status.applicationStartId
+      || candidateObservationEpoch(source.getLatestExecutionObservation(), status) === null) return null;
+    const measured = executionObservationPresentation.readMeasuredRobotPresentation();
+    return measured === null ? null : rejectedPosePresentation(rejected.facts, capture, status, readyManifest,
+      sourceValue, objects, measured.linkTransforms, sceneRuntimePresentation.attachedObjects);
+  }, [capture, executionObservationPresentation, modelRetained, objects, programRuntime.applicationStartId,
+    readyManifest, rejected, resetPresentationHeld, robotControl.selectedStatus,
+    sceneRuntimePresentation.attachedObjects, source, sourceValue]);
+  const review = useHistoryPose(previewOpen || robotControlHasActiveOperation(robotControl.state)
+    || programRuntime.state.run?.state === 'running');
+  const history = review.pose;
+  const historyStatus = robotControl.selectedStatus;
+  const historyReady = !programDraftPreview && !modelRetained && !resetPresentationHeld
+    && headlessState.transportStatus === 'connected' && headlessState.semanticStatus === 'current';
+  const historyRobot = useMemo(() => history?.failure && historyStatus && readyManifest && sourceValue
+    && historyReady && !rejectedRobot ? historicalRejectedPosePresentation(
+      history.failure, history.capture, historyStatus, readyManifest, sourceValue, objects) : null,
+  [history, historyStatus, readyManifest, sourceValue, historyReady, rejectedRobot, objects]);
+  const historyReason = history?.reason ?? (rejectedRobot ? 'A live rejection is being shown.'
+    : programDraftPreview ? 'Switch to the Applied Scene to view the recorded pose.'
+    : !historyReady || !historyStatus || !readyManifest || !sourceValue ? 'Applied model unavailable.'
+    : history?.capture?.graphRevision !== historyStatus.graphRevision
+      || history.capture.retainedBundleId !== historyStatus.retainedBundleId
+      ? 'Pose not shown: the Scenario changed since this move.'
+      : !historyRobot ? 'Recorded coordinates do not match the robot and tool.' : undefined);
   const dragReference = useRef<CandidateDragReference | null>(null);
   const readCandidateReference = () => {
     const status = robotControl.selectedStatus;
@@ -2146,6 +2171,7 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
   const draftGroupScopes = useMemo(() => draftProgram === null ? [] : executionGroupScopes(
     draftProgram.forest, Object.keys(draftProgram.execution_groups ?? {}),
   ), [draftProgram]);
+  const runValues = useProgramRunKeyValues(programRuntime, runtimeEnabled);
   const appliedHidden = programRuntime.state.applied?.program.viewer?.hidden_execution_groups;
   const appliedViewer = programRuntime.state.applied?.program.viewer;
   const differs = (read: (viewer: ProgramViewerMetadata | undefined) => unknown) => (
@@ -2188,6 +2214,7 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
       </section>
     )}>
     <StructuralViewer
+      targetObjectIds={runValues.targetObjectIds}
       viewerActive={active}
       onViewerPoseRateChange={source.setViewerPoseRateHz}
       manifest={viewerManifest}
@@ -2244,7 +2271,14 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
         robotControl.state.mode, robotControl.state.moveToDraft?.source,
         candidatePresentationAllowed, runtimeEnabled])}
       gizmo={gizmo}
-      candidateRobot={candidates?.robot ?? null}
+      candidateRobot={candidates?.robot ?? rejectedRobot ?? historyRobot}
+      historyPickEvidence={historyRobot ? history?.evidence : undefined}
+      historyPanel={review.selection ? {
+        close: review.close,
+        content: <HistoryPosePanel selection={review.selection} step={review.step} close={review.close}
+          reason={historyReason} missing={historyRobot
+            ? historyObjectGhosts(history?.evidence, visibleObjects, ownerSceneKnown).missing : []} />,
+      } : undefined}
       candidateTool={candidates?.tool ?? null}
       candidateRejected={robotControl.state.previewIssue !== null}
       correctionRobot={correctionRobot}
@@ -2299,7 +2333,7 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
           motionComponentIds={motionComponentIds}
         />
       )}
-      keysControlSurface={<ProgramKeysPanel enabled={runtimeEnabled} controller={programRuntime} onEditInitial={onEditKeyInitial} />}
+      keysControlSurface={<ProgramKeysPanel runValues={runValues} enabled={runtimeEnabled} controller={programRuntime} onEditInitial={onEditKeyInitial} />}
       robotControlBlocked={robotControl.state.phase === 'blocked'}
       robotMotionActive={robotControlHasActiveOperation(robotControl.state)}
       objectControlSurface={objectControlSurface(objectsEditable)}
@@ -2320,12 +2354,19 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
           rosDiscovery={rosDiscovery}
           onOpenViewerSettings={viewerSettings.open}
           viewerPreviewActive={viewerSettings.previewLayerActive}
+          onHideRejectedPose={rejectedRobot ? hideRejectedPose : undefined}
           resetReloadRequest={resetReloadRequest}
         />
       )}
       controlPanelSettings={<MotionControlSettings groups={draftGroupVisibility} />}
       programViewerPendingApply={programViewerPendingApply}
-      runtimeOverlay={runtimeOverlay}
+      runtimeOverlay={(
+        <HistoryPoseContext.Provider value={{ close: review.close, active: !!review.selection,
+          show: review.show && ((selection) => {
+          review.show?.(selection);
+          onInspectorMinimizedChange?.(false);
+        }) }}>{runtimeOverlay}</HistoryPoseContext.Provider>
+      )}
     />
     </Suspense>
   );

@@ -83,6 +83,9 @@ export const VIEWPORT_COLORS = {
   collision: '#ffb44a',
   collisionEmissive: '#6f2a12',
   error: '#ef766f',
+  /** Run target. Hue above the occupancy height ramp's 0–288 degrees. */
+  objectTarget: '#ff1493',
+  objectTargetEmissive: '#a60050',
   objectSelected: '#65d3f2',
   objectSelectedEmissive: '#144c62',
   objectAttached: '#5fa84a',

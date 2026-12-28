@@ -1,9 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:4383cd320650e3d2f293339d95043195d0cb1376cee601a65502cc28a512f15b
+program_revision: sha256:7b25e7b0722994c2f3848b5fc81478c7e394a5bb254a16bbd00cd5b2aabc1fae
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
-  content_version: 5.2.0
+  content_version: 5.3.0
 scene:
 - scene_resource_id: left_part
   shape:

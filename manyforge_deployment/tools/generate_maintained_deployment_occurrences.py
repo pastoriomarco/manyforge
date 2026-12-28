@@ -850,7 +850,7 @@ def tool_component_type_document(family: dict[str, Any]) -> dict[str, Any]:
                     for role in family.get("tcp_frame_role_ids", ["tcp"])
                 ],
                 "collision_body_roles": target_collision_body_roles(
-                    "tool_model", target_bodies
+                    "tool_model", target_bodies, optional_collision_body_role_ids(family)
                 ),
                 **({"grip_body_role_id": grip_body} if grip_body is not None else {}),
                 "capabilities": [

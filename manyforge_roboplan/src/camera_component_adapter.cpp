@@ -53,6 +53,16 @@ core::ComponentStream Stream(const std::string_view id, const core::ComponentLif
 
 }  // namespace
 
+void CameraInfoArrival::Record(const std::int64_t now_ns, const std::int64_t budget_ns) noexcept {
+  const auto previous = received_ns_.exchange(now_ns, std::memory_order_release);
+  if (previous == INT64_MIN || now_ns - previous > budget_ns) core::NotifyComponentChange();
+}
+
+std::optional<std::int64_t> CameraInfoArrival::Last() const noexcept {
+  const auto value = received_ns_.load(std::memory_order_acquire);
+  return value == INT64_MIN ? std::nullopt : std::optional<std::int64_t>(value);
+}
+
 CameraSettings camera_settings(const CanonicalValue &row, const std::string_view ros_namespace) {
   if (!row.is_object()) throw std::invalid_argument("the camera's adapter row is not an object");
   if (ros_namespace.empty() || ros_namespace.front() != '/')
@@ -104,7 +114,7 @@ core::ComponentState CameraComponentState(const CameraSettings &settings,
     state.fault = std::make_shared<const core::Fault>(std::move(fault));
   }
   if (settings.lane == "mock") return state;
-  const auto budget_ns = static_cast<std::int64_t>(settings.stream_budget_s * 1e9);
+  const auto budget_ns = settings.StreamBudgetNs();
   state.streams.push_back(
       Stream(kCameraColorStreamId, state.lifecycle, observed.color_received_ns, budget_ns, now_ns));
   state.streams.push_back(
@@ -187,6 +197,32 @@ core::ComponentState CameraComponentAdapter::State(const std::int64_t now_ns) co
     }
   }
   return state;
+}
+
+std::optional<std::int64_t> CameraComponentAdapter::NextStateChangeAt(
+    const std::int64_t now_ns) const {
+  if (!link_) return std::nullopt;
+  std::shared_ptr<IComponentProcess> driver;
+  {
+    const std::lock_guard lock(mutex_);
+    if (handeye_stop_failure_ || stop_failure_ ||
+        (lifecycle_ != core::ComponentLifecycle::kPrepared &&
+         lifecycle_ != core::ComponentLifecycle::kEnabled))
+      return std::nullopt;
+    driver = driver_;
+  }
+  if (driver && driver->exited()) return std::nullopt;
+  // Stream() includes the last nanosecond of the budget. At an earlier
+  // deadline a continuing stream simply supplies its latest arrival.
+  const auto observed = link_->Observed();
+  const auto budget = settings_.StreamBudgetNs();
+  std::optional<std::int64_t> next;
+  for (const auto received : {observed.color_received_ns, observed.depth_received_ns}) {
+    if (!received || now_ns - *received > budget) continue;
+    const auto expires = *received + budget + 1;
+    if (!next || expires < *next) next = expires;
+  }
+  return next;
 }
 
 core::Result<void> CameraComponentAdapter::RetireProcess() {

@@ -552,9 +552,28 @@ export function newCollisionRule(
   });
 }
 
+/** Optional pad contacts follow the Draft even before the next Apply. */
+export function componentCollisionBodyIds(
+  profile: ComponentProfileFacts | undefined, row: JsonRecord | undefined, applied: string[] = [],
+): string[] {
+  const ids = (profile?.collisionBodyTargets ?? []).flatMap((target) => target.collisionBodyRoleIds);
+  ids.push(...applied);
+  if (!profile?.jawSlots || !row) return ids;
+  const jaws = collisionRuleRecord(collisionRuleRecord(row.model_source)?.jaw_geometry);
+  const stockPads = profile.collisionBodyTargets?.some((target) =>
+    Object.values(target.tcpContactBodyRoleIds).some((ids) => ids.includes('gripper_pads')));
+  const padded = Object.keys(profile.jawSlots).some((slot) => {
+    const pad = collisionRuleRecord(collisionRuleRecord(jaws?.[slot])?.pad);
+    return pad ? pad.removed !== true : stockPads;
+  });
+  if (!padded) return ids.filter((id) => id !== 'gripper_pads');
+  if (!ids.includes('gripper_pads')) ids.push('gripper_pads');
+  return ids;
+}
+
 /**
  * The collision bodies of the components of a Deployment Draft, from the
- * component catalog: one row per component and collision body id, sorted.
+ * component catalog and instance geometry: one row per component and collision body id, sorted.
  * A component whose profile the catalog does not describe contributes none.
  */
 export function draftCollisionBodies(
@@ -568,14 +587,12 @@ export function draftCollisionBodies(
     const componentId = row?.component_id;
     const profileId = row?.component_profile_id;
     if (typeof componentId !== 'string' || typeof profileId !== 'string') return [];
-    return (profiles[profileId]?.collisionBodyTargets ?? [])
-      .flatMap((target) => target.collisionBodyRoleIds)
-      .flatMap((bodyId) => {
-        const key = JSON.stringify([componentId, bodyId]);
-        if (seen.has(key)) return [];
-        seen.add(key);
-        return [{ component_id: componentId, collision_body_id: bodyId }];
-      });
+    return componentCollisionBodyIds(profiles[profileId], row ?? undefined).flatMap((bodyId) => {
+      const key = JSON.stringify([componentId, bodyId]);
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return [{ component_id: componentId, collision_body_id: bodyId }];
+    });
   }).sort((left, right) => (
     left.component_id.localeCompare(right.component_id)
     || left.collision_body_id.localeCompare(right.collision_body_id)

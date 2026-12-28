@@ -47,8 +47,8 @@ constexpr std::int64_t kMaximumBatchRecordBytes = 4LL * 1024LL * 1024LL;
 constexpr std::int64_t kWalRetainedBytes = 4LL * 1024LL * 1024LL;
 constexpr int kBusyTimeoutMilliseconds = 1000;
 constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
-// Six <=1024-byte identities, the integer times and fixed fields fit below
-// 48 KiB even with 6-byte JSON escapes.
+// Six <=1024-byte identities, a <=256-byte node type, the integer times and
+// fixed fields fit below 48 KiB even with 6-byte JSON escapes.
 constexpr std::size_t kMaximumSummaryBytes = 64U * 1024U;
 
 /// Retention classes (format 11), in partition order. Each class keeps at
@@ -798,10 +798,20 @@ std::string SummaryDigest(std::int64_t sequence, const std::string& event_digest
                                          summary);
 }
 
-std::string SummaryJson(const HistorianEvent& event, const std::optional<std::string>& clock) {
+CanonicalValue StoredSummary(const HistorianEvent& event, const std::optional<std::string>& clock) {
   // Clock regression is a later derived index flag, not immutable event data.
-  return content_identity::canonical_json(HistorianSummaryEventValue(
-      event, event.occurred_at_utc_ns, clock, false));
+  return HistorianSummaryEventValue(event, event.occurred_at_utc_ns, clock, false);
+}
+
+bool MatchesStoredSummary(const HistorianEvent& event, const std::string& stored) {
+  auto summary = StoredSummary(event, RecordedClockOwner(event));
+  if (content_identity::canonical_json(summary) == stored) return true;
+  // Node attempts stored before the summary gained the node type and result
+  // must still match the exact earlier projection and their original digest.
+  if (!summary.find_object_member("subject")) return false;
+  auto fields = std::move(summary).take_object();
+  std::erase_if(fields, [](const auto& field) { return field.first == "subject" || field.first == "outcome"; });
+  return content_identity::canonical_json(CanonicalValue(std::move(fields))) == stored;
 }
 
 CanonicalValue ReadStoredSummary(const Statement& row) {
@@ -1546,7 +1556,7 @@ private:
     const auto payload_digest = content_identity::sha256_digest(payload_json);
     const auto event_digest = content_identity::sha256_digest(event_json);
     const auto clock = RecordedClockOwner(event);
-    const auto summary_json = SummaryJson(event, clock);
+    const auto summary_json = content_identity::canonical_json(StoredSummary(event, clock));
     // Check before allocating a sequence. Duplicate delivery must neither
     // prune nor consume a lifetime sequence allowance.
     Statement existing(statements_, "SELECT event_digest FROM historian_events WHERE event_id=?");
@@ -2524,9 +2534,9 @@ private:
       // OD-497 (19): the watermark starts at the newest retained record.
       last_committed_sequence_.store(stored.sequence, std::memory_order_relaxed);
       AccumulateUsage(usage_, stored, retained.Integer(14), retained.Integer(17));
-      const auto summary = SummaryJson(stored.event, RecordedClockOwner(stored.event));
-      Require(summary == retained.Text(15) && SummaryDigest(retained.Integer(0), retained.Text(9),
-                                                            summary) == retained.Text(16),
+      const auto summary = retained.Text(15);
+      Require(MatchesStoredSummary(stored.event, summary) &&
+                  SummaryDigest(retained.Integer(0), retained.Text(9), summary) == retained.Text(16),
               "historian_storage_corrupt", "historian_events.summary_json",
               core::ProblemKind::integrity_failed);
     }

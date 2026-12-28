@@ -1301,7 +1301,7 @@ def test_perception_nodes_follow_spec_410_section_4_12() -> None:
     capability perception.part_list; Observe parts' best effort is opt-in;
     Mark part failed takes no reason."""
     catalog = NodeCatalog(CATALOG_PATH)
-    assert catalog.content_version == "5.2.0"
+    assert catalog.content_version == "5.3.0"
     expected = {
         "perception.observe_parts": (True, ("target", "outcome_key", "best_effort", "best_effort_budget_s")),
         "perception.select_next_part": (

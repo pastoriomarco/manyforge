@@ -186,6 +186,7 @@ function parseSourceModelOccurrence(
   exactKeysAt(
     record,
     [
+      'collision_bodies',
       'component_id',
       'coordinates',
       'links',
@@ -243,7 +244,22 @@ function parseSourceModelOccurrence(
   ) {
     return fail(`${path}.coordinates`, 'exact unique source/viewer coordinate bindings');
   }
+  const roles = new Set<string>();
+  const bodies = boundedArrayAt(record.collision_bodies, `${path}.collision_bodies`, 4096).map((item, index) => {
+    const rowPath = `${path}.collision_bodies[${index}]`;
+    const body = objectAt(item, rowPath);
+    exactKeysAt(body, ['collision_body_role_id', 'source_link_names'], rowPath);
+    const role = stringAt(body.collision_body_role_id, `${rowPath}.collision_body_role_id`);
+    const names = stringArrayAt(body.source_link_names, `${rowPath}.source_link_names`);
+    if (roles.has(role) || !names.length || new Set(names).size !== names.length
+      || names.some((name) => !viewerLinkBySource.has(name))) {
+      return fail(rowPath, 'unique role and distinct known source links');
+    }
+    roles.add(role);
+    return { collision_body_role_id: role, source_link_names: names };
+  });
   return {
+    collision_bodies: bodies,
     component_id: nullableStringAt(record.component_id, `${path}.component_id`),
     coordinates,
     links,
@@ -433,8 +449,8 @@ export function parseSourceModelProjection(value: unknown): SourceModelProjectio
     'sourceModel',
   );
   const schemaVersion = stringAt(record.schema_version, 'sourceModel.schema_version');
-  if (schemaVersion !== 'manyforge.source_model_projection.v4') {
-    return fail('sourceModel.schema_version', 'manyforge.source_model_projection.v4');
+  if (schemaVersion !== 'manyforge.source_model_projection.v5') {
+    return fail('sourceModel.schema_version', 'manyforge.source_model_projection.v5');
   }
   const source = objectAt(record.source, 'sourceModel.source');
   exactKeysAt(

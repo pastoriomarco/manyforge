@@ -608,15 +608,16 @@ TEST(RuntimeControlsRef6, EachAuditEventGoesToHistoryStampedAndTheRingIsUnchange
 
   const Object projection = rig.owner->RuntimeControlsObject();
   const auto &audit = Member(Member(projection, "runtime_controls").as_object(), "audit").as_array();
-  ASSERT_EQ(audit.size(), 4U);
+  ASSERT_EQ(audit.size(), 6U);
   std::vector<std::string> kinds;
   for (const auto &entry : audit)
     kinds.push_back(Member(entry.as_object(), "kind").as_string());
-  EXPECT_EQ(kinds, (std::vector<std::string>{"program_node_retry", "cycle_recovery_action_applied",
+  EXPECT_EQ(kinds, (std::vector<std::string>{"program_motion_failed", "program_node_retry",
+                                             "cycle_recovery_action_applied", "program_motion_failed",
                                              "manual_result_staged", "program_runtime_controls_reset"}));
 
-  EXPECT_EQ(audit[1],
-            Obj({{"event_revision", Int(2)},
+  EXPECT_EQ(audit[2],
+            Obj({{"event_revision", Int(3)},
                  {"kind", Text("cycle_recovery_action_applied")},
                  {"offer_id", Text(first_offer.offer_id)},
                  {"action_id", Text("retry_runtime_step")},
@@ -624,9 +625,14 @@ TEST(RuntimeControlsRef6, EachAuditEventGoesToHistoryStampedAndTheRingIsUnchange
                  {"node_attempt_id", Int(static_cast<std::int64_t>(first_offer.node_attempt_id))},
                  {"cycle_resumed", Flag(true)}}));
 
-  ASSERT_EQ(rig.records.events.size(), audit.size());
-  for (std::size_t i = 0U; i < audit.size(); ++i) {
-    const Object &entry = audit[i].as_object();
+  // A failed move is a live warning only: History has it on its node attempt.
+  CanonicalValue::Array recorded;
+  for (const auto &entry : audit)
+    if (Member(entry.as_object(), "kind") != Text("program_motion_failed"))
+      recorded.push_back(entry);
+  ASSERT_EQ(rig.records.events.size(), recorded.size());
+  for (std::size_t i = 0U; i < recorded.size(); ++i) {
+    const Object &entry = recorded[i].as_object();
     const Object &event = rig.records.events[i].as_object();
     EXPECT_EQ(Member(event, "program_run_id"), Int(7)) << i;
     EXPECT_EQ(Member(event, "event"), Member(entry, "kind")) << i;
@@ -655,7 +661,7 @@ TEST(RuntimeControlsRef6, EachAuditEventGoesToHistoryStampedAndTheRingIsUnchange
   rig.records.events[1] = CanonicalValue(std::move(event_copy));
   const Object after_mutation = rig.owner->RuntimeControlsObject();
   const auto &ring = Member(Member(after_mutation, "runtime_controls").as_object(), "audit").as_array();
-  EXPECT_EQ(Member(ring[1].as_object(), "offer_id"), Text(first_offer.offer_id));
+  EXPECT_EQ(Member(ring[2].as_object(), "offer_id"), Text(first_offer.offer_id));
 }
 
 // KEEP-AS-REFERENCE test_recovery_offer_is_stable_policy_filtered_and_generation_fenced:

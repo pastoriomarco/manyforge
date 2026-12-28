@@ -65,6 +65,15 @@ planning_failure(const ErrorDTO &error) {
   return DetailsOf<link::ErrorDetailsPlanningFailureT>(error);
 }
 
+void expect_collision_pair(const ErrorDTO &error, std::string_view a,
+                           std::string_view b) {
+  const auto *pair = planning_failure(error);
+  ASSERT_NE(pair, nullptr) << core::ErrorJson(error);
+  EXPECT_TRUE((pair->collision_body_a == a && pair->collision_body_b == b) ||
+              (pair->collision_body_a == b && pair->collision_body_b == a))
+      << core::ErrorJson(error);
+}
+
 /// The typed arm of the refusal a moving replacement reports.
 [[nodiscard]] const link::ErrorDetailsPlanningJobT *
 planning_job(const ErrorDTO &error) {
@@ -390,6 +399,11 @@ frame_relative_collision_projection(const ProcessFixture &fixture) {
   witness.owner_kind = CollisionOwnerKind::kSceneResource;
   witness.frame_id = "base";
   witness.pose = pose(base_from_carried);
+  // Only the second shape touches the carried box. Both must identify
+  // the witness body, even though the worker gives each its own name.
+  auto distant = box_geometry(witness.body_id, witness.owner_kind);
+  distant.local_pose = identity_pose(5.0);
+  witness.geometries.push_back(std::move(distant));
   witness.geometries.push_back(
       box_geometry(witness.body_id, witness.owner_kind));
 
@@ -1171,13 +1185,8 @@ TEST(ProcessContainedCandidateClientTest,
   const auto planned = client.compute(request(fixture), {});
   ASSERT_FALSE(planned.ok());
   EXPECT_TRUE(core::HasReason(planned.error(), core::ErrorReason::native_start_state_collision));
-  EXPECT_NE(planning_failure(planned.error())->collision_body_a.find(
-                "manyforge_scene_"),
-            std::string::npos);
-  EXPECT_NE(planning_failure(planned.error())->collision_body_b.find(
-                "manyforge_scene_"),
-            std::string::npos);
-  EXPECT_NE(core::ErrorJson(planned.error()).find("manyforge_scene_"),
+  expect_collision_pair(planned.error(), kCarriedFrameBodyId, kFrameWitnessBodyId);
+  EXPECT_EQ(core::ErrorJson(planned.error()).find("manyforge_scene_"),
             std::string::npos);
 }
 
@@ -1825,6 +1834,46 @@ contact_projection(const std::optional<std::string> &active_rule,
           std::move(policy), active_rule.has_value()};
 }
 
+TEST(ProcessContainedCandidateClientTest, RejectedGoalRetainsTheGripperPositionSentToTheWorker) {
+  SeparatedSceneRoots roots("contact-tool-sample");
+  auto fixture = make_contact_fixture(roots.package_root);
+  // A scalar drive outside the arm group. Rotation about the sphere's
+  // centre leaves the fixture's known collision unchanged.
+  auto urdf = read_text(fixture.model.urdf_path);
+  const auto start = urdf.find("<joint name=\"finger_mount\"");
+  ASSERT_NE(start, std::string::npos);
+  urdf.replace(start, urdf.find("</joint>", start) - start, R"(<joint name="peer_joint" type="revolute">
+<parent link="rotor"/><child link="finger"/><origin xyz="0.1 0 0"/>
+<axis xyz="0 0 1"/><limit lower="-1" upper="1" effort="1" velocity="1"/>)");
+  write_file(fixture.model.urdf_path, urdf);
+  fixture.model.joint_limits.push_back(RoboPlanJointLimitInput{
+      "peer_joint", std::vector<double>{-1.0}, std::vector<double>{1.0}, {1.0}, std::vector<double>{2.0}});
+  const OtherComponentOfTheCell gripper;
+  gripper.cell->Replace(std::make_shared<const CellModelStateSources>(CellModelStateSources{
+      {ControllableComponentId("gripper"), gripper.publication, gripper.stream_stale,
+       fixture.binding.controllable_component_id}}));
+  auto process_config = config(MANYFORGE_ROBOPLAN_CANDIDATE_WORKER_PATH);
+  process_config.require_retained_projection = true;
+  process_config.cell_model_state = gripper.cell;
+  process_config.clock = std::make_shared<FixedTestClock>();
+  ProcessContainedRoboPlanCandidateClient client(
+      fixture.model, fixture.binding, RoboPlanCandidateComputerConfig{0x1234U, 65'536U, 0.01}, process_config);
+  ASSERT_TRUE(client.select_retained_projection(contact_projection(std::nullopt)).ok());
+  const std::vector<std::string> names{"peer_joint"};
+  const std::vector<double> positions{0.017};
+  ASSERT_TRUE(gripper.publication->publish(ObservedRobotStateSourceKind::kCommandedState, names, positions, {},
+                                            900, 900).published);
+  const auto result = client.compute(request(fixture), {});
+  ASSERT_FALSE(result.ok());
+  ASSERT_TRUE(core::HasReason(result.error(), core::ErrorReason::native_goal_state_collision))
+      << core::ErrorJson(result.error());
+  const auto *details = planning_failure(result.error());
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->rejected_joint_names, fixture.binding.compiled_joint_names);
+  EXPECT_EQ(details->rejected_gripper_joint_names, names);
+  EXPECT_EQ(details->rejected_gripper_positions_si, positions);
+}
+
 TEST(ProcessContainedCandidateClientTest,
      RealWorkerContactSelectionAllowsOneMillimetreGoalAndDoesNotLeak) {
   SeparatedSceneRoots roots("contact-selected");
@@ -1859,11 +1908,49 @@ TEST(ProcessContainedCandidateClientTest,
     const auto strict = client.compute(request(fixture), {});
     ASSERT_FALSE(strict.ok()) << "rule=" << id.value_or("<none>");
     EXPECT_TRUE(core::HasReason(strict.error(), core::ErrorReason::native_goal_state_collision));
+    expect_collision_pair(strict.error(),
+                          "component/component-a/model/model-a/body/finger/collision/0",
+                          "scene/probe-object/shape/0");
   }
   selected = contact_projection("finger-contact");
   ASSERT_TRUE(client.select_retained_projection(selected).ok());
   result = client.compute(request(fixture), {});
   ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
+}
+
+TEST(ProcessContainedCandidateClientTest,
+     UnknownOrAmbiguousFrameKeepsNativeNameAndResolvesOtherBody) {
+  SeparatedSceneRoots roots("contact-ambiguous");
+  const auto fixture = make_contact_fixture(roots.package_root);
+  auto process_config = config(MANYFORGE_ROBOPLAN_CANDIDATE_WORKER_PATH);
+  process_config.require_retained_projection = true;
+  ProcessContainedRoboPlanCandidateClient client(
+      fixture.model, fixture.binding,
+      RoboPlanCandidateComputerConfig{0x1234U, 65'536U, 0.01}, process_config);
+  for (const bool ambiguous : {false, true}) {
+    SCOPED_TRACE(ambiguous);
+    auto selected = contact_projection("absent-rule");
+    auto builder = CollisionWorldSnapshotBuilder()
+                       .set_publisher_id("diagnostic-test")
+                       .set_revision_id(ambiguous ? 2U : 1U)
+                       .set_policy_overlay_content_hash(selected.policy->revision.content_hash);
+    for (auto body : selected.world->bodies) {
+      if (body.frame_id == "finger") {
+        if (!ambiguous) continue;
+        builder.add_body(body);
+        body.body_id = "component/component-a/model/model-a/body/alias/collision/0";
+        for (auto &geometry : body.geometries) geometry.body_id = body.body_id;
+      }
+      builder.add_body(std::move(body));
+    }
+    auto world = builder.build_shared();
+    ASSERT_TRUE(world.ok()) << core::ErrorJson(world.error());
+    selected.world = std::move(world.value());
+    ASSERT_TRUE(client.select_retained_projection(selected).ok());
+    const auto result = client.compute(request(fixture), {});
+    ASSERT_FALSE(result.ok());
+    expect_collision_pair(result.error(), "finger", "scene/probe-object/shape/0");
+  }
 }
 
 /// This process's live child PIDs (the spawned workers): every process whose
@@ -2239,17 +2326,6 @@ struct MapSolved final {
          (details->collision_body_a == name || details->collision_body_b == name);
 }
 
-/// The worker-scene name the client gives the map body `kMapBodyId`.
-[[nodiscard]] std::string projected_map_name() {
-  constexpr char kHex[] = "0123456789abcdef";
-  std::string name = "manyforge_scene_";
-  for (const unsigned char byte : kMapBodyId) {
-    name.push_back(kHex[(byte >> 4U) & 0x0fU]);
-    name.push_back(kHex[byte & 0x0fU]);
-  }
-  return name + "_geometry_0";
-}
-
 /// The cell's occupancy map body as part A's collision world carries it:
 /// stable id, its own owner kind, its geometry bound per query. Adjust here
 /// if part A's builder asks more of a map body.
@@ -2344,7 +2420,7 @@ void select_map_projection(Client &client) {
 /// makes it): its model can be replaced, its worker starts at the first
 /// request (a fixed model's starts at construction), and the map body comes
 /// with the selected projection (select_map_projection), as
-/// `projected_map_name()`.
+/// `kMapBodyId`.
 [[nodiscard]] ProcessContainedRoboPlanCandidateClient
 retained_map_client(const ProcessFixture &fixture) {
   auto process_config = config(MANYFORGE_ROBOPLAN_CANDIDATE_WORKER_PATH);
@@ -2562,7 +2638,10 @@ TEST(ProcessContainedCandidateClientTest,
   two_empty_revisions();
   select(map_world_projection("base", kTouching, false));
   const auto ik_forbidden = ik_with_map(client, fixture);
-  EXPECT_FALSE(ik_forbidden.result.ok());
+  ASSERT_FALSE(ik_forbidden.result.ok());
+  expect_collision_pair(ik_forbidden.result.error(),
+                        "component/component-a/model/model-a/body/finger/collision/0",
+                        "scene/probe-object/shape/0");
   EXPECT_EQ(ik_forbidden.map_revision, std::optional<std::uint64_t>(revision));
 
   EXPECT_EQ(child_pids(), workers);
@@ -2599,8 +2678,8 @@ TEST(ProcessContainedCandidateClientTest,
   const auto first = plan_with_map(client, fixture);
   EXPECT_EQ(first.map_revision, std::optional<std::uint64_t>(5U));
   ASSERT_FALSE(first.result.ok());
-  EXPECT_TRUE(collides_with_map(first.result.error(), projected_map_name()))
-      << core::ErrorJson(first.result.error());
+  expect_collision_pair(first.result.error(), kMapBodyId,
+                        "component/component-a/model/model-a/body/finger/collision/0");
 }
 
 // Without a map body in the model no map enters the scene and no request
@@ -2635,7 +2714,7 @@ TEST(ProcessContainedCandidateClientTest,
   const auto model_a = plan_with_map(client, fixture);
   EXPECT_EQ(model_a.map_revision, std::optional<std::uint64_t>(1U));
   ASSERT_FALSE(model_a.result.ok());
-  EXPECT_TRUE(collides_with_map(model_a.result.error(), projected_map_name()))
+  EXPECT_TRUE(collides_with_map(model_a.result.error(), kMapBodyId))
       << core::ErrorJson(model_a.result.error());
 
   // Model B: the same tool mounted 0.5 m above a new root, "cell_root".
@@ -2667,7 +2746,7 @@ TEST(ProcessContainedCandidateClientTest,
   const auto model_b_mapped = plan_with_map(client, fixture);
   EXPECT_EQ(model_b_mapped.map_revision, std::optional<std::uint64_t>(2U));
   ASSERT_FALSE(model_b_mapped.result.ok());
-  EXPECT_TRUE(collides_with_map(model_b_mapped.result.error(), projected_map_name()))
+  EXPECT_TRUE(collides_with_map(model_b_mapped.result.error(), kMapBodyId))
       << core::ErrorJson(model_b_mapped.result.error());
 }
 
@@ -3126,7 +3205,7 @@ TEST(ProcessContainedCandidateClientTest,
   const auto blocked = admit_and_plan(client.before_request());
   EXPECT_EQ(blocked.map_revision, std::optional<std::uint64_t>(occupied));
   ASSERT_FALSE(blocked.result.ok());
-  EXPECT_TRUE(collides_with_map(blocked.result.error(), projected_map_name()))
+  EXPECT_TRUE(collides_with_map(blocked.result.error(), kMapBodyId))
       << core::ErrorJson(blocked.result.error());
   ASSERT_EQ(recorded->offers.size(), 1U);
 
@@ -3137,7 +3216,7 @@ TEST(ProcessContainedCandidateClientTest,
   const auto replaced = admit_and_plan(prepared);
   EXPECT_EQ(replaced.map_revision, std::optional<std::uint64_t>(occupied));
   ASSERT_FALSE(replaced.result.ok());
-  EXPECT_TRUE(collides_with_map(replaced.result.error(), projected_map_name()))
+  EXPECT_TRUE(collides_with_map(replaced.result.error(), kMapBodyId))
       << core::ErrorJson(replaced.result.error());
   EXPECT_EQ(recorded->restores, 1);
   EXPECT_EQ(recorded->offers.size(), 1U);  // Restored, not offered.
@@ -3191,7 +3270,7 @@ TEST(ProcessContainedCandidateClientTest,
   const auto delivered = unadmitted();
   EXPECT_EQ(delivered.map_revision, std::optional<std::uint64_t>(occupied));
   ASSERT_FALSE(delivered.result.ok());
-  EXPECT_TRUE(collides_with_map(delivered.result.error(), projected_map_name()))
+  EXPECT_TRUE(collides_with_map(delivered.result.error(), kMapBodyId))
       << core::ErrorJson(delivered.result.error());
 
   // Again, but a newer offer is made (live) before the older map's restore.

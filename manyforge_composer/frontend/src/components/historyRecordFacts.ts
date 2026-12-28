@@ -1,5 +1,7 @@
+import { isFailedMove } from './historyNavigation';
 import type { HistorianEvent } from '../types/headless';
-import { ageText, codedErrorText, typedErrorText } from '../state/componentPresentation';
+import type { CollisionBodyLabel } from '../state/collisionBodyLabels';
+import { ageText, blockingPair, codedErrorText, hasPlanningPairCode, typedErrorText } from '../state/componentPresentation';
 import { humanizeReasonCode } from '../state/structuredError';
 
 // What a History record says, in words: the lines above the recorded event.
@@ -21,7 +23,7 @@ const counted = (count: number, one: string, many = `${one}s`): string => (
   `${count.toLocaleString('en-US')} ${count === 1 ? one : many}`);
 
 /** A recorded typed error as text; null when the value is none. */
-function errorText(value: unknown): string | null {
+function errorText(value: unknown, bodyLabel?: CollisionBodyLabel): string | null {
   const error = members(value);
   const code = text(error.code);
   if (code === null) return null;
@@ -35,12 +37,14 @@ function errorText(value: unknown): string | null {
   return typedErrorText({
     code,
     reason: text(error.reason),
+    // The pair is on the owning error, not its lean cause.
+    ...(hasPlanningPairCode(code) ? { details: members(error.details) } : {}),
     ...external(error),
     ...(causeCode === null ? {} : {
       cause: { code: causeCode, producer: text(cause.producer) ?? '', ...external(cause),
         ...(text(cause.reason) === null ? {} : { reason: text(cause.reason)! }) },
     }),
-  });
+  }, bodyLabel);
 }
 
 const COMMAND_NAMES: Readonly<Record<string, string>> = {
@@ -176,7 +180,9 @@ function callerLine(payload: Members): string[] {
 }
 
 /** What the record says, one line each; none for a record whose title already says it. */
-export function historyRecordLines(event: Pick<HistorianEvent, 'component' | 'eventType' | 'payload'>): string[] {
+export function historyRecordLines(
+  event: Pick<HistorianEvent, 'component' | 'eventType' | 'payload'>, bodyLabel?: CollisionBodyLabel,
+): string[] {
   const { component, eventType, payload } = event;
   const lines: string[] = [];
   if (payload.kind === 'command_finished') lines.push(...commandLines(payload));
@@ -197,11 +203,67 @@ export function historyRecordLines(event: Pick<HistorianEvent, 'component' | 'ev
     return typeof value === 'string' || typeof value === 'number' ? [`${label} ${value}`] : [];
   });
   // A Program run's end shows its error itself.
-  const error = payload.run_end == null ? errorText(payload.error) : null;
+  const error = payload.run_end == null ? errorText(payload.error, bodyLabel) : null;
   if (error !== null) lines.push(where.length === 0 ? error : `${where.join(' · ')}: ${error}`);
   for (const motion of rows(members(members(payload.journal_payload).intent).prepared_motion_diagnostics)) {
-    const replanned = errorText(motion.replan_error);
+    const replanned = errorText(motion.replan_error, bodyLabel);
     if (replanned !== null) lines.push(`First path rejected, planned again: ${replanned}`);
   }
   return [...lines, ...callerLine(payload)];
+}
+
+/** One saved attempt. Never look up a part by its id in today's Scene. */
+export function failedMoveLines(event: Pick<HistorianEvent, 'eventType' | 'payload'>): string[] {
+  const { eventType, payload } = event;
+  const attempt = members(payload.attempt);
+  const subject = text(payload.subject);
+  const node = text(attempt.node_instance_id);
+  if (!node || !isFailedMove(eventType, subject, payload.outcome)) return [];
+
+  const pose = members(attempt.rejected_pose);
+  const facts = members(attempt.pick_evidence);
+  const duration = number(attempt.duration_ms);
+  const lines = [node + (duration === null ? '' : ' · attempt duration ' + ageText(duration * 1e6))];
+  if (pose.joints !== undefined) {
+    const tool = members(pose.gripper_joints);
+    const names = tool.joint_names;
+    const values = tool.positions_si;
+    const paired = Array.isArray(names) && Array.isArray(values) && names.length > 0
+      && names.length === values.length && names.every(text) && new Set(names).size === names.length
+      && values.every(Number.isFinite);
+    if (!paired) lines.push('Gripper positions not recorded');
+  }
+  const tried = number(facts.attempted_count);
+  const total = number(facts.candidate_count);
+  if (tried !== null && total !== null && total > 0) lines.push(`Tried ${tried} of ${total} candidates`);
+  const error = members(payload.error);
+  const details = members(error.details);
+  // Pick and Place reports both number candidates from 1.
+  const index = number(pose.candidate_index) ?? number(details.candidate_index);
+  const stage = text(pose.stage) ?? text(details.failure_stage);
+  const roll = number(facts.roll_deg);
+  const direction = facts.straight_down === true ? 'Straight down'
+    : roll === null ? null : roll === 0 ? 'Slope matched' : `Roll ${roll > 0 ? '+' : ''}${roll}°`;
+  const detail = [index === null || index < 1 ? null : `Candidate ${index}`, stage?.replaceAll('_', ' '), direction]
+    .filter(Boolean).join(' · ');
+  if (detail) lines.push(detail);
+  for (const [label, object] of [['Target', members(facts.target)], ['Blocked by', members(facts.blocker)]] as const) {
+    const id = text(object.scene_resource_id);
+    if (!id) continue;
+    const position = members(members(object.pose_in_cell).position_m);
+    const xyz = [position.x_m, position.y_m, position.z_m].map(number);
+    const location = xyz.every((v): v is number => v !== null)
+      ? ' · cell XYZ ' + xyz.map((v) => (v * 1000).toFixed(1)).join(', ') + ' mm'
+      : ' · Object position not recorded';
+    lines.push(label + ' ' + id + location);
+  }
+  const { a, b } = blockingPair({ code: text(error.code) ?? '', reason: text(error.reason),
+    details });
+  const saved = [members(facts.target).scene_resource_id, members(facts.blocker).scene_resource_id];
+  if ([a, b].some((id) => {
+    if (typeof id !== 'string' || !id.startsWith('scene/')) return false;
+    const end = id.lastIndexOf('/shape/');
+    return end > 6 && !saved.includes(id.slice(6, end));
+  })) lines.push('Object position not recorded');
+  return lines;
 }

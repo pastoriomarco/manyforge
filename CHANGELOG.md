@@ -9,8 +9,32 @@ formats; such changes are listed explicitly.
 
 ## Unreleased
 
+### Added
+
+- Each PincOpen instance can use custom fingers and optional pads on either
+  jaw. Choose visual and collision meshes and set each pad's mounting pose
+  in [Jaw geometry](docs/authoring/GRIPPERS.md#change-pincopen-fingers-or-add-pads).
+  Scenarios that use `model_source.jaw_geometry` require this version.
+
 ### Fixed
 
+- The Workbench shows failed moves, pick and place plans and gripper commands
+  even when the Program handles the failure. Automatic retries include the
+  reason and retry count in the same warning. A blocked target appears as
+  a ghost while the warning is visible, or until a pause is resolved or the
+  operator hides the ghost. Manual previews take priority.
+  For a failed search the warning identifies the first named blocking pair,
+  including intermediate samples, and reports measured overlap when available.
+  Source model v5 exposes collision bodies on each component occurrence,
+  including passive components. Update Workbench and headless together.
+
+- A missing camera no longer blocks Load, Prepare or Enable on Sim or Real.
+  The Workbench updates stream warnings as feedback changes. Observe parts
+  waits for the operator to resume once perception is ready.
+
+- Stopping ManyForge no longer hangs for 30 seconds when a 3D view is open and the robot is still.
+- Scene masks now preserve open cavities and remove old occupied cells
+  touching recognized objects without expanding the clearing by sensor padding.
 - Instance segmentation could report one object twice, for example under two
   classes, and ManyForge then handled it as two parts. Each object is now
   reported once.
@@ -66,11 +90,20 @@ formats; such changes are listed explicitly.
 
 ### Added
 
+- Plan pick sequence can match a round part’s slope, optionally try straight
+  down, then sample a limited roll range. Node catalog 5.3.0 adds the optional
+  `synthesis.vertical_plane` setting. Existing Programs retain their search.
+
+- The 3D viewer highlights current Program targets through other objects and map cells.
+- During pick and place planning, the Workbench shows the robot and elapsed time.
+- While Observe parts runs, the Workbench shows the perception component and elapsed time.
+
 - PincOpen gripper component, with the Mock example
   `mock_lite6_pincopen_bin_picking`.
 
 ### Changed
 
+- Set read-only perception model folders in `model_folders` in the v4 site settings file. Unset `MANYFORGE_DEV_MODEL_ROOTS`.
 - The capped marker mesh moved. Repoint saved Scenarios that use the old path
   to `manyforge_example_models/models/markers/marker_capped.obj`.
 - Closing an ended operation is its own command, `close_operation`, between

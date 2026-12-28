@@ -82,6 +82,24 @@ detail::ActivationDeploymentIntent Parse(Array components, Array attachments) {
       Intent(std::move(components), std::move(attachments)), Captured());
 }
 
+TEST(ActivationJawGeometry, AcceptsTheMappingValidatedAtCapture) {
+  const auto parse = [](Value geometry) {
+    auto row = Physical("lite_gripper", false).as_object();
+    for (auto &[key, value] : row) {
+      if (key != "model_source") continue;
+      auto source = value.as_object();
+      source.emplace_back("jaw_geometry", std::move(geometry));
+      value = Value(std::move(source));
+    }
+    return Parse(Array{Physical("lite6_robot", true), Value(std::move(row))},
+                 Array{Mount()});
+  };
+  const auto mesh = Value(Object{{"mesh", Value(Object{{"path", Value("tip.stl")}})}});
+  const auto pad = Value(Object{{"visual", mesh}, {"collision", mesh}});
+  EXPECT_NO_THROW((void)parse(Value(Object{{"left", Value(Object{{"pad", pad}})}})));
+  EXPECT_THROW((void)parse(Value(Array{})), std::invalid_argument);
+}
+
 // OD-352, OD-357: a row's `model_source.parameters` (a parameter file, or
 // the parameters inline) replaces urdf, srdf and package_roots; its captured
 // model always has an SRDF.

@@ -8,18 +8,19 @@ import {
   ASSISTANT_TURN_IN_PROGRESS, PROGRAM_COMMAND_REASON, programPendingAfterProjection,
   type ProgramRuntimeController,
 } from '../hooks/useProgramRuntime';
+import { useProgramRunKeyValues } from '../hooks/useProgramRunKeyValues';
 import type { RobotControlController } from '../hooks/useRobotControl';
 import type {
   ProgramBindingDocument,
   ProgramRunStatus,
-  AutomaticRetryAuditEvent,
+  ProgramRunKeyValues,
+  MotionFailedAuditEvent,
   TakeoverFallbackAuditEvent,
   CycleRecoveryOffer,
   ProgramOperatorQuestion,
   ProgramRunStateName,
   RosDiscoveryStatus,
   RuntimeControlAuditEvent,
-  StructuredError,
 } from '../types/api';
 import type {
   RuntimeScaleControlSelector,
@@ -31,11 +32,8 @@ import {
   deriveTransportGuidance,
   MotionControlSettings,
   ProgramKeysPanel,
-  ProgramRunKeyValuesSection,
   ProgramRuntimePanel,
   ProgramTransportControls,
-  automaticRetryFailureText,
-  automaticRetryText,
   takeoverFallbackText,
   ioSourceAuditText,
   ioSourceUnavailableNodes,
@@ -218,6 +216,16 @@ function runtimeScaleStatus(
   };
 }
 
+function KeysWithViewer({ controller, open = true }: { controller: ProgramRuntimeController; open?: boolean }) {
+  const values = useProgramRunKeyValues(controller, true);
+  return (
+    <>
+      <output>{[...values.targetObjectIds].join(',')}</output>
+      {open && <ProgramKeysPanel enabled controller={controller} runValues={values} />}
+    </>
+  );
+}
+
 function controller(
   state: ProgramRunStateName = 'running',
   cycleState: ProgramRuntimeController['cycleState'] =
@@ -265,7 +273,7 @@ function controller(
           program_profile: 'manyforge-cell-v1',
           catalog: {
             api_version: 'manyforge.node_catalog.v4',
-            content_version: '5.2.0',
+            content_version: '5.3.0',
           },
           tree: {
             node_id: 'logic.check_condition',
@@ -282,7 +290,7 @@ function controller(
           graph_revision: `sha256:${'b'.repeat(64)}`,
           node_environment: {
             catalog_id: 'manyforge.default',
-            content_version: '5.2.0',
+            content_version: '5.3.0',
             catalog_digest: `sha256:${'a'.repeat(64)}`,
             environment_digest: `sha256:${'c'.repeat(64)}`,
           },
@@ -412,21 +420,19 @@ describe('Program runtime projection', () => {
     expect(markup).toContain('no Program');
   });
 
-  it('names each automatic retry in the runtime-control events', () => {
-    const retry = (attempt: number, cause: string, eventRevision: number): AutomaticRetryAuditEvent => ({
-      eventRevision,
-      kind: 'program_node_automatic_retry',
-      facts: {
-        nodeInstanceId: 'move', attempt, maxAttempts: 4, cause, delayS: 1, failure: null,
+  it('shows the failed node, part, typed error and any retry once in the audit', () => {
+    const failed: MotionFailedAuditEvent = {
+      eventRevision: 2, kind: 'program_motion_failed', facts: {
+        nodeInstanceId: 'pick_part.plan', nodeAttemptId: 8, sceneResourceId: 'bin_perception.part.1.8',
+        error: { code: 'test_failure', producer: 'kernel', reason: 'test_reason', details: {} },
+        retryNumber: 1, retryLimit: 3,
       },
-    });
-    const collision = retry(2, 'collision_stop_nominal', 2);
-    const planning = retry(3, 'planning_no_effect', 3);
-    expect(automaticRetryText(collision)).toBe('Attempt 2 of 4 for move after collision Stop');
-    expect(automaticRetryText(planning)).toBe('Attempt 3 of 4 for move after planning failed');
-    expect(automaticRetryText({ eventRevision: 4, kind: 'program_node_retry', facts: {} })).toBeNull();
+    };
     const base = controller();
-    const audit = [collision, planning];
+    const audit = [failed, {
+      ...failed, eventRevision: 3, facts: { ...failed.facts, nodeAttemptId: 9,
+        sceneResourceId: 'fixture', retryNumber: null, retryLimit: null },
+    }];
     type RuntimeControls = NonNullable<NonNullable<ProgramRuntimeController['state']['controls']>['runtimeControls']>;
     const withAudit: ProgramRuntimeController = {
       ...base,
@@ -439,8 +445,9 @@ describe('Program runtime projection', () => {
       },
     };
     const markup = renderToStaticMarkup(<ProgramRuntimePanel enabled controller={withAudit} />);
-    expect(markup).toContain('Attempt 2 of 4 for move after collision Stop');
-    expect(markup).toContain('Attempt 3 of 4 for move after planning failed');
+    expect(markup).toContain('pick_part.plan · part 1.8 · retry 1 of 3: test_failure: test_reason');
+    expect(markup).toContain('pick_part.plan · fixture: test_failure: test_reason');
+    expect(markup.match(/test_reason/g)).toHaveLength(2);
   });
 
   it('names each takeover fallback in the runtime-control events', () => {
@@ -573,50 +580,6 @@ describe('Program runtime projection', () => {
     expect(markup).not.toContain('Waiting for Run on move: Simulation not playing');
   });
 
-  it('shows the failed attempt in red before its retry, with the Kernel failure when there is one', () => {
-    const failed = (
-      failure: StructuredError | null,
-      cause = 'collision_stop_nominal',
-    ): AutomaticRetryAuditEvent => ({
-      eventRevision: 2,
-      kind: 'program_node_automatic_retry',
-      facts: {
-        nodeInstanceId: 'move', attempt: 2, maxAttempts: 4, cause, delayS: 1, failure,
-      },
-    });
-    const kernel: StructuredError = {
-      code: 'kernel_timeout', message: 'planner timed out', details: null, origin: null,
-    };
-    // The code is shown as the structured-error display humanises it.
-    expect(automaticRetryFailureText(failed(kernel)))
-      .toBe('Collision Stop on move: kernel timeout · planner timed out');
-    expect(automaticRetryFailureText(failed({ ...kernel, code: 'ik_failed' }, 'planning_no_effect')))
-      .toBe('Planning failed on move: ik failed · planner timed out');
-    // The cause alone when the owner has no Kernel failure.
-    expect(automaticRetryFailureText(failed(null))).toBe('Collision Stop on move');
-    expect(automaticRetryFailureText(failed(null, 'planning_no_effect'))).toBe('Planning failed on move');
-
-    const base = controller();
-    type RuntimeControls = NonNullable<NonNullable<ProgramRuntimeController['state']['controls']>['runtimeControls']>;
-    const withAudit: ProgramRuntimeController = {
-      ...base,
-      state: {
-        ...base.state,
-        controls: {
-          ...ordinaryMotionStopControls(),
-          runtimeControls: {
-            audit: [failed(kernel)],
-          } as unknown as RuntimeControls,
-        },
-      },
-    };
-    const markup = renderToStaticMarkup(<ProgramRuntimePanel enabled controller={withAudit} />);
-    const red = 'Collision Stop on move: kernel timeout · planner timed out';
-    const retry = 'Attempt 2 of 4 for move after collision Stop';
-    expect(markup).toContain(`<p class="inline-message severity-error">${red}</p>`);
-    expect(markup.indexOf(red)).toBeLessThan(markup.indexOf(retry));
-  });
-
   it('shows exact owner status without duplicating the standard commands', () => {
     const markup = renderToStaticMarkup(
       <ProgramRuntimePanel enabled controller={controller()} />,
@@ -653,7 +616,7 @@ describe('Program runtime projection', () => {
     halted.runnerAllows = vi.fn((kind: string) => kind !== 'program_runtime_blackboard_write');
     halted.runnerRefusal = vi.fn(() => 'program_run_state_halted');
     const markup = renderToStaticMarkup(
-      <ProgramKeysPanel enabled controller={halted} />,
+      <KeysWithViewer controller={halted} />,
     );
     // The key editor lives in the viewer's Keys panel, not in the run details.
     expect(renderToStaticMarkup(<ProgramRuntimePanel enabled controller={halted} />))
@@ -1954,9 +1917,15 @@ describe('Program runtime projection', () => {
     program.state.run!.origin = { kind: 'program_runner', nodeInstanceId: null, ownerApi: null };
     const robot = robotController();
     robot.currentStatus = statusFixture();
+    const hide = vi.fn();
     const [recovery] = deriveTransportGuidance({
       enabled: true, program, robot, motionActive: false, onReviewProgramRecovery: vi.fn(),
+      onHideRejectedPose: hide,
     });
+    const button = recovery.actions?.find((action) => action.id === 'hide-rejected-pose');
+    expect(button?.label).toBe('Hide rejected pose');
+    button?.run();
+    expect(hide).toHaveBeenCalledOnce();
     expect(recovery).toMatchObject({
       id: 'recovery.program',
       message: "Node request failed (Reference: component_frame 'tool0' of component 'arm'; "
@@ -2120,7 +2089,7 @@ describe('Program runtime projection', () => {
     const { createRoot } = await import('react-dom/client');
     const root = createRoot(node('div') as unknown as Element);
     try {
-      await act(() => { root.render(<ProgramKeysPanel enabled controller={program} />); });
+      await act(() => { root.render(<KeysWithViewer controller={program} />); });
       const chooseKey = (key: string) => act(() => {
         const target = { value: key };
         props(control((candidate) => Array.isArray(candidate.children)
@@ -3794,7 +3763,7 @@ describe('Program keys: current run values (OD-353)', () => {
   it('shows the values section in the Keys panel and says when no run is active', () => {
     const idle = controller('running');
     idle.state.run = null;
-    const markup = renderToStaticMarkup(<ProgramKeysPanel enabled controller={idle} />);
+    const markup = renderToStaticMarkup(<KeysWithViewer controller={idle} />);
     expect(markup).toContain('Key values');
     expect(markup).toContain('No run is active.');
     expect(idle.readRunKeyValues).not.toHaveBeenCalled();
@@ -3803,7 +3772,7 @@ describe('Program keys: current run values (OD-353)', () => {
       .not.toContain('Key values');
   });
 
-  it('reads the run values while mounted and again when the run projection changes', async () => {
+  it('shares reads across Keys and viewer, tracks value-only changes and clears targets between runs', async () => {
     const created: Record<string, unknown>[] = [];
     const document: Record<string, unknown> = {
       nodeType: 9, activeElement: null, defaultView: {},
@@ -3839,33 +3808,81 @@ describe('Program keys: current run values (OD-353)', () => {
       .filter((element) => Object.keys(element).some((name) => name.startsWith('__reactProps$')))
       .map((element) => props(element).children);
 
-    let value = 2;
-    const read = vi.fn(async (programRunId: number) => ({
-      programRunId, runRevision: 1, nodeStatusRevision: value,
-      keys: [{ key: 'count', type: 'int64', valueState: 'value' as const, value }],
-    }));
+    const targets = () => props(created.find((el) => el.tagName === 'OUTPUT')!).children;
+    const program = controller();
+    const run = program.state.run!;
+    const reads: { signal?: AbortSignal; finish: (keys: ProgramRunKeyValues['keys']) => void }[] = [];
+    program.readRunKeyValues = (programRunId, signal) => new Promise((resolve) => {
+      reads.push({
+        signal,
+        finish: (keys) => resolve({ programRunId, runRevision: 4, nodeStatusRevision: 2, keys }),
+      });
+    });
+    const target = (key: string, value: string) => ({
+      key, type: 'scene_resource', valueState: 'value' as const, value,
+    });
     const { act } = await import('react');
     const { createRoot } = await import('react-dom/client');
     const root = createRoot(node('div') as unknown as Element);
+    const render = (open: boolean) => act(() => {
+      root.render(<KeysWithViewer controller={program} open={open} />);
+    });
     try {
-      await act(() => {
-        root.render(<ProgramRunKeyValuesSection runId={7} refreshKey="7:1:2" read={read} />);
-      });
-      expect(read).toHaveBeenCalledTimes(1);
-      expect(read.mock.calls[0][0]).toBe(7);
+      await render(false);
+      expect(reads).toHaveLength(0);
+      await render(true);
+      expect(reads).toHaveLength(1);
+      await act(async () => reads[0]!.finish([{ key: 'count', type: 'int64', valueState: 'value', value: 2 }]));
       expect(cells()).toContain('2');
+      await render(false);
+      program.state.applied!.program.blackboard = {
+        namespaces: [],
+        keys: [{ key: 'part', type: 'scene_resource', access: 'read_write', persistence: 'run' }],
+      };
+      await render(false);
+      expect(reads).toHaveLength(2);
+      await render(true);
+      expect(reads).toHaveLength(2);
+      await act(async () => reads[1]!.finish([
+        target('part', 'green'), target('other', 'red'), target('duplicate', 'green'),
+        { key: 'label', type: 'string', valueState: 'value', value: 'blue' },
+        { key: 'unset', type: 'scene_resource', valueState: 'no_value' },
+        { key: 'large', type: 'scene_resource', valueState: 'omitted' },
+      ]));
+      expect(targets()).toBe('green,red');
+      expect(cells()).toContain('green');
+      run.valuesRevision++;
+      await render(true);
+      expect(reads).toHaveLength(3);
+      expect(targets()).toBe('green,red');
+      await act(async () => reads[2]!.finish([target('part', 'blue')]));
+      expect(targets()).toBe('blue');
+      expect(cells()).toContain('blue');
 
-      // The same projection is not read again; a changed one is.
-      await act(() => {
-        root.render(<ProgramRunKeyValuesSection runId={7} refreshKey="7:1:2" read={read} />);
-      });
-      expect(read).toHaveBeenCalledTimes(1);
-      value = 3;
-      await act(() => {
-        root.render(<ProgramRunKeyValuesSection runId={7} refreshKey="7:1:3" read={read} />);
-      });
-      expect(read).toHaveBeenCalledTimes(2);
-      expect(cells()).toContain('3');
+      for (const state of ['failed', 'stopped', 'succeeded'] as const) {
+        run.state = state;
+        run.runRevision++;
+        await render(false);
+        expect(targets()).toBe('blue');
+        await act(async () => reads.at(-1)!.finish([target('part', 'blue')]));
+        expect(targets()).toBe('blue');
+      }
+      run.nodeStatusRevision++;
+      await render(false);
+      const old = reads.at(-1)!;
+      program.state.run = { ...run, capture: { ...run.capture, programRunId: 2 } };
+      await render(false);
+      expect(targets()).toBe('');
+      expect(old.signal?.aborted).toBe(true);
+      await act(async () => old.finish([target('part', 'green')]));
+      expect(targets()).toBe('');
+      await act(async () => reads.at(-1)!.finish([target('part', 'orange')]));
+      expect(targets()).toBe('orange');
+      const count = reads.length;
+      program.state.run = null;
+      await render(false);
+      expect(targets()).toBe('');
+      expect(reads).toHaveLength(count);
     } finally {
       await act(() => { root.unmount(); });
       vi.unstubAllGlobals();

@@ -524,6 +524,69 @@ TEST(StatusStream, AnAuditAppendAloneIsProgressAndWithATransitionCritical) {
   }
 }
 
+// Retries share a node attempt. Both failures must reach the subscriber in
+// one delta, with their own whole errors, and survive a fresh snapshot.
+TEST(StatusStream, MoveWarningsCarryEachRetryAndWholeErrorInDeltasAndSnapshots) {
+  CycleRig rig;
+  rig.starter.capture = Capture(false);
+  std::optional<NodeAttempt> attempt;
+  LeafScript script = Waits(LeafScript::Kind::kWaitCommand);
+  script.on_enter = [&attempt](const NodeAttempt &entered) { attempt = entered; };
+  rig.engine.leaves.scripts["a"] = script;
+  WithClock(rig);
+  StreamCheck check(rig);
+  rig.Start();
+  ASSERT_TRUE(attempt.has_value());
+  RunOwner &owner = *rig.owner.run_owner();
+  const auto first = TypedError::Make("planning_failed", std::nullopt, {.external_text = std::string(1024U, 'x')});
+  const auto second = TypedError::Make("ik_failed", ErrorReason::native_ik_no_solution);
+  {
+    flatbuffers::FlatBufferBuilder builder;
+    const std::vector<std::string> names{"j1", "j2", "j3", "j4", "j5", "j6"};
+    const std::vector<double> angles{0.0, -0.5, 0.75, 0.25, 1.0, -1.5};
+    const auto joints = lk::CreateRejectedJointPositions(builder, builder.CreateVectorOfStrings(names),
+                                                          builder.CreateVector(angles));
+    const auto component = builder.CreateString("arm");
+    lk::RejectedPoseBuilder pose(builder);
+    pose.add_component_id(component);
+    pose.add_joints(joints);
+    builder.Finish(pose.Finish());
+    owner.OnAutomaticRetry(*attempt, first, 1U, 2U,
+                           flatbuffers::GetRoot<lk::RejectedPose>(builder.GetBufferPointer()));
+  }
+  owner.OnAutomaticRetry(*attempt, second, 2U, 2U);
+  ASSERT_NO_FATAL_FAILURE(check.Point());
+
+  const Object controls = Member(owner.RuntimeControlsObject(), "runtime_controls").as_object();
+  const auto &audit = Member(controls, "audit").as_array();
+  ASSERT_EQ(audit.size(), 2U);
+  for (std::size_t i = 0U; i < audit.size(); ++i) {
+    const auto &event = audit[i].as_object();
+    EXPECT_EQ(Member(event, "kind"), Text("program_motion_failed"));
+    EXPECT_EQ(Member(event, "node_instance_id"), Text("a"));
+    EXPECT_EQ(Member(event, "node_attempt_id"), IntegerValue(static_cast<std::int64_t>(attempt->node_attempt_id)));
+    EXPECT_TRUE(Member(event, "scene_resource_id").is_null());
+    EXPECT_EQ(Member(event, "retry_number"), IntegerValue(static_cast<std::int64_t>(i + 1U)));
+    EXPECT_EQ(Member(event, "retry_limit"), IntegerValue(2));
+    EXPECT_EQ(Canonical(Member(event, "error")), Canonical(ErrorValue(i == 0U ? first : second)));
+    if (i == 0U) {
+      const auto &pose = Member(event, "rejected_pose").as_object();
+      EXPECT_EQ(Member(pose, "component_id"), Text("arm"));
+      const auto &joints = Member(pose, "joints").as_object();
+      EXPECT_EQ(Member(joints, "joint_names").as_array().size(), 6U);
+      EXPECT_EQ(Member(joints, "positions_rad").as_array().at(5U), CanonicalValue(-1.5));
+    } else {
+      EXPECT_EQ(Find(event, "rejected_pose"), nullptr);
+    }
+  }
+
+  StatusStream late;
+  Applier applier;
+  ASSERT_NO_FATAL_FAILURE(applier.Apply(late.Snapshot(rig.owner)));
+  applier.Check(rig.owner);
+  EXPECT_FALSE(late.Prepare(rig.owner).has_value());
+}
+
 // A subscriber that connects while a run goes on gets it in its snapshot
 // (sequence 1), equal to the frame.
 TEST(StatusStream, ALateSubscribersSnapshotCarriesTheRunningRun) {

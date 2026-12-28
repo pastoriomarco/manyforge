@@ -98,8 +98,9 @@ Error ClearVolumes(const Config &config, const octomap::OcTreeStamped &tree,
     return Error::kNone;
   const Bounds bounds(config);
   for (std::size_t i = 0; i < bodies.size(); ++i) {
-    if (!bodies[i].clear_volume)
+    if (bodies[i].robot_body && !config.clear_robot_volume)
       continue;
+    const double half = bodies[i].robot_body ? 0.0 : config.resolution_m * 0.5;
     const auto &box = filter.Bounds()[i];
     const auto low = Coordinates(box[0]), high = Coordinates(box[1]);
     Key lo, hi;
@@ -109,8 +110,8 @@ Error ClearVolumes(const Config &config, const octomap::OcTreeStamped &tree,
       // centres can be just outside a non-grid-aligned cell boundary.
       const auto first = tree.coordToKey(bounds.first(a)),
                  last = tree.coordToKey(bounds.last(a));
-      const double left = std::max(low[a], tree.keyToCoord(first));
-      const double right = std::min(high[a], tree.keyToCoord(last));
+      const double left = std::max(low[a] - half, tree.keyToCoord(first));
+      const double right = std::min(high[a] + half, tree.keyToCoord(last));
       if (left > right) {
         intersects = false;
         break;
@@ -122,7 +123,8 @@ Error ClearVolumes(const Config &config, const octomap::OcTreeStamped &tree,
       continue;
     for (auto leaf = tree.begin_leafs_bbx(lo, hi); leaf != tree.end_leafs_bbx();
          ++leaf) {
-      if (leaf->getLogOdds() <= tree.getClampingThresMinLog())
+      if (leaf->getLogOdds() <= tree.getClampingThresMinLog() ||
+          (!bodies[i].robot_body && !tree.isNodeOccupied(*leaf)))
         continue;
       const auto base = leaf.getIndexKey();
       const auto width = 1U << (tree.getTreeDepth() - leaf.getDepth());
@@ -137,7 +139,8 @@ Error ClearVolumes(const Config &config, const octomap::OcTreeStamped &tree,
             const Key key(x, y, z);
             const Point centre{tree.keyToCoord(key[0]), tree.keyToCoord(key[1]),
                                tree.keyToCoord(key[2])};
-            if (!filter.ContainsRobot(i, centre))
+            if (bodies[i].robot_body ? !filter.ContainsBody(i, centre)
+                                     : !filter.TouchesVoxel(i, centre, half))
               continue;
             cells.insert_or_assign(key, Evidence::kBody);
             if (cells.size() > config.max_nodes)
@@ -604,10 +607,42 @@ Error Map::Clear(std::int64_t stamp_ns) {
   return Error::kNone;
 }
 
+std::optional<Error> Map::ClearScene(std::span<const Body> bodies) {
+  if (bodies.empty() || !working_.size())
+    return Error::kNone;
+  if (std::any_of(bodies.begin(), bodies.end(),
+                  [](const Body &body) { return body.robot_body; }))
+    return Error::kInvalidInput;
+  SelfFilter filter;
+  if (!filter.Prepare(bodies, 0.0, 1.0))
+    return Error::kInvalidInput;
+  Cloud cells;
+  const auto error = ClearVolumes(config_, working_, bodies, filter, cells);
+  // Pending rays may already have cleared the working tree while a
+  // reader still sees an older occupied revision.
+  if (error != Error::kNone || (cells.empty() && !pending_))
+    return error;
+  // Splitting a pruned leaf may need nodes. Never evict unrelated hits
+  // to make room, or change the working tree without a publication slot.
+  if (!entire_box_fits_ && Required(working_, cells, config_.max_nodes))
+    return Error::kCapacityExceeded;
+  const auto slot = Available();
+  if (!slot)
+    return std::nullopt;
+  for (const auto &cell : cells) {
+    auto *leaf = working_.setNodeValue(cell.first, working_.getClampingThresMinLog(), true);
+    leaf->setTimestamp(0);
+  }
+  Compact();
+  // Include any pending image, without advancing the image/expiry clock.
+  Publish(*slot, PlainCopy(working_), pending_stamp_);
+  pending_ = false;
+  return Error::kNone;
+}
+
 Updater::Updater(Map &map, SensorConfig sensor)
     : map_(map), sensor_(sensor), filter_(std::make_unique<SelfFilter>()) {
-  if (map.config_.clear_robot_volume &&
-      (sensor.padding_m != 0 || sensor.scale != 1))
+  if (sensor.padding_m != 0 || sensor.scale != 1)
     unpadded_ = std::make_unique<SelfFilter>();
 }
 Updater::~Updater() = default;
@@ -627,7 +662,10 @@ Error Updater::Insert(const Point &origin, std::span<const Point> points,
   if (result != Error::kNone)
     return result;
   const auto &config = map_.config_;
-  if (config.clear_robot_volume && !bodies.empty()) {
+  if (!bodies.empty() &&
+      (config.clear_robot_volume ||
+       std::any_of(bodies.begin(), bodies.end(),
+                   [](const Body &body) { return !body.robot_body; }))) {
     if (unpadded_ && !unpadded_->Prepare(bodies, 0.0, 1.0))
       return Error::kInvalidInput;
     result = ClearVolumes(config, tree, bodies, unpadded_ ? *unpadded_ : filter,

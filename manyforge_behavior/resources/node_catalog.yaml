@@ -1,8 +1,8 @@
 # Built-in node catalog. Edit the entries here, then run manyforge_behavior/scripts/generate_effective_node_catalog.py to refresh catalog_digest.
 api_version: manyforge.node_catalog.v4
-content_version: 5.2.0
+content_version: 5.3.0
 catalog_id: manyforge_builtin
-catalog_digest: sha256:e60871b4108a77c38f774b6b98b22b87678b90a6fb653459287ad2a935e0b9a9
+catalog_digest: sha256:3b8d28e0c36372459710846c18e05044c349fb860c637995e63f5d53f1fb2001
 schema_types:
   tcp_selector:
     type: object
@@ -575,6 +575,32 @@ schema_types:
         items:
           type: float
         length: 3
+  vertical_plane:
+    type: object
+    description: Align a grasp to a part with one continuous symmetry axis.
+    additional_properties: false
+    required:
+    - include_straight_down
+    - max_roll_deg
+    - roll_step_deg
+    properties:
+      include_straight_down:
+        type: bool
+        description: Also try straight down after matching the slope, keeping the
+          heading.
+      max_roll_deg:
+        type: float
+        description: Maximum roll to either side of the slope-matched grasp. Zero
+          disables roll.
+        constraints:
+          min_inclusive: 0.0
+          max_inclusive: 180.0
+      roll_step_deg:
+        type: float
+        description: Positive roll increment in degrees. Only full steps within the
+          limit are tried.
+        constraints:
+          min_exclusive: 0.0
   pick_synthesis:
     type: object
     description: 'Settings for generating pick candidates: pick and approach offset
@@ -621,10 +647,14 @@ schema_types:
         type: float
         description: 'Sampling step in degrees, above 0. Applies to rotation offsets
           when force_vertical_pick is false and to continuous symmetry rolls of a
-          part grasp set regardless of force_vertical_pick. Omitted: 15.'
+          part grasp set unless vertical_plane is selected. Omitted: 15.'
         default: 15.0
         constraints:
           min_exclusive: 0.0
+      vertical_plane:
+        schema_ref: '#/schema_types/vertical_plane'
+        description: Match the part slope in its vertical plane instead of sampling
+          a full turn.
       force_vertical_pick:
         type: bool
         description: 'When true, the default grasp uses a vertical-down orientation

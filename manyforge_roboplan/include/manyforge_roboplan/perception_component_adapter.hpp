@@ -235,12 +235,13 @@ class IPerceptionActionLink {
   /// (latched `status`, CONFIGURATION_INVALID); none while it does not.
   /// Never waits.
   [[nodiscard]] virtual std::optional<std::string> ConfigurationInvalid() const = 0;
-  /// A normal status ends Prepare. AWAITING_CAMERA is progress only.
+  /// Normal and camera-waiting reports both end Prepare. Only a normal
+  /// report means the provider has finished constructing its graph.
   [[nodiscard]] virtual bool Reported() const = 0;
   [[nodiscard]] virtual bool AwaitingCamera() const = 0;
   /// Whether the provider's EstimateInstances server is discovered by the
-  /// host's action client (a graph read, never waits): Enable completes only
-  /// once a goal can reach it.
+  /// host's action client (a graph read, never waits). A normal Enable
+  /// waits for this. An early Enable leaves Observe unavailable until then.
   [[nodiscard]] virtual bool ServerReady() const = 0;
   /// Retires the provider's report the link holds (its latched `status`
   /// echo): Accepting() reads false, ConfigurationInvalid() none, and later
@@ -282,15 +283,20 @@ class IPerceptionTransforms {
       std::function<void(std::optional<PerceptionTransform>)> done) = 0;
 };
 
+/// An Enable during camera bootstrap persists while the provider starts.
+/// Observe still needs both acceptance and a matched action server.
+struct PerceptionAvailability {
+  bool enabled{};
+  bool camera_unavailable{};
+};
+
 /// The component's request path, shared by its adapter (lifecycle) and the
 /// host's perception element (observe).
 class IPerceptionRequests {
  public:
   virtual ~IPerceptionRequests() = default;
   [[nodiscard]] virtual const PerceptionSettings &Settings() const noexcept = 0;
-  /// Whether the component is enabled (OD-466 (8)): an observe while it is
-  /// not is refused `component_not_enabled`.
-  [[nodiscard]] virtual bool Enabled() const noexcept = 0;
+  [[nodiscard]] virtual PerceptionAvailability Availability() const noexcept = 0;
   /// Counts the component's Prepare and Recover: the element reads its
   /// observation start from the scene once per value (OD-465 (7)).
   [[nodiscard]] virtual std::uint64_t PreparedGeneration() const noexcept = 0;
@@ -323,7 +329,7 @@ class PerceptionRequests final : public IPerceptionRequests {
                      CameraStreams camera_streams = {});
 
   [[nodiscard]] const PerceptionSettings &Settings() const noexcept override { return settings_; }
-  [[nodiscard]] bool Enabled() const noexcept override;
+  [[nodiscard]] PerceptionAvailability Availability() const noexcept override;
   [[nodiscard]] std::uint64_t PreparedGeneration() const noexcept override;
   [[nodiscard]] PerceptionAnswer Observe(const PerceptionGoal &goal,
                                          std::stop_token cancel) override;
@@ -333,6 +339,8 @@ class PerceptionRequests final : public IPerceptionRequests {
   /// clears the latch, retires the old provider's report (ForgetReport) and
   /// counts the prepared generation.
   void SetEnabled(bool enabled);
+  /// The published flag remains latched. Admit no goals until startup finishes.
+  void EnabledBeforeCamera() noexcept;
   /// Local admission only. Retirement must also work after ROS shutdown.
   void DisableForRetirement() noexcept;
   /// The provider process an Observe watches for its exit (OD-478 Q6); null
@@ -360,7 +368,8 @@ class PerceptionRequests final : public IPerceptionRequests {
   std::shared_ptr<IPerceptionTransforms> transforms_;
   CameraStreams camera_streams_;
   mutable std::mutex mutex_;  // guards the four members below only
-  bool enabled_{};
+  enum class Enable { kDisabled, kNormal, kBeforeCamera };
+  Enable enable_{Enable::kDisabled};
   bool not_answering_{};
   std::uint64_t prepared_generation_{};
   std::shared_ptr<IComponentProcess> provider_;
@@ -372,7 +381,8 @@ class PerceptionRequests final : public IPerceptionRequests {
 /// `fault_provider_not_answering` (Recover restarts it); a provider that
 /// reports its configuration invalid → `perception_configuration_invalid`
 /// with its reason (OD-478 Q3; Recover restarts it); else `enabled` while
-/// the provider echoes that it accepts, `prepared` otherwise. Activity idle;
+/// the provider echoes acceptance or was enabled before camera startup,
+/// `prepared` otherwise. Activity idle;
 /// no streams on the Mock lane.
 [[nodiscard]] core::ComponentState PerceptionComponentState(
     bool process_started, const std::optional<std::string> &exit_reason, core::ExternalText output_tail,
@@ -388,14 +398,15 @@ inline constexpr std::string_view kPerceptionEngineBuildDetail = "engine_build";
 /// engines (each builder line shown as the detail `engine_build`), then
 /// start the container; a `provider_launch` row starts the process. Prepare
 /// and Recover then wait for the provider's first status report (OD-478 Q2:
-/// the model is loaded), the provider's exit or a Stop, with no time limit;
+/// normal status or waiting for the camera), exit or Stop, with no time limit;
 /// a report of an invalid configuration fails them
 /// `perception_configuration_invalid` (the provider keeps running and the
 /// component faults, Q3).
 /// `enable`/`disable` switch the enable flag and wait, on the action's
 /// thread, until the provider reports it (accepting with its server
-/// discovered, or no longer accepting), the provider exits, or a Stop
-/// interrupts it (no time limit, OD-214); an Enable that does not complete
+/// discovered, or no longer accepting). Enable also succeeds during camera
+/// bootstrap without admitting observations. A provider exit or a Stop
+/// interrupts the wait (no time limit, OD-214); an Enable that does not complete
 /// withdraws its flag. An Enable while the provider reports its
 /// configuration invalid fails `perception_configuration_invalid` with the
 /// provider's reason (OD-477; the provider keeps running, Prepare or Recover
@@ -429,7 +440,6 @@ class PerceptionComponentAdapter final : public core::IComponentAdapter, public 
   std::shared_ptr<const core::ErrorDTO> stop_failure_;  // cleared only after a successful Recover stop
   /// The engine builder's last line while a build runs; empty otherwise.
   std::string engine_build_;
-  bool preparing_provider_{};
 };
 
 }  // namespace manyforge::roboplan_backend

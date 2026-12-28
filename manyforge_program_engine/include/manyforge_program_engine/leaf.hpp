@@ -192,6 +192,9 @@ class LeafContext {
   [[nodiscard]] virtual const KeptFact *LatestFact(const FactKey &key) const = 0;
   /// Ends the routing of a request sent with `facts_follow_result`.
   virtual void ReleaseRequest(RequestRef request) = 0;
+  /// The failed operation closed for a retry within this attempt.
+  virtual void OnAutomaticRetry(const NodeFailure &, std::uint64_t, std::uint64_t,
+                                const link::RejectedPose *) {}
   /// Whether this motion has a blendable next edge in the live tree window.
   [[nodiscard]] virtual CommittedMotion *AdoptCommittedMotion() { return nullptr; }
   [[nodiscard]] virtual bool AllowMotionBlend() const { return false; }
@@ -227,6 +230,8 @@ struct PendingEffect {
 
 /// One node attempt's action. A new object per attempt.
 struct AttemptInputs;
+struct RejectedPoseFacts;
+struct SavedPickEvidence;
 
 /// OD-673: what the attempt's own action knows of how it completed, for
 /// History (RunOwner: recorded in full, or counted when identical).
@@ -241,6 +246,8 @@ struct LeafHistoryFacts {
   /// Its timed wait (a Timer) ran its whole duration and ended it: its
   /// waiting is what it is for, compared like an outcome.
   bool timed_wait_completed{false};
+  std::shared_ptr<const RejectedPoseFacts> rejected_pose;
+  std::shared_ptr<const SavedPickEvidence> pick_evidence{};
 };
 
 class LeafAction {

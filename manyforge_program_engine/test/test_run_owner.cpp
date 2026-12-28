@@ -75,6 +75,9 @@ TEST(StopOutcomeOwner, AnOperatorStopIsRecordedOnceFromPushedFactsWithNoRequest)
   EXPECT_EQ(rig.engine.host.sent.size(), sent);  // the owner sent nothing for it
   EXPECT_EQ(rig.owner->state(), RunState::kInterventionRequired);
   EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "held");
+  const Object controls = Member(rig.owner->RuntimeControlsObject(), "runtime_controls").as_object();
+  EXPECT_TRUE(Member(controls, "audit").as_array().empty());
+  EXPECT_EQ(Member(controls, "runtime_control_revision"), IntegerValue(1));
 }
 
 // L243: nothing is recorded while the operation still runs or stops.
@@ -1303,6 +1306,30 @@ TEST(Simulation, AMotionNotStartedBecauseTheSimulationIsNotPlayingStopsItsGroups
   EXPECT_FALSE(rig.run->tree_end().has_value());  // not a failure
 }
 
+TEST(Observation, AnUngroupedObserveWaitsForReleaseWhenItsCameraIsMissing) {
+  OwnerRigOptions options;
+  options.builtin_all = true;
+  options.tool_observes = true;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  ASSERT_EQ(rig.Sent("observe").size(), 1U);
+  const auto request = rig.Sent("observe").front()->request_id;
+  rig.no_accepted_owed.insert(request);
+  Deliver(rig.engine.loop, RefusalFrame(LinkId::kExecutionHost, request, "perception_camera_unavailable",
+                                        {{"component_id", Text("bin_camera")}}));
+  rig.engine.Settle();
+  const auto stops = rig.Sent("stop_program_selection");
+  ASSERT_EQ(stops.size(), 1U);
+  const auto &stop = Member(stops.front()->members, "request").as_object();
+  EXPECT_EQ(Member(stop, "group_ids"), Arr({Text("all")}));
+  EXPECT_EQ(Member(stop, "stopped_by_node_instance_id"), Text("tool_move"));
+  EXPECT_EQ(rig.owner->NodeStatuses().at("tool_move"), "waiting");
+  EXPECT_FALSE(rig.run->tree_end().has_value());
+  rig.Scope({"arm_move", "tool_move"}, {}, 2U);
+  EXPECT_EQ(rig.Sent("observe").size(), 1U);
+  rig.Scope({}, {}, 3U);
+  EXPECT_EQ(rig.Sent("observe").size(), 2U);
+}
+
 // --- The S2.3 interfaces. ---
 
 // OD-450: the Kernel retires a completed operation itself: nothing is sent
@@ -1354,6 +1381,40 @@ TEST(AfterResult, TheSubmitsRouteEndsWithTheNode) {
 
 [[nodiscard]] CanonicalValue TriggerWriteFailed() {
   return Obj({{"code", Text("motion_trigger_write_failed")}, {"details", Obj({})}, {"producer", Text("kernel")}});
+}
+
+void ExpectOnlyArmWarning(const OwnerRig &rig, const CanonicalValue &attempt, const std::string &code) {
+  const Object controls = Member(rig.owner->RuntimeControlsObject(), "runtime_controls").as_object();
+  EXPECT_EQ(Member(controls, "runtime_control_revision"), IntegerValue(2));
+  const auto &audit = Member(controls, "audit").as_array();
+  ASSERT_EQ(audit.size(), 1U);
+  const auto &event = audit.front().as_object();
+  EXPECT_EQ(Member(event, "event_revision"), IntegerValue(1));
+  EXPECT_EQ(Member(event, "kind"), Text("program_motion_failed"));
+  EXPECT_EQ(Member(event, "node_instance_id"), Text("arm_move"));
+  EXPECT_EQ(Member(event, "node_attempt_id"), attempt);
+  EXPECT_EQ(Member(Member(event, "error").as_object(), "code"), Text(code));
+  EXPECT_TRUE(Member(event, "retry_number").is_null());
+  EXPECT_TRUE(Member(event, "retry_limit").is_null());
+}
+
+TEST(MotionWarnings, CollisionStopHandledByFallbackStillWarnsOnce) {
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, LateRigOptions());
+  const auto arm = rig.Submit("arm_move");
+  rig.Assessment(arm, "stopped", "runtime_collision");
+  rig.Result(arm, {{"outcome", Text("interrupted")},
+                   {"terminal_error", Obj({{"code", Text("execution_aborted")},
+                                           {"reason", Text("runtime_collision_fault")},
+                                           {"details", Obj({{"caused_by", CanonicalValue()}})},
+                                           {"producer", Text("kernel")}})}});
+  EXPECT_EQ(OutcomesOf(rig, "arm_move"), std::vector<std::string>{"interrupted"});
+  EXPECT_EQ(rig.Submits("tool_move"), 0U);
+  ASSERT_EQ(rig.Submits("free_move"), 1U);
+  rig.Result(rig.Submit("free_move"), {{"outcome", Text("succeeded")}});
+  EXPECT_EQ(rig.owner->state(), RunState::kSucceeded);
+  const auto *record = AttemptOf(rig, "arm_move");
+  ASSERT_NE(record, nullptr);
+  ExpectOnlyArmWarning(rig, Member(record->as_object(), "node_attempt_id"), "execution_aborted");
 }
 
 // D35: a motion's record lists every trigger, fired or not; an answer that
@@ -1428,6 +1489,7 @@ TEST(LateAnswers, ALateTriggerFailureFailsItsMotionInPlaceAndTheFallbackGoesOn) 
   EXPECT_EQ(rig.owner->NodeStatuses().at("tool_move"), "stopped");
   EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
   EXPECT_EQ(OutcomesOf(rig, "arm_move"), std::vector<std::string>{"succeeded"});
+  ExpectOnlyArmWarning(rig, arm_attempt, "motion_trigger_write_failed");
   // The Sequence failed with it; the Fallback's next child runs.
   ASSERT_EQ(rig.Submits("free_move"), 1U);
   rig.Result(rig.Submit("free_move"), {{"outcome", Text("succeeded")}});
@@ -1460,6 +1522,25 @@ void LateTriggerAnswer(OwnerRig &rig, const std::uint64_t motion, const std::str
   return {{"outcome", Text("stopped_by_earlier_failure")},
           {"caused_by", Obj({{"node_instance_id", Text(cause)},
                              {"node_attempt_id", *AttemptOf(rig, cause)->find_object_member("node_attempt_id")}})}};
+}
+
+TEST(MotionWarnings, PausedLateFailureWarnsOnlyForTheCausingAttempt) {
+  auto options = LateRigOptions();
+  options.arm_policy = RecoveryPolicy::kPauseForOperator;
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
+  const auto arm = rig.Submit("arm_move");
+  rig.Result(arm, FiredUnanswered());
+  const auto tool = rig.Submit("tool_move");
+  const auto *record = AttemptOf(rig, "arm_move");
+  ASSERT_NE(record, nullptr);
+  const CanonicalValue arm_attempt = Member(record->as_object(), "node_attempt_id");
+  LateTriggerAnswer(rig, arm, "failed", tool);
+  rig.Result(tool, StoppedBy(rig, "arm_move"));
+  EXPECT_EQ(rig.owner->state(), RunState::kInterventionRequired);
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "held");
+  EXPECT_EQ(OutcomesOf(rig, "tool_move"), std::vector<std::string>{"stopped_by_earlier_failure"});
+  EXPECT_EQ(rig.Submits("free_move"), 0U);
+  ExpectOnlyArmWarning(rig, arm_attempt, "motion_trigger_write_failed");
 }
 
 // D33, model §2.5 (only effects sent and the robot's position differ): a
@@ -1509,6 +1590,9 @@ TEST(LateAnswers, ALateFailureWithNoMotionStoppedEndsTheRunningNodeAndFailsTheCa
   EXPECT_EQ(OutcomesOf(rig, "tool_move"), std::vector<std::string>{"interrupted"});
   EXPECT_EQ(OutcomesOf(rig, "arm_move"), std::vector<std::string>{"succeeded"});
   ASSERT_EQ(rig.Submits("free_move"), 1U);
+  const auto *record = AttemptOf(rig, "arm_move");
+  ASSERT_NE(record, nullptr);
+  ExpectOnlyArmWarning(rig, Member(record->as_object(), "node_attempt_id"), "motion_trigger_write_failed");
 }
 
 // OD-621 (2): the cause ran in a Parallel that has joined since. The
@@ -2323,13 +2407,17 @@ TEST(Offers, ARetryOfTheOfferIsCountedAndAuditedInTheRuntimeControls) {
   ASSERT_TRUE(rig.progress.ended.contains(1U));
   EXPECT_FALSE(rig.progress.ended[1U].has_value());
   const Object controls = Member(rig.owner->RuntimeControlsObject(), "runtime_controls").as_object();
-  EXPECT_EQ(Member(controls, "runtime_control_revision"), IntegerValue(3));
+  EXPECT_EQ(Member(controls, "runtime_control_revision"), IntegerValue(4));
   EXPECT_EQ(Member(Member(controls, "retry_counts").as_object(), "tool_move"), IntegerValue(1));
   const auto &audit = Member(controls, "audit").as_array();
-  ASSERT_EQ(audit.size(), 2U);
-  EXPECT_EQ(Member(audit[0].as_object(), "kind"), Text("program_node_retry"));
-  EXPECT_EQ(Member(audit[1].as_object(), "kind"), Text("cycle_recovery_action_applied"));
+  ASSERT_EQ(audit.size(), 3U);
+  EXPECT_EQ(Member(audit[0].as_object(), "kind"), Text("program_motion_failed"));
+  EXPECT_EQ(Member(audit[0].as_object(), "node_instance_id"), Text("tool_move"));
+  EXPECT_EQ(Member(audit[0].as_object(), "event_revision"), IntegerValue(1));
+  EXPECT_EQ(Member(audit[1].as_object(), "kind"), Text("program_node_retry"));
   EXPECT_EQ(Member(audit[1].as_object(), "event_revision"), IntegerValue(2));
+  EXPECT_EQ(Member(audit[2].as_object(), "kind"), Text("cycle_recovery_action_applied"));
+  EXPECT_EQ(Member(audit[2].as_object(), "event_revision"), IntegerValue(3));
 }
 
 // runtime_controls.py `operator_question_offer`: one
@@ -2601,6 +2689,38 @@ struct BareOwner {
   RunnerKeyMinter keys;
   RunOwner owner;
 };
+
+TEST(MotionWarnings, HandledPickFailureNamesTheResolvedSelectionOnce) {
+  RunOwnerSetup setup;
+  setup.program_run_id = 9U;
+  setup.node_ids = {"plan"};
+  OwnedLeaf leaf;
+  leaf.node_id = "planning.plan_pick_sequence";
+  setup.leaves.emplace("plan", std::move(leaf));
+  BareOwner bare(std::move(setup));
+  bare.engine.leaves.scripts["plan"] = Waits(LeafScript::Kind::kWaitCommand);
+  auto &run = bare.engine.Open(9U, Leaf("plan"));
+  bare.owner.Attach(run);
+  const NodeAttempt attempt{9U, "plan", 1U, 0U};
+  bare.owner.OnLeafEntered(attempt);
+  params::PlanningPlanPickSequenceParameters authored;
+  authored.selected_object_id = "marker_3";
+  AttemptInputs inputs{std::move(authored), {}, {}};
+  link::ErrorDetailsOperationStopIn details;
+  details.sequence_id = "pick";
+  const auto failure = TypedError::Encode("no_feasible_candidate", details);
+  bare.owner.OnLeafFinished(attempt, LeafEnd::kFailed, false, &failure, &inputs);
+  const Object controls = Member(bare.owner.RuntimeControlsObject(), "runtime_controls").as_object();
+  const auto &audit = Member(controls, "audit").as_array();
+  ASSERT_EQ(audit.size(), 1U);
+  const auto &event = audit.front().as_object();
+  EXPECT_EQ(Member(event, "kind"), Text("program_motion_failed"));
+  EXPECT_EQ(Member(event, "scene_resource_id"), Text("marker_3"));
+  EXPECT_EQ(Member(event, "node_attempt_id"), IntegerValue(1));
+  EXPECT_EQ(Member(Member(event, "error").as_object(), "code"), Text("no_feasible_candidate"));
+  EXPECT_TRUE(Member(event, "retry_number").is_null());
+  EXPECT_TRUE(Member(event, "retry_limit").is_null());
+}
 
 TEST(FailurePause, SceneSelectionUnavailableUsesOnlyItsAuthoredUnavailablePolicy) {
   for (const std::string_view code : {"selection_candidates_unavailable",

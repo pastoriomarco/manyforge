@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 import re
 from typing import Any, Iterable, NoReturn
 
+from manyforge_behavior import jaw_geometry, parametric_tool
 from manyforge_behavior.canonical_artifact import (
     StrictArtifactError,
     canonical_json_bytes,
@@ -1065,7 +1066,7 @@ def validate_deployment_intent(value: Any, *, source: str) -> dict[str, Any]:
             _require_exact_fields(
                 model_source,
                 required={"urdf", "package_roots"},
-                optional={"srdf"},
+                optional={"srdf", "jaw_geometry"},
                 label=f"{label}.model_source",
             )
             package_roots = _require_object(
@@ -1091,6 +1092,20 @@ def validate_deployment_intent(value: Any, *, source: str) -> dict[str, Any]:
                 normalized_source["srdf"] = validate_source_reference(
                     model_source["srdf"], label=f"{label}.model_source.srdf"
                 )
+            if "jaw_geometry" in model_source:
+                from .component_catalog import profile_jaw_slots
+
+                profile_id = _require_id(
+                    component.get("component_profile_id"), f"{label}.component_profile_id"
+                )
+                try:
+                    slots = profile_jaw_slots(profile_id)
+                    if slots is None or "srdf" not in model_source:
+                        _fail(f"{label}.model_source.jaw_geometry requires jaw slots and an SRDF")
+                    jaw_geometry.validate_jaw_geometry(model_source["jaw_geometry"], slots)
+                except parametric_tool.ParametricToolError as error:
+                    _fail(f"{label}.model_source: {error}")
+                normalized_source["jaw_geometry"] = deepcopy(model_source["jaw_geometry"])
         frame_prefix = _require_frame_prefix(
             component.get("frame_prefix", ""), f"{label}.frame_prefix"
         )
@@ -1242,6 +1257,17 @@ def resolve_source_reference(reference: dict[str, str], *, project_root: Path) -
     return Path(normalized["external_path"])
 
 
+def jaw_meshes(intent: dict[str, Any]) -> Iterable[dict[str, Any]]:
+    """Mutable mesh references in a validated Deployment."""
+    for component in intent["components"]:
+        for slot in component.get("model_source", {}).get("jaw_geometry", {}).values():
+            for part in slot.values():
+                if part.get("removed") is True:
+                    continue
+                for kind in ("visual", "collision"):
+                    yield part[kind]["mesh"]
+
+
 def rebase_deployment_intent_sources(
     intent: dict[str, Any],
     *,
@@ -1254,6 +1280,12 @@ def rebase_deployment_intent_sources(
 
     normalized = validate_deployment_intent(intent, source="<Deployment intent>")
     result = deepcopy(normalized)
+    for mesh in jaw_meshes(result):
+        mesh["path"] = rebase_scene_mesh_path(
+            mesh["path"],
+            source_project_folder=source_project_root,
+            destination_project_folder=destination_project_root,
+        )
     for model in perception_workpiece_models(result):
         model["mesh_resource_uri"] = rebase_scene_mesh_path(
             model["mesh_resource_uri"],

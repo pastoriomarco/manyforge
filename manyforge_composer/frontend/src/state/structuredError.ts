@@ -1,7 +1,8 @@
 import type { FailureDetails, FailureOrigin, ProgramRunStatus, StructuredError } from '../types/api';
 import type { HistorianEventSummary } from '../types/headless';
 import { errorReferenceText, type ErrorReference } from './errorReference';
-import { ageText, codedErrorText, typedErrorText } from './componentPresentation';
+import type { CollisionBodyLabel } from './collisionBodyLabels';
+import { ageText, codedErrorText, hasPlanningPairCode, typedErrorText } from './componentPresentation';
 import { refusalMembershipConditionIds } from './operatorAlarmRefusal';
 
 /**
@@ -194,12 +195,19 @@ export function typedErrorDisplay(
     code: string; details: Record<string, unknown> | null; reference?: ErrorReference;
   },
   origin: FailureOrigin | null,
+  label?: CollisionBodyLabel,
 ): StructuredError {
   const historyReference = errorReferenceText(error.reference) ?? errorReferenceText(error.cause?.reference);
+  const details = scalarDetails(error.details);
+  if (label && details && hasPlanningPairCode(error.code)) {
+    for (const key of ['collision_body_a', 'collision_body_b']) {
+      if (typeof details[key] === 'string') details[key] = label(details[key]);
+    }
+  }
   return {
     code: error.code,
-    message: typedErrorText(error),
-    details: scalarDetails(error.details),
+    message: typedErrorText(error, label),
+    details,
     origin,
     ...(historyReference === null ? {} : { historyReference }),
   };
@@ -211,8 +219,9 @@ export function typedErrorDisplay(
  */
 export function runReason(
   run: Pick<ProgramRunStatus, 'error' | 'reasonCode' | 'origin'>,
+  label?: CollisionBodyLabel,
 ): StructuredError | null {
-  if (run.error !== null) return typedErrorDisplay(run.error, run.origin);
+  if (run.error !== null) return typedErrorDisplay(run.error, run.origin, label);
   return run.reasonCode === null ? null : typedErrorDisplay({ code: run.reasonCode, details: null }, run.origin);
 }
 

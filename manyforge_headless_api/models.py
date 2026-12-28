@@ -3182,6 +3182,12 @@ PickInlinePoseReferenceRequest = InlinePoseReferenceRequest
 PickOffsetReferenceRequest = MotionReferenceRequest
 
 
+class VerticalPlaneRequest(StrictRequest):
+    include_straight_down: bool
+    max_roll_deg: Annotated[float, Field(ge=0, le=180, allow_inf_nan=False)]
+    roll_step_deg: Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+
 class PickCandidateSynthesisRequest(StrictRequest):
     pick_offset_envelope: PickOffsetEnvelopeRequest = Field(
         default_factory=lambda: PickOffsetEnvelopeRequest(
@@ -3208,6 +3214,7 @@ class PickCandidateSynthesisRequest(StrictRequest):
     translation_step_m: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 0.01
     rotation_step_deg: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 15.0
     force_vertical_pick: bool = False
+    vertical_plane: VerticalPlaneRequest | None = None
     min_tcp_z_m: Annotated[float | None, Field(ge=0, allow_inf_nan=False)] = None
     maximum_candidate_count: Annotated[int, Field(ge=1, le=4096)] = 4096
     search_strategy: Literal["first_feasible", "best_cost"] = "first_feasible"

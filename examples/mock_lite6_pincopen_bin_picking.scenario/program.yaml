@@ -109,7 +109,7 @@
   },
   "catalog": {
     "api_version": "manyforge.node_catalog.v4",
-    "content_version": "5.2.0"
+    "content_version": "5.3.0"
   },
   "forest": [
     {
@@ -190,9 +190,7 @@
                                           {
                                             "a": [
                                               {
-                                                "collision_body_id": "gripper_fingers",
-                                                "component_id": "pincopen",
-                                                "kind": "collision_body"
+                                                "kind": "active_tcp_contact_bodies"
                                               }
                                             ],
                                             "b": [
@@ -327,9 +325,7 @@
                                           {
                                             "a": [
                                               {
-                                                "collision_body_id": "gripper_fingers",
-                                                "component_id": "pincopen",
-                                                "kind": "collision_body"
+                                                "kind": "active_tcp_contact_bodies"
                                               }
                                             ],
                                             "b": [
@@ -401,7 +397,7 @@
                                         },
                                         "touch_bodies": [
                                           {
-                                            "collision_body_id": "gripper_fingers",
+                                            "collision_body_id": "gripper_pads",
                                             "component_id": "pincopen"
                                           }
                                         ]

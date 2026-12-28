@@ -226,6 +226,59 @@ inline void map_lite_gripper_only_graph(CanonicalValue::Object &members) {
   for (auto &[_, value] : members) map(map, value);
 }
 
+// Match a TCP-equipped tool. The minimal fixture otherwise declares a
+// plain frame, which cannot own instance-specific TCPs.
+inline void map_gripper_tcp_component(CanonicalValue::Object &members) {
+  map_lite_gripper_only_component(members);
+  for (auto &[key, value] : members) {
+    if (key != "command_targets") continue;
+    auto targets = value.as_array();
+    auto target = targets.at(0).as_object();
+    for (auto &[name, row] : target) {
+      if (name != "frame_roles") continue;
+      auto frames = row.as_array();
+      auto frame = frames.at(0).as_object();
+      frame.emplace_back("tcp", CanonicalValue(true));
+      frames.front() = CanonicalValue(std::move(frame));
+      row = CanonicalValue(std::move(frames));
+    }
+    target.emplace_back("default_tcp_frame_role_id", CanonicalValue("tcp"));
+    targets.front() = CanonicalValue(std::move(target));
+    value = CanonicalValue(std::move(targets));
+  }
+}
+
+// Use a real gripper model with an instance-specific TCP and contact role.
+template <int OffsetMm>
+inline void map_gripper_custom_tcp(CanonicalValue::Object &members) {
+  map_lite_gripper_only_graph(members);
+  for (auto &[key, value] : members) {
+    if (key != "model_instances" && key != "controllable_components") continue;
+    auto rows = value.as_array();
+    auto fields = rows.at(0).as_object();
+    if (key == "model_instances") {
+      fields.emplace_back(
+          "custom_tcps",
+          CanonicalValue(CanonicalValue::Array{CanonicalValue(CanonicalValue::Object{
+              {"frame_role_id", CanonicalValue("long_pad_tcp")},
+              {"parent_link_name", CanonicalValue("link_tcp")},
+              {"pose_in_parent_link",
+               lite6_controllable_fixture_detail::translated_pose(OffsetMm * 0.001)},
+              {"contact_body_role_ids",
+               CanonicalValue(CanonicalValue::Array{CanonicalValue("gripper_collision")})}})}));
+    } else {
+      for (auto &[name, entry] : fields) {
+        if (name != "default_tcp") continue;
+        entry = CanonicalValue(CanonicalValue::Object{
+            {"command_target_id", CanonicalValue(std::string(kLite6GripperTargetId))},
+            {"frame_role_id", CanonicalValue("long_pad_tcp")}});
+      }
+    }
+    rows.front() = CanonicalValue(std::move(fields));
+    value = CanonicalValue(std::move(rows));
+  }
+}
+
 /// The Lite gripper as its own Mock ROS component: no arm binding,
 /// participant, seed or TCP limits, with its own gripper Stop policy.
 [[nodiscard]] inline Lite6ControllableRetentionFixture
@@ -234,7 +287,8 @@ make_lite_gripper_only_retention_fixture(
     std::string_view actuation_kind = "pneumatic",
     std::optional<double> dwell_s = std::nullopt,
     std::string_view output_mode = "commanded", bool gripper_feedback = false,
-    void (*graph_input_mapper)(CanonicalValue::Object &) = map_lite_gripper_only_graph) {
+    void (*graph_input_mapper)(CanonicalValue::Object &) = map_lite_gripper_only_graph,
+    void (*component_mapper)(CanonicalValue::Object &) = map_lite_gripper_only_component) {
   const auto structural = make_lite_gripper_structural_retention_fixture();
   return make_lite6_controllable_retention_fixture(
       false, false, 1U, {}, false, true, "resource", true,
@@ -242,7 +296,7 @@ make_lite_gripper_only_retention_fixture(
       true, std::nullopt, kLite6ArmTargetId, std::nullopt, std::nullopt, {},
       true, {}, "manyforge.provider.ros2_control", true, true, &structural,
       graph_input_mapper, false, actuation_kind, dwell_s, output_mode,
-      map_lite_gripper_only_component);
+      component_mapper);
 }
 
 }  // namespace manyforge::deployment::test

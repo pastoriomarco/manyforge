@@ -7,11 +7,11 @@
   "description": "Mock pneumatic Lite6 pick and place with grasp confirmation required on the lite_gripper tool. Close succeeds only if the mapped workpiece_grasped input is true when it completes; otherwise it fails with grasp_not_confirmed and nothing is attached. The Mock I/O device echoes the valve to that input after 100 ms, so the evidence is synthetic, not a physical grasp.",
   "members": {
     "deployment.yaml": "sha256:33eadff7e556a263cfa725028c823b1c5c362acb3f77a97e064cfc6729800dff",
-    "program.yaml": "sha256:e4eb085676d5eec007fe1b65311caf197ab1f15df9878e9b140c64c8d164d29b"
+    "program.yaml": "sha256:da64acff40befe74610e8822f63afca2030be268ee64883accc89b5073d95372"
   },
   "name": "mock_lite6_pneumatic_grasp_confirmation",
   "saved_status": {
-    "checked_content_digest": "sha256:8528159f4558eecf369f094151cb3f243a892c77078eea8eeb489df2a996f3cc",
+    "checked_content_digest": "sha256:4ad92fbbc7bca180e7cd3eee238ae75a015c899979104f92a8cafc8477fdab67",
     "last_known_status": "unknown",
     "manyforge_version": "0.5.0"
   },

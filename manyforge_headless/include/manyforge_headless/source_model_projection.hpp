@@ -14,7 +14,7 @@
 namespace manyforge::headless {
 
 inline constexpr std::string_view kSourceModelProjectionApiVersion =
-    "manyforge.source_model_projection.v4";
+    "manyforge.source_model_projection.v5";
 inline constexpr std::uint64_t kMaximumSourceModelProjectionBytes = 64ULL * 1024ULL * 1024ULL;
 
 /// One source-model projection refusal: its typed problem. The class and its

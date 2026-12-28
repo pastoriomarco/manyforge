@@ -8197,9 +8197,9 @@ private:
   }
 
   /// The host's ordinary command socket (`set_carried_object_lost`,
-  /// OD-537) and its observation socket (`read_stop`, OD-541).
+  /// OD-537) and its component socket (`read_stop`).
   static constexpr std::string_view kExecutionCommandSocket = "execution-command.sock";
-  static constexpr std::string_view kExecutionObservationSocket = "execution-observation.sock";
+  static constexpr std::string_view kExecutionComponentSocket = "execution-component.sock";
 
   /// One command on the host's socket `socket` (ExecutionCommand "MFXC" /
   /// ExecutionReply "MFXR", OD-470 (b): the host's one decoder): the verified
@@ -8600,7 +8600,7 @@ private:
   /// Planned application stop (OD-121 (7), (19); stop state model S17): one
   /// Halt on the Manager's urgent-control link (OD-541 (2): its Halt sender;
   /// RequestCarrierStop uses the same link), its acceptance waited for, then
-  /// one held `read_stop` on the host's observation socket (OD-541) with
+  /// one held `read_stop` on the host's component socket with
   /// `known_state: pending` (OD-499 (48), OD-214): the host answers when the
   /// Stop's state differs, on the Kernel's change; a `pending` answer reads
   /// again. No time limit (OD-187 (1), OD-306 (a)): the wait ends when the
@@ -8660,7 +8660,7 @@ private:
         read_stop.known_state = link::StopStatusState::pending;
         std::string read_reply;
         const auto &read = ExchangeExecutionCommand(
-            kExecutionObservationSocket, "Kernel Stop status", link::Command::read_stop,
+            kExecutionComponentSocket, "Kernel Stop status", link::Command::read_stop,
             &read_stop, read_reply, forced_end);
         if (!read.ok() || read.reply_type() != link::Reply::read_stop) {
           // The host answered the read with an error: the Stop's state

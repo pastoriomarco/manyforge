@@ -10,6 +10,7 @@
 #include <manyforge_core/types/strong_id.hpp>
 #include <manyforge_core/types/trajectory_dto.hpp>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -25,12 +26,20 @@ struct CellModelStateSource final {
   /// The component's stream-stale condition (the one that faults it). Empty:
   /// the component declares no stream, and its state is never stale.
   std::shared_ptr<const ComponentStreamStaleFlag> stream_stale{};
+  /// Only for a gripper selected by the retained flange binding.
+  std::optional<ControllableComponentId> gripper_of{};
 };
 
 /// Every component of the cell that publishes model coordinates (robots and
 /// model-backed grippers). One list serves every robot: a consumer binds it
 /// to its own coordinate vector and its own coordinates drop out.
 using CellModelStateSources = std::vector<CellModelStateSource>;
+
+/// Recover the complete mounted gripper from a rejected sample by name.
+/// Reads only the immutable publication layout, never a later observation.
+[[nodiscard]] std::vector<std::uint64_t> rejected_gripper_indices(
+    const CellModelStateSources& sources, const ControllableComponentId& robot,
+    std::span<const std::string> sample_names);
 
 /// A robot's reference to the cell's current source list. The list is
 /// immutable and replaced as a whole when the cell's components change.

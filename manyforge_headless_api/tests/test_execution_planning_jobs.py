@@ -2,7 +2,7 @@
 
 A plan is answered at acceptance with its job; the job's state, and its result
 once done, are read by name; cancel and release by name too. Nothing waits
-for the plan. The core sends the job commands on the host's control socket
+for the plan. The core sends the job commands on the host's component socket
 (``manyforge_headless/test/test_gateway_core.cpp``).
 """
 

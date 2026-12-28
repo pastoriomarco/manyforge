@@ -55,6 +55,20 @@ TEST(SiteSettings, CarriesAbsoluteProjectFoldersInFileOrder) {
   EXPECT_TRUE(both.project_folders().empty());
 }
 
+TEST(SiteSettings, ModelFoldersAreSeparateFromProjects) {
+  EXPECT_TRUE(ParseSiteSettings(kSample).model_folders().empty());
+  const auto settings = ParseSiteSettings(
+      R"({"schema":"manyforge.site.v4","project_folders":["/cells"],"model_folders":["/opt/models","/other models"]})");
+  EXPECT_EQ(settings.project_folders(), (std::vector<std::string>{"/cells"}));
+  EXPECT_EQ(settings.model_folders(), (std::vector<std::string>{"/opt/models", "/other models"}));
+  for (const auto *value : {R"("bad")", "null", "[7]", R"([""])", R"(["relative"])", R"(["/a","/a"])"}) {
+    const auto document = std::string(R"({"schema":"manyforge.site.v4","model_folders":)") + value + "}";
+    EXPECT_THROW(static_cast<void>(ParseSiteSettings(document)), SiteSettingsError) << document;
+  }
+  EXPECT_THROW(static_cast<void>(ParseSiteSettings(
+                   R"({"schema":"manyforge.site.v3","model_folders":[]})")), SiteSettingsError);
+}
+
 TEST(SiteSettings, RosIsVersionFourOnly) {
   EXPECT_NO_THROW(static_cast<void>(ParseSiteSettings(
       R"({"schema":"manyforge.site.v4","ros":{"middleware":"zenoh","domain_id":232,"discovery":"listed_hosts","hosts":["::1","other.example"],"interface":"eth0"}})")));

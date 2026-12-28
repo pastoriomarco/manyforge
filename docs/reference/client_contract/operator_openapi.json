@@ -3335,6 +3335,16 @@
             "exclusiveMinimum": 0.0,
             "title": "Translation Step M",
             "type": "number"
+          },
+          "vertical_plane": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerticalPlaneRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "title": "PickCandidateSynthesisRequest",
@@ -5448,6 +5458,33 @@
           "z_m"
         ],
         "title": "Vector3Request",
+        "type": "object"
+      },
+      "VerticalPlaneRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "include_straight_down": {
+            "title": "Include Straight Down",
+            "type": "boolean"
+          },
+          "max_roll_deg": {
+            "maximum": 180.0,
+            "minimum": 0.0,
+            "title": "Max Roll Deg",
+            "type": "number"
+          },
+          "roll_step_deg": {
+            "exclusiveMinimum": 0.0,
+            "title": "Roll Step Deg",
+            "type": "number"
+          }
+        },
+        "required": [
+          "include_straight_down",
+          "max_roll_deg",
+          "roll_step_deg"
+        ],
+        "title": "VerticalPlaneRequest",
         "type": "object"
       },
       "_SceneWorkspaceIdentity": {
@@ -9464,6 +9501,9 @@
             "minimum": 0,
             "type": "integer"
           },
+          "penetration_depth_m": {
+            "type": "number"
+          },
           "query_id": {
             "type": "string"
           },
@@ -9475,6 +9515,20 @@
             "type": "array"
           },
           "raw_diagnostics_total": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rejected_joint_indices": {
+            "items": {
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 1,
+            "type": "array"
+          },
+          "rejected_joint_indices_total": {
             "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
@@ -11828,13 +11882,42 @@
           "authored_failure_policy_parameter": {
             "type": "string"
           },
+          "candidate_index": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "classification": {
+            "type": "string"
+          },
+          "collision_body_a": {
+            "type": "string"
+          },
+          "collision_body_b": {
+            "type": "string"
+          },
+          "failure_stage": {
+            "type": "string"
+          },
+          "max_penetration_m": {
+            "type": "number"
+          },
           "operation_id": {
             "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
           },
+          "penetration_depth_m": {
+            "type": "number"
+          },
+          "required_clearance_m": {
+            "type": "number"
+          },
           "sequence_id": {
             "type": "string"
+          },
+          "signed_clearance_m": {
+            "type": "number"
           },
           "stop_event_id": {
             "maximum": 18446744073709551615,
@@ -12100,6 +12183,9 @@
           "peer_component_id": {
             "type": "string"
           },
+          "penetration_depth_m": {
+            "type": "number"
+          },
           "projection_status": {
             "$ref": "#/components/schemas/manyforge_link_ErrorDetailsInvalidRequestProjectionStatus"
           },
@@ -12108,6 +12194,30 @@
           },
           "reference_type": {
             "type": "string"
+          },
+          "rejected_joint_names": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 1,
+            "type": "array"
+          },
+          "rejected_joint_names_total": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rejected_positions_rad": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 1,
+            "type": "array"
+          },
+          "rejected_positions_rad_total": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
           },
           "required_action": {
             "$ref": "#/components/schemas/manyforge_link_ErrorDetailsInvalidRequestRequiredAction"
@@ -14214,6 +14324,7 @@
                     "invalid_selection_outcome",
                     "invalid_selection_response",
                     "manager_command_rejected",
+                    "perception_camera_unavailable",
                     "ros_transport_executor_failed"
                   ]
                 },
@@ -16181,6 +16292,7 @@
                         "invalid_selection_outcome",
                         "invalid_selection_response",
                         "manager_command_rejected",
+                        "perception_camera_unavailable",
                         "ros_transport_executor_failed",
                         "component_fault",
                         "component_process_stop_failed",
@@ -17048,6 +17160,7 @@
                     "invalid_selection_outcome",
                     "invalid_selection_response",
                     "manager_command_rejected",
+                    "perception_camera_unavailable",
                     "ros_transport_executor_failed"
                   ]
                 }
@@ -19010,6 +19123,7 @@
                         "invalid_selection_outcome",
                         "invalid_selection_response",
                         "manager_command_rejected",
+                        "perception_camera_unavailable",
                         "ros_transport_executor_failed",
                         "component_fault",
                         "component_process_stop_failed",
@@ -22747,7 +22861,9 @@
           "motion_replacement_goal_moved",
           "preparation_source_ended",
           "preparation_source_not_sent",
-          "preparation_source_stopping"
+          "preparation_source_stopping",
+          "native_ik_collision",
+          "pick_vertical_plane_axis_undefined"
         ],
         "type": "string"
       },
@@ -33773,10 +33889,16 @@
           "node_instance_id": {
             "type": "string"
           },
+          "pick_evidence": {
+            "$ref": "#/components/schemas/manyforge_link_PickEvidence"
+          },
           "program_run_id": {
             "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
+          },
+          "rejected_pose": {
+            "$ref": "#/components/schemas/manyforge_link_RejectedPose"
           },
           "resolved_inputs": {
             "$ref": "#/components/schemas/manyforge_link_P4ResolvedInputs"
@@ -39615,6 +39737,9 @@
           },
           {
             "$ref": "#/components/schemas/manyforge_link_P2AuditEvent_program_node_retry"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_P2AuditEvent_program_motion_failed"
           }
         ]
       },
@@ -39745,6 +39870,78 @@
           "node_instance_id",
           "node_attempt_id",
           "outcome"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_P2AuditEvent_program_motion_failed": {
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/manyforge_link_LinkError"
+          },
+          "event_revision": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "const": "program_motion_failed"
+          },
+          "node_attempt_id": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "node_instance_id": {
+            "type": "string"
+          },
+          "rejected_pose": {
+            "$ref": "#/components/schemas/manyforge_link_RejectedPose"
+          },
+          "retry_limit": {
+            "anyOf": [
+              {
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "retry_number": {
+            "anyOf": [
+              {
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scene_resource_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "event_revision",
+          "node_instance_id",
+          "node_attempt_id",
+          "scene_resource_id",
+          "error",
+          "retry_number",
+          "retry_limit"
         ],
         "type": "object"
       },
@@ -42331,10 +42528,16 @@
           "outcome": {
             "$ref": "#/components/schemas/manyforge_link_P4AttemptOutcome"
           },
+          "pick_evidence": {
+            "$ref": "#/components/schemas/manyforge_link_PickEvidence"
+          },
           "program_run_id": {
             "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
+          },
+          "rejected_pose": {
+            "$ref": "#/components/schemas/manyforge_link_RejectedPose"
           },
           "resolved_inputs": {
             "$ref": "#/components/schemas/manyforge_link_P4ResolvedInputs"
@@ -42861,6 +43064,44 @@
         ],
         "type": "object"
       },
+      "manyforge_link_PickEvidence": {
+        "additionalProperties": false,
+        "properties": {
+          "attempted_count": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "blocker": {
+            "$ref": "#/components/schemas/manyforge_link_PickSceneObject"
+          },
+          "candidate_count": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "roll_deg": {
+            "type": "number"
+          },
+          "scene_revision_id": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "straight_down": {
+            "type": "boolean"
+          },
+          "target": {
+            "$ref": "#/components/schemas/manyforge_link_PickSceneObject"
+          }
+        },
+        "required": [
+          "scene_revision_id",
+          "attempted_count",
+          "candidate_count"
+        ],
+        "type": "object"
+      },
       "manyforge_link_PickPlaceKind": {
         "enum": [
           "pick",
@@ -42917,6 +43158,9 @@
               }
             ]
           },
+          "pick_evidence": {
+            "$ref": "#/components/schemas/manyforge_link_PickEvidence"
+          },
           "plan": {
             "anyOf": [
               {
@@ -42926,6 +43170,9 @@
                 "type": "null"
               }
             ]
+          },
+          "rejected_pose": {
+            "$ref": "#/components/schemas/manyforge_link_RejectedPose"
           },
           "reports": {
             "items": {
@@ -42966,6 +43213,48 @@
           "no_feasible_candidate"
         ],
         "type": "string"
+      },
+      "manyforge_link_PickSceneObject": {
+        "additionalProperties": false,
+        "properties": {
+          "box_dimensions_m": {
+            "$ref": "#/components/schemas/manyforge_link_PositionM"
+          },
+          "cylinder_height_m": {
+            "type": "number"
+          },
+          "cylinder_radius_m": {
+            "type": "number"
+          },
+          "mesh_digest": {
+            "type": "string"
+          },
+          "mesh_index": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mesh_scale": {
+            "$ref": "#/components/schemas/manyforge_link_PositionM"
+          },
+          "perception_component_id": {
+            "type": "string"
+          },
+          "pose_in_cell": {
+            "$ref": "#/components/schemas/manyforge_link_Pose"
+          },
+          "scene_resource_id": {
+            "type": "string"
+          },
+          "sphere_radius_m": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "scene_resource_id",
+          "pose_in_cell"
+        ],
+        "type": "object"
       },
       "manyforge_link_PlacementPose": {
         "additionalProperties": false,
@@ -44205,6 +44494,52 @@
         "required": [
           "snapshot_id",
           "components"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_RejectedJointPositions": {
+        "additionalProperties": false,
+        "properties": {
+          "joint_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "positions_rad": {
+            "items": {
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "joint_names",
+          "positions_rad"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_RejectedPose": {
+        "additionalProperties": false,
+        "properties": {
+          "candidate_index": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "component_id": {
+            "type": "string"
+          },
+          "joints": {
+            "$ref": "#/components/schemas/manyforge_link_RejectedJointPositions"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/manyforge_link_PickCandidateStage"
+          }
+        },
+        "required": [
+          "joints",
+          "component_id"
         ],
         "type": "object"
       },

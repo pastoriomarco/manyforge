@@ -293,7 +293,7 @@ def headless_client() -> (
         },
     }
     source_model = {
-        "schema_version": "manyforge.source_model_projection.v4",
+        "schema_version": "manyforge.source_model_projection.v5",
         "cell_id": "cell-a",
         "retained_bundle_id": "bundle.1",
         "graph_revision": "graph.1",
@@ -323,7 +323,7 @@ def headless_client() -> (
             (
                 CONTENT_IDENTITY_PREFIX,
                 b"manyforge-source-model-projection-semantic",
-                b"manyforge.source_model_projection.v4",
+                b"manyforge.source_model_projection.v5",
                 canonical_json_bytes(
                     {
                         key: value
@@ -990,7 +990,7 @@ def test_composer_projects_headless_reads_without_local_runtime_state(
             {"mode": "composer-assistant", "runs_in": ["no_program_active"]}
         ]
         assert composer.get("/api/source-model").json()["schema_version"] == (
-            "manyforge.source_model_projection.v4"
+            "manyforge.source_model_projection.v5"
         )
         catalog = composer.get("/api/catalog").json()
         assert catalog["environmentDigest"] == node_environment["environment_digest"]
@@ -1047,7 +1047,7 @@ def test_composer_source_model_uses_one_coherent_context_request(
         response = composer.get("/api/source-model")
 
     assert response.status_code == 200
-    assert response.json()["schema_version"] == ("manyforge.source_model_projection.v4")
+    assert response.json()["schema_version"] == ("manyforge.source_model_projection.v5")
     assert [
         item["path"]
         for item in requests

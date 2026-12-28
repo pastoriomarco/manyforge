@@ -640,6 +640,28 @@ def test_internal_program_run_stop_uses_one_exact_priority_request(
         stack.wait_authoring_admission(expected_allowed=True)
         assert CellAdmissionClient(run_root).get()["authoring_allowed"] is True
 
+        # Probe the component socket directly so the old host returns a
+        # wrong-lane refusal instead of hanging the test behind the view.
+        component = run_root / "execution-component.sock"
+        with client.waiting_view(stack.application_start_id):
+            status = client._exchange_on({
+                "api_version": EXECUTION_COMMAND_VERSION,
+                "command": "read_stop",
+                "event_id": event_id,
+                "known_state": "pending",
+                "attribution": {
+                    "transport": "internal", "assurance": "unverified", "principal_id": None,
+                },
+            }, component)
+            assert status["ok"] is True, status
+            assert status["stop_status"] == stop_status["stop_status"]
+            job = client._exchange_on({
+                "api_version": EXECUTION_COMMAND_VERSION,
+                "command": "read_planning_job",
+                "job_id": "missing",
+            }, component)
+            assert job["error"]["code"] == "planning_job_unknown", job
+
 
 def test_committed_history_compacts_the_live_operation_journal(
     monkeypatch: pytest.MonkeyPatch,

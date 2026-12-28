@@ -232,6 +232,10 @@
           {
             "collision_body_role_id": "gripper_fingers",
             "source_link_names": ["po_left_jaw", "po_right_jaw"]
+          },
+          {
+            "collision_body_role_id": "gripper_pads",
+            "source_link_names": ["po_left_pad", "po_right_pad"]
           }
         ],
         "frame_role_bindings": [

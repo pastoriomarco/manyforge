@@ -925,28 +925,35 @@ void validate_mapped_pneumatic_presets(
 // descriptor TCP, link-backed or offset) or else a URDF link. A custom TCP
 // never hangs off another custom TCP, and its id names no existing frame.
 // Its contact bodies are collision bodies of the component's type; a row
-// without `contact_bodies` takes the type's `gripper_pads`, else its
-// `gripper_fingers`, else none (a passive tool has neither).
+// without `contact_bodies` takes the model's bound `gripper_pads`, else
+// its bound `gripper_fingers`, else none. Explicit selections keep the
+// type's declarations, including optional bodies.
 [[nodiscard]] std::optional<CanonicalValue>
 custom_tcp_rows(const ActivationDeploymentComponent &component,
                 const SourceVerifiedModelAsset &asset,
                 const core::ComponentTypeDTO &type) {
   if (component.custom_tcps.empty()) return std::nullopt;
-  const auto declares_body = [&](std::string_view role) {
+  const auto declares_body = [&](std::string_view role, bool require_binding) {
+    const auto &bound = asset.value().collision_body_role_bindings;
     return std::any_of(
         type.command_targets.begin(), type.command_targets.end(),
         [&](const auto &target) {
           return std::any_of(target.collision_body_roles.begin(),
                              target.collision_body_roles.end(),
                              [&](const auto &body) {
-                               return body.collision_body_role_id.value() == role;
+                               if (body.collision_body_role_id.value() != role) return false;
+                               return !require_binding || std::any_of(
+                                   bound.begin(), bound.end(), [&](const auto &row) {
+                                     return row.collision_body_role_id ==
+                                            body.asset_collision_body_role_id;
+                                   });
                              });
         });
   };
   std::vector<std::string> default_contact_bodies;
-  if (declares_body("gripper_pads"))
+  if (declares_body("gripper_pads", true))
     default_contact_bodies.emplace_back("gripper_pads");
-  else if (declares_body("gripper_fingers"))
+  else if (declares_body("gripper_fingers", true))
     default_contact_bodies.emplace_back("gripper_fingers");
   const auto &bindings = asset.value().frame_role_bindings;
   const auto &links = asset.source_ir().urdf().links;
@@ -984,7 +991,7 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
     if (!contact_bodies.empty()) {
       Array bodies;
       for (const auto &body : contact_bodies) {
-        if (!declares_body(body)) {
+        if (!declares_body(body, false)) {
           link::ErrorDetailsComponentReferenceT details;
           details.component_id = component.component_id;
           details.tcp_id = custom.tcp_id;

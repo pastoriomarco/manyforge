@@ -302,6 +302,21 @@ CanonicalValue SrdfEndEffectorValue(const deployment::VerifiedRetainedModelMap& 
   });
 }
 
+template <class Body>
+CanonicalValue CollisionLinks(
+    const deployment::VerifiedRetainedModelMap& model_map,
+    const Body& collision) {
+  std::vector<std::string> source_links;
+  source_links.reserve(collision.compiled_link_names.size());
+  for (const auto& compiled_link : collision.compiled_link_names) {
+    source_links.push_back(RequireCompiledSymbol(model_map, collision.model_instance_id,
+                                                 deployment::OccurrenceSymbolKind::kLink,
+                                                 compiled_link)
+                               .source.source_name);
+  }
+  return TextArray(source_links);
+}
+
 CanonicalValue OccurrenceValue(const deployment::VerifiedRetainedModelMap& model_map,
                                const deployment::CompositionModelOccurrence& occurrence) {
   const auto& source_model = RequireOccurrenceSymbol(model_map, occurrence.model_instance_id,
@@ -344,7 +359,18 @@ CanonicalValue OccurrenceValue(const deployment::VerifiedRetainedModelMap& model
     });
   }
 
+  // Physical collision indices follow the asset's link order, including
+  // models without command targets. Do not sort the links by display name.
+  CanonicalValue::Array collision_bodies;
+  for (const auto& body : model_map.model_collision_bodies()) {
+    if (body.model_instance_id != occurrence.model_instance_id) continue;
+    collision_bodies.emplace_back(CanonicalValue::Object{
+        {"collision_body_role_id", CanonicalValue(body.collision_body_role_id.value())},
+        {"source_link_names", CollisionLinks(model_map, body)},
+    });
+  }
   return CanonicalValue(CanonicalValue::Object{
+      {"collision_bodies", CanonicalValue(std::move(collision_bodies))},
       {"component_id", occurrence.owner_component_id.has_value()
                            ? CanonicalValue(occurrence.owner_component_id->value())
                            : CanonicalValue(nullptr)},
@@ -457,24 +483,6 @@ CanonicalValue TargetFrameValue(const deployment::VerifiedRetainedModelMap& mode
   return CanonicalValue(std::move(result));
 }
 
-CanonicalValue TargetCollisionValue(
-    const deployment::VerifiedRetainedModelMap& model_map,
-    const deployment::CompositionTargetCollisionResolution& collision) {
-  std::vector<std::string> source_links;
-  source_links.reserve(collision.compiled_link_names.size());
-  for (const auto& compiled_link : collision.compiled_link_names) {
-    source_links.push_back(RequireCompiledSymbol(model_map, collision.model_instance_id,
-                                                 deployment::OccurrenceSymbolKind::kLink,
-                                                 compiled_link)
-                               .source.source_name);
-  }
-  return CanonicalValue(CanonicalValue::Object{
-      {"collision_body_role_id", CanonicalValue(collision.collision_body_role_id.value())},
-      {"model_instance_id", CanonicalValue(collision.model_instance_id.value())},
-      {"source_link_names", TextArray(source_links)},
-  });
-}
-
 CanonicalValue TargetValue(const deployment::VerifiedRetainedModelMap& model_map,
                            const deployment::CompositionTargetResolution& target) {
   const auto commandable = CommandableCoordinates(model_map, target);
@@ -491,7 +499,11 @@ CanonicalValue TargetValue(const deployment::VerifiedRetainedModelMap& model_map
   CanonicalValue::Array collision_bodies;
   collision_bodies.reserve(target.collision_bodies.size());
   for (const auto& collision : target.collision_bodies) {
-    collision_bodies.emplace_back(TargetCollisionValue(model_map, collision));
+    collision_bodies.emplace_back(CanonicalValue::Object{
+        {"collision_body_role_id", CanonicalValue(collision.collision_body_role_id.value())},
+        {"model_instance_id", CanonicalValue(collision.model_instance_id.value())},
+        {"source_link_names", CollisionLinks(model_map, collision)},
+    });
   }
   return CanonicalValue(CanonicalValue::Object{
       {"collision_bodies", CanonicalValue(std::move(collision_bodies))},

@@ -646,8 +646,9 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   /// The trajectory on the collision model's coordinates, with every other
   /// component of the cell at its observed position at this moment. Refused
   /// with that component's stream condition when its state is stale or absent.
-  Result<TrajectoryDTO> expand_for_collision_in_cell(const TrajectoryDTO& trajectory,
-                                                     const RobotStateDTO& start_state);
+  Result<TrajectoryDTO> expand_for_collision_in_cell(
+      const TrajectoryDTO& trajectory, const RobotStateDTO& start_state,
+      std::shared_ptr<const CellModelStateSources>* checked_sources = nullptr);
   [[nodiscard]] std::shared_ptr<const CellModelStateSources> cell_model_state_sources() const;
 
   /// Shared computation only. The caller owns planner serialization, the

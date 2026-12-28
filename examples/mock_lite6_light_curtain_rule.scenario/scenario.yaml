@@ -7,11 +7,11 @@
   "description": "Mock Lite6 global rule light_curtain (Deployment, all_motion, on_trip stop, after_stop hold). Toggle curtain_blocked during move_a (Stop on the rule's scope, then hold) and during idle_window (Run in flight, robot still: the trip holds the run like the operator's Stop; clear the curtain, then Resume). Watch interrupt_state.light_curtain in the key panel; curtain_clear_at_end checks it reads clear.",
   "members": {
     "deployment.yaml": "sha256:ce79412c706d47a0c309a5aed34dae21892d43de725de8763d4943807301b66f",
-    "program.yaml": "sha256:f3f64caf7619aec8fc597fbe546bc3e59499b9a427cc2448f8d7e0f86fafc5c6"
+    "program.yaml": "sha256:361f0cd46aa169ae33fd560d3d8e45e4c094ad037aa9bf4252f0484fd298e038"
   },
   "name": "mock_lite6_light_curtain_rule",
   "saved_status": {
-    "checked_content_digest": "sha256:a36c490811380d8e87a66dea2f804763243d16412ec18c52364246c2d3868c1d",
+    "checked_content_digest": "sha256:4a1a5055894f12015e1081a266a5d51356ee16ce323defc121dc6048f0ff93a5",
     "last_known_status": "unknown",
     "manyforge_version": "0.5.0"
   },

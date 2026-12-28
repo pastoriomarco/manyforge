@@ -638,6 +638,7 @@ table SubmitResult {
   /// Actual progress of this segment of a stopped motion with triggers.
   /// The engine adds it to the node's cumulative progress for a fresh plan.
   travelled:TriggerTravelled (omittable);
+  rejected_pose:RejectedPose (omittable);
 }
 
 /// cancel's own result (elements.cpp:879-970).

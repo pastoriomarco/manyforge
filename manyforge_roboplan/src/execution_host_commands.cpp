@@ -925,6 +925,10 @@ core::PickCandidateSynthesisIntentDTO DecodePickSynthesis(const link::PickSynthe
   const auto min_tcp_z = OptFinite(value.min_tcp_z_m(), "min_tcp_z_m");
   if (!(translation_step > 0.0 && rotation_step > 0.0 && (!min_tcp_z.has_value() || *min_tcp_z >= 0.0)))
     RefuseField("pick.synthesis", core::ProblemKind::out_of_range);
+  std::optional<core::VerticalPlaneDTO> plane;
+  if (const auto *v = value.vertical_plane()) {
+    plane = core::VerticalPlaneDTO{v->include_straight_down(), v->max_roll_deg(), v->roll_step_deg()};
+  }
   return core::PickCandidateSynthesisIntentDTO{
       DecodePickEnvelope(*value.pick_offset_envelope()),
       DecodePickEnvelope(*value.approach_offset_envelope()),
@@ -936,7 +940,7 @@ core::PickCandidateSynthesisIntentDTO DecodePickSynthesis(const link::PickSynthe
       value.force_vertical_pick(),
       min_tcp_z,
       static_cast<std::size_t>(maximum),
-      strategy};
+      strategy, plane};
 }
 
 core::PickSequencePlanningIntentDTO DecodePickPlanningIntent(
@@ -2393,7 +2397,7 @@ Command DecodeCommand(const link::Command type, const void *body) {
 }
 
 /// The in-memory Stop-progression read of the stable Kernel. It is served on
-/// the observation socket (OD-537), never on the ordinary one.
+/// the component socket, never on the ordinary one.
 [[nodiscard]] bool IsStopStatusRead(const CommandKind kind) noexcept {
   return kind == CommandKind::kReadStop;
 }

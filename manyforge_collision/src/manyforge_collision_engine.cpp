@@ -622,10 +622,13 @@ core::Result<RetainedComponentCollisionProjection> projection_error(
 }
 
 core::Result<RetainedCarriedObjectParentProjection>
-carried_parent_projection_error(std::string path, const core::ProblemKind kind) {
-  return core::Result<RetainedCarriedObjectParentProjection>::Err(
-      core::ProblemError("carried_object_parent." + std::move(path), kind)
-          .AsError(core::error_codes::kInvariantViolation));
+carried_parent_projection_error(std::string path, const core::ProblemKind kind,
+                                std::optional<core::ErrorReason> reason = std::nullopt) {
+  auto error = core::ProblemError("carried_object_parent." + std::move(path), kind)
+                   .AsError(core::error_codes::kInvariantViolation);
+  // A lean cause carries a reason without the problem's field path.
+  if (reason) error.reason = *reason;
+  return core::Result<RetainedCarriedObjectParentProjection>::Err(std::move(error));
 }
 
 std::string component_collision_body_id(
@@ -1625,10 +1628,8 @@ ManyForgeCollisionEngine::resolve_retained_carried_object_parent(
   }
   const auto& carrier_frame = shared_model->model.frames[carrier_frame_id];
 
-  std::map<std::string,
-           const RetainedComponentCollisionBodyProjectionInput*, std::less<>>
+  std::map<pinocchio::FrameIndex, const RetainedComponentCollisionBodyProjectionInput*>
       rigid_candidates_by_frame;
-  bool has_exact_carrier_body = false;
   for (const auto& candidate : target_bodies) {
     if (candidate.controllable_component_id.empty() ||
         candidate.model_instance_id.empty() ||
@@ -1648,17 +1649,8 @@ ManyForgeCollisionEngine::resolve_retained_carried_object_parent(
     if (candidate_frame.parentJoint != carrier_frame.parentJoint) {
       continue;
     }
-    const bool exact_carrier_body =
-        candidate.compiled_frame_name == compiled_carrier_frame_name;
-    if (has_exact_carrier_body && !exact_carrier_body) {
-      continue;
-    }
-    if (exact_carrier_body && !has_exact_carrier_body) {
-      rigid_candidates_by_frame.clear();
-      has_exact_carrier_body = true;
-    }
-    const auto [existing, inserted] = rigid_candidates_by_frame.emplace(
-        candidate.compiled_frame_name, &candidate);
+    const auto [existing, inserted] =
+        rigid_candidates_by_frame.emplace(candidate_frame_id, &candidate);
     if (!inserted &&
         component_collision_body_id(candidate) <
             component_collision_body_id(*existing->second)) {
@@ -1667,15 +1659,29 @@ ManyForgeCollisionEngine::resolve_retained_carried_object_parent(
   }
 
   if (rigid_candidates_by_frame.empty()) {
-    return carried_parent_projection_error("carrier_frame.parent_body", core::ProblemKind::missing);
+    return carried_parent_projection_error("carrier_frame.parent_body", core::ProblemKind::missing,
+                                            core::ErrorReason::carried_object_physical_parent_missing);
   }
-  if (rigid_candidates_by_frame.size() != 1U) {
-    return carried_parent_projection_error("carrier_frame.parent_body", core::ProblemKind::ambiguous_reference);
+  // A custom TCP can be a fixed frame without geometry. Prefer the
+  // carrier itself, then its nearest rigid ancestor. Never cross a joint.
+  const auto& frames = shared_model->model.frames;
+  auto frame = carrier_frame_id;
+  auto found = rigid_candidates_by_frame.find(frame);
+  for (std::size_t hops = 0; found == rigid_candidates_by_frame.end() && hops < frames.size(); ++hops) {
+    const auto parent = frames[frame].parentFrame;
+    if (parent == frame || parent >= frames.size() || frames[parent].parentJoint != carrier_frame.parentJoint)
+      break;
+    frame = parent;
+    found = rigid_candidates_by_frame.find(frame);
   }
-  const auto* selected = rigid_candidates_by_frame.begin()->second;
-
-  const auto selected_frame_id =
-      shared_model->model.getFrameId(selected->compiled_frame_name);
+  if (found == rigid_candidates_by_frame.end()) {
+    if (rigid_candidates_by_frame.size() != 1U)
+      return carried_parent_projection_error("carrier_frame.parent_body", core::ProblemKind::ambiguous_reference,
+                                            core::ErrorReason::carried_object_physical_parent_ambiguous);
+    found = rigid_candidates_by_frame.begin();
+  }
+  const auto* selected = found->second;
+  const auto selected_frame_id = found->first;
   const auto& selected_frame = shared_model->model.frames[selected_frame_id];
   const pinocchio::SE3 parent_frame_from_carrier =
       selected_frame.placement.inverse() * carrier_frame.placement;

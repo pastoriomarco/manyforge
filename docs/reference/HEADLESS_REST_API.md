@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py headless-rest
-  Last regenerated: 2026-12-22 21:47:28 UTC
+  Last regenerated: 2026-12-28 16:21:55 UTC
   Generator source: scripts/regen-public-contracts.py:gen_headless_rest_api
 -->
 
@@ -151,4 +151,4 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 
 ### `GET /api/source-model`
 
-The applied cell's source-local model facts, schema `manyforge.source_model_projection.v4`: `occurrences` (each model occurrence with its owning `component_id`, coordinates, links and SRDF facts), `targets` (each component command target with its frames, model groups and collision bodies) and `components`, one row per component of the applied Deployment, sorted by `component_id`. A row's `mounted_on` names the parent `{component_id, interface_id}` the component is mounted on, or is null. `source.source_content_digest` covers every field except `source`, so it changes with any of them. A reader that expects an older schema version refuses this one: reload an open Composer tab after an upgrade, and retry an assistant draft that was refused as stale. `GET /api/source-model-context` carries the same projection.
+The applied cell's source-local model facts, schema `manyforge.source_model_projection.v5`: `occurrences` (each model occurrence with its owning `component_id`, coordinates, links and SRDF facts), `targets` (each component command target with its frames, model groups and collision bodies) and `components`, one row per component of the applied Deployment, sorted by `component_id`. A row's `mounted_on` names the parent `{component_id, interface_id}` the component is mounted on, or is null. `source.source_content_digest` covers every field except `source`, so it changes with any of them. A reader that expects an older schema version refuses this one: reload an open Composer tab after an upgrade, and retry an assistant draft that was refused as stale. `GET /api/source-model-context` carries the same projection.

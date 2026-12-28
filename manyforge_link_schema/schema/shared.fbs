@@ -399,6 +399,30 @@ table JointGoal {
   positions_rad:[double] (required, capacity: "runtime:target_joints");  // one per joint name
 }
 
+/// Compiled names use the same bound as StopJointPositions. JointGoal
+/// permits user text up to 2048 bytes, which cannot fit the L1 result.
+table RejectedJointPositions {
+  joint_names:[string] (required, capacity: "runtime:target_joints", string_capacity: "identity");
+  positions_rad:[double] (required, capacity: "runtime:target_joints");
+}
+
+/// Mounted gripper coordinates, in metres or radians per the recorded model.
+table RejectedGripperPositions {
+  joint_names:[string] (required, capacity: "runtime:target_joints", string_capacity: "identity");
+  positions_si:[double] (required, capacity: "runtime:target_joints");
+}
+
+/// One blocked target in the model's compiled group order, never a command.
+/// A planning candidate has both index and stage, an ordinary move neither.
+table RejectedPose {
+  joints:RejectedJointPositions (required);
+  candidate_index:ulong = null (omittable);
+  stage:PickCandidateStage = null (omittable);
+  component_id:string (required, capacity: "identity");
+  /// Compiled gripper coordinates used by this check, when available.
+  gripper_joints:RejectedGripperPositions (omittable);
+}
+
 /// Consumer ECH:277 (exact 9, or 10 with `speed_mode`). Producer PYM:2043.
 table CartesianPath {
   // non-empty; at most kMaxOperationParticipants 4096 (operation_intent.hpp:28),
@@ -1648,6 +1672,33 @@ table PickPlacePlan {
   retreat_motion:ReportedMotionSpec (required, json_tag: "kind");
 }
 
+/// A stationary object as observed by the planner. Observed meshes resolve
+/// through the original applied perception model. No path or mesh bytes.
+table PickSceneObject {
+  scene_resource_id:string (required, capacity: 2048);
+  pose_in_cell:Pose (required);
+  perception_component_id:string (omittable, capacity: "identity");
+  mesh_index:uint = null (omittable);
+  box_dimensions_m:PositionM (omittable);
+  sphere_radius_m:double = null (omittable);
+  cylinder_radius_m:double = null (omittable);
+  cylinder_height_m:double = null (omittable);
+  mesh_digest:string (omittable, capacity: "identity");
+  mesh_scale:PositionM (omittable);
+}
+
+/// Only a failed search. A zero roll is the slope-matched direction.
+/// A missing direction means that vertical-plane sampling was not used.
+table PickEvidence {
+  scene_revision_id:ulong;
+  attempted_count:ulong;
+  candidate_count:ulong;
+  target:PickSceneObject (omittable);
+  blocker:PickSceneObject (omittable);
+  roll_deg:double = null (omittable);
+  straight_down:bool = null (omittable);
+}
+
 /// PickPlacePlanningResultValue (execution_host_responses.cpp:531), schema
 /// "manyforge.pick_place_planning_result.v1"; consumer Done
 /// (manyforge_program_engine/src/node_actions.cpp:3780-3805).
@@ -1666,6 +1717,8 @@ table PickPlacePlanningResult {
   selected_object_id:string (required, capacity: 2048);
   sequence_id:string (required, capacity: 2048);
   status:PickPlacePlanningStatus;
+  rejected_pose:RejectedPose (omittable);
+  pick_evidence:PickEvidence (omittable);
 }
 
 /// One planning job ("manyforge.planning_job.v1"). PlanningJobValue

@@ -197,4 +197,44 @@
     <child link="po_tcp" />
     <origin xyz="0 0 0.118492" rpy="0 0 0" />
   </joint>
+  <link name="po_left_pad">
+    <visual>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_left_pad_visual.stl" />
+      </geometry>
+      <material name="po_left_pad">
+        <color rgba=".72 .78 .82 1" />
+      </material>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_left_pad_collision.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="po_left_pad_joint" type="fixed">
+    <parent link="po_left_jaw" />
+    <child link="po_left_pad" />
+    <origin xyz="0 0 0" rpy="0 0 0" />
+  </joint>
+  <link name="po_right_pad">
+    <visual>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_right_pad_visual.stl" />
+      </geometry>
+      <material name="po_right_pad">
+        <color rgba=".72 .78 .82 1" />
+      </material>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="package://manyforge_example_models/models/pincopen/meshes/po_right_pad_collision.stl" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="po_right_pad_joint" type="fixed">
+    <parent link="po_right_jaw" />
+    <child link="po_right_pad" />
+    <origin xyz="0 0 0" rpy="0 0 0" />
+  </joint>
 </robot>

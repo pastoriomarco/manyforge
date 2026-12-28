@@ -187,10 +187,12 @@ ObservationAnswer ServeObserve(PerceptionElement *element, PerceptionScene &scen
     const auto &settings = element->requests->Settings();
     if (budget_s && (!std::isfinite(*budget_s) || *budget_s <= 0.0))
       return InvalidMember("best_effort_budget_s");
-    if (!element->requests->Enabled()) {
+    const auto availability = element->requests->Availability();
+    if (!availability.enabled || availability.camera_unavailable) {
       link::ErrorDetailsComponentActionT details;
       details.component_id = settings.component_id;
-      return core::MakeError("component_not_enabled", std::move(details));
+      if (!availability.enabled) return core::MakeError("component_not_enabled", std::move(details));
+      return core::MakeError("perception_camera_unavailable", std::move(details));
     }
     PerceptionGoal goal;
     // OD-466 (2): best effort is the node's opt-in, with its budget.

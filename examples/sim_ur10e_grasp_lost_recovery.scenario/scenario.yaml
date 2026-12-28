@@ -7,11 +7,11 @@
   "description": "Isaac Sim UR10e example of a lost grasp: the cheese-box pose source reports the loss, the attachment stops the move that carries the box, and a node-level Fallback recovers. Run the Program, then drop the box in Isaac during any move that carries it: the robot stops, moves to the rest pose and skips the item.",
   "members": {
     "deployment.yaml": "sha256:ba6c12e2d3ad47b00064725f12e34d08ed9d06170ff6c2324cfd6436a863669d",
-    "program.yaml": "sha256:b6dad633921897d76f9a40510db246acbfbfc63d94623304f390fd9773688f32"
+    "program.yaml": "sha256:f0376156091f38fb36d7564232237f7c1ca656c6cc0ae882c4583151a5d7812a"
   },
   "name": "sim_ur10e_grasp_lost_recovery",
   "saved_status": {
-    "checked_content_digest": "sha256:9037584496468f121ccf630857de029efdfdb2ea13ff2c4b1373e79f50db82e1",
+    "checked_content_digest": "sha256:c4846725a2b88902b740b1672e0047b3bd04c1196c40d355f16740e5a78c7efe",
     "last_known_status": "unknown",
     "manyforge_version": "0.5.0"
   },

@@ -38,7 +38,7 @@ export {
   parseApiErrorDto,
   parseKnownProgramRunOutcome,
   parseProgramRunStatus,
-  isAutomaticRetryAuditEvent,
+  isMotionFailedAuditEvent,
   isTakeoverFallbackAuditEvent,
   parseProgramRuntimeControlsSnapshot,
   parseProgramRuntimeControlProjection,

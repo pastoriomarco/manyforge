@@ -20,9 +20,11 @@ struct RosCameraStreamLink::Rebind final {
 };
 
 RosCameraStreamLink::RosCameraStreamLink(
-    rclcpp::Node::SharedPtr node, CameraTopics topics, std::shared_ptr<core::IClock> clock,
+    rclcpp::Node::SharedPtr node, const CameraSettings &settings,
+    std::shared_ptr<core::IClock> clock,
     std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner)
-    : topics_(std::move(topics)), clock_(std::move(clock)), arrivals_(std::make_shared<Arrivals>()) {
+    : topics_(settings.topics), budget_ns_(settings.StreamBudgetNs()), clock_(std::move(clock)),
+      arrivals_(std::make_shared<Arrivals>()) {
   if (!node || !clock_ || topics_.color_camera_info.empty() || topics_.depth_camera_info.empty())
     throw std::invalid_argument("the camera stream link needs a node, a clock and its topics");
   state_ = CreateState(std::move(node), std::move(owner), std::make_shared<std::atomic<bool>>(true));
@@ -39,11 +41,11 @@ std::shared_ptr<RosCameraStreamLink::State> RosCameraStreamLink::CreateState(
     state->active = std::move(active);
     // Sensor QoS (best effort) also matches the driver's reliable publisher.
     const auto stamp = [clock = clock_, arrivals = std::weak_ptr<Arrivals>(arrivals_),
-                        gate = state->active](std::atomic<std::int64_t> Arrivals::*slot) {
-      return [clock, arrivals, gate, slot](const sensor_msgs::msg::CameraInfo &) {
+                        gate = state->active, budget = budget_ns_](CameraInfoArrival Arrivals::*slot) {
+      return [clock, arrivals, gate, budget, slot](const sensor_msgs::msg::CameraInfo &) {
         if (!gate->load(std::memory_order_acquire)) return;
         if (const auto held = arrivals.lock())
-          ((*held).*slot).store(clock->now(), std::memory_order_release);
+          ((*held).*slot).Record(clock->now(), budget);
       };
     };
     state->color = node->create_subscription<sensor_msgs::msg::CameraInfo>(
@@ -88,11 +90,7 @@ void RosCameraStreamLink::Commit(const std::shared_ptr<void> &staged) noexcept {
 }
 
 CameraStreamObservation RosCameraStreamLink::Observed() const {
-  const auto read = [](const std::atomic<std::int64_t> &slot) -> std::optional<std::int64_t> {
-    const auto value = slot.load(std::memory_order_acquire);
-    return value == INT64_MIN ? std::nullopt : std::optional<std::int64_t>(value);
-  };
-  return {read(arrivals_->color), read(arrivals_->depth)};
+  return {arrivals_->color.Last(), arrivals_->depth.Last()};
 }
 
 }  // namespace manyforge::roboplan_backend

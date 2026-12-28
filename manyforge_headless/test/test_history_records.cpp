@@ -546,6 +546,58 @@ TEST(HistoryRecords, AProgramWriteBatchKeepsTheUnobservedEffectInTheStoredAttemp
   EXPECT_EQ(events[1].payload.find_object_member("attempt")->find_object_member("detail"), nullptr);
 }
 
+TEST(HistoryRecords, ARejectedPoseSurvivesTheAttemptProjectionWithoutAnExtraEvent) {
+  const CanonicalValue joints(Object{
+      {"joint_names", CanonicalValue(CanonicalValue::Array{
+                          Text("j1"), Text("j2"), Text("j3"), Text("j4"), Text("j5"), Text("j6")})},
+      {"positions_rad", CanonicalValue(CanonicalValue::Array{
+                            CanonicalValue(0.0), CanonicalValue(-0.2), CanonicalValue(0.4),
+                            CanonicalValue(0.6), CanonicalValue(-0.8), CanonicalValue(1.0)})}});
+  for (const bool pick : {false, true}) {
+    auto failed = Attempt({{"node_id", Text(pick ? "planning.plan_pick_sequence" : "motion.move_to_pose")},
+                           {"outcome", Text("failed")},
+                           {"error", TypedErrorValue(pick ? "no_feasible_candidate" : "ik_failed")}}).as_object();
+    Object pose{{"component_id", Text("arm")}, {"joints", joints}};
+    if (pick) {
+      pose.emplace_back("gripper_joints", CanonicalValue(Object{
+          {"joint_names", CanonicalValue(CanonicalValue::Array{Text("drive")})},
+          {"positions_si", CanonicalValue(CanonicalValue::Array{CanonicalValue(0.25)})}}));
+      pose.emplace_back("candidate_index", CanonicalValue(0.0));
+      pose.emplace_back("stage", Text("approach"));
+    }
+    failed.emplace_back("rejected_pose", CanonicalValue(pose));
+    // Older entries can have a rejected pose without the Applied identity.
+    const CanonicalValue model(Object{{"graph_revision", Text("graph-A")}, {"retained_bundle_id", Text("bundle-A")}});
+    if (pick) failed.emplace_back("applied_model", model);
+    const CanonicalValue entry(std::move(failed));
+    const CanonicalValue batch(Object{
+        {"application_start_id", Text("3f9a0000000000a1")},
+        {"attempts", CanonicalValue(CanonicalValue::Array{entry, Attempt()})},
+        {"lost_since_last_batch", CanonicalValue(nullptr)},
+        {"run_events", CanonicalValue(CanonicalValue::Array{})},
+        {"schema_version", Text("manyforge.program_node_attempt_batch.v5")}});
+    const auto message = test::P4RecordMessage(batch);
+    const auto events = ProgramRecordEvents(
+        test::P4RecordOf(message), "3f9a0000000000a1", 1, 1795514402000000000LL,
+        [](const std::string &code, const std::string &) { ADD_FAILURE() << code; });
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events.front().event_type, "program_node_attempt_finished");
+    const auto *stored = events.front().payload.find_object_member("attempt")->find_object_member("rejected_pose");
+    ASSERT_NE(stored, nullptr);
+    EXPECT_EQ(*stored, CanonicalValue(pose));
+    const auto *identity = events.front().payload.find_object_member("attempt")->find_object_member("applied_model");
+    if (pick) {
+      ASSERT_NE(identity, nullptr);
+      EXPECT_EQ(*identity, model);
+    } else {
+      EXPECT_EQ(identity, nullptr);
+    }
+    EXPECT_EQ(events.back().payload.find_object_member("attempt")->find_object_member("rejected_pose"), nullptr);
+    const auto json = NodeAttemptActivityRecord(entry);
+    EXPECT_EQ(*json.find_object_member("attempt"), *events.front().payload.find_object_member("attempt"));
+  }
+}
+
 // A joined blend: A's stored attempt names B (`blend_joined_into`); an
 // attempt without a join carries no such member.
 TEST(HistoryRecords, AJoinedBlendsAttemptNamesTheMotionItJoinedInto) {

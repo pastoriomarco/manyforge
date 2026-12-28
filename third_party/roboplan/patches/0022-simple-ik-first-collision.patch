@@ -1,0 +1,96 @@
+diff --git a/roboplan_simple_ik/include/roboplan_simple_ik/simple_ik.hpp b/roboplan_simple_ik/include/roboplan_simple_ik/simple_ik.hpp
+--- a/roboplan_simple_ik/include/roboplan_simple_ik/simple_ik.hpp
++++ b/roboplan_simple_ik/include/roboplan_simple_ik/simple_ik.hpp
+@@ -2,6 +2,7 @@
+
+ #include <functional>
+ #include <memory>
++#include <optional>
+ #include <string>
+
+ #include <roboplan/core/scene.hpp>
+@@ -77,6 +78,13 @@
+   bool solveIk(const std::vector<CartesianConfiguration>& goals, const JointConfiguration& start,
+                JointConfiguration& solution);
+
++  /// @brief First converged configuration rejected by the collision check in the last solve.
++  /// @details Full model positions, including joints outside the group. Diagnostic only: this
++  /// may also be set when a later candidate succeeds. Cleared at the start of each solve.
++  [[nodiscard]] const std::optional<Eigen::VectorXd>& firstCollisionRejectedPositions() const {
++    return first_collision_rejected_positions_;
++  }
++
+   /// @brief Sets the seed used to draw restart configurations.
+   /// @param seed The seed to set.
+   void setRngSeed(unsigned int seed);
+@@ -149,6 +157,9 @@
+
+   /// @brief The full joint velocity vector for integrating (for allocating memory once).
+   Eigen::VectorXd vel_;
++
++  /// @brief First collision rejection, retained for the caller's diagnostics.
++  std::optional<Eigen::VectorXd> first_collision_rejected_positions_;
+ };
+
+ }  // namespace roboplan
+diff --git a/roboplan_simple_ik/src/simple_ik.cpp b/roboplan_simple_ik/src/simple_ik.cpp
+--- a/roboplan_simple_ik/src/simple_ik.cpp
++++ b/roboplan_simple_ik/src/simple_ik.cpp
+@@ -60,6 +60,7 @@
+
+ bool SimpleIk::solveIk(const std::vector<CartesianConfiguration>& goals,
+                        const JointConfiguration& start, JointConfiguration& solution) {
++  first_collision_rejected_positions_.reset();
+   const auto start_time = std::chrono::steady_clock::now();
+   const std::chrono::duration<double> timeout(options_.max_time);
+
+@@ -194,6 +195,9 @@
+           }
+           break;
+         }
++        if (!first_collision_rejected_positions_) {
++          first_collision_rejected_positions_.emplace(q);
++        }
+       }
+
+       if (!dampedLeastSquaresStep(jacobian_, error_, options_.damping, jjt_, group_vel_)) {
+diff --git a/roboplan_simple_ik/test/test_simple_ik.cpp b/roboplan_simple_ik/test/test_simple_ik.cpp
+--- a/roboplan_simple_ik/test/test_simple_ik.cpp
++++ b/roboplan_simple_ik/test/test_simple_ik.cpp
+@@ -144,6 +144,36 @@
+   EXPECT_FALSE(ik->solveIk(goal, start, solution));
+ }
+
++TEST_F(RoboPlanSimpleIkTest, KeepsOnlyFirstCollisionRejectionPerSolve) {
++  ASSERT_TRUE(scene
++                  ->addBoxGeometry("wall", "universe", Box(4.0, 4.0, 4.0),
++                                   Eigen::Matrix4d::Identity(), Eigen::Vector4d(0.5, 0.5, 0.5, 0.5))
++                  .has_value());
++  SimpleIkOptions options;
++  options.group_name = kGroupName;
++  options.max_restarts = 0;
++  options.max_iters = 3;
++  options.max_time = kMaxSolveTime;
++  SimpleIk ik(scene, options);
++  JointConfiguration start;
++  start.positions = Eigen::VectorXd{{0.0, -1.0, 1.0, -1.5, -1.5, 0.0}};
++  const auto full_start = scene->toFullJointPositions(kGroupName, start.positions);
++  auto goal = reachableGoal();
++  // Already within tolerance, but subsequent iterations will move toward the exact goal.
++  goal.tform(0, 3) += 0.5 * options.max_linear_error_norm;
++  JointConfiguration solution;
++  EXPECT_FALSE(ik.solveIk(goal, start, solution));
++  const auto& rejected = ik.firstCollisionRejectedPositions();
++  ASSERT_TRUE(rejected.has_value());
++  ASSERT_EQ(rejected->size(), full_start.size());
++  EXPECT_TRUE(rejected->isApprox(full_start));
++
++  // A new solve that never converges has no evidence of a collision at the goal.
++  goal.tform(0, 3) += 100.0;
++  EXPECT_FALSE(ik.solveIk(goal, start, solution));
++  EXPECT_FALSE(ik.firstCollisionRejectedPositions().has_value());
++}
++
+ TEST_F(RoboPlanSimpleIkTest, RestartsOnlyRandomizeGroupJoints) {
+   // When the group is a subset of the model, random restarts must keep the joints outside the
+   // group at their current values, since the solver cannot move them.

@@ -602,7 +602,7 @@ const std::string kRevision = "sha256:" + std::string(64U, 'd');
                           {"persistence", Text("persistent")},
                           {"type", Text("scene_resource")}})})},
           {"namespaces", A({})}})},
-      {"catalog", O({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.2.0")}})},
+      {"catalog", O({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.3.0")}})},
       {"program_profile", Text("manyforge-cell-v1")},
       {"program_revision", Text(kRevision)},
       // A scene row carries its shape and initial pose (l2.fbs ProgramSceneResource).

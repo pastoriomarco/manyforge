@@ -1,5 +1,6 @@
 #include "execution_host_typed_values.hpp"
 
+#include <manyforge_link_schema/blocking_pair.hpp>
 #include <manyforge_core/execution_interrupt_support.hpp>
 #include <manyforge_core/flatbuffer_table_vector.hpp>
 #include <manyforge_core/io_rule_outcome_codec.hpp>
@@ -1196,6 +1197,105 @@ flatbuffers::Offset<link::CapabilityCommandPreviewReceipt> WriteCapabilityComman
   return SealReceiptDigest(fbb, builder.Finish(), table_index);
 }
 
+flatbuffers::Offset<link::RejectedPose>
+WriteRejectedPose(Fbb &fbb, const core::ErrorDTO &error, const std::optional<std::uint64_t> candidate_index,
+                  const std::optional<link::PickCandidateStage> stage) {
+  const bool blocked_target =
+      (error.code == core::kErrorIkFailed && core::HasReason(error, core::ErrorReason::native_ik_collision)) ||
+      (error.code == core::kErrorPlanningFailed && core::HasReason(error, core::ErrorReason::native_goal_state_collision));
+  std::string_view component_id;
+  flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<flatbuffers::String>>> names;
+  flatbuffers::Offset<flatbuffers::Vector<double>> positions;
+  flatbuffers::Offset<link::RejectedGripperPositions> gripper;
+  if (blocked_target) {
+    const auto *details = core::DetailsOf<link::ErrorDetailsPlanningFailureT>(error);
+    if (!details || details->component_id.empty() || details->rejected_joint_names.empty() ||
+        details->rejected_joint_names.size() != details->rejected_positions_rad.size()) return {};
+    component_id = details->component_id;
+    names = fbb.CreateVectorOfStrings(details->rejected_joint_names);
+    positions = fbb.CreateVector(details->rejected_positions_rad);
+    if (!details->rejected_gripper_joint_names.empty() && !details->rejected_gripper_joint_names_total &&
+        !details->rejected_gripper_positions_si_total &&
+        details->rejected_gripper_joint_names.size() == details->rejected_gripper_positions_si.size()) {
+      const auto tool_names = fbb.CreateVectorOfStrings(details->rejected_gripper_joint_names);
+      gripper = link::CreateRejectedGripperPositions(fbb, tool_names,
+                                                     fbb.CreateVector(details->rejected_gripper_positions_si));
+    }
+  } else if (error.code == core::kErrorValidationCollision || error.code == core::kErrorContactRuleViolation) {
+    const auto *path = core::DetailsOf<link::ErrorDetailsCollisionT>(error);
+    if (!path || !path->collision_result || path->component_id.empty() ||
+        path->first_failure_joint_names.size() != path->first_failure_positions_rad.size()) return {};
+    component_id = path->component_id;
+    const auto write_group = [&](const auto &order, auto &out_names, auto &out_positions) {
+      if (order.empty()) return false;
+      std::vector<double> values;
+      values.reserve(order.size());
+      for (const auto index : order) {
+        if (index >= path->first_failure_positions_rad.size()) return false;
+        values.push_back(path->first_failure_positions_rad[index]);
+      }
+      out_names = StringVector(fbb, order.size(), [&](std::size_t i) -> const std::string & {
+        return path->first_failure_joint_names[order[i]];
+      });
+      out_positions = fbb.CreateVector(values);
+      return true;
+    };
+    if (!write_group(path->collision_result->rejected_joint_indices, names, positions)) return {};
+    decltype(names) tool_names;
+    decltype(positions) tool_positions;
+    if (!path->collision_result->rejected_gripper_joint_indices_total &&
+        write_group(path->collision_result->rejected_gripper_joint_indices, tool_names, tool_positions))
+      gripper = link::CreateRejectedGripperPositions(fbb, tool_names, tool_positions);
+  } else {
+    return {};
+  }
+  const auto joints = link::CreateRejectedJointPositions(fbb, names, positions);
+  const auto component = fbb.CreateString(component_id.data(), component_id.size());
+  return link::CreateRejectedPose(fbb, joints, Opt(candidate_index), Opt(stage), component, gripper);
+}
+
+static flatbuffers::Offset<link::PickSceneObject> WritePickObject(
+    Fbb &fbb, const core::LogicalSceneSnapshotDTO &scene, const std::string_view id) {
+  const auto it = std::find_if(scene.objects.begin(), scene.objects.end(),
+                               [&](const auto &obj) { return obj.scene_resource_id.value() == id; });
+  if (it == scene.objects.end()) return {};
+  const auto *fixed = std::get_if<core::CellFixedSceneObjectPlacementDTO>(&it->placement);
+  if (!fixed) return {};
+  const auto name = fbb.CreateString(id.data(), id.size());
+  const auto pose = WritePose(fbb, fixed->pose_in_cell);
+  const auto provider = it->observed_set ? fbb.CreateString(it->observed_set->perception_component_id.value())
+                                         : flatbuffers::Offset<flatbuffers::String>{};
+  const auto *shape = it->collision_shapes.size() == 1U ? &it->collision_shapes.front() : nullptr;
+  const auto *mesh = shape ? std::get_if<core::MeshShapeDTO>(shape) : nullptr;
+  const auto *box = shape ? std::get_if<core::BoxShapeDTO>(shape) : nullptr;
+  const auto position = [&](const auto &v) { return link::CreatePositionM(fbb, v.x_m, v.y_m, v.z_m); };
+  const auto dimensions = box ? position(box->dimensions_m) : flatbuffers::Offset<link::PositionM>{};
+  const auto scale = mesh ? position(mesh->scale) : flatbuffers::Offset<link::PositionM>{};
+  const auto digest = mesh && !it->observed_set ? fbb.CreateString(mesh->content_digest)
+                                                : flatbuffers::Offset<flatbuffers::String>{};
+  link::PickSceneObjectBuilder object(fbb);
+  object.add_scene_resource_id(name);
+  object.add_pose_in_cell(pose);
+  if (it->observed_set) {
+    object.add_perception_component_id(provider);
+    object.add_mesh_index(it->observed_set->mesh_index);
+  }
+  if (shape) {
+    if (box) object.add_box_dimensions_m(dimensions);
+    if (mesh) {
+      object.add_mesh_scale(scale);
+      if (!digest.IsNull()) object.add_mesh_digest(digest);
+    }
+    if (const auto *sphere = std::get_if<core::SphereShapeDTO>(shape))
+      object.add_sphere_radius_m(sphere->radius_m);
+    if (const auto *cylinder = std::get_if<core::CylinderShapeDTO>(shape)) {
+      object.add_cylinder_radius_m(cylinder->radius_m);
+      object.add_cylinder_height_m(cylinder->height_m);
+    }
+  }
+  return object.Finish();
+}
+
 flatbuffers::Offset<link::PickPlacePlanningResult>
 WritePickPlacePlanningResult(Fbb &fbb, const std::string_view sequence_id, const core::PickPlaceExecutionKindDTO kind,
                              const core::PickPlacePlanningResultDTO &result) {
@@ -1221,23 +1321,63 @@ WritePickPlacePlanningResult(Fbb &fbb, const std::string_view sequence_id, const
     builder.add_retreat_motion(retreat.second);
     plan = builder.Finish();
   }
+  flatbuffers::Offset<link::RejectedPose> rejected;
+  std::string blocker;
+  std::optional<core::PickDirectionDTO> direction;
+  bool seek_pair = result.status == core::PickPlacePlanningStatusDTO::kNoFeasibleCandidate;
   const auto reports = TableVector<link::PickCandidateReport>(fbb, result.reports.size(), [&](const std::size_t i) {
     const auto &report = result.reports[i];
     const auto stages =
         TableVector<link::PickCandidateStageReport>(fbb, report.stages.size(), [&](const std::size_t s) {
           const auto &stage = report.stages[s];
+          const auto stage_id = EnumOf<link::PickCandidateStage>("PickCandidateStage", core::to_string(stage.stage));
           const auto error =
               stage.error ? WriteLinkError(fbb, *stage.error) : flatbuffers::Offset<link::LinkError>();
+          const auto pair = seek_pair && stage.error
+              ? link::FirstBlockingPair(*flatbuffers::GetTemporaryPointer(fbb, error)) : std::nullopt;
+          if (pair) {
+            direction = report.direction;
+            for (const auto body : {pair->a, pair->b}) {
+              if (!body.starts_with("scene/")) continue;
+              const auto end = body.rfind("/shape/");
+              if (end == std::string_view::npos || end <= 6U) continue;
+              const auto id = body.substr(6U, end - 6U);
+              if (id != result.selected_object_id.value()) {
+                blocker = id;
+                break;
+              }
+            }
+            // Same selection as NoFeasible, even if this stage has no pose.
+            seek_pair = false;
+            rejected = WriteRejectedPose(fbb, *stage.error, report.candidate_index, stage_id);
+          }
           return link::CreatePickCandidateStageReport(
-              fbb, error, EnumOf<link::PickCandidateStage>("PickCandidateStage", core::to_string(stage.stage)),
-              stage.succeeded, stage.trajectory_duration_s, stage.trajectory_waypoint_count);
+              fbb, error, stage_id, stage.succeeded, stage.trajectory_duration_s, stage.trajectory_waypoint_count);
         });
     return link::CreatePickCandidateReport(fbb, report.candidate_index, stages);
   });
   const auto schema_version = fbb.CreateString("manyforge.pick_place_planning_result.v1");
   const auto object = fbb.CreateString(result.selected_object_id.value());
   const auto sequence = fbb.CreateString(sequence_id);
+  flatbuffers::Offset<link::PickEvidence> evidence;
+  if (const auto &scene = result.failed_pick_scene) {
+    const auto target = WritePickObject(fbb, *scene, result.selected_object_id.value());
+    const auto other = blocker.empty() ? flatbuffers::Offset<link::PickSceneObject>{}
+                                        : WritePickObject(fbb, *scene, blocker);
+    link::PickEvidenceBuilder facts(fbb);
+    facts.add_scene_revision_id(scene->revision.revision_id);
+    facts.add_attempted_count(result.attempted_candidate_count);
+    facts.add_candidate_count(result.candidate_count);
+    if (!target.IsNull()) facts.add_target(target);
+    if (!other.IsNull()) facts.add_blocker(other);
+    if (direction) {
+      if (direction->straight_down) facts.add_straight_down(true);
+      else facts.add_roll_deg(direction->roll_deg);
+    }
+    evidence = facts.Finish();
+  }
   link::PickPlacePlanningResultBuilder builder(fbb);
+  if (!evidence.IsNull()) builder.add_pick_evidence(evidence);
   builder.add_attempted_candidate_count(result.attempted_candidate_count);
   builder.add_kind(kind == core::PickPlaceExecutionKindDTO::kPick ? link::PickPlaceKind::pick
                                                                   : link::PickPlaceKind::place);
@@ -1246,6 +1386,7 @@ WritePickPlacePlanningResult(Fbb &fbb, const std::string_view sequence_id, const
   if (!plan.IsNull())
     builder.add_plan(plan);
   builder.add_reports(reports);
+  if (!rejected.IsNull()) builder.add_rejected_pose(rejected);
   builder.add_schema_version(schema_version);
   builder.add_selected_object_id(object);
   builder.add_sequence_id(sequence);

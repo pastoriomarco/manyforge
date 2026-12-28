@@ -194,6 +194,7 @@ RENAMES = {
     "schema_types.collision_rule_contact": "CollisionRuleContactParameter",
     "schema_types.collision_rule_release": "CollisionRuleReleaseParameter",
     "schema_types.joint_dynamics_limit": "JointDynamicsLimitParameter",
+    "schema_types.vertical_plane": "VerticalPlaneParameter",
     "schema_types.pick_synthesis": "PickSynthesisParameter",
 }
 # Lists and maps the catalog does not bound (no `length` / `max_items`): the

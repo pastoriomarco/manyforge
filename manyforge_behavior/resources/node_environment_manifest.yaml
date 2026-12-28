@@ -2,14 +2,14 @@
   "api_version": "manyforge.node_environment_manifest.v1",
   "catalog": {
     "api_version": "manyforge.node_catalog.v4",
-    "catalog_digest": "sha256:e60871b4108a77c38f774b6b98b22b87678b90a6fb653459287ad2a935e0b9a9",
+    "catalog_digest": "sha256:3b8d28e0c36372459710846c18e05044c349fb860c637995e63f5d53f1fb2001",
     "catalog_id": "manyforge_builtin",
-    "content_version": "5.2.0"
+    "content_version": "5.3.0"
   },
-  "environment_digest": "sha256:fc008fc6ac77da6aba435d84125982010185d26da840a67dbc58280c96341128",
+  "environment_digest": "sha256:dc369ad6fec7bb599c2dec11384812d174b887bff29ab2be8017670bfe6c1cc9",
   "executable_packages": [
     {
-      "content_digest": "sha256:a39e418274a97fc3d34ca6ba3423cc1abcfec713a98bf0db4e80a444d17fa7df",
+      "content_digest": "sha256:4bcd622f4ece13337a778ed393149c00f355727dcadb20b6423181b8811efedb",
       "executable_package_id": "manyforge_behavior",
       "package_format": "manyforge.python-source-package.v1",
       "package_version": "0.5.0"
@@ -387,7 +387,7 @@
       "source_id": "python-module:manyforge_behavior.canonical_artifact"
     },
     {
-      "content_digest": "sha256:a6258ddd3fa77e4142a7aef3f7c99acf65db24631dc993b91e09fe3bdbde86df",
+      "content_digest": "sha256:cb7fb0c871fbea836e09e99c5aa7eed974fd0de2a6abdc00e3e3c816c98cb362",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.catalog"
     },
@@ -422,6 +422,11 @@
       "source_id": "python-module:manyforge_behavior.interrupt_condition"
     },
     {
+      "content_digest": "sha256:c6a7ab86fbdf1be7c3ca8cd580b95ade2a00f63f63c099b5232ccc98f0d78831",
+      "executable_package_id": "manyforge_behavior",
+      "source_id": "python-module:manyforge_behavior.jaw_geometry"
+    },
+    {
       "content_digest": "sha256:b60692f7a2ef366ba8329cdce08990bea1a3a87c0f98b150abcac578fdf4640d",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.json_scalars"
@@ -437,7 +442,7 @@
       "source_id": "python-module:manyforge_behavior.model_paths"
     },
     {
-      "content_digest": "sha256:dff461811790ee99c84b1159d520c79b14f7480313cd253f4eab2359f42ad120",
+      "content_digest": "sha256:e944fb62a8bfd9ffbb03d63e5a91885b1e7fb72e8e733596343108998a914eec",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.model_source_capture"
     },
@@ -457,7 +462,7 @@
       "source_id": "python-module:manyforge_behavior.node_registry"
     },
     {
-      "content_digest": "sha256:056e618768bcaf48aaaa9d96111ef322ff93f136d913205d415099a68b12a584",
+      "content_digest": "sha256:82742c81942a424e120a879092edadf3fe9df6354eb37075b5b07c3c109549f8",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.parametric_tool"
     },

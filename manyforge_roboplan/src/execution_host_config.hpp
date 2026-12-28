@@ -30,7 +30,7 @@ inline constexpr std::string_view kResponseApiVersion =
 inline constexpr std::string_view kSocketFileName = "execution-command.sock";
 inline constexpr std::string_view kObservationSocketFileName =
     "execution-observation.sock";
-/// Component actions, the component model and operator-alarm attention.
+/// Component actions and model, operator-alarm attention, Stop status and planning-job control.
 inline constexpr std::string_view kComponentSocketFileName =
     "execution-component.sock";
 /// Event subscription stream: one subscription per connection.
