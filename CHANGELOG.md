@@ -32,6 +32,8 @@ formats; such changes are listed explicitly.
   The Workbench updates stream warnings as feedback changes. Observe parts
   waits for the operator to resume once perception is ready.
 
+- A failed plan or move could stop the Program engine when its error contained
+  a joint position or other value of negative zero. The run then never ended.
 - Stopping ManyForge no longer hangs for 30 seconds when a 3D view is open and the robot is still.
 - Scene masks now preserve open cavities and remove old occupied cells
   touching recognized objects without expanding the clearing by sensor padding.

@@ -34,6 +34,10 @@ CanonicalValue WriteInteger(I v) {
   return CanonicalValue(d);
 }
 
+/// A real number as JSON. RFC 8785 writes both zeros as 0, and a canonical
+/// value refuses the negative one.
+CanonicalValue WriteReal(double v) { return CanonicalValue(v == 0.0 ? 0.0 : v); }
+
 CanonicalValue ToJsonAt(const fb::Table *table, int table_index);
 
 CanonicalValue ReadAny(const fb::Table *value, int table) {
@@ -42,7 +46,7 @@ CanonicalValue ReadAny(const fb::Table *value, int table) {
   switch (kind) {
     case 0: return CanonicalValue(nullptr);
     case 1: return CanonicalValue(value->GetField<std::uint8_t>(t.fields[1].voffset, 0) != 0);
-    case 2: return CanonicalValue(value->GetField<double>(t.fields[2].voffset, 0.0));
+    case 2: return WriteReal(value->GetField<double>(t.fields[2].voffset, 0.0));
     case 3: {
       const auto *s = value->GetPointer<const fb::String *>(t.fields[3].voffset);
       return CanonicalValue(s ? s->str() : std::string());
@@ -92,7 +96,7 @@ CanonicalValue ScalarToJson(const FieldDesc &f, std::uint64_t bits, double real)
     case FieldKind::kI16: return WriteInteger(static_cast<std::int16_t>(bits));
     case FieldKind::kI32: return WriteInteger(static_cast<std::int32_t>(bits));
     case FieldKind::kI64: return WriteInteger(static_cast<std::int64_t>(bits));
-    case FieldKind::kF32: case FieldKind::kF64: return CanonicalValue(real);
+    case FieldKind::kF32: case FieldKind::kF64: return WriteReal(real);
     default: return WriteInteger(bits);
   }
 }

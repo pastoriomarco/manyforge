@@ -3,6 +3,7 @@
 // transport (engine_link.hpp), the Manager's allowlists (manager_daemon.cpp
 // kRunStartReads and the scene commands) and the request/reply pairing.
 
+#include "manyforge_link_schema/error_details_generated.h"
 #include "manyforge_link_schema/link_catalog.generated.hpp"
 
 #include <manyforge_link_schema/schema_json.hpp>
@@ -185,6 +186,21 @@ TEST(LinkSchemaCatalog, ConfirmItemsCarryTheirSourceAndNoFollowRowOrFactIsLeft) 
   EXPECT_EQ(fields("ConfirmationEvidence").count("follow_request_id"), 0U);
   // OD-651: a reading is a scalar compared exactly: no tolerance fields.
   EXPECT_EQ(fields("ArmConfirmReading"), (std::set<std::string>{"value"}));
+}
+
+// A joint at rest can read -0.0. Its error must still have a JSON form: the
+// Program engine writes a failed node's error through it.
+TEST(LinkSchemaCatalog, NegativeZeroIsWrittenAsZero) {
+  namespace link = manyforge::link;
+  link::ErrorDetailsPlanningFailureT details;
+  details.join_measured = -0.0;
+  details.rejected_positions_rad = {-0.0, -0.5};
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(link::ErrorDetailsPlanningFailure::Pack(builder, &details));
+  const auto *table = flatbuffers::GetRoot<flatbuffers::Table>(builder.GetBufferPointer());
+  const auto json = link::schema_json::CanonicalJsonOf(table, "ErrorDetailsPlanningFailure");
+  EXPECT_NE(json.find(R"("join_measured":0)"), std::string::npos) << json;
+  EXPECT_NE(json.find(R"("rejected_positions_rad":[0,-0.5])"), std::string::npos) << json;
 }
 
 TEST(LinkSchemaCatalog, RootBoundsAreTheTransportBounds) {
