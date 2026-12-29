@@ -1925,8 +1925,19 @@ TEST(ProcessContainedCandidateClientTest, PlaceOpeningMovesMimicOnlyForThePrevie
   ASSERT_TRUE(clear.ok()) << core::ErrorJson(clear.error());
   retreat.preview_tool_position->position_si = 0.0005;
   check_blocked(0.0005);
+  retreat.preview_tool_position->compiled_joint_name = "unknown_drive";
+  const auto unknown = client.compute(retreat, {});
+  ASSERT_FALSE(unknown.ok());
+  EXPECT_EQ(unknown.error().code, "kinematic_coordinate_missing");
   retreat.preview_tool_position.reset();
   check_blocked(0.0);
+
+  gripper.cell->Replace(std::make_shared<const CellModelStateSources>());
+  retreat.preview_tool_position = core::PreviewToolPosition{
+      ControllableComponentId("gripper"), "peer_joint", 0.01};
+  const auto missing = client.compute(retreat, {});
+  ASSERT_FALSE(missing.ok());
+  EXPECT_EQ(missing.error().code, "kinematic_coordinate_missing");
 }
 
 TEST(ProcessContainedCandidateClientTest,

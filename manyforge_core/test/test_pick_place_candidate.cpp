@@ -159,8 +159,10 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
         motion_binding_(motion_binding),
         carrier_binding_(carrier_binding) {}
 
+  bool pneumatic_tool{};
   Result<RuntimeParticipantBindingDTO> resolve_binding(
-      const OperationIntentDTO& operation) const override {
+      const OperationIntentDTO& operation, bool* pneumatic) const override {
+    if (pneumatic) *pneumatic = pneumatic_tool;
     if (operation.participants.size() != 1U) {
       return Result<RuntimeParticipantBindingDTO>::Err(MakeError("invalid_request"));
     }
@@ -320,9 +322,11 @@ class FakeMotionPreviewOwner final : public IAddressedMotionPreviewOwner {
         fail_first_with_start_collision, &reference_resolution_count,
         motion_binding ? &*motion_binding : nullptr, carrier_binding ? &*carrier_binding : nullptr);
     session->openings = &openings;
+    session->pneumatic_tool = pneumatic_tool;
     return Result<std::unique_ptr<IAddressedMotionPreviewSession>>::Ok(std::move(session));
   }
 
+  bool pneumatic_tool{};
   std::vector<std::optional<PreviewToolPosition>> openings;
   std::size_t begin_count{};
   bool fail_first_with_start_collision{};
@@ -2022,6 +2026,20 @@ TEST(AddressedPickPlacePlanningOwner, ResolvesThePublicInversePlaceWithoutCommit
   EXPECT_TRUE(std::holds_alternative<PoseGoalDTO>(result.value().plan->approach_motion));
   EXPECT_TRUE(std::holds_alternative<CartesianPathDTO>(result.value().plan->descend_motion));
   EXPECT_TRUE(std::holds_alternative<CartesianPathDTO>(result.value().plan->retreat_motion));
+
+  // Same model-backed finger, but a pneumatic command supplies no position.
+  motion.pneumatic_tool = true;
+  for (const bool joint : {true, false}) {
+    if (!joint) motion.carrier_binding->resources.front().source_joint_name.reset();
+    motion.openings.clear();
+    auto release = request;
+    release.sequence_id = joint ? "pneumatic-joint" : "pneumatic-valve";
+    const auto placed = owner.PlanPlace(release);
+    ASSERT_TRUE(placed.ok()) << placed.error().code;
+    ASSERT_TRUE(placed.value().plan.has_value());
+    ASSERT_EQ(motion.openings.size(), 3U);
+    for (const auto& opening : motion.openings) EXPECT_FALSE(opening);
+  }
 
   auto missing = request;
   missing.sequence_id = "public-place-missing";

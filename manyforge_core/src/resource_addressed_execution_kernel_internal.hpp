@@ -3549,9 +3549,14 @@ struct ResourceAddressedExecutionKernel::PreviewSession final : IAddressedMotion
         submission_lock_(std::move(submission_lock)) {}
 
   [[nodiscard]] Result<RuntimeParticipantBindingDTO> resolve_binding(
-      const OperationIntentDTO& intent) const override {
+      const OperationIntentDTO& intent, bool* pneumatic) const override {
     auto resolved = resolve_participant(intent);
     if (!resolved.ok()) return Result<RuntimeParticipantBindingDTO>::Err(resolved.error());
+    if (pneumatic) {
+      const auto& readiness = resolved.value().stop_readiness;
+      *pneumatic = readiness && readiness->value().resolved_stop_base_plan.gripper_actuation_kind ==
+                                   GripperActuationKind::kPneumatic;
+    }
     return Result<RuntimeParticipantBindingDTO>::Ok(resolved.value().binding.value());
   }
 

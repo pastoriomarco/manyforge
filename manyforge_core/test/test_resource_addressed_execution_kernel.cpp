@@ -10202,6 +10202,32 @@ RuntimeParticipantExecutionRegistration LogicalGripperRegistration(
 }
 }  // namespace
 
+TEST(ResourceAddressedExecutionKernelTest, PreviewUsesTheResolvedPneumaticToolClassification) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine arm;
+  FakeParticipantEngine tool;
+  FakeOperationJournal journal;
+  tool.configured_gripper_actuation = GripperActuationKind::kPneumatic;
+  const auto gripper =
+      make_binding("gripper.target", "tool.gripper.command", CoordinateKind::kLinear,
+                   ProgramCommandSchemaRefDTO{
+                       CommandSchemaId(std::string(kGripperPositionCommandSchemaId)),
+                       CommandSchemaRevision(std::string(kGripperPositionCommandSchemaRevision))});
+  auto owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular), arm),
+       LogicalGripperRegistration(gripper, tool)}, clock, scheduler, journal,
+      {kTestApplicationStartId, CellId("cell.test"), 8U});
+  ASSERT_TRUE(ready_cell_admission(*owner).ok());
+  auto session = owner->begin_motion_preview_session(motion_operation("preview.place.arm"));
+  ASSERT_TRUE(session.ok()) << ErrorJson(session.error());
+  bool pneumatic = false;
+  const auto bound = session.value()->resolve_binding(command_operation("preview.place.tool"), &pneumatic);
+  ASSERT_TRUE(bound.ok()) << ErrorJson(bound.error());
+  EXPECT_TRUE(pneumatic);
+  EXPECT_EQ(tool.execute_calls, 0);
+}
+
 // Typed pneumatic adapter over the genuine Core prepared owner. This is a
 // unit provider, not a ROS transport/device acknowledgement fixture.
 // Every targeted fence or reopen a test backend recorded addressed `id`.

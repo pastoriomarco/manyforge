@@ -715,7 +715,8 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPlace(
   if (!session.ok()) {
     return Result<PickPlacePlanningResultDTO>::Err(session.error());
   }
-  auto carrier = session.value()->resolve_binding(intent.tool_operation);
+  bool pneumatic = false;
+  auto carrier = session.value()->resolve_binding(intent.tool_operation, &pneumatic);
   if (!carrier.ok()) {
     return Result<PickPlacePlanningResultDTO>::Err(carrier.error());
   }
@@ -748,7 +749,7 @@ Result<PickPlacePlanningResultDTO> AddressedPickPlacePlanningOwner::PlanPlace(
       detach_request(intent, planning_projection, *attachment);
   std::optional<PreviewToolPosition> opening;
   const auto& resources = carrier.value().resources;
-  if (resources.size() == 1U && resources.front().source_joint_name) {
+  if (!pneumatic && resources.size() == 1U && resources.front().source_joint_name) {
     const auto& position = std::get<CapabilityCommandIntentDTO>(
         intent.tool_operation.participants.front().payload).command_value.position;
     if (coordinate_kind(position) != resources.front().coordinate_kind)
