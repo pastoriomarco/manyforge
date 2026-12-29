@@ -7,11 +7,11 @@
   "description": "Isaac Sim • one observed pick with wrist-mounted RGB-D, PincOpen and OctoMap. Simulation only.",
   "members": {
     "deployment.yaml": "sha256:f7ff1114d4fa255582682653477e107f78febe1fe6a99e79dbafc4f6a24cddb5",
-    "program.yaml": "sha256:03474b80b0e4436ea9971c4272043016081df5b00ba45266478203d2eb6f698e"
+    "program.yaml": "sha256:7478376e5397e62a7cb3eab8c427973e8c181c97415eac3f45d383134460ab11"
   },
   "name": "sim_lite6_pincopen_bin_picking",
   "saved_status": {
-    "checked_content_digest": "sha256:29347734c1b5033bc7ce8f3204788203d5da64a4053662a6df23a8c808041551",
+    "checked_content_digest": "sha256:6d8887b255ea3f3ea7bdcd25daaea8dae3fdf648740bca4f093b1e52ee293e28",
     "last_known_status": "unknown",
     "manyforge_version": "0.5.0"
   },

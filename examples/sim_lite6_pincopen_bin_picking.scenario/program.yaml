@@ -290,7 +290,7 @@
                         ],
                         "motion_options": {
                           "approach_velocity_scale": 0.4,
-                          "descend_velocity_scale": 0.16,
+                          "descend_velocity_scale": 0.2,
                           "retreat_velocity_scale": 0.4
                         },
                         "no_feasible_plan_policy": "condition_failure",
