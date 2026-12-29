@@ -1307,6 +1307,16 @@
             "const": "component_body",
             "title": "Type",
             "type": "string"
+          },
+          "vertical_alignment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerticalAlignmentRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -1981,6 +1991,16 @@
             "const": "pose",
             "title": "Type",
             "type": "string"
+          },
+          "vertical_alignment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerticalAlignmentRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -2356,6 +2376,60 @@
         "title": "MockIoInputRequest",
         "type": "object"
       },
+      "MotionCellFrameReferenceRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "const": "cell_frame",
+            "title": "Type",
+            "type": "string"
+          },
+          "vertical_alignment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerticalAlignmentRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "title": "MotionCellFrameReferenceRequest",
+        "type": "object"
+      },
+      "MotionComponentFrameReferenceRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "frame": {
+            "$ref": "#/components/schemas/ProgramFrameReferenceRequest"
+          },
+          "type": {
+            "const": "component_frame",
+            "title": "Type",
+            "type": "string"
+          },
+          "vertical_alignment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerticalAlignmentRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "type",
+          "frame"
+        ],
+        "title": "MotionComponentFrameReferenceRequest",
+        "type": "object"
+      },
       "MotionParticipantRequest": {
         "additionalProperties": false,
         "properties": {
@@ -2451,27 +2525,27 @@
               {
                 "discriminator": {
                   "mapping": {
-                    "cell_frame": "#/components/schemas/CellFrameReferenceRequest",
+                    "cell_frame": "#/components/schemas/MotionCellFrameReferenceRequest",
                     "component_body": "#/components/schemas/ComponentBodyReferenceRequest",
-                    "component_frame": "#/components/schemas/ComponentFrameReferenceRequest",
+                    "component_frame": "#/components/schemas/MotionComponentFrameReferenceRequest",
                     "pose": "#/components/schemas/InlinePoseReferenceRequest",
                     "runtime_object": "#/components/schemas/RuntimeObjectReferenceRequest",
-                    "scene_resource": "#/components/schemas/SceneResourceReferenceRequest"
+                    "scene_resource": "#/components/schemas/MotionSceneResourceReferenceRequest"
                   },
                   "propertyName": "type"
                 },
                 "oneOf": [
                   {
-                    "$ref": "#/components/schemas/CellFrameReferenceRequest"
+                    "$ref": "#/components/schemas/MotionCellFrameReferenceRequest"
                   },
                   {
-                    "$ref": "#/components/schemas/ComponentFrameReferenceRequest"
+                    "$ref": "#/components/schemas/MotionComponentFrameReferenceRequest"
                   },
                   {
                     "$ref": "#/components/schemas/ComponentBodyReferenceRequest"
                   },
                   {
-                    "$ref": "#/components/schemas/SceneResourceReferenceRequest"
+                    "$ref": "#/components/schemas/MotionSceneResourceReferenceRequest"
                   },
                   {
                     "$ref": "#/components/schemas/RuntimeObjectReferenceRequest"
@@ -2528,27 +2602,27 @@
               {
                 "discriminator": {
                   "mapping": {
-                    "cell_frame": "#/components/schemas/CellFrameReferenceRequest",
+                    "cell_frame": "#/components/schemas/MotionCellFrameReferenceRequest",
                     "component_body": "#/components/schemas/ComponentBodyReferenceRequest",
-                    "component_frame": "#/components/schemas/ComponentFrameReferenceRequest",
+                    "component_frame": "#/components/schemas/MotionComponentFrameReferenceRequest",
                     "pose": "#/components/schemas/InlinePoseReferenceRequest",
                     "runtime_object": "#/components/schemas/RuntimeObjectReferenceRequest",
-                    "scene_resource": "#/components/schemas/SceneResourceReferenceRequest"
+                    "scene_resource": "#/components/schemas/MotionSceneResourceReferenceRequest"
                   },
                   "propertyName": "type"
                 },
                 "oneOf": [
                   {
-                    "$ref": "#/components/schemas/CellFrameReferenceRequest"
+                    "$ref": "#/components/schemas/MotionCellFrameReferenceRequest"
                   },
                   {
-                    "$ref": "#/components/schemas/ComponentFrameReferenceRequest"
+                    "$ref": "#/components/schemas/MotionComponentFrameReferenceRequest"
                   },
                   {
                     "$ref": "#/components/schemas/ComponentBodyReferenceRequest"
                   },
                   {
-                    "$ref": "#/components/schemas/SceneResourceReferenceRequest"
+                    "$ref": "#/components/schemas/MotionSceneResourceReferenceRequest"
                   },
                   {
                     "$ref": "#/components/schemas/RuntimeObjectReferenceRequest"
@@ -2687,6 +2761,36 @@
           }
         },
         "title": "MotionPlannerRequest",
+        "type": "object"
+      },
+      "MotionSceneResourceReferenceRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "scene_resource_id": {
+            "title": "Scene Resource Id",
+            "type": "string"
+          },
+          "type": {
+            "const": "scene_resource",
+            "title": "Type",
+            "type": "string"
+          },
+          "vertical_alignment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerticalAlignmentRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "type",
+          "scene_resource_id"
+        ],
+        "title": "MotionSceneResourceReferenceRequest",
         "type": "object"
       },
       "MotionSpeedProfileRequest": {
@@ -3202,27 +3306,27 @@
               {
                 "discriminator": {
                   "mapping": {
-                    "cell_frame": "#/components/schemas/CellFrameReferenceRequest",
+                    "cell_frame": "#/components/schemas/MotionCellFrameReferenceRequest",
                     "component_body": "#/components/schemas/ComponentBodyReferenceRequest",
-                    "component_frame": "#/components/schemas/ComponentFrameReferenceRequest",
+                    "component_frame": "#/components/schemas/MotionComponentFrameReferenceRequest",
                     "pose": "#/components/schemas/InlinePoseReferenceRequest",
                     "runtime_object": "#/components/schemas/RuntimeObjectReferenceRequest",
-                    "scene_resource": "#/components/schemas/SceneResourceReferenceRequest"
+                    "scene_resource": "#/components/schemas/MotionSceneResourceReferenceRequest"
                   },
                   "propertyName": "type"
                 },
                 "oneOf": [
                   {
-                    "$ref": "#/components/schemas/CellFrameReferenceRequest"
+                    "$ref": "#/components/schemas/MotionCellFrameReferenceRequest"
                   },
                   {
-                    "$ref": "#/components/schemas/ComponentFrameReferenceRequest"
+                    "$ref": "#/components/schemas/MotionComponentFrameReferenceRequest"
                   },
                   {
                     "$ref": "#/components/schemas/ComponentBodyReferenceRequest"
                   },
                   {
-                    "$ref": "#/components/schemas/SceneResourceReferenceRequest"
+                    "$ref": "#/components/schemas/MotionSceneResourceReferenceRequest"
                   },
                   {
                     "$ref": "#/components/schemas/RuntimeObjectReferenceRequest"
@@ -3279,27 +3383,27 @@
               {
                 "discriminator": {
                   "mapping": {
-                    "cell_frame": "#/components/schemas/CellFrameReferenceRequest",
+                    "cell_frame": "#/components/schemas/MotionCellFrameReferenceRequest",
                     "component_body": "#/components/schemas/ComponentBodyReferenceRequest",
-                    "component_frame": "#/components/schemas/ComponentFrameReferenceRequest",
+                    "component_frame": "#/components/schemas/MotionComponentFrameReferenceRequest",
                     "pose": "#/components/schemas/InlinePoseReferenceRequest",
                     "runtime_object": "#/components/schemas/RuntimeObjectReferenceRequest",
-                    "scene_resource": "#/components/schemas/SceneResourceReferenceRequest"
+                    "scene_resource": "#/components/schemas/MotionSceneResourceReferenceRequest"
                   },
                   "propertyName": "type"
                 },
                 "oneOf": [
                   {
-                    "$ref": "#/components/schemas/CellFrameReferenceRequest"
+                    "$ref": "#/components/schemas/MotionCellFrameReferenceRequest"
                   },
                   {
-                    "$ref": "#/components/schemas/ComponentFrameReferenceRequest"
+                    "$ref": "#/components/schemas/MotionComponentFrameReferenceRequest"
                   },
                   {
                     "$ref": "#/components/schemas/ComponentBodyReferenceRequest"
                   },
                   {
-                    "$ref": "#/components/schemas/SceneResourceReferenceRequest"
+                    "$ref": "#/components/schemas/MotionSceneResourceReferenceRequest"
                   },
                   {
                     "$ref": "#/components/schemas/RuntimeObjectReferenceRequest"
@@ -4857,6 +4961,16 @@
             "const": "runtime_object",
             "title": "Type",
             "type": "string"
+          },
+          "vertical_alignment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerticalAlignmentRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -5458,6 +5572,38 @@
           "z_m"
         ],
         "title": "Vector3Request",
+        "type": "object"
+      },
+      "VerticalAlignmentRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "axis": {
+            "enum": [
+              "x",
+              "y"
+            ],
+            "title": "Axis",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "slope_matched",
+              "straight_down"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "roll_deg": {
+            "default": 0.0,
+            "title": "Roll Deg",
+            "type": "number"
+          }
+        },
+        "required": [
+          "axis",
+          "mode"
+        ],
+        "title": "VerticalAlignmentRequest",
         "type": "object"
       },
       "VerticalPlaneRequest": {
@@ -9519,6 +9665,20 @@
             "minimum": 0,
             "type": "integer"
           },
+          "rejected_gripper_joint_indices": {
+            "items": {
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 1,
+            "type": "array"
+          },
+          "rejected_gripper_joint_indices_total": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
           "rejected_joint_indices": {
             "items": {
               "maximum": 18446744073709551615,
@@ -11910,6 +12070,16 @@
           "penetration_depth_m": {
             "type": "number"
           },
+          "planning_budget_ns": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          },
+          "planning_elapsed_ns": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          },
           "required_clearance_m": {
             "type": "number"
           },
@@ -12195,6 +12365,30 @@
           "reference_type": {
             "type": "string"
           },
+          "rejected_gripper_joint_names": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 1,
+            "type": "array"
+          },
+          "rejected_gripper_joint_names_total": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rejected_gripper_positions_si": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 1,
+            "type": "array"
+          },
+          "rejected_gripper_positions_si_total": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
           "rejected_joint_names": {
             "items": {
               "type": "string"
@@ -12281,6 +12475,16 @@
           },
           "job_id": {
             "type": "string"
+          },
+          "planning_budget_ns": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          },
+          "planning_elapsed_ns": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
           },
           "state": {
             "type": "string"
@@ -22863,7 +23067,10 @@
           "preparation_source_not_sent",
           "preparation_source_stopping",
           "native_ik_collision",
-          "pick_vertical_plane_axis_undefined"
+          "pick_vertical_plane_axis_undefined",
+          "carried_object_physical_parent_ambiguous",
+          "motion_reference_axis_upright",
+          "pick_offset_candidate_alignment"
         ],
         "type": "string"
       },
@@ -29259,6 +29466,9 @@
           },
           "type": {
             "$ref": "#/components/schemas/manyforge_link_HistJournalReferenceType"
+          },
+          "vertical_alignment": {
+            "$ref": "#/components/schemas/manyforge_link_HistJournalReferenceVerticalAlignment"
           }
         },
         "required": [
@@ -29308,6 +29518,40 @@
           "runtime_object",
           "pose",
           "cell_frame"
+        ],
+        "type": "string"
+      },
+      "manyforge_link_HistJournalReferenceVerticalAlignment": {
+        "additionalProperties": false,
+        "properties": {
+          "axis": {
+            "$ref": "#/components/schemas/manyforge_link_HistJournalReferenceVerticalAlignmentAxis"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/manyforge_link_HistJournalReferenceVerticalAlignmentMode"
+          },
+          "roll_deg": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "axis",
+          "mode",
+          "roll_deg"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_HistJournalReferenceVerticalAlignmentAxis": {
+        "enum": [
+          "x",
+          "y"
+        ],
+        "type": "string"
+      },
+      "manyforge_link_HistJournalReferenceVerticalAlignmentMode": {
+        "enum": [
+          "slope_matched",
+          "straight_down"
         ],
         "type": "string"
       },
@@ -33834,6 +34078,9 @@
       "manyforge_link_ManagerHistoryAttemptFacts": {
         "additionalProperties": false,
         "properties": {
+          "applied_model": {
+            "$ref": "#/components/schemas/manyforge_link_P4AppliedModel"
+          },
           "assessment": {
             "anyOf": [
               {
@@ -42250,6 +42497,22 @@
         ],
         "type": "object"
       },
+      "manyforge_link_P4AppliedModel": {
+        "additionalProperties": false,
+        "properties": {
+          "graph_revision": {
+            "type": "string"
+          },
+          "retained_bundle_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "graph_revision",
+          "retained_bundle_id"
+        ],
+        "type": "object"
+      },
       "manyforge_link_P4AttemptDetail": {
         "enum": [
           "effect_not_observed"
@@ -42457,6 +42720,9 @@
       "manyforge_link_P4NodeAttempt": {
         "additionalProperties": false,
         "properties": {
+          "applied_model": {
+            "$ref": "#/components/schemas/manyforge_link_P4AppliedModel"
+          },
           "assessment": {
             "anyOf": [
               {
@@ -44497,6 +44763,28 @@
         ],
         "type": "object"
       },
+      "manyforge_link_RejectedGripperPositions": {
+        "additionalProperties": false,
+        "properties": {
+          "joint_names": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "positions_si": {
+            "items": {
+              "type": "number"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "joint_names",
+          "positions_si"
+        ],
+        "type": "object"
+      },
       "manyforge_link_RejectedJointPositions": {
         "additionalProperties": false,
         "properties": {
@@ -44529,6 +44817,9 @@
           },
           "component_id": {
             "type": "string"
+          },
+          "gripper_joints": {
+            "$ref": "#/components/schemas/manyforge_link_RejectedGripperPositions"
           },
           "joints": {
             "$ref": "#/components/schemas/manyforge_link_RejectedJointPositions"

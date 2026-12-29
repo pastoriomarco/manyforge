@@ -23,6 +23,12 @@ enum HistJournalMotionSpecPoseGoalMotionType : ubyte { linear }
 /// journal_reference.type.
 enum HistJournalReferenceType : ubyte { component_frame, component_body, scene_resource, runtime_object, pose, cell_frame }
 
+/// journal_reference.vertical_alignment.axis.
+enum HistJournalReferenceVerticalAlignmentAxis : ubyte { x, y }
+
+/// journal_reference.vertical_alignment.mode.
+enum HistJournalReferenceVerticalAlignmentMode : ubyte { slope_matched, straight_down }
+
 /// journal_capability_payload.command_value.kind.
 enum HistJournalCapabilityPayloadCommandValueKind : ubyte { gripper_position }
 
@@ -184,6 +190,13 @@ union HistJournalReferenceId {
   runtime_object:TextValue (json: "runtime_object")
 }
 
+/// journal_reference.vertical_alignment.
+table HistJournalReferenceVerticalAlignment {
+  axis:HistJournalReferenceVerticalAlignmentAxis;
+  mode:HistJournalReferenceVerticalAlignmentMode;
+  roll_deg:double;
+}
+
 /// journal_reference.
 table HistJournalReference {
   /// SOJ:599-620
@@ -192,6 +205,7 @@ table HistJournalReference {
   id:HistJournalReferenceId (json_bare, json_discriminator: "type", nullable);
   /// SOJ:626
   pose:HistJournalPose (nullable);
+  vertical_alignment:HistJournalReferenceVerticalAlignment (omittable);
 }
 
 /// journal_motion_payload.timeouts.

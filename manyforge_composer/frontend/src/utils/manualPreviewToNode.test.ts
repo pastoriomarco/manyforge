@@ -116,12 +116,39 @@ describe('copy manual preview to a Program node', () => {
     expect(manualPreviewToNode(state, status, node, toolOnly))
       .toEqual({ ok: false, reason: 'The preview target is not bound in the Applied Program.' });
   });
+  it('copies a manually aligned basis and inverts it exactly once', () => {
+    const alignment = { axis: 'x', mode: 'straight_down', roll_deg: 5 };
+    const source = { position: [1, 2, 0], quaternion: [0, Math.SQRT1_2 / 2, 0, Math.sqrt(0.875)] };
+    const targetReference = { type: 'scene_resource', scene_resource_id: 'box' };
+    const posePayload = { ...payload, motion: { kind: 'pose_goal', goal: {
+      position_m: { x_m: 1, y_m: 3, z_m: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 },
+    } } };
+    const relative = { ...state, mode: 'move_to', intent: { participants: [{ payload: posePayload }] },
+      moveToDraft: { options: { verticalAlignment: alignment }, source: { kind: 'pose', provenance: {
+        kind: 'relative', targetReference, targetPose: source, offsetPose: source,
+      } } },
+    } as unknown as RobotControlState;
+    const copy = manualPreviewToNode(relative, status, { ...node, node_id: 'motion.move_to_pose' }, binding);
+    expect(copy.ok).toBe(true);
+    if (!copy.ok) return;
+    const params = copy.args.parameters as Record<string, unknown>;
+    expect(params.target_reference).toEqual({ ...targetReference, vertical_alignment: alignment });
+    const roundtrip = resolveStoredProgramPose(params, {
+      baseFrame: { component_id: 'robot', frame_id: 'base' },
+      sceneResourcePoses: new Map([['box', { position: [1, 2, 0], quaternion: [0, Math.SQRT1_2 / 2, 0, Math.sqrt(0.875)] }]]),
+      framePoses: new Map(),
+    });
+    expect(roundtrip?.position[1]).toBeCloseTo(3, 10);
+    expect(roundtrip?.position[2]).toBeCloseTo(0, 10);
+    expect(roundtrip?.quaternion[3]).toBeCloseTo(1, 10);
+  });
+
   it('keeps a relative Move To reference and reconstructs the local offset', () => {
     const posePayload = { ...payload, motion: { kind: 'pose_goal', goal: {
       position_m: { x_m: 1, y_m: 3, z_m: 0 }, orientation: { x: 0, y: 0, z: Math.SQRT1_2, w: Math.SQRT1_2 },
     } } };
     const relative = { ...state, mode: 'move_to', intent: { participants: [{ payload: posePayload }] },
-      moveToDraft: { source: { kind: 'pose', provenance: { kind: 'relative',
+      moveToDraft: { options: {}, source: { kind: 'pose', provenance: { kind: 'relative',
         targetReference: { type: 'scene_resource', scene_resource_id: 'box' },
         offsetReference: { type: 'component_frame', frame: { component_id: 'robot', frame_id: 'rotated' } },
         targetPose: { position: [1, 2, 0], quaternion: [0, 0, 0, 1] },

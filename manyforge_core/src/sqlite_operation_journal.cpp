@@ -664,10 +664,18 @@ constexpr std::int64_t kOperationJournalSchemaVersion042 = 24;
   if (reference->type == ReferenceDTO::Type::kSceneResource ||
       reference->type == ReferenceDTO::Type::kRuntimeObject)
     id = CanonicalValue(std::string(reference_identity_value(*reference)));
-  return CanonicalValue(CanonicalValue::Object{
+  CanonicalValue::Object fields{
       {"id", std::move(id)},
       {"pose", reference->pose.has_value() ? PoseValue(*reference->pose) : CanonicalValue(nullptr)},
-      {"type", CanonicalValue(std::string(type))}});
+      {"type", CanonicalValue(std::string(type))}};
+  if (const auto& a = reference->vertical_alignment) {
+    fields.emplace_back("vertical_alignment", CanonicalValue(CanonicalValue::Object{
+        {"axis", CanonicalValue(std::string(a->axis == VerticalAlignmentDTO::Axis::kX ? "x" : "y"))},
+        {"mode", CanonicalValue(std::string(a->mode == VerticalAlignmentDTO::Mode::kStraightDown
+                                                ? "straight_down" : "slope_matched"))},
+        {"roll_deg", CanonicalValue(a->roll_deg)}}));
+  }
+  return CanonicalValue(std::move(fields));
 }
 
 [[nodiscard]] CanonicalValue ActionSpanValue(const std::optional<ActionSpanDTO>& span) {

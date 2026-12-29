@@ -1627,32 +1627,41 @@ flatbuffers::Offset<link::CellStopAction> WriteCellStopAction(Fbb &fbb,
 
 MotionReferenceValue WriteMotionReference(Fbb &fbb, const core::ReferenceDTO &reference) {
   using Type = core::ReferenceDTO::Type;
+  flatbuffers::Offset<link::VerticalAlignment> alignment;
+  if (const auto &a = reference.vertical_alignment) {
+    using Alignment = core::VerticalAlignmentDTO;
+    alignment = link::CreateVerticalAlignment(
+        fbb, a->axis == Alignment::Axis::kX ? link::ReferenceAxis::x : link::ReferenceAxis::y,
+        a->mode == Alignment::Mode::kStraightDown ? link::AlignmentMode::straight_down
+                                                  : link::AlignmentMode::slope_matched,
+        a->roll_deg);
+  }
   switch (reference.type) {
     case Type::kCellFrame:
-      return {link::MotionReference::cell_frame, link::CreateCellFrameReference(fbb).Union()};
+      return {link::MotionReference::cell_frame, link::CreateMotionCellFrameReference(fbb, alignment).Union()};
     case Type::kComponentFrame: {
       const auto &frame = std::get<core::ProgramFrameReferenceDTO>(reference.id);
       const auto value = link::CreateFrameReferenceDirect(fbb, frame.component_id.value().c_str(),
                                                           frame.frame_id.value().c_str());
-      return {link::MotionReference::component_frame, link::CreateComponentFrameReference(fbb, value).Union()};
+      return {link::MotionReference::component_frame, link::CreateMotionComponentFrameReference(fbb, value, alignment).Union()};
     }
     case Type::kComponentBody: {
       const auto &body = std::get<core::ProgramCollisionBodyReferenceDTO>(reference.id);
       const auto value = link::CreateComponentBodyRefDirect(fbb, body.component_id.value().c_str(),
                                                             body.collision_body_id.value().c_str());
-      return {link::MotionReference::component_body, link::CreateComponentBodyReference(fbb, value).Union()};
+      return {link::MotionReference::component_body, link::CreateComponentBodyReference(fbb, value, alignment).Union()};
     }
     case Type::kSceneResource: {
       const auto id = fbb.CreateString(std::get<core::SceneResourceId>(reference.id).value());
-      return {link::MotionReference::scene_resource, link::CreateSceneResourceReference(fbb, id).Union()};
+      return {link::MotionReference::scene_resource, link::CreateMotionSceneResourceReference(fbb, id, alignment).Union()};
     }
     case Type::kRuntimeObject: {
       const auto id = fbb.CreateString(std::get<core::RuntimeObjectId>(reference.id).value());
-      return {link::MotionReference::runtime_object, link::CreateRuntimeObjectReference(fbb, id).Union()};
+      return {link::MotionReference::runtime_object, link::CreateRuntimeObjectReference(fbb, id, alignment).Union()};
     }
     case Type::kPose: {
       const auto pose = WritePose(fbb, *reference.pose);
-      return {link::MotionReference::pose, link::CreatePoseReference(fbb, pose).Union()};
+      return {link::MotionReference::pose, link::CreatePoseReference(fbb, pose, alignment).Union()};
     }
   }
   throw std::logic_error("motion reference type is invalid");

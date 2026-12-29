@@ -273,6 +273,9 @@ struct ResolvedPickOffsetBases final {
         selected->type == ReferenceDTO::Type::kComponentFrame && arm_binding.motion_endpoint &&
         std::get<ProgramFrameReferenceDTO>(selected->id) == arm_binding.motion_endpoint->frame.reference;
     if (candidate_tcp) {
+      if (selected->vertical_alignment)
+        return Result<void>::Err(MakeError(ErrorCode::kInvalidRequest,
+                                           ErrorReason::pick_offset_candidate_alignment));
       basis.use_candidate_tcp_orientation = true;
       return Result<void>::Ok();
     }

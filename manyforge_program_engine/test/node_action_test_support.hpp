@@ -193,15 +193,20 @@ class PermissiveBinding final : public CapturedBinding {
     using Reference = std::optional<intent::MotionReference>;
     if (!reference.has_value())
       return Reference();
-    if (const auto *frame = std::get_if<params::ComponentFrameReference>(&reference->value))
-      return Reference(intent::ComponentFrameReference{{frame->frame.component_id, frame->frame.frame_id}});
+    const auto alignment = std::visit([](const auto &arm) -> std::optional<intent::VerticalAlignment> {
+      if (!arm.vertical_alignment) return std::nullopt;
+      const auto &a = *arm.vertical_alignment;
+      return intent::VerticalAlignment{a.axis, a.mode, a.roll_deg};
+    }, reference->value);
+    if (const auto *frame = std::get_if<params::MotionComponentFrameReference>(&reference->value))
+      return Reference(intent::ComponentFrameReference{{frame->frame.component_id, frame->frame.frame_id}, alignment});
     if (const auto *body = std::get_if<params::ComponentBodyReference>(&reference->value))
-      return Reference(intent::ComponentBodyReference{{body->body.component_id, body->body.collision_body_id}});
-    if (const auto *resource = std::get_if<params::SceneResourceReference>(&reference->value))
-      return Reference(intent::SceneResourceReference{resource->scene_resource_id});
+      return Reference(intent::ComponentBodyReference{{body->body.component_id, body->body.collision_body_id}, alignment});
+    if (const auto *resource = std::get_if<params::MotionSceneResourceReference>(&reference->value))
+      return Reference(intent::SceneResourceReference{resource->scene_resource_id, alignment});
     if (const auto *object = std::get_if<params::RuntimeObjectReference>(&reference->value))
-      return Reference(intent::RuntimeObjectReference{object->runtime_object_id});
-    return Reference(intent::CellFrameReference{});
+      return Reference(intent::RuntimeObjectReference{object->runtime_object_id, alignment});
+    return Reference(intent::CellFrameReference{alignment});
   }
   std::variant<std::vector<intent::CollisionRule>, NodeFailure> CollisionRules(
       std::span<const params::CollisionRuleParameter> rules) const override {

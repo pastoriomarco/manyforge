@@ -23,6 +23,8 @@ import {
 } from '../../utils/programFrames';
 import type { ProgramSourceJointInventory } from '../../utils/programSourceJoints';
 import { listDeleteMove, type ListMove } from '../../utils/valuePaths';
+import { VerticalAlignmentFields } from '../common/VerticalAlignmentFields';
+import type { VerticalAlignment } from '../../utils/moveTo';
 import { DraftTextInput } from '../common/DraftInputs';
 import { FrameSelector } from './FrameSelector';
 import { SceneShapeFields, defaultSceneShape } from '../SceneShapeFields';
@@ -853,27 +855,25 @@ function MotionReferenceEditor({
   onCommit: (value: JsonValue) => void;
 }) {
   const scope = useContext(FrameScopeContext);
-  if (scope !== null) {
-    return (
-      <ScopedMotionReferenceEditor
-        schema={schema}
-        scope={scope}
-        value={value}
-        disabled={disabled}
-        path={path}
-        onCommit={onCommit}
-      />
-    );
-  }
-  return (
-    <UnscopedMotionReferenceEditor
-      schema={schema}
-      value={value}
-      disabled={disabled}
-      path={path}
-      onCommit={onCommit}
-    />
-  );
+  const alignment = value.vertical_alignment as VerticalAlignment | undefined;
+  const commitReference = (next: JsonValue) => {
+    onCommit(alignment && next && typeof next === 'object' && !Array.isArray(next) && next.type
+      ? { ...next, vertical_alignment: alignment } : next);
+  };
+  const props = { schema, value, disabled, path, onCommit: commitReference };
+  return <>
+    {scope !== null
+      ? <ScopedMotionReferenceEditor {...props} scope={scope} />
+      : <UnscopedMotionReferenceEditor {...props} />}
+    {typeof value.type === 'string' && schema.properties?.vertical_alignment && (
+      <VerticalAlignmentFields disabled={disabled} value={alignment} onChange={(choice) => {
+        const next = { ...value };
+        if (choice) next.vertical_alignment = choice;
+        else delete next.vertical_alignment;
+        onCommit(next);
+      }} />
+    )}
+  </>;
 }
 
 function UnscopedMotionReferenceEditor({

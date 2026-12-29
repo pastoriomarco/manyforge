@@ -641,6 +641,9 @@ describe('RobotControlPanel layout', () => {
       const render = () => renderToStaticMarkup(<RobotControlPanelView enabled controller={panelController}
         runtimeScene={scene} controlBasePoseInCell={{ position: [0, 0, 0], quaternion: [0, 0, 0, 1] }} />);
       expect(render()).toContain('Object · runtime-object');
+      expect(render()).toContain('Reference alignment');
+      expect(render()).toContain('X · Match slope');
+      expect(render()).toContain('Y · Straight down');
       expect(render()).not.toContain('Object · draft-object');
       expect(render()).not.toContain('Object · carried-object');
       expect(render()).not.toMatch(/class="approve-button"[^>]*disabled=""/);

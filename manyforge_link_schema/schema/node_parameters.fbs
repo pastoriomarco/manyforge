@@ -3,7 +3,7 @@
 //
 // catalog_id: manyforge_builtin
 // content_version: 5.3.0
-// catalog_digest: sha256:3b8d28e0c36372459710846c18e05044c349fb860c637995e63f5d53f1fb2001
+// catalog_digest: sha256:faf12b8c5e46337e2622e11427e960c00c360f19eb7b41f1bdecd68013a8e506
 //
 // The authored parameters of a Program node, per catalog node kind (OD-470 (y)).
 // Producer: the Manager's L2 encoder, from the stored Program's node
@@ -204,16 +204,17 @@ table MotionPose {
 /// schema_types.motion_reference#pose.
 table MotionReferenceParameterPose {
   pose:MotionPose (required);
+  vertical_alignment:VerticalAlignment (omittable);
 }
 
 /// schema_types.motion_reference, json_tag "type".
 union MotionReferenceParameter {
-  component_frame:ComponentFrameReference,
+  component_frame:MotionComponentFrameReference,
   component_body:ComponentBodyReference,
-  scene_resource:SceneResourceReference,
+  scene_resource:MotionSceneResourceReference,
   runtime_object:RuntimeObjectReference,
   pose:MotionReferenceParameterPose,
-  cell_frame:CellFrameReference
+  cell_frame:MotionCellFrameReference
 }
 
 /// schema_types.cartesian_waypoint.

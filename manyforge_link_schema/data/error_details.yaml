@@ -3127,6 +3127,8 @@ reasons:
 - native_ik_collision
 - pick_vertical_plane_axis_undefined
 - carried_object_physical_parent_ambiguous
+- motion_reference_axis_upright
+- pick_offset_candidate_alignment
 codes:
   automatic_goal_cancel_not_sent:
     arm: host_event
@@ -10581,6 +10583,7 @@ codes:
     - motion_preview_reference_invalid
     - motion_preview_target_not_resolved
     - motion_reference_invalid
+    - motion_reference_axis_upright
     - motion_replacement_stale
     - motion_runtime_object_binding_invalid
     - motion_speed_profile_invalid
@@ -10681,6 +10684,7 @@ codes:
     - pick_candidate_count_exceeded
     - pick_candidate_grid_axis_invalid
     - pick_vertical_plane_axis_undefined
+    - pick_offset_candidate_alignment
     - pick_candidate_grid_axis_reversed
     - pick_candidate_grid_axis_unbounded
     - pick_candidate_grid_size_overflow

@@ -217,6 +217,45 @@ Missing or multiple axes, an upright axis with no heading, or an approach
 parallel to the axis give `pick_vertical_plane_axis_undefined`. Place retains
 its authored destination. Existing Programs omit this setting.
 
+### Align a relative reference
+
+In **Move to pose** or **Follow Cartesian path**, choose **Relative** and
+select a reference. Under **Reference alignment**, choose the local length
+axis (X or Y) and **Match slope** or **Straight down**. For a part whose
+length follows X, this example uses one fixed roll of −5°.
+
+```yaml
+target_reference:
+  type: runtime_object
+  runtime_object_id: selected_part
+  vertical_alignment:
+    axis: x
+    mode: slope_matched
+    roll_deg: -5.0
+```
+
+ManyForge keeps the origin and uses the robot base as the vertical reference.
+**Match slope** keeps the length direction and turns local Z as close to up
+as possible. **Straight down** first levels the length direction while
+keeping its heading. Both apply the optional right-handed roll about the
+resulting length axis. An upright axis has no heading and the move fails
+with `motion_reference_axis_upright`.
+
+This changes the basis for offsets. The goal orientation still sets the TCP
+orientation within that basis. To point TCP Z down with a level basis, use
+a 180° local X rotation and zero roll. When you supply `offset_reference`,
+that reference sets the axes and `target_reference` sets the origin. Both
+references must resolve. Choose **As authored** to remove alignment.
+
+The same setting is available for the pick and approach offset references.
+It turns the offset axes only. The candidate TCP already defines its own
+axes and rejects this option with `pick_offset_candidate_alignment`.
+Use `synthesis.vertical_plane` above to try multiple grasp angles.
+
+Manual **Move To** uses the captured frame or object for its preview.
+Changing the source clears the alignment. Copying a preview to a relative
+pose node keeps the setting, so the Program resolves it again at execution.
+
 **States.** Prepare starts the component's provider process, which loads the
 workpiece model once and reports its status before Prepare finishes. Enable
 starts it accepting requests (`enabled`). Disable stops requests and keeps

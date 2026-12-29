@@ -628,6 +628,31 @@ template <std::size_t N>
 
 }  // namespace
 
+Result<Pose3DTO> align_vertical_reference(const Pose3DTO& pose,
+                                           const VerticalAlignmentDTO& alignment) {
+  using Axis = VerticalAlignmentDTO::Axis;
+  using Mode = VerticalAlignmentDTO::Mode;
+  const auto unit = normalized(pose.orientation);
+  if (!unit.ok() || !std::isfinite(alignment.roll_deg) ||
+      (alignment.axis != Axis::kX && alignment.axis != Axis::kY) ||
+      (alignment.mode != Mode::kSlopeMatched && alignment.mode != Mode::kStraightDown))
+    return candidate_error<Pose3DTO>(ErrorReason::motion_reference_invalid);
+  constexpr std::array<double, 3U> up{0., 0., 1.};
+  constexpr std::array<double, 3U> x{1., 0., 0.}, y{0., 1., 0.};
+  const auto& local = alignment.axis == Axis::kX ? x : y;
+  const auto axis = rotate_vector(unit.value(), local);
+  if (std::hypot(axis[0], axis[1]) < kVectorEpsilon)
+    return candidate_error<Pose3DTO>(ErrorReason::motion_reference_axis_upright);
+  const auto anchor = best_roll(axis, rotate_vector(unit.value(), up), up);
+  Pose3DTO aligned{pose.position_m, multiply_quaternions(axis_angle(axis, anchor), unit.value())};
+  if (alignment.mode == Mode::kStraightDown)
+    aligned = level_at_station(aligned, pose, axis, approach_frame(rotate_vector(aligned.orientation, up)));
+  // Postmultiply in local coordinates so the roll follows the levelled axis.
+  aligned.orientation = multiply_quaternions(
+      aligned.orientation, axis_angle(local, alignment.roll_deg * (std::numbers::pi / 180.0)));
+  return Result<Pose3DTO>::Ok(aligned);
+}
+
 PickCandidateGrid::PickCandidateGrid(SceneObjectSnapshotDTO selected_object,
                                      PickCandidateSynthesisConfigDTO config,
                                      CartesianPathDTO descend_path_template,

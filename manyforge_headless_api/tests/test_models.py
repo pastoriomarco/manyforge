@@ -470,9 +470,17 @@ def _pick_request() -> dict[str, object]:
         },
     ],
 )
+@pytest.mark.parametrize("alignment", [
+    None,
+    {"axis": "x", "mode": "slope_matched"},
+    {"axis": "y", "mode": "straight_down", "roll_deg": -5.0},
+])
 def test_pick_offset_reference_uses_closed_portable_forms(
     reference: dict[str, object],
+    alignment: dict[str, object] | None,
 ) -> None:
+    if alignment is not None:
+        reference = {**reference, "vertical_alignment": alignment}
     request = _pick_request()
     synthesis = request["synthesis"]
     assert isinstance(synthesis, dict)
@@ -2793,3 +2801,20 @@ def test_collision_policy_names_static_bodies_not_static_pairs() -> None:
         CollisionPolicyRequest.model_validate(
             _collision_policy(allowed_static_static_pairs=[])
         )
+
+
+def test_alignment_is_optional_and_only_for_relative_references() -> None:
+    request = _planning_motion("relative-pose", {"kind": "pose_goal", "goal": _planning_pose(0.1)})
+    choice = {"axis": "x", "mode": "slope_matched", "roll_deg": -5.0}
+    reference = {"type": "cell_frame", "vertical_alignment": choice}
+    with pytest.raises(ValidationError):
+        MotionParticipantRequest.model_validate({**request, "goal_frame_reference": reference})
+    request.update(target_mode="relative", target_reference=reference, offset_reference=reference)
+    parsed = MotionParticipantRequest.model_validate(request).model_dump(mode="json")
+    assert parsed["target_reference"] == parsed["offset_reference"] == reference
+    for invalid in (None, {}, {**choice, "axis": "z"}, {**choice, "roll_deg": None},
+                    {**choice, "roll_deg": float("inf")}, {**choice, "roll_step_deg": 2}):
+        with pytest.raises(ValidationError):
+            MotionParticipantRequest.model_validate({
+                **request, "offset_reference": {**reference, "vertical_alignment": invalid},
+            })

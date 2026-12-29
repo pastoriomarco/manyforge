@@ -3,7 +3,7 @@ import { robotControlPreviewApprovable } from '../state/robotControl';
 import type { RobotControlState } from '../state/robotControl';
 import type { JsonValue, ProgramBindingDocument, ProgramTreeNode } from '../types/api';
 import type { ExecutionOwnerStatus, Pose3Value } from '../types/robotControl';
-import { hasBoundProgramTarget } from './moveTo';
+import { alignedReference, hasBoundProgramTarget } from './moveTo';
 import { parseValuePath } from './valuePaths';
 
 type Path = (string | number)[];
@@ -146,7 +146,19 @@ export function manualPreviewToNode(
       return { ok: false, reason: 'The Move To reference is unavailable.' };
     }
     if (provenance?.kind === 'relative') {
-      const reference = new Quaternion(...provenance.offsetPose.quaternion).normalize().invert();
+      const alignment = state.moveToDraft?.options.verticalAlignment;
+      let targetReference = provenance.targetReference;
+      let basis = provenance.offsetPose;
+      if (alignment) {
+        const aligned = alignedReference(basis, alignment);
+        if (!aligned || provenance.offsetReference !== undefined || !targetReference
+          || typeof targetReference !== 'object' || Array.isArray(targetReference)) {
+          return { ok: false, reason: 'The aligned reference is unavailable.' };
+        }
+        basis = aligned;
+        targetReference = { ...targetReference, vertical_alignment: alignment };
+      }
+      const reference = new Quaternion(...basis.quaternion).normalize().invert();
       const position = new Vector3(pose.position_m.x_m, pose.position_m.y_m, pose.position_m.z_m)
         .sub(new Vector3(...provenance.targetPose.position)).applyQuaternion(reference);
       const orientation = reference.clone().multiply(new Quaternion(
@@ -155,7 +167,7 @@ export function manualPreviewToNode(
       set('goal', { position_m: [position.x, position.y, position.z],
         orientation: { xyzw: [orientation.x, orientation.y, orientation.z, orientation.w] } });
       set('target_mode', 'relative');
-      set('target_reference', provenance.targetReference);
+      set('target_reference', targetReference);
       if (provenance.offsetReference === undefined) clear('offset_reference');
       else set('offset_reference', provenance.offsetReference);
     } else {

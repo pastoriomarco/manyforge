@@ -193,11 +193,23 @@ TEST(V3SceneBindingContext, MotionComponentBodyAndBaseFrameAreDirect) {
   auto view = ViewOf(Binding({}, {BodyRow("tool", "Jaw")}, {}));
   const params::FrameReference base = FrameRef("robot", "base");
   const auto reference = view->MotionReference(
-      params::MotionReferenceParameter{params::ComponentBodyReference{BodyRef("tool", "Jaw")}}, base, "reference");
+      params::MotionReferenceParameter{params::ComponentBodyReference{BodyRef("tool", "Jaw"), std::nullopt}}, base, "reference");
   ASSERT_TRUE(std::holds_alternative<std::optional<intent::MotionReference>>(reference));
   const auto &resolved = std::get<std::optional<intent::MotionReference>>(reference);
   ASSERT_TRUE(resolved.has_value());
   EXPECT_EQ(*resolved, intent::MotionReference(intent::ComponentBodyReference{{"tool", "Jaw"}}));
+  const params::VerticalAlignment alignment{link::ReferenceAxis::y, link::AlignmentMode::straight_down, -5.0};
+  const auto aligned = view->MotionReference(
+      params::MotionReferenceParameter{params::ComponentBodyReference{BodyRef("tool", "Jaw"), alignment}},
+      base, "reference");
+  ASSERT_TRUE(std::holds_alternative<std::optional<intent::MotionReference>>(aligned));
+  const auto &basis = std::get<std::optional<intent::MotionReference>>(aligned);
+  ASSERT_TRUE(basis);
+  const auto &choice = std::get<intent::ComponentBodyReference>(*basis).vertical_alignment;
+  ASSERT_TRUE(choice);
+  EXPECT_EQ(choice->axis, alignment.axis);
+  EXPECT_EQ(choice->mode, alignment.mode);
+  EXPECT_EQ(choice->roll_deg, -5.0);
   EXPECT_TRUE(view->IsBaseFrame(TargetFrame("robot", "base"), base));
   EXPECT_FALSE(view->IsBaseFrame(TargetFrame("other", "base"), base));
 }

@@ -16,6 +16,10 @@
 
 namespace manyforge::core {
 
+/// Orient a resolved reference at its own origin in the motion base.
+[[nodiscard]] Result<Pose3DTO> align_vertical_reference(
+    const Pose3DTO& pose, const VerticalAlignmentDTO& alignment);
+
 enum class PickCandidateSearchStrategyDTO {
   kFirstFeasible,
   kBestCost,

@@ -2422,6 +2422,20 @@ TEST(
       resolver->resolve_reference_pose(runtime_reference, captured.value());
   const auto resolved_inline =
       resolver->resolve_reference_pose(inline_reference, captured.value());
+  ASSERT_TRUE(resolved_inline.ok());
+  EXPECT_EQ(resolved_inline.value(), *inline_reference.pose);
+  auto tilted = inline_reference;
+  tilted.pose->orientation = {0.6, 0., 0., 0.8};
+  const auto original = resolver->resolve_reference_pose(tilted, captured.value());
+  ASSERT_TRUE(original.ok());
+  EXPECT_EQ(original.value(), *tilted.pose);
+  using Alignment = core::VerticalAlignmentDTO;
+  tilted.vertical_alignment = Alignment{Alignment::Axis::kX, Alignment::Mode::kSlopeMatched};
+  const auto aligned = resolver->resolve_reference_pose(tilted, captured.value());
+  ASSERT_TRUE(aligned.ok());
+  EXPECT_EQ(aligned.value().position_m, original.value().position_m);
+  EXPECT_NEAR(aligned.value().orientation.x, 0., 1e-12);
+  EXPECT_NEAR(aligned.value().orientation.w, 1., 1e-12);
   ASSERT_TRUE(resolved_tcp.ok()) << core::ErrorJson(resolved_tcp.error());
   ASSERT_FALSE(resolved_body.ok());
   EXPECT_TRUE(core::HasReason(resolved_body.error(), core::ErrorReason::program_component_body_role_spatially_ambiguous));

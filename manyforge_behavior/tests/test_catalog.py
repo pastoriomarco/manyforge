@@ -1348,3 +1348,25 @@ def test_perception_nodes_follow_spec_410_section_4_12() -> None:
         ("part_key", "scene_resource", "failure")
     ]
     assert mark.blackboard_writes == ()
+
+
+@pytest.mark.parametrize("node_id", ["motion.move_to_pose", "motion.follow_cartesian_path"])
+def test_relative_alignment_only_on_motion_bases(node_id: str) -> None:
+    catalog = NodeCatalog(CATALOG_PATH)
+    registry = catalog.schema_registry
+    parameters = {parameter.id: parameter.schema for parameter in catalog.get(node_id).parameters}
+    for name in ("target_reference", "offset_reference"):
+        def issues(choice):
+            return validate_value(parameters[name], {
+                "type": "cell_frame", "vertical_alignment": choice,
+            }, registry=registry)
+
+        assert not issues({"axis": "x", "mode": "slope_matched"})
+        assert not issues({"axis": "y", "mode": "straight_down", "roll_deg": -5.0})
+        assert issues({"axis": "z", "mode": "straight_down"})
+        assert issues({"axis": "y", "mode": "straight_down", "roll_step_deg": 2.0})
+        assert issues({"axis": "x"})
+        assert issues(None)
+    assert validate_value(registry.types["pose_frame_ref"], {
+        "kind": "cell_frame", "vertical_alignment": {"axis": "x", "mode": "straight_down"},
+    }, registry=registry)

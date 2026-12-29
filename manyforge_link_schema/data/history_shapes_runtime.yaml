@@ -226,7 +226,7 @@ shapes:
 
   journal_reference:
     producers: ["SOJ:595-628 ReferenceValue"]
-    note: "Always the 3 members; not shared.fbs MotionReference (arm tables there)."
+    note: "Three common members with optional vertical_alignment for relative motion bases."
     members:
       type: {type: string, presence: required, enum: [component_frame, component_body, scene_resource, runtime_object, pose, cell_frame], note: "SOJ:599-620"}
       id:
@@ -243,6 +243,13 @@ shapes:
             pose: {type: "null"}
             cell_frame: {type: "null"}
       pose: {type: object, presence: nullable, shape: journal_pose, note: "SOJ:626"}
+      vertical_alignment:
+        type: object
+        presence: omittable
+        members:
+          axis: {type: string, presence: required, enum: [x, y]}
+          mode: {type: string, presence: required, enum: [slope_matched, straight_down]}
+          roll_deg: {type: number, presence: required}
 
   journal_capability_payload:
     producers: ["SOJ:861-889 CapabilityPayloadValue"]

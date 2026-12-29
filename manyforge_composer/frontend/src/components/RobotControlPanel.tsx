@@ -1,3 +1,4 @@
+import { VerticalAlignmentFields } from './common/VerticalAlignmentFields';
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { useRobotControl } from '../hooks/useRobotControl';
@@ -1206,6 +1207,11 @@ export function RobotControlPanelView({
                       )}
                       {selectedMoveSource?.kind === 'pose' && (
                         <>
+                          {(selectedMoveSource.group === 'frame' || selectedMoveSource.group === 'object') && (
+                            <VerticalAlignmentFields disabled={authoringBlocked || !moveSourceId}
+                              source={selectedMoveSource.pose} value={moveOptions.verticalAlignment}
+                              onChange={(verticalAlignment) => controller.editMoveToOptions({ verticalAlignment })} />
+                          )}
                           <label>
                             <span>Orientation</span>
                             <select

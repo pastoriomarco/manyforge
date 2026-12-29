@@ -73,6 +73,8 @@ Result<ResolvedMotionSpecDTO> resolve_motion_target(
     if (!request.goal_frame_reference.has_value()) {
       return Result<ResolvedMotionSpecDTO>::Ok(request.motion);
     }
+    if (request.goal_frame_reference->vertical_alignment)
+      return invalid_target_shape(ErrorReason::motion_reference_invalid);
     if (request.goal_frame_reference->type == ReferenceDTO::Type::kPose) {
       return invalid_target_shape(ErrorReason::goal_frame_inline_pose_unsupported);
     }

@@ -1278,6 +1278,7 @@ export function robotControlReducer(
         currentTcpPose: poseTupleFromValue(currentTcpPose ?? IDENTITY_POSE),
         options: structuredClone(state.moveToDraft?.options ?? DEFAULT_MOVE_TO_OPTIONS),
       };
+      delete moveToDraft.options.verticalAlignment;
       if (action.source.kind === 'joint') {
         return robotControlReducer({ ...state, moveToDraft }, { type: 'edit_move_to_joint', positionsRad: action.source.positionsRad });
       }

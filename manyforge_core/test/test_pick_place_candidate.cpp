@@ -2098,5 +2098,26 @@ TEST(AddressedPickPlacePlanningOwner, AcceptsNewerSameLineageProjectionBeyondCap
   EXPECT_EQ(projection.release_call_count, 1U);
 }
 
+TEST(VerticalReference, KeepsOriginAndSlopeOrLevelsBeforeSignedRoll) {
+  using A = VerticalAlignmentDTO;
+  const Pose3DTO pose{{0.1, -0.2, 0.3}, {0., std::sin(0.3), 0., std::cos(0.3)}};
+  const auto slope = align_vertical_reference(pose, {A::Axis::kX, A::Mode::kSlopeMatched});
+  ASSERT_TRUE(slope.ok());
+  EXPECT_NEAR(slope.value().orientation.y, std::sin(0.3), 1e-12);
+  for (const double roll : {-5., 0., 5.}) {
+    const auto level = align_vertical_reference(pose, {A::Axis::kX, A::Mode::kStraightDown, roll});
+    ASSERT_TRUE(level.ok());
+    EXPECT_EQ(level.value().position_m, pose.position_m);
+    EXPECT_NEAR(level.value().orientation.x, std::sin(roll * kPi / 360.), 1e-12);
+    EXPECT_NEAR(level.value().orientation.y, 0., 1e-12);
+    EXPECT_NEAR(level.value().orientation.z, 0., 1e-12);
+    EXPECT_NEAR(level.value().orientation.w, std::cos(roll * kPi / 360.), 1e-12);
+  }
+  const Pose3DTO upright{{}, {std::sqrt(0.5), 0., 0., std::sqrt(0.5)}};
+  const auto refused = align_vertical_reference(upright, {A::Axis::kY, A::Mode::kSlopeMatched});
+  ASSERT_FALSE(refused.ok());
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::motion_reference_axis_upright));
+}
+
 }  // namespace
 }  // namespace manyforge::core

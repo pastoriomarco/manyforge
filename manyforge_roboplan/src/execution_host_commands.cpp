@@ -345,34 +345,65 @@ core::ProgramSignalReferenceDTO DecodeSignal(const link::SignalReference &value)
 
 /// A direct component, scene, or inline-pose reference.
 core::ReferenceDTO DecodeReference(const link::MotionReference type, const void *value) {
+  const auto aligned = [](const link::VerticalAlignment *a, core::ReferenceDTO ref) {
+    if (!a) return ref;
+    if ((a->axis() != link::ReferenceAxis::x && a->axis() != link::ReferenceAxis::y) ||
+        (a->mode() != link::AlignmentMode::slope_matched && a->mode() != link::AlignmentMode::straight_down))
+      RefuseField("motion.reference.vertical_alignment", core::ProblemKind::invalid_value);
+    using Alignment = core::VerticalAlignmentDTO;
+    ref.vertical_alignment = Alignment{
+        a->axis() == link::ReferenceAxis::x ? Alignment::Axis::kX : Alignment::Axis::kY,
+        a->mode() == link::AlignmentMode::straight_down ? Alignment::Mode::kStraightDown
+                                                       : Alignment::Mode::kSlopeMatched,
+        a->roll_deg().value_or(0.0)};
+    return ref;
+  };
   switch (type) {
-    case link::MotionReference::cell_frame:
-      return core::ReferenceDTO(core::ReferenceDTO::Type::kCellFrame, std::string{});
-    case link::MotionReference::component_frame:
-      return core::ReferenceDTO(
-          DecodeFrame(*static_cast<const link::ComponentFrameReference *>(value)->frame()));
-    case link::MotionReference::component_body: {
-      const auto &body = *static_cast<const link::ComponentBodyReference *>(value)->body();
-      return core::ReferenceDTO(core::ProgramCollisionBodyReferenceDTO{
-          core::ControllableComponentId(Str(body.component_id(), "component_id")),
-          core::CollisionBodyRoleId(Str(body.collision_body_id(), "collision_body_id"))});
+    case link::MotionReference::cell_frame: {
+      const auto *arm = static_cast<const link::MotionCellFrameReference *>(value);
+      return aligned(arm->vertical_alignment(), core::ReferenceDTO(core::ReferenceDTO::Type::kCellFrame, std::string{}));
     }
-    case link::MotionReference::scene_resource:
-      return core::ReferenceDTO(
+    case link::MotionReference::component_frame: {
+      const auto *arm = static_cast<const link::MotionComponentFrameReference *>(value);
+      return aligned(arm->vertical_alignment(), core::ReferenceDTO(
+          DecodeFrame(*arm->frame())));
+    }
+    case link::MotionReference::component_body: {
+      const auto *arm = static_cast<const link::ComponentBodyReference *>(value);
+      const auto &body = *arm->body();
+      return aligned(arm->vertical_alignment(), core::ReferenceDTO(core::ProgramCollisionBodyReferenceDTO{
+          core::ControllableComponentId(Str(body.component_id(), "component_id")),
+          core::CollisionBodyRoleId(Str(body.collision_body_id(), "collision_body_id"))}));
+    }
+    case link::MotionReference::scene_resource: {
+      const auto *arm = static_cast<const link::MotionSceneResourceReference *>(value);
+      return aligned(arm->vertical_alignment(), core::ReferenceDTO(
           core::ReferenceDTO::Type::kSceneResource,
-          Str(static_cast<const link::SceneResourceReference *>(value)->scene_resource_id(),
-              "scene_resource_id"));
-    case link::MotionReference::runtime_object:
-      return core::ReferenceDTO(
+          Str(arm->scene_resource_id(),
+              "scene_resource_id")));
+    }
+    case link::MotionReference::runtime_object: {
+      const auto *arm = static_cast<const link::RuntimeObjectReference *>(value);
+      return aligned(arm->vertical_alignment(), core::ReferenceDTO(
           core::ReferenceDTO::Type::kRuntimeObject,
-          Str(static_cast<const link::RuntimeObjectReference *>(value)->runtime_object_id(),
-              "runtime_object_id"));
-    case link::MotionReference::pose:
-      return core::ReferenceDTO(DecodePose(*static_cast<const link::PoseReference *>(value)->pose()));
+          Str(arm->runtime_object_id(),
+              "runtime_object_id")));
+    }
+    case link::MotionReference::pose: {
+      const auto *arm = static_cast<const link::PoseReference *>(value);
+      return aligned(arm->vertical_alignment(), core::ReferenceDTO(DecodePose(*arm->pose())));
+    }
     default:
       break;
   }
   RefuseField("motion.reference", core::ProblemKind::unsupported);
+}
+
+core::ReferenceDTO DecodeTransformFrame(const link::MotionReference type, const void *value) {
+  auto frame = DecodeReference(type, value);
+  if (frame.vertical_alignment)
+    RefuseField("frame_transform.vertical_alignment", core::ProblemKind::not_allowed);
+  return frame;
 }
 
 std::optional<core::ReferenceDTO> DecodeOptionalReference(const link::MotionReference type,
@@ -711,6 +742,7 @@ core::MotionParticipantIntentDTO DecodeMotionPayload(const link::MotionPayload &
     if (!(target_mode == core::MotionTargetModeDTO::kAbsolute &&
           (std::holds_alternative<core::PoseGoalDTO>(decoded_motion) ||
            std::holds_alternative<core::CartesianPathDTO>(decoded_motion)) &&
+          !goal_frame_reference->vertical_alignment &&
           goal_frame_reference->type != core::ReferenceDTO::Type::kPose))
       RefuseField("motion.goal_frame_reference", core::ProblemKind::mismatch);
   }
@@ -1468,8 +1500,8 @@ Command QueryTarget(const link::QueryTargetCommand &command) {
           std::nullopt,
           std::nullopt,
           FrameTransformQuery{DecodePose(*query.pose()),
-                              DecodeReference(query.source_frame_type(), query.source_frame()),
-                              DecodeReference(query.target_frame_type(), query.target_frame()),
+                              DecodeTransformFrame(query.source_frame_type(), query.source_frame()),
+                              DecodeTransformFrame(query.target_frame_type(), query.target_frame()),
                               Member(echo, "pose"), Member(echo, "source_frame"),
                               Member(echo, "target_frame")}};
       return decoded;

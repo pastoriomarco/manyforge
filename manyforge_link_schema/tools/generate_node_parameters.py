@@ -112,6 +112,7 @@ INCLUDES = ["shared.fbs"]
 # Catalog path -> existing type (asserted identical). Paths:
 # `schema_types.<type>[.<property>...]`, `#<arm>` for a discriminated arm.
 REUSE = {
+    "schema_types.vertical_alignment": "VerticalAlignment",
     "schema_types.target_reference": "TargetReference",
     "schema_types.frame_reference": "FrameReference",
     "schema_types.signal_reference": "SignalReference",
@@ -140,10 +141,10 @@ REUSE = {
     "schema_types.shape#sphere": "SphereShape",
     "schema_types.shape#cylinder": "CylinderShape",
     "schema_types.shape#mesh": "ProgramMeshShape",
-    "schema_types.motion_reference#cell_frame": "CellFrameReference",
-    "schema_types.motion_reference#component_frame": "ComponentFrameReference",
+    "schema_types.motion_reference#cell_frame": "MotionCellFrameReference",
+    "schema_types.motion_reference#component_frame": "MotionComponentFrameReference",
     "schema_types.motion_reference#component_body": "ComponentBodyReference",
-    "schema_types.motion_reference#scene_resource": "SceneResourceReference",
+    "schema_types.motion_reference#scene_resource": "MotionSceneResourceReference",
     "schema_types.motion_reference#runtime_object": "RuntimeObjectReference",
     "schema_types.collision_rule_selection#component": "CollisionRuleComponentSelection",
     "schema_types.collision_rule_selection#collision_body": "CollisionRuleCollisionBodySelection",
@@ -157,6 +158,8 @@ REUSE = {
 # Enum value set -> enum name: an existing enum (asserted identical) or the
 # name of a generated enum that several properties share.
 ENUMS = {
+    ("x", "y"): "ReferenceAxis",
+    ("slope_matched", "straight_down"): "AlignmentMode",
     ("absolute", "relative"): "MotionTargetMode",
     ("default", "disable"): "MotionCacheMode",
     ("constant_speed", "time_optimal"): "CartesianSpeedMode",

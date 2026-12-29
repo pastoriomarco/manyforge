@@ -904,23 +904,38 @@ template <class E>
 
 [[nodiscard]] intent::MotionReference Typed(const link::MotionReference type, const void *value,
                                             const std::string_view field) {
+  const auto alignment = [](const link::VerticalAlignment *a) -> std::optional<intent::VerticalAlignment> {
+    if (!a) return std::nullopt;
+    return intent::VerticalAlignment{a->axis(), a->mode(), a->roll_deg()};
+  };
   switch (type) {
-    case link::MotionReference::cell_frame:
-      return intent::CellFrameReference{};
-    case link::MotionReference::component_frame:
-      return intent::ComponentFrameReference{Typed(*static_cast<const link::ComponentFrameReference *>(value)->frame())};
-    case link::MotionReference::component_body: {
-      const link::ComponentBodyRef &body = *static_cast<const link::ComponentBodyReference *>(value)->body();
-      return intent::ComponentBodyReference{{Text(body.component_id()), Text(body.collision_body_id())}};
+    case link::MotionReference::cell_frame: {
+      const auto *arm = static_cast<const link::MotionCellFrameReference *>(value);
+      return intent::CellFrameReference{alignment(arm->vertical_alignment())};
     }
-    case link::MotionReference::scene_resource:
+    case link::MotionReference::component_frame: {
+      const auto *arm = static_cast<const link::MotionComponentFrameReference *>(value);
+      return intent::ComponentFrameReference{Typed(*arm->frame()), alignment(arm->vertical_alignment())};
+    }
+    case link::MotionReference::component_body: {
+      const auto *arm = static_cast<const link::ComponentBodyReference *>(value);
+      const link::ComponentBodyRef &body = *arm->body();
+      return intent::ComponentBodyReference{{Text(body.component_id()), Text(body.collision_body_id())}, alignment(arm->vertical_alignment())};
+    }
+    case link::MotionReference::scene_resource: {
+      const auto *arm = static_cast<const link::MotionSceneResourceReference *>(value);
       return intent::SceneResourceReference{
-          Text(static_cast<const link::SceneResourceReference *>(value)->scene_resource_id())};
-    case link::MotionReference::runtime_object:
+          Text(arm->scene_resource_id()), alignment(arm->vertical_alignment())};
+    }
+    case link::MotionReference::runtime_object: {
+      const auto *arm = static_cast<const link::RuntimeObjectReference *>(value);
       return intent::RuntimeObjectReference{
-          Text(static_cast<const link::RuntimeObjectReference *>(value)->runtime_object_id())};
-    case link::MotionReference::pose:
-      return intent::PoseReference{Typed(*static_cast<const link::PoseReference *>(value)->pose())};
+          Text(arm->runtime_object_id()), alignment(arm->vertical_alignment())};
+    }
+    case link::MotionReference::pose: {
+      const auto *arm = static_cast<const link::PoseReference *>(value);
+      return intent::PoseReference{Typed(*arm->pose()), alignment(arm->vertical_alignment())};
+    }
     default:
       throw UnknownUnion(field, static_cast<unsigned>(type), "MotionReference");
   }

@@ -352,10 +352,10 @@ union OperationPayload {
 union CoordinatePosition { angular_rad: AngularPosition, linear_m: LinearPosition }
 
 union MotionReference {
-  cell_frame: CellFrameReference,
-  component_frame: ComponentFrameReference,
+  cell_frame: MotionCellFrameReference,
+  component_frame: MotionComponentFrameReference,
   component_body: ComponentBodyReference,
-  scene_resource: SceneResourceReference,
+  scene_resource: MotionSceneResourceReference,
   runtime_object: RuntimeObjectReference,
   pose: PoseReference
 }
@@ -1316,6 +1316,24 @@ table GripperStatusTargetObservation {
 
 /// Motion/frame reference, request form DecodeReference
 /// execution_host_commands.cpp:193 (json_tag "type").
+enum ReferenceAxis : ubyte { x, y }
+enum AlignmentMode : ubyte { slope_matched, straight_down }
+table VerticalAlignment {
+  axis:ReferenceAxis;
+  mode:AlignmentMode;
+  roll_deg:double = null (omittable);
+}
+
+table MotionCellFrameReference { vertical_alignment:VerticalAlignment (omittable); }
+table MotionComponentFrameReference {
+  frame:FrameReference (required);
+  vertical_alignment:VerticalAlignment (omittable);
+}
+table MotionSceneResourceReference {
+  scene_resource_id:string (required, capacity: "identity");
+  vertical_alignment:VerticalAlignment (omittable);
+}
+
 table CellFrameReference {}
 
 table ComponentFrameReference { frame:FrameReference (required); }
@@ -1325,15 +1343,15 @@ table ComponentBodyRef {
   collision_body_id:string (required);
 }
 
-table ComponentBodyReference { body:ComponentBodyRef (required); }
+table ComponentBodyReference { body:ComponentBodyRef (required); vertical_alignment:VerticalAlignment (omittable); }
 
 table SceneResourceReference {
   scene_resource_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
 }
 
-table RuntimeObjectReference { runtime_object_id:string (required); }
+table RuntimeObjectReference { runtime_object_id:string (required); vertical_alignment:VerticalAlignment (omittable); }
 
-table PoseReference { pose:Pose (required); }
+table PoseReference { pose:Pose (required); vertical_alignment:VerticalAlignment (omittable); }
 
 /// SceneRevisionValue R:97.
 table SceneRevision {

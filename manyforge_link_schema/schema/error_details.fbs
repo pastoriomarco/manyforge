@@ -3141,7 +3141,9 @@ enum ErrorReason : ushort {
   preparation_source_stopping (error_codes: "execution_rejected"),
   native_ik_collision (error_codes: "ik_failed"),
   pick_vertical_plane_axis_undefined (error_codes: "invalid_request"),
-  carried_object_physical_parent_ambiguous (error_codes: "invariant_violation")
+  carried_object_physical_parent_ambiguous (error_codes: "invariant_violation"),
+  motion_reference_axis_upright (error_codes: "invalid_request"),
+  pick_offset_candidate_alignment (error_codes: "invalid_request")
 }
 
 /// error_details.arms.apply.outcome.

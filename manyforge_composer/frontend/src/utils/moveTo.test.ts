@@ -3,6 +3,7 @@ import { Euler, Quaternion, Vector3 } from 'three';
 import type { ProgramBindingDocument } from '../types/api';
 import {
   hasBoundProgramTarget,
+  alignedReference,
   canonicalProgramPose,
   computeCartesianMoveDraft,
   cartesianMoveOffsetsFromTarget,
@@ -225,5 +226,34 @@ describe('stored Move To sources', () => {
     const tool = new Quaternion(...draft!.quaternion);
     expect(new Vector3(0, 0, 1).applyQuaternion(tool).z).toBeCloseTo(-1, 9);
     expect(Number.isFinite(tool.w)).toBe(true);
+  });
+});
+
+describe('vertical reference alignment', () => {
+  it.each(['x', 'y'] as const)('preserves %s slope and levels before signed roll', (axis) => {
+    const q = new Quaternion().setFromEuler(new Euler(0.32, -0.5, 0.8));
+    const source: PoseTuple = { ...entity, quaternion: [q.x, q.y, q.z, q.w] };
+    const local = axis === 'x' ? new Vector3(1, 0, 0) : new Vector3(0, 1, 0);
+    const length = local.clone().applyQuaternion(q);
+    const slope = alignedReference(source, { axis, mode: 'slope_matched' })!;
+    expect(slope.position).toEqual(source.position);
+    expect(local.clone().applyQuaternion(new Quaternion(...slope.quaternion)).distanceTo(length)).toBeLessThan(1e-12);
+    const heading = length.setZ(0).normalize();
+    for (const roll_deg of [-5, 0, 5]) {
+      const verticalAlignment = { axis, mode: 'straight_down' as const, roll_deg };
+      const options = { verticalAlignment, orientationMode: 'use-entity' as const,
+        offsetRpyRad: [0, 0, 0] as [number, number, number], offsetXyzM: [0, 0, 1] as [number, number, number] };
+      const draft = computeCartesianMoveDraft(source, entity, options)!;
+      const up = new Vector3(0, 0, 1).applyAxisAngle(heading, roll_deg * Math.PI / 180);
+      expect(new Vector3(...draft.position).sub(new Vector3(...source.position)).distanceTo(up)).toBeLessThan(1e-12);
+      const inverse = cartesianMoveOffsetsFromTarget(source, entity, options, draft)!;
+      expect(inverse.offsetXyzM[2]).toBeCloseTo(1, 12);
+      expect(inverse.offsetRpyRad[0]).toBeCloseTo(0, 12);
+    }
+  });
+
+  it('refuses an upright length axis', () => {
+    const source: PoseTuple = { ...entity, quaternion: [0, Math.SQRT1_2, 0, Math.SQRT1_2] };
+    expect(alignedReference(source, { axis: 'x', mode: 'straight_down' })).toBeNull();
   });
 });
