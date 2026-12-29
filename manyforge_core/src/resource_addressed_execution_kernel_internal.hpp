@@ -1055,9 +1055,7 @@ struct StopStaticFacts final {
   if (kind != binding.resources.front().coordinate_kind) {
     return reject<GripperCommandRequestDTO>(ErrorReason::gripper_command_coordinate_kind_mismatch, ErrorCode::kInvalidRequest);
   }
-  const double target_position = kind == CoordinateKind::kAngular
-                                     ? std::get<AngularPositionDTO>(value.position).value_rad
-                                     : std::get<LinearPositionDTO>(value.position).value_m;
+  const double target_position = position_in_si(value.position);
   std::optional<double> max_effort;
   if (value.max_effort.has_value()) {
     max_effort = kind == CoordinateKind::kAngular

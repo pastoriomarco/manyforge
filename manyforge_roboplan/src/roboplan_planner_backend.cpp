@@ -473,6 +473,7 @@ RoboPlanPlannerBackend::plan(const core::PlanRequestDTO &request,
                                         request.moving_replacement};
   candidate.collision_mode = request.collision_mode;
   candidate.blend = request.blend;
+  candidate.preview_tool_position = request.preview_tool_position;
   candidate.diagnostic_qualified_target = request.diagnostic_qualified_target;
   if (candidate.blend ||
       candidate.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled) {

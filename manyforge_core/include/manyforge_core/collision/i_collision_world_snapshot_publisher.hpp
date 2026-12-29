@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <manyforge_core/types/preview_tool_position.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -87,6 +88,7 @@ struct CollisionWorldLeaseInventory {
   std::int64_t captured_at_ns = 0;
   CollisionWorldPolicySnapshotBundle bundle;
   std::vector<CollisionPairId> discovered_start_contact_pairs;
+  std::optional<PreviewToolPosition> preview_tool_position{};
 };
 
 struct CollisionWorldLeaseRetentionStats {

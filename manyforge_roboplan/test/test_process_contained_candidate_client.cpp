@@ -1874,6 +1874,61 @@ TEST(ProcessContainedCandidateClientTest, RejectedGoalRetainsTheGripperPositionS
   EXPECT_EQ(details->rejected_gripper_positions_si, positions);
 }
 
+TEST(ProcessContainedCandidateClientTest, PlaceOpeningMovesMimicOnlyForThePreview) {
+  SeparatedSceneRoots roots("contact-tool-release");
+  auto fixture = make_contact_fixture(roots.package_root);
+  // The drive carries no geometry. Only its mimic can clear the obstacle.
+  auto urdf = read_text(fixture.model.urdf_path);
+  const auto start = urdf.find("<joint name=\"finger_mount\"");
+  ASSERT_NE(start, std::string::npos);
+  urdf.replace(start, urdf.find("</joint>", start) - start, R"(<link name="drive"/>
+<joint name="peer_joint" type="prismatic">
+<parent link="rotor"/><child link="drive"/>
+<axis xyz="1 0 0"/><limit lower="-1" upper="1" effort="1" velocity="1"/></joint>
+<joint name="slide_finger" type="prismatic">
+<parent link="rotor"/><child link="finger"/><origin xyz="0.1 0 0"/>
+<axis xyz="1 0 0"/><limit lower="-1" upper="1" effort="1" velocity="1"/>
+<mimic joint="peer_joint" multiplier="-1" offset="0"/>)");
+  write_file(fixture.model.urdf_path, urdf);
+  fixture.model.joint_limits.push_back(RoboPlanJointLimitInput{
+      "peer_joint", std::vector<double>{-1.0}, std::vector<double>{1.0}, {1.0}, std::vector<double>{2.0}});
+  const OtherComponentOfTheCell gripper;
+  gripper.cell->Replace(std::make_shared<const CellModelStateSources>(CellModelStateSources{
+      {ControllableComponentId("gripper"), gripper.publication, gripper.stream_stale,
+       fixture.binding.controllable_component_id}}));
+  auto process_config = config(MANYFORGE_ROBOPLAN_CANDIDATE_WORKER_PATH);
+  process_config.require_retained_projection = true;
+  process_config.cell_model_state = gripper.cell;
+  process_config.clock = std::make_shared<FixedTestClock>();
+  ProcessContainedRoboPlanCandidateClient client(
+      fixture.model, fixture.binding, RoboPlanCandidateComputerConfig{0x1234U, 65'536U, 0.01}, process_config);
+  ASSERT_TRUE(client.select_retained_projection(contact_projection(std::nullopt)).ok());
+  const std::vector<std::string> names{"peer_joint"};
+  const std::vector<double> positions{0.0};
+  ASSERT_TRUE(gripper.publication->publish(ObservedRobotStateSourceKind::kCommandedState, names, positions, {},
+                                            900, 900).published);
+  auto retreat = request(fixture);
+  const auto check_blocked = [&](double position) {
+    const auto result = client.compute(retreat, {});
+    ASSERT_FALSE(result.ok());
+    ASSERT_TRUE(core::HasReason(result.error(), core::ErrorReason::native_goal_state_collision))
+        << core::ErrorJson(result.error());
+    const auto *details = planning_failure(result.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->rejected_gripper_joint_names, names);
+    EXPECT_EQ(details->rejected_gripper_positions_si, std::vector<double>{position});
+  };
+  check_blocked(0.0);
+  retreat.preview_tool_position = core::PreviewToolPosition{
+      ControllableComponentId("gripper"), "peer_joint", 0.01};
+  const auto clear = client.compute(retreat, {});
+  ASSERT_TRUE(clear.ok()) << core::ErrorJson(clear.error());
+  retreat.preview_tool_position->position_si = 0.0005;
+  check_blocked(0.0005);
+  retreat.preview_tool_position.reset();
+  check_blocked(0.0);
+}
+
 TEST(ProcessContainedCandidateClientTest,
      RealWorkerContactSelectionAllowsOneMillimetreGoalAndDoesNotLeak) {
   SeparatedSceneRoots roots("contact-selected");

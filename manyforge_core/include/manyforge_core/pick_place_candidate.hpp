@@ -217,6 +217,7 @@ struct PlacePlanningRequestDTO final {
   ResolvedSceneCandidatePreviewRequestDTO detach_preview_request;
   TargetCarrierSceneFrameRefDTO carrier_frame_selector;
   std::string candidate_lease_scope;
+  std::optional<PreviewToolPosition> preview_tool_position{};
 };
 
 struct PlannedPlaceDTO final {

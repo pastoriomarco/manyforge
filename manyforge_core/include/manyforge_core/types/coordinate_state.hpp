@@ -39,6 +39,11 @@ struct LinearPositionDTO final {
 
 using CoordinatePositionDTO = std::variant<AngularPositionDTO, LinearPositionDTO>;
 
+[[nodiscard]] constexpr double position_in_si(const CoordinatePositionDTO& position) noexcept {
+  if (const auto* angle = std::get_if<AngularPositionDTO>(&position)) return angle->value_rad;
+  return std::get<LinearPositionDTO>(position).value_m;
+}
+
 struct AngularVelocityDTO final {
   double value_rad_s{};
   friend bool operator==(const AngularVelocityDTO&, const AngularVelocityDTO&) = default;

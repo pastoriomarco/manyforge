@@ -1063,6 +1063,7 @@ Result<PlacePlanningOutcomeDTO> AddressedPlacePlanner::Plan(PlacePlanningRequest
 
   retreat_operation.expected_scene_revision =
       candidate_projection.value().projection_binding.projection_revision.scene_revision;
+  candidate_projection.value().preview_tool_position = request.preview_tool_position;
   auto retreat = motion_.preview_motion(std::move(retreat_operation),
                                         std::move(candidate_projection.value()),
                                         descend.value().final_state, 0U, stop_token);

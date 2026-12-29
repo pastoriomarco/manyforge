@@ -648,6 +648,7 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   /// with that component's stream condition when its state is stale or absent.
   Result<TrajectoryDTO> expand_for_collision_in_cell(
       const TrajectoryDTO& trajectory, const RobotStateDTO& start_state,
+      const std::optional<PreviewToolPosition>& tool,
       std::shared_ptr<const CellModelStateSources>* checked_sources = nullptr);
   [[nodiscard]] std::shared_ptr<const CellModelStateSources> cell_model_state_sources() const;
 

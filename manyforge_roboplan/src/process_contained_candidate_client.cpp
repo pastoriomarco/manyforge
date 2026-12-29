@@ -2100,10 +2100,12 @@ namespace {
 [[nodiscard]] core::Result<RoboPlanOtherCoordinatesDTO> observe_other_coordinates(
     const ProcessContainedCandidateClientConfig &config,
     const RoboPlanCandidateBindingDTO &binding, const PlannerModelJoints &model_joints,
-    const char *code, std::shared_ptr<const core::CellModelStateSources> *checked_sources = nullptr) {
+    const char *code, std::shared_ptr<const core::CellModelStateSources> *checked_sources = nullptr,
+    const std::optional<core::PreviewToolPosition> &tool = std::nullopt) {
   using Result = core::Result<RoboPlanOtherCoordinatesDTO>;
   RoboPlanOtherCoordinatesDTO other;
   auto sources = config.cell_model_state && config.clock ? config.cell_model_state->Get() : nullptr;
+  if (!sources && tool) return Result::Err(core::MakeError("kinematic_coordinate_missing"));
   if (!sources) return Result::Ok(std::move(other));
   for (const auto &source : *sources) {
     if (!source.publication) continue;
@@ -2119,6 +2121,12 @@ namespace {
     return Result::Err(
         core::peer_state_unavailable_error<link::ErrorDetailsPlanningFailureT>(
             unavailable, code));
+  }
+  if (tool) {
+    const auto index = core::preview_tool_index(bound, *tool);
+    if (!index || *index >= other.positions.size())
+      return Result::Err(core::MakeError("kinematic_coordinate_missing"));
+    other.positions[*index] = tool->position_si;
   }
   // Only what the planner's model can pose is sent: its scalar joints. A
   // source coordinate that is not one of them is refused here, not dropped
@@ -2185,7 +2193,9 @@ ProcessContainedRoboPlanCandidateClient::compute_with_target(
   std::shared_ptr<const core::CellModelStateSources> checked_sources;
   auto other_coordinates = observe_other_coordinates(
       impl_->config, impl_->binding,
-      *impl_->model_joints.load(std::memory_order_acquire), core::kErrorPlanningFailed, &checked_sources);
+      *impl_->model_joints.load(std::memory_order_acquire), core::kErrorPlanningFailed,
+      &checked_sources, request.preview_tool_position);
+  request.preview_tool_position.reset();
   if (!other_coordinates.ok())
     return core::Result<core::TrajectoryDTO>::Err(other_coordinates.error());
   request.other_coordinates = std::move(other_coordinates.value());

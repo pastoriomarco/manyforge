@@ -18,6 +18,10 @@ formats; such changes are listed explicitly.
 
 ### Fixed
 
+- Place planning checks the retreat with the commanded gripper opening.
+  Approach and descent still use the observed grip. The opening stroke itself
+  is not checked.
+
 - The Workbench shows failed moves, pick and place plans and gripper commands
   even when the Program handles the failure. Automatic retries include the
   reason and retry count in the same warning. A blocked target appears as

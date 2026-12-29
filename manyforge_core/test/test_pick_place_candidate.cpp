@@ -269,6 +269,7 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
       return Result<MotionPreviewResultDTO>::Err(prepared.error());
     }
     auto request = std::move(prepared.value());
+    if (openings) openings->push_back(projection_inventory.preview_tool_position);
     requests.push_back(request);
     start_states.push_back(start_state);
     projection_bindings.push_back(projection_inventory.projection_binding);
@@ -297,6 +298,7 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
   }
 
   bool fail_first_with_start_collision{};
+  std::vector<std::optional<PreviewToolPosition>>* openings{};
   std::vector<ExecuteRequestDTO> requests;
   std::vector<RobotStateDTO> start_states;
   std::vector<ProjectionLeaseBindingDTO> projection_bindings;
@@ -314,12 +316,14 @@ class FakeMotionPreviewOwner final : public IAddressedMotionPreviewOwner {
   Result<std::unique_ptr<IAddressedMotionPreviewSession>> begin_motion_preview_session(
       const OperationIntentDTO&) override {
     ++begin_count;
-    std::unique_ptr<IAddressedMotionPreviewSession> session = std::make_unique<FakeMotionPreview>(
+    auto session = std::make_unique<FakeMotionPreview>(
         fail_first_with_start_collision, &reference_resolution_count,
         motion_binding ? &*motion_binding : nullptr, carrier_binding ? &*carrier_binding : nullptr);
+    session->openings = &openings;
     return Result<std::unique_ptr<IAddressedMotionPreviewSession>>::Ok(std::move(session));
   }
 
+  std::vector<std::optional<PreviewToolPosition>> openings;
   std::size_t begin_count{};
   bool fail_first_with_start_collision{};
   std::size_t reference_resolution_count{};
@@ -1996,9 +2000,18 @@ TEST(AddressedPickPlacePlanningOwner, ResolvesThePublicInversePlaceWithoutCommit
       "public-place-1", SceneResourceId("workpiece"), ProgramFrameReferenceDTO{ControllableComponentId("component:test"), FrameRoleId("frame-role:tcp")},
       std::move(approach), std::move(descend), tool_operation("public.place.tool", 0.04),
       std::move(retreat)};
+  motion.carrier_binding = carrier_runtime_binding();
+  motion.carrier_binding->resources = {
+      {ResourceRoleId("drive"), ResourceId("drive"), "drive", "tool_drive", CoordinateKind::kLinear}};
   auto result = owner.PlanPlace(request);
 
   ASSERT_TRUE(result.ok()) << result.error().code;
+  ASSERT_EQ(motion.openings.size(), 3U);
+  EXPECT_FALSE(motion.openings[0]);
+  EXPECT_FALSE(motion.openings[1]);
+  ASSERT_TRUE(motion.openings[2]);
+  EXPECT_EQ(motion.openings[2]->compiled_joint_name, "tool_drive");
+  EXPECT_DOUBLE_EQ(motion.openings[2]->position_si, 0.04);
   EXPECT_EQ(result.value().status, PickPlacePlanningStatusDTO::kPlanned);
   ASSERT_TRUE(result.value().plan.has_value());
   EXPECT_EQ(scene.commit_count, 0U);

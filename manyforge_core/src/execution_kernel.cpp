@@ -4375,7 +4375,7 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
       state.resources = solved.resources;
       state.joint_names = solved.joint_names;
       state.waypoints.push_back({0.0, solved.positions_rad, {}, {}});
-      auto expanded = expand_for_collision_in_cell(state, start_state);
+      auto expanded = expand_for_collision_in_cell(state, start_state, projection_inventory.preview_tool_position);
       const auto& world_policy = projection_inventory.bundle;
       if (!expanded.ok() || !world_policy.world || !world_policy.policy || clock_.now() >= deadline)
         return phase_failure(original_error);
@@ -9866,6 +9866,7 @@ Result<PlanRequestDTO> ExecutionKernel::make_plan_request(
           : nullptr,
       replacement ? std::optional<MovingReplacementInputDTO>{*replacement} : std::nullopt};
   plan_request.retained_clearance_margins = projection_inventory.bundle.clearance_margins;
+  plan_request.preview_tool_position = projection_inventory.preview_tool_position;
   return Result<PlanRequestDTO>::Ok(std::move(plan_request));
 }
 
@@ -9961,12 +9962,15 @@ std::shared_ptr<const CellModelStateSources> ExecutionKernel::cell_model_state_s
 
 Result<TrajectoryDTO> ExecutionKernel::expand_for_collision_in_cell(
     const TrajectoryDTO& trajectory, const RobotStateDTO& start_state,
+    const std::optional<PreviewToolPosition>& tool,
     std::shared_ptr<const CellModelStateSources>* checked_sources) {
   auto expanded = collision_projector_.expand_for_collision(trajectory, start_state);
   if (!expanded.ok()) {
     return expanded;
   }
   auto sources = cell_model_state_sources();
+  if (tool && (!sources || sources->empty()))
+    return Result<TrajectoryDTO>::Err(MakeError("kinematic_coordinate_missing"));
   if (!sources || sources->empty()) {
     return expanded;
   }
@@ -9975,6 +9979,15 @@ Result<TrajectoryDTO> ExecutionKernel::expand_for_collision_in_cell(
   if (const auto unavailable = overlay_cell_model_state(bound, clock_.now(), expanded.value())) {
     return Result<TrajectoryDTO>::Err(
         peer_state_unavailable_error<ValidationCollisionDetails>(unavailable, kErrorValidationCollision));
+  }
+  if (tool) {
+    const auto index = preview_tool_index(bound, *tool);
+    if (!index) return Result<TrajectoryDTO>::Err(MakeError("kinematic_coordinate_missing"));
+    for (auto& waypoint : expanded.value().waypoints) {
+      if (*index >= waypoint.positions_rad.size())
+        return Result<TrajectoryDTO>::Err(MakeError("kinematic_coordinate_missing"));
+      waypoint.positions_rad[*index] = tool->position_si;
+    }
   }
   if (checked_sources) *checked_sources = std::move(sources);
   return expanded;
@@ -10118,7 +10131,8 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
       (planned_policy ? !planned_policy->contact_rules.empty()
                       : snapshot && !snapshot->contact_rules.empty());
   if (collision_checked_by_planning && !contact_rules_active) {
-    auto collision_curve = expand_for_collision_in_cell(trajectory, current_state);
+    auto collision_curve = expand_for_collision_in_cell(
+        trajectory, current_state, scene_snapshot_lease_inventory.preview_tool_position);
     if (!collision_curve.ok()) {
       return Result<CollisionValidationSuccess>::Err(std::move(collision_curve.error()));
     }
@@ -10178,7 +10192,8 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
   }
   std::shared_ptr<const CellModelStateSources> checked_sources;
   auto collision_trajectory_result =
-      expand_for_collision_in_cell(*checked_trajectory, current_state, &checked_sources);
+      expand_for_collision_in_cell(*checked_trajectory, current_state,
+                                   scene_snapshot_lease_inventory.preview_tool_position, &checked_sources);
   if (!collision_trajectory_result.ok()) {
     return Result<CollisionValidationSuccess>::Err(std::move(collision_trajectory_result.error()));
   }

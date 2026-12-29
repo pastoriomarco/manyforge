@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <manyforge_core/types/preview_tool_position.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -68,6 +69,10 @@ struct BoundCellModelStateSource final {
   std::vector<std::size_t> target_indices;
   std::shared_ptr<const ComponentStreamStaleFlag> stream_stale{};
 };
+
+/// Only a bound peer drive can be substituted. Never write an arm coordinate.
+[[nodiscard]] std::optional<std::size_t> preview_tool_index(
+    std::span<const BoundCellModelStateSource> sources, const PreviewToolPosition& tool);
 
 /// Binds the sources to `coordinate_names`. A source that publishes any of
 /// `own_coordinate_names` is the caller's own and is left out, and so is a
