@@ -651,10 +651,6 @@ schema_types:
         default: 15.0
         constraints:
           min_exclusive: 0.0
-      vertical_plane:
-        schema_ref: '#/schema_types/vertical_plane'
-        description: Match the part slope in its vertical plane instead of sampling
-          a full turn.
       force_vertical_pick:
         type: bool
         description: 'When true, the default grasp uses a vertical-down orientation
@@ -684,6 +680,10 @@ schema_types:
         values:
         - first_feasible
         - best_cost
+      vertical_plane:
+        schema_ref: '#/schema_types/vertical_plane'
+        description: Match the part slope in its vertical plane instead of sampling
+          a full turn.
   pick_motion_options:
     type: object
     description: Speed, acceleration, tolerance, timeout and cache options for the

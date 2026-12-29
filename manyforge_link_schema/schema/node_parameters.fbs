@@ -345,11 +345,11 @@ table PickSynthesisParameter {
   base_tool_orientation_rpy_deg:[double] (omittable, capacity: 3);
   translation_step_m:double = null (omittable);
   rotation_step_deg:double = null (omittable);
-  vertical_plane:VerticalPlaneParameter (omittable);
   force_vertical_pick:bool = null (omittable);
   min_tcp_z_m:double = null (omittable);
   maximum_candidate_count:ulong = null (omittable);
   search_strategy:PickSearchStrategy = null (omittable);
+  vertical_plane:VerticalPlaneParameter (omittable);
 }
 
 /// schema_types.pick_motion_options.

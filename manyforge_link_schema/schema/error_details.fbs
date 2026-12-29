@@ -3566,6 +3566,14 @@ table ErrorDetailsCollisionCollisionResult {
   classified_pair_count:ulong = null (omittable);
   first_failure_pair:[string] (omittable, capacity: "2", string_capacity: "identity");
   first_failure_classification:ErrorDetailsCollisionCollisionResultFirstFailureClassification = null (omittable);
+  /// set: the pair fails only by its clearance margin
+  signed_clearance_m:double = null (omittable);
+  clearance_rule_id:string (omittable, capacity: "identity");
+  clearance_m:double = null (omittable);
+  contact_release_violation:ErrorReason = null (omittable, error_reasons: "missing_grasp_contact_clearance initial_sample_in_contact grasp_contact_before_terminal_window missing_signed_clearance contact_before_terminal_window contact_penetration_exceeded contact_compression_step_exceeded final_sample_not_separated initial_penetration_exceeds_policy missing_contact_release_clearance penetration_increased insufficient_release_progress new_active_contact_after_clear_start recontact_after_release recontact_penetration_exceeds_policy");
+  contact_release_pair:[string] (omittable, capacity: "2", string_capacity: "identity");
+  raw_diagnostics:[ErrorDetailsCollisionCollisionResultRawDiagnosticsItem] (omittable, capacity: "1", lean_cut);
+  raw_diagnostics_total:ulong = null (omittable);
   /// Indices into the first failing cell sample in commanded group order.
   rejected_joint_indices:[ulong] (omittable, capacity: "1", lean_cut);
   /// `rejected_joint_indices`'s entries before the lean cut (OD-547 (2)).
@@ -3575,14 +3583,6 @@ table ErrorDetailsCollisionCollisionResult {
   /// `rejected_gripper_joint_indices`'s entries before the lean cut (OD-547 (2)).
   rejected_gripper_joint_indices_total:ulong = null (omittable);
   penetration_depth_m:double = null (omittable);
-  /// set: the pair fails only by its clearance margin
-  signed_clearance_m:double = null (omittable);
-  clearance_rule_id:string (omittable, capacity: "identity");
-  clearance_m:double = null (omittable);
-  contact_release_violation:ErrorReason = null (omittable, error_reasons: "missing_grasp_contact_clearance initial_sample_in_contact grasp_contact_before_terminal_window missing_signed_clearance contact_before_terminal_window contact_penetration_exceeded contact_compression_step_exceeded final_sample_not_separated initial_penetration_exceeds_policy missing_contact_release_clearance penetration_increased insufficient_release_progress new_active_contact_after_clear_start recontact_after_release recontact_penetration_exceeds_policy");
-  contact_release_pair:[string] (omittable, capacity: "2", string_capacity: "identity");
-  raw_diagnostics:[ErrorDetailsCollisionCollisionResultRawDiagnosticsItem] (omittable, capacity: "1", lean_cut);
-  raw_diagnostics_total:ulong = null (omittable);
 }
 
 /// error_details.arms.collision.contact_rule.
@@ -4580,7 +4580,6 @@ table ErrorDetailsPlanningFailure {
   immediate_step:ErrorDetailsInvalidRequestImmediateStep = null (omittable);
   cartesian_collision_disabled_diagnostic:ErrorDetailsCartesianPathCartesianCollisionDisabledDiagnostic = null (omittable);
   classification:string (omittable, capacity: "identity");
-  penetration_depth_m:double = null (omittable);
   collision_body_a:string (omittable, capacity: "identity");
   collision_body_b:string (omittable, capacity: "identity");
   collision_signed_distance_m:string (omittable, capacity: "identity");
@@ -4605,6 +4604,7 @@ table ErrorDetailsPlanningFailure {
   join_measured:double = null (omittable);
   /// blend miss; the failing check's allowed value
   join_allowed:double = null (omittable);
+  penetration_depth_m:double = null (omittable);
   rejected_joint_names:[string] (omittable, string_capacity: "identity", capacity: "1", lean_cut);
   /// `rejected_joint_names`'s entries before the lean cut (OD-547 (2)).
   rejected_joint_names_total:ulong = null (omittable);

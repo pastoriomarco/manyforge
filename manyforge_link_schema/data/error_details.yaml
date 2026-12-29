@@ -22120,23 +22120,6 @@ arms:
             - allowed_touch_link
             - allowed_contact_rule
             - diagnostic_incomplete
-          rejected_joint_indices:
-            type: array
-            capacity: runtime:target_joints
-            presence: omittable
-            items:
-              type: unsigned
-            note: Indices into the first failing cell sample in commanded group order.
-          rejected_gripper_joint_indices:
-            type: array
-            capacity: runtime:target_joints
-            presence: omittable
-            items:
-              type: unsigned
-            note: Mounted gripper coordinates in the same checked cell sample, in publication order.
-          penetration_depth_m:
-            type: number
-            presence: omittable
           signed_clearance_m:
             type: number
             presence: omittable
@@ -22191,6 +22174,23 @@ arms:
                   presence: required
           raw_diagnostics_total:
             type: unsigned
+            presence: omittable
+          rejected_joint_indices:
+            type: array
+            capacity: runtime:target_joints
+            presence: omittable
+            items:
+              type: unsigned
+            note: Indices into the first failing cell sample in commanded group order.
+          rejected_gripper_joint_indices:
+            type: array
+            capacity: runtime:target_joints
+            presence: omittable
+            items:
+              type: unsigned
+            note: Mounted gripper coordinates in the same checked cell sample, in publication order.
+          penetration_depth_m:
+            type: number
             presence: omittable
       contact_rule:
         type: object
@@ -25033,9 +25033,6 @@ arms:
         type: string
         presence: omittable
         capacity: identity
-      penetration_depth_m:
-        type: number
-        presence: omittable
       collision_body_a:
         type: string
         presence: omittable
@@ -25112,6 +25109,9 @@ arms:
         type: number
         presence: omittable
         note: blend miss; the failing check's allowed value
+      penetration_depth_m:
+        type: number
+        presence: omittable
       rejected_joint_names:
         type: array
         capacity: runtime:target_joints
